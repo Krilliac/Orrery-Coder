@@ -690,6 +690,7 @@ class HybridMuonAdamW(Optimizer):
         ns_coeffs: str = "default",
         cautious_wd: bool = False,
         state_dtype: str | torch.dtype = "fp32",
+        ns_bucket_bytes: int | None = None,
     ):
         if ns_coeffs not in NS_COEFF_SCHEDULES:
             raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {ns_coeffs!r}")
@@ -710,6 +711,14 @@ class HybridMuonAdamW(Optimizer):
         super().__init__(param_groups, defaults)
         self._engram_module = engram_module
         self.batched_ns = bool(batched_ns)
+        if ns_bucket_bytes is not None and int(ns_bucket_bytes) < 1:
+            raise ValueError(f"ns_bucket_bytes must be a positive byte count or None, got {ns_bucket_bytes!r}")
+        # Cap on the fp32 bytes of matrices stacked into one batched NS call (None = one call per shape bucket). A
+        # parameter is never split across calls, so one larger than the cap runs alone. Per matrix the math is the
+        # same, but batched matmul results can differ at ULP level with the batch size (about 2e-7 on CPU fp32), and
+        # with bf16 state + NorMuon the cap also reorders the stochastic-rounding draws (about 3e-5): a run resumed
+        # under another cap is not bit-for-bit the run it continues.
+        self.ns_bucket_bytes = None if ns_bucket_bytes is None else int(ns_bucket_bytes)
         self.compile_ns = bool(compile_ns)
         # Training-dynamics options (all default to the original behaviour). Instance attributes, not param-group
         # keys, so optimizer state dicts written before they existed still load.
@@ -767,6 +776,7 @@ class HybridMuonAdamW(Optimizer):
         embed_lr_mult: float = 1.0,
         lm_head_lr_mult: float = 1.0,
         optim_state_dtype: str | torch.dtype = "fp32",
+        ns_bucket_bytes: int | None = None,
     ) -> "HybridMuonAdamW":
         """Automatically partition parameters into Muon (2D hidden), AdamW (rest), and Sparse Engram.
 
@@ -889,6 +899,7 @@ class HybridMuonAdamW(Optimizer):
             ns_coeffs=ns_coeffs,
             cautious_wd=cautious_wd,
             state_dtype=optim_state_dtype,
+            ns_bucket_bytes=ns_bucket_bytes,
         )
 
     def state_dict(self) -> dict[str, Any]:
@@ -1177,7 +1188,26 @@ class HybridMuonAdamW(Optimizer):
                 key = (p.device, p.dtype, p.shape[0], p.shape[1])
             buckets[key].append((p, split_n))
 
-        for (_, p_dtype, sub_rows, n_cols), members in buckets.items():
+        # Optional cap on the matrices stacked per NS call: a shape bucket becomes several consecutive calls, each at
+        # most ns_bucket_bytes of fp32 update (a parameter is atomic). Same math per matrix, bounded transient.
+        sub_buckets: list[tuple[tuple[torch.device, torch.dtype, int, int], list[tuple[torch.nn.Parameter, int]]]] = []
+        for key, all_members in buckets.items():
+            if self.ns_bucket_bytes is None:
+                sub_buckets.append((key, all_members))
+                continue
+            cur: list[tuple[torch.nn.Parameter, int]] = []
+            cur_bytes = 0
+            for member in all_members:
+                nbytes = member[0].numel() * 4
+                if cur and cur_bytes + nbytes > self.ns_bucket_bytes:
+                    sub_buckets.append((key, cur))
+                    cur, cur_bytes = [], 0
+                cur.append(member)
+                cur_bytes += nbytes
+            if cur:
+                sub_buckets.append((key, cur))
+
+        for (_, p_dtype, sub_rows, n_cols), members in sub_buckets:
             # Every chunk of a bucket has the same shape, hence the same Moonlight scale.
             scale = 0.2 * math.sqrt(max(sub_rows, n_cols))
             chunk_list: list[torch.Tensor] = []
