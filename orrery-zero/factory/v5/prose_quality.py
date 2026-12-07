@@ -34,19 +34,29 @@ Sources (checked against huggingface/datatrove main, src/datatrove/pipeline/filt
     qa), all ``english`` thresholds, the per-family ``max_bytes``, and every ``exempt`` setting.
 
 Code spans are never a reason to keep a document. In qa, textbooks and papers (web_rule, wiki and books_pd remove
-nothing), closed fenced blocks (an opener of three or more backticks or tildes at a line start, closed by a line of
-the same character with at least as many marks; an unclosed fence removes nothing) and ``<pre>`` elements are removed
-from the PROSE statistics, whatever they contain. Inline ``<code>``, indented blocks and math are never removed. A
-document with removed spans then has to pass:
+nothing), closed fenced blocks (an opener of three or more backticks or tildes indented at most three spaces, as
+CommonMark; a tab or four spaces make an indented line, not a fence; closed by a line of the same character with at
+least as many marks; an unclosed fence removes nothing) and ``<pre>`` elements are removed from the PROSE statistics,
+whatever they contain. Inline ``<code>``, indented blocks and math are never removed. A document with removed spans
+then has to pass, in this order:
+  * the prose remainder (the text outside the spans) must stand on its own: at least
+    ``max(min_words, exempt.min_prose_words)`` words of remainder (else ``prose_too_short``, also for an all-code
+    document). Words inside removed spans never count toward any word floor;
+  * the removed share is capped: more than ``exempt.max_exempt_frac`` of the characters, or more than
+    ``exempt.max_removed_chars`` characters, gives ``exempt_share_too_high``;
   * on the FULL text (spans included): the whole English check (Latin-script and ASCII fractions and the stop-word
     fraction) and all of Gopher repetition (line, paragraph, top 2-4-gram, duplicate 5-10-gram). These are the
     checks the same document would face without fences, so fencing text can only add checks, never remove them
     (Gopher quality is the one exception: code would fail its word statistics);
-  * on the prose remainder (the text outside the spans): at least ``min_prose_words`` words (else
-    ``prose_too_short``, also for an all-code document), then every prose rule: English, Gopher repetition and
-    Gopher quality.
-The removed share of a document is capped per family (``max_exempt_frac``). A document without removed spans is its
-own remainder and gets every prose rule once (Gopher ``min_words`` is its length floor).
+  * on the remainder, every prose rule with the family's own thresholds (``min_words`` included): English, Gopher
+    repetition and Gopher quality.
+A document without removed spans is its own remainder and gets every prose rule once (Gopher ``min_words`` is its
+length floor).
+
+Config: ``ProseConfig`` is strict. The schema must be ``orrery-prose-quality-v2`` and every section (top level,
+``base``, each family, and ``english``/``exempt``/``c4``/``fineweb``/n-gram tables inside them) may hold only known
+keys; an unknown, removed or misspelt key raises ValueError naming it, and every merged profile must hold every
+required key.
 
 Ownership: ``ProseConfig`` is immutable after load (cached profiles must not be mutated); all functions are
 thread-safe and allocate per call. Complexity: linear in text size plus O(words * 9) n-gram scans.
@@ -63,8 +73,8 @@ from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
-SCHEMA = "orrery-prose-quality-v1"
-RULES_VERSION = "prose-quality-4.0.0"
+SCHEMA = "orrery-prose-quality-v2"
+RULES_VERSION = "prose-quality-5.0.0"
 
 FAMILIES = ("web_rule", "wiki", "books_pd", "textbooks", "papers", "qa")
 
@@ -85,6 +95,76 @@ class DocResult(NamedTuple):
     text: str  # cleaned text (C4 line cleaner applied); equals the input when no cleaning is enabled
 
 
+# Allowed keys per config section (ProseConfig refuses anything else, naming the key).
+_TOP_KEYS = frozenset({"schema", "base", "families"})
+_PROFILE_KEYS = frozenset({
+    "c4", "dup_ngram_char_frac", "english", "exempt", "fineweb", "max_bullet_line_frac", "max_bytes",
+    "max_dup_line_char_frac", "max_dup_line_frac", "max_dup_para_char_frac", "max_dup_para_frac",
+    "max_ellipsis_line_frac", "max_ellipsis_ratio", "max_hash_ratio", "max_mean_word_len", "max_words",
+    "min_alpha_word_frac", "min_mean_word_len", "min_stopwords", "min_words", "top_ngram_char_frac"})
+_SECTION_KEYS: dict[str, frozenset[str]] = {
+    "english": frozenset({"min_ascii_frac", "min_latin_frac", "min_stopword_frac"}),
+    "exempt": frozenset({"fenced_code", "max_exempt_frac", "max_removed_chars", "min_prose_words", "pre_blocks"}),
+    "c4": frozenset({"enabled", "doc_phrases", "drop_curly_bracket", "filter_terminal_punct", "line_drop_words",
+                     "line_phrases", "max_word_len", "min_kept_line_frac", "min_sentences", "min_words_per_line",
+                     "remove_citations", "terminal_chars"}),
+    "fineweb": frozenset({"enabled", "max_char_dup_ratio", "max_newline_ratio", "max_short_line_ratio",
+                          "min_line_punct_ratio", "short_line_len", "stop_chars"}),
+    "top_ngram_char_frac": frozenset({"2", "3", "4"}),
+    "dup_ngram_char_frac": frozenset({"5", "6", "7", "8", "9", "10"}),
+}
+# Keys a merged profile must hold (the rule code indexes them directly). c4/fineweb need theirs only when enabled.
+_REQUIRED_SECTION: dict[str, frozenset[str]] = {
+    "english": _SECTION_KEYS["english"],
+    "exempt": _SECTION_KEYS["exempt"],
+    "c4": frozenset({"enabled"}),
+    "fineweb": frozenset({"enabled"}),
+}
+_REQUIRED_WHEN_ENABLED: dict[str, frozenset[str]] = {
+    "c4": frozenset({"doc_phrases", "line_phrases", "max_word_len", "min_kept_line_frac", "min_sentences",
+                     "min_words_per_line", "terminal_chars"}),
+    "fineweb": _SECTION_KEYS["fineweb"],
+}
+
+
+def _check_keys(where: str, d: Any, allowed: frozenset[str]) -> None:
+    if not isinstance(d, Mapping):
+        raise ValueError(f"prose quality config {where} must be an object")
+    for k in d:
+        if k not in allowed:
+            raise ValueError(f"unknown prose quality config key {where}.{k}")
+
+
+def _check_profile_keys(where: str, prof: Any) -> None:
+    _check_keys(where, prof, _PROFILE_KEYS)
+    for sec, allowed in _SECTION_KEYS.items():
+        if sec in prof:
+            _check_keys(f"{where}.{sec}", prof[sec], allowed)
+
+
+def _check_required(where: str, prof: Mapping[str, Any]) -> None:
+    for k in sorted(_PROFILE_KEYS):
+        if k not in prof:
+            raise ValueError(f"prose quality config {where} lacks required key {k}")
+    for sec, need in _REQUIRED_SECTION.items():
+        need = need | (_REQUIRED_WHEN_ENABLED.get(sec, frozenset()) if prof[sec].get("enabled") else frozenset())
+        for k in sorted(need):
+            if k not in prof[sec]:
+                raise ValueError(f"prose quality config {where}.{sec} lacks required key {k}")
+
+
+def validate_config(raw: Any) -> None:
+    """Strict check of a prose quality config (see the module docstring). Raises ValueError naming the key."""
+    _check_keys("(top level)", raw, _TOP_KEYS)
+    if raw.get("schema") != SCHEMA:
+        raise ValueError(f"unexpected prose quality schema {raw.get('schema')!r} (want {SCHEMA!r})")
+    _check_profile_keys("base", raw.get("base"))
+    fams = raw.get("families")
+    _check_keys("families", fams, frozenset(FAMILIES))
+    for fam, over in fams.items():
+        _check_profile_keys(f"families.{fam}", over)
+
+
 def _merge(base: dict[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(base)
     for k, v in over.items():
@@ -101,15 +181,15 @@ class ProseConfig:
     _profiles: dict[str, dict[str, Any]] = field(init=False, repr=False, default_factory=dict)
 
     def __post_init__(self) -> None:
+        validate_config(self.raw)  # also on direct construction, so ProseConfig(raw) is held to the same rules
         for fam, over in self.raw["families"].items():
-            self._profiles[fam] = _merge(self.raw["base"], over)
+            prof = _merge(self.raw["base"], over)
+            _check_required(f"families.{fam} (merged with base)", prof)
+            self._profiles[fam] = prof
 
     @classmethod
     def load(cls, path: Optional[Path] = None) -> "ProseConfig":
-        data = json.loads(Path(path or CONFIG_DIR / "prose_quality.json").read_text(encoding="utf-8"))
-        if data.get("schema") != SCHEMA:
-            raise ValueError(f"unexpected prose quality schema {data.get('schema')!r}")
-        return cls(data)
+        return cls(json.loads(Path(path or CONFIG_DIR / "prose_quality.json").read_text(encoding="utf-8")))
 
     def families(self) -> frozenset[str]:
         return frozenset(self._profiles)
@@ -140,7 +220,7 @@ def _alpha_tokens(text: str) -> list[str]:
 
 # --------------------------------------------------------------------------- code spans (removed from prose stats)
 
-_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*$")
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})[^\n]*$")  # CommonMark: a tab or 4+ spaces is an indented line
 _PRE_TAG = re.compile(r"<pre\b[^>]{0,500}>|</pre\s*>", re.I)
 
 
@@ -207,11 +287,12 @@ def split_exempt(text: str, ex: Mapping[str, Any]) -> ExemptSplit:
     if ex.get("fenced_code") and ("```" in cur or "~~~" in cur):
         lines = cur.split("\n")
         keep = [True] * len(lines)
+        last = len(lines) - 1
         for a, b in _fenced_spans(lines):
             spans += 1
             for k in range(a, b + 1):
                 keep[k] = False
-                removed += len(lines[k]) + 1
+                removed += len(lines[k]) + (k < last)  # its newline, when it has one
         cur = "\n".join(ln for ln, kp in zip(lines, keep) if kp)
     if ex.get("pre_blocks") and "<" in cur:
         found = _pre_spans(cur)
@@ -496,13 +577,19 @@ def _prepare(text: str, p: Mapping[str, Any]) -> _Prep:
     return _Prep(sp, len(words_of(sp.prose)))
 
 
+def prose_floor(p: Mapping[str, Any]) -> int:
+    """Words the prose remainder of a document with removed spans needs: the family's ``min_words`` or
+    ``exempt.min_prose_words``, whichever is larger (code words never count)."""
+    return max(int(p["min_words"]), int(p["exempt"]["min_prose_words"]))
+
+
 def _english_prepared(text: str, prep: _Prep, p: Mapping[str, Any]) -> Result:
-    """With removed spans: the remainder needs ``min_prose_words`` words, the FULL text must pass the whole English
-    check, then the remainder must pass it too. Without removed spans the text is checked once."""
+    """With removed spans: the remainder needs ``prose_floor`` words, the FULL text must pass the whole English check,
+    then the remainder must pass it too. Without removed spans the text is checked once."""
     if not prep.split.exempt_chars:
         return english_check(text, p["english"])
     st: Stats = {"prose_words": prep.prose_words}
-    if prep.prose_words < p["exempt"]["min_prose_words"]:
+    if prep.prose_words < prose_floor(p):
         return False, "prose_too_short", st
     ok, reason, full = english_check(text, p["english"])
     st["full"] = full
@@ -520,28 +607,44 @@ def english_for_document(text: str, p: Mapping[str, Any]) -> Result:
 
 # --------------------------------------------------------------------------- document driver
 
+def _share_too_high(text: str, sp: ExemptSplit, ex: Mapping[str, Any]) -> bool:
+    """Removed share over ``max_exempt_frac`` of the characters, or more than ``max_removed_chars`` characters
+    (either limit may be null = off)."""
+    frac, cap_chars = ex["max_exempt_frac"], ex["max_removed_chars"]
+    if frac is not None and sp.exempt_chars / len(text) > frac:
+        return True
+    return cap_chars is not None and sp.exempt_chars > cap_chars
+
+
 def evaluate_document(text: str, family: str, cfg: ProseConfig) -> DocResult:
-    """Order: word-count bounds -> span removal -> removed-share cap -> English (remainder size, full text,
-    remainder) -> full-text Gopher repetition (only when spans were removed) -> on the prose remainder: Gopher
-    repetition, Gopher quality -> C4 (edits the text) -> FineWeb on the C4-edited text. With no removed span the
-    remainder is the raw text, which gives the datatrove examples/fineweb.py order for web_rule. First failing rule
-    decides; nothing in a removed span can make a document pass."""
+    """Order: upper word bound (all words) -> span removal -> without removed spans: ``min_words`` on the text; with
+    them: remainder floor (``prose_floor``, prose words only: ``prose_too_short``), then the removed-share caps
+    (``exempt_share_too_high``) -> English (full text, then remainder) -> full-text Gopher repetition (only when
+    spans were removed) -> on the prose remainder: Gopher repetition, Gopher quality (family thresholds) -> C4 (edits
+    the text) -> FineWeb on the C4-edited text. With no removed span the remainder is the raw text, which gives the
+    datatrove examples/fineweb.py order for web_rule. First failing rule decides; nothing in a removed span can make
+    a document pass."""
     p = cfg.profile(family)
     ex = p["exempt"]
     stats: Stats = {"family": family, "chars_in": len(text)}
     total_words = len(words_of(text))
     stats["words_total"] = total_words
-    if total_words < p["min_words"]:
-        return DocResult(False, "gopher_too_few_words", stats, text)
     if total_words > p["max_words"]:
         return DocResult(False, "gopher_too_many_words", stats, text)
     prep = _prepare(text, p)
     sp = prep.split
     stats["exempt_chars"] = sp.exempt_chars
     stats["exempt_spans"] = sp.spans
-    cap = ex.get("max_exempt_frac")
-    if cap is not None and text and sp.exempt_chars / len(text) > cap:
-        return DocResult(False, "exempt_share_too_high", stats, text)
+    stats["prose_words"] = prep.prose_words
+    if not sp.exempt_chars:
+        if total_words < p["min_words"]:
+            return DocResult(False, "gopher_too_few_words", stats, text)
+    else:
+        if prep.prose_words < prose_floor(p):  # before the share cap: an all-code document is prose_too_short
+            return DocResult(False, "prose_too_short", stats, text)
+        stats["exempt_frac"] = round(sp.exempt_chars / len(text), 4)
+        if _share_too_high(text, sp, ex):
+            return DocResult(False, "exempt_share_too_high", stats, text)
     ok, reason, st = _english_prepared(text, prep, p)
     stats["english"] = st
     if not ok:
@@ -549,8 +652,8 @@ def evaluate_document(text: str, family: str, cfg: ProseConfig) -> DocResult:
     checks = []
     if sp.exempt_chars:
         checks.append(("repetition_full", lambda: gopher_repetition(text, p)))  # spans included
-    qp = {**p, "min_words": 0} if sp.exempt_chars else p  # min_prose_words already bounds the remainder
-    checks += [("repetition", lambda: gopher_repetition(sp.prose, p)), ("quality", lambda: gopher_quality(sp.prose, qp))]
+    # The remainder gets the family's own thresholds, min_words included (never zeroed).
+    checks += [("repetition", lambda: gopher_repetition(sp.prose, p)), ("quality", lambda: gopher_quality(sp.prose, p))]
     for name, fn in checks:
         ok, reason, st = fn()
         stats[name] = st

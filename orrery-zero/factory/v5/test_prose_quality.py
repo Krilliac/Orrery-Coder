@@ -46,6 +46,19 @@ def prof(fam):
     return CFG.profile(fam)
 
 
+def _nocap_cfg():
+    """The live config with both removed-share caps off in the three code families, so a test can reach the rule
+    that comes after the cap."""
+    raw = copy.deepcopy(dict(CFG.raw))
+    for fam in ("qa", "textbooks", "papers"):
+        raw["families"][fam]["exempt"]["max_exempt_frac"] = None
+        raw["families"][fam]["exempt"]["max_removed_chars"] = None
+    return pq.ProseConfig(raw)
+
+
+NOCAP = _nocap_cfg()
+
+
 # ---- Gopher quality ----------------------------------------------------------------------------
 
 def test_quality_keep_and_word_bounds():
@@ -236,9 +249,11 @@ def test_indented_code_is_never_exempt_but_fenced_is_in_qa():
     assert pq.split_exempt(fenced, prof("qa")["exempt"])[1] > 0
     assert pq.split_exempt(fenced, prof("wiki")["exempt"])[1] == 0
     assert pq.evaluate_document(intro + "```python\n" + "\n".join(lines[:4]) + "\n```\n", "qa", CFG).keep
-    # 30 near-identical lines in the fence: the full-text repetition rules still see them (code never helps)
-    res = pq.evaluate_document(fenced, "qa", CFG)
+    # 30 near-identical lines in the fence: the full-text repetition rules still see them (code never helps);
+    # with the caps on, the 0.7 share cap drops it first
+    res = pq.evaluate_document(fenced, "qa", NOCAP)
     assert not res.keep and res.reason.startswith("rep_"), res.reason
+    assert pq.evaluate_document(fenced, "qa", CFG).reason == "exempt_share_too_high"
 
 
 def test_papers_math_is_not_exempt_and_inline_math_prose_is_kept():
@@ -309,8 +324,8 @@ def test_config_fingerprint_changes_with_thresholds():
 # ---- licence -----------------------------------------------------------------------------------
 
 LIC_TABLE = [
-    ("cc-by-sa-4.0", "share_alike_text"), ("CC BY-SA 3.0", "share_alike_text"), ("gfdl", "share_alike_text"),
-    ("GFDL-1.3", "share_alike_text"), ("odc-by", "attribution"), ("ODC-By-1.0", "attribution"),
+    ("cc-by-sa-4.0", "share_alike_text"), ("CC BY-SA 3.0", "share_alike_text"), ("gfdl", "unknown"),
+    ("GFDL-1.3", "share_alike_text"), ("odc-by", "unknown"), ("ODC-By-1.0", "attribution"),
     ("public domain", "public_domain"), ("cc0-1.0", "public_domain"), ("CC0", "public_domain"), ("pd", "public_domain"),
     ("cc-by-4.0", "attribution"), ("CC BY 4.0", "attribution"), ("cc-by", "attribution"),
     ("apache-2.0", "permissive"), ("mit", "permissive"), ("BSD-3-Clause", "permissive"),
@@ -318,8 +333,11 @@ LIC_TABLE = [
     ("gpl-3.0", "copyleft"), ("AGPL-3.0", "copyleft"), ("LGPL-2.1", "copyleft"), ("GPLv2", "copyleft"),
     ("CC0 1.0 Universal", "public_domain"), ("Creative Commons Attribution 4.0 International", "attribution"),
     ("Creative Commons Attribution-ShareAlike 4.0", "share_alike_text"), ("cc-by-4.0-international", "attribution"),
-    ("ODC-ODbL-1.0", "copyleft"), ("BSL", "unknown"), ("BSL-1.0", "permissive"), ("Boost Software License", "permissive"),
-    ("CC-BY-SA-3.0 AND GFDL", "share_alike_text"), ("CC BY-SA 3.0 and GFDL", "share_alike_text"),
+    ("ODC-ODbL-1.0", "copyleft"), ("BSL", "unknown"), ("BSL-1.0", "permissive"),
+    ("Boost Software License 1.0", "permissive"), ("Boost Software License", "unknown"),
+    # cycle 4: GFDL is anchored to the versioned SPDX ids, so the bare "GFDL" (and an AND with it) is unknown
+    ("CC-BY-SA-3.0 AND GFDL", "unknown"), ("CC BY-SA 3.0 and GFDL", "unknown"),
+    ("CC-BY-SA-3.0 AND GFDL-1.3", "share_alike_text"), ("CC BY-SA 3.0 and GFDL-1.2-or-later", "share_alike_text"),
     ("CC-BY-SA-3.0 OR GFDL-1.3", "share_alike_text"), ("not public domain", "unknown"),
     ("GPL-3.0; parts public domain", "copyleft"), ("MIT OR GPL-2.0", "permissive"), ("(MIT OR Apache-2.0) AND CC-BY-4.0", "permissive"),
     ("Apache-2.0 AND GPL-3.0-only", "copyleft"), ("BSD-3-Clause AND GPL-2.0", "copyleft"),
@@ -336,7 +354,8 @@ def test_licence_normalizer_text(raw, cls):
 
 def test_licence_code_kind_keeps_sharealike_as_copyleft():
     assert normalize_licence("cc-by-sa-4.0", "code") == "copyleft"
-    assert normalize_licence("gfdl", "code") == "copyleft"
+    assert normalize_licence("GFDL-1.3", "code") == "copyleft"
+    assert normalize_licence("gfdl", "code") == "unknown"  # not a versioned SPDX id
     assert normalize_licence("mit", "code") == "permissive"
     with pytest.raises(ValueError):
         normalize_licence("mit", "audio")
@@ -349,7 +368,8 @@ def test_licence_decisions():
     assert lp.decide("cc-by-nc-4.0").decision == "drop"
     assert lp.decide("weird").decision == "quarantine"
     assert lp.decide("cc0-1.0").attribution_required is False
-    assert lp.decide("odc-by").decision == "allow"
+    assert lp.decide("ODC-By-1.0").decision == "allow"
+    assert lp.decide("odc-by").decision == "quarantine"  # only ODC-By-1.0 and its long name are attribution
 
 
 def test_shared_v4_policy_unchanged():
@@ -454,11 +474,12 @@ def test_b1_wiki_and_books_have_no_fence_exemption():
 def test_b1_exempt_share_cap():
     code = chr(10).join(f"x{i} = foo(bar[{i}], {{'a': [{i}, 3]}});" for i in range(400))
     text = prose(25) + chr(10) + "```" + chr(10) + code + chr(10) + "```"
-    res = pq.evaluate_document(text, "textbooks", CFG)
-    assert not res.keep and res.reason == "exempt_share_too_high"
-    # qa has no cap: the 25-sentence remainder passes every prose rule on its own, and the full text passes the
-    # script and repetition checks, so the post stays (the code is not what keeps it)
-    assert pq.evaluate_document(text, "qa", CFG).keep
+    for fam in ("textbooks", "papers", "qa"):  # cycle 4: qa has the same 0.7 cap
+        res = pq.evaluate_document(text, fam, CFG)
+        assert not res.keep and res.reason == "exempt_share_too_high", (fam, res.reason)
+    # without the caps the 25-sentence remainder passes every prose rule on its own, and the full text passes the
+    # script and repetition checks (the code is not what keeps it): the cap alone drops it
+    assert pq.evaluate_document(text, "qa", NOCAP).keep
 
 
 def test_b1_full_text_script_check_sees_removed_spans():
@@ -468,8 +489,9 @@ def test_b1_full_text_script_check_sees_removed_spans():
     for fam in ("qa", "textbooks", "papers"):
         sp = pq.split_exempt(text, prof(fam)["exempt"])
         assert sp.prose.strip() == GOODP and pq.english_check(sp.prose, prof(fam)["english"])[0]
-    res = pq.evaluate_document(text, "qa", CFG)
+    res = pq.evaluate_document(text, "qa", NOCAP)
     assert not res.keep and res.reason == "english_non_latin", res.reason
+    assert not pq.evaluate_document(text, "qa", CFG).keep
     assert pq.english_for_document(text, prof("qa"))[1] == "english_non_latin"
 
 
@@ -551,7 +573,7 @@ def test_licence_gate_requires_url_and_source_id():
     from v5.prose_gates import ProseLicenceGate
     chain = _gate_chain(ProseLicenceGate(LicencePolicyV5.load()))
     ctx = RunContext()
-    for lic in ("cc-by-sa-4.0", "cc-by-4.0", "odc-by"):
+    for lic in ("cc-by-sa-4.0", "cc-by-4.0", "ODC-By-1.0"):
         assert chain.run(_row("t", lic, url="u"), ctx).verdict == Verdict.QUARANTINE  # no source id
         assert chain.run(_row("t", lic, id="123"), ctx).verdict == Verdict.QUARANTINE  # bare id is not enough
         assert chain.run(_row("t", lic, url="u", upstream_id="1"), ctx).verdict == Verdict.KEEP
@@ -722,7 +744,7 @@ def test_probe_code_only_answers_drop_in_qa():
             res = pq.evaluate_document(doc, fam, CFG)
             assert not res.keep, (fam, res.stats)
         res = pq.evaluate_document(doc, "qa", CFG)
-        assert res.reason == "prose_too_short" and res.stats["english"]["prose_words"] == 0, res.reason
+        assert res.reason == "prose_too_short" and res.stats["prose_words"] == 0, res.reason
     # the same code is not exempt in web_rule (and fails there as prose)
     assert not pq.evaluate_document("```python" + NL + REAL_CODE + NL + "```", "web_rule", CFG).keep
 
@@ -748,9 +770,11 @@ def test_probe_short_remainder_rules():
     # no removed span: all prose, so every prose rule runs on it
     res = pq.evaluate_document(NL.join(["x = 1;"] * 3 + [f"y{i} = {i};" for i in range(12)]), "qa", CFG)
     assert not res.keep and res.reason.startswith(("gopher_", "english_", "rep_")), res.reason
-    # remainder that is not English: dropped
-    res = pq.evaluate_document(FR_LINES[0] + " " + FR_LINES[1] + NL + "```" + NL + code + NL + "```", "qa", CFG)
+    # remainder that is not English: dropped (by the share cap first with the caps on)
+    fr_doc = FR_LINES[0] + " " + FR_LINES[1] + NL + "```" + NL + code + NL + "```"
+    res = pq.evaluate_document(fr_doc, "qa", NOCAP)
     assert not res.keep and res.reason.startswith("english_"), res.reason
+    assert not pq.evaluate_document(fr_doc, "qa", CFG).keep
 
 
 def _gutenberg_like() -> str:
@@ -792,20 +816,23 @@ def test_probe_full_text_checks_see_exempt_spans():
     code = NL.join(f"msg{i} = say(\"{CY_LINE}\");" for i in range(20))
     doc = GOODP + NL + "```" + NL + code + NL + "```"
     assert pq.split_exempt(doc, prof("qa")["exempt"]).prose.strip() == GOODP
-    res = pq.evaluate_document(doc, "qa", CFG)
+    res = pq.evaluate_document(doc, "qa", NOCAP)
     assert not res.keep and res.reason == "english_non_latin", res.reason
+    assert not pq.evaluate_document(doc, "qa", CFG).keep
     # repeated lines inside an exempt fence still count for the full-text repetition rules
     rep = NL.join([f"x{i} = f({i});" for i in range(10)] + ["log(value);"] * 40)
     doc = GOODP + " " + GOODP + NL + "```" + NL + rep + NL + "```"
-    res = pq.evaluate_document(doc, "qa", CFG)
+    res = pq.evaluate_document(doc, "qa", NOCAP)
     assert not res.keep and res.reason.startswith("rep_dup_line"), res.reason
+    assert not pq.evaluate_document(doc, "qa", CFG).keep
 
 
 def test_exempt_config_has_no_code_line_heuristic():
     for fam in pq.FAMILIES:
-        assert set(prof(fam)["exempt"]) == {"fenced_code", "max_exempt_frac", "min_prose_words", "pre_blocks"}, fam
+        assert set(prof(fam)["exempt"]) == {"fenced_code", "max_exempt_frac", "max_removed_chars", "min_prose_words",
+                                            "pre_blocks"}, fam
     assert not hasattr(pq, "is_code_line") and not hasattr(pq, "is_prose_line")
-    assert pq.RULES_VERSION == "prose-quality-4.0.0"
+    assert pq.RULES_VERSION == "prose-quality-5.0.0" and pq.SCHEMA == "orrery-prose-quality-v2"
 
 
 # ---- FineWeb on the C4-edited text (datatrove examples/fineweb.py order) -----------------------------
@@ -974,11 +1001,12 @@ CODE_FAMS = ("qa", "textbooks", "papers")
 
 
 def _relaxed_cfg():
-    """The live config with the removed-share cap off and no document word floor, so a drop has to come from a
+    """The live config with the removed-share caps off and no document word floor, so a drop has to come from a
     content rule (remainder size, English, repetition, quality), not from the cap or the length bound."""
     raw = copy.deepcopy(dict(CFG.raw))
     for fam in CODE_FAMS:
         raw["families"][fam]["exempt"]["max_exempt_frac"] = None
+        raw["families"][fam]["exempt"]["max_removed_chars"] = None
         raw["families"][fam]["min_words"] = 1
     return pq.ProseConfig(raw)
 
@@ -1319,12 +1347,12 @@ LIC_TABLE_C3 = [('(MIT OR Apache-2.0) AND CC-BY-4.0', 'permissive'), ('MIT AND C
     ('Creative Commons - Attribution - https://creativecommons.org/licenses/by-nc/4.0/', 'restricted_nc_nd'),
     ('Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/', 'share_alike_text'),
     ('Public Domain Dedication and License', 'public_domain'),
-    ('Open Data Commons Attribution License', 'attribution'), ('odc-by', 'attribution'), ('ODbL', 'copyleft'),
+    ('Open Data Commons Attribution License', 'attribution'), ('odc-by', 'unknown'), ('ODbL', 'copyleft'),
     ('cc-by-sa-4.0 WITH Classpath-exception-2.0', 'share_alike_text'),
     ('MIT AND (CC-BY-4.0 OR CC-BY-NC-4.0)', 'permissive'), ('MIT OR CC-BY-4.0', 'attribution'),
     ('CC-BY-4.0 OR MIT', 'attribution'), ('MIT-0', 'permissive'), ('Unlicense', 'public_domain'),
     ('WTFPL', 'permissive'), ('Apache', 'unknown'), ('apache-whatever-proprietary', 'unknown'),
-    ('bsdlike-proprietary', 'unknown'), ('boost-nc', 'restricted_nc_nd'), ('BSD-4-Clause', 'permissive'),
+    ('bsdlike-proprietary', 'unknown'), ('boost-nc', 'restricted_nc_nd'), ('BSD-4-Clause', 'unknown'),
     ('BSD-Protection', 'unknown'), ('x11-distribute-modifications-variant', 'unknown'),
     ('zlib-acknowledgement', 'unknown'), ('ISC AND CC-BY-NC-4.0', 'restricted_nc_nd'),
     ('Apache-2.0 WITH Classpath-exception-2.0 AND CC-BY-NC-4.0', 'restricted_nc_nd'),
@@ -1334,3 +1362,510 @@ LIC_TABLE_C3 = [('(MIT OR Apache-2.0) AND CC-BY-4.0', 'permissive'), ('MIT AND C
 @pytest.mark.parametrize("raw,cls", LIC_TABLE_C3)
 def test_c3_reviewer_licence_table(raw, cls):
     assert normalize_licence(raw, "text") == cls
+
+
+# ---- review cycle 4: the remainder stands on its own, capped code share, anchored licence ids, strict config ----
+
+PROSE37 = ("The method of the study was to look at how the students and the teachers worked with the new tools in the "
+           "class, and what they said about it after the term had come to an end.")
+P75 = ("The aim of this paper is to show that the new model of river flow can be fitted with a small set of data, and "
+       "that it gives a good account of how the water level rises in the wet season. We test it on three sites in the "
+       "north, where the records go back to the early part of the last century, and we find that the fit is close at "
+       "each of them.")
+# a stop-word-poor English remainder (passes Gopher quality and repetition, fails the English stop-word fraction)
+LOW_STOP = ("Install numpy, pandas, scipy, matplotlib, seaborn and sklearn using pip; then import numpy, check "
+            "versions, rerun notebooks, compare outputs, plot residuals, save figures, commit changes, push branches, "
+            "open pull requests, request reviews, merge carefully.")
+HEX2000 = ("```" + NL + NL.join(" ".join(f"0x{(i * 16 + j) * 2654435761 % (1 << 32):08x}" for j in range(8))
+                               for i in range(2000)) + NL + "```" + NL)
+ALL_CODE = ("```python" + NL + NL.join(f"value_{i} = compute(alpha_{i}, beta_{i})" for i in range(80)) + NL + "```"
+            + NL)
+
+
+def _numfence(n, per=6, start=100):
+    nums = [str(start + i) for i in range(n)]
+    return "```" + NL + NL.join(" ".join(nums[i:i + per]) for i in range(0, n, per)) + NL + "```" + NL
+
+
+def _share(doc, fam="qa"):
+    return pq.split_exempt(doc, prof(fam)["exempt"]).exempt_chars / len(doc)
+
+
+# -- B1: the remainder must reach max(min_words, min_prose_words) prose words and pass every prose rule
+
+def test_c4_b1_textbooks_remainder_needs_the_family_floor():
+    assert len(pq.words_of(PROSE37)) == 37 and pq.prose_floor(prof("textbooks")) == 100
+    doc = PROSE37 + NL + NL + _numfence(70)
+    assert len(pq.words_of(doc)) >= 100  # the 70 numbers would lift it over 100: code words never count
+    res = pq.evaluate_document(doc, "textbooks", CFG)
+    assert not res.keep and res.reason == "prose_too_short" and res.stats["prose_words"] == 37, res.reason
+    assert pq.english_for_document(doc, prof("textbooks"))[1] == "prose_too_short"  # the English gate agrees
+    # the same input plus enough real prose to reach 100 words: kept
+    more = PROSE37 + " " + PRIDE
+    assert len(pq.words_of(more)) >= 100
+    res = pq.evaluate_document(more + NL + NL + _numfence(70), "textbooks", CFG)
+    assert res.keep, res.reason
+
+
+def test_c4_b1_papers_remainder_needs_the_family_floor():
+    assert len(pq.words_of(P75)) == 75 and pq.prose_floor(prof("papers")) == 200
+    doc = P75 + NL + NL + _numfence(150, 10, 1000)
+    assert len(pq.words_of(doc)) >= 200
+    res = pq.evaluate_document(doc, "papers", CFG)
+    assert not res.keep and res.reason == "prose_too_short", res.reason
+    assert pq.prose_floor(prof("qa")) == 20  # qa: min_words 10, min_prose_words 20
+
+
+def test_c4_b1_remainder_quality_uses_the_family_min_words(monkeypatch):
+    seen = []
+    real = pq.gopher_quality
+
+    def spy(text, p):
+        seen.append((text, p["min_words"]))
+        return real(text, p)
+
+    monkeypatch.setattr(pq, "gopher_quality", spy)
+    more = PROSE37 + " " + PRIDE
+    doc = more + NL + NL + _numfence(70)
+    assert pq.evaluate_document(doc, "textbooks", CFG).keep
+    assert seen == [(pq.split_exempt(doc, prof("textbooks")["exempt"]).prose, 100)]  # never zeroed
+
+
+# -- B3: qa share cap 0.7 and the absolute max_removed_chars cap in all three families
+
+def test_c4_b3_qa_share_cap_and_hexdump():
+    assert prof("qa")["exempt"]["max_exempt_frac"] == 0.7
+    for fam in CODE_FAMS:
+        assert prof(fam)["exempt"]["max_removed_chars"] == 20000, fam
+    doc = S20 + NL + NL + HEX2000
+    res = pq.evaluate_document(doc, "qa", CFG)
+    assert not res.keep and res.reason == "exempt_share_too_high", res.reason
+
+
+def test_c4_b3_absolute_removed_chars_cap():
+    doc = prose(160, seed=5) + NL + NL + _numfence(3600, 8, 100000)
+    sp = pq.split_exempt(doc, prof("textbooks")["exempt"])
+    assert sp.exempt_chars > 20000 and sp.exempt_chars / len(doc) <= 0.7  # only the absolute cap applies
+    for fam in CODE_FAMS:
+        res = pq.evaluate_document(doc, fam, CFG)
+        assert not res.keep and res.reason == "exempt_share_too_high", (fam, res.reason)
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["families"]["textbooks"]["exempt"]["max_removed_chars"] = None
+    assert pq.evaluate_document(doc, "textbooks", pq.ProseConfig(raw)).keep
+    # boundary: exactly max_removed_chars passes, one character more drops
+    small = S20 + NL + "```" + NL + NL.join(f"v{i} = q({i});" for i in range(8)) + NL + "```"
+    removed = pq.split_exempt(small, prof("qa")["exempt"]).exempt_chars
+    assert pq.evaluate_document(small, "qa", CFG).keep
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["families"]["qa"]["exempt"]["max_removed_chars"] = removed
+    assert pq.evaluate_document(small, "qa", pq.ProseConfig(raw)).keep
+    raw["families"]["qa"]["exempt"]["max_removed_chars"] = removed - 1
+    assert pq.evaluate_document(small, "qa", pq.ProseConfig(raw)).reason == "exempt_share_too_high"
+
+
+def test_c4_share_cap_boundary():
+    base = PROSE37 + " " + PRIDE + NL + NL
+    lo = base + _numfence(246, 6, 1000)
+    assert 0.655 < _share(lo) < 0.695
+    hi = next(d for d in (base + _numfence(n, 6, 1000) for n in range(250, 400, 2)) if _share(d) > 0.705)
+    assert _share(hi) < 0.745
+    for fam in ("qa", "textbooks"):
+        assert pq.evaluate_document(lo, fam, CFG).keep, fam
+        res = pq.evaluate_document(hi, fam, CFG)
+        assert not res.keep and res.reason == "exempt_share_too_high", (fam, res.reason)
+        assert pq.evaluate_document(hi, fam, NOCAP).keep, fam  # the cap alone drops it
+
+
+@pytest.mark.parametrize("fam", ["qa", "textbooks", "papers"])
+def test_c4_reason_order_prose_too_short_before_share_cap(fam):
+    # an all-code document, or a too-short remainder under a huge fence: prose_too_short, whatever the share
+    for doc in (ALL_CODE, "This is the fix for it." + NL + HEX2000):
+        assert _share(doc, fam) > 0.7
+        res = pq.evaluate_document(doc, fam, CFG)
+        assert not res.keep and res.reason == "prose_too_short", (fam, res.reason)
+    # enough prose for the family, too much code: exempt_share_too_high
+    doc = prose(25) + NL + HEX2000
+    assert len(pq.words_of(pq.split_exempt(doc, prof(fam)["exempt"]).prose)) >= pq.prose_floor(prof(fam))
+    res = pq.evaluate_document(doc, fam, CFG)
+    assert not res.keep and res.reason == "exempt_share_too_high", (fam, res.reason)
+
+
+# -- English: remainder, full-text ASCII, Latin threshold
+
+def test_c4_remainder_english_is_checked_on_its_own():
+    doc = LOW_STOP + NL + NL + "```" + NL + prose(6, seed=31) + NL + "```" + NL
+    e = prof("qa")["english"]
+    assert pq.english_check(doc, e)[0]  # the full text (stop-word rich fence included) passes
+    assert pq.english_check(LOW_STOP, e)[1] == "english_stopword_frac"
+    assert pq.gopher_quality(LOW_STOP, prof("qa"))[0] and pq.gopher_repetition(LOW_STOP, prof("qa"))[0]
+    res = pq.evaluate_document(doc, "qa", CFG)
+    assert not res.keep and res.reason == "english_stopword_frac", res.reason
+    assert pq.english_for_document(doc, prof("qa"))[1] == "english_stopword_frac"
+
+
+def test_c4_full_text_ascii_rule_sees_removed_spans():
+    base = PROSE37 + " " + PRIDE
+    box = "```" + NL + NL.join(chr(0x2500) * k + chr(0x2524) for k in range(1, 30)) + NL + "```" + NL
+    doc = base + NL + NL + box
+    assert pq.evaluate_document(base, "qa", CFG).keep
+    ok, reason, st = pq.english_check(doc, prof("qa")["english"])
+    assert reason == "english_non_ascii" and st["latin_frac"] == 1.0
+    res = pq.evaluate_document(doc, "qa", CFG)
+    assert not res.keep and res.reason == "english_non_ascii", res.reason
+
+
+def test_c4_latin_threshold_is_the_configured_one():
+    e = prof("qa")["english"]
+    cyr = "".join(chr(c) for c in (0x43C, 0x438, 0x440, 0x430))
+    text = "the cat sat on the mat and it was happy with that " * 4 + (cyr + " ") * 12
+    ok, reason, st = pq.english_check(text, e)
+    assert not ok and reason == "english_non_latin" and 0.7 < st["latin_frac"] < 0.8, st
+
+
+# -- fences and <pre>
+
+def test_c4_fence_opener_indent_and_closer_length():
+    tab = chr(9)
+    assert pq._fenced_spans(["    ```", "x", "```"]) == []  # 4 spaces: an indented line, not a fence
+    assert pq._fenced_spans([tab + "```", "x", "```"]) == []  # a tab is 4 columns
+    assert pq._fenced_spans(["   ```", "x", "```"]) == [(0, 2)]  # up to 3 spaces is a fence
+    assert pq._fenced_spans(["```", "x", "````"]) == [(0, 2)]  # a longer closer closes
+    assert pq._fenced_spans(["~~~~", "x", "~~~~~"]) == [(0, 2)]
+    assert pq._fenced_spans(["````", "x", "```"]) == []  # a shorter one does not
+    doc = S20 + NL + "    ```" + NL + "v = q(1);" + NL + "    ```"
+    assert pq.split_exempt(doc, prof("qa")["exempt"]).exempt_chars == 0
+
+
+def test_c4_removed_chars_count_and_pre_newline():
+    ex = prof("qa")["exempt"]
+    fence = "```" + NL + "x" + NL + "```"
+    assert pq.split_exempt(fence, ex).exempt_chars == len(fence) == 9  # no trailing newline: nothing extra
+    assert pq.split_exempt("a" + NL + fence, ex).exempt_chars == 9
+    assert pq.split_exempt(fence + NL + "b", ex).exempt_chars == 10
+    assert pq.split_exempt("a" + NL + fence + NL, ex).exempt_chars == 10
+    sp = pq.split_exempt("one<pre>x y</pre>two", ex)
+    assert sp.prose == "one" + NL + "two" and sp.exempt_chars == len("<pre>x y</pre>")
+    assert pq.words_of(sp.prose) == ["one", "two"]  # the words on either side stay apart
+
+
+# -- B4: strict config
+
+def _cycle3_style_raw():
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["schema"] = "orrery-prose-quality-v1"
+    raw["base"]["exempt"] = {"code_dominant_min_frac": 0.5, "fenced_code": False, "max_exempt_frac": None,
+                             "max_line_len": 1000, "min_ascii_letter_frac": 0.9, "min_code_line_frac": 0.5,
+                             "min_prose_words": 20, "pre_blocks": False, "prose_line_min_alpha_frac": 0.8,
+                             "prose_line_min_tokens": 6}
+    del raw["families"]["qa"]["exempt"]["max_exempt_frac"]
+    return raw
+
+
+def test_c4_b4_old_and_misspelt_prose_configs_are_refused(tmp_path):
+    old = tmp_path / "prose_quality_cycle3.json"
+    old.write_text(json.dumps(_cycle3_style_raw()), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema"):
+        pq.ProseConfig.load(old)
+    relabelled = _cycle3_style_raw()
+    relabelled["schema"] = pq.SCHEMA
+    with pytest.raises(ValueError, match="code_dominant_min_frac"):
+        pq.ProseConfig(relabelled)
+    for where, key in (("base", "code_dominant_min_frac"), ("qa", "min_code_line_frac"),
+                       ("textbooks", "prose_line_min_tokens")):
+        raw = copy.deepcopy(dict(CFG.raw))
+        (raw["base"] if where == "base" else raw["families"][where])["exempt"][key] = 0.5
+        with pytest.raises(ValueError, match=key):
+            pq.ProseConfig(raw)
+    typo = copy.deepcopy(dict(CFG.raw))
+    typo["families"]["qa"]["min_stopword_frac_typo"] = 0.9
+    path = tmp_path / "prose_quality_typo.json"
+    path.write_text(json.dumps(typo), encoding="utf-8")
+    with pytest.raises(ValueError, match="min_stopword_frac_typo"):
+        pq.ProseConfig.load(path)
+    for mutate, key in ((lambda r: r["base"]["english"].__setitem__("min_latin_fract", 0.9), "min_latin_fract"),
+                        (lambda r: r["families"].__setitem__("novels", {}), "novels"),
+                        (lambda r: r.__setitem__("extra", 1), "extra"),
+                        (lambda r: r["base"]["top_ngram_char_frac"].__setitem__("5", 0.1), "top_ngram_char_frac.5"),
+                        (lambda r: r["families"]["web_rule"]["fineweb"].__setitem__("min_line_punct", 0.1),
+                         "min_line_punct"),
+                        (lambda r: r["base"]["exempt"].pop("max_removed_chars"), "max_removed_chars")):
+        raw = copy.deepcopy(dict(CFG.raw))
+        mutate(raw)
+        with pytest.raises(ValueError, match=key):
+            pq.ProseConfig(raw)
+    assert pq.ProseConfig(copy.deepcopy(dict(CFG.raw))).sha256() == CFG.sha256()
+
+
+def test_c4_b4_licence_policy_is_strict(tmp_path):
+    import v5.licence_v5 as lv
+    lp = LicencePolicyV5.load()
+    assert lv.NORMALIZER_VERSION == "5" and lp.raw["normalizer_version"] == "5"
+    old = copy.deepcopy(dict(lp.raw))
+    old["normalizer_version"] = "3"
+    path = tmp_path / "licence_policy_v3.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    with pytest.raises(ValueError, match="normalizer_version"):
+        LicencePolicyV5.load(path)
+    with pytest.raises(ValueError, match="normalizer_version"):
+        LicencePolicyV5(old)
+    for mutate, key in ((lambda r: r.__setitem__("permisive_ids", ["GPL-3.0"]), "permisive_ids"),
+                        (lambda r: r.pop("normalizer_version"), "normalizer_version"),
+                        (lambda r: r.__setitem__("schema", "orrery-licence-policy-v4"), "schema"),
+                        (lambda r: r["classes"].__setitem__("share_alike", {"decision": "allow",
+                                                                            "attribution_required": True}),
+                         "share_alike"),
+                        (lambda r: r["classes"]["unknown"].__setitem__("decison", "allow"), "decison"),
+                        (lambda r: r["classes"]["unknown"].__setitem__("decision", "keep"), "decision"),
+                        (lambda r: r["classes"].pop("copyleft"), "copyleft")):
+        raw = copy.deepcopy(dict(lp.raw))
+        mutate(raw)
+        with pytest.raises(ValueError, match=key):
+            LicencePolicyV5(raw)
+
+
+# -- B2: anchored GFDL, ODC-By, public domain (every pattern a full match)
+
+B2_UNKNOWN = ["GFDL-1.3 no redistribution", "GFDL-1.3 all rights reserved", "GFDL proprietary",
+              "fdl1.3 evaluation only", "gfdl-1.3-invariant-sections-research-only", "OpenStreetMap ODC-By proprietary", "pd-research-only",
+              "GFDL", "gfdl", "fdl1.3", "GFDL-1.4", "GFDL-1.3-invariants", "GFDL-1.3-invariant-only", "gfdl13",
+              "GNU Free Documentation License", "GNU Free Documentation License v1.3 proprietary",
+              "odc-by", "ODC-By", "ODC-By-2.0", "OpenStreetMap ODC-By", "odc-by-1.0-research",
+              "cc0-99", "pddl-99", "publicdomain9", "pd self", "public domain research only"]
+
+
+@pytest.mark.parametrize("raw", B2_UNKNOWN)
+def test_c4_b2_extra_words_make_gfdl_odcby_pd_unknown(raw):
+    lp = LicencePolicyV5.load()
+    for kind in ("text", "code"):
+        d = lp.decide(raw, kind)
+        assert (d.cls, d.decision) == ("unknown", "quarantine"), (raw, kind, d.cls)
+
+
+@pytest.mark.parametrize("raw", ["GFDL-1.1", "GFDL-1.2", "GFDL-1.3", "gfdl-1.3", "GFDL-1.1-only", "GFDL-1.2-or-later",
+                                 "GFDL-1.3-invariants-only", "GFDL-1.3-invariants-or-later",
+                                 "GFDL-1.1-no-invariants-only", "GFDL-1.2-no-invariants-or-later",
+                                 "GNU Free Documentation License v1.3", "GNU Free Documentation License v1.2 only",
+                                 "GNU Free Documentation License v1.1 or later - invariants",
+                                 "GNU Free Documentation License v1.3 or later - no invariants"])
+def test_c4_b2_gfdl_spdx_ids_and_long_names(raw):
+    assert normalize_licence(raw, "text") == "share_alike_text"
+    assert normalize_licence(raw, "code") == "copyleft"
+
+
+@pytest.mark.parametrize("raw", ["ODC-By-1.0", "odc-by-1.0", "Open Data Commons Attribution License v1.0",
+                                 "Open Data Commons Attribution License"])
+def test_c4_b2_odcby_id_and_long_name(raw):
+    assert normalize_licence(raw, "text") == normalize_licence(raw, "code") == "attribution"
+
+
+def test_c4_b2_comma_and_semicolon_are_and():
+    assert normalize_licence("MIT, GPL-3.0", "text") == "copyleft"
+    assert normalize_licence("MIT; GPL-3.0", "text") == "copyleft"
+    assert normalize_licence("MIT, CC-BY-4.0", "text") == "permissive"
+    assert "attribution" in LicencePolicyV5.load().decide("MIT, CC-BY-4.0").obligations
+
+
+# -- NITs: permissive ids, CC URL language suffixes, CC versions, non-ASCII and spaced forms
+
+@pytest.mark.parametrize("raw,cls", [
+    ("BSD", "unknown"), ("BSD-1-Clause", "unknown"), ("BSD-3-Clause-Clear", "unknown"), ("BSD-4-Clause", "unknown"),
+    ("Boost Software", "unknown"), ("Boost Software 1.0", "unknown"), ("Boost Software License", "unknown"),
+    ("BSD-2-Clause", "permissive"), ("BSD-3-Clause", "permissive"), ("0BSD", "permissive"),
+    ("BSD Zero Clause License", "permissive"), ('BSD 2-Clause "Simplified" License', "permissive"),
+    ("BSL-1.0", "permissive"), ("Boost Software License 1.0", "permissive")])
+def test_c4_permissive_bsd_and_boost_ids(raw, cls):
+    assert normalize_licence(raw, "text") == cls
+
+
+def test_c4_permissive_id_list_in_json():
+    ids = LicencePolicyV5.load().raw["permissive_ids"]
+    assert {x for x in ids if "bsd" in x.lower()} == {"0BSD", "BSD-2-Clause", "BSD-3-Clause"}
+    assert {x for x in ids if "boost" in x.lower() or x.startswith("BSL")} == {"BSL-1.0"}
+
+
+CC_BY_URL = "https://creativecommons.org/licenses/by/4.0/"
+
+
+@pytest.mark.parametrize("suffix,cls", [
+    ("deed.en", "attribution"), ("legalcode.fr", "attribution"), ("deed.de/", "attribution"),
+    ("deed.zh-hans", "attribution"), ("legalcode.pt_BR", "attribution"),
+    ("deed.nc", "unknown"), ("deed.nd", "unknown"), ("deed.sa", "unknown"), ("legalcode.nd", "unknown"),
+    ("legalcode.nc", "unknown"), ("deed.xx", "unknown"), ("deed.qq", "unknown"), ("deed.en-nc", "unknown"),
+    ("deed.en_nd", "unknown")])
+def test_c4_cc_url_language_suffix(suffix, cls):
+    assert normalize_licence(CC_BY_URL + suffix, "text") == cls
+    sa = normalize_licence("https://creativecommons.org/licenses/by-sa/3.0/" + suffix, "text")
+    assert sa == ("share_alike_text" if cls == "attribution" else "unknown")
+
+
+@pytest.mark.parametrize("raw,cls", [
+    ("cc-by-1.0", "attribution"), ("cc-by-2.0", "attribution"), ("CC BY 2.5", "attribution"),
+    ("cc-by-3.0", "attribution"), ("CC-BY-4.0", "attribution"), ("cc-by-sa-1.0", "share_alike_text"),
+    ("CC BY-SA 2.5", "share_alike_text"), ("https://creativecommons.org/licenses/by/2.5/", "attribution"),
+    ("CC-BY-99", "unknown"), ("cc by 1234", "unknown"), ("cc-by-3.5", "unknown"), ("cc-by-5.0", "unknown"),
+    ("cc-by-4", "unknown"), ("cc-by-40", "unknown"), ("cc-by-sa-4.1", "unknown"),
+    ("https://creativecommons.org/licenses/by/4.1/", "unknown"),
+    ("https://creativecommons.org/licenses/by-sa/5.0/", "unknown")])
+def test_c4_cc_by_versions(raw, cls):
+    assert normalize_licence(raw, "text") == cls
+
+
+@pytest.mark.parametrize("raw", ["M.I.T.", "m i t", "M I T", "M.I.T", "m.i.t", "c c by", "MI" + chr(0x2603) + "T",
+                                 "MIT" + chr(0x2603), "M" + chr(0x301) + "IT", "M" + chr(0x34F) + "IT",
+                                 "Apache" + chr(0x2010) + "2.0", "CC BY" + chr(0x2010) + "SA 4.0"])
+def test_c4_spaced_dotted_and_non_ascii_forms_are_unknown(raw):
+    assert normalize_licence(raw, "text") == "unknown"
+
+
+def test_c4_unicode_dash_before_nc_still_restricts():
+    assert normalize_licence("CC BY" + chr(0x2010) + "NC 4.0", "text") == "restricted_nc_nd"
+
+
+# -- deep nesting and the gate
+
+def test_c4_deep_nesting_is_unknown_never_an_exception(monkeypatch):
+    import v5.licence_v5 as lv
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    lp = LicencePolicyV5.load()
+    deep = "(" * 400 + "MIT" + ")" * 400
+    assert lv.parse_licence(deep).cls == "unknown"
+    assert (lp.decide(deep).cls, lp.decide(deep).decision) == ("unknown", "quarantine")
+    assert lp.decide("(" * 64 + "MIT" + ")" * 64).cls == "permissive"  # the limit is 64
+    assert lp.decide("(" * 65 + "MIT" + ")" * 65).cls == "unknown"
+    assert lp.decide("(" * 5000 + "MIT" + ")" * 5000).cls == "unknown"
+    out = _gate_chain(ProseLicenceGate(lp)).run(_row("t", deep, url="https://example.org/q/1", upstream_id="q1"),
+                                                RunContext())
+    assert out.verdict == Verdict.QUARANTINE and out.reason == "licence_unknown"
+
+    def boom(*a, **k):
+        raise RuntimeError("parser bug")
+
+    monkeypatch.setattr(lv, "_parse", boom)  # any failure inside parsing: unknown, quarantined, not raised
+    assert (lp.decide("MIT").cls, lp.decide("MIT").decision) == ("unknown", "quarantine")
+    out = _gate_chain(ProseLicenceGate(lp)).run(_row("t", "MIT"), RunContext())
+    assert out.verdict == Verdict.QUARANTINE and out.reason == "licence_unknown"
+
+
+def test_c4_gate_quarantines_unknown_licences():
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    chain = _gate_chain(ProseLicenceGate(LicencePolicyV5.load()))
+    for lic in ("something-custom", "GFDL proprietary", "odc-by", "pd-research-only"):
+        row = _row("t", lic, url="https://example.org/q/1", upstream_id="q1")  # attribution fields present
+        out = chain.run(row, RunContext())
+        assert out.verdict == Verdict.QUARANTINE and out.reason == "licence_unknown", (lic, out.reason)
+
+
+def test_c4_gate_keeps_the_notice_flag_from_metadata():
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    chain = _gate_chain(ProseLicenceGate(LicencePolicyV5.load()))
+    row = _row("t", "cc0-1.0")
+    row.licence_meta["notice_required"] = True
+    assert chain.run(row, RunContext()).verdict == Verdict.KEEP
+    assert row.licence_meta["notice_required"] is True and row.licence_meta["attribution_required"] is False
+    row = _row("t", "cc0-1.0")
+    assert chain.run(row, RunContext()).verdict == Verdict.KEEP and row.licence_meta["notice_required"] is False
+
+
+# -- hygiene
+
+def test_c4_hygiene_size_cap_counts_utf8_bytes():
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseHygieneGate
+    text = prose(40) + NL + ("caf" + chr(0xE9) + " ") * 100
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["families"]["qa"]["max_bytes"] = len(text) + 10
+    assert len(text) <= raw["families"]["qa"]["max_bytes"] < len(text.encode("utf-8"))
+    out = _gate_chain(ProseHygieneGate(pq.ProseConfig(raw))).run(_row(text, "cc0-1.0", family="qa"), RunContext())
+    assert out.verdict == Verdict.DROP and out.reason == "too_large", out.reason
+
+
+def test_c4_hygiene_home_name_the_redactor_cannot_remove_is_a_hit():
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseHygieneGate, credential_hit, redact_home_paths
+    bs = chr(92)
+    path = "C:" + bs + "Users" + bs + "a" * 200 + bs + "x"
+    red, n = redact_home_paths(path)
+    assert n == 1 and "a" * 72 in red  # the name window is 128 characters: part of the name survives
+    assert credential_hit(path)
+    out = _gate_chain(ProseHygieneGate(CFG)).run(_row(prose(40) + NL + path, "cc0-1.0", family="qa"), RunContext())
+    assert out.verdict == Verdict.DROP and out.reason == "secret", out.reason
+
+
+def test_c4_hygiene_pins_user_colon_password_in_a_home_path():
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseHygieneGate, credential_hit, redact_home_paths
+    S = "/"
+    secret = "hunter" + "2"
+    path = "C:" + S + "Users" + S + "bob:" + secret + "@host"
+    assert redact_home_paths(path) == ("C:" + S + "Users" + S + "user", 1)
+    assert not credential_hit(path)  # the whole name segment, password included, is redacted
+    row = _row(prose(40) + NL + "see " + path + " for the log", "cc0-1.0", family="qa")
+    out = _gate_chain(ProseHygieneGate(CFG)).run(row, RunContext())
+    assert out.verdict == Verdict.KEEP, out.reason
+    assert secret not in row.text and "bob" not in row.text and "home_path_redacted" in row.tags
+
+
+# -- cycle 4: tests for the survivors of the cycle-5 mutation pass
+
+@pytest.mark.parametrize("fam", ["qa", "textbooks", "papers"])
+def test_c4_remainder_one_word_under_the_floor_is_prose_too_short_before_the_cap(fam):
+    floor = pq.prose_floor(prof(fam))
+    under = " ".join(prose(60, seed=9).split()[:floor - 1]) + "."
+    assert len(pq.words_of(under)) == floor - 1
+    res = pq.evaluate_document(under + NL + NL + HEX2000, fam, CFG)
+    assert not res.keep and res.reason == "prose_too_short", (fam, res.reason)
+
+
+def test_c4_word_floor_comes_before_english_without_spans():
+    for fam, doc in (("wiki", "Bonjour mes amis, merci beaucoup pour tout."), ("qa", "Merci beaucoup.")):
+        res = pq.evaluate_document(doc, fam, CFG)
+        assert not res.keep and res.reason == "gopher_too_few_words", (fam, res.reason)
+
+
+def test_c4_or_carries_only_the_elected_obligations():
+    lp = LicencePolicyV5.load()
+    for raw in ("CC0-1.0 OR CC-BY-4.0", "CC-BY-4.0 OR CC0-1.0"):  # whichever side the elected term is on
+        d = lp.decide(raw)
+        assert (d.cls, d.obligations, d.attribution_required) == ("public_domain", ("public_domain",), False), raw
+        assert lp.required_groups_for(d) == [], raw
+
+
+def test_c4_attribution_flag_comes_from_any_and_obligation():
+    # with a permissive class that needs no attribution, an AND with CC-BY still does (the obligation decides)
+    raw = copy.deepcopy(dict(LicencePolicyV5.load().raw))
+    raw["classes"]["permissive"]["attribution_required"] = False
+    lp = LicencePolicyV5(raw)
+    d = lp.decide("MIT AND CC-BY-4.0")
+    assert d.cls == "permissive" and d.attribution_required
+    assert not lp.decide("MIT").attribution_required
+
+
+@pytest.mark.parametrize("raw", ["gpl-3.0-research", "GPL-3.0 proprietary", "gnu-whatever", "mpl-2.0-foo",
+                                 "odbl-research"])
+def test_c4_copyleft_is_a_full_match_too(raw):
+    assert normalize_licence(raw, "text") == "unknown"
+
+
+def test_c4_cc_url_with_a_stray_licence_word_is_unknown():
+    assert normalize_licence("BY " + CC_BY_URL, "text") == "unknown"
+    assert normalize_licence("Creative Commons " + CC_BY_URL, "text") == "attribution"
+
+
+def test_c4_recursion_error_is_unknown_even_without_the_depth_limit(monkeypatch):
+    import v5.licence_v5 as lv
+    monkeypatch.setattr(lv, "_MAX_DEPTH", 10 ** 9)  # defence in depth: RecursionError itself is unknown
+    assert lv.parse_licence("(" * 5000 + "MIT" + ")" * 5000).cls == "unknown"
+
+
+def test_c4_merged_profiles_need_every_required_key():
+    for key in ("max_hash_ratio", "min_words", "english"):
+        raw = copy.deepcopy(dict(CFG.raw))
+        del raw["base"][key]
+        if key == "min_words":
+            for over in raw["families"].values():
+                over.pop("min_words", None)
+        with pytest.raises(ValueError, match=key):
+            pq.ProseConfig(raw)

@@ -10,8 +10,9 @@ Mutation: ``ProseHygieneGate`` may replace ``row.text`` with the home-path-redac
 ``home_path_redacted`` / ``c4_cleaned``; ``ProseLicenceGate`` writes ``row.licence_meta["licence_class"]``,
 ``["attribution_required"]``, ``["notice_required"]`` and ``["licence_expressions"]`` (per licence string: the raw
 expression, its class, the elected term and the obligation classes, for doc_meta). The attribution fields required
-are the union over every obligation class, so an AND with a CC-BY term needs them like plain CC-BY. Ownership: one
-row per thread, as for every gate.
+are the union over every obligation class, so an AND with a CC-BY term needs them like plain CC-BY. A licence string
+that cannot be parsed (malformed, nested too deep) is ``unknown`` and quarantines the row; it never raises out of the
+gate (``LicencePolicyV5.decide`` does not raise for the string). Ownership: one row per thread, as for every gate.
 """
 from __future__ import annotations
 
@@ -130,8 +131,8 @@ class ProseHygieneGate(Gate):
 
 class ProseEnglishGate(Gate):
     """Same English verdict as ``evaluate_document`` (full-text English check plus the prose remainder, which needs
-    ``min_prose_words`` words when code spans were removed; nothing is kept unjudged); records the metrics and sets the
-    pass bit for chains that run the English check at its own position."""
+    ``prose_floor`` words, max(min_words, min_prose_words), when code spans were removed; nothing is kept unjudged);
+    records the metrics and sets the pass bit for chains that run the English check at its own position."""
     id = "english"
 
     def __init__(self, cfg: ProseConfig):

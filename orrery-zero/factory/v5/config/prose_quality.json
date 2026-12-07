@@ -19,6 +19,7 @@
     "exempt": {
       "fenced_code": false,
       "max_exempt_frac": null,
+      "max_removed_chars": 20000,
       "min_prose_words": 20,
       "pre_blocks": false
     },
@@ -95,6 +96,7 @@
       },
       "exempt": {
         "fenced_code": true,
+        "max_exempt_frac": 0.7,
         "min_prose_words": 20,
         "pre_blocks": true
       },
@@ -362,5 +364,5 @@
       "min_words": 30
     }
   },
-  "schema": "orrery-prose-quality-v1"
+  "schema": "orrery-prose-quality-v2"
 }
