@@ -677,7 +677,7 @@ def test_registry_url_that_contradicts_the_label_is_refused(tmp_path, sep_tok):
     for url in ("https://example.invalid/not-a-licence", "https://creativecommons.org/licenses/by-sa/3.0/"):
         (reg / "wiki_src.json").write_text(json.dumps(_reg_spec(
             "wiki_src", "wiki", attribution_text="Reg.", attribution_licence_urls={SA: url})))
-        with pytest.raises(at.AttributionError, match="differs from the canonical|names CC-BY-SA-3.0"):
+        with pytest.raises(at.AttributionError, match="differs from the canonical|names CC-BY-SA-3.0|is not a licence file"):
             at.compile_attribution([root], sources_dir=reg)
     # the same page in another spelling (www, http, legalcode) is accepted and the canonical URL is printed
     (reg / "wiki_src.json").write_text(json.dumps(_reg_spec(
@@ -822,7 +822,7 @@ def test_term_without_canonical_url_needs_a_family_licence_page(tmp_path, sep_to
     """No family page (another host, an unversioned CC URL, an unread gnu.org page): refused, also as noncanonical."""
     for origin in ("licence_urls", "licence_urls_noncanonical"):
         (tmp_path / origin).mkdir()
-        with pytest.raises(at.AttributionError, match="not a licence page of the cc-by family|names .*, not ccby"):
+        with pytest.raises(at.AttributionError, match="not a licence page of the cc-by family|names .*, not ccby|is not a licence file"):
             _curated_case(tmp_path / origin, sep_tok, origin, "CCBY", "CCBY", url)()
 
 
@@ -884,6 +884,7 @@ _C5_MATRIX = (
     [("cc-by-4.0", _WAYBACK_NC), ("cc-by-4.0", _EVIL_PATH_NC)]
     + [(label, url) for label in ("CC-BY-SA-4.0", "gfdl-1.3", "MIT", "Apache-2.0", "odc-by-1.0", "cc-by-3.0")
        for url in (_EVIL_SUB, _WAYBACK_NC, _EVIL_PATH_NC)])
+assert len(_C5_MATRIX) == 20
 
 
 def _refused(run, url):
@@ -900,7 +901,6 @@ def test_offhost_url_naming_another_licence_is_refused(tmp_path, sep_tok, origin
     """BLOCKING (regression of e59f203): a URL on a host outside the licence hosts is refused for a term with a
     canonical URL when it embeds another licence's page or sits on a licence host's sub-domain, from every origin
     (licence_urls_noncanonical included); it is never printed."""
-    assert len(_C5_MATRIX) == 20
     _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
 
 
@@ -996,3 +996,122 @@ def test_noncanonical_spdx_page_needs_the_exact_id_html(tmp_path, sep_tok, url):
     ok = "https://spdx.org/licenses/MIT.html"
     text = _curated_case(tmp_path / "ok", sep_tok, "licence_urls_noncanonical", "MIT", "MIT", ok)()
     assert f"; {ok}: 40 documents" in _section(text, "cur_src")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# cycle 6: an off-host curated URL is accepted only as a licence file on the project's own host (review of b77dbe9)
+# ---------------------------------------------------------------------------------------------------------------
+_WB05 = "https://web.archive.org/web/2005/"
+_WB20 = "https://web.archive.org/web/2020/"
+_GH = "https://github.com/o/r/blob/main/"
+_GL = "https://gitlab.com/o/r/-/raw/main/"
+_C6_TERMS = ("cc-by-4.0", "MIT", "GFDL-1.3", "Apache-2.0")
+# Each printed on b77dbe9 as the licence link of a term under licence_urls_noncanonical (cycle-5 review and its probe):
+# an archive or proxy of another licence's page, another licence's file, a licence-page path on another host, or a
+# page that names no licence at all.
+_C6_LEAKS = (
+    _WB05 + "http://creativecommons.org:80/licenses/by-sa/4.0/",
+    _WB05 + "http://www.gnu.org:80/licenses/gpl-3.0.html",
+    _WB05 + "https://creativecommons.org./licenses/by-sa/4.0/",
+    _WB20 + "https://spdx.org:443/licenses/GPL-3.0-only.html",
+    _WB20 + "https://www.gnu.org./licenses/agpl-3.0.html",
+    _WB20 + "https://creativecommons.org%3A443/licenses/by-sa/4.0/",
+    "https://github.com/x/y/blob/main/LICENSES/GPL-3.0-or-later.txt",
+    "https://creativecommons-org.translate.goog/licenses/by-sa/4.0/",
+    "https://www-gnu-org.translate.goog/licenses/agpl-3.0.html",
+    "https://example.com/licenses/by-sa/4.0/legalcode",
+    "https://github.com/spdx/license-list-data/blob/main/text/GPL-3.0-only.txt",
+    "https://example.com/BYNC", "https://example.com/bync", "https://example.com/licenses/bync/4.0",
+    "https://example.com/x?l=by%25252Dnc", "https://example.com/x/research-only",
+    "https://example.com/x/academic-use-only", "https://archive.ph/abcd",
+)
+assert len(_C6_LEAKS) == 18
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label", _C6_TERMS)
+@pytest.mark.parametrize("url", _C6_LEAKS)
+def test_offhost_url_that_is_not_a_licence_file_is_refused(tmp_path, sep_tok, origin, label, url):
+    """BLOCKING (cycle-5 review): off the licence hosts only a licence file (LICENSE, COPYING, LICENSE-<id>,
+    LICENSES/<id>.txt) on the project's own host is accepted; archive / proxy wrappers, licence-page paths on another
+    host and pages that name nothing are refused for every term and from every origin, and are never printed."""
+    msg = _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
+    if origin == "licence_urls_noncanonical":
+        assert f"; {url}" not in msg
+
+
+_C6_FILES = (
+    [(label, base + name) for base in (_GH, _GL) for label in _C6_TERMS
+     for name in ("LICENSE", "LICENSE.md", "COPYING.txt")]
+    + [(label, base + name) for base in (_GH, _GL)
+       for label, name in (("MIT", "LICENSE-MIT"), ("MIT", "LICENSES/MIT.txt"), ("Apache-2.0", "LICENSES/Apache-2.0.txt"),
+                           ("MIT", "licence.rst"), ("Apache-2.0", "LICENSE-Apache-2.0.txt"))])
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url", _C6_FILES)
+def test_offhost_licence_file_is_printed_only_as_noncanonical(tmp_path, sep_tok, origin, label, url):
+    """A licence file on the project's own host passes the allowlist: printed as spelt under
+    licence_urls_noncanonical; from any other origin it still differs from the canonical page and is refused."""
+    run = _curated_case(tmp_path, sep_tok, origin, label, label, url)
+    if origin == "licence_urls_noncanonical":
+        assert f"; {url}: 40 documents" in _section(run(), "cur_src")
+    else:
+        assert "differs from the canonical" in _refused(run, url)
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url", [
+    ("MIT", _GH + "LICENSES/mit.txt"),  # REUSE ids are case-sensitive
+    ("Apache-2.0", _GH + "LICENSES/apache-2.0.txt"),
+    ("MIT", _GH + "LICENSES/GPL-3.0-only.txt"),  # another licence's REUSE file
+    ("cc-by-4.0", _GH + "LICENSES/CC-BY-SA-4.0.txt"),
+    ("MIT", _GH + "LICENSES/MIT.html"),
+    ("MIT", _GH + "LICENSE?x=1"), ("MIT", _GH + "LICENSE?"), ("MIT", _GH + "LICENSE#frag"), ("MIT", _GH + "LICENSE#"),
+    ("MIT", _WB20 + _GH + "LICENSE"),  # an archived licence file: an embedded host
+    ("MIT", _WB20 + "github.com/o/r/blob/main/LICENSE"),
+    ("MIT", "https://example.com/mirror/www.gnu.org/LICENSE"),
+    ("MIT", "https://example.com/mirror/spdx.org./LICENSE"),
+    ("MIT", "https://example.com/mirror/creativecommons.org:80/LICENSE"),
+    ("MIT", _GH + "LICENSE-APACHE"),  # an X the policy does not read: fail closed
+    ("MIT", _GH + "LICENSE-Apache-2.0"),  # another licence
+    ("cc-by-4.0", _GH + "LICENSE-CC-BY-SA-4.0"),
+    ("MIT", _GH + "LICENSE-GPL-3.0"),
+    ("MIT", _GH + "LICENSE/"), ("MIT", _GH + "LICENSE.html"), ("MIT", _GH + "LICENSE.txt.bak"),
+    ("MIT", _GH + "licenses/LICENSE"), ("MIT", _GH + "old-licenses/LICENSE"), ("MIT", _GH + "Licences/x/LICENSE"),
+    ("MIT", _GH + "docs/../LICENSE"), ("MIT", _GH + "docs//LICENSE"), ("MIT", _GH + "MY-LICENSE"),
+    ("MIT", "https://example.com/"), ("MIT", "https://example.com"),
+])
+def test_offhost_url_outside_the_licence_file_allowlist_is_refused(tmp_path, sep_tok, origin, label, url):
+    """Near misses of the allowlist: a REUSE file of another id or case, a query or fragment (even empty), an embedded
+    host, a LICENSE-<X> whose X is unread or another licence, another extension, a licence-page directory before the
+    file, a dot or empty segment: refused from every origin."""
+    _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
+
+
+def test_offhost_licence_file_is_not_a_page_of_a_term_without_canonical_url(tmp_path, sep_tok):
+    """CCBY has no canonical page: a licence file passes the off-host allowlist but is still no page of its family."""
+    url = _GH + "LICENSE"
+    msg = _refused(_curated_case(tmp_path, sep_tok, "licence_urls_noncanonical", "CCBY", "CCBY", url), url)
+    assert "not a licence page of the cc-by family" in msg
+
+
+def test_offhost_refusal_names_the_allowlist():
+    """The refusal of an off-host URL that is no licence file says what is accepted."""
+    t = _decide("MIT").terms[0]
+    url = "https://example.com/licenses/by-sa/4.0/legalcode"
+    shown, problem = at._check_curated(url, at._NONCANONICAL, t, "text", _POLICY)
+    assert shown == "" and "is not a licence file (LICENSE, COPYING, LICENSES/<id>.txt)" in problem, problem
+
+
+def test_archived_page_keeps_its_case_in_the_message():
+    """NB (cycle-5 review): the embedded-page check read the URL lower-cased, so an archived spdx page of the term's own
+    id was reported as 'mit.html, which is not MIT'. The case is kept: the own page is refused as no licence file and
+    another id's page is named exactly."""
+    t = _decide("MIT").terms[0]
+    own = _WB20 + "https://spdx.org/licenses/MIT.html"
+    shown, problem = at._check_curated(own, at._NONCANONICAL, t, "text", _POLICY)
+    assert shown == "" and "mit.html" not in problem and "is not a licence file" in problem, problem
+    other = _WB20 + "https://spdx.org/licenses/Apache-2.0.html"
+    shown, problem = at._check_curated(other, at._NONCANONICAL, t, "text", _POLICY)
+    assert shown == "" and "'https://spdx.org/licenses/Apache-2.0.html'" in problem, problem
