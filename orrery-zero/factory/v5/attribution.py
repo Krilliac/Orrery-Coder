@@ -21,10 +21,10 @@ them is raised; no file is written then.  Problems:
   * a licence policy decision whose per-term structure (``LicenceDecision.terms``) does not match its class and
     obligations (a drift tripwire: the notice is never compiled from a decision it cannot explain);
   * a curated licence URL (overrides, registry ``attribution_licence_urls``, a fixed-licence ``licence_url``) that is
-    not a plain http(s) URL with a DNS host name, that is a licence-host page of another licence than the term it is
-    keyed to, that is off the licence hosts and not a licence file on the project's own host (see "Curated URLs"), or
-    that differs from the term's canonical URL (unless it comes from ``licence_urls_noncanonical``); an overrides or
-    registry key that names a whole multi-term licence label instead of one of its terms;
+    not a plain http(s) URL with a DNS host name, that is not on a licence host (from every origin), that is a
+    licence-host page of another licence than the term it is keyed to, or that differs from the term's canonical URL
+    (unless it comes from ``licence_urls_noncanonical``); an overrides or registry key that names a whole multi-term
+    licence label instead of one of its terms;
   * a registry entry that disagrees with the manifest on dataset id, revision or fixed licence, or an explicit
     ``--sources`` directory that does not exist;
   * a manifest whose shard dtype is not uint16;
@@ -65,28 +65,23 @@ another spdx id), is refused.  A term with a canonical URL prints it, and a cura
 for overrides, the registry and the fixed-licence ``licence_url`` alike.  A cp_* ``licence_url`` is the Hugging Face
 dataset page, never a licence link.
 
-Off the licence hosts a curated URL is checked against an allowlist, not a list of things it must not name: it must be
-a licence file on the project's own host.  It carries no query, fragment or percent-escape; its path has no empty or
-dot segment, no piece before the file name that reads as a host name (``www.gnu.org``, ``creativecommons.org:80``,
-``spdx.org.``, ``github.com``: an archive or proxy of another page; a directory such as ``chart.js`` is refused too)
-and no licence-page directory (``licenses``, ``licences``, ``old-licenses``, any case); and its file name is one of
-LICENSE, LICENCE, COPYING (case-insensitive, optional ``.txt`` / ``.md`` / ``.rst``), LICENSE-<X> / LICENCE-<X> (same
-extensions) where the policy reads X as exactly one admitted licence that is the term's own (an X it does not read,
-such as ``APACHE``, is refused), or ``LICENSES/<id>.txt`` (or ``.md``, the REUSE layout) where <id> is the term's
-exact licence id, case-sensitive.  Every other off-host URL is refused, whatever it names.  The older checks run
-first as defence in depth: a host containing a licence host's name or a punycode label, an embedded licence-host URL
-that is not a page of the term's own licence, and a URL or URL piece the policy reads as another licence.  Since only
-a term with a canonical URL compares a curated URL with that page, an off-host URL is printed only under
-``licence_urls_noncanonical`` (e.g. ``https://github.com/o/r/blob/main/LICENSE`` or ``.../LICENSES/MIT.txt`` for MIT).
+Off the licence hosts no URL is a licence link: a curated URL on any other host (a sub-domain such as
+evil.creativecommons.org, a look-alike or punycode host, an archive or proxy of a licence page, a project's own
+LICENSE / COPYING file) is refused from every origin, ``licence_urls_noncanonical`` included.  So
+``licence_urls_noncanonical`` only admits a licence-host page that names the term's own licence but is not its
+canonical URL (the gnu.org ``.txt`` or ``.en.html`` page, ``opensource.org/license/mit`` for MIT), printed as spelt; a
+CC ``legalcode`` / ``deed`` / ``.txt`` spelling is the canonical page itself (``url_key``) and prints the clean page.
 
-Tightened in cycle 6 (accepted and printed under ``licence_urls_noncanonical`` before, refused now): any off-host URL
-that is not such a licence file, among them archived licence pages whose host carries a port, a trailing dot or an
-escaped colon (``web.archive.org/web/2005/http://creativecommons.org:80/licenses/by-sa/4.0/``,
-``.../https://www.gnu.org./licenses/agpl-3.0.html``, ``.../https://creativecommons.org%3A443/...``), translation
-proxies (``creativecommons-org.translate.goog/...``, ``www-gnu-org.translate.goog/...``), licence-page paths on another
-host (``example.com/licenses/by-sa/4.0/legalcode``), another licence's file (``.../LICENSES/GPL-3.0-or-later.txt``,
-``.../license-list-data/blob/main/text/GPL-3.0-only.txt``), and pages that name nothing the policy reads
-(``example.com/BYNC``, ``.../x/research-only``, ``archive.ph/abcd``, a query such as ``?l=by%25252Dnc``).
+Tightened in cycle 7 (accepted and printed under ``licence_urls_noncanonical`` at b77dbe9 or bce847c, refused now):
+every off-host URL.  At bce847c that was a licence file on the project's own host: ``.../LICENSE``, ``.../LICENCE``,
+``.../COPYING`` (optional ``.txt`` / ``.md`` / ``.rst``), ``.../LICENSE-<id>`` and the REUSE ``.../LICENSES/<id>.txt``
+(e.g. ``https://github.com/o/r/blob/main/LICENSE`` or ``https://gitlab.com/o/r/-/raw/main/LICENSES/MIT.txt`` for MIT),
+including such a file under a directory that spells another licence (``example.com/by-sa/4.0/LICENSE`` for CC-BY-4.0,
+``example.com/bsd/LICENSE`` or the Linux ``COPYING`` for MIT).  At b77dbe9 it also covered archives and proxies of
+another licence's page (``web.archive.org/web/2005/http://creativecommons.org:80/licenses/by-sa/4.0/``,
+``creativecommons-org.translate.goog/...``), licence-page paths on another host
+(``example.com/licenses/by-sa/4.0/legalcode``), another licence's file (``.../LICENSES/GPL-3.0-or-later.txt``) and
+pages that name nothing (``example.com/BYNC``, ``archive.ph/abcd``).  No real registry entry used an off-host URL.
 
 Registry.  Per source the registry supplies ``attribution_text`` (it wins over the manifest copy) and
 ``attribution_licence_urls`` (licence label or term text -> licence URL).
@@ -94,6 +89,8 @@ Registry.  Per source the registry supplies ``attribution_text`` (it wins over t
 ``--overrides FILE`` (JSON, optional): ``{"licence_urls": {"<label or term>": "<url>"}, "licence_urls_noncanonical":
 {"<label or term>": "<url>"}, "attribution_text": {"<source name>": "<text>"}}`` for values the registry does not carry
 yet.  Overrides win over manifest and registry.  Every URL value is checked with ``url_problem`` when the file is read.
+A ``licence_urls_noncanonical`` URL must still be a licence-host page of the term's own licence; off-host URLs are never
+accepted.
 
 Thread affinity: none.  Module state is constants only; every function works on its own arguments.
 """
@@ -141,25 +138,10 @@ _OSI_PAGE = re.compile(r"/licenses?/([a-z0-9][a-z0-9.+-]*?)(?:\.php|\.html)?/?",
 _ODC_PAGE = re.compile(r"/licenses/(by|odbl|pddl)(?:/(?:1-0|1\.0|summary))?(?:/(?:index\.html)?)?/?", re.I)
 _ODC_IDS = {"by": "ODC-By-1.0", "odbl": "ODbL-1.0", "pddl": "PDDL-1.0"}
 _LICENCE_HOSTS = frozenset({"creativecommons.org", "gnu.org", "spdx.org", "opensource.org", "opendatacommons.org"})
-# A licence host named inside another URL (web.archive.org/web/.../https://creativecommons.org/..., evil.com/
-# creativecommons.org/...): read as that host's page (host lower-cased, path in its own case), which must then name the
-# term's own licence. Defence in depth only: such a URL is no licence file, so the allowlist below refuses it anyway.
-_EMBEDDED_HOST = re.compile(r"(?<![a-z0-9-])(?:www\.)?(creativecommons\.org|gnu\.org|spdx\.org|opensource\.org"
-                            r"|opendatacommons\.org)(/[^?#\s]*)", re.I)
-_URL_PIECES = re.compile(r"[/?#&=;]+")
-# Off the licence hosts a curated URL is accepted only as a licence file on the project's own host (the allowlist; see
-# ``_licence_file_problem``): the last path piece is one of these names (case-insensitive) ...
-_LICENCE_FILE = re.compile(r"(?:licen[cs]e|copying)(?:\.(?:txt|md|rst))?", re.I)
-# ... or LICENSE-<X> / LICENCE-<X> whose X the policy reads as the term's own licence ...
-_LICENCE_FILE_OF = re.compile(r"licen[cs]e-([A-Za-z0-9][A-Za-z0-9.+-]*?)(?:\.(?:txt|md|rst))?", re.I)
-# ... or the REUSE file LICENSES/<id>.txt (or .md) of the term's exact id (case-sensitive).
-_REUSE_DIR = "LICENSES"
-_REUSE_FILE = re.compile(r"([A-Za-z0-9][A-Za-z0-9.+-]*)\.(?:txt|md)")
-# Directory names of licence pages (creativecommons.org/licenses/..., gnu.org/licenses/old-licenses/...), compared
-# lower-cased: never accepted before the file name (except the REUSE directory right before a REUSE file).
-_LICENCE_DIRS = frozenset({"licenses", "licences", "old-licenses"})
-_NOT_A_LICENCE_FILE = "is not a licence file (LICENSE, COPYING, LICENSES/<id>.txt) on the project's own host"
-_PORT_TAIL = re.compile(r":[0-9]*\Z")
+# Off these hosts no URL is a licence link (every off-host shape tried in cycles 3-6 found a new leak; no real entry
+# uses one), from any origin, licence_urls_noncanonical included.
+_OFF_HOST = (f"is not on a licence host ({', '.join(sorted(_LICENCE_HOSTS))}); off-host licence links are not "
+             "accepted")
 # Canonical licence pages of the exact ids that are neither CC licences nor GFDL nor permissive SPDX ids.
 _STATIC_URLS = {"ODC-By-1.0": "https://opendatacommons.org/licenses/by/1-0/",
                 "PDDL-1.0": "https://opendatacommons.org/licenses/pddl/1-0/",
@@ -526,95 +508,6 @@ def _page_names_term(u: str, t: LicenceTerm, kind: str,
     return None, what
 
 
-def _same_licence(x: LicenceTerm, t: LicenceTerm) -> bool:
-    """True when term ``x`` is of ``t``'s family and, when both have a canonical URL, the same licence (``url_key``);
-    a family term without an exact id (``CCBY``) counts as the same. Pure."""
-    derived = canonical_url(t)
-    return x.family == t.family and (not derived or not x.licence_id or not canonical_url(x)
-                                     or url_key(canonical_url(x)) == url_key(derived))
-
-
-def _host_like(piece: str) -> bool:
-    """True when a path piece reads as a DNS host name, with an optional port and trailing dots (``www.gnu.org``,
-    ``creativecommons.org:80``, ``spdx.org.``, ``github.com``): the sign of an archive or proxy wrapping another URL.
-    Also true for a directory such as ``chart.js``; such a path is refused (fail closed). Pure."""
-    h = _PORT_TAIL.sub("", piece.lower().rstrip(".")).rstrip(".")
-    return "." in h and bool(_HOST.fullmatch(h))
-
-
-def _licence_file_problem(p: urllib.parse.SplitResult, u: str, t: LicenceTerm, kind: str,
-                          policy: LicencePolicyV5) -> Optional[str]:
-    """Why an off-host URL (split as ``p``) is not a licence file of term ``t`` on the project's own host, or None.
-    The allowlist: no query, no fragment and no percent-escape; a path of non-empty pieces without dot segments, none
-    of which (before the file name) reads as a host name (``_host_like``) or is a licence-page directory
-    (``licenses``, ``licences``, ``old-licenses``, any case); and a file name that is LICENSE, LICENCE or COPYING
-    (case-insensitive, optional .txt/.md/.rst), LICENSE-<X> / LICENCE-<X> where the policy reads X as exactly one
-    admitted licence that is ``t``'s own (``_same_licence``; an unread X is refused), or the REUSE file
-    ``LICENSES/<id>.txt`` (or .md) where <id> is ``t``'s exact licence id (case-sensitive). Pure."""
-    if "?" in u or "#" in u:
-        return f"{_NOT_A_LICENCE_FILE}: it carries a query or fragment"
-    if "%" in p.path:
-        return f"{_NOT_A_LICENCE_FILE}: its path holds a percent-escape"
-    pieces = p.path.split("/")[1:]  # a non-empty path starts with "/"
-    dirs, name = pieces[:-1], (pieces[-1] if pieces else "")
-    for d in dirs:
-        if _host_like(d):
-            return f"{_NOT_A_LICENCE_FILE}: its path names the host {d!r} (an archive or proxy of another page)"
-    if not pieces or any(x in ("", ".", "..") for x in pieces):
-        return f"{_NOT_A_LICENCE_FILE}: its path has no file name, or an empty or dot segment"
-    reuse = bool(dirs) and dirs[-1] == _REUSE_DIR
-    for d in dirs[:-1] if reuse else dirs:
-        if d.lower() in _LICENCE_DIRS:
-            return f"{_NOT_A_LICENCE_FILE}: its path holds the licence-page directory {d!r}"
-    if reuse:
-        m = _REUSE_FILE.fullmatch(name)
-        if t.licence_id and m is not None and m.group(1) == t.licence_id:
-            return None
-        want = f"{_REUSE_DIR}/{t.licence_id}.txt" if t.licence_id else f"no REUSE file ({display_id(t)} has no exact id)"
-        return f"{_NOT_A_LICENCE_FILE}: {_REUSE_DIR}/{name} is not the REUSE file of {display_id(t)} ({want})"
-    if _LICENCE_FILE.fullmatch(name):
-        return None
-    m = _LICENCE_FILE_OF.fullmatch(name)
-    if m is not None:
-        d = policy.decide(m.group(1), kind)
-        if (d.decision == "allow" and len(d.terms) == 1 and d.terms[0].cls != "unknown"
-                and _same_licence(d.terms[0], t)):
-            return None
-        return f"{_NOT_A_LICENCE_FILE}: {name!r} does not name {display_id(t)}"
-    return _NOT_A_LICENCE_FILE
-
-
-def _offhost_problem(u: str, t: LicenceTerm, kind: str, policy: LicencePolicyV5) -> Optional[str]:
-    """Why a URL on a host outside ``_LICENCE_HOSTS`` cannot stand for term ``t``, or None. An allowlist: it must be a
-    licence file on the project's own host (``_licence_file_problem``: LICENSE / LICENCE / COPYING, LICENSE-<X> of
-    ``t``'s licence, or ``LICENSES/<id>.txt`` of ``t``'s exact id, without query, fragment, percent-escape, embedded
-    host or licence-page directory). Every other off-host URL is refused, whatever it names. Checked first, as defence
-    in depth: a host that contains a licence host's name (evil.creativecommons.org, creativecommons.org.attacker.com)
-    or a punycode label (xn--..., a look-alike of a licence host); a licence-host URL embedded in the URL (an archive or
-    proxy path) that is not a page of ``t``'s own licence; a URL the policy reads as naming another licence; a path,
-    query or fragment piece that names another licence."""
-    p = urllib.parse.urlsplit(u)
-    host = url_key(u)[0]
-    if any(h in host for h in _LICENCE_HOSTS):
-        return f"imitates a licence host ({host})"
-    if any(label.startswith("xn--") for label in host.split(".")):
-        return f"uses an internationalised (punycode) host name ({host}), which can imitate a licence host"
-    for m in _EMBEDDED_HOST.finditer(urllib.parse.unquote(u)):
-        inner = f"https://{m.group(1).lower()}{m.group(2)}"
-        if url_problem(inner) is not None or _page_names_term(inner, t, kind, policy)[0] is None:
-            return f"embeds the licence-host URL {inner!r}, which is not a page of {display_id(t)}"
-    named = [x for x in policy.decide(u, kind).terms if x.cls != "unknown"]
-    if named and not (len(named) == 1 and _same_licence(named[0], t)):
-        return f"names {' AND '.join(f'{display_id(x)} ({x.cls})' for x in named)}, not {display_id(t)}"
-    for piece in _URL_PIECES.split(f"{p.path} {p.query} {p.fragment}"):
-        piece = urllib.parse.unquote(piece).strip()
-        if piece:
-            other = [x for x in policy.decide(piece, kind).terms if x.cls != "unknown" and not _same_licence(x, t)]
-            if other:
-                return f"names {display_id(other[0])} ({other[0].cls}) in {piece!r}, not {display_id(t)}"
-    return _licence_file_problem(p, u, t, kind, policy)
-
-
 def _check_curated(curated: str, origin: str, t: LicenceTerm, kind: str,
                    policy: LicencePolicyV5) -> tuple[str, Optional[str]]:
     """(URL to print, problem) for a curated licence URL keyed to term ``t``. Fail closed:
@@ -625,41 +518,31 @@ def _check_curated(curated: str, origin: str, t: LicenceTerm, kind: str,
       has a canonical URL) the same licence: a page whose policy reading is ``unknown`` (``legalcode.zz``, version 9.9,
       an unread path) never passes, and neither does the page of another licence (NC or share-alike CC, GPL, ODbL, the
       spdx page of another id);
-    * on any other host (``_offhost_problem``) the URL must be a licence file on the project's own host (an
-      allowlist): no query, fragment or percent-escape, no embedded host name and no licence-page directory
-      (``licenses``, ``licences``, ``old-licenses``) in its path, and a file name that is LICENSE / LICENCE / COPYING
-      (optional .txt/.md/.rst), LICENSE-<X> where the policy reads X as the term's own licence, or ``LICENSES/<id>.txt``
-      (or .md) of the term's exact id; anything else off-host is refused, whatever it names. The older text checks
-      (host imitation, punycode, an embedded licence-host page, another licence named in the URL) run first;
-    * so an off-host URL is printed only under ``licence_urls_noncanonical`` for a term with a canonical URL (every
-      other origin compares it with the canonical page; a term without one needs a licence-host page);
+    * a URL on any other host (``_LICENCE_HOSTS``; a sub-domain such as evil.creativecommons.org, a look-alike, an
+      archive, a proxy or a project's LICENSE file included) is refused from every origin, licence_urls_noncanonical
+      included: off-host licence links are never accepted;
     * a term with a canonical URL prints it; a curated URL that is not the canonical page (``url_key``) is a problem,
-      unless it comes from ``licence_urls_noncanonical`` (then it is printed);
+      unless it comes from ``licence_urls_noncanonical``: then it is a non-canonical licence-host page of the same
+      licence (the gnu.org .txt / .en.html page, an opensource.org page) and is printed as spelt; a CC legalcode /
+      deed / .txt spelling is the canonical page itself and prints it;
     * a term without a canonical URL (``CCBY``, the ``gfdl`` / ``odc-by`` tags) accepts only a page of its family on
       that family's licence host and prints the clean canonical page of the version the page names.
     """
     bad = url_problem(curated)
     if bad is not None:
         return "", f"{origin} URL {curated!r} for term {t.text!r} {bad}"
+    if _page_label(curated) is None:  # off the licence hosts: never a licence link, from any origin
+        return "", f"{origin} URL {curated!r} {_OFF_HOST}"
+    named, what = _page_names_term(curated, t, kind, policy)  # a licence host: the page must name this term's licence
+    if named is None:
+        return "", f"{origin} URL {curated!r} names {what}, not {display_id(t)}"
     derived = canonical_url(t)
-    named: Optional[LicenceTerm] = None
-    if _page_label(curated) is not None:  # a licence host: the page must name this term's licence
-        named, what = _page_names_term(curated, t, kind, policy)
-        if named is None:
-            return "", f"{origin} URL {curated!r} names {what}, not {display_id(t)}"
-    else:
-        off = _offhost_problem(curated, t, kind, policy)
-        if off is not None:
-            return "", f"{origin} URL {curated!r} {off}"
     if derived:
         if url_key(curated) == url_key(derived):
             return derived, None
         if origin == _NONCANONICAL:
             return curated, None
         return "", f"{origin} URL {curated!r} for {display_id(t)} differs from the canonical {derived!r}"
-    if named is None:
-        return "", (f"{origin} URL {curated!r} for {display_id(t)} is not a licence page of the {t.family or t.cls} "
-                    f"family (a {', '.join(sorted(_LICENCE_HOSTS))} page naming one of its versions)")
     if origin == _NONCANONICAL:
         return curated, None
     return canonical_url(named) or curated, None
@@ -944,9 +827,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out", required=True, type=Path, help="directory that receives NOTICE.md")
     ap.add_argument("--sources", type=Path, default=None, help="source registry directory (default: v5/sources)")
     ap.add_argument("--overrides", type=Path, default=None,
-                    help="JSON with licence_urls / licence_urls_noncanonical / attribution_text; a "
-                         "licence_urls_noncanonical URL off the licence hosts must be a licence file (LICENSE, "
-                         "LICENCE, COPYING, LICENSE-<id>, LICENSES/<id>.txt) on the project's own host")
+                    help="JSON with licence_urls / licence_urls_noncanonical / attribution_text; every licence URL "
+                         "must be on a licence host (off-host links are never accepted); licence_urls_noncanonical "
+                         "only admits a non-canonical licence-host page of the term's own licence")
     ap.add_argument("--release", default=None, help="optional release label printed in the header")
     args = ap.parse_args(argv)
     try:
