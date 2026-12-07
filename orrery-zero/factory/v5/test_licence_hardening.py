@@ -63,7 +63,7 @@ def test_documented_punctuation_folding_is_kept():
     ("MIT OR Apache-2.0", "permissive"), ("MIT or CC0", "public_domain"), ("CC-BY-4.0", "attribution"),
     ("CC-BY-SA-4.0", "share_alike_text"), ("Apache-2.0 WITH LLVM-exception", "permissive"),
     ("MIT, Apache-2.0", "permissive"), ("MIT AND CC0", "permissive"),
-    ("MIT OR GPL-3.0", "permissive"), ("Creative Commons Attribution 4.0 International or MIT", "attribution"),
+    ("MIT OR CC-BY-SA-4.0", "permissive"), ("Creative Commons Attribution 4.0 International or MIT", "attribution"),
     ("(MIT OR Apache-2.0) AND BSD-3-Clause", "permissive"), ("Public Domain", "public_domain"),
 ])
 def test_expression_allow_cases(raw, cls):
@@ -172,7 +172,7 @@ _SHA256_AT_5F5FBE5 = "8de9909f215ceba0d29a122085cd203c20c7452e5449dc81d7635985bb
 
 def test_normalizer_version_bumped_and_policy_fingerprint_changed():
     import v5.licence_v5 as lv
-    assert lv.NORMALIZER_VERSION == "7" and LP.raw["normalizer_version"] == "7"
+    assert lv.NORMALIZER_VERSION == "8" and LP.raw["normalizer_version"] == "8"
     assert LP.sha256() != _SHA256_AT_5F5FBE5
 
 
@@ -251,3 +251,107 @@ def test_pep_row_passes_the_gate_chain_with_public_domain_licence():
 def test_open_licensed_still_refuses_junk():
     assert not pq.evaluate_document("buy now " * 5, "open_licensed", CFG).keep
     assert not pq.evaluate_document("", "open_licensed", CFG).keep
+
+
+# ---- cycle 4 (F156): OR elects only when EVERY alternative's class is admitted for the content kind ----------------
+
+# (expression, class on text, class on code). Text admits share_alike_text; code never does (it is copyleft there).
+CYCLE4_TABLE = [
+    ("MIT OR GPL-3.0", "copyleft", "copyleft"),
+    ("GPL-3.0 OR MIT", "copyleft", "copyleft"),
+    ("MIT OR AGPL-3.0-or-later", "copyleft", "copyleft"),
+    ("MIT OR LicenseRef-GPL", "copyleft", "copyleft"),
+    ("MIT OR LicenseRef-scancode-gpl-2.0-plus", "copyleft", "copyleft"),
+    ("MIT OR DocumentRef-x:LicenseRef-GPL", "copyleft", "copyleft"),
+    ("LicenseRef-GPL", "copyleft", "copyleft"),
+    ("LicenseRef-scancode-gpl-2.0-plus", "copyleft", "copyleft"),
+    ("MIT OR CC-BY-NC-4.0", "restricted_nc_nd", "restricted_nc_nd"),
+    ("MIT OR CC-BY-ND-4.0", "restricted_nc_nd", "restricted_nc_nd"),
+    ("CC0 OR CC-BY-NC-4.0", "restricted_nc_nd", "restricted_nc_nd"),
+    ("MIT OR LicenseRef-NoAI", "restricted_nc_nd", "restricted_nc_nd"),
+    ("LicenseRef-NC", "restricted_nc_nd", "restricted_nc_nd"),
+    ("LicenseRef-x", "unknown", "unknown"),
+    ("MIT OR LicenseRef-x", "unknown", "unknown"),
+    ("CC0 OR GPL-3.0", "copyleft", "copyleft"),
+    ("MIT OR CC-BY-SA-4.0", "permissive", "copyleft"),
+    ("MIT OR MPL-2.0", "copyleft", "copyleft"),
+    ("MIT OR SSPL-1.0", "copyleft", "copyleft"),
+    ("MIT OR Apache-2.0", "permissive", "permissive"),
+    ("MIT OR CC0", "public_domain", "public_domain"),
+    ("CC-BY-4.0 OR CC-BY-SA-4.0", "attribution", "copyleft"),
+    ("CC-BY-SA-4.0 OR GFDL-1.3", "share_alike_text", "copyleft"),
+]
+
+
+@pytest.mark.parametrize("expr,text_cls,code_cls", CYCLE4_TABLE)
+def test_cycle4_or_table_classes(expr, text_cls, code_cls):
+    assert LP.decide(expr, "text").cls == text_cls, expr
+    assert LP.decide(expr, "code").cls == code_cls, expr
+
+
+@pytest.mark.parametrize("kind", ["text", "code"])
+@pytest.mark.parametrize("expr,text_cls,code_cls", CYCLE4_TABLE)
+def test_cycle4_or_table_gate_verdicts(expr, text_cls, code_cls, kind):
+    cls = text_cls if kind == "text" else code_cls
+    out = _run({"license": expr, "url": "http://x"}, {"content_kind": kind, "source_id": "a"})
+    want = {"copyleft": Verdict.DROP, "restricted_nc_nd": Verdict.DROP, "unknown": Verdict.QUARANTINE}.get(cls, Verdict.KEEP)
+    assert out.verdict is want, (expr, kind, out)
+
+
+def test_cycle4_share_alike_text_or_is_kept_with_attribution_and_code_is_not():
+    t = LP.decide("MIT OR CC-BY-SA-4.0", "text")
+    assert (t.decision, t.attribution_required, t.elected) == ("allow", True, "mit")
+    assert LP.decide("MIT OR CC-BY-SA-4.0", "code").decision == "drop"
+    out = _run({"license": "MIT OR CC-BY-SA-4.0", "url": "http://x"}, {"content_kind": "text", "source_id": "a"})
+    assert out.verdict is Verdict.KEEP
+
+
+@pytest.mark.parametrize("ref", ["LicenseRef-GPL", "LicenseRef-GPL-3.0", "LicenseRef-AGPLv3", "LicenseRef-LGPL",
+                                 "LicenseRef-scancode-gpl-2.0-plus", "LicenseRef-scancode-agpl-3.0-plus",
+                                 "DocumentRef-x:LicenseRef-GPL", "LicenseRef-GNU-General-Public-License",
+                                 "LicenseRef-gpl_3.0", "LicenseRef-MPL-2.0"])
+def test_cycle4_licenseref_naming_copyleft_is_copyleft(ref):
+    for kind in ("text", "code"):
+        assert LP.decide(ref, kind).decision == "drop", (ref, kind)
+
+
+@pytest.mark.parametrize("ref", ["LicenseRef-NC", "LicenseRef-NoAI", "LicenseRef-GPL-NC", "LicenseRef-scancode-cc-by-nc-4.0",
+                                 "LicenseRef-no-ai-training"])
+def test_cycle4_licenseref_restriction_markers_are_restricted(ref):
+    assert LP.decide(ref, "text").cls == "restricted_nc_nd", ref
+
+
+@pytest.mark.parametrize("ref", ["LicenseRef-x", "LicenseRef-MIT", "LicenseRef-Proprietary", "LicenseRef-scancode-x"])
+def test_cycle4_other_licenseref_is_unknown(ref):
+    assert LP.decide(ref, "text").cls == "unknown", ref
+
+
+def test_cycle4_cache_tag_and_normalizer_version_changed():
+    import inspect
+    from v5 import prose_gates
+    assert "v5-prose-gates-1\"" not in inspect.getsource(prose_gates.v5_config_sha256)
+    assert "v5-prose-gates-2" in inspect.getsource(prose_gates.v5_config_sha256)
+
+
+# Strings both gates read, compared on the code reading: v5 (``decide(.., "code")``) and ``import_external`` (the
+# RowLicenceGate). A kept row on one side must be kept on the other; for the reviewer table the decision is identical.
+PARITY_EXPRS = [e for e, _t, _c in CYCLE4_TABLE if e not in ("MIT OR CC0", "CC-BY-SA-4.0 OR GFDL-1.3")] + [
+    "MIT", "Apache-2.0", "MIT OR Apache-2.0", "MIT AND Apache-2.0", "CC-BY-4.0", "CC0-1.0", "GPL-3.0", "AGPL-3.0",
+    "MPL-2.0", "CC-BY-SA-4.0", "CC-BY-NC-4.0", "GPL-3.0-NC", "MIT AND GPL-3.0", "(MIT OR Apache-2.0) AND BSD-3-Clause",
+    "Apache-2.0 WITH LLVM-exception", "MIT OR GPL-3.0-NC", "MIT OR LicenseRef-GPL-NC", "LicenseRef-Proprietary",
+    "MIT OR CC-BY-NC-SA-4.0", "MIT OR LicenseRef-scancode-agpl-3.0-plus", "MIT OR LicenseRef-MPL-2.0",
+]
+
+
+@pytest.mark.parametrize("expr", PARITY_EXPRS)
+def test_cycle4_v5_and_import_external_agree_on_code(expr):
+    from import_external.licence import LicencePolicy
+    from import_external.licence import RowLicenceGate as IeRowGate
+    ie = IeRowGate().check(Row(row_id="1", source="s", licence_meta={"detected_licenses": [expr]}),
+                           RunContext(licence_policy=LicencePolicy())).verdict
+    v5 = LP.decide(expr, "code").decision
+    want = {"allow": Verdict.KEEP, "drop": Verdict.DROP, "quarantine": Verdict.QUARANTINE}[v5]
+    if expr in {e for e, _t, _c in CYCLE4_TABLE}:
+        assert ie is want, (expr, ie, v5)
+    else:  # drop and quarantine are both "not kept"; the two gates may differ on which one, never on keeping
+        assert (ie is Verdict.KEEP) == (want is Verdict.KEEP), (expr, ie, v5)

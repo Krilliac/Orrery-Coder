@@ -80,7 +80,7 @@ def test_copyleft_disjunction_dropped_by_default():
     text = "# SPDX-License-Identifier: MIT OR GPL-2.0\n" + body(4)
     assert SCAN.scan(text).drop_reason == "copyleft_disjunction"
     relaxed = FileLicenceScanner(LicencePolicy(copyleft_disjunction="allow_if_permissive_option"))
-    assert relaxed.scan(text).drop_reason is None
+    assert relaxed.scan(text).drop_reason == "copyleft_disjunction"  # the option never elects past copyleft
     assert SCAN.scan("# SPDX-License-Identifier: MIT AND GPL-2.0\n" + body(4)).drop_reason == "copyleft_spdx"
 
 

@@ -89,7 +89,7 @@
     "The MIT License": "MIT",
     "public domain (US)": "public-domain"
   },
-  "normalizer_version": "7",
+  "normalizer_version": "8",
   "permissive_ids": [
     "MIT",
     "MIT-0",

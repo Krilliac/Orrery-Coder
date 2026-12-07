@@ -339,7 +339,7 @@ LIC_TABLE = [
     ("CC-BY-SA-3.0 AND GFDL", "share_alike_text"), ("CC BY-SA 3.0 and GFDL", "share_alike_text"),
     ("CC-BY-SA-3.0 AND GFDL-1.3", "share_alike_text"), ("CC BY-SA 3.0 and GFDL-1.2-or-later", "share_alike_text"),
     ("CC-BY-SA-3.0 OR GFDL-1.3", "share_alike_text"), ("not public domain", "unknown"),
-    ("GPL-3.0; parts public domain", "copyleft"), ("MIT OR GPL-2.0", "permissive"), ("(MIT OR Apache-2.0) AND CC-BY-4.0", "permissive"),
+    ("GPL-3.0; parts public domain", "copyleft"), ("MIT OR GPL-2.0", "copyleft"), ("(MIT OR Apache-2.0) AND CC-BY-4.0", "permissive"),
     ("Apache-2.0 AND GPL-3.0-only", "copyleft"), ("BSD-3-Clause AND GPL-2.0", "copyleft"),
     ("GPL-2.0 WITH Classpath-exception-2.0", "copyleft"), ("GNU General Public License v2 or later", "copyleft"),
     ("CC-BY-4.0 AND CC-BY-NC-4.0", "restricted_nc_nd"), ("(MIT", "unknown"), ("MIT AND", "unknown"),
@@ -943,19 +943,21 @@ def test_licence_elected_term_in_gate_output():
     from import_external.framework import RunContext, Verdict
     from v5.licence_v5 import parse_licence
     from v5.prose_gates import ProseLicenceGate
-    assert parse_licence("MIT OR GPL-2.0").elected == "mit"
-    assert parse_licence("GPL-3.0 OR CC-BY-SA-4.0").elected == "cc-by-sa-4.0"
+    assert parse_licence("MIT OR Apache-2.0").elected == "mit"
+    assert parse_licence("CC-BY-SA-4.0 OR CC-BY-4.0").elected == "cc-by-4.0"
+    assert parse_licence("MIT OR GPL-2.0").cls == "copyleft"  # an alternative that is not admitted: nothing is elected
+    assert parse_licence("GPL-3.0 OR CC-BY-SA-4.0").cls == "copyleft"
     p = parse_licence("(MIT OR Apache-2.0) AND CC-BY-4.0")
     assert (p.cls, p.elected) == ("permissive", "mit and cc-by-4.0") and set(p.obligations) == {"attribution", "permissive"}
-    row = _row("t", "MIT OR GPL-2.0", family="qa")
+    row = _row("t", "MIT OR Apache-2.0", family="qa")
     out = _gate_chain(ProseLicenceGate(LicencePolicyV5.load())).run(row, RunContext())
     assert out.verdict == Verdict.KEEP
     exprs = row.licence_meta["licence_expressions"]
     assert len(exprs) == 1 and {k: exprs[0][k] for k in ("expression", "class", "elected")} == {
-        "expression": "MIT OR GPL-2.0", "class": "permissive", "elected": "mit"}
+        "expression": "MIT OR Apache-2.0", "class": "permissive", "elected": "mit"}
     # an AND carries the obligations of every term: no url/source id -> attribution_missing
     for lic in ("MIT AND CC-BY-4.0", "(MIT OR Apache-2.0) AND CC-BY-4.0", "BSD-3-Clause AND ODC-By-1.0",
-                "MIT AND (CC-BY-4.0 OR CC-BY-NC-4.0)"):
+                "MIT AND (CC-BY-4.0 OR Apache-2.0)"):
         out = _gate_chain(ProseLicenceGate(LicencePolicyV5.load())).run(_row("t", lic), RunContext())
         assert out.verdict == Verdict.QUARANTINE and out.reason == "attribution_missing", (lic, out.reason)
         row = _row("t", lic, url="https://example.org/q/1", upstream_id="q1")
@@ -1308,11 +1310,11 @@ def test_c3_and_unions_obligations():
     from v5.licence_v5 import parse_licence
     lp = LicencePolicyV5.load()
     for raw in ("MIT AND CC-BY-4.0", "(MIT OR Apache-2.0) AND CC-BY-4.0", "BSD-3-Clause AND ODC-By-1.0",
-                "MIT AND (CC-BY-4.0 OR CC-BY-NC-4.0)"):
+                "MIT AND (CC-BY-4.0 OR Apache-2.0)"):
         d = lp.decide(raw)
         assert d.decision == "allow" and d.attribution_required and "attribution" in d.obligations, raw
         assert lp.required_groups_for(d) == lp.required_groups("attribution") != [], raw
-    assert parse_licence("MIT AND (CC-BY-4.0 OR CC-BY-NC-4.0)").elected == "mit and cc-by-4.0"
+    assert parse_licence("MIT AND (CC-BY-4.0 OR Apache-2.0)").elected == "mit and cc-by-4.0"
     # the most restrictive class still decides
     assert lp.decide("ISC AND CC-BY-NC-4.0").decision == "drop"
     assert lp.decide("Apache-2.0 AND CC-BY-SA-4.0").cls == "share_alike_text"
@@ -1330,13 +1332,13 @@ LIC_TABLE_C3 = [('(MIT OR Apache-2.0) AND CC-BY-4.0', 'permissive'), ('MIT AND C
     ('https://creativecommons.org/licenses/by/4.0/?x=nc', 'restricted_nc_nd'),
     ('https://creativecommons.org/licenses/by%2Dnc/4.0/', 'restricted_nc_nd'),
     ('https://creativecommons.org/licenses/by_nc/4.0/', 'restricted_nc_nd'),
-    ('creativecommons.org/licenses/BY-NC/4.0', 'restricted_nc_nd'), ('CC0 OR CC-BY-NC', 'public_domain'),
-    ('CC-BY-NC OR CC0', 'public_domain'), ('LicenseRef-scancode-proprietary', 'unknown'), ('Custom', 'unknown'),
+    ('creativecommons.org/licenses/BY-NC/4.0', 'restricted_nc_nd'), ('CC0 OR CC-BY-NC', 'restricted_nc_nd'),
+    ('CC-BY-NC OR CC0', 'restricted_nc_nd'), ('LicenseRef-scancode-proprietary', 'unknown'), ('Custom', 'unknown'),
     ('Other', 'unknown'), ('', 'unknown'), ('  ', 'unknown'), ('MiT', 'permissive'),
     ('cC-By-Nc-4.0', 'restricted_nc_nd'), ('CC-BY-4.0 WITH Commons-Clause', 'restricted_nc_nd'),
     ('Apache-2.0 WITH LLVM-exception', 'permissive'), ('MIT WITH foo', 'unknown'),
     ('CC BY-ND 4.0', 'restricted_nc_nd'), ('CC-BY-SA-4.0', 'share_alike_text'), ('GFDL-1.3', 'share_alike_text'),
-    ('CC-BY-SA-4.0 OR GPL-3.0', 'share_alike_text'), ('BSD-3-Clause-No-Nuclear-License', 'unknown'),
+    ('CC-BY-SA-4.0 OR GPL-3.0', 'copyleft'), ('BSD-3-Clause-No-Nuclear-License', 'unknown'),
     ('Apache License 2.0 (no commercial use)', 'unknown'), ('MIT (research only)', 'unknown'),
     ('CC-BY-4.0, CC-BY-NC-4.0', 'restricted_nc_nd'), ('cc-by-4.0; nc', 'restricted_nc_nd'),
     ('Creative Commons Attribution Non Commercial', 'restricted_nc_nd'), ('CC BY NC-SA', 'restricted_nc_nd'),
@@ -1351,7 +1353,7 @@ LIC_TABLE_C3 = [('(MIT OR Apache-2.0) AND CC-BY-4.0', 'permissive'), ('MIT AND C
     ('CC-BY-3.0-IGO', 'unknown'), ('CC BY-IGO 3.0', 'unknown'), ('CC-BY-SA-3.0-IGO', 'unknown'),
     ('cc-by-xx', 'unknown'), ('ccbyzz', 'unknown'), ('MIT OR', 'unknown'), ('(MIT', 'unknown'), ('MIT)', 'unknown'),
     ('MIT AND', 'unknown'), ('and', 'unknown'), ('or', 'unknown'), ('cc-by-4.0 and later', 'unknown'),
-    ('GPL-2.0-or-later', 'copyleft'), ('LGPL-2.1+', 'copyleft'), ('Apache-2.0 OR LicenseRef-NC', 'permissive'),
+    ('GPL-2.0-or-later', 'copyleft'), ('LGPL-2.1+', 'copyleft'), ('Apache-2.0 OR LicenseRef-NC', 'restricted_nc_nd'),
     ('CC-BY-4.0 with attribution-noncommercial', 'restricted_nc_nd'),
     ('apache-2.0-noncommercial', 'restricted_nc_nd'), ('bsd-nc', 'restricted_nc_nd'), ('psf-nc', 'restricted_nc_nd'),
     ('python-noncommercial', 'restricted_nc_nd'), ('mit-nd', 'restricted_nc_nd'),
@@ -1359,7 +1361,7 @@ LIC_TABLE_C3 = [('(MIT OR Apache-2.0) AND CC-BY-4.0', 'permissive'), ('MIT AND C
     ('C\u200bC B\u200bY-N\u200bC', 'restricted_nc_nd'),
     ('\uff23\uff23 \uff22\uff39-\uff2e\uff23', 'restricted_nc_nd'), ('CC BY-N\u0421', 'unknown'),
     ('CC-BY-SA-4.0 AND CC-BY-NC-SA-4.0', 'restricted_nc_nd'), ('openrail', 'unknown'), ('OpenRAIL-M', 'unknown'),
-    ('llama2', 'unknown'), ('cc-by-nc-sa-4.0 OR cc0', 'public_domain'),
+    ('llama2', 'unknown'), ('cc-by-nc-sa-4.0 OR cc0', 'restricted_nc_nd'),
     ('Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/', 'attribution'),
     ('Creative Commons - Attribution Non-Commercial - https://creativecommons.org/licenses/by/4.0/', 'restricted_nc_nd'),
     ('Creative Commons - Attribution - https://creativecommons.org/licenses/by-nc/4.0/', 'restricted_nc_nd'),
@@ -1367,7 +1369,7 @@ LIC_TABLE_C3 = [('(MIT OR Apache-2.0) AND CC-BY-4.0', 'permissive'), ('MIT AND C
     ('Public Domain Dedication and License', 'public_domain'),
     ('Open Data Commons Attribution License', 'attribution'), ('odc-by', 'attribution'), ('ODbL', 'copyleft'),
     ('cc-by-sa-4.0 WITH Classpath-exception-2.0', 'share_alike_text'),
-    ('MIT AND (CC-BY-4.0 OR CC-BY-NC-4.0)', 'permissive'), ('MIT OR CC-BY-4.0', 'attribution'),
+    ('MIT AND (CC-BY-4.0 OR CC-BY-NC-4.0)', 'restricted_nc_nd'), ('MIT OR CC-BY-4.0', 'attribution'),
     ('CC-BY-4.0 OR MIT', 'attribution'), ('MIT-0', 'permissive'), ('Unlicense', 'public_domain'),
     ('WTFPL', 'permissive'), ('Apache', 'unknown'), ('apache-whatever-proprietary', 'unknown'),
     ('bsdlike-proprietary', 'unknown'), ('boost-nc', 'restricted_nc_nd'), ('BSD-4-Clause', 'unknown'),
@@ -1623,7 +1625,7 @@ def test_c4_b4_old_and_misspelt_prose_configs_are_refused(tmp_path):
 def test_c4_b4_licence_policy_is_strict(tmp_path):
     import v5.licence_v5 as lv
     lp = LicencePolicyV5.load()
-    assert lv.NORMALIZER_VERSION == "7" and lp.raw["normalizer_version"] == "7"
+    assert lv.NORMALIZER_VERSION == "8" and lp.raw["normalizer_version"] == "8"
     old = copy.deepcopy(dict(lp.raw))
     old["normalizer_version"] = "3"
     path = tmp_path / "licence_policy_v3.json"
@@ -3308,7 +3310,7 @@ def test_lane_c3_long_names_with_words_containing_markers_or_matching_targets_ar
 
 def test_lane_c3_licence_markers_change_no_classification():
     import v5.licence_v5 as lv
-    assert lv.NORMALIZER_VERSION == "7"
+    assert lv.NORMALIZER_VERSION == "8"
     LicencePolicyV5.load()  # the shipped policy still validates
     for raw, cls in [("General Public License", "unknown"), ("Magnus Permissive License", "unknown"),
                      ("Personal Use Only", "unknown"), ("Sleepycat", "unknown"), ("Copyleft", "copyleft"),

@@ -246,7 +246,6 @@ def test_kept_permissive_row_always_requires_the_notice(meta):
 @pytest.mark.parametrize("meta", [
     {"detected_licenses": [], "license_type": "permissive"},
     {"detected_licenses": [], "license_type": "attribution"},
-    {"detected_licenses": ["MIT AND no_license"]},
     {"detected_licenses": ["none"], "license_type": "permissive"},
 ])
 def test_admitted_permissive_or_attribution_sets_notice(meta):
@@ -388,7 +387,8 @@ def test_or_with_a_non_admitted_alternative_is_never_kept(expr, reason):
 def test_dataset_or_with_copyleft_follows_the_disjunction_policy():
     with pytest.raises(SourceBlocked):
         POL.check_dataset("MIT OR GPL-3.0")
-    assert RELAX.check_dataset("MIT OR GPL-3.0") == "permissive"
+    with pytest.raises(SourceBlocked):  # the relaxed option never elects past copyleft
+        RELAX.check_dataset("MIT OR GPL-3.0")
 
 
 # ---- cycle 3: refused format characters, over-long row ids, GATE_VERSION -----------------------------------------
@@ -448,3 +448,58 @@ def test_unclassified_spdx_line_stays_visible_to_the_bare_token_scan():
     bad = SCAN.scan("# SPDX-License-Identifier: MIT WITH Qt-GPL-exception-9.9\n" + tail, "python", None)
     assert bad.unknown_spdx and bad.drop_reason == "copyleft_header", bad
     assert any(h.startswith("leading:") for h in bad.copyleft_hits), bad
+
+
+# ---- cycle 4: the relaxed option never elects past copyleft; None / NONE handling; capped SPDX line ---------------
+
+@pytest.mark.parametrize("expr", ["MIT OR GPL-3.0", "GPL-2.0 OR MIT", "MIT OR LicenseRef-GPL", "Apache-2.0 OR AGPL-3.0",
+                                  "MIT OR GPL-3.0-NC", "MIT OR CC-BY-NC-4.0", "MIT OR LicenseRef-scancode-gpl-2.0-plus"])
+def test_relaxed_option_never_elects_past_copyleft_or_restricted(expr):
+    assert RELAX.evaluate_file_expression(expr)[0] in ("copyleft_disjunction", "copyleft_spdx", "restricted_spdx"), expr
+    assert RELAX.classify_expression(expr)[0] in ("copyleft", "restricted_other"), expr
+    with pytest.raises(SourceBlocked):
+        RELAX.check_dataset(expr)
+    r = RowLicenceGate().check(Row(row_id="1", source="s", licence_meta={"detected_licenses": [expr]}),
+                               RunContext(licence_policy=RELAX))
+    assert r.verdict is Verdict.DROP, (expr, r)
+    assert FileLicenceScanner(RELAX, texts={}).scan(f"// SPDX-License-Identifier: {expr}\nint x;\n", "c", None).drop_reason
+
+
+def test_relaxed_option_is_still_accepted_and_keeps_permissive_disjunctions():
+    assert RELAX.evaluate_file_expression("MIT OR Apache-2.0")[0] is None
+    assert RELAX.check_dataset("MIT OR Apache-2.0") == "permissive"
+
+
+@pytest.mark.parametrize("ids", [[None], [""], ["  "], [None, "MIT"], [0], [{}], [["MIT"]]])
+def test_row_gate_non_string_or_empty_detected_license_quarantines(ids):
+    assert _row_gate({"detected_licenses": ids}).verdict is Verdict.QUARANTINE, ids
+    assert _row_gate({"license_type": "permissive", "detected_licenses": ids}).verdict is Verdict.QUARANTINE, ids
+
+
+@pytest.mark.parametrize("expr", ["MIT AND NONE", "MIT AND no_license", "NONE AND MIT", "(MIT) AND (NONE)", "MIT AND Apache-2.0 AND NONE"])
+def test_and_with_none_quarantines(expr):
+    assert POL.evaluate_file_expression(expr)[0] == "unknown_spdx", expr
+    assert POL.classify_expression(expr)[0] == "unknown", expr
+    assert _row_gate({"detected_licenses": [expr]}).verdict is Verdict.QUARANTINE, expr
+    with pytest.raises(SourceBlocked):
+        POL.check_dataset(expr)
+
+
+def test_none_alone_is_unchanged():
+    assert POL.evaluate_file_expression("NONE")[0] is None
+
+
+def test_spdx_line_past_the_cap_quarantines_when_the_language_is_unknown():
+    long_tail = " " * 400 + "AND Proprietary"
+    for tail in (long_tail, "x" * 400):
+        text = "# SPDX-License-Identifier: MIT" + tail + "\nint x;\n"
+        res = SCAN.scan(text, None, None)
+        assert res.drop_reason is None and res.quarantine_reason == "licence_unknown_spdx", (tail[:10], res)
+    # a line inside the cap is read in full
+    assert SCAN.scan("# SPDX-License-Identifier: MIT\nint x;\n", None, None).quarantine_reason is None
+    # a line that ends exactly at the cap is not truncated
+    exact = "# SPDX-License-Identifier: MIT" + " " * (300 - len("MIT")) + "\nint x;\n"
+    assert SCAN.scan(exact, None, None).quarantine_reason is None
+    # a drop reason in the part that was read still wins over the quarantine
+    gpl = "# SPDX-License-Identifier: GPL-3.0" + " " * 400 + "z\nint x;\n"
+    assert SCAN.scan(gpl, None, None).drop_reason == "copyleft_spdx"

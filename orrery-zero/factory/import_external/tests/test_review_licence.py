@@ -51,7 +51,7 @@ def test_unknown_id_not_rescued_by_relaxed_disjunction_config():
     # an OR with an unrecognised alternative elects nothing, so the copyleft alternative drops the SPDX line itself
     assert res.drop_reason == "copyleft_spdx"
     assert relaxed.scan("# SPDX-License-Identifier: MIT AND Totally-Unknown-1.0\n" + body(2)).quarantine_reason == "licence_unknown_spdx"
-    assert relaxed.scan("# SPDX-License-Identifier: GPL-2.0 OR MIT\n" + body(2)).drop_reason is None
+    assert relaxed.scan("# SPDX-License-Identifier: GPL-2.0 OR MIT\n" + body(2)).drop_reason == "copyleft_disjunction"
 
 
 @pytest.mark.parametrize("header", [

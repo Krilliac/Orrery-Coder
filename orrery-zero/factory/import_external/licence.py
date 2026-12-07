@@ -26,6 +26,8 @@ ALLOWED_CLASSES = frozenset({"permissive", "attribution", "no_license"})
 BLOCKED_CLASSES = frozenset({"copyleft", "restricted_no_training", "restricted_other"})
 # least to most restrictive (``_rank``: OR takes the least, AND the most restrictive class)
 _ORDER = ["permissive", "attribution", "no_license", "unknown", "copyleft", "restricted_other", "restricted_no_training"]
+_IDX = {c: i for i, c in enumerate(_ORDER)}  # class -> rank, built once
+_NOTICE_CLASSES = frozenset({"permissive", "attribution"})  # ids of these classes never name a copyleft family
 
 
 class SourceBlocked(Exception):
@@ -116,7 +118,7 @@ def parse_spdx_expression(expr: str) -> _Node:
     characters of ``_CF_TOLERATED`` (zero-width spaces/joiners, bidi marks/embeddings/isolates, BOM, soft hyphen) are
     removed; any other one (a tag character U+E0000-E007F, an invisible operator) makes it malformed instead of being
     silently deleted."""
-    if not expr.isascii() and any(ord(ch) in _refused_cf() for ch in expr):
+    if not expr.isascii() and not _refused_cf().isdisjoint(map(ord, expr)):
         raise ValueError("format character outside the tolerated set")
     expr = normalise_expression(expr)
     if _EXPR_BAD_CHAR.search(expr):
@@ -327,7 +329,7 @@ class LicencePolicy:
         exc = self.classify_exception(node.exception)
         if exc == "permissive":
             return base
-        return _ORDER[max(_ORDER.index(base), _ORDER.index(exc))]
+        return _ORDER[max(_IDX[base], _IDX[exc])]
 
     def _leaf_classes(self, node: _Node) -> list[str]:
         if node.op == "id":
@@ -349,18 +351,20 @@ class LicencePolicy:
         if node.op == "id":
             return self.leaf_class(node)
         ranks = [self._rank(k, skip_copyleft) for k in node.kids]
-        idx = [_ORDER.index(r) for r in ranks]
+        idx = [_IDX[r] for r in ranks]
         if node.op == "and":
+            if len(ranks) > 1 and "no_license" in ranks:  # "MIT AND NONE": NONE grants nothing, so it is unresolved
+                return _ORDER[max(idx + [_IDX["unknown"]])]
             return _ORDER[max(idx)]
         admitted = [i for i, r in zip(idx, ranks) if r in _OR_ADMITTED]
         if admitted and all(r in _OR_ADMITTED or (skip_copyleft and r == "copyleft") for r in ranks):
             return _ORDER[min(admitted)]
-        return _ORDER[max(idx + [_ORDER.index("unknown")])]
+        return _ORDER[max(idx + [_IDX["unknown"]])]
 
     def classify_expression(self, expr: str) -> tuple[str, list[str]]:
-        """-> (class, ids). For a malformed expression the class is 'unknown'. An OR elects past a copyleft alternative
-        only under ``copyleft_disjunction="allow_if_permissive_option"`` (under ``drop``, ``MIT OR GPL-3.0`` is
-        copyleft, as the file and row gates drop it)."""
+        """-> (class, ids). For a malformed expression the class is 'unknown'. An OR never elects past a copyleft
+        or restricted alternative, whatever ``copyleft_disjunction`` says: ``MIT OR GPL-3.0`` is copyleft, as the file
+        and row gates drop it."""
         expr = expr.strip()
         if expr.lower() in PER_FILE_TOKENS:
             return "per_file", [expr.lower()]
@@ -368,7 +372,7 @@ class LicencePolicy:
             node = parse_spdx_expression(expr)
         except ValueError:
             return "unknown", []
-        return self._rank(node, skip_copyleft=self.copyleft_disjunction != "drop"), _ids_of(node)
+        return self._rank(node, skip_copyleft=False), _ids_of(node)
 
     def evaluate_file_expression(self, expr: str) -> tuple[Optional[str], list[str]]:
         """-> (reason or None, ids) for an SPDX-License-Identifier expression found in a file.
@@ -425,7 +429,9 @@ class LicencePolicy:
         if "restricted_no_training" in classes:
             return "no_training_terms"
         best = self._rank(node)
-        copyleft = "copyleft" in classes or any(self.copyleft_family(i) for i in _ids_of(node))
+        # copyleft_family is run only for an id whose class is not already permissive or attribution
+        copyleft = "copyleft" in classes or any(
+            c not in _NOTICE_CLASSES and self.copyleft_family(i) for i, c in zip(_ids_of(node), classes))
         if not copyleft:
             if any(c in BLOCKED_CLASSES for c in classes) and best in BLOCKED_CLASSES:
                 return "restricted_spdx"
@@ -436,12 +442,9 @@ class LicencePolicy:
             return "copyleft_spdx"
         if best in ("restricted_other", "restricted_no_training"):
             return "restricted_spdx"
-        # a copyleft id appears, but another alternative is allowed (disjunction)
-        if self.copyleft_disjunction == "drop":
-            return "copyleft_disjunction"
-        if best == "unknown":
-            return "unknown_spdx"
-        return None
+        # a copyleft id appears, but another alternative is allowed (disjunction): it is never elected past, under
+        # either ``copyleft_disjunction`` value (``allow_if_permissive_option`` is kept for config compatibility)
+        return "copyleft_disjunction"
 
     def _evaluate_malformed(self, expr: str, header: Optional[str]) -> tuple[str, list[str]]:
         """Reason for an expression that does not parse: read token by token (after NFKC and format-character removal)
@@ -549,6 +552,7 @@ _BARE_TOKEN = re.compile(r"\b(?:A|L)?GPL(?:v?[23](?:\.[01])?)?\+?(?![A-Za-z0-9])
                          re.IGNORECASE)
 # Short forms that are ordinary words when lower-case (cpl, epl, osl) are matched in capitals only.
 _BARE_TOKEN_CS = re.compile(r"\b(?:EPL|OSL|CDDL|CPL|GFDL|SSPL|ODbL|MS-RL|CeCILL(?:-[A-C0-9.]{1,4})?)(?:-?[0-9](?:\.[0-9])?)?(?![A-Za-z0-9])")
+_SPDX_LINE_MAX = 300  # characters of an SPDX line read (the pattern below); see ``FileLicenceScanner.scan``
 _SPDX_LINE = re.compile(r"SPDX-License-Identifier[ \t]{0,4}:[ \t]{0,4}([^\r\n]{1,300})", re.IGNORECASE)
 _SPDX_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|'''|#}|\*\))\s{0,8}$")
 _NO_TRAIN = tuple(re.compile(rx, re.IGNORECASE) for rx in (
@@ -729,6 +733,11 @@ class FileLicenceScanner:
             expr = _SPDX_TAIL.sub("", m.group(1).strip()).strip(" *#/")
             reason, ids = self.policy.evaluate_file_expression(expr)
             res.spdx_ids.extend(ids)
+            if (lang is None and reason is None and len(m.group(1)) == _SPDX_LINE_MAX
+                    and m.end() < len(text) and text[m.end()] not in ("\r", "\n")):
+                # the cap cut the line: the text past it was never read, so an admitted reading cannot stand (a drop
+                # reason found in the part that was read still wins)
+                reason = "unknown_spdx"
             if reason == "unknown_spdx":
                 res.unknown_spdx.append(expr[:80])
             elif reason is not None:
@@ -860,10 +869,13 @@ class RowLicenceGate(Gate):
             raw_ids = [raw_ids]
         if not isinstance(raw_ids, (list, tuple)):
             return self.quarantine("licence_unknown", ids=[str(raw_ids)[:80]])
-        ids = [str(i) for i in raw_ids]
+        ids = [i if isinstance(i, str) else str(i) for i in raw_ids]
         unknown: list[str] = []
         notice = False
-        for i in ids:
+        for raw_i, i in zip(raw_ids, ids):
+            if not isinstance(raw_i, str) or not i.strip():  # None / a number is no licence id ("None" is not SPDX NONE)
+                unknown.append(i[:80])
+                continue
             if len(i) > _ROW_ID_MAX:  # never parsed: an over-long id is not a licence id
                 unknown.append(i[:80])
                 continue
