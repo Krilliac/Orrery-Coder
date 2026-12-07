@@ -1,9 +1,10 @@
 # Data-import / corpus-gate dependencies (tree-sitter parse gate, orrery-zero/factory/import_external/parsing.py).
 # Every pin below was confirmed with `pip download --no-deps --only-binary :all:` on CPython 3.12 win_amd64
-# (2026-12-06) and imports through ParserRegistry.with_tree_sitter() against tree-sitter 0.27.0 (all 18 _TREE_SITTER_MODULES
+# (2026-12-06) and imports through ParserRegistry.with_tree_sitter() against tree-sitter 0.27.0 (all 19 _TREE_SITTER_MODULES
 # languages load). Every language in _TREE_SITTER_MODULES has a wheel, so none is tag-only for lack of a grammar.
 # PowerShell is checked by tree-sitter-pwsh (default gate; a pure parser that loads nothing). The real `pwsh` worker
-# (PowerShellParser, PowerShell 7+ on PATH) is an explicit opt-in second opinion (ParserRegistry.with_powershell()).
+# (PowerShellParser, PowerShell 7+ on PATH) is an explicit opt-in second opinion (ParserRegistry.with_powershell(); it needs trusted_input=True and is
+# trusted-input only, because pwsh resolves attacker-chosen assembly/module names while parsing).
 # Licence: tree-sitter-pwsh 0.38.1 is MIT (upstream wharflab/tree-sitter-powershell, a fork of airbus-cert/tree-sitter-powershell).
 tree-sitter==0.27.0
 tree-sitter-python==0.25.0
