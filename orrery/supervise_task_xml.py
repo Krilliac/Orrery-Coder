@@ -8,9 +8,13 @@ be killed on day 3) and has no working directory (``python -m orrery...`` would 
 
   - ExecutionTimeLimit PT0S (no limit), MultipleInstancesPolicy IgnoreNew (one supervisor at a time),
     no stop on battery, StartWhenAvailable;
-  - a logon trigger (any user, or ``--user``);
+  - a logon trigger for ONE user (default: the current user, DOMAIN\\NAME from the environment; ``--any-user`` drops
+    the restriction); the task runs only at logon, and a supervisor that crashes is not restarted until the next
+    logon (no RestartOnFailure: the supervisor's deliberate stops, such as 87 or 75, would be relaunched too);
+  - Priority 5 (normal; 7 is below-normal and would starve the trainer during builds);
   - one action: PYTHON -m orrery.supervise_train [options] -- <your train command with ``--resume-state auto``
-    and without ``--new-run``>, with WorkingDirectory set to the repository root (the folder that contains the
+    and without ``--new-run``; an explicit ``--resume-state X`` is kept, and the supervisor switches to ``auto`` once the
+    state directory holds states>, with WorkingDirectory set to the repository root (the folder that contains the
     ``orrery`` package; override with ``--working-dir``).
 
 Usage (PowerShell or cmd), then register it yourself if you want it:
@@ -25,20 +29,24 @@ Delete the task with ``schtasks /Delete /TN "OrreryTrain1B" /F``. Standard libra
 from __future__ import annotations
 
 import argparse
+import getpass
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Sequence
 from xml.sax.saxutils import escape
 
-from orrery.supervise_train import restart_command
+from orrery.supervise_train import has_resume_state
 
 NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 
 def task_command(train_cmd: Sequence[str]) -> list[str]:
-    """The stored train command: ``--resume-state auto`` and never ``--new-run`` (a logon start must continue)."""
-    return [t for t in restart_command(train_cmd) if t != "--new-run"]
+    """The stored train command: never ``--new-run`` (a logon start must continue), and ``--resume-state auto`` unless
+    the command already names one (kept as given; the supervisor itself switches to ``auto`` once states exist)."""
+    cmd = [t for t in train_cmd if t != "--new-run"]
+    return cmd if has_resume_state(cmd) else [*cmd, "--resume-state", "auto"]
 
 
 def build_task_xml(
@@ -76,7 +84,7 @@ def build_task_xml(
         "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
         "    <WakeToRun>false</WakeToRun>\n"
         "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
-        "    <Priority>7</Priority>\n"
+        "    <Priority>5</Priority>\n"
         "  </Settings>\n"
         '  <Actions Context="Author">\n'
         "    <Exec>\n"
@@ -89,12 +97,20 @@ def build_task_xml(
     )
 
 
+def current_user() -> str:
+    """``DOMAIN\\NAME`` of the user running this script (the environment's USERDOMAIN/USERNAME, else getpass)."""
+    name = os.environ.get("USERNAME") or getpass.getuser()
+    domain = os.environ.get("USERDOMAIN")
+    return f"{domain}\\{name}" if domain else name
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Print or write a Task Scheduler XML for orrery.supervise_train.")
     p.add_argument("--output", type=Path, default=None, help="Write the XML here (UTF-16); default: print it")
     p.add_argument("--python", default=sys.executable, help="Python executable the task runs (default: this one)")
     p.add_argument("--working-dir", default=str(Path(__file__).resolve().parents[1]), help="Default: the repository root")
-    p.add_argument("--user", default=None, help="Logon trigger for this user only (default: any user)")
+    p.add_argument("--user", default=None, help="Logon trigger for this user (default: the current user, DOMAIN\\NAME)")
+    p.add_argument("--any-user", action="store_true", help="Trigger at any user's logon")
     p.add_argument("--max-restarts", type=int, default=None)
     p.add_argument("--supervisor-arg", action="append", default=[], help="Extra supervise_train argument (repeatable)")
     p.add_argument("child", nargs=argparse.REMAINDER, help="'--' then the training command")
@@ -107,7 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sup_args = list(args.supervisor_arg)
     if args.max_restarts is not None:
         sup_args = ["--max-restarts", str(args.max_restarts), *sup_args]
-    xml = build_task_xml(child, python=args.python, working_dir=args.working_dir, supervisor_args=sup_args, user=args.user)
+    xml = build_task_xml(child, python=args.python, working_dir=args.working_dir, supervisor_args=sup_args, user=None if args.any_user else (args.user or current_user()))
     if args.output is not None:
         args.output.write_bytes(xml.encode("utf-16"))  # BOM + UTF-16LE, as Task Scheduler expects
     else:

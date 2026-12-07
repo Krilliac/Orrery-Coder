@@ -30,14 +30,39 @@ def test_xml_has_no_time_limit_working_dir_single_instance_and_logon_trigger():
     args = exe.find("t:Arguments", NS).text
     assert args.startswith("-m orrery.supervise_task_xml".replace("supervise_task_xml", "supervise_train"))
     assert "--max-restarts 6" in args and " -- " in args
-    assert args.endswith("--resume-state auto"), "the stored command resumes"
-    assert "--new-run" not in args and "x.pt" not in args
+    assert "--resume-state x.pt" in args, "an explicit --resume-state is kept as given"
+    assert "--new-run" not in args and "--resume-state auto" not in args
     assert '"RUN DIR"' in args, "arguments with spaces are quoted"
 
 
+def test_priority_is_normal_not_below_normal():
+    root = _parse(tx.build_task_xml(["p"], python="p", working_dir="w"))
+    assert root.find("t:Settings/t:Priority", NS).text == "5"
+
+
+def test_a_command_without_resume_state_gets_auto():
+    plain = ["PY", "-m", "orrery.train_lm", "--out", "o", "--new-run"]
+    assert tx.task_command(plain) == ["PY", "-m", "orrery.train_lm", "--out", "o", "--resume-state", "auto"]
+    root = _parse(tx.build_task_xml(plain, python="PY", working_dir="w"))
+    assert root.find("t:Actions/t:Exec/t:Arguments", NS).text.endswith("--resume-state auto")
+
+
 def test_user_is_escaped_and_optional():
-    root = _parse(tx.build_task_xml(["p", "-m", "orrery.train_lm", "--out", "o"], python="p", working_dir="w", user="A&B\me"))
-    assert root.find("t:Triggers/t:LogonTrigger/t:UserId", NS).text == "A&B\me"
+    name = "A&B" + chr(92) + "me"
+    root = _parse(tx.build_task_xml(["p", "-m", "orrery.train_lm", "--out", "o"], python="p", working_dir="w", user=name))
+    assert root.find("t:Triggers/t:LogonTrigger/t:UserId", NS).text == name
+
+
+def test_cli_defaults_the_trigger_to_the_current_user_and_any_user_drops_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERDOMAIN", "DOM")
+    monkeypatch.setenv("USERNAME", "someone")
+    assert tx.current_user() == "DOM" + chr(92) + "someone"
+    out = tmp_path / "t.xml"
+    tx.main(["--output", str(out), "--", "PY", "-m", "orrery.train_lm"])
+    root = ET.fromstring(out.read_bytes())
+    assert root.find("t:Triggers/t:LogonTrigger/t:UserId", NS).text == "DOM" + chr(92) + "someone"
+    tx.main(["--output", str(out), "--any-user", "--", "PY", "-m", "orrery.train_lm"])
+    assert ET.fromstring(out.read_bytes()).find("t:Triggers/t:LogonTrigger/t:UserId", NS) is None
 
 
 def test_cli_writes_utf16_file_and_prints_otherwise(tmp_path, capsys):
@@ -47,7 +72,7 @@ def test_cli_writes_utf16_file_and_prints_otherwise(tmp_path, capsys):
     assert raw[:2] in (b"\xff\xfe", b"\xfe\xff")
     root = ET.fromstring(raw)  # the parser honours the BOM / UTF-16 declaration
     assert root.find("t:Settings/t:ExecutionTimeLimit", NS).text == "PT0S"
-    assert "--resume-state auto" in root.find("t:Actions/t:Exec/t:Arguments", NS).text
+    assert root.find("t:Actions/t:Exec/t:Arguments", NS).text.endswith("--resume-state auto")
     assert tx.main(["--python", "PY", "--working-dir", "W", "--", "PY", "-m", "orrery.train_lm"]) == 0
     assert "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in capsys.readouterr().out
 

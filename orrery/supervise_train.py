@@ -2,14 +2,19 @@
 """Restart supervisor for a long ``orrery.train_lm`` run.
 
 Runs the training command given after ``--`` as a child process and, when it ends abnormally, starts it again with
-``--resume-state auto`` (train_lm resumes from the newest state under the run's out dir, or starts fresh when there is
-none yet). Standard library only; no path or drive is assumed.
+``--resume-state auto`` (train_lm resumes from the newest state under the run's state directory). Standard library
+only (no torch import); no path or drive is assumed.
 
     python -m orrery.supervise_train [options] -- python -m orrery.train_lm --out RUN_DIR ... (the usual arguments)
 
 The run's out dir is read from the child's ``--out`` (or give ``--out-dir``). Do not put ``--resume`` (an HF
-checkpoint) in the command; any ``--resume-state`` it carries is replaced by ``auto`` on a restart (the first launch
-runs the command exactly as given).
+checkpoint) in the command. How ``--resume-state`` is handled on every launch, the first included:
+  - the state directory (the child's ``--state-path`` directory, else the out dir) holds states: the command runs with
+    ``--resume-state auto`` (an explicit value is replaced, because the newest state is the one to continue);
+  - it holds none, and the command has an explicit ``--resume-state X`` (a state from another run, or ``latest``):
+    kept exactly as given, so a new out dir seeded from an old state really starts from that state (and ``latest``
+    into an empty dir keeps train_lm's own FileNotFoundError refusal);
+  - it holds none and the command has no ``--resume-state``: ``--resume-state auto`` is added (a fresh start).
 
 Exit-code policy (the child's code decides):
     0        the child finished its process normally. The supervisor then reads the child's own ``run_end`` event in
@@ -29,20 +34,27 @@ Restarts are capped at ``--max-restarts`` (default 6) within any rolling 24 h; w
 stops with a message and exits 70. Before each restart the free space on the state directory's drive must be at
 least ``--min-free-gb`` (default: twice the size of the newest state file there; ``--state-path`` of the child
 command is honoured); below it the supervisor stops and exits 71. A second supervisor on the same out dir is
-refused with exit 72 (``supervisor.lock`` holds the pid; a lock of a dead pid is replaced). A child that exits 1 because
+refused with exit 72: ``supervisor.lock`` carries an operating-system lock (a byte-range lock on Windows, flock
+elsewhere) held for the supervisor's lifetime and released by the OS when the process dies, however it dies, so a
+reboot or a kill never leaves a stale lock; the pid written inside is only for the message. Exit 73: the lock file
+could not be opened. A child that exits 1 because
 of a refused-but-not-argparse argument (many checks raise ValueError) is indistinguishable from a crash, so it burns
 restarts until the cap stops it.
 
-Every launch, the first included, runs the command with ``--resume-state auto`` (any ``--resume-state`` in it is
-replaced): into an out dir that holds states it resumes, into an empty one it starts fresh. ``--new-run`` is removed
-from the command whenever the out dir already holds state files, so a stored command can never silently start a
-new trajectory from step 0 after a reboot or restart (the event ``new_run_stripped`` is logged).
+``--new-run`` in the command with states already present is refused at the FIRST launch (exit 2, a clear message):
+resuming silently would not be what the flag asks for. On a later restart it is removed (event ``new_run_stripped``),
+because the run that ``--new-run`` started now owns the states; so a stored command can never start a new trajectory
+from step 0 after a crash. The Task Scheduler XML generator removes ``--new-run`` up front.
 
 Ctrl+C, Ctrl+Break or SIGTERM to the supervisor forwards a graceful stop to the child (CTRL_BREAK_EVENT on Windows,
 SIGTERM elsewhere; train_lm saves a state on both), waits up to ``--grace-seconds`` (default 600) for it to finish,
 then terminates it and exits 130 WITHOUT restarting. The child is started in its own process group on Windows so the
-console's Ctrl+C reaches only the supervisor, which then forwards it once. On Windows the child also lives in a job
-object that kills it when the supervisor dies for any reason, so no orphan trainer keeps the GPU.
+console's Ctrl+C reaches only the supervisor, which then forwards it once. If the forward fails (a supervisor
+without a console, e.g. a hidden scheduled task), that is logged (``graceful_signal_failed``) and the child is
+terminated at once instead of waiting out the grace period; the graceful stop for such a run is the operator writing a
+past epoch (for example ``1``) into the file named by the child's ``--wall-deadline-file``: train_lm then saves and
+ends at the next step boundary, and the supervisor exits 75 (stopped early, not restarted). On Windows the child also
+lives in a job object that kills it when the supervisor dies for any reason, so no orphan trainer keeps the GPU.
 
 The child's stderr is passed through and its last 20 lines are copied into the ``child_exit`` log event when it exits
 non-zero. Every event is appended as one JSON line to ``<out dir>.supervisor.jsonl`` (next to the out dir, so a fresh
@@ -60,7 +72,9 @@ instance at a time, logon trigger, ``--resume-state auto`` in the command) and r
     (or, in PowerShell: Register-ScheduledTask -TaskName OrreryTrain1B -Xml (Get-Content TASK.xml -Raw))
 
 Remove it with ``schtasks /Delete /TN "OrreryTrain1B" /F``. A logon start then continues the run from its last state
-(or starts it fresh when none exists), because every launch resumes with ``--resume-state auto``.
+(or starts it fresh when none exists), because every launch resumes with ``--resume-state auto``. The task runs only
+at logon, and a supervisor that itself crashes is not restarted until the next logon (the XML has no RestartOnFailure:
+the supervisor's deliberate stops, 87, 70, 71, 75 and the like, would be relaunched too).
 """
 from __future__ import annotations
 
@@ -69,6 +83,7 @@ import collections
 import datetime as _dt
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -84,6 +99,7 @@ EXIT_TOKS_COLLAPSE = 87
 EXIT_RESTART_CAP = 70
 EXIT_DISK_LOW = 71
 EXIT_LOCKED = 72
+EXIT_LOCK_ERROR = 73
 EXIT_STOPPED_EARLY = 75
 EXIT_UNVERIFIED_DONE = 76
 EXIT_INTERRUPTED = 130
@@ -151,23 +167,42 @@ def restart_command(cmd: Sequence[str]) -> list[str]:
     return [*out, "--resume-state", "auto"]
 
 
+RUNS_DIRNAME = "runs"  # copies of orrery.checkpointing.RUNS_DIRNAME / LATEST_JSON_NAME / existing_state_artifacts:
+LATEST_JSON_NAME = "latest.json"  # torch-free; a test pins them to the original on several layouts
+
+
 def has_state_artifacts(state_path: Path) -> bool:
-    """Whether the state directory already holds training states (train_lm's own definition; imported lazily)."""
-    from orrery.checkpointing import existing_state_artifacts
+    """Whether the state directory already holds training states (the same rule as
+    ``checkpointing.existing_state_artifacts``, kept torch-free so the supervisor stays small)."""
+    plain = Path(state_path)
+    root = plain.parent
+    if not root.is_dir():
+        return False
+    runs = root / RUNS_DIRNAME
+    if runs.is_dir() and any(runs.iterdir()):
+        return True
+    if (root / "superseded").is_dir():
+        return True
+    flat = re.compile(re.escape(plain.stem) + r"\..+" + re.escape(plain.suffix) + r"$")
+    for entry in root.iterdir():
+        if entry.is_file() and (entry.name in (plain.name, LATEST_JSON_NAME) or flat.match(entry.name)):
+            return True
+    return False
 
-    return bool(existing_state_artifacts(state_path))
+
+def has_resume_state(cmd: Sequence[str]) -> bool:
+    return any(t == "--resume-state" or t.startswith("--resume-state=") for t in cmd)
 
 
-def launch_command(cmd: Sequence[str], state_path: Path) -> tuple[list[str], bool]:
-    """The command for one launch: ``--resume-state auto``, and no ``--new-run`` when states already exist.
-
-    Returns (command, new_run_stripped)."""
-    out = restart_command(cmd)
-    stripped = False
-    if "--new-run" in out and has_state_artifacts(state_path):
-        out = [t for t in out if t != "--new-run"]
-        stripped = True
-    return out, stripped
+def launch_command(cmd: Sequence[str], has_states: bool) -> tuple[list[str], bool]:
+    """The command for one launch (see the module docstring). Returns (command, new_run_stripped)."""
+    if has_states:
+        out = restart_command(cmd)
+        stripped = "--new-run" in out
+        return [t for t in out if t != "--new-run"], stripped
+    if has_resume_state(cmd):
+        return list(cmd), False
+    return [*cmd, "--resume-state", "auto"], False
 
 
 def latest_state_size(root: Path, state_name: str = "training_state.pt") -> int:
@@ -315,50 +350,73 @@ class KillOnCloseJob:
             self.available = False
 
 
-def acquire_lock(lock_path: Path) -> int | None:
-    """Create ``lock_path`` holding this pid. Returns None when acquired, else the pid of the live holder.
+class RunLock:
+    """An exclusive operating-system lock on ``path`` for the life of the process (or until ``release``).
 
-    A lock whose pid is not running is replaced. Stdlib plus checkpointing's pid-liveness probe."""
-    from orrery.checkpointing import _pid_alive
+    Windows: ``msvcrt.locking`` on one byte far past the text (so the pid text stays readable by others); elsewhere
+    ``fcntl.flock``. The OS drops the lock when the process dies, however it dies, so there is no stale-lock
+    detection and nothing to unlink. The pid inside is for the refusal message only."""
 
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(3):
+    LOCK_OFFSET = 1 << 20
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fd: int | None = None
+
+    def acquire(self) -> int | None:
+        """None when acquired; else the pid written by the current holder (0 when unreadable). OSError: not openable."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT)  # non-inheritable by default (PEP 446)
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, self.LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                os.lseek(fd, 0, os.SEEK_SET)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            holder = 0
             try:
-                holder = int(lock_path.read_text(encoding="utf-8").strip())
+                os.lseek(fd, 0, os.SEEK_SET)
+                holder = int(os.read(fd, 32).decode("ascii", errors="ignore").strip() or 0)
             except (OSError, ValueError):
-                holder = 0
-            if holder > 0 and holder != os.getpid() and _pid_alive(holder):
-                return holder
-            try:
-                lock_path.unlink()
-            except OSError:
                 pass
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(str(os.getpid()))
+            os.close(fd)
+            return holder
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        self._fd = fd
         return None
-    return -1
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, self.LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        os.close(fd)
 
 
-def release_lock(lock_path: Path) -> None:
-    try:
-        if lock_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
-            lock_path.unlink()
-    except OSError:
-        pass
-
-
-def _send_graceful(proc: subprocess.Popen) -> None:
+def _send_graceful(proc: subprocess.Popen) -> str | None:
+    """Ask the child to save and stop. None on success, else the reason it could not be delivered."""
     try:
         if os.name == "nt":
             os.kill(proc.pid, signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
         else:
             proc.send_signal(signal.SIGTERM)
-    except (OSError, ValueError):
-        pass  # already gone
+    except (OSError, ValueError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
 
 
 class Supervisor:
@@ -392,6 +450,7 @@ class Supervisor:
         self.state_path = state_path if state_path is not None else state_path_from_command(self.cmd, out_dir)
         self.metrics_path = metrics_path if metrics_path is not None else metrics_path_from_command(self.cmd, out_dir)
         self.lock_path = out_dir / LOCK_NAME
+        self._lock = RunLock(self.lock_path)
         self.use_job_object = use_job_object
         self.job: KillOnCloseJob | None = None
         self.stop = threading.Event()
@@ -451,6 +510,11 @@ class Supervisor:
                 code = int(proc.wait(timeout=0.5))
                 if tee is not None:
                     tee.join(timeout=5)
+                if getattr(proc, "stderr", None) is not None:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
                 return code, self.stop.is_set()
             except subprocess.TimeoutExpired:
                 pass
@@ -460,7 +524,11 @@ class Supervisor:
                     stop_forwarded = True
                     deadline = now + self.grace_seconds
                     self.log("stop_requested", pid=proc.pid, grace_seconds=self.grace_seconds)
-                    _send_graceful(proc)
+                    failure = _send_graceful(proc)
+                    if failure is not None and proc.poll() is None:
+                        # No console to break into (a hidden scheduled task): waiting out the grace would be pointless.
+                        self.log("graceful_signal_failed", pid=proc.pid, error=failure)
+                        deadline = now
                 elif now >= deadline and not killed:
                     killed = True
                     self.log("grace_expired", pid=proc.pid)
@@ -471,9 +539,14 @@ class Supervisor:
 
     # -- main loop ---------------------------------------------------------------------------------------------
     def run(self) -> int:
-        holder = acquire_lock(self.lock_path)
+        try:
+            holder = self._lock.acquire()
+        except OSError as exc:
+            self.log("stopped", reason=f"cannot open or lock {self.lock_path}: {exc}", lock=str(self.lock_path))
+            return EXIT_LOCK_ERROR
         if holder is not None:
-            self.log("stopped", reason=f"another supervisor (pid {holder}) holds {self.lock_path}", lock=str(self.lock_path))
+            who = f"pid {holder}" if holder else "pid unknown"
+            self.log("stopped", reason=f"another supervisor ({who}) holds {self.lock_path}", lock=str(self.lock_path))
             return EXIT_LOCKED
         if self.use_job_object:
             self.job = KillOnCloseJob()
@@ -482,7 +555,7 @@ class Supervisor:
         finally:
             if self.job is not None:
                 self.job.close()
-            release_lock(self.lock_path)
+            self._lock.release()
 
     def _loop(self) -> int:
         self.log("supervisor_start", argv=self.cmd, out_dir=str(self.out_dir), max_restarts=self.max_restarts)
@@ -490,7 +563,19 @@ class Supervisor:
         attempt = 0
         while True:
             attempt += 1
-            cmd, stripped = launch_command(self.cmd, self.state_path)
+            try:
+                has_states = has_state_artifacts(self.state_path)
+            except OSError as exc:
+                self.log("stopped", reason=f"cannot inspect the state directory {self.state_path.parent}: {exc}")
+                return EXIT_USAGE
+            if attempt == 1 and has_states and "--new-run" in self.cmd:
+                self.log(
+                    "stopped",
+                    reason=f"--new-run was given but {self.state_path.parent} already holds training states: "
+                    "refusing to start (drop --new-run to resume, or use a new --out)",
+                )
+                return EXIT_USAGE
+            cmd, stripped = launch_command(self.cmd, has_states)
             if stripped:
                 self.log("new_run_stripped", reason="the state directory already holds training states; --new-run removed")
             metrics_offset = _file_size(self.metrics_path)

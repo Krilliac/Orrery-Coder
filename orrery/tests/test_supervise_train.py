@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -110,15 +111,50 @@ def test_restart_command_replaces_resume_state_and_out_dir_is_found():
 
 
 # ---------------------------------------------------------------- exit-code policy
-def test_restart_on_exit_1_with_resume_state_auto(harness):
+def _toggle_states(monkeypatch, *answers):
+    """has_state_artifacts answers each launch in turn (the last answer repeats)."""
+    calls = {"n": 0}
+
+    def fake(path):
+        n = calls["n"]
+        calls["n"] += 1
+        return answers[min(n, len(answers) - 1)]
+
+    monkeypatch.setattr(st, "has_state_artifacts", fake)
+
+
+def test_restart_on_exit_1_keeps_an_explicit_resume_state_only_until_states_exist(harness, monkeypatch):
+    _toggle_states(monkeypatch, False, True)
     rc, events = harness.run([1, 0], extra_cmd=("--resume-state", "old.pt"))
     assert rc == 0
     starts = _starts(events)
     assert len(starts) == 2
-    for start in starts:  # B2: every launch, the first included, resumes with auto
-        assert start["argv"][-2:] == ["--resume-state", "auto"] and "old.pt" not in start["argv"]
+    assert starts[0]["argv"][-2:] == ["--resume-state", "old.pt"], "empty state dir: the explicit state is kept"
+    assert starts[1]["argv"][-2:] == ["--resume-state", "auto"] and "old.pt" not in starts[1]["argv"]
     assert [e["code"] for e in events if e["event"] == "child_exit"] == [1, 0]
     assert events[-1]["event"] == "done"
+
+
+def test_launch_command_cases(tmp_path):
+    outside = str(tmp_path / "old" / "r1" / "state.step000000100.pt")
+    # Regression: an explicit state from another run is NOT replaced by auto while the state dir is empty.
+    assert st.launch_command(["t", "--out", "NEW", "--resume-state", outside], False) == (["t", "--out", "NEW", "--resume-state", outside], False)
+    assert st.launch_command(["t", "--resume-state=" + outside], False)[0] == ["t", "--resume-state=" + outside]
+    # `latest` into an empty dir stays `latest` (train_lm then refuses with FileNotFoundError, it does not start fresh).
+    assert st.launch_command(["t", "--resume-state", "latest"], False)[0] == ["t", "--resume-state", "latest"]
+    # No --resume-state: auto is added; with states: any explicit value becomes auto.
+    assert st.launch_command(["t", "--out", "N"], False) == (["t", "--out", "N", "--resume-state", "auto"], False)
+    assert st.launch_command(["t", "--resume-state", outside], True)[0] == ["t", "--resume-state", "auto"]
+    assert st.launch_command(["t", "--new-run"], True) == (["t", "--resume-state", "auto"], True)
+    assert st.launch_command(["t", "--new-run"], False)[0] == ["t", "--new-run", "--resume-state", "auto"]
+
+
+def test_explicit_state_outside_the_out_dir_really_launches_as_given(harness):
+    outside = harness.tmp / "elsewhere" / "state.step000000100.pt"
+    rc, events = harness.run([0], extra_cmd=("--resume-state", str(outside)))
+    assert rc == 0
+    assert _starts(events)[0]["argv"][-2:] == ["--resume-state", str(outside)]
+    assert harness.clock.delays == []
 
 
 @pytest.mark.parametrize("code,expected_rc", [(0, 0), (2, 2), (87, 87)])
@@ -238,22 +274,60 @@ def test_first_launch_resumes_an_out_dir_that_holds_states_without_burning_a_res
     assert harness.clock.delays == []
 
 
-def test_new_run_is_stripped_when_states_exist_and_kept_when_they_do_not(harness, monkeypatch):
+def test_first_launch_new_run_with_existing_states_is_refused_with_exit_2(harness, monkeypatch):
     monkeypatch.setattr(st, "has_state_artifacts", lambda p: True)
+    rc, events = harness.run([0], extra_cmd=("--new-run",))
+    assert rc == st.EXIT_USAGE
+    assert not _starts(events), "no child was started"
+    assert "--new-run" in events[-1]["reason"] and "already holds training states" in events[-1]["reason"]
+
+
+def test_new_run_is_kept_on_a_fresh_first_launch_and_stripped_on_restarts(harness, monkeypatch):
+    _toggle_states(monkeypatch, False, True)
     rc, events = harness.run([1, 0], extra_cmd=("--new-run",))
     assert rc == 0
-    assert all("--new-run" not in s["argv"] for s in _starts(events))
-    assert [e["event"] for e in events].count("new_run_stripped") == 2
-    monkeypatch.setattr(st, "has_state_artifacts", lambda p: False)
-    rc, events = harness.run([0], extra_cmd=("--new-run",))
-    assert "--new-run" in _starts(events)[0]["argv"] and not [e for e in events if e["event"] == "new_run_stripped"]
+    starts = _starts(events)
+    assert "--new-run" in starts[0]["argv"] and "--new-run" not in starts[1]["argv"]
+    assert [e["event"] for e in events].count("new_run_stripped") == 1
 
 
-def test_has_state_artifacts_uses_trainlms_own_definition(tmp_path):
-    assert st.has_state_artifacts(tmp_path / "training_state.pt") is False
-    (tmp_path / "runs" / "r1").mkdir(parents=True)
-    (tmp_path / "runs" / "r1" / "run.json").write_text("{}")
-    assert st.has_state_artifacts(tmp_path / "training_state.pt") is True
+def test_has_state_artifacts_matches_checkpointings_own_function_on_several_layouts(tmp_path):
+    from orrery.checkpointing import existing_state_artifacts
+
+    def check(root: Path, expected: bool, name: str = "training_state.pt"):
+        sp = root / name
+        assert st.has_state_artifacts(sp) is expected is bool(existing_state_artifacts(sp))
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    check(empty, False)
+    check(tmp_path / "missing", False)
+    for label, files in {
+        "runs": ["runs/r1/run.json"],
+        "plain": ["training_state.pt"],
+        "latest": ["latest.json"],
+        "flat": ["training_state.step5.pt"],
+        "other": ["unrelated.txt"],
+    }.items():
+        root = tmp_path / label
+        for f in files:
+            (root / f).parent.mkdir(parents=True, exist_ok=True)
+            (root / f).write_text("x")
+        check(root, label != "other")
+    (tmp_path / "emptyruns" / "runs").mkdir(parents=True)
+    check(tmp_path / "emptyruns", False)
+    (tmp_path / "sup" / "superseded").mkdir(parents=True)
+    check(tmp_path / "sup", True)
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    (custom / "my.step1.pt").write_text("x")
+    check(custom, True, "my.pt")
+    check(custom, False, "other.pt")
+
+
+def test_supervisor_module_does_not_import_torch():
+    code = "import sys, orrery.supervise_train; sys.exit(1 if 'torch' in sys.modules else 0)"
+    assert subprocess.run([sys.executable, "-c", code], cwd=ROOT).returncode == 0
 
 
 # ---------------------------------------------------------------- N1: exit 0 is not necessarily done
@@ -322,31 +396,113 @@ def test_log_write_failure_is_not_fatal(harness, monkeypatch, capsys):
 
 
 # ---------------------------------------------------------------- N2: lock file and job object
-def test_second_supervisor_is_refused_while_the_first_lives_and_a_stale_lock_is_replaced(harness):
+def test_a_lock_file_naming_a_live_unrelated_pid_does_not_block(harness):
     sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
-        lock = harness.out / st.LOCK_NAME
-        lock.write_text(str(sleeper.pid))
+        (harness.out / st.LOCK_NAME).write_text(str(sleeper.pid))  # a leftover from a dead supervisor, pid since reused
         rc, events = harness.run([0])
-        assert rc == st.EXIT_LOCKED and events[-1]["event"] == "stopped" and str(sleeper.pid) in events[-1]["reason"]
-        assert lock.read_text() == str(sleeper.pid), "the live holder's lock is left alone"
+        assert rc == 0, "only an OS-held lock blocks; the pid text means nothing"
     finally:
         sleeper.kill()
         sleeper.wait()
-    rc, _ = harness.run([0])  # the holder is dead now: stale lock replaced
-    assert rc == 0
-    assert not lock.exists(), "released on exit"
 
 
-def test_lock_helpers(tmp_path):
-    lock = tmp_path / "d" / "l.lock"
-    assert st.acquire_lock(lock) is None and lock.read_text() == str(os.getpid())
-    st.release_lock(lock)
-    assert not lock.exists()
-    lock.parent.mkdir(exist_ok=True)
-    lock.write_text("garbage")
-    assert st.acquire_lock(lock) is None, "an unreadable lock counts as stale"
-    st.release_lock(lock)
+def test_two_locks_race_and_only_one_wins(tmp_path):
+    path = tmp_path / "d" / "l.lock"
+    first, second = st.RunLock(path), st.RunLock(path)
+    assert first.acquire() is None
+    assert second.acquire() == os.getpid(), "refused, and the holder's pid is reported"
+    first.release()
+    assert second.acquire() is None
+    second.release()
+    assert st.RunLock(path).acquire() is None
+
+
+def test_second_supervisor_on_the_same_out_dir_exits_72(harness):
+    holder = st.RunLock(harness.out / st.LOCK_NAME)
+    assert holder.acquire() is None
+    try:
+        rc, events = harness.run([0])
+        assert rc == st.EXIT_LOCKED and events[-1]["event"] == "stopped" and "another supervisor" in events[-1]["reason"]
+        assert not _starts(events)
+    finally:
+        holder.release()
+    rc, _ = harness.run([0])
+    assert rc == 0, "released: the next supervisor runs"
+
+
+HOLDER = textwrap.dedent(
+    """
+    import sys, time
+    from pathlib import Path
+    sys.path.insert(0, sys.argv[2])
+    from orrery.supervise_train import RunLock
+    lock = RunLock(Path(sys.argv[1]))
+    assert lock.acquire() is None
+    Path(sys.argv[1] + ".ready").write_text("1")
+    time.sleep(120)
+    """
+)
+
+
+def test_lock_is_released_by_the_os_when_the_holder_process_is_killed(tmp_path):
+    path = tmp_path / "l.lock"
+    script = tmp_path / "holder.py"
+    script.write_text(HOLDER, encoding="utf-8")
+    holder = subprocess.Popen([sys.executable, str(script), str(path), str(ROOT)])
+    try:
+        assert _wait_for(Path(str(path) + ".ready")), "the holder never took the lock"
+        probe = st.RunLock(path)
+        held_by = probe.acquire()  # the venv's python launcher can make holder.pid differ from the real holder's pid
+        assert held_by not in (None, 0, os.getpid()), "held by the live process"
+        holder.kill()  # no handler, no finally: the OS must drop the lock
+        holder.wait(timeout=30)
+        deadline = time.time() + 10
+        got = probe.acquire()
+        while got is not None and time.time() < deadline:
+            time.sleep(0.1)
+            got = probe.acquire()
+        assert got is None, "the lock stayed held after its holder was killed"
+        probe.release()
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+
+
+def test_unopenable_lock_file_exits_73_with_a_message(harness):
+    (harness.out / st.LOCK_NAME).mkdir()  # a directory where the lock file should be
+    rc, events = harness.run([0])
+    assert rc == st.EXIT_LOCK_ERROR and "cannot open or lock" in events[-1]["reason"]
+
+
+def test_failed_graceful_signal_goes_straight_to_terminate(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "_send_graceful", lambda proc: "OSError: no console")
+    sup = st.Supervisor(
+        [sys.executable, "-c", "import time; time.sleep(120)"], tmp_path / "out", tmp_path / "s.jsonl",
+        min_free_bytes=0, grace_seconds=300, use_job_object=False,
+    )
+    threading.Timer(1.5, sup.stop.set).start()
+    t0 = time.time()
+    assert sup.run() == st.EXIT_INTERRUPTED
+    assert time.time() - t0 < 60, "did not wait out the 300 s grace"
+    events = [json.loads(line)["event"] for line in (tmp_path / "s.jsonl").read_text().splitlines()]
+    assert "graceful_signal_failed" in events and "grace_expired" in events
+
+
+def test_child_stderr_pipe_is_closed_after_each_child(tmp_path):
+    seen = []
+
+    def spawn(cmd):
+        proc = st._spawn(cmd)
+        seen.append(proc)
+        return proc
+
+    sup = st.Supervisor(
+        [sys.executable, "-c", "import sys; sys.stderr.write('x\\n'); sys.exit(2)"], tmp_path / "out", tmp_path / "s.jsonl",
+        min_free_bytes=0, spawn=spawn, use_job_object=False,
+    )
+    assert sup.run() == 2
+    assert seen and seen[0].stderr.closed
 
 
 @pytest.mark.skipif(os.name != "nt", reason="job objects are Windows-only (elsewhere the child is not tied to the supervisor)")
