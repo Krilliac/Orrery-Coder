@@ -114,7 +114,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
 SCHEMA = "orrery-licence-policy-v5"
-NORMALIZER_VERSION = "8"
+NORMALIZER_VERSION = "9"
 KINDS = ("text", "code")
 
 # least restrictive -> most restrictive
@@ -125,6 +125,10 @@ _IDX = {c: i for i, c in enumerate(_ORDER)}  # class -> rank, built once (no lis
 _ADMITTED = {"code": frozenset({"public_domain", "attribution", "permissive"}),
              "text": frozenset({"public_domain", "attribution", "permissive", "share_alike_text"})}
 
+# Format characters an expression may carry and lose silently (mirror of ``import_external.licence._CF_TOLERATED``:
+# soft hyphen, ALM, zero-width space/non-joiner/joiner, bidi marks/embeddings/isolates, word joiner, BOM).
+_CF_TOLERATED = frozenset({0x00AD, 0x061C, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, *range(0x202A, 0x202F), 0x2060,
+                           *range(0x2066, 0x206A), 0xFEFF})
 _MAX_DEPTH = 64  # parenthesis nesting limit of a licence expression (deeper is unknown)
 _NON_ALNUM = re.compile(r"[^a-z0-9]")
 _SEP_RUN = re.compile(r"[^a-z0-9.]+")
@@ -160,7 +164,7 @@ _PHRASES = [  # longhand -> the short forms the classifier knows
 _TOKEN = re.compile(r"\(|\)|[^\s()]+")
 _CC_NCND = re.compile(r"cc-?by(?:-(?:sa|nc|nd)){1,3}(?:-(?:1\.0|2\.0|2\.5|3\.0|4\.0))?")
 # An SPDX user-defined licence reference ("LicenseRef-Acme", "DocumentRef-x:LicenseRef-y"): well-formed SPDX syntax whose
-# class stays ``unknown``. It is not free prose, so an OR with a recognised alternative may still elect that one.
+# class stays ``unknown``. It is not free prose, so an OR with a recognised alternative is still never elected: its class is ``unknown``, which no kind admits, so an OR with it is at best ``unknown``.
 _LICENSEREF = re.compile(r"(?:documentref-[a-z0-9.\-]+:)?licenseref-[a-z0-9.\-]+")
 # The reference prefix read for a copyleft family (also when the reference is not well-formed SPDX, e.g. "_"): the part
 # after it is judged. Same reading as ``import_external.licence.LicencePolicy.copyleft_family``.
@@ -398,7 +402,14 @@ def _known_form(term: str, rules: _Rules) -> bool:
 
 def _prenormalise(raw: str) -> Optional[str]:
     """Percent-decode, NFKC, drop format characters. None when a non-ASCII letter remains (homoglyph risk)."""
-    s = unicodedata.normalize("NFKC", urllib.parse.unquote(raw))
+    decoded = urllib.parse.unquote(raw)
+    s = unicodedata.normalize("NFKC", decoded)
+    if not s.isascii() or not decoded.isascii():
+        # same rule as ``import_external.licence.parse_spdx_expression``: only the soft separators of _CF_TOLERATED are
+        # folded away; any other format character (tag characters, invisible operators) makes the string unknown
+        for text in (decoded, s):
+            if any(unicodedata.category(ch) == "Cf" and ord(ch) not in _CF_TOLERATED for ch in text):
+                return None
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Cf")
     if any(ch.isalpha() and ord(ch) > 0x7F for ch in s):
         return None

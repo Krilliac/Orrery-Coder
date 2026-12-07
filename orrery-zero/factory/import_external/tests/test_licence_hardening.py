@@ -415,7 +415,7 @@ def test_row_gate_quarantines_an_over_long_id(ids):
 
 def test_gate_version_bumped_for_the_licence_changes():
     import import_external
-    assert import_external.GATE_VERSION == "import-gate-1.1.0"
+    assert import_external.GATE_VERSION == "import-gate-1.2.0"
 
 
 # ---- cycle 3: bare-token and no-training scans read the NFKC views ----------------------------------------------
@@ -503,3 +503,39 @@ def test_spdx_line_past_the_cap_quarantines_when_the_language_is_unknown():
     # a drop reason in the part that was read still wins over the quarantine
     gpl = "# SPDX-License-Identifier: GPL-3.0" + " " * 400 + "z\nint x;\n"
     assert SCAN.scan(gpl, None, None).drop_reason == "copyleft_spdx"
+
+
+# ---- cycle 5: the cap rule applies for every language, not only an unknown one -----------------------------------
+
+_CAP_TAILS = [" AND gpl-3.0", " AND Sleepycat", " AND BUSL-1.1", " AND LicenseRef-GPL", " AND agpl-3.0-or-later",
+              " AND Proprietary"]
+
+
+@pytest.mark.parametrize("lang", ["python", "c", None])
+@pytest.mark.parametrize("position", ["leading", "body"])
+@pytest.mark.parametrize("tail", _CAP_TAILS)
+def test_cycle5_capped_spdx_line_is_never_kept_for_any_language(lang, position, tail):
+    line = "SPDX-License-Identifier: MIT" + " " * 297 + tail
+    mark = "//" if lang == "c" else "#"
+    text = f"{mark} {line}\nx = 1\n" if position == "leading" else f"x = 1\n{mark} {line}\ny = 2\n"
+    res = SCAN.scan(text, lang, None)
+    assert res.drop_reason or res.quarantine_reason, (lang, position, tail, res)
+
+
+@pytest.mark.parametrize("lang", ["python", "c"])
+def test_cycle5_capped_line_with_language_keeps_the_read_part_rules(lang):
+    exact = "# SPDX-License-Identifier: MIT" + " " * 297 + "\nx = 1\n"
+    assert SCAN.scan(exact, lang, None).quarantine_reason is None  # ends exactly at the cap: nothing was cut
+    assert SCAN.scan("# SPDX-License-Identifier: MIT\nx = 1\n", lang, None).quarantine_reason is None
+    gpl = "# SPDX-License-Identifier: GPL-3.0" + " " * 400 + "z\nx = 1\n"
+    assert SCAN.scan(gpl, lang, None).drop_reason == "copyleft_spdx"  # a drop in the part read still wins
+
+
+def test_cycle5_spdx_line_pattern_is_built_from_the_cap_constant():
+    from import_external import licence
+    assert f"{{1,{licence._SPDX_LINE_MAX}}}" in licence._SPDX_LINE.pattern
+
+
+def test_cycle5_gate_version_bumped():
+    import import_external
+    assert import_external.GATE_VERSION == "import-gate-1.2.0" != "import-gate-1.1.0"

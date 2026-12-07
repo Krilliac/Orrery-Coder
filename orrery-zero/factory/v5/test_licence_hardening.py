@@ -172,7 +172,7 @@ _SHA256_AT_5F5FBE5 = "8de9909f215ceba0d29a122085cd203c20c7452e5449dc81d7635985bb
 
 def test_normalizer_version_bumped_and_policy_fingerprint_changed():
     import v5.licence_v5 as lv
-    assert lv.NORMALIZER_VERSION == "8" and LP.raw["normalizer_version"] == "8"
+    assert lv.NORMALIZER_VERSION == "9" and LP.raw["normalizer_version"] == "9"
     assert LP.sha256() != _SHA256_AT_5F5FBE5
 
 
@@ -326,11 +326,25 @@ def test_cycle4_other_licenseref_is_unknown(ref):
     assert LP.decide(ref, "text").cls == "unknown", ref
 
 
-def test_cycle4_cache_tag_and_normalizer_version_changed():
-    import inspect
+# values computed on e1574d3 (cycle 4): the prose cache tag "v5-prose-gates-2" and NORMALIZER_VERSION "8"
+_E1574D3_LICENCE_SHA256 = "94b95c024b1bff645dc0f074675d47c3d0b01f172428d7e6e9e1e73e8d4bd349"
+_E1574D3_PROSE_SHA256 = "e601452159f81ec3ad73c1449379f8c7253651a2ab40d42c7ee8868ff4d17e26"
+_E1574D3_V5_CONFIG_SHA256 = "390dbed1d0ee8b02d685dc1e1a7d69c287225cfbd68f35a97158ee16ae61c9b5"
+
+
+def test_cycle5_cache_tag_and_normalizer_version_changed():
+    from import_external.provenance import config_sha256
     from v5 import prose_gates
-    assert "v5-prose-gates-1\"" not in inspect.getsource(prose_gates.v5_config_sha256)
-    assert "v5-prose-gates-2" in inspect.getsource(prose_gates.v5_config_sha256)
+    import v5.licence_v5 as lv
+    assert lv.NORMALIZER_VERSION == "9" and LP.raw["normalizer_version"] == "9"
+    assert LP.sha256() != _E1574D3_LICENCE_SHA256
+    now = prose_gates.v5_config_sha256("base", CFG, LP)
+    assert now != _E1574D3_V5_CONFIG_SHA256
+    # the tag alone changes the fingerprint: same inputs under the previous tag give another value
+    assert now == config_sha256("v5-prose-gates-3", "base", CFG.sha256(), LP.sha256())
+    assert now != config_sha256("v5-prose-gates-2", "base", CFG.sha256(), LP.sha256())
+    assert prose_gates.v5_config_sha256("base", CFG, LP) != config_sha256("v5-prose-gates-2", "base", CFG.sha256(),
+                                                                          _E1574D3_LICENCE_SHA256)
 
 
 # Strings both gates read, compared on the code reading: v5 (``decide(.., "code")``) and ``import_external`` (the
@@ -340,6 +354,9 @@ PARITY_EXPRS = [e for e, _t, _c in CYCLE4_TABLE if e not in ("MIT OR CC0", "CC-B
     "MPL-2.0", "CC-BY-SA-4.0", "CC-BY-NC-4.0", "GPL-3.0-NC", "MIT AND GPL-3.0", "(MIT OR Apache-2.0) AND BSD-3-Clause",
     "Apache-2.0 WITH LLVM-exception", "MIT OR GPL-3.0-NC", "MIT OR LicenseRef-GPL-NC", "LicenseRef-Proprietary",
     "MIT OR CC-BY-NC-SA-4.0", "MIT OR LicenseRef-scancode-agpl-3.0-plus", "MIT OR LicenseRef-MPL-2.0",
+    # cycle 5: invisible format characters beside an id, and Artistic-2.0 (restricted_other in import_external)
+    "MIT\u2063", "MIT\u2064", "MIT\U000e0047\U000e0050\U000e004c", "MIT\u200b", "M\u200dIT", "MIT\u2060 OR Apache-2.0",
+    "Artistic-2.0", "MIT OR Artistic-2.0", "Artistic-2.0 OR Apache-2.0", "MIT AND Artistic-2.0",
 ]
 
 
@@ -355,3 +372,21 @@ def test_cycle4_v5_and_import_external_agree_on_code(expr):
         assert ie is want, (expr, ie, v5)
     else:  # drop and quarantine are both "not kept"; the two gates may differ on which one, never on keeping
         assert (ie is Verdict.KEEP) == (want is Verdict.KEEP), (expr, ie, v5)
+
+
+@pytest.mark.parametrize("expr", ["MIT\u2063", "MIT\u2064", "MIT\U000e0047\U000e0050\U000e004c",
+                                  "Apache-2.0\U000e0001", "MIT \u2062 OR GPL-3.0"])
+def test_cycle5_refused_format_characters_are_not_kept(expr):
+    for kind in ("code", "text"):
+        assert LP.decide(expr, kind).decision != "allow", (expr, kind)
+
+
+@pytest.mark.parametrize("expr", ["MIT\u200b", "M\u200dIT", "MIT\ufeff", "MIT\u2060 OR Apache-2.0", "MIT\u00ad"])
+def test_cycle5_tolerated_soft_separators_still_fold(expr):
+    assert LP.decide(expr, "code").decision == "allow", expr
+
+
+@pytest.mark.parametrize("expr", ["Artistic-2.0", "MIT OR Artistic-2.0", "Artistic-2.0 OR Apache-2.0"])
+@pytest.mark.parametrize("kind", ["code", "text"])
+def test_cycle5_artistic_is_not_kept(expr, kind):
+    assert LP.decide(expr, kind).decision != "allow", (expr, kind)

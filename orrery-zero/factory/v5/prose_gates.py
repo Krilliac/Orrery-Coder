@@ -261,4 +261,4 @@ class ProseLicenceGate(Gate):
 
 def v5_config_sha256(base_gate_sha256: str, prose: ProseConfig, licence: LicencePolicyV5) -> str:
     """Fingerprint of the v5 gate set: the shared GateConfig.sha256() plus both v5 configs."""
-    return config_sha256("v5-prose-gates-2", base_gate_sha256, prose.sha256(), licence.sha256())
+    return config_sha256("v5-prose-gates-3", base_gate_sha256, prose.sha256(), licence.sha256())

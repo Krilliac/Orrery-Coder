@@ -343,7 +343,8 @@ class LicencePolicy:
         """Class of an expression. AND takes the worst component. OR elects its least restrictive alternative ONLY
         when every alternative classifies into an admitted class (``permissive`` or ``attribution``; a WITH exception
         other than a benign one already makes the leaf worse than that) or, with ``skip_copyleft``, is exactly
-        ``copyleft`` (the ``copyleft_disjunction`` policy then decides; ``_reason`` drops it under ``drop``). Any other
+        ``copyleft`` (such an alternative is skipped, never elected; ``_reason`` then reports ``copyleft_disjunction``
+        and the file or row is dropped under either ``copyleft_disjunction`` setting). Any other
         alternative (``no_license``, ``unknown`` such as ``Proprietary``, ``JSON``, ``BUSL-1.1`` or any LicenseRef of
         unknown class, or a restricted one such as CC-BY-NC or ``GPL-3.0-NC``) elects nothing: the OR takes its worst
         class, at least ``unknown``. At least as strict as ``licence_v5`` for OR (which also refuses ``MIT OR JSON``,
@@ -443,7 +444,8 @@ class LicencePolicy:
         if best in ("restricted_other", "restricted_no_training"):
             return "restricted_spdx"
         # a copyleft id appears, but another alternative is allowed (disjunction): it is never elected past, under
-        # either ``copyleft_disjunction`` value (``allow_if_permissive_option`` is kept for config compatibility)
+        # either ``copyleft_disjunction`` value: ``allow_if_permissive_option`` no longer changes admission and stays
+        # only for config compatibility
         return "copyleft_disjunction"
 
     def _evaluate_malformed(self, expr: str, header: Optional[str]) -> tuple[str, list[str]]:
@@ -733,7 +735,7 @@ class FileLicenceScanner:
             expr = _SPDX_TAIL.sub("", m.group(1).strip()).strip(" *#/")
             reason, ids = self.policy.evaluate_file_expression(expr)
             res.spdx_ids.extend(ids)
-            if (lang is None and reason is None and len(m.group(1)) == _SPDX_LINE_MAX
+            if (reason is None and len(m.group(1)) == _SPDX_LINE_MAX
                     and m.end() < len(text) and text[m.end()] not in ("\r", "\n")):
                 # the cap cut the line: the text past it was never read, so an admitted reading cannot stand (a drop
                 # reason found in the part that was read still wins)
