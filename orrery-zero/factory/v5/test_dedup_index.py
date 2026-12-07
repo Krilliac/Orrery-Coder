@@ -1829,3 +1829,249 @@ def test_lsh_candidates_and_ranking_identical_to_the_scalar_full_sort_version(tm
             compared += len(hits) > p.max_verify
         assert compared >= 8                    # the max_verify cap actually cut most rankings
         assert p.stats()["truncated_lookups"] >= 8  # and most lookups met a bucket over max_per_band
+
+
+# ---------------------------------------------------------------------------------------------- lane B2 follow-ups
+class StuckDirFsync:
+    """Wraps ``module.fsync_dir``: while ``stuck`` every fsync of ``target`` fails with EIO (a disk that keeps
+    refusing). Patching the function itself keeps this meaningful on Windows, where the real one is a no-op."""
+
+    def __init__(self, monkeypatch, module, target: Path):
+        self.real, self.target, self.stuck = module.fsync_dir, target, False
+        monkeypatch.setattr(module, "fsync_dir", self)
+
+    def __call__(self, d):
+        if self.stuck and Path(d) == self.target:
+            raise OSError(errno.EIO, "injected directory fsync failure")
+        return self.real(d)
+
+
+class ManifestHistory:
+    """Wraps ``os.replace``: before each replace onto a ``manifest.json`` it records the bytes that file holds, i.e.
+    the last durable manifest a power loss right after that replace could bring back."""
+
+    def __init__(self, monkeypatch):
+        self.real, self.before = os.replace, []
+        monkeypatch.setattr(os, "replace", self)
+
+    def __call__(self, src, dst):
+        if Path(dst).name == "manifest.json" and Path(dst).exists():
+            self.before.append(Path(dst).read_bytes())
+        return self.real(src, dst)
+
+
+def test_exact_merge_victims_survive_a_failed_dir_fsync_until_a_later_one_succeeds(tmp_path, monkeypatch):
+    """F136: a merge whose manifest commit could not be made durable must not delete the runs the last durable
+    manifest still lists; they go only after a later directory fsync succeeded."""
+    root = tmp_path / "ix"
+    ds = digests(500, 130)
+    fault = StuckDirFsync(monkeypatch, dix, root)
+    hist = ManifestHistory(monkeypatch)
+    w = ExactDedupIndex(root, n_shards=1, max_runs=2, fsync=True, min_free_bytes=0)
+    for i in range(2):
+        for d in ds[i * 100:(i + 1) * 100]:
+            w.check_and_add(d)
+        w.flush({"n": i})
+    victims = run_files(root)
+    assert len(victims) == 2
+    fault.stuck = True
+    for d in ds[200:300]:
+        w.check_and_add(d)
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        w.flush({"n": 2})                     # commit, then a merge of 3 runs into 1 (also not fsynced)
+    assert w.dir_sync_pending and len(manifest_runs(w)) == 1
+    assert victims <= run_files(root), "victims were unlinked while the directory fsync was pending"
+    durable_before_merge = hist.before[-1]    # what a power loss would bring back
+    crashed = tmp_path / "crashed"
+    shutil.copytree(root, crashed, ignore=shutil.ignore_patterns("LOCK"))
+    (crashed / "manifest.json").write_bytes(durable_before_merge)
+    with small(crashed, n_shards=1, max_runs=50) as r:
+        assert all(r.contains(d) for d in ds[:300]) and len(r) == 300
+        assert run_files(crashed) == manifest_runs(r)  # the orphan sweep still removes unreferenced files
+    fault.stuck = False
+    for d in ds[300:310]:
+        w.check_and_add(d)
+    w.flush({"n": 3})                         # a later fsync succeeds
+    assert not w.dir_sync_pending
+    assert not (victims & run_files(root)) and run_files(root) == manifest_runs(w)
+    w.close()
+
+
+def test_exact_deferred_victims_are_released_by_close(tmp_path, monkeypatch):
+    root = tmp_path / "ix"
+    ds = digests(300, 131)
+    fault = StuckDirFsync(monkeypatch, dix, root)
+    w = ExactDedupIndex(root, n_shards=1, max_runs=2, fsync=True, min_free_bytes=0)
+    for i in range(2):
+        for d in ds[i * 100:(i + 1) * 100]:
+            w.check_and_add(d)
+        w.flush()
+    victims = run_files(root)
+    fault.stuck = True
+    for d in ds[200:]:
+        w.check_and_add(d)
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        w.flush()
+    assert victims <= run_files(root)
+    fault.stuck = False
+    w.close()                                 # the retried fsync succeeds, then the victims go
+    assert not (victims & run_files(root))
+
+
+def test_lsh_merge_victims_survive_a_failed_dir_fsync_until_a_later_one_succeeds(tmp_path, monkeypatch):
+    sigs = rand_sigs(40, 132)
+    pdir = tmp_path / "p"
+    fault = StuckDirFsync(monkeypatch, mlsh, pdir)
+    hist = ManifestHistory(monkeypatch)
+    p = PartitionedLSH(tmp_path, "p", max_runs=2, fsync=True, min_free_bytes=0)
+    for c in range(2):
+        for i in range(c * 10, c * 10 + 10):
+            p.add(sigs[i], i)
+        p.commit(meta=str(c))
+    victims = {f.name for f in p._runs_dir.iterdir()}
+    assert len(victims) == 4                  # two runs of .k + .d
+    fault.stuck = True
+    for i in range(20, 30):
+        p.add(sigs[i], i)
+    with pytest.warns(RuntimeWarning, match="directory fsync"):
+        p.commit(meta="2")                    # commit, then a merge of 3 runs
+    assert p.dir_sync_pending and len(p._m["runs"]) == 1
+    assert victims <= {f.name for f in p._runs_dir.iterdir()}, "victims unlinked while the dir fsync was pending"
+    durable_before_merge = hist.before[-1]
+    crashed = tmp_path / "crashed"
+    shutil.copytree(pdir, crashed / "p", ignore=shutil.ignore_patterns("LOCK"))
+    (crashed / "p" / "manifest.json").write_bytes(durable_before_merge)
+    with lsh(crashed, "p", max_runs=50) as q:
+        assert q.committed_meta == "2" and q.stats()["documents"] == 30
+        assert all(q.query(sigs[i])[0][0] == i for i in range(30))
+        assert lsh_files_match_manifest(q)
+    fault.stuck = False
+    for i in range(30, 40):
+        p.add(sigs[i], i)
+    p.commit(meta="3")
+    assert not p.dir_sync_pending
+    assert not (victims & {f.name for f in p._runs_dir.iterdir()}) and lsh_files_match_manifest(p)
+    p.close()
+
+
+class ShortWrites:
+    """Wraps the unbuffered signature file: ``write`` stores at most ``step`` bytes and returns that count (POSIX
+    allows it; ``FileIO.write`` returns the number actually written). ``step=0`` makes no progress at all."""
+
+    def __init__(self, fh, step: int):
+        self.fh, self.step = fh, step
+
+    def write(self, data):
+        return self.fh.write(bytes(memoryview(data)[:self.step])) if self.step else 0
+
+    def __getattr__(self, name):
+        return getattr(self.fh, name)
+
+
+def test_lsh_commit_loops_over_short_signature_writes(tmp_path):
+    sigs = rand_sigs(12, 133)
+    p = lsh(tmp_path, "p")
+    real = p._sigs
+    p._sigs = ShortWrites(real, 37)
+    for i in range(12):
+        p.add(sigs[i], i)
+    p.commit(meta="12")
+    p._sigs = real
+    p.close()
+    with lsh(tmp_path, "p") as q:
+        assert all(np.array_equal(q.signature(i), sigs[i]) for i in range(12))
+
+
+def test_lsh_commit_with_a_stalled_signature_write_raises_before_the_commit_point(tmp_path):
+    sigs = rand_sigs(5, 134)
+    p = lsh(tmp_path, "p")
+    real = p._sigs
+    for i in range(5):
+        p.add(sigs[i], i)
+    p._sigs = ShortWrites(real, 0)
+    with pytest.raises(OSError):
+        p.commit(meta="5")
+    assert p.committed_meta is None and p.stats()["documents"] == 5  # nothing committed, buffer kept
+    p._sigs = real
+    p.commit(meta="5")                        # a retry succeeds
+    assert p.committed_meta == "5"
+    p.close()
+
+
+@pytest.mark.parametrize("which", ["exact", "lsh"])
+def test_post_commit_suppressed_note_is_never_evicted(tmp_path, which):
+    owner = small(tmp_path / "ix") if which == "exact" else lsh(tmp_path, "p")
+    log = owner.post_commit_warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for i in range(200):
+            dix.warn_post_commit(log, f"w{i}", stacklevel=1)
+    entries = list(log)
+    assert len(entries) <= dix._POST_COMMIT_LOG
+    assert re.search(r"suppressed (\d+) further warnings", entries[-1])      # the note is the last entry
+    n = int(re.search(r"suppressed (\d+) further", entries[-1]).group(1))
+    assert n + len(entries) - 1 == 200 and entries[-2] == "w199"
+    assert sum("suppressed" in e for e in entries) == 1
+    owner.close()
+
+
+def test_lsh_sigs_file_is_fsynced_before_the_manifest_replace(tmp_path, monkeypatch):
+    """R14: the signature file must be fsynced before the manifest that makes its ids reachable is replaced."""
+    sigs = rand_sigs(6, 135)
+    p = PartitionedLSH(tmp_path, "p", fsync=True, min_free_bytes=0)
+    for i in range(6):
+        p.add(sigs[i], i)
+    sig_fd = p._sigs.fileno()
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append("sigs") if fd == sig_fd else None, real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda s, d: (events.append(Path(d).name), real_replace(s, d))[1])
+    p.commit(meta="6")
+    assert "sigs" in events and "manifest.json" in events
+    assert events.index("sigs") < events.index("manifest.json")
+    p.close()
+
+
+def _snapshot_maps(monkeypatch):
+    made: list = []
+    real_init = dix._Run.__init__
+
+    def init(self, path, count):
+        real_init(self, path, count)
+        made.append(self)
+
+    monkeypatch.setattr(dix._Run, "__init__", init)
+    return made
+
+
+def _three_run_index(tmp_path):
+    w = small(tmp_path / "ix", n_shards=1, max_runs=50)
+    ds = digests(300, 136)
+    for i in range(3):
+        for d in ds[i * 100:(i + 1) * 100]:
+            w.check_and_add(d)
+        w.flush()
+    return w
+
+
+def test_iter_committed_closes_its_maps_when_exhausted(tmp_path, monkeypatch):
+    """R9."""
+    w = _three_run_index(tmp_path)
+    made = _snapshot_maps(monkeypatch)
+    it = w.iter_committed(chunk=10)
+    assert len(made) == 3 and all(r.arr is not None for r in made)
+    assert len(list(it)) == 300
+    assert all(r.arr is None for r in made)
+    w.close()
+
+
+def test_iter_committed_closes_its_maps_when_closed_early(tmp_path, monkeypatch):
+    """R9."""
+    w = _three_run_index(tmp_path)
+    made = _snapshot_maps(monkeypatch)
+    it = w.iter_committed(chunk=10)
+    next(it)
+    assert len(made) == 3 and all(r.arr is not None for r in made)
+    it.close()
+    assert all(r.arr is None for r in made)
+    w.close()

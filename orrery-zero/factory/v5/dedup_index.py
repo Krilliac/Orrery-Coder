@@ -27,10 +27,19 @@ lifetime, so a second writer process refuses to open instead of deleting the fir
   effort; a failed compaction is deferred (``deferred_compaction_error``) and retried before the next commit, which
   raises if it fails again. ``bulk_import_flat`` chunks behave the same way. Each such event is a RuntimeWarning and is
   also appended to ``post_commit_warnings``; a warnings filter that turns it into an exception is caught there too.
-* Run names are never reused: an in-memory high-water mark, initialised at open to above both the manifest's
-  ``next_run`` and the highest run number of any file on disk (orphans included), advances with every name handed
-  out, also when the write or commit that wanted it then fails. A retry therefore never overwrites a file an older
-  manifest, a crash leftover or a reader might still refer to.
+* A run name is never reused while a file of that name exists on disk or is referenced by a manifest. An in-memory
+  high-water mark, initialised at open to above both the manifest's ``next_run`` and the highest run number of any
+  file on disk (orphans included), advances with every name handed out, also when the write or commit that wanted it
+  then fails. A retry therefore never overwrites a file an older manifest, a crash leftover or a reader might still
+  refer to. (A name whose file was deleted and which no manifest records can come back after a reopen; nothing
+  can still refer to it then.)
+* Superseded runs and power loss: while ``dir_sync_pending`` is True (the directory fsync after a manifest replace
+  failed) the merge victims are NOT unlinked: the last durable manifest may still be the older one, which refers to
+  them. They are kept in ``_sync_deferred`` and unlinked only after a later directory fsync of the root succeeded
+  (next commit or ``close``). Caveat (fsyncgate): on Linux a later successful fsync after an EIO does not prove that
+  the earlier metadata reached disk, because the kernel may have dropped the error and the dirty state. The deferral
+  narrows the window but cannot close it. A victim still deferred when the process ends is removed by the next
+  writer open's orphan sweep, which deletes only files no durable manifest references.
 * Free-disk floor: every flush, import chunk and merge first checks that the volume keeps ``min_free_bytes`` (default
   20 GiB) free after writing its estimated output, and raises ``DiskFloorError`` before writing anything otherwise.
 * Resume: reopen, read ``committed_meta``, re-feed documents from that position. Re-fed documents whose digests were
@@ -99,7 +108,7 @@ _WIN_RETRY_S = 1.0                     # Windows: how long a manifest replace/re
 _RETRY_SHARING = os.name == "nt"       # only Windows has transient sharing violations (tests switch it on elsewhere)
 _LOCK_WAIT_S = 1.0                     # writer open: how long to wait for a lock a just-killed writer still holds
 _RUN_RE = re.compile(r"^run_([0-9a-f]+)\.bin")  # a run file or its .tmp; group 1 is the run number (hex)
-_POST_COMMIT_LOG = 64                  # post_commit_warnings keeps this many recent messages
+_POST_COMMIT_LOG = 64                  # post_commit_warnings holds at most this many entries
 
 AMPLIFICATION = """
 Simulated by ``pick_merge_victims`` on equal-size flushes (rewrites = entries rewritten by merges / entries; the
@@ -250,6 +259,28 @@ def read_manifest(path: Path) -> dict[str, Any]:
             time.sleep(0.01)
 
 
+class PostCommitLog(deque):
+    """``post_commit_warnings``: the most recent messages, at most ``_POST_COMMIT_LOG`` entries in all. When older
+    messages are evicted their number is kept in ``suppressed`` and a final entry "suppressed N further warnings"
+    is maintained as the LAST entry, so the note itself is never evicted and the loss is never silent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.suppressed = 0
+
+    def append(self, message: str) -> None:
+        if self.suppressed:
+            self.pop()  # the note; re-added below with the new count
+        deque.append(self, message)
+        limit = _POST_COMMIT_LOG if not self.suppressed else _POST_COMMIT_LOG - 1
+        if len(self) > limit:
+            while len(self) > _POST_COMMIT_LOG - 1:
+                self.popleft()
+                self.suppressed += 1
+        if self.suppressed:
+            deque.append(self, f"(suppressed {self.suppressed} further warnings; only the most recent are kept)")
+
+
 def warn_post_commit(log: "deque[str]", message: str, stacklevel: int) -> None:
     """Report a problem that happened AFTER a commit point. Never raises: the message is appended to ``log`` and
     issued as a RuntimeWarning; if a warnings filter turns the warning into an exception (``simplefilter("error")``)
@@ -281,6 +312,14 @@ def unlink_or_defer(path: Path, pending: list[Path]) -> None:
     except OSError:
         if path not in pending:
             pending.append(path)
+
+
+def release_deferred(deferred: list[Path], pending: list[Path]) -> None:
+    """A directory fsync succeeded: delete the victims kept back while it was failing (those the OS refuses to
+    delete move to ``pending``). Never raises."""
+    for p in deferred:
+        unlink_or_defer(p, pending)
+    deferred.clear()
 
 
 def retry_pending(pending: list[Path]) -> None:
@@ -362,13 +401,14 @@ class ExactDedupIndex:
         self._open_limit = n_shards * (max_runs + 1) + 16
         self._lock: Optional[DirLock] = None
         self._pending_delete: list[Path] = []  # superseded runs the OS would not delete yet (Windows reader maps them)
+        self._sync_deferred: list[Path] = []   # superseded runs kept until a directory fsync succeeds (see module doc)
         # A compaction that failed after its flush had committed; retried (and raised) before the next commit.
         self.deferred_compaction_error: Optional[Exception] = None
         # True while the directory fsync after the last manifest replace failed (POSIX); retried by the next commit
         # and by close. The commit itself stood: the manifest on disk was already the new one.
         self.dir_sync_pending = False
         # Recent post-commit problems (also issued as RuntimeWarnings); see ``warn_post_commit``.
-        self.post_commit_warnings: "deque[str]" = deque(maxlen=_POST_COMMIT_LOG)
+        self.post_commit_warnings = PostCommitLog()
         self._next_run = 0  # run-name high-water mark (writer only); never decreases, see ``_new_run_name``
         self._open: "OrderedDict[tuple[int, str], _Run]" = OrderedDict()
         self.n_shards = n_shards
@@ -487,6 +527,7 @@ class ExactDedupIndex:
                              f"stands, the fsync is retried by the next commit and by close: {e!r}", stacklevel=4)
         else:
             self.dir_sync_pending = False
+            release_deferred(self._sync_deferred, self._pending_delete)
 
     def _need_free(self, n_digests: int, what: str) -> None:
         ensure_free_disk(self.root, n_digests * DIGEST_LEN, self.min_free_bytes, what)
@@ -535,9 +576,9 @@ class ExactDedupIndex:
             r.close()
         if hasattr(self, "_open"):
             self._open.clear()
-        retry_pending(self._pending_delete)  # own maps are closed now; files a reader maps stay for the next writer
         if self.dir_sync_pending and self._lock is not None:
-            self._sync_root_after_commit()
+            self._sync_root_after_commit()  # on success this releases the deferred victims into _pending_delete
+        retry_pending(self._pending_delete)  # own maps are closed now; files a reader maps stay for the next writer
         if self._lock is not None:
             self._lock.release()
             self._lock = None
@@ -714,7 +755,10 @@ class ExactDedupIndex:
         self._commit(new)  # commit point; a failure here leaves the old manifest and runs, the new file is an orphan
         for r in victims:
             self._drop_run_handle(shard, r["name"])
-            unlink_or_defer(d / r["name"], self._pending_delete)
+            if self.dir_sync_pending:
+                self._sync_deferred.append(d / r["name"])  # the durable manifest may still list it (F136)
+            else:
+                unlink_or_defer(d / r["name"], self._pending_delete)
 
     # ------------------------------------------------------------------ bulk import of a v4 flat file
     def _new_mask(self, shard: int, keys: np.ndarray) -> np.ndarray:
