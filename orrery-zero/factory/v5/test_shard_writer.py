@@ -208,7 +208,7 @@ def test_uint16_overflow_is_a_hard_error(sep_tok, tmp_path):
     rec = _docs("wiki", 1)[0]
     w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE)
     with pytest.raises(sw.TokenOverflowError, match="uint16"):
-        w.add_document([5, 70000, 6], rec)
+        w.add_document([50, 70000, 60], rec)
     with pytest.raises(sw.TokenOverflowError):
         w.add_document([-1], rec)
     with pytest.raises(sw.TokenOverflowError, match="vocabulary"):
@@ -227,11 +227,11 @@ def test_bad_inputs_are_refused(sep_tok, tmp_path):
         sw.FamilyShardWriter(tmp_path / "b", tok, tok_dir, "nope", sources=SOURCES, gate_config_sha256=GATE)
     with sw.FamilyShardWriter(tmp_path / "c", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE) as w:
         with pytest.raises(sw.ShardWriterError, match="family"):
-            w.add_document([5], {**rec, "family": "qa"})
+            w.add_document([50], {**rec, "family": "qa"})
         with pytest.raises(sw.ShardWriterError, match="non-empty"):
             w.add_document([], rec)
-        w.add_document([5, 6], rec)
-        w.add_document([5, 6], rec)  # same doc_id twice
+        w.add_document([50, 60], rec)
+        w.add_document([50, 60], rec)  # same doc_id twice
         with pytest.raises(sw.ShardWriterError, match="duplicate"):
             w.close()
     assert not (tmp_path / "c" / sw.POINTER_NAME).exists()
@@ -412,7 +412,7 @@ def test_unknown_source_id_is_refused_and_sources_are_in_the_manifest(sep_tok, t
     w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=[FIXED], gate_config_sha256=GATE)
     d = _docs("wiki", 1)[0]
     with pytest.raises(sw.ShardWriterError, match="source_id 'toy' has no entry"):
-        w.add_document([5], d)
+        w.add_document([50], d)
     w.abort()
     docs = [{**d, "source_id": "fixed", "licence": "cc0-1.0"} for d in _docs("wiki", 30)]
     man = _write(tmp_path / "ok", tok_dir, tok, "wiki", docs, sources=[FIXED])
@@ -572,9 +572,9 @@ def test_injected_dedup_checker(sep_tok, tmp_path):
     w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, dedup=Index())
     docs = _docs("wiki", 8)
     for d in docs[:7]:
-        w.add_document([5, 6], d)
+        w.add_document([50, 60], d)
     with pytest.raises(sw.ShardWriterError, match="duplicate document id"):
-        w.add_document([5, 6], docs[7])
+        w.add_document([50, 60], docs[7])
     assert len(w._id_keys) == 0  # no in-RAM id set when the checker is injected
     w.abort()
 
@@ -585,8 +585,8 @@ def test_text_sha_validation_and_record_not_retained(sep_tok, tmp_path):
     w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE,
                              shuffle_buffer=8)
     with pytest.raises(sw.ShardWriterError, match="text_sha256"):
-        w.add_document([5], {k: v for k, v in d.items() if k != "text"} | {"text_sha256": "XYZ"})
-    w.add_document([5, 6], d)
+        w.add_document([50], {k: v for k, v in d.items() if k != "text"} | {"text_sha256": "XYZ"})
+    w.add_document([50, 60], d)
     arr, meta = w._buffer[0]
     assert not hasattr(meta, "__dict__") and not any(isinstance(getattr(meta, k), dict) for k in meta.__slots__)
     assert "Document number" not in repr([getattr(meta, k) for k in meta.__slots__])
@@ -598,7 +598,7 @@ def test_shuffle_buffer_is_capped_by_tokens(sep_tok, tmp_path):
     w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE,
                              shuffle_buffer=1000, shuffle_buffer_tokens=50)
     for d in _docs("wiki", 40):
-        w.add_document(list(range(5, 15)), d)  # 12 tokens framed
+        w.add_document(list(range(50, 60)), d)  # 12 tokens framed
         assert w._buffer_tokens <= 50 and len(w._buffer) <= 4
     w.abort()
 
@@ -622,9 +622,9 @@ def test_split_seed_is_separate_from_shuffle_seed(sep_tok, tmp_path):
     _write(tmp_path / "a", tok_dir, tok, "wiki", docs, seed=1, split_seed=9)
     _write(tmp_path / "b", tok_dir, tok, "wiki", docs, seed=2, split_seed=9)
     _write(tmp_path / "c", tok_dir, tok, "wiki", docs, seed=1, split_seed=10)
-    val = lambda f: sorted(r["id"] for r in pq.read_table(  # noqa: E731
-        sw.current_generation(tmp_path / f) / "val.doc_meta.parquet").to_pylist() and
-        [r for r in pq.read_table(sw.current_generation(tmp_path / f) / "val.doc_meta.parquet").to_pylist()])
+    def val(f):
+        return sorted(pq.read_table(sw.current_generation(tmp_path / f) / "val.doc_meta.parquet")["id"].to_pylist())
+
     assert val("a") == val("b") != val("c")
     man = json.loads((sw.current_generation(tmp_path / "a") / "manifest.json").read_text())
     assert man["split_seed"] == 9 and man["shuffle"]["seed"] == 1
@@ -638,3 +638,317 @@ def test_code_path_column(sep_tok, tmp_path):
     assert all(r["path"] == f"pkg/mod{r['id'].split('/')[1]}.py" for r in rows)
     _write(tmp_path / "prose", tok_dir, tok, "wiki", _docs("wiki", 30))
     assert all(r["path"] is None for r in sw.find_documents(tmp_path / "prose", licences=["mit"]))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# review cycle 2
+# ---------------------------------------------------------------------------------------------------------------
+def _rec(i, family="wiki", **kw):
+    return {"doc_id": f"t/{i}", "source_id": "toy", "licence": "mit", "family": family, "text": f"doc {i}", **kw}
+
+
+class _FailingWrites:
+    """File wrapper whose next ``write`` raises, a stand-in for a full disk."""
+
+    def __init__(self, fh):
+        self.fh, self.armed = fh, True
+
+    def write(self, b):
+        if self.armed:
+            self.armed = False
+            raise OSError(28, "No space left on device (injected)")
+        return self.fh.write(b)
+
+    def __getattr__(self, k):
+        return getattr(self.fh, k)
+
+
+class _SeenIndex:
+    def __init__(self):
+        self.ids = set()
+
+    def seen(self, i):
+        if i in self.ids:
+            return True
+        self.ids.add(i)
+        return False
+
+
+class _FakeDigestIndex:
+    """Same check_and_add contract as lane B's ExactDedupIndex (claude/orrery-v5-b b00dfb9, v5/dedup_index.py:342):
+    20-byte digest or ValueError; True when already present, else record it and return False."""
+
+    def __init__(self):
+        self.digests, self.calls = set(), []
+
+    def check_and_add(self, digest: bytes) -> bool:
+        if not isinstance(digest, (bytes, bytearray)) or len(digest) != 20:
+            raise ValueError("digest must be 20 bytes")
+        digest = bytes(digest)
+        self.calls.append(digest)
+        if digest in self.digests:
+            return True
+        self.digests.add(digest)
+        return False
+
+
+def _train_bound(w, start):
+    j = start
+    while w._is_val(f"t/{j}"):
+        j += 1
+    return j
+
+
+def test_special_ids_inside_a_body_are_refused(sep_tok, tmp_path):
+    import restamp_tokenizer as rt
+
+    tok_dir, tok = sep_tok
+    sep, eos, bos = tok.get_vocab()[formats.FILE_SEP], tok.convert_tokens_to_ids(formats.EOS), tok.bos_token_id
+    assert {sep, eos} == rt.PRETRAIN_ALLOWED_LOW_IDS and bos == formats.SPECIAL_TOKEN_IDS[formats.BOS]
+    fam = tmp_path / "fam"
+    with sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, val_frac=0.3) as w:
+        for bad in (sep, bos, eos, formats.SPECIAL_TOKEN_IDS[formats.IM_START], formats.NUM_SPECIAL_TOKENS - 1, 0):
+            with pytest.raises(sw.ShardWriterError, match="special"):
+                w.add_document([50, 51, bad, 52], _rec(1000 + bad))
+        assert w.state == "open"  # a refused body is a refusal, the writer stays usable
+        for i in range(40):
+            w.add_document([50, 51, 52 + i % 5], _rec(i))
+        man = w.close()
+    gen = sw.current_generation(fam)
+    report = rt.scan_shard_set(gen, json.loads((gen / "manifest.json").read_text()))  # rule D1 accepts the set
+    assert set(report["low_id_counts"]) == {sep, eos}
+    assert report["low_id_counts"][sep] == report["low_id_counts"][eos] == man["total_documents"] == 40
+    paths = [gen / s["filename"] for s in man["shards"]["train_shards"]]
+    with PinnedShardLoader(paths, seq_len=8, batch_size=1, pin_memory=False, allow_epochs=True, doc_shuffle=True,
+                           bos_id=sep) as ld:
+        assert ld._doc_starts.shape[0] == man["doc_counts"]["train_raw_docs"]
+
+
+def test_framing_ids_must_be_the_d1_allowed_ids(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    monkeypatch.setattr(sw, "PRETRAIN_ALLOWED_LOW_IDS", frozenset({2, 16}))
+    with pytest.raises(sw.ShardWriterError, match="D1"):
+        sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE)
+    assert list((tmp_path / "fam").glob(".staging-*")) == []
+
+
+def test_write_error_fails_the_writer_and_close_refuses(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    first = sw.current_generation(fam)
+    w = sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, val_frac=0.3,
+                             shard_tokens=10**6, dedup=_SeenIndex())
+    for i in range(10):
+        w.add_document([50, 51], _rec(i))
+    st = w._train
+    assert st is not None
+    rows_before, tokens_before = len(st._rows["id"]), st.tokens
+    st.fh = _FailingWrites(st.fh)
+    with pytest.raises(OSError, match="injected"):
+        w.add_document([50, 51], _rec(_train_bound(w, 10)))
+    assert (len(st._rows["id"]), st.tokens) == (rows_before, tokens_before)  # bytes go first, then the doc_meta row
+    assert w.state == "failed"
+    with pytest.raises(sw.ShardWriterError, match="failed"):
+        w.add_document([50, 51], _rec(10_000))
+    with pytest.raises(sw.ShardWriterError, match="failed"):
+        w.close()
+    with pytest.raises(sw.ShardWriterError):
+        w.close()
+    assert sw.current_generation(fam) == first and sw.list_generations(fam) == [first.name]
+    assert list(fam.glob(".staging-*")) == []
+
+
+def test_dedup_error_fails_the_writer_even_when_the_caller_swallows_it(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+
+    class Broken:
+        def seen(self, _i):
+            raise OSError("injected index I/O error")
+
+    fam = tmp_path / "fam"
+    with pytest.raises(sw.ShardWriterError, match="failed"):
+        with sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE,
+                                  dedup=Broken()) as w:
+            with pytest.raises(OSError, match="injected"):
+                w.add_document([50, 51], _rec(1))
+            # the caller ignores the error and leaves the block normally
+    assert not (fam / sw.POINTER_NAME).exists() and list(fam.glob(".staging-*")) == []
+    assert sw.list_generations(fam) == []
+
+
+def test_ids_seen_by_a_failed_build_must_be_discarded(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    idx = _SeenIndex()
+    kw = dict(sources=SOURCES, gate_config_sha256=GATE, val_frac=0.3, shard_tokens=10**6)
+    w = sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", dedup=idx, **kw)
+    for i in range(10):
+        w.add_document([50, 51], _rec(i))
+    j = _train_bound(w, 10)
+    w._train.fh = _FailingWrites(w._train.fh)
+    with pytest.raises(OSError, match="injected"):
+        w.add_document([50, 51], _rec(j))
+    with pytest.raises(sw.ShardWriterError, match="failed"):
+        w.close()
+    assert {f"t/{i}" for i in range(10)} | {f"t/{j}"} <= idx.ids  # the index recorded every id of the failed build
+    # reusing that index for the rebuild wrongly refuses the documents: the caller commits it only after close()
+    with pytest.raises(sw.ShardWriterError, match="duplicate"):
+        with sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", dedup=idx, **kw) as w2:
+            w2.add_document([50, 51], _rec(0))
+    # the index as committed before the build (here: empty) rebuilds every document, including the one that failed
+    with sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", dedup=_SeenIndex(), **kw) as w3:
+        for i in [*range(10), j, *range(100, 130)]:
+            w3.add_document([50, 51], _rec(i))
+        man = w3.close()
+    assert man["total_documents"] == 41
+    assert {r["id"] for r in sw.find_documents(fam, ids=[f"t/{j}"])} == {f"t/{j}"}
+
+
+@pytest.mark.parametrize("tamper,pattern", [("shard_byte", "SHA-256"), ("doc_meta_rows", "row count"),
+                                            ("doc_meta_bytes", "sha256")])
+def test_staging_verification_blocks_publish(sep_tok, tmp_path, monkeypatch, tamper, pattern):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    first = sw.current_generation(fam)
+    before = (fam / sw.POINTER_NAME).read_bytes()
+    real_finish = sw._Stream.finish
+
+    def finish(self):
+        rec = real_finish(self)
+        if self.split == "train":
+            if tamper == "shard_byte":
+                raw = bytearray(self.path.read_bytes())
+                raw[0] ^= 0xFF
+                self.path.write_bytes(bytes(raw))
+            elif tamper == "doc_meta_rows":
+                rec["doc_meta"]["rows"] += 1
+            else:
+                with open(self.meta_path, "ab") as fh:
+                    fh.write(b"x")
+        return rec
+
+    monkeypatch.setattr(sw._Stream, "finish", finish)
+    with pytest.raises(ValueError, match=pattern):
+        _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80))
+    assert (fam / sw.POINTER_NAME).read_bytes() == before and sw.current_generation(fam) == first
+    assert sw.list_generations(fam) == [first.name] and list(fam.glob(".staging-*")) == []
+
+
+def test_digest_dedup_adapter_matches_lane_b_contract(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    idx = _FakeDigestIndex()
+    a = sw.DigestDedupAdapter(idx)
+    assert a.seen("toy/1") is False and a.seen("toy/1") is True and a.seen("toy/2") is False
+    assert idx.calls[0] == idx.calls[1] == hashlib.sha1(b"toy/1").digest() and len(idx.calls[0]) == 20
+    assert sw.DigestDedupAdapter.digest("toy/2") == hashlib.sha1(b"toy/2").digest()
+    with pytest.raises(sw.ShardWriterError, match="check_and_add"):
+        sw.DigestDedupAdapter(object())
+
+    class NoneIndex:
+        def check_and_add(self, _d):
+            return None
+
+    with pytest.raises(sw.ShardWriterError, match="bool"):
+        sw.DigestDedupAdapter(NoneIndex()).seen("x")
+    committed = _FakeDigestIndex()
+    committed.check_and_add(hashlib.sha1(b"toy/29").digest())  # recorded by an earlier, committed build
+    docs = _docs("wiki", 30)
+    w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE,
+                             dedup=sw.DigestDedupAdapter(committed))
+    for d in docs[:29]:
+        w.add_document(sw.encode_bodies(tok, "wiki", [(None, d["text"])])[0], d)
+    with pytest.raises(sw.ShardWriterError, match="duplicate document id"):
+        w.add_document([50, 51], docs[29])
+    assert w.state == "open" and len(w._id_keys) == 0
+    assert w.close()["total_documents"] == 29
+    assert len(committed.digests) == 30
+
+
+def test_staging_rename_retries_permission_errors(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    real, fails, sleeps = sw.os.rename, {"n": 3}, []
+
+    def flaky(src, dst):
+        if Path(src).name.startswith(sw.STAGING_PREFIX) and fails["n"] > 0:
+            fails["n"] -= 1
+            raise PermissionError(5, "Access is denied (injected: a scanner holds a shard)")
+        return real(src, dst)
+
+    monkeypatch.setattr(sw.os, "rename", flaky)
+    monkeypatch.setattr(sw, "_SLEEP", sleeps.append)
+    man = _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    assert len(sleeps) == 3 and sw.current_generation(fam).name == man["_generation"]
+    assert list(fam.glob(".staging-*")) == []
+
+
+def test_staging_rename_failure_keeps_the_build_and_publish_staging_finishes_it(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    first = sw.current_generation(fam)
+    real = sw.os.rename
+
+    def always(src, dst):
+        if Path(src).name.startswith(sw.STAGING_PREFIX):
+            raise PermissionError(5, "Access is denied (injected)")
+        return real(src, dst)
+
+    monkeypatch.setattr(sw.os, "rename", always)
+    monkeypatch.setattr(sw, "_SLEEP", lambda _s: None)
+    with pytest.raises(sw.ShardWriterError, match="publish_staging") as ei:
+        _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80), generation="v5-named")
+    staged = list(fam.glob(".staging-*"))
+    assert len(staged) == 1 and staged[0].name in str(ei.value) and "v5-named" in str(ei.value)
+    assert (staged[0] / "manifest.json").is_file() and sw.current_generation(fam) == first
+    monkeypatch.setattr(sw.os, "rename", real)
+    man = json.loads((staged[0] / "manifest.json").read_text())
+    shard = staged[0] / man["shards"]["train_shards"][0]["filename"]
+    good = shard.read_bytes()
+    shard.write_bytes(bytes([good[0] ^ 0xFF]) + good[1:])
+    with pytest.raises(ValueError, match="SHA-256"):
+        sw.publish_staging(fam, staged[0].name, "v5-named")
+    assert staged[0].is_dir() and sw.current_generation(fam) == first  # a refused staging dir is left in place
+    shard.write_bytes(good)
+    for bad in ("..", "generations", "x/.staging-1", staged[0].name + "x"):
+        with pytest.raises(sw.ShardWriterError):
+            sw.publish_staging(fam, bad)
+    gen = sw.publish_staging(fam, staged[0].name, "v5-named")
+    assert gen.name == "v5-named" and sw.current_generation(fam) == gen and not staged[0].exists()
+    verify_manifest(gen, tokenizer_dir=tok_dir)
+    assert (resolve_manifest_tokenizer_dir(man["tokenizer_dir"], gen / "manifest.json") / "tokenizer.json").is_file()
+
+
+def test_record_licence_and_source_family_must_match(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    qa_src = {"name": "qa_src", "dataset_id": "org/qa", "revision": "e" * 40, "family": "qa"}
+    wiki_src = {"name": "wiki_src", "dataset_id": "org/wiki", "revision": "f" * 40, "family": "wiki"}
+    w = sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=[FIXED, SOURCES[0], qa_src, wiki_src],
+                             gate_config_sha256=GATE)
+    with pytest.raises(sw.ShardWriterError, match="licence 'mit'.*'cc0-1.0'"):
+        w.add_document([50], _rec(1, source_id="fixed"))
+    with pytest.raises(sw.ShardWriterError, match="family 'qa'"):
+        w.add_document([50], _rec(2, source_id="qa_src"))
+    assert w.state == "open"
+    w.add_document([50], _rec(3, source_id="fixed", licence="cc0-1.0"))
+    w.add_document([50], _rec(4, source_id="toy", licence="anything-per-document"))
+    w.add_document([50], _rec(5, source_id="wiki_src"))
+    w.abort()
+
+
+def test_manifest_shuffle_scope(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    assert _write(tmp_path / "a", tok_dir, tok, "wiki", _docs("wiki", 30), shuffle_buffer=0)["shuffle"]["scope"] == "none"
+    assert _write(tmp_path / "b", tok_dir, tok, "wiki", _docs("wiki", 30), shuffle_buffer=1)["shuffle"]["scope"] == "none"
+    assert _write(tmp_path / "c", tok_dir, tok, "wiki", _docs("wiki", 30), shuffle_buffer=8)["shuffle"]["scope"] == "buffer"
+
+
+def test_generation_name_rules():
+    for bad in ("gen.", "gen ", "CON", "con.txt", "Nul", "aux", "PRN.x", "COM1", "lpt9.bin", "COM\u00b9", "a?b", "a*b",
+                "a<b", "a>b", "a|b", 'a"b', "a\tb"):
+        with pytest.raises(sw.ShardWriterError, match="invalid generation"):
+            sw._check_generation_name(bad)
+    for ok in ("gen-0123abcd", "v5.1", "console", "COM10", "con-x", "nul_1"):
+        assert sw._check_generation_name(ok) == ok
