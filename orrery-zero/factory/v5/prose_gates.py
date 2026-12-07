@@ -9,7 +9,9 @@ bit positions are unchanged, so ``GateChain`` and published pass bits stay valid
 Mutation: ``ProseHygieneGate`` may replace ``row.text`` with the home-path-redacted and/or C4-cleaned text and tags
 ``home_path_redacted`` / ``c4_cleaned``; ``ProseLicenceGate`` writes ``row.licence_meta["licence_class"]``,
 ``["attribution_required"]``, ``["notice_required"]`` and ``["licence_expressions"]`` (per licence string: the raw
-expression, its class and the elected term, for doc_meta). Ownership: one row per thread, as for every gate.
+expression, its class, the elected term and the obligation classes, for doc_meta). The attribution fields required
+are the union over every obligation class, so an AND with a CC-BY term needs them like plain CC-BY. Ownership: one
+row per thread, as for every gate.
 """
 from __future__ import annotations
 
@@ -34,33 +36,51 @@ _HOME_RE = re.compile(
     r"|(?P<p3>(?<=[=:])/home[/])(?P<n3>[a-z_][a-z0-9_-]{0,31})(?![A-Za-z0-9_-])"
     r"|(?P<p4>(?:(?<![\w./{}$+])|(?<=file://))/Users[/])(?P<n4>[A-Za-z][^/\s\"'{}$]{0,63})(?=/)"
     r"|(?P<p5>(?<=[=:])/Users[/])(?P<n5>[A-Za-z][^/\s\"'{}$]{0,63})")
-# A v4 secret-pattern hit that is only a (redacted) home path: not a credential.
-_BENIGN_HOME = re.compile(r"[A-Za-z]:[\\/]{1,2}(?i:users)[\\/]{1,2}user|/(?:home|Users)[/]user/?"
-                          r"|/root[/][a-z_][a-z0-9_-]{0,31}/?")
 HOME_USER = "user"
+# Shared/system profile names: not a person, left as they are (compared case-insensitively). "all" is the first
+# token of "All Users" (the v4 name class stops at whitespace).
+_SYSTEM_NAMES = frozenset({HOME_USER, "public", "default", "shared", "all"})
+_NAME_TRAIL = ".,;:!?)]}>"  # punctuation after a name is kept, not redacted
+# A v4 secret-pattern hit that is only a redacted or system home path: not a credential by itself (the path
+# components are still scanned on their own, see ``credential_hit``).
+_BENIGN_HOME = re.compile(
+    r"[A-Za-z]:[\\/]{1,2}(?i:users)[\\/]{1,2}(?i:user|public|default|shared|all)[.,;:!?)\]}>]*"
+    r"|/(?:home|Users)[/](?i:user|public|default|shared|all)[.,;:!?)\]}>]*/?"
+    r"|/root[/][a-z_][a-z0-9_-]{0,31}/?")
+# Home-directory prefixes, removed so each path component is scanned as a token of its own.
+_HOME_PREFIX = re.compile(r"[A-Za-z]:[\\/]{1,2}(?i:users)[\\/]{1,2}|/(?:home|root|Users)[/]")
 
 
 def redact_home_paths(text: str) -> tuple[str, int]:
     """Replace the user name in home-directory paths (``C:\\Users\\<name>``, ``/home/<name>/``, ``/Users/<name>/``)
-    with ``user``. -> (text, number of paths redacted). Linear (bounded classes)."""
+    with ``user``, keeping punctuation that follows the name; system profiles (Public, Default, Shared, All Users)
+    are left alone. -> (text, number of paths redacted). Linear (bounded classes)."""
     count = 0
 
     def rep(m: "re.Match[str]") -> str:
         nonlocal count
         for i in range(1, 6):
-            if m.group(f"p{i}") is not None:
-                if m.group(f"n{i}") == HOME_USER:
+            prefix = m.group(f"p{i}")
+            if prefix is not None:
+                name = m.group(f"n{i}")
+                core = name.rstrip(_NAME_TRAIL)
+                if not core or core.lower() in _SYSTEM_NAMES:
                     return m.group(0)
                 count += 1
-                return m.group(f"p{i}") + HOME_USER
+                return prefix + HOME_USER + name[len(core):]
         return m.group(0)  # unreachable: every alternative has a prefix group
 
     return _HOME_RE.sub(rep, text), count
 
 
 def credential_hit(text: str) -> bool:
-    """True when the v4 secret pattern matches something other than a redacted home path."""
-    return any(not _BENIGN_HOME.fullmatch(m.group(0)) for m in reuse.SECRET_RE.finditer(text))
+    """True when the text carries a credential: a v4 secret-pattern hit on the redacted text that is not just a home
+    path, or a hit on the text with the home-directory prefixes removed (so a token used as a user name or as a
+    directory under /root/ is still found)."""
+    redacted, _ = redact_home_paths(text)
+    if any(not _BENIGN_HOME.fullmatch(m.group(0)) for m in reuse.SECRET_RE.finditer(redacted)):
+        return True
+    return bool(reuse.SECRET_RE.search(_HOME_PREFIX.sub(" ", text)))
 
 
 def _family(row: Row, ctx: RunContext) -> Any:
@@ -91,9 +111,9 @@ class ProseHygieneGate(Gate):
         t = row.text
         if len(t) > p["max_bytes"] or _utf8_len(t) > p["max_bytes"]:
             return self.drop("too_large")
-        t, n_home = redact_home_paths(t)
-        if credential_hit(t):
+        if credential_hit(t):  # on the original text, so a token in a user-name position is still seen
             return self.drop("secret")
+        t, n_home = redact_home_paths(t)
         if reuse.MALWARE_RE.search(t):
             return self.drop("malware_signature")
         res: DocResult = evaluate_document(t, str(fam), self.cfg)
@@ -109,8 +129,9 @@ class ProseHygieneGate(Gate):
 
 
 class ProseEnglishGate(Gate):
-    """Same English verdict as ``evaluate_document`` (shared exemption and short-remainder logic; nothing is kept
-    unjudged); records the metrics and sets the pass bit for chains that run the English check at its own position."""
+    """Same English verdict as ``evaluate_document`` (full-text English check plus the prose remainder, which needs
+    ``min_prose_words`` words when code spans were removed; nothing is kept unjudged); records the metrics and sets the
+    pass bit for chains that run the English check at its own position."""
     id = "english"
 
     def __init__(self, cfg: ProseConfig):
@@ -154,11 +175,13 @@ class ProseLicenceGate(Gate):
             if d.decision == "quarantine":
                 return self.quarantine("licence_unknown", id=d.canonical)
         for d in decisions:
-            for group in self.policy.required_groups(d.cls):
+            for group in self.policy.required_groups_for(d):  # AND carries every term's fields
                 if not any(row.upstream.get(f) or meta.get(f) for f in group):
-                    return self.quarantine("attribution_missing", cls=d.cls, need_any_of=group)
+                    return self.quarantine("attribution_missing", cls=d.cls, obligations=list(d.obligations),
+                                           need_any_of=group)
         classes = sorted({d.cls for d in decisions})
-        expressions = [{"expression": d.canonical, "class": d.cls, "elected": d.elected} for d in decisions]
+        expressions = [{"expression": d.canonical, "class": d.cls, "elected": d.elected,
+                        "obligations": list(d.obligations)} for d in decisions]
         meta["licence_class"] = classes[0] if len(classes) == 1 else classes
         meta["attribution_required"] = any(d.attribution_required for d in decisions)
         meta["notice_required"] = meta["attribution_required"] or bool(meta.get("notice_required"))

@@ -17,16 +17,10 @@
       "min_stopword_frac": 0.12
     },
     "exempt": {
-      "code_dominant_min_frac": 0.5,
       "fenced_code": false,
       "max_exempt_frac": null,
-      "max_line_len": 1000,
-      "min_ascii_letter_frac": 0.9,
-      "min_code_line_frac": 0.5,
       "min_prose_words": 20,
-      "pre_blocks": false,
-      "prose_line_min_alpha_frac": 0.8,
-      "prose_line_min_tokens": 6
+      "pre_blocks": false
     },
     "fineweb": {
       "enabled": false
@@ -78,7 +72,7 @@
       "english": {
         "min_ascii_frac": 0.8,
         "min_latin_frac": 0.85,
-        "min_stopword_frac": 0.1
+        "min_stopword_frac": 0.2
       },
       "exempt": {
         "fenced_code": true,
@@ -97,7 +91,7 @@
       "english": {
         "min_ascii_frac": 0.8,
         "min_latin_frac": 0.85,
-        "min_stopword_frac": 0.1
+        "min_stopword_frac": 0.2
       },
       "exempt": {
         "fenced_code": true,
@@ -110,6 +104,9 @@
       "min_words": 10
     },
     "textbooks": {
+      "english": {
+        "min_stopword_frac": 0.2
+      },
       "exempt": {
         "fenced_code": true,
         "max_exempt_frac": 0.7,
