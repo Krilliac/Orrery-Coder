@@ -253,6 +253,83 @@ def encode_conversation(tokenizer, messages, response: str, max_length: int, tru
     return {"input_ids": ids, "labels": labels, "target_tokens": len(answer) + len(tail)}
 
 
+def encode_dialogue(tokenizer, messages, response: str, supervised, max_length: int, tool_mode=True):
+    """Whole-dialogue encoding: one sequence, every listed assistant turn is a target (C4-6).
+
+    ``messages`` is the dialogue before the final assistant ``response`` (it ends with a user or tool message);
+    ``supervised`` holds the indices into ``messages`` of the assistant turns that are targets (a turn left out, such
+    as a deliberately wrong call, stays masked). The final response is always a target. Each target is the same
+    ``answer + <|im_end|>`` token run :func:`encode_conversation` would supervise for that turn, at the position it
+    has in the full template rendering, and its prefix tokens are verified equal to the per-turn prefix, so the
+    per-token loss of every target matches the per-turn row. Nothing is truncated: returns None when too long.
+    Returns ``{"input_ids", "labels", "target_tokens", "spans"}`` (``spans``: ``(start, end)`` of each target).
+    """
+    if not tool_mode:
+        raise ValueError("whole-dialogue encoding is for tool dialogues")
+    messages = validate_messages(messages, tool_mode, tokenizer)
+    legacy = is_legacy_tokenizer(tokenizer)
+    if not legacy:
+        response = tool_protocol.to_hermes(response)
+    tool_protocol.parse_action(response)
+    if not legacy and _assistant_text_forbidden(tokenizer, tool_mode, response):
+        raise ValueError("Response contains a reserved control token")
+    indices = sorted(set(int(i) for i in supervised) | {len(messages)})
+    for index in indices[:-1]:
+        if not 0 < index < len(messages) or messages[index]["role"] != "assistant":
+            raise ValueError("Supervised index does not name an assistant turn")
+    dialogue = messages + [{"role": "assistant", "content": response}]
+    full = tokenizer.apply_chat_template(
+        dialogue, tokenize=True, add_generation_prompt=False, return_dict=False, **_tool_kwargs(tokenizer, tool_mode))
+    tail = [tokenizer.convert_tokens_to_ids("<|im_end|>")]
+    if legacy:
+        tail.append(tokenizer.eos_token_id)
+    spans = []
+    for index in indices:
+        content = dialogue[index]["content"]
+        if index < len(messages):
+            tool_protocol.parse_action(content)
+        prefix = conversation_token_ids(tokenizer, dialogue[:index], tool_mode)
+        expected = prefix + tokenizer.encode(content, add_special_tokens=False) + tail
+        if full[:len(prefix)] != prefix or full[len(prefix):len(expected)] != expected[len(prefix):]:
+            raise ValueError("Chat template and answer tokenization do not have matching boundaries")
+        spans.append((len(prefix), len(expected)))
+    if len(full) > max_length:
+        return None
+    labels = [-100] * len(full)
+    for start, end in spans:
+        labels[start:end] = full[start:end]
+    return {"input_ids": list(full), "labels": labels, "target_tokens": sum(e - s for s, e in spans), "spans": spans}
+
+
+CONTROL_ROW_IDS = tuple(formats.SPECIAL_TOKEN_IDS[name] for name in (
+    formats.IM_START, formats.IM_END, *formats.TEXT_VISIBLE_MARKERS))
+
+
+@torch.no_grad()
+def reinit_control_rows(model, mode: str = "mean", ids=CONTROL_ROW_IDS) -> dict:
+    """Set the control-token rows (chat and tool markers, never seen in pretraining) to the mean of the ordinary rows.
+
+    Pretraining shards hold none of these ids, so their rows stay at the initial draw (or drift only through weight
+    decay) before the first data that contains them (mid-train / SFT). ``mode="mean"`` replaces each with the mean of
+    all ordinary-token rows (id >= ``formats.NUM_SPECIAL_TOKENS``), in the input embedding and, when untied, in the
+    output head. ``mode="none"`` does nothing. Returns what was done (for the run log).
+    """
+    if mode == "none":
+        return {"mode": "none", "ids": []}
+    if mode != "mean":
+        raise ValueError(f"unknown --reinit-control-rows mode {mode!r}")
+    weights = [model.get_input_embeddings().weight]
+    head = model.get_output_embeddings().weight
+    if head.data_ptr() != weights[0].data_ptr():
+        weights.append(head)
+    rows = list(ids)
+    for weight in weights:
+        if weight.shape[0] <= formats.NUM_SPECIAL_TOKENS or max(rows) >= weight.shape[0]:
+            raise ValueError("Vocabulary is too small for control-row reinitialisation")
+        weight[rows] = weight[formats.NUM_SPECIAL_TOKENS:].float().mean(dim=0).to(weight.dtype)
+    return {"mode": mode, "ids": rows, "tables": len(weights)}
+
+
 def _prompt_key(prompt: str) -> str:
     return hashlib.sha256(" ".join(prompt.lower().split()).encode("utf-8")).hexdigest()
 
@@ -264,7 +341,8 @@ def _conversation_key(messages) -> str:
     return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf8")).hexdigest()
 
 
-def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_response: bool, tool_mode=False):
+def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_response: bool, tool_mode=False,
+                  whole_dialogue=False):
     encoded, keys, seen = [], set(), set()
     counts = {"read": 0, "duplicates": 0, "too_long": 0, "beyond_limit": 0}
     digest = hashlib.sha256()
@@ -283,6 +361,10 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
             if kind not in ("tool", "chat") or (kind == "tool" and not tool_mode):
                 raise ValueError(f"{path}:{line_no} has an incompatible target format")
             row_tool_mode = kind == "tool"
+            if bool(row.get("whole_dialogue")) != bool(whole_dialogue):
+                raise ValueError(f"{path}:{line_no} whole-dialogue rows and --whole-dialogue must go together")
+            if whole_dialogue and not (row_tool_mode and "messages" in row and isinstance(row.get("supervised"), list)):
+                raise ValueError(f"{path}:{line_no} whole-dialogue rows need tool messages and a supervised index list")
             try:
                 messages = validate_messages(
                     row["messages"] if "messages" in row else [{"role": "user", "content": row["prompt"]}], row_tool_mode,
@@ -310,7 +392,9 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
             if len(encoded) >= limit:
                 counts["beyond_limit"] += 1
                 continue
-            if "prompt" in row:
+            if whole_dialogue:
+                item = encode_dialogue(tokenizer, messages, row["response"], row["supervised"], max_length, row_tool_mode)
+            elif "prompt" in row:
                 item = encode_pair(tokenizer, row["prompt"], row["response"], max_length, truncate_response, row_tool_mode)
             else:
                 item = encode_conversation(tokenizer, messages, row["response"], max_length, truncate_response, row_tool_mode)
@@ -319,11 +403,12 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
                 continue
             # Keep one compact token vector in memory. Labels are derived only
             # for the current batch instead of duplicating Python integer lists.
-            encoded.append({
-                "input_ids": array("I", item["input_ids"]),
-                "answer_start": len(item["input_ids"]) - item["target_tokens"],
-                "target_tokens": item["target_tokens"],
-            })
+            example = {"input_ids": array("I", item["input_ids"]), "target_tokens": item["target_tokens"]}
+            if "spans" in item:
+                example["spans"] = tuple(item["spans"])
+            else:
+                example["answer_start"] = len(item["input_ids"]) - item["target_tokens"]
+            encoded.append(example)
     if not encoded:
         raise ValueError(f"No usable examples in {path}")
     counts["used"] = len(encoded)
@@ -343,7 +428,10 @@ def collate_examples(examples, pad_id: int, device: torch.device, causal_right_p
         else:
             tokens = torch.tensor(tokens, dtype=torch.long)
         ids[i, :n] = tokens
-        if "answer_start" in example:
+        if "spans" in example:
+            for start, end in example["spans"]:
+                labels[i, start:end] = tokens[start:end]
+        elif "answer_start" in example:
             answer_start = example["answer_start"]
             labels[i, answer_start:n] = tokens[answer_start:]
         else:
@@ -578,6 +666,15 @@ def build_parser():
     p.add_argument("--truncate-response", action="store_true")
     p.add_argument("--tool-dialogues", action="store_true",
                    help="Train assistant JSON actions with native tool observation roles")
+    p.add_argument("--whole-dialogue", action="store_true",
+                   help="With --tool-dialogues: rows are whole dialogues (build_sft --whole-dialogue) and every supervised "
+                        "assistant turn in one sequence is a target, instead of one row per turn. Default off.")
+    p.add_argument("--reinit-control-rows", choices=("none", "mean"), default="none",
+                   help="Before training, set the chat/tool control-token rows (ids never seen in pretraining) to the mean of "
+                        "the ordinary rows (--tune full only; ignored on --resume, whose state already holds the rows). Default none.")
+    p.add_argument("--tool-schema", choices=tool_protocol.schema_names(), default=tool_protocol.BUILTIN_SCHEMA,
+                   help="Declared tool set for --tool-dialogues (orrery.tool_protocol registry); the default is the built-in "
+                        "six-tool set, so existing runs are unchanged")
     p.add_argument("--legacy-chat-format", action=argparse.BooleanOptionalAction, default=None,
                    help="Train with the pre-v1 chat template (<|im_start|><|user|> role tokens, BOS/EOS in the template) "
                         "so older checkpoints keep their format; the default detects the format from the saved tokenizer "
@@ -609,6 +706,11 @@ def main(argv=None):
         raise ValueError("--max-length must be a multiple of eight")
     if args.tool_dialogues and args.truncate_response:
         raise ValueError("--tool-dialogues requires complete assistant JSON actions")
+    if args.whole_dialogue and not args.tool_dialogues:
+        raise ValueError("--whole-dialogue requires --tool-dialogues")
+    if args.reinit_control_rows != "none" and args.tune != "full":
+        raise ValueError("--reinit-control-rows requires --tune full (sparse tuning freezes the embeddings)")
+    tool_protocol.set_schema(args.tool_schema)
     if args.padding_multiple < 8 or args.padding_multiple % 8 or args.max_length % args.padding_multiple:
         raise ValueError("--padding-multiple must be divisible by eight and divide --max-length")
     if args.compute_microbatch is not None and not 1 <= args.compute_microbatch <= args.batch_size * args.grad_accum:
@@ -642,11 +744,13 @@ def main(argv=None):
         legacy=args.legacy_chat_format,
     )
     train, train_keys, train_sha, train_counts = read_examples(
-        args.train, tokenizer, args.max_length, args.max_records, args.truncate_response, args.tool_dialogues
+        args.train, tokenizer, args.max_length, args.max_records, args.truncate_response, args.tool_dialogues,
+        args.whole_dialogue
     )
     val, val_keys, val_sha, val_counts = read_examples(
         args.validation, tokenizer, args.max_length,
-        min(args.max_records, args.max_validation_examples or args.max_records), args.truncate_response, args.tool_dialogues
+        min(args.max_records, args.max_validation_examples or args.max_records), args.truncate_response, args.tool_dialogues,
+        args.whole_dialogue
     )
     if train_keys & val_keys:
         raise ValueError("Training and validation share at least one normalized prompt")
@@ -679,6 +783,8 @@ def main(argv=None):
     else:
         model.to(device)
     model.tie_weights()
+    if args.resume is None:
+        reinit_control_rows(model, args.reinit_control_rows)
     set_attention_backend(model, args.attn_backend)
     if args.grad_checkpoint:
         model.gradient_checkpointing_enable()
@@ -730,6 +836,9 @@ def main(argv=None):
         previous_config.setdefault("tune", "full")
         previous_config.setdefault("select_on_code_dev", False)
         previous_config.setdefault("tool_dialogues", False)
+        previous_config.setdefault("whole_dialogue", False)
+        previous_config.setdefault("reinit_control_rows", "none")
+        previous_config.setdefault("tool_schema", tool_protocol.BUILTIN_SCHEMA)
         previous_config.setdefault("legacy_chat_format", True)  # states written before the flag used the pre-v1 format
         if source_identity is not None and "base_model_weights" not in previous_config:
             config.pop("base_model_weights")

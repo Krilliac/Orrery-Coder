@@ -49,7 +49,7 @@ def test_new_families_registered_in_correct_splits():
     assert not (set(NEW_TRAIN_FAMILIES) & set(T.HELDOUT_FAMILIES))
     assert set(NEW_HELDOUT_FAMILIES) <= set(T.HELDOUT_FAMILIES)
     assert not (set(NEW_HELDOUT_FAMILIES) & set(T.TRAIN_FAMILIES))
-    assert set(T.TRAIN_FAMILIES) | set(T.HELDOUT_FAMILIES) == set(T.FAMILIES)
+    assert set(T.TRAIN_FAMILIES) | set(T.HELDOUT_FAMILIES) | set(T.INJECTION_FAMILIES) == set(T.FAMILIES)
     assert not (set(T.TRAIN_FAMILIES) & set(T.HELDOUT_FAMILIES))
 
 

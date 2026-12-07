@@ -1,9 +1,7 @@
 """Entry point: run ``orrery/posttrain_code.py --tool-dialogues`` on the data from ``build_sft.py``.
 
-``posttrain_code`` only knows the six built-in actions (shell, read, edit, tests, docs, final) and always declares their
-schemas in the system turn. This wrapper widens the action set to ``run``/``read_file``/``write_file`` and swaps the
-declared schemas for ``protocol.tool_schemas()`` (see ``protocol.install_posttrain_shim``; no file under ``orrery/`` is
-changed), then forwards every argument::
+It forwards every argument to ``orrery/posttrain_code.py`` and adds ``--tool-dialogues`` and ``--tool-schema tooluse``
+(the registry entry in ``orrery.tool_protocol`` that declares run/read_file/write_file/final) when they are absent::
 
     python posttrain_tooluse.py --model <ckpt> --tokenizer <tok> --train out/train.jsonl --validation out/validation.jsonl \
         --out <dir> --steps 300
@@ -21,14 +19,15 @@ for _p in (str(_HERE.parent), str(_HERE.parent.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from tooluse import protocol  # noqa: E402
+from orrery import tool_protocol  # noqa: E402
 
 
 def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--tool-dialogues" not in args:
         args.append("--tool-dialogues")
-    protocol.install_posttrain_shim()
+    if "--tool-schema" not in args:
+        args += ["--tool-schema", tool_protocol.TOOLUSE_SCHEMA]
     from orrery import posttrain_code
 
     posttrain_code.main(args)

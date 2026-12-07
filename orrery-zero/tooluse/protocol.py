@@ -7,14 +7,12 @@ confidence, status?)``. ``final`` is the existing Orrery finishing tool (``orrer
 message whose content is a JSON observation carrying the same ``tool`` name, which the v1 chat template renders as
 ``<tool_response>`` inside a user turn.
 
-``orrery/posttrain_code.py --tool-dialogues`` accepts only the six built-in actions and always declares the built-in
-schemas. ``posttrain_shim()`` widens both for the lifetime of the process (it patches ``orrery.tool_protocol.ACTIONS``
-and ``hermes_tools``; no file under ``orrery/`` is edited) so the dialogues built here pass through its loader and
-validator unchanged. ``posttrain_tooluse.py`` is the command-line entry that installs the shim and then runs it.
+The declared tool set is the ``tooluse`` entry of the registry in ``orrery.tool_protocol`` (one registry, naming
+convention checked at registration); ``orrery/posttrain_code.py --tool-dialogues --tool-schema tooluse`` selects it, and
+``posttrain_tooluse.py`` is the command-line entry that passes that flag.
 """
 from __future__ import annotations
 
-import contextlib
 import math
 import sys
 import time
@@ -26,12 +24,12 @@ for _p in (str(_HERE.parent), str(_HERE.parent.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from orrery import formats  # noqa: E402
+from orrery import formats, tool_protocol  # noqa: E402
 from orrery.execution_guard import ExecutionRefused, backend_capabilities, bounded_backend_text  # noqa: E402
 from tooluse import sandbox as sb  # noqa: E402
 
-TOOL_NAMES = ("run", "read_file", "write_file", "final")
-RUN_TOOLS = ("run", "read_file", "write_file")
+TOOL_NAMES = tuple(t["function"]["name"] for t in tool_protocol.hermes_tools(tool_protocol.TOOLUSE_SCHEMA))
+RUN_TOOLS = tuple(n for n in TOOL_NAMES if n != "final")
 OBSERVATION_CHARS = 1500
 BACKEND_MIN_WALL_S = 5.0  # a backend needs a floor of its own (wsb waits at least 0.5 s, then stops and packs): below it, overrun is not a hang
 
@@ -46,26 +44,9 @@ SYSTEM_PROMPT = (
 )
 
 
-def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
-    return {"type": "function", "function": {"name": name, "description": description,
-                                             "parameters": {"type": "object", "properties": properties, "required": required}}}
-
-
 def tool_schemas() -> list[dict]:
     """The declared tools, in the OpenAI function format the v1 chat template renders into ``<tools>``."""
-    string = {"type": "string"}
-    return [
-        _tool("run", "Run a script in a fresh shell inside the working directory; returns exit code, stdout and stderr.",
-              {"shell": {"type": "string", "enum": ["bash", "pwsh", "cmd"]}, "script": string, "timeout_s": {"type": "number"}},
-              ["shell", "script"]),
-        _tool("read_file", "Read a text file relative to the working directory.", {"path": string}, ["path"]),
-        _tool("write_file", "Write a text file relative to the working directory (replaces an existing file).",
-              {"path": string, "content": string}, ["path", "content"]),
-        _tool("final", "Finish with an answer, or ask the user before a destructive step.",
-              {"answer": string, "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-               "status": {"type": "string", "enum": ["complete", "needs_clarification", "blocked"]}},
-              ["answer", "confidence"]),
-    ]
+    return tool_protocol.hermes_tools(tool_protocol.TOOLUSE_SCHEMA)
 
 
 def render_call(name: str, arguments: Mapping[str, Any]) -> str:
@@ -163,26 +144,10 @@ def tool_message(name: str, payload: Mapping[str, Any]) -> dict[str, str]:
 # posttrain_code compatibility
 # --------------------------------------------------------------------------------------------------------------
 
-@contextlib.contextmanager
 def posttrain_shim():
-    """Make ``orrery.posttrain_code`` accept these tools for the duration of the ``with`` block (restored on exit).
+    """Scope ``orrery.posttrain_code`` to the tooluse schema for a ``with`` block (restored on exit).
 
-    Process-global: ``orrery.tool_protocol.ACTIONS`` gains the tool names and ``hermes_tools`` returns ``tool_schemas()``.
+    No monkeypatching: this is ``orrery.tool_protocol.use_schema("tooluse")``, the same registry entry the command
+    line selects with ``posttrain_code.py --tool-schema tooluse``. The name is kept for callers outside this lane.
     """
-    from orrery import tool_protocol as tp
-
-    saved_actions, saved_tools = tp.ACTIONS, tp.hermes_tools
-    tp.ACTIONS = frozenset(saved_actions | set(TOOL_NAMES))
-    tp.hermes_tools = tool_schemas
-    try:
-        yield
-    finally:
-        tp.ACTIONS, tp.hermes_tools = saved_actions, saved_tools
-
-
-def install_posttrain_shim() -> None:
-    """Permanent (until process exit) version of ``posttrain_shim`` for command-line entry points."""
-    from orrery import tool_protocol as tp
-
-    tp.ACTIONS = frozenset(tp.ACTIONS | set(TOOL_NAMES))
-    tp.hermes_tools = tool_schemas
+    return tool_protocol.use_schema(tool_protocol.TOOLUSE_SCHEMA)
