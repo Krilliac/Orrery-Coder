@@ -41,7 +41,11 @@ with PermissionError; both the staging rename and the pointer swap are retried (
 staging rename still fails, ``close()`` keeps the finished staging directory and raises naming it; ``publish_staging``
 finishes it later (re-verifies, renames, swaps the pointer).  Do not run ``remove_stale_staging`` before that.  If the
 pointer swap still fails, ``close()`` raises naming the finished generation, which ``publish_generation`` re-points
-later after re-checking its manifest digest and running the same verification.  A crash leaves at most a
+later after re-checking its manifest digest and running the same verification.  If ``generations/<name>`` already
+exists, the build is published by reusing it only when the name is digest-derived, its manifest is byte-identical and
+it passes the full verification; otherwise (an explicit name, a different or damaged directory) the verified build is
+kept in staging, ``close()`` raises naming both directories, and CURRENT.json is not touched.  ``publish_generation``
+and ``publish_staging`` take the expected ``family`` and refuse a manifest of another family.  A crash leaves at most a
 ``.staging-*`` directory (``remove_stale_staging``) or an unreferenced complete generation
 (``unreferenced_generations``).  Nothing here ever deletes a generation.
 
@@ -64,15 +68,15 @@ Memory: the shuffle buffer (token copies plus the doc_meta fields only, never th
 row-group of doc_meta rows per open shard, and for duplicate-id detection EITHER the injected ``dedup`` object OR,
 without one, 8 bytes per document plus a sort at close (about 0.8 GB at 100M documents).  Never the family.
 
-Injected dedup.  The writer calls ``dedup.seen(doc_id) -> bool``, which must record the id when it returns False (a
-second call returns True).  Lane B's ``ExactDedupIndex`` does NOT have that interface: it exposes
-``check_and_add(digest: bytes) -> bool`` on 20-byte SHA-1 digests (True when already present).  Wrap it in
-``DigestDedupAdapter`` (doc id -> ``sha1(doc_id)``).  Give the doc-id index its own root: lane B's content-dedup index
-holds text digests, a different hash space.  A persistent index may be committed (lane B: ``flush()``) only AFTER
-``close()`` returned: the writer records ids as documents arrive, and the ids seen by a failed or aborted build must be
-discarded (lane B: ``close()`` and reopen without calling ``flush()``; its ``close()`` does not flush, so the buffered
-digests are dropped).  A build too large to keep the index
-unflushed must snapshot the committed index before it starts and restore that snapshot when the build fails.
+Doc-id uniqueness is checked within ONE build.  The built-in path (8 bytes per document, sorted at close) is the
+default.  An injected ``dedup`` index replaces it for very large builds and must be PER BUILD: every generation is a
+full-family rebuild, so an index carried over from an earlier build would refuse every document of the next rebuild.
+The caller gives it a fresh root for each build and deletes that root when the build fails (or once it is no longer
+needed after ``close()``).  The writer calls ``dedup.seen(doc_id) -> bool``, which must record the id when it returns
+False (a second call returns True).  Lane B's ``ExactDedupIndex`` does NOT have that interface: it exposes
+``check_and_add(digest: bytes) -> bool`` on 20-byte SHA-1 digests (True when already present); wrap it in
+``DigestDedupAdapter`` (doc id -> ``sha1(doc_id)``).  Never point it at lane B's content-dedup root, which holds text
+digests (a different hash space) and must persist across builds.
 
 Ownership / thread affinity: one writer owns its staging directory and open file handles; use from one thread.  Two
 writers publishing the same family at the same instant are not coordinated (last pointer swap wins, both generations
@@ -319,37 +323,43 @@ def remove_stale_staging(family_dir: Path | str) -> list[str]:
     return removed
 
 
-def publish_generation(family_dir: Path | str, name: str) -> Path:
+def publish_generation(family_dir: Path | str, name: str, *, family: str) -> Path:
     """Point CURRENT.json at an existing complete generation (after a failed swap, or to roll back / forward).
 
-    Re-checks the generation's manifest, runs ``verify_manifest`` (every shard digest) and the doc_meta sidecars first."""
+    Re-checks the generation's manifest, runs ``verify_manifest`` (every shard digest) and the doc_meta sidecars first,
+    and refuses a manifest whose ``family`` is not ``family``."""
     family_dir = Path(family_dir)
     gen = family_dir / GENERATIONS_DIR / _check_generation_name(name)
     mp = gen / "manifest.json"
     if not mp.is_file():
         raise ShardWriterError(f"generation {name!r} does not exist under {family_dir}")
-    _verify_generation_dir(gen)
+    _verify_generation_dir(gen, family=family)
     _write_pointer(family_dir, name, _file_sha256(mp))
     return gen
 
 
-def _verify_generation_dir(gen: Path) -> dict[str, Any]:
-    """``verify_manifest`` (every shard's size and sha256), the schema, and every doc_meta sidecar's sha256 and row
-    count.  Used before publishing a staging directory and before re-pointing CURRENT.json.  Reads every shard once."""
+def _verify_generation_dir(gen: Path, *, family: str) -> dict[str, Any]:
+    """``verify_manifest`` (every shard's size and sha256), the schema, the expected ``family``, and every doc_meta
+    sidecar's sha256 and row count.  Used before publishing a staging directory, before adopting an existing generation
+    of the same name, and before re-pointing CURRENT.json.  Reads every shard once."""
+    if family not in FAMILIES:
+        raise ShardWriterError(f"unknown family {family!r}; expected one of {FAMILIES}")
     manifest = verify_manifest(gen)
     if manifest.get("schema") != SCHEMA:
         raise ShardWriterError(f"{gen.name}: manifest schema {manifest.get('schema')!r} is not {SCHEMA!r}")
+    if manifest.get("family") != family:
+        raise ShardWriterError(f"{gen.name}: manifest family {manifest.get('family')!r} is not {family!r}")
     for info in _shard_infos(manifest):
         _check_doc_meta(gen, info)
     return manifest
 
 
-def publish_staging(family_dir: Path | str, staging_name: str, name: Optional[str] = None) -> Path:
+def publish_staging(family_dir: Path | str, staging_name: str, name: Optional[str] = None, *, family: str) -> Path:
     """Finish a build whose staging rename failed: verify ``<family_dir>/<staging_name>`` like ``publish_generation``,
     rename it to ``generations/<name>`` (default ``gen-`` + 16 hex of its manifest digest), then swap CURRENT.json.
 
-    A staging directory that fails verification, or whose target name already exists, is left in place and an error is
-    raised.  Call only when no writer is running on this family.  Manual equivalent: rename the directory into
+    A staging directory that fails verification (including a manifest ``family`` other than ``family``), or whose
+    target name already exists, is left in place and an error is raised.  Call only when no writer is running on this family.  Manual equivalent: rename the directory into
     ``generations/`` yourself, then ``publish_generation``."""
     family_dir = Path(family_dir)
     if not isinstance(staging_name, str) or not staging_name.startswith(STAGING_PREFIX):
@@ -362,7 +372,7 @@ def publish_staging(family_dir: Path | str, staging_name: str, name: Optional[st
     mp = staging / "manifest.json"
     if not mp.is_file():
         raise ShardWriterError(f"{staging_name} under {family_dir} has no manifest.json (not a finished build)")
-    _verify_generation_dir(staging)
+    _verify_generation_dir(staging, family=family)
     manifest_sha = _file_sha256(mp)
     name = _check_generation_name(name) if name is not None else f"gen-{manifest_sha[:16]}"
     gens = family_dir / GENERATIONS_DIR
@@ -566,12 +576,14 @@ class FamilyShardWriter:
     """Streams tokenized documents of ONE family into a published, loader-ready generation.
 
     ``sources``: see the module docstring.  ``gate_config_sha256``: digest of the gate configuration the documents
-    passed.  ``dedup``: optional object with ``seen(doc_id) -> bool`` (records the id when returning False); wrap lane
-    B's index in ``DigestDedupAdapter``, and commit it only after ``close()`` succeeded.
+    passed.  ``dedup``: optional PER-BUILD object with ``seen(doc_id) -> bool`` (records the id when returning False);
+    wrap lane B's index (fresh root per build) in ``DigestDedupAdapter``.  ``generation``: an explicit name, refused
+    if it already exists (checked here and again before publishing).
     Use as a context manager: leaving the block without ``close()`` aborts and raises ``ShardWriterError`` (an exception
     inside the block aborts and propagates).  The published family is never touched by an abort.
     ``state``: ``open`` -> ``published``, or ``failed`` / ``aborted``, or ``staged`` (finished build kept in its
-    staging directory after the rename failed) / ``renamed`` (generation complete, pointer swap failed).
+    staging directory after the rename failed or the target name was taken) / ``renamed`` (generation complete,
+    pointer swap failed).
     """
 
     def __init__(self, family_dir: Path | str, tokenizer: Any, tokenizer_dir: Path | str, family: str, *,
@@ -596,6 +608,9 @@ class FamilyShardWriter:
             raise ShardWriterError("dedup must provide seen(doc_id) -> bool")
         if generation is not None:
             _check_generation_name(generation)
+            if (Path(family_dir) / GENERATIONS_DIR / generation).exists():
+                raise ShardWriterError(f"generation {generation!r} already exists under {family_dir}; generations are "
+                                       f"immutable")
         self.vocab_size = len(tokenizer)
         if self.vocab_size > UINT16_MAX + 1:
             raise TokenOverflowError(f"tokenizer vocabulary {self.vocab_size} does not fit uint16 shards")
@@ -613,7 +628,8 @@ class FamilyShardWriter:
         self.dedup = dedup
         self.eos = eos_id(tokenizer)
         self.sep = file_sep_id(tokenizer)
-        if {self.sep, self.eos} != set(PRETRAIN_ALLOWED_LOW_IDS):
+        if (self.sep != formats.SPECIAL_TOKEN_IDS[formats.FILE_SEP] or self.eos != formats.EOS_ID
+                or {self.sep, self.eos} != set(PRETRAIN_ALLOWED_LOW_IDS)):
             raise ShardWriterError(
                 f"framing ids file_sep={self.sep}, eos={self.eos} are not the ids shard-set rule D1 allows below "
                 f"{NUM_FIXED_SPECIALS} ({sorted(PRETRAIN_ALLOWED_LOW_IDS)}); this tokenizer does not use the fixed "
@@ -658,10 +674,9 @@ class FamilyShardWriter:
 
         A ``ShardWriterError`` raised before the dedup check (bad record, bad body, duplicate id) leaves the writer
         usable.  Any exception after it (dedup index error, I/O error) marks the writer failed."""
-        if self._state == "failed":
-            raise ShardWriterError(f"writer failed earlier ({self._failure}); close() aborts and nothing is published")
         if self._state != "open":
-            raise ShardWriterError(f"writer is {self._state}")
+            why = f" ({self._failure}); close() aborts and nothing is published" if self._state == "failed" else ""
+            raise ShardWriterError(f"writer is {self._state}{why}")
         for key in ("doc_id", "source_id", "licence"):
             if not isinstance(record.get(key), str) or not record[key]:
                 raise ShardWriterError(f"record needs a non-empty string {key!r}")
@@ -860,16 +875,14 @@ class FamilyShardWriter:
             fh.flush()
             os.fsync(fh.fileno())
         _fsync_dir(self.staging)
-        _verify_generation_dir(self.staging)  # the same checks publish_generation runs; a mismatch publishes nothing
+        _verify_generation_dir(self.staging, family=self.family)  # publish_generation's checks; a mismatch publishes nothing
         manifest_sha = _file_sha256(mp)
         name = self.generation_name or f"gen-{manifest_sha[:16]}"
         gens = self.family_dir / GENERATIONS_DIR
         gens.mkdir(exist_ok=True)
         target = gens / name
         if target.exists():
-            if self.generation_name is not None:
-                raise ShardWriterError(f"generation {name!r} already exists; generations are immutable")
-            shutil.rmtree(self.staging)  # same name = same manifest digest = same content (shards are digest-checked)
+            self._adopt_existing(target, name, manifest_sha)
         else:
             try:
                 _rename_with_retry(self.staging, target)
@@ -878,15 +891,41 @@ class FamilyShardWriter:
                 named = f", {name!r}" if self.generation_name is not None else ""
                 raise ShardWriterError(
                     f"the build is complete and verified in {self.staging} but could not be renamed to "
-                    f"{GENERATIONS_DIR}/{name} ({exc}); finish it later with publish_staging("
-                    f"{str(self.family_dir)!r}, {self.staging.name!r}{named}) and do not run remove_stale_staging "
-                    f"before that") from exc
-            _fsync_dir(gens)
+                    f"{GENERATIONS_DIR}/{name} ({exc}); finish it later with {self._staging_call(named)} and do not "
+                    f"run remove_stale_staging before that") from exc
         self._state = "renamed"  # the generation is complete on disk; abort() must not touch anything now
         try:
+            _fsync_dir(gens)
             _write_pointer(self.family_dir, name, manifest_sha)
         except OSError as exc:
             raise ShardWriterError(
-                f"generation {name!r} is complete but CURRENT.json could not be replaced ({exc}); "
-                f"re-point later with publish_generation({str(self.family_dir)!r}, {name!r})") from exc
+                f"generation {name!r} is complete but CURRENT.json could not be replaced ({exc}); re-point later with "
+                f"publish_generation({str(self.family_dir)!r}, {name!r}, family={self.family!r})") from exc
         return manifest, name
+
+    def _staging_call(self, name_arg: str = "") -> str:
+        return f"publish_staging({str(self.family_dir)!r}, {self.staging.name!r}{name_arg}, family={self.family!r})"
+
+    def _adopt_existing(self, target: Path, name: str, manifest_sha: str) -> None:
+        """``generations/<name>`` already exists.  Reuse it only when the name is digest-derived, its manifest is
+        byte-identical to the staged one, and it passes the full verification; then the staged copy is redundant and
+        is deleted.  Otherwise keep the finished, verified build in staging (state ``staged``) and raise: CURRENT.json
+        is never pointed at a directory that was not verified here."""
+        if self.generation_name is not None:
+            reason = "generations are immutable and this name was given explicitly"
+        else:
+            reason = ""
+            try:
+                if _file_sha256(target / "manifest.json") != manifest_sha:
+                    reason = "its manifest.json differs from the staged one"
+                else:
+                    _verify_generation_dir(target, family=self.family)
+            except Exception as exc:  # any failure: the existing directory is not a usable copy of this build
+                reason = f"it fails verification ({type(exc).__name__}: {exc})"
+        if reason:
+            self._state = "staged"
+            raise ShardWriterError(
+                f"generation {target} already exists and {reason}; nothing was published. The complete, verified build "
+                f"is kept in {self.staging}: inspect or remove {target}, then finish with {self._staging_call()} (or "
+                f"pass a new name as the third argument); do not run remove_stale_staging before that")
+        shutil.rmtree(self.staging)  # byte-identical manifest + verified shards = the same content

@@ -479,9 +479,9 @@ def test_failed_swap_then_publish_generation_repoints(sep_tok, tmp_path, monkeyp
     pending = sw.unreferenced_generations(fam)
     assert len(pending) == 1 and sw.list_generations(fam) == sorted([first.name, pending[0]])
     assert list(fam.glob("CURRENT.json.*.tmp")) == []
-    assert sw.publish_generation(fam, pending[0]).name == pending[0]
+    assert sw.publish_generation(fam, pending[0], family="wiki").name == pending[0]
     assert sw.current_generation(fam).name == pending[0] and sw.unreferenced_generations(fam) == [first.name]
-    sw.publish_generation(fam, first.name)  # roll back works the same way
+    sw.publish_generation(fam, first.name, family="wiki")  # roll back works the same way
     assert sw.current_generation(fam) == first
 
 
@@ -514,7 +514,7 @@ def test_reader_holding_pointer_open_during_publish(sep_tok, tmp_path, monkeypat
     finally:
         reader.close()
     newest = [n for n in sw.unreferenced_generations(fam) if n != first.name][0]
-    assert sw.publish_generation(fam, newest).name == newest
+    assert sw.publish_generation(fam, newest, family="wiki").name == newest
 
 
 def test_publish_generation_refuses_bad_generations(sep_tok, tmp_path):
@@ -523,10 +523,10 @@ def test_publish_generation_refuses_bad_generations(sep_tok, tmp_path):
     _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
     gen = sw.current_generation(fam)
     with pytest.raises(sw.ShardWriterError, match="does not exist"):
-        sw.publish_generation(fam, "gen-nope")
+        sw.publish_generation(fam, "gen-nope", family="wiki")
     for bad in ("..", "a:b", "a/b", ".hidden", ""):
         with pytest.raises(sw.ShardWriterError, match="invalid generation"):
-            sw.publish_generation(fam, bad)
+            sw.publish_generation(fam, bad, family="wiki")
     with pytest.raises(sw.ShardWriterError, match="invalid generation"):
         sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, generation="x:y")
     man = json.loads((gen / "manifest.json").read_text())
@@ -535,7 +535,7 @@ def test_publish_generation_refuses_bad_generations(sep_tok, tmp_path):
     raw[0] ^= 0xFF
     shard.write_bytes(bytes(raw))
     with pytest.raises(ValueError, match="SHA-256"):
-        sw.publish_generation(fam, gen.name)
+        sw.publish_generation(fam, gen.name, family="wiki")
 
 
 def test_pointer_digest_and_doc_meta_tampering_are_detected(sep_tok, tmp_path):
@@ -648,15 +648,16 @@ def _rec(i, family="wiki", **kw):
 
 
 class _FailingWrites:
-    """File wrapper whose next ``write`` raises, a stand-in for a full disk."""
+    """File wrapper whose next ``write`` raises (default: a full disk)."""
 
-    def __init__(self, fh):
+    def __init__(self, fh, exc=None):
         self.fh, self.armed = fh, True
+        self.exc = exc if exc is not None else OSError(28, "No space left on device (injected)")
 
     def write(self, b):
         if self.armed:
             self.armed = False
-            raise OSError(28, "No space left on device (injected)")
+            raise self.exc
         return self.fh.write(b)
 
     def __getattr__(self, k):
@@ -792,11 +793,11 @@ def test_ids_seen_by_a_failed_build_must_be_discarded(sep_tok, tmp_path):
     with pytest.raises(sw.ShardWriterError, match="failed"):
         w.close()
     assert {f"t/{i}" for i in range(10)} | {f"t/{j}"} <= idx.ids  # the index recorded every id of the failed build
-    # reusing that index for the rebuild wrongly refuses the documents: the caller commits it only after close()
+    # reusing that index for the rebuild wrongly refuses the documents: an injected index is per build
     with pytest.raises(sw.ShardWriterError, match="duplicate"):
         with sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", dedup=idx, **kw) as w2:
             w2.add_document([50, 51], _rec(0))
-    # the index as committed before the build (here: empty) rebuilds every document, including the one that failed
+    # a fresh per-build index rebuilds every document, including the one that failed
     with sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", dedup=_SeenIndex(), **kw) as w3:
         for i in [*range(10), j, *range(100, 130)]:
             w3.add_document([50, 51], _rec(i))
@@ -909,13 +910,13 @@ def test_staging_rename_failure_keeps_the_build_and_publish_staging_finishes_it(
     good = shard.read_bytes()
     shard.write_bytes(bytes([good[0] ^ 0xFF]) + good[1:])
     with pytest.raises(ValueError, match="SHA-256"):
-        sw.publish_staging(fam, staged[0].name, "v5-named")
+        sw.publish_staging(fam, staged[0].name, "v5-named", family="wiki")
     assert staged[0].is_dir() and sw.current_generation(fam) == first  # a refused staging dir is left in place
     shard.write_bytes(good)
     for bad in ("..", "generations", "x/.staging-1", staged[0].name + "x"):
         with pytest.raises(sw.ShardWriterError):
-            sw.publish_staging(fam, bad)
-    gen = sw.publish_staging(fam, staged[0].name, "v5-named")
+            sw.publish_staging(fam, bad, family="wiki")
+    gen = sw.publish_staging(fam, staged[0].name, "v5-named", family="wiki")
     assert gen.name == "v5-named" and sw.current_generation(fam) == gen and not staged[0].exists()
     verify_manifest(gen, tokenizer_dir=tok_dir)
     assert (resolve_manifest_tokenizer_dir(man["tokenizer_dir"], gen / "manifest.json") / "tokenizer.json").is_file()
@@ -952,3 +953,211 @@ def test_generation_name_rules():
             sw._check_generation_name(bad)
     for ok in ("gen-0123abcd", "v5.1", "console", "COM10", "con-x", "nul_1"):
         assert sw._check_generation_name(ok) == ok
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# review cycle 3
+# ---------------------------------------------------------------------------------------------------------------
+def _open_writer(fam, tok_dir, tok, family, docs, **kw):
+    kw.setdefault("sources", SOURCES)
+    kw.setdefault("shard_tokens", 400)
+    kw.setdefault("val_frac", 0.2)
+    w = sw.FamilyShardWriter(fam, tok, tok_dir, family, gate_config_sha256=GATE, **kw)
+    for b, d in zip(sw.encode_bodies(tok, family, [(d["path"] if family == "code" else None, d["text"]) for d in docs]), docs):
+        w.add_document(b, d)
+    return w
+
+
+@pytest.mark.parametrize("damage", ["shard_byte", "missing_shard", "manifest_edit"])
+def test_identical_rebuild_never_points_at_an_unverified_existing_generation(sep_tok, tmp_path, damage):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    a = _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))["_generation"]
+    b = _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80))["_generation"]
+    ga = fam / "generations" / a
+    man_a = json.loads((ga / "manifest.json").read_text())
+    shard = ga / man_a["shards"]["train_shards"][-1]["filename"]
+    if damage == "shard_byte":
+        raw = bytearray(shard.read_bytes())
+        raw[0] ^= 0xFF
+        shard.write_bytes(bytes(raw))
+    elif damage == "missing_shard":
+        shard.unlink()
+    else:  # same name, different manifest bytes
+        (ga / "manifest.json").write_text(json.dumps({**man_a, "note": "edited"}, indent=2, sort_keys=True))
+    w = _open_writer(fam, tok_dir, tok, "wiki", _docs("wiki", 40))  # identical content -> the same gen- name as A
+    with pytest.raises(sw.ShardWriterError, match="already exists") as ei:
+        w.close()
+    staged = list(fam.glob(".staging-*"))
+    assert w.state == "staged" and len(staged) == 1
+    assert staged[0].name in str(ei.value) and str(ga) in str(ei.value)
+    assert sw.current_generation(fam).name == b  # CURRENT never moved to the unverified directory
+    sw.publish_staging(fam, staged[0].name, "a-rebuilt", family="wiki")  # the kept build is usable
+    gen = sw.current_generation(fam)
+    assert gen.name == "a-rebuilt" and sw._verify_generation_dir(gen, family="wiki")["total_documents"] == 40
+
+
+def test_identical_rebuild_onto_an_intact_generation_reuses_it(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    a = _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))["_generation"]
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 80))
+    assert _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))["_generation"] == a
+    assert sw.current_generation(fam).name == a and list(fam.glob(".staging-*")) == []
+    assert len(sw.list_generations(fam)) == 2
+
+
+def test_named_generation_collision_keeps_the_build(sep_tok, tmp_path):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    w = _open_writer(fam, tok_dir, tok, "wiki", _docs("wiki", 40), generation="v5-x")
+    other = _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40), generation="v5-x")  # same name AND same content
+    assert other["_generation"] == "v5-x"
+    before = (fam / sw.POINTER_NAME).read_bytes()
+    with pytest.raises(sw.ShardWriterError, match="already exists") as ei:
+        w.close()
+    staged = list(fam.glob(".staging-*"))
+    assert w.state == "staged" and len(staged) == 1 and staged[0].name in str(ei.value)
+    assert (fam / sw.POINTER_NAME).read_bytes() == before  # named generations are immutable: never re-pointed here
+    with pytest.raises(sw.ShardWriterError, match="already exists"):  # checked before any work, too
+        sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, generation="v5-x")
+    assert list(fam.glob(".staging-*")) == staged
+
+
+def _staged_build(fam, tok_dir, tok, family, docs, monkeypatch, **kw):
+    """A finished, verified build left in staging because its rename kept failing."""
+    real = sw.os.rename
+
+    def always(src, dst):
+        if Path(src).name.startswith(sw.STAGING_PREFIX):
+            raise PermissionError(5, "Access is denied (injected)")
+        return real(src, dst)
+
+    monkeypatch.setattr(sw.os, "rename", always)
+    monkeypatch.setattr(sw, "_SLEEP", lambda _s: None)
+    w = _open_writer(fam, tok_dir, tok, family, docs, **kw)
+    with pytest.raises(sw.ShardWriterError, match="publish_staging"):
+        w.close()
+    monkeypatch.setattr(sw.os, "rename", real)
+    assert w.state == "staged"
+    return w.staging
+
+
+def test_publish_staging_refuses_wrong_family_prefix_and_taken_names(sep_tok, tmp_path, monkeypatch):
+    import shutil
+
+    tok_dir, tok = sep_tok
+    wiki = tmp_path / "wiki"
+    first = _write(wiki, tok_dir, tok, "wiki", _docs("wiki", 40))["_generation"]
+    code_stg = _staged_build(tmp_path / "code", tok_dir, tok, "code", _docs("code", 30), monkeypatch)
+    moved = wiki / code_stg.name
+    shutil.move(str(code_stg), str(moved))  # a code build left over in (or copied into) the wiki family dir
+    with pytest.raises(sw.ShardWriterError, match="family 'code' is not 'wiki'"):
+        sw.publish_staging(wiki, moved.name, family="wiki")
+    assert moved.is_dir() and sw.current_generation(wiki).name == first
+    shutil.rmtree(moved)
+    stg = _staged_build(wiki, tok_dir, tok, "wiki", _docs("wiki", 80), monkeypatch)
+    plain = wiki / "finished-build"
+    shutil.copytree(stg, plain)  # a complete build, but not a staging directory
+    with pytest.raises(sw.ShardWriterError, match="is not a .staging"):
+        sw.publish_staging(wiki, plain.name, family="wiki")
+    assert sw.current_generation(wiki).name == first
+    with pytest.raises(sw.ShardWriterError, match="already exists"):
+        sw.publish_staging(wiki, stg.name, first, family="wiki")
+    assert stg.is_dir() and sw.current_generation(wiki).name == first
+    with pytest.raises(sw.ShardWriterError, match="unknown family"):
+        sw.publish_staging(wiki, stg.name, family="nope")
+    assert sw.publish_staging(wiki, stg.name, family="wiki") == sw.current_generation(wiki)
+
+
+@pytest.mark.parametrize("field,value,pattern", [("schema", "something-else", "schema"), ("family", "qa", "family")])
+def test_publish_generation_refuses_wrong_schema_or_family(sep_tok, tmp_path, field, value, pattern):
+    import shutil
+
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    _write(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    gen = sw.current_generation(fam)
+    other = fam / "generations" / "edited"
+    shutil.copytree(gen, other)
+    man = json.loads((other / "manifest.json").read_text())
+    (other / "manifest.json").write_text(json.dumps({**man, field: value}, indent=2, sort_keys=True))
+    verify_manifest(other)  # shards and doc ranges are still fine: only the identity field is wrong
+    with pytest.raises(sw.ShardWriterError, match=pattern):
+        sw.publish_generation(fam, "edited", family="wiki")
+    assert sw.current_generation(fam) == gen
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("injected non-OSError"), KeyboardInterrupt()])
+def test_non_oserror_faults_fail_the_writer(sep_tok, tmp_path, exc):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    w = sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, val_frac=0.3,
+                             shard_tokens=10**6)
+    for i in range(10):
+        w.add_document([50, 51], _rec(i))
+    w._train.fh = _FailingWrites(w._train.fh, exc)
+    with pytest.raises(type(exc)):
+        w.add_document([50, 51], _rec(_train_bound(w, 10)))
+    assert w.state == "failed"
+    with pytest.raises(sw.ShardWriterError, match="failed"):
+        w.close()
+    assert list(fam.glob(".staging-*")) == [] and sw.list_generations(fam) == []
+
+    class Broken:
+        def seen(self, _i):
+            raise exc
+
+    w2 = sw.FamilyShardWriter(fam, tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE, dedup=Broken())
+    with pytest.raises(type(exc)):
+        w2.add_document([50, 51], _rec(1))
+    assert w2.state == "failed"
+    with pytest.raises(sw.ShardWriterError, match="failed"):
+        w2.add_document([50, 51], _rec(2))
+    w2.abort()
+    assert list(fam.glob(".staging-*")) == []
+
+
+def test_pointer_failure_leaves_state_renamed_and_a_complete_generation(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+
+    def boom(*a, **k):
+        raise OSError("injected pointer failure")
+
+    w = _open_writer(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    monkeypatch.setattr(sw, "_write_pointer", boom)
+    with pytest.raises(sw.ShardWriterError, match="family='wiki'") as ei:
+        w.close()
+    assert w.state == "renamed"
+    w.abort()  # a no-op now
+    (name,) = sw.list_generations(fam)
+    assert name in str(ei.value) and list(fam.glob(".staging-*")) == []
+    sw._verify_generation_dir(fam / "generations" / name, family="wiki")
+    monkeypatch.undo()
+    assert sw.publish_generation(fam, name, family="wiki") == sw.current_generation(fam)
+
+
+def test_gens_fsync_failure_names_the_complete_generation(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    fam = tmp_path / "fam"
+    real = sw._fsync_dir
+
+    def fsync(path):
+        if Path(path).name == sw.GENERATIONS_DIR:
+            raise OSError("injected directory fsync failure")
+        return real(path)
+
+    w = _open_writer(fam, tok_dir, tok, "wiki", _docs("wiki", 40))
+    monkeypatch.setattr(sw, "_fsync_dir", fsync)
+    with pytest.raises(sw.ShardWriterError, match="publish_generation") as ei:
+        w.close()
+    (name,) = sw.list_generations(fam)
+    assert w.state == "renamed" and name in str(ei.value)
+
+
+def test_framing_ids_must_be_exactly_eos_and_file_sep(sep_tok, tmp_path, monkeypatch):
+    tok_dir, tok = sep_tok
+    monkeypatch.setattr(sw.formats, "EOS_ID", 3)
+    with pytest.raises(sw.ShardWriterError, match="D1"):
+        sw.FamilyShardWriter(tmp_path / "fam", tok, tok_dir, "wiki", sources=SOURCES, gate_config_sha256=GATE)
