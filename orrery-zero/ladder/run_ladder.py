@@ -2036,9 +2036,10 @@ DEFAULT_NOISE_FLOOR = 0.003
 # for equal arms (null, iid normal paired differences) the false-KEEP rate per side stays small: n=2 ~5% (a plain 1x range
 # gives 14.8%; atan(1/(2m))/pi = 5% gives m = 3.16), n=3 ~2% (m = 1.5). For n = 4..12 each multiplier is the 99th percentile
 # of mean/range under the null, rounded up to 2 decimals (derive_spread_mult in test_evalfix.py regenerates the table with a
-# fixed seed and 200k draws and the test pins it): the false-KEEP rate is ~1.0% at n=4 and 5 and falls below 1% from n=6 on
-# because the all-seeds-agree rule alone then caps it (P(all gains > 0) = 2^-n). A range-only bar with a fixed multiplier
-# loses power as n grows (the range grows like sqrt(2 ln n)); the table shrinks the multiplier with n to keep power.
+# fixed seed and 200k draws and the test pins it): the false-KEEP rate is ~1.0% at n=4 and 5, 0.84% at n=6, and from n=7 the
+# all-seeds-agree rule alone caps it below 1% (P(all gains > 0) = 2^-n: 1.56% at n=6, 0.78% at n=7). A range-only bar with a
+# fixed multiplier loses power as n grows (the range grows like sqrt(2 ln n)); the table shrinks the multiplier with n and
+# keeps power up to about n=7. Beyond n=7 the power for 1 sigma / 2 sigma effects falls slightly: that is the safe side.
 # n > 12 uses the n=12 value (conservative: the null quantile keeps falling).
 SPREAD_MULT_BY_N = {
     2: 3.16, 3: 1.5, 4: 1.04, 5: 0.69, 6: 0.53, 7: 0.44, 8: 0.37, 9: 0.33, 10: 0.29, 11: 0.27, 12: 0.25,
@@ -2143,7 +2144,7 @@ def decide(
         elif mean_gain > bar:
             out["reason"] = "mean gain above the bar but the paired seeds disagree in sign"
         elif mean_gain > drop_bar and costly:
-            out["reason"] = f"gain {mean_gain:.5f} clears the bar but not the 2x bar {bar:.5f} (export / tok/s cost)"
+            out["reason"] = f"gain {mean_gain:.5f} clears the bar but not the costly bar {bar:.5f} (export / tok/s cost: at least 2x floor)"
         else:
             out["reason"] = f"|mean gain| {abs(mean_gain):.5f} within the bar {bar:.5f} (paired spread {spread:.5f}, floor {noise_floor})"
         out["verdict"] = verdict
@@ -2370,8 +2371,8 @@ def _incomparable(
             ca_, cb_ = (a.get("curve") or [None])[-1], (b.get("curve") or [None])[-1]
             need("val windows scored", (ca_ or {}).get("val_windows"), (cb_ or {}).get("val_windows"))
             # an unmasked baseline (cross-document attention in the val windows) never compares with a doc-masked candidate;
-            # recorded only in the last curve entry, absent in pre-O07 receipts (those read as unmasked via None != True)
-            need("val doc mask", (ca_ or {}).get("val_packed_doc_mask"), (cb_ or {}).get("val_packed_doc_mask"), required=False)
+            # recorded only in the last curve entry, absent in pre-O07 receipts (None reads as False: both were scored unmasked)
+            need("val doc mask", bool((ca_ or {}).get("val_packed_doc_mask")), bool((cb_ or {}).get("val_packed_doc_mask")), required=False)
         elif use in ("lang_macro", "lang_macro_disjoint"):
             la, lb = _dig(a, "final.heldout_lang"), _dig(b, "final.heldout_lang")
             for key in ("tokens_per_lang", "format") if window_ok else ("window", "tokens_per_lang", "format"):
@@ -2709,7 +2710,7 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
             br = f"{dec['bar']:.5f}" if dec["bar"] is not None else "-"
             lines.append(
                 f"   delta vs {row['compare_to']} [{dec.get('metric', '?')}]: mean gain {gm} (positive = better)  "
-                f"paired spread={sp}  bar={br}{' (2x)' if dec['costly'] else ''}  tok/s cost={tcst}"
+                f"paired spread={sp}  bar={br}{' (costly: 2x floor min)' if dec['costly'] else ''}  tok/s cost={tcst}"
             )
             un = dec.get("unshared_seeds") or {}
             if un.get("baseline") or un.get("candidate"):

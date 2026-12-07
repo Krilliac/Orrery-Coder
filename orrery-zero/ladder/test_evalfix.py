@@ -342,7 +342,7 @@ def test_c1_like_costly_arm_with_three_seeds_keeps():
 
 
 def test_mixed_sign_with_negative_mean_is_tie_not_drop():
-    # n=5: mult 0.70. mean -0.798 beats the bar 0.707 by magnitude alone, but one seed gained: not a DROP
+    # n=5: mult 0.69. mean -0.798 beats the bar 0.697 by magnitude alone, but one seed gained: not a DROP
     base = {s: 0.0 for s in range(5)}
     cand = {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0, 4: -0.01}  # gains -1, -1, -1, -1, +0.01
     d = L.decide(base, cand)
@@ -372,7 +372,7 @@ def test_unmasked_baseline_never_compares_with_a_masked_candidate_on_val(tmp_pat
         _write_with(out, "Q8", s, doc, v - 0.1, True)
     dec = {r["rung"]: r for r in L.summarize(doc, out, metric="val", ignore_code_drift=ignore_drift)}["Q8"]["decision"]
     assert dec["decision"] == "INCOMPARABLE" and "val doc mask" in json.dumps(dec)
-    # a pre-O07 baseline (key absent) against a masked candidate is just as incomparable
+    # a pre-O07 baseline (key absent) reads as unmasked: against a masked candidate it is just as incomparable
     for s, v in ((1, 2.20), (2, 2.22), (3, 2.21)):
         _write_with(out, "Q0", s, doc, v, None)
     dec = {r["rung"]: r for r in L.summarize(doc, out, metric="val", ignore_code_drift=ignore_drift)}["Q8"]["decision"]
@@ -406,6 +406,38 @@ def test_summary_header_keeps_export_cost_when_params_total_is_unknown(tmp_path)
     path.write_text(json.dumps(rec), encoding="utf-8")
     text = L.format_summary(L.summarize(doc, out))
     assert "export_cost" in text and "params=-" in text
+
+
+@pytest.mark.parametrize("base_mask, cand_mask, comparable", [
+    (None, False, True), (False, None, True), (None, None, True), (False, False, True),
+    (None, True, False), (False, True, False), (True, None, False), (True, False, False),
+])
+def test_val_doc_mask_none_reads_as_false(tmp_path, base_mask, cand_mask, comparable):
+    doc, out = _doc3(), tmp_path / "runs"
+    for s, v in ((1, 2.20), (2, 2.22), (3, 2.21)):
+        _write_with(out, "Q0", s, doc, v, base_mask)
+        _write_with(out, "Q8", s, doc, v - 0.1, cand_mask)
+    dec = {r["rung"]: r for r in L.summarize(doc, out, metric="val")}["Q8"]["decision"]
+    assert (dec["decision"] == "KEEP") if comparable else (dec["decision"] == "INCOMPARABLE")
+
+
+def test_costly_arm_drops_on_the_plain_bar_not_the_costly_one():
+    # floor 0.006: the plain bar is 0.006, the costly KEEP bar 0.012. A loss of 0.008 clears the plain bar: it must DROP
+    d = L.decide({1: 2.00, 2: 2.00}, {1: 2.008, 2: 2.008}, noise_floor=0.006, export_cost=True)
+    assert d["bar"] == pytest.approx(0.012) and d["mean_gain"] == pytest.approx(-0.008)
+    assert d["decision"] == "DROP(provisional n=2)"
+    # the same size gain is not enough to KEEP a costly arm
+    assert L.decide({1: 2.00, 2: 2.00}, {1: 1.992, 2: 1.992}, noise_floor=0.006, export_cost=True)["decision"] == "TIE"
+
+
+def test_decide_with_13_seeds_uses_the_n12_multiplier():
+    n = 13
+    base = {s: 0.0 for s in range(n)}
+    cand = {s: -(1.0 + 0.01 * s) for s in range(n)}  # gains 1.00 .. 1.12, spread 0.12
+    d = L.decide(base, cand)
+    assert d["n_paired"] == 13 and d["spread"] == pytest.approx(0.12)
+    assert d["bar"] == pytest.approx(L.SPREAD_MULT_BY_N[12] * 0.12) and d["decision"] == "KEEP"
+    assert L.decide(base, {s: 1.0 + 0.01 * s for s in range(n)})["decision"] == "DROP"
 
 
 if __name__ == "__main__":
