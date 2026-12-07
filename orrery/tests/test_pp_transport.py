@@ -4,9 +4,13 @@ CPU tensors over 127.0.0.1 only, free ephemeral ports (bind to port 0). Keys are
 """
 from __future__ import annotations
 
+import dataclasses
+import json
 import logging
 import pickle
 import secrets
+import socket
+import struct
 import sys
 import threading
 import time
@@ -30,7 +34,7 @@ _INT_VIEW = {torch.float32: torch.int32, torch.bfloat16: torch.int16, torch.int6
              torch.uint16: torch.int16, torch.float64: torch.int64, torch.bool: torch.uint8}
 
 
-def _pair(cfg=CFG, *, secret=None, client_secret=None, allowed_peer=None, timeout=20.0):
+def _pair(cfg=CFG, *, secret=None, client_secret=None, allowed_peer=HOST, timeout=20.0):
     """(server, client); either may be the exception its side raised."""
     secret = secret if secret is not None else secrets.token_bytes(32)
     skey = pp.PreSharedKey(secret)
@@ -243,9 +247,9 @@ def test_non_increasing_ids_are_refused_at_send(chan):
 
 
 def test_wrong_key_fails_the_handshake_on_both_sides():
-    server, client = _pair(secret=secrets.token_bytes(32), client_secret=secrets.token_bytes(32), timeout=10.0)
+    server, client = _pair(secret=secrets.token_bytes(32), client_secret=secrets.token_bytes(32), timeout=3.0)
     assert isinstance(client, pp.HandshakeError) and "keys differ" in str(client), client
-    assert isinstance(server, pp.HandshakeError), server
+    assert isinstance(server, pp.HandshakeError) and "last rejected connection" in str(server), server
 
 
 def test_mismatched_settings_fail_the_handshake():
@@ -254,7 +258,8 @@ def test_mismatched_settings_fail_the_handshake():
         bg = _Bg(pp.connect, HOST, lst.port, pp.PreSharedKey(secret),
                  config=pp.ChannelConfig(run_id="other", handshake_timeout=10.0))
         with pytest.raises(pp.HandshakeError, match="do not match"):
-            lst.accept(pp.PreSharedKey(secret), config=pp.ChannelConfig(run_id="test", handshake_timeout=10.0))
+            lst.accept(pp.PreSharedKey(secret), config=pp.ChannelConfig(run_id="test", handshake_timeout=3.0),
+                       allowed_peer=HOST)
         with pytest.raises(pp.HandshakeError):
             bg.result(30)
 
@@ -394,7 +399,7 @@ def test_no_key_material_in_errors_or_logs(chan, monkeypatch, caplog, tmp_path):
     caplog.set_level(logging.DEBUG)
     secret = secrets.token_bytes(32)
     texts = []
-    server, client = _pair(secret=secret, client_secret=secrets.token_bytes(32), timeout=10.0)
+    server, client = _pair(secret=secret, client_secret=secrets.token_bytes(32), timeout=3.0)
     texts += [str(server), repr(server), str(client), repr(client)]
     server, client = chan(secret=secret)
     real = pp._send_segment
@@ -464,3 +469,235 @@ def test_ctypes_view_aliases_the_tensor_memory():
     view[5] = 9
     t[6] = 4
     assert t[5].item() == 9 and view[6] == 4 and len(view) == 64
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Review cycle 1: control-message counter, layout length checks, credits, header size, pre-auth, close, NaN bits
+
+
+def _ctrl_kind(view):
+    return bytes(view[6:7])[0] if len(view) >= 7 else None
+
+
+def test_a_replayed_control_message_is_rejected(chan, monkeypatch):
+    server, client = chan()
+    real = pp._send_segment
+    done = []
+
+    def replay(sock, view, *a):
+        r = real(sock, view, *a)
+        if sock is client._ctrl and not done and _ctrl_kind(view) == pp._K_HEARTBEAT:
+            done.append(1)
+            real(sock, view, *a)  # the exact bytes again
+        return r
+
+    monkeypatch.setattr(pp, "_send_segment", replay)
+    err = _wait_for_error(server, raise_it=False)
+    assert done and isinstance(err, pp.AuthenticationError), err
+
+
+def test_a_dropped_control_message_is_detected(chan, monkeypatch):
+    server, client = chan()
+    real = pp._send_segment
+    dropped = []
+
+    def drop(sock, view, *a):
+        if sock is client._ctrl and not dropped and _ctrl_kind(view) == pp._K_HEARTBEAT:
+            dropped.append(1)  # never reaches the wire, but the sender's counter has moved on
+            return None
+        return real(sock, view, *a)
+
+    monkeypatch.setattr(pp, "_send_segment", drop)
+    err = _wait_for_error(server, raise_it=False)
+    assert dropped and isinstance(err, pp.AuthenticationError), err
+
+
+def test_reordered_control_messages_are_detected(chan, monkeypatch):
+    server, client = chan()
+    real = pp._send_segment
+    held = []
+
+    def swap(sock, view, *a):
+        if sock is client._ctrl and _ctrl_kind(view) == pp._K_HEARTBEAT:
+            if not held:
+                held.append(bytes(view))  # hold the first heartbeat ...
+                return None
+            if held[0] is not None:
+                r = real(sock, view, *a)  # ... send the next one ...
+                late, held[0] = held[0], None
+                real(sock, memoryview(late), *a)  # ... then the held one
+                return r
+        return real(sock, view, *a)
+
+    monkeypatch.setattr(pp, "_send_segment", swap)
+    err = _wait_for_error(server, raise_it=False)
+    assert held and held[0] is None and isinstance(err, pp.AuthenticationError), err
+
+
+def test_a_credit_for_a_tag_never_sent_aborts(chan):
+    server, client = chan()
+    server._send_ctrl(pp._K_CREDIT, json.dumps({"tag": "ghost"}).encode("utf-8"))  # validly MACed, but bogus
+    err = _wait_for_error(client, raise_it=False)
+    assert isinstance(err, pp.ProtocolError) and "never sent" in str(err), err
+
+
+def test_a_frame_beyond_max_inflight_aborts(chan):
+    server, client = chan()
+    client._credits["t"] = 10  # a sender that ignores its credits
+    for mb in range(CFG.max_inflight + 1):
+        client.send("t", {"x": torch.ones(8)}, {"step": 0, "microbatch": mb})
+    err = _wait_for_error(server, raise_it=False)
+    assert isinstance(err, pp.ProtocolError) and "in-flight" in str(err), err
+
+
+def _header(tensors, nbytes):
+    return json.dumps({"seq": 0, "tag": "a", "step": 0, "mb": 0, "meta": {}, "nbytes": nbytes,
+                       "tensors": tensors}).encode("utf-8")
+
+
+def test_a_header_whose_tensor_list_does_not_match_nbytes_is_refused():
+    one = [["x", "float32", [4], 0, 16]]
+    pp._Layout(_header(one, 16), b"", 1 << 20)  # consistent: accepted
+    with pytest.raises(pp.ProtocolError, match="offset"):
+        pp._Layout(_header(one, 8), b"", 1 << 20)  # tensor runs past the payload
+    with pytest.raises(pp.ProtocolError, match="payload size"):
+        pp._Layout(_header(one, 32), b"", 1 << 20)  # payload longer than the tensors
+    with pytest.raises(pp.ProtocolError, match="dtype and shape"):
+        pp._Layout(_header([["x", "float32", [4], 0, 12]], 12), b"", 1 << 20)
+
+
+def test_an_oversized_header_burns_no_sequence_number(chan):
+    server, client = chan()
+    names = {(f"{i:04d}" + "\u00e9" * 252): torch.empty(0) for i in range(1024)}
+    with pytest.raises(ValueError, match="frame header is too large"):
+        client.send("a", names, {"step": 0, "microbatch": 0})
+    assert client._send_seq == 0 and client._credits["a"] == CFG.max_inflight
+    client.send("a", {"x": torch.ones(2)}, {"step": 0, "microbatch": 1})
+    got, _ = server.recv("a", step=0, microbatch=1, timeout=10)
+    assert got["x"].sum() == 2
+
+
+def test_idle_and_malformed_preauth_connections_do_not_block_the_real_peer():
+    cfg = dataclasses.replace(CFG, preauth_timeout=0.5)
+    key = pp.PreSharedKey(secrets.token_bytes(32))
+    with pp.Listener(HOST, 0) as lst:
+        squat = socket.create_connection((HOST, lst.port))  # connects first, never speaks
+        junk = socket.create_connection((HOST, lst.port))
+        junk.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        time.sleep(0.1)
+        bg = _Bg(pp.connect, HOST, lst.port, key, config=cfg)
+        server = lst.accept(key, config=cfg, allowed_peer=HOST, timeout=10.0)
+        client = bg.result(30)
+        squat.close()
+        junk.close()
+    try:
+        client.send("a", {"x": torch.ones(3)}, {"step": 0, "microbatch": 0})
+        assert server.recv("a", step=0, microbatch=0)[0]["x"].sum() == 3
+    finally:
+        client.close()
+        server.close()
+
+
+def test_the_listener_requires_an_allowed_peer_or_an_explicit_opt_out(caplog):
+    key = pp.PreSharedKey(secrets.token_bytes(32))
+    with pp.Listener(HOST, 0) as lst:
+        with pytest.raises(ValueError, match="allowed_peer"):
+            lst.accept(key, config=CFG)
+        with pytest.raises(ValueError, match="not both"):
+            lst.accept(key, config=CFG, allowed_peer=HOST, allow_any_peer=True)
+    with pytest.raises(ValueError, match="allowed_peer"):
+        pp.serve(HOST, 0, key, config=CFG)
+    caplog.set_level(logging.WARNING)
+    server, client = None, None
+    with pp.Listener(HOST, 0) as lst:
+        bg = _Bg(pp.connect, HOST, lst.port, key, config=CFG)
+        server = lst.accept(key, config=CFG, allow_any_peer=True, timeout=10.0)
+        client = bg.result(30)
+    client.close()
+    server.close()
+    assert "any source address" in caplog.text
+
+
+def _reset(sock):
+    linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def test_a_payload_cut_after_the_peer_close_raises_peer_lost(chan, monkeypatch):
+    server, client = chan()
+    real = pp._send_segment
+    cut = []
+
+    def close_then_cut(sock, view, *a):
+        if any(sock is s for s in client._out) and not cut:
+            cut.append(1)
+            real(sock, view[:len(view) // 2], *a)
+            client._closing = True  # as in close(): the client's own teardown stays quiet (no FIN from _fail)
+            client._send_ctrl(pp._K_CLOSE, b"")  # the peer says goodbye ...
+            deadline = time.monotonic() + 5
+            while not server._peer_closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            _reset(sock)  # ... then the stream carrying the half-sent segment is reset (RST, not FIN)
+            raise ConnectionResetError("simulated reset")
+        return real(sock, view, *a)
+
+    monkeypatch.setattr(pp, "_send_segment", close_then_cut)
+    client.send("act", {"x": torch.ones(1 << 20)}, {"step": 0, "microbatch": 0})
+    with pytest.raises(pp.PeerLost, match="middle of a frame"):
+        server.recv("act", step=0, microbatch=0, timeout=5)
+    assert cut and server._peer_closed
+
+
+def test_close_warns_about_frames_it_drops(chan, caplog):
+    server, client = chan()
+    client.send("a", {"x": torch.ones(4)}, {"step": 0, "microbatch": 0})
+    client.send_scalar("s", 1.0, step=0)
+    deadline = time.monotonic() + 10
+    while not (server._inbound.get("a") and server._scalars.get("s")) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    caplog.set_level(logging.WARNING)
+    server.close()
+    assert "1 received but unconsumed frame(s) and 1 unconsumed scalar(s)" in caplog.text
+
+
+_NEG_NAN = struct.unpack("<d", struct.pack("<Q", 0xFFF8000000000000))[0]
+
+
+def _bits(x):
+    return struct.pack("<d", x).hex()
+
+
+def test_negative_nan_scalar_round_trips_bit_exact(chan):
+    server, client = chan()
+    client.send_scalar("s", _NEG_NAN, step=0)
+    assert _bits(server.recv_scalar("s", step=0)) == "000000000000f8ff"
+    bg = _Bg(client.allreduce_scalar, "r", _NEG_NAN, step=0, op="sum")
+    mine = server.allreduce_scalar("r", 0.0, step=0, op="sum")
+    assert _bits(mine) == _bits(bg.result(30))
+    bg = _Bg(client.allreduce_scalar, "r", 1.0, step=1, op="max")
+    mine = server.allreduce_scalar("r", _NEG_NAN, step=1, op="max")
+    assert _bits(mine) == _bits(bg.result(30))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA/ROCm device")
+def test_cuda_send_stages_the_bytes_before_it_returns(chan):
+    server, client = chan()
+    if torch.version.hip is None:
+        assert client._tx_pinned is not None  # the async pinned path is the one under test
+    x = torch.randn(32 << 20, device="cuda")  # 128 MiB
+    work = torch.randn(4096, 4096, device="cuda")
+    for step in range(3):
+        expected = x.cpu()
+        for _ in range(8):
+            work = torch.tanh(work @ work)  # queued ahead of the copy, so the copy stream has to wait for it
+        client.send("x", {"x": x}, {"step": step, "microbatch": 0})
+        x.add_(1.0)  # an in-place update right after send() returns must not reach the wire
+        got, _ = server.recv("x", step=step, microbatch=0, timeout=60)
+        assert torch.equal(got["x"].view(torch.int32), expected.view(torch.int32)), step

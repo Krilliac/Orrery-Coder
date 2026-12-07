@@ -25,7 +25,10 @@ Security (authentication and integrity only; NOTHING IS ENCRYPTED, anyone on the
 - Every control message carries an HMAC over an implicit per-direction counter, its header and body; every frame
   additionally carries an HMAC over its header and payload, checked before the frame is delivered. Comparisons use
   ``hmac.compare_digest``. A bad MAC aborts the channel with ``AuthenticationError``.
-- Data sockets are bound to the session by an HMAC proof; the listener can restrict the peer source address.
+- Data sockets are bound to the session by an HMAC proof. The listener requires the peer's source address
+  (``allowed_peer``) unless the caller passes ``allow_any_peer=True``, which is logged. Silent, malformed or
+  unauthenticated connections are closed after ``preauth_timeout`` and skipped, so they cannot fail the accept;
+  a host on the link can still delay it by up to ``preauth_timeout`` per connection it opens.
 - The key never appears in reprs, exception text or logs, and ``PreSharedKey`` refuses to pickle.
 
 Reliability: every blocking wait has a timeout. A heartbeat thread sends every ``heartbeat_interval`` seconds and
@@ -280,6 +283,7 @@ class ChannelConfig:
     heartbeat_interval: float = 2.0
     missed_heartbeats: int = 3
     handshake_timeout: float = 30.0
+    preauth_timeout: float = 5.0
     device: str | torch.device | None = None
     pin_memory: bool | None = None
     max_frame_bytes: int = 1 << 30
@@ -288,16 +292,21 @@ class ChannelConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not 0 < len(self.run_id) <= 128:
             raise ValueError("run_id must be a non-empty string of at most 128 characters")
-        if not 1 <= int(self.n_streams) <= 64:
-            raise ValueError("n_streams must be in 1..64")
-        if not 1 <= int(self.max_inflight) <= 64:
-            raise ValueError("max_inflight must be in 1..64")
-        for name in ("recv_timeout", "send_timeout", "progress_timeout", "heartbeat_interval", "handshake_timeout"):
-            if not float(getattr(self, name)) > 0:
+        # Store the coerced values, so the handshake compares and the channel uses exactly what was validated.
+        for name in ("n_streams", "max_inflight", "missed_heartbeats", "max_frame_bytes", "socket_buffer_bytes"):
+            object.__setattr__(self, name, int(getattr(self, name)))
+        for name in ("recv_timeout", "send_timeout", "progress_timeout", "heartbeat_interval", "handshake_timeout",
+                     "preauth_timeout"):
+            object.__setattr__(self, name, float(getattr(self, name)))
+            if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be > 0")
-        if int(self.missed_heartbeats) < 1:
+        if not 1 <= self.n_streams <= 64:
+            raise ValueError("n_streams must be in 1..64")
+        if not 1 <= self.max_inflight <= 64:
+            raise ValueError("max_inflight must be in 1..64")
+        if self.missed_heartbeats < 1:
             raise ValueError("missed_heartbeats must be >= 1")
-        if not 0 < int(self.max_frame_bytes) <= 1 << 40:
+        if not 0 < self.max_frame_bytes <= 1 << 40:
             raise ValueError("max_frame_bytes out of range")
 
     @property
@@ -594,11 +603,10 @@ class _Layout:
 
 
 class _TxFrame:
-    __slots__ = ("seq", "body", "buf", "nbytes", "events", "keep", "pending", "lock")
+    __slots__ = ("seq", "body", "buf", "nbytes", "pending", "lock")
 
-    def __init__(self, seq: int, body: bytes, buf: _HostBuf | None, nbytes: int, events: list, keep: list) -> None:
+    def __init__(self, seq: int, body: bytes, buf: _HostBuf | None, nbytes: int) -> None:
         self.seq, self.body, self.buf, self.nbytes = seq, body, buf, nbytes
-        self.events, self.keep = events, keep
         self.pending = 0
         self.lock = threading.Lock()
 
@@ -739,17 +747,19 @@ class Channel:
                 if last is not None and (step, mb) <= last:
                     raise FrameSequenceError(f"tag {tag!r}: send of (step {step}, microbatch {mb}) after "
                                              f"(step {last[0]}, microbatch {last[1]}); ids must strictly increase")
-                buf, events, keep = self._stage(entries, cursor)
+                # Build and check the header first: an error here must not consume a sequence number (the peer
+                # would see a gap and abort) or a staging buffer.
                 seq = self._send_seq
-                self._send_seq += 1
                 body = json.dumps({
                     "seq": seq, "tag": tag, "step": step, "mb": mb, "meta": meta_dict, "nbytes": cursor,
                     "tensors": [[name, dtname, list(t.shape), off, n] for name, t, dtname, off, n in entries],
                 }, sort_keys=True, separators=(",", ":")).encode("utf-8")
                 if len(body) > _MAX_CTRL_BODY:
                     raise ValueError("frame header is too large (too many tensors or too much meta)")
+                buf = self._stage(entries, cursor)  # returns only after every byte is in host memory
+                self._send_seq = seq + 1
                 self._last_sent[tag] = (step, mb)
-                frame = _TxFrame(seq, body, buf, cursor, events, keep)
+                frame = _TxFrame(seq, body, buf, cursor)
                 with self._cond:
                     self._outbound.append(frame)
                     self._unsent += 1
@@ -798,12 +808,13 @@ class Channel:
         return tensors, dict(lay.meta)
 
     def send_scalar(self, tag: str, value: float, *, step: int) -> None:
-        """Send one float64 scalar (exact bits, NaN/inf allowed) for ``step``."""
+        """Send one float64 scalar for ``step``; its exact bits arrive (NaN sign and payload included)."""
         _check_tag(tag)
         if not (_is_int(step) and step >= 0):
             raise ValueError("step must be an int >= 0")
         self._raise_if_unusable()
-        body = json.dumps({"tag": tag, "step": step, "value": float(value).hex()}).encode("utf-8")
+        # The raw IEEE-754 bits, so NaN sign and payload survive (float.hex() would canonicalise NaN).
+        body = json.dumps({"tag": tag, "step": step, "value": struct.pack("<d", float(value)).hex()}).encode("utf-8")
         self._send_ctrl(_K_SCALAR, body)
 
     def recv_scalar(self, tag: str, *, step: int, timeout: float | None = None) -> float:
@@ -877,14 +888,18 @@ class Channel:
         return self._error
 
     def close(self, timeout: float = 5.0) -> None:
-        """Flush, tell the peer, stop threads and close sockets. Idempotent; never raises transport errors."""
+        """Flush, tell the peer, stop threads and close sockets. Idempotent; never raises transport errors.
+
+        Anything still unsent after ``timeout`` or received but not consumed is dropped with a logged warning.
+        """
         if self._closed:
             return
         if self._error is None and not self._peer_closed:
             try:
                 self.flush(timeout)
             except (TransportError, OSError):
-                pass  # unsent frames are abandoned: no CLOSE, so the peer reports PeerLost rather than a clean close
+                # Unsent frames are abandoned (reported below); no CLOSE, so the peer reports PeerLost.
+                pass
             else:
                 try:
                     self._closing = True
@@ -900,6 +915,13 @@ class Channel:
         self._stop.set()
         with self._cond:
             self._cond.notify_all()
+            unsent = self._unsent
+            unread = sum(len(q) for q in self._inbound.values()) + self._rx_pending
+            unread_scalars = sum(len(q) for q in self._scalars.values())
+        if unsent or unread or unread_scalars:
+            log.warning("pp channel (%s, peer %s) closed with %d unsent frame(s), %d received but unconsumed "
+                        "frame(s) and %d unconsumed scalar(s); they are dropped", self._role, self.peer, unsent,
+                        unread, unread_scalars)
         for q in (*self._wq, *self._rq):
             q.put(None)
         self._shutdown_sockets()
@@ -1055,43 +1077,51 @@ class Channel:
 
     # -- internals: staging and delivery -------------------------------------------------------------------------
 
-    def _stage(self, entries: list, total: int) -> tuple[_HostBuf | None, list, list]:
-        """Copy every tensor's exact bytes into one host buffer. Runs on the caller's thread and current stream."""
+    def _stage(self, entries: list, total: int) -> _HostBuf | None:
+        """Copy every tensor's exact bytes into one host buffer and return only once the copies are complete.
+
+        Runs on the caller's thread. Device tensors go through a copy stream that first waits for the caller's
+        current stream (so pending producers finish); the events are synchronised before returning, so an in-place
+        update the caller makes after ``send`` returns can never reach the wire. The buffer goes back to its pool if
+        anything fails.
+        """
         if total == 0:
-            return None, [], []
+            return None
         use_pinned = self._tx_pinned is not None and any(t.device.type == "cuda" for _, t, _, _, _ in entries)
-        buf = (self._tx_pinned if use_pinned else self._tx_pageable).acquire(total)
-        dst_all = buf.tensor
-        events, keep, cursor = [], [], 0
-        streams_used: dict[Any, Any] = {}
-        for _, t, _, off, n in entries:
-            if off > cursor:
-                dst_all[cursor:off].zero_()
-            cursor = off + n
-            if n == 0:
-                continue
-            src = t.detach()
-            dst = dst_all[off:off + n]
-            if src.device.type == "cuda" and buf.pinned:
-                dev = src.device
-                cs = self._copy_stream(dev)
-                if dev.index not in streams_used:
-                    cs.wait_stream(torch.cuda.current_stream(dev))
-                    streams_used[dev.index] = cs
-                with torch.cuda.stream(cs):
-                    src_bytes = src.contiguous().reshape(-1).view(torch.uint8)
-                    dst.copy_(src_bytes, non_blocking=True)
-                src.record_stream(cs)
-                keep.append(src_bytes)
-            else:
-                if src.device.type not in ("cpu", "cuda"):
-                    src = src.to("cpu")
-                dst.copy_(src.contiguous().reshape(-1).view(torch.uint8))
-        for cs in streams_used.values():
-            ev = torch.cuda.Event()
-            ev.record(cs)
-            events.append(ev)
-        return buf, events, keep
+        pool = self._tx_pinned if use_pinned else self._tx_pageable
+        buf = pool.acquire(total)
+        try:
+            dst_all = buf.tensor
+            cursor = 0
+            streams_used: dict[Any, Any] = {}
+            for _, t, _, off, n in entries:
+                if off > cursor:
+                    dst_all[cursor:off].zero_()
+                cursor = off + n
+                if n == 0:
+                    continue
+                src = t.detach()
+                dst = dst_all[off:off + n]
+                if src.device.type == "cuda" and buf.pinned:
+                    dev = src.device
+                    cs = self._copy_stream(dev)
+                    if dev.index not in streams_used:
+                        cs.wait_stream(torch.cuda.current_stream(dev))
+                        streams_used[dev.index] = cs
+                    with torch.cuda.stream(cs):
+                        dst.copy_(src.contiguous().reshape(-1).view(torch.uint8), non_blocking=True)
+                else:
+                    if src.device.type not in ("cpu", "cuda"):
+                        src = src.to("cpu")
+                    dst.copy_(src.contiguous().reshape(-1).view(torch.uint8))  # blocking for pageable targets
+            for cs in streams_used.values():
+                ev = torch.cuda.Event()
+                ev.record(cs)
+                ev.synchronize()  # the send() contract: the bytes are in host memory before send returns
+        except BaseException:
+            pool.release(buf)
+            raise
+        return buf
 
     def _deliver(self, frame: _RxFrame) -> dict[str, torch.Tensor]:
         lay, buf = frame.layout, frame.buf
@@ -1197,7 +1227,8 @@ class Channel:
             tag, step, value = d.get("tag"), d.get("step"), d.get("value")
             try:
                 _check_tag(tag)
-                fval = float.fromhex(value) if isinstance(value, str) else None
+                raw = bytes.fromhex(value) if isinstance(value, str) else b""
+                fval = struct.unpack("<d", raw)[0] if len(raw) == 8 else None
             except (ValueError, TypeError):
                 fval = None
             if fval is None or not (_is_int(step) and step >= 0):
@@ -1242,9 +1273,6 @@ class Channel:
                         raise _Stopped
                     self._cond.wait(_POLL)
                 frame = self._outbound.popleft()
-            for ev in frame.events:
-                ev.synchronize()
-            frame.keep = []
             view = frame.buf.view[:frame.nbytes] if frame.buf is not None else memoryview(b"")
             frame_mac = self._send_mac.digest(_L_FRAME, frame.body, view)
             stripes = _stripes(frame.nbytes, len(self._out), frame.seq)
@@ -1295,9 +1323,11 @@ class Channel:
             frame, start, end = item
             try:
                 _recv_into_exact(sock, frame.buf.view[start:end], self._cfg.progress_timeout, self._stopped)
-            except _EOF:
-                # Even after a CLOSE: the peer flushed before closing, so a cut stream means lost data.
-                self._fail(PeerLost("a data stream closed in the middle of a frame; the partial frame was dropped"),
+            except (_EOF, OSError, PeerLost) as exc:
+                # Even after the peer's CLOSE (which _quiet() would otherwise swallow): the peer flushed before
+                # closing, so a stream cut, reset or stalled mid-frame means lost data, never a clean end.
+                why = "closed" if isinstance(exc, _EOF) else f"failed ({exc})"
+                self._fail(PeerLost(f"a data stream {why} in the middle of a frame; the partial frame was dropped"),
                            abort_peer=False)
                 return
             self._last_rx = time.monotonic()
@@ -1346,9 +1376,10 @@ class Listener:
     """A listening socket bound to an explicit ``host`` and ``port`` (``port=0`` picks a free one; see ``.port``).
 
     ``accept`` waits for one peer, authenticates it and returns a ``Channel``. Owns the listening socket only.
+    The default backlog (160) holds a control socket plus 2 x 64 data sockets, the most ``n_streams`` allows.
     """
 
-    def __init__(self, host: str, port: int, *, socket_buffer_bytes: int = 4 << 20, backlog: int = 64) -> None:
+    def __init__(self, host: str, port: int, *, socket_buffer_bytes: int = 4 << 20, backlog: int = 160) -> None:
         if not host:
             raise ValueError("host must be given explicitly (the address to bind)")
         family, stype, proto, _, addr = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)[0]
@@ -1375,12 +1406,18 @@ class Listener:
         return int(self._sock.getsockname()[1])
 
     def accept(self, key: PreSharedKey, *, config: ChannelConfig | None = None, allowed_peer: str | None = None,
-               timeout: float | None = None) -> Channel:
-        """Wait for one peer and authenticate it. ``allowed_peer`` (an IP literal) refuses every other source."""
+               allow_any_peer: bool = False, timeout: float | None = None) -> Channel:
+        """Wait for one peer and authenticate it.
+
+        ``allowed_peer`` (an IP literal, required unless ``allow_any_peer=True``) refuses every other source address.
+        Connections that stay silent past ``ChannelConfig.preauth_timeout``, are malformed, or fail authentication
+        are logged, closed and skipped; the accept keeps waiting until the handshake deadline, then raises
+        ``HandshakeError`` naming the last rejection.
+        """
         if not isinstance(key, PreSharedKey):
             raise TypeError("key must be a PreSharedKey (see load_key)")
         cfg = config or ChannelConfig()
-        allowed = _ip(allowed_peer) if allowed_peer is not None else None
+        allowed = _allowed_peer(allowed_peer, allow_any_peer)
         deadline = time.monotonic() + (cfg.handshake_timeout if timeout is None else float(timeout))
         return _server_handshake(self._sock, key, cfg, allowed, deadline)
 
@@ -1395,6 +1432,24 @@ class Listener:
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+
+def _allowed_peer(allowed_peer: str | None, allow_any_peer: bool) -> Any:
+    if allowed_peer is not None and allow_any_peer:
+        raise ValueError("pass allowed_peer or allow_any_peer=True, not both")
+    if allowed_peer is None:
+        if not allow_any_peer:
+            raise ValueError("pass allowed_peer=<the peer's IP address> (design section 4.6), or allow_any_peer=True "
+                             "to accept any source address")
+        log.warning("pp listener accepts connections from any source address (allow_any_peer=True)")
+        return None
+    return _ip(allowed_peer)
+
+
+def _short(value: Any) -> str:
+    """A bounded repr of an unauthenticated peer value, for error text."""
+    text = repr(value)
+    return text if len(text) <= 40 else text[:37] + "..."
 
 
 def _accept_from(lsock: socket.socket, allowed: Any, deadline: float, what: str,
@@ -1413,27 +1468,57 @@ def _accept_from(lsock: socket.socket, allowed: Any, deadline: float, what: str,
         return conn, addr[0]
 
 
+def _close_all(socks: list[socket.socket]) -> None:
+    for s in socks:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _server_auth(ctrl: socket.socket, key: PreSharedKey, cfg: ChannelConfig, deadline: float) -> bytes:
+    """Run the challenge-response on one control connection; return the transcript. Raises HandshakeError/OSError."""
+    _, hello_body = _hs_recv(ctrl, _K_HELLO, deadline, "the client hello")
+    hello = _json_obj(hello_body, "client hello", HandshakeError)
+    if hello.get("proto") != PROTO_VERSION:
+        raise HandshakeError(f"the client hello has protocol {_short(hello.get('proto'))}, this side {PROTO_VERSION}")
+    _hex_field(hello, "nonce", 32, "client hello")  # the client nonce enters the transcript through hello_body
+    mine = {"run_id": cfg.run_id, "n_streams": cfg.n_streams, "max_inflight": cfg.max_inflight}
+    theirs = {k: hello.get(k) for k in mine}
+    if theirs != mine:
+        shown = ", ".join(f"{k}={_short(v)}" for k, v in theirs.items())
+        raise HandshakeError(f"the client's settings ({shown}) do not match this side's {mine}")
+    nonce_s = secrets.token_bytes(32)
+    transcript = hello_body + nonce_s
+    challenge = {"nonce": nonce_s.hex(), "proof": key.digest(_L_SERVER, transcript).hex()}
+    _hs_send(ctrl, _K_CHALLENGE, json.dumps(challenge).encode("utf-8"), deadline)
+    _, resp_body = _hs_recv(ctrl, _K_RESPONSE, deadline, "the client proof")
+    proof_c = _hex_field(_json_obj(resp_body, "client proof", HandshakeError), "proof", _DIGEST, "client proof")
+    if not hmac.compare_digest(proof_c, key.digest(_L_CLIENT, transcript)):
+        raise HandshakeError("the client failed HMAC authentication (the pre-shared keys differ)")
+    return transcript
+
+
 def _server_handshake(lsock: socket.socket, key: PreSharedKey, cfg: ChannelConfig, allowed: Any,
                       deadline: float) -> Channel:
-    opened: list[socket.socket] = []
+    last_rejection = None
+    while True:  # control phase: skip silent, malformed or unauthenticated connections until the deadline
+        try:
+            ctrl, peer = _accept_from(lsock, allowed, deadline, "control", cfg.socket_buffer_bytes)
+        except HandshakeError as exc:
+            if last_rejection is None:
+                raise
+            raise HandshakeError(f"{exc}; last rejected connection: {last_rejection}") from None
+        conn_deadline = min(deadline, time.monotonic() + cfg.preauth_timeout)
+        try:
+            transcript = _server_auth(ctrl, key, cfg, conn_deadline)
+            break
+        except (HandshakeError, OSError) as exc:
+            last_rejection = str(exc) if isinstance(exc, HandshakeError) else f"socket error: {exc}"
+            log.warning("pp listener rejected a control connection from %s: %s", peer, last_rejection)
+            _close_all([ctrl])
+    opened: list[socket.socket] = [ctrl]
     try:
-        ctrl, peer = _accept_from(lsock, allowed, deadline, "control", cfg.socket_buffer_bytes)
-        opened.append(ctrl)
-        _, hello_body = _hs_recv(ctrl, _K_HELLO, deadline, "the client hello")
-        hello = _json_obj(hello_body, "client hello", HandshakeError)
-        _hex_field(hello, "nonce", 32, "client hello")  # the client nonce enters the transcript through hello_body
-        mine = {"run_id": cfg.run_id, "n_streams": cfg.n_streams, "max_inflight": cfg.max_inflight}
-        theirs = {k: hello.get(k) for k in mine}
-        if theirs != mine:
-            raise HandshakeError(f"the client's settings {theirs} do not match this side's {mine}")
-        nonce_s = secrets.token_bytes(32)
-        transcript = hello_body + nonce_s
-        challenge = {"nonce": nonce_s.hex(), "proof": key.digest(_L_SERVER, transcript).hex()}
-        _hs_send(ctrl, _K_CHALLENGE, json.dumps(challenge).encode("utf-8"), deadline)
-        _, resp_body = _hs_recv(ctrl, _K_RESPONSE, deadline, "the client proof")
-        proof_c = _hex_field(_json_obj(resp_body, "client proof", HandshakeError), "proof", _DIGEST, "client proof")
-        if not hmac.compare_digest(proof_c, key.digest(_L_CLIENT, transcript)):
-            raise HandshakeError("the client failed HMAC authentication (the pre-shared keys differ)")
         auth = _Mac(key.digest(_L_AUTH, transcript))
         sid = auth.digest(_L_SID)[:16]
         c2s, s2c = _Mac(key.digest(_L_C2S, transcript)), _Mac(key.digest(_L_S2C, transcript))
@@ -1441,18 +1526,24 @@ def _server_handshake(lsock: socket.socket, key: PreSharedKey, cfg: ChannelConfi
         peer_ip = _ip(peer)
         while len(streams) < 2 * cfg.n_streams:
             conn, _ = _accept_from(lsock, peer_ip, deadline, "data", cfg.socket_buffer_bytes)
+            conn_deadline = min(deadline, time.monotonic() + cfg.preauth_timeout)
+            try:
+                _, dbody = _hs_recv(conn, _K_DATA_HELLO, conn_deadline, "a data stream hello")
+                d = _json_obj(dbody, "data stream hello", HandshakeError)
+                direction, index = d.get("dir"), d.get("index")
+                got_sid = _hex_field(d, "sid", 16, "data stream hello")
+                proof = _hex_field(d, "proof", _DIGEST, "data stream hello")
+                if direction not in ("c2s", "s2c") or not _is_int(index) or not 0 <= index < cfg.n_streams:
+                    raise HandshakeError("malformed data stream hello")
+                want = auth.digest(_L_DATA, sid, direction.encode("ascii"), struct.pack("<I", index))
+                if not (hmac.compare_digest(got_sid, sid) and hmac.compare_digest(proof, want)):
+                    raise HandshakeError("a data stream failed HMAC authentication")
+            except (HandshakeError, OSError) as exc:
+                log.warning("pp listener rejected a data connection from %s: %s", peer, exc)
+                _close_all([conn])
+                continue
             opened.append(conn)
-            _, dbody = _hs_recv(conn, _K_DATA_HELLO, deadline, "a data stream hello")
-            d = _json_obj(dbody, "data stream hello", HandshakeError)
-            direction, index = d.get("dir"), d.get("index")
-            got_sid = _hex_field(d, "sid", 16, "data stream hello")
-            proof = _hex_field(d, "proof", _DIGEST, "data stream hello")
-            if direction not in ("c2s", "s2c") or not _is_int(index) or not 0 <= index < cfg.n_streams:
-                raise HandshakeError("malformed data stream hello")
-            want = auth.digest(_L_DATA, sid, direction.encode("ascii"), struct.pack("<I", index))
-            if not (hmac.compare_digest(got_sid, sid) and hmac.compare_digest(proof, want)):
-                raise HandshakeError("a data stream failed HMAC authentication")
-            if (direction, index) in streams:
+            if (direction, index) in streams:  # only the authenticated client can produce a valid proof
                 raise HandshakeError(f"duplicate data stream {direction}/{index}")
             streams[(direction, index)] = conn
         ctrl.settimeout(_remaining(deadline))
@@ -1462,11 +1553,7 @@ def _server_handshake(lsock: socket.socket, key: PreSharedKey, cfg: ChannelConfi
                        in_streams=[streams[("c2s", i)] for i in range(cfg.n_streams)],
                        send_mac=s2c, recv_mac=c2s, tx_ctr=1, rx_ctr=0, config=cfg, peer=peer)
     except BaseException as exc:
-        for s in opened:
-            try:
-                s.close()
-            except OSError:
-                pass
+        _close_all(opened)
         if isinstance(exc, OSError):
             raise HandshakeError(f"socket error during the handshake: {exc}") from None
         raise
@@ -1559,11 +1646,16 @@ def connect(host: str, port: int, key: PreSharedKey, *, config: ChannelConfig | 
 
 
 def serve(host: str, port: int, key: PreSharedKey, *, config: ChannelConfig | None = None,
-          allowed_peer: str | None = None, timeout: float | None = None) -> Channel:
-    """Listen on an explicit ``host``:``port``, accept one authenticated peer, close the listener, return the channel."""
+          allowed_peer: str | None = None, allow_any_peer: bool = False, timeout: float | None = None) -> Channel:
+    """Listen on an explicit ``host``:``port``, accept one authenticated peer, close the listener, return the channel.
+
+    ``allowed_peer`` (the peer's IP) is required unless ``allow_any_peer=True``; see ``Listener.accept``.
+    """
     cfg = config or ChannelConfig()
+    if allowed_peer is None and not allow_any_peer:
+        _allowed_peer(None, False)  # raises before binding
     with Listener(host, port, socket_buffer_bytes=cfg.socket_buffer_bytes) as lst:
-        return lst.accept(key, config=cfg, allowed_peer=allowed_peer, timeout=timeout)
+        return lst.accept(key, config=cfg, allowed_peer=allowed_peer, allow_any_peer=allow_any_peer, timeout=timeout)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -1588,7 +1680,7 @@ def loopback_bench(n_streams: int = 8, frame_mib: int = 34, frames: int = 24, ho
     with Listener(host, 0, socket_buffer_bytes=cfg.socket_buffer_bytes) as lst:
         t = threading.Thread(target=dial, args=(lst.port,))
         t.start()
-        server = lst.accept(key, config=cfg)
+        server = lst.accept(key, config=cfg, allowed_peer=host)
         t.join()
     if "e" in holder:
         server.close()
