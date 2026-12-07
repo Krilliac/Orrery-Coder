@@ -1,6 +1,7 @@
 """orrery.supervise_train: restart policy against a fake child, plus one real kill-and-resume run (CPU)."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -34,6 +35,9 @@ FAKE_CHILD = textwrap.dedent(
     counter.write_text(str(n + 1))
     tok = codes[min(n, len(codes) - 1)]
     code = int("".join(ch for ch in tok if ch.isdigit()))
+    if not tok.endswith("x"):
+      with metrics.open("a") as fh:
+        fh.write(json.dumps({"event": "run_start", "resumed_from": sys.argv[sys.argv.index("--resume-state") + 1] if "--resume-state" in sys.argv else None}) + "\\n")
     if code == 1:
         sys.stderr.write("boom line 1\\nboom line 2\\n")
     if code == 0 and not tok.endswith("n"):
@@ -69,10 +73,13 @@ def harness(tmp_path, monkeypatch):
     out_dir = tmp_path / "run_out"
     out_dir.mkdir()
 
-    def run(codes, *, extra_cmd=(), **kw):
+    def run(codes, *, extra_cmd=(), keep_record=False, **kw):
         seq = tmp_path / "seq.txt"
         seq.write_text(" ".join(str(c) for c in codes))
-        for stale in (tmp_path / "seq.txt.n", tmp_path / "run_out.supervisor.jsonl", out_dir / "metrics.jsonl"):
+        stale_files = [tmp_path / "seq.txt.n", tmp_path / "run_out.supervisor.jsonl", out_dir / "metrics.jsonl"]
+        if not keep_record and (out_dir / st.RESUME_RECORD_NAME).exists():
+            (out_dir / st.RESUME_RECORD_NAME).unlink()
+        for stale in stale_files:
             if stale.exists():
                 stale.unlink()
         kw.setdefault("min_free_bytes", 0)
@@ -112,7 +119,7 @@ def test_restart_command_replaces_resume_state_and_out_dir_is_found():
 
 # ---------------------------------------------------------------- exit-code policy
 def _toggle_states(monkeypatch, *answers):
-    """has_state_artifacts answers each launch in turn (the last answer repeats)."""
+    """has_real_states answers each launch in turn (the last answer repeats); no leftovers-only husks."""
     calls = {"n": 0}
 
     def fake(path):
@@ -120,7 +127,8 @@ def _toggle_states(monkeypatch, *answers):
         calls["n"] += 1
         return answers[min(n, len(answers) - 1)]
 
-    monkeypatch.setattr(st, "has_state_artifacts", fake)
+    monkeypatch.setattr(st, "has_real_states", fake)
+    monkeypatch.setattr(st, "has_state_artifacts", lambda p: False)
 
 
 def test_restart_on_exit_1_keeps_an_explicit_resume_state_only_until_states_exist(harness, monkeypatch):
@@ -147,6 +155,11 @@ def test_launch_command_cases(tmp_path):
     assert st.launch_command(["t", "--resume-state", outside], True)[0] == ["t", "--resume-state", "auto"]
     assert st.launch_command(["t", "--new-run"], True) == (["t", "--resume-state", "auto"], True)
     assert st.launch_command(["t", "--new-run"], False)[0] == ["t", "--new-run", "--resume-state", "auto"]
+    # Rollback: real states exist and an explicit X not yet honoured is kept; once honoured it becomes auto.
+    assert st.launch_command(["t", "--resume-state", outside], True, honour_explicit=True)[0] == ["t", "--resume-state", outside]
+    # Leftovers of a run that never saved: --new-run, no auto (train_lm would refuse the non-empty runs/ otherwise).
+    assert st.launch_command(["t", "--out", "N"], False, husk=True)[0] == ["t", "--out", "N", "--new-run"]
+    assert st.launch_command(["t", "--resume-state", "auto", "--new-run"], False, husk=True)[0] == ["t", "--new-run"]
 
 
 def test_explicit_state_outside_the_out_dir_really_launches_as_given(harness):
@@ -265,7 +278,7 @@ def test_first_launch_resumes_an_out_dir_that_holds_states_without_burning_a_res
         seen["path"] = path
         return True
 
-    monkeypatch.setattr(st, "has_state_artifacts", fake_has_state)
+    monkeypatch.setattr(st, "has_real_states", fake_has_state)
     rc, events = harness.run([0])
     starts = _starts(events)
     assert rc == 0 and len(starts) == 1
@@ -275,7 +288,7 @@ def test_first_launch_resumes_an_out_dir_that_holds_states_without_burning_a_res
 
 
 def test_first_launch_new_run_with_existing_states_is_refused_with_exit_2(harness, monkeypatch):
-    monkeypatch.setattr(st, "has_state_artifacts", lambda p: True)
+    monkeypatch.setattr(st, "has_real_states", lambda p: True)
     rc, events = harness.run([0], extra_cmd=("--new-run",))
     assert rc == st.EXIT_USAGE
     assert not _starts(events), "no child was started"
@@ -328,6 +341,179 @@ def test_has_state_artifacts_matches_checkpointings_own_function_on_several_layo
 def test_supervisor_module_does_not_import_torch():
     code = "import sys, orrery.supervise_train; sys.exit(1 if 'torch' in sys.modules else 0)"
     assert subprocess.run([sys.executable, "-c", code], cwd=ROOT).returncode == 0
+
+
+# ---------------------------------------------------------------- rollback: an explicit X is honoured once
+def _record(harness):
+    return json.loads((harness.out / st.RESUME_RECORD_NAME).read_text())
+
+
+def test_rollback_to_an_explicit_state_in_the_same_out_dir_is_honoured_once(harness, monkeypatch):
+    monkeypatch.setattr(st, "has_real_states", lambda p: True)
+    milestone = harness.tmp / "run_out" / "runs" / "r1" / "milestone-100.pt"
+    milestone.parent.mkdir(parents=True)
+    milestone.write_bytes(b"m" * 123)
+    rc, events = harness.run([1, 0], extra_cmd=("--resume-state", str(milestone)))
+    assert rc == 0
+    starts = _starts(events)
+    assert starts[0]["argv"][-2:] == ["--resume-state", str(milestone)], "the rollback is honoured"
+    assert starts[1]["argv"][-2:] == ["--resume-state", "auto"], "later restarts follow the new lineage"
+    rec = _record(harness)
+    assert rec["value"] == str(milestone) and rec["size"] == 123 and Path(rec["resolved"]) == milestone.resolve()
+    assert rec["mtime"] and rec["recorded_at"]
+
+
+def test_the_same_stored_value_on_the_next_logon_uses_auto_and_a_new_value_is_honoured(harness, monkeypatch):
+    monkeypatch.setattr(st, "has_real_states", lambda p: True)
+    rc, events = harness.run([0], extra_cmd=("--resume-state", "A.pt"))
+    assert _starts(events)[0]["argv"][-2:] == ["--resume-state", "A.pt"]
+    (harness.tmp / "keep").mkdir(exist_ok=True)
+    # a second supervisor lifetime with the very same stored command: the record says A.pt was already used
+    rc, events = harness.run([0], extra_cmd=("--resume-state", "A.pt"), keep_record=True)
+    assert rc == 0 and _starts(events)[0]["argv"][-2:] == ["--resume-state", "auto"]
+    rc, events = harness.run([0], extra_cmd=("--resume-state", "B.pt"), keep_record=True)
+    assert _starts(events)[0]["argv"][-2:] == ["--resume-state", "B.pt"], "a different X is honoured"
+    assert _record(harness)["value"] == "B.pt"
+
+
+def test_a_child_that_dies_before_run_start_keeps_the_explicit_value_for_the_restart(harness, monkeypatch):
+    monkeypatch.setattr(st, "has_real_states", lambda p: True)
+    # code "1x": the fake child exits 1 without logging run_start
+    rc, events = harness.run(["1x", 0], extra_cmd=("--resume-state", "A.pt"))
+    starts = _starts(events)
+    assert starts[0]["argv"][-2:] == starts[1]["argv"][-2:] == ["--resume-state", "A.pt"]
+    assert _record(harness)["value"] == "A.pt"
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"value": 5}'])
+def test_a_corrupt_resume_record_fails_closed_with_exit_2(harness, monkeypatch, content):
+    monkeypatch.setattr(st, "has_real_states", lambda p: True)
+    (harness.out / st.RESUME_RECORD_NAME).write_text(content)
+    rc, events = harness.run([0], extra_cmd=("--resume-state", "A.pt"), keep_record=True)
+    assert rc == st.EXIT_USAGE and not _starts(events)
+    assert "not guessing" in events[-1]["reason"] and st.RESUME_RECORD_NAME in events[-1]["reason"]
+
+
+def test_a_corrupt_record_is_not_consulted_when_no_explicit_value_is_given(harness, monkeypatch):
+    monkeypatch.setattr(st, "has_real_states", lambda p: True)
+    (harness.out / st.RESUME_RECORD_NAME).write_text("{not json")
+    rc, events = harness.run([0], keep_record=True)
+    assert rc == 0
+
+
+# ---------------------------------------------------------------- real states vs leftovers
+def test_has_real_states_ignores_a_run_dir_without_state_files_and_differs_from_checkpointings_predicate(tmp_path):
+    from orrery.checkpointing import existing_state_artifacts
+
+    sp = tmp_path / "training_state.pt"
+    husk = tmp_path / "runs" / "r1"
+    husk.mkdir(parents=True)
+    (husk / "run.json").write_text("{}")
+    (husk / "state.step000000001.pt.123-ab.tmp").write_text("partial")
+    assert st.has_real_states(sp) is False
+    assert st.has_state_artifacts(sp) is True and bool(existing_state_artifacts(sp)), "train_lm would still refuse a new run"
+    (husk / "state.step000000001.pt").write_bytes(b"x")
+    assert st.has_real_states(sp) is True
+
+
+@pytest.mark.parametrize("files,expected", [
+    (["training_state.pt"], True),
+    (["training_state.step5.pt"], True),
+    (["runs/r1/milestone-a.pt"], True),
+    (["runs/r1/run.json"], False),
+    (["latest.json"], False),  # names nothing
+    (["superseded/old.pt"], False),
+    (["unrelated.txt"], False),
+])
+def test_has_real_states_layouts(tmp_path, files, expected):
+    for f in files:
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("x")
+    assert st.has_real_states(tmp_path / "training_state.pt") is expected
+
+
+def test_latest_json_naming_an_existing_file_counts(tmp_path):
+    target = tmp_path / "elsewhere.pt"
+    target.write_bytes(b"x")
+    (tmp_path / "latest.json").write_text(json.dumps({"path": str(target)}))
+    assert st.has_real_states(tmp_path / "training_state.pt") is True
+
+
+def test_supervisor_adds_new_run_for_a_husk_state_dir(harness, monkeypatch):
+    monkeypatch.setattr(st, "has_real_states", lambda p: False)
+    monkeypatch.setattr(st, "has_state_artifacts", lambda p: True)
+    rc, events = harness.run([1, 0])
+    starts = _starts(events)
+    assert starts[0]["argv"][-1] == "--new-run" and "--resume-state" not in starts[0]["argv"]
+    assert [e["event"] for e in events].count("new_run_added") >= 1
+
+
+# ---------------------------------------------------------------- deadline file
+def test_launch_is_refused_while_the_deadline_file_holds_a_past_epoch(harness):
+    deadline = harness.tmp / "deadline.txt"
+    deadline.write_text("1")
+    rc, events = harness.run([0], extra_cmd=("--wall-deadline-file", str(deadline)))
+    assert rc == st.EXIT_USAGE and not _starts(events)
+    assert "already passed" in events[-1]["reason"] and str(deadline) in events[-1]["reason"]
+    deadline.write_text(json.dumps({"stop_before_epoch": 2}))
+    assert harness.run([0], extra_cmd=("--wall-deadline-file", str(deadline)))[0] == st.EXIT_USAGE
+
+
+def test_future_missing_or_unparsable_deadline_files_do_not_block(harness):
+    deadline = harness.tmp / "deadline.txt"
+    assert harness.run([0], extra_cmd=("--wall-deadline-file", str(deadline)))[0] == 0  # absent
+    deadline.write_text(str(time.time() + 3600))
+    assert harness.run([0], extra_cmd=("--wall-deadline-file", str(deadline)))[0] == 0
+    deadline.write_text("soon")
+    assert harness.run([0], extra_cmd=("--wall-deadline-file", str(deadline)))[0] == 0
+
+
+# ---------------------------------------------------------------- lock errno handling
+def test_lock_held_and_lock_unsupported_are_told_apart(tmp_path, monkeypatch):
+    held = st.RunLock(tmp_path / "a.lock")
+    assert held.acquire() is None
+    assert st.RunLock(tmp_path / "a.lock").acquire() == os.getpid(), "contention is reported as a holder, not an error"
+    held.release()
+    # A filesystem that cannot lock raises another errno: that must surface as OSError (exit 73), not "held".
+    if os.name == "nt":
+        import msvcrt
+
+        def cannot(fd, mode, nbytes):
+            raise OSError(errno.ENOSYS, "locking not supported")
+
+        monkeypatch.setattr(msvcrt, "locking", cannot)
+    else:
+        import fcntl
+
+        def cannot(fd, op):
+            raise OSError(errno.ENOLCK, "no locks available")
+
+        monkeypatch.setattr(fcntl, "flock", cannot)
+    with pytest.raises(OSError):
+        st.RunLock(tmp_path / "b.lock").acquire()
+
+
+def test_unsupported_locking_exits_73_not_72(harness, monkeypatch):
+    def boom(self):
+        raise OSError(errno.ENOSYS, "locking not supported")
+
+    monkeypatch.setattr(st.RunLock, "acquire", boom)
+    rc, events = harness.run([0])
+    assert rc == st.EXIT_LOCK_ERROR
+
+
+def test_pid_write_failure_after_locking_is_not_fatal(tmp_path, monkeypatch):
+    real_write = os.write
+
+    def failing_write(fd, data):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    lock = st.RunLock(tmp_path / "c.lock")
+    monkeypatch.setattr(os, "write", failing_write)
+    assert lock.acquire() is None, "the lock is held even though the pid text could not be written"
+    monkeypatch.setattr(os, "write", real_write)
+    assert st.RunLock(tmp_path / "c.lock").acquire() is not None
+    lock.release()
 
 
 # ---------------------------------------------------------------- N1: exit 0 is not necessarily done
@@ -652,3 +838,27 @@ def test_killed_run_is_resumed_by_the_supervisor_to_the_target_step(run_env, mon
     assert marker.exists()
     state = _load_state(run_env["out"] / "training_state.pt")
     assert state["step"] == 6, "the resumed run reached the target step"
+
+
+def test_run_killed_before_its_first_state_save_restarts_fresh_with_new_run(run_env, monkeypatch):
+    """The leftovers (runs/<id>/run.json, no state file) must not burn restarts: train_lm refuses a new run into a
+    non-empty runs/ unless --new-run is given, and --resume-state auto finds nothing to resume."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    launcher = run_env["tmp"] / "launcher.py"
+    launcher.write_text(LAUNCHER, encoding="utf-8")
+    marker = run_env["tmp"] / "killed.marker"
+    argv = run_env["argv"]("--steps", "4", "--save-state-every", "1", "--save-every-minutes", "0")
+    cmd = [sys.executable, str(launcher), str(ROOT), str(marker), "1", *argv]  # killed in the very first forward
+    log = run_env["tmp"] / "sup.jsonl"
+    sup = st.Supervisor(
+        cmd, run_env["out"], log, max_restarts=3, backoff_initial=0.05, backoff_max=0.05, min_free_bytes=0, grace_seconds=30
+    )
+    assert sup.run() == 0
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [e["code"] for e in events if e["event"] == "child_exit"] == [137, 0]
+    leftovers = [p for p in (run_env["out"] / "runs").iterdir()]
+    assert len(leftovers) == 2, "the dead run's directory and the fresh run's"
+    second = [e for e in events if e["event"] == "child_start"][1]["argv"]
+    assert "--new-run" in second and "--resume-state" not in second
+    assert "new_run_added" in [e["event"] for e in events]
+    assert _load_state(run_env["out"] / "training_state.pt")["step"] == 4

@@ -8,13 +8,23 @@ only (no torch import); no path or drive is assumed.
     python -m orrery.supervise_train [options] -- python -m orrery.train_lm --out RUN_DIR ... (the usual arguments)
 
 The run's out dir is read from the child's ``--out`` (or give ``--out-dir``). Do not put ``--resume`` (an HF
-checkpoint) in the command. How ``--resume-state`` is handled on every launch, the first included:
-  - the state directory (the child's ``--state-path`` directory, else the out dir) holds states: the command runs with
-    ``--resume-state auto`` (an explicit value is replaced, because the newest state is the one to continue);
-  - it holds none, and the command has an explicit ``--resume-state X`` (a state from another run, or ``latest``):
-    kept exactly as given, so a new out dir seeded from an old state really starts from that state (and ``latest``
-    into an empty dir keeps train_lm's own FileNotFoundError refusal);
-  - it holds none and the command has no ``--resume-state``: ``--resume-state auto`` is added (a fresh start).
+checkpoint) in the command. How ``--resume-state`` is handled on every launch, the first included ("real states" are
+actual state files: rolling states, milestones, the plain state file, or a ``latest.json`` naming an existing file in
+the state directory, which is the child's ``--state-path`` directory, else the out dir):
+  - real states exist and the command has no explicit value or ``auto``: ``--resume-state auto`` (newest state);
+  - real states exist and the command names an explicit ``--resume-state X`` (not ``auto``), e.g. a rollback to an
+    older milestone in the same out dir: X is honoured ONCE and recorded in ``<out dir>/supervisor.resume.json``
+    (value as given, resolved path, size, mtime, time), written when the child has logged ``run_start`` (so train_lm
+    has repointed ``latest`` at the resumed lineage). Until it is recorded, restarts keep X; after that, and on every
+    later launch whose stored X equals the recorded one (a Task Scheduler command run at each logon), the launch uses
+    ``auto``. A different X is honoured and recorded again. An unreadable record stops the launch with exit 2;
+    nothing is guessed;
+  - no real states, explicit X (a state from another run, or ``latest``): kept exactly as given, so a new out dir
+    seeded from an old state really starts from that state (``latest`` into an empty dir keeps train_lm's own
+    FileNotFoundError refusal);
+  - no real states, no explicit value: ``--resume-state auto`` is added (a fresh start); if the state directory holds
+    only leftovers of a run that died before its first save (a ``runs/<id>/run.json`` and no state file), which
+    train_lm would refuse to start over, the launch uses ``--new-run`` instead.
 
 Exit-code policy (the child's code decides):
     0        the child finished its process normally. The supervisor then reads the child's own ``run_end`` event in
@@ -41,7 +51,7 @@ could not be opened. A child that exits 1 because
 of a refused-but-not-argparse argument (many checks raise ValueError) is indistinguishable from a crash, so it burns
 restarts until the cap stops it.
 
-``--new-run`` in the command with states already present is refused at the FIRST launch (exit 2, a clear message):
+``--new-run`` in the command with real states already present is refused at the FIRST launch (exit 2, a clear message):
 resuming silently would not be what the flag asks for. On a later restart it is removed (event ``new_run_stripped``),
 because the run that ``--new-run`` started now owns the states; so a stored command can never start a new trajectory
 from step 0 after a crash. The Task Scheduler XML generator removes ``--new-run`` up front.
@@ -53,12 +63,13 @@ console's Ctrl+C reaches only the supervisor, which then forwards it once. If th
 without a console, e.g. a hidden scheduled task), that is logged (``graceful_signal_failed``) and the child is
 terminated at once instead of waiting out the grace period; the graceful stop for such a run is the operator writing a
 past epoch (for example ``1``) into the file named by the child's ``--wall-deadline-file``: train_lm then saves and
-ends at the next step boundary, and the supervisor exits 75 (stopped early, not restarted). On Windows the child also
+ends at the next step boundary, and the supervisor exits 75 (stopped early, not restarted). Remove or rewrite that file
+before launching again: while it holds an epoch that has already passed, the supervisor refuses to launch (exit 2). On Windows the child also
 lives in a job object that kills it when the supervisor dies for any reason, so no orphan trainer keeps the GPU.
 
 The child's stderr is passed through and its last 20 lines are copied into the ``child_exit`` log event when it exits
-non-zero. Every event is appended as one JSON line to ``<out dir>.supervisor.jsonl`` (next to the out dir, so a fresh
-out dir is not touched), or to ``--log``; a log write that fails (full disk) is reported on the console and does not
+non-zero. Every event is appended as one JSON line to ``<out dir>.supervisor.jsonl`` (next to the out dir), or to
+``--log``; the supervisor also creates the out dir itself (``supervisor.lock`` and ``supervisor.resume.json`` live in it); a log write that fails (full disk) is reported on the console and does not
 stop the run. Events: supervisor_start, child_start, child_exit, restart_scheduled, stop_requested, done, stopped,
 give_up.
 
@@ -81,6 +92,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as _dt
+import errno
 import json
 import os
 import re
@@ -90,6 +102,7 @@ import subprocess
 import sys
 import threading
 import time
+from time import time as _wall_time
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -194,15 +207,146 @@ def has_resume_state(cmd: Sequence[str]) -> bool:
     return any(t == "--resume-state" or t.startswith("--resume-state=") for t in cmd)
 
 
-def launch_command(cmd: Sequence[str], has_states: bool) -> tuple[list[str], bool]:
-    """The command for one launch (see the module docstring). Returns (command, new_run_stripped)."""
-    if has_states:
+def has_real_states(state_path: Path) -> bool:
+    """Whether the state directory holds an actual state file: a rolling state or milestone in ``runs/*/``, the plain
+    state file, a flat-layout ``<stem>.*<suffix>`` file, or a ``latest.json`` naming an existing file. A run directory
+    holding only ``run.json`` or temp files (a run that died before its first save) does not count."""
+    plain = Path(state_path)
+    root = plain.parent
+    if not root.is_dir():
+        return False
+    if plain.is_file():
+        return True
+    suffix = plain.suffix
+    runs = root / RUNS_DIRNAME
+    if runs.is_dir():
+        for run_dir in runs.iterdir():
+            if run_dir.is_dir():
+                for entry in run_dir.iterdir():
+                    if entry.is_file() and entry.name.endswith(suffix) and (
+                        entry.name.startswith("state.step") or entry.name.startswith("milestone-")
+                    ):
+                        return True
+    flat = re.compile(re.escape(plain.stem) + r"\..+" + re.escape(suffix) + r"$")
+    for entry in root.iterdir():
+        if entry.is_file() and flat.match(entry.name):
+            return True
+    latest = root / LATEST_JSON_NAME
+    if latest.is_file():
+        try:
+            named = json.loads(latest.read_text(encoding="utf-8")).get("path")
+        except (OSError, ValueError, AttributeError):
+            return False
+        return isinstance(named, str) and Path(named).is_file()
+    return False
+
+
+def explicit_resume_value(cmd: Sequence[str]) -> str | None:
+    """The command's ``--resume-state`` value that is not ``auto`` (None: none given, or ``auto``)."""
+    value = _flag_value(cmd, "--resume-state")
+    return None if value in (None, "auto") else value
+
+
+def launch_command(
+    cmd: Sequence[str], real_states: bool, *, husk: bool = False, honour_explicit: bool = False
+) -> tuple[list[str], bool]:
+    """The command for one launch (see the module docstring). Returns (command, new_run_stripped).
+
+    ``real_states``: the state directory holds state files. ``husk``: it holds only leftovers train_lm refuses to start
+    over. ``honour_explicit``: the command's explicit ``--resume-state`` has not been honoured (recorded) yet."""
+    explicit = explicit_resume_value(cmd)
+    if explicit is not None and (not real_states or honour_explicit):
+        out = list(cmd)
+    elif real_states:
         out = restart_command(cmd)
-        stripped = "--new-run" in out
-        return [t for t in out if t != "--new-run"], stripped
-    if has_resume_state(cmd):
-        return list(cmd), False
-    return [*cmd, "--resume-state", "auto"], False
+    elif husk and explicit is None:
+        out = [t for t, prev in zip(cmd, ["", *cmd]) if t != "--resume-state" and prev != "--resume-state"
+               and not t.startswith("--resume-state=")]
+        if "--new-run" not in out:
+            out.append("--new-run")
+    elif not has_resume_state(cmd):
+        out = [*cmd, "--resume-state", "auto"]
+    else:
+        out = list(cmd)
+    stripped = False
+    if real_states and "--new-run" in out:
+        out = [t for t in out if t != "--new-run"]
+        stripped = True
+    return out, stripped
+
+
+RESUME_RECORD_NAME = "supervisor.resume.json"
+
+
+class ResumeRecordError(Exception):
+    """``supervisor.resume.json`` exists but cannot be trusted."""
+
+
+def read_resume_record(path: Path) -> dict | None:
+    """The recorded explicit resume (None: no record). Raises ResumeRecordError when it exists but is unusable."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ResumeRecordError(f"cannot read {path}: {type(exc).__name__}: {exc}") from exc
+    try:
+        rec = json.loads(raw)
+    except ValueError as exc:
+        raise ResumeRecordError(f"{path} is not valid JSON ({exc})") from exc
+    if not isinstance(rec, dict) or not isinstance(rec.get("value"), str):
+        raise ResumeRecordError(f"{path} has no string 'value' field")
+    return rec
+
+
+def resolve_resume_value(value: str) -> str:
+    try:
+        return str(Path(value).resolve())
+    except (OSError, ValueError):
+        return value
+
+
+def resume_matches(record: dict, value: str) -> bool:
+    return record.get("value") == value or (
+        isinstance(record.get("resolved"), str) and record["resolved"] == resolve_resume_value(value)
+    )
+
+
+def write_resume_record(path: Path, value: str) -> None:
+    resolved = resolve_resume_value(value)
+    rec: dict = {"value": value, "resolved": resolved, "size": None, "mtime": None}
+    try:
+        stat = Path(resolved).stat()
+        rec["size"], rec["mtime"] = stat.st_size, stat.st_mtime
+    except OSError:
+        pass
+    rec["recorded_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(rec, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def deadline_file_passed(cmd: Sequence[str], now: float) -> tuple[Path, float] | None:
+    """(file, epoch) when the child's ``--wall-deadline-file`` holds an epoch that is not in the future."""
+    given = _flag_value(cmd, "--wall-deadline-file")
+    if given is None:
+        return None
+    try:
+        raw = Path(given).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    try:
+        if raw.startswith("{"):
+            obj = json.loads(raw)
+            val = obj.get("stop_before_epoch") if isinstance(obj, dict) else None
+            epoch = float(val)
+        else:
+            epoch = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if epoch != epoch or epoch in (float("inf"), float("-inf")):
+        return None
+    return (Path(given), epoch) if epoch <= now else None
 
 
 def latest_state_size(root: Path, state_name: str = "training_state.pt") -> int:
@@ -225,6 +369,11 @@ def latest_state_size(root: Path, state_name: str = "training_state.pt") -> int:
 
 def last_run_end(metrics_path: Path, offset: int) -> dict | None:
     """The last ``run_end`` record written to ``metrics_path`` after byte ``offset`` (None: none, or unreadable)."""
+    return last_event(metrics_path, offset, "run_end")
+
+
+def last_event(metrics_path: Path, offset: int, name: str) -> dict | None:
+    """The last ``name`` record written to ``metrics_path`` after byte ``offset`` (None: none, or unreadable)."""
     try:
         with metrics_path.open("rb") as fh:
             fh.seek(offset)
@@ -237,7 +386,7 @@ def last_run_end(metrics_path: Path, offset: int) -> dict | None:
             rec = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             continue
-        if isinstance(rec, dict) and rec.get("event") == "run_end":
+        if isinstance(rec, dict) and rec.get("event") == name:
             found = rec
     return found
 
@@ -378,7 +527,12 @@ class RunLock:
                 import fcntl
 
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as exc:
+            held_codes = {errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+                          getattr(errno, "EDEADLK", errno.EAGAIN), getattr(errno, "EDEADLOCK", errno.EAGAIN)}
+            if exc.errno not in held_codes and getattr(exc, "winerror", None) not in (32, 33):
+                os.close(fd)
+                raise  # the filesystem cannot lock (or another failure): not "someone else holds it"
             holder = 0
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
@@ -387,9 +541,12 @@ class RunLock:
                 pass
             os.close(fd)
             return holder
-        os.ftruncate(fd, 0)
-        os.write(fd, str(os.getpid()).encode("ascii"))
         self._fd = fd
+        try:  # diagnostics only: the lock is held whether or not the pid text can be written
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        except OSError:
+            pass
         return None
 
     def release(self) -> None:
@@ -453,6 +610,11 @@ class Supervisor:
         self._lock = RunLock(self.lock_path)
         self.use_job_object = use_job_object
         self.job: KillOnCloseJob | None = None
+        self.resume_record_path = out_dir / RESUME_RECORD_NAME
+        self._explicit_decided = False
+        self._explicit_honoured = False
+        self._record_pending: str | None = None
+        self._metrics_offset = 0
         self.stop = threading.Event()
         self.restart_times: collections.deque[float] = collections.deque()
         self.stderr_tail: collections.deque[str] = collections.deque(maxlen=STATE_TAIL_LINES)
@@ -510,6 +672,7 @@ class Supervisor:
                 code = int(proc.wait(timeout=0.5))
                 if tee is not None:
                     tee.join(timeout=5)
+                self._maybe_record_resume()
                 if getattr(proc, "stderr", None) is not None:
                     try:
                         proc.stderr.close()
@@ -517,7 +680,7 @@ class Supervisor:
                         pass
                 return code, self.stop.is_set()
             except subprocess.TimeoutExpired:
-                pass
+                self._maybe_record_resume()
             if self.stop.is_set():
                 now = time.monotonic()
                 if not stop_forwarded:
@@ -536,6 +699,21 @@ class Supervisor:
                     deadline = now + 30.0
                 elif now >= deadline and killed:
                     proc.kill()
+
+    def _maybe_record_resume(self) -> None:
+        """Record an honoured explicit ``--resume-state`` once the child has logged ``run_start``."""
+        if self._record_pending is None:
+            return
+        if last_event(self.metrics_path, self._metrics_offset, "run_start") is None:
+            return
+        value, self._record_pending = self._record_pending, None
+        try:
+            write_resume_record(self.resume_record_path, value)
+        except OSError as exc:
+            self.log("resume_record_failed", value=value, error=f"{type(exc).__name__}: {exc}")
+            return
+        self._explicit_honoured = False
+        self.log("resume_recorded", value=value, record=str(self.resume_record_path))
 
     # -- main loop ---------------------------------------------------------------------------------------------
     def run(self) -> int:
@@ -563,22 +741,48 @@ class Supervisor:
         attempt = 0
         while True:
             attempt += 1
+            passed = deadline_file_passed(self.cmd, _wall_time())
+            if passed is not None:
+                self.log(
+                    "stopped",
+                    reason=f"{passed[0]} holds the epoch {passed[1]:g}, which has already passed: the child would stop at "
+                    "once. Remove or rewrite the deadline file, then launch again",
+                )
+                return EXIT_USAGE
             try:
-                has_states = has_state_artifacts(self.state_path)
+                real_states = has_real_states(self.state_path)
+                husk = (not real_states) and has_state_artifacts(self.state_path)
             except OSError as exc:
                 self.log("stopped", reason=f"cannot inspect the state directory {self.state_path.parent}: {exc}")
                 return EXIT_USAGE
-            if attempt == 1 and has_states and "--new-run" in self.cmd:
+            if attempt == 1 and real_states and "--new-run" in self.cmd:
                 self.log(
                     "stopped",
                     reason=f"--new-run was given but {self.state_path.parent} already holds training states: "
                     "refusing to start (drop --new-run to resume, or use a new --out)",
                 )
                 return EXIT_USAGE
-            cmd, stripped = launch_command(self.cmd, has_states)
+            explicit = explicit_resume_value(self.cmd)
+            if explicit is not None and not self._explicit_decided:
+                try:
+                    if real_states:
+                        record = read_resume_record(self.resume_record_path)
+                        self._explicit_honoured = record is None or not resume_matches(record, explicit)
+                    else:
+                        self._explicit_honoured = True
+                except ResumeRecordError as exc:
+                    self.log("stopped", reason=f"{exc}: not guessing whether '--resume-state {explicit}' was already used; "
+                             f"fix or delete {self.resume_record_path} and launch again")
+                    return EXIT_USAGE
+                self._explicit_decided = True
+            cmd, stripped = launch_command(self.cmd, real_states, husk=husk, honour_explicit=self._explicit_honoured)
             if stripped:
                 self.log("new_run_stripped", reason="the state directory already holds training states; --new-run removed")
+            if husk and "--new-run" in cmd and "--new-run" not in self.cmd:
+                self.log("new_run_added", reason="the state directory holds only leftovers of a run that never saved a state")
+            self._record_pending = explicit if (explicit is not None and self._explicit_honoured) else None
             metrics_offset = _file_size(self.metrics_path)
+            self._metrics_offset = metrics_offset
             started = time.monotonic()
             code, stopped = self._run_child(cmd)
             ran = time.monotonic() - started

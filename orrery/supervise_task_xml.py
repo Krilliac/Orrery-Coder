@@ -13,8 +13,8 @@ be killed on day 3) and has no working directory (``python -m orrery...`` would 
     logon (no RestartOnFailure: the supervisor's deliberate stops, such as 87 or 75, would be relaunched too);
   - Priority 5 (normal; 7 is below-normal and would starve the trainer during builds);
   - one action: PYTHON -m orrery.supervise_train [options] -- <your train command with ``--resume-state auto``
-    and without ``--new-run``; an explicit ``--resume-state X`` is kept, and the supervisor switches to ``auto`` once the
-    state directory holds states>, with WorkingDirectory set to the repository root (the folder that contains the
+    and without ``--new-run``; an explicit ``--resume-state X`` is kept; the supervisor honours it once and records it in
+    ``supervisor.resume.json``, then uses ``auto`` at every later logon>, with WorkingDirectory set to the repository root (the folder that contains the
     ``orrery`` package; override with ``--working-dir``).
 
 Usage (PowerShell or cmd), then register it yourself if you want it:
@@ -44,7 +44,7 @@ NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 def task_command(train_cmd: Sequence[str]) -> list[str]:
     """The stored train command: never ``--new-run`` (a logon start must continue), and ``--resume-state auto`` unless
-    the command already names one (kept as given; the supervisor itself switches to ``auto`` once states exist)."""
+    the command already names one (kept as given; the supervisor honours it once, records it, then uses ``auto``)."""
     cmd = [t for t in train_cmd if t != "--new-run"]
     return cmd if has_resume_state(cmd) else [*cmd, "--resume-state", "auto"]
 
