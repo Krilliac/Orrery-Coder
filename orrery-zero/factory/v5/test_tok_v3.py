@@ -259,19 +259,45 @@ def test_sample_applies_licence_policy_and_prose_gate(world, tmp_path):
     assert qa["sources"][0]["revision"] == SHA
 
 
+def _config_without_profile(family):
+    """The shipped prose config with one family's profile removed (every sampled family has a profile today)."""
+    cfg = ts.ProseConfig.load()
+    del cfg._profiles[family]  # the profile dict is built once at load; dropping an entry is what "no profile" means
+    assert family not in cfg.families()
+    return cfg
+
+
 def test_family_without_profile_is_quarantined_unless_aliased(world, tmp_path):
     write_spec(world["sources"], name="fake_ol", dataset_id="org/fake-ol", family="open_licensed",
                licence="cc0-1.0", licence_url="https://example.org/cc0", attribution_text="Fixture, CC0.")
     world["hub"].files["org/fake-ol"] = {"data/x.json.gz": rows_of(world["docs"][:6], "ol-")}
     m = make_sampler(world, tmp_path / "a", families=["open_licensed"], weights={"open_licensed": 1.0},
-                     total_bytes=2_000, eval_bytes=500).run()
+                     total_bytes=2_000, eval_bytes=500,
+                     prose_config=_config_without_profile("open_licensed")).run()
     assert m["families"]["open_licensed"]["train_docs"] == 0
     assert "hygiene:unknown_family" in m["families"]["open_licensed"]["quarantined"]
     m2 = make_sampler(world, tmp_path / "b", families=["open_licensed"], weights={"open_licensed": 1.0},
-                      total_bytes=2_000, eval_bytes=500, profile_aliases={"open_licensed": "wiki"}).run()
+                      total_bytes=2_000, eval_bytes=500, profile_aliases={"open_licensed": "wiki"},
+                      prose_config=_config_without_profile("open_licensed")).run()
     assert m2["families"]["open_licensed"]["train_docs"] > 0
     assert m2["families"]["open_licensed"]["gate_profile"] == "wiki"
     assert m2["params"]["profile_aliases"] == {"open_licensed": "wiki"}
+
+
+def test_open_licensed_has_own_profile_and_is_kept(world, tmp_path):
+    write_spec(world["sources"], name="fake_ol", dataset_id="org/fake-ol", family="open_licensed",
+               licence="cc0-1.0", licence_url="https://example.org/cc0", attribution_text="Fixture, CC0.")
+    world["hub"].files["org/fake-ol"] = {"data/x.json.gz": rows_of(world["docs"][:6], "ol-")}
+    m = make_sampler(world, tmp_path / "a", families=["open_licensed"], weights={"open_licensed": 1.0},
+                     total_bytes=2_000, eval_bytes=500).run()
+    e = m["families"]["open_licensed"]
+    assert e["train_docs"] > 0
+    assert e["gate_profile"] == "open_licensed" and e["gate_profile_alias"] is False
+    assert "hygiene:unknown_family" not in e["quarantined"]
+    assert m["params"]["profile_aliases"] == {}
+    with pytest.raises(ts.SampleError, match="has its own prose profile"):
+        make_sampler(world, tmp_path / "c", families=["open_licensed"], weights={"open_licensed": 1.0},
+                     profile_aliases={"open_licensed": "wiki"})
 
 
 @pytest.mark.parametrize("crash_after,commit_bytes", [(2, 1), (5, 1), (9, 10 ** 9), (14, 1), (25, 1)])

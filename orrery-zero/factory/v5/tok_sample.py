@@ -13,8 +13,9 @@ the sample; drops and quarantines are counted by ``gate:reason``. The gated text
 where the profile says so) is what is written. Code rows are not re-gated: they are v4-admitted and carry the
 aggregate label ``permissive``, which the v5 licence policy classes as unknown; the manifest records that.
 
-A family without a prose profile (``open_licensed`` today) is quarantined ``unknown_family`` by the gate, exactly as
-the real chain would do, unless ``--profile-alias FAMILY=PROFILE`` maps it to a profile; the alias is recorded in the
+Every sampled prose family has its own prose profile, ``open_licensed`` included, and is gated by it. A family
+without a prose profile (none today; a custom ``prose_config`` can omit one) is quarantined ``unknown_family`` by the
+gate, exactly as the real chain would do, unless ``--profile-alias FAMILY=PROFILE`` maps it to a profile; the alias is recorded in the
 manifest and in the parameter fingerprint. Aliasing a family that has its own profile is refused. A source's
 registry ``max_docs`` caps the documents read from it over the whole sample (the source is then marked capped).
 
