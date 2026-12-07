@@ -214,10 +214,12 @@ class TreeSitterParser:
 # was itself at a token start); elsewhere they are refused unless both readings provably agree (``@'`` whose quoted-part
 # reading ends on the same quote, ``$(`` whose inside holds no quote, comment, backtick or ``${``). Unterminated
 # strings, here-strings, comments, ``${...}`` and ``$(...)`` are refused too (fail closed). Documents that contain none
-# of the words every directive needs, and nothing that looks like ``[name, ...]`` (``_PS_TYPE_HINT``), are not tokenized
-# at all (``_PS_CANDIDATES``). Constructs that switch pwsh's tokenizer into a raw mode are refused outright: ``--%``
+# of the words every directive needs (``_PS_CANDIDATES``), and no ``[`` whose type literal the scan would refuse
+# anywhere in the raw text (``_PS_TYPE_REFUSAL``), are not tokenized at all: no refusal of the scan could matter for
+# them. Constructs that switch pwsh's tokenizer into a raw mode are refused outright: ``--%``
 # anywhere and a ``:label`` followed directly by a quote or opener. A type literal with an assembly part
-# (``[name, Assembly]``, also inside generic arguments) is refused: ParseInput resolves that assembly with no parse error.
+# (``[name, Assembly]``, also inside generic arguments) is refused: ParseInput resolves that assembly with no parse error,
+# and pwsh's own resolve handler probes the file system with the name before anything else sees it.
 #
 # A context-free scan can still misread a mode switch, so it is not the only guarantee: every document it passes must
 # also pass ``_PS_BACKSTOP``, plain-text rules that look at comments and strings too (directive text inside data is
@@ -231,14 +233,20 @@ _PS_CODE_SPECIAL = re.compile("[\\s'\"\u2018-\u201e#<@$`;,(){}|&:\\[]")
 # A ``:label`` token takes the one character after its name raw (a quote there opens nothing) and goes on as a bare word.
 _PS_LABEL_OPENER = re.compile(":\\w+['\"\u2018-\u201e#<@$`]")
 # Type literals (``_ps_type_literal_end``): pwsh resolves an assembly part (``[name, Assembly]``) while it parses.
-_PS_TYPE_HEAD = re.compile("\\[[^\\S\r\n]*[^\\W\\d]")
+_PS_TYPE_HEAD = re.compile(r"\[\s*")                       # pwsh allows newlines and comments before the name
+_PS_TYPE_NAME_START = re.compile(r"[^\W\d]")
 _PS_TYPE_DELIM = re.compile("[^\\w.+]")
 _PS_TYPE_SCAN_LIMIT = 256
 _PS_TYPE_MAX_DEPTH = 8
-_PS_OPERATOR_MAX = 16
-_PS_OPERATOR_BEFORE = re.compile("[-\u2013\u2014\u2015][A-Za-z]{1,16}\\Z")   # -as[ -is[ -split[ ... (dash forms too)
-# Cheap trigger for documents without a candidate word: ``[`` + type-name head, then a comma on the same line.
-_PS_TYPE_HINT = re.compile("\\[[^\\S\r\n]{0,64}[^\\W\\d][\\w.+` \t\\[\\]]{0,256},")
+# Every ``[`` that ``_ps_type_literal_end`` does not dismiss at its head: a name head, or a comment / backtick it refuses.
+# Unbounded on purpose (no cap shorter than the scan's). Linear: each ``\s*`` run belongs to one ``[``.
+_PS_TYPE_GATE = re.compile(r"\[\s*(?:[^\W\d]|[#<`])")
+_PS_TYPE_FLAT_HEAD = re.compile(r"\[[ \t]*")               # leading blanks that stay on the bracket's line
+# Fast path of the scan, matched before the scan limit: the name, at most 7 more ``[`` each right after a name (argument
+# brackets: depth stays within _PS_TYPE_MAX_DEPTH) and each followed by a name, then blanks and a char the loop stops at
+# with -1. The loop meets nothing it refuses on that path (no comma, ``]``, backtick, ``#`` or ``<``), so it would
+# return -1 too (or earlier, at a newline or a blank pwsh does not skip).
+_PS_TYPE_QUICK_END = re.compile("[\\w.+]*(?:\\[\\s*[^\\W\\d][\\w.+]*){0,7}\\s*[^\\w.+\\s\\[\\],`#<]")
 _PS_SQ_NEXT = re.compile("['\u2018-\u201b]")
 _PS_SQ_FOOTER = re.compile("[\r\n]['\u2018-\u201b]@")
 _PS_DQ_SPECIAL = re.compile('[`$"\u201c-\u201e\r\n]')
@@ -257,14 +265,96 @@ _PS_DIRECTIVES = (
     # ``$?using`` and ``@$using`` all reach pwsh's parser as the keyword (checked).
     ("using", re.compile(r"(?<!\w)using\s*(?:module|assembly|namespace|type|command)")),
     ("import-dscresource", re.compile(r"import-dscresource")),
-    ("configuration", re.compile(r"(?<!\w)configuration(?!\w)\s*(?:\([^()]*\)|[^\s{}()=;,|&]+)?\s*\{")),
+    # The name run is bounded so a run of ``configuration`` words cannot make this quadratic; a longer run is refused
+    # (``{257}``) instead of skipped. ``\s*`` runs and ``\([^()]*\)`` stop at the next non-blank / paren: linear.
+    ("configuration", re.compile(r"(?<!\w)configuration(?!\w)\s*"
+                                 r"(?:[^\s{}()=;,|&]{257}|(?:\([^()]*\)|[^\s{}()=;,|&]{1,256})?\s*\{)")),
 )
 _PS_REQUIRES_HEAD = re.compile(r"\s*requires")
 _PS_REQUIRES_LOAD = re.compile(r"-\s*[ma]")                # -Modules / -Assembly (pwsh accepts prefixes)
+_PS_BLOCK_OPEN = re.compile("<#")
+_PS_BLOCK_CLOSE = re.compile("#>")
+_PS_NON_BLANK_RUN = re.compile(r"\S+")
+
+
+class _PsNonBlank:
+    """Number of non-whitespace characters of ``v`` between two offsets: O(n) to build, O(log n) per ``count``.
+    Immutable after construction."""
+
+    def __init__(self, v: str):
+        self._starts: list[int] = []
+        self._ends: list[int] = []
+        self._before: list[int] = []                     # non-blank chars in the runs before run k
+        total = 0
+        for m in _PS_NON_BLANK_RUN.finditer(v):
+            self._starts.append(m.start())
+            self._ends.append(m.end())
+            self._before.append(total)
+            total += m.end() - m.start()
+
+    def _upto(self, p: int) -> int:
+        k = bisect.bisect_right(self._starts, p) - 1
+        if k < 0:
+            return 0
+        return self._before[k] + min(p, self._ends[k]) - self._starts[k]
+
+    def count(self, a: int, b: int) -> int:
+        return self._upto(b) - self._upto(a)
+
+
+class _PsCountedChars:
+    """``count(a, b)``: the characters in ``[a, b)`` that are neither whitespace nor inside a possible block comment
+    that opens at or after ``a``. "Possible block comment": every ``<#`` up to the first ``#>`` after it, whether or not
+    pwsh reads that ``<#`` as an opener. Every real comment between ``a`` and ``b`` is such a span (it starts at a real
+    ``<#`` after ``a`` and ends at the first ``#>`` after that), so a ``<#`` in a string or a line comment, before or
+    after ``a``, cannot make a real comment count; and text inside a comment that opened before ``a`` (``a`` itself in a
+    comment) still counts. Spans: ends never decrease as starts grow, so the union of the spans that open at or after
+    ``a`` is the global union (``_blanked``) from the first such opener on; only the part of the global span that holds
+    ``a`` and lies before that opener is counted from the raw text. O(n log n) to build, O(log n) per ``count``.
+    Immutable after construction; built per call (not shared between threads)."""
+
+    def __init__(self, v: str):
+        closes = [m.start() for m in _PS_BLOCK_CLOSE.finditer(v)]
+        self._openers = [m.start() for m in _PS_BLOCK_OPEN.finditer(v)]
+        spans: list[list[int]] = []
+        for s in self._openers:
+            k = bisect.bisect_left(closes, s + 2)
+            e = closes[k] + 2 if k < len(closes) else len(v)
+            if spans and s <= spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], e)
+            else:
+                spans.append([s, e])
+        self._span_starts = [sp[0] for sp in spans]
+        self._span_ends = [sp[1] for sp in spans]
+        self._raw = _PsNonBlank(v)
+        if spans:
+            parts: list[str] = []
+            pos = 0
+            for s, e in spans:
+                parts.append(v[pos:s])
+                parts.append(" " * (e - s))
+                pos = e
+            parts.append(v[pos:])
+            self._blanked = _PsNonBlank("".join(parts))
+        else:
+            self._blanked = self._raw
+
+    def count(self, a: int, b: int) -> int:
+        g = bisect.bisect_right(self._span_starts, a) - 1
+        if g < 0 or not (self._span_starts[g] < a < self._span_ends[g]):
+            return self._blanked.count(a, b)
+        j = bisect.bisect_left(self._openers, a)
+        x = min(self._openers[j] if j < len(self._openers) else b, self._span_ends[g], b)
+        return self._raw.count(a, x) + (self._blanked.count(x, b) if x < b else 0)
+
+
 class _PsNear:
-    """``search(v)`` is truthy when a match of ``first`` is followed, at most ``gap`` chars after its end, by the start
-    of a match of ``second``: the same as ``first[\\s\\S]{0,gap}?second`` but O(n log n) instead of O(n * gap) when
-    ``first`` repeats (``"using " * n``). Immutable; thread-safe."""
+    """``search(v)`` is truthy when a match of ``first`` is followed by the start of a match of ``second`` with at most
+    ``gap`` counted characters between them (:class:`_PsCountedChars`: whitespace and anything that may be a block
+    comment opened after ``first`` do not count, so neither padding nor a long comment pushes ``second`` out of reach,
+    and no ``<#`` elsewhere in the text can change that). The nearest ``second`` after each ``first`` has the smallest
+    count (the count only grows with ``b``), so one bisect per
+    ``first`` suffices: O(n log n) even when ``first`` repeats (``"using " * n``). Immutable; thread-safe."""
 
     def __init__(self, first: str, second: str, gap: int):
         self._first = re.compile(first)
@@ -275,16 +365,85 @@ class _PsNear:
         starts = [m.start() for m in self._second.finditer(v)]
         if not starts:
             return False
-        for m in self._first.finditer(v):
-            k = bisect.bisect_left(starts, m.end())
-            if k < len(starts) and starts[k] - m.end() <= self._gap:
+        ends = [m.end() for m in self._first.finditer(v)]
+        if not ends:
+            return False
+        counted = _PsCountedChars(v)
+        for a in ends:
+            k = bisect.bisect_left(starts, a)
+            if k < len(starts) and counted.count(a, starts[k]) <= self._gap:
                 return True
         return False
 
 
+def _ps_index_before(text: str, i: int) -> bool:
+    """True when the ``[`` at ``i`` directly follows a variable (``$x[``, ``$env:x[``, ``$$[``, ``$?[``, ``$^[``) or a
+    quote (``'s'[``, ``"$x"[``): pwsh then reads an index, never a type literal (pwsh 7.7, checked). Anything else
+    before it may end a keyword or a statement, so the ``[`` may start a type literal: a word (``static[``,
+    ``hidden[``, ``-as[``), ``)`` (``while(1)[``, ``if(1)[``, ``function f()[``), ``]`` (``[int][``,
+    ``[Parameter()][``), ``}`` (``if(1){}[``), ``+`` (``$x++[``). Linear over a document: the back scan only crosses
+    the word run that ends at ``i``."""
+    if i == 0:
+        return False
+    p = text[i - 1]
+    if p in _PS_SQ or p in _PS_DQ:
+        return True
+    if p in "$?^" and i >= 2 and text[i - 2] == "$":
+        return True
+    k = i - 1
+    while k >= 0 and (text[k] == ":" or text[k] == "_" or text[k].isalnum()):
+        k -= 1
+    return k < i - 1 and k >= 0 and text[k] == "$"
+
+
+class _PsTypeAssembly:
+    """``search(v)``: some ``[`` in ``v`` (not after a variable or a quote) starts what :func:`_ps_type_literal_end`
+    refuses: an assembly part, a comment or backtick inside the brackets, nesting too deep or a literal past the scan
+    limit. Run on the raw backstop views, strings and comments included; nothing is stripped first, so no ``<#`` or
+    ``#`` elsewhere can hide one.
+
+    ``skip_closed=False`` reads every ``[``, also those inside a literal that closes: a superset of the tokenizing
+    layer's type refusals on the same text (that layer reads the same ``[`` positions or fewer, with the same reader),
+    so it is that layer's gate (``_PS_TYPE_REFUSAL``). ``skip_closed=True`` (the backstop rule) skips the inside of a
+    closed literal like the tokenizing layer does (``Dictionary[string, int]`` inside ``[...]`` is argument syntax), but
+    only when nothing but spaces and tabs precede its name: a ``[`` at the end of a line comment would otherwise swallow
+    the code on the next line (``# [<newline>static[a, X]]``). Past the head, a closed literal holds no quote,
+    newline or ``#``, so it cannot run from data into code.
+
+    Linear: a character is reached only by the scans of the brackets open at it (at most ``_PS_TYPE_MAX_DEPTH + 1``),
+    each scan stops within ``_PS_TYPE_SCAN_LIMIT`` chars past its leading whitespace, and a leading-whitespace run
+    belongs to one ``[``. Immutable; thread-safe."""
+
+    # A comment inside a type literal is refused, never stripped, so the comment-stripped view only adds refusals that
+    # pwsh does not make (it also joins lines: ``[a<newline>, b]`` is no type literal): not matched there.
+    stripped_view = False
+
+    def __init__(self, skip_closed: bool):
+        self._skip_closed = skip_closed
+
+    def search(self, v: str) -> bool:
+        m = _PS_TYPE_GATE.search(v)                       # skips every [ the reader dismisses at its head
+        while m is not None:
+            i = m.start()
+            nxt = i + 1
+            if not _ps_index_before(v, i):
+                try:
+                    end = _ps_type_literal_end(v, i)
+                except _PsRefusal:
+                    return True
+                if end > 0 and self._skip_closed and _PS_TYPE_FLAT_HEAD.match(v, i).end() == m.end() - 1:
+                    nxt = end
+            m = _PS_TYPE_GATE.search(v, nxt)
+        return False
+
+
+_PS_TYPE_REFUSAL = _PsTypeAssembly(skip_closed=False)
+
+
 # Text-level backstop, run on every document the scan above passes: comments and strings are NOT stripped, so it does
 # not depend on reading pwsh's tokenizer modes right. Matched on NFKC + casefolded text with backticks removed (once with
-# line continuations as a space, once with them removed). Each entry: (reason, rule, pattern).
+# line continuations as a space, once with them removed; see _ps_backstop_views). Each entry: (reason, rule, matcher),
+# where a matcher is anything with ``search(view)``.
 _PS_BACKSTOP = (
     # Not after a word char. Probed token classes (pwsh 7.7): a word char before it gives one Identifier/Generic token
     # (``xusing``, ``_using``, ``1using``, ``1kbusing``, ``0x1using``; superscript, circled, fullwidth and Arabic-Indic
@@ -292,8 +451,9 @@ _PS_BACKSTOP = (
     # match (no word char before). Backtick removal hides no keyword: ``x`using`` and ``x`<newline>using`` are one Generic
     # token for pwsh, and a continuation after a separator is a space in the first view. NFKC and ``_PS_FOLD`` turn no
     # pwsh separator or terminator into a word char.
+    # The window counts no whitespace and nothing that may be a block comment (:class:`_PsCountedChars`).
     ("load_directive", "using", _PsNear(r"(?<!\w)using", r"\b(?:module|assembly)\b", 256)),
-    ("load_directive", "requires", re.compile(r"requires[\s\S]{0,64}?-(?:module|assembly|pssnapin)")),
+    ("load_directive", "requires", _PsNear(r"requires", r"-(?:module|assembly|pssnapin)", 64)),
     ("load_directive", "import_dscresource", re.compile(r"import-dscresource")),
     # Not after a word char, ``$``, ``.`` or a single ``-``, but again after ``--``. Probed token classes (pwsh 7.7):
     # ``-configuration`` is a Parameter (also ``$x -configuration``, ``1-configuration``, ``[int]-configuration``),
@@ -306,17 +466,16 @@ _PS_BACKSTOP = (
     # first view, where the continuation is a space.
     # Also again after ``$$``, ``@$`` and ``..`` (``$$configuration``, ``@$configuration``, ``1..configuration`` are the
     # keyword: ``$$`` and ``@$`` end a variable / splat token, ``..`` is the range operator).
+    # The name run is bounded (a run of ``--configuration`` / ``$$configuration`` / ``..configuration`` would otherwise
+    # make it quadratic); a longer run is refused (``{257}``) instead of skipped.
     ("load_directive", "configuration",
      re.compile(r"(?:(?<![\w$.-])|(?<=--)|(?<=\$\$)|(?<=@\$)|(?<=\.\.))configuration(?!\w)"
-                r"\s*(?:\([^()]*\)|[^\s{}()=;,|&]+)\s*\{")),
+                r"\s*(?:[^\s{}()=;,|&]{257}|(?:\([^()]*\)|[^\s{}()=;,|&]{1,256})\s*\{)")),
     # A type literal with an assembly part: ``[name, Assembly]``, ``[name[args], Assembly]``, ``[[a, X]]`` inside
-    # generic arguments. Not after a word char (an index ``$a[i, j]`` or the arguments of ``Dictionary[string, int]``)
-    # unless that word is a ``-operator`` (``1 -as[a, X]``, ``-split[a, X]`` resolve X). The head is a letter or ``_``, so
-    # ``$a[1,2]``, ``$a[$i,$j]`` and ``$h['a','b']`` never match. Every repetition is bounded (linear time).
-    ("load_directive", "type_assembly",
-     re.compile(r"\[(?:(?<!\w\[)" + "".join(f"|(?<=-[a-z]{{{n}}}\\[)" for n in range(1, 17)) + r")"
-                r"\s{0,64}[^\W\d][\w.+]{0,256}(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]{0,256}\]){0,256}\]){0,8}"
-                r"\s{0,64},\s{0,64}[^\s,\[\]]")),
+    # generic arguments, ``class C { static[a, X]$p }``; also a comment inside the brackets (pwsh skips it:
+    # ``[a <#c#>, X]``, ``[#c<newline>a, X]``), a name past the scan limit and nesting past the depth limit. The same
+    # reader as the tokenizing layer, on the raw views (see :class:`_PsTypeAssembly`).
+    ("load_directive", "type_assembly", _PsTypeAssembly(skip_closed=True)),
     ("prescan_untokenizable", "stop_parsing", re.compile(r"--%")),
 )
 _PS_WS_RUN = re.compile(r"\s+")
@@ -346,29 +505,38 @@ def _ps_char(text: str, k: int) -> str:
 
 
 def _ps_type_literal_end(text: str, i: int) -> int:
-    """``i`` is on a ``[`` in code. Returns -1 when pwsh does not read it as a type literal (it is then an ordinary
-    character), else the index after the literal's closing ``]``. Raises a refusal when the literal has an assembly part:
-    ``Parser.ParseInput`` asks the assembly loader for that name while it parses, with no parse error (pwsh 7.7).
+    """``i`` is on a ``[`` that does not follow a variable or a quote (the caller checks :func:`_ps_index_before`).
+    Returns -1 when pwsh does not read it as a type literal (it is then an ordinary character), else the index after the
+    literal's closing ``]``. Raises a refusal when the literal has an assembly part: ``Parser.ParseInput`` asks the
+    assembly loader for that name while it parses, with no parse error (pwsh 7.7), and pwsh's own resolve handler
+    probes the file system with it first.
 
-    A comma directly inside a bracket that starts a type (the outer one, or a generic argument written ``[[a, X]]``) is an
-    assembly separator; inside a bracket that follows a type name (``Dictionary[string, int]``, ``int[,]``) it separates
-    arguments. Not a type literal: a head that is not a letter or ``_`` (``$a[1,2]``, ``$a[$i,$j]``, ``$h['a','b']``),
-    ``[`` right after a word character other than the end of a ``-operator`` (an index or a bare word: ``$a[i]``,
-    ``x[a,b]``; but ``1 -as[a, X]`` IS a type literal), and a character outside type-name syntax
-    (``[Parameter(Mandatory, Position=0)]``). Fail closed: a backtick other than a generic arity (``List`1``), nesting
-    deeper than ``_PS_TYPE_MAX_DEPTH`` and a literal longer than ``_PS_TYPE_SCAN_LIMIT`` chars are refused.
-    Cost: one scan never passes ``_PS_TYPE_SCAN_LIMIT`` chars, and a character is reached by at most
-    ``_PS_TYPE_MAX_DEPTH + 1`` scans (a scan that ends early returns -1 only at a character outside the literal, and
-    closed inner literals are skipped by the caller), so the check is linear in the document."""
-    if _PS_TYPE_HEAD.match(text, i) is None:
+    The head may follow any whitespace, newlines included (``[<newline>a, X]`` resolves X). A comma directly inside a
+    bracket that starts a type (the outer one, or a generic argument written ``[[a, X]]``) is an assembly separator;
+    inside a bracket that follows a type name (``Dictionary[string, int]``, ``int[,]``) it separates arguments. Not a
+    type literal: a head that is not a letter or ``_`` (``[1,2]``, ``[$i,$j]``, ``['a','b']``), a newline after the
+    head and a character outside type-name syntax (``[Parameter(Mandatory, Position=0)]``). Fail closed: a comment
+    opener (``#`` or ``<#``) anywhere inside, head included (pwsh skips block comments there and reads ``#`` after a
+    name as part of it: ``[a <#c#>, X]``, ``[#c<newline>a, X]`` and ``[a#b, X]`` all resolve), a backtick other than a
+    generic arity (``List`1``), nesting deeper than ``_PS_TYPE_MAX_DEPTH`` and a literal longer than
+    ``_PS_TYPE_SCAN_LIMIT`` chars (leading whitespace included) are refused, never skipped.
+    Cost: the leading-whitespace run belongs to this ``[`` alone; past it a scan never passes ``_PS_TYPE_SCAN_LIMIT``
+    chars, and a character is reached by at most ``_PS_TYPE_MAX_DEPTH + 1`` scans (a scan that ends early returns -1
+    only at a character outside the literal, and closed inner literals are skipped by the caller), so the check is
+    linear in the document."""
+    k = _PS_TYPE_HEAD.match(text, i).end()                # always matches: text[i] == "["
+    c = _ps_char(text, k)
+    if c in ("#", "`") or (c == "<" and _ps_char(text, k + 1) == "#"):
+        raise _ps_ambiguous("comment or backtick in a type name")
+    if not c or _PS_TYPE_NAME_START.match(c) is None:
         return -1
-    if i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_`"):
-        if _PS_OPERATOR_BEFORE.search(text, max(0, i - _PS_OPERATOR_MAX - 1), i) is None:
-            return -1
+    if k - i >= _PS_TYPE_SCAN_LIMIT:
+        raise _ps_ambiguous("type name longer than the scan limit")
     limit = min(len(text), i + _PS_TYPE_SCAN_LIMIT)
+    if _PS_TYPE_QUICK_END.match(text, k, limit) is not None:
+        return -1                                         # same as the loop's first step: a name, then a stop char
     kinds = ["T"]                                         # T: comma = assembly separator, A: comma = argument separator
     after_name = False                                    # the last non-blank char ends a type name or an inner ]
-    k = i + 1
     while True:
         m = _PS_TYPE_DELIM.search(text, k, limit)
         if m is None:
@@ -398,6 +566,8 @@ def _ps_type_literal_end(text: str, i: int) -> int:
                 raise _ps_ambiguous("backtick in a type name")
             k += 1
             after_name = True
+        elif c == "#" or (c == "<" and _ps_char(text, k) == "#"):
+            raise _ps_ambiguous("comment or backtick in a type name")
         elif c in "\r\n" or not _ps_is_ws(c):
             return -1
 
@@ -505,6 +675,7 @@ def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) ->
     n = len(text)
     i = 0
     token_start = True
+    var_end = -1                                           # index just after the last ${...} variable
     while i < n:
         m = _PS_CODE_SPECIAL.search(text, i)
         if m is None:
@@ -585,6 +756,7 @@ def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) ->
             if not token_start:
                 raise _ps_ambiguous("'${' inside a token")
             i = _ps_braced_var_end(text, i + 2)
+            var_end = i
             out.append(" ")                                # a variable token: nothing to match in it
             token_start = False
         elif c == "$" and nxt == "(" and not token_start:
@@ -608,7 +780,9 @@ def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) ->
             token_start = False
             i += 1
         elif c == "[":
-            end = _ps_type_literal_end(text, i)            # raises on an assembly part
+            # An index after a variable or a string; anything else may start a type literal (``static[a, X]``).
+            index = i == var_end or _ps_index_before(text, i)
+            end = -1 if index else _ps_type_literal_end(text, i)      # raises on an assembly part
             if end < 0:
                 out.append(c)
                 i += 1
@@ -651,8 +825,11 @@ def _ps_without_block_comments(t: str) -> str:
 def _ps_backstop_views(text: str) -> list[str]:
     """``text`` as the backstop matches it: NFKC, casefolded, ``_PS_FOLD`` applied, backticks removed. A line
     continuation is replaced by a space in the first view and removed in the second (only made when there is one). The
-    last view is the first with ``<#...#>`` removed and whitespace runs collapsed to one space, so padding cannot push
-    ``module`` out of the ``using`` window."""
+    last view is the first with ``<#...#>`` removed (naively: the first ``#>`` after each ``<#``) and whitespace runs
+    collapsed to one space. A ``<#`` inside a string can steer that removal, so no rule depends on the last view alone
+    for a load: ``using`` / ``requires`` already skip whitespace and comments in the other views (:class:`_PsNear`), a
+    comment inside a type literal is itself refused (:class:`_PsTypeAssembly`), and the DSC lookup needs
+    ``Import-DscResource``, one token in every view; the last view only adds refusals (``configuration <#c#> C { }``)."""
     t = unicodedata.normalize("NFKC", text).casefold().translate(_PS_FOLD)
     views = [t.replace("`\r\n", " ").replace("`\n", " ").replace("`\r", " ").replace("`", "")]
     if "`\n" in t or "`\r" in t:
@@ -666,9 +843,15 @@ def _ps_backstop(text: str) -> Optional[tuple[str, str]]:
     Pure; thread-safe. Strings and comments count: directive text inside data is refused too."""
     views = _ps_backstop_views(text)
     for reason, rule, rx in _PS_BACKSTOP:
-        if any(rx.search(v) for v in views):
+        if any(rx.search(v) for v in _ps_rule_views(rx, views)):
             return reason, f"prescan_backstop_{rule}"
     return None
+
+
+def _ps_rule_views(rx: Any, views: list[str]) -> list[str]:
+    """The views a ``_PS_BACKSTOP`` matcher runs on: all of them, or all but the comment-stripped last one when the
+    matcher sets ``stripped_view = False``."""
+    return views if getattr(rx, "stripped_view", True) else views[:-1]
 
 
 def prescan_powershell(text: str) -> Optional[tuple[str, str]]:
@@ -687,8 +870,8 @@ def _ps_lexer_prescan(text: str) -> Optional[tuple[str, str]]:
     """The tokenizing layer of :func:`prescan_powershell`: comments and string data stripped the way pwsh does."""
     probe = text.replace("`\r\n", "").replace("`\n", "").replace("`\r", "").replace("`", "")
     probe = probe.translate(_PS_FOLD).lower()
-    if not any(w in probe for w in _PS_CANDIDATES) and _PS_TYPE_HINT.search(text) is None:
-        return None                                        # no directive word and nothing like [name, ...]
+    if not any(w in probe for w in _PS_CANDIDATES) and not _PS_TYPE_REFUSAL.search(text):
+        return None                                        # no directive word and no type literal the scan refuses
     if "--%" in probe:
         # After --% pwsh reads the rest of the line raw (to a newline or |): a quote or comment opener there opens nothing.
         return "prescan_untokenizable", "ambiguous: --% stop-parsing token"
@@ -1019,6 +1202,8 @@ class PowerShellParser:
                     return "parse_timeout"
                 if reply is not None:
                     if reply.get("fault"):
+                        # The worker caught an exception mid-parse: its state is unknown, so restart it too.
+                        self._kill()
                         return "parser_crash"
                     if reply.get("load"):
                         # The parse may have loaded something into the worker: restart it before the next document.

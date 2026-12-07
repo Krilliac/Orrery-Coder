@@ -311,6 +311,8 @@ LOADING_BYPASSES = {
     # Padding between using and module past the backstop's 256-char window (its last view drops it).
     "using-300-spaces": f"using {' ' * 300}module {MOD}\n",
     "using-300-char-block-comment": f"using <# {'x' * 300} #> module {MOD}\n",
+    # A <# inside a string earlier in the text must not steer the backstop's comment handling.
+    "using-steered-300-char-block-comment": f"'<#'; using <# {'x' * 300} #> module {MOD}\n",
 }
 
 # Refused by policy although pwsh 7.7 reports nothing at parse time (#requires is checked when the script runs,
@@ -322,6 +324,7 @@ POLICY_REFUSALS = {
     "requires-module-hashtable": f"#Requires -Modules @{{ModuleName='{MOD}';ModuleVersion='1.0'}}\n1\n",
     "requires-assembly": f"#requires -Assembly {ASM}\nWrite-Output 1\n",
     "requires-in-subexpression": f"\"$(\n#requires -Modules {MOD}\n)\"\n",
+    "requires-steered-padding": f"'<#'\n#requires {' ' * 100}-Modules {MOD}\nWrite-Output 1\n",
     "using-namespace": "using namespace System.Text\nWrite-Output 1\n",
     "configuration-without-import": "configuration C { }\n",
     "import-dscresource-outside-configuration": f"{DSC}\n",
@@ -402,24 +405,144 @@ TYPE_LITERALS_WITHOUT_ASSEMBLY = [
     "[int[,]]$m = $null\n", "[ValidateSet('a','b')]$v = 'a'\n", "[string[]]$s = 'x', 'y'\n",
     "[System.Collections.Generic.List`1[[System.Int32]]]::new()\n",
 ]
+# Review cycle 3 repros, each checked against pwsh 7.7 (it calls the assembly resolver for the name): a keyword, ``)``,
+# ``]`` or ``}`` right before the bracket, comments and newlines inside it, and names past the old 256-char caps.
+TYPE_ASSEMBLY_RESOLVES = {
+    "static-property": f"class C {{ static[a,{ASM_NAME}]$p }}\n",
+    "hidden-property": f"class C {{ hidden[a,{ASM_NAME}]$p }}\n",
+    "static-hidden": f"class C {{ static hidden[a,{ASM_NAME}]$p }}\n",
+    "hidden-static": f"class C {{ hidden static[a,{ASM_NAME}]$p }}\n",
+    "static-upper-case": f"enum E {{ A }}; class C {{ STATIC[a,{ASM_NAME}]$p }}\n",
+    "static-method": f"class C {{ static[a,{ASM_NAME}]M() {{ }} }}\n",
+    "static-generic-argument": f"class C : a {{ }}; class D {{ static[a[[b,{ASM_NAME}]]]$p }}\n",
+    "static-newline": f"class C {{ static\n[a,{ASM_NAME}]$p }}\n",
+    "static-block-comment": f"class C {{ static<#c#>[a,{ASM_NAME}]$p }}\n",
+    "static-line-comment": f"class C {{ static #c\n[a,{ASM_NAME}]$p }}\n",
+    "static-comment-in-type": f"class C {{ static[a <#c#>,{ASM_NAME}]$p }}\n",
+    "catch-type": f"try {{ }} catch [a,{ASM_NAME}] {{ }}\n",
+    "while-body": f"while(1)[a,{ASM_NAME}]\n",
+    "if-body": f"if(1)[a,{ASM_NAME}]\n",
+    "foreach-body": f"foreach($x in $y)[a,{ASM_NAME}]\n",
+    "switch-body": f"switch(1)[a,{ASM_NAME}]\n",
+    "function-body": f"function f()[a,{ASM_NAME}]\n",
+    "after-block": f"if(1){{}}[a,{ASM_NAME}]\n",
+    "after-increment": f"$x++[a,{ASM_NAME}]\n",
+    "after-attribute": f"param([Parameter()][a,{ASM_NAME}]$p)\n",
+    "after-assignment": f"$x=[a,{ASM_NAME}]\n",
+    "after-cast-and-comment": f"[a]<#c#>[b,{ASM_NAME}]\n",
+    "comment-before-comma": f"[a <#c#>,{ASM_NAME}]\n",
+    "comment-no-space": f"[a<#c#>,{ASM_NAME}]\n",
+    "comment-after-tab": f"[a\t<#c#>,{ASM_NAME}]\n",
+    "comment-before-name": f"[<#c#>a,{ASM_NAME}]\n",
+    "comment-after-comma": f"[a,<#c#>{ASM_NAME}]\n",
+    "multi-line-comment": f"[a <#c\n#>,{ASM_NAME}]\n",
+    "comment-after-generic": f"[a[b]<#c#>,{ASM_NAME}]\n",
+    "comment-in-generic-argument": f"[a[[b<#c#>,{ASM_NAME}]]]\n",
+    "comment-before-generic-argument": f"[a[<#c#>[b,{ASM_NAME}]]]\n",
+    "comment-and-newline-before-name": f"[<#c#>\na,{ASM_NAME}]\n",
+    "line-comment-before-name": f"[#c\na,{ASM_NAME}]\n",
+    "newline-and-line-comment-before-name": f"[\n#c\na,{ASM_NAME}]\n",
+    "hash-in-name": f"[a#b,{ASM_NAME}]\n",
+    "newline-before-name": f"[\na,{ASM_NAME}]\n",
+    "blank-lines-before-name": f"[\n\n   a,{ASM_NAME}]\n",
+    "continuation-before-name": f"[`\na,{ASM_NAME}]\n",
+    "space-continuation-before-name": f"[ `\n a,{ASM_NAME}]\n",
+    "tab-before-comma": f"[a\t,{ASM_NAME}]\n",
+    "space-before-generic-argument": f"[a [[b,{ASM_NAME}]]]\n",
+    "newline-in-generic-arguments": f"[a[b,\n[c,{ASM_NAME}]]]\n",
+    # A <# in a string or a line comment earlier in the text: it must not steer how either layer reads the comment.
+    "steer-single-quoted": f"'<#'; [a <#c#>,{ASM_NAME}]\n",
+    "steer-line-comment": f"# <#\n[a <#c#>,{ASM_NAME}]\n",
+    "steer-variable": f"$v = '<#'\n$t = [a <#c#>, {ASM_NAME}]\n",
+    "steer-before-name": f"'<#'; [<#c#>a,{ASM_NAME}]\n",
+    "steer-after-generic": f"'<#'; [a[b] <#c#>,{ASM_NAME}]\n",
+    "steer-as-operator": f"'<#'; 1 -as[a <#c#>,{ASM_NAME}]\n",
+    "steer-generic-argument": f"'<#'; [a[[b <#c#>,{ASM_NAME}]]]\n",
+    "steer-using-comment": f"# using\n[a <#c#>,{ASM_NAME}]\n",
+    # A [ at the end of a line comment, closed on the next line: the backstop must not skip that literal's inside.
+    "line-comment-ending-in-bracket": f"class C {{ # [\n static[a,{ASM_NAME}]] }}\n",
+    # Past the old 256-char caps of the gate and the backstop.
+    "long-name": "[" + "a" * 300 + f",{ASM_NAME}]\n",
+    "long-dotted-name": "[" + "a." * 150 + f"b,{ASM_NAME}]\n",
+    "long-generic-argument": "[a[" + "b" * 300 + f"],{ASM_NAME}]\n",
+    "long-leading-space": "[" + " " * 70 + f"a,{ASM_NAME}]\n",
+    # Relative names only (never a rooted or UNC one, not even here).
+    "relative-path-name": f"[a,../OrreryNoSuchDir/{ASM_NAME}]\n",
+    "relative-dir-name": f"class C {{ static[a,OrreryNoSuchDir/{ASM_NAME}]$p }}\n",
+    "dll-name": f"class C {{ static[a,{ASM_NAME}.dll]$p }}\n",
+    "full-assembly-name": f"class C {{ static[a,{ASM_NAME}, Version=1.0.0.0, Culture=neutral, "
+                          f"PublicKeyToken=0123456789abcdef]$p }}\n",
+}
+# Refused by both text layers although the worker may not see a resolve: pwsh's own resolve handler probes a path-like
+# name before the worker's hooks run, and nine generic groups are a syntax error that the scan refuses anyway.
+TYPE_ASSEMBLY_TEXT_ONLY = {
+    "backslash-relative-path": f"class C {{ static[a,..\\OrreryNoSuchDir\\{ASM_NAME}]$p }}\n",
+    "nine-generic-groups": "[a" + "[b]" * 9 + f",{ASM_NAME}]\n",
+}
+# An index, not a type literal: pwsh 7.7 calls no resolver after a variable or a string (checked), so both layers pass.
+INDEX_FORMS = [f"$x[a,{ASM_NAME}]\n", f"$env:x[a,{ASM_NAME}]\n", f"$$[a,{ASM_NAME}]\n", f"$?[a,{ASM_NAME}]\n",
+               f"'s'[a,{ASM_NAME}]\n", f"\"s\"[a,{ASM_NAME}]\n", f"\"$x\"[a,{ASM_NAME}]\n", f"$x.'y'[a,{ASM_NAME}]\n"]
+# No resolve in pwsh 7.7 either, but refused by design: after any word, ), ] or } the bracket may start a type literal
+# (a keyword such as ``static`` ends there), and neither layer tells keywords from other words.
+CONSERVATIVELY_REFUSED = [f"New-Object System.Collections.Generic.Dictionary[string,{ASM_NAME}]\n",
+                          f"$x.y[a,{ASM_NAME}]\n", f"$a[0][a,{ASM_NAME}]\n", f"(1)[a,{ASM_NAME}]\n",
+                          f"x[a,{ASM_NAME}]\n"]
 
 
 def test_each_layer_alone_refuses_every_type_literal_with_an_assembly_part():
-    for name, doc in TYPE_ASSEMBLY_BYPASSES.items():
+    for name, doc in {**TYPE_ASSEMBLY_BYPASSES, **TYPE_ASSEMBLY_RESOLVES, **TYPE_ASSEMBLY_TEXT_ONLY}.items():
         assert parsing._ps_lexer_prescan(doc) is not None, name
         assert parsing._ps_backstop(doc) == ("load_directive", "prescan_backstop_type_assembly"), name
 
 
 def test_type_literals_without_an_assembly_part_pass_both_layers():
-    for doc in TYPE_LITERALS_WITHOUT_ASSEMBLY + ["New-Object System.Collections.Generic.Dictionary[string,int]\n",
-                                                 "[OutputType([string], [int])]\n"]:
+    for doc in TYPE_LITERALS_WITHOUT_ASSEMBLY + ["[OutputType([string], [int])]\n"]:
         assert parsing._ps_lexer_prescan(doc) is None, doc
         assert parsing._ps_backstop(doc) is None, doc
 
 
+def test_index_after_a_variable_or_a_string_passes_both_layers():
+    for doc in INDEX_FORMS:
+        assert parsing._ps_lexer_prescan(doc) is None, doc
+        assert parsing._ps_backstop(doc) is None, doc
+
+
+def test_bracket_after_a_word_or_closer_may_be_a_type_literal():
+    for doc in CONSERVATIVELY_REFUSED:
+        assert parsing._ps_lexer_prescan(doc) is not None, doc
+        assert parsing._ps_backstop(doc) == ("load_directive", "prescan_backstop_type_assembly"), doc
+
+
+def test_type_scan_has_no_cap_shorter_than_its_refusals():
+    """The lexer's fast path (``_PS_TYPE_REFUSAL``) must let through every document the type scan would refuse: names,
+    leading whitespace and generic arguments of any length reach the scan, which refuses past its limit."""
+    for n in (255, 256, 257, 300, 5000):
+        for doc in ("[" + "a" * n + f",{ASM_NAME}]\n", "[" + " " * n + f"a,{ASM_NAME}]\n",
+                    "[a[" + "b" * n + f"],{ASM_NAME}]\n", "[" + "\n" * n + f"a,{ASM_NAME}]\n",
+                    "[" + "a." * n + f"b,{ASM_NAME}]\n", "[" + "a" * n + "\n"):
+            assert parsing._PS_TYPE_REFUSAL.search(doc), (n, doc[:20])
+            assert parsing._ps_lexer_prescan(doc) is not None, (n, doc[:20])
+            assert parsing._ps_backstop(doc) == ("load_directive", "prescan_backstop_type_assembly"), (n, doc[:20])
+
+
+def test_steered_using_and_requires_windows_hold_in_the_backstop_alone():
+    """The backstop's using / requires windows skip whitespace and anything that may be a block comment, so neither
+    padding nor a ``<#`` in a string earlier in the text pushes the second word out of reach."""
+    for doc in (LOADING_BYPASSES["using-steered-300-char-block-comment"], LOADING_BYPASSES["using-300-spaces"],
+                LOADING_BYPASSES["using-300-char-block-comment"], f"'<#'; using {' ' * 5000}module {MOD}\n"):
+        assert parsing._ps_backstop(doc) == ("load_directive", "prescan_backstop_using"), doc[:40]
+    assert parsing._ps_backstop(POLICY_REFUSALS["requires-steered-padding"]) == ("load_directive",
+                                                                                  "prescan_backstop_requires")
+    assert parsing._ps_lexer_prescan(POLICY_REFUSALS["requires-steered-padding"]) == ("load_directive", "#requires")
+
+
 # Adversarial inputs of about 1 MB: each layer must stay roughly linear (the bound is generous on purpose).
 ADVERSARIAL_UNITS = ["[a,", "[a[", "[a(", "[a[a[a[a[a[a[a(", "using ", "$x--", "<#", "@'\n", "`", "`a", ":a",
-                     "configuration(", "requires ", "-as[a ", "#\n", "${", "\"$(", "[a, b "]
+                     "configuration(", "requires ", "-as[a ", "#\n", "${", "\"$(", "[a, b ",
+                     "--configuration", "$$configuration", "..configuration", "configuration x-", "static[a ", "[\n",
+                     "][", "$x[a ", "'<#'[a ", "[a [b [c [d [e [f [g [h ", "[" + " " * 60 + "a" + "." * 200,
+                     "[a[" + "x" * 250 + "][" + "y" * 250 + "]", "using " + " " * 300 + "module ", "<# using #>",
+                     "using <#", "requires <#"]
 
 
 @pytest.mark.parametrize("unit", ADVERSARIAL_UNITS)
@@ -454,6 +577,9 @@ BACKSTOP_RULE_DOCS = {
                       "1--configuration C { }\n", "$x\u2013\u2013configuration C { }\n", "$x++configuration C { }\n",
                       "$?configuration C { }\n", "-`\nconfiguration C { }\n"],
     "stop_parsing": ["cmd --% x\n"],
+    # Not first on the line: inside the single-quoted wrapper a [ right after the quote is an index, not a type.
+    "type_assembly": [f"class C {{ static[a, {ASM_NAME}]$p }}\n", f"$t = [a <#c#>, {ASM_NAME}]\n",
+                      "$t = [" + "a" * 300 + f", {ASM_NAME}]\n"],
 }
 
 
@@ -578,6 +704,17 @@ def test_check_refuses_before_pwsh_and_counts(monkeypatch):
     assert p.refusals == {"using": 1, "#requires": 1, "ambiguous: '#' inside a token": 1, "prescan_backstop_using": 1}
     assert p.check(DATA_ONLY["requires-version"]) is None
     assert sent == [DATA_ONLY["requires-version"]]
+
+
+def test_worker_fault_reply_is_a_refusal_and_restarts_the_worker(monkeypatch):
+    p = PowerShellParser.__new__(PowerShellParser)
+    p._lock = parsing.threading.Lock()
+    p.refusals = parsing.collections.Counter()
+    kills: list = []
+    monkeypatch.setattr(p, "_kill", lambda: kills.append(1), raising=False)
+    monkeypatch.setattr(p, "_ask", lambda text: ({"id": 1, "errors": 0, "fault": "x"}, False), raising=False)
+    assert p.check("Write-Output 1\n") == "parser_crash"
+    assert kills == [1]
 
 
 def test_worker_reply_with_a_load_error_is_a_refusal(monkeypatch):
@@ -752,7 +889,7 @@ RESOLVE_EVENTS = {"AssemblyResolving", "AssemblyResolve"}
 def test_worker_alone_reports_every_type_literal_assembly_resolve(raw_ps):
     """Both pre-scan layers bypassed (``_ask``): ParseInput reports no parse error for these, but it asks the assembly
     loader for the named assembly; the worker's resolve hooks turn that into ``load``."""
-    for name, doc in TYPE_ASSEMBLY_BYPASSES.items():
+    for name, doc in {**TYPE_ASSEMBLY_BYPASSES, **TYPE_ASSEMBLY_RESOLVES}.items():
         assert RESOLVE_EVENTS & set(_load_errors(raw_ps, doc).split(",")), name
     # An empty assembly part is a syntax error (MissingAssemblyNameSpecification); the worker refuses it by ErrorId.
     assert _load_errors(raw_ps, "[a,]\n") == "MissingAssemblyNameSpecification"
@@ -760,7 +897,7 @@ def test_worker_alone_reports_every_type_literal_assembly_resolve(raw_ps):
 
 @needs_pwsh
 def test_worker_alone_passes_type_literals_without_an_assembly_part(raw_ps):
-    for doc in TYPE_LITERALS_WITHOUT_ASSEMBLY:
+    for doc in TYPE_LITERALS_WITHOUT_ASSEMBLY + INDEX_FORMS + CONSERVATIVELY_REFUSED:
         assert _load_errors(raw_ps, doc) == "", doc
 
 
