@@ -584,45 +584,47 @@ def test_discover_heldout_prefers_clean_and_ignores_a_foreign_split(tmp_path):
 # --------------------------------------------------------------------------------------------------------------
 def test_decide_keep_tie_drop_and_insufficient():
     base = {1: 2.00, 2: 2.02}
-    assert L.decide(base, {1: 1.90, 2: 1.93})["decision"] == "KEEP"
+    assert L.decide(base, {1: 1.90, 2: 1.93})["decision"] == "KEEP(provisional n=2)"
     d = L.decide(base, {1: 1.995, 2: 2.030})
-    assert d["decision"] == "TIE" and d["spread"] == pytest.approx(0.035)  # the candidate's own seed range
+    assert d["decision"] == "TIE" and d["spread"] == pytest.approx(0.015)  # spread of the paired gains (0.005, -0.01)
     d = L.decide(base, {1: 2.10, 2: 2.13})
-    assert d["decision"] == "DROP" and d["mean_gain"] < 0
+    assert d["decision"] == "DROP(provisional n=2)" and d["mean_gain"] < 0
     d = L.decide(base, {1: 1.90})
     assert d["decision"] == "INSUFFICIENT" and "2 seeds" in d["reason"]
     assert L.decide(base, {3: 1.9, 4: 1.8})["decision"] == "INSUFFICIENT"  # no seed shared with the baseline
 
 
-def test_decide_spread_is_the_max_of_both_sides_and_uses_every_baseline_seed():
+def test_decide_bar_is_the_paired_spread_with_a_floor_and_ignores_unshared_seeds():
     d = L.decide({1: 2.00, 2: 2.00}, {1: 1.90, 2: 1.90})
-    assert d["spread"] == 0.0 and d["decision"] == "KEEP"
-    # a noisy candidate raises the bar even when the baseline pair agrees
+    assert d["spread"] == 0.0 and d["bar"] == L.DEFAULT_NOISE_FLOOR and d["decision"] == "KEEP(provisional n=2)"
+    # paired gains 0.10 and 0.01: the candidate's own seed spread raises the bar
     d = L.decide({1: 2.00, 2: 2.00}, {1: 1.90, 2: 1.99})
     assert d["spread"] == pytest.approx(0.09) and d["decision"] == "TIE"
-    # the third baseline seed widens the noise floor beyond |s1 - s2|
+    # the unpaired third baseline seed no longer widens the bar
     d = L.decide({1: 2.00, 2: 2.00, 3: 2.10}, {1: 1.95, 2: 1.95})
-    assert d["spread"] == pytest.approx(0.10) and d["decision"] == "TIE"
-    assert d["seeds_paired"] == [1, 2]
+    assert d["spread"] == 0.0 and d["seeds_paired"] == [1, 2] and d["unshared_seeds"]["baseline"] == [3]
+    assert d["decision"] == "KEEP(provisional n=2)"
 
 
 def test_decide_doubles_the_bar_for_export_cost_and_toks_cost():
-    base, cand = {1: 2.00, 2: 2.02}, {1: 1.97, 2: 1.985}  # mean gain 0.0325, spread 0.02
-    assert L.decide(base, cand)["decision"] == "KEEP"
-    d = L.decide(base, cand, export_cost=True)
-    assert d["decision"] == "TIE" and d["bar"] == pytest.approx(0.04) and d["costly"] and "2x" in d["reason"]
-    assert L.decide(base, cand, toks_cost=0.05)["decision"] == "KEEP"
-    assert L.decide(base, cand, toks_cost=0.11)["decision"] == "TIE"
-    assert L.decide(base, {1: 1.90, 2: 1.93}, export_cost=True)["decision"] == "KEEP"  # 0.095 > 0.04
+    base, cand = {1: 2.00, 2: 2.02}, {1: 1.97, 2: 1.985}  # gains 0.03, 0.035: mean 0.0325, paired spread 0.005
+    assert L.decide(base, cand)["decision"] == "KEEP(provisional n=2)"
+    d = L.decide({1: 2.00, 2: 2.00}, {1: 1.99, 2: 1.99})  # gain 0.01 clears the 0.003 floor
+    assert d["decision"] == "KEEP(provisional n=2)"
+    d = L.decide({1: 2.00, 2: 2.00}, {1: 1.99, 2: 1.99}, noise_floor=0.006, export_cost=True)
+    assert d["decision"] == "TIE" and d["bar"] == pytest.approx(0.012) and d["costly"] and "2x" in d["reason"]
+    assert L.decide({1: 2.00, 2: 2.00}, {1: 1.99, 2: 1.99}, noise_floor=0.006, toks_cost=0.05)["decision"] == "KEEP(provisional n=2)"
+    assert L.decide({1: 2.00, 2: 2.00}, {1: 1.99, 2: 1.99}, noise_floor=0.006, toks_cost=0.11)["decision"] == "TIE"
+    assert L.decide(base, {1: 1.90, 2: 1.93}, export_cost=True)["decision"] == "KEEP(provisional n=2)"
 
 
 def test_decide_requires_every_paired_seed_to_agree():
-    # mean gain 0.667 clears the spread 0.5, but seed 3 gained nothing
+    # mean gain 0.667 clears the spread 0.5 at n=3, but seed 3 gained nothing
     d = L.decide({1: 2.5, 2: 2.5, 3: 2.0}, {1: 1.5, 2: 1.5, 3: 2.0})
-    assert d["spread"] == pytest.approx(0.5) and d["mean_gain"] == pytest.approx(2 / 3)
-    assert d["decision"] == "TIE" and "disagree" in d["reason"]
-    d = L.decide({1: 2.5, 2: 2.5, 3: 2.0}, {1: 1.5, 2: 1.5, 3: 1.9})
-    assert d["decision"] == "KEEP"
+    assert d["mean_gain"] == pytest.approx(2 / 3)
+    assert d["decision"] == "TIE"
+    d = L.decide({1: 2.5, 2: 2.5, 3: 2.0}, {1: 1.5, 2: 1.5, 3: 1.0})
+    assert d["decision"] == "KEEP"  # n=3: plain, no provisional label
 
 
 def _doc(overrides: dict | None = None) -> dict:
@@ -676,17 +678,17 @@ def test_summarize_applies_the_rule_per_rung(tmp_path):
         _write_receipt(out, "Q0", s, v, h, 50_000.0)
     for s, h in ((1, 1.90), (2, 1.93)):  # clearly better, same speed
         _write_receipt(out, "Qa", s, 2.1, h, 49_000.0)
-    for s, h in ((1, 1.97), (2, 1.985)):  # better than the spread but export_cost needs 2x
+    for s, h in ((1, 1.97), (2, 1.98)):  # gains 0.03 / 0.04: above the 1x bar 0.0316 but not the export_cost 2x bar
         _write_receipt(out, "Qb", s, 2.1, h, 50_000.0)
-    for s, h in ((1, 1.97), (2, 1.985)):  # same gain but 20% slower
+    for s, h in ((1, 1.97), (2, 1.98)):  # same gain but 20% slower
         _write_receipt(out, "Qc", s, 2.1, h, 40_000.0)
     _write_receipt(out, "Qd", 1, 2.1, 1.90, 50_000.0)  # one seed only
     _write_receipt(out, "T_eager", 1, 0, 0, 30_000.0, ce=3.50)
     _write_receipt(out, "T_comp", 1, 0, 0, 42_000.0, ce=3.51)
     rows = {r["rung"]: r for r in L.summarize(_doc(), out)}
     assert rows["Q0"]["decision"] is None
-    assert rows["Qa"]["decision"]["decision"] == "KEEP" and rows["Qa"]["decision"]["metric"] == "heldout"
-    assert rows["Qa"]["decision"]["spread"] == pytest.approx(0.03)  # baseline range over its three seeds
+    assert rows["Qa"]["decision"]["decision"].startswith("KEEP") and rows["Qa"]["decision"]["metric"] == "heldout"
+    assert rows["Qa"]["decision"]["spread"] == pytest.approx(0.01)  # range of the paired gains (0.10, 0.09); the third baseline seed is unshared
     assert rows["Qb"]["decision"]["decision"] == "TIE" and rows["Qb"]["decision"]["costly"]
     assert rows["Qc"]["decision"]["decision"] == "TIE" and rows["Qc"]["decision"]["toks_cost"] == pytest.approx(0.2)
     assert rows["Qd"]["decision"]["decision"] == "INSUFFICIENT"
@@ -704,7 +706,7 @@ def test_summarize_falls_back_to_val_when_heldout_sets_differ(tmp_path):
     for s, v in ((1, 2.00), (2, 2.02)):
         _write_receipt(out, "Qa", s, v, 1.0, 50_000.0, name="clean")
     rows = {r["rung"]: r for r in L.summarize(_doc(), out)}
-    assert rows["Qa"]["decision"]["metric"] == "val" and rows["Qa"]["decision"]["decision"] == "KEEP"
+    assert rows["Qa"]["decision"]["metric"] == "val" and rows["Qa"]["decision"]["decision"].startswith("KEEP")
     assert rows["Qa"]["decision"]["metric_gain"]["heldout"] is None  # different sets: no delta shown
     forced = {r["rung"]: r for r in L.summarize(_doc(), out, metric="heldout")}
     assert forced["Qa"]["decision"]["decision"] == "INCOMPARABLE" and forced["Qa"]["decision"]["metric"] == "heldout"
@@ -731,7 +733,7 @@ def test_summarize_cli_prints_the_table(tmp_path, capsys):
     assert "== Qa" in text and "decision: KEEP" in text
     assert L.main(["--rungs", str(rungs), "--out-dir", str(out), "--summarize", "--json", "--only", "Qa"]) == 0
     rows = json.loads(capsys.readouterr().out)
-    assert [r["rung"] for r in rows] == ["Qa"] and rows[0]["decision"]["decision"] == "KEEP"
+    assert [r["rung"] for r in rows] == ["Qa"] and rows[0]["decision"]["decision"].startswith("KEEP")
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -752,7 +754,7 @@ def _qa(rows: list[dict]) -> dict:
 def test_matching_receipts_are_judged(tmp_path):
     _pair(tmp_path / "runs")
     dec = _qa(L.summarize(_doc(), tmp_path / "runs"))
-    assert dec["decision"] == "KEEP" and dec["metric"] == "heldout"
+    assert dec["decision"].startswith("KEEP") and dec["metric"] == "heldout"
     assert dec["metric_gain"]["val"] == pytest.approx(0.20) and dec["metric_gain"]["heldout"] == pytest.approx(0.20)
 
 
@@ -814,7 +816,7 @@ def test_ignore_code_drift_allows_the_comparison_but_nothing_else(tmp_path):
     out = tmp_path / "runs"
     _pair(out, cand={"code": "code-2"})
     assert _qa(L.summarize(_doc(), out))["decision"] == "INCOMPARABLE"
-    assert _qa(L.summarize(_doc(), out, ignore_code_drift=True))["decision"] == "KEEP"
+    assert _qa(L.summarize(_doc(), out, ignore_code_drift=True))["decision"].startswith("KEEP")
     _pair(out, cand={"code": "code-2", "manifest": "m-v2"})
     assert _qa(L.summarize(_doc(), out, ignore_code_drift=True))["decision"] == "INCOMPARABLE"
 
@@ -1217,8 +1219,8 @@ def test_summarize_lang_macro_decides_and_prints_per_language_deltas(tmp_path):
     rows = {r["rung"]: r for r in L.summarize(_doc(), out, metric="lang_macro")}
     assert rows["Q0"]["lang_macro_bpb"] == {1: pytest.approx(1.4), 2: pytest.approx(1.42)}
     dec = rows["Qa"]["decision"]
-    assert dec["metric"] == "lang_macro" and dec["decision"] == "KEEP"
-    assert dec["mean_gain"] == pytest.approx(0.0625) and dec["spread"] == pytest.approx(0.02)  # the unchanged rule
+    assert dec["metric"] == "lang_macro" and dec["decision"].startswith("KEEP")
+    assert dec["mean_gain"] == pytest.approx(0.0625) and dec["spread"] == pytest.approx(0.0)  # paired-gain spread (equal gains on both seeds)
     ld = dec["lang_deltas"]
     assert ld["languages"] == 4 and ld["n_improved"] == 3 and ld["improved"] == ["go", "python", "rust"]
     assert ld["gains"]["python"] == pytest.approx(0.10) and ld["gains"]["markdown"] == pytest.approx(-0.05)
@@ -1233,7 +1235,7 @@ def test_summarize_default_metric_is_unchanged_when_receipts_carry_languages(tmp
     out = tmp_path / "runs"
     _lang_pair(out)
     dec = _qa(L.summarize(_doc(), out))  # auto: held-out primary set, exactly as before
-    assert dec["metric"] == "heldout" and dec["decision"] == "KEEP" and dec["mean_gain"] == pytest.approx(0.20)
+    assert dec["metric"] == "heldout" and dec["decision"].startswith("KEEP") and dec["mean_gain"] == pytest.approx(0.20)
     assert dec["metric_gain"]["lang_macro"] == pytest.approx(0.0625) and dec["lang_deltas"]["n_improved"] == 3
     plain = tmp_path / "plain"
     _pair(plain)
@@ -1258,7 +1260,7 @@ def test_summarize_lang_macro_refuses_a_different_language_set_or_budget(tmp_pat
     if field == "sha256":  # ... except that F139 requires an identical data identity: other per-language files never pair
         assert auto["decision"] == "INCOMPARABLE" and any("per-language sha256" in m for m in auto["mismatches"])
         return
-    assert auto["decision"] == "KEEP" and auto["metric_gain"]["lang_macro"] is None and "lang_deltas" not in auto
+    assert auto["decision"].startswith("KEEP") and auto["metric_gain"]["lang_macro"] is None and "lang_deltas" not in auto
 
 
 def test_summarize_lang_macro_refuses_a_missing_or_different_language_list(tmp_path):
@@ -1287,8 +1289,8 @@ def test_a_window_changing_rung_is_comparable_on_heldout_and_languages_but_not_o
     assert plain["decision"] == "INCOMPARABLE" and any("spec.seq_len" in m for m in plain["mismatches"])
     doc["rungs"] = [({**r, "allow_window_change": True} if r["id"] == "Qa" else r) for r in doc["rungs"]]
     rows = L.summarize(doc, out, metric="lang_macro")
-    assert _qa(rows)["decision"] == "KEEP" and _qa(rows)["lang_deltas"]["n_improved"] == 3
-    assert _qa(L.summarize(doc, out, metric="heldout"))["decision"] == "KEEP"
+    assert _qa(rows)["decision"].startswith("KEEP") and _qa(rows)["lang_deltas"]["n_improved"] == 3
+    assert _qa(L.summarize(doc, out, metric="heldout"))["decision"].startswith("KEEP")
     val = _qa(L.summarize(doc, out, metric="val"))
     assert val["decision"] == "INCOMPARABLE" and any("val_tokens_scored" in m for m in val["mismatches"])
 

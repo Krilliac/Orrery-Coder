@@ -387,6 +387,7 @@
         3407
       ],
       "export_cost": false,
+      "allow_arch_change": true,
       "compare_to": "T5h_base",
       "adopt_min_gain": -1.0,
       "loss_tol": 10.0,

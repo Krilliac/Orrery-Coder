@@ -47,12 +47,12 @@ def test_unrecorded_pair_refuses_then_recorded_restamp_pairs_and_is_labelled(tmp
     assert "data.manifest_sha256" in dec["reason"] and "data.tokenizer_json_sha256" in dec["reason"]
     rows = L.summarize(_doc(), out, restamps=restamps)
     dec = _qa(rows)
-    assert dec["decision"] == "KEEP" and dec["restamp_alias"] is True
+    assert dec["decision"].startswith("KEEP") and dec["restamp_alias"] is True
     assert "(restamp alias)" in L.format_summary(rows)
     # the alias is symmetric: the new arm may be the baseline
     out2 = tmp_path / "runs2"
     _pair(out2, base=NEW, cand=OLD)
-    assert _qa(L.summarize(_doc(), out2, restamps=restamps))["decision"] == "KEEP"
+    assert _qa(L.summarize(_doc(), out2, restamps=restamps))["decision"].startswith("KEEP")
     # an ordinary unaliased pair carries no label
     out3 = tmp_path / "runs3"
     _pair(out3)

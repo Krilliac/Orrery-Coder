@@ -85,6 +85,7 @@
         3407
       ],
       "export_cost": false,
+      "allow_arch_change": true,
       "compare_to": "T_350m_base",
       "adopt_min_gain": -1.0,
       "loss_tol": 10.0,
@@ -135,6 +136,7 @@
         3407
       ],
       "export_cost": false,
+      "allow_arch_change": true,
       "compare_to": "T_1b_base",
       "adopt_min_gain": -1.0,
       "loss_tol": 10.0,
