@@ -88,6 +88,8 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--seed", type=int, default=1337)
         p.add_argument("--max-rows", type=int)
         p.add_argument("--ack-anomaly", action="append", default=[], metavar="GATE=REASON")
+        p.add_argument("--ack-unavailable", action="store_true",
+                       help="run although the eval freeze lists unavailable evals (never silent: the list is always printed)")
     for name in ("tokens", "shards"):
         p = sub.add_parser(name)
         p.add_argument("--family", type=Path, required=True)
@@ -144,6 +146,14 @@ def _cmd_run(a: argparse.Namespace) -> int:
         freeze = json.loads(a.eval_freeze.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise EvalFreezeError(f"eval freeze file unreadable: {a.eval_freeze}: {exc}") from exc
+    unavailable = freeze.get("unavailable") or {}
+    if unavailable:  # a missing eval is a recorded decision: always shown, and the run needs an explicit acknowledgement
+        print(f"eval freeze lists {len(unavailable)} unavailable eval(s):", file=sys.stderr)
+        for key, reason in sorted(unavailable.items()):
+            print(f"  unavailable {key}: {reason}", file=sys.stderr)
+        if not a.ack_unavailable:
+            raise EvalFreezeError(f"the eval freeze has {len(unavailable)} unavailable eval(s) (listed above): decontamination "
+                                  f"would run without them; pass --ack-unavailable to accept that")
     cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
     # PowerShell is checked by tree-sitter-pwsh (never the pwsh worker). When the effective mode is stricter than tag_only,
     # a missing grammar package is an error naming it, not a skipped check. tag_only (the shipped default) tags without it.
