@@ -1,0 +1,40 @@
+{
+  "classes": {
+    "attribution": {
+      "attribution_required": true,
+      "decision": "allow"
+    },
+    "copyleft": {
+      "attribution_required": false,
+      "decision": "drop"
+    },
+    "permissive": {
+      "attribution_required": true,
+      "decision": "allow"
+    },
+    "public_domain": {
+      "attribution_required": false,
+      "decision": "allow"
+    },
+    "restricted_nc_nd": {
+      "attribution_required": false,
+      "decision": "drop"
+    },
+    "share_alike_text": {
+      "attribution_required": true,
+      "decision": "allow",
+      "require_any_of": [
+        "url",
+        "source_url",
+        "upstream_id",
+        "id"
+      ]
+    },
+    "unknown": {
+      "attribution_required": false,
+      "decision": "quarantine"
+    }
+  },
+  "normalizer_version": "1",
+  "schema": "orrery-licence-policy-v5"
+}

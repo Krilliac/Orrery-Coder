@@ -1,0 +1,194 @@
+{
+  "base": {
+    "c4": {
+      "enabled": false
+    },
+    "dup_ngram_char_frac": {
+      "10": 0.2,
+      "5": 0.25,
+      "6": 0.24,
+      "7": 0.23,
+      "8": 0.22,
+      "9": 0.21
+    },
+    "english": {
+      "min_ascii_frac": 0.85,
+      "min_latin_frac": 0.9,
+      "min_letters": 100,
+      "min_stopword_frac": 0.12
+    },
+    "exempt": {
+      "fenced_code": true,
+      "html_code": true,
+      "indented_code": false,
+      "math": false,
+      "min_prose_words": 20
+    },
+    "fineweb": {
+      "enabled": false
+    },
+    "max_bullet_line_frac": 0.9,
+    "max_dup_line_char_frac": 0.4,
+    "max_dup_line_frac": 0.5,
+    "max_dup_para_char_frac": 0.4,
+    "max_dup_para_frac": 0.5,
+    "max_ellipsis_line_frac": 0.3,
+    "max_ellipsis_ratio": 0.1,
+    "max_hash_ratio": 0.1,
+    "max_mean_word_len": 10.0,
+    "max_words": 300000,
+    "min_alpha_word_frac": 0.7,
+    "min_mean_word_len": 3.0,
+    "min_stopwords": 2,
+    "min_words": 30,
+    "top_ngram_char_frac": {
+      "2": 0.3,
+      "3": 0.27,
+      "4": 0.24
+    }
+  },
+  "families": {
+    "books_pd": {
+      "english": {
+        "min_ascii_frac": 0.85,
+        "min_latin_frac": 0.9,
+        "min_letters": 1000,
+        "min_stopword_frac": 0.15
+      },
+      "max_bullet_line_frac": 0.9,
+      "max_dup_line_char_frac": 0.5,
+      "max_dup_line_frac": 0.6,
+      "max_dup_para_char_frac": 0.5,
+      "max_dup_para_frac": 0.6,
+      "max_words": 5000000,
+      "min_alpha_word_frac": 0.8,
+      "min_words": 2000
+    },
+    "papers": {
+      "english": {
+        "min_ascii_frac": 0.8,
+        "min_latin_frac": 0.85,
+        "min_letters": 300,
+        "min_stopword_frac": 0.1
+      },
+      "exempt": {
+        "fenced_code": true,
+        "html_code": true,
+        "indented_code": false,
+        "math": true,
+        "min_prose_words": 50
+      },
+      "max_mean_word_len": 12.0,
+      "max_words": 1000000,
+      "min_alpha_word_frac": 0.6,
+      "min_mean_word_len": 3.0,
+      "min_words": 200
+    },
+    "qa": {
+      "english": {
+        "min_ascii_frac": 0.8,
+        "min_latin_frac": 0.85,
+        "min_letters": 40,
+        "min_stopword_frac": 0.1
+      },
+      "exempt": {
+        "fenced_code": true,
+        "html_code": true,
+        "indented_code": true,
+        "math": false,
+        "min_prose_words": 20
+      },
+      "max_words": 200000,
+      "min_alpha_word_frac": 0.6,
+      "min_stopwords": 1,
+      "min_words": 10
+    },
+    "textbooks": {
+      "exempt": {
+        "fenced_code": true,
+        "html_code": true,
+        "indented_code": true,
+        "math": true,
+        "min_prose_words": 20
+      },
+      "max_words": 2000000,
+      "min_words": 100
+    },
+    "web_rule": {
+      "c4": {
+        "doc_phrases": [
+          "lorem ipsum"
+        ],
+        "drop_curly_bracket": true,
+        "enabled": true,
+        "line_phrases": [
+          "javascript",
+          "terms of use",
+          "privacy policy",
+          "cookie policy",
+          "uses cookies",
+          "use of cookies",
+          "use cookies"
+        ],
+        "max_word_len": 1000,
+        "min_kept_line_frac": 0.1,
+        "min_sentences": 5,
+        "min_words_per_line": 3,
+        "terminal_chars": [
+          ".",
+          "!",
+          "?",
+          "\"",
+          "\u201d"
+        ]
+      },
+      "dup_ngram_char_frac": {
+        "10": 0.1,
+        "5": 0.15,
+        "6": 0.14,
+        "7": 0.13,
+        "8": 0.12,
+        "9": 0.11
+      },
+      "english": {
+        "min_ascii_frac": 0.9,
+        "min_latin_frac": 0.95,
+        "min_letters": 100,
+        "min_stopword_frac": 0.2
+      },
+      "exempt": {
+        "fenced_code": true,
+        "html_code": false,
+        "indented_code": false,
+        "math": false,
+        "min_prose_words": 20
+      },
+      "fineweb": {
+        "enabled": true,
+        "max_char_dup_ratio": 0.01,
+        "max_newline_ratio": 0.3,
+        "max_short_line_ratio": 0.67,
+        "min_line_punct_ratio": 0.12,
+        "short_line_len": 30
+      },
+      "max_dup_line_char_frac": 0.2,
+      "max_dup_line_frac": 0.3,
+      "max_dup_para_char_frac": 0.2,
+      "max_dup_para_frac": 0.3,
+      "max_mean_word_len": 10.0,
+      "max_words": 100000,
+      "min_alpha_word_frac": 0.8,
+      "min_words": 50,
+      "top_ngram_char_frac": {
+        "2": 0.2,
+        "3": 0.18,
+        "4": 0.16
+      }
+    },
+    "wiki": {
+      "max_words": 500000,
+      "min_words": 30
+    }
+  },
+  "schema": "orrery-prose-quality-v1"
+}
