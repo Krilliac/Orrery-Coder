@@ -2457,6 +2457,7 @@ class PinnedShardLoader:
         # current epoch's permuted layout (stream start of each permuted document is ``_perm_end - _perm_len``).
         self._doc_starts: np.ndarray | None = None
         self._doc_lens: np.ndarray | None = None
+        self._head_is_fragment = False  # the slice starts mid-document (no bos at slice offset 0); see _build_doc_index
         self._perm_key: tuple[int, int] | None = None
         self._perm_src: np.ndarray | None = None
         self._perm_len: np.ndarray | None = None
@@ -2525,11 +2526,14 @@ class PinnedShardLoader:
         """Positions that forbid rewriting their segment under a loss mask (``None`` without one).
 
         A segment with an unsupervised (mask 0) token is skipped, and so is a segment this row cuts (it starts without
-        ``bos_id`` or ends without ``eos_id``), because its unsupervised part may lie outside the row.
+        ``bos_id`` or ends without ``eos_id``), because its unsupervised part may lie outside the row. A segment's own
+        leading ``bos_id`` does not count: ``apply_fim_row`` keeps it in place, and the mid-train builder writes every
+        document's delimiter with mask 0, so counting it would block FIM for every such document.
         """
         if self.loss_mask_sidecar is None:
             return None
         flags = self._side_bufs[self.loss_mask_sidecar].reshape(self.batch_size, self.seq_len)[r, : row.shape[0]] == 0
+        flags[row == self.bos_id] = False  # every bos starts its own segment and is never moved by the rewrite
         if int(row[0]) != self.bos_id:
             flags[0] = True
         if self.eos_id is not None and int(row[-1]) != self.eos_id:
@@ -2637,6 +2641,11 @@ class PinnedShardLoader:
         starts = np.unique(np.concatenate(found))  # sorted, 0 always present (head is its own unit)
         self._doc_starts = starts
         self._doc_lens = np.diff(np.append(starts, np.int64(self.shard_len)))
+        # With world_size > 1 the slice can start mid-document: the head unit then has no leading bos and is the tail
+        # of a document another worker holds. Best-fit packing treats it as a continuation (it heads its own row).
+        head = np.zeros(1, dtype=np.int64)
+        self._read_linear(0, 1, head)
+        self._head_is_fragment = int(head[0]) != int(self.bos_id)
 
     def _ensure_perm(self) -> None:
         key = (self._epoch, self.epoch_seed)
@@ -2754,10 +2763,12 @@ class PinnedShardLoader:
         lens: list[int] = []
         cont: list[bool] = []  # chunk continues a split document (no leading bos): must head its row
         for src, ln in zip(self._perm_src[lo:hi].tolist(), self._perm_len[lo:hi].tolist()):
+            # the slice-head unit (src 0) of a slice that starts mid-document has no bos even at off 0
+            head_frag = src == 0 and self._head_is_fragment
             for off in range(0, ln, self.seq_len):
                 starts.append(src + off)
                 lens.append(min(self.seq_len, ln - off))
-                cont.append(off > 0)
+                cont.append(off > 0 or head_frag)
         # continuation chunks first (each heads a fresh row), then the rest longest-first into the leftover space
         order = np.lexsort((-np.asarray(lens, dtype=np.int64), ~np.asarray(cont, dtype=bool))).tolist()
         rows: list[list[tuple[int, int]]] = []

@@ -266,3 +266,66 @@ def test_midtrain_loader_labels_exact_under_pack_and_manifest_sidecars(tmp_path)
             assert ((y == -100) == (m == 0)).all()
             assert (y[m == 1] == x[m == 1]).all()
         assert saw_pad
+
+
+def _midtrain_fim_loader(out, man, pack: bool) -> PinnedShardLoader:
+    from orrery.data_pipeline import sidecar_specs_from_manifest
+    paths = [out / r["filename"] for r in man["shards"]["train_shards"]]
+    kw = dict(pack_mode="best_fit", pack_buffer_docs=6, pad_id=3) if pack else {}
+    return PinnedShardLoader(paths, seq_len=64, batch_size=2, pin_memory=False, allow_epochs=True, bos_id=15,
+                             eos_id=2, fim_rate=1.0, fim_ids=(10, 11, 12), manifest_kind=man["kind"],
+                             sidecars=sidecar_specs_from_manifest(man, out), loss_mask_sidecar="lossmask", **kw)
+
+
+def _midtrain_segments(row: np.ndarray) -> list[tuple[int, int]]:
+    cuts = np.flatnonzero(row == 15).tolist()
+    if not cuts or cuts[0] != 0:
+        cuts.insert(0, 0)
+    return list(zip(cuts, cuts[1:] + [row.shape[0]]))
+
+
+@pytest.mark.parametrize("pack", [False, True])
+def test_midtrain_fully_supervised_docs_get_fim_despite_their_context_doc_start(tmp_path, pack):
+    """The builder writes each document's own delimiter (doc-start, ``bos_id``) with mask 0; that delimiter is never
+    rewritten, so it must not count as unsupervised content that blocks FIM for its document."""
+    docs = [[S("fully supervised body text, document " + str(i))] for i in range(40)]
+    man = M.build(tmp_path / "mid", docs, docs[:3], TM.encode, tokenizer_json_sha256="0" * 64,
+                  tokenizer_dir_rel="../t", vocab_size=512, shard_tokens=400)
+    n_sent = 0
+    with _midtrain_fim_loader(tmp_path / "mid", man, pack) as ld:
+        for _ in range(50):
+            x, y, s = ld.next_batch("cpu")
+            xs, m = x.numpy(), s["lossmask"].numpy()
+            inserted = np.isin(xs, (10, 11, 12))
+            n_sent += int(inserted.sum())
+            assert (m[inserted] == 1).all(), "inserted sentinels are supervised (fill_inserted=1)"
+            assert ((y == -100) == (s["lossmask"] == 0)).all()
+            assert (m[xs == 15] == 0).all(), "the doc-start stays in place as context"
+    assert n_sent > 0, "fim_rate=1.0 over fully supervised documents must produce FIM sentinels"
+
+
+@pytest.mark.parametrize("pack", [False, True])
+def test_midtrain_segment_with_unsupervised_content_is_never_fim_rewritten(tmp_path, pack):
+    """Mixed set: half the documents carry real mask-0 context; FIM happens, but never inside those documents."""
+    docs = [
+        [S("context the model must not learn " + str(i) + "\n", supervised=False), S("answer text " + str(i))]
+        if i % 2 else [S("fully supervised body text, document " + str(i))]
+        for i in range(40)
+    ]
+    man = M.build(tmp_path / "mid", docs, docs[:3], TM.encode, tokenizer_json_sha256="0" * 64,
+                  tokenizer_dir_rel="../t", vocab_size=512, shard_tokens=400)
+    saw_fim = saw_masked = 0
+    with _midtrain_fim_loader(tmp_path / "mid", man, pack) as ld:
+        for _ in range(50):
+            x, _, s = ld.next_batch("cpu")
+            for row, mrow in zip(x.numpy(), s["lossmask"].numpy()):
+                real = row != 3 if pack else np.ones(row.shape[0], dtype=bool)
+                row, mrow = row[real], mrow[real]
+                for a, b in _midtrain_segments(row):
+                    body0 = a + 1 if row[a] == 15 else a  # the segment's own doc-start is context by design
+                    fimmed = bool(np.isin(row[a:b], (10, 11, 12)).any())
+                    saw_fim += int(fimmed)
+                    if (mrow[body0:b] == 0).any():
+                        saw_masked += 1
+                        assert not fimmed, f"a segment with unsupervised content was FIM-rewritten: {row[a:b].tolist()}"
+    assert saw_fim > 0 and saw_masked > 0

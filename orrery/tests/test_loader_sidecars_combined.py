@@ -612,6 +612,26 @@ def test_pack_continuation_chunks_only_head_a_row(shards, seed):
     assert n_cont > 0, "the fixture must exercise split documents (PSEQ is shorter than the longest document)"
 
 
+@pytest.mark.parametrize("rank,world", [(0, 1), (1, 2), (0, 3), (1, 3), (2, 3), (1, 4), (3, 4)])
+def test_pack_slice_head_fragment_never_follows_another_document(shards, rank, world):
+    """With world_size > 1 a worker slice can start mid-document: that head fragment has no <bos>, so it must head its
+    row like any continuation chunk; best-fit would otherwise put it after another document's <eos>, and the
+    intra-document mask (doc id = running count of <bos>) would merge the two documents."""
+    with _pk_loader(shards, 0, batch=1, allow_epochs=False, rank=rank, world=world, pack_buffer_docs=10_000) as ld:
+        xs, _, _ = _drain_epoch(ld)
+    x = np.concatenate(xs)
+    for row in x:
+        real = row[row != PAD]
+        after_eos = real[1:][real[:-1] == EOS]
+        assert (after_eos == BOS).all(), f"rank {rank}/{world}: non-<bos> unit after an <eos>: {row.tolist()}"
+        doc_ids = np.cumsum(real == BOS)  # what the model's intra-document mask computes
+        for d in np.unique(doc_ids):
+            seg = real[doc_ids == d]
+            eos_at = np.flatnonzero(seg == EOS)
+            assert eos_at.size <= 1 and (eos_at.size == 0 or eos_at[0] == seg.size - 1), (rank, world, row.tolist())
+            assert int((seg >= 1000).sum()) <= 1, f"one mask segment holds two document ids: {row.tolist()}"
+
+
 def test_pack_pad_share_is_small_and_better_than_tiny_buffers(shards):
     def share(buffer_docs: int) -> float:
         with _pk_loader(shards, 1, batch=1, allow_epochs=False, pack_buffer_docs=buffer_docs) as ld:
