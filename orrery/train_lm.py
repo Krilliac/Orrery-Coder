@@ -846,11 +846,76 @@ def training_device_name(device: torch.device) -> str:
     return str(device)
 
 
-def training_autocast(device: torch.device):
-    """Use BF16 on CUDA/ROCm and eager FP32 on the other supported backends."""
+def training_autocast(device: torch.device, *, cache_enabled: bool = True, cpu_bf16: bool = False):
+    """Use BF16 on CUDA/ROCm and eager FP32 on the other supported backends.
+
+    ``cache_enabled=False`` stops autocast keeping a bf16 copy of every weight it casts for the whole forward. Under
+    gradient checkpointing those copies are dead weight (each block recomputes its own casts in backward), so turning
+    the cache off saves about 1.7 GiB at 20 layers (design doc 1.3). The cast values are the same, so loss and
+    gradients are numerically identical. ``cpu_bf16`` opts the CPU into bf16 autocast (tests only; training on CPU
+    stays fp32)."""
     if device.type == "cuda":
-        return torch.autocast("cuda", dtype=torch.bfloat16)
+        return torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=cache_enabled)
+    if device.type == "cpu" and cpu_bf16:
+        return torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=cache_enabled)
     return contextlib.nullcontext()
+
+
+def resolve_ns_bucket_bytes(mib: int | None, total_params: int) -> int | None:
+    """``--ns-bucket-mib`` -> bytes for ``HybridMuonAdamW(ns_bucket_bytes=...)``; None = uncapped. Auto (None) caps at
+    512 MiB from 500M parameters up, where the uncapped shape buckets grow to several GiB (design doc 1.3)."""
+    if mib is None:
+        return 512 * 2**20 if total_params >= 500_000_000 else None
+    if mib < 0:
+        raise ValueError(f"--ns-bucket-mib must be >= 0, got {mib}")
+    return None if mib == 0 else mib * 2**20
+
+
+def raise_dynamo_recompile_limit(n_blocks: int) -> int:
+    """Make torch._dynamo's per-code-object recompile limit cover every transformer block; returns the limit in force.
+
+    Every compiled block receives its own Python-int ``slot_idx``, which dynamo guards on, and all blocks share one
+    ``OrreryBlock.forward`` code object. Each distinct slot_idx is a recompile of that code object, so the default
+    ``recompile_limit`` of 8 lets only the first 8 blocks compile; at 20 layers the other 12 silently fall back to
+    eager (warning at the 9th block). The limit
+    is raised to ``n_blocks + 8`` (headroom for a few genuine shape recompiles) and never lowered."""
+    import torch._dynamo.config as dyn_cfg
+
+    name = "recompile_limit" if hasattr(dyn_cfg, "recompile_limit") else "cache_size_limit"
+    wanted = int(n_blocks) + 8
+    current = int(getattr(dyn_cfg, name))
+    if wanted > current:
+        setattr(dyn_cfg, name, wanted)
+        current = wanted
+    if hasattr(dyn_cfg, "accumulated_recompile_limit"):
+        acc_name = "accumulated_recompile_limit"
+    else:
+        acc_name = "accumulated_cache_size_limit"
+    if hasattr(dyn_cfg, acc_name) and int(getattr(dyn_cfg, acc_name)) < 8 * current:
+        setattr(dyn_cfg, acc_name, 8 * current)
+    return current
+
+
+def apply_selective_checkpoint(model: torch.nn.Module, every: int) -> list[int]:
+    """Keep activations (no checkpoint) for every ``every``-th block; checkpoint the rest. Returns the un-checkpointed
+    block indices (flat order prelude, trunk, coda).
+
+    The decision lives in ``OrreryModel._run_block``, so the model must expose
+    ``set_checkpoint_skip_layers(indices: set[int])``. This refuses (rather than silently checkpointing everything)
+    when it does not."""
+    if int(every) < 1:
+        raise ValueError(f"--grad-checkpoint-every must be >= 1, got {every}")
+    inner = getattr(unwrap_model(model), "model", None)
+    setter = getattr(inner, "set_checkpoint_skip_layers", None)
+    if setter is None:
+        raise ValueError(
+            "--grad-checkpoint-every needs model support (OrreryModel.set_checkpoint_skip_layers), which this "
+            "modeling_orrery.py does not have yet; drop the flag to checkpoint every layer"
+        )
+    n = sum(len(g) for g in (inner.prelude, inner.trunk, inner.coda))
+    skip = {i for i in range(n) if int(every) > 1 and (i + 1) % int(every) == 0}
+    setter(skip)
+    return sorted(skip)
 
 
 def validate_device_options(args: argparse.Namespace, device: torch.device) -> None:
@@ -2337,6 +2402,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--engram-lr", type=float, default=None)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--no-batched-ns", action="store_true", help="Disable shape-batched Newton-Schulz in Muon")
+    parser.add_argument(
+        "--ns-bucket-mib", type=int, default=None, metavar="MIB",
+        help="Cap the fp32 bytes of matrices stacked per batched Newton-Schulz call (exact: same math, smaller "
+             "transient). Default: 512 MiB when the model has >= 500M parameters, else uncapped; 0 = uncapped.",
+    )
     parser.add_argument("--compile-ns", action="store_true", help="Enable torch.compile on Newton-Schulz in Muon")
     parser.add_argument(
         "--normuon",
@@ -2417,6 +2487,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--logit-softcap", type=float, default=None, help="Override logit softcap (0.0 for GGUF/Sonder-Inference native)")
     parser.add_argument("--export-gguf", choices=["f32", "f16", "bf16"], default=None, help="Automatically export a GGUF file after training")
     parser.add_argument("--grad-checkpoint", action="store_true")
+    parser.add_argument(
+        "--grad-checkpoint-every", type=int, default=1, metavar="K",
+        help="With --grad-checkpoint: leave every K-th block un-checkpointed (spends ~322 MiB per kept 1B block to "
+             "save recompute; 1 = checkpoint all). Needs OrreryModel.set_checkpoint_skip_layers.",
+    )
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA (per block by default; see --compile-mode)")
     parser.add_argument(
         "--compile-mode",
@@ -3575,6 +3650,11 @@ def _main_body(
             model.activation_checkpointing_enable()
         else:
             model.gradient_checkpointing_enable()
+        if getattr(args, "grad_checkpoint_every", 1) > 1:
+            kept = apply_selective_checkpoint(model, args.grad_checkpoint_every)
+            print(f"Selective checkpointing: {len(kept)} blocks keep activations (every {args.grad_checkpoint_every}th)", flush=True)
+    elif getattr(args, "grad_checkpoint_every", 1) != 1:
+        raise ValueError("--grad-checkpoint-every needs --grad-checkpoint")
 
     fp8_converted = 0
     if args.fp8 and device.type == "cuda":
@@ -3616,7 +3696,8 @@ def _main_body(
 
     if args.compile and device.type == "cuda" and args.compile_mode == "blocks":
         # Compile individual transformer blocks cleanly so CPU-offloaded Engram stays graph-break-free
-        _compile_blocks(model)
+        _n_compiled = _compile_blocks(model)
+        raise_dynamo_recompile_limit(_n_compiled)
         print("torch.compile enabled on GPU blocks (dynamic=False)", flush=True)
 
     p_summary = model.parameter_summary()
@@ -3643,6 +3724,7 @@ def _main_body(
             weight_decay=args.weight_decay,
             engram_lr=args.engram_lr,
             batched_ns=not args.no_batched_ns,
+            ns_bucket_bytes=resolve_ns_bucket_bytes(getattr(args, "ns_bucket_mib", None), int(p_summary["total_params"])),
             compile_ns=args.compile_ns,
             **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
@@ -3678,6 +3760,8 @@ def _main_body(
                 "--compile-mode model cannot compile a CPU-offloaded Engram table (graph breaks); use "
                 "--compile-mode blocks or --engram-mode gpu/off"
             )
+        _inner = unwrap_model(model).model
+        raise_dynamo_recompile_limit(len(_inner.prelude) + len(_inner.trunk) + len(_inner.coda))
         train_model = torch.compile(train_model, dynamic=False)
         print("torch.compile enabled on the whole model (dynamic=False)", flush=True)
 
@@ -4552,7 +4636,7 @@ def _main_body(
                         else contextlib.nullcontext()
                     )
                     with sync_ctx:
-                        with training_autocast(device):
+                        with training_autocast(device, cache_enabled=not args.grad_checkpoint):
                             out = train_model(input_ids=x, labels=y)
                             if token_weighted:
                                 # A micro-batch's loss is a mean over its supervised targets, so weigh it by that count
