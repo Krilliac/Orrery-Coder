@@ -317,7 +317,8 @@ def eval_joined_step0(model: Any, spec: Mapping[str, Any], ctx: Any, device: Any
 
     seq_len = int(spec["seq_len"])
     cpu_rng = torch.get_rng_state()
-    cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    on_cuda = torch.device(device).type == "cuda"
+    cuda_rng = torch.cuda.get_rng_state_all() if on_cuda and torch.cuda.is_available() else None
     model.to(device)
     model.eval()
     try:
