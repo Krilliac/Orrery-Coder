@@ -560,14 +560,15 @@ def _pk_loader(paths, seed=0, *, batch=2, allow_epochs=True, rank=0, world=1, ma
     )
 
 
-def _drain_epoch(ld: PinnedShardLoader):
+def _drain_epoch(ld: PinnedShardLoader, max_batches: int = 100_000):
     xs, ys, es = [], [], []
-    while True:
+    for _ in range(max_batches):  # bounded: an allow_epochs=True loader never raises EpochWrapError (F100)
         try:
             x, y, side = ld.next_batch("cpu")
         except EpochWrapError:
             return xs, ys, es
         xs.append(x.numpy().copy()); ys.append(y.numpy().copy()); es.append(side["echo"].numpy().copy())
+    raise AssertionError(f"no EpochWrapError after {max_batches} batches; was the loader built with allow_epochs=False?")
 
 
 from orrery.data_pipeline import EpochWrapError  # noqa: E402
@@ -675,3 +676,166 @@ def test_pack_wrap_error_leaves_state_unchanged_and_set_shape_guard(shards):
 def test_concat_default_still_matches_baseline_after_pack(shards):
     assert batch_hash(plain_batches(shards, 2, **GOLDEN_CONFIGS["plain"])) == GOLDEN["plain/2"]
     assert batch_hash(plain_batches(shards, 0, **GOLDEN_CONFIGS["doc_shuffle"])) == GOLDEN["doc_shuffle/0"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Failure paths and contracts other lanes rely on (added by the test-author pass)
+# ---------------------------------------------------------------------------------------------------------------
+from orrery.data_pipeline import sidecar_specs_from_manifest  # noqa: E402
+
+
+def test_sidecar_spec_validation(tmp_path):
+    f = tmp_path / "a.bin"
+    f.write_bytes(b"\x00")
+    with pytest.raises(ValueError, match="at least one file"):
+        SidecarSpec([])
+    with pytest.raises(ValueError, match="sha256 has 2 entries for 1 files"):
+        SidecarSpec([f], sha256=["0" * 64, "1" * 64])
+    with pytest.raises(ValueError, match="dtype must be 'uint8'"):
+        SidecarSpec([f], dtype="uint16")
+    for name in ("fill_inserted", "fill_pad"):
+        for bad in (-1, 256):
+            with pytest.raises(ValueError, match=f"{name} must fit uint8"):
+                SidecarSpec([f], **{name: bad})
+    ok = SidecarSpec(f, fill_inserted=255, fill_pad=0)  # a bare path is accepted and normalised to a tuple
+    assert ok.paths == (f.resolve(),) and ok.fill_inserted == 255
+
+
+def test_sidecar_open_refusals(shards):
+    side = write_echo_sidecars(shards)
+    kw = dict(seq_len=SEQ, batch_size=BATCH, pin_memory=False)
+    with pytest.raises(ValueError, match="not a hex digest"):
+        PinnedShardLoader(shards, sidecars={"echo": SidecarSpec(side, sha256=["Z" * 64] * len(side))}, **kw)
+    with pytest.raises(ValueError, match="not a hex digest"):
+        PinnedShardLoader(shards, sidecars={"echo": SidecarSpec(side, sha256=["ab"] * len(side))}, **kw)
+    missing = list(side)
+    missing[1] = side[1].with_name("nope.bin")
+    with pytest.raises(FileNotFoundError):
+        PinnedShardLoader(shards, sidecars={"echo": SidecarSpec(missing)}, **kw)
+    with pytest.raises(ValueError, match="non-empty strings"):
+        PinnedShardLoader(shards, sidecars={"": SidecarSpec(side)}, **kw)
+    with pytest.raises(TypeError, match="must be a SidecarSpec"):
+        PinnedShardLoader(shards, sidecars={"echo": side}, **kw)
+
+
+def test_sidecar_sha_is_recorded_and_changes_with_content(shards):
+    side = write_echo_sidecars(shards)
+    kw = dict(seq_len=SEQ, batch_size=BATCH, pin_memory=False)
+    with PinnedShardLoader(shards, sidecars={"echo": SidecarSpec(side)}, **kw) as a:
+        sha_a = dict(a.sidecar_sha256)
+        assert a.sidecar_names == ("echo",) and a.state_dict()["sidecars"] == sha_a
+    with PinnedShardLoader(shards, sidecars={"echo": SidecarSpec(side)}, **kw) as b:
+        assert dict(b.sidecar_sha256) == sha_a, "the digest is deterministic"
+    side[1].write_bytes(bytes([side[1].read_bytes()[0] ^ 1]) + side[1].read_bytes()[1:])
+    with PinnedShardLoader(shards, sidecars={"echo": SidecarSpec(side)}, **kw) as c:
+        assert dict(c.sidecar_sha256) != sha_a
+
+
+def _manifest_for(shards: list[Path], side: list[Path], **fills) -> dict:
+    return {
+        "shards": {"train_shards": [{"filename": p.name} for p in shards]},
+        "sidecars": {"echo": {"train_shards": [
+            {"filename": q.name, "sha256": hashlib.sha256(q.read_bytes()).hexdigest()} for q in side], **fills}},
+    }
+
+
+def test_sidecar_specs_from_manifest_contract(shards):
+    side = write_echo_sidecars(shards)
+    m = _manifest_for(shards, side, fill_inserted=7, fill_pad=9)
+    specs = sidecar_specs_from_manifest(m, shards[0].parent)
+    assert set(specs) == {"echo"} and specs["echo"].fill_inserted == 7 and specs["echo"].fill_pad == 9
+    assert specs["echo"].sha256 == tuple(r["sha256"] for r in m["sidecars"]["echo"]["train_shards"])
+    with PinnedShardLoader(shards, seq_len=SEQ, batch_size=BATCH, pin_memory=False, sidecars=specs) as ld:
+        x, y, s = ld.next_batch("cpu")
+        assert np.array_equal(s["echo"].numpy(), echo_of(x.numpy()))
+    assert sidecar_specs_from_manifest({"shards": m["shards"]}, shards[0].parent) == {}, "no table, no sidecars"
+    short = _manifest_for(shards, side)
+    short["sidecars"]["echo"]["train_shards"].pop()
+    with pytest.raises(ValueError, match="lists 1 files for 2 train shards"):
+        sidecar_specs_from_manifest(short, shards[0].parent)
+    for evil in ("../x.bin", "sub/x.bin", "\\\\host\\share\\x.bin", "C:x.bin", ".."):
+        bad = _manifest_for(shards, side)
+        bad["sidecars"]["echo"]["train_shards"][0]["filename"] = evil
+        with pytest.raises(Exception):
+            sidecar_specs_from_manifest(bad, shards[0].parent)
+
+
+def test_loader_constructor_argument_refusals(shards):
+    kw = dict(seq_len=SSEQ, batch_size=SBATCH, pin_memory=False)
+    with pytest.raises(ValueError, match="fim_mode"):
+        PinnedShardLoader(shards, fim_mode="bogus", **kw)
+    for bad in (-0.01, 1.01):
+        with pytest.raises(ValueError, match="fim_ast_fraction"):
+            PinnedShardLoader(shards, fim_ast_fraction=bad, **kw)
+    with pytest.raises(ValueError, match="pack_buffer_docs"):
+        PinnedShardLoader(shards, pack_mode="best_fit", pack_buffer_docs=0, **kw)
+    with pytest.raises(ValueError, match="pad_id"):
+        PinnedShardLoader(shards, pack_mode="best_fit", pad_id=70000, **kw)
+
+
+def test_apply_fim_row_ast_argument_refusals():
+    row = _doc_row(40, 1)
+    marks = ast_marks_for(row)
+    common = dict(fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS, fim_mode="ast")
+    with pytest.raises(ValueError, match="ast_marks"):
+        apply_fim_row(row, np.random.default_rng(0), **common)
+    with pytest.raises(ValueError, match="same length"):
+        apply_fim_row(row, np.random.default_rng(0), ast_marks=marks[:-1], **common)
+    for bad in (-0.1, 1.5):
+        with pytest.raises(ValueError, match="ast_fraction"):
+            apply_fim_row(row, np.random.default_rng(0), ast_marks=marks, ast_fraction=bad, **common)
+    with pytest.raises(ValueError, match="fim_mode"):
+        apply_fim_row(row, np.random.default_rng(0), fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS, fim_mode="x")
+
+
+def test_ast_fraction_zero_never_uses_a_span_and_fraction_one_with_marks_does():
+    zero, one = {}, {}
+    for trial in range(60):
+        row = _doc_row(48, trial)
+        apply_fim_row(row, np.random.default_rng(trial), fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS, fim_mode="ast",
+                      ast_marks=ast_marks_for(row), ast_fraction=0.0, stats=zero)
+        apply_fim_row(row, np.random.default_rng(trial), fim_rate=1.0, fim_ids=FIM_IDS, eos_id=EOS, fim_mode="ast",
+                      ast_marks=ast_marks_for(row), ast_fraction=1.0, stats=one)
+    assert zero.get("ast_attempts", 0) == 0, zero
+    assert one.get("ast_attempts", 0) == 60 and one.get("ast_fallbacks", 0) == 0, one
+
+
+def test_restore_refuses_changed_ast_and_pack_settings(shards):
+    with _ast_loader(shards) as ld:
+        ld.next_batch("cpu")
+        state = ld.state_dict()
+    with _ast_loader(shards, fim_ast_fraction=0.5) as other:
+        with pytest.raises(ValueError, match="AST FIM setting mismatch"):
+            other.load_state_dict(state)
+    with _ast_loader(shards, fim_mode="random") as other:
+        with pytest.raises(ValueError, match="fim_mode mismatch"):
+            other.load_state_dict(state)
+    with _pk_loader(shards, 0) as pk:
+        pk.next_batch("cpu")
+        pstate = pk.state_dict()
+        assert pstate["pack_mode"] == "best_fit"
+    with _pk_loader(shards, 0, pack_buffer_docs=9) as other:
+        with pytest.raises(ValueError, match="pack_buffer_docs mismatch"):
+            other.load_state_dict(pstate)
+    with _sc_loader(shards) as concat:
+        with pytest.raises(ValueError, match="pack_mode mismatch"):
+            concat.load_state_dict(pstate)
+    neg = dict(pstate, pack_row=-1)
+    with _pk_loader(shards, 0) as pk2:
+        with pytest.raises(ValueError, match="pack_buffer / pack_row must be >= 0"):
+            pk2.load_state_dict(neg)
+
+
+def test_pack_rows_are_exactly_seq_len_with_pad_only_at_row_tails_and_labels_match(shards):
+    with _pk_loader(shards, 1, allow_epochs=False) as ld:
+        xs, ys, es = _drain_epoch(ld)
+    assert xs
+    for x, y, e in zip(xs, ys, es):
+        assert x.shape[1] == PSEQ
+        for xr, yr, er in zip(x, y, e):
+            pad = xr == PAD
+            if pad.any():
+                first = int(np.argmax(pad))
+                assert pad[first:].all(), "padding sits only at the tail of a row"
+                assert (er[pad] == FILL_PAD).all()
+            assert (yr[pad] == -100).all() and (yr[~pad] == xr[~pad]).all()
