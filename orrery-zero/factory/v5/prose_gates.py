@@ -14,18 +14,26 @@ from __future__ import annotations
 
 from typing import Any
 
+from import_external import reuse
 from import_external.framework import Gate, GateResult, Row, RunContext
 from import_external.provenance import config_sha256
 
 from .licence_v5 import LicencePolicyV5
-from .prose_quality import DocResult, ProseConfig, english_check, evaluate_document, split_exempt
+from .prose_quality import DocResult, ProseConfig, evaluate_document, english_for_document
 
 
 def _family(row: Row, ctx: RunContext) -> Any:
     return ctx.extra.get("v5_family") or row.upstream.get("v5_family")
 
 
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
 class ProseHygieneGate(Gate):
+    """Replaces the v4 ``hygiene`` gate for prose families. Runs the integrity parts of
+    ``fetch_multilang_corpus.drop_reason`` that apply to prose (secret scan, malware signatures, size cap with a
+    per-family ``max_bytes``; not its code line-length and alphanumeric rules), then the prose quality rules."""
     id = "hygiene"
 
     def __init__(self, cfg: ProseConfig):
@@ -35,10 +43,18 @@ class ProseHygieneGate(Gate):
         if row.text is None:
             return self.skip("no_text")
         fam = _family(row, ctx)
-        try:
-            res: DocResult = evaluate_document(row.text, str(fam), self.cfg)
-        except KeyError:
+        if fam not in self.cfg.families():
             return self.quarantine("unknown_family", family=fam)
+        p = self.cfg.profile(fam)
+        t = row.text
+        if len(t) > p["max_bytes"] or _utf8_len(t) > p["max_bytes"]:
+            return self.drop("too_large")
+        fm = reuse.fm
+        if fm._SECRET_RE.search(t):
+            return self.drop("secret")
+        if fm._MALWARE_RE.search(t):
+            return self.drop("malware_signature")
+        res: DocResult = evaluate_document(t, str(fam), self.cfg)
         if not res.keep:
             return self.drop(res.reason, **{k: v for k, v in res.stats.items() if k in ("family", "words_total")})
         if res.text != row.text:
@@ -48,8 +64,8 @@ class ProseHygieneGate(Gate):
 
 
 class ProseEnglishGate(Gate):
-    """English is also decided inside ``evaluate_document``; this gate records the metrics and sets the pass bit
-    for chains that run the English check at its own position."""
+    """Same English verdict as ``evaluate_document`` (shared exemption and code-dominant logic); records the metrics
+    and sets the pass bit for chains that run the English check at its own position."""
     id = "english"
 
     def __init__(self, cfg: ProseConfig):
@@ -59,12 +75,9 @@ class ProseEnglishGate(Gate):
         if row.text is None:
             return self.skip("no_text")
         fam = _family(row, ctx)
-        try:
-            p = self.cfg.profile(str(fam))
-        except KeyError:
+        if fam not in self.cfg.families():
             return self.quarantine("unknown_family", family=fam)
-        prose, _ = split_exempt(row.text, p["exempt"])
-        ok, reason, st = english_check(prose, p["english"])
+        ok, reason, st = english_for_document(row.text, self.cfg.profile(fam))
         row.upstream["english"] = st
         if reason == "unjudged":
             row.tags.add("english_unjudged")
@@ -96,9 +109,9 @@ class ProseLicenceGate(Gate):
             if d.decision == "quarantine":
                 return self.quarantine("licence_unknown", id=d.canonical)
         for d in decisions:
-            fields = self.policy.required_fields(d.cls)
-            if fields and not any(row.upstream.get(f) or meta.get(f) for f in fields):
-                return self.quarantine("attribution_missing", cls=d.cls, need_any_of=fields)
+            for group in self.policy.required_groups(d.cls):
+                if not any(row.upstream.get(f) or meta.get(f) for f in group):
+                    return self.quarantine("attribution_missing", cls=d.cls, need_any_of=group)
         classes = sorted({d.cls for d in decisions})
         meta["licence_class"] = classes[0] if len(classes) == 1 else classes
         meta["attribution_required"] = any(d.attribution_required for d in decisions)

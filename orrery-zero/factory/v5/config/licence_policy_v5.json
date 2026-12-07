@@ -2,7 +2,18 @@
   "classes": {
     "attribution": {
       "attribution_required": true,
-      "decision": "allow"
+      "decision": "allow",
+      "require_groups": [
+        [
+          "url",
+          "source_url"
+        ],
+        [
+          "upstream_id",
+          "source_id",
+          "doc_id"
+        ]
+      ]
     },
     "copyleft": {
       "attribution_required": false,
@@ -23,11 +34,16 @@
     "share_alike_text": {
       "attribution_required": true,
       "decision": "allow",
-      "require_any_of": [
-        "url",
-        "source_url",
-        "upstream_id",
-        "id"
+      "require_groups": [
+        [
+          "url",
+          "source_url"
+        ],
+        [
+          "upstream_id",
+          "source_id",
+          "doc_id"
+        ]
       ]
     },
     "unknown": {
@@ -35,6 +51,6 @@
       "decision": "quarantine"
     }
   },
-  "normalizer_version": "1",
+  "normalizer_version": "2",
   "schema": "orrery-licence-policy-v5"
 }
