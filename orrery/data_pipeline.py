@@ -35,9 +35,10 @@ import sys
 import tempfile
 import time
 import warnings
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Iterator, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -1916,6 +1917,150 @@ class EpochWrapError(RuntimeError):
     """Raised when a loader reaches the end of its data and ``allow_epochs`` is False."""
 
 
+FIM_MODES = ("random", "ast")
+MIDTRAIN_STRUCTURED_KIND = "midtrain-structured"
+DEFAULT_AST_MAX_SPAN = 512  # tokens; longest span an AST FIM cut may use as the middle
+PACK_MODES = ("concat", "best_fit")
+AST_START_MASK = 0x07  # bits 0-2 of an AST-span sidecar byte: kind (1..7) of the span that STARTS at this token
+AST_END_SHIFT = 3  # bits 3-5: kind (1..7) of the span that ENDS at this token (inclusive)
+# bit 6 marks the first code token of a document and bit 7 a token of a parsed document (builder bookkeeping).
+
+
+def ast_spans_in_marks(marks: np.ndarray) -> list[tuple[int, int]]:
+    """Matched ``(start, end_exclusive)`` spans (relative to ``marks``) of an AST-span sidecar byte row.
+
+    A start mark pushes ``(kind, position)``; an end mark of the same kind as the stack top pops it and yields the
+    span ``[start, end + 1)``. An end mark that does not match the stack top (its start lies outside the row or the
+    marks were cut by a chunk boundary) and a start that never closes are ignored. A token that carries both a
+    start and an end of one kind is a one-token span. Spans covering the whole of ``marks`` are dropped (nothing
+    would remain for prefix and suffix). Returned in closing order, so it is deterministic.
+    """
+    n = int(marks.shape[0])
+    hit = np.flatnonzero((marks & 0x3F) != 0)
+    stack: list[tuple[int, int]] = []
+    spans: list[tuple[int, int]] = []
+    for pos in hit.tolist():
+        m = int(marks[pos])
+        start_kind = m & AST_START_MASK
+        end_kind = (m >> AST_END_SHIFT) & AST_START_MASK
+        if start_kind:
+            stack.append((start_kind, pos))
+        if end_kind and stack and stack[-1][0] == end_kind:
+            _, st = stack.pop()
+            if not (st == 0 and pos + 1 == n):
+                spans.append((st, pos + 1))
+    return spans
+
+
+def sidecar_specs_from_manifest(
+    manifest: Mapping[str, Any], shard_dir: str | Path, *, verify: bool = True
+) -> dict[str, SidecarSpec]:
+    """``SidecarSpec`` per entry of a shard manifest's ``sidecars`` table, digests pinned from the manifest.
+
+    ``manifest["sidecars"][name]`` is ``{"train_shards": [{"filename", "sha256"}, ...], "fill_inserted": int,
+    "fill_pad": int}`` in train-shard order (written by ``build_midtrain_shards``; ``sidecar_specs_from_ast_report``
+    builds the same table from ``build_ast_spans``'s ``ast_spans.json``); the files live in ``shard_dir``. A table
+    whose file count differs from the train shard count refuses.
+
+    ``verify=True`` (default) hashes every sidecar file and refuses a mismatch with the pinned digest:
+    ``verify_manifest`` does not look at the ``sidecars`` table, and the loader trusts a pinned digest, so this is the
+    point where a corrupted or swapped mask is caught on a fresh run. Pass ``verify=False`` only when the caller has
+    hashed the files itself.
+    """
+    base = Path(shard_dir)
+    n_train = len(manifest_train_shards(dict(manifest)))
+    out: dict[str, SidecarSpec] = {}
+    for name, entry in (manifest.get("sidecars") or {}).items():
+        files = entry.get("train_shards")
+        if not isinstance(files, list) or len(files) != n_train:
+            raise ValueError(f"manifest sidecar {name!r} lists {None if files is None else len(files)} files for {n_train} train shards")
+        for rec in files:
+            require_plain_shard_name(rec.get("filename"), base / "manifest.json")
+        if verify:
+            for rec in files:
+                path = base / rec["filename"]
+                if not path.is_file():
+                    raise FileNotFoundError(f"manifest sidecar {name!r} file not found: {path}")
+                got = compute_file_sha256(path)
+                if got != rec["sha256"]:
+                    raise ValueError(
+                        f"manifest sidecar {name!r} file {path} has sha256 {got} but the manifest pins {rec['sha256']}"
+                    )
+        out[name] = SidecarSpec(
+            [base / rec["filename"] for rec in files],
+            sha256=[rec["sha256"] for rec in files],
+            fill_inserted=int(entry.get("fill_inserted", 0)),
+            fill_pad=int(entry.get("fill_pad", 0)),
+            verified=bool(verify),
+        )
+    return out
+
+
+def sidecar_specs_from_ast_report(
+    report_path: str | Path, manifest: Mapping[str, Any], *, name: str = "ast", verify: bool = True
+) -> dict[str, SidecarSpec]:
+    """``{name: SidecarSpec}`` for the AST-span sidecars ``build_ast_spans`` wrote next to ``ast_spans.json``.
+
+    The report's ``sidecars`` list (one record per train shard: ``filename``, ``shard``, ``sha256``) is checked
+    against ``manifest``'s train shard list (same count, same file names in order) and turned into the table
+    ``sidecar_specs_from_manifest`` reads; the ``.astb`` files live next to the report. ``fill_inserted`` and
+    ``fill_pad`` are 0 (an inserted FIM sentinel or a pad position carries no span mark).
+    """
+    report_path = Path(report_path)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    recs = report.get("sidecars")
+    shards = manifest_train_shards(dict(manifest))
+    if not isinstance(recs, list) or len(recs) != len(shards):
+        raise ValueError(f"{report_path} lists {None if recs is None else len(recs)} sidecars for {len(shards)} train shards")
+    for rec, shard in zip(recs, shards):
+        if rec.get("shard") != shard.get("filename"):
+            raise ValueError(f"{report_path}: sidecar {rec.get('filename')!r} was built for shard {rec.get('shard')!r}, manifest has {shard.get('filename')!r}")
+        if rec.get("shard_sha256") is not None and shard.get("sha256") is not None and rec["shard_sha256"] != shard["sha256"]:
+            raise ValueError(f"{report_path}: sidecar {rec.get('filename')!r} was built from a different shard than the manifest's {shard.get('filename')!r}")
+    table = {"sidecars": {name: {
+        "train_shards": [{"filename": r["filename"], "sha256": r["sha256"]} for r in recs],
+        "fill_inserted": 0,
+        "fill_pad": 0,
+    }}}
+    return sidecar_specs_from_manifest({**dict(manifest), **table}, report_path.parent, verify=verify)
+
+
+@dataclass(frozen=True)
+class SidecarSpec:
+    """One per-token sidecar of a shard set: a ``uint8`` array with one byte per token of the matching shard.
+
+    ``paths`` are the sidecar files in shard order (``paths[i]`` holds exactly one byte per token of shard ``i``);
+    ``sha256`` optionally pins each file's digest (hex, same order), else the loader hashes the files itself.
+    ``fill_inserted`` is the value at positions the FIM rewrite inserted (the ``<pre>``/``<suf>``/``<mid>``
+    sentinels have no source token) and ``fill_pad`` the value at padding positions of a best-fit packed row.
+    A pinned ``sha256`` is re-hashed by the loader on open unless ``verified=True`` (set by the manifest helpers, which
+    hash the files when they build the spec). Immutable; safe to share between loaders.
+    """
+
+    paths: tuple[Path, ...]
+    sha256: tuple[str, ...] | None = None
+    dtype: str = "uint8"
+    fill_inserted: int = 0
+    fill_pad: int = 0
+    verified: bool = False
+
+    def __post_init__(self) -> None:
+        raw = (self.paths,) if isinstance(self.paths, (str, os.PathLike)) else tuple(self.paths)
+        if not raw:
+            raise ValueError("SidecarSpec needs at least one file.")
+        object.__setattr__(self, "paths", tuple(Path(p).resolve() for p in raw))
+        if self.sha256 is not None:
+            digests = (self.sha256,) if isinstance(self.sha256, str) else tuple(self.sha256)
+            if len(digests) != len(self.paths):
+                raise ValueError(f"SidecarSpec sha256 has {len(digests)} entries for {len(self.paths)} files.")
+            object.__setattr__(self, "sha256", tuple(str(d) for d in digests))
+        if self.dtype != "uint8":
+            raise ValueError(f"SidecarSpec dtype must be 'uint8', got {self.dtype!r}")
+        for name in ("fill_inserted", "fill_pad"):
+            if not (0 <= int(getattr(self, name)) <= 0xFF):
+                raise ValueError(f"SidecarSpec {name} must fit uint8, got {getattr(self, name)}")
+
+
 def apply_fim_row(
     row: np.ndarray,
     rng: np.random.Generator,
@@ -1926,7 +2071,14 @@ def apply_fim_row(
     bos_id: int = 1,
     eos_id: int | None = 2,
     min_segment: int = 16,
-) -> np.ndarray:
+    return_src_index: bool = False,
+    fim_mode: str = "random",
+    ast_fraction: float = 0.9,
+    ast_max_span: int = DEFAULT_AST_MAX_SPAN,
+    ast_marks: np.ndarray | None = None,
+    stats: dict[str, int] | None = None,
+    no_fim: np.ndarray | None = None,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Fill-in-the-middle rewrite of one token row; the result has the same length and dtype as ``row``.
 
     The row is split into segments, each starting at a ``bos_id`` token (tokens before the first BOS form
@@ -1946,10 +2098,40 @@ def apply_fim_row(
     ``row`` is not modified; when nothing is rewritten ``row`` itself is returned. ``rng`` is consumed in a
     fixed order (one draw per eligible segment, plus the cut points and SPM draw on a rewrite), so a
     per-row seed makes the result deterministic.
+
+    ``return_src_index=True`` returns ``(new_row, src)`` instead, where ``src`` is an int64 array of the row's
+    length holding, for each output position, the index of the input position it was copied from (``-1`` at the
+    ``<pre>``/``<suf>``/``<mid>`` sentinels the rewrite inserted). Any per-token sidecar row is gathered with the
+    same permutation: ``side_out = where(src >= 0, side[src], fill)``. The random stream and the returned tokens
+    are identical with and without the flag.
+
+    ``fim_mode="ast"`` (C2-5) needs ``ast_marks``, the row's AST-span sidecar bytes (a hard error when absent). For
+    each rewritten segment one extra draw decides, with probability ``ast_fraction``, to cut at one uniformly chosen
+    matched AST span of the segment body (see ``ast_spans_in_marks``) of at most ``ast_max_span`` tokens instead of two
+    random cut points (plan C2-5: uniform with a length cap, so a class body of nearly the whole file is never the
+    middle); a segment with no usable span falls back to random cuts. ``stats`` (if given) accumulates ``ast_attempts`` (segments that
+    chose AST) and ``ast_fallbacks`` (of those, the ones without a span). ``fim_mode="random"`` consumes ``rng``
+    exactly as before and is bit-identical.
+
+    ``no_fim`` (C4-4) is a boolean array over the row: a segment containing any ``True`` position is never rewritten
+    and consumes no random draws (a mid-train document with an unsupervised span must keep its layout).
     """
+    if fim_mode not in FIM_MODES:
+        raise ValueError(f"fim_mode must be one of {FIM_MODES}, got {fim_mode!r}")
+    use_ast_mode = fim_mode == "ast"
+    if use_ast_mode:
+        if ast_marks is None:
+            raise ValueError("fim_mode='ast' needs ast_marks (the AST-span sidecar row); none was given")
+        if not (0.0 <= float(ast_fraction) <= 1.0):
+            raise ValueError(f"ast_fraction must be in [0, 1], got {ast_fraction}")
+        if int(ast_max_span) < 1:
+            raise ValueError(f"ast_max_span must be >= 1, got {ast_max_span}")
+        if int(ast_marks.shape[0]) != int(row.shape[0]):
+            raise ValueError("ast_marks must have the same length as row")
     n = int(row.shape[0])
+    track = bool(return_src_index)
     if fim_rate <= 0.0 or n < min_segment:
-        return row
+        return (row, np.arange(n, dtype=np.int64)) if track else row
     pre_id, suf_id, mid_id = (int(t) for t in fim_ids)
     bos_pos = np.flatnonzero(row == bos_id)
     starts = bos_pos.tolist()
@@ -1958,18 +2140,36 @@ def apply_fim_row(
     starts.append(n)
 
     pieces: list[np.ndarray] = []
+    src_all = np.arange(n, dtype=np.int64) if track else None
+    src_pieces: list[np.ndarray] = []
+    minus_one = np.full(1, -1, dtype=np.int64)
     changed = False
     for s, e in zip(starts[:-1], starts[1:]):
         has_bos = int(row[s]) == bos_id
         body_start = s + 1 if has_bos else s
         body_end = e - 1 if (eos_id is not None and e > body_start and int(row[e - 1]) == eos_id) else e
         length = body_end - body_start
-        if length < min_segment or rng.random() >= fim_rate:
+        if length < min_segment or (no_fim is not None and bool(no_fim[s:e].any())) or rng.random() >= fim_rate:
             pieces.append(row[s:e])
+            if track:
+                src_pieces.append(src_all[s:e])
             continue
-        cuts = np.sort(rng.integers(0, length + 1, size=2))
-        a = body_start + int(cuts[0])
-        b = body_start + int(cuts[1])
+        span: tuple[int, int] | None = None
+        if use_ast_mode and rng.random() < ast_fraction:
+            spans = [sp for sp in ast_spans_in_marks(ast_marks[body_start:body_end]) if sp[1] - sp[0] <= ast_max_span]
+            if stats is not None:
+                stats["ast_attempts"] = stats.get("ast_attempts", 0) + 1
+            if spans:
+                span = spans[int(rng.integers(0, len(spans)))]
+            elif stats is not None:
+                stats["ast_fallbacks"] = stats.get("ast_fallbacks", 0) + 1
+        if span is not None:
+            a = body_start + span[0]
+            b = body_start + span[1]
+        else:
+            cuts = np.sort(rng.integers(0, length + 1, size=2))
+            a = body_start + int(cuts[0])
+            b = body_start + int(cuts[1])
         spm = bool(rng.random() < fim_spm_rate)
         prefix, middle, suffix = row[body_start:a], row[a:b], row[b:body_end]
         tail = row[body_end:e]
@@ -1980,10 +2180,22 @@ def apply_fim_row(
             pieces += [sent(pre_id), sent(suf_id), suffix, sent(mid_id), prefix, middle, tail]
         else:
             pieces += [sent(pre_id), prefix, sent(suf_id), suffix, sent(mid_id), middle, tail]
+        if track:
+            if has_bos:
+                src_pieces.append(src_all[s:body_start])
+            sp, sm, ss = src_all[body_start:a], src_all[a:b], src_all[b:body_end]
+            st = src_all[body_end:e]
+            if spm:
+                src_pieces += [minus_one, minus_one, ss, minus_one, sp, sm, st]
+            else:
+                src_pieces += [minus_one, sp, minus_one, ss, minus_one, sm, st]
         changed = True
     if not changed:
-        return row
-    return np.concatenate(pieces)[:n]
+        return (row, np.arange(n, dtype=np.int64)) if track else row
+    out = np.concatenate(pieces)[:n]
+    if track:
+        return out, np.concatenate(src_pieces)[:n]
+    return out
 
 
 class PinnedShardLoader:
@@ -2010,6 +2222,27 @@ class PinnedShardLoader:
     reused), one or two mmap-to-host copies, one event wait (normally already complete) and one event
     record per call. With ``doc_shuffle`` there is one copy per document piece, and with ``fim_rate > 0``
     a ``default_rng`` and an ``np.concatenate`` per row; both run synchronously in the caller.
+
+    Sidecars (``sidecars={name: SidecarSpec}``): per-token ``uint8`` arrays that are memory-mapped with the same
+    slice, document-permutation, ring and epoch logic as the tokens, so ``side[name][r, t]`` always describes
+    ``x[r, t]``. The FIM rewrite gathers them with the source index of ``apply_fim_row`` (inserted sentinels take
+    ``fill_inserted``). With sidecars ``next_batch`` returns ``(x, y, side)`` where ``side`` maps each name to a
+    ``uint8`` tensor shaped like ``x`` on the target device (allocated per call); without them the 2-tuple
+    ``(x, y)`` API and every produced batch are unchanged. Each sidecar file must hold exactly one byte per token
+    of its shard; its SHA-256 goes into ``state_dict`` and a mismatch on restore refuses.
+
+    ``pack_mode="best_fit"`` (C5-PK) packs whole documents instead of cutting the stream at ``seq_len``: each epoch
+    permutes the worker slice's BOS-delimited documents, groups ``pack_buffer_docs`` of them into a buffer, splits any
+    document longer than ``seq_len`` into ``seq_len`` chunks, and places the chunks best-fit-decreasing into rows (a
+    chunk goes to the row with the least free space that still fits it). Row order inside a buffer is a seeded
+    permutation, so the layout is a pure function of ``(epoch_seed, worker_rank, epoch, buffer, seq_len)`` and the
+    resume position is ``(epoch, buffer, row)``. The tail of a row is ``pad_id`` with label ``-100`` and the sidecars'
+    ``fill_pad``; ``tokens_yielded`` and ``cursor`` count real (non-pad) tokens. Each document token is served exactly
+    once per epoch; an epoch ends after its last row (``EpochWrapError`` unless ``allow_epochs``, a partial final batch
+    continues into the next epoch). Pack mode needs the document index (built like ``doc_shuffle``), ignores
+    ``randomize_first_epoch`` and, because the layout depends on ``seq_len``, rejects ``set_shape`` with another
+    ``seq_len``. ``next_batch`` then returns ``y`` distinct from ``x`` (labels with pads set to ``-100``).
+    Hot path: laying out one buffer is ``O(chunks log chunks)`` Python (once per ``pack_buffer_docs`` documents).
     """
 
     def __init__(
@@ -2032,6 +2265,16 @@ class PinnedShardLoader:
         fim_spm_rate: float = 0.5,
         fim_ids: Sequence[int] = (10, 11, 12),
         eos_id: int | None = 2,
+        sidecars: Mapping[str, SidecarSpec] | None = None,
+        fim_mode: str = "random",
+        fim_ast_fraction: float = 0.9,
+        fim_ast_sidecar: str = "ast",
+        fim_ast_max_span: int = DEFAULT_AST_MAX_SPAN,
+        loss_mask_sidecar: str | None = None,
+        manifest_kind: str | None = None,
+        pack_mode: str = "concat",
+        pack_buffer_docs: int = 8192,
+        pad_id: int = 0,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -2050,6 +2293,39 @@ class PinnedShardLoader:
             raise ValueError(f"fim_ids must be 3 distinct non-negative ids (prefix, suffix, middle), got {fim_ids}")
         if max(fim_ids_t) > 0xFFFF or int(bos_id) in fim_ids_t:
             raise ValueError(f"fim_ids must fit uint16 and differ from bos_id={bos_id}, got {fim_ids}")
+        if fim_mode not in FIM_MODES:
+            raise ValueError(f"fim_mode must be one of {FIM_MODES}, got {fim_mode!r}")
+        if not (0.0 <= float(fim_ast_fraction) <= 1.0):
+            raise ValueError(f"fim_ast_fraction must be in [0, 1], got {fim_ast_fraction}")
+        if int(fim_ast_max_span) < 1:
+            raise ValueError(f"fim_ast_max_span must be >= 1, got {fim_ast_max_span}")
+        if fim_mode == "ast" and (not sidecars or fim_ast_sidecar not in sidecars):
+            raise ValueError(
+                f"fim_mode='ast' needs the AST-span sidecar {fim_ast_sidecar!r} in sidecars= "
+                f"(got {sorted(sidecars) if sidecars else 'no sidecars'}); build it with build_ast_spans.py"
+            )
+        if pack_mode not in PACK_MODES:
+            raise ValueError(f"pack_mode must be one of {PACK_MODES}, got {pack_mode!r}")
+        if int(pack_buffer_docs) < 1:
+            raise ValueError(f"pack_buffer_docs must be >= 1, got {pack_buffer_docs}")
+        if not (0 <= int(pad_id) <= 0xFFFF):
+            raise ValueError(f"pad_id must fit uint16, got {pad_id}")
+        if manifest_kind == MIDTRAIN_STRUCTURED_KIND and loss_mask_sidecar is None:
+            raise ValueError(
+                f"a {MIDTRAIN_STRUCTURED_KIND!r} shard set must be loaded with its loss-mask sidecar "
+                f"(loss_mask_sidecar=...); training on it unmasked would put tool output in the loss"
+            )
+        if loss_mask_sidecar is not None:
+            if not sidecars or loss_mask_sidecar not in sidecars:
+                raise ValueError(
+                    f"loss_mask_sidecar={loss_mask_sidecar!r} names a sidecar that was not given "
+                    f"(have {sorted(sidecars) if sidecars else 'none'})"
+                )
+            if float(fim_rate) > 0.0 and sidecars[loss_mask_sidecar].fill_inserted != 1:
+                raise ValueError(
+                    f"the loss-mask sidecar {loss_mask_sidecar!r} needs fill_inserted=1 with FIM on: "
+                    "inserted <pre>/<suf>/<mid> sentinels are supervised"
+                )
         if world_size < 1:
             raise ValueError(f"world_size must be >= 1, got {world_size}")
         if not (0 <= worker_rank < world_size):
@@ -2080,6 +2356,10 @@ class PinnedShardLoader:
         # One CUDA event per ring slot, recorded after the slot's last non-blocking copy (None: no copy pending).
         self._ring_events: list[Any] = [None] * int(ring_size)
         self._ring_device: torch.device | None = None
+        self._sidecar_specs: dict[str, SidecarSpec] = {}
+        self._sidecar_mmaps: dict[str, list[np.memmap | None]] = {}
+        self.sidecar_sha256: dict[str, str] = {}
+        self._side_bufs: dict[str, np.ndarray] = {}
         try:
             for path in self.bin_paths:
                 if not path.is_file():
@@ -2130,6 +2410,8 @@ class PinnedShardLoader:
                     self._mmaps.append(mm)
                 else:
                     self._mmaps.append(None)
+            if sidecars:
+                self._open_sidecars(sidecars)
         except BaseException:
             self.close()
             raise
@@ -2152,6 +2434,20 @@ class PinnedShardLoader:
         self.fim_rate = float(fim_rate)
         self.fim_spm_rate = float(fim_spm_rate)
         self.fim_ids = fim_ids_t
+        self.fim_mode = str(fim_mode)
+        self.fim_ast_fraction = float(fim_ast_fraction)
+        self.fim_ast_sidecar = str(fim_ast_sidecar)
+        self.fim_ast_max_span = int(fim_ast_max_span)
+        self.loss_mask_sidecar = None if loss_mask_sidecar is None else str(loss_mask_sidecar)
+        self.pack_mode = str(pack_mode)
+        self.pack_buffer_docs = int(pack_buffer_docs)
+        self.pad_id = int(pad_id)
+        self._pack_buffer: int = 0
+        self._pack_row: int = 0
+        self._pack_key: tuple[int, int, int, int] | None = None
+        self._pack_rows: list[list[tuple[int, int]]] = []
+        self.fim_ast_stats: dict[str, int] = {"ast_attempts": 0, "ast_fallbacks": 0}
+        self._ast_warned = False
         self._cursor: int = 0
         self._epoch: int = 0
         self._epoch_offset: int = self._offset_for_epoch(0)
@@ -2161,11 +2457,12 @@ class PinnedShardLoader:
         # current epoch's permuted layout (stream start of each permuted document is ``_perm_end - _perm_len``).
         self._doc_starts: np.ndarray | None = None
         self._doc_lens: np.ndarray | None = None
+        self._head_is_fragment = False  # the slice starts mid-document (no bos at slice offset 0); see _build_doc_index
         self._perm_key: tuple[int, int] | None = None
         self._perm_src: np.ndarray | None = None
         self._perm_len: np.ndarray | None = None
         self._perm_end: np.ndarray | None = None
-        if self.doc_shuffle:
+        if self.doc_shuffle or self.pack_mode == "best_fit":
             try:
                 self._build_doc_index()
             except BaseException:
@@ -2175,6 +2472,93 @@ class PinnedShardLoader:
         # Reusable host int64 staging ring (lazily allocated per target device type & shape)
         self._ring_pinned: bool = False
         self._ring_idx: int = 0
+
+    def _open_sidecars(self, sidecars: Mapping[str, SidecarSpec]) -> None:
+        """Verify and map every sidecar like the token shards (only the shards overlapping this worker's slice)."""
+        for name, spec in sidecars.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"sidecar names must be non-empty strings, got {name!r}")
+            if not isinstance(spec, SidecarSpec):
+                raise TypeError(f"sidecar {name!r} must be a SidecarSpec, got {type(spec).__name__}")
+            if len(spec.paths) != len(self.bin_paths):
+                raise ValueError(
+                    f"sidecar {name!r} has {len(spec.paths)} files for {len(self.bin_paths)} shard files."
+                )
+            for i, path in enumerate(spec.paths):
+                if not path.is_file():
+                    raise FileNotFoundError(f"Sidecar {name!r} file not found: {path}")
+                got = path.stat().st_size
+                if got != self._sizes[i]:
+                    raise ValueError(
+                        f"Sidecar {name!r} file {path} has {got} bytes but shard {self.bin_paths[i]} has "
+                        f"{self._sizes[i]} tokens (one byte per token required)."
+                    )
+            digests = (
+                list(spec.sha256) if spec.sha256 is not None else [compute_file_sha256(p) for p in spec.paths]
+            )
+            if spec.sha256 is not None:
+                # A pinned digest is checked against the bytes unless the spec says the builder already hashed them
+                # (``verified``); only the files this worker maps are read.
+                for i, (path, want) in enumerate(zip(spec.paths, digests)):
+                    if len(want) != 64 or any(c not in "0123456789abcdef" for c in want):
+                        raise ValueError(f"sidecar {name!r} sha256 for {path} is not a hex digest: {want!r}")
+                    overlaps = self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start
+                    if not spec.verified and overlaps:
+                        got = compute_file_sha256(path)
+                        if got != want:
+                            raise ValueError(f"Sidecar {name!r} file {path} has sha256 {got} but {want} was pinned.")
+            maps: list[np.memmap | None] = []
+            for i, path in enumerate(spec.paths):
+                if self._bounds[i] < self.shard_end and self._bounds[i + 1] > self.shard_start:
+                    mm = np.memmap(path, dtype=np.uint8, mode="r")
+                    if int(mm.shape[0]) != self._sizes[i]:
+                        raise ValueError(f"Sidecar {path} changed size while the loader was opening it.")
+                    maps.append(mm)
+                else:
+                    maps.append(None)
+            self._sidecar_specs[name] = spec
+            self._sidecar_mmaps[name] = maps
+            self.sidecar_sha256[name] = (
+                digests[0] if len(digests) == 1 else hashlib.sha256("\n".join(digests).encode("ascii")).hexdigest()
+            )
+
+    def _no_fim_row(self, row: np.ndarray, r: int) -> np.ndarray | None:
+        """Positions that forbid rewriting their segment under a loss mask (``None`` without one).
+
+        A segment with an unsupervised (mask 0) token is skipped, and so is a segment this row cuts (it starts without
+        ``bos_id`` or ends without ``eos_id``), because its unsupervised part may lie outside the row. A segment's own
+        leading ``bos_id`` does not count: ``apply_fim_row`` keeps it in place, and the mid-train builder writes every
+        document's delimiter with mask 0, so counting it would block FIM for every such document.
+        """
+        if self.loss_mask_sidecar is None:
+            return None
+        flags = self._side_bufs[self.loss_mask_sidecar].reshape(self.batch_size, self.seq_len)[r, : row.shape[0]] == 0
+        flags[row == self.bos_id] = False  # every bos starts its own segment and is never moved by the rewrite
+        if int(row[0]) != self.bos_id:
+            flags[0] = True
+        if self.eos_id is not None and int(row[-1]) != self.eos_id:
+            flags[-1] = True
+        return flags
+
+    @property
+    def fim_ast_fallback_share(self) -> float:
+        """Share of AST-FIM segments so far that had no matched span and fell back to random cuts."""
+        attempts = self.fim_ast_stats["ast_attempts"]
+        return self.fim_ast_stats["ast_fallbacks"] / attempts if attempts else 0.0
+
+    def _warn_ast_fallbacks(self) -> None:
+        if not self._ast_warned and self.fim_ast_stats["ast_attempts"] >= 100 and self.fim_ast_fallback_share > 0.5:
+            self._ast_warned = True
+            warnings.warn(
+                f"AST FIM: {self.fim_ast_fallback_share:.0%} of {self.fim_ast_stats['ast_attempts']} AST segments "
+                f"fell back to random cuts (sidecar {self.fim_ast_sidecar!r} has too few matched spans for this data)",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+
+    @property
+    def sidecar_names(self) -> tuple[str, ...]:
+        return tuple(self._sidecar_specs)
 
     @property
     def cursor(self) -> int:
@@ -2229,6 +2613,8 @@ class PinnedShardLoader:
                 f"Requested batch ({batch_size} * {seq_len} = {batch_size * seq_len}) exceeds "
                 f"worker shard length ({self.shard_len})."
             )
+        if self.pack_mode == "best_fit" and int(seq_len) != self.seq_len:
+            raise ValueError("pack_mode='best_fit' lays rows out for one seq_len; set_shape may only change batch_size")
         if int(batch_size) != self.batch_size or int(seq_len) != self.seq_len:
             self._wait_ring_events()
             self.batch_size = int(batch_size)
@@ -2255,6 +2641,11 @@ class PinnedShardLoader:
         starts = np.unique(np.concatenate(found))  # sorted, 0 always present (head is its own unit)
         self._doc_starts = starts
         self._doc_lens = np.diff(np.append(starts, np.int64(self.shard_len)))
+        # With world_size > 1 the slice can start mid-document: the head unit then has no leading bos and is the tail
+        # of a document another worker holds. Best-fit packing treats it as a continuation (it heads its own row).
+        head = np.zeros(1, dtype=np.int64)
+        self._read_linear(0, 1, head)
+        self._head_is_fragment = int(head[0]) != int(self.bos_id)
 
     def _ensure_perm(self) -> None:
         key = (self._epoch, self.epoch_seed)
@@ -2268,7 +2659,7 @@ class PinnedShardLoader:
         self._perm_end = np.cumsum(self._perm_len)
         self._perm_key = key
 
-    def _read_perm(self, start: int, n: int, out: np.ndarray) -> None:
+    def _read_perm(self, start: int, n: int, out: np.ndarray, mmaps: list | None = None) -> None:
         """Copy ``n`` tokens of the permuted-document stream of the current epoch starting at ``start``."""
         self._ensure_perm()
         assert self._perm_src is not None and self._perm_len is not None and self._perm_end is not None
@@ -2281,12 +2672,12 @@ class PinnedShardLoader:
             seg_begin = int(self._perm_end[i] - self._perm_len[i])
             within = pos - seg_begin
             take = min(n - done, int(self._perm_len[i]) - within)
-            self._read_linear(int(self._perm_src[i]) + within, take, out[done : done + take])
+            self._read_linear(int(self._perm_src[i]) + within, take, out[done : done + take], mmaps)
             done += take
             pos += take
 
     def _offset_for_epoch(self, epoch: int) -> int:
-        if self.doc_shuffle:
+        if self.doc_shuffle or self.pack_mode == "best_fit":
             return 0  # the document permutation already randomises every epoch, including epoch 0
         if epoch == 0 and not self.randomize_first_epoch:
             return 0
@@ -2307,6 +2698,8 @@ class PinnedShardLoader:
         self._epoch += 1
         self._epoch_offset = self._offset_for_epoch(self._epoch)
         self._cursor = 0
+        self._pack_buffer = 0
+        self._pack_row = 0
         try:
             print(
                 f"[data] rank {self.worker_rank}/{self.world_size}: epoch {self._epoch} starts at token offset "
@@ -2316,11 +2709,16 @@ class PinnedShardLoader:
         except (OSError, ValueError):
             pass
 
-    def _read_linear(self, start: int, n: int, out: np.ndarray) -> None:
-        """Copy ``n`` tokens starting ``start`` tokens into the worker slice (no wrap) into ``out``."""
+    def _read_linear(self, start: int, n: int, out: np.ndarray, mmaps: list | None = None) -> None:
+        """Copy ``n`` tokens starting ``start`` tokens into the worker slice (no wrap) into ``out``.
+
+        ``mmaps`` selects the parallel per-shard maps to read (a sidecar's); the default is the token shards.
+        """
         if n <= 0:
             return
-        assert self._mmaps is not None
+        if mmaps is None:
+            mmaps = self._mmaps
+        assert mmaps is not None
         pos = self.shard_start + start
         # Index of the shard file holding ``pos`` (O(log S) across multi-shard corpora).
         idx = bisect.bisect_right(self._bounds, pos) - 1
@@ -2328,26 +2726,135 @@ class PinnedShardLoader:
         while done < n:
             local = pos - self._bounds[idx]
             take = min(n - done, self._sizes[idx] - local)
-            mm = self._mmaps[idx]
+            mm = mmaps[idx]
             assert mm is not None, "read outside the worker slice"
             out[done : done + take] = mm[local : local + take]
             done += take
             pos += take
             idx += 1
 
-    def _read_ring(self, consumed: int, n: int, out: np.ndarray) -> None:
+    def _read_ring(self, consumed: int, n: int, out: np.ndarray, mmaps: list | None = None) -> None:
         """Copy ``n`` tokens of the current epoch, starting after ``consumed`` tokens, into ``out``."""
         start = (self._epoch_offset + consumed) % self.shard_len
         if self.doc_shuffle:
-            self._read_perm(start, n, out)
+            self._read_perm(start, n, out, mmaps)
             return
         first = min(n, self.shard_len - start)
-        self._read_linear(start, first, out[:first])
+        self._read_linear(start, first, out[:first], mmaps)
         if first < n:
-            self._read_linear(0, n - first, out[first:])
+            self._read_linear(0, n - first, out[first:], mmaps)
 
-    def next_batch(self, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
+    def _read_ring_all(self, consumed: int, n: int, lo: int, host_np: np.ndarray) -> None:
+        """Read ``n`` tokens of the current epoch into ``host_np[lo:lo+n]`` and every sidecar's buffer likewise."""
+        self._read_ring(consumed, n, host_np[lo : lo + n])
+        for name, maps in self._sidecar_mmaps.items():
+            self._read_ring(consumed, n, self._side_bufs[name][lo : lo + n], maps)
+
+    def _pack_layout(self, buffer: int) -> list[list[tuple[int, int]]]:
+        """Rows (lists of ``(slice_start, length)`` chunks) of one buffer of the current epoch, best-fit-decreasing."""
+        key = (self._epoch, self.epoch_seed, buffer, self.seq_len)
+        if self._pack_key == key:
+            return self._pack_rows
+        self._ensure_perm()
+        assert self._perm_src is not None and self._perm_len is not None
+        k = self.pack_buffer_docs
+        lo, hi = buffer * k, min((buffer + 1) * k, int(self._perm_src.shape[0]))
+        starts: list[int] = []
+        lens: list[int] = []
+        cont: list[bool] = []  # chunk continues a split document (no leading bos): must head its row
+        for src, ln in zip(self._perm_src[lo:hi].tolist(), self._perm_len[lo:hi].tolist()):
+            # the slice-head unit (src 0) of a slice that starts mid-document has no bos even at off 0
+            head_frag = src == 0 and self._head_is_fragment
+            for off in range(0, ln, self.seq_len):
+                starts.append(src + off)
+                lens.append(min(self.seq_len, ln - off))
+                cont.append(off > 0 or head_frag)
+        # continuation chunks first (each heads a fresh row), then the rest longest-first into the leftover space
+        order = np.lexsort((-np.asarray(lens, dtype=np.int64), ~np.asarray(cont, dtype=bool))).tolist()
+        rows: list[list[tuple[int, int]]] = []
+        free_rows: dict[int, list[int]] = {}  # free space -> rows with exactly that much space left
+        spaces: list[int] = []  # sorted distinct free spaces that have a row
+        for i in order:
+            ln = lens[i]
+            # A continuation chunk has no document-start token; placed after another document it would join that
+            # document in the intra-document mask, so it always opens a fresh row.
+            at = len(spaces) if cont[i] else bisect.bisect_left(spaces, ln)
+            if at == len(spaces):
+                rows.append([(starts[i], ln)])
+                left = self.seq_len - ln
+                row_id = len(rows) - 1
+            else:
+                space = spaces[at]
+                bucket = free_rows[space]
+                row_id = bucket.pop()
+                if not bucket:
+                    del free_rows[space]
+                    spaces.pop(at)
+                rows[row_id].append((starts[i], ln))
+                left = space - ln
+            if left > 0:
+                if left not in free_rows:
+                    free_rows[left] = []
+                    bisect.insort(spaces, left)
+                free_rows[left].append(row_id)
+        rng = np.random.default_rng([self.epoch_seed, self.worker_rank, 2, self._epoch, buffer])
+        self._pack_rows = [rows[j] for j in rng.permutation(len(rows)).tolist()]
+        self._pack_key = key
+        return self._pack_rows
+
+    def _pack_next_row(self) -> list[tuple[int, int]] | None:
+        """The next row of the current epoch (advancing ``(buffer, row)``), or ``None`` after the epoch's last row."""
+        assert self._doc_starts is not None, "pack mode builds the document index"
+        n_buffers = -(-int(self._doc_starts.shape[0]) // self.pack_buffer_docs)
+        while self._pack_buffer < n_buffers:
+            rows = self._pack_layout(self._pack_buffer)
+            if self._pack_row < len(rows):
+                row = rows[self._pack_row]
+                self._pack_row += 1
+                return row
+            self._pack_buffer += 1
+            self._pack_row = 0
+        return None
+
+    def _fill_packed(self, host_np: np.ndarray) -> np.ndarray:
+        """Fill ``host_np`` (and the sidecar buffers) with packed rows; return the real-token count of each row."""
+        rows_t = host_np.reshape(self.batch_size, self.seq_len)
+        real = np.zeros(self.batch_size, dtype=np.int64)
+        saved = (self._epoch, self._epoch_offset, self._cursor, self._pack_buffer, self._pack_row)
+        for r in range(self.batch_size):
+            spec = self._pack_next_row()
+            if spec is None:
+                if not self.allow_epochs:
+                    self._epoch, self._epoch_offset, self._cursor, self._pack_buffer, self._pack_row = saved
+                    raise self._wrap_error()
+                self._begin_next_epoch()
+                spec = self._pack_next_row()
+                if spec is None:
+                    raise RuntimeError("the worker slice holds no documents")
+            row = rows_t[r]
+            row[:] = self.pad_id
+            side_rows = {
+                name: self._side_bufs[name].reshape(self.batch_size, self.seq_len)[r] for name in self._sidecar_mmaps
+            }
+            for name, srow in side_rows.items():
+                srow[:] = self._sidecar_specs[name].fill_pad
+            pos = 0
+            for start, ln in spec:
+                self._read_linear(start, ln, row[pos : pos + ln])
+                for name, maps in self._sidecar_mmaps.items():
+                    self._read_linear(start, ln, side_rows[name][pos : pos + ln], maps)
+                pos += ln
+            real[r] = pos
+            self._cursor += pos
+        return real
+
+    def next_batch(
+        self, device: torch.device | str
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Return ``(x, y)`` of shape ``(batch_size, seq_len)`` where ``y`` aliases ``x`` (no clone).
+
+        With ``sidecars`` the result is ``(x, y, side)``, ``side`` mapping each sidecar name to a ``uint8`` tensor
+        shaped like ``x`` (see the class doc).
 
         Uses reusable pinned host int64 buffers and ``non_blocking=True`` DMA on CUDA.
         On CPU, returns a detached copy from the staging buffer so callers holding multiple
@@ -2360,8 +2867,9 @@ class PinnedShardLoader:
             raise RuntimeError("PinnedShardLoader has been closed.")
 
         need = self.batch_size * self.seq_len
+        packed = self.pack_mode == "best_fit"
         remaining = self.shard_len - self._cursor
-        if need > remaining and not self.allow_epochs:
+        if not packed and need > remaining and not self.allow_epochs:
             raise self._wrap_error()
 
         dev = torch.device(device)
@@ -2383,25 +2891,38 @@ class PinnedShardLoader:
         if slot_event is not None:
             slot_event.synchronize()
 
-        if need <= remaining:
-            self._read_ring(self._cursor, need, host_np)
+        for name in self._sidecar_mmaps:
+            buf = self._side_bufs.get(name)
+            if buf is None or buf.shape[0] != need:
+                self._side_bufs[name] = np.empty(need, dtype=np.uint8)
+
+        real: np.ndarray | None = None
+        if packed:
+            try:
+                real = self._fill_packed(host_np)
+            except EpochWrapError:
+                self._ring_idx = slot  # nothing was served: give the slot back
+                raise
+        elif need <= remaining:
+            self._read_ring_all(self._cursor, need, 0, host_np)
             self._cursor += need
         else:
             # Finish this epoch, then continue the same batch from the next epoch's offset.
             if remaining > 0:
-                self._read_ring(self._cursor, remaining, host_np[:remaining])
+                self._read_ring_all(self._cursor, remaining, 0, host_np)
             self._begin_next_epoch()
             rest = need - remaining
-            self._read_ring(0, rest, host_np[remaining:])
+            self._read_ring_all(0, rest, remaining, host_np)
             self._cursor = rest
 
-        self._tokens_yielded += need
+        self._tokens_yielded += need if real is None else int(real.sum())
 
         if self.fim_rate > 0.0:
             rows = host_np.reshape(self.batch_size, self.seq_len)
             for r in range(self.batch_size):
                 row_rng = np.random.default_rng([self.epoch_seed, self.worker_rank, 1, self._rows_yielded + r])
-                row = rows[r]
+                n_real = self.seq_len if real is None else int(real[r])
+                row = rows[r, :n_real]
                 new = apply_fim_row(
                     row,
                     row_rng,
@@ -2410,10 +2931,33 @@ class PinnedShardLoader:
                     fim_ids=self.fim_ids,
                     bos_id=self.bos_id,
                     eos_id=self.eos_id,
+                    return_src_index=bool(self._side_bufs),
+                    fim_mode=self.fim_mode,
+                    ast_fraction=self.fim_ast_fraction,
+                    ast_max_span=self.fim_ast_max_span,
+                    ast_marks=(
+                        self._side_bufs[self.fim_ast_sidecar].reshape(self.batch_size, self.seq_len)[r, :n_real]
+                        if self.fim_mode == "ast"
+                        else None
+                    ),
+                    stats=self.fim_ast_stats if self.fim_mode == "ast" else None,
+                    no_fim=self._no_fim_row(row, r),
                 )
+                if self._side_bufs:
+                    new, src = new
+                    if new is not row:
+                        inserted = src < 0
+                        gather = np.where(inserted, 0, src)
+                        for name, buf in self._side_bufs.items():
+                            srow = buf.reshape(self.batch_size, self.seq_len)[r, :n_real]
+                            moved = srow[gather]
+                            moved[inserted] = self._sidecar_specs[name].fill_inserted
+                            srow[:] = moved
                 if new is not row:
                     row[:] = new
         self._rows_yielded += self.batch_size
+        if self.fim_mode == "ast":
+            self._warn_ast_fallbacks()
 
         if dev.type == "cpu":
             x = host_buf.clone()
@@ -2424,7 +2968,21 @@ class PinnedShardLoader:
                     slot_event = torch.cuda.Event()
                     self._ring_events[slot] = slot_event
                 slot_event.record(torch.cuda.current_stream(dev))
-        return x, x
+        side: dict[str, torch.Tensor] = {}
+        for name, buf in self._side_bufs.items():
+            t = torch.from_numpy(buf.reshape(self.batch_size, self.seq_len).copy())
+            side[name] = t if dev.type == "cpu" else t.to(dev)
+        # Labels: -100 (ignored by the loss) at padding and wherever the loss mask is 0; then y no longer aliases x.
+        ignore: torch.Tensor | None = None
+        if real is not None:
+            pad_np = np.arange(self.seq_len, dtype=np.int64)[None, :] >= real[:, None]
+            ignore = torch.from_numpy(pad_np)
+            ignore = ignore if dev.type == "cpu" else ignore.to(dev)
+        if self.loss_mask_sidecar is not None:
+            zero = side[self.loss_mask_sidecar] == 0
+            ignore = zero if ignore is None else (ignore | zero)
+        y = x if ignore is None else x.masked_fill(ignore, -100)
+        return (x, y, side) if side else (x, y)
 
     def state_dict(self) -> dict[str, Any]:
         """Return exact serializable cursor/epoch/worker/shard-integrity state."""
@@ -2454,6 +3012,21 @@ class PinnedShardLoader:
         if self.fim_rate > 0.0:
             state["fim_rate"] = self.fim_rate
             state["rows_yielded"] = self._rows_yielded
+        if self.sidecar_sha256:
+            state["sidecars"] = dict(self.sidecar_sha256)
+        if self.loss_mask_sidecar is not None:
+            state["loss_mask_sidecar"] = self.loss_mask_sidecar
+        if self.pack_mode == "best_fit":
+            state.update(
+                pack_mode="best_fit", pack_buffer_docs=self.pack_buffer_docs, pad_id=self.pad_id,
+                pack_buffer=self._pack_buffer, pack_row=self._pack_row, bos_id=self.bos_id,
+            )
+        if self.fim_mode == "ast":
+            state["fim_mode"] = "ast"
+            state["fim_ast_fraction"] = self.fim_ast_fraction
+            state["fim_ast_sidecar"] = self.fim_ast_sidecar
+            state["fim_ast_max_span"] = self.fim_ast_max_span
+            state["fim_ast_sha256"] = self.sidecar_sha256[self.fim_ast_sidecar]
         return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -2517,6 +3090,49 @@ class PinnedShardLoader:
                 f"fim_rate mismatch on loader restore: checkpoint={state.get('fim_rate', 0.0)}, "
                 f"current={self.fim_rate}"
             )
+        saved_side = state.get("sidecars") or {}
+        if dict(saved_side) != self.sidecar_sha256:
+            raise ValueError(
+                f"Sidecar mismatch on loader restore: checkpoint={dict(saved_side)}, current={self.sidecar_sha256}"
+            )
+        if str(state.get("pack_mode", "concat")) != self.pack_mode:
+            raise ValueError(
+                f"pack_mode mismatch on loader restore: checkpoint={state.get('pack_mode', 'concat')}, "
+                f"current={self.pack_mode}"
+            )
+        pack_buffer = pack_row = 0
+        if self.pack_mode == "best_fit":
+            for key, have in (("pack_buffer_docs", self.pack_buffer_docs), ("pad_id", self.pad_id), ("bos_id", self.bos_id)):
+                if int(state.get(key, -1)) != have:
+                    raise ValueError(f"{key} mismatch on loader restore: checkpoint={state.get(key)}, current={have}")
+            pack_buffer, pack_row = int(state.get("pack_buffer", 0)), int(state.get("pack_row", 0))
+            if pack_buffer < 0 or pack_row < 0:
+                raise ValueError("Saved pack_buffer / pack_row must be >= 0")
+        if state.get("loss_mask_sidecar") != self.loss_mask_sidecar:
+            raise ValueError(
+                f"loss_mask_sidecar mismatch on loader restore: checkpoint={state.get('loss_mask_sidecar')}, "
+                f"current={self.loss_mask_sidecar}"
+            )
+        if str(state.get("fim_mode", "random")) != self.fim_mode:
+            raise ValueError(
+                f"fim_mode mismatch on loader restore: checkpoint={state.get('fim_mode', 'random')}, "
+                f"current={self.fim_mode}"
+            )
+        if self.fim_mode == "ast":
+            want = (
+                float(state.get("fim_ast_fraction", -1.0)),
+                state.get("fim_ast_sidecar"),
+                int(state.get("fim_ast_max_span", -1)),
+                state.get("fim_ast_sha256"),
+            )
+            have = (
+                self.fim_ast_fraction,
+                self.fim_ast_sidecar,
+                self.fim_ast_max_span,
+                self.sidecar_sha256[self.fim_ast_sidecar],
+            )
+            if want != have:
+                raise ValueError(f"AST FIM setting mismatch on loader restore: checkpoint={want}, current={have}")
         # "randomize_first_epoch" in the state is informational: the epoch-0 offset it produced is
         # restored through epoch_offset, and later epochs do not depend on the flag.
         rows_yielded = int(state["rows_yielded"]) if "rows_yielded" in state else tokens_yielded // self.seq_len
@@ -2529,6 +3145,9 @@ class PinnedShardLoader:
         self.epoch_seed = epoch_seed
         self._tokens_yielded = tokens_yielded
         self._rows_yielded = rows_yielded
+        self._pack_buffer = pack_buffer
+        self._pack_row = pack_row
+        self._pack_key = None
         self._perm_key = None
 
     def close(self) -> None:
@@ -2549,6 +3168,17 @@ class PinnedShardLoader:
                     except Exception:
                         pass
             self._mmaps = None
+        side_maps = getattr(self, "_sidecar_mmaps", None)
+        if side_maps:
+            for maps in side_maps.values():
+                for arr in maps:
+                    mm = getattr(arr, "_mmap", None)
+                    if mm is not None:
+                        try:
+                            mm.close()
+                        except Exception:
+                            pass
+            self._sidecar_mmaps = {}
         self._ring = None
         self._ring_np = None
         self._ring_device = None
