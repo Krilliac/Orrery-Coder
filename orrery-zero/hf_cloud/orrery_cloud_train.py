@@ -3340,6 +3340,83 @@ def seeded_stop_margin_s(
     return min(max(float(base_margin_s), estimate), ceiling)
 
 
+PRE_DECAY_MILESTONE_NAME = "milestone-pre-decay.pt"  # what orrery.checkpointing.CheckpointRotator writes for tag "pre-decay"
+
+# Model-config fields (orrery.configuration_orrery.OrreryConfig) a later growth step needs. Only keys the
+# release config.json actually holds are copied; nothing is derived or invented.
+GROWTH_CONFIG_FIELDS = (
+    "vocab_size",
+    "hidden_size",
+    "num_hidden_layers",
+    "num_prelude_layers",
+    "num_trunk_layers",
+    "num_coda_layers",
+    "num_recursions",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "deltanet_heads",
+    "deltanet_head_dim",
+    "prelude_layer_types",
+    "trunk_layer_types",
+    "coda_layer_types",
+)
+
+
+def _upload_pre_decay_milestone(
+    *,
+    api_obj: Any,
+    checkpoint_repo: str,
+    local_file: Path,
+    run_id: str,
+    token: str | None,
+) -> dict[str, Any]:
+    """Commit one run's write-once pre-decay milestone (full training state: weights, optimizer, counters) to
+    ``milestones/<run_id>/milestone-pre-decay.pt``. Nothing in this module deletes under ``milestones/``
+    (``_prune_old_remote_states`` only looks at ``state/step_*``)."""
+    from huggingface_hub import CommitOperationAdd
+
+    remote_path = f"milestones/{run_id}/{PRE_DECAY_MILESTONE_NAME}"
+    size_bytes = int(local_file.stat().st_size)
+    digest = _sha256_file(local_file)
+    commit_kw: dict[str, Any] = {
+        "repo_id": checkpoint_repo,
+        "repo_type": "model",
+        "operations": [CommitOperationAdd(path_in_repo=remote_path, path_or_fileobj=str(local_file))],
+        "commit_message": f"Upload Orrery-Zero pre-decay milestone run={run_id}",
+    }
+    if token is not None:
+        commit_kw["token"] = token
+    api_obj.create_commit(**commit_kw)
+    return {"run_id": run_id, "path": remote_path, "sha256": digest, "size_bytes": size_bytes}
+
+
+def build_growth_facts(release_dir: Path) -> dict[str, Any] | None:
+    """Architecture and tokenizer facts needed to grow the trained model later, read from the release directory.
+
+    ``config`` holds the ``GROWTH_CONFIG_FIELDS`` present in ``config.json`` (d_model is ``hidden_size``; the
+    per-layer block pattern is the prelude/trunk/coda ``*_layer_types`` lists, e.g. ``deltanet`` vs ``gqa``).
+    ``tokenizer`` holds the vocabulary size and the SHA-256 of the released ``tokenizer.json``. Returns None when the
+    release has no readable ``config.json`` (a calibration)."""
+    config_file = release_dir / "config.json"
+    if not config_file.is_file():
+        return None
+    try:
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    tokenizer_file = release_dir / "tokenizer.json"
+    return {
+        "config": {k: config[k] for k in GROWTH_CONFIG_FIELDS if k in config},
+        "tokenizer": {
+            "vocab_size": config.get("vocab_size"),
+            "tokenizer_json_sha256": _sha256_file(tokenizer_file) if tokenizer_file.is_file() else None,
+        },
+    }
+
+
 class _BackgroundCheckpointUploader:
     """Watches train_out/latest.json and periodically uploads checkpoints + updates stop deadline (B5)."""
 
@@ -3379,6 +3456,8 @@ class _BackgroundCheckpointUploader:
         self.upload_count: int = 0
         # One entry per state upload that actually completed (both commits): what the receipt reports as uploaded.
         self.upload_records: list[dict[str, Any]] = []
+        # One entry per pre-decay milestone upload that completed (write-once files: each is uploaded once).
+        self.milestone_records: list[dict[str, Any]] = []
 
     _STEP_STATE_RE = re.compile(r"^state\.step(\d+)\.pt$")
 
@@ -3459,6 +3538,55 @@ class _BackgroundCheckpointUploader:
             if plain.is_file():
                 return 0, None, plain
         return None
+
+    def sync_milestones(self) -> int:
+        """Upload every not-yet-uploaded ``runs/<run_id>/milestone-pre-decay.pt`` (full training state incl. optimizer).
+
+        Returns the number uploaded. The first failure propagates; nothing is recorded before success, so the next
+        cycle (or the final flush) retries."""
+        runs_dir = self.train_out_dir / "runs"
+        if not runs_dir.is_dir():
+            return 0
+        done = {r["run_id"] for r in self.milestone_records}
+        uploaded = 0
+        try:
+            run_names = sorted(e.name for e in os.scandir(runs_dir) if e.is_dir())
+        except OSError:
+            return 0
+        for run_name in run_names:
+            src = runs_dir / run_name / PRE_DECAY_MILESTONE_NAME
+            with self._lock:
+                if run_name in done or not src.is_file():
+                    continue
+                self.work_dir.mkdir(parents=True, exist_ok=True)
+                staged = self.work_dir / f"staging_milestone_{run_name}.pt"
+                try:
+                    _assert_free_space(self.work_dir, int(src.stat().st_size), "to stage the pre-decay milestone for upload")
+                    shutil.copy2(src, staged)
+                except (FileNotFoundError, PermissionError):
+                    continue
+                try:
+                    info = _with_upload_retry(
+                        lambda: _upload_pre_decay_milestone(
+                            api_obj=self.api_obj,
+                            checkpoint_repo=self.checkpoint_repo,
+                            local_file=staged,
+                            run_id=run_name,
+                            token=self.token,
+                        ),
+                        what=f"pre-decay milestone upload run={run_name}",
+                        deadline_epoch=self.launch_epoch + self.total_budget_s,
+                        stop_event=None,
+                    )
+                finally:
+                    try:
+                        staged.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self.milestone_records.append(info)
+                done.add(run_name)
+                uploaded += 1
+        return uploaded
 
     def _update_deadline_from_upload(self, info: dict[str, Any]) -> None:
         # Reserve 3.0x the measured upload cycle time (1 in-flight + 1 final flush + the release commit) PLUS the base
@@ -3543,6 +3671,7 @@ class _BackgroundCheckpointUploader:
             now = time.monotonic()
             if now >= next_due:
                 try:
+                    self.sync_milestones()
                     if self.sync_once(check_latest_json=False, background=True) is not None:
                         self.consecutive_failures = 0
                 except Exception as exc:  # noqa: BLE001
@@ -3579,7 +3708,17 @@ class _BackgroundCheckpointUploader:
                     final_metrics.get("run_id"),
                     sp,
                 )
-        return self.sync_once(check_latest_json=True, extra_candidate=extra_cand)
+        # The write-once pre-decay milestone goes first (it is the growth point); a failure there must not stop the
+        # final state flush, and is raised afterwards so the receipt records it.
+        milestone_exc: Exception | None = None
+        try:
+            self.sync_milestones()
+        except Exception as exc:  # noqa: BLE001
+            milestone_exc = exc
+        info = self.sync_once(check_latest_json=True, extra_candidate=extra_cand)
+        if milestone_exc is not None:
+            raise milestone_exc
+        return info
 
 
 FAILURE_RECEIPT_MARKER = "ORRERY_TRAIN_FAILURE_RECEIPT"
@@ -3614,6 +3753,7 @@ def _emit_failure_receipt(
         "calibration": bool(calibrate),
         "elapsed_from_launch_seconds": round(time.time() - launch_epoch, 3),
         "state_uploads": list(uploader.upload_records) if uploader is not None else [],
+        "milestone_uploads": list(uploader.milestone_records) if uploader is not None else [],
         "upload_errors": list(uploader.errors) if uploader is not None else [],
         "committed": False,
     }
@@ -4361,6 +4501,10 @@ def _run_remote_worker_impl(
         # their union (any byte of this run reached the checkpoint repo).
         "state_uploaded": bool(uploader is not None and uploader.upload_records),
         "state_uploads": list(uploader.upload_records) if uploader is not None else [],
+        # The write-once pre-decay milestone (full training state incl. optimizer) per run, kept under milestones/.
+        "milestone_uploads": list(uploader.milestone_records) if uploader is not None else [],
+        # Architecture + tokenizer identity for growing this model later (None for a calibration: no release config).
+        "growth_facts": build_growth_facts(release_dir) if release_dir is not None else None,
         "release_uploaded": False,
         "uploaded": bool(uploader is not None and uploader.upload_records),
         "uploaded_files": [],
