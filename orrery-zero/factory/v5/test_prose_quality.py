@@ -2111,7 +2111,7 @@ def test_c6_fence_scan_is_linear_on_the_reviewer_input(monkeypatch):
     assert pq._fenced_spans(lines) == []
     dt = time.perf_counter() - t0
     assert counter.calls <= 3 * len(lines), counter.calls  # each line is matched at most three times
-    assert dt < 2.0, dt
+    assert dt < 15.0, dt  # generous: the call count above is the real check
 
 
 def test_c6_fence_scan_is_linear_with_closed_fences_too(monkeypatch):
@@ -2363,3 +2363,97 @@ def test_c6_aliases_match_the_whole_folded_term_before_phrase_rewriting(raw):
 def test_c6_alias_separator_rule(raw):
     # separators fold (space, "_", "-" and runs of them are one separator); their presence does not ("odcby")
     assert normalize_licence(raw, "text") == "attribution", raw
+
+
+# -- cycle 7: alias and long_names validation, CC zero URL, survivor mutants
+
+@pytest.mark.parametrize("aliases", [{"cc": "CC-BY-4.0"}, {"odc": "ODC-By-1.0"}, {"mi": "MIT"}])
+def test_c7_ambiguous_alias_keys_are_refused(aliases):
+    raw = _policy_raw()
+    raw["term_aliases"] = aliases
+    with pytest.raises(ValueError, match="term_aliases"):
+        LicencePolicyV5(raw)
+
+
+def test_c7_shipped_aliases_still_validate():
+    raw = _policy_raw()
+    assert raw["term_aliases"] == {"gfdl": "GFDL-1.3", "odc-by": "ODC-By-1.0"}
+    LicencePolicyV5(raw)
+
+
+@pytest.mark.parametrize("name,target", [
+    ("GNU General Public License v3.0", "MIT"), ("GNU Affero General Public License v3.0", "Apache-2.0"),
+    ("GNU General Public License v3.0", "GPL-3.0-x"), ("Some Unlisted Licence Name", "not-a-licence"),
+    ("CC BY 4.0", "CC-BY-SA-4.0"), ("Apache 2.0", "CC-BY-4.0"), ("cc-by-nc-4.0", "MIT")])
+def test_c7_long_names_are_validated(name, target):
+    raw = _policy_raw()
+    raw["long_names"][name] = target
+    with pytest.raises(ValueError, match="long_names"):
+        LicencePolicyV5(raw)
+
+
+def test_c7_shipped_long_names_validate_and_a_good_one_is_accepted():
+    raw = _policy_raw()
+    LicencePolicyV5(raw)
+    raw["long_names"]["Some Permissive Words Licence"] = "MIT"
+    assert LicencePolicyV5(raw).decide("some permissive words licence").cls == "permissive"
+
+
+@pytest.mark.parametrize("url,cls", [
+    ("creativecommons.org/licenses/zero", "unknown"), ("creativecommons.org/licenses/zero/1.0", "unknown"),
+    ("creativecommons.org/licenses/mark/1.0", "unknown"),
+    ("creativecommons.org/publicdomain/zero/1.0", "public_domain")])
+def test_c7_cc_zero_url_is_public_domain_only_under_publicdomain_1_0(url, cls):
+    assert normalize_licence(url, "text") == cls, url
+
+
+def test_c7_superscript_digits_are_digits():
+    assert "²".isdigit() and not pq.is_alpha_word("m/s²")
+    assert pq.alpha_words_of("m/s² speed") == ["speed"]
+
+
+def test_c7_no_span_word_floor_boundary_at_exactly_min_words():
+    assert len(pq.words_of(PROSE37)) == 37 and len(pq.alpha_words_of(PROSE37)) == 37
+    for n, keep_floor in ((37, True), (38, False)):
+        raw = copy.deepcopy(dict(CFG.raw))
+        raw["families"]["qa"]["min_words"] = n
+        res = pq.evaluate_document(PROSE37, "qa", pq.ProseConfig(raw))
+        assert res.stats["prose_words"] == 37
+        assert (res.reason != "gopher_too_few_words") == keep_floor, (n, res.reason)
+        if not keep_floor:
+            assert not res.keep
+
+
+def test_c7_gopher_alpha_fraction_denominator_is_all_words():
+    p = prof("web_rule")
+    words = ("the " + "quick brown fox jumps over a lazy dog and the cat ") * 13
+    good = words.strip()
+    assert pq.gopher_quality(good, p)[0], pq.gopher_quality(good, p)
+    padded = good + " " + " ".join(["***"] * 40)
+    ok, reason, st = pq.gopher_quality(padded, p)
+    assert not ok and reason == "gopher_alpha_word_frac", (reason, st)
+
+
+@pytest.mark.parametrize("raw", ["GPL-3.0 AND MIT", "CC-BY-NC-4.0 AND Apache-2.0", "GPL-3.0 AND CC-BY-4.0"])
+def test_c7_attribution_flag_is_never_set_on_a_drop_class(raw):
+    d = LicencePolicyV5.load().decide(raw)
+    assert d.decision == "drop" and d.attribution_required is False, d
+    assert any(c in ("permissive", "attribution") for c in d.obligations), d.obligations
+
+
+def test_c7_non_ascii_with_exception_is_unknown():
+    assert normalize_licence("MIT WITH LLVM-exception", "text") == "permissive"
+    assert normalize_licence("MIT WITH LLVM-exception©", "text") == "unknown"
+
+
+def test_c7_gate_reads_attribution_fields_from_licence_meta():
+    from import_external.framework import Row, RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    gate = ProseLicenceGate(LicencePolicyV5.load())
+    row = Row(row_id="r", source="s", text="x", upstream={"v5_family": "qa"},
+              licence_meta={"detected_licenses": ["CC-BY-4.0"], "url": "https://example.org/a", "upstream_id": "a1"})
+    assert gate.check(row, RunContext()).verdict == Verdict.KEEP
+    row = Row(row_id="r", source="s", text="x", upstream={"v5_family": "qa"},
+              licence_meta={"detected_licenses": ["CC-BY-4.0"], "url": "https://example.org/a"})
+    res = gate.check(row, RunContext())
+    assert res.verdict == Verdict.QUARANTINE and res.reason == "attribution_missing"

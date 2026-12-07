@@ -36,9 +36,11 @@ Sources (checked against huggingface/datatrove main, src/datatrove/pipeline/filt
   * Own (chosen here, not published): every threshold of the non-web profiles (wiki, books_pd, textbooks, papers,
     qa), all ``english`` thresholds, the per-family ``max_bytes``, and every ``exempt`` setting.
 
-Near-code tokens never count as prose (all families). An "alpha word" is a whitespace token with at least one letter
-and no digit. The document word floor (``min_words``) and the remainder floor (``prose_floor``) count alpha words
-only; the Gopher alphabetic-word fraction counts alpha words over all tokens; the English stop-word fraction divides
+Tokens containing a digit are never alpha words (all families), so digit-bearing code tokens (``0x1f``, ``v2``,
+``m/s²``: ``'²'.isdigit()`` is True) never count as prose. Known gap: unfenced or indented code made of alphabetic
+tokens (SQL, Python) is not detected yet; it is tracked as lane C2. Indented blocks are not removed spans. An "alpha
+word" is a whitespace token with at least one letter and no digit. The document word floor (``min_words``) and the
+remainder floor (``prose_floor``) count alpha words only; the Gopher alphabetic-word fraction counts alpha words over all tokens; the English stop-word fraction divides
 by every non-symbol token, digit-bearing ones included. The upper bound ``max_words`` and the Gopher mean word length
 count every non-symbol token.
 

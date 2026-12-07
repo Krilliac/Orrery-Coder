@@ -239,6 +239,8 @@ def _cc_url_term(m: "re.Match[str]") -> Optional[str]:
         return None
     if kind == "publicdomain":  # the CC0 and Public Domain Mark tools exist only as version 1.0
         return {"zero": "cc0", "mark": "pdm"}.get(code) if ver == "1.0" else None
+    if code in ("zero", "mark"):  # the tools live under /publicdomain/ only: /licenses/zero is not a licence URL
+        return None
     return f"cc-{code}-{ver}" if ver else f"cc-{code}"
 
 
@@ -416,6 +418,22 @@ def _is_str_map(v: Any) -> bool:
     return isinstance(v, Mapping) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items())
 
 
+# Known copyleft, restricted (NC/ND) and share-alike ids and forms. An alias key that is a prefix of one of them (in the
+# folded or the compact form) is ambiguous ("cc" could be cc-by-sa, "odc" could be odc-odbl) and is refused. The GFDL
+# family is left out on purpose: its only alias key is its own family part ("gfdl" -> GFDL-1.3).
+_RESTRICTIVE_FORMS = (
+    "cc-by-sa", "cc-by-nc", "cc-by-nd", "cc-by-nc-sa", "cc-by-nc-nd", "cc-by-sa-nc", "ccbync", "ccbynd", "ccbysa",
+    "non-commercial", "noncommercial", "no-derivatives", "noderiv", "share-alike", "sharealike",
+    "gpl", "gnu-gpl", "agpl", "lgpl", "gnu-general-public-license", "gnu-lesser-general-public-license",
+    "gnu-library-general-public-license", "gnu-affero-general-public-license", "mpl", "epl", "eupl", "osl", "cddl",
+    "cpl", "rpl", "sspl", "odbl", "odc-odbl", "cecill", "copyleft", "commons-clause")
+
+
+def _ambiguous_alias_key(fk: str) -> bool:
+    ck = _NON_ALNUM.sub("", fk)
+    return any(f.startswith(fk) or _NON_ALNUM.sub("", f).startswith(ck) for f in _RESTRICTIVE_FORMS)
+
+
 def _validate_aliases(raw: Mapping[str, Any]) -> None:
     """Every alias key must be a term the classifier does not know (unknown with the aliases off; the content kind
     only ever turns share-alike into copyleft, so checking the text kind covers both) and the family part of its
@@ -436,6 +454,28 @@ def _validate_aliases(raw: Mapping[str, Any]) -> None:
                              f"a CC-BY attribution id or a listed permissive id")
         if not fv.startswith(fk + "-"):
             raise ValueError(f"licence policy term_aliases key {k!r} is not the family part of its target {v!r}")
+        if _ambiguous_alias_key(fk):
+            raise ValueError(f"licence policy term_aliases key {k!r} is a prefix of a copyleft, restricted or "
+                             f"share-alike id and so ambiguous")
+
+
+def _validate_long_names(raw: Mapping[str, Any]) -> None:
+    """Every long name must name a known id, must not turn a copyleft-pattern name into a non-copyleft id, and its
+    name must not classify (long names off, aliases off, text and code kinds) as anything but unknown or the class of
+    its target."""
+    bare = _rules_from({**raw, "long_names": {}, "term_aliases": {}})
+    for k, v in raw.get("long_names", {}).items():
+        for kind in KINDS:
+            target = parse_licence(v, kind, rules=bare).cls
+            if target == "unknown":
+                raise ValueError(f"licence policy long_names target {v!r} (for {k!r}) is not a known id")
+            name = parse_licence(k, kind, rules=bare).cls
+            if name == "copyleft" and target != "copyleft":
+                raise ValueError(f"licence policy long_names key {k!r} is a copyleft name mapped to the "
+                                 f"non-copyleft id {v!r}")
+            if name != "unknown" and name != target:
+                raise ValueError(f"licence policy long_names key {k!r} classifies as {name!r} but its target "
+                                 f"{v!r} as {target!r}")
 
 
 def _validate_policy(raw: Any) -> None:
@@ -484,6 +524,7 @@ def _validate_policy(raw: Any) -> None:
     if classes["unknown"]["decision"] == "allow":
         raise ValueError("licence policy class 'unknown' must not have decision 'allow'")
     _validate_aliases(raw)
+    _validate_long_names(raw)
 
 
 @dataclass(frozen=True)
