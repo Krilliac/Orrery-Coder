@@ -158,8 +158,14 @@ OPTIM_OPT_DEFAULTS: dict[str, Any] = {
     "z_loss_coef": 0.0,
     "embed_lr_mult": 1.0,
     "lm_head_lr_mult": 1.0,
+    "mu_centering": False,  # C5-MU: subtract the mean embedding row after every opt.step() (tied embeddings only)
+    "mu_loss_coef": 0.0,  # C5-MU: add coef * ||mean embedding row||^2 to the loss (tied embeddings only)
 }
 OPTIM_OPT_KEYS = tuple(OPTIM_OPT_DEFAULTS)
+# Keys that are NOT keyword arguments of ``HybridMuonAdamW.from_model``: applied to the model or the training step.
+NON_OPTIMIZER_OPT_KEYS = ("z_loss_coef", "mu_centering", "mu_loss_coef")
+# Keys that stay out of the spec hash while at their default, so receipts measured before they existed keep their hash.
+HASH_NEUTRAL_OPT_KEYS = ("mu_centering", "mu_loss_coef")
 NS_COEFF_CHOICES = ("default", "polar_express")
 LOADER_KEYS = ("doc_shuffle", "fim_rate", "fim_spm_rate", "bos_id", "fim_ids", "randomize_first_epoch")
 COMPILE_MODES = ("blocks", "model", "none")
@@ -359,18 +365,20 @@ def validate_optim_opts(rung: str, opts: Any) -> None:
     bad = set(opts) - set(OPTIM_OPT_KEYS)
     if bad:
         raise ValueError(f"{rung}: unknown optim_opts {sorted(bad)}; known: {list(OPTIM_OPT_KEYS)}")
-    for key in ("normuon", "cautious_wd"):
+    for key in ("normuon", "cautious_wd", "mu_centering"):
         if key in opts and not isinstance(opts[key], bool):
             raise ValueError(f"{rung}: optim_opts.{key} must be a boolean, got {opts[key]!r}")
     if "ns_coeffs" in opts and opts["ns_coeffs"] not in NS_COEFF_CHOICES:
         raise ValueError(f"{rung}: optim_opts.ns_coeffs must be one of {NS_COEFF_CHOICES}, got {opts['ns_coeffs']!r}")
-    for key in ("normuon_beta2", "z_loss_coef", "embed_lr_mult", "lm_head_lr_mult"):
+    for key in ("normuon_beta2", "z_loss_coef", "embed_lr_mult", "lm_head_lr_mult", "mu_loss_coef"):
         if key in opts and (isinstance(opts[key], bool) or not isinstance(opts[key], (int, float))):
             raise ValueError(f"{rung}: optim_opts.{key} must be a number, got {opts[key]!r}")
     if "normuon_beta2" in opts and not (0.0 <= float(opts["normuon_beta2"]) < 1.0):
         raise ValueError(f"{rung}: optim_opts.normuon_beta2 must be in [0, 1), got {opts['normuon_beta2']!r}")
     if "z_loss_coef" in opts and not (float(opts["z_loss_coef"]) >= 0.0):
         raise ValueError(f"{rung}: optim_opts.z_loss_coef must be >= 0, got {opts['z_loss_coef']!r}")
+    if "mu_loss_coef" in opts and not (float(opts["mu_loss_coef"]) >= 0.0 and math.isfinite(float(opts["mu_loss_coef"]))):
+        raise ValueError(f"{rung}: optim_opts.mu_loss_coef must be a finite number >= 0, got {opts['mu_loss_coef']!r}")
     for key in ("embed_lr_mult", "lm_head_lr_mult"):
         if key in opts and not (float(opts[key]) > 0.0):
             raise ValueError(f"{rung}: optim_opts.{key} must be > 0, got {opts[key]!r}")
@@ -495,6 +503,9 @@ def _hash_view(spec: dict[str, Any]) -> dict[str, Any]:
     out = {k: v for k, v in out.items() if not (k in CKPT_SPEC_KEYS and v is None)}
     if out.get("intra_doc_backend", INTRA_DOC_BACKEND_DEFAULT) == INTRA_DOC_BACKEND_DEFAULT:
         out.pop("intra_doc_backend", None)
+    opts = out.get("optim_opts")
+    if isinstance(opts, dict) and any(k in opts and opts[k] == OPTIM_OPT_DEFAULTS[k] for k in HASH_NEUTRAL_OPT_KEYS):
+        out["optim_opts"] = {k: v for k, v in opts.items() if not (k in HASH_NEUTRAL_OPT_KEYS and v == OPTIM_OPT_DEFAULTS[k])}
     return out
 
 
@@ -1506,12 +1517,21 @@ def run_one(
         model.train()
         optim_opts = {**OPTIM_OPT_DEFAULTS, **spec["optim_opts"]}
         model.z_loss_coef = float(optim_opts["z_loss_coef"])
+        mu_centering = bool(optim_opts["mu_centering"])
+        mu_loss_coef = float(optim_opts["mu_loss_coef"])
+        apply_mu_centering = mu_loss = None
+        if mu_centering or mu_loss_coef > 0.0:
+            if not getattr(model.config, "tie_word_embeddings", False):
+                raise ValueError(
+                    "optim_opts.mu_centering / mu_loss_coef act on the tied embedding; this model has untied embeddings"
+                )
+            from orrery.optim_extras import apply_mu_centering, mu_loss
         opt = HybridMuonAdamW.from_model(
             model,
             adam_lr=float(spec["adam_lr"]),
             muon_lr=float(spec["muon_lr"]),
             weight_decay=float(spec["weight_decay"]),
-            **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
+            **{k: v for k, v in optim_opts.items() if k not in NON_OPTIMIZER_OPT_KEYS},
         )
         base_lrs = [float(g["lr"]) for g in opt.param_groups]
         if compile_scope(spec["compile_mode"]) == "transformer-blocks" and device.type == "cuda":
@@ -1651,10 +1671,14 @@ def run_one(
                         if moe_aux:
                             loss = loss + out.aux_loss / float(accum)
                         ce_part = ce.detach().float()
+                if mu_loss_coef > 0.0:  # C5-MU: added to the backprop loss only, never to the reported CE
+                    loss = loss + mu_loss(model.get_input_embeddings().weight, mu_loss_coef) / float(accum)
                 loss.backward()
                 step_loss += ce_part
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if mu_centering:  # C5-MU: after the optimizer step, under no_grad inside apply_mu_centering
+                apply_mu_centering(model.get_input_embeddings().weight)
             if pkm_mod is not None:
                 pkm_mod.pop_touched_slots()  # a host-RAM PKM table records every touched slot; nothing else drains it
             loss_buf[step] = step_loss
@@ -1765,6 +1789,8 @@ def run_one(
             "schedule": "wsd",
             "precision": "bf16-autocast" if device.type == "cuda" else "fp32 (cpu)",
             "tf32": bool(spec["tf32"]),
+            "mu_centering": mu_centering,
+            "mu_loss_coef": mu_loss_coef,
             "attn_backend": spec["attn_backend"],
             "attention_modules": n_attn,
             "deltanet_backend": spec["deltanet_backend"],
