@@ -1556,10 +1556,10 @@ def test_optim_opt_keys_match_the_optimizer_and_trainer_signatures():
     from orrery.muon import HybridMuonAdamW
 
     params = set(inspect.signature(HybridMuonAdamW.from_model).parameters)
-    assert set(L.OPTIM_OPT_KEYS) - {"z_loss_coef"} <= params
+    assert set(L.OPTIM_OPT_KEYS) - set(L.NON_OPTIMIZER_OPT_KEYS) <= params
     assert L.OPTIM_OPT_DEFAULTS["z_loss_coef"] == 0.0 and "optim_opts" in L.RUN_KEYS
     for key, default in L.OPTIM_OPT_DEFAULTS.items():
-        if key != "z_loss_coef":
+        if key not in L.NON_OPTIMIZER_OPT_KEYS:
             assert inspect.signature(HybridMuonAdamW.from_model).parameters[key].default == default, key
 
 
@@ -1684,6 +1684,159 @@ def test_optim_opts_reach_the_optimizer_and_model_in_a_real_run(_ladder_tokenize
     assert len(ce_seen) == 12  # the z-loss was active on every training micro-batch
     # logged train CE is the mean of the pure CE, not CE + z
     assert abs(rec["final"]["train_ce_last50"] - sum(ce_seen) / len(ce_seen)) < 1e-4
+
+
+# --------------------------------------------------------------------------------------------------------------
+# C5-MU: optim_opts.mu_centering / mu_loss_coef (embedding-mean controls)
+# --------------------------------------------------------------------------------------------------------------
+_PIN_FP = {"manifest_sha256": "a", "tokenizer_json_sha256": "b"}
+_PIN_IDENTITY = {"code_sha256": {}, "runner_sha256": "x", "heldout_lang_sha256": None}
+# Pinned from the shipped rungs.json with the pre-C5-MU runner: these must never move.
+_PIN_Q0 = "0d579a38d85b0ee6b36a915e45fc82333feeede87f722de211a7503d1ebb26f5"
+_PIN_O1 = "67c5794bbcc1c0aa9e25ccec293e6af578b950dfefd104087dd258c73405de9a"
+
+
+def _shipped_spec(rung: str) -> dict:
+    return next(s for s, _ in L.expand_runs(L.load_rungs(L.DEFAULT_RUNGS)) if s["rung"] == rung)
+
+
+def _pin_hash(spec: dict) -> str:
+    return L.spec_hash(spec, _PIN_FP, "cpu", _PIN_IDENTITY)
+
+
+def test_mu_defaults_keep_existing_spec_hashes_pinned():
+    assert _pin_hash(_shipped_spec("Q0")) == _PIN_Q0
+    assert _pin_hash(_shipped_spec("O1_normuon")) == _PIN_O1
+    # spelling the defaults out is the same run: neutral for the empty and the non-empty optim_opts alike
+    q0 = _shipped_spec("Q0")
+    assert _pin_hash(dict(q0, optim_opts={"mu_centering": False, "mu_loss_coef": 0.0})) == _PIN_Q0
+    o1 = _shipped_spec("O1_normuon")
+    assert _pin_hash(dict(o1, optim_opts={**o1["optim_opts"], "mu_centering": False, "mu_loss_coef": 0})) == _PIN_O1
+    assert "mu_centering" not in L._hash_view(dict(o1, optim_opts={**o1["optim_opts"], "mu_centering": False}))["optim_opts"]
+
+
+def test_mu_settings_change_the_spec_hash_when_on():
+    q0 = _shipped_spec("Q0")
+    on_c = _pin_hash(dict(q0, optim_opts={"mu_centering": True}))
+    on_l = _pin_hash(dict(q0, optim_opts={"mu_loss_coef": 1e-4}))
+    on_l2 = _pin_hash(dict(q0, optim_opts={"mu_loss_coef": 2e-4}))
+    assert len({_PIN_Q0, on_c, on_l, on_l2}) == 4
+    assert L._hash_view(dict(q0, optim_opts={"mu_centering": True}))["optim_opts"] == {"mu_centering": True}
+
+
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ({"mu_centering": 1}, "boolean"),
+        ({"mu_centering": "true"}, "boolean"),
+        ({"mu_loss_coef": -1e-4}, "mu_loss_coef"),
+        ({"mu_loss_coef": float("nan")}, "mu_loss_coef"),
+        ({"mu_loss_coef": float("inf")}, "mu_loss_coef"),
+        ({"mu_loss_coef": "1e-4"}, "number"),
+        ({"mu_loss_coef": True}, "number"),
+    ],
+)
+def test_validate_spec_rejects_bad_mu_opts(bad, match):
+    with pytest.raises(ValueError, match=match):
+        L.expand_runs(tiny_rungs_doc({"optim_opts": bad}))
+    assert L.expand_runs(tiny_rungs_doc({"optim_opts": {"mu_centering": True, "mu_loss_coef": 1e-4}}))
+    assert L.expand_runs(tiny_rungs_doc({"optim_opts": {"mu_centering": False, "mu_loss_coef": 0}}))
+
+
+def _spy_mu(monkeypatch):
+    """Record every apply_mu_centering / mu_loss call and the loss handed to backward()."""
+    from orrery import optim_extras as X
+
+    calls = {"center": [], "mu": [], "backward": [], "forward": []}
+    real_center, real_mu = X.apply_mu_centering, X.mu_loss
+
+    def center(emb):
+        before = emb.detach().mean(dim=0).abs().max().item()
+        out = real_center(emb)
+        calls["center"].append((before, emb.detach().mean(dim=0).abs().max().item()))
+        return out
+
+    def mu(emb, coef):
+        out = real_mu(emb, coef)
+        expect = coef * emb.detach().float().mean(dim=0).pow(2).sum()
+        calls["mu"].append((float(out.detach()), float(expect), coef))
+        return out
+
+    monkeypatch.setattr(X, "apply_mu_centering", center)
+    monkeypatch.setattr(X, "mu_loss", mu)
+    real_backward = torch.Tensor.backward
+
+    def backward(self, *a, **k):
+        calls["backward"].append(float(self.detach()))
+        return real_backward(self, *a, **k)
+
+    monkeypatch.setattr(torch.Tensor, "backward", backward)
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    real_forward = OrreryForCausalLM.forward
+
+    def fwd(self, *a, **k):
+        out = real_forward(self, *a, **k)
+        if self.training:
+            calls["forward"].append(float(out.loss.detach()))
+        return out
+
+    monkeypatch.setattr(OrreryForCausalLM, "forward", fwd)
+    return calls
+
+
+def test_mu_centering_centres_the_embedding_after_every_step_and_is_recorded(_ladder_tokenizer, tmp_path, monkeypatch):
+    calls = _spy_mu(monkeypatch)
+    data = make_data_dir(tmp_path)
+    out = tmp_path / "runs"
+    assert cli(tmp_path, tiny_rungs_doc({"optim_opts": {"mu_centering": True}}), data, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "MEASURED"
+    assert len(calls["center"]) == 12 and not calls["mu"]
+    assert all(after < 1e-6 for _, after in calls["center"])
+    assert any(before > 1e-6 for before, _ in calls["center"])  # the hook did real work, it was not already centred
+    assert rec["spec"]["optim_opts"] == {"mu_centering": True}
+    assert rec["train"]["mu_centering"] is True and rec["train"]["mu_loss_coef"] == 0.0
+
+
+def test_mu_loss_adds_the_expected_term_before_backward_and_is_recorded(_ladder_tokenizer, tmp_path, monkeypatch):
+    calls = _spy_mu(monkeypatch)
+    data = make_data_dir(tmp_path)
+    out = tmp_path / "runs"
+    coef = 5e-3
+    assert cli(tmp_path, tiny_rungs_doc({"optim_opts": {"mu_loss_coef": coef}}), data, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "MEASURED" and not calls["center"]
+    assert len(calls["mu"]) == len(calls["backward"]) == len(calls["forward"]) == 12  # grad_accum 1
+    for (got, expect, c), fwd_loss, bwd_loss in zip(calls["mu"], calls["forward"], calls["backward"]):
+        assert c == coef and got > 0.0 and abs(got - expect) <= 1e-6 * max(1.0, expect)
+        assert abs(bwd_loss - (fwd_loss + got)) <= 1e-4 * max(1.0, abs(bwd_loss))
+    assert rec["train"]["mu_loss_coef"] == coef and rec["train"]["mu_centering"] is False
+    # the reported train CE stays the pure main-head CE: it must not carry the mu term
+    assert abs(rec["final"]["train_ce_last50"] - sum(calls["forward"]) / 12) < 1e-4
+
+
+def test_mu_defaults_leave_the_run_untouched(_ladder_tokenizer, tmp_path, monkeypatch):
+    calls = _spy_mu(monkeypatch)
+    data = make_data_dir(tmp_path)
+    out = tmp_path / "runs"
+    assert cli(tmp_path, tiny_rungs_doc(), data, out) == 0
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert not calls["center"] and not calls["mu"]
+    assert rec["train"]["mu_centering"] is False and rec["train"]["mu_loss_coef"] == 0.0
+    assert rec["spec"]["optim_opts"] == {}
+
+
+@pytest.mark.parametrize("opts", [{"mu_centering": True}, {"mu_loss_coef": 1e-4}])
+def test_mu_refuses_untied_embeddings(_ladder_tokenizer, tmp_path, opts):
+    data = make_data_dir(tmp_path)
+    out = tmp_path / "runs"
+    doc = tiny_rungs_doc({"optim_opts": opts})
+    doc["rungs"][0]["run"]["config_overrides"]["tie_word_embeddings"] = False
+    cli(tmp_path, doc, data, out)
+    rec = json.loads(L.receipt_path(out, "A", 1).read_text(encoding="utf-8"))
+    assert rec["status"] == "FAILED"
+    assert rec["error"]["type"] == "ValueError" and "untied embeddings" in rec["error"]["message"]
 
 
 # --------------------------------------------------------------------------------------------------------------
