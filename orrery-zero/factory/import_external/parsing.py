@@ -10,14 +10,18 @@ import hashlib
 import importlib
 import atexit
 import base64
+import collections
 import json
+import os
 import queue
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unicodedata
 import warnings
 from typing import Any, Callable, Iterable, Optional, Protocol
 
@@ -192,9 +196,309 @@ class TreeSitterParser:
         return out
 
 
-# ``using module`` / ``using assembly`` ask the parser to resolve (load) what they name; they are commented out before
-# the text reaches pwsh so nothing named by the checked code is ever loaded.
-_PS_LOADING_USING = re.compile(r"(?i)\busing(\s+)(module|assembly)\b")
+# --- PowerShell load-directive pre-scan --------------------------------------------------------------------------------
+# Parser.ParseInput resolves what some constructs name while it parses: ``using module X`` looks X up (PSModulePath, or
+# X as a path), ``using assembly X`` loads X, and ``Import-DscResource -ModuleName X`` inside a ``configuration`` block
+# looks X up. A UNC or relative X in crawled text would make this host open it (SMB/NTLM credential leak, code load).
+# A document that contains such a directive is refused before any of its text reaches pwsh; it is never rewritten.
+#
+# The scan strips comments and string data the way the pwsh 7 tokenizer does (rules checked against pwsh 7.7
+# Parser.ParseInput on harmless local inputs, see tests/test_powershell_parser.py). Where pwsh's reading depends on
+# argument vs expression mode, which this scan does not track, it refuses the document instead of guessing:
+# ``#``, ``<#``, ``@'``/``@"`` and ``${`` are trusted as comment / here-string / braced-variable starts only at a
+# certain token start (start of text, whitespace, newline, ``;,(){}|&``, after a comment or after a continuation that
+# was itself at a token start); elsewhere they are refused unless both readings provably agree (``@'`` whose quoted-part
+# reading ends on the same quote, ``$(`` whose inside holds no quote, comment, backtick or ``${``). Unterminated
+# strings, here-strings, comments, ``${...}`` and ``$(...)`` are refused too (fail closed). Documents that contain none
+# of the words every directive needs are not tokenized at all (``_PS_CANDIDATES``).
+_PS_SQ = frozenset("'\u2018\u2019\u201a\u201b")             # pwsh accepts these as single quotes
+_PS_DQ = frozenset('"\u201c\u201d\u201e')                   # ... and these as double quotes
+_PS_TERMINATORS = frozenset(";,(){}|&")                    # always end a token, in every tokenizer mode
+_PS_HEADER_WS = frozenset(" \t\u00a0")                     # allowed between @' / @" and the newline
+_PS_WS = frozenset(" \t\f\v\u0085")                        # plus every Zs/Zl/Zp character (pwsh whitespace)
+_PS_CODE_SPECIAL = re.compile("[\\s'\"\u2018-\u201e#<@$`;,(){}|&]")
+_PS_SQ_NEXT = re.compile("['\u2018-\u201b]")
+_PS_SQ_FOOTER = re.compile("[\r\n]['\u2018-\u201b]@")
+_PS_DQ_SPECIAL = re.compile('[`$"\u201c-\u201e\r\n]')
+_PS_PARENS = re.compile(r"[()]")
+_PS_EOL = re.compile(r"[\r\n]")
+_PS_SUBEXPR_UNSAFE = re.compile("['\"\u2018-\u201e#`]")
+_PS_BRACED_VAR_END = re.compile(r"[`}]")
+_PS_MAX_DEPTH = 32
+# Words every load directive contains; a document without any of them (after removing backticks) cannot hold one.
+_PS_CANDIDATES = ("using", "dscresource", "configuration", "requires")
+# Over-approximate case folding: pwsh keywords are ASCII, but dotless i / long s and the dash variants are folded too.
+_PS_FOLD = {0x131: "i", 0x17F: "s", 0x2013: "-", 0x2014: "-", 0x2015: "-"}
+_PS_DIRECTIVES = (
+    # Every ``using`` statement kind is refused, ``using namespace`` included (not shown never to load anything).
+    # Only a word character before the keyword makes it part of another token: ``$x--using``, ``${a}using``,
+    # ``$?using`` and ``@$using`` all reach pwsh's parser as the keyword (checked).
+    ("using", re.compile(r"(?<!\w)using\s*(?:module|assembly|namespace|type|command)")),
+    ("import-dscresource", re.compile(r"import-dscresource")),
+    ("configuration", re.compile(r"(?<!\w)configuration(?!\w)\s*(?:\([^()]*\)|[^\s{}()=;,|&]+)?\s*\{")),
+)
+_PS_REQUIRES_HEAD = re.compile(r"\s*requires")
+_PS_REQUIRES_LOAD = re.compile(r"-\s*[ma]")                # -Modules / -Assembly (pwsh accepts prefixes)
+
+
+class _PsRefusal(Exception):
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
+def _ps_ambiguous(what: str) -> _PsRefusal:
+    return _PsRefusal("prescan_untokenizable", f"ambiguous: {what}")
+
+
+def _ps_untokenizable(what: str) -> _PsRefusal:
+    return _PsRefusal("prescan_untokenizable", what)
+
+
+def _ps_is_ws(c: str) -> bool:
+    return c in _PS_WS or unicodedata.category(c) in ("Zs", "Zl", "Zp")
+
+
+def _ps_char(text: str, k: int) -> str:
+    return text[k] if k < len(text) else ""
+
+
+def _ps_braced_var_end(text: str, i: int) -> int:
+    """``i`` is just after ``${``; returns the index after the closing ``}`` (a backtick escapes the next char)."""
+    while True:
+        m = _PS_BRACED_VAR_END.search(text, i)
+        if m is None:
+            raise _ps_untokenizable("unterminated ${...}")
+        if m.group() == "`":
+            i = m.end() + 1
+            continue
+        return m.end()
+
+
+def _ps_sq_end(text: str, i: int) -> int:
+    """``i`` is just after the opening quote; any two adjacent single-quote characters are an escaped quote."""
+    while True:
+        m = _PS_SQ_NEXT.search(text, i)
+        if m is None:
+            raise _ps_untokenizable("unterminated single-quoted string")
+        if _ps_char(text, m.end()) in _PS_SQ:
+            i = m.end() + 1
+            continue
+        return m.end()
+
+
+def _ps_subexpr_close(text: str, i: int) -> int:
+    """pwsh finds the end of ``$(`` inside a string (and inside a bare-word token) by counting ``(`` and ``)`` only,
+    ignoring quotes, comments and backticks; it then parses the inside on its own. Returns the index of the ``)``."""
+    depth = 1
+    for m in _PS_PARENS.finditer(text, i):
+        depth += 1 if m.group() == "(" else -1
+        if depth == 0:
+            return m.start()
+    raise _ps_untokenizable("unterminated $( in a string")
+
+
+def _ps_dq_end(text: str, i: int, here: bool, depth: int, out: list[str], requires: list[str]) -> int:
+    """Body of a double-quoted string (``here``: of an ``@"`` here-string, with ``i`` on the header newline). The code
+    of every ``$(...)`` is scanned recursively; everything else is data. Returns the index after the terminator."""
+    while True:
+        m = _PS_DQ_SPECIAL.search(text, i)
+        if m is None:
+            raise _ps_untokenizable("unterminated here-string" if here else "unterminated double-quoted string")
+        j = m.start()
+        c = text[j]
+        if c == "`":
+            if j + 1 >= len(text):
+                raise _ps_untokenizable("backtick at end of text")
+            i = j + 2
+        elif c == "$":
+            nxt = _ps_char(text, j + 1)
+            if nxt == "(":
+                close = _ps_subexpr_close(text, j + 2)
+                out.append("$(")
+                _ps_scan_code(text[j + 2:close], depth + 1, out, requires)
+                out.append(")")
+                i = close + 1
+            elif nxt == "{":
+                i = _ps_braced_var_end(text, j + 2)
+            elif nxt in ("$", "?", "^"):                   # $$ $? $^: a following { or ( is plain text
+                i = j + 2
+            else:
+                i = j + 1
+        elif here:
+            if c in "\r\n" and _ps_char(text, j + 1) in _PS_DQ and _ps_char(text, j + 2) == "@":
+                return j + 3
+            i = j + 1
+        elif c in _PS_DQ:
+            if _ps_char(text, j + 1) in _PS_DQ:
+                i = j + 2
+            else:
+                return j + 1
+        else:
+            i = j + 1
+
+
+def _ps_here_string_end(text: str, i: int, depth: int, out: list[str], requires: list[str]) -> int:
+    """``i`` is on the ``@`` of ``@'`` / ``@"``. Returns the index after the footer (newline, quote, ``@``)."""
+    quote = text[i + 1]
+    k = i + 2
+    while k < len(text) and text[k] in _PS_HEADER_WS:
+        k += 1
+    if _ps_char(text, k) not in ("\r", "\n"):
+        raise _ps_untokenizable("characters after a here-string header")
+    if quote in _PS_SQ:
+        m = _PS_SQ_FOOTER.search(text, k)
+        if m is None:
+            raise _ps_untokenizable("unterminated here-string")
+        out.append("''")
+        return m.end()
+    out.append('"')
+    end = _ps_dq_end(text, k, True, depth, out, requires)
+    out.append('"')
+    return end
+
+
+def _ps_scan_code(text: str, depth: int, out: list[str], requires: list[str]) -> None:
+    """Appends ``text`` to ``out`` with comments removed, string data blanked, continuations joined and escapes
+    resolved. Records ``#requires`` comments that name modules or assemblies in ``requires``."""
+    if depth > _PS_MAX_DEPTH:
+        raise _ps_untokenizable("nesting too deep")
+    n = len(text)
+    i = 0
+    token_start = True
+    while i < n:
+        m = _PS_CODE_SPECIAL.search(text, i)
+        if m is None:
+            out.append(text[i:])
+            return
+        j = m.start()
+        if j > i:
+            out.append(text[i:j])
+            token_start = False
+            i = j
+        c = text[i]
+        nxt = _ps_char(text, i + 1)
+        if c in "\r\n":
+            out.append(c)
+            token_start = True
+            i += 1
+        elif c.isspace():
+            if _ps_is_ws(c):
+                out.append(" ")
+                token_start = True
+            else:                                          # \x1c-\x1f: part of a token for pwsh
+                out.append(c)
+                token_start = False
+            i += 1
+        elif c in _PS_TERMINATORS:
+            out.append(c)
+            token_start = True
+            i += 1
+        elif c == "#":
+            if not token_start:
+                raise _ps_ambiguous("'#' inside a token")
+            eol = _PS_EOL.search(text, i + 1)              # a line comment ends only at \r or \n
+            e = eol.start() if eol is not None else n
+            body = text[i + 1:e].translate(_PS_FOLD).lower()
+            if _PS_REQUIRES_HEAD.match(body) and _PS_REQUIRES_LOAD.search(body):
+                requires.append(text[i:e])
+            i = e
+        elif c == "<" and nxt == "#":
+            if not token_start:
+                raise _ps_ambiguous("'<#' inside a token")
+            e = text.find("#>", i + 2)                     # block comments do not nest: the first #> ends it
+            if e < 0:
+                raise _ps_untokenizable("unterminated block comment")
+            out.append("\n" if ("\n" in text[i:e] or "\r" in text[i:e]) else " ")
+            i = e + 2
+            token_start = True
+        elif c == "@" and (nxt in _PS_SQ or nxt in _PS_DQ):
+            end = _ps_here_string_end(text, i, depth, out, requires)
+            if not token_start:
+                # Inside a bare-word token ``@`` is a plain character and the quote opens an ordinary quoted part.
+                # Accept only when that reading ends on the same quote (the footer's), so both see the same data.
+                scratch: list[str] = []
+                try:
+                    alt = (_ps_sq_end(text, i + 2) if nxt in _PS_SQ
+                           else _ps_dq_end(text, i + 2, False, depth, scratch, []))
+                except _PsRefusal:
+                    alt = -1
+                if alt != end - 1:
+                    raise _ps_ambiguous("here-string header inside a token")
+            i = end
+            token_start = False
+        elif c in _PS_SQ:
+            i = _ps_sq_end(text, i + 1)
+            out.append("''")
+            token_start = False
+        elif c in _PS_DQ:
+            out.append('"')
+            i = _ps_dq_end(text, i + 1, False, depth, out, requires)
+            out.append('"')
+            token_start = False
+        elif c == "$" and nxt in ("$", "?", "^"):           # $$ $? $^: the next { or ( starts a new token
+            out.append(" ")                                # a variable token: nothing to match in it
+            i += 2
+            token_start = False
+        elif c == "$" and nxt == "{":
+            # ``${`` is a braced variable only where the ``$`` starts a variable: not in ``-p${`` (parameter token)
+            # or ``@${`` (splat); this scan cannot tell those from ``x${a}`` inside a bare word.
+            if not token_start:
+                raise _ps_ambiguous("'${' inside a token")
+            i = _ps_braced_var_end(text, i + 2)
+            out.append(" ")                                # a variable token: nothing to match in it
+            token_start = False
+        elif c == "$" and nxt == "(" and not token_start:
+            # In a bare-word token pwsh ends ``$(`` by counting parens only; in an expression by real tokens. Both
+            # agree when the inside holds nothing that could hide a paren (no quote, comment, backtick or ``${``).
+            close = _ps_subexpr_close(text, i + 2)
+            inner = text[i + 2:close]
+            if _PS_SUBEXPR_UNSAFE.search(inner) or "${" in inner:
+                raise _ps_ambiguous("'$(' inside a token")
+            out.append("$(")
+            _ps_scan_code(inner, depth + 1, out, requires)
+            out.append(")")
+            i = close + 1
+            token_start = False
+        elif c == "`":
+            if nxt == "":
+                raise _ps_untokenizable("backtick at end of text")
+            if nxt in "\r\n":                              # line continuation: whitespace, keeps token_start
+                i += 3 if (nxt == "\r" and _ps_char(text, i + 2) == "\n") else 2
+                out.append(" ")
+            else:                                          # escaped char: kept, so Import`-DscResource still matches
+                out.append(nxt)
+                i += 2
+                token_start = False
+        else:                                              # '<', '@', '$' that start nothing special
+            out.append(c)
+            token_start = False
+            i += 1
+
+
+def prescan_powershell(text: str) -> Optional[tuple[str, str]]:
+    """None when ``text`` holds no construct that makes pwsh's parser load or look up anything, else
+    ``(reason, detail)`` with reason ``load_directive`` or ``prescan_untokenizable``. Pure; thread-safe."""
+    probe = text.replace("`\r\n", "").replace("`\n", "").replace("`\r", "").replace("`", "")
+    probe = probe.translate(_PS_FOLD).lower()
+    if not any(w in probe for w in _PS_CANDIDATES):
+        return None
+    out: list[str] = []
+    requires: list[str] = []
+    try:
+        _ps_scan_code(text, 0, out, requires)
+    except _PsRefusal as r:
+        return r.reason, r.detail
+    except RecursionError:
+        return "prescan_untokenizable", "nesting too deep"
+    if requires:
+        return "load_directive", "#requires"
+    norm = "".join(out).translate(_PS_FOLD).lower()
+    for name, rx in _PS_DIRECTIVES:
+        if rx.search(norm):
+            return "load_directive", name
+    return None
 
 
 class PowerShellUnavailable(RuntimeError):
@@ -203,15 +507,22 @@ class PowerShellUnavailable(RuntimeError):
 
 # One request per line on stdin: "<id> <base64(utf-8 text)>". One JSON line back per request. The text is only handed
 # to Parser.ParseInput (builds the AST and the error list); nothing is invoked, dot-sourced or imported.
+# Defence in depth behind ``prescan_powershell``: module lookups see only an empty directory (the process cwd is another
+# empty directory), the worker calls no cmdlet (so nothing is auto-loaded), and any parse error that reports a module,
+# assembly or DSC resource lookup comes back as ``load`` so the document is refused, never accepted.
 _PWSH_WORKER = r"""
 $ErrorActionPreference = 'Stop'
-$utf8 = New-Object System.Text.UTF8Encoding($false)
+if (-not $env:ORRERY_PWSH_EMPTY_MODULES) { exit 3 }
+$env:PSModulePath = $env:ORRERY_PWSH_EMPTY_MODULES
+$utf8 = [System.Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = $utf8
 [Console]::OutputEncoding = $utf8
 $in = [Console]::In
 $out = [Console]::Out
-# Parse results that depend on what this host has installed (modules, types, DSC resources), not on the script text.
-$ignored = @('ModuleNotFoundDuringParse', 'TypeNotFound', 'ResourceNotDefined')
+# TypeNotFound depends on what this host has loaded, not on the script text.
+$ignored = @('TypeNotFound')
+# ModuleNotFoundDuringParse, ErrorLoadingAssembly, CannotLoadAssembly*, DscResourcesNotFoundDuringParsing, ...
+$loadRx = 'Module|Assembly|Dsc|Resource|DataFile'                 # case-sensitive: ErrorIds are PascalCase
 $probe = $null; $perr = $null
 $null = [System.Management.Automation.Language.Parser]::ParseInput('1', [ref]$probe, [ref]$perr)
 $out.WriteLine('{"ready":true}'); $out.Flush()
@@ -225,8 +536,15 @@ while ($true) {
         $tokens = $null; $errs = $null
         $null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
         $n = 0
-        foreach ($e in $errs) { if ($ignored -notcontains $e.ErrorId) { $n++ } }
-        $res = '{"id":' + $id + ',"errors":' + $n + '}'
+        $load = @()
+        foreach ($e in $errs) {
+            $eid = [string]$e.ErrorId
+            if ($eid -cmatch $loadRx) { $load += $(if ($eid -match '^[A-Za-z0-9_.]+$') { $eid } else { 'Other' }) }
+            elseif ($ignored -notcontains $eid) { $n++ }
+        }
+        $res = '{"id":' + $id + ',"errors":' + $n
+        if ($load.Count -gt 0) { $res += ',"load":"' + ($load -join ',') + '"' }
+        $res += '}'
     } catch {
         $res = '{"id":' + $id + ',"fault":true}'
     }
@@ -235,12 +553,51 @@ while ($true) {
 """
 
 
+def _pwsh_worker_env(root: str, exe: str) -> dict[str, str]:
+    """A scrubbed environment for the worker: nothing inherited but what the OS loader needs; home, temp and the module
+    path point into ``root`` (a fresh private temp directory), and pwsh telemetry / update checks are off."""
+    home = os.path.join(root, "home")
+    tmp = os.path.join(root, "tmp")
+    modules = os.path.join(root, "modules")
+    env = {"PSModulePath": modules, "ORRERY_PWSH_EMPTY_MODULES": modules,
+           "POWERSHELL_TELEMETRY_OPTOUT": "1", "POWERSHELL_UPDATECHECK": "Off",
+           "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+           "HOME": home, "TEMP": tmp, "TMP": tmp, "TMPDIR": tmp}
+    path = [os.path.dirname(exe)]
+    if os.name == "nt":
+        for key in ("SystemRoot", "SystemDrive", "windir", "PATHEXT", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+                    "OS"):
+            value = os.environ.get(key)
+            if value:
+                env[key] = value
+        env.update(USERPROFILE=home, APPDATA=os.path.join(home, "AppData", "Roaming"),
+                   LOCALAPPDATA=os.path.join(home, "AppData", "Local"))
+        if env.get("SystemRoot"):
+            path.append(os.path.join(env["SystemRoot"], "System32"))
+    else:
+        for key in ("LANG", "LC_ALL", "LC_CTYPE"):
+            value = os.environ.get(key)
+            if value:
+                env[key] = value
+        env.update(XDG_CONFIG_HOME=os.path.join(home, ".config"), XDG_CACHE_HOME=os.path.join(home, ".cache"),
+                   XDG_DATA_HOME=os.path.join(home, ".local", "share"))
+        path += ["/usr/bin", "/bin"]
+    env["PATH"] = os.pathsep.join(p for p in path if p)
+    return env
+
+
 class PowerShellParser:
     """PowerShell syntax check through one long-lived ``pwsh`` worker (``Parser.ParseInput``; parse only, never run).
 
-    Ownership: owns the child process and a reader thread; ``close()`` (also ``atexit``) kills the child. A call to
-    ``check`` is serialised by a lock. A timed-out or dead worker is killed and restarted for the next document.
-    Constructor raises :class:`PowerShellUnavailable` when ``pwsh`` is absent or fails its start-up handshake.
+    Every document first goes through :func:`prescan_powershell`; one that holds a module/assembly load directive (or
+    that the pre-scan cannot tokenize with confidence) is refused and never reaches pwsh. The worker runs with
+    ``-NoProfile -NonInteractive``, a scrubbed environment (:func:`_pwsh_worker_env`), an empty module path and an empty
+    private cwd; a parse error that reports a load attempt anyway is a refusal too (``load_directive``).
+
+    Ownership: owns the child process, a reader thread and the worker's temp directory (removed when the child is
+    killed); ``close()`` (also ``atexit``) kills the child. ``check`` is serialised by a lock (the pre-scan runs outside
+    it). A timed-out or dead worker is killed and restarted for the next document. ``refusals`` counts refused documents
+    by detail. Constructor raises :class:`PowerShellUnavailable` when ``pwsh`` is absent or fails its start-up handshake.
     """
 
     def __init__(self, timeout_s: float = 10.0, pwsh: Optional[str] = None, startup_timeout_s: float = 60.0):
@@ -253,20 +610,29 @@ class PowerShellParser:
         self.name = "powershell-parser"
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._root: Optional[str] = None
         self._q: "queue.Queue[Optional[bytes]]" = queue.Queue()
         self._next_id = 0
         self.restarts = 0
+        self.refusals: "collections.Counter[str]" = collections.Counter()
         self._start()
         atexit.register(self.close)
 
     def _start(self) -> None:
         encoded = base64.b64encode(_PWSH_WORKER.encode("utf-16-le")).decode("ascii")
+        root = tempfile.mkdtemp(prefix="orrery-pwsh-")
+        cwd = os.path.join(root, "cwd")
         try:
+            for sub in ("cwd", "modules", "home", "tmp"):
+                os.mkdir(os.path.join(root, sub))
             proc = subprocess.Popen(
                 [self._exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                cwd=cwd, env=_pwsh_worker_env(root, self._exe))
         except OSError as exc:
+            shutil.rmtree(root, ignore_errors=True)
             raise PowerShellUnavailable(f"cannot start {self._exe}: {exc}") from exc
+        self._root = root
         q: "queue.Queue[Optional[bytes]]" = queue.Queue()
 
         def pump() -> None:
@@ -288,7 +654,10 @@ class PowerShellParser:
 
     def _kill(self) -> None:
         proc, self._proc = self._proc, None
+        root, self._root = self._root, None
         if proc is None:
+            if root is not None:
+                shutil.rmtree(root, ignore_errors=True)
             return
         try:
             proc.kill()
@@ -305,6 +674,8 @@ class PowerShellParser:
                     stream.close()
             except OSError:
                 pass
+        if root is not None:
+            shutil.rmtree(root, ignore_errors=True)
 
     def close(self) -> None:
         with self._lock:
@@ -318,15 +689,12 @@ class PowerShellParser:
 
     def _ask(self, text: str) -> tuple[Optional[dict], bool]:
         """One round trip -> (reply, timed_out). reply is None when the worker died, stalled or answered garbage; the
-        worker is then killed and the next call starts a fresh one."""
+        worker is then killed and the next call starts a fresh one. ``text`` must already have passed the pre-scan."""
         if self._proc is None:
             self._start()
             self.restarts += 1
         self._next_id += 1
         rid = self._next_id
-        if text.startswith("\ufeff"):
-            text = text[1:]
-        text = _PS_LOADING_USING.sub(r"#using\1\2", text)
         payload = base64.b64encode(text.encode("utf-8", "surrogatepass")).decode("ascii")
         try:
             assert self._proc is not None and self._proc.stdin is not None
@@ -353,8 +721,15 @@ class PowerShellParser:
         return reply, False
 
     def check(self, text: str) -> Optional[str]:
-        """None = parses with zero errors. A timeout is final; a dead worker is restarted once and the document retried."""
+        """None = parses with zero errors. ``load_directive`` / ``prescan_untokenizable`` = refused (see class doc).
+        A timeout is final; a dead worker is restarted once and the document retried."""
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        refused = prescan_powershell(text)
         with self._lock:
+            if refused is not None:
+                self.refusals[refused[1]] += 1
+                return refused[0]
             for _attempt in (0, 1):
                 reply, timed_out = self._ask(text)
                 if timed_out:
@@ -362,6 +737,9 @@ class PowerShellParser:
                 if reply is not None:
                     if reply.get("fault"):
                         return "parser_crash"
+                    if reply.get("load"):
+                        self.refusals[f"worker:{reply['load']}"] += 1
+                        return "load_directive"
                     return None if reply.get("errors") == 0 else "syntax_error"
             return "parser_crash"
 
