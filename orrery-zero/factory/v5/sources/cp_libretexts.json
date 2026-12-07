@@ -1,0 +1,28 @@
+{
+  "dataset_id": "common-pile/libretexts_filtered",
+  "disabled_reason": "",
+  "enabled": true,
+  "exclude_globs": [],
+  "family": "textbooks",
+  "file_globs": [
+    "libretexts-*.json.gz"
+  ],
+  "gated": false,
+  "id_field": "id",
+  "licence": null,
+  "licence_field": "metadata.license",
+  "max_docs": null,
+  "max_download_bytes": 4294967296,
+  "max_files": null,
+  "name": "cp_libretexts",
+  "notes": "Common Pile v0.1 LibreTexts (filtered).",
+  "provenance": "human",
+  "revision": "70388bca52b4a93515e14b1d56618fd7944988fd",
+  "schema": "orrery-v5-source-v1",
+  "text_field": "text",
+  "unverified_fields": [
+    "text_field/id_field/url_field/licence_field: names ('text','id','metadata.url','metadata.license') confirmed only on the sibling cp_peps file (same dolma layout) and the dataset card, not read from this dataset's own rows",
+    "licence_field value vocabulary not read (cp_peps shows free text such as 'Public Domain')"
+  ],
+  "url_field": "metadata.url"
+}

@@ -1,0 +1,28 @@
+{
+  "dataset_id": "common-pile/doab_filtered",
+  "disabled_reason": "",
+  "enabled": true,
+  "exclude_globs": [],
+  "family": "textbooks",
+  "file_globs": [
+    "doab-*.json.gz"
+  ],
+  "gated": false,
+  "id_field": "id",
+  "licence": null,
+  "licence_field": "metadata.license",
+  "max_docs": null,
+  "max_download_bytes": 4294967296,
+  "max_files": null,
+  "name": "cp_doab",
+  "notes": "Common Pile v0.1 DOAB open-access books (filtered).",
+  "provenance": "human",
+  "revision": "defb24ca72ef6aba6ce0228b669eec06dcfbffbc",
+  "schema": "orrery-v5-source-v1",
+  "text_field": "text",
+  "unverified_fields": [
+    "text_field/id_field/url_field/licence_field: names ('text','id','metadata.url','metadata.license') confirmed only on the sibling cp_peps file (same dolma layout) and the dataset card, not read from this dataset's own rows",
+    "licence_field value vocabulary not read (cp_peps shows free text such as 'Public Domain')"
+  ],
+  "url_field": "metadata.url"
+}

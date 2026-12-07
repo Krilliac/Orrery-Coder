@@ -1,0 +1,439 @@
+"""Source-agnostic streaming adapter for corpus v5 (lane V5-A).
+
+Pulls ONE pinned revision of a Hugging Face dataset one file at a time, yields normalized documents and deletes
+each downloaded file once its documents are consumed.  Raw data therefore never accumulates on disk: at most one
+source file (plus the partial download) exists in the scratch dir at any moment.
+
+Supported file formats (chosen by file suffix): ``.parquet`` (streamed row group by row group, never loaded whole)
+and ``.jsonl`` / ``.jsonl.gz`` / ``.json.gz`` (one JSON object per line, the Common Pile "dolma" layout; streamed
+line by line with a per-line size cap).
+
+Delivery contract (read before consuming)
+-----------------------------------------
+The unit of commitment is the FILE.  A file is recorded as complete in the state file only when
+
+  1. every one of its documents has been yielded, and
+  2. the consumer asked for the next item (so it finished handling the last document), and
+  3. the optional ``on_file_end`` callback returned without raising.
+
+Consequences:
+  * Files recorded as complete are never fetched or emitted again (no duplicates across restarts at file level).
+  * If the process dies mid-file, that file is re-downloaded and re-read from its first row on restart, so its
+    documents are emitted AGAIN: delivery is AT-LEAST-ONCE at document level and EXACTLY-ONCE at file level.
+  * Re-emitted documents carry the same ``doc_id`` (deterministic: ``<source>/<id>`` when ``id_field`` is set,
+    else ``<source>/<file>#<row>``) and the same ``upstream_file``, so a consumer that writes one staging output
+    per ``upstream_file`` and publishes it atomically inside ``on_file_end`` gets exactly-once output; a consumer
+    that appends blindly must de-duplicate by ``doc_id``.
+  * ``max_docs`` (spec cap, counted over all runs) can stop inside a file; that file is then NOT marked complete.
+
+Downloaded data is untrusted: it is only parsed as parquet / JSON, never executed.  All HF-specific plumbing
+(redirect-safe download, retries, gated detection, free-space check, directory lock) is reused by import from
+``fetch_multilang_corpus`` and not modified.
+"""
+from __future__ import annotations
+
+import fnmatch
+import gzip
+import json
+import re
+import shutil
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping, Optional
+
+_FACTORY = Path(__file__).resolve().parent.parent
+if str(_FACTORY) not in sys.path:
+    sys.path.insert(0, str(_FACTORY))
+
+import fetch_multilang_corpus as _fm  # noqa: E402
+from corpus_paths import checked_path  # noqa: E402
+
+GatedError = _fm.GatedError
+DiskLowError = _fm.DiskLowError
+LockError = _fm.LockError
+OutDirLock = _fm.OutDirLock
+check_free_space = _fm.check_free_space
+
+SCHEMA = "orrery-v5-source-v1"
+STATE_SCHEMA = "orrery-v5-stream-state-v1"
+DEFAULT_MIN_FREE_BYTES = 20 * 1024 ** 3
+DEFAULT_MAX_DOWNLOAD_BYTES = 8 * 1024 ** 3
+MAX_LINE_CHARS = 64 * 1024 * 1024
+BATCH_ROWS = 256
+
+FAMILIES = ("code", "web_rule", "open_licensed", "qa", "wiki", "books_pd", "textbooks", "papers", "llm_filtered")
+PROVENANCES = ("human", "llm_filtered", "mixed")
+UNKNOWN_LICENCE = "unknown"
+
+_HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+_NAME = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,63}\Z")
+
+
+class SpecError(ValueError):
+    """The source spec is malformed or unsafe."""
+
+
+class SchemaError(ValueError):
+    """A downloaded file lacks a column / key the spec needs."""
+
+
+class StateMismatchError(RuntimeError):
+    """The state file belongs to a different dataset or revision."""
+
+
+class SourceDisabledError(RuntimeError):
+    """The registry entry is switched off (see ``disabled_reason``)."""
+
+
+@dataclass(frozen=True)
+class SourceSpec:
+    name: str
+    dataset_id: str
+    revision: str
+    file_globs: tuple[str, ...]
+    text_field: str
+    family: str
+    provenance: str
+    licence: Optional[str] = None
+    licence_field: Optional[str] = None
+    id_field: Optional[str] = None
+    url_field: Optional[str] = None
+    exclude_globs: tuple[str, ...] = ()
+    max_files: Optional[int] = None
+    max_docs: Optional[int] = None
+    max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES
+    gated: bool = False
+    enabled: bool = True
+    disabled_reason: str = ""
+    unverified_fields: tuple[str, ...] = ()
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA, "name": self.name, "dataset_id": self.dataset_id, "revision": self.revision,
+            "file_globs": list(self.file_globs), "exclude_globs": list(self.exclude_globs),
+            "text_field": self.text_field, "id_field": self.id_field, "url_field": self.url_field,
+            "licence": self.licence, "licence_field": self.licence_field,
+            "family": self.family, "provenance": self.provenance,
+            "max_files": self.max_files, "max_docs": self.max_docs,
+            "max_download_bytes": self.max_download_bytes, "gated": self.gated, "enabled": self.enabled,
+            "disabled_reason": self.disabled_reason, "unverified_fields": list(self.unverified_fields),
+            "notes": self.notes,
+        }
+
+
+def _str_list(raw: Mapping[str, Any], key: str, required: bool) -> tuple[str, ...]:
+    v = raw.get(key, [] if not required else None)
+    if (not isinstance(v, list) or any(not isinstance(x, str) or not x for x in v)
+            or (required and not v)):
+        raise SpecError(f"{key} must be a {'non-empty ' if required else ''}list of non-empty strings")
+    return tuple(v)
+
+
+def _opt_pos_int(raw: Mapping[str, Any], key: str) -> Optional[int]:
+    v = raw.get(key)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise SpecError(f"{key} must be a positive integer or null")
+    return v
+
+
+def parse_spec(raw: Mapping[str, Any], *, revision: Optional[str] = None) -> SourceSpec:
+    """Validate a registry mapping.  ``revision`` overrides the file's value (CLI --revision)."""
+    if raw.get("schema", SCHEMA) != SCHEMA:
+        raise SpecError(f"unsupported schema {raw.get('schema')!r}")
+    name = raw.get("name")
+    if not isinstance(name, str) or _NAME.match(name) is None:
+        raise SpecError("name must match [a-z0-9][a-z0-9_.-]{0,63}")
+    dataset_id = raw.get("dataset_id")
+    if not isinstance(dataset_id, str) or re.fullmatch(r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+", dataset_id) is None:
+        raise SpecError("dataset_id must look like org/name")
+    rev = revision if revision is not None else raw.get("revision")
+    if not isinstance(rev, str) or _HEX40.match(rev) is None:
+        raise SpecError("revision must be a 40-character lowercase hex commit SHA")
+    family, provenance = raw.get("family"), raw.get("provenance")
+    if family not in FAMILIES:
+        raise SpecError(f"family must be one of {FAMILIES}")
+    if provenance not in PROVENANCES:
+        raise SpecError(f"provenance must be one of {PROVENANCES}")
+    text_field = raw.get("text_field")
+    if not isinstance(text_field, str) or not text_field:
+        raise SpecError("text_field is required")
+    licence, licence_field = raw.get("licence"), raw.get("licence_field")
+    if (licence is None) == (licence_field is None):
+        raise SpecError("exactly one of licence (fixed) or licence_field (per row) is required")
+    for key, val in (("licence", licence), ("licence_field", licence_field),
+                     ("id_field", raw.get("id_field")), ("url_field", raw.get("url_field"))):
+        if val is not None and (not isinstance(val, str) or not val):
+            raise SpecError(f"{key} must be a non-empty string or null")
+    mdb = raw.get("max_download_bytes", DEFAULT_MAX_DOWNLOAD_BYTES)
+    if isinstance(mdb, bool) or not isinstance(mdb, int) or mdb < 1:
+        raise SpecError("max_download_bytes must be a positive integer")
+    return SourceSpec(
+        name=name, dataset_id=dataset_id, revision=rev,
+        file_globs=_str_list(raw, "file_globs", True), exclude_globs=_str_list(raw, "exclude_globs", False),
+        text_field=text_field, family=family, provenance=provenance,
+        licence=licence, licence_field=licence_field,
+        id_field=raw.get("id_field"), url_field=raw.get("url_field"),
+        max_files=_opt_pos_int(raw, "max_files"), max_docs=_opt_pos_int(raw, "max_docs"),
+        max_download_bytes=mdb, gated=bool(raw.get("gated", False)), enabled=bool(raw.get("enabled", True)),
+        disabled_reason=str(raw.get("disabled_reason") or ""),
+        unverified_fields=tuple(str(x) for x in raw.get("unverified_fields", [])),
+        notes=str(raw.get("notes") or ""),
+    )
+
+
+def load_spec(path: Path | str, *, revision: Optional[str] = None) -> SourceSpec:
+    return parse_spec(json.loads(Path(path).read_text(encoding="utf-8")), revision=revision)
+
+
+def default_sources_dir() -> Path:
+    return Path(__file__).resolve().parent / "sources"
+
+
+def load_registry(directory: Optional[Path] = None) -> dict[str, SourceSpec]:
+    directory = Path(directory) if directory is not None else default_sources_dir()
+    out: dict[str, SourceSpec] = {}
+    for p in sorted(directory.glob("*.json")):
+        spec = load_spec(p)
+        if spec.name in out:
+            raise SpecError(f"duplicate source name {spec.name}")
+        out[spec.name] = spec
+    return out
+
+
+# --------------------------------------------------------------------------- file listing
+
+@dataclass(frozen=True)
+class Listing:
+    files: tuple[str, ...]
+    gated: bool = False
+
+
+def hub_lister(spec: SourceSpec) -> Listing:
+    """Metadata only: dataset flags and file names at the pinned revision (no data download)."""
+    from huggingface_hub import HfApi
+    api = HfApi()
+    info = api.dataset_info(spec.dataset_id, revision=spec.revision)
+    files = api.list_repo_files(spec.dataset_id, repo_type="dataset", revision=spec.revision)
+    return Listing(tuple(files), bool(info.gated))
+
+
+def select_files(spec: SourceSpec, all_files: list[str] | tuple[str, ...]) -> list[str]:
+    """Allowlist by glob, minus excludes, sorted, capped by ``max_files``.  Deterministic."""
+    chosen = sorted(f for f in set(all_files)
+                    if any(fnmatch.fnmatchcase(f, g) for g in spec.file_globs)
+                    and not any(fnmatch.fnmatchcase(f, g) for g in spec.exclude_globs))
+    if spec.max_files is not None:
+        chosen = chosen[:spec.max_files]
+    return chosen
+
+
+def plan_files(spec: SourceSpec, lister: Callable[[SourceSpec], Listing] = hub_lister) -> list[str]:
+    _require_enabled(spec)
+    listing = lister(spec)
+    if spec.gated or listing.gated:
+        raise GatedError(f"{spec.dataset_id} is gated; gated datasets are refused")
+    return select_files(spec, listing.files)
+
+
+def _require_enabled(spec: SourceSpec) -> None:
+    if not spec.enabled:
+        raise SourceDisabledError(f"{spec.name} is disabled: {spec.disabled_reason or 'no reason recorded'}")
+
+
+# --------------------------------------------------------------------------- state
+
+def _load_state(path: Path, spec: SourceSpec) -> dict[str, Any]:
+    if not path.exists():
+        return {"schema": STATE_SCHEMA, "name": spec.name, "dataset_id": spec.dataset_id,
+                "revision": spec.revision, "completed": {}}
+    st = json.loads(path.read_text(encoding="utf-8"))
+    if (st.get("schema") != STATE_SCHEMA or st.get("dataset_id") != spec.dataset_id
+            or st.get("revision") != spec.revision or st.get("name") != spec.name):
+        raise StateMismatchError(f"{path} was written for another dataset/revision; use a fresh state file")
+    if not isinstance(st.get("completed"), dict):
+        raise StateMismatchError(f"{path} is malformed")
+    return st
+
+
+def completed_files(state_path: Path) -> dict[str, int]:
+    """Files recorded as fully consumed, with their emitted document counts (read-only helper)."""
+    p = Path(state_path)
+    return dict(json.loads(p.read_text(encoding="utf-8"))["completed"]) if p.exists() else {}
+
+
+# --------------------------------------------------------------------------- readers
+
+def _path_get(obj: Any, dotted: str) -> Any:
+    cur = obj
+    for seg in dotted.split("."):
+        if isinstance(cur, str):  # struct stored as a JSON string
+            try:
+                cur = json.loads(cur)
+            except ValueError:
+                return None
+        if not isinstance(cur, Mapping):
+            return None
+        cur = cur.get(seg)
+    return cur
+
+
+def _needed_roots(spec: SourceSpec) -> list[str]:
+    fields = [spec.text_field, spec.id_field, spec.url_field, spec.licence_field]
+    return list(dict.fromkeys(f.split(".")[0] for f in fields if f))
+
+
+def _iter_parquet(path: Path, spec: SourceSpec) -> Iterator[dict[str, Any]]:
+    import pyarrow.parquet as pq
+    roots = _needed_roots(spec)
+    with pq.ParquetFile(str(path)) as pf:
+        names = set(pf.schema_arrow.names)
+        missing = [r for r in roots if r not in names]
+        if missing:
+            raise SchemaError(f"{path.name}: missing columns {missing}; has {sorted(names)}")
+        for rg in range(pf.num_row_groups):
+            for batch in pf.iter_batches(batch_size=BATCH_ROWS, row_groups=[rg], columns=roots):
+                yield from batch.to_pylist()
+
+
+def _iter_jsonl(path: Path, spec: SourceSpec) -> Iterator[dict[str, Any]]:
+    opener = gzip.open if path.name.endswith(".gz") else open
+    with opener(str(path), "rt", encoding="utf-8", errors="replace", newline="\n") as fh:
+        while True:
+            line = fh.readline(MAX_LINE_CHARS)
+            if not line:
+                return
+            if len(line) >= MAX_LINE_CHARS and not line.endswith("\n"):
+                while True:  # oversize row: drop the rest of the line
+                    rest = fh.readline(MAX_LINE_CHARS)
+                    if not rest or rest.endswith("\n"):
+                        break
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
+def _reader_for(path: Path) -> Callable[[Path, SourceSpec], Iterator[dict[str, Any]]]:
+    n = path.name.lower()
+    if n.endswith(".parquet"):
+        return _iter_parquet
+    if n.endswith((".jsonl", ".jsonl.gz", ".json.gz")):
+        return _iter_jsonl
+    raise SpecError(f"unsupported file type: {path.name}")
+
+
+def _normalize(spec: SourceSpec, row: Mapping[str, Any], filename: str, index: int) -> Optional[dict[str, Any]]:
+    text = _path_get(row, spec.text_field)
+    if not isinstance(text, str) or not text.strip():
+        return None
+    ident = _path_get(row, spec.id_field) if spec.id_field else None
+    doc_id = f"{spec.name}/{ident}" if ident not in (None, "") else f"{spec.name}/{filename}#{index}"
+    if spec.licence is not None:
+        licence = spec.licence
+    else:
+        lv = _path_get(row, spec.licence_field)  # type: ignore[arg-type]
+        licence = lv.strip() if isinstance(lv, str) and lv.strip() else UNKNOWN_LICENCE
+    url = _path_get(row, spec.url_field) if spec.url_field else None
+    return {"doc_id": doc_id, "text": text, "source_id": spec.name, "licence": licence,
+            "url": url if isinstance(url, str) and url else None, "family": spec.family,
+            "provenance": spec.provenance, "upstream_file": filename}
+
+
+# --------------------------------------------------------------------------- fetch
+
+Fetcher = Callable[[SourceSpec, str, Path], Path]
+
+
+def make_default_fetcher(spec: SourceSpec, scratch_dir: Path, min_free_bytes: int) -> Fetcher:
+    """Wrap fetch_multilang_corpus.make_hf_fetcher (pinned SHA, redirect-safe, retries, free-space check)."""
+    class _Shim:  # duck-typed Adapter: only repo_id / revision are read by make_hf_fetcher
+        repo_id = spec.dataset_id
+        revision = spec.revision
+    inner = _fm.make_hf_fetcher(_Shim(), scratch_dir, scratch_dir, min_free_bytes, spec.max_download_bytes)  # type: ignore[arg-type]
+
+    def fetch(_spec: SourceSpec, filename: str, dest_dir: Path) -> Path:
+        return inner((spec.name, filename, None))
+    return fetch
+
+
+def _remove(path: Path) -> None:
+    for p in (path, path.with_name(path.name + ".partial")):
+        try:
+            if p.exists():
+                _fm._retry_fs(checked_path(p).unlink)
+        except FileNotFoundError:
+            pass
+
+
+def iter_documents(spec: SourceSpec, scratch_dir: Path, state_path: Path, *,
+                   fetcher: Optional[Fetcher] = None,
+                   lister: Callable[[SourceSpec], Listing] = hub_lister,
+                   min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+                   max_docs: Optional[int] = None,
+                   on_file_end: Optional[Callable[[str, int], None]] = None,
+                   stats: Optional[dict[str, Any]] = None) -> Iterator[dict[str, Any]]:
+    """Yield normalized documents file by file (see the module docstring for the delivery contract).
+
+    ``fetcher(spec, filename, scratch_dir) -> Path`` must return a local file; it is deleted by this function
+    after use (even on error / early close).  ``max_docs`` limits THIS call; ``spec.max_docs`` limits the total
+    across runs.  ``stats`` (optional dict) receives files_done / docs / skipped_rows.  Not thread-safe: one
+    iterator per scratch dir (enforced with an OS lock).
+    """
+    _require_enabled(spec)
+    scratch_dir, state_path = Path(scratch_dir), Path(state_path)
+    stats = stats if stats is not None else {}
+    stats.update(files_done=0, docs=0, skipped_rows=0)
+    check_free_space([scratch_dir], min_free_bytes)  # refuse to start below the floor
+    with OutDirLock(scratch_dir):
+        files = plan_files(spec, lister)
+        state = _load_state(state_path, spec)
+        work = scratch_dir / spec.name
+        shutil.rmtree(checked_path(work), ignore_errors=True)  # leftovers from a crashed run
+        work.mkdir(parents=True, exist_ok=True)
+        fetch = fetcher or make_default_fetcher(spec, work, min_free_bytes)
+        total = sum(int(v) for v in state["completed"].values())
+        run_docs = 0
+        for filename in files:
+            if filename in state["completed"]:
+                continue
+            if (spec.max_docs is not None and total >= spec.max_docs) or (
+                    max_docs is not None and run_docs >= max_docs):
+                return
+            check_free_space([scratch_dir], min_free_bytes)
+            local = Path(fetch(spec, filename, work))
+            emitted = 0
+            capped = False
+            try:
+                for index, row in enumerate(_reader_for(local)(local, spec)):
+                    doc = _normalize(spec, row, filename, index)
+                    if doc is None:
+                        stats["skipped_rows"] += 1
+                        continue
+                    if (spec.max_docs is not None and total + emitted >= spec.max_docs) or (
+                            max_docs is not None and run_docs + emitted >= max_docs):
+                        capped = True
+                        break
+                    emitted += 1
+                    stats["docs"] += 1
+                    yield doc
+            finally:
+                _remove(local)
+            run_docs += emitted
+            total += emitted
+            if capped:
+                return  # partial file: not marked complete, so a later run re-reads it
+            if on_file_end is not None:
+                on_file_end(filename, emitted)
+            state["completed"][filename] = emitted
+            _fm.atomic_write_json(state_path, state)
+            stats["files_done"] += 1
