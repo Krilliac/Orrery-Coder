@@ -6,7 +6,12 @@ cache (measured earlier on this lane: 2090 -> 754 docs/s while growing 10k -> 60
 lookups at a handful of binary searches and make all writes sequential.
 
 Parameters are those of ``import_external.minhash`` (128 permutations, 16 bands x 8 rows, FNV-style band hash) and the
-default threshold is ``NearDupV4Gate``'s 0.75 on the estimated Jaccard, so v5 verdicts are comparable with v4.
+default threshold is ``NearDupV4Gate``'s 0.75 on the estimated Jaccard. Verdicts equal v4's only while every bucket a
+query touches holds at most 256 members (v4's ``LSHBandIndex.MAX_PER_BAND``; v5's ``max_per_band`` default, per run)
+and the query has at most ``max_verify`` candidates (v4's ``best_match`` checks all of them). Past the bucket cap v4
+samples the bucket with an even stride while v5 reads its newest members per run, and past ``max_verify`` v5 checks
+only the best-ranked candidates, so either can miss a match the other finds. Bucket truncations are counted in
+``stats()['truncated_lookups']``.
 
 Layout under ``root/<partition>/``: ``LOCK``; ``manifest.json`` (atomic; the only authority on committed runs);
 ``runs/lsh_XXXXXXXX.k`` (sorted uint64 keys) and ``.d`` (uint32 document ids, same order, ties by id); ``sigs.u32``
@@ -15,22 +20,35 @@ A key is the band hash with its low 4 bits replaced by the band number, so one s
 bits of hash remain). Entries are 12 bytes; a document is 16 entries.
 
 Contract (single writer process, single thread per partition; the writer holds ``LOCK`` for its lifetime and a second
-writer refuses to open; ``read_only=True`` takes no lock, does no cleanup, cannot write):
+writer refuses to open):
 
 * ``add`` buffers the document's signature and 16 entries in memory; nothing is on disk until ``commit``. The caller
   commits when ``needs_commit`` is True (no auto-commit: it would desynchronise the caller's position).
 * ``commit(meta=None)`` is THE commit point: signatures are written and fsynced first, then the new runs, then the
   manifest is replaced atomically (``meta``, a string such as the caller's resume position, rides in the same manifest;
   read it back via ``committed_meta``). A crash loses exactly the uncommitted adds; every committed entry has a durable
-  signature because signatures are fsynced before the manifest. Manifest copy-and-swap keeps memory consistent when a
-  write fails. Orphan files are removed on the next writer open.
-* Re-adding a committed id adds duplicate entries; ``query`` still reports each document once, and compaction removes
-  the duplicates (``stats()['documents']`` is an upper bound until then).
-* ``doc_id`` is chosen by the caller, in ``[0, 2**32)``, dense per partition (the signature file is addressed by id).
-* A bucket (one key) is read through its newest ``max_per_band`` members per run; truncated lookups are counted in
-  ``stats()['truncated_lookups']``. Candidates are ranked by the number of bands they share (then newest first) and at
-  most ``max_verify`` are Jaccard-checked, so one hot bucket cannot starve the others. ``query_and_add(add_if_kept=True)``
-  adds the document only when it matched nothing, which stops dropped duplicates from growing hot buckets.
+  signature because signatures are fsynced before the manifest. Orphan files are removed on the next writer open.
+* ``commit`` raises only BEFORE its commit point, and then keeps the buffer, the buffered signatures and the meta
+  unchanged (manifest copy-and-swap), so it can simply be retried. After the commit point it never raises: superseded
+  runs are deleted best effort and a failed compaction is deferred exactly as in ``dedup_index``.
+* Free-disk floor: ``commit`` and every merge first check that ``min_free_bytes`` (default 20 GiB) stays free after
+  their estimated output (new entries + signature-file growth) and raise ``DiskFloorError`` before writing otherwise.
+* Re-adding a committed id adds duplicate entries; ``query`` still reports each document once and counts it once per
+  band, and compaction removes the duplicates (``stats()['documents']`` is an upper bound until then).
+* ``doc_id`` is chosen by the caller, in ``[0, max_doc_id)`` (default 2**28, a signature file of at most 128 GiB: the
+  file is addressed by id and a gap is zero-filled on NTFS), dense per partition.
+* A bucket (one key) is read through its newest ``max_per_band`` members per run (highest ids; the buffer by insertion
+  order). Candidates are ranked by the number of bands they share (then newest first) and at most ``max_verify`` are
+  Jaccard-checked, so one hot bucket cannot starve the others. ``query_and_add(add_if_kept=True)`` adds the document
+  only when it matched nothing, which stops dropped duplicates from growing hot buckets.
+
+Concurrent ``read_only=True`` opens (no lock, no cleanup, no writes; the expected use is a cross-family check against
+the ``code`` and ``qa`` partitions while their writers run). The reader maps every run of the manifest version it saw at
+open (retrying if a writer removed a run in between) and queries that snapshot: it never sees later commits (reopen to
+refresh) and a writer's merges cannot make it fail. Signatures are read from the live ``sigs.u32``: committed ids
+keep their bytes unless the caller re-adds an id with a different signature. The writer sees what
+``dedup_index`` describes: a manifest replace that collides with a reader's read is retried for 1 s (Windows), and on
+Windows run files a reader maps stay on disk until a later commit, ``close`` or writer open after the reader closed.
 
 Measured cost and throughput: see ``MEASUREMENTS`` below.
 """
@@ -41,6 +59,8 @@ import json
 import mmap
 import os
 import re
+import time
+import warnings
 from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -49,7 +69,9 @@ import numpy as np
 
 from import_external.minhash import BANDS, NUM_PERM, ROWS
 
-from .dedup_index import DedupIndexError, DirLock, fsync_dir, pick_merge_victims, write_file
+from .dedup_index import (DEFAULT_MIN_FREE_BYTES, DedupIndexError, DirLock, ensure_free_disk, fsync_dir, make_dirs,
+                          pick_merge_victims, read_manifest, replace_manifest, retry_pending, unlink_or_defer,
+                          write_file)
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])$")
@@ -59,19 +81,25 @@ _FNV_OFFSET = np.uint64(0xCBF29CE484222325)
 _FNV_PRIME = np.uint64(0x100000001B3)
 _BAND_IDS = np.arange(BANDS, dtype=np.uint64)
 _PREFIX_BOUNDS = np.arange(65536, dtype=np.uint64) << np.uint64(48)
+DEFAULT_MAX_DOC_ID = 2 ** 28  # signature file at most 128 GiB (512 B per id; NTFS zero-fills a gap, it is not sparse)
+_SNAPSHOT_ATTEMPTS = 20
 
 MEASUREMENTS = """
+STALE: every figure below was measured with the cycle-2 compaction policy (merge down to max_runs // 2, whose write
+amplification grows linearly: 3.8x at 3 M, 11.7x at 10 M documents). The cycle-3 policy (``pick_merge_victims``)
+rewrites less (simulated 3.8x / 4.4x / 4.9x at 3 / 5 / 10 M; see ``dedup_index.AMPLIFICATION``) and the 5 M / 10 M
+re-measurement is DEFERRED: the machine was running a GPU training job and other test runs (1.7 GB RAM free, disk
+busy ~1000 %), so the probe was postponed to a quieter machine. Until then treat these numbers as indicative only.
 Probe: 3,000,000 synthetic documents (random 128 x uint32 signatures; 1% planted near-duplicates of earlier documents
 with 4 of 128 permutations changed), single process, ``query_and_add(add_if_kept=True)`` per document, default settings
 (fsync on, 20k-document commits, max_runs 8, 128 MiB merge budget), Windows 11, NTFS on an NVMe drive scanned by
 antivirus (~10 ms per fsync). Signature computation is NOT included (the caller pays that, ~ms per document for text).
   docs/s per 100k documents: 14.8k (first 100k, run 1) ... 12-16k through 2M ... 5-7k between 2.5M and 3M (dips to 3.5k
-  in steps that contain a large merge); average 9.6k docs/s over 3M (312 s). Throughput falls with size because lookups
-  scan up to 8 runs and merges rewrite each entry O(log N) times; it did not collapse the way the SQLite design did.
+  in steps that contain a large merge); average 9.6k docs/s over 3M (312 s). Throughput fell with size because lookups
+  scan up to 8 runs and the cycle-2 merges rewrote ever more entries; it did not collapse the way the SQLite design did.
   recall of planted near-duplicates: 29,644 of 29,645. Disk: 704 B per document (0.66 GiB per million; 1.95 GiB at 3 M).
   RAM: the 20k-document buffer (~30 MB of Python dict) plus a 128 MiB merge budget; run files are mapped (OS cache).
-NOT measured: 10 M+ documents. The 10-30 M target is an extrapolation (about 7-20 GiB disk); throughput there may be
-nearer 3-5k docs/s, so verify at the real scale before relying on it.
+NOT measured: 10 M+ documents. The 10-30 M target is an extrapolation (about 7-20 GiB disk of runs and signatures).
 """
 
 
@@ -112,40 +140,44 @@ class _LRun:
 class PartitionedLSH:
     def __init__(self, root: Union[str, Path], partition: str, *, threshold: float = DEFAULT_THRESHOLD,
                  max_per_band: int = 256, max_verify: int = 512, max_buffer_docs: int = 20_000, max_runs: int = 8,
-                 merge_ram_bytes: int = 128 * 1024 * 1024, fsync: bool = True, read_only: bool = False):
+                 merge_ram_bytes: int = 128 * 1024 * 1024, fsync: bool = True, read_only: bool = False,
+                 max_doc_id: int = DEFAULT_MAX_DOC_ID, min_free_bytes: int = DEFAULT_MIN_FREE_BYTES):
         if not _NAME.match(partition) or _RESERVED.match(partition):
             raise ValueError("partition must match [a-z0-9][a-z0-9_-]{0,63} and not be a reserved device name")
         if not 0.0 < threshold <= 1.0:
             raise ValueError("threshold must be in (0, 1]")
         if max_runs < 2 or merge_ram_bytes < 12 * 4 * 1024:
             raise ValueError("max_runs >= 2 and merge_ram_bytes >= 48 KiB required")
+        if not 1 <= max_doc_id <= 2 ** 32 or min_free_bytes < 0:
+            raise ValueError("max_doc_id must be in [1, 2**32] and min_free_bytes >= 0")
         self.threshold, self.max_per_band, self.max_verify = threshold, max_per_band, max_verify
         self.max_buffer_docs, self.max_runs, self.merge_ram_bytes = max_buffer_docs, max_runs, merge_ram_bytes
         self.fsync, self.read_only = fsync, read_only
+        self.max_doc_id, self.min_free_bytes = max_doc_id, min_free_bytes
         self.dir = Path(root) / partition
         self._runs_dir = self.dir / "runs"
         self._lock: Optional[DirLock] = None
         self._sigs = None
         self._runs: dict[str, _LRun] = {}
+        self._pending_delete: list[Path] = []  # superseded run files the OS would not delete yet (see module doc)
+        self.deferred_compaction_error: Optional[Exception] = None  # as in ExactDedupIndex
         mp = self.dir / "manifest.json"
         if read_only:
             if not mp.is_file():
                 raise DedupIndexError("read_only open of a missing partition")
         else:
-            self._runs_dir.mkdir(parents=True, exist_ok=True)
+            make_dirs(self._runs_dir, fsync)
             self._lock = DirLock(self.dir)
         try:
-            if mp.is_file():
-                self._m: dict[str, Any] = json.loads(mp.read_text(encoding="utf-8"))
-                if self._m.get("version") != 2 or self._m.get("params") != f"{NUM_PERM}x{BANDS}":
-                    raise DedupIndexError("unsupported manifest or minhash parameters differ")
-            else:
-                self._m = {"version": 2, "params": f"{NUM_PERM}x{BANDS}", "next_run": 0, "runs": [], "entries": 0,
-                           "meta": None}
             self._buf: dict[int, Union[int, list[int]]] = {}
             self._buf_sigs: dict[int, bytes] = {}
             self._lookups = self._truncated = 0
             if not read_only:
+                if mp.is_file():
+                    self._m: dict[str, Any] = self._checked(read_manifest(mp))
+                else:
+                    self._m = {"version": 2, "params": f"{NUM_PERM}x{BANDS}", "next_run": 0, "runs": [],
+                               "entries": 0, "meta": None}
                 self._remove_orphans()
                 if not mp.is_file():
                     self._commit_manifest(self._m)
@@ -153,10 +185,35 @@ class PartitionedLSH:
                 sp.touch()
                 self._sigs = open(sp, "r+b", buffering=0)
             else:
+                self._open_snapshot(mp)
                 self._sigs = open(self.dir / "sigs.u32", "rb", buffering=0)
         except BaseException:
             self.close()
             raise
+
+    @staticmethod
+    def _checked(m: dict[str, Any]) -> dict[str, Any]:
+        if m.get("version") != 2 or m.get("params") != f"{NUM_PERM}x{BANDS}":
+            raise DedupIndexError("unsupported manifest or minhash parameters differ")
+        return m
+
+    def _open_snapshot(self, mp: Path) -> None:
+        """read_only: map every run of one manifest version (see ``ExactDedupIndex._open_snapshot``)."""
+        for _attempt in range(_SNAPSHOT_ATTEMPTS):
+            m = self._checked(read_manifest(mp))
+            try:
+                for r in m["runs"]:
+                    self._run(r)
+            except (FileNotFoundError, PermissionError):
+                for run in self._runs.values():
+                    run.close()
+                self._runs.clear()
+                time.sleep(0.01)
+                continue
+            self._m = m
+            return
+        raise DedupIndexError(f"read_only open: no consistent snapshot after {_SNAPSHOT_ATTEMPTS} attempts "
+                              "(a writer kept replacing runs)")
 
     # ------------------------------------------------------------------ housekeeping
     def _writable(self) -> None:
@@ -164,15 +221,17 @@ class PartitionedLSH:
             raise DedupIndexError("partition opened read_only")
 
     def _remove_orphans(self) -> None:
+        """Delete run files no manifest entry refers to; a file the OS refuses to delete is retried later."""
         keep = {r["name"] + ext for r in self._m["runs"] for ext in (".k", ".d")}
         for f in self._runs_dir.iterdir():
             if f.name not in keep:
-                f.unlink()
+                unlink_or_defer(f, self._pending_delete)
 
     def _commit_manifest(self, new: dict[str, Any]) -> None:
+        """Write ``new`` as the manifest, then adopt it. If writing raises, ``self._m`` is unchanged."""
         tmp = self.dir / "manifest.json.tmp"
         write_file(tmp, json.dumps(new, sort_keys=True).encode("utf-8"), self.fsync)
-        os.replace(tmp, self.dir / "manifest.json")
+        replace_manifest(tmp, self.dir / "manifest.json")
         if self.fsync:
             fsync_dir(self.dir)
         self._m = new
@@ -187,6 +246,7 @@ class PartitionedLSH:
         for run in self._runs.values():
             run.close()
         self._runs.clear()
+        retry_pending(self._pending_delete)
         if self._sigs is not None:
             self._sigs.close()
             self._sigs = None
@@ -222,16 +282,18 @@ class PartitionedLSH:
 
     # ------------------------------------------------------------------ query / add
     def _candidates(self, keys: np.ndarray) -> Counter:
-        hits: Counter = Counter()
+        """Document -> number of bands it shares with ``keys``. A document counts once per band even when it sits in
+        that band's bucket in several runs and/or the buffer (a re-added id before compaction)."""
         cap = self.max_per_band
         truncated = False
-        for k in keys.tolist():
+        per_band: list[set[int]] = [set() for _ in range(keys.shape[0])]
+        for i, k in enumerate(keys.tolist()):
             v = self._buf.get(k)
             if v is not None:
                 members = v if isinstance(v, list) else [v]
                 if len(members) > cap:
                     truncated, members = True, members[-cap:]
-                hits.update(members)
+                per_band[i].update(members)
         for rec in self._m["runs"]:
             run = self._run(rec)
             kk, dd = run.k, run.d
@@ -242,7 +304,10 @@ class PartitionedLSH:
                 a = int(lo[i])
                 if hi - a > cap:
                     truncated, a = True, hi - cap
-                hits.update(dd[a:hi].tolist())
+                per_band[i].update(dd[a:hi].tolist())
+        hits: Counter = Counter()
+        for members in per_band:
+            hits.update(members)
         self._lookups += 1
         self._truncated += truncated
         return hits
@@ -269,8 +334,8 @@ class PartitionedLSH:
         return self._query_keys(band_keys(sig), sig)
 
     def _add_keys(self, sig: np.ndarray, doc_id: int, keys: np.ndarray) -> None:
-        if not 0 <= doc_id < 2 ** 32:
-            raise ValueError("doc_id must be in [0, 2**32)")
+        if not 0 <= doc_id < self.max_doc_id:
+            raise ValueError(f"doc_id must be in [0, max_doc_id={self.max_doc_id})")
         self._buf_sigs[doc_id] = sig.astype("<u4", copy=False).tobytes()
         buf = self._buf
         for k in keys.tolist():
@@ -315,9 +380,16 @@ class PartitionedLSH:
         return {"name": name, "count": int(ks.shape[0])}
 
     def commit(self, meta: Optional[str] = None) -> int:
-        """Commit point (see module docstring). Returns the number of documents committed."""
+        """Commit point (see module docstring). Returns the number of documents committed. Raises only before the
+        commit point (buffer, signatures in memory and meta then unchanged)."""
         self._writable()
+        self._retry_deferred_compaction()
         n_docs = len(self._buf_sigs)
+        n_entries = sum(len(v) if isinstance(v, list) else 1 for v in self._buf.values())
+        sig_growth = 0
+        if self._buf_sigs:
+            sig_growth = max(0, (max(self._buf_sigs) + 1) * _SIG_BYTES - os.fstat(self._sigs.fileno()).st_size)
+        ensure_free_disk(self.dir, sig_growth + n_entries * 12, self.min_free_bytes, "LSH commit")
         new = copy.deepcopy(self._m)
         if self._buf_sigs:
             for doc in sorted(self._buf_sigs):
@@ -325,7 +397,7 @@ class PartitionedLSH:
                 self._sigs.write(self._buf_sigs[doc])
             if self.fsync:
                 os.fsync(self._sigs.fileno())
-            ks = np.empty(sum(len(v) if isinstance(v, list) else 1 for v in self._buf.values()), dtype=np.uint64)
+            ks = np.empty(n_entries, dtype=np.uint64)
             ds = np.empty(ks.shape[0], dtype=np.uint32)
             i = 0
             for k, v in self._buf.items():
@@ -341,9 +413,9 @@ class PartitionedLSH:
             new["entries"] += int(ks.shape[0])
         if meta is not None:
             new["meta"] = meta
-        self._commit_manifest(new)
+        self._commit_manifest(new)  # commit point
         self._buf, self._buf_sigs = {}, {}
-        self._compact_due()
+        self._compact_after_commit()
         return n_docs
 
     @property
@@ -356,14 +428,35 @@ class PartitionedLSH:
         if len(runs) > self.max_runs:
             self._merge(pick_merge_victims(runs, self.max_runs))
 
+    def _compact_after_commit(self) -> None:
+        """Never raises (the commit already happened); see ``ExactDedupIndex._compact_after_commit``."""
+        retry_pending(self._pending_delete)
+        try:
+            self._compact_due()
+        except Exception as e:  # noqa: BLE001 - recorded, warned, and re-raised by the next commit
+            self.deferred_compaction_error = e
+            warnings.warn(f"{self.dir}: compaction after a successful commit failed and is deferred: {e!r}",
+                          RuntimeWarning, stacklevel=3)
+        else:
+            self.deferred_compaction_error = None
+
+    def _retry_deferred_compaction(self) -> None:
+        if self.deferred_compaction_error is not None:
+            self._compact_due()
+            self.deferred_compaction_error = None
+
     def compact(self) -> None:
         """Merge every run into one and drop duplicate (key, doc) entries."""
         self._writable()
         if self._m["runs"]:
             self._merge(list(self._m["runs"]))
+        retry_pending(self._pending_delete)
 
     def _merge(self, victims: list[dict[str, Any]]) -> None:
-        """Streaming merge by 16-bit key prefix; holds at most ``merge_ram_bytes`` (12 B/entry, ~4x for sorting)."""
+        """Streaming merge by 16-bit key prefix; holds at most ``merge_ram_bytes`` (12 B/entry, ~4x for sorting).
+        Raises only before its commit point; afterwards the superseded runs are deleted best effort."""
+        ensure_free_disk(self.dir, 12 * sum(r["count"] for r in victims), self.min_free_bytes,
+                         f"LSH merge of {len(victims)} runs")
         runs = [_LRun(self._runs_dir, r["name"], r["count"]) for r in victims]
         new = copy.deepcopy(self._m)
         name = f"lsh_{int(new['next_run']):08x}"
@@ -407,13 +500,13 @@ class PartitionedLSH:
         before = sum(r["count"] for r in victims)
         new["runs"] = [r for r in new["runs"] if r["name"] not in gone] + [{"name": name, "count": total}]
         new["entries"] += total - before
-        self._commit_manifest(new)
+        self._commit_manifest(new)  # commit point
         for r in victims:
             old = self._runs.pop(r["name"], None)
             if old is not None:
                 old.close()
             for ext in (".k", ".d"):
-                (self._runs_dir / (r["name"] + ext)).unlink()
+                unlink_or_defer(self._runs_dir / (r["name"] + ext), self._pending_delete)
 
     # ------------------------------------------------------------------ stats
     def stats(self) -> dict[str, int]:

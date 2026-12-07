@@ -11,28 +11,45 @@ Layout under ``root``::
                                   shard = first_byte * n_shards // 256
 
 Contract (single writer process, single thread; the writer holds an exclusive lock file ``root/LOCK`` for its whole
-lifetime, so a second writer process refuses to open instead of deleting the first one's in-flight files. A
-``read_only=True`` open takes no lock, does no cleanup and cannot write; it sees the manifest as of its open and may hit
-a missing run file if a writer compacts meanwhile, so use it for audits of a quiesced index):
+lifetime, so a second writer process refuses to open instead of deleting the first one's in-flight files):
 
 * ``check_and_add(d)`` returns True when ``d`` was seen (in a committed run or in the in-memory buffer), else records
   it in the buffer and returns False. Nothing is on disk until ``flush()``.
 * ``flush(meta=None)`` is THE commit point. It writes one sorted run per dirty shard, fsyncs them, then atomically
-  replaces the manifest (on POSIX the shard and root directories are fsynced too; which also stores ``meta``, a JSON object the caller uses for its own resume position, so the
-  digests and the position commit together). A crash before the manifest replace loses exactly the unflushed buffer;
-  every digest of an earlier ``flush`` survives. Orphan run files from a crash are deleted on the next open.
+  replaces the manifest, which also stores ``meta``, a JSON object the caller uses for its own resume position, so the
+  digests and the position commit together (on POSIX the shard and root directories, and the parent of any directory
+  it creates, are fsynced too). A crash before the manifest replace loses exactly the unflushed buffer; every digest
+  of an earlier ``flush`` survives. Orphan run files from a crash are deleted on the next writer open.
+* ``flush`` raises only BEFORE its commit point, and then leaves the buffer and the in-memory state unchanged (it builds
+  a new manifest copy and adopts it only after it was written). After the commit point it never raises: superseded
+  runs are deleted best effort and a failed compaction is deferred (``deferred_compaction_error``, a RuntimeWarning)
+  and retried before the next commit, which raises if it fails again. ``bulk_import_flat`` chunks behave the same way.
+* Free-disk floor: every flush, import chunk and merge first checks that the volume keeps ``min_free_bytes`` (default
+  20 GiB) free after writing its estimated output, and raises ``DiskFloorError`` before writing anything otherwise.
 * Resume: reopen, read ``committed_meta``, re-feed documents from that position. Re-fed documents whose digests were
   in the lost buffer are reported unseen (correct). Recording the position anywhere other than ``meta`` leaves a window
   in which documents committed by ``flush`` are re-fed and wrongly reported as duplicates.
-* ``flush`` and every merge build a new manifest copy and adopt it only after it was written, so an exception (for
-  example ``os.replace`` failing because another process holds the file) leaves the in-memory state consistent and the
-  buffer intact.
 * The buffer never auto-flushes (an implicit commit would desynchronise the caller's position). ``needs_flush`` turns
   True at ``max_buffer_digests``; the caller flushes at a document boundary. RAM stays bounded only if it does.
-* Compaction runs inside ``flush`` (and via ``compact``): when a shard has more than ``max_runs`` runs the smallest are
-  merged until it has ``max_runs // 2``. A merge streams value ranges of the 16-bit digest prefix, holding at most
-  ``merge_ram_bytes`` of digests (+ sort temporaries, about 3x) at a time. Old runs are deleted only after the new
-  manifest is committed.
+* Compaction runs after ``flush`` (and via ``compact``): when a shard has more than ``max_runs`` runs, the smallest
+  runs of similar size are merged until it has at most ``max_runs`` again (``pick_merge_victims``, which states the
+  write-amplification bound; simulated figures in ``AMPLIFICATION``). A merge streams value ranges of the 16-bit
+  digest prefix, holding at most ``merge_ram_bytes`` of digests (+ sort temporaries, about 3x) at a time. Old runs
+  are deleted only after the new manifest is committed.
+
+Concurrent ``read_only=True`` opens (any number of processes, alongside the writer). A reader takes no lock, does no
+cleanup and cannot write.
+
+* Reader: at open it reads the manifest and maps every run of that version (retrying with the newer manifest if a
+  writer removed a run in between). From then on it answers from that snapshot: it never sees later commits (reopen
+  to refresh) and a writer's merges, compactions and orphan sweeps cannot make it fail or answer differently. Its
+  maps keep superseded runs alive: on POSIX their space returns when it closes; on Windows the files stay on disk.
+* Writer, while a reader is open: before a commit point, ``os.replace`` of the manifest can hit a reader that is
+  reading the manifest at that instant (Windows sharing violation); it is retried for 1 s, and if it still fails the
+  call raises with buffer and state unchanged. After a commit point nothing a reader does can make it raise. On
+  Windows a superseded run that a reader maps cannot be deleted: the writer leaves it, retries after later commits
+  and at ``close``, and the next writer open deletes it once no reader maps it. Disk use is then temporarily higher
+  by those files (the free-disk floor counts them, as it measures the volume).
 
 Cost, measured by ``test_ram_and_disk_cost`` (1.06 M digests: 1 M bulk-imported from a flat file + 60 k streamed,
 ``max_buffer_digests=20_000``, ``merge_ram_bytes=2 MiB``, tracemalloc): peak traced Python/numpy heap 9.2 MiB
@@ -41,8 +58,8 @@ Cost, measured by ``test_ram_and_disk_cost`` (1.06 M digests: 1 M bulk-imported 
 bytes (Python ``set`` of ``bytes``), so a default 500 k buffer is about 50 MB. Run files are memory mapped: their pages
 are OS cache, not process heap. Projection: 200 M documents = about 3.8 GiB of runs. Scale caveat: the ceiling holds
 because merges stream by 16-bit prefix range; a single prefix range larger than the merge budget is processed whole.
-Every run stays memory-mapped (cache sized n_shards * (max_runs + 1)); a map holds no CRT file descriptor. Compaction
-is size-tiered (``pick_merge_victims``). Throughput is dominated by file operations (fsync per run per flush); flush rarely (hundreds of thousands of digests).
+Every run stays memory-mapped (cache sized n_shards * (max_runs + 1)); a map holds no CRT file descriptor.
+Throughput is dominated by file operations (fsync per run per flush); flush rarely (hundreds of thousands of digests).
 """
 from __future__ import annotations
 
@@ -50,7 +67,9 @@ import copy
 import json
 import mmap
 import os
-import re
+import shutil
+import time
+import warnings
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterator, Optional, Union
@@ -66,6 +85,20 @@ except ImportError:  # pragma: no cover - POSIX
 DIGEST_LEN = 20
 _MANIFEST = "manifest.json"
 _PREFIX_KEYS: Optional[np.ndarray] = None
+DEFAULT_MIN_FREE_BYTES = 20 * 2 ** 30  # design item 6: refuse to write below this much free space on the index volume
+_SNAPSHOT_ATTEMPTS = 20                # read_only open: re-read the manifest when a writer removed a run meanwhile
+_WIN_RETRY_S = 1.0                     # Windows: how long a manifest replace/read waits out a transient sharing lock
+
+AMPLIFICATION = """
+Simulated by ``pick_merge_victims`` on equal-size flushes (rewrites = entries rewritten by merges / entries; the
+first write is not counted; ``test_compaction_write_amplification_*`` asserts rewrites <= log2(n) on real indexes).
+  max_runs 8:  n = 150: 2.8   500: 3.9   1500: 5.1   5000: 6.3   10000: 6.9    (log2 n: 7.2, 9.0, 10.6, 12.3, 13.3)
+  max_runs 16: n = 150: 2.2   500: 3.4   1500: 3.7   5000: 4.9   10000: 5.4
+  max_runs 4:  n = 150: 4.4   500: 6.4   1500: 10.5  5000: 22.6  10000: 43.3   (too few runs for long ingests)
+One LSH partition with 20k-document commits (16 entries of 12 B per document), max_runs 8: 3 M documents 3.8x total
+written / final size (2 GiB written), 10 M 4.9x (9 GiB), 30 M 6.1x (33 GiB; biggest single merge 4.6 GiB, peak run
+disk 1.7x the final run size during it). Cycle 2 (merge down to max_runs // 2) wrote 3.8x / 11.7x / 38.2x.
+"""
 
 
 def _prefix_keys() -> np.ndarray:
@@ -82,6 +115,10 @@ def _prefix_keys() -> np.ndarray:
 
 class DedupIndexError(RuntimeError):
     pass
+
+
+class DiskFloorError(DedupIndexError):
+    """A flush, commit, merge or compaction was refused because it would leave less than ``min_free_bytes`` free."""
 
 
 class DirLock:
@@ -140,16 +177,94 @@ def write_file(path: Path, data: Union[bytes, np.ndarray], sync: bool = True) ->
             os.fsync(fh.fileno())
 
 
+def make_dirs(path: Path, sync: bool) -> None:
+    """``mkdir -p``; with ``sync`` on POSIX the parent of every directory created here is fsynced so the new entry
+    survives power loss (``fsync_dir`` is a no-op on Windows)."""
+    missing = []
+    p = path
+    while not p.is_dir() and p.parent != p:
+        missing.append(p)
+        p = p.parent
+    for d in reversed(missing):
+        d.mkdir(exist_ok=True)
+        if sync:
+            fsync_dir(d.parent)
+
+
+def replace_manifest(src: Path, dst: Path) -> None:
+    """``os.replace`` of a manifest. On Windows a reader that is reading ``dst`` at that instant makes the replace fail
+    with a sharing violation for microseconds, so a PermissionError is retried for up to ``_WIN_RETRY_S``."""
+    deadline = time.monotonic() + _WIN_RETRY_S
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
+
+
+def read_manifest(path: Path) -> dict[str, Any]:
+    """Parse a manifest, waiting out the same transient Windows sharing violation as ``replace_manifest``."""
+    deadline = time.monotonic() + _WIN_RETRY_S
+    while True:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
+
+
+def ensure_free_disk(directory: Path, need_bytes: int, floor_bytes: int, what: str) -> None:
+    """Raise ``DiskFloorError`` unless writing ``need_bytes`` more under ``directory`` leaves ``floor_bytes`` free."""
+    free = shutil.disk_usage(directory).free
+    if free - need_bytes < floor_bytes:
+        raise DiskFloorError(
+            f"{what} refused: it writes about {need_bytes / 2 ** 20:.1f} MiB under {directory}, which has "
+            f"{free / 2 ** 30:.2f} GiB free; the floor is {floor_bytes / 2 ** 30:.2f} GiB (min_free_bytes). "
+            f"Free disk space or lower min_free_bytes, then retry (nothing was written).")
+
+
+def unlink_or_defer(path: Path, pending: list[Path]) -> None:
+    """Delete ``path``; if the OS refuses (Windows: another process, typically a read_only open, still maps it),
+    leave the file and remember it in ``pending`` for a later retry. Never raises."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        if path not in pending:
+            pending.append(path)
+
+
+def retry_pending(pending: list[Path]) -> None:
+    """Retry the deferred deletions in place; files still held stay listed. Never raises."""
+    still: list[Path] = []
+    for p in pending:
+        unlink_or_defer(p, still)
+    pending[:] = still
+
+
 def pick_merge_victims(runs: list[dict[str, Any]], max_runs: int) -> list[dict[str, Any]]:
-    """Size-tiered choice: the smallest runs, extended while the next run is at most twice the size of everything
-    chosen so far (so a big run is rewritten only when comparable-size neighbours exist: O(log N) rewrites per entry),
-    and at least enough runs to bring the count back to ``max_runs // 2``."""
+    """Size-tiered choice of the runs to merge once a shard holds more than ``max_runs`` (callers guarantee at least
+    3 runs): the smallest runs, extended while the next run is at most twice the size of everything chosen so far,
+    and at least enough of them to bring the count back to ``max_runs`` (never fewer than 2). A large run is rewritten
+    only when the smaller runs beside it add up to half its size, or when the run budget leaves no other choice.
+
+    Bound, for n equal-size flushes and K = ``max_runs``: every entry is rewritten about w times, where w is the
+    smallest integer with C(K + w, K) >= n. That is the order of the minimum for ANY policy that never keeps more than
+    K runs, and it grows like K * n ** (1 / K) / e for very large n, not like log n. For K = 8 it stays below
+    log2(n) rewrites per entry up to n = 10 ** 4 flushes; see ``AMPLIFICATION`` for simulated figures. The tests
+    assert rewrites <= N * log2(n). (Cycle 2 merged down to ``max_runs // 2`` runs every time; then the smallest
+    large run absorbed every flush: O(n) rewrites per entry, O(N ** 2) total.)"""
     order = sorted(runs, key=lambda r: r["count"])
     k, acc = 2, order[0]["count"] + order[1]["count"]
     while k < len(order) and order[k]["count"] <= 2 * acc:
         acc += order[k]["count"]
         k += 1
-    return order[:max(k, len(order) - max(1, max_runs // 2) + 1)]
+    return order[:max(k, len(order) - max_runs + 1)]
 
 
 class _Run:
@@ -186,49 +301,81 @@ class _Run:
 class ExactDedupIndex:
     def __init__(self, root: Union[str, Path], n_shards: int = 256, *, max_buffer_digests: int = 500_000,
                  max_runs: int = 8, merge_ram_bytes: int = 256 * 1024 * 1024, fsync: bool = True,
-                 read_only: bool = False):
+                 read_only: bool = False, min_free_bytes: int = DEFAULT_MIN_FREE_BYTES):
         if not 1 <= n_shards <= 256:
             raise ValueError("n_shards must be in 1..256")
-        if max_runs < 2 or max_buffer_digests < 1 or merge_ram_bytes < DIGEST_LEN * 1024:
-            raise ValueError("max_runs >= 2, max_buffer_digests >= 1, merge_ram_bytes >= 20 KiB required")
+        if max_runs < 2 or max_buffer_digests < 1 or merge_ram_bytes < DIGEST_LEN * 1024 or min_free_bytes < 0:
+            raise ValueError("max_runs >= 2, max_buffer_digests >= 1, merge_ram_bytes >= 20 KiB, "
+                             "min_free_bytes >= 0 required")
         self.root = Path(root)
         self.max_buffer_digests = max_buffer_digests
         self.max_runs = max_runs
         self.fsync = fsync  # False only for tests: run files and manifest are then not durable against power loss
         self.merge_ram_bytes = merge_ram_bytes
         self.read_only = read_only
+        self.min_free_bytes = min_free_bytes
         # Every run of every shard stays mapped: steady state is n_shards * max_runs, plus one transient run per shard.
         self._open_limit = n_shards * (max_runs + 1) + 16
         self._lock: Optional[DirLock] = None
+        self._pending_delete: list[Path] = []  # superseded runs the OS would not delete yet (Windows reader maps them)
+        # A compaction that failed after its flush had committed; retried (and raised) before the next commit.
+        self.deferred_compaction_error: Optional[Exception] = None
+        self._open: "OrderedDict[tuple[int, str], _Run]" = OrderedDict()
+        self.n_shards = n_shards
         mp = self.root / _MANIFEST
         if read_only:
             if not mp.is_file():
                 raise DedupIndexError("read_only open of a missing index")
         else:
-            self.root.mkdir(parents=True, exist_ok=True)
+            make_dirs(self.root, fsync)
             self._lock = DirLock(self.root)
         try:
-            if mp.is_file():
-                m = json.loads(mp.read_text(encoding="utf-8"))
-                if m.get("version") != 1 or m.get("digest_len") != DIGEST_LEN:
-                    raise DedupIndexError("unsupported manifest")
-                if m["n_shards"] != n_shards:
-                    raise DedupIndexError(f"index was created with n_shards={m['n_shards']}, not {n_shards}")
-                self._m: dict[str, Any] = m
-            else:
-                self._m = {"version": 1, "digest_len": DIGEST_LEN, "n_shards": n_shards, "next_run": 0, "runs": {},
-                           "imports": {}, "meta": None, "count": 0}
-            self.n_shards = n_shards
             self._buf: list[set[bytes]] = [set() for _ in range(n_shards)]
             self._buffered = 0
-            self._open: "OrderedDict[tuple[int, str], _Run]" = OrderedDict()
-            if not read_only:
+            if read_only:
+                self._open_snapshot(mp)
+            else:
+                if mp.is_file():
+                    self._m: dict[str, Any] = self._checked(read_manifest(mp))
+                else:
+                    self._m = {"version": 1, "digest_len": DIGEST_LEN, "n_shards": n_shards, "next_run": 0,
+                               "runs": {}, "imports": {}, "meta": None, "count": 0}
                 self._remove_orphans()
                 if not mp.is_file():
                     self._commit(self._m)
         except BaseException:
             self.close()
             raise
+
+    def _checked(self, m: dict[str, Any]) -> dict[str, Any]:
+        if m.get("version") != 1 or m.get("digest_len") != DIGEST_LEN:
+            raise DedupIndexError("unsupported manifest")
+        if m["n_shards"] != self.n_shards:
+            raise DedupIndexError(f"index was created with n_shards={m['n_shards']}, not {self.n_shards}")
+        return m
+
+    def _open_snapshot(self, mp: Path) -> None:
+        """read_only: map every run of one manifest version, so later writer merges cannot pull files from under the
+        reader. A run that vanished between reading the manifest and mapping it (a writer merged meanwhile) means a
+        newer manifest exists: start over with it."""
+        for _attempt in range(_SNAPSHOT_ATTEMPTS):
+            m = self._checked(read_manifest(mp))
+            n_runs = sum(len(rs) for rs in m["runs"].values())
+            self._open_limit = max(self._open_limit, n_runs + 16)  # never evict: an evicted run may be gone on disk
+            try:
+                for s, rs in m["runs"].items():
+                    for r in rs:
+                        self._run(int(s), r["name"], r["count"])
+            except (FileNotFoundError, PermissionError):
+                for r in self._open.values():
+                    r.close()
+                self._open.clear()
+                time.sleep(0.01)
+                continue
+            self._m = m
+            return
+        raise DedupIndexError(f"read_only open: no consistent snapshot after {_SNAPSHOT_ATTEMPTS} attempts "
+                              "(a writer kept replacing runs)")
 
     # ------------------------------------------------------------------ housekeeping
     def _writable(self) -> None:
@@ -242,7 +389,9 @@ class ExactDedupIndex:
         return digest[0] * self.n_shards // 256
 
     def _remove_orphans(self) -> None:
-        """Delete files no manifest entry refers to (leftovers of a crash). Only the lock holder may call this."""
+        """Delete files no manifest entry refers to (leftovers of a crash, or superseded runs a reader still mapped
+        when they were replaced). Only the lock holder may call this. A file the OS refuses to delete (Windows: a
+        read_only open still maps it) is left and retried after later commits and at ``close``."""
         sd = self.root / "shards"
         if not sd.is_dir():
             return
@@ -252,16 +401,40 @@ class ExactDedupIndex:
             keep = {r["name"] for r in self._m["runs"].get(str(int(d.name)), [])} if d.name.isdigit() else set()
             for f in d.iterdir():
                 if f.name not in keep:
-                    f.unlink()
+                    unlink_or_defer(f, self._pending_delete)
 
     def _commit(self, new: dict[str, Any]) -> None:
         """Write ``new`` as the manifest, then adopt it. If writing raises, ``self._m`` is unchanged."""
         tmp = self.root / (_MANIFEST + ".tmp")
         write_file(tmp, json.dumps(new, sort_keys=True).encode("utf-8"), self.fsync)
-        os.replace(tmp, self.root / _MANIFEST)
+        replace_manifest(tmp, self.root / _MANIFEST)
         if self.fsync:
             fsync_dir(self.root)
         self._m = new
+
+    def _need_free(self, n_digests: int, what: str) -> None:
+        ensure_free_disk(self.root, n_digests * DIGEST_LEN, self.min_free_bytes, what)
+
+    def _compact_after_commit(self) -> None:
+        """Post-commit housekeeping of a commit call (``flush``, an import chunk). Never raises: the caller's commit
+        already happened, and an exception would read as "not committed". A failed compaction is stored in
+        ``deferred_compaction_error`` (and warned about) and retried before the next commit, which raises if it
+        fails again, so a shard never holds more than ``max_runs + 1`` runs."""
+        retry_pending(self._pending_delete)
+        try:
+            self._compact_due()
+        except Exception as e:  # noqa: BLE001 - recorded, warned, and re-raised by the next commit call
+            self.deferred_compaction_error = e
+            warnings.warn(f"{self.root}: compaction after a successful commit failed and is deferred: {e!r}",
+                          RuntimeWarning, stacklevel=3)
+        else:
+            self.deferred_compaction_error = None
+
+    def _retry_deferred_compaction(self) -> None:
+        """Before a commit point: finish a compaction an earlier commit call had to defer (raises if it fails)."""
+        if self.deferred_compaction_error is not None:
+            self._compact_due()
+            self.deferred_compaction_error = None
 
     def _run(self, shard: int, name: str, count: int) -> _Run:
         key = (shard, name)
@@ -285,6 +458,7 @@ class ExactDedupIndex:
             r.close()
         if hasattr(self, "_open"):
             self._open.clear()
+        retry_pending(self._pending_delete)  # own maps are closed now; files a reader maps stay for the next writer
         if self._lock is not None:
             self._lock.release()
             self._lock = None
@@ -360,7 +534,7 @@ class ExactDedupIndex:
 
     def _write_run(self, m: dict[str, Any], shard: int, arr: np.ndarray) -> dict[str, Any]:
         d = self._shard_dir(shard)
-        d.mkdir(parents=True, exist_ok=True)
+        make_dirs(d, self.fsync)
         name = self._new_run_name(m)
         tmp = d / (name + ".tmp")
         write_file(tmp, np.ascontiguousarray(arr), self.fsync)
@@ -370,8 +544,11 @@ class ExactDedupIndex:
         return {"name": name, "count": int(arr.shape[0])}
 
     def flush(self, meta: Any = None) -> int:
-        """Commit the buffer (and ``meta``, replacing the previous meta when not None). Returns digests committed."""
+        """Commit the buffer (and ``meta``, replacing the previous meta when not None). Returns digests committed.
+        Raises only before the commit point (buffer and state then unchanged); see ``_compact_after_commit``."""
         self._writable()
+        self._retry_deferred_compaction()
+        self._need_free(self._buffered, "flush")
         new = copy.deepcopy(self._m)
         n = 0
         for s in range(self.n_shards):
@@ -386,10 +563,10 @@ class ExactDedupIndex:
                 n += int(arr.shape[0])
         if meta is not None:
             new["meta"] = meta
-        self._commit(new)
+        self._commit(new)  # commit point
         self._buf = [set() for _ in range(self.n_shards)]
         self._buffered = 0
-        self._compact_due()
+        self._compact_after_commit()
         return n
 
     # ------------------------------------------------------------------ compaction
@@ -406,10 +583,13 @@ class ExactDedupIndex:
             runs = self._m["runs"].get(str(s), [])
             if len(runs) > 1:
                 self._merge(s, list(runs))
+        retry_pending(self._pending_delete)
 
     def _merge(self, shard: int, victims: list[dict[str, Any]]) -> None:
         """Streaming k-way merge of ``victims`` by 16-bit prefix ranges; bounded by ``merge_ram_bytes``.
-        The victims are opened privately (not through the LRU), so cache eviction cannot close them mid-merge."""
+        The victims are opened privately (not through the LRU), so cache eviction cannot close them mid-merge.
+        Raises only before its commit point; afterwards the superseded runs are deleted best effort."""
+        self._need_free(sum(r["count"] for r in victims), f"merge of {len(victims)} runs in shard {shard}")
         d = self._shard_dir(shard)
         runs = [_Run(d / r["name"], r["count"]) for r in victims]
         new = copy.deepcopy(self._m)
@@ -450,10 +630,10 @@ class ExactDedupIndex:
         new["runs"][str(shard)] = [r for r in new["runs"][str(shard)] if r["name"] not in gone] + \
             [{"name": name, "count": total}]
         new["count"] += total - before
-        self._commit(new)  # a failure here leaves the old manifest and the old runs; the new file is an orphan
+        self._commit(new)  # commit point; a failure here leaves the old manifest and runs, the new file is an orphan
         for r in victims:
             self._drop_run_handle(shard, r["name"])
-            (d / r["name"]).unlink()
+            unlink_or_defer(d / r["name"], self._pending_delete)
 
     # ------------------------------------------------------------------ bulk import of a v4 flat file
     def _new_mask(self, shard: int, keys: np.ndarray) -> np.ndarray:
@@ -490,9 +670,11 @@ class ExactDedupIndex:
         with open(p, "rb") as fh:
             fh.seek(done)
             while done < size:
+                self._retry_deferred_compaction()
                 raw = fh.read(min(chunk * DIGEST_LEN, size - done))
                 if not raw:
                     raise DedupIndexError(f"{p.name}: file shrank while importing")
+                self._need_free(len(raw) // DIGEST_LEN, "bulk import chunk")
                 arr = np.unique(np.frombuffer(raw, dtype=f"S{DIGEST_LEN}"))
                 first = arr.view(np.uint8).reshape(-1, DIGEST_LEN)[:, 0].astype(np.int64)
                 sid = first * self.n_shards // 256
@@ -509,11 +691,11 @@ class ExactDedupIndex:
                         new["count"] += int(fresh.shape[0])
                         chunk_added += int(fresh.shape[0])
                 new["imports"][key] = done + len(raw)
-                self._commit(new)
+                self._commit(new)  # commit point of this chunk
                 done += len(raw)
                 read += len(raw) // DIGEST_LEN
                 added += chunk_added
-                self._compact_due()
+                self._compact_after_commit()
         return {"read": read, "added": added, "skipped": read - added}
 
     def iter_committed(self, chunk: int = 65536) -> Iterator[bytes]:
