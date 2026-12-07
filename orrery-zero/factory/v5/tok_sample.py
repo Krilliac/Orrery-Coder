@@ -407,8 +407,14 @@ class Sampler:
                  lister: Optional[Lister] = None, fetcher: Optional[Fetcher] = None,
                  sizes_fn: Optional[SizesFn] = None, prose_config: Optional[ProseConfig] = None,
                  licence_policy: Optional[LicencePolicyV5] = None, base_gate_sha256: Optional[str] = None,
-                 crash_after_docs: Optional[int] = None):
+                 crash_after_docs: Optional[int] = None,
+                 row_filter: Optional[Callable[[dict[str, Any]], bool]] = None,
+                 row_filter_id: Optional[str] = None):
         self.out_dir = Path(out_dir)
+        if (row_filter is None) != (row_filter_id is None):
+            raise SampleError("row_filter and row_filter_id (its identity/version, kept in the resume state) "
+                              "must be given together")
+        self.row_filter, self.row_filter_id = row_filter, row_filter_id
         self.families = list(dict.fromkeys(families))
         bad = [f for f in self.families if f not in FAMILIES_V3]
         if bad:
@@ -477,6 +483,12 @@ class Sampler:
         code_id: Optional[dict[str, Any]] = None
         if CODE_FAMILY in self.families:
             code_id = self._code_identity()
+        code_sampler: Optional[dict[str, Any]] = None
+        if code_id:
+            code_sampler = {"alpha": self._tmt().DEFAULT_ALPHA, "min_lang_frac": self._code_min_lang_frac(),
+                            "max_doc_bytes": self._tmt().DEFAULT_MAX_DOC_BYTES}
+            if self.row_filter_id is not None:  # absent without a filter, so states written before it stay valid
+                code_sampler["row_filter"] = self.row_filter_id
         return {
             "families": self.families, "weights": {f: self.weights[f] for f in sorted(self.weights)},
             "weights_source": self.weights_source, "alpha": self.alpha, "floor": self.floor,
@@ -488,8 +500,7 @@ class Sampler:
                              "enabled": s.enabled, "max_docs": s.max_docs} for s in self.family_sources(f)]
                         for f in self.families if f != CODE_FAMILY},
             "code_split": code_id,
-            "code_sampler": {"alpha": self._tmt().DEFAULT_ALPHA, "min_lang_frac": self._code_min_lang_frac(),
-                             "max_doc_bytes": self._tmt().DEFAULT_MAX_DOC_BYTES} if code_id else None,
+            "code_sampler": code_sampler,
         }
 
     @staticmethod
@@ -837,6 +848,7 @@ class Sampler:
                 docs, st = tmt.sample_language(gen_dir / sub / f"{lang}.jsonl", budget, sizes[lang],
                                                seed=self.seed, lang=lang, salt=f"tok_mix_v3:{split}",
                                                max_doc_bytes=tmt.DEFAULT_MAX_DOC_BYTES,
+                                               row_filter=self.row_filter,
                                                on_accept=lambda r, _rows=rows: _rows.append(
                                                    {"license": r.get("license"), "source": r.get("source")}))
                 for doc, meta in zip(docs, rows):
@@ -1073,7 +1085,9 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                    help="order of a source's files: name (default) or size (smallest first; for small samples)")
     p.add_argument("--no-redistribute", action="store_true")
     p.add_argument("--sources-dir", type=Path, default=None, help="source registry (default: v5/sources)")
-    p.add_argument("--scratch-dir", type=Path, default=None, help="download scratch (default: <out-dir>/scratch)")
+    p.add_argument("--scratch-dir", type=Path, default=None, help="download scratch (default: <out-dir>/scratch). A broad scratch dir (for "
+                        "example a drive root) makes OSErrors on that drive count as local (exit 6) instead of "
+                        "retrying")
     p.add_argument("--min-free-gb", type=float, default=ss.DEFAULT_MIN_FREE_BYTES / 1024 ** 3,
                    help="free-space floor for the download scratch drive")
     p.add_argument("--min-out-free-gb", type=float, default=DEFAULT_MIN_OUT_FREE_BYTES / 1024 ** 3,
@@ -1111,7 +1125,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"lock: {exc}", file=sys.stderr)
         return 5
     except (LocalWriteError, OSError) as exc:
-        print(f"local write: {type(exc).__name__}: {exc}".splitlines()[0], file=sys.stderr)
+        print(f"local io error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 6
     summary = {f: {k: e[k] for k in ("share", "train_target_bytes", "train_bytes", "train_docs", "eval_bytes",
                                      "eval_docs", "train_underfilled", "eval_underfilled")}

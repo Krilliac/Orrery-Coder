@@ -620,7 +620,8 @@ def test_run_file_writes_are_local_and_cli_exits_6(world, tmp_path, monkeypatch,
         monkeypatch.setattr(ts, "Sampler", Boom)
         assert ts.main(["--out-dir", str(tmp_path / "cli"), "--families", "wiki"]) == 6
         lines = capsys.readouterr().err.strip().splitlines()
-        assert len(lines) == 1 and lines[0].startswith("local write:"), lines
+        assert lines[0].startswith("local io error:"), lines
+        assert "\n".join(lines) == f"local io error: {type(err).__name__}: {err}", lines  # the full text, no cut
 
 
 def test_profile_alias_is_refused_for_a_family_with_its_own_profile(world, tmp_path):
@@ -879,3 +880,119 @@ def test_under_trained_counts_zero_and_near_zero(sample_dir, tmp_path):
     u2 = tr.under_trained(tok, hist, per_million=0.1, max_examples=5)
     assert u2["zero_byte_symbols"] == 1 and u2["zero_merged"] == u["zero_merged"]
     assert [e["id"] for e in u2["zero_byte_examples"]] == [100]
+
+
+def _fail_plan_iter(plan, log):
+    """``ss.iter_documents`` that raises ConnectionError mid-file. ``plan`` entries are dicts {file, after, call}:
+    the ``call``-th invocation (1-based, per file name) of a file ending in ``file`` fails once at document
+    ``after`` or later. Each entry fires once; ``log`` collects (file, doc index, call) for every firing."""
+    real = ss.iter_documents
+    calls: dict[str, int] = {}
+
+    def wrapped(spec, *a, **k):
+        gen = real(spec, *a, **k)
+        fn = spec.file_globs[0]
+        calls[fn] = calls.get(fn, 0) + 1
+        mine = calls[fn]
+
+        def docs():
+            n = 0
+            try:
+                for d in gen:
+                    for p in plan:
+                        if not p.get("fired") and fn.endswith(p["file"]) and n >= p["after"] \
+                                and p.get("call") in (None, mine):
+                            p["fired"] = True
+                            log.append((fn, n, mine))
+                            raise ConnectionError(f"boom {p['file']}@{n}")
+                    n += 1
+                    yield d
+            finally:
+                gen.close()
+        return docs()
+    return wrapped
+
+
+def _run_failing(world, out, monkeypatch, kw, plan):
+    log: list = []
+    with monkeypatch.context() as mp:
+        mp.setattr(ss, "iter_documents", _fail_plan_iter(plan, log))
+        manifest = make_sampler(world, out, **kw).run()
+    return manifest, log
+
+
+def _big_wiki_world(world, tmp_path) -> Path:
+    """Three wiki sources of two files each, larger than _three_wiki_world's, plus the CC0 qa source: the later
+    sources still have rows to write in round 2."""
+    d, docs = tmp_path / "big_sources", world["docs"]
+    per = min(10, len(docs) // 6)
+    for i, name in enumerate(("s_a", "s_b", "s_c")):
+        write_spec(d, name=name, dataset_id=f"org/{name}", family="wiki", licence_field="metadata.license")
+        base = 2 * per * i
+        world["hub"].files[f"org/{name}"] = {
+            f"data/{name}0.json.gz": rows_of(docs[base:base + per], f"{name}0-", CCBYSA),
+            f"data/{name}1.json.gz": rows_of(docs[base + per:base + 2 * per], f"{name}1-", CCBYSA)}
+    write_spec(d, name="fake_qa_a", dataset_id="org/fake-qa-a", family="qa", licence="cc0-1.0",
+               licence_url="https://example.org/cc0", attribution_text="Fixture, CC0.")
+    return d
+
+
+@pytest.mark.parametrize("total", [30_000, 36_000])
+def test_round_two_double_fail_big(world, tmp_path, monkeypatch, total):
+    """Two transient failures in successive runs, both in round 2 (after redistribution). The second run starts
+    with s_a1 already failed and retryable, so _run_round must stop at it (return True) instead of skipping it
+    with ``continue`` and writing the later sources first; the bytes must equal the uninterrupted run's."""
+    kw = dict(families=["wiki", "qa"], total_bytes=total, eval_bytes=1_500,
+              sources_dir=_big_wiki_world(world, tmp_path))
+    m_ref = make_sampler(world, tmp_path / "ref", **kw).run()
+    assert m_ref["redistribution"], "fixture must redistribute, or there is no round 2"
+    out = tmp_path / "s"
+    m1, l1 = _run_failing(world, out, monkeypatch, kw, [{"file": "s_a1.json.gz", "after": 0, "call": 2}])
+    assert l1, "s_a1 was not read a second time (round 2)"
+    assert json.loads((out / ts.STATE_NAME).read_text(encoding="utf-8"))["round"] == 2
+    m2, l2 = _run_failing(world, out, monkeypatch, kw, [{"file": "s_a1.json.gz", "after": 0, "call": 1}])
+    assert l2 and not m2["complete"]
+    m3, _ = _run_failing(world, out, monkeypatch, kw, [])
+    assert m3["complete"]
+    assert _sample_files(out) == _sample_files(tmp_path / "ref")
+    assert _manifest_without_recovery(m3) == m_ref
+
+
+@pytest.mark.parametrize("retries", [1, 3])
+def test_retry_cap_boundary_a_permanently_failing_source_becomes_final(world, tmp_path, monkeypatch, retries):
+    """A source that fails transiently on every run is retryable for exactly max_source_retries runs; the failure
+    after that is final (the state is complete and nothing is left to retry)."""
+    kw = dict(families=["wiki", "qa"], total_bytes=30_000, eval_bytes=1_500, max_source_retries=retries,
+              sources_dir=_three_wiki_world(world, tmp_path))
+    out = tmp_path / "s"
+    for run in range(1, retries + 1):
+        m, log = _run_failing(world, out, monkeypatch, kw, [{"file": "s_b0.json.gz", "after": 1}])
+        assert log, run
+        st = json.loads((out / ts.STATE_NAME).read_text(encoding="utf-8"))
+        assert st["complete"] is False and m["retryable_source_failures"] == ["wiki/s_b"], run
+    m, log = _run_failing(world, out, monkeypatch, kw, [{"file": "s_b0.json.gz", "after": 1}])
+    assert log
+    st = json.loads((out / ts.STATE_NAME).read_text(encoding="utf-8"))
+    assert st["complete"] is True and m["retryable_source_failures"] == []
+    assert any("s_b" in f for f in m["source_failures"])
+    again, log = _run_failing(world, out, monkeypatch, kw, [{"file": "s_b0.json.gz", "after": 1}])
+    assert not log and again == m  # final: a further run is a no-op
+
+
+def test_resume_refuses_a_changed_row_filter(world, tmp_path):
+    kw = dict(families=["code"], weights={"code": 1.0}, total_bytes=6_000, eval_bytes=500)
+    assert "row_filter" not in make_sampler(world, tmp_path / "p0", **kw).params()["code_sampler"]
+    assert make_sampler(world, tmp_path / "p1", row_filter=lambda r: True, row_filter_id="lic-v1",
+                        **kw).params()["code_sampler"]["row_filter"] == "lic-v1"
+    with pytest.raises(ts.SampleError, match="together"):
+        make_sampler(world, tmp_path / "p2", row_filter=lambda r: True, **kw)
+    with pytest.raises(ts.SampleError, match="together"):
+        make_sampler(world, tmp_path / "p3", row_filter_id="lic-v1", **kw)
+    out = tmp_path / "s"
+    with pytest.raises(RuntimeError, match="test crash"):
+        make_sampler(world, out, crash_after_docs=3, row_filter=lambda r: True, row_filter_id="lic-v1", **kw).run()
+    for other in (dict(row_filter=lambda r: True, row_filter_id="lic-v2"), {}):
+        with pytest.raises(ts.SampleError, match="other parameters"):
+            make_sampler(world, out, **other, **kw).run()
+    done = make_sampler(world, out, row_filter=lambda r: True, row_filter_id="lic-v1", **kw).run()
+    assert done["complete"]
