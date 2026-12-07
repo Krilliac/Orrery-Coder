@@ -1,6 +1,6 @@
 {
   "schema": "orrery-spdx-classes-v1",
-  "note": "Lower-case SPDX ids. Unknown ids classify as 'unknown' (quarantine). Hand-maintained; not generated from license-list-data. Non-canonical spellings (GPL, GPLv2, AGPLv3, LGPL, MPL, CC BY-SA ...) are caught by LicencePolicy.classify_loose, not listed here.",
+  "note": "Lower-case SPDX ids. Unknown ids classify as 'unknown' (quarantine); permissive and attribution ids are listed exactly (no open 'bsd-' or 'cc-by-' prefix). Hand-maintained; not generated from license-list-data. Non-canonical spellings (GPL, GPLv2, AGPLv3, LGPL, MPL, CC BY-SA ...) are caught by LicencePolicy.classify_loose, not listed here.",
   "exact": {
     "mit": "permissive", "mit-0": "permissive", "apache-2.0": "permissive", "apache-1.1": "permissive",
     "isc": "permissive", "zlib": "permissive", "bsl-1.0": "permissive", "psf-2.0": "permissive",
@@ -8,6 +8,18 @@
     "wtfpl": "permissive", "x11": "permissive", "ncsa": "permissive", "curl": "permissive",
     "libpng-2.0": "permissive", "upl-1.0": "permissive", "blueoak-1.0": "permissive", "hpnd": "permissive",
     "postgresql": "permissive", "bzip2-1.0.6": "permissive", "ftl": "permissive",
+    "bsd-1-clause": "permissive", "bsd-2-clause": "permissive", "bsd-2-clause-freebsd": "permissive",
+    "bsd-2-clause-netbsd": "permissive", "bsd-2-clause-patent": "permissive", "bsd-3-clause": "permissive",
+    "bsd-3-clause-attribution": "permissive", "bsd-3-clause-clear": "permissive", "bsd-3-clause-lbnl": "permissive",
+    "bsd-3-clause-modification": "permissive", "bsd-4-clause": "permissive", "bsd-4-clause-uc": "permissive",
+    "bsd-source-code": "permissive", "bsd-2-clause-views": "permissive", "bsd-3-clause-open-mpi": "permissive",
+    "bsd-3-clause-hp": "permissive", "bsd-3-clause-sun": "permissive", "bsd-advertising-acknowledgement": "permissive",
+    "bsd-3-clause-no-military-license": "restricted_other", "bsd-3-clause-no-nuclear-license": "restricted_other",
+    "bsd-3-clause-no-nuclear-license-2014": "restricted_other", "bsd-3-clause-no-nuclear-warranty": "restricted_other",
+    "bsd-protection": "copyleft",
+    "cc-by-1.0": "attribution", "cc-by-2.0": "attribution", "cc-by-2.5": "attribution", "cc-by-3.0": "attribution",
+    "cc-by-4.0": "attribution", "cc-by-2.5-au": "attribution", "cc-by-3.0-de": "attribution",
+    "cc-by-3.0-igo": "attribution", "cc-by-3.0-us": "attribution",
     "odc-by-1.0": "attribution", "cdla-permissive-2.0": "attribution", "cdla-permissive-1.0": "attribution",
     "no_license": "no_license", "none": "no_license",
     "sleepycat": "copyleft", "ms-rl": "copyleft", "cecill-2.0": "copyleft", "cecill-2.1": "copyleft",
@@ -17,14 +29,23 @@
     "noai-1.0": "restricted_no_training", "no-ai-training": "restricted_no_training"
   },
   "prefix": [
-    ["bsd-", "permissive"],
     ["cc-by-nc", "restricted_other"],
     ["cc-by-nd", "restricted_other"],
     ["cc-by-sa", "copyleft"],
-    ["cc-by-", "attribution"],
     ["gpl-", "copyleft"], ["agpl-", "copyleft"], ["lgpl-", "copyleft"], ["gfdl-", "copyleft"],
     ["eupl-", "copyleft"], ["mpl-", "copyleft"], ["osl-", "copyleft"], ["epl-", "copyleft"],
     ["cddl-", "copyleft"], ["cpl-", "copyleft"], ["rpl-", "copyleft"],
     ["lppl-", "restricted_other"], ["ofl-", "restricted_other"], ["artistic-", "restricted_other"]
+  ],
+  "restricted_markers": {
+    "note": "Applied to the alphanumeric-only form of an id that is not listed exactly: any id carrying one of these is dropped, whatever precedes it (BSD-3-Clause-NonCommercial, CC-BY-4.0-NC).",
+    "restricted_no_training": ["noai", "notraining", "aitraining"],
+    "restricted_other": ["noncommercial", "nomilitary", "nonuclear", "commonsclause", "nocommercial"],
+    "restricted_tokens": ["nc", "nd"]
+  },
+  "with_exceptions_benign": [
+    "llvm-exception", "classpath-exception-2.0", "gcc-exception-2.0", "gcc-exception-3.1", "gcc-exception",
+    "autoconf-exception-2.0", "autoconf-exception-3.0", "bison-exception-2.2", "font-exception-2.0",
+    "openjdk-assembly-exception-1.0", "linux-syscall-note", "qt-gpl-exception-1.0", "universal-foss-exception-1.0"
   ]
 }
