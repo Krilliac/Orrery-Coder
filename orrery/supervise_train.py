@@ -1,60 +1,64 @@
 #!/usr/bin/env python
 """Restart supervisor for a long ``orrery.train_lm`` run.
 
-Runs the training command given after ``--`` as a child process and, when it ends abnormally, starts it again with
-``--resume-state auto`` (train_lm resumes from the newest state under the run's state directory). Standard library
-only (no torch import); no path or drive is assumed.
+Runs the training command given after ``--`` as a child process and, when it ends abnormally, starts it again.
+Standard library only (no torch import); no path or drive is assumed.
 
     python -m orrery.supervise_train [options] -- python -m orrery.train_lm --out RUN_DIR ... (the usual arguments)
 
 The run's out dir is read from the child's ``--out`` (or give ``--out-dir``). Do not put ``--resume`` (an HF
-checkpoint) in the command. How ``--resume-state`` is handled on every launch, the first included ("real states" are
-actual state files: rolling states, milestones, the plain state file, or a ``latest.json`` naming an existing file in
-the state directory, which is the child's ``--state-path`` directory, else the out dir):
-  - real states exist and the command has no explicit value or ``auto``: ``--resume-state auto`` (newest state);
-  - real states exist and the command names an explicit ``--resume-state X`` (not ``auto``), e.g. a rollback to an
-    older milestone in the same out dir: X is honoured ONCE and recorded in ``<out dir>/supervisor.resume.json``
-    (value as given, resolved path, size, mtime, time), written when the child has logged ``run_start`` (so train_lm
-    has repointed ``latest`` at the resumed lineage). Until it is recorded, restarts keep X; after that, and on every
-    later launch whose stored X equals the recorded one (a Task Scheduler command run at each logon), the launch uses
-    ``auto``. A different X is honoured and recorded again. An unreadable record stops the launch with exit 2;
-    nothing is guessed;
-  - no real states, explicit X (a state from another run, or ``latest``): kept exactly as given, so a new out dir
-    seeded from an old state really starts from that state (``latest`` into an empty dir keeps train_lm's own
-    FileNotFoundError refusal);
-  - no real states, no explicit value: ``--resume-state auto`` is added (a fresh start); if the state directory holds
-    only leftovers of a run that died before its first save (a ``runs/<id>/run.json`` and no state file), which
-    train_lm would refuse to start over, the launch uses ``--new-run`` instead.
+checkpoint) in the command.
 
-Exit-code policy (the child's code decides):
-    0        the child finished its process normally. The supervisor then reads the child's own ``run_end`` event in
-             the metrics log (new lines only) to tell "done" from "stopped early":
-               - run_end present, no stop flags: done, the supervisor exits 0.
-               - run_end says stopped_by_signal or stopped_by_clock (someone stopped the trainer, or --max-seconds /
-                 a wall deadline ended it): the work is NOT finished. The supervisor does not restart (an
-                 operator's stop or a deliberate time box must not be fought) and exits 75. Run it again to continue.
-               - run_end missing or unreadable: not verified as done; the supervisor exits 76 and does not restart.
-    87       the toks-collapse guard (``--toks-collapse-exit``): NOT restarted, because a person has to look at the
-             machine first. The supervisor stops and exits 87.
-    2        refused arguments / usage error: not restarted (a restart would be refused the same way). Exits 2.
-    other    a crash, OOM kill, nonfinite abort, a signal death: restarted after an exponential backoff of 30 s, 60 s,
-             120 s ... capped at 15 min (``--backoff-initial`` / ``--backoff-max``). The streak resets after a child
-             ran for ``--healthy-seconds`` (default 1 h) before failing.
-Restarts are capped at ``--max-restarts`` (default 6) within any rolling 24 h; when the cap is hit the supervisor
-stops with a message and exits 70. Before each restart the free space on the state directory's drive must be at
-least ``--min-free-gb`` (default: twice the size of the newest state file there; ``--state-path`` of the child
-command is honoured); below it the supervisor stops and exits 71. A second supervisor on the same out dir is
-refused with exit 72: ``supervisor.lock`` carries an operating-system lock (a byte-range lock on Windows, flock
-elsewhere) held for the supervisor's lifetime and released by the OS when the process dies, however it dies, so a
-reboot or a kill never leaves a stale lock; the pid written inside is only for the message. Exit 73: the lock file
-could not be opened. A child that exits 1 because
-of a refused-but-not-argparse argument (many checks raise ValueError) is indistinguishable from a crash, so it burns
-restarts until the cap stops it.
+Lineage is train_lm's decision, never the supervisor's. Every launch passes ``--resume-state latest``: train_lm resumes
+the state its ``latest.json`` names, or refuses (exit 78) when there is nothing it can identify; it never starts fresh
+from a stored command. The supervisor reads no state file and keeps nothing on disk about earlier launches. The child
+command must not contain ``--resume-state`` or ``--new-run`` (nor an abbreviation train_lm would accept): the
+supervisor refuses it with exit 2. The only other launches are one-shots, given on the command line of an interactive
+supervisor:
+  --start-fresh     the first launch runs the command as given (a new run; train_lm's own refusal of a new run into a
+                    state directory that already holds states applies, exit 78);
+  --start-from X    the first launch adds ``--resume-state X`` (a state file or run directory: a rollback in the same
+                    out dir, or a new out dir seeded from another run's state). ``auto``, ``latest`` and an empty value
+                    are refused (exit 2).
+A one-shot is applied to at most one child per supervisor lifetime. It is confirmed when ``<state dir>/latest.json``
+names the run id the child logged in its ``run_start`` event (true right after that run's first state save); from
+then on restarts use ``--resume-state latest``. If the one-shot child ends with a code that would be restarted before
+it is confirmed, the supervisor stops with exit 77 instead (restarting with ``latest`` could continue another
+trajectory). To repeat it, run the supervisor again with the same option (after ``--start-fresh``, first remove the
+dead run's directory under ``runs/`` or use a new ``--out``); to continue what ``latest.json`` names, run it without the
+option. Stay until the ``oneshot_confirmed`` event (shorten the wait with the child's ``--save-state-every N``).
 
-``--new-run`` in the command with real states already present is refused at the FIRST launch (exit 2, a clear message):
-resuming silently would not be what the flag asks for. On a later restart it is removed (event ``new_run_stripped``),
-because the run that ``--new-run`` started now owns the states; so a stored command can never start a new trajectory
-from step 0 after a crash. The Task Scheduler XML generator removes ``--new-run`` up front.
+Before a resume launch (every launch except a one-shot's first) the out dir and the state directory (the child's
+``--state-path`` directory, else the out dir) must exist; a missing one (a drive not mounted yet) is polled every 10 s
+for up to ``--mount-wait-seconds`` (default 600), then the supervisor stops with exit 74. Nothing is created in that
+mode: not the out dir, not the state directory, not the log directory. A one-shot creates the out dir and the log
+directory.
+
+Exit codes:
+    0        the child finished normally and its own ``run_end`` event (in the metrics log, new lines only) has no stop
+             flags: done.
+    2        usage: bad supervisor arguments, a forbidden child flag, or the child's own argparse refusal (exit 2).
+    70       restart cap: ``--max-restarts`` (default 6) restarts within any rolling 24 h.
+    71       disk floor: before a restart the free space on the state directory's drive must be at least
+             ``--min-free-gb`` (default: twice the size of the newest state file there).
+    72 / 73  another supervisor holds ``supervisor.lock`` in the out dir / the lock file could not be opened or locked.
+             The lock is an operating-system lock (a byte-range lock on Windows, flock elsewhere) held for the
+             supervisor's lifetime and released by the OS however the process dies; the pid inside is for the message.
+    74       the out dir or state directory did not appear within the mount wait, could not be created for a one-shot,
+             or vanished at the disk check.
+    75       stopped early: the child exited 0 but its run_end says stopped_by_signal or stopped_by_clock (an operator's
+             stop or a deliberate time box is not fought), or the child's ``--wall-deadline-file`` holds an epoch that
+             has already passed (the child would stop at once). Remove or rewrite that file, then run it again.
+    76       the child exited 0 without a readable run_end event: not verified as done.
+    77       a one-shot launch ended before latest.json named its run (see above); nothing was restarted.
+    78       the trainer refused the lineage (train_lm's LINEAGE_REFUSED_EXIT_CODE: nothing resumable, an unusable
+             latest.json, or a new run next to existing states): passed through, not retried.
+    87       the toks-collapse guard (``--toks-collapse-exit``): a person has to look at the machine first.
+    130      the supervisor was interrupted.
+Any other child code (a crash, OOM kill, nonfinite abort, a signal death) is restarted after an exponential backoff of
+30 s, 60 s, 120 s ... capped at 15 min (``--backoff-initial`` / ``--backoff-max``); the streak resets after a child ran
+for ``--healthy-seconds`` (default 1 h) before failing. A child that exits 1 because of a refused-but-not-argparse
+argument (many checks raise ValueError) is indistinguishable from a crash, so it burns restarts until the cap.
 
 Ctrl+C, Ctrl+Break or SIGTERM to the supervisor forwards a graceful stop to the child (CTRL_BREAK_EVENT on Windows,
 SIGTERM elsewhere; train_lm saves a state on both), waits up to ``--grace-seconds`` (default 600) for it to finish,
@@ -63,28 +67,28 @@ console's Ctrl+C reaches only the supervisor, which then forwards it once. If th
 without a console, e.g. a hidden scheduled task), that is logged (``graceful_signal_failed``) and the child is
 terminated at once instead of waiting out the grace period; the graceful stop for such a run is the operator writing a
 past epoch (for example ``1``) into the file named by the child's ``--wall-deadline-file``: train_lm then saves and
-ends at the next step boundary, and the supervisor exits 75 (stopped early, not restarted). Remove or rewrite that file
-before launching again: while it holds an epoch that has already passed, the supervisor refuses to launch (exit 2). On Windows the child also
-lives in a job object that kills it when the supervisor dies for any reason, so no orphan trainer keeps the GPU.
+ends at the next step boundary, and the supervisor exits 75. On Windows the child also lives in a job object that kills
+it when the supervisor dies for any reason, so no orphan trainer keeps the GPU.
 
-The child's stderr is passed through and its last 20 lines are copied into the ``child_exit`` log event when it exits
+The child's stderr is passed through and its last 20 lines are copied into the ``child_exit`` event when it exits
 non-zero. Every event is appended as one JSON line to ``<out dir>.supervisor.jsonl`` (next to the out dir), or to
-``--log``; the supervisor also creates the out dir itself (``supervisor.lock`` and ``supervisor.resume.json`` live in it); a log write that fails (full disk) is reported on the console and does not
-stop the run. Events: supervisor_start, child_start, child_exit, restart_scheduled, stop_requested, done, stopped,
-give_up.
+``--log``; a log write that fails (full disk, missing directory) is reported on the console and does not stop the run.
+Events: supervisor_start, state_dir_wait, state_dir_present, child_start, child_exit, oneshot_confirmed,
+restart_scheduled, stop_requested, graceful_signal_failed, grace_expired, done, stopped, give_up.
 
 Reboot resume (Task Scheduler at logon) is the owner's choice and nothing here creates a task. ``schtasks /Create``
 without /XML cannot lift Task Scheduler's default 72 h run limit and has no working directory, so generate a task
 definition with ``orrery/supervise_task_xml.py`` (ExecutionTimeLimit PT0S, WorkingDirectory = the repo root, one
-instance at a time, logon trigger, ``--resume-state auto`` in the command) and register that:
+instance at a time, logon trigger) and register that:
 
     python -m orrery.supervise_task_xml --output TASK.xml -- PYTHON -m orrery.train_lm --out RUN_DIR ...
     schtasks /Create /TN "OrreryTrain1B" /XML TASK.xml
     (or, in PowerShell: Register-ScheduledTask -TaskName OrreryTrain1B -Xml (Get-Content TASK.xml -Raw))
 
-Remove it with ``schtasks /Delete /TN "OrreryTrain1B" /F``. A logon start then continues the run from its last state
-(or starts it fresh when none exists), because every launch resumes with ``--resume-state auto``. The task runs only
-at logon, and a supervisor that itself crashes is not restarted until the next logon (the XML has no RestartOnFailure:
+Remove it with ``schtasks /Delete /TN "OrreryTrain1B" /F``. The task always resumes with ``--resume-state latest`` and
+never starts a run: start the run interactively with ``--start-fresh`` first. After an exit 77, disable the task until
+the one-shot is repeated or abandoned (a reboot would otherwise resume what latest.json names). The task runs only at
+logon, and a supervisor that itself crashes is not restarted until the next logon (the XML has no RestartOnFailure:
 the supervisor's deliberate stops, 87, 70, 71, 75 and the like, would be relaunched too).
 """
 from __future__ import annotations
@@ -95,7 +99,6 @@ import datetime as _dt
 import errno
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -108,24 +111,46 @@ from typing import Callable, Sequence
 
 EXIT_DONE = 0
 EXIT_USAGE = 2
-EXIT_TOKS_COLLAPSE = 87
 EXIT_RESTART_CAP = 70
 EXIT_DISK_LOW = 71
 EXIT_LOCKED = 72
 EXIT_LOCK_ERROR = 73
+EXIT_STATE_DIR_MISSING = 74
 EXIT_STOPPED_EARLY = 75
 EXIT_UNVERIFIED_DONE = 76
+EXIT_ONESHOT_UNCONFIRMED = 77
+EXIT_LINEAGE_REFUSED = 78  # copy of train_lm.LINEAGE_REFUSED_EXIT_CODE (torch-free; a test pins the two together)
+EXIT_TOKS_COLLAPSE = 87
 EXIT_INTERRUPTED = 130
 
-NO_RESTART_CODES = {EXIT_DONE, EXIT_USAGE, EXIT_TOKS_COLLAPSE}
+NO_RESTART_CODES = {EXIT_DONE, EXIT_USAGE, EXIT_LINEAGE_REFUSED, EXIT_TOKS_COLLAPSE}
 WINDOW_SECONDS = 24 * 3600.0
 DEFAULT_BACKOFF_INITIAL = 30.0
 DEFAULT_BACKOFF_MAX = 900.0
 DEFAULT_MAX_RESTARTS = 6
 DEFAULT_GRACE_SECONDS = 600.0
 DEFAULT_HEALTHY_SECONDS = 3600.0
+DEFAULT_MOUNT_WAIT_SECONDS = 600.0
+MOUNT_POLL_SECONDS = 10.0
+ONESHOT_POLL_EVERY = 10  # child-wait iterations of 0.5 s between one-shot confirmation checks (~5 s)
 STATE_TAIL_LINES = 20
 LOCK_NAME = "supervisor.lock"
+LATEST_JSON_NAME = "latest.json"  # copy of orrery.checkpointing.LATEST_JSON_NAME (torch-free)
+
+# Child flags that decide lineage; the supervisor adds ``--resume-state latest`` itself. train_lm's argparse accepts
+# unique prefixes, so an abbreviation as short as the shortest unique one counts too (``--resume`` itself is the
+# separate HF-checkpoint flag and stays allowed).
+_LINEAGE_FLAGS = (("--resume-state", len("--resume-")), ("--new-run", len("--ne")))
+FORBIDDEN_FLAGS_MESSAGE = (
+    "the supervisor adds `--resume-state latest` itself; use `--start-fresh` or `--start-from X` for the first launch; "
+    "for a new run next to old states use a new `--out`"
+)
+ONESHOT_UNCONFIRMED_REASON = (
+    "the one-shot launch ended before latest.json named its run; restarting with --resume-state latest could continue a "
+    "different trajectory, so nothing was restarted. To repeat it, run the supervisor again with the same one-shot "
+    "option (after --start-fresh, first remove the dead run's directory under runs/ or use a new --out). To continue "
+    "what latest.json names, run it without the option."
+)
 
 
 def backoff_delay(streak: int, initial: float = DEFAULT_BACKOFF_INITIAL, maximum: float = DEFAULT_BACKOFF_MAX) -> float:
@@ -163,167 +188,32 @@ def metrics_path_from_command(cmd: Sequence[str], out_dir: Path) -> Path:
     return Path(given) if given is not None else out_dir / "metrics.jsonl"
 
 
-def restart_command(cmd: Sequence[str]) -> list[str]:
-    """``cmd`` with any ``--resume-state`` removed and ``--resume-state auto`` appended."""
-    out: list[str] = []
-    skip = False
+def forbidden_child_flags(cmd: Sequence[str]) -> list[str]:
+    """The tokens of ``cmd`` that would set ``--resume-state`` or ``--new-run`` (any value, ``=`` form, or a prefix
+    train_lm's argparse would expand to one of them). Empty: the command leaves lineage to the supervisor."""
+    found: list[str] = []
     for tok in cmd:
-        if skip:
-            skip = False
+        name = tok.split("=", 1)[0]
+        if not name.startswith("--"):
             continue
-        if tok == "--resume-state":
-            skip = True
-            continue
-        if tok.startswith("--resume-state="):
-            continue
-        out.append(tok)
-    return [*out, "--resume-state", "auto"]
+        if any(len(name) >= shortest and flag.startswith(name) for flag, shortest in _LINEAGE_FLAGS):
+            found.append(tok)
+    return found
 
 
-RUNS_DIRNAME = "runs"  # copies of orrery.checkpointing.RUNS_DIRNAME / LATEST_JSON_NAME / existing_state_artifacts:
-LATEST_JSON_NAME = "latest.json"  # torch-free; a test pins them to the original on several layouts
-
-
-def has_state_artifacts(state_path: Path) -> bool:
-    """Whether the state directory already holds training states (the same rule as
-    ``checkpointing.existing_state_artifacts``, kept torch-free so the supervisor stays small)."""
-    plain = Path(state_path)
-    root = plain.parent
-    if not root.is_dir():
-        return False
-    runs = root / RUNS_DIRNAME
-    if runs.is_dir() and any(runs.iterdir()):
-        return True
-    if (root / "superseded").is_dir():
-        return True
-    flat = re.compile(re.escape(plain.stem) + r"\..+" + re.escape(plain.suffix) + r"$")
-    for entry in root.iterdir():
-        if entry.is_file() and (entry.name in (plain.name, LATEST_JSON_NAME) or flat.match(entry.name)):
-            return True
-    return False
-
-
-def has_resume_state(cmd: Sequence[str]) -> bool:
-    return any(t == "--resume-state" or t.startswith("--resume-state=") for t in cmd)
-
-
-def has_real_states(state_path: Path) -> bool:
-    """Whether the state directory holds an actual state file: a rolling state or milestone in ``runs/*/``, the plain
-    state file, a flat-layout ``<stem>.*<suffix>`` file, or a ``latest.json`` naming an existing file. A run directory
-    holding only ``run.json`` or temp files (a run that died before its first save) does not count."""
-    plain = Path(state_path)
-    root = plain.parent
-    if not root.is_dir():
-        return False
-    if plain.is_file():
-        return True
-    suffix = plain.suffix
-    runs = root / RUNS_DIRNAME
-    if runs.is_dir():
-        for run_dir in runs.iterdir():
-            if run_dir.is_dir():
-                for entry in run_dir.iterdir():
-                    if entry.is_file() and entry.name.endswith(suffix) and (
-                        entry.name.startswith("state.step") or entry.name.startswith("milestone-")
-                    ):
-                        return True
-    flat = re.compile(re.escape(plain.stem) + r"\..+" + re.escape(suffix) + r"$")
-    for entry in root.iterdir():
-        if entry.is_file() and flat.match(entry.name):
-            return True
-    latest = root / LATEST_JSON_NAME
-    if latest.is_file():
-        try:
-            named = json.loads(latest.read_text(encoding="utf-8")).get("path")
-        except (OSError, ValueError, AttributeError):
-            return False
-        return isinstance(named, str) and Path(named).is_file()
-    return False
-
-
-def explicit_resume_value(cmd: Sequence[str]) -> str | None:
-    """The command's ``--resume-state`` value that is not ``auto`` (None: none given, or ``auto``)."""
-    value = _flag_value(cmd, "--resume-state")
-    return None if value in (None, "auto") else value
-
-
-def launch_command(
-    cmd: Sequence[str], real_states: bool, *, husk: bool = False, honour_explicit: bool = False
-) -> tuple[list[str], bool]:
-    """The command for one launch (see the module docstring). Returns (command, new_run_stripped).
-
-    ``real_states``: the state directory holds state files. ``husk``: it holds only leftovers train_lm refuses to start
-    over. ``honour_explicit``: the command's explicit ``--resume-state`` has not been honoured (recorded) yet."""
-    explicit = explicit_resume_value(cmd)
-    if explicit is not None and (not real_states or honour_explicit):
-        out = list(cmd)
-    elif real_states:
-        out = restart_command(cmd)
-    elif husk and explicit is None:
-        out = [t for t, prev in zip(cmd, ["", *cmd]) if t != "--resume-state" and prev != "--resume-state"
-               and not t.startswith("--resume-state=")]
-        if "--new-run" not in out:
-            out.append("--new-run")
-    elif not has_resume_state(cmd):
-        out = [*cmd, "--resume-state", "auto"]
-    else:
-        out = list(cmd)
-    stripped = False
-    if real_states and "--new-run" in out:
-        out = [t for t in out if t != "--new-run"]
-        stripped = True
-    return out, stripped
-
-
-RESUME_RECORD_NAME = "supervisor.resume.json"
-
-
-class ResumeRecordError(Exception):
-    """``supervisor.resume.json`` exists but cannot be trusted."""
-
-
-def read_resume_record(path: Path) -> dict | None:
-    """The recorded explicit resume (None: no record). Raises ResumeRecordError when it exists but is unusable."""
+def latest_run_id(root: Path) -> str | None:
+    """run_id in ``<root>/latest.json`` when it is a dict with a non-empty str run_id and a non-empty str path; else
+    None. Never raises; follows no path."""
     try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+        loaded = json.loads((Path(root) / LATEST_JSON_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
-    except (OSError, ValueError) as exc:
-        raise ResumeRecordError(f"cannot read {path}: {type(exc).__name__}: {exc}") from exc
-    try:
-        rec = json.loads(raw)
-    except ValueError as exc:
-        raise ResumeRecordError(f"{path} is not valid JSON ({exc})") from exc
-    if not isinstance(rec, dict) or not isinstance(rec.get("value"), str):
-        raise ResumeRecordError(f"{path} has no string 'value' field")
-    return rec
-
-
-def resolve_resume_value(value: str) -> str:
-    try:
-        return str(Path(value).resolve())
-    except (OSError, ValueError):
-        return value
-
-
-def resume_matches(record: dict, value: str) -> bool:
-    return record.get("value") == value or (
-        isinstance(record.get("resolved"), str) and record["resolved"] == resolve_resume_value(value)
-    )
-
-
-def write_resume_record(path: Path, value: str) -> None:
-    resolved = resolve_resume_value(value)
-    rec: dict = {"value": value, "resolved": resolved, "size": None, "mtime": None}
-    try:
-        stat = Path(resolved).stat()
-        rec["size"], rec["mtime"] = stat.st_size, stat.st_mtime
-    except OSError:
-        pass
-    rec["recorded_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(rec, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    if not isinstance(loaded, dict):
+        return None
+    run_id, named = loaded.get("run_id"), loaded.get("path")
+    if isinstance(run_id, str) and run_id and isinstance(named, str) and named:
+        return run_id
+    return None
 
 
 def deadline_file_passed(cmd: Sequence[str], now: float) -> tuple[Path, float] | None:
@@ -396,6 +286,13 @@ def _file_size(path: Path) -> int:
         return path.stat().st_size
     except OSError:
         return 0
+
+
+def _is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except (OSError, ValueError):
+        return False
 
 
 def free_bytes(path: Path) -> int:
@@ -577,6 +474,12 @@ def _send_graceful(proc: subprocess.Popen) -> str | None:
 
 
 class Supervisor:
+    """Runs one training command until it is done or must not be restarted (see the module docstring).
+
+    Owns the child process, the out dir's ``supervisor.lock`` and (on Windows) the job object for its lifetime. Not
+    thread-safe: ``run()`` is called once from one thread; only ``stop`` (a ``threading.Event``) may be set from
+    another thread or a signal handler. One-shot state (``_oneshot``, ``_oneshot_run_id``) lives in memory only."""
+
     def __init__(
         self,
         cmd: Sequence[str],
@@ -593,7 +496,16 @@ class Supervisor:
         state_path: Path | None = None,
         metrics_path: Path | None = None,
         use_job_object: bool = True,
+        start_fresh: bool = False,
+        start_from: str | None = None,
+        mount_wait_seconds: float = DEFAULT_MOUNT_WAIT_SECONDS,
     ) -> None:
+        if start_fresh and start_from is not None:
+            raise ValueError("start_fresh and start_from are mutually exclusive")
+        if start_from is not None and (not start_from.strip() or start_from.strip() in ("auto", "latest")):
+            raise ValueError(f"start_from must name a state file or run directory, not {start_from!r}")
+        if not mount_wait_seconds >= 0:
+            raise ValueError(f"mount_wait_seconds must be >= 0, not {mount_wait_seconds!r}")
         self.cmd = list(cmd)
         self.out_dir = out_dir
         self.log_path = log_path
@@ -610,20 +522,33 @@ class Supervisor:
         self._lock = RunLock(self.lock_path)
         self.use_job_object = use_job_object
         self.job: KillOnCloseJob | None = None
-        self.resume_record_path = out_dir / RESUME_RECORD_NAME
-        self._explicit_decided = False
-        self._explicit_honoured = False
-        self._record_pending: str | None = None
+        self.start_fresh = bool(start_fresh)
+        self.start_from = start_from
+        self.mount_wait_seconds = float(mount_wait_seconds)
+        self._oneshot: str | None = None  # "start-fresh" / "start-from" while the one-shot child is unconfirmed
+        self._oneshot_run_id: str | None = None
         self._metrics_offset = 0
         self.stop = threading.Event()
         self.restart_times: collections.deque[float] = collections.deque()
         self.stderr_tail: collections.deque[str] = collections.deque(maxlen=STATE_TAIL_LINES)
 
+    @property
+    def oneshot_mode(self) -> bool:
+        return self.start_fresh or self.start_from is not None
+
+    def launch_argv(self, attempt: int) -> list[str]:
+        """The command of launch number ``attempt`` (1-based). The only lineage rule: reads no file, keeps no memory
+        across lifetimes, inspects no directory."""
+        if attempt == 1 and self.start_from is not None:
+            return [*self.cmd, "--resume-state", self.start_from]
+        if attempt == 1 and self.start_fresh:
+            return list(self.cmd)
+        return [*self.cmd, "--resume-state", "latest"]
+
     # -- logging -----------------------------------------------------------------------------------------------
     def log(self, event: str, **fields) -> None:
         rec = {"ts": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), "event": event, **fields}
-        try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:  # never creates the log directory: in resume mode nothing may be created next to an unmounted run
             with self.log_path.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(rec, sort_keys=True) + "\n")
         except OSError as exc:  # a full disk must not take the trainer's supervisor down
@@ -632,6 +557,33 @@ class Supervisor:
             print(f"[supervisor] {event} {json.dumps(fields, sort_keys=True)}", flush=True)
         except OSError:
             pass
+
+    # -- directories -------------------------------------------------------------------------------------------
+    def _wait_for_dirs(self) -> int | None:
+        """None once the out dir and the state directory exist; else, after ``mount_wait_seconds``, the exit code
+        (74; 130 when a stop is requested while waiting). Creates nothing."""
+        start = time.monotonic()
+        announced = False
+        while True:
+            missing = [str(p) for p in (self.out_dir, self.state_path.parent) if not _is_dir(p)]
+            if not missing:
+                if announced:
+                    self.log("state_dir_present", waited_seconds=round(time.monotonic() - start, 1))
+                return None
+            waited = time.monotonic() - start
+            if waited >= self.mount_wait_seconds:
+                self.log(
+                    "stopped",
+                    reason=f"{', '.join(missing)} did not appear within {self.mount_wait_seconds:g} s (drive not "
+                    "mounted, or the run was moved). Nothing was started and nothing was created.",
+                )
+                return EXIT_STATE_DIR_MISSING
+            if not announced:
+                self.log("state_dir_wait", missing=missing, max_seconds=self.mount_wait_seconds)
+                announced = True
+            if _sleep(self.stop, min(MOUNT_POLL_SECONDS, self.mount_wait_seconds - waited)):
+                self.log("stopped", reason="supervisor interrupted while waiting for the state directory")
+                return EXIT_INTERRUPTED
 
     # -- one child ---------------------------------------------------------------------------------------------
     def _tee_stderr(self, proc: subprocess.Popen) -> threading.Thread | None:
@@ -667,12 +619,13 @@ class Supervisor:
         stop_forwarded = False
         deadline = 0.0
         killed = False
+        waits = 0
         while True:
             try:
                 code = int(proc.wait(timeout=0.5))
                 if tee is not None:
                     tee.join(timeout=5)
-                self._maybe_record_resume()
+                self._poll_oneshot()
                 if getattr(proc, "stderr", None) is not None:
                     try:
                         proc.stderr.close()
@@ -680,7 +633,9 @@ class Supervisor:
                         pass
                 return code, self.stop.is_set()
             except subprocess.TimeoutExpired:
-                self._maybe_record_resume()
+                waits += 1
+                if waits % ONESHOT_POLL_EVERY == 0:
+                    self._poll_oneshot()
             if self.stop.is_set():
                 now = time.monotonic()
                 if not stop_forwarded:
@@ -700,23 +655,37 @@ class Supervisor:
                 elif now >= deadline and killed:
                     proc.kill()
 
-    def _maybe_record_resume(self) -> None:
-        """Record an honoured explicit ``--resume-state`` once the child has logged ``run_start``."""
-        if self._record_pending is None:
+    def _poll_oneshot(self) -> None:
+        """Confirm the unconfirmed one-shot once latest.json names the run id its child logged in run_start."""
+        if self._oneshot is None:
             return
-        if last_event(self.metrics_path, self._metrics_offset, "run_start") is None:
-            return
-        value, self._record_pending = self._record_pending, None
-        try:
-            write_resume_record(self.resume_record_path, value)
-        except OSError as exc:
-            self.log("resume_record_failed", value=value, error=f"{type(exc).__name__}: {exc}")
-            return
-        self._explicit_honoured = False
-        self.log("resume_recorded", value=value, record=str(self.resume_record_path))
+        if self._oneshot_run_id is None:
+            rec = last_event(self.metrics_path, self._metrics_offset, "run_start")
+            rid = rec.get("run_id") if rec else None
+            if not isinstance(rid, str) or not rid:
+                return
+            self._oneshot_run_id = rid
+        if latest_run_id(self.state_path.parent) == self._oneshot_run_id:
+            self.log("oneshot_confirmed", mode=self._oneshot, run_id=self._oneshot_run_id)
+            self._oneshot = None
 
     # -- main loop ---------------------------------------------------------------------------------------------
     def run(self) -> int:
+        bad = forbidden_child_flags(self.cmd)
+        if bad:
+            self.log("stopped", reason=f"the child command contains {' '.join(bad)}: {FORBIDDEN_FLAGS_MESSAGE}", forbidden=bad)
+            return EXIT_USAGE
+        if self.oneshot_mode:
+            try:
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                self.log("stopped", reason=f"cannot create the out dir {self.out_dir} or the log directory: {exc}")
+                return EXIT_STATE_DIR_MISSING
+        else:
+            rc = self._wait_for_dirs()
+            if rc is not None:
+                return rc
         try:
             holder = self._lock.acquire()
         except OSError as exc:
@@ -736,7 +705,9 @@ class Supervisor:
             self._lock.release()
 
     def _loop(self) -> int:
-        self.log("supervisor_start", argv=self.cmd, out_dir=str(self.out_dir), max_restarts=self.max_restarts)
+        mode = "start-from" if self.start_from is not None else ("start-fresh" if self.start_fresh else "resume")
+        self.log("supervisor_start", argv=self.cmd, out_dir=str(self.out_dir), max_restarts=self.max_restarts,
+                 mode=mode, start_from=self.start_from)
         streak = 0
         attempt = 0
         while True:
@@ -748,39 +719,16 @@ class Supervisor:
                     reason=f"{passed[0]} holds the epoch {passed[1]:g}, which has already passed: the child would stop at "
                     "once. Remove or rewrite the deadline file, then launch again",
                 )
-                return EXIT_USAGE
-            try:
-                real_states = has_real_states(self.state_path)
-                husk = (not real_states) and has_state_artifacts(self.state_path)
-            except OSError as exc:
-                self.log("stopped", reason=f"cannot inspect the state directory {self.state_path.parent}: {exc}")
-                return EXIT_USAGE
-            if attempt == 1 and real_states and "--new-run" in self.cmd:
-                self.log(
-                    "stopped",
-                    reason=f"--new-run was given but {self.state_path.parent} already holds training states: "
-                    "refusing to start (drop --new-run to resume, or use a new --out)",
-                )
-                return EXIT_USAGE
-            explicit = explicit_resume_value(self.cmd)
-            if explicit is not None and not self._explicit_decided:
-                try:
-                    if real_states:
-                        record = read_resume_record(self.resume_record_path)
-                        self._explicit_honoured = record is None or not resume_matches(record, explicit)
-                    else:
-                        self._explicit_honoured = True
-                except ResumeRecordError as exc:
-                    self.log("stopped", reason=f"{exc}: not guessing whether '--resume-state {explicit}' was already used; "
-                             f"fix or delete {self.resume_record_path} and launch again")
-                    return EXIT_USAGE
-                self._explicit_decided = True
-            cmd, stripped = launch_command(self.cmd, real_states, husk=husk, honour_explicit=self._explicit_honoured)
-            if stripped:
-                self.log("new_run_stripped", reason="the state directory already holds training states; --new-run removed")
-            if husk and "--new-run" in cmd and "--new-run" not in self.cmd:
-                self.log("new_run_added", reason="the state directory holds only leftovers of a run that never saved a state")
-            self._record_pending = explicit if (explicit is not None and self._explicit_honoured) else None
+                return EXIT_STOPPED_EARLY
+            oneshot_launch = attempt == 1 and self.oneshot_mode
+            if not oneshot_launch:
+                rc = self._wait_for_dirs()
+                if rc is not None:
+                    return rc
+            cmd = self.launch_argv(attempt)
+            if oneshot_launch:
+                self._oneshot = "start-from" if self.start_from is not None else "start-fresh"
+                self._oneshot_run_id = None
             metrics_offset = _file_size(self.metrics_path)
             self._metrics_offset = metrics_offset
             started = time.monotonic()
@@ -817,6 +765,27 @@ class Supervisor:
             if code == EXIT_USAGE:
                 self.log("stopped", reason="child refused its arguments (exit 2): not restarted", child_code=code)
                 return EXIT_USAGE
+            if code == EXIT_LINEAGE_REFUSED:
+                self.log(
+                    "stopped",
+                    reason="the trainer refused the lineage (exit 78): nothing it can identify to resume, or a new run "
+                    "next to existing states. Not restarted; see the stderr tail",
+                    child_code=code,
+                    stderr_tail=list(self.stderr_tail),
+                )
+                return EXIT_LINEAGE_REFUSED
+            if self._oneshot is not None:
+                self.log(
+                    "stopped",
+                    reason=ONESHOT_UNCONFIRMED_REASON,
+                    mode=self._oneshot,
+                    start_from=self.start_from,
+                    child_code=code,
+                    child_run_id=self._oneshot_run_id,
+                    latest_names_run=latest_run_id(self.state_path.parent),
+                    stderr_tail=list(self.stderr_tail),
+                )
+                return EXIT_ONESHOT_UNCONFIRMED
 
             if ran >= self.healthy_seconds:
                 streak = 0
@@ -831,13 +800,20 @@ class Supervisor:
                 )
                 return EXIT_RESTART_CAP
 
+            rc = self._wait_for_dirs()
+            if rc is not None:
+                return rc
             state_root = self.state_path.parent
-            need = (
-                self.min_free_bytes
-                if self.min_free_bytes is not None
-                else 2 * latest_state_size(state_root, self.state_path.name)
-            )
-            free = free_bytes(state_root)
+            try:
+                need = (
+                    self.min_free_bytes
+                    if self.min_free_bytes is not None
+                    else 2 * latest_state_size(state_root, self.state_path.name)
+                )
+                free = free_bytes(state_root)
+            except OSError as exc:
+                self.log("stopped", reason=f"cannot check the free space on {state_root} (drive gone?): {exc}", child_code=code)
+                return EXIT_STATE_DIR_MISSING
             if free < need:
                 self.log(
                     "give_up",
@@ -874,6 +850,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Restart supervisor for orrery.train_lm. Put the child command after '--'.",
         epilog="See the module docstring for the exit-code policy and a schtasks command.",
+        allow_abbrev=False,
     )
     p.add_argument("--out-dir", type=Path, default=None, help="The run's out dir (default: --out of the child command)")
     p.add_argument("--log", type=Path, default=None, help="Supervisor log (default: <out dir>.supervisor.jsonl)")
@@ -883,6 +860,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-free-gb", type=float, default=None, help="Free GiB required to restart (default: 2x the newest state file)")
     p.add_argument("--grace-seconds", type=float, default=DEFAULT_GRACE_SECONDS, help="How long a stopped child may take to save")
     p.add_argument("--healthy-seconds", type=float, default=DEFAULT_HEALTHY_SECONDS, help="A child that ran this long resets the backoff streak")
+    p.add_argument(
+        "--mount-wait-seconds", type=float, default=DEFAULT_MOUNT_WAIT_SECONDS,
+        help="How long to wait for the out dir and the state directory before a resume launch (default 600)",
+    )
+    oneshot = p.add_mutually_exclusive_group()
+    oneshot.add_argument(
+        "--start-fresh", action="store_true",
+        help="One-shot: the first launch runs the command as given (a new run); restarts resume once confirmed",
+    )
+    oneshot.add_argument(
+        "--start-from", default=None, metavar="X",
+        help="One-shot: the first launch adds --resume-state X (a state file or run directory; not auto/latest)",
+    )
     p.add_argument("child", nargs=argparse.REMAINDER, help="'--' then the training command")
     return p
 
@@ -897,6 +887,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("give the training command after '--'")
     if args.max_restarts < 0 or args.backoff_initial <= 0 or args.backoff_max < args.backoff_initial or args.grace_seconds < 0:
         parser.error("--max-restarts >= 0, 0 < --backoff-initial <= --backoff-max and --grace-seconds >= 0 are required")
+    if not args.mount_wait_seconds >= 0:
+        parser.error("--mount-wait-seconds must be >= 0")
+    if args.start_from is not None and (not args.start_from.strip() or args.start_from.strip() in ("auto", "latest")):
+        parser.error(f"--start-from must name a state file or run directory, not {args.start_from!r} (a resume of "
+                     "what latest.json names is the default; run without --start-from)")
+    bad = forbidden_child_flags(child)
+    if bad:
+        parser.error(f"the child command contains {' '.join(bad)}: {FORBIDDEN_FLAGS_MESSAGE}")
     out_dir = args.out_dir if args.out_dir is not None else out_dir_from_command(child)
     if out_dir is None:
         parser.error("cannot find the run's out dir: pass --out-dir or put --out in the child command")
@@ -913,6 +911,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         healthy_seconds=args.healthy_seconds,
         state_path=state_path_from_command(child, out_dir),
         metrics_path=metrics_path_from_command(child, out_dir),
+        start_fresh=args.start_fresh,
+        start_from=args.start_from,
+        mount_wait_seconds=args.mount_wait_seconds,
     )
     sup.install_signal_handlers()
     return sup.run()

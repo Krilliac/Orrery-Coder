@@ -12,10 +12,16 @@ be killed on day 3) and has no working directory (``python -m orrery...`` would 
     the restriction); the task runs only at logon, and a supervisor that crashes is not restarted until the next
     logon (no RestartOnFailure: the supervisor's deliberate stops, such as 87 or 75, would be relaunched too);
   - Priority 5 (normal; 7 is below-normal and would starve the trainer during builds);
-  - one action: PYTHON -m orrery.supervise_train [options] -- <your train command with ``--resume-state auto``
-    and without ``--new-run``; an explicit ``--resume-state X`` is kept; the supervisor honours it once and records it in
-    ``supervisor.resume.json``, then uses ``auto`` at every later logon>, with WorkingDirectory set to the repository root (the folder that contains the
-    ``orrery`` package; override with ``--working-dir``).
+  - one action: PYTHON -m orrery.supervise_train [options] -- <your train command, stored verbatim>, with
+    WorkingDirectory set to the repository root (the folder that contains the ``orrery`` package; override with
+    ``--working-dir``).
+
+The task always resumes: the supervisor adds ``--resume-state latest`` to every launch, so a logon start continues what
+the run's ``latest.json`` names and never starts a run (with nothing to resume, train_lm refuses and the supervisor exits
+78). The train command must therefore not contain ``--resume-state`` or ``--new-run``, and the supervisor options must
+not contain the one-shots ``--start-fresh`` / ``--start-from``: both are refused (exit 2). Start the run first,
+interactively, with ``python -m orrery.supervise_train --start-fresh -- <train command>``; after a rollback with
+``--start-from X``, wait for the supervisor's ``oneshot_confirmed`` event before relying on the task.
 
 Usage (PowerShell or cmd), then register it yourself if you want it:
 
@@ -37,16 +43,18 @@ from pathlib import Path
 from typing import Sequence
 from xml.sax.saxutils import escape
 
-from orrery.supervise_train import has_resume_state
+from orrery.supervise_train import FORBIDDEN_FLAGS_MESSAGE, forbidden_child_flags
 
 NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 
 def task_command(train_cmd: Sequence[str]) -> list[str]:
-    """The stored train command: never ``--new-run`` (a logon start must continue), and ``--resume-state auto`` unless
-    the command already names one (kept as given; the supervisor honours it once, records it, then uses ``auto``)."""
-    cmd = [t for t in train_cmd if t != "--new-run"]
-    return cmd if has_resume_state(cmd) else [*cmd, "--resume-state", "auto"]
+    """The stored train command, unchanged. ValueError when it sets ``--resume-state`` or ``--new-run`` (the supervisor
+    adds ``--resume-state latest`` itself, so a logon start can only continue a run)."""
+    bad = forbidden_child_flags(train_cmd)
+    if bad:
+        raise ValueError(f"the train command contains {' '.join(bad)}: {FORBIDDEN_FLAGS_MESSAGE}")
+    return list(train_cmd)
 
 
 def build_task_xml(
@@ -56,10 +64,16 @@ def build_task_xml(
     working_dir: str,
     supervisor_args: Sequence[str] = (),
     user: str | None = None,
-    description: str = "Orrery training run under orrery.supervise_train (resumes with --resume-state auto)",
+    description: str = "Orrery training run under orrery.supervise_train (always resumes with --resume-state latest; never starts a run)",
 ) -> str:
     if not train_cmd:
         raise ValueError("give the training command after '--'")
+    oneshots = [a for a in supervisor_args if a.startswith("--start")]
+    if oneshots:
+        raise ValueError(
+            f"supervisor options {' '.join(oneshots)} are one-shots for an interactive start; a logon task must only "
+            "resume (start the run with `python -m orrery.supervise_train --start-fresh -- ...` first)"
+        )
     arguments = subprocess.list2cmdline(
         ["-m", "orrery.supervise_train", *supervisor_args, "--", *task_command(train_cmd)]
     )
@@ -123,7 +137,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     sup_args = list(args.supervisor_arg)
     if args.max_restarts is not None:
         sup_args = ["--max-restarts", str(args.max_restarts), *sup_args]
-    xml = build_task_xml(child, python=args.python, working_dir=args.working_dir, supervisor_args=sup_args, user=None if args.any_user else (args.user or current_user()))
+    try:
+        xml = build_task_xml(child, python=args.python, working_dir=args.working_dir, supervisor_args=sup_args, user=None if args.any_user else (args.user or current_user()))
+    except ValueError as exc:
+        p.error(str(exc))
     if args.output is not None:
         args.output.write_bytes(xml.encode("utf-16"))  # BOM + UTF-16LE, as Task Scheduler expects
     else:
