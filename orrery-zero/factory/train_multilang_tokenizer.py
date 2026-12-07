@@ -126,6 +126,7 @@ def prepare_document(row: dict[str, Any], max_doc_bytes: int) -> tuple[str | Non
 def sample_language(
     path: Path, budget: int, total_bytes: int, *, seed: int, lang: str, salt: str, max_doc_bytes: int,
     on_accept: Callable[[dict[str, Any]], None] | None = None,
+    row_filter: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Stream ``path`` keeping rows with a seeded probability until ``budget`` code bytes are collected.
 
@@ -137,6 +138,10 @@ def sample_language(
 
     ``on_accept`` (optional) is called with the parsed row of every accepted document, in the order of the
     returned list (the v5 tokenizer sampler counts licence labels with it); it does not change the sample.
+
+    ``row_filter`` (optional, default None: no filtering) is called with each parsed row before it is prepared; a
+    row it returns False for is skipped and counted in ``rejected_filtered``, so the budget fills with rows it
+    accepts. It is the hook for a row-level licence filter; nothing passes one yet.
     """
     docs: list[str] = []
     seen_rows: set[int] = set()
@@ -168,6 +173,9 @@ def sample_language(
                 seen_rows.add(idx)
                 counts["rows_visited"] += 1
                 row = json.loads(line)
+                if row_filter is not None and not row_filter(row):
+                    counts["rejected_filtered"] = counts.get("rejected_filtered", 0) + 1
+                    continue
                 doc, nb, reason = prepare_document(row, max_doc_bytes)
                 if doc is None:
                     if reason == "oversized":

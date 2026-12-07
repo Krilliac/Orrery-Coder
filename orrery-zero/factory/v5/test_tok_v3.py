@@ -397,13 +397,13 @@ def test_records_carry_url_and_licence_for_attribution(world, tmp_path):
 
 @pytest.mark.parametrize("method", ["write", "sync"])
 def test_local_write_error_stops_the_run_and_is_not_a_source_failure(world, tmp_path, monkeypatch, method):
-    def broken(self, *a):
-        raise OSError(28, "No space left on device")
+    def broken(self, *a):  # EIO, not disk-full: only the write wrapping (not the errno) makes it local
+        raise OSError(5, "Input/output error")
 
     monkeypatch.setattr(ts.FamilyFiles, method, broken)
     out = tmp_path / "s"
     sampler = make_sampler(world, out, families=["wiki"], weights={"wiki": 1.0})
-    with pytest.raises(ts.LocalWriteError, match="No space left"):
+    with pytest.raises(ts.LocalWriteError, match="Input/output error"):
         sampler.run()
     assert not (out / ts.MANIFEST_NAME).exists()
     src = sampler.state["families"]["wiki"]["sources"]["fake_wiki"]  # what a source-failure record would commit
@@ -445,6 +445,16 @@ def _sample_files(out: Path) -> dict[str, bytes]:
     return {k: v for k, v in tree_bytes(out).items() if k != ts.MANIFEST_NAME}
 
 
+def _manifest_without_recovery(m: dict) -> dict:
+    """The manifest with each prose source's ``recovered_failures`` emptied: the only field a recovered run may
+    differ in from an uninterrupted one."""
+    m = json.loads(json.dumps(m))
+    for fam in m["families"].values():
+        for src in fam.get("sources", []):
+            src["recovered_failures"] = []
+    return m
+
+
 def test_transient_source_failure_is_retried_on_the_next_run(world, tmp_path):
     hub = world["hub"]
     kw = dict(families=["code", "wiki"], total_bytes=120_000, eval_bytes=1_000)  # wiki falls short -> redistribution
@@ -467,8 +477,12 @@ def test_transient_source_failure_is_retried_on_the_next_run(world, tmp_path):
     assert json.loads((out / ts.STATE_NAME).read_text(encoding="utf-8"))["complete"] is False
     m2 = make_sampler(world, out, fetcher=flaky, **kw).run()
     assert m2["complete"] and m2["source_failures"] == [] and m2["retryable_source_failures"] == []
-    assert m2["families"]["wiki"]["sources"][0]["failures"] == 1
+    rec = m2["families"]["wiki"]["sources"][0]
+    assert rec["failures"] == 0 and rec["failure_kind"] is None
+    assert rec["recovered_failures"] == ["ConnectionError: hub unreachable"]
     assert _sample_files(out) == _sample_files(ref)  # the retry resumes where the failure stopped
+    m_ref = json.loads((ref / ts.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert _manifest_without_recovery(m2) == m_ref
 
     # retry limit: with 0 retries the failure is final, the sample is done (incomplete) and a rerun is a no-op
     state["fail"] = 1
@@ -478,6 +492,135 @@ def test_transient_source_failure_is_retried_on_the_next_run(world, tmp_path):
     fetched = len(hub.fetched)
     assert make_sampler(world, lim, fetcher=flaky, max_source_retries=0, **kw).run() == m3
     assert len(hub.fetched) == fetched
+
+
+def _flaky_iter(after: int, which_file: str, counter: dict):
+    """``ss.iter_documents`` that raises ConnectionError mid-file once: after ``after`` documents of ``which_file``."""
+    real = ss.iter_documents
+
+    def wrapped(spec, *a, **k):
+        gen = real(spec, *a, **k)
+        fname = spec.file_globs[0]
+
+        def docs():
+            n = 0
+            try:
+                for d in gen:
+                    if fname.endswith(which_file) and counter["fail"] and n >= after:
+                        counter["fail"] -= 1
+                        raise ConnectionError(f"mid-file after {n}")
+                    n += 1
+                    yield d
+            finally:
+                gen.close()
+        return docs()
+    return wrapped
+
+
+def _three_wiki_world(world, tmp_path) -> Path:
+    """Sources dir with three wiki sources (two files each) and the CC0 qa source, whose texts overlap the third
+    wiki source (cross-family duplicates, so the order of families matters for dedup)."""
+    d, docs = tmp_path / "three_sources", world["docs"]
+    for i, name in enumerate(("s_a", "s_b", "s_c")):
+        write_spec(d, name=name, dataset_id=f"org/{name}", family="wiki", licence_field="metadata.license")
+        world["hub"].files[f"org/{name}"] = {
+            f"data/{name}0.json.gz": rows_of(docs[12 * i:12 * i + 6], f"{name}0-", CCBYSA),
+            f"data/{name}1.json.gz": rows_of(docs[12 * i + 6:12 * i + 12], f"{name}1-", CCBYSA)}
+    write_spec(d, name="fake_qa_a", dataset_id="org/fake-qa-a", family="qa", licence="cc0-1.0",
+               licence_url="https://example.org/cc0", attribution_text="Fixture, CC0.")
+    return d
+
+
+MID_FILE_CASES = [
+    # (fixture, family kwargs, failing file, failing source)
+    ("two", dict(families=["code", "qa"], total_bytes=9_000, eval_bytes=1_500), "a0.json.gz", "fake_qa_a"),
+    ("three", dict(families=["wiki", "qa"], total_bytes=30_000, eval_bytes=1_500), "s_a0.json.gz", "s_a"),
+    ("three", dict(families=["wiki", "qa"], total_bytes=30_000, eval_bytes=1_500), "s_a1.json.gz", "s_a"),
+    ("three", dict(families=["wiki", "qa"], total_bytes=30_000, eval_bytes=1_500), "s_b0.json.gz", "s_b"),
+    ("three", dict(families=["wiki", "qa"], total_bytes=30_000, eval_bytes=1_500), "s_b1.json.gz", "s_b"),
+]
+
+
+@pytest.mark.parametrize("after", [1, 2, 3])
+@pytest.mark.parametrize("case", range(len(MID_FILE_CASES)))
+def test_mid_file_transient_failure_retry_is_byte_identical(world, tmp_path, monkeypatch, case, after):
+    """A transient failure inside a file of the first or a middle source: the rerun that retries it must give the
+    same sample files and the same manifest (apart from recovered_failures) as an uninterrupted run, resuming after
+    the last processed document (not from the file start)."""
+    fixture, kw, which_file, failing = MID_FILE_CASES[case]
+    if fixture == "three":
+        kw = dict(kw, sources_dir=_three_wiki_world(world, tmp_path))
+    family = "qa" if failing == "fake_qa_a" else "wiki"
+    ref = tmp_path / "ref"
+    m_ref = make_sampler(world, ref, **kw).run()
+    counter = {"fail": 1}
+    out = tmp_path / "s"
+    with monkeypatch.context() as mp:
+        mp.setattr(ss, "iter_documents", _flaky_iter(after, which_file, counter))
+        m1 = make_sampler(world, out, **kw).run()
+    assert counter["fail"] == 0, "the failure point was never reached; the case is vacuous"
+    assert not m1["complete"] and m1["retryable_source_failures"] == [f"{family}/{failing}"]
+    st = json.loads((out / ts.STATE_NAME).read_text(encoding="utf-8"))
+    sst = st["families"][family]["sources"][failing]
+    assert sst["file"] == f"data/{which_file}" and sst["file_docs_seen"] == after  # the resume point
+    m2 = make_sampler(world, out, **kw).run()
+    assert m2["complete"]
+    assert _sample_files(out) == _sample_files(ref)
+    assert _manifest_without_recovery(m2) == json.loads((ref / ts.MANIFEST_NAME).read_text(encoding="utf-8"))
+    src = next(x for x in m2["families"][family]["sources"] if x["name"] == failing)
+    src_ref = next(x for x in m_ref["families"][family]["sources"] if x["name"] == failing)
+    assert (src["rows_in"], src["duplicate"]) == (src_ref["rows_in"], src_ref["duplicate"])  # no re-read rows
+    assert src["recovered_failures"] == [f"ConnectionError: mid-file after {after}"]
+
+
+@pytest.mark.parametrize("exc", [
+    OSError(28, "No space left on device"),
+    OSError(30, "Read-only file system"),
+    PermissionError(13, "Access is denied", "SCRATCH"),
+])
+def test_scratch_disk_errors_are_local_not_source_failures(world, tmp_path, exc):
+    out = tmp_path / "s"
+    if exc.filename == "SCRATCH":
+        exc = PermissionError(13, "Access is denied", str(out / "scratch" / "fake_wiki" / "w0.json.gz"))
+
+    def fetcher(spec, filename, dest):
+        raise exc
+
+    sampler = make_sampler(world, out, families=["wiki"], weights={"wiki": 1.0}, fetcher=fetcher)
+    with pytest.raises(ts.LocalWriteError, match="scratch"):
+        sampler.run()
+    src = sampler.state["families"]["wiki"]["sources"]["fake_wiki"]
+    assert src["failed"] is None and src["failures"] == 0
+    assert not ts._local_disk_error(ConnectionError(104, "reset"), out / "scratch")
+    assert not ts._local_disk_error(OSError(5, "remote I/O", "/elsewhere/x"), out / "scratch")
+
+
+def test_run_file_writes_are_local_and_cli_exits_6(world, tmp_path, monkeypatch, capsys):
+    real = ts._fm.atomic_write_json
+
+    def broken(path, obj):
+        if Path(path).name == ts.MANIFEST_NAME:
+            raise OSError(28, "No space left on device")
+        return real(path, obj)
+
+    monkeypatch.setattr(ts._fm, "atomic_write_json", broken)
+    with pytest.raises(ts.LocalWriteError, match="sample_manifest"):
+        make_sampler(world, tmp_path / "s", families=["wiki"], weights={"wiki": 1.0}).run()
+    monkeypatch.setattr(ts._fm, "atomic_write_json", real)
+    capsys.readouterr()  # drop the sampler's progress log
+
+    for err in (ts.LocalWriteError("writing x: OSError: disk\nsecond line"), OSError(28, "No space left")):
+        class Boom:
+            def __init__(self, *a, **k):
+                pass
+
+            def run(self, _err=err):
+                raise _err
+
+        monkeypatch.setattr(ts, "Sampler", Boom)
+        assert ts.main(["--out-dir", str(tmp_path / "cli"), "--families", "wiki"]) == 6
+        lines = capsys.readouterr().err.strip().splitlines()
+        assert len(lines) == 1 and lines[0].startswith("local write:"), lines
 
 
 def test_profile_alias_is_refused_for_a_family_with_its_own_profile(world, tmp_path):
@@ -504,10 +647,15 @@ def test_manifest_paths_are_validated_before_use(sample_dir, tmp_path):
     m, _ = ts.load_manifest(sample_dir)
     assert ts.manifest_file(sample_dir, "wiki", "eval", m["families"]["wiki"]["files"]["eval"]) == \
         sample_dir / "eval" / "wiki.jsonl"
-    for bad in ("../outside.jsonl", "train/qa.jsonl", str(tmp_path / "abs.jsonl"), "eval/wiki.jsonl/../wiki.jsonl"):
+    bads = ["../outside.jsonl", "train/qa.jsonl", str(tmp_path / "abs.jsonl"), "eval/wiki.jsonl/../wiki.jsonl",
+            "{split}/WIKI.jsonl", "{SPLIT}/wiki.jsonl", "{split}/wiki.JSONL",  # case variants (equal on NTFS)
+            "C:{split}/wiki.jsonl", "C:wiki.jsonl",  # drive-relative
+            "\\\\server\\share\\{split}\\wiki.jsonl", "//server/share/{split}/wiki.jsonl",  # UNC
+            "{split}\\wiki.jsonl", "./{split}/wiki.jsonl"]
+    for bad in bads:
         mm = json.loads(json.dumps(m))
-        mm["families"]["wiki"]["files"]["train"]["path"] = bad
-        mm["families"]["wiki"]["files"]["eval"]["path"] = bad
+        for split in ts.SPLITS:  # each split gets its own variant, so one valid split cannot mask the other
+            mm["families"]["wiki"]["files"][split]["path"] = bad.format(split=split, SPLIT=split.upper())
         with pytest.raises(ts.SampleError, match="expected"):
             ts.verify_sample_files(sample_dir, mm)
         with pytest.raises(ts.SampleError, match="expected"):
@@ -532,6 +680,23 @@ def test_sample_language_on_accept_reports_rows_in_doc_order(tmp_path):
     plain, _ = tmt.sample_language(p, 2_000, p.stat().st_size, seed=1, lang="python", salt="t", max_doc_bytes=10_000)
     assert docs == plain and len(rows) == len(docs)
     assert all(d == f"{r['path']}\n{r['text']}" for d, r in zip(docs, rows))
+
+
+def test_sample_language_row_filter_hook(tmp_path):
+    import train_multilang_tokenizer as tmt
+    p = tmp_path / "python.jsonl"
+    with open(p, "w", encoding="utf-8") as fh:
+        for i, text in enumerate(code_docs(10, 3)):
+            fh.write(json.dumps({"text": text, "path": f"f{i}.py", "license": "bad" if i % 2 else "ok"}) + "\n")
+    args = dict(seed=1, lang="python", salt="t", max_doc_bytes=10_000)
+    plain, st0 = tmt.sample_language(p, 10 ** 6, p.stat().st_size, **args)
+    same, _ = tmt.sample_language(p, 10 ** 6, p.stat().st_size, row_filter=None, **args)
+    rows: list[dict] = []
+    kept, st = tmt.sample_language(p, 10 ** 6, p.stat().st_size, on_accept=rows.append,
+                                   row_filter=lambda r: r["license"] == "ok", **args)
+    assert same == plain and "rejected_filtered" not in st0
+    assert rows and all(r["license"] == "ok" for r in rows)
+    assert st["rejected_filtered"] == len(plain) - len(kept) > 0
 
 
 # --------------------------------------------------------------------------------------------------------------

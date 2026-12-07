@@ -55,11 +55,15 @@ so an interrupted run produces the same files as an uninterrupted one. A state w
 refused. Every commit also checks the free space on the drive of ``--out-dir`` against ``--min-out-free-gb``
 (default 20 GB) after saving the state, and stops with exit 4 below it.
 
-Failures: an error from the sampler's own writes (sample files, state) stops the run (``LocalWriteError``, exit 6);
-it is never recorded against a source. A source error is terminal (gated, schema, spec, disabled: recorded, not
-retried) or transient (network / Hub / I/O while reading the source): recorded with a count, and retried on the next
-run of the same ``--out-dir`` while the count is at most ``--max-source-retries`` (default 3). The redistribution
-waits until no retryable failure is left, and the sample is only marked done when none is, so a rerun retries.
+Failures: an error from the sampler's own writes (sample files, state, manifest, run file) and a local-disk error
+while a source is read (disk full, quota, read-only, or an error naming the scratch directory) stop the run
+(``LocalWriteError``, exit 6); they are never recorded against a source. A source error is terminal (gated, schema,
+spec, disabled: recorded, not retried) or transient (network / Hub): recorded with a count, and retried on the next
+run of the same ``--out-dir`` while the count is at most ``--max-source-retries`` (default 3). A retryable failure
+stops the round at that source (later sources and families wait), and the retry resumes after the last processed
+document, so a recovered sample has the same files as an uninterrupted run; its manifest differs only in the
+source's ``recovered_failures`` list. The redistribution waits until no retryable failure is left, and the sample
+is only marked done when none is, so a rerun retries.
 Memory: the dedup set (about 90 bytes per sampled document, ~70 MB at 3 GB of 4 KB documents), one code
 language's sampled documents (bounded by that language's budget, ~40 MB at the default size), the adapter's
 row-group / line buffers; never the sample.
@@ -71,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -142,6 +147,35 @@ def _local_io(what: str) -> Any:
         yield
     except OSError as exc:
         raise LocalWriteError(f"{what}: {type(exc).__name__}: {exc}") from exc
+
+
+# disk full / quota / read-only: local whatever the operation (errno; Windows ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL)
+_LOCAL_DISK_ERRNOS = frozenset(e for e in (errno.ENOSPC, getattr(errno, "EDQUOT", None), errno.EROFS)
+                               if e is not None)
+_LOCAL_DISK_WINERRORS = frozenset((39, 112))
+
+
+def _local_disk_error(exc: OSError, scratch_dir: Path) -> bool:
+    """True for an OSError from the local disk rather than the network or the Hub while a source was read: a full,
+    over-quota or read-only disk, or an error that names the scratch directory or a path inside it (a download that
+    could not be written or opened there). Connection and timeout errors are never local."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return False
+    if exc.errno in _LOCAL_DISK_ERRNOS or getattr(exc, "winerror", None) in _LOCAL_DISK_WINERRORS:
+        return True
+    try:
+        root = Path(scratch_dir).resolve()
+    except OSError:
+        return False
+    for name in (exc.filename, exc.filename2):
+        if isinstance(name, (str, os.PathLike)) and name:
+            try:
+                p = Path(name).resolve()
+            except OSError:
+                continue
+            if p == root or p.is_relative_to(root):
+                return True
+    return False
 
 
 def log(msg: str) -> None:
@@ -284,7 +318,8 @@ def _family_stats() -> dict[str, Any]:
 
 def _source_state() -> dict[str, Any]:
     return {**_family_stats(), "files_done": [], "file": None, "file_docs_seen": 0, "exhausted": False,
-            "capped": False, "failed": None, "failure_kind": None, "failures": 0, "rows_in": 0, "dropped": {},
+            "capped": False, "failed": None, "failure_kind": None, "failures": 0, "failure_history": [],
+            "rows_in": 0, "dropped": {},
             "quarantined": {}, "duplicate": 0, "unencodable": 0, "licence_counts": {}, "licence_class_counts": {},
             "adapter": {}}
 
@@ -700,7 +735,12 @@ class Sampler:
                   "licence": licence, "text": text}
         self._write(family, split, record, data, digest, sst)
 
-    def _sample_prose_family(self, family: str) -> None:
+    def _sample_prose_family(self, family: str) -> bool:
+        """Run the family's sources in name order. Returns True when a retryable (transient) failure stopped it.
+
+        The round stops at that source: running the later sources first would give them targets computed without
+        the failed source's share and change the order of the written documents. Stopping keeps the document
+        sequence of an uninterrupted run, so the rerun that retries the source writes the same bytes."""
         fst = self.state["families"][family]
         for spec in self.family_sources(family):
             if not spec.enabled:  # recorded, never sampled, and takes no share of the family target
@@ -711,7 +751,9 @@ class Sampler:
         for idx, spec in enumerate(sources):
             sst = fst["sources"].setdefault(spec.name, _source_state())
             if sst["failed"]:
-                continue
+                if self._retryable(sst):
+                    return True
+                continue  # final (terminal, or out of retries): the later sources take over its share
             t, e = self._source_targets(family, sources, idx)
             try:
                 self._sample_source(family, spec, t, e)
@@ -721,6 +763,8 @@ class Sampler:
                 raise  # local conditions, not the source's: stop the run
             except Exception as exc:  # network / Hub errors are recorded per source; anything else is a bug
                 from fetch_multilang_corpus import _status_code
+                if isinstance(exc, OSError) and _local_disk_error(exc, self.scratch_dir):
+                    raise LocalWriteError(f"scratch {self.scratch_dir}: {type(exc).__name__}: {exc}") from exc
                 if isinstance(exc, OSError) or _status_code(exc) is not None:
                     self._record_failure(family, spec, exc, transient=True)
                 else:
@@ -728,6 +772,10 @@ class Sampler:
             log(f"[sample] {family}/{spec.name}: train {sst['train_bytes']:,} B ({sst['train_docs']:,} docs), "
                 f"eval {sst['eval_bytes']:,} B; rows {sst['rows_in']:,}, exhausted={sst['exhausted']}, "
                 f"failed={sst['failed']}")
+            if sst["failed"] and self._retryable(sst):
+                log(f"[sample] stopping the round at {family}/{spec.name}; rerun to retry it")
+                return True
+        return False
 
     def _record_failure(self, family: str, spec: ss.SourceSpec, exc: BaseException, *, transient: bool) -> None:
         """Record a source failure and commit. A transient failure keeps the current file and its processed-document
@@ -737,6 +785,7 @@ class Sampler:
         sst["failed"] = f"{type(exc).__name__}: {exc}"[:500]
         sst["failure_kind"] = "transient" if transient else "terminal"
         sst["failures"] = int(sst.get("failures", 0)) + 1
+        sst.setdefault("failure_history", []).append(sst["failed"])
         if not transient:
             sst["file"], sst["file_docs_seen"] = None, 0
         log(f"[sample] SOURCE FAILED ({sst['failure_kind']}, {sst['failures']}x) {family}/{spec.name}: "
@@ -814,11 +863,14 @@ class Sampler:
 
     # ---------------------------------------------------------------- driver
     def _run_round(self) -> None:
+        """One pass over the families in order; stops at the first retryable source failure (see
+        ``_sample_prose_family``), so the later families also wait: the dedup set spans families, and running them
+        before the retried source would change which copy of a cross-family duplicate is kept."""
         for fam in self.families:
             if fam == CODE_FAMILY:
                 self._sample_code()
-            else:
-                self._sample_prose_family(fam)
+            elif self._sample_prose_family(fam):
+                return
 
     def _plan_redistribution(self) -> Optional[dict[str, Any]]:
         fams = self.state["families"]
@@ -867,13 +919,16 @@ class Sampler:
             finally:
                 self._close_files()
             manifest = self._manifest()
-            _fm.atomic_write_json(self.out_dir / MANIFEST_NAME, manifest)
+            with _local_io(f"writing {self.out_dir / MANIFEST_NAME}"):
+                _fm.atomic_write_json(self.out_dir / MANIFEST_NAME, manifest)
             # done unless a transient source failure can still be retried by running again
             self.state["complete"] = not manifest["retryable_source_failures"]
-            _fm.atomic_write_json(self.state_path, self.state)
+            with _local_io(f"writing {self.state_path}"):
+                _fm.atomic_write_json(self.state_path, self.state)
             run_info = {"wall_seconds": round(time.time() - t0, 1), "peak_rss_bytes": _peak_rss(),
                         "manifest_sha256": file_sha256(self.out_dir / MANIFEST_NAME)}
-            _fm.atomic_write_json(self.out_dir / RUN_NAME, run_info)
+            with _local_io(f"writing {self.out_dir / RUN_NAME}"):
+                _fm.atomic_write_json(self.out_dir / RUN_NAME, run_info)
             return manifest
 
     def _manifest(self) -> dict[str, Any]:
@@ -922,8 +977,11 @@ class Sampler:
                                  "licence": spec.licence, "licence_field": spec.licence_field,
                                  "files_read": list(sst["files_done"]) + ([sst["file"]] if sst["file"] else []),
                                  "max_docs": spec.max_docs, "capped": bool(sst.get("capped")),
+                                 # status as of now; a recovered source's history is kept apart, so apart from
+                                 # recovered_failures its entry equals that of an uninterrupted run
                                  "failure_kind": sst.get("failure_kind") if sst["failed"] else None,
-                                 "failures": int(sst.get("failures", 0)),
+                                 "failures": int(sst.get("failures", 0)) if sst["failed"] else 0,
+                                 "recovered_failures": [] if sst["failed"] else list(sst.get("failure_history", [])),
                                  **{k: sst[k] for k in ("exhausted", "failed", "rows_in", "duplicate",
                                                         "unencodable", "dropped", "quarantined", "adapter",
                                                         "licence_counts", "licence_class_counts")},
@@ -1052,8 +1110,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ss.LockError as exc:
         print(f"lock: {exc}", file=sys.stderr)
         return 5
-    except LocalWriteError as exc:
-        print(f"local write: {exc}", file=sys.stderr)
+    except (LocalWriteError, OSError) as exc:
+        print(f"local write: {type(exc).__name__}: {exc}".splitlines()[0], file=sys.stderr)
         return 6
     summary = {f: {k: e[k] for k in ("share", "train_target_bytes", "train_bytes", "train_docs", "eval_bytes",
                                      "eval_docs", "train_underfilled", "eval_underfilled")}
