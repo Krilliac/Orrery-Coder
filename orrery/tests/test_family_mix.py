@@ -735,8 +735,8 @@ def test_validation_is_split_by_weight_and_reported_per_family(run_env, monkeypa
     seen: list[dict] = []
     orig = train_lm.evaluate_val_families
 
-    def spy(model, groups, device):
-        res = orig(model, groups, device)
+    def spy(model, groups, device, **kw):
+        res = orig(model, groups, device, **kw)
         seen.append({"groups": [(n, w, len(b)) for n, w, b in groups], "res": res})
         return res
 
@@ -1019,9 +1019,9 @@ def test_val_tokens_budget_is_split_by_weight_over_families(run_env, monkeypatch
     seen: list[list[tuple[str, int]]] = []
     orig = train_lm.evaluate_val_families
 
-    def spy(model, groups, device):
+    def spy(model, groups, device, **kw):
         seen.append([(n, sum(int(b.shape[0]) for b in batches)) for n, _w, batches in groups])
-        return orig(model, groups, device)
+        return orig(model, groups, device, **kw)
 
     monkeypatch.setattr(train_lm, "evaluate_val_families", spy)
     val_tokens = 9 * 16  # nine sequences of --seq-len 16, no --val-batches
@@ -1040,9 +1040,9 @@ def test_each_family_is_validated_on_its_own_val_shard(run_env, monkeypatch):
     seen: list[list[tuple[str, list[torch.Tensor]]]] = []
     orig = train_lm.evaluate_val_families
 
-    def spy(model, groups, device):
+    def spy(model, groups, device, **kw):
         seen.append([(n, [b.clone() for b in batches]) for n, _w, batches in groups])
-        return orig(model, groups, device)
+        return orig(model, groups, device, **kw)
 
     monkeypatch.setattr(train_lm, "evaluate_val_families", spy)
     train_lm.main(_families_arg(run_env, second, 2.0, 1.0) + ["--steps", "1", "--save-state-every", "0", "--val-batches", "5"])

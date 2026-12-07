@@ -51,9 +51,9 @@ def _b4_gloo_rank(rank, port, data_dir, tok_dir, out_dir, micro_preset, cancel_p
         saved_weights = {}
         orig_eval = train_lm.evaluate_val
 
-        def spy_eval(model, vb, dev):
+        def spy_eval(model, vb, dev, **kw):
             saved_weights["sd"] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            return orig_eval(model, vb, dev)
+            return orig_eval(model, vb, dev, **kw)
 
         train_lm.evaluate_val = spy_eval
         res = train_lm.main([
