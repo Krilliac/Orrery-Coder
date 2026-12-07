@@ -374,8 +374,8 @@ def test_silent_drops_are_counted(tmp_path, monkeypatch):
 
 
 def test_unknown_licence_counted_and_warned_when_all_unknown(tmp_path):
-    hub = FakeHub({"data/a.jsonl.gz": [{"id": "1", "text": "a", "metadata": {"licence": "MIT"}},
-                                       {"id": "2", "text": "b", "metadata": {}}]})
+    hub = FakeHub({"data/a.jsonl.gz": [{"id": "1", "text": "a", "metadata": {"license": ""}},
+                                       {"id": "2", "text": "b", "metadata": {"license": None}}]})
     spec = spec_of(file_globs=["data/*.jsonl.gz"], licence=None, licence_field="metadata.license", url_field=None)
     stats: dict = {}
     with pytest.warns(RuntimeWarning, match="unknown licence"):

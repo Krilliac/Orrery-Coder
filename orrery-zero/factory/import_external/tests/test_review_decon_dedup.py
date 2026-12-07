@@ -26,12 +26,24 @@ from .helpers import REV, ListAdapter, body, ctx_for, make_spec, mk_row, tiny_v4
 from .test_review_protection import uniq
 
 SHIPPED = CONFIG_DIR / "eval_registry.json"
+# Local suites the v5 decon report scans that decon.required_eval_keys() does not name (O02-10); the registry lists them
+# on top of the 37 default files and the public sets. mbpp_sanitized_test lives in the untracked eval cache (root
+# "work", as in decon_report), the two python sources are the generators of the tool_bench / tooluse held-out groups
+# (kind "generated").
+LOCAL_SUITE_EXTRAS = frozenset({
+    "repo:orrery-zero/eval/multilang/bash_suite.jsonl", "repo:orrery-zero/eval/multilang/powershell_suite.jsonl",
+    "work:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl", "scratch:eval/multilang-checks/prompts.jsonl",
+    "scratch:eval/multilang-checks/gold-completions.jsonl", "repo:orrery-zero/tooluse/tasks.py",
+    "repo:orrery/tool_bench.py", "repo:orrery-zero/tooluse/eval_tooluse.py"})
+GENERATED_SOURCES = ("orrery/tool_bench.py", "orrery-zero/tooluse/tasks.py", "orrery-zero/tooluse/eval_tooluse.py")
 
 
 def _materialise(tmp_path, monkeypatch, skip: str = ""):
     """The shipped registry with every entry present as a tiny file under three temporary roots."""
-    roots = {"repo": tmp_path / "repo", "scratch": tmp_path / "scratch", "evalsets": tmp_path / "pub"}
+    roots = {"repo": tmp_path / "repo", "scratch": tmp_path / "scratch", "evalsets": tmp_path / "pub",
+             "work": tmp_path / "work"}
     monkeypatch.setenv("ORRERY_REPO_ROOT", str(roots["repo"]))
+    monkeypatch.setenv("ORRERY_EVAL_WORK_ROOT", str(roots["work"]))
     monkeypatch.setenv("ORRERY_EVAL_SCRATCH_ROOT", str(roots["scratch"]))
     monkeypatch.setenv("ORRERY_PUBLIC_EVAL_ROOT", str(roots["evalsets"]))
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
@@ -47,8 +59,8 @@ def _materialise(tmp_path, monkeypatch, skip: str = ""):
 def test_shipped_registry_covers_every_required_eval():
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
     ids = {e["id"] for e in reg["entries"]}
-    assert ids == set(required_eval_keys())
-    assert len(ids) == 37 + len(PUBLIC_EVAL_SETS)
+    assert ids == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS
+    assert len(ids) == 37 + len(PUBLIC_EVAL_SETS) + len(LOCAL_SUITE_EXTRAS)
     from orrery.wasi_factory import default_required_eval_files
     assert len(default_required_eval_files()) == 37
     for name in ("humaneval", "mbpp", "multipl_e", "apps", "codecontests", "livecodebench", "ds1000", "cruxeval", "bfcl", "tau2",
@@ -59,9 +71,11 @@ def test_shipped_registry_covers_every_required_eval():
 def test_shipped_registry_repo_entries_point_at_real_files():
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
     repo = [e for e in reg["entries"] if e["root"] == "repo"]
-    assert len(repo) == 11
+    assert len(repo) == 11 + 5  # the 11 required ones, plus bash/powershell suites and the three generator sources
     for e in repo:
         assert (reuse.REPO_ROOT / e["path"]).is_file(), e["path"]
+    work = [e for e in reg["entries"] if e["root"] == "work"]  # the untracked eval cache: on the build host only
+    assert [e["path"] for e in work] == ["orrery-zero/eval_cache/mbpp_sanitized_test.jsonl"]
 
 
 def test_freeze_fails_when_a_required_id_is_missing_from_the_registry(tmp_path, monkeypatch):
@@ -95,9 +109,10 @@ def test_freeze_fails_closed_when_a_file_or_root_is_missing(tmp_path, monkeypatc
 
 
 def test_full_registry_freezes_and_hands_every_file_to_the_decontaminator(tmp_path, monkeypatch):
-    _materialise(tmp_path, monkeypatch)
+    _, roots = _materialise(tmp_path, monkeypatch)
+    _copy_generators(roots)
     freeze = freeze_evals(SHIPPED, tmp_path / "freeze.json")
-    assert {e["id"] for e in freeze["entries"]} == set(required_eval_keys())
+    assert {e["id"] for e in freeze["entries"]} == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS
     verify_freeze(freeze, SHIPPED)
     seen = {}
 
@@ -111,7 +126,9 @@ def test_full_registry_freezes_and_hands_every_file_to_the_decontaminator(tmp_pa
     import orrery.wasi_factory as wf
     monkeypatch.setattr(wf, "OrreryZeroDecontaminator", Recorder)
     DeconSuite.from_freeze(freeze, SHIPPED, with_base=True)
-    assert len(seen["files"]) == len(required_eval_keys())
+    # the two generated groups are frozen but not handed to the base as files
+    assert len(seen["files"]) == len(required_eval_keys()) + len(LOCAL_SUITE_EXTRAS) - 3
+    assert not any(p.suffix == ".py" for p in seen["files"])
     names = {p.as_posix() for p in seen["files"]}
     assert any(n.endswith("orrery-round11/evaluation/final/coding.jsonl") for n in names)
     assert any(n.endswith("eval/mbpp/official-test.json") for n in names)
@@ -276,3 +293,105 @@ def test_ultradata_algorithm_is_remeasured_per_unit(tmp_path):
     assert ad.algorithm == "sha1"
     rows = list(ad.rows(units[1]))
     assert ad.algorithm is None and not any(r.upstream.get("content_tampered") for r in rows)
+
+
+# ---------------------------------------------------------------- generated eval groups (review cycle 2)
+
+def _copy_generators(roots):
+    for rel in GENERATED_SOURCES:
+        (roots["repo"] / rel).write_bytes((reuse.REPO_ROOT / rel).read_bytes())  # bytes: the check compares hashes
+
+
+def test_generated_entries_are_never_handed_to_the_base_decontaminator(tmp_path, monkeypatch):
+    """The base parses every non-.jsonl eval file as JSON; a generator source is Python. No Recorder stub here: the real
+    OrreryZeroDecontaminator runs on the real generator sources."""
+    _, roots = _materialise(tmp_path, monkeypatch)
+    _copy_generators(roots)
+    freeze = freeze_evals(SHIPPED, tmp_path / "freeze.json")
+    kinds = {e["id"]: e["kind"] for e in freeze["entries"]}
+    assert {kinds[f"repo:{r}"] for r in GENERATED_SOURCES} == {"generated"}
+    suite = DeconSuite.from_freeze(freeze, SHIPPED, with_base=True)
+    assert suite.base is not None
+
+
+def test_generated_groups_are_covered_by_the_suite(tmp_path, monkeypatch):
+    """Both generated groups block a document that embeds one of their prompts (the tooluse held-out is not covered by
+    the base at all, so this is the only protection it has)."""
+    _, roots = _materialise(tmp_path, monkeypatch)
+    _copy_generators(roots)
+    suite = DeconSuite.from_freeze(freeze_evals(SHIPPED), SHIPPED, with_base=False)
+    from import_external.decon import _generated_values
+    for eid in ("repo:orrery-zero/tooluse/tasks.py", "repo:orrery/tool_bench.py"):
+        vals = _generated_values(eid)
+        assert vals
+        prompt = vals[0]["prompt"]
+        assert len(prompt.split()) >= 13, eid
+        hit = suite.check(mk_row("Some intro text."+chr(10)+ prompt + chr(10)+"and an outro line."))
+        assert hit, eid
+
+
+def test_unknown_generated_entry_fails_closed(tmp_path, monkeypatch):
+    _, roots = _materialise(tmp_path, monkeypatch)
+    reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
+    reg["entries"].append({"id": "repo:orrery/other.py", "kind": "generated", "lang": None, "path": "orrery/other.py", "root": "repo"})
+    _copy_generators(roots)
+    (roots["repo"] / "orrery").mkdir(parents=True, exist_ok=True)
+    (roots["repo"] / "orrery" / "other.py").write_text("x = 1"+chr(10), encoding="utf-8")
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(reg), encoding="utf-8")
+    with pytest.raises(EvalFreezeError, match="no generator"):
+        DeconSuite.from_freeze(freeze_evals(path), path, with_base=False)
+
+
+# ---------------------------------------------------------------- review cycle 3
+
+def test_tooluse_per_family_is_not_below_the_driver_or_readme_default():
+    from import_external.decon import TOOLUSE_PER_FAMILY
+    import re as _re
+    tooluse = reuse.REPO_ROOT / "orrery-zero" / "tooluse"
+    driver = _re.search(r'"--per-family", type=int, default=(\d+)', (tooluse / "eval_tooluse.py").read_text(encoding="utf-8"))
+    readme = _re.search(r"--per-family (\d+)", (tooluse / "README.md").read_text(encoding="utf-8"))
+    assert driver and readme
+    assert TOOLUSE_PER_FAMILY >= int(driver.group(1)) and TOOLUSE_PER_FAMILY >= int(readme.group(1)) == 20
+
+
+def test_a_generator_that_differs_from_the_frozen_file_is_refused(tmp_path, monkeypatch):
+    _, roots = _materialise(tmp_path, monkeypatch)
+    _copy_generators(roots)
+    freeze = freeze_evals(SHIPPED)
+    (roots["repo"] / "orrery-zero/tooluse/tasks.py").write_bytes(b"# edited after the freeze" + bytes([10]))
+    freeze = freeze_evals(SHIPPED)  # the new bytes are what the registry now freezes
+    with pytest.raises(EvalFreezeError, match="differs from the frozen"):
+        DeconSuite.from_freeze(freeze, SHIPPED, with_base=False)
+
+
+def test_the_tooluse_driver_is_frozen_with_the_generator(tmp_path, monkeypatch):
+    _, roots = _materialise(tmp_path, monkeypatch)
+    _copy_generators(roots)
+    base = freeze_evals(SHIPPED)["eval_freeze_sha256"]
+    (roots["repo"] / "orrery-zero/tooluse/eval_tooluse.py").write_bytes(b"# HELDOUT_SEED0 changed" + bytes([10]))
+    assert freeze_evals(SHIPPED)["eval_freeze_sha256"] != base
+    with pytest.raises(EvalFreezeError, match="eval_tooluse.py"):
+        DeconSuite.from_freeze(freeze_evals(SHIPPED), SHIPPED, with_base=False)
+
+
+def test_a_held_out_family_without_tasks_fails_closed(monkeypatch):
+    from import_external.decon import _generated_values
+    from tooluse import eval_tooluse as E
+    real = E.heldout_tasks
+    monkeypatch.setattr(E, "heldout_tasks", lambda n, *a, **k: [t for t in real(n, *a, **k) if t.family != "git_query"])
+    with pytest.raises(EvalFreezeError, match="git_query"):
+        _generated_values("repo:orrery-zero/tooluse/tasks.py")
+
+
+def test_work_root_falls_back_to_the_shared_work_resolver(tmp_path, monkeypatch):
+    from import_external.decon import _resolve
+    monkeypatch.delenv("ORRERY_EVAL_WORK_ROOT", raising=False)
+    work = tmp_path / "w"
+    work.mkdir()
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(work))
+    reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
+    entry = next(e for e in reg["entries"] if e["root"] == "work")
+    assert _resolve(entry, SHIPPED, reg) == work / entry["path"]
+    monkeypatch.setenv("ORRERY_EVAL_WORK_ROOT", str(tmp_path / "explicit"))
+    assert _resolve(entry, SHIPPED, reg) == tmp_path / "explicit" / entry["path"]

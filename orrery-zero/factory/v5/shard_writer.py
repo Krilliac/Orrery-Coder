@@ -30,7 +30,8 @@ attribution text.
 
 doc_meta.parquet (one row per document, shard order, written in row groups as the shard grows): split, doc_index
 (inside its split), token_offset, token_length, source, id, url, licence, family, text_sha256, shard, path (code only,
-else null).  ``find_documents`` returns rows for ids and/or licences after verifying the sidecar's sha256 and row count.
+else null), pii_redactions (the ``ProsePiiGate`` total from the record's ``pii_redactions``; 0 = the gate ran and
+redacted nothing, -1 = the record carried no count, i.e. the gate never ran: audits must treat -1 as unredacted).  ``find_documents`` returns rows for ids and/or licences after verifying the sidecar's sha256 and row count.
 
 Publication is atomic.  Everything is written and fsynced in ``<family_dir>/.staging-<uuid>``, then verified there the
 same way ``publish_generation`` verifies (``verify_manifest``, which re-reads and hashes every shard, plus every doc_meta
@@ -78,14 +79,39 @@ False (a second call returns True).  Lane B's ``ExactDedupIndex`` does NOT have 
 ``DigestDedupAdapter`` (doc id -> ``sha1(doc_id)``).  Never point it at lane B's content-dedup root, which holds text
 digests (a different hash space) and must persist across builds.
 
+Disk floor.  ``min_free_bytes`` (default 20 GiB, the same floor as ``stream_source``; 0 switches the check off) is checked
+when the writer is created and again each time a train or validation file is opened.  Below it the writer raises
+``DiskFloorError``: a constructor refuses to start, a running writer is marked failed (a resumable one keeps its checkpoint,
+see below) and nothing is published.
+
+Resumable builds.  Pass ``resume_id`` (``[A-Za-z0-9_-]``, up to 64 characters) and the build lives in the fixed directory
+``<family_dir>/.staging-resume-<resume_id>`` instead of a random staging directory.  Every time a train shard is finished
+(fsynced, sha256 recorded) the writer atomically replaces ``resume.json`` there: the manifest of finished shards, the
+validation file's committed length and doc_meta parts (validation is one file for the whole build, so its doc_meta is
+written as parts and merged at the end), the counters, and a digest chain over the ``(doc_id, text_sha256)`` of every
+document emitted so far.  After a crash, a new writer with the same ``resume_id`` and the same configuration (checked
+by a fingerprint) verifies every finished shard against ``resume.json``, deletes everything else in the directory
+(partial shards, a half-written manifest, validation bytes past the checkpoint), truncates ``val.bin`` to its committed
+length and exposes ``resumed_docs``, the number of documents already committed.  The caller then feeds the SAME input
+again FROM THE START, in the same order: the writer re-runs its (deterministic) shuffle and routing, skips the first
+``resumed_docs`` emitted documents without writing them, verifies the digest chain when the skip ends (a changed or
+reordered input raises ``ShardWriterError("input differs ...")``), and continues.  Finished shards are therefore never
+duplicated, truncated or rewritten, and the published generation is byte-identical to an uninterrupted build.  The cost
+is that the caller re-tokenises the skipped prefix; with an injected ``dedup`` the index must be a fresh one on every
+attempt, because the replay presents every document again.  ``close()`` before the replay has reached the checkpoint
+raises.  A resumable writer that fails, or whose ``with`` block raises, KEEPS its directory (``abandon``); only an explicit
+``abort()`` discards it.  Publishing deletes ``resume.json`` and the parts before the directory is renamed, so a generation
+never contains them.  ``remove_stale_staging`` deletes resume directories too: do not call it between a crash and the resume.
+
 Ownership / thread affinity: one writer owns its staging directory and open file handles; use from one thread.  Two
 writers publishing the same family at the same instant are not coordinated (last pointer swap wins, both generations
-stay intact).
+stay intact).  Two resumable writers with the same ``resume_id`` must never run at once.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -114,15 +140,21 @@ from orrery.document_prompts import encode_literal_batch  # noqa: E402
 from restamp_tokenizer import NUM_FIXED_SPECIALS, PRETRAIN_ALLOWED_LOW_IDS  # noqa: E402  (rule D1)
 
 SCHEMA = "orrery-v5-family-shards-v1"
-DOC_META_SCHEMA = "orrery-v5-doc-meta-v1"
+DOC_META_SCHEMA = "orrery-v5-doc-meta-v2"
+RESUME_SCHEMA = "orrery-v5-shard-resume-v2"
+_OLD_RESUME_SCHEMAS = ("orrery-v5-shard-resume-v1",)
+RESUME_NAME = "resume.json"
+STAGED_MARKER = "staged.ok"  # written once a staged build is complete and verified; see _open_resume
 POINTER_NAME = "CURRENT.json"
 GENERATIONS_DIR = "generations"
 STAGING_PREFIX = ".staging-"
 CODE_FAMILY = "code"
 FAMILIES = ("code", "web_rule", "open_licensed", "qa", "wiki", "books_pd", "textbooks", "papers", "llm_filtered")
 DOC_META_COLUMNS = ("split", "doc_index", "token_offset", "token_length", "source", "id", "url", "licence",
-                    "family", "text_sha256", "shard", "path")
+                    "family", "text_sha256", "shard", "path", "pii_redactions")
+PII_NOT_RUN = -1  # doc_meta.pii_redactions when the record carries no count: "the PII gate never ran", not "clean"
 UINT16_MAX = 0xFFFF
+DEFAULT_MIN_FREE_BYTES = 20 * 1024 ** 3  # same floor as stream_source.DEFAULT_MIN_FREE_BYTES
 DEFAULT_SHARD_TOKENS = 4_000_000
 DEFAULT_SPLIT_SEED = 20261206
 DEFAULT_SHUFFLE_BUFFER_TOKENS = 64_000_000
@@ -131,6 +163,7 @@ REPLACE_TRIES = 10
 REPLACE_DELAY_S = 0.5
 _SLEEP = time.sleep
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_RESUME_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 _SOURCE_KEYS = ("name", "dataset_id", "revision", "family", "provenance", "licence", "licence_field", "licence_url",
                 "attribution_text", "url_field", "id_field")
@@ -142,6 +175,10 @@ _WIN_BAD_CHARS = frozenset('<>:"/\\|?*')
 
 class ShardWriterError(ValueError):
     """Bad input or an unusable configuration; nothing is published."""
+
+
+class DiskFloorError(ShardWriterError):
+    """Free disk space is below the configured floor."""
 
 
 class TokenOverflowError(ShardWriterError):
@@ -201,6 +238,53 @@ def _fsync_dir(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _free_bytes(path: Path) -> int:
+    """Free bytes on the volume holding ``path`` (a seam for tests)."""
+    return int(shutil.disk_usage(str(path)).free)
+
+
+def _write_resume(staging: Path, state: Mapping[str, Any]) -> None:
+    """Atomically replace ``resume.json`` (the commit point of a finished shard): temp file, fsync, replace, fsync dir."""
+    ptr = staging / RESUME_NAME
+    checked_path(ptr, for_write=True)
+    tmp = ptr.with_name(ptr.name + f".{uuid.uuid4().hex[:8]}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(state, fh, indent=1, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        _replace_with_retry(tmp, ptr)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    _fsync_dir(staging)
+
+
+_LOG = logging.getLogger(__name__)
+
+
+def _strip_resume_files(gen: Path) -> None:
+    """Remove the checkpoint and the staged marker of a resumable build from a generation that was just renamed into
+    place (neither is in the manifest, so the generation's verification is unaffected).  Best effort: a Windows
+    scanner holding one of them must not stop the CURRENT.json swap that follows, so an OSError is only logged (the
+    leftover file is harmless and ``publish_generation`` ignores it)."""
+    for name in (RESUME_NAME, STAGED_MARKER):
+        try:
+            (gen / name).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _LOG.warning("could not remove %s from %s (%s); the generation is complete, the file is harmless", name, gen, exc)
+
+
+def _unlink_part(path: Path) -> None:
+    """Delete one merged val doc_meta part (a seam for the crash-injection test)."""
+    path.unlink(missing_ok=True)
 
 
 def _file_sha256(path: Path) -> str:
@@ -265,6 +349,7 @@ def _doc_meta_schema() -> Any:
         ("split", pa.string()), ("doc_index", pa.int64()), ("token_offset", pa.int64()), ("token_length", pa.int64()),
         ("source", pa.string()), ("id", pa.string()), ("url", pa.string()), ("licence", pa.string()),
         ("family", pa.string()), ("text_sha256", pa.string()), ("shard", pa.string()), ("path", pa.string()),
+        ("pii_redactions", pa.int64()),
     ])
 
 
@@ -314,10 +399,14 @@ def unreferenced_generations(family_dir: Path | str) -> list[str]:
 
 
 def remove_stale_staging(family_dir: Path | str) -> list[str]:
-    """Delete ``.staging-*`` directories left by a crashed writer.  Call only when no writer is running on this family."""
+    """Delete ``.staging-*`` directories left by a crashed writer.  Call only when no writer is running on this family.
+    A directory that holds a finished, verified build (``staged.ok``) is skipped with a warning: use ``publish_staging``."""
     removed = []
     for p in sorted(Path(family_dir).glob(STAGING_PREFIX + "*")):
         if p.is_dir():
+            if (p / STAGED_MARKER).is_file():
+                _LOG.warning("%s holds a complete, verified build (%s): not removed; finish it with publish_staging", p, STAGED_MARKER)
+                continue
             shutil.rmtree(p)
             removed.append(p.name)
     return removed
@@ -381,6 +470,7 @@ def publish_staging(family_dir: Path | str, staging_name: str, name: Optional[st
     if target.exists():
         raise ShardWriterError(f"generation {name!r} already exists; {staging_name} was left in place")
     _rename_with_retry(staging, target)
+    _strip_resume_files(target)
     _fsync_dir(gens)
     _write_pointer(family_dir, name, manifest_sha)
     return target
@@ -447,24 +537,50 @@ def _arrow_strings(values: set[str]) -> Any:
 class _Meta:
     """The only per-document fields kept after ``add_document`` returns (no record, no text)."""
 
-    __slots__ = ("doc_id", "source", "url", "licence", "family", "path", "text_sha")
+    __slots__ = ("doc_id", "source", "url", "licence", "family", "path", "text_sha", "pii")
 
     def __init__(self, doc_id: str, source: str, url: Optional[str], licence: str, family: str,
-                 path: Optional[str], text_sha: str) -> None:
+                 path: Optional[str], text_sha: str, pii: int = PII_NOT_RUN) -> None:
         self.doc_id, self.source, self.url, self.licence = doc_id, source, url, licence
-        self.family, self.path, self.text_sha = family, path, text_sha
+        self.family, self.path, self.text_sha, self.pii = family, path, text_sha, pii
 
 
 class _Stream:
     """One open output file (val.bin or one train shard); its doc_meta rows are flushed in row groups."""
 
-    def __init__(self, path: Path, split: str) -> None:
+    def __init__(self, path: Path, split: str, *, segmented: bool = False,
+                 resume: Optional[Mapping[str, Any]] = None) -> None:
+        """``segmented``: doc_meta rows go to closed ``*.doc_meta.partNNNNN.parquet`` files (each fsynced when written)
+        that ``finish`` merges, so a crash never leaves an unreadable parquet footer.  ``resume``: reopen ``path`` at
+        its committed state ({bytes, tokens, docs, parts}): bytes past the commit are cut off, the hash is rebuilt."""
         self.path = path
         self.split = split
-        self.fh = open(path, "wb")
+        self.segmented = segmented or resume is not None
+        self.parts: list[str] = []
+        self.part_sha256: list[str] = []
         self.hash = hashlib.sha256()
         self.tokens = 0
         self.docs = 0
+        if resume is None:
+            self.fh = open(path, "wb")
+        else:
+            committed = int(resume["bytes"])
+            if not path.is_file() or path.stat().st_size < committed:
+                raise ShardWriterError(f"{path.name} is shorter than the {committed} bytes the checkpoint committed")
+            self.fh = open(path, "r+b")
+            left = committed
+            while left:
+                chunk = self.fh.read(min(left, 1 << 22))
+                self.hash.update(chunk)
+                left -= len(chunk)
+            if self.hash.hexdigest() != resume["sha256"]:
+                self.fh.close()
+                raise ShardWriterError(f"the first {committed} bytes of {path.name} do not match the checkpoint's sha256: "
+                                       f"the committed validation data was damaged")
+            self.fh.truncate(committed)
+            self.fh.seek(committed)
+            self.tokens, self.docs = int(resume["tokens"]), int(resume["docs"])
+            self.parts, self.part_sha256 = list(resume["parts"]), list(resume["part_sha256"])
         self.meta_path = path.with_name(path.stem + ".doc_meta.parquet")
         self._pq: Any = None
         self._rows: dict[str, list[Any]] = {c: [] for c in DOC_META_COLUMNS}
@@ -487,6 +603,7 @@ class _Stream:
         r["text_sha256"].append(m.text_sha)
         r["shard"].append(self.path.name)
         r["path"].append(m.path)
+        r["pii_redactions"].append(m.pii)
         self.tokens += n_tokens
         self.docs += 1
         if len(r["id"]) >= DOC_META_ROW_GROUP:
@@ -499,10 +616,26 @@ class _Stream:
         if not self._rows["id"]:
             return
         schema = _doc_meta_schema()
-        if self._pq is None:
-            self._pq = pq.ParquetWriter(str(self.meta_path), schema)
-        self._pq.write_table(pa.table({k: self._rows[k] for k in DOC_META_COLUMNS}, schema=schema))
+        table = pa.table({k: self._rows[k] for k in DOC_META_COLUMNS}, schema=schema)
+        if self.segmented:
+            part = self.path.with_name(f"{self.path.stem}.doc_meta.part{len(self.parts):05d}.parquet")
+            pq.write_table(table, str(part))
+            _fsync_path(part)
+            self.parts.append(part.name)
+            self.part_sha256.append(_file_sha256(part))
+        else:
+            if self._pq is None:
+                self._pq = pq.ParquetWriter(str(self.meta_path), schema)
+            self._pq.write_table(table)
         self._rows = {c: [] for c in DOC_META_COLUMNS}
+
+    def checkpoint(self) -> dict[str, Any]:
+        """Make everything added so far durable and return the committed state (segmented streams only)."""
+        self.fh.flush()
+        os.fsync(self.fh.fileno())
+        self._flush()
+        return {"bytes": self.fh.tell(), "tokens": self.tokens, "docs": self.docs, "parts": list(self.parts),
+                "part_sha256": list(self.part_sha256), "sha256": self.hash.hexdigest()}
 
     def close_quietly(self) -> None:
         for closer in (self.fh.close, getattr(self._pq, "close", None)):
@@ -517,7 +650,25 @@ class _Stream:
         os.fsync(self.fh.fileno())
         self.fh.close()
         self._flush()
-        self._pq.close()
+        if self.segmented:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            # Re-cut the parts into the same row groups an unsegmented stream writes (DOC_META_ROW_GROUP rows each), so
+            # a resumed build is byte-identical to an uninterrupted one. Memory: one part plus a carry of < one group.
+            schema = _doc_meta_schema()
+            with pq.ParquetWriter(str(self.meta_path), schema) as out:
+                carry = None
+                for name in self.parts:
+                    t = pq.read_table(str(self.path.with_name(name)), schema=schema)
+                    carry = t if carry is None else pa.concat_tables([carry, t])
+                    while carry.num_rows >= DOC_META_ROW_GROUP:
+                        out.write_table(carry.slice(0, DOC_META_ROW_GROUP))
+                        carry = carry.slice(DOC_META_ROW_GROUP)
+                if carry is not None and carry.num_rows:
+                    out.write_table(carry)
+        else:
+            self._pq.close()
         _finish_doc_meta(self.meta_path)
         return {"filename": self.path.name, "num_tokens": self.tokens, "num_bytes": self.tokens * 2,
                 "sha256": self.hash.hexdigest(), "raw_docs": self.docs, "nonempty_docs": self.docs,
@@ -591,7 +742,8 @@ class FamilyShardWriter:
                  shard_tokens: int = DEFAULT_SHARD_TOKENS, val_frac: float = 0.01,
                  shuffle_buffer: int = 0, shuffle_buffer_tokens: int = DEFAULT_SHUFFLE_BUFFER_TOKENS,
                  seed: int = 1337, split_seed: int = DEFAULT_SPLIT_SEED, generation: Optional[str] = None,
-                 dedup: Any = None) -> None:
+                 dedup: Any = None, min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+                 resume_id: Optional[str] = None) -> None:
         if family not in FAMILIES:
             raise ShardWriterError(f"unknown family {family!r}; expected one of {FAMILIES}")
         self.sources = _validate_sources(sources)
@@ -606,6 +758,10 @@ class FamilyShardWriter:
             raise ShardWriterError("shuffle_buffer must be >= 0 and shuffle_buffer_tokens >= 1")
         if dedup is not None and not callable(getattr(dedup, "seen", None)):
             raise ShardWriterError("dedup must provide seen(doc_id) -> bool")
+        if isinstance(min_free_bytes, bool) or not isinstance(min_free_bytes, int) or min_free_bytes < 0:
+            raise ShardWriterError("min_free_bytes must be a non-negative integer")
+        if resume_id is not None and (not isinstance(resume_id, str) or _RESUME_ID.match(resume_id) is None):
+            raise ShardWriterError("resume_id must be 1 to 64 characters of [A-Za-z0-9_-], starting with a letter or digit")
         if generation is not None:
             _check_generation_name(generation)
             if (Path(family_dir) / GENERATIONS_DIR / generation).exists():
@@ -638,10 +794,13 @@ class FamilyShardWriter:
         self.family_dir = Path(family_dir)
         checked_path(self.family_dir, for_write=True)
         self.family_dir.mkdir(parents=True, exist_ok=True)
+        self.min_free_bytes = int(min_free_bytes)
+        self._check_disk("starting")
         # Relative to the FINAL location generations/<name>: same depth for every name.
         self._tok_rel = relative_tokenizer_dir(self.tokenizer_dir, self.family_dir / GENERATIONS_DIR / "x")
-        self.staging = self.family_dir / f"{STAGING_PREFIX}{uuid.uuid4().hex}"
-        self.staging.mkdir()
+        self._resumable = resume_id is not None
+        self.staging = self.family_dir / (f"{STAGING_PREFIX}resume-{resume_id}" if self._resumable
+                                          else f"{STAGING_PREFIX}{uuid.uuid4().hex}")
         self._rng = random.Random(self.seed)
         self._buffer: list[tuple[np.ndarray, _Meta]] = []
         self._buffer_tokens = 0
@@ -655,10 +814,101 @@ class FamilyShardWriter:
         self._licences: dict[str, dict[str, int]] = {}
         self._state = "open"
         self._failure = ""
+        self._emitted = 0                       # documents emitted (to val or train) so far, replayed ones included
+        self._chain = hashlib.sha256()          # digest chain over (doc_id, text_sha256) of the emitted documents
+        self._skip = 0                          # committed documents the replay must still skip
+        self._expect_digest = ""
+        self.resumed_docs = 0                   # documents a resumed build had already committed
+        self._val_part_files: list[str] = []
+        if self._resumable:
+            self._open_resume()
+        else:
+            self.staging.mkdir()
 
     @property
     def state(self) -> str:
         return self._state
+
+    def _check_disk(self, what: str) -> None:
+        if self.min_free_bytes > 0:
+            free = _free_bytes(self.family_dir)
+            if free < self.min_free_bytes:
+                raise DiskFloorError(f"{free / 1024 ** 3:.1f} GiB free under {self.family_dir} is below the floor of "
+                                     f"{self.min_free_bytes / 1024 ** 3:.1f} GiB (min_free_bytes) while {what}")
+
+    def _fingerprint(self) -> str:
+        cfg = {"family": self.family, "shard_tokens": self.shard_tokens, "val_frac": self.val_frac,
+               "shuffle_buffer": self.shuffle_buffer, "shuffle_buffer_tokens": self.shuffle_buffer_tokens,
+               "seed": self.seed, "split_seed": self.split_seed, "sources": self.sources,
+               "gate_config_sha256": self.gate_config_sha256, "sep": self.sep, "eos": self.eos,
+               "vocab_size": self.vocab_size, "tokenizer_json_sha256": compute_tokenizer_sha256(self.tokenizer_dir),
+               "doc_meta": DOC_META_SCHEMA, "generation": self.generation_name}
+        return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _open_resume(self) -> None:
+        """Fresh start (nothing durable yet) or restore the committed state of an interrupted build."""
+        rp = self.staging / RESUME_NAME
+        if (self.staging / STAGED_MARKER).is_file():
+            raise ShardWriterError(
+                f"{self.staging.name} holds a COMPLETE, verified build whose rename to {GENERATIONS_DIR}/ failed; it is "
+                f"not rebuilt or wiped. Finish it with {self._staging_call()}, then use a new resume_id")
+        if not rp.is_file():
+            shutil.rmtree(self.staging, ignore_errors=True)  # no checkpoint: nothing in here is committed
+            self.staging.mkdir()
+            return
+        st = json.loads(rp.read_text(encoding="utf-8"))
+        if st.get("schema") in _OLD_RESUME_SCHEMAS:
+            raise ShardWriterError(f"{rp} has the old resume schema {st.get('schema')!r} (current {RESUME_SCHEMA!r}); an "
+                                   f"old checkpoint cannot be resumed: remove {self.staging} and rebuild")
+        if st.get("schema") != RESUME_SCHEMA:
+            raise ShardWriterError(f"{rp} has schema {st.get('schema')!r}, expected {RESUME_SCHEMA!r}")
+        if st.get("fingerprint") != self._fingerprint():
+            raise ShardWriterError(f"{self.staging.name} was started with a different configuration (family, shard "
+                                   f"size, split, shuffle, sources, gate config or tokenizer); use another resume_id or "
+                                   f"remove the directory")
+        keep = {RESUME_NAME}
+        for rec in st["train_records"]:
+            for name, digest in ((rec["filename"], rec["sha256"]), (rec["doc_meta"]["filename"], rec["doc_meta"]["sha256"])):
+                require_plain_shard_name(name, rp)
+                f = self.staging / name
+                if not f.is_file() or _file_sha256(f) != digest:
+                    raise ShardWriterError(f"finished shard file {name} does not match the checkpoint in {rp}; remove "
+                                           f"{self.staging} to rebuild from scratch")
+                keep.add(name)
+        val = st.get("val")
+        if val is not None:
+            if len(val["parts"]) != len(val["part_sha256"]):
+                raise ShardWriterError(f"{rp}: validation parts and their digests differ in number")
+            for name, digest in zip(val["parts"], val["part_sha256"]):
+                require_plain_shard_name(name, rp)
+                f = self.staging / name
+                if not f.is_file() or _file_sha256(f) != digest:
+                    raise ShardWriterError(f"validation doc_meta part {name} does not match the checkpoint in {rp}; remove "
+                                           f"{self.staging} to rebuild from scratch")
+            keep.update({"val.bin", *val["parts"]})
+        for p in self.staging.iterdir():  # partial shards, half-finished finalisation, parts past the checkpoint
+            if p.name not in keep:
+                if p.is_dir():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+        if val is not None:
+            self._val = _Stream(self.staging / "val.bin", "val", resume=val)
+        self._train_records = list(st["train_records"])
+        self._train_local_starts = [int(x) for x in st["train_local_starts"]]
+        self._n_val, self._n_train = int(st["n_val"]), int(st["n_train"])
+        self._licences = {k: dict(v) for k, v in st["licences"].items()}
+        self._skip = self.resumed_docs = int(st["emitted"])
+        self._expect_digest = st["emit_digest"]
+
+    def _write_checkpoint(self) -> None:
+        """Called right after a train shard was finished: everything it commits is already on disk."""
+        val = self._val.checkpoint() if self._val is not None else None
+        _write_resume(self.staging, {
+            "schema": RESUME_SCHEMA, "fingerprint": self._fingerprint(), "emitted": self._emitted,
+            "emit_digest": self._chain.hexdigest(), "n_val": self._n_val, "n_train": self._n_train,
+            "train_records": self._train_records, "train_local_starts": self._train_local_starts,
+            "licences": self._licences, "val": val})
 
     def _mark_failed(self, exc: BaseException) -> None:
         """The staged files may no longer match the counters: refuse every later add and make close() abort."""
@@ -716,8 +966,12 @@ class FamilyShardWriter:
             raise ShardWriterError(f"{doc_id}: body contains special ids {bad} (below {NUM_FIXED_SPECIALS}); bodies "
                                    f"must be literal text, the writer adds the only special ids (file_sep, eos)")
         path = record.get("path")
+        pii = record.get("pii_redactions", PII_NOT_RUN)
+        if isinstance(pii, bool) or not isinstance(pii, int) or pii < PII_NOT_RUN:
+            raise ShardWriterError(f"{doc_id}: pii_redactions must be an integer >= {PII_NOT_RUN} (-1 = the PII gate did "
+                                   f"not run on this document), got {pii!r}")
         meta = _Meta(doc_id, record["source_id"], record.get("url") if isinstance(record.get("url"), str) else None,
-                     record["licence"], self.family, path if self.family == CODE_FAMILY and isinstance(path, str) and path else None, text_sha)
+                     record["licence"], self.family, path if self.family == CODE_FAMILY and isinstance(path, str) and path else None, text_sha, pii)
         try:
             dup = self.dedup.seen(doc_id) if self.dedup is not None else False
         except BaseException as exc:
@@ -754,17 +1008,28 @@ class FamilyShardWriter:
         return int.from_bytes(h[:8], "big") / float(1 << 64) < self.val_frac
 
     def _emit(self, arr: np.ndarray, m: _Meta) -> None:
+        link = f"{m.doc_id}\0{m.text_sha}\n".encode("utf-8", "surrogatepass")
+        if self._skip > 0:  # replay of a resumed build: this document is already committed in a finished shard
+            self._chain.update(link)
+            self._emitted += 1
+            self._skip -= 1
+            if self._skip == 0 and self._chain.hexdigest() != self._expect_digest:
+                raise ShardWriterError("input differs from the interrupted build: the replayed documents are not the "
+                                       "ones the finished shards were built from (same order, same texts needed)")
+            return
         raw = arr.astype("<u2", copy=False).tobytes()
         n = int(arr.size)
         if self._is_val(m.doc_id):
             if self._val is None:
-                self._val = _Stream(self.staging / "val.bin", "val")
+                self._check_disk("opening the validation file")
+                self._val = _Stream(self.staging / "val.bin", "val", segmented=self._resumable)
             self._val.add(raw, n, self._n_val, m)
             self._n_val += 1
         else:
             if self._train is not None and self._train.tokens >= self.shard_tokens:
                 self._close_train()
             if self._train is None:
+                self._check_disk("opening a train shard")
                 self._train = _Stream(self.staging / f"train_{len(self._train_records):03d}.bin", "train")
                 self._train_local_starts.append(self._n_train)
             self._train.add(raw, n, self._n_train, m)
@@ -772,11 +1037,15 @@ class FamilyShardWriter:
         lic = self._licences.setdefault(m.licence, {"docs": 0, "tokens": 0})
         lic["docs"] += 1
         lic["tokens"] += n
+        self._chain.update(link)
+        self._emitted += 1
 
-    def _close_train(self) -> None:
+    def _close_train(self, checkpoint: bool = True) -> None:
         assert self._train is not None
         self._train_records.append(self._train.finish())
         self._train = None
+        if checkpoint and self._resumable:
+            self._write_checkpoint()
 
     # ------------------------------------------------------------------ lifecycle
     def abort(self) -> None:
@@ -792,53 +1061,73 @@ class FamilyShardWriter:
         shutil.rmtree(self.staging, ignore_errors=True)
         self._state = "aborted"
 
+    def abandon(self) -> None:
+        """Release the open files and leave the staging directory exactly as it is (what a crash leaves behind).  For a
+        resumable build this keeps the checkpoint for a later writer with the same ``resume_id``.  No-op once the
+        build left staging."""
+        if self._state not in ("open", "failed"):
+            return
+        for s in (self._val, self._train):
+            if s is not None:
+                s.close_quietly()
+        self._val = self._train = None
+        self._buffer = []
+        self._state = "abandoned"
+
     def __enter__(self) -> "FamilyShardWriter":
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._state in ("open", "failed"):
             failure = self._failure if self._state == "failed" else ""
-            self.abort()
+            kept = self._resumable
+            self.abandon() if kept else self.abort()
+            fate = "the checkpoint was kept for resume" if kept else "the staged data was discarded"
             if exc_type is None:
                 if failure:
-                    raise ShardWriterError(f"writer failed ({failure}): nothing was published and the staged data "
-                                           f"was discarded")
-                raise ShardWriterError("writer block exited without close(): nothing was published and the staged "
-                                       "data was discarded")
+                    raise ShardWriterError(f"writer failed ({failure}): nothing was published and {fate}")
+                raise ShardWriterError(f"writer block exited without close(): nothing was published and {fate}")
 
     def close(self) -> dict[str, Any]:
         """Finish the generation, verify it in staging, publish it atomically and return the manifest (plus
         ``_generation``).  A failed writer aborts here and raises."""
         if self._state == "failed":
             failure = self._failure
-            self.abort()
-            raise ShardWriterError(f"writer failed earlier ({failure}): nothing was published and the staged data was "
-                                   f"discarded")
+            kept = self._resumable
+            self.abandon() if kept else self.abort()
+            raise ShardWriterError(f"writer failed earlier ({failure}): nothing was published and "
+                                   f"{'the checkpoint was kept for resume' if kept else 'the staged data was discarded'}")
         if self._state != "open":
             raise ShardWriterError(f"writer is {self._state}")
         try:
             manifest, name = self._finalize()
         except BaseException:
-            self.abort()  # no-op once the build is kept (staged) or the generation directory exists (renamed)
+            # no-op once the build is kept (staged) or the generation directory exists (renamed)
+            self.abandon() if self._resumable else self.abort()
             raise
         self._state = "published"
         return {**manifest, "_generation": name}
 
     def _finalize(self) -> tuple[dict[str, Any], str]:
+        self._check_disk("finishing the build")
         if self.dedup is None:
             keys = np.frombuffer(self._id_keys, dtype=np.uint64)
             if np.unique(keys).size != keys.size:
                 raise ShardWriterError("duplicate (or 64-bit-colliding) document ids: deduplicate by doc_id before writing")
         while self._buffer:
             self._emit(*self._pop_random())
+        if self._skip > 0:
+            raise ShardWriterError(f"replay ended {self._skip} documents before the {self.resumed_docs} already committed "
+                                   f"by the interrupted build: the same input must be fed again from the start")
         if self._val is None or self._n_val == 0:
             raise ShardWriterError(f"the split left no validation documents ({self._n_train} train); raise val_frac "
                                    f"or add documents (verify_manifest needs a non-empty validation set)")
         if self._train is None or self._n_train == 0:
             raise ShardWriterError(f"the split left no training documents ({self._n_val} validation); lower val_frac")
         val_rec = self._val.finish()
+        self._val_part_files = list(self._val.parts)  # includes the part ``finish`` just wrote
         self._val = None
-        self._close_train()
+        self._close_train(checkpoint=False)
         n_val, n_train = self._n_val, self._n_train
         for rec, start in zip(self._train_records, self._train_local_starts):
             rec["doc_range"] = [n_val + start, n_val + start + rec["raw_docs"]]
@@ -877,6 +1166,17 @@ class FamilyShardWriter:
         _fsync_dir(self.staging)
         _verify_generation_dir(self.staging, family=self.family)  # publish_generation's checks; a mismatch publishes nothing
         manifest_sha = _file_sha256(mp)
+        if self._resumable:
+            # Verified. The merged parts are redundant now. resume.json stays until the rename has succeeded, and the
+            # marker tells a later writer with this resume_id that the directory is a finished build (publish_staging),
+            # not something to resume or wipe.
+            # The marker is written and fsynced FIRST: a crash between it and the part deletes still leaves a directory
+            # a rerun recognises as a finished build (publish_staging), never one it would resume or wipe.
+            (self.staging / STAGED_MARKER).write_text(manifest_sha, encoding="utf-8")
+            _fsync_path(self.staging / STAGED_MARKER)
+            _fsync_dir(self.staging)
+            for name in self._val_part_files:
+                _unlink_part(self.staging / name)
         name = self.generation_name or f"gen-{manifest_sha[:16]}"
         gens = self.family_dir / GENERATIONS_DIR
         gens.mkdir(exist_ok=True)
@@ -894,6 +1194,7 @@ class FamilyShardWriter:
                     f"{GENERATIONS_DIR}/{name} ({exc}); finish it later with {self._staging_call(named)} and do not "
                     f"run remove_stale_staging before that") from exc
         self._state = "renamed"  # the generation is complete on disk; abort() must not touch anything now
+        _strip_resume_files(target)
         try:
             _fsync_dir(gens)
             _write_pointer(self.family_dir, name, manifest_sha)

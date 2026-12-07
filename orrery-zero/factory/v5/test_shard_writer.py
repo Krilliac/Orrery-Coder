@@ -24,6 +24,12 @@ FIXED = {"name": "fixed", "dataset_id": "org/fixed", "revision": "c" * 40, "lice
          "licence_url": "https://example.org/cc0", "attribution_text": "Fixed data, CC0."}
 
 
+@pytest.fixture(autouse=True)
+def _plenty_of_disk(monkeypatch):
+    """The writer refuses to run below a 20 GiB free-disk floor (default); these tests are about the data, not the disk."""
+    monkeypatch.setattr(sw, "_free_bytes", lambda _p: 1 << 50)
+
+
 @pytest.fixture(scope="module")
 def no_sep_tok():
     from transformers import PreTrainedTokenizerFast

@@ -1,0 +1,19 @@
+{
+  "schema": "orrery-v5-model-generated-denylist-v1",
+  "note": "Datasets whose rows were written, rewritten, labelled or selected by a model are excluded from the v5 corpus (owner rule: human-written data only; decisions D1-D9 of NATHAN-QUESTIONS-2026-12-06 and the O08-09 finding). A source whose name, dataset_id or file_globs contain one of these patterns is refused by stream_source. Matching folds case and every non-alphanumeric character away on both sides (Open-Code-Instruct, open_code_instruct and OpenCodeInstruct are the same), as a substring of each field.",
+  "entries": [
+    {"pattern": "opencodeinstruct", "reason": "nvidia/OpenCodeInstruct: LLM-generated instruction data (O08-09)"},
+    {"pattern": "self-oss-instruct", "reason": "bigcode/self-oss-instruct-sc2-exec-filter-50k: StarCoder2-generated (O08-09)"},
+    {"pattern": "magicoder", "reason": "ise-uiuc/Magicoder-OSS-Instruct-75K: GPT-3.5-generated (O08-09)"},
+    {"pattern": "oss-instruct", "reason": "OSS-Instruct style sets are model-generated instruction data (O08-09)"},
+    {"pattern": "opc-annealing", "reason": "D1: opc-annealing-corpus mixes in synthetic parts that are not cleanly marked"},
+    {"pattern": "swallow-code", "reason": "D2: swallow-code is Llama-3.3 rewrites"},
+    {"pattern": "opc-sft", "reason": "D3: opc-sft-stage1/2 is teacher SFT data"},
+    {"pattern": "stack-edu", "reason": "D4: Stack-Edu is selected by a Llama3-70B-labelled classifier"},
+    {"pattern": "stack-v3-l2", "reason": "D5: Stack-v3-L2 is selected by a Qwen3-Embedding classifier"},
+    {"pattern": "ultradata-code", "reason": "D5/D6: UltraData-Code L2 is classifier-selected, L3 is LLM-generated exercises"},
+    {"pattern": "davinci-tooldata", "reason": "D7: Davinci-ToolData is a DeepSeek-V4-Pro trajectory dump"},
+    {"pattern": "zgcm", "reason": "D8: ZGCM-Recurloop-Data has no licence and unknown-origin slices"},
+    {"pattern": "midtool-mix", "reason": "D9: MidTool-Mix is probably LLM-synthesized supervision"}
+  ]
+}
