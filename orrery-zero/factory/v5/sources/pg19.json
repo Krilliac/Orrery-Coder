@@ -1,5 +1,11 @@
 {
-  "attribution_text": "PG-19 (DeepMind), built from Project Gutenberg books published before 1919.",
+  "attribution_licence_urls": {},
+  "attribution_notes": "Entry is disabled. The card says Apache-2.0 for the dataset and gives no attribution wording; the registry's licence 'public-domain-us' is an intended label for the books that the card does not state, so it is left unchanged. Project Gutenberg trademark: if the texts are redistributed, references to Project Gutenberg must be removed or the full licence kept (gutenberg.org/policy/license.html).",
+  "attribution_source_urls": [
+    "https://huggingface.co/datasets/deepmind/pg19/blob/4d28bd77e66947ad3835cf78ed7aaeb4dd87ad8b/README.md",
+    "https://www.gutenberg.org/policy/license.html"
+  ],
+  "attribution_text": "PG-19 (deepmind/pg19, revision 4d28bd77e66947ad3835cf78ed7aaeb4dd87ad8b) by DeepMind; the dataset card states Apache License 2.0 for the compilation. Underlying pre-1919 Project Gutenberg books are believed public domain (not confirmed). Cite Rae et al. 2019 (arXiv:1911.05507).",
   "dataset_id": "deepmind/pg19",
   "disabled_reason": "deepmind/pg19 is a loading-script dataset: the Hub repo holds only file-name lists (data/*_files.txt) and pg19.py, the books live in a GCS bucket, and refs/convert/parquet holds no parquet files. The adapter reads Hub files only. Project Gutenberg text is covered by cp_project_gutenberg; enable this entry only after a pinned parquet/jsonl mirror is chosen.",
   "enabled": false,
