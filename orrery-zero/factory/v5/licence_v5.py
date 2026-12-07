@@ -474,11 +474,13 @@ _LONG_SA_COMPACT = ("bysa", "cdlasharing", "agreementsharing", "gnufreedocumenta
 _LONG_COPYLEFT_COMPACT = ("mozilla", "eclipse", "affero", "serversidepublic", "eupl", "europeanunionpublic",
                           "businesssource", "odbl", "opendatabase", "generalpublic", "lessergeneralpublic", "cecill",
                           "opensoftware", "commondevelopmentanddistribution", "reciprocalpublic",
-                          "microsoftreciprocal", "sleepycat", "copyleft", "gnugpl", "gnulgpl", "gnuagpl")
+                          "microsoftreciprocal", "sleepycat", "copyleft", "gnugpl", "gnulgpl", "gnuagpl",
+                          "gnulesser", "gnugeneral", "lgpl", "agpl")
 # Short copyleft ids and "GNU" count only as whole words (optionally followed by a version and "only", "orlater" or
 # "plus": "GPLv3", "OSL-3.0", "GPLv2orlater"), so "Magnus Permissive License" holds no "gnu" and "Oslo" no "osl".
 # "GNU" glued to an id is caught on the compact form instead: "gnugpl", "gnulgpl", "gnuagpl" (copyleft above) and
-# "gnufdl" (share-alike above), so "XGNUGPL" and "GNUFDL" cannot escape the floor.
+# "gnufdl" (share-alike above), so "XGNUGPL" and "GNUFDL" cannot escape the floor; likewise "gnulesser" /
+# "gnugeneral" ("TheGNULesserGPL") and a glued "lgpl" / "agpl" ("XLGPLv3", "XAGPL").
 _LONG_COPYLEFT_WORD = re.compile(
     r"(?<![a-z0-9])(gnu|[al]?gpl|osl|cddl|rpl|ms[\s_-]?rl|cecill)(?:v?\d[\d.]*)?(?:only|orlater|plus)?(?![a-z])")
 _LONG_RESTRICT_COMPACT = ("commercial", "personaluse", "researchonly", "researchuseonly")

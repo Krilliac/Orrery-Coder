@@ -694,8 +694,9 @@ _SQL_EXPR_MAX_TOKENS = 6
 # headings have them): an operator or "*", a ";" terminator, a call "count(", a dotted name "u.id" (two or more
 # characters after the dot, so "D.C" is not one), a snake_case name or a variable or parameter ("@t", "$1"); or, on
 # its words, a clause pair such as "group by" / "order by" / "primary key" / "not null", a join or a values list; in
-# a create statement also a column type ("id integer").
-_SQL_EVIDENCE = re.compile(r"[=*;<>]|\w\(|[A-Za-z_]\w*\.[A-Za-z_]\w|[A-Za-z0-9]_[A-Za-z0-9]|@[A-Za-z_]|\$\d")
+# a create statement also a column type ("id integer"). The dotted name starts only at a word start ("(?<!\w)"),
+# so a long word run without a dot is scanned once, not once per letter (linear on "values (0x<60k hex>)").
+_SQL_EVIDENCE = re.compile(r"[=*;<>]|\w\(|(?<!\w)[A-Za-z_]\w*\.[A-Za-z_]\w|[A-Za-z0-9]_[A-Za-z0-9]|@[A-Za-z_]|\$\d")
 _SQL_EVIDENCE_WORDS = re.compile(r"\b(?:(?:group|order|partition)\s+by|primary\s+key|not\s+null|join|values"
                                  r"|references)\b")
 _SQL_CREATE_WORDS = re.compile(_SQL_EVIDENCE_WORDS.pattern + r"|\b(?:int|integer|bigint|smallint|serial|varchar|char"

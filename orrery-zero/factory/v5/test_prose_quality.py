@@ -3238,6 +3238,20 @@ def test_lane_c3_long_dotted_lines_are_scored_in_linear_time():
     assert time.perf_counter() - t0 < 2.0
 
 
+def test_lane_c3_sql_evidence_is_linear_on_long_word_runs():
+    import time
+    ex = prof("qa")["exempt"]
+    hexrun = "0x" + "a1b2c3d4" * 7500  # 60k word characters with no dot: d94f67f took about 6 s here
+    doc = NL.join(["How do I store a blob in this table?", "", "insert into blobs", "values (" + hexrun + ")", ""])
+    words = NL.join(["select " + "a" * 40000, "from t", ""])  # one 40k identifier: ~3.5 s at d94f67f
+    t0 = time.perf_counter()
+    pq.split_exempt(doc, ex)
+    pq.split_exempt(words, ex)
+    assert time.perf_counter() - t0 < 1.0
+    assert pq._SQL_EVIDENCE.search("select u.id from users u") is not None  # a dotted name still counts
+    assert pq._SQL_EVIDENCE.search("count(x)") is not None
+
+
 def test_lane_c3_fixture_has_no_copied_stdlib_text():
     src = _c2_stdlib_source()
     assert 150 <= len(src.splitlines()) <= 220
@@ -3255,7 +3269,8 @@ def test_lane_c3_fixture_has_no_copied_stdlib_text():
     # "GNU" glued to an id (the classifier reads these as unknown, so only the floor refuses them)
     ("GNUFDL", "MIT"), ("GNUFDL 1.3", "MIT"), ("XGNUGPL", "MIT"), ("TheGNUGPLv3", "MIT"), ("ProjectGNUGPL", "MIT"),
     ("GNULGPL Terms", "MIT"), ("GNUAGPL Terms", "MIT"), ("GNUFDL", "CC-BY-4.0"),
-    ("MS_RL Terms", "MIT"), ("GPLv2orlater", "MIT"), ("GPLv2only License", "MIT"), ("LGPLv2.1plus Terms", "MIT")])
+    ("MS_RL Terms", "MIT"), ("GPLv2orlater", "MIT"), ("GPLv2only License", "MIT"), ("LGPLv2.1plus Terms", "MIT"),
+    ("TheGNULesserGPL", "MIT"), ("ProjectGNUGeneralPublic", "MIT"), ("XLGPLv3", "MIT"), ("XAGPL", "MIT")])
 def test_lane_c3_long_names_with_new_copyleft_or_restrictive_markers_are_refused(name, target):
     raw = _policy_raw()
     raw["long_names"][name] = target
