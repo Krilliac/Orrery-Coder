@@ -15,12 +15,15 @@ them is raised; no file is written then.  Problems:
   * a document whose family differs from the manifest's, or whose licence differs from its source's fixed licence;
   * a document whose licence is not admitted by ``licence_v5`` (decision other than ``allow``: unknown / empty,
     copyleft, NC/ND), classified as ``code`` for the code family and as ``text`` for every other family;
-  * an admitted licence that requires attribution but has no attribution text (manifest source, registry spec or
-    overrides file) or no licence URL (in the registry's ``attribution_licence_urls``, inside the licence string, on a
-    fixed-licence source, derivable from a CC / GFDL / ODC-By id or a canonical-case SPDX id of the v5 policy's
-    ``permissive_ids``, or in the overrides file), or a document of such a licence that carries no ``url``;
-  * a licence made of several terms (``A AND B``) of which one has no licence URL (every term is listed, none is
-    dropped in favour of a URL found elsewhere in the string);
+  * an admitted licence that requires attribution but has no visible attribution text (manifest source, registry spec
+    or overrides file; zero-width, BOM, Hangul-filler or blank-Braille-only text counts as none), or a term of it that
+    requires attribution but has no licence URL, or a document of such a licence that carries no ``url``;
+  * a licence policy decision whose per-term structure (``LicenceDecision.terms``) does not match its class and
+    obligations (a drift tripwire: the notice is never compiled from a decision it cannot explain);
+  * a curated licence URL (overrides, registry ``attribution_licence_urls``, a fixed-licence ``licence_url``) that is
+    not a plain http(s) URL with a DNS host name, that names another licence than the term it is keyed to, or that
+    differs from the term's canonical URL (unless it comes from ``licence_urls_noncanonical``); an overrides or registry
+    key that names a whole multi-term licence label instead of one of its terms;
   * a registry entry that disagrees with the manifest on dataset id, revision or fixed licence, or an explicit
     ``--sources`` directory that does not exist;
   * a manifest whose shard dtype is not uint16;
@@ -36,41 +39,70 @@ byte count exists to report.
 
 Determinism.  Families follow ``shard_writer.FAMILIES`` order, sources and licences are sorted, paths are never printed
 and there is no timestamp unless ``generated_for`` (a release label) is passed.  Identical input gives byte-identical
-output (LF, UTF-8 without BOM, NFC; control and format characters other than the newline are removed, so contributor
-names with accents are kept).  The source files themselves stay ASCII.
+output (LF, UTF-8 without BOM, NFC; control and format characters other than the newline are removed, except a ZWNJ /
+ZWJ inside a word, so contributor names with accents are kept).  The source files themselves stay ASCII.  The compiled
+text is checked with ``orrery.release_notice.check_notice_structure`` (the release gate's own check) before it is
+returned or written.
+
+Licences.  What a row shows is exactly ``LicencePolicyV5.decide(label).terms``: the policy's own list of the licences
+of the elected alternative, never a second parse of the raw label (an unelected OR alternative is never shown).  Each
+term is shown with its class and its canonical licence URL: the CC URL it was read from, else one derived from its
+exact id (CC, GFDL, ODC-By, CC0, PDM, PDDL, Unlicense, spdx.org for a permissive id).  A row of several terms is shown
+as ``A AND B`` with one line per term, and the required attribution has one line per term that needs it, worded by
+that term's class.  Rows of one source that resolve to the same terms (``mit`` and ``MIT``) are merged.
+
+Curated URLs.  A term without an exact id (``CCBY``, the ``gfdl`` tag) needs a curated URL; the first hit of
+overrides ``licence_urls_noncanonical``, overrides ``licence_urls``, registry ``attribution_licence_urls`` and (single
+term, fixed-licence source only) the source's ``licence_url`` is used, keyed by the exact row label or the term text
+for a single-term row and by the term text only for a multi-term row.  A curated URL must pass ``url_problem``, must
+not name another licence (it is classified like a label: a CC URL of another family or version, or an NC URL, is
+refused) and must equal the canonical URL when one exists (compared with ``url_key``); the canonical URL is printed.
+Only ``licence_urls_noncanonical`` may print another URL for a term that has a canonical one.  A cp_* ``licence_url``
+is the Hugging Face dataset page, never a licence link.
 
 Registry.  Per source the registry supplies ``attribution_text`` (it wins over the manifest copy) and
-``attribution_licence_urls`` (exact row licence label -> licence URL).  A cp_* ``licence_url`` is the Hugging Face
-dataset page, never a licence link: it is used as a link only for a fixed-licence source.  URL order per licence
-string: overrides file, registry ``attribution_licence_urls``, then the URL derived from the string / elected term.
+``attribution_licence_urls`` (licence label or term text -> licence URL).
 
-``--overrides FILE`` (JSON, optional): ``{"licence_urls": {"<licence string>": "<url>"}, "attribution_text":
-{"<source name>": "<text>"}}`` for values the registry does not carry yet.  Overrides win over manifest and registry.
+``--overrides FILE`` (JSON, optional): ``{"licence_urls": {"<label or term>": "<url>"}, "licence_urls_noncanonical":
+{"<label or term>": "<url>"}, "attribution_text": {"<source name>": "<text>"}}`` for values the registry does not carry
+yet.  Overrides win over manifest and registry.  Every URL value is checked with ``url_problem`` when the file is read.
+
+Thread affinity: none.  Module state is constants only; every function works on its own arguments.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import functools
 import re
 import sys
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from . import shard_writer as sw
-from .licence_v5 import LicencePolicyV5
+from . import shard_writer as sw  # also puts the repository root on sys.path, for the shared orrery package below
+from .licence_v5 import _ORDER, LicenceDecision, LicencePolicyV5, LicenceTerm
 from .stream_source import SpecError, default_sources_dir, load_registry
+from orrery.release_notice import (  # noqa: E402  (format shared with the push_to_hf release gate)
+    NOTICE_SCHEMA, NOTICE_SCHEMA_LINE, NOTICE_TITLE, check_notice_structure, has_visible)
 
-NOTICE_SCHEMA = "orrery-v5-notice-v1"
 NOTICE_NAME = "NOTICE.md"
 MAX_EXAMPLES = 3
 BATCH_ROWS = 65536
-_URL = re.compile(r"https?://[^\s<>\"']+")
-_CC_ID = re.compile(r"cc-by(-sa)?-(1\.0|2\.0|2\.5|3\.0|4\.0)\Z")
-_GFDL_ID = re.compile(r"gfdl-(1\.[123])(?:-(?:no-)?invariants)?(?:-(?:only|or-later))?\Z")
-_AND = re.compile(r"\s+and\s+")
-_CC_URL_ID = re.compile(r"creativecommons\.org/(licenses|publicdomain)/([a-z0-9-]+)/(\d\.\d)", re.I)
+_OVERRIDE_KEYS = ("licence_urls", "licence_urls_noncanonical", "attribution_text")
+_NONCANONICAL = "overrides licence_urls_noncanonical"
+# A URL may hold only these characters (RFC 3986 unreserved, reserved minus quotes and parentheses, and "%").
+_URL_OK = re.compile(r"[A-Za-z0-9\-._~:/?#@!$&*+,;=%]+")
+# A dotted DNS name whose last label (the TLD) starts with a letter: no localhost, no IPv4/IPv6 literal.
+_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
+_CC_TAIL = re.compile(r"/(?:legalcode|deed)(?:\.[a-z]{2}(?:[-_][a-z]{2,4})?)?\Z")
+# Canonical licence pages of the exact ids that are neither CC licences nor GFDL nor permissive SPDX ids.
+_STATIC_URLS = {"ODC-By-1.0": "https://opendatacommons.org/licenses/by/1-0/",
+                "PDDL-1.0": "https://opendatacommons.org/licenses/pddl/1-0/",
+                "CC0-1.0": "https://creativecommons.org/publicdomain/zero/1.0/",
+                "CC-PDM-1.0": "https://creativecommons.org/publicdomain/mark/1.0/",
+                "Unlicense": "https://spdx.org/licenses/Unlicense.html"}
+_JOINERS = frozenset({"\u200c", "\u200d"})  # ZWNJ, ZWJ: kept between two letters/marks (Persian, Indic scripts)
 _CLASS_LABEL = {"public_domain": "public domain", "attribution": "attribution required",
                 "permissive": "permissive, notice kept", "share_alike_text": "share-alike text, attribution required"}
 
@@ -104,14 +136,32 @@ class _Problems:
 
 
 def _clean(s: str) -> str:
-    """NFC-normalise ``s`` and drop control (Cc), format (Cf, e.g. zero-width, bidi) and surrogate (Cs) characters.
-    The notice is UTF-8 text, so accented contributor names are kept; no character can hide or reorder text."""
-    kept = "".join(c for c in unicodedata.normalize("NFC", s) if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
-    return unicodedata.normalize("NFC", kept)
+    """NFC-normalise ``s`` and drop control (Cc), format (Cf, e.g. zero-width, bidi) and surrogate (Cs) characters,
+    except a ZWNJ / ZWJ (U+200C / U+200D) that stands between two kept letters or marks (L*, M*): there it is part of
+    the spelling (Persian "mi-khaham" is written with a ZWNJ). The notice is UTF-8 text, so accented contributor names
+    are kept; no character can hide or reorder text. Note: NFC also rewrites CJK compatibility ideographs to their
+    unified form (U+F900 becomes U+8C48), as every NFC normaliser does. Pure; linear in ``len(s)``."""
+    base = [c for c in unicodedata.normalize("NFC", s)
+            if c in _JOINERS or unicodedata.category(c) not in ("Cc", "Cf", "Cs")]
+
+    def word(c: str) -> bool:
+        return unicodedata.category(c)[0] in "LM"
+
+    kept = [c for i, c in enumerate(base)
+            if c not in _JOINERS or (0 < i < len(base) - 1 and word(base[i - 1]) and word(base[i + 1]))]
+    return unicodedata.normalize("NFC", "".join(kept))
 
 
 def _one_line(s: str) -> str:
     return _clean(" ".join(str(s).split())).strip()
+
+
+def _visible_line(raw: Any) -> str:
+    """``raw`` as one clean line when it is a string that still shows a visible character after cleaning, else ''."""
+    if not isinstance(raw, str):
+        return ""
+    line = _one_line(raw)
+    return line if has_visible(line) else ""
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -152,7 +202,7 @@ class _Source:
         self.revision: str = entry["revision"]
         self.fixed_licence: Optional[str] = entry.get("licence")
         self.licence_url: str = entry.get("licence_url") or ""
-        self.attribution: str = (entry.get("attribution_text") or "").strip()
+        self.attribution: str = _visible_line(entry.get("attribution_text"))  # '' when nothing visible
         self.page_url: str = "" if self.fixed_licence is not None else self.licence_url
         # exact row licence label -> licence URL, from the registry's attribution_licence_urls
         self.reg_urls: dict[str, str] = {}
@@ -198,7 +248,7 @@ def _read_generation(gen: Path, policy: LicencePolicyV5, problems: _Problems,
         if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]:
             entries[entry["name"]] = entry
             for key in ("dataset_id", "revision"):
-                if not isinstance(entry.get(key), str) or not entry[key]:
+                if not isinstance(entry.get(key), str) or not has_visible(entry[key]):
                     problems.add(f"{family}/{gen.name}: source {entry['name']!r} has no {key}")
     if not entries:
         problems.add(f"{family}/{gen.name}: the manifest lists no sources")
@@ -293,40 +343,12 @@ def _fold_batch(batch: Any, family: str, kind: str, gen: Path, entries: Mapping[
 
 
 # --------------------------------------------------------------------------------------------------------------
-# licence ids and URLs
+# licence ids and URLs (from the policy's terms only)
 # --------------------------------------------------------------------------------------------------------------
-@functools.lru_cache(maxsize=1)
-def _default_policy() -> LicencePolicyV5:
-    return LicencePolicyV5.load()
-
-
-def _spdx_canonical(policy: Optional[LicencePolicyV5]) -> dict[str, str]:
-    """Lower-case -> canonical-case SPDX id, from the policy's ``permissive_ids`` (the list ``decide`` admits)."""
-    raw = (policy or _default_policy()).raw
-    return {str(x).lower(): str(x) for x in raw.get("permissive_ids", [])}
-
-
-def licence_id(raw: str, elected: str, policy: Optional[LicencePolicyV5] = None) -> str:
-    """A short licence id for display: from a CC URL inside the string, else from the elected term (canonical case for
-    a permissive SPDX id), else the string."""
-    m = _CC_URL_ID.search(raw)
-    if m:
-        kind, code, ver = m.group(1).lower(), m.group(2).lower(), m.group(3)
-        if kind == "publicdomain":
-            return "CC0-1.0" if code == "zero" else "CC-PDM-1.0"
-        return f"CC-{code.upper()}-{ver}"
-    e = elected.strip()
-    if _CC_ID.match(e):
-        return e.upper()
-    m2 = _GFDL_ID.match(e)
-    if m2:
-        return "GFDL-" + e[len("gfdl-"):]
-    if e in ("cc0-1.0", "odc-by-1.0"):
-        return {"cc0-1.0": "CC0-1.0", "odc-by-1.0": "ODC-By-1.0"}[e]
-    canon = _spdx_canonical(policy).get(e.lower())
-    if canon:
-        return canon
-    return _one_line(raw)
+def display_id(t: LicenceTerm) -> str:
+    """The id shown for a term: its exact id, else its text with whitespace folded, plus `` WITH <exception>``."""
+    base = t.licence_id or " ".join(t.text.split())
+    return f"{base} WITH {t.exception}" if t.exception else base
 
 
 def _gfdl_url(version: str) -> str:
@@ -336,79 +358,150 @@ def _gfdl_url(version: str) -> str:
     return f"https://www.gnu.org/licenses/old-licenses/fdl-{version}.html"
 
 
-def _term_url(term: str, policy: Optional[LicencePolicyV5]) -> str:
-    """A licence URL for one elected term (a CC / GFDL / ODC-By / CC0 id, a canonical-case SPDX id or a URL), else ''."""
-    e = term.strip()
-    if _URL.fullmatch(e):
-        return e.rstrip(".,;)")
-    mc = _CC_ID.match(e)
-    if mc:
-        return f"https://creativecommons.org/licenses/{'by-sa' if mc.group(1) else 'by'}/{mc.group(2)}/"
-    mg = _GFDL_ID.match(e)
-    if mg:
-        return _gfdl_url(mg.group(1))
-    if e == "odc-by-1.0":
-        return "https://opendatacommons.org/licenses/by/1-0/"
-    if e == "cc0-1.0":
-        return "https://creativecommons.org/publicdomain/zero/1.0/"
-    canon = _spdx_canonical(policy).get(e.lower())
-    if canon:  # only the canonical case exists on spdx.org; an id outside permissive_ids gets no URL (fail closed)
-        return f"https://spdx.org/licenses/{canon}.html"
+def canonical_url(t: LicenceTerm) -> str:
+    """The canonical licence URL of a term, or '' when the term states no exact id: the CC URL it was read from; else
+    from its id: the CC licence page, the GNU FDL page of its version, a fixed page (ODC-By, PDDL, CC0, PDM,
+    Unlicense) or the spdx.org page of a permissive id (the id is in the policy's own case). Pure."""
+    if t.url:
+        return t.url
+    i = t.licence_id
+    if not i:
+        return ""
+    if t.family in ("cc-by", "cc-by-sa"):
+        return f"https://creativecommons.org/licenses/{t.family[len('cc-'):]}/{i.rsplit('-', 1)[1]}/"
+    if t.family == "gfdl":
+        return _gfdl_url(i[len("GFDL-"):len("GFDL-") + 3])
+    if i in _STATIC_URLS:
+        return _STATIC_URLS[i]
+    if t.cls == "permissive":
+        return f"https://spdx.org/licenses/{i}.html"
     return ""
 
 
-def derive_licence_url(raw: str, elected: str, cls: str, policy: Optional[LicencePolicyV5] = None) -> str:
-    """A licence URL for ``raw``: one inside the string, else derived from the elected CC / GFDL / ODC-By / SPDX id
-    (canonical case from the policy's ``permissive_ids``); '' if none. ``cls`` is kept for callers; not needed."""
-    m = _URL.search(raw)
-    if m:
-        return m.group(0).rstrip(".,;)")
-    return _term_url(elected, policy)
+def url_problem(u: Any) -> Optional[str]:
+    """Why ``u`` is not a usable licence link, or None. It must be a string of URL-safe ASCII characters only (no
+    whitespace, quotes or invisible characters), parse (port included), use http or https, carry no user info and
+    name a dotted DNS host whose top-level label starts with a letter (no localhost, no IP literal). Pure."""
+    if not isinstance(u, str) or not u:
+        return "is empty"
+    if not _URL_OK.fullmatch(u):
+        return "holds whitespace, a non-ASCII or an unsafe character"
+    try:
+        p = urllib.parse.urlsplit(u)
+        host = p.hostname or ""
+        p.port  # noqa: B018 - raises ValueError for a malformed port
+    except ValueError:
+        return "is not a URL"
+    if p.scheme not in ("http", "https"):
+        return "is not an http(s) URL"
+    if p.username is not None or p.password is not None or not _HOST.fullmatch(host.lower()):
+        return "has no plain host name"
+    return None
 
 
-def _classes(d: Any) -> set[str]:
-    return {d.cls, *d.obligations}
+def url_key(u: str) -> tuple[str, str, str, str]:
+    """Comparison key of a licence URL: host lower case without ``www.``, path without a trailing ``/``, query and
+    fragment kept, scheme ignored. On creativecommons.org a ``/legalcode`` or ``/deed[.xx]`` tail is dropped and ``_``
+    reads as ``-`` (the classifier's own reading of a CC URL). Call only on a URL that passed ``url_problem``."""
+    p = urllib.parse.urlsplit(u)
+    host = (p.hostname or "").lower()
+    host = host[len("www."):] if host.startswith("www.") else host
+    path = p.path.rstrip("/")
+    if host == "creativecommons.org":
+        path = _CC_TAIL.sub("", path.lower()).rstrip("/").replace("_", "-")
+    return host, path, p.query, p.fragment
 
 
-def split_terms(elected: str, policy: Optional[LicencePolicyV5] = None, kind: str = "text") -> list[str]:
-    """The terms of an elected expression: its AND-joined parts, a URL standing beside other text being a term of its
-    own. Text that only restates the URL's licence ("Creative Commons - Attribution - <CC-BY URL>") adds no term, the
-    same rule the policy applies; "MIT <CC-BY URL>" is two terms. Explicit ``A AND <URL>`` is always two terms."""
-    pol = policy or _default_policy()
-    terms: list[str] = []
-    for part in _AND.split(f" {elected.strip()} "):
-        part = part.strip()
-        urls = [u.rstrip(".,;)") for u in _URL.findall(part)]
-        rest = _URL.sub(" ", part).strip(" -:,;()")
-        if not urls:
-            if rest:
-                terms.append(rest)
-            continue
-        if rest:
-            dr, du = pol.decide(rest, kind), pol.decide(urls[0], kind)
-            if not (dr.decision == "allow" and _classes(dr) <= _classes(du)):
-                terms.append(rest)
-        terms.extend(urls)
-    return terms
+def _drift(d: LicenceDecision, allow_classes: frozenset[str]) -> str:
+    """'' when the decision's terms explain it (non-empty; their classes are exactly the obligations, all allowed, and
+    the worst of them is the decision's class); else the reason. Guards the notice against a policy change that
+    breaks the term structure: such a row is an error, never shown from a guess."""
+    classes = {t.cls for t in d.terms}
+    if (d.terms and classes == set(d.obligations) and classes <= allow_classes
+            and max(classes, key=_ORDER.index) == d.cls):
+        return ""
+    shown = [f"{display_id(t)} ({t.cls})" for t in d.terms]
+    return (f"licence policy terms {shown} do not match its decision (class {d.cls}, obligations "
+            f"{list(d.obligations)}); the notice cannot be compiled from it")
+
+
+def _resolve_terms(lic: str, d: LicenceDecision, src: "_Source", kind: str, policy: LicencePolicyV5,
+                   over: Mapping[str, str], over_noncanon: Mapping[str, str], where: str,
+                   problems: "_Problems") -> list[dict[str, Any]]:
+    """One ``{id, cls, url, needs}`` per term of ``d.terms`` (see "Curated URLs" in the module docstring). Problems are
+    added, never raised. Pure apart from ``problems``; the returned dicts are new and owned by the caller."""
+    terms = d.terms
+    single = len(terms) == 1
+    maps = ((over_noncanon, _NONCANONICAL), (over, "overrides licence_urls"),
+            (src.reg_urls, "registry attribution_licence_urls"))
+    if not single and lic not in {t.text for t in terms}:
+        for m, name in maps:
+            if lic in m:
+                problems.add(f"{where}: {name} key {lic!r} names a licence of {len(terms)} terms; key each term "
+                             f"instead: {[t.text for t in terms]}")
+    out: list[dict[str, Any]] = []
+    for t in terms:
+        curated = origin = ""
+        keys = (lic, t.text) if single else (t.text,)
+        for m, name in maps:
+            hit = next((k for k in keys if k in m), None)
+            if hit is not None:
+                curated, origin = m[hit], name
+                break
+        if not origin and single and src.fixed_licence is not None and src.fixed_licence == lic and src.licence_url:
+            curated, origin = src.licence_url, "source licence_url"
+        derived = canonical_url(t)
+        url = derived
+        if origin:
+            bad = url_problem(curated)
+            if bad is not None:
+                problems.add(f"{where}: {origin} URL {curated!r} for term {t.text!r} {bad}")
+            else:
+                named = [x for x in policy.decide(curated, kind).terms if x.cls != "unknown"]
+                if named and not (len(named) == 1 and named[0].family == t.family
+                                  and (not t.licence_id or not named[0].licence_id
+                                       or named[0].licence_id == t.licence_id)):
+                    problems.add(f"{where}: {origin} URL {curated!r} names "
+                                 f"{' AND '.join(display_id(x) for x in named)}, not {display_id(t)}")
+                elif derived and url_key(curated) != url_key(derived):
+                    if origin == _NONCANONICAL:
+                        url = curated
+                    else:
+                        problems.add(f"{where}: {origin} URL {curated!r} for {display_id(t)} differs from the "
+                                     f"canonical {derived!r}")
+                elif not derived:
+                    url = curated
+        needs = bool(policy.raw["classes"][t.cls]["attribution_required"])
+        if needs and not url:
+            problems.add(f"{where} requires attribution but has no licence URL for term {t.text!r} (add overrides "
+                         f"licence_urls[{json.dumps(t.text)}])")
+        out.append({"id": display_id(t), "cls": t.cls, "url": url, "needs": needs})
+    return out
 
 
 # --------------------------------------------------------------------------------------------------------------
 # compile
 # --------------------------------------------------------------------------------------------------------------
-def _load_overrides(path: Optional[Path | str]) -> tuple[dict[str, str], dict[str, str]]:
+def _load_overrides(path: Optional[Path | str]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """(licence_urls, licence_urls_noncanonical, attribution_text) of an overrides file; empty maps without one. Every
+    URL value of both URL maps must pass ``url_problem`` (``AttributionError`` naming each bad value otherwise)."""
     if path is None:
-        return {}, {}
+        return {}, {}, {}
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    extra = set(data) - {"licence_urls", "attribution_text"} if isinstance(data, dict) else {"<not an object>"}
+    extra = set(data) - set(_OVERRIDE_KEYS) if isinstance(data, dict) else {"<not an object>"}
     if extra:
         raise AttributionError(f"overrides file has unknown keys {sorted(extra)}")
-    out = []
-    for key in ("licence_urls", "attribution_text"):
+    out: dict[str, dict[str, str]] = {}
+    for key in _OVERRIDE_KEYS:
         m = data.get(key, {})
         if not isinstance(m, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in m.items()):
             raise AttributionError(f"overrides {key!r} must map strings to strings")
-        out.append(dict(m))
-    return out[0], out[1]
+        out[key] = dict(m)
+    bad = [f"overrides {key}[{k!r}] URL {v!r} {why}" for key in _OVERRIDE_KEYS[:2]
+           for k, v in sorted(out[key].items()) if (why := url_problem(v)) is not None]
+    if bad:
+        raise AttributionError("overrides file has unusable licence URLs:\n  - " + "\n  - ".join(bad))
+    return out["licence_urls"], out["licence_urls_noncanonical"], out["attribution_text"]
 
 
 def _registry_url_maps(directory: Path, problems: _Problems) -> dict[str, dict[str, str]]:
@@ -423,7 +516,7 @@ def _registry_url_maps(directory: Path, problems: _Problems) -> dict[str, dict[s
             continue
         urls = data.get("attribution_licence_urls", {})
         if not isinstance(urls, dict) or not all(
-                isinstance(k, str) and isinstance(v, str) and v.startswith(("http://", "https://"))
+                isinstance(k, str) and url_problem(v) is None
                 for k, v in urls.items()):
             problems.add(f"registry {path.name}: attribution_licence_urls must map licence labels to http(s) URLs")
             continue
@@ -451,16 +544,18 @@ def _merge_registry(sources: Mapping[tuple[str, str], _Source], sources_dir: Opt
                 problems.add(f"{family}: source {name!r} is {src.dataset_id}@{src.revision} (licence "
                              f"{src.fixed_licence!r}) in the manifest but {spec.dataset_id}@{spec.revision} (licence "
                              f"{spec.licence!r}) in the registry")
-            if spec.attribution_text.strip():
-                src.attribution = spec.attribution_text.strip()
+            reg_text = _visible_line(spec.attribution_text)
+            if reg_text:
+                src.attribution = reg_text
             # licence_url is a licence link only for a fixed-licence source; on a cp_* entry it is the dataset page
             if spec.licence is not None and spec.licence_url and not src.licence_url:
                 src.licence_url = spec.licence_url
             if not src.page_url and spec.licence is None and spec.licence_url:
                 src.page_url = spec.licence_url
             src.reg_urls = dict(url_maps.get(name, {}))
-        if name in attribution_over and attribution_over[name].strip():
-            src.attribution = attribution_over[name].strip()
+        over_text = _visible_line(attribution_over.get(name))
+        if over_text:
+            src.attribution = over_text
 
 
 def compile_attribution(manifest_paths: Sequence[Path | str], *, sources_dir: Optional[Path | str] = None,
@@ -468,7 +563,7 @@ def compile_attribution(manifest_paths: Sequence[Path | str], *, sources_dir: Op
                         generated_for: Optional[str] = None) -> str:
     """The NOTICE.md text for the given generations. Raises ``AttributionError`` listing every problem (fail closed)."""
     policy = policy or LicencePolicyV5.load()
-    licence_urls, attribution_over = _load_overrides(overrides)
+    licence_urls, noncanonical_urls, attribution_over = _load_overrides(overrides)
     problems = _Problems()
     sources: dict[tuple[str, str], _Source] = {}
     gens_seen: dict[str, dict[str, str]] = {}
@@ -476,51 +571,48 @@ def compile_attribution(manifest_paths: Sequence[Path | str], *, sources_dir: Op
         _read_generation(gen, policy, problems, sources, gens_seen)
     _merge_registry(sources, sources_dir, attribution_over, problems)
 
-    # Per-licence obligations, resolved once per (source, licence string).
+    # Per-licence terms, resolved once per (source, licence string); rows that resolve to the same terms are merged.
+    allow_classes = frozenset(c for c, e in policy.raw["classes"].items() if e["decision"] == "allow")
     rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for key in sorted(sources, key=lambda k: (sw.FAMILIES.index(k[0]), k[1])):
         src = sources[key]
+        kind = "code" if src.family == sw.CODE_FAMILY else "text"
+        merged: dict[tuple[tuple[str, str, str], ...], dict[str, Any]] = {}
         for lic in sorted(src.licences):
-            kind = "code" if src.family == sw.CODE_FAMILY else "text"
             d = policy.decide(lic, kind)
-            needs = d.attribution_required
             where = f"{src.family}: source {src.name!r} licence {lic!r}"
-            curated = licence_urls.get(lic) or src.reg_urls.get(lic) or ""
-            terms = split_terms(d.elected, policy, kind)
-            if len(terms) > 1:
-                # Every term is listed; a URL or id found elsewhere in the string never replaces the parsed terms.
-                ids, urls, missing = [], [], []
-                for term in terms:
-                    t_url = _term_url(term, policy)
-                    ids.append(licence_id(term, term, policy))
-                    if t_url and t_url not in urls:
-                        urls.append(t_url)
-                    if not t_url and policy.decide(term, kind).attribution_required:
-                        missing.append(term)
-                disp_id = " AND ".join(ids)
-                url = curated or ("; ".join(urls) if not missing else "")
-                if needs and not curated and missing:
-                    problems.add(f"{where} requires attribution but has no licence URL for term(s) "
-                                 f"{', '.join(repr(t) for t in missing)}")
-            else:
-                url = curated or derive_licence_url(lic, d.elected, d.cls, policy)
-                if not url and src.fixed_licence is not None and src.fixed_licence == lic:
-                    url = src.licence_url
-                disp_id = licence_id(lic, d.elected, policy)
-                if needs and not url:
-                    problems.add(f"{where} requires attribution but no licence URL is available")
-            if needs and not src.attribution:
+            drift = _drift(d, allow_classes)
+            if drift:
+                problems.add(f"{where}: {drift}")
+                continue
+            terms = _resolve_terms(lic, d, src, kind, policy, licence_urls, noncanonical_urls, where, problems)
+            if any(t["needs"] for t in terms) and not has_visible(src.attribution):
                 problems.add(f"{where} requires attribution but no attribution text is available (manifest source, "
                              f"registry spec or overrides)")
             docs, toks = src.licences[lic]
-            rows.setdefault(key, []).append({"raw": lic, "id": disp_id, "cls": d.cls, "url": url,
-                                             "needs": needs, "obl": d.obligations, "docs": docs, "tokens": toks})
+            same = tuple((t["id"], t["cls"], t["url"]) for t in terms)
+            row = merged.get(same)
+            if row is None:
+                merged[same] = {"terms": terms, "docs": docs, "tokens": toks}
+            else:
+                row["docs"] += docs
+                row["tokens"] += toks
+        rows[key] = list(merged.values())
     if not sources:
         problems.add("no sources found in the given manifests")
     if problems:
         lines = problems.lines()
         raise AttributionError(f"cannot compile {NOTICE_NAME}: {len(lines)} problem(s)\n  - " + "\n  - ".join(lines))
-    return _render(sources, rows, gens_seen, generated_for)
+    return _self_checked(_render(sources, rows, gens_seen, generated_for))
+
+
+def _self_checked(text: str) -> str:
+    """``text`` when it passes the release gate's structure check, else ``AttributionError`` naming every finding."""
+    findings = check_notice_structure(text)
+    if findings:
+        raise AttributionError(f"cannot compile {NOTICE_NAME}: the compiled text fails the notice structure check\n  - "
+                               + "\n  - ".join(findings))
+    return text
 
 
 def _render(sources: Mapping[tuple[str, str], _Source], rows: Mapping[tuple[str, str], list[dict[str, Any]]],
@@ -528,8 +620,7 @@ def _render(sources: Mapping[tuple[str, str], _Source], rows: Mapping[tuple[str,
     total_docs = sum(r["docs"] for rs in rows.values() for r in rs)
     total_tokens = sum(r["tokens"] for rs in rows.values() for r in rs)
     families = [f for f in sw.FAMILIES if any(k[0] == f for k in sources)]
-    out: list[str] = ["# NOTICE: training-data attribution", ""]
-    out += [f"Schema: {NOTICE_SCHEMA}"]
+    out: list[str] = [NOTICE_TITLE, "", NOTICE_SCHEMA_LINE]
     if generated_for:
         out += [f"Release: {_one_line(generated_for)}"]
     out += [f"Families: {len(families)}; sources: {len(sources)}; documents: {total_docs:,}; tokens: {total_tokens:,} "
@@ -561,28 +652,43 @@ def _render(sources: Mapping[tuple[str, str], _Source], rows: Mapping[tuple[str,
                     f"- Tokens: {sum(r['tokens'] for r in rs):,} (token bytes: {sum(r['tokens'] for r in rs) * 2:,})",
                     "- Licences:"]
             for r in rs:
-                url = f"; {_one_line(r['url'])}" if r["url"] else ""
-                out += [f"  - {r['id']} ({_CLASS_LABEL.get(r['cls'], r['cls'])}){url}: {r['docs']:,} documents, "
-                        f"{r['tokens']:,} tokens"]
-            blocks = [r for r in rs if r["needs"]]
-            if blocks:
+                counts = f"{r['docs']:,} documents, {r['tokens']:,} tokens"
+                if len(r["terms"]) == 1:
+                    out += [f"  - {_term_line(r['terms'][0])}: {counts}"]
+                else:
+                    out += [f"  - {' AND '.join(_one_line(t['id']) for t in r['terms'])}: {counts}"]
+                    out += [f"    - {_term_line(t)}" for t in r["terms"]]
+            if not rs:
+                out += ["  - no documents"]
+            needed: list[tuple[str, str, str]] = []  # (id, class, url) of every term needing credit, first-seen order
+            for r in rs:
+                for t in r["terms"]:
+                    if t["needs"] and (t["id"], t["cls"], t["url"]) not in needed:
+                        needed.append((t["id"], t["cls"], t["url"]))
+            if needed:
                 out += ["", "Required attribution:", "", f"> {_one_line(src.attribution)}"]
-                for r in blocks:
-                    if "share_alike_text" in r["obl"]:
-                        out += [">", f"> Share-alike text: {r['id']} ({_one_line(r['url'])}). Credit, licence link and "
-                                "a statement of changes are given here; the text was filtered, deduplicated and "
+                for tid, cls, url in needed:
+                    if cls == "share_alike_text":
+                        out += [">", f"> Share-alike text: {_one_line(tid)} ({_one_line(url)}). Credit, licence link "
+                                "and a statement of changes are given here; the text was filtered, deduplicated and "
                                 "tokenised for training. Redistributing this text or adaptations of it keeps this "
                                 "licence."]
                     else:
-                        out += [">", f"> Licence: {r['id']} ({_one_line(r['url'])}). Credit and licence link are "
+                        out += [">", f"> Licence: {_one_line(tid)} ({_one_line(url)}). Credit and licence link are "
                                 "given here; the text was filtered, deduplicated and tokenised for training."]
             out += [""]
     return "\n".join(out).rstrip("\n") + "\n"
 
 
+def _term_line(t: Mapping[str, Any]) -> str:
+    """``<id> (<class label>)`` plus ``; <url>`` when the term has a licence URL."""
+    url = f"; {_one_line(t['url'])}" if t["url"] else ""
+    return f"{_one_line(t['id'])} ({_CLASS_LABEL.get(t['cls'], t['cls'])}){url}"
+
+
 def write_attribution(manifest_paths: Sequence[Path | str], out_dir: Path | str, **kwargs: Any) -> Path:
     """Compile and write ``<out_dir>/NOTICE.md`` (LF, UTF-8, no BOM). Nothing is written when a problem is found."""
-    text = compile_attribution(manifest_paths, **kwargs)
+    text = _self_checked(compile_attribution(manifest_paths, **kwargs))
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     target = out / NOTICE_NAME
@@ -597,7 +703,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="generation dirs, family dirs (CURRENT.json) or folders of family dirs")
     ap.add_argument("--out", required=True, type=Path, help="directory that receives NOTICE.md")
     ap.add_argument("--sources", type=Path, default=None, help="source registry directory (default: v5/sources)")
-    ap.add_argument("--overrides", type=Path, default=None, help="JSON with licence_urls / attribution_text")
+    ap.add_argument("--overrides", type=Path, default=None,
+                    help="JSON with licence_urls / licence_urls_noncanonical / attribution_text")
     ap.add_argument("--release", default=None, help="optional release label printed in the header")
     args = ap.parse_args(argv)
     try:

@@ -312,7 +312,9 @@ def test_push_to_hf_uploads_only_allowlisted_files(tmp_path, monkeypatch, capsys
     (rel / "config.json").write_text(json.dumps({"num_experts": 1, "trunk_layer_types": ["gqa"]}))
     (rel / "README.md").write_text("---\ntags: [orrery]\n---\n# card\n", encoding="utf-8")
     (rel / "LICENSE").write_text("MIT licence text\n", encoding="utf-8")
-    (rel / "NOTICE.md").write_text("# Notice\nSchema: orrery-v5-notice-v1\n", encoding="utf-8")
+    from orrery.tests.notice_fixture import MINIMAL_NOTICE
+
+    (rel / "NOTICE.md").write_text(MINIMAL_NOTICE, encoding="utf-8")
     for stray in ("training_state.pt", "metrics.jsonl", ".env", "optimizer.pt"):
         (rel / stray).write_text("secret", encoding="utf-8")
     (rel / "sub").mkdir()
@@ -1126,7 +1128,9 @@ def test_push_to_hf_refuses_poisoned_release(tmp_path, poison):
         (rel / name).write_text("x", encoding="utf-8")
     (rel / "README.md").write_text("---\ntags: [orrery]\n---\n# card\n", encoding="utf-8")
     (rel / "LICENSE").write_text("MIT licence text\n", encoding="utf-8")
-    (rel / "NOTICE.md").write_text("# Notice\nSchema: orrery-v5-notice-v1\n", encoding="utf-8")
+    from orrery.tests.notice_fixture import MINIMAL_NOTICE
+
+    (rel / "NOTICE.md").write_text(MINIMAL_NOTICE, encoding="utf-8")
     cfg = {"num_experts": 1, "trunk_layer_types": ["gqa"], "auto_map": dict(CANONICAL_AUTO_MAP)}
     (rel / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     push_to_hf.main(["--dir", str(rel), "--repo-id", "u/m", "--dry-run"])  # the clean folder passes

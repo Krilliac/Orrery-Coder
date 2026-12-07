@@ -3316,3 +3316,111 @@ def test_lane_c3_licence_markers_change_no_classification():
                      ("Personal Use Only", "unknown"), ("Sleepycat", "unknown"), ("Copyleft", "copyleft"),
                      ("CDDL-1.0", "copyleft"), ("OSL-3.0", "copyleft"), ("MIT", "permissive")]:
         assert normalize_licence(raw, "text") == cls, raw
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# E4 cycle 3: the per-term structure (``LicenceDecision.terms``) the NOTICE compiler reads instead of re-parsing labels
+# ---------------------------------------------------------------------------------------------------------------
+_BYSA4 = "https://creativecommons.org/licenses/by-sa/4.0/"
+_BY4 = "https://creativecommons.org/licenses/by/4.0/"
+_TERM_LABELS = [
+    "mit", "MIT", "Apache-2.0", "apache-2.0 with llvm-exception", "BSD-3-Clause", "isc", "gpl-3.0", "GPL-2.0-or-later",
+    "cc-by-4.0", "CC-BY-SA-3.0", "cc-by", "ccby", "CCBY", "cc-by-sa", "gfdl", "gfdl-1.3", "GFDL-1.2-or-later",
+    "GFDL-1.3-invariants-only", "odc-by", "odc-by-1.0", "cc0-1.0", "Public Domain", "public-domain-us", "pddl",
+    "unlicense", "cc-pdm-1.0", "CC-BY-NC-4.0", "proprietary", "", _BYSA4, _BY4,
+    "https://creativecommons.org/licenses/by/4.0/legalcode.de", "http://www.creativecommons.org/licenses/by_sa/3.0/deed.en",
+    "https://creativecommons.org/publicdomain/zero/1.0/", "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+    f"Creative Commons - Attribution Share-Alike - {_BYSA4}", f"Creative Commons - Attribution - {_BY4}",
+    f"gfdl-1.3 {_BYSA4}", f"odc-by-1.0 {_BY4}", f"cc-by-sa-3.0 {_BYSA4}", f"cc by 4.0 {_BY4}", f"MIT {_BY4}",
+    "Public Domain https://creativecommons.org/publicdomain/zero/1.0/", "MIT AND cc-by-sa-4.0", "mit AND MIT",
+    "cc-by-4.0 AND ccby", f"ccby AND {_BY4}", "MIT, CC-BY-4.0", "MIT; GFDL-1.3", "(mit AND cc-by-4.0) OR gpl-3.0",
+    "mit OR cc-by-sa-4.0", f"MIT OR {_BYSA4}", f"cc0-1.0 OR {_BYSA4}", f"{_BYSA4} OR cc-by-4.0",
+    "mit OR https://creativecommons.org/licenses/by-nc/4.0/", "MIT OR https://www.gnu.org/licenses/gpl-3.0.html",
+    "LicenseRef-scancode-gpl-2.0", "GNU Free Documentation License v1.3 or later AND MIT", "Apache-2.0 OR MIT"]
+
+
+@pytest.mark.parametrize("kind", ["text", "code"])
+@pytest.mark.parametrize("raw", _TERM_LABELS)
+def test_terms_match_decision(raw, kind):
+    """Every admitted decision is explained by its terms: non-empty, their classes are exactly the obligations, every
+    one is an allow class and the worst is the decision's class. ``parse_licence`` and ``decide`` carry the same terms."""
+    import v5.licence_v5 as lv
+    lp = LicencePolicyV5.load()
+    d = lp.decide(raw, kind)
+    assert d.terms == lv.parse_licence(raw, kind).terms
+    assert all(isinstance(t, lv.LicenceTerm) for t in d.terms)
+    if d.decision != "allow":
+        return
+    classes = {t.cls for t in d.terms}
+    allow = {c for c, e in lp.raw["classes"].items() if e["decision"] == "allow"}
+    assert d.terms and classes == set(d.obligations) and classes <= allow, (raw, kind, d)
+    assert max(classes, key=lv._ORDER.index) == d.cls
+    assert len({(t.licence_id.lower() or t.text, t.exception, t.cls) for t in d.terms}) == len(d.terms)  # distinct
+
+
+_GOLDEN = [
+    # (label, kind, [(text, cls, family, licence_id, exception, url), ...])
+    (f"gfdl-1.3 {_BYSA4}", "text", [(_BYSA4, "share_alike_text", "cc-by-sa", "CC-BY-SA-4.0", "", _BYSA4),
+                                    ("gfdl 1.3", "share_alike_text", "gfdl", "GFDL-1.3", "", "")]),
+    (f"odc-by-1.0 {_BY4}", "text", [(_BY4, "attribution", "cc-by", "CC-BY-4.0", "", _BY4),
+                                   ("odc by 1.0", "attribution", "odc-by", "ODC-By-1.0", "", "")]),
+    (f"Creative Commons - Attribution Share-Alike - {_BYSA4}", "text",
+     [(_BYSA4, "share_alike_text", "cc-by-sa", "CC-BY-SA-4.0", "", _BYSA4)]),
+    ("http://www.creativecommons.org/licenses/by_sa/3.0/deed.en", "text",
+     [("http://www.creativecommons.org/licenses/by_sa/3.0/deed.en", "share_alike_text", "cc-by-sa", "CC-BY-SA-3.0", "",
+       "https://creativecommons.org/licenses/by-sa/3.0/")]),
+    (f"cc by 4.0 {_BY4}", "text", [(_BY4, "attribution", "cc-by", "CC-BY-4.0", "", _BY4)]),
+    (f"MIT {_BY4}", "text", [(_BY4, "attribution", "cc-by", "CC-BY-4.0", "", _BY4),
+                             ("mit", "permissive", "mit", "MIT", "", "")]),
+    (f"MIT OR {_BYSA4}", "text", [("mit", "permissive", "mit", "MIT", "", "")]),
+    (f"{_BYSA4} OR cc-by-4.0", "text", [("cc-by-4.0", "attribution", "cc-by", "CC-BY-4.0", "", "")]),
+    (f"cc0-1.0 OR {_BYSA4}", "text", [("cc0-1.0", "public_domain", "public-domain", "CC0-1.0", "", "")]),
+    ("MIT AND cc-by-sa-4.0", "text", [("mit", "permissive", "mit", "MIT", "", ""),
+                                      ("cc-by-sa-4.0", "share_alike_text", "cc-by-sa", "CC-BY-SA-4.0", "", "")]),
+    ("mit AND MIT", "code", [("mit", "permissive", "mit", "MIT", "", "")]),
+    ("cc-by-4.0 AND ccby", "text", [("cc-by-4.0", "attribution", "cc-by", "CC-BY-4.0", "", ""),
+                                    ("ccby", "attribution", "cc-by", "", "", "")]),
+    ("CCBY", "text", [("ccby", "attribution", "cc-by", "", "", "")]),
+    ("gfdl", "text", [("gfdl", "share_alike_text", "gfdl", "", "", "")]),  # alias tag: family only, no version
+    ("odc-by", "text", [("odc-by", "attribution", "odc-by", "", "", "")]),
+    ("GFDL-1.3-or-later", "text", [("gfdl-1.3-or-later", "share_alike_text", "gfdl", "GFDL-1.3-or-later", "", "")]),
+    ("GFDL-1.3-invariants-only", "text",
+     [("gfdl-1.3-invariants-only", "share_alike_text", "gfdl", "GFDL-1.3-invariants-only", "", "")]),
+    ("GNU Free Documentation License v1.3 or later AND MIT", "text",
+     [("gfdl-1.3-or-later", "share_alike_text", "gfdl", "GFDL-1.3-or-later", "", ""),
+      ("mit", "permissive", "mit", "MIT", "", "")]),
+    ("apache-2.0 with llvm-exception", "code",
+     [("apache-2.0", "permissive", "apache-2.0", "Apache-2.0", "LLVM-exception", "")]),
+    ("Public Domain", "text", [("public domain", "public_domain", "public-domain", "", "", "")]),
+    ("unlicense", "code", [("unlicense", "public_domain", "public-domain", "Unlicense", "", "")]),
+    ("pddl", "text", [("pddl", "public_domain", "public-domain", "PDDL-1.0", "", "")]),
+    ("cc-pdm-1.0", "text", [("cc-pdm-1.0", "public_domain", "public-domain", "CC-PDM-1.0", "", "")]),
+    ("https://creativecommons.org/publicdomain/zero/1.0/", "text",
+     [("https://creativecommons.org/publicdomain/zero/1.0/", "public_domain", "public-domain", "CC0-1.0", "",
+       "https://creativecommons.org/publicdomain/zero/1.0/")]),
+    # not admitted: an OR that elects nothing carries every alternative's terms; refused classes have no family
+    ("mit OR https://creativecommons.org/licenses/by-nc/4.0/", "text",
+     [("mit", "permissive", "mit", "MIT", "", ""),
+      ("https://creativecommons.org/licenses/by-nc/4.0/", "restricted_nc_nd", "", "", "",
+       "https://creativecommons.org/licenses/by-nc/4.0/")]),
+    ("gpl-3.0", "code", [("gpl-3.0", "copyleft", "", "", "", "")]),
+    ("", "text", []),
+]
+
+
+@pytest.mark.parametrize("raw,kind,want", _GOLDEN)
+def test_terms_golden(raw, kind, want):
+    assert [tuple(t) for t in LicencePolicyV5.load().decide(raw, kind).terms] == want
+
+
+def test_terms_change_no_classification_and_keep_the_normalizer_version():
+    """The per-term structure is read-only metadata: the normalizer version and the policy hash are unchanged, and the
+    first six decision fields are the ones the classifier gave before ``terms`` existed (pinned by the tests above)."""
+    import v5.licence_v5 as lv
+    assert lv.NORMALIZER_VERSION == "9"
+    lp = LicencePolicyV5.load()
+    assert lp.raw["normalizer_version"] == "9"
+    assert lv.LicenceDecision._fields == ("cls", "decision", "attribution_required", "canonical", "elected",
+                                          "obligations", "terms")
+    assert lv.LicenceParse._fields == ("cls", "elected", "obligations", "terms")
+    assert lv.LicenceTerm._fields == ("text", "cls", "family", "licence_id", "exception", "url")

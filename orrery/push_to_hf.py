@@ -33,7 +33,6 @@ import contextlib
 import json
 from pathlib import Path
 import struct
-import unicodedata
 from typing import Any
 
 import sys
@@ -42,6 +41,7 @@ if __package__ in (None, ""):
 
 from orrery import safe_upload
 from orrery.release_hygiene import audit_release_json
+from orrery.release_notice import NOTICE_SCHEMA_LINE, check_notice_structure, has_visible  # noqa: F401 (re-export)
 
 # Feature tags a card may carry only when the checkpoint really has the feature.
 CONFIG_FEATURE_TAGS = (
@@ -262,23 +262,20 @@ UPLOAD_ALLOWLIST = (
 # A model release carries the training-data attribution compiled by orrery-zero/factory/v5/attribution.py under one of
 # these names (share-alike and attribution-required text is in the data; the weights are MIT but the credit must ship).
 NOTICE_FILENAMES = ("NOTICE.md", "ATTRIBUTION.md")
-# The header line orrery-zero/factory/v5/attribution.py writes (NOTICE_SCHEMA there; a test pins the two together). A
-# placeholder file without it is not a compiled notice.
-NOTICE_SCHEMA_LINE = "Schema: orrery-v5-notice-v1"
-
-
-def _visible_text(text: str) -> str:
-    """``text`` without whitespace, control (Cc) and format (Cf: BOM, zero-width, bidi) characters."""
-    return "".join(c for c in text if not c.isspace() and unicodedata.category(c) not in ("Cc", "Cf"))
+# The notice format (title, ``NOTICE_SCHEMA_LINE``, totals line, sections) and the visible-text test live in
+# orrery/release_notice.py, shared with the compiler orrery-zero/factory/v5/attribution.py, so the gate checks exactly
+# the structure the compiler writes. ``NOTICE_SCHEMA_LINE`` is re-exported here for callers of this module.
 
 
 def check_release_notice(release_dir: Path) -> list[str]:
     """Refuse a model release without a LICENSE that shows text and a compiled NOTICE.md / ATTRIBUTION.md.
 
-    A file counts as empty when nothing is left after stripping whitespace and all Unicode Cc / Cf characters (a BOM or
-    a zero-width space is not content). A notice must carry the ``Schema: orrery-v5-notice-v1`` header line the
-    compiler writes. Returns the notice file names found. A notice file that is present must pass even when the other
-    exists."""
+    A file counts as empty when it shows no visible character (``release_notice.has_visible``: whitespace, a BOM, a
+    zero-width or other format character, a Hangul filler or a blank Braille pattern is not content). A notice must
+    pass ``release_notice.check_notice_structure`` (the title, the ``Schema: orrery-v5-notice-v1`` line, the totals
+    line and the family/source/licence sections the compiler writes); files are decoded as UTF-8 with an optional BOM
+    and CRLF line ends are accepted. Returns the notice file names found. A notice file that is present must pass even
+    when the other exists."""
     release_dir = Path(release_dir)
 
     def _body(name: str) -> str:
@@ -286,7 +283,7 @@ def check_release_notice(release_dir: Path) -> list[str]:
 
     if not (release_dir / "LICENSE").is_file():
         raise FileNotFoundError(f"Release dir {release_dir} has no LICENSE file; refusing to upload")
-    if not _visible_text(_body("LICENSE")):
+    if not has_visible(_body("LICENSE")):
         raise ValueError(f"Release dir {release_dir}: LICENSE is empty; refusing to upload")
     found = [n for n in NOTICE_FILENAMES if (release_dir / n).is_file()]
     if not found:
@@ -295,11 +292,12 @@ def check_release_notice(release_dir: Path) -> list[str]:
             f"training-data manifests with orrery-zero/factory/v5/attribution.py")
     for name in found:
         body = _body(name)
-        if not _visible_text(body):
+        if not has_visible(body):
             raise ValueError(f"Release dir {release_dir}: {name} is empty; refusing to upload")
-        if NOTICE_SCHEMA_LINE not in (line.strip() for line in body.splitlines()):
-            raise ValueError(f"Release dir {release_dir}: {name} is not a compiled notice (no {NOTICE_SCHEMA_LINE!r} "
-                             f"line); refusing to upload. Compile it with orrery-zero/factory/v5/attribution.py")
+        findings = check_notice_structure(body)
+        if findings:
+            raise ValueError(f"Release dir {release_dir}: {name} is not a compiled notice ({'; '.join(findings)}); "
+                             f"refusing to upload. Compile it with orrery-zero/factory/v5/attribution.py")
     return found
 
 

@@ -1359,7 +1359,9 @@ def test_push_to_hf_supports_sharded_safetensors_and_inline_yaml_tags(tmp_path):
     (rel / "config.json").write_text(json.dumps({"use_engram": False, "num_experts": 1, "trunk_layer_types": ["gqa"]}))
     (rel / "README.md").write_text("---\nlicense: mit\ntags: [orrery, custom_code]\n---\n# card\n", encoding="utf-8")
     (rel / "LICENSE").write_text("MIT licence text\n", encoding="utf-8")
-    (rel / "NOTICE.md").write_text("# Notice\nSchema: orrery-v5-notice-v1\n", encoding="utf-8")
+    from orrery.tests.notice_fixture import MINIMAL_NOTICE
+
+    (rel / "NOTICE.md").write_text(MINIMAL_NOTICE, encoding="utf-8")
     (rel / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}),
         encoding="utf-8",

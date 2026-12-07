@@ -136,7 +136,13 @@ _SEP_RUN = re.compile(r"[^a-z0-9.]+")
 _PD = re.compile(r"cc0(?:-1\.0)?|cc-?zero(?:-1\.0)?|(?:cc-?)?pdm(?:-1\.0)?|pddl(?:-1\.0)?|pd"
                  r"|(?:cc-?)?public-?domain(?:-?mark(?:-1\.0)?|-?dedication)?|no-?copyright|unlicense"
                  r"|us-?government-?works?|us-?gov")
-_CCBY = re.compile(r"cc-?by(-?sa)?(?:-(?:1\.0|2\.0|2\.5|3\.0|4\.0))?")
+_CCBY = re.compile(r"cc-?by(-?sa)?(?:-(1\.0|2\.0|2\.5|3\.0|4\.0))?")  # group(2): the version, when stated
+# Exact ids of the public-domain forms that name one (full match on the folded form, inside ``_PD``); other public
+# domain wording ("public domain", "pd", "no copyright", US government works) names no licence id.
+_PD_IDS = ((re.compile(r"cc0(?:-1\.0)?|cc-?zero(?:-1\.0)?"), "CC0-1.0"),
+           (re.compile(r"(?:cc-?)?pdm(?:-1\.0)?|(?:cc-?)?public-?domain-?mark(?:-1\.0)?"), "CC-PDM-1.0"),
+           (re.compile(r"pddl(?:-1\.0)?"), "PDDL-1.0"),
+           (re.compile(r"unlicense"), "Unlicense"))
 _GFDL = re.compile(r"gfdl-1\.[123](?:-(?:no-)?invariants-(?:only|or-later))?")
 _ODCBY = re.compile(r"odc-by-1\.0")
 # Copyleft (drop): full match on the compact form, versioned family ids only.
@@ -198,6 +204,27 @@ _DECISIONS = frozenset({"allow", "drop", "quarantine"})
 _URL_REST_SEP = re.compile(r"[\s\-‐-―:|/?=&#]+")
 
 
+class LicenceTerm(NamedTuple):
+    """One licence the classifier read in an expression (immutable, safe to share). Every field comes from the same
+    code path that decided the term's class (``_classify``), never from a second parse of the raw string.
+
+    text: the term as the classifier read it (lower case; the licence part of "<licence> WITH <exception>"); for a
+      CC URL, the URL text.
+    cls: the class of this licence for the content kind.
+    family: cc-by | cc-by-sa | gfdl | odc-by | public-domain | the folded permissive id; "" if not an allow class.
+    licence_id: the exact canonical id ("CC-BY-SA-4.0", "GFDL-1.3-or-later", "ODC-By-1.0", "MIT"); "" for an alias
+      tag, an unversioned cc-by / ccby or public-domain wording.
+    exception: the allowed WITH exception as listed in the policy, or "".
+    url: the canonical https form of the CC URL the term was read from (deed/legalcode/language dropped), or "".
+    """
+    text: str
+    cls: str
+    family: str = ""
+    licence_id: str = ""
+    exception: str = ""
+    url: str = ""
+
+
 class LicenceDecision(NamedTuple):
     cls: str  # most restrictive class of the elected terms: decides keep/drop/quarantine
     decision: str  # allow | drop | quarantine
@@ -205,20 +232,23 @@ class LicenceDecision(NamedTuple):
     canonical: str  # the raw string, stripped
     elected: str = ""  # normalised elected term(s); for OR the alternative chosen
     obligations: tuple[str, ...] = ()  # classes of every elected term (AND carries all of them)
+    terms: tuple[LicenceTerm, ...] = ()  # the licences of the elected alternative, one per distinct licence
 
 
 class LicenceParse(NamedTuple):
     cls: str
     elected: str
     obligations: tuple[str, ...]
+    terms: tuple[LicenceTerm, ...] = ()
 
 
 Classified = tuple[str, tuple[str, ...]]  # (class, obligation classes sorted by _ORDER)
+Atoms = tuple[LicenceTerm, ...]  # the licences read in a term, in reading order
 
 
 class _Rules(NamedTuple):
-    exceptions: frozenset[str]  # separator-folded forms of allowed WITH exceptions
-    permissive: frozenset[str]  # separator-folded forms of permissive SPDX ids
+    exceptions: Mapping[str, str]  # separator-folded form -> id as listed, of allowed WITH exceptions (read-only)
+    permissive: Mapping[str, str]  # separator-folded form -> id as listed, of permissive SPDX ids (read-only)
     long_map: Mapping[str, str]  # normalised long name -> short id (read-only after construction)
     long_rx: Optional["re.Pattern[str]"]
     aliases: Mapping[str, str]  # folded whole term -> folded id (exact match only; read-only after construction)
@@ -235,8 +265,8 @@ def _folded(s: str) -> str:
 
 
 def _rules_from(raw: Mapping[str, Any]) -> _Rules:
-    exc = frozenset(_folded(x) for x in raw.get("with_exceptions_allowed", []))
-    perm = frozenset(_folded(x) for x in raw.get("permissive_ids", []))
+    exc = {_folded(x): str(x) for x in raw.get("with_exceptions_allowed", [])}
+    perm = {_folded(x): str(x) for x in raw.get("permissive_ids", [])}
     long_map = {" ".join(k.lower().split()): str(v).lower() for k, v in raw.get("long_names", {}).items()}
     rx = None
     if long_map:
@@ -294,71 +324,125 @@ def _phrased(s: str) -> str:
     return s
 
 
+def _cc_canonical_url(m: "re.Match[str]") -> str:
+    """https://creativecommons.org/<licenses|publicdomain>/<code>/<version>/ for a recognised CC URL that states a
+    version ("" otherwise). The deed/legalcode/language suffix, ``www.`` and the scheme of the original are dropped."""
+    code, ver = m.group(2).replace("_", "-").strip("-"), m.group(3) or ""
+    return f"https://creativecommons.org/{m.group(1)}/{code}/{ver}/" if ver else ""
+
+
+def _distinct(terms: Atoms) -> Atoms:
+    """Drop repeats of the same licence (same id or, without an id, the same text; same exception and class), keeping
+    the first position and, of the copies, one that carries a URL. Pure; linear in the number of terms."""
+    out: dict[tuple[str, str, str], LicenceTerm] = {}
+    for t in terms:
+        key = (t.licence_id.lower() or t.text, t.exception, t.cls)
+        if key not in out or (t.url and not out[key].url):
+            out[key] = t
+    return tuple(out.values())
+
+
 def _classify_term(term: str, kind: str, rules: _Rules) -> Classified:
     """(class, obligations) of one term of an expression (steps 3 to 6 of the module docstring)."""
+    return _classify(term, kind, rules)[0]
+
+
+def _classify(term: str, kind: str, rules: _Rules) -> tuple[Classified, Atoms]:
+    """``_classify_term`` plus the licences read in the term. One classifier: the class and the terms come from the
+    same branch, so a term's id or URL can never disagree with the class that admitted it. Pure."""
     s = term.lower().strip()
+    text = s
+    later = exc_id = ""
+    aliased = False
+
+    def leaf(cls: str, family: str = "", licence_id: str = "") -> tuple[Classified, Atoms]:
+        return _one(cls), (LicenceTerm(text, cls, family, "" if aliased else licence_id, exc_id),)
+
     if any(m in _compact(s) for m in _RESTRICT_COMPACT):
-        return _one("restricted_nc_nd")
+        return leaf("restricted_nc_nd")
     bad = _bad_chars(s)  # at best unknown; the restrictive checks below still drop
     parts_with = _WITH.split(s, maxsplit=1)
     if len(parts_with) == 2:
         lic, exc = parts_with
         if _RESTRICT_EXC_TOKENS.intersection(x for x in re.split(r"[^a-z0-9]+", exc) if x):
-            return _one("restricted_nc_nd")
+            return leaf("restricted_nc_nd")
         if _bad_chars(exc) or not exc.isascii() or _folded(exc) not in rules.exceptions:
-            return _one("unknown")
+            return leaf("unknown")
+        exc_id = rules.exceptions[_folded(exc)]
         s = lic.strip()
+        text = s  # the licence part; the exception is carried in its own field
         bad = bad or _bad_chars(s)
-    if _LATER_SUFFIX.search(s):
+    later_found = _LATER_SUFFIX.findall(s)
+    if later_found:
+        later = later_found[0] if len(later_found) == 1 else ""  # two endings: neither is put in the id
         s = _LATER_SUFFIX.sub("", s)
         bad = bad or not _GNU_LATER.fullmatch(_compact(_phrased(s)))  # "-only"/"-or-later" on GNU ids only
+    aliased = _folded(s) in rules.aliases  # an alias names a family, not a version: no exact id
     s = rules.aliases.get(_folded(s), s)  # whole-term aliases on the folded term, before any phrase rewriting
     urls = list(_CC_URL.finditer(s))
     if urls:
         out: Optional[Classified] = None
+        atoms: list[LicenceTerm] = []
         for m in urls:
             url_term = _cc_url_term(m)
-            got = _one("unknown") if url_term is None else _classify_term(url_term, kind, rules)
+            if url_term is None:
+                got, found = _one("unknown"), (LicenceTerm(m.group(0), "unknown"),)
+            else:
+                got, found = _classify(url_term, kind, rules)
+                found = tuple(x._replace(text=m.group(0), url=_cc_canonical_url(m)) for x in found)
             out = got if out is None else _and(out, got)
+            atoms.extend(found)
         if out is None:  # unreachable (urls is not empty); keeps the type exact without an assert
-            return _one("unknown")
+            return leaf("unknown")
         rest =_URL_REST_SEP.sub(" ", _CC_URL.sub(" ", s)).strip()
         if _compact(_phrased(rest)) not in ("", "cc"):  # surrounding licence text: combined with the URL like AND
-            out = _and(out, _classify_term(rest, kind, rules))
-        return _and(out, _one("unknown")) if bad else out
+            got, found = _classify(rest, kind, rules)
+            out = _and(out, got)
+            families = {x.family for x in atoms if x.family}
+            # text naming only the family of a URL's licence, with no version or exception of its own, restates
+            # that URL (its class is the URL's class, so the obligations are unchanged by leaving it out)
+            atoms.extend(x for x in found if x.licence_id or x.exception or x.family not in families)
+        if bad:
+            out = _and(out, _one("unknown"))
+            atoms.append(LicenceTerm(text, "unknown"))
+        if exc_id:
+            atoms = [x._replace(exception=exc_id) for x in atoms]
+        return out, tuple(atoms)
     s = _phrased(s)
     parts = [x for x in re.split(r"[^a-z0-9]+", s) if x]
     c = _NON_ALNUM.sub("", s)
     if not c:
-        return _one("unknown")
+        return leaf("unknown")
     if "nc" in parts or "nd" in parts:
-        return _one("restricted_nc_nd")
+        return leaf("restricted_nc_nd")
     if c.startswith("ccby") and re.match(r"(?:sa)?n[cd]", re.sub(r"\d", "", c[4:])):
-        return _one("restricted_nc_nd")  # CC-BYNC, ccbyncnd, cc-by-sa-nc (prefix match on purpose: restrictive side)
+        return leaf("restricted_nc_nd")  # CC-BYNC, ccbyncnd, cc-by-sa-nc (prefix match on purpose: restrictive side)
     ref = _REF_HEAD.match(s)
     if ref is not None and _ref_names_copyleft(s[ref.end():]):
-        return _one("copyleft")  # a LicenseRef naming a copyleft family drops, never merely unknown
+        return leaf("copyleft")  # a LicenseRef naming a copyleft family drops, never merely unknown
     if bad or not s.isascii():
-        return _one("unknown")  # control/edge characters, or a non-ASCII character left after NFKC
+        return leaf("unknown")  # control/edge characters, or a non-ASCII character left after NFKC
     f = _folded(s)
     m = _CCBY.fullmatch(f)
     if m:
+        family = "cc-by-sa" if m.group(1) else "cc-by"
+        licence_id = f"{family.upper()}-{m.group(2)}" if m.group(2) else ""
         if m.group(1):
-            return _one("share_alike_text" if kind == "text" else "copyleft")
-        return _one("attribution")
+            return leaf("share_alike_text" if kind == "text" else "copyleft", family, licence_id)
+        return leaf("attribution", family, licence_id)
     if c.startswith("ccby"):
-        return _one("unknown")  # jurisdiction ports, IGO, unknown versions and anything else after cc-by
+        return leaf("unknown")  # jurisdiction ports, IGO, unknown versions and anything else after cc-by
     if _GFDL.fullmatch(f):
-        return _one("share_alike_text" if kind == "text" else "copyleft")
+        return leaf("share_alike_text" if kind == "text" else "copyleft", "gfdl", "GFDL-" + f[len("gfdl-"):] + later)
     if _ODCBY.fullmatch(f):
-        return _one("attribution")
+        return leaf("attribution", "odc-by", "ODC-By-1.0")
     if _PD.fullmatch(f):
-        return _one("public_domain")
+        return leaf("public_domain", "public-domain", next((i for rx, i in _PD_IDS if rx.fullmatch(f)), ""))
     if _COPYLEFT.fullmatch(c):  # before the permissive list: no config can make a GPL id permissive
-        return _one("copyleft")
+        return leaf("copyleft")
     if f in rules.permissive:
-        return _one("permissive")
-    return _one("unknown")
+        return leaf("permissive", f, rules.permissive[f])
+    return leaf("unknown")
 
 
 def _ref_names_copyleft(stem: str) -> bool:
@@ -435,8 +519,8 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
         if not words:
             return None
         t = " ".join(words)
-        c, obligations = _classify_term(t, kind, rules)
-        return LicenceParse(c, t, obligations), _known_form(t, rules) and (
+        (c, obligations), atoms = _classify(t, kind, rules)
+        return LicenceParse(c, t, obligations, atoms), _known_form(t, rules) and (
             c != "unknown" or _LICENSEREF.fullmatch(t.lower()) is not None)
 
     def atom() -> Part:
@@ -459,7 +543,8 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
 
     def both(a: Part, b: Part, joiner: str) -> Part:
         c, obligations = _and((a[0].cls, a[0].obligations), (b[0].cls, b[0].obligations))
-        return LicenceParse(c, f"{a[0].elected} {joiner} {b[0].elected}", obligations), a[1] and b[1]
+        return (LicenceParse(c, f"{a[0].elected} {joiner} {b[0].elected}", obligations, a[0].terms + b[0].terms),
+                a[1] and b[1])
 
     def and_expr() -> Part:
         nonlocal pos
@@ -491,8 +576,8 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
         for p, _k in alts:
             cls = _worst(cls, p.cls)
             obl.update(p.obligations)
-        return (LicenceParse(cls, " or ".join(p.elected for p, _k in alts), tuple(sorted(obl, key=_IDX.__getitem__))),
-                False)
+        return (LicenceParse(cls, " or ".join(p.elected for p, _k in alts), tuple(sorted(obl, key=_IDX.__getitem__)),
+                             tuple(t for p, _k in alts for t in p.terms)), False)
 
     def listing() -> Part:
         nonlocal pos
@@ -505,7 +590,7 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
     out = listing()[0]
     if pos != len(toks):
         raise ValueError("trailing tokens")
-    return out
+    return out._replace(terms=_distinct(out.terms))
 
 
 def parse_licence(raw: Optional[str], kind: str = "text", *, rules: Optional[_Rules] = None) -> LicenceParse:
@@ -720,7 +805,7 @@ class LicencePolicyV5:
         attribution = bool(entry["attribution_required"]) or (entry["decision"] == "allow" and any(
             bool(classes[c]["attribution_required"]) for c in parsed.obligations))
         return LicenceDecision(parsed.cls, entry["decision"], attribution, canonical, parsed.elected,
-                               parsed.obligations)
+                               parsed.obligations, parsed.terms)
 
     def required_groups(self, cls_: str) -> list[list[str]]:
         """Each group needs at least one of its fields present on the row."""

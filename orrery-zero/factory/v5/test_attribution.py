@@ -54,12 +54,14 @@ def _make(root: Path, sep_tok, family: str, source: dict, licence: str, n: int =
           prefix: str = "d") -> Path:
     tok_dir, tok = sep_tok
     docs = [{"doc_id": f"{prefix}/{i}", "text": f"Document {i} of {source['name']}: the quick brown fox {i}.\n",
-             "source_id": source["name"], "licence": licence, "family": family,
-             "url": f"https://example.org/{prefix}/{i}" if url else None, "path": None} for i in range(n)]
+             "source_id": source["name"], "licence": licence[i % len(licence)] if isinstance(licence, list) else licence,
+             "family": family,
+             "url": f"https://example.org/{prefix}/{i}" if url else None,
+             "path": f"pkg/{prefix}_{i}.py" if family == sw.CODE_FAMILY else None} for i in range(n)]
     fam = root / family
     with sw.FamilyShardWriter(fam, tok, tok_dir, family, sources=[source], gate_config_sha256=GATE, shard_tokens=400,
                               val_frac=0.2) as w:
-        bodies = sw.encode_bodies(tok, family, [(None, d["text"]) for d in docs])
+        bodies = sw.encode_bodies(tok, family, [(d["path"], d["text"]) for d in docs])
         for b, d in zip(bodies, docs):
             w.add_document(b, d)
         w.close()
@@ -134,12 +136,13 @@ def test_deterministic_across_order_location_and_runs(release, tmp_path):
     assert "Release: orrery-v5-test" in labelled and labelled != a
 
 
-def test_cli_writes_notice_lf_ascii_and_nothing_on_failure(release, tmp_path, capsys):
+def test_cli_writes_notice_lf_utf8_and_nothing_on_failure(release, tmp_path, capsys):
     out = tmp_path / "out"
     rc = at.main(["--manifests", str(release), "--out", str(out), "--sources", str(_empty_registry(tmp_path))])
     assert rc == 0
     raw = (out / "NOTICE.md").read_bytes()
-    assert raw and b"\r" not in raw and raw.decode("ascii") == _compile([release], tmp_path)
+    assert raw and not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
+    assert raw.decode("utf-8") == _compile([release], tmp_path)
     out2 = tmp_path / "out2"
     rc = at.main(["--manifests", str(tmp_path / "missing"), "--out", str(out2)])
     assert rc == 2 and not (out2 / "NOTICE.md").exists()
@@ -300,9 +303,9 @@ def _real_entry(name: str) -> dict:
 ])
 def test_gfdl_urls_are_exact_per_version(raw, url):
     d = _decide(raw)
-    assert d.decision == "allow", raw
-    assert at.derive_licence_url(raw, d.elected, d.cls, _POLICY) == url
-    assert at.derive_licence_url(raw, d.elected, d.cls) == url  # default policy
+    assert d.decision == "allow" and len(d.terms) == 1, raw
+    assert at.canonical_url(d.terms[0]) == url
+    assert at.display_id(d.terms[0]) == raw  # the exact SPDX id, -only / -or-later / -invariants kept
 
 
 @pytest.mark.parametrize("raw,canon", [
@@ -311,19 +314,28 @@ def test_gfdl_urls_are_exact_per_version(raw, url):
     (" isc ", "ISC")])
 def test_spdx_url_and_id_use_the_canonical_case(raw, canon):
     d = _decide(raw, "code")
-    assert d.decision == "allow" and d.cls == "permissive"
-    assert at.derive_licence_url(raw, d.elected, d.cls, _POLICY) == f"https://spdx.org/licenses/{canon}.html"
-    assert at.licence_id(raw, d.elected, _POLICY) == canon
+    assert d.decision == "allow" and d.cls == "permissive" and len(d.terms) == 1
+    assert at.canonical_url(d.terms[0]) == f"https://spdx.org/licenses/{canon}.html"
+    assert at.display_id(d.terms[0]) == canon
 
 
 def test_bare_gfdl_tag_has_no_version_so_no_url():
     d = _decide("gfdl")
-    assert d.decision == "allow" and at.derive_licence_url("gfdl", d.elected, d.cls, _POLICY) == ""
+    assert d.decision == "allow" and len(d.terms) == 1
+    assert at.canonical_url(d.terms[0]) == "" and at.display_id(d.terms[0]) == "gfdl"
 
 
 def test_spdx_id_outside_permissive_ids_gets_no_url():
-    assert at.derive_licence_url("Foo-1.0", "foo-1.0", "permissive", _POLICY) == ""
-    assert at.derive_licence_url("CCBY", "ccby", "attribution", _POLICY) == ""
+    foo = _decide("Foo-1.0", "code")
+    assert foo.decision != "allow" and [at.canonical_url(t) for t in foo.terms] == [""]
+    ccby = _decide("CCBY")
+    assert ccby.decision == "allow" and at.canonical_url(ccby.terms[0]) == "" and at.display_id(ccby.terms[0]) == "ccby"
+
+
+def test_display_id_carries_the_exception_once():
+    d = _decide("apache-2.0 with llvm-exception", "code")
+    assert [at.display_id(t) for t in d.terms] == ["Apache-2.0 WITH LLVM-exception"]
+    assert at.canonical_url(d.terms[0]) == "https://spdx.org/licenses/Apache-2.0.html"
 
 
 @pytest.mark.parametrize("label,canon", [("mit", "MIT"), ("apache-2.0", "Apache-2.0"), ("Apache-2.0", "Apache-2.0")])
@@ -359,7 +371,7 @@ def test_registry_licence_urls_come_first_then_derived_then_overrides_win(tmp_pa
 def test_dataset_page_licence_url_is_never_used_as_a_licence_link(tmp_path, sep_tok):
     root = tmp_path / "f"
     _make(root, sep_tok, "papers", {**WIKI, "name": "page_src"}, "CCBY")  # licence_url is the HF dataset page
-    with pytest.raises(at.AttributionError, match="no licence URL is available"):
+    with pytest.raises(at.AttributionError, match="has no licence URL for term 'ccby'"):
         _compile([root], tmp_path)
 
 
@@ -376,13 +388,15 @@ def test_real_registry_entries_compile_with_their_attribution_text(tmp_path, sep
     text = at.compile_attribution([root], sources_dir=REAL_SOURCES)
     assert spec["attribution_text"] in text and url in text and f"### {name}" in text
     assert text.count("huggingface.co/datasets") == 1 and f"- Source page: {spec['licence_url']}" in text
-    assert text.isascii() or "\r" not in text
+    assert "\r" not in text
+    # every non-ASCII character of the notice comes from the registry's attribution text (NFC, one line)
+    assert {c for c in text if not c.isascii()} == {c for c in at._one_line(spec["attribution_text"]) if not c.isascii()}
 
 
 def test_real_registry_pes2o_ccby_still_fails_closed_without_an_override(tmp_path, sep_tok):
     root = tmp_path / "f"
     _make(root, sep_tok, "papers", _real_entry("cp_pes2o"), "CCBY", prefix="p")
-    with pytest.raises(at.AttributionError, match="'CCBY' requires attribution but no licence URL is available"):
+    with pytest.raises(at.AttributionError, match="'CCBY' requires attribution but has no licence URL for term 'ccby'"):
         at.compile_attribution([root], sources_dir=REAL_SOURCES)
     ov = tmp_path / "ov.json"
     ov.write_text(json.dumps({"licence_urls": {"CCBY": "https://creativecommons.org/licenses/by/4.0/"}}))
@@ -470,13 +484,14 @@ def test_and_expression_lists_every_term_and_never_swaps_in_a_url_from_the_strin
     root = tmp_path / "f"
     _make(root, sep_tok, "open_licensed", {**WIKI, "name": "and_src"}, "cc-by-4.0 AND mit")
     text = _compile([root], tmp_path)
-    assert "CC-BY-4.0 AND MIT" in text
-    assert "https://creativecommons.org/licenses/by/4.0/; https://spdx.org/licenses/MIT.html" in text
-    # a CC URL beside MIT must not replace MIT: both terms stay
+    assert "  - CC-BY-4.0 AND MIT: 40 documents, " in text
+    assert "    - CC-BY-4.0 (attribution required); https://creativecommons.org/licenses/by/4.0/\n" in text
+    assert "    - MIT (permissive, notice kept); https://spdx.org/licenses/MIT.html\n" in text
+    # a CC URL beside MIT must not replace MIT: both terms stay, the URL-read licence first
     root2 = tmp_path / "g"
     _make(root2, sep_tok, "open_licensed", {**WIKI, "name": "and_src"}, "MIT https://creativecommons.org/licenses/by/4.0/")
     text2 = _compile([root2], tmp_path)
-    assert "MIT AND CC-BY-4.0" in text2 and "https://spdx.org/licenses/MIT.html" in text2
+    assert "  - CC-BY-4.0 AND MIT: 40 documents, " in text2 and "https://spdx.org/licenses/MIT.html" in text2
 
 
 @pytest.mark.parametrize("label", ["cc-by-4.0 AND ccby", "ccby AND https://creativecommons.org/licenses/by/4.0/"])
@@ -486,8 +501,15 @@ def test_and_expression_with_a_term_without_url_fails_closed(tmp_path, sep_tok, 
     with pytest.raises(at.AttributionError, match="no licence URL for term.*'ccby'"):
         _compile([root], tmp_path)
     ov = tmp_path / "ov.json"
+    # a key naming the whole two-term label is refused: it cannot say which term the URL belongs to
     ov.write_text(json.dumps({"licence_urls": {label: "https://creativecommons.org/licenses/by/4.0/"}}))
-    assert "https://creativecommons.org/licenses/by/4.0/" in _compile([root], tmp_path, overrides=ov)
+    with pytest.raises(at.AttributionError, match="names a licence of 2 terms; key each term instead"):
+        _compile([root], tmp_path, overrides=ov)
+    # keyed by the term, it compiles and each term keeps its own URL
+    ov.write_text(json.dumps({"licence_urls": {"ccby": "https://creativecommons.org/licenses/by/3.0/"}}))
+    text = _compile([root], tmp_path, overrides=ov)
+    assert "    - ccby (attribution required); https://creativecommons.org/licenses/by/3.0/\n" in text
+    assert "    - CC-BY-4.0 (attribution required); https://creativecommons.org/licenses/by/4.0/\n" in text
 
 
 def test_gate_accepts_a_compiled_notice(release, tmp_path):
@@ -499,3 +521,232 @@ def test_gate_accepts_a_compiled_notice(release, tmp_path):
     (rel / "LICENSE").write_text("MIT licence text\n", encoding="utf-8")
     at.write_attribution([release], rel, sources_dir=_empty_registry(tmp_path))
     assert push_to_hf.check_release_notice(rel) == ["NOTICE.md"]
+
+
+def test_compiled_notice_and_the_gate_fixture_pass_the_same_structure_check(release, tmp_path):
+    from orrery.release_notice import NOTICE_TITLE, check_notice_structure
+    from orrery.tests.notice_fixture import MINIMAL_NOTICE
+
+    text = _compile([release], tmp_path)
+    assert check_notice_structure(text) == []
+    assert check_notice_structure(MINIMAL_NOTICE) == []
+    assert text.splitlines()[0] == MINIMAL_NOTICE.splitlines()[0] == NOTICE_TITLE
+    assert at.NOTICE_SCHEMA_LINE in text.splitlines() and at.NOTICE_SCHEMA_LINE in MINIMAL_NOTICE.splitlines()
+
+
+def test_compile_refuses_its_own_malformed_output(release, tmp_path, monkeypatch):
+    monkeypatch.setattr(at, "_render", lambda *a, **k: "Schema: orrery-v5-notice-v1\n")
+    with pytest.raises(at.AttributionError, match="fails the notice structure check"):
+        _compile([release], tmp_path)
+    out = tmp_path / "o"
+    with pytest.raises(at.AttributionError, match="fails the notice structure check"):
+        at.write_attribution([release], out, sources_dir=_empty_registry(tmp_path))
+    assert not (out / "NOTICE.md").exists()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# cycle 3: what is shown is exactly the policy's terms (DESIGN tests 1-10)
+# ---------------------------------------------------------------------------------------------------------------
+def _section(text: str, name: str) -> str:
+    return text[text.index(f"### {name}"):]
+
+
+def _reg_spec(name: str, family: str, **extra) -> dict:
+    return {"schema": "orrery-v5-source-v1", "name": name, "dataset_id": "org/wiki", "revision": "a" * 40,
+            "file_globs": ["*.json.gz"], "text_field": "text", "family": family, "provenance": "human",
+            "licence": None, "licence_field": "metadata.license",
+            "licence_url": "https://huggingface.co/datasets/org/wiki", **extra}
+
+
+@pytest.mark.parametrize("label,terms", [
+    ("gfdl-1.3 https://creativecommons.org/licenses/by-sa/4.0/",
+     [("CC-BY-SA-4.0", "share-alike text, attribution required", "https://creativecommons.org/licenses/by-sa/4.0/"),
+      ("GFDL-1.3", "share-alike text, attribution required", "https://www.gnu.org/licenses/fdl-1.3.html")]),
+    ("odc-by-1.0 https://creativecommons.org/licenses/by/4.0/",
+     [("CC-BY-4.0", "attribution required", "https://creativecommons.org/licenses/by/4.0/"),
+      ("ODC-By-1.0", "attribution required", "https://opendatacommons.org/licenses/by/1-0/")]),
+    ("cc-by-sa-3.0 https://creativecommons.org/licenses/by-sa/4.0/",
+     [("CC-BY-SA-4.0", "share-alike text, attribution required", "https://creativecommons.org/licenses/by-sa/4.0/"),
+      ("CC-BY-SA-3.0", "share-alike text, attribution required", "https://creativecommons.org/licenses/by-sa/3.0/")]),
+])
+def test_licence_beside_a_cc_url_is_listed_with_its_own_url(tmp_path, sep_tok, label, terms):
+    """DESIGN 1: text beside a CC URL that names another licence (GFDL, ODC-By, another CC version) is a term of its
+    own, listed with its own URL and credited on its own line; it is never hidden behind the URL's licence."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "wiki", WIKI, label)
+    sec = _section(_compile([root], tmp_path), "wiki_src")
+    assert f"  - {' AND '.join(t[0] for t in terms)}: 40 documents, " in sec
+    for tid, cls_label, url in terms:
+        assert f"    - {tid} ({cls_label}); {url}\n" in sec
+        assert f"> Share-alike text: {tid} ({url})." in sec or f"> Licence: {tid} ({url})." in sec
+
+
+_OR_LABELS = ["mit OR https://creativecommons.org/licenses/by-nc/4.0/",
+              "https://creativecommons.org/licenses/by-nc-nd/4.0/ OR cc-by-4.0",
+              "https://creativecommons.org/licenses/by-sa/4.0/ OR cc-by-4.0",
+              "MIT OR https://www.gnu.org/licenses/gpl-3.0.html",
+              "cc0-1.0 OR https://creativecommons.org/licenses/by-sa/4.0/",
+              "mit OR https://creativecommons.org/licenses/by-nc-nd/4.0/",
+              "mit OR cc-by-sa-4.0", "MIT OR https://creativecommons.org/licenses/by-sa/4.0/"]
+
+
+@pytest.mark.parametrize("kind", ["text", "code"])
+@pytest.mark.parametrize("label", _OR_LABELS)
+def test_or_never_shows_the_unelected_alternative(tmp_path, sep_tok, label, kind):
+    """DESIGN 2: an OR shows only the elected alternative, or is not admitted at all."""
+    family = "code" if kind == "code" else "open_licensed"
+    root = tmp_path / "f"
+    _make(root, sep_tok, family, {**WIKI, "name": "or_src"}, label)
+    d = _decide(label, kind)
+    if d.decision != "allow":
+        with pytest.raises(at.AttributionError, match="not admitted"):
+            _compile([root], tmp_path)
+        return
+    sec = _section(_compile([root], tmp_path), "or_src")
+    for bad in ("NC", "by-nc", "gpl", "GPL"):
+        assert bad not in sec, (label, kind, bad)
+    elected = {t.licence_id for t in d.terms}
+    if "MIT" in elected:
+        assert "  - MIT (permissive, notice kept); https://spdx.org/licenses/MIT.html: " in sec
+        assert "by-sa" not in sec and "BY-SA" not in sec  # the share-alike alternative was not elected
+    if elected == {"CC-BY-4.0"}:
+        assert "by-sa" not in sec and "BY-SA" not in sec
+    if elected == {"CC0-1.0"}:
+        assert "  - CC0-1.0 (public domain); https://creativecommons.org/publicdomain/zero/1.0/: " in sec
+        assert "by-sa" not in sec and "Required attribution" not in sec
+
+
+def test_or_label_cases_cover_admitted_and_refused():
+    """The OR parametrization exercises both outcomes, including an elected MIT (otherwise test 2 proves nothing)."""
+    outcomes = {(label, kind): _decide(label, kind) for label in _OR_LABELS for kind in ("text", "code")}
+    assert any(d.decision == "allow" for d in outcomes.values())
+    assert any(d.decision != "allow" for d in outcomes.values())
+    assert any(d.decision == "allow" and [t.licence_id for t in d.terms] == ["MIT"] for d in outcomes.values())
+    assert outcomes[("mit OR https://creativecommons.org/licenses/by-nc-nd/4.0/", "text")].decision != "allow"
+
+
+_INVISIBLE_TEXTS = ["\u200b", "\ufeff", "\u3164", "\u2800", "\u2060\u200d"]
+
+
+@pytest.mark.parametrize("origin", ["manifest", "registry", "overrides"])
+@pytest.mark.parametrize("blank", _INVISIBLE_TEXTS)
+def test_invisible_attribution_text_counts_as_none(tmp_path, sep_tok, origin, blank):
+    """DESIGN 3: attribution text that shows nothing (zero-width, BOM, Hangul filler, blank Braille, word joiner + ZWJ)
+    is no attribution text, wherever it comes from."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "wiki", {**WIKI, "attribution_text": blank if origin == "manifest" else ""}, SA)
+    reg = _empty_registry(tmp_path)
+    if origin == "registry":
+        (reg / "wiki_src.json").write_text(json.dumps(_reg_spec("wiki_src", "wiki", attribution_text=blank)))
+    kw = {}
+    if origin == "overrides":
+        ov = tmp_path / "ov.json"
+        ov.write_text(json.dumps({"attribution_text": {"wiki_src": blank}}))
+        kw["overrides"] = ov
+    with pytest.raises(at.AttributionError, match="no attribution text"):
+        at.compile_attribution([root], sources_dir=reg, **kw)
+
+
+@pytest.mark.parametrize("key", ["licence_urls", "licence_urls_noncanonical"])
+@pytest.mark.parametrize("bad", [" ", "TODO", "see card", "https://\u200b/", "http://localhost/x", "ftp://spdx.org/x",
+                                 "https://1.2.3.4/x", "https://user@spdx.org/x", "https://spdx.org:99999/x"])
+def test_bad_override_urls_are_refused(tmp_path, sep_tok, key, bad):
+    """DESIGN 4: an override URL that is not a plain http(s) link with a DNS host name is refused when read."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "papers", {**WIKI, "name": "p"}, "CCBY")
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({key: {"CCBY": bad}}))
+    with pytest.raises(at.AttributionError, match="unusable licence URLs"):
+        _compile([root], tmp_path, overrides=ov)
+
+
+def test_url_problem_accepts_plain_licence_links():
+    for good in ("https://creativecommons.org/licenses/by/4.0/", "http://www.creativecommons.org/licenses/by_sa/3.0/deed.en",
+                 "https://spdx.org/licenses/MIT.html", "https://www.gnu.org/licenses/fdl-1.3.html#section1"):
+        assert at.url_problem(good) is None, good
+    assert at.url_key("http://www.creativecommons.org/licenses/by_sa/3.0/legalcode.de") == \
+        at.url_key("https://creativecommons.org/licenses/by-sa/3.0/")
+    assert at.url_key("https://spdx.org/licenses/MIT.html") != at.url_key("https://spdx.org/licenses/mit.html")
+
+
+def test_registry_url_that_contradicts_the_label_is_refused(tmp_path, sep_tok):
+    """DESIGN 5a: a registry URL for a CC-BY-SA label that is not that licence's page is refused."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "wiki", {**WIKI, "attribution_text": ""}, SA)
+    reg = _empty_registry(tmp_path)
+    for url in ("https://example.invalid/not-a-licence", "https://creativecommons.org/licenses/by-sa/3.0/"):
+        (reg / "wiki_src.json").write_text(json.dumps(_reg_spec(
+            "wiki_src", "wiki", attribution_text="Reg.", attribution_licence_urls={SA: url})))
+        with pytest.raises(at.AttributionError, match="differs from the canonical|names CC-BY-SA-3.0"):
+            at.compile_attribution([root], sources_dir=reg)
+    # the same page in another spelling (www, http, legalcode) is accepted and the canonical URL is printed
+    (reg / "wiki_src.json").write_text(json.dumps(_reg_spec(
+        "wiki_src", "wiki", attribution_text="Reg.",
+        attribution_licence_urls={SA: "http://www.creativecommons.org/licenses/by-sa/4.0/legalcode"})))
+    text = at.compile_attribution([root], sources_dir=reg)
+    assert "CC-BY-SA-4.0 (share-alike text, attribution required); https://creativecommons.org/licenses/by-sa/4.0/:" in text
+    assert "legalcode" not in text
+
+
+def test_override_url_naming_another_licence_is_refused(tmp_path, sep_tok):
+    """DESIGN 5b: a CC-BY-SA URL keyed to a CCBY label is refused (another family)."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "papers", {**WIKI, "name": "p"}, "CCBY")
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({"licence_urls": {"CCBY": "https://creativecommons.org/licenses/by-sa/4.0/"}}))
+    with pytest.raises(at.AttributionError, match="names CC-BY-SA-4.0, not ccby"):
+        _compile([root], tmp_path, overrides=ov)
+
+
+def test_noncanonical_url_needs_its_own_key_and_never_names_another_licence(tmp_path, sep_tok):
+    """DESIGN 5c/5d: a non-canonical page for MIT fails under licence_urls, passes under licence_urls_noncanonical and
+    is printed then; an NC URL fails even there."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "open_licensed", {**WIKI, "name": "perm_src"}, "mit")
+    ov = tmp_path / "ov.json"
+    ov.write_text(json.dumps({"licence_urls": {"mit": "https://opensource.org/license/mit"}}))
+    with pytest.raises(at.AttributionError, match="differs from the canonical 'https://spdx.org/licenses/MIT.html'"):
+        _compile([root], tmp_path, overrides=ov)
+    ov.write_text(json.dumps({"licence_urls_noncanonical": {"mit": "https://opensource.org/license/mit"}}))
+    text = _compile([root], tmp_path, overrides=ov)
+    assert "  - MIT (permissive, notice kept); https://opensource.org/license/mit: " in text
+    assert "> Licence: MIT (https://opensource.org/license/mit)." in text and "spdx.org" not in text
+    ov.write_text(json.dumps({"licence_urls_noncanonical": {"mit": "https://creativecommons.org/licenses/by-nc/4.0/"}}))
+    with pytest.raises(at.AttributionError, match="names .*not MIT"):
+        _compile([root], tmp_path, overrides=ov)
+
+
+def test_per_term_attribution_lines_are_worded_by_each_terms_class(tmp_path, sep_tok):
+    """DESIGN 7: MIT AND CC-BY-SA-4.0 credits MIT as a licence and CC-BY-SA as share-alike text; never 'Share-alike
+    text: MIT'."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "open_licensed", {**WIKI, "name": "mix_src"}, "MIT AND cc-by-sa-4.0")
+    sec = _section(_compile([root], tmp_path), "mix_src")
+    assert "  - MIT AND CC-BY-SA-4.0: 40 documents, " in sec
+    assert "> Licence: MIT (https://spdx.org/licenses/MIT.html)." in sec
+    assert "> Share-alike text: CC-BY-SA-4.0 (https://creativecommons.org/licenses/by-sa/4.0/)." in sec
+    assert "Share-alike text: MIT" not in sec and "Licence: CC-BY-SA" not in sec
+
+
+PERSIAN = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"  # "mi-khaham", spelled with a ZWNJ
+
+
+def test_zwnj_and_zwj_are_kept_inside_words_only(tmp_path, sep_tok):
+    """DESIGN 8: a ZWNJ / ZWJ between two letters is part of the spelling and kept; elsewhere it is dropped."""
+    assert at._one_line(PERSIAN) == PERSIAN
+    assert at._one_line("a\u200c b \u200dc d\u200c\u200de \u200d") == "a b c de"
+    assert at._one_line("\u0915\u094d\u200d\u0937") == "\u0915\u094d\u200d\u0937"  # Devanagari: mark + ZWJ + letter
+    root = tmp_path / "f"
+    _make(root, sep_tok, "wiki", {**WIKI, "attribution_text": f"Credit: {PERSIAN} \u200bauthors\u200d"}, SA)
+    text = _compile([root], tmp_path)
+    assert f"> Credit: {PERSIAN} authors\n" in text
+
+
+def test_one_licence_in_two_spellings_is_one_row(tmp_path, sep_tok):
+    """DESIGN 9: rows of one source that resolve to the same terms (mit / MIT) are merged, counts summed."""
+    root = tmp_path / "f"
+    _make(root, sep_tok, "open_licensed", {**WIKI, "name": "perm_src"}, ["mit", "MIT"])
+    sec = _section(_compile([root], tmp_path), "perm_src")
+    rows = [ln for ln in sec.splitlines() if ln.startswith("  - ")]
+    assert rows == [rows[0]] and rows[0].startswith("  - MIT (permissive, notice kept); https://spdx.org/licenses/MIT.html: 40 documents, ")
+    assert sec.count("> Licence: MIT") == 1

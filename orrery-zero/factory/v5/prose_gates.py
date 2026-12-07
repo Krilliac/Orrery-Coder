@@ -23,13 +23,19 @@ gate (``LicencePolicyV5.decide`` does not raise for the string). Ownership: one 
 from __future__ import annotations
 
 import re
-import unicodedata
+import sys
+from pathlib import Path
 from typing import Any, Mapping, Optional, Union
+
+_REPO = Path(__file__).resolve().parents[3]  # the repository root, so the shared ``orrery`` package is importable
+if str(_REPO) not in sys.path:
+    sys.path.append(str(_REPO))  # appended: never shadows a module found earlier
 
 from import_external import reuse
 from import_external.framework import Gate, GateResult, Row, RunContext
 from import_external.provenance import config_sha256
 
+from orrery.release_notice import has_visible  # noqa: E402
 from .licence_v5 import KINDS, LicencePolicyV5
 from .prose_quality import DocResult, ProseConfig, evaluate_document, english_for_document
 
@@ -124,18 +130,9 @@ def _licence_ids(meta: Mapping[str, Any]) -> Union[list[str], str]:
     return out
 
 
-# Letters and symbols that render as nothing although their category is not a space/format/mark one: the Hangul fillers
-# (U+115F, U+1160, U+3164, U+FFA0) and the blank Braille pattern (U+2800).
-_INVISIBLE = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800})
-_INVISIBLE_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn", "Mn", "Me"})
-
-
-def _visible(s: str) -> bool:
-    """True when the string holds a visible character: printable, not whitespace, not a space/format/control/combining
-    mark/unassigned character (Unicode Z*, Cc, Cf, Cs, Co, Cn, Mn, Me) and not one of ``_INVISIBLE``. So a zero-width
-    space, a BOM between spaces, a Hangul filler or a blank Braille pattern alone is blank."""
-    return any(ch.isprintable() and not ch.isspace() and ord(ch) not in _INVISIBLE
-               and unicodedata.category(ch) not in _INVISIBLE_CATEGORIES for ch in s)
+# "Shows a visible character" is one shared test (orrery/release_notice.py), also used by the NOTICE compiler and the
+# release gate, so the lists of invisible characters cannot drift between them.
+_visible = has_visible
 
 
 def _present(v: Any) -> bool:
