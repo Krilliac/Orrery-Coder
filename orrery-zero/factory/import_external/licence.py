@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import html
 import json
 import re
 import unicodedata
@@ -533,32 +534,616 @@ _COMPAT = re.compile(r"compatib|\bnon[\s\-]?gpl\b|\bgpl[\s\-]?free\b|\bnot\s{1,4
 # to ``_KV_VALUE_MAX`` characters; a line the cap cut is ``uncertain`` (the file quarantines, see ``_kv_collect``).
 _KV_VALUE_MAX = 100
 _LICENSE_KV = re.compile(
-    r"^[ \t]{0,20}(?:/\*{1,3}|\*|//{1,2}|#{1,3}|--|;{1,2}|<!--|\"\"\"|''')?[ \t]{0,4}"
-    r"(?:@licen[cs]e[ \t]{0,3}:?|licen[cs]e[ \t]{0,3}:)[ \t]{1,4}"
-    rf"([^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE | re.MULTILINE)
+    r"^[ \t]{0,20}(?P<mark>/\*[*!]{0,2}|\*|//[/!]?|#{1,3}|--|;{1,2}|<!--|\"\"\"|''')?[ \t]{0,4}"
+    r"(?:@licen[cs]e[ \t]{0,3}:?[ \t]{1,4}|licen[cs]e(?:[-_ ]?(?:expression|identifier))?(?::(?!:)[ \t]{0,4}|[ \t]{1,3}:(?!:)[ \t]{1,4}))"
+    rf"(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE | re.MULTILINE)
+# A bare ``license: str`` / ``License: Optional[String]`` line in code (a field or type annotation, no comment marker)
+# declares nothing; it is read for drop evidence only.
+_KV_ANNOTATION = re.compile(
+    r"[&*?]?(?:optional|option|union|list|vec|array|str|string|bytes|any|object|none|null|nil|int|bool|boolean|unknown|"
+    r"text|varchar|char)\b(?:[\[<(].*)?(?:[ \t]*(?:=.*|;|,))?[ \t]*$", re.IGNORECASE)
+_CODE_LANGS = frozenset((
+    "python", "py", "typescript", "ts", "tsx", "javascript", "js", "jsx", "rust", "rs", "go", "c", "cpp", "c++", "java",
+    "kotlin", "csharp", "c#", "php", "ruby", "rb", "lua", "swift", "scala", "dart", "haskell", "sql", "shell", "bash",
+    "powershell", "css", "html"))
 # Machine-readable declarations: JSON/TOML/YAML keys (``"license": "GPL-3.0"``, ``"licenses": ["MIT", "GPL-2.0"]``),
-# assignments (``__license__ = 'GPL'``, ``setup(license='GPL-3.0')``, gemspec ``s.license = ...``, Cargo ``license = ...``).
-# The key must stand alone (``sublicense``/``license_file`` do not match). ``_LICENSE_DECL`` matches the key and the
-# opening of the value; ``_read_decl_values`` then reads every quoted value of the list or object array by hand, so no
-# count or length cap silently drops the tail (a cut is ``uncertain``).
-_LICENSE_DECL = re.compile(
-    r"""(?<![A-Za-z0-9])(?:__)?licen[cs]e(?P<pl>s)?(?:__)?(?P<q>["'])?[ \t]{0,8}(?::|=>|:=|=)[ \t\r\n]{0,12}"""
-    r"""(?P<open>\[[ \t\r\n]{0,12})?""", re.IGNORECASE)
-_DECL_OBJ_KEY = re.compile(r"""["']?(?:type|name|spdx|id|text|license)["']?[ \t]{0,8}(?::|=>|=)[ \t]{0,8}["']([^"'\r\n]*)["']""",
-                           re.IGNORECASE)
+# assignments (``__license__ = 'GPL'``, ``setup(license='GPL-3.0')``, gemspec ``s.license = ...``, Cargo ``license = ...``,
+# Makefile ``LIBFOO_LICENSE = GPL-2.0+``, ini ``license = GPL-3.0``). The key must stand alone (``sublicense`` /
+# ``license_file`` do not match). ``_DECL_KEY`` matches the key and its operator; ``_DeclReader`` then reads the value by
+# hand (strings in every common quoting, lists, tuples, objects, ``%w[]``, Lua long strings, bare values). A value that
+# is found but cannot be fully read (a cut by a cap, an unclosed list, an unknown object shape, text after the value) is
+# ``uncertain`` and quarantines.
+_DECL_KEY = re.compile(
+    r"""(?<![A-Za-z0-9])(?:__)?licen[cs]e(?P<pl>s)?(?P<sfx>[-_](?:expression|identifier))?(?:__)?(?P<q>["'])?(?P<gap>[ \t\r\n]*)"""
+    r"""(?P<op>::=|:=|\?=|\+=|=>|=(?![=~])|:(?!:))?""", re.IGNORECASE)
 _DECL_VALUE_MAX = 1000   # characters of one quoted declaration value read
 _DECL_LIST_MAX = 64      # values (or objects) of one declaration list read
-_DECL_OBJ_MAX = 1000     # characters of one ``{...}`` list element read
+_DECL_OBJ_MAX = 1000     # characters of one ``{...}`` element read
+_DECL_DEPTH_MAX = 8      # nesting of lists/objects read
+_GAP_MAX = 4096          # whitespace characters read between a key, its operator and its value
 _XML_READ_MAX = 2000     # characters after ``<license>`` read
 _JSON_MAX = 1 << 20      # json documents above this size are not parsed (a licence key in one is uncertain)
 _YAML_BLOCK_LINES = 200
-_YAML_KEY = re.compile(r"""^([ \t]*)(?:-[ \t]+)*["']?licen[cs]es?["']?[ \t]*:(?:[ \t]+(.*))?$""", re.IGNORECASE)
-_LICENSE_KEY_ANY = re.compile(r"""licen[cs]es?["']?[ \t]{0,8}[:=]""", re.IGNORECASE)
+# Keys a licence object may carry its identifier in, keys that carry a url, keys that declare nothing (Cargo inheritance);
+# compared lower-case with ``-`` and ``_`` removed (``_ckey``)
+_ID_KEYS = frozenset((
+    "type", "name", "spdx", "id", "text", "license", "licence", "key", "spdxid", "expression", "identifier", "value",
+    "shortname", "spdxlicenseidentifier", "spdxexpression", "licensetype", "licensename", "licenseid", "licensekey",
+    "licenseexpression", "licenseidentifier", "licencetype", "licencename", "licenceid", "spdxlicense"))
+_URL_KEYS = frozenset(("url", "urls", "uri", "href", "link", "licenseurl", "licenceurl", "licenseuri", "licenselink"))
+_INHERIT_KEYS = frozenset(("workspace",))
+_YAML_ID = (r"(?:type|name|spdx|id|text|license|licence|key|spdx[-_]?id|expression|identifier|value|short[-_]?name"
+            r"|licen[cs]e[-_]?(?:type|name|id|key|expression|identifier))")
+_YAML_KEY = re.compile(r"""^([ \t]*)((?:[-?][ \t]+)*)["']?licen[cs]es?["']?[ \t]*:(?:[ \t]+(.*))?$""", re.IGNORECASE)
+_YAML_QKEY = re.compile(r"""^([ \t]*)(?:-[ \t]+)*\?[ \t]+["']?licen[cs]es?["']?[ \t]*$""", re.IGNORECASE)
+_YAML_COLON = re.compile(r"^[ \t]*:(?:[ \t]+(.*))?$")
+_YAML_CHILD_ID = re.compile(_YAML_ID + r"""["']?[ \t]*:[ \t]*(.*)$""", re.IGNORECASE)
+_YAML_CHILD_URL = re.compile(r"""(?:licen[cs]e[-_]?)?(?:url|uri|href|link)["']?[ \t]*:[ \t]*(.*)$""", re.IGNORECASE)
+_YAML_OTHER_KEY = re.compile(r"""["']?[A-Za-z_][\w\-.]*["']?[ \t]*:(?:[ \t]|$)""")
+_YAML_MAP = re.compile(r"\{[^{}]*\}")
+_YAML_MAP_ID = re.compile(r"(?:^|[{,])[ \t]*[\"']?" + _YAML_ID + r"""[\"']?[ \t]*:[ \t]*([^,}]+)""", re.IGNORECASE)
+_YAML_MAP_URL = re.compile(r"""(?:^|[{,])[ \t]*["']?(?:licen[cs]e[-_]?)?(?:url|uri|href|link)["']?[ \t]*:[ \t]*([^,}]+)""", re.IGNORECASE)
+_LICENSE_KEY_ANY = re.compile(r"""licen[cs]es?["']?[ \t\r\n]{0,64}(?::|=)""", re.IGNORECASE)
 _LICENSE_JSON_KEY = re.compile(r"""^licen[cs]es?$""", re.IGNORECASE)
-_JSON_VALUE_KEYS = frozenset(("type", "name", "spdx", "id", "text", "license"))
-_XML_OPEN = re.compile(r"<licen[cs]es?>", re.IGNORECASE)
-_XML_VALUE = re.compile(r"\s*(?:<name>\s*)?(?:<!\[CDATA\[)?([^<\]]*)", re.IGNORECASE)
+_XML_OPEN = re.compile(
+    r"""<(?:[A-Za-z_][\w.\-]{0,40}:)?licen[cs]e(?P<pl>s)?(?=[\s/>])"""
+    r"""(?P<attrs>(?:[ \t\r\n]+[\w:.\-]{1,40}[ \t]*=[ \t]*(?:"[^"]{0,300}"|'[^']{0,300}'))*[ \t\r\n]*/?)>""", re.IGNORECASE)
+_XML_CLOSE = re.compile(r"</(?:[A-Za-z_][\w.\-]{0,40}:)?licen[cs]e(?P<pl>s)?[ \t\r\n]*>", re.IGNORECASE)
+_XML_ATTR_ID = re.compile(r"""(?:^|\s)(?:spdx|spdx[-_]id|spdxid|id|name|value|key|expression|identifier)[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')""",
+                          re.IGNORECASE)
+_XML_CHILD = re.compile(r"<(?:[\w.\-]{1,40}:)?([\w.\-]{1,40})(?=[\s/>])[^>]{0,500}?(?:/>|>(.*?)</(?:[\w.\-]{1,40}:)?\1[ \t\r\n]*>)",
+                        re.DOTALL)
+_XML_TAGS = re.compile(r"<[^>]{0,500}>")
+_XML_ID_TAGS = frozenset(("name", "id", "spdx", "spdxid", "spdx-id", "identifier", "expression", "value", "key", "type", "text"))
+_XML_URL_TAGS = frozenset(("url", "uri", "link", "href"))
 _KV_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|''')[\s\S]{0,8}$")
+_U_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_TOML_LIC_TABLE = re.compile(r"""^[ \t]*\[{1,2}(?:[\w\-"']{1,40}\.){0,6}["']?licen[cs]es?["']?\]{1,2}[ \t]*$""", re.IGNORECASE | re.MULTILINE)
+_TABLE_LINE = re.compile(r"""[ \t]*["']?([\w\-.]{1,60})["']?[ \t]*(?:=|:)[ \t]*""")
+_INI_SECTION = re.compile(r"^\[[A-Za-z0-9_.:\- ]{1,64}\][ \t]*$", re.MULTILINE)
+# Declaration files: a bare (unquoted) ``license = X`` at the start of a line is the value; elsewhere a bare word after a
+# key is an expression (a variable, a type) and is read for drop evidence only.
+_DECLARATIVE = frozenset(("makefile", "make", "ini", "cfg", "conf", "properties", "toml", "cmake", "gradle", "spec", "env"))
+_NOOP_LANGS = frozenset(("cmake", "gradle", "groovy", "ruby", "rb"))  # ``set(LICENSE "GPL")``, ``license "MIT"``: no operator
+_BARE_LINE_PREFIX = re.compile(r"[ \t]*(?:export[ \t]+|override[ \t]+|set[ \t]*\([ \t]*)?[\w.\-$()@]*")
+_SIGNATURE = re.compile(r"\b(?:def|function|func|fn|fun|lambda|sub|proc|method)\b[^\n]*$")
+# Sites read as drop evidence only: a key inside a comment line or a string literal, an unquoted key in prose
+_COMMENT_LEAD = ("#", "//", "/*", "*", "--", ";", "<!--", "'''", '"""', "%", "rem ", "::")
+_PROSE_LANGS = frozenset(("markdown", "md", "mdx", "html", "htm", "text", "txt", "rst", "tex", "latex", "asciidoc", "adoc"))
+_NULLISH = frozenset(("none", "null", "nil", "undefined", "false", "true", "~", "nan", "nothing"))
+_STR_PREFIX = re.compile(r"[rRbBuUfF]{1,2}(?=[\"'])")
+_STR_DQ = re.compile(r'(?:[^"\\\r\n]|\\[^\r\n]){0,%d}"' % _DECL_VALUE_MAX)
+_STR_SQ = re.compile(r"(?:[^'\\\r\n]|\\[^\r\n]){0,%d}'" % _DECL_VALUE_MAX)
+_STR_BT = re.compile(r"(?:[^`\\]|\\.){0,%d}`" % _DECL_VALUE_MAX, re.DOTALL)
+_LUA_OPEN = re.compile(r"\[(=*)\[")
+_PCT_OPEN = re.compile(r"%([wWiIqQ]?)([\[({<|!/])")
+_BARE_TOKEN_RE = re.compile(r"""[^\s,;\]\)\}\[\{\(\"'`#<>]{1,200}""")
+_OBJ_KEY = re.compile(r""":?[\w\-.$@]{1,100}""")
+_OBJ_OP = re.compile(r"=>|:=|=|:")
+_TAIL_OK = re.compile(r"[ \t]*(?:\r?$|[,;)\]}:>" + "\\\\" + r"]|/>|#|//|/\*|--|<|\.freeze\b|[A-Za-z_][\w:\-]*[ \t]*=(?!=))", re.MULTILINE)
+_SKIP_SILENT = frozenset("-|>&*#,;)]}<")
+_RB_COMBINATOR = re.compile(r"(?:any_of|all_of)[ \t]*:[ \t]*")  # Homebrew ``license any_of: [...]``
+_HREF = re.compile(r"""href[ \t]*=[ \t]*["']([^"']{1,300})""", re.IGNORECASE)
+_TYPED_OPEN = re.compile(r"[A-Za-z_][\w.*]{0,60}[ \t]*\{")  # the type of a typed list literal
+_PATHLIKE = re.compile(r"[/$\\]|\.(?:txt|md|rst|html?)$|^(?:LICEN[CS]E|COPYING|COPYRIGHT)S?$", re.IGNORECASE)
+
+
+def _ckey(key: str) -> str:
+    """Object key compared by ``_ID_KEYS`` / ``_URL_KEYS``: lower-case, ``-`` and ``_`` removed."""
+    return key.lower().replace("-", "").replace("_", "")
+
+
+_PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+
+
+# Residual risk of the declaration scanner (import-gate-1.4.0), kept as adversarial-only: a deliberate evader can still
+# KEEP a file whose licence is declared by
+#   - a key or value assembled at run time ("lic" + "ense", getattr, ``license = LICENSE_TEXT`` defined elsewhere,
+#     ``license=lookup("x")``): a bare word after a key in code is read for drop evidence only;
+#   - an escape other than \uXXXX in a key (\x6c, HTML entities, percent-encoding), or a homoglyph key (fullwidth letters:
+#     the NFKC views cover the header phrases and SPDX lines, not the key regexes);
+#   - a licence kept in another file (``{file = "LICENSE"}`` quarantines, a bare ``LICENSE`` file name does not);
+#   - a def whose parameter list starts on an earlier line than the key (``def f(`` newline ``license='x')``): read as a
+#     declaration, so an unknown default quarantines (never a false KEEP);
+#   - gradle/groovy ``license { name 'X' }`` without ``=`` (quarantines, never read), keys with other suffixes
+#     (``license_name``, ``licenseType``; only ``-expression`` / ``-identifier`` are read);
+#   - prose that states a licence without a key, a header phrase or an SPDX line ("this project is MIT"): the header,
+#     shingle and bare-token scans are the only cover there.
+# A bare ``BSD`` is read as ``BSD-3-Clause`` and a bare ``Apache`` as ``Apache-2.0``: every BSD and Apache variant is permissive or
+# attribution in the policy, so the choice cannot admit a restricted licence; ``SEE LICENSE IN <file>`` and ``@license React`` stay unknown.
+class _DeclReader:
+    """Reads the value after a licence key (``_DECL_KEY`` ended at ``pos``) by hand. State: one reader per scan, owned by
+    the calling thread; ``hard`` collects values that must classify (an unknown one quarantines), ``soft`` values that
+    are only drop evidence (a bare word after a key in code, a url next to a licence name, a parameter default);
+    ``bad`` collects the reasons a value was found but not fully read. No recursion deeper than ``_DECL_DEPTH_MAX``;
+    every scan advances; allocates only the strings it reads."""
+
+    def __init__(self, text: str, lang: str, bad: list[str]):
+        self.s = text
+        self.n = len(text)
+        self.lang = lang
+        self.hard: list[str] = []
+        self.soft: list[str] = []
+        self.bad = bad
+        self.out = self.hard          # target of the values of the current site
+        self.bare_hard = False        # bare values of this site are declarations (Makefile/ini line)
+        self.kind = ""                # what the last ``value`` call read ("str", "seq", "obj", "bare")
+
+    def skip_ws(self, i: int, nl: bool = True, comments: bool = False) -> int:
+        s, n = self.s, self.n
+        start = i
+        chars = " \t\r\n" if nl else " \t"
+        while i < n:
+            if s[i] in chars:
+                i += 1
+            elif comments and (s[i] == "#" or s.startswith("//", i)):
+                e = s.find("\n", i)
+                i = n if e < 0 else e
+            else:
+                break
+            if i - start > _GAP_MAX:
+                self.bad.append("gap_too_long")
+                return n
+        return i
+
+    def string_at(self, i: int) -> Optional[tuple[Optional[str], int]]:
+        """``(content, end)`` of the string literal starting at ``i`` (python prefixes, triple quotes, backticks), ``None``
+        when there is none. ``content`` is ``None`` when the literal is unterminated (a quote closed by the other quote
+        char, a newline, or longer than the cap): ``bad`` gets a reason and the rest of the line is read as drop
+        evidence only."""
+        s, n = self.s, self.n
+        j = i
+        pm = _STR_PREFIX.match(s, i)
+        if pm:
+            j = pm.end()
+        if j >= n or s[j] not in "\"'`":
+            return None
+        q = s[j]
+        if q != "`" and s.startswith(q * 3, j):
+            e = s.find(q * 3, j + 3, j + 3 + _DECL_VALUE_MAX + 3)
+            if e < 0:
+                return self._blob(j + 3)
+            return s[j + 3:e].strip(), e + 3
+        rx = _STR_DQ if q == '"' else _STR_SQ if q == "'" else _STR_BT
+        m = rx.match(s, j + 1)
+        if m is None and q == "`":
+            return self._blob(j + 1)
+        if m is None:
+            self.bad.append("string_unterminated")
+            eol = s.find("\n", j + 1, j + 1 + _DECL_VALUE_MAX)
+            end = j + 1 + _DECL_VALUE_MAX if eol < 0 else eol
+            self.soft.append(s[j + 1:end])
+            return None, min(n, end)
+        return s[j + 1:m.end() - 1].strip(), m.end()
+
+    def _blob(self, start: int) -> tuple[None, int]:
+        """A triple-quoted, backtick or long-bracket literal with no closing delimiter within ``_DECL_VALUE_MAX``
+        characters. Longer text over several lines is a licence text or documentation blob: its first
+        ``_DECL_VALUE_MAX`` characters are drop evidence only (the header, shingle and phrase scans read the text itself).
+        One line is a value that was cut by the cap: ``bad``."""
+        stop = min(self.n, start + _DECL_VALUE_MAX)
+        chunk = self.s[start:stop]
+        self.soft.append(chunk)
+        if "\n" not in chunk.strip():
+            self.bad.append("value_too_long")
+        return None, stop
+
+    def _concat(self, content: str, j: int, nl: bool) -> tuple[str, int]:
+        """Adjacent string literals (``"MIT" " AND GPL"``) and ``+`` concatenations join into one value."""
+        while True:
+            k = self.skip_ws(j, nl)
+            if k < self.n and self.s[k] == "+":
+                k2 = self.skip_ws(k + 1, True)
+                nxt = self.string_at(k2)
+                if nxt is None or nxt[0] is None:
+                    self.bad.append("value_continues")
+                    return content, j
+                content, j = content + nxt[0], nxt[1]
+                continue
+            nxt = self.string_at(k) if k < self.n else None
+            if nxt is None or nxt[0] is None:
+                return content, j
+            content, j = content + nxt[0], nxt[1]
+
+    def _close_of(self, i: int, opener: str, closer: str) -> int:
+        """Index of the delimiter that closes the literal opened before ``i`` (nesting of the same pair counted), or -1
+        within the value cap."""
+        s = self.s
+        if opener == closer:
+            return s.find(closer, i, i + _DECL_VALUE_MAX + 1)
+        depth = 1
+        lim = min(self.n, i + _DECL_VALUE_MAX + 1)
+        while i < lim:
+            c = s[i]
+            if c == opener:
+                depth += 1
+            elif c == closer:
+                depth -= 1
+                if depth == 0:
+                    return i
+            i += 1
+        return -1
+
+    def value(self, i: int, depth: int, nl: bool, flow: bool) -> Optional[int]:
+        """Reads one value at ``i`` (after whitespace); returns the position after it, or ``None`` when nothing readable
+        starts there (nothing is appended and no reason is added; the caller decides)."""
+        s, n = self.s, self.n
+        if depth > _DECL_DEPTH_MAX:
+            self.bad.append("decl_too_deep")
+            return None
+        i = self.skip_ws(i, nl)
+        if i >= n:
+            return None
+        c = s[i]
+        got = self.string_at(i)
+        if got is not None:
+            content, j = got
+            if content is None:
+                self.kind = "none"
+                return j
+            content, j = self._concat(content, j, nl and depth > 0)
+            self.out.append(content)
+            self.kind = "str"
+            return j
+        if c == "[" and (self.lang == "lua" or s.startswith("[=", i)):
+            lm = _LUA_OPEN.match(s, i)
+            if lm:
+                close = "]" + lm.group(1) + "]"
+                e = s.find(close, lm.end(), lm.end() + _DECL_VALUE_MAX + 1)
+                if e < 0:
+                    self.kind = "none"
+                    return self._blob(lm.end())[1]
+                self.out.append(s[lm.end():e].strip())
+                self.kind = "str"
+                return e + len(close)
+        if c == "%":
+            pm = _PCT_OPEN.match(s, i)
+            if pm:
+                opener = pm.group(2)
+                e = self._close_of(pm.end(), opener, _PAIRS.get(opener, opener))
+                if e < 0:
+                    self.bad.append("string_unterminated")
+                    return min(n, pm.end() + _DECL_VALUE_MAX)
+                body = s[pm.end():e]
+                if pm.group(1).lower() in ("w", "i"):
+                    self.out.extend(body.split())
+                else:
+                    self.out.append(body.strip())
+                self.kind = "str"
+                return e + 1
+        if c == "<":  # ``license: <GPL-3.0>`` is read as drop evidence; ``License:</td>`` is markup
+            e = s.find(">", i + 1, i + 201)
+            if e > 0 and s[i + 1:i + 2].isalnum() and "\n" not in s[i:e]:
+                self.soft.append(s[i + 1:e].strip())
+            return None
+        if c in "[(":
+            end = self._seq(i + 1, ")" if c == "(" else "]", depth + 1)
+            tm = _TYPED_OPEN.match(s, end) if c == "[" and s.startswith("[]", i) else None
+            if tm:  # Go ``[]string{"MIT", "GPL-2.0"}``
+                end = self._seq(tm.end(), "}", depth + 1)
+            self.kind = "seq"
+            return end
+        if c == "{":
+            end = self._obj(i + 1, depth + 1)
+            self.kind = "obj"
+            return end
+        return self._bare(i, flow)
+
+    def _seq(self, i: int, closer: str, depth: int) -> int:
+        s, n = self.s, self.n
+        count = 0
+        while True:
+            i = self.skip_ws(i, True, True)
+            if i >= n:
+                self.bad.append("list_not_closed")
+                return n
+            if s[i] == closer:
+                return i + 1
+            if count >= _DECL_LIST_MAX:
+                self.bad.append("list_too_long")
+                return n
+            j = self.value(i, depth, True, True)
+            if j is None:
+                self.bad.append("list_element_unreadable")
+                return n
+            count += 1
+            was_bare = self.kind == "bare"
+            i = self.skip_ws(j, True, True)
+            if i < n and s[i] == ",":
+                i += 1
+            elif i < n and s[i] == closer:
+                return i + 1
+            elif was_bare:
+                return n  # a bare word followed by more code (a comprehension, a call, a cast): an expression, not a list
+            else:
+                self.bad.append("list_not_closed")
+                return n
+
+    def _skip_expr(self, i: int) -> int:
+        """Position of the top-level ``,`` / closer after the expression at ``i`` (strings and nested pairs skipped)."""
+        s, n = self.s, self.n
+        lim = min(n, i + _DECL_OBJ_MAX)
+        d = 0
+        while i < lim:
+            c = s[i]
+            if c in "\"'`":
+                got = self.string_at(i)
+                if got is None or got[0] is None:
+                    return n
+                i = got[1]
+                continue
+            if c in "[({":
+                d += 1
+            elif c in "])}":
+                if d == 0:
+                    return i
+                d -= 1
+            elif c in ",;" and d == 0:
+                return i
+            i += 1
+        if lim < n:
+            self.bad.append("object_too_long")
+            return n
+        return i
+
+    def _obj(self, i: int, depth: int) -> int:
+        """``{...}``: values of the id-bearing keys are read; an object with none of them (and no url) is an unknown
+        shape and is never read as empty. ``{}`` and ``{workspace = true}`` declare nothing."""
+        s, n = self.s, self.n
+        lim = i + _DECL_OBJ_MAX
+        ids = 0
+        other = 0
+        inherit = 0
+        urls: list[str] = []
+        while True:
+            i = self.skip_ws(i, True, True)
+            while i < n and s[i] in ",;":
+                i = self.skip_ws(i + 1, True, True)
+            if i >= n or i > lim:
+                self.bad.append("object_too_long" if i > lim else "object_not_closed")
+                return n
+            if s[i] == "}":
+                break
+            got = self.string_at(i)
+            if got is not None:
+                if got[0] is None:
+                    return n
+                key, i = got[0], got[1]
+            else:
+                km = _OBJ_KEY.match(s, i)
+                if km is None:
+                    self.bad.append("object_unreadable")
+                    return n
+                key, i = km.group(0), km.end()
+            i = self.skip_ws(i, True)
+            om = _OBJ_OP.match(s, i)
+            if om is None:
+                self.bad.append("object_unreadable")
+                return n
+            i = self.skip_ws(om.end(), True)
+            kl = _ckey(key.lstrip(":"))
+            if kl in _ID_KEYS or _LICENSE_JSON_KEY.match(kl):
+                j = self.value(i, depth, True, True)
+                if j is None:
+                    self.bad.append("object_unreadable")
+                    return n
+                ids += 1
+                i = j
+            elif kl in _URL_KEYS:
+                saved, self.out = self.out, urls
+                j = self.value(i, depth, True, True)
+                self.out = saved
+                i = self._skip_expr(i) if j is None else j
+            else:
+                inherit += 1 if kl in _INHERIT_KEYS else 0
+                other += 1
+                i = self._skip_expr(i)
+        if ids:
+            self.soft.extend(urls)
+        elif urls:
+            self.out.extend(urls)
+        elif not other and not ids:
+            pass  # {} declares nothing
+        elif inherit != other:
+            self.bad.append("unknown_object_shape")
+        return i + 1
+
+    def _bare(self, i: int, flow: bool) -> Optional[int]:
+        s, n = self.s, self.n
+        if self.bare_hard and not flow:
+            e = s.find("\n", i)
+            e = n if e < 0 else e
+            raw = re.sub(r"[ \t]+(?:#|//).*$", "", s[i:e].rstrip("\r")).strip().rstrip(",;").strip()
+            if len(raw) > _DECL_VALUE_MAX:
+                self.bad.append("value_too_long")
+                return e
+            self.kind = "bare"
+            if raw and raw.lower() not in _NULLISH:
+                self.out.append(raw)
+            return e
+        m = _BARE_TOKEN_RE.match(s, i)
+        if m is None:
+            return None
+        tok = m.group(0)
+        self.kind = "bare"
+        if tok.lower() not in _NULLISH:
+            (self.out if self.bare_hard else self.soft).append(tok)
+        return m.end()
+
+    def table(self, pos: int) -> None:
+        """Body of a TOML ``[project.license]`` / ``[[licenses]]`` table that starts at ``pos``: the id-bearing keys are
+        read, urls are drop evidence, a table with neither is an unknown shape (``_obj`` rules)."""
+        s, n = self.s, self.n
+        end = s.find("\n[", pos)
+        end = n if end < 0 else end
+        if end - pos > _DECL_OBJ_MAX * 4:
+            self.bad.append("object_too_long")
+            end = pos + _DECL_OBJ_MAX * 4
+        ids = other = inherit = 0
+        urls: list[str] = []
+        off = pos
+        for line in s[pos:end].split("\n"):
+            lm = _TABLE_LINE.match(line)
+            start = off
+            off += len(line) + 1
+            if lm is None:
+                if line.strip() and not line.lstrip().startswith("#"):
+                    self.bad.append("object_unreadable")
+                continue
+            kl = _ckey(lm.group(1))
+            vstart = start + lm.end()
+            if kl in _ID_KEYS:
+                if self.value(vstart, 0, False, False) is None:
+                    self.bad.append("object_unreadable")
+                ids += 1
+            elif kl in _URL_KEYS:
+                saved, self.out = self.out, urls
+                self.value(vstart, 0, False, False)
+                self.out = saved
+            else:
+                other += 1
+                inherit += 1 if kl in _INHERIT_KEYS else 0
+        if ids:
+            self.soft.extend(urls)
+        elif urls:
+            self.out.extend(urls)
+        elif other and inherit != other:
+            self.bad.append("unknown_object_shape")
+
+    def tail_ok(self, pos: int) -> bool:
+        """The rest of the line after a complete value is empty, a separator, a comment or the next attribute."""
+        return pos >= self.n or _TAIL_OK.match(self.s, pos) is not None
+
+    def site(self, pos: int, op: Optional[str], soft_site: bool, bare_hard: bool, flow: bool,
+             noop: bool = False) -> None:
+        """Reads the value of one licence key whose operator ended at ``pos`` (``noop``: the key has no operator,
+        ``set(LICENSE "GPL")``; its path-like strings are drop evidence only)."""
+        s, n = self.s, self.n
+        saved_bad = self.bad
+        if soft_site:
+            self.bad = []
+        self.out = self.soft if soft_site else self.hard
+        self.bare_hard = bare_hard and not soft_site
+        try:
+            j = self.skip_ws(pos, not self.bare_hard)
+            if j >= n or (self.bare_hard and s[j] in "\r\n"):
+                return  # nothing after the key on its line (a Makefile ``LICENSE =`` is empty)
+            if op == ":" and "\n" in s[pos:j] and s[j] not in "\"'`[{(%":
+                return  # a YAML block under the key: ``_yaml_values`` reads it
+            if noop and self.lang in ("ruby", "rb"):
+                cm = _RB_COMBINATOR.match(s, j)
+                if cm:
+                    j = self.skip_ws(cm.end(), True)
+            mark = len(self.out)
+            end = self.value(j, 0, False, flow)
+            if noop and not soft_site:
+                for idx in range(mark, len(self.hard)):
+                    if _PATHLIKE.search(self.hard[idx]):
+                        self.soft.append(self.hard[idx])
+                        self.hard[idx] = ""
+            if end is None:
+                if s[j] not in _SKIP_SILENT:
+                    self.bad.append("licence_key_unreadable")
+                return
+            if (self.kind in ("str", "seq", "obj") and len(self.out) > mark
+                    and not self.tail_ok(end)):
+                self.bad.append("value_continues")
+        finally:
+            self.bad = saved_bad
+            self.out = self.hard
+
+
+_URL_RE = re.compile(r"(?:https?:)?//(?:www\.)?([a-z0-9.\-]{1,80})/([^\s\"'<>)]{0,300})", re.IGNORECASE)
+_URL_EXT = re.compile(r"(?:\.html?|\.php|\.txt|\.md|\.shtml)$")
+_NAME_TABLE: dict[str, str] = {}
+for _spdx, _names in (
+    ("MIT", ("mit", "expat", "mit expat", "mit x11", "x11")),
+    ("Apache-2.0", ("apache", "apache20", "apache 20", "apache 2.0", "apache 2", "apache2", "apache2.0", "asl 2.0", "asl2", "apache 2.0 apache 2", "alv2",
+                    "apache license 2.0", "apache.org licenses license 2.0")),
+    ("BSD-3-Clause", ("bsd", "bsd 3c", "bsd 3 clause", "bsd 3", "bsd3", "bsd3clause", "new bsd", "modified bsd", "revised bsd",
+                      "3 clause bsd", "bsd new", "bsd style", "bsd like")),
+    ("BSD-2-Clause", ("bsd 2c", "bsd 2 clause", "bsd 2", "bsd2", "bsd2clause", "simplified bsd", "freebsd", "2 clause bsd", "bsd simplified")),
+    ("BSD-4-Clause", ("bsd 4 clause", "bsd 4", "original bsd", "4 clause bsd")),
+    ("ISC", ("isc",)), ("Unlicense", ("unlicense", "the unlicense")), ("Zlib", ("zlib", "zlib libpng")),
+    ("PSF-2.0", ("psf", "python software foundation", "psf 2.0")), ("BSL-1.0", ("boost", "bsl 1.0", "boost 1.0")),
+    ("CC0-1.0", ("cc0", "cc0 1.0", "cc0 1.0 universal", "cc zero")), ("WTFPL", ("wtfpl",)), ("0BSD", ("0bsd",)),
+):
+    for _nm in _names:
+        _NAME_TABLE[_nm] = _spdx
+_NAME_DROP = frozenset(("the", "license", "licence", "licensed", "licenses", "software", "version", "ver", "v", "open", "source"))
+_OPEN_SOURCE_SLUGS = {"bsd-license": "BSD-3-Clause", "mit-license": "MIT", "apache2.0": "Apache-2.0", "apache-2.0": "Apache-2.0",
+                      "bsd-3-clause": "BSD-3-Clause", "bsd-2-clause": "BSD-2-Clause", "mit": "MIT", "isc": "ISC",
+                      "zlib": "Zlib", "bsl-1.0": "BSL-1.0", "unlicense": "Unlicense", "psf-2.0": "PSF-2.0"}
+_PAREN = re.compile(r"[ \t]*\([^()]{0,200}\)")
+_NAME_SPLIT = re.compile(r"(\s+(?:and|or|with)\s+|\s*[/&]\s*)", re.IGNORECASE)
+
+
+def _name_id(part: str) -> Optional[str]:
+    """SPDX id of a common licence name (``MIT License``, ``Apache Software License, Version 2.0``, ``BSD 3-Clause``);
+    ``None`` for anything else. Pure; exact table hits only, so an unknown name stays unknown."""
+    low = re.sub(r"\bv(?=\d)", "", part.lower())
+    words = [w for w in re.sub(r"[^a-z0-9.]+", " ", low).split() if w not in _NAME_DROP]
+    return _NAME_TABLE.get(" ".join(words).strip("."))
+
+
+def _url_id(value: str) -> Optional[str]:
+    """SPDX-ish id named by a well-known licence url (``https://opensource.org/licenses/MIT``,
+    ``http://www.apache.org/licenses/LICENSE-2.0``, ``https://www.gnu.org/licenses/gpl-3.0.html``), else ``None``."""
+    m = _URL_RE.fullmatch(value.strip().strip("<>").strip())
+    if m is None:
+        return None
+    host, path = m.group(1).lower(), _URL_EXT.sub("", m.group(2).strip("/").lower())
+    parts = [p for p in path.split("/") if p]
+    if host == "opensource.org" and len(parts) == 2 and parts[0] in ("licenses", "license"):
+        return _OPEN_SOURCE_SLUGS.get(parts[1], _name_id(parts[1]) or parts[1])
+    if host == "apache.org" and parts[:2] == ["licenses", "license-2.0"]:
+        return "Apache-2.0"
+    if host == "spdx.org" and len(parts) == 2 and parts[0] == "licenses":
+        return parts[1]
+    if host == "choosealicense.com" and len(parts) == 2 and parts[0] == "licenses":
+        return parts[1]
+    if host == "gnu.org" and parts and parts[0] == "licenses":
+        slug = [p for p in parts[1:] if p != "old-licenses"]
+        return slug[0] if len(slug) == 1 else None
+    if host == "creativecommons.org" and parts[:1] == ["licenses"] and len(parts) in (2, 3):
+        return "CC-" + "-".join(parts[1:]).upper() if len(parts) == 3 else None
+    if host == "creativecommons.org" and parts[:2] == ["publicdomain", "zero"]:
+        return "CC0-1.0"
+    if host == "unlicense.org":
+        return "Unlicense"
+    if host == "wtfpl.net":
+        return "WTFPL"
+    return None
+
+
+def normalise_licence_value(value: str) -> Optional[str]:
+    """A common-name or url spelling of a declared licence read as an SPDX expression, or ``None`` when ``value`` has no
+    such reading. Used only after the value failed to classify (``unknown_spdx``), and its result is classified by the
+    same policy, so a copyleft name still drops. ``MIT/Apache-2.0`` is ``MIT OR Apache-2.0``; ``BSD`` alone is
+    ``BSD-3-Clause`` (every BSD variant is permissive or attribution in the policy, so the choice cannot admit a
+    restricted licence). ``SEE LICENSE IN <file>`` and ``@license React`` are not names and stay unknown."""
+    v = value.strip().strip("<>").strip()
+    u = _url_id(v)
+    if u is not None:
+        return u
+    if len(v) > 300:
+        return None
+    # a parenthetical remark (``(Expat)``, ``(the "License")``, ``(https://www.apache.org/licenses/)``) names nothing more
+    bare = _PAREN.sub("", v).strip(" \t,;.")
+    if "://" in bare or not bare or bare.lower() in _NULLISH:
+        return None  # ``none (public domain)`` is not read as the id ``NONE``
+    pieces = _NAME_SPLIT.split(bare)
+    out: list[str] = []
+    for idx, p in enumerate(pieces):
+        if idx % 2:
+            sep = p.strip().lower()
+            out.append(" OR " if sep == "/" else " AND " if sep in ("and", "&") else " WITH " if sep == "with" else " OR ")
+        else:
+            out.append(_name_id(p) or p.strip())
+    joined = "".join(out).strip()
+    return joined if joined and joined != value.strip() else None
+
+
 # Lines that may precede the licence comment without being code: tags, package/module lines, encoding cookies.
 _PREAMBLE = re.compile(
     r"(?:package\s{1,4}[\w.]{1,200};?|module\s{1,4}[\w.]{1,200}[^\n]{0,40}|namespace\s{1,4}[\w\\]{1,200};?"
@@ -710,151 +1295,177 @@ class FileLicenceScanner:
         return _COMPAT_BEFORE.search(before) is not None or _COMPAT_AFTER.match(after) is not None
 
     @staticmethod
-    def _read_decl_values(text: str, pos: int, opened: bool, bad: list[str]) -> list[str]:
-        """Quoted values after a declaration key (``_LICENSE_DECL`` ended at ``pos``): a single value, or with
-        ``opened`` every element of a ``[...]`` list (quoted strings, or ``{type: ..}`` objects whose type/name/spdx/id/
-        text values are read). A value or object longer than its cap, a list longer than ``_DECL_LIST_MAX``, and a list
-        that does not close after its last element append to ``bad`` (the value was never fully read)."""
-        out: list[str] = []
-        n = len(text)
-        i = pos
-        count = 0
-        while True:
-            while i < n and text[i] in " \t\r\n":
-                i += 1
-            if i >= n:
-                break
-            ch = text[i]
-            if count >= _DECL_LIST_MAX:
-                bad.append("list_too_long")
-                break
-            if ch in "\"'":
-                j = i + 1
-                lim = min(n, i + 1 + _DECL_VALUE_MAX)
-                while j < lim and text[j] not in "\"'\r\n":
-                    j += 1
-                if j >= lim:
-                    if j < n and text[j] not in "\"'\r\n":
-                        bad.append("value_too_long")
-                    break
-                if text[j] in "\r\n":
-                    break
-                k = j + 1
-                while k < n and text[k] in " \t":
-                    k += 1
-                if k < n and text[k] == ":":  # a quoted key, not a value
-                    break
-                out.append(text[i + 1:j].strip())
-                count += 1
-                i = j + 1
-            elif ch == "{" and (opened or count == 0):
-                end = text.find("}", i, i + _DECL_OBJ_MAX)
-                if end < 0:
-                    bad.append("object_too_long")
-                    break
-                found = [m.group(1).strip() for m in _DECL_OBJ_KEY.finditer(text, i, end)]
-                if not found:
-                    break
-                out.extend(found)
-                count += 1
-                i = end + 1
-            else:
-                break
-            if not opened:
-                break
-            while i < n and text[i] in " \t\r\n":
-                i += 1
-            if i < n and text[i] == ",":
-                i += 1
-                continue
-            if i < n and text[i] != "]":
-                bad.append("list_not_closed")
-            break
-        return out
-
-    @staticmethod
-    def _yaml_values(text: str, bad: list[str]) -> list[str]:
-        """Values under ``license:`` / ``licenses:`` keys of a YAML document: a scalar, a flow list ``[a, b]`` (it may
-        span lines), or a block list (``- item``, ``- type: X``, ``- {type: X}``) / nested mapping. Line based, no YAML
-        library. Anything it cannot read (a block scalar ``|``/``>``, an unclosed flow list, a block longer than
-        ``_YAML_BLOCK_LINES`` lines) appends to ``bad``."""
+    def _yaml_values(text: str, bad: list[str], scalars: bool, soft: list[str]) -> list[str]:
+        """Values under ``license:`` / ``licenses:`` keys of a YAML document, wherever it sits (a ``.yaml`` file, markdown
+        front matter, a fenced block, a heredoc): a scalar (hard only when ``scalars``, else drop evidence in ``soft``:
+        outside YAML ``"license": "MIT",`` is code), a flow list ``[a, b]`` or flow mapping (they may span lines), a
+        block list (``- item``, ``- type: X``, ``- {type: X}``), a nested mapping (``spdx-id:`` / ``key:`` / ``name:``
+        children; a mapping with none of them and no url is an unknown shape) and ``? license`` / ``: value`` pairs.
+        Line based, no YAML library; indentation counts a tab as eight columns. Anything it cannot read (a block scalar
+        ``|``/``>``, an unclosed flow collection, a block longer than ``_YAML_BLOCK_LINES`` lines) appends to ``bad``."""
         out: list[str] = []
         lines = text.split("\n")
+        n_lines = len(lines)
 
         def clean(v: str) -> str:
-            v = re.sub(r"[ \t]+#.*$", "", v.strip()).strip()
+            v = re.sub(r"[ \t]+#.*$", "", v.strip()).strip().rstrip(",").strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                 v = v[1:-1]
             return v.strip()
 
-        def flow(body: str, idx: int) -> None:
+        def gather(body: str, idx: int, opener: str, closer: str) -> Optional[str]:
             buf = body
             j = idx
-            while "]" not in buf and j + 1 < len(lines) and j - idx < _YAML_BLOCK_LINES:
+            while buf.count(closer) < buf.count(opener) + (1 if opener == "[" else 0) \
+                    and j + 1 < n_lines and j - idx < _YAML_BLOCK_LINES:
                 j += 1
                 buf += " " + lines[j]
-            if "]" not in buf:
+            return buf if buf.count(closer) >= buf.count(opener) + (1 if opener == "[" else 0) else None
+
+        def map_values(mp: str) -> None:
+            ids = [clean(x) for x in _YAML_MAP_ID.findall(mp)]
+            urls = [clean(x) for x in _YAML_MAP_URL.findall(mp)]
+            if ids:
+                out.extend(ids)
+                soft.extend(urls)
+            elif urls:
+                out.extend(urls)
+            elif mp.strip("{} \t"):
+                bad.append("yaml_unknown_object")
+
+        def flow_seq(body: str, idx: int) -> None:
+            buf = gather(body, idx, "[", "]")
+            if buf is None:
                 bad.append("yaml_flow_unclosed")
                 return
-            if "{" in buf:
-                out.extend(clean(m.group(1)) for m in re.finditer(
-                    r"(?:type|name|spdx|id|text|license)[ \t]*:[ \t]*([^,}\]]+)", buf, re.I))
+            maps = _YAML_MAP.findall(buf)
+            rest = _YAML_MAP.sub("", buf)
+            if "]" not in rest:
+                bad.append("yaml_flow_unclosed")
                 return
-            items = buf[:buf.index("]")].split(",")
+            rest = rest[:rest.index("]")]
+            if "{" in rest or "}" in rest:
+                bad.append("yaml_flow_unreadable")
+            for mp in maps:
+                map_values(mp)
+            items = rest.split(",")
             if len(items) > _DECL_LIST_MAX:
                 bad.append("yaml_list_too_long")
             out.extend(clean(x) for x in items[:_DECL_LIST_MAX] if clean(x))
 
+        def flow_mapping(body: str, idx: int) -> None:
+            buf = gather(body, idx, "{", "}")
+            if buf is None:
+                bad.append("yaml_flow_unclosed")
+                return
+            if "{" in _YAML_MAP.sub("", buf) or "}" in _YAML_MAP.sub("", buf):
+                bad.append("yaml_flow_unreadable")
+            for mp in _YAML_MAP.findall(buf):
+                map_values(mp)
+
         for idx, line in enumerate(lines):
-            m = _YAML_KEY.match(line.rstrip("\r"))
-            if not m:
-                continue
-            indent = len(m.group(1).expandtabs(8))
-            rest = clean(m.group(2) or "") if (m.group(2) or "").strip()[:1] not in ("[", "{") else (m.group(2) or "").strip()
+            ln = line.rstrip("\r")
+            qm = _YAML_QKEY.match(ln)
+            if qm:
+                indent = len(qm.group(1).expandtabs(8))
+                k = idx + 1
+                while k < n_lines and not lines[k].strip():
+                    k += 1
+                cm = _YAML_COLON.match(lines[k].rstrip("\r")) if k < n_lines else None
+                if cm is None:
+                    bad.append("yaml_complex_key")
+                    continue
+                rest, at = (cm.group(1) or "").strip(), k
+            else:
+                m = _YAML_KEY.match(ln)
+                if not m:
+                    continue
+                indent = len((m.group(1) + m.group(2)).expandtabs(8))
+                rest, at = (m.group(3) or "").strip(), idx
+            if rest.startswith(("[", "{")) and not scalars:
+                continue  # outside YAML a ``license: [..]`` / ``{..}`` value is code or prose: the declaration reader has it
             if rest.startswith("["):
-                flow(rest[1:], idx)
+                flow_seq(rest[1:], at)
             elif rest.startswith("{"):
-                out.extend(clean(x.group(1)) for x in re.finditer(
-                    r"(?:type|name|spdx|id|text|license)[ \t]*:[ \t]*([^,}]+)", rest, re.I))
-            elif rest in ("|", ">", "|-", ">-", "|+", ">+"):
+                flow_mapping(rest, at)
+            elif re.fullmatch(r"[|>][+\-0-9]*", rest):
                 bad.append("yaml_block_scalar")
-            elif rest:
-                out.append(rest)
+            elif rest and not rest.startswith("#"):
+                if clean(rest).lower() not in _NULLISH:
+                    (out if scalars else soft).append(clean(rest))
             else:
                 taken = 0
-                for j in range(idx + 1, len(lines)):
-                    ln = lines[j].rstrip("\r")
-                    if not ln.strip() or ln.lstrip().startswith("#"):
+                first_ind = -1
+                ids = 0
+                other = 0
+                urls: list[str] = []
+
+                def flush() -> None:
+                    if other and not ids:
+                        if urls:
+                            out.extend(urls)
+                        elif scalars:  # outside YAML the lines under a ``License:`` heading are prose
+                            bad.append("yaml_unknown_object")
+                    elif ids:
+                        soft.extend(urls)
+
+                for j in range(at + 1, n_lines):
+                    ln2 = lines[j].rstrip("\r")
+                    body = ln2.strip()
+                    if not body or body.startswith("#"):
                         continue
-                    ind = len(ln) - len(ln.lstrip())
-                    body = ln.strip()
-                    if ind < indent or (ind == indent and not body.startswith("-")):
+                    ind = len(ln2[:len(ln2) - len(ln2.lstrip())].expandtabs(8))
+                    is_item = body == "-" or body.startswith(("- ", "-\t"))
+                    if ind < indent or (ind == indent and not is_item) or body in ("---", "...") or body.startswith("--- "):
                         break
                     taken += 1
                     if taken > _YAML_BLOCK_LINES:
-                        bad.append("yaml_block_too_long")
+                        if scalars:
+                            bad.append("yaml_block_too_long")
                         break
-                    if body.startswith("-"):
+                    if first_ind < 0:
+                        first_ind = ind
+                    if is_item:
+                        if ind <= first_ind:
+                            flush()
+                            ids, other, urls = 0, 0, []
                         body = body[1:].strip()
-                    km = re.match(r"(?:type|name|spdx|id|text|license)[ \t]*:[ \t]*(.*)$", body, re.I)
+                    km = _YAML_CHILD_ID.match(body)
                     if km:
-                        body = km.group(1)
-                    elif re.match(r"[A-Za-z_][\w\-]*[ \t]*:([ \t]|$)", body):
-                        continue  # another key of the same mapping (url, file ...)
-                    if body.startswith("{"):
-                        out.extend(clean(x.group(1)) for x in re.finditer(
-                            r"(?:type|name|spdx|id|text|license)[ \t]*:[ \t]*([^,}]+)", body, re.I))
-                    elif body.startswith("["):
-                        flow(body[1:], j)
+                        ids += 1
+                        v = km.group(1).strip()
+                        if v.startswith("["):
+                            flow_seq(v[1:], j)
+                        elif v.startswith("{"):
+                            flow_mapping(v, j)
+                        elif re.fullmatch(r"[|>][+\-0-9]*", v):
+                            bad.append("yaml_block_scalar")
+                        elif clean(v):
+                            out.append(clean(v))
+                        continue
+                    um = _YAML_CHILD_URL.match(body)
+                    if um:
+                        other += 1
+                        urls.append(clean(um.group(1)))
+                    elif _YAML_OTHER_KEY.match(body):
+                        other += 1
+                    elif body.startswith("{") and scalars:
+                        flow_mapping(body, j)
+                    elif body.startswith("[") and scalars:
+                        flow_seq(body[1:], j)
                     elif clean(body):
-                        out.append(clean(body))
+                        (out if scalars or is_item else soft).append(clean(body))
+                flush()
         return out
 
     @staticmethod
-    def _json_values(text: str, bad: list[str]) -> Optional[list[str]]:
-        """Every string under a ``license`` / ``licenses`` key of a JSON document, walking every list element and
-        object (``type``/``name``/``spdx``/``id``/``text``/``license`` values), duplicate keys included. ``None`` when
-        the document is too large or does not parse (the caller falls back to the regex path)."""
+    def _json_values(text: str, bad: list[str], soft: list[str], has_key: bool) -> Optional[list[str]]:
+        """Every string under a ``license`` / ``licenses`` key of a JSON document, walking every list element and object
+        (``_ID_KEYS`` values, so ``{"key": "gpl-3.0"}`` and ``{"expression": ...}`` are read; urls are drop evidence unless
+        they are all the object holds), duplicate keys included. An object with none of those keys, or a number, is not a
+        licence name and appends to ``bad``. ``None`` when the document is too large or does not parse (the caller falls
+        back to the regex path). A document nested deeper than 200 levels appends to ``bad`` only when it holds a licence
+        key (``has_key``)."""
         if len(text) > _JSON_MAX:
             return None
 
@@ -867,22 +1478,49 @@ class FileLicenceScanner:
             return None
         out: list[str] = []
 
+        def strings(node: Any) -> list[str]:
+            if isinstance(node, str):
+                return [node.strip()]
+            if isinstance(node, list) and not isinstance(node, _Pairs):
+                return [s for v in node for s in strings(v)]
+            return []
+
         def under(node: Any, depth: int) -> None:
             if depth > 200:
-                bad.append("json_too_deep")
+                if has_key:
+                    bad.append("json_too_deep")
             elif isinstance(node, str):
                 out.append(node.strip())
+            elif node is None or isinstance(node, bool):
+                pass
+            elif isinstance(node, (int, float)):
+                bad.append("json_non_string")
             elif isinstance(node, _Pairs):
+                ids = other = 0
+                urls: list[str] = []
                 for k, v in node:
-                    if k.lower() in _JSON_VALUE_KEYS or _LICENSE_JSON_KEY.match(k):
+                    kl = _ckey(k)
+                    if kl in _ID_KEYS or _LICENSE_JSON_KEY.match(k):
+                        ids += 1
                         under(v, depth + 1)
+                    elif kl in _URL_KEYS:
+                        urls.extend(strings(v))
+                    elif kl not in _INHERIT_KEYS:
+                        other += 1
+                if ids:
+                    soft.extend(urls)
+                elif urls:
+                    out.extend(urls)
+                elif other:
+                    bad.append("json_unknown_object")
             elif isinstance(node, list):
                 for v in node:
                     under(v, depth + 1)
 
         def walk(node: Any, depth: int) -> None:
             if depth > 200:
-                bad.append("json_too_deep")
+                if has_key:
+                    bad.append("json_too_deep")
             elif isinstance(node, _Pairs):
                 for k, v in node:
                     if _LICENSE_JSON_KEY.match(k):
@@ -895,59 +1533,187 @@ class FileLicenceScanner:
         walk(doc, 0)
         return out
 
-    def _kv_collect(self, text: str, lang: Optional[str]) -> tuple[list[str], list[str]]:
-        """Every licence value declared by a comment key, declaration, manifest field or XML element, and the list of
-        reasons a declaration was found but not fully read (value cut by a cap, list not closed, a JSON/YAML document
-        that cannot be read). A non-empty second list quarantines the file unless a drop is found in what was read."""
+    @staticmethod
+    def _xml_values(text: str, bad: list[str], soft: list[str], blob_soft: bool = False) -> list[str]:
+        """Values of XML ``<license>`` elements (any namespace prefix, comments and CDATA inside, ``<name>`` / ``<url>``
+        children in any order, ``type="expression"`` text, id attributes). A ``<licenses>`` container is read through its
+        ``<license>`` children. An element that does not close within ``_XML_READ_MAX`` characters, or whose children
+        include no name and no url, appends to ``bad``."""
+        out: list[str] = []
+        for m in _XML_OPEN.finditer(text):
+            attrs = m.group("attrs") or ""
+            plural = bool(m.group("pl"))
+            if not plural:
+                out.extend((a if a is not None else b).strip() for a, b in _XML_ATTR_ID.findall(attrs) if (a or b))
+            if attrs.rstrip().endswith("/"):
+                continue
+            if plural:
+                tm = re.compile(r"[ \t\r\n]*([^<\s][^<]{0,%d})" % _XML_READ_MAX).match(text, m.end())
+                if tm:
+                    out.append(html.unescape(tm.group(1)).strip())
+                continue
+            cm = None
+            for c in _XML_CLOSE.finditer(text, m.end(), m.end() + _XML_READ_MAX + 20):
+                if not c.group("pl"):
+                    cm = c
+                    break
+            if cm is None:
+                bad.append("xml_value_cut")
+                continue
+            body = re.sub(r"<!--.*?-->", "", text[m.end():cm.start()], flags=re.DOTALL)
+            if "<!--" in body:
+                bad.append("xml_comment_unclosed")
+            body = body.replace("<![CDATA[", "").replace("]]>", "")
+            ids: list[str] = []
+            urls: list[str] = []
+            other = 0
+            for c in _XML_CHILD.finditer(body):
+                tag = c.group(1).lower()
+                inner = html.unescape(_XML_TAGS.sub("", c.group(2) or "")).strip()
+                if tag in _XML_ID_TAGS:
+                    ids.append(inner)
+                elif tag in _XML_URL_TAGS:
+                    urls.append(inner)
+                else:
+                    other += 1
+            leftover = html.unescape(_XML_TAGS.sub("", _XML_CHILD.sub("", body))).strip()
+            if leftover:
+                # free text of several lines inside code or prose is a licence text, not a name: drop evidence only
+                (soft if blob_soft and ("\n" in leftover or len(leftover) > 200) else out).append(leftover)
+            if ids:
+                out.extend(ids)
+                soft.extend(urls)
+            elif urls:
+                out.extend(urls)
+            elif other:
+                bad.append("xml_unknown_shape")
+        return out
+
+    def _kv_collect(self, text: str, lang: Optional[str]) -> tuple[list[str], list[str], list[str]]:
+        """``(values, soft, bad)``: every licence value declared by a comment key, declaration, manifest field or XML
+        element (``values``: each must classify), the values that are only drop evidence (``soft``: a url beside a licence
+        name, a bare word after a key in code, a ``def f(license='x')`` default, a ``license: str`` annotation) and the
+        reasons a declaration was found but not fully read (value cut by a cap, list or object not closed or of an unknown
+        shape, text after the value, a JSON/YAML document that cannot be read). A non-empty ``bad`` quarantines the file
+        unless a drop is found in what was read. ``\\uXXXX`` escapes are decoded first (``"\\u006cicense"`` is a key)."""
         values: list[str] = []
+        soft: list[str] = []
         bad: list[str] = []
         label = (lang or "").strip().lower()
+        is_yaml = label in ("yaml", "yml")
+        dtext = _U_ESCAPE.sub(lambda mo: chr(int(mo.group(1), 16)), text) if "\\u" in text else text
         for m in _LICENSE_KV.finditer(text):
-            raw = m.group(1)
-            if label in ("yaml", "yml") and raw.lstrip()[:1] in ("[", "{", "|", ">"):
+            raw = m.group("val")
+            if is_yaml and raw.lstrip()[:1] in ("[", "{", "|", ">"):
                 continue  # a YAML list / mapping / block scalar value: ``_yaml_values`` reads it
             if len(raw) == _KV_VALUE_MAX and m.end() < len(text) and text[m.end()] not in "\r\n":
                 bad.append("kv_value_cut")  # the cap cut the line: the rest was never read
-            values.append(_KV_TAIL.sub("", raw).strip(" \t*#/"))
-        json_vals = self._json_values(text, bad) if label in ("json", "jsonc") else None
-        json_ok = json_vals is not None
-        if json_ok:
-            values.extend(json_vals)
-        elif label in ("json", "jsonc") and _LICENSE_KEY_ANY.search(text):
-            bad.append("json_unreadable")
+            val = _KV_TAIL.sub("", raw).strip(" \t*#/")
+            if "<" in val and ">" in val:  # ``License: <a href="https://opensource.org/licenses/MIT">MIT</a>``
+                hrefs = [h for h in _HREF.findall(val) if _url_id(h) is not None]
+                val = hrefs[0] if hrefs else (_XML_TAGS.sub(" ", val).strip(" \t*#/") or val)
+            if val.lower() in _NULLISH:
+                continue
+            if m.group("mark") is None and label in _CODE_LANGS and _KV_ANNOTATION.match(val):
+                soft.append(val)
+            else:
+                values.append(val)
+        has_key = _LICENSE_KEY_ANY.search(dtext) is not None
+        json_ok = False
+        if label in ("json", "jsonc"):
+            json_vals = self._json_values(text, bad, soft, has_key)
+            json_ok = json_vals is not None
+            if json_ok:
+                values.extend(json_vals)
+            elif has_key:
+                bad.append("json_unreadable")
         decl_bad: list[str] = []
-        for m in _LICENSE_DECL.finditer(text):
+        reader = _DeclReader(dtext, label, decl_bad)
+        for m in _TOML_LIC_TABLE.finditer(dtext):
+            reader.table(m.end())
+        declarative = label in _DECLARATIVE or (not label and _INI_SECTION.search(dtext) is not None)
+        for m in _DECL_KEY.finditer(dtext):
+            op = m.group("op")
+            noop = op is None
+            if noop:
+                # ``set(LICENSE "GPL")`` (cmake, upper-case key) and ``license { name = 'GPL' }`` (gradle): no operator
+                nxt = dtext[m.end():m.end() + 1]
+                key_text = m.group(0).strip()
+                if not (label in _NOOP_LANGS and m.group("gap") and not m.group("q") and not m.group("pl")
+                        and nxt not in ("", "\n", "\r")
+                        and (key_text.startswith("LICENSE") if label == "cmake" else
+                             key_text == "license" and (nxt == "{" if label in ("gradle", "groovy") else nxt in "\"':a"))):
+                    continue
             # a plural bare name (``LICENSES = ['MIT', 'GPL']``) is a licence picker in code, not a declaration; the
             # plural counts only as a quoted key (``"licenses": [...]``) or an attribute (``spec.licenses = [...]``)
-            if m.group("pl") and not m.group("q") and (m.start() == 0 or text[m.start() - 1] != "."):
+            if m.group("pl") and not m.group("q") and (m.start() == 0 or dtext[m.start() - 1] != "."):
                 continue
-            values.extend(self._read_decl_values(text, m.end(), bool(m.group("open")), decl_bad))
-        if not json_ok:
-            bad.extend(decl_bad)  # a parsed JSON document was read in full: the hand reader is only extra drop evidence
-        if label in ("yaml", "yml"):
-            values.extend(self._yaml_values(text, bad))
-        for m in _XML_OPEN.finditer(text):
-            rest = text[m.end():m.end() + _XML_READ_MAX]
-            vm = _XML_VALUE.match(rest)
-            if vm is None:
-                continue
-            if vm.end() >= len(rest) and len(rest) == _XML_READ_MAX:
-                bad.append("xml_value_cut")
-            values.append(vm.group(1).strip())
-        return values, bad
+            if m.group("sfx") and m.start() > 0 and dtext[m.start() - 1] == "_":
+                continue  # ``SPDX_LICENSE_IDENTIFIER = "..."``: a constant name, not a ``license-identifier`` key
+            lo = max(0, m.start() - 200)  # the text before the key on its line, at most 200 characters
+            nl = dtext.rfind("\n", lo, m.start())
+            before = dtext[nl + 1:m.start()] if nl >= 0 else dtext[lo:m.start()]
+            at_line_start = nl >= 0 or lo == 0
+            if noop and (before.lstrip().startswith(("#", "//", "*", "/*"))
+                         or (label in ("ruby", "rb") and before.strip() != "")):
+                continue  # a comment line, or ruby ``license`` not at the start of its line: not a declaration
+            in_flow = before.rstrip(" \t\"'")[-1:] in ("{", ",")
+            quoted = m.group("q") is not None
+            head = before[:-1] if quoted and before[-1:] in "\"'" else before  # without the key's own opening quote
+            soft_site = (_SIGNATURE.search(before) is not None                       # def f(license='x')
+                         or head.lstrip().startswith(_COMMENT_LEAD)                  # a comment line
+                         or head.count('"') % 2 == 1 or head.count("'") % 2 == 1    # inside a string literal
+                         or (label in _PROSE_LANGS and not quoted))                  # prose that names the key
+            reader.site(m.end(), op, soft_site,
+                        (declarative and not is_yaml and at_line_start and _BARE_LINE_PREFIX.fullmatch(before) is not None)
+                        or (is_yaml and in_flow),
+                        in_flow, noop)
+        if json_ok:
+            soft.extend(reader.hard)  # a parsed JSON document was read in full: the hand reader is only extra drop evidence
+        else:
+            values.extend(reader.hard)
+            bad.extend(decl_bad)
+        soft.extend(reader.soft)
+        if not json_ok:  # a parsed JSON document was read in full; YAML key lines of it carry nothing more
+            values.extend(self._yaml_values(dtext, bad, is_yaml, soft))
+        if "<" in dtext:
+            xml_bad: list[str] = []
+            values.extend(self._xml_values(dtext, xml_bad, soft, label in _CODE_LANGS or label in _PROSE_LANGS))
+            if label not in _CODE_LANGS:  # XML held in a string of code is read for drop evidence only
+                bad.extend(xml_bad)
+        return values, soft, bad
+
+    def _value_reason(self, value: str) -> Optional[str]:
+        """Policy reason of one declared value; a value that does not classify is read once more as a common licence
+        name or url (``normalise_licence_value``) and the reading of that decides."""
+        reason, _ids = self.policy.evaluate_file_expression(value)
+        if reason == "unknown_spdx":
+            norm = normalise_licence_value(value)
+            if norm is not None:
+                alt, _ids = self.policy.evaluate_file_expression(norm)
+                if alt != "unknown_spdx":
+                    return alt
+        return reason
 
     def _kv_reason(self, text: str, lang: Optional[str] = None) -> tuple[Optional[tuple[str, str]], list[str]]:
         """``@license X`` / ``License: X`` comment keys and machine-readable declarations (JSON/YAML/TOML keys,
         ``license = ...`` assignments, XML elements): each value is classified through the policy (compatibility
         remarks skipped). Returns ``(drop, uncertain)``: ``drop`` is ``(reason, value)`` for the first copyleft or
         restricted value, ``uncertain`` the reasons a declaration was not fully read (see ``_kv_collect``). A value the
-        policy cannot classify quarantines (``unknown_value``); a file with no licence key at all is allowed."""
-        values, bad = self._kv_collect(text, lang)
-        for value in values:
+        policy cannot classify, even as a common name or url, quarantines (``unknown_value``); a file with no licence key
+        at all is allowed."""
+        values, soft, bad = self._kv_collect(text, lang)
+        for value in dict.fromkeys(soft):
             if not value or _COMPAT.search(value):
                 continue
-            reason, _ids = self.policy.evaluate_file_expression(value)
-            if reason in ("copyleft_spdx", "copyleft_disjunction", "restricted_spdx", "no_training_terms"):
+            reason = self._value_reason(value)
+            if reason in _DROP_REASONS:
+                return (("copyleft_header" if reason == "copyleft_spdx" else reason), value[:80]), bad
+        for value in dict.fromkeys(values):
+            if not value or _COMPAT.search(value):
+                continue
+            reason = self._value_reason(value)
+            if reason in _DROP_REASONS:
                 return (("copyleft_header" if reason == "copyleft_spdx" else reason), value[:80]), bad
             if reason == "unknown_spdx" and not bad:
                 bad = ["unknown_value"]  # a declared licence the policy cannot classify is never admitted
