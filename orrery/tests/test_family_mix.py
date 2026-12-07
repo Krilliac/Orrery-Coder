@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 import orrery.train_lm as train_lm  # noqa: E402
 from orrery.checkpointing import load_state_file  # noqa: E402
 from orrery.data_pipeline import EpochWrapError, PinnedShardLoader, prepare_shards  # noqa: E402
+from orrery.data_pipeline import SidecarSpec  # noqa: E402
 from orrery.family_mix import (  # noqa: E402
     FamilyMember,
     MixedFamilyLoader,
@@ -28,6 +29,8 @@ from orrery.family_mix import (  # noqa: E402
     parse_family_specs,
 )
 from orrery.tests.test_training_fixes import _prose_docs, run_env  # noqa: E402,F401
+
+import hashlib  # noqa: E402
 
 BOS = 1
 SEQ = 16
@@ -38,6 +41,10 @@ TOK = "t" * 64  # a stand-in tokenizer digest for the unit-level members
 
 FILE_SEP = 399  # the v5 document opener: every family shard is framed <|file_sep|> body <eos>
 EOS = 2
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _write_family(path: Path, family_index: int, n_tokens: int, opener: int = BOS, eos: bool = False) -> None:
@@ -244,7 +251,7 @@ def test_different_tokenizer_digests_are_refused_and_loaders_closed(tmp_path):
 
 @pytest.mark.parametrize("bad", [0, 0.0, -1.0, float("nan"), float("inf"), True, "2"])
 def test_zero_negative_or_nan_weights_are_refused(tmp_path, bad):
-    spec = [{"name": "a", "manifest": str(tmp_path / "a"), "weight": 1.0}, {"name": "b", "manifest": str(tmp_path / "b"), "weight": bad}]
+    spec = [{"name": "a", "manifest": str(tmp_path / "a" / "manifest.json"), "weight": 1.0}, {"name": "b", "manifest": str(tmp_path / "b" / "manifest.json"), "weight": bad}]
     with pytest.raises(ValueError, match="weight"):
         parse_family_specs(spec)
     p = tmp_path / "w.bin"
@@ -271,7 +278,7 @@ def test_spec_shapes_file_inline_relative_and_bad_entries(tmp_path):
     assert inline[0].manifest == (tmp_path / "fa" / "manifest.json").resolve()
     for bad, msg in (
         ([], "non-empty"),
-        ([{"name": "a", "manifest": "m", "weight": 1}] * 2, "twice"),
+        ([{"name": "a", "manifest": "m/manifest.json", "weight": 1}] * 2, "twice"),
         ([{"name": "a", "manifest": "m", "weight": 1, "extra": 1}], "unexpected"),
         ([{"name": "a", "weight": 1}], "missing"),
         ([{"name": "", "manifest": "m", "weight": 1}], "name"),
@@ -451,7 +458,10 @@ def test_train_lm_smoke_with_data_families_saves_and_resumes_the_mixed_state(run
     assert ls["kind"] == "mixed_family" and ls["names"] == ["alpha", "beta"] and ls["call_index"] == 3
     assert set(ls["families"]) == {"alpha", "beta"}
     assert sum(ls["tokens"]) == 3 * 32
-    assert state["extra"]["run_config"]["data_order"]["families"] == [{"name": "alpha", "weight": 2.0}, {"name": "beta", "weight": 1.0}]
+    fams = state["extra"]["run_config"]["data_order"]["families"]
+    assert [(f["name"], f["weight"]) for f in fams] == [("alpha", 2.0), ("beta", 1.0)]
+    assert [f["manifest_sha256"] for f in fams] == [_sha(run_env["data"] / "manifest.json"), _sha(second / "manifest.json")]
+    assert ls["manifest_sha256"] == [f["manifest_sha256"] for f in fams]
     mix_logs = [json.loads(l) for l in (run_env["out"] / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if '"family_mix"' in l]
     assert mix_logs and set(mix_logs[-1]["family_mix"]) == {"alpha", "beta"}
     telemetry = json.loads(next(run_env["out"].rglob("training_metrics.json")).read_text(encoding="utf-8"))["data_manifest"]
@@ -550,3 +560,348 @@ def test_loader_receives_the_tokenizers_eos_id_on_both_paths(run_env, monkeypatc
     train_lm.main(_families_arg(run_env, _second_family(run_env)) + ["--steps", "1", "--save-state-every", "0", "--new-run"])
     mixed = [kw["eos_id"] for kw in seen if "known_sha256" in kw]
     assert single == [want] and mixed == [want, want]
+
+
+# ====================================================================================== review fixes (F2 round 2)
+
+
+def test_manifest_file_must_be_named_manifest_json(tmp_path):
+    for name in ("custom.json", "families_manifest.json", "manifest.json.bak"):
+        with pytest.raises(ValueError, match=r"must be named manifest\.json"):
+            parse_family_specs([{"name": "a", "manifest": str(tmp_path / "d" / name), "weight": 1}])
+    # a directory and an explicit manifest.json are both fine
+    assert parse_family_specs([{"name": "a", "manifest": str(tmp_path / "d" / "manifest.json"), "weight": 1}])[0].manifest.name == "manifest.json"
+
+
+def test_train_lm_refuses_a_renamed_manifest(run_env):
+    second = _second_family(run_env)
+    (second / "custom.json").write_text((second / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
+    spec = [{"name": "alpha", "manifest": str(run_env["data"]), "weight": 1}, {"name": "beta", "manifest": str(second / "custom.json"), "weight": 1}]
+    argv = run_env["argv"]("--data-families", json.dumps(spec), "--steps", "1")
+    del argv[argv.index("--data-dir") : argv.index("--data-dir") + 2]
+    with pytest.raises(ValueError, match=r"must be named manifest\.json"):
+        train_lm.main(argv)
+
+
+def _members_with_sha(tmp_path, shas, tag="s", exhaustion="error", allow=False, weights=(1.0, 1.0)):
+    members = []
+    for i, (sha, w) in enumerate(zip(shas, weights)):
+        path = tmp_path / f"{tag}_fam{i}.bin"
+        if not path.exists():
+            _write_family(path, i, NEED * 60)
+        members.append(FamilyMember(f"fam{i}", _loader(path, allow_epochs=(exhaustion == "wrap")), w, TOK, manifest_sha256=sha))
+    return MixedFamilyLoader(members, seed=4, exhaustion=exhaustion, allow_manifest_mismatch=allow)
+
+
+def test_loader_state_records_and_checks_every_familys_manifest_digest(tmp_path):
+    with _members_with_sha(tmp_path, ["a" * 64, "b" * 64]) as a:
+        _stream(a, 3)
+        state = a.state_dict()
+    assert state["manifest_sha256"] == ["a" * 64, "b" * 64]
+    with _members_with_sha(tmp_path, ["a" * 64, "c" * 64]) as b:
+        with pytest.raises(ValueError, match="manifest_sha256 mismatch.*fam1"):
+            b.load_state_dict(state)
+        assert b.call_index == 0
+    with _members_with_sha(tmp_path, ["a" * 64, "c" * 64], allow=True) as c:  # --allow-resume-mismatch waives only the digests
+        c.load_state_dict(state)
+        assert c.call_index == 3
+    with _members_with_sha(tmp_path, ["a" * 64, "b" * 64]) as d:
+        d.load_state_dict(state)
+        assert d.call_index == 3
+
+
+def test_partial_restore_leaves_the_loader_untouched_and_missing_keys_are_value_errors(tmp_path):
+    with _mixed(tmp_path, tag="p") as src:
+        _stream(src, 6)
+        good = src.state_dict()
+    with _mixed(tmp_path, tag="p") as ld:
+        _stream(ld, 2)
+        before = ld.state_dict()
+        # the LAST family's state is bad (shard digest): earlier families must not have moved
+        broken = json.loads(json.dumps(good))
+        broken["families"]["fam2"]["shard_sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="Shard SHA-256"):
+            ld.load_state_dict(broken)
+        assert ld.state_dict() == before
+        # a family state that is not a dict, bad counters: refused before anything is restored
+        for mutate, msg in (
+            (lambda st: st["families"].__setitem__("fam1", None), "not a dict"),
+            (lambda st: st.__setitem__("batches", [1]), "invalid counters"),
+            (lambda st: st.__setitem__("call_index", -1), "invalid counters"),
+        ):
+            bad = json.loads(json.dumps(good))
+            mutate(bad)
+            with pytest.raises(ValueError, match=msg):
+                ld.load_state_dict(bad)
+            assert ld.state_dict() == before
+        for key in ("names", "weights", "seed", "worker_rank", "world_size", "exhaustion", "call_index", "batches", "tokens", "families", "manifest_sha256"):
+            bad = {k: v for k, v in good.items() if k != key}
+            with pytest.raises(ValueError, match="missing key"):
+                ld.load_state_dict(bad)
+        assert ld.state_dict() == before
+
+
+def test_weights_are_compared_after_normalizing(tmp_path):
+    with _mixed(tmp_path, tag="w", weights=(2.0, 1.0, 1.0)) as a:
+        _stream(a, 4)
+        state = a.state_dict()
+    with _mixed(tmp_path, tag="w", weights=(4.0, 2.0, 2.0)) as b:
+        b.load_state_dict(state)  # same mix, different scale
+        assert b.call_index == 4
+    with _mixed(tmp_path, tag="w", weights=(2.0, 1.0, 2.0)) as c:
+        with pytest.raises(ValueError, match="weights mismatch"):
+            c.load_state_dict(state)
+
+
+def test_exhaustion_policy_must_match_on_restore(tmp_path):
+    with _mixed(tmp_path, tag="x", exhaustion="error") as a:
+        _stream(a, 2)
+        state = a.state_dict()
+    with _mixed(tmp_path, tag="x", exhaustion="wrap") as b:
+        with pytest.raises(ValueError, match="exhaustion mismatch"):
+            b.load_state_dict(state)
+
+
+def test_families_must_serve_the_same_sidecar_set(tmp_path):
+    p0, p1 = tmp_path / "sc0.bin", tmp_path / "sc1.bin"
+    _write_family(p0, 0, NEED * 20)
+    _write_family(p1, 1, NEED * 20)
+    side = tmp_path / "sc0.mask"
+    side.write_bytes(bytes(p0.stat().st_size // 2))  # one byte per uint16 token
+    with_side = _loader(p0, sidecars={"mask": SidecarSpec((side,))})
+    without = _loader(p1)
+    with pytest.raises(ValueError, match="sidecars"):
+        MixedFamilyLoader([FamilyMember("a", with_side, 1.0, TOK), FamilyMember("b", without, 1.0, TOK)], seed=0)
+    assert with_side._mmaps is None and without._mmaps is None  # both loaders were closed
+
+
+def test_split_budget_by_weight_is_exact_and_proportional():
+    split = train_lm.split_budget_by_weight
+    assert split(10, [1, 1, 1]) == [4, 3, 3]
+    assert sum(split(10, [1, 1, 1])) == 10
+    assert split(5, [2, 1]) == [3, 2]
+    assert split(32, [0.7, 0.2, 0.1]) == [22, 7, 3]
+    for total in range(0, 40):
+        for ws in ([1, 1], [5, 1], [1, 1, 1], [100, 1, 1], [3, 2, 1, 1]):
+            got = split(total, ws)
+            assert sum(got) == total, (total, ws, got)
+            if total >= len(ws):
+                assert min(got) >= 1, (total, ws, got)
+    assert split(2, [5, 1, 1]) == [2, 0, 0]  # fewer batches than families: plain largest remainder, no ceiling overshoot
+    assert split(3, [100, 1, 1]) == [1, 1, 1]
+
+
+def test_train_lm_refuses_data_families_on_more_than_one_rank(run_env):
+    second = _second_family(run_env)
+    with pytest.raises(ValueError, match="multi-rank family draw is not implemented"):
+        train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--world-size", "2", "--worker-rank", "0"])
+
+
+def test_train_lm_resume_is_refused_when_a_later_familys_manifest_changed(run_env):
+    second = _second_family(run_env)
+    argv = _families_arg(run_env, second) + ["--steps", "2", "--save-state-every", "0"]
+    train_lm.main(argv)
+    state_file = run_env["out"] / "training_state.pt"
+    resume = argv + ["--resume-state", str(state_file)]
+    train_lm.main(resume)  # control: unchanged families resume (nothing left to train, but the checks pass)
+    # swap the SECOND family's val shard and re-pin its digest: the loader state pins train shards only
+    m = json.loads((second / "manifest.json").read_text(encoding="utf-8"))
+    vpath = second / m["shards"]["val"]["filename"]
+    arr = np.fromfile(vpath, dtype="<u2")
+    arr[5:50] = arr[5:50][::-1]
+    arr.tofile(vpath)
+    m["shards"]["val"]["sha256"] = _sha(vpath)
+    (second / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"data_order\.families.*manifest_sha256"):
+        train_lm.main(resume)
+    # the run-config check is waivable; the loader's own check then still refuses nothing (waived together)
+    train_lm.main(resume + ["--allow-resume-mismatch"])
+
+
+def test_source_hashes_include_family_mix_only_for_data_families(run_env):
+    default_keys = set(train_lm.collect_source_hashes())
+    assert "family_mix.py" not in default_keys
+    with_fam = train_lm.collect_source_hashes(data_families=True)
+    assert set(with_fam) == default_keys | {"family_mix.py"}
+    assert with_fam["family_mix.py"] == _sha(Path(train_lm.__file__).resolve().parent / "family_mix.py")
+    plain = train_lm.main(run_env["argv"]("--steps", "1", "--save-state-every", "0"))
+    assert "family_mix.py" not in plain["source_sha256"]
+    mixed = train_lm.main(_families_arg(run_env, _second_family(run_env)) + ["--steps", "1", "--save-state-every", "0", "--new-run"])
+    assert mixed["source_sha256"]["family_mix.py"] == with_fam["family_mix.py"]
+
+
+def test_validation_is_split_by_weight_and_reported_per_family(run_env, monkeypatch):
+    second = _second_family(run_env)
+    seen: list[dict] = []
+    orig = train_lm.evaluate_val_families
+
+    def spy(model, groups, device):
+        res = orig(model, groups, device)
+        seen.append({"groups": [(n, w, len(b)) for n, w, b in groups], "res": res})
+        return res
+
+    monkeypatch.setattr(train_lm, "evaluate_val_families", spy)
+    train_lm.main(_families_arg(run_env, second, 2.0, 1.0) + ["--steps", "1", "--save-state-every", "0", "--val-batches", "5"])
+    assert seen and seen[0]["groups"] == [("alpha", 2.0, 3), ("beta", 1.0, 2)]  # largest remainder: 5 = 3 + 2, not ceil(5/2) * 2
+    res = seen[0]["res"]
+    assert res["val_batches"] == 5
+    per = res["family_val_loss"]
+    assert set(per) == {"alpha", "beta"}
+    want = (2.0 * per["alpha"]["val_loss"] + 1.0 * per["beta"]["val_loss"]) / 3.0
+    assert abs(res["val_loss"] - want) < 2e-4  # the headline is the weighted total of the per-family losses
+    # a family with weight so small it would round to zero still gets one batch
+    seen.clear()
+    train_lm.main(_families_arg(run_env, second, 50.0, 1.0) + ["--steps", "1", "--save-state-every", "0", "--val-batches", "4", "--new-run"])
+    assert [g[2] for g in seen[0]["groups"]] == [3, 1]
+
+
+def test_default_path_evaluation_has_no_family_keys(run_env):
+    metrics = train_lm.main(run_env["argv"]("--steps", "1", "--save-state-every", "0"))
+    assert not any("family" in json.dumps(h) for h in metrics.get("history", []))
+
+
+def test_step_loss_is_normalized_by_supervised_tokens_with_data_families(run_env, monkeypatch):
+    """Two micro-batches with different supervised counts: the step loss is the token-weighted mean, not the plain mean."""
+    second = _second_family(run_env)
+    weights: list[float] = []
+    orig_next = MixedFamilyLoader.next_batch
+    calls = {"n": 0}
+
+    def masked_next(self, device):
+        x, y = orig_next(self, device)[:2]
+        if calls["n"] % 2 == 0:  # the first micro-batch of every step supervises only half of its rows
+            y = y.clone()
+            y[0, :] = -100
+        calls["n"] += 1
+        weights.append(float((y[:, 1:] != -100).sum()) / float(y.shape[0] * (y.shape[1] - 1)))
+        return x, y
+
+    monkeypatch.setattr(MixedFamilyLoader, "next_batch", masked_next)
+    consts = {"n": 0}
+    orig_fwd = train_lm.OrreryForCausalLM.forward
+
+    def fwd(self, *a, **k):
+        out = orig_fwd(self, *a, **k)
+        if self.training:
+            consts["n"] += 1
+            value = 4.0 if consts["n"] % 2 == 1 else 1.0
+            out.loss = out.loss * 0.0 + value
+            if getattr(out, "ce_loss", None) is not None:
+                out.ce_loss = out.loss
+        return out
+
+    monkeypatch.setattr(train_lm.OrreryForCausalLM, "forward", fwd)
+    train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--grad-accum", "2", "--save-state-every", "0"])
+    w1, w2 = weights[0], weights[1]
+    assert w1 < w2
+    want = (4.0 * w1 + 1.0 * w2) / (w1 + w2)
+    rec = [json.loads(l) for l in (run_env["out"] / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    train_rec = next(r for r in rec if r.get("event") == "train")
+    assert abs(train_rec["loss"] - want) < 1e-4, (train_rec["loss"], want)
+    assert abs(train_rec["loss"] - 2.5) > 0.1  # not the average of the per-micro-batch means
+
+
+# ---- mutation-targeted train_lm-level checks
+
+
+def test_train_lm_checks_the_document_opener_itself_before_building_loaders(run_env):
+    second = _second_family(run_env)
+    _reframe_file_sep(second)
+    # the message of train_lm's own comparison (the loader's later check words it differently)
+    with pytest.raises(ValueError, match="families must share one document-start token"):
+        train_lm.main(_families_arg(run_env, second) + ["--steps", "2", "--doc-shuffle"])
+
+
+def test_preflight_budget_uses_the_scarcest_family_not_summed_cursors(run_env):
+    second = _second_family(run_env)
+    args = train_lm.build_arg_parser().parse_args(_families_arg(run_env, second))
+    loaders = []
+    try:
+        for d, w in ((run_env["data"], 2.0), (second, 1.0)):
+            man = train_lm.verify_manifest(d, tokenizer_dir=run_env["tok"])
+            loaders.append(FamilyMember(d.name, train_lm._build_train_loader(args, _FakeTok(), None, torch.device("cpu"), d, man, allow_epochs=False), w))
+        mixed = MixedFamilyLoader(loaders, seed=0)
+        estimate, summed = mixed.unread_tokens_estimate(), mixed.shard_len - mixed.cursor
+        mixed.close()
+    except BaseException:
+        for m in loaders:
+            m.loader.close()
+        raise
+    per_step = args.batch_size * args.seq_len * args.grad_accum
+    assert estimate < summed
+    steps = ((estimate + summed) // 2) // per_step  # fits the summed data, not the scarcest family at its share
+    assert estimate < steps * per_step < summed
+    with pytest.raises(ValueError, match="unread.*scarcest family"):
+        train_lm.main(_families_arg(run_env, second) + ["--steps", str(steps), "--save-state-every", "0"])
+
+
+def test_midtrain_structured_families_need_the_loss_mask_sidecar(run_env):
+    second = _second_family(run_env)
+    for d in (run_env["data"], second):
+        mp = d / "manifest.json"
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        m["kind"] = "midtrain-structured"
+        mp.write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(ValueError, match="loss-mask sidecar"):
+        train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--save-state-every", "0"])
+
+
+def test_interrupted_run_with_grad_accum_resumes_to_the_same_batches_across_an_epoch_wrap(run_env, monkeypatch):
+    """grad_accum 3, a small second family that wraps: stop mid-step, resume, and the batch sequence equals a straight run."""
+
+    def _h(t):
+        return hashlib.sha256(t.detach().cpu().numpy().tobytes()).hexdigest()[:16]
+
+    holder: dict = {"log": []}
+    orig = MixedFamilyLoader.next_batch
+
+    def recording(self, device):
+        ci = self.call_index
+        out = orig(self, device)
+        holder["log"].append((ci, self.family_for_call(ci), _h(out[0]), _h(out[1])))
+        return out
+
+    monkeypatch.setattr(MixedFamilyLoader, "next_batch", recording)
+    out = run_env["tmp"] / "data_small"
+    prepare_shards(out_dir=out, tokenizer_dir=run_env["tok"], dataset="synthetic/unit-test-b", config="v1",
+                   skip_tokenizer_docs=0, val_docs=20, train_tokens=600, dataset_iter=_prose_docs(240, with_marker=False)[::-1])
+    steps, accum, cut = 40, 3, 30
+    common = ["--grad-accum", str(accum), "--family-exhaustion", "wrap", "--steps", str(steps), "--save-state-every", "100"]
+
+    def argv(out_dir):
+        a = _families_arg(run_env, out, 1.0, 1.0) + common
+        a[a.index("--out") + 1] = str(out_dir)
+        return a
+
+    straight_metrics = train_lm.main(argv(run_env["tmp"] / "out_straight"))
+    straight = list(holder["log"])
+    assert len(straight) == steps * accum and straight_metrics["epoch"] > 0
+    holder["log"] = []
+    n_fwd = {"n": 0}
+    orig_fwd = train_lm.OrreryForCausalLM.forward
+
+    def fwd(self, *a, **k):
+        if self.training:
+            n_fwd["n"] += 1
+            if n_fwd["n"] == cut * accum + 2:  # second micro-batch of step cut + 1
+                raise KeyboardInterrupt
+        return orig_fwd(self, *a, **k)
+
+    monkeypatch.setattr(train_lm.OrreryForCausalLM, "forward", fwd)
+    out2 = run_env["tmp"] / "out_cut"
+    with pytest.raises(KeyboardInterrupt):
+        train_lm.main(argv(out2))
+    head = list(holder["log"])
+    state = load_state_file(out2 / "training_state.pt")
+    assert state["step"] == cut and state["loader_state_dict"]["call_index"] == cut * accum
+    assert any(f["epoch"] > 0 for f in state["loader_state_dict"]["families"].values()), "the cut must come after a wrap"
+    holder["log"] = []
+    monkeypatch.setattr(train_lm.OrreryForCausalLM, "forward", orig_fwd)
+    train_lm.main(argv(out2) + ["--resume-state", str(out2 / "training_state.pt")])
+    assert head[: cut * accum] + holder["log"] == straight
+
+
+def test_shard_only_flag_error_names_both_data_sources():
+    args = train_lm.build_arg_parser().parse_args(["--randomize-data-order"])
+    with pytest.raises(ValueError, match="--data-dir or --data-families"):
+        train_lm._validate_run_args(args)

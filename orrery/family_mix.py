@@ -79,6 +79,11 @@ def _check_weight(name: str, weight: Any) -> float:
     return w
 
 
+def _normalize(weights: Sequence[float]) -> list[float]:
+    total = math.fsum(weights)
+    return [w / total for w in weights]
+
+
 def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]]) -> list[FamilySpec]:
     """Parse a family spec: a JSON file path, an inline JSON string (starting with ``[``), or a list of mappings.
 
@@ -134,6 +139,12 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
             p = base / p
         if p.is_dir():
             p = p / "manifest.json"
+        if p.name != "manifest.json":
+            # The run verifies and trains on <dir>/manifest.json (the loaders and the integrity checks all derive the
+            # manifest from the directory), so a differently named file would be hashed in the receipt but never read.
+            raise ValueError(
+                f"family {name!r}: the manifest file must be named manifest.json (or give its directory), got {p.name!r}"
+            )
         out.append(FamilySpec(name=name, manifest=p.resolve(), weight=weight))
     return out
 
@@ -158,6 +169,7 @@ class FamilyMember:
     loader: Any  # PinnedShardLoader (duck-typed so tests can use the real thing with tiny shards)
     weight: float
     tokenizer_sha256: str | None = None
+    manifest_sha256: str | None = None  # SHA-256 of the family's manifest.json; recorded in the state and checked on restore
 
 
 class MixedFamilyLoader:
@@ -177,6 +189,7 @@ class MixedFamilyLoader:
         worker_rank: int = 0,
         world_size: int = 1,
         exhaustion: str = "error",
+        allow_manifest_mismatch: bool = False,
     ) -> None:
         self._loaders: list[Any] = []
         try:
@@ -235,6 +248,8 @@ class MixedFamilyLoader:
         self.worker_rank = int(worker_rank)
         self.world_size = int(world_size)
         self.exhaustion = exhaustion
+        self.manifest_sha256: tuple[str | None, ...] = tuple(m.manifest_sha256 for m in members)
+        self.allow_manifest_mismatch = bool(allow_manifest_mismatch)
         self._call_index = 0
         self._batches: list[int] = [0] * len(self._loaders)
         self._tokens: list[int] = [0] * len(self._loaders)
@@ -352,6 +367,7 @@ class MixedFamilyLoader:
             "call_index": self._call_index,
             "names": list(self.names),
             "weights": [float(w) for w in self.weights],
+            "manifest_sha256": list(self.manifest_sha256),
             "batches": list(self._batches),
             "tokens": list(self._tokens),
             "families": {name: ld.state_dict() for name, ld in zip(self.names, self._loaders)},
@@ -360,35 +376,80 @@ class MixedFamilyLoader:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore the call counter, the realized-mix counters and every sub-loader's state.
 
-        Refuses (before touching anything) a state from a different family set, weights, seed, rank topology or
-        exhaustion policy: a changed mix is a new run. Sub-loaders then verify their own shard digests.
+        Refuses a state from a different family set, weights (compared after normalizing, so ``[2, 1]`` equals
+        ``[4, 2]``), seed, rank topology, exhaustion policy or family manifest: a changed mix is a new run. Every
+        top-level field and counter is checked before anything is restored. The sub-loaders verify their own shard
+        digests inside their ``load_state_dict`` (they cannot dry-run), so they are restored all-or-nothing: if one
+        refuses, those already restored are put back to the state they had, and no counter changes. A missing key
+        raises ``ValueError``, never ``KeyError``. ``allow_manifest_mismatch`` waives only the manifest digests.
         """
         if not isinstance(state, dict) or state.get("kind") != _STATE_KIND:
             raise ValueError("loader state is not a mixed-family state (was the run started with --data-families?)")
-        if int(state.get("format_version", -1)) != _STATE_VERSION:
+        if state.get("format_version") != _STATE_VERSION:
             raise ValueError(f"unsupported mixed-family state version {state.get('format_version')!r}")
-        checks = (
+        required = ["names", "weights", "seed", "worker_rank", "world_size", "exhaustion", "call_index", "batches", "tokens", "families"]
+        if not self.allow_manifest_mismatch:
+            required.append("manifest_sha256")
+        absent = [k for k in required if k not in state]
+        if absent:
+            raise ValueError(f"mixed-family state is missing key(s) {absent}")
+        for key, have in (
             ("names", list(self.names)),
-            ("weights", [float(w) for w in self.weights]),
             ("seed", self.seed),
             ("worker_rank", self.worker_rank),
             ("world_size", self.world_size),
             ("exhaustion", self.exhaustion),
-        )
-        for key, have in checks:
-            if state.get(key) != have:
-                raise ValueError(f"mixed-family {key} mismatch on loader restore: checkpoint={state.get(key)!r}, current={have!r}")
-        call_index = int(state["call_index"])
-        batches = [int(v) for v in state["batches"]]
-        tokens = [int(v) for v in state["tokens"]]
-        subs = state.get("families")
+        ):
+            if state[key] != have:
+                raise ValueError(f"mixed-family {key} mismatch on loader restore: checkpoint={state[key]!r}, current={have!r}")
+        saved_weights = state["weights"]
+        try:
+            saved_probs = (
+                _normalize([_check_weight(n, w) for n, w in zip(self.names, saved_weights)])
+                if len(saved_weights) == len(self.names)
+                else None
+            )
+        except (TypeError, ValueError):
+            saved_probs = None
+        if saved_probs is None or not all(math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) for a, b in zip(saved_probs, self.probs)):
+            raise ValueError(
+                f"mixed-family weights mismatch on loader restore: checkpoint={saved_weights!r}, current={list(self.weights)!r} "
+                f"(compared after normalizing)"
+            )
+        if not self.allow_manifest_mismatch and list(state["manifest_sha256"]) != list(self.manifest_sha256):
+            diff = [
+                f"{n}: checkpoint={a}, current={b}"
+                for n, a, b in zip(self.names, state["manifest_sha256"], self.manifest_sha256)
+                if a != b
+            ]
+            raise ValueError(
+                f"mixed-family manifest_sha256 mismatch on loader restore ({'; '.join(diff) or 'different family count'}): "
+                f"a family's manifest changed since the state was written (--allow-resume-mismatch to continue anyway)"
+            )
         n = len(self._loaders)
+        try:
+            call_index = int(state["call_index"])
+            batches = [int(v) for v in state["batches"]]
+            tokens = [int(v) for v in state["tokens"]]
+        except (TypeError, ValueError):
+            raise ValueError("mixed-family state has invalid counters") from None
         if call_index < 0 or len(batches) != n or len(tokens) != n or min(batches + tokens) < 0:
             raise ValueError("mixed-family state has invalid counters")
+        subs = state["families"]
         if not isinstance(subs, dict) or set(subs) != set(self.names):
             raise ValueError(f"mixed-family state lists families {sorted(subs) if isinstance(subs, dict) else subs!r}")
-        for name, ld in zip(self.names, self._loaders):
-            ld.load_state_dict(subs[name])
+        if not all(isinstance(subs[name], dict) for name in self.names):
+            raise ValueError("mixed-family state has a family state that is not a dict")
+        previous = [ld.state_dict() for ld in self._loaders]
+        restored = 0
+        try:
+            for name, ld in zip(self.names, self._loaders):
+                ld.load_state_dict(subs[name])
+                restored += 1
+        except BaseException:
+            for ld, old in zip(self._loaders[:restored], previous[:restored]):
+                ld.load_state_dict(old)
+            raise
         self._call_index = call_index
         self._batches = batches
         self._tokens = tokens

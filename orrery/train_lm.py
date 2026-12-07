@@ -745,8 +745,12 @@ def _pkg_version(module_or_dist: str) -> str | None:
         return None
 
 
-def collect_source_hashes(pkg_dir: Path | None = None) -> dict[str, str]:
-    """Compute SHA-256 digests of core Orrery source files for exact provenance."""
+def collect_source_hashes(pkg_dir: Path | None = None, *, data_families: bool = False) -> dict[str, str]:
+    """Compute SHA-256 digests of core Orrery source files for exact provenance.
+
+    ``data_families`` adds ``family_mix.py`` (the mixing code) for a ``--data-families`` run; a default run's keys are
+    unchanged.
+    """
     base = pkg_dir if pkg_dir is not None else Path(__file__).resolve().parent
     tracked = (
         "configuration_orrery.py",
@@ -757,13 +761,20 @@ def collect_source_hashes(pkg_dir: Path | None = None) -> dict[str, str]:
         "document_prompts.py",
         "formats.py",
         "checkpointing.py",
-    )
+    ) + (("family_mix.py",) if data_families else ())
     out: dict[str, str] = {}
     for fname in tracked:
         fpath = base / fname
         if fpath.is_file():
             out[fname] = compute_file_sha256(fpath)
     return out
+
+
+def _source_hashes(pkg_dir: Path, args: argparse.Namespace) -> dict[str, str]:
+    """``collect_source_hashes`` for this run: the default call unless ``--data-families`` adds the mixing code."""
+    if getattr(args, "data_families", None) is not None:
+        return collect_source_hashes(pkg_dir, data_families=True)
+    return collect_source_hashes(pkg_dir)
 
 
 RELEASE_SOURCE_FILES = ("configuration_orrery.py", "modeling_orrery.py")
@@ -1512,6 +1523,55 @@ def evaluate_val(model: OrreryForCausalLM, val_batches: list[torch.Tensor], devi
         "val_ppl": round(math.exp(min(20.0, mean_loss)), 2),
         "val_batches": len(val_batches),
         "val_tokens": val_tokens,
+    }
+
+
+def split_budget_by_weight(total: int, weights: list[float], *, at_least_one: bool = True) -> list[int]:
+    """Split ``total`` units over families in proportion to ``weights`` by largest remainder.
+
+    The parts sum to ``total`` exactly (no ceiling overshoot). With ``at_least_one`` every family gets at least one
+    unit when ``total >= len(weights)`` (units are taken from the largest parts); with fewer units than families the
+    split is plain largest remainder and the lightest families may get zero. Ties go to the earlier family.
+    """
+    n = len(weights)
+    if n == 0 or total < 0 or any(w <= 0 for w in weights):
+        raise ValueError(f"cannot split {total} over weights {weights}")
+    wsum = math.fsum(weights)
+    quotas = [total * w / wsum for w in weights]
+    parts = [int(math.floor(q)) for q in quotas]
+    order = sorted(range(n), key=lambda i: (-(quotas[i] - parts[i]), i))
+    for i in order[: total - sum(parts)]:
+        parts[i] += 1
+    if at_least_one and total >= n:
+        for i in range(n):
+            while parts[i] == 0:
+                donor = max(range(n), key=lambda j: (parts[j], -j))
+                parts[donor] -= 1
+                parts[i] += 1
+    return parts
+
+
+@torch.no_grad()
+def evaluate_val_families(
+    model: OrreryForCausalLM,
+    groups: list[tuple[str, float, list[torch.Tensor]]],
+    device: torch.device,
+) -> dict[str, Any]:
+    """Validation over several families: the headline ``val_loss`` is the weight-averaged family loss.
+
+    ``groups`` is ``(name, weight, batches)`` per family. Each family is scored with ``evaluate_val``; the total is
+    ``sum(weight_i * loss_i) / sum(weight_i)`` (the loss under the training mix), and ``family_val_loss`` lists every
+    family's own loss. ``val_batches`` / ``val_tokens`` are the sums over families.
+    """
+    per_family = {name: evaluate_val(model, batches, device) for name, _w, batches in groups}
+    wsum = math.fsum(w for _n, w, _b in groups)
+    total = math.fsum(w * per_family[n]["val_loss"] for n, w, _b in groups) / wsum
+    return {
+        "val_loss": round(total, 4),
+        "val_ppl": round(math.exp(min(20.0, total)), 2),
+        "val_batches": sum(r["val_batches"] for r in per_family.values()),
+        "val_tokens": sum(r["val_tokens"] for r in per_family.values()),
+        "family_val_loss": {n: {"val_loss": r["val_loss"], "val_ppl": r["val_ppl"], "val_tokens": r["val_tokens"]} for n, r in per_family.items()},
     }
 
 
@@ -2614,7 +2674,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         or getattr(args, "doc_shuffle", False)
         or getattr(args, "fim_rate", 0.0) > 0.0
     ):
-        problems.append("--randomize-data-order, --doc-shuffle and --fim-rate act on --data-dir shards; pass --data-dir")
+        problems.append("--randomize-data-order, --doc-shuffle and --fim-rate act on shards; pass --data-dir or --data-families")
     problems.extend(_loader_feature_problems(args))
     if getattr(args, "compile_mode", "blocks") != "blocks" and not getattr(args, "compile", False):
         problems.append(f"--compile-mode {args.compile_mode} has no effect without --compile")
@@ -2703,7 +2763,12 @@ def publishable_metrics(value: Any) -> Any:
     return value
 
 
-def _timed_eval(model: OrreryForCausalLM, val_batches: list[torch.Tensor], device: torch.device) -> tuple[dict[str, Any], float]:
+def _timed_eval(
+    model: OrreryForCausalLM,
+    val_batches: list[torch.Tensor],
+    device: torch.device,
+    evaluate: Any = None,
+) -> tuple[dict[str, Any], float]:
     """Run ``evaluate_val`` and return ``(result, seconds)``.
 
     On CUDA the device is synchronised before the timer starts, so optimizer kernels still queued from the step
@@ -2712,7 +2777,7 @@ def _timed_eval(model: OrreryForCausalLM, val_batches: list[torch.Tensor], devic
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     t_start = time.perf_counter()
-    result = evaluate_val(model, val_batches, device)
+    result = (evaluate if evaluate is not None else evaluate_val)(model, val_batches, device)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     return result, time.perf_counter() - t_start
@@ -3087,7 +3152,10 @@ def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
     if sidecar_names:
         cfg["sidecars"] = sorted(sidecar_names)
     if getattr(args, "data_families", None) is not None:
-        cfg["families"] = [{"name": f.name, "weight": f.weight} for f in parse_family_specs(args.data_families)]
+        cfg["families"] = [
+            {"name": f.name, "weight": f.weight, "manifest_sha256": compute_file_sha256(f.manifest)}
+            for f in parse_family_specs(args.data_families)
+        ]
         cfg["family_exhaustion"] = _family_exhaustion(args)
     return cfg
 
@@ -3107,6 +3175,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     _validate_run_args(args)
     _refuse_overrides_with_resume(args)
     env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if getattr(args, "data_families", None) is not None and max(env_world_size, args.world_size) > 1:
+        raise ValueError(
+            "--data-families does not support more than one rank yet: the multi-rank family draw is not implemented "
+            "(each rank would draw families on its own, so one rank could run out of a family while the others wait "
+            "in all_reduce). Train a --data-families run on a single rank."
+        )
     if args.resume_state is not None and max(env_world_size, args.world_size) > 1:
         raise ValueError(
             "--resume-state requires a single rank. Multi-rank checkpoints lack the per-rank "
@@ -3168,7 +3242,7 @@ def _main_body(
     # What this run is built from, taken now: a long run's working tree can be edited while it trains, and the
     # receipt and the shipped modeling code must describe the code that actually ran.
     pkg_dir = Path(__file__).resolve().parent
-    startup_source_hashes = collect_source_hashes(pkg_dir)
+    startup_source_hashes = _source_hashes(pkg_dir, args)
     source_snapshot = snapshot_release_sources(pkg_dir)
 
     if (args.resume_state is not None or args.save_state_every > 0 or args.milestone_every > 0) and not _uses_shards(args):
@@ -3511,6 +3585,12 @@ def _main_body(
 
     shard_loader: PinnedShardLoader | MixedFamilyLoader | None = None
     packer: PackedTokenStream | None = None
+    val_groups: list[tuple[str, float, list[torch.Tensor]]] | None = None  # (family, weight, batches) under --data-families
+
+    def _evaluate(m: OrreryForCausalLM, vb: list[torch.Tensor], dev: torch.device) -> dict[str, Any]:
+        if val_groups:
+            return evaluate_val_families(m, val_groups, dev)
+        return evaluate_val(m, vb, dev)
     if _uses_shards(args):
         assert manifest_info is not None and manifest_path is not None
         if args.randomize_data_order and args.doc_shuffle:
@@ -3534,6 +3614,7 @@ def _main_body(
                             ),
                             weight=fam.weight,
                             tokenizer_sha256=fam_manifest.get("tokenizer_json_sha256"),
+                            manifest_sha256=compute_file_sha256(fam.manifest),
                         )
                     )
                 shard_loader = MixedFamilyLoader(
@@ -3542,34 +3623,37 @@ def _main_body(
                     worker_rank=args.worker_rank,
                     world_size=args.world_size,
                     exhaustion=exhaustion,
+                    allow_manifest_mismatch=args.allow_resume_mismatch,
                 )
             except BaseException:
                 for m in members:
                     m.loader.close()
                 raise
-            # Validation: every family contributes an equal share of the --val-tokens / --val-batches budget.
+            # Validation: --val-batches (or --val-tokens) is split across the families in proportion to their weights.
             n_fam = len(family_specs)
             val_batches = []
-            for fam in family_specs:
+            val_groups = []
+            if args.val_batches is not None:
+                budgets = split_budget_by_weight(args.val_batches, [f.weight for f in family_specs])
+            else:
+                budgets = split_budget_by_weight(
+                    max(n_fam, args.val_tokens // args.seq_len), [f.weight for f in family_specs]
+                )
+            for fam, budget in zip(family_specs, budgets):
                 fam_val_bin = fam.data_dir / family_manifests[fam.name]["shards"]["val"]["filename"]
+                if budget < 1:
+                    continue  # fewer batches than families: the lightest families are left out of validation
                 if args.val_batches is not None:
-                    val_batches.extend(
-                        load_val_batches(
-                            fam_val_bin,
-                            seq_len=args.seq_len,
-                            batch_size=args.batch_size,
-                            max_batches=max(1, -(-args.val_batches // n_fam)),
-                        )
+                    fam_batches = load_val_batches(
+                        fam_val_bin, seq_len=args.seq_len, batch_size=args.batch_size, max_batches=budget
                     )
                 else:
-                    val_batches.extend(
-                        load_val_tokens(
-                            fam_val_bin,
-                            seq_len=args.seq_len,
-                            batch_size=args.batch_size,
-                            val_tokens=max(args.seq_len, args.val_tokens // n_fam),
-                        )
+                    fam_batches = load_val_tokens(
+                        fam_val_bin, seq_len=args.seq_len, batch_size=args.batch_size,
+                        val_tokens=max(args.seq_len, budget * args.seq_len),
                     )
+                val_batches.extend(fam_batches)
+                val_groups.append((fam.name, fam.weight, fam_batches))
             val_bin = family_specs[0].data_dir / manifest_info["shards"]["val"]["filename"]
             train_desc = (
                 f"{n_fam} data families ({', '.join(f'{f.name}={f.weight:g}' for f in family_specs)}; "
@@ -3581,6 +3665,7 @@ def _main_body(
                 args, tokenizer, doc_start, device, args.data_dir, manifest_info, allow_epochs=args.allow_epochs
             )
             val_batches = None
+            val_groups = None
             train_desc = f"{args.data_dir}: {len(manifest_train_shards(manifest_info))} train shard file(s)"
         if val_batches is None:
             if args.val_batches is not None:
@@ -4023,7 +4108,7 @@ def _main_body(
             torch.cuda.synchronize(device)
 
         t_init_val0 = time.perf_counter()
-        init_val = evaluate_val(model, val_batches, device)
+        init_val = _evaluate(model, val_batches, device)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         init_val_s = time.perf_counter() - t_init_val0
@@ -4342,6 +4427,9 @@ def _main_body(
                 step_mtp_t = torch.zeros((), device=device, dtype=torch.float32)
                 local_step_non_pad_t = torch.zeros((), device=device, dtype=torch.float32)
                 local_step_tokens = 0
+                # --data-families: each micro-batch weighs by its supervised-token count (see below); default path unchanged.
+                token_weighted = bool(family_specs)
+                step_weight = 0.0
                 for micro_idx in range(args.grad_accum):
                     if shard_loader is not None:
                         x, y = shard_loader.next_batch(device)[:2]  # a loader with sidecars returns (x, y, side); the loss mask is already in y
@@ -4359,21 +4447,41 @@ def _main_body(
                     with sync_ctx:
                         with training_autocast(device):
                             out = train_model(input_ids=x, labels=y)
-                            loss = out.loss / args.grad_accum
+                            if token_weighted:
+                                # A micro-batch's loss is a mean over its supervised targets, so weigh it by that count
+                                # (relative to a fully supervised batch, which keeps the factor <= 1); the step then
+                                # divides by the summed weights. A family with fewer supervised tokens per batch no
+                                # longer counts more per token.
+                                micro_weight = float((y[:, 1:] != -100).sum().item()) / float(max(1, y.shape[0] * (y.shape[1] - 1)))
+                                step_weight += micro_weight
+                                loss = out.loss * micro_weight
+                            else:
+                                micro_weight = 1.0 / args.grad_accum
+                                loss = out.loss / args.grad_accum
                             if mu_opts["mu_loss_coef"] > 0.0:
-                                loss = loss + mu_loss(
-                                    unwrap_model(model).get_input_embeddings().weight, mu_opts["mu_loss_coef"]
-                                ) / args.grad_accum
+                                mu_term = mu_loss(unwrap_model(model).get_input_embeddings().weight, mu_opts["mu_loss_coef"])
+                                loss = loss + (mu_term * micro_weight if token_weighted else mu_term / args.grad_accum)
                         loss.backward()
                     step_loss_t = step_loss_t + loss.detach().float()
                     # Pure next-token CE, apart from any auxiliary terms folded into ``loss``.
                     ce = getattr(out, "ce_loss", None)
                     ce_t = ce if ce is not None else out.loss
-                    step_ce_t = step_ce_t + ce_t.detach().float() / args.grad_accum
+                    step_ce_t = step_ce_t + (ce_t.detach().float() * micro_weight if token_weighted else ce_t.detach().float() / args.grad_accum)
                     # The MTP term is reported on its own (unweighted mean over heads), never folded into ce.
                     mtp_t = getattr(out, "mtp_loss", None)
                     if mtp_t is not None:
-                        step_mtp_t = step_mtp_t + mtp_t.detach().float() / args.grad_accum
+                        step_mtp_t = step_mtp_t + (mtp_t.detach().float() * micro_weight if token_weighted else mtp_t.detach().float() / args.grad_accum)
+
+                if token_weighted:
+                    # Normalize by the step's total supervised weight: the losses and the accumulated gradients become the
+                    # supervised-token-weighted mean over the step's micro-batches. (Multi-rank is refused with families.)
+                    inv_weight = 1.0 / max(step_weight, 1e-12)
+                    step_loss_t = step_loss_t * inv_weight
+                    step_ce_t = step_ce_t * inv_weight
+                    step_mtp_t = step_mtp_t * inv_weight
+                    for prm in model.parameters():
+                        if prm.grad is not None:
+                            prm.grad.mul_(inv_weight)
 
                 if ddp_active:
                     missing_grads = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
@@ -4551,7 +4659,7 @@ def _main_body(
                     _step_boundary_save(is_last)
 
                 if need_eval:
-                    val_res, ev_seconds = _timed_eval(model, val_batches, device)
+                    val_res, ev_seconds = _timed_eval(model, val_batches, device, evaluate=_evaluate)
                     eval_seconds_total += ev_seconds
                     last_eval_train_s = train_now
                     last_eval_step = steps_completed
@@ -4697,7 +4805,7 @@ def _main_body(
 
         # Ensure final eval exists if loop did 0 new steps or missed final step
         if last_eval_step != steps_completed and steps_completed > start_step and not skip_post_loop_work:
-            val_res = evaluate_val(model, val_batches, device)
+            val_res = _evaluate(model, val_batches, device)
             history.append(
                 {
                     "step": steps_completed,
@@ -4726,7 +4834,7 @@ def _main_body(
                 final_res = {k: v for k, v in init_val.items()}  # measured at this step, in the same (plain) mode
             else:
                 with plain_linear_forward(model) as n_plain:
-                    final_res = evaluate_val(model, val_batches, device)
+                    final_res = _evaluate(model, val_batches, device)
                 if n_plain:
                     final_val_linear = "plain_from_fp8_master_weights"
             final_record = {
@@ -4806,7 +4914,7 @@ def _main_body(
             f"(requested {args.deltanet_backend}) | attention backend setting: {args.attn_backend}",
             flush=True,
         )
-        end_source_hashes = collect_source_hashes(pkg_dir)
+        end_source_hashes = _source_hashes(pkg_dir, args)
         source_changed = changed_source_files(startup_source_hashes, end_source_hashes)
         if source_changed:
             print(
