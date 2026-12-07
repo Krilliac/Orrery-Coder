@@ -14,7 +14,10 @@ Sources (checked against huggingface/datatrove main, src/datatrove/pipeline/filt
     paragraph fractions 0.30 by count and 0.20 by chars; top 2/3/4-gram char fraction 0.20/0.18/0.16 (n-grams joined
     with a space, score counts a lone n-gram too); duplicate 5..10-gram char fraction 0.15 .. 0.10. The web_rule
     profile uses exactly these. UNCONFIRMED deviation: datatrove tokenises words with nltk (punkt-style
-    ``split_into_words``); this module splits on whitespace (stdlib only).
+    ``split_into_words``); this module splits on whitespace (stdlib only). Own deviation (all families, web_rule
+    included): the alphabetic-word fraction counts a token as alphabetic only when it has a letter AND no digit
+    (an "alpha word"; datatrove needs only a letter), so hex dumps, base64 and identifiers such as ``0x1f`` or
+    ``v2`` never count as words.
   * C4 (Raffel et al. 2020, section 2.2) as implemented by datatrove ``C4QualityFilter``: lines are stripped;
     lines with a word over 1000 chars, lines under 3 words, lines containing "javascript" and the policy phrases
     (terms of use, privacy policy, cookie policy, uses cookies, use of cookies, use cookies) are dropped; the page is
@@ -33,15 +36,22 @@ Sources (checked against huggingface/datatrove main, src/datatrove/pipeline/filt
   * Own (chosen here, not published): every threshold of the non-web profiles (wiki, books_pd, textbooks, papers,
     qa), all ``english`` thresholds, the per-family ``max_bytes``, and every ``exempt`` setting.
 
+Near-code tokens never count as prose (all families). An "alpha word" is a whitespace token with at least one letter
+and no digit. The document word floor (``min_words``) and the remainder floor (``prose_floor``) count alpha words
+only; the Gopher alphabetic-word fraction counts alpha words over all tokens; the English stop-word fraction divides
+by every non-symbol token, digit-bearing ones included. The upper bound ``max_words`` and the Gopher mean word length
+count every non-symbol token.
+
 Code spans are never a reason to keep a document. In qa, textbooks and papers (web_rule, wiki and books_pd remove
-nothing), closed fenced blocks (an opener of three or more backticks or tildes indented at most three spaces, as
-CommonMark; a tab or four spaces make an indented line, not a fence; closed by a line of the same character with at
-least as many marks; an unclosed fence removes nothing) and ``<pre>`` elements are removed from the PROSE statistics,
-whatever they contain. Inline ``<code>``, indented blocks and math are never removed. A document with removed spans
-then has to pass, in this order:
+nothing), closed fenced blocks and ``<pre>`` elements are removed from the PROSE statistics, whatever they contain.
+Fences follow CommonMark: an opener is three or more backticks or tildes indented at most three spaces (a tab or four
+spaces make an indented line, not a fence), and a backtick opener whose info string holds a backtick is not an
+opener; the closer is a line of the same character, at least as many marks, indented at most three spaces and
+followed only by spaces or tabs; an unclosed fence removes nothing. Inline ``<code>``, indented blocks and math are
+never removed. A document with removed spans then has to pass, in this order:
   * the prose remainder (the text outside the spans) must stand on its own: at least
-    ``max(min_words, exempt.min_prose_words)`` words of remainder (else ``prose_too_short``, also for an all-code
-    document). Words inside removed spans never count toward any word floor;
+    ``max(min_words, exempt.min_prose_words)`` alpha words of remainder (else ``prose_too_short``, also for an
+    all-code document). Words inside removed spans never count toward any word floor;
   * the removed share is capped: more than ``exempt.max_exempt_frac`` of the characters, or more than
     ``exempt.max_removed_chars`` characters, gives ``exempt_share_too_high``;
   * on the FULL text (spans included): the whole English check (Latin-script and ASCII fractions and the stop-word
@@ -50,8 +60,8 @@ then has to pass, in this order:
     (Gopher quality is the one exception: code would fail its word statistics);
   * on the remainder, every prose rule with the family's own thresholds (``min_words`` included): English, Gopher
     repetition and Gopher quality.
-A document without removed spans is its own remainder and gets every prose rule once (Gopher ``min_words`` is its
-length floor).
+A document without removed spans is its own remainder and gets every prose rule once (``min_words`` alpha words is
+its length floor).
 
 Config: ``ProseConfig`` is strict. The schema must be ``orrery-prose-quality-v2`` and every section (top level,
 ``base``, each family, and ``english``/``exempt``/``c4``/``fineweb``/n-gram tables inside them) may hold only known
@@ -74,7 +84,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
 SCHEMA = "orrery-prose-quality-v2"
-RULES_VERSION = "prose-quality-5.0.0"
+RULES_VERSION = "prose-quality-6.0.0"
 
 FAMILIES = ("web_rule", "wiki", "books_pd", "textbooks", "papers", "qa")
 
@@ -213,47 +223,79 @@ def words_of(text: str) -> list[str]:
     return [w for w in text.split() if not all(c in _PUNCT for c in w)]
 
 
-def _alpha_tokens(text: str) -> list[str]:
-    """Lower-cased whitespace tokens, edge punctuation stripped, that start with a letter (English stop-word stats)."""
-    return [t for t in (w.lower().strip("\"'.,;:!?()[]{}") for w in text.split()) if t and t[0].isalpha()]
+def is_alpha_word(w: str) -> bool:
+    """An "alpha word": at least one letter and no digit (``0x1f``, ``v2``, ``COVID-19`` and base64 are not)."""
+    return any(c.isalpha() for c in w) and not any(c.isdigit() for c in w)
+
+
+def alpha_words_of(text: str) -> list[str]:
+    """Whitespace tokens that are alpha words (the only tokens any word floor counts)."""
+    return [w for w in text.split() if is_alpha_word(w)]
+
+
+_STOP_EDGE = "\"'.,;:!?()[]{}"
+
+
+def _stopword_stats(text: str) -> tuple[int, int]:
+    """(English stop-word hits, denominator). The denominator is every non-symbol token, digit-bearing ones included,
+    so near-code tokens dilute the fraction instead of being skipped; a hit is a token that, lower-cased and with edge
+    punctuation stripped, is in ``ENGLISH_STOP_WORDS``."""
+    toks = words_of(text)
+    return sum(1 for w in toks if w.lower().strip(_STOP_EDGE) in ENGLISH_STOP_WORDS), len(toks)
 
 
 # --------------------------------------------------------------------------- code spans (removed from prose stats)
 
-_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})[^\n]*$")  # CommonMark: a tab or 4+ spaces is an indented line
+# One line that starts like a fence: up to three spaces (CommonMark: a tab or 4+ spaces is an indented line), a run
+# of three or more backticks or tildes, then the rest of the line (the info string of an opener).
+_FENCE_LINE = re.compile(r" {0,3}(`{3,}|~{3,})([^\n]*)")
+_FENCE_TRAIL = " \t\r"  # a closer may be followed only by spaces or tabs (and the CR of a CRLF line end)
 _PRE_TAG = re.compile(r"<pre\b[^>]{0,500}>|</pre\s*>", re.I)
 
 
+def _closer(line: str) -> tuple[str, int]:
+    """(fence character, number of marks) when the line is a CommonMark closing fence, else ("", 0)."""
+    m = _FENCE_LINE.match(line)
+    if m is None or m.group(2).strip(_FENCE_TRAIL):
+        return "", 0
+    return m.group(1)[0], len(m.group(1))
+
+
 def _fenced_spans(lines: list[str]) -> list[tuple[int, int]]:
-    """Line ranges [start, end] of fences opened at a line start and closed by a line of the same character with at
-    least as many marks and nothing else. An unclosed opener contributes nothing. O(lines)."""
+    """Line ranges [start, end] of closed fences (see the module docstring for the CommonMark opener and closer
+    rules). An unclosed opener contributes nothing and the scan goes on after it.
+
+    Linear: one backward pass stores, per fence character, the suffix maximum of closer lengths at or after each
+    line, so whether an opener of k marks has a closer anywhere below it is one lookup. Only an opener that has one
+    scans forward, and the lines it scans are inside its span, which the forward pass then skips: every line is
+    matched at most three times. Memory: two int lists of len(lines) + 1."""
+    n = len(lines)
+    suf = {"`": [0] * (n + 1), "~": [0] * (n + 1)}  # suf[ch][i]: longest ch-closer among lines[i:]
+    bt, tl = suf["`"], suf["~"]
+    for j in range(n - 1, -1, -1):
+        ch, k = _closer(lines[j])
+        bt[j] = max(bt[j + 1], k) if ch == "`" else bt[j + 1]
+        tl[j] = max(tl[j + 1], k) if ch == "~" else tl[j + 1]
     spans: list[tuple[int, int]] = []
-    failed_min: dict[str, int] = {}  # per fence char: smallest opener length known to have no closer
-    i, n = 0, len(lines)
+    i = 0
     while i < n:
-        m = _FENCE_OPEN.match(lines[i])
-        if not m:
+        m = _FENCE_LINE.match(lines[i])
+        if m is None:
             i += 1
             continue
-        fence = m.group(1)
+        fence, info = m.group(1), m.group(2)
         ch, k = fence[0], len(fence)
-        if k >= failed_min.get(ch, 1 << 30):
-            i += 1
+        if (ch == "`" and "`" in info) or suf[ch][i + 1] < k:
+            i += 1  # not an opener (CommonMark), or no closer below it: nothing removed, scanning goes on
             continue
-        close = None
         j = i + 1
-        while j < n:
-            s = lines[j].strip()
-            if len(s) >= k and s == ch * len(s):
-                close = j
+        while True:  # terminates: suf[ch][i + 1] >= k guarantees a ch-closer of >= k marks below line i
+            cch, ck = _closer(lines[j])
+            if cch == ch and ck >= k:
                 break
             j += 1
-        if close is None:
-            failed_min[ch] = k
-            i += 1  # unclosed: nothing removed; a later opener may still close
-            continue
-        spans.append((i, close))
-        i = close + 1
+        spans.append((i, j))
+        i = j + 1
     return spans
 
 
@@ -313,7 +355,8 @@ def split_exempt(text: str, ex: Mapping[str, Any]) -> ExemptSplit:
 # --------------------------------------------------------------------------- Gopher quality
 
 def gopher_quality(text: str, p: Mapping[str, Any]) -> Result:
-    """datatrove GopherQualityFilter semantics (whitespace tokenisation)."""
+    """datatrove GopherQualityFilter semantics (whitespace tokenisation), except that the alphabetic-word fraction
+    counts alpha words (a letter and no digit, see the module docstring)."""
     all_words = text.split()
     n_all = len(all_words)
     words = [w for w in all_words if not all(c in _PUNCT for c in w)]
@@ -347,7 +390,7 @@ def gopher_quality(text: str, p: Mapping[str, Any]) -> Result:
             return False, "gopher_bullet_lines", st
         if ell_lines / len(lines) > p["max_ellipsis_line_frac"]:
             return False, "gopher_ellipsis_lines", st
-    alpha = sum(1 for w in all_words if any(c.isalpha() for c in w)) / n_all
+    alpha = sum(1 for w in all_words if is_alpha_word(w)) / n_all  # a token with a digit is not alphabetic
     st["alpha_word_frac"] = round(alpha, 4)
     if alpha < p["min_alpha_word_frac"]:
         return False, "gopher_alpha_word_frac", st
@@ -543,8 +586,8 @@ def fineweb_rules(text: str, fw: Mapping[str, Any]) -> Result:
 def english_check(text: str, e: Mapping[str, Any], *, judge_stopwords: bool = True,
                   min_stopword_frac: Optional[float] = None) -> Result:
     """Latin-script fraction of letters, ASCII fraction of non-space characters and (unless ``judge_stopwords`` is
-    False) the English stop-word fraction of alphabetic tokens. Always judged: a text without letters fails
-    (``english_no_letters``), and so does a stop-word check without alphabetic tokens."""
+    False) the English stop-word fraction over every non-symbol token (digit-bearing ones included). Always judged:
+    a text without letters fails (``english_no_letters``), and so does a stop-word check without tokens."""
     letters = [c for c in text if c.isalpha()]
     st: Stats = {"letters": len(letters)}
     if not letters:
@@ -559,8 +602,8 @@ def english_check(text: str, e: Mapping[str, Any], *, judge_stopwords: bool = Tr
         return False, "english_non_ascii", st
     if not judge_stopwords:
         return True, "ok", st
-    toks = _alpha_tokens(text)
-    sw = (sum(1 for t in toks if t in ENGLISH_STOP_WORDS) / len(toks)) if toks else 0.0
+    hits, denom = _stopword_stats(text)
+    sw = hits / denom if denom else 0.0
     st["stopword_frac"] = round(sw, 4)
     if sw < (e["min_stopword_frac"] if min_stopword_frac is None else min_stopword_frac):
         return False, "english_stopword_frac", st
@@ -569,17 +612,17 @@ def english_check(text: str, e: Mapping[str, Any], *, judge_stopwords: bool = Tr
 
 class _Prep(NamedTuple):
     split: ExemptSplit
-    prose_words: int
+    prose_words: int  # alpha words of the remainder
 
 
 def _prepare(text: str, p: Mapping[str, Any]) -> _Prep:
     sp = split_exempt(text, p["exempt"])
-    return _Prep(sp, len(words_of(sp.prose)))
+    return _Prep(sp, len(alpha_words_of(sp.prose)))
 
 
 def prose_floor(p: Mapping[str, Any]) -> int:
-    """Words the prose remainder of a document with removed spans needs: the family's ``min_words`` or
-    ``exempt.min_prose_words``, whichever is larger (code words never count)."""
+    """Alpha words the prose remainder of a document with removed spans needs: the family's ``min_words`` or
+    ``exempt.min_prose_words``, whichever is larger (code words and digit-bearing tokens never count)."""
     return max(int(p["min_words"]), int(p["exempt"]["min_prose_words"]))
 
 
@@ -617,8 +660,9 @@ def _share_too_high(text: str, sp: ExemptSplit, ex: Mapping[str, Any]) -> bool:
 
 
 def evaluate_document(text: str, family: str, cfg: ProseConfig) -> DocResult:
-    """Order: upper word bound (all words) -> span removal -> without removed spans: ``min_words`` on the text; with
-    them: remainder floor (``prose_floor``, prose words only: ``prose_too_short``), then the removed-share caps
+    """Order: upper word bound (all non-symbol words) -> span removal -> without removed spans: ``min_words`` alpha
+    words on the text; with them: remainder floor (``prose_floor`` alpha words: ``prose_too_short``), then the
+    removed-share caps
     (``exempt_share_too_high``) -> English (full text, then remainder) -> full-text Gopher repetition (only when
     spans were removed) -> on the prose remainder: Gopher repetition, Gopher quality (family thresholds) -> C4 (edits
     the text) -> FineWeb on the C4-edited text. With no removed span the remainder is the raw text, which gives the
@@ -637,7 +681,7 @@ def evaluate_document(text: str, family: str, cfg: ProseConfig) -> DocResult:
     stats["exempt_spans"] = sp.spans
     stats["prose_words"] = prep.prose_words
     if not sp.exempt_chars:
-        if total_words < p["min_words"]:
+        if prep.prose_words < p["min_words"]:  # alpha words: digit-bearing tokens never reach the floor
             return DocResult(False, "gopher_too_few_words", stats, text)
     else:
         if prep.prose_words < prose_floor(p):  # before the share cap: an all-code document is prose_too_short

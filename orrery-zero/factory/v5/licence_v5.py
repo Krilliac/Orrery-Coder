@@ -19,38 +19,60 @@ Parsing, in order:
      holds any other non-ASCII character once the restrictive checks of step 3 have run (a symbol inside "MIT", or
      "M" + combining acute U+0301 + "IT").
   1. Known long names (``long_names`` in the JSON) are replaced by short ids before anything is split, so a name
-     such as "Public Domain Dedication and License" is not cut at its "and". ``term_aliases`` map a whole term,
-     compared after separator folding, to an id (the Hugging Face tags ``gfdl`` -> GFDL-1.3 and ``odc-by`` ->
-     ODC-By-1.0); unlike long names they never match inside a longer term, so "gfdl proprietary" stays unknown.
+     such as "Public Domain Dedication and License" is not cut at its "and". "or later" / "and later" / "or any
+     later version" are glued to the term before them as ``-or-later`` (so the "or" is not read as OR).
   2. The string is parsed as an SPDX-style expression: ``AND`` (also "," and ";") takes the most restrictive class
      for the keep/drop decision and carries the obligations of EVERY term (the union of their classes, so "MIT AND
      CC-BY-4.0" needs the CC-BY attribution fields); ``OR`` elects the least restrictive alternative and carries only
      its obligations; parentheses group; an unbalanced expression, or one nested deeper than 64 parentheses, is
      ``unknown``.
   3. Per term, before anything is stripped: "commercial", "no sale"/"not for sale", "Commons Clause" and "no
-     derivatives" make the term ``restricted_nc_nd``. ``<licence> WITH <exception>`` keeps the licence class only
-     when the exception is on the ``with_exceptions_allowed`` list (SPDX exceptions that add permissions); an
-     exception carrying "nc", "nd", "sale" or "clause" is ``restricted_nc_nd``; any other exception is ``unknown``.
-  4. A Creative Commons licence URL (creativecommons.org/licenses/<code>/<version>, /publicdomain/zero|mark; ``_``
-     read as ``-``) is classified from the URL; any text around it that carries licence words (for example
-     "Creative Commons - Attribution Share-Alike -", the Common Pile form, or a "?x=nc" query) is classified too and
-     the more restrictive reading wins. A ``deed.xx`` / ``legalcode.xx`` suffix is accepted only for an ISO 639-1
-     language code (optionally ``-``/``_`` and a region or script); ``nc``, ``nd`` and ``sa`` (also as the region) and
-     any other code make the URL ``unknown``.
-  5. Classes are anchored. Every allow class is a full match (``re.fullmatch``) on the term with runs of separators
+     derivatives" make the term ``restricted_nc_nd``. A term holding a control character (Unicode Cc other than
+     whitespace) or starting or ending with ``*``, ``^`` or ``#`` can be at best ``unknown`` (the restrictive checks
+     still drop it); edge whitespace and other punctuation fold away as separators. ``<licence> WITH <exception>``
+     keeps the licence class only when the exception is on the ``with_exceptions_allowed`` list (SPDX exceptions
+     that add permissions); an exception carrying "nc", "nd", "sale" or "clause" is ``restricted_nc_nd``; any other
+     exception is ``unknown``. ``-only`` and ``-or-later`` are accepted only on GNU-family ids (GPL, LGPL, AGPL, any
+     form, and versioned GFDL-1.1/1.2/1.3); on anything else ("MIT-only", "Apache-2.0-only", "MIT or later", bare
+     "gfdl-only") the term is ``unknown``. The GFDL ``-invariants-only|-or-later`` endings are part of the id.
+  4. ``term_aliases`` map a whole term to an id, compared on the separator-folded term (step 5) before any longhand
+     phrase is rewritten, so "gfdl license" is not the tag "gfdl". Rule: separators fold, their presence does not:
+     space, ``_`` and ``-`` are the same separator ("odc by", "odc_by" and "odc-by" are the tag), but a term without
+     the separator ("odcby") or with a dot ("odc.by") is a different term and stays ``unknown``, just as "M.I.T." is
+     not "MIT". The shipped aliases are the Hugging Face tags ``gfdl`` and ``odc-by``. Those tags name licence
+     families, not versions; they are MAPPED to GFDL-1.3 and ODC-By-1.0 for classification (the newest version of
+     each family, which carries the same class and obligations). The mapping is a classification choice, not a claim
+     that the tag is that id. Aliases never match inside a longer term, so "gfdl proprietary" stays unknown.
+  5. A Creative Commons licence URL (creativecommons.org/licenses/<code>/<version>, /publicdomain/zero/1.0 and
+     /publicdomain/mark/1.0 only; ``_`` read as ``-``) is classified from the URL. The text around it, when it
+     carries licence words (for example "Creative Commons - Attribution Share-Alike -", the Common Pile form, "MIT",
+     or a "?x=nc" query), is classified on its own and combined with the URL exactly like AND: the most restrictive
+     class decides and the obligations are the union, so "MIT <CC-BY URL>" needs the CC-BY attribution fields; an
+     unknown surrounding text makes the term unknown (or stricter). Text that only restates the URL's licence ("CC
+     BY 4.0 <CC-BY-4.0 URL>") changes nothing. A ``deed.xx`` / ``legalcode.xx`` suffix is accepted only for an ISO
+     639-1 language code (optionally ``-``/``_`` and a region or script); ``nc``, ``nd`` and ``sa`` (also as the
+     region) and any other code make the URL ``unknown``.
+  6. Classes are anchored. Every allow class is a full match (``re.fullmatch``) on the term with runs of separators
      folded to one ``-`` (so "M.I.T." and "m i t" are not "mit"): permissive only for an exact id from
      ``permissive_ids`` (after the long-name step); CC-BY only as ``cc-by[-sa][-<version>]`` with a real version
      (1.0, 2.0, 2.5, 3.0, 4.0); GFDL only as the SPDX ids GFDL-1.1/1.2/1.3 with an optional ``-only``,
      ``-or-later``, ``-invariants-only|-or-later`` or ``-no-invariants-only|-or-later`` (or their exact long names
      from ``long_names``); ODC-By only as ``ODC-By-1.0`` (or its long name); public domain only as the listed forms
-     with version 1.0 where one exists. Copyleft is a full match on versioned family ids. Any extra word makes a term
-     ``unknown``: jurisdiction ports, IGO forms, bare "GFDL" and bare "ODC-By" included.
+     with version 1.0 where one exists. Copyleft is a full match on versioned family ids and is checked BEFORE the
+     permissive list, so no ``permissive_ids`` entry can make a GPL id permissive. Any extra word makes a term
+     ``unknown``: jurisdiction ports, IGO forms, bare "GFDL" and bare "ODC-By" (other than the exact tags) included.
 NC/ND count only as whole tokens (or as the ``cc-by-nc``/``cc-by-nd`` forms), never as a substring of a word such as
 "and". The restrictive markers (step 3, NC/ND) are deliberately unanchored: matching more there only drops more.
 
-``LicencePolicyV5`` refuses a policy whose ``schema`` or ``normalizer_version`` differs from this module, or that has
-an unknown key (top level, class names, class entries). ``decide`` never raises for a licence string: any failure in
-parsing yields ``unknown`` (quarantine), so one bad string cannot abort an ingest.
+``LicencePolicyV5`` refuses a policy whose ``schema`` or ``normalizer_version`` differs from this module, that has an
+unknown key (top level, class names, class entries), or whose values are malformed: ``permissive_ids`` and
+``with_exceptions_allowed`` must be lists of strings, ``long_names`` and ``term_aliases`` maps of strings,
+``require_groups`` a list of non-empty lists of strings, and ``unknown`` must not be ``allow``. A ``permissive_ids``
+entry that matches the copyleft patterns is refused. Every ``term_aliases`` key must be ``unknown`` with the aliases
+off (an alias can only name a term the classifier does not know) and must be the family part of its target (the
+folded target starts with the folded key and "-"), and every target must be an allowed GFDL or ODC-By id, a CC-BY
+attribution id, or a listed permissive id. ``decide`` never raises for a licence string: any failure in parsing
+yields ``unknown`` (quarantine), so one bad string cannot abort an ingest.
 
 Pure functions; the policy object and its derived rules are immutable after load and safe to share across threads.
 """
@@ -68,7 +90,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
 SCHEMA = "orrery-licence-policy-v5"
-NORMALIZER_VERSION = "5"
+NORMALIZER_VERSION = "6"
 KINDS = ("text", "code")
 
 # least restrictive -> most restrictive
@@ -89,10 +111,15 @@ _COPYLEFT = re.compile(r"(?:gnu)?[al]?gpl(?:v?[123][01]?)?|gnu(?:lesser|library|
                        r"|mpl(?:v?[12][01]?)?(?:nocopyleftexception)?|epl(?:v?[12]0?)?|eupl(?:v?1[012]?)?"
                        r"|osl(?:v?[123][01]?)?|cddl(?:v?1[01]?)?|cpl(?:v?10?)?|rpl(?:v?1[15]?)?|sspl(?:v?10?)?"
                        r"|(?:odc)?odbl(?:v?10?)?|cecill(?:v?[12][01]?|b|c)?|copyleft")
-# "-only"/"-or-later" are dropped (GPL-2.0-only is GPL-2.0), except after "invariants", where they are part of the
-# GFDL id (GFDL-1.3-invariants-only).
-_LATER = re.compile(r"\b(?:or|and)\s+(?:any\s+)?(?:later|newer)(?:\s+version)?\b"
-                    r"|(?<!invariants)-or-later\b|(?<!invariants)-only\b")
+# "or later" / "and later" / "or any later version": glued to the term before them as "-or-later" (step 1).
+_LATER_WORDS = re.compile(r"\s+(?:or|and)\s+(?:any\s+)?(?:later|newer)(?:\s+version)?\b")
+# "-only"/"-or-later" endings, except after "invariants", where they are part of the GFDL id (GFDL-1.3-invariants-only).
+_LATER_SUFFIX = re.compile(r"(?<!invariants)-(?:or-later|only)\b")
+# Ids that may carry "-only"/"-or-later" (compact form): the GPL family in any form (it drops anyway) and versioned
+# GFDL only. GPL-2.0-only is GPL-2.0; "MIT-only" and bare "gfdl-only" are unknown.
+_GNU_LATER = re.compile(r"(?:gnu)?[al]?gpl(?:v?[123][01]?)?|gnu(?:lesser|library|affero)?generalpublic(?:v?[123][01]?)?"
+                        r"|gfdl1[123]")
+_EDGE_BAD = "*^#"  # a term starting or ending with one of these is at best unknown (step 3)
 _PHRASES = [  # longhand -> the short forms the classifier knows
     (re.compile(r"creative\s*commons"), "cc"),
     (re.compile(r"non[\s-]?commercial"), "nc"),
@@ -121,6 +148,8 @@ _CC_SUFFIX_DENY = frozenset({"nc", "nd", "sa"})
 _POLICY_KEYS = frozenset({"classes", "long_names", "normalizer_version", "permissive_ids", "schema", "term_aliases",
                           "with_exceptions_allowed"})
 _CLASS_KEYS = frozenset({"attribution_required", "decision", "require_groups"})
+_LIST_KEYS = ("permissive_ids", "with_exceptions_allowed")  # lists of strings
+_MAP_KEYS = ("long_names", "term_aliases")  # maps of string to string
 _DECISIONS = frozenset({"allow", "drop", "quarantine"})
 _URL_REST_SEP = re.compile(r"[\s\-‐-―:|/?=&#]+")
 
@@ -138,6 +167,9 @@ class LicenceParse(NamedTuple):
     cls: str
     elected: str
     obligations: tuple[str, ...]
+
+
+Classified = tuple[str, tuple[str, ...]]  # (class, obligation classes sorted by _ORDER)
 
 
 class _Rules(NamedTuple):
@@ -179,6 +211,23 @@ def _worst(a: str, b: str) -> str:
     return a if _ORDER.index(a) >= _ORDER.index(b) else b
 
 
+def _one(c: str) -> Classified:
+    return c, (c,)
+
+
+def _and(a: Classified, b: Classified) -> Classified:
+    """AND of two classified terms: the most restrictive class, the union of the obligations."""
+    return _worst(a[0], b[0]), tuple(sorted(set(a[1]) | set(b[1]), key=_ORDER.index))
+
+
+def _bad_chars(s: str) -> bool:
+    """A control character (Unicode Cc) other than whitespace anywhere, or ``*``/``^``/``#`` at either edge of the
+    stripped term."""
+    s = s.strip()
+    return bool(s) and (s[0] in _EDGE_BAD or s[-1] in _EDGE_BAD
+                        or any(unicodedata.category(ch) == "Cc" and not ch.isspace() for ch in s))
+
+
 def _cc_url_term(m: "re.Match[str]") -> Optional[str]:
     """The licence term a CC URL names, or None when the URL is not a known form (unknown public-domain tool, or a
     deed/legalcode suffix that is not an ISO 639-1 language)."""
@@ -188,8 +237,8 @@ def _cc_url_term(m: "re.Match[str]") -> Optional[str]:
         return None
     if region is not None and region in _CC_SUFFIX_DENY:
         return None
-    if kind == "publicdomain":
-        return {"zero": "cc0", "mark": "pdm"}.get(code)
+    if kind == "publicdomain":  # the CC0 and Public Domain Mark tools exist only as version 1.0
+        return {"zero": "cc0", "mark": "pdm"}.get(code) if ver == "1.0" else None
     return f"cc-{code}-{ver}" if ver else f"cc-{code}"
 
 
@@ -199,59 +248,68 @@ def _phrased(s: str) -> str:
     return s
 
 
-def _classify_term(term: str, kind: str, rules: _Rules) -> str:
+def _classify_term(term: str, kind: str, rules: _Rules) -> Classified:
+    """(class, obligations) of one term of an expression (steps 3 to 6 of the module docstring)."""
     s = term.lower().strip()
     if any(m in _compact(s) for m in _RESTRICT_COMPACT):
-        return "restricted_nc_nd"
+        return _one("restricted_nc_nd")
+    bad = _bad_chars(s)  # at best unknown; the restrictive checks below still drop
     parts_with = _WITH.split(s, maxsplit=1)
     if len(parts_with) == 2:
         lic, exc = parts_with
         if _RESTRICT_EXC_TOKENS.intersection(x for x in re.split(r"[^a-z0-9]+", exc) if x):
-            return "restricted_nc_nd"
-        if not exc.isascii() or _folded(exc) not in rules.exceptions:
-            return "unknown"
+            return _one("restricted_nc_nd")
+        if _bad_chars(exc) or not exc.isascii() or _folded(exc) not in rules.exceptions:
+            return _one("unknown")
         s = lic.strip()
+        bad = bad or _bad_chars(s)
+    if _LATER_SUFFIX.search(s):
+        s = _LATER_SUFFIX.sub("", s)
+        bad = bad or not _GNU_LATER.fullmatch(_compact(_phrased(s)))  # "-only"/"-or-later" on GNU ids only
+    s = rules.aliases.get(_folded(s), s)  # whole-term aliases on the folded term, before any phrase rewriting
     urls = list(_CC_URL.finditer(s))
     if urls:
-        out = "public_domain"
+        out: Optional[Classified] = None
         for m in urls:
             url_term = _cc_url_term(m)
-            out = _worst(out, "unknown" if url_term is None else _classify_term(url_term, kind, rules))
-        rest = _URL_REST_SEP.sub(" ", _CC_URL.sub(" ", s)).strip()
-        if _compact(_phrased(rest)) not in ("", "cc"):  # text that carries licence words: the stricter reading wins
-            out = _worst(out, _classify_term(rest, kind, rules))
-        return out
+            got = _one("unknown") if url_term is None else _classify_term(url_term, kind, rules)
+            out = got if out is None else _and(out, got)
+        if out is None:  # unreachable (urls is not empty); keeps the type exact without an assert
+            return _one("unknown")
+        rest =_URL_REST_SEP.sub(" ", _CC_URL.sub(" ", s)).strip()
+        if _compact(_phrased(rest)) not in ("", "cc"):  # surrounding licence text: combined with the URL like AND
+            out = _and(out, _classify_term(rest, kind, rules))
+        return _and(out, _one("unknown")) if bad else out
     s = _phrased(s)
     parts = [x for x in re.split(r"[^a-z0-9]+", s) if x]
     c = _NON_ALNUM.sub("", s)
     if not c:
-        return "unknown"
+        return _one("unknown")
     if "nc" in parts or "nd" in parts:
-        return "restricted_nc_nd"
+        return _one("restricted_nc_nd")
     if c.startswith("ccby") and re.match(r"(?:sa)?n[cd]", re.sub(r"\d", "", c[4:])):
-        return "restricted_nc_nd"  # CC-BYNC, ccbyncnd, cc-by-sa-nc (prefix match on purpose: restrictive side)
-    if not s.isascii():
-        return "unknown"  # a non-ASCII character left after NFKC (combining mark, symbol, Unicode dash)
+        return _one("restricted_nc_nd")  # CC-BYNC, ccbyncnd, cc-by-sa-nc (prefix match on purpose: restrictive side)
+    if bad or not s.isascii():
+        return _one("unknown")  # control/edge characters, or a non-ASCII character left after NFKC
     f = _folded(s)
-    f = rules.aliases.get(f, f)  # exact whole-term aliases (Hugging Face tags such as "gfdl"); never a substring
     m = _CCBY.fullmatch(f)
     if m:
         if m.group(1):
-            return "share_alike_text" if kind == "text" else "copyleft"
-        return "attribution"
+            return _one("share_alike_text" if kind == "text" else "copyleft")
+        return _one("attribution")
     if c.startswith("ccby"):
-        return "unknown"  # jurisdiction ports, IGO, unknown versions and anything else after cc-by
+        return _one("unknown")  # jurisdiction ports, IGO, unknown versions and anything else after cc-by
     if _GFDL.fullmatch(f):
-        return "share_alike_text" if kind == "text" else "copyleft"
+        return _one("share_alike_text" if kind == "text" else "copyleft")
     if _ODCBY.fullmatch(f):
-        return "attribution"
+        return _one("attribution")
     if _PD.fullmatch(f):
-        return "public_domain"
+        return _one("public_domain")
+    if _COPYLEFT.fullmatch(c):  # before the permissive list: no config can make a GPL id permissive
+        return _one("copyleft")
     if f in rules.permissive:
-        return "permissive"
-    if _COPYLEFT.fullmatch(c):
-        return "copyleft"
-    return "unknown"
+        return _one("permissive")
+    return _one("unknown")
 
 
 def _prenormalise(raw: str) -> Optional[str]:
@@ -267,7 +325,7 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
     s = " ".join(raw.lower().split())
     if rules.long_rx is not None:
         s = rules.long_rx.sub(lambda m: rules.long_map[m.group(0)], s)
-    s = _LATER.sub(" ", s).replace(",", " and ").replace(";", " and ")
+    s = _LATER_WORDS.sub("-or-later", s).replace(",", " and ").replace(";", " and ")
     toks = _TOKEN.findall(s)
     pos = 0
     depth = 0
@@ -281,8 +339,8 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
         if not words:
             return None
         t = " ".join(words)
-        c = _classify_term(t, kind, rules)
-        return LicenceParse(c, t, (c,))
+        c, obligations = _classify_term(t, kind, rules)
+        return LicenceParse(c, t, obligations)
 
     def atom() -> LicenceParse:
         nonlocal pos, depth
@@ -308,8 +366,8 @@ def _parse(raw: str, kind: str, rules: _Rules) -> LicenceParse:
         while pos < len(toks) and toks[pos] == "and":
             pos += 1
             b = atom()
-            obligations = tuple(sorted(set(v.obligations) | set(b.obligations), key=_ORDER.index))
-            v = LicenceParse(_worst(v.cls, b.cls), f"{v.elected} and {b.elected}", obligations)
+            c, obligations = _and((v.cls, v.obligations), (b.cls, b.obligations))
+            v = LicenceParse(c, f"{v.elected} and {b.elected}", obligations)
         return v
 
     def expr() -> LicenceParse:
@@ -350,9 +408,39 @@ def normalize_licence(raw: Optional[str], kind: str = "text") -> str:
     return parse_licence(raw, kind).cls
 
 
+def _is_str_seq(v: Any) -> bool:
+    return isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v)
+
+
+def _is_str_map(v: Any) -> bool:
+    return isinstance(v, Mapping) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items())
+
+
+def _validate_aliases(raw: Mapping[str, Any]) -> None:
+    """Every alias key must be a term the classifier does not know (unknown with the aliases off, in both kinds) and
+    the family part of its target; every target must be an allowed GFDL or ODC-By id, a CC-BY attribution id or a
+    listed permissive id. So an alias can never turn a known (copyleft, restricted, ...) term into an allowed one,
+    never chain, and never map an unrelated word ("proprietary") to a licence."""
+    no_alias = _rules_from({**raw, "term_aliases": {}})
+    for k, v in raw.get("term_aliases", {}).items():
+        fk, fv = _folded(k), _folded(v)
+        if not fk or not k.isascii():
+            raise ValueError(f"licence policy term_aliases key {k!r} must be a non-empty ASCII term")
+        known = [kind for kind in KINDS if parse_licence(k, kind, rules=no_alias).cls != "unknown"]
+        if known:
+            raise ValueError(f"licence policy term_aliases key {k!r} is already classified without aliases")
+        ccby = _CCBY.fullmatch(fv)
+        if not (_GFDL.fullmatch(fv) or _ODCBY.fullmatch(fv) or (ccby and not ccby.group(1))
+                or fv in no_alias.permissive):
+            raise ValueError(f"licence policy term_aliases target {v!r} (for {k!r}) is not an allowed GFDL/ODC-By id, "
+                             f"a CC-BY attribution id or a listed permissive id")
+        if not fv.startswith(fk + "-"):
+            raise ValueError(f"licence policy term_aliases key {k!r} is not the family part of its target {v!r}")
+
+
 def _validate_policy(raw: Any) -> None:
-    """Strict policy check: schema, normalizer version, no unknown key anywhere, every class present and well formed.
-    Raises ValueError naming the offending key."""
+    """Strict policy check (see the module docstring): schema, normalizer version, no unknown key anywhere, value
+    types, every class present and well formed, safe aliases. Raises ValueError naming the offending key."""
     if not isinstance(raw, Mapping):
         raise ValueError("licence policy must be a JSON object")
     for k in raw:
@@ -366,10 +454,15 @@ def _validate_policy(raw: Any) -> None:
     classes = raw.get("classes")
     if not isinstance(classes, Mapping):
         raise ValueError("licence policy key 'classes' must be an object")
-    aliases = raw.get("term_aliases", {})
-    if not isinstance(aliases, Mapping) or not all(isinstance(k, str) and isinstance(v, str)
-                                                     for k, v in aliases.items()):
-        raise ValueError("licence policy key 'term_aliases' must map strings to strings")
+    for key in _LIST_KEYS:
+        if key in raw and not _is_str_seq(raw[key]):
+            raise ValueError(f"licence policy key {key!r} must be a list of strings")
+    for key in _MAP_KEYS:
+        if key in raw and not _is_str_map(raw[key]):
+            raise ValueError(f"licence policy key {key!r} must map strings to strings")
+    for x in raw.get("permissive_ids", []):
+        if _COPYLEFT.fullmatch(_compact(x)):
+            raise ValueError(f"licence policy permissive_ids entry {x!r} is a copyleft id")
     for name in classes:
         if name not in _ORDER:
             raise ValueError(f"unknown licence policy class {name!r}")
@@ -384,6 +477,13 @@ def _validate_policy(raw: Any) -> None:
             raise ValueError(f"licence policy class {name!r} has decision {entry.get('decision')!r}")
         if "attribution_required" not in entry:
             raise ValueError(f"licence policy class {name!r} lacks 'attribution_required'")
+        groups = entry.get("require_groups", [])
+        if not isinstance(groups, (list, tuple)) or not all(_is_str_seq(g) and g for g in groups):
+            raise ValueError(f"licence policy class {name!r} require_groups must be a list of non-empty lists of "
+                             f"strings")
+    if classes["unknown"]["decision"] == "allow":
+        raise ValueError("licence policy class 'unknown' must not have decision 'allow'")
+    _validate_aliases(raw)
 
 
 @dataclass(frozen=True)

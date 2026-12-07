@@ -6,6 +6,11 @@ bit positions are unchanged, so ``GateChain`` and published pass bits stay valid
 ``ctx.extra["v5_family"]`` or ``row.upstream["v5_family"]``; the content kind (``text``/``code``) from
 ``row.upstream["content_kind"]`` (default ``text``; any other value quarantines the row).
 
+No gate raises for row data: a family that is not a string quarantines (``family_invalid``) in every gate, and a
+licence value (``licence_meta["detected_licenses"]``, else ``["license"]``) that is not a string or a list/tuple of
+strings quarantines (``licence_value_invalid``), as does a ``licence_meta`` that is not a dict
+(``licence_meta_invalid``); an empty licence string or list quarantines (``licence_unknown``).
+
 Mutation: ``ProseHygieneGate`` may replace ``row.text`` with the home-path-redacted and/or C4-cleaned text and tags
 ``home_path_redacted`` / ``c4_cleaned``; ``ProseLicenceGate`` writes ``row.licence_meta["licence_class"]``,
 ``["attribution_required"]``, ``["notice_required"]`` and ``["licence_expressions"]`` (per licence string: the raw
@@ -17,7 +22,7 @@ gate (``LicencePolicyV5.decide`` does not raise for the string). Ownership: one 
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Mapping, Optional, Union
 
 from import_external import reuse
 from import_external.framework import Gate, GateResult, Row, RunContext
@@ -88,6 +93,35 @@ def _family(row: Row, ctx: RunContext) -> Any:
     return ctx.extra.get("v5_family") or row.upstream.get("v5_family")
 
 
+def _family_problem(gate: Gate, fam: Any, families: frozenset[str]) -> Optional[GateResult]:
+    """The quarantine result for a family that is not a string or not configured, else None (never raises: a list
+    or dict family is not hashed)."""
+    if not isinstance(fam, str):
+        return gate.quarantine("family_invalid", family_type=type(fam).__name__)
+    if fam not in families:
+        return gate.quarantine("unknown_family", family=fam)
+    return None
+
+
+def _licence_ids(meta: Mapping[str, Any]) -> Union[list[str], str]:
+    """The licence strings of a row: ``detected_licenses`` when it is set and non-empty, else ``license``. Returns
+    the list (empty when neither holds anything), or the name of the key whose value is not a string or a list/tuple
+    of strings."""
+    for key in ("detected_licenses", "license"):
+        v = meta.get(key)
+        if v is None:
+            continue
+        if isinstance(v, str):
+            ids = [v] if v.strip() else []
+        elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
+            ids = list(v)
+        else:
+            return key  # int, bool, dict, nested list, None inside a list, ...: never iterated or str()-ed
+        if ids:
+            return ids
+    return []
+
+
 def _utf8_len(text: str) -> int:
     return len(text.encode("utf-8", "surrogatepass"))
 
@@ -106,8 +140,9 @@ class ProseHygieneGate(Gate):
         if row.text is None:
             return self.skip("no_text")
         fam = _family(row, ctx)
-        if fam not in self.cfg.families():
-            return self.quarantine("unknown_family", family=fam)
+        bad = _family_problem(self, fam, self.cfg.families())
+        if bad is not None:
+            return bad
         p = self.cfg.profile(fam)
         t = row.text
         if len(t) > p["max_bytes"] or _utf8_len(t) > p["max_bytes"]:
@@ -117,7 +152,7 @@ class ProseHygieneGate(Gate):
         t, n_home = redact_home_paths(t)
         if reuse.MALWARE_RE.search(t):
             return self.drop("malware_signature")
-        res: DocResult = evaluate_document(t, str(fam), self.cfg)
+        res: DocResult = evaluate_document(t, fam, self.cfg)
         if not res.keep:
             return self.drop(res.reason, **{k: v for k, v in res.stats.items() if k in ("family", "words_total")})
         if n_home:
@@ -142,8 +177,9 @@ class ProseEnglishGate(Gate):
         if row.text is None:
             return self.skip("no_text")
         fam = _family(row, ctx)
-        if fam not in self.cfg.families():
-            return self.quarantine("unknown_family", family=fam)
+        bad = _family_problem(self, fam, self.cfg.families())
+        if bad is not None:
+            return bad
         ok, reason, st = english_for_document(row.text, self.cfg.profile(fam))
         row.upstream["english"] = st
         if not ok:
@@ -158,17 +194,19 @@ class ProseLicenceGate(Gate):
         self.policy = policy
 
     def check(self, row: Row, ctx: RunContext) -> GateResult:
-        meta = row.licence_meta or {}
-        ids = meta.get("detected_licenses") or meta.get("license") or []
+        meta = row.licence_meta if row.licence_meta is not None else {}
+        if not isinstance(meta, dict):
+            return self.quarantine("licence_meta_invalid", meta_type=type(meta).__name__)
+        ids = _licence_ids(meta)
         if isinstance(ids, str):
-            ids = [ids]
-        ids = list(ids)
+            return self.quarantine("licence_value_invalid", key=ids, value_type=type(meta[ids]).__name__)
         if not ids:
             return self.quarantine("licence_unknown", ids=[])
         kind = row.upstream.get("content_kind", "text")
-        if kind not in KINDS:
-            return self.quarantine("content_kind_unknown", content_kind=str(kind))
-        decisions = [self.policy.decide(str(i), kind) for i in ids]
+        if not isinstance(kind, str) or kind not in KINDS:
+            return self.quarantine("content_kind_unknown",
+                                   content_kind=kind if isinstance(kind, str) else type(kind).__name__)
+        decisions = [self.policy.decide(i, kind) for i in ids]
         for d in decisions:
             if d.decision == "drop":
                 return self.drop("copyleft_id" if d.cls == "copyleft" else "restricted_id", id=d.canonical, cls=d.cls)

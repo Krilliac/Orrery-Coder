@@ -335,7 +335,7 @@ LIC_TABLE = [
     ("Creative Commons Attribution-ShareAlike 4.0", "share_alike_text"), ("cc-by-4.0-international", "attribution"),
     ("ODC-ODbL-1.0", "copyleft"), ("BSL", "unknown"), ("BSL-1.0", "permissive"),
     ("Boost Software License 1.0", "permissive"), ("Boost Software License", "unknown"),
-    # GFDL is anchored to the versioned SPDX ids; the bare Hugging Face tag "gfdl" is an exact alias of GFDL-1.3
+    # GFDL is anchored to the versioned SPDX ids; the bare Hugging Face tag "gfdl" (a family) is mapped to GFDL-1.3
     ("CC-BY-SA-3.0 AND GFDL", "share_alike_text"), ("CC BY-SA 3.0 and GFDL", "share_alike_text"),
     ("CC-BY-SA-3.0 AND GFDL-1.3", "share_alike_text"), ("CC BY-SA 3.0 and GFDL-1.2-or-later", "share_alike_text"),
     ("CC-BY-SA-3.0 OR GFDL-1.3", "share_alike_text"), ("not public domain", "unknown"),
@@ -355,7 +355,7 @@ def test_licence_normalizer_text(raw, cls):
 def test_licence_code_kind_keeps_sharealike_as_copyleft():
     assert normalize_licence("cc-by-sa-4.0", "code") == "copyleft"
     assert normalize_licence("GFDL-1.3", "code") == "copyleft"
-    assert normalize_licence("gfdl", "code") == "copyleft"  # the bare tag is an alias of GFDL-1.3
+    assert normalize_licence("gfdl", "code") == "copyleft"  # the bare tag (a family) is mapped to GFDL-1.3
     assert normalize_licence("mit", "code") == "permissive"
     with pytest.raises(ValueError):
         normalize_licence("mit", "audio")
@@ -369,7 +369,7 @@ def test_licence_decisions():
     assert lp.decide("weird").decision == "quarantine"
     assert lp.decide("cc0-1.0").attribution_required is False
     assert lp.decide("ODC-By-1.0").decision == "allow"
-    assert lp.decide("odc-by").decision == "allow"  # the bare Hugging Face tag is an exact alias of ODC-By-1.0
+    assert lp.decide("odc-by").decision == "allow"  # the bare Hugging Face tag (a family) is mapped to ODC-By-1.0
 
 
 def test_shared_v4_policy_unchanged():
@@ -674,9 +674,12 @@ def test_probe_identical_code_lines_in_one_fence_drop(fam):
     only = "```" + NL + NL.join(["x = 1"] * 60) + NL + "```"
     res = pq.evaluate_document(only, "qa", CFG)
     assert not res.keep and res.reason == "prose_too_short", res.reason
-    # with enough prose around it, the repeated lines inside the fence fail the full-text repetition rules
-    res = pq.evaluate_document(GOODP + " " + GOODP + NL + only, "qa", CFG)
-    assert not res.keep and res.reason.startswith("rep_dup_line"), res.reason
+    # with enough prose around it the document still drops: the "1" tokens in the fence dilute the full-text
+    # stop-word fraction (every non-symbol token counts), and the repeated lines fail the full-text repetition rules
+    full = GOODP + " " + GOODP + NL + only
+    res = pq.evaluate_document(full, "qa", CFG)
+    assert not res.keep and res.reason in ("english_stopword_frac", "rep_dup_line_frac"), res.reason
+    assert pq.gopher_repetition(full, prof("qa"))[1].startswith("rep_dup_line")
 
 
 @pytest.mark.parametrize("fam", PROBE_FAMS)
@@ -832,7 +835,7 @@ def test_exempt_config_has_no_code_line_heuristic():
         assert set(prof(fam)["exempt"]) == {"fenced_code", "max_exempt_frac", "max_removed_chars", "min_prose_words",
                                             "pre_blocks"}, fam
     assert not hasattr(pq, "is_code_line") and not hasattr(pq, "is_prose_line")
-    assert pq.RULES_VERSION == "prose-quality-5.0.0" and pq.SCHEMA == "orrery-prose-quality-v2"
+    assert pq.RULES_VERSION == "prose-quality-6.0.0" and pq.SCHEMA == "orrery-prose-quality-v2"
 
 
 # ---- FineWeb on the C4-edited text (datatrove examples/fineweb.py order) -----------------------------
@@ -1332,7 +1335,7 @@ LIC_TABLE_C3 = [('(MIT OR Apache-2.0) AND CC-BY-4.0', 'permissive'), ('MIT AND C
     ('CC-PDM-1.0', 'public_domain'), ('US Government Work', 'public_domain'), ('OGL-UK-3.0', 'unknown'),
     ('CC-BY-3.0-IGO', 'unknown'), ('CC BY-IGO 3.0', 'unknown'), ('CC-BY-SA-3.0-IGO', 'unknown'),
     ('cc-by-xx', 'unknown'), ('ccbyzz', 'unknown'), ('MIT OR', 'unknown'), ('(MIT', 'unknown'), ('MIT)', 'unknown'),
-    ('MIT AND', 'unknown'), ('and', 'unknown'), ('or', 'unknown'), ('cc-by-4.0 and later', 'attribution'),
+    ('MIT AND', 'unknown'), ('and', 'unknown'), ('or', 'unknown'), ('cc-by-4.0 and later', 'unknown'),
     ('GPL-2.0-or-later', 'copyleft'), ('LGPL-2.1+', 'copyleft'), ('Apache-2.0 OR LicenseRef-NC', 'permissive'),
     ('CC-BY-4.0 with attribution-noncommercial', 'restricted_nc_nd'),
     ('apache-2.0-noncommercial', 'restricted_nc_nd'), ('bsd-nc', 'restricted_nc_nd'), ('psf-nc', 'restricted_nc_nd'),
@@ -1385,6 +1388,12 @@ ALL_CODE = ("```python" + NL + NL.join(f"value_{i} = compute(alpha_{i}, beta_{i}
 def _numfence(n, per=6, start=100):
     nums = [str(start + i) for i in range(n)]
     return "```" + NL + NL.join(" ".join(nums[i:i + per]) for i in range(0, n, per)) + NL + "```" + NL
+
+
+def _prosefence(n_sent, seed):
+    """A closed fence of varied English sentences: neutral to the full-text English and repetition checks, so a test
+    can isolate the removed-share caps (a fence of numbers would now dilute the full-text stop-word fraction)."""
+    return "```" + NL + prose(n_sent, seed=seed) + NL + "```" + NL
 
 
 def _share(doc, fam="qa"):
@@ -1443,7 +1452,7 @@ def test_c4_b3_qa_share_cap_and_hexdump():
 
 
 def test_c4_b3_absolute_removed_chars_cap():
-    doc = prose(160, seed=5) + NL + NL + _numfence(3600, 8, 100000)
+    doc = prose(160, seed=5) + NL + NL + _prosefence(320, 43)
     sp = pq.split_exempt(doc, prof("textbooks")["exempt"])
     assert sp.exempt_chars > 20000 and sp.exempt_chars / len(doc) <= 0.7  # only the absolute cap applies
     for fam in CODE_FAMS:
@@ -1465,9 +1474,9 @@ def test_c4_b3_absolute_removed_chars_cap():
 
 def test_c4_share_cap_boundary():
     base = PROSE37 + " " + PRIDE + NL + NL
-    lo = base + _numfence(246, 6, 1000)
+    lo = base + _prosefence(15, 41)
     assert 0.655 < _share(lo) < 0.695
-    hi = next(d for d in (base + _numfence(n, 6, 1000) for n in range(250, 400, 2)) if _share(d) > 0.705)
+    hi = next(d for d in (base + _prosefence(n, 41) for n in range(16, 40)) if _share(d) > 0.705)
     assert _share(hi) < 0.745
     for fam in ("qa", "textbooks"):
         assert pq.evaluate_document(lo, fam, CFG).keep, fam
@@ -1599,7 +1608,7 @@ def test_c4_b4_old_and_misspelt_prose_configs_are_refused(tmp_path):
 def test_c4_b4_licence_policy_is_strict(tmp_path):
     import v5.licence_v5 as lv
     lp = LicencePolicyV5.load()
-    assert lv.NORMALIZER_VERSION == "5" and lp.raw["normalizer_version"] == "5"
+    assert lv.NORMALIZER_VERSION == "6" and lp.raw["normalizer_version"] == "6"
     old = copy.deepcopy(dict(lp.raw))
     old["normalizer_version"] = "3"
     path = tmp_path / "licence_policy_v3.json"
@@ -1871,7 +1880,8 @@ def test_c4_merged_profiles_need_every_required_key():
             pq.ProseConfig(raw)
 
 
-# ---- Hugging Face licence tags: exact whole-term aliases (Wikipedia "gfdl", FineWeb "odc-by") ------------------
+# ---- Hugging Face licence tags: whole-term aliases (Wikipedia "gfdl", FineWeb "odc-by"); each tag names a licence
+# family and is MAPPED to one id of it (GFDL-1.3, ODC-By-1.0) for classification: a mapping, not an identity --------
 
 @pytest.mark.parametrize("raw", ["odc-by", "ODC-By", "ODC BY", "odc_by"])
 def test_hf_tag_odc_by_is_odc_by_1_0(raw):
@@ -1942,3 +1952,407 @@ def test_hf_wikipedia_tag_list_through_the_row_licence_gate(key):
     fineweb = _hf_row(["odc-by"], key, url="https://example.org/p", upstream_id="fw1")  # FineWeb's tag
     out = chain.run(fineweb, RunContext())
     assert out.verdict == Verdict.KEEP and fineweb.licence_meta["licence_class"] == "attribution"
+
+
+# ---- review cycle 6 ----------------------------------------------------------------------------------------------
+
+UNFENCED_HEX = HEX2000.replace("```" + NL, "").replace(NL + "```", "")  # the same dump with its fences removed
+INDENTED_HEX = NL.join("    " + ln for ln in UNFENCED_HEX.split(NL))  # an indented block: never removed
+HEX10 = " ".join(f"0x{(i * 2654435761) % (1 << 32):08x}" for i in range(10))
+SIX = "Here is the dump we saw."
+
+
+# -- B1: near-code tokens never count as prose (all families)
+
+@pytest.mark.parametrize("fam", CODE_FAMS)
+@pytest.mark.parametrize("dump", ["unfenced", "indented"])
+@pytest.mark.parametrize("lead", ["prose260", "S20"])
+def test_c6_b1_unfenced_or_indented_hex_dump_drops(fam, dump, lead):
+    body = UNFENCED_HEX if dump == "unfenced" else INDENTED_HEX
+    head = prose(260, seed=11) if lead == "prose260" else S20
+    doc = head + NL + NL + body
+    assert pq.split_exempt(doc, prof(fam)["exempt"]).exempt_chars == 0  # nothing is removed: all judged as prose
+    res = pq.evaluate_document(doc, fam, CFG)
+    assert not res.keep, (fam, dump, lead, res.reason)
+    # S20 is under the textbooks/papers floor (hex never counts); otherwise the stop-word fraction, which divides by
+    # every non-symbol token, hex included, drops it first
+    want = "gopher_too_few_words" if lead == "S20" and fam != "qa" else "english_stopword_frac"
+    assert res.reason == want, (fam, dump, lead, res.reason)
+
+
+@pytest.mark.parametrize("fam", CODE_FAMS)
+def test_c6_b1_six_word_line_plus_hex_never_reaches_the_floor(fam):
+    assert len(pq.words_of(SIX + " " + HEX10)) == 16 and len(pq.alpha_words_of(SIX + " " + HEX10)) == 6
+    for doc in (SIX + NL + HEX10, SIX + " " + HEX10, "This is the dump of the log." + NL + HEX10):
+        res = pq.evaluate_document(doc, fam, CFG)
+        assert not res.keep and res.reason == "gopher_too_few_words", (fam, doc, res.reason)
+
+
+def test_c6_b1_remainder_floor_counts_alpha_words_only():
+    # 15 prose words plus 10 hex tokens outside a fence: 25 tokens, but only 15 alpha words for the qa floor of 20
+    lead = "I think the problem is that you call the function before the list is full."
+    assert len(pq.alpha_words_of(lead)) == 15 and pq.prose_floor(prof("qa")) == 20
+    doc = lead + " " + HEX10 + NL + NL + "```" + NL + "v = q(1);" + NL + "```" + NL
+    res = pq.evaluate_document(doc, "qa", CFG)
+    assert not res.keep and res.reason == "prose_too_short" and res.stats["prose_words"] == 15, res.reason
+    assert pq.english_for_document(doc, prof("qa"))[1] == "prose_too_short"
+
+
+def test_c6_b1_alpha_word_definition_and_gopher_fraction():
+    for w in ("0x1f", "v2", "COVID-19", "3D", "2.4", "H2O", "abc123", "1999"):
+        assert not pq.is_alpha_word(w), w
+    for w in ("river", "don't", "(the", "e.g.", "naïve", "x"):
+        assert pq.is_alpha_word(w), w
+    p = prof("qa")
+    text = prose(6, seed=3) + " " + " ".join(f"x{i}" for i in range(60))  # identifiers: a letter and a digit
+    ok, reason, st = pq.gopher_quality(text, p)
+    assert reason == "gopher_alpha_word_frac" and st["alpha_word_frac"] < p["min_alpha_word_frac"], (reason, st)
+
+
+def test_c6_b1_stopword_denominator_counts_digit_tokens():
+    e = prof("qa")["english"]
+    words = "the cat sat on the mat"  # 6 tokens, 3 stop words (the, on, the): 0.5
+    assert pq.english_check(words, e)[2]["stopword_frac"] == 0.5
+    ok, reason, st = pq.english_check(words + " " + " ".join(["0x1f"] * 24), e)  # 3 / 30
+    assert not ok and reason == "english_stopword_frac" and st["stopword_frac"] == 0.1, st
+    ok, reason, st = pq.english_check(words + " " + " ".join(["1999"] * 24), e)  # pure numbers count too
+    assert not ok and reason == "english_stopword_frac", st
+    # symbol-only tokens are still not tokens
+    assert pq.english_check(words + " " + " ".join(["--"] * 24), e)[2]["stopword_frac"] == 0.5
+
+
+NUM_PROSE = ("In 2019 the town opened a new library, and by 2021 it had more than 3000 members. During the COVID-19 "
+             "years the staff moved most of the events online, and the 3D printer in the basement was used to make "
+             "face shields for the local hospital. The catalogue software was upgraded from version 2.4 to version "
+             "3.1 in March 2022, which made it much easier for the readers to find the books that they wanted. On "
+             "the 1st of May the library held its 50th open day, and the mayor said that it was the best one so far.")
+
+
+@pytest.mark.parametrize("fam", pq.FAMILIES)
+def test_c6_b1_normal_prose_with_a_few_numbers_is_kept(fam):
+    n = {"books_pd": 200, "papers": 22, "textbooks": 12, "web_rule": 8}.get(fam, 4)
+    doc = prose(n, seed=21) + NL + NL + NUM_PROSE
+    assert sum(not pq.is_alpha_word(w) for w in pq.words_of(NUM_PROSE)) >= 10
+    res = pq.evaluate_document(doc, fam, CFG)
+    assert res.keep, (fam, res.reason)
+    if fam == "qa":
+        assert pq.evaluate_document(NUM_PROSE, "qa", CFG).keep
+
+
+def test_c6_b1_reviewer_short_prose_plus_hex_runs():
+    s39 = ("The idea is that the reader can see how the method works and why it was chosen for this kind of problem, "
+           "and what happens when the input is not what we expect it to be at the start.")
+    for n in (300, 1000, 3000):
+        hx = " ".join(f"0x{(i * 40503) % 256:02x}" for i in range(n))
+        res = pq.evaluate_document(s39 + NL + hx, "qa", CFG)
+        assert not res.keep, (n, res.reason)
+
+
+# -- B2: a CC URL plus surrounding licence text combine like AND
+
+@pytest.mark.parametrize("raw", ["MIT " + CC_BY_URL, CC_BY_URL + " MIT"])
+def test_c6_b2_cc_url_with_mit_carries_attribution(raw):
+    lp = LicencePolicyV5.load()
+    d = lp.decide(raw)
+    assert (d.cls, d.decision, d.attribution_required) == ("permissive", "allow", True), (raw, d)
+    assert d.obligations == ("attribution", "permissive"), d.obligations
+    groups = lp.required_groups_for(d)
+    assert all(g in groups for g in lp.required_groups("attribution")) and groups, groups
+
+
+def test_c6_b2_cc_url_surrounding_text_rules():
+    lp = LicencePolicyV5.load()
+    d = lp.decide("CC BY 4.0 " + CC_BY_URL)  # restating the same licence changes nothing
+    assert (d.cls, d.obligations) == ("attribution", ("attribution",))
+    for raw in ("proprietary " + CC_BY_URL, CC_BY_URL + " research only", "Creative Commons Attribution 4.0 "
+                + CC_BY_URL + " MIT"):
+        assert lp.decide(raw).cls == "unknown", raw  # unknown surrounding text: unknown
+    d = lp.decide("https://creativecommons.org/licenses/by-sa/4.0/ Apache-2.0")
+    assert d.cls == "share_alike_text" and d.obligations == ("permissive", "share_alike_text")
+    assert lp.decide("GPL-3.0 " + CC_BY_URL).cls == "copyleft"  # the most restrictive class decides
+    d = lp.decide("https://creativecommons.org/publicdomain/zero/1.0/ MIT")
+    assert d.cls == "permissive" and d.obligations == ("public_domain", "permissive")
+
+
+@pytest.mark.parametrize("raw", ["MIT " + CC_BY_URL, CC_BY_URL + " MIT"])
+def test_c6_b2_gate_needs_attribution_fields_for_mit_plus_cc_url(raw):
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    chain = _gate_chain(ProseLicenceGate(LicencePolicyV5.load()))
+    for up in ({}, {"url": "https://example.org/q/1"}, {"upstream_id": "q1"}):
+        out = chain.run(_row("t", raw, **up), RunContext())
+        assert out.verdict == Verdict.QUARANTINE and out.reason == "attribution_missing", (raw, up, out.reason)
+    row = _row("t", raw, url="https://example.org/q/1", upstream_id="q1")
+    out = chain.run(row, RunContext())
+    assert out.verdict == Verdict.KEEP and row.licence_meta["attribution_required"], out.reason
+
+
+# -- SHOULD 3: linear fence scan
+
+class _CountingRx:
+    def __init__(self, rx):
+        self.rx, self.calls = rx, 0
+
+    def match(self, s):
+        self.calls += 1
+        return self.rx.match(s)
+
+
+def test_c6_fence_scan_is_linear_on_the_reviewer_input(monkeypatch):
+    import time
+    lines = ["`" * k for k in range(600, 2, -1)] + ["."] * 390000
+    counter = _CountingRx(pq._FENCE_LINE)
+    monkeypatch.setattr(pq, "_FENCE_LINE", counter)
+    t0 = time.perf_counter()
+    assert pq._fenced_spans(lines) == []
+    dt = time.perf_counter() - t0
+    assert counter.calls <= 3 * len(lines), counter.calls  # each line is matched at most three times
+    assert dt < 2.0, dt
+
+
+def test_c6_fence_scan_is_linear_with_closed_fences_too(monkeypatch):
+    lines = []
+    for k in range(3, 300):
+        lines += ["`" * k, "code", "`" * k]  # each opener closes right away
+    lines += ["~" * k for k in range(300, 2, -1)] + ["x"] * 50000  # tilde openers without closers
+    counter = _CountingRx(pq._FENCE_LINE)
+    monkeypatch.setattr(pq, "_FENCE_LINE", counter)
+    spans = pq._fenced_spans(lines)
+    assert len(spans) == 297 and spans[0] == (0, 2) and spans[-1] == (888, 890)
+    assert counter.calls <= 3 * len(lines), counter.calls
+
+
+def test_c6_fence_scan_results():
+    tab = chr(9)
+    assert pq._fenced_spans(["```", "a", "````", "b", "```"]) == [(0, 2)]  # the trailing opener never closes
+    assert pq._fenced_spans(["````", "```", "x", "`````"]) == [(0, 3)]  # a shorter line inside is content
+    assert pq._fenced_spans(["~~~", "```", "~~~"]) == [(0, 2)]  # a closer is of the opener's character
+    assert pq._fenced_spans(["````", "x", "```", "y", "```"]) == [(2, 4)]  # unclosed, then a fence that closes
+    assert pq._fenced_spans(["```", "x", "    ```"]) == []  # a closer is indented at most 3 spaces
+    assert pq._fenced_spans(["```", "x", "        ```"]) == []
+    assert pq._fenced_spans(["```", "x", tab + "```"]) == []
+    assert pq._fenced_spans(["```", "x", "   ```"]) == [(0, 2)]
+    assert pq._fenced_spans(["```", "x", "```  " + tab]) == [(0, 2)]  # trailing spaces and tabs are allowed
+    assert pq._fenced_spans(["```", "x", "``` x"]) == []  # trailing text: not a closer
+    assert pq._fenced_spans(["``` a`b", "x", "```"]) == []  # backtick in a backtick info string: not an opener
+    assert pq._fenced_spans(["~~~ a`b", "x", "~~~"]) == [(0, 2)]  # allowed after tildes (CommonMark)
+    assert pq._fenced_spans(["```python", "x", "```"]) == [(0, 2)]
+
+
+def test_c6_reviewer_fence_probes_remove_nothing():
+    ex = prof("qa")["exempt"]
+    s39 = ("The idea is that the reader can see how the method works and why it was chosen for this kind of problem, "
+           "and what happens when the input is not what we expect it to be at the start.")
+    d = s39 + NL + NL + "```" + NL + NL.join(f"x{i}=1" for i in range(5)) + NL + "        ```" + NL + s39
+    assert pq.split_exempt(d, ex).exempt_chars == 0  # 8-space closer
+    assert pq.split_exempt(s39 + NL + NL + "```" + NL + "x=1" + NL + chr(9) + "```" + NL + s39, ex).exempt_chars == 0
+    assert pq.split_exempt(s39 + NL + NL + "``` a`b" + NL + "x=1" + NL + "```" + NL + s39, ex).exempt_chars == 0
+
+
+def test_c6_hygiene_gate_on_the_reviewer_fence_input_is_fast():
+    import time
+    from import_external.framework import Row, RunContext
+    from v5.prose_gates import ProseHygieneGate
+    text = NL.join(["`" * k for k in range(600, 2, -1)] + ["."] * 390000)
+    assert len(text.encode("utf-8")) < prof("qa")["max_bytes"]
+    t0 = time.perf_counter()
+    res = ProseHygieneGate(CFG).check(Row(row_id="r", source="s", text=text, upstream={"v5_family": "qa"}),
+                                      RunContext())
+    assert res.reason == "gopher_too_few_words" and time.perf_counter() - t0 < 10.0
+
+
+# -- SHOULD 4: the licence, hygiene and English gates never raise for row data
+
+@pytest.mark.parametrize("meta,reason", [
+    ({"license": 5}, "licence_value_invalid"), ({"license": True}, "licence_value_invalid"),
+    ({"license": False}, "licence_value_invalid"), ({"license": 0}, "licence_value_invalid"),
+    ({"license": {"MIT": 1}}, "licence_value_invalid"), ({"detected_licenses": ["MIT", None]}, "licence_value_invalid"),
+    ({"detected_licenses": [["MIT"]]}, "licence_value_invalid"), ({"detected_licenses": [5]}, "licence_value_invalid"),
+    ({"detected_licenses": {"MIT"}}, "licence_value_invalid"), ({"license": None}, "licence_unknown"),
+    ({"detected_licenses": []}, "licence_unknown"), ({"license": []}, "licence_unknown"),
+    ({"license": ""}, "licence_unknown"), ({"license": "  "}, "licence_unknown"), ({}, "licence_unknown"),
+    ({"detected_licenses": [], "license": []}, "licence_unknown"), ({"detected_licenses": ("",)}, "licence_unknown")])
+def test_c6_licence_gate_quarantines_bad_licence_values(meta, reason):
+    from import_external.framework import Row, RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    row = Row(row_id="r", source="s", text="x", upstream={"v5_family": "qa", "url": "u", "upstream_id": "1"},
+              licence_meta=dict(meta))
+    res = ProseLicenceGate(LicencePolicyV5.load()).check(row, RunContext())
+    assert res.verdict == Verdict.QUARANTINE and res.reason == reason, (meta, res)
+
+
+def test_c6_licence_gate_value_forms_that_are_fine():
+    from import_external.framework import Row, RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    gate = ProseLicenceGate(LicencePolicyV5.load())
+    for meta in ({"detected_licenses": ("MIT",)}, {"detected_licenses": [], "license": "MIT"},
+                 {"detected_licenses": "MIT"}, {"license": ["MIT", "ISC"]}):
+        row = Row(row_id="r", source="s", text="x", upstream={"v5_family": "qa"}, licence_meta=dict(meta))
+        assert gate.check(row, RunContext()).verdict == Verdict.KEEP, meta
+    row = Row(row_id="r", source="s", text="x", upstream={"v5_family": "qa"}, licence_meta=None)
+    assert gate.check(row, RunContext()).reason == "licence_unknown"
+    row = Row(row_id="r", source="s", text="x", upstream={"v5_family": "qa"}, licence_meta=["MIT"])
+    assert gate.check(row, RunContext()).reason == "licence_meta_invalid"
+    row = Row(row_id="r", source="s", text="x", upstream={"v5_family": "qa", "content_kind": ["text"]},
+              licence_meta={"license": "MIT"})
+    assert gate.check(row, RunContext()).reason == "content_kind_unknown"
+
+
+@pytest.mark.parametrize("fam", [["qa"], {"qa": 1}, 5, ("qa",), b"qa"])
+def test_c6_family_that_is_not_a_string_quarantines(fam):
+    from import_external.framework import Row, RunContext, Verdict
+    from v5.prose_gates import ProseEnglishGate, ProseHygieneGate
+    for gate in (ProseHygieneGate(CFG), ProseEnglishGate(CFG)):
+        row = Row(row_id="r", source="s", text=prose(5), upstream={"v5_family": fam}, licence_meta={"license": "MIT"})
+        res = gate.check(row, RunContext())
+        assert res.verdict == Verdict.QUARANTINE and res.reason == "family_invalid", (gate.id, fam, res)
+        ctx = RunContext()
+        ctx.extra["v5_family"] = fam
+        res = gate.check(Row(row_id="r", source="s", text=prose(5)), ctx)
+        assert res.verdict == Verdict.QUARANTINE and res.reason == "family_invalid", (gate.id, fam, res)
+
+
+# -- SHOULD 5: the licence policy refuses unsafe values
+
+def _policy_raw():
+    return copy.deepcopy(dict(LicencePolicyV5.load().raw))
+
+
+@pytest.mark.parametrize("aliases", [{"gpl-3.0": "MIT"}, {"proprietary": "mit"}, {"gfdl": "gfdl"},
+                                     {"x": "y", "y": "MIT"}, {"": "MIT"}, {"cc-by-nc-4.0": "MIT"},
+                                     {"gfdl": "not-a-licence"}, {"gfdl": "GPL-3.0"}, {"odc-by": "CC-BY-SA-4.0"},
+                                     {"mit": "MIT"}, {"cc0": "CC0-1.0"}, {"gfdl": "GFDL-1.3-or-later-x"}])
+def test_c6_policy_refuses_unsafe_aliases(aliases):
+    raw = _policy_raw()
+    raw["term_aliases"] = aliases
+    with pytest.raises(ValueError, match="term_aliases"):
+        LicencePolicyV5(raw)
+
+
+def test_c6_policy_accepts_family_aliases():
+    raw = _policy_raw()
+    raw["term_aliases"] = {"gfdl": "GFDL-1.2", "odc-by": "ODC-By-1.0", "apache": "Apache-2.0", "cc-by-x": "CC-BY-x"}
+    with pytest.raises(ValueError, match="term_aliases"):
+        LicencePolicyV5(raw)  # CC-BY-x is not a CC-BY id
+    del raw["term_aliases"]["cc-by-x"]
+    lp = LicencePolicyV5(raw)
+    assert lp.decide("gfdl").cls == "share_alike_text" and lp.decide("apache").cls == "permissive"
+
+
+@pytest.mark.parametrize("mutate,key", [
+    (lambda r: r["permissive_ids"].append("GPL-3.0"), "permissive_ids"),
+    (lambda r: r["permissive_ids"].append("MPL-2.0"), "permissive_ids"),
+    (lambda r: r.__setitem__("permissive_ids", "MIT"), "permissive_ids"),
+    (lambda r: r["permissive_ids"].append(5), "permissive_ids"),
+    (lambda r: r.__setitem__("long_names", ["The MIT License"]), "long_names"),
+    (lambda r: r["long_names"].__setitem__("The X License", 5), "long_names"),
+    (lambda r: r.__setitem__("with_exceptions_allowed", "LLVM-exception"), "with_exceptions_allowed"),
+    (lambda r: r["classes"]["attribution"].__setitem__("require_groups", ["url"]), "require_groups"),
+    (lambda r: r["classes"]["attribution"].__setitem__("require_groups", "url"), "require_groups"),
+    (lambda r: r["classes"]["attribution"].__setitem__("require_groups", [[]]), "require_groups"),
+    (lambda r: r["classes"]["attribution"].__setitem__("require_groups", [["url", 1]]), "require_groups"),
+    (lambda r: r["classes"]["unknown"].__setitem__("decision", "allow"), "unknown"),
+    (lambda r: r["classes"]["copyleft"].pop("attribution_required"), "attribution_required")])
+def test_c6_policy_refuses_malformed_values(mutate, key):
+    raw = _policy_raw()
+    mutate(raw)
+    with pytest.raises(ValueError, match=key):
+        LicencePolicyV5(raw)
+
+
+def test_c6_copyleft_is_checked_before_the_permissive_list():
+    import v5.licence_v5 as lv
+    raw = _policy_raw()
+    rules = lv._rules_from({**raw, "permissive_ids": raw["permissive_ids"] + ["GPL-3.0", "LGPL-2.1"]})  # unvalidated
+    assert lv.parse_licence("GPL-3.0", rules=rules).cls == "copyleft"
+    assert lv.parse_licence("LGPL-2.1", rules=rules).cls == "copyleft"
+
+
+# -- SHOULD 6: survivors of the cycle-5 mutation pass
+
+def test_c6_homoglyph_in_an_or_alternative_makes_the_whole_string_unknown():
+    assert normalize_licence("CC-BY-4.0 OR \u041cIT", "text") == "unknown"
+    assert normalize_licence("MIT OR CC-BY-4.0 \u0430nd", "text") == "unknown"
+
+
+def test_c6_frac_cap_is_inclusive_at_the_boundary():
+    import math
+    small = S20 + NL + "```" + NL + NL.join(f"v{i} = q({i});" for i in range(8)) + NL + "```"
+    removed = pq.split_exempt(small, prof("qa")["exempt"]).exempt_chars
+    raw = copy.deepcopy(dict(CFG.raw))
+    raw["families"]["qa"]["exempt"]["max_exempt_frac"] = removed / len(small)  # exactly the share
+    assert pq.evaluate_document(small, "qa", pq.ProseConfig(raw)).keep
+    raw["families"]["qa"]["exempt"]["max_exempt_frac"] = math.nextafter(removed / len(small), 0.0)
+    assert pq.evaluate_document(small, "qa", pq.ProseConfig(raw)).reason == "exempt_share_too_high"
+
+
+def test_c6_pre_tag_attribute_bound_is_500_characters():
+    ex = prof("qa")["exempt"]
+    ok = "one<pre " + "a" * 499 + ">x y</pre>two"  # " " + 499 = 500 characters of attributes: an opener
+    assert pq.split_exempt(ok, ex).exempt_chars == len(ok) - len("onetwo")
+    over = "one<pre " + "a" * 500 + ">x y</pre>two"  # 501 characters: not an opener, nothing removed
+    assert pq.split_exempt(over, ex).exempt_chars == 0
+
+
+def test_c6_fence_scan_has_no_memo():
+    assert "failed_min" not in pq._fenced_spans.__code__.co_varnames
+
+
+# -- NITs: licence term edges, "-only"/"-or-later", CC public-domain versions, aliases before phrase rewriting
+
+@pytest.mark.parametrize("raw", ["MIT\x00", "\x00MIT", "MIT\x7f", "M\x01IT", "MIT\x1b[0m", "MIT*", "*MIT", "MIT^",
+                                 "^MIT", "MIT#", "#MIT", "gfdl*", "gfdl\x00", "(MIT*)", "MIT WITH LLVM-exception*",
+                                 "MIT* WITH LLVM-exception", CC_BY_URL + "#", "odc-by^"])
+def test_c6_control_and_edge_characters_are_unknown(raw):
+    assert normalize_licence(raw, "text") == "unknown", raw
+
+
+@pytest.mark.parametrize("raw,cls", [
+    ("MIT.", "permissive"), ("MIT!", "permissive"), ("MIT?", "permissive"), ("'MIT'", "permissive"),
+    ('"MIT"', "permissive"), (" MIT ", "permissive"), ("MIT\t", "permissive"), ("(MIT)", "permissive"),
+    ("_gfdl_", "share_alike_text"), ("gfdl.", "share_alike_text"), ("CC-BY-NC*", "restricted_nc_nd"),
+    ("MIT\x00 AND GPL-3.0", "copyleft")])
+def test_c6_edge_whitespace_and_punctuation_still_fold(raw, cls):
+    assert normalize_licence(raw, "text") == cls, raw
+
+
+@pytest.mark.parametrize("raw", ["MIT-only", "Apache-2.0-only", "MIT or later", "MIT and any later version",
+                                 "Apache-2.0-or-later", "MIT or newer", "gfdl-only", "gfdl or later", "gfdl-or-later",
+                                 "odc-by-only", "CC-BY-4.0-or-later", "ODC-By-1.0-or-later", "cc0-only",
+                                 "MIT WITH LLVM-exception-only", "BSD-3-Clause-only"])
+def test_c6_only_and_or_later_on_non_gnu_ids_are_unknown(raw):
+    assert normalize_licence(raw, "text") == "unknown", raw
+
+
+@pytest.mark.parametrize("raw,cls", [
+    ("GPL-2.0-only", "copyleft"), ("GPL-3.0-or-later", "copyleft"), ("LGPL-2.1-only", "copyleft"),
+    ("AGPL-3.0-or-later", "copyleft"), ("GPL-2.0 or later", "copyleft"), ("GPLv3 or any later version", "copyleft"),
+    ("GNU General Public License v2 or later", "copyleft"), ("GPL-2.0-or-later WITH Classpath-exception-2.0", "copyleft"),
+    ("GFDL-1.3-only", "share_alike_text"), ("GFDL-1.2-or-later", "share_alike_text"),
+    ("GFDL-1.3 or later", "share_alike_text"), ("GFDL-1.3-invariants-or-later", "share_alike_text"),
+    ("cc-by-nd-only", "restricted_nc_nd")])
+def test_c6_only_and_or_later_on_gnu_ids(raw, cls):
+    assert normalize_licence(raw, "text") == cls, raw
+
+
+@pytest.mark.parametrize("url,cls", [
+    ("https://creativecommons.org/publicdomain/zero/1.0/", "public_domain"),
+    ("creativecommons.org/publicdomain/mark/1.0", "public_domain"),
+    ("https://creativecommons.org/publicdomain/zero/9.0/", "unknown"),
+    ("creativecommons.org/publicdomain/mark/7.5", "unknown"), ("creativecommons.org/publicdomain/zero/", "unknown"),
+    ("creativecommons.org/publicdomain/zero/2.0", "unknown"), ("creativecommons.org/publicdomain/mark", "unknown")])
+def test_c6_cc_public_domain_tool_versions_are_anchored(url, cls):
+    assert normalize_licence(url, "text") == cls, url
+
+
+@pytest.mark.parametrize("raw", ["gfdl license", "GFDL Licence", "gfdl version", "gfdl international",
+                                 "gfdl unported", "gfdl dedication", "odc-by license", "odc-by licence",
+                                 "odcby", "odc.by", "g.f.d.l", "gfdl gfdl", "gfdl-1.3 gfdl"])
+def test_c6_aliases_match_the_whole_folded_term_before_phrase_rewriting(raw):
+    assert normalize_licence(raw, "text") == "unknown", raw
+
+
+@pytest.mark.parametrize("raw", ["odc-by", "odc_by", "odc by", "ODC-BY", "odc--by", " odc-by "])
+def test_c6_alias_separator_rule(raw):
+    # separators fold (space, "_", "-" and runs of them are one separator); their presence does not ("odcby")
+    assert normalize_licence(raw, "text") == "attribution", raw
