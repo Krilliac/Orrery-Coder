@@ -4631,7 +4631,25 @@ def _main_body(
             if saving_enabled and run_parent is not None and resume_file is not None:
                 # Point training_state.pt/latest.json at the durable resumed state right away, so a crash
                 # before the first save cannot leave them on another trajectory (or self-referencing pointer).
-                rotator.point_latest_at(Path(run_parent["file"]), run_id=run_parent["run_id"], step=start_step)
+                # A failure here is fatal: run_start must imply that `--resume-state latest` names the resumed state,
+                # which is what a restart (orrery/supervise_train.py) resumes from. Periodic-save failures stay warnings.
+                latest_error = rotator.point_latest_at(Path(run_parent["file"]), run_id=run_parent["run_id"], step=start_step)
+                if latest_error is not None:
+                    pointer_failure = RuntimeError(
+                        f"could not point {state_path.name}/latest.json at the resumed state {run_parent['file']} "
+                        f"({latest_error}); stopping before training so 'latest' cannot name another trajectory. "
+                        "Close whatever holds those files and start again."
+                    )
+                    # Raised before the training loop, whose handler logs abort events, so the event is logged here.
+                    _log_event(
+                        "abort",
+                        step=start_step,
+                        tokens=tokens_seen,
+                        reason="resume_pointer",
+                        error=f"{type(pointer_failure).__name__}: {pointer_failure}",
+                        state_save_error=None,
+                    )
+                    raise pointer_failure
         else:
             log_context["run_id"] = planned_run_id  # no state is saved without --data-dir; the log still names the run
 

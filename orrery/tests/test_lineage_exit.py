@@ -89,3 +89,62 @@ def test_l2_main_raises_the_original_types_and_an_untagged_error_still_propagate
         train_lm.cli_main(argv)
     assert not getattr(untagged.value, "lineage_refused", False)
 
+
+# ---------------------------------------------------------------- L3 / L4: the resume-time pointer update
+def test_l3_a_failed_resume_time_pointer_update_stops_the_run_before_run_start(run_env, monkeypatch):
+    out = run_env["out"]
+    base = ("--steps", "4", "--save-state-every", "1", "--keep-last", "10")
+    first = train_lm.main(run_env["argv"](*base))
+    step2 = out / "runs" / first["run_id"] / "state.step000000002.pt"
+    assert step2.is_file()
+    offset = len(_read_jsonl(out / "metrics.jsonl"))
+
+    monkeypatch.setattr(checkpointing.CheckpointRotator, "point_latest_at", lambda self, src, *, run_id, step: "boom")
+    raised: BaseException | None = None
+    try:
+        train_lm.main(run_env["argv"](*base, "--resume-state", str(step2)))
+    except RuntimeError as exc:
+        raised = exc
+    assert raised is not None, "the resumed run went on although latest.json could not be pointed at its state"
+    assert "boom" in str(raised) and "latest.json" in str(raised)
+    new = _read_jsonl(out / "metrics.jsonl")[offset:]
+    assert not [r for r in new if r.get("event") == "run_start"], "run_start was logged although latest is not repointed"
+    aborts = [r for r in new if r.get("event") == "abort"]
+    assert aborts and "boom" in aborts[-1]["error"]
+
+
+@pytest.mark.parametrize("layout", ["hard_link", "copy", "out_of_root_parent"])
+def test_l4_latest_resolves_to_the_resumed_state_once_run_start_is_logged(run_env, monkeypatch, layout):
+    out = run_env["out"]
+    base = ("--steps", "4", "--save-state-every", "1", "--keep-last", "10")
+    if layout == "copy":
+        def no_links(src, dst, *a, **k):
+            raise OSError("hard links not supported here")
+
+        monkeypatch.setattr(os, "link", no_links)
+    first = train_lm.main(run_env["argv"](*base))
+    step2 = out / "runs" / first["run_id"] / "state.step000000002.pt"
+    assert step2.is_file() and _load_state(out / "training_state.pt")["step"] == 4
+
+    target_out = out if layout != "out_of_root_parent" else run_env["tmp"] / "seeded"
+    argv = run_env["argv"](*base, "--resume-state", str(step2))
+    argv[argv.index("--out") + 1] = str(target_out)
+
+    def crash(n, forward_out):
+        raise RuntimeError("simulated crash in the first training step, after run_start")
+
+    _patch_training_forward(monkeypatch, crash)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        train_lm.main(argv)
+    starts = [r for r in _read_jsonl(target_out / "metrics.jsonl") if r.get("event") == "run_start"]
+    assert starts and starts[-1]["step"] == 2, "the resumed run reached run_start"
+
+    resolved = checkpointing.resolve_resume_target("latest", target_out / "training_state.pt")
+    if layout == "out_of_root_parent":
+        # latest.json never names a file outside its root: it names the pointer, which holds the parent's content.
+        assert resolved == target_out / "training_state.pt"
+        assert resolved.read_bytes() == step2.read_bytes()
+    else:
+        assert resolved.resolve() == step2.resolve()
+    state = _load_state(resolved)
+    assert state["step"] == 2 and state["extra"]["run_id"] == first["run_id"]
