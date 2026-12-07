@@ -1082,6 +1082,10 @@ RESUME_FREE_POLICY_KEYS = (
 )
 # Process exit code of a run stopped by --toks-collapse-exit (distinct from 1, an error, and 0, a finished run).
 TOKS_COLLAPSE_EXIT_CODE = 87
+# Process exit code of a launch whose lineage was refused before anything was built (--resume-state names nothing
+# resumable, an unusable latest.json, or a new run into a state directory that already holds states). The restart
+# supervisor passes it through and does not retry (orrery/supervise_train.py keeps a torch-free copy).
+LINEAGE_REFUSED_EXIT_CODE = 78
 
 
 class NonFiniteStepAbort(NonFiniteStateError):
@@ -3623,8 +3627,15 @@ def _resolve_auto_resume(args: argparse.Namespace) -> None:
 
 
 def cli_main(argv: list[str] | None = None) -> int:
-    """Process exit code of a command-line run: 0, or ``TOKS_COLLAPSE_EXIT_CODE`` for a collapse exit."""
-    return int(main(argv).get("exit_code", 0))
+    """Process exit code of a command-line run: 0, ``TOKS_COLLAPSE_EXIT_CODE`` for a collapse exit, or
+    ``LINEAGE_REFUSED_EXIT_CODE`` when the run's lineage was refused at start-up (nothing was written)."""
+    try:
+        return int(main(argv).get("exit_code", 0))
+    except (ValueError, FileNotFoundError) as exc:
+        if not getattr(exc, "lineage_refused", False):
+            raise
+        print(f"LINEAGE REFUSED (exit {LINEAGE_REFUSED_EXIT_CODE}): {exc}", file=sys.stderr, flush=True)
+        return LINEAGE_REFUSED_EXIT_CODE
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
@@ -3769,18 +3780,24 @@ def _main_body(
     # Which trajectory this is, decided before anything is built or written.
     state_path = args.state_path if args.state_path is not None else (args.out / "training_state.pt")
     resume_file: Path | None = None
-    if args.resume_state is not None:
-        # A file, a run directory or 'latest'; a missing target fails here.
-        resume_file = resolve_resume_target(args.resume_state, state_path)
-    elif can_save_state and not args.new_run and not args.build_tokenizer_only:
-        present = existing_state_artifacts(state_path)
-        if present:
-            shown = ", ".join(present[:6]) + (f", ... ({len(present)} entries)" if len(present) > 6 else "")
-            raise ValueError(
-                f"Refusing to start a new run in {state_path.parent}: it already holds training states ({shown}). "
-                f"Continue one with --resume-state (a state file, a run directory under runs/, or 'latest'), pass "
-                f"--new-run to start another run next to them (nothing existing is changed), or use a new --out."
-            )
+    # A refusal decided here is a lineage refusal: cli_main turns it into LINEAGE_REFUSED_EXIT_CODE (the tag is an
+    # attribute, so main() still raises the same types and messages). Nothing has been built or written yet.
+    try:
+        if args.resume_state is not None:
+            # A file, a run directory or 'latest'; a missing target fails here.
+            resume_file = resolve_resume_target(args.resume_state, state_path)
+        elif can_save_state and not args.new_run and not args.build_tokenizer_only:
+            present = existing_state_artifacts(state_path)
+            if present:
+                shown = ", ".join(present[:6]) + (f", ... ({len(present)} entries)" if len(present) > 6 else "")
+                raise ValueError(
+                    f"Refusing to start a new run in {state_path.parent}: it already holds training states ({shown}). "
+                    f"Continue one with --resume-state (a state file, a run directory under runs/, or 'latest'), pass "
+                    f"--new-run to start another run next to them (nothing existing is changed), or use a new --out."
+                )
+    except (ValueError, FileNotFoundError) as exc:
+        exc.lineage_refused = True
+        raise
 
     torch.manual_seed(args.seed)
     if device.type == "cuda":
