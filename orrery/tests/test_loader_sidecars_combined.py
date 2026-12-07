@@ -595,6 +595,23 @@ def test_pack_serves_every_document_token_exactly_once_per_epoch(shards, rank, w
     assert state_after["pack_buffer"] >= 1 and state_after["cursor"] == want.shape[0]
 
 
+@pytest.mark.parametrize("seed", [0, 7])
+def test_pack_continuation_chunks_only_head_a_row(shards, seed):
+    """A chunk split off a long document has no <bos>; after another document it would join it in the document mask."""
+    from orrery.data_pipeline import PinnedShardLoader as _L  # noqa: F401
+    with _pk_loader(shards, seed, batch=1, allow_epochs=False) as ld:
+        xs, _, _ = _drain_epoch(ld)
+    x = np.concatenate(xs)
+    n_cont = 0
+    for row in x:
+        real = row[row != PAD]
+        n_cont += int(real[0] != BOS)
+        # every document boundary after position 0 (token after an <eos>) is a <bos>
+        after_eos = real[1:][real[:-1] == EOS]
+        assert (after_eos == BOS).all(), row.tolist()
+    assert n_cont > 0, "the fixture must exercise split documents (PSEQ is shorter than the longest document)"
+
+
 def test_pack_pad_share_is_small_and_better_than_tiny_buffers(shards):
     def share(buffer_docs: int) -> float:
         with _pk_loader(shards, 1, batch=1, allow_epochs=False, pack_buffer_docs=buffer_docs) as ld:
@@ -603,7 +620,7 @@ def test_pack_pad_share_is_small_and_better_than_tiny_buffers(shards):
         return float((x == PAD).mean())
 
     big, tiny = share(10_000), share(1)
-    assert big < tiny and big <= 0.05, (big, tiny)  # fixture only: the v4-at-2048 bar (<= 2%) is a data-lane check
+    assert big < tiny and big <= 0.10, (big, tiny)  # fixture only (continuation chunks head their own row, so tiny rows pad more): the v4-at-2048 bar (<= 2%) is a data-lane check
 
 
 @pytest.mark.parametrize("fim_rate", [0.0, 0.5])

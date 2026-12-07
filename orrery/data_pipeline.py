@@ -2752,17 +2752,22 @@ class PinnedShardLoader:
         lo, hi = buffer * k, min((buffer + 1) * k, int(self._perm_src.shape[0]))
         starts: list[int] = []
         lens: list[int] = []
+        cont: list[bool] = []  # chunk continues a split document (no leading bos): must head its row
         for src, ln in zip(self._perm_src[lo:hi].tolist(), self._perm_len[lo:hi].tolist()):
             for off in range(0, ln, self.seq_len):
                 starts.append(src + off)
                 lens.append(min(self.seq_len, ln - off))
-        order = np.argsort(-np.asarray(lens, dtype=np.int64), kind="stable").tolist()
+                cont.append(off > 0)
+        # continuation chunks first (each heads a fresh row), then the rest longest-first into the leftover space
+        order = np.lexsort((-np.asarray(lens, dtype=np.int64), ~np.asarray(cont, dtype=bool))).tolist()
         rows: list[list[tuple[int, int]]] = []
         free_rows: dict[int, list[int]] = {}  # free space -> rows with exactly that much space left
         spaces: list[int] = []  # sorted distinct free spaces that have a row
         for i in order:
             ln = lens[i]
-            at = bisect.bisect_left(spaces, ln)
+            # A continuation chunk has no document-start token; placed after another document it would join that
+            # document in the intra-document mask, so it always opens a fresh row.
+            at = len(spaces) if cont[i] else bisect.bisect_left(spaces, ln)
             if at == len(spaces):
                 rows.append([(starts[i], ln)])
                 left = self.seq_len - ln
