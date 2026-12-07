@@ -3595,6 +3595,7 @@ def _main_body(
         optimizer.sync_timing = True
 
     clip_params = core_parameters(model)
+    clip_param_ids = {id(p) for p in clip_params}
     base_lrs = [g["lr"] for g in optimizer.param_groups]
     # Per-group decay as built from this run's arguments (embeddings, norms and the Engram table stay at 0.0).
     # Restoring an optimizer state reinstates the saved values, so these are re-applied after a resume.
@@ -4522,6 +4523,15 @@ def _main_body(
                     step_grads = [prm.grad for prm in model.parameters() if prm.grad is not None]
                     if step_grads:
                         pending_grads = _scale_grads_by_device(step_grads, inv_weight)
+                        if pending_grads:
+                            # Pending gradients are scaled after the clip, so none may belong to a clipped parameter.
+                            pending_ids = {id(g) for g in pending_grads}
+                            clipped = [n for n, prm in model.named_parameters() if prm.grad is not None and id(prm.grad) in pending_ids and id(prm) in clip_param_ids]
+                            if clipped:
+                                raise RuntimeError(
+                                    f"Off-device gradient(s) of clipped parameter(s) {clipped[:5]} would skip the gradient clip; "
+                                    "only parameters outside the clip set may be scaled after the host transfer."
+                                )
 
                 if ddp_active:
                     missing_grads = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]

@@ -1154,11 +1154,59 @@ def test_scale_grads_by_device_never_multiplies_off_device_grads_by_the_device_t
     assert train_lm._scale_grads_by_device([], inv_t) == []
 
 
+def _force_table_grad_pending(monkeypatch, rec, calls):
+    """Make the CPU Engram table's gradient go through the host-float path on a CPU-only run.
+
+    The first call (no host float) leaves the table gradient pending, as a CUDA run does. The second call (with the
+    host float) is made against an off-device stand-in for the inverse-weight tensor (``meta``), so the table gradient
+    counts as off-device and ``_scale_grads_by_device`` must use ``host_inv_weight``. ``calls`` collects the host float
+    (``None`` for the first call).
+    """
+    orig_scale = train_lm._scale_grads_by_device
+
+    def forced(grads, inv_t, host=None):
+        table_grad = rec["model"].model.engram.table.weight.grad
+        calls.append(host)
+        if host is None:
+            rest = [g for g in grads if g is not table_grad]
+            orig_scale(rest, inv_t)
+            return [table_grad]
+        return orig_scale(grads, torch.empty((), device="meta"), host)
+
+    monkeypatch.setattr(train_lm, "_scale_grads_by_device", forced)
+
+
+@pytest.mark.parametrize("combine", [False, True], ids=["plain_stats", "combine_step_stats"])
+def _force_table_grad_pending(monkeypatch, rec, calls):
+    """Make the CPU Engram table's gradient go through the host-float path on a CPU-only run.
+
+    The first call (no host float) leaves the table gradient pending, as a CUDA run does. The second call (with the
+    host float) is made against an off-device stand-in for the inverse-weight tensor (``meta``), so the table gradient
+    counts as off-device and ``_scale_grads_by_device`` must use ``host_inv_weight``. ``calls`` collects the host float
+    (``None`` for the first call).
+    """
+    orig_scale = train_lm._scale_grads_by_device
+
+    def forced(grads, inv_t, host=None):
+        table_grad = rec["model"].model.engram.table.weight.grad
+        calls.append(host)
+        if host is None:
+            rest = [g for g in grads if g is not table_grad]
+            orig_scale(rest, inv_t)
+            return [table_grad]
+        return orig_scale(grads, torch.empty((), device="meta"), host)
+
+    monkeypatch.setattr(train_lm, "_scale_grads_by_device", forced)
+
+
+@pytest.mark.parametrize("combine", [False, True], ids=["plain_stats", "combine_step_stats"])
 @pytest.mark.parametrize("force_host_path", [False, True], ids=["native", "forced_host_scale"])
-def test_family_step_engram_cpu_table_gradient_equals_one_big_batch(run_env, monkeypatch, force_host_path):
+def test_family_step_engram_cpu_table_gradient_equals_one_big_batch(run_env, monkeypatch, force_host_path, combine):
     """Engram preset with a CPU table: its gradient is normalized like the core gradients (grad_accum 3, full /
-    half-masked / fully masked micro-batches). ``forced_host_scale`` routes the table through the host-float path
-    that a CUDA run takes, even though the test device is the CPU."""
+    half-masked / fully masked micro-batches). In ``forced_host_scale`` the table gradient is left pending and its
+    second scaling call gets an off-device (``meta``) stand-in for the inverse-weight tensor, so the CPU table
+    gradient is scaled with the host float carried in the per-step transfer (what a CUDA run does); that float must
+    equal 1 / (sum of the micro-batch weights)."""
     from orrery.tests.test_training_fixes import MICRO_PRESET
 
     monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(MICRO_PRESET, engram_num_buckets=64, engram_dim=48, engram_num_heads=4))
@@ -1174,26 +1222,70 @@ def test_family_step_engram_cpu_table_gradient_equals_one_big_batch(run_env, mon
         return orig_finite(model)
 
     monkeypatch.setattr(train_lm, "engram_cpu_grads_finite", spy_finite)
+    calls: list = []
     if force_host_path:
-        orig_scale = train_lm._scale_grads_by_device
-        calls: list[bool] = []
-
-        def forced(grads, inv_t, host=None):
-            table_grad = rec["model"].model.engram.table.weight.grad
-            if host is None:
-                calls.append(False)
-                rest = [g for g in grads if g is not table_grad]
-                orig_scale(rest, inv_t)
-                return [table_grad]
-            calls.append(True)
-            return orig_scale(grads, inv_t, host)
-
-        monkeypatch.setattr(train_lm, "_scale_grads_by_device", forced)
-    train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--grad-accum", "3", "--save-state-every", "0", "--engram-mode", "cpu"])
+        _force_table_grad_pending(monkeypatch, rec, calls)
+    extra = ["--combine-step-stats"] if combine else []
+    train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--grad-accum", "3", "--save-state-every", "0", "--engram-mode", "cpu"] + extra)
     if force_host_path:
-        assert calls == [False, True]
+        assert len(calls) == 2 and calls[0] is None and isinstance(calls[1], float)
+        weights = [float((y[:, 1:] != -100).sum()) / float(y.shape[0] * (y.shape[1] - 1)) for _, y in rec["xy"][:3]]
+        assert weights[0] == 1.0 and weights[2] == 0.0 and 0.0 < weights[1] < 1.0
+        assert calls[1] == pytest.approx(1.0 / sum(weights), rel=1e-6)
+        assert calls[1] == pytest.approx(2.0 / 3.0, rel=1e-3)
     _ref_ce, _ref_mu, _ = _one_big_backward(rec, 3)
     ref_table = rec["snap"].model.engram.table.weight.grad
     got = seen["grad"]
     assert float(ref_table.abs().max()) > 0.0
     assert torch.allclose(got, ref_table, rtol=1e-5, atol=1e-5 * float(ref_table.abs().max()))
+
+
+@pytest.mark.parametrize("combine", [False, True], ids=["plain_stats", "combine_step_stats"])
+@pytest.mark.parametrize("force_pending", [False, True], ids=["nothing_pending", "table_grad_pending"])
+def test_family_step_makes_one_host_transfer_per_optimizer_step(run_env, monkeypatch, force_pending, combine):
+    """With --data-families and a CPU Engram table there is exactly one device-to-host transfer per optimizer step
+    in the clip-to-optimizer region, whether or not gradients are pending (no extra sync to scale them)."""
+    from orrery.tests.test_training_fixes import MICRO_PRESET
+
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(MICRO_PRESET, engram_num_buckets=64, engram_dim=48, engram_num_heads=4))
+    second = _second_family(run_env)
+    rec = _capture_step(monkeypatch, [None, "half", "all"])
+    if force_pending:
+        _force_table_grad_pending(monkeypatch, rec, [])
+    src = Path(train_lm.__file__).read_text(encoding="utf-8").splitlines()
+    first = next(i for i, line in enumerate(src, 1) if "Clip first (on the device, no sync)" in line)
+    last = next(i for i, line in enumerate(src, 1) if line.strip() == "in_optimizer_step = True")
+    guard_file = str(Path(train_lm.__file__))
+    transfers: list[int] = []
+
+    def counting(name):
+        orig = getattr(torch.Tensor, name)
+
+        def wrapper(self, *a, **k):
+            frame = sys._getframe(1)
+            if frame.f_code.co_filename == guard_file and first <= frame.f_lineno <= last:
+                transfers.append(frame.f_lineno)
+            return orig(self, *a, **k)
+
+        monkeypatch.setattr(torch.Tensor, name, wrapper)
+
+    for name in ("item", "tolist", "__float__"):
+        counting(name)
+    extra = ["--combine-step-stats"] if combine else []
+    train_lm.main(_families_arg(run_env, second) + ["--steps", "2", "--grad-accum", "3", "--save-state-every", "0", "--save-every-minutes", "0", "--engram-mode", "cpu"] + extra)
+    assert len(transfers) == 2, f"expected exactly one host transfer per optimizer step, saw lines {transfers}"
+
+
+def test_a_pending_gradient_of_a_clipped_parameter_is_refused(run_env, monkeypatch):
+    """Pending (off-device) gradients are scaled after the clip, so a clipped parameter among them must be refused."""
+    second = _second_family(run_env)
+    orig_scale = train_lm._scale_grads_by_device
+
+    def everything_pending(grads, inv_t, host=None):
+        if host is None:  # a clipped CPU-resident parameter's gradient wrongly reported as off-device
+            return list(grads)
+        return orig_scale(grads, inv_t, host)
+
+    monkeypatch.setattr(train_lm, "_scale_grads_by_device", everything_pending)
+    with pytest.raises(RuntimeError, match="skip the gradient clip"):
+        train_lm.main(_families_arg(run_env, second) + ["--steps", "1", "--grad-accum", "3", "--save-state-every", "0"])
