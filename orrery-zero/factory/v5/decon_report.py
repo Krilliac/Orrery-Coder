@@ -520,6 +520,9 @@ _EVAL_TABLE: tuple[tuple[str, str, str], ...] = (
 )
 PUBLIC_SETS = ("humaneval", "humaneval_plus", "mbpp", "mbpp_plus", "multipl_e", "apps", "codecontests", "livecodebench",
                "ds1000", "cruxeval", "bfcl", "tau2", "mcp_universe", "nl2sh_alfa", "intercode", "nl2bash", "shio")
+# English sets (E5b), scanned with the same 13-gram method; items under 13 words are not indexable here (the gate's English
+# tier in import_external.decon covers them).
+ENGLISH_SETS = ("hellaswag", "arc_easy", "arc_challenge", "piqa", "winogrande", "lambada", "boolq")
 
 
 def _tool_bench_records(repo_root: Path) -> list[tuple[str, Any]]:
@@ -554,7 +557,7 @@ def collect_eval_groups(repo_root: Path, scratch_root: Optional[Path], work_root
             missing.append(f"{set_name}: {root}:{rel}")
             continue
         groups.append((set_name, f"{root}:{rel}", list(iter_eval_records(p))))
-    for name in PUBLIC_SETS:
+    for name in PUBLIC_SETS + ENGLISH_SETS:
         p = evalsets_root / name / "problems.jsonl" if evalsets_root is not None else None
         if p is not None and p.is_file():
             groups.append((f"public_{name}", f"evalsets:{name}", list(iter_eval_records(p))))

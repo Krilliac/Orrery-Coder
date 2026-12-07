@@ -8,10 +8,31 @@
       "root": "evalsets"
     },
     {
+      "id": "evalsets:arc_challenge/problems.jsonl",
+      "kind": "jsonl",
+      "lang": "english",
+      "path": "arc_challenge/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:arc_easy/problems.jsonl",
+      "kind": "jsonl",
+      "lang": "english",
+      "path": "arc_easy/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
       "id": "evalsets:bfcl/problems.jsonl",
       "kind": "jsonl",
       "lang": null,
       "path": "bfcl/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:boolq/problems.jsonl",
+      "kind": "jsonl",
+      "lang": "english",
+      "path": "boolq/problems.jsonl",
       "root": "evalsets"
     },
     {
@@ -36,6 +57,13 @@
       "root": "evalsets"
     },
     {
+      "id": "evalsets:hellaswag/problems.jsonl",
+      "kind": "jsonl",
+      "lang": "english",
+      "path": "hellaswag/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
       "id": "evalsets:humaneval/problems.jsonl",
       "kind": "jsonl",
       "lang": "python",
@@ -54,6 +82,13 @@
       "kind": "jsonl",
       "lang": null,
       "path": "intercode/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:lambada/problems.jsonl",
+      "kind": "jsonl",
+      "lang": "english",
+      "path": "lambada/problems.jsonl",
       "root": "evalsets"
     },
     {
@@ -106,6 +141,13 @@
       "root": "evalsets"
     },
     {
+      "id": "evalsets:piqa/problems.jsonl",
+      "kind": "jsonl",
+      "lang": "english",
+      "path": "piqa/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
       "id": "evalsets:shio/problems.jsonl",
       "kind": "jsonl",
       "lang": null,
@@ -117,6 +159,13 @@
       "kind": "jsonl",
       "lang": null,
       "path": "tau2/problems.jsonl",
+      "root": "evalsets"
+    },
+    {
+      "id": "evalsets:winogrande/problems.jsonl",
+      "kind": "jsonl",
+      "lang": "english",
+      "path": "winogrande/problems.jsonl",
       "root": "evalsets"
     },
     {
@@ -436,7 +485,7 @@
     }
   ],
   "env_root": "ORRERY_EVAL_ROOT",
-  "note": "Every id is root:relative-path. Roots: repo (this repository, or ORRERY_REPO_ROOT), scratch (ORRERY_EVAL_SCRATCH_ROOT = the directory that holds eval/ and data/ of the coder scratch tree), evalsets (ORRERY_PUBLIC_EVAL_ROOT = normalised exports of the public benchmarks, one problems.jsonl per set, written by a separate preparation step from the official sources). freeze-evals fails (exit 8) when a file is missing or when an id required by decon.required_eval_keys() (the 37 files of orrery.wasi_factory.default_required_eval_files() plus the public sets) is absent from this list. Root work (ORRERY_EVAL_WORK_ROOT, else orrery.artifact_paths.resolve_work_root: ORRERY_WORK_ROOT or the publish-orrery parent) is the checkout that holds orrery-zero/eval_cache. Entries of kind 'generated' name the SOURCE of an eval group that code generates (tool_bench, the tooluse held-out tasks): freeze-evals hashes the file so a generator change is detected, but decontamination takes the group's records from the generator, never from the file.",
+  "note": "Every id is root:relative-path. Roots: repo (this repository, or ORRERY_REPO_ROOT), scratch (ORRERY_EVAL_SCRATCH_ROOT = the directory that holds eval/ and data/ of the coder scratch tree), evalsets (ORRERY_PUBLIC_EVAL_ROOT = normalised exports of the public benchmarks, one problems.jsonl per set, written by a separate preparation step from the official sources). freeze-evals fails (exit 8) when a file is missing or when an id required by decon.required_eval_keys() (the 37 files of orrery.wasi_factory.default_required_eval_files() plus the public sets) is absent from this list. Root work (ORRERY_EVAL_WORK_ROOT, else orrery.artifact_paths.resolve_work_root: ORRERY_WORK_ROOT or the publish-orrery parent) is the checkout that holds orrery-zero/eval_cache. Entries of kind 'generated' name the SOURCE of an eval group that code generates (tool_bench, the tooluse held-out tasks): freeze-evals hashes the file so a generator change is detected, but decontamination takes the group's records from the generator, never from the file. English sets (lang english: hellaswag, arc_easy, arc_challenge, piqa, winogrande, lambada, boolq) are exports written by export_public_evals.py (manifest.json next to the exports).",
   "roots": {
     "evalsets": {
       "env": "ORRERY_PUBLIC_EVAL_ROOT"

@@ -236,12 +236,19 @@ def decon_canaries(spec: Any, suite: Any) -> list[tuple[Row, str]]:
     if mb:
         words = mb["prompt"].split()[:20]
         out.append((row("decon_mbpp_15gram", "python", "pkg/mb.py", "# " + " ".join(words) + "\n" + _body("mbpp")), "drop"))
+    for kind in ("english_exact", "english_8gram"):
+        seed = seeds.get(kind)
+        if seed:
+            r = row(f"decon_{kind}", "python", f"pkg/{kind}.py", "# " + seed["text"] + "\n" + _body(kind))
+            r.upstream["canary_reason"] = f"decon:{kind}"  # the 13-gram tier cannot see an item this short
+            out.append((r, "drop"))
     cs = seeds.get("multipl_e_csharp")
     if cs:
         out.append((row("decon_multipl_e_csharp_record", "csharp", "Problem.cs", cs["text"]), "drop"))
     ta = seeds.get("token_ast")
     if ta:
-        ext = {"javascript": "js", "typescript": "ts", "csharp": "cs", "cpp": "cpp", "rust": "rs", "shell": "sh"}.get(ta["lang"], ta["lang"])
+        ext = {"javascript": "js", "typescript": "ts", "csharp": "cs", "cpp": "cpp", "rust": "rs", "shell": "sh",
+                "powershell": "ps1"}.get(ta["lang"], ta["lang"])
         r = row("decon_token_ast_renamed", ta["lang"], f"pkg/ast.{ext}", ta["text"])
         r.upstream["canary_reason"] = "decon:token_ast"  # the 13-gram/base tiers must not be what stops it
         out.append((r, "drop"))
@@ -250,6 +257,10 @@ def decon_canaries(spec: Any, suite: Any) -> list[tuple[Row, str]]:
         out.append((row("decon_multipl_e_csharp_shell", "csharp", "Shell.cs", syn["text"]), "drop"))
     if required:
         need = ["humaneval", "mbpp", "multipl_e_csharp_synthetic"]
+        if getattr(suite, "english_exact", None):
+            need.append("english_exact")  # a live English tier must be proven by a short item
+        if getattr(suite, "english_ngrams8", None):
+            need.append("english_8gram")
         if getattr(suite, "token_ast", None):
             need.append("token_ast")  # a live token-AST tier must be proven by a renamed non-Python solution
         missing = [k for k in need if not seeds.get(k)]

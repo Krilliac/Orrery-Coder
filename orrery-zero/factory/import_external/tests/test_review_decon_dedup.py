@@ -12,7 +12,7 @@ import pytest
 
 from import_external import cli, reuse
 from import_external.canary import CanaryMismatch, CanarySurvived, canary_rows, run_canaries
-from import_external.decon import (DeconGate, DeconSuite, EvalFreezeError, PUBLIC_EVAL_SETS, freeze_evals, required_eval_keys,
+from import_external.decon import (DeconGate, DeconSuite, ENGLISH_EVAL_SETS, EvalFreezeError, PUBLIC_EVAL_SETS, freeze_evals, required_eval_keys,
                                    verify_freeze)
 from import_external.framework import Verdict
 from import_external.minhash import MinHasher
@@ -60,7 +60,7 @@ def test_shipped_registry_covers_every_required_eval():
     reg = json.loads(SHIPPED.read_text(encoding="utf-8"))
     ids = {e["id"] for e in reg["entries"]}
     assert ids == set(required_eval_keys()) | LOCAL_SUITE_EXTRAS
-    assert len(ids) == 37 + len(PUBLIC_EVAL_SETS) + len(LOCAL_SUITE_EXTRAS)
+    assert len(ids) == 37 + len(PUBLIC_EVAL_SETS) + len(ENGLISH_EVAL_SETS) + len(LOCAL_SUITE_EXTRAS)
     from orrery.wasi_factory import default_required_eval_files
     assert len(default_required_eval_files()) == 37
     for name in ("humaneval", "mbpp", "multipl_e", "apps", "codecontests", "livecodebench", "ds1000", "cruxeval", "bfcl", "tau2",
