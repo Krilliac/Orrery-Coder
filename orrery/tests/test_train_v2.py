@@ -377,7 +377,7 @@ def test_flags_off_main_uses_exactly_the_base_loader_kwargs_and_never_profiles(r
     metrics = train_lm.main(run_env["argv"]("--steps", "3", "--save-state-every", "0"))
     assert seen and all(
         set(kw) == {"seq_len", "batch_size", "worker_rank", "world_size", "pin_memory", "allow_epochs",
-                    "epoch_seed", "known_sha256"}
+                    "epoch_seed", "known_sha256", "eos_id"}  # eos_id: the tokenizer's, added in F2 (FIM trailing <eos>)
         for kw in seen
     ), [sorted(kw) for kw in seen]
     assert metrics["profile"] is None and metrics["steps_completed"] == 3

@@ -87,6 +87,8 @@ from orrery.checkpointing import (  # noqa: E402
 from orrery.configuration_orrery import OrreryConfig  # noqa: E402
 from orrery.data_pipeline import (  # noqa: E402
     DEFAULT_VAL_TOKENS,
+    PACK_MODES,
+    FIM_MODES,
     PinnedShardLoader,
     _resolve_dataset_revision,
     check_doc_start_present,
@@ -106,7 +108,15 @@ from orrery.data_pipeline import (  # noqa: E402
     resolve_doc_start,
     resolve_manifest_tokenizer_dir,
     row_group_stride_order,
+    sidecar_specs_from_manifest,
     verify_manifest,
+)
+from orrery.family_mix import (  # noqa: E402
+    EXHAUSTION_POLICIES,
+    FamilyMember,
+    MixedFamilyLoader,
+    check_same_tokenizer,
+    parse_family_specs,
 )
 from orrery.modeling_orrery import (  # noqa: E402
     ATTENTION_BACKENDS,
@@ -1857,8 +1867,11 @@ def package_hf_release_atomically(
 def _resolve_tokenizer_dir(args: argparse.Namespace) -> Path:
     if args.tokenizer_dir is not None:
         return args.tokenizer_dir
-    if args.data_dir is not None:
-        manifest_path = args.data_dir / "manifest.json"
+    data_dir = args.data_dir
+    if data_dir is None and getattr(args, "data_families", None) is not None:
+        data_dir = parse_family_specs(args.data_families)[0].data_dir  # every family shares one tokenizer (checked at load)
+    if data_dir is not None:
+        manifest_path = data_dir / "manifest.json"
         if manifest_path.is_file():
             manifest = load_manifest(manifest_path)
             if "tokenizer_dir" in manifest and manifest["tokenizer_dir"] is not None:
@@ -2278,6 +2291,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--fim-rate", type=float, default=0.0, help="Fraction of eligible rows rewritten as fill-in-the-middle (0 = off)")
     parser.add_argument("--fim-spm-rate", type=float, default=0.5, help="Fraction of FIM rows laid out suffix-prefix-middle (SPM) instead of PSM")
+    parser.add_argument("--fim-mode", choices=list(FIM_MODES), default="random", help="FIM cut points: random, or ast (cuts on AST spans; needs the --fim-ast-sidecar sidecar)")
+    parser.add_argument("--fim-ast-fraction", type=float, default=0.9, help="With --fim-mode ast: fraction of FIM rewrites that try an AST span (the rest cut randomly)")
+    parser.add_argument("--fim-ast-sidecar", default="ast", help="With --fim-mode ast: name of the AST-span sidecar in the manifest")
+    parser.add_argument("--fim-ast-max-span", type=int, default=512, help="With --fim-mode ast: longest span (tokens) used as the FIM middle")
+    parser.add_argument(
+        "--pack-mode",
+        choices=list(PACK_MODES),
+        default="concat",
+        help="Row packing: concat (stream cut every --seq-len tokens, the default) or best_fit (whole documents best-fit into rows, pad label -100; no --seq-warmup-frac)",
+    )
+    parser.add_argument("--pack-buffer-docs", type=int, default=8192, help="With --pack-mode best_fit: documents laid out per buffer")
+    parser.add_argument("--pad-id", type=int, default=0, help="With --pack-mode best_fit: token id of the padding positions (their label is -100)")
+    parser.add_argument(
+        "--sidecars",
+        default=None,
+        metavar="NAME[,NAME...]",
+        help="Per-token sidecars from the manifest's 'sidecars' table to load with the shards (digests verified); --loss-mask-sidecar and --fim-ast-sidecar (with --fim-mode ast) are added automatically",
+    )
+    parser.add_argument(
+        "--loss-mask-sidecar",
+        default=None,
+        metavar="NAME",
+        help="Sidecar whose 0 bytes set the label to -100 (required for midtrain-structured shard sets)",
+    )
+    parser.add_argument(
+        "--data-families",
+        default=None,
+        metavar="JSON_FILE_OR_INLINE",
+        help="Weighted mix of data families instead of --data-dir: a JSON file, or an inline JSON list, of "
+        "{name, manifest, weight} (manifest = manifest.json or its directory). One family per micro-batch, chosen by a "
+        "seeded draw; the state of every family loader and the mix position is saved in the training state",
+    )
+    parser.add_argument(
+        "--family-exhaustion",
+        choices=list(EXHAUSTION_POLICIES),
+        default=None,
+        help="With --data-families: what a family that runs out of data does: error (default, EpochWrapError) or wrap "
+        "(start its next epoch; counted per family). --allow-epochs is the same as wrap",
+    )
     # Core-v2 model flags (new models only; a --resume checkpoint keeps its own config)
     parser.add_argument("--intra-doc-mask", action="store_true", help="Block-diagonal attention over documents in a packed row (all-GQA models)")
     parser.add_argument("--attn-value-residual", action="store_true", help="ResFormer value residual from the first GQA layer")
@@ -2472,6 +2524,48 @@ def _refuse_z_loss_with_delta_head(cfg: Any, z_loss_coef: float) -> None:
         raise ValueError("--z-loss-coef > 0 is not supported together with a delta/span output head")
 
 
+def _uses_shards(args: argparse.Namespace) -> bool:
+    """True when training reads pretokenized shards: one ``--data-dir`` or a ``--data-families`` mix."""
+    return getattr(args, "data_dir", None) is not None or getattr(args, "data_families", None) is not None
+
+
+def _loader_feature_problems(args: argparse.Namespace) -> list[str]:
+    """Problems with the loader-feature flags (--pack-mode, --sidecars, --loss-mask-sidecar, --data-families, ...)."""
+    problems: list[str] = []
+    families = getattr(args, "data_families", None)
+    if families is not None:
+        if getattr(args, "data_dir", None) is not None:
+            problems.append("--data-families and --data-dir are mutually exclusive: pass one or the other")
+        try:
+            parse_family_specs(families)
+        except (ValueError, OSError) as exc:
+            problems.append(f"--data-families: {exc}")
+    if getattr(args, "family_exhaustion", None) is not None and families is None:
+        problems.append("--family-exhaustion acts on --data-families; pass --data-families")
+    if getattr(args, "family_exhaustion", None) == "error" and getattr(args, "allow_epochs", False):
+        problems.append("--allow-epochs contradicts --family-exhaustion error")
+    if not _uses_shards(args):
+        for flag, given in (
+            ("--pack-mode", getattr(args, "pack_mode", "concat") != "concat"),
+            ("--sidecars", getattr(args, "sidecars", None) is not None),
+            ("--loss-mask-sidecar", getattr(args, "loss_mask_sidecar", None) is not None),
+            ("--fim-mode", getattr(args, "fim_mode", "random") != "random"),
+        ):
+            if given:
+                problems.append(f"{flag} acts on shards; pass --data-dir or --data-families")
+    if getattr(args, "pack_mode", "concat") == "best_fit" and getattr(args, "seq_warmup_frac", 0.0) > 0.0:
+        problems.append("--pack-mode best_fit lays rows out for one --seq-len; it cannot be combined with --seq-warmup-frac")
+    if int(getattr(args, "pack_buffer_docs", 8192)) < 1:
+        problems.append(f"--pack-buffer-docs must be >= 1, got {args.pack_buffer_docs}")
+    if not 0 <= int(getattr(args, "pad_id", 0)) <= 0xFFFF:
+        problems.append(f"--pad-id must fit uint16, got {args.pad_id}")
+    if not 0.0 <= float(getattr(args, "fim_ast_fraction", 0.9)) <= 1.0:
+        problems.append(f"--fim-ast-fraction must be in [0, 1], got {args.fim_ast_fraction}")
+    if int(getattr(args, "fim_ast_max_span", 512)) < 1:
+        problems.append(f"--fim-ast-max-span must be >= 1, got {args.fim_ast_max_span}")
+    return problems
+
+
 def _validate_run_args(args: argparse.Namespace) -> None:
     """Refuse nonsensical counts and paths before anything is built or allocated."""
     problems: list[str] = []
@@ -2506,21 +2600,22 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--wall-margin-seconds", args.wall_margin_seconds, 0)
     if not (getattr(args, "ddp_timeout_minutes", 60.0) > 0 and math.isfinite(getattr(args, "ddp_timeout_minutes", 60.0))):
         problems.append(f"--ddp-timeout-minutes must be > 0 and finite, got {args.ddp_timeout_minutes}")
-    if getattr(args, "coordinator", None) and getattr(args, "data_dir", None) is None:
+    if getattr(args, "coordinator", None) and not _uses_shards(args):
         problems.append(
-            "--coordinator needs --data-dir: the streaming fallback cannot partition data between workers, so every "
+            "--coordinator needs --data-dir or --data-families: the streaming fallback cannot partition data between workers, so every "
             "SparseLoCo worker would read the same stream"
         )
     at_least("--profile-steps", getattr(args, "profile_steps", 0), 0)
     for flag, value in (("--fim-rate", getattr(args, "fim_rate", 0.0)), ("--fim-spm-rate", getattr(args, "fim_spm_rate", 0.5))):
         if not 0.0 <= value <= 1.0:
             problems.append(f"{flag} must be in [0, 1], got {value}")
-    if getattr(args, "data_dir", None) is None and (
+    if not _uses_shards(args) and (
         getattr(args, "randomize_data_order", False)
         or getattr(args, "doc_shuffle", False)
         or getattr(args, "fim_rate", 0.0) > 0.0
     ):
         problems.append("--randomize-data-order, --doc-shuffle and --fim-rate act on --data-dir shards; pass --data-dir")
+    problems.extend(_loader_feature_problems(args))
     if getattr(args, "compile_mode", "blocks") != "blocks" and not getattr(args, "compile", False):
         problems.append(f"--compile-mode {args.compile_mode} has no effect without --compile")
     if getattr(args, "resume", None) is not None and (
@@ -2857,7 +2952,11 @@ def _loader_data_kwargs(
     """
     kwargs: dict[str, Any] = {}
     start_id, start_kind = doc_start if doc_start is not None else (tokenizer.bos_token_id, "bos")
-    needs_boundaries = bool(getattr(args, "doc_shuffle", False)) or getattr(args, "fim_rate", 0.0) > 0.0
+    needs_boundaries = (
+        bool(getattr(args, "doc_shuffle", False))
+        or getattr(args, "fim_rate", 0.0) > 0.0
+        or getattr(args, "pack_mode", "concat") != "concat"
+    )
     if needs_boundaries and start_id is None:
         raise ValueError(
             f"--doc-shuffle and --fim-rate split documents at the document-start token, but there is none ({start_kind})"
@@ -2879,20 +2978,126 @@ def _loader_data_kwargs(
     if getattr(args, "fim_rate", 0.0) > 0.0:
         kwargs["fim_rate"] = float(args.fim_rate)
         kwargs["fim_spm_rate"] = float(args.fim_spm_rate)
+    if getattr(args, "fim_rate", 0.0) > 0.0 and getattr(args, "fim_mode", "random") != "random":
+        kwargs["fim_mode"] = str(args.fim_mode)
+        kwargs["fim_ast_fraction"] = float(args.fim_ast_fraction)
+        kwargs["fim_ast_sidecar"] = str(args.fim_ast_sidecar)
+        kwargs["fim_ast_max_span"] = int(args.fim_ast_max_span)
+    if getattr(args, "pack_mode", "concat") != "concat":
+        kwargs["pack_mode"] = str(args.pack_mode)
+        kwargs["pack_buffer_docs"] = int(args.pack_buffer_docs)
+        kwargs["pad_id"] = int(args.pad_id)
+    if getattr(args, "loss_mask_sidecar", None) is not None:
+        kwargs["loss_mask_sidecar"] = str(args.loss_mask_sidecar)
     if kwargs and start_id is not None:
         kwargs["bos_id"] = int(start_id)
     return kwargs
 
 
+def _wanted_sidecar_names(args: argparse.Namespace) -> list[str]:
+    """Sidecars the loader must open: ``--sidecars`` plus the loss-mask and (with ``--fim-mode ast``) AST ones."""
+    names: list[str] = []
+    for part in (getattr(args, "sidecars", None) or "").split(","):
+        if part.strip():
+            names.append(part.strip())
+    extra = [getattr(args, "loss_mask_sidecar", None)]
+    if getattr(args, "fim_rate", 0.0) > 0.0 and getattr(args, "fim_mode", "random") == "ast":
+        extra.append(getattr(args, "fim_ast_sidecar", "ast"))
+    for name in extra:
+        if name is not None and name not in names:
+            names.append(name)
+    return names
+
+
+def _manifest_sidecar_specs(
+    args: argparse.Namespace, manifest: dict[str, Any], shard_dir: Path, label: str
+) -> dict[str, Any]:
+    """``SidecarSpec`` per wanted sidecar from the manifest's table (digests verified); empty when none is wanted."""
+    wanted = _wanted_sidecar_names(args)
+    if not wanted:
+        return {}
+    table = sidecar_specs_from_manifest(manifest, shard_dir)
+    missing = [n for n in wanted if n not in table]
+    if missing:
+        raise ValueError(f"{label}: manifest has no sidecar(s) {missing} (it lists {sorted(table)})")
+    return {n: table[n] for n in wanted}
+
+
+def _build_train_loader(
+    args: argparse.Namespace,
+    tokenizer: Any,
+    doc_start: tuple[int | None, str] | None,
+    device: torch.device,
+    data_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    allow_epochs: bool,
+) -> PinnedShardLoader:
+    """One ``PinnedShardLoader`` over the train shards of ``manifest`` in ``data_dir`` with this run's loader flags.
+
+    With every loader-feature flag at its default the call is exactly the one the single-manifest path always made
+    (no ``sidecars`` / ``manifest_kind`` keyword is passed), so the batch stream is unchanged.
+    """
+    train_infos = manifest_train_shards(manifest)
+    extra: dict[str, Any] = {}
+    specs = _manifest_sidecar_specs(args, manifest, data_dir, str(data_dir))
+    if specs:
+        extra["sidecars"] = specs
+    if manifest.get("kind") is not None:
+        extra["manifest_kind"] = manifest["kind"]
+    return PinnedShardLoader(
+        [data_dir / info["filename"] for info in train_infos],
+        seq_len=args.seq_len,
+        batch_size=args.batch_size,
+        worker_rank=args.worker_rank,
+        world_size=args.world_size,
+        pin_memory=(device.type == "cuda"),
+        allow_epochs=allow_epochs,
+        epoch_seed=args.seed,
+        known_sha256=[info["sha256"] for info in train_infos],  # the manifest's digests: verified this launch, or trusted from the verified-hash cache
+        eos_id=getattr(tokenizer, "eos_token_id", None),  # FIM keeps a document's trailing <eos> after the middle
+        **_loader_data_kwargs(args, tokenizer, doc_start),
+        **extra,
+    )
+
+
 def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
     """The data-order settings a resume must share with the run that wrote the state (a changed order is a new run)."""
     fim = float(getattr(args, "fim_rate", 0.0))
-    return {
+    cfg: dict[str, Any] = {
         "randomize_data_order": bool(getattr(args, "randomize_data_order", False)),
         "doc_shuffle": bool(getattr(args, "doc_shuffle", False)),
         "fim_rate": fim,
         "fim_spm_rate": float(getattr(args, "fim_spm_rate", 0.5)) if fim > 0.0 else 0.5,
     }
+    # The loader-feature settings are recorded only when they differ from the defaults, so the record (and a resume
+    # check against a state written before these flags existed) is unchanged for a default run.
+    if fim > 0.0 and getattr(args, "fim_mode", "random") != "random":
+        cfg.update(
+            fim_mode=str(args.fim_mode),
+            fim_ast_fraction=float(args.fim_ast_fraction),
+            fim_ast_sidecar=str(args.fim_ast_sidecar),
+            fim_ast_max_span=int(args.fim_ast_max_span),
+        )
+    if getattr(args, "pack_mode", "concat") != "concat":
+        cfg.update(pack_mode=str(args.pack_mode), pack_buffer_docs=int(args.pack_buffer_docs), pad_id=int(args.pad_id))
+    if getattr(args, "loss_mask_sidecar", None) is not None:
+        cfg["loss_mask_sidecar"] = str(args.loss_mask_sidecar)
+    sidecar_names = _wanted_sidecar_names(args)
+    if sidecar_names:
+        cfg["sidecars"] = sorted(sidecar_names)
+    if getattr(args, "data_families", None) is not None:
+        cfg["families"] = [{"name": f.name, "weight": f.weight} for f in parse_family_specs(args.data_families)]
+        cfg["family_exhaustion"] = _family_exhaustion(args)
+    return cfg
+
+
+def _family_exhaustion(args: argparse.Namespace) -> str:
+    """The family exhaustion policy: ``--family-exhaustion``, else ``wrap`` under ``--allow-epochs``, else ``error``."""
+    chosen = getattr(args, "family_exhaustion", None)
+    if chosen is not None:
+        return str(chosen)
+    return "wrap" if getattr(args, "allow_epochs", False) else "error"
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
@@ -2966,9 +3171,9 @@ def _main_body(
     startup_source_hashes = collect_source_hashes(pkg_dir)
     source_snapshot = snapshot_release_sources(pkg_dir)
 
-    if (args.resume_state is not None or args.save_state_every > 0 or args.milestone_every > 0) and args.data_dir is None:
+    if (args.resume_state is not None or args.save_state_every > 0 or args.milestone_every > 0) and not _uses_shards(args):
         raise ValueError(
-            "--resume-state, --save-state-every, and --milestone-every require --data-dir (with manifest.json) for exact reproducible resume."
+            "--resume-state, --save-state-every, and --milestone-every require --data-dir or --data-families (with manifest.json) for exact reproducible resume."
         )
 
     # Run length: --steps, or --total-tokens (which also keys the LR schedule on tokens seen).
@@ -2990,13 +3195,13 @@ def _main_body(
     planned_steps = args.steps
 
     # Training-state saves need the shard manifest; the streaming fallback cannot be resumed exactly.
-    can_save_state = (args.data_dir is not None) and is_main_process and not args.no_final_save
+    can_save_state = _uses_shards(args) and is_main_process and not args.no_final_save
     save_every_s = max(0.0, float(args.save_every_minutes) * 60.0)
     # One policy for every stop path (end of run, clock cap, deadline, SIGTERM, error): states are written exactly
     # when a save cadence is on. --save-every-minutes 0 with no --save-state-every / --milestone-every means no
     # training state is ever written, including at a deadline or on a signal.
     saving_enabled = can_save_state and (args.save_state_every > 0 or save_every_s > 0 or args.milestone_every > 0)
-    if is_main_process and args.data_dir is None and save_every_s > 0:
+    if is_main_process and not _uses_shards(args) and save_every_s > 0:
         print(
             "NOTE: no --data-dir, so no training state is saved (--save-every-minutes needs pretokenized shards).",
             flush=True,
@@ -3063,7 +3268,7 @@ def _main_body(
         }
         print(f"Tokenizer ready (--build-tokenizer-only): {json.dumps(summary)}", flush=True)
         return summary
-    if args.data_files is not None and args.data_dir is None:
+    if args.data_files is not None and not _uses_shards(args):
         raise ValueError(
             "--data-files only feeds the tokenizer build. Prepare shards from the same files "
             "(data_pipeline.py --data-files ...) and train with --data-dir."
@@ -3071,7 +3276,17 @@ def _main_body(
 
     manifest_info: dict[str, Any] | None = None
     manifest_path: Path | None = None
-    if args.data_dir is not None:
+    family_specs = parse_family_specs(args.data_families) if args.data_families is not None else []
+    family_manifests: dict[str, dict[str, Any]] = {}
+    if family_specs:
+        # Every family's manifest is verified against the one tokenizer; the first family stands for the run in the
+        # training-state integrity check (tokenizer consistency) and the receipt, the rest are pinned per loader.
+        for fam in family_specs:
+            family_manifests[fam.name] = verify_data_manifest(fam.data_dir, tok_dir, args)
+        check_same_tokenizer({n: m.get("tokenizer_json_sha256") for n, m in family_manifests.items()})
+        manifest_path = family_specs[0].manifest
+        manifest_info = family_manifests[family_specs[0].name]
+    elif args.data_dir is not None:
         manifest_path = args.data_dir / "manifest.json"
         manifest_info = verify_data_manifest(args.data_dir, tok_dir, args)
 
@@ -3080,17 +3295,35 @@ def _main_body(
     doc_start: tuple[int | None, str] | None = None
     if manifest_info is not None:
         doc_start = resolve_doc_start(manifest_info, tokenizer)
+        needs_opener = (
+            getattr(args, "intra_doc_mask", False)
+            or getattr(args, "doc_shuffle", False)
+            or getattr(args, "fim_rate", 0.0) > 0.0
+            or getattr(args, "pack_mode", "concat") != "concat"
+        )
+        for fam in family_specs[1:] if needs_opener else []:
+            if resolve_doc_start(family_manifests[fam.name], tokenizer) != doc_start:
+                raise ValueError(
+                    f"data family {fam.name!r} opens documents with {resolve_doc_start(family_manifests[fam.name], tokenizer)} "
+                    f"but {family_specs[0].name!r} opens them with {doc_start}: families must share one document-start token"
+                )
         if (
             getattr(args, "intra_doc_mask", False)
             or getattr(args, "doc_shuffle", False)
             or getattr(args, "fim_rate", 0.0) > 0.0
+            or getattr(args, "pack_mode", "concat") != "concat"
         ):
             if doc_start[0] is None:
                 raise ValueError(
                     f"--intra-doc-mask/--doc-shuffle/--fim-rate need a document-start token, but these shards have none ({doc_start[1]})"
                 )
-            first_train = manifest_train_shards(manifest_info)[0]
-            check_doc_start_present(args.data_dir / first_train["filename"], doc_start[0], doc_start[1])
+            for fam_dir, fam_manifest in (
+                [(f.data_dir, family_manifests[f.name]) for f in family_specs]
+                if family_specs
+                else [(args.data_dir, manifest_info)]
+            ):
+                first_train = manifest_train_shards(fam_manifest)[0]
+                check_doc_start_present(fam_dir / first_train["filename"], doc_start[0], doc_start[1])
 
     if args.resume is not None:
         model = OrreryForCausalLM.from_pretrained(args.resume)
@@ -3103,8 +3336,13 @@ def _main_body(
         _refuse_intra_doc_start_mismatch(cfg, doc_start)
         if getattr(cfg, "intra_doc_mask", False) and manifest_info is not None and doc_start is not None:
             # the checkpoint masks documents (its own flag, not this command line's): the shards must contain the id
-            first_train = manifest_train_shards(manifest_info)[0]
-            check_doc_start_present(args.data_dir / first_train["filename"], doc_start[0], doc_start[1])
+            for fam_dir, fam_manifest in (
+                [(f.data_dir, family_manifests[f.name]) for f in family_specs]
+                if family_specs
+                else [(args.data_dir, manifest_info)]
+            ):
+                first_train = manifest_train_shards(fam_manifest)[0]
+                check_doc_start_present(fam_dir / first_train["filename"], doc_start[0], doc_start[1])
         if args.engram_mode == "off" and model.model.engram is not None:
             raise ValueError("Cannot pass --engram-mode off when loading a checkpoint that has an Engram module.")
         engram_mode = resolve_engram_mode(
@@ -3271,45 +3509,94 @@ def _main_body(
     # its anchor describes the weights it will actually train from.
     worker: SparseLoCoWorker | None = None
 
-    shard_loader: PinnedShardLoader | None = None
+    shard_loader: PinnedShardLoader | MixedFamilyLoader | None = None
     packer: PackedTokenStream | None = None
-    if args.data_dir is not None:
+    if _uses_shards(args):
         assert manifest_info is not None and manifest_path is not None
-        # One train.bin (manifest format 1) or numbered train_NNN.bin shards (format 2), read as one stream.
-        train_infos = manifest_train_shards(manifest_info)
-        val_bin = args.data_dir / manifest_info["shards"]["val"]["filename"]
         if args.randomize_data_order and args.doc_shuffle:
             print(
                 "WARNING: --randomize-data-order has no effect together with --doc-shuffle "
                 "(the document shuffle already fixes the order from --seed); the receipt records both as requested.",
                 flush=True,
             )
-        shard_loader = PinnedShardLoader(
-            [args.data_dir / info["filename"] for info in train_infos],
-            seq_len=args.seq_len,
-            batch_size=args.batch_size,
-            worker_rank=args.worker_rank,
-            world_size=args.world_size,
-            pin_memory=(device.type == "cuda"),
-            allow_epochs=args.allow_epochs,
-            epoch_seed=args.seed,
-            known_sha256=[info["sha256"] for info in train_infos],  # the manifest's digests: verified this launch, or trusted from the verified-hash cache
-            **_loader_data_kwargs(args, tokenizer, doc_start),
-        )
-        if args.val_batches is not None:
-            val_batches = load_val_batches(
-                val_bin,
-                seq_len=args.seq_len,
-                batch_size=args.batch_size,
-                max_batches=args.val_batches,
+        if family_specs:
+            exhaustion = _family_exhaustion(args)
+            members: list[FamilyMember] = []
+            try:
+                for fam in family_specs:
+                    fam_manifest = family_manifests[fam.name]
+                    members.append(
+                        FamilyMember(
+                            name=fam.name,
+                            loader=_build_train_loader(
+                                args, tokenizer, doc_start, device, fam.data_dir, fam_manifest,
+                                allow_epochs=(exhaustion == "wrap"),
+                            ),
+                            weight=fam.weight,
+                            tokenizer_sha256=fam_manifest.get("tokenizer_json_sha256"),
+                        )
+                    )
+                shard_loader = MixedFamilyLoader(
+                    members,
+                    seed=args.seed,
+                    worker_rank=args.worker_rank,
+                    world_size=args.world_size,
+                    exhaustion=exhaustion,
+                )
+            except BaseException:
+                for m in members:
+                    m.loader.close()
+                raise
+            # Validation: every family contributes an equal share of the --val-tokens / --val-batches budget.
+            n_fam = len(family_specs)
+            val_batches = []
+            for fam in family_specs:
+                fam_val_bin = fam.data_dir / family_manifests[fam.name]["shards"]["val"]["filename"]
+                if args.val_batches is not None:
+                    val_batches.extend(
+                        load_val_batches(
+                            fam_val_bin,
+                            seq_len=args.seq_len,
+                            batch_size=args.batch_size,
+                            max_batches=max(1, -(-args.val_batches // n_fam)),
+                        )
+                    )
+                else:
+                    val_batches.extend(
+                        load_val_tokens(
+                            fam_val_bin,
+                            seq_len=args.seq_len,
+                            batch_size=args.batch_size,
+                            val_tokens=max(args.seq_len, args.val_tokens // n_fam),
+                        )
+                    )
+            val_bin = family_specs[0].data_dir / manifest_info["shards"]["val"]["filename"]
+            train_desc = (
+                f"{n_fam} data families ({', '.join(f'{f.name}={f.weight:g}' for f in family_specs)}; "
+                f"exhaustion={exhaustion})"
             )
         else:
-            val_batches = load_val_tokens(
-                val_bin,
-                seq_len=args.seq_len,
-                batch_size=args.batch_size,
-                val_tokens=args.val_tokens,
+            val_bin = args.data_dir / manifest_info["shards"]["val"]["filename"]
+            shard_loader = _build_train_loader(
+                args, tokenizer, doc_start, device, args.data_dir, manifest_info, allow_epochs=args.allow_epochs
             )
+            val_batches = None
+            train_desc = f"{args.data_dir}: {len(manifest_train_shards(manifest_info))} train shard file(s)"
+        if val_batches is None:
+            if args.val_batches is not None:
+                val_batches = load_val_batches(
+                    val_bin,
+                    seq_len=args.seq_len,
+                    batch_size=args.batch_size,
+                    max_batches=args.val_batches,
+                )
+            else:
+                val_batches = load_val_tokens(
+                    val_bin,
+                    seq_len=args.seq_len,
+                    batch_size=args.batch_size,
+                    val_tokens=args.val_tokens,
+                )
         val_slice_tokens = sum(int(b.numel()) for b in val_batches)
         if not any(int(b.shape[0]) * max(0, int(b.shape[-1]) - 1) > 0 for b in val_batches):
             raise ValueError(
@@ -3323,7 +3610,7 @@ def _main_body(
                 flush=True,
             )
         print(
-            f"Loaded pretokenized shards from {args.data_dir}: {len(train_infos)} train shard file(s), "
+            f"Loaded pretokenized shards from {train_desc}, "
             f"rank={args.worker_rank}/{args.world_size} ({shard_loader.shard_len:,} train tok), "
             f"fixed val slice of {val_slice_tokens:,} tokens in {len(val_batches)} batches",
             flush=True,
@@ -3661,17 +3948,23 @@ def _main_body(
         # Fail before training, not hours in: a fixed-length run must fit in the unread data. A time-capped run
         # (--max-seconds / a wall deadline) may set an overlong --steps on purpose and stop on the clock, so it only
         # gets a warning here: running out of data mid-run surfaces as EpochWrapError, not silently.
-        if shard_loader is not None and not args.allow_epochs:
+        if shard_loader is not None and not (_family_exhaustion(args) == "wrap" if family_specs else args.allow_epochs):
             time_capped = (
                 args.max_seconds is not None or args.wall_deadline_epoch is not None or args.wall_deadline_file is not None
             )
             per_worker_tokens = args.batch_size * args.seq_len * args.grad_accum
             planned_tokens = max(0, args.steps - start_step) * per_worker_tokens
-            unread_tokens = shard_loader.shard_len - shard_loader.cursor
+            unread_tokens = (
+                shard_loader.unread_tokens_estimate()
+                if isinstance(shard_loader, MixedFamilyLoader)
+                else shard_loader.shard_len - shard_loader.cursor
+            )
             if planned_tokens > unread_tokens:
                 shortfall = (
                     f"This run needs {planned_tokens:,} more training tokens on worker {args.worker_rank}/{args.world_size} "
-                    f"but only {unread_tokens:,} are unread (worker slice of {shard_loader.shard_len:,} tokens, epoch {shard_loader.epoch}). "
+                    f"but only {unread_tokens:,} are unread (worker slice of {shard_loader.shard_len:,} tokens, epoch {shard_loader.epoch}"
+                    + (", estimated from the scarcest family at its mix weight" if family_specs else "")
+                    + "). "
                 )
                 if time_capped:
                     print(
@@ -4051,7 +4344,7 @@ def _main_body(
                 local_step_tokens = 0
                 for micro_idx in range(args.grad_accum):
                     if shard_loader is not None:
-                        x, y = shard_loader.next_batch(device)
+                        x, y = shard_loader.next_batch(device)[:2]  # a loader with sidecars returns (x, y, side); the loss mask is already in y
                     else:
                         assert packer is not None
                         x, y = packer.next_batch(cur_bsz, cur_seq, device)
@@ -4249,7 +4542,10 @@ def _main_body(
                         wall_seconds=round(total_wall_now, 2),
                         epoch=epoch_now,
                         seq_len=cur_seq,
+                        **({"family_mix": shard_loader.family_stats()} if isinstance(shard_loader, MixedFamilyLoader) else {}),
                     )
+                    if isinstance(shard_loader, MixedFamilyLoader):
+                        print(f"  {shard_loader.format_mix()}", flush=True)
 
                 if hit_clock_cap:
                     _step_boundary_save(is_last)
@@ -4482,7 +4778,7 @@ def _main_body(
         if manifest_info is not None and manifest_path is not None:
             train_shard_shas = [info["sha256"] for info in manifest_train_shards(manifest_info)]
             data_telemetry = {
-                "data_dir": str(args.data_dir.resolve()),
+                "data_dir": str((args.data_dir if args.data_dir is not None else family_specs[0].data_dir).resolve()),
                 "manifest_sha256": compute_file_sha256(manifest_path),
                 "tokenizer_json_sha256": manifest_info.get("tokenizer_json_sha256"),
                 "train_sha256": train_shard_shas[0] if len(train_shard_shas) == 1 else None,
@@ -4494,6 +4790,16 @@ def _main_body(
                 "worker_rank": args.worker_rank,
                 "world_size": args.world_size,
             }
+            if isinstance(shard_loader, MixedFamilyLoader):
+                data_telemetry["families"] = {
+                    fam.name: {
+                        "manifest_sha256": compute_file_sha256(fam.manifest),
+                        "train_shard_sha256": [i["sha256"] for i in manifest_train_shards(family_manifests[fam.name])],
+                        "val_sha256": family_manifests[fam.name]["shards"]["val"]["sha256"],
+                    }
+                    for fam in family_specs
+                }
+                data_telemetry["family_mix"] = shard_loader.family_stats()
 
         print(
             f"Resolved DeltaNet backends: {json.dumps(resolved_backends, sort_keys=True)} "
