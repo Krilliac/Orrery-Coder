@@ -1254,7 +1254,10 @@ def test_summarize_lang_macro_refuses_a_different_language_set_or_budget(tmp_pat
     _lang_pair(out, **cand_kw)
     dec = _qa(L.summarize(_doc(), out, metric="lang_macro"))
     assert dec["decision"] == "INCOMPARABLE" and any(field in m for m in dec["mismatches"]), dec
-    auto = _qa(L.summarize(_doc(), out))  # the existing metrics are still judged
+    auto = _qa(L.summarize(_doc(), out))  # the existing metrics are still judged ...
+    if field == "sha256":  # ... except that F139 requires an identical data identity: other per-language files never pair
+        assert auto["decision"] == "INCOMPARABLE" and any("per-language sha256" in m for m in auto["mismatches"])
+        return
     assert auto["decision"] == "KEEP" and auto["metric_gain"]["lang_macro"] is None and "lang_deltas" not in auto
 
 
