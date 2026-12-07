@@ -119,7 +119,6 @@ from orrery.modeling_orrery import (  # noqa: E402
     set_attention_backend,
     set_deltanet_backend,
 )
-from orrery.optim_extras import apply_mu_centering, mu_loss  # noqa: E402
 from orrery.release_hygiene import copy_remote_code, scrub_release_files  # noqa: E402
 from orrery.muon import (  # noqa: E402
     HybridMuonAdamW,
@@ -3217,6 +3216,11 @@ def _main_body(
         unwrap_model(model).config, "tie_word_embeddings", False
     ):
         raise ValueError("--mu-centering / --mu-loss-coef act on the tied embedding; this model has untied embeddings")
+    # Lazy: the ZeroGPU bench Space stages only the modules in zerogpu_bench.ORRERY_MODULES, so optim_extras is imported
+    # only when an option needs it (default off never touches it).
+    apply_mu_centering = mu_loss = None
+    if mu_opts["mu_centering"] or mu_opts["mu_loss_coef"] > 0.0:
+        from orrery.optim_extras import apply_mu_centering, mu_loss
     unwrap_model(model).z_loss_coef = optim_opts["z_loss_coef"]
     if args.optimizer == "muon":
         optimizer: Any = HybridMuonAdamW.from_model(

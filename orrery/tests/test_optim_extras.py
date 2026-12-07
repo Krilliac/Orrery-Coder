@@ -66,11 +66,95 @@ def _load(out: Path) -> tuple[dict, torch.Tensor]:
     return payload["extra"]["run_config"], payload["model_state_dict"]["model.embed_tokens.weight"].float()
 
 
+def _full_state(out: Path) -> dict:
+    return _load_state(out / "training_state.pt")["model_state_dict"]
+
+
 def test_train_lm_default_off_leaves_embedding_uncentered(run_env):
     train_lm.main(run_env["argv"](*BASE))
     cfg, emb = _load(run_env["out"])
     assert cfg["mu_opts"] == {"mu_centering": False, "mu_loss_coef": 0.0}
     assert emb.mean(0).abs().max().item() > 1e-4
+
+
+def test_train_lm_default_off_is_bit_identical_and_never_calls_optim_extras(run_env, monkeypatch):
+    import orrery.optim_extras as oe
+
+    train_lm.main(run_env["argv"](*BASE))
+    baseline = _full_state(run_env["out"])
+
+    def _boom(*a, **k):
+        raise AssertionError("optim_extras must not be called when the options are off")
+
+    monkeypatch.setattr(oe, "apply_mu_centering", _boom)
+    monkeypatch.setattr(oe, "mu_loss", _boom)
+    out2 = run_env["tmp"] / "out_patched"
+    train_lm.main(run_env["argv"](*BASE, "--out", str(out2)))
+    patched = _full_state(out2)
+    assert baseline.keys() == patched.keys()
+    for k in baseline:
+        assert torch.equal(baseline[k], patched[k]), k
+
+
+def test_train_lm_mu_loss_hook_is_called_per_microbatch_with_tied_embedding(run_env, monkeypatch):
+    import orrery.optim_extras as oe
+
+    calls: list[tuple[torch.Tensor, float]] = []
+    real = oe.mu_loss
+
+    def spy(emb, coef):
+        calls.append((emb, coef))
+        return real(emb, coef)
+
+    monkeypatch.setattr(oe, "mu_loss", spy)
+    train_lm.main(run_env["argv"]("--total-tokens", "640", "--steps", "2", "--save-state-every", "0",
+                                  "--grad-accum", "2", "--mu-loss-coef", "1e-2"))
+    assert len(calls) == 2 * 2  # steps x grad_accum
+    assert all(c == 1e-2 for _, c in calls)
+    assert len({w.data_ptr() for w, _ in calls}) == 1
+    assert all(w.requires_grad and w.dim() == 2 for w, _ in calls)
+
+
+def test_train_lm_large_mu_loss_coef_shrinks_embedding_row_mean_vs_default(run_env):
+    train_lm.main(run_env["argv"](*BASE))
+    _, base_emb = _load(run_env["out"])
+    out2 = run_env["tmp"] / "out_muloss"
+    train_lm.main(run_env["argv"](*BASE, "--mu-loss-coef", "1e3", "--out", str(out2)))
+    _, mu_emb = _load(out2)
+    assert mu_emb.mean(0).norm().item() < base_emb.mean(0).norm().item()
+
+
+def test_train_lm_top_level_orrery_imports_are_staged_by_the_zerogpu_bench():
+    """The ZeroGPU bench Space stages only ORRERY_MODULES; a new top-level ``orrery.X`` import in train_lm breaks it."""
+    import ast
+
+    bench = ROOT / "orrery-zero" / "hf_cloud" / "zerogpu_bench.py"
+    staged: set[str] = set()
+    for node in ast.parse(bench.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ORRERY_MODULES" for t in node.targets):
+            staged = set(ast.literal_eval(node.value))
+    assert "train_lm.py" in staged
+    needed: set[str] = set()
+    for node in ast.parse(Path(train_lm.__file__).read_text(encoding="utf-8")).body:
+        # top level only, including try/if blocks that run at import time
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.Try, ast.If)):
+                stack.extend(n.body + n.orelse + getattr(n, "finalbody", []))
+                for h in getattr(n, "handlers", []):
+                    stack.extend(h.body)
+            elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module and n.module.split(".")[0] == "orrery":
+                parts = n.module.split(".")
+                if len(parts) > 1:
+                    needed.add(parts[1] + ".py")
+                else:
+                    needed.update(a.name + ".py" for a in n.names)
+            elif isinstance(n, ast.Import):
+                needed.update(a.name.split(".")[1] + ".py" for a in n.names if a.name.startswith("orrery."))
+    missing = sorted(needed - staged)
+    assert not missing, f"train_lm imports modules the ZeroGPU bench does not stage: {missing}"
+    assert "optim_extras.py" not in needed
 
 
 def test_train_lm_centering_zeroes_row_mean_after_step(run_env):
