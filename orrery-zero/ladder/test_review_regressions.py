@@ -282,7 +282,7 @@ def test_review_disjoint_summary_compares_matching_subsets_and_prints_deltas(dis
     doc, out, cli = disjoint_summary
     assert L.main([*cli, '--metric', 'lang_macro_disjoint']) == 0
     text = capsys.readouterr().out
-    assert '[lang_macro_disjoint]' in text and 'provisional' not in text.replace('(provisional n=2)', '')
+    assert '[lang_macro_disjoint]' in text and 'provenance-override' not in text
     rows = {r['rung']: r for r in L.summarize(doc, out, metric='lang_macro_disjoint')}
     assert rows['Qa']['decision']['decision'].startswith('KEEP')
     assert rows['Qa']['decision']['lang_deltas']['gains']['python'] == pytest.approx(0.1)
@@ -310,7 +310,7 @@ def test_review_disjoint_summary_rejects_and_labels_incomplete_baseline(disjoint
     selected.append('--allow-incomplete-provenance')
     assert L.main(selected) == 0
     text = capsys.readouterr().out
-    for needle in ('KEEP', 'incomplete training provenance', 'provisional', 'Q0 s1', 'python=+0.1000'):
+    for needle in ('KEEP', 'incomplete training provenance', 'provenance-override', 'Q0 s1', 'python=+0.1000'):
         assert needle in text
 
     assert L.main([*selected, '--json']) == 0

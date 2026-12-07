@@ -678,9 +678,9 @@ def test_summarize_applies_the_rule_per_rung(tmp_path):
         _write_receipt(out, "Q0", s, v, h, 50_000.0)
     for s, h in ((1, 1.90), (2, 1.93)):  # clearly better, same speed
         _write_receipt(out, "Qa", s, 2.1, h, 49_000.0)
-    for s, h in ((1, 1.97), (2, 1.98)):  # gains 0.03 / 0.04: above the 1x bar 0.0316 but not the export_cost 2x bar
+    for s, h in ((1, 1.996), (2, 2.015)):  # gains 0.004 / 0.005: above the plain bar 0.00316 but not the export_cost bar 2 x floor = 0.006
         _write_receipt(out, "Qb", s, 2.1, h, 50_000.0)
-    for s, h in ((1, 1.97), (2, 1.98)):  # same gain but 20% slower
+    for s, h in ((1, 1.996), (2, 2.015)):  # same gain but 20% slower
         _write_receipt(out, "Qc", s, 2.1, h, 40_000.0)
     _write_receipt(out, "Qd", 1, 2.1, 1.90, 50_000.0)  # one seed only
     _write_receipt(out, "T_eager", 1, 0, 0, 30_000.0, ce=3.50)

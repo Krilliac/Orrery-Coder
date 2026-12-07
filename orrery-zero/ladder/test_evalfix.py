@@ -253,3 +253,151 @@ def test_doc_masked_val_differs_from_the_plain_causal_val(tmp_path):
     masked = L.eval_val_shard(model, ctx, **kw)["val_ce_nats"]
     plain = L.eval_val_shard(model, ctx, packed_doc_mask=False, **kw)["val_ce_nats"]
     assert masked != pytest.approx(plain, abs=1e-6)
+
+
+# ---------------------------------------------------------------- cycle 2: costly bar, per-n multipliers, doc-mask comparability
+def derive_spread_mult(n: int, *, draws: int = 200_000, seed: int = 20261207, quantile: float = 0.99) -> float:
+    """99th percentile of mean/range of n iid N(0,1) paired gains (the equal-arms null), rounded UP to 2 decimals.
+
+    ``decide`` KEEPs when mean > mult x range (and all gains > 0), so a multiplier at this quantile caps the per-side
+    false-KEEP rate of equal arms at 1% (less once P(all gains > 0) = 2^-n falls below 1%). This is the generator of
+    ``SPREAD_MULT_BY_N`` for n=4..12; run this file as a script to print the table.
+    """
+    g = np.random.default_rng(seed + n).standard_normal((draws, n))
+    ratio = g.mean(axis=1) / (g.max(axis=1) - g.min(axis=1))
+    return float(np.ceil(np.quantile(ratio, quantile) * 100.0) / 100.0)
+
+
+@pytest.mark.parametrize("n", range(4, 13))
+def test_spread_mult_table_is_the_simulated_one_percent_quantile(n):
+    assert L.SPREAD_MULT_BY_N[n] == pytest.approx(derive_spread_mult(n), abs=1e-9)
+    assert L.spread_mult(n) == L.SPREAD_MULT_BY_N[n]
+
+
+def test_spread_mult_extremes_and_beyond_the_table():
+    assert L.spread_mult(2) == 3.16 and L.spread_mult(3) == 1.5
+    assert L.spread_mult(13) == L.spread_mult(40) == L.SPREAD_MULT_BY_N[12]
+    mults = [L.spread_mult(n) for n in range(2, 13)]
+    assert mults == sorted(mults, reverse=True)  # strictly easier bar per unit range as n grows
+
+
+@pytest.mark.parametrize("n", [4, 5, 6, 8, 12])
+def test_null_false_keep_rate_stays_at_or_below_about_one_percent_for_n4_to_12(n):
+    rng = np.random.default_rng(99 + n)
+    trials = 20_000
+    g = rng.standard_normal((trials, n))
+    base = {s: 0.0 for s in range(n)}
+    keeps = sum(L.decide(base, {s: -float(row[s]) for s in range(n)}, noise_floor=1e-12)["verdict"] == "KEEP" for row in g)
+    assert keeps / trials < 0.016
+
+
+def test_costly_false_keep_rate_never_exceeds_the_plain_rate():
+    rng = np.random.default_rng(5)
+    trials = 6000
+    for n in (2, 3, 4):
+        g = rng.standard_normal((trials, n))
+        base = {s: 0.0 for s in range(n)}
+        plain = costly = 0
+        for row in g:
+            cand = {s: -float(row[s]) for s in range(n)}
+            p = L.decide(base, cand, noise_floor=1e-12)["verdict"] == "KEEP"
+            c = L.decide(base, cand, noise_floor=1e-12, export_cost=True)["verdict"] == "KEEP"
+            assert not (c and not p)  # the premium only ever removes KEEPs
+            plain += p
+            costly += c
+        assert costly <= plain and costly / trials < plain / trials + 1e-12
+
+
+def test_costly_bar_is_mult_spread_or_twice_the_larger_of_spread_and_floor():
+    d = L.decide({1: 0.0, 2: 0.0, 3: 0.0}, {1: -0.098, 2: -0.131, 3: -0.087}, export_cost=True)
+    assert d["spread"] == pytest.approx(0.044) and d["bar"] == pytest.approx(2 * 0.044)  # 2 x spread beats 1.5 x spread
+    d = L.decide({1: 0.0, 2: 0.0}, {1: -0.01, 2: -0.01}, noise_floor=0.006, export_cost=True)
+    assert d["bar"] == pytest.approx(0.012)  # zero spread: 2 x floor
+    d = L.decide({1: 0.0, 2: 0.0}, {1: -1.0, 2: -1.1}, export_cost=True)
+    assert d["bar"] == pytest.approx(3.16 * 0.1)  # n=2: the multiplier (3.16) beats 2 x spread
+
+
+def test_c1_like_costly_arm_with_three_seeds_keeps():
+    """C1_rp vs Q0L_rp: paired gains 0.098 / 0.131 / 0.087 (mean +0.105), export_cost arm. The cycle-1 rule (mult x 2 x
+    spread = 0.1317) turned this established KEEP into TIE."""
+    base = {1337: 2.000, 2027: 2.000, 3407: 2.000}
+    cand = {1337: 2.000 - 0.098, 2027: 2.000 - 0.131, 3407: 2.000 - 0.087}
+    d = L.decide(base, cand, export_cost=True)
+    assert d["mean_gain"] == pytest.approx(0.105333, abs=1e-5)
+    assert d["bar"] == pytest.approx(0.088) and d["costly"]
+    assert d["decision"] == "KEEP" and d["verdict"] == "KEEP"
+    # the same numbers on the receipts path (summarize)
+    d2 = L.decide(base, cand, toks_cost=0.2)
+    assert d2["decision"] == "KEEP"
+
+
+def test_mixed_sign_with_negative_mean_is_tie_not_drop():
+    # n=5: mult 0.70. mean -0.798 beats the bar 0.707 by magnitude alone, but one seed gained: not a DROP
+    base = {s: 0.0 for s in range(5)}
+    cand = {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0, 4: -0.01}  # gains -1, -1, -1, -1, +0.01
+    d = L.decide(base, cand)
+    assert d["mean_gain"] == pytest.approx(-0.798) and -d["mean_gain"] > d["bar"]
+    assert d["decision"] == "TIE"
+    # the same arms with every seed losing do DROP
+    assert L.decide(base, {s: 1.0 for s in range(5)})["decision"] == "DROP"
+    # mirrored KEEP side
+    keep_mixed = L.decide(base, {0: -1.0, 1: -1.0, 2: -1.0, 3: -1.0, 4: 0.01})
+    assert keep_mixed["mean_gain"] > keep_mixed["bar"] and keep_mixed["decision"] == "TIE"
+
+
+def _write_with(out: Path, rung: str, seed: int, doc: dict, val: float, mask) -> None:
+    _write_receipt(out, rung, seed, val, val - 0.2, 5e4, doc=doc)
+    path = L.receipt_path(out, rung, seed)
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    if mask is not None:
+        rec["curve"][-1]["val_packed_doc_mask"] = mask
+    path.write_text(json.dumps(rec), encoding="utf-8")
+
+
+@pytest.mark.parametrize("ignore_drift", [False, True])
+def test_unmasked_baseline_never_compares_with_a_masked_candidate_on_val(tmp_path, ignore_drift):
+    doc, out = _doc3(), tmp_path / "runs"
+    for s, v in ((1, 2.20), (2, 2.22), (3, 2.21)):
+        _write_with(out, "Q0", s, doc, v, False)
+        _write_with(out, "Q8", s, doc, v - 0.1, True)
+    dec = {r["rung"]: r for r in L.summarize(doc, out, metric="val", ignore_code_drift=ignore_drift)}["Q8"]["decision"]
+    assert dec["decision"] == "INCOMPARABLE" and "val doc mask" in json.dumps(dec)
+    # a pre-O07 baseline (key absent) against a masked candidate is just as incomparable
+    for s, v in ((1, 2.20), (2, 2.22), (3, 2.21)):
+        _write_with(out, "Q0", s, doc, v, None)
+    dec = {r["rung"]: r for r in L.summarize(doc, out, metric="val", ignore_code_drift=ignore_drift)}["Q8"]["decision"]
+    assert dec["decision"] == "INCOMPARABLE"
+    # equal masks compare normally
+    for s, v in ((1, 2.20), (2, 2.22), (3, 2.21)):
+        _write_with(out, "Q0", s, doc, v, True)
+    dec = {r["rung"]: r for r in L.summarize(doc, out, metric="val", ignore_code_drift=ignore_drift)}["Q8"]["decision"]
+    assert dec["decision"] == "KEEP"
+
+
+def test_incomplete_reason_names_the_receipt_file_to_delete(tmp_path):
+    doc, out = _doc3(), tmp_path / "runs"
+    for s, v in ((1, 2.20), (2, 2.22), (3, 2.21)):
+        _write_receipt(out, "Q0", s, v, v - 0.2, 5e4, doc=doc)
+    for s in (1, 2, 3):
+        _write_receipt(out, "Q8", s, 2.0, 1.8, 5e4, doc=doc)
+    (out / "Q8__s9.json").write_text(json.dumps({"status": "FAILED", "rung": "Q8", "seed": 9}), encoding="utf-8")  # off the seed list
+    row = {r["rung"]: r for r in L.summarize(doc, out)}["Q8"]
+    assert row["decision"]["decision"].startswith("INCOMPLETE") and "Q8__s9.json" in row["decision"]["reason"]
+    assert "Q8__s<seed>.json" in L.format_summary([row])
+
+
+def test_summary_header_keeps_export_cost_when_params_total_is_unknown(tmp_path):
+    doc, out = {"baseline": "Q0", "rungs": [{"id": "Q0"}, {"id": "Q8", "export_cost": True}]}, tmp_path / "runs"
+    _write_receipt(out, "Q0", 1, 2.2, 2.0, 5e4, doc=doc)
+    _write_receipt(out, "Q8", 1, 2.1, 1.9, 5e4, doc=doc)
+    path = L.receipt_path(out, "Q8", 1)
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    rec["model"] = {"params_total": None}
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    text = L.format_summary(L.summarize(doc, out))
+    assert "export_cost" in text and "params=-" in text
+
+
+if __name__ == "__main__":
+    for _n in range(4, 13):
+        print(_n, derive_spread_mult(_n))

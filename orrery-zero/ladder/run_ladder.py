@@ -38,7 +38,7 @@ per language, documents picked by a seeded content hash so every run scores the 
 knows ``lang_macro`` and ``lang_macro_disjoint``. The latter scores held-out repositories absent from the known training
 inventory. Receipts report training occurrences with unknown repository and their source-text UTF-8 bytes, overall and
 by language. Summaries require complete training provenance by default. ``--allow-incomplete-provenance`` labels
-provisional scores and comparisons. For legacy shards, factory/derive_training_repositories.py can recover exact
+provenance-override scores and comparisons. For legacy shards, factory/derive_training_repositories.py can recover exact
 counts in a manifest-bound sidecar. Both metrics share one scoring pass. Empty held-out language files are listed
 separately, and held-out documents with unknown repository identity contribute only to the ordinary metric.
 
@@ -60,6 +60,7 @@ import json
 import math
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -2032,8 +2033,23 @@ def lang_paired_gains(
 # loss-type metrics the ladder compares: seed-to-seed spread of a trained arm is of order 1e-2, float noise is 1e-7.
 DEFAULT_NOISE_FLOOR = 0.003
 # The range of n paired differences is a poor noise estimate at small n, so the bar scales it. Multipliers are set so that
-# for equal arms (null) the false-KEEP rate per side stays small: n=2 ~5% (a plain 1x range gives 14.8%), n=3 ~2%, n>=4 ~1%.
-SPREAD_MULT_BY_N = {2: 3.16, 3: 1.5}
+# for equal arms (null, iid normal paired differences) the false-KEEP rate per side stays small: n=2 ~5% (a plain 1x range
+# gives 14.8%; atan(1/(2m))/pi = 5% gives m = 3.16), n=3 ~2% (m = 1.5). For n = 4..12 each multiplier is the 99th percentile
+# of mean/range under the null, rounded up to 2 decimals (derive_spread_mult in test_evalfix.py regenerates the table with a
+# fixed seed and 200k draws and the test pins it): the false-KEEP rate is ~1.0% at n=4 and 5 and falls below 1% from n=6 on
+# because the all-seeds-agree rule alone then caps it (P(all gains > 0) = 2^-n). A range-only bar with a fixed multiplier
+# loses power as n grows (the range grows like sqrt(2 ln n)); the table shrinks the multiplier with n to keep power.
+# n > 12 uses the n=12 value (conservative: the null quantile keeps falling).
+SPREAD_MULT_BY_N = {
+    2: 3.16, 3: 1.5, 4: 1.04, 5: 0.69, 6: 0.53, 7: 0.44, 8: 0.37, 9: 0.33, 10: 0.29, 11: 0.27, 12: 0.25,
+}
+
+
+def spread_mult(n: int) -> float:
+    """The range multiplier of the decision bar for ``n`` paired seeds (n > 12 reuses the n=12 value)."""
+    if n in SPREAD_MULT_BY_N:
+        return SPREAD_MULT_BY_N[n]
+    return SPREAD_MULT_BY_N[max(SPREAD_MULT_BY_N)] if n > max(SPREAD_MULT_BY_N) else 1.0
 
 
 def _failed_labels(failed_seeds: Any) -> list[str]:
@@ -2053,7 +2069,9 @@ def _incomplete(dec: dict[str, Any], labels: Sequence[str]) -> dict[str, Any]:
     dec["failed_seeds"] = list(labels)
     dec["decision"] = f"INCOMPLETE(failed seeds: {', '.join(labels)})"
     dec["verdict"] = "INCOMPLETE"
-    dec["reason"] = f"{len(labels)} FAILED/CORRUPT seed(s) in the comparison: {', '.join(labels)} (would be {dec['would_be']}: {dec['reason']})"
+    files = ", ".join(f"{m[1]}__s{m[2]}.json" for lab in labels if (m := re.match(r"(\S+) s(\d+)", lab)))
+    clear = f"; delete or rerun {files} to clear it" if files else ""
+    dec["reason"] = f"{len(labels)} FAILED/CORRUPT seed(s) in the comparison: {', '.join(labels)} (would be {dec['would_be']}: {dec['reason']}){clear}"
     return dec
 
 
@@ -2070,8 +2088,8 @@ def decide(
 
     gain_s = base[s] - cand[s] on the seeds both rungs share (the seed fixes the data order); seeds that are not shared
     are ignored and listed in ``unshared_seeds``. spread = max(gain) - min(gain) (= |g1 - g2| for two seeds);
-    bar = max(spread_mult(n) x spread, ``noise_floor``), doubled for KEEP when the change costs GGUF export or more than
-    10% tok/s. KEEP: every gain > 0 and mean gain > bar. DROP: every gain < 0 and -mean gain > the undoubled bar. TIE
+    bar = max(spread_mult(n) x spread, ``noise_floor``); when the change costs GGUF export or more than 10% tok/s the KEEP
+    bar is max(spread_mult(n) x spread, 2 x max(spread, ``noise_floor``)), so it is never below the plain bar. KEEP: every gain > 0 and mean gain > bar. DROP: every gain < 0 and -mean gain > the undoubled bar. TIE
     otherwise. Fewer than 2 shared seeds: INSUFFICIENT. Exactly 2: the verdict reads ``KEEP(provisional n=2)`` /
     ``DROP(provisional n=2)`` (``verdict`` holds the bare token, ``provisional`` is True). Any FAILED / CORRUPT seed named in
     ``failed_seeds`` (labels or {label: status}) turns every verdict into ``INCOMPLETE(failed seeds: ...)``.
@@ -2079,16 +2097,19 @@ def decide(
     Measured false-decision rates for EQUAL arms under unit seed noise (triage O07-01, 20000 draws): the old unpaired
     marginal-range rule gave 10.6% false KEEP and 10.6% false DROP per arm at n=2 (rho 0), 2.4% at n=3, and let a zero
     spread KEEP 1e-7 noise. The paired range rule at a plain 1x multiplier gives 14.8% per side at n=2 (worse), 4.1% at
-    n=3, 1.1% at n=4; the multipliers in ``SPREAD_MULT_BY_N`` bring that to about 5% / 2% / 1% per side, and the floor
+    n=3, 1.1% at n=4; the multipliers in ``SPREAD_MULT_BY_N`` bring that to about 5% / 2% / 1% per side (n=2 / 3 / 4..5; at n >= 6 the table
+    holds the rate at or below 1%), and the floor
     stops zero-spread noise. n=2 stays PROVISIONAL: confirm with a third seed.
     """
     common = sorted(set(base) & set(cand))
     gains = {s: base[s] - cand[s] for s in common}
     spread = (max(gains.values()) - min(gains.values())) if gains else 0.0
-    mult = SPREAD_MULT_BY_N.get(len(common), 1.0)
+    mult = spread_mult(len(common))
     costly = bool(export_cost) or (toks_cost is not None and toks_cost > 0.10)
     drop_bar = max(mult * spread, float(noise_floor))
-    bar = drop_bar * (2.0 if costly else 1.0)
+    # the cost premium is "2x the noise or 2x the floor" on top of the multiplied bar, never mult x 2 x spread (that made a
+    # costly arm need 6.32x the paired range at n=2 and kept the costly false-KEEP rate far below the plain one)
+    bar = max(mult * spread, 2.0 * max(spread, float(noise_floor))) if costly else drop_bar
     out: dict[str, Any] = {
         "seeds_paired": common,
         "n_paired": len(common),
@@ -2347,6 +2368,9 @@ def _incomparable(
             need("final.val_tokens_scored", _dig(a, "final.val_tokens_scored"), _dig(b, "final.val_tokens_scored"))
             ca_, cb_ = (a.get("curve") or [None])[-1], (b.get("curve") or [None])[-1]
             need("val windows scored", (ca_ or {}).get("val_windows"), (cb_ or {}).get("val_windows"))
+            # an unmasked baseline (cross-document attention in the val windows) never compares with a doc-masked candidate;
+            # recorded only in the last curve entry, absent in pre-O07 receipts (those read as unmasked via None != True)
+            need("val doc mask", (ca_ or {}).get("val_packed_doc_mask"), (cb_ or {}).get("val_packed_doc_mask"), required=False)
         elif use in ("lang_macro", "lang_macro_disjoint"):
             la, lb = _dig(a, "final.heldout_lang"), _dig(b, "final.heldout_lang")
             for key in ("tokens_per_lang", "format") if window_ok else ("window", "tokens_per_lang", "format"):
@@ -2422,13 +2446,17 @@ def summarize(
     *, only: Sequence[str] | None = None, allow_incomplete_provenance: bool = False,
     restamps: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
-    """One row per rung with measured receipts: per-seed metrics, delta vs ``compare_to`` and a decision.
+    """One row per rung that has receipts (MEASURED, FAILED or CORRUPT): per-seed metrics, delta vs ``compare_to`` and a decision.
+
+    A FAILED / CORRUPT receipt of ANY seed of the rung or its baseline turns the verdict into INCOMPLETE, also a seed that
+    is not on the rung's seed list (a stray ``<rung>__s<seed>.json`` FAILED receipt blocks KEEP for good): delete that
+    receipt file (named in the INCOMPLETE reason, ``<out-dir>/<rung>__s<seed>.json``) or rerun the seed to clear it.
 
     A candidate is only judged against its baseline when every receipt involved is (1) current for today's
     rungs.json (else decision STALE) and (2) comparable with the baseline: same data fingerprint, same val shard,
     same held-out file (sha256, not just name), same device type / precision / library versions, same code files and
     the same comparison-invariant spec fields (else decision INCOMPARABLE). Never KEEP/DROP/TIE across a mismatch.
-    Disjoint scores and comparisons require complete training provenance unless explicitly enabled as provisional.
+    Disjoint scores and comparisons require complete training provenance unless explicitly enabled as provenance-override.
     ``restamps`` (``--restamp-json``): a pair whose manifest / tokenizer sha differ only as a restamp.json records (equal
     train / val sha256) is comparable and the decision is flagged ``restamp_alias``; any unrecorded change still refuses.
     """
@@ -2469,7 +2497,7 @@ def summarize(
             raise IncompleteTrainingProvenance(
                 "lang_macro_disjoint requires complete training provenance for "
                 f"{_format_incomplete_receipts(comparison_incomplete)}. "
-                "Pass --allow-incomplete-provenance to display provisional results."
+                "Pass --allow-incomplete-provenance to display provenance-override results."
             )
         export_cost = bool(rung.get("export_cost", False))
         window_ok = bool(rung.get("allow_window_change", False))
@@ -2620,11 +2648,12 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
     for row in rows:
         v = [x for x in row["val_bpb"].values() if x is not None]
         h = [x for x in row["heldout_bpb"].values() if x is not None]
-        lines.append(f"== {row['rung']}  ({row['kind']}, vs {row['compare_to'] or '-'}{', export_cost' if row['export_cost'] else ''}) params={row['params_total']:,}" if row['params_total'] is not None else
-                     f"== {row['rung']}  ({row['kind']}, vs {row['compare_to'] or '-'}) params=-")
+        params = f"{row['params_total']:,}" if row["params_total"] is not None else "-"
+        lines.append(f"== {row['rung']}  ({row['kind']}, vs {row['compare_to'] or '-'}{', export_cost' if row['export_cost'] else ''}) params={params}")
         if row.get("failed_seeds"):
             fl = ", ".join(f"{row['rung']} s{sd} {st}" for sd, st in sorted(row["failed_seeds"].items()))
-            lines.append(f"   failed seeds: {len(row['failed_seeds'])} ({fl}); measured seeds: {row['seeds'] or 'none'}")
+            lines.append(f"   failed seeds: {len(row['failed_seeds'])} ({fl}); measured seeds: {row['seeds'] or 'none'}; "
+                         f"a FAILED receipt stays INCOMPLETE until its file <out-dir>/{row['rung']}__s<seed>.json is deleted or rerun")
         lines.append(f"   val bpb      mean={statistics.fmean(v):.4f}  {_fmt_seeds(row['val_bpb'])}" if v else "   val bpb      -")
         name = "/".join(row["heldout_name"])
         lines.append(f"   heldout[{name}] bpb mean={statistics.fmean(h):.4f}  {_fmt_seeds(row['heldout_bpb'])}" if h else "   heldout bpb  -")
@@ -2634,7 +2663,7 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
         if provenance := row.get("lang_macro_disjoint_provenance"):
             status = "scores withheld"
             if provenance["overridden"]:
-                status = "scores provisional" if dm else "provenance override active"
+                status = "scores provenance-override" if dm else "provenance override active"
             lines.append(f"   lang_macro_disjoint {status} (incomplete training provenance for "
                          f"{_format_incomplete_receipts(provenance['receipts'])})")
         rg = [x for x in (row.get("recall_gain_macro") or {}).values() if x is not None]
@@ -2661,7 +2690,7 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
         if dec and (provenance := dec.get("lang_macro_disjoint_provenance")):
             status = "withheld"
             if provenance["overridden"]:
-                status = "provenance override active" if dec["decision"] in ("STALE", "INCOMPARABLE") else "provisional"
+                status = "provenance override active" if dec["decision"] in ("STALE", "INCOMPARABLE") else "provenance-override"
             lines.append(f"   lang_macro_disjoint comparison {status} (incomplete training provenance for "
                          f"{_format_incomplete_receipts(provenance['receipts'])})")
         if dec is None:
@@ -2733,7 +2762,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--metric", choices=("auto", "val", "heldout", "lang_macro", "lang_macro_disjoint", "recall"), default="auto")
     ap.add_argument(
         "--allow-incomplete-provenance", action="store_true",
-        help="with --summarize: display provisional repository-disjoint results from incomplete or legacy provenance",
+        help="with --summarize: display provenance-override repository-disjoint results from incomplete or legacy provenance",
     )
     ap.add_argument(
         "--ignore-code-drift", action="store_true",
