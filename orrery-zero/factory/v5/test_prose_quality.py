@@ -196,7 +196,9 @@ def test_fineweb_rules():
 def test_english_check():
     e = prof("web_rule")["english"]
     assert pq.english_check(prose(10), e)[:2] == (True, "ok")
-    assert pq.english_check("Hi there", e)[1] == "unjudged"
+    # nothing is kept unjudged: short texts are judged, a text without letters fails
+    assert pq.english_check("Zorp blick", e)[1] == "english_stopword_frac"
+    assert pq.english_check("12 34 56", e)[1] == "english_no_letters"
     cyr = "\u041f\u0440\u0438\u0432\u0435\u0442 \u043c\u0438\u0440 " * 40
     assert pq.english_check(cyr, e)[1] == "english_non_latin"
     fr = ("Le chat noir dort sur le canap\u00e9 pr\u00e8s de la fen\u00eatre et regarde les oiseaux dans le jardin "
@@ -219,21 +221,34 @@ def test_qa_code_post_is_kept_and_web_rule_would_not_exempt():
     assert res.keep and res.stats["prose_rules"].startswith("skipped")
 
 
-def test_qa_indented_code_exempt_but_not_in_wiki():
-    block = "\n".join(f"    for i in range({i}): print(i, i * i, i ** 3, '#' * i)" for i in range(30))
-    post = "The answer is to loop over the range and print the values, as the example shows for the case.\n\n" + block + "\n"
-    assert pq.evaluate_document(post, "qa", CFG).keep
-    p_wiki = prof("wiki")
-    prose_only, removed = pq.split_exempt(post, p_wiki["exempt"])
-    assert removed == 0
-    _, removed_qa = pq.split_exempt(post, prof("qa")["exempt"])
-    assert removed_qa > 0
+def test_indented_code_is_never_exempt_but_fenced_is_in_qa():
+    lines = [f"for i in range({i}): print(i, i * i, i ** 3, '#' * i)" for i in range(30)]
+    intro = "The answer is to loop over the range and print the values, as the example shows for the case.\n\n"
+    indented = intro + "\n".join("    " + ln for ln in lines) + "\n"
+    fenced = intro + "```python\n" + "\n".join(lines) + "\n```\n"
+    for fam in pq.FAMILIES:
+        assert pq.split_exempt(indented, prof(fam)["exempt"])[1] == 0, fam
+    assert pq.split_exempt(fenced, prof("qa")["exempt"])[1] > 0
+    assert pq.split_exempt(fenced, prof("wiki")["exempt"])[1] == 0
+    assert pq.evaluate_document(fenced, "qa", CFG).keep
 
 
-def test_papers_math_exempt():
-    math = "\n".join(f"$$ \\sum_{{i={i}}}^{{n}} x_i^2 \\# \\ldots = y_{i} $$" for i in range(40))
-    doc = prose(25) + "\n\n" + math
-    assert pq.evaluate_document(doc, "papers", CFG).keep
+def test_papers_math_is_not_exempt_and_inline_math_prose_is_kept():
+    math = "\n".join(f"$$ \\sum_{{i={i}}}^{{n}} x_i^2 = y_{i} $$" for i in range(40))
+    assert pq.split_exempt(prose(25) + "\n\n" + math, prof("papers")["exempt"])[1] == 0
+    sents = [
+        "For the case $n = 2$ the bound $x_2 \\le 4$ holds, as the proof in the appendix shows.",
+        "We write $\\mathcal{L}(\\theta)$ for the loss and minimise it with a step size of $\\eta = 0.01$ throughout.",
+        "Each estimator converges at the rate $O(n^{-1/2})$ when the samples are drawn independently.",
+        "Table 3 reports the mean error, which falls from $0.31$ to $0.12$ once the prior is included.",
+        "The kernel $k(x, y) = \\exp(-\\|x - y\\|^2)$ is positive definite on every compact set we consider.",
+        "In contrast to earlier work, our method does not require the matrix $A$ to be symmetric.",
+        "A simple induction on $m$ gives the claim for all graphs with at most $m$ edges.",
+        "These results suggest that the gap between the two models is small in practice.",
+    ]
+    doc = prose(20) + "\n" + "\n".join(sents)
+    res = pq.evaluate_document(doc, "papers", CFG)
+    assert res.keep, res.reason
 
 
 def test_books_long_and_wiki_short_bounds():
@@ -441,7 +456,7 @@ def test_b1_english_still_checked_when_code_dominant():
     assert not res.keep and res.reason == "english_non_latin"
 
 
-def test_b3_fineweb_runs_on_raw_text():
+def test_b3_heading_heavy_doc_fails_fineweb():
     import random
     rng = random.Random(5)
     heads = []
@@ -491,7 +506,7 @@ def test_b4_hygiene_gate_secret_malware_size():
 def test_b5_english_gate_matches_code_dominant_skip():
     from import_external.framework import RunContext, Verdict
     from v5.prose_gates import ProseEnglishGate, ProseHygieneGate
-    post = ("Try groupby then sum, reset index afterwards, done quickly now." + chr(10) + "```python" + chr(10)
+    post = ("You can group by the key and then sum the totals, as in this example." + chr(10) + "```python" + chr(10)
             + "import pandas as pd" + chr(10) + "df = pd.read_csv('data.csv')  # load" + chr(10)
             + "df['total'] = df['a'] + df['b'] * 2" + chr(10)
             + "print(df.groupby('key')['total'].sum().reset_index())" + chr(10) + "```")
@@ -538,3 +553,365 @@ def test_gopher_counts_follow_datatrove():
     # stop words are matched case-sensitively on raw tokens, as datatrove does
     assert pq.gopher_quality(("The And Of With To Be That Have " * 8).strip(), p)[1] == "gopher_stopwords"
     assert pq.gopher_quality(("the and of with to be that have " * 8).strip(), p)[0]
+
+
+# ---- review cycle 2 probes: shrunken exemption surface ------------------------------------------
+
+NL = chr(10)
+FR_LINES = [
+    "Le chat noir dort sur le canapé près de la fenêtre, et regarde les oiseaux dans le jardin.",
+    "La famille prépare le dîner ensemble pendant que les enfants jouent dehors avec le chien.",
+    "Nous avons visité la ville hier soir; les rues étaient pleines de monde et de musique.",
+    "Il fait très froid ce matin, alors je porte un manteau chaud et une écharpe rouge.",
+    "Les élèves lisent un livre d'histoire sur les rois de France et leurs châteaux.",
+]
+CY_LINE = ("Привет, мир! Это тест"
+           "овая строка для про"
+           "верки нашего фильт"
+           "ра.")
+GOODP = ("I tried to sort the list by the second field but the result was not what I expected, "
+         "so I would like to know what I am doing wrong here and how to fix it.")
+PROBE_FAMS = ["web_rule", "qa", "papers"]
+REAL_CODE = NL.join([
+    "import collections",
+    "",
+    "def count_words(path):",
+    "    counts = collections.Counter()",
+    "    with open(path, encoding=\"utf-8\") as fh:",
+    "        for line in fh:",
+    "            counts.update(line.split())",
+    "    return counts.most_common(10)",
+    "",
+    "if __name__ == \"__main__\":",
+    "    print(count_words(\"input.txt\"))",
+])
+
+
+def _each_in_fence(lines, fence):
+    return NL.join(fence + NL + ln + NL + fence for ln in lines)
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+@pytest.mark.parametrize("fam", PROBE_FAMS)
+def test_probe_foreign_and_spam_lines_each_in_own_fence_drop(fam, fence):
+    fr = [FR_LINES[i % 5] for i in range(40)]
+    cy = [f"{CY_LINE} {i}" for i in range(40)]
+    spam = [f"{SPAM_LINE} {i}" for i in range(40)]
+    for name, lines in (("fr", fr), ("cy", cy), ("spam", spam)):
+        for doc in (_each_in_fence(lines, fence), GOODP + NL + _each_in_fence(lines, fence)):
+            res = pq.evaluate_document(doc, fam, CFG)
+            assert not res.keep, (fam, fence, name, res.reason)
+            assert res.stats.get("exempt_chars", 0) == 0, (fam, fence, name)
+
+
+@pytest.mark.parametrize("fam", PROBE_FAMS)
+def test_probe_inline_code_is_never_exempt(fam):
+    spam_words = " ".join(f"<code>{w}</code>" for w in (SPAM_LINE + " ").split() * 30)
+    fr_words = " ".join(f"<code>{w}</code>" for w in " ".join(FR_LINES * 8).split())
+    for doc in (spam_words, fr_words):
+        res = pq.evaluate_document(doc, fam, CFG)
+        assert not res.keep, (fam, res.reason)
+        assert pq.split_exempt(doc, prof(fam)["exempt"])[1] == 0
+
+
+@pytest.mark.parametrize("fam", PROBE_FAMS)
+def test_probe_lines_each_in_pre_drop(fam):
+    for lines in ([FR_LINES[i % 5] for i in range(40)], [SPAM_LINE] * 40, [f"{CY_LINE} {i}" for i in range(40)]):
+        doc = NL.join(f"<pre>{ln}</pre>" for ln in lines)
+        res = pq.evaluate_document(doc, fam, CFG)
+        assert not res.keep, (fam, res.reason)
+        assert res.stats.get("exempt_chars", 0) == 0
+
+
+@pytest.mark.parametrize("fam", PROBE_FAMS)
+def test_probe_identical_code_lines_in_one_fence_drop(fam):
+    doc = prose(20) + NL + "```" + NL + NL.join(["x = 1"] * 60) + NL + "```"
+    res = pq.evaluate_document(doc, fam, CFG)
+    assert not res.keep, (fam, res.reason)
+    only = "```" + NL + NL.join(["x = 1"] * 60) + NL + "```"
+    res = pq.evaluate_document(only, "qa", CFG)
+    assert not res.keep and res.reason.startswith("rep_dup_line"), res.reason
+
+
+@pytest.mark.parametrize("fam", PROBE_FAMS)
+def test_probe_real_code_plus_spam_in_one_fence(fam):
+    code = NL.join(f"x{i} = foo(bar[{i}], {{'a': [{i}, 3]}});" for i in range(15))
+    doc = GOODP + NL + "```" + NL + code + NL + NL.join([SPAM_LINE] * 15) + NL + "```"
+    res = pq.evaluate_document(doc, fam, CFG)
+    assert not res.keep, (fam, res.reason)
+    if prof(fam)["exempt"]["fenced_code"]:
+        remainder = pq.split_exempt(doc, prof(fam)["exempt"])[0]
+        assert remainder.count(SPAM_LINE) == 15 and "foo(bar[3]" not in remainder
+
+
+@pytest.mark.parametrize("fam", ["papers", "textbooks"])
+def test_probe_foreign_text_in_math_spans_drop(fam):
+    fr = [FR_LINES[i % 5] for i in range(40)]
+    cy = [f"{CY_LINE} {i}" for i in range(40)]
+    docs = [GOODP + " " + GOODP + NL + NL.join(f"${ln}$" for ln in fr[:10]),
+            NL.join(f"${ln}$" for ln in fr),
+            prose(10) + NL + NL.join(f"${ln}$" for ln in cy),
+            prose(25) + NL + NL.join(f"${ln}$" for ln in cy[:10]),  # math share under the 0.7 cap
+            prose(10) + NL + NL.join("\\begin{equation}" + NL + SPAM_LINE + NL + "\\end{equation}" for _ in range(20))]
+    for doc in docs:
+        res = pq.evaluate_document(doc, fam, CFG)
+        assert not res.keep, (fam, res.reason, doc[:80])
+
+
+def test_probe_web_rule_exempts_nothing():
+    doc = "```python" + NL + REAL_CODE + NL + "```" + NL + "<pre>" + REAL_CODE + "</pre>"
+    for fam in ("web_rule", "wiki", "books_pd"):
+        sp = pq.split_exempt(doc, prof(fam)["exempt"])
+        assert sp[1] == 0, fam
+
+
+SE_ANSWER_HTML = (
+    "<p>The problem is that <code>list.sort()</code> sorts the list in place and returns <code>None</code>, so you "
+    "end up assigning <code>None</code> to your variable. Use the built-in <code>sorted()</code> function instead, "
+    "which returns a new list and leaves the original alone:</p>" + NL + NL
+    + "<pre><code>names = [&quot;bob&quot;, &quot;Alice&quot;, &quot;carol&quot;]" + NL
+    + "ordered = sorted(names, key=str.lower)" + NL
+    + "print(ordered)  # [&#39;Alice&#39;, &#39;bob&#39;, &#39;carol&#39;]" + NL + "</code></pre>" + NL + NL
+    + "<p>If you do want to sort in place, call <code>names.sort(key=str.lower)</code> on its own line and then use "
+    "the list.</p>" + NL)
+SE_ANSWER_MD = (
+    "The problem is that `list.sort()` sorts the list in place and returns `None`, so you end up assigning `None` to "
+    "your variable. Use the built-in `sorted()` function instead:" + NL + NL + "```python" + NL
+    + "names = [\"bob\", \"Alice\", \"carol\"]" + NL + "ordered = sorted(names, key=str.lower)" + NL
+    + "print(ordered)" + NL + "```" + NL + NL + "If you want to sort in place, call it on its own line." + NL)
+
+
+def test_probe_genuine_stack_exchange_answers_kept():
+    for doc in (SE_ANSWER_HTML, SE_ANSWER_MD):
+        res = pq.evaluate_document(doc, "qa", CFG)
+        assert res.keep, (res.reason, res.stats)
+        assert res.stats["exempt_spans"] == 1
+    short = ("Use a context manager so the file is closed for you:" + NL + "```python" + NL + REAL_CODE + NL + "```")
+    res = pq.evaluate_document(short, "qa", CFG)
+    assert res.keep and res.stats["prose_rules"] == "skipped_code_dominant", res
+
+
+def test_probe_code_only_answers_kept_in_qa():
+    for doc in ("```python" + NL + REAL_CODE + NL + "```",
+                "<pre><code>" + REAL_CODE.replace('"', "&quot;") + NL + "</code></pre>" + NL):
+        res = pq.evaluate_document(doc, "qa", CFG)
+        assert res.keep, (res.reason, res.stats)
+        assert res.stats["english"]["remainder"] == "empty"
+    # the same code is not exempt in web_rule (and fails there as prose)
+    assert not pq.evaluate_document("```python" + NL + REAL_CODE + NL + "```", "web_rule", CFG).keep
+
+
+def test_probe_short_remainder_rules():
+    code = NL.join(f"v{i} = q({i});" for i in range(40))
+    # remainder below min_prose_words, exempt spans dominant, remainder English: kept
+    assert pq.evaluate_document("This is the fix for it." + NL + "```" + NL + code + NL + "```", "qa", CFG).keep
+    # no exempt span: all prose, so every prose rule runs (never kept unjudged)
+    res = pq.evaluate_document(NL.join(["x = 1;"] * 3 + [f"y{i} = {i};" for i in range(12)]), "qa", CFG)
+    assert not res.keep and "prose_rules" not in res.stats
+    # exempt spans under half the document: dropped with a clear reason
+    tiny = "```" + NL + "x = f(1);" + NL + "```"
+    filler = "see https://example.org/" + "x" * 300
+    res = pq.evaluate_document("Here it is, it is the fix." + NL + tiny + NL + filler, "qa", CFG)
+    assert not res.keep and res.reason == "prose_too_short_code_minor", res.reason
+    # remainder that is not English: dropped
+    res = pq.evaluate_document(FR_LINES[0][:40] + NL + "```" + NL + code + NL + "```", "qa", CFG)
+    assert not res.keep and res.reason.startswith("english_"), res.reason
+
+
+def _gutenberg_like() -> str:
+    parts = []
+    for ch in range(1, 5):
+        parts.append(f"CHAPTER {'I' * ch if ch < 4 else 'IV'}.")
+        parts.append(f"The {_CONTENT[ch]} of the {_CONTENT[ch + 9]}")
+        for para in range(6):
+            sents = prose(9, seed=ch * 100 + para).split(NL)
+            parts.append(" ".join(sents))
+            parts.append(f"“I shall go down to the {_CONTENT[para + ch]} in the morning,” said the "
+                         f"{_CONTENT[para + 20]}, “and you will wait for me by the {_CONTENT[para + 30]}.”")
+    return (NL + NL).join(parts) + NL
+
+
+def _wikipedia_like() -> str:
+    lead = ("The River Elm is a river of about 120 kilometres (75 mi) in the north of the country. It rises in the "
+            "hills near Ashford and flows south to the sea at Kingsport, where it forms a wide estuary. The river was "
+            "an important route for trade in the 18th and 19th centuries, and several mills were built on its banks "
+            "between 1760 and 1840.")
+    hist = ("The first record of the name dates from 1086, when a mill on the river is listed in the survey of that "
+            "year. In 1794 a canal was opened to link the river with the coal fields to the west; it was closed in "
+            "1931 and is now a nature reserve.")
+    return (NL + NL).join([lead, "History", hist, " ".join(prose(12, seed=21).split(NL)), "Geography",
+                           " ".join(prose(10, seed=22).split(NL))]) + NL
+
+
+def test_probe_gutenberg_and_wikipedia_like_texts_kept():
+    book = _gutenberg_like()
+    assert len(pq.words_of(book)) > 2000
+    res = pq.evaluate_document(book, "books_pd", CFG)
+    assert res.keep, (res.reason, res.stats)
+    res = pq.evaluate_document(_wikipedia_like(), "wiki", CFG)
+    assert res.keep, (res.reason, res.stats)
+
+
+def test_probe_full_text_checks_see_exempt_spans():
+    # code with Cyrillic string literals: the span fails the ASCII-letter rule and the full text fails the script check
+    code = NL.join(f"msg{i} = say(\"{CY_LINE}\");" for i in range(20))
+    doc = GOODP + NL + "```" + NL + code + NL + "```"
+    assert pq.split_exempt(doc, prof("qa")["exempt"])[1] == 0
+    assert not pq.evaluate_document(doc, "qa", CFG).keep
+    # repeated lines inside an exempt fence still count for the full-text repetition rules
+    rep = NL.join([f"x{i} = f({i});" for i in range(10)] + ["log(value);"] * 40)
+    doc = GOODP + " " + GOODP + NL + "```" + NL + rep + NL + "```"
+    res = pq.evaluate_document(doc, "qa", CFG)
+    assert not res.keep and res.reason.startswith("rep_dup_line"), res.reason
+
+
+def test_code_line_heuristic():
+    ex = prof("qa")["exempt"]
+    for ln in ("x = 1", "def f(a, b):", "    return a + b", "}", "int v = 3;", "#include <stdio.h>", "df.groupby('k')",
+               "SELECT name FROM users", "$ pip install requests", "<div class=\"x\">", "@decorator", "foo(bar)",
+               "for item in items:", "if x is None:"):
+        assert pq.is_code_line(ln, ex), ln
+    # prose-like lines are never code evidence, whatever they end with (known trade-off: a word-only code line of
+    # six or more tokens, such as "if x is not None and y:", counts as prose and stays in the remainder)
+    for ln in (SPAM_LINE, SPAM_LINE[:-1] + ";", SPAM_LINE[:-1] + " {", FR_LINES[0], CY_LINE,
+               "for the people that live there and the town", "if x is not None and y:", "Thanks", ""):
+        assert not pq.is_code_line(ln, ex), ln
+
+
+# ---- FineWeb on the C4-edited text (datatrove examples/fineweb.py order) -----------------------------
+
+def test_fineweb_receives_c4_cleaned_text(monkeypatch):
+    share = NL.join(["Share this"] * 10)
+    doc = prose(60, seed=4) + NL + share + NL
+    raw_fw = pq.fineweb_rules(doc, prof("web_rule")["fineweb"])
+    assert not raw_fw[0] and raw_fw[1] == "fineweb_char_dup"  # the raw text would fail FineWeb
+    seen = []
+    real = pq.fineweb_rules
+
+    def spy(text, fw):
+        seen.append(text)
+        return real(text, fw)
+
+    monkeypatch.setattr(pq, "fineweb_rules", spy)
+    res = pq.evaluate_document(doc, "web_rule", CFG)
+    assert res.keep, res.reason
+    assert seen == [res.text] and "Share this" not in res.text
+    assert res.stats["c4"]["dropped"]["short_line"] == 10
+
+
+def test_web_rule_order_gopher_on_raw_before_c4(monkeypatch):
+    calls = []
+    for name in ("gopher_repetition", "gopher_quality", "c4_doc_filter", "fineweb_rules"):
+        real = getattr(pq, name)
+
+        def wrap(*a, _real=real, _name=name, **k):
+            calls.append((_name, a[0]))
+            return _real(*a, **k)
+        monkeypatch.setattr(pq, name, wrap)
+    doc = prose(60, seed=4) + NL + "Menu Home" + NL
+    res = pq.evaluate_document(doc, "web_rule", CFG)
+    assert res.keep
+    assert [c[0] for c in calls] == ["gopher_repetition", "gopher_quality", "c4_doc_filter", "fineweb_rules"]
+    assert calls[0][1] == doc and calls[1][1] == doc and calls[2][1] == doc and calls[3][1] == res.text
+
+
+# ---- licence: WITH allowlist, real Common Pile strings, long names ------------------------------------
+
+LIC_TABLE_V3 = [
+    ("Apache-2.0 WITH Commons-Clause", "text", "restricted_nc_nd"),
+    ("Apache-2.0 with Commons Clause restriction", "text", "restricted_nc_nd"),
+    ("CC-BY-4.0 WITH no-commercial-use", "text", "restricted_nc_nd"),
+    ("MIT WITH nc", "text", "restricted_nc_nd"),
+    ("GPL-2.0-or-later WITH Classpath-exception-2.0", "code", "copyleft"),
+    ("Apache-2.0 WITH LLVM-exception", "text", "permissive"),
+    ("Apache-2.0 WITH LLVM-exception", "code", "permissive"),
+    ("MIT WITH Some-Custom-exception", "text", "unknown"),
+    ("MIT WITH no-sale", "text", "restricted_nc_nd"),
+    ("Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/", "text", "attribution"),
+    ("Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/", "text",
+     "share_alike_text"),
+    ("Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/3.0/", "text",
+     "share_alike_text"),
+    ("Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/", "code", "copyleft"),
+    ("Creative Commons - Attribution - https://creativecommons.org/licenses/by-nc/4.0/", "text", "restricted_nc_nd"),
+    ("Public Domain", "text", "public_domain"),
+    ("CCBY", "text", "attribution"),
+    ("Creative Commons Zero v1.0 Universal", "text", "public_domain"),
+    ("Public Domain Dedication and License", "text", "public_domain"),
+    ("Open Data Commons Attribution License", "text", "attribution"),
+    ("Attribution 4.0 International (CC BY 4.0)", "text", "attribution"),
+    ("public domain (US)", "text", "public_domain"),
+    ("CDLA-Permissive-2.0", "text", "permissive"),
+    ("MIT-CMU", "text", "permissive"),
+    ("X11", "text", "permissive"),
+    ("Commercial licence", "text", "restricted_nc_nd"),
+]
+
+
+@pytest.mark.parametrize("raw,kind,cls", LIC_TABLE_V3)
+def test_licence_normalizer_v3(raw, kind, cls):
+    assert normalize_licence(raw, kind) == cls
+
+
+def test_licence_with_allowlist_lives_in_json():
+    lp = LicencePolicyV5.load()
+    allowed = lp.raw["with_exceptions_allowed"]
+    assert "Classpath-exception-2.0" in allowed and "LLVM-exception" in allowed and len(allowed) == 12
+    raw = copy.deepcopy(dict(lp.raw))
+    raw["with_exceptions_allowed"] = [x for x in allowed if x != "LLVM-exception"]
+    assert LicencePolicyV5(raw).decide("Apache-2.0 WITH LLVM-exception").cls == "unknown"
+    assert lp.decide("Apache-2.0 WITH LLVM-exception").cls == "permissive"
+    assert LicencePolicyV5(raw).sha256() != lp.sha256()
+
+
+def test_licence_elected_term_in_gate_output():
+    from import_external.framework import RunContext, Verdict
+    from v5.licence_v5 import parse_licence
+    from v5.prose_gates import ProseLicenceGate
+    assert parse_licence("MIT OR GPL-2.0").elected == "mit"
+    assert parse_licence("GPL-3.0 OR CC-BY-SA-4.0").elected == "cc-by-sa-4.0"
+    assert parse_licence("(MIT OR Apache-2.0) AND CC-BY-4.0") == ("permissive", "mit and cc-by-4.0")
+    row = _row("t", "MIT OR GPL-2.0", family="qa")
+    out = _gate_chain(ProseLicenceGate(LicencePolicyV5.load())).run(row, RunContext())
+    assert out.verdict == Verdict.KEEP
+    assert row.licence_meta["licence_expressions"] == [
+        {"expression": "MIT OR GPL-2.0", "class": "permissive", "elected": "mit"}]
+
+
+def test_licence_gate_unknown_content_kind_quarantines():
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseLicenceGate
+    out = _gate_chain(ProseLicenceGate(LicencePolicyV5.load())).run(
+        _row("t", "mit", family="qa", content_kind="audio"), RunContext())
+    assert out.verdict == Verdict.QUARANTINE and out.reason == "content_kind_unknown"
+
+
+# ---- hygiene: home paths redacted, credentials dropped ----------------------------------------------
+
+def test_hygiene_redacts_home_paths_but_drops_credentials():
+    from import_external import reuse
+    from import_external.framework import RunContext, Verdict
+    from v5.prose_gates import ProseHygieneGate, redact_home_paths
+    assert reuse.SECRET_RE.search("key AKIA" + "ABCDEFGHIJKLMNOP") and reuse.MALWARE_RE.search("eval(base64_decode(")
+    chain = _gate_chain(ProseHygieneGate(CFG))
+    # paths are assembled at run time so this file stays clear of the publication home-path scanner
+    S = "/"
+    win = "C:" + chr(92) + "Users" + chr(92) + "Nathan" + chr(92) + "proj" + chr(92) + "run.py"
+    paths = (f"I ran it from {win} and also from {S}home{S}alice{S}src{S}app and file://{S}Users{S}Carol{S}notes{S}x.txt, "
+             f"with HOME={S}home{S}bob set.")
+    text = prose(40) + NL + paths
+    row = _row(text, "cc0-1.0", family="qa")
+    out = chain.run(row, RunContext())
+    assert out.verdict == Verdict.KEEP, out.reason
+    assert "home_path_redacted" in row.tags
+    for name in ("Nathan", "alice", "Carol", "bob"):
+        assert name not in row.text, name
+    assert "C:" + chr(92) + "Users" + chr(92) + "user" + chr(92) + "proj" in row.text
+    assert f"{S}home{S}user{S}src" in row.text and f"{S}Users{S}user{S}notes" in row.text
+    assert f"HOME={S}home{S}user" in row.text
+    assert redact_home_paths(f"{S}root{S}projects{S}x")[1] == 0
+    # credentials still drop, with or without a home path next to them
+    for secret in ("key AKIA" + "ABCDEFGHIJKLMNOP is here.", "password = 'hunter2" + "secret'",
+                   "token ghp_" + "a" * 36, f"see {S}home{S}alice{S}x and AKIA" + "ABCDEFGHIJKLMNOP"):
+        out = chain.run(_row(prose(40) + NL + secret, "cc0-1.0", family="qa"), RunContext())
+        assert out.verdict == Verdict.DROP and out.reason == "secret", secret

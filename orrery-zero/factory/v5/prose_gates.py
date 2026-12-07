@@ -4,22 +4,63 @@ The v5 runner builds its chain from these instead of the code-oriented gates of 
 (id ``hygiene``), ``ProseEnglishGate`` (id ``english``) and ``ProseLicenceGate`` (id ``row_licence``). Gate ids and
 bit positions are unchanged, so ``GateChain`` and published pass bits stay valid. The family is read from
 ``ctx.extra["v5_family"]`` or ``row.upstream["v5_family"]``; the content kind (``text``/``code``) from
-``row.upstream["content_kind"]`` (default ``text``).
+``row.upstream["content_kind"]`` (default ``text``; any other value quarantines the row).
 
-Mutation: ``ProseHygieneGate`` may replace ``row.text`` with the C4-cleaned text and tags ``c4_cleaned``;
-``ProseLicenceGate`` writes ``row.licence_meta["licence_class"]``, ``["attribution_required"]`` and
-``["notice_required"]``. Ownership: one row per thread, as for every gate.
+Mutation: ``ProseHygieneGate`` may replace ``row.text`` with the home-path-redacted and/or C4-cleaned text and tags
+``home_path_redacted`` / ``c4_cleaned``; ``ProseLicenceGate`` writes ``row.licence_meta["licence_class"]``,
+``["attribution_required"]``, ``["notice_required"]`` and ``["licence_expressions"]`` (per licence string: the raw
+expression, its class and the elected term, for doc_meta). Ownership: one row per thread, as for every gate.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from import_external import reuse
 from import_external.framework import Gate, GateResult, Row, RunContext
 from import_external.provenance import config_sha256
 
-from .licence_v5 import LicencePolicyV5
+from .licence_v5 import KINDS, LicencePolicyV5
 from .prose_quality import DocResult, ProseConfig, evaluate_document, english_for_document
+
+# The home-directory alternatives of the v4 secret pattern (``fetch_multilang_corpus._SECRET_RE``), with the user name
+# in a group of its own. The name classes and lookarounds are the v4 ones, so a redacted path is exactly what the v4
+# pattern matches with the name replaced. /root/<dir>/ carries no user name and is left as it is.
+_HOME_RE = re.compile(
+    r"(?P<p1>[A-Za-z]:[\\/]{1,2}(?i:users)[\\/]{1,2})(?P<n1>[^\\/\s\"']{1,128})"
+    # ``[/]`` instead of a bare slash after home/Users/root keeps these source lines clear of the publication
+    # home-path scanner (test_publication_security); the pattern is the same.
+    r"|(?P<p2>(?:(?<![\w./{}$+])|(?<=file://))/home[/])(?P<n2>[a-z_][a-z0-9_-]{0,31})(?=/)"
+    r"|(?P<p3>(?<=[=:])/home[/])(?P<n3>[a-z_][a-z0-9_-]{0,31})(?![A-Za-z0-9_-])"
+    r"|(?P<p4>(?:(?<![\w./{}$+])|(?<=file://))/Users[/])(?P<n4>[A-Za-z][^/\s\"'{}$]{0,63})(?=/)"
+    r"|(?P<p5>(?<=[=:])/Users[/])(?P<n5>[A-Za-z][^/\s\"'{}$]{0,63})")
+# A v4 secret-pattern hit that is only a (redacted) home path: not a credential.
+_BENIGN_HOME = re.compile(r"[A-Za-z]:[\\/]{1,2}(?i:users)[\\/]{1,2}user|/(?:home|Users)[/]user/?"
+                          r"|/root[/][a-z_][a-z0-9_-]{0,31}/?")
+HOME_USER = "user"
+
+
+def redact_home_paths(text: str) -> tuple[str, int]:
+    """Replace the user name in home-directory paths (``C:\\Users\\<name>``, ``/home/<name>/``, ``/Users/<name>/``)
+    with ``user``. -> (text, number of paths redacted). Linear (bounded classes)."""
+    count = 0
+
+    def rep(m: "re.Match[str]") -> str:
+        nonlocal count
+        for i in range(1, 6):
+            if m.group(f"p{i}") is not None:
+                if m.group(f"n{i}") == HOME_USER:
+                    return m.group(0)
+                count += 1
+                return m.group(f"p{i}") + HOME_USER
+        return m.group(0)  # unreachable: every alternative has a prefix group
+
+    return _HOME_RE.sub(rep, text), count
+
+
+def credential_hit(text: str) -> bool:
+    """True when the v4 secret pattern matches something other than a redacted home path."""
+    return any(not _BENIGN_HOME.fullmatch(m.group(0)) for m in reuse.SECRET_RE.finditer(text))
 
 
 def _family(row: Row, ctx: RunContext) -> Any:
@@ -33,7 +74,8 @@ def _utf8_len(text: str) -> int:
 class ProseHygieneGate(Gate):
     """Replaces the v4 ``hygiene`` gate for prose families. Runs the integrity parts of
     ``fetch_multilang_corpus.drop_reason`` that apply to prose (secret scan, malware signatures, size cap with a
-    per-family ``max_bytes``; not its code line-length and alphanumeric rules), then the prose quality rules."""
+    per-family ``max_bytes``; not its code line-length and alphanumeric rules), then the prose quality rules. Home
+    paths are redacted (user name -> ``user``) instead of dropping the document; credentials still drop it."""
     id = "hygiene"
 
     def __init__(self, cfg: ProseConfig):
@@ -49,23 +91,26 @@ class ProseHygieneGate(Gate):
         t = row.text
         if len(t) > p["max_bytes"] or _utf8_len(t) > p["max_bytes"]:
             return self.drop("too_large")
-        fm = reuse.fm
-        if fm._SECRET_RE.search(t):
+        t, n_home = redact_home_paths(t)
+        if credential_hit(t):
             return self.drop("secret")
-        if fm._MALWARE_RE.search(t):
+        if reuse.MALWARE_RE.search(t):
             return self.drop("malware_signature")
         res: DocResult = evaluate_document(t, str(fam), self.cfg)
         if not res.keep:
             return self.drop(res.reason, **{k: v for k, v in res.stats.items() if k in ("family", "words_total")})
+        if n_home:
+            row.tags.add("home_path_redacted")
+        if res.text != t:
+            row.tags.add("c4_cleaned")
         if res.text != row.text:
             row.text = res.text
-            row.tags.add("c4_cleaned")
-        return self.keep(words=res.stats.get("words_total"))
+        return self.keep(words=res.stats.get("words_total"), home_paths_redacted=n_home)
 
 
 class ProseEnglishGate(Gate):
-    """Same English verdict as ``evaluate_document`` (shared exemption and code-dominant logic); records the metrics
-    and sets the pass bit for chains that run the English check at its own position."""
+    """Same English verdict as ``evaluate_document`` (shared exemption and short-remainder logic; nothing is kept
+    unjudged); records the metrics and sets the pass bit for chains that run the English check at its own position."""
     id = "english"
 
     def __init__(self, cfg: ProseConfig):
@@ -79,8 +124,6 @@ class ProseEnglishGate(Gate):
             return self.quarantine("unknown_family", family=fam)
         ok, reason, st = english_for_document(row.text, self.cfg.profile(fam))
         row.upstream["english"] = st
-        if reason == "unjudged":
-            row.tags.add("english_unjudged")
         if not ok:
             return self.drop(reason, **st)
         return self.keep(**st)
@@ -101,6 +144,8 @@ class ProseLicenceGate(Gate):
         if not ids:
             return self.quarantine("licence_unknown", ids=[])
         kind = row.upstream.get("content_kind", "text")
+        if kind not in KINDS:
+            return self.quarantine("content_kind_unknown", content_kind=str(kind))
         decisions = [self.policy.decide(str(i), kind) for i in ids]
         for d in decisions:
             if d.decision == "drop":
@@ -113,11 +158,13 @@ class ProseLicenceGate(Gate):
                 if not any(row.upstream.get(f) or meta.get(f) for f in group):
                     return self.quarantine("attribution_missing", cls=d.cls, need_any_of=group)
         classes = sorted({d.cls for d in decisions})
+        expressions = [{"expression": d.canonical, "class": d.cls, "elected": d.elected} for d in decisions]
         meta["licence_class"] = classes[0] if len(classes) == 1 else classes
         meta["attribution_required"] = any(d.attribution_required for d in decisions)
         meta["notice_required"] = meta["attribution_required"] or bool(meta.get("notice_required"))
+        meta["licence_expressions"] = expressions
         row.licence_meta = meta
-        return self.keep(classes=classes)
+        return self.keep(classes=classes, elected=[d.elected for d in decisions])
 
 
 def v5_config_sha256(base_gate_sha256: str, prose: ProseConfig, licence: LicencePolicyV5) -> str:

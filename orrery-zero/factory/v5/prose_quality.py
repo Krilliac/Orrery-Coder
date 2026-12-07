@@ -21,24 +21,37 @@ Sources (checked against huggingface/datatrove main, src/datatrove/pipeline/filt
     dropped when a surviving line has "lorem ipsum" or "{" or when fewer than 5 sentences remain; Wikipedia-style
     citation markers ([1], [edit], [citation needed]) are removed. The terminal-punctuation line filter exists
     (``filter_terminal_punct``) but is OFF for web_rule, exactly as datatrove examples/fineweb.py runs
-    ``C4QualityFilter(filter_no_terminal_punct=False)``. Sentence counting uses a regex, not nltk (UNCONFIRMED
-    deviation). ``min_kept_line_frac`` is own.
+    ``C4QualityFilter(filter_no_terminal_punct=False)``. Like datatrove, the filter rewrites the document to the
+    kept lines. Sentence counting uses a regex, not nltk (UNCONFIRMED deviation). ``min_kept_line_frac`` is own.
   * FineWeb heuristics (Penedo et al. 2024, datatrove ``FineWebQualityFilter``): line ends with a TERMINAL_PUNCTUATION
     character (the 159-entry set from datatrove ``utils/text.py``, stored in the config) >= 0.12 of lines; lines of
-    <= 30 chars at most 0.67; duplicate-line chars over ``len(text without "
-")`` at most 0.01; newlines per word
-    at most 0.3. They run on the raw document, not on the C4-cleaned text, so they can fire.
+    <= 30 chars at most 0.67; duplicate-line chars over the text length without newline characters at most 0.01;
+    newlines per word at most 0.3.
+  * Order for web_rule, as datatrove examples/fineweb.py (the model-based LanguageFilter replaced by the rule-based
+    English check): English, GopherRepetition and GopherQuality on the raw text, then C4 (which edits the text),
+    then FineWeb on the C4-edited text.
   * Own (chosen here, not published): every threshold of the non-web profiles (wiki, books_pd, textbooks, papers,
-    qa), all ``english`` thresholds, the per-family ``max_bytes``, and the code-exemption sanity limits.
+    qa), all ``english`` thresholds, the per-family ``max_bytes``, and every ``exempt`` setting.
 
-Code/math exemption: fenced code (a fence must start a line and have a matching closing fence; an unclosed fence
-exempts nothing), <pre>/<code> HTML, optionally indented blocks and math spans are removed before the prose ratios
-run, but only spans that look like code: no line over ``max_line_len``, a symbol fraction of at least
-``min_symbol_frac`` (not for math) and, below ``strong_symbol_frac`` symbols, an English stop-word fraction of at most ``max_stopword_frac`` (so prose or
-foreign text wrapped in a fence is not exempt). Wiki and books_pd have no exemption at all. The exempt share of a
-document is capped per family (``max_exempt_frac``). When fewer than ``min_prose_words`` prose words remain the
-Gopher/repetition/FineWeb ratios are skipped but the English check still runs on the prose (Latin/ASCII fractions
-only, from ``dominant_min_letters`` letters).
+Code exemption (qa, textbooks, papers only; web_rule, wiki and books_pd exempt nothing). A span is a candidate only
+when it is a closed fenced block (an opener of three or more backticks or tildes at a line start, closed by a line of
+the same character with at least as many marks) or a ``<pre>`` element. Inline ``<code>``, indented blocks and math
+are never exempt. A candidate is exempt only with positive code evidence, measured on its content lines (the fence
+lines and the ``<pre>``/``<code>`` tags are excluded from every statistic): no line over ``max_line_len``; at least
+``min_code_line_frac`` of its non-blank lines match the code-line heuristic (``is_code_line``); at least
+``min_ascii_letter_frac`` of its letters ASCII. Inside an exempt span, lines that read as prose (``is_prose_line``)
+are not exempt: they stay in the prose remainder and are judged with it. The exempt share of a document is capped per
+family (``max_exempt_frac``).
+
+Checks on the FULL text (exempt spans included), for every family: the Latin-script and ASCII fractions of the
+English check and the Gopher line and paragraph repetition rules. The prose remainder (the text outside exempt spans)
+gets the English stop-word check, Gopher quality and the full Gopher repetition (with n-grams). There is no
+"unjudged = keep": when a document with exempt spans has a remainder of fewer than ``min_prose_words`` words, it is
+kept only when exempt spans cover at least ``code_dominant_min_frac`` of its characters and the remainder is empty
+(no alphabetic token) or passes the Latin/ASCII fractions and the English stop-word floor of the qa profile
+(``remainder_min_stopword_frac``, taken from ``families.qa.english.min_stopword_frac`` at load); otherwise it is
+dropped (``prose_too_short_code_minor`` or an ``english_*`` reason). A document without exempt spans is all prose and
+always gets every prose rule (Gopher ``min_words`` is its length floor).
 
 Ownership: ``ProseConfig`` is immutable after load (cached profiles must not be mutated); all functions are
 thread-safe and allocate per call. Complexity: linear in text size plus O(words * 9) n-gram scans.
@@ -47,6 +60,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import html
 import json
 import re
 from collections import Counter
@@ -56,7 +70,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
 SCHEMA = "orrery-prose-quality-v1"
-RULES_VERSION = "prose-quality-2.0.0"
+RULES_VERSION = "prose-quality-3.0.0"
 
 FAMILIES = ("web_rule", "wiki", "books_pd", "textbooks", "papers", "qa")
 
@@ -93,8 +107,13 @@ class ProseConfig:
     _profiles: dict[str, dict[str, Any]] = field(init=False, repr=False, default_factory=dict)
 
     def __post_init__(self) -> None:
+        qa = self.raw["families"].get("qa")
+        qa_floor = _merge(self.raw["base"], qa)["english"]["min_stopword_frac"] if qa is not None else None
         for fam, over in self.raw["families"].items():
             p = _merge(self.raw["base"], over)
+            # derived at load (from raw, so covered by sha256): the lenient floor for a short prose remainder
+            p["exempt"]["remainder_min_stopword_frac"] = (qa_floor if qa_floor is not None
+                                                          else p["english"]["min_stopword_frac"])
             self._profiles[fam] = p
 
     @classmethod
@@ -118,7 +137,7 @@ class ProseConfig:
 
 # --------------------------------------------------------------------------- tokenisation
 
-_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~\u2026\u2013\u2014\u2018\u2019\u201c\u201d")
+_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~…–—‘’“”")
 
 
 def words_of(text: str) -> list[str]:
@@ -126,34 +145,73 @@ def words_of(text: str) -> list[str]:
     return [w for w in text.split() if not all(c in _PUNCT for c in w)]
 
 
-def _lines(text: str) -> list[str]:
-    return [ln for ln in text.split("\n") if ln.strip()]
+def _alpha_tokens(text: str) -> list[str]:
+    """Lower-cased whitespace tokens, edge punctuation stripped, that start with a letter (English stop-word stats)."""
+    return [t for t in (w.lower().strip("\"'.,;:!?()[]{}") for w in text.split()) if t and t[0].isalpha()]
 
 
-# --------------------------------------------------------------------------- exemptions
+# --------------------------------------------------------------------------- code exemption
 
-_HTML_CODE = re.compile(r"<(pre|code)\b[^>]*>[\s\S]{0,50000}?</\1\s*>", re.I)
-_MATH_BLOCK = re.compile(r"\$\$[\s\S]{0,20000}?\$\$|\\begin\{[a-zA-Z*]+\}[\s\S]{0,20000}?\\end\{[a-zA-Z*]+\}|"
-                         r"\\\[[\s\S]{0,20000}?\\\]")
-_MATH_INLINE = re.compile(r"\$[^$\n]{1,200}\$")
 _FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*$")
+_PRE_TAG = re.compile(r"<pre\b[^>]{0,500}>|</pre\s*>", re.I)
+_CODE_OPEN = re.compile(r"^\s*<code\b[^>]{0,500}>", re.I)
+_CODE_CLOSE = re.compile(r"</code\s*>\s*$", re.I)
+
+# Small multi-language keyword list (own). Lower-case keywords match case-sensitively, so a prose line starting
+# with "If" or "For" is not a hit; SQL keywords are upper case.
+_CODE_KEYWORDS = (
+    "def class return import from if elif else for foreach while do switch case break continue try except catch "
+    "finally raise throw function func fn var let const val public private protected static void int char float "
+    "double long short bool boolean unsigned signed struct enum typedef using namespace package async await yield "
+    "lambda assert pass print echo SELECT INSERT UPDATE DELETE CREATE ALTER DROP WITH FROM WHERE JOIN"
+).split()
+_CODE_START = re.compile(
+    r"^\s*(?:"
+    r"(?:" + "|".join(_CODE_KEYWORDS) + r")(?:$|[\s(:;{])"  # keyword
+    r"|#\s*(?:include|define|ifn?def|endif|pragma|import)\b|@[A-Za-z_]\w*"  # preprocessor / decorator
+    r"|\$\s+\S"  # shell prompt
+    r"|</?[A-Za-z][\w:-]*(?:[\s/>]|$)"  # markup tag
+    r"|[A-Za-z_$][\w$]*(?:(?:\.|->|::)[A-Za-z_$][\w$]*)*"  # identifier (dotted) followed by
+    r"(?:\(|\[|\.[A-Za-z_]|->|::|\s*(?:[-+*/%|&^]|<<|>>|:)?=(?!=))"  # ( [ . -> :: or an assignment
+    r")")
+_CODE_END = (";", "{", "}", ":", ")", "(", "[", "]", ",", ">")
+_EDGE_PUNCT = "\"'.,;:!?()[]{}<>"
 
 
-def _span_ok(span: str, ex: Mapping[str, Any], *, symbols: bool) -> bool:
-    """Code sanity for an exempt candidate: line length, symbol density, and not English-prose-like."""
-    if max(len(ln) for ln in span.split("\n")) > ex["max_line_len"]:
+def is_prose_line(line: str, ex: Mapping[str, Any]) -> bool:
+    """A sentence-like line: at least ``prose_line_min_tokens`` tokens of which at least ``prose_line_min_alpha_frac``
+    are purely alphabetic once edge punctuation is stripped (Unicode letters count, so foreign prose is prose)."""
+    toks = line.split()
+    if len(toks) < ex["prose_line_min_tokens"]:
         return False
-    chars = [c for c in span if not c.isspace()]
-    if not chars:
+    alpha = sum(1 for t in toks if t.strip(_EDGE_PUNCT).isalpha())
+    return alpha >= ex["prose_line_min_alpha_frac"] * len(toks)
+
+
+def is_code_line(line: str, ex: Mapping[str, Any]) -> bool:
+    """Positive code evidence for one line: not prose-like, and either starts like code (keyword, preprocessor,
+    decorator, shell prompt, markup tag, identifier followed by ``( [ . -> ::`` or an assignment) or ends with one of
+    ``; { } : ) ( [ ] , >``."""
+    s = line.strip()
+    if not s or is_prose_line(s, ex):
         return False
-    if symbols and sum(1 for c in chars if not c.isalnum()) / len(chars) < ex["min_symbol_frac"]:
-        return False
-    if symbols and sum(1 for c in chars if not c.isalnum()) / len(chars) >= ex["strong_symbol_frac"]:
-        return True  # dense symbols: code regardless of keywords such as "for"/"in" that are also stop words
-    toks = [t for t in (w.lower().strip("\"'.,;:!?()[]{}") for w in span.split()) if t and t[0].isalpha()]
-    if toks and sum(1 for t in toks if t in ENGLISH_STOP_WORDS) / len(toks) > ex["max_stopword_frac"]:
-        return False
-    return True
+    return bool(_CODE_START.match(s)) or s.endswith(_CODE_END)
+
+
+def _code_span(content: list[str], ex: Mapping[str, Any]) -> Optional[list[bool]]:
+    """Judge the content lines of a candidate span. -> None when the span is not exempt, else a per-line mask
+    (True = exempt; prose-like lines are False and stay in the prose remainder)."""
+    nonblank = [ln for ln in content if ln.strip()]
+    if not nonblank:
+        return None
+    if max(len(ln) for ln in nonblank) > ex["max_line_len"]:
+        return None
+    if sum(1 for ln in nonblank if is_code_line(ln, ex)) < ex["min_code_line_frac"] * len(nonblank):
+        return None
+    letters = [c for ln in nonblank for c in ln if c.isalpha()]
+    if not letters or sum(1 for c in letters if c < "\u0080") < ex["min_ascii_letter_frac"] * len(letters):
+        return None
+    return [not (ln.strip() and is_prose_line(ln, ex)) for ln in content]
 
 
 def _fenced_spans(lines: list[str]) -> list[tuple[int, int]]:
@@ -189,70 +247,67 @@ def _fenced_spans(lines: list[str]) -> list[tuple[int, int]]:
     return spans
 
 
-def _strip_indented_blocks(text: str, ex: Mapping[str, Any]) -> tuple[str, int]:
-    """Remove runs of >= 2 indented (4 spaces or a tab) non-blank lines that pass the code sanity check."""
-    lines = text.split("\n")
-    out: list[str] = []
-    removed = 0
-    i, n = 0, len(lines)
-
-    def indented(s: str) -> bool:
-        return s.startswith("    ") or s.startswith("\t")
-
-    while i < n:
-        if indented(lines[i]) and lines[i].strip():
-            j = last = i
-            while j < n and ((indented(lines[j]) and lines[j].strip()) or not lines[j].strip()):
-                if lines[j].strip():
-                    last = j
-                j += 1
-            block = lines[i:last + 1]
-            if sum(1 for k in block if k.strip()) >= 2 and _span_ok("\n".join(block), ex, symbols=True):
-                removed += sum(len(k) + 1 for k in block)
-                out.append("")
-                i = last + 1
-                continue
-        out.append(lines[i])
-        i += 1
-    return "\n".join(out), removed
+def _pre_spans(text: str) -> list[tuple[int, int, int, int]]:
+    """(open_start, open_end, close_start, close_end) of <pre> elements, pairing each opener with the next closer.
+    Openers inside an open element are ignored; an unclosed opener contributes nothing. O(len(text))."""
+    out: list[tuple[int, int, int, int]] = []
+    open_m: Optional[re.Match[str]] = None
+    for m in _PRE_TAG.finditer(text):
+        if m.group(0)[1] != "/":
+            if open_m is None:
+                open_m = m
+        elif open_m is not None:
+            out.append((open_m.start(), open_m.end(), m.start(), m.end()))
+            open_m = None
+    return out
 
 
-def split_exempt(text: str, ex: Mapping[str, Any]) -> tuple[str, int]:
-    """-> (prose with validated code/math spans removed, chars removed)."""
+class ExemptSplit(NamedTuple):
+    prose: str  # the text outside exempt spans (prose-like lines of exempt spans included)
+    exempt_chars: int  # characters removed (fence lines, tags and exempt content lines)
+    spans: int  # number of exempt spans
+
+
+def split_exempt(text: str, ex: Mapping[str, Any]) -> ExemptSplit:
+    """Remove exempt code spans (see the module docstring)."""
     cur = text
     removed = 0
+    spans = 0
     if ex.get("fenced_code") and ("```" in cur or "~~~" in cur):
         lines = cur.split("\n")
         keep = [True] * len(lines)
         for a, b in _fenced_spans(lines):
-            span = "\n".join(lines[a:b + 1])
-            if _span_ok(span, ex, symbols=True):
-                removed += len(span) + 1
-                for k in range(a, b + 1):
-                    keep[k] = False
+            mask = _code_span(lines[a + 1:b], ex)
+            if mask is None:
+                continue
+            spans += 1
+            for k in (a, b):
+                keep[k] = False
+                removed += len(lines[k]) + 1
+            for off, exempt in enumerate(mask):
+                if exempt:
+                    keep[a + 1 + off] = False
+                    removed += len(lines[a + 1 + off]) + 1
         cur = "\n".join(ln for ln, kp in zip(lines, keep) if kp)
-
-    def sub(rx: "re.Pattern[str]", s: str, symbols: bool) -> str:
-        nonlocal removed
-
-        def rep(m: "re.Match[str]") -> str:
-            nonlocal removed
-            g = m.group(0)
-            if not _span_ok(g, ex, symbols=symbols):
-                return g
-            removed += len(g)
-            return "\n"
-        return rx.sub(rep, s)
-
-    if ex.get("html_code"):
-        cur = sub(_HTML_CODE, cur, True)
-    if ex.get("math"):
-        cur = sub(_MATH_BLOCK, cur, False)
-        cur = sub(_MATH_INLINE, cur, False)
-    if ex.get("indented_code"):
-        cur, n = _strip_indented_blocks(cur, ex)
-        removed += n
-    return cur, removed
+    if ex.get("pre_blocks") and "<" in cur:
+        parts: list[str] = []
+        last = 0
+        for o_start, o_end, c_start, c_end in _pre_spans(cur):
+            inner = _CODE_CLOSE.sub("", _CODE_OPEN.sub("", cur[o_end:c_start], count=1), count=1)
+            content = html.unescape(inner).split("\n")
+            mask = _code_span(content, ex)
+            if mask is None:
+                continue
+            spans += 1
+            back = "\n".join(ln for ln, exempt in zip(content, mask) if not exempt)
+            parts.append(cur[last:o_start])
+            parts.append("\n" + back + "\n" if back else "\n")
+            removed += max(0, (c_end - o_start) - len(back))
+            last = c_end
+        if parts:
+            parts.append(cur[last:])
+            cur = "".join(parts)
+    return ExemptSplit(cur, removed, spans)
 
 
 # --------------------------------------------------------------------------- Gopher quality
@@ -275,7 +330,7 @@ def gopher_quality(text: str, p: Mapping[str, Any]) -> Result:
     if mean > p["max_mean_word_len"]:
         return False, "gopher_mean_word_len_high", st
     hash_ratio = text.count("#") / n_all
-    ell_ratio = (text.count("...") + text.count("\u2026")) / n_all
+    ell_ratio = (text.count("...") + text.count("…")) / n_all
     st["hash_ratio"] = round(hash_ratio, 4)
     st["ellipsis_ratio"] = round(ell_ratio, 4)
     if hash_ratio > p["max_hash_ratio"]:
@@ -284,8 +339,8 @@ def gopher_quality(text: str, p: Mapping[str, Any]) -> Result:
         return False, "gopher_ellipsis_ratio", st
     lines = text.splitlines()
     if lines:
-        bullets = sum(1 for ln in lines if ln.lstrip().startswith(("\u2022", "-")))
-        ell_lines = sum(1 for ln in lines if ln.rstrip().endswith(("...", "\u2026")))
+        bullets = sum(1 for ln in lines if ln.lstrip().startswith(("•", "-")))
+        ell_lines = sum(1 for ln in lines if ln.rstrip().endswith(("...", "…")))
         st["bullet_line_frac"] = round(bullets / len(lines), 4)
         st["ellipsis_line_frac"] = round(ell_lines / len(lines), 4)
         if bullets / len(lines) > p["max_bullet_line_frac"]:
@@ -343,7 +398,8 @@ def _dup_ngram_chars(words: list[str], n: int) -> int:
     return repeated
 
 
-def gopher_repetition(text: str, p: Mapping[str, Any]) -> Result:
+def gopher_repetition(text: str, p: Mapping[str, Any], *, ngrams: bool = True) -> Result:
+    """datatrove GopherRepetitionFilter semantics. ``ngrams=False`` runs only the line and paragraph rules."""
     st: Stats = {}
     total = len(text)
     if total == 0:
@@ -366,6 +422,8 @@ def gopher_repetition(text: str, p: Mapping[str, Any]) -> Result:
             return False, "rep_dup_line_frac", st
         if c / total > p["max_dup_line_char_frac"]:
             return False, "rep_dup_line_chars", st
+    if not ngrams:
+        return True, "ok", st
     words = text.split()
     for k, thr in sorted(p["top_ngram_char_frac"].items(), key=lambda kv: int(kv[0])):
         frac = _top_ngram_chars(words, int(k)) / total
@@ -383,7 +441,7 @@ def gopher_repetition(text: str, p: Mapping[str, Any]) -> Result:
 # --------------------------------------------------------------------------- C4 line cleaner
 
 _CITATION = re.compile(r"\[\d*]|\[edit]|\[citation needed]")
-_SENT_END = re.compile(r"[.!?]+[\"\u201d']?(?:\s|$)")
+_SENT_END = re.compile(r"[.!?]+[\"”']?(?:\s|$)")
 
 
 def _c4_run(text: str, c4: Mapping[str, Any]) -> tuple[str, Stats, Optional[str]]:
@@ -455,7 +513,8 @@ def c4_doc_filter(text: str, c4: Mapping[str, Any]) -> tuple[bool, str, Stats, s
 # --------------------------------------------------------------------------- FineWeb heuristics
 
 def fineweb_rules(text: str, fw: Mapping[str, Any]) -> Result:
-    """datatrove FineWebQualityFilter semantics, on the raw (uncleaned) text."""
+    """datatrove FineWebQualityFilter semantics. ``evaluate_document`` passes the C4-edited text, as the datatrove
+    FineWeb pipeline does."""
     lines = [ln for ln in text.split("\n") if ln.strip() != ""]
     st: Stats = {}
     if not lines:
@@ -483,85 +542,121 @@ def fineweb_rules(text: str, fw: Mapping[str, Any]) -> Result:
 
 # --------------------------------------------------------------------------- English (rule based)
 
-def english_check(text: str, e: Mapping[str, Any], *, min_letters: Optional[int] = None,
-                  judge_stopwords: bool = True) -> Result:
-    """Stop-word fraction of alphabetic tokens plus Latin-script and ASCII fractions. Too little text to judge
-    (fewer than ``min_letters`` letters) keeps the document with reason ``unjudged`` (the length rules decide)."""
+def english_check(text: str, e: Mapping[str, Any], *, judge_stopwords: bool = True,
+                  min_stopword_frac: Optional[float] = None) -> Result:
+    """Latin-script fraction of letters, ASCII fraction of non-space characters and (unless ``judge_stopwords`` is
+    False) the English stop-word fraction of alphabetic tokens. Always judged: a text without letters fails
+    (``english_no_letters``), and so does a stop-word check without alphabetic tokens."""
     letters = [c for c in text if c.isalpha()]
     st: Stats = {"letters": len(letters)}
-    if len(letters) < (e["min_letters"] if min_letters is None else min_letters):
-        return True, "unjudged", st
-    latin = sum(1 for c in letters if c < "\u0250") / len(letters)
+    if not letters:
+        return False, "english_no_letters", st
+    latin = sum(1 for c in letters if c < "ɐ") / len(letters)
     nonspace = [c for c in text if not c.isspace()]
     ascii_frac = sum(1 for c in nonspace if c < "\u0080") / max(1, len(nonspace))
-    toks = [t for t in (w.lower().strip("\"'.,;:!?()[]{}") for w in text.split()) if t and t[0].isalpha()]
-    sw = (sum(1 for t in toks if t in ENGLISH_STOP_WORDS) / len(toks)) if toks else 0.0
-    st.update(latin_frac=round(latin, 4), ascii_frac=round(ascii_frac, 4), stopword_frac=round(sw, 4))
+    st.update(latin_frac=round(latin, 4), ascii_frac=round(ascii_frac, 4))
     if latin < e["min_latin_frac"]:
         return False, "english_non_latin", st
     if ascii_frac < e["min_ascii_frac"]:
         return False, "english_non_ascii", st
-    if judge_stopwords and sw < e["min_stopword_frac"]:
+    if not judge_stopwords:
+        return True, "ok", st
+    toks = _alpha_tokens(text)
+    sw = (sum(1 for t in toks if t in ENGLISH_STOP_WORDS) / len(toks)) if toks else 0.0
+    st["stopword_frac"] = round(sw, 4)
+    if sw < (e["min_stopword_frac"] if min_stopword_frac is None else min_stopword_frac):
         return False, "english_stopword_frac", st
     return True, "ok", st
 
 
 class _Prep(NamedTuple):
-    prose: str
-    exempt_chars: int
+    split: ExemptSplit
     prose_words: int
-    code_dominant: bool
 
 
 def _prepare(text: str, p: Mapping[str, Any]) -> _Prep:
-    prose, exempt_chars = split_exempt(text, p["exempt"])
-    pw = len(words_of(prose))
-    return _Prep(prose, exempt_chars, pw, exempt_chars > 0 and pw < p["exempt"]["min_prose_words"])
+    sp = split_exempt(text, p["exempt"])
+    return _Prep(sp, len(words_of(sp.prose)))
 
 
-def _english_prepared(prep: _Prep, p: Mapping[str, Any]) -> Result:
-    if prep.code_dominant:
-        return english_check(prep.prose, p["english"], min_letters=p["english"]["dominant_min_letters"],
-                             judge_stopwords=False)
-    return english_check(prep.prose, p["english"])
+def _remainder_is_short(prep: _Prep, p: Mapping[str, Any]) -> bool:
+    """The short-remainder rule applies to documents with at least one exempt span. A document without one is all
+    prose and is judged by every prose rule (Gopher ``min_words`` is its length floor), so it is never unjudged."""
+    return prep.split.exempt_chars > 0 and prep.prose_words < p["exempt"]["min_prose_words"]
+
+
+def _short_remainder(text: str, prep: _Prep, p: Mapping[str, Any]) -> Result:
+    """Verdict for a document with exempt spans whose prose remainder has fewer than ``min_prose_words`` words."""
+    ex = p["exempt"]
+    frac = prep.split.exempt_chars / len(text) if text else 0.0
+    st: Stats = {"prose_words": prep.prose_words, "exempt_frac": round(frac, 4)}
+    if frac < ex["code_dominant_min_frac"]:
+        return False, "prose_too_short_code_minor", st
+    if not _alpha_tokens(prep.split.prose):
+        st["remainder"] = "empty"
+        return True, "ok", st
+    floor = ex.get("remainder_min_stopword_frac", p["english"]["min_stopword_frac"])
+    ok, reason, est = english_check(prep.split.prose, p["english"], min_stopword_frac=floor)
+    st.update(est)
+    return ok, reason, st
+
+
+def _english_prepared(text: str, prep: _Prep, p: Mapping[str, Any]) -> Result:
+    """Script fractions on the full text, then the remainder verdict (short remainder rule or full English check)."""
+    ok, reason, full = english_check(text, p["english"], judge_stopwords=False)
+    if not ok:
+        return ok, reason, {"full": full}
+    if _remainder_is_short(prep, p):
+        ok, reason, st = _short_remainder(text, prep, p)
+    else:
+        ok, reason, st = english_check(prep.split.prose, p["english"])
+    st["full"] = full
+    return ok, reason, st
 
 
 def english_for_document(text: str, p: Mapping[str, Any]) -> Result:
-    """The English verdict ``evaluate_document`` would give (same exemption and code-dominant logic)."""
-    return _english_prepared(_prepare(text, p), p)
+    """The English verdict ``evaluate_document`` gives (same exemption and short-remainder logic)."""
+    return _english_prepared(text, _prepare(text, p), p)
 
 
 # --------------------------------------------------------------------------- document driver
 
 def evaluate_document(text: str, family: str, cfg: ProseConfig) -> DocResult:
-    """Order: exemptions -> word-count bounds -> exempt-share cap -> English -> Gopher quality -> Gopher repetition
-    -> FineWeb (all on the raw document, code spans removed) -> C4 cleaner and doc rules (cleaned text returned).
-    First failing rule decides."""
+    """Order: word-count bounds -> exemptions -> exempt-share cap -> full-text line/paragraph repetition -> English
+    (full-text script fractions, then the remainder) -> on the prose remainder: Gopher repetition, Gopher quality ->
+    C4 (edits the text) -> FineWeb on the C4-edited text. With no exempt span the remainder is the raw text, which
+    gives the datatrove examples/fineweb.py order for web_rule. First failing rule decides."""
     p = cfg.profile(family)
+    ex = p["exempt"]
     stats: Stats = {"family": family, "chars_in": len(text)}
-    prep = _prepare(text, p)
-    stats["exempt_chars"] = prep.exempt_chars
     total_words = len(words_of(text))
     stats["words_total"] = total_words
     if total_words < p["min_words"]:
         return DocResult(False, "gopher_too_few_words", stats, text)
     if total_words > p["max_words"]:
         return DocResult(False, "gopher_too_many_words", stats, text)
-    cap = p["exempt"].get("max_exempt_frac")
-    if cap is not None and text and prep.exempt_chars / len(text) > cap:
+    prep = _prepare(text, p)
+    sp = prep.split
+    stats["exempt_chars"] = sp.exempt_chars
+    stats["exempt_spans"] = sp.spans
+    cap = ex.get("max_exempt_frac")
+    if cap is not None and text and sp.exempt_chars / len(text) > cap:
         return DocResult(False, "exempt_share_too_high", stats, text)
-    ok, reason, st = _english_prepared(prep, p)
+    if sp.exempt_chars:
+        ok, reason, st = gopher_repetition(text, p, ngrams=False)  # exempt spans included
+        stats["repetition_full"] = st
+        if not ok:
+            return DocResult(False, reason, stats, text)
+    ok, reason, st = _english_prepared(text, prep, p)
     stats["english"] = st
     if not ok:
         return DocResult(False, reason, stats, text)
-    if prep.code_dominant:
-        stats["prose_rules"] = "skipped_code_or_math_dominant"
+    if _remainder_is_short(prep, p):
+        stats["prose_rules"] = "skipped_code_dominant"
     else:
-        checks = [("quality", lambda: gopher_quality(prep.prose, {**p, "min_words": 0} if prep.exempt_chars else p)),
-                  ("repetition", lambda: gopher_repetition(prep.prose, p))]
-        if p["fineweb"].get("enabled"):
-            checks.append(("fineweb", lambda: fineweb_rules(prep.prose, p["fineweb"])))
-        for name, fn in checks:
+        qp = {**p, "min_words": 0} if sp.exempt_chars else p
+        for name, fn in (("repetition", lambda: gopher_repetition(sp.prose, p)),
+                         ("quality", lambda: gopher_quality(sp.prose, qp))):
             ok, reason, st = fn()
             stats[name] = st
             if not ok:
@@ -570,6 +665,11 @@ def evaluate_document(text: str, family: str, cfg: ProseConfig) -> DocResult:
     if p["c4"].get("enabled"):
         ok, reason, st, cleaned = c4_doc_filter(text, p["c4"])
         stats["c4"] = st
+        if not ok:
+            return DocResult(False, reason, stats, cleaned)
+    if p["fineweb"].get("enabled"):
+        ok, reason, st = fineweb_rules(cleaned, p["fineweb"])
+        stats["fineweb"] = st
         if not ok:
             return DocResult(False, reason, stats, cleaned)
     return DocResult(True, "ok", stats, cleaned)

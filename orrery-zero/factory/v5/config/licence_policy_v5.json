@@ -51,6 +51,30 @@
       "decision": "quarantine"
     }
   },
-  "normalizer_version": "2",
-  "schema": "orrery-licence-policy-v5"
+  "long_names": {
+    "Attribution 4.0 International (CC BY 4.0)": "CC-BY-4.0",
+    "Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)": "CC-BY-SA-4.0",
+    "Creative Commons Zero v1.0 Universal": "CC0-1.0",
+    "Open Data Commons Attribution License": "ODC-By-1.0",
+    "Open Data Commons Open Database License": "ODbL-1.0",
+    "Open Data Commons Public Domain Dedication and License": "PDDL-1.0",
+    "Public Domain Dedication and License": "PDDL-1.0",
+    "public domain (US)": "public-domain"
+  },
+  "normalizer_version": "3",
+  "schema": "orrery-licence-policy-v5",
+  "with_exceptions_allowed": [
+    "Classpath-exception-2.0",
+    "LLVM-exception",
+    "GCC-exception-2.0",
+    "GCC-exception-3.1",
+    "Autoconf-exception-2.0",
+    "Autoconf-exception-3.0",
+    "Bison-exception-2.2",
+    "Font-exception-2.0",
+    "OpenJDK-assembly-exception-1.0",
+    "Linux-syscall-note",
+    "Qt-GPL-exception-1.0",
+    "Universal-FOSS-exception-1.0"
+  ]
 }
