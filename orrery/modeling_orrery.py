@@ -1278,15 +1278,16 @@ def _flex_operands(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The (q, k, v) handed to flex_attention.
 
-    Off ROCm the tensors are returned as they are (the same objects), so the NVIDIA path stays bit-identical: compiled
-    flex takes autocast's fp32 q/k (after the norms and RoPE) with bf16 v. Eager flex on ROCm/HIP rejects mixed dtypes,
-    so there all three are promoted to the widest of their dtypes: q and k keep the recipe's precision and v is up-cast
-    (bf16 -> fp32 is exact), never q/k down-cast to v's dtype. The attention output then has the promoted dtype.
+    Off ROCm the tensors are returned as they are (the same objects). On ROCm/HIP, q and k are cast to v's dtype:
+    eager flex there rejects autocast's mixed operands (fp32 q/k after the norms and RoPE, bf16 v). This loses nothing
+    against the NVIDIA path: under autocast flex_attention's own autocast rule casts q, k and v to the autocast dtype
+    before the kernel runs (torch/_higher_order_ops/flex_attention.py, ``_flex_attention_autocast_impl``), so both
+    paths compute the same bf16 kernel. Up-casting v to fp32 instead would change the kernel (measured on Node1: 33x
+    slower forward, 7.8x forward+backward) and mixed dtypes fail in the backward.
     """
     if not _is_hip():
         return q, k, v
-    dtype = torch.promote_types(torch.promote_types(q.dtype, k.dtype), v.dtype)
-    return q.to(dtype), k.to(dtype), v.to(dtype)
+    return q.to(v.dtype), k.to(v.dtype), v
 
 
 def _triton_importable() -> bool:
@@ -1314,7 +1315,10 @@ def intra_doc_selfcheck(
 
     The reference is the dense SDPA evaluated in float32 on the same inputs. Returns ``{"ok", "reason", "max_rel_err",
     "rel_tol", ...}``; never raises (an exception inside flex is reported as ``ok=False`` with the error text).
-    ``rel_tol`` bounds ``max|a-b| / max|b|`` for the output and for each of dq/dk/dv. Runs on the caller's thread, with
+    ``rel_tol`` bounds ``max|a-b| / max|b|`` for the output and for each of dq/dk/dv. The default 2e-2 is sized for the
+    bf16 kernel training runs: bf16 operand rounding alone gives about 3e-3 on the forward (CPU eager: 2.8e-3 at
+    4/2 heads x 16 dims x 128 tokens, 3.4e-3 at 16/4 x 64 x 256; Node1 HIP flex ~2.8e-3), leaving ~6x headroom, while
+    a flex that ignores the document mask exceeds it (test_flex_doc_mask). Runs on the caller's thread, with
     no model weights; uses a private CPU/GPU generator seed so the training RNG stream is untouched.
     """
     device = torch.device(device)
@@ -1323,13 +1327,12 @@ def intra_doc_selfcheck(
         gen = torch.Generator(device="cpu").manual_seed(seed)
         group = max(1, num_heads // max(1, num_kv_heads))
 
-        def rnd(h: int, dt: torch.dtype) -> torch.Tensor:
-            return torch.randn(batch, h, seq_len, head_dim, generator=gen).to(device=device, dtype=dt)
+        def rnd(h: int) -> torch.Tensor:
+            return torch.randn(batch, h, seq_len, head_dim, generator=gen).to(device=device, dtype=dtype)
 
-        # On ROCm the training path calls flex with autocast's fp32 q/k and an up-cast v (_flex_operands), so q/k are
-        # drawn in fp32 there and the kernel checked is the one training runs. Elsewhere all three use ``dtype``.
-        qk_dtype = torch.float32 if (_is_hip() and dtype in (torch.bfloat16, torch.float16)) else dtype
-        q0, k0, v0 = rnd(num_heads, qk_dtype), rnd(num_kv_heads, qk_dtype), rnd(num_kv_heads, dtype)
+        # All three operands in ``dtype``: with the default bf16 this is the kernel bf16-autocast training runs (flex's
+        # autocast rule casts q/k/v to bf16 on CUDA and ROCm alike), although this check itself runs outside autocast.
+        q0, k0, v0 = rnd(num_heads), rnd(num_kv_heads), rnd(num_kv_heads)
         # Four documents of unequal length per row, boundaries shifted per row.
         doc_ids = torch.zeros(batch, seq_len, dtype=torch.long)
         for b in range(batch):
@@ -1613,7 +1616,7 @@ class GroupedQueryAttention(nn.Module):
             raise ValueError(f"Unknown intra-doc backend {backend!r}; expected one of {INTRA_DOC_BACKENDS}")
         if _intra_doc_uses_flex(backend, q.device.type):
             flex = _get_flex_attention(q.device.type)
-            # ROCm: v is up-cast to q/k's fp32 (eager flex rejects mixed dtypes); NVIDIA passes the tensors untouched.
+            # ROCm: q/k follow v's dtype (eager flex rejects mixed dtypes; see _flex_operands); NVIDIA: untouched.
             q, k, v = _flex_operands(q, k, v)
             return flex(q, k, v, block_mask=ctx.block_mask(), enable_gqa=self.num_kv_groups > 1)
         return self._sdpa(q, k, v, attn_mask=ctx.dense_mask(), is_causal=False)
@@ -2560,8 +2563,11 @@ class OrreryModel(OrreryPreTrainedModel):
         Each one carries state from one stack position to a later, non-adjacent one (or re-runs blocks), which a
         range boundary would cut: recursion (trunk re-entry), the adaptive middle loop, PKM memory, the per-loop
         conditioner, MoR gating and the prelude-anchor value residual (trunk entry -> exit), and U-Net skips
-        (first half -> second half). An empty list means a range boundary carries only the hidden state, the
-        attn_value_residual ``v_first`` stream and what ``prepare_ctx`` rebuilds from ``input_ids``.
+        (first half -> second half). ``resid_dropout > 0`` is refused too: each block's dropout masks depend on the
+        RNG stream position, which stages on different devices / processes do not share, so a split run would not be
+        the single-device run. (Embedding dropout runs in ``embed``, on the first stage only, so it is not a blocker.)
+        An empty list means a range boundary carries only the hidden state, the attn_value_residual ``v_first``
+        stream and what ``prepare_ctx`` rebuilds from ``input_ids``.
         """
         recursions = self.config.num_recursions if num_recursions is None else int(num_recursions)
         blockers: list[str] = []
@@ -2579,6 +2585,9 @@ class OrreryModel(OrreryPreTrainedModel):
             blockers.append("use_value_residual")
         if self.unet_skip_gates is not None:
             blockers.append("unet_skips")
+        resid_dropout = float(getattr(self.config, "resid_dropout", 0.0) or 0.0)
+        if resid_dropout > 0.0:
+            blockers.append(f"resid_dropout={resid_dropout:g}")
         return blockers
 
     def _validated_checkpoint_layers(self, layers: Collection[int] | None) -> frozenset[int] | None:
@@ -2740,9 +2749,15 @@ class OrreryModel(OrreryPreTrainedModel):
         ``inputs_embeds`` is only read for its shape, device and dtype. ``rope_dtype`` overrides the RoPE table dtype
         (default: the dtype ``embed`` will produce, which is what ``forward`` uses) and ``device`` the device the
         context is built on (default: the embedding's device, or ``inputs_embeds``'s), so a pipeline stage that does
-        not hold the embedding can still build it. Raises the same errors, in the same order, as ``forward`` always
-        has. Must run outside any checkpointed region.
+        not hold the embedding can still build it. ``device`` requires an explicit ``rope_dtype``: such a stage never
+        runs ``embed``, so nothing would correct a mispredicted RoPE dtype there. Raises the errors ``forward`` always
+        has (input validation now runs before the embedding lookup). Must run outside any checkpointed region.
         """
+        if device is not None and rope_dtype is None:
+            raise ValueError(
+                "prepare_ctx(device=...) needs an explicit rope_dtype (the embedding output dtype of the stage that "
+                "embeds, e.g. torch.float32): a stage without the embedding cannot predict or correct it."
+            )
         had_past_key_values = past_key_values is not None
         use_cache = bool(use_cache) if use_cache is not None else False
         if past_key_values is not None and not isinstance(past_key_values, OrreryCache):
@@ -2944,7 +2959,10 @@ class OrreryModel(OrreryPreTrainedModel):
         *,
         checkpoint_layers: Collection[int] | None = None,
     ) -> OrreryStageOutput:
-        """Run the blocks at stack positions ``[start, end)`` (``_stack_blocks`` order; None = the whole stack).
+        """Run the blocks at stack positions ``[start, end)`` (``_stack_blocks`` order).
+
+        ``layer_range=None`` runs the whole stack through the same loop ``forward`` has always used, for every
+        architecture; an explicit range runs the linear-stack loop (also for ``(0, n)``).
 
         ``v_first`` is the attn_value_residual stream produced by the first GQA layer: None when the range contains
         that layer (or the model has no value residual), else the tensor an earlier range returned. A partial range
@@ -2969,7 +2987,9 @@ class OrreryModel(OrreryPreTrainedModel):
             )
         if attn_ctx is not None:
             attn_ctx.v_first = v_first
-        if blockers:
+        if layer_range is None or blockers:
+            # The default (forward's) path never depends on split_blockers being complete: it is the whole-stack
+            # loop for every architecture. Only an explicit range takes the linear-stack loop.
             x, total_aux, aux_layers, s_logits, s_scores = self._run_stack_full(x, ctx, layers)
         else:
             x, total_aux, aux_layers = self._run_stack_range(x, ctx, start, end, layers)
@@ -3827,7 +3847,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         model without the heads in ``head_split_blockers``, which this refuses. Includes the z-loss (train mode,
         ``z_loss_coef > 0``) and MTP (``input_ids`` needed, for the next-token embeddings). ``aux_loss`` is the MoE
         balancing term to add (added only while a router is trainable, as in forward); a pipeline whose blocks are
-        split across devices passes None here and seeds each stage's own ``aux_sum / total aux_layers`` instead.
+        split across devices passes None here and seeds each stage's own ``aux_sum / total aux_layers`` instead, and
+        only while ``self.model.router_requires_grad()`` is True: forward drops the term when every router is frozen,
+        so an ungated per-stage seed would push gradient that the single-device run never has.
         Returns a ``CausalLMOutputWithPast`` with ``loss`` / ``logits`` and the ``ce_loss`` / ``z_loss`` /
         ``mtp_loss`` / ``aux_loss`` attributes forward sets.
         """

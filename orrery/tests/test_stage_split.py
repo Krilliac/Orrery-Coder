@@ -219,8 +219,13 @@ def test_seams_with_z_loss_and_mtp_match_forward():
 
 
 def test_seams_with_moe_aux_seeded_per_chunk_match_forward():
-    model = _build(_tiny_c1(num_experts=4, num_experts_per_tok=2))
+    # minimal_pretrain_core sets router_aux_loss_coef=0.0; a real coefficient makes the aux term (and its
+    # per-chunk seeding) carry gradient.
+    model = _build(_tiny_c1(num_experts=4, num_experts_per_tok=2, router_aux_loss_coef=0.01))
     ids = _packed_ids(64, batch=2, seq=24)
+    with torch.no_grad():
+        assert float(model(input_ids=ids, labels=ids).aux_loss) > 0.0
+    assert model.model.router_requires_grad()
     ref = _reference(model, ids)
     loss_rel, worst, name = _parity(ref, _pipeline(model, ids, [(0, 1), (1, 3), (3, 4)]))
     assert loss_rel <= REL and worst <= REL, (loss_rel, worst, name)
@@ -270,7 +275,7 @@ def test_mutant_wrong_v_first_value_fails():
     "cfg_fn",
     [
         lambda: _tiny_c1(mtp_steps=1),
-        lambda: _tiny_c1(num_experts=4, num_experts_per_tok=2, use_chunked_ce=False),
+        lambda: _tiny_c1(num_experts=4, num_experts_per_tok=2, router_aux_loss_coef=0.01, use_chunked_ce=False),
         lambda: _tiny_c1(num_recursions=2, attn_value_residual=False),  # non-linear stack: whole-stack path
     ],
 )
@@ -336,22 +341,56 @@ def test_stage_without_the_embedding_builds_the_same_context():
 # --- refusals --------------------------------------------------------------------------------------------------------
 
 
+def _blocker_cfg(**kw) -> OrreryConfig:
+    """Plain (no intra-doc) tiny config, so the delta-core features below are allowed."""
+    base = dict(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_prelude_layers=0, num_trunk_layers=4,
+        num_coda_layers=0, num_recursions=1, max_recursions=2, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=8, trunk_layer_types=["gqa"] * 4, use_loop_cond=False, logit_softcap=0.0,
+        max_position_embeddings=64, bos_token_id=BOS,
+    )
+    base.update(kw)
+    return OrreryConfig(**base)
+
+
 @pytest.mark.parametrize(
     "overrides,blocker",
     [
-        (dict(num_recursions=2, attn_value_residual=False), "num_recursions=2"),
+        (dict(num_recursions=2), "num_recursions=2"),
+        (dict(use_adaptive_loop=True, adaptive_loop_range=(1, 3), adaptive_max_passes=2, adaptive_msg_rank=16),
+         "adaptive_loop"),
+        (dict(use_pkm_memory=True, pkm_subkeys=16, pkm_top_k=4, pkm_dim=32), "use_pkm_memory"),
+        (dict(use_loop_cond=True), "use_loop_cond"),
+        (dict(use_mor_gating=True), "use_mor_gating"),
+        (dict(use_value_residual=True), "use_value_residual"),
         (dict(unet_skips=True), "unet_skips"),
+        (dict(resid_dropout=0.1), "resid_dropout=0.1"),
     ],
 )
-def test_partial_range_refused_for_non_linear_stack(overrides, blocker):
-    model = _build(_tiny_c1(**overrides))
+def test_partial_range_refused_for_every_split_blocker(overrides, blocker):
+    torch.manual_seed(0)
+    model = OrreryForCausalLM(_blocker_cfg(**overrides)).train()
+    assert model.model.split_blockers() == [blocker]  # each feature is detected on its own
     ids = _packed_ids(64, batch=1, seq=16)
     ctx = model.model.prepare_ctx(ids)
     x = model.model.embed(ctx)
-    assert blocker in model.model.split_blockers()
     with pytest.raises(ValueError, match="linear layer stack"):
         model.model.run_blocks(x, ctx, (0, 2))
-    model.model.run_blocks(x, ctx)  # the whole stack always runs
+    assert model.model.run_blocks(x, ctx).hidden.shape == x.shape  # the whole stack always runs
+    assert model.model.run_blocks(x, ctx, (0, 4)).hidden.shape == x.shape
+
+
+def test_linear_stack_has_no_blockers():
+    assert _build(_tiny_c1()).model.split_blockers() == []
+    torch.manual_seed(0)
+    assert OrreryForCausalLM(_blocker_cfg(embed_dropout=0.1)).model.split_blockers() == []  # embed dropout: stage 1
+
+
+def test_device_override_needs_an_explicit_rope_dtype():
+    model = _build(_tiny_c1())
+    ids = _packed_ids(64, batch=1, seq=16)
+    with pytest.raises(ValueError, match="explicit rope_dtype"):
+        model.model.prepare_ctx(ids, device="cpu")
 
 
 def test_bad_arguments_refused():
