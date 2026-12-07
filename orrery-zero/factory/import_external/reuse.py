@@ -25,6 +25,8 @@ MAX_FILE_BYTES = fm.MAX_FILE_BYTES
 OutDirLock = fm.OutDirLock
 atomic_write_json = fm.atomic_write_json
 checked_path = fm.checked_path
+SECRET_RE = fm._SECRET_RE  # credential / home-path patterns used by ``drop_reason``
+MALWARE_RE = fm._MALWARE_RE  # webshell / malware markers used by ``drop_reason``
 
 
 def build_multilang_shards():
