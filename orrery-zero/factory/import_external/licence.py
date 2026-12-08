@@ -537,12 +537,17 @@ _KV_VALUE_MAX = 100
 _EMPH = r"(?:\*{1,3}|__?)"   # markdown emphasis around a key (``**License:**``, ``__License__:``)
 _LICENSE_KV = re.compile(
     r"^[ \t]{0,20}(?P<mark>/\*[*!]{0,2}|\*|//[/!]?|#{1,3}|--|;{1,2}|<!--|\"\"\"|''')?[ \t]{0,4}(?:[-+][ \t]{1,3})?" + _EMPH + "?"
-    r"(?:@licen[cs]e[ \t]{0,3}:?[ \t]{1,4}|(?:package)?licen[cs]e(?:[-_ ]?(?:expression|identifier|declared|concluded|info[-_ ]?in[-_ ]?file))?"
+    r"(?:@licen[cs]e[ \t]{0,3}:?[ \t]{1,4}|(?:package)?licen[cs]e(?:[-_ ]?(?:expression|identifier|declared|concluded|info[-_ ]?(?:in[-_ ]?file|from[-_ ]?files?)))?"
     + _EMPH + "?(?::(?!:)" + _EMPH + r"?[ \t]{0,4}|[ \t]{1,3}:(?!:)" + _EMPH + r"?[ \t]{1,4}))"
     rf"(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE | re.MULTILINE)
 # ``@license X`` anywhere in a line (``/*! foo v1 | @license MIT */``); the value ends at a comment closer.
 _AT_LICENSE = re.compile(rf"(?<![\w@.])@licen[cs]e(?:[ \t]{{0,3}}:)?[ \t]{{1,4}}(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE)
 _COMMENT_END = re.compile(r"\*/|-->")
+# Mid-line ``License: X`` inside a code comment banner (``/*! foo v1.0, License: Proprietary */``,
+# ``/*! foo v1.0 | License: GPL-3.0 */``); only accepted when preceded by an active comment opener on the same line.
+_BANNER_LICENSE = re.compile(
+    r"(?:[,|;.()]|(?<![A-Za-z0-9_])[-\u2013\u2014])[ \t]{0,4}(?<![A-Za-z0-9_])licen[cs]e[ \t]{0,3}:(?!:)[ \t]{0,4}"
+    rf"(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE)
 # ``License: X`` in prose (markdown, html, text): after a sentence end or a table pipe (``Some text. License: MIT``,
 # ``| License | MIT |``); the value ends at the sentence end or the next pipe.
 _LICENSE_KV_PROSE = tuple(re.compile(rx, re.IGNORECASE) for rx in (
@@ -566,8 +571,19 @@ _CODE_LANGS = frozenset((
 # is found but cannot be fully read (a cut by a cap, an unclosed list, an unknown object shape, text after the value) is
 # ``uncertain`` and quarantines.
 _DECL_KEY = re.compile(
-    r"""(?<![A-Za-z0-9])(?:__)?licen[cs]e(?P<pl>s)?(?P<sfx>[-_](?:expression|identifier|name|type|spdx|id)(?![A-Za-z0-9]))?(?P<lf>-file(?![A-Za-z0-9]))?(?P<dot>\.(?:text|expression|spdx|id|name|type)(?![A-Za-z0-9]))?(?:__)?(?P<q>["'])?(?P<gap>[ \t\r\n]*)"""
+    r"""(?:(?<![A-Za-z0-9])|(?<![Ss]ub)(?<=[a-z])(?=(?-i:Licen[cs]e)))(?:__)?licen[cs]e(?P<pl>s)?"""
+    r"""(?P<sfx>[-_]?(?:expression|identifier|name|type|spdx|id|text)(?![A-Za-z0-9]))?"""
+    r"""(?P<lf>-file(?![A-Za-z0-9]))?"""
+    r"""(?P<dot>(?P<q1>["'])?[ \t]*\.[ \t]*["']?(?:text|file|expression|spdx|id|name|type)(?![A-Za-z0-9]))?"""
+    r"""(?:__)?(?P<q>["'])?(?P<gap>[ \t\r\n]*)"""
     r"""(?P<op>::=|:=|\?=|\+=|=>|=(?![=~])|:(?!:))?""", re.IGNORECASE)
+_TOML_KEY_PREFIX = re.compile(r"""^[ \t]*(?:["']?[A-Za-z0-9_\-]{1,40}["']?[ \t]*\.[ \t]*){0,6}$""")
+_TYPE_ANN_ASSIGN = re.compile(
+    r"(?:readonly[ \t]+)?(?:&[ \t]*(?:'[a-z_]+[ \t]+)?)?[&*?]?(?:(?:typing|builtins)\.)?(?:optional|option|union|list|"
+    r"vec|array|str|string|bytes|any|object|final|classvar|literal|readonly|text|varchar|char)\b"
+    r"(?:[ \t]*[\[<(][^=\r\n]{0,120}[\]>\)])?(?:[ \t]*\|[ \t]*[A-Za-z_][\w.\[\]]{0,40}){0,4}[ \t]*=(?!=)",
+    re.IGNORECASE,
+)
 _DECL_VALUE_MAX = 1000   # characters of one quoted declaration value read
 _DECL_LIST_MAX = 64      # values (or objects) of one declaration list read
 _DECL_OBJ_MAX = 1000     # characters of one ``{...}`` element read
@@ -583,6 +599,7 @@ _ID_KEYS = frozenset((
     "shortname", "spdxlicenseidentifier", "spdxexpression", "licensetype", "licensename", "licenseid", "licensekey",
     "licenseexpression", "licenseidentifier", "licencetype", "licencename", "licenceid", "spdxlicense"))
 _URL_KEYS = frozenset(("url", "urls", "uri", "href", "link", "licenseurl", "licenceurl", "licenseuri", "licenselink"))
+_COMMENT_KEYS = frozenset(("comment", "comments"))
 _INHERIT_KEYS = frozenset(("workspace",))
 _YAML_ID = (r"(?:type|name|spdx|id|text|license|licence|key|spdx[-_]?id|expression|identifier|value|short[-_]?name"
             r"|licen[cs]e[-_]?(?:type|name|id|key|expression|identifier))")
@@ -622,15 +639,52 @@ _XML_CHILD = re.compile(r"<(?:[\w.\-]{1,40}:)?([\w.\-]{1,40})(?=[\s/>])[^>]{0,50
 _XML_TAGS = re.compile(r"<[^>]{0,500}>")
 # ``<meta name="license" content="X">`` (html) and the MSBuild / nuspec properties ``<PackageLicenseExpression>X</...>``
 _META_TAG = re.compile(r"<meta\b([^<>]{1,600})>", re.IGNORECASE)
+_LINK_TAG = re.compile(r"<(link|a)\b([^<>]{1,600})>", re.IGNORECASE)
 _META_ATTR = re.compile(r"""([\w:.\-]{1,40})[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
 _META_NAMES = frozenset(("license", "licence", "dc.license", "dcterms.license", "dc.licence", "dcterms.licence"))
-_MSBUILD_LIC = re.compile(r"<(PackageLicenseExpression|PackageLicenseUrl|licenseUrl)(?:[ \t][^<>]{0,200})?>([^<]{0,300})</\1[ \t]*>",
-                          re.IGNORECASE)
+_HTML_INLINE_TAG = r"(?:b|strong|em|i|span|p|li|div|small|label|h[1-6])"
+_HTML_INLINE_KV = re.compile(
+    rf"<{_HTML_INLINE_TAG}\b[^<>]{{0,120}}>[ \t]*licen[cs]e"
+    rf"(?:[ \t]*:[ \t]*</{_HTML_INLINE_TAG}[ \t]*>[ \t]*(?:\r?\n[ \t]*)?|[ \t]*</{_HTML_INLINE_TAG}[ \t]*>[ \t]*:[ \t]*(?:\r?\n[ \t]*)?)"
+    rf"(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})",
+    re.IGNORECASE,
+)
+_HTML_BLOCK_KV = re.compile(
+    rf"<{_HTML_INLINE_TAG}\b[^<>]{{0,120}}>[ \t]*licen[cs]e[ \t]*:[ \t]*(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})",
+    re.IGNORECASE,
+)
+_HTML_BLOCK_CUT = re.compile(
+    r"</(?:p|li|div|td|th|dd|dt|tr|h[1-6]|section|article|footer|header|aside)\b|<br\b",
+    re.IGNORECASE,
+)
+_HTML_A_CLOSE = re.compile(r"</a[ \t]*>", re.IGNORECASE)
+_HTML_CELL_OPEN = re.compile(
+    r"<(?P<tag>td|th|dt)\b[^<>]{0,120}>[ \t\r\n]*(?:<(?:b|strong|em|i|span|p|label)\b[^<>]{0,80}>[ \t]*)?"
+    r"licen[cs]e[ \t]*:?[ \t]*(?:</(?:b|strong|em|i|span|p|label)[ \t]*>[ \t]*:?[ \t]*)?</(?P=tag)[ \t]*>"
+    r"[ \t\r\n]*<(?P<vtag>td|dd)\b[^<>]{0,120}>",
+    re.IGNORECASE,
+)
+_HTML_CELL_CLOSE = {
+    "td": re.compile(r"</td[ \t]*>", re.IGNORECASE),
+    "dd": re.compile(r"</dd[ \t]*>", re.IGNORECASE),
+}
+_MSBUILD_OPEN = re.compile(
+    r"<(?:[A-Za-z_][\w.\-]{0,40}:)?(?P<tag>PackageLicenseExpression|PackageLicenseFile|PackageLicenseUrl|licenseUrl)(?P<attrs>(?:[ \t][^<>]{0,200})?/?)>",
+    re.IGNORECASE,
+)
+_MSBUILD_CLOSE = {
+    t: re.compile(rf"</(?:[A-Za-z_][\w.\-]{{0,40}}:)?{t}[ \t]*>", re.IGNORECASE)
+    for t in ("packagelicenseexpression", "packagelicensefile", "packagelicenseurl", "licenseurl")
+}
 _XML_ID_TAGS = frozenset(("name", "id", "spdx", "spdxid", "spdx-id", "identifier", "expression", "value", "key", "type", "text"))
 _XML_URL_TAGS = frozenset(("url", "uri", "link", "href"))
+_XML_COMMENT_TAGS = frozenset(("comment", "comments"))
 _KV_TAIL = re.compile(r"(?:\*/|-->|\"\"\"|''')[\s\S]{0,8}$")
 _U_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
-_TOML_LIC_TABLE = re.compile(r"""^[ \t]*\[{1,2}(?:[\w\-"']{1,40}\.){0,6}["']?licen[cs]es?["']?\]{1,2}[ \t]*$""", re.IGNORECASE | re.MULTILINE)
+_TOML_LIC_TABLE = re.compile(
+    r"""^[ \t]*\[{1,2}[ \t]*(?:["']?[\w\-]{1,40}["']?[ \t]*\.[ \t]*){0,6}["']?licen[cs]es?["']?[ \t]*\]{1,2}[ \t]*(?:#[^\r\n]*)?$""",
+    re.IGNORECASE | re.MULTILINE,
+)
 _TABLE_LINE = re.compile(r"""[ \t]*["']?([\w\-.]{1,60})["']?[ \t]*(?:=|:)[ \t]*""")
 _INI_SECTION = re.compile(r"^\[[A-Za-z0-9_.:\- ]{1,64}\][ \t]*$", re.MULTILINE)
 # Declaration files: a bare (unquoted) ``license = X`` at the start of a line is the value; elsewhere a bare word after a
@@ -658,7 +712,64 @@ _SKIP_SILENT = frozenset("-|>&*#,;)]}<")
 _RB_COMBINATOR = re.compile(r"(?:any_of|all_of)[ \t]*:[ \t]*")  # Homebrew ``license any_of: [...]``
 _HREF = re.compile(r"""href[ \t]*=[ \t]*["']([^"']{1,300})""", re.IGNORECASE)
 _TYPED_OPEN = re.compile(r"[A-Za-z_][\w.*]{0,60}[ \t]*\{")  # the type of a typed list literal
+_KT_COLL = re.compile(
+    r"(?:(?:mutable|immutable)?(?:list|set|array)Of(?:NotNull)?|Arrays\.asList|List\.of|Set\.of)[ \t]*\(",
+    re.IGNORECASE,
+)
+_URI_WRAP = re.compile(r"(?:uri|url)[ \t]*\(", re.IGNORECASE)
+_SKIP_STOP = re.compile(r"""["'`\[\](){},;\n]""")
 _PATHLIKE = re.compile(r"[/$\\]|\.(?:txt|md|rst|html?)$|^(?:LICEN[CS]E|COPYING|COPYRIGHT)S?$", re.IGNORECASE)
+# Markdown README prose: ``## License`` sections and ``licensed/released/distributed under X`` sentences.
+_MD_LIC_HEADING = re.compile(
+    r"^[ \t]{0,3}#{1,6}[ \t]+licen[cs](?:e|ing)(?:[ \t]+(?:information|terms|(?:and|&)[ \t]+copyright))?[ \t]*#*[ \t]*$",
+    re.IGNORECASE,
+)
+_MD_SETEXT_LIC = re.compile(r"^[ \t]{0,3}licen[cs](?:e|ing)[ \t]*$", re.IGNORECASE)
+_MD_SETEXT_UNDER = re.compile(r"^[ \t]{0,3}(?:={3,}|-{3,})[ \t]*$")
+_MD_ANY_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+\S")
+_MD_FENCE = re.compile(r"^[ \t]{0,3}(?:`{3,}|~{3,})")
+_MD_BADGE = re.compile(r"\[!\[([^\]]{0,200})\]\(([^)\r\n]{0,300})\)\]\(([^)\r\n]{0,300})\)")
+_MD_LINK = re.compile(r"!?\[([^\]]{0,200})\]\(([^)\r\n]{0,300})\)")
+_MD_GRANT_SENT = re.compile(
+    r"^(?:this[ \t]+(?:project|package|library|repository|repo|software|code|module|tool|program|crate|plugin|"
+    r"extension|framework|application|app|work|file|template|theme|site|sdk|cli|api|service|driver|widget|"
+    r"component|gem|bundle|book|documentation|docs)[ \t]+is[ \t]+|"
+    r"the[ \t]+(?:code|software|project|library|source[ \t]+code|contents?)[ \t]+(?:is|are)[ \t]+|"
+    r"all[ \t]+(?:code|files|source[ \t]+code)[ \t]+(?:is|are)[ \t]+)?"
+    r"(?:dual[- ]?)?(?:licen[cs]ed|released|distributed|made[ \t]+available|available|provided)[ \t]+under[ \t]+"
+    r"(?:the[ \t]+(?:terms[ \t]+of[ \t]+(?:the[ \t]+)?)?|either[ \t]+(?:of[ \t]+)?)?"
+    r"(?P<val>(?:[^.\r\n]|\.(?!\s|$)){1,180})(?:\.(?P<tail>.*)|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_MD_PROSE_GRANT = re.compile(
+    r"(?P<subj>\bthis[ \t]+(?:project|package|library|repository|repo|software|code|module|tool|program|crate|plugin|"
+    r"extension|framework|application|app|work)[ \t]+is[ \t]+)?"
+    r"(?:dual[- ]?)?(?:licen[cs]ed|released|distributed)[ \t]+under[ \t]+"
+    r"(?:the[ \t]+(?:terms[ \t]+of[ \t]+(?:the[ \t]+)?)?|either[ \t]+(?:of[ \t]+)?)?"
+    r"(?P<val>(?:[^.\r\n!;?]|\.(?!\s|$)){1,140})",
+    re.IGNORECASE,
+)
+_MD_NEG_BEFORE = re.compile(r"\b(?:not|non|never)[ \t\-]{1,4}$", re.IGNORECASE)
+_MD_TAIL_POINTER = re.compile(
+    r"^(?:please[ \t]+)?see[ \t]+(?:the[ \t]+)?(?:file[ \t]+)?(?:licen[cs]e|copying)(?:\.(?:md|txt|rst))?(?:[ \t]+file)?"
+    r"(?:[ \t]+in[ \t]+(?:the[ \t]+)?(?:project|repo(?:sitory)?|solution)(?:[ \t]+root)?)?"
+    r"(?:[ \t]+for[ \t]+(?:full[ \t]+|more[ \t]+)?(?:licen[cs]e[ \t]+|licen[cs]ing[ \t]+)?(?:information|details))?\.?$",
+    re.IGNORECASE,
+)
+_MD_INLINE_POINTER = re.compile(
+    r"(?:[ \t]*[-\u2013\u2014,][ \t]*|[ \t]+)(?:please[ \t]+)?see[ \t]+(?:the[ \t]+)?(?:file[ \t]+)?(?:licen[cs]e|copying)"
+    r"(?:\.(?:md|txt|rst))?(?:[ \t]+file)?(?:[ \t]+for[ \t]+(?:full[ \t]+|more[ \t]+)?(?:licen[cs]e[ \t]+|licen[cs]ing[ \t]+)?"
+    r"(?:information|details))?\.?$",
+    re.IGNORECASE,
+)
+_MD_GRANT_TRAIL = re.compile(r"[ \t]+at[ \t]+your[ \t]+option$", re.IGNORECASE)
+_MD_REF_DEF = re.compile(
+    r"^[ \t]{0,3}\[[^\]\r\n]{1,80}\]:[ \t]*<?(?P<url>(?:https?://|\.\.?/|/)[^\s<>]{1,300})>?"
+    r"(?:[ \t]+[\"'(\u201c](?P<title>[^\"')\r\n]{0,120})[\"')\u201d])?[ \t]*$",
+    re.IGNORECASE,
+)
+_MD_SECTION_MAX_LINES = 60
+_MD_SECTION_MAX_CHARS = 4000
 
 
 def _ckey(key: str) -> str:
@@ -669,7 +780,7 @@ def _ckey(key: str) -> str:
 _PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
 
 
-# Residual risk of the declaration scanner (import-gate-1.5.2), kept as adversarial-only: a deliberate evader can still
+# Residual risk of the declaration scanner (import-gate-1.5.3), kept as adversarial-only: a deliberate evader can still
 # KEEP a file whose licence is declared by
 #   - a key or value assembled at run time ("lic" + "ense", getattr, ``license = LICENSE_TEXT`` defined elsewhere,
 #     ``license=lookup("x")``): a bare word after a key in code is read for drop evidence only;
@@ -862,6 +973,12 @@ class _DeclReader:
             end = self._obj(i + 1, depth + 1)
             self.kind = "obj"
             return end
+        if self.lang in _GRADLE_LANGS or self.lang == "java":
+            km = _KT_COLL.match(s, i)
+            if km:
+                end = self._seq(km.end(), ")", depth + 1)
+                self.kind = "seq"
+                return end
         return self._bare(i, flow)
 
     def _seq(self, i: int, closer: str, depth: int) -> int:
@@ -900,6 +1017,11 @@ class _DeclReader:
         lim = min(n, i + _DECL_OBJ_MAX)
         d = 0
         while i < lim:
+            m = _SKIP_STOP.search(s, i, lim)
+            if m is None:
+                i = lim
+                break
+            i = m.start()
             c = s[i]
             if c in "\"'`":
                 got = self.string_at(i)
@@ -973,26 +1095,47 @@ class _DeclReader:
                     return n
                 i = self.skip_ws(om.end(), True)
             kl = _ckey(key.lstrip(":"))
-            if kl in _ID_KEYS or _LICENSE_JSON_KEY.match(kl):
+            is_id = kl in _ID_KEYS or _LICENSE_JSON_KEY.match(kl) is not None
+            is_comment = kl in _COMMENT_KEYS
+            if is_id or is_comment:
                 j = self.value(i, depth, True, True)
                 if j is None:
                     self.bad.append("object_unreadable")
                     return n
-                ids += 1
+                if is_id:
+                    ids += 1
                 i = j
             elif kl in _URL_KEYS:
                 saved, self.out = self.out, urls
-                j = self.value(i, depth, True, True)
+                um = _URI_WRAP.match(s, i) if self.lang in _GRADLE_LANGS else None
+                if um:
+                    j = self.value(um.end(), depth, True, True)
+                    if j is not None:
+                        k2 = self.skip_ws(j, True)
+                        j = k2 + 1 if k2 < n and s[k2] == ")" else None
+                else:
+                    j = self.value(i, depth, True, True)
                 self.out = saved
                 i = self._skip_expr(i) if j is None else j
             else:
                 inherit += 1 if kl in _INHERIT_KEYS else 0
                 other += 1
+                if paren and s.find(")", i, min(n, i + _DECL_OBJ_MAX)) < 0:
+                    self.bad.append("object_unreadable")
+                    return n
                 i = self._skip_expr(i)
             if paren:
                 k = self.skip_ws(i, True)
                 if k >= n or s[k] != ")":
-                    k = self._skip_expr(i)  # ``url.set(uri("..."))``: the rest of the call
+                    if is_id or is_comment:
+                        # an unread call/expression inside ``name.set(...)`` or ``comments.set(...)`` fails closed
+                        self.soft.append(s[i:min(n, i + 300)])
+                        self.bad.append("object_unreadable")
+                        return n
+                    if s.find(")", i, min(n, i + _DECL_OBJ_MAX)) < 0:
+                        self.bad.append("object_unreadable")
+                        return n
+                    k = self._skip_expr(i)
                 if k >= n or s[k] != ")":
                     self.bad.append("object_unreadable")
                     return n
@@ -1093,6 +1236,12 @@ class _DeclReader:
                 return  # nothing after the key on its line (a Makefile ``LICENSE =`` is empty)
             if op == ":" and "\n" in s[pos:j] and s[j] not in "\"'`[{(%":
                 return  # a YAML block under the key: ``_yaml_values`` reads it
+            if op == ":" and not soft_site and (self.lang in _CODE_LANGS or not self.lang):
+                tm = _TYPE_ANN_ASSIGN.match(s, j)
+                if tm:  # typed assignment: ``LICENSE_ID: str = "GPL-3.0"``, ``const licenseType: string = "..."``
+                    j = self.skip_ws(tm.end(), True)
+                    if j >= n:
+                        return
             if noop and self.lang in ("ruby", "rb"):
                 cm = _RB_COMBINATOR.match(s, j)
                 if cm:
@@ -1476,6 +1625,23 @@ def _extract_html_kv(val: str, soft: list[str]) -> str:
         return hrefs[0]
     soft.extend(hrefs)
     return plain
+
+
+def _extract_html_markup_val(seg: str, soft: list[str]) -> str:
+    """Extract the licence value from an HTML fragment (inline label tail or table/dl cell): strips non-link HTML tags
+    (so empty form inputs like ``<input name="license"/>`` declare nothing), preserves unknown ``href`` targets when
+    visible text is empty, and delegates recognised licence links to ``_extract_html_kv``."""
+    if "<" not in seg or ">" not in seg:
+        return (html.unescape(seg) if "&" in seg else seg).strip(" \t*#/")
+    all_hrefs = _HREF.findall(seg)
+    if all_hrefs:
+        if any(_url_id(h) is not None for h in all_hrefs):
+            return _extract_html_kv(seg, soft)
+        raw_plain = _XML_TAGS.sub(" ", seg).strip(" \t*#/")
+        plain = (html.unescape(raw_plain) if "&" in raw_plain else raw_plain).strip(" \t*#/")
+        return plain or all_hrefs[0]
+    raw_plain = _XML_TAGS.sub(" ", seg).strip(" \t*#/")
+    return (html.unescape(raw_plain) if "&" in raw_plain else raw_plain).strip(" \t*#/")
 
 
 # Lines that may precede the licence comment without being code: tags, package/module lines, encoding cookies.
@@ -2001,6 +2167,7 @@ class FileLicenceScanner:
             body = body.replace("<![CDATA[", "").replace("]]>", "")
             ids: list[str] = []
             urls: list[str] = list(attr_urls)
+            comment_tags: list[str] = []
             other = 0
             other_texts: list[str] = []
             for c in _XML_CHILD.finditer(body):
@@ -2011,6 +2178,9 @@ class FileLicenceScanner:
                     ids.append(inner)
                 elif tag in _XML_URL_TAGS:
                     urls.append(inner)
+                elif tag in _XML_COMMENT_TAGS:
+                    if inner:
+                        comment_tags.append(inner)
                 else:
                     other += 1
                     if inner:
@@ -2022,15 +2192,19 @@ class FileLicenceScanner:
                 # id attribute (``<license id="MIT">Personal use only.</license>``). It is drop evidence only when it is
                 # recognised as the standard text (or a bare pointer to the licence file) of the licence the element names.
                 (soft if attr_vals and _body_is_named_text(leftover, attr_vals) else out).append(leftover)
+            ref_ids = ids or attr_vals
+            for ct in comment_tags:
+                (soft if ref_ids and _body_is_named_text(ct, ref_ids) else out).append(ct)
             if comments:
                 if attr_vals or (not ids and not urls):
                     out.extend(comments)
                 else:
                     for c in _XML_CHILD.finditer(raw_body):
-                        if c.group(1).lower() in _XML_ID_TAGS and "<!--" in (c.group(2) or ""):
+                        if c.group(1).lower() in (_XML_ID_TAGS | _XML_COMMENT_TAGS) and "<!--" in (c.group(2) or ""):
                             for ic in _XML_COMMENT.findall(c.group(2) or ""):
-                                if ic.strip():
-                                    out.append(ic.strip())
+                                ic = (html.unescape(ic) if "&" in ic else ic).strip()
+                                if ic:
+                                    out.append(ic)
                     for cm_txt in comments:
                         if (_has_refused_cf(cm_txt) or _has_non_ascii_letter(cm_txt)
                                 or any(_XML_COMMENT_RESTRICT.search(v) is not None for v in _nfkc_views(cm_txt))):
@@ -2050,9 +2224,10 @@ class FileLicenceScanner:
         return out
 
     @staticmethod
-    def _markup_values(text: str, values: list[str], soft: list[str]) -> None:
-        """``<meta name="license" content="X">`` and ``<PackageLicenseExpression>X</PackageLicenseExpression>``: the
-        values are declarations; ``PackageLicenseUrl`` / ``licenseUrl`` are drop evidence only."""
+    def _markup_values(text: str, values: list[str], soft: list[str], bad: list[str]) -> None:
+        """HTML ``<meta name="license" ...>``, ``<link|a rel="license" href=...>``, ``<b>License:</b> X``, table/dl
+        cells (``<td>License:</td><td>X</td>``), and MSBuild / NuSpec properties (``<PackageLicenseExpression>``,
+        ``<PackageLicenseFile>``, ``<PackageLicenseUrl>``, ``<licenseUrl>``)."""
         for tm in _META_TAG.finditer(text):
             attrs = {a.group(1).lower(): html.unescape(a.group(2) or a.group(3) or a.group(4) or "")
                      for a in _META_ATTR.finditer(tm.group(1))}
@@ -2060,11 +2235,273 @@ class FileLicenceScanner:
             content = attrs.get("content", "").strip()
             if content and names & _META_NAMES and content.lower() not in _NULLISH:
                 values.append(content)
-        for mm in _MSBUILD_LIC.finditer(text):
-            val = html.unescape(mm.group(2)).strip()
-            if not val:
+        for lm in _LINK_TAG.finditer(text):
+            attrs = {a.group(1).lower(): html.unescape(a.group(2) or a.group(3) or a.group(4) or "")
+                     for a in _META_ATTR.finditer(lm.group(2))}
+            rel_tokens = set(attrs.get("rel", "").lower().split())
+            if not (rel_tokens & _META_NAMES):
                 continue
-            (values if mm.group(1).lower() == "packagelicenseexpression" else soft).append(val)
+            href = attrs.get("href", "").strip()
+            href_id = (_url_id(href) or "").lower() if href else ""
+            if href and href.lower() not in _NULLISH:
+                values.append(href)
+            title = attrs.get("title", "").strip()
+            if title and title.lower() not in _NULLISH:
+                if (_has_refused_cf(title) or _has_non_ascii_letter(title) or not href_id
+                        or ((normalise_licence_value(title) or title).strip().lower() != href_id
+                            and (_name_id(title) or "").lower() != href_id)):
+                    values.append(title)
+            if lm.group(1).lower() == "a":
+                close_m = _HTML_A_CLOSE.search(text, lm.end(), lm.end() + 250)
+                if close_m is None:
+                    soft.append(text[lm.end():lm.end() + 250])
+                    values.append("html_link_cut")
+                elif close_m.start() > lm.end():
+                    raw_in = _XML_TAGS.sub(" ", text[lm.end():close_m.start()]).strip()
+                    inner = (html.unescape(raw_in) if "&" in raw_in else raw_in).strip()
+                    if inner and inner.lower() not in _NULLISH:
+                        if (_has_refused_cf(inner) or _has_non_ascii_letter(inner) or not href_id
+                                or ((normalise_licence_value(inner) or inner).strip().lower() != href_id
+                                    and (_name_id(inner) or "").lower() != href_id)):
+                            values.append(inner)
+        for rx in (_HTML_INLINE_KV, _HTML_BLOCK_KV):
+            for hm in rx.finditer(text):
+                raw = hm.group("val")
+                cut_m = _HTML_BLOCK_CUT.search(raw)
+                seg = raw[:cut_m.start()] if cut_m else raw
+                if not cut_m and len(raw) == _KV_VALUE_MAX and hm.end() < len(text) and text[hm.end()] not in "\r\n":
+                    bad.append("kv_value_cut")
+                if "<!--" in seg:
+                    for c in _XML_COMMENT.findall(seg):
+                        c = (html.unescape(c) if "&" in c else c).strip()
+                        if c:
+                            values.append(c)
+                    seg = _XML_COMMENT.sub(" ", seg)
+                    if "<!--" in seg:
+                        values.append("xml_comment_unclosed")
+                val = _extract_html_markup_val(seg, soft)
+                if val and val.lower() not in _NULLISH:
+                    values.append(val)
+        for cm_open in _HTML_CELL_OPEN.finditer(text):
+            vtag = cm_open.group("vtag").lower()
+            cl = _HTML_CELL_CLOSE[vtag].search(text, cm_open.end(), cm_open.end() + 600)
+            if cl is None:
+                soft.append(text[cm_open.end():cm_open.end() + 400])
+                values.append("html_cell_cut")
+                continue
+            seg = text[cm_open.end():cl.start()]
+            if "<!--" in seg:
+                for c in _XML_COMMENT.findall(seg):
+                    c = (html.unescape(c) if "&" in c else c).strip()
+                    if c:
+                        values.append(c)
+                seg = _XML_COMMENT.sub(" ", seg)
+                if "<!--" in seg:
+                    values.append("xml_comment_unclosed")
+            val = _extract_html_markup_val(seg, soft)
+            if val and val.lower() not in _NULLISH:
+                values.append(val)
+        for mm in _MSBUILD_OPEN.finditer(text):
+            attrs_s = mm.group("attrs") or ""
+            if attrs_s.rstrip().endswith("/"):
+                continue
+            for am in _XML_ATTR_ALL.finditer(attrs_s):
+                ak = am.group("k").lower()
+                av = (am.group("a") if am.group("a") is not None else am.group("b")).strip()
+                if av and ak != "condition" and not (ak == "xmlns" or ak.startswith("xmlns:")):
+                    values.append(html.unescape(av) if "&" in av else av)
+            tag = mm.group("tag").lower()
+            cl = _MSBUILD_CLOSE[tag].search(text, mm.end(), mm.end() + _XML_READ_MAX)
+            if cl is None:
+                soft.append(text[mm.end():mm.end() + 400])
+                values.append("msbuild_value_cut")
+                continue
+            raw_inner = text[mm.end():cl.start()]
+            if "<!--" in raw_inner:
+                for c in _XML_COMMENT.findall(raw_inner):
+                    c = (html.unescape(c) if "&" in c else c).strip()
+                    if c:
+                        values.append(c)
+                inner = _XML_COMMENT.sub("", raw_inner)
+                if "<!--" in inner:
+                    values.append("xml_comment_unclosed")
+            else:
+                inner = raw_inner
+            inner = inner.replace("<![CDATA[", "").replace("]]>", "")
+            if "<" in inner and ">" in inner:
+                inner = _XML_TAGS.sub(" ", inner)
+            val = (html.unescape(inner) if "&" in inner else inner).strip()
+            if tag == "packagelicensefile":
+                if val:
+                    soft.append(val)
+                    values.append("package_license_file")
+            elif val:
+                values.append(val)
+
+    def _markdown_prose_values(self, text: str, values: list[str], soft: list[str], allow_h1: bool = True) -> None:
+        """Markdown/prose ``## License`` (and Setext ``License\\n===``) sections plus ``licensed/released/distributed
+        under X`` grant statements. Sections fail closed: unless the section body is empty, canonical MIT/Apache-2.0
+        text, a classified permissive licence name, or a strict grant sentence naming a classified permissive licence
+        (plus optional bare pointer), it quarantines (or drops on copyleft/restricted evidence)."""
+        lines = text.split("\n")
+        n_lines = len(lines)
+
+        def clean_md(raw: str) -> str:
+            def _rep_badge(mo: "re.Match[str]") -> str:
+                alt, _img, url = mo.group(1).strip(), mo.group(2).strip(), mo.group(3).strip()
+                if url and _url_id(url) is not None:
+                    soft.append(url)
+                if alt:
+                    alt = re.sub(r"^licen[cs]e[ \t]*:[ \t]*", "", alt, flags=re.IGNORECASE).strip()
+                return alt or url
+
+            def _rep_link(mo: "re.Match[str]") -> str:
+                lbl, url = mo.group(1).strip(), mo.group(2).strip()
+                if url and _url_id(url) is not None:
+                    soft.append(url)
+                return lbl or url
+
+            s = _MD_BADGE.sub(_rep_badge, raw)
+            s = _MD_LINK.sub(_rep_link, s)
+            if "<" in s and ">" in s:
+                s = _XML_TAGS.sub(" ", s)
+            s = s.replace("**", "").replace("__", "").replace("`", "")
+            return html.unescape(s) if "&" in s else s
+
+        def strip_grant_val(v: str) -> str:
+            v = _MD_INLINE_POINTER.sub("", v.strip(" \t*_,;:")).strip(" \t*_,;:")
+            v = _MD_GRANT_TRAIL.sub("", v).strip(" \t*_,;:")
+            return v
+
+        def scan_section(sec_lines: list[str], truncated: bool) -> None:
+            # Strip trailing Markdown reference-link definitions (``[ref]: https://...``), keeping URLs for drop evidence
+            kept_lines: list[str] = []
+            for raw_ln in sec_lines:
+                rm = _MD_REF_DEF.match(raw_ln)
+                if rm:
+                    url = rm.group("url")
+                    title = rm.group("title") or ""
+                    if _url_id(url) is not None:
+                        soft.append(url)
+                    if (not title or (not _has_refused_cf(title) and not _has_non_ascii_letter(title)
+                                      and not any(_XML_COMMENT_RESTRICT.search(v) for v in _nfkc_views(title)))):
+                        continue
+                kept_lines.append(raw_ln)
+            sec_raw = "\n".join(kept_lines).strip()
+            if not sec_raw:
+                return
+            # Drop evidence first: bare copyleft tokens and copyleft URLs in the section always drop
+            for view in _nfkc_views(sec_raw):
+                for rx in (_BARE_TOKEN, _BARE_TOKEN_CS):
+                    for bm in rx.finditer(view):
+                        if not self._line_is_compat(view, bm.start(), bm.end()):
+                            soft.append(bm.group(0))
+            cleaned = clean_md(sec_raw).strip()
+            if _has_refused_cf(sec_raw) or _has_non_ascii_letter(sec_raw) or _has_refused_cf(cleaned) or _has_non_ascii_letter(cleaned):
+                values.append(cleaned[:200] or sec_raw[:200])
+                return
+            if truncated:
+                values.append("md_license_section_cut")
+                return
+            # Check canonical standard text (with strict leading copyright/title lines) — NOT bare pointers alone
+            norm_lines: list[str] = []
+            for raw_ln in cleaned.split("\n"):
+                raw_cf = _has_any_cf(raw_ln)
+                ln = normalise_expression(raw_ln) if not raw_ln.isascii() else raw_ln
+                ln = ln.strip()
+                if not ln:
+                    continue
+                if not norm_lines and not raw_cf and (
+                        _is_strict_copyright(ln) or _is_body_title(ln, set(_CANON_TEXTS))):
+                    continue
+                norm_lines.append(ln)
+            if not norm_lines:
+                values.append(cleaned[:200])
+                return
+            joined = " ".join(norm_lines)
+            if len(joined) >= 40:
+                got = _shingles(joined)
+                if got:
+                    for key, canon in _CANON_TEXTS.items():
+                        ref = _CANON_SHINGLES.get(key)
+                        if ref is None:
+                            ref = _CANON_SHINGLES[key] = _shingles(canon)
+                        if got <= ref and len(got) >= 0.9 * len(ref):
+                            return
+            cand = re.sub(r"^licen[cs]e[ \t]*:[ \t]*", "", joined, flags=re.IGNORECASE).strip(" \t.")
+            if cand and self._value_reason(cand) is None:
+                return
+            gm = _MD_GRANT_SENT.match(joined)
+            if gm:
+                val = strip_grant_val(gm.group("val"))
+                tail = (gm.group("tail") or "").strip()
+                if val and self._value_reason(val) is None:
+                    if not tail or _MD_TAIL_POINTER.fullmatch(tail) is not None:
+                        return
+                    values.append(tail[:200])
+                    return
+                if val:
+                    values.append(val)
+                    if tail:
+                        soft.append(tail[:200])
+                    return
+            values.append(joined[:200])
+
+        in_fence = False
+        idx = 0
+        non_fence_chunks: list[str] = []
+        while idx < n_lines:
+            ln = lines[idx].rstrip("\r")
+            if _MD_FENCE.match(ln):
+                in_fence = not in_fence
+                idx += 1
+                continue
+            if in_fence:
+                idx += 1
+                continue
+            hm = _MD_LIC_HEADING.match(ln)
+            is_heading = hm is not None and (allow_h1 or ln.lstrip().startswith("##"))
+            is_setext = (not is_heading and _MD_SETEXT_LIC.match(ln) is not None
+                         and idx + 1 < n_lines and _MD_SETEXT_UNDER.match(lines[idx + 1].rstrip("\r")) is not None)
+            if is_heading or is_setext:
+                idx += 2 if is_setext else 1
+                sec_lines: list[str] = []
+                chars = 0
+                truncated = False
+                while idx < n_lines:
+                    sln = lines[idx].rstrip("\r")
+                    if _MD_FENCE.match(sln):
+                        idx += 1
+                        continue
+                    if _MD_ANY_HEADING.match(sln):
+                        break
+                    if (sln.strip() and idx + 1 < n_lines
+                            and _MD_SETEXT_UNDER.match(lines[idx + 1].rstrip("\r")) is not None):
+                        break
+                    if len(sec_lines) >= _MD_SECTION_MAX_LINES or chars + len(sln) > _MD_SECTION_MAX_CHARS:
+                        truncated = True
+                        break
+                    sec_lines.append(sln)
+                    chars += len(sln) + 1
+                    idx += 1
+                scan_section(sec_lines, truncated)
+                continue
+            non_fence_chunks.append(ln)
+            idx += 1
+        prose = "\n".join(non_fence_chunks)
+        for gm in _MD_PROSE_GRANT.finditer(prose):
+            before = prose[max(0, gm.start() - 24):gm.start()]
+            if _MD_NEG_BEFORE.search(before):
+                continue
+            val = strip_grant_val(clean_md(gm.group("val")))
+            if not val or val.lower() in _NULLISH:
+                continue
+            line_start = gm.start() == 0 or prose[gm.start() - 1] == "\n" or (
+                before.rstrip(" \t").endswith("\n") or (len(before) == gm.start() and before.strip() == ""))
+            if gm.group("subj") or line_start:
+                values.append(val)
+            else:
+                soft.append(val)
 
     def _kv_collect(self, text: str, lang: Optional[str]) -> tuple[list[str], list[str], list[str]]:
         """``(values, soft, bad)``: every licence value declared by a comment key, declaration, manifest field or XML
@@ -2112,6 +2549,52 @@ class FileLicenceScanner:
                     val = _PROSE_CUT.split(raw, 1)[0].strip(" \t*_#/")
                     if val and val.lower() not in _NULLISH:
                         values.append(val)
+            self._markdown_prose_values(text, values, soft, allow_h1=label in _PROSE_LANGS)
+        if label in _CODE_LANGS or not label:
+            for m in _BANNER_LICENSE.finditer(text):
+                nl = text.rfind("\n", max(0, m.start() - 300), m.start())
+                before = text[nl + 1:m.start()]
+                bstrip = before.lstrip()
+                in_comment = False
+                if bstrip.startswith("/*"):
+                    in_comment = "*/" not in bstrip[2:]
+                elif bstrip.startswith("<!--"):
+                    in_comment = "-->" not in bstrip[4:]
+                elif bstrip.startswith(_COMMENT_LEAD):
+                    in_comment = True
+                if not in_comment:
+                    for opener in ("//", "/*", "<!--"):
+                        oidx = before.rfind(opener)
+                        if oidx >= 0:
+                            prefix = before[:oidx]
+                            if prefix.count('"') % 2 == 0 and prefix.count("'") % 2 == 0:
+                                if (opener != "/*" or "*/" not in before[oidx + 2:]) and (
+                                        opener != "<!--" or "-->" not in before[oidx + 4:]):
+                                    in_comment = True
+                                    break
+                if not in_comment:
+                    continue
+                raw = m.group("val")
+                end_m = _COMMENT_END.search(raw)
+                seg = raw[:end_m.start()] if end_m else raw
+                if (not end_m and len(raw) == _KV_VALUE_MAX and m.end() < len(text)
+                        and text[m.end()] not in "\r\n"):
+                    bad.append("kv_value_cut")
+                parts = _PROSE_CUT.split(seg, 1)
+                val = parts[0].strip(" \t*#/")
+                if m.group(0).startswith("(") and val.endswith(")") and val.count(")") > val.count("("):
+                    val = val[:-1].strip(" \t*#/")
+                if len(parts) == 2:
+                    after_pipe = parts[1].strip(" \t*#/")
+                    if after_pipe:
+                        soft.append(after_pipe)
+                        if (_has_refused_cf(after_pipe) or _has_non_ascii_letter(after_pipe)
+                                or any(_XML_COMMENT_RESTRICT.search(v) for v in _nfkc_views(after_pipe))):
+                            values.append(after_pipe)
+                if "<" in val and ">" in val:
+                    val = _extract_html_kv(val, soft)
+                if val and val.lower() not in _NULLISH:
+                    values.append(val)
         has_key = _LICENSE_KEY_ANY.search(dtext) is not None
         json_ok = False
         if label in ("json", "jsonc"):
@@ -2140,16 +2623,19 @@ class FileLicenceScanner:
                              key_text == "license" and (nxt == "{" if label in _GRADLE_LANGS else nxt in "\"':a"))):
                     continue
             if m.group("dot") and label != "toml":
-                continue  # ``license.text = ...`` is a TOML dotted key; elsewhere an attribute access
+                continue  # ``license.text = ...`` / ``license.file = ...`` are TOML dotted keys; elsewhere attribute access
             if m.group("lf") and (label != "toml" or op != "="):
                 continue  # Cargo ``license-file = "..."`` only (``license_files`` / ``license-files`` are not read)
             # a plural bare name (``LICENSES = ['MIT', 'GPL']``) is a licence picker in code, not a declaration; the
             # plural counts only as a quoted key (``"licenses": [...]``) or an attribute (``spec.licenses = [...]``)
             if m.group("pl") and not m.group("q") and (m.start() == 0 or dtext[m.start() - 1] != "."):
                 continue
-            prefixed = m.start() > 0 and dtext[m.start() - 1] == "_"  # ``MY_LICENSE_NAME``: a constant, not a key
-            if m.group("sfx") and prefixed and m.group("sfx")[1:].lower() in ("expression", "identifier"):
-                continue  # ``SPDX_LICENSE_IDENTIFIER = "SPDX-License-Identifier"``: the name of a tag, not a declaration
+            spdx_tag_const = (
+                m.group("sfx") is not None
+                and m.group("sfx").lstrip("-_").lower() == "identifier"
+                and dtext[max(0, m.start() - 5):m.start()].lower() == "spdx_"
+                and dtext[m.end():m.end() + 48].lstrip(" \t\"'").lower().startswith("spdx-license-identifier")
+            )
             lo = max(0, m.start() - 200)  # the text before the key on its line, at most 200 characters
             nl = dtext.rfind("\n", lo, m.start())
             before = dtext[nl + 1:m.start()] if nl >= 0 else dtext[lo:m.start()]
@@ -2158,15 +2644,18 @@ class FileLicenceScanner:
                          or (label in ("ruby", "rb") and before.strip() != "")):
                 continue  # a comment line, or ruby ``license`` not at the start of its line: not a declaration
             in_flow = before.rstrip(" \t\"'")[-1:] in ("{", ",")
-            quoted = m.group("q") is not None
+            quoted = m.group("q") is not None or m.group("q1") is not None
             head = before[:-1] if quoted and before[-1:] in "\"'" else before  # without the key's own opening quote
-            soft_site = (_SIGNATURE.search(before) is not None                       # def f(license='x')
+            soft_site = (spdx_tag_const                                              # SPDX_LICENSE_IDENTIFIER tag name
+                         or _SIGNATURE.search(before) is not None                    # def f(license='x')
                          or head.lstrip().startswith(_COMMENT_LEAD)                  # a comment line
                          or head.count('"') % 2 == 1 or head.count("'") % 2 == 1    # inside a string literal
                          or (label in _PROSE_LANGS and not quoted))                  # prose that names the key
-            if m.group("lf"):
-                if not soft_site and before.strip() == "":
+            dot_field = re.sub(r"[^a-z]", "", m.group("dot").lower()) if m.group("dot") else ""
+            if m.group("lf") or dot_field == "file":
+                if not soft_site and op == "=" and _TOML_KEY_PREFIX.fullmatch(head) is not None:
                     bad.append("license_file_pointer")  # the licence is in another file: never read here, never admitted
+                    reader.site(m.end(), op, True, False, in_flow, noop)  # still read RHS for copyleft drop evidence
                 continue
             reader.site(m.end(), op, soft_site,
                         (declarative and not is_yaml and at_line_start and _BARE_LINE_PREFIX.fullmatch(before) is not None)
@@ -2181,7 +2670,7 @@ class FileLicenceScanner:
         if not json_ok:  # a parsed JSON document was read in full; YAML key lines of it carry nothing more
             values.extend(self._yaml_values(dtext, bad, is_yaml, soft))
         if "<" in dtext:
-            self._markup_values(dtext, values, soft)
+            self._markup_values(dtext, values, soft, bad)
             xml_bad: list[str] = []
             values.extend(self._xml_values(dtext, xml_bad, soft))
             if label not in _CODE_LANGS:  # XML held in a string of code is read for drop evidence only

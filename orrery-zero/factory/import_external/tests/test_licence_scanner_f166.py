@@ -223,9 +223,9 @@ def test_spdx_line_pattern_is_built_from_the_cap_constant_f166():
     assert "{_SPDX_LINE_MAX}" in line and not re.search(r"\{1,\d+\}", line)
 
 
-def test_gate_version_is_1_5_2():
+def test_gate_version_is_1_5_3():
     import import_external
-    assert import_external.GATE_VERSION == "import-gate-1.5.2"
+    assert import_external.GATE_VERSION == "import-gate-1.5.3"
 
 
 # =====================================================================================================================
@@ -583,7 +583,8 @@ RUBY_DSL_FORMS = [
     _case("s.license = { :type => 'MIT', :file => 'LICENSE' }\n", "ruby", "KEEP"),
     _case("s.license = { :type => 'GPL-3.0', :file => 'LICENSE' }\n", "ruby", "DROP"),
     _case("# License:: Licensed under the Apache License, Version 2.0 (the \"License\");\nx = 1\n", "ruby", "KEEP"),
-    _case("<td>License:</td><td>x</td>\n", "html", "KEEP"),
+    _case("<td>License:</td><td>x</td>\n", "html", "QUARANTINE"),  # T14: HTML table licence cells are now classified fail-closed
+    _case("<td>License:</td><td>MIT</td>\n", "html", "KEEP"),
 ]
 
 

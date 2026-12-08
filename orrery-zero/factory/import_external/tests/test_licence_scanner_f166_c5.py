@@ -246,5 +246,5 @@ def test_angle_bracket_spdx_normalisation_preserved(raw, want):
     assert normalise_licence_value(raw) == want
 
 
-def test_gate_version_is_1_5_2():
-    assert import_external.GATE_VERSION == "import-gate-1.5.2"
+def test_gate_version_is_1_5_3():
+    assert import_external.GATE_VERSION == "import-gate-1.5.3"
