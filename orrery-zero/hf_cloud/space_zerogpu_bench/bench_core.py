@@ -64,6 +64,15 @@ CONFIG_SPEC: dict[str, tuple[type, Any, Any]] = {
     "attn_backend": (str, "auto", ("auto", "cudnn", "efficient", "math")),
     "combine_step_stats": (bool, False, None),
     "grad_checkpoint": (bool, False, None),
+    "grad_checkpoint_mode": (str, "full", ("full", "sac")),
+    "grad_checkpoint_every": (int, 1, (1, 16)),
+    "fused_projections": (bool, False, None),
+    "muon_ns_mode": (str, "standard", ("standard", "gram", "turbo4")),
+    "sr_bf16_weights": (bool, False, None),
+    "ocp_fp8_linear": (bool, False, None),
+    "ocp_fp8_recipe": (str, "tensorwise", ("rowwise", "tensorwise")),
+    "samuon_rho": (float, 0.0, (0.0, 0.5)),
+    "skip_init_eval": (bool, False, None),
     "inductor_compile_threads": (int, 0, (0, 64)),  # 0 = torch default
     "fresh_compile_cache": (bool, True, None),
     "seed": (int, 1337, (0, 2**31 - 1)),
@@ -112,6 +121,12 @@ def validate_config(raw: Any) -> dict[str, Any]:
         raise ValueError("compile_mode needs compile=true")
     if cfg["intra_doc_backend"] != "auto" and not cfg["intra_doc_mask"]:
         raise ValueError("intra_doc_backend needs intra_doc_mask=true")
+    if cfg["fp8"] and cfg["ocp_fp8_linear"]:
+        raise ValueError("fp8 and ocp_fp8_linear are mutually exclusive")
+    if cfg["grad_checkpoint_mode"] != "full" and not cfg["grad_checkpoint"]:
+        raise ValueError("grad_checkpoint_mode needs grad_checkpoint=true")
+    if cfg["grad_checkpoint_every"] > 1 and not cfg["grad_checkpoint"]:
+        raise ValueError("grad_checkpoint_every > 1 needs grad_checkpoint=true")
     return cfg
 
 
@@ -124,6 +139,14 @@ def recipe_changes(cfg: dict[str, Any]) -> list[str]:
     out = []
     if cfg["fp8"]:
         out.append("fp8")
+    if cfg["ocp_fp8_linear"]:
+        out.append(f"ocp_fp8_linear={cfg['ocp_fp8_recipe']}")
+    if cfg["sr_bf16_weights"]:
+        out.append("sr_bf16_weights")
+    if cfg["muon_ns_mode"] == "turbo4":
+        out.append("muon_ns_mode=turbo4")
+    if cfg["samuon_rho"] > 0.0:
+        out.append(f"samuon_rho={cfg['samuon_rho']}")
     if tokens_per_step(cfg) != 32_768:
         out.append(f"tokens_per_step={tokens_per_step(cfg)}")
     if cfg["seq_len"] != D1_SCALARS["seq_len"]:
@@ -185,6 +208,23 @@ def build_train_argv(cfg: dict[str, Any], *, data_dir: Path, tokenizer_dir: Path
         argv.append("--combine-step-stats")
     if cfg["grad_checkpoint"]:
         argv.append("--grad-checkpoint")
+        if cfg["grad_checkpoint_mode"] != "full":
+            argv.extend(["--grad-checkpoint-mode", cfg["grad_checkpoint_mode"]])
+        if cfg["grad_checkpoint_every"] > 1:
+            argv.extend(["--grad-checkpoint-every", str(cfg["grad_checkpoint_every"])])
+    if cfg["fused_projections"]:
+        argv.append("--fused-projections")
+    if cfg["muon_ns_mode"] != "standard":
+        argv.extend(["--muon-ns-mode", cfg["muon_ns_mode"]])
+    if cfg["sr_bf16_weights"]:
+        argv.append("--sr-bf16-weights")
+    if cfg["ocp_fp8_linear"]:
+        argv.append("--ocp-fp8-linear")
+        argv.extend(["--ocp-fp8-recipe", cfg["ocp_fp8_recipe"]])
+    if cfg["samuon_rho"] > 0.0:
+        argv.extend(["--samuon-rho", str(cfg["samuon_rho"])])
+    if cfg["skip_init_eval"]:
+        argv.append("--skip-init-eval")
     argv.append("--no-final-save")
     return argv
 
