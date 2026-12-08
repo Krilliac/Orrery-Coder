@@ -282,9 +282,9 @@ def test_review_disjoint_summary_compares_matching_subsets_and_prints_deltas(dis
     doc, out, cli = disjoint_summary
     assert L.main([*cli, '--metric', 'lang_macro_disjoint']) == 0
     text = capsys.readouterr().out
-    assert '[lang_macro_disjoint]' in text and 'provisional' not in text
+    assert '[lang_macro_disjoint]' in text and 'provenance-override' not in text
     rows = {r['rung']: r for r in L.summarize(doc, out, metric='lang_macro_disjoint')}
-    assert rows['Qa']['decision']['decision'] == 'KEEP'
+    assert rows['Qa']['decision']['decision'].startswith('KEEP')
     assert rows['Qa']['decision']['lang_deltas']['gains']['python'] == pytest.approx(0.1)
     path = L.receipt_path(out, 'Qa', 1)
     rec = json.loads(path.read_text(encoding='utf-8'))
@@ -310,14 +310,14 @@ def test_review_disjoint_summary_rejects_and_labels_incomplete_baseline(disjoint
     selected.append('--allow-incomplete-provenance')
     assert L.main(selected) == 0
     text = capsys.readouterr().out
-    for needle in ('KEEP', 'incomplete training provenance', 'provisional', 'Q0 s1', 'python=+0.1000'):
+    for needle in ('KEEP', 'incomplete training provenance', 'provenance-override', 'Q0 s1', 'python=+0.1000'):
         assert needle in text
 
     assert L.main([*selected, '--json']) == 0
     [row] = json.loads(capsys.readouterr().out)
     assert row['rung'] == 'Qa'
     dec = row['decision']
-    assert dec['decision'] == 'KEEP' and dec['lang_deltas']['gains']['python'] == pytest.approx(0.1)
+    assert dec['decision'].startswith('KEEP') and dec['lang_deltas']['gains']['python'] == pytest.approx(0.1)
     assert dec['lang_macro_disjoint_provenance'] == {
         'status': 'incomplete', 'overridden': True,
         'receipts': [{'rung': 'Q0', 'seed': 1, 'unknown_training_provenance': counts}],
@@ -423,7 +423,7 @@ def test_review_historical_receipts_summarize_with_the_original_hash(tmp_path):
     out = tmp_path / 'runs'
     _historical_receipts(out)
     rows = {r['rung']: r for r in L.summarize(_doc(), out)}
-    assert rows['Qa']['decision']['decision'] == 'KEEP'
+    assert rows['Qa']['decision']['decision'].startswith('KEEP')
 
 
 def test_review_cpu_receipt_records_actual_eager_scope_and_hashes_runtime_imports(tmp_path):

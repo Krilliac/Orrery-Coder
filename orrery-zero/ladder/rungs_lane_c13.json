@@ -1,0 +1,274 @@
+{
+  "schema": "orrery-ladder-rung-fragment-v1",
+  "lane": "c13",
+  "notes": [
+    "Plan C13-A3 runs: Q0L_ck / M1_ck (2 seeds, final checkpoint saved) and mtp_steps=1 throughput pairs at 350M and 1B (the +27.9% tok/s cost of M1 is a 62M number; the relative cost of the head at 1B is unmeasured).",
+    "Run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2. Decision thresholds are the plan's proposed ones: joint MTP only if the 1B tok/s cost <= 10%, joint acceptance exceeds post-hoc by >= 0.10 on both seeds, and bpb is not a DROP.",
+    "UNVERIFIED: whether the 1B pair fits in 16 GB (batch 1 x accum 16, eager). If it does not fit on the main GPU, report the OOM and run it on Node1; no run was made while authoring. 350M uses batch 4 x accum 4 (32,768 tokens/step like the 150M throughput rungs).",
+    "Not here: the speculative bench (C13-A1) and the post-hoc head trainer (C13-A2) belong to the release/decode lane. The flex doc-mask throughput rungs (plan 2f, T_flex_*) are below: lane M's --intra-doc-backend is merged in the base, and the ladder spec key intra_doc_backend (default 'auto', hashed only when not 'auto') selects the path.",
+    "Flex rungs (plan 2f GPU queue item 1): run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2 (intra_doc_mask needs the <|file_sep|> document-start id). Each pair differs only in intra_doc_backend (sdpa vs flex); read tps_gain on the flex arm. Expected: flex is already the CUDA default (L5 -4.1% cost), so this quantifies it. The Node1 1b-core 4x1024 flex-on-triton A/B is a train_lm.py / Node1 launcher run, not a ladder rung. No run was made while authoring.",
+    "Throughput rungs here run seeds 1337/2027/3407 (3 runs per arm); the ladder summary reports warm tok/s as the MEDIAN with min/max (plan C13-C). The flex arms keep the default loss_tol (0.02) so a flex-vs-SDPA train-CE gap is REJECTed rather than ADOPTed; only the tok/s bar is disabled (adopt_min_gain -1)."
+  ],
+  "rungs": [
+    {
+      "id": "Q0L_ck",
+      "group": "CK",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "description": "Q0L with the final checkpoint saved (save_checkpoints.final): the trunk for the post-hoc MTP head (C13-A2) and the target of the speculative bench (C13-A1). A fresh run under the new runner hash.",
+      "hypothesis": "Same bpb as Q0L within the seed spread; produces ckpt/Q0L_ck__s<seed>/final.",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "save_checkpoints": {
+          "final": true
+        }
+      }
+    },
+    {
+      "id": "M1_ck",
+      "group": "CK",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "Q0L_ck",
+      "description": "M1_mtp1_w0.3 (one jointly trained MTP head, weight 0.3) with the final checkpoint saved: the joint-trained arm of the C13-A3 decision. The MTP head is kept in the saved model (export drops it).",
+      "hypothesis": "Joint acceptance exceeds post-hoc acceptance by >= 0.10 absolute on both seeds (C13-A3 rule); bpb must not be a DROP vs Q0L_ck.",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "config_overrides": {
+          "mtp_steps": 1,
+          "mtp_loss_weight": 0.3
+        },
+        "save_checkpoints": {
+          "final": true
+        }
+      }
+    },
+    {
+      "id": "T_350m_base",
+      "group": "TM",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "adopt_min_gain": -1.0,
+      "loss_tol": 10.0,
+      "description": "Throughput baseline, zero-core-350m-gqa, mtp_steps=0.",
+      "run": {
+        "preset": "zero-core-350m-gqa",
+        "compile_mode": "model",
+        "tokens": 5242880,
+        "batch_size": 4,
+        "grad_accum": 4,
+        "eval": "none"
+      }
+    },
+    {
+      "id": "T_350m_mtp1",
+      "group": "TM",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "allow_arch_change": true,
+      "compare_to": "T_350m_base",
+      "adopt_min_gain": -1.0,
+      "loss_tol": 10.0,
+      "description": "Throughput, zero-core-350m-gqa, mtp_steps=1. Measurement only (adopt_min_gain -1, loss_tol 10: read tps_gain against T_350m_base).",
+      "run": {
+        "preset": "zero-core-350m-gqa",
+        "compile_mode": "model",
+        "tokens": 5242880,
+        "batch_size": 4,
+        "grad_accum": 4,
+        "eval": "none",
+        "config_overrides": {
+          "mtp_steps": 1,
+          "mtp_loss_weight": 0.3
+        }
+      }
+    },
+    {
+      "id": "T_1b_base",
+      "group": "TM",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "adopt_min_gain": -1.0,
+      "loss_tol": 10.0,
+      "description": "Throughput baseline, zero-core-1b-gqa, mtp_steps=0.",
+      "run": {
+        "preset": "zero-core-1b-gqa",
+        "compile_mode": "none",
+        "tokens": 2097152,
+        "batch_size": 1,
+        "grad_accum": 16,
+        "eval": "none"
+      }
+    },
+    {
+      "id": "T_1b_mtp1",
+      "group": "TM",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "allow_arch_change": true,
+      "compare_to": "T_1b_base",
+      "adopt_min_gain": -1.0,
+      "loss_tol": 10.0,
+      "description": "Throughput, zero-core-1b-gqa, mtp_steps=1. Measurement only (adopt_min_gain -1, loss_tol 10: read tps_gain against T_1b_base).",
+      "run": {
+        "preset": "zero-core-1b-gqa",
+        "compile_mode": "none",
+        "tokens": 2097152,
+        "batch_size": 1,
+        "grad_accum": 16,
+        "eval": "none",
+        "config_overrides": {
+          "mtp_steps": 1,
+          "mtp_loss_weight": 0.3
+        }
+      }
+    },
+    {
+      "id": "T_flex_62m_sdpa",
+      "group": "TF",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "adopt_min_gain": -1.0,
+      "description": "Throughput baseline, zero-core-62m-gqa, intra_doc_mask on, boolean-mask SDPA forced (intra_doc_backend=sdpa), compiled.",
+      "run": {
+        "preset": "zero-core-62m-gqa",
+        "compile_mode": "model",
+        "tokens": 10485760,
+        "batch_size": 8,
+        "grad_accum": 2,
+        "eval": "none",
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "config_overrides": {
+          "intra_doc_mask": true
+        },
+        "intra_doc_backend": "sdpa"
+      }
+    },
+    {
+      "id": "T_flex_62m_flex",
+      "group": "TF",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": "T_flex_62m_sdpa",
+      "adopt_min_gain": -1.0,
+      "description": "Throughput, zero-core-62m-gqa, intra_doc_mask on, FlexAttention forced (intra_doc_backend=flex), compiled. Measurement only (adopt_min_gain -1: read tps_gain; the default loss_tol still refuses a CE gap).",
+      "run": {
+        "preset": "zero-core-62m-gqa",
+        "compile_mode": "model",
+        "tokens": 10485760,
+        "batch_size": 8,
+        "grad_accum": 2,
+        "eval": "none",
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "config_overrides": {
+          "intra_doc_mask": true
+        },
+        "intra_doc_backend": "flex"
+      }
+    },
+    {
+      "id": "T_flex_350m_sdpa",
+      "group": "TF",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "adopt_min_gain": -1.0,
+      "description": "Throughput baseline, zero-core-350m-gqa, intra_doc_mask on, boolean-mask SDPA forced (intra_doc_backend=sdpa), compiled.",
+      "run": {
+        "preset": "zero-core-350m-gqa",
+        "compile_mode": "model",
+        "tokens": 5242880,
+        "batch_size": 4,
+        "grad_accum": 4,
+        "eval": "none",
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "config_overrides": {
+          "intra_doc_mask": true
+        },
+        "intra_doc_backend": "sdpa"
+      }
+    },
+    {
+      "id": "T_flex_350m_flex",
+      "group": "TF",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": "T_flex_350m_sdpa",
+      "adopt_min_gain": -1.0,
+      "description": "Throughput, zero-core-350m-gqa, intra_doc_mask on, FlexAttention forced (intra_doc_backend=flex), compiled. Measurement only (adopt_min_gain -1: read tps_gain; the default loss_tol still refuses a CE gap).",
+      "run": {
+        "preset": "zero-core-350m-gqa",
+        "compile_mode": "model",
+        "tokens": 5242880,
+        "batch_size": 4,
+        "grad_accum": 4,
+        "eval": "none",
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "config_overrides": {
+          "intra_doc_mask": true
+        },
+        "intra_doc_backend": "flex"
+      }
+    }
+  ]
+}

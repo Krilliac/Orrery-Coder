@@ -38,7 +38,7 @@ per language, documents picked by a seeded content hash so every run scores the 
 knows ``lang_macro`` and ``lang_macro_disjoint``. The latter scores held-out repositories absent from the known training
 inventory. Receipts report training occurrences with unknown repository and their source-text UTF-8 bytes, overall and
 by language. Summaries require complete training provenance by default. ``--allow-incomplete-provenance`` labels
-provisional scores and comparisons. For legacy shards, factory/derive_training_repositories.py can recover exact
+provenance-override scores and comparisons. For legacy shards, factory/derive_training_repositories.py can recover exact
 counts in a manifest-bound sidecar. Both metrics share one scoring pass. Empty held-out language files are listed
 separately, and held-out documents with unknown repository identity contribute only to the ordinary metric.
 
@@ -55,10 +55,12 @@ import copy
 import functools
 import gc
 import hashlib
+import importlib
 import json
 import math
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -75,9 +77,10 @@ for _p in (str(REPO_ROOT),):
         sys.path.insert(0, _p)
 
 from orrery.artifact_paths import portable_value, resolve_work_root
-from orrery.bpb import (  # noqa: E402,F401  (re-exported: the ladder and its tests use these names)
+from orrery.bpb import (  # noqa: E402,F401  (re-exported: moved to orrery/bpb.py, plan C5-B)
     SPECIAL_SAMPLE_TEXTS,
     _bytes_to_unicode,
+    bpb,
     build_byte_length_table,
     check_byte_length_table,
 )
@@ -109,6 +112,7 @@ RUN_DEFAULTS: dict[str, Any] = {
     "tf32": True,
     "attn_backend": "auto",
     "deltanet_backend": "auto",
+    "intra_doc_backend": "auto",  # intra-document mask path: auto | flex | sdpa (plan 2f); hashed only when not "auto"
     "eval": "full",  # "none" = throughput rung: train CE only, no val / held-out passes
     "warmup_steps": 3,  # steps excluded from warm tok/s and peak VRAM (compile + allocator + optimizer state)
     "eval_points": 4,  # cheap intermediate evals at i/(n+1) of the run, plus the final full eval
@@ -117,11 +121,36 @@ RUN_DEFAULTS: dict[str, Any] = {
     "heldout_docs_mid": 64,  # intermediate evals score only the primary held-out set, this many docs
     "heldout_lang_dir": None,  # dir of <lang>.jsonl held-out files: per-language bpb in the final eval (None = off)
     "heldout_lang_tokens": 200_000,  # scored tokens per language (only used when heldout_lang_dir is set)
+    "tail_evals": None,  # {"count": K, "every_steps": E}: full evals at the last K points (E steps apart, the final one included)
+    "save_checkpoints": None,  # {"final": bool, "tail": bool}: save_pretrained into <out>/ckpt/<rung>__s<seed>/
+    "recall_probes": None,  # synthetic recall probes (eval/recall_probes.py): None = off, else a config dict, see RECALL_PROBE_KEYS
     "seed": 1337,
     "rung": "adhoc",
 }
 RUN_KEYS = tuple(RUN_DEFAULTS)
 LANG_EVAL_KEYS = ("heldout_lang_dir", "heldout_lang_tokens")
+# The ONLY spec fields the command line may override (--heldout-lang-dir / --heldout-lang-tokens). A receipt records the
+# ones it was launched with under ``cli_overrides`` and the staleness check re-applies exactly those (allow list).
+CLI_OVERRIDE_KEYS = LANG_EVAL_KEYS
+RECALL_EVAL_KEYS = ("recall_probes",)
+# Checkpoint / tail-eval seam (plan C5-CK): both None = off, and then absent from the spec hash.
+CKPT_SPEC_KEYS = ("tail_evals", "save_checkpoints")
+INTRA_DOC_BACKEND_DEFAULT = "auto"
+INTRA_DOC_BACKENDS = ("auto", "flex", "sdpa")
+TAIL_EVAL_KEYS = ("count", "every_steps")
+SAVE_CHECKPOINT_KEYS = ("final", "tail")
+# ``recall_probes`` config keys with their defaults (the resolved config, not the sparse spec value, is what a run uses).
+RECALL_PROBE_DEFAULTS: dict[str, Any] = {
+    "seed": 1337,
+    "kinds": ["mqar_py", "kv_json", "kv_en"],
+    "n_values": [4, 16, 64],
+    "fills": [0, 512, "fill"],
+    "items_per_cell": 4,
+    "mid_per_cell": 1,  # the cheap subset scored at intermediate eval points: first k items of every cell
+    "margin": 16,
+    "batch_size": 4,
+}
+RECALL_PROBE_KEYS = tuple(RECALL_PROBE_DEFAULTS)
 # Known ``optim_opts`` keys with their off/baseline values. ``normuon`` .. ``lm_head_lr_mult`` are keyword arguments of
 # ``HybridMuonAdamW.from_model``; ``z_loss_coef`` is applied to the model (OrreryForCausalLM.z_loss_coef). All are
 # export-free: they only change how weights are trained, never the exported Qwen3 inference graph.
@@ -133,8 +162,14 @@ OPTIM_OPT_DEFAULTS: dict[str, Any] = {
     "z_loss_coef": 0.0,
     "embed_lr_mult": 1.0,
     "lm_head_lr_mult": 1.0,
+    "mu_centering": False,  # C5-MU: subtract the mean embedding row after every opt.step() (tied embeddings only)
+    "mu_loss_coef": 0.0,  # C5-MU: add coef * ||mean embedding row||^2 to the loss (tied embeddings only)
 }
 OPTIM_OPT_KEYS = tuple(OPTIM_OPT_DEFAULTS)
+# Keys that are NOT keyword arguments of ``HybridMuonAdamW.from_model``: applied to the model or the training step.
+NON_OPTIMIZER_OPT_KEYS = ("z_loss_coef", "mu_centering", "mu_loss_coef")
+# Keys that stay out of the spec hash while at their default, so receipts measured before they existed keep their hash.
+HASH_NEUTRAL_OPT_KEYS = ("mu_centering", "mu_loss_coef")
 NS_COEFF_CHOICES = ("default", "polar_express")
 LOADER_KEYS = ("doc_shuffle", "fim_rate", "fim_spm_rate", "bos_id", "fim_ids", "randomize_first_epoch")
 COMPILE_MODES = ("blocks", "model", "none")
@@ -150,6 +185,8 @@ THROUGHPUT_INVARIANT_SPEC = (
     "preset", "config_overrides", "loader_opts", "seq_len", "batch_size", "grad_accum", "tokens", "tf32", "attn_backend",
     "deltanet_backend", "eval",
 )
+# spec fields a throughput rung with ``allow_arch_change`` may differ in from its baseline (the architecture under test)
+ARCH_SPEC_FIELDS = ("preset", "config_overrides")
 ENV_INVARIANT = ("torch", "triton", "fla", "device_name")
 
 
@@ -220,7 +257,111 @@ def validate_spec(spec: dict[str, Any]) -> None:
             raise ValueError(f"{spec['rung']}: heldout_lang_dir needs eval='full' (throughput rungs run no evaluation)")
         if int(spec.get("heldout_lang_tokens", 0)) < 2:
             raise ValueError(f"{spec['rung']}: heldout_lang_tokens must be >= 2, got {spec.get('heldout_lang_tokens')!r}")
+    if spec.get("intra_doc_backend", INTRA_DOC_BACKEND_DEFAULT) not in INTRA_DOC_BACKENDS:
+        raise ValueError(
+            f"{spec['rung']}: intra_doc_backend must be one of {list(INTRA_DOC_BACKENDS)}, got {spec.get('intra_doc_backend')!r}"
+        )
+    validate_recall_probes(spec)
+    validate_checkpoint_options(spec)
     validate_optim_opts(spec["rung"], spec["optim_opts"])
+
+
+def validate_checkpoint_options(spec: dict[str, Any]) -> None:
+    """``tail_evals`` / ``save_checkpoints`` (plan C5-CK): unknown keys and wrong types are errors, never silently off."""
+    rung = spec["rung"]
+    tail, save = spec.get("tail_evals"), spec.get("save_checkpoints")
+    if tail is not None:
+        if not isinstance(tail, dict) or set(tail) != set(TAIL_EVAL_KEYS):
+            raise ValueError(f"{rung}: tail_evals must be an object with exactly {list(TAIL_EVAL_KEYS)}, got {tail!r}")
+        for key in TAIL_EVAL_KEYS:
+            if isinstance(tail[key], bool) or not isinstance(tail[key], int) or tail[key] < 1:
+                raise ValueError(f"{rung}: tail_evals.{key} must be an integer >= 1, got {tail[key]!r}")
+        if spec["eval"] != "full":
+            raise ValueError(f"{rung}: tail_evals needs eval='full' (throughput rungs run no evaluation)")
+    if save is not None:
+        if not isinstance(save, dict) or not save or set(save) - set(SAVE_CHECKPOINT_KEYS):
+            raise ValueError(f"{rung}: save_checkpoints must be a non-empty object with keys from {list(SAVE_CHECKPOINT_KEYS)}, got {save!r}")
+        for key, val in save.items():
+            if not isinstance(val, bool):
+                raise ValueError(f"{rung}: save_checkpoints.{key} must be a boolean, got {val!r}")
+        if save.get("tail") and tail is None:
+            raise ValueError(f"{rung}: save_checkpoints.tail needs tail_evals (it saves at the tail eval points)")
+
+
+def tail_eval_steps(total_steps: int, count: int, every_steps: int) -> list[int]:
+    """Steps of the last ``count`` evals, ``every_steps`` apart, ending at ``total_steps`` (the final eval, included)."""
+    steps = [total_steps - every_steps * i for i in range(int(count) - 1, -1, -1)]
+    if steps[0] < 1:
+        raise ValueError(
+            f"tail_evals count={count} every_steps={every_steps} starts at step {steps[0]} of a {total_steps}-step run"
+        )
+    return steps
+
+
+def save_run_checkpoint(model: Any, path: Path) -> dict[str, Any]:
+    """``save_pretrained`` of the current weights (blocks swapped back to eager, so no ``_orig_mod`` keys); returns the
+    record that goes into the receipt. Weights keep the training dtype (fp32 master weights under bf16 autocast)."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    with eager_blocks(model):
+        model.save_pretrained(path, safe_serialization=True)
+    weights = path / "model.safetensors"
+    return {"weights_sha256": _sha256_file(weights) if weights.is_file() else None,
+            "weights_bytes": weights.stat().st_size if weights.is_file() else None}
+
+
+_RECALL_PROBES_MODULE = "recall_probes"
+_RESTAMP_MODULE = "restamp_tokenizer"
+
+
+def _recall_probes_module():
+    """``orrery-zero/eval/recall_probes.py`` (a bare-name module, like run_e1_harness)."""
+    eval_dir = REPO_ROOT / "orrery-zero" / "eval"
+    if str(eval_dir) not in sys.path:
+        sys.path.insert(0, str(eval_dir))
+    # A variable module name keeps this out of code_hashes()'s import closure (it only follows constant names): the
+    # probe generator is hashed into evaluation_identity only when a spec turns the probes on (generator_sha256).
+    return importlib.import_module(_RECALL_PROBES_MODULE)
+
+
+def recall_probe_config(spec: dict[str, Any]) -> dict[str, Any] | None:
+    """The resolved ``recall_probes`` config of a spec (defaults filled in), or None when the probes are off."""
+    cfg = spec.get("recall_probes")
+    return None if cfg is None else {**copy.deepcopy(RECALL_PROBE_DEFAULTS), **cfg}
+
+
+def validate_recall_probes(spec: dict[str, Any]) -> None:
+    cfg = spec.get("recall_probes")
+    if cfg is None:
+        return
+    rung = spec["rung"]
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{rung}: recall_probes must be an object or null, got {type(cfg).__name__}")
+    bad = set(cfg) - set(RECALL_PROBE_KEYS)
+    if bad:
+        raise ValueError(f"{rung}: unknown recall_probes keys {sorted(bad)}; known: {list(RECALL_PROBE_KEYS)}")
+    if spec["eval"] != "full":
+        raise ValueError(f"{rung}: recall_probes needs eval='full' (throughput rungs run no evaluation)")
+    full = recall_probe_config(spec)
+    for key in ("items_per_cell", "mid_per_cell", "batch_size", "seed", "margin"):
+        if isinstance(full[key], bool) or not isinstance(full[key], int):
+            raise ValueError(f"{rung}: recall_probes.{key} must be an integer, got {full[key]!r}")
+    for key in ("items_per_cell", "mid_per_cell", "batch_size"):
+        if full[key] < 1:
+            raise ValueError(f"{rung}: recall_probes.{key} must be >= 1, got {full[key]!r}")
+    if full["margin"] < 0:
+        raise ValueError(f"{rung}: recall_probes.margin must be >= 0")
+    for key in ("kinds", "n_values", "fills"):
+        if not isinstance(full[key], list) or not full[key]:
+            raise ValueError(f"{rung}: recall_probes.{key} must be a non-empty list, got {full[key]!r}")
+    _rp = _recall_probes_module()
+    unknown = [k for k in full["kinds"] if k not in _rp.KINDS]
+    if unknown:
+        raise ValueError(f"{rung}: unknown recall_probes.kinds {unknown}; known: {list(_rp.KINDS)}")
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 2 for n in full["n_values"]):
+        raise ValueError(f"{rung}: recall_probes.n_values must be integers >= 2, got {full['n_values']!r}")
+    if any(f != "fill" and (isinstance(f, bool) or not isinstance(f, int) or f < 0) for f in full["fills"]):
+        raise ValueError(f"{rung}: recall_probes.fills must be non-negative integers or 'fill', got {full['fills']!r}")
 
 
 def validate_optim_opts(rung: str, opts: Any) -> None:
@@ -230,18 +371,20 @@ def validate_optim_opts(rung: str, opts: Any) -> None:
     bad = set(opts) - set(OPTIM_OPT_KEYS)
     if bad:
         raise ValueError(f"{rung}: unknown optim_opts {sorted(bad)}; known: {list(OPTIM_OPT_KEYS)}")
-    for key in ("normuon", "cautious_wd"):
+    for key in ("normuon", "cautious_wd", "mu_centering"):
         if key in opts and not isinstance(opts[key], bool):
             raise ValueError(f"{rung}: optim_opts.{key} must be a boolean, got {opts[key]!r}")
     if "ns_coeffs" in opts and opts["ns_coeffs"] not in NS_COEFF_CHOICES:
         raise ValueError(f"{rung}: optim_opts.ns_coeffs must be one of {NS_COEFF_CHOICES}, got {opts['ns_coeffs']!r}")
-    for key in ("normuon_beta2", "z_loss_coef", "embed_lr_mult", "lm_head_lr_mult"):
+    for key in ("normuon_beta2", "z_loss_coef", "embed_lr_mult", "lm_head_lr_mult", "mu_loss_coef"):
         if key in opts and (isinstance(opts[key], bool) or not isinstance(opts[key], (int, float))):
             raise ValueError(f"{rung}: optim_opts.{key} must be a number, got {opts[key]!r}")
     if "normuon_beta2" in opts and not (0.0 <= float(opts["normuon_beta2"]) < 1.0):
         raise ValueError(f"{rung}: optim_opts.normuon_beta2 must be in [0, 1), got {opts['normuon_beta2']!r}")
     if "z_loss_coef" in opts and not (float(opts["z_loss_coef"]) >= 0.0):
         raise ValueError(f"{rung}: optim_opts.z_loss_coef must be >= 0, got {opts['z_loss_coef']!r}")
+    if "mu_loss_coef" in opts and not (float(opts["mu_loss_coef"]) >= 0.0 and math.isfinite(float(opts["mu_loss_coef"]))):
+        raise ValueError(f"{rung}: optim_opts.mu_loss_coef must be a finite number >= 0, got {opts['mu_loss_coef']!r}")
     for key in ("embed_lr_mult", "lm_head_lr_mult"):
         if key in opts and not (float(opts[key]) > 0.0):
             raise ValueError(f"{rung}: optim_opts.{key} must be > 0, got {opts[key]!r}")
@@ -358,9 +501,18 @@ def data_fingerprint(data_dir: Path, tokenizer_dir: Path, heldout_dir: Path | No
 
 def _hash_view(spec: dict[str, Any]) -> dict[str, Any]:
     """``spec`` without the per-language held-out keys when that evaluation is off (hash / diff identity)."""
+    out = dict(spec)
     if spec.get("heldout_lang_dir") is None:
-        return {k: v for k, v in spec.items() if k not in LANG_EVAL_KEYS}
-    return dict(spec)
+        out = {k: v for k, v in out.items() if k not in LANG_EVAL_KEYS}
+    if spec.get("recall_probes") is None:
+        out = {k: v for k, v in out.items() if k not in RECALL_EVAL_KEYS}
+    out = {k: v for k, v in out.items() if not (k in CKPT_SPEC_KEYS and v is None)}
+    if out.get("intra_doc_backend", INTRA_DOC_BACKEND_DEFAULT) == INTRA_DOC_BACKEND_DEFAULT:
+        out.pop("intra_doc_backend", None)
+    opts = out.get("optim_opts")
+    if isinstance(opts, dict) and any(k in opts and opts[k] == OPTIM_OPT_DEFAULTS[k] for k in HASH_NEUTRAL_OPT_KEYS):
+        out["optim_opts"] = {k: v for k, v in opts.items() if not (k in HASH_NEUTRAL_OPT_KEYS and v == OPTIM_OPT_DEFAULTS[k])}
+    return out
 
 
 def spec_hash(spec: dict[str, Any], fingerprint: dict[str, Any], device_type: str | None = None,
@@ -394,7 +546,12 @@ def evaluation_identity(spec: dict[str, Any]) -> dict[str, Any]:
         except (FileNotFoundError, ValueError) as exc:
             # Listing and the ordinary preflight must still explain a missing input before training.
             heldout_lang = {"unavailable": str(exc)}
-    return {"code_sha256": code_hashes(), "runner_sha256": RUNNER_SHA256, "heldout_lang_sha256": heldout_lang}
+    identity = {"code_sha256": code_hashes(), "runner_sha256": RUNNER_SHA256, "heldout_lang_sha256": heldout_lang}
+    cfg = recall_probe_config(spec)
+    if cfg is not None:  # only when set: a run without probes keeps its historical identity
+        gen = REPO_ROOT / "orrery-zero" / "eval" / "recall_probes.py"
+        identity["recall_probes"] = {"config": cfg, "seq_len": int(spec["seq_len"]), "generator_sha256": _sha256_file(gen)}
+    return identity
 
 
 def receipt_state(path: Path, expected_hash: str) -> str:
@@ -804,8 +961,14 @@ def eval_val_shard(
     min_tokens: int,
     device: Any,
     want_unigram: bool,
+    packed_doc_mask: bool | None = None,
 ) -> dict[str, Any]:
     """Bits per byte of the val shard at window ``seq_len``, over >= ``min_tokens`` scored tokens.
+
+    The val shard packs several documents per row. A model trained with ``intra_doc_mask`` is scored with the same
+    packed-document attention (``packed_doc_mask=True`` into the model forward), else the eval would run outside the
+    training regime (O07-10). ``packed_doc_mask=None`` follows the model's ``config.intra_doc_mask``; the choice is
+    returned as ``val_packed_doc_mask``. A model without the mask gets no extra forward kwarg.
 
     Rows are consecutive ``seq_len`` windows from offset 0 (identical for every run). Each row scores
     ``seq_len - 1`` next-token predictions. NLL, bytes and the unigram histogram accumulate on the device; the
@@ -815,6 +978,9 @@ def eval_val_shard(
 
     from orrery.data_pipeline import PinnedShardLoader
 
+    if packed_doc_mask is None:
+        packed_doc_mask = bool(getattr(getattr(model, "config", None), "intra_doc_mask", False))
+    fwd_kw: dict[str, Any] = {"packed_doc_mask": True} if packed_doc_mask else {}
     per_batch = int(batch_size) * (int(seq_len) - 1)
     n_batches = max(1, math.ceil(int(min_tokens) / per_batch))
     loader = PinnedShardLoader(
@@ -835,7 +1001,7 @@ def eval_val_shard(
             for _ in range(n_batches):
                 x, y = loader.next_batch(device)
                 with _amp(device):
-                    loss = model(input_ids=x, labels=y, use_cache=False, return_pure_ce=True).loss
+                    loss = model(input_ids=x, labels=y, use_cache=False, return_pure_ce=True, **fwd_kw).loss
                 nll += loss.detach().double() * per_batch
                 tgt = x[:, 1:]
                 nbytes += table[tgt].sum()
@@ -853,12 +1019,38 @@ def eval_val_shard(
         "val_bytes": bytes_i,
         "val_windows": n_batches * int(batch_size),
         "window": int(seq_len),
+        "val_packed_doc_mask": bool(packed_doc_mask),
     }
     if counts is not None:
         h = unigram_entropy_nats(counts.cpu())
         out["unigram_ce_nats"] = h
         out["unigram_bpb"] = h * n_tok / (max(1, bytes_i) * math.log(2.0))
     return out
+
+
+def build_recall_items(ctx: DataContext, spec: dict[str, Any]) -> list[Any]:
+    """The probe set of a spec (empty list is never returned: an over-window grid raises before training starts)."""
+    cfg = recall_probe_config(spec)
+    assert cfg is not None
+    return _recall_probes_module().generate_probe_set(
+        ctx.tok, seed=cfg["seed"], kinds=cfg["kinds"], n_values=cfg["n_values"], fills=cfg["fills"],
+        items_per_cell=cfg["items_per_cell"], window=int(spec["seq_len"]), margin=cfg["margin"],
+        doc_start_id=ctx.doc_start_id,
+    )
+
+
+def eval_recall(model: Any, items: Sequence[Any], spec: dict[str, Any], device: Any, *, full: bool) -> dict[str, Any]:
+    """Score the probe set (``full``) or its cheap per-cell subset at the trained window; main-head logits only."""
+    rp = _recall_probes_module()
+    cfg = recall_probe_config(spec)
+    assert cfg is not None
+    chosen = list(items) if full else rp.subset_per_cell(items, cfg["mid_per_cell"])
+    res = rp.score_recall_probes(
+        model, chosen, device=device, window=int(spec["seq_len"]), batch_size=cfg["batch_size"],
+        amp=lambda: _amp(device), bootstrap=1000 if full else 0, ci_seed=int(spec["seed"]),
+    )
+    res["subset"] = not full
+    return res
 
 
 def eval_heldout(
@@ -1277,13 +1469,19 @@ def intermediate_eval_steps(total_steps: int, eval_points: int) -> list[int]:
 # --------------------------------------------------------------------------------------------------------------
 # one run
 # --------------------------------------------------------------------------------------------------------------
-def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = print) -> dict[str, Any]:
-    """Train + evaluate one (rung, seed). Returns the receipt body (raises on any failure)."""
+def run_one(
+    spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = print, ckpt_dir: Path | None = None
+) -> dict[str, Any]:
+    """Train + evaluate one (rung, seed). Returns the receipt body (raises on any failure).
+
+    ``ckpt_dir`` is where ``save_checkpoints`` writes (``execute_run`` passes ``<out>/ckpt/<rung>__s<seed>``).
+    """
     import torch
 
     from orrery.data_pipeline import PinnedShardLoader
     from orrery.modeling_orrery import (
         OrreryForCausalLM,
+        configure_intra_doc_backend,
         reset_resolved_deltanet_backends,
         resolved_deltanet_backends,
         set_attention_backend,
@@ -1299,6 +1497,19 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
     total_steps = max(1, math.ceil(int(spec["tokens"]) / tokens_per_step))
     tokens_run = total_steps * tokens_per_step
     do_eval = spec["eval"] == "full"
+    save_opts = spec.get("save_checkpoints") or {}
+    tail_opts = spec.get("tail_evals")
+    tail_steps = tail_eval_steps(total_steps, tail_opts["count"], tail_opts["every_steps"]) if tail_opts else []
+    tail_set = set(tail_steps)
+    if (save_opts.get("final") or save_opts.get("tail")) and ckpt_dir is None:
+        raise ValueError("save_checkpoints is set but run_one got no ckpt_dir")
+    saved: list[dict[str, Any]] = []
+
+    def checkpoint(step: int, kind: str) -> None:
+        name = "final" if kind == "final" else f"step_{step:08d}"
+        rec = save_run_checkpoint(model, Path(ckpt_dir) / name)
+        saved.append({"step": step, "kind": kind, "path": f"ckpt/{Path(ckpt_dir).name}/{name}", **rec})
+        log(f"[{spec['rung']} s{seed}] saved {kind} checkpoint at step {step} -> {name}")
 
     prev_tf32 = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
     torch.backends.cuda.matmul.allow_tf32 = bool(spec["tf32"])
@@ -1316,15 +1527,27 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         pkm_mod = getattr(model.model, "pkm", None)
         n_attn = set_attention_backend(model, spec["attn_backend"])
         n_dn = set_deltanet_backend(model, spec["deltanet_backend"])
+        intra_doc_info = configure_intra_doc_backend(
+            model, spec["intra_doc_backend"], device, check_shape=(int(spec["batch_size"]), int(spec["seq_len"]))
+        )
         model.train()
         optim_opts = {**OPTIM_OPT_DEFAULTS, **spec["optim_opts"]}
         model.z_loss_coef = float(optim_opts["z_loss_coef"])
+        mu_centering = bool(optim_opts["mu_centering"])
+        mu_loss_coef = float(optim_opts["mu_loss_coef"])
+        apply_mu_centering = mu_loss = None
+        if mu_centering or mu_loss_coef > 0.0:
+            if not getattr(model.config, "tie_word_embeddings", False):
+                raise ValueError(
+                    "optim_opts.mu_centering / mu_loss_coef act on the tied embedding; this model has untied embeddings"
+                )
+            from orrery.optim_extras import apply_mu_centering, mu_loss
         opt = HybridMuonAdamW.from_model(
             model,
             adam_lr=float(spec["adam_lr"]),
             muon_lr=float(spec["muon_lr"]),
             weight_decay=float(spec["weight_decay"]),
-            **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
+            **{k: v for k, v in optim_opts.items() if k not in NON_OPTIMIZER_OPT_KEYS},
         )
         base_lrs = [float(g["lr"]) for g in opt.param_groups]
         if compile_scope(spec["compile_mode"]) == "transformer-blocks" and device.type == "cuda":
@@ -1355,8 +1578,10 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             **loader_kw,
         )
 
+        recall_items = build_recall_items(ctx, spec) if (do_eval and recall_probe_config(spec) is not None) else None
         reset_resolved_deltanet_backends()
         mids = intermediate_eval_steps(total_steps, int(spec["eval_points"])) if do_eval else []
+        mids = [m for m in mids if m not in tail_set]  # a tail point is a full eval and replaces a cheap one at that step
         loss_buf = torch.zeros(total_steps, dtype=torch.float32, device=device)  # main-head CE only, MTP excluded
         use_mtp = int(cfg.mtp_steps) > 0
         mtp_buf = torch.zeros(total_steps, dtype=torch.float32, device=device) if use_mtp else None
@@ -1411,6 +1636,8 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
                         names=names,
                         max_docs=None if full else int(spec["heldout_docs_mid"]),
                     )
+                    if recall_items is not None:
+                        point["recall"] = eval_recall(model, recall_items, spec, device, full=full)
                     if full and spec.get("heldout_lang_dir") is not None:
                         point["heldout_lang"] = eval_lang_heldout(
                             model,
@@ -1460,10 +1687,14 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
                         if moe_aux:
                             loss = loss + out.aux_loss / float(accum)
                         ce_part = ce.detach().float()
+                if mu_loss_coef > 0.0:  # C5-MU: added to the backprop loss only, never to the reported CE
+                    loss = loss + mu_loss(model.get_input_embeddings().weight, mu_loss_coef) / float(accum)
                 loss.backward()
                 step_loss += ce_part
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if mu_centering:  # C5-MU: after the optimizer step, under no_grad inside apply_mu_centering
+                apply_mu_centering(model.get_input_embeddings().weight)
             if pkm_mod is not None:
                 pkm_mod.pop_touched_slots()  # a host-RAM PKM table records every touched slot; nothing else drains it
             loss_buf[step] = step_loss
@@ -1483,6 +1714,13 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             if done in mids:
                 timer.close()
                 curve.append(run_eval(done, full=False))
+            elif done in tail_set and done != total_steps:
+                timer.close()
+                point = run_eval(done, full=True)
+                point["tail"] = True
+                curve.append(point)
+                if save_opts.get("tail"):
+                    checkpoint(done, "tail")
         timer.close()
         if not train_backends:
             train_backends.update(copy.deepcopy(resolved_deltanet_backends()))
@@ -1494,6 +1732,12 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         train_ce_last = recent_train_ce(total_steps)
         if do_eval:
             curve.append(run_eval(total_steps, full=True))
+            if tail_opts:
+                curve[-1]["tail"] = True
+        if save_opts.get("final"):
+            checkpoint(total_steps, "final")
+        elif save_opts.get("tail") and total_steps in tail_set:
+            checkpoint(total_steps, "tail")
         final: dict[str, Any] = {"train_ce_last50": train_ce_last, "train_ce_window": min(LAST_N, total_steps)}
         if use_mtp:
             final["train_mtp_last50"] = recent_train_mtp(total_steps)
@@ -1510,6 +1754,19 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
                 final["heldout_lang"] = fin["heldout_lang"]
                 final["heldout_lang_macro_bpb"] = fin["heldout_lang"]["macro_bpb"]
                 final["heldout_lang_macro_disjoint_bpb"] = fin["heldout_lang"]["macro_disjoint_bpb"]
+            if "recall" in fin:
+                final["recall"] = fin["recall"]
+                final["recall_gain_macro"] = fin["recall"]["macro"]["recall_gain"]
+            if tail_opts:
+                final["tail_evals"] = [
+                    {
+                        "step": p["step"], "tokens_seen": p["tokens_seen"], "val_bpb": p["val_bpb"],
+                        "heldout_primary_bpb": (p["heldout"].get(ctx.heldout_primary) or {}).get("bpb") if ctx.heldout_primary else None,
+                        "lang_macro_bpb": (p.get("heldout_lang") or {}).get("macro_bpb"),
+                        "recall_gain_macro": ((p.get("recall") or {}).get("macro") or {}).get("recall_gain"),
+                    }
+                    for p in curve if p.get("tail")
+                ]
             final["heldout_primary_name"] = ctx.heldout_primary
             final["heldout_primary_bpb"] = ho[ctx.heldout_primary]["bpb"] if ctx.heldout_primary else None
             final["gap_val_minus_train_ce"] = fin["val_ce_nats"] - train_ce_last
@@ -1548,10 +1805,16 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
             "schedule": "wsd",
             "precision": "bf16-autocast" if device.type == "cuda" else "fp32 (cpu)",
             "tf32": bool(spec["tf32"]),
+            "mu_centering": mu_centering,
+            "mu_loss_coef": mu_loss_coef,
             "attn_backend": spec["attn_backend"],
             "attention_modules": n_attn,
             "deltanet_backend": spec["deltanet_backend"],
             "deltanet_modules": n_dn,
+            "intra_doc_backend": spec["intra_doc_backend"],
+            "intra_doc_backend_resolved": intra_doc_info["resolved"],
+            "intra_doc_selfcheck": intra_doc_info["selfcheck"],
+            "intra_doc_fallback_reason": intra_doc_info["fallback_reason"],
             "resolved_deltanet_backends": {k: v for k, v in train_backends.items() if k != "_snapshot"},
             "resolved_deltanet_backends_after_eval": copy.deepcopy(resolved_deltanet_backends()),
         }
@@ -1564,6 +1827,8 @@ def run_one(spec: dict[str, Any], ctx: DataContext, device: Any, log: Any = prin
         if int(cfg.num_experts) > 1 or bool(cfg.use_pkm_memory):  # sparse layers: params a token reads != params stored
             model_block["params_active_per_token"] = int(model.parameter_summary()["active_params_per_token"])
             model_block["moe_aux_in_loss"] = bool(moe_aux)
+        if saved:
+            final["checkpoints"] = saved
         return {
             "model": model_block,
             "train": train_block,
@@ -1611,6 +1876,7 @@ def execute_run(
         "description": meta["description"],
         "started": started,
         "spec": spec,
+        "cli_overrides": dict(meta.get("cli_overrides") or {}),
         "heldout_lang_dir_resolved": (
             str(resolve_lang_dir(spec["heldout_lang_dir"])) if spec.get("heldout_lang_dir") is not None else None
         ),
@@ -1634,7 +1900,8 @@ def execute_run(
         "git": git_info(identity["code_sha256"]),
     }
     try:
-        body = run_one(spec, ctx, device, log=log)
+        body = run_one(spec, ctx, device, log=log,
+                       ckpt_dir=Path(out_dir) / "ckpt" / f"{spec['rung']}__s{int(spec['seed'])}")
         _assert_finite(body, "receipt")
         receipt.update(body)
         receipt["status"] = "MEASURED"
@@ -1653,16 +1920,55 @@ def execute_run(
 # summarize
 # --------------------------------------------------------------------------------------------------------------
 def load_receipts(out_dir: Path) -> dict[str, dict[int, dict[str, Any]]]:
-    """``{rung: {seed: receipt}}`` for MEASURED receipts under ``out_dir``."""
+    """``{rung: {seed: receipt}}`` for every receipt file under ``out_dir``, whatever its status.
+
+    A MEASURED receipt is the parsed file. A FAILED one (any status other than MEASURED) is the parsed file too. A file
+    that cannot be read or parsed is returned as ``{"status": "CORRUPT", "rung", "seed", "error"}`` with rung and seed
+    taken from its ``<rung>__s<seed>.json`` name (a file whose name does not parse is skipped). Callers that need only
+    measurements filter on ``rec["status"] == "MEASURED"`` (see ``measured_only``).
+    """
     found: dict[str, dict[int, dict[str, Any]]] = {}
     for path in sorted(Path(out_dir).glob("*__s*.json")):
+        stem_rung, _sep, stem_seed = path.stem.rpartition("__s")
+        try:
+            name_seed: int | None = int(stem_seed)
+        except ValueError:
+            name_seed = None
         try:
             rec = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not isinstance(rec, dict):
+                raise ValueError("receipt is not a JSON object")
+        except (OSError, ValueError) as exc:
+            if not stem_rung or name_seed is None:
+                continue
+            found.setdefault(stem_rung, {})[name_seed] = {
+                "status": "CORRUPT", "rung": stem_rung, "seed": name_seed, "error": str(exc)[:200],
+            }
             continue
-        if rec.get("status") == "MEASURED" and "rung" in rec and "seed" in rec:
-            found.setdefault(str(rec["rung"]), {})[int(rec["seed"])] = rec
+        rung = rec.get("rung", stem_rung)
+        seed = rec.get("seed", name_seed)
+        if not rung or seed is None:
+            continue
+        if rec.get("status") != "MEASURED":
+            rec = {**rec, "status": str(rec.get("status") or "FAILED")}
+        try:
+            found.setdefault(str(rung), {})[int(seed)] = rec
+        except (TypeError, ValueError):
+            continue
     return found
+
+
+def measured_only(receipts: dict[str, dict[int, dict[str, Any]]]) -> dict[str, dict[int, dict[str, Any]]]:
+    """The MEASURED part of ``load_receipts`` output (rungs without one are dropped)."""
+    out = {r: {s: x for s, x in seeds.items() if x.get("status") == "MEASURED"} for r, seeds in receipts.items()}
+    return {r: seeds for r, seeds in out.items() if seeds}
+
+
+def failed_receipts(receipts: dict[str, dict[int, dict[str, Any]]], rung: str | None) -> dict[int, str]:
+    """``{seed: status}`` of the FAILED / CORRUPT receipts of ``rung`` in ``load_receipts`` output."""
+    if not rung:
+        return {}
+    return {s: str(x.get("status")) for s, x in sorted((receipts.get(rung) or {}).items()) if x.get("status") != "MEASURED"}
 
 
 def receipt_metric(rec: dict[str, Any], metric: str) -> float | None:
@@ -1675,8 +1981,12 @@ def receipt_metric(rec: dict[str, Any], metric: str) -> float | None:
         v = final.get("heldout_lang_macro_bpb")
     elif metric == "lang_macro_disjoint":
         v = final.get("heldout_lang_macro_disjoint_bpb")
+    elif metric == "recall":
+        # lower-is-better like every other metric: the NEGATED macro recall gain, so ``decide`` gain = cand - base recall_gain
+        g = final.get("recall_gain_macro")
+        v = None if g is None else -float(g)
     else:
-        raise ValueError(f"metric must be val, heldout, lang_macro or lang_macro_disjoint, got {metric!r}")
+        raise ValueError(f"metric must be val, heldout, lang_macro, lang_macro_disjoint or recall, got {metric!r}")
     return None if v is None else float(v)
 
 
@@ -1718,58 +2028,131 @@ def lang_paired_gains(
     }
 
 
+# Absolute floor of the decision bar, in metric units (bpb / nats). The module has no documented metric noise floor
+# (rungs.json only says "three seeds give the noise floor"), so this is the smallest difference worth a verdict for the
+# loss-type metrics the ladder compares: seed-to-seed spread of a trained arm is of order 1e-2, float noise is 1e-7.
+DEFAULT_NOISE_FLOOR = 0.003
+# The range of n paired differences is a poor noise estimate at small n, so the bar scales it. Multipliers are set so that
+# for equal arms (null, iid normal paired differences) the false-KEEP rate per side stays small: n=2 ~5% (a plain 1x range
+# gives 14.8%; atan(1/(2m))/pi = 5% gives m = 3.16), n=3 ~2% (m = 1.5). For n = 4..12 each multiplier is the 99th percentile
+# of mean/range under the null, rounded up to 2 decimals (derive_spread_mult in test_evalfix.py regenerates the table with a
+# fixed seed and 200k draws and the test pins it): the false-KEEP rate is ~1.0% at n=4 and 5, 0.84% at n=6, and from n=7 the
+# all-seeds-agree rule alone caps it below 1% (P(all gains > 0) = 2^-n: 1.56% at n=6, 0.78% at n=7). A range-only bar with a
+# fixed multiplier loses power as n grows (the range grows like sqrt(2 ln n)); the table shrinks the multiplier with n and
+# keeps power up to about n=7. Beyond n=7 the power for 1 sigma / 2 sigma effects falls slightly: that is the safe side.
+# n > 12 uses the n=12 value (conservative: the null quantile keeps falling).
+SPREAD_MULT_BY_N = {
+    2: 3.16, 3: 1.5, 4: 1.04, 5: 0.69, 6: 0.53, 7: 0.44, 8: 0.37, 9: 0.33, 10: 0.29, 11: 0.27, 12: 0.25,
+}
+
+
+def spread_mult(n: int) -> float:
+    """The range multiplier of the decision bar for ``n`` paired seeds (n > 12 reuses the n=12 value)."""
+    if n in SPREAD_MULT_BY_N:
+        return SPREAD_MULT_BY_N[n]
+    return SPREAD_MULT_BY_N[max(SPREAD_MULT_BY_N)] if n > max(SPREAD_MULT_BY_N) else 1.0
+
+
+def _failed_labels(failed_seeds: Any) -> list[str]:
+    if not failed_seeds:
+        return []
+    if isinstance(failed_seeds, dict):
+        return [f"{k} {v}" for k, v in failed_seeds.items()]
+    return [str(x) for x in failed_seeds]
+
+
+def _incomplete(dec: dict[str, Any], labels: Sequence[str]) -> dict[str, Any]:
+    """Replace the verdict of ``dec`` by INCOMPLETE(failed seeds: ...); the verdict it would have had stays in ``would_be``."""
+    if dec["decision"] in ("STALE", "INCOMPARABLE"):
+        dec["failed_seeds"] = list(labels)
+        return dec
+    dec.setdefault("would_be", dec["decision"])
+    dec["failed_seeds"] = list(labels)
+    dec["decision"] = f"INCOMPLETE(failed seeds: {', '.join(labels)})"
+    dec["verdict"] = "INCOMPLETE"
+    files = ", ".join(f"{m[1]}__s{m[2]}.json" for lab in labels if (m := re.match(r"(\S+) s(\d+)", lab)))
+    clear = f"; delete or rerun {files} to clear it" if files else ""
+    dec["reason"] = f"{len(labels)} FAILED/CORRUPT seed(s) in the comparison: {', '.join(labels)} (would be {dec['would_be']}: {dec['reason']}){clear}"
+    return dec
+
+
 def decide(
     base: dict[int, float],
     cand: dict[int, float],
     *,
     export_cost: bool = False,
     toks_cost: float | None = None,
+    noise_floor: float = DEFAULT_NOISE_FLOOR,
+    failed_seeds: Any = None,
 ) -> dict[str, Any]:
-    """The ladder rule on lower-is-better values keyed by seed.
+    """The ladder rule on lower-is-better values keyed by seed, over PAIRED differences.
 
-    gain_s = base[s] - cand[s] on the seeds both rungs share (paired: the seed fixes the data order).
-    spread = max(range of all baseline seeds, range of all candidate seeds) (= max(|s1-s2|) for two seeds).
-    KEEP: mean gain > bar and every paired gain > 0, bar = spread, or 2 x spread when the change costs GGUF export or
-    more than 10% tok/s. DROP: mean gain < -spread (clearly worse than noise). TIE otherwise.
+    gain_s = base[s] - cand[s] on the seeds both rungs share (the seed fixes the data order); seeds that are not shared
+    are ignored and listed in ``unshared_seeds``. spread = max(gain) - min(gain) (= |g1 - g2| for two seeds);
+    bar = max(spread_mult(n) x spread, ``noise_floor``); when the change costs GGUF export or more than 10% tok/s the KEEP
+    bar is max(spread_mult(n) x spread, 2 x ``noise_floor``): the same false-KEEP control as a plain arm plus a doubled floor. KEEP: every gain > 0 and mean gain > bar. DROP: every gain < 0 and -mean gain > the plain bar. TIE
+    otherwise. Fewer than 2 shared seeds: INSUFFICIENT. Exactly 2: the verdict reads ``KEEP(provisional n=2)`` /
+    ``DROP(provisional n=2)`` (``verdict`` holds the bare token, ``provisional`` is True). Any FAILED / CORRUPT seed named in
+    ``failed_seeds`` (labels or {label: status}) turns every verdict into ``INCOMPLETE(failed seeds: ...)``.
+
+    Measured false-decision rates for EQUAL arms under unit seed noise (triage O07-01, 20000 draws): the old unpaired
+    marginal-range rule gave 10.6% false KEEP and 10.6% false DROP per arm at n=2 (rho 0), 2.4% at n=3, and let a zero
+    spread KEEP 1e-7 noise. The paired range rule at a plain 1x multiplier gives 14.8% per side at n=2 (worse), 4.1% at
+    n=3, 1.1% at n=4; the multipliers in ``SPREAD_MULT_BY_N`` bring that to about 5% / 2% / 1% per side (n=2 / 3 / 4..5; at n >= 6 the table
+    holds the rate at or below 1%), and the floor
+    stops zero-spread noise. n=2 stays PROVISIONAL: confirm with a third seed.
     """
     common = sorted(set(base) & set(cand))
-    spread = max(
-        (max(base.values()) - min(base.values())) if base else 0.0,
-        (max(cand.values()) - min(cand.values())) if cand else 0.0,
-    )
+    gains = {s: base[s] - cand[s] for s in common}
+    spread = (max(gains.values()) - min(gains.values())) if gains else 0.0
+    mult = spread_mult(len(common))
     costly = bool(export_cost) or (toks_cost is not None and toks_cost > 0.10)
-    bar = spread * (2.0 if costly else 1.0)
+    drop_bar = max(mult * spread, float(noise_floor))
+    # the cost premium is an effect-size premium (twice the floor), not a noise premium: a costly arm gets the same false-KEEP
+    # control as a plain one (mult x spread) and must also clear 2 x floor. Doubling the spread term as well made a costly arm
+    # need 6.32x the paired range at n=2 (it turned the C1 KEEP into TIE) and left no power at larger n
+    bar = max(mult * spread, 2.0 * float(noise_floor)) if costly else drop_bar
     out: dict[str, Any] = {
         "seeds_paired": common,
+        "n_paired": len(common),
+        "unshared_seeds": {"baseline": sorted(set(base) - set(cand)), "candidate": sorted(set(cand) - set(base))},
         "spread": spread,
+        "noise_floor": float(noise_floor),
         "bar": bar,
         "costly": costly,
         "toks_cost": toks_cost,
-        "gains": {s: base[s] - cand[s] for s in common},
+        "gains": gains,
         "mean_gain": None,
         "decision": "INSUFFICIENT",
+        "verdict": "INSUFFICIENT",
+        "provisional": False,
         "reason": "",
     }
     if len(common) < 2:
         out["reason"] = f"needs >= 2 seeds shared with the baseline (have {len(common)})"
-        return out
-    gains = [base[s] - cand[s] for s in common]
-    mean_gain = statistics.fmean(gains)
-    out["mean_gain"] = mean_gain
-    if mean_gain > bar and all(g > 0 for g in gains):
-        out["decision"] = "KEEP"
-        out["reason"] = f"mean gain {mean_gain:.5f} > bar {bar:.5f}, all {len(gains)} paired seeds agree"
-    elif mean_gain < -spread:
-        out["decision"] = "DROP"
-        out["reason"] = f"mean gain {mean_gain:.5f} < -spread {-spread:.5f}"
     else:
-        out["decision"] = "TIE"
-        if mean_gain > bar and not all(g > 0 for g in gains):
+        vals = list(gains.values())
+        mean_gain = statistics.fmean(vals)
+        out["mean_gain"] = mean_gain
+        verdict = "TIE"
+        if mean_gain > bar and all(g > 0 for g in vals):
+            verdict = "KEEP"
+            out["reason"] = f"mean gain {mean_gain:.5f} > bar {bar:.5f}, all {len(vals)} paired seeds agree"
+        elif -mean_gain > drop_bar and all(g < 0 for g in vals):
+            verdict = "DROP"
+            out["reason"] = f"mean gain {mean_gain:.5f} < -bar {-drop_bar:.5f}, all {len(vals)} paired seeds agree"
+        elif mean_gain > bar:
             out["reason"] = "mean gain above the bar but the paired seeds disagree in sign"
-        elif mean_gain > spread and costly:
-            out["reason"] = f"gain {mean_gain:.5f} clears the spread but not the 2x bar {bar:.5f} (export / tok/s cost)"
+        elif mean_gain > drop_bar and costly:
+            out["reason"] = f"gain {mean_gain:.5f} clears the bar but not the costly bar {bar:.5f} (export / tok/s cost: at least 2x floor)"
         else:
-            out["reason"] = f"|mean gain| {abs(mean_gain):.5f} within the bar {bar:.5f}"
+            out["reason"] = f"|mean gain| {abs(mean_gain):.5f} within the bar {bar:.5f} (paired spread {spread:.5f}, floor {noise_floor})"
+        out["verdict"] = verdict
+        out["provisional"] = verdict in ("KEEP", "DROP") and len(common) == 2
+        out["decision"] = f"{verdict}(provisional n=2)" if out["provisional"] else verdict
+    labels = _failed_labels(failed_seeds)
+    if labels:
+        _incomplete(out, labels)
     return out
 
 
@@ -1783,7 +2166,10 @@ def decide_throughput(
     out["tps_gain"] = cand_tps / base_tps - 1.0
     if base_ce is not None and cand_ce is not None:
         out["ce_delta"] = cand_ce - base_ce
-    if out["ce_delta"] is not None and abs(out["ce_delta"]) > loss_tol:
+    else:
+        out["reason"] = "no shared seeds: the loss check has no paired train CE (missing on the baseline or the candidate)"
+        return out
+    if abs(out["ce_delta"]) > loss_tol:
         out["decision"] = "REJECT"
         out["reason"] = f"train CE differs by {out['ce_delta']:+.4f} (> {loss_tol})"
     elif out["tps_gain"] >= min_gain:
@@ -1800,6 +2186,15 @@ def _mean(values: Sequence[float | None]) -> float | None:
     return statistics.fmean(vals) if vals else None
 
 
+def _tps_agg(kind: str, values: Sequence[float | None]) -> float | None:
+    """Throughput rungs report the MEDIAN of their runs (plan C13-C: speed metrics are median of 3 with min/max);
+    other rungs keep the mean. With 1-2 runs the median equals the mean."""
+    vals = [v for v in values if v is not None]
+    if kind == "throughput":
+        return statistics.median(vals) if vals else None
+    return _mean(vals)
+
+
 def _dig(obj: Any, path: str) -> Any:
     for part in path.split("."):
         if not isinstance(obj, dict) or part not in obj:
@@ -1813,11 +2208,47 @@ def _device_type(rec: dict[str, Any]) -> str | None:
     return str(dev).split(":")[0] if dev else None
 
 
+def _cli_value_ok(key: str, value: Any) -> bool:
+    """True when ``value`` is one ``apply_lang_cli`` could have produced for ``key`` (never None; str dir, int tokens)."""
+    if key == "heldout_lang_dir":
+        return isinstance(value, str)
+    if key == "heldout_lang_tokens":
+        return isinstance(value, int) and not isinstance(value, bool)
+    return False
+
+
+def receipt_cli_overrides(spec: dict[str, Any], rec: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """``(overrides, problems)``: the spec fields ``rec`` took from the command line, validated against the allow list.
+
+    ``spec`` is the rung's spec as today's rungs.json expands it. A receipt written since F139 records them under
+    ``cli_overrides`` (``{}`` = none): every key must be in ``CLI_OVERRIDE_KEYS`` and carry the value of the receipt's own
+    spec, else ``problems`` is non-empty (the receipt is then STALE). A legacy receipt has no ``cli_overrides`` key; for
+    it the overrides are inferred ONLY for allow-listed fields whose recorded value differs from rungs.json. Any other
+    differing field is not inferred, stays in the spec diff and keeps the receipt STALE.
+    """
+    old = rec.get("spec") or {}
+    recorded = rec.get("cli_overrides")
+    if recorded is None:
+        current = {k: portable_value(spec.get(k), WORK_ROOT) for k in CLI_OVERRIDE_KEYS}
+        return {k: old[k] for k in CLI_OVERRIDE_KEYS if k in old and _cli_value_ok(k, old[k])
+                 and old[k] != spec.get(k) and old[k] != current[k]}, []
+    if not isinstance(recorded, dict):
+        return {}, [f"cli_overrides is not an object ({recorded!r})"]
+    problems = [f"cli_overrides names {k!r}, which is not an allow-listed run-time override {list(CLI_OVERRIDE_KEYS)}"
+                for k in sorted(recorded) if k not in CLI_OVERRIDE_KEYS]
+    problems += [f"cli_overrides[{k!r}]={v!r} disagrees with the receipt's spec value {old.get(k)!r}"
+                 for k, v in sorted(recorded.items()) if k in CLI_OVERRIDE_KEYS and old.get(k) != v]
+    problems += [f"cli_overrides[{k!r}]={v!r} is not a value the command line can produce"
+                 for k, v in sorted(recorded.items()) if k in CLI_OVERRIDE_KEYS and not _cli_value_ok(k, v)]
+    return ({} if problems else dict(recorded)), problems
+
+
 def stale_reasons(rungs_doc: dict[str, Any], rec: dict[str, Any]) -> list[str]:
     """Why ``rec`` is no longer the receipt of the run that today's rungs.json describes (empty = current).
 
-    The expected spec_hash is recomputed from the CURRENT rungs.json plus the data fingerprint and device type the
-    receipt itself recorded, so a changed default / rung field marks it stale without needing the data directory.
+    The expected spec_hash is recomputed from the CURRENT rungs.json plus the receipt's recorded command-line overrides
+    (``receipt_cli_overrides``), the data fingerprint and the device type the receipt itself recorded, so a changed default
+    / rung field marks it stale without needing the data directory.
     """
     rid, seed = str(rec.get("rung")), int(rec.get("seed", -1))
     try:
@@ -1828,10 +2259,13 @@ def stale_reasons(rungs_doc: dict[str, Any], rec: dict[str, Any]) -> list[str]:
         return [f"{rid} s{seed}: rung is not in the current rungs.json"]
     spec = specs[0]
     old_spec = rec.get("spec") or {}
-    if spec.get("heldout_lang_dir") is None and old_spec.get("heldout_lang_dir") is not None:
-        # per-language eval switched on from the command line (--heldout-lang-dir): the receipt's own setting stands;
-        # the language sets it scored are compared by sha256 / token counts in _incomparable
-        spec = {**spec, **{k: old_spec[k] for k in LANG_EVAL_KEYS if k in old_spec}}
+    overrides, problems = receipt_cli_overrides(spec, rec)
+    if problems:
+        return [f"{rid} s{seed}: {p}" for p in problems]
+    # command-line overrides (allow-listed run-time fields only): rungs.json plus the receipt's recorded overrides is the
+    # spec that run had; the hash below must still match exactly, and the data identity of both arms is compared in
+    # _incomparable
+    spec = {**spec, **overrides}
     data = rec.get("data") or {}
     fp = {k: data.get(k) for k in ("manifest_sha256", "tokenizer_json_sha256")}
     fp.update({k: data[k] for k in ("heldout_sha256", "training_repositories_sha256") if k in data})
@@ -1851,8 +2285,33 @@ def stale_reasons(rungs_doc: dict[str, Any], rec: dict[str, Any]) -> list[str]:
     return [f"{rid} s{seed}: spec_hash differs from the current rungs.json ({why})"]
 
 
+def load_restamp_records(paths: Sequence[Path]) -> list[dict[str, Any]]:
+    """Read ``restamp.json`` records (C5-T0 schema ``orrery-tokenizer-restamp-v1``) for ``--restamp-json``."""
+    factory = REPO_ROOT / "orrery-zero" / "factory"
+    if str(factory) not in sys.path:
+        sys.path.insert(0, str(factory))
+    restamp_tokenizer = importlib.import_module(_RESTAMP_MODULE)  # variable name: not part of the hashed import closure
+
+    return [restamp_tokenizer.load_restamp(p) for p in paths]
+
+
+def restamp_aliased(a: dict[str, Any], b: dict[str, Any], restamps: Sequence[dict[str, Any]]) -> bool:
+    """True iff receipts ``a`` and ``b`` differ in ``data.manifest_sha256`` / ``data.tokenizer_json_sha256`` exactly as a
+    recorded restamp says (equal train/val sha256 included). Unrecorded or partial differences return False."""
+    if not restamps:
+        return False
+    factory = REPO_ROOT / "orrery-zero" / "factory"
+    if str(factory) not in sys.path:
+        sys.path.insert(0, str(factory))
+    restamp_tokenizer = importlib.import_module(_RESTAMP_MODULE)  # variable name: not part of the hashed import closure
+
+    da, db = a.get("data") or {}, b.get("data") or {}
+    return any(restamp_tokenizer.restamp_alias(r, da, db) for r in restamps)
+
+
 def _incomparable(
-    a: dict[str, Any], b: dict[str, Any], kind: str, use: str | None, check_code: bool, window_ok: bool = False
+    a: dict[str, Any], b: dict[str, Any], kind: str, use: str | None, check_code: bool, window_ok: bool = False,
+    restamps: Sequence[dict[str, Any]] = (), arch_ok: bool = False,
 ) -> list[str]:
     """Fields on which receipts ``a`` and ``b`` differ although a bpb / tok/s comparison needs them equal.
 
@@ -1869,16 +2328,33 @@ def _incomparable(
         elif va != vb:
             out.append(f"{label}: {va!r} vs {vb!r}")
 
+    aliased = restamp_aliased(a, b, restamps)  # C5-RA: only the two restamped shas may differ, as recorded
     for key in ("data.manifest_sha256", "data.tokenizer_json_sha256", "data.val_sha256", "data.val_shard", "data.train_sha256"):
+        if aliased and key in ("data.manifest_sha256", "data.tokenizer_json_sha256"):
+            continue
         need(key, _dig(a, key), _dig(b, key))
     need("device type", _device_type(a), _device_type(b))
     need("train.precision", _dig(a, "train.precision"), _dig(b, "train.precision"))
     for key in ENV_INVARIANT:
         need(f"env.{key}", _dig(a, f"env.{key}"), _dig(b, f"env.{key}"), required=False)
     sa, sb = a.get("spec") or {}, b.get("spec") or {}
+    # F139: both arms must have run with the same command-line overrides and the same data identity, whatever the metric
+    va, vb = _hash_view(sa), _hash_view(sb)
+    for key in CLI_OVERRIDE_KEYS:
+        need(f"spec.{key} (CLI-overridable)", va.get(key), vb.get(key), required=False)
+    if a.get("cli_overrides") is not None and b.get("cli_overrides") is not None:
+        need("cli_overrides", a["cli_overrides"], b["cli_overrides"])
+    need("data.heldout_sha256", _dig(a, "data.heldout_sha256"), _dig(b, "data.heldout_sha256"), required=False)
+    need("data.training_repositories_sha256", _dig(a, "data.training_repositories_sha256"),
+         _dig(b, "data.training_repositories_sha256"), required=False)
+    langs_a = {n: (v or {}).get("sha256") for n, v in (_dig(a, "final.heldout_lang.langs") or {}).items()}
+    langs_b = {n: (v or {}).get("sha256") for n, v in (_dig(b, "final.heldout_lang.langs") or {}).items()}
+    need("final.heldout_lang per-language sha256", langs_a or None, langs_b or None, required=False)
     for key in THROUGHPUT_INVARIANT_SPEC if kind == "throughput" else QUALITY_INVARIANT_SPEC:
         if window_ok and key == "seq_len" and kind != "throughput":
             continue
+        if arch_ok and kind == "throughput" and key in ARCH_SPEC_FIELDS:
+            continue  # a throughput rung that measures another architecture (T5h, T_*_mtp1) differs here by design
         need(f"spec.{key}", sa.get(key), sb.get(key))
     if check_code:
         need("env.runner_sha256", _dig(a, "env.runner_sha256"), _dig(b, "env.runner_sha256"))
@@ -1894,6 +2370,9 @@ def _incomparable(
             need("final.val_tokens_scored", _dig(a, "final.val_tokens_scored"), _dig(b, "final.val_tokens_scored"))
             ca_, cb_ = (a.get("curve") or [None])[-1], (b.get("curve") or [None])[-1]
             need("val windows scored", (ca_ or {}).get("val_windows"), (cb_ or {}).get("val_windows"))
+            # an unmasked baseline (cross-document attention in the val windows) never compares with a doc-masked candidate;
+            # recorded only in the last curve entry, absent in pre-O07 receipts (None reads as False: both were scored unmasked)
+            need("val doc mask", bool((ca_ or {}).get("val_packed_doc_mask")), bool((cb_ or {}).get("val_packed_doc_mask")), required=False)
         elif use in ("lang_macro", "lang_macro_disjoint"):
             la, lb = _dig(a, "final.heldout_lang"), _dig(b, "final.heldout_lang")
             for key in ("tokens_per_lang", "format") if window_ok else ("window", "tokens_per_lang", "format"):
@@ -1908,6 +2387,10 @@ def _incomparable(
                     for key in (("sha256", "disjoint_tokens_scored", "disjoint_docs_scored", "disjoint_utf8_bytes")
                                 if use == "lang_macro_disjoint" else ("sha256", "tokens_scored", "docs_scored", "utf8_bytes")):
                         need(f"heldout_lang[{lang}].{key}", la["langs"][lang].get(key), lb["langs"][lang].get(key))
+        elif use == "recall":
+            for key in ("probe_set_hash", "window"):
+                need(f"final.recall.{key}", _dig(a, f"final.recall.{key}"), _dig(b, f"final.recall.{key}"))
+            need("final.recall.n_items", _dig(a, "final.recall.n_items"), _dig(b, "final.recall.n_items"))
         else:
             na, nb = _dig(a, "final.heldout_primary_name"), _dig(b, "final.heldout_primary_name")
             need("final.heldout_primary_name", na, nb)
@@ -1963,16 +2446,24 @@ def _format_incomplete_receipts(receipts: Sequence[dict[str, Any]]) -> str:
 def summarize(
     rungs_doc: dict[str, Any], out_dir: Path, metric: str = "auto", ignore_code_drift: bool = False,
     *, only: Sequence[str] | None = None, allow_incomplete_provenance: bool = False,
+    restamps: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
-    """One row per rung with measured receipts: per-seed metrics, delta vs ``compare_to`` and a decision.
+    """One row per rung that has receipts (MEASURED, FAILED or CORRUPT): per-seed metrics, delta vs ``compare_to`` and a decision.
+
+    A FAILED / CORRUPT receipt of ANY seed of the rung or its baseline turns the verdict into INCOMPLETE, also a seed that
+    is not on the rung's seed list (a stray ``<rung>__s<seed>.json`` FAILED receipt blocks KEEP for good): delete that
+    receipt file (named in the INCOMPLETE reason, ``<out-dir>/<rung>__s<seed>.json``) or rerun the seed to clear it.
 
     A candidate is only judged against its baseline when every receipt involved is (1) current for today's
     rungs.json (else decision STALE) and (2) comparable with the baseline: same data fingerprint, same val shard,
     same held-out file (sha256, not just name), same device type / precision / library versions, same code files and
     the same comparison-invariant spec fields (else decision INCOMPARABLE). Never KEEP/DROP/TIE across a mismatch.
-    Disjoint scores and comparisons require complete training provenance unless explicitly enabled as provisional.
+    Disjoint scores and comparisons require complete training provenance unless explicitly enabled as provenance-override.
+    ``restamps`` (``--restamp-json``): a pair whose manifest / tokenizer sha differ only as a restamp.json records (equal
+    train / val sha256) is comparable and the decision is flagged ``restamp_alias``; any unrecorded change still refuses.
     """
-    receipts = load_receipts(out_dir)
+    all_receipts = load_receipts(out_dir)
+    receipts = measured_only(all_receipts)
     selected = set(only or ())
     rows: list[dict[str, Any]] = []
     for rung in rungs_doc["rungs"]:
@@ -1980,10 +2471,26 @@ def summarize(
         if selected and rid not in selected and rung.get("group") not in selected:
             continue
         recs = receipts.get(rid)
-        if not recs:
+        failed = failed_receipts(all_receipts, rid)
+        if not recs and not failed:
             continue
         kind = rung.get("kind", "quality")
         cmp_to = rung.get("compare_to", None if rid == rungs_doc["baseline"] else rungs_doc["baseline"])
+        has_cmp = bool(cmp_to) and cmp_to != rid
+        failed_labels = [f"{rid} s{s} {st}" for s, st in failed.items()] + (
+            [f"{cmp_to} s{s} {st}" for s, st in failed_receipts(all_receipts, cmp_to).items()] if has_cmp else []
+        )
+        if not recs:  # every seed of this arm FAILED / CORRUPT: still a row, never a silent omission
+            row = {
+                "rung": rid, "kind": kind, "compare_to": cmp_to, "export_cost": bool(rung.get("export_cost", False)),
+                "seeds": [], "failed_seeds": failed, "val_bpb": {}, "heldout_bpb": {}, "lang_macro_bpb": {},
+                "lang_macro_disjoint_bpb": {}, "recall_neg_gain": {}, "recall_gain_macro": {}, "heldout_name": [],
+                "train_ce_last50": {}, "warm_tok_s": None, "warm_tok_s_min": None, "warm_tok_s_max": None,
+                "peak_vram_mb": None, "compile_seconds": None, "params_total": None, "stale": [],
+                "decision": _incomplete(_blocked("INSUFFICIENT", ["no MEASURED receipt"]), failed_labels) if has_cmp else None,
+            }
+            rows.append(row)
+            continue
         base_recs = receipts.get(cmp_to) if cmp_to and cmp_to != rid else None
         incomplete = _incomplete_disjoint_receipts(recs)
         comparison_incomplete = incomplete + _incomplete_disjoint_receipts(base_recs or {})
@@ -1992,10 +2499,11 @@ def summarize(
             raise IncompleteTrainingProvenance(
                 "lang_macro_disjoint requires complete training provenance for "
                 f"{_format_incomplete_receipts(comparison_incomplete)}. "
-                "Pass --allow-incomplete-provenance to display provisional results."
+                "Pass --allow-incomplete-provenance to display provenance-override results."
             )
         export_cost = bool(rung.get("export_cost", False))
         window_ok = bool(rung.get("allow_window_change", False))
+        arch_ok = bool(rung.get("allow_arch_change", False))
         seeds = sorted(recs)
         row: dict[str, Any] = {
             "rung": rid,
@@ -2003,13 +2511,18 @@ def summarize(
             "compare_to": cmp_to,
             "export_cost": export_cost,
             "seeds": seeds,
+            "failed_seeds": failed,
             "val_bpb": {s: receipt_metric(recs[s], "val") for s in seeds},
             "heldout_bpb": {s: receipt_metric(recs[s], "heldout") for s in seeds},
             "lang_macro_bpb": {s: receipt_metric(recs[s], "lang_macro") for s in seeds},
             "lang_macro_disjoint_bpb": {s: receipt_metric(recs[s], "lang_macro_disjoint") for s in seeds},
+            "recall_neg_gain": {s: receipt_metric(recs[s], "recall") for s in seeds},
+            "recall_gain_macro": {s: (recs[s].get("final") or {}).get("recall_gain_macro") for s in seeds},
             "heldout_name": sorted({str((recs[s].get("final") or {}).get("heldout_primary_name")) for s in seeds}),
             "train_ce_last50": {s: (recs[s].get("final") or {}).get("train_ce_last50") for s in seeds},
-            "warm_tok_s": _mean([(recs[s].get("train") or {}).get("warm_tok_s") for s in seeds]),
+            "warm_tok_s": _tps_agg(kind, [(recs[s].get("train") or {}).get("warm_tok_s") for s in seeds]),
+            "warm_tok_s_min": min([v for v in ((recs[s].get("train") or {}).get("warm_tok_s") for s in seeds) if v is not None], default=None),
+            "warm_tok_s_max": max([v for v in ((recs[s].get("train") or {}).get("warm_tok_s") for s in seeds) if v is not None], default=None),
             "peak_vram_mb": _mean([(recs[s].get("train") or {}).get("peak_vram_alloc_mb") for s in seeds]),
             "compile_seconds": _mean([(recs[s].get("train") or {}).get("compile_seconds_est") for s in seeds]),
             "params_total": recs[seeds[0]]["model"]["params_total"],
@@ -2026,7 +2539,7 @@ def summarize(
         if base_recs:
             stale = row["stale"] + [r for s in sorted(base_recs) for r in stale_reasons(rungs_doc, base_recs[s])]
             base_ref = base_recs[min(base_recs)]
-            base_tps = _mean([(base_recs[s].get("train") or {}).get("warm_tok_s") for s in base_recs])
+            base_tps = _tps_agg(kind, [(base_recs[s].get("train") or {}).get("warm_tok_s") for s in base_recs])
             if kind == "throughput":
                 bs = sorted(set(base_recs) & set(recs))
                 if stale:
@@ -2037,7 +2550,7 @@ def summarize(
                         for c, group in ((rid, recs), (cmp_to, base_recs))
                         for s, rec in sorted(group.items())
                         if rec is not base_ref
-                        for m in _incomparable(base_ref, rec, kind, None, not ignore_code_drift)
+                        for m in _incomparable(base_ref, rec, kind, None, not ignore_code_drift, restamps=restamps, arch_ok=arch_ok)
                     ]
                     row["decision"] = (
                         _blocked("INCOMPARABLE", bad)
@@ -2051,6 +2564,11 @@ def summarize(
                             float(rung.get("loss_tol", 0.02)),
                         )
                     )
+                    if row["decision"]["decision"] not in ("STALE", "INCOMPARABLE") and any(
+                        restamp_aliased(base_ref, rec, restamps) for group in (recs, base_recs) for rec in group.values()
+                        if rec is not base_ref
+                    ):
+                        row["decision"]["restamp_alias"] = True
             else:
                 names = {str((base_recs[s].get("final") or {}).get("heldout_primary_name")) for s in base_recs} | set(
                     row["heldout_name"]
@@ -2066,7 +2584,7 @@ def summarize(
                         for c, group in ((rid, recs), (cmp_to, base_recs))
                         for s, rec in sorted(group.items())
                         if rec is not base_ref
-                        for m in _incomparable(base_ref, rec, kind, which, not ignore_code_drift, window_ok)
+                        for m in _incomparable(base_ref, rec, kind, which, not ignore_code_drift, window_ok, restamps)
                     ]
 
                 if stale:
@@ -2076,19 +2594,21 @@ def summarize(
                     dec = _blocked("INCOMPARABLE", bad) if bad else None
                 label_disjoint_comparison = use_disjoint or (dec is None and has_disjoint)
                 if dec is None:
-                    key = {"heldout": "heldout_bpb", "lang_macro": "lang_macro_bpb", "lang_macro_disjoint": "lang_macro_disjoint_bpb"}.get(use, "val_bpb")
+                    key = {"heldout": "heldout_bpb", "lang_macro": "lang_macro_bpb", "lang_macro_disjoint": "lang_macro_disjoint_bpb",
+                           "recall": "recall_neg_gain"}.get(use, "val_bpb")
                     base_vals = {s: v for s, v in ((s, receipt_metric(base_recs[s], use)) for s in base_recs) if v is not None}
                     cand_vals = {s: v for s, v in row[key].items() if v is not None}
                     toks_cost = None
                     if base_tps and row["warm_tok_s"]:
                         toks_cost = 1.0 - row["warm_tok_s"] / base_tps
-                    dec = decide(base_vals, cand_vals, export_cost=export_cost, toks_cost=toks_cost)
+                    dec = decide(base_vals, cand_vals, export_cost=export_cost, toks_cost=toks_cost, failed_seeds=failed_labels)
                     both_seeds = sorted(set(base_recs) & set(recs))
                     dec["metric_gain"] = {}
                     has_lang = any(v is not None for v in row["lang_macro_bpb"].values())
                     show_disjoint = has_disjoint and (allow_incomplete_provenance or not comparison_incomplete)
+                    has_recall = any(v is not None for v in row["recall_neg_gain"].values())
                     for m in ("val", "heldout", *(("lang_macro",) if has_lang else ()),
-                              *(("lang_macro_disjoint",) if show_disjoint else ())):
+                              *(("lang_macro_disjoint",) if show_disjoint else ()), *(("recall",) if has_recall else ())):
                         if m != use and mismatches(m):
                             dec["metric_gain"][m] = None  # the other metric is not comparable: show nothing, not a wrong delta
                             continue
@@ -2100,6 +2620,11 @@ def summarize(
                     lang_metric = "lang_macro_disjoint" if use == "lang_macro_disjoint" else "lang_macro"
                     if has_lang and not mismatches(lang_metric):
                         dec["lang_deltas"] = lang_paired_gains(base_recs, recs, lang_metric)
+                if dec["decision"] not in ("STALE", "INCOMPARABLE") and any(
+                    restamp_aliased(base_ref, rec, restamps) for group in (recs, base_recs) for rec in group.values()
+                    if rec is not base_ref
+                ):
+                    dec["restamp_alias"] = True
                 if comparison_incomplete and label_disjoint_comparison:
                     dec["lang_macro_disjoint_provenance"] = {
                         "status": "incomplete", "overridden": allow_incomplete_provenance,
@@ -2107,6 +2632,11 @@ def summarize(
                     }
                 dec["metric"] = use
                 row["decision"] = dec
+        if has_cmp and failed_labels:  # a FAILED / CORRUPT seed on either side blocks KEEP / ADOPT (survivor bias)
+            if row["decision"] is None:
+                row["decision"] = _blocked("INSUFFICIENT", ["no comparison receipts (the baseline has no MEASURED seed)"])
+            if not str(row["decision"]["decision"]).startswith("INCOMPLETE"):
+                _incomplete(row["decision"], failed_labels)
         rows.append(row)
     return rows
 
@@ -2120,7 +2650,12 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
     for row in rows:
         v = [x for x in row["val_bpb"].values() if x is not None]
         h = [x for x in row["heldout_bpb"].values() if x is not None]
-        lines.append(f"== {row['rung']}  ({row['kind']}, vs {row['compare_to'] or '-'}{', export_cost' if row['export_cost'] else ''}) params={row['params_total']:,}")
+        params = f"{row['params_total']:,}" if row["params_total"] is not None else "-"
+        lines.append(f"== {row['rung']}  ({row['kind']}, vs {row['compare_to'] or '-'}{', export_cost' if row['export_cost'] else ''}) params={params}")
+        if row.get("failed_seeds"):
+            fl = ", ".join(f"{row['rung']} s{sd} {st}" for sd, st in sorted(row["failed_seeds"].items()))
+            lines.append(f"   failed seeds: {len(row['failed_seeds'])} ({fl}); measured seeds: {row['seeds'] or 'none'}; "
+                         f"a FAILED receipt stays INCOMPLETE until its file <out-dir>/{row['rung']}__s<seed>.json is deleted or rerun")
         lines.append(f"   val bpb      mean={statistics.fmean(v):.4f}  {_fmt_seeds(row['val_bpb'])}" if v else "   val bpb      -")
         name = "/".join(row["heldout_name"])
         lines.append(f"   heldout[{name}] bpb mean={statistics.fmean(h):.4f}  {_fmt_seeds(row['heldout_bpb'])}" if h else "   heldout bpb  -")
@@ -2130,14 +2665,20 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
         if provenance := row.get("lang_macro_disjoint_provenance"):
             status = "scores withheld"
             if provenance["overridden"]:
-                status = "scores provisional" if dm else "provenance override active"
+                status = "scores provenance-override" if dm else "provenance override active"
             lines.append(f"   lang_macro_disjoint {status} (incomplete training provenance for "
                          f"{_format_incomplete_receipts(provenance['receipts'])})")
+        rg = [x for x in (row.get("recall_gain_macro") or {}).values() if x is not None]
+        if rg:
+            lines.append(f"   recall_gain macro mean={statistics.fmean(rg):+.4f} nats (higher = better)  "
+                         f"{_fmt_seeds(row['recall_gain_macro'])}")
         lm = [x for x in (row.get("lang_macro_bpb") or {}).values() if x is not None]
         if lm:
             lines.append(f"   lang_macro bpb mean={statistics.fmean(lm):.4f}  {_fmt_seeds(row['lang_macro_bpb'])}")
         tc = [x for x in row["train_ce_last50"].values() if x is not None]
         tps = f"{row['warm_tok_s']:,.0f}" if row["warm_tok_s"] else "-"
+        if row["warm_tok_s"] and row.get("kind") == "throughput" and len(row["seeds"]) > 1:
+            tps += f" (median of {len(row['seeds'])}, min {row['warm_tok_s_min']:,.0f} max {row['warm_tok_s_max']:,.0f})"
         vram = f"{row['peak_vram_mb']:,.0f} MiB" if row["peak_vram_mb"] else "-"
         comp = f"{row['compile_seconds']:.1f}s" if row["compile_seconds"] is not None else "-"
         lines.append(
@@ -2151,28 +2692,36 @@ def format_summary(rows: Sequence[dict[str, Any]]) -> str:
         if dec and (provenance := dec.get("lang_macro_disjoint_provenance")):
             status = "withheld"
             if provenance["overridden"]:
-                status = "provenance override active" if dec["decision"] in ("STALE", "INCOMPARABLE") else "provisional"
+                status = "provenance override active" if dec["decision"] in ("STALE", "INCOMPARABLE") else "provenance-override"
             lines.append(f"   lang_macro_disjoint comparison {status} (incomplete training provenance for "
                          f"{_format_incomplete_receipts(provenance['receipts'])})")
         if dec is None:
             lines.append("   decision: (baseline / no comparison receipts)")
         elif row["kind"] == "throughput":
             gain = f"{dec['tps_gain']:+.1%}" if dec["tps_gain"] is not None else "-"
-            lines.append(f"   decision: {dec['decision']}  tok/s {gain} vs {row['compare_to']}  ({dec['reason']})")
+            lines.append(f"   decision: {dec['decision']}  tok/s {gain} vs {row['compare_to']}  ({dec['reason']})"
+                         + ("  (restamp alias)" if dec.get("restamp_alias") else ""))
         elif dec["decision"] in ("STALE", "INCOMPARABLE"):
             lines.append(f"   decision: {dec['decision']} vs {row['compare_to']}  (no KEEP/DROP/TIE: {dec['reason']})")
         else:
             gm = f"{dec['mean_gain']:+.5f}" if dec["mean_gain"] is not None else "-"
             tcst = f"{dec['toks_cost']:+.1%}" if dec["toks_cost"] is not None else "n/a"
+            sp = f"{dec['spread']:.5f}" if dec["spread"] is not None else "-"
+            br = f"{dec['bar']:.5f}" if dec["bar"] is not None else "-"
             lines.append(
                 f"   delta vs {row['compare_to']} [{dec.get('metric', '?')}]: mean gain {gm} (positive = better)  "
-                f"spread={dec['spread']:.5f}  bar={dec['bar']:.5f}{' (2x)' if dec['costly'] else ''}  tok/s cost={tcst}"
+                f"paired spread={sp}  bar={br}{' (costly: 2x floor min)' if dec['costly'] else ''}  tok/s cost={tcst}"
             )
-            lines.append(f"   decision: {dec['decision']}  ({dec['reason']})  paired seeds={dec['seeds_paired']}")
+            un = dec.get("unshared_seeds") or {}
+            if un.get("baseline") or un.get("candidate"):
+                lines.append(f"   unshared seeds ignored: baseline {un.get('baseline') or '-'}  candidate {un.get('candidate') or '-'}")
+            lines.append(f"   decision: {dec['decision']}  ({dec['reason']})  paired seeds={dec['seeds_paired']}"
+                         + ("  (restamp alias)" if dec.get("restamp_alias") else ""))
             mg = dec.get("metric_gain") or {}
             lines.append(
                 "   mean gain vs baseline (positive = better): "
-                + "  ".join(f"{k} bpb {v:+.5f}" if v is not None else f"{k} bpb n/a" for k, v in mg.items())
+                + "  ".join(f"{k} {'nats' if k == 'recall' else 'bpb'} {v:+.5f}" if v is not None
+                            else f"{k} {'nats' if k == 'recall' else 'bpb'} n/a" for k, v in mg.items())
             )
             ld = dec.get("lang_deltas")
             if ld:
@@ -2212,14 +2761,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--force", action="store_true", help="re-run runs whose MEASURED receipt exists (also STALE ones)")
     ap.add_argument("--list", action="store_true", help="print the selected runs and their receipt state, then exit")
     ap.add_argument("--summarize", action="store_true", help="print the per-rung table and KEEP/DROP/TIE decisions")
-    ap.add_argument("--metric", choices=("auto", "val", "heldout", "lang_macro", "lang_macro_disjoint"), default="auto")
+    ap.add_argument("--metric", choices=("auto", "val", "heldout", "lang_macro", "lang_macro_disjoint", "recall"), default="auto")
     ap.add_argument(
         "--allow-incomplete-provenance", action="store_true",
-        help="with --summarize: display provisional repository-disjoint results from incomplete or legacy provenance",
+        help="with --summarize: display provenance-override repository-disjoint results from incomplete or legacy provenance",
     )
     ap.add_argument(
         "--ignore-code-drift", action="store_true",
         help="with --summarize: do not require identical runner / model / data / optimizer source hashes between arms",
+    )
+    ap.add_argument(
+        "--restamp-json", type=Path, action="append", default=[], metavar="PATH",
+        help="with --summarize (repeatable): a restamp.json (or the dir holding it, orrery-tokenizer-restamp-v1). Receipts whose "
+        "manifest / tokenizer sha differ only as recorded there (equal train / val sha256) pair up; the summary prints (restamp alias)",
     )
     ap.add_argument("--json", action="store_true", help="with --summarize: print machine-readable rows")
     return ap.parse_args(argv)
@@ -2230,8 +2784,9 @@ def apply_lang_cli(
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Fold ``--heldout-lang-dir`` / ``--heldout-lang-tokens`` into the specs of the quality rungs that run a full eval.
 
-    The overrides land in the spec (so they are in the receipt and in its spec_hash); throughput / eval-less rungs are
-    left alone. With neither option given the runs are returned unchanged.
+    The overrides land in the spec (so they are in the receipt and in its spec_hash) and are listed in the run's
+    ``meta["cli_overrides"]`` (written to the receipt as ``cli_overrides``); throughput / eval-less rungs are left alone.
+    With neither option given the runs are returned unchanged.
     """
     if lang_dir is None and lang_tokens is None:
         return runs
@@ -2239,11 +2794,13 @@ def apply_lang_cli(
     for spec, meta in runs:
         if meta["kind"] == "quality" and spec["eval"] == "full":
             spec = copy.deepcopy(spec)
+            applied: dict[str, Any] = {}
             if lang_dir is not None:
-                spec["heldout_lang_dir"] = str(Path(lang_dir).resolve())
+                spec["heldout_lang_dir"] = applied["heldout_lang_dir"] = str(Path(lang_dir).resolve())
             if lang_tokens is not None:
-                spec["heldout_lang_tokens"] = int(lang_tokens)
+                spec["heldout_lang_tokens"] = applied["heldout_lang_tokens"] = int(lang_tokens)
             validate_spec(spec)
+            meta = {**meta, "cli_overrides": applied}
         out.append((spec, meta))
     return out
 
@@ -2274,7 +2831,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.summarize:
         try:
             rows = summarize(doc, args.out_dir, args.metric, ignore_code_drift=args.ignore_code_drift, only=args.only,
-                             allow_incomplete_provenance=args.allow_incomplete_provenance)
+                             allow_incomplete_provenance=args.allow_incomplete_provenance,
+                             restamps=load_restamp_records(args.restamp_json))
         except IncompleteTrainingProvenance as exc:
             print(exc, file=sys.stderr)
             return 2
