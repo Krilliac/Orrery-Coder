@@ -561,6 +561,17 @@ def ocp_fp8_should_decay(step: int, total_steps: int, decay_frac: float) -> bool
     return int(step) >= decay_start
 
 
+def ocp_fp8_should_decay_tokens(tokens_seen: int, total_tokens: int, decay_frac: float) -> bool:
+    """True when committed ``tokens_seen`` has entered the final ``decay_frac`` BF16-decay phase of ``total_tokens``."""
+    frac = float(decay_frac)
+    if frac <= 0.0 or total_tokens <= 0:
+        return False
+    if frac >= 1.0:
+        return True
+    decay_start = max(0, int(math.floor((1.0 - frac) * int(total_tokens))))
+    return int(tokens_seen) >= decay_start
+
+
 # --------------------------------------------------------------------------------------------------------------
 # Pillar 3: SAMuon-lite (Rank-1 Power-Iteration Spectral Head/Bulk Allocation)
 # --------------------------------------------------------------------------------------------------------------

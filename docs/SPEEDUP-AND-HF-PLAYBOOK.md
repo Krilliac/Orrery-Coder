@@ -154,7 +154,7 @@ All commands run from the repository root (`ag/orrery-speedup-int`). Replace `<D
 python -m orrery.train_lm \
   --preset zero-core-1b-gqa \
   --data-dir <DATA_DIR> \
-  --out-dir <OUT_DIR> \
+  --out <OUT_DIR> \
   --seq-len 2048 --batch-size 2 --grad-accum 32 \
   --optimizer muon --normuon --normuon-beta2 0.95 \
   --mu-centering \
@@ -166,7 +166,7 @@ python -m orrery.train_lm \
   --optim-state-dtype fp32
 ```
 
-*Notes:* Do **not** pass `--grad-checkpoint` (zero checkpointing fits at `13.4 GiB` with `2.48 GiB` free). For pure BF16 without FP8 (`10,370 tok/s`), drop the three `--ocp-fp8-*` / `--fp8-*` flags and use `--batch-size 2 --grad-accum 16`. Never use `--batch-size 3` on 16 GB Windows (WDDM spill).
+*Notes:* Do **not** pass `--grad-checkpoint` (zero checkpointing fits at `13.4 GiB` with `2.48 GiB` free). **Important BF16 decay VRAM caveat:** switching FP8 -> BF16 at `--batch-size 2` adds `~2.18 GiB` activation VRAM (`13.44 -> 15.62 GiB` on Main, and exceeds 16 GB on Node1); verify BF16 headroom or use `--batch-size 1 --grad-accum 64` (or Option B cloud Stage 2 on 96 GB) for the BF16 decay phase. For pure BF16 without FP8 (`10,370 tok/s`), drop the three `--ocp-fp8-*` / `--fp8-*` flags and use `--batch-size 2 --grad-accum 16`. Never use `--batch-size 3` on 16 GB Windows (WDDM spill).
 
 ### 7.2 Local Node1 AMD RX 9060 XT 16 GB (`6,056 tok/s` Hero Config, Windows ROCm)
 
@@ -193,7 +193,7 @@ $env:PYTORCH_TUNABLEOP_TUNING = "0"
 $env:PYTORCH_TUNABLEOP_FILENAME = "<TUNABLEOP_CSV_PATH>"
 
 python -m orrery.train_lm `
-  --preset zero-core-1b-gqa --data-dir <DATA_DIR> --out-dir <OUT_DIR> `
+  --preset zero-core-1b-gqa --data-dir <DATA_DIR> --out <OUT_DIR> `
   --seq-len 2048 --batch-size 2 --grad-accum 32 `
   --optimizer muon --normuon --normuon-beta2 0.95 --mu-centering `
   --attn-value-residual --intra-doc-mask --intra-doc-backend flex --doc-shuffle `
@@ -209,8 +209,10 @@ python -m orrery.train_lm `
 
 Generate a fresh ephemeral 32-byte PSK file (`chmod 600`, deleted after run; never commit to git) shared only across the private link, then:
 
-- **Coordinator (Main RTX 5070 Ti):** add `--diloco-v2-role coordinator --diloco-v2-bind <MAIN_LAN_IP>:29610 --diloco-v2-psk-file <PSK_FILE> --diloco-v2-sync-every 50 --diloco-v2-outer-lr 0.85 --diloco-v2-outer-momentum 0.65 --diloco-v2-pull-codec int4_g64 --rank 0 --world-size 2` to §7.1.
-- **Worker (Node1 RX 9060 XT):** add `--diloco-v2-role worker --diloco-v2-connect <MAIN_LAN_IP>:29610 --diloco-v2-psk-file <PSK_FILE> --diloco-v2-worker-id node1-9060xt --diloco-v2-push-codec dense_int4 --rank 1 --world-size 2` to §7.2.
+- **Coordinator (Main RTX 5070 Ti):** add `--sync-every 50 --diloco-role coordinator --diloco-host <MAIN_LAN_IP> --diloco-port 29610 --diloco-allowed-peer <NODE1_LAN_IP> --diloco-secret-file <PSK_FILE> --diloco-wait-for-worker 300 --diloco-heartbeat-timeout 30 --diloco-outer-lr 0.85 --diloco-outer-momentum 0.65 --diloco-push-codec dense_int4 --diloco-pull-codec int4_g64 --diloco-async-pull --worker-rank 0 --world-size 2 --worker-weights 0.70,0.30` to §7.1.
+- **Worker (Node1 RX 9060 XT):** add `--sync-every 50 --diloco-role worker --diloco-host <MAIN_LAN_IP> --diloco-port 29610 --diloco-secret-file <PSK_FILE> --diloco-heartbeat-timeout 30 --diloco-push-codec dense_int4 --diloco-pull-codec int4_g64 --diloco-fp16-patch-h2d --worker-rank 1 --world-size 2 --worker-weights 0.70,0.30 --eval-every 0 --skip-init-eval --save-every-minutes 0 --keep-last 1` to §7.2.
+
+*Notes:* Under DiLoCo v2 with `--total-tokens`, FP8 -> BF16 decay (`--fp8-decay-to-bf16-frac`) is coordinator-owned and keyed off committed `global_tokens_seen` (broadcast at sync boundaries and persisted in coordinator/worker state). `--diloco-heartbeat-timeout` defaults to `30.0 s` so multi-GB checkpoint saves and periodic evaluations do not spuriously disconnect the remote worker.
 
 ### 7.4 Free HF Pro ZeroGPU Benchmarking (`krill156/orrery-zero-bench`)
 
@@ -281,7 +283,7 @@ python orrery-zero/hf_cloud/orrery_cloud_train.py launch \
 
 - **Literature Review (`76` arXiv papers audited):**
   - *Single-GPU Speedups (47 papers):* Op-Level SAC, fused QKV/GateUp projections, Dion3/Polar-Switch Gram-NS & Turbo-NS4 AOL (`-45.3%` Muon SYRK FLOPs), SR-BF16 weight updates + OCP FP8 (`e4m3fn`/`e5m2`, zero `fnuz`), late BF16 decay, SAMuon-lite, cautious weight decay.
-  - *2-GPU Low-Wire DiLoCo (29 papers):* Diagnosed the `Top-3% DCT + EF + outer Nesterov` `+0.15–0.33` loss trap -> switched default to lossless `dense_int4` (`g=64`, `push_ef=False`), MuLoCo Table-14 HPs (`H=50, outer_lr=0.85, mu=0.65`), `SYNC_SOON` lead-time signaling, async pull TX, exact FedNova weighting, and `r_ema` WSD lockstep.
+  - *2-GPU Low-Wire DiLoCo (29 papers):* Diagnosed the `Top-3% DCT + EF + outer Nesterov` `+0.15–0.33` loss trap -> switched default to dense (unpruned) groupwise symmetric INT4 (`dense_int4`, `g=64`, BF16 scales; small/non-2D tensors exact FP32; `push_ef=False`), MuLoCo Table-14 HPs (`H=50, outer_lr=0.85, mu=0.65`), `SYNC_SOON` lead-time signaling, async pull TX, exact FedNova weighting, and `r_ema` WSD lockstep.
 - **Neural Network Architecture Note:** Orrery *is* itself a `968.97M`-parameter autoregressive Transformer neural network (GQA + RoPE + SwiGLU + value residuals + optional DeltaNet/Engram/MTP heads). Adding separate auxiliary neural networks to the inner pretrain loop hurts `tok/s` and GGUF exportability; keep auxiliary models strictly outside the hot loop (data curation/filtering and post-training reward/verifier scoring).
 - **Verified `ag/*` Branch Inventory (all clean `dirty=0`, zero merges to `main`, off `v5-int` `8da7dce` unless noted):**
   - Core `s1207h` branches (10): `ag/orrery-t2a-licscan` (`da584c9`), `ag/orrery-t3-f165` (`d739d6a`), `ag/orrery-t4-f153` (`ea12dd7`), `ag/orrery-t5-g2` (`a0836e8`), `ag/orrery-t8-laner` (`9979901`), `ag/orrery-int-merge` (`13de00b`), `ag/orrery-t12-e5c-fu` (`6888e39`), `ag/orrery-t13-runops-fu` (`a3344fd`), `ag/orrery-t14-licgaps` (`994f517`), `ag/orrery-t15-e4-fu` (`dc4eb1a`).

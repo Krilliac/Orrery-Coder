@@ -576,6 +576,22 @@ _INT4_MAX_BIASED = 14
 _DEFAULT_SMALL_THRESHOLD = 2048
 _DEFAULT_SNAPSHOT_CHUNK_BYTES = 512 << 20
 _DILOCO_SR_SEED = 0xD110C0
+DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S = 30.0
+DEFAULT_DILOCO_HEARTBEAT_INTERVAL_S = 5.0
+DEFAULT_DILOCO_MISSED_HEARTBEATS = 6
+
+
+def diloco_heartbeat_params(timeout_s: float = DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S) -> tuple[float, int]:
+    """Return ``(heartbeat_interval, missed_heartbeats)`` whose product equals ``timeout_s`` (``missed >= 3``).
+
+    DiLoCo runs alongside multi-GB checkpoint saves and periodic evaluations that can hold the Python GIL
+    for >6 s; a 30 s default watchdog avoids spurious snapshot-reconnect loops while still detecting dead peers.
+    """
+    t = float(timeout_s)
+    if not (math.isfinite(t) and t > 0.0):
+        raise ValueError(f"diloco heartbeat timeout must be finite > 0, got {timeout_s}")
+    missed = 6 if t >= 12.0 else 3
+    return (t / float(missed), missed)
 _TAG_SNAP = "diloco.snap"
 _TAG_PUSH = "diloco.push"
 _TAG_PULL = "diloco.pull"
@@ -1381,6 +1397,8 @@ class AsymmetricDiLoCoCoordinator:
         outer_warmup_rounds: int = 0,
         use_rda: bool = False,
         async_pull_tx: bool = True,
+        fp8_decay_to_bf16_frac: float = 0.0,
+        total_tokens: int | None = None,
     ) -> None:
         if pull_codec not in ("int4_g64", "fp32_exact"):
             raise ValueError(f"pull_codec must be 'int4_g64' or 'fp32_exact', got {pull_codec!r}")
@@ -1390,6 +1408,8 @@ class AsymmetricDiLoCoCoordinator:
             raise ValueError(f"outer_momentum must be in [0, 1), got {outer_momentum}")
         if int(outer_warmup_rounds) < 0:
             raise ValueError(f"outer_warmup_rounds must be >= 0, got {outer_warmup_rounds}")
+        if not (math.isfinite(float(fp8_decay_to_bf16_frac)) and 0.0 <= float(fp8_decay_to_bf16_frac) <= 1.0):
+            raise ValueError(f"fp8_decay_to_bf16_frac must be in [0, 1], got {fp8_decay_to_bf16_frac}")
         self.lock = threading.Lock()
         self.outer_lr = float(outer_lr)
         self.outer_momentum = float(outer_momentum)
@@ -1397,6 +1417,8 @@ class AsymmetricDiLoCoCoordinator:
         self.outer_warmup_rounds = int(outer_warmup_rounds)
         self.use_rda = bool(use_rda)
         self.async_pull_tx = bool(async_pull_tx)
+        self.fp8_decay_to_bf16_frac = float(fp8_decay_to_bf16_frac)
+        self.total_tokens: int | None = int(total_tokens) if total_tokens is not None else None
         self.momentum_dtype: torch.dtype = resolve_state_dtype(momentum_dtype)
         self.pull_codec = str(pull_codec)
         self.pull_group_size = int(pull_group_size)
@@ -1411,6 +1433,7 @@ class AsymmetricDiLoCoCoordinator:
         self.sync_rounds = 0
         self.remote_sync_rounds = 0
         self.training_complete = False
+        self.fp8_decay_active = self._compute_fp8_decay_active(self.global_tokens_seen)
         self.r_ema = 0.0
         self.t_n1_ema = 0.0
         self.t_prep_ema = 0.0
@@ -1504,6 +1527,25 @@ class AsymmetricDiLoCoCoordinator:
             "total_bytes": w_bytes + m_bytes + ef_bytes,
         }
 
+    def _effective_total_tokens(self) -> int:
+        if self.total_tokens is not None and self.total_tokens > 0:
+            return int(self.total_tokens)
+        if self.schedule is not None and hasattr(self.schedule, "total"):
+            tot = int(getattr(self.schedule, "total") or 0)
+            if tot > 0:
+                return tot
+        return 0
+
+    def _compute_fp8_decay_active(self, tokens_seen: int) -> bool:
+        if self.fp8_decay_to_bf16_frac <= 0.0:
+            return False
+        eff_total = self._effective_total_tokens()
+        if eff_total <= 0:
+            return False
+        from orrery.lowprec_training import ocp_fp8_should_decay_tokens
+
+        return ocp_fp8_should_decay_tokens(tokens_seen, eff_total, self.fp8_decay_to_bf16_frac)
+
     def schedule_state(self, global_tokens: int | None = None) -> dict[str, Any]:
         return _schedule_info(self.schedule, self.global_tokens_seen if global_tokens is None else global_tokens)
 
@@ -1534,8 +1576,8 @@ class AsymmetricDiLoCoCoordinator:
             recv_timeout=1800.0,
             send_timeout=120.0,
             progress_timeout=60.0,
-            heartbeat_interval=2.0,
-            missed_heartbeats=3,
+            heartbeat_interval=DEFAULT_DILOCO_HEARTBEAT_INTERVAL_S,
+            missed_heartbeats=DEFAULT_DILOCO_MISSED_HEARTBEATS,
         )
         self._transport_cfg = cfg
         self._transport_key = key
@@ -1581,6 +1623,7 @@ class AsymmetricDiLoCoCoordinator:
                             "version": self.version,
                             "r_ema": round(self.r_ema, 6),
                             "training_complete": bool(self.training_complete),
+                            "fp8_decay_active": bool(self.fp8_decay_active),
                             **self.schedule_state(),
                         }
                         send_fp32_snapshot(
@@ -1902,6 +1945,8 @@ class AsymmetricDiLoCoCoordinator:
             )
             if training_complete:
                 self.training_complete = True
+            if self._compute_fp8_decay_active(self.global_tokens_seen):
+                self.fp8_decay_active = True
 
             pull_tensors: dict[str, torch.Tensor] | None = None
             pull_meta: dict[str, Any] | None = None
@@ -1921,6 +1966,7 @@ class AsymmetricDiLoCoCoordinator:
                     "wire_bytes": pull_wire_bytes,
                     "r_ema": round(self.r_ema, 6),
                     "training_complete": bool(training_complete),
+                    "fp8_decay_active": bool(self.fp8_decay_active),
                     **sched,
                 }
             elif live_peer_used or remote_push is not None:
@@ -1932,6 +1978,7 @@ class AsymmetricDiLoCoCoordinator:
                     "wire_bytes": pull_wire_bytes,
                     "r_ema": round(self.r_ema, 6),
                     "training_complete": bool(training_complete),
+                    "fp8_decay_active": bool(self.fp8_decay_active),
                     **sched,
                 }
 
@@ -1995,6 +2042,7 @@ class AsymmetricDiLoCoCoordinator:
                 "r_round": round(r_round, 4),
                 "r_ema": round(r_ema_rec, 4),
                 "training_complete": bool(training_complete),
+                "fp8_decay_active": bool(self.fp8_decay_active),
                 "push_wire_bytes": push_wire_bytes,
                 "pull_wire_bytes": pull_wire_bytes,
                 "apply_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -2019,6 +2067,7 @@ class AsymmetricDiLoCoCoordinator:
                 "sync_rounds": self.sync_rounds,
                 "remote_sync_rounds": self.remote_sync_rounds,
                 "training_complete": bool(self.training_complete),
+                "fp8_decay_active": bool(self.fp8_decay_active),
                 "r_ema": float(self.r_ema),
                 "t_n1_ema": float(self.t_n1_ema),
                 "t_prep_ema": float(self.t_prep_ema),
@@ -2054,6 +2103,9 @@ class AsymmetricDiLoCoCoordinator:
             self.sync_rounds = int(state["sync_rounds"])
             self.remote_sync_rounds = int(state.get("remote_sync_rounds", 0))
             self.training_complete = bool(state.get("training_complete", False))
+            self.fp8_decay_active = bool(state.get("fp8_decay_active", False)) or self._compute_fp8_decay_active(
+                self.global_tokens_seen
+            )
             self.r_ema = float(state.get("r_ema", 0.0))
             self.t_n1_ema = float(state.get("t_n1_ema", 0.0))
             self.t_prep_ema = float(state.get("t_prep_ema", 0.0))
@@ -2130,8 +2182,8 @@ class AsymmetricDiLoCoWorker:
             recv_timeout=1800.0,
             send_timeout=120.0,
             progress_timeout=60.0,
-            heartbeat_interval=2.0,
-            missed_heartbeats=3,
+            heartbeat_interval=DEFAULT_DILOCO_HEARTBEAT_INTERVAL_S,
+            missed_heartbeats=DEFAULT_DILOCO_MISSED_HEARTBEATS,
         )
         self.channel: pp_transport.Channel | None = None
         self.base_version = 0
@@ -2140,6 +2192,7 @@ class AsymmetricDiLoCoWorker:
         self.phase: str = "unknown"
         self.r_ema: float = 0.0
         self.training_complete: bool = False
+        self.fp8_decay_active: bool = False
         self.anchor: dict[str, torch.Tensor] = {}
         self.error_feedback: dict[str, torch.Tensor] = {}
         self._sr_gen = torch.Generator(device="cpu")
@@ -2168,6 +2221,7 @@ class AsymmetricDiLoCoWorker:
         self.phase = str(meta.get("phase", "unknown"))
         self.r_ema = float(meta.get("r_ema", self.r_ema))
         self.training_complete = bool(meta.get("training_complete", False))
+        self.fp8_decay_active = bool(self.fp8_decay_active or meta.get("fp8_decay_active", False))
         aliases = tied_state_aliases(model)
         self.anchor = {
             k: v.detach().float().cpu().clone()
@@ -2181,6 +2235,7 @@ class AsymmetricDiLoCoWorker:
             "phase": self.phase,
             "r_ema": self.r_ema,
             "training_complete": self.training_complete,
+            "fp8_decay_active": self.fp8_decay_active,
         }
 
     def should_sync(self) -> bool:
@@ -2236,6 +2291,7 @@ class AsymmetricDiLoCoWorker:
         if "r_ema" in pull_meta and pull_meta["r_ema"] is not None:
             self.r_ema = float(pull_meta["r_ema"])
         self.training_complete = bool(pull_meta.get("training_complete", self.training_complete))
+        self.fp8_decay_active = bool(self.fp8_decay_active or pull_meta.get("fp8_decay_active", False))
         return {
             "pulled_version": self.base_version,
             "global_tokens_seen": self.global_tokens_seen,
@@ -2243,6 +2299,7 @@ class AsymmetricDiLoCoWorker:
             "phase": self.phase,
             "r_ema": self.r_ema,
             "training_complete": self.training_complete,
+            "fp8_decay_active": self.fp8_decay_active,
             "pull_wire_bytes": int(pull_meta.get("wire_bytes", 0)),
         }
 
@@ -2335,6 +2392,7 @@ class AsymmetricDiLoCoWorker:
             "global_tokens_seen": self.global_tokens_seen,
             "r_ema": float(self.r_ema),
             "training_complete": bool(self.training_complete),
+            "fp8_decay_active": bool(self.fp8_decay_active),
             "ef_dtype": str(self.ef_dtype),
             "error_feedback": {k: v.detach().cpu().clone() for k, v in self.error_feedback.items()},
             "sr_generator_state": self._sr_gen.get_state().cpu().clone(),
@@ -2349,6 +2407,7 @@ class AsymmetricDiLoCoWorker:
         self.global_tokens_seen = int(state.get("global_tokens_seen", 0))
         self.r_ema = float(state.get("r_ema", 0.0))
         self.training_complete = bool(state.get("training_complete", False))
+        self.fp8_decay_active = bool(state.get("fp8_decay_active", False))
         saved_ef = state.get("error_feedback") or {}
         if self.push_ef:
             self.error_feedback = {

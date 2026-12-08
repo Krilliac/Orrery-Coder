@@ -145,10 +145,12 @@ from orrery import pp_transport  # noqa: E402
 from orrery.data_pipeline import normalize_worker_weights  # noqa: E402
 from orrery.push_to_hf import TRANSFORMERS_REQUIREMENT, card_feature_tags, config_layer_types  # noqa: E402
 from orrery.sparseloco import (  # noqa: E402
+    DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S,
     AsymmetricDiLoCoCoordinator,
     AsymmetricDiLoCoWorker,
     SparseLoCoWorker,
     damp_optimizer_first_moments,
+    diloco_heartbeat_params,
 )
 
 
@@ -3346,6 +3348,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diloco-async-pull", action=argparse.BooleanOptionalAction, default=True, help="Overlap coordinator delta-pull TX on a 1-slot background thread (default: on)")
     parser.add_argument("--diloco-fp16-patch-h2d", action="store_true", help="Use FP16 residual patch H2D on worker pull (halves OCuLink pull bytes with exact anchor sync)")
     parser.add_argument("--diloco-sync-timeout", type=float, default=120.0, help="Seconds coordinator waits for remote worker push before continuing solo")
+    parser.add_argument(
+        "--diloco-heartbeat-timeout",
+        type=float,
+        default=DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S,
+        help="Seconds of silence tolerated before DiLoCo v2 transport declares peer lost (default: 30.0)",
+    )
     parser.add_argument("--diloco-wait-for-worker", type=float, default=0.0, help="Optional seconds coordinator waits for initial worker join before step 1 (0 = start immediately)")
     parser.add_argument("--out", type=Path, default=ROOT / "orrery" / "hf_release")
     parser.add_argument("--release-name", type=str, default=None, help="Optional release folder name under --out")
@@ -3582,6 +3590,9 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"--diloco-lead-mult must be finite >= 0, got {args.diloco_lead_mult}")
         if not (math.isfinite(float(getattr(args, "diloco_sync_timeout", 120.0))) and float(args.diloco_sync_timeout) > 0.0):
             problems.append(f"--diloco-sync-timeout must be finite > 0, got {args.diloco_sync_timeout}")
+        hb_to = float(getattr(args, "diloco_heartbeat_timeout", DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S))
+        if not (math.isfinite(hb_to) and hb_to > 0.0):
+            problems.append(f"--diloco-heartbeat-timeout must be finite > 0, got {hb_to}")
         if not (math.isfinite(float(getattr(args, "diloco_wait_for_worker", 0.0))) and float(args.diloco_wait_for_worker) >= 0.0):
             problems.append(f"--diloco-wait-for-worker must be finite >= 0, got {args.diloco_wait_for_worker}")
         if not (0 <= int(getattr(args, "diloco_port", 29610)) <= 65535):
@@ -4543,7 +4554,7 @@ def _main_body(
     )
     ocp_fp8_converted = 0
     ocp_fp8_currently_enabled = False
-    ocp_fp8_should_decay = set_ocp_fp8_enabled = None
+    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = None
     sr_bf16_report: dict[str, Any] | None = None
 
     fp8_converted = 0
@@ -4553,6 +4564,7 @@ def _main_body(
         from orrery.lowprec_training import (
             convert_to_ocp_fp8_linear,
             ocp_fp8_should_decay,
+            ocp_fp8_should_decay_tokens,
             set_ocp_fp8_enabled,
         )
 
@@ -4564,6 +4576,25 @@ def _main_body(
             f"decay_to_bf16_frac={lowprec_opts['fp8_decay_to_bf16_frac']})",
             flush=True,
         )
+        if (
+            ocp_fp8_currently_enabled
+            and lowprec_opts["fp8_decay_to_bf16_frac"] > 0.0
+            and args.batch_size >= 2
+            and not args.grad_checkpoint
+            and device.type == "cuda"
+        ):
+            try:
+                total_vram_gib = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+            except Exception:
+                total_vram_gib = 0.0
+            if 0.0 < total_vram_gib <= 17.5:
+                print(
+                    f"WARNING: --fp8-decay-to-bf16-frac={lowprec_opts['fp8_decay_to_bf16_frac']} with "
+                    f"--batch-size={args.batch_size} and no --grad-checkpoint on a {total_vram_gib:.1f} GiB GPU: "
+                    "switching FP8 -> BF16 adds ~2.2 GiB activation VRAM at 1B scale; verify BF16 fit or use "
+                    "--batch-size 1 / --grad-checkpoint if running local BF16 decay.",
+                    flush=True,
+                )
     if lowprec_opts["sr_bf16_weights"]:
         from orrery.lowprec_training import apply_sr_bf16_weights
 
@@ -5185,12 +5216,24 @@ def _main_body(
                 flush=True,
             )
             if (
-                ocp_fp8_converted > 0
+                getattr(args, "diloco_role", None) is None
+                and ocp_fp8_converted > 0
                 and ocp_fp8_currently_enabled
                 and ocp_fp8_should_decay is not None
                 and set_ocp_fp8_enabled is not None
                 and lowprec_opts["fp8_decay_to_bf16_frac"] > 0.0
-                and ocp_fp8_should_decay(start_step, args.steps, lowprec_opts["fp8_decay_to_bf16_frac"])
+                and (
+                    (
+                        token_keyed
+                        and args.total_tokens is not None
+                        and ocp_fp8_should_decay_tokens is not None
+                        and ocp_fp8_should_decay_tokens(tokens_seen, args.total_tokens, lowprec_opts["fp8_decay_to_bf16_frac"])
+                    )
+                    or (
+                        not (token_keyed and args.total_tokens is not None)
+                        and ocp_fp8_should_decay(start_step, args.steps, lowprec_opts["fp8_decay_to_bf16_frac"])
+                    )
+                )
             ):
                 n_toggled = set_ocp_fp8_enabled(model, False)
                 ocp_fp8_currently_enabled = False
@@ -5240,14 +5283,17 @@ def _main_body(
                     flush=True,
                 )
             diloco_key = pp_transport.load_key(args.diloco_secret_file)
+            hb_interval, hb_missed = diloco_heartbeat_params(
+                float(getattr(args, "diloco_heartbeat_timeout", DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S))
+            )
             diloco_cfg = pp_transport.ChannelConfig(
                 run_id="orrery-diloco-v2",
                 n_streams=int(args.diloco_streams),
                 recv_timeout=max(120.0, float(args.diloco_sync_timeout) * 2.0),
                 send_timeout=max(120.0, float(args.diloco_sync_timeout)),
                 progress_timeout=60.0,
-                heartbeat_interval=2.0,
-                missed_heartbeats=3,
+                heartbeat_interval=hb_interval,
+                missed_heartbeats=hb_missed,
             )
             if args.diloco_role == "coordinator":
                 diloco_coord = AsymmetricDiLoCoCoordinator(
@@ -5262,10 +5308,25 @@ def _main_body(
                     outer_warmup_rounds=int(getattr(args, "diloco_outer_warmup_rounds", 0)),
                     use_rda=bool(getattr(args, "diloco_rda", False)),
                     async_pull_tx=bool(getattr(args, "diloco_async_pull", True)),
+                    fp8_decay_to_bf16_frac=float(lowprec_opts["fp8_decay_to_bf16_frac"]),
+                    total_tokens=args.total_tokens if token_keyed else None,
                 )
                 saved_coord_state = resumed_extra.get("diloco_coordinator_state")
                 if isinstance(saved_coord_state, dict):
                     diloco_coord.load_state_dict(saved_coord_state, model=model)
+                if (
+                    diloco_coord.fp8_decay_active
+                    and ocp_fp8_converted > 0
+                    and ocp_fp8_currently_enabled
+                    and set_ocp_fp8_enabled is not None
+                ):
+                    n_toggled = set_ocp_fp8_enabled(model, False)
+                    ocp_fp8_currently_enabled = False
+                    print(
+                        f"Resume: DiLoCo coordinator already in global-token OCP FP8 -> BF16 decay "
+                        f"(global_tokens={diloco_coord.global_tokens_seen:,}, {n_toggled} modules switched)",
+                        flush=True,
+                    )
                 bound_host, bound_port = diloco_coord.start_transport(
                     args.diloco_host,
                     int(args.diloco_port),
@@ -5304,6 +5365,19 @@ def _main_body(
                 if isinstance(saved_worker_state, dict):
                     diloco_worker.load_state_dict(saved_worker_state)
                 join_info = diloco_worker.connect_and_pull(model)
+                if (
+                    diloco_worker.fp8_decay_active
+                    and ocp_fp8_converted > 0
+                    and ocp_fp8_currently_enabled
+                    and set_ocp_fp8_enabled is not None
+                ):
+                    n_toggled = set_ocp_fp8_enabled(model, False)
+                    ocp_fp8_currently_enabled = False
+                    print(
+                        f"Join: DiLoCo coordinator already in global-token OCP FP8 -> BF16 decay "
+                        f"(global_tokens={diloco_worker.global_tokens_seen:,}, {n_toggled} modules switched)",
+                        flush=True,
+                    )
                 if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                     unwrap_model(model).model.engram.place_table_on_cpu()
                 print(
@@ -5798,13 +5872,26 @@ def _main_body(
                     warm_tokens_at_start = tokens_seen
 
                 step_t0 = time.perf_counter() if step == start_step else 0.0
+                diloco_controls_fp8_decay = token_keyed and (diloco_coord is not None or diloco_worker is not None)
                 if (
-                    ocp_fp8_converted > 0
+                    not diloco_controls_fp8_decay
+                    and ocp_fp8_converted > 0
                     and ocp_fp8_currently_enabled
                     and ocp_fp8_should_decay is not None
                     and set_ocp_fp8_enabled is not None
                     and lowprec_opts["fp8_decay_to_bf16_frac"] > 0.0
-                    and ocp_fp8_should_decay(step, args.steps, lowprec_opts["fp8_decay_to_bf16_frac"])
+                    and (
+                        (
+                            token_keyed
+                            and args.total_tokens is not None
+                            and ocp_fp8_should_decay_tokens is not None
+                            and ocp_fp8_should_decay_tokens(tokens_seen, args.total_tokens, lowprec_opts["fp8_decay_to_bf16_frac"])
+                        )
+                        or (
+                            not (token_keyed and args.total_tokens is not None)
+                            and ocp_fp8_should_decay(step, args.steps, lowprec_opts["fp8_decay_to_bf16_frac"])
+                        )
+                    )
                 ):
                     n_toggled = set_ocp_fp8_enabled(model, False)
                     ocp_fp8_currently_enabled = False
@@ -6176,6 +6263,30 @@ def _main_body(
                             _log_event("diloco_sync", step=steps_completed, **sync_rec)
                             print(f"  [DiLoCo-v2 coord] {sync_rec}", flush=True)
                             if (
+                                diloco_coord.fp8_decay_active
+                                and ocp_fp8_converted > 0
+                                and ocp_fp8_currently_enabled
+                                and set_ocp_fp8_enabled is not None
+                            ):
+                                n_toggled = set_ocp_fp8_enabled(model, False)
+                                ocp_fp8_currently_enabled = False
+                                print(
+                                    f"OCP FP8 -> BF16 decay at DiLoCo version {diloco_coord.version} "
+                                    f"(global_tokens={diloco_coord.global_tokens_seen:,}, "
+                                    f"frac={lowprec_opts['fp8_decay_to_bf16_frac']}, {n_toggled} modules switched)",
+                                    flush=True,
+                                )
+                                _log_event(
+                                    "ocp_fp8_decay_to_bf16",
+                                    step=steps_completed,
+                                    total_steps=args.steps,
+                                    global_tokens_seen=diloco_coord.global_tokens_seen,
+                                    version=diloco_coord.version,
+                                    source="diloco_global_tokens",
+                                    decay_frac=lowprec_opts["fp8_decay_to_bf16_frac"],
+                                    modules=n_toggled,
+                                )
+                            if (
                                 saving_enabled
                                 and token_keyed
                                 and not diloco_pre_decay_saved
@@ -6244,6 +6355,29 @@ def _main_body(
                                 in_sync_critical = False
                                 _log_event("diloco_sync", step=steps_completed, **sync_rec)
                                 print(f"  [DiLoCo-v2 worker] {sync_rec}", flush=True)
+                                if (
+                                    diloco_worker.fp8_decay_active
+                                    and ocp_fp8_converted > 0
+                                    and ocp_fp8_currently_enabled
+                                    and set_ocp_fp8_enabled is not None
+                                ):
+                                    n_toggled = set_ocp_fp8_enabled(model, False)
+                                    ocp_fp8_currently_enabled = False
+                                    print(
+                                        f"OCP FP8 -> BF16 decay at DiLoCo worker version {diloco_worker.base_version} "
+                                        f"(global_tokens={diloco_worker.global_tokens_seen:,}, {n_toggled} modules switched)",
+                                        flush=True,
+                                    )
+                                    _log_event(
+                                        "ocp_fp8_decay_to_bf16",
+                                        step=steps_completed,
+                                        total_steps=args.steps,
+                                        global_tokens_seen=diloco_worker.global_tokens_seen,
+                                        version=diloco_worker.base_version,
+                                        source="diloco_global_tokens",
+                                        decay_frac=lowprec_opts["fp8_decay_to_bf16_frac"],
+                                        modules=n_toggled,
+                                    )
                                 _flush_deferred_signal()
 
                 if worker is not None and steps_completed % args.sync_every == 0:
