@@ -846,12 +846,18 @@ class Sampler:
                 if lst["budget_done"] >= budget:
                     continue
                 rows: list[dict[str, Any]] = []
+                if self.row_filter is not None and hasattr(self.row_filter, "reset_pending"):
+                    self.row_filter.reset_pending()
                 docs, st = tmt.sample_language(gen_dir / sub / f"{lang}.jsonl", budget, sizes[lang],
                                                seed=self.seed, lang=lang, salt=f"tok_mix_v3:{split}",
                                                max_doc_bytes=tmt.DEFAULT_MAX_DOC_BYTES,
                                                row_filter=self.row_filter,
                                                on_accept=lambda r, _rows=rows: _rows.append(
                                                    {"license": r.get("license"), "source": r.get("source")}))
+                if self.row_filter is not None:
+                    lst["rejected_filtered"] = int(st.get("rejected_filtered", 0))
+                    if hasattr(self.row_filter, "drain_pending_reasons"):
+                        lst["filtered_reasons"] = dict(self.row_filter.drain_pending_reasons())
                 for doc, meta in zip(docs, rows):
                     if lst[f"{split}_bytes"] >= budget:
                         break
@@ -966,13 +972,27 @@ class Sampler:
                 for split in SPLITS:
                     for v in fst["code"][split].values():
                         lic.update(v["licence_counts"])
-                entry.update({
+                code_info: dict[str, Any] = {
                     "gate": "inherited: split_ml_v4 admission (v4 gates); documents are not re-gated",
                     "licence_policy": "v5 policy not applied: rows carry the v4 aggregate label 'permissive', which "
                                       "licence_v5 classes as unknown",
                     "gate_config_sha256": None, "split": self.state["params"]["code_split"],
                     "languages": fst["code"], "licence_counts": dict(sorted(lic.items())),
-                })
+                }
+                if self.row_filter_id is not None:
+                    f_dropped = 0
+                    f_reasons: Counter[str] = Counter()
+                    for split in SPLITS:
+                        for v in fst["code"][split].values():
+                            f_dropped += int(v.get("rejected_filtered", 0))
+                            f_reasons.update(v.get("filtered_reasons", {}))
+                    code_info.update({
+                        "gate": f"inherited: split_ml_v4 admission + row_filter ({self.row_filter_id})",
+                        "row_filter": self.row_filter_id,
+                        "filtered_dropped": f_dropped,
+                        "filtered_reasons": dict(sorted(f_reasons.items())),
+                    })
+                entry.update(code_info)
             else:
                 lic, cls, dropped, quar = Counter(), Counter(), Counter(), Counter()
                 srcs = []
@@ -1096,6 +1116,8 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-source-retries", type=int, default=DEFAULT_MAX_SOURCE_RETRIES,
                    help="reruns that retry a source after a transient (network / Hub) failure (default 3)")
     p.add_argument("--commit-mb", type=float, default=DEFAULT_COMMIT_BYTES / 1024 ** 2)
+    p.add_argument("--code-licence-filter", action="store_true",
+                   help="filter split_ml_v4 code rows through v5.code_licence_filter.CodeLicenceFilter (drops GPL/restricted text)")
     return p.parse_args(argv)
 
 
@@ -1107,6 +1129,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             weights, source = parse_weights(a.weights), "--weights"
         else:
             weights, source = default_family_weights(families), WEIGHTS_SOURCE_DEFAULT
+        row_filter, row_filter_id = None, None
+        if a.code_licence_filter:
+            from v5.code_licence_filter import CodeLicenceFilter
+            flt = CodeLicenceFilter()
+            row_filter, row_filter_id = flt, flt.filter_id
         sampler = Sampler(a.out_dir, families=families, weights=weights, weights_source=source,
                           total_bytes=a.total_bytes, alpha=a.alpha, floor=a.floor, eval_bytes=a.eval_bytes,
                           seed=a.seed, code_split_dir=a.code_split_dir, sources_dir=a.sources_dir,
@@ -1114,7 +1141,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                           redistribute=not a.no_redistribute, commit_bytes=int(a.commit_mb * 1024 ** 2),
                           min_free_bytes=int(a.min_free_gb * 1024 ** 3), scratch_dir=a.scratch_dir,
                           min_out_free_bytes=int(a.min_out_free_gb * 1024 ** 3),
-                          max_source_retries=a.max_source_retries)
+                          max_source_retries=a.max_source_retries,
+                          row_filter=row_filter, row_filter_id=row_filter_id)
         manifest = sampler.run()
     except (SampleError, ss.SpecError) as exc:
         print(f"error: {exc}", file=sys.stderr)
