@@ -15,6 +15,7 @@ from orrery.prepare_coding_data import (
     BENCHMARK_NAMES, EXCLUDED_DOMAIN, SAFE_IMPORTS, benchmark_ngrams,
     digest, file_digest, ngrams, prompt_key, words,
 )
+from orrery.provenance_guard import refuse_model_generated_script
 
 
 REPO = "ise-uiuc/Magicoder-OSS-Instruct-75K"
@@ -222,6 +223,7 @@ def grouped_split(records: list[dict], dev_fraction: float, seed: int):
 
 
 def main(argv=None):
+    refuse_model_generated_script("orrery/prepare_multilang_instructions.py", REPO)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-jsonl", type=Path, required=True)
     parser.add_argument("--benchmark-jsonl", type=Path, action="append", required=True)

@@ -21,6 +21,7 @@ from orrery.prepare_coding_data import (
     BENCHMARK_NAMES, EXCLUDED_DOMAIN, SOURCE_REPO, SOURCE_REVISION,
     benchmark_ngrams, file_digest, ngrams, python_blocks, words,
 )
+from orrery.provenance_guard import refuse_model_generated_script
 
 
 SYMPY_PARTS = frozenset({
@@ -188,6 +189,7 @@ def library_records(name: str, output: Path, seed: int, filters: Counter, metada
 
 
 def prepare(args) -> dict:
+    refuse_model_generated_script("orrery/prepare_code_corpus.py", SOURCE_REPO)
     output = args.out_dir.resolve()
     if output.exists():
         raise FileExistsError(f"Choose a fresh corpus output directory: {output}")
@@ -285,6 +287,7 @@ def prepare(args) -> dict:
 
 
 def main(argv=None):
+    refuse_model_generated_script("orrery/prepare_code_corpus.py", SOURCE_REPO)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sft-train", type=Path, required=True)
     parser.add_argument("--sft-dev", type=Path, required=True)
