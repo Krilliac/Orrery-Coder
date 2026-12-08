@@ -21,10 +21,10 @@ them is raised; no file is written then.  Problems:
   * a licence policy decision whose per-term structure (``LicenceDecision.terms``) does not match its class and
     obligations (a drift tripwire: the notice is never compiled from a decision it cannot explain);
   * a curated licence URL (overrides, registry ``attribution_licence_urls``, a fixed-licence ``licence_url``) that is
-    not a plain http(s) URL with a DNS host name, that is not on a licence host (from every origin), that is a
-    licence-host page of another licence than the term it is keyed to, or that differs from the term's canonical URL
-    (unless it comes from ``licence_urls_noncanonical``); an overrides or registry key that names a whole multi-term
-    licence label instead of one of its terms;
+    not a plain http(s) URL with a DNS host name and no explicit port, that is not on a licence host (from every
+    origin), that is a licence-host page of another licence than the term it is keyed to, or that differs from the
+    term's canonical URL (unless it comes from ``licence_urls_noncanonical``); an overrides or registry key that names
+    a whole multi-term licence label instead of one of its terms;
   * a registry entry that disagrees with the manifest on dataset id, revision or fixed licence, or an explicit
     ``--sources`` directory that does not exist;
   * a manifest whose shard dtype is not uint16;
@@ -61,16 +61,19 @@ this module reads that names exactly one admitted licence of the term's family (
 canonical URL); a page the policy reads as ``unknown``, or the page of another licence (NC, share-alike, GPL, ODbL,
 another spdx id), is refused.  A term with a canonical URL prints it, and a curated URL must be that page (compared with
 ``url_key``) unless it comes from ``licence_urls_noncanonical``.  A term without one (``CCBY``, the ``gfdl`` /
-``odc-by`` tags) accepts only a page of its own family and prints the clean page of the version it names.  This holds
-for overrides, the registry and the fixed-licence ``licence_url`` alike.  A cp_* ``licence_url`` is the Hugging Face
-dataset page, never a licence link.
+``odc-by`` tags) accepts only a page of its own family on that family's licence host and prints the clean canonical
+page of the version it names, from every origin (``licence_urls_noncanonical`` included).  This holds for overrides,
+the registry and the fixed-licence ``licence_url`` alike.  A cp_* ``licence_url`` is the Hugging Face dataset page,
+never a licence link.
 
 Off the licence hosts no URL is a licence link: a curated URL on any other host (a sub-domain such as
 evil.creativecommons.org, a look-alike or punycode host, an archive or proxy of a licence page, a project's own
 LICENSE / COPYING file) is refused from every origin, ``licence_urls_noncanonical`` included.  So
 ``licence_urls_noncanonical`` only admits a licence-host page that names the term's own licence but is not its
-canonical URL (the gnu.org ``.txt`` or ``.en.html`` page, ``opensource.org/license/mit`` for MIT), printed as spelt; a
-CC ``legalcode`` / ``deed`` / ``.txt`` spelling is the canonical page itself (``url_key``) and prints the clean page.
+canonical URL (for a term with a canonical URL, e.g. the gnu.org ``.txt`` or ``.en.html`` page for ``GFDL-1.3`` or
+``opensource.org/license/mit`` for ``MIT``), printed as spelt; a CC ``legalcode`` / ``deed`` / ``.txt`` spelling is
+the canonical page itself (``url_key``) and prints the clean page, and a term without a canonical URL always prints
+the clean canonical page of the version named on its family's licence host.
 
 Tightened in cycle 7 (accepted and printed under ``licence_urls_noncanonical`` at b77dbe9 or bce847c, refused now):
 every off-host URL.  At bce847c that was a licence file on the project's own host: ``.../LICENSE``, ``.../LICENCE``,
@@ -81,7 +84,10 @@ including such a file under a directory that spells another licence (``example.c
 another licence's page (``web.archive.org/web/2005/http://creativecommons.org:80/licenses/by-sa/4.0/``,
 ``creativecommons-org.translate.goog/...``), licence-page paths on another host
 (``example.com/licenses/by-sa/4.0/legalcode``), another licence's file (``.../LICENSES/GPL-3.0-or-later.txt``) and
-pages that name nothing (``example.com/BYNC``, ``archive.ph/abcd``).  No real registry entry used an off-host URL.
+pages that name nothing (``example.com/BYNC``, ``archive.ph/abcd``).  No enabled registry entry uses an off-host
+curated licence URL (every ``attribution_licence_urls`` entry and ``fineweb_sample_100bt``'s fixed ``licence_url`` are
+on licence hosts; the ``cp_*`` ``licence_url`` fields are dataset pages rather than licence links, and the disabled
+placeholder ``pg19.json`` carries a Hugging Face ``licence_url`` alongside an unadmitted ``public-domain-us`` licence).
 
 Registry.  Per source the registry supplies ``attribution_text`` (it wins over the manifest copy) and
 ``attribution_licence_urls`` (licence label or term text -> licence URL).
@@ -138,8 +144,8 @@ _OSI_PAGE = re.compile(r"/licenses?/([a-z0-9][a-z0-9.+-]*?)(?:\.php|\.html)?/?",
 _ODC_PAGE = re.compile(r"/licenses/(by|odbl|pddl)(?:/(?:1-0|1\.0|summary))?(?:/(?:index\.html)?)?/?", re.I)
 _ODC_IDS = {"by": "ODC-By-1.0", "odbl": "ODbL-1.0", "pddl": "PDDL-1.0"}
 _LICENCE_HOSTS = frozenset({"creativecommons.org", "gnu.org", "spdx.org", "opensource.org", "opendatacommons.org"})
-# Off these hosts no URL is a licence link (every off-host shape tried in cycles 3-6 found a new leak; no real entry
-# uses one), from any origin, licence_urls_noncanonical included.
+# Off these hosts no URL is a licence link (every off-host shape tried in cycles 3-6 found a new leak; no enabled
+# registry entry uses an off-host curated licence URL), from any origin, licence_urls_noncanonical included.
 _OFF_HOST = (f"is not on a licence host ({', '.join(sorted(_LICENCE_HOSTS))}); off-host licence links are not "
              "accepted")
 # Canonical licence pages of the exact ids that are neither CC licences nor GFDL nor permissive SPDX ids.
@@ -426,7 +432,7 @@ def canonical_url(t: LicenceTerm) -> str:
 
 def url_problem(u: Any) -> Optional[str]:
     """Why ``u`` is not a usable licence link, or None. It must be a string of URL-safe ASCII characters only (no
-    whitespace, quotes or invisible characters), parse (port included), use http or https, carry no user info and
+    whitespace, quotes or invisible characters), parse, use http or https, carry no user info or explicit port, and
     name a dotted DNS host whose top-level label starts with a letter (no localhost, no IP literal). Pure."""
     if not isinstance(u, str) or not u:
         return "is empty"
@@ -435,20 +441,23 @@ def url_problem(u: Any) -> Optional[str]:
     try:
         p = urllib.parse.urlsplit(u)
         host = p.hostname or ""
-        p.port  # noqa: B018 - raises ValueError for a malformed port
+        port = p.port  # raises ValueError for a malformed port
     except ValueError:
         return "is not a URL"
     if p.scheme not in ("http", "https"):
         return "is not an http(s) URL"
     if p.username is not None or p.password is not None or not _HOST.fullmatch(host.lower()):
         return "has no plain host name"
+    if port is not None or ":" in p.netloc:
+        return "carries an explicit port"
     return None
 
 
 def url_key(u: str) -> tuple[str, str, str, str]:
     """Comparison key of a licence URL: host lower case without ``www.``, path without a trailing ``/``, query and
-    fragment kept, scheme ignored. On creativecommons.org a ``/legalcode`` or ``/deed[.xx]`` tail is dropped and ``_``
-    reads as ``-`` (the classifier's own reading of a CC URL). Call only on a URL that passed ``url_problem``."""
+    fragment kept, scheme ignored (no explicit port; call only on a URL that passed ``url_problem``). On
+    creativecommons.org a ``/legalcode`` or ``/deed[.xx]`` tail is dropped and ``_`` reads as ``-`` (the classifier's
+    own reading of a CC URL)."""
     p = urllib.parse.urlsplit(u)
     host = (p.hostname or "").lower()
     host = host[len("www."):] if host.startswith("www.") else host
@@ -526,7 +535,8 @@ def _check_curated(curated: str, origin: str, t: LicenceTerm, kind: str,
       licence (the gnu.org .txt / .en.html page, an opensource.org page) and is printed as spelt; a CC legalcode /
       deed / .txt spelling is the canonical page itself and prints it;
     * a term without a canonical URL (``CCBY``, the ``gfdl`` / ``odc-by`` tags) accepts only a page of its family on
-      that family's licence host and prints the clean canonical page of the version the page names.
+      that family's licence host and prints the clean canonical page of the version the page names, from every origin
+      (``licence_urls_noncanonical`` included).
     """
     bad = url_problem(curated)
     if bad is not None:
@@ -543,9 +553,14 @@ def _check_curated(curated: str, origin: str, t: LicenceTerm, kind: str,
         if origin == _NONCANONICAL:
             return curated, None
         return "", f"{origin} URL {curated!r} for {display_id(t)} differs from the canonical {derived!r}"
-    if origin == _NONCANONICAL:
-        return curated, None
-    return canonical_url(named) or curated, None
+    named_canon = canonical_url(named)
+    if not named_canon:
+        return "", f"{origin} URL {curated!r} names {display_id(named)}, which has no canonical page"
+    want_host = url_key(named_canon)[0]
+    if url_key(curated)[0] != want_host:
+        return "", (f"{origin} URL {curated!r} is on {url_key(curated)[0]}, not the {display_id(t)} family's "
+                    f"licence host ({want_host})")
+    return named_canon, None
 
 
 def _drift(d: LicenceDecision, allow_classes: frozenset[str]) -> str:
