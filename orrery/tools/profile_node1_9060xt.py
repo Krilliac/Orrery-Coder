@@ -607,9 +607,9 @@ def benchmark_layer_breakdown(
     elem_unfused_ms = _time_callable_ms(_elem_unfused, device, warmup=2, iters=iters)
     elem_fused_ms = _time_callable_ms(_elem_fused, device, warmup=2, iters=iters)
 
-    # (c) Chunked LM-head Cross-Entropy: legacy checkpoint loop vs zero-checkpoint ROCm CE
+    # (c) Chunked LM-head Cross-Entropy: legacy checkpoint loop vs zero-checkpoint ROCm CE (512-row Infinity Cache chunk)
     ce_n = min(B * T, 64) if dry_run else (B * T)
-    ce_chunk = 32 if dry_run else 1024
+    ce_chunk = 32 if dry_run else 512
     h_ce0 = torch.randn((ce_n, D), device=device, dtype=dtype)
     w_ce0 = torch.randn((V, D), device=device, dtype=dtype)
     y_ce0 = torch.randint(0, V, (ce_n,), device=device, dtype=torch.long)

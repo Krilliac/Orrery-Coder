@@ -3403,7 +3403,8 @@ def _chunked_lm_loss(
         return fn(flat_h, flat_y, lm_head_weight.to(flat_h.dtype))
 
     # ROCm/HIP: avoid the nested torch.utils.checkpoint.checkpoint loop below (which doubles LM-head forward matmuls
-    # and introduces Dynamo checkpoint graph breaks when FLA is absent). CPU and NVIDIA CUDA paths are untouched.
+    # and introduces Dynamo checkpoint graph breaks when FLA is absent). Cap chunk size to 512 (32 MiB BF16 logits)
+    # so each chunk fits inside RDNA4's 32 MB Infinity Cache. CPU and NVIDIA CUDA paths are untouched.
     if (
         _is_hip()
         and torch.is_grad_enabled()
@@ -3412,13 +3413,15 @@ def _chunked_lm_loss(
     ):
         rocm_ops = _cached_fused_rocm_ops(optional=True)
         if rocm_ops is not None:
+            rocm_chunk = min(int(chunk_size), int(getattr(rocm_ops, "DEFAULT_ROCM_CE_CHUNK_SIZE", 512)))
             return rocm_ops.chunked_linear_cross_entropy(
                 flat_h,
                 lm_head_weight,
                 flat_y,
-                chunk_size=chunk_size,
+                chunk_size=rocm_chunk,
                 softcap=softcap,
                 z_loss=z_loss,
+                prefer_liger=False,
             )
 
     valid = (flat_y != -100).sum()

@@ -20,15 +20,19 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 _LOGGER = logging.getLogger("orrery.fused_rocm_ops")
+
+# 512 x 32768 x 2 B (BF16) = 32 MiB: fits RDNA4's 32 MB Infinity Cache with in-place dlogits overwrite.
+DEFAULT_ROCM_CE_CHUNK_SIZE = 512
 
 _LOCK = threading.Lock()
 _HIP_DLL: Any = None
@@ -545,13 +549,13 @@ extern "C" __global__ void fused_swiglu_bwd_bf16(
 }
 
 // -----------------------------------------------------------------------------
-// 4. Online Cross-Entropy + Softcap + Z-Loss + dLogits (chunk-level fused kernel)
+// 4. Online Cross-Entropy + Softcap + Z-Loss + In-Place dLogits (chunk-level fused kernel)
 // -----------------------------------------------------------------------------
 template <typename T>
 __device__ void online_ce_fwd_bwd_impl(
-    const T* __restrict__ logits,
+    const T* logits,
     const int64_t* __restrict__ targets,
-    T* __restrict__ dlogits_out,
+    T* dlogits_out,
     float* __restrict__ ce_out,
     float* __restrict__ z_out,
     int C,
@@ -609,6 +613,8 @@ __device__ void online_ce_fwd_bwd_impl(
         ce_out[row] = lse - ly;
         z_out[row] = lse * lse;
     }
+    // Synchronise before in-place overwrite (logits == dlogits_out) so tid 0 finishes reading logits[base + y].
+    __syncthreads();
 
     if (write_grad) {
         float inv_s = 1.0f / row_s;
@@ -968,13 +974,6 @@ def _can_use_hip_tensor(t: torch.Tensor, *, force_reference: bool = False) -> bo
     )
 
 
-def _dynamo_disable(fn):
-    dynamo = getattr(torch, "_dynamo", None)
-    if dynamo is not None and hasattr(dynamo, "disable"):
-        return dynamo.disable(fn)
-    return fn
-
-
 def _get_liger_flce():
     global _LIGER_FLCE, _LIGER_CHECKED
     if _LIGER_CHECKED:
@@ -1047,19 +1046,21 @@ def _swiglu_ref(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 
 
 # -----------------------------------------------------------------------------
-# HIP autograd Functions (with Dynamo-safe launch boundaries)
+# HIP + PyTorch kernel implementations (wrapped as torch.library.custom_op for 0 graph breaks)
 # -----------------------------------------------------------------------------
-class _HipResidualRMSNormFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float):
-        in_dtype = torch.promote_types(x.dtype, residual.dtype)
-        xc = x.to(in_dtype).contiguous()
-        rc = residual.to(in_dtype).contiguous()
-        wf = weight.float().contiguous()
-        out_dtype = torch.promote_types(in_dtype, weight.dtype)
-        shape = xc.shape
-        D = int(shape[-1])
-        N = xc.numel() // max(1, D)
+def _hip_residual_rmsnorm_fwd_impl(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    in_dtype = torch.promote_types(x.dtype, residual.dtype)
+    xc = x.to(in_dtype).contiguous()
+    rc = residual.to(in_dtype).contiguous()
+    wf = weight.float().contiguous()
+    out_dtype = torch.promote_types(in_dtype, weight.dtype)
+    shape = xc.shape
+    D = int(shape[-1])
+    N = xc.numel() // max(1, D)
+
+    if xc.device.type == "cuda" and in_dtype in (torch.float32, torch.bfloat16) and rocm_fused_ops_available():
         h = torch.empty_like(xc)
         y = torch.empty(shape, device=xc.device, dtype=out_dtype)
         rstd = torch.empty((N,), device=xc.device, dtype=torch.float32)
@@ -1082,47 +1083,53 @@ class _HipResidualRMSNormFn(torch.autograd.Function):
                     ctypes.c_float(float(eps)),
                 ],
             )
-        ctx.save_for_backward(h, wf, rstd)
-        ctx.in_dtype = in_dtype
-        ctx.out_dtype = out_dtype
-        ctx.x_dtype = x.dtype
-        ctx.r_dtype = residual.dtype
-        ctx.w_dtype = weight.dtype
-        return h, y
+        return h, y, rstd
 
-    @staticmethod
-    def backward(ctx, dh_in: torch.Tensor | None, dy: torch.Tensor | None):
-        h, wf, rstd = ctx.saved_tensors
-        in_dtype = ctx.in_dtype
-        out_dtype = ctx.out_dtype
-        shape = h.shape
-        D = int(shape[-1])
-        N = h.numel() // max(1, D)
-        if dy is None:
-            dx = dh_in.to(ctx.x_dtype) if dh_in is not None else None
-            dr = dh_in.to(ctx.r_dtype) if dh_in is not None else None
-            dw = torch.zeros((D,), device=h.device, dtype=ctx.w_dtype) if ctx.needs_input_grad[2] else None
-            return dx, dr, dw, None
+    h = xc + rc
+    hf = h.float()
+    rstd = torch.rsqrt(hf.pow(2).mean(dim=-1) + float(eps)).reshape(N)
+    if hasattr(F, "rms_norm"):
+        y = (F.rms_norm(hf, (D,), None, float(eps)).to(in_dtype) * weight).to(out_dtype)
+    else:
+        y = ((hf * rstd.reshape(*shape[:-1], 1)).to(in_dtype) * weight).to(out_dtype)
+    return h, y, rstd
 
+
+def _hip_residual_rmsnorm_bwd_impl(
+    dy: torch.Tensor,
+    dh_in: Optional[torch.Tensor],
+    h: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    in_dtype = h.dtype
+    out_dtype = torch.promote_types(in_dtype, weight.dtype)
+    wf = weight.float().contiguous()
+    shape = h.shape
+    D = int(shape[-1])
+    N = h.numel() // max(1, D)
+
+    if h.device.type == "cuda" and in_dtype in (torch.float32, torch.bfloat16) and rocm_fused_ops_available():
+        hc = h.contiguous()
         dy_c = dy.to(out_dtype).contiguous()
         has_dh = 1 if dh_in is not None else 0
-        dh_c = dh_in.to(in_dtype).contiguous() if dh_in is not None else h
-        dx_buf = torch.empty_like(h)
+        dh_c = dh_in.to(in_dtype).contiguous() if dh_in is not None else hc
+        dx_buf = torch.empty_like(hc)
         G = max(1, min(N, 128))
-        partial_dw = torch.zeros((G, D), device=h.device, dtype=torch.float32)
+        partial_dw = torch.zeros((G, D), device=hc.device, dtype=torch.float32)
         if N > 0:
             suffix = _res_rms_suffix(in_dtype, out_dtype)
             _launch_kernel(
-                h.device,
+                hc.device,
                 f"fused_residual_rmsnorm_bwd_{suffix}",
                 (G, 1, 1),
                 (256, 1, 1),
                 [
                     ctypes.c_void_p(dy_c.data_ptr()),
                     ctypes.c_void_p(dh_c.data_ptr()),
-                    ctypes.c_void_p(h.data_ptr()),
+                    ctypes.c_void_p(hc.data_ptr()),
                     ctypes.c_void_p(wf.data_ptr()),
-                    ctypes.c_void_p(rstd.data_ptr()),
+                    ctypes.c_void_p(rstd.contiguous().data_ptr()),
                     ctypes.c_void_p(dx_buf.data_ptr()),
                     ctypes.c_void_p(partial_dw.data_ptr()),
                     ctypes.c_int64(N),
@@ -1130,44 +1137,52 @@ class _HipResidualRMSNormFn(torch.autograd.Function):
                     ctypes.c_int32(has_dh),
                 ],
             )
-        dx = dx_buf.to(ctx.x_dtype) if ctx.needs_input_grad[0] else None
-        dr = dx_buf.to(ctx.r_dtype) if ctx.needs_input_grad[1] else None
-        dw = partial_dw.sum(dim=0).to(ctx.w_dtype) if ctx.needs_input_grad[2] else None
-        return dx, dr, dw, None
+        return dx_buf, partial_dw.sum(dim=0)
+
+    hf = h.float().reshape(N, D)
+    dy_f = dy.float().reshape(N, D)
+    inv_rms = rstd.reshape(N, 1)
+    y_hat = hf * inv_rms
+    dy_w = dy_f * wf.unsqueeze(0)
+    mean_dot = (dy_w * y_hat).mean(dim=-1, keepdim=True)
+    dh_norm = inv_rms * (dy_w - y_hat * mean_dot)
+    if dh_in is not None:
+        dh_norm = dh_norm + dh_in.float().reshape(N, D)
+    dx_buf = dh_norm.reshape(shape).to(in_dtype)
+    dw = (dy_f * y_hat).sum(dim=0)
+    return dx_buf, dw
 
 
-class _HipQKNormRoPEFn(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        qw: torch.Tensor,
-        kw: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        eps: float,
-    ):
-        in_dtype = torch.promote_types(q.dtype, k.dtype)
-        qc = q.to(in_dtype).contiguous()
-        kc = k.to(in_dtype).contiguous()
-        qwf = qw.float().contiguous()
-        kwf = kw.float().contiguous()
-        cosf = cos.float().contiguous()
-        sinf = sin.float().contiguous()
+def _hip_qknorm_rope_fwd_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    in_dtype = torch.promote_types(q.dtype, k.dtype)
+    qc = q.to(in_dtype).contiguous()
+    kc = k.to(in_dtype).contiguous()
+    qwf = qw.float().contiguous()
+    kwf = kw.float().contiguous()
+    cosf = cos.float().contiguous()
+    sinf = sin.float().contiguous()
 
-        q_out_dtype = torch.promote_types(torch.promote_types(in_dtype, qw.dtype), cos.dtype)
-        k_out_dtype = torch.promote_types(torch.promote_types(in_dtype, kw.dtype), cos.dtype)
-        out_dtype = torch.promote_types(q_out_dtype, k_out_dtype)
+    q_out_dtype = torch.promote_types(torch.promote_types(in_dtype, qw.dtype), cos.dtype)
+    k_out_dtype = torch.promote_types(torch.promote_types(in_dtype, kw.dtype), cos.dtype)
+    out_dtype = torch.promote_types(q_out_dtype, k_out_dtype)
 
-        B, H_q, T, D = qc.shape
-        H_kv = kc.shape[1]
-        B_cos = int(cosf.shape[0])
+    B, H_q, T, D = qc.shape
+    H_kv = kc.shape[1]
+    B_cos = int(cosf.shape[0])
+
+    if qc.device.type == "cuda" and in_dtype in (torch.float32, torch.bfloat16) and rocm_fused_ops_available():
         q_out = torch.empty((B, H_q, T, D), device=qc.device, dtype=out_dtype)
         k_out = torch.empty((B, H_kv, T, D), device=kc.device, dtype=out_dtype)
         rstd_q = torch.empty((B, H_q, T), device=qc.device, dtype=torch.float32)
         rstd_k = torch.empty((B, H_kv, T), device=kc.device, dtype=torch.float32)
-
         if B * T > 0:
             suffix = _res_rms_suffix(in_dtype, out_dtype)
             _launch_kernel(
@@ -1195,24 +1210,43 @@ class _HipQKNormRoPEFn(torch.autograd.Function):
                     ctypes.c_float(float(eps)),
                 ],
             )
-        ctx.save_for_backward(qc, kc, qwf, kwf, cosf, sinf, rstd_q, rstd_k)
-        ctx.in_dtype = in_dtype
-        ctx.out_dtype = out_dtype
-        ctx.q_dtype = q.dtype
-        ctx.k_dtype = k.dtype
-        ctx.qw_dtype = qw.dtype
-        ctx.kw_dtype = kw.dtype
-        return q_out.to(q_out_dtype), k_out.to(k_out_dtype)
+        return q_out.to(q_out_dtype), k_out.to(k_out_dtype), rstd_q, rstd_k
 
-    @staticmethod
-    def backward(ctx, dq_out: torch.Tensor | None, dk_out: torch.Tensor | None):
-        qc, kc, qwf, kwf, cosf, sinf, rstd_q, rstd_k = ctx.saved_tensors
-        in_dtype = ctx.in_dtype
-        out_dtype = ctx.out_dtype
-        B, H_q, T, D = qc.shape
-        H_kv = kc.shape[1]
-        B_cos = int(cosf.shape[0])
+    rstd_q = torch.rsqrt(qc.float().pow(2).mean(dim=-1) + float(eps))
+    rstd_k = torch.rsqrt(kc.float().pow(2).mean(dim=-1) + float(eps))
+    q_out, k_out = _qknorm_rope_ref(qc, kc, qw, kw, cos, sin, float(eps))
+    return q_out.to(q_out_dtype), k_out.to(k_out_dtype), rstd_q, rstd_k
 
+
+def _hip_qknorm_rope_bwd_impl(
+    dq_out: Optional[torch.Tensor],
+    dk_out: Optional[torch.Tensor],
+    q: torch.Tensor,
+    k: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    rstd_q: torch.Tensor,
+    rstd_k: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    in_dtype = torch.promote_types(q.dtype, k.dtype)
+    qc = q.to(in_dtype).contiguous()
+    kc = k.to(in_dtype).contiguous()
+    qwf = qw.float().contiguous()
+    kwf = kw.float().contiguous()
+    cosf = cos.float().contiguous()
+    sinf = sin.float().contiguous()
+
+    q_out_dtype = torch.promote_types(torch.promote_types(in_dtype, qw.dtype), cos.dtype)
+    k_out_dtype = torch.promote_types(torch.promote_types(in_dtype, kw.dtype), cos.dtype)
+    out_dtype = torch.promote_types(q_out_dtype, k_out_dtype)
+
+    B, H_q, T, D = qc.shape
+    H_kv = kc.shape[1]
+    B_cos = int(cosf.shape[0])
+
+    if qc.device.type == "cuda" and in_dtype in (torch.float32, torch.bfloat16) and rocm_fused_ops_available():
         dq_c = dq_out.to(out_dtype).contiguous() if dq_out is not None else torch.zeros_like(qc, dtype=out_dtype)
         dk_c = dk_out.to(out_dtype).contiguous() if dk_out is not None else torch.zeros_like(kc, dtype=out_dtype)
         dq_in = torch.empty_like(qc)
@@ -1220,7 +1254,6 @@ class _HipQKNormRoPEFn(torch.autograd.Function):
         G = max(1, min(B * T * max(H_q, H_kv), 128))
         partial_dqw = torch.zeros((G, D), device=qc.device, dtype=torch.float32)
         partial_dkw = torch.zeros((G, D), device=kc.device, dtype=torch.float32)
-
         if B * T > 0:
             suffix = _res_rms_suffix(in_dtype, out_dtype)
             _launch_kernel(
@@ -1237,8 +1270,8 @@ class _HipQKNormRoPEFn(torch.autograd.Function):
                     ctypes.c_void_p(kwf.data_ptr()),
                     ctypes.c_void_p(cosf.data_ptr()),
                     ctypes.c_void_p(sinf.data_ptr()),
-                    ctypes.c_void_p(rstd_q.data_ptr()),
-                    ctypes.c_void_p(rstd_k.data_ptr()),
+                    ctypes.c_void_p(rstd_q.contiguous().data_ptr()),
+                    ctypes.c_void_p(rstd_k.contiguous().data_ptr()),
                     ctypes.c_void_p(dq_in.data_ptr()),
                     ctypes.c_void_p(dk_in.data_ptr()),
                     ctypes.c_void_p(partial_dqw.data_ptr()),
@@ -1251,19 +1284,40 @@ class _HipQKNormRoPEFn(torch.autograd.Function):
                     ctypes.c_int32(B_cos),
                 ],
             )
-        dq = dq_in.to(ctx.q_dtype) if ctx.needs_input_grad[0] else None
-        dk = dk_in.to(ctx.k_dtype) if ctx.needs_input_grad[1] else None
-        dqw = partial_dqw.sum(dim=0).to(ctx.qw_dtype) if ctx.needs_input_grad[2] else None
-        dkw = partial_dkw.sum(dim=0).to(ctx.kw_dtype) if ctx.needs_input_grad[3] else None
-        return dq, dk, dqw, dkw, None, None, None
+        return dq_in, dk_in, partial_dqw.sum(dim=0), partial_dkw.sum(dim=0)
+
+    half = D // 2
+    c_u = cosf.unsqueeze(1)
+    s_u = sinf.unsqueeze(1)
+
+    def _bwd_one(
+        dout: Optional[torch.Tensor], x: torch.Tensor, w: torch.Tensor, rstd: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if dout is None:
+            return torch.zeros_like(x), torch.zeros((D,), device=x.device, dtype=torch.float32)
+        g = dout.float()
+        g1, g2 = g[..., :half], g[..., half:]
+        c1, c2 = c_u[..., :half], c_u[..., half:]
+        s1, s2 = s_u[..., :half], s_u[..., half:]
+        dy = torch.cat((g1 * c1 + g2 * s2, -g1 * s1 + g2 * c2), dim=-1)
+        inv_r = rstd.unsqueeze(-1)
+        y_hat = x.float() * inv_r
+        dy_w = dy * w
+        mean_dot = (dy_w * y_hat).mean(dim=-1, keepdim=True)
+        dx = (inv_r * (dy_w - y_hat * mean_dot)).to(in_dtype)
+        dw = (dy * y_hat).sum(dim=(0, 1, 2))
+        return dx, dw
+
+    dq_in, dqw = _bwd_one(dq_out, qc, qwf, rstd_q)
+    dk_in, dkw = _bwd_one(dk_out, kc, kwf, rstd_k)
+    return dq_in, dk_in, dqw, dkw
 
 
-class _HipSwiGLUFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, gate: torch.Tensor, up: torch.Tensor):
-        dtype = torch.promote_types(gate.dtype, up.dtype)
-        gc = gate.to(dtype).contiguous()
-        uc = up.to(dtype).contiguous()
+def _hip_swiglu_fwd_impl(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    dtype = torch.promote_types(gate.dtype, up.dtype)
+    gc = gate.to(dtype).contiguous()
+    uc = up.to(dtype).contiguous()
+    if gc.device.type == "cuda" and dtype in (torch.float32, torch.bfloat16) and rocm_fused_ops_available():
         out = torch.empty_like(gc)
         n = gc.numel()
         if n > 0:
@@ -1281,17 +1335,18 @@ class _HipSwiGLUFn(torch.autograd.Function):
                     ctypes.c_int64(n),
                 ],
             )
-        ctx.save_for_backward(gc, uc)
-        ctx.dtype = dtype
-        ctx.gate_dtype = gate.dtype
-        ctx.up_dtype = up.dtype
         return out
+    return _swiglu_ref(gc, uc)
 
-    @staticmethod
-    def backward(ctx, dout: torch.Tensor):
-        gc, uc = ctx.saved_tensors
-        dtype = ctx.dtype
-        dc = dout.to(dtype).contiguous()
+
+def _hip_swiglu_bwd_impl(
+    dout: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dtype = torch.promote_types(gate.dtype, up.dtype)
+    gc = gate.to(dtype).contiguous()
+    uc = up.to(dtype).contiguous()
+    dc = dout.to(dtype).contiguous()
+    if gc.device.type == "cuda" and dtype in (torch.float32, torch.bfloat16) and rocm_fused_ops_available():
         dgate = torch.empty_like(gc)
         dup = torch.empty_like(uc)
         n = gc.numel()
@@ -1312,20 +1367,282 @@ class _HipSwiGLUFn(torch.autograd.Function):
                     ctypes.c_int64(n),
                 ],
             )
-        dg = dgate.to(ctx.gate_dtype) if ctx.needs_input_grad[0] else None
-        du = dup.to(ctx.up_dtype) if ctx.needs_input_grad[1] else None
-        return dg, du
+        return dgate, dup
+
+    df = dc.float()
+    gf = gc.float()
+    uf = uc.float()
+    s = torch.sigmoid(gf)
+    dup = (df * (gf * s)).to(dtype)
+    dgate = (df * uf * s * (1.0 + gf * (1.0 - s))).to(dtype)
+    return dgate, dup
 
 
 # -----------------------------------------------------------------------------
-# Public fused elementwise API (HIP .hsaco on ROCm, exact PyTorch fallback elsewhere)
+# torch.library.custom_op registrations (0 graph breaks under torch.compile)
 # -----------------------------------------------------------------------------
-@_dynamo_disable
+_HAS_CUSTOM_OP = hasattr(torch.library, "custom_op")
+
+if _HAS_CUSTOM_OP:
+    if not hasattr(getattr(torch.ops, "orrery", None), "fused_residual_rmsnorm_bwd"):
+
+        @torch.library.custom_op(
+            "orrery::fused_residual_rmsnorm_bwd",
+            mutates_args=(),
+            schema="(Tensor dy, Tensor? dh_in, Tensor h, Tensor weight, Tensor rstd) -> (Tensor, Tensor)",
+        )
+        def _fused_residual_rmsnorm_bwd_op(
+            dy: torch.Tensor,
+            dh_in: Optional[torch.Tensor],
+            h: torch.Tensor,
+            weight: torch.Tensor,
+            rstd: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return _hip_residual_rmsnorm_bwd_impl(dy, dh_in, h, weight, rstd)
+
+        @_fused_residual_rmsnorm_bwd_op.register_fake
+        def _fused_residual_rmsnorm_bwd_fake(
+            dy: torch.Tensor,
+            dh_in: Optional[torch.Tensor],
+            h: torch.Tensor,
+            weight: torch.Tensor,
+            rstd: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return (
+                torch.empty_like(h),
+                torch.empty((h.shape[-1],), device=h.device, dtype=torch.float32),
+            )
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "fused_residual_rmsnorm_fwd"):
+
+        @torch.library.custom_op(
+            "orrery::fused_residual_rmsnorm_fwd",
+            mutates_args=(),
+            schema="(Tensor x, Tensor residual, Tensor weight, float eps) -> (Tensor, Tensor, Tensor)",
+        )
+        def _fused_residual_rmsnorm_fwd_op(
+            x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _hip_residual_rmsnorm_fwd_impl(x, residual, weight, eps)
+
+        @_fused_residual_rmsnorm_fwd_op.register_fake
+        def _fused_residual_rmsnorm_fwd_fake(
+            x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            in_dtype = torch.promote_types(x.dtype, residual.dtype)
+            out_dtype = torch.promote_types(in_dtype, weight.dtype)
+            D = x.shape[-1]
+            N = x.numel() // max(1, D)
+            return (
+                torch.empty(x.shape, device=x.device, dtype=in_dtype),
+                torch.empty(x.shape, device=x.device, dtype=out_dtype),
+                torch.empty((N,), device=x.device, dtype=torch.float32),
+            )
+
+        def _fused_residual_rmsnorm_setup_context(ctx, inputs, output):
+            x, residual, weight, _eps = inputs
+            h, _y, rstd = output
+            ctx.save_for_backward(h, weight, rstd)
+            ctx.x_dtype = x.dtype
+            ctx.r_dtype = residual.dtype
+            ctx.w_dtype = weight.dtype
+
+        def _fused_residual_rmsnorm_autograd_bwd(ctx, dh_in, dy, _drstd):
+            h, weight, rstd = ctx.saved_tensors
+            if dy is None:
+                dx = dh_in.to(ctx.x_dtype) if (dh_in is not None and ctx.needs_input_grad[0]) else None
+                dr = dh_in.to(ctx.r_dtype) if (dh_in is not None and ctx.needs_input_grad[1]) else None
+                dw = torch.zeros_like(weight) if ctx.needs_input_grad[2] else None
+                return dx, dr, dw, None
+            dx_buf, dw_f = torch.ops.orrery.fused_residual_rmsnorm_bwd(dy, dh_in, h, weight, rstd)
+            dx = dx_buf.to(ctx.x_dtype) if ctx.needs_input_grad[0] else None
+            dr = dx_buf.to(ctx.r_dtype) if ctx.needs_input_grad[1] else None
+            dw = dw_f.to(ctx.w_dtype) if ctx.needs_input_grad[2] else None
+            return dx, dr, dw, None
+
+        _fused_residual_rmsnorm_fwd_op.register_autograd(
+            _fused_residual_rmsnorm_autograd_bwd,
+            setup_context=_fused_residual_rmsnorm_setup_context,
+        )
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "fused_qknorm_rope_bwd"):
+
+        @torch.library.custom_op(
+            "orrery::fused_qknorm_rope_bwd",
+            mutates_args=(),
+            schema=(
+                "(Tensor? dq_out, Tensor? dk_out, Tensor q, Tensor k, Tensor qw, Tensor kw, "
+                "Tensor cos, Tensor sin, Tensor rstd_q, Tensor rstd_k) -> (Tensor, Tensor, Tensor, Tensor)"
+            ),
+        )
+        def _fused_qknorm_rope_bwd_op(
+            dq_out: Optional[torch.Tensor],
+            dk_out: Optional[torch.Tensor],
+            q: torch.Tensor,
+            k: torch.Tensor,
+            qw: torch.Tensor,
+            kw: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            rstd_q: torch.Tensor,
+            rstd_k: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _hip_qknorm_rope_bwd_impl(dq_out, dk_out, q, k, qw, kw, cos, sin, rstd_q, rstd_k)
+
+        @_fused_qknorm_rope_bwd_op.register_fake
+        def _fused_qknorm_rope_bwd_fake(
+            dq_out: Optional[torch.Tensor],
+            dk_out: Optional[torch.Tensor],
+            q: torch.Tensor,
+            k: torch.Tensor,
+            qw: torch.Tensor,
+            kw: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            rstd_q: torch.Tensor,
+            rstd_k: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            in_dtype = torch.promote_types(q.dtype, k.dtype)
+            D = q.shape[-1]
+            return (
+                torch.empty(q.shape, device=q.device, dtype=in_dtype),
+                torch.empty(k.shape, device=k.device, dtype=in_dtype),
+                torch.empty((D,), device=q.device, dtype=torch.float32),
+                torch.empty((D,), device=k.device, dtype=torch.float32),
+            )
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "fused_qknorm_rope_fwd"):
+
+        @torch.library.custom_op(
+            "orrery::fused_qknorm_rope_fwd",
+            mutates_args=(),
+            schema=(
+                "(Tensor q, Tensor k, Tensor qw, Tensor kw, Tensor cos, Tensor sin, float eps) "
+                "-> (Tensor, Tensor, Tensor, Tensor)"
+            ),
+        )
+        def _fused_qknorm_rope_fwd_op(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            qw: torch.Tensor,
+            kw: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _hip_qknorm_rope_fwd_impl(q, k, qw, kw, cos, sin, eps)
+
+        @_fused_qknorm_rope_fwd_op.register_fake
+        def _fused_qknorm_rope_fwd_fake(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            qw: torch.Tensor,
+            kw: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            in_dtype = torch.promote_types(q.dtype, k.dtype)
+            q_out_dtype = torch.promote_types(torch.promote_types(in_dtype, qw.dtype), cos.dtype)
+            k_out_dtype = torch.promote_types(torch.promote_types(in_dtype, kw.dtype), cos.dtype)
+            B, H_q, T, D = q.shape
+            H_kv = k.shape[1]
+            return (
+                torch.empty((B, H_q, T, D), device=q.device, dtype=q_out_dtype),
+                torch.empty((B, H_kv, T, D), device=k.device, dtype=k_out_dtype),
+                torch.empty((B, H_q, T), device=q.device, dtype=torch.float32),
+                torch.empty((B, H_kv, T), device=k.device, dtype=torch.float32),
+            )
+
+        def _fused_qknorm_rope_setup_context(ctx, inputs, output):
+            q, k, qw, kw, cos, sin, _eps = inputs
+            _q_out, _k_out, rstd_q, rstd_k = output
+            ctx.save_for_backward(q, k, qw, kw, cos, sin, rstd_q, rstd_k)
+            ctx.q_dtype = q.dtype
+            ctx.k_dtype = k.dtype
+            ctx.qw_dtype = qw.dtype
+            ctx.kw_dtype = kw.dtype
+
+        def _fused_qknorm_rope_autograd_bwd(ctx, dq_out, dk_out, _drq, _drk):
+            q, k, qw, kw, cos, sin, rstd_q, rstd_k = ctx.saved_tensors
+            dq_in, dk_in, dqw_f, dkw_f = torch.ops.orrery.fused_qknorm_rope_bwd(
+                dq_out, dk_out, q, k, qw, kw, cos, sin, rstd_q, rstd_k
+            )
+            dq = dq_in.to(ctx.q_dtype) if ctx.needs_input_grad[0] else None
+            dk = dk_in.to(ctx.k_dtype) if ctx.needs_input_grad[1] else None
+            dqw = dqw_f.to(ctx.qw_dtype) if ctx.needs_input_grad[2] else None
+            dkw = dkw_f.to(ctx.kw_dtype) if ctx.needs_input_grad[3] else None
+            return dq, dk, dqw, dkw, None, None, None
+
+        _fused_qknorm_rope_fwd_op.register_autograd(
+            _fused_qknorm_rope_autograd_bwd,
+            setup_context=_fused_qknorm_rope_setup_context,
+        )
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "fused_swiglu_bwd"):
+
+        @torch.library.custom_op(
+            "orrery::fused_swiglu_bwd",
+            mutates_args=(),
+            schema="(Tensor dout, Tensor gate, Tensor up) -> (Tensor, Tensor)",
+        )
+        def _fused_swiglu_bwd_op(
+            dout: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return _hip_swiglu_bwd_impl(dout, gate, up)
+
+        @_fused_swiglu_bwd_op.register_fake
+        def _fused_swiglu_bwd_fake(
+            dout: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            dtype = torch.promote_types(gate.dtype, up.dtype)
+            return (
+                torch.empty(gate.shape, device=gate.device, dtype=dtype),
+                torch.empty(up.shape, device=up.device, dtype=dtype),
+            )
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "fused_swiglu_fwd"):
+
+        @torch.library.custom_op(
+            "orrery::fused_swiglu_fwd",
+            mutates_args=(),
+            schema="(Tensor gate, Tensor up) -> Tensor",
+        )
+        def _fused_swiglu_fwd_op(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+            return _hip_swiglu_fwd_impl(gate, up)
+
+        @_fused_swiglu_fwd_op.register_fake
+        def _fused_swiglu_fwd_fake(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+            dtype = torch.promote_types(gate.dtype, up.dtype)
+            return torch.empty(gate.shape, device=gate.device, dtype=dtype)
+
+        def _fused_swiglu_setup_context(ctx, inputs, output):
+            gate, up = inputs
+            ctx.save_for_backward(gate, up)
+            ctx.gate_dtype = gate.dtype
+            ctx.up_dtype = up.dtype
+
+        def _fused_swiglu_autograd_bwd(ctx, dout):
+            gate, up = ctx.saved_tensors
+            dgate, dup = torch.ops.orrery.fused_swiglu_bwd(dout, gate, up)
+            dg = dgate.to(ctx.gate_dtype) if ctx.needs_input_grad[0] else None
+            du = dup.to(ctx.up_dtype) if ctx.needs_input_grad[1] else None
+            return dg, du
+
+        _fused_swiglu_fwd_op.register_autograd(
+            _fused_swiglu_autograd_bwd,
+            setup_context=_fused_swiglu_setup_context,
+        )
+
+
+# -----------------------------------------------------------------------------
+# Public fused elementwise API (torch.library.custom_op on ROCm, exact PyTorch fallback elsewhere)
+# -----------------------------------------------------------------------------
 def _fused_residual_rmsnorm_hip(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float):
-    return _HipResidualRMSNormFn.apply(x, residual, weight, float(eps))
+    h, y, _ = torch.ops.orrery.fused_residual_rmsnorm_fwd(x, residual, weight, float(eps))
+    return h, y
 
 
-@_dynamo_disable
 def _fused_qknorm_rope_hip(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1335,12 +1652,12 @@ def _fused_qknorm_rope_hip(
     sin: torch.Tensor,
     eps: float,
 ):
-    return _HipQKNormRoPEFn.apply(q, k, q_weight, k_weight, cos, sin, float(eps))
+    q_out, k_out, _, _ = torch.ops.orrery.fused_qknorm_rope_fwd(q, k, q_weight, k_weight, cos, sin, float(eps))
+    return q_out, k_out
 
 
-@_dynamo_disable
 def _fused_swiglu_hip(gate: torch.Tensor, up: torch.Tensor):
-    return _HipSwiGLUFn.apply(gate, up)
+    return torch.ops.orrery.fused_swiglu_fwd(gate, up)
 
 
 def fused_residual_rmsnorm(
@@ -1352,7 +1669,7 @@ def fused_residual_rmsnorm(
     force_reference: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute ``(h = x + residual, RMSNorm(h, weight, eps))`` in one fused kernel on ROCm."""
-    if _can_use_hip_tensor(x, force_reference=force_reference) and residual.dtype in (torch.float32, torch.bfloat16):
+    if _HAS_CUSTOM_OP and _can_use_hip_tensor(x, force_reference=force_reference) and residual.dtype in (torch.float32, torch.bfloat16):
         return _fused_residual_rmsnorm_hip(x, residual, weight, eps)
     return _residual_rmsnorm_ref(x, residual, weight, eps)
 
@@ -1370,7 +1687,8 @@ def fused_qknorm_rope(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute ``(apply_rope(RMSNorm(q), cos, sin), apply_rope(RMSNorm(k), cos, sin))`` in one kernel on ROCm."""
     if (
-        _can_use_hip_tensor(q, force_reference=force_reference)
+        _HAS_CUSTOM_OP
+        and _can_use_hip_tensor(q, force_reference=force_reference)
         and k.dtype in (torch.float32, torch.bfloat16)
         and q.ndim == 4
         and k.ndim == 4
@@ -1388,7 +1706,7 @@ def fused_swiglu(
     force_reference: bool = False,
 ) -> torch.Tensor:
     """Compute ``F.silu(gate) * up`` in one fused kernel on ROCm."""
-    if _can_use_hip_tensor(gate, force_reference=force_reference) and up.dtype in (torch.float32, torch.bfloat16):
+    if _HAS_CUSTOM_OP and _can_use_hip_tensor(gate, force_reference=force_reference) and up.dtype in (torch.float32, torch.bfloat16):
         return _fused_swiglu_hip(gate, up)
     return _swiglu_ref(gate, up)
 
@@ -1406,14 +1724,14 @@ def _ce_chunk_eval_and_grad(
     need_grad: bool,
     use_hip_kernel: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Evaluate chunk summed CE, summed z-loss, and optional ``dlogits`` (same dtype as ``logits_raw``)."""
+    """Evaluate chunk summed CE, summed z-loss, and optional in-place ``dlogits`` overwriting ``logits_raw``."""
     C, V = int(logits_raw.shape[0]), int(logits_raw.shape[1])
     if use_hip_kernel and logits_raw.device.type == "cuda" and logits_raw.dtype in (torch.float32, torch.bfloat16):
-        lc = logits_raw.contiguous()
+        lc = logits_raw if logits_raw.is_contiguous() else logits_raw.contiguous()
         yc = y_chunk.to(dtype=torch.int64, device=lc.device).contiguous()
         ce_row = torch.empty((C,), device=lc.device, dtype=torch.float32)
         z_row = torch.empty((C,), device=lc.device, dtype=torch.float32)
-        dlogits = torch.empty_like(lc) if need_grad else lc
+        # In-place dlogits overwrite (lc == dlogits_out): 512 x 32768 x 2 B = 32 MiB fits RDNA4's 32 MB Infinity Cache.
         sc_ce = float(scale_ce.item()) if isinstance(scale_ce, torch.Tensor) else float(scale_ce)
         sc_z = float(scale_z.item()) if isinstance(scale_z, torch.Tensor) else float(scale_z)
         suffix = "bf16" if lc.dtype == torch.bfloat16 else "f32"
@@ -1425,7 +1743,7 @@ def _ce_chunk_eval_and_grad(
             [
                 ctypes.c_void_p(lc.data_ptr()),
                 ctypes.c_void_p(yc.data_ptr()),
-                ctypes.c_void_p(dlogits.data_ptr()),
+                ctypes.c_void_p(lc.data_ptr()),
                 ctypes.c_void_p(ce_row.data_ptr()),
                 ctypes.c_void_p(z_row.data_ptr()),
                 ctypes.c_int32(C),
@@ -1436,15 +1754,15 @@ def _ce_chunk_eval_and_grad(
                 ctypes.c_int32(1 if need_grad else 0),
             ],
         )
-        return ce_row.sum(), z_row.sum(), (dlogits if need_grad else None)
+        return ce_row.sum(), z_row.sum(), (lc if need_grad else None)
 
     logits_f = logits_raw.float()
     cap_deriv: torch.Tensor | None = None
     if softcap > 0.0:
         th = torch.tanh(logits_f / softcap)
-        logits_f = softcap * th
+        logits_f = th * softcap
         if need_grad:
-            cap_deriv = 1.0 - th * th
+            cap_deriv = th.mul_(th).neg_().add_(1.0)
 
     valid_mask = y_chunk != -100
     safe_y = torch.where(valid_mask, y_chunk, torch.zeros_like(y_chunk))
@@ -1457,21 +1775,29 @@ def _ce_chunk_eval_and_grad(
     if not need_grad:
         return ce_sum, z_sum, None
 
-    probs = torch.exp(logits_f - lse.unsqueeze(-1))
-    dlogits_f = torch.zeros_like(probs)
+    # In-place softmax + dlogits overwrite: zero probs.clone() / zero extra [C, V] buffer.
+    logits_f.sub_(lse.unsqueeze(-1)).exp_()
     has_ce = isinstance(scale_ce, torch.Tensor) or scale_ce != 0.0
     has_z = isinstance(scale_z, torch.Tensor) or scale_z != 0.0
-    if has_ce:
-        d_ce = probs.clone()
+    if has_ce and has_z:
+        logits_f.mul_((scale_ce + 2.0 * scale_z * lse).unsqueeze(-1))
         rows = torch.arange(C, device=logits_f.device)
-        d_ce[rows, safe_y] -= 1.0
-        dlogits_f = dlogits_f + scale_ce * d_ce
-    if has_z:
-        dlogits_f = dlogits_f + (2.0 * scale_z * lse).unsqueeze(-1) * probs
-    dlogits_f = dlogits_f * m_f.unsqueeze(-1)
+        logits_f[rows, safe_y] -= scale_ce
+    elif has_ce:
+        rows = torch.arange(C, device=logits_f.device)
+        logits_f[rows, safe_y] -= 1.0
+        if isinstance(scale_ce, torch.Tensor) or scale_ce != 1.0:
+            logits_f.mul_(scale_ce)
+    elif has_z:
+        logits_f.mul_((2.0 * scale_z * lse).unsqueeze(-1))
+    else:
+        logits_f.zero_()
+    logits_f.mul_(m_f.unsqueeze(-1))
     if cap_deriv is not None:
-        dlogits_f = dlogits_f * cap_deriv
-    return ce_sum, z_sum, dlogits_f.to(logits_raw.dtype)
+        logits_f.mul_(cap_deriv)
+    if logits_f.data_ptr() != logits_raw.data_ptr():
+        logits_raw.copy_(logits_f)
+    return ce_sum, z_sum, logits_raw
 
 
 def _resolve_mm_dtype(flat_h: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
@@ -1481,197 +1807,401 @@ def _resolve_mm_dtype(flat_h: torch.Tensor, weight: torch.Tensor) -> torch.dtype
     return torch.promote_types(flat_h.dtype, weight.dtype)
 
 
-class _ChunkedLinearCEFunction(torch.autograd.Function):
-    """Single-pass chunked linear cross-entropy with zero nested ``torch.utils.checkpoint`` calls.
+def _alloc_dw_accum(
+    weight: torch.Tensor, mm_dtype: torch.dtype, n_chunks: int
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Allocate ``grad_w`` accumulator with zero per-chunk FP32 ``dw_c.float()`` temporaries.
 
-    Computes ``d(ce)/dh`` and ``d(ce)/dW`` in the same chunk loop as the forward matmul (3 GEMMs per chunk instead
-    of 4 under checkpointing), never materialising ``[N, V]`` logits, never invoking ``checkpoint()``, and avoiding
-    host-device ``.item()`` synchronisations.
+    - Standard training (``mm_dtype == fp32``, matching weight dtype, or ``<= 8`` chunks such as ``T<=4096`` at
+      ``chunk_size=512``): accumulate directly into ``grad_w_acc`` (``mm_dtype``) via in-place ``addmm_`` (0 B
+      per-chunk temporaries, 128 MiB BF16 footprint instead of 640 MiB peak).
+    - High-chunk-count BF16 with FP32 master weights (``n_chunks > 8``): reuse a single pre-allocated ``dw_buf``
+      (``mm_dtype``) with ``torch.mm(..., out=dw_buf)`` + in-place mixed-dtype ``grad_w_acc.add_(dw_buf)`` (0 B
+      FP32 ``dw_c.float()`` temporary).
     """
+    if mm_dtype == torch.float32 or weight.dtype == mm_dtype or n_chunks <= 8:
+        return torch.zeros(weight.shape, device=weight.device, dtype=mm_dtype), None
+    grad_w_acc = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32)
+    dw_buf = torch.empty(weight.shape, device=weight.device, dtype=mm_dtype)
+    return grad_w_acc, dw_buf
 
-    @staticmethod
-    def forward(
-        ctx,
-        flat_h: torch.Tensor,
-        weight: torch.Tensor,
-        flat_y: torch.Tensor,
-        chunk_size: int,
-        softcap: float,
-        use_hip_kernel: bool,
-    ) -> torch.Tensor:
-        n = int(flat_h.shape[0])
-        need_h = flat_h.requires_grad
-        need_w = weight.requires_grad
-        need_grad = need_h or need_w
 
-        if n == 0:
-            zero = flat_h.new_zeros((), dtype=torch.float32)
-            gh = torch.zeros_like(flat_h) if need_h else None
-            gw = torch.zeros_like(weight) if need_w else None
-            ctx.save_for_backward(
-                gh if gh is not None else flat_h.new_empty(0),
-                gw if gw is not None else weight.new_empty(0),
+def _accum_dw_chunk(
+    grad_w_acc: torch.Tensor, dw_buf: torch.Tensor | None, dlogits: torch.Tensor, h_mm: torch.Tensor
+) -> None:
+    if dw_buf is None:
+        grad_w_acc.addmm_(dlogits.transpose(0, 1), h_mm)
+    else:
+        torch.mm(dlogits.transpose(0, 1), h_mm, out=dw_buf)
+        grad_w_acc.add_(dw_buf)
+
+
+def _chunked_ce_fwd_impl(
+    flat_h: torch.Tensor,
+    weight: torch.Tensor,
+    flat_y: torch.Tensor,
+    chunk_size: int,
+    softcap: float,
+    use_hip_kernel: bool,
+    mm_bf16: bool,
+    need_h: bool,
+    need_w: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass chunked linear CE computing loss + optional ``(grad_h, grad_w)`` with zero checkpointing."""
+    n = int(flat_h.shape[0])
+    need_grad = need_h or need_w
+
+    if n == 0:
+        zero = flat_h.new_zeros((), dtype=torch.float32)
+        gh = torch.zeros_like(flat_h) if need_h else flat_h.new_empty(0)
+        gw = torch.zeros_like(weight) if need_w else weight.new_empty(0)
+        return zero, gh, gw
+
+    denom = (flat_y != -100).sum().clamp(min=1).to(torch.float32)
+    inv_denom = 1.0 / denom
+    mm_dtype = torch.bfloat16 if mm_bf16 else torch.promote_types(flat_h.dtype, weight.dtype)
+    w_mm = weight.detach().to(mm_dtype)
+    w_mm_t = w_mm.transpose(0, 1)
+    n_chunks = (n + chunk_size - 1) // chunk_size
+    grad_h = torch.empty_like(flat_h) if need_h else None
+    grad_w_acc, dw_buf = _alloc_dw_accum(weight, mm_dtype, n_chunks) if need_w else (None, None)
+    logits_buf = torch.empty((min(chunk_size, n), int(weight.shape[0])), device=flat_h.device, dtype=mm_dtype)
+    ce_total = flat_h.new_zeros((), dtype=torch.float32)
+
+    with torch.no_grad():
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            cur_c = end - start
+            h_mm = flat_h.detach()[start:end].to(mm_dtype)
+            y_c = flat_y[start:end]
+            logits_raw = logits_buf[:cur_c]
+            torch.mm(h_mm, w_mm_t, out=logits_raw)
+            ce_c, _, dlogits = _ce_chunk_eval_and_grad(
+                logits_raw,
+                y_c,
+                softcap=softcap,
+                scale_ce=1.0,
+                scale_z=0.0,
+                need_grad=need_grad,
+                use_hip_kernel=use_hip_kernel,
             )
-            ctx.has_gh = gh is not None
-            ctx.has_gw = gw is not None
-            return zero
+            ce_total = ce_total + ce_c
+            if dlogits is not None:
+                if grad_h is not None:
+                    if grad_h.dtype == mm_dtype:
+                        torch.mm(dlogits, w_mm, out=grad_h[start:end])
+                    else:
+                        grad_h[start:end] = torch.matmul(dlogits, w_mm).to(flat_h.dtype)
+                if grad_w_acc is not None:
+                    _accum_dw_chunk(grad_w_acc, dw_buf, dlogits, h_mm)
 
-        denom = (flat_y != -100).sum().clamp(min=1).to(torch.float32)
-        inv_denom = 1.0 / denom
-        mm_dtype = _resolve_mm_dtype(flat_h, weight)
-        w_mm = weight.detach().to(mm_dtype)
-        grad_h = torch.empty_like(flat_h) if need_h else None
-        grad_w_acc = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if need_w else None
-        ce_total = flat_h.new_zeros((), dtype=torch.float32)
+        if grad_h is not None:
+            grad_h.mul_(inv_denom.to(grad_h.dtype))
+        if grad_w_acc is not None:
+            if grad_w_acc.dtype != weight.dtype and weight.dtype == torch.float32:
+                gw_out = grad_w_acc.to(weight.dtype).mul_(inv_denom)
+            else:
+                grad_w_acc.mul_(inv_denom.to(grad_w_acc.dtype))
+                gw_out = grad_w_acc.to(weight.dtype)
+        else:
+            gw_out = weight.new_empty(0)
 
+    ce_loss = ce_total * inv_denom
+    gh_out = grad_h if grad_h is not None else flat_h.new_empty(0)
+    return ce_loss, gh_out, gw_out
+
+
+def _chunked_ce_zloss_fwd_impl(
+    flat_h: torch.Tensor,
+    weight: torch.Tensor,
+    flat_y: torch.Tensor,
+    chunk_size: int,
+    softcap: float,
+    use_hip_kernel: bool,
+    mm_bf16: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = int(flat_h.shape[0])
+    denom = (flat_y != -100).sum().clamp(min=1).to(torch.float32)
+    inv_denom = 1.0 / denom
+    mm_dtype = torch.bfloat16 if mm_bf16 else torch.promote_types(flat_h.dtype, weight.dtype)
+    ce_total = flat_h.new_zeros((), dtype=torch.float32)
+    z_total = flat_h.new_zeros((), dtype=torch.float32)
+
+    if n > 0:
+        w_mm_t = weight.detach().to(mm_dtype).transpose(0, 1)
+        logits_buf = torch.empty((min(chunk_size, n), int(weight.shape[0])), device=flat_h.device, dtype=mm_dtype)
         with torch.no_grad():
             for start in range(0, n, chunk_size):
                 end = min(start + chunk_size, n)
+                cur_c = end - start
                 h_mm = flat_h.detach()[start:end].to(mm_dtype)
-                y_c = flat_y[start:end]
-                logits_raw = F.linear(h_mm, w_mm)
-                ce_c, _, dlogits = _ce_chunk_eval_and_grad(
+                logits_raw = logits_buf[:cur_c]
+                torch.mm(h_mm, w_mm_t, out=logits_raw)
+                ce_c, z_c, _ = _ce_chunk_eval_and_grad(
                     logits_raw,
-                    y_c,
+                    flat_y[start:end],
                     softcap=softcap,
-                    scale_ce=1.0,
+                    scale_ce=0.0,
                     scale_z=0.0,
-                    need_grad=need_grad,
+                    need_grad=False,
                     use_hip_kernel=use_hip_kernel,
                 )
                 ce_total = ce_total + ce_c
-                if dlogits is not None:
-                    if grad_h is not None:
-                        grad_h[start:end] = torch.matmul(dlogits, w_mm).to(flat_h.dtype)
-                    if grad_w_acc is not None:
-                        dw_c = torch.matmul(dlogits.transpose(0, 1), h_mm)
-                        grad_w_acc.add_(dw_c.float())
+                z_total = z_total + z_c
+    return ce_total * inv_denom, z_total * inv_denom, inv_denom
 
+
+def _chunked_ce_zloss_bwd_impl(
+    grad_ce: Optional[torch.Tensor],
+    grad_z: Optional[torch.Tensor],
+    flat_h: torch.Tensor,
+    weight: torch.Tensor,
+    flat_y: torch.Tensor,
+    inv_denom: torch.Tensor,
+    chunk_size: int,
+    softcap: float,
+    use_hip_kernel: bool,
+    mm_bf16: bool,
+    need_h: bool,
+    need_w: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n = int(flat_h.shape[0])
+    if n == 0 or not (need_h or need_w):
+        gh = torch.zeros_like(flat_h) if need_h else flat_h.new_empty(0)
+        gw = torch.zeros_like(weight) if need_w else weight.new_empty(0)
+        return gh, gw
+
+    scale_ce: float | torch.Tensor = (grad_ce.float() * inv_denom) if grad_ce is not None else 0.0
+    scale_z: float | torch.Tensor = (grad_z.float() * inv_denom) if grad_z is not None else 0.0
+    mm_dtype = torch.bfloat16 if mm_bf16 else torch.promote_types(flat_h.dtype, weight.dtype)
+    w_mm = weight.detach().to(mm_dtype)
+    w_mm_t = w_mm.transpose(0, 1)
+    n_chunks = (n + chunk_size - 1) // chunk_size
+    grad_h = torch.empty_like(flat_h) if need_h else None
+    grad_w_acc, dw_buf = _alloc_dw_accum(weight, mm_dtype, n_chunks) if need_w else (None, None)
+    logits_buf = torch.empty((min(chunk_size, n), int(weight.shape[0])), device=flat_h.device, dtype=mm_dtype)
+
+    with torch.no_grad():
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            cur_c = end - start
+            h_mm = flat_h.detach()[start:end].to(mm_dtype)
+            logits_raw = logits_buf[:cur_c]
+            torch.mm(h_mm, w_mm_t, out=logits_raw)
+            _, _, dlogits = _ce_chunk_eval_and_grad(
+                logits_raw,
+                flat_y[start:end],
+                softcap=softcap,
+                scale_ce=scale_ce,
+                scale_z=scale_z,
+                need_grad=True,
+                use_hip_kernel=use_hip_kernel,
+            )
+            assert dlogits is not None
             if grad_h is not None:
-                grad_h.mul_(inv_denom.to(grad_h.dtype))
-            if grad_w_acc is not None:
-                grad_w_acc.mul_(inv_denom)
-
-        ce_loss = ce_total * inv_denom
-        gw_out = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
-        ctx.save_for_backward(
-            grad_h if grad_h is not None else flat_h.new_empty(0),
-            gw_out if gw_out is not None else weight.new_empty(0),
-        )
-        ctx.has_gh = grad_h is not None
-        ctx.has_gw = gw_out is not None
-        return ce_loss
-
-    @staticmethod
-    def backward(ctx, grad_ce: torch.Tensor):
-        gh, gw = ctx.saved_tensors
-        g_out_h = (gh * grad_ce.to(gh.dtype)) if ctx.has_gh else None
-        g_out_w = (gw * grad_ce.to(gw.dtype)) if ctx.has_gw else None
-        return g_out_h, g_out_w, None, None, None, None
-
-
-class _ChunkedLinearCEZLossFunction(torch.autograd.Function):
-    """Zero-checkpoint chunked linear cross-entropy + PaLM z-loss for arbitrary ``(grad_ce, grad_z)``."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        flat_h: torch.Tensor,
-        weight: torch.Tensor,
-        flat_y: torch.Tensor,
-        chunk_size: int,
-        softcap: float,
-        use_hip_kernel: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        n = int(flat_h.shape[0])
-        denom = (flat_y != -100).sum().clamp(min=1).to(torch.float32)
-        inv_denom = 1.0 / denom
-        mm_dtype = _resolve_mm_dtype(flat_h, weight)
-
-        ce_total = flat_h.new_zeros((), dtype=torch.float32)
-        z_total = flat_h.new_zeros((), dtype=torch.float32)
-
-        if n > 0:
-            w_mm = weight.detach().to(mm_dtype)
-            with torch.no_grad():
-                for start in range(0, n, chunk_size):
-                    end = min(start + chunk_size, n)
-                    h_mm = flat_h.detach()[start:end].to(mm_dtype)
-                    y_c = flat_y[start:end]
-                    logits_raw = F.linear(h_mm, w_mm)
-                    ce_c, z_c, _ = _ce_chunk_eval_and_grad(
-                        logits_raw,
-                        y_c,
-                        softcap=softcap,
-                        scale_ce=0.0,
-                        scale_z=0.0,
-                        need_grad=False,
-                        use_hip_kernel=use_hip_kernel,
-                    )
-                    ce_total = ce_total + ce_c
-                    z_total = z_total + z_c
-
-        ctx.save_for_backward(flat_h, weight, flat_y, inv_denom)
-        ctx.chunk_size = int(chunk_size)
-        ctx.softcap = float(softcap)
-        ctx.use_hip_kernel = bool(use_hip_kernel)
-        ctx.mm_dtype = mm_dtype
-        return ce_total * inv_denom, z_total * inv_denom
-
-    @staticmethod
-    def backward(ctx, grad_ce: torch.Tensor | None, grad_z: torch.Tensor | None):
-        flat_h, weight, flat_y, inv_denom = ctx.saved_tensors
-        need_h = ctx.needs_input_grad[0]
-        need_w = ctx.needs_input_grad[1]
-        if not (need_h or need_w):
-            return None, None, None, None, None, None
-
-        n = int(flat_h.shape[0])
-        if n == 0:
-            gh = torch.zeros_like(flat_h) if need_h else None
-            gw = torch.zeros_like(weight) if need_w else None
-            return gh, gw, None, None, None, None
-
-        scale_ce: float | torch.Tensor = (grad_ce.float() * inv_denom) if grad_ce is not None else 0.0
-        scale_z: float | torch.Tensor = (grad_z.float() * inv_denom) if grad_z is not None else 0.0
-        mm_dtype = ctx.mm_dtype
-        w_mm = weight.detach().to(mm_dtype)
-        grad_h = torch.empty_like(flat_h) if need_h else None
-        grad_w_acc = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if need_w else None
-
-        with torch.no_grad():
-            for start in range(0, n, ctx.chunk_size):
-                end = min(start + ctx.chunk_size, n)
-                h_mm = flat_h.detach()[start:end].to(mm_dtype)
-                y_c = flat_y[start:end]
-                logits_raw = F.linear(h_mm, w_mm)
-                _, _, dlogits = _ce_chunk_eval_and_grad(
-                    logits_raw,
-                    y_c,
-                    softcap=ctx.softcap,
-                    scale_ce=scale_ce,
-                    scale_z=scale_z,
-                    need_grad=True,
-                    use_hip_kernel=ctx.use_hip_kernel,
-                )
-                assert dlogits is not None
-                if grad_h is not None:
+                if grad_h.dtype == mm_dtype:
+                    torch.mm(dlogits, w_mm, out=grad_h[start:end])
+                else:
                     grad_h[start:end] = torch.matmul(dlogits, w_mm).to(flat_h.dtype)
-                if grad_w_acc is not None:
-                    dw_c = torch.matmul(dlogits.transpose(0, 1), h_mm)
-                    grad_w_acc.add_(dw_c.float())
+            if grad_w_acc is not None:
+                _accum_dw_chunk(grad_w_acc, dw_buf, dlogits, h_mm)
 
-        gw_out = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
-        return grad_h, gw_out, None, None, None, None
+    gh_out = grad_h if grad_h is not None else flat_h.new_empty(0)
+    gw_out = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else weight.new_empty(0)
+    return gh_out, gw_out
 
 
-@_dynamo_disable
+if _HAS_CUSTOM_OP:
+    if not hasattr(getattr(torch.ops, "orrery", None), "chunked_linear_ce_fwd"):
+
+        @torch.library.custom_op(
+            "orrery::chunked_linear_ce_fwd",
+            mutates_args=(),
+            schema=(
+                "(Tensor flat_h, Tensor weight, Tensor flat_y, int chunk_size, float softcap, "
+                "bool use_hip_kernel, bool mm_bf16, bool need_h, bool need_w) -> (Tensor, Tensor, Tensor)"
+            ),
+        )
+        def _chunked_linear_ce_fwd_op(
+            flat_h: torch.Tensor,
+            weight: torch.Tensor,
+            flat_y: torch.Tensor,
+            chunk_size: int,
+            softcap: float,
+            use_hip_kernel: bool,
+            mm_bf16: bool,
+            need_h: bool,
+            need_w: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _chunked_ce_fwd_impl(
+                flat_h, weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16, need_h, need_w
+            )
+
+        @_chunked_linear_ce_fwd_op.register_fake
+        def _chunked_linear_ce_fwd_fake(
+            flat_h: torch.Tensor,
+            weight: torch.Tensor,
+            flat_y: torch.Tensor,
+            chunk_size: int,
+            softcap: float,
+            use_hip_kernel: bool,
+            mm_bf16: bool,
+            need_h: bool,
+            need_w: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return (
+                flat_h.new_empty((), dtype=torch.float32),
+                torch.empty_like(flat_h) if need_h else flat_h.new_empty(0),
+                torch.empty_like(weight) if need_w else weight.new_empty(0),
+            )
+
+        def _chunked_linear_ce_setup_context(ctx, inputs, output):
+            _flat_h, _weight, _flat_y, _cs, _sc, _hip, _bf16, need_h, need_w = inputs
+            _ce_loss, grad_h, grad_w = output
+            ctx.save_for_backward(grad_h, grad_w)
+            ctx.has_gh = bool(need_h)
+            ctx.has_gw = bool(need_w)
+
+        def _chunked_linear_ce_autograd_bwd(ctx, grad_ce, _dgh, _dgw):
+            gh, gw = ctx.saved_tensors
+            g_h = (gh * grad_ce.to(gh.dtype)) if (ctx.has_gh and ctx.needs_input_grad[0]) else None
+            g_w = (gw * grad_ce.to(gw.dtype)) if (ctx.has_gw and ctx.needs_input_grad[1]) else None
+            return g_h, g_w, None, None, None, None, None, None, None
+
+        _chunked_linear_ce_fwd_op.register_autograd(
+            _chunked_linear_ce_autograd_bwd,
+            setup_context=_chunked_linear_ce_setup_context,
+        )
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "chunked_linear_ce_zloss_bwd"):
+
+        @torch.library.custom_op(
+            "orrery::chunked_linear_ce_zloss_bwd",
+            mutates_args=(),
+            schema=(
+                "(Tensor? grad_ce, Tensor? grad_z, Tensor flat_h, Tensor weight, Tensor flat_y, "
+                "Tensor inv_denom, int chunk_size, float softcap, bool use_hip_kernel, bool mm_bf16, "
+                "bool need_h, bool need_w) -> (Tensor, Tensor)"
+            ),
+        )
+        def _chunked_linear_ce_zloss_bwd_op(
+            grad_ce: Optional[torch.Tensor],
+            grad_z: Optional[torch.Tensor],
+            flat_h: torch.Tensor,
+            weight: torch.Tensor,
+            flat_y: torch.Tensor,
+            inv_denom: torch.Tensor,
+            chunk_size: int,
+            softcap: float,
+            use_hip_kernel: bool,
+            mm_bf16: bool,
+            need_h: bool,
+            need_w: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return _chunked_ce_zloss_bwd_impl(
+                grad_ce, grad_z, flat_h, weight, flat_y, inv_denom, chunk_size, softcap, use_hip_kernel, mm_bf16, need_h, need_w
+            )
+
+        @_chunked_linear_ce_zloss_bwd_op.register_fake
+        def _chunked_linear_ce_zloss_bwd_fake(
+            grad_ce: Optional[torch.Tensor],
+            grad_z: Optional[torch.Tensor],
+            flat_h: torch.Tensor,
+            weight: torch.Tensor,
+            flat_y: torch.Tensor,
+            inv_denom: torch.Tensor,
+            chunk_size: int,
+            softcap: float,
+            use_hip_kernel: bool,
+            mm_bf16: bool,
+            need_h: bool,
+            need_w: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return (
+                torch.empty_like(flat_h) if need_h else flat_h.new_empty(0),
+                torch.empty_like(weight) if need_w else weight.new_empty(0),
+            )
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "chunked_linear_ce_zloss_fwd"):
+
+        @torch.library.custom_op(
+            "orrery::chunked_linear_ce_zloss_fwd",
+            mutates_args=(),
+            schema=(
+                "(Tensor flat_h, Tensor weight, Tensor flat_y, int chunk_size, float softcap, "
+                "bool use_hip_kernel, bool mm_bf16) -> (Tensor, Tensor, Tensor)"
+            ),
+        )
+        def _chunked_linear_ce_zloss_fwd_op(
+            flat_h: torch.Tensor,
+            weight: torch.Tensor,
+            flat_y: torch.Tensor,
+            chunk_size: int,
+            softcap: float,
+            use_hip_kernel: bool,
+            mm_bf16: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return _chunked_ce_zloss_fwd_impl(flat_h, weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16)
+
+        @_chunked_linear_ce_zloss_fwd_op.register_fake
+        def _chunked_linear_ce_zloss_fwd_fake(
+            flat_h: torch.Tensor,
+            weight: torch.Tensor,
+            flat_y: torch.Tensor,
+            chunk_size: int,
+            softcap: float,
+            use_hip_kernel: bool,
+            mm_bf16: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return (
+                flat_h.new_empty((), dtype=torch.float32),
+                flat_h.new_empty((), dtype=torch.float32),
+                flat_h.new_empty((), dtype=torch.float32),
+            )
+
+        def _chunked_linear_ce_zloss_setup_context(ctx, inputs, output):
+            flat_h, weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16 = inputs
+            _ce, _z, inv_denom = output
+            ctx.save_for_backward(flat_h, weight, flat_y, inv_denom)
+            ctx.chunk_size = int(chunk_size)
+            ctx.softcap = float(softcap)
+            ctx.use_hip_kernel = bool(use_hip_kernel)
+            ctx.mm_bf16 = bool(mm_bf16)
+
+        def _chunked_linear_ce_zloss_autograd_bwd(ctx, grad_ce, grad_z, _d_inv):
+            flat_h, weight, flat_y, inv_denom = ctx.saved_tensors
+            need_h = bool(ctx.needs_input_grad[0])
+            need_w = bool(ctx.needs_input_grad[1])
+            if not (need_h or need_w):
+                return None, None, None, None, None, None, None
+            gh, gw = torch.ops.orrery.chunked_linear_ce_zloss_bwd(
+                grad_ce,
+                grad_z,
+                flat_h,
+                weight,
+                flat_y,
+                inv_denom,
+                ctx.chunk_size,
+                ctx.softcap,
+                ctx.use_hip_kernel,
+                ctx.mm_bf16,
+                need_h,
+                need_w,
+            )
+            return (gh if need_h else None), (gw if need_w else None), None, None, None, None, None
+
+        _chunked_linear_ce_zloss_fwd_op.register_autograd(
+            _chunked_linear_ce_zloss_autograd_bwd,
+            setup_context=_chunked_linear_ce_zloss_setup_context,
+        )
+
+
 def chunked_linear_cross_entropy(
     flat_h: torch.Tensor,
     lm_head_weight: torch.Tensor,
     flat_y: torch.Tensor,
     *,
-    chunk_size: int = 1024,
+    chunk_size: int = DEFAULT_ROCM_CE_CHUNK_SIZE,
     softcap: float = 0.0,
     z_loss: bool = False,
     prefer_liger: bool = False,
@@ -1680,11 +2210,11 @@ def chunked_linear_cross_entropy(
     """Zero-checkpoint chunked linear cross-entropy (+ optional PaLM z-loss and logit softcap).
 
     Eliminates the ROCm-only ``torch.utils.checkpoint.checkpoint`` loop in ``_chunked_lm_loss``:
-    - Never materialises the full ``[N, V]`` logit tensor.
-    - Never invokes ``torch.utils.checkpoint.checkpoint``.
-    - Uses the fused HIP ``online_ce_fwd_bwd`` kernel per chunk on ROCm when available, with an exact pure-PyTorch
-      fallback on CPU/CUDA or ROCm hosts without ``hipcc``.
-    - Optionally delegates ``softcap == 0.0 and not z_loss`` to Liger when ``prefer_liger=True`` and installed.
+    - Defaults to ``chunk_size=512`` (32 MiB BF16 logits, fitting RDNA4's 32 MB Infinity Cache) with in-place
+      ``dlogits`` overwrite and zero per-chunk ``dw_c.float()`` temporaries.
+    - Registered via ``torch.library.custom_op`` (zero Dynamo graph breaks).
+    - Keeps ``prefer_liger=False`` by default (live Node1 probing showed Liger Triton CE loses to tuned chunked CE
+      on ``gfx1200``).
     """
     chunk_size = max(1, int(chunk_size))
     softcap = float(softcap) if softcap > 0.0 else 0.0
@@ -1702,38 +2232,31 @@ def chunked_linear_cross_entropy(
             return liger_fn(flat_h, lm_head_weight.to(flat_h.dtype), flat_y, ignore_index=-100)
 
     use_hip_kernel = _can_use_hip_tensor(flat_h, force_reference=force_reference)
+    mm_bf16 = _resolve_mm_dtype(flat_h, lm_head_weight) == torch.bfloat16
+    need_h = bool(torch.is_grad_enabled() and flat_h.requires_grad)
+    need_w = bool(torch.is_grad_enabled() and lm_head_weight.requires_grad)
 
-    if not torch.is_grad_enabled() or not (flat_h.requires_grad or lm_head_weight.requires_grad):
-        n = int(flat_h.shape[0])
-        denom = (flat_y != -100).sum().clamp(min=1).to(torch.float32)
-        mm_dtype = _resolve_mm_dtype(flat_h, lm_head_weight)
-        w_mm = lm_head_weight.detach().to(mm_dtype)
-        ce_total = flat_h.new_zeros((), dtype=torch.float32)
-        z_total = flat_h.new_zeros((), dtype=torch.float32)
-        for start in range(0, n, chunk_size):
-            end = min(start + chunk_size, n)
-            logits_raw = F.linear(flat_h.detach()[start:end].to(mm_dtype), w_mm)
-            ce_c, z_c, _ = _ce_chunk_eval_and_grad(
-                logits_raw,
-                flat_y[start:end],
-                softcap=softcap,
-                scale_ce=0.0,
-                scale_z=0.0,
-                need_grad=False,
-                use_hip_kernel=use_hip_kernel,
+    if not (need_h or need_w):
+        if _HAS_CUSTOM_OP:
+            ce_val, z_val, _ = torch.ops.orrery.chunked_linear_ce_zloss_fwd(
+                flat_h, lm_head_weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16
             )
-            ce_total = ce_total + ce_c
-            z_total = z_total + z_c
-        ce_val = ce_total / denom
-        return (ce_val, z_total / denom) if z_loss else ce_val
+        else:
+            ce_val, z_val, _ = _chunked_ce_zloss_fwd_impl(
+                flat_h, lm_head_weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16
+            )
+        return (ce_val, z_val) if z_loss else ce_val
 
     if z_loss:
-        return _ChunkedLinearCEZLossFunction.apply(
-            flat_h, lm_head_weight, flat_y, chunk_size, softcap, use_hip_kernel
+        ce_val, z_val, _ = torch.ops.orrery.chunked_linear_ce_zloss_fwd(
+            flat_h, lm_head_weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16
         )
-    return _ChunkedLinearCEFunction.apply(
-        flat_h, lm_head_weight, flat_y, chunk_size, softcap, use_hip_kernel
+        return ce_val, z_val
+
+    ce_val, _, _ = torch.ops.orrery.chunked_linear_ce_fwd(
+        flat_h, lm_head_weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16, need_h, need_w
     )
+    return ce_val
 
 
 # -----------------------------------------------------------------------------
@@ -1745,6 +2268,12 @@ def enable_rocm_fused_ops(model: nn.Module, *, enabled: bool = True) -> dict[str
     Runtime-only plain boolean attribute (never stored in ``config`` or ``state_dict``).
     """
     flag = bool(enabled)
+    # Pre-warm modeling_orrery's module cache so torch.compile(--compile-mode blocks) never traces _load_sibling().
+    if flag:
+        modeling_mod = sys.modules.get("orrery.modeling_orrery")
+        cache = getattr(modeling_mod, "_FUSED_ROCM_OPS_CACHE", None)
+        if isinstance(cache, dict):
+            cache["mod"] = sys.modules[__name__]
     blocks = 0
     gqa = 0
     swiglu = 0

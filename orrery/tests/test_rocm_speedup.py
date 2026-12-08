@@ -12,6 +12,7 @@ Covers:
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import sys
@@ -621,3 +622,275 @@ def test_profile_node1_9060xt_dry_run_emits_valid_strict_json_and_markdown(tmp_p
     md = out_md.read_text(encoding="utf-8")
     assert "# Node1 RX 9060 XT Profile Summary" in md
     assert "Layer / Op Breakdown" in md
+
+
+# =============================================================================
+# R2-impl-v2 surgical fixes: chunk=512 in-place dlogits, custom_op 0 graph breaks,
+# and zero per-chunk [V, D] dw_c.float() temporary in CE backward
+# =============================================================================
+def test_v2_rocm_ce_default_chunk_size_512_and_prefer_liger_false(monkeypatch):
+    assert rocm_ops.DEFAULT_ROCM_CE_CHUNK_SIZE == 512
+    sig = inspect.signature(rocm_ops.chunked_linear_cross_entropy)
+    assert sig.parameters["chunk_size"].default == 512
+    assert sig.parameters["prefer_liger"].default is False
+
+    seen: list[dict[str, object]] = []
+
+    def spy_ce(flat_h, weight, flat_y, **kw):
+        seen.append(dict(kw))
+        return torch.zeros((), dtype=torch.float32, requires_grad=True)
+
+    monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
+    monkeypatch.setattr(modeling, "_FLA_FLCE", None)
+    monkeypatch.setattr(modeling, "_fused_ce_device", lambda t: True)
+    monkeypatch.setattr(rocm_ops, "chunked_linear_cross_entropy", spy_ce)
+
+    h = torch.randn(32, 16, requires_grad=True)
+    w = torch.randn(48, 16, requires_grad=True)
+    y = torch.randint(0, 48, (32,))
+
+    # Default config chunk_size=1024 is capped to 512 (32 MiB BF16 -> RDNA4 32 MB Infinity Cache)
+    modeling._chunked_lm_loss(h, w, y, chunk_size=1024, softcap=30.0, z_loss=False)
+    assert seen[-1]["chunk_size"] == 512
+    assert seen[-1]["prefer_liger"] is False
+
+    # Smaller explicit chunk_size is preserved
+    modeling._chunked_lm_loss(h, w, y, chunk_size=24, softcap=0.0, z_loss=False)
+    assert seen[-1]["chunk_size"] == 24
+    assert seen[-1]["prefer_liger"] is False
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("softcap", [0.0, 30.0])
+def test_v2_ce_inplace_dlogits_overwrite_and_hip_kernel_barrier(dtype, softcap):
+    torch.manual_seed(41)
+    logits = torch.randn(16, 48, dtype=dtype)
+    ptr_before = logits.data_ptr()
+    y = torch.randint(0, 48, (16,))
+    y[2] = -100
+
+    ce, z, dlogits = rocm_ops._ce_chunk_eval_and_grad(
+        logits,
+        y,
+        softcap=softcap,
+        scale_ce=1.0,
+        scale_z=0.05,
+        need_grad=True,
+        use_hip_kernel=False,
+    )
+    assert dlogits is not None
+    assert dlogits.data_ptr() == ptr_before, "dlogits must overwrite logits_raw in-place"
+    assert torch.isfinite(ce) and torch.isfinite(z) and torch.isfinite(dlogits).all()
+
+    # Verify HIP kernel supports aliasing safely (no __restrict__ on logits/dlogits_out + __syncthreads before overwrite)
+    hip_src = rocm_ops._HIP_KERNEL_SOURCE
+    m = re.search(r"online_ce_fwd_bwd_impl\s*\((.*?)\)\s*\{(.*?)extern\s+\"C\"\s+__global__\s+void\s+online_ce", hip_src, re.S)
+    assert m is not None
+    sig_txt, body_txt = m.group(1), m.group(2)
+    assert "__restrict__ logits" not in sig_txt
+    assert "__restrict__ dlogits_out" not in sig_txt
+    sync_pos = body_txt.find("__syncthreads();")
+    write_pos = body_txt.find("if (write_grad)")
+    # The barrier before the second if (write_grad) must sit after tid == 0 target read and before write_grad loop
+    tid0_pos = body_txt.find("ce_out[row] = lse - ly;")
+    write_pos2 = body_txt.find("if (write_grad)", tid0_pos)
+    sync_between = body_txt.find("__syncthreads();", tid0_pos, write_pos2)
+    assert tid0_pos > 0 and write_pos2 > tid0_pos and sync_between != -1 and sync_pos >= 0 and write_pos >= 0
+
+    # Verify HIP Python launch passes lc.data_ptr() in-place without allocating empty_like(lc)
+    py_src = (ROOT / "orrery" / "fused_rocm_ops.py").read_text(encoding="utf-8")
+    assert "dlogits = torch.empty_like(lc)" not in py_src
+
+
+def test_v2_zero_dynamo_disable_and_zero_graph_breaks_under_fullgraph_compile(monkeypatch):
+    py_src = (ROOT / "orrery" / "fused_rocm_ops.py").read_text(encoding="utf-8")
+    assert "_dynamo_disable" not in py_src
+    assert "dynamo.disable" not in py_src
+
+    expected_ops = (
+        "fused_residual_rmsnorm_fwd",
+        "fused_residual_rmsnorm_bwd",
+        "fused_qknorm_rope_fwd",
+        "fused_qknorm_rope_bwd",
+        "fused_swiglu_fwd",
+        "fused_swiglu_bwd",
+        "chunked_linear_ce_fwd",
+        "chunked_linear_ce_zloss_fwd",
+        "chunked_linear_ce_zloss_bwd",
+    )
+    for op_name in expected_ops:
+        assert hasattr(torch.ops.orrery, op_name), f"Missing custom_op orrery::{op_name}"
+
+    # Force dispatch through the custom_op path on CPU (fallback inside custom_op executes exact PyTorch math)
+    monkeypatch.setattr(rocm_ops, "_can_use_hip_tensor", lambda t, force_reference=False: not force_reference)
+
+    torch.manual_seed(55)
+    try:
+        # 1. Individual custom_op wrappers compile with fullgraph=True and 0 graph breaks (fwd + bwd)
+        def _ops_chain(x, r, rw, q, k, qw, kw, cos, sin, g, u):
+            h, y = rocm_ops.fused_residual_rmsnorm(x, r, rw, 1e-6)
+            qo, ko = rocm_ops.fused_qknorm_rope(q, k, qw, kw, cos, sin, 1e-6)
+            sg = rocm_ops.fused_swiglu(g, u)
+            return h.float().sum() * 0.25 + y.float().sum() + qo.float().sum() + ko.float().sum() + sg.float().sum()
+
+        x0 = torch.randn(2, 8, 32)
+        r0 = torch.randn(2, 8, 32)
+        rw0 = torch.randn(32)
+        q0 = torch.randn(2, 4, 8, 8)
+        k0 = torch.randn(2, 2, 8, 8)
+        qw0 = torch.randn(8)
+        kw0 = torch.randn(8)
+        ang = torch.randn(2, 8, 8)
+        cos0, sin0 = ang.cos(), ang.sin()
+        g0 = torch.randn(2, 8, 64)
+        u0 = torch.randn(2, 8, 64)
+
+        ref_inputs = [t.clone().requires_grad_(True) for t in (x0, r0, rw0, q0, k0, qw0, kw0, g0, u0)]
+        # Reference without custom_op
+        ref_h, ref_y = rocm_ops.fused_residual_rmsnorm(ref_inputs[0], ref_inputs[1], ref_inputs[2], 1e-6, force_reference=True)
+        ref_qo, ref_ko = rocm_ops.fused_qknorm_rope(
+            ref_inputs[3], ref_inputs[4], ref_inputs[5], ref_inputs[6], cos0, sin0, 1e-6, force_reference=True
+        )
+        ref_sg = rocm_ops.fused_swiglu(ref_inputs[7], ref_inputs[8], force_reference=True)
+        ref_loss = ref_h.float().sum() * 0.25 + ref_y.float().sum() + ref_qo.float().sum() + ref_ko.float().sum() + ref_sg.float().sum()
+        ref_loss.backward()
+
+        cmp_inputs = [t.clone().requires_grad_(True) for t in (x0, r0, rw0, q0, k0, qw0, kw0, g0, u0)]
+        explained = torch._dynamo.explain(_ops_chain)(
+            cmp_inputs[0], cmp_inputs[1], cmp_inputs[2],
+            cmp_inputs[3], cmp_inputs[4], cmp_inputs[5], cmp_inputs[6],
+            cos0, sin0, cmp_inputs[7], cmp_inputs[8],
+        )
+        assert explained.graph_break_count == 0, f"Unexpected graph breaks in custom_op chain: {explained.break_reasons}"
+
+        compiled_chain = torch.compile(_ops_chain, fullgraph=True, dynamic=False, backend="aot_eager")
+        got_loss = compiled_chain(
+            cmp_inputs[0], cmp_inputs[1], cmp_inputs[2],
+            cmp_inputs[3], cmp_inputs[4], cmp_inputs[5], cmp_inputs[6],
+            cos0, sin0, cmp_inputs[7], cmp_inputs[8],
+        )
+        got_loss.backward()
+        assert torch.allclose(got_loss.detach(), ref_loss.detach(), rtol=1e-5, atol=1e-5)
+        for ri, ci in zip(ref_inputs, cmp_inputs):
+            assert torch.allclose(ci.grad, ri.grad, rtol=1e-5, atol=1e-5)
+
+        # 2. Full OrreryBlock with _rocm_fused_ops=True compiles with fullgraph=True and 0 graph breaks!
+        torch._dynamo.reset()
+        ids = _packed_ids()
+        ref_model = _tiny_model(intra_doc=True, vres=True)
+        set_intra_doc_backend(ref_model, "sdpa")
+        ref_out = ref_model(input_ids=ids, labels=ids)
+        ref_out.loss.backward()
+        ref_grads = {n: p.grad.detach().clone() for n, p in ref_model.named_parameters()}
+
+        model = _tiny_model(intra_doc=True, vres=True)
+        set_intra_doc_backend(model, "sdpa")
+        rocm_ops.enable_rocm_fused_ops(model)
+
+        # Verify 0 graph breaks on block[0] directly via dynamo.explain
+        ctx = model.model.prepare_ctx(ids)
+        x_emb = model.model.embed(ctx).detach().requires_grad_(True)
+        blk0 = model.model.trunk[0]
+        blk_exp = torch._dynamo.explain(
+            lambda h: blk0(h, cos=ctx.cos, sin=ctx.sin, cache=None, slot_idx=0, use_cache=False,
+                           force_recurrent=False, cur_mask=ctx.cur_mask, kv_mask=ctx.kv_mask,
+                           attn_ctx=ctx.attn_ctx, v_first_in=None, return_v_first=True)[0]
+        )(x_emb)
+        assert blk_exp.graph_break_count == 0, f"Unexpected graph breaks in OrreryBlock: {blk_exp.break_reasons}"
+
+        torch._dynamo.reset()
+        model.model.gradient_checkpointing = True
+        for i in range(len(model.model.trunk)):
+            model.model.trunk[i] = torch.compile(model.model.trunk[i], fullgraph=True, dynamic=False, backend="aot_eager")
+        for _ in range(2):
+            model.zero_grad(set_to_none=True)
+            out = model(input_ids=ids, labels=ids)
+            out.loss.backward()
+        got_grads = {n.replace("._orig_mod", ""): p.grad.detach().clone() for n, p in model.named_parameters()}
+        assert torch.allclose(out.loss.detach(), ref_out.loss.detach(), rtol=1e-5, atol=1e-5)
+        for n, rg in ref_grads.items():
+            assert torch.allclose(got_grads[n], rg, rtol=1e-5, atol=1e-5), n
+
+        # 3. chunked_linear_cross_entropy compiles with fullgraph=True and 0 graph breaks (z_loss False & True)
+        torch._dynamo.reset()
+        h_ce = torch.randn(48, 16, requires_grad=True)
+        w_ce = torch.randn(37, 16, requires_grad=True)
+        y_ce = torch.randint(0, 37, (48,))
+        ce_fn = torch.compile(
+            lambda hh, ww: rocm_ops.chunked_linear_cross_entropy(hh, ww, y_ce, chunk_size=16, softcap=30.0, z_loss=False),
+            fullgraph=True,
+            dynamic=False,
+            backend="aot_eager",
+        )
+        loss_ce = ce_fn(h_ce, w_ce)
+        loss_ce.backward()
+        assert h_ce.grad is not None and w_ce.grad is not None and torch.isfinite(h_ce.grad).all()
+
+        h_z = h_ce.detach().clone().requires_grad_(True)
+        w_z = w_ce.detach().clone().requires_grad_(True)
+        z_fn = torch.compile(
+            lambda hh, ww: rocm_ops.chunked_linear_cross_entropy(hh, ww, y_ce, chunk_size=16, softcap=30.0, z_loss=True),
+            fullgraph=True,
+            dynamic=False,
+            backend="aot_eager",
+        )
+        ce_v, z_v = z_fn(h_z, w_z)
+        (ce_v + 1e-3 * z_v).backward()
+        assert h_z.grad is not None and w_z.grad is not None and torch.isfinite(w_z.grad).all()
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("chunk_size", [16, 4])  # <=8 chunks (addmm_) and >8 chunks (dw_buf + in-place add_)
+@pytest.mark.parametrize("z_loss", [False, True])
+def test_v2_ce_backward_eliminates_per_chunk_fp32_dw_temporary(monkeypatch, chunk_size, z_loss):
+    torch.manual_seed(63)
+    n, d, v = 40, 16, 37
+    h0 = torch.randn(n, d, dtype=torch.bfloat16)
+    w0 = torch.randn(v, d, dtype=torch.float32)  # FP32 master weight under BF16 autocast
+    y = torch.randint(0, v, (n,))
+    y[0] = -100
+
+    # Spy on Tensor.float() calls inside CE: must NEVER materialize a [V, D] fp32 temp per chunk!
+    orig_float = torch.Tensor.float
+    vd_float_calls: list[tuple[int, ...]] = []
+
+    def spy_float(self, *args, **kwargs):
+        if tuple(self.shape) == (v, d):
+            vd_float_calls.append(tuple(self.shape))
+        return orig_float(self, *args, **kwargs)
+
+    # Reference under bf16 autocast
+    h_ref = h0.clone().requires_grad_(True)
+    w_ref = w0.clone().requires_grad_(True)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        logits_ref = F.linear(h_ref, w_ref)
+    logits_f = 30.0 * torch.tanh(logits_ref.float() / 30.0)
+    valid = (y != -100).sum().clamp(min=1)
+    ce_ref = F.cross_entropy(logits_f, y, ignore_index=-100, reduction="sum") / valid
+    if z_loss:
+        z_ref = (torch.logsumexp(logits_f, dim=-1).square() * (y != -100).float()).sum() / valid
+        (ce_ref + 1e-3 * z_ref).backward()
+    else:
+        ce_ref.backward()
+
+    h_got = h0.clone().requires_grad_(True)
+    w_got = w0.clone().requires_grad_(True)
+    monkeypatch.setattr(torch.Tensor, "float", spy_float)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        res = rocm_ops.chunked_linear_cross_entropy(
+            h_got, w_got, y, chunk_size=chunk_size, softcap=30.0, z_loss=z_loss, force_reference=True
+        )
+    if z_loss:
+        ce_got, z_got = res
+        (ce_got + 1e-3 * z_got).backward()
+    else:
+        ce_got = res
+        ce_got.backward()
+    monkeypatch.undo()
+
+    # Zero per-chunk dw_c.float() temporaries (the old code called dw_c.float() once per chunk = 3 or 10 times!)
+    assert vd_float_calls == [], f"Unexpected [V, D] Tensor.float() temporary allocations: {vd_float_calls}"
+    assert torch.allclose(ce_got.detach(), ce_ref.detach(), rtol=1e-2, atol=1e-2)
+    assert torch.allclose(h_got.grad.float(), h_ref.grad.float(), rtol=3e-2, atol=3e-2)
+    assert torch.allclose(w_got.grad.float(), w_ref.grad.float(), rtol=3e-2, atol=3e-2)
