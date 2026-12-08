@@ -1688,13 +1688,21 @@ def plain_linear_forward(model: torch.nn.Module) -> Iterator[int]:
         m for m in model.modules()
         if isinstance(m, torch.nn.Linear) and type(m).__name__ == "Float8Linear"
     ]
+    ocp_toggled = [
+        m for m in model.modules()
+        if getattr(m, "_is_orrery_ocp_fp8_linear", False) and getattr(m, "fp8_enabled", False)
+    ]
     for m in swapped:
         m.forward = types.MethodType(torch.nn.Linear.forward, m)
+    for m in ocp_toggled:
+        m.fp8_enabled = False
     try:
-        yield len(swapped)
+        yield len(swapped) + len(ocp_toggled)
     finally:
         for m in swapped:
             del m.forward
+        for m in ocp_toggled:
+            m.fp8_enabled = True
 
 
 def regroup_val_batches(batches: list[torch.Tensor], rows_per_batch: int) -> list[torch.Tensor]:
@@ -1747,6 +1755,7 @@ def evaluate_val(
     supports_pure_ce = True
     saved_mtp = None
     mtp_disabled = False
+    use_cpu_bf16 = device.type == "cpu" and any(p.dtype == torch.bfloat16 for p in raw_model.parameters())
     try:
         for x in val_batches:
             # Next-token targets: every position but the first of each row. The model's CE is the mean over
@@ -1756,7 +1765,7 @@ def evaluate_val(
             if bytes_t is not None and scored > 0:
                 bytes_t += byte_table[x[:, 1:].cpu().long()].sum()
             xb = x.to(device, non_blocking=(device.type == "cuda"))
-            with training_autocast(device):
+            with training_autocast(device, cpu_bf16=use_cpu_bf16):
                 if supports_pure_ce:
                     try:
                         out = model(input_ids=xb, labels=xb, return_pure_ce=True, **doc_kw)
@@ -2621,6 +2630,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--lm-head-lr-mult", type=float, default=1.0, help="Adam LR multiplier for an untied lm_head (1.0 = shared group)"
     )
+    parser.add_argument(
+        "--sr-bf16-weights",
+        action="store_true",
+        help="Tier-B: store eligible 2D transformer Linear weights natively in BF16 with unbiased stochastic-rounding "
+        "updates while keeping RMSNorm/QK-Norm/RoPE/value_lam/embeddings/lm_head/CE in FP32 (--optimizer muon; default off)",
+    )
+    parser.add_argument(
+        "--sr-bf16-include-embeddings",
+        action="store_true",
+        help="Tier-B: with --sr-bf16-weights, also store input embeddings/lm_head in SR-BF16 (default keeps them FP32)",
+    )
+    parser.add_argument(
+        "--ocp-fp8-linear",
+        action="store_true",
+        help="Tier-B: replace eligible 2D hidden Linear layers with OrreryFP8Linear using OCP float8_e4m3fn + float8_e5m2 "
+        "via torch._scaled_mm (Blackwell sm_120 & RDNA4 gfx1200; never CDNA fnuz; pure-BF16 CPU fallback; default off)",
+    )
+    parser.add_argument(
+        "--ocp-fp8-recipe",
+        choices=["rowwise", "tensorwise"],
+        default="rowwise",
+        help="Scaling recipe for --ocp-fp8-linear (default: rowwise)",
+    )
+    parser.add_argument(
+        "--fp8-decay-to-bf16-frac",
+        type=float,
+        default=0.0,
+        help="Tier-B: with --ocp-fp8-linear, automatically switch FP8 linears back to plain BF16 for the final fraction "
+        "of training steps in [0, 1] (0.0 disables)",
+    )
+    parser.add_argument(
+        "--samuon-rho",
+        type=float,
+        default=0.0,
+        help="Tier-B: SAMuon-lite rank-1 power-iteration spectral head/bulk allocation strength in [0, 1) "
+        "(--optimizer muon; 0.0 disables)",
+    )
 
     # Architecture & speedup options
     parser.add_argument(
@@ -2985,6 +3031,18 @@ def mu_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def lowprec_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """The Tier-B low-precision & SAMuon-lite options (all default off), recorded in ``run_config``."""
+    return {
+        "sr_bf16_weights": bool(getattr(args, "sr_bf16_weights", False)),
+        "sr_bf16_include_embeddings": bool(getattr(args, "sr_bf16_include_embeddings", False)),
+        "ocp_fp8_linear": bool(getattr(args, "ocp_fp8_linear", False)),
+        "ocp_fp8_recipe": str(getattr(args, "ocp_fp8_recipe", "rowwise")),
+        "fp8_decay_to_bf16_frac": float(getattr(args, "fp8_decay_to_bf16_frac", 0.0)),
+        "samuon_rho": float(getattr(args, "samuon_rho", 0.0)),
+    }
+
+
 def _refuse_z_loss_with_delta_head(cfg: Any, z_loss_coef: float) -> None:
     """The z-loss is not implemented for the delta/span output heads (modeling raises on the first training
     forward); say so before the optimizer, data and the device copy are set up."""
@@ -3131,6 +3189,19 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     for flag, key in (("--embed-lr-mult", "embed_lr_mult"), ("--lm-head-lr-mult", "lm_head_lr_mult")):
         if not opts[key] > 0.0:
             problems.append(f"{flag} must be > 0, got {opts[key]}")
+    lp_opts = lowprec_opts_from_args(args)
+    if lp_opts["sr_bf16_include_embeddings"] and not lp_opts["sr_bf16_weights"]:
+        problems.append("--sr-bf16-include-embeddings requires --sr-bf16-weights")
+    if lp_opts["ocp_fp8_linear"] and getattr(args, "fp8", False):
+        problems.append("--ocp-fp8-linear and --fp8 (TorchAO) are mutually exclusive")
+    if lp_opts["ocp_fp8_recipe"] not in ("rowwise", "tensorwise"):
+        problems.append(f"--ocp-fp8-recipe must be 'rowwise' or 'tensorwise', got {lp_opts['ocp_fp8_recipe']!r}")
+    if not (math.isfinite(lp_opts["fp8_decay_to_bf16_frac"]) and 0.0 <= lp_opts["fp8_decay_to_bf16_frac"] <= 1.0):
+        problems.append(f"--fp8-decay-to-bf16-frac must be in [0, 1], got {lp_opts['fp8_decay_to_bf16_frac']}")
+    elif lp_opts["fp8_decay_to_bf16_frac"] > 0.0 and not lp_opts["ocp_fp8_linear"]:
+        problems.append("--fp8-decay-to-bf16-frac > 0 requires --ocp-fp8-linear")
+    if not (math.isfinite(lp_opts["samuon_rho"]) and 0.0 <= lp_opts["samuon_rho"] < 1.0):
+        problems.append(f"--samuon-rho must be in [0, 1), got {lp_opts['samuon_rho']}")
     if getattr(args, "optimizer", "muon") != "muon":
         muon_only = [
             flag
@@ -3142,6 +3213,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 ("--optim-state-dtype", opts["optim_state_dtype"] != "fp32"),
                 ("--embed-lr-mult", opts["embed_lr_mult"] != 1.0),
                 ("--lm-head-lr-mult", opts["lm_head_lr_mult"] != 1.0),
+                ("--sr-bf16-weights", lp_opts["sr_bf16_weights"]),
+                ("--samuon-rho", lp_opts["samuon_rho"] > 0.0),
             )
             if on
         ]
@@ -3969,12 +4042,50 @@ def _main_body(
             kept = apply_selective_checkpoint(model, args.grad_checkpoint_every)
             print(f"Selective checkpointing: {len(kept)} blocks keep activations (every {args.grad_checkpoint_every}th)", flush=True)
 
+    lowprec_opts = lowprec_opts_from_args(args)
+    any_lowprec = (
+        lowprec_opts["sr_bf16_weights"]
+        or lowprec_opts["ocp_fp8_linear"]
+        or lowprec_opts["samuon_rho"] > 0.0
+    )
+    ocp_fp8_converted = 0
+    ocp_fp8_currently_enabled = False
+    ocp_fp8_should_decay = set_ocp_fp8_enabled = None
+    sr_bf16_report: dict[str, Any] | None = None
+
     fp8_converted = 0
     if args.fp8 and device.type == "cuda":
         fp8_converted = maybe_enable_fp8(model, strict=not args.allow_fp8_fallback)
-    fp8_active = fp8_converted > 0
+    if lowprec_opts["ocp_fp8_linear"]:
+        from orrery.lowprec_training import (
+            convert_to_ocp_fp8_linear,
+            ocp_fp8_should_decay,
+            set_ocp_fp8_enabled,
+        )
+
+        ocp_fp8_converted = convert_to_ocp_fp8_linear(model, recipe=lowprec_opts["ocp_fp8_recipe"], strict=True)
+        ocp_fp8_currently_enabled = ocp_fp8_converted > 0
+        print(
+            f"OCP FP8 linear active: {ocp_fp8_currently_enabled} "
+            f"({ocp_fp8_converted} modules converted, recipe={lowprec_opts['ocp_fp8_recipe']}, "
+            f"decay_to_bf16_frac={lowprec_opts['fp8_decay_to_bf16_frac']})",
+            flush=True,
+        )
+    if lowprec_opts["sr_bf16_weights"]:
+        from orrery.lowprec_training import apply_sr_bf16_weights
+
+        sr_bf16_report = apply_sr_bf16_weights(
+            model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"]
+        )
+        print(
+            f"SR-BF16 weights active: {sr_bf16_report['converted_modules']} modules "
+            f"({sr_bf16_report['converted_params']:,} params, saved {sr_bf16_report['saved_bytes'] / (1024**2):.2f} MiB, "
+            f"fp32_guards_ok={sr_bf16_report['fp32_guards_ok']})",
+            flush=True,
+        )
+    fp8_active = (fp8_converted > 0) or (ocp_fp8_converted > 0)
     if args.fp8:
-        print(f"TorchAO FP8 active: {fp8_active} ({fp8_converted} modules converted)", flush=True)
+        print(f"TorchAO FP8 active: {fp8_converted > 0} ({fp8_converted} modules converted)", flush=True)
 
     n_attn = set_attention_backend(model, args.attn_backend)
     n_dn = set_deltanet_backend(model, args.deltanet_backend)
@@ -4044,6 +4155,8 @@ def _main_body(
             batched_ns=not args.no_batched_ns,
             ns_bucket_bytes=ns_cap["bytes"],
             compile_ns=args.compile_ns,
+            sr_weights=lowprec_opts["sr_bf16_weights"],
+            samuon_rho=lowprec_opts["samuon_rho"],
             **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
     else:
@@ -4262,6 +4375,7 @@ def _main_body(
         "weight_decay": args.weight_decay,
         "optim_opts": optim_opts,
         "mu_opts": mu_opts,
+        "lowprec_opts": lowprec_opts,
         "train_expert": args.train_expert,
         "seed": args.seed,
         "architecture": {
@@ -4406,6 +4520,12 @@ def _main_body(
                     **mu_opts_from_args(argparse.Namespace()),
                     **(saved_mu if isinstance(saved_mu, dict) else {}),
                 }
+                # Same for Tier-B low-precision / SAMuon-lite options (all off in states written before they existed).
+                saved_lp = saved_cfg.get("lowprec_opts")
+                saved_cfg["lowprec_opts"] = {
+                    **lowprec_opts_from_args(argparse.Namespace()),
+                    **(saved_lp if isinstance(saved_lp, dict) else {}),
+                }
                 # States written before FP8 status and the full model config were recorded cannot vouch for either.
                 # Fill the missing records with values that differ from any real run, so the comparison refuses
                 # them by name (unless --allow-resume-mismatch) instead of skipping the absent keys.
@@ -4546,6 +4666,21 @@ def _main_body(
                 f"step={start_step}, tokens_seen={tokens_seen:,}",
                 flush=True,
             )
+            if (
+                ocp_fp8_converted > 0
+                and ocp_fp8_currently_enabled
+                and ocp_fp8_should_decay is not None
+                and set_ocp_fp8_enabled is not None
+                and lowprec_opts["fp8_decay_to_bf16_frac"] > 0.0
+                and ocp_fp8_should_decay(start_step, args.steps, lowprec_opts["fp8_decay_to_bf16_frac"])
+            ):
+                n_toggled = set_ocp_fp8_enabled(model, False)
+                ocp_fp8_currently_enabled = False
+                print(
+                    f"Resume: already in OCP FP8 -> BF16 decay window at step {start_step + 1}/{args.steps} "
+                    f"({n_toggled} modules switched to plain BF16)",
+                    flush=True,
+                )
 
         if args.coordinator:
             # After the resume above: ``pull`` loads the coordinator's current global weights into ``model`` and
@@ -4974,6 +5109,28 @@ def _main_body(
                     warm_tokens_at_start = tokens_seen
 
                 step_t0 = time.perf_counter() if step == start_step else 0.0
+                if (
+                    ocp_fp8_converted > 0
+                    and ocp_fp8_currently_enabled
+                    and ocp_fp8_should_decay is not None
+                    and set_ocp_fp8_enabled is not None
+                    and lowprec_opts["fp8_decay_to_bf16_frac"] > 0.0
+                    and ocp_fp8_should_decay(step, args.steps, lowprec_opts["fp8_decay_to_bf16_frac"])
+                ):
+                    n_toggled = set_ocp_fp8_enabled(model, False)
+                    ocp_fp8_currently_enabled = False
+                    print(
+                        f"OCP FP8 -> BF16 decay at step {step + 1}/{args.steps} "
+                        f"(frac={lowprec_opts['fp8_decay_to_bf16_frac']}, {n_toggled} modules switched)",
+                        flush=True,
+                    )
+                    _log_event(
+                        "ocp_fp8_decay_to_bf16",
+                        step=step + 1,
+                        total_steps=args.steps,
+                        decay_frac=lowprec_opts["fp8_decay_to_bf16_frac"],
+                        modules=n_toggled,
+                    )
                 if profile_n > 0 and step == profile_start and not profile_state["done"] and profile_state["prof"] is None:
                     _profile_begin()
 
@@ -5026,7 +5183,11 @@ def _main_body(
                         else contextlib.nullcontext()
                     )
                     with sync_ctx:
-                        with training_autocast(device, cache_enabled=not args.grad_checkpoint):
+                        with training_autocast(
+                            device,
+                            cache_enabled=not args.grad_checkpoint,
+                            cpu_bf16=bool(lowprec_opts["sr_bf16_weights"] and device.type == "cpu"),
+                        ):
                             out = train_model(input_ids=x, labels=y)
                             if token_weighted:
                                 # A micro-batch's loss is a mean over its supervised targets, so weigh it by that count
@@ -5512,7 +5673,11 @@ def _main_body(
         # With FP8 the history entries come from live FP8 matmuls, and after a resume with zero updates the last
         # history entry belongs to an older step (or to the parent run, measured with its own val settings), so the
         # final validation is measured here, or reused from this run's initial validation when nothing changed since.
-        final_val_linear = "fp8_live" if fp8_active else "plain"
+        final_val_linear = (
+            "plain_after_fp8_decay"
+            if (ocp_fp8_converted > 0 and fp8_converted == 0 and not ocp_fp8_currently_enabled)
+            else ("fp8_live" if fp8_active else "plain")
+        )
         # After a stop signal no evaluation runs. With FP8 even a zero-step stop would need a plain-linear pass (the
         # initial validation ran on live FP8 matmuls), so that case also reports the last recorded evaluation.
         if skip_post_loop_work and (steps_completed > start_step or fp8_active):
@@ -5566,7 +5731,9 @@ def _main_body(
             for pr in prompts:
                 ids = encode_document_prompt(tokenizer, pr, prompt_start, path="sample.txt")
                 inp_ids = torch.tensor([ids], device=device)
-                with torch.no_grad(), training_autocast(device):
+                with torch.no_grad(), training_autocast(
+                    device, cpu_bf16=bool(lowprec_opts["sr_bf16_weights"] and device.type == "cpu")
+                ):
                     gen = unwrap_model(model).generate(
                         input_ids=inp_ids,
                         max_new_tokens=48,
@@ -5747,6 +5914,13 @@ def _main_body(
             "final_val_linear": final_val_linear,
             "history": history,
         }
+        if any_lowprec:
+            metrics["lowprec"] = {
+                **lowprec_opts,
+                "ocp_fp8_converted_modules": int(ocp_fp8_converted),
+                "ocp_fp8_active_at_end": bool(ocp_fp8_currently_enabled),
+                "sr_bf16_report": sr_bf16_report,
+            }
 
         # The run's cost figures go to metrics.jsonl and the console on every run, whatever the save mode: with
         # --no-final-save (a benchmark) no release is written, so the metrics dict alone would drop them.
