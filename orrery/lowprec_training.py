@@ -290,7 +290,20 @@ def _call_scaled_mm(
 ) -> torch.Tensor:
     assert_ocp_fp8_dtype(a.dtype)
     assert_ocp_fp8_dtype(b.dtype)
-    res = torch._scaled_mm(a, b, scale_a=scale_a, scale_b=scale_b, out_dtype=out_dtype)
+    use_fast_accum = (
+        a.dtype == OCP_FP8_FWD_DTYPE
+        and b.dtype == OCP_FP8_FWD_DTYPE
+        and scale_a.ndim == 0
+        and scale_b.ndim == 0
+    )
+    res = torch._scaled_mm(
+        a,
+        b,
+        scale_a=scale_a,
+        scale_b=scale_b,
+        out_dtype=out_dtype,
+        use_fast_accum=use_fast_accum,
+    )
     if isinstance(res, tuple):
         return res[0]
     return res
@@ -326,7 +339,14 @@ class _OcpFP8LinearFn(torch.autograd.Function):
             y_2d = y_2d + bias.to(y_2d.dtype)
         y = y_2d.reshape(*orig_shape[:-1], int(w_2d.shape[0]))
 
-        ctx.save_for_backward(x, weight)
+        if rowwise:
+            ctx.save_for_backward(x, weight)
+        else:
+            # Tensorwise fast-path: save 1-byte FP8 activation xq + scalar scales (halves saved activation VRAM
+            # and eliminates backward amax/re-quantize passes on x_t, w_t, and dy_t).
+            ctx.save_for_backward(xq, sx, weight, sw)
+        ctx.x_shape = orig_shape
+        ctx.x_dtype = x.dtype
         ctx.has_bias = bias is not None
         ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.recipe = recipe
@@ -334,39 +354,46 @@ class _OcpFP8LinearFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor):
-        x, weight = ctx.saved_tensors
         rowwise = ctx.recipe == "rowwise"
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
-        x_2d = x.reshape(-1, x.shape[-1]).contiguous()
 
-        dx = None
-        if ctx.needs_input_grad[0]:
-            w_t = weight.t().contiguous()  # [K, N], so wtq.t() is column-major [N, K]
-            if rowwise:
+        if rowwise:
+            x, weight = ctx.saved_tensors
+            x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+            dx = None
+            if ctx.needs_input_grad[0]:
+                w_t = weight.t().contiguous()
                 dyq, s_dy = _quantize_fp8_rowwise(dy_2d, OCP_FP8_BWD_DTYPE, OCP_E5M2_MAX)
                 wtq, s_wt = _quantize_fp8_rowwise(w_t, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
-                sb = s_wt.t()
-            else:
-                dyq, s_dy = _quantize_fp8_tensorwise(dy_2d, OCP_FP8_BWD_DTYPE, OCP_E5M2_MAX)
-                wtq, s_wt = _quantize_fp8_tensorwise(w_t, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
-                sb = s_wt
-            dx_2d = _call_scaled_mm(dyq, wtq.t(), scale_a=s_dy, scale_b=sb, out_dtype=torch.bfloat16)
-            dx = dx_2d.to(x.dtype).reshape(x.shape)
-
-        dw = None
-        if ctx.needs_input_grad[1]:
-            dy_t = dy_2d.t().contiguous()  # [N, M]
-            x_t = x_2d.t().contiguous()    # [K, M], so xtq.t() is column-major [M, K]
-            if rowwise:
+                dx_2d = _call_scaled_mm(dyq, wtq.t(), scale_a=s_dy, scale_b=s_wt.t(), out_dtype=torch.bfloat16)
+                dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
+            dw = None
+            if ctx.needs_input_grad[1]:
+                dy_t = dy_2d.t().contiguous()
+                x_t = x_2d.t().contiguous()
                 dytq, s_dyt = _quantize_fp8_rowwise(dy_t, OCP_FP8_BWD_DTYPE, OCP_E5M2_MAX)
                 xtq, s_xt = _quantize_fp8_rowwise(x_t, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
-                sb = s_xt.t()
-            else:
-                dytq, s_dyt = _quantize_fp8_tensorwise(dy_t, OCP_FP8_BWD_DTYPE, OCP_E5M2_MAX)
-                xtq, s_xt = _quantize_fp8_tensorwise(x_t, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
-                sb = s_xt
-            dw_raw = _call_scaled_mm(dytq, xtq.t(), scale_a=s_dyt, scale_b=sb, out_dtype=torch.bfloat16)
-            dw = dw_raw.to(weight.dtype)
+                dw_raw = _call_scaled_mm(dytq, xtq.t(), scale_a=s_dyt, scale_b=s_xt.t(), out_dtype=torch.bfloat16)
+                dw = dw_raw.to(weight.dtype)
+        else:
+            xq, sx, weight, sw = ctx.saved_tensors
+            dyq = s_dy = None
+            if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+                dyq, s_dy = _quantize_fp8_tensorwise(dy_2d, OCP_FP8_BWD_DTYPE, OCP_E5M2_MAX)
+            dx = None
+            if ctx.needs_input_grad[0]:
+                assert dyq is not None and s_dy is not None
+                inv_sw = (1.0 / sw)
+                wtq = (weight.t().contiguous().float() * inv_sw).clamp(-OCP_E4M3_MAX, OCP_E4M3_MAX).to(OCP_FP8_FWD_DTYPE)
+                dx_2d = _call_scaled_mm(dyq, wtq.t(), scale_a=s_dy, scale_b=sw, out_dtype=torch.bfloat16)
+                dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
+            dw = None
+            if ctx.needs_input_grad[1]:
+                assert dyq is not None and s_dy is not None
+                dytq = dyq.t().contiguous()
+                xtq = xq.t().contiguous()
+                dw_raw = _call_scaled_mm(dytq, xtq.t(), scale_a=s_dy, scale_b=sx, out_dtype=torch.bfloat16)
+                dw = dw_raw.to(weight.dtype)
 
         db = None
         if ctx.has_bias and ctx.needs_input_grad[2]:
