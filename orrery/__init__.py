@@ -39,7 +39,12 @@ if TYPE_CHECKING:
         core_parameters,
         newton_schulz_5,
     )
-    from .sparseloco import SparseLoCoCoordinator, SparseLoCoWorker
+    from .sparseloco import (
+        AsymmetricDiLoCoCoordinator,
+        AsymmetricDiLoCoWorker,
+        SparseLoCoCoordinator,
+        SparseLoCoWorker,
+    )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "OrreryConfig": (".configuration_orrery", "OrreryConfig"),
@@ -52,6 +57,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_fused_adamw_with_sparse_engram": (".muon", "build_fused_adamw_with_sparse_engram"),
     "core_parameters": (".muon", "core_parameters"),
     "newton_schulz_5": (".muon", "newton_schulz_5"),
+    "AsymmetricDiLoCoCoordinator": (".sparseloco", "AsymmetricDiLoCoCoordinator"),
+    "AsymmetricDiLoCoWorker": (".sparseloco", "AsymmetricDiLoCoWorker"),
     "SparseLoCoCoordinator": (".sparseloco", "SparseLoCoCoordinator"),
     "SparseLoCoWorker": (".sparseloco", "SparseLoCoWorker"),
 }

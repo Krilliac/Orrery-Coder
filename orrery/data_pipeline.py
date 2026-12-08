@@ -2198,6 +2198,56 @@ def apply_fim_row(
     return out
 
 
+def normalize_worker_weights(worker_weights: Sequence[float], world_size: int) -> tuple[float, ...]:
+    """Validate and normalize per-rank shard weights to sum to 1.0."""
+    if isinstance(worker_weights, (str, bytes)):
+        raise ValueError(f"worker_weights must be a sequence of numbers, got {type(worker_weights).__name__}")
+    raw = list(worker_weights)
+    if len(raw) != int(world_size):
+        raise ValueError(
+            f"worker_weights has {len(raw)} entries for world_size={world_size} (must provide one positive weight per rank)"
+        )
+    vals: list[float] = []
+    for i, item in enumerate(raw):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"worker_weights[{i}] must be a finite positive number, got {item!r}")
+        fval = float(item)
+        if not (math.isfinite(fval) and fval > 0.0):
+            raise ValueError(f"worker_weights[{i}] must be a finite positive number, got {item!r}")
+        vals.append(fval)
+    total = math.fsum(vals)
+    return tuple(v / total for v in vals)
+
+
+def compute_worker_shard_bounds(
+    total_tokens: int,
+    worker_rank: int,
+    world_size: int,
+    worker_weights: Sequence[float] | None = None,
+) -> tuple[int, int]:
+    """Return disjoint contiguous ``[start, end)`` token bounds for ``worker_rank`` of ``world_size``.
+
+    When ``worker_weights`` is ``None``, splits ``[0, total_tokens)`` evenly (identical to the legacy formula).
+    When ``worker_weights`` is given, partitions ``[0, total_tokens)`` in proportion to the normalized weights
+    with zero overlap and zero dropped tokens across ranks ``0..world_size-1``.
+    """
+    if worker_weights is None:
+        base = total_tokens // world_size
+        rem = total_tokens % world_size
+        start = worker_rank * base + min(worker_rank, rem)
+        end = start + base + (1 if worker_rank < rem else 0)
+        return start, end
+    norm = normalize_worker_weights(worker_weights, world_size)
+    bounds = [0]
+    cum = 0.0
+    for r in range(world_size - 1):
+        cum += norm[r]
+        pos = int(round(total_tokens * cum))
+        bounds.append(max(bounds[-1], min(total_tokens, pos)))
+    bounds.append(total_tokens)
+    return bounds[worker_rank], bounds[worker_rank + 1]
+
+
 class PinnedShardLoader:
     """Memory-mapped uint16 shard loader with disjoint worker partitioning, pinned ring H2D, and exact resume.
 
@@ -2275,6 +2325,7 @@ class PinnedShardLoader:
         pack_mode: str = "concat",
         pack_buffer_docs: int = 8192,
         pad_id: int = 0,
+        worker_weights: Sequence[float] | None = None,
     ) -> None:
         if seq_len < 1:
             raise ValueError(f"seq_len must be >= 1, got {seq_len}")
@@ -2333,6 +2384,9 @@ class PinnedShardLoader:
                 f"worker_rank must satisfy 0 <= worker_rank < world_size, "
                 f"got worker_rank={worker_rank}, world_size={world_size}"
             )
+        norm_worker_weights = (
+            normalize_worker_weights(worker_weights, world_size) if worker_weights is not None else None
+        )
         if ring_size < 1:
             raise ValueError(f"ring_size must be >= 1, got {ring_size}")
         if int(epoch_seed) < 0:
@@ -2387,11 +2441,11 @@ class PinnedShardLoader:
                 self._bounds.append(self._bounds[-1] + size)
             self.total_tokens = self._bounds[-1]
 
-            # Contiguous balanced disjoint partitioning across [0, total_tokens)
-            base = self.total_tokens // world_size
-            rem = self.total_tokens % world_size
-            self.shard_start = worker_rank * base + min(worker_rank, rem)
-            self.shard_end = self.shard_start + base + (1 if worker_rank < rem else 0)
+            # Contiguous disjoint partitioning across [0, total_tokens) (balanced when worker_weights is None,
+            # proportional to worker_weights for heterogeneous-speed workers such as Asymmetric DiLoCo).
+            self.shard_start, self.shard_end = compute_worker_shard_bounds(
+                self.total_tokens, worker_rank, world_size, norm_worker_weights
+            )
             self.shard_len = self.shard_end - self.shard_start
 
             if batch_size * seq_len > self.shard_len:
@@ -2420,6 +2474,7 @@ class PinnedShardLoader:
         self.batch_size = int(batch_size)
         self.worker_rank = int(worker_rank)
         self.world_size = int(world_size)
+        self.worker_weights: tuple[float, ...] | None = norm_worker_weights
         self.ring_size = int(ring_size)
         self.pin_memory = bool(pin_memory)
         self.allow_epochs = bool(allow_epochs)
@@ -3004,6 +3059,8 @@ class PinnedShardLoader:
             "tokens_yielded": self._tokens_yielded,
         }
         # Extra keys only when a v2 feature is on, so states with every flag off are unchanged.
+        if self.worker_weights is not None:
+            state["worker_weights"] = [round(float(w), 12) for w in self.worker_weights]
         if self.randomize_first_epoch:
             state["randomize_first_epoch"] = True
         if self.doc_shuffle:
@@ -3053,6 +3110,24 @@ class PinnedShardLoader:
                 f"checkpoint=(rank={saved_rank}, world={saved_world}), "
                 f"current=(rank={self.worker_rank}, world={self.world_size})"
             )
+        cur_weights = [round(float(w), 12) for w in self.worker_weights] if self.worker_weights is not None else None
+        saved_weights = state.get("worker_weights")
+        if saved_weights is not None:
+            if not isinstance(saved_weights, list):
+                raise ValueError(f"Saved worker_weights must be a list, got {type(saved_weights).__name__}")
+            saved_weights = [round(float(w), 12) for w in saved_weights]
+        if saved_weights != cur_weights:
+            raise ValueError(
+                f"Worker weight split mismatch on loader restore: "
+                f"checkpoint={saved_weights}, current={cur_weights}"
+            )
+        if "shard_start" in state and "shard_end" in state:
+            if int(state["shard_start"]) != self.shard_start or int(state["shard_end"]) != self.shard_end:
+                raise ValueError(
+                    f"Worker shard slice mismatch on loader restore: "
+                    f"checkpoint=[{state['shard_start']}, {state['shard_end']}), "
+                    f"current=[{self.shard_start}, {self.shard_end})"
+                )
 
         if "cursor" not in state or "epoch" not in state:
             raise ValueError(f"Loader state_dict missing required 'cursor' or 'epoch' keys: {sorted(state)}")
