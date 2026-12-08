@@ -223,9 +223,9 @@ def test_spdx_line_pattern_is_built_from_the_cap_constant_f166():
     assert "{_SPDX_LINE_MAX}" in line and not re.search(r"\{1,\d+\}", line)
 
 
-def test_gate_version_is_1_5_1():
+def test_gate_version_is_1_5_2():
     import import_external
-    assert import_external.GATE_VERSION == "import-gate-1.5.1"
+    assert import_external.GATE_VERSION == "import-gate-1.5.2"
 
 
 # =====================================================================================================================

@@ -5,7 +5,7 @@ filters, dedup digest, decontaminator, shard writers) are imported read-only thr
 """
 from __future__ import annotations
 
-GATE_VERSION = "import-gate-1.5.1"
+GATE_VERSION = "import-gate-1.5.2"
 
 # Stable bit positions: the index of a gate id in this tuple is its bit in gates_evaluated / pass_bits.
 GATE_IDS: tuple[str, ...] = (
