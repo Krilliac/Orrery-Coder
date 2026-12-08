@@ -80,7 +80,7 @@ All three training targets were pushed iteratively until proven diminishing retu
   - `flex` intra-doc attention is **4.7–11.8× faster** than MATH SDPA (`1,060 MiB/L -> 10–20 MiB/L`).
   - `hipBLASLt + TunableOp` is **3.0–3.3× faster** on `dW` GEMMs (`19–22 -> 68–72 TFLOPS`). Always pre-tune once and run steady workloads with `PYTORCH_TUNABLEOP_TUNING=0`.
   - Keep `--muon-ns-mode standard --no-batched-ns --compile-ns` on `gfx1200` (with pre-tuned CSV, `standard` NS5 took `1,106 ms` vs `gram` `2,102 ms` / `turbo4` `1,823 ms`).
-  - Skip Liger CE on ROCm (`prefer_liger=False`); use `_chunked_lm_loss` (`chunk=1024` with pre-tuned CSV, or `chunk=512` once re-tuned). Leave `--rocm-fused-ops` off when `--compile-mode blocks` is active (`Inductor` fused blocks beat standalone `.hsaco` ops `671 ms` vs `722 ms`).
+  - Skip Liger CE on ROCm (`prefer_liger=False`); `orrery/modeling_orrery.py` (`_chunked_lm_loss`) caps native ROCm CE chunk size at `DEFAULT_ROCM_CE_CHUNK_SIZE = 512` (32 MiB per chunk to fit RDNA4's 32 MB Infinity Cache). Verified Node1 `tunableop_gfx12000.csv` `[M]`: all 3 main `M=512` CE GEMMs (`tn_32768_512_2048`, `nn_2048_512_32768`, `nt_2048_32768_512`) plus forward tail `tn_32768_511_2048` ARE tuned, while tail backward `nn_2048_511_32768` and `nt_2048_32768_511` (hit once per `B=2×L=2048` shifted microbatch `4,095 = 7×512 + 511`) are queued for the next idle Node1 retune. Leave `--rocm-fused-ops` off when `--compile-mode blocks` is active (`Inductor` fused blocks beat standalone `.hsaco` ops `671 ms` vs `722 ms`).
   - Set `PYTORCH_HIP_ALLOC_CONF=expandable_segments:True` (`-157 MiB` fragmentation) and `autocast_cache_enabled=False`.
 
 | Run ID | Config Summary (`96c0000`, `bad_grads=0`) | `32k/step` `tok/s` `[M]` | `65k/step` `tok/s` `[M]` | `131k/step` `tok/s` `[M]` | Peak VRAM | Notes |
@@ -116,6 +116,7 @@ Verified on real `pretrain_shards_ml_v4` (`B=4, ga=4`, `seq_len=2048`, `6,553,60
   - **Result:** Completed all **`3/3` sync rounds** (`version 0 -> 1 -> 2 -> 3`, `remote_participated=True`, `dense_int4` push + `int4_g64` pull = `515,076,172 B` / `491.2 MiB` @ **`3.76×` compression**), finite converging loss (`10.7989 -> 7.5949`, step-15 `val_loss=8.2273 / val_bpb=3.3734`), clean `training_complete=True` broadcast, coordinator peak VRAM `12,654.9 MiB` alloc.
   - **Operational sizing note:** In the tiny `H=5` smoke test, `apply_ms` measured `39.0–45.2 s` (dominated by waiting for the slow worker's cold compile/step barrier + CPU INT4 pack/unpack). In production (`H=50` at `131k/step` = `~7.6 min/round` with `SYNC_SOON` pre-signaling and async pull TX), Node1 finishes its final step before Main hits step `H`, bounding sync overhead to **`~1.5–4%`**.
   - **Required pre-production gate:** Before committing to a multi-day 2-GPU 1B run, run the 2-seed 150M equal-wall-clock ladder (`orrery-zero/ladder/rungs_r1_diloco.json`, MuLoCo Table-14 HPs `H=50, outer_lr=0.85, mu=0.65`, `dense_int4`, `push_ef=False`) and confirm `eta >= 0.96`.
+- **Live 1B Steady Coordinator-Committed Receipt (`f4a0a80`):** **`17,191.9 tok/s [M]`** steady coordinator-committed throughput over `v16 -> v18` (`dt=1,014.0 s`, `0` heartbeat drops under the `30.0 s` bound, `val_bpb=1.1098` at `step 750`).
 
 ---
 

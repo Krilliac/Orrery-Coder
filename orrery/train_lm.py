@@ -2900,12 +2900,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--optim-state-dtype",
-        choices=["fp32", "bf16"],
+        choices=["fp32", "bf16", "int8"],
         default="fp32",
         help="Storage dtype of the Muon momentum, the NorMuon second moment and the AdamW moments of the dense "
-        "non-Muon parameters (--optimizer muon). bf16 halves that state (zero-core-1b-gqa: 4.14 GB -> 2.07 GB, i.e. "
-        "Muon momentum 3.6 -> 1.8 GB plus embedding/norm Adam 0.54 -> 0.27 GB) and is "
-        "written back by stochastic rounding; the update math stays fp32. Sparse Engram tables stay fp32",
+        "non-Muon parameters (--optimizer muon). bf16 halves that state (zero-core-1b-gqa: 4.14 GB -> 2.07 GB) "
+        "via stochastic rounding; int8 stores eligible 2D Muon momentum buffers as blockwise INT8 (default block "
+        "size 2048, ~75%% reduction vs fp32) while keeping AdamW/small params in fp32 and update math in fp32. "
+        "Sparse Engram tables stay fp32",
+    )
+    parser.add_argument(
+        "--muon-int8-block-size",
+        type=int,
+        default=2048,
+        help="Block size for --optim-state-dtype int8 blockwise Muon momentum quantization (default: 2048)",
     )
     parser.add_argument(
         "--z-loss-coef",
@@ -2952,6 +2959,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["rowwise", "tensorwise"],
         default="rowwise",
         help="Scaling recipe for --ocp-fp8-linear (default: rowwise)",
+    )
+    parser.add_argument(
+        "--ocp-fp8-cache-weight-scales",
+        action="store_true",
+        help="Tier-B (COAT App. G.5): cache unchanged FP8 weight scales across gradient-accumulation microbatches "
+        "keyed by explicit weight generation (invalidated on optimizer.step, DiLoCo/SNOO updates, resume, and "
+        "precision transitions; ~0 VRAM overhead; requires --ocp-fp8-linear; default off)",
     )
     parser.add_argument(
         "--fp8-decay-to-bf16-frac",
@@ -3655,6 +3669,10 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         problems.append("--ocp-fp8-linear and --fp8 (TorchAO) are mutually exclusive")
     if lp_opts["ocp_fp8_recipe"] not in ("rowwise", "tensorwise"):
         problems.append(f"--ocp-fp8-recipe must be 'rowwise' or 'tensorwise', got {lp_opts['ocp_fp8_recipe']!r}")
+    if bool(getattr(args, "ocp_fp8_cache_weight_scales", False)) and not lp_opts["ocp_fp8_linear"]:
+        problems.append("--ocp-fp8-cache-weight-scales requires --ocp-fp8-linear")
+    if int(getattr(args, "muon_int8_block_size", 2048)) < 1:
+        problems.append(f"--muon-int8-block-size must be >= 1, got {getattr(args, 'muon_int8_block_size', 2048)}")
     if not (math.isfinite(lp_opts["fp8_decay_to_bf16_frac"]) and 0.0 <= lp_opts["fp8_decay_to_bf16_frac"] <= 1.0):
         problems.append(f"--fp8-decay-to-bf16-frac must be in [0, 1], got {lp_opts['fp8_decay_to_bf16_frac']}")
     elif lp_opts["fp8_decay_to_bf16_frac"] > 0.0 and not lp_opts["ocp_fp8_linear"]:
@@ -4554,7 +4572,7 @@ def _main_body(
     )
     ocp_fp8_converted = 0
     ocp_fp8_currently_enabled = False
-    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = None
+    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = None
     sr_bf16_report: dict[str, Any] | None = None
 
     fp8_converted = 0
@@ -4562,17 +4580,25 @@ def _main_body(
         fp8_converted = maybe_enable_fp8(model, strict=not args.allow_fp8_fallback)
     if lowprec_opts["ocp_fp8_linear"]:
         from orrery.lowprec_training import (
+            bump_ocp_fp8_weight_generation,
             convert_to_ocp_fp8_linear,
             ocp_fp8_should_decay,
             ocp_fp8_should_decay_tokens,
             set_ocp_fp8_enabled,
         )
 
-        ocp_fp8_converted = convert_to_ocp_fp8_linear(model, recipe=lowprec_opts["ocp_fp8_recipe"], strict=True)
+        cache_w_scales = bool(getattr(args, "ocp_fp8_cache_weight_scales", False))
+        ocp_fp8_converted = convert_to_ocp_fp8_linear(
+            model,
+            recipe=lowprec_opts["ocp_fp8_recipe"],
+            cache_weight_scales=cache_w_scales,
+            strict=True,
+        )
         ocp_fp8_currently_enabled = ocp_fp8_converted > 0
         print(
             f"OCP FP8 linear active: {ocp_fp8_currently_enabled} "
             f"({ocp_fp8_converted} modules converted, recipe={lowprec_opts['ocp_fp8_recipe']}, "
+            f"cache_weight_scales={cache_w_scales}, "
             f"decay_to_bf16_frac={lowprec_opts['fp8_decay_to_bf16_frac']})",
             flush=True,
         )
@@ -4689,6 +4715,7 @@ def _main_body(
             ns_mode=str(getattr(args, "muon_ns_mode", "standard")),
             sr_weights=lowprec_opts["sr_bf16_weights"],
             samuon_rho=lowprec_opts["samuon_rho"],
+            int8_block_size=int(getattr(args, "muon_int8_block_size", 2048)),
             **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
     else:
@@ -5215,6 +5242,8 @@ def _main_body(
                 f"step={start_step}, tokens_seen={tokens_seen:,}",
                 flush=True,
             )
+            if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
+                bump_ocp_fp8_weight_generation(model)
             if (
                 getattr(args, "diloco_role", None) is None
                 and ocp_fp8_converted > 0
@@ -5365,6 +5394,8 @@ def _main_body(
                 if isinstance(saved_worker_state, dict):
                     diloco_worker.load_state_dict(saved_worker_state)
                 join_info = diloco_worker.connect_and_pull(model)
+                if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
+                    bump_ocp_fp8_weight_generation(model)
                 if (
                     diloco_worker.fp8_decay_active
                     and ocp_fp8_converted > 0
@@ -6186,6 +6217,8 @@ def _main_body(
                         snoo_rec = snoo.step(model)
                         if snoo_rec is not None and is_main_process:
                             _log_event("snoo", step=step + 1, tokens=tokens_seen, **snoo_rec)
+                    if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
+                        bump_ocp_fp8_weight_generation(model)
                 # The new weights, step number, counters and loader cursor become the step boundary together. The
                 # state stays checkpoint-ineligible (still "inside the optimizer step") until all of them are
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.
@@ -6253,6 +6286,8 @@ def _main_body(
                                 remote_wait_s=float(args.diloco_sync_timeout),
                                 is_final=is_final_step,
                             )
+                            if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
+                                bump_ocp_fp8_weight_generation(model)
                             if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                                 unwrap_model(model).model.engram.place_table_on_cpu()
                             if float(args.diloco_mom_damp) < 1.0:
@@ -6346,6 +6381,8 @@ def _main_body(
                                     sync_rec["reconnected"] = True
                                     worker_sync_done = True
                             if worker_sync_done:
+                                if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
+                                    bump_ocp_fp8_weight_generation(model)
                                 if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                                     unwrap_model(model).model.engram.place_table_on_cpu()
                                 if float(args.diloco_mom_damp) < 1.0:

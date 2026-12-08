@@ -244,17 +244,60 @@ def sr_weight_update_(
 # --------------------------------------------------------------------------------------------------------------
 # Pillar 2: Compiled OCP FP8 Linear (e4m3fn + e5m2 via torch._scaled_mm) + Late BF16 Decay
 # --------------------------------------------------------------------------------------------------------------
+def _compute_fp8_weight_scale(
+    x: torch.Tensor,
+    recipe: str,
+    fp8_dtype: torch.dtype = OCP_FP8_FWD_DTYPE,
+    fp8_max: float = OCP_E4M3_MAX,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute OCP FP8 quantization ``(scale, inv_scale)`` for ``tensorwise`` or ``rowwise``."""
+    assert_ocp_fp8_dtype(fp8_dtype)
+    if recipe == "rowwise":
+        amax = x.detach().abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp(min=1e-12)
+        scale = amax / fp8_max
+        inv_scale = fp8_max / amax
+        return scale, inv_scale
+    if recipe == "tensorwise":
+        amax = x.detach().abs().amax().to(torch.float32).clamp(min=1e-12)
+        scale = (amax / fp8_max).reshape(())
+        inv_scale = (fp8_max / amax).reshape(())
+        return scale, inv_scale
+    raise ValueError(f"ocp_fp8_recipe must be one of {OCP_FP8_RECIPES}, got {recipe!r}")
+
+
+def _quantize_fp8_tensorwise_with_scale(
+    x: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    fp8_max: float,
+    scale: torch.Tensor,
+    inv_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert_ocp_fp8_dtype(fp8_dtype)
+    inv = (1.0 / scale) if inv_scale is None else inv_scale
+    q = (x.to(torch.float32) * inv).clamp(-fp8_max, fp8_max).to(fp8_dtype)
+    return q, scale
+
+
+def _quantize_fp8_rowwise_with_scale(
+    x_2d: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    fp8_max: float,
+    scale: torch.Tensor,
+    inv_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert_ocp_fp8_dtype(fp8_dtype)
+    inv = (1.0 / scale) if inv_scale is None else inv_scale
+    q = (x_2d.to(torch.float32) * inv).clamp(-fp8_max, fp8_max).to(fp8_dtype)
+    return q, scale
+
+
 def _quantize_fp8_tensorwise(
     x: torch.Tensor,
     fp8_dtype: torch.dtype,
     fp8_max: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    assert_ocp_fp8_dtype(fp8_dtype)
-    amax = x.detach().abs().amax().to(torch.float32).clamp(min=1e-12)
-    scale = (amax / fp8_max).reshape(())
-    inv_scale = fp8_max / amax
-    q = (x.to(torch.float32) * inv_scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
-    return q, scale
+    scale, inv_scale = _compute_fp8_weight_scale(x, "tensorwise", fp8_dtype, fp8_max)
+    return _quantize_fp8_tensorwise_with_scale(x, fp8_dtype, fp8_max, scale, inv_scale)
 
 
 def _quantize_fp8_rowwise(
@@ -262,12 +305,77 @@ def _quantize_fp8_rowwise(
     fp8_dtype: torch.dtype,
     fp8_max: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    assert_ocp_fp8_dtype(fp8_dtype)
-    amax = x_2d.detach().abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp(min=1e-12)
-    scale = amax / fp8_max
-    inv_scale = fp8_max / amax
-    q = (x_2d.to(torch.float32) * inv_scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
-    return q, scale
+    scale, inv_scale = _compute_fp8_weight_scale(x_2d, "rowwise", fp8_dtype, fp8_max)
+    return _quantize_fp8_rowwise_with_scale(x_2d, fp8_dtype, fp8_max, scale, inv_scale)
+
+
+class OcpFP8WeightScaleCache:
+    """Lightweight per-layer FP8 weight-scale cache across gradient accumulation microbatches.
+
+    Reference: COAT Appendix G.5 (arXiv:2410.19313v2). Stores only float32 scale tensors (scalar
+    for ``tensorwise``; ``[out, 1]`` for ``rowwise``) — never persistent FP8 weight payloads.
+    Cache hits require an exact key match on
+    ``(id(weight), recipe, weight.dtype, weight.shape, weight.device, weight_generation)`` so
+    in-place weight updates (``optimizer.step()``, DiLoCo pulls, checkpoint loads, precision
+    toggles) invalidate stale scales deterministically.
+    """
+
+    __slots__ = (
+        "weight_generation",
+        "hits",
+        "misses",
+        "invalidations",
+        "cached_sw",
+        "cached_inv_sw",
+        "cached_key",
+    )
+
+    def __init__(self) -> None:
+        self.weight_generation: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
+        self.invalidations: int = 0
+        self.cached_sw: torch.Tensor | None = None
+        self.cached_inv_sw: torch.Tensor | None = None
+        self.cached_key: tuple[int, str, torch.dtype, torch.Size, torch.device, int] | None = None
+
+    def make_key(
+        self,
+        weight: torch.Tensor,
+        recipe: str,
+    ) -> tuple[int, str, torch.dtype, torch.Size, torch.device, int]:
+        return (id(weight), recipe, weight.dtype, weight.shape, weight.device, self.weight_generation)
+
+    def invalidate(self, *, bump_generation: bool = True) -> int:
+        if bump_generation:
+            self.weight_generation += 1
+        self.cached_sw = None
+        self.cached_inv_sw = None
+        self.cached_key = None
+        self.invalidations += 1
+        return self.weight_generation
+
+    def get_or_compute(
+        self,
+        weight: torch.Tensor,
+        recipe: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if recipe not in OCP_FP8_RECIPES:
+            raise ValueError(f"ocp_fp8_recipe must be one of {OCP_FP8_RECIPES}, got {recipe!r}")
+        is_compiling = torch.compiler.is_compiling()
+        key = self.make_key(weight, recipe)
+        if self.cached_sw is not None and self.cached_inv_sw is not None and self.cached_key == key:
+            if not is_compiling:
+                self.hits += 1
+            return self.cached_sw, self.cached_inv_sw
+        w_2d = weight if weight.ndim == 2 else weight.reshape(-1, weight.shape[-1])
+        sw, inv_sw = _compute_fp8_weight_scale(w_2d, recipe, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
+        if not is_compiling:
+            self.misses += 1
+            self.cached_sw = sw
+            self.cached_inv_sw = inv_sw
+            self.cached_key = key
+        return sw, inv_sw
 
 
 def _can_use_hardware_fp8(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -319,6 +427,8 @@ class _OcpFP8LinearFn(torch.autograd.Function):
         weight: torch.Tensor,
         bias: torch.Tensor | None,
         recipe: str,
+        cached_sw: torch.Tensor | None = None,
+        cached_inv_sw: torch.Tensor | None = None,
     ) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
@@ -327,11 +437,21 @@ class _OcpFP8LinearFn(torch.autograd.Function):
 
         if rowwise:
             xq, sx = _quantize_fp8_rowwise(x_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
-            wq, sw = _quantize_fp8_rowwise(w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
+            if cached_sw is not None:
+                wq, sw = _quantize_fp8_rowwise_with_scale(
+                    w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX, cached_sw, cached_inv_sw
+                )
+            else:
+                wq, sw = _quantize_fp8_rowwise(w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
             sb = sw.t()
         else:
             xq, sx = _quantize_fp8_tensorwise(x_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
-            wq, sw = _quantize_fp8_tensorwise(w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
+            if cached_sw is not None:
+                wq, sw = _quantize_fp8_tensorwise_with_scale(
+                    w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX, cached_sw, cached_inv_sw
+                )
+            else:
+                wq, sw = _quantize_fp8_tensorwise(w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
             sb = sw
 
         y_2d = _call_scaled_mm(xq, wq.t(), scale_a=sx, scale_b=sb, out_dtype=torch.bfloat16)
@@ -403,7 +523,7 @@ class _OcpFP8LinearFn(torch.autograd.Function):
         if ctx.has_bias and ctx.needs_input_grad[2]:
             db = dy_2d.float().sum(dim=0).to(ctx.bias_dtype)
 
-        return dx, dw, db, None
+        return dx, dw, db, None, None, None
 
 
 def ocp_fp8_linear(
@@ -412,12 +532,14 @@ def ocp_fp8_linear(
     bias: torch.Tensor | None = None,
     *,
     recipe: str = "rowwise",
+    cached_sw: torch.Tensor | None = None,
+    cached_inv_sw: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute an OCP FP8 linear layer on CUDA/ROCm or fall back cleanly to pure BF16 on CPU."""
     if recipe not in OCP_FP8_RECIPES:
         raise ValueError(f"ocp_fp8_recipe must be one of {OCP_FP8_RECIPES}, got {recipe!r}")
     if _can_use_hardware_fp8(x, weight):
-        return _OcpFP8LinearFn.apply(x, weight, bias, recipe)
+        return _OcpFP8LinearFn.apply(x, weight, bias, recipe, cached_sw, cached_inv_sw)
     # Pure-BF16 CPU (or non-16-aligned edge-batch) fallback
     b_bf16 = bias.to(torch.bfloat16) if bias is not None else None
     y = F.linear(x.to(torch.bfloat16), weight.to(torch.bfloat16), b_bf16)
@@ -443,6 +565,7 @@ class OrreryFP8Linear(nn.Linear):
         *,
         recipe: str = "rowwise",
         fp8_enabled: bool = True,
+        cache_weight_scales: bool = False,
         device=None,
         dtype=None,
     ) -> None:
@@ -451,6 +574,24 @@ class OrreryFP8Linear(nn.Linear):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
         self.fp8_recipe: str = str(recipe)
         self.fp8_enabled: bool = bool(fp8_enabled)
+        self.cache_weight_scales: bool = bool(cache_weight_scales)
+        self._weight_scale_cache: OcpFP8WeightScaleCache = OcpFP8WeightScaleCache()
+
+    @property
+    def weight_generation(self) -> int:
+        return self._weight_scale_cache.weight_generation
+
+    @property
+    def _cached_sw(self) -> torch.Tensor | None:
+        return self._weight_scale_cache.cached_sw
+
+    @property
+    def _cached_gen(self) -> int:
+        return self._weight_scale_cache.weight_generation
+
+    @property
+    def _cached_key(self) -> tuple[int, str, torch.dtype, torch.Size, torch.device, int] | None:
+        return self._weight_scale_cache.cached_key
 
     @classmethod
     def from_linear(
@@ -459,6 +600,7 @@ class OrreryFP8Linear(nn.Linear):
         *,
         recipe: str = "rowwise",
         fp8_enabled: bool = True,
+        cache_weight_scales: bool = False,
     ) -> "OrreryFP8Linear":
         """Wrap an existing ``nn.Linear`` in-place with zero parameter allocation or copy."""
         mod = cls(
@@ -467,11 +609,25 @@ class OrreryFP8Linear(nn.Linear):
             bias=linear.bias is not None,
             recipe=recipe,
             fp8_enabled=fp8_enabled,
+            cache_weight_scales=cache_weight_scales,
             device="meta",
         )
         mod.weight = linear.weight
         mod.bias = linear.bias
         return mod
+
+    def compute_or_get_weight_scale(
+        self,
+        *,
+        return_inv: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Compute or retrieve the cached FP8 weight scale (CPU/GPU compatible for testing & GA reuse)."""
+        if self.cache_weight_scales:
+            sw, inv_sw = self._weight_scale_cache.get_or_compute(self.weight, self.fp8_recipe)
+        else:
+            w_2d = self.weight if self.weight.ndim == 2 else self.weight.reshape(-1, self.weight.shape[-1])
+            sw, inv_sw = _compute_fp8_weight_scale(w_2d, self.fp8_recipe, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
+        return (sw, inv_sw) if return_inv else sw
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if not self.fp8_enabled:
@@ -479,12 +635,23 @@ class OrreryFP8Linear(nn.Linear):
                 b = self.bias.to(self.weight.dtype) if self.bias is not None else None
                 return F.linear(input.to(self.weight.dtype), self.weight, b).to(input.dtype)
             return F.linear(input, self.weight, self.bias)
-        return ocp_fp8_linear(input, self.weight, self.bias, recipe=self.fp8_recipe)
+        cached_sw: torch.Tensor | None = None
+        cached_inv_sw: torch.Tensor | None = None
+        if self.cache_weight_scales and _can_use_hardware_fp8(input, self.weight):
+            cached_sw, cached_inv_sw = self._weight_scale_cache.get_or_compute(self.weight, self.fp8_recipe)
+        return ocp_fp8_linear(
+            input,
+            self.weight,
+            self.bias,
+            recipe=self.fp8_recipe,
+            cached_sw=cached_sw,
+            cached_inv_sw=cached_inv_sw,
+        )
 
     def extra_repr(self) -> str:
         return (
             f"{super().extra_repr()}, ocp_fp8_recipe={self.fp8_recipe!r}, "
-            f"fp8_enabled={self.fp8_enabled}"
+            f"fp8_enabled={self.fp8_enabled}, cache_weight_scales={self.cache_weight_scales}"
         )
 
 
@@ -516,6 +683,7 @@ def convert_to_ocp_fp8_linear(
     recipe: str = "rowwise",
     min_dim: int | None = None,
     strict: bool = True,
+    cache_weight_scales: bool = False,
 ) -> int:
     """Replace eligible 2D hidden ``nn.Linear`` modules in-place with ``OrreryFP8Linear``."""
     if recipe not in OCP_FP8_RECIPES:
@@ -535,8 +703,53 @@ def convert_to_ocp_fp8_linear(
     for fqn, mod in targets:
         parent_name, _, child_name = fqn.rpartition(".")
         parent = model.get_submodule(parent_name) if parent_name else model
-        setattr(parent, child_name, OrreryFP8Linear.from_linear(mod, recipe=recipe, fp8_enabled=True))
+        setattr(
+            parent,
+            child_name,
+            OrreryFP8Linear.from_linear(
+                mod,
+                recipe=recipe,
+                fp8_enabled=True,
+                cache_weight_scales=cache_weight_scales,
+            ),
+        )
     return len(targets)
+
+
+def bump_ocp_fp8_weight_generation(model: nn.Module) -> int:
+    """Increment ``weight_generation`` and drop cached weight scales on all ``OrreryFP8Linear`` modules."""
+    count = 0
+    for mod in model.modules():
+        if getattr(mod, "_is_orrery_ocp_fp8_linear", False):
+            mod._weight_scale_cache.invalidate(bump_generation=True)
+            count += 1
+    return count
+
+
+def invalidate_ocp_fp8_weight_scale_cache(model: nn.Module) -> int:
+    """Clear cached FP8 weight scales and bump generation on all ``OrreryFP8Linear`` modules."""
+    return bump_ocp_fp8_weight_generation(model)
+
+
+def get_ocp_fp8_weight_scale_cache_stats(model: nn.Module) -> dict[str, int]:
+    """Return aggregate ``{"hits", "misses", "invalidations", "modules"}`` across ``OrreryFP8Linear`` layers."""
+    hits = 0
+    misses = 0
+    invalidations = 0
+    modules = 0
+    for mod in model.modules():
+        if getattr(mod, "_is_orrery_ocp_fp8_linear", False):
+            cache = mod._weight_scale_cache
+            hits += int(cache.hits)
+            misses += int(cache.misses)
+            invalidations += int(cache.invalidations)
+            modules += 1
+    return {
+        "hits": hits,
+        "misses": misses,
+        "invalidations": invalidations,
+        "modules": modules,
+    }
 
 
 def set_ocp_fp8_enabled(model: nn.Module, enabled: bool) -> int:
@@ -545,6 +758,8 @@ def set_ocp_fp8_enabled(model: nn.Module, enabled: bool) -> int:
     flag = bool(enabled)
     for mod in model.modules():
         if getattr(mod, "_is_orrery_ocp_fp8_linear", False):
+            if mod.fp8_enabled != flag:
+                mod._weight_scale_cache.invalidate(bump_generation=True)
             mod.fp8_enabled = flag
             count += 1
     return count
