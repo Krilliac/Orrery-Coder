@@ -51,6 +51,17 @@ SKIP_BYPASS_BODIES = [
     '<license id="MIT">\nCopyright 2020 Acme - Not for commercial use\n' + MIT_TEXT + "\n</license>\n",
     '<license id="MIT">\nCopyright 2020 Acme, for internal evaluation only\n' + MIT_TEXT + "\n</license>\n",
     '<license id="MIT">\nSPDX-License-Identifier: Proprietary\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nSPDX-Restriction: Proprietary, internal use only\n' + MIT_TEXT + "\n</license>\n",
+    # Round-2: tolerated Cf word-join and inflected/unlisted restriction clauses on copyright line
+    '<license id="MIT">\nCopyright (c) 2020 Acme\u200bProprietary\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nCopyright (c) 2020 Acme\u00adProprietary\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nCopyright (c) 2020 Acme forbids sublicensing\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nCopyright (c) 2020 Acme prohibits patents\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nCopyright (c) 2020 Acme restricts trademarks\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nCopyright (c) 2020 Acme, subscription required\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nCopyright (c) 2020 Acme, royalty bearing\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nCopyright (c) 2020 Acme Forbids Sublicensing\n' + MIT_TEXT + "\n</license>\n",
+    '<license id="MIT">\nCopyright (c) 2020 Acme blocks forks\n' + MIT_TEXT + "\n</license>\n",
 ]
 
 
@@ -77,9 +88,25 @@ def test_python_string_copyright_restriction_quarantines():
     '// <license type="MIT">\n// Copyright (c) Acme. Proprietary. Do not redistribute.\n// </license>\nclass A {}\n',
     '/// <license name="MIT">\n/// Copyright (c) Acme. Proprietary. Do not redistribute.\nclass A {}\n',
     '/// <license name="MIT">\n/// Copyright (c) 2020 Acme\n///\nclass A {}\n',
+    # Unclosed <license id=...> followed by self-closing tag in _CODE_LANGS must not truncate body and KEEP
+    '/// <license id="MIT">\n/// <license/>\n/// Proprietary and confidential. Internal use only. Do not redistribute.\nclass A {}\n',
+    '/// <license id="MIT">\n' + "\n".join("/// " + ln for ln in MIT_TEXT.split("\n"))
+    + '\n/// <license/>\n/// Proprietary and confidential. Do not redistribute.\nclass A {}\n',
+    '/// <license id="MIT">\n/// <licenses/>\n/// Proprietary and confidential.\nclass A {}\n',
+    '/// <license id="MIT">\n/// <license xmlns="http://example.org"/>\n/// Proprietary and confidential.\nclass A {}\n',
 ])
 def test_csharp_copyright_restriction_quarantines(text):
     assert verdict(text, "csharp", SCAN_PINNED) == "QUARANTINE"
+
+
+@pytest.mark.parametrize("text,lang", [
+    ('s = """<license id="MIT"><license/>Proprietary and confidential. Internal use only."""\n', "python"),
+    ('/* <license id="MIT"><license/>Proprietary and confidential. Internal use only. */\nvar x = 1;\n', "javascript"),
+    ('<!-- <license id="MIT"><license/>Proprietary and confidential. Internal use only. -->\n<html></html>\n', "html"),
+    ('s = """<license id="MIT">' + " " * 2100 + 'Proprietary"""\n', "python"),
+])
+def test_unclosed_xml_followed_by_tag_or_padding_in_code_langs_quarantines(text, lang):
+    assert verdict(text, lang, SCAN_PINNED) == "QUARANTINE"
 
 
 def test_spdx_line_inside_license_body_still_drops_copyleft():
@@ -106,12 +133,22 @@ NON_LATIN_CASES = [
     ('<license id="MIT">\n' + MIT_TEXT + "\n\uff30\uff45\uff52\uff53\uff4f\uff4e\uff41\uff4c \uff55\uff53\uff45 \uff4f\uff4e\uff4c\uff59\uff0e\n</license>\n",
      "xml"),
     ("# License: MIT License \U000e004e\U000e0043\nx = 1\n", "python"),
+    ('# License: <a href="https://opensource.org/licenses/MIT">MIT</a> \uff30\uff52\uff4f\uff50\uff52\uff49\uff45\uff54\uff41\uff52\uff59\nx = 1\n',
+     "python"),
+    ('# License: <a href="https://opensource.org/licenses/MIT">MIT</a> \U000e004e\U000e0043\nx = 1\n', "python"),
+    ('# License: <a href="https://opensource.org/licenses/MIT">MIT</a> Personal use only\nx = 1\n', "python"),
+    ("# License: MIT compatible \U000e004e\U000e0043\nx = 1\n", "python"),
 ]
 
 
 @pytest.mark.parametrize("text,lang", NON_LATIN_CASES)
 def test_non_latin_and_unicode_restrictions_quarantine(text, lang):
     assert verdict(text, lang, SCAN_PINNED) == "QUARANTINE"
+
+
+def test_compat_remark_with_refused_cf_or_non_latin_never_keeps():
+    assert verdict("# License: GPL-compatible \U000e004e\U000e0043\nx = 1\n", "python", SCAN_PINNED) in ("DROP", "QUARANTINE")
+    assert verdict("# License: GPL-compatible \u7981\u6b62\u5546\u7528\nx = 1\n", "python", SCAN_PINNED) in ("DROP", "QUARANTINE")
 
 
 @pytest.mark.parametrize("value", [
@@ -140,6 +177,8 @@ def test_fullwidth_and_nbsp_handling_preserved():
     '<license id="MIT" note="Personal use only"></license>\n',
     '<license>MIT<!-- Personal use only --></license>\n',
     '<license><name>MIT</name><!-- Personal use only --></license>\n',
+    '<license><name>MIT</name><!-- &#31105;&#27490;&#21830;&#29992; --></license>\n',
+    '<license><name>MIT</name><!-- All rights reserved. Do not distribute or modify. --></license>\n',
     '<license id="MIT" xml:lang="Personal use only"/>\n',
     '<license type="expression" version="Personal use only">MIT</license>\n',
 ])
@@ -188,9 +227,23 @@ def test_unclosed_xml_element_1mb_is_fast_and_linear():
     ('<license xmlns="http://example.org" id="MIT"/>\n', "xml"),
     ('<license type="expression" version="1.0.0">MIT</license>\n', "xml"),
     ('<license id="MIT" xml:lang="en"/>\n', "xml"),
+    ('{"license": "<MIT>"}', "json"),
+    ("# License: <MIT>\nx = 1\n", "python"),
+    ('{"license": "<BSD-3-Clause>"}', "json"),
+    ('{"license": "<Apache-2.0>"}', "json"),
+    ('/// <license id="MIT">\n/// See LICENSE.md for details.\nclass A {}\n/// <license id="MIT"/>\n', "csharp"),
 ])
 def test_c5_controls_still_keep(text, lang):
     assert verdict(text, lang, SCAN_PINNED) == "KEEP"
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("<MIT>", "MIT"),
+    ("<BSD-3-Clause>", "BSD-3-Clause"),
+    ("<Apache-2.0>", "Apache-2.0"),
+])
+def test_angle_bracket_spdx_normalisation_preserved(raw, want):
+    assert normalise_licence_value(raw) == want
 
 
 def test_gate_version_is_1_5_2():
