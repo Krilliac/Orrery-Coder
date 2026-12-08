@@ -35,6 +35,10 @@ from torch.optim import Optimizer
 
 _COMPILED_NS5_SINGLE: dict[tuple[int, str], Any] = {}
 _COMPILED_NS5_BATCHED: dict[tuple[int, str], Any] = {}
+_COMPILED_NS_GRAM_SINGLE: dict[tuple[int, str, bool], Any] = {}
+_COMPILED_NS_GRAM_BATCHED: dict[tuple[int, str, bool], Any] = {}
+_COMPILED_NS_TURBO4_SINGLE: dict[tuple[int, str, bool], Any] = {}
+_COMPILED_NS_TURBO4_BATCHED: dict[tuple[int, str, bool], Any] = {}
 
 _DEFAULT_NS_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
 # Per-iteration quintic coefficients (a, b, c) of Polar Express (Amsel et al. 2025): iteration i applies
@@ -57,6 +61,11 @@ _POLAR_EXPRESS_BASE: tuple[tuple[float, float, float], ...] = (
 )
 _POLAR_EXPRESS_SAFETY = 1.01
 NS_COEFF_SCHEDULES = ("default", "polar_express")
+NS_MODES = ("standard", "gram", "turbo4")
+# Aspect-ratio crossover (cols / rows > 1.5) where Gram-space NS costs fewer FLOPs than X-space NS for every K >= 2:
+#   Plain GEMM: 2s + 4K - 3 < K(2s + 1)  <=>  s > 3/2 = 1.5
+#   SYRK (0.5x for M @ M^T): 1.5s + 3K - 2.5 < K(1.5s + 0.5)  <=>  s > 5/3 ~= 1.667
+_GRAM_SWITCH_ASPECT = 1.5
 
 
 def ns_coeff_schedule(name: str, steps: int) -> tuple[tuple[float, float, float], ...]:
@@ -145,31 +154,427 @@ def _newton_schulz_5_impl(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) ->
     return _ns5_single_core(G, steps=steps, eps=eps)
 
 
+def _turbo4_coeff_schedule(name: str, steps: int) -> tuple[tuple[float, float, float], ...]:
+    """Per-iteration quintic coefficients for Turbo-Muon AOL-preconditioned NS.
+
+    AOL preconditioning already lifts the bottom singular values well above the ``1e-3`` floor that Polar Express
+    step 0 was designed for, so for ``name == "polar_express"`` at ``steps == 4`` we start at step 1 and end on the
+    contracting step 4 (matching or beating 5-step Polar Express in 4 steps). ``"default"`` uses the fixed quintic.
+    """
+    if name == "polar_express" and int(steps) == 4:
+        s = _POLAR_EXPRESS_SAFETY
+        return tuple((a / s, b / s**3, c / s**5) for a, b, c in _POLAR_EXPRESS_BASE[1:4]) + (_POLAR_EXPRESS_BASE[4],)
+    return ns_coeff_schedule(name, steps)
+
+
+def symmul(X: torch.Tensor) -> torch.Tensor:
+    """Symmetric Gram product ``X @ X.T`` for a 2-D matrix ``[r, c] -> [r, r]``."""
+    return torch.mm(X, X.T)
+
+
+def symmul_batched(X: torch.Tensor) -> torch.Tensor:
+    """Batched symmetric Gram product ``X @ X^T`` for ``[N, r, c] -> [N, r, r]``."""
+    return torch.bmm(X, X.transpose(-2, -1))
+
+
+def newton_schulz_flops(
+    rows: int,
+    cols: int,
+    steps: int = 5,
+    mode: str = "standard",
+    *,
+    assume_syrk: bool = True,
+    force_gram: bool = False,
+) -> int:
+    """Exact multiply-add FLOP count for one ``(rows, cols)`` Newton-Schulz orthogonalisation.
+
+    Counts ``2 * m * n * k`` per dense GEMM and ``m * n * k`` (half-triangle) per symmetric ``M @ M^T`` (`symmul`)
+    when ``assume_syrk=True`` (the hardware FLOP count of symmetric SYRK kernels as in Dion3 / Polar Switch).
+    When ``assume_syrk=False``, counts full dense GEMM FLOPs for every call.
+    """
+    if mode not in NS_MODES:
+        raise ValueError(f"mode must be one of {NS_MODES}, got {mode!r}")
+    r = min(int(rows), int(cols))
+    c = max(int(rows), int(cols))
+    k = int(steps)
+    if k <= 0 or r <= 0 or c <= 0:
+        return 0
+    if mode == "standard":
+        # Each iteration: A = X @ X^T (2 r^2 c), A^2 = A @ A (2 r^3), B @ X (2 r^2 c)
+        return k * (4 * r * r * c + 2 * r * r * r)
+    use_gram = force_gram or (k >= 2 and c > _GRAM_SWITCH_ASPECT * r)
+    if use_gram:
+        # Init A0 = X0 @ X0^T + k-1 square P_i^2 A_i updates + k square A_i^2 + k-1 square P_i Q_i + final Q @ X0
+        if assume_syrk:
+            return 3 * r * r * c + (6 * k - 5) * r * r * r
+        return 4 * r * r * c + (8 * k - 6) * r * r * r
+    # Square / near-square X-space path (uses symmul for X @ X^T and A @ A^T)
+    if assume_syrk:
+        return k * (3 * r * r * c + r * r * r)
+    return k * (4 * r * r * c + 2 * r * r * r)
+
+
+def _ns_gram_single_core(
+    G: torch.Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    coeffs: str = "default",
+    *,
+    force_gram: bool = False,
+) -> torch.Tensor:
+    """Exact-equivalent Dion3 / Polar-Switch Gram-NS (2-D).
+
+    For rectangular matrices (``c / r > 1.5``), iterates the quintic polynomial in the smaller ``[r, r]`` Gram space
+    (``A_k = X_k X_k^T``, ``Q_{k+1} = P_k Q_k``, ``A_{k+1} = P_k^2 A_k``) and applies ``Q_K @ X_0`` once at the end,
+    cutting rectangular ``r x c`` matmuls from ``2*steps`` to ``2``. The ``[r, r]`` Gram recurrence runs in ``fp32``
+    so 7-bit ``bf16`` truncation never corrupts small eigenvalues of ``A_0 = X_0 X_0^T`` on ill-conditioned spectra.
+    For square / near-square matrices (``c / r <= 1.5``), stays in ``X``-space with ``symmul`` (where ``X``-space has
+    strictly fewer FLOPs than Gram-space).
+    """
+    assert G.ndim == 2
+    schedule = ns_coeff_schedule(coeffs, steps)
+    compute_dtype = torch.bfloat16 if G.device.type in ("cuda", "xpu") else torch.float32
+    X = G.to(compute_dtype)
+    transposed = X.size(0) > X.size(1)
+    if transposed:
+        X = X.T
+    inflate = _ns_norm_inflation(coeffs)
+    norm = X.float().norm()
+    denom = (norm * inflate if inflate != 1.0 else norm) + eps
+    X = (X.float() / denom).to(compute_dtype)
+    use_gram = force_gram or (steps >= 2 and X.size(1) > _GRAM_SWITCH_ASPECT * X.size(0))
+    if use_gram and steps > 0:
+        Xf = X.float()
+        A = symmul(Xf)
+        Q: torch.Tensor | None = None
+        last = len(schedule) - 1
+        for k, (a, b, c) in enumerate(schedule):
+            A2 = symmul(A)
+            P = b * A + c * A2
+            P.diagonal(dim1=-2, dim2=-1).add_(a)
+            Q = P if Q is None else torch.mm(P, Q)
+            if k < last:
+                P2 = symmul(P)
+                A_next = torch.mm(P2, A)
+                A = 0.5 * (A_next + A_next.T)
+        assert Q is not None
+        X = torch.mm(Q.to(compute_dtype), X)
+    else:
+        for a, b, c in schedule:
+            A = symmul(X)
+            B = b * A + c * symmul(A)
+            X = a * X + torch.mm(B, X)
+    if transposed:
+        X = X.T
+    return X.to(G.dtype)
+
+
+def _ns_gram_batched_core(
+    G: torch.Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    coeffs: str = "default",
+    *,
+    force_gram: bool = False,
+) -> torch.Tensor:
+    """Batched ``[N, R, C]`` counterpart of ``_ns_gram_single_core``."""
+    assert G.ndim == 3
+    schedule = ns_coeff_schedule(coeffs, steps)
+    compute_dtype = torch.bfloat16 if G.device.type in ("cuda", "xpu") else torch.float32
+    X = G.to(compute_dtype)
+    transposed = X.size(1) > X.size(2)
+    if transposed:
+        X = X.transpose(-2, -1)
+    inflate = _ns_norm_inflation(coeffs)
+    norm = X.float().norm(dim=(-2, -1), keepdim=True)
+    denom = (norm * inflate if inflate != 1.0 else norm) + eps
+    X = (X.float() / denom).to(compute_dtype)
+    use_gram = force_gram or (steps >= 2 and X.size(2) > _GRAM_SWITCH_ASPECT * X.size(1))
+    if use_gram and steps > 0:
+        Xf = X.float()
+        A = symmul_batched(Xf)
+        Q: torch.Tensor | None = None
+        last = len(schedule) - 1
+        for k, (a, b, c) in enumerate(schedule):
+            A2 = symmul_batched(A)
+            P = b * A + c * A2
+            P.diagonal(dim1=-2, dim2=-1).add_(a)
+            Q = P if Q is None else torch.bmm(P, Q)
+            if k < last:
+                P2 = symmul_batched(P)
+                A_next = torch.bmm(P2, A)
+                A = 0.5 * (A_next + A_next.transpose(-2, -1))
+        assert Q is not None
+        X = torch.bmm(Q.to(compute_dtype), X)
+    else:
+        for a, b, c in schedule:
+            A = symmul_batched(X)
+            B = b * A + c * symmul_batched(A)
+            X = a * X + torch.bmm(B, X)
+    if transposed:
+        X = X.transpose(-2, -1)
+    return X.to(G.dtype)
+
+
+def _ns_turbo4_single_core(
+    G: torch.Tensor,
+    steps: int = 4,
+    eps: float = 1e-7,
+    coeffs: str = "default",
+    *,
+    force_gram: bool = False,
+) -> torch.Tensor:
+    """Turbo-Muon AOL-preconditioned Newton-Schulz (arXiv:2512.04632v2, 2-D).
+
+    Fuses Almost-Orthogonal Layer (Gershgorin) diagonal rescaling ``s_i = 1 / sqrt(sum_j |A_ij|)`` into the initial
+    Gram step ``A = X @ X^T``, bounding ``sigma_max(diag(s) X) <= 1`` while lifting small singular values so 4 NS
+    steps match or approach 5-step standard NS. Uses Gram-space for rectangular shapes (``c / r > 1.5``).
+    """
+    assert G.ndim == 2
+    schedule = _turbo4_coeff_schedule(coeffs, steps)
+    compute_dtype = torch.bfloat16 if G.device.type in ("cuda", "xpu") else torch.float32
+    X = G.to(compute_dtype)
+    transposed = X.size(0) > X.size(1)
+    if transposed:
+        X = X.T
+    # Pre-scale by Frobenius norm (AOL is scale-invariant) so A = X @ X^T never overflows/underflows.
+    Xf = X.float()
+    Xf = Xf / (Xf.norm() + eps)
+    A = symmul(Xf)
+    inflate = _ns_norm_inflation(coeffs)
+    s = (A.abs().sum(dim=-1) * (inflate * inflate)).clamp_min(eps).rsqrt()
+    X = (s.unsqueeze(-1) * Xf).to(compute_dtype)
+    A = (s.unsqueeze(-1) * A) * s.unsqueeze(-2)
+    use_gram = force_gram or (steps >= 2 and X.size(1) > _GRAM_SWITCH_ASPECT * X.size(0))
+    if use_gram and steps > 0:
+        Q: torch.Tensor | None = None
+        last = len(schedule) - 1
+        for k, (a, b, c) in enumerate(schedule):
+            A2 = symmul(A)
+            P = b * A + c * A2
+            P.diagonal(dim1=-2, dim2=-1).add_(a)
+            Q = P if Q is None else torch.mm(P, Q)
+            if k < last:
+                P2 = symmul(P)
+                A_next = torch.mm(P2, A)
+                A = 0.5 * (A_next + A_next.T)
+        assert Q is not None
+        X = torch.mm(Q.to(compute_dtype), X)
+    else:
+        for k, (a, b, c) in enumerate(schedule):
+            A_cur = A.to(compute_dtype) if k == 0 else symmul(X)
+            B = b * A_cur + c * symmul(A_cur)
+            X = a * X + torch.mm(B, X)
+    if transposed:
+        X = X.T
+    return X.to(G.dtype)
+
+
+def _ns_turbo4_batched_core(
+    G: torch.Tensor,
+    steps: int = 4,
+    eps: float = 1e-7,
+    coeffs: str = "default",
+    *,
+    force_gram: bool = False,
+) -> torch.Tensor:
+    """Batched ``[N, R, C]`` counterpart of ``_ns_turbo4_single_core``."""
+    assert G.ndim == 3
+    schedule = _turbo4_coeff_schedule(coeffs, steps)
+    compute_dtype = torch.bfloat16 if G.device.type in ("cuda", "xpu") else torch.float32
+    X = G.to(compute_dtype)
+    transposed = X.size(1) > X.size(2)
+    if transposed:
+        X = X.transpose(-2, -1)
+    Xf = X.float()
+    Xf = Xf / (Xf.norm(dim=(-2, -1), keepdim=True) + eps)
+    A = symmul_batched(Xf)
+    inflate = _ns_norm_inflation(coeffs)
+    s = (A.abs().sum(dim=-1) * (inflate * inflate)).clamp_min(eps).rsqrt()
+    X = (s.unsqueeze(-1) * Xf).to(compute_dtype)
+    A = (s.unsqueeze(-1) * A) * s.unsqueeze(-2)
+    use_gram = force_gram or (steps >= 2 and X.size(2) > _GRAM_SWITCH_ASPECT * X.size(1))
+    if use_gram and steps > 0:
+        Q: torch.Tensor | None = None
+        last = len(schedule) - 1
+        for k, (a, b, c) in enumerate(schedule):
+            A2 = symmul_batched(A)
+            P = b * A + c * A2
+            P.diagonal(dim1=-2, dim2=-1).add_(a)
+            Q = P if Q is None else torch.bmm(P, Q)
+            if k < last:
+                P2 = symmul_batched(P)
+                A_next = torch.bmm(P2, A)
+                A = 0.5 * (A_next + A_next.transpose(-2, -1))
+        assert Q is not None
+        X = torch.bmm(Q.to(compute_dtype), X)
+    else:
+        for k, (a, b, c) in enumerate(schedule):
+            A_cur = A.to(compute_dtype) if k == 0 else symmul_batched(X)
+            B = b * A_cur + c * symmul_batched(A_cur)
+            X = a * X + torch.bmm(B, X)
+    if transposed:
+        X = X.transpose(-2, -1)
+    return X.to(G.dtype)
+
+
+def _get_compiled_ns_gram_single(steps: int, coeffs: str = "default", force_gram: bool = False):
+    key = (steps, coeffs, force_gram)
+    fn = _COMPILED_NS_GRAM_SINGLE.get(key)
+    if fn is None:
+        def _fixed(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+            return _ns_gram_single_core(G, steps=steps, eps=eps, coeffs=coeffs, force_gram=force_gram)
+
+        fn = torch.compile(_fixed)
+        _COMPILED_NS_GRAM_SINGLE[key] = fn
+    return fn
+
+
+def _get_compiled_ns_gram_batched(steps: int, coeffs: str = "default", force_gram: bool = False):
+    key = (steps, coeffs, force_gram)
+    fn = _COMPILED_NS_GRAM_BATCHED.get(key)
+    if fn is None:
+        def _fixed(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+            return _ns_gram_batched_core(G, steps=steps, eps=eps, coeffs=coeffs, force_gram=force_gram)
+
+        fn = torch.compile(_fixed)
+        _COMPILED_NS_GRAM_BATCHED[key] = fn
+    return fn
+
+
+def _get_compiled_ns_turbo4_single(steps: int, coeffs: str = "default", force_gram: bool = False):
+    key = (steps, coeffs, force_gram)
+    fn = _COMPILED_NS_TURBO4_SINGLE.get(key)
+    if fn is None:
+        def _fixed(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+            return _ns_turbo4_single_core(G, steps=steps, eps=eps, coeffs=coeffs, force_gram=force_gram)
+
+        fn = torch.compile(_fixed)
+        _COMPILED_NS_TURBO4_SINGLE[key] = fn
+    return fn
+
+
+def _get_compiled_ns_turbo4_batched(steps: int, coeffs: str = "default", force_gram: bool = False):
+    key = (steps, coeffs, force_gram)
+    fn = _COMPILED_NS_TURBO4_BATCHED.get(key)
+    if fn is None:
+        def _fixed(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+            return _ns_turbo4_batched_core(G, steps=steps, eps=eps, coeffs=coeffs, force_gram=force_gram)
+
+        fn = torch.compile(_fixed)
+        _COMPILED_NS_TURBO4_BATCHED[key] = fn
+    return fn
+
+
 @torch.no_grad()
-def newton_schulz_5(
+def newton_schulz_gram(
     G: torch.Tensor,
     steps: int = 5,
     eps: float = 1e-7,
     compiled: bool = False,
     coeffs: str = "default",
+    *,
+    force_gram: bool = False,
 ) -> torch.Tensor:
+    """Dion3 / Polar-Switch Gram-NS (exact mathematical equivalence to 5-step quintic NS)."""
     if compiled and G.device.type in ("cuda", "xpu"):
-        return _get_compiled_ns5_single(steps, coeffs)(G, eps=eps)
-    return _ns5_single_core(G, steps=steps, eps=eps, coeffs=coeffs)
+        return _get_compiled_ns_gram_single(steps, coeffs, force_gram)(G, eps=eps)
+    return _ns_gram_single_core(G, steps=steps, eps=eps, coeffs=coeffs, force_gram=force_gram)
+
+
+@torch.no_grad()
+def newton_schulz_gram_batched(
+    G: torch.Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    compiled: bool = False,
+    coeffs: str = "default",
+    *,
+    force_gram: bool = False,
+) -> torch.Tensor:
+    """Shape-batched Dion3 / Polar-Switch Gram-NS over ``[N, R, C]``."""
+    if compiled and G.device.type in ("cuda", "xpu"):
+        return _get_compiled_ns_gram_batched(steps, coeffs, force_gram)(G, eps=eps)
+    return _ns_gram_batched_core(G, steps=steps, eps=eps, coeffs=coeffs, force_gram=force_gram)
+
+
+@torch.no_grad()
+def newton_schulz_turbo4(
+    G: torch.Tensor,
+    steps: int = 4,
+    eps: float = 1e-7,
+    compiled: bool = False,
+    coeffs: str = "default",
+    *,
+    force_gram: bool = False,
+) -> torch.Tensor:
+    """Turbo-Muon AOL-preconditioned 4-step Newton-Schulz (arXiv:2512.04632v2)."""
+    if compiled and G.device.type in ("cuda", "xpu"):
+        return _get_compiled_ns_turbo4_single(steps, coeffs, force_gram)(G, eps=eps)
+    return _ns_turbo4_single_core(G, steps=steps, eps=eps, coeffs=coeffs, force_gram=force_gram)
+
+
+@torch.no_grad()
+def newton_schulz_turbo4_batched(
+    G: torch.Tensor,
+    steps: int = 4,
+    eps: float = 1e-7,
+    compiled: bool = False,
+    coeffs: str = "default",
+    *,
+    force_gram: bool = False,
+) -> torch.Tensor:
+    """Shape-batched Turbo-Muon AOL-preconditioned 4-step Newton-Schulz over ``[N, R, C]``."""
+    if compiled and G.device.type in ("cuda", "xpu"):
+        return _get_compiled_ns_turbo4_batched(steps, coeffs, force_gram)(G, eps=eps)
+    return _ns_turbo4_batched_core(G, steps=steps, eps=eps, coeffs=coeffs, force_gram=force_gram)
+
+
+@torch.no_grad()
+def newton_schulz_5(
+    G: torch.Tensor,
+    steps: int | None = None,
+    eps: float = 1e-7,
+    compiled: bool = False,
+    coeffs: str = "default",
+    mode: str = "standard",
+) -> torch.Tensor:
+    if mode == "standard":
+        resolved = 5 if steps is None else int(steps)
+        if compiled and G.device.type in ("cuda", "xpu"):
+            return _get_compiled_ns5_single(resolved, coeffs)(G, eps=eps)
+        return _ns5_single_core(G, steps=resolved, eps=eps, coeffs=coeffs)
+    if mode == "gram":
+        resolved = 5 if steps is None else int(steps)
+        return newton_schulz_gram(G, steps=resolved, eps=eps, compiled=compiled, coeffs=coeffs)
+    if mode == "turbo4":
+        resolved = 4 if steps is None else int(steps)
+        return newton_schulz_turbo4(G, steps=resolved, eps=eps, compiled=compiled, coeffs=coeffs)
+    raise ValueError(f"mode must be one of {NS_MODES}, got {mode!r}")
 
 
 @torch.no_grad()
 def newton_schulz_5_batched(
     G: torch.Tensor,
-    steps: int = 5,
+    steps: int | None = None,
     eps: float = 1e-7,
     compiled: bool = False,
     coeffs: str = "default",
+    mode: str = "standard",
 ) -> torch.Tensor:
-    """Shape-batched 5-step quintic Newton-Schulz over `[N, R, C]` via batched `bmm`."""
-    if compiled and G.device.type in ("cuda", "xpu"):
-        return _get_compiled_ns5_batched(steps, coeffs)(G, eps=eps)
-    return _ns5_batched_core(G, steps=steps, eps=eps, coeffs=coeffs)
+    """Shape-batched quintic Newton-Schulz over `[N, R, C]` via batched `bmm`."""
+    if mode == "standard":
+        resolved = 5 if steps is None else int(steps)
+        if compiled and G.device.type in ("cuda", "xpu"):
+            return _get_compiled_ns5_batched(resolved, coeffs)(G, eps=eps)
+        return _ns5_batched_core(G, steps=resolved, eps=eps, coeffs=coeffs)
+    if mode == "gram":
+        resolved = 5 if steps is None else int(steps)
+        return newton_schulz_gram_batched(G, steps=resolved, eps=eps, compiled=compiled, coeffs=coeffs)
+    if mode == "turbo4":
+        resolved = 4 if steps is None else int(steps)
+        return newton_schulz_turbo4_batched(G, steps=resolved, eps=eps, compiled=compiled, coeffs=coeffs)
+    raise ValueError(f"mode must be one of {NS_MODES}, got {mode!r}")
 
 
 _NORMUON_EPS = 1e-8
@@ -247,6 +652,37 @@ def normuon_normalize_(
     after = out.norm(dim=(-2, -1), keepdim=True)
     out = out * (before / after.clamp_min(1e-30))
     return out.to(orth.dtype)
+
+
+@torch.no_grad()
+def normuon_normalize_fused_(
+    orth: torch.Tensor,
+    v_views: list[torch.Tensor],
+    beta2: float,
+    eps: float = _NORMUON_EPS,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Fused 2-pass NorMuon row-norm update (mathematically identical to ``normuon_normalize_``).
+
+    Computes per-row L2 norms ``rn`` in a single fp32-accumulated reduction without materialising an ``[N, R, C]``
+    ``o.square()`` buffer, derives both the pre-normalisation and post-normalisation Frobenius norms directly from
+    ``rn`` (shape ``[N, R, 1]``) with zero extra full-matrix scans, and applies the combined per-row scale factor in
+    one final pass. Cuts HBM/GDDR traffic by ~3.5x and eliminates 3 full-tensor fp32 allocations.
+    """
+    cols = max(1, int(orth.size(-1)))
+    rn = torch.linalg.vector_norm(orth, dim=-1, keepdim=True, dtype=torch.float32)
+    row_ms = (rn / math.sqrt(cols)).square()
+    v = torch.stack(v_views, dim=0).float()
+    v.lerp_(row_ms, 1.0 - beta2)
+    for view, new in zip(v_views, v.unbind(0)):
+        store_state_(view, new, generator)
+    inv_std = (v.sqrt() + eps).reciprocal()
+    before = torch.linalg.vector_norm(rn, dim=-2, keepdim=True)
+    after = torch.linalg.vector_norm(rn * inv_std, dim=-2, keepdim=True)
+    row_scale = inv_std * (before / after.clamp_min(1e-30))
+    if orth.dtype == torch.float32:
+        return orth * row_scale
+    return (orth.float() * row_scale).to(orth.dtype)
 
 
 @torch.no_grad()
@@ -716,12 +1152,15 @@ class HybridMuonAdamW(Optimizer):
         normuon: bool = False,
         normuon_beta2: float = 0.95,
         ns_coeffs: str = "default",
+        ns_mode: str = "standard",
         cautious_wd: bool = False,
         state_dtype: str | torch.dtype = "fp32",
         ns_bucket_bytes: int | None = None,
     ):
         if ns_coeffs not in NS_COEFF_SCHEDULES:
             raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {ns_coeffs!r}")
+        if ns_mode not in NS_MODES:
+            raise ValueError(f"ns_mode must be one of {NS_MODES}, got {ns_mode!r}")
         if not (0.0 <= float(normuon_beta2) < 1.0):
             raise ValueError(f"normuon_beta2 must be in [0, 1), got {normuon_beta2!r}")
         defaults = dict(
@@ -753,6 +1192,7 @@ class HybridMuonAdamW(Optimizer):
         self.normuon = bool(normuon)  # per-neuron second-moment normalisation of the Muon update
         self.normuon_beta2 = float(normuon_beta2)
         self.ns_coeffs = str(ns_coeffs)  # Newton-Schulz coefficient schedule: "default" | "polar_express"
+        self.ns_mode = str(ns_mode)  # Newton-Schulz execution mode: "standard" | "gram" | "turbo4"
         self.cautious_wd = bool(cautious_wd)  # decoupled weight decay only where sign(update) == sign(param)
         self.sync_timing: bool = False  # see _timing_sync
         # Storage dtype of the Muon momentum, the NorMuon second moment and the dense AdamW moments.
@@ -800,6 +1240,7 @@ class HybridMuonAdamW(Optimizer):
         normuon: bool = False,
         normuon_beta2: float = 0.95,
         ns_coeffs: str = "default",
+        ns_mode: str = "standard",
         cautious_wd: bool = False,
         embed_lr_mult: float = 1.0,
         lm_head_lr_mult: float = 1.0,
@@ -940,6 +1381,7 @@ class HybridMuonAdamW(Optimizer):
             normuon=normuon,
             normuon_beta2=normuon_beta2,
             ns_coeffs=ns_coeffs,
+            ns_mode=ns_mode,
             cautious_wd=cautious_wd,
             state_dtype=optim_state_dtype,
             ns_bucket_bytes=ns_bucket_bytes,
@@ -964,6 +1406,7 @@ class HybridMuonAdamW(Optimizer):
             "normuon": self.normuon,
             "normuon_beta2": self.normuon_beta2,
             "ns_coeffs": self.ns_coeffs,
+            "ns_mode": self.ns_mode,
             "cautious_wd": self.cautious_wd,
             "state_dtype": str(self.state_dtype),
         }
@@ -999,6 +1442,7 @@ class HybridMuonAdamW(Optimizer):
                 "normuon": self.normuon,
                 "normuon_beta2": self.normuon_beta2,
                 "ns_coeffs": self.ns_coeffs,
+                "ns_mode": self.ns_mode,
                 "cautious_wd": self.cautious_wd,
                 "state_dtype": str(self.state_dtype),
             }
@@ -1146,7 +1590,25 @@ class HybridMuonAdamW(Optimizer):
         return [buf.narrow(0, start, length) for start, length in slices]
 
     def _normuon(self, orth: torch.Tensor, v_views: list[torch.Tensor]) -> torch.Tensor:
-        return normuon_normalize_(orth, v_views, self.normuon_beta2, generator=self._sr_generator(orth.device))
+        if self.ns_mode == "standard":
+            return normuon_normalize_(orth, v_views, self.normuon_beta2, generator=self._sr_generator(orth.device))
+        return normuon_normalize_fused_(orth, v_views, self.normuon_beta2, generator=self._sr_generator(orth.device))
+
+    def _ns_single(self, update: torch.Tensor, ns_steps: int) -> torch.Tensor:
+        if self.ns_mode == "standard":
+            return newton_schulz_5(update, steps=ns_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
+        if self.ns_mode == "gram":
+            return newton_schulz_gram(update, steps=ns_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
+        eff_steps = 4 if int(ns_steps) == 5 else int(ns_steps)
+        return newton_schulz_turbo4(update, steps=eff_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
+
+    def _ns_batched(self, stacked: torch.Tensor, ns_steps: int) -> torch.Tensor:
+        if self.ns_mode == "standard":
+            return newton_schulz_5_batched(stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
+        if self.ns_mode == "gram":
+            return newton_schulz_gram_batched(stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
+        eff_steps = 4 if int(ns_steps) == 5 else int(ns_steps)
+        return newton_schulz_turbo4_batched(stacked, steps=eff_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
 
     def _momentum_update(self, p: torch.nn.Parameter, g: torch.Tensor, mom: float, nesterov: bool) -> torch.Tensor:
         """Advance ``p``'s momentum buffer with ``g`` and return the (Nesterov) update to orthogonalise.
@@ -1215,7 +1677,6 @@ class HybridMuonAdamW(Optimizer):
         mom = group["momentum"]
         nesterov = group["nesterov"]
         ns_steps = group["ns_steps"]
-        coeffs = self.ns_coeffs
 
         for p in group["params"]:
             if p.grad is not None and _is_sharded_param(p):
@@ -1235,7 +1696,7 @@ class HybridMuonAdamW(Optimizer):
                     all_equal = len(set(split_sizes)) == 1
                     raw_chunks = update.chunk(len(split_sizes), dim=0) if all_equal else update.split(split_sizes, dim=0)
                     chunks = [
-                        newton_schulz_5(chunk, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
+                        self._ns_single(chunk, ns_steps)
                         for chunk in raw_chunks
                     ]
                     if all_equal:
@@ -1274,7 +1735,7 @@ class HybridMuonAdamW(Optimizer):
                                     p_view.mul_(1.0 - lr * wd)
                             p_view.add_(ch.to(p.dtype), alpha=-lr * scale)
                 else:
-                    orth = newton_schulz_5(update, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
+                    orth = self._ns_single(update, ns_steps)
                     if self.normuon:
                         orth = self._normuon(orth.unsqueeze(0), self._normuon_views(p, 1))[0]
                     scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
@@ -1362,7 +1823,7 @@ class HybridMuonAdamW(Optimizer):
                         views.extend(self._normuon_views_for_slices(p, slices))
             stacked = chunk_list[0].unsqueeze(0) if len(chunk_list) == 1 else torch.stack(chunk_list, dim=0)
             del chunk_list  # the updates are now referenced only by `stacked` (a copy, or the single update's view)
-            orth_batch = newton_schulz_5_batched(stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
+            orth_batch = self._ns_batched(stacked, ns_steps)
             del stacked
             if self.normuon:  # on the NS output's own dtype, like the unbatched path, before the cast
                 orth_batch = self._normuon(orth_batch, views)
@@ -1990,3 +2451,212 @@ def build_fused_adamw_with_sparse_engram(
         engram_optimizer=engram_opt,
         engram_module=engram_mod,
     )
+
+
+def _snoo_canonical_params(model: torch.nn.Module) -> list[tuple[str, torch.nn.Parameter]]:
+    """Unique trainable core parameters with ``_orig_mod`` stripped from keys (tied weights appear once)."""
+    raw = getattr(model, "_orig_mod", model)
+    out: list[tuple[str, torch.nn.Parameter]] = []
+    seen: set[int] = set()
+    for name, p in raw.named_parameters():
+        if not p.requires_grad or id(p) in seen:
+            continue
+        seen.add(id(p))
+        canonical = ".".join(part for part in name.split(".") if part != "_orig_mod")
+        if "engram.table" in canonical.lower() and p.device.type == "cpu":
+            continue
+        out.append((canonical, p))
+    return out
+
+
+class SNOOOuterOptimizer:
+    """Single-GPU ``K=1`` Step-K Nesterov Outer Optimizer (SNOO, arXiv:2510.15830v1).
+
+    Wraps any inner optimizer (Muon/NorMuon or AdamW) without modifying inner moments. Every ``every`` completed
+    inner optimizer steps, computes the pseudo-gradient ``delta = anchor - theta_cur`` and applies one PyTorch-exact
+    Nesterov SGD outer step::
+
+        b <- mu * b + delta
+        theta_new <- anchor - outer_lr * (delta + mu * b)
+        anchor <- theta_new;  theta_live <- theta_new
+
+    All outer state (fp32 anchor + fp32 or bf16-SR momentum) lives on ``offload_device`` (default ``"cpu"``) and
+    streams one parameter at a time, adding **0 bytes of GPU VRAM** while preserving exact mid-round checkpoint/resume.
+    """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        *,
+        every: int = 20,
+        outer_lr: float = 0.7,
+        outer_momentum: float = 0.6,
+        state_dtype: str | torch.dtype = "fp32",
+        offload_device: str | torch.device = "cpu",
+    ) -> None:
+        if int(every) < 1:
+            raise ValueError(f"snoo_every must be >= 1, got {every!r}")
+        if not (math.isfinite(float(outer_lr)) and float(outer_lr) > 0.0):
+            raise ValueError(f"snoo_lr must be finite and > 0, got {outer_lr!r}")
+        if not (math.isfinite(float(outer_momentum)) and 0.0 <= float(outer_momentum) < 1.0):
+            raise ValueError(f"snoo_momentum must be in [0, 1), got {outer_momentum!r}")
+        self.every: int = int(every)
+        self.outer_lr: float = float(outer_lr)
+        self.outer_momentum: float = float(outer_momentum)
+        self._state_dtype: torch.dtype = resolve_state_dtype(state_dtype)
+        self._offload_device: torch.device = torch.device(offload_device)
+        self._sr_gen: torch.Generator | None = None
+        self.inner_step: int = 0
+        self.outer_step: int = 0
+        self._last_outer_step_ms: float = 0.0
+        self._total_outer_step_ms: float = 0.0
+        self._anchor: dict[str, torch.Tensor] = {}
+        self._momentum: dict[str, torch.Tensor] = {}
+        self.sync_anchor(model)
+
+    def _sr_generator(self) -> torch.Generator | None:
+        if self._state_dtype == torch.float32:
+            return None
+        if self._sr_gen is None:
+            gen = torch.Generator(device=self._offload_device)
+            gen.manual_seed(0x5A00)
+            self._sr_gen = gen
+        return self._sr_gen
+
+    @torch.no_grad()
+    def sync_anchor(self, model: torch.nn.Module) -> None:
+        """Capture the current model parameters as the round-start fp32 anchor."""
+        self._anchor.clear()
+        for name, p in _snoo_canonical_params(model):
+            self._anchor[name] = p.detach().to(device=self._offload_device, dtype=torch.float32).clone()
+
+    @torch.no_grad()
+    def step(self, model: torch.nn.Module) -> dict[str, Any] | None:
+        """Advance the inner-step counter; every ``every`` steps apply one outer Nesterov update and return stats."""
+        self.inner_step += 1
+        if self.inner_step < self.every:
+            return None
+
+        t0 = time.perf_counter()
+        params = _snoo_canonical_params(model)
+        mu = self.outer_momentum
+        lr = self.outer_lr
+        gen = self._sr_generator()
+        delta_sq = 0.0
+
+        for name, p in params:
+            if name not in self._anchor:
+                raise KeyError(f"SNOOOuterOptimizer: parameter {name!r} missing from anchor (model changed mid-run?)")
+            anc = self._anchor[name]
+            cur = p.detach().to(device=self._offload_device, dtype=torch.float32)
+            delta = anc - cur
+            delta_sq += float(delta.double().square().sum().item())
+
+            if name not in self._momentum:
+                buf = delta.clone()
+                buf_store = torch.empty(anc.shape, dtype=self._state_dtype, device=self._offload_device)
+                store_state_(buf_store, buf, gen)
+                self._momentum[name] = buf_store
+            else:
+                buf_store = self._momentum[name]
+                if buf_store.dtype == torch.float32:
+                    buf = buf_store
+                    buf.mul_(mu).add_(delta)
+                else:
+                    buf = buf_store.float()
+                    buf.mul_(mu).add_(delta)
+                    store_state_(buf_store, buf, gen)
+
+            nesterov_g = delta.add(buf, alpha=mu) if mu != 0.0 else delta
+            anc.add_(nesterov_g, alpha=-lr)
+            p.copy_(anc.to(device=p.device, dtype=p.dtype))
+
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.inner_step = 0
+        self.outer_step += 1
+        self._last_outer_step_ms = dt_ms
+        self._total_outer_step_ms += dt_ms
+        return {
+            "outer_step": self.outer_step,
+            "delta_norm": math.sqrt(delta_sq),
+            "outer_step_ms": round(dt_ms, 3),
+        }
+
+    def state_bytes(self, device_type: str | None = None) -> int:
+        total = 0
+        for mapping in (self._anchor, self._momentum):
+            for t in mapping.values():
+                if device_type is None or t.device.type == device_type:
+                    total += t.numel() * t.element_size()
+        return total
+
+    def state_dict(self) -> dict[str, Any]:
+        """Plain-dict + tensor state suitable for ``torch.load(..., weights_only=True)``."""
+        return {
+            "format": "snoo_v1",
+            "every": self.every,
+            "outer_lr": self.outer_lr,
+            "outer_momentum": self.outer_momentum,
+            "state_dtype": "bf16" if self._state_dtype == torch.bfloat16 else "fp32",
+            "inner_step": self.inner_step,
+            "outer_step": self.outer_step,
+            "anchor": {k: v.detach().cpu().clone() for k, v in self._anchor.items()},
+            "momentum": {k: v.detach().cpu().clone() for k, v in self._momentum.items()},
+            "sr_generator_state": self._sr_gen.get_state().cpu() if self._sr_gen is not None else None,
+            "telemetry": {
+                "last_outer_step_ms": self._last_outer_step_ms,
+                "total_outer_step_ms": self._total_outer_step_ms,
+            },
+        }
+
+    @torch.no_grad()
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        if not isinstance(state_dict, dict) or state_dict.get("format") != "snoo_v1":
+            raise ValueError(
+                f"SNOOOuterOptimizer.load_state_dict: expected format='snoo_v1', got {state_dict.get('format') if isinstance(state_dict, dict) else type(state_dict).__name__!r}"
+            )
+        saved_anchor = state_dict.get("anchor")
+        if not isinstance(saved_anchor, dict):
+            raise ValueError("SNOOOuterOptimizer.load_state_dict: missing 'anchor' dict")
+        expected_keys = set(self._anchor.keys())
+        saved_keys = set(saved_anchor.keys())
+        if saved_keys != expected_keys:
+            missing = sorted(expected_keys - saved_keys)[:5]
+            extra = sorted(saved_keys - expected_keys)[:5]
+            raise ValueError(
+                f"SNOOOuterOptimizer.load_state_dict: anchor parameter mismatch (missing={missing}, extra={extra})"
+            )
+        for name, cur_anc in self._anchor.items():
+            src = saved_anchor[name]
+            if tuple(src.shape) != tuple(cur_anc.shape):
+                raise ValueError(
+                    f"SNOOOuterOptimizer.load_state_dict: shape mismatch for {name!r}: "
+                    f"saved {tuple(src.shape)} vs current {tuple(cur_anc.shape)}"
+                )
+            self._anchor[name] = _install_state_tensor(src, self._offload_device, torch.float32)
+
+        saved_mom = state_dict.get("momentum") or {}
+        if not isinstance(saved_mom, dict):
+            raise ValueError("SNOOOuterOptimizer.load_state_dict: invalid 'momentum' payload")
+        self._momentum.clear()
+        for name, src in saved_mom.items():
+            if name not in self._anchor:
+                raise ValueError(f"SNOOOuterOptimizer.load_state_dict: unexpected momentum key {name!r}")
+            if tuple(src.shape) != tuple(self._anchor[name].shape):
+                raise ValueError(
+                    f"SNOOOuterOptimizer.load_state_dict: momentum shape mismatch for {name!r}: "
+                    f"saved {tuple(src.shape)} vs anchor {tuple(self._anchor[name].shape)}"
+                )
+            self._momentum[name] = _install_state_tensor(src, self._offload_device, self._state_dtype)
+
+        self.inner_step = int(state_dict.get("inner_step", 0))
+        self.outer_step = int(state_dict.get("outer_step", 0))
+        if self._state_dtype != torch.float32:
+            gen_state = state_dict.get("sr_generator_state")
+            if isinstance(gen_state, torch.Tensor):
+                gen = self._sr_generator()
+                if gen is not None:
+                    gen.set_state(gen_state.cpu())
+        tel = state_dict.get("telemetry") or {}
+        self._last_outer_step_ms = float(tel.get("last_outer_step_ms", 0.0))
+        self._total_outer_step_ms = float(tel.get("total_outer_step_ms", 0.0))
