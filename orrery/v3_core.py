@@ -1026,6 +1026,80 @@ def _uncached_suffix(prefix_ids: torch.Tensor, past_key_values: Any | None) -> t
     return prefix_ids[:, past_len:]
 
 
+def _normalize_eos_set(eos_token_id: int | list[int] | tuple[int, ...] | set[int] | None) -> set[int]:
+    if eos_token_id is None:
+        return set()
+    if isinstance(eos_token_id, int):
+        return {int(eos_token_id)}
+    return {int(x) for x in eos_token_id}
+
+
+def _mtp_logits_from_hidden(
+    model: Any,
+    h_all: torch.Tensor,
+    in_ids: torch.Tensor,
+    cache: Any | None,
+    *,
+    select_last_only: bool,
+    cap: float,
+) -> torch.Tensor:
+    """Compute LM-head (or Delta/SpanDelta head) logits from backbone hidden states, updating copy-context cache."""
+    delta_head = getattr(model, "delta_head", None)
+    if delta_head is not None:
+        h_norm, k_all, ids_all, kv_mask, delta_past = delta_head.prepare_copy_context(
+            h_all, in_ids, cache=cache, use_cache=True
+        )
+        span_kw = (
+            {"k_cont_all": getattr(delta_head, "_last_k_cont_all", None)}
+            if getattr(delta_head, "is_span_delta", False)
+            else {}
+        )
+        if select_last_only:
+            h_sel = h_all[:, -1:, :]
+            h_norm_sel = h_norm[:, -1:, :]
+            q_abs = torch.tensor([delta_past + in_ids.shape[1] - 1], device=h_all.device, dtype=torch.long)
+        else:
+            h_sel = h_all
+            h_norm_sel = h_norm
+            q_abs = delta_past + torch.arange(h_all.shape[1], device=h_all.device, dtype=torch.long)
+        logits, *_ = delta_head.forward_logits(
+            h_sel,
+            h_norm_sel,
+            model.lm_head.weight,
+            q_abs_positions=q_abs,
+            k_all=k_all,
+            ids_all=ids_all,
+            kv_mask=kv_mask,
+            softcap=cap,
+            fp32_softcap=True,
+            **span_kw,
+        )
+        return logits
+
+    h_sel = h_all[:, -1:, :] if select_last_only else h_all
+    logits = F.linear(h_sel, model.lm_head.weight).float()
+    if cap > 0.0:
+        logits = cap * torch.tanh(logits / cap)
+    return logits
+
+
+def _mtp_draft_from_hidden(
+    model: Any,
+    head: nn.Module,
+    h_prev: torch.Tensor,
+    cur_tok: torch.Tensor,
+    *,
+    cap: float,
+) -> torch.Tensor:
+    """Draft the next token from ``head(h_prev, embed(cur_tok))`` aligned with MTP training."""
+    emb = model.model.embed_tokens(cur_tok)
+    h2 = head(h_prev, emb)
+    l2 = F.linear(h2, model.lm_head.weight).float()
+    if cap > 0.0:
+        l2 = cap * torch.tanh(l2 / cap)
+    return l2[:, -1, :].argmax(dim=-1, keepdim=True)
+
+
 @torch.no_grad()
 def speculative_mtp_step(
     model: Any,
@@ -1033,6 +1107,9 @@ def speculative_mtp_step(
     past_key_values: Any | None = None,
     *,
     return_cache: bool = False,
+    emit_verifier_tokens: bool = False,
+    max_new_tokens: int | None = None,
+    eos_token_id: int | list[int] | tuple[int, ...] | set[int] | None = None,
 ) -> tuple[torch.Tensor, int] | tuple[torch.Tensor, int, Any]:
     """Perform a lossless 2-token MTP speculative greedy step with KV/DeltaNet caching enabled (`use_cache=True`).
 
@@ -1042,7 +1119,15 @@ def speculative_mtp_step(
     cache; they are rolled back (``crop`` for a pure KV cache, a pre-verify snapshot when recurrent DeltaNet /
     Conv1d / Engram state cannot be cropped) so a rejected draft never leaves state behind and an accepted one is
     not fed twice on the next hop.
+
+    When ``emit_verifier_tokens=True``, also emits the verifier's exact greedy correction token ``v2`` on
+    rejection (2 tokens emitted) and the verifier's exact greedy bonus token ``v3`` on acceptance (3 tokens
+    emitted), respecting ``max_new_tokens`` and ``eos_token_id``.
     """
+    if max_new_tokens is not None and int(max_new_tokens) <= 0:
+        return (prefix_ids, 0, past_key_values) if return_cache else (prefix_ids, 0)
+
+    eos_set = _normalize_eos_set(eos_token_id)
     mtp_heads = getattr(model, "mtp_heads", None)
     if mtp_heads is None or len(mtp_heads) == 0:
         in_ids = _uncached_suffix(prefix_ids, past_key_values)
@@ -1064,41 +1149,17 @@ def speculative_mtp_step(
     h_last = h_all[:, -1:, :]
     cap = float(getattr(model.config, "logit_softcap", 0.0))
 
-    delta_head = getattr(model, "delta_head", None)
-    if delta_head is not None:
-        h_norm, k_all, ids_all, kv_mask, delta_past = delta_head.prepare_copy_context(
-            h_all, in_ids, cache=cache, use_cache=True
-        )
-        q_abs = torch.tensor([delta_past + in_ids.shape[1] - 1], device=h_last.device, dtype=torch.long)
-        span_kw = (
-            {"k_cont_all": getattr(delta_head, "_last_k_cont_all", None)}
-            if getattr(delta_head, "is_span_delta", False)
-            else {}
-        )
-        l1, *_ = delta_head.forward_logits(
-            h_last,
-            h_norm[:, -1:, :],
-            model.lm_head.weight,
-            q_abs_positions=q_abs,
-            k_all=k_all,
-            ids_all=ids_all,
-            kv_mask=kv_mask,
-            softcap=cap,
-            fp32_softcap=True,
-            **span_kw,
-        )
-    else:
-        l1 = F.linear(h_last, model.lm_head.weight).float()
-        if cap > 0.0:
-            l1 = cap * torch.tanh(l1 / cap)
+    l1 = _mtp_logits_from_hidden(model, h_all, in_ids, cache, select_last_only=True, cap=cap)
     tok1 = l1[:, -1, :].argmax(dim=-1, keepdim=True)
 
-    e1 = model.model.embed_tokens(tok1)
-    h2 = mtp_heads[0](h_last, e1)
-    l2 = F.linear(h2, model.lm_head.weight).float()
-    if cap > 0.0:
-        l2 = cap * torch.tanh(l2 / cap)
-    tok2_draft = l2[:, -1, :].argmax(dim=-1, keepdim=True)
+    # If the budget or EOS stops immediately after tok1, skip drafting and verifying extra tokens.
+    if (max_new_tokens is not None and int(max_new_tokens) == 1) or (
+        eos_set and int(tok1[0, 0].item()) in eos_set
+    ):
+        next_ids = torch.cat([prefix_ids, tok1], dim=1)
+        return (next_ids, 0, cache) if return_cache else (next_ids, 0)
+
+    tok2_draft = _mtp_draft_from_hidden(model, mtp_heads[0], h_last, tok1, cap=cap)
 
     # Verify draft tokens in one 2-token cached step against prefix KV/DeltaNet state. The verify pass mutates the
     # cache in place (it appends both draft tokens), so keep a way back to the "prefix only" state.
@@ -1114,24 +1175,196 @@ def speculative_mtp_step(
         else ver_out.past_key_values
     )
     accepted = torch.equal(v2, tok2_draft)
-    if accepted:
-        next_ids = torch.cat([prefix_ids, tok1, tok2_draft], dim=1)
-        keep = prefix_len + 1
+    if not emit_verifier_tokens:
+        if accepted:
+            new_tokens = [tok1, tok2_draft]
+            keep = prefix_len + 1
+        else:
+            new_tokens = [tok1]
+            keep = prefix_len
     else:
-        next_ids = torch.cat([prefix_ids, tok1], dim=1)
-        keep = prefix_len
-    if croppable:
+        if accepted:
+            v3 = ver_out.logits[:, 1, :].argmax(dim=-1, keepdim=True)
+            cand = [tok1, tok2_draft, v3]
+        else:
+            cand = [tok1, v2]
+        emitted: list[torch.Tensor] = []
+        budget = None if max_new_tokens is None else int(max_new_tokens)
+        for tok in cand:
+            emitted.append(tok)
+            if budget is not None and len(emitted) >= budget:
+                break
+            if eos_set and int(tok[0, 0].item()) in eos_set:
+                break
+        new_tokens = emitted
+        keep = prefix_len + len(new_tokens) - 1
+
+    next_ids = torch.cat([prefix_ids, *new_tokens], dim=1)
+    if keep == prefix_len + 2:
+        out_cache = ver_cache
+    elif croppable:
         # Pure KV state: drop the draft rows that are not part of the returned sequence's "all but last" prefix.
         ver_cache.crop(keep)
         out_cache = ver_cache
     else:
         out_cache = pre_verify
-        if accepted:
-            # The snapshot ends at the prefix; advance it over the accepted first token only.
+        if keep == prefix_len + 1:
+            # The snapshot ends at the prefix; advance it over tok1 only.
             model(input_ids=tok1, past_key_values=out_cache, logits_to_keep=1, use_cache=True)
     if return_cache:
         return next_ids, int(accepted), out_cache
     return next_ids, int(accepted)
+
+
+@torch.no_grad()
+def generate_mtp_speculative(
+    model: Any,
+    input_ids: torch.LongTensor,
+    *,
+    max_new_tokens: int,
+    eos_token_id: int | list[int] | tuple[int, ...] | set[int] | None = None,
+    return_stats: bool = False,
+) -> torch.LongTensor | tuple[torch.LongTensor, dict[str, Any]]:
+    """Lossless greedy generation with MTP verifier token emission and steady-state hidden-state reuse.
+
+    Runs initial prefill once, then on each steady-state step runs a single 2-token ``model.model`` forward on
+    ``[tok_cur, tok_draft]``:
+      - On rejection (``v_next != tok_draft``): emits ``v_next`` (verifier correction) and reuses ``h_after_cur``
+        paired with ``embed(v_next)`` to draft the next token without an extra trunk call.
+      - On acceptance (``v_next == tok_draft``): emits ``[tok_draft, v_bonus]`` (2 newly verified tokens from 1
+        target forward!) and reuses ``h_after_draft`` paired with ``embed(v_bonus)`` for the next draft.
+    """
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+        raise ValueError(f"generate_mtp_speculative requires shape (1, T), got {tuple(input_ids.shape)}")
+    budget = int(max_new_tokens)
+    if budget <= 0:
+        stats = {
+            "generated_tokens": 0,
+            "target_forwards": 0,
+            "draft_steps": 0,
+            "accepted": 0,
+            "rejected": 0,
+            "acceptance_rate": 0.0,
+            "tokens_per_forward": 0.0,
+        }
+        return (input_ids.clone(), stats) if return_stats else input_ids.clone()
+
+    eos_set = _normalize_eos_set(eos_token_id)
+    was_training = bool(getattr(model, "training", False))
+    if was_training:
+        model.eval()
+    try:
+        mtp_heads = getattr(model, "mtp_heads", None)
+        cap = float(getattr(model.config, "logit_softcap", 0.0))
+        seq = input_ids.clone()
+        generated = 0
+        target_forwards = 0
+        draft_steps = 0
+        accepted_cnt = 0
+        rejected_cnt = 0
+
+        if mtp_heads is None or len(mtp_heads) == 0:
+            cache = None
+            cur_in = seq
+            while generated < budget:
+                out = model(input_ids=cur_in, past_key_values=cache, logits_to_keep=1, use_cache=True)
+                target_forwards += 1
+                cache = getattr(out, "cache", None) if getattr(out, "cache", None) is not None else out.past_key_values
+                tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                seq = torch.cat([seq, tok], dim=1)
+                generated += 1
+                if eos_set and int(tok[0, 0].item()) in eos_set:
+                    break
+                cur_in = tok
+            stats = {
+                "generated_tokens": generated,
+                "target_forwards": target_forwards,
+                "draft_steps": 0,
+                "accepted": 0,
+                "rejected": 0,
+                "acceptance_rate": 0.0,
+                "tokens_per_forward": float(generated) / max(1, target_forwards),
+            }
+            return (seq, stats) if return_stats else seq
+
+        # Prefill once: produces h_last at position L-1 and greedy tok_cur at position L.
+        m_out = model.model(input_ids=seq, use_cache=True, return_dict=True)
+        target_forwards += 1
+        cache = getattr(m_out, "cache", None) if getattr(m_out, "cache", None) is not None else m_out.past_key_values
+        h_all = m_out.last_hidden_state
+        h_last = h_all[:, -1:, :]
+        l1 = _mtp_logits_from_hidden(model, h_all, seq, cache, select_last_only=True, cap=cap)
+        tok_cur = l1[:, -1, :].argmax(dim=-1, keepdim=True)
+        seq = torch.cat([seq, tok_cur], dim=1)
+        generated += 1
+
+        head0 = mtp_heads[0]
+        delta_head = getattr(model, "delta_head", None)
+        while generated < budget and not (eos_set and int(tok_cur[0, 0].item()) in eos_set):
+            tok_draft = _mtp_draft_from_hidden(model, head0, h_last, tok_cur, cap=cap)
+            croppable = bool(getattr(cache, "is_croppable", False)) and hasattr(cache, "crop")
+            pre_step = None if croppable else copy.deepcopy(cache)
+
+            draft_2 = torch.cat([tok_cur, tok_draft], dim=1)
+            v_out = model.model(input_ids=draft_2, past_key_values=cache, use_cache=True, return_dict=True)
+            target_forwards += 1
+            draft_steps += 1
+            v_cache = getattr(v_out, "cache", None) if getattr(v_out, "cache", None) is not None else v_out.past_key_values
+            h_2 = v_out.last_hidden_state
+            logits_2 = _mtp_logits_from_hidden(model, h_2, draft_2, v_cache, select_last_only=False, cap=cap)
+
+            v_next = logits_2[:, 0, :].argmax(dim=-1, keepdim=True)
+            if torch.equal(v_next, tok_draft):
+                accepted_cnt += 1
+                seq = torch.cat([seq, tok_draft], dim=1)
+                generated += 1
+                if generated >= budget or (eos_set and int(tok_draft[0, 0].item()) in eos_set):
+                    break
+                v_bonus = logits_2[:, 1, :].argmax(dim=-1, keepdim=True)
+                seq = torch.cat([seq, v_bonus], dim=1)
+                generated += 1
+                if generated >= budget or (eos_set and int(v_bonus[0, 0].item()) in eos_set):
+                    break
+                tok_cur = v_bonus
+                h_last = h_2[:, 1:2, :]
+                cache = v_cache
+            else:
+                rejected_cnt += 1
+                seq = torch.cat([seq, v_next], dim=1)
+                generated += 1
+                if generated >= budget or (eos_set and int(v_next[0, 0].item()) in eos_set):
+                    break
+                keep = int(seq.shape[1]) - 1
+                if croppable:
+                    v_cache.crop(keep)
+                    cache = v_cache
+                else:
+                    cache = pre_step
+                    r_out = model.model(input_ids=tok_cur, past_key_values=cache, use_cache=True, return_dict=True)
+                    target_forwards += 1
+                    cache = (
+                        getattr(r_out, "cache", None)
+                        if getattr(r_out, "cache", None) is not None
+                        else r_out.past_key_values
+                    )
+                    if delta_head is not None:
+                        delta_head.prepare_copy_context(r_out.last_hidden_state, tok_cur, cache=cache, use_cache=True)
+                tok_cur = v_next
+                h_last = h_2[:, 0:1, :]
+
+        stats = {
+            "generated_tokens": generated,
+            "target_forwards": target_forwards,
+            "draft_steps": draft_steps,
+            "accepted": accepted_cnt,
+            "rejected": rejected_cnt,
+            "acceptance_rate": float(accepted_cnt) / max(1, draft_steps),
+            "tokens_per_forward": float(generated) / max(1, target_forwards),
+        }
+        return (seq, stats) if return_stats else seq
+    finally:
+        if was_training:
+            model.train()
 
 
 def generate_v3_tree_search(

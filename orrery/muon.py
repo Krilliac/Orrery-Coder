@@ -580,17 +580,79 @@ def newton_schulz_5_batched(
 _NORMUON_EPS = 1e-8
 
 OPTIM_STATE_DTYPES: dict[str, torch.dtype] = {"fp32": torch.float32, "bf16": torch.bfloat16}
+DEFAULT_MUON_INT8_BLOCK_SIZE: int = 2048
 _SR_CHUNK_ELEMS = 1 << 24  # bounds the fp32/int32 temporaries of a stochastic-rounding store to ~64 MB each
 
 
-def resolve_state_dtype(value: Any) -> torch.dtype:
-    """``"fp32"`` / ``"bf16"`` (or the matching ``torch.dtype``) -> the dtype of the optimizer's moment buffers."""
+def resolve_state_dtype(value: Any, *, allow_int8: bool = False) -> torch.dtype:
+    """``"fp32"`` / ``"bf16"`` (and optionally ``"int8"``) -> the dtype of the optimizer's moment buffers."""
+    if allow_int8 and (value == "int8" or value is torch.int8):
+        return torch.int8
     if isinstance(value, torch.dtype):
         if value in OPTIM_STATE_DTYPES.values():
             return value
     elif value in OPTIM_STATE_DTYPES:
         return OPTIM_STATE_DTYPES[value]
-    raise ValueError(f"optimizer state dtype must be one of {sorted(OPTIM_STATE_DTYPES)}, got {value!r}")
+    valid = sorted((*OPTIM_STATE_DTYPES, "int8")) if allow_int8 else sorted(OPTIM_STATE_DTYPES)
+    raise ValueError(f"optimizer state dtype must be one of {valid}, got {value!r}")
+
+
+@torch.no_grad()
+def quantize_blockwise_int8(
+    tensor: torch.Tensor,
+    block_size: int = DEFAULT_MUON_INT8_BLOCK_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``tensor`` symmetrically per contiguous block of ``block_size`` elements into int8 + fp32 scales.
+
+    Zero blocks and non-finite blocks receive a finite unit scale ``1.0`` so dequantization never produces NaN/Inf
+    or divides by zero. Returns ``(q_int8_same_shape, scales_fp32_1d)``.
+    """
+    bs = int(block_size)
+    if bs < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size!r}")
+    flat = tensor.detach().float().reshape(-1)
+    numel = flat.numel()
+    if numel == 0:
+        return (
+            torch.empty(tensor.shape, dtype=torch.int8, device=tensor.device),
+            torch.empty(0, dtype=torch.float32, device=tensor.device),
+        )
+    rem = numel % bs
+    padded = flat if rem == 0 else torch.cat([flat, flat.new_zeros(bs - rem)], dim=0)
+    blocks = padded.view(-1, bs)
+    amax = blocks.abs().amax(dim=-1)
+    safe = torch.isfinite(amax) & (amax > 0.0)
+    scale = torch.where(safe, amax / 127.0, torch.ones_like(amax))
+    scaled = torch.nan_to_num(blocks / scale.unsqueeze(-1), nan=0.0, posinf=127.0, neginf=-127.0)
+    q_blocks = torch.clamp(torch.round(scaled), -127, 127).to(torch.int8)
+    q = q_blocks.reshape(-1)[:numel].reshape(tensor.shape).contiguous()
+    return q, scale.to(torch.float32).contiguous()
+
+
+@torch.no_grad()
+def dequantize_blockwise_int8(
+    q: torch.Tensor,
+    scales: torch.Tensor,
+    block_size: int = DEFAULT_MUON_INT8_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Reconstruct an fp32 tensor of shape ``q.shape`` from symmetric blockwise int8 ``q`` and ``scales``."""
+    bs = int(block_size)
+    if bs < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size!r}")
+    numel = q.numel()
+    if numel == 0:
+        return torch.empty(q.shape, dtype=torch.float32, device=q.device)
+    expected_blocks = (numel + bs - 1) // bs
+    if scales.numel() != expected_blocks:
+        raise ValueError(
+            f"scales length {scales.numel()} does not match numel={numel} with block_size={bs} (expected {expected_blocks})"
+        )
+    q_flat = q.reshape(-1).float()
+    rem = numel % bs
+    padded = q_flat if rem == 0 else torch.cat([q_flat, q_flat.new_zeros(bs - rem)], dim=0)
+    blocks = padded.view(expected_blocks, bs)
+    sc = scales.to(device=q.device, dtype=torch.float32).view(expected_blocks, 1)
+    return (blocks * sc).reshape(-1)[:numel].reshape(q.shape).contiguous()
 
 
 @torch.no_grad()
@@ -1158,6 +1220,7 @@ class HybridMuonAdamW(Optimizer):
         ns_bucket_bytes: int | None = None,
         sr_weights: bool = False,
         samuon_rho: float = 0.0,
+        int8_block_size: int = DEFAULT_MUON_INT8_BLOCK_SIZE,
     ):
         if ns_coeffs not in NS_COEFF_SCHEDULES:
             raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {ns_coeffs!r}")
@@ -1167,6 +1230,8 @@ class HybridMuonAdamW(Optimizer):
             raise ValueError(f"normuon_beta2 must be in [0, 1), got {normuon_beta2!r}")
         if not (0.0 <= float(samuon_rho) < 1.0):
             raise ValueError(f"samuon_rho must be in [0, 1), got {samuon_rho!r}")
+        if int(int8_block_size) < 1:
+            raise ValueError(f"int8_block_size must be >= 1, got {int8_block_size!r}")
         defaults = dict(
             lr=lr,
             muon_lr=muon_lr,
@@ -1202,7 +1267,9 @@ class HybridMuonAdamW(Optimizer):
         self.samuon_rho = float(samuon_rho)  # SAMuon-lite rank-1 spectral head/bulk allocation (0 = off)
         self.sync_timing: bool = False  # see _timing_sync
         # Storage dtype of the Muon momentum, the NorMuon second moment and the dense AdamW moments.
-        self.state_dtype: torch.dtype = resolve_state_dtype(state_dtype)
+        self.state_dtype: torch.dtype = resolve_state_dtype(state_dtype, allow_int8=True)
+        self.int8_block_size: int = int(int8_block_size)
+        self.is_int8_muon: bool = self.state_dtype == torch.int8
         # Private rounding streams (the global RNG is untouched), one per device, all seeded identically. Under DDP
         # every rank sees the same all-reduced gradients and draws the same amounts, so ranks stay in lockstep and
         # round identically; this relies on identical gradients on every rank.
@@ -1254,6 +1321,7 @@ class HybridMuonAdamW(Optimizer):
         ns_bucket_bytes: int | None = None,
         sr_weights: bool = False,
         samuon_rho: float = 0.0,
+        int8_block_size: int = DEFAULT_MUON_INT8_BLOCK_SIZE,
     ) -> "HybridMuonAdamW":
         """Automatically partition parameters into Muon (2D hidden), AdamW (rest), and Sparse Engram.
 
@@ -1395,6 +1463,7 @@ class HybridMuonAdamW(Optimizer):
             ns_bucket_bytes=ns_bucket_bytes,
             sr_weights=sr_weights,
             samuon_rho=samuon_rho,
+            int8_block_size=int8_block_size,
         )
 
     def state_dict(self) -> dict[str, Any]:
@@ -1418,10 +1487,12 @@ class HybridMuonAdamW(Optimizer):
             "ns_coeffs": self.ns_coeffs,
             "ns_mode": self.ns_mode,
             "cautious_wd": self.cautious_wd,
-            "state_dtype": str(self.state_dtype),
+            "state_dtype": "int8" if self.is_int8_muon else str(self.state_dtype),
             "sr_weights": self.sr_weights,
             "samuon_rho": self.samuon_rho,
         }
+        if self.is_int8_muon:
+            sd["optimizer_options"]["int8_block_size"] = self.int8_block_size
         # Step-time / unique-row counters, so the means reported after a resume cover the whole run (DualOptimizer
         # persists its own the same way).
         sd["telemetry"] = {
@@ -1450,16 +1521,18 @@ class HybridMuonAdamW(Optimizer):
         """
         saved_opts = state_dict.get("optimizer_options")
         if isinstance(saved_opts, dict):
-            now = {
+            now: dict[str, Any] = {
                 "normuon": self.normuon,
                 "normuon_beta2": self.normuon_beta2,
                 "ns_coeffs": self.ns_coeffs,
                 "ns_mode": self.ns_mode,
                 "cautious_wd": self.cautious_wd,
-                "state_dtype": str(self.state_dtype),
+                "state_dtype": "int8" if self.is_int8_muon else str(self.state_dtype),
                 "sr_weights": self.sr_weights,
                 "samuon_rho": self.samuon_rho,
             }
+            if self.is_int8_muon:
+                now["int8_block_size"] = self.int8_block_size
             diff = {k: (saved_opts[k], now[k]) for k in now if k in saved_opts and saved_opts[k] != now[k]}
             if diff:
                 detail = ", ".join(f"{k}: checkpoint={a!r} this run={b!r}" for k, (a, b) in diff.items())
@@ -1483,12 +1556,30 @@ class HybridMuonAdamW(Optimizer):
                 stacklevel=3,
             )
 
+    def _uses_int8_momentum(self, p: torch.Tensor) -> bool:
+        return self.is_int8_muon and p.ndim == 2 and p.numel() >= self.int8_block_size
+
+    def _aux_state_dtype(self) -> torch.dtype:
+        return torch.bfloat16 if self.is_int8_muon else self.state_dtype
+
+    def _adam_state_dtype(self) -> torch.dtype:
+        return torch.float32 if self.is_int8_muon else self.state_dtype
+
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        keys = ("momentum_buffer", "normuon_v", "samuon_v", "exp_avg", "exp_avg_sq", "row_step")
+        keys = (
+            "momentum_buffer",
+            "momentum_buffer_int8",
+            "momentum_buffer_scales",
+            "normuon_v",
+            "samuon_v",
+            "exp_avg",
+            "exp_avg_sq",
+            "row_step",
+        )
         raw = _extract_raw_state_tensors(self.param_groups, state_dict, keys)
         current_groups = [{k: g[k] for k in self._RESUME_GROUP_KEYS if k in g} for g in self.param_groups]
         # The moment tensors are installed below from the exact saved copies, so they are withheld from the stock
-        # loader (which would first cast each to the parameter dtype: a transient fp32 copy of all bf16 state).
+        # loader (which would first cast each to the parameter dtype: a transient fp32 copy of all bf16/int8 state).
         super().load_state_dict(_strip_state_keys(state_dict, keys))
         self._warn_on_resume_mismatches(state_dict, current_groups)
         if self.state_dtype != torch.float32 or self.sr_weights:
@@ -1512,6 +1603,8 @@ class HybridMuonAdamW(Optimizer):
                         gen.set_state(gen_state.cpu())
         occupied = 0
         has_sparse = False
+        aux_dtype = self._aux_state_dtype()
+        adam_dtype = self._adam_state_dtype()
         for g_idx, group in enumerate(self.param_groups):
             is_muon = bool(group.get("use_muon", False))
             for p_idx, p in enumerate(group["params"]):
@@ -1520,15 +1613,54 @@ class HybridMuonAdamW(Optimizer):
                     continue
                 kept = raw.get((g_idx, p_idx), {})
                 # A saved buffer of the other dtype is converted to this optimizer's (fp32 -> bf16 rounds to nearest,
-                # bf16 -> fp32 is exact); row-sparse (Engram) Adam state is always fp32.
+                # bf16 -> fp32 is exact, fp32/bf16 <-> int8 quantizes/dequantizes blockwise); row-sparse (Engram)
+                # Adam state is always fp32.
                 sparse_state = bool(group.get("sparse_engram", False)) or "row_step" in kept
-                moment_dtype = torch.float32 if sparse_state else self.state_dtype
-                if is_muon and "momentum_buffer" in kept:
-                    st["momentum_buffer"] = _install_state_tensor(kept["momentum_buffer"], p.device, self.state_dtype)
+                moment_dtype = torch.float32 if sparse_state else adam_dtype
+                if is_muon:
+                    want_int8 = self._uses_int8_momentum(p)
+                    has_int8 = "momentum_buffer_int8" in kept and "momentum_buffer_scales" in kept
+                    saved_bs = int(st.pop("momentum_buffer_block_size", self.int8_block_size))
+                    if want_int8 and has_int8:
+                        if saved_bs == self.int8_block_size:
+                            st["momentum_buffer_int8"] = _install_state_tensor(
+                                kept["momentum_buffer_int8"], p.device, torch.int8
+                            )
+                            st["momentum_buffer_scales"] = _install_state_tensor(
+                                kept["momentum_buffer_scales"], p.device, torch.float32
+                            )
+                        else:
+                            buf32 = dequantize_blockwise_int8(
+                                kept["momentum_buffer_int8"].to(device=p.device),
+                                kept["momentum_buffer_scales"].to(device=p.device, dtype=torch.float32),
+                                saved_bs,
+                            )
+                            q_new, s_new = quantize_blockwise_int8(buf32, self.int8_block_size)
+                            st["momentum_buffer_int8"] = q_new
+                            st["momentum_buffer_scales"] = s_new
+                        st["momentum_buffer_block_size"] = self.int8_block_size
+                    elif want_int8 and "momentum_buffer" in kept:
+                        q_new, s_new = quantize_blockwise_int8(
+                            kept["momentum_buffer"].to(device=p.device, dtype=torch.float32), self.int8_block_size
+                        )
+                        st["momentum_buffer_int8"] = q_new
+                        st["momentum_buffer_scales"] = s_new
+                        st["momentum_buffer_block_size"] = self.int8_block_size
+                    elif not want_int8 and has_int8:
+                        target_mom_dt = torch.float32 if self.is_int8_muon else self.state_dtype
+                        buf32 = dequantize_blockwise_int8(
+                            kept["momentum_buffer_int8"].to(device=p.device),
+                            kept["momentum_buffer_scales"].to(device=p.device, dtype=torch.float32),
+                            saved_bs,
+                        )
+                        st["momentum_buffer"] = buf32.to(dtype=target_mom_dt)
+                    elif not want_int8 and "momentum_buffer" in kept:
+                        target_mom_dt = torch.float32 if self.is_int8_muon else self.state_dtype
+                        st["momentum_buffer"] = _install_state_tensor(kept["momentum_buffer"], p.device, target_mom_dt)
                 if is_muon and "normuon_v" in kept:
-                    st["normuon_v"] = _install_state_tensor(kept["normuon_v"], p.device, self.state_dtype)
+                    st["normuon_v"] = _install_state_tensor(kept["normuon_v"], p.device, aux_dtype)
                 if is_muon and "samuon_v" in kept:
-                    st["samuon_v"] = _install_state_tensor(kept["samuon_v"], p.device, self.state_dtype)
+                    st["samuon_v"] = _install_state_tensor(kept["samuon_v"], p.device, aux_dtype)
                 if "exp_avg" in kept:
                     st["exp_avg"] = _install_state_tensor(kept["exp_avg"], p.device, moment_dtype)
                 if "exp_avg_sq" in kept:
@@ -1592,7 +1724,7 @@ class HybridMuonAdamW(Optimizer):
         """The per-chunk ``[rows, 1]`` second-moment views of ``p`` (``split_n`` equal row blocks), created lazily."""
         st = self.state[p]
         if "normuon_v" not in st:
-            st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=self.state_dtype, device=p.device)
+            st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=self._aux_state_dtype(), device=p.device)
         return list(st["normuon_v"].chunk(split_n, dim=0)) if split_n > 1 else [st["normuon_v"]]
 
     def _normuon_views_for_slices(
@@ -1601,7 +1733,7 @@ class HybridMuonAdamW(Optimizer):
         """Mutable ``[length, 1]`` second-moment views for dim-0 ``(start, length)`` slices of ``p``."""
         st = self.state[p]
         if "normuon_v" not in st:
-            st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=self.state_dtype, device=p.device)
+            st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=self._aux_state_dtype(), device=p.device)
         buf = st["normuon_v"]
         return [buf.narrow(0, start, length) for start, length in slices]
 
@@ -1634,7 +1766,7 @@ class HybridMuonAdamW(Optimizer):
             st["samuon_v"] = torch.full(
                 (split_n, n_cols),
                 1.0 / math.sqrt(max(1, n_cols)),
-                dtype=self.state_dtype,
+                dtype=self._aux_state_dtype(),
                 device=p.device,
             )
         buf = st["samuon_v"]
@@ -1681,13 +1813,33 @@ class HybridMuonAdamW(Optimizer):
         p32.add_(upd32, alpha=-lr * scale)
         store_state_(p, p32, self._sr_generator(p.device))
 
+    def _init_int8_momentum_state(self, st: dict[str, Any], p: torch.nn.Parameter) -> None:
+        n_blocks = (p.numel() + self.int8_block_size - 1) // self.int8_block_size
+        st["momentum_buffer_int8"] = torch.zeros(p.shape, dtype=torch.int8, device=p.device)
+        st["momentum_buffer_scales"] = torch.ones(n_blocks, dtype=torch.float32, device=p.device)
+        st["momentum_buffer_block_size"] = self.int8_block_size
+
     def _momentum_update(self, p: torch.nn.Parameter, g: torch.Tensor, mom: float, nesterov: bool) -> torch.Tensor:
         """Advance ``p``'s momentum buffer with ``g`` and return the (Nesterov) update to orthogonalise.
 
-        fp32 state is updated in place exactly as before. bf16 state is read into an fp32 temporary, advanced there
-        and stored back by stochastic rounding, so the update itself never sees rounded moments of this step."""
+        fp32 state is updated in place exactly as before. bf16 and blockwise int8 states are read into an fp32
+        temporary, advanced there, and stored back (by stochastic rounding for bf16, or symmetric blockwise
+        quantization for int8), so the update itself never sees quantized moments of this step.
+        """
         st = self.state[p]
-        if self.state_dtype == torch.float32:
+        if self._uses_int8_momentum(p):
+            if "momentum_buffer_int8" not in st:
+                self._init_int8_momentum_state(st, p)
+            bs = int(st.get("momentum_buffer_block_size", self.int8_block_size))
+            b32 = dequantize_blockwise_int8(st["momentum_buffer_int8"], st["momentum_buffer_scales"], bs)
+            g32 = g.float()
+            b32.mul_(mom).add_(g32)
+            update = g32.add(b32, alpha=mom) if nesterov else b32
+            q_new, s_new = quantize_blockwise_int8(b32, bs)
+            st["momentum_buffer_int8"].copy_(q_new)
+            st["momentum_buffer_scales"].copy_(s_new)
+            return update
+        if self.state_dtype == torch.float32 or self.is_int8_muon:
             if "momentum_buffer" not in st:
                 st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
             buf = st["momentum_buffer"]
@@ -1716,16 +1868,58 @@ class HybridMuonAdamW(Optimizer):
     ) -> list[torch.Tensor]:
         """Advance disjoint dim-0 slices of ``p``'s momentum buffer in place, returning per-slice updates."""
         st = self.state[p]
+        grad = p.grad
+        assert grad is not None
+        if self._uses_int8_momentum(p):
+            if "momentum_buffer_int8" not in st:
+                self._init_int8_momentum_state(st, p)
+            bs = int(st.get("momentum_buffer_block_size", self.int8_block_size))
+            q_flat = st["momentum_buffer_int8"].reshape(-1)
+            scales = st["momentum_buffer_scales"]
+            total = q_flat.numel()
+            n_cols = int(p.shape[1])
+            # Merge overlapping block intervals touched by `slices` so untouched blocks suffer zero re-quantization.
+            raw_spans: list[tuple[int, int, int, int, int]] = []
+            for idx, (start, length) in enumerate(slices):
+                s_lo = start * n_cols
+                s_hi = (start + length) * n_cols
+                b0 = s_lo // bs
+                b1 = (s_hi - 1) // bs + 1
+                raw_spans.append((b0, b1, idx, start, length))
+            raw_spans.sort(key=lambda x: (x[0], x[1]))
+            merged: list[tuple[int, int, list[tuple[int, int, int]]]] = []
+            for b0, b1, idx, start, length in raw_spans:
+                if merged and b0 <= merged[-1][1]:
+                    prev_b0, prev_b1, items = merged[-1]
+                    items.append((idx, start, length))
+                    merged[-1] = (prev_b0, max(prev_b1, b1), items)
+                else:
+                    merged.append((b0, b1, [(idx, start, length)]))
+            out_by_idx: list[torch.Tensor | None] = [None] * len(slices)
+            for b0, b1, items in merged:
+                e0 = b0 * bs
+                e1 = min(total, b1 * bs)
+                seg32 = dequantize_blockwise_int8(q_flat[e0:e1], scales[b0:b1], bs)
+                for idx, start, length in items:
+                    s_lo = start * n_cols
+                    s_hi = (start + length) * n_cols
+                    buf_s = seg32[s_lo - e0 : s_hi - e0]
+                    g_s = grad.narrow(0, start, length).reshape(-1).float()
+                    buf_s.mul_(mom).add_(g_s)
+                    upd = g_s.add(buf_s, alpha=mom) if nesterov else buf_s.clone()
+                    out_by_idx[idx] = upd.reshape(length, n_cols)
+                q_seg, s_seg = quantize_blockwise_int8(seg32, bs)
+                q_flat[e0:e1].copy_(q_seg)
+                scales[b0:b1].copy_(s_seg)
+            return [u for u in out_by_idx if u is not None]
         if "momentum_buffer" not in st:
-            if self.state_dtype == torch.float32:
+            if self.state_dtype == torch.float32 or self.is_int8_muon:
                 st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
             else:
                 st["momentum_buffer"] = torch.zeros(p.shape, dtype=self.state_dtype, device=p.device)
         buf = st["momentum_buffer"]
-        grad = p.grad
-        assert grad is not None
         updates: list[torch.Tensor] = []
-        if self.state_dtype == torch.float32:
+        if self.state_dtype == torch.float32 or self.is_int8_muon:
             for start, length in slices:
                 buf_s = buf.narrow(0, start, length)
                 g_s = grad.narrow(0, start, length).to(buf.dtype)
@@ -2029,12 +2223,13 @@ class HybridMuonAdamW(Optimizer):
 
             if "step" not in st:
                 st["step"] = 0
-                if self.state_dtype == torch.float32:
+                adam_dt = self._adam_state_dtype()
+                if adam_dt == torch.float32:
                     st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
                     st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
                 else:
-                    st["exp_avg"] = torch.zeros(p.shape, dtype=self.state_dtype, device=p.device)
-                    st["exp_avg_sq"] = torch.zeros(p.shape, dtype=self.state_dtype, device=p.device)
+                    st["exp_avg"] = torch.zeros(p.shape, dtype=adam_dt, device=p.device)
+                    st["exp_avg_sq"] = torch.zeros(p.shape, dtype=adam_dt, device=p.device)
             st["step"] += 1
             if (
                 p.dtype == torch.float32
@@ -2635,7 +2830,8 @@ class SNOOOuterOptimizer:
         self.every: int = int(every)
         self.outer_lr: float = float(outer_lr)
         self.outer_momentum: float = float(outer_momentum)
-        self._state_dtype: torch.dtype = resolve_state_dtype(state_dtype)
+        eff_snoo_dtype = "bf16" if (state_dtype == "int8" or state_dtype is torch.int8) else state_dtype
+        self._state_dtype: torch.dtype = resolve_state_dtype(eff_snoo_dtype)
         self._offload_device: torch.device = torch.device(offload_device)
         self._sr_gen: torch.Generator | None = None
         self.inner_step: int = 0
