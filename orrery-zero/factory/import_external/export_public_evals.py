@@ -19,8 +19,9 @@ of the export).
   ``MAX_DECOMPRESSED_BYTES``), the bytes a tar header (pax / GNU long-name payload) may consume while the next member is
   located (``MAX_HEADER_BYTES``) and every selected member's length against its declared size; the declared-size sums
   (``MAX_UNPACKED_BYTES``, ``MAX_MEMBERS``) are an early guard only.
-* Downloads follow redirects hop by hop: every hop must be https on an allowlisted host (default port only) and, when the
-  pinned url carries a 40-hex commit sha, must contain that sha.
+* Downloads follow redirects hop by hop: every hop must be https on an allowlisted host (default port only, no query,
+  params or fragment, clean path) and, when the pinned url carries a 40-hex commit sha, every hop must keep the same
+  ``owner/repo`` prefix on GitHub and match that exact sha in its path.
 * Writes only below ``--root`` (downloads are staged in ``<root>/.staging`` and removed afterwards).
 * Sets with no official Hugging Face source are listed in ``SKIPPED`` with the reason and are never replaced by an
   unofficial copy.
@@ -279,11 +280,13 @@ def _validate_archive_spec(name: str, spec: dict[str, Any]) -> None:
         raise ExportError(f"{name}: revision must be a full 40-hex commit sha, not {rev!r}")
     if sha is not None and not _SHA256_RX.match(sha):
         raise ExportError(f"{name}: archive_sha256 must be 64 hex digits")
-    if rev is not None and rev not in spec["url"]:
-        raise ExportError(f"{name}: the archive url must contain the pinned commit sha")
-    _check_url(spec["url"])
+    _check_url(
+        spec["url"],
+        pin=rev,
+        repo_prefix=_url_repo_prefix(spec["repo_url"]) if (rev is not None and spec.get("repo_url")) else None,
+    )
     if spec.get("license_url"):
-        _check_url(spec["license_url"])
+        _check_url(spec["license_url"], pin=_url_pin(spec["license_url"]))
     if spec.get("format") != "tar.gz":
         raise ExportError(f"{name}: format must be tar.gz (zip is not supported)")
     if spec.get("license_url") and spec.get("license_format") != "tar.gz":
@@ -395,43 +398,103 @@ def _export_one(hub: Any, fetcher: Any, name: str, spec: dict[str, Any], root: P
 # --------------------------------------------------------------------------- archive sources
 
 ALLOWED_HOSTS = ("codeload.github.com", "github.com", "people.eecs.berkeley.edu")
+_GITHUB_HOSTS = frozenset({"codeload.github.com", "github.com"})
 MAX_ARCHIVE_BYTES = 2 << 30     # compressed download
 MAX_MEMBER_BYTES = 512 << 20    # one selected member
 MAX_UNPACKED_BYTES = 8 << 30    # sum of every member's declared size (early tar-bomb guard)
 MAX_MEMBERS = 500_000
 MAX_DECOMPRESSED_BYTES = MAX_UNPACKED_BYTES + (256 << 20)  # real bytes out of the gzip stream (declared sizes + headers/padding)
 MAX_HEADER_BYTES = 1 << 20      # bytes consumed locating one member beyond skipping the previous one (pax / GNU long-name payloads)
-_PIN_RX = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")
+_PIN_RX = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{40}(?![0-9a-fA-F])")
+
+
+def _path_segments(path: str) -> list[str]:
+    """Split a URL path into segments, refusing backslashes, empty segments, encoded slashes/delimiters, or dot-segments."""
+    from urllib.parse import unquote
+    if not path.startswith("/") or "\\" in path or "//" in path:
+        raise ExportError(f"unsafe url path {path!r}")
+    raw_segs = path.lstrip("/").split("/")
+    if any(s in ("", ".", "..") for s in raw_segs):
+        raise ExportError(f"unsafe url path {path!r}")
+    decoded = path
+    while True:
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if any(ch in decoded for ch in ("?", "#", ";", "\\")) or "//" in decoded:
+        raise ExportError(f"unsafe url path {path!r}")
+    dec_segs = decoded.lstrip("/").split("/")
+    if len(dec_segs) != len(raw_segs) or any(s in ("", ".", "..") for s in dec_segs):
+        raise ExportError(f"unsafe url path {path!r}")
+    return raw_segs
 
 
 def _url_pin(url: str) -> Optional[str]:
-    """The 40-hex commit sha a pinned download url carries (None for a release asset pinned by archive_sha256)."""
-    m = _PIN_RX.search(url)
+    """The 40-hex commit sha a pinned download url carries in its path (None for a release asset pinned by archive_sha256)."""
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    path = u.path
+    if (u.hostname or "") in _GITHUB_HOSTS:
+        segs = [s for s in path.split("/") if s]
+        path = "/".join(segs[2:])
+    m = _PIN_RX.search(path)
     return m.group(0) if m else None
 
 
-def _check_url(url: str, pin: Optional[str] = None) -> None:
-    """https only, default port, allowlisted host; with ``pin`` the url must contain that commit sha."""
+def _url_repo_prefix(url: str) -> Optional[tuple[str, str]]:
+    """``(owner, repo)`` (casefolded) for a GitHub / codeload archive URL, else None."""
     from urllib.parse import urlparse
+    u = urlparse(url)
+    if (u.hostname or "") not in _GITHUB_HOSTS:
+        return None
+    segs = _path_segments(u.path)
+    if len(segs) < 2:
+        return None
+    return (segs[0].casefold(), segs[1].casefold())
+
+
+def _check_url(url: str, pin: Optional[str] = None, repo_prefix: Optional[tuple[str, str]] = None) -> None:
+    """https only, default port, allowlisted host, no query/params/fragment/userinfo, clean path; with ``repo_prefix``
+    the url must stay on GitHub under the same ``owner/repo`` prefix; with ``pin`` the path must end in that exact
+    40-hex commit sha (or ``<sha>.tar.gz``) and carry no other sha."""
+    from urllib.parse import urlparse
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ExportError(f"{url!r}: download urls may not contain whitespace or control characters")
     u = urlparse(url)
     try:
         port = u.port
     except ValueError:
         port = -1
-    if u.scheme != "https" or (u.hostname or "") not in ALLOWED_HOSTS or port not in (None, 443):
+    if (u.scheme != "https" or (u.hostname or "") not in ALLOWED_HOSTS or port not in (None, 443)
+            or u.username is not None or u.password is not None):
         raise ExportError(f"{url}: only https downloads from {', '.join(ALLOWED_HOSTS)} are allowed")
-    if pin is not None and pin not in url:
-        raise ExportError(f"{url}: the url does not contain the pinned commit sha {pin}")
+    if u.query or u.fragment or u.params or "?" in url or "#" in url or ";" in url:
+        raise ExportError(f"{url}: download urls and redirects may not carry a query, params or fragment")
+    segs = _path_segments(u.path)
+    if repo_prefix is not None:
+        if (u.hostname or "") not in _GITHUB_HOSTS or len(segs) < 3 or (segs[0].casefold(), segs[1].casefold()) != repo_prefix:
+            raise ExportError(f"{url}: redirect left the pinned owner/repo {repo_prefix[0]}/{repo_prefix[1]}")
+    if pin is not None:
+        tail_segs = segs[2:] if repo_prefix is not None else segs
+        pins = _PIN_RX.findall("/".join(tail_segs))
+        if pins != [pin] or not tail_segs or tail_segs[-1] not in (pin, f"{pin}.tar.gz"):
+            raise ExportError(f"{url}: the url path does not match the pinned commit sha {pin}")
 
 
-def _redirect_handler(pin: Optional[str]) -> Any:
+def _redirect_handler(pin: Optional[str], repo_prefix: Optional[tuple[str, str]] = None) -> Any:
     """A redirect handler that vets every hop with ``_check_url`` before it is followed (the default handler follows
     http, https and ftp redirects to any host)."""
     import urllib.request
 
     class CheckedRedirects(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-            _check_url(newurl, pin)
+            for hdr in ("Location", "URI"):
+                vals = headers.get_all(hdr) if hasattr(headers, "get_all") else ([headers.get(hdr)] if headers.get(hdr) else [])
+                for loc in vals or ():
+                    if any(ch in loc for ch in ("?", "#", ";")):
+                        raise ExportError(f"{loc}: redirect Location may not carry a query, params or fragment")
+            _check_url(newurl, pin, repo_prefix)
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     return CheckedRedirects()
@@ -448,11 +511,12 @@ class Fetcher:
         import urllib.request
         _check_url(url)
         pin = _url_pin(url)
-        opener = urllib.request.build_opener(_redirect_handler(pin), *self._handlers)
+        repo_prefix = _url_repo_prefix(url)
+        opener = urllib.request.build_opener(_redirect_handler(pin, repo_prefix), *self._handlers)
         req = urllib.request.Request(url, headers={"User-Agent": "orrery-export-public-evals"})
         total = 0
         with opener.open(req, timeout=120) as resp:
-            _check_url(resp.geturl(), pin)
+            _check_url(resp.geturl(), pin, repo_prefix)
             with open(dest, "wb") as fh:
                 while True:
                     chunk = resp.read(1 << 20)
