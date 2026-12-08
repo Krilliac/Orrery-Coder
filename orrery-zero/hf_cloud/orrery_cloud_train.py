@@ -108,10 +108,21 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
     "--intra-doc-mask": None,
     "--doc-shuffle": None,
     "--grad-checkpoint": None,
+    "--grad-checkpoint-mode": "choice",
     "--no-batched-ns": None,
     "--no-final-save": None,
     "--compile-ns": None,
     "--compile-mode": "choice",
+    "--combine-step-stats": None,
+    "--fused-projections": None,
+    "--muon-ns-mode": "choice",
+    "--mu-centering": None,
+    "--cautious-wd": None,
+    "--sr-bf16-weights": None,
+    "--ocp-fp8-linear": None,
+    "--ocp-fp8-recipe": "choice",
+    "--fp8-decay-to-bf16-frac": "float",
+    "--samuon-rho": "float",
 }
 
 # Parameters of these modules are fed only by auxiliary losses that ``return_pure_ce=True`` (the preflight's
@@ -122,10 +133,19 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
 PURE_CE_NO_GRAD_PREFIXES: tuple[str, ...] = ("mtp_heads.", "delta_head.", "mental_compiler_head.")
 
 # Half-open [low, high) range for numeric allowlisted flags.
-TRAIN_FLAG_RANGES: dict[str, tuple[float, float]] = {"--normuon-beta2": (0.0, 1.0)}
+TRAIN_FLAG_RANGES: dict[str, tuple[float, float]] = {
+    "--normuon-beta2": (0.0, 1.0),
+    "--fp8-decay-to-bf16-frac": (0.0, 1.0),
+    "--samuon-rho": (0.0, 0.5),
+}
 
 # Exact accepted values for "choice" flags; these mirror the argparse ``choices`` in orrery/train_lm.py.
-TRAIN_FLAG_CHOICES: dict[str, tuple[str, ...]] = {"--compile-mode": ("blocks", "model")}
+TRAIN_FLAG_CHOICES: dict[str, tuple[str, ...]] = {
+    "--compile-mode": ("blocks", "model"),
+    "--grad-checkpoint-mode": ("full", "sac"),
+    "--muon-ns-mode": ("standard", "gram", "turbo4"),
+    "--ocp-fp8-recipe": ("rowwise", "tensorwise"),
+}
 
 # Named recipes: the flags plus the scalar settings that go with them. ``d1`` is the local D1 recipe.
 TRAIN_RECIPES: dict[str, dict[str, Any]] = {
