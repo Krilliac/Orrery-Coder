@@ -389,8 +389,12 @@ class _OcpFP8LinearFn(torch.autograd.Function):
                 dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
             dw = None
             if ctx.needs_input_grad[1]:
-                assert dyq is not None and s_dy is not None
-                dytq = dyq.t().contiguous()
+                assert s_dy is not None
+                # Quantize dy_t from BF16 using the already-computed s_dy (avoids Inductor's e5m2 transpose NaN bug
+                # while still eliminating the second amax reduction on dy_t and keeping 1-byte saved xq).
+                dytq = (
+                    dy_2d.t().contiguous().float() * (1.0 / s_dy)
+                ).clamp(-OCP_E5M2_MAX, OCP_E5M2_MAX).to(OCP_FP8_BWD_DTYPE)
                 xtq = xq.t().contiguous()
                 dw_raw = _call_scaled_mm(dytq, xtq.t(), scale_a=s_dy, scale_b=sx, out_dtype=torch.bfloat16)
                 dw = dw_raw.to(weight.dtype)
