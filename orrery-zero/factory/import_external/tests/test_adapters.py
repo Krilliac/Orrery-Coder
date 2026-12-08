@@ -338,6 +338,68 @@ def test_tldr_destructive_command_drops_page(tmp_path):
     assert _counters(res, "tldr_pages")["rows"]["tldr_pages"]["markdown"]["dropped"] == {"path_blocklist:destructive_command": 1}
 
 
+def test_tldr_adapter_ignores_external_git_env_and_uses_no_optional_locks(tmp_path, monkeypatch):
+    from import_external.adapters import tldr_pages
+    from import_external.dates import git_commit_date
+
+    repo_a, sha_a = _tldr_repo(tmp_path / "a", "2021-01-01T00:00:00+00:00")
+    repo_b, sha_b = _tldr_repo(tmp_path / "b", "2021-06-01T00:00:00+00:00")
+    assert sha_a != sha_b
+    monkeypatch.setenv("GIT_DIR", str(repo_b / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo_b))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(repo_b / ".git" / "index"))
+
+    seen_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        seen_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(tldr_pages.subprocess, "run", spy_run)
+    ad = TldrPagesAdapter(repo_a, sha_a, datetime(2023, 1, 1).date())
+    assert ad.commit_date == datetime(2021, 1, 1, tzinfo=timezone.utc)
+    assert git_commit_date(repo_a, sha_a) == datetime(2021, 1, 1, tzinfo=timezone.utc)
+    assert seen_cmds and all("--no-optional-locks" in c for c in seen_cmds)
+
+
+def test_tldr_adapter_timeout_and_commit_date_errors_raise_pin_error(tmp_path, monkeypatch):
+    from import_external.adapters import tldr_pages
+
+    repo, sha = _tldr_repo(tmp_path, "2021-01-01T00:00:00+00:00")
+    cutoff = datetime(2023, 1, 1).date()
+
+    monkeypatch.setattr(tldr_pages, "_git", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(["git"], 120)))
+    with pytest.raises(PinError):
+        TldrPagesAdapter(repo, sha, cutoff)
+
+    monkeypatch.undo()
+    monkeypatch.setattr(tldr_pages, "git_commit_date",
+                        lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(["git"], 60)))
+    with pytest.raises(PinError):
+        TldrPagesAdapter(repo, sha, cutoff)
+
+    monkeypatch.setattr(tldr_pages, "git_commit_date",
+                        lambda *a, **k: (_ for _ in ()).throw(subprocess.CalledProcessError(128, ["git"])))
+    with pytest.raises(PinError):
+        TldrPagesAdapter(repo, sha, cutoff)
+
+
+def test_tldr_repo_helper_isolated_from_git_env_and_global_config(tmp_path, monkeypatch):
+    other, other_sha = _tldr_repo(tmp_path / "other", "2020-05-01T00:00:00+00:00")
+    cfg = tmp_path / "hostile.gitconfig"
+    cfg.write_text("[commit]\n\tgpgsign = true\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
+
+    repo, sha = _tldr_repo(tmp_path / "fresh", "2021-01-01T00:00:00+00:00")
+    assert sha != other_sha
+    assert _git(other, "rev-parse", "HEAD") == other_sha
+    TldrPagesAdapter(repo, sha, datetime(2023, 1, 1).date())
+
+
 def test_cli_script_runs_under_isolated_mode():
     script = Path(__file__).resolve().parents[1] / "run_import_gate.py"
     out = subprocess.run([sys.executable, "-I", str(script), "--help"], capture_output=True, text=True, timeout=300)
