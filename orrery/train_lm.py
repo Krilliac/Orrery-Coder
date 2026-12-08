@@ -132,7 +132,9 @@ from orrery.modeling_orrery import (  # noqa: E402
 )
 from orrery.release_hygiene import copy_remote_code, scrub_release_files  # noqa: E402
 from orrery.muon import (  # noqa: E402
+    NS_MODES,
     HybridMuonAdamW,
+    SNOOOuterOptimizer,
     build_fused_adamw_with_sparse_engram,
     core_parameters,
     engram_cpu_grads_finite,
@@ -2585,6 +2587,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Newton-Schulz coefficient schedule for Muon: the fixed quintic, or per-iteration Polar Express coefficients",
     )
     parser.add_argument(
+        "--muon-ns-mode",
+        choices=list(NS_MODES),
+        default="standard",
+        help="Newton-Schulz execution mode for Muon: 'standard' (exact baseline), 'gram' (Dion3/Polar-Switch Gram-NS "
+        "with symmetric A = X @ X^T + fused NorMuon, exact math), or 'turbo4' (Turbo-Muon AOL-preconditioned 4-step "
+        "NS, opt-in Tier B ladder gate)",
+    )
+    parser.add_argument(
+        "--snoo-every",
+        type=int,
+        default=0,
+        help="Single-GPU K=1 SNOO outer Nesterov step cadence in inner optimizer steps (0 disables; arXiv:2510.15830v1)",
+    )
+    parser.add_argument(
+        "--snoo-lr",
+        type=float,
+        default=0.7,
+        help="SNOO outer Nesterov learning rate (default 0.7; MuLoCo K=1 optimal)",
+    )
+    parser.add_argument(
+        "--snoo-momentum",
+        type=float,
+        default=0.6,
+        help="SNOO outer Nesterov momentum in [0, 1) (default 0.6; MuLoCo K=1 optimal)",
+    )
+    parser.add_argument(
         "--cautious-wd",
         action="store_true",
         help="Cautious weight decay: decay only where sign(update) == sign(param) (Muon and Adam groups of --optimizer muon)",
@@ -2985,6 +3013,18 @@ def mu_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def snoo_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Single-GPU K=1 SNOO outer Nesterov options (default off), recorded in ``run_config``."""
+    return {
+        "snoo_every": int(getattr(args, "snoo_every", 0)),
+        "snoo_lr": float(getattr(args, "snoo_lr", 0.7)),
+        "snoo_momentum": float(getattr(args, "snoo_momentum", 0.6)),
+    }
+
+
+_SNOO_OPT_DEFAULTS: dict[str, Any] = snoo_opts_from_args(argparse.Namespace())
+
+
 def _refuse_z_loss_with_delta_head(cfg: Any, z_loss_coef: float) -> None:
     """The z-loss is not implemented for the delta/span output heads (modeling raises on the first training
     forward); say so before the optimizer, data and the device copy are set up."""
@@ -3122,6 +3162,18 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             "a --resume checkpoint keeps the config it was saved with"
         )
     opts = optim_opts_from_args(args)
+    snoo_opts = snoo_opts_from_args(args)
+    ns_mode = str(getattr(args, "muon_ns_mode", "standard"))
+    if ns_mode not in NS_MODES:
+        problems.append(f"--muon-ns-mode must be one of {NS_MODES}, got {ns_mode!r}")
+    if snoo_opts["snoo_every"] < 0:
+        problems.append(f"--snoo-every must be >= 0, got {snoo_opts['snoo_every']}")
+    if not (math.isfinite(snoo_opts["snoo_lr"]) and snoo_opts["snoo_lr"] > 0.0):
+        problems.append(f"--snoo-lr must be finite and > 0, got {snoo_opts['snoo_lr']}")
+    if not (math.isfinite(snoo_opts["snoo_momentum"]) and 0.0 <= snoo_opts["snoo_momentum"] < 1.0):
+        problems.append(f"--snoo-momentum must be in [0, 1), got {snoo_opts['snoo_momentum']}")
+    if snoo_opts["snoo_every"] > 0 and getattr(args, "coordinator", None):
+        problems.append("--snoo-every > 0 cannot be combined with --coordinator (SparseLoCo already runs an outer optimizer)")
     if not getattr(args, "mu_loss_coef", 0.0) >= 0.0:
         problems.append(f"--mu-loss-coef must be >= 0, got {args.mu_loss_coef}")
     if not 0.0 <= opts["normuon_beta2"] < 1.0:
@@ -3138,6 +3190,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 ("--normuon", opts["normuon"]),
                 ("--normuon-beta2", opts["normuon_beta2"] != 0.95),
                 ("--ns-coeffs", opts["ns_coeffs"] != "default"),
+                ("--muon-ns-mode", ns_mode != "standard"),
                 ("--cautious-wd", opts["cautious_wd"]),
                 ("--optim-state-dtype", opts["optim_state_dtype"] != "fp32"),
                 ("--embed-lr-mult", opts["embed_lr_mult"] != 1.0),
@@ -4044,6 +4097,7 @@ def _main_body(
             batched_ns=not args.no_batched_ns,
             ns_bucket_bytes=ns_cap["bytes"],
             compile_ns=args.compile_ns,
+            ns_mode=str(getattr(args, "muon_ns_mode", "standard")),
             **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
     else:
@@ -4053,6 +4107,8 @@ def _main_body(
             weight_decay=args.weight_decay,
             engram_lr=args.engram_lr,
         )
+    snoo_opts = snoo_opts_from_args(args)
+    snoo: SNOOOuterOptimizer | None = None
 
     if args.sync_optimizer_timing:
         optimizer.sync_timing = True
@@ -4262,6 +4318,8 @@ def _main_body(
         "weight_decay": args.weight_decay,
         "optim_opts": optim_opts,
         "mu_opts": mu_opts,
+        "muon_ns_mode": str(getattr(args, "muon_ns_mode", "standard")),
+        "snoo_opts": snoo_opts,
         "train_expert": args.train_expert,
         "seed": args.seed,
         "architecture": {
@@ -4406,6 +4464,12 @@ def _main_body(
                     **mu_opts_from_args(argparse.Namespace()),
                     **(saved_mu if isinstance(saved_mu, dict) else {}),
                 }
+                saved_cfg.setdefault("muon_ns_mode", "standard")
+                saved_snoo = saved_cfg.get("snoo_opts")
+                saved_cfg["snoo_opts"] = {
+                    **_SNOO_OPT_DEFAULTS,
+                    **(saved_snoo if isinstance(saved_snoo, dict) else {}),
+                }
                 # States written before FP8 status and the full model config were recorded cannot vouch for either.
                 # Fill the missing records with values that differ from any real run, so the comparison refuses
                 # them by name (unless --allow-resume-mismatch) instead of skipping the absent keys.
@@ -4546,6 +4610,38 @@ def _main_body(
                 f"step={start_step}, tokens_seen={tokens_seen:,}",
                 flush=True,
             )
+
+        if snoo_opts["snoo_every"] > 0:
+            # Created AFTER --resume-state restores model weights so the anchor matches the live weights.
+            snoo = SNOOOuterOptimizer(
+                model,
+                every=snoo_opts["snoo_every"],
+                outer_lr=snoo_opts["snoo_lr"],
+                outer_momentum=snoo_opts["snoo_momentum"],
+                state_dtype=optim_opts["optim_state_dtype"],
+                offload_device="cpu",
+            )
+            if resume_file is not None:
+                saved_snoo_state = extra.get("snoo_state")
+                if isinstance(saved_snoo_state, dict):
+                    snoo.load_state_dict(saved_snoo_state)
+                    print(
+                        f"Restored SNOO outer optimizer state (outer_step={snoo.outer_step}, "
+                        f"inner_step={snoo.inner_step}/{snoo.every})",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"NOTE: resumed state had no SNOO state; anchored SNOO on step {start_step} weights "
+                        f"(every={snoo.every}, lr={snoo.outer_lr}, momentum={snoo.outer_momentum}).",
+                        flush=True,
+                    )
+            else:
+                print(
+                    f"SNOO outer Nesterov enabled (every={snoo.every}, lr={snoo.outer_lr}, "
+                    f"momentum={snoo.outer_momentum}, state_dtype={optim_opts['optim_state_dtype']}, offload=cpu)",
+                    flush=True,
+                )
 
         if args.coordinator:
             # After the resume above: ``pull`` loads the coordinator's current global weights into ``model`` and
@@ -4844,6 +4940,7 @@ def _main_body(
                             "save_reason": reason,
                             "ns_bucket_bytes": ns_cap["bytes"],
                             "nonfinite_skipped_total": nonfinite_skipped_total,
+                            **({"snoo_state": snoo.state_dict()} if snoo is not None else {}),
                         },
                     )
                 except OSError as save_exc:
@@ -5213,6 +5310,10 @@ def _main_body(
                     optimizer.step()
                     if mu_opts["mu_centering"]:
                         apply_mu_centering(unwrap_model(model).get_input_embeddings().weight)
+                    if snoo is not None:
+                        snoo_rec = snoo.step(model)
+                        if snoo_rec is not None and is_main_process:
+                            _log_event("snoo", step=step + 1, tokens=tokens_seen, **snoo_rec)
                 # The new weights, step number, counters and loader cursor become the step boundary together. The
                 # state stays checkpoint-ineligible (still "inside the optimizer step") until all of them are
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.
@@ -5637,6 +5738,18 @@ def _main_body(
             "optimizer": args.optimizer,
             "batched_ns": (not args.no_batched_ns) if args.optimizer == "muon" else False,
             "compile_ns": bool(args.compile_ns) if args.optimizer == "muon" else False,
+            "muon_ns_mode": str(getattr(args, "muon_ns_mode", "standard")) if args.optimizer == "muon" else None,
+            "snoo": (
+                {
+                    "every": snoo.every,
+                    "outer_lr": snoo.outer_lr,
+                    "outer_momentum": snoo.outer_momentum,
+                    "outer_steps": snoo.outer_step,
+                    "inner_step": snoo.inner_step,
+                }
+                if snoo is not None
+                else None
+            ),
             **_fit_receipt(args, ns_cap["bytes"]),
             "engram_mode": engram_mode,
             "engram_device": str(model.model.engram.table.weight.device) if model.model.engram is not None else "off",
