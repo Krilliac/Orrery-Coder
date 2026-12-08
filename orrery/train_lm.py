@@ -137,8 +137,15 @@ from orrery.muon import (  # noqa: E402
     core_parameters,
     engram_cpu_grads_finite,
 )
+from orrery import pp_transport  # noqa: E402
+from orrery.data_pipeline import normalize_worker_weights  # noqa: E402
 from orrery.push_to_hf import TRANSFORMERS_REQUIREMENT, card_feature_tags, config_layer_types  # noqa: E402
-from orrery.sparseloco import SparseLoCoWorker  # noqa: E402
+from orrery.sparseloco import (  # noqa: E402
+    AsymmetricDiLoCoCoordinator,
+    AsymmetricDiLoCoWorker,
+    SparseLoCoWorker,
+    damp_optimizer_first_moments,
+)
 
 
 PRESETS = {
@@ -2935,6 +2942,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--worker-id", type=str, default="main-5070ti")
     parser.add_argument("--sync-every", type=int, default=100)
     parser.add_argument("--sparse-density", type=float, default=0.05)
+    parser.add_argument(
+        "--worker-weights",
+        type=str,
+        default=None,
+        help="Optional comma-separated positive shard weights matching --world-size (e.g. '1.0,0.2' for heterogeneous speeds)",
+    )
+    parser.add_argument(
+        "--diloco-role",
+        choices=("coordinator", "worker"),
+        default=None,
+        help="Opt-in Asymmetric DiLoCo / SparseLoCo v2 role over 8-stream pp_transport (in-process coordinator on Main, or remote worker)",
+    )
+    parser.add_argument("--diloco-host", type=str, default="127.0.0.1", help="Bind host (coordinator) or target host (worker) for DiLoCo v2")
+    parser.add_argument("--diloco-port", type=int, default=29610, help="TCP port for DiLoCo v2 pp_transport")
+    parser.add_argument("--diloco-allowed-peer", type=str, default=None, help="Allowed peer IP literal for DiLoCo v2 coordinator")
+    parser.add_argument("--diloco-allow-any-peer", action="store_true", help="Allow any peer IP on DiLoCo v2 coordinator (logged)")
+    parser.add_argument("--diloco-secret-file", type=Path, default=None, help="Pre-shared key file for DiLoCo v2 (default: $ORRERY_PP_SECRET_FILE)")
+    parser.add_argument("--diloco-streams", type=int, default=8, help="Parallel TCP data streams per direction for DiLoCo v2")
+    parser.add_argument("--diloco-outer-lr", type=float, default=0.7, help="Outer Nesterov learning rate for DiLoCo v2")
+    parser.add_argument("--diloco-outer-momentum", type=float, default=0.7, help="Outer Nesterov momentum for DiLoCo v2")
+    parser.add_argument("--diloco-momentum-dtype", choices=("bf16", "fp32"), default="bf16", help="Coordinator outer momentum storage dtype (bf16 uses stochastic rounding)")
+    parser.add_argument("--diloco-push-codec", choices=("dct64_int4", "dense_int4"), default="dct64_int4", help="Worker -> coordinator push codec")
+    parser.add_argument("--diloco-pull-codec", choices=("int4_g64", "fp32_exact"), default="int4_g64", help="Coordinator -> worker coupled delta-pull codec")
+    parser.add_argument("--diloco-density", type=float, default=0.03, help="DCT-64 top-k density for DiLoCo v2 push")
+    parser.add_argument("--diloco-mom-damp", type=float, default=1.0, help="Optional post-sync first-moment dampening factor in [0, 1] (preserves second moments)")
+    parser.add_argument("--diloco-sync-timeout", type=float, default=120.0, help="Seconds coordinator waits for remote worker push before continuing solo")
+    parser.add_argument("--diloco-wait-for-worker", type=float, default=0.0, help="Optional seconds coordinator waits for initial worker join before step 1 (0 = start immediately)")
     parser.add_argument("--out", type=Path, default=ROOT / "orrery" / "hf_release")
     parser.add_argument("--release-name", type=str, default=None, help="Optional release folder name under --out")
     return parser
@@ -3098,6 +3132,36 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             "--coordinator needs --data-dir or --data-families: the streaming fallback cannot partition data between workers, so every "
             "SparseLoCo worker would read the same stream"
         )
+    diloco_role = getattr(args, "diloco_role", None)
+    if diloco_role is not None:
+        if getattr(args, "coordinator", None):
+            problems.append("--diloco-role and --coordinator are mutually exclusive (use --diloco-role for v2 pp_transport)")
+        if getattr(args, "ddp", False):
+            problems.append("--diloco-role cannot be combined with --ddp")
+        if not _uses_shards(args):
+            problems.append("--diloco-role needs --data-dir or --data-families for disjoint worker data partitioning")
+        if not (1 <= int(getattr(args, "diloco_streams", 8)) <= 64):
+            problems.append(f"--diloco-streams must be in 1..64, got {args.diloco_streams}")
+        if not (math.isfinite(float(getattr(args, "diloco_outer_lr", 0.7))) and float(args.diloco_outer_lr) > 0.0):
+            problems.append(f"--diloco-outer-lr must be finite > 0, got {args.diloco_outer_lr}")
+        if not (0.0 <= float(getattr(args, "diloco_outer_momentum", 0.7)) < 1.0):
+            problems.append(f"--diloco-outer-momentum must be in [0, 1), got {args.diloco_outer_momentum}")
+        if not (0.0 < float(getattr(args, "diloco_density", 0.03)) <= 1.0):
+            problems.append(f"--diloco-density must be in (0, 1], got {args.diloco_density}")
+        if not (0.0 <= float(getattr(args, "diloco_mom_damp", 1.0)) <= 1.0):
+            problems.append(f"--diloco-mom-damp must be in [0, 1], got {args.diloco_mom_damp}")
+        if not (math.isfinite(float(getattr(args, "diloco_sync_timeout", 120.0))) and float(args.diloco_sync_timeout) > 0.0):
+            problems.append(f"--diloco-sync-timeout must be finite > 0, got {args.diloco_sync_timeout}")
+        if not (math.isfinite(float(getattr(args, "diloco_wait_for_worker", 0.0))) and float(args.diloco_wait_for_worker) >= 0.0):
+            problems.append(f"--diloco-wait-for-worker must be finite >= 0, got {args.diloco_wait_for_worker}")
+        if not (0 <= int(getattr(args, "diloco_port", 29610)) <= 65535):
+            problems.append(f"--diloco-port must be in 0..65535, got {args.diloco_port}")
+    raw_weights = getattr(args, "worker_weights", None)
+    if raw_weights is not None:
+        try:
+            _parse_worker_weights(raw_weights, int(args.world_size))
+        except ValueError as exc:
+            problems.append(f"--worker-weights: {exc}")
     at_least("--profile-steps", getattr(args, "profile_steps", 0), 0)
     for flag, value in (("--fim-rate", getattr(args, "fim_rate", 0.0)), ("--fim-spm-rate", getattr(args, "fim_spm_rate", 0.5))):
         if not 0.0 <= value <= 1.0:
@@ -3523,6 +3587,18 @@ def _manifest_sidecar_specs(
     return {n: table[n] for n in wanted}
 
 
+def _parse_worker_weights(raw: str | None, world_size: int) -> tuple[float, ...] | None:
+    """Parse ``--worker-weights`` (comma-separated positive floats) into normalized per-rank shard weights."""
+    if raw is None:
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"invalid number in {raw!r}: {exc}") from None
+    return normalize_worker_weights(vals, world_size)
+
+
 def _build_train_loader(
     args: argparse.Namespace,
     tokenizer: Any,
@@ -3536,7 +3612,7 @@ def _build_train_loader(
     """One ``PinnedShardLoader`` over the train shards of ``manifest`` in ``data_dir`` with this run's loader flags.
 
     With every loader-feature flag at its default the call is exactly the one the single-manifest path always made
-    (no ``sidecars`` / ``manifest_kind`` keyword is passed), so the batch stream is unchanged.
+    (no ``sidecars`` / ``manifest_kind`` / ``worker_weights`` keyword is passed), so the batch stream is unchanged.
     """
     train_infos = manifest_train_shards(manifest)
     extra: dict[str, Any] = {}
@@ -3545,6 +3621,9 @@ def _build_train_loader(
         extra["sidecars"] = specs
     if manifest.get("kind") is not None:
         extra["manifest_kind"] = manifest["kind"]
+    w_weights = _parse_worker_weights(getattr(args, "worker_weights", None), int(args.world_size))
+    if w_weights is not None:
+        extra["worker_weights"] = w_weights
     return PinnedShardLoader(
         [data_dir / info["filename"] for info in train_infos],
         seq_len=args.seq_len,
@@ -3596,6 +3675,10 @@ def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
             for f, w in zip(specs, probs)
         ]
         cfg["family_exhaustion"] = _family_exhaustion(args)
+    if getattr(args, "worker_weights", None) is not None:
+        norm_w = _parse_worker_weights(args.worker_weights, int(args.world_size))
+        assert norm_w is not None
+        cfg["worker_weights"] = [round(float(w), 12) for w in norm_w]
     return cfg
 
 
@@ -3646,13 +3729,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     _resolve_auto_resume(args)
     _refuse_overrides_with_resume(args)
     env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    if getattr(args, "data_families", None) is not None and max(env_world_size, args.world_size) > 1:
+    ddp_active = bool(args.ddp or env_world_size > 1)
+    diloco_active = bool(getattr(args, "coordinator", None) or getattr(args, "diloco_role", None))
+    if getattr(args, "data_families", None) is not None and (ddp_active or (args.world_size > 1 and not diloco_active)):
         raise ValueError(
             "--data-families does not support more than one rank yet: the multi-rank family draw is not implemented "
             "(each rank would draw families on its own, so one rank could run out of a family while the others wait "
-            "in all_reduce). Train a --data-families run on a single rank."
+            "in all_reduce). Train a --data-families run on a single rank (or with DiLoCo --diloco-role/--coordinator)."
         )
-    if args.resume_state is not None and max(env_world_size, args.world_size) > 1:
+    if args.resume_state is not None and (ddp_active or (args.world_size > 1 and not diloco_active)):
         raise ValueError(
             "--resume-state requires a single rank. Multi-rank checkpoints lack the per-rank "
             "loader and RNG states needed for exact resume."
@@ -3666,7 +3751,6 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     env_rank = int(os.environ.get("RANK", "0"))
     env_local_rank = int(os.environ.get("LOCAL_RANK", str(env_rank)))
-    ddp_active = bool(args.ddp or env_world_size > 1)
     if args.toks_collapse_exit and ddp_active:
         raise ValueError(
             "--toks-collapse-exit is not supported with DDP: only rank 0 would stop, and its peers would block in the "
@@ -4085,6 +4169,9 @@ def _main_body(
     # SparseLoCo: the worker is created and first pulls AFTER a --resume-state has restored the weights (below), so
     # its anchor describes the weights it will actually train from.
     worker: SparseLoCoWorker | None = None
+    diloco_coord: AsymmetricDiLoCoCoordinator | None = None
+    diloco_worker: AsymmetricDiLoCoWorker | None = None
+    resumed_extra: dict[str, Any] = {}
 
     shard_loader: PinnedShardLoader | MixedFamilyLoader | None = None
     packer: PackedTokenStream | None = None
@@ -4482,6 +4569,7 @@ def _main_body(
                 args.steps = target_steps if explicit_steps is None else min(explicit_steps, target_steps)
                 run_config["end_step"] = args.steps
             extra = resumed.get("extra") or {}
+            resumed_extra = dict(extra)
             non_pad_tokens = int(extra.get("non_pad_tokens", tokens_seen))
             resumed_nonfinite_skipped = int(extra.get("nonfinite_skipped_total", 0))
             if token_keyed:
@@ -4546,6 +4634,79 @@ def _main_body(
                 f"step={start_step}, tokens_seen={tokens_seen:,}",
                 flush=True,
             )
+
+        if getattr(args, "diloco_role", None) is not None:
+            if args.world_size == 1 and args.worker_rank == 0:
+                print(
+                    "WARNING: DiLoCo v2 with --world-size 1 --worker-rank 0 (the defaults): pass per-host "
+                    "--worker-rank / --world-size (and --worker-weights for heterogeneous speeds) so shard slices are disjoint.",
+                    flush=True,
+                )
+            diloco_key = pp_transport.load_key(args.diloco_secret_file)
+            diloco_cfg = pp_transport.ChannelConfig(
+                run_id="orrery-diloco-v2",
+                n_streams=int(args.diloco_streams),
+                recv_timeout=max(120.0, float(args.diloco_sync_timeout) * 2.0),
+                send_timeout=max(120.0, float(args.diloco_sync_timeout)),
+                progress_timeout=60.0,
+                heartbeat_interval=2.0,
+                missed_heartbeats=3,
+            )
+            if args.diloco_role == "coordinator":
+                diloco_coord = AsymmetricDiLoCoCoordinator(
+                    model,
+                    outer_lr=float(args.diloco_outer_lr),
+                    outer_momentum=float(args.diloco_outer_momentum),
+                    momentum_dtype=str(args.diloco_momentum_dtype),
+                    pull_codec=str(args.diloco_pull_codec),
+                    schedule=schedule if token_keyed else None,
+                    global_tokens_seen=tokens_seen,
+                )
+                saved_coord_state = resumed_extra.get("diloco_coordinator_state")
+                if isinstance(saved_coord_state, dict):
+                    diloco_coord.load_state_dict(saved_coord_state, model=model)
+                bound_host, bound_port = diloco_coord.start_transport(
+                    args.diloco_host,
+                    int(args.diloco_port),
+                    diloco_key,
+                    allowed_peer=args.diloco_allowed_peer,
+                    allow_any_peer=bool(args.diloco_allow_any_peer),
+                    config=diloco_cfg,
+                )
+                print(
+                    f"Asymmetric DiLoCo v2 coordinator listening on {bound_host}:{bound_port} "
+                    f"(version {diloco_coord.version}, global_tokens={diloco_coord.global_tokens_seen:,}, "
+                    f"mom_dtype={args.diloco_momentum_dtype}, pull_codec={args.diloco_pull_codec})",
+                    flush=True,
+                )
+                wait_s = float(getattr(args, "diloco_wait_for_worker", 0.0))
+                if wait_s > 0.0:
+                    joined = diloco_coord.wait_for_peer(wait_s)
+                    print(
+                        f"Asymmetric DiLoCo v2 initial worker join: {'connected' if joined else f'timed out after {wait_s:.1f}s (proceeding Main solo)'}",
+                        flush=True,
+                    )
+            else:
+                diloco_worker = AsymmetricDiLoCoWorker(
+                    args.diloco_host,
+                    int(args.diloco_port),
+                    args.worker_id,
+                    diloco_key,
+                    density=float(args.diloco_density),
+                    push_codec=str(args.diloco_push_codec),
+                    config=diloco_cfg,
+                )
+                saved_worker_state = resumed_extra.get("diloco_worker_state")
+                if isinstance(saved_worker_state, dict):
+                    diloco_worker.load_state_dict(saved_worker_state)
+                join_info = diloco_worker.connect_and_pull(model)
+                if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+                    unwrap_model(model).model.engram.place_table_on_cpu()
+                print(
+                    f"Connected Asymmetric DiLoCo v2 worker {args.worker_id!r} to {args.diloco_host}:{args.diloco_port} "
+                    f"(version {join_info['version']}, global_tokens={join_info['global_tokens_seen']:,})",
+                    flush=True,
+                )
 
         if args.coordinator:
             # After the resume above: ``pull`` loads the coordinator's current global weights into ``model`` and
@@ -4844,6 +5005,16 @@ def _main_body(
                             "save_reason": reason,
                             "ns_bucket_bytes": ns_cap["bytes"],
                             "nonfinite_skipped_total": nonfinite_skipped_total,
+                            **(
+                                {"diloco_coordinator_state": diloco_coord.state_dict()}
+                                if diloco_coord is not None
+                                else {}
+                            ),
+                            **(
+                                {"diloco_worker_state": diloco_worker.state_dict()}
+                                if diloco_worker is not None
+                                else {}
+                            ),
                         },
                     )
                 except OSError as save_exc:
@@ -4946,6 +5117,14 @@ def _main_body(
                     raise KeyboardInterrupt
                 raise _GracefulTermSignal(def_sig)
 
+        diloco_round_tokens = 0
+        diloco_round_steps = 0
+        diloco_pre_decay_saved = bool(
+            token_keyed
+            and diloco_coord is not None
+            and schedule.in_decay(diloco_coord.global_tokens_seen)
+        )
+
         try:
             for step in range(start_step, args.steps):
                 _flush_deferred_signal()
@@ -4977,14 +5156,19 @@ def _main_body(
                 if profile_n > 0 and step == profile_start and not profile_state["done"] and profile_state["prof"] is None:
                     _profile_begin()
 
-                sched_pos = tokens_seen if token_keyed else step
-                if (
-                    saving_enabled
-                    and steps_completed > 0
-                    and schedule.in_decay(sched_pos)
-                    and not schedule.in_decay(sched_pos - schedule.unit)
-                ):
+                if token_keyed and diloco_coord is not None:
+                    sched_pos = diloco_coord.global_tokens_seen + diloco_round_tokens
+                    crossed_decay = (not diloco_pre_decay_saved) and schedule.in_decay(sched_pos)
+                elif token_keyed and diloco_worker is not None:
+                    sched_pos = diloco_worker.global_tokens_seen + diloco_round_tokens
+                    crossed_decay = False
+                else:
+                    sched_pos = tokens_seen if token_keyed else step
+                    crossed_decay = schedule.in_decay(sched_pos) and not schedule.in_decay(sched_pos - schedule.unit)
+                if saving_enabled and steps_completed > 0 and crossed_decay:
                     _save_state("pre-decay", milestone="pre-decay")
+                    if diloco_coord is not None:
+                        diloco_pre_decay_saved = True
                     _flush_deferred_signal()
 
                 mult = schedule(sched_pos)
@@ -5239,6 +5423,68 @@ def _main_body(
                     except Exception as prof_exc:  # noqa: BLE001 - a failed profile write must not abort training
                         safe_print(f"WARNING: could not write the torch.profiler output: {type(prof_exc).__name__}: {prof_exc}")
 
+                if diloco_coord is not None or diloco_worker is not None:
+                    if not step_skipped:
+                        diloco_round_tokens += int(step_tokens_added)
+                        diloco_round_steps += 1
+                    if diloco_coord is not None:
+                        reached_global_target = (
+                            token_keyed
+                            and args.total_tokens is not None
+                            and (diloco_coord.global_tokens_seen + diloco_round_tokens) >= args.total_tokens
+                        )
+                        if args.sync_every > 1 and (steps_completed % args.sync_every) == (args.sync_every - 1):
+                            diloco_coord.notify_sync_soon()
+                        if (steps_completed % args.sync_every == 0 or reached_global_target) and diloco_round_steps > 0:
+                            in_sync_critical = True
+                            sync_rec = diloco_coord.step_round(
+                                model,
+                                main_tokens=diloco_round_tokens,
+                                main_steps=diloco_round_steps,
+                                remote_wait_s=float(args.diloco_sync_timeout),
+                            )
+                            if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+                                unwrap_model(model).model.engram.place_table_on_cpu()
+                            if float(args.diloco_mom_damp) < 1.0:
+                                damp_optimizer_first_moments(optimizer, float(args.diloco_mom_damp))
+                            diloco_round_tokens = 0
+                            diloco_round_steps = 0
+                            in_sync_critical = False
+                            _log_event("diloco_sync", step=steps_completed, **sync_rec)
+                            print(f"  [DiLoCo-v2 coord] {sync_rec}", flush=True)
+                            _flush_deferred_signal()
+                    elif diloco_worker is not None:
+                        should_remote_sync = False
+                        try:
+                            should_remote_sync = diloco_worker.should_sync() or diloco_round_steps >= args.sync_every
+                        except pp_transport.TransportError:
+                            should_remote_sync = True
+                        if should_remote_sync and diloco_round_steps > 0:
+                            in_sync_critical = True
+                            try:
+                                sync_rec = diloco_worker.push_and_pull(
+                                    model,
+                                    local_steps=diloco_round_steps,
+                                    local_tokens=diloco_round_tokens,
+                                )
+                            except pp_transport.TransportError as exc:
+                                print(
+                                    f"WARNING: DiLoCo v2 link lost ({exc}); reconnecting and pulling fresh fp32 snapshot.",
+                                    flush=True,
+                                )
+                                sync_rec = diloco_worker.connect_and_pull(model)
+                                sync_rec["reconnected"] = True
+                            if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+                                unwrap_model(model).model.engram.place_table_on_cpu()
+                            if float(args.diloco_mom_damp) < 1.0:
+                                damp_optimizer_first_moments(optimizer, float(args.diloco_mom_damp))
+                            diloco_round_tokens = 0
+                            diloco_round_steps = 0
+                            in_sync_critical = False
+                            _log_event("diloco_sync", step=steps_completed, **sync_rec)
+                            print(f"  [DiLoCo-v2 worker] {sync_rec}", flush=True)
+                            _flush_deferred_signal()
+
                 if worker is not None and steps_completed % args.sync_every == 0:
                     # A critical section like the optimizer step: push_and_pull rewrites the model in place, so a
                     # signal waits for it, and an error inside it leaves the flag set (no state of a mixed model).
@@ -5260,7 +5506,13 @@ def _main_body(
                     ddp_active=ddp_active,
                     device=device,
                 )
-                is_last = (steps_completed == args.steps) or hit_clock_cap
+                hit_diloco_target = bool(
+                    token_keyed
+                    and args.total_tokens is not None
+                    and diloco_coord is not None
+                    and (diloco_coord.global_tokens_seen + diloco_round_tokens) >= args.total_tokens
+                )
+                is_last = (steps_completed == args.steps) or hit_clock_cap or hit_diloco_target
 
                 need_log = (steps_completed % max(1, args.log_every) == 0) or (step == start_step) or is_last
                 need_step_eval = (args.eval_every > 0 and steps_completed % args.eval_every == 0)
@@ -5371,6 +5623,9 @@ def _main_body(
                     if saving_enabled and steps_completed > last_saved_step:
                         _save_state("toks-collapse")
                     stopped_by_collapse = True
+                    break
+
+                if hit_diloco_target and not hit_clock_cap:
                     break
 
                 if hit_clock_cap:
@@ -5648,7 +5903,32 @@ def _main_body(
             "dataset_revision": (
                 manifest_info.get("dataset_revision") if manifest_info is not None else args.dataset_revision
             ),
-            "sparseloco": worker is not None,
+            "sparseloco": (worker is not None) or (diloco_coord is not None) or (diloco_worker is not None),
+            **(
+                {
+                    "diloco_v2": {
+                        "role": args.diloco_role,
+                        "version": diloco_coord.version if diloco_coord is not None else diloco_worker.base_version,
+                        "global_tokens_seen": (
+                            diloco_coord.global_tokens_seen
+                            if diloco_coord is not None
+                            else diloco_worker.global_tokens_seen
+                        ),
+                        "sync_rounds": (
+                            diloco_coord.sync_rounds
+                            if diloco_coord is not None
+                            else diloco_worker.sync_rounds
+                        ),
+                        **(
+                            {"remote_sync_rounds": diloco_coord.remote_sync_rounds}
+                            if diloco_coord is not None
+                            else {}
+                        ),
+                    }
+                }
+                if (diloco_coord is not None or diloco_worker is not None)
+                else {}
+            ),
             "schedule": args.schedule,
             "schedule_keyed_on": "tokens" if token_keyed else "steps",
             "total_tokens": args.total_tokens,
@@ -5808,6 +6088,10 @@ def _main_body(
             dist.barrier()
         return metrics
     finally:
+        if diloco_coord is not None:
+            diloco_coord.stop_transport()
+        if diloco_worker is not None:
+            diloco_worker.close()
         if shard_loader is not None:
             shard_loader.close()
 
