@@ -298,3 +298,139 @@ def test_kts_set_1mb_is_fast_and_linear():
 
 def test_gate_version_is_1_5_3():
     assert import_external.GATE_VERSION == "import-gate-1.5.3"
+
+
+# --- 11. Round 2 follow-up hardening (markdown fences/comments/ref-defs, HTML/MSBuild, TOML file, multiline banners)
+ROUND2_MARKDOWN_CASES = [
+    # 1a: fenced blocks inside ## License with # / Setext headings must not break out or invert outer fence state
+    ("# App\n\n## License\n\n```text\n# Proprietary License\nCommercial use prohibited.\n```\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\n```\n# Note\n```\n\n## More\n\nThis project is licensed under AGPL-3.0.\n", "markdown", "DROP"),
+    ("# App\n\n## License\n\n~~~text\n# Proprietary License\nCommercial use prohibited.\n~~~\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\n```text\nProprietary\n===========\n```\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\n```text\n" + "line\n" * 65 + "```\n\n## More\n\nThis project is licensed under AGPL-3.0.\n",
+     "markdown", "DROP"),
+    ("# App\n\n## License\n\n```text\nMIT\n```\n", "markdown", "KEEP"),
+    ("# App\n\n## License\n\n```MIT```\n", "markdown", "KEEP"),
+    # 1b: HTML comments inside ## License and prose grants must be inspected before tag stripping
+    ("# App\n\n## License\n\n<!-- Proprietary - internal use only -->\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\nMIT <!-- Personal use only -->\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\n<!-- GPL-3.0 -->\n", "markdown", "DROP"),
+    ("# App\n\n## License\n\nMIT <!-- Personal use only\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\n<img src=\"proprietary.png\">\n", "markdown", "QUARANTINE"),
+    ("# App\n\nThis project is licensed under MIT <!-- Personal use only -->.\n", "markdown", "QUARANTINE"),
+    ("# App\n\nThis project is licensed under MIT <!-- GPL-3.0 -->.\n", "markdown", "DROP"),
+    ("# App\n\nThis project is licensed under MIT <!-- Personal. GPL-3.0 -->.\n", "markdown", "DROP"),
+    ("# App\n\nThis project is licensed under MIT <!-- Personal use only\n", "markdown", "QUARANTINE"),
+    # 1c: ## License containing only reference-link definitions must fail closed
+    ("# App\n\n## License\n\n[license]: ./LICENSE-PROPRIETARY\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\n<!-- -->\n[license]: ./LICENSE-PROPRIETARY\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\n[license]: https://www.gnu.org/licenses/gpl-3.0.html\n", "markdown", "DROP"),
+    ("# App\n\n## License\n\n[license]: https://opensource.org/licenses/MIT \"Custom terms\"\n", "markdown", "QUARANTINE"),
+    ("# App\n\n## License\n\n[license]: https://opensource.org/licenses/MIT\n", "markdown", "KEEP"),
+]
+
+
+@pytest.mark.parametrize("text,lang,want", ROUND2_MARKDOWN_CASES)
+def test_round2_markdown_fences_comments_and_ref_defs(text, lang, want):
+    assert verdict(text, lang) == want
+
+
+ROUND2_HTML_MSBUILD_CASES = [
+    # 2a: HTML comment inside <a rel="license"> and License: <a href=...>
+    ('<a rel="license" href="https://opensource.org/licenses/MIT"><!-- Personal use only -->MIT</a>\n', "html", "QUARANTINE"),
+    ('<a rel="license" href="https://opensource.org/licenses/MIT"><!-- GPL-3.0 -->MIT</a>\n', "html", "DROP"),
+    ('<a rel="license" href="https://opensource.org/licenses/MIT"><!-- Personal use only MIT</a>\n', "html", "QUARANTINE"),
+    ('License: <a href="https://opensource.org/licenses/MIT"><!-- Personal use only -->MIT</a>\n', "html", "QUARANTINE"),
+    ('License: <a href="https://opensource.org/licenses/MIT"><!-- GPL-3.0 -->MIT</a>\n', "html", "DROP"),
+    # 2b: newline after colon / inside <p> / <td> block KV
+    ("<p>License:\nProprietary</p>\n", "html", "QUARANTINE"),
+    ("<p>License:\nGPL-3.0</p>\n", "html", "DROP"),
+    ("<p>License:\nMIT</p>\n", "html", "KEEP"),
+    ("<p>\n  License:\n  Proprietary\n</p>\n", "html", "QUARANTINE"),
+    ("<p>License:\n</p>\n<p>Unrelated</p>\n", "html", "KEEP"),
+    ("<td>\n  <b>License:</b>\n</td>\n<td>\n  Proprietary\n</td>\n", "html", "QUARANTINE"),
+    # 2c: self-closing MSBuild tags carrying attributes
+    ('<Project><PropertyGroup><PackageLicenseFile Include="LICENSE.txt" /></PropertyGroup></Project>\n',
+     "csproj", "QUARANTINE"),
+    ('<Project><PropertyGroup><PackageLicenseFile Include="MIT" /></PropertyGroup></Project>\n',
+     "csproj", "QUARANTINE"),
+    ('<Project><PropertyGroup><PackageLicenseFile Include="GPL-3.0" /></PropertyGroup></Project>\n',
+     "csproj", "DROP"),
+    ('<Project><PropertyGroup><PackageLicenseFile\n  Include="LICENSE.txt" /></PropertyGroup></Project>\n',
+     "csproj", "QUARANTINE"),
+    ('<Project><PropertyGroup><PackageLicenseExpression Include="Proprietary" /></PropertyGroup></Project>\n',
+     "csproj", "QUARANTINE"),
+    ('<Project><PropertyGroup><PackageLicenseExpression Include="GPL-3.0" /></PropertyGroup></Project>\n',
+     "csproj", "DROP"),
+    ('<Project><PropertyGroup><PackageLicenseFile /></PropertyGroup></Project>\n',
+     "csproj", "KEEP"),
+    ('<Project><PropertyGroup><PackageLicenseFile Condition="true" /></PropertyGroup></Project>\n',
+     "csproj", "KEEP"),
+]
+
+
+@pytest.mark.parametrize("text,lang,want", ROUND2_HTML_MSBUILD_CASES)
+def test_round2_html_comments_multiline_kv_and_self_closing_msbuild(text, lang, want):
+    assert verdict(text, lang) == want
+
+
+ROUND2_TOML_AND_FILE_KEY_CASES = [
+    # 3: TOML [project.license] / license = { ... } file key drop evidence & PEP 621 fail-closed
+    ('[project.license]\ntext = "MIT"\nfile = "GPL-3.0"\n', "toml", "DROP"),
+    ('license = { text = "MIT", file = "GPL-3.0" }\n', "toml", "DROP"),
+    ('[project.license]\ntext = "MIT"\nfile = "LICENSE-PROPRIETARY"\n', "toml", "QUARANTINE"),
+    ('license = { text = "MIT", file = "LICENSE-PROPRIETARY" }\n', "toml", "QUARANTINE"),
+    ('[project.license]\nfile = "GPL-3.0"\n', "toml", "DROP"),
+    ('license = { file = "GPL-3.0" }\n', "toml", "DROP"),
+    ('[project.license]\nfile = "LICENSE"\n', "toml", "QUARANTINE"),
+    ('[project.license]\ntext = "MIT"\ncomments = "Personal use only"\n', "toml", "QUARANTINE"),
+    # Ruby podspec control + copyleft file drop
+    ("s.license = { :type => 'MIT', :file => 'LICENSE' }\n", "ruby", "KEEP"),
+    ("s.license = { :type => 'MIT', :file => 'GPL-3.0' }\n", "ruby", "DROP"),
+    # JSON / YAML object file key drop evidence + permissive controls
+    ('{"license": {"type": "MIT", "file": "GPL-3.0"}}\n', "json", "DROP"),
+    ('{"license": {"type": "MIT", "file": "LICENSE"}}\n', "json", "KEEP"),
+    ("license:\n  type: MIT\n  file: GPL-3.0\n", "yaml", "DROP"),
+    ("license:\n  type: MIT\n  file: LICENSE\n", "yaml", "KEEP"),
+    ("license: { type: MIT, file: GPL-3.0 }\n", "yaml", "DROP"),
+    ("license: { type: MIT, file: LICENSE }\n", "yaml", "KEEP"),
+]
+
+
+@pytest.mark.parametrize("text,lang,want", ROUND2_TOML_AND_FILE_KEY_CASES)
+def test_round2_toml_and_object_file_keys(text, lang, want):
+    assert verdict(text, lang) == want
+
+
+ROUND2_MULTILINE_BANNER_CASES = [
+    # 4: multi-line block comment banners without leading '*' on continuation lines
+    ("/*!\n  foo v1.0, License: Proprietary\n*/\nvar x = 1;\n", "javascript", "QUARANTINE"),
+    ("/*\n  foo v1.0 | License: GPL-3.0\n*/\nvar x = 1;\n", "javascript", "DROP"),
+    ("/*!\n  foo v1.0, License: MIT\n*/\nvar x = 1;\n", "javascript", "KEEP"),
+    ("/*\n  don't use, License: Proprietary\n*/\nint x = 1;\n", "c", "QUARANTINE"),
+    ("/*\n  foo v1.0, License: Proprietary\n*/\nbody {}\n", "css", "QUARANTINE"),
+    ("<!--\n  foo v1.0, License: Proprietary\n-->\n<div>x</div>\n", "html", "QUARANTINE"),
+    ("<style>\n/*\n  foo v1.0, License: Proprietary\n*/\n</style>\n", "html", "QUARANTINE"),
+    ("/*!\n  foo v1.0, License: Proprietary\n*/\nvar x = 1;\n", None, "QUARANTINE"),
+    # Negative controls: code after closed comment, or /* inside string / line comment
+    ("/* header */\nvar s = 'foo, License: Proprietary';\n", "javascript", "KEEP"),
+    ("var g = 'a/*';\nvar s = 'foo, License: Proprietary';\n", "javascript", "KEEP"),
+    ("// matches /* glob\nvar s = 'foo, License: Proprietary';\n", "javascript", "KEEP"),
+    ("# matches /* glob\nmsg = 'foo, License: Proprietary'\n", "python", "KEEP"),
+]
+
+
+@pytest.mark.parametrize("text,lang,want", ROUND2_MULTILINE_BANNER_CASES)
+def test_round2_multiline_block_comment_banners(text, lang, want):
+    assert verdict(text, lang) == want
+
+
+def test_round2_adversarial_1mb_file_set_and_banner_are_linear():
+    t0 = time.perf_counter()
+    got1 = verdict("license{file.set(" * 60_000, "kts", SCAN)
+    dt1 = time.perf_counter() - t0
+    assert got1 == "QUARANTINE" and dt1 < 2.0, f"file.set got={got1} dt={dt1:.3f}s"
+    t1 = time.perf_counter()
+    got2 = verdict("/* a */ , License: Proprietary\n" * 35_000, "javascript", SCAN)
+    dt2 = time.perf_counter() - t1
+    assert got2 == "KEEP" and dt2 < 2.0, f"banner got={got2} dt={dt2:.3f}s"
