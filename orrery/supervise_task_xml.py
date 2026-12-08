@@ -43,17 +43,28 @@ from pathlib import Path
 from typing import Sequence
 from xml.sax.saxutils import escape
 
-from orrery.supervise_train import FORBIDDEN_FLAGS_MESSAGE, forbidden_child_flags
+from orrery.supervise_train import (
+    FORBIDDEN_FLAGS_MESSAGE,
+    WATCHED_FLAGS_MESSAGE,
+    forbidden_child_flags,
+    watched_flag_errors,
+)
 
 NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 
 def task_command(train_cmd: Sequence[str]) -> list[str]:
-    """The stored train command, unchanged. ValueError when it sets ``--resume-state`` or ``--new-run`` (the supervisor
-    adds ``--resume-state latest`` itself, so a logon start can only continue a run)."""
+    """The stored train command, unchanged. ValueError when it sets ``--resume-state`` or ``--new-run``, or abbreviates
+    or repeats a watched path flag (the supervisor adds ``--resume-state latest`` itself, so a logon start can only
+    continue a run)."""
     bad = forbidden_child_flags(train_cmd)
     if bad:
         raise ValueError(f"the train command contains {' '.join(bad)}: {FORBIDDEN_FLAGS_MESSAGE}")
+    bad_watched = watched_flag_errors(train_cmd)
+    if bad_watched:
+        raise ValueError(
+            f"the train command has ambiguous watched flags ({', '.join(bad_watched)}): {WATCHED_FLAGS_MESSAGE}"
+        )
     return list(train_cmd)
 
 

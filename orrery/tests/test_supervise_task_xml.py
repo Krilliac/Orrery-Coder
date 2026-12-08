@@ -69,6 +69,29 @@ def test_cli_refuses_lineage_flags_in_the_train_command(capsys):
     assert exc.value.code == 2 and "--start-fresh" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ("--ou", "OTHER"),
+        ("--out", "OTHER"),  # TRAIN already contains --out
+        ("--sta", "S/a.pt"),
+        ("--state-path", "a.pt", "--state-path", "b.pt"),
+        ("--me", "M.jsonl"),
+        ("--metrics-jsonl=a", "--metrics-jsonl=b"),
+        ("--wall-deadline-f", "D.txt"),
+        ("--wall-deadline-file", "a", "--wall-deadline-file", "b"),
+    ],
+)
+def test_abbreviated_or_repeated_watched_flags_are_refused_in_task_xml(bad, capsys):
+    with pytest.raises(ValueError):
+        tx.task_command([*TRAIN, *bad])
+    with pytest.raises(ValueError):
+        tx.build_task_xml([*TRAIN, *bad], python="PY", working_dir="w")
+    with pytest.raises(SystemExit) as exc:
+        tx.main(["--python", "PY", "--working-dir", "W", "--", *TRAIN, *bad])
+    assert exc.value.code == 2 and capsys.readouterr().err
+
+
 def test_user_is_escaped_and_optional():
     name = "A&B" + chr(92) + "me"
     root = _parse(tx.build_task_xml(["p", "-m", "orrery.train_lm", "--out", "o"], python="p", working_dir="w", user=name))

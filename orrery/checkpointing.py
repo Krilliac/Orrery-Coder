@@ -1569,8 +1569,7 @@ class CheckpointRotator:
             return None
         message = "; ".join(errors)
         safe_print(
-            f"WARNING: could not point {self.state_path.name}/{LATEST_JSON_NAME} at {src_path} ({message}). "
-            f"Training continues; that state file itself is complete and is the one to resume from."
+            f"WARNING: could not point {self.state_path.name}/{LATEST_JSON_NAME} at {src_path} ({message})."
         )
         return message
 
@@ -1614,6 +1613,9 @@ class CheckpointRotator:
         else:
             self._latest_step = None
             info["latest_error"] = latest_error
+            safe_print(
+                f"Training continues; {step_file} itself is complete and is the one to resume from."
+            )
 
         if milestone is not None:
             try:
