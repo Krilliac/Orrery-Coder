@@ -674,10 +674,13 @@ def test_registry_url_that_contradicts_the_label_is_refused(tmp_path, sep_tok):
     root = tmp_path / "f"
     _make(root, sep_tok, "wiki", {**WIKI, "attribution_text": ""}, SA)
     reg = _empty_registry(tmp_path)
-    for url in ("https://example.invalid/not-a-licence", "https://creativecommons.org/licenses/by-sa/3.0/"):
+    for url, expected in (
+        ("https://example.invalid/not-a-licence", "is not on a licence host"),
+        ("https://creativecommons.org/licenses/by-sa/3.0/", "names CC-BY-SA-3.0"),
+    ):
         (reg / "wiki_src.json").write_text(json.dumps(_reg_spec(
             "wiki_src", "wiki", attribution_text="Reg.", attribution_licence_urls={SA: url})))
-        with pytest.raises(at.AttributionError, match="is not on a licence host|names CC-BY-SA-3.0"):
+        with pytest.raises(at.AttributionError, match=expected):
             at.compile_attribution([root], sources_dir=reg)
     # the same page in another spelling (www, http, legalcode) is accepted and the canonical URL is printed
     (reg / "wiki_src.json").write_text(json.dumps(_reg_spec(
@@ -809,20 +812,25 @@ def test_curated_url_of_another_or_unread_licence_is_refused(tmp_path, sep_tok, 
     ("odc-by", "odc-by", "https://opendatacommons.org/licenses/by/1-0/", "https://opendatacommons.org/licenses/by/1-0/"),
 ])
 def test_curated_page_of_the_terms_family_is_accepted(tmp_path, sep_tok, origin, label, key, url, shown):
-    """A term without a canonical URL takes a page of its own family; the clean page of the named version is printed
-    (the curated spelling only under licence_urls_noncanonical)."""
-    text = _curated_case(tmp_path, sep_tok, origin, label, key, url)()
-    want = url if origin == "licence_urls_noncanonical" else shown
-    assert f"; {want}: 40 documents" in _section(text, "cur_src")
+    """A term without a canonical URL takes a page of its own family on that family's licence host and always prints
+    the clean canonical page of the named version, from every origin (licence_urls_noncanonical included)."""
+    sec = _section(_curated_case(tmp_path, sep_tok, origin, label, key, url)(), "cur_src")
+    assert f"; {shown}: 40 documents" in sec
+    if url != shown:
+        assert url not in sec
 
 
-@pytest.mark.parametrize("url", ["https://example.org/cc-by", "https://huggingface.co/datasets/org/x",
-                                 f"{CC}/by/", "https://www.gnu.org/licenses/licenses.html"])
-def test_term_without_canonical_url_needs_a_family_licence_page(tmp_path, sep_tok, url):
+@pytest.mark.parametrize("url,expected", [
+    ("https://example.org/cc-by", "is not on a licence host"),
+    ("https://huggingface.co/datasets/org/x", "is not on a licence host"),
+    (f"{CC}/by/", "names .*, not ccby"),
+    ("https://www.gnu.org/licenses/licenses.html", "names .*, not ccby"),
+])
+def test_term_without_canonical_url_needs_a_family_licence_page(tmp_path, sep_tok, url, expected):
     """No family page (another host, an unversioned CC URL, an unread gnu.org page): refused, also as noncanonical."""
     for origin in ("licence_urls", "licence_urls_noncanonical"):
         (tmp_path / origin).mkdir()
-        with pytest.raises(at.AttributionError, match="is not on a licence host|names .*, not ccby"):
+        with pytest.raises(at.AttributionError, match=expected):
             _curated_case(tmp_path / origin, sep_tok, origin, "CCBY", "CCBY", url)()
 
 
@@ -983,11 +991,11 @@ def test_gnu_page_must_be_one_that_exists(tmp_path, sep_tok, origin, label, url)
 
 @pytest.mark.parametrize("origin", _ORIGINS)
 def test_gnu_english_page_is_read(tmp_path, sep_tok, origin):
-    """The .en.html page of FDL 1.3 names GFDL-1.3 (the clean page is printed except under noncanonical)."""
+    """The .en.html page of FDL 1.3 names GFDL-1.3; for the bare gfdl tag the clean canonical page is always printed."""
     url = "https://www.gnu.org/licenses/fdl-1.3.en.html"
-    text = _curated_case(tmp_path, sep_tok, origin, "gfdl", "gfdl", url)()
-    want = url if origin == "licence_urls_noncanonical" else "https://www.gnu.org/licenses/fdl-1.3.html"
-    assert f"; {want}: 40 documents" in _section(text, "cur_src")
+    sec = _section(_curated_case(tmp_path, sep_tok, origin, "gfdl", "gfdl", url)(), "cur_src")
+    assert "; https://www.gnu.org/licenses/fdl-1.3.html: 40 documents" in sec
+    assert "fdl-1.3.en.html" not in sec
 
 
 @pytest.mark.parametrize("url", ["https://spdx.org/licenses/MIT.json", "https://spdx.org/licenses/mit.html",
@@ -1136,3 +1144,96 @@ def test_noncanonical_still_admits_a_licence_host_variant_of_the_terms_own_page(
     printed as spelt; a spelling of the canonical page itself prints the canonical page."""
     text = _curated_case(tmp_path, sep_tok, "licence_urls_noncanonical", label, label, url)()
     assert f"; {shown}: 40 documents" in _section(text, "cur_src")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# E4 follow-ups (T15): family licence host + clean canonical page for terms without a canonical URL, no explicit ports
+# ---------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url,want_host", [
+    ("CCBY", "https://spdx.org/licenses/CC-BY-4.0.html", "creativecommons.org"),
+    ("cc-by-sa", "https://spdx.org/licenses/CC-BY-SA-4.0.html", "creativecommons.org"),
+    ("gfdl", "https://spdx.org/licenses/GFDL-1.3-only.html", "gnu.org"),
+    ("gfdl", "https://spdx.org/licenses/GFDL-1.3-or-later.html", "gnu.org"),
+    ("odc-by", "https://spdx.org/licenses/ODC-By-1.0.html", "opendatacommons.org"),
+])
+def test_term_without_canonical_url_refuses_other_licence_hosts(tmp_path, sep_tok, origin, label, url, want_host):
+    """A term without a canonical URL accepts only a page on that family's own licence host, from every origin
+    (licence_urls_noncanonical included); an spdx.org page for CCBY, cc-by-sa, gfdl or odc-by is refused."""
+    msg = _refused(_curated_case(tmp_path, sep_tok, origin, label, label, url), url)
+    assert f"family's licence host ({want_host})" in msg and f"; {url}" not in msg
+
+
+@pytest.mark.parametrize("label,url,shown", [
+    ("CCBY", f"{CC}/by/4.0/legalcode.txt", f"{CC}/by/4.0/"),
+    ("CCBY", f"{CC}/by/3.0/deed.de", f"{CC}/by/3.0/"),
+    ("cc-by-sa", f"{CC}/by-sa/4.0/legalcode", f"{CC}/by-sa/4.0/"),
+    ("gfdl", "https://www.gnu.org/licenses/fdl-1.3.txt", "https://www.gnu.org/licenses/fdl-1.3.html"),
+    ("gfdl", "https://www.gnu.org/licenses/fdl-1.3.en.html", "https://www.gnu.org/licenses/fdl-1.3.html"),
+    ("odc-by", "https://opendatacommons.org/licenses/by/summary", "https://opendatacommons.org/licenses/by/1-0/"),
+    ("odc-by", "https://opendatacommons.org/licenses/by/1-0/index.html", "https://opendatacommons.org/licenses/by/1-0/"),
+])
+def test_term_without_canonical_url_under_noncanonical_prints_clean_canonical_page(tmp_path, sep_tok, label, url, shown):
+    """Even under licence_urls_noncanonical, a term without a canonical URL prints the clean canonical page of the
+    version named on its family's licence host, never the uncleaned spelling."""
+    sec = _section(_curated_case(tmp_path, sep_tok, "licence_urls_noncanonical", label, label, url)(), "cur_src")
+    assert f"; {shown}: 40 documents" in sec
+    assert url not in sec
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.gnu.org:8443/licenses/fdl-1.3.txt",
+    "https://www.gnu.org:443/licenses/fdl-1.3.html",
+    "http://creativecommons.org:80/licenses/by/4.0/",
+    "https://spdx.org:0/licenses/MIT.html",
+    "https://www.gnu.org:/licenses/fdl-1.3.html",
+    "https://opensource.org:443/license/mit",
+    "https://opendatacommons.org:8443/licenses/by/1-0/",
+])
+def test_explicit_port_is_refused_by_url_problem(url):
+    """Any explicit port (including standard ports 80/443, port 0, and an empty trailing colon) is refused."""
+    assert at.url_problem(url) == "carries an explicit port"
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("label,url", [
+    ("GFDL-1.3", "https://www.gnu.org:8443/licenses/fdl-1.3.txt"),
+    ("gfdl", "https://www.gnu.org:8443/licenses/fdl-1.3.txt"),
+    ("GFDL-1.3", "https://www.gnu.org:443/licenses/fdl-1.3.html"),
+    ("cc-by-4.0", "https://creativecommons.org:8443/licenses/by/4.0/"),
+    ("CCBY", "https://creativecommons.org:443/licenses/by/4.0/"),
+    ("MIT", "https://spdx.org:443/licenses/MIT.html"),
+    ("MIT", "https://opensource.org:8443/license/mit"),
+    ("GFDL-1.3", "https://www.gnu.org:/licenses/fdl-1.3.html"),
+])
+def test_curated_url_with_explicit_port_is_refused_from_every_origin(tmp_path, sep_tok, origin, label, url):
+    """Explicit ports in curated licence URLs are refused from every origin (never ignored by url_key or printed)."""
+    with pytest.raises(at.AttributionError) as e:
+        _curated_case(tmp_path, sep_tok, origin, label, label, url)()
+    msg = str(e.value)
+    assert f"; {url}" not in msg
+    if origin in ("licence_urls", "licence_urls_noncanonical"):
+        assert "unusable licence URLs" in msg and "carries an explicit port" in msg
+    elif origin == "registry":
+        assert "attribution_licence_urls must map licence labels to http(s) URLs" in msg
+    else:
+        assert "carries an explicit port" in msg and repr(url) in msg
+
+
+def test_real_registry_curated_urls_are_on_licence_hosts_except_disabled_pg19():
+    """Matches the module docstring: every enabled registry entry's curated licence URLs are on licence hosts with no
+    explicit port; only the disabled pg19.json placeholder has an off-host fixed licence_url (unadmitted licence)."""
+    off_host_fixed = []
+    for path in sorted(REAL_SOURCES.glob("*.json")):
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        for u in (spec.get("attribution_licence_urls") or {}).values():
+            assert at.url_problem(u) is None and at.url_key(u)[0] in at._LICENCE_HOSTS, (path.name, u)
+        if spec.get("licence") is not None and spec.get("licence_url"):
+            u = spec["licence_url"]
+            assert at.url_problem(u) is None, (path.name, u)
+            if at.url_key(u)[0] not in at._LICENCE_HOSTS:
+                off_host_fixed.append((path.name, spec.get("enabled"), spec.get("licence"), u))
+    assert off_host_fixed == [
+        ("pg19.json", False, "public-domain-us", "https://huggingface.co/datasets/deepmind/pg19")
+    ]
+    assert _decide("public-domain-us", "text").decision != "allow"
