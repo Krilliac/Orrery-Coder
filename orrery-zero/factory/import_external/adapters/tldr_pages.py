@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Iterator
 
-from ..dates import GitCommitDateProvider, git_commit_date
+from ..dates import GitCommitDateProvider, clean_git_env, git_commit_date
 from ..framework import Row
 from ..spec import SpecError
 
@@ -27,7 +27,10 @@ class PinError(SpecError):
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, timeout=120).stdout
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), *args],
+        capture_output=True, text=True, check=True, timeout=120, env=clean_git_env(),
+    ).stdout
 
 
 class TldrPagesAdapter:
@@ -41,13 +44,16 @@ class TldrPagesAdapter:
         try:
             head = _git(self.dir, "rev-parse", "HEAD").strip()
             dirty = _git(self.dir, "status", "--porcelain").strip()
-        except (subprocess.CalledProcessError, OSError) as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise PinError(f"{clone_dir} is not a usable git clone: {exc}") from None
         if head != pin:
             raise PinError(f"HEAD {head} is not the pinned commit {pin}")
         if dirty:
             raise PinError("working tree is dirty")
-        self.commit_date = git_commit_date(self.dir, pin)
+        try:
+            self.commit_date = git_commit_date(self.dir, pin)
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            raise PinError(f"{clone_dir}: cannot read commit date for {pin}: {exc}") from None
         from datetime import datetime, timezone
         cut = datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=timezone.utc)
         if self.commit_date >= cut:

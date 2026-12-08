@@ -67,10 +67,32 @@ def test_ultradata_timestamp_unit_detection():
     assert parse_timestamp(None) is None and parse_timestamp(-5) is None
 
 
+_TEST_GIT_ENV_STRIP = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_SUPER_PREFIX", "GIT_PREFIX",
+})
+
+
+def _test_git_env(date_iso: str | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items()
+           if k not in _TEST_GIT_ENV_STRIP and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if date_iso is not None:
+        env["GIT_AUTHOR_DATE"] = date_iso
+        env["GIT_COMMITTER_DATE"] = date_iso
+    return env
+
+
 def _git(repo: Path, *args: str, date_iso: str = "2021-01-01T00:00:00+00:00") -> str:
-    env = {**os.environ, "GIT_AUTHOR_DATE": date_iso, "GIT_COMMITTER_DATE": date_iso}
-    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
-                          capture_output=True, text=True, check=True, env=env).stdout.strip()
+    env = _test_git_env(date_iso)
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org",
+         "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.fsmonitor=false", *args],
+        capture_output=True, text=True, check=True, env=env, timeout=60,
+    ).stdout.strip()
 
 
 def _tldr_repo(tmp_path: Path, date_iso: str) -> tuple[Path, str]:
@@ -80,7 +102,7 @@ def _tldr_repo(tmp_path: Path, date_iso: str) -> tuple[Path, str]:
     (repo / "pages" / "common" / "tar.md").write_text(
         "# tar\n\n> Archiving utility.\n\n- Create an archive from files:\n\n`tar cf {{target.tar}} {{file1 file2}}`\n", encoding="utf-8")
     (repo / "pages.de" / "common" / "tar.md").write_text("# tar\n\n> Archivierung.\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", str(repo)], capture_output=True, text=True, check=True, env=_test_git_env(), timeout=60)
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "init", date_iso=date_iso)
     return repo, _git(repo, "rev-parse", "HEAD")

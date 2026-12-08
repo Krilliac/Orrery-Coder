@@ -5,12 +5,27 @@ this exact content, so the content existed by then. Dates written inside the fil
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Protocol
 
 from .framework import DateEvidence, Gate, GateResult, Row, RunContext
+
+_GIT_ENV_STRIP = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+    "GIT_SUPER_PREFIX", "GIT_PREFIX",
+})
+
+
+def clean_git_env() -> dict[str, str]:
+    """Environment for read-only ``git -C <repo>`` calls: strips repo-override variables so an enclosing
+    git hook or worktree wrapper cannot redirect ``-C`` to another repository, and disables terminal prompts."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 class DateProvider(Protocol):
@@ -111,8 +126,8 @@ class GhArchiveRepoCreatedProvider(_LookupProvider):
 def git_commit_date(repo_dir: Path, commit: str) -> datetime:
     """Committer date of ``commit`` in a local git repo (``git show -s --format=%cI``)."""
     out = subprocess.run(
-        ["git", "-C", str(repo_dir), "show", "-s", "--format=%cI", commit],
-        capture_output=True, text=True, check=True, timeout=60)
+        ["git", "--no-optional-locks", "-C", str(repo_dir), "show", "-s", "--format=%cI", commit],
+        capture_output=True, text=True, check=True, timeout=60, env=clean_git_env())
     d = parse_timestamp(out.stdout.strip())
     if d is None:
         raise ValueError(f"unparseable commit date for {commit}")
