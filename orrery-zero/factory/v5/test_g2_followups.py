@@ -55,9 +55,30 @@ def test_sft_reserve_key_matches_across_pretrain_and_sft_representations():
         dataset_id="HuggingFaceH4/stack-exchange-preferences",
     )
     k_fields = sr.stackexchange_reserve_key(site="StackOverflow.com", question_id="123456")
-    assert k_pre == k_sft == k_fields == "se:stackoverflow.com/123456"
+    # Real HuggingFaceH4/stack-exchange-preferences schema (metadata is a list of URLs)
+    k_h4 = sr.extract_reserve_key(
+        {"qid": 123456, "question": "How to sort?",
+         "metadata": ["https://stackoverflow.com/questions/123456", "https://stackoverflow.com"]},
+        dataset_id="HuggingFaceH4/stack-exchange-preferences",
+    )
+    # Raw Common Pile stackexchange_filtered row (url nested inside metadata dict)
+    k_raw_cp = sr.extract_reserve_key(
+        {"id": "123456", "text": "Q & A",
+         "metadata": {"url": "https://stackoverflow.com/questions/123456/how-to-sort-a-list"}},
+        dataset_id="common-pile/stackexchange_filtered",
+    )
+    # Short site slug from G2 §3.1 A1
+    k_slug = sr.stackexchange_reserve_key(site="stackoverflow", question_id=123456)
+    assert k_pre == k_sft == k_fields == k_h4 == k_raw_cp == k_slug == "se:stackoverflow.com/123456"
 
-    # GitHub: pretraining code file vs SFT CommitPack/issue row in the same repo
+    # Short non-apex slugs & SE subdomains
+    assert sr.stackexchange_reserve_key(site="unix", question_id=42) == "se:unix.stackexchange.com/42"
+    assert sr.stackexchange_reserve_key(site="tex", question_id=42) == "se:tex.stackexchange.com/42"
+    assert sr.stackexchange_reserve_key(site="superuser", question_id=42) == "se:superuser.com/42"
+    assert sr.stackexchange_reserve_key(url="https://pt.stackoverflow.com/questions/999/foo") == "se:pt.stackoverflow.com/999"
+    assert sr.stackexchange_reserve_key(url="https://meta.stackoverflow.com/questions/999/foo") == "se:meta.stackoverflow.com/999"
+
+    # GitHub: pretraining code file vs SFT CommitPack/issue row vs raw Common Pile github_archive
     g_pre = sr.extract_reserve_key(
         {"doc_id": "stack/a/b", "source_id": "stack_v3",
          "url": "https://github.com/Owner-One/My_Repo/blob/main/src/app.py"},
@@ -72,7 +93,31 @@ def test_sft_reserve_key_matches_across_pretrain_and_sft_representations():
          "url": "https://github.com/OWNER-ONE/MY_REPO/issues/42"},
         dataset_id="common-pile/github_archive",
     )
-    assert g_pre == g_sft == g_issue == "gh:owner-one/my_repo"
+    g_raw_cp = sr.extract_reserve_key(
+        {"id": "issue-42", "text": "Bug",
+         "metadata": {"url": "https://github.com/Owner-One/My_Repo/issues/42"}},
+        dataset_id="common-pile/github_archive",
+    )
+    assert g_pre == g_sft == g_issue == g_raw_cp == "gh:owner-one/my_repo"
+
+
+def test_sft_reserve_fails_closed_on_missing_canonical_se_or_github_keys():
+    # Hostless qid alone must not emit bare se:<qid>
+    assert sr.stackexchange_reserve_key(question_id=123456) is None
+    with pytest.raises(sr.SftReserveKeyError):
+        sr.extract_reserve_key({"qid": 123456, "question": "no host"})
+    # Opaque GitHub doc_id must not fabricate gh:python/000123
+    with pytest.raises(sr.SftReserveKeyError):
+        sr.extract_reserve_key(
+            {"doc_id": "stack_v3/python/000123", "source_id": "stack_v3"},
+            dataset_id="bigcode/the-stack-v2",
+        )
+    # Known SE source lacking SE URL / (site, qid) fails closed
+    with pytest.raises(sr.SftReserveKeyError):
+        sr.extract_reserve_key(
+            {"doc_id": "cp_stackexchange/123456", "source_id": "cp_stackexchange", "url": "https://example.org/1"},
+            dataset_id="common-pile/stackexchange_filtered",
+        )
 
 
 def test_partition_sft_records_is_strictly_disjoint_and_deterministic():
@@ -210,6 +255,9 @@ def test_shio_train_configs_refuse_eval_nl2cmd_or_unknown(bad_configs):
     "data/*/*.ndjson",
     "*.ndjson",
     "data/nl2cmd/*.ndjson",
+    "*/*_gcs_*.ndjson",
+    "data/gcs/../eval/single.ndjson",
+    "/data/gcs/*.ndjson",
 ])
 def test_shio_stream_spec_refuses_eval_nl2cmd_or_broad_globs(bad_glob):
     raw = base(name="shio_train", dataset_id="jragsdale1/ShIO-bash-26.1",
@@ -256,6 +304,33 @@ def test_shio_rows_disjoint_detects_overlap_and_metadata_leaks(tmp_path):
     for bad_cfg in ("eval", "NL2CMD"):
         with pytest.raises(sr.ShioDisjointError):
             sr.check_shio_rows_disjoint([{"input": "pwd", "output": "/tmp", "config": bad_cfg}], eval_rows=eval_rows)
+
+    # Empty train_rows or rows with no extractable command must fail closed (never fabricate disjoint=True)
+    with pytest.raises(sr.ShioDisjointError, match="empty"):
+        sr.check_shio_rows_disjoint([], eval_rows=eval_rows)
+    with pytest.raises(sr.ShioDisjointError, match="extractable command"):
+        sr.check_shio_rows_disjoint([{"foo": "bar"}], eval_rows=eval_rows)
+    with pytest.raises(sr.ShioDisjointError, match="extractable command"):
+        sr.check_shio_rows_disjoint([{"messages": [{"role": "user", "content": "hello"}]}], eval_rows=eval_rows)
+
+    # ChatML SFT messages schema (G2 §3.1 C4 / §4.1): leaked eval command must fail closed, clean passes
+    leaked_chatml = {
+        "messages": [
+            {"role": "user", "content": "List temp_files recursively."},
+            {"role": "assistant", "content": '<tool_call>{"name":"run","arguments":{"cmd":"ls temp_files -laR"}}</tool_call>'},
+            {"role": "user", "content": "<tool_response>temp_files:\ntotal 24\n</tool_response>"},
+        ]
+    }
+    with pytest.raises(sr.ShioDisjointError, match="overlap"):
+        sr.check_shio_rows_disjoint([leaked_chatml], eval_rows=eval_rows)
+    clean_chatml = {
+        "messages": [
+            {"role": "user", "content": "Print greeting."},
+            {"role": "assistant", "content": '<tool_call>{"name":"run","arguments":{"cmd":"echo unique_chatml_ok"}}</tool_call>'},
+            {"role": "user", "content": "<tool_response>unique_chatml_ok\n</tool_response>"},
+        ]
+    }
+    assert sr.check_shio_rows_disjoint([clean_chatml], eval_rows=eval_rows)["disjoint"] is True
 
     # Tampered eval file sha must fail closed when verify_manifest_sha=True
     fake_eval = tmp_path / "problems.jsonl"

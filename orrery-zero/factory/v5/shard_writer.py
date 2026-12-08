@@ -993,6 +993,9 @@ class FamilyShardWriter:
         if isinstance(pii, bool) or not isinstance(pii, int) or pii < PII_NOT_RUN:
             raise ShardWriterError(f"{doc_id}: pii_redactions must be an integer >= {PII_NOT_RUN} (-1 = the PII gate did "
                                    f"not run on this document), got {pii!r}")
+        reserve_key: Optional[str] = None
+        if self.sft_reserve_pct > 0:
+            reserve_key = extract_reserve_key(record, dataset_id=src["dataset_id"])
         meta = _Meta(doc_id, record["source_id"], record.get("url") if isinstance(record.get("url"), str) else None,
                      record["licence"], self.family, path if self.family == CODE_FAMILY and isinstance(path, str) and path else None, text_sha, pii)
         try:
@@ -1002,14 +1005,12 @@ class FamilyShardWriter:
             raise
         if dup:
             raise ShardWriterError(f"{doc_id}: duplicate document id (reported by the dedup index)")
-        if self.sft_reserve_pct > 0:
-            reserve_key = extract_reserve_key(record, dataset_id=src["dataset_id"])
-            if reserve_key is not None and is_sft_reserved(reserve_key, reserve_pct=self.sft_reserve_pct):
-                self._n_sft_reserved += 1
-                self._sft_reserved_tokens += int(body.size) + 2
-                if self._skip == 0 and self._on_sft_reserved is not None:
-                    self._on_sft_reserved(record, reserve_key)
-                return
+        if reserve_key is not None and is_sft_reserved(reserve_key, reserve_pct=self.sft_reserve_pct):
+            self._n_sft_reserved += 1
+            self._sft_reserved_tokens += int(body.size) + 2
+            if self._skip == 0 and self._on_sft_reserved is not None:
+                self._on_sft_reserved(record, reserve_key)
+            return
         try:
             if self.dedup is None:
                 self._id_keys.append(int.from_bytes(hashlib.sha256(doc_id.encode("utf-8", "surrogatepass")).digest()[:8], "big"))

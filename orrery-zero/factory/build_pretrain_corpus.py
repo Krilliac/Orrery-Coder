@@ -466,6 +466,12 @@ def build_pretrain_corpus(
     ``planned_train_tokens`` (optional) is the training budget the owner intends to spend; when given, the
     manifest records whether it fits within ``BUDGET_EPOCH_FACTOR`` epochs of the unique train tokens.
     """
+    if allow_llm_generated_seeds:
+        from orrery.provenance_guard import refuse_model_generated_script
+        refuse_model_generated_script(
+            "orrery-zero/factory/build_pretrain_corpus.py (--allow-llm-generated-seeds)",
+            "bigcode/self-oss-instruct-sc2-exec-filter-50k",
+        )
     if split_by not in SPLIT_BY_CHOICES:
         raise ValueError(f"split_by must be one of {SPLIT_BY_CHOICES}, got {split_by!r}")
     if split_by == "repo" and not heldout_repos:
@@ -541,6 +547,12 @@ def _build_into_stage(
     ``out_dir`` is the directory the generation will be swapped into: it is only used for the relative paths
     written into the manifests (``stage_dir`` is its sibling, so they resolve identically after the swap).
     """
+    if allow_llm_generated_seeds:
+        from orrery.provenance_guard import refuse_model_generated_script
+        refuse_model_generated_script(
+            "orrery-zero/factory/build_pretrain_corpus.py (--allow-llm-generated-seeds)",
+            "bigcode/self-oss-instruct-sc2-exec-filter-50k",
+        )
     stage_dir.mkdir(parents=True)
     _mark_swap_owned(stage_dir)
     manifest_tok_dir = relative_tokenizer_dir(tokenizer_dir, out_dir)

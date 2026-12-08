@@ -84,37 +84,33 @@ def _calls_refusal_guard(tree: ast.AST) -> bool:
     return False
 
 
-def _only_exclusion_mentions(source_text: str) -> bool:
-    """True when every mention of Magicoder / self-oss-instruct in a file is strictly in exclusion metadata."""
-    lines = source_text.splitlines()
-    for idx, line in enumerate(lines):
-        folded = _fold(line)
-        if any(t in folded for t in _AUDIT_TARGETS):
-            window = "\n".join(lines[max(0, idx - 3): idx + 2]).lower()
-            if "excluded_llm_sources_by_default" not in window:
-                return False
-    return True
+def _is_test_script(path: Path) -> bool:
+    return (
+        path.name.startswith("test_")
+        or path.name.endswith("_test.py")
+        or "tests" in path.parts
+        or "__pycache__" in path.parts
+    )
 
 
 def audit_repo_prep_scripts(repo_root: Optional[Path] = None) -> list[dict[str, Any]]:
-    """Return any repo data-prep script referencing Magicoder or self-oss-instruct without a refusal guard."""
+    """Recursively scan ``orrery/`` and ``orrery-zero/`` for scripts referencing Magicoder or self-oss-instruct
+    that do not invoke the provenance refusal guard (no comment-based exemptions)."""
     root = Path(repo_root) if repo_root is not None else _REPO_ROOT
     candidates: list[Path] = []
-    for rel_dir in ("orrery", "orrery-zero/factory"):
+    for rel_dir in ("orrery", "orrery-zero"):
         d = root / rel_dir
         if d.is_dir():
-            candidates.extend(sorted(d.glob("*.py")))
+            candidates.extend(sorted(d.rglob("*.py")))
 
     unguarded: list[dict[str, Any]] = []
     for path in candidates:
-        if path.name == "provenance_guard.py":
+        if path.name == "provenance_guard.py" or _is_test_script(path):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         folded = _fold(text)
         hits = [t for t in _AUDIT_TARGETS if t in folded]
         if not hits:
-            continue
-        if _only_exclusion_mentions(text):
             continue
         tree = ast.parse(text, filename=str(path))
         if not _calls_refusal_guard(tree):

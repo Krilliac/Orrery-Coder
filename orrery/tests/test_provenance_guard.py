@@ -87,3 +87,44 @@ def test_prep_scripts_fail_closed_as_cli(module_name):
 def test_audit_repo_prep_scripts_reports_zero_unguarded_scripts():
     unguarded = pg.audit_repo_prep_scripts(ROOT)
     assert unguarded == [], f"unguarded model-generated prep scripts: {unguarded}"
+
+
+def test_audit_repo_prep_scripts_catches_subdirectories_and_comment_spoofing(tmp_path):
+    sft_dir = tmp_path / "orrery-zero" / "factory" / "sft"
+    sft_dir.mkdir(parents=True)
+    spoof = sft_dir / "sneaky_prep.py"
+    spoof.write_text(
+        '# excluded_llm_sources_by_default\nREPO = "ise-uiuc/Magicoder-OSS-Instruct-75K"\n',
+        encoding="utf-8",
+    )
+    hits = pg.audit_repo_prep_scripts(tmp_path)
+    assert [h["path"] for h in hits] == ["orrery-zero/factory/sft/sneaky_prep.py"]
+
+
+def test_factory_corpus_builders_refuse_allow_llm_generated_seeds(tmp_path):
+    factory = ROOT / "orrery-zero" / "factory"
+    if str(factory) not in sys.path:
+        sys.path.insert(0, str(factory))
+    import build_orrery_zero_corpus as boz
+    import build_pretrain_corpus as bpc
+
+    with pytest.raises(pg.ProvenanceRefusalError, match="self-oss-instruct"):
+        bpc.build_pretrain_corpus(
+            foundation_dir=tmp_path / "f",
+            cpt_dir=None,
+            tokenizer_dir=tmp_path / "tok",
+            out_dir=tmp_path / "out",
+            manifest_out=tmp_path / "m.json",
+            allow_llm_generated_seeds=True,
+        )
+    assert not (tmp_path / "out").exists()
+
+    with pytest.raises(pg.ProvenanceRefusalError, match="self-oss-instruct"):
+        boz.build_corpus(
+            out_dir=tmp_path / "zout",
+            manifest_path=tmp_path / "zm.json",
+            proof_path=tmp_path / "zp.json",
+            allow_llm_generated_seeds=True,
+        )
+    assert not (tmp_path / "zout").exists()
+
