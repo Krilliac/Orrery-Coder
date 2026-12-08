@@ -370,3 +370,127 @@ def test_orrery_dir_tokenizer_never_enables_remote_code(tmp_path, monkeypatch):
     H.load_eval_model_and_tokenizer(str(ckpt), device=torch.device("cpu"), dtype=torch.float32,
                                     local_files_only=True, trust_remote_code=True)
     assert auto_calls[0]["trust_remote_code"] is True
+
+
+# --- E1 receipts: tokenizer_json_sha256 + v2-bos tag rule (plan C5-T0 / lane D step 1) ---
+
+def _write_tok_json(path: Path, post_processor) -> bytes:
+    path.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"version": "1.0", "post_processor": post_processor}).encode("utf-8")
+    (path / "tokenizer.json").write_bytes(raw)
+    return raw
+
+
+def test_tokenizer_provenance_sha_and_tag_rule(tmp_path):
+    import hashlib
+
+    bos = {"type": "TemplateProcessing", "single": [{"SpecialToken": {"id": "<bos>", "type_id": 0}},
+                                                      {"Sequence": {"id": "A", "type_id": 0}}]}
+    raw_bos = _write_tok_json(tmp_path / "old", bos)
+    raw_null = _write_tok_json(tmp_path / "new", None)
+    old = H.tokenizer_provenance(None, tokenizer_dir=tmp_path / "old", model_spec="x")
+    new = H.tokenizer_provenance(None, tokenizer_dir=tmp_path / "new", model_spec="x")
+    assert old == {"tokenizer_json_sha256": hashlib.sha256(raw_bos).hexdigest(), "tag": "v2-bos", "sha_source": "file"}
+    assert new["tokenizer_json_sha256"] == hashlib.sha256(raw_null).hexdigest()
+    assert new["tag"] == "no-auto-bos"
+    assert old["tokenizer_json_sha256"] != new["tokenizer_json_sha256"]
+    # A local model dir supplies the file when --tokenizer-dir is absent.
+    assert H.tokenizer_provenance(None, tokenizer_dir=None, model_spec=str(tmp_path / "old")) == old
+    # ByteLevel-only is not an automatic BOS; an unknown processor never aliases either tag.
+    _write_tok_json(tmp_path / "bl", {"type": "ByteLevel"})
+    assert H.tokenizer_provenance(None, tokenizer_dir=tmp_path / "bl", model_spec="x")["tag"] == "no-auto-bos"
+    _write_tok_json(tmp_path / "odd", {"type": "Mystery"})
+    assert H.tokenizer_provenance(None, tokenizer_dir=tmp_path / "odd", model_spec="x")["tag"] == "other-post-processor"
+
+
+def test_tokenizer_provenance_falls_back_to_serialized_tokenizer(tmp_path):
+    from orrery import code_tokenizer
+
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", ["x = 3\n"], vocab_size=400)
+    info = H.tokenizer_provenance(tok, tokenizer_dir=None, model_spec="not-a-local-dir")
+    assert info["sha_source"] == "serialized" and len(info["tokenizer_json_sha256"]) == 64
+    assert H.tokenizer_provenance(object(), tokenizer_dir=None, model_spec="nope")["tag"] is None
+
+
+def test_e1_entries_with_different_tokenizer_tags_never_compare():
+    orrery_meta = {"source_kind": "orrery_state_pt"}
+    legacy = {"meta": orrery_meta}  # v2-era receipt: no tokenizer field
+    tagged_old = {"meta": orrery_meta, "tokenizer": {"tag": "v2-bos"}}
+    tagged_new = {"meta": orrery_meta, "tokenizer": {"tag": "no-auto-bos"}}
+    assert H.receipt_tokenizer_tag(legacy) == "v2-bos"
+    assert H.e1_entries_comparable(legacy, tagged_old) == (True, "ok")
+    ok, why = H.e1_entries_comparable(legacy, tagged_new)
+    assert not ok and "v2-bos" in why and "no-auto-bos" in why
+    assert H.receipt_tokenizer_tag({"meta": {"source_kind": "hf_hub"}}) == "untagged"
+
+
+def test_evaluate_model_records_tokenizer_provenance(tmp_path, monkeypatch):
+    from orrery import wasi_factory
+
+    _write_tok_json(tmp_path / "tokd", None)
+
+    class Pool:
+        def __init__(self, *a, **k):
+            pass
+
+        def provenance(self):
+            return {}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(wasi_factory, "WasiJudgePool", Pool)
+    monkeypatch.setattr(H, "load_eval_model_and_tokenizer",
+                        lambda *a, **kw: (SimpleNamespace(config=SimpleNamespace()), object(), {"source_kind": "hf_hub"}))
+    monkeypatch.setattr(H, "load_humaneval_tasks", lambda *a: [])
+    monkeypatch.setattr(H, "load_mbpp_sanitized_tasks", lambda *a, **kw: [])
+    monkeypatch.setattr(H, "evaluate_code_benchmark", lambda *a, **kw: {})
+    entry = H.evaluate_model("stub", tokenizer_dir=tmp_path / "tokd", heldout_bpb_path=None,
+                             device_spec="cpu", skip_bpb=True)
+    assert entry["tokenizer"]["tag"] == "no-auto-bos"
+    assert len(entry["tokenizer"]["tokenizer_json_sha256"]) == 64
+
+
+# --- E1 --recall-probes (plan C3-1) ---
+
+def test_recall_probes_cli_flags_parse():
+    args = H.parse_args(["--recall-probes", "--recall-window", "1024", "--recall-seed", "5"])
+    assert args.recall_probes and args.recall_window == 1024 and args.recall_seed == 5
+    assert H.parse_args([]).recall_probes is False
+
+
+def test_evaluate_model_scores_recall_probes_only_when_asked(tmp_path, monkeypatch):
+    from orrery import code_tokenizer, formats, wasi_factory
+    from test_recall_probes import Uniform
+
+    corpus = [f'T["k{i}"] = "{1000 + i}"\nThe code for k{i} is "amber basalt".\n' for i in range(100)]
+    tok = code_tokenizer.train_code_tokenizer(tmp_path / "tok", corpus, vocab_size=512)
+    sep = tok.get_vocab()[formats.FILE_SEP]
+
+    class Pool:
+        def __init__(self, *a, **k):
+            pass
+
+        def provenance(self):
+            return {}
+
+        def close(self):
+            pass
+
+    model = Uniform(len(tok))
+    model.config = SimpleNamespace(max_position_embeddings=2048)
+    meta = {"source_kind": "orrery_state_pt", "document_start": {"id": sep, "kind": "file_sep"}}
+    monkeypatch.setattr(wasi_factory, "WasiJudgePool", Pool)
+    monkeypatch.setattr(H, "load_eval_model_and_tokenizer", lambda *a, **kw: (model, tok, meta))
+    monkeypatch.setattr(H, "load_humaneval_tasks", lambda *a: [])
+    monkeypatch.setattr(H, "load_mbpp_sanitized_tasks", lambda *a, **kw: [])
+    monkeypatch.setattr(H, "evaluate_code_benchmark", lambda *a, **kw: {})
+    off = H.evaluate_model("stub", heldout_bpb_path=None, device_spec="cpu", skip_bpb=True)
+    assert "recall" not in off
+    on = H.evaluate_model("stub", heldout_bpb_path=None, device_spec="cpu", skip_bpb=True, recall_probes=True)
+    rec = on["recall"]
+    assert rec["window"] == 2048 and rec["n_items"] == 108 and rec["macro"]["acc"] == 0.0
+    assert rec["macro"]["value_nll"] == pytest.approx(math.log(len(tok)), abs=1e-4)
+    with pytest.raises(ValueError, match="exceeds the model context"):
+        H.evaluate_model("stub", heldout_bpb_path=None, device_spec="cpu", skip_bpb=True, recall_probes=True,
+                         recall_window=4096)

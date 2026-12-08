@@ -1,0 +1,460 @@
+{
+  "schema": "orrery-ladder-rung-fragment-v1",
+  "lane": "c5",
+  "notes": [
+    "Plan C5-MU: 5 arms (softcap 0 base, +mu-centering, +mu-loss 1e-4, +z-loss 1e-4, softcap 30) x 3 LR scales (0.5, 1, 2; muon_lr and adam_lr scaled jointly around the C1 values 1e-3 / 6e-4) x 2 seeds (1337, 2027) at 62M, full length. 30 runs.",
+    "Every arm sits on the C1_rp recipe (value residual, intra-doc mask, NorMuon beta2 0.95, doc shuffle) from rungs_lane_c3.json. Recall probes and tail evals are OFF (C5-MU judges bpb only; in C3-1 the five tail evals cost ~2200 s of ~3300 s per run).",
+    "Each arm compares to the base rung at the SAME LR scale (compare_to C5MU_base_lr<scale>); the three base rungs have compare_to null. The ladder has no LR-sensitivity metric: compute spread of bpb across the three scales per arm and seed from the receipts (rung id suffix lr0p5 / lr1 / lr2, spec.muon_lr and spec.adam_lr).",
+    "Run on the v4r1 corpus like C3-1: --data-dir, --tokenizer-dir and --heldout-lang-dir overrides (recorded under cli_overrides); the heldout_lang_dir in this fragment is the usual v2 placeholder.",
+    "mu_centering and mu_loss_coef act on the tied embedding (the 62m-gqa preset ties it); both are hash-neutral at their default so older receipts keep their hash."
+  ],
+  "rungs": [
+    {
+      "id": "C5MU_base_lr0p5",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "description": "C1_rp recipe at softcap 0 (the preset default; B5_softcap_30 is the softcap-30 variant): no extra term. LR scale 0.5: muon_lr 0.0005, adam_lr 0.0003 (C1 values 0.001 / 0.0006 times 0.5).",
+      "hypothesis": "Reference arm at this LR scale; the three base scales give the LR-sensitivity curve of the C1 recipe.",
+      "run": {
+        "muon_lr": 0.0005,
+        "adam_lr": 0.0003,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_mu_lr0p5",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr0p5",
+      "description": "C1 recipe plus mu-centering: the mean embedding row is subtracted after every optimizer step (tied embedding). LR scale 0.5: muon_lr 0.0005, adam_lr 0.0003 (C1 values 0.001 / 0.0006 times 0.5).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr0p5: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.0005,
+        "adam_lr": 0.0003,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "mu_centering": true
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_muloss_lr0p5",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr0p5",
+      "description": "C1 recipe plus the mu-loss term, coef 1e-4: 1e-4 * ||mean embedding row||^2 added to the backprop loss (not to the reported CE). LR scale 0.5: muon_lr 0.0005, adam_lr 0.0003 (C1 values 0.001 / 0.0006 times 0.5).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr0p5: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.0005,
+        "adam_lr": 0.0003,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "mu_loss_coef": 0.0001
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_zloss_lr0p5",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr0p5",
+      "description": "C1 recipe plus z-loss 1e-4 (optim_opts.z_loss_coef). LR scale 0.5: muon_lr 0.0005, adam_lr 0.0003 (C1 values 0.001 / 0.0006 times 0.5).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr0p5: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.0005,
+        "adam_lr": 0.0003,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "z_loss_coef": 0.0001
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_cap30_lr0p5",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": true,
+      "compare_to": "C5MU_base_lr0p5",
+      "description": "C1 recipe plus final logit softcap 30 (config logit_softcap; not exportable to GGUF / Qwen3, so adoption needs the 2x bar). LR scale 0.5: muon_lr 0.0005, adam_lr 0.0003 (C1 values 0.001 / 0.0006 times 0.5).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr0p5: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.0005,
+        "adam_lr": 0.0003,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true,
+          "logit_softcap": 30.0
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_base_lr1",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "description": "C1_rp recipe at softcap 0 (the preset default; B5_softcap_30 is the softcap-30 variant): no extra term. LR scale 1.0: muon_lr 0.001, adam_lr 0.0006 (C1 values 0.001 / 0.0006 times 1.0).",
+      "hypothesis": "Reference arm at this LR scale; the three base scales give the LR-sensitivity curve of the C1 recipe.",
+      "run": {
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_mu_lr1",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr1",
+      "description": "C1 recipe plus mu-centering: the mean embedding row is subtracted after every optimizer step (tied embedding). LR scale 1.0: muon_lr 0.001, adam_lr 0.0006 (C1 values 0.001 / 0.0006 times 1.0).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr1: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "mu_centering": true
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_muloss_lr1",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr1",
+      "description": "C1 recipe plus the mu-loss term, coef 1e-4: 1e-4 * ||mean embedding row||^2 added to the backprop loss (not to the reported CE). LR scale 1.0: muon_lr 0.001, adam_lr 0.0006 (C1 values 0.001 / 0.0006 times 1.0).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr1: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "mu_loss_coef": 0.0001
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_zloss_lr1",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr1",
+      "description": "C1 recipe plus z-loss 1e-4 (optim_opts.z_loss_coef). LR scale 1.0: muon_lr 0.001, adam_lr 0.0006 (C1 values 0.001 / 0.0006 times 1.0).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr1: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "z_loss_coef": 0.0001
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_cap30_lr1",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": true,
+      "compare_to": "C5MU_base_lr1",
+      "description": "C1 recipe plus final logit softcap 30 (config logit_softcap; not exportable to GGUF / Qwen3, so adoption needs the 2x bar). LR scale 1.0: muon_lr 0.001, adam_lr 0.0006 (C1 values 0.001 / 0.0006 times 1.0).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr1: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true,
+          "logit_softcap": 30.0
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_base_lr2",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "description": "C1_rp recipe at softcap 0 (the preset default; B5_softcap_30 is the softcap-30 variant): no extra term. LR scale 2.0: muon_lr 0.002, adam_lr 0.0012 (C1 values 0.001 / 0.0006 times 2.0).",
+      "hypothesis": "Reference arm at this LR scale; the three base scales give the LR-sensitivity curve of the C1 recipe.",
+      "run": {
+        "muon_lr": 0.002,
+        "adam_lr": 0.0012,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_mu_lr2",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr2",
+      "description": "C1 recipe plus mu-centering: the mean embedding row is subtracted after every optimizer step (tied embedding). LR scale 2.0: muon_lr 0.002, adam_lr 0.0012 (C1 values 0.001 / 0.0006 times 2.0).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr2: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.002,
+        "adam_lr": 0.0012,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "mu_centering": true
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_muloss_lr2",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr2",
+      "description": "C1 recipe plus the mu-loss term, coef 1e-4: 1e-4 * ||mean embedding row||^2 added to the backprop loss (not to the reported CE). LR scale 2.0: muon_lr 0.002, adam_lr 0.0012 (C1 values 0.001 / 0.0006 times 2.0).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr2: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.002,
+        "adam_lr": 0.0012,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "mu_loss_coef": 0.0001
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_zloss_lr2",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "C5MU_base_lr2",
+      "description": "C1 recipe plus z-loss 1e-4 (optim_opts.z_loss_coef). LR scale 2.0: muon_lr 0.002, adam_lr 0.0012 (C1 values 0.001 / 0.0006 times 2.0).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr2: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.002,
+        "adam_lr": 0.0012,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95,
+          "z_loss_coef": 0.0001
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "C5MU_cap30_lr2",
+      "group": "C5MU",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": true,
+      "compare_to": "C5MU_base_lr2",
+      "description": "C1 recipe plus final logit softcap 30 (config logit_softcap; not exportable to GGUF / Qwen3, so adoption needs the 2x bar). LR scale 2.0: muon_lr 0.002, adam_lr 0.0012 (C1 values 0.001 / 0.0006 times 2.0).",
+      "hypothesis": "Same-LR comparison against C5MU_base_lr2: adopt only if bpb at the best LR is within the bar of the base and LR sensitivity (spread of bpb across the three scales) is lower on both seeds (plan C5-MU; computed by the orchestrator from the receipts, the ladder has no sensitivity metric).",
+      "run": {
+        "muon_lr": 0.002,
+        "adam_lr": 0.0012,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true,
+          "logit_softcap": 30.0
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    }
+  ]
+}

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib
 import json
 import math
 import os
@@ -897,6 +898,128 @@ def verify_canonical_oracles(
     }
 
 
+TOKENIZER_TAG_AUTO_BOS = "v2-bos"
+TOKENIZER_TAG_NO_AUTO_BOS = "no-auto-bos"
+TOKENIZER_TAG_OTHER = "other-post-processor"
+
+
+def _post_processor_tag(post_processor: Any) -> str:
+    """Tag a tokenizer.json ``post_processor`` by whether it inserts special tokens automatically.
+
+    ``v2-bos``: the frozen tok32k_ml_v2 style (a processor whose template adds a special token, i.e.
+    the automatic ``<bos>`` that ``add_special_tokens=True`` prepends). ``no-auto-bos``: ``null`` or a
+    ByteLevel-only processor. Anything else is tagged ``other-post-processor`` so it never silently
+    compares with either.
+    """
+    if post_processor is None:
+        return TOKENIZER_TAG_NO_AUTO_BOS
+    if not isinstance(post_processor, dict):
+        return TOKENIZER_TAG_OTHER
+    kind = post_processor.get("type")
+    if kind == "ByteLevel":
+        return TOKENIZER_TAG_NO_AUTO_BOS
+    if kind == "Sequence":
+        tags = {_post_processor_tag(p) for p in post_processor.get("processors", [])}
+        if TOKENIZER_TAG_AUTO_BOS in tags:
+            return TOKENIZER_TAG_AUTO_BOS
+        return TOKENIZER_TAG_OTHER if TOKENIZER_TAG_OTHER in tags else TOKENIZER_TAG_NO_AUTO_BOS
+    if kind == "TemplateProcessing":
+        single = post_processor.get("single") or []
+        if any(isinstance(item, dict) and "SpecialToken" in item for item in single):
+            return TOKENIZER_TAG_AUTO_BOS
+        return TOKENIZER_TAG_NO_AUTO_BOS
+    if kind in ("BertProcessing", "RobertaProcessing"):
+        return TOKENIZER_TAG_AUTO_BOS
+    return TOKENIZER_TAG_OTHER
+
+
+def tokenizer_provenance(tokenizer: Any, *, tokenizer_dir: Path | None, model_spec: str) -> dict[str, Any]:
+    """``{tokenizer_json_sha256, tag, sha_source}`` for an E1 receipt entry.
+
+    The sha is over the on-disk ``tokenizer.json`` (``--tokenizer-dir`` first, then a local
+    ``model_spec`` directory) so it equals ``data.tokenizer_json_sha256`` in ladder receipts. When no
+    file exists (hub model) the sha is over the loaded tokenizer's serialisation and ``sha_source`` says so.
+    """
+    import hashlib
+
+    candidates = [Path(tokenizer_dir) / "tokenizer.json"] if tokenizer_dir is not None else []
+    spec_path = Path(model_spec)
+    if spec_path.is_dir():
+        candidates.append(spec_path / "tokenizer.json")
+    for cand in candidates:
+        if cand.is_file():
+            raw = cand.read_bytes()
+            try:
+                post = json.loads(raw.decode("utf-8")).get("post_processor")
+            except (ValueError, UnicodeDecodeError):
+                post = {"type": "unparseable"}
+            return {
+                "tokenizer_json_sha256": hashlib.sha256(raw).hexdigest(),
+                "tag": _post_processor_tag(post),
+                "sha_source": "file",
+            }
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None:
+        text = backend.to_str()
+        return {
+            "tokenizer_json_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "tag": _post_processor_tag(json.loads(text).get("post_processor")),
+            "sha_source": "serialized",
+        }
+    return {"tokenizer_json_sha256": None, "tag": None, "sha_source": None}
+
+
+def receipt_tokenizer_tag(entry: dict[str, Any]) -> str:
+    """Tag of an E1 model entry; a v2-era orrery receipt without the field counts as ``v2-bos``."""
+    tok = entry.get("tokenizer")
+    if isinstance(tok, dict) and tok.get("tag"):
+        return str(tok["tag"])
+    meta = entry.get("meta") or {}
+    if str(meta.get("source_kind", "")).startswith("orrery"):
+        return TOKENIZER_TAG_AUTO_BOS
+    return "untagged"
+
+
+def e1_entries_comparable(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, str]:
+    """False when two E1 entries differ in tokenizer tag (v2-bos scores are never compared with v2r1 ones)."""
+    ta, tb = receipt_tokenizer_tag(a), receipt_tokenizer_tag(b)
+    if ta != tb:
+        return False, f"tokenizer tag differs: {ta!r} vs {tb!r}"
+    return True, "ok"
+
+
+_RECALL_PROBES_MODULE = "recall_probes"
+
+
+def score_recall(
+    model: Any, tokenizer: Any, *, device: torch.device, doc_start: tuple[int | None, str] | None, window: int, seed: int,
+    items_per_cell: int = 4,
+) -> dict[str, Any]:
+    """Synthetic recall probes (``recall_probes.py``) at ``window`` tokens; fails closed over the model's context."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    # Variable module name: the ladder's code_hashes() follows only constant import names, so recall_probes.py stays
+    # out of every probes-off run's code_sha256 (it is hashed as generator_sha256 only when probes are on).
+    recall_probes = importlib.import_module(_RECALL_PROBES_MODULE)
+
+    ctx = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    if ctx is not None and int(window) > int(ctx):
+        raise ValueError(f"--recall-window {window} exceeds the model context {ctx}")
+    items = recall_probes.generate_probe_set(
+        tokenizer, seed=seed, items_per_cell=items_per_cell, window=int(window),
+        doc_start_id=None if doc_start is None else doc_start[0],
+    )
+    was_training = bool(getattr(model, "training", False))
+    if hasattr(model, "eval"):
+        model.eval()
+    try:
+        return recall_probes.score_recall_probes(model, items, device=device, window=int(window), ci_seed=seed)
+    finally:
+        if was_training and hasattr(model, "train"):
+            model.train()
+
+
 def evaluate_model(
     model_spec: str,
     *,
@@ -924,6 +1047,9 @@ def evaluate_model(
     bpb_exact_window: bool = False,
     bpb_subsets: dict[str, Path] | None = None,
     data_manifest: Path | None = None,
+    recall_probes: bool = False,
+    recall_window: int = 2048,
+    recall_seed: int = 1337,
 ) -> dict[str, Any]:
     from orrery.wasi_factory import WasiJudgePool
 
@@ -938,6 +1064,7 @@ def evaluate_model(
         local_files_only=local_files_only,
     )
     is_orrery = model_meta["source_kind"].startswith("orrery")
+    tokenizer_info = tokenizer_provenance(tok, tokenizer_dir=tokenizer_dir, model_spec=model_spec)
     manifest = json.loads(Path(data_manifest).read_text(encoding="utf-8")) if data_manifest is not None else None
     doc_start = resolve_checkpoint_doc_start(
         tok, model.config, manifest=manifest, recorded=model_meta.get("document_start"),
@@ -960,6 +1087,7 @@ def evaluate_model(
         "model": model_spec,
         "status": "MEASURED",
         "meta": model_meta,
+        "tokenizer": tokenizer_info,
         "is_subset_smoke": bool(limit_problems is not None or max_bpb_docs is not None),
     }
 
@@ -989,6 +1117,8 @@ def evaluate_model(
             manifest=scoring_manifest,
             doc_start=doc_start,
         )
+    if recall_probes:
+        entry["recall"] = score_recall(model, tok, device=device, doc_start=doc_start, window=recall_window, seed=recall_seed)
     sink: list[dict[str, Any]] | None = [] if dump_samples_path is not None else None
 
     # WASI bounds host access. Completion integrity retains a shared-interpreter
@@ -1062,6 +1192,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit-problems", type=int, default=None, help="Smoke-only cap per benchmark (full runs omit this)")
     parser.add_argument("--max-bpb-docs", type=int, default=None)
     parser.add_argument("--skip-bpb", action="store_true")
+    parser.add_argument(
+        "--recall-probes", action="store_true",
+        help="Also score the synthetic recall probes (eval/recall_probes.py): acc, value NLL, no-context NLL, recall gain",
+    )
+    parser.add_argument("--recall-window", type=int, default=2048, help="Probe window in tokens (the trained window)")
+    parser.add_argument("--recall-seed", type=int, default=1337)
     parser.add_argument("--skip-sampling", action="store_true")
     parser.add_argument(
         "--strip-prompt-tail",
@@ -1134,6 +1270,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             bpb_exact_window=args.bpb_exact_window,
             bpb_subsets=bpb_subsets or None,
             data_manifest=args.data_manifest,
+            recall_probes=args.recall_probes,
+            recall_window=args.recall_window,
+            recall_seed=args.recall_seed,
         )
         results.append(entry)
 

@@ -1,17 +1,38 @@
-"""Bits per byte: the byte-length table of a byte-level BPE tokenizer and the nats-to-bpb conversion.
+"""Bits-per-byte helpers shared by the ladder, the trainer and the evaluators.
 
-Shared by the training validation (``orrery.train_lm``) and the scaling ladder (``orrery-zero/ladder``).
+Cross-lane contract (plan C5-B): ``run_ladder`` re-exports ``_bytes_to_unicode``,
+``build_byte_length_table`` and ``check_byte_length_table`` from here, and trainer code calls
+``bpb(nll_sum, n_bytes)``. Everything is pure and thread-safe; no module state.
 """
+
 from __future__ import annotations
 
 import math
 from typing import Any, Sequence
+
+__all__ = [
+    "SPECIAL_SAMPLE_TEXTS",
+    "bpb",
+    "build_byte_length_table",
+    "check_byte_length_table",
+]
 
 SPECIAL_SAMPLE_TEXTS = (
     "def foo(x):\n    return x + 1\n",
     "# h\u00e9llo \u4e16\u754c \U0001f600\nclass A:\n\tpass\n",
     "    ".join(["alpha_beta", "GammaDelta", "0x1F", "\r\n"]),
 )
+
+
+def bpb(nll_sum: float, n_bytes: int) -> float:
+    """Bits per byte: ``nll_sum`` (summed natural-log NLL in nats) over ``n_bytes`` UTF-8 bytes.
+
+    ``nll_sum / (n_bytes * ln 2)``. ``n_bytes`` must be positive: a zero-byte denominator is an
+    error rather than a silent 0 or inf.
+    """
+    if n_bytes <= 0:
+        raise ValueError(f"bpb needs a positive byte count, got {n_bytes}")
+    return float(nll_sum) / (n_bytes * math.log(2.0))
 
 
 def _bytes_to_unicode() -> dict[int, str]:
@@ -63,8 +84,3 @@ def check_byte_length_table(tokenizer: Any, table: Any, texts: Sequence[str] = S
         want = len(text.encode("utf-8"))
         if got != want:
             raise ValueError(f"byte-length table mismatch on {text!r}: table says {got} bytes, UTF-8 is {want}")
-
-
-def bpb(nll_sum_nats: float, n_bytes: int) -> float:
-    """Bits per byte from a summed negative log-likelihood (nats) over ``n_bytes`` UTF-8 bytes."""
-    return float(nll_sum_nats) / (max(1, int(n_bytes)) * math.log(2.0))

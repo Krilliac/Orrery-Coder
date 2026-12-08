@@ -1,0 +1,403 @@
+{
+  "schema": "orrery-ladder-rung-fragment-v1",
+  "lane": "c3",
+  "notes": [
+    "Plan C3-1 signal-check rungs (Q0L_rp, C1_rp), C3-2 attention-gate arms (Q6h_rp, Q6e_rp, C1g_h, C1g_e) and C3-3 62M ratio arms (R1/R3/R7/R3g_ratio, T5h).",
+    "Fragment-local baselines: every recall comparison runs against Q0L_rp / C1_rp (same seeds 1337, 2027, 3407), never against Q0L receipts, which have no recall data. Run with --data-dir pretrain_shards_ml_v2 --tokenizer-dir tok32k_ml_v2.",
+    "Q6 (existing rung) still needs its third seed: run_ladder --only Q6 --seeds 3407; no JSON change. D1g (D1_150m_combo + the gate winner) is not defined here: it depends on the winner of the 62M gate arms.",
+    "The ratio-arm layer layouts and intermediate sizes were recomputed, not taken from the spec: R1 1216 (+1.05%), R3 and R3g 1088 (+0.31%), R7 1024 (-0.07%) against the 61,884,928-parameter 62m-gqa on the 64-multiple grid. None of these rungs has been run (no GPU in the authoring lane).",
+    "Throughput rungs here run seeds 1337/2027/3407 (3 runs per arm); the ladder summary reports warm tok/s as the MEDIAN with min/max (plan C13-C). The flex arms keep the default loss_tol (0.02) so a flex-vs-SDPA train-CE gap is REJECTed rather than ADOPTed; only the tok/s bar is disabled (adopt_min_gain -1)."
+  ],
+  "rungs": [
+    {
+      "id": "Q0L_rp",
+      "group": "RP",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "description": "Q0L with the synthetic recall probes and the last-5 tail evals on (plan C3-1 / C5-CK); the baseline of every recall comparison in this fragment. The runner hash changes with these keys, so it is a fresh run, not a reuse of Q0L receipts.",
+      "hypothesis": "Gives the recall_gain_macro of plain dense GQA at 62M and the tail noise the SNR test (C5-L2) needs.",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        }
+      }
+    },
+    {
+      "id": "C1_rp",
+      "group": "RP",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "Q0L_rp",
+      "description": "C1_combo_vr (muon_lr 1e-3, value residual, NorMuon, doc shuffle + intra-document mask) with recall probes and tail evals; the second point of the C3-1 signal check.",
+      "hypothesis": "recall_gain_macro rises monotonically over the eval points for both Q0L_rp and C1_rp, with seed spread below half the rise (pre-registered pass rule; else repeat at 150M, else the ratio decision moves to 1B).",
+      "run": {
+        "muon_lr": 0.001,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        }
+      }
+    },
+    {
+      "id": "Q6h_rp",
+      "group": "G",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "Q0L_rp",
+      "description": "Attention output gate, headwise, on the Q0L recipe, with recall probes. attn_output_gate=headwise on every GQA layer; not exportable to GGUF / Qwen3 today (export_gguf refuses attn_output_gate), so adoption needs the 2x bar.",
+      "hypothesis": "The headwise gate raises lang_macro and recall_gain_macro over Q0L_rp by more than 2x the seed spread (Q6 vs Q0 val bpb was a TIE at +0.0347 against a 2x bar of 0.0439).",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        },
+        "config_overrides": {
+          "attn_output_gate": "headwise"
+        }
+      }
+    },
+    {
+      "id": "Q6e_rp",
+      "group": "G",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "Q0L_rp",
+      "description": "Attention output gate, elementwise, on the Q0L recipe, with recall probes. attn_output_gate=elementwise on every GQA layer; not exportable to GGUF / Qwen3 today (export_gguf refuses attn_output_gate), so adoption needs the 2x bar.",
+      "hypothesis": "The elementwise gate raises lang_macro and recall_gain_macro over Q0L_rp by more than 2x the seed spread (Q6 vs Q0 val bpb was a TIE at +0.0347 against a 2x bar of 0.0439).",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        },
+        "config_overrides": {
+          "attn_output_gate": "elementwise"
+        }
+      }
+    },
+    {
+      "id": "C1g_h",
+      "group": "G",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "C1_rp",
+      "description": "C1_rp recipe plus the headwise attention output gate. attn_output_gate=headwise on every GQA layer; not exportable to GGUF / Qwen3 today (export_gguf refuses attn_output_gate), so adoption needs the 2x bar.",
+      "hypothesis": "The gate gain survives on top of the C1 recipe (beats C1_rp by more than 2x the seed spread).",
+      "run": {
+        "muon_lr": 0.001,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true,
+          "attn_output_gate": "headwise"
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        }
+      }
+    },
+    {
+      "id": "C1g_e",
+      "group": "G",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "C1_rp",
+      "description": "C1_rp recipe plus the elementwise attention output gate. attn_output_gate=elementwise on every GQA layer; not exportable to GGUF / Qwen3 today (export_gguf refuses attn_output_gate), so adoption needs the 2x bar.",
+      "hypothesis": "The gate gain survives on top of the C1 recipe (beats C1_rp by more than 2x the seed spread).",
+      "run": {
+        "muon_lr": 0.001,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true,
+          "attn_output_gate": "elementwise"
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        }
+      }
+    },
+    {
+      "id": "R1_ratio",
+      "group": "R",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "Q0L_rp",
+      "description": "62M DeltaNet:GQA ratio arm R1 = [DGDGDGDGDGDGDGDG], 16 trunk layers, intermediate_size 1216 solved by run_a1_matched_trunk._solve_matched_hybrid_intermediate on the meta device at vocab 32,768 (parameters within 1.05% of Q0L; R0 is Q0L_rp). intra_doc_mask and doc_shuffle stay off (the mask refuses DeltaNet layers).",
+      "hypothesis": "Decision (pre-registered, plan C3-3): the highest recall_gain_macro whose lang_macro bpb is within the bar of the best arm; a hybrid beats R0 only if its recall gain exceeds the seed spread, or it ties on both and saves KV. 62M is screening only, and only after the C3-1 signal check passes.",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        },
+        "config_overrides": {
+          "trunk_layer_types": [
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "gqa"
+          ],
+          "intermediate_size": 1216
+        }
+      }
+    },
+    {
+      "id": "R3_ratio",
+      "group": "R",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "Q0L_rp",
+      "description": "62M DeltaNet:GQA ratio arm R3 = [DDDGDDDGDDDGDDDG], 16 trunk layers, intermediate_size 1088 solved by run_a1_matched_trunk._solve_matched_hybrid_intermediate on the meta device at vocab 32,768 (parameters within 1.05% of Q0L; R0 is Q0L_rp). intra_doc_mask and doc_shuffle stay off (the mask refuses DeltaNet layers).",
+      "hypothesis": "Decision (pre-registered, plan C3-3): the highest recall_gain_macro whose lang_macro bpb is within the bar of the best arm; a hybrid beats R0 only if its recall gain exceeds the seed spread, or it ties on both and saves KV. 62M is screening only, and only after the C3-1 signal check passes.",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        },
+        "config_overrides": {
+          "trunk_layer_types": [
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa"
+          ],
+          "intermediate_size": 1088
+        }
+      }
+    },
+    {
+      "id": "R7_ratio",
+      "group": "R",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "Q0L_rp",
+      "description": "62M DeltaNet:GQA ratio arm R7 = [DDDDDDDGDDDDDDDG], 16 trunk layers, intermediate_size 1024 solved by run_a1_matched_trunk._solve_matched_hybrid_intermediate on the meta device at vocab 32,768 (parameters within 1.05% of Q0L; R0 is Q0L_rp). intra_doc_mask and doc_shuffle stay off (the mask refuses DeltaNet layers).",
+      "hypothesis": "Decision (pre-registered, plan C3-3): the highest recall_gain_macro whose lang_macro bpb is within the bar of the best arm; a hybrid beats R0 only if its recall gain exceeds the seed spread, or it ties on both and saves KV. 62M is screening only, and only after the C3-1 signal check passes.",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        },
+        "config_overrides": {
+          "trunk_layer_types": [
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa"
+          ],
+          "intermediate_size": 1024
+        }
+      }
+    },
+    {
+      "id": "R3g_ratio",
+      "group": "R",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": true,
+      "compare_to": "Q0L_rp",
+      "description": "62M DeltaNet:GQA ratio arm R3g = [GDDDGDDDGDDDGDDD], 16 trunk layers, intermediate_size 1088 solved by run_a1_matched_trunk._solve_matched_hybrid_intermediate on the meta device at vocab 32,768 (parameters within 1.05% of Q0L; R0 is Q0L_rp). intra_doc_mask and doc_shuffle stay off (the mask refuses DeltaNet layers).",
+      "hypothesis": "Decision (pre-registered, plan C3-3): the highest recall_gain_macro whose lang_macro bpb is within the bar of the best arm; a hybrid beats R0 only if its recall gain exceeds the seed spread, or it ties on both and saves KV. 62M is screening only, and only after the C3-1 signal check passes.",
+      "run": {
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2",
+        "recall_probes": {},
+        "tail_evals": {
+          "count": 5,
+          "every_steps": 76
+        },
+        "config_overrides": {
+          "trunk_layer_types": [
+            "gqa",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "deltanet",
+            "deltanet",
+            "gqa",
+            "deltanet",
+            "deltanet",
+            "deltanet"
+          ],
+          "intermediate_size": 1088
+        }
+      }
+    },
+    {
+      "id": "T5h_base",
+      "group": "T5",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "adopt_min_gain": -1.0,
+      "loss_tol": 10.0,
+      "description": "Throughput baseline for T5h: 62M dense GQA, compiled, same run as T0_62m_compiled but 3 seeds in this fragment so T5h pairs per seed (median of 3 with min/max).",
+      "run": {
+        "compile_mode": "model",
+        "tokens": 10485760,
+        "eval": "none"
+      }
+    },
+    {
+      "id": "T5h",
+      "group": "T5",
+      "kind": "throughput",
+      "seeds": [
+        1337,
+        2027,
+        3407
+      ],
+      "export_cost": false,
+      "allow_arch_change": true,
+      "compare_to": "T5h_base",
+      "adopt_min_gain": -1.0,
+      "loss_tol": 10.0,
+      "description": "Throughput of the 62M 3:1 DeltaNet:GQA hybrid (zero-core-62m-hybrid), compiled; measurement only (adopt_min_gain -1 and loss_tol 10 make ADOPT/REJECT uninformative: read tps_gain against T5h_base). Q5 never produced a receipt.",
+      "run": {
+        "preset": "zero-core-62m-hybrid",
+        "compile_mode": "model",
+        "tokens": 10485760,
+        "eval": "none"
+      }
+    }
+  ]
+}

@@ -1162,7 +1162,6 @@ def test_the_missing_ledger_grace_starts_when_the_ledger_is_first_seen_missing_n
     zb, tmp_path, monkeypatch
 ):
     import os
-    import threading
 
     zh = zb.zh
     ledger = tmp_path / "state" / "ledger.json"
@@ -1182,24 +1181,37 @@ def test_the_missing_ledger_grace_starts_when_the_ledger_is_first_seen_missing_n
 
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def release_then_create():
-        time.sleep(0.9)  # longer than the grace: the waiter spends it all waiting for the lock
-        if os.name == "nt":
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-        time.sleep(0.15)  # the creator finishes shortly after the waiter first sees the ledger missing
-        zh.save_ledger({"burst_log": []}, ledger)
+    # Deterministic: a fake monotonic clock that only advances inside the waiter's own sleeps, and the "creator" acts
+    # from that same sleep hook. No second thread and no real timing, so machine load cannot change the order.
+    real_time = time
+    state = {"now": 0.0, "released": False, "created": False}
 
-    thread = threading.Thread(target=release_then_create)
-    thread.start()
-    try:
-        with zh.ledger_lock(ledger, timeout=10.0):  # used to raise ZeroGPULedgerMissing straight after the lock wait
-            assert ledger.is_file()
-    finally:
-        thread.join()
+    class FakeTime:
+        def monotonic(self) -> float:
+            return state["now"]
+
+        def sleep(self, seconds: float) -> None:
+            state["now"] += seconds
+            if not state["released"] and state["now"] >= 0.9:  # longer than the grace: all of it spent waiting for the lock
+                state["released"] = True
+                state["release_at"] = state["now"]
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            elif state["released"] and not state["created"] and state["now"] >= state["release_at"] + 0.15:
+                state["created"] = True  # the creator finishes shortly after the waiter first sees the ledger missing
+                zh.save_ledger({"burst_log": []}, ledger)
+
+        def __getattr__(self, name: str):
+            return getattr(real_time, name)
+
+    monkeypatch.setattr(zh, "time", FakeTime())
+    with zh.ledger_lock(ledger, timeout=10.0):  # used to raise ZeroGPULedgerMissing straight after the lock wait
+        assert ledger.is_file()
+    assert state["released"] and state["created"]
 
 
 def test_a_first_use_ledger_is_fine_and_reads_leave_no_files(zb, tmp_path):
