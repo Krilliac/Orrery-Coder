@@ -1130,3 +1130,56 @@ def test_v21_upgrades_dense_int4_default_fednova_rda_lead_time_async_pull_and_fp
     finally:
         worker_async.close()
         coord_async.stop_transport()
+
+
+def test_accept_loop_does_not_guillotine_boundary_offset_or_slow_handshakes(monkeypatch: pytest.MonkeyPatch):
+    """Verify _accept_loop polls select() and gives active 17-socket handshakes full cfg.handshake_timeout."""
+    key = pp_transport.PreSharedKey(secrets.token_bytes(32))
+    cfg = pp_transport.ChannelConfig(
+        run_id="test-accept-hs",
+        n_streams=8,  # 17 sockets per handshake (ctrl + 8 c2s + 8 s2c)
+        handshake_timeout=10.0,
+        recv_timeout=10.0,
+        send_timeout=10.0,
+        progress_timeout=10.0,
+        heartbeat_interval=0.5,
+        missed_heartbeats=3,
+    )
+    main_m = _TinyTiedModel(d=64, vocab=128, seed=60)
+    peer_m = _TinyTiedModel(d=64, vocab=128, seed=61)
+    coord = sl.AsymmetricDiLoCoCoordinator(main_m)
+    host, port = coord.start_transport("127.0.0.1", 0, key, allowed_peer="127.0.0.1", config=cfg)
+    try:
+        # 1. 5 consecutive boundary-offset joins (475-498ms) that used to hit the 0.5s accept() guillotine.
+        for offset_s in (0.475, 0.482, 0.488, 0.493, 0.498):
+            time.sleep(offset_s)
+            w = sl.AsymmetricDiLoCoWorker(host, port, "n1-boundary", key, config=cfg)
+            try:
+                info = w.connect_and_pull(peer_m, timeout=10.0)
+                assert info["version"] == 0
+            finally:
+                w.close()
+
+        # 2. Deterministic >0.5s handshake (0.65s pause before first data socket) must succeed under full handshake_timeout.
+        orig_open = pp_transport._open
+        delayed = {"done": False}
+
+        def _slow_first_data_open(*a: Any, **kw: Any) -> Any:
+            if not kw.get("retry_refused", False) and not delayed["done"]:
+                delayed["done"] = True
+                time.sleep(0.65)
+            return orig_open(*a, **kw)
+
+        monkeypatch.setattr(pp_transport, "_open", _slow_first_data_open)
+        w_slow = sl.AsymmetricDiLoCoWorker(host, port, "n1-slow-hs", key, config=cfg)
+        try:
+            info = w_slow.connect_and_pull(peer_m, timeout=10.0)
+            assert info["version"] == 0
+            assert delayed["done"] is True
+        finally:
+            w_slow.close()
+    finally:
+        t_stop0 = time.monotonic()
+        coord.stop_transport()
+        # Idle stop_transport() must wake cleanly via 0.2s select() poll without hanging.
+        assert (time.monotonic() - t_stop0) < 2.0

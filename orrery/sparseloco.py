@@ -35,6 +35,7 @@ import json
 import logging
 import math
 import os
+import select
 import threading
 import time
 import urllib.request
@@ -1543,14 +1544,30 @@ class AsymmetricDiLoCoCoordinator:
         actual_host, actual_port = str(self._listener.address[0]), int(self._listener.port)
 
         def _accept_loop() -> None:
-            while not self._stop_transport.is_set() and self._listener is not None:
+            while not self._stop_transport.is_set():
+                listener = self._listener
+                if listener is None:
+                    break
+                sock = getattr(listener, "_sock", None)
+                if sock is None:
+                    break
                 try:
-                    ch = self._listener.accept(
+                    ready, _, _ = select.select([sock], [], [], 0.2)
+                except (OSError, ValueError):
+                    if self._stop_transport.is_set():
+                        break
+                    continue
+                if not ready:
+                    continue
+                if self._stop_transport.is_set():
+                    break
+                try:
+                    ch = listener.accept(
                         key,
                         config=cfg,
                         allowed_peer=allowed_peer,
                         allow_any_peer=allow_any_peer,
-                        timeout=0.5,
+                        timeout=None,
                     )
                 except pp_transport.HandshakeError:
                     continue
