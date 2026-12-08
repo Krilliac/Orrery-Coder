@@ -236,14 +236,16 @@ def test_coordinator_memory_budget_bf16_momentum_and_no_bf16_master_truncation()
 
 
 @pytest.mark.parametrize(
-    ("main_tok", "rem_tok", "expected_w"),
+    ("main_tok", "main_steps", "rem_tok", "rem_steps", "expected_w"),
     [
-        (100, 0, 1.0),       # r = 0 -> exact single-GPU recovery
-        (100, 25, 0.8),      # r = 0.25 -> 100 / 125
-        (100, 100, 0.5),     # r = 1.0 -> exact symmetric DiLoCo
+        (1000, 100, 0, 0, 1.0),         # r = 0 -> exact single-GPU recovery
+        (1000, 100, 250, 25, 0.8),      # r = 0.25, matched B=10 -> 1000 / 1250
+        (1000, 100, 1000, 100, 0.5),    # r = 1.0, matched B=10 -> exact symmetric DiLoCo
     ],
 )
-def test_token_weighted_outer_aggregation_boundary_cases(main_tok: int, rem_tok: int, expected_w: float):
+def test_token_weighted_outer_aggregation_boundary_cases(
+    main_tok: int, main_steps: int, rem_tok: int, rem_steps: int, expected_w: float
+):
     base = _TinyTiedModel(d=64, vocab=128, seed=5)
     w0_init = {k: v.clone() for k, v in sl.canonical_state_dict(base).items() if k not in sl.tied_state_aliases(base)}
 
@@ -260,11 +262,16 @@ def test_token_weighted_outer_aggregation_boundary_cases(main_tok: int, rem_tok:
     if rem_tok > 0:
         remote_push = (d1_map, {"codec": "fp32_exact", "wire_bytes": 1})
         rec = coord.step_round(
-            base, main_tokens=main_tok, main_steps=10, remote_push=remote_push, remote_tokens=rem_tok, remote_steps=2
+            base,
+            main_tokens=main_tok,
+            main_steps=main_steps,
+            remote_push=remote_push,
+            remote_tokens=rem_tok,
+            remote_steps=rem_steps,
         )
         expected_delta = {k: expected_w * (d0_map[k] + d1_map[k]) for k in w0_init}
     else:
-        rec = coord.step_round(base, main_tokens=main_tok, main_steps=10)
+        rec = coord.step_round(base, main_tokens=main_tok, main_steps=main_steps)
         expected_delta = d0_map
 
     assert rec["weight_main"] == pytest.approx(expected_w, abs=1e-6)
@@ -786,7 +793,14 @@ def test_rungs_r1_diloco_json_is_valid_and_cli_flags_parse():
     # Every DiLoCo arm's coordinator and worker CLI flags parse cleanly via train_lm.build_arg_parser().
     parser = train_lm.build_arg_parser()
     rung_ids = [r["id"] for r in doc["rungs"]]
-    assert {"R1_A0_150m_c1_base", "R1_A1_150m_diloco_eqtok", "R1_A2_150m_diloco_eqwall"} <= set(rung_ids)
+    assert {
+        "R1_A0_150m_c1_base",
+        "R1_A1_150m_diloco_eqtok",
+        "R1_B1_150m_diloco_h30_rda",
+        "R1_B2_150m_diloco_warmup_decay",
+        "R1_A2_150m_diloco_eqwall",
+    } <= set(rung_ids)
+    assert doc["decision_gates"]["min_eta_150m"] >= 0.96
     for rung in doc["rungs"]:
         diloco = rung.get("diloco")
         if not diloco:
@@ -797,4 +811,322 @@ def test_rungs_r1_diloco_json_is_valid_and_cli_flags_parse():
         assert c_args.world_size == w_args.world_size == 2
         assert {c_args.worker_rank, w_args.worker_rank} == {0, 1}
         assert c_args.diloco_pull_codec == "int4_g64"
-        assert w_args.diloco_push_codec == "dct64_int4"
+        assert w_args.diloco_push_codec == "dense_int4"
+        assert w_args.diloco_push_ef is False
+        assert w_args.diloco_fp16_patch_h2d is True
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# 8. Round-2 regressions: eager validation + atomic pack, mid-round resume, --total-tokens worker exit, v2.1 upgrades
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def test_malformed_remote_push_eager_reject_zero_partial_mutation_and_atomic_pack():
+    # 1. Eager validation: calling iter_unpack_*_delta must raise ValueError BEFORE next() is called.
+    m0 = _TinyTiedModel(d=64, vocab=128, seed=41)
+    template = {k: v.detach().float().cpu().clone() for k, v in sl.canonical_state_dict(m0).items() if k not in sl.tied_state_aliases(m0)}
+    dct_t, dct_m = sl.pack_dct_delta({k: torch.full_like(v, 0.01) for k, v in template.items()}, {}, density=0.05)
+    bad_dct_t = dict(dct_t)
+    bad_dct_t["dct_packed"] = dct_t["dct_packed"].clone()
+    bad_dct_t["dct_packed"][0] = torch.tensor(0x000F, dtype=torch.uint16)  # illegal nibble 15
+    with pytest.raises(ValueError, match="Corrupted INT4 nibble"):
+        sl.iter_unpack_dct_delta(bad_dct_t, dct_m, template)
+    with pytest.raises(ValueError, match="Corrupted INT4 nibble"):
+        sl.iter_unpack_v2_delta(bad_dct_t, dct_m, template)
+
+    int4_t, int4_m = sl.pack_int4_delta({k: torch.full_like(v, 0.01) for k, v in template.items()})
+    bad_int4_t = dict(int4_t)
+    bad_int4_t["int4_packed"] = int4_t["int4_packed"].clone()
+    bad_int4_t["int4_packed"][0] = torch.tensor(0xFF, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="Corrupted INT4 nibble"):
+        sl.iter_unpack_int4_delta(bad_int4_t, int4_m, template)
+
+    keys = list(template.keys())
+    bad_fp32 = {k: torch.full_like(template[k], 0.05) for k in keys}
+    bad_fp32[keys[1]] = bad_fp32[keys[1]].clone()
+    bad_fp32[keys[1]].view(-1)[0] = float("nan")
+    with pytest.raises(ValueError, match="Invalid fp32_exact"):
+        sl.iter_unpack_v2_delta(bad_fp32, {"codec": "fp32_exact"}, template)
+
+    # 2. Atomic EF commit: pack_dct_delta / pack_int4_delta with in-place error_feedback must not partially mutate on error.
+    ef_dct = {k: torch.full_like(template[k], 0.123) for k in keys}
+    ef_dct_snap = {k: v.clone() for k, v in ef_dct.items()}
+    with pytest.raises(ValueError, match="Non-finite"):
+        sl.pack_dct_delta(bad_fp32, ef_dct, density=0.05, ef_dtype="fp32")
+    for k in keys:
+        assert torch.equal(ef_dct[k], ef_dct_snap[k])
+
+    ef_int4 = {k: torch.full_like(template[k], 0.456) for k in keys}
+    ef_int4_snap = {k: v.clone() for k, v in ef_int4.items()}
+    with pytest.raises(ValueError, match="Non-finite"):
+        sl.pack_int4_delta(bad_fp32, ef_int4, ef_dtype="fp32")
+    for k in keys:
+        assert torch.equal(ef_int4[k], ef_int4_snap[k])
+
+    # 3. Live pp_transport peer sending bad DCT nibble & tensor-#1 NaN fp32_exact: step_round rejects & runs exact Main solo!
+    key = pp_transport.PreSharedKey(secrets.token_bytes(32))
+    cfg = pp_transport.ChannelConfig(
+        run_id="test-bad-peer", n_streams=2, recv_timeout=5.0, send_timeout=5.0,
+        progress_timeout=5.0, heartbeat_interval=0.5, missed_heartbeats=3,
+    )
+    peer_model = _TinyTiedModel(d=64, vocab=128, seed=41)
+    for label, send_tensors, send_meta_base in (
+        ("dct", bad_dct_t, dct_m),
+        ("fp32", bad_fp32, {"codec": "fp32_exact", "wire_bytes": 100}),
+    ):
+        main_m = _TinyTiedModel(d=64, vocab=128, seed=41)
+        coord = sl.AsymmetricDiLoCoCoordinator(main_m, outer_lr=1.0, outer_momentum=0.0, momentum_dtype="fp32")
+        w_before = {k: v.clone() for k, v in coord.weights.items()}
+        host, port = coord.start_transport("127.0.0.1", 0, key, allowed_peer="127.0.0.1", config=cfg)
+        ch = pp_transport.connect(host, port, key, config=cfg, timeout=5.0)
+        try:
+            sl.recv_fp32_snapshot(ch, peer_model, step=0, timeout=5.0)
+            ch.send(
+                "diloco.push",
+                send_tensors,
+                {**send_meta_base, "step": 0, "microbatch": 0, "worker_id": f"bad-{label}", "base_version": 0, "local_steps": 1, "local_tokens": 100},
+                timeout=5.0,
+            )
+            ch.flush(timeout=5.0)
+            with torch.no_grad():
+                for p in main_m.parameters():
+                    p.sub_(0.02)
+            rec = coord.step_round(main_m, main_tokens=500, main_steps=5, remote_wait_s=5.0)
+            assert rec["remote_participated"] is False
+            assert rec.get("remote_rejected")
+            for k in w_before:
+                assert torch.allclose(coord.weights[k], w_before[k] - 0.02, atol=1e-6), f"{label} polluted {k}"
+        finally:
+            ch.close(timeout=1.0)
+            coord.stop_transport()
+
+
+def test_mid_round_checkpoint_resume_preserves_tokens_and_weights_bitwise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET))
+    data_dir, tok_dir = _make_mini_env(tmp_path, "midround", n_tokens=4096)
+    key_file = tmp_path / "pp.key"
+    key_file.write_bytes(secrets.token_bytes(32))
+
+    def _argv(out_dir: Path, *extra: str) -> list[str]:
+        return _tiny_train_argv(
+            data_dir, tok_dir, out_dir,
+            "--world-size", "2", "--worker-rank", "0", "--worker-weights", "1.0,0.25",
+            "--diloco-role", "coordinator", "--diloco-host", "127.0.0.1", "--diloco-port", "0",
+            "--diloco-allowed-peer", "127.0.0.1", "--diloco-secret-file", str(key_file),
+            "--diloco-streams", "2", "--diloco-sync-timeout", "0.2",
+            "--sync-every", "2", "--save-state-every", "1", "--keep-last", "5",
+            *extra,
+        )
+
+    out_full = tmp_path / "full4"
+    m_full = train_lm.main(_argv(out_full, "--steps", "4"))
+    st_full = load_state_file(out_full / "training_state.pt")
+
+    step1 = list((out_full / "runs").glob("*/state.step000000001.pt"))
+    step2 = list((out_full / "runs").glob("*/state.step000000002.pt"))
+    assert len(step1) == 1 and len(step2) == 1
+    sd1 = load_state_file(step1[0])
+    sd2 = load_state_file(step2[0])
+    # Mid-round save persists round_anchor + round counters; sync-boundary save omits round_anchor (0 dup bytes).
+    assert "round_anchor" in sd1["extra"]["diloco_coordinator_state"]
+    assert sd1["extra"]["diloco_round_steps"] == 1 and sd1["extra"]["diloco_round_tokens"] == 32
+    assert "round_anchor" not in sd2["extra"]["diloco_coordinator_state"]
+    assert sd2["extra"]["diloco_round_steps"] == 0 and sd2["extra"]["diloco_round_tokens"] == 0
+
+    out_res = tmp_path / "res4"
+    m_res = train_lm.main(_argv(out_res, "--steps", "4", "--resume-state", str(step1[0])))
+    st_res = load_state_file(out_res / "training_state.pt")
+    assert m_res["diloco_v2"]["global_tokens_seen"] == m_full["diloco_v2"]["global_tokens_seen"] == 128
+    for k in st_full["model_state_dict"]:
+        assert torch.equal(st_full["model_state_dict"][k], st_res["model_state_dict"][k])
+
+
+def test_total_tokens_diloco_shortfall_scaling_clean_worker_shutdown_and_final_milestone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET))
+    key_file = tmp_path / "pp.key"
+    key_file.write_bytes(secrets.token_bytes(32))
+
+    # 1. Tight shard startup shortfall scaling: 300-tok shard -> rank 0 slice = 240 tok >= ceil(256 * 0.8) = 205 -> must NOT refuse at startup!
+    d300, tok_dir = _make_mini_env(tmp_path, "tight300", n_tokens=300)
+    with pytest.raises(dp.EpochWrapError):
+        # Starts cleanly (passes startup shortfall check!), trains 7 steps (224 tok), only hits EpochWrapError solo at step 8.
+        train_lm.main(_tiny_train_argv(
+            d300, tok_dir, tmp_path / "tight_c",
+            "--total-tokens", "256",
+            "--world-size", "2", "--worker-rank", "0", "--worker-weights", "1.0,0.25",
+            "--diloco-role", "coordinator", "--diloco-host", "127.0.0.1", "--diloco-port", "0",
+            "--diloco-allowed-peer", "127.0.0.1", "--diloco-secret-file", str(key_file),
+            "--diloco-streams", "2", "--diloco-sync-timeout", "0.1",
+            "--sync-every", "2", "--save-state-every", "0",
+        ))
+
+    # 2. Both Coordinator and Worker pass --total-tokens 256 --schedule wsd --sync-every 2 -> BOTH exit cleanly at step 4!
+    d_c, _ = _make_mini_env(tmp_path, "both_c", n_tokens=4096)
+    d_w, _ = _make_mini_env(tmp_path, "both_w", n_tokens=4096)
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    out_c = tmp_path / "out_both_c"
+    out_w = tmp_path / "out_both_w"
+    w_err: list[BaseException] = []
+    w_out: dict[str, Any] = {}
+
+    def _run_w() -> None:
+        try:
+            w_out["m"] = train_lm.main(_tiny_train_argv(
+                d_w, tok_dir, out_w,
+                "--total-tokens", "256", "--schedule", "wsd", "--warmup", "1", "--decay-frac", "0.25",
+                "--world-size", "2", "--worker-rank", "1", "--worker-weights", "1.0,1.0",
+                "--diloco-role", "worker", "--worker-id", "w-both",
+                "--diloco-host", "127.0.0.1", "--diloco-port", str(port),
+                "--diloco-secret-file", str(key_file), "--diloco-streams", "2",
+                "--diloco-sync-timeout", "10.0", "--sync-every", "2", "--save-state-every", "0",
+            ))
+        except BaseException as exc:  # pragma: no cover
+            w_err.append(exc)
+
+    wt = threading.Thread(target=_run_w)
+    wt.start()
+    c_out = train_lm.main(_tiny_train_argv(
+        d_c, tok_dir, out_c,
+        "--total-tokens", "256", "--schedule", "wsd", "--warmup", "1", "--decay-frac", "0.25",
+        "--world-size", "2", "--worker-rank", "0", "--worker-weights", "1.0,1.0",
+        "--diloco-role", "coordinator", "--diloco-host", "127.0.0.1", "--diloco-port", str(port),
+        "--diloco-allowed-peer", "127.0.0.1", "--diloco-secret-file", str(key_file),
+        "--diloco-streams", "2", "--diloco-sync-timeout", "10.0", "--diloco-wait-for-worker", "10.0",
+        "--sync-every", "2", "--save-state-every", "2",
+    ))
+    wt.join(timeout=20.0)
+    assert not wt.is_alive()
+    assert not w_err, f"Worker failed at --total-tokens completion: {w_err[0]!r}"
+    assert 1 <= c_out["steps_completed"] < 8
+    assert c_out["diloco_v2"]["global_tokens_seen"] >= 256
+    assert 1 <= w_out["m"]["steps_completed"] < 8
+    assert w_out["m"]["diloco_v2"]["global_tokens_seen"] == c_out["diloco_v2"]["global_tokens_seen"]
+    # Coordinator must write milestone-final.pt (NOT clock-cap!) AND milestone-pre-decay.pt.
+    final_ms = list((out_c / "runs").glob("*/milestone-final.pt"))
+    pre_decay_ms = list((out_c / "runs").glob("*/milestone-pre-decay.pt"))
+    assert len(final_ms) == 1, "Expected milestone-final.pt when stopping on hit_diloco_target"
+    assert load_state_file(final_ms[0])["extra"]["save_reason"] == "final"
+    assert len(pre_decay_ms) == 1, "Expected milestone-pre-decay.pt even when final sync jumps into decay"
+
+
+def test_v21_upgrades_dense_int4_default_fednova_rda_lead_time_async_pull_and_fp16_patch():
+    # Upgrade #1 & #2 defaults: dense_int4 + push_ef=False on Worker; outer_lr=0.85, outer_momentum=0.65 on Coordinator.
+    m_def = _TinyTiedModel(d=64, vocab=128, seed=50)
+    coord_def = sl.AsymmetricDiLoCoCoordinator(m_def)
+    assert coord_def.outer_lr == pytest.approx(0.85)
+    assert coord_def.outer_momentum == pytest.approx(0.65)
+    key = pp_transport.PreSharedKey(secrets.token_bytes(32))
+    w_def = sl.AsymmetricDiLoCoWorker("127.0.0.1", 29610, "n1", key)
+    assert w_def.push_codec == "dense_int4" and w_def.push_ef is False
+    w_dct = sl.AsymmetricDiLoCoWorker("127.0.0.1", 29610, "n1", key, push_codec="dct64_int4")
+    assert w_dct.push_codec == "dct64_int4" and w_dct.push_ef is True
+
+    # Upgrade #4: Exact FedNova weighting under mismatched batch sizes (B_0=100, H_0=10 vs B_1=50, H_1=20 -> T_0=T_1=1000).
+    # Equal per-step drift g=0.01 -> d0 = H_0*g = 0.10, d1 = H_1*g = 0.20 -> unbiased FedNova must yield d_comb == 0.10 (NOT 0.15!).
+    m_fn = _TinyTiedModel(d=64, vocab=128, seed=51)
+    coord_fn = sl.AsymmetricDiLoCoCoordinator(
+        m_fn, outer_lr=1.0, outer_momentum=0.0, momentum_dtype="fp32", pull_codec="fp32_exact"
+    )
+    w0 = {k: v.clone() for k, v in coord_fn.weights.items()}
+    with torch.no_grad():
+        for p in m_fn.parameters():
+            p.sub_(0.10)
+    r_push = ({k: torch.full_like(v, 0.20) for k, v in w0.items()}, {"codec": "fp32_exact"})
+    rec_fn = coord_fn.step_round(
+        m_fn, main_tokens=1000, main_steps=10, remote_push=r_push, remote_tokens=1000, remote_steps=20, remote_worker_id="n1"
+    )
+    assert rec_fn["weight_main"] == pytest.approx(0.5)
+    assert rec_fn["weight_remote"] == pytest.approx(0.25)
+    for k in w0:
+        assert torch.allclose(coord_fn.weights[k], w0[k] - 0.10, atol=1e-6)
+
+    # Upgrade #2: auto_outer_lr + outer_warmup_rounds + Weighted RDA on 2D non-embedding weights only.
+    m_rda = _TinyTiedModel(d=64, vocab=128, seed=52)
+    coord_rda = sl.AsymmetricDiLoCoCoordinator(
+        m_rda, outer_lr=0.85, outer_momentum=0.65, momentum_dtype="fp32", pull_codec="fp32_exact",
+        auto_outer_lr=True, outer_warmup_rounds=2, use_rda=True,
+    )
+    w_rda0 = {k: v.clone() for k, v in coord_rda.weights.items()}
+    # Orthogonal displacements of equal norm 1.0 on proj.weight (2D non-embed) and embed.weight (embedding).
+    d0_proj = torch.zeros_like(w_rda0["proj.weight"])
+    d0_proj[0, 0] = 1.0
+    d1_proj = torch.zeros_like(w_rda0["proj.weight"])
+    d1_proj[0, 1] = 1.0
+    d0_emb = torch.zeros_like(w_rda0["embed.weight"])
+    d0_emb[0, 0] = 1.0
+    d1_emb = torch.zeros_like(w_rda0["embed.weight"])
+    d1_emb[0, 1] = 1.0
+    with torch.no_grad():
+        m_rda.proj.weight.sub_(d0_proj)
+        m_rda.embed.weight.sub_(d0_emb)
+    r_rda = (
+        {k: (d1_proj if k == "proj.weight" else (d1_emb if k == "embed.weight" else torch.zeros_like(v))) for k, v in w_rda0.items()},
+        {"codec": "fp32_exact"},
+    )
+    rec_rda = coord_rda.step_round(
+        m_rda, main_tokens=100, main_steps=10, remote_push=r_rda, remote_tokens=100, remote_steps=10, remote_worker_id="n1"
+    )
+    # Round 0 warmup -> eff_outer_mom == 0.0; auto_outer_lr at r=1.0 -> 0.9.
+    assert rec_rda["outer_mom_used"] == pytest.approx(0.0)
+    assert rec_rda["outer_lr_used"] == pytest.approx(0.9)
+    # RDA preserves full norm 1.0 on proj.weight (step norm = 0.9 * 1.0 = 0.9), while embed.weight stays plain avg (norm = 0.9 * sqrt(0.5)).
+    step_proj_norm = float((w_rda0["proj.weight"] - coord_rda.weights["proj.weight"]).norm().item())
+    step_emb_norm = float((w_rda0["embed.weight"] - coord_rda.weights["embed.weight"]).norm().item())
+    assert step_proj_norm == pytest.approx(0.9, abs=1e-5)
+    assert step_emb_norm == pytest.approx(0.9 * (0.5 ** 0.5), abs=1e-5)
+
+    # Upgrade #3: lead-time SYNC_SOON formula, 1-slot async Pull TX, r_ema broadcast, zero push EF, and FP16-patch H2D.
+    coord_fn.t_n1_ema = 18.0
+    coord_fn.t_prep_ema = 6.0
+    assert coord_fn.compute_lead_steps(50, t_main_ema=6.0, lead_mult=0.5) == 3  # ceil((9 + 6) / 6) = 3
+    assert coord_fn.compute_lead_steps(50, t_main_ema=6.0, lead_mult=1.0) == 4  # ceil((18 + 6) / 6) = 4
+
+    cfg = pp_transport.ChannelConfig(
+        run_id="test-v21-async", n_streams=2, recv_timeout=10.0, send_timeout=10.0,
+        progress_timeout=10.0, heartbeat_interval=0.5, missed_heartbeats=3,
+    )
+    m_main = _TinyTiedModel(d=64, vocab=128, seed=53)
+    m_node = _TinyTiedModel(d=64, vocab=128, seed=54)
+    coord_async = sl.AsymmetricDiLoCoCoordinator(m_main, async_pull_tx=True)
+    host, port = coord_async.start_transport("127.0.0.1", 0, key, allowed_peer="127.0.0.1", config=cfg)
+    worker_async = sl.AsymmetricDiLoCoWorker(host, port, "n1-v21", key, fp16_patch_h2d=True, config=cfg)
+    try:
+        worker_async.connect_and_pull(m_node, timeout=10.0)
+        for rd in range(2):
+            with torch.no_grad():
+                for p in m_main.parameters():
+                    p.sub_(0.01)
+                for p in m_node.parameters():
+                    p.sub_(0.005)
+            w_res: dict[str, Any] = {}
+            wt = threading.Thread(
+                target=lambda: w_res.setdefault(
+                    "r", worker_async.push_and_pull(m_node, local_steps=2, local_tokens=200, step_time_s=12.0, timeout=10.0)
+                )
+            )
+            wt.start()
+            c_rec = coord_async.step_round(m_main, main_tokens=400, main_steps=4, remote_wait_s=10.0, is_final=(rd == 1))
+            wt.join(timeout=10.0)
+            assert not wt.is_alive()
+            assert worker_async.error_feedback == {}  # push_ef=False frees Node1 EF RAM
+            assert worker_async.r_ema == pytest.approx(0.5, abs=1e-4)
+            assert coord_async.t_n1_ema > 0.0
+            # FP16-patch H2D keeps anchor strictly synchronized with model and within < 1e-4 of Main.
+            for k in worker_async.anchor:
+                assert torch.equal(worker_async.anchor[k], sl.canonical_state_dict(m_node)[k].cpu())
+                assert torch.allclose(sl.canonical_state_dict(m_node)[k], sl.canonical_state_dict(m_main)[k], atol=1e-4)
+            if rd == 1:
+                assert c_rec["training_complete"] is True
+                assert w_res["r"]["training_complete"] is True
+    finally:
+        worker_async.close()
+        coord_async.stop_transport()

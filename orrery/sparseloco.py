@@ -870,7 +870,7 @@ def _store_ef_tensor(
 
 def pack_dct_delta(
     delta: Mapping[str, torch.Tensor] | Iterable[tuple[str, torch.Tensor]],
-    error_feedback: dict[str, torch.Tensor],
+    error_feedback: dict[str, torch.Tensor] | None = None,
     *,
     density: float = 0.03,
     block_size: int = _DCT_MAX_BLOCK,
@@ -879,13 +879,15 @@ def pack_dct_delta(
     new_error_feedback: dict[str, torch.Tensor] | None = None,
     sr_generator: torch.Generator | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Compress streamed pseudo-gradients via 2D DCT-64 top-k (packed ``uint16``) + error feedback.
+    """Compress streamed pseudo-gradients via 2D DCT-64 top-k (packed ``uint16``) + optional error feedback.
 
     Produces a compact 3-tensor wire bundle ``{"dct_packed", "dct_scales", "small_fp32"}`` plus JSON ``meta``
-    ready for ``pp_transport.Channel.send`` without pickle or zlib overhead.
+    ready for ``pp_transport.Channel.send`` without pickle or zlib overhead. Residual updates are staged and
+    committed atomically only after every tensor packs cleanly.
     """
     ef_dt = resolve_state_dtype(ef_dtype)
-    residuals = error_feedback if new_error_feedback is None else new_error_feedback
+    target_ef = error_feedback if new_error_feedback is None else new_error_feedback
+    staged_ef: dict[str, torch.Tensor] | None = {} if target_ef is not None else None
     items = delta.items() if isinstance(delta, Mapping) else delta
 
     packed_parts: list[torch.Tensor] = []
@@ -898,12 +900,13 @@ def pack_dct_delta(
     for name, d in items:
         df = d.detach().float().cpu()
         raw_bf16_bytes += df.numel() * 2
-        if name in error_feedback:
+        if error_feedback is not None and name in error_feedback:
             df = df + error_feedback[name].float()
         entry, packed, scales, small, recon = quantize_dct_tensor(
             df, density=density, block_size=block_size, small_threshold=small_threshold
         )
-        _store_ef_tensor(residuals, name, df - recon, ef_dt, sr_generator)
+        if staged_ef is not None:
+            _store_ef_tensor(staged_ef, name, df - recon, ef_dt, sr_generator)
         entry["name"] = name
         if entry["kind"] == "dct":
             assert packed is not None and scales is not None
@@ -922,6 +925,9 @@ def pack_dct_delta(
             f_off += entry["len"]
             small_parts.append(small)
         layout.append(entry)
+
+    if target_ef is not None and staged_ef is not None:
+        target_ef.update(staged_ef)
 
     tensors = {
         "dct_packed": torch.cat(packed_parts) if packed_parts else torch.empty(0, dtype=torch.uint16),
@@ -1024,14 +1030,18 @@ def iter_unpack_dct_delta(
     meta: Mapping[str, Any],
     template: Mapping[str, torch.Tensor],
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Stream-decode a DCT delta bundle one fp32 tensor at a time (O(largest tensor) RAM)."""
+    """Validate eagerly, then stream-decode a DCT delta bundle one fp32 tensor at a time (O(largest tensor) RAM)."""
     layout = validate_dct_delta_bundle(tensors, meta, template)
     packed = tensors["dct_packed"]
     scales = tensors["dct_scales"]
     small = tensors["small_fp32"]
-    for entry in layout:
-        name = entry["name"]
-        yield name, dequantize_dct_tensor(entry, packed, scales, small, tuple(template[name].shape))
+
+    def _gen() -> Iterator[tuple[str, torch.Tensor]]:
+        for entry in layout:
+            name = entry["name"]
+            yield name, dequantize_dct_tensor(entry, packed, scales, small, tuple(template[name].shape))
+
+    return _gen()
 
 
 def pack_int4_delta(
@@ -1044,9 +1054,10 @@ def pack_int4_delta(
     new_error_feedback: dict[str, torch.Tensor] | None = None,
     sr_generator: torch.Generator | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Compress streamed deltas via groupwise symmetric INT4 (g=64) + optional error feedback."""
+    """Compress streamed deltas via groupwise symmetric INT4 (g=64) + optional error feedback (atomic EF commit)."""
     ef_dt = resolve_state_dtype(ef_dtype)
-    residuals = error_feedback if new_error_feedback is None else new_error_feedback
+    target_ef = error_feedback if new_error_feedback is None else new_error_feedback
+    staged_ef: dict[str, torch.Tensor] | None = {} if target_ef is not None else None
     items = delta.items() if isinstance(delta, Mapping) else delta
 
     packed_parts: list[torch.Tensor] = []
@@ -1064,8 +1075,8 @@ def pack_int4_delta(
         entry, packed, scales, small, recon = quantize_int4_tensor(
             df, group_size=group_size, small_threshold=small_threshold
         )
-        if residuals is not None:
-            _store_ef_tensor(residuals, name, df - recon, ef_dt, sr_generator)
+        if staged_ef is not None:
+            _store_ef_tensor(staged_ef, name, df - recon, ef_dt, sr_generator)
         entry["name"] = name
         if entry["kind"] == "int4":
             assert packed is not None and scales is not None
@@ -1084,6 +1095,9 @@ def pack_int4_delta(
             f_off += entry["len"]
             small_parts.append(small)
         layout.append(entry)
+
+    if target_ef is not None and staged_ef is not None:
+        target_ef.update(staged_ef)
 
     tensors = {
         "int4_packed": torch.cat(packed_parts) if packed_parts else torch.empty(0, dtype=torch.uint8),
@@ -1155,14 +1169,18 @@ def iter_unpack_int4_delta(
     meta: Mapping[str, Any],
     template: Mapping[str, torch.Tensor],
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Stream-decode an INT4 delta bundle one fp32 tensor at a time (O(largest tensor) RAM)."""
+    """Validate eagerly, then stream-decode an INT4 delta bundle one fp32 tensor at a time (O(largest tensor) RAM)."""
     layout = validate_int4_delta_bundle(tensors, meta, template)
     packed = tensors["int4_packed"]
     scales = tensors["int4_scales"]
     small = tensors["small_fp32"]
-    for entry in layout:
-        name = entry["name"]
-        yield name, dequantize_int4_tensor(entry, packed, scales, small, tuple(template[name].shape))
+
+    def _gen() -> Iterator[tuple[str, torch.Tensor]]:
+        for entry in layout:
+            name = entry["name"]
+            yield name, dequantize_int4_tensor(entry, packed, scales, small, tuple(template[name].shape))
+
+    return _gen()
 
 
 def iter_unpack_v2_delta(
@@ -1170,7 +1188,7 @@ def iter_unpack_v2_delta(
     meta: Mapping[str, Any],
     template: Mapping[str, torch.Tensor],
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Dispatch streaming decode for any v2 wire codec (``dct64_int4``, ``int4_g64``, ``fp32_exact``)."""
+    """Validate eagerly, then dispatch streaming decode for any v2 wire codec (``dct64_int4``, ``int4_g64``, ``fp32_exact``)."""
     codec = meta.get("codec")
     if codec == "dct64_int4":
         return iter_unpack_dct_delta(tensors, meta, template)
@@ -1180,13 +1198,19 @@ def iter_unpack_v2_delta(
         float_keys = [k for k, v in template.items() if v.is_floating_point()]
         if set(tensors) != set(float_keys):
             raise ValueError("fp32_exact delta keys do not match template")
+        for k in float_keys:
+            t = tensors[k]
+            if (
+                not isinstance(t, torch.Tensor)
+                or not t.is_floating_point()
+                or tuple(t.shape) != tuple(template[k].shape)
+                or not torch.isfinite(t).all()
+            ):
+                raise ValueError(f"Invalid fp32_exact delta tensor {k!r}")
 
         def _gen() -> Iterator[tuple[str, torch.Tensor]]:
             for k in float_keys:
-                t = tensors[k].detach().float()
-                if tuple(t.shape) != tuple(template[k].shape) or not torch.isfinite(t).all():
-                    raise ValueError(f"Invalid fp32_exact delta tensor {k!r}")
-                yield k, t
+                yield k, tensors[k].detach().float().cpu()
 
         return _gen()
     raise ValueError(f"Unsupported v2 delta codec {codec!r}")
@@ -1342,8 +1366,8 @@ class AsymmetricDiLoCoCoordinator:
         self,
         model: torch.nn.Module,
         *,
-        outer_lr: float = 0.7,
-        outer_momentum: float = 0.7,
+        outer_lr: float = 0.85,
+        outer_momentum: float = 0.65,
         momentum_dtype: str | torch.dtype = "bf16",
         pull_codec: str = "int4_g64",
         pull_group_size: int = 64,
@@ -1352,6 +1376,10 @@ class AsymmetricDiLoCoCoordinator:
         schedule: Any | None = None,
         global_tokens_seen: int = 0,
         snapshot_chunk_bytes: int = _DEFAULT_SNAPSHOT_CHUNK_BYTES,
+        auto_outer_lr: bool = False,
+        outer_warmup_rounds: int = 0,
+        use_rda: bool = False,
+        async_pull_tx: bool = True,
     ) -> None:
         if pull_codec not in ("int4_g64", "fp32_exact"):
             raise ValueError(f"pull_codec must be 'int4_g64' or 'fp32_exact', got {pull_codec!r}")
@@ -1359,9 +1387,15 @@ class AsymmetricDiLoCoCoordinator:
             raise ValueError(f"outer_lr must be finite > 0, got {outer_lr}")
         if not (0.0 <= float(outer_momentum) < 1.0):
             raise ValueError(f"outer_momentum must be in [0, 1), got {outer_momentum}")
+        if int(outer_warmup_rounds) < 0:
+            raise ValueError(f"outer_warmup_rounds must be >= 0, got {outer_warmup_rounds}")
         self.lock = threading.Lock()
         self.outer_lr = float(outer_lr)
         self.outer_momentum = float(outer_momentum)
+        self.auto_outer_lr = bool(auto_outer_lr)
+        self.outer_warmup_rounds = int(outer_warmup_rounds)
+        self.use_rda = bool(use_rda)
+        self.async_pull_tx = bool(async_pull_tx)
         self.momentum_dtype: torch.dtype = resolve_state_dtype(momentum_dtype)
         self.pull_codec = str(pull_codec)
         self.pull_group_size = int(pull_group_size)
@@ -1375,6 +1409,10 @@ class AsymmetricDiLoCoCoordinator:
         self.total_inner_steps = 0
         self.sync_rounds = 0
         self.remote_sync_rounds = 0
+        self.training_complete = False
+        self.r_ema = 0.0
+        self.t_n1_ema = 0.0
+        self.t_prep_ema = 0.0
         self.aliases: dict[str, str] = tied_state_aliases(model)
         self.weights: dict[str, torch.Tensor] = {
             k: (v.detach().float() if v.is_floating_point() else v.detach()).cpu().clone()
@@ -1400,6 +1438,41 @@ class AsymmetricDiLoCoCoordinator:
         self._pending_peer: _PeerSession | None = None
         self._transport_cfg: pp_transport.ChannelConfig | None = None
         self._transport_key: pp_transport.PreSharedKey | None = None
+        self._pull_tx_thread: threading.Thread | None = None
+        self._pull_tx_peer: _PeerSession | None = None
+        self._pull_tx_err: list[BaseException | None] = [None]
+
+    def compute_lead_steps(self, sync_every: int, t_main_ema: float, *, lead_mult: float = 0.5) -> int:
+        """Compute lead-time ``SYNC_SOON`` advance in Main steps: ``ceil((lead_mult * t_n1 + t_prep) / t_main)``."""
+        h = int(sync_every)
+        if h <= 1:
+            return 0
+        tm = float(t_main_ema)
+        if not (math.isfinite(tm) and tm > 0.0):
+            return 1
+        t_n1 = self.t_n1_ema
+        if t_n1 <= 0.0 and self.r_ema > 0.0:
+            t_n1 = tm / max(self.r_ema, 0.05)
+        if t_n1 <= 0.0 and self.t_prep_ema <= 0.0:
+            return 1
+        lead_s = max(0.0, float(lead_mult)) * max(0.0, t_n1) + max(0.0, self.t_prep_ema)
+        return max(1, min(h - 1, int(math.ceil(lead_s / tm))))
+
+    def _join_pull_tx(self) -> None:
+        """Wait for any in-flight 1-slot async pull TX thread (never holds ``self.lock`` while joining)."""
+        with self.lock:
+            th = self._pull_tx_thread
+            tx_peer = self._pull_tx_peer
+            err_box = self._pull_tx_err
+            self._pull_tx_thread = None
+            self._pull_tx_peer = None
+            self._pull_tx_err = [None]
+        if th is not None:
+            th.join()
+            if err_box[0] is not None:
+                with self.lock:
+                    if self._peer is tx_peer:
+                        self._drop_peer_locked(f"async remote pull send failed: {err_box[0]}")
 
     @property
     def port(self) -> int | None:
@@ -1489,6 +1562,8 @@ class AsymmetricDiLoCoCoordinator:
                     with self.lock:
                         snap_meta = {
                             "version": self.version,
+                            "r_ema": round(self.r_ema, 6),
+                            "training_complete": bool(self.training_complete),
                             **self.schedule_state(),
                         }
                         send_fp32_snapshot(
@@ -1520,6 +1595,7 @@ class AsymmetricDiLoCoCoordinator:
         return actual_host, actual_port
 
     def stop_transport(self) -> None:
+        self._join_pull_tx()
         self._stop_transport.set()
         if self._listener is not None:
             self._listener.close()
@@ -1527,6 +1603,7 @@ class AsymmetricDiLoCoCoordinator:
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=2.0)
             self._accept_thread = None
+        self._peer_joined.clear()
         with self.lock:
             for sess in (self._peer, self._pending_peer):
                 if sess is not None:
@@ -1545,6 +1622,7 @@ class AsymmetricDiLoCoCoordinator:
 
     def notify_sync_soon(self) -> bool:
         """Signal connected remote worker to finish its current step and push for the upcoming sync round."""
+        self._join_pull_tx()
         with self.lock:
             peer = self._peer
             if peer is None or peer.base_version != self.version or peer.notified_round >= peer.session_round:
@@ -1577,12 +1655,15 @@ class AsymmetricDiLoCoCoordinator:
         remote_tokens: int = 0,
         remote_steps: int = 0,
         remote_worker_id: str | None = None,
+        is_final: bool = False,
     ) -> dict[str, Any]:
-        """Run one synchronous token-weighted Asymmetric DiLoCo outer round.
+        """Run one synchronous FedNova-weighted Asymmetric DiLoCo outer round.
 
-        Aggregation rule: ``Delta_global = (T_0 / (T_0 + T_1)) * (Delta_0 + Delta_1)``, which reduces to
-        exact single-GPU (``Delta_0``) when ``T_1 == 0`` and exact symmetric DiLoCo (``0.5 * (Delta_0 + Delta_1)``)
-        when ``T_1 == T_0``, weighting every processed token equally across both hosts.
+        Aggregation rule: ``Delta_global = (H_0 / (T_0 + T_1)) * (B_0 * Delta_0 + B_1 * Delta_1)`` where
+        ``B_i = T_i / H_i``. Reduces identically to single-GPU (``Delta_0``) when ``T_1 == 0``, to
+        ``(T_0 / (T_0 + T_1)) * (Delta_0 + Delta_1)`` when ``B_0 == B_1``, and to exact symmetric DiLoCo
+        (``0.5 * (Delta_0 + Delta_1)``) when ``B_0 == B_1`` and ``H_0 == H_1``, while staying unbiased for
+        arbitrary mismatched batch sizes ``B_1 != B_0``.
         """
         t0 = time.perf_counter()
         if int(main_tokens) < 1 or int(main_steps) < 1:
@@ -1593,6 +1674,8 @@ class AsymmetricDiLoCoCoordinator:
         for k, ref in self.weights.items():
             if ref.is_floating_point() and not torch.isfinite(cur_main[k]).all():
                 raise ValueError(f"Non-finite local parameter {k!r} on Main before DiLoCo sync")
+
+        self._join_pull_tx()
 
         with self.lock:
             if self._peer is None and self._pending_peer is not None:
@@ -1616,7 +1699,7 @@ class AsymmetricDiLoCoCoordinator:
                 if r_tokens < 1 or r_steps < 1:
                     raise ValueError("remote_tokens and remote_steps must be >= 1 when remote_push is supplied")
             elif peer is not None and peer.base_version == self.version:
-                # Notify peer if Main did not call notify_sync_soon() one step earlier.
+                # Notify peer if Main did not call notify_sync_soon() earlier.
                 if peer.notified_round < peer.session_round:
                     try:
                         peer.channel.send_scalar(_TAG_SYNC_SOON, float(peer.session_round), step=peer.tx_signal_seq)
@@ -1647,7 +1730,7 @@ class AsymmetricDiLoCoCoordinator:
                         self._drop_peer_locked(f"remote push failed: {exc}")
                         peer = None
 
-            # Pre-validate compact remote bundle BEFORE mutating any weights or momentum.
+            # Eagerly pre-validate compact remote bundle BEFORE mutating any weights or momentum.
             remote_iter: Iterator[tuple[str, torch.Tensor]] | None = None
             remote_rejected_reason: str | None = None
             push_wire_bytes = 0
@@ -1670,7 +1753,36 @@ class AsymmetricDiLoCoCoordinator:
                     remote_iter = None
 
             remote_participated = remote_iter is not None and r_tokens > 0
-            w_main = float(main_tokens) / float(main_tokens + r_tokens) if remote_participated else 1.0
+            if remote_participated:
+                b0 = float(main_tokens) / float(main_steps)
+                b1 = float(r_tokens) / float(r_steps)
+                denom = float(main_tokens + r_tokens)
+                w_main = float(main_steps) * b0 / denom
+                w_remote = float(main_steps) * b1 / denom
+                r_round = float(r_tokens) / float(main_tokens)
+                r_ema_next = r_round if self.r_ema <= 0.0 else (0.7 * self.r_ema + 0.3 * r_round)
+                if push_meta is not None:
+                    ws_s = push_meta.get("worker_step_s")
+                    if isinstance(ws_s, (int, float)) and math.isfinite(float(ws_s)) and float(ws_s) > 0.0:
+                        self.t_n1_ema = float(ws_s) if self.t_n1_ema <= 0.0 else (0.7 * self.t_n1_ema + 0.3 * float(ws_s))
+                    wp_s = push_meta.get("worker_prep_s")
+                    if isinstance(wp_s, (int, float)) and math.isfinite(float(wp_s)) and float(wp_s) >= 0.0:
+                        self.t_prep_ema = float(wp_s) if self.t_prep_ema <= 0.0 else (0.7 * self.t_prep_ema + 0.3 * float(wp_s))
+            else:
+                w_main = 1.0
+                w_remote = 0.0
+                r_round = 0.0
+                r_ema_next = self.r_ema
+
+            eff_outer_lr = (
+                (0.7 + 0.2 * min(r_ema_next, 1.0)) if (self.auto_outer_lr and remote_participated)
+                else (0.7 if self.auto_outer_lr else self.outer_lr)
+            )
+            eff_outer_mom = (
+                self.outer_momentum * (float(self.sync_rounds) / float(self.outer_warmup_rounds))
+                if (self.outer_warmup_rounds > 0 and self.sync_rounds < self.outer_warmup_rounds)
+                else self.outer_momentum
+            )
             use_coupled_int4 = self.pull_codec == "int4_g64" and (remote_participated or live_peer_used)
 
             pull_packed_parts: list[torch.Tensor] = []
@@ -1683,7 +1795,6 @@ class AsymmetricDiLoCoCoordinator:
             # Streaming per-tensor apply: peak transient RAM = O(largest tensor).
             remote_map_stream: dict[str, torch.Tensor] = {}
             if remote_iter is not None:
-                # Consume remote stream lazily in lockstep when keys match order; buffer only out-of-order entries.
                 def _next_remote(target_key: str) -> torch.Tensor:
                     if target_key in remote_map_stream:
                         return remote_map_stream.pop(target_key)
@@ -1704,16 +1815,21 @@ class AsymmetricDiLoCoCoordinator:
                 d0 = ref - dst_param.detach().float().cpu()
                 if remote_participated:
                     d1 = _next_remote(k)
-                    d_comb = (d0 + d1) * w_main
+                    d_comb = d0 * w_main + d1 * w_remote
+                    if self.use_rda and ref.ndim >= 2 and "embed" not in k.lower() and "lm_head" not in k.lower():
+                        comb_norm = float(d_comb.norm().item())
+                        if comb_norm > 1e-12:
+                            target_norm = w_main * float(d0.norm().item()) + w_remote * float(d1.norm().item())
+                            d_comb = d_comb * (target_norm / comb_norm)
                 else:
                     d_comb = d0
 
                 m_buf = self.momentum[k]
                 m32 = m_buf.float()
-                m32.mul_(self.outer_momentum).add_(d_comb)
+                m32.mul_(eff_outer_mom).add_(d_comb)
                 store_state_(m_buf, m32, self._sr_gen)
                 # Nesterov outer update: u_exact = -outer_lr * (d + mu * m)
-                u_exact = (d_comb + self.outer_momentum * m32).mul_(-self.outer_lr)
+                u_exact = (d_comb + eff_outer_mom * m32).mul_(-eff_outer_lr)
 
                 if use_coupled_int4:
                     ef_buf = self._ensure_outer_ef_locked(k, ref)
@@ -1758,9 +1874,17 @@ class AsymmetricDiLoCoCoordinator:
             self.sync_rounds += 1
             if remote_participated:
                 self.remote_sync_rounds += 1
+                self.r_ema = r_ema_next
             self.global_tokens_seen += int(main_tokens) + (r_tokens if remote_participated else 0)
             self.total_inner_steps += int(main_steps) + (r_steps if remote_participated else 0)
             sched = self.schedule_state()
+            training_complete = bool(is_final) or (
+                self.schedule is not None
+                and hasattr(self.schedule, "total")
+                and self.global_tokens_seen >= int(self.schedule.total)
+            )
+            if training_complete:
+                self.training_complete = True
 
             pull_tensors: dict[str, torch.Tensor] | None = None
             pull_meta: dict[str, Any] | None = None
@@ -1778,6 +1902,8 @@ class AsymmetricDiLoCoCoordinator:
                     "layout": pull_layout,
                     "version": self.version,
                     "wire_bytes": pull_wire_bytes,
+                    "r_ema": round(self.r_ema, 6),
+                    "training_complete": bool(training_complete),
                     **sched,
                 }
             elif live_peer_used or remote_push is not None:
@@ -1787,23 +1913,42 @@ class AsymmetricDiLoCoCoordinator:
                     "codec": "fp32_exact",
                     "version": self.version,
                     "wire_bytes": pull_wire_bytes,
+                    "r_ema": round(self.r_ema, 6),
+                    "training_complete": bool(training_complete),
                     **sched,
                 }
 
             if live_peer_used and peer is not None and pull_tensors is not None and pull_meta is not None:
-                try:
-                    send_meta = {**pull_meta, "step": peer.session_round, "microbatch": 0}
-                    peer.channel.send(_TAG_PULL, pull_tensors, send_meta)
-                    peer.channel.flush()
-                    peer.base_version = self.version
-                    peer.session_round += 1
-                except (pp_transport.TransportError, OSError) as exc:
-                    self._drop_peer_locked(f"remote pull send failed: {exc}")
+                send_meta = {**pull_meta, "step": peer.session_round, "microbatch": 0}
+                peer.base_version = self.version
+                peer.session_round += 1
+                if self.async_pull_tx and not training_complete:
+                    tx_ch = peer.channel
+                    tx_tensors = pull_tensors
+                    err_box: list[BaseException | None] = [None]
+
+                    def _tx_pull() -> None:
+                        try:
+                            tx_ch.send(_TAG_PULL, tx_tensors, send_meta)
+                            tx_ch.flush()
+                        except (pp_transport.TransportError, OSError) as exc:
+                            err_box[0] = exc
+
+                    th = threading.Thread(target=_tx_pull, name="diloco-pull-tx", daemon=True)
+                    self._pull_tx_peer = peer
+                    self._pull_tx_err = err_box
+                    self._pull_tx_thread = th
+                    th.start()
+                else:
+                    try:
+                        peer.channel.send(_TAG_PULL, pull_tensors, send_meta)
+                        peer.channel.flush()
+                    except (pp_transport.TransportError, OSError) as exc:
+                        self._drop_peer_locked(f"remote pull send failed: {exc}")
             elif self._peer is not None and not live_peer_used and self._peer.base_version != self.version:
                 # Peer stayed at the previous version during a solo round; close so it reconnects with a fresh snapshot.
                 self._drop_peer_locked("version advanced past idle peer")
 
-            r_round = (float(r_tokens) / float(main_tokens)) if remote_participated else 0.0
             if remote_participated and r_wid:
                 ws = self.worker_stats.setdefault(
                     r_wid, {"tokens_total": 0, "steps_total": 0, "rounds": 0, "r_ema": r_round}
@@ -1813,9 +1958,9 @@ class AsymmetricDiLoCoCoordinator:
                 ws["rounds"] += 1
                 ws["r_ema"] = 0.7 * float(ws["r_ema"]) + 0.3 * r_round
                 ws["last_version"] = self.version
-                r_ema = float(ws["r_ema"])
+                r_ema_rec = float(ws["r_ema"])
             else:
-                r_ema = 0.0
+                r_ema_rec = float(self.r_ema)
 
             rec: dict[str, Any] = {
                 "version": self.version,
@@ -1827,8 +1972,12 @@ class AsymmetricDiLoCoCoordinator:
                 "remote_worker_id": r_wid if remote_participated else None,
                 "remote_participated": remote_participated,
                 "weight_main": round(w_main, 6),
+                "weight_remote": round(w_remote, 6),
+                "outer_lr_used": round(eff_outer_lr, 6),
+                "outer_mom_used": round(eff_outer_mom, 6),
                 "r_round": round(r_round, 4),
-                "r_ema": round(r_ema, 4),
+                "r_ema": round(r_ema_rec, 4),
+                "training_complete": bool(training_complete),
                 "push_wire_bytes": push_wire_bytes,
                 "pull_wire_bytes": pull_wire_bytes,
                 "apply_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1842,18 +1991,25 @@ class AsymmetricDiLoCoCoordinator:
                 rec["_pull_bundle"] = (pull_tensors, pull_meta)
             return rec
 
-    def state_dict(self) -> dict[str, Any]:
-        """Serializable coordinator state (excludes ``weights`` since the trainer checkpoint already saves them)."""
+    def state_dict(self, *, include_round_anchor: bool = False) -> dict[str, Any]:
+        """Serializable coordinator state (excludes duplicate ``weights`` at sync boundaries; includes ``round_anchor`` only when mid-round)."""
         with self.lock:
-            return {
+            out: dict[str, Any] = {
                 "format_version": _DILOCO_V2_FORMAT_VERSION,
                 "version": self.version,
                 "global_tokens_seen": self.global_tokens_seen,
                 "total_inner_steps": self.total_inner_steps,
                 "sync_rounds": self.sync_rounds,
                 "remote_sync_rounds": self.remote_sync_rounds,
+                "training_complete": bool(self.training_complete),
+                "r_ema": float(self.r_ema),
+                "t_n1_ema": float(self.t_n1_ema),
+                "t_prep_ema": float(self.t_prep_ema),
                 "outer_lr": self.outer_lr,
                 "outer_momentum": self.outer_momentum,
+                "auto_outer_lr": bool(self.auto_outer_lr),
+                "outer_warmup_rounds": int(self.outer_warmup_rounds),
+                "use_rda": bool(self.use_rda),
                 "momentum_dtype": str(self.momentum_dtype),
                 "pull_codec": self.pull_codec,
                 "pull_group_size": self.pull_group_size,
@@ -1864,18 +2020,26 @@ class AsymmetricDiLoCoCoordinator:
                 "worker_stats": json.loads(json.dumps(self.worker_stats)),
                 "history": list(self.history[-200:]),
             }
+            if include_round_anchor:
+                out["round_anchor"] = {k: v.detach().cpu().clone() for k, v in self.weights.items()}
+            return out
 
     def load_state_dict(self, state: Mapping[str, Any], model: torch.nn.Module | None = None) -> None:
         if not isinstance(state, Mapping):
             raise ValueError(f"Expected coordinator state_dict mapping, got {type(state).__name__}")
         if int(state.get("format_version", -1)) != _DILOCO_V2_FORMAT_VERSION:
             raise ValueError(f"Unsupported DiLoCo coordinator state format_version={state.get('format_version')!r}")
+        restored_anchor = False
         with self.lock:
             self.version = int(state["version"])
             self.global_tokens_seen = int(state["global_tokens_seen"])
             self.total_inner_steps = int(state["total_inner_steps"])
             self.sync_rounds = int(state["sync_rounds"])
             self.remote_sync_rounds = int(state.get("remote_sync_rounds", 0))
+            self.training_complete = bool(state.get("training_complete", False))
+            self.r_ema = float(state.get("r_ema", 0.0))
+            self.t_n1_ema = float(state.get("t_n1_ema", 0.0))
+            self.t_prep_ema = float(state.get("t_prep_ema", 0.0))
             saved_mom = state.get("momentum") or {}
             for k, dst in self.momentum.items():
                 if k not in saved_mom:
@@ -1892,12 +2056,22 @@ class AsymmetricDiLoCoCoordinator:
                 if tuple(src.shape) != tuple(self.weights[k].shape):
                     raise ValueError(f"Coordinator outer_ef shape mismatch for {k!r}")
                 self.outer_ef[k] = src.to(device="cpu", dtype=self.ef_dtype).clone()
+            saved_anchor = state.get("round_anchor")
+            if isinstance(saved_anchor, Mapping):
+                for k, dst in self.weights.items():
+                    if k not in saved_anchor:
+                        raise ValueError(f"Coordinator round_anchor missing key {k!r}")
+                    src = saved_anchor[k]
+                    if tuple(src.shape) != tuple(dst.shape):
+                        raise ValueError(f"Coordinator round_anchor shape mismatch for {k!r}")
+                    dst.copy_(src.to(device="cpu", dtype=dst.dtype))
+                restored_anchor = True
             sr_state = state.get("sr_generator_state")
             if isinstance(sr_state, torch.Tensor):
                 self._sr_gen.set_state(sr_state.cpu())
             self.worker_stats = dict(state.get("worker_stats") or {})
             self.history = list(state.get("history") or [])
-        if model is not None:
+        if model is not None and not restored_anchor:
             self.sync_weights_from_model(model)
 
 
@@ -1913,9 +2087,11 @@ class AsymmetricDiLoCoWorker:
         *,
         density: float = 0.03,
         block_size: int = _DCT_MAX_BLOCK,
-        push_codec: str = "dct64_int4",
+        push_codec: str = "dense_int4",
+        push_ef: bool | None = None,
         ef_dtype: str | torch.dtype = "bf16",
         small_threshold: int = _DEFAULT_SMALL_THRESHOLD,
+        fp16_patch_h2d: bool = False,
         config: pp_transport.ChannelConfig | None = None,
     ) -> None:
         if push_codec not in ("dct64_int4", "dense_int4"):
@@ -1927,8 +2103,10 @@ class AsymmetricDiLoCoWorker:
         self.density = float(density)
         self.block_size = int(block_size)
         self.push_codec = str(push_codec)
+        self.push_ef = (self.push_codec == "dct64_int4") if push_ef is None else bool(push_ef)
         self.ef_dtype: torch.dtype = resolve_state_dtype(ef_dtype)
         self.small_threshold = int(small_threshold)
+        self.fp16_patch_h2d = bool(fp16_patch_h2d)
         self.config = config or pp_transport.ChannelConfig(
             run_id="orrery-diloco-v2",
             n_streams=8,
@@ -1943,6 +2121,8 @@ class AsymmetricDiLoCoWorker:
         self.global_tokens_seen = 0
         self.lr_mult: float | None = None
         self.phase: str = "unknown"
+        self.r_ema: float = 0.0
+        self.training_complete: bool = False
         self.anchor: dict[str, torch.Tensor] = {}
         self.error_feedback: dict[str, torch.Tensor] = {}
         self._sr_gen = torch.Generator(device="cpu")
@@ -1969,6 +2149,8 @@ class AsymmetricDiLoCoWorker:
         self.global_tokens_seen = int(meta.get("global_tokens_seen", 0))
         self.lr_mult = meta.get("lr_mult")
         self.phase = str(meta.get("phase", "unknown"))
+        self.r_ema = float(meta.get("r_ema", self.r_ema))
+        self.training_complete = bool(meta.get("training_complete", False))
         aliases = tied_state_aliases(model)
         self.anchor = {
             k: v.detach().float().cpu().clone()
@@ -1980,6 +2162,8 @@ class AsymmetricDiLoCoWorker:
             "global_tokens_seen": self.global_tokens_seen,
             "lr_mult": self.lr_mult,
             "phase": self.phase,
+            "r_ema": self.r_ema,
+            "training_complete": self.training_complete,
         }
 
     def should_sync(self) -> bool:
@@ -2002,12 +2186,28 @@ class AsymmetricDiLoCoWorker:
         pull_tensors: Mapping[str, torch.Tensor],
         pull_meta: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Apply a coupled delta-pull bundle in fp32 to both ``self.anchor`` and ``model`` (zero bf16 truncation)."""
+        """Apply a coupled delta-pull bundle in fp32 (or optional FP16-patch H2D) to ``self.anchor`` and ``model``."""
         cur = canonical_state_dict(model)
         aliases = tied_state_aliases(model)
+        # iter_unpack_v2_delta validates eagerly before yielding a single tensor.
         for name, u_hat in iter_unpack_v2_delta(pull_tensors, pull_meta, self.anchor):
             self.anchor[name].add_(u_hat)
             dst = cur[name]
+            if (
+                self.fp16_patch_h2d
+                and dst.is_floating_point()
+                and dst.dtype == torch.float32
+                and dst.ndim >= 2
+                and dst.numel() > self.small_threshold
+            ):
+                cur_cpu = dst.detach().float().cpu()
+                delta_patch = self.anchor[name] - cur_cpu
+                if float(delta_patch.abs().max().item()) <= 60000.0:
+                    patch_fp16 = delta_patch.to(torch.float16)
+                    # Sync anchor BEFORE mutating dst in place (cur_cpu aliases dst when dst is on CPU).
+                    self.anchor[name].copy_(cur_cpu + patch_fp16.float())
+                    dst.add_(patch_fp16.to(device=dst.device, dtype=dst.dtype))
+                    continue
             dst.copy_(self.anchor[name].to(device=dst.device, dtype=dst.dtype))
         for alias, primary in aliases.items():
             if alias in cur and primary in cur and cur[alias].data_ptr() != cur[primary].data_ptr():
@@ -2016,11 +2216,16 @@ class AsymmetricDiLoCoWorker:
         self.global_tokens_seen = int(pull_meta.get("global_tokens_seen", self.global_tokens_seen))
         self.lr_mult = pull_meta.get("lr_mult", self.lr_mult)
         self.phase = str(pull_meta.get("phase", self.phase))
+        if "r_ema" in pull_meta and pull_meta["r_ema"] is not None:
+            self.r_ema = float(pull_meta["r_ema"])
+        self.training_complete = bool(pull_meta.get("training_complete", self.training_complete))
         return {
             "pulled_version": self.base_version,
             "global_tokens_seen": self.global_tokens_seen,
             "lr_mult": self.lr_mult,
             "phase": self.phase,
+            "r_ema": self.r_ema,
+            "training_complete": self.training_complete,
             "pull_wire_bytes": int(pull_meta.get("wire_bytes", 0)),
         }
 
@@ -2030,6 +2235,7 @@ class AsymmetricDiLoCoWorker:
         *,
         local_steps: int,
         local_tokens: int,
+        step_time_s: float | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
         """Compress local pseudo-gradient, push over 8-stream ``pp_transport``, and apply coupled fp32 delta-pull."""
@@ -2037,17 +2243,19 @@ class AsymmetricDiLoCoWorker:
             raise RuntimeError("AsymmetricDiLoCoWorker.connect_and_pull(model) must be called before push_and_pull")
         if int(local_steps) < 1 or int(local_tokens) < 1:
             raise ValueError(f"local_steps and local_tokens must be >= 1, got {(local_steps, local_tokens)}")
+        prep_t0 = time.perf_counter()
         cur = canonical_state_dict(model)
 
         def _stream_delta() -> Iterator[tuple[str, torch.Tensor]]:
             for k, prev in self.anchor.items():
                 yield k, prev - cur[k].detach().float().cpu()
 
-        next_ef: dict[str, torch.Tensor] = {}
+        ef_in = self.error_feedback if self.push_ef else None
+        next_ef: dict[str, torch.Tensor] | None = {} if self.push_ef else None
         if self.push_codec == "dct64_int4":
             push_tensors, push_meta = pack_dct_delta(
                 _stream_delta(),
-                self.error_feedback,
+                ef_in,
                 density=self.density,
                 block_size=self.block_size,
                 small_threshold=self.small_threshold,
@@ -2058,14 +2266,15 @@ class AsymmetricDiLoCoWorker:
         else:
             push_tensors, push_meta = pack_int4_delta(
                 _stream_delta(),
-                self.error_feedback,
+                ef_in,
                 small_threshold=self.small_threshold,
                 ef_dtype=self.ef_dtype,
                 new_error_feedback=next_ef,
                 sr_generator=self._sr_gen,
             )
 
-        send_meta = {
+        prep_s = time.perf_counter() - prep_t0
+        send_meta: dict[str, Any] = {
             **push_meta,
             "step": self._session_round,
             "microbatch": 0,
@@ -2073,14 +2282,20 @@ class AsymmetricDiLoCoWorker:
             "base_version": self.base_version,
             "local_steps": int(local_steps),
             "local_tokens": int(local_tokens),
+            "worker_prep_s": round(prep_s, 4),
         }
+        if step_time_s is not None and math.isfinite(float(step_time_s)) and float(step_time_s) > 0.0:
+            send_meta["worker_step_s"] = round(float(step_time_s), 4)
         self.channel.send(_TAG_PUSH, push_tensors, send_meta, timeout=timeout)
         self.channel.flush(timeout=timeout)
         pull_tensors, pull_meta = self.channel.recv(
             _TAG_PULL, step=self._session_round, microbatch=0, timeout=timeout
         )
         # Commit updated error feedback only after the round completes.
-        self.error_feedback = next_ef
+        if next_ef is not None:
+            self.error_feedback = next_ef
+        else:
+            self.error_feedback.clear()
         rec = self.apply_pull_bundle(model, pull_tensors, pull_meta)
         self._session_round += 1
         self.sync_rounds += 1
@@ -2101,6 +2316,8 @@ class AsymmetricDiLoCoWorker:
             "worker_id": self.worker_id,
             "base_version": self.base_version,
             "global_tokens_seen": self.global_tokens_seen,
+            "r_ema": float(self.r_ema),
+            "training_complete": bool(self.training_complete),
             "ef_dtype": str(self.ef_dtype),
             "error_feedback": {k: v.detach().cpu().clone() for k, v in self.error_feedback.items()},
             "sr_generator_state": self._sr_gen.get_state().cpu().clone(),
@@ -2113,10 +2330,15 @@ class AsymmetricDiLoCoWorker:
             raise ValueError(f"Unsupported DiLoCo worker state format_version={state.get('format_version')!r}")
         self.base_version = int(state.get("base_version", 0))
         self.global_tokens_seen = int(state.get("global_tokens_seen", 0))
+        self.r_ema = float(state.get("r_ema", 0.0))
+        self.training_complete = bool(state.get("training_complete", False))
         saved_ef = state.get("error_feedback") or {}
-        self.error_feedback = {
-            k: v.to(device="cpu", dtype=self.ef_dtype).clone() for k, v in saved_ef.items()
-        }
+        if self.push_ef:
+            self.error_feedback = {
+                k: v.to(device="cpu", dtype=self.ef_dtype).clone() for k, v in saved_ef.items()
+            }
+        else:
+            self.error_feedback = {}
         sr_state = state.get("sr_generator_state")
         if isinstance(sr_state, torch.Tensor):
             self._sr_gen.set_state(sr_state.cpu())

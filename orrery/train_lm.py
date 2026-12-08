@@ -2940,7 +2940,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-samples", action="store_true", help="Skip post-training sample text generation")
     parser.add_argument("--coordinator", type=str, default=None, help="Optional SparseLoCo coordinator URL")
     parser.add_argument("--worker-id", type=str, default="main-5070ti")
-    parser.add_argument("--sync-every", type=int, default=100)
+    parser.add_argument("--sync-every", type=int, default=None, help="Inner steps between outer sync rounds (default: 50 for --diloco-role, 100 for legacy --coordinator)")
     parser.add_argument("--sparse-density", type=float, default=0.05)
     parser.add_argument(
         "--worker-weights",
@@ -2960,13 +2960,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diloco-allow-any-peer", action="store_true", help="Allow any peer IP on DiLoCo v2 coordinator (logged)")
     parser.add_argument("--diloco-secret-file", type=Path, default=None, help="Pre-shared key file for DiLoCo v2 (default: $ORRERY_PP_SECRET_FILE)")
     parser.add_argument("--diloco-streams", type=int, default=8, help="Parallel TCP data streams per direction for DiLoCo v2")
-    parser.add_argument("--diloco-outer-lr", type=float, default=0.7, help="Outer Nesterov learning rate for DiLoCo v2")
-    parser.add_argument("--diloco-outer-momentum", type=float, default=0.7, help="Outer Nesterov momentum for DiLoCo v2")
+    parser.add_argument("--diloco-outer-lr", type=float, default=0.85, help="Outer Nesterov learning rate for DiLoCo v2 (MuLoCo default 0.85)")
+    parser.add_argument("--diloco-outer-momentum", type=float, default=0.65, help="Outer Nesterov momentum for DiLoCo v2 (MuLoCo default 0.65)")
+    parser.add_argument("--diloco-auto-outer-lr", action="store_true", help="Auto-scale outer LR as 0.7 + 0.2*min(r_ema, 1.0) per MuLoCo Table 14")
+    parser.add_argument("--diloco-outer-warmup-rounds", type=int, default=0, help="Optional linear outer-momentum warmup rounds (0 = off)")
+    parser.add_argument("--diloco-rda", action="store_true", help="Enable Weighted Radial-Directional Averaging on 2D non-embedding weights")
+    parser.add_argument("--diloco-decay-sync-every", type=int, default=0, help="Optional tighter sync cadence during WSD decay phase (0 = keep --sync-every)")
     parser.add_argument("--diloco-momentum-dtype", choices=("bf16", "fp32"), default="bf16", help="Coordinator outer momentum storage dtype (bf16 uses stochastic rounding)")
-    parser.add_argument("--diloco-push-codec", choices=("dct64_int4", "dense_int4"), default="dct64_int4", help="Worker -> coordinator push codec")
+    parser.add_argument("--diloco-push-codec", choices=("dense_int4", "dct64_int4"), default="dense_int4", help="Worker -> coordinator push codec (default lossless dense_int4)")
+    parser.add_argument("--diloco-push-ef", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable worker push error feedback (default: off for dense_int4, on for dct64_int4)")
     parser.add_argument("--diloco-pull-codec", choices=("int4_g64", "fp32_exact"), default="int4_g64", help="Coordinator -> worker coupled delta-pull codec")
-    parser.add_argument("--diloco-density", type=float, default=0.03, help="DCT-64 top-k density for DiLoCo v2 push")
+    parser.add_argument("--diloco-density", type=float, default=0.03, help="DCT-64 top-k density when --diloco-push-codec dct64_int4")
     parser.add_argument("--diloco-mom-damp", type=float, default=1.0, help="Optional post-sync first-moment dampening factor in [0, 1] (preserves second moments)")
+    parser.add_argument("--diloco-lead-mult", type=float, default=0.5, help="Lead-time SYNC_SOON multiplier on EMA worker step time (0.5 balanced, 1.0 zero-Main-wait)")
+    parser.add_argument("--diloco-async-pull", action=argparse.BooleanOptionalAction, default=True, help="Overlap coordinator delta-pull TX on a 1-slot background thread (default: on)")
+    parser.add_argument("--diloco-fp16-patch-h2d", action="store_true", help="Use FP16 residual patch H2D on worker pull (halves OCuLink pull bytes with exact anchor sync)")
     parser.add_argument("--diloco-sync-timeout", type=float, default=120.0, help="Seconds coordinator waits for remote worker push before continuing solo")
     parser.add_argument("--diloco-wait-for-worker", type=float, default=0.0, help="Optional seconds coordinator waits for initial worker join before step 1 (0 = start immediately)")
     parser.add_argument("--out", type=Path, default=ROOT / "orrery" / "hf_release")
@@ -3096,6 +3104,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--eval-batch-size", getattr(args, "eval_batch_size", None), 1)
     at_least("--val-tokens", args.val_tokens, 1)
     at_least("--world-size", args.world_size, 1)
+    if getattr(args, "sync_every", None) is None:
+        args.sync_every = 50 if getattr(args, "diloco_role", None) is not None else 100
     at_least("--sync-every", args.sync_every, 1)
     at_least("--nonfinite-max-consecutive", args.nonfinite_max_consecutive, 1)
     at_least("--prune-parent-states", args.prune_parent_states, 1)
@@ -3142,14 +3152,20 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append("--diloco-role needs --data-dir or --data-families for disjoint worker data partitioning")
         if not (1 <= int(getattr(args, "diloco_streams", 8)) <= 64):
             problems.append(f"--diloco-streams must be in 1..64, got {args.diloco_streams}")
-        if not (math.isfinite(float(getattr(args, "diloco_outer_lr", 0.7))) and float(args.diloco_outer_lr) > 0.0):
+        if not (math.isfinite(float(getattr(args, "diloco_outer_lr", 0.85))) and float(args.diloco_outer_lr) > 0.0):
             problems.append(f"--diloco-outer-lr must be finite > 0, got {args.diloco_outer_lr}")
-        if not (0.0 <= float(getattr(args, "diloco_outer_momentum", 0.7)) < 1.0):
+        if not (0.0 <= float(getattr(args, "diloco_outer_momentum", 0.65)) < 1.0):
             problems.append(f"--diloco-outer-momentum must be in [0, 1), got {args.diloco_outer_momentum}")
+        if int(getattr(args, "diloco_outer_warmup_rounds", 0)) < 0:
+            problems.append(f"--diloco-outer-warmup-rounds must be >= 0, got {args.diloco_outer_warmup_rounds}")
+        if int(getattr(args, "diloco_decay_sync_every", 0)) < 0:
+            problems.append(f"--diloco-decay-sync-every must be >= 0, got {args.diloco_decay_sync_every}")
         if not (0.0 < float(getattr(args, "diloco_density", 0.03)) <= 1.0):
             problems.append(f"--diloco-density must be in (0, 1], got {args.diloco_density}")
         if not (0.0 <= float(getattr(args, "diloco_mom_damp", 1.0)) <= 1.0):
             problems.append(f"--diloco-mom-damp must be in [0, 1], got {args.diloco_mom_damp}")
+        if not (math.isfinite(float(getattr(args, "diloco_lead_mult", 0.5))) and float(args.diloco_lead_mult) >= 0.0):
+            problems.append(f"--diloco-lead-mult must be finite >= 0, got {args.diloco_lead_mult}")
         if not (math.isfinite(float(getattr(args, "diloco_sync_timeout", 120.0))) and float(args.diloco_sync_timeout) > 0.0):
             problems.append(f"--diloco-sync-timeout must be finite > 0, got {args.diloco_sync_timeout}")
         if not (math.isfinite(float(getattr(args, "diloco_wait_for_worker", 0.0))) and float(args.diloco_wait_for_worker) >= 0.0):
@@ -4661,6 +4677,10 @@ def _main_body(
                     pull_codec=str(args.diloco_pull_codec),
                     schedule=schedule if token_keyed else None,
                     global_tokens_seen=tokens_seen,
+                    auto_outer_lr=bool(getattr(args, "diloco_auto_outer_lr", False)),
+                    outer_warmup_rounds=int(getattr(args, "diloco_outer_warmup_rounds", 0)),
+                    use_rda=bool(getattr(args, "diloco_rda", False)),
+                    async_pull_tx=bool(getattr(args, "diloco_async_pull", True)),
                 )
                 saved_coord_state = resumed_extra.get("diloco_coordinator_state")
                 if isinstance(saved_coord_state, dict):
@@ -4676,6 +4696,7 @@ def _main_body(
                 print(
                     f"Asymmetric DiLoCo v2 coordinator listening on {bound_host}:{bound_port} "
                     f"(version {diloco_coord.version}, global_tokens={diloco_coord.global_tokens_seen:,}, "
+                    f"H={args.sync_every}, outer_lr={args.diloco_outer_lr}, outer_mom={args.diloco_outer_momentum}, "
                     f"mom_dtype={args.diloco_momentum_dtype}, pull_codec={args.diloco_pull_codec})",
                     flush=True,
                 )
@@ -4694,6 +4715,8 @@ def _main_body(
                     diloco_key,
                     density=float(args.diloco_density),
                     push_codec=str(args.diloco_push_codec),
+                    push_ef=getattr(args, "diloco_push_ef", None),
+                    fp16_patch_h2d=bool(getattr(args, "diloco_fp16_patch_h2d", False)),
                     config=diloco_cfg,
                 )
                 saved_worker_state = resumed_extra.get("diloco_worker_state")
@@ -4704,9 +4727,25 @@ def _main_body(
                     unwrap_model(model).model.engram.place_table_on_cpu()
                 print(
                     f"Connected Asymmetric DiLoCo v2 worker {args.worker_id!r} to {args.diloco_host}:{args.diloco_port} "
-                    f"(version {join_info['version']}, global_tokens={join_info['global_tokens_seen']:,})",
+                    f"(version {join_info['version']}, global_tokens={join_info['global_tokens_seen']:,}, "
+                    f"push_codec={diloco_worker.push_codec}, push_ef={diloco_worker.push_ef})",
                     flush=True,
                 )
+
+        diloco_round_tokens = int(resumed_extra.get("diloco_round_tokens", 0)) if diloco_coord is not None else 0
+        diloco_round_steps = int(resumed_extra.get("diloco_round_steps", 0)) if diloco_coord is not None else 0
+        diloco_pre_decay_saved = (
+            bool(
+                resumed_extra.get(
+                    "diloco_pre_decay_saved",
+                    token_keyed and schedule.in_decay(diloco_coord.global_tokens_seen + diloco_round_tokens),
+                )
+            )
+            if diloco_coord is not None
+            else False
+        )
+        diloco_t_main_ema = 0.0
+        diloco_t_worker_ema = 0.0
 
         if args.coordinator:
             # After the resume above: ``pull`` loads the coordinator's current global weights into ``model`` and
@@ -4739,7 +4778,28 @@ def _main_body(
                 args.max_seconds is not None or args.wall_deadline_epoch is not None or args.wall_deadline_file is not None
             )
             per_worker_tokens = args.batch_size * args.seq_len * args.grad_accum
-            planned_tokens = max(0, args.steps - start_step) * per_worker_tokens
+            if (
+                (diloco_coord is not None or diloco_worker is not None)
+                and token_keyed
+                and args.total_tokens is not None
+                and args.world_size > 1
+            ):
+                if diloco_coord is not None:
+                    done_already = diloco_coord.training_complete
+                    global_tok_now = max(tokens_seen, diloco_coord.global_tokens_seen + diloco_round_tokens)
+                else:
+                    assert diloco_worker is not None
+                    done_already = diloco_worker.training_complete
+                    global_tok_now = max(tokens_seen, diloco_worker.global_tokens_seen)
+                rem_global = 0 if done_already else max(0, int(args.total_tokens) - int(global_tok_now))
+                norm_w = (
+                    _parse_worker_weights(args.worker_weights, args.world_size)
+                    if getattr(args, "worker_weights", None) is not None
+                    else (1.0 / float(args.world_size),) * int(args.world_size)
+                )
+                planned_tokens = int(math.ceil(rem_global * float(norm_w[args.worker_rank])))
+            else:
+                planned_tokens = max(0, args.steps - start_step) * per_worker_tokens
             unread_tokens = (
                 shard_loader.unread_tokens_estimate()
                 if isinstance(shard_loader, MixedFamilyLoader)
@@ -5006,7 +5066,14 @@ def _main_body(
                             "ns_bucket_bytes": ns_cap["bytes"],
                             "nonfinite_skipped_total": nonfinite_skipped_total,
                             **(
-                                {"diloco_coordinator_state": diloco_coord.state_dict()}
+                                {
+                                    "diloco_coordinator_state": diloco_coord.state_dict(
+                                        include_round_anchor=(diloco_round_steps > 0)
+                                    ),
+                                    "diloco_round_tokens": int(diloco_round_tokens),
+                                    "diloco_round_steps": int(diloco_round_steps),
+                                    "diloco_pre_decay_saved": bool(diloco_pre_decay_saved),
+                                }
                                 if diloco_coord is not None
                                 else {}
                             ),
@@ -5059,14 +5126,14 @@ def _main_body(
             finally:
                 in_save_critical = False
 
-        def _step_boundary_save(is_last_step: bool) -> None:
+        def _step_boundary_save(is_last_step: bool, *, reached_target: bool = False) -> None:
             """The state save due at the end of the step just completed (final, milestone, steps, time or clock-cap).
 
             The final and clock-cap saves always raise on failure; the periodic and milestone saves tolerate a few
             consecutive OSErrors (see ``_save_state``)."""
             if not saving_enabled:
                 return
-            finished_all_steps = steps_completed == args.steps
+            finished_all_steps = (steps_completed == args.steps) or reached_target
             due_by_steps = args.save_state_every > 0 and steps_completed % args.save_state_every == 0
             due_by_time = save_every_s > 0 and (time.perf_counter() - last_save_wall) >= save_every_s
             due_milestone = args.milestone_every > 0 and steps_completed % args.milestone_every == 0
@@ -5117,16 +5184,12 @@ def _main_body(
                     raise KeyboardInterrupt
                 raise _GracefulTermSignal(def_sig)
 
-        diloco_round_tokens = 0
-        diloco_round_steps = 0
-        diloco_pre_decay_saved = bool(
-            token_keyed
-            and diloco_coord is not None
-            and schedule.in_decay(diloco_coord.global_tokens_seen)
-        )
-
         try:
             for step in range(start_step, args.steps):
+                if diloco_worker is not None and diloco_worker.training_complete:
+                    break
+                if diloco_coord is not None and diloco_coord.training_complete:
+                    break
                 _flush_deferred_signal()
                 dl_epoch_pre = _read_wall_deadline_epoch(args)
                 # Under DDP every rank takes this decision from the same MAX, so none enters a collective alone.
@@ -5157,23 +5220,50 @@ def _main_body(
                     _profile_begin()
 
                 if token_keyed and diloco_coord is not None:
-                    sched_pos = diloco_coord.global_tokens_seen + diloco_round_tokens
-                    crossed_decay = (not diloco_pre_decay_saved) and schedule.in_decay(sched_pos)
+                    actual_pos = diloco_coord.global_tokens_seen + diloco_round_tokens
+                    crossed_decay = (not diloco_pre_decay_saved) and schedule.in_decay(actual_pos)
+                    if diloco_coord.r_ema > 0.0:
+                        proj_pos = diloco_coord.global_tokens_seen + int(
+                            round(diloco_round_tokens * (1.0 + diloco_coord.r_ema))
+                        )
+                        if schedule.kind == "wsd" and not diloco_pre_decay_saved and not crossed_decay:
+                            proj_pos = min(proj_pos, max(actual_pos, schedule.stable_end - 1))
+                        sched_pos = proj_pos
+                    else:
+                        sched_pos = actual_pos
+                    mult = schedule(sched_pos)
                 elif token_keyed and diloco_worker is not None:
-                    sched_pos = diloco_worker.global_tokens_seen + diloco_round_tokens
+                    if diloco_worker.r_ema > 0.0:
+                        proj_pos = diloco_worker.global_tokens_seen + int(
+                            round(diloco_round_tokens * (1.0 + 1.0 / max(diloco_worker.r_ema, 0.05)))
+                        )
+                        if schedule.kind == "wsd" and diloco_worker.phase != "decay":
+                            proj_pos = min(proj_pos, max(diloco_worker.global_tokens_seen, schedule.stable_end - 1))
+                        sched_pos = proj_pos
+                    else:
+                        sched_pos = diloco_worker.global_tokens_seen + diloco_round_tokens
                     crossed_decay = False
+                    mult = schedule(sched_pos)
+                elif (not token_keyed) and diloco_worker is not None and diloco_worker.lr_mult is not None:
+                    sched_pos = step
+                    crossed_decay = False
+                    mult = float(diloco_worker.lr_mult)
                 else:
                     sched_pos = tokens_seen if token_keyed else step
                     crossed_decay = schedule.in_decay(sched_pos) and not schedule.in_decay(sched_pos - schedule.unit)
+                    mult = schedule(sched_pos)
                 if saving_enabled and steps_completed > 0 and crossed_decay:
                     _save_state("pre-decay", milestone="pre-decay")
                     if diloco_coord is not None:
                         diloco_pre_decay_saved = True
                     _flush_deferred_signal()
 
-                mult = schedule(sched_pos)
                 for g, blr in zip(optimizer.param_groups, base_lrs):
                     g["lr"] = blr * mult
+
+                diloco_step_t0 = (
+                    time.perf_counter() if (diloco_coord is not None or diloco_worker is not None) else 0.0
+                )
 
                 if step < seq_warmup_steps and args.seq_len >= 256:
                     cur_seq = args.seq_len // 2
@@ -5424,24 +5514,45 @@ def _main_body(
                         safe_print(f"WARNING: could not write the torch.profiler output: {type(prof_exc).__name__}: {prof_exc}")
 
                 if diloco_coord is not None or diloco_worker is not None:
+                    diloco_step_dt = max(1e-6, time.perf_counter() - diloco_step_t0)
                     if not step_skipped:
                         diloco_round_tokens += int(step_tokens_added)
                         diloco_round_steps += 1
                     if diloco_coord is not None:
+                        diloco_t_main_ema = (
+                            diloco_step_dt
+                            if diloco_t_main_ema <= 0.0
+                            else (0.7 * diloco_t_main_ema + 0.3 * diloco_step_dt)
+                        )
                         reached_global_target = (
                             token_keyed
                             and args.total_tokens is not None
                             and (diloco_coord.global_tokens_seen + diloco_round_tokens) >= args.total_tokens
                         )
-                        if args.sync_every > 1 and (steps_completed % args.sync_every) == (args.sync_every - 1):
-                            diloco_coord.notify_sync_soon()
-                        if (steps_completed % args.sync_every == 0 or reached_global_target) and diloco_round_steps > 0:
+                        in_wsd_decay = token_keyed and (
+                            diloco_pre_decay_saved
+                            or schedule.in_decay(diloco_coord.global_tokens_seen + diloco_round_tokens)
+                        )
+                        decay_h = int(getattr(args, "diloco_decay_sync_every", 0))
+                        eff_sync_every = decay_h if (decay_h > 0 and in_wsd_decay) else int(args.sync_every)
+                        is_final_step = reached_global_target or (steps_completed == args.steps)
+                        if eff_sync_every > 1 and not is_final_step:
+                            k_lead = diloco_coord.compute_lead_steps(
+                                eff_sync_every,
+                                diloco_t_main_ema,
+                                lead_mult=float(getattr(args, "diloco_lead_mult", 0.5)),
+                            )
+                            steps_left = eff_sync_every - diloco_round_steps
+                            if 0 < steps_left <= k_lead:
+                                diloco_coord.notify_sync_soon()
+                        if (diloco_round_steps >= eff_sync_every or is_final_step) and diloco_round_steps > 0:
                             in_sync_critical = True
                             sync_rec = diloco_coord.step_round(
                                 model,
                                 main_tokens=diloco_round_tokens,
                                 main_steps=diloco_round_steps,
                                 remote_wait_s=float(args.diloco_sync_timeout),
+                                is_final=is_final_step,
                             )
                             if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                                 unwrap_model(model).model.engram.place_table_on_cpu()
@@ -5452,38 +5563,76 @@ def _main_body(
                             in_sync_critical = False
                             _log_event("diloco_sync", step=steps_completed, **sync_rec)
                             print(f"  [DiLoCo-v2 coord] {sync_rec}", flush=True)
+                            if (
+                                saving_enabled
+                                and token_keyed
+                                and not diloco_pre_decay_saved
+                                and schedule.in_decay(diloco_coord.global_tokens_seen)
+                            ):
+                                _save_state("pre-decay", milestone="pre-decay")
+                                diloco_pre_decay_saved = True
                             _flush_deferred_signal()
                     elif diloco_worker is not None:
+                        diloco_t_worker_ema = (
+                            diloco_step_dt
+                            if diloco_t_worker_ema <= 0.0
+                            else (0.7 * diloco_t_worker_ema + 0.3 * diloco_step_dt)
+                        )
+                        reached_worker_target = (
+                            token_keyed
+                            and args.total_tokens is not None
+                            and (diloco_worker.global_tokens_seen + diloco_round_tokens) >= args.total_tokens
+                        )
                         should_remote_sync = False
                         try:
-                            should_remote_sync = diloco_worker.should_sync() or diloco_round_steps >= args.sync_every
+                            should_remote_sync = (
+                                diloco_worker.should_sync()
+                                or diloco_round_steps >= args.sync_every
+                                or reached_worker_target
+                                or (steps_completed == args.steps)
+                            )
                         except pp_transport.TransportError:
                             should_remote_sync = True
                         if should_remote_sync and diloco_round_steps > 0:
                             in_sync_critical = True
+                            worker_sync_done = False
                             try:
                                 sync_rec = diloco_worker.push_and_pull(
                                     model,
                                     local_steps=diloco_round_steps,
                                     local_tokens=diloco_round_tokens,
+                                    step_time_s=diloco_t_worker_ema,
                                 )
+                                worker_sync_done = True
                             except pp_transport.TransportError as exc:
-                                print(
-                                    f"WARNING: DiLoCo v2 link lost ({exc}); reconnecting and pulling fresh fp32 snapshot.",
-                                    flush=True,
-                                )
-                                sync_rec = diloco_worker.connect_and_pull(model)
-                                sync_rec["reconnected"] = True
-                            if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
-                                unwrap_model(model).model.engram.place_table_on_cpu()
-                            if float(args.diloco_mom_damp) < 1.0:
-                                damp_optimizer_first_moments(optimizer, float(args.diloco_mom_damp))
-                            diloco_round_tokens = 0
-                            diloco_round_steps = 0
-                            in_sync_critical = False
-                            _log_event("diloco_sync", step=steps_completed, **sync_rec)
-                            print(f"  [DiLoCo-v2 worker] {sync_rec}", flush=True)
-                            _flush_deferred_signal()
+                                if diloco_worker.training_complete or reached_worker_target:
+                                    diloco_worker.training_complete = True
+                                    sync_rec = {
+                                        "pulled_version": diloco_worker.base_version,
+                                        "global_tokens_seen": diloco_worker.global_tokens_seen + diloco_round_tokens,
+                                        "training_complete": True,
+                                        "peer_closed_at_target": str(exc),
+                                    }
+                                    worker_sync_done = True
+                                else:
+                                    print(
+                                        f"WARNING: DiLoCo v2 link lost ({exc}); reconnecting and pulling fresh fp32 snapshot.",
+                                        flush=True,
+                                    )
+                                    sync_rec = diloco_worker.connect_and_pull(model)
+                                    sync_rec["reconnected"] = True
+                                    worker_sync_done = True
+                            if worker_sync_done:
+                                if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
+                                    unwrap_model(model).model.engram.place_table_on_cpu()
+                                if float(args.diloco_mom_damp) < 1.0:
+                                    damp_optimizer_first_moments(optimizer, float(args.diloco_mom_damp))
+                                diloco_round_tokens = 0
+                                diloco_round_steps = 0
+                                in_sync_critical = False
+                                _log_event("diloco_sync", step=steps_completed, **sync_rec)
+                                print(f"  [DiLoCo-v2 worker] {sync_rec}", flush=True)
+                                _flush_deferred_signal()
 
                 if worker is not None and steps_completed % args.sync_every == 0:
                     # A critical section like the optimizer step: push_and_pull rewrites the model in place, so a
@@ -5507,10 +5656,28 @@ def _main_body(
                     device=device,
                 )
                 hit_diloco_target = bool(
-                    token_keyed
-                    and args.total_tokens is not None
-                    and diloco_coord is not None
-                    and (diloco_coord.global_tokens_seen + diloco_round_tokens) >= args.total_tokens
+                    (
+                        diloco_coord is not None
+                        and (
+                            diloco_coord.training_complete
+                            or (
+                                token_keyed
+                                and args.total_tokens is not None
+                                and (diloco_coord.global_tokens_seen + diloco_round_tokens) >= args.total_tokens
+                            )
+                        )
+                    )
+                    or (
+                        diloco_worker is not None
+                        and (
+                            diloco_worker.training_complete
+                            or (
+                                token_keyed
+                                and args.total_tokens is not None
+                                and (diloco_worker.global_tokens_seen + diloco_round_tokens) >= args.total_tokens
+                            )
+                        )
+                    )
                 )
                 is_last = (steps_completed == args.steps) or hit_clock_cap or hit_diloco_target
 
@@ -5615,7 +5782,7 @@ def _main_body(
                         _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res, **cuda_memory_fields(device))
 
                 if not hit_clock_cap:
-                    _step_boundary_save(is_last)
+                    _step_boundary_save(is_last, reached_target=hit_diloco_target)
 
                 _flush_deferred_signal()
 
