@@ -114,6 +114,22 @@ def _cached_fused_deltanet(key: str | None, *, optional: bool = True):
     return mod
 
 
+# Module-level lazy cache for opt-in ROCm fused ops (never stored on layers; no static remote-code import).
+_FUSED_ROCM_OPS_CACHE: dict[str, Any] = {}
+
+
+def _cached_fused_rocm_ops(*, optional: bool = True):
+    """Load the in-package ``fused_rocm_ops`` module lazily without adding a static sibling import."""
+    if "mod" in _FUSED_ROCM_OPS_CACHE:
+        mod = _FUSED_ROCM_OPS_CACHE["mod"]
+        if mod is not None or optional:
+            return mod
+    mod = _load_sibling("fused_rocm_ops", "Orrery ROCm fused ops", optional=optional)
+    if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+        _FUSED_ROCM_OPS_CACHE["mod"] = mod
+    return mod
+
+
 try:
     from transformers.cache_utils import Cache
 except Exception:  # pragma: no cover
@@ -1400,11 +1416,13 @@ def configure_intra_doc_backend(
 ) -> dict[str, Any]:
     """Apply ``requested`` to every attention module and report what will actually run.
 
-    Returns ``{"requested", "resolved" ("flex" | "sdpa" | "n/a"), "selfcheck", "fallback_reason"}``. ``auto`` is
-    resolved exactly as ``_doc_attention`` does today (no self-check). ``flex`` on HIP needs an importable triton and a
-    passing self-check, else the model is switched to ``sdpa`` with a logged warning. ``selfcheck`` overrides
-    ``intra_doc_selfcheck`` (tests). ``check_shape`` = (batch, seq_len) of the training micro-batch: the self-check then
-    runs at that shape so the compiled flex kernel it validates is the one training uses (see ``_get_flex_attention``).
+    Returns ``{"requested", "resolved" ("flex" | "sdpa" | "n/a"), "selfcheck", "fallback_reason"}``. On NVIDIA CUDA,
+    ``auto`` resolves directly to ``flex`` (no self-check). On ROCm/HIP, both ``auto`` and ``flex`` probe Triton and
+    run the startup flex-vs-SDPA self-check; when supported and passing, every attention module is configured to
+    ``flex`` (avoiding the O(T^2) dense boolean-mask SDPA fallback), otherwise the model is switched to ``sdpa`` with
+    a logged warning and explicit ``fallback_reason``. ``selfcheck`` overrides ``intra_doc_selfcheck`` (tests).
+    ``check_shape`` = (batch, seq_len) of the training micro-batch: the self-check then runs at that shape so the
+    compiled flex kernel it validates is the one training uses (see ``_get_flex_attention``).
     """
     device = torch.device(device)
     gqa = [m for m in model.modules() if isinstance(m, GroupedQueryAttention)]
@@ -1415,10 +1433,12 @@ def configure_intra_doc_backend(
         return result
     set_intra_doc_backend(model, requested)
     resolved = "flex" if _intra_doc_uses_flex(requested, device.type) else "sdpa"
-    if requested == "flex" and device.type == "cuda" and _is_hip():
+    if requested in ("auto", "flex") and device.type == "cuda" and _is_hip():
         reason = None
         if not _triton_importable():
             reason = "triton is not importable"
+        elif selfcheck is None and not torch.cuda.is_available():
+            reason = "rocm device is not available"
         else:
             run = selfcheck or intra_doc_selfcheck
             first = gqa[0]
@@ -1427,7 +1447,10 @@ def configure_intra_doc_backend(
             result["selfcheck"] = check
             if not check.get("ok"):
                 reason = f"flex self-check failed: {check.get('reason')}"
-        if reason is not None:
+        if reason is None:
+            set_intra_doc_backend(model, "flex")
+            resolved = "flex"
+        else:
             _LOGGER.warning("intra-doc flex on ROCm unavailable (%s); falling back to boolean-mask SDPA", reason)
             set_intra_doc_backend(model, "sdpa")
             resolved = "sdpa"
@@ -1547,6 +1570,7 @@ class GroupedQueryAttention(nn.Module):
 
     attn_backend: str = "auto"  # runtime-only, see set_attention_backend
     intra_doc_backend: str = "auto"  # runtime-only, see set_intra_doc_backend
+    _rocm_fused_ops: bool = False  # runtime-only opt-in, see orrery.fused_rocm_ops.enable_rocm_fused_ops
 
     def __init__(self, config: OrreryConfig):
         super().__init__()
@@ -1669,7 +1693,9 @@ class GroupedQueryAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         attn_ctx: _AttnForwardCtx | None = None,
         value_embed: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        v_first_in: torch.Tensor | None = None,
+        return_v_first: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         bsz, seq_len, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         k_flat = self.k_proj(hidden_states)
@@ -1692,18 +1718,35 @@ class GroupedQueryAttention(nn.Module):
             ve = value_embed.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
             v = v + self.ve_gate.to(v.dtype) * ve.to(v.dtype)
 
-        q = apply_rope(self.q_norm(q), cos, sin)
-        k = apply_rope(self.k_norm(k), cos, sin)
+        if self._rocm_fused_ops:
+            rocm_ops = _cached_fused_rocm_ops(optional=True)
+            if rocm_ops is not None:
+                q, k = rocm_ops.fused_qknorm_rope(
+                    q, k, self.q_norm.weight, self.k_norm.weight, cos, sin, eps=self.q_norm.eps
+                )
+            else:
+                q = apply_rope(self.q_norm(q), cos, sin)
+                k = apply_rope(self.k_norm(k), cos, sin)
+        else:
+            q = apply_rope(self.q_norm(q), cos, sin)
+            k = apply_rope(self.k_norm(k), cos, sin)
 
+        v_first_out: torch.Tensor | None = v_first_in
         if attn_ctx is not None and attn_ctx.value_residual and self.vres_role is not None:
             # ResFormer: v = lam * v + (1 - lam) * v_first, before the KV-cache update so the cache holds the mixed values.
+            # Under functional threading (return_v_first=True, used by activation checkpointing), never read or mutate
+            # attn_ctx.v_first so checkpoint forward and recompute graphs are strictly side-effect-free.
             if self.vres_role == "first":
-                attn_ctx.v_first = v
+                if return_v_first:
+                    v_first_out = v
+                else:
+                    attn_ctx.v_first = v
             else:
-                if attn_ctx.v_first is None:
+                vf = v_first_in if return_v_first else attn_ctx.v_first
+                if vf is None:
                     raise RuntimeError("attn_value_residual: a mixing GQA layer ran before the first GQA layer.")
                 lam = self.value_lam.to(v.dtype)
-                v = lam * v + (1.0 - lam) * attn_ctx.v_first.to(v.dtype)
+                v = lam * v + (1.0 - lam) * vf.to(v.dtype)
 
         if cache is not None:
             if use_cache:
@@ -1752,10 +1795,15 @@ class GroupedQueryAttention(nn.Module):
                 )
             else:
                 attn_out = attn_out * gate
-        return self.o_proj(attn_out)
+        out = self.o_proj(attn_out)
+        if return_v_first:
+            return out, v_first_out
+        return out
 
 
 class SwiGLUFFN(nn.Module):
+    _rocm_fused_ops: bool = False  # runtime-only opt-in, see orrery.fused_rocm_ops.enable_rocm_fused_ops
+
     def __init__(self, hidden_size: int, intermediate_size: int):
         super().__init__()
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
@@ -1765,6 +1813,10 @@ class SwiGLUFFN(nn.Module):
         self.down_proj._orrery_residual_out = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._rocm_fused_ops:
+            rocm_ops = _cached_fused_rocm_ops(optional=True)
+            if rocm_ops is not None:
+                return self.down_proj(rocm_ops.fused_swiglu(self.gate_proj(x), self.up_proj(x)))
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -2094,6 +2146,8 @@ class UNetSkipGates(nn.Module):
 
 
 class OrreryBlock(nn.Module):
+    _rocm_fused_ops: bool = False  # runtime-only opt-in, see orrery.fused_rocm_ops.enable_rocm_fused_ops
+
     def __init__(self, config: OrreryConfig, layer_type: str):
         super().__init__()
         self.layer_type = layer_type
@@ -2121,8 +2175,11 @@ class OrreryBlock(nn.Module):
         kv_mask: torch.Tensor | None = None,
         attn_ctx: _AttnForwardCtx | None = None,
         value_embed: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        v_first_in: torch.Tensor | None = None,
+        return_v_first: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         normed = self.attn_norm(hidden_states)
+        v_first_out: torch.Tensor | None = v_first_in
         if self.layer_type == "deltanet":
             mixed = self.mixer(
                 normed,
@@ -2136,7 +2193,10 @@ class OrreryBlock(nn.Module):
             gqa_kwargs = {} if attn_ctx is None else {"attn_ctx": attn_ctx}
             if value_embed is not None:
                 gqa_kwargs["value_embed"] = value_embed
-            mixed = self.mixer(
+            if return_v_first:
+                gqa_kwargs["v_first_in"] = v_first_in
+                gqa_kwargs["return_v_first"] = True
+            gqa_res = self.mixer(
                 normed,
                 cos=cos,
                 sin=sin,
@@ -2146,13 +2206,30 @@ class OrreryBlock(nn.Module):
                 attention_mask=kv_mask,
                 **gqa_kwargs,
             )
+            if return_v_first:
+                mixed, v_first_out = gqa_res
+            else:
+                mixed = gqa_res
         if self.resid_dropout > 0.0:
             mixed = F.dropout(mixed, p=self.resid_dropout, training=self.training)
-        hidden_states = hidden_states + mixed
-        ffn_out, aux_loss = self.ffn(self.ffn_norm(hidden_states), attention_mask=cur_mask)
+        if self._rocm_fused_ops:
+            rocm_ops = _cached_fused_rocm_ops(optional=True)
+            if rocm_ops is not None:
+                hidden_states, ffn_in = rocm_ops.fused_residual_rmsnorm(
+                    hidden_states, mixed, self.ffn_norm.weight, self.ffn_norm.eps
+                )
+            else:
+                hidden_states = hidden_states + mixed
+                ffn_in = self.ffn_norm(hidden_states)
+        else:
+            hidden_states = hidden_states + mixed
+            ffn_in = self.ffn_norm(hidden_states)
+        ffn_out, aux_loss = self.ffn(ffn_in, attention_mask=cur_mask)
         if self.resid_dropout > 0.0:
             ffn_out = F.dropout(ffn_out, p=self.resid_dropout, training=self.training)
         hidden_states = hidden_states + ffn_out
+        if return_v_first:
+            return hidden_states, aux_loss, v_first_out
         return hidden_states, aux_loss
 
 
@@ -2653,27 +2730,37 @@ class OrreryModel(OrreryPreTrainedModel):
             and not use_cache
             and (checkpoint if checkpoint is not None else self._wants_checkpoint(block, None, self.checkpoint_layers))
         ):
-            # Checkpoint wrapper (aux_loss recomputed cleanly). v_first (attn_value_residual) goes in and out of the
-            # checkpoint as an explicit tensor so the recomputed block reads and writes the same value.
-            def fn(h: torch.Tensor, v_first: torch.Tensor | None = None):
-                if attn_ctx is not None:
-                    attn_ctx.v_first = v_first
-                out, aux = block(
-                    h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
-                    use_cache=False, force_recurrent=force_recurrent,
-                    cur_mask=cur_mask, kv_mask=kv_mask, **ctx_kwargs,
-                )
-                if aux is None:
-                    aux = h.new_zeros(())
-                return out, aux, (attn_ctx.v_first if attn_ctx is not None else None)
-
+            # Functional v_first threading: never read or mutate attn_ctx.v_first inside the checkpointed closure,
+            # so non-reentrant checkpointing + torch.compile see identical forward and recompute graphs.
             if attn_ctx is not None and attn_ctx.value_residual:
+                def fn_vr(h: torch.Tensor, v_first: torch.Tensor | None = None):
+                    out, aux, v_first_next = block(
+                        h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
+                        use_cache=False, force_recurrent=force_recurrent,
+                        cur_mask=cur_mask, kv_mask=kv_mask,
+                        v_first_in=v_first, return_v_first=True,
+                        **ctx_kwargs,
+                    )
+                    if aux is None:
+                        aux = h.new_zeros(())
+                    return out, aux, v_first_next
+
                 out, aux, v_first_out = torch.utils.checkpoint.checkpoint(
-                    fn, x, attn_ctx.v_first, use_reentrant=False
+                    fn_vr, x, attn_ctx.v_first, use_reentrant=False
                 )
                 attn_ctx.v_first = v_first_out
             else:
-                out, aux, _ = torch.utils.checkpoint.checkpoint(fn, x, use_reentrant=False)
+                def fn(h: torch.Tensor):
+                    out, aux = block(
+                        h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
+                        use_cache=False, force_recurrent=force_recurrent,
+                        cur_mask=cur_mask, kv_mask=kv_mask, **ctx_kwargs,
+                    )
+                    if aux is None:
+                        aux = h.new_zeros(())
+                    return out, aux
+
+                out, aux = torch.utils.checkpoint.checkpoint(fn, x, use_reentrant=False)
             return out, (aux if self.config.num_experts > 1 else None)
         return block(
             x, cos=cos, sin=sin, cache=cache, slot_idx=slot_idx,
@@ -3314,6 +3401,25 @@ def _chunked_lm_loss(
             )
             _FLCE_CACHE[cap] = fn
         return fn(flat_h, flat_y, lm_head_weight.to(flat_h.dtype))
+
+    # ROCm/HIP: avoid the nested torch.utils.checkpoint.checkpoint loop below (which doubles LM-head forward matmuls
+    # and introduces Dynamo checkpoint graph breaks when FLA is absent). CPU and NVIDIA CUDA paths are untouched.
+    if (
+        _is_hip()
+        and torch.is_grad_enabled()
+        and _fused_ce_device(flat_h)
+        and (flat_h.requires_grad or lm_head_weight.requires_grad)
+    ):
+        rocm_ops = _cached_fused_rocm_ops(optional=True)
+        if rocm_ops is not None:
+            return rocm_ops.chunked_linear_cross_entropy(
+                flat_h,
+                lm_head_weight,
+                flat_y,
+                chunk_size=chunk_size,
+                softcap=softcap,
+                z_loss=z_loss,
+            )
 
     valid = (flat_y != -100).sum()
     n = flat_h.size(0)

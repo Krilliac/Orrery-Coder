@@ -1171,14 +1171,20 @@ def cuda_memory_fields(device: torch.device) -> dict[str, float]:
 
 
 def alloc_conf_warning(device: torch.device, environ: dict[str, str] | Any = None) -> str | None:
-    """A start-up warning when a CUDA run lacks ``expandable_segments`` in the allocator config (else None).
+    """A start-up warning when a CUDA/ROCm run lacks ``expandable_segments`` in the allocator config (else None).
 
     Without it the caching allocator fragments, and on Windows (WDDM) a near-full card can spill to shared memory
     and run many times slower with no error."""
     if device.type != "cuda":
         return None
     env = os.environ if environ is None else environ
-    conf = (env.get("PYTORCH_CUDA_ALLOC_CONF") or "") + "," + (env.get("PYTORCH_ALLOC_CONF") or "")
+    conf = (
+        (env.get("PYTORCH_CUDA_ALLOC_CONF") or "")
+        + ","
+        + (env.get("PYTORCH_HIP_ALLOC_CONF") or "")
+        + ","
+        + (env.get("PYTORCH_ALLOC_CONF") or "")
+    )
     if "expandable_segments:true" in conf.replace(" ", "").lower():
         return None
     return (
@@ -2741,14 +2747,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=INTRA_DOC_BACKENDS,
         default="auto",
         help="Intra-document attention path (runtime only; only with an intra_doc_mask model): auto = flex on NVIDIA "
-        "CUDA, boolean-mask SDPA on ROCm/CPU; sdpa; flex (on ROCm it needs triton and passes a startup flex-vs-SDPA "
-        "self-check, else falls back to sdpa with a warning). The resolved path is recorded in the run receipt.",
+        "CUDA, flex on ROCm when triton is importable and passes a startup flex-vs-SDPA self-check (else falls back "
+        "to boolean-mask SDPA with a warning), sdpa on CPU; sdpa; flex. The resolved path is recorded in the receipt.",
     )
     parser.add_argument(
         "--deltanet-backend",
         choices=DELTANET_BACKENDS,
         default="auto",
         help="Runtime GatedDeltaNet backend selection (not saved in config)",
+    )
+    parser.add_argument(
+        "--rocm-fused-ops",
+        action="store_true",
+        help="Opt-in ROCm fused HIP kernels (Residual+RMSNorm, QK-Norm+RoPE, SwiGLU) via orrery.fused_rocm_ops "
+        "(runtime only; default off so CUDA/CPU paths stay byte-identical)",
+    )
+    parser.add_argument(
+        "--tunableop-file",
+        type=Path,
+        default=None,
+        help="Opt-in PyTorch ROCm TunableOp CSV tuning table path (sets PYTORCH_TUNABLEOP_ENABLED=1 and "
+        "TORCH_BLAS_PREFER_HIPBLASLT=1; runtime only)",
+    )
+    parser.add_argument(
+        "--tunableop-tuning",
+        action="store_true",
+        help="Opt-in online PyTorch ROCm TunableOp GEMM benchmarking (sets PYTORCH_TUNABLEOP_TUNING=1; pair with "
+        "--tunableop-file to save tuned results)",
     )
     parser.add_argument("--max-params", type=int, default=None, help="Fail hard if built model exceeds this total parameter count")
     parser.add_argument("--fp8", action="store_true", help="Enable TorchAO FP8 training for Blackwell/RDNA4")
@@ -3805,6 +3830,16 @@ def _main_body(
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
+    rocm_tunableop_env: dict[str, str] | None = None
+    if getattr(args, "tunableop_file", None) is not None or getattr(args, "tunableop_tuning", False):
+        from orrery.fused_rocm_ops import configure_rocm_tunableop
+
+        rocm_tunableop_env = configure_rocm_tunableop(
+            getattr(args, "tunableop_file", None),
+            tuning=bool(getattr(args, "tunableop_tuning", False)),
+        )
+        print(f"ROCm TunableOp configured: {json.dumps(rocm_tunableop_env, sort_keys=True)}", flush=True)
+
     tok_dir = _resolve_tokenizer_dir(args)
     # A legacy tokenizer is refused for a new run only; a run continued from a checkpoint keeps its own.
     continuing = args.resume is not None or args.resume_state is not None
@@ -3998,6 +4033,13 @@ def _main_body(
         flush=True,
     )
     print(f"SDPA backend: {args.attn_backend} ({n_attn} attention modules) | DeltaNet backend: {args.deltanet_backend} ({n_dn} modules)", flush=True)
+
+    rocm_fused_info: dict[str, Any] | None = None
+    if getattr(args, "rocm_fused_ops", False):
+        from orrery.fused_rocm_ops import enable_rocm_fused_ops
+
+        rocm_fused_info = enable_rocm_fused_ops(model)
+        print(f"ROCm fused ops enabled: {json.dumps(rocm_fused_info, sort_keys=True)}", flush=True)
 
     if ddp_active and device.type == "cuda":
         cpu_trainable = [n for n, p in model.named_parameters() if p.requires_grad and p.device.type != "cuda"]
@@ -5669,6 +5711,8 @@ def _main_body(
             "intra_doc_backend_resolved": intra_doc_info["resolved"],
             "intra_doc_selfcheck": intra_doc_info["selfcheck"],
             "intra_doc_fallback_reason": intra_doc_info["fallback_reason"],
+            **({"rocm_fused_ops": rocm_fused_info} if rocm_fused_info is not None else {}),
+            **({"rocm_tunableop": rocm_tunableop_env} if rocm_tunableop_env is not None else {}),
             "resolved_deltanet_backends": resolved_backends,
             "profile": {"steps": profile_state["steps"], "files": profile_state["files"]} if profile_n > 0 else None,
             "data_order": _data_order_config(args),

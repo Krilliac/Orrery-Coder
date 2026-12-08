@@ -39,7 +39,15 @@ def test_auto_resolution_matrix(monkeypatch):
     assert configure_intra_doc_backend(model, "auto", "cpu")["resolved"] == "sdpa"
     assert _backends(model) == {"auto"}
     monkeypatch.setattr(torch.version, "hip", "7.0", raising=False)
+    monkeypatch.setattr(modeling, "_triton_importable", lambda: False)
     assert configure_intra_doc_backend(model, "auto", "cuda")["resolved"] == "sdpa"
+    assert _backends(model) == {"sdpa"}
+    monkeypatch.setattr(modeling, "_triton_importable", lambda: True)
+    ok_hip = configure_intra_doc_backend(
+        model, "auto", "cuda", selfcheck=lambda *a, **k: {"ok": True, "max_rel_err": 0.002}
+    )
+    assert ok_hip["resolved"] == "flex" and ok_hip["fallback_reason"] is None
+    assert _backends(model) == {"flex"}
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
     assert configure_intra_doc_backend(model, "auto", "cuda")["resolved"] == "flex"
     assert configure_intra_doc_backend(model, "sdpa", "cuda")["resolved"] == "sdpa"
