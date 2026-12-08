@@ -2,8 +2,10 @@
 
 The gate composes the existing ``OrreryZeroDecontaminator`` (15-grams, strict AST families, blocked function
 names, test I/O signatures) with: a 13-gram index over every language, a token-AST hash for non-Python code,
-MultiPL-E prompt-shell regexes, problem title/id lists, and shell skeletons (tldr). Behavioural decontamination
-(running eval tests) is sandbox execution and belongs to stage 2.
+English exact/8-gram tiers, MultiPL-E prompt-shell regexes, problem title/id lists, and shell skeletons (tldr).
+Building a suite with ``parsers`` fails closed with ``DeconAstTierError`` (exit 8) if any mapped non-Python language
+present in the freeze yields zero hashes, if a covered parser lacks ``function_ast_hashes()``, or if the required
+token-AST tier is empty. Behavioural decontamination (running eval tests) is sandbox execution and belongs to stage 2.
 
 Schema of the public-set exports (``evalsets/<set>/problems.jsonl``, one JSON object per line; written by a separate
 preparation step from the official sources). Every key is optional except where a tier needs it; unknown keys are still
@@ -13,7 +15,10 @@ walked for their strings (13-gram index), so a richer export only adds coverage:
                (``task_id``, ``id``, ``problem_id``) are NOT matched by number: MBPP, APPS and similar sets number
                their problems 1..N, and ordinary prose such as "there is no 2nd argument" would then drop files.
 * title tier:  ``title``, ``problem_title``, ``question_title``, ``title_slug``, ``slug``, ``titleSlug`` (CJK titles too).
-* shell tier:  ``bash``, ``command``, ``cmd``, ``shell``, ``ground_truth``, ``gold`` (skeletons for the shell sets).
+* shell tier:  ``bash``, ``command``, ``cmd``, ``cm`` (nl2bash), ``shell``, ``ground_truth``, ``gold``,
+               ``canonical_solution_sh`` (skeletons for the shell sets; filtered by ``skeleton_is_specific``: at least
+               3 tokens with at least 2 content tokens besides ``sudo``, ``ARG`` and pipeline operators, and not in
+               ``GENERIC_SHELL_SKELETONS``).
 * canary seeds (see ``canary.decon_canaries``): ``humaneval``: ``prompt`` (a ``def`` line) + ``canonical_solution`` (or
                ``solution``), optional ``entry_point``; ``mbpp``: ``text`` or ``prompt`` of at least 20 words;
                ``multipl_e``: a C# ``prompt`` (``class Problem`` with the ``using`` block), optional.
@@ -445,8 +450,6 @@ ENGLISH_GENERIC_PHRASES: tuple[str, ...] = (
     "alice s adventures in wonderland by lewis carroll",
     "united kingdom of great britain and northern ireland",
     "an independent agency of the united states government",
-    "in computer science selection sort is a sorting algorithm specifically an in place comparison sort it has o n 2 time "
-    "complexity making it inefficient on large lists",
     "the university of north carolina at chapel hill",
     "before you get started it s a good idea to",
     "the sentence the quick brown fox jumps over the lazy dog",

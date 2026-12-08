@@ -156,3 +156,75 @@ def test_run_end_to_end_two_workers(tmp_path: Path) -> None:
     assert rep["sets"]["mine"]["examples"][0]["train_doc"] == "python:L8|r|p"
     assert rep["train"]["docs_scanned"] == 60 and rep["union"]["docs_hit"] == 1
     assert "mine" in out_md.read_text(encoding="utf-8")
+
+
+def _make_evalsets_root(tmp_path: Path, name: str = "humaneval", body: bytes = b"") -> tuple[Path, Path]:
+    import hashlib
+    if not body:
+        body = (json.dumps({"task_id": "HE/0", "prompt": GRAM + " extra"}) + "\n").encode("utf-8")
+    root = tmp_path / "evalsets"
+    (root / name).mkdir(parents=True)
+    (root / name / "problems.jsonl").write_bytes(body)
+    entry = {"path": f"{name}/problems.jsonl", "revision": "a" * 40, "rows": 1, "hf_dataset": f"o/{name}",
+             "sha256": hashlib.sha256(body).hexdigest()}
+    manifest = {"schema": "orrery-public-evals-v1", "root_env": "ORRERY_PUBLIC_EVAL_ROOT", "sets": {name: entry}, "skipped": {}}
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    committed = tmp_path / "committed_manifest.json"
+    committed.write_text(json.dumps(manifest), encoding="utf-8")
+    return root, committed
+
+
+def test_collect_eval_groups_cross_checks_evalsets_against_public_manifest(tmp_path: Path) -> None:
+    from import_external.decon import EvalFreezeError
+    import inspect
+
+    root, committed = _make_evalsets_root(tmp_path)
+    # Default committed manifest (import_external/config/public_eval_manifest.json) refuses synthetic/tampered evalsets.
+    with pytest.raises(EvalFreezeError, match="committed manifest"):
+        D.collect_eval_groups(tmp_path, None, None, root, 1)
+
+    assert "public_manifest" in inspect.signature(D.collect_eval_groups).parameters
+    groups, _missing = D.collect_eval_groups(tmp_path, None, None, root, 1, public_manifest=committed)
+    assert any(g[0] == "public_humaneval" and len(g[2]) == 1 for g in groups)
+
+    # Hand-edited / truncated file fails closed.
+    p = root / "humaneval" / "problems.jsonl"
+    orig = p.read_bytes()
+    p.write_bytes(orig[:-4])
+    with pytest.raises(EvalFreezeError, match="committed manifest"):
+        D.collect_eval_groups(tmp_path, None, None, root, 1, public_manifest=committed)
+    p.write_bytes(orig)
+
+    # Export root manifest.json disagrees with committed manifest -> fails closed.
+    m = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    m["sets"]["humaneval"]["revision"] = "b" * 40
+    (root / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(EvalFreezeError, match="differs from the committed manifest"):
+        D.collect_eval_groups(tmp_path, None, None, root, 1, public_manifest=committed)
+
+    # Missing export root manifest.json -> fails closed.
+    (root / "manifest.json").unlink()
+    with pytest.raises(EvalFreezeError, match="unreadable"):
+        D.collect_eval_groups(tmp_path, None, None, root, 1, public_manifest=committed)
+
+
+def test_main_cross_checks_evalsets_manifest(tmp_path: Path) -> None:
+    from import_external.decon import EvalFreezeError
+
+    root, committed = _make_evalsets_root(tmp_path)
+    train = tmp_path / "train"
+    train.mkdir()
+    (train / "python.jsonl").write_text(json.dumps({"text": "prefix " + GRAM + " suffix", "repo": "r", "path": "p"}) + "\n", encoding="utf-8")
+    out_json, out_md = tmp_path / "o.json", tmp_path / "o.md"
+
+    # Without --public-manifest, synthetic evalsets disagree with the shipped committed manifest and fail closed.
+    with pytest.raises(EvalFreezeError, match="committed manifest"):
+        D.main(["--train-dir", str(train), "--repo-root", str(tmp_path), "--evalsets-root", str(root),
+                "--workers", "1", "--out-json", str(out_json), "--out-md", str(out_md)])
+
+    # With matching --public-manifest, run succeeds and reports the hit in public_humaneval.
+    rc = D.main(["--train-dir", str(train), "--repo-root", str(tmp_path), "--evalsets-root", str(root),
+                 "--public-manifest", str(committed), "--workers", "1", "--out-json", str(out_json), "--out-md", str(out_md)])
+    assert rc == 0
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rep["sets"]["public_humaneval"]["items_any_hit"] == 1

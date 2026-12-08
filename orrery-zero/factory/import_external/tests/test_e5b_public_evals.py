@@ -684,6 +684,47 @@ def test_a_release_asset_without_a_sha_in_its_url_has_no_pin(tmp_path):
     assert (tmp_path / "r.bin").read_bytes() == b"ok"
 
 
+@pytest.mark.parametrize("start,hops,why", [
+    (URL, {URL: (302, "https://codeload.github.com/o/r/tar.gz/main?" + SHA40)}, "query"),
+    (URL, {URL: (302, "https://codeload.github.com/o/r/tar.gz/main#" + SHA40)}, "fragment"),
+    (URL, {URL: (302, CL + "?token=1")}, "query"),
+    (URL, {URL: (302, CL + "#frag")}, "fragment"),
+    (URL, {URL: (302, CL + "?")}, "query"),
+    (URL, {URL: (302, CL + "#")}, "fragment"),
+    (URL, {URL: (302, "https://codeload.github.com/evil/r/tar.gz/" + SHA40)}, "owner/repo"),
+    (URL, {URL: (302, "https://codeload.github.com/o/evil/tar.gz/" + SHA40)}, "owner/repo"),
+    (URL, {URL: (302, "https://github.com/evil/r/archive/" + SHA40 + ".tar.gz")}, "owner/repo"),
+    (URL, {URL: (302, "https://people.eecs.berkeley.edu/o/r/tar.gz/" + SHA40)}, "owner/repo"),
+    (URL, {URL: (302, "https://codeload.github.com/o/r/../../evil/r/tar.gz/" + SHA40)}, "unsafe url path"),
+    (URL, {URL: (302, "../../evil/r/tar.gz/" + SHA40)}, "owner/repo"),
+    (URL, {URL: (302, "https://codeload.github.com/o/r/%2e%2e/%2e%2e/evil/r/tar.gz/" + SHA40)}, "unsafe url path"),
+    (URL, {URL: (302, "https://codeload.github.com/o/r/tar.gz/" + SHA40 + "/main")}, "pinned commit"),
+    (URL, {URL: (302, "https://codeload.github.com/o/r/tar.gz/" + SHA40 + "a")}, "pinned commit"),
+    (URL, {URL: (302, "https://codeload.github.com/o/r/tar.gz/evil-" + SHA40)}, "pinned commit"),
+    ("https://people.eecs.berkeley.edu/~x/R.tar.gz",
+     {"https://people.eecs.berkeley.edu/~x/R.tar.gz": (302, "https://people.eecs.berkeley.edu/~x/R2.tar.gz?x=1")}, "query"),
+    ("https://people.eecs.berkeley.edu/~x/R.tar.gz",
+     {"https://people.eecs.berkeley.edu/~x/R.tar.gz": (302, "https://people.eecs.berkeley.edu/~x/R2.tar.gz#top")}, "fragment"),
+])
+def test_redirect_refuses_query_fragment_wrong_repo_and_non_path_pin(tmp_path, start, hops, why):
+    net = FakeNet(hops)
+    with pytest.raises(X.ExportError) as ei:
+        X.Fetcher([net]).fetch(start, tmp_path / "x.bin", 1000)
+    assert why in str(ei.value).lower()
+    assert not (tmp_path / "x.bin").exists()
+    assert net.asked == [start]
+
+
+def test_url_pin_ignores_query_and_fragment_and_check_url_rejects_them():
+    assert X._url_pin("https://codeload.github.com/o/r/tar.gz/main?" + SHA40) is None
+    assert X._url_pin("https://codeload.github.com/o/r/tar.gz/main#" + SHA40) is None
+    for bad in (CL + "?a=1", CL + "#frag", CL + "?", CL + "#",
+                "https://codeload.github.com/o/r/tar.gz/main;" + SHA40,
+                "https://user@codeload.github.com/o/r/tar.gz/" + SHA40):
+        with pytest.raises(X.ExportError):
+            X._check_url(bad, SHA40)
+
+
 def test_archive_spec_validation():
     for bad in ({"revision": None, "archive_sha256": None}, {"revision": "main"}, {"format": "rar"}, {"mode": "odd"},
                 {"license_regex": ""}, {"url": "https://codeload.github.com/o/r/tar.gz/" + "e" * 40}):
@@ -1252,10 +1293,13 @@ def test_problem_dirs_mode_refuses_a_truncated_member(arch, monkeypatch):
 
     def lying(path, fmt, strip):
         for name, kind, size, read in real(path, fmt, strip):
-            yield name, kind, size, (lambda read=read: read()[:-1])
+            if name.endswith("question.txt"):
+                yield name, kind, size, (lambda read=read: read()[:-1])
+            else:
+                yield name, kind, size, read
     monkeypatch.setattr(X, "_iter_archive", lying)
     st = X.export_all(root, hub=object(), fetcher=fetcher, log=lambda *_: None)
-    assert st["tset"].startswith("ERROR") and "truncated" in st["tset"]
+    assert st["tset"].startswith("ERROR") and "question.txt" in st["tset"] and "truncated" in st["tset"]
 
 
 def test_unsupported_data_suffixes_agree_with_the_docs(arch):
@@ -1455,3 +1499,28 @@ def test_tldr_pages_with_ordinary_commands_are_kept_and_specific_matches_still_d
     suite = _one_entry_suite(tmp_path, [{"cm": "ls /tmp"}, {"cm": "sudo apt install vim"}, {"cm": "comm -12 a.txt b.txt"}], lang="shell")
     assert suite.check(_tldr_row(["ls ~", "sudo systemctl restart nginx"])) is None
     assert suite.check(_tldr_row(["comm -12 x y"])) == "shell_skeleton"
+
+
+def test_selection_sort_boolq_lede_is_not_stoplisted(tmp_path, partial_eval_coverage):
+    assert not any("selection sort" in p for p in decon.ENGLISH_GENERIC_PHRASES)
+    lede = "In computer science, selection sort is a sorting algorithm, specifically an in-place comparison sort."
+    suite = _english_suite(tmp_path, [{"id": "bq", "passage": lede, "question": "Is selection sort in place?", "answer": True}])
+    suite.ngrams13 = set()
+    assert suite.check(_R("Notes: in computer science selection sort is a sorting algorithm used in intro classes.")) == "english_8gram"
+
+
+def test_decon_module_docstring_covers_cm_specificity_and_ast_tier_error():
+    doc = decon.__doc__ or ""
+    assert "``cm``" in doc
+    assert "skeleton_is_specific" in doc or "GENERIC_SHELL_SKELETONS" in doc
+    assert "DeconAstTierError" in doc
+
+
+def test_docs_grammar_pins_match_requirements_data():
+    doc = (Path(decon.__file__).resolve().parent / "docs" / "public_evals.md").read_text(encoding="utf-8")
+    req_path = Path(decon.__file__).resolve().parents[3] / "requirements-data.txt"
+    req_lines = {ln.strip() for ln in req_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.lstrip().startswith("#")}
+    pins = re.findall(r"\b(tree-sitter(?:-[a-z-]+)?)\s+(\d+\.\d+\.\d+)\b", doc)
+    assert len(pins) >= 14
+    for pkg, ver in pins:
+        assert f"{pkg}=={ver}" in req_lines, f"{pkg}=={ver} listed in docs/public_evals.md is missing from requirements-data.txt"

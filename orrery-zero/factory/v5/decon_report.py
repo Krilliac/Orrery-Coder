@@ -544,8 +544,28 @@ def _tooluse_records(repo_root: Path, per_family: int) -> list[tuple[str, Any]]:
             for t in E.heldout_tasks(per_family)]
 
 
+def _verify_public_evalsets(found: Sequence[tuple[str, Path]], public_manifest: Optional[Path] = None) -> None:
+    """Cross-check every ``evalsets/<name>/problems.jsonl`` file against the committed public manifest and the
+    export root's ``manifest.json`` (same check ``decon.freeze_evals`` / ``verify_freeze`` run)."""
+    if not found:
+        return
+    factory_dir = str(Path(__file__).resolve().parent.parent)
+    if factory_dir not in sys.path:
+        sys.path.insert(0, factory_dir)
+    from import_external import decon
+    items = [
+        ({"id": f"{decon.PUBLIC_EVAL_ROOT}:{name}/problems.jsonl",
+          "root": decon.PUBLIC_EVAL_ROOT,
+          "path": f"{name}/problems.jsonl",
+          "sha256": decon._sha256_file(p)}, p)
+        for name, p in found
+    ]
+    decon._check_public_manifest(items, public_manifest)
+
+
 def collect_eval_groups(repo_root: Path, scratch_root: Optional[Path], work_root: Optional[Path], evalsets_root: Optional[Path],
-                        tooluse_per_family: int, extra: Sequence[tuple[str, Path]] = ()
+                        tooluse_per_family: int, extra: Sequence[tuple[str, Path]] = (),
+                        public_manifest: Optional[Path] = None,
                         ) -> tuple[list[tuple[str, str, list[tuple[str, Any]]]], list[str]]:
     roots = {"repo": repo_root, "scratch": scratch_root, "work": work_root}
     groups: list[tuple[str, str, list[tuple[str, Any]]]] = []
@@ -557,12 +577,16 @@ def collect_eval_groups(repo_root: Path, scratch_root: Optional[Path], work_root
             missing.append(f"{set_name}: {root}:{rel}")
             continue
         groups.append((set_name, f"{root}:{rel}", list(iter_eval_records(p))))
+    found_public: list[tuple[str, Path]] = []
     for name in PUBLIC_SETS + ENGLISH_SETS:
         p = evalsets_root / name / "problems.jsonl" if evalsets_root is not None else None
         if p is not None and p.is_file():
-            groups.append((f"public_{name}", f"evalsets:{name}", list(iter_eval_records(p))))
+            found_public.append((name, p))
         else:
             missing.append(f"public_{name}: evalsets:{name}/problems.jsonl (registered in eval_registry.json, no local export)")
+    _verify_public_evalsets(found_public, public_manifest=public_manifest)
+    for name, p in found_public:
+        groups.append((f"public_{name}", f"evalsets:{name}", list(iter_eval_records(p))))
     for name, p in extra:
         groups.append((name, str(p), list(iter_eval_records(p))))
     for label, fn in (("tool_bench", lambda: _tool_bench_records(repo_root)),
@@ -638,7 +662,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     groups, missing = collect_eval_groups(
         repo_root, Path(args.scratch_root) if args.scratch_root else None, Path(args.work_root) if args.work_root else None,
         Path(args.evalsets_root) if args.evalsets_root else None, args.tooluse_per_family,
-        [(a.split("=", 1)[0], Path(a.split("=", 1)[1])) for a in args.extra_eval])
+        [(a.split("=", 1)[0], Path(a.split("=", 1)[1])) for a in args.extra_eval],
+        public_manifest=Path(args.public_manifest) if getattr(args, "public_manifest", None) else None)
     index = build_index(groups)
     train_dir = Path(args.train_dir)
     files = sorted(train_dir.glob("*.jsonl"))
@@ -683,6 +708,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--scratch-root", default=None, help="coder scratch root (the directory holding eval/ and data/)")
     ap.add_argument("--work-root", default=None, help="checkout holding orrery-zero/eval_cache/mbpp_sanitized_test.jsonl")
     ap.add_argument("--evalsets-root", default=None, help="root of <set>/problems.jsonl public eval exports")
+    ap.add_argument("--public-manifest", default=None, help="committed public_eval_manifest.json to cross-check evalsets against (default: import_external/config/public_eval_manifest.json)")
     ap.add_argument("--extra-eval", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--languages", nargs="*", default=None)
     ap.add_argument("--workers", type=int, default=6)
