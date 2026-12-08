@@ -74,6 +74,7 @@ if str(_FACTORY) not in sys.path:
 
 import fetch_multilang_corpus as _fm  # noqa: E402
 from corpus_paths import checked_path  # noqa: E402
+from v5.sft_reserve import ShioDisjointError, check_shio_spec  # noqa: E402
 
 GatedError = _fm.GatedError
 DiskLowError = _fm.DiskLowError
@@ -263,6 +264,7 @@ def parse_spec(raw: Mapping[str, Any], *, revision: Optional[str] = None) -> Sou
         notes=str(raw.get("notes") or ""),
     )
     check_denylist(spec)
+    _check_shio(spec)
     return spec
 
 
@@ -312,16 +314,26 @@ def select_files(spec: SourceSpec, all_files: list[str] | tuple[str, ...]) -> li
     return chosen
 
 
+def _check_shio(spec: SourceSpec, planned_files: list[str] | tuple[str, ...] = ()) -> None:
+    try:
+        check_shio_spec(spec, planned_files=planned_files)
+    except ShioDisjointError as exc:
+        raise SpecError(str(exc)) from exc
+
+
 def plan_files(spec: SourceSpec, lister: Callable[[SourceSpec], Listing] = hub_lister) -> list[str]:
     _require_enabled(spec)
     listing = lister(spec)
     if spec.gated or listing.gated:
         raise GatedError(f"{spec.dataset_id} is gated; gated datasets are refused")
-    return select_files(spec, listing.files)
+    chosen = select_files(spec, listing.files)
+    _check_shio(spec, planned_files=chosen)
+    return chosen
 
 
 def _require_enabled(spec: SourceSpec) -> None:
     check_denylist(spec)  # a SourceSpec built without parse_spec is still refused before any listing or fetch
+    _check_shio(spec)
     if not spec.enabled:
         raise SourceDisabledError(f"{spec.name} is disabled: {spec.disabled_reason or 'no reason recorded'}")
 

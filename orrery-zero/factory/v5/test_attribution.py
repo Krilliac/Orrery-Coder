@@ -60,7 +60,7 @@ def _make(root: Path, sep_tok, family: str, source: dict, licence: str, n: int =
              "path": f"pkg/{prefix}_{i}.py" if family == sw.CODE_FAMILY else None} for i in range(n)]
     fam = root / family
     with sw.FamilyShardWriter(fam, tok, tok_dir, family, sources=[source], gate_config_sha256=GATE, shard_tokens=400,
-                              val_frac=0.2) as w:
+                              val_frac=0.2, sft_reserve_pct=0) as w:
         bodies = sw.encode_bodies(tok, family, [(d["path"], d["text"]) for d in docs])
         for b, d in zip(bodies, docs):
             w.add_document(b, d)

@@ -121,7 +121,7 @@ import time
 import uuid
 from array import array
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -138,6 +138,8 @@ from orrery.data_pipeline import (  # noqa: E402
     verify_manifest)
 from orrery.document_prompts import encode_literal_batch  # noqa: E402
 from restamp_tokenizer import NUM_FIXED_SPECIALS, PRETRAIN_ALLOWED_LOW_IDS  # noqa: E402  (rule D1)
+from v5.sft_reserve import (  # noqa: E402
+    DEFAULT_RESERVE_BUCKETS, DEFAULT_RESERVE_PCT, extract_reserve_key, is_sft_reserved)
 
 SCHEMA = "orrery-v5-family-shards-v1"
 DOC_META_SCHEMA = "orrery-v5-doc-meta-v2"
@@ -743,7 +745,9 @@ class FamilyShardWriter:
                  shuffle_buffer: int = 0, shuffle_buffer_tokens: int = DEFAULT_SHUFFLE_BUFFER_TOKENS,
                  seed: int = 1337, split_seed: int = DEFAULT_SPLIT_SEED, generation: Optional[str] = None,
                  dedup: Any = None, min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
-                 resume_id: Optional[str] = None) -> None:
+                 resume_id: Optional[str] = None,
+                 sft_reserve_pct: int = DEFAULT_RESERVE_PCT,
+                 on_sft_reserved: Optional[Callable[[Mapping[str, Any], str], None]] = None) -> None:
         if family not in FAMILIES:
             raise ShardWriterError(f"unknown family {family!r}; expected one of {FAMILIES}")
         self.sources = _validate_sources(sources)
@@ -762,6 +766,12 @@ class FamilyShardWriter:
             raise ShardWriterError("min_free_bytes must be a non-negative integer")
         if resume_id is not None and (not isinstance(resume_id, str) or _RESUME_ID.match(resume_id) is None):
             raise ShardWriterError("resume_id must be 1 to 64 characters of [A-Za-z0-9_-], starting with a letter or digit")
+        if (isinstance(sft_reserve_pct, bool) or not isinstance(sft_reserve_pct, int)
+                or not (0 <= sft_reserve_pct < DEFAULT_RESERVE_BUCKETS)):
+            raise ShardWriterError(
+                f"sft_reserve_pct must be an integer in [0, {DEFAULT_RESERVE_BUCKETS}), got {sft_reserve_pct!r}")
+        if on_sft_reserved is not None and not callable(on_sft_reserved):
+            raise ShardWriterError("on_sft_reserved must be callable or None")
         if generation is not None:
             _check_generation_name(generation)
             if (Path(family_dir) / GENERATIONS_DIR / generation).exists():
@@ -782,6 +792,10 @@ class FamilyShardWriter:
         self.split_seed = int(split_seed)
         self.generation_name = generation
         self.dedup = dedup
+        self.sft_reserve_pct = int(sft_reserve_pct)
+        self._on_sft_reserved = on_sft_reserved
+        self._n_sft_reserved = 0
+        self._sft_reserved_tokens = 0
         self.eos = eos_id(tokenizer)
         self.sep = file_sep_id(tokenizer)
         if (self.sep != formats.SPECIAL_TOKEN_IDS[formats.FILE_SEP] or self.eos != formats.EOS_ID
@@ -829,6 +843,14 @@ class FamilyShardWriter:
     def state(self) -> str:
         return self._state
 
+    @property
+    def sft_reserved_docs(self) -> int:
+        return self._n_sft_reserved
+
+    @property
+    def sft_reserved_tokens(self) -> int:
+        return self._sft_reserved_tokens
+
     def _check_disk(self, what: str) -> None:
         if self.min_free_bytes > 0:
             free = _free_bytes(self.family_dir)
@@ -842,7 +864,8 @@ class FamilyShardWriter:
                "seed": self.seed, "split_seed": self.split_seed, "sources": self.sources,
                "gate_config_sha256": self.gate_config_sha256, "sep": self.sep, "eos": self.eos,
                "vocab_size": self.vocab_size, "tokenizer_json_sha256": compute_tokenizer_sha256(self.tokenizer_dir),
-               "doc_meta": DOC_META_SCHEMA, "generation": self.generation_name}
+               "doc_meta": DOC_META_SCHEMA, "generation": self.generation_name,
+               "sft_reserve_pct": self.sft_reserve_pct}
         return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode("utf-8")).hexdigest()
 
     def _open_resume(self) -> None:
@@ -970,6 +993,9 @@ class FamilyShardWriter:
         if isinstance(pii, bool) or not isinstance(pii, int) or pii < PII_NOT_RUN:
             raise ShardWriterError(f"{doc_id}: pii_redactions must be an integer >= {PII_NOT_RUN} (-1 = the PII gate did "
                                    f"not run on this document), got {pii!r}")
+        reserve_key: Optional[str] = None
+        if self.sft_reserve_pct > 0:
+            reserve_key = extract_reserve_key(record, dataset_id=src["dataset_id"])
         meta = _Meta(doc_id, record["source_id"], record.get("url") if isinstance(record.get("url"), str) else None,
                      record["licence"], self.family, path if self.family == CODE_FAMILY and isinstance(path, str) and path else None, text_sha, pii)
         try:
@@ -979,6 +1005,12 @@ class FamilyShardWriter:
             raise
         if dup:
             raise ShardWriterError(f"{doc_id}: duplicate document id (reported by the dedup index)")
+        if reserve_key is not None and is_sft_reserved(reserve_key, reserve_pct=self.sft_reserve_pct):
+            self._n_sft_reserved += 1
+            self._sft_reserved_tokens += int(body.size) + 2
+            if self._skip == 0 and self._on_sft_reserved is not None:
+                self._on_sft_reserved(record, reserve_key)
+            return
         try:
             if self.dedup is None:
                 self._id_keys.append(int.from_bytes(hashlib.sha256(doc_id.encode("utf-8", "surrogatepass")).digest()[:8], "big"))
@@ -1155,6 +1187,8 @@ class FamilyShardWriter:
             "shuffle": {"seed": self.seed, "scope": "buffer" if self.shuffle_buffer > 1 else "none",
                         "buffer_docs": self.shuffle_buffer, "buffer_tokens": self.shuffle_buffer_tokens},
             "split_seed": self.split_seed, "val_frac": self.val_frac, "complete": True,
+            "sft_reserve": {"pct": self.sft_reserve_pct, "buckets": DEFAULT_RESERVE_BUCKETS,
+                            "reserved_docs": self._n_sft_reserved, "reserved_tokens": self._sft_reserved_tokens},
             "doc_meta": {"schema": DOC_META_SCHEMA, "columns": list(DOC_META_COLUMNS), "source_join": "sources[].name"},
             "shards": {"val": val_rec, "train_shards": self._train_records},
         }

@@ -1408,6 +1408,12 @@ def build_corpus(
     instruct03_dir: Path | None = None,
     opencodeinstruct_dir: Path | None = None,
 ) -> dict[str, Any]:
+    if allow_llm_generated_seeds:
+        from orrery.provenance_guard import refuse_model_generated_script
+        refuse_model_generated_script(
+            "orrery-zero/factory/build_orrery_zero_corpus.py (--allow-llm-generated-seeds)",
+            "bigcode/self-oss-instruct-sc2-exec-filter-50k",
+        )
     warnings.filterwarnings("ignore", category=SyntaxWarning)
     unsupported_dirs = {
         "verified_funcs_dir": verified_funcs_dir,

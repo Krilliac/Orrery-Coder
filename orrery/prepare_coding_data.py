@@ -11,6 +11,8 @@ import re
 from typing import Any, Iterable
 import warnings
 
+from orrery.provenance_guard import refuse_model_generated_script
+
 
 SOURCE_REPO = "bigcode/self-oss-instruct-sc2-exec-filter-50k"
 SOURCE_REVISION = "356bb069eee815daa6e23e9a282eeefe1490ad44"
@@ -213,6 +215,7 @@ def split_examples(records: list[dict[str, Any]], dev_fraction: float, seed: int
 
 
 def main(argv: list[str] | None = None) -> dict:
+    refuse_model_generated_script("orrery/prepare_coding_data.py", SOURCE_REPO)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-parquet", type=Path, required=True)
     parser.add_argument("--benchmark-jsonl", type=Path, action="append", required=True)
