@@ -57,7 +57,7 @@ import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import torch
 import torch.distributed as dist
@@ -1935,6 +1935,145 @@ def _sample_markdown(sample: dict[str, Any]) -> str:
     return f"**Prompt:** `{sample['prompt']}`\n{fence}text\n{generation}\n{fence}"
 
 
+V5_SHARD_SCHEMA = "orrery-v5-family-shards-v1"
+WEIGHTS_LICENSE_SPDX = "MIT"
+CARD_LICENSE_NAME = "mit-with-training-data-notice"
+
+
+def _repo_license_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "LICENSE"
+
+
+def _load_v5_attribution_module() -> Any:
+    """Import ``orrery-zero/factory/v5/attribution.py`` on demand."""
+    factory_dir = Path(__file__).resolve().parent.parent / "orrery-zero" / "factory"
+    if str(factory_dir) not in sys.path:
+        sys.path.insert(0, str(factory_dir))
+    from v5 import attribution as v5_attribution
+
+    return v5_attribution
+
+
+def _extract_manifest_sources(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Publishable upstream source list ``[{name, dataset_id, revision}]`` from a v5 shard manifest."""
+    out: list[dict[str, str]] = []
+    for src in manifest.get("sources") or ():
+        if not isinstance(src, Mapping):
+            continue
+        dataset_id = src.get("dataset_id")
+        if not isinstance(dataset_id, str) or not dataset_id:
+            continue
+        out.append({
+            "name": str(src.get("name") or dataset_id),
+            "dataset_id": dataset_id,
+            "revision": str(src.get("revision") or ""),
+        })
+    return out
+
+
+def _families_from_v5_manifests(
+    manifest_dirs: Sequence[Path | str],
+    weights_by_family: Mapping[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Publishable per-family provenance records compiled from verified v5 generation directories."""
+    v5_attr = _load_v5_attribution_module()
+    family_order = tuple(getattr(v5_attr.sw, "FAMILIES", ()))
+    by_family: dict[str, dict[str, Any]] = {}
+    for gen in v5_attr.find_generations(list(manifest_dirs)):
+        mp = gen / "manifest.json"
+        man = json.loads(mp.read_text(encoding="utf-8"))
+        fam = str(man.get("family") or gen.name)
+        entry = by_family.setdefault(
+            fam,
+            {
+                "family": fam,
+                "weight": float(weights_by_family[fam]) if weights_by_family and fam in weights_by_family else None,
+                "manifest_sha256": compute_file_sha256(mp),
+                "sources": [],
+            },
+        )
+        seen = {(s["name"], s["dataset_id"], s["revision"]) for s in entry["sources"]}
+        for src in _extract_manifest_sources(man):
+            key = (src["name"], src["dataset_id"], src["revision"])
+            if key not in seen:
+                entry["sources"].append(src)
+                seen.add(key)
+
+    def _sort_key(name: str) -> tuple[int, str]:
+        return (family_order.index(name), name) if name in family_order else (len(family_order), name)
+
+    out: list[dict[str, Any]] = []
+    for fam in sorted(by_family, key=_sort_key):
+        rec = by_family[fam]
+        rec["sources"] = sorted(rec["sources"], key=lambda s: (s["name"], s["dataset_id"], s["revision"]))
+        out.append(rec)
+    return out
+
+
+def _card_data_families(metrics: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Normalized list of family provenance entries for the model card, from attribution/data_families/data_manifest."""
+    attr = metrics.get("attribution")
+    if isinstance(attr, Mapping) and isinstance(attr.get("families"), list) and attr["families"]:
+        return [dict(f) for f in attr["families"] if isinstance(f, Mapping)]
+    df = metrics.get("data_families")
+    if isinstance(df, list) and df:
+        return [dict(f) for f in df if isinstance(f, Mapping)]
+    dm = metrics.get("data_manifest")
+    if isinstance(dm, Mapping):
+        fams = dm.get("families")
+        if isinstance(fams, Mapping) and fams:
+            out: list[dict[str, Any]] = []
+            for name, info in fams.items():
+                if not isinstance(info, Mapping):
+                    continue
+                out.append({
+                    "family": str(info.get("family") or name),
+                    "weight": info.get("weight"),
+                    "manifest_sha256": info.get("manifest_sha256"),
+                    "dataset": info.get("dataset"),
+                    "dataset_revision": info.get("dataset_revision"),
+                    "sources": [dict(s) for s in (info.get("sources") or ()) if isinstance(s, Mapping)],
+                })
+            return out
+        if isinstance(dm.get("sources"), list) and dm["sources"]:
+            return [{
+                "family": str(dm.get("family") or metrics.get("dataset") or "data"),
+                "weight": None,
+                "manifest_sha256": dm.get("manifest_sha256"),
+                "sources": [dict(s) for s in dm["sources"] if isinstance(s, Mapping)],
+            }]
+    return []
+
+
+def _render_families_markdown(families: Sequence[Mapping[str, Any]]) -> str:
+    """Markdown section enumerating every training data family and its upstream dataset ids and revisions."""
+    if not families:
+        return ""
+    rows: list[str] = []
+    for fam in families:
+        fname = str(fam.get("family") or "unknown")
+        w = fam.get("weight")
+        w_txt = f"{float(w):g}" if isinstance(w, (int, float)) else "-"
+        sources = [s for s in (fam.get("sources") or ()) if isinstance(s, Mapping)]
+        if sources:
+            for src in sources:
+                sname = str(src.get("name") or "-")
+                ds_id = str(src.get("dataset_id") or UNRECORDED_DATASET)
+                rev = str(src.get("revision") or "unrecorded")
+                rows.append(f"| `{fname}` | {w_txt} | `{sname}` | `{ds_id}` | `{rev}` |")
+        else:
+            ds_id = str(fam.get("dataset") or UNRECORDED_DATASET)
+            rev = str(fam.get("dataset_revision") or (str(fam.get("manifest_sha256") or "")[:16] or "unrecorded"))
+            rows.append(f"| `{fname}` | {w_txt} | - | `{ds_id}` | `{rev}` |")
+    table = "\n".join(rows)
+    return (
+        "\n## Training Data Families & Provenance\n\n"
+        "| Family | Mix Weight | Source | Upstream Dataset ID | Pinned Revision |\n"
+        "|---|---:|---|---|---|\n"
+        f"{table}\n"
+    )
+
+
 def build_model_card(
     metrics: dict[str, Any],
     config: dict[str, Any],
@@ -1965,25 +2104,58 @@ def build_model_card(
 
     dataset = str(metrics.get("dataset") or UNRECORDED_DATASET)
     dataset_recorded = dataset not in (UNRECORDED_DATASET, "unknown")
+    families_info = _card_data_families(metrics)
+    attr_info = metrics.get("attribution") if isinstance(metrics.get("attribution"), Mapping) else None
+    upstream_ids: list[str] = []
+    for fam in families_info:
+        for src in fam.get("sources") or ():
+            if isinstance(src, Mapping):
+                ds_id = src.get("dataset_id")
+                if isinstance(ds_id, str) and ds_id and ds_id not in upstream_ids:
+                    upstream_ids.append(ds_id)
     # ``language: en`` describes FineWeb-Edu only; a corpus whose name is not recorded gets neither a dataset nor a language.
     language_yaml = "language:\n- en\n" if dataset == FINEWEB_EDU_DATASET else ""
-    datasets_yaml = f"datasets:\n- {dataset}\n" if dataset_recorded else ""
+    if upstream_ids:
+        datasets_yaml = "datasets:\n" + "".join(f"- {ds}\n" for ds in upstream_ids)
+    elif dataset_recorded:
+        datasets_yaml = f"datasets:\n- {dataset}\n"
+    else:
+        datasets_yaml = ""
     dataset_config = metrics.get("dataset_config")
     dataset_revision = metrics.get("dataset_revision")
     revision_txt = f"revision `{dataset_revision}`" if dataset_revision else "revision not recorded"
     config_txt = f"`{dataset_config}`, " if dataset_config else ""
-    dataset_desc = f"`{dataset}` ({config_txt}{revision_txt})"
-    if dataset == FINEWEB_EDU_DATASET:
+    if families_info:
+        fam_list = ", ".join(f"`{f['family']}`" for f in families_info)
+        src_note = f"{len(upstream_ids)} upstream dataset(s)" if upstream_ids else f"{len(families_info)} family manifest(s)"
+        dataset_desc = f"{fam_list} ({src_note}; see Training Data Families & `NOTICE.md`)"
+    else:
+        dataset_desc = f"`{dataset}` ({config_txt}{revision_txt})"
+    families_md = _render_families_markdown(families_info)
+    if attr_info is not None:
+        notice_file = str(attr_info.get("notice_file") or "NOTICE.md")
+        notice_sha = str(attr_info.get("notice_sha256") or "")
+        notice_schema = str(attr_info.get("schema") or "orrery-v5-notice-v1")
+        sha_txt = f", SHA-256 `{notice_sha}`" if notice_sha else ""
+        data_license_md = (
+            f"Training data attribution: see [`{notice_file}`]({notice_file}) (schema `{notice_schema}`{sha_txt}), "
+            f"compiled from all training-data family manifests by `orrery-zero/factory/v5/attribution.py`. "
+            f"Upstream datasets (including attribution-required and share-alike text sources where present) remain "
+            f"under their own licences and are credited per family and source in `{notice_file}`. Model weights are "
+            f"governed by `LICENSE` and do not inherit share-alike terms from training text, but redistribution must "
+            f"keep both `LICENSE` and `{notice_file}`."
+        )
+    elif dataset == FINEWEB_EDU_DATASET:
         data_license_md = (
             f"Training text: [FineWeb-Edu](https://huggingface.co/datasets/{FINEWEB_EDU_DATASET}) "
             f"({config_txt}{revision_txt}) by HuggingFaceFW, used under the Open Data Commons Attribution "
             f"License (ODC-By) v1.0. FineWeb-Edu is derived from Common Crawl, and its use is also subject to "
-            f"the Common Crawl Terms of Use."
+            f"the Common Crawl Terms of Use. Public releases must also ship a compiled `NOTICE.md` alongside `LICENSE`."
         )
     else:
         data_license_md = (
-            f"Training text: {dataset_desc}. Check that dataset's licence and attribution terms before "
-            f"redistributing this checkpoint."
+            f"Training text: {dataset_desc}. Public releases must accompany `LICENSE` with a compiled `NOTICE.md` "
+            f"(from `orrery-zero/factory/v5/attribution.py`) crediting every training-data source under its licence."
         )
 
     attn_extras = "QK-RMSNorm" + (f", logit soft-cap {softcap:g}" if softcap > 0 else "")
@@ -2074,7 +2246,9 @@ def build_model_card(
     )
 
     return f"""---
-license: mit
+license: other
+license_name: {CARD_LICENSE_NAME}
+license_link: LICENSE
 {language_yaml}library_name: transformers
 pipeline_tag: text-generation
 tags:
@@ -2106,7 +2280,7 @@ tags:
 | Throughput this session / warm | {metrics['tokens_per_sec']:,.0f} tok/s (warm: {metrics['warm_tokens_per_sec']:,.0f} tok/s) |
 | Held-out validation loss / perplexity{val_scope} | {final_val.get('val_loss')} / {final_val.get('val_ppl')} |
 {val_bpb_row}| Training dataset | {dataset_desc} |
-{ablation_md}
+{ablation_md}{families_md}
 ## Requirements
 
 ```bash
@@ -2138,7 +2312,7 @@ print(tokenizer.decode(out[0], skip_special_tokens=True))
 
 ## License and Data Attribution
 
-Model code, weights, and tokenizer are released under the **MIT License**.
+Model code, weights, and tokenizer are released under the **MIT License** (see [`LICENSE`](LICENSE)) **together with the required training-data attribution notice ([`NOTICE.md`](NOTICE.md))**. This release is **not** plain MIT without its accompanying `LICENSE` and `NOTICE.md`.
 
 {data_license_md}
 """
@@ -2151,12 +2325,23 @@ def package_hf_release(
     metrics: dict,
     samples: list[dict],
     source_snapshot: dict[str, bytes] | None = None,
+    *,
+    attribution_manifest_dirs: Sequence[Path | str] | None = None,
+    attribution_sources_dir: Path | str | None = None,
+    attribution_overrides: Path | str | None = None,
+    attribution_family_weights: Mapping[str, float] | None = None,
+    license_path: Path | str | None = None,
 ):
     """Write the release directory. ``source_snapshot`` (``snapshot_release_sources``, taken when the run
     started) is what ``configuration_orrery.py`` / ``modeling_orrery.py`` are written from, so the shipped remote
-    code is the code that trained even if the working tree was edited since; without it they are copied from disk."""
+    code is the code that trained even if the working tree was edited since; without it they are copied from disk.
+
+    When ``attribution_manifest_dirs`` is given (v5 family shard generations), compiles and writes ``NOTICE.md`` via
+    ``orrery-zero/factory/v5/attribution.py:write_attribution`` (failing closed on any attribution problem), copies
+    ``LICENSE`` into ``out_dir``, and records the notice digest and per-family provenance in ``metrics["attribution"]``.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    metrics = publishable_metrics(metrics)  # the published copy carries no local absolute paths
+    pub_metrics = publishable_metrics(metrics)  # the published copy carries no local absolute paths
     # Unwrap both top-level and per-block torch.compile wrappers so safetensors keys are 100% clean
     raw_model = unwrap_compiled_blocks(model)
     if any(p.device.type == "privateuseone" for p in raw_model.parameters()):
@@ -2184,13 +2369,46 @@ def package_hf_release(
         for source_name in RELEASE_SOURCE_FILES:
             if source_name in source_snapshot:
                 (out_dir / source_name).write_bytes(source_snapshot[source_name])
-    (out_dir / "training_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+
+    lic_src = Path(license_path) if license_path is not None else _repo_license_path()
+    if lic_src.is_file():
+        shutil.copyfile(lic_src, out_dir / "LICENSE")
+    elif attribution_manifest_dirs:
+        raise FileNotFoundError(f"cannot package attributed release: LICENSE file not found at {lic_src}")
+
+    if attribution_manifest_dirs:
+        v5_attr = _load_v5_attribution_module()
+        notice_path = v5_attr.write_attribution(
+            list(attribution_manifest_dirs),
+            out_dir,
+            sources_dir=attribution_sources_dir,
+            overrides=attribution_overrides,
+            generated_for=str(pub_metrics.get("preset") or out_dir.name),
+        )
+        compiled_families = _families_from_v5_manifests(
+            attribution_manifest_dirs, weights_by_family=attribution_family_weights
+        )
+        attr_record = {
+            "notice_file": notice_path.name,
+            "notice_sha256": compute_file_sha256(notice_path),
+            "license_file": "LICENSE",
+            "weights_license": WEIGHTS_LICENSE_SPDX,
+            "schema": getattr(v5_attr, "NOTICE_SCHEMA", "orrery-v5-notice-v1"),
+            "families": compiled_families,
+        }
+        pub_metrics["attribution"] = attr_record
+        pub_metrics["data_families"] = compiled_families
+        if isinstance(metrics, dict):
+            metrics["attribution"] = attr_record
+            metrics["data_families"] = compiled_families
+
+    (out_dir / "training_metrics.json").write_text(json.dumps(pub_metrics, indent=2) + "\n", encoding="utf-8")
 
     config = raw_model.config.to_dict()
     # The ablation table describes a small recursive Muon model; only attach it to that kind of checkpoint.
-    recursive_muon = int(config.get("num_recursions", 1) or 1) > 1 and metrics.get("optimizer") == "muon"
+    recursive_muon = int(config.get("num_recursions", 1) or 1) > 1 and pub_metrics.get("optimizer") == "muon"
     ablation_md = _ablation_markdown(pkg_dir) if recursive_muon else ""
-    readme = build_model_card(metrics, config, samples, ablation_md=ablation_md)
+    readme = build_model_card(pub_metrics, config, samples, ablation_md=ablation_md)
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
     print(f"\nPackaged Hugging Face release directory at: {out_dir}", flush=True)
 
@@ -2203,6 +2421,12 @@ def package_hf_release_atomically(
     samples: list[dict],
     source_snapshot: dict[str, bytes] | None = None,
     parent_run_id: str | Iterable[str] | None = None,
+    *,
+    attribution_manifest_dirs: Sequence[Path | str] | None = None,
+    attribution_sources_dir: Path | str | None = None,
+    attribution_overrides: Path | str | None = None,
+    attribution_family_weights: Mapping[str, float] | None = None,
+    license_path: Path | str | None = None,
 ) -> None:
     """``package_hf_release`` into a sibling staging directory, moved to ``release_dir`` only when complete.
 
@@ -2219,8 +2443,22 @@ def package_hf_release_atomically(
     staging = release_dir.with_name(f"{release_dir.name}.partial-{token}")
     aside = release_dir.with_name(f"{release_dir.name}.replaced-{token}")
     _check_release_dir_free(release_dir, metrics.get("run_id"), parent_run_id)
+    attr_kw: dict[str, Any] = {}
+    if attribution_manifest_dirs is not None:
+        attr_kw["attribution_manifest_dirs"] = attribution_manifest_dirs
+    if attribution_sources_dir is not None:
+        attr_kw["attribution_sources_dir"] = attribution_sources_dir
+    if attribution_overrides is not None:
+        attr_kw["attribution_overrides"] = attribution_overrides
+    if attribution_family_weights is not None:
+        attr_kw["attribution_family_weights"] = attribution_family_weights
+    if license_path is not None:
+        attr_kw["license_path"] = license_path
     try:
-        package_hf_release(model, tokenizer, staging, metrics, samples, source_snapshot=source_snapshot)
+        if attr_kw:
+            package_hf_release(model, tokenizer, staging, metrics, samples, source_snapshot=source_snapshot, **attr_kw)
+        else:
+            package_hf_release(model, tokenizer, staging, metrics, samples, source_snapshot=source_snapshot)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -2937,6 +3175,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sparse-density", type=float, default=0.05)
     parser.add_argument("--out", type=Path, default=ROOT / "orrery" / "hf_release")
     parser.add_argument("--release-name", type=str, default=None, help="Optional release folder name under --out")
+    parser.add_argument(
+        "--attribution-sources-dir",
+        type=Path,
+        default=None,
+        help="Optional v5 source registry directory for NOTICE.md compilation (default: orrery-zero/factory/v5/sources)",
+    )
+    parser.add_argument(
+        "--attribution-overrides",
+        type=Path,
+        default=None,
+        help="Optional JSON overrides file for NOTICE.md compilation (passed to v5/attribution.py)",
+    )
     return parser
 
 
@@ -5581,6 +5831,9 @@ def _main_body(
                 print(f"\n[SAMPLE] {text}", flush=True)
 
         data_telemetry: dict[str, Any] | None = None
+        attribution_manifest_dirs: list[Path] | None = None
+        attribution_family_weights: dict[str, float] | None = None
+        data_families_summary: list[dict[str, Any]] | None = None
         if manifest_info is not None and manifest_path is not None:
             train_shard_shas = [info["sha256"] for info in manifest_train_shards(manifest_info)]
             data_telemetry = {
@@ -5597,15 +5850,62 @@ def _main_body(
                 "world_size": args.world_size,
             }
             if isinstance(shard_loader, MixedFamilyLoader):
-                data_telemetry["families"] = {
-                    fam.name: {
-                        "manifest_sha256": compute_file_sha256(fam.manifest),
-                        "train_shard_sha256": [i["sha256"] for i in manifest_train_shards(family_manifests[fam.name])],
-                        "val_sha256": family_manifests[fam.name]["shards"]["val"]["sha256"],
+                fams_tel: dict[str, Any] = {}
+                fams_summary: list[dict[str, Any]] = []
+                any_v5 = False
+                for fam in family_specs:
+                    fm = family_manifests[fam.name]
+                    f_sha = compute_file_sha256(fam.manifest)
+                    f_sources = _extract_manifest_sources(fm)
+                    if fm.get("schema") == V5_SHARD_SCHEMA:
+                        any_v5 = True
+                    f_rec: dict[str, Any] = {
+                        "manifest_sha256": f_sha,
+                        "train_shard_sha256": [i["sha256"] for i in manifest_train_shards(fm)],
+                        "val_sha256": fm["shards"]["val"]["sha256"],
+                        "weight": float(fam.weight),
                     }
-                    for fam in family_specs
-                }
+                    if fm.get("schema"):
+                        f_rec["schema"] = fm["schema"]
+                    if fm.get("family"):
+                        f_rec["family"] = fm["family"]
+                    if fm.get("dataset"):
+                        f_rec["dataset"] = fm["dataset"]
+                    if fm.get("dataset_revision"):
+                        f_rec["dataset_revision"] = fm["dataset_revision"]
+                    if f_sources:
+                        f_rec["sources"] = f_sources
+                    fams_tel[fam.name] = f_rec
+                    fams_summary.append({
+                        "family": str(fm.get("family") or fam.name),
+                        "weight": float(fam.weight),
+                        "manifest_sha256": f_sha,
+                        **({"dataset": fm["dataset"]} if fm.get("dataset") else {}),
+                        **({"dataset_revision": fm["dataset_revision"]} if fm.get("dataset_revision") else {}),
+                        "sources": f_sources,
+                    })
+                data_telemetry["families"] = fams_tel
                 data_telemetry["family_mix"] = shard_loader.family_stats()
+                data_families_summary = fams_summary
+                if any_v5:
+                    attribution_manifest_dirs = [fam.data_dir for fam in family_specs]
+                    attribution_family_weights = {
+                        str(family_manifests[fam.name].get("family") or fam.name): float(fam.weight)
+                        for fam in family_specs
+                    }
+            elif manifest_info.get("schema") == V5_SHARD_SCHEMA and args.data_dir is not None:
+                v5_sources = _extract_manifest_sources(manifest_info)
+                v5_family = str(manifest_info.get("family") or args.data_dir.name)
+                data_telemetry["schema"] = V5_SHARD_SCHEMA
+                data_telemetry["family"] = v5_family
+                data_telemetry["sources"] = v5_sources
+                data_families_summary = [{
+                    "family": v5_family,
+                    "weight": None,
+                    "manifest_sha256": data_telemetry["manifest_sha256"],
+                    "sources": v5_sources,
+                }]
+                attribution_manifest_dirs = [args.data_dir]
 
         print(
             f"Resolved DeltaNet backends: {json.dumps(resolved_backends, sort_keys=True)} "
@@ -5634,6 +5934,7 @@ def _main_body(
             "source_sha256": startup_source_hashes,
             "source_changed_during_run": source_changed,
             "data_manifest": data_telemetry,
+            **({"data_families": data_families_summary} if data_families_summary else {}),
             "optimizer": args.optimizer,
             "batched_ns": (not args.no_batched_ns) if args.optimizer == "muon" else False,
             "compile_ns": bool(args.compile_ns) if args.optimizer == "muon" else False,
@@ -5765,6 +6066,10 @@ def _main_body(
                 package_hf_release_atomically(
                     model, tokenizer, release_dir, metrics, samples, source_snapshot=source_snapshot,
                     parent_run_id=_lineage_run_ids(run_parent),
+                    attribution_manifest_dirs=attribution_manifest_dirs,
+                    attribution_sources_dir=getattr(args, "attribution_sources_dir", None),
+                    attribution_overrides=getattr(args, "attribution_overrides", None),
+                    attribution_family_weights=attribution_family_weights,
                 )
             _log_event(
                 "run_end",
