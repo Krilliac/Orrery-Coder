@@ -129,25 +129,74 @@ def _convert_tensors(
     }
     if lm_head_w is not None:
         tensors["lm_head.weight"] = cast(lm_head_w)
-    names = {
+    hidden = int(cfg["hidden_size"])
+    heads = int(cfg["num_attention_heads"])
+    kv_heads = int(cfg["num_key_value_heads"])
+    head_dim = int(cfg.get("head_dim") or hidden // heads)
+    q_dim = heads * head_dim
+    kv_dim = kv_heads * head_dim
+    inter = int(cfg["intermediate_size"])
+
+    direct_names = {
         "attn_norm.weight": "input_layernorm.weight",
-        "mixer.q_proj.weight": "self_attn.q_proj.weight",
-        "mixer.k_proj.weight": "self_attn.k_proj.weight",
-        "mixer.v_proj.weight": "self_attn.v_proj.weight",
         "mixer.o_proj.weight": "self_attn.o_proj.weight",
         "mixer.q_norm.weight": "self_attn.q_norm.weight",
         "mixer.k_norm.weight": "self_attn.k_norm.weight",
         "ffn_norm.weight": "post_attention_layernorm.weight",
-        "ffn.ffn.gate_proj.weight": "mlp.gate_proj.weight",
-        "ffn.ffn.up_proj.weight": "mlp.up_proj.weight",
         "ffn.ffn.down_proj.weight": "mlp.down_proj.weight",
     }
     for il, prefix in enumerate(prefixes):
-        for src, dst in names.items():
+        for src, dst in direct_names.items():
             key = f"{prefix}.{src}"
             if key not in store:
                 raise ValueError(f"Checkpoint is missing tensor {key!r}")
             tensors[f"model.layers.{il}.{dst}"] = cast(store.get(key))
+
+        # Attention Q/K/V: accept either standard unfused keys or fused mixer.qkv_proj.weight.
+        q_key = f"{prefix}.mixer.q_proj.weight"
+        k_key = f"{prefix}.mixer.k_proj.weight"
+        v_key = f"{prefix}.mixer.v_proj.weight"
+        qkv_key = f"{prefix}.mixer.qkv_proj.weight"
+        if q_key in store or k_key in store or v_key in store:
+            if qkv_key in store:
+                raise ValueError(f"Checkpoint has both {qkv_key!r} and unfused Q/K/V keys")
+            for key, dst in ((q_key, "self_attn.q_proj.weight"), (k_key, "self_attn.k_proj.weight"), (v_key, "self_attn.v_proj.weight")):
+                if key not in store:
+                    raise ValueError(f"Checkpoint is missing tensor {key!r}")
+                tensors[f"model.layers.{il}.{dst}"] = cast(store.get(key))
+        elif qkv_key in store:
+            qkv = store.get(qkv_key)
+            expected = (q_dim + 2 * kv_dim, hidden)
+            if tuple(qkv.shape) != expected:
+                raise ValueError(f"Tensor {qkv_key!r} has shape {tuple(qkv.shape)}, expected {expected}")
+            q_w, k_w, v_w = qkv.split((q_dim, kv_dim, kv_dim), dim=0)
+            tensors[f"model.layers.{il}.self_attn.q_proj.weight"] = cast(q_w)
+            tensors[f"model.layers.{il}.self_attn.k_proj.weight"] = cast(k_w)
+            tensors[f"model.layers.{il}.self_attn.v_proj.weight"] = cast(v_w)
+        else:
+            raise ValueError(f"Checkpoint is missing tensor {q_key!r}")
+
+        # SwiGLU gate/up: accept either standard unfused keys or fused ffn.ffn.gate_up_proj.weight.
+        g_key = f"{prefix}.ffn.ffn.gate_proj.weight"
+        u_key = f"{prefix}.ffn.ffn.up_proj.weight"
+        gu_key = f"{prefix}.ffn.ffn.gate_up_proj.weight"
+        if g_key in store or u_key in store:
+            if gu_key in store:
+                raise ValueError(f"Checkpoint has both {gu_key!r} and unfused gate/up keys")
+            for key, dst in ((g_key, "mlp.gate_proj.weight"), (u_key, "mlp.up_proj.weight")):
+                if key not in store:
+                    raise ValueError(f"Checkpoint is missing tensor {key!r}")
+                tensors[f"model.layers.{il}.{dst}"] = cast(store.get(key))
+        elif gu_key in store:
+            gu = store.get(gu_key)
+            expected = (2 * inter, hidden)
+            if tuple(gu.shape) != expected:
+                raise ValueError(f"Tensor {gu_key!r} has shape {tuple(gu.shape)}, expected {expected}")
+            g_w, u_w = gu.chunk(2, dim=0)
+            tensors[f"model.layers.{il}.mlp.gate_proj.weight"] = cast(g_w)
+            tensors[f"model.layers.{il}.mlp.up_proj.weight"] = cast(u_w)
+        else:
+            raise ValueError(f"Checkpoint is missing tensor {g_key!r}")
     return tensors, folded, dtype_name
 
 

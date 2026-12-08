@@ -122,6 +122,7 @@ from orrery.family_mix import (  # noqa: E402
 from orrery.modeling_orrery import (  # noqa: E402
     ATTENTION_BACKENDS,
     DELTANET_BACKENDS,
+    GRAD_CHECKPOINT_MODES,
     INTRA_DOC_BACKENDS,
     OrreryForCausalLM,
     configure_intra_doc_backend,
@@ -129,6 +130,7 @@ from orrery.modeling_orrery import (  # noqa: E402
     resolved_deltanet_backends,
     set_attention_backend,
     set_deltanet_backend,
+    unfuse_projection_state_dict,
 )
 from orrery.release_hygiene import copy_remote_code, scrub_release_files  # noqa: E402
 from orrery.muon import (  # noqa: E402
@@ -934,6 +936,21 @@ def apply_selective_checkpoint(model: torch.nn.Module, every: int) -> list[int]:
     skip = {i for i in range(n) if int(every) > 1 and (i + 1) % int(every) == 0}
     setter(skip)
     return sorted(skip)
+
+
+def apply_checkpoint_mode(model: torch.nn.Module, mode: str) -> str:
+    """Set the activation checkpointing policy on ``model.model`` (``"full"`` or ``"sac"``)."""
+    if mode not in GRAD_CHECKPOINT_MODES:
+        raise ValueError(f"--grad-checkpoint-mode must be one of {GRAD_CHECKPOINT_MODES}, got {mode!r}")
+    inner = getattr(unwrap_model(model), "model", None)
+    setter = getattr(inner, "set_checkpoint_mode", None)
+    if setter is None:
+        raise ValueError(
+            f"--grad-checkpoint-mode {mode} needs model support (OrreryModel.set_checkpoint_mode), which this "
+            "modeling_orrery.py does not have yet; drop the flag to use full block checkpointing"
+        )
+    setter(mode)
+    return mode
 
 
 def validate_device_options(args: argparse.Namespace, device: torch.device) -> None:
@@ -2171,6 +2188,8 @@ def package_hf_release(
             if alias not in copied:
                 copied[alias] = value.detach().cpu()
             state[name] = copied[alias]
+        if any(getattr(m, "fused_projections", False) for m in raw_model.modules()):
+            state = unfuse_projection_state_dict(state, raw_model.config)
         raw_model.save_pretrained(out_dir, safe_serialization=True, state_dict=state)
     else:
         raw_model.save_pretrained(out_dir, safe_serialization=True)
@@ -2652,9 +2671,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--export-gguf", choices=["f32", "f16", "bf16"], default=None, help="Automatically export a GGUF file after training")
     parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument(
+        "--grad-checkpoint-mode",
+        choices=list(GRAD_CHECKPOINT_MODES),
+        default="full",
+        help="With --grad-checkpoint: 'full' checkpoints whole blocks (default, 0 ULP unchanged); 'sac' uses op-level "
+             "selective activation checkpointing (saves GEMMs and attention outputs, recomputes cheap elementwise ops).",
+    )
+    parser.add_argument(
         "--grad-checkpoint-every", type=int, default=1, metavar="K",
         help="With --grad-checkpoint: leave every K-th block un-checkpointed (spends ~322 MiB per kept 1B block to "
              "save recompute; 1 = checkpoint all). Needs OrreryModel.set_checkpoint_skip_layers.",
+    )
+    parser.add_argument(
+        "--fused-projections",
+        action="store_true",
+        default=False,
+        help="Pack GQA q/k/v into qkv_proj and SwiGLU gate/up into gate_up_proj for fewer GEMM launches (exact "
+             "per-slice Muon orthogonalisation; HF releases and exports emit canonical unfused weights).",
     )
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA (per block by default; see --compile-mode)")
     parser.add_argument(
@@ -3041,6 +3074,8 @@ def _fit_receipt(args: argparse.Namespace, ns_bucket_bytes: int | None) -> dict[
         "ns_bucket_bytes": ns_bucket_bytes,
         "autocast_cache_enabled": not ckpt,
         "grad_checkpoint_every": int(getattr(args, "grad_checkpoint_every", 1)) if ckpt else None,
+        "grad_checkpoint_mode": str(getattr(args, "grad_checkpoint_mode", "full")) if ckpt else None,
+        "fused_projections": bool(getattr(args, "fused_projections", False)),
     }
 
 
@@ -3087,6 +3122,14 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         problems.append(
             f"--grad-checkpoint-every {args.grad_checkpoint_every} chooses which checkpointed blocks keep their "
             "activations, so it needs --grad-checkpoint (without it no block is checkpointed)"
+        )
+    ckpt_mode = str(getattr(args, "grad_checkpoint_mode", "full"))
+    if ckpt_mode not in GRAD_CHECKPOINT_MODES:
+        problems.append(f"--grad-checkpoint-mode must be one of {GRAD_CHECKPOINT_MODES}, got {ckpt_mode!r}")
+    elif ckpt_mode != "full" and not getattr(args, "grad_checkpoint", False):
+        problems.append(
+            f"--grad-checkpoint-mode {ckpt_mode} selects how checkpointed blocks save activations, "
+            "so it needs --grad-checkpoint (without it no block is checkpointed)"
         )
     at_least("--ns-bucket-mib", getattr(args, "ns_bucket_mib", None), 0)
     at_least("--max-params", args.max_params, 1)
@@ -3937,6 +3980,13 @@ def _main_body(
     prompt_start = doc_start if doc_start is not None else resolve_doc_start({}, tokenizer)
     cfg.document_start = {"id": prompt_start[0], "kind": prompt_start[1]}
 
+    if getattr(args, "fused_projections", False):
+        n_fused = model.fuse_projections()
+        print(
+            f"Fused projections active: packed {n_fused} GQA/SwiGLU modules (per-slice Muon splits)",
+            flush=True,
+        )
+
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     if args.train_expert is not None:
         model.freeze_for_expert(args.train_expert, train_router=False, offload_inactive_experts=True)
@@ -3965,6 +4015,13 @@ def _main_body(
             model.activation_checkpointing_enable()
         else:
             model.gradient_checkpointing_enable()
+        ckpt_mode = str(getattr(args, "grad_checkpoint_mode", "full"))
+        if ckpt_mode != "full":
+            apply_checkpoint_mode(model, ckpt_mode)
+            print(
+                f"Activation checkpoint mode: {ckpt_mode} (op-level SAC: save GEMMs + attention, recompute elementwise)",
+                flush=True,
+            )
         if getattr(args, "grad_checkpoint_every", 1) > 1:
             kept = apply_selective_checkpoint(model, args.grad_checkpoint_every)
             print(f"Selective checkpointing: {len(kept)} blocks keep activations (every {args.grad_checkpoint_every}th)", flush=True)
@@ -4323,6 +4380,7 @@ def _main_body(
         "worker_rank": args.worker_rank,
         "world_size": args.world_size,
         "data_order": _data_order_config(args),
+        "fused_projections": bool(getattr(args, "fused_projections", False)),
     }
 
     log_failures = {"count": 0, "last_warned": float("-inf")}
@@ -4431,6 +4489,8 @@ def _main_body(
                     saved_cfg.pop(lr_key, None)
                 # States written before --grad-clip existed always clipped at 1.0.
                 saved_cfg.setdefault("grad_clip", 1.0)
+                # States written before --fused-projections existed always used unfused projections.
+                saved_cfg.setdefault("fused_projections", False)
                 current_cfg = {k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")}
                 for policy_key in RESUME_FREE_POLICY_KEYS:
                     if policy_key in saved_cfg and saved_cfg[policy_key] != current_cfg.get(policy_key):

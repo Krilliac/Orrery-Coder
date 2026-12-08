@@ -317,6 +317,13 @@ class _CheckpointTensorStore:
         h, raw_key = self._key_map[key]
         return h.get_tensor(raw_key)
 
+    def get_row_slice(self, key: str, start: int, end: int) -> torch.Tensor:
+        """Read dim-0 rows ``[start:end]`` of a 2D tensor lazily (uses safetensors slice when available)."""
+        if self._pt_dict is not None:
+            return self._pt_dict[key][start:end].contiguous()
+        h, raw_key = self._key_map[key]
+        return h.get_slice(raw_key)[start:end].contiguous()
+
     def shape(self, key: str) -> tuple[int, ...]:
         if self._pt_dict is not None:
             return tuple(int(d) for d in self._pt_dict[key].shape)
@@ -928,12 +935,29 @@ def export_orrery_to_gguf(
 
         # --- Tensors (streamed lazily so peak RAM stays small even for 9B models) ---
         # Always keep 1D norms/biases and MoE router gates in F32 for llama.cpp kernel precision
+        q_dim = num_heads * head_dim
+        kv_dim = num_kv_heads * head_dim
+
         def _add_store_tensor(gguf_name: str, store_key: str, ggml_type: int) -> None:
             writer.add_lazy_tensor(
                 gguf_name,
                 store.shape(store_key),
                 ggml_type,
                 lambda k=store_key, dt=ggml_type: _tensor_to_ggml_bytes(store.get(k), dt),
+            )
+
+        def _add_sliced_store_tensor(
+            gguf_name: str, store_key: str, start: int, end: int, ggml_type: int
+        ) -> None:
+            full_shape = store.shape(store_key)
+            slice_shape = (end - start,) + full_shape[1:]
+            writer.add_lazy_tensor(
+                gguf_name,
+                slice_shape,
+                ggml_type,
+                lambda k=store_key, s=start, e=end, dt=ggml_type: _tensor_to_ggml_bytes(
+                    store.get_row_slice(k, s, e), dt
+                ),
             )
 
         def _add_stacked_experts(gguf_name: str, keys: list[str], ggml_type: int) -> None:
@@ -946,6 +970,17 @@ def export_orrery_to_gguf(
 
             writer.add_lazy_tensor(gguf_name, stacked_shape, ggml_type, _produce)
 
+        def _add_stacked_sliced_experts(
+            gguf_name: str, keys: list[str], start: int, end: int, ggml_type: int
+        ) -> None:
+            first_shape = store.shape(keys[0])
+            stacked_shape = (len(keys), end - start) + first_shape[1:]
+
+            def _produce(ks: list[str] = keys, s: int = start, e: int = end, dt: int = ggml_type) -> bytes:
+                return b"".join(_tensor_to_ggml_bytes(store.get_row_slice(k, s, e), dt) for k in ks)
+
+            writer.add_lazy_tensor(gguf_name, stacked_shape, ggml_type, _produce)
+
         writer.add_tensor("token_embd.weight", embed_w, weight_ggml_type)
         _add_store_tensor("output_norm.weight", "model.norm.weight", GGML_TYPE_F32)
         if lm_head_w is not None:
@@ -953,9 +988,29 @@ def export_orrery_to_gguf(
 
         for il, (prefix, _) in enumerate(layers):
             _add_store_tensor(f"blk.{il}.attn_norm.weight", f"{prefix}.attn_norm.weight", GGML_TYPE_F32)
-            _add_store_tensor(f"blk.{il}.attn_q.weight", f"{prefix}.mixer.q_proj.weight", weight_ggml_type)
-            _add_store_tensor(f"blk.{il}.attn_k.weight", f"{prefix}.mixer.k_proj.weight", weight_ggml_type)
-            _add_store_tensor(f"blk.{il}.attn_v.weight", f"{prefix}.mixer.v_proj.weight", weight_ggml_type)
+            q_key = f"{prefix}.mixer.q_proj.weight"
+            k_key = f"{prefix}.mixer.k_proj.weight"
+            v_key = f"{prefix}.mixer.v_proj.weight"
+            qkv_key = f"{prefix}.mixer.qkv_proj.weight"
+            if q_key in store or k_key in store or v_key in store:
+                if qkv_key in store:
+                    raise ValueError(f"Checkpoint has both {qkv_key!r} and unfused Q/K/V keys")
+                _add_store_tensor(f"blk.{il}.attn_q.weight", q_key, weight_ggml_type)
+                _add_store_tensor(f"blk.{il}.attn_k.weight", k_key, weight_ggml_type)
+                _add_store_tensor(f"blk.{il}.attn_v.weight", v_key, weight_ggml_type)
+            elif qkv_key in store:
+                expected_qkv = (q_dim + 2 * kv_dim, hidden_size)
+                if store.shape(qkv_key) != expected_qkv:
+                    raise ValueError(f"Tensor {qkv_key!r} has shape {store.shape(qkv_key)}, expected {expected_qkv}")
+                _add_sliced_store_tensor(f"blk.{il}.attn_q.weight", qkv_key, 0, q_dim, weight_ggml_type)
+                _add_sliced_store_tensor(f"blk.{il}.attn_k.weight", qkv_key, q_dim, q_dim + kv_dim, weight_ggml_type)
+                _add_sliced_store_tensor(
+                    f"blk.{il}.attn_v.weight", qkv_key, q_dim + kv_dim, q_dim + 2 * kv_dim, weight_ggml_type
+                )
+            else:
+                _add_store_tensor(f"blk.{il}.attn_q.weight", q_key, weight_ggml_type)
+                _add_store_tensor(f"blk.{il}.attn_k.weight", k_key, weight_ggml_type)
+                _add_store_tensor(f"blk.{il}.attn_v.weight", v_key, weight_ggml_type)
             if attn_value_residual and il > 0:
                 coefficient = _read_value_lam(store, f"{prefix}.mixer.value_lam")
                 writer.add_tensor(f"blk.{il}.attn_v_residual.weight", coefficient, GGML_TYPE_F32)
@@ -965,8 +1020,25 @@ def export_orrery_to_gguf(
 
             if not is_moe:
                 _add_store_tensor(f"blk.{il}.ffn_norm.weight", f"{prefix}.ffn_norm.weight", GGML_TYPE_F32)
-                _add_store_tensor(f"blk.{il}.ffn_gate.weight", f"{prefix}.ffn.ffn.gate_proj.weight", weight_ggml_type)
-                _add_store_tensor(f"blk.{il}.ffn_up.weight", f"{prefix}.ffn.ffn.up_proj.weight", weight_ggml_type)
+                g_key = f"{prefix}.ffn.ffn.gate_proj.weight"
+                u_key = f"{prefix}.ffn.ffn.up_proj.weight"
+                gu_key = f"{prefix}.ffn.ffn.gate_up_proj.weight"
+                if g_key in store or u_key in store:
+                    if gu_key in store:
+                        raise ValueError(f"Checkpoint has both {gu_key!r} and unfused gate/up keys")
+                    _add_store_tensor(f"blk.{il}.ffn_gate.weight", g_key, weight_ggml_type)
+                    _add_store_tensor(f"blk.{il}.ffn_up.weight", u_key, weight_ggml_type)
+                elif gu_key in store:
+                    expected_gu = (2 * intermediate_size, hidden_size)
+                    if store.shape(gu_key) != expected_gu:
+                        raise ValueError(f"Tensor {gu_key!r} has shape {store.shape(gu_key)}, expected {expected_gu}")
+                    _add_sliced_store_tensor(f"blk.{il}.ffn_gate.weight", gu_key, 0, intermediate_size, weight_ggml_type)
+                    _add_sliced_store_tensor(
+                        f"blk.{il}.ffn_up.weight", gu_key, intermediate_size, 2 * intermediate_size, weight_ggml_type
+                    )
+                else:
+                    _add_store_tensor(f"blk.{il}.ffn_gate.weight", g_key, weight_ggml_type)
+                    _add_store_tensor(f"blk.{il}.ffn_up.weight", u_key, weight_ggml_type)
                 _add_store_tensor(f"blk.{il}.ffn_down.weight", f"{prefix}.ffn.ffn.down_proj.weight", weight_ggml_type)
             else:
                 _add_store_tensor(f"blk.{il}.post_attention_norm.weight", f"{prefix}.ffn_norm.weight", GGML_TYPE_F32)
@@ -978,31 +1050,58 @@ def export_orrery_to_gguf(
                     GGML_TYPE_F32,
                     lambda n=num_experts: bytes(4 * n),
                 )
-                _add_stacked_experts(
-                    f"blk.{il}.ffn_gate_exps.weight",
-                    [f"{prefix}.ffn.experts.{e}.gate_proj.weight" for e in range(num_experts)],
-                    weight_ggml_type,
-                )
-                _add_stacked_experts(
-                    f"blk.{il}.ffn_up_exps.weight",
-                    [f"{prefix}.ffn.experts.{e}.up_proj.weight" for e in range(num_experts)],
-                    weight_ggml_type,
-                )
+                exp_g_keys = [f"{prefix}.ffn.experts.{e}.gate_proj.weight" for e in range(num_experts)]
+                exp_u_keys = [f"{prefix}.ffn.experts.{e}.up_proj.weight" for e in range(num_experts)]
+                exp_gu_keys = [f"{prefix}.ffn.experts.{e}.gate_up_proj.weight" for e in range(num_experts)]
+                if any(k in store for k in exp_g_keys) or any(k in store for k in exp_u_keys):
+                    if any(k in store for k in exp_gu_keys):
+                        raise ValueError(f"Checkpoint has both fused and unfused MoE expert gate/up keys at {prefix!r}")
+                    _add_stacked_experts(f"blk.{il}.ffn_gate_exps.weight", exp_g_keys, weight_ggml_type)
+                    _add_stacked_experts(f"blk.{il}.ffn_up_exps.weight", exp_u_keys, weight_ggml_type)
+                elif exp_gu_keys[0] in store:
+                    expected_egu = (2 * intermediate_size, hidden_size)
+                    for k in exp_gu_keys:
+                        if store.shape(k) != expected_egu:
+                            raise ValueError(f"Tensor {k!r} has shape {store.shape(k)}, expected {expected_egu}")
+                    _add_stacked_sliced_experts(
+                        f"blk.{il}.ffn_gate_exps.weight", exp_gu_keys, 0, intermediate_size, weight_ggml_type
+                    )
+                    _add_stacked_sliced_experts(
+                        f"blk.{il}.ffn_up_exps.weight",
+                        exp_gu_keys,
+                        intermediate_size,
+                        2 * intermediate_size,
+                        weight_ggml_type,
+                    )
+                else:
+                    _add_stacked_experts(f"blk.{il}.ffn_gate_exps.weight", exp_g_keys, weight_ggml_type)
+                    _add_stacked_experts(f"blk.{il}.ffn_up_exps.weight", exp_u_keys, weight_ggml_type)
                 _add_stacked_experts(
                     f"blk.{il}.ffn_down_exps.weight",
                     [f"{prefix}.ffn.experts.{e}.down_proj.weight" for e in range(num_experts)],
                     weight_ggml_type,
                 )
-                _add_store_tensor(
-                    f"blk.{il}.ffn_gate_shexp.weight",
-                    f"{prefix}.ffn.shared_expert.gate_proj.weight",
-                    weight_ggml_type,
-                )
-                _add_store_tensor(
-                    f"blk.{il}.ffn_up_shexp.weight",
-                    f"{prefix}.ffn.shared_expert.up_proj.weight",
-                    weight_ggml_type,
-                )
+                sh_g_key = f"{prefix}.ffn.shared_expert.gate_proj.weight"
+                sh_u_key = f"{prefix}.ffn.shared_expert.up_proj.weight"
+                sh_gu_key = f"{prefix}.ffn.shared_expert.gate_up_proj.weight"
+                if sh_g_key in store or sh_u_key in store:
+                    if sh_gu_key in store:
+                        raise ValueError(f"Checkpoint has both {sh_gu_key!r} and unfused shared_expert gate/up keys")
+                    _add_store_tensor(f"blk.{il}.ffn_gate_shexp.weight", sh_g_key, weight_ggml_type)
+                    _add_store_tensor(f"blk.{il}.ffn_up_shexp.weight", sh_u_key, weight_ggml_type)
+                elif sh_gu_key in store:
+                    expected_sgu = (2 * shared_ff, hidden_size)
+                    if store.shape(sh_gu_key) != expected_sgu:
+                        raise ValueError(
+                            f"Tensor {sh_gu_key!r} has shape {store.shape(sh_gu_key)}, expected {expected_sgu}"
+                        )
+                    _add_sliced_store_tensor(f"blk.{il}.ffn_gate_shexp.weight", sh_gu_key, 0, shared_ff, weight_ggml_type)
+                    _add_sliced_store_tensor(
+                        f"blk.{il}.ffn_up_shexp.weight", sh_gu_key, shared_ff, 2 * shared_ff, weight_ggml_type
+                    )
+                else:
+                    _add_store_tensor(f"blk.{il}.ffn_gate_shexp.weight", sh_g_key, weight_ggml_type)
+                    _add_store_tensor(f"blk.{il}.ffn_up_shexp.weight", sh_u_key, weight_ggml_type)
                 _add_store_tensor(
                     f"blk.{il}.ffn_down_shexp.weight",
                     f"{prefix}.ffn.shared_expert.down_proj.weight",
