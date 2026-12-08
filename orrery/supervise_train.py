@@ -12,9 +12,10 @@ checkpoint) in the command.
 Lineage is train_lm's decision, never the supervisor's. Every launch passes ``--resume-state latest``: train_lm resumes
 the state its ``latest.json`` names, or refuses (exit 78) when there is nothing it can identify; it never starts fresh
 from a stored command. The supervisor reads no state file and keeps nothing on disk about earlier launches. The child
-command must not contain ``--resume-state`` or ``--new-run`` (nor an abbreviation train_lm would accept): the
-supervisor refuses it with exit 2. The only other launches are one-shots, given on the command line of an interactive
-supervisor:
+command must not contain ``--resume-state`` or ``--new-run`` (nor an abbreviation train_lm would accept), and the
+watched path flags (``--out``, ``--state-path``, ``--metrics-jsonl``, ``--wall-deadline-file``) must be spelt in full
+and given at most once: the supervisor refuses any other form with exit 2. The only other launches are one-shots, given
+on the command line of an interactive supervisor:
   --start-fresh     the first launch runs the command as given (a new run; train_lm's own refusal of a new run into a
                     state directory that already holds states applies, exit 78);
   --start-from X    the first launch adds ``--resume-state X`` (a state file or run directory: a rollback in the same
@@ -45,7 +46,7 @@ Exit codes:
              The lock is an operating-system lock (a byte-range lock on Windows, flock elsewhere) held for the
              supervisor's lifetime and released by the OS however the process dies; the pid inside is for the message.
     74       the out dir or state directory did not appear within the mount wait, could not be created for a one-shot,
-             or vanished at the disk check.
+             or vanished before locking or at the disk check.
     75       stopped early: the child exited 0 but its run_end says stopped_by_signal or stopped_by_clock (an operator's
              stop or a deliberate time box is not fought), or the child's ``--wall-deadline-file`` holds an epoch that
              has already passed (the child would stop at once). Remove or rewrite that file, then run it again.
@@ -123,7 +124,6 @@ EXIT_LINEAGE_REFUSED = 78  # copy of train_lm.LINEAGE_REFUSED_EXIT_CODE (torch-f
 EXIT_TOKS_COLLAPSE = 87
 EXIT_INTERRUPTED = 130
 
-NO_RESTART_CODES = {EXIT_DONE, EXIT_USAGE, EXIT_LINEAGE_REFUSED, EXIT_TOKS_COLLAPSE}
 WINDOW_SECONDS = 24 * 3600.0
 DEFAULT_BACKOFF_INITIAL = 30.0
 DEFAULT_BACKOFF_MAX = 900.0
@@ -141,9 +141,23 @@ LATEST_JSON_NAME = "latest.json"  # copy of orrery.checkpointing.LATEST_JSON_NAM
 # unique prefixes, so an abbreviation as short as the shortest unique one counts too (``--resume`` itself is the
 # separate HF-checkpoint flag and stays allowed).
 _LINEAGE_FLAGS = (("--resume-state", len("--resume-")), ("--new-run", len("--ne")))
+# Child flags whose values the supervisor reads (out dir, state path, metrics log, deadline file). train_lm's argparse
+# accepts unique prefixes and last-wins repeats, while the supervisor reads only the full spelling once: refusing
+# abbreviated or repeated forms guarantees both sides watch the same paths.
+_WATCHED_FLAGS = (
+    ("--out", len("--ou")),
+    ("--state-path", len("--sta")),
+    ("--metrics-jsonl", len("--me")),
+    ("--wall-deadline-file", len("--wall-deadline-f")),
+)
+_WATCHED_FLAG_MINLEN = dict(_WATCHED_FLAGS)
 FORBIDDEN_FLAGS_MESSAGE = (
     "the supervisor adds `--resume-state latest` itself; use `--start-fresh` or `--start-from X` for the first launch; "
     "for a new run next to old states use a new `--out`"
+)
+WATCHED_FLAGS_MESSAGE = (
+    "spell --out, --state-path, --metrics-jsonl and --wall-deadline-file in full and pass each at most once "
+    "so the supervisor watches the same paths as train_lm"
 )
 ONESHOT_UNCONFIRMED_REASON = (
     "the one-shot launch ended before latest.json named its run; restarting with --resume-state latest could continue a "
@@ -158,23 +172,65 @@ def backoff_delay(streak: int, initial: float = DEFAULT_BACKOFF_INITIAL, maximum
     return float(min(maximum, initial * (2 ** min(max(0, streak), 60))))
 
 
-def out_dir_from_command(cmd: Sequence[str]) -> Path | None:
-    """The value of ``--out`` (``--out X`` or ``--out=X``) in a train_lm command, or None."""
-    for i, tok in enumerate(cmd):
-        if tok == "--out" and i + 1 < len(cmd):
-            return Path(cmd[i + 1])
-        if tok.startswith("--out="):
-            return Path(tok[len("--out="):])
+def _match_watched_flag(tok: str) -> tuple[str, bool] | None:
+    """If ``tok`` sets a watched flag (full spelling or unique prefix), return ``(canonical_flag, is_abbreviated)``."""
+    name = tok.split("=", 1)[0]
+    if not name.startswith("--"):
+        return None
+    for flag, shortest in _WATCHED_FLAGS:
+        if name == flag:
+            return flag, False
+        if len(name) >= shortest and flag.startswith(name):
+            return flag, True
     return None
+
+
+def watched_flag_errors(cmd: Sequence[str]) -> list[str]:
+    """Problems with watched child flags (``--out``, ``--state-path``, ``--metrics-jsonl``, ``--wall-deadline-file``):
+    any unique-prefix abbreviation train_lm would accept, or any flag given more than once. Empty when unambiguous."""
+    abbreviated: list[str] = []
+    counts: dict[str, int] = {}
+    for tok in cmd:
+        hit = _match_watched_flag(tok)
+        if hit is None:
+            continue
+        flag, is_abbrev = hit
+        counts[flag] = counts.get(flag, 0) + 1
+        if is_abbrev:
+            abbreviated.append(f"{tok} (abbreviates {flag})")
+    errors = list(abbreviated)
+    for flag, _shortest in _WATCHED_FLAGS:
+        if counts.get(flag, 0) > 1:
+            errors.append(f"{flag} (repeated {counts[flag]} times)")
+    return errors
 
 
 def _flag_value(cmd: Sequence[str], flag: str) -> str | None:
+    shortest = _WATCHED_FLAG_MINLEN.get(flag)
+    values: list[str | None] = []
     for i, tok in enumerate(cmd):
-        if tok == flag and i + 1 < len(cmd):
-            return cmd[i + 1]
-        if tok.startswith(flag + "="):
-            return tok[len(flag) + 1:]
-    return None
+        name = tok.split("=", 1)[0]
+        if name == flag:
+            if "=" in tok:
+                values.append(tok.split("=", 1)[1])
+            elif i + 1 < len(cmd):
+                values.append(cmd[i + 1])
+            else:
+                values.append(None)
+        elif shortest is not None and name.startswith("--") and len(name) >= shortest and flag.startswith(name):
+            raise ValueError(f"abbreviated child flag {tok!r} matches {flag}; {WATCHED_FLAGS_MESSAGE}")
+    if len(values) > 1:
+        raise ValueError(f"repeated child flag {flag} ({len(values)} times); {WATCHED_FLAGS_MESSAGE}")
+    return values[0] if values else None
+
+
+def out_dir_from_command(cmd: Sequence[str]) -> Path | None:
+    """The value of ``--out`` (``--out X`` or ``--out=X``) in a train_lm command, or None.
+
+    Raises ``ValueError`` if ``--out`` is abbreviated or repeated.
+    """
+    given = _flag_value(cmd, "--out")
+    return Path(given) if given is not None else None
 
 
 def state_path_from_command(cmd: Sequence[str], out_dir: Path) -> Path:
@@ -405,13 +461,15 @@ class RunLock:
 
     LOCK_OFFSET = 1 << 20
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, create_parent: bool = True) -> None:
         self.path = path
+        self.create_parent = bool(create_parent)
         self._fd: int | None = None
 
     def acquire(self) -> int | None:
         """None when acquired; else the pid written by the current holder (0 when unreadable). OSError: not openable."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.create_parent:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT)  # non-inheritable by default (PEP 446)
         try:
             if os.name == "nt":
@@ -516,15 +574,26 @@ class Supervisor:
         self.grace_seconds = grace_seconds
         self.healthy_seconds = healthy_seconds
         self._spawn = spawn if spawn is not None else _spawn
-        self.state_path = state_path if state_path is not None else state_path_from_command(self.cmd, out_dir)
-        self.metrics_path = metrics_path if metrics_path is not None else metrics_path_from_command(self.cmd, out_dir)
-        self.lock_path = out_dir / LOCK_NAME
-        self._lock = RunLock(self.lock_path)
-        self.use_job_object = use_job_object
-        self.job: KillOnCloseJob | None = None
         self.start_fresh = bool(start_fresh)
         self.start_from = start_from
         self.mount_wait_seconds = float(mount_wait_seconds)
+        bad_watched = watched_flag_errors(self.cmd)
+        if state_path is not None:
+            self.state_path = state_path
+        elif bad_watched:
+            self.state_path = out_dir / "training_state.pt"
+        else:
+            self.state_path = state_path_from_command(self.cmd, out_dir)
+        if metrics_path is not None:
+            self.metrics_path = metrics_path
+        elif bad_watched:
+            self.metrics_path = out_dir / "metrics.jsonl"
+        else:
+            self.metrics_path = metrics_path_from_command(self.cmd, out_dir)
+        self.lock_path = out_dir / LOCK_NAME
+        self._lock = RunLock(self.lock_path, create_parent=self.oneshot_mode)
+        self.use_job_object = use_job_object
+        self.job: KillOnCloseJob | None = None
         self._oneshot: str | None = None  # "start-fresh" / "start-from" while the one-shot child is unconfirmed
         self._oneshot_run_id: str | None = None
         self._metrics_offset = 0
@@ -675,6 +744,14 @@ class Supervisor:
         if bad:
             self.log("stopped", reason=f"the child command contains {' '.join(bad)}: {FORBIDDEN_FLAGS_MESSAGE}", forbidden=bad)
             return EXIT_USAGE
+        bad_watched = watched_flag_errors(self.cmd)
+        if bad_watched:
+            self.log(
+                "stopped",
+                reason=f"the child command has ambiguous watched flags ({', '.join(bad_watched)}): {WATCHED_FLAGS_MESSAGE}",
+                ambiguous_flags=bad_watched,
+            )
+            return EXIT_USAGE
         if self.oneshot_mode:
             try:
                 self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -689,6 +766,14 @@ class Supervisor:
         try:
             holder = self._lock.acquire()
         except OSError as exc:
+            if not self.oneshot_mode and not _is_dir(self.out_dir):
+                self.log(
+                    "stopped",
+                    reason=f"the out dir {self.out_dir} disappeared before the lock could be acquired ({exc}). "
+                    "Nothing was started and nothing was created.",
+                    lock=str(self.lock_path),
+                )
+                return EXIT_STATE_DIR_MISSING
             self.log("stopped", reason=f"cannot open or lock {self.lock_path}: {exc}", lock=str(self.lock_path))
             return EXIT_LOCK_ERROR
         if holder is not None:
@@ -895,6 +980,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     bad = forbidden_child_flags(child)
     if bad:
         parser.error(f"the child command contains {' '.join(bad)}: {FORBIDDEN_FLAGS_MESSAGE}")
+    bad_watched = watched_flag_errors(child)
+    if bad_watched:
+        parser.error(
+            f"the child command has ambiguous watched flags ({', '.join(bad_watched)}): {WATCHED_FLAGS_MESSAGE}"
+        )
     out_dir = args.out_dir if args.out_dir is not None else out_dir_from_command(child)
     if out_dir is None:
         parser.error("cannot find the run's out dir: pass --out-dir or put --out in the child command")

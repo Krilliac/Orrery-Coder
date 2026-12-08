@@ -162,6 +162,90 @@ def test_forbidden_child_flags_finds_every_lineage_flag_and_their_abbreviations(
     assert st.forbidden_child_flags(["py", "--resume-st", "latest", "--new-r"]) == ["--resume-st", "--new-r"]
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ("--ou", "X"),
+        ("--ou=X",),
+        ("--sta", "S/a.pt"),
+        ("--state-p=S/a.pt",),
+        ("--me", "M.jsonl"),
+        ("--metrics-j=M.jsonl",),
+        ("--wall-deadline-f", "D.txt"),
+        ("--wall-deadline-fil=D.txt",),
+    ],
+)
+def test_abbreviated_watched_child_flags_are_refused(harness, capsys, bad):
+    rc, events = harness.run([0], extra_cmd=bad)
+    assert rc == st.EXIT_USAGE and not _starts(events)
+    assert events[-1]["event"] == "stopped"
+    with pytest.raises(SystemExit) as exc:
+        st.main(["--out-dir", str(harness.out), "--", sys.executable, "-c", "pass", *bad])
+    assert exc.value.code == 2 and capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ("--out", "A", "--out", "B"),
+        ("--out=A", "--out=B"),
+        ("--out", "A", "--out=B"),
+        ("--state-path", "A.pt", "--state-path", "B.pt"),
+        ("--state-path=A.pt", "--state-path", "B.pt"),
+        ("--metrics-jsonl", "A.jsonl", "--metrics-jsonl=B.jsonl"),
+        ("--wall-deadline-file", "A.txt", "--wall-deadline-file", "B.txt"),
+    ],
+)
+def test_repeated_watched_child_flags_are_refused(harness, capsys, bad):
+    rc, events = harness.run([0], extra_cmd=bad)
+    assert rc == st.EXIT_USAGE and not _starts(events)
+    assert events[-1]["event"] == "stopped"
+    with pytest.raises(SystemExit) as exc:
+        st.main(["--out-dir", str(harness.out), "--", sys.executable, "-c", "pass", *bad])
+    assert exc.value.code == 2 and capsys.readouterr().err
+
+
+def test_flag_extractors_refuse_abbreviated_or_repeated_watched_flags(tmp_path):
+    out = tmp_path / "o"
+    # Sibling flags sharing prefixes stay allowed.
+    ok_cmd = ["py", "--optimizer", "muon", "--steps", "10", "--min-lr-ratio", "0.1", "--wall-deadline-epoch", "999999"]
+    assert st.out_dir_from_command(ok_cmd) is None
+    assert st.state_path_from_command(ok_cmd, out) == out / "training_state.pt"
+    assert st.metrics_path_from_command(ok_cmd, out) == out / "metrics.jsonl"
+    assert st.deadline_file_passed(ok_cmd, 0.0) is None
+
+    for bad_out in (["py", "--ou", "R"], ["py", "--ou=R"], ["py", "--out", "A", "--out", "B"], ["py", "--out=A", "--out", "B"]):
+        with pytest.raises(ValueError):
+            st.out_dir_from_command(bad_out)
+    for bad_state in (["py", "--sta", "S/a.pt"], ["py", "--state-p=S/a.pt"], ["py", "--state-path", "a.pt", "--state-path=b.pt"]):
+        with pytest.raises(ValueError):
+            st.state_path_from_command(bad_state, out)
+    for bad_metrics in (["py", "--me", "M.jsonl"], ["py", "--metrics-j=M.jsonl"], ["py", "--metrics-jsonl=a", "--metrics-jsonl=b"]):
+        with pytest.raises(ValueError):
+            st.metrics_path_from_command(bad_metrics, out)
+    for bad_deadline in (["py", "--wall-deadline-f", "d.txt"], ["py", "--wall-deadline-file", "a", "--wall-deadline-file=b"]):
+        with pytest.raises(ValueError):
+            st.deadline_file_passed(bad_deadline, 0.0)
+
+
+def test_watched_and_lineage_flag_prefixes_match_train_lm_ast():
+    assert hasattr(st, "_WATCHED_FLAGS"), "supervise_train must declare _WATCHED_FLAGS"
+    tree = ast.parse((ROOT / "orrery" / "train_lm.py").read_text(encoding="utf-8"))
+    opts = sorted(
+        {
+            arg.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"
+            for arg in node.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--")
+        }
+    )
+    for flag, shortest in (*st._LINEAGE_FLAGS, *st._WATCHED_FLAGS):
+        assert flag in opts, f"{flag} missing from train_lm.py"
+        expected = next(k for k in range(3, len(flag) + 1) if [o for o in opts if o.startswith(flag[:k])] == [flag])
+        assert shortest == expected, f"{flag}: expected shortest unique prefix len {expected} ({flag[:expected]}), got {shortest}"
+
+
 def test_latest_run_id_reads_only_a_well_formed_latest_json(tmp_path):
     assert st.latest_run_id(tmp_path) is None
     assert st.latest_run_id(tmp_path / "missing") is None
@@ -375,6 +459,29 @@ def test_start_fresh_creates_a_missing_out_dir_and_default_mode_does_not(harness
     # default mode on a missing out dir: covered by test_dirs_that_never_appear_stop_74_and_nothing_is_created
 
 
+def test_resume_mode_lock_race_does_not_recreate_vanished_out_dir(harness, monkeypatch):
+    real_wait = st.Supervisor._wait_for_dirs
+
+    def wait_then_vanish(self):
+        res = real_wait(self)
+        if res is None and harness.out.exists():
+            harness.out.rmdir()  # out_dir vanishes between _wait_for_dirs and RunLock.acquire
+        return res
+
+    monkeypatch.setattr(st.Supervisor, "_wait_for_dirs", wait_then_vanish)
+    rc, events = harness.run([0])
+    assert rc == st.EXIT_STATE_DIR_MISSING
+    assert not _starts(events)
+    assert not harness.out.exists(), "RunLock.acquire recreated the vanished out dir in resume mode"
+    assert events[-1]["event"] == "stopped" and "disappeared" in events[-1]["reason"]
+
+    assert "create_parent" in inspect.signature(st.RunLock).parameters
+    missing = harness.tmp / "never_create"
+    with pytest.raises(FileNotFoundError):
+        st.RunLock(missing / st.LOCK_NAME, create_parent=False).acquire()
+    assert not missing.exists()
+
+
 # ---------------------------------------------------------------- 14 / 15: 78 and the deadline file
 def test_child_exit_78_is_passed_through_without_a_restart(harness):
     rc, events = harness.run([78, 0])
@@ -426,6 +533,11 @@ def test_lineage_deciding_code_is_gone():
         assert not hasattr(st, name), name
     source = Path(st.__file__).read_text(encoding="utf-8")
     assert "new_run_added" not in source and "supervisor.resume.json" not in source
+
+
+def test_unused_no_restart_codes_is_removed():
+    assert not hasattr(st, "NO_RESTART_CODES")
+    assert "NO_RESTART_CODES" not in Path(st.__file__).read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------- exit-code policy
@@ -997,3 +1109,106 @@ def test_r5_default_mode_on_an_existing_empty_out_dir_refuses_78(run_env, monkey
     log = run_env["tmp"] / "sup.jsonl"
     assert st.Supervisor(cmd, out, log, **REAL_KW).run() == st.EXIT_LINEAGE_REFUSED
     assert not (out / "runs").exists() and not (out / "latest.json").exists()
+
+
+def test_r6_default_mode_first_launch_resumes_existing_run_with_real_train_lm(run_env, monkeypatch):
+    import orrery.train_lm as train_lm
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    out = run_env["out"]
+    base = ("--save-state-every", "1", "--save-every-minutes", "0")
+    first = train_lm.main(run_env["argv"]("--steps", "3", *base))
+    assert _load_state(out / "training_state.pt")["step"] == 3
+    offset = len(_read_jsonl(out / "metrics.jsonl"))
+
+    argv = run_env["argv"]("--steps", "6", *base, "--allow-resume-mismatch")
+    cmd = [sys.executable, str(_launcher(run_env)), str(ROOT), str(run_env["tmp"] / "never.marker"), "999", *argv]
+    log = run_env["tmp"] / "sup.jsonl"
+    assert st.Supervisor(cmd, out, log, **REAL_KW).run() == 0
+    events = _log_events(log)
+    names = _names(events)
+    assert events[names.index("supervisor_start")]["mode"] == "resume"
+    starts = _starts(events)
+    assert len(starts) == 1 and starts[0]["argv"][-2:] == ["--resume-state", "latest"]
+    assert "oneshot_confirmed" not in names
+    done = events[names.index("done")]
+    assert done["attempts"] == 1 and done["step"] == 6
+    assert _load_state(out / "training_state.pt")["step"] == 6
+
+    resumed_starts = [r for r in _read_jsonl(out / "metrics.jsonl")[offset:] if r.get("event") == "run_start"]
+    assert len(resumed_starts) == 1 and resumed_starts[0]["step"] == 3
+    new_run_id = resumed_starts[0]["run_id"]
+    assert new_run_id != first["run_id"]
+    run_json = json.loads((out / "runs" / new_run_id / "run.json").read_text(encoding="utf-8"))
+    assert run_json["parent"]["run_id"] == first["run_id"] and run_json["parent"]["step"] == 3
+
+
+MIDRUN_POLL_CHILD = textwrap.dedent(
+    """
+    import json, sys, time
+    from pathlib import Path
+    out = Path(sys.argv[1])
+    sup_log = Path(sys.argv[2])
+    marker = Path(sys.argv[3])
+    counter = out / "attempts.n"
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    metrics = out / "metrics.jsonl"
+    run_id = f"midrun{n + 1}"
+    with metrics.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "run_start", "run_id": run_id}) + "\\n")
+    if n == 0:
+        (out / "latest.json").write_text(
+            json.dumps({"run_id": run_id, "path": f"runs/{run_id}/state.step000000001.pt"}),
+            encoding="utf-8",
+        )
+        deadline = time.monotonic() + 15.0
+        confirmed = False
+        while time.monotonic() < deadline:
+            if sup_log.exists():
+                for line in sup_log.read_text(encoding="utf-8").splitlines():
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if rec.get("event") == "oneshot_confirmed" and rec.get("run_id") == run_id:
+                        confirmed = True
+                        break
+            if confirmed:
+                break
+            time.sleep(0.05)
+        marker.write_text("alive_when_confirmed" if confirmed else "timed_out", encoding="utf-8")
+        sys.exit(1 if confirmed else 99)
+    with metrics.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "run_end", "step": 2, "stopped_by_signal": None, "stopped_by_clock": False}) + "\\n")
+    sys.exit(0)
+    """
+)
+
+
+def test_one_shot_confirmed_while_child_is_still_running_via_periodic_poll(tmp_path):
+    out = tmp_path / "run_out"
+    log = tmp_path / "sup.jsonl"
+    marker = tmp_path / "midrun.marker"
+    child = tmp_path / "midrun_child.py"
+    child.write_text(MIDRUN_POLL_CHILD, encoding="utf-8")
+    sup = st.Supervisor(
+        [sys.executable, str(child), str(out), str(log), str(marker)],
+        out,
+        log,
+        start_from="M.pt",
+        max_restarts=3,
+        backoff_initial=0.05,
+        backoff_max=0.05,
+        min_free_bytes=0,
+        grace_seconds=10,
+        use_job_object=False,
+    )
+    assert sup.run() == 0
+    assert marker.read_text(encoding="utf-8") == "alive_when_confirmed"
+    events = _log_events(log)
+    names = _names(events)
+    assert names.count("oneshot_confirmed") == 1
+    assert names.index("oneshot_confirmed") < names.index("child_exit")
+    assert events[names.index("oneshot_confirmed")]["run_id"] == "midrun1"
+    assert [s["argv"][-2:] for s in _starts(events)] == [["--resume-state", "M.pt"], ["--resume-state", "latest"]]

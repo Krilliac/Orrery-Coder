@@ -113,6 +113,36 @@ def test_l3_a_failed_resume_time_pointer_update_stops_the_run_before_run_start(r
     assert aborts and "boom" in aborts[-1]["error"]
 
 
+def test_l3b_resume_time_pointer_failure_does_not_claim_training_continues(run_env, monkeypatch, capsys):
+    """When real point_latest_at fails at resume time, the fatal path must not print 'Training continues'."""
+    from orrery.tests.test_review_fixes import _rotator_env
+
+    out = run_env["out"]
+    base = ("--steps", "4", "--save-state-every", "1", "--keep-last", "10")
+    first = train_lm.main(run_env["argv"](*base))
+    step2 = out / "runs" / first["run_id"] / "state.step000000002.pt"
+    assert step2.is_file()
+    capsys.readouterr()
+
+    def deny_link(src, dst):
+        raise PermissionError(13, "sharing violation (simulated)")
+
+    monkeypatch.setattr(checkpointing.CheckpointRotator, "_link_or_copy", staticmethod(deny_link))
+    with pytest.raises(RuntimeError, match="stopping before training"):
+        train_lm.main(run_env["argv"](*base, "--resume-state", str(step2)))
+    resume_out = capsys.readouterr().out
+    assert "could not point" in resume_out
+    assert "Training continues" not in resume_out
+
+    # Periodic save still continues after a pointer failure and prints that training continues.
+    state_path, common = _rotator_env(run_env["tmp"] / "periodic")
+    rot = checkpointing.CheckpointRotator(state_path, keep_last=2)
+    info = rot.save(step=1, tokens_seen=1, **common)
+    assert "PermissionError" in info["latest_error"]
+    periodic_out = capsys.readouterr().out
+    assert "could not point" in periodic_out and "Training continues" in periodic_out
+
+
 @pytest.mark.parametrize("layout", ["hard_link", "copy", "out_of_root_parent"])
 def test_l4_latest_resolves_to_the_resumed_state_once_run_start_is_logged(run_env, monkeypatch, layout):
     out = run_env["out"]
