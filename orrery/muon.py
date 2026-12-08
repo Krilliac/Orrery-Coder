@@ -291,6 +291,34 @@ def _timing_sync(enabled: bool) -> None:
         torch.cuda.synchronize()
 
 
+def _resolve_muon_split_sizes(p: torch.nn.Parameter, group: dict[str, Any]) -> tuple[int, ...] | None:
+    """Return explicit dim-0 split sizes for a fused 2D parameter, or ``None`` for an unsplit parameter.
+
+    ``p._muon_split_sizes`` takes precedence over ``p._muon_split_dim0`` / ``group["split_dim0"]`` so unequal
+    fused projections (such as GQA ``qkv_proj`` with ``(q_dim, kv_dim, kv_dim)``) orthogonalise and scale each
+    logical matrix independently even when ``sum(sizes)`` happens to be divisible by 3.
+    """
+    if p.ndim != 2:
+        return None
+    raw_sizes = getattr(p, "_muon_split_sizes", None)
+    if raw_sizes is not None:
+        sizes = tuple(int(s) for s in raw_sizes)
+        if not sizes or any(s <= 0 for s in sizes) or sum(sizes) != p.shape[0]:
+            raise ValueError(
+                f"Invalid _muon_split_sizes={raw_sizes!r} for parameter of shape {tuple(p.shape)}: "
+                f"sizes must be positive ints summing to dim 0 ({p.shape[0]})."
+            )
+        return sizes if len(sizes) > 1 else None
+    split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
+    if split_n > 1 and p.shape[0] % split_n == 0:
+        return (p.shape[0] // split_n,) * split_n
+    return None
+
+
+def _is_contiguous_slices(slices: tuple[tuple[int, int], ...]) -> bool:
+    return all(slices[i + 1][0] == slices[i][0] + slices[i][1] for i in range(len(slices) - 1))
+
+
 def _find_engram_module(model: torch.nn.Module) -> Any:
     raw = getattr(model, "_orig_mod", model)
     inner = getattr(raw, "model", raw)
@@ -791,6 +819,16 @@ class HybridMuonAdamW(Optimizer):
         embed_params: list[torch.nn.Parameter] = []
         head_params: list[torch.nn.Parameter] = []
         seen: set[int] = set()
+        # Preserve fused projection split sizes even if a wrapper (e.g. FP8 Linear) swapped the Parameter object.
+        split_meta_by_id: dict[int, tuple[int, ...]] = {}
+        for mod in model.modules():
+            if getattr(mod, "fused_projections", False):
+                qkv_m = getattr(mod, "qkv_proj", None)
+                if qkv_m is not None and getattr(qkv_m, "weight", None) is not None and hasattr(mod, "_qkv_split_sizes"):
+                    split_meta_by_id[id(qkv_m.weight)] = tuple(mod._qkv_split_sizes)
+                gu_m = getattr(mod, "gate_up_proj", None)
+                if gu_m is not None and getattr(gu_m, "weight", None) is not None and hasattr(mod, "_gate_up_split_sizes"):
+                    split_meta_by_id[id(gu_m.weight)] = tuple(mod._gate_up_split_sizes)
         # the input embedding table by identity (a name match on "embed" would also take model.value_embeds.*)
         in_emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
         input_embed_id = id(in_emb.weight) if in_emb is not None and getattr(in_emb, "weight", None) is not None else None
@@ -813,8 +851,13 @@ class HybridMuonAdamW(Optimizer):
                 and "beta_proj" not in lname
                 and min(p.shape) >= 32
             ):
-                if "qkv_proj" in lname and p.shape[0] % 3 == 0:
-                    p._muon_split_dim0 = 3
+                if getattr(p, "_muon_split_sizes", None) is None and id(p) in split_meta_by_id:
+                    p._muon_split_sizes = split_meta_by_id[id(p)]
+                if getattr(p, "_muon_split_sizes", None) is None:
+                    if "qkv_proj" in lname and p.shape[0] % 3 == 0:
+                        p._muon_split_dim0 = 3
+                    elif "gate_up_proj" in lname and p.shape[0] % 2 == 0:
+                        p._muon_split_dim0 = 2
                 muon_params.append(p)
             elif p.ndim >= 2 and "embed" not in lname and "lm_head" not in lname:
                 adam_decay.append(p)
@@ -1092,6 +1135,16 @@ class HybridMuonAdamW(Optimizer):
             st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=self.state_dtype, device=p.device)
         return list(st["normuon_v"].chunk(split_n, dim=0)) if split_n > 1 else [st["normuon_v"]]
 
+    def _normuon_views_for_slices(
+        self, p: torch.nn.Parameter, slices: tuple[tuple[int, int], ...] | list[tuple[int, int]]
+    ) -> list[torch.Tensor]:
+        """Mutable ``[length, 1]`` second-moment views for dim-0 ``(start, length)`` slices of ``p``."""
+        st = self.state[p]
+        if "normuon_v" not in st:
+            st["normuon_v"] = torch.zeros(p.shape[0], 1, dtype=self.state_dtype, device=p.device)
+        buf = st["normuon_v"]
+        return [buf.narrow(0, start, length) for start, length in slices]
+
     def _normuon(self, orth: torch.Tensor, v_views: list[torch.Tensor]) -> torch.Tensor:
         return normuon_normalize_(orth, v_views, self.normuon_beta2, generator=self._sr_generator(orth.device))
 
@@ -1121,6 +1174,41 @@ class HybridMuonAdamW(Optimizer):
         store_state_(buf, b32, self._sr_generator(p.device))
         return update
 
+    def _momentum_update_slices(
+        self,
+        p: torch.nn.Parameter,
+        slices: tuple[tuple[int, int], ...],
+        mom: float,
+        nesterov: bool,
+    ) -> list[torch.Tensor]:
+        """Advance disjoint dim-0 slices of ``p``'s momentum buffer in place, returning per-slice updates."""
+        st = self.state[p]
+        if "momentum_buffer" not in st:
+            if self.state_dtype == torch.float32:
+                st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+            else:
+                st["momentum_buffer"] = torch.zeros(p.shape, dtype=self.state_dtype, device=p.device)
+        buf = st["momentum_buffer"]
+        grad = p.grad
+        assert grad is not None
+        updates: list[torch.Tensor] = []
+        if self.state_dtype == torch.float32:
+            for start, length in slices:
+                buf_s = buf.narrow(0, start, length)
+                g_s = grad.narrow(0, start, length).to(buf.dtype)
+                buf_s.mul_(mom).add_(g_s)
+                updates.append(g_s.add(buf_s, alpha=mom) if nesterov else buf_s)
+            return updates
+        gen = self._sr_generator(p.device)
+        for start, length in slices:
+            buf_s = buf.narrow(0, start, length)
+            g32 = grad.narrow(0, start, length).float()
+            b32 = buf_s.float()
+            b32.mul_(mom).add_(g32)
+            updates.append(g32.add(b32, alpha=mom) if nesterov else b32)
+            store_state_(buf_s, b32, gen)
+        return updates
+
     def _step_muon_group(self, group: dict[str, Any]) -> None:
         lr = group["lr"]
         wd = group["weight_decay"]
@@ -1142,63 +1230,109 @@ class HybridMuonAdamW(Optimizer):
                 if p.grad is None:
                     continue
                 update = self._momentum_update(p, p.grad, mom, nesterov)
-                split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
-                if split_n > 1 and p.ndim == 2 and p.shape[0] % split_n == 0:
-                    sub_rows = p.shape[0] // split_n
+                split_sizes = _resolve_muon_split_sizes(p, group)
+                if split_sizes is not None:
+                    all_equal = len(set(split_sizes)) == 1
+                    raw_chunks = update.chunk(len(split_sizes), dim=0) if all_equal else update.split(split_sizes, dim=0)
                     chunks = [
                         newton_schulz_5(chunk, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
-                        for chunk in update.chunk(split_n, dim=0)
+                        for chunk in raw_chunks
                     ]
-                    if self.normuon:
-                        chunks = list(
-                            self._normuon(torch.stack(chunks, dim=0), self._normuon_views(p, split_n)).unbind(0)
-                        )
-                    orth = torch.cat(chunks, dim=0)
-                    scale = 0.2 * math.sqrt(max(sub_rows, p.shape[1]))
+                    if all_equal:
+                        if self.normuon:
+                            chunks = list(
+                                self._normuon(
+                                    torch.stack(chunks, dim=0), self._normuon_views(p, len(split_sizes))
+                                ).unbind(0)
+                            )
+                        orth = torch.cat(chunks, dim=0)
+                        scale = 0.2 * math.sqrt(max(split_sizes[0], p.shape[1]))
+                        if wd != 0.0:
+                            if self.cautious_wd:
+                                _cautious_decay_(p, orth, lr * wd)
+                            else:
+                                p.mul_(1.0 - lr * wd)
+                        p.add_(orth.to(p.dtype), alpha=-lr * scale)
+                    else:
+                        offsets: list[tuple[int, int]] = []
+                        pos = 0
+                        for sz in split_sizes:
+                            offsets.append((pos, sz))
+                            pos += sz
+                        if self.normuon:
+                            v_views = self._normuon_views_for_slices(p, offsets)
+                            chunks = [
+                                self._normuon(ch.unsqueeze(0), [vv])[0] for ch, vv in zip(chunks, v_views)
+                            ]
+                        for (start, sz), ch in zip(offsets, chunks):
+                            p_view = p.narrow(0, start, sz)
+                            scale = 0.2 * math.sqrt(max(sz, p.shape[1]))
+                            if wd != 0.0:
+                                if self.cautious_wd:
+                                    _cautious_decay_(p_view, ch, lr * wd)
+                                else:
+                                    p_view.mul_(1.0 - lr * wd)
+                            p_view.add_(ch.to(p.dtype), alpha=-lr * scale)
                 else:
                     orth = newton_schulz_5(update, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
                     if self.normuon:
                         orth = self._normuon(orth.unsqueeze(0), self._normuon_views(p, 1))[0]
                     scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
-                if wd != 0.0:
-                    if self.cautious_wd:
-                        _cautious_decay_(p, orth, lr * wd)
-                    else:
-                        p.mul_(1.0 - lr * wd)
-                p.add_(orth.to(p.dtype), alpha=-lr * scale)
+                    if wd != 0.0:
+                        if self.cautious_wd:
+                            _cautious_decay_(p, orth, lr * wd)
+                        else:
+                            p.mul_(1.0 - lr * wd)
+                    p.add_(orth.to(p.dtype), alpha=-lr * scale)
             return
 
-        # Shape-batched Muon: split fused projections (e.g. qkv_proj -> Q, K, V) and batch NS5 by chunk shape.
-        # Memory: only the cheap (parameter, split) membership is collected up front. Each shape bucket then computes
-        # its own momentum updates, stacks them, runs NS5 (+ NorMuon), applies the weight update and drops every
-        # transient before the next bucket starts, so the peak extra memory is one bucket's updates + stacked copy +
-        # NS output, not a copy of every Muon parameter. (The momentum update is always fp32: fp32 state updates in
-        # fp32, bf16 state is advanced in an fp32 temporary.) With bf16 state the stochastic-rounding draws are now
-        # taken bucket by bucket instead of all up front: still deterministic and resumable, a different stream order
-        # than before this change.
-        buckets: dict[tuple[torch.device, torch.dtype, int, int], list[tuple[torch.nn.Parameter, int]]] = defaultdict(list)
+        # Shape-batched Muon: split fused projections (e.g. qkv_proj -> Q, K, V; gate_up_proj -> gate, up) and batch
+        # NS5 by chunk shape. Unequal slices (such as GQA Q vs K/V) land in their own shape buckets, advance only
+        # their own disjoint slice of momentum_buffer and normuon_v, and apply each shape's exact Moonlight scale.
+        # Each member tuple is (param, tuple_of_(start, length)_slices, whole_param_bool).
+        buckets: dict[
+            tuple[torch.device, torch.dtype, int, int],
+            list[tuple[torch.nn.Parameter, tuple[tuple[int, int], ...], bool]],
+        ] = defaultdict(list)
         for p in group["params"]:
             if p.grad is None:
                 continue
-            split_n = int(getattr(p, "_muon_split_dim0", group.get("split_dim0", 1)))
-            if split_n > 1 and p.ndim == 2 and p.shape[0] % split_n == 0:
-                key = (p.device, p.dtype, p.shape[0] // split_n, p.shape[1])
-            else:
-                split_n = 1
+            split_sizes = _resolve_muon_split_sizes(p, group)
+            if split_sizes is None:
                 key = (p.device, p.dtype, p.shape[0], p.shape[1])
-            buckets[key].append((p, split_n))
+                buckets[key].append((p, ((0, p.shape[0]),), True))
+            elif len(set(split_sizes)) == 1:
+                sub_rows = split_sizes[0]
+                slices = tuple((i * sub_rows, sub_rows) for i in range(len(split_sizes)))
+                key = (p.device, p.dtype, sub_rows, p.shape[1])
+                buckets[key].append((p, slices, True))
+            else:
+                by_rows: dict[int, list[tuple[int, int]]] = defaultdict(list)
+                pos = 0
+                for sz in split_sizes:
+                    by_rows[sz].append((pos, sz))
+                    pos += sz
+                for sub_rows, row_slices in by_rows.items():
+                    key = (p.device, p.dtype, sub_rows, p.shape[1])
+                    buckets[key].append((p, tuple(row_slices), False))
 
         # Optional cap on the matrices stacked per NS call: a shape bucket becomes several consecutive calls, each at
-        # most ns_bucket_bytes of fp32 update (a parameter is atomic). Same math per matrix, bounded transient.
-        sub_buckets: list[tuple[tuple[torch.device, torch.dtype, int, int], list[tuple[torch.nn.Parameter, int]]]] = []
+        # most ns_bucket_bytes of fp32 update (a member entry is atomic). Same math per matrix, bounded transient.
+        sub_buckets: list[
+            tuple[
+                tuple[torch.device, torch.dtype, int, int],
+                list[tuple[torch.nn.Parameter, tuple[tuple[int, int], ...], bool]],
+            ]
+        ] = []
         for key, all_members in buckets.items():
             if self.ns_bucket_bytes is None:
                 sub_buckets.append((key, all_members))
                 continue
-            cur: list[tuple[torch.nn.Parameter, int]] = []
+            cur: list[tuple[torch.nn.Parameter, tuple[tuple[int, int], ...], bool]] = []
             cur_bytes = 0
             for member in all_members:
-                nbytes = member[0].numel() * 4
+                p_m, slices_m, _ = member
+                nbytes = sum(ln for _, ln in slices_m) * p_m.shape[1] * 4
                 if cur and cur_bytes + nbytes > self.ns_bucket_bytes:
                     sub_buckets.append((key, cur))
                     cur, cur_bytes = [], 0
@@ -1212,15 +1346,20 @@ class HybridMuonAdamW(Optimizer):
             scale = 0.2 * math.sqrt(max(sub_rows, n_cols))
             chunk_list: list[torch.Tensor] = []
             views: list[torch.Tensor] = []
-            for p, split_n in members:
-                update = self._momentum_update(p, p.grad, mom, nesterov)
-                if split_n > 1:
-                    chunk_list.extend(update.chunk(split_n, dim=0))
+            for p, slices, whole_param in members:
+                if whole_param:
+                    update = self._momentum_update(p, p.grad, mom, nesterov)
+                    if len(slices) > 1:
+                        chunk_list.extend(update.chunk(len(slices), dim=0))
+                    else:
+                        chunk_list.append(update)
+                    del update
+                    if self.normuon:
+                        views.extend(self._normuon_views(p, len(slices)))
                 else:
-                    chunk_list.append(update)
-                if self.normuon:
-                    views.extend(self._normuon_views(p, split_n))
-            del update
+                    chunk_list.extend(self._momentum_update_slices(p, slices, mom, nesterov))
+                    if self.normuon:
+                        views.extend(self._normuon_views_for_slices(p, slices))
             stacked = chunk_list[0].unsqueeze(0) if len(chunk_list) == 1 else torch.stack(chunk_list, dim=0)
             del chunk_list  # the updates are now referenced only by `stacked` (a copy, or the single update's view)
             orth_batch = newton_schulz_5_batched(stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=coeffs)
@@ -1230,13 +1369,23 @@ class HybridMuonAdamW(Optimizer):
             orth_batch = orth_batch.to(p_dtype)
             orth_chunks = orth_batch.unbind(0)
             orth_list: list[torch.Tensor] = []
-            ps: list[torch.nn.Parameter] = []
+            ps: list[torch.Tensor] = []
             pos = 0
-            for p, split_n in members:
-                parts = orth_chunks[pos : pos + split_n]
-                pos += split_n
-                orth_list.append(parts[0] if split_n == 1 else torch.cat(parts, dim=0))
-                ps.append(p)
+            for p, slices, whole_param in members:
+                n_parts = len(slices)
+                parts = orth_chunks[pos : pos + n_parts]
+                pos += n_parts
+                if whole_param:
+                    orth_list.append(parts[0] if n_parts == 1 else torch.cat(parts, dim=0))
+                    ps.append(p)
+                elif _is_contiguous_slices(slices):
+                    total_len = sum(ln for _, ln in slices)
+                    orth_list.append(parts[0] if n_parts == 1 else torch.cat(parts, dim=0))
+                    ps.append(p.narrow(0, slices[0][0], total_len))
+                else:
+                    for (start, length), part in zip(slices, parts):
+                        orth_list.append(part)
+                        ps.append(p.narrow(0, start, length))
             del orth_chunks, orth_batch
 
             if wd != 0.0 and self.cautious_wd:

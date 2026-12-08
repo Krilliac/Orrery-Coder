@@ -128,6 +128,22 @@ def load_clean_model_state_dict(
             raise ValueError(f"Duplicate canonical key in target model: {ck!r}")
         canon_to_target[ck] = tk
 
+    # Harmonise fused vs unfused projection keys before _orig_mod remapping so compiled blocks interop cleanly.
+    cfg = getattr(target, "config", None)
+    if cfg is not None:
+        target_fused = any(getattr(m, "fused_projections", False) for m in target.modules())
+        if target_fused and any(ck not in canon_to_target for ck in canonical_saved):
+            from orrery.modeling_orrery import fuse_projection_state_dict
+
+            canonical_saved = fuse_projection_state_dict(canonical_saved, cfg)
+        elif not target_fused and any(
+            ck not in canon_to_target and (ck.endswith(".gate_up_proj.weight") or ck.endswith(".mixer.qkv_proj.weight"))
+            for ck in canonical_saved
+        ):
+            from orrery.modeling_orrery import unfuse_projection_state_dict
+
+            canonical_saved = unfuse_projection_state_dict(canonical_saved, cfg)
+
     remapped: dict[str, torch.Tensor] = {}
     for ck, tensor in canonical_saved.items():
         tk = canon_to_target.get(ck, ck)

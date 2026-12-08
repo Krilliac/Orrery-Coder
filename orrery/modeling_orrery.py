@@ -15,6 +15,7 @@ import hashlib
 import importlib
 import importlib.util
 import itertools
+import json
 import logging
 import math
 from pathlib import Path
@@ -1579,6 +1580,12 @@ class GroupedQueryAttention(nn.Module):
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
         self.num_kv_groups = self.num_heads // self.num_kv_heads
+        self._qkv_split_sizes = (
+            self.num_heads * self.head_dim,
+            self.num_kv_heads * self.head_dim,
+            self.num_kv_heads * self.head_dim,
+        )
+        self.fused_projections: bool = False
 
         self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
@@ -1631,6 +1638,98 @@ class GroupedQueryAttention(nn.Module):
         if self.value_lam is not None and self.value_lam.device.type != "meta":
             with torch.no_grad():
                 self.value_lam.fill_(0.5)
+
+    def fuse_projections(self) -> bool:
+        """Pack ``q_proj``, ``k_proj``, ``v_proj`` into one ``qkv_proj`` with per-slice Muon split metadata."""
+        if self.fused_projections:
+            return False
+        q_w, k_w, v_w = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+        total_out = sum(self._qkv_split_sizes)
+        qkv = nn.Linear(self.hidden_size, total_out, bias=False, device=q_w.device, dtype=q_w.dtype)
+        if q_w.device.type != "meta":
+            with torch.no_grad():
+                qkv.weight.copy_(torch.cat([q_w.detach(), k_w.detach(), v_w.detach()], dim=0))
+        qkv.weight.requires_grad_(q_w.requires_grad or k_w.requires_grad or v_w.requires_grad)
+        qkv.weight._muon_split_sizes = self._qkv_split_sizes
+        del self.q_proj
+        del self.k_proj
+        del self.v_proj
+        self.qkv_proj = qkv
+        self.fused_projections = True
+        return True
+
+    def unfuse_projections(self) -> bool:
+        """Split ``qkv_proj`` back into separate ``q_proj``, ``k_proj``, ``v_proj`` layers."""
+        if not self.fused_projections:
+            return False
+        qkv_w = self.qkv_proj.weight
+        q_dim, kv_dim, _ = self._qkv_split_sizes
+        q_proj = nn.Linear(self.hidden_size, q_dim, bias=False, device=qkv_w.device, dtype=qkv_w.dtype)
+        k_proj = nn.Linear(self.hidden_size, kv_dim, bias=False, device=qkv_w.device, dtype=qkv_w.dtype)
+        v_proj = nn.Linear(self.hidden_size, kv_dim, bias=False, device=qkv_w.device, dtype=qkv_w.dtype)
+        if qkv_w.device.type != "meta":
+            q_part, k_part, v_part = qkv_w.detach().split(self._qkv_split_sizes, dim=0)
+            with torch.no_grad():
+                q_proj.weight.copy_(q_part.contiguous())
+                k_proj.weight.copy_(k_part.contiguous())
+                v_proj.weight.copy_(v_part.contiguous())
+        req = qkv_w.requires_grad
+        q_proj.weight.requires_grad_(req)
+        k_proj.weight.requires_grad_(req)
+        v_proj.weight.requires_grad_(req)
+        del self.qkv_proj
+        self.q_proj = q_proj
+        self.k_proj = k_proj
+        self.v_proj = v_proj
+        self.fused_projections = False
+        return True
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        qkv_key = prefix + "qkv_proj.weight"
+        q_key = prefix + "q_proj.weight"
+        k_key = prefix + "k_proj.weight"
+        v_key = prefix + "v_proj.weight"
+        has_qkv = qkv_key in state_dict
+        has_all_unfused = q_key in state_dict and k_key in state_dict and v_key in state_dict
+        has_any_unfused = q_key in state_dict or k_key in state_dict or v_key in state_dict
+
+        if self.fused_projections and not has_qkv and has_all_unfused:
+            q_w, k_w, v_w = state_dict[q_key], state_dict[k_key], state_dict[v_key]
+            q_dim, kv_dim, _ = self._qkv_split_sizes
+            if (
+                tuple(q_w.shape) == (q_dim, self.hidden_size)
+                and tuple(k_w.shape) == (kv_dim, self.hidden_size)
+                and tuple(v_w.shape) == (kv_dim, self.hidden_size)
+            ):
+                state_dict.pop(q_key)
+                state_dict.pop(k_key)
+                state_dict.pop(v_key)
+                state_dict[qkv_key] = torch.cat([q_w, k_w, v_w], dim=0)
+            else:
+                error_msgs.append(
+                    f"size mismatch converting unfused Q/K/V to {qkv_key}: got "
+                    f"{tuple(q_w.shape)}, {tuple(k_w.shape)}, {tuple(v_w.shape)} "
+                    f"vs expected ({q_dim}, {self.hidden_size}) and ({kv_dim}, {self.hidden_size})"
+                )
+        elif not self.fused_projections and has_qkv and not has_any_unfused:
+            qkv_w = state_dict[qkv_key]
+            expected = (sum(self._qkv_split_sizes), self.hidden_size)
+            if tuple(qkv_w.shape) == expected:
+                state_dict.pop(qkv_key)
+                q_w, k_w, v_w = qkv_w.split(self._qkv_split_sizes, dim=0)
+                state_dict[q_key] = q_w.contiguous()
+                state_dict[k_key] = k_w.contiguous()
+                state_dict[v_key] = v_w.contiguous()
+            else:
+                error_msgs.append(
+                    f"size mismatch converting fused {qkv_key}: got {tuple(qkv_w.shape)}, expected {expected}"
+                )
+
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def _doc_attention(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, ctx: _AttnForwardCtx
@@ -1697,9 +1796,14 @@ class GroupedQueryAttention(nn.Module):
         return_v_first: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         bsz, seq_len, _ = hidden_states.shape
-        q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k_flat = self.k_proj(hidden_states)
-        v_flat = self.v_proj(hidden_states)
+        if self.fused_projections:
+            qkv = self.qkv_proj(hidden_states)
+            q_flat, k_flat, v_flat = qkv.split(self._qkv_split_sizes, dim=-1)
+            q = q_flat.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        else:
+            q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k_flat = self.k_proj(hidden_states)
+            v_flat = self.v_proj(hidden_states)
         if self.kv_conv is not None:
             if attention_mask is not None:
                 # Masked (left-pad) rows must not feed the conv: zero them before it. They are never attended.
@@ -1806,18 +1910,105 @@ class SwiGLUFFN(nn.Module):
 
     def __init__(self, hidden_size: int, intermediate_size: int):
         super().__init__()
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self._gate_up_split_sizes = (intermediate_size, intermediate_size)
+        self.fused_projections: bool = False
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
         # Marks residual-stream output projections for `residual_init="scaled"` (see `_init_weights`)
         self.down_proj._orrery_residual_out = True
 
+    def fuse_projections(self) -> bool:
+        """Pack ``gate_proj`` and ``up_proj`` into one ``gate_up_proj`` with per-slice Muon split metadata."""
+        if self.fused_projections:
+            return False
+        g_w, u_w = self.gate_proj.weight, self.up_proj.weight
+        gate_up = nn.Linear(
+            self.hidden_size, 2 * self.intermediate_size, bias=False, device=g_w.device, dtype=g_w.dtype
+        )
+        if g_w.device.type != "meta":
+            with torch.no_grad():
+                gate_up.weight.copy_(torch.cat([g_w.detach(), u_w.detach()], dim=0))
+        gate_up.weight.requires_grad_(g_w.requires_grad or u_w.requires_grad)
+        gate_up.weight._muon_split_sizes = self._gate_up_split_sizes
+        del self.gate_proj
+        del self.up_proj
+        self.gate_up_proj = gate_up
+        self.fused_projections = True
+        return True
+
+    def unfuse_projections(self) -> bool:
+        """Split ``gate_up_proj`` back into separate ``gate_proj`` and ``up_proj`` layers."""
+        if not self.fused_projections:
+            return False
+        gu_w = self.gate_up_proj.weight
+        gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False, device=gu_w.device, dtype=gu_w.dtype)
+        up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False, device=gu_w.device, dtype=gu_w.dtype)
+        if gu_w.device.type != "meta":
+            g_part, u_part = gu_w.detach().chunk(2, dim=0)
+            with torch.no_grad():
+                gate_proj.weight.copy_(g_part.contiguous())
+                up_proj.weight.copy_(u_part.contiguous())
+        req = gu_w.requires_grad
+        gate_proj.weight.requires_grad_(req)
+        up_proj.weight.requires_grad_(req)
+        del self.gate_up_proj
+        self.gate_proj = gate_proj
+        self.up_proj = up_proj
+        self.fused_projections = False
+        return True
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        gu_key = prefix + "gate_up_proj.weight"
+        g_key = prefix + "gate_proj.weight"
+        u_key = prefix + "up_proj.weight"
+        has_gu = gu_key in state_dict
+        has_both = g_key in state_dict and u_key in state_dict
+        has_any = g_key in state_dict or u_key in state_dict
+
+        if self.fused_projections and not has_gu and has_both:
+            g_w, u_w = state_dict[g_key], state_dict[u_key]
+            expected = (self.intermediate_size, self.hidden_size)
+            if tuple(g_w.shape) == expected and tuple(u_w.shape) == expected:
+                state_dict.pop(g_key)
+                state_dict.pop(u_key)
+                state_dict[gu_key] = torch.cat([g_w, u_w], dim=0)
+            else:
+                error_msgs.append(
+                    f"size mismatch converting unfused gate/up to {gu_key}: got "
+                    f"{tuple(g_w.shape)}, {tuple(u_w.shape)} vs expected {expected}"
+                )
+        elif not self.fused_projections and has_gu and not has_any:
+            gu_w = state_dict[gu_key]
+            expected = (2 * self.intermediate_size, self.hidden_size)
+            if tuple(gu_w.shape) == expected:
+                state_dict.pop(gu_key)
+                g_w, u_w = gu_w.chunk(2, dim=0)
+                state_dict[g_key] = g_w.contiguous()
+                state_dict[u_key] = u_w.contiguous()
+            else:
+                error_msgs.append(
+                    f"size mismatch converting fused {gu_key}: got {tuple(gu_w.shape)}, expected {expected}"
+                )
+
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused_projections:
+            gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        else:
+            gate, up = self.gate_proj(x), self.up_proj(x)
         if self._rocm_fused_ops:
             rocm_ops = _cached_fused_rocm_ops(optional=True)
             if rocm_ops is not None:
-                return self.down_proj(rocm_ops.fused_swiglu(self.gate_proj(x), self.up_proj(x)))
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+                return self.down_proj(rocm_ops.fused_swiglu(gate, up))
+        return self.down_proj(F.silu(gate) * up)
 
 
 class ReLU2FFN(nn.Module):
@@ -2251,6 +2442,231 @@ def unwrap_compiled_model(model: nn.Module) -> nn.Module:
     return model
 
 
+GRAD_CHECKPOINT_MODES: tuple[str, ...] = ("full", "sac")
+
+
+def _build_sac_save_ops() -> frozenset[Any]:
+    """Ops whose forward outputs Op-Level SAC saves (GEMMs + attention); cheap elementwise ops recompute."""
+    ops: set[Any] = {
+        torch.ops.aten.mm.default,
+        torch.ops.aten.addmm.default,
+        torch.ops.aten.bmm.default,
+    }
+    for name in (
+        "_scaled_mm",
+        "_scaled_dot_product_flash_attention",
+        "_scaled_dot_product_flash_attention_for_cpu",
+        "_scaled_dot_product_efficient_attention",
+        "_scaled_dot_product_cudnn_attention",
+        "_scaled_dot_product_attention_math",
+        "_scaled_dot_product_attention_math_for_mps",
+        "_scaled_dot_product_fused_attention_overrideable",
+        "_flash_attention_forward",
+        "_efficient_attention_forward",
+    ):
+        pkt = getattr(torch.ops.aten, name, None)
+        if pkt is not None and hasattr(pkt, "default"):
+            ops.add(pkt.default)
+    higher_order = getattr(torch.ops, "higher_order", None)
+    flex_hop = getattr(higher_order, "flex_attention", None) if higher_order is not None else None
+    if flex_hop is not None:
+        ops.add(flex_hop)
+    return frozenset(ops)
+
+
+_SAC_SAVE_OPS: frozenset[Any] = _build_sac_save_ops()
+
+
+def _sac_policy_fn(ctx, op, *args, **kwargs):
+    policy = torch.utils.checkpoint.CheckpointPolicy
+    if op in _SAC_SAVE_OPS:
+        return policy.MUST_SAVE
+    return policy.PREFER_RECOMPUTE
+
+
+def _sac_context_fn():
+    return torch.utils.checkpoint.create_selective_checkpoint_contexts(_sac_policy_fn)
+
+
+def _gqa_layer_prefixes(config: Any) -> set[str]:
+    """Return all GQA block prefixes (with and without ``model.`` prefix) so DeltaNet ``qkv_proj`` is never touched."""
+    prefixes: set[str] = set()
+    for group in ("prelude", "trunk", "coda"):
+        layer_types = getattr(config, f"{group}_layer_types", None)
+        if layer_types is None and isinstance(config, dict):
+            layer_types = config.get(f"{group}_layer_types")
+        for idx, lt in enumerate(layer_types or ()):
+            if str(lt) == "gqa":
+                prefixes.add(f"{group}.{idx}")
+                prefixes.add(f"model.{group}.{idx}")
+    return prefixes
+
+
+def _cfg_int(config: Any, key: str, default: int | None = None) -> int:
+    val = config.get(key) if isinstance(config, dict) else getattr(config, key, None)
+    if val is None:
+        if default is None:
+            raise ValueError(f"Config is missing required integer field {key!r}")
+        return int(default)
+    return int(val)
+
+
+def unfuse_projection_state_dict(
+    state_dict: dict[str, torch.Tensor], config: Any
+) -> dict[str, torch.Tensor]:
+    """Convert fused GQA ``mixer.qkv_proj.weight`` and SwiGLU ``gate_up_proj.weight`` to canonical unfused keys.
+
+    DeltaNet ``mixer.qkv_proj.weight`` is never in the GQA prefix set and passes through untouched. All newly
+    sliced tensors are contiguous clones (no shared storage aliases for safetensors); unmodified tensors keep
+    their exact object identity (preserving tied ``lm_head.weight`` / ``model.embed_tokens.weight``).
+    """
+    hidden = _cfg_int(config, "hidden_size")
+    heads = _cfg_int(config, "num_attention_heads")
+    kv_heads = _cfg_int(config, "num_key_value_heads")
+    head_dim = _cfg_int(config, "head_dim", hidden // heads)
+    q_dim = heads * head_dim
+    kv_dim = kv_heads * head_dim
+    gqa_prefixes = _gqa_layer_prefixes(config)
+
+    out: dict[str, torch.Tensor] = {}
+    for key, tensor in state_dict.items():
+        if key.endswith(".mixer.qkv_proj.weight"):
+            prefix = key[: -len(".mixer.qkv_proj.weight")]
+            if prefix in gqa_prefixes:
+                q_k = f"{prefix}.mixer.q_proj.weight"
+                k_k = f"{prefix}.mixer.k_proj.weight"
+                v_k = f"{prefix}.mixer.v_proj.weight"
+                if any(k in state_dict for k in (q_k, k_k, v_k)):
+                    raise ValueError(f"Ambiguous state_dict: both {key!r} and unfused Q/K/V keys exist")
+                expected = (q_dim + 2 * kv_dim, hidden)
+                if tuple(tensor.shape) != expected:
+                    raise ValueError(f"Tensor {key!r} has shape {tuple(tensor.shape)}, expected {expected}")
+                q_t, k_t, v_t = tensor.split((q_dim, kv_dim, kv_dim), dim=0)
+                out[q_k] = q_t.contiguous().clone()
+                out[k_k] = k_t.contiguous().clone()
+                out[v_k] = v_t.contiguous().clone()
+                continue
+        if key.endswith(".gate_up_proj.weight"):
+            base = key[: -len("gate_up_proj.weight")]
+            g_k = base + "gate_proj.weight"
+            u_k = base + "up_proj.weight"
+            if g_k in state_dict or u_k in state_dict:
+                raise ValueError(f"Ambiguous state_dict: both {key!r} and unfused gate/up keys exist")
+            if tensor.ndim != 2 or tensor.shape[0] % 2 != 0 or tensor.shape[1] != hidden:
+                raise ValueError(
+                    f"Tensor {key!r} has invalid fused gate_up shape {tuple(tensor.shape)} (hidden={hidden})"
+                )
+            g_t, u_t = tensor.chunk(2, dim=0)
+            out[g_k] = g_t.contiguous().clone()
+            out[u_k] = u_t.contiguous().clone()
+            continue
+        out[key] = tensor
+    return out
+
+
+def fuse_projection_state_dict(
+    state_dict: dict[str, torch.Tensor], config: Any
+) -> dict[str, torch.Tensor]:
+    """Convert unfused GQA Q/K/V and SwiGLU gate/up state_dict entries into fused ``qkv_proj`` / ``gate_up_proj``."""
+    gqa_prefixes = _gqa_layer_prefixes(config)
+    consumed: set[str] = set()
+    out: dict[str, torch.Tensor] = {}
+
+    for prefix in sorted(gqa_prefixes):
+        q_k = f"{prefix}.mixer.q_proj.weight"
+        k_k = f"{prefix}.mixer.k_proj.weight"
+        v_k = f"{prefix}.mixer.v_proj.weight"
+        qkv_k = f"{prefix}.mixer.qkv_proj.weight"
+        if q_k in state_dict and k_k in state_dict and v_k in state_dict and qkv_k not in state_dict:
+            out[qkv_k] = torch.cat([state_dict[q_k], state_dict[k_k], state_dict[v_k]], dim=0).contiguous()
+            consumed.update((q_k, k_k, v_k))
+
+    for key in list(state_dict.keys()):
+        if key.endswith(".gate_proj.weight"):
+            base = key[: -len("gate_proj.weight")]
+            u_k = base + "up_proj.weight"
+            gu_k = base + "gate_up_proj.weight"
+            if u_k in state_dict and gu_k not in state_dict:
+                out[gu_k] = torch.cat([state_dict[key], state_dict[u_k]], dim=0).contiguous()
+                consumed.update((key, u_k))
+
+    for key, tensor in state_dict.items():
+        if key not in consumed and key not in out:
+            out[key] = tensor
+    return out
+
+
+def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
+    """Cheap header-only check: True iff a local checkpoint dir holds fused GQA qkv_proj or SwiGLU gate_up_proj."""
+    cfg_path = ckpt_dir / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg_dict = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    gqa_prefixes = _gqa_layer_prefixes(cfg_dict)
+    keys: list[str] = []
+    index_path = ckpt_dir / "model.safetensors.index.json"
+    single_st = ckpt_dir / "model.safetensors"
+    single_bin = ckpt_dir / "pytorch_model.bin"
+    if index_path.is_file():
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        keys = list((idx.get("weight_map") or {}).keys())
+    elif single_st.is_file():
+        from safetensors import safe_open
+
+        with safe_open(str(single_st), framework="pt", device="cpu") as h:
+            keys = list(h.keys())
+    elif single_bin.is_file():
+        raw_sd = torch.load(single_bin, map_location="cpu", weights_only=True)
+        keys = list(raw_sd.keys()) if isinstance(raw_sd, dict) else []
+    for raw_key in keys:
+        clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        if clean.endswith(".gate_up_proj.weight"):
+            return True
+        if clean.endswith(".mixer.qkv_proj.weight"):
+            prefix = clean[: -len(".mixer.qkv_proj.weight")]
+            if prefix in gqa_prefixes:
+                return True
+    return False
+
+
+def _load_local_checkpoint_state_dict(ckpt_dir: Path) -> dict[str, torch.Tensor]:
+    index_path = ckpt_dir / "model.safetensors.index.json"
+    single_st = ckpt_dir / "model.safetensors"
+    single_bin = ckpt_dir / "pytorch_model.bin"
+    raw_sd: dict[str, torch.Tensor] = {}
+    if index_path.is_file():
+        from safetensors import safe_open
+
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map: dict[str, str] = idx["weight_map"]
+        by_shard: dict[str, list[str]] = {}
+        for k, shard in weight_map.items():
+            by_shard.setdefault(shard, []).append(k)
+        for shard, shard_keys in by_shard.items():
+            with safe_open(str(ckpt_dir / shard), framework="pt", device="cpu") as h:
+                for k in shard_keys:
+                    clean = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+                    raw_sd[clean] = h.get_tensor(k)
+    elif single_st.is_file():
+        from safetensors import safe_open
+
+        with safe_open(str(single_st), framework="pt", device="cpu") as h:
+            for k in h.keys():
+                clean = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+                raw_sd[clean] = h.get_tensor(k)
+    elif single_bin.is_file():
+        loaded = torch.load(single_bin, map_location="cpu", weights_only=True)
+        for k, v in loaded.items():
+            clean = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+            raw_sd[clean] = v
+    else:
+        raise FileNotFoundError(f"No safetensors or pytorch_model.bin weights found in {ckpt_dir}")
+    return raw_sd
+
+
 class OrreryPreTrainedModel(PreTrainedModel):
     config_class = OrreryConfig
     base_model_prefix = "model"
@@ -2290,16 +2706,83 @@ class OrreryPreTrainedModel(PreTrainedModel):
         """Unwrap any torch.compile-wrapped submodules in-place and return self."""
         return unwrap_compiled_model(self)
 
+    def fuse_projections(self) -> int:
+        """Pack GQA q/k/v into ``qkv_proj`` and SwiGLU gate/up into ``gate_up_proj`` in place.
+
+        Leaves DeltaNet ``qkv_proj`` and ``ReLU2FFN`` untouched. Returns the number of modules converted.
+        """
+        converted = 0
+        for mod in self.modules():
+            if isinstance(mod, (GroupedQueryAttention, SwiGLUFFN)) and mod.fuse_projections():
+                converted += 1
+        return converted
+
+    def unfuse_projections(self) -> int:
+        """Unpack fused GQA ``qkv_proj`` and SwiGLU ``gate_up_proj`` back into separate projections in place."""
+        converted = 0
+        for mod in self.modules():
+            if isinstance(mod, (GroupedQueryAttention, SwiGLUFFN)) and mod.unfuse_projections():
+                converted += 1
+        return converted
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
+        if pretrained_model_name_or_path is not None and kwargs.get("state_dict") is None:
+            ckpt_dir = Path(str(pretrained_model_name_or_path))
+            if ckpt_dir.is_dir() and _checkpoint_dir_has_fused_keys(ckpt_dir):
+                want_info = bool(kwargs.pop("output_loading_info", False))
+                cfg = kwargs.pop("config", None)
+                if cfg is None:
+                    cfg_kw = {
+                        k: kwargs[k]
+                        for k in ("local_files_only", "revision", "token", "cache_dir")
+                        if k in kwargs
+                    }
+                    cfg = cls.config_class.from_pretrained(ckpt_dir, **cfg_kw)
+                raw_sd = _load_local_checkpoint_state_dict(ckpt_dir)
+                unfused_sd = unfuse_projection_state_dict(raw_sd, cfg)
+                model = cls(cfg)
+                req_dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
+                if isinstance(req_dtype, torch.dtype):
+                    model = model.to(dtype=req_dtype)
+                incompatible = model.load_state_dict(unfused_sd, strict=False)
+                missing = set(incompatible.missing_keys)
+                unexpected = set(incompatible.unexpected_keys)
+                if getattr(cfg, "tie_word_embeddings", True):
+                    model.tie_weights()
+                    if "lm_head.weight" in missing and "model.embed_tokens.weight" in unfused_sd:
+                        missing.discard("lm_head.weight")
+                model.eval()
+                loading_info = {
+                    "missing_keys": missing,
+                    "unexpected_keys": unexpected,
+                    "mismatched_keys": [],
+                    "error_msgs": [],
+                }
+                return (model, loading_info) if want_info else model
+        return super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
+
     def save_pretrained(self, save_directory, *args, **kwargs):
-        # Ensure compiled submodules (e.g. torch.compile on individual blocks) never leak
-        # `_orig_mod.` prefixes into exported safetensors/bin checkpoints.
+        # Ensure compiled submodules (`_orig_mod.`) and fused training projections (`qkv_proj`/`gate_up_proj`)
+        # always export clean canonical unfused safetensors/bin checkpoints.
         if kwargs.get("state_dict") is None:
             sd = self.state_dict()
-            if any("._orig_mod." in k or k.startswith("_orig_mod.") for k in sd):
-                clean_sd = {
-                    k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
-                    for k, v in sd.items()
-                }
+            has_orig_mod = any("._orig_mod." in k or k.startswith("_orig_mod.") for k in sd)
+            has_fused = any(
+                isinstance(m, (GroupedQueryAttention, SwiGLUFFN)) and m.fused_projections
+                for m in self.modules()
+            )
+            if has_orig_mod or has_fused:
+                clean_sd = (
+                    {
+                        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                        for k, v in sd.items()
+                    }
+                    if has_orig_mod
+                    else sd
+                )
+                if has_fused:
+                    clean_sd = unfuse_projection_state_dict(clean_sd, self.config)
                 kwargs["state_dict"] = clean_sd
         res = super().save_pretrained(save_directory, *args, **kwargs)
         has_deltanet = "deltanet" in (
@@ -2433,6 +2916,10 @@ class OrreryModel(OrreryPreTrainedModel):
     # Blocks never checkpointed even when gradient checkpointing is on (set_checkpoint_skip_layers); wins over
     # checkpoint_layers. Runtime-only. Empty = unchanged behaviour.
     checkpoint_skip_layers: frozenset[int] = frozenset()
+    # Activation checkpoint policy (runtime-only, never serialised; see set_checkpoint_mode):
+    # "full" = checkpoint whole blocks (default, 0 ULP unchanged), "sac" = op-level selective checkpointing
+    # saving GEMM + attention outputs while recomputing cheap elementwise ops.
+    checkpoint_mode: str = "full"
 
     def __init__(self, config: OrreryConfig):
         normalize_v3_config(config)
@@ -2693,6 +3180,13 @@ class OrreryModel(OrreryPreTrainedModel):
         validated = self._validated_checkpoint_layers(indices)
         self.checkpoint_skip_layers = validated if validated is not None else frozenset()
 
+    def set_checkpoint_mode(self, mode: str) -> None:
+        """Set activation checkpointing mode: ``"full"`` (whole block, default) or ``"sac"`` (op-level selective
+        checkpointing saving GEMMs + attention, recomputing cheap elementwise ops). Runtime-only; exact."""
+        if not isinstance(mode, str) or mode not in GRAD_CHECKPOINT_MODES:
+            raise ValueError(f"checkpoint_mode must be one of {GRAD_CHECKPOINT_MODES}, got {mode!r}")
+        self.checkpoint_mode = mode
+
     def _wants_checkpoint(self, block: nn.Module, stack_idx: int | None, layers: frozenset[int] | None) -> bool:
         skip = self.checkpoint_skip_layers
         if layers is None and not skip:
@@ -2732,6 +3226,13 @@ class OrreryModel(OrreryPreTrainedModel):
         ):
             # Functional v_first threading: never read or mutate attn_ctx.v_first inside the checkpointed closure,
             # so non-reentrant checkpointing + torch.compile see identical forward and recompute graphs.
+            ckpt_kwargs: dict[str, Any] = {"use_reentrant": False}
+            if self.checkpoint_mode == "sac":
+                ckpt_kwargs["context_fn"] = _sac_context_fn
+            elif self.checkpoint_mode != "full":
+                raise ValueError(
+                    f"checkpoint_mode must be one of {GRAD_CHECKPOINT_MODES}, got {self.checkpoint_mode!r}"
+                )
             if attn_ctx is not None and attn_ctx.value_residual:
                 def fn_vr(h: torch.Tensor, v_first: torch.Tensor | None = None):
                     out, aux, v_first_next = block(
@@ -2746,7 +3247,7 @@ class OrreryModel(OrreryPreTrainedModel):
                     return out, aux, v_first_next
 
                 out, aux, v_first_out = torch.utils.checkpoint.checkpoint(
-                    fn_vr, x, attn_ctx.v_first, use_reentrant=False
+                    fn_vr, x, attn_ctx.v_first, **ckpt_kwargs
                 )
                 attn_ctx.v_first = v_first_out
             else:
@@ -2760,7 +3261,7 @@ class OrreryModel(OrreryPreTrainedModel):
                         aux = h.new_zeros(())
                     return out, aux
 
-                out, aux = torch.utils.checkpoint.checkpoint(fn, x, use_reentrant=False)
+                out, aux = torch.utils.checkpoint.checkpoint(fn, x, **ckpt_kwargs)
             return out, (aux if self.config.num_experts > 1 else None)
         return block(
             x, cos=cos, sin=sin, cache=cache, slot_idx=slot_idx,
