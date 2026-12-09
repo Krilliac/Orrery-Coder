@@ -131,6 +131,7 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
     "--loss-mask-sidecar": "choice",
     "--family-exhaustion": "choice",
     "--rope-theta": "float",
+    "--reinit-control-rows": None,
     "--attn-backend": "choice",
     "--intra-doc-backend": "choice",
 }
@@ -194,12 +195,28 @@ TRAIN_RECIPES: dict[str, dict[str, Any]] = {
             "--doc-shuffle",
             "--mu-centering",
             "--rope-theta=50000",
+            "--reinit-control-rows",
             "--family-exhaustion=wrap",
         ),
         "muon_lr": 6e-4,
         "lr": 3e-4,
         "seq_len": 4096,
         "warmup": 100,
+    },
+    "d1-stage2-8k-tail": {
+        "flags": (
+            "--normuon",
+            "--normuon-beta2=0.95",
+            "--doc-shuffle",
+            "--mu-centering",
+            "--grad-checkpoint",
+            "--rope-theta=150000",
+            "--family-exhaustion=wrap",
+        ),
+        "muon_lr": 2e-4,
+        "lr": 1e-4,
+        "seq_len": 8192,
+        "warmup": 50,
     },
 }
 

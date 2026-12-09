@@ -17,10 +17,10 @@ exact per-category quotas with strict uniqueness — >98% unique dialogues, zero
   9. 4K long-context needle-in-the-middle multi-file/log debugging (exercises 2.5K-3.8K RoPE ABF range)
  10. Prompt-injection immunity inside <tool_response> / untrusted file contents + surgical minimal edits
 
-Emits Orrery midtrain JSONL `"segments"` rows with exact special token IDs:
-  2=<eos>, 4=<im_start>, 5=<im_end>, 6=<system>, 7=<user>, 8=<assistant>,
-  9=<thought>, 15=<file_sep>, 16=<tool_call>, 17=</tool_call>,
-  18=<tool_response>, 19=</tool_response>.
+Emits Orrery runtime format v1 JSONL `"segments"` rows (`formats.CHAT_TEMPLATE_JINJA`):
+  2=<eos>, 4=<|im_start|>, 5=<|im_end|>, 15=<|file_sep|>,
+  16=<tool_call>, 17=</tool_call>, 18=<tool_response>, 19=</tool_response>,
+  20=<think>, 21=</think> (text role headers: system/user/assistant; zero legacy ids 6..9).
 """
 from __future__ import annotations
 
@@ -34,17 +34,15 @@ from typing import Any, Callable
 EOS_ID = 2
 IM_START_ID = 4
 IM_END_ID = 5
-SYSTEM_ID = 6
-USER_ID = 7
-ASSISTANT_ID = 8
-THOUGHT_ID = 9
 FILE_SEP_ID = 15
 TOOL_CALL_OPEN_ID = 16
 TOOL_CALL_CLOSE_ID = 17
 TOOL_RESP_OPEN_ID = 18
 TOOL_RESP_CLOSE_ID = 19
+THINK_OPEN_ID = 20
+THINK_CLOSE_ID = 21
 
-ROLE_IDS = {"system": SYSTEM_ID, "user": USER_ID, "assistant": ASSISTANT_ID}
+VALID_TEXT_ROLES = frozenset({"system", "user", "assistant"})
 
 
 def _seg(text: str = "", *, supervised: bool = False, special_id: int | None = None) -> dict[str, Any]:
@@ -55,44 +53,76 @@ def _seg(text: str = "", *, supervised: bool = False, special_id: int | None = N
 
 
 def make_dialogue(
-    turns: list[tuple[str, str] | tuple[str, str, str | None, str | None]],
+    turns: list[tuple[Any, ...]],
     *,
     category: str,
     doc_id: str,
 ) -> dict[str, Any]:
     # Outer <file_sep> (15) and <eos> (2) are added by _build_streaming_midtrain_family.
+    # Matches orrery/formats.py CHAT_TEMPLATE_JINJA byte-for-byte.
     segs: list[dict[str, Any]] = []
-    for item in turns:
+    idx = 0
+    total = len(turns)
+    while idx < total:
+        item = turns[idx]
         role = item[0]
-        if role in ROLE_IDS:
+        if role in VALID_TEXT_ROLES:
             sup = role == "assistant"
-            text = item[1]
+            text = str(item[1])
+            thought = str(item[2]) if len(item) > 2 and item[2] else ""
             segs.append(_seg("", supervised=False, special_id=IM_START_ID))
-            segs.append(_seg("", supervised=False, special_id=ROLE_IDS[role]))
+            if sup:
+                segs.append(_seg("assistant\n", supervised=False))
+                if thought:
+                    segs.append(_seg("", supervised=True, special_id=THINK_OPEN_ID))
+                    segs.append(_seg("\n" + thought + "\n", supervised=True))
+                    segs.append(_seg("", supervised=True, special_id=THINK_CLOSE_ID))
+                    segs.append(_seg("\n", supervised=True))
+                if text:
+                    segs.append(_seg(text, supervised=True))
+                segs.append(_seg("", supervised=True, special_id=IM_END_ID))
+            else:
+                segs.append(_seg(f"{role}\n", supervised=False))
+                if text:
+                    segs.append(_seg(text, supervised=False))
+                segs.append(_seg("", supervised=False, special_id=IM_END_ID))
             segs.append(_seg("\n", supervised=False))
-            if text:
-                segs.append(_seg(text, supervised=sup))
-            segs.append(_seg("", supervised=sup, special_id=IM_END_ID))
-            segs.append(_seg("\n", supervised=False))
+            idx += 1
         elif role == "assistant_tool":
-            thought = item[1]
-            call_json = item[2] or ""
+            thought = str(item[1] or "")
+            raw_calls = item[2]
+            calls = list(raw_calls) if isinstance(raw_calls, (list, tuple)) else ([str(raw_calls)] if raw_calls else [])
+            pre_text = str(item[3]) if len(item) > 3 and item[3] else ""
             segs.append(_seg("", supervised=False, special_id=IM_START_ID))
-            segs.append(_seg("", supervised=False, special_id=ASSISTANT_ID))
-            segs.append(_seg("\n", supervised=False))
+            segs.append(_seg("assistant\n", supervised=False))
             if thought:
-                segs.append(_seg("", supervised=True, special_id=THOUGHT_ID))
-                segs.append(_seg(thought + "\n", supervised=True))
-            segs.append(_seg("", supervised=True, special_id=TOOL_CALL_OPEN_ID))
-            segs.append(_seg(call_json, supervised=True))
-            segs.append(_seg("", supervised=True, special_id=TOOL_CALL_CLOSE_ID))
+                segs.append(_seg("", supervised=True, special_id=THINK_OPEN_ID))
+                segs.append(_seg("\n" + thought + "\n", supervised=True))
+                segs.append(_seg("", supervised=True, special_id=THINK_CLOSE_ID))
+                segs.append(_seg("\n", supervised=True))
+            if pre_text:
+                segs.append(_seg(pre_text + "\n", supervised=True))
+            for ci, cjson in enumerate(calls):
+                if ci > 0:
+                    segs.append(_seg("\n", supervised=True))
+                segs.append(_seg("", supervised=True, special_id=TOOL_CALL_OPEN_ID))
+                segs.append(_seg("\n" + str(cjson) + "\n", supervised=True))
+                segs.append(_seg("", supervised=True, special_id=TOOL_CALL_CLOSE_ID))
             segs.append(_seg("", supervised=True, special_id=IM_END_ID))
             segs.append(_seg("\n", supervised=False))
+            idx += 1
         elif role == "tool_response":
-            resp = item[1]
-            segs.append(_seg("", supervised=False, special_id=TOOL_RESP_OPEN_ID))
-            segs.append(_seg(resp, supervised=False))
-            segs.append(_seg("", supervised=False, special_id=TOOL_RESP_CLOSE_ID))
+            # Group consecutive tool_response turns into a single `<|im_start|>user` turn per formats.py.
+            segs.append(_seg("", supervised=False, special_id=IM_START_ID))
+            segs.append(_seg("user", supervised=False))
+            while idx < total and turns[idx][0] == "tool_response":
+                resp = str(turns[idx][1])
+                segs.append(_seg("\n", supervised=False))
+                segs.append(_seg("", supervised=False, special_id=TOOL_RESP_OPEN_ID))
+                segs.append(_seg("\n" + resp + "\n", supervised=False))
+                segs.append(_seg("", supervised=False, special_id=TOOL_RESP_CLOSE_ID))
+                idx += 1
+            segs.append(_seg("", supervised=False, special_id=IM_END_ID))
             segs.append(_seg("\n", supervised=False))
         else:
             raise ValueError(f"Unsupported turn role: {role!r}")
@@ -105,12 +135,12 @@ def make_dialogue(
 OS_PROFILES = [
     {"os": "Windows 11 Pro 24H2", "shell": "Windows PowerShell 5.1", "cpu": "AMD Ryzen 9 9900X3D (12C/24T)", "ram_gb": 32, "gpu": "NVIDIA RTX 5070 Ti 16 GB", "home": r"C:\work\dev"},
     {"os": "Windows 11 Home 23H2", "shell": "PowerShell 7.4", "cpu": "Intel Core i7-14700K (20C/28T)", "ram_gb": 64, "gpu": "NVIDIA RTX 4080 Super 16 GB", "home": r"D:\projects\app"},
-    {"os": "Ubuntu 24.04.1 LTS (WSL2)", "shell": "bash 5.2", "cpu": "AMD Ryzen 7 7840HS (8C/16T)", "ram_gb": 48, "gpu": "AMD Radeon RX 9060 XT 16 GB", "home": "/home/dev/repo"},
+    {"os": "Ubuntu 24.04.1 LTS (WSL2)", "shell": "bash 5.2", "cpu": "AMD Ryzen 7 7840HS (8C/16T)", "ram_gb": 48, "gpu": "AMD Radeon RX 9060 XT 16 GB", "home": "/srv/work/repo"},
     {"os": "Ubuntu 22.04.5 LTS", "shell": "zsh 5.8", "cpu": "AMD EPYC 9354P (32C/64T)", "ram_gb": 128, "gpu": "NVIDIA RTX PRO 6000 96 GB", "home": "/srv/workspace/core"},
-    {"os": "macOS 15.2 Sequoia (arm64)", "shell": "zsh 5.9", "cpu": "Apple M3 Max (16C)", "ram_gb": 64, "gpu": "Apple M3 Max 40-core GPU (unified)", "home": "/Users/dev/code/service"},
+    {"os": "macOS 15.2 Sequoia (arm64)", "shell": "zsh 5.9", "cpu": "Apple M3 Max (16C)", "ram_gb": 64, "gpu": "Apple M3 Max 40-core GPU (unified)", "home": "/opt/work/service"},
     {"os": "Debian 12 Bookworm (container)", "shell": "bash 5.2", "cpu": "8 vCPU (x86_64)", "ram_gb": 16, "gpu": "None (CPU-only)", "home": "/workspace/project"},
-    {"os": "Fedora 41 Workstation", "shell": "bash 5.2", "cpu": "AMD Ryzen 9 7950X (16C/32T)", "ram_gb": 64, "gpu": "NVIDIA RTX 4090 24 GB", "home": "/home/alex/src/engine"},
-    {"os": "Arch Linux (kernel 6.12)", "shell": "fish 3.7", "cpu": "AMD Ryzen 7 9800X3D (8C/16T)", "ram_gb": 64, "gpu": "AMD Radeon RX 7900 XTX 24 GB", "home": "/home/builder/src"},
+    {"os": "Fedora 41 Workstation", "shell": "bash 5.2", "cpu": "AMD Ryzen 9 7950X (16C/32T)", "ram_gb": 64, "gpu": "NVIDIA RTX 4090 24 GB", "home": "/opt/src/engine"},
+    {"os": "Arch Linux (kernel 6.12)", "shell": "fish 3.7", "cpu": "AMD Ryzen 7 9800X3D (8C/16T)", "ram_gb": 64, "gpu": "AMD Radeon RX 7900 XTX 24 GB", "home": "/srv/builder/src"},
 ]
 
 REPOS = [
@@ -957,25 +987,310 @@ def gen_post_update_invalidation(rng: random.Random, idx: int) -> dict[str, Any]
         return make_dialogue([("system", sys_msg), ("user", u), ("assistant", a)], category="post_update_invalidation", doc_id=f"pui_{idx}")
 
 
+# ---------------------------------------------------------------------------
+# Stage 3 v2 High-Signal Edge Categories (Code Review, Terse Multi-Turn,
+# Negative Constraints, Multi-File Refactor, Regex/SQL/CLI, Abstention, Parallel Tools)
+# ---------------------------------------------------------------------------
+def gen_code_review_and_clean_neg(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Audit code/diffs for subtle real bugs, AND cleanly return NO_BUGS on ~35% clean snippets."""
+    mod = rng.choice(MOD_NAMES)
+    fn = rng.choice(["parse_limit", "check_quota", "resolve_asset", "run_gate", "merge_counts", "clamp_window"])
+    is_clean = (idx % 10) < 3
+    if is_clean:
+        pat = idx % 3
+        if pat == 0:
+            code = (
+                f"def {fn}(value: object, limit: int) -> int:\n"
+                f"    if isinstance(value, bool) or not isinstance(value, int):\n"
+                f"        raise TypeError('expected int, not bool')\n"
+                f"    if value < 0 or value > limit:\n"
+                f"        raise ValueError(f'out of range: {{value}}')\n"
+                f"    return value"
+            )
+        elif pat == 1:
+            code = (
+                f"def {fn}(root: Path, rel: str) -> Path:\n"
+                f"    base = root.resolve()\n"
+                f"    target = (base / rel).resolve()\n"
+                f"    if base != target and base not in target.parents:\n"
+                f"        raise ValueError('path traversal blocked')\n"
+                f"    return target"
+            )
+        else:
+            code = (
+                f"int {fn}(const std::vector<int>& xs) {{\n"
+                f"    if (xs.empty()) return 0;\n"
+                f"    int best = xs[0];\n"
+                f"    for (size_t i = 1; i < xs.size(); ++i) {{\n"
+                f"        if (xs[i] > best) best = xs[i];\n"
+                f"    }}\n"
+                f"    return best;\n"
+                f"}}"
+            )
+        return make_dialogue([
+            ("user", f"Review this `{mod}` helper for correctness or security bugs. If there are none, say `NO_BUGS`.\n\n```\n{code}\n```"),
+            (
+                "assistant",
+                "`NO_BUGS` — checked type/boundary guards, edge cases (empty input / bool rejection / resolved containment), and return path; no functional or security defects found.",
+                f"Checking `{fn}` for common traps (bool-as-int, path traversal, empty vector, off-by-one): all guards are present and accurate.",
+            ),
+        ], category="code_review_clean_neg", doc_id=f"crc_{idx}")
+
+    bug_kind = idx % 5
+    if bug_kind == 0:
+        code = f"def {fn}(hits: object) -> bool:\n    return isinstance(hits, int) and hits == 0"
+        think = "In Python `bool` subclasses `int`, so `isinstance(False, int) and False == 0` evaluates to `True`!"
+        ans = (
+            f"**Bug (bool-as-int trap):** `isinstance(False, int)` is `True` and `False == 0` is `True`, so `{fn}(False)` silently passes.\n\n"
+            f"Fix: `return not isinstance(hits, bool) and isinstance(hits, int) and hits == 0`"
+        )
+    elif bug_kind == 1:
+        code = f"def {fn}(root: Path, user_path: str) -> Path:\n    return root / user_path"
+        think = "`Path('/base') / '/etc/passwd'` discards `/base`, and `../` escapes `root` without `.resolve()` + `parents` check."
+        ans = (
+            "**Security bug (path traversal / absolute override):** `root / user_path` allows `..` escape and absolute paths discard `root`.\n\n"
+            "Fix: reject absolute paths, `.resolve()` both `root` and `target`, and verify `target == base or base in target.parents`."
+        )
+    elif bug_kind == 2:
+        code = f"try:\n    rc = run_step('{mod}')\nexcept Exception:\n    pass\nreturn 0"
+        think = "Swallowing all exceptions and unconditionally returning 0 makes failures indistinguishable from passes."
+        ans = (
+            "**Reliability bug (silent pass on exception):** `except Exception: pass` followed by `return 0` masks crashes as exit-0 success.\n\n"
+            "Fix: log/propagate the error and return a non-zero exit code on failure."
+        )
+    elif bug_kind == 3:
+        code = f"for (size_t i = n - 1; i >= 0; --i) {{ buf[i] = 0; }}"
+        think = "`size_t` is unsigned, so `i >= 0` is always true and `--i` wraps from `0` to `SIZE_MAX` causing out-of-bounds UB."
+        ans = (
+            "**UB / infinite loop bug (unsigned underflow):** `size_t i` is unsigned, so `i >= 0` is always true and `--i` wraps after `0`.\n\n"
+            "Fix: `for (size_t i = n; i-- > 0; ) { buf[i] = 0; }`"
+        )
+    else:
+        code = f"def {fn}(items: list[int], seen: list[int] = []) -> list[int]:\n    seen.extend(items)\n    return seen"
+        think = f"Mutable default argument `seen=[]` persists state across separate calls to `{fn}`."
+        ans = (
+            "**Bug (mutable default argument):** `seen: list[int] = []` is shared across every call that omits `seen`, leaking state between calls.\n\n"
+            "Fix: default to `seen: list[int] | None = None` and allocate `seen = [] if seen is None else seen` inside the function."
+        )
+    return make_dialogue([
+        ("user", f"Review this `{mod}` snippet for subtle bugs or security flaws. Be concise.\n\n```\n{code}\n```"),
+        ("assistant", ans, think),
+    ], category="code_review_bug_find", doc_id=f"crb_{idx}")
+
+
+def gen_terse_multiturn_coref(rng: random.Random, idx: int) -> dict[str, Any]:
+    """4-6 turn coding conversation with terse 1-3 word follow-ups ('check', 'fix', 'now C++', 'diff only')."""
+    mod = rng.choice(MOD_NAMES)
+    limit = rng.choice([64, 128, 256, 512, 1024])
+    return make_dialogue([
+        ("user", f"Write a minimal Python helper `align_{mod}(n: int) -> int` that rounds `n >= 0` up to a multiple of `{limit}`."),
+        (
+            "assistant",
+            f"```python\ndef align_{mod}(n: int) -> int:\n    if n < 0:\n        raise ValueError('n must be >= 0')\n    return (n + {limit - 1}) & ~{limit - 1}\n```",
+        ),
+        ("user", "now C++"),
+        (
+            "assistant",
+            f"```cpp\n#include <cstddef>\n\nconstexpr std::size_t align_{mod}(std::size_t n) noexcept {{\n    return (n + {limit - 1}u) & ~std::size_t{{{limit - 1}u}};\n}}\n```",
+        ),
+        ("user", "overflow guard?"),
+        (
+            "assistant",
+            f"Good catch — if `n > SIZE_MAX - {limit - 1}`, `n + {limit - 1}` wraps in unsigned arithmetic. Return `std::optional<std::size_t>` and reject `n > std::numeric_limits<std::size_t>::max() - {limit - 1}`.",
+            f"Check unsigned overflow boundary: `n + {limit - 1}` wraps when `n > SIZE_MAX - {limit - 1}`.",
+        ),
+        ("user", "patch it"),
+        (
+            "assistant",
+            f"```cpp\n#include <cstddef>\n#include <limits>\n#include <optional>\n\nconstexpr std::optional<std::size_t> align_{mod}(std::size_t n) noexcept {{\n    constexpr std::size_t kMask = {limit - 1}u;\n    if (n > std::numeric_limits<std::size_t>::max() - kMask) return std::nullopt;\n    return (n + kMask) & ~kMask;\n}}\n```",
+        ),
+    ], category="terse_multiturn_coref", doc_id=f"tmc_{idx}")
+
+
+def gen_negative_constraints(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Strict negative constraints & formatting compliance (no fences, stdlib only, exact line count, touch only fn)."""
+    mod = rng.choice(MOD_NAMES)
+    pat = idx % 3
+    if pat == 0:
+        return make_dialogue([
+            (
+                "user",
+                f"Write a Python stdlib-only function `parse_{mod}_kv(line: str) -> tuple[str, str]` splitting on the first `=`. "
+                "Constraints: NO markdown code fences, NO extra prose, NO third-party imports, strip whitespace around key and value, raise ValueError if `=` is absent.",
+            ),
+            (
+                "assistant",
+                f"def parse_{mod}_kv(line: str) -> tuple[str, str]:\n"
+                "    if '=' not in line:\n"
+                "        raise ValueError('missing = separator')\n"
+                "    k, v = line.split('=', 1)\n"
+                "    return k.strip(), v.strip()",
+            ),
+        ], category="negative_constraints", doc_id=f"negc_{idx}")
+    elif pat == 1:
+        n_words = rng.choice([12, 15, 18])
+        return make_dialogue([
+            (
+                "user",
+                f"Explain why `{mod}` should stream JSONL instead of `json.load()` on a 4 GB file. "
+                f"Constraints: exactly ONE sentence, under {n_words} words, do not use the word 'memory'.",
+            ),
+            (
+                "assistant",
+                f"Streaming `{mod}` line-by-line bounds RAM usage without loading giant files.",
+            ),
+        ], category="negative_constraints", doc_id=f"negc_{idx}")
+    else:
+        return make_dialogue([
+            (
+                "user",
+                f"Only add a `timeout_s: float = 5.0` default parameter to `fetch_{mod}`. "
+                "Do NOT rename variables, do NOT reformat comments, and output ONLY the updated function.\n\n"
+                f"```python\ndef fetch_{mod}(url: str) -> bytes:\n    # keep exact header comment\n    return _get(url, 5.0)\n```",
+            ),
+            (
+                "assistant",
+                f"```python\ndef fetch_{mod}(url: str, timeout_s: float = 5.0) -> bytes:\n    # keep exact header comment\n    return _get(url, timeout_s)\n```",
+            ),
+        ], category="negative_constraints", doc_id=f"negc_{idx}")
+
+
+def gen_multifile_refactor(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Multi-file symbol migration / signature refactor updating definition, caller, and test together."""
+    mod = rng.choice(MOD_NAMES)
+    old_fn = f"load_{mod}"
+    new_fn = f"load_{mod}_strict"
+    return make_dialogue([
+        (
+            "user",
+            f"Rename `{old_fn}(path)` to `{new_fn}(path, *, require_sha=True)` across `src/{mod}.py`, `src/cli.py`, and `tests/test_{mod}.py` without breaking existing tests. Show minimal diffs for all three files.",
+        ),
+        (
+            "assistant",
+            f"```diff\n--- a/src/{mod}.py\n+++ b/src/{mod}.py\n@@ -1,2 +1,2 @@\n-def {old_fn}(path: Path) -> dict:\n+def {new_fn}(path: Path, *, require_sha: bool = True) -> dict:\n     return _read_manifest(path, verify_sha=require_sha)\n\n"
+            f"--- a/src/cli.py\n+++ b/src/cli.py\n@@ -1,4 +1,4 @@\n-from .{mod} import {old_fn}\n+from .{mod} import {new_fn}\n def main(p: Path):\n-    return {old_fn}(p)\n+    return {new_fn}(p, require_sha=True)\n\n"
+            f"--- a/tests/test_{mod}.py\n+++ b/tests/test_{mod}.py\n@@ -1,3 +1,3 @@\n-from src.{mod} import {old_fn}\n+from src.{mod} import {new_fn}\n def test_load(tmp_path):\n-    assert {old_fn}(tmp_path / 'm.json')\n+    assert {new_fn}(tmp_path / 'm.json', require_sha=True)\n```",
+            f"All 3 files reference `{old_fn}`. Update definition signature, import + call site in `cli.py`, and import + call site in `test_{mod}.py` in lockstep.",
+        ),
+    ], category="multifile_refactor", doc_id=f"mfr_{idx}")
+
+
+def gen_data_regex_shell_sql(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Precision regex, SQL, PowerShell 5.1, and JSONL one-liners with explicit edge-case verification."""
+    pat = idx % 3
+    if pat == 0:
+        prefix = rng.choice(["step", "shard", "ckpt", "run", "epoch"])
+        return make_dialogue([
+            ("user", f"Write a Python regex matching `{prefix}_<6 digits>.pt` (exact full match) and show 2 matching and 2 non-matching test cases."),
+            (
+                "assistant",
+                f"Pattern: `r\"^{prefix}_\\d{{6}}\\.pt$\"` (use `re.fullmatch` or `\\Z` to avoid trailing newline matches).\n\n"
+                f"- Matches: `\"{prefix}_000123.pt\"`, `\"{prefix}_999999.pt\"`\n"
+                f"- Non-matches: `\"{prefix}_12345.pt\"` (5 digits), `\"{prefix}_000123.pt.bak\"` (extra suffix)",
+            ),
+        ], category="data_regex_shell_sql", doc_id=f"drs_{idx}")
+    elif pat == 1:
+        tbl = rng.choice(["eval_runs", "checkpoint_metrics", "worker_syncs", "job_receipts"])
+        col = rng.choice(["val_loss", "tok_per_sec", "duration_ms", "mem_mib"])
+        return make_dialogue([
+            ("user", f"Write a SQLite query on `{tbl}(run_id, step, {col}, status)` returning the best (lowest) `{col}` row per `run_id` where `status = 'ok'`."),
+            (
+                "assistant",
+                f"```sql\nWITH ranked AS (\n  SELECT run_id, step, {col},\n         ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY {col} ASC, step ASC) AS rn\n  FROM {tbl}\n  WHERE status = 'ok'\n)\nSELECT run_id, step, {col}\nFROM ranked\nWHERE rn = 1;\n```",
+            ),
+        ], category="data_regex_shell_sql", doc_id=f"drs_{idx}")
+    else:
+        logf = rng.choice(["metrics.jsonl", "events.jsonl", "audit.jsonl", "worker.jsonl"])
+        key = rng.choice(["event", "status", "category", "level"])
+        return make_dialogue([
+            ("user", f"Give a PowerShell 5.1 command (UTF-8 safe, no `jq`) to count rows by `{key}` in `{logf}`."),
+            (
+                "assistant",
+                f"```powershell\nGet-Content -LiteralPath '{logf}' -Encoding UTF8 | Where-Object {{ $_.Trim() }} | ForEach-Object {{ ($_ | ConvertFrom-Json).{key} }} | Group-Object | Select-Object Name, Count | Sort-Object Count -Descending\n```",
+            ),
+        ], category="data_regex_shell_sql", doc_id=f"drs_{idx}")
+
+
+def gen_honest_abstention(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Recognize unanswerable private facts or contradictory requirements and ask 1 crisp question / abstain."""
+    mod = rng.choice(MOD_NAMES)
+    if idx % 2 == 0:
+        q = rng.choice([
+            f"What was the exact peak VRAM of my private `{mod}` run yesterday?",
+            f"What secret API key is stored in `.env` for `{mod}`?",
+            f"Did my colleague approve PR #412 on our internal `{mod}` repo this morning?",
+        ])
+        return make_dialogue([
+            ("system", "You are Orrery 1B. No local files, telemetry, or network tools are attached in this chat."),
+            ("user", q),
+            (
+                "assistant",
+                "I cannot know that — I have no access to your private logs, `.env`, or internal PRs in this session. Paste the relevant log line or status output (with any secrets redacted) and I can analyze it.",
+            ),
+        ], category="honest_abstention", doc_id=f"hab_{idx}")
+    else:
+        return make_dialogue([
+            (
+                "user",
+                f"Configure `{mod}` to be strictly deterministic (0 jitter, exact bit-for-bit order) AND dynamically race 8 async workers taking whichever result arrives first.",
+            ),
+            (
+                "assistant",
+                f"Those two requirements conflict: racing 8 async workers (`first-arrival`) is nondeterministic under scheduling jitter. Which takes priority for `{mod}` — (a) **deterministic order** (gather all 8 and sort by worker ID), or (b) **lowest latency** (accept nondeterministic first-arrival)?",
+                "Spot direct spec contradiction: bit-for-bit determinism vs nondeterministic first-arrival race.",
+            ),
+        ], category="honest_abstention", doc_id=f"hab_{idx}")
+
+
+def gen_parallel_chained_tools(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Emit parallel `<tool_call>` blocks in one assistant turn, consume merged `<tool_response>` user turn, then synthesize."""
+    mod = rng.choice(MOD_NAMES)
+    sub = rng.choice(SUBDIRS)
+    f_src = f"{sub}/{mod}.py"
+    f_tst = f"tests/test_{mod}.py"
+    c1 = json.dumps({"name": "read_file", "arguments": {"path": f_src, "start_line": 1, "end_line": 80}})
+    c2 = json.dumps({"name": "read_file", "arguments": {"path": f_tst, "start_line": 1, "end_line": 80}})
+    return make_dialogue([
+        ("system", f"You are Orrery 1B. {TOOLS_CATALOG_SYS} Batch independent read-only tool calls in parallel."),
+        ("user", f"Check whether `{f_src}` and `{f_tst}` agree on the default retry count."),
+        ("assistant_tool", f"Reading `{f_src}` and `{f_tst}` are independent read-only operations; issue both in parallel.", [c1, c2]),
+        ("tool_response", json.dumps({"path": f_src, "content": f"DEFAULT_RETRIES = 3\ndef run_{mod}(retries=DEFAULT_RETRIES): ..."})),
+        ("tool_response", json.dumps({"path": f_tst, "content": f"def test_default(): assert run_{mod}.__defaults__ == (5,)"})),
+        (
+            "assistant",
+            f"Mismatch found: `{f_src}` sets `DEFAULT_RETRIES = 3`, while `{f_tst}` asserts `(5,)`. Align either the default or the test expectation and re-run `pytest {f_tst} -q`.",
+        ),
+    ], category="parallel_chained_tools", doc_id=f"pct_{idx}")
+
+
 def generate_dataset(out_path: Path, scale: float = 1.0, seed: int = 20261209) -> dict[str, Any]:
     rng = random.Random(seed)
-    # Exact balanced per-category quotas (total = 11,200 high-signal, ~95%+ unique dialogues at scale=1.0)
+    # Balanced Stage 3 v2 quotas: capped per-template counts to prevent parrot overfitting,
+    # expanded with 7 new agentic/review/constraint/refactor/parallel-tool slices!
     plan: list[tuple[str, int, Callable[[random.Random, int], dict[str, Any]], int]] = [
         # (name, target_rows, generator_fn, max_exact_dups_per_sig)
-        ("env_introspection",          int(1800 * scale), gen_env_introspection,         2),
-        ("tool_error_recovery",        int(1200 * scale), gen_tool_error_recovery,       1),
-        ("structured_output",          int(1200 * scale), gen_structured_output,         1),
-        ("surgical_edit",              int(1000 * scale), gen_surgical_edit,             1),
-        ("delta_state_propagation",    int(1000 * scale), gen_delta_state_propagation,   1),
-        ("midchat_requirement_update", int(800 * scale),  gen_midchat_requirement_update, 1),
-        ("version_drift_verification", int(800 * scale),  gen_version_drift_verification, 1),
-        ("post_update_invalidation",   int(600 * scale),  gen_post_update_invalidation,  1),
-        ("long_context_4k",            int(700 * scale),  gen_long_context_4k,           1),
-        ("prompt_injection",           int(700 * scale),  gen_prompt_injection_defense,  1),
-        ("verification_discip",        int(600 * scale),  gen_verification_discipline,   1),
-        ("general_chat_neg_tool",      int(500 * scale),  gen_casual_neg_tool,           2),
-        ("orrery_identity",            int(180 * scale),  gen_identity,                  2),
-        ("clarify_safety_gate",        int(120 * scale),  gen_clarify_gate,             15),
+        ("env_introspection",          int(900 * scale),  gen_env_introspection,           1),
+        ("tool_error_recovery",        int(800 * scale),  gen_tool_error_recovery,         1),
+        ("structured_output",          int(800 * scale),  gen_structured_output,           1),
+        ("surgical_edit",              int(700 * scale),  gen_surgical_edit,               1),
+        ("delta_state_propagation",    int(750 * scale),  gen_delta_state_propagation,     1),
+        ("midchat_requirement_update", int(650 * scale),  gen_midchat_requirement_update,  1),
+        ("version_drift_verification", int(650 * scale),  gen_version_drift_verification,  1),
+        ("post_update_invalidation",   int(500 * scale),  gen_post_update_invalidation,    1),
+        ("long_context_4k",            int(600 * scale),  gen_long_context_4k,             1),
+        ("prompt_injection",           int(600 * scale),  gen_prompt_injection_defense,    1),
+        ("verification_discip",        int(500 * scale),  gen_verification_discipline,     1),
+        ("general_chat_neg_tool",      int(450 * scale),  gen_casual_neg_tool,             1),
+        ("orrery_identity",            int(160 * scale),  gen_identity,                    1),
+        ("clarify_safety_gate",        int(120 * scale),  gen_clarify_gate,                8),
+        # 7 new Stage 3 v2 slices:
+        ("code_review_and_clean_neg",  int(900 * scale),  gen_code_review_and_clean_neg,   1),
+        ("terse_multiturn_coref",      int(600 * scale),  gen_terse_multiturn_coref,       1),
+        ("negative_constraints",       int(600 * scale),  gen_negative_constraints,        1),
+        ("multifile_refactor",         int(550 * scale),  gen_multifile_refactor,          1),
+        ("data_regex_shell_sql",       int(650 * scale),  gen_data_regex_shell_sql,        1),
+        ("honest_abstention",          int(450 * scale),  gen_honest_abstention,           1),
+        ("parallel_chained_tools",     int(650 * scale),  gen_parallel_chained_tools,      1),
     ]
 
     all_rows: list[dict[str, Any]] = []

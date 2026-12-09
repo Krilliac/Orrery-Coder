@@ -31,17 +31,15 @@ os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["HIP_VISIBLE_DEVICES"] = "-1"
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 
-# Fixed tok32k_ml_v2 special token IDs
+# Fixed tok32k_ml_v2 special token IDs (Orrery runtime format v1: text role headers, tool responses in user turn)
 ID_IM_START = 4
 ID_IM_END = 5
-ID_SYSTEM = 6
-ID_USER = 7
-ID_ASSISTANT = 8
-ID_TOOL = 9
 ID_TOOL_CALL = 16
 ID_TOOL_CALL_END = 17
 ID_TOOL_RESPONSE = 18
 ID_TOOL_RESPONSE_END = 19
+ID_THINK = 20
+ID_THINK_END = 21
 
 COMMITPACK_LANGS: tuple[str, ...] = (
     "c++",
@@ -119,14 +117,14 @@ def _turn_to_segs(msg: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, int]
     if role == "system":
         if not content:
             return [], False, 0
-        segs = [_seg("", ID_IM_START, False), _seg("", ID_SYSTEM, False), _seg("\n" + content[:1200], None, False), _seg("", ID_IM_END, False), _seg("\n", None, False)]
+        segs = [_seg("", ID_IM_START, False), _seg("system\n", None, False), _seg(content[:1200], None, False), _seg("", ID_IM_END, False), _seg("\n", None, False)]
         return segs, False, len(content[:1200])
 
     if role == "user":
         if not content:
             return [], False, 0
         clipped = _clip_obs(content, 3000)
-        segs = [_seg("", ID_IM_START, False), _seg("", ID_USER, False), _seg("\n" + clipped, None, False), _seg("", ID_IM_END, False), _seg("\n", None, False)]
+        segs = [_seg("", ID_IM_START, False), _seg("user\n", None, False), _seg(clipped, None, False), _seg("", ID_IM_END, False), _seg("\n", None, False)]
         return segs, False, len(clipped)
 
     if role in ("tool", "observation", "function"):
@@ -135,8 +133,7 @@ def _turn_to_segs(msg: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, int]
             return [], False, 0
         segs = [
             _seg("", ID_IM_START, False),
-            _seg("", ID_TOOL, False),
-            _seg("\n", None, False),
+            _seg("user\n", None, False),
             _seg("", ID_TOOL_RESPONSE, False),
             _seg("\n" + clipped + "\n", None, False),
             _seg("", ID_TOOL_RESPONSE_END, False),
@@ -167,7 +164,7 @@ def _turn_to_segs(msg: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, int]
         body_text = _clip_obs(content, 2000)
         if not body_text and not rendered_calls:
             return [], False, 0
-        segs.extend([_seg("", ID_IM_START, False), _seg("", ID_ASSISTANT, False), _seg("\n", None, True)])
+        segs.extend([_seg("", ID_IM_START, False), _seg("assistant\n", None, False)])
         char_len = 0
         if body_text:
             segs.append(_seg(body_text + ("\n" if rendered_calls else ""), None, True))
@@ -191,11 +188,38 @@ def window_swe_trajectory(raw_msgs: Any, *, max_window_chars: int = 12_500) -> l
     if not isinstance(msgs, list) or len(msgs) < 3:
         return []
     converted: list[tuple[list[dict[str, Any]], bool, int]] = []
-    for m in msgs:
-        if isinstance(m, dict):
-            item = _turn_to_segs(m)
-            if item[0]:
-                converted.append(item)
+    i_m = 0
+    while i_m < len(msgs):
+        m = msgs[i_m]
+        if not isinstance(m, dict):
+            i_m += 1
+            continue
+        role_m = str(m.get("role") or "").lower().strip()
+        if role_m in ("tool", "observation", "function"):
+            # Merge consecutive tool responses into a single `<|im_start|>user` turn per formats.CHAT_TEMPLATE_JINJA.
+            tool_segs: list[dict[str, Any]] = [_seg("", ID_IM_START, False), _seg("user", None, False)]
+            t_chars = 0
+            any_t = False
+            while i_m < len(msgs) and isinstance(msgs[i_m], dict) and str(msgs[i_m].get("role") or "").lower().strip() in ("tool", "observation", "function"):
+                clipped = _clip_obs(_extract_content_text(msgs[i_m].get("content")), 2400)
+                if clipped:
+                    any_t = True
+                    tool_segs.extend([
+                        _seg("\n", None, False),
+                        _seg("", ID_TOOL_RESPONSE, False),
+                        _seg("\n" + clipped + "\n", None, False),
+                        _seg("", ID_TOOL_RESPONSE_END, False),
+                    ])
+                    t_chars += len(clipped)
+                i_m += 1
+            if any_t:
+                tool_segs.extend([_seg("", ID_IM_END, False), _seg("\n", None, False)])
+                converted.append((tool_segs, False, t_chars))
+            continue
+        item = _turn_to_segs(m)
+        if item[0]:
+            converted.append(item)
+        i_m += 1
     if not converted:
         return []
 

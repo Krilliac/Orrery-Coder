@@ -1,7 +1,8 @@
 """Generate original, privacy-free synthetic P0/P1 SFT dialogues targeting real developer failure modes.
 
 Strictly Python stdlib only, zero private data, zero benchmark copies, zero host execution.
-Emits Orrery native `segments` rows with exact special token IDs (`4..9`, `16..19`) covering:
+Emits Orrery runtime format v1 `segments` rows (`formats.CHAT_TEMPLATE_JINJA`: text role headers,
+tool responses inside `user` turns, real `<think>`=20/`</think>`=21, `<tool_call>`=16/17, `<tool_response>`=18/19):
   1. Windows PowerShell 5.1 syntax, quoting, `;` vs `&&`, `$LASTEXITCODE`, UTF-8 vs `cp1252`, and cmdlet recovery.
   2. Git worktree, branch, rebase, conflict resolution, and CI/PR triage workflows.
   3. MSVC C++20 compiler (`C####`), linker (`LNK####`), and CMake/Ninja/vcpkg build-error diagnosis & repair.
@@ -19,14 +20,12 @@ from typing import Any, Sequence
 
 ID_IM_START = 4
 ID_IM_END = 5
-ID_SYSTEM = 6
-ID_USER = 7
-ID_ASSISTANT = 8
-ID_TOOL = 9
 ID_TOOL_CALL = 16
 ID_TOOL_CALL_END = 17
 ID_TOOL_RESPONSE = 18
 ID_TOOL_RESPONSE_END = 19
+ID_THINK = 20
+ID_THINK_END = 21
 
 SYS_PROMPT = (
     "You are a concise, precise systems and coding assistant working on Windows (PowerShell 5.1) and Linux. "
@@ -46,28 +45,27 @@ def _seg(text: str = "", special_id: int | None = None, supervised: bool = False
 
 
 def _make_dialogue(turns: list[tuple[Any, ...]]) -> dict[str, Any]:
-    """Build an Orrery native `segments` row from `[('system'|'user'|'assistant'|'tool', text), ('tool_call', thought, name, args), ...]`."""
+    """Build an Orrery runtime format v1 `segments` row (`formats.CHAT_TEMPLATE_JINJA`, real <think>=20/21)."""
     segs: list[dict[str, Any]] = []
-    role_map = {"system": ID_SYSTEM, "user": ID_USER, "assistant": ID_ASSISTANT, "tool": ID_TOOL}
     for item in turns:
         kind = item[0]
         if kind in ("system", "user"):
-            segs.extend([_seg("", ID_IM_START, False), _seg("", role_map[kind], False), _seg("\n" + str(item[1]), None, False), _seg("", ID_IM_END, False), _seg("\n", None, False)])
+            segs.extend([_seg("", ID_IM_START, False), _seg(f"{kind}\n", None, False), _seg(str(item[1]), None, False), _seg("", ID_IM_END, False), _seg("\n", None, False)])
         elif kind == "tool":
             segs.extend([
-                _seg("", ID_IM_START, False), _seg("", ID_TOOL, False), _seg("\n", None, False),
+                _seg("", ID_IM_START, False), _seg("user\n", None, False),
                 _seg("", ID_TOOL_RESPONSE, False), _seg("\n" + str(item[1]) + "\n", None, False), _seg("", ID_TOOL_RESPONSE_END, False),
                 _seg("", ID_IM_END, False), _seg("\n", None, False),
             ])
         elif kind == "tool_call":
             thought, name, args = item[1], item[2], item[3]
             call_json = json.dumps({"name": name, "arguments": args}, ensure_ascii=False)
-            segs.extend([_seg("", ID_IM_START, False), _seg("", ID_ASSISTANT, False), _seg("\n", None, True)])
+            segs.extend([_seg("", ID_IM_START, False), _seg("assistant\n", None, False)])
             if thought:
-                segs.append(_seg(thought + "\n", None, True))
+                segs.extend([_seg("", ID_THINK, True), _seg("\n" + str(thought) + "\n", None, True), _seg("", ID_THINK_END, True), _seg("\n", None, True)])
             segs.extend([_seg("", ID_TOOL_CALL, True), _seg("\n" + call_json + "\n", None, True), _seg("", ID_TOOL_CALL_END, True), _seg("", ID_IM_END, True), _seg("\n", None, False)])
         elif kind == "assistant":
-            segs.extend([_seg("", ID_IM_START, False), _seg("", ID_ASSISTANT, False), _seg("\n" + str(item[1]), None, True), _seg("", ID_IM_END, True), _seg("\n", None, False)])
+            segs.extend([_seg("", ID_IM_START, False), _seg("assistant\n", None, False), _seg(str(item[1]), None, True), _seg("", ID_IM_END, True), _seg("\n", None, False)])
     return {"segments": segs}
 
 

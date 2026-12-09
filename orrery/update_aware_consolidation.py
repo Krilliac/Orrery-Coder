@@ -29,14 +29,12 @@ from typing import Any, Callable
 
 IM_START_ID = 4
 IM_END_ID = 5
-SYSTEM_ID = 6
-USER_ID = 7
-ASSISTANT_ID = 8
-THOUGHT_ID = 9
 TOOL_CALL_OPEN_ID = 16
 TOOL_CALL_CLOSE_ID = 17
 TOOL_RESP_OPEN_ID = 18
 TOOL_RESP_CLOSE_ID = 19
+THINK_OPEN_ID = 20
+THINK_CLOSE_ID = 21
 
 # Self-safe pattern (no literal drive/home prefix in source, matching orrery_cloud_train's staging guard).
 _LEAK_RE = re.compile(
@@ -166,48 +164,51 @@ def episode_to_training_row(ep: FailureRepairEpisode) -> dict[str, Any]:
     )
 
     segs: list[dict[str, Any]] = [
-        # <system>
+        # system (Orrery runtime format v1: text role header separated from content for exact decontam)
         _seg("", supervised=False, special_id=IM_START_ID),
-        _seg("", supervised=False, special_id=SYSTEM_ID),
-        _seg("\n" + sys_msg, supervised=False),
+        _seg("system\n", supervised=False),
+        _seg(sys_msg, supervised=False),
         _seg("", supervised=False, special_id=IM_END_ID),
         _seg("\n", supervised=False),
-        # <user> initial task
+        # user: initial task
         _seg("", supervised=False, special_id=IM_START_ID),
-        _seg("", supervised=False, special_id=USER_ID),
-        _seg("\n" + ep.prompt.strip(), supervised=False),
+        _seg("user\n", supervised=False),
+        _seg(ep.prompt.strip(), supervised=False),
         _seg("", supervised=False, special_id=IM_END_ID),
         _seg("\n", supervised=False),
-        # <user> observed failure feedback (masked out so we don't train on producing the broken code!)
+        # user: observed failure feedback (masked out so we don't train on producing the broken code!)
         _seg("", supervised=False, special_id=IM_START_ID),
-        _seg("", supervised=False, special_id=USER_ID),
+        _seg("user\n", supervised=False),
         _seg(
-            f"\nPrevious attempt:\n{ep.failed_attempt.strip()}\n\nObserved error:\n{ep.error_signal.strip()}\n"
+            f"Previous attempt:\n{ep.failed_attempt.strip()}\n\nObserved error:\n{ep.error_signal.strip()}\n"
             "Diagnose what broke, apply the corrected update, and verify.",
             supervised=False,
         ),
         _seg("", supervised=False, special_id=IM_END_ID),
         _seg("\n", supervised=False),
-        # <assistant> update-aware thought + verification tool call
+        # assistant: update-aware <think>...</think> + verification <tool_call>
         _seg("", supervised=False, special_id=IM_START_ID),
-        _seg("", supervised=False, special_id=ASSISTANT_ID),
-        _seg("\n", supervised=False),
-        _seg("", supervised=True, special_id=THOUGHT_ID),
-        _seg(thought + "\n", supervised=True),
+        _seg("assistant\n", supervised=False),
+        _seg("", supervised=True, special_id=THINK_OPEN_ID),
+        _seg("\n" + thought + "\n", supervised=True),
+        _seg("", supervised=True, special_id=THINK_CLOSE_ID),
+        _seg("\n", supervised=True),
         _seg("", supervised=True, special_id=TOOL_CALL_OPEN_ID),
-        _seg(verify_call, supervised=True),
+        _seg("\n" + verify_call + "\n", supervised=True),
         _seg("", supervised=True, special_id=TOOL_CALL_CLOSE_ID),
         _seg("", supervised=True, special_id=IM_END_ID),
         _seg("\n", supervised=False),
-        # <tool_response> strictly unsupervised
-        _seg("", supervised=False, special_id=TOOL_RESP_OPEN_ID),
-        _seg(verify_resp, supervised=False),
-        _seg("", supervised=False, special_id=TOOL_RESP_CLOSE_ID),
-        _seg("\n", supervised=False),
-        # <assistant> final verified update answer
+        # tool response wrapped in user turn per Orrery runtime format v1 (formats.CHAT_TEMPLATE_JINJA)
         _seg("", supervised=False, special_id=IM_START_ID),
-        _seg("", supervised=False, special_id=ASSISTANT_ID),
+        _seg("user\n", supervised=False),
+        _seg("", supervised=False, special_id=TOOL_RESP_OPEN_ID),
+        _seg("\n" + verify_resp + "\n", supervised=False),
+        _seg("", supervised=False, special_id=TOOL_RESP_CLOSE_ID),
+        _seg("", supervised=False, special_id=IM_END_ID),
         _seg("\n", supervised=False),
+        # assistant: final verified update answer
+        _seg("", supervised=False, special_id=IM_START_ID),
+        _seg("assistant\n", supervised=False),
         _seg(final_answer, supervised=True),
         _seg("", supervised=True, special_id=IM_END_ID),
         _seg("\n", supervised=False),

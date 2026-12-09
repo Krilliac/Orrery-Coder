@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -51,21 +52,36 @@ import build_midtrain_shards  # noqa: E402
 from build_midtrain_shards import Segment  # noqa: E402
 
 # Fixed tok32k_ml_v2 special token IDs (never change without matching tokenizer.json).
+# Orrery runtime format v1 (`orrery/formats.py`): ChatML with text role headers
+# (`<|im_start|>system\n`, `<|im_start|>user\n`, `<|im_start|>assistant\n`), tool
+# outputs inside `user` turns (`<tool_response>...</tool_response>`), and native
+# `<think>`/`</think>` (ids 20/21). Legacy role ids 6..9 are never emitted.
+ID_EOS = 2
 ID_IM_START = 4
 ID_IM_END = 5
-ID_SYSTEM = 6
-ID_USER = 7
-ID_ASSISTANT = 8
-ID_TOOL = 9
+ID_LEGACY_SYSTEM = 6
+ID_LEGACY_USER = 7
+ID_LEGACY_ASSISTANT = 8
+ID_LEGACY_TOOL = 9
+ID_REPO_NAME = 14
 ID_FILE_SEP = 15
-ID_EOS = 2
+ID_TOOL_CALL = 16
+ID_TOOL_CALL_END = 17
+ID_TOOL_RESPONSE = 18
+ID_TOOL_RESPONSE_END = 19
+ID_THINK = 20
+ID_THINK_END = 21
 
-ROLE_TO_SPECIAL_ID: dict[str, int] = {
-    "system": ID_SYSTEM,
-    "user": ID_USER,
-    "assistant": ID_ASSISTANT,
-    "tool": ID_TOOL,
+_LEGACY_ROLE_ID_TO_NAME: dict[int, str] = {
+    ID_LEGACY_SYSTEM: "system",
+    ID_LEGACY_USER: "user",
+    ID_LEGACY_ASSISTANT: "assistant",
+    ID_LEGACY_TOOL: "user",  # Orrery v1 wraps <tool_response> inside a user turn
 }
+_VALID_CHAT_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
+_FAMILY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_LEADING_THINK_RE = re.compile(r"^\s*<think>(.*?)</think>(\s*)", re.DOTALL)
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
 
 DEFAULT_WEIGHTS: dict[str, float] = {
     "pretrain_v4_fim": 0.50,
@@ -413,8 +429,120 @@ def is_contaminated_segments(
     return is_contaminated_text(full_text, index)
 
 
+def _split_inline_protocol_tags(text: str, *, supervised: bool) -> list[Segment]:
+    """Convert ONLY structurally valid, balanced protocol blocks into special_id Segments.
+
+    Preserves literal mentions of `<think>`/`<tool_call>` inside ordinary code/regex/docstrings
+    as plain text (so unbalanced or non-JSON mentions never corrupt special token invariants).
+      - Leading `<think>...</think>` at the very start of an assistant turn -> IDs 20/21.
+      - Balanced `<tool_call>{JSON with "name"}</tool_call>` blocks -> IDs 16/17.
+    """
+    if not text:
+        return []
+    out: list[Segment] = []
+    rest = text
+
+    # 1. Optional leading balanced <think>...</think> block only at start of assistant turn.
+    m_think = _LEADING_THINK_RE.match(rest)
+    if m_think:
+        body_think = m_think.group(1)
+        ws_after = m_think.group(2)
+        # Do not convert if the inner body itself contains stray <think> tags (literal discussion).
+        if "<think>" not in body_think:
+            out.append(Segment("", ID_THINK, supervised=supervised))
+            if body_think:
+                out.append(Segment(body_think, None, supervised=supervised))
+            out.append(Segment("", ID_THINK_END, supervised=supervised))
+            if ws_after:
+                out.append(Segment(ws_after, None, supervised=supervised))
+            rest = rest[m_think.end():]
+
+    # 2. Balanced <tool_call>...</tool_call> blocks whose payload parses as a valid JSON dict with "name".
+    pos = 0
+    for m_tc in _TOOL_CALL_BLOCK_RE.finditer(rest):
+        raw_inner = m_tc.group(1)
+        try:
+            parsed = json.loads(raw_inner.strip())
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("name"), str) or not parsed["name"].strip():
+            continue
+        if m_tc.start() > pos:
+            out.append(Segment(rest[pos : m_tc.start()], None, supervised=supervised))
+        out.append(Segment("", ID_TOOL_CALL, supervised=supervised))
+        if raw_inner:
+            out.append(Segment(raw_inner, None, supervised=supervised))
+        out.append(Segment("", ID_TOOL_CALL_END, supervised=supervised))
+        pos = m_tc.end()
+    if pos < len(rest):
+        out.append(Segment(rest[pos:], None, supervised=supervised))
+    return out
+
+
+def normalize_segments_to_chatml_v1(segs: Sequence[Segment]) -> list[Segment]:
+    """Upgrade any legacy role-id segments (6..9) to Orrery runtime format v1 (`orrery/formats.py`).
+
+    Guarantees:
+      - Zero legacy role token IDs (`6, 7, 8, 9`) survive into shards (refuses stray IDs 6..9 not after `<|im_start|>`).
+      - Role headers are plain text (`system\\n`, `user\\n`, `assistant\\n`) with `supervised=False`.
+      - Legacy `<|tool|>` role headers (`<|im_start|><|tool|>...`) become `user\\n` turns while passing
+        existing `<tool_response>`/`</tool_response>` segments (IDs 18/19) through, matching `formats.CHAT_TEMPLATE_JINJA`.
+      - Already-v1 `assistant\\n` headers are forced to `supervised=False`; non-chat docs pass through cleanly.
+    """
+    out: list[Segment] = []
+    i = 0
+    n = len(segs)
+    while i < n:
+        cur = segs[i]
+        if cur.special_id == ID_IM_START and i + 1 < n and segs[i + 1].special_id in _LEGACY_ROLE_ID_TO_NAME:
+            role_id = int(segs[i + 1].special_id)
+            role_name = _LEGACY_ROLE_ID_TO_NAME[role_id]
+            out.append(Segment("", ID_IM_START, supervised=False))
+            # Always emit `<role>\n` unsupervised even if followed directly by a special_id segment.
+            out.append(Segment(role_name + "\n", None, supervised=False))
+            if i + 2 < n and segs[i + 2].special_id is None and segs[i + 2].text.startswith("\n"):
+                nxt = segs[i + 2]
+                rem = nxt.text[1:]
+                if rem:
+                    out.append(Segment(rem, None, supervised=nxt.supervised))
+                i += 3
+            else:
+                i += 2
+            continue
+        if cur.special_id in _LEGACY_ROLE_ID_TO_NAME:
+            raise ValueError(
+                f"Stray legacy role token special_id={cur.special_id} not preceded by <|im_start|> (4); "
+                "use <think> (20) / </think> (21) for reasoning and <|im_start|>user\\n<tool_response> for tool turns."
+            )
+        # Demote already-v1 `<|im_start|>assistant\n` header if marked supervised=True, or peel supervised `\n`.
+        if cur.special_id == ID_IM_START and i + 1 < n and segs[i + 1].special_id is None:
+            nxt_txt = segs[i + 1].text
+            if nxt_txt == "assistant\n" and segs[i + 1].supervised:
+                out.append(Segment("", ID_IM_START, supervised=False))
+                out.append(Segment("assistant\n", None, supervised=False))
+                i += 2
+                continue
+            if (
+                nxt_txt == "assistant"
+                and i + 2 < n
+                and segs[i + 2].special_id is None
+                and segs[i + 2].text.startswith("\n")
+                and segs[i + 2].supervised
+            ):
+                out.append(Segment("", ID_IM_START, supervised=False))
+                out.append(Segment("assistant\n", None, supervised=False))
+                rem = segs[i + 2].text[1:]
+                if rem:
+                    out.append(Segment(rem, None, supervised=True))
+                i += 3
+                continue
+        out.append(cur)
+        i += 1
+    return out
+
+
 def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
-    """Convert an instruct / chat / tool-dialogue JSONL row into ``build_midtrain_shards.Segment`` items."""
+    """Convert an instruct / chat / tool-dialogue JSONL row into canonical Orrery v1 ``Segment`` items."""
     if "segments" in row and isinstance(row["segments"], list):
         segs_raw = [
             Segment(str(s.get("text", "")), s.get("special_id"), bool(s.get("supervised", True)))
@@ -423,15 +551,16 @@ def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
         ]
         if not segs_raw:
             raise ValueError("Row 'segments' list is empty")
-        if not any(s.supervised and (bool(s.text) or s.special_id is not None) for s in segs_raw):
+        segs_v1 = normalize_segments_to_chatml_v1(segs_raw)
+        if not any(s.supervised and (bool(s.text) or s.special_id is not None) for s in segs_v1):
             raise ValueError("Row 'segments' has no non-empty supervised segment")
-        return segs_raw
+        return segs_v1
 
     messages: list[dict[str, str]] = []
     if isinstance(row.get("messages"), list):
         for m in row["messages"]:
             if isinstance(m, Mapping) and m.get("role") and m.get("content") is not None:
-                messages.append({"role": str(m["role"]).lower(), "content": str(m["content"])})
+                messages.append({"role": str(m["role"]).lower().strip(), "content": str(m["content"])})
         resp = row.get("response")
         if isinstance(resp, str) and resp.strip():
             if not messages or messages[-1]["role"] != "assistant":
@@ -452,20 +581,44 @@ def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
 
     segs: list[Segment] = []
     has_supervised = False
-    for m in messages:
+    idx = 0
+    total_msgs = len(messages)
+    while idx < total_msgs:
+        m = messages[idx]
         role = m["role"]
-        role_id = ROLE_TO_SPECIAL_ID.get(role)
-        if role_id is None:
-            raise ValueError(f"Unsupported message role {role!r}; expected one of {sorted(ROLE_TO_SPECIAL_ID)}")
-        sup = role == "assistant"
+        if role not in _VALID_CHAT_ROLES:
+            raise ValueError(f"Unsupported message role {role!r}; expected one of {sorted(_VALID_CHAT_ROLES)}")
+        if role == "tool":
+            # Group consecutive tool messages into a single `<|im_start|>user` turn matching formats.CHAT_TEMPLATE_JINJA.
+            segs.append(Segment("", ID_IM_START, supervised=False))
+            segs.append(Segment("user", None, supervised=False))
+            while idx < total_msgs and messages[idx]["role"] == "tool":
+                t_body = messages[idx]["content"].strip()
+                segs.append(Segment("\n", None, supervised=False))
+                segs.append(Segment("", ID_TOOL_RESPONSE, supervised=False))
+                segs.append(Segment("\n" + t_body + "\n", None, supervised=False))
+                segs.append(Segment("", ID_TOOL_RESPONSE_END, supervised=False))
+                idx += 1
+            segs.append(Segment("", ID_IM_END, supervised=False))
+            segs.append(Segment("\n", None, supervised=False))
+            continue
+
         content = m["content"]
+        sup = role == "assistant"
         if sup and content:
             has_supervised = True
         segs.append(Segment("", ID_IM_START, supervised=False))
-        segs.append(Segment("", role_id, supervised=False))
-        segs.append(Segment("\n" + content, None, supervised=sup))
-        segs.append(Segment("", ID_IM_END, supervised=sup))
+        if sup:
+            segs.append(Segment("assistant\n", None, supervised=False))
+            segs.extend(_split_inline_protocol_tags(content, supervised=True))
+            segs.append(Segment("", ID_IM_END, supervised=True))
+        else:
+            segs.append(Segment(f"{role}\n", None, supervised=False))
+            segs.append(Segment(content, None, supervised=False))
+            segs.append(Segment("", ID_IM_END, supervised=False))
         segs.append(Segment("\n", None, supervised=False))
+        idx += 1
+
     if not has_supervised:
         raise ValueError("Row has no non-empty assistant turn to supervise")
     return segs
@@ -878,6 +1031,7 @@ def prepare_stage2_bundle(
     base_proof_path: Path,
     eval_paths: Sequence[Path],
     weights: Mapping[str, float] | None = None,
+    extra_families: Mapping[str, tuple[Sequence[Path], float]] | None = None,
     fim_rate: float = 0.50,
     fim_spm_rate: float = 0.50,
     fim_ast_fraction: float = 0.90,
@@ -886,15 +1040,36 @@ def prepare_stage2_bundle(
     dry_run: bool = True,
     encode_override: tuple[Callable[[Sequence[str]], list[list[int]]], str, int] | None = None,
 ) -> dict[str, Any]:
-    """Plan (``dry_run=True``) or materialize (``dry_run=False``) the full 3-family Stage 2 annealing bundle."""
+    """Plan (``dry_run=True``) or materialize (``dry_run=False``) the full multi-family Stage 2 annealing bundle."""
     from orrery.data_pipeline import load_manifest, manifest_train_shards
 
     w_map = dict(DEFAULT_WEIGHTS)
     if weights:
         w_map.update({k: float(v) for k, v in weights.items()})
     for k in ("pretrain_v4_fim", "opencode_instruct", "tool_chat_test"):
-        if w_map.get(k, 0.0) <= 0.0:
-            raise ValueError(f"Weight for {k!r} must be > 0, got {w_map.get(k)!r}")
+        val_w = w_map.get(k, 0.0)
+        if not (math.isfinite(val_w) and val_w > 0.0):
+            raise ValueError(f"Weight for {k!r} must be a finite value > 0, got {val_w!r}")
+
+    extra_norm: dict[str, tuple[list[Path], float]] = {}
+    if extra_families:
+        reserved = {"pretrain_v4_fim", "opencode_instruct", "tool_chat_test"}
+        for fname, (paths, fweight) in extra_families.items():
+            fn = str(fname).strip()
+            if not fn or fn in reserved or not _FAMILY_NAME_RE.fullmatch(fn):
+                raise ValueError(
+                    f"Invalid extra family name {fname!r}: must match [A-Za-z0-9_-]+ and not be in {sorted(reserved)}"
+                )
+            fw = float(fweight)
+            if not (math.isfinite(fw) and fw > 0.0):
+                raise ValueError(f"Weight for extra family {fn!r} must be a finite value > 0, got {fw!r}")
+            plist = [Path(p) for p in paths]
+            if not plist:
+                raise ValueError(f"Extra family {fn!r} requires at least one JSONL path")
+            for p in plist:
+                if not p.is_file():
+                    raise FileNotFoundError(f"Missing extra family {fn!r} JSONL source: {p}")
+            extra_norm[fn] = (plist, fw)
 
     out_root = Path(out_dir)
     src_pretrain_manifest_path = Path(pretrain_shard_dir) / "manifest.json"
@@ -963,6 +1138,16 @@ def prepare_stage2_bundle(
             "loss_mask_sidecar": "lossmask",
         },
     ]
+    for fn, (_, fw) in extra_norm.items():
+        families_spec.append(
+            {
+                "name": fn,
+                "manifest": f"{fn}/manifest.json",
+                "weight": fw,
+                "fim_rate": 0.0,
+                "loss_mask_sidecar": "lossmask",
+            }
+        )
 
     plan: dict[str, Any] = {
         "dry_run": bool(dry_run),
@@ -972,6 +1157,7 @@ def prepare_stage2_bundle(
         "base_proof_binding": base_binding_mode,
         "instruct_sources": [str(p) for p in instruct_jsonls],
         "tool_sources": [str(p) for p in tool_jsonls],
+        "extra_families": {fn: [str(p) for p in plist] for fn, (plist, _) in extra_norm.items()},
         "eval_paths": [str(p) for p in eval_paths],
         "eval_sources_checked_count": len(checked_evals),
         "families_spec": families_spec,
@@ -1021,14 +1207,31 @@ def prepare_stage2_bundle(
         progress_label="tool_chat_test",
     )
 
+    # 3b. Extra structured annealing families (e.g. repo_4k_fim, math_prose_anneal)
+    extra_results: dict[str, tuple[dict[str, Any], dict[str, int]]] = {}
+    for fn, (plist, _) in extra_norm.items():
+        em, es = _build_streaming_midtrain_family(
+            out_dir=out_root / fn,
+            jsonl_paths=plist,
+            eval_index=eval_index,
+            encode_fn=encode_fn,
+            tokenizer_json_sha256=tok_sha,
+            tokenizer_dir_rel=tok_rel,
+            vocab_size=vocab_size,
+            shard_tokens=shard_tokens,
+            progress_label=fn,
+        )
+        extra_results[fn] = (em, es)
+
     # 4. Write stage2_families.json
     families_json_path = out_root / "stage2_families.json"
     families_json_path.write_text(json.dumps(families_spec, indent=2) + "\n", encoding="utf-8")
 
-    # 5. Build combined fail-closed DECONTAMINATION-PROOF-STAGE2.json bound to all 3 family manifests & every shard.
+    # 5. Build combined fail-closed DECONTAMINATION-PROOF-STAGE2.json bound to all family manifests & every shard.
     fam_manifest_shas: dict[str, str] = {}
     proof_files: dict[str, dict[str, Any]] = {}
-    for fam_name in ("pretrain_v4_fim", "opencode_instruct", "tool_chat_test"):
+    all_family_names = ("pretrain_v4_fim", "opencode_instruct", "tool_chat_test", *extra_norm.keys())
+    for fam_name in all_family_names:
         fm_path = out_root / fam_name / "manifest.json"
         fam_manifest_shas[fam_name] = _sha256_file(fm_path)
         fm_obj = json.loads(fm_path.read_text(encoding="utf-8"))
@@ -1051,6 +1254,11 @@ def prepare_stage2_bundle(
     eval_count = max(len(all_checked), int(base_proof.get("eval_sources_checked_count") or 0))
     assert eval_count >= 1, "Fail-closed invariant: eval_sources_checked_count must be >= 1"
 
+    dropped_map = {
+        "opencode_instruct": ins_stats["dropped_contaminated"],
+        "tool_chat_test": tool_stats["dropped_contaminated"],
+        **{fn: es["dropped_contaminated"] for fn, (_, es) in extra_results.items()},
+    }
     proof_obj = {
         "schema": "orrery-zero-decontamination-proof-v2",
         "stage": "option-b-stage2-annealing",
@@ -1060,10 +1268,7 @@ def prepare_stage2_bundle(
         "eval_sources_checked": all_checked,
         "base_proof_sha256": _sha256_file(bp),
         "base_proof_binding": base_binding_mode,
-        "dropped_before_sharding": {
-            "opencode_instruct": ins_stats["dropped_contaminated"],
-            "tool_chat_test": tool_stats["dropped_contaminated"],
-        },
+        "dropped_before_sharding": dropped_map,
         "family_manifest_sha256": fam_manifest_shas,
         "files": proof_files,
     }
@@ -1078,6 +1283,7 @@ def prepare_stage2_bundle(
             "pretrain_v4_fim": pre_info,
             "opencode_instruct": {"filter_stats": ins_stats, "token_counts": ins_manifest["token_counts"]},
             "tool_chat_test": {"filter_stats": tool_stats, "token_counts": tool_manifest["token_counts"]},
+            **{fn: {"filter_stats": es, "token_counts": em["token_counts"]} for fn, (em, es) in extra_results.items()},
             "blocked_hits": 0,
         }
     )
@@ -1091,6 +1297,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--pretrain-shard-dir", type=Path, required=True)
     ap.add_argument("--instruct-jsonl", type=Path, action="append", required=True)
     ap.add_argument("--tool-jsonl", type=Path, action="append", required=True)
+    ap.add_argument(
+        "--weight",
+        action="append",
+        default=[],
+        help="Override base family weight as name=float (e.g. pretrain_v4_fim=0.32)",
+    )
+    ap.add_argument(
+        "--extra-family",
+        action="append",
+        default=[],
+        help="Add an extra structured family as name=weight=path1;path2 (repeatable)",
+    )
     ap.add_argument(
         "--base-proof",
         type=Path,
@@ -1112,6 +1330,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--execute", action="store_true", help="Materialize shards & proof (dry-run by default)")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
+    weights: dict[str, float] = {}
+    for spec in args.weight:
+        k, eq, v = spec.partition("=")
+        if not eq or not k.strip():
+            raise ValueError(f"Invalid --weight {spec!r}; expected name=float")
+        weights[k.strip()] = float(v)
+
+    extra_families: dict[str, tuple[list[Path], float]] = {}
+    for spec in args.extra_family:
+        parts = spec.split("=", 2)
+        if len(parts) != 3:
+            raise ValueError(f"Invalid --extra-family {spec!r}; expected name=weight=path1;path2")
+        fn, fw_s, paths_s = parts
+        fn_clean = fn.strip()
+        if fn_clean in extra_families:
+            raise ValueError(f"Duplicate --extra-family name: {fn_clean!r}")
+        paths = [Path(p.strip()) for p in paths_s.split(";") if p.strip()]
+        extra_families[fn_clean] = (paths, float(fw_s))
+
     res = prepare_stage2_bundle(
         out_dir=args.out_dir,
         tokenizer_dir=args.tokenizer_dir,
@@ -1120,6 +1357,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tool_jsonls=args.tool_jsonl,
         base_proof_path=args.base_proof,
         eval_paths=args.eval_path,
+        weights=weights or None,
+        extra_families=extra_families or None,
         fim_rate=args.fim_rate,
         fim_spm_rate=args.fim_spm_rate,
         fim_ast_fraction=args.fim_ast_fraction,

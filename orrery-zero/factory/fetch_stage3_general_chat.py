@@ -27,9 +27,6 @@ from huggingface_hub import HfApi, hf_hub_download
 EOS_ID = 2
 IM_START_ID = 4
 IM_END_ID = 5
-SYSTEM_ID = 6
-USER_ID = 7
-ASSISTANT_ID = 8
 FILE_SEP_ID = 15
 
 # Filter out identity-polluting or robotic boilerplate phrases
@@ -73,15 +70,19 @@ def format_conversation(messages: list[dict[str, Any]], doc_id: str) -> dict[str
             return None
 
     # Outer <file_sep> (15) and <eos> (2) are added by _build_streaming_midtrain_family.
+    # Emits canonical Orrery runtime format v1 (formats.CHAT_TEMPLATE_JINJA).
     segs: list[dict[str, Any]] = []
     for role, content in cleaned:
         sup = role == "assistant"
-        rid = ASSISTANT_ID if sup else USER_ID
         segs.append(_seg("", supervised=False, special_id=IM_START_ID))
-        segs.append(_seg("", supervised=False, special_id=rid))
-        segs.append(_seg("\n", supervised=False))
-        segs.append(_seg(content, supervised=sup))
-        segs.append(_seg("", supervised=sup, special_id=IM_END_ID))
+        if sup:
+            segs.append(_seg("assistant\n", supervised=False))
+            segs.append(_seg(content, supervised=True))
+            segs.append(_seg("", supervised=True, special_id=IM_END_ID))
+        else:
+            segs.append(_seg(f"{role}\n", supervised=False))
+            segs.append(_seg(content, supervised=False))
+            segs.append(_seg("", supervised=False, special_id=IM_END_ID))
         segs.append(_seg("\n", supervised=False))
     return {"segments": segs, "meta": {"source": "HuggingFaceH4/ultrachat_200k", "license": "MIT", "doc_id": doc_id}}
 

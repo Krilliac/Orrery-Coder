@@ -3098,6 +3098,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override RoPE base frequency (e.g. 50000 for 2048->4096 ABF context extension on fresh runs or --resume)",
     )
     parser.add_argument(
+        "--reinit-control-rows",
+        action="store_true",
+        help="On fresh --resume (no --resume-state), mean-initialize untrained chat/tool/think/repo control token rows "
+        "(ids 4,5,14,16..21) from ordinary token embeddings before mid-train/SFT.",
+    )
+    parser.add_argument(
         "--attn-backend",
         choices=ATTENTION_BACKENDS,
         default="auto",
@@ -3538,6 +3544,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         rt = float(args.rope_theta)
         if not (math.isfinite(rt) and rt >= 100.0):
             problems.append(f"--rope-theta must be a finite value >= 100, got {args.rope_theta}")
+    if getattr(args, "reinit_control_rows", False) and args.resume is None:
+        problems.append("--reinit-control-rows requires --resume (fresh Stage 1 -> Stage 2 checkpoint handoff)")
     if not (0.0 < args.toks_collapse_frac <= 1.0):
         problems.append(f"--toks-collapse-frac must be in (0, 1], got {args.toks_collapse_frac}")
     at_least("--vocab-size", args.vocab_size, 1)
@@ -4491,6 +4499,44 @@ def _main_body(
             n_rope = model.set_rope_theta(new_theta)
             print(
                 f"RoPE ABF override on --resume: rope_theta {old_theta:g} -> {new_theta:g} ({n_rope} RotaryEmbedding module(s))",
+                flush=True,
+            )
+        if getattr(args, "reinit_control_rows", False) and resume_file is None:
+            from orrery import formats as _orrery_formats
+
+            _ctrl_names = (
+                _orrery_formats.IM_START,
+                _orrery_formats.IM_END,
+                _orrery_formats.REPO_NAME,
+                *_orrery_formats.TEXT_VISIBLE_MARKERS,
+            )
+            _ctrl_ids = [
+                _orrery_formats.SPECIAL_TOKEN_IDS[n]
+                for n in _ctrl_names
+                if n in _orrery_formats.SPECIAL_TOKEN_IDS
+            ]
+            _emb = model.get_input_embeddings()
+            _head = model.get_output_embeddings()
+            _weights = []
+            if _emb is not None and hasattr(_emb, "weight"):
+                _weights.append(_emb.weight)
+            if _head is not None and hasattr(_head, "weight") and (_emb is None or _head.weight is not _emb.weight):
+                _weights.append(_head.weight)
+            reinit_applied = False
+            with torch.no_grad():
+                for _w in _weights:
+                    if _w.shape[0] <= _orrery_formats.NUM_SPECIAL_TOKENS or max(_ctrl_ids) >= _w.shape[0]:
+                        raise ValueError(
+                            f"--reinit-control-rows requires vocab_size > {_orrery_formats.NUM_SPECIAL_TOKENS} "
+                            f"and > max control id {max(_ctrl_ids)}, got {_w.shape[0]}"
+                        )
+                    _mean_vec = _w[_orrery_formats.NUM_SPECIAL_TOKENS:].float().mean(dim=0).to(_w.dtype)
+                    _w[_ctrl_ids] = _mean_vec
+                    reinit_applied = True
+            if not reinit_applied:
+                raise RuntimeError("--reinit-control-rows found no embedding weight to reinitialize")
+            print(
+                f"Reinitialized untrained control-token embeddings on fresh --resume: ids={_ctrl_ids}",
                 flush=True,
             )
         # The architecture comes from the checkpoint, not from --preset (default 'tiny', refused when given): label the

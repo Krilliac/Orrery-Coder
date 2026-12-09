@@ -10,9 +10,9 @@ Open-licensed sources:
   2. `bigcode/self-oss-instruct-sc2-exec-filter-50k` (ODC-BY, ungated): execution-filtered Python instruct rows
      (`instruction` -> `response`) into `self_oss_instruct.jsonl`.
   3. `glaiveai/glaive-function-calling-v2` (Apache-2.0, ungated) + `NousResearch/hermes-function-calling-v1`
-     (Apache-2.0, ungated): normalized into Orrery native `segments` rows carrying exact special token IDs
-     (`4..9`, `16..19`: `<|im_start|>`, `<|im_end|>`, `<|system|>`, `<|user|>`, `<|assistant|>`, `<|tool|>`,
-     `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`) with assistant-only supervision.
+     (Apache-2.0, ungated): normalized into Orrery v1 ChatML `segments` rows (`<|im_start|>`=4, `<|im_end|>`=5,
+     text role headers `system\n`/`user\n`/`assistant\n`, tool calls `<tool_call>`=16/`</tool_call>`=17, and
+     user-wrapped `<tool_response>`=18/`</tool_response>`=19) with assistant-only supervision.
 """
 from __future__ import annotations
 
@@ -31,24 +31,15 @@ os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["HIP_VISIBLE_DEVICES"] = "-1"
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 
-# Fixed tok32k_ml_v2 special token IDs
+# Fixed tok32k_ml_v2 special token IDs (Orrery runtime format v1: text role headers, tool responses in user turn)
 ID_IM_START = 4
 ID_IM_END = 5
-ID_SYSTEM = 6
-ID_USER = 7
-ID_ASSISTANT = 8
-ID_TOOL = 9
 ID_TOOL_CALL = 16
 ID_TOOL_CALL_END = 17
 ID_TOOL_RESPONSE = 18
 ID_TOOL_RESPONSE_END = 19
-
-_ROLE_ID = {
-    "system": ID_SYSTEM,
-    "user": ID_USER,
-    "assistant": ID_ASSISTANT,
-    "tool": ID_TOOL,
-}
+ID_THINK = 20
+ID_THINK_END = 21
 
 _GLAIVE_TURN_RE = re.compile(r"(?:^|\n\s*)(USER|ASSISTANT|FUNCTION RESPONSE):\s*", re.MULTILINE)
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
@@ -68,20 +59,21 @@ def _seg(text: str = "", special_id: int | None = None, supervised: bool = False
 
 
 def _append_assistant_segments(segs: list[dict[str, Any]], text: str) -> bool:
-    """Append an assistant turn as Orrery segments, turning `<tool_call>...</tool_call>` into token IDs 16/17."""
+    """Append an assistant turn as Orrery v1 segments, turning `<tool_call>...</tool_call>` into token IDs 16/17."""
     cleaned = text.replace("<|endoftext|>", "").strip()
     if not cleaned:
         return False
     segs.append(_seg("", ID_IM_START, False))
-    segs.append(_seg("", ID_ASSISTANT, False))
-    segs.append(_seg("\n", None, True))
+    segs.append(_seg("assistant\n", None, False))
     pos = 0
     matched_any = False
     for m in _TOOL_CALL_TAG_RE.finditer(cleaned):
-        matched_any = True
         pre = cleaned[pos : m.start()].strip()
         if pre:
-            segs.append(_seg(pre + "\n", None, True))
+            segs.append(_seg(("\n" if matched_any else "") + pre + "\n", None, True))
+        elif matched_any:
+            segs.append(_seg("\n", None, True))
+        matched_any = True
         payload = m.group(1).strip()
         segs.append(_seg("", ID_TOOL_CALL, True))
         segs.append(_seg("\n" + payload + "\n", None, True))
@@ -95,25 +87,31 @@ def _append_assistant_segments(segs: list[dict[str, Any]], text: str) -> bool:
     return True
 
 
-def _append_tool_segments(segs: list[dict[str, Any]], text: str) -> None:
-    """Append a tool observation turn as Orrery segments (unsupervised), emitting token IDs 18/19."""
-    cleaned = text.strip()
-    if not cleaned:
+def _append_tool_segments(segs: list[dict[str, Any]], text_or_texts: str | Sequence[str]) -> None:
+    """Append one or more consecutive tool responses as a single Orrery v1 user-wrapped turn (IDs 18/19)."""
+    raw_items = [text_or_texts] if isinstance(text_or_texts, str) else list(text_or_texts)
+    payloads: list[str] = []
+    for raw in raw_items:
+        cleaned = str(raw).strip()
+        if not cleaned:
+            continue
+        matches = list(_TOOL_RESP_TAG_RE.finditer(cleaned))
+        if matches:
+            for m in matches:
+                p = m.group(1).strip()
+                if p:
+                    payloads.append(p)
+        else:
+            payloads.append(cleaned)
+    if not payloads:
         return
     segs.append(_seg("", ID_IM_START, False))
-    segs.append(_seg("", ID_TOOL, False))
-    segs.append(_seg("\n", None, False))
-    matches = list(_TOOL_RESP_TAG_RE.finditer(cleaned))
-    if matches:
-        for idx, m in enumerate(matches):
-            if idx > 0:
-                segs.append(_seg("\n", None, False))
-            segs.append(_seg("", ID_TOOL_RESPONSE, False))
-            segs.append(_seg("\n" + m.group(1).strip() + "\n", None, False))
-            segs.append(_seg("", ID_TOOL_RESPONSE_END, False))
-    else:
+    segs.append(_seg("user\n", None, False))
+    for idx, payload in enumerate(payloads):
+        if idx > 0:
+            segs.append(_seg("\n", None, False))
         segs.append(_seg("", ID_TOOL_RESPONSE, False))
-        segs.append(_seg("\n" + cleaned + "\n", None, False))
+        segs.append(_seg("\n" + payload + "\n", None, False))
         segs.append(_seg("", ID_TOOL_RESPONSE_END, False))
     segs.append(_seg("", ID_IM_END, False))
     segs.append(_seg("\n", None, False))
@@ -124,8 +122,8 @@ def _append_plain_turn(segs: list[dict[str, Any]], role: str, text: str) -> None
     if not cleaned:
         return
     segs.append(_seg("", ID_IM_START, False))
-    segs.append(_seg("", _ROLE_ID[role], False))
-    segs.append(_seg("\n" + cleaned, None, False))
+    segs.append(_seg(f"{role}\n", None, False))
+    segs.append(_seg(cleaned, None, False))
     segs.append(_seg("", ID_IM_END, False))
     segs.append(_seg("\n", None, False))
 
@@ -148,6 +146,7 @@ def convert_glaive_row(row: dict[str, Any]) -> dict[str, Any] | None:
         _append_plain_turn(segs, "system", sys_raw)
 
     has_supervised = False
+    pending_tools: list[str] = []
     for idx, m in enumerate(matches):
         role_tag = m.group(1)
         body_start = m.end()
@@ -155,10 +154,14 @@ def convert_glaive_row(row: dict[str, Any]) -> dict[str, Any] | None:
         body = chat[body_start:body_end].replace("<|endoftext|>", "").strip()
         if not body:
             continue
+        if role_tag == "FUNCTION RESPONSE":
+            pending_tools.append(body)
+            continue
+        if pending_tools:
+            _append_tool_segments(segs, pending_tools)
+            pending_tools.clear()
         if role_tag == "USER":
             _append_plain_turn(segs, "user", body)
-        elif role_tag == "FUNCTION RESPONSE":
-            _append_tool_segments(segs, body)
         elif role_tag == "ASSISTANT":
             # Glaive emits `<functioncall> {"name": ..., "arguments": ...}` without closing tag.
             if "<functioncall>" in body:
@@ -171,6 +174,8 @@ def convert_glaive_row(row: dict[str, Any]) -> dict[str, Any] | None:
             else:
                 if _append_assistant_segments(segs, body):
                     has_supervised = True
+    if pending_tools:
+        _append_tool_segments(segs, pending_tools)
     if not has_supervised:
         return None
     return {"segments": segs}
@@ -183,6 +188,7 @@ def convert_hermes_row(row: dict[str, Any]) -> dict[str, Any] | None:
         return None
     segs: list[dict[str, Any]] = []
     has_supervised = False
+    pending_tools: list[str] = []
     for turn in convs:
         if not isinstance(turn, dict):
             continue
@@ -190,15 +196,21 @@ def convert_hermes_row(row: dict[str, Any]) -> dict[str, Any] | None:
         val = str(turn.get("value") or "").strip()
         if not val:
             continue
+        if frm in ("tool", "observation", "function"):
+            pending_tools.append(val)
+            continue
+        if pending_tools:
+            _append_tool_segments(segs, pending_tools)
+            pending_tools.clear()
         if frm == "system":
             _append_plain_turn(segs, "system", val)
         elif frm in ("human", "user"):
             _append_plain_turn(segs, "user", val)
-        elif frm in ("tool", "observation", "function"):
-            _append_tool_segments(segs, val)
         elif frm in ("gpt", "assistant", "model"):
             if _append_assistant_segments(segs, val):
                 has_supervised = True
+    if pending_tools:
+        _append_tool_segments(segs, pending_tools)
     if not has_supervised:
         return None
     return {"segments": segs}
