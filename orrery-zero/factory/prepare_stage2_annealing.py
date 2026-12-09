@@ -519,6 +519,189 @@ def _read_and_filter_jsonl(
     return train_docs, val_docs, stats
 
 
+def _build_streaming_midtrain_family(
+    *,
+    out_dir: Path,
+    jsonl_paths: Sequence[Path],
+    eval_index: EvalFingerprintIndex,
+    encode_fn: Callable[[Sequence[str]], list[list[int]]],
+    tokenizer_json_sha256: str,
+    tokenizer_dir_rel: str,
+    vocab_size: int,
+    shard_tokens: int = 25_000_000,
+    val_mod: int = 200,
+    encode_batch_docs: int = 4096,
+    max_rows: int | None = None,
+    doc_start_id: int = build_midtrain_shards.DEFAULT_DOC_START_ID,
+    eos_id: int = build_midtrain_shards.DEFAULT_EOS_ID,
+    progress_label: str = "",
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Stream-filter and shard JSONL rows into ``midtrain-structured`` + ``.lossmask.bin`` with bounded RAM (~200 MB)."""
+    out = Path(out_dir)
+    if out.exists() and any(out.iterdir()):
+        raise ValueError(f"{out} is not empty; mid-train shards go to a new directory")
+    if shard_tokens < 1:
+        raise ValueError("shard_tokens must be >= 1")
+    out.mkdir(parents=True, exist_ok=True)
+
+    stats = {"seen": 0, "kept": 0, "dropped_contaminated": 0, "dropped_invalid": 0}
+    train_buf: list[tuple[np.ndarray, np.ndarray]] = []
+    train_buf_tokens = 0
+    val_buf: list[tuple[np.ndarray, np.ndarray]] = []
+    train_records: list[dict[str, Any]] = []
+    train_doc_counts: list[int] = []
+    train_side: list[dict[str, Any]] = []
+    used_specials: set[int] = {int(doc_start_id), int(eos_id)}
+
+    pending_train: list[list[Segment]] = []
+    pending_val: list[list[Segment]] = []
+
+    def _flush_shard(force: bool = False) -> None:
+        nonlocal train_buf_tokens
+        if not train_buf:
+            return
+        if not force and train_buf_tokens < shard_tokens:
+            return
+        idx = len(train_records)
+        rec, side = build_midtrain_shards._write_group(out, f"train_{idx:03d}", train_buf)
+        train_records.append(rec)
+        train_doc_counts.append(len(train_buf))
+        train_side.append({"filename": side["filename"], "sha256": side["sha256"], "num_bytes": side["num_bytes"]})
+        train_buf.clear()
+        train_buf_tokens = 0
+
+    def _encode_batch(batch: list[list[Segment]], target: str) -> None:
+        nonlocal train_buf_tokens
+        if not batch:
+            return
+        try:
+            encoded = build_midtrain_shards.encode_documents(
+                batch, encode_fn, doc_start_id=doc_start_id, eos_id=eos_id, vocab_size=vocab_size
+            )
+        except ValueError:
+            # Fall back doc-by-doc so one bad row drops cleanly instead of aborting the batch.
+            encoded = []
+            for doc in batch:
+                try:
+                    encoded.extend(
+                        build_midtrain_shards.encode_documents(
+                            [doc], encode_fn, doc_start_id=doc_start_id, eos_id=eos_id, vocab_size=vocab_size
+                        )
+                    )
+                except ValueError:
+                    stats["dropped_invalid"] += 1
+                    stats["kept"] -= 1
+        for toks, mask in encoded:
+            used_specials.update(int(t) for t in np.unique(toks[toks < build_midtrain_shards.NUM_FIXED_SPECIALS]))
+            if target == "val":
+                val_buf.append((toks, mask))
+            else:
+                if train_buf and train_buf_tokens + int(toks.shape[0]) > shard_tokens:
+                    _flush_shard(force=True)
+                train_buf.append((toks, mask))
+                train_buf_tokens += int(toks.shape[0])
+
+    reached_limit = False
+    for p in jsonl_paths:
+        if reached_limit:
+            break
+        with Path(p).open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                if max_rows is not None and stats["kept"] >= max_rows:
+                    reached_limit = True
+                    break
+                stats["seen"] += 1
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, Mapping):
+                        stats["dropped_invalid"] += 1
+                        continue
+                    segs = row_to_segments(row)
+                except (json.JSONDecodeError, ValueError):
+                    stats["dropped_invalid"] += 1
+                    continue
+                if is_contaminated_segments(segs, eval_index):
+                    stats["dropped_contaminated"] += 1
+                    continue
+                full_text = "\n".join(s.text for s in segs if s.text)
+                digest = int(hashlib.sha256(full_text.encode("utf-8")).hexdigest()[:8], 16)
+                if val_mod > 1 and (digest % val_mod == 0):
+                    pending_val.append(segs)
+                else:
+                    pending_train.append(segs)
+                stats["kept"] += 1
+                if len(pending_train) >= encode_batch_docs:
+                    _encode_batch(pending_train, "train")
+                    pending_train.clear()
+                if len(pending_val) >= encode_batch_docs:
+                    _encode_batch(pending_val, "val")
+                    pending_val.clear()
+                if progress_label and stats["seen"] % 100_000 == 0:
+                    print(
+                        f"[prepare_stage2] {progress_label}: seen={stats['seen']:,} kept={stats['kept']:,} "
+                        f"dropped_contam={stats['dropped_contaminated']:,} shards={len(train_records)}",
+                        flush=True,
+                    )
+
+    _encode_batch(pending_train, "train")
+    pending_train.clear()
+    _encode_batch(pending_val, "val")
+    pending_val.clear()
+
+    # Guarantee at least 1 val doc on small datasets when train_buf has >= 2 docs.
+    if not val_buf and len(train_buf) >= 2:
+        last_item = train_buf.pop()
+        train_buf_tokens -= int(last_item[0].shape[0])
+        val_buf.append(last_item)
+
+    _flush_shard(force=True)
+    if not train_records or not val_buf:
+        raise ValueError(f"Family {out.name!r} needs at least one train doc and one val doc after filtering (stats={stats})")
+
+    val_rec, val_side = build_midtrain_shards._write_group(out, "val", val_buf)
+    n_val = len(val_buf)
+    cursor = n_val
+    for rec, dcnt in zip(train_records, train_doc_counts):
+        rec["doc_range"] = [cursor, cursor + dcnt]
+        cursor += dcnt
+
+    n_train = cursor - n_val
+    manifest: dict[str, Any] = {
+        "format_version": 2,
+        "format": build_midtrain_shards.FORMAT_MARKER,
+        "kind": build_midtrain_shards.KIND,
+        "dtype": "uint16",
+        "document_format": "<|file_sep|>structured: <doc_start> segments <eos>; ids < 40 only where a segment names them",
+        "file_sep_token_id": int(doc_start_id),
+        "doc_ranges": {"tokenizer_skip": [0, 0], "val": [0, n_val], "train": [n_val, cursor]},
+        "eos_token_id": int(eos_id),
+        "tokenizer_dir": tokenizer_dir_rel,
+        "tokenizer_json_sha256": tokenizer_json_sha256,
+        "vocab_size": int(vocab_size),
+        "allowed_special_ids": sorted(used_specials),
+        "complete": True,
+        "doc_counts": {"train": n_train, "val": n_val},
+        "token_counts": {
+            "train": int(sum(r["num_tokens"] for r in train_records)),
+            "val": int(val_rec["num_tokens"]),
+        },
+        "shards": {"val": val_rec, "train_shards": train_records},
+        "sidecars": {
+            build_midtrain_shards.LOSS_MASK_NAME: {
+                "semantics": "1 = supervised token, 0 = context token (label -100); one byte per token",
+                "fill_inserted": 1,
+                "fill_pad": 0,
+                "train_shards": train_side,
+                "val": {k: val_side[k] for k in ("filename", "sha256", "num_bytes")},
+            }
+        },
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return manifest, stats
+
+
 def build_pretrain_ast_fim_family(
     *,
     src_shard_dir: Path,
@@ -650,7 +833,7 @@ def prepare_stage2_bundle(
     fim_spm_rate: float = 0.50,
     fim_ast_fraction: float = 0.90,
     max_pretrain_shards: int | None = None,
-    shard_tokens: int = 100_000_000,
+    shard_tokens: int = 25_000_000,
     dry_run: bool = True,
     encode_override: tuple[Callable[[Sequence[str]], list[list[int]]], str, int] | None = None,
 ) -> dict[str, Any]:
@@ -763,30 +946,30 @@ def prepare_stage2_bundle(
         max_train_shards=max_pretrain_shards,
     )
 
-    # 2. Instruct family (midtrain-structured + lossmask)
-    ins_train, ins_val, ins_stats = _read_and_filter_jsonl(instruct_jsonls, eval_index)
-    ins_manifest = build_midtrain_shards.build(
-        out_root / "opencode_instruct",
-        ins_train,
-        ins_val,
-        encode_fn,
+    # 2. Instruct family (streaming midtrain-structured + lossmask, bounded RAM)
+    ins_manifest, ins_stats = _build_streaming_midtrain_family(
+        out_dir=out_root / "opencode_instruct",
+        jsonl_paths=instruct_jsonls,
+        eval_index=eval_index,
+        encode_fn=encode_fn,
         tokenizer_json_sha256=tok_sha,
         tokenizer_dir_rel=tok_rel,
         vocab_size=vocab_size,
         shard_tokens=shard_tokens,
+        progress_label="opencode_instruct",
     )
 
-    # 3. Tool/Chat/Test family (midtrain-structured + lossmask)
-    tool_train, tool_val, tool_stats = _read_and_filter_jsonl(tool_jsonls, eval_index)
-    tool_manifest = build_midtrain_shards.build(
-        out_root / "tool_chat_test",
-        tool_train,
-        tool_val,
-        encode_fn,
+    # 3. Tool/Chat/Test family (streaming midtrain-structured + lossmask, bounded RAM)
+    tool_manifest, tool_stats = _build_streaming_midtrain_family(
+        out_dir=out_root / "tool_chat_test",
+        jsonl_paths=tool_jsonls,
+        eval_index=eval_index,
+        encode_fn=encode_fn,
         tokenizer_json_sha256=tok_sha,
         tokenizer_dir_rel=tok_rel,
         vocab_size=vocab_size,
         shard_tokens=shard_tokens,
+        progress_label="tool_chat_test",
     )
 
     # 4. Write stage2_families.json
@@ -876,7 +1059,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--fim-spm-rate", type=float, default=0.50)
     ap.add_argument("--fim-ast-fraction", type=float, default=0.90)
     ap.add_argument("--max-pretrain-shards", type=int, default=None)
-    ap.add_argument("--shard-tokens", type=int, default=100_000_000)
+    ap.add_argument("--shard-tokens", type=int, default=25_000_000)
     ap.add_argument("--execute", action="store_true", help="Materialize shards & proof (dry-run by default)")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
