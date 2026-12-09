@@ -2737,6 +2737,8 @@ def _build_config_from_args(
         preset_cfg["resid_dropout"] = float(args.resid_dropout)
     if getattr(args, "embed_dropout", None) is not None:
         preset_cfg["embed_dropout"] = float(args.embed_dropout)
+    if getattr(args, "rope_theta", None) is not None:
+        preset_cfg["rope_theta"] = float(args.rope_theta)
 
     return OrreryConfig(**preset_cfg)
 
@@ -3089,6 +3091,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--attn-value-residual", action="store_true", help="ResFormer value residual from the first GQA layer")
     parser.add_argument("--resid-dropout", type=float, default=None, help="Dropout on each residual branch output (default: the config's 0.0)")
     parser.add_argument("--embed-dropout", type=float, default=None, help="Dropout on the token embeddings (default: the config's 0.0)")
+    parser.add_argument(
+        "--rope-theta",
+        type=float,
+        default=None,
+        help="Override RoPE base frequency (e.g. 50000 for 2048->4096 ABF context extension on fresh runs or --resume)",
+    )
     parser.add_argument(
         "--attn-backend",
         choices=ATTENTION_BACKENDS,
@@ -3526,6 +3534,10 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--toks-collapse-windows", args.toks_collapse_windows, 1)
     if not (math.isfinite(args.grad_clip) and args.grad_clip > 0.0):
         problems.append(f"--grad-clip must be a finite value > 0, got {args.grad_clip}")
+    if getattr(args, "rope_theta", None) is not None:
+        rt = float(args.rope_theta)
+        if not (math.isfinite(rt) and rt >= 100.0):
+            problems.append(f"--rope-theta must be a finite value >= 100, got {args.rope_theta}")
     if not (0.0 < args.toks_collapse_frac <= 1.0):
         problems.append(f"--toks-collapse-frac must be in (0, 1], got {args.toks_collapse_frac}")
     at_least("--vocab-size", args.vocab_size, 1)
@@ -4068,6 +4080,20 @@ def _parse_worker_weights(raw: str | None, world_size: int) -> tuple[float, ...]
     return normalize_worker_weights(vals, world_size)
 
 
+def _effective_family_args(args: argparse.Namespace, fam: FamilySpec) -> argparse.Namespace:
+    """Apply optional per-family loader overrides (FIM / loss_mask_sidecar) onto a shallow copy of ``args``."""
+    overrides = fam.loader_overrides_dict()
+    if not overrides:
+        return args
+    eff = argparse.Namespace(**vars(args))
+    for k, v in overrides.items():
+        if k == "loss_mask_sidecar":
+            setattr(eff, k, None if v == "" else v)
+        else:
+            setattr(eff, k, v)
+    return eff
+
+
 def _build_train_loader(
     args: argparse.Namespace,
     tokenizer: Any,
@@ -4137,10 +4163,17 @@ def _data_order_config(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "data_families", None) is not None:
         # Weights are recorded normalized (to 12 places), so [2, 1] and [4, 2] resume as the same mix, as the loader's own check does.
         specs = parse_family_specs(args.data_families)
+        if fim <= 0.0 and any((f.fim_rate or 0.0) > 0.0 and f.fim_spm_rate is None for f in specs):
+            cfg["fim_spm_rate"] = float(getattr(args, "fim_spm_rate", 0.5))
         total_w = math.fsum(f.weight for f in specs)
         probs = [round(f.weight / total_w, 12) for f in specs]
         cfg["families"] = [
-            {"name": f.name, "weight": w, "manifest_sha256": compute_file_sha256(f.manifest)}
+            {
+                "name": f.name,
+                "weight": w,
+                "manifest_sha256": compute_file_sha256(f.manifest),
+                **f.loader_overrides_dict(),
+            }
             for f, w in zip(specs, probs)
         ]
         cfg["family_exhaustion"] = _family_exhaustion(args)
@@ -4423,10 +4456,11 @@ def _main_body(
     doc_start: tuple[int | None, str] | None = None
     if manifest_info is not None:
         doc_start = resolve_doc_start(manifest_info, tokenizer)
+        any_fim = getattr(args, "fim_rate", 0.0) > 0.0 or any((f.fim_rate or 0.0) > 0.0 for f in family_specs)
         needs_opener = (
             getattr(args, "intra_doc_mask", False)
             or getattr(args, "doc_shuffle", False)
-            or getattr(args, "fim_rate", 0.0) > 0.0
+            or any_fim
             or getattr(args, "pack_mode", "concat") != "concat"
         )
         for fam in family_specs[1:] if needs_opener else []:
@@ -4435,12 +4469,7 @@ def _main_body(
                     f"data family {fam.name!r} opens documents with {resolve_doc_start(family_manifests[fam.name], tokenizer)} "
                     f"but {family_specs[0].name!r} opens them with {doc_start}: families must share one document-start token"
                 )
-        if (
-            getattr(args, "intra_doc_mask", False)
-            or getattr(args, "doc_shuffle", False)
-            or getattr(args, "fim_rate", 0.0) > 0.0
-            or getattr(args, "pack_mode", "concat") != "concat"
-        ):
+        if needs_opener:
             if doc_start[0] is None:
                 raise ValueError(
                     f"--intra-doc-mask/--doc-shuffle/--fim-rate need a document-start token, but these shards have none ({doc_start[1]})"
@@ -4456,6 +4485,14 @@ def _main_body(
     if args.resume is not None:
         model = OrreryForCausalLM.from_pretrained(args.resume)
         cfg = model.config
+        if getattr(args, "rope_theta", None) is not None:
+            old_theta = float(getattr(cfg, "rope_theta", 10000.0))
+            new_theta = float(args.rope_theta)
+            n_rope = model.set_rope_theta(new_theta)
+            print(
+                f"RoPE ABF override on --resume: rope_theta {old_theta:g} -> {new_theta:g} ({n_rope} RotaryEmbedding module(s))",
+                flush=True,
+            )
         # The architecture comes from the checkpoint, not from --preset (default 'tiny', refused when given): label the
         # run so the release name, receipt and card do not claim a preset that was not used. The label is the same with
         # and without --resume-state, so a state written by this run resumes under either command (_check_resume).
@@ -4762,11 +4799,12 @@ def _main_body(
             try:
                 for fam in family_specs:
                     fam_manifest = family_manifests[fam.name]
+                    fam_args = _effective_family_args(args, fam)
                     members.append(
                         FamilyMember(
                             name=fam.name,
                             loader=_build_train_loader(
-                                args, tokenizer, doc_start, device, fam.data_dir, fam_manifest,
+                                fam_args, tokenizer, doc_start, device, fam.data_dir, fam_manifest,
                                 allow_epochs=(exhaustion == "wrap"),
                             ),
                             weight=fam.weight,
@@ -4781,6 +4819,7 @@ def _main_body(
                     world_size=args.world_size,
                     exhaustion=exhaustion,
                     allow_manifest_mismatch=args.allow_resume_mismatch,
+                    allow_heterogeneous_sidecars=any(bool(f.loader_overrides_dict()) for f in family_specs),
                 )
             except BaseException:
                 for m in members:

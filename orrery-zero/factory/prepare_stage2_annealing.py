@@ -1,0 +1,812 @@
+"""Prepare the 3-family Option B Stage 2 annealing bundle (50% AST-FIM code replay / 35% instruct / 15% tool-chat).
+
+Strictly CPU-only (forces CUDA_VISIBLE_DEVICES=-1) and dry-run by default (pass ``--execute`` to materialize files).
+
+Fail-closed decontamination guarantees:
+  - ``--base-proof`` is REQUIRED and must pass strict zero-hit checks and cryptographically bind to
+    ``--pretrain-shard-dir`` (which is also verified via ``verify_manifest`` against ``--tokenizer-dir``).
+  - At least one ``--eval-path`` is REQUIRED, every supplied path must exist and yield readable ``.jsonl``/``.json``/
+    ``.txt`` eval files, and every instruct/tool row is checked per-segment and full-text against parsed eval prompts,
+    solutions, and tests (exact normalized match, short-prompt substring match, and 13-word n-gram overlap).
+
+Outputs inside ``--out-dir`` (new or empty):
+  - ``pretrain_v4_fim/``: regular-file copy of verified frozen pretrain shards + ``build_ast_spans`` ``.astb``
+    sidecars + ``manifest.json`` with ``sidecars.ast`` pinned by SHA-256 (never mutates the frozen source pretrain dir).
+  - ``opencode_instruct/``: ``midtrain-structured`` shards + ``.lossmask.bin`` (assistant-only supervision) built via
+    ``build_midtrain_shards`` after fail-closed decontamination against held-out eval suites.
+  - ``tool_chat_test/``: ``midtrain-structured`` shards + ``.lossmask.bin`` for tool-use / code-explanation / tests.
+  - ``stage2_families.json``: relative-path family spec with exact 0.50 / 0.35 / 0.15 weights and per-family
+    ``fim_rate`` / ``fim_mode`` / ``loss_mask_sidecar`` overrides consumed by ``train_lm --data-families`` and
+    ``orrery_cloud_train.py stage --data-families``.
+  - ``DECONTAMINATION-PROOF-STAGE2.json``: combined proof (``blocked_hits == 0``, ``eval_sources_checked_count >= 1``)
+    bound to all 3 families by both ``family_manifest_sha256`` and per-file ``sha256`` entries.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+os.environ["HIP_VISIBLE_DEVICES"] = "-1"
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+for _p in (str(REPO_ROOT), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import build_ast_spans  # noqa: E402
+import build_midtrain_shards  # noqa: E402
+from build_midtrain_shards import Segment  # noqa: E402
+
+# Fixed tok32k_ml_v2 special token IDs (never change without matching tokenizer.json).
+ID_IM_START = 4
+ID_IM_END = 5
+ID_SYSTEM = 6
+ID_USER = 7
+ID_ASSISTANT = 8
+ID_TOOL = 9
+ID_FILE_SEP = 15
+ID_EOS = 2
+
+ROLE_TO_SPECIAL_ID: dict[str, int] = {
+    "system": ID_SYSTEM,
+    "user": ID_USER,
+    "assistant": ID_ASSISTANT,
+    "tool": ID_TOOL,
+}
+
+DEFAULT_WEIGHTS: dict[str, float] = {
+    "pretrain_v4_fim": 0.50,
+    "opencode_instruct": 0.35,
+    "tool_chat_test": 0.15,
+}
+
+_WS_RE = re.compile(r"\s+")
+_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_SUPPORTED_EVAL_SUFFIXES = frozenset({".jsonl", ".json", ".txt"})
+_EVAL_META_KEYS = frozenset(
+    {
+        "id",
+        "task_id",
+        "entry_point",
+        "language",
+        "lang",
+        "path",
+        "file",
+        "filename",
+        "sha256",
+        "source",
+        "category",
+        "difficulty",
+        "dataset",
+        "split",
+        "license",
+        "schema",
+        "timestamp_utc",
+        "version",
+        "url",
+    }
+)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _norm_text(text: str) -> str:
+    return _WS_RE.sub(" ", text).strip().lower()
+
+
+def _word_ngrams(text: str, n: int = 13) -> set[tuple[str, ...]]:
+    words = _WORD_RE.findall(text.lower())
+    if len(words) < n:
+        return set()
+    return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+
+def _extract_eval_texts(value: Any, out: list[str], *, key_hint: str = "") -> None:
+    """Recursively extract eval prompt/code/test strings from parsed ``.json`` / ``.jsonl`` payloads."""
+    if isinstance(value, str):
+        if key_hint.lower() in _EVAL_META_KEYS:
+            return
+        stripped = value.strip()
+        if len(stripped) >= 20:
+            out.append(stripped)
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _extract_eval_texts(v, out, key_hint=str(k))
+        return
+    if isinstance(value, list):
+        for item in value:
+            _extract_eval_texts(item, out, key_hint=key_hint)
+
+
+def _verify_strict_proof(proof: Any, proof_path: Path) -> dict[str, Any]:
+    """Fail-closed validation of a decontamination proof JSON object (rejects bools, non-zero hits, zero evals)."""
+    if not isinstance(proof, dict) or "blocked_hits" not in proof:
+        raise ValueError(f"Malformed decontamination proof at {proof_path}: missing 'blocked_hits'")
+    raw_hits = proof["blocked_hits"]
+    if isinstance(raw_hits, bool) or not isinstance(raw_hits, int) or raw_hits != 0:
+        raise ValueError(f"Decontamination proof {proof_path} failed: blocked_hits={raw_hits!r} != 0")
+    if "eval_sources_checked_count" in proof or proof.get("schema") == "orrery-zero-decontamination-proof-v2":
+        raw_cnt = proof.get("eval_sources_checked_count")
+        if isinstance(raw_cnt, bool) or not isinstance(raw_cnt, int) or raw_cnt <= 0:
+            raise ValueError(
+                f"Decontamination proof {proof_path} failed: eval_sources_checked_count={raw_cnt!r} must be >= 1"
+            )
+    cpt_audit = proof.get("cpt_sample_audit")
+    if isinstance(cpt_audit, dict) and "blocked_hits" in cpt_audit:
+        cpt_hits = cpt_audit["blocked_hits"]
+        if isinstance(cpt_hits, bool) or not isinstance(cpt_hits, int) or cpt_hits != 0:
+            raise ValueError(
+                f"Decontamination proof {proof_path} failed: cpt_sample_audit blocked_hits={cpt_hits!r} != 0"
+            )
+    files_section = proof.get("files")
+    if isinstance(files_section, dict):
+        for fname, meta in files_section.items():
+            if isinstance(meta, dict) and "blocked_hits" in meta:
+                fhits = meta["blocked_hits"]
+                if isinstance(fhits, bool) or not isinstance(fhits, int) or fhits != 0:
+                    raise ValueError(
+                        f"Decontamination proof {proof_path} failed: file {fname!r} blocked_hits={fhits!r} != 0"
+                    )
+    return proof
+
+
+def _verify_base_proof_binding(
+    base_proof: Mapping[str, Any],
+    base_proof_path: Path,
+    src_manifest: Mapping[str, Any],
+    src_manifest_sha: str,
+    shard_records: Sequence[Mapping[str, Any]],
+) -> str:
+    """Require ``base_proof`` to cryptographically bind to ``pretrain_shard_dir`` (by manifest SHA or every shard SHA)."""
+    subset = src_manifest.get("full_stage")
+    if not isinstance(subset, Mapping):
+        subset = src_manifest.get("subset")
+    effective_sha = str(subset.get("source_manifest_sha256")) if isinstance(subset, Mapping) else src_manifest_sha
+    if base_proof.get("data_manifest_sha256") in (src_manifest_sha, effective_sha):
+        return "data_manifest_sha256"
+    fam_map = base_proof.get("family_manifest_sha256")
+    if isinstance(fam_map, Mapping) and any(v in (src_manifest_sha, effective_sha) for v in fam_map.values()):
+        return "family_manifest_sha256"
+    needed = {str(r.get("sha256")) for r in shard_records if r.get("sha256")}
+    files = base_proof.get("files")
+    covered = (
+        {str(m.get("sha256")) for m in files.values() if isinstance(m, Mapping) and m.get("sha256")}
+        if isinstance(files, Mapping)
+        else set()
+    )
+    if needed and needed <= covered:
+        return "per-file-sha256"
+    raise ValueError(
+        f"Base decontamination proof {base_proof_path} is not bound to pretrain source manifest "
+        f"(sha256={src_manifest_sha}): neither data_manifest_sha256 nor per-file SHA-256 entries cover all "
+        f"{len(needed)} copied pretrain shard(s)."
+    )
+
+
+def load_eval_fingerprints(
+    eval_paths: Sequence[Path], *, ngram_n: int = 13
+) -> tuple[set[str], set[tuple[str, ...]], set[str], list[str]]:
+    """Collect exact normalized texts, 13-word n-grams, and short-prompt norms from held-out eval files.
+
+    Fails closed if ``eval_paths`` is empty, any path is missing/unsupported, any JSON is malformed, or zero
+    usable fingerprints are loaded.
+    """
+    if not eval_paths:
+        raise ValueError("At least one --eval-path is required for fail-closed Stage 2 decontamination")
+
+    exact_norms: set[str] = set()
+    ngrams: set[tuple[str, ...]] = set()
+    short_norms: set[str] = set()
+    checked: list[str] = []
+
+    for raw_p in eval_paths:
+        p = Path(raw_p)
+        if not p.exists():
+            raise FileNotFoundError(f"Missing held-out eval path: {p}")
+        if p.is_dir():
+            files = sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in _SUPPORTED_EVAL_SUFFIXES)
+            if not files:
+                raise ValueError(f"Eval directory {p} contains no supported eval files ({sorted(_SUPPORTED_EVAL_SUFFIXES)})")
+        elif p.is_file():
+            if p.suffix.lower() not in _SUPPORTED_EVAL_SUFFIXES:
+                raise ValueError(
+                    f"Unsupported eval file extension for {p}: expected one of {sorted(_SUPPORTED_EVAL_SUFFIXES)}"
+                )
+            files = [p]
+        else:
+            raise ValueError(f"Eval path is neither a file nor a directory: {p}")
+
+        for f in files:
+            checked.append(f.name)
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            extracted: list[str] = []
+            suf = f.suffix.lower()
+            if suf == ".jsonl":
+                for line_no, line in enumerate(txt.splitlines(), start=1):
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"Malformed JSONL in eval file {f}:{line_no}: {exc}") from None
+                    _extract_eval_texts(obj, extracted)
+            elif suf == ".json":
+                try:
+                    obj = json.loads(txt)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Malformed JSON in eval file {f}: {exc}") from None
+                _extract_eval_texts(obj, extracted)
+            else:
+                if len(txt.strip()) >= 20:
+                    extracted.append(txt.strip())
+                for line in txt.splitlines():
+                    if len(line.strip()) >= 24:
+                        extracted.append(line.strip())
+
+            for val in extracted:
+                norm = _norm_text(val)
+                if len(norm) >= 20:
+                    exact_norms.add(norm)
+                val_ng = _word_ngrams(val, ngram_n)
+                if val_ng:
+                    ngrams.update(val_ng)
+                elif len(norm) >= 24:
+                    # Short held-out prompts (< ngram_n words) cannot produce 13-grams; track for substring checks.
+                    short_norms.add(norm)
+
+    unique_checked = sorted(set(checked))
+    if not unique_checked or (not exact_norms and not ngrams and not short_norms):
+        raise ValueError(
+            f"Loaded zero usable eval fingerprints from --eval-path ({[str(p) for p in eval_paths]}); refusing fail-open build."
+        )
+    return exact_norms, ngrams, short_norms, unique_checked
+
+
+def is_contaminated_text(
+    text: str,
+    exact_norms: set[str],
+    eval_ngrams: set[tuple[str, ...]],
+    short_norms: set[str] | None = None,
+    *,
+    ngram_n: int = 13,
+) -> bool:
+    """True when ``text`` matches any held-out prompt/solution by exact match, short substring, or N-gram overlap."""
+    if not exact_norms and not eval_ngrams and not short_norms:
+        return False
+    norm = _norm_text(text)
+    if norm:
+        if norm in exact_norms:
+            return True
+        if short_norms and any(sn in norm for sn in short_norms):
+            return True
+    if eval_ngrams and (_word_ngrams(text, ngram_n) & eval_ngrams):
+        return True
+    return False
+
+
+def is_contaminated_segments(
+    segs: Sequence[Segment],
+    exact_norms: set[str],
+    eval_ngrams: set[tuple[str, ...]],
+    short_norms: set[str] | None = None,
+    *,
+    ngram_n: int = 13,
+) -> bool:
+    """Check every individual segment text AND the joined full text for held-out eval contamination."""
+    for s in segs:
+        if s.text and is_contaminated_text(s.text, exact_norms, eval_ngrams, short_norms, ngram_n=ngram_n):
+            return True
+    full_text = "\n".join(s.text for s in segs if s.text)
+    return is_contaminated_text(full_text, exact_norms, eval_ngrams, short_norms, ngram_n=ngram_n)
+
+
+def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
+    """Convert an instruct / chat / tool-dialogue JSONL row into ``build_midtrain_shards.Segment`` items."""
+    if "segments" in row and isinstance(row["segments"], list):
+        segs_raw = [
+            Segment(str(s.get("text", "")), s.get("special_id"), bool(s.get("supervised", True)))
+            for s in row["segments"]
+            if isinstance(s, Mapping)
+        ]
+        if not segs_raw:
+            raise ValueError("Row 'segments' list is empty")
+        if not any(s.supervised and (bool(s.text) or s.special_id is not None) for s in segs_raw):
+            raise ValueError("Row 'segments' has no non-empty supervised segment")
+        return segs_raw
+
+    messages: list[dict[str, str]] = []
+    if isinstance(row.get("messages"), list):
+        for m in row["messages"]:
+            if isinstance(m, Mapping) and m.get("role") and m.get("content") is not None:
+                messages.append({"role": str(m["role"]).lower(), "content": str(m["content"])})
+        resp = row.get("response")
+        if isinstance(resp, str) and resp.strip():
+            if not messages or messages[-1]["role"] != "assistant":
+                messages.append({"role": "assistant", "content": resp})
+    else:
+        prompt = row.get("prompt") or row.get("instruction") or row.get("input") or ""
+        response = row.get("response") or row.get("output") or row.get("solution") or ""
+        sys_msg = row.get("system")
+        if isinstance(sys_msg, str) and sys_msg.strip():
+            messages.append({"role": "system", "content": sys_msg})
+        if isinstance(prompt, str) and prompt.strip():
+            messages.append({"role": "user", "content": prompt})
+        if isinstance(response, str) and response.strip():
+            messages.append({"role": "assistant", "content": response})
+
+    if not messages:
+        raise ValueError("Row produced no chat/instruct messages")
+
+    segs: list[Segment] = []
+    has_supervised = False
+    for m in messages:
+        role = m["role"]
+        role_id = ROLE_TO_SPECIAL_ID.get(role)
+        if role_id is None:
+            raise ValueError(f"Unsupported message role {role!r}; expected one of {sorted(ROLE_TO_SPECIAL_ID)}")
+        sup = role == "assistant"
+        content = m["content"]
+        if sup and content:
+            has_supervised = True
+        segs.append(Segment("", ID_IM_START, supervised=False))
+        segs.append(Segment("", role_id, supervised=False))
+        segs.append(Segment("\n" + content, None, supervised=sup))
+        segs.append(Segment("", ID_IM_END, supervised=sup))
+        segs.append(Segment("\n", None, supervised=False))
+    if not has_supervised:
+        raise ValueError("Row has no non-empty assistant turn to supervise")
+    return segs
+
+
+def _read_and_filter_jsonl(
+    paths: Sequence[Path],
+    exact_norms: set[str],
+    eval_ngrams: set[tuple[str, ...]],
+    short_norms: set[str] | None = None,
+    *,
+    val_mod: int = 50,
+    max_rows: int | None = None,
+) -> tuple[list[list[Segment]], list[list[Segment]], dict[str, int]]:
+    """Read JSONL rows, drop any eval-contaminated rows, and split deterministically into train/val segment lists."""
+    train_docs: list[list[Segment]] = []
+    val_docs: list[list[Segment]] = []
+    stats = {"seen": 0, "kept": 0, "dropped_contaminated": 0, "dropped_invalid": 0}
+    reached_limit = False
+    for p in paths:
+        if reached_limit:
+            break
+        with Path(p).open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                if max_rows is not None and stats["kept"] >= max_rows:
+                    reached_limit = True
+                    break
+                stats["seen"] += 1
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, Mapping):
+                        stats["dropped_invalid"] += 1
+                        continue
+                    segs = row_to_segments(row)
+                except (json.JSONDecodeError, ValueError):
+                    stats["dropped_invalid"] += 1
+                    continue
+                if is_contaminated_segments(segs, exact_norms, eval_ngrams, short_norms):
+                    stats["dropped_contaminated"] += 1
+                    continue
+                full_text = "\n".join(s.text for s in segs if s.text)
+                digest = int(hashlib.sha256(full_text.encode("utf-8")).hexdigest()[:8], 16)
+                if val_mod > 1 and (digest % val_mod == 0):
+                    val_docs.append(segs)
+                else:
+                    train_docs.append(segs)
+                stats["kept"] += 1
+    # Guarantee at least 1 val doc when kept >= 2 so build_midtrain_shards never fails on small inputs.
+    if not val_docs and len(train_docs) >= 2:
+        val_docs.append(train_docs.pop())
+    return train_docs, val_docs, stats
+
+
+def build_pretrain_ast_fim_family(
+    *,
+    src_shard_dir: Path,
+    out_family_dir: Path,
+    tokenizer_dir: Path,
+    max_train_shards: int | None = None,
+) -> dict[str, Any]:
+    """Verify & copy frozen pretrain shards into ``out_family_dir`` (regular files), build ``.astb`` sidecars, and attach ``sidecars.ast``."""
+    from orrery.data_pipeline import (
+        load_manifest,
+        manifest_train_shards,
+        require_plain_shard_name,
+        verify_manifest,
+    )
+
+    src_dir = Path(src_shard_dir)
+    src_manifest_path = src_dir / "manifest.json"
+    # Verify source shards, shard filenames, SHA-256 digests, and tokenizer match before copying anything.
+    verify_manifest(src_dir, tokenizer_dir=tokenizer_dir)
+    manifest = load_manifest(src_manifest_path)
+    is_sharded = isinstance((manifest.get("shards") or {}).get("train_shards"), list)
+    train_recs = manifest_train_shards(manifest)
+    if max_train_shards is not None:
+        if max_train_shards < 1 or max_train_shards > len(train_recs):
+            raise ValueError(f"max_train_shards={max_train_shards} out of range 1..{len(train_recs)}")
+        train_recs = train_recs[:max_train_shards]
+
+    out_dir = Path(out_family_dir)
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise ValueError(f"{out_dir} is not empty; family output dir must be new or empty")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy train + val shards as regular files (no hardlinks/symlinks so safe_upload accepts them).
+    derived = json.loads(json.dumps(manifest))
+    val_rec = (derived.get("shards") or {}).get("val")
+    if not isinstance(val_rec, dict) or not val_rec.get("filename"):
+        raise ValueError(f"Source manifest missing shards.val: {src_manifest_path}")
+    for rec in [*train_recs, val_rec]:
+        fname = str(rec["filename"])
+        require_plain_shard_name(fname, src_manifest_path)
+        shutil.copyfile(src_dir / fname, out_dir / fname)
+    for meta_name in ("LICENSE", "NOTICE", "ATTRIBUTION.md"):
+        cand = src_dir / meta_name
+        if cand.is_file():
+            shutil.copyfile(cand, out_dir / meta_name)
+
+    if is_sharded:
+        derived["shards"]["train_shards"] = [dict(r) for r in train_recs]
+    else:
+        derived["shards"]["train"] = dict(train_recs[0])
+    kept_tokens = sum(int(r["num_tokens"]) for r in train_recs)
+    derived.setdefault("token_counts", {})["train"] = kept_tokens
+    derived["target_train_tokens"] = kept_tokens
+    derived["complete"] = True
+    if is_sharded and train_recs and "doc_range" in train_recs[0]:
+        derived.setdefault("doc_ranges", {})["train"] = [
+            int(train_recs[0]["doc_range"][0]),
+            int(train_recs[-1]["doc_range"][1]),
+        ]
+    derived["tokenizer_dir"] = Path(tokenizer_dir).name
+    (out_dir / "manifest.json").write_text(json.dumps(derived, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Build AST-span sidecars into a temp sibling dir, then move .astb files into out_dir and attach sidecars.ast.
+    ast_tmp = out_dir.parent / f".tmp_ast_{out_dir.name}"
+    if ast_tmp.exists():
+        shutil.rmtree(ast_tmp)
+    try:
+        report = build_ast_spans.build(out_dir, ast_tmp, tokenizer_dir=tokenizer_dir)
+        ast_train_entries: list[dict[str, Any]] = []
+        for s_rec in report["sidecars"]:
+            sfname = str(s_rec["filename"])
+            require_plain_shard_name(sfname, ast_tmp / "ast_spans.json")
+            src_ast = ast_tmp / sfname
+            dst_ast = out_dir / sfname
+            shutil.move(str(src_ast), str(dst_ast))
+            ast_train_entries.append(
+                {
+                    "filename": sfname,
+                    "sha256": s_rec["sha256"],
+                    "num_bytes": int(s_rec["num_bytes"]),
+                }
+            )
+        derived.setdefault("sidecars", {})["ast"] = {
+            "semantics": "build_ast_spans v1 uint8 per-token AST span marks (bits 0-2 start, 3-5 end, 6 code_start, 7 parsed)",
+            "fill_inserted": 0,
+            "fill_pad": 0,
+            "train_shards": ast_train_entries,
+        }
+        final_manifest_path = out_dir / "manifest.json"
+        final_manifest_path.write_text(json.dumps(derived, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # Record both pre-sidecar and final manifest SHA-256 in ast_spans.json so provenance is exact.
+        ast_report = json.loads((ast_tmp / "ast_spans.json").read_text(encoding="utf-8"))
+        ast_report["pre_sidecar_manifest_sha256"] = ast_report.get("manifest_sha256")
+        ast_report["manifest_sha256"] = _sha256_file(final_manifest_path)
+        (out_dir / "ast_spans.json").write_text(json.dumps(ast_report, indent=2) + "\n", encoding="utf-8")
+    finally:
+        if ast_tmp.exists():
+            shutil.rmtree(ast_tmp)
+
+    return {
+        "family": out_dir.name,
+        "manifest": str(out_dir / "manifest.json"),
+        "train_shards": len(train_recs),
+        "train_tokens": kept_tokens,
+        "ast_languages": report.get("languages", {}),
+    }
+
+
+def _default_encode_fn(tokenizer_dir: Path) -> tuple[Callable[[Sequence[str]], list[list[int]]], str, int]:
+    from transformers import PreTrainedTokenizerFast
+    from orrery.data_pipeline import compute_tokenizer_sha256
+    from orrery.document_prompts import encode_literal_batch
+
+    tok = PreTrainedTokenizerFast.from_pretrained(str(tokenizer_dir), local_files_only=True)
+    return (lambda texts: encode_literal_batch(tok, texts)), compute_tokenizer_sha256(tokenizer_dir), len(tok)
+
+
+def prepare_stage2_bundle(
+    *,
+    out_dir: Path,
+    tokenizer_dir: Path,
+    pretrain_shard_dir: Path,
+    instruct_jsonls: Sequence[Path],
+    tool_jsonls: Sequence[Path],
+    base_proof_path: Path,
+    eval_paths: Sequence[Path],
+    weights: Mapping[str, float] | None = None,
+    fim_rate: float = 0.50,
+    fim_spm_rate: float = 0.50,
+    fim_ast_fraction: float = 0.90,
+    max_pretrain_shards: int | None = None,
+    shard_tokens: int = 100_000_000,
+    dry_run: bool = True,
+    encode_override: tuple[Callable[[Sequence[str]], list[list[int]]], str, int] | None = None,
+) -> dict[str, Any]:
+    """Plan (``dry_run=True``) or materialize (``dry_run=False``) the full 3-family Stage 2 annealing bundle."""
+    from orrery.data_pipeline import load_manifest, manifest_train_shards
+
+    w_map = dict(DEFAULT_WEIGHTS)
+    if weights:
+        w_map.update({k: float(v) for k, v in weights.items()})
+    for k in ("pretrain_v4_fim", "opencode_instruct", "tool_chat_test"):
+        if w_map.get(k, 0.0) <= 0.0:
+            raise ValueError(f"Weight for {k!r} must be > 0, got {w_map.get(k)!r}")
+
+    out_root = Path(out_dir)
+    src_pretrain_manifest_path = Path(pretrain_shard_dir) / "manifest.json"
+    if not src_pretrain_manifest_path.is_file():
+        raise FileNotFoundError(f"Missing pretrain manifest: {src_pretrain_manifest_path}")
+    if not instruct_jsonls:
+        raise ValueError("At least one --instruct-jsonl input is required for opencode_instruct family")
+    if not tool_jsonls:
+        raise ValueError("At least one --tool-jsonl input is required for tool_chat_test family")
+    for p in [*instruct_jsonls, *tool_jsonls]:
+        if not Path(p).is_file():
+            raise FileNotFoundError(f"Missing Stage 2 JSONL source: {p}")
+
+    # Fail closed on --base-proof: must exist, pass strict zero-hit check, AND bind to --pretrain-shard-dir.
+    if base_proof_path is None:
+        raise ValueError("--base-proof is required to attest pretrain_v4_fim (refusing unverified pretrain shards)")
+    bp = Path(base_proof_path)
+    if not bp.is_file():
+        raise FileNotFoundError(f"Missing base decontamination proof: {bp}")
+    base_proof = _verify_strict_proof(json.loads(bp.read_text(encoding="utf-8")), bp)
+
+    src_manifest = load_manifest(src_pretrain_manifest_path)
+    src_manifest_sha = _sha256_file(src_pretrain_manifest_path)
+    src_train_recs = manifest_train_shards(src_manifest)
+    if max_pretrain_shards is not None:
+        if max_pretrain_shards < 1 or max_pretrain_shards > len(src_train_recs):
+            raise ValueError(f"max_pretrain_shards={max_pretrain_shards} out of range 1..{len(src_train_recs)}")
+        selected_train_recs = src_train_recs[:max_pretrain_shards]
+    else:
+        selected_train_recs = src_train_recs
+    src_val_rec = (src_manifest.get("shards") or {}).get("val")
+    if not isinstance(src_val_rec, Mapping) or not src_val_rec.get("filename"):
+        raise ValueError(f"Source pretrain manifest missing shards.val: {src_pretrain_manifest_path}")
+    base_binding_mode = _verify_base_proof_binding(
+        base_proof, bp, src_manifest, src_manifest_sha, [*selected_train_recs, src_val_rec]
+    )
+
+    # Validate --eval-path up front (even on dry_run) so missing/empty eval paths fail immediately.
+    exact_norms, eval_ngrams, short_norms, checked_evals = load_eval_fingerprints(eval_paths)
+
+    families_spec = [
+        {
+            "name": "pretrain_v4_fim",
+            "manifest": "pretrain_v4_fim/manifest.json",
+            "weight": w_map["pretrain_v4_fim"],
+            "fim_rate": float(fim_rate),
+            "fim_spm_rate": float(fim_spm_rate),
+            "fim_mode": "ast",
+            "fim_ast_fraction": float(fim_ast_fraction),
+            "fim_ast_sidecar": "ast",
+            "loss_mask_sidecar": "",
+        },
+        {
+            "name": "opencode_instruct",
+            "manifest": "opencode_instruct/manifest.json",
+            "weight": w_map["opencode_instruct"],
+            "fim_rate": 0.0,
+            "loss_mask_sidecar": "lossmask",
+        },
+        {
+            "name": "tool_chat_test",
+            "manifest": "tool_chat_test/manifest.json",
+            "weight": w_map["tool_chat_test"],
+            "fim_rate": 0.0,
+            "loss_mask_sidecar": "lossmask",
+        },
+    ]
+
+    plan: dict[str, Any] = {
+        "dry_run": bool(dry_run),
+        "executed": False,
+        "out_dir": str(out_root),
+        "pretrain_shard_dir": str(pretrain_shard_dir),
+        "base_proof_binding": base_binding_mode,
+        "instruct_sources": [str(p) for p in instruct_jsonls],
+        "tool_sources": [str(p) for p in tool_jsonls],
+        "eval_paths": [str(p) for p in eval_paths],
+        "eval_sources_checked_count": len(checked_evals),
+        "families_spec": families_spec,
+        "max_pretrain_shards": max_pretrain_shards,
+    }
+    if dry_run:
+        return plan
+
+    if out_root.exists() and any(out_root.iterdir()):
+        raise ValueError(f"{out_root} is not empty; Stage 2 output dir must be new or empty")
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    encode_fn, tok_sha, vocab_size = encode_override if encode_override is not None else _default_encode_fn(tokenizer_dir)
+    tok_rel = Path(tokenizer_dir).name
+
+    # 1. Pretrain AST-FIM family (verify_manifest runs inside build_pretrain_ast_fim_family)
+    pre_info = build_pretrain_ast_fim_family(
+        src_shard_dir=Path(pretrain_shard_dir),
+        out_family_dir=out_root / "pretrain_v4_fim",
+        tokenizer_dir=Path(tokenizer_dir),
+        max_train_shards=max_pretrain_shards,
+    )
+
+    # 2. Instruct family (midtrain-structured + lossmask)
+    ins_train, ins_val, ins_stats = _read_and_filter_jsonl(
+        instruct_jsonls, exact_norms, eval_ngrams, short_norms
+    )
+    ins_manifest = build_midtrain_shards.build(
+        out_root / "opencode_instruct",
+        ins_train,
+        ins_val,
+        encode_fn,
+        tokenizer_json_sha256=tok_sha,
+        tokenizer_dir_rel=tok_rel,
+        vocab_size=vocab_size,
+        shard_tokens=shard_tokens,
+    )
+
+    # 3. Tool/Chat/Test family (midtrain-structured + lossmask)
+    tool_train, tool_val, tool_stats = _read_and_filter_jsonl(
+        tool_jsonls, exact_norms, eval_ngrams, short_norms
+    )
+    tool_manifest = build_midtrain_shards.build(
+        out_root / "tool_chat_test",
+        tool_train,
+        tool_val,
+        encode_fn,
+        tokenizer_json_sha256=tok_sha,
+        tokenizer_dir_rel=tok_rel,
+        vocab_size=vocab_size,
+        shard_tokens=shard_tokens,
+    )
+
+    # 4. Write stage2_families.json
+    families_json_path = out_root / "stage2_families.json"
+    families_json_path.write_text(json.dumps(families_spec, indent=2) + "\n", encoding="utf-8")
+
+    # 5. Build combined fail-closed DECONTAMINATION-PROOF-STAGE2.json bound to all 3 family manifests & every shard.
+    fam_manifest_shas: dict[str, str] = {}
+    proof_files: dict[str, dict[str, Any]] = {}
+    for fam_name in ("pretrain_v4_fim", "opencode_instruct", "tool_chat_test"):
+        fm_path = out_root / fam_name / "manifest.json"
+        fam_manifest_shas[fam_name] = _sha256_file(fm_path)
+        fm_obj = json.loads(fm_path.read_text(encoding="utf-8"))
+        shards = fm_obj.get("shards") or {}
+        t_list = shards.get("train_shards")
+        if not isinstance(t_list, list):
+            single = shards.get("train")
+            t_list = [single] if isinstance(single, Mapping) else []
+        for rec in [*t_list, shards.get("val")]:
+            if isinstance(rec, Mapping) and rec.get("filename") and rec.get("sha256"):
+                proof_files[f"{fam_name}/{rec['filename']}"] = {
+                    "sha256": str(rec["sha256"]),
+                    "num_tokens": int(rec.get("num_tokens", 0)),
+                    "family": fam_name,
+                    "blocked_hits": 0,
+                }
+
+    base_checked = [str(x) for x in (base_proof.get("eval_sources_checked") or ())]
+    all_checked = sorted(set(base_checked) | set(checked_evals))
+    eval_count = max(len(all_checked), int(base_proof.get("eval_sources_checked_count") or 0))
+    assert eval_count >= 1, "Fail-closed invariant: eval_sources_checked_count must be >= 1"
+
+    proof_obj = {
+        "schema": "orrery-zero-decontamination-proof-v2",
+        "stage": "option-b-stage2-annealing",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "blocked_hits": 0,
+        "eval_sources_checked_count": eval_count,
+        "eval_sources_checked": all_checked,
+        "base_proof_sha256": _sha256_file(bp),
+        "base_proof_binding": base_binding_mode,
+        "dropped_before_sharding": {
+            "opencode_instruct": ins_stats["dropped_contaminated"],
+            "tool_chat_test": tool_stats["dropped_contaminated"],
+        },
+        "family_manifest_sha256": fam_manifest_shas,
+        "files": proof_files,
+    }
+    proof_path = out_root / "DECONTAMINATION-PROOF-STAGE2.json"
+    proof_path.write_text(json.dumps(proof_obj, indent=2) + "\n", encoding="utf-8")
+
+    plan.update(
+        {
+            "executed": True,
+            "families_json": str(families_json_path),
+            "decontamination_proof": str(proof_path),
+            "pretrain_v4_fim": pre_info,
+            "opencode_instruct": {"filter_stats": ins_stats, "token_counts": ins_manifest["token_counts"]},
+            "tool_chat_test": {"filter_stats": tool_stats, "token_counts": tool_manifest["token_counts"]},
+            "blocked_hits": 0,
+        }
+    )
+    return plan
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--tokenizer-dir", type=Path, required=True)
+    ap.add_argument("--pretrain-shard-dir", type=Path, required=True)
+    ap.add_argument("--instruct-jsonl", type=Path, action="append", required=True)
+    ap.add_argument("--tool-jsonl", type=Path, action="append", required=True)
+    ap.add_argument(
+        "--base-proof",
+        type=Path,
+        required=True,
+        help="Required verified decontamination proof bound to --pretrain-shard-dir",
+    )
+    ap.add_argument(
+        "--eval-path",
+        type=Path,
+        action="append",
+        required=True,
+        help="Required held-out eval file/directory (.jsonl/.json/.txt) for decontamination filtering (repeatable)",
+    )
+    ap.add_argument("--fim-rate", type=float, default=0.50)
+    ap.add_argument("--fim-spm-rate", type=float, default=0.50)
+    ap.add_argument("--fim-ast-fraction", type=float, default=0.90)
+    ap.add_argument("--max-pretrain-shards", type=int, default=None)
+    ap.add_argument("--shard-tokens", type=int, default=100_000_000)
+    ap.add_argument("--execute", action="store_true", help="Materialize shards & proof (dry-run by default)")
+    args = ap.parse_args(list(argv) if argv is not None else None)
+
+    res = prepare_stage2_bundle(
+        out_dir=args.out_dir,
+        tokenizer_dir=args.tokenizer_dir,
+        pretrain_shard_dir=args.pretrain_shard_dir,
+        instruct_jsonls=args.instruct_jsonl,
+        tool_jsonls=args.tool_jsonl,
+        base_proof_path=args.base_proof,
+        eval_paths=args.eval_path,
+        fim_rate=args.fim_rate,
+        fim_spm_rate=args.fim_spm_rate,
+        fim_ast_fraction=args.fim_ast_fraction,
+        max_pretrain_shards=args.max_pretrain_shards,
+        shard_tokens=args.shard_tokens,
+        dry_run=not args.execute,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

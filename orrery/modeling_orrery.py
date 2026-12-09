@@ -192,6 +192,17 @@ class RotaryEmbedding(nn.Module):
         self._cached_len: int = 0
         self._cached_device: torch.device | None = None
 
+    def set_theta(self, theta: float) -> None:
+        """Update the RoPE base frequency (e.g. ABF context extension on resume) and invalidate cached tables."""
+        val = float(theta)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"rope_theta must be finite and > 0, got {theta!r}")
+        self.theta = val
+        self._cos_cache = None
+        self._sin_cache = None
+        self._cached_len = 0
+        self._cached_device = None
+
     def _inv_freq(self, device: torch.device) -> torch.Tensor:
         return 1.0 / (
             self.theta ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim)
@@ -4130,6 +4141,19 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         self.post_init()
         if self.delta_head is not None:
             self.delta_head.reset_delta_parameters()
+
+    def set_rope_theta(self, theta: float) -> int:
+        """Update ``config.rope_theta`` and every ``RotaryEmbedding`` submodule (clears cached cos/sin tables)."""
+        val = float(theta)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"rope_theta must be finite and > 0, got {theta!r}")
+        self.config.rope_theta = val
+        updated = 0
+        for mod in self.modules():
+            if isinstance(mod, RotaryEmbedding):
+                mod.set_theta(val)
+                updated += 1
+        return updated
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):

@@ -123,6 +123,16 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
     "--ocp-fp8-recipe": "choice",
     "--fp8-decay-to-bf16-frac": "float",
     "--samuon-rho": "float",
+    "--fim-rate": "float",
+    "--fim-spm-rate": "float",
+    "--fim-mode": "choice",
+    "--fim-ast-fraction": "float",
+    "--fim-ast-sidecar": "choice",
+    "--loss-mask-sidecar": "choice",
+    "--family-exhaustion": "choice",
+    "--rope-theta": "float",
+    "--attn-backend": "choice",
+    "--intra-doc-backend": "choice",
 }
 
 # Parameters of these modules are fed only by auxiliary losses that ``return_pure_ce=True`` (the preflight's
@@ -132,12 +142,20 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
 # had no parameter with grad None after one pure-CE backward), so the stricter rule is not expected to trip on them.
 PURE_CE_NO_GRAD_PREFIXES: tuple[str, ...] = ("mtp_heads.", "delta_head.", "mental_compiler_head.")
 
-# Half-open [low, high) range for numeric allowlisted flags.
+# Valid numeric ranges for allowlisted flags: half-open [low, high) by default, closed [low, high] for flags in
+# TRAIN_FLAG_CLOSED_UPPER.
 TRAIN_FLAG_RANGES: dict[str, tuple[float, float]] = {
     "--normuon-beta2": (0.0, 1.0),
     "--fp8-decay-to-bf16-frac": (0.0, 1.0),
     "--samuon-rho": (0.0, 0.5),
+    "--fim-rate": (0.0, 1.0),
+    "--fim-spm-rate": (0.0, 1.0),
+    "--fim-ast-fraction": (0.0, 1.0),
+    "--rope-theta": (100.0, 10_000_000.0),
 }
+TRAIN_FLAG_CLOSED_UPPER: frozenset[str] = frozenset(
+    {"--fim-rate", "--fim-spm-rate", "--fim-ast-fraction", "--rope-theta"}
+)
 
 # Exact accepted values for "choice" flags; these mirror the argparse ``choices`` in orrery/train_lm.py.
 TRAIN_FLAG_CHOICES: dict[str, tuple[str, ...]] = {
@@ -145,9 +163,16 @@ TRAIN_FLAG_CHOICES: dict[str, tuple[str, ...]] = {
     "--grad-checkpoint-mode": ("full", "sac"),
     "--muon-ns-mode": ("standard", "gram", "turbo4"),
     "--ocp-fp8-recipe": ("rowwise", "tensorwise"),
+    "--fim-mode": ("random", "ast"),
+    "--fim-ast-sidecar": ("ast",),
+    "--loss-mask-sidecar": ("lossmask",),
+    "--family-exhaustion": ("error", "wrap"),
+    "--attn-backend": ("auto", "cudnn", "efficient", "math"),
+    "--intra-doc-backend": ("auto", "flex", "sdpa"),
 }
 
-# Named recipes: the flags plus the scalar settings that go with them. ``d1`` is the local D1 recipe.
+# Named recipes: the flags plus the scalar settings that go with them. ``d1`` is the local D1 recipe;
+# ``d1-stage2-4k`` is the Option B Stage 2 4K annealing/mid-train recipe handed off from Stage 1 HF weights.
 TRAIN_RECIPES: dict[str, dict[str, Any]] = {
     "d1": {
         "flags": (
@@ -161,6 +186,20 @@ TRAIN_RECIPES: dict[str, dict[str, Any]] = {
         "lr": 6e-4,
         "seq_len": 2048,
         "warmup": 20,
+    },
+    "d1-stage2-4k": {
+        "flags": (
+            "--normuon",
+            "--normuon-beta2=0.95",
+            "--doc-shuffle",
+            "--mu-centering",
+            "--rope-theta=50000",
+            "--family-exhaustion=wrap",
+        ),
+        "muon_lr": 6e-4,
+        "lr": 3e-4,
+        "seq_len": 4096,
+        "warmup": 100,
     },
 }
 
@@ -199,7 +238,10 @@ def normalize_train_flags(items: Sequence[str] | None) -> list[str]:
             if not math.isfinite(num):
                 raise ValueError(f"Train flag {name} needs a finite number, got {item!r}")
             lo, hi = TRAIN_FLAG_RANGES.get(name, (-math.inf, math.inf))
-            if not lo <= num < hi:
+            if name in TRAIN_FLAG_CLOSED_UPPER:
+                if not (lo <= num <= hi):
+                    raise ValueError(f"Train flag {name} must be in [{lo}, {hi}], got {item!r}")
+            elif not lo <= num < hi:
                 raise ValueError(f"Train flag {name} must be in [{lo}, {hi}), got {item!r}")
             canonical = f"{name}={value}"
         if name in out and out[name] != canonical:
@@ -682,6 +724,11 @@ def _derive_subset_manifest(manifest: dict[str, Any], max_train_shards: int, sou
         # would trip the staging home-path scan; keep only the folder name.
         derived["tokenizer_dir"] = re.split(r"[\\/]+", tok_dir_field.rstrip("\\/"))[-1]
     derived["shards"]["train_shards"] = kept
+    sidecars = derived.get("sidecars")
+    if isinstance(sidecars, dict):
+        for s_entry in sidecars.values():
+            if isinstance(s_entry, dict) and isinstance(s_entry.get("train_shards"), list):
+                s_entry["train_shards"] = [dict(r) for r in s_entry["train_shards"][:max_train_shards]]
     kept_tokens = sum(int(info["num_tokens"]) for info in kept)
     derived.setdefault("token_counts", {})["train"] = kept_tokens
     derived["target_train_tokens"] = kept_tokens
@@ -797,6 +844,9 @@ CALIBRATION_NO_PROOF_MARK = "not-attested (throughput calibration)"
 STAGING_MANIFEST_NAME = "STAGING-MANIFEST.json"
 
 
+_FAMILY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _manifest_shard_records(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Train shards then the val shard from a data manifest (pure stdlib, worker-safe)."""
     shards = manifest.get("shards") or {}
@@ -811,26 +861,65 @@ def _manifest_shard_records(manifest: Mapping[str, Any]) -> list[dict[str, Any]]
     return records
 
 
-def _check_proof_binding(proof: Mapping[str, Any], manifest: Mapping[str, Any], manifest_file_sha256: str) -> str:
+def _manifest_sidecar_filenames(manifest: Mapping[str, Any]) -> list[str]:
+    """Per-shard sidecar filenames (``.astb``, ``.lossmask.bin``, ...) referenced by ``manifest['sidecars']``."""
+    out: list[str] = []
+    sidecars = manifest.get("sidecars")
+    if not isinstance(sidecars, Mapping):
+        return out
+    for entry in sidecars.values():
+        if not isinstance(entry, Mapping):
+            continue
+        files = entry.get("train_shards")
+        if not isinstance(files, list):
+            continue
+        for rec in files:
+            if isinstance(rec, Mapping) and isinstance(rec.get("filename"), str) and rec["filename"]:
+                fname = str(rec["filename"])
+                _local_validate_upload_name(fname)
+                if "/" in fname:
+                    raise ValueError(f"Refusing nested sidecar filename in manifest: {fname!r}")
+                out.append(fname)
+    return out
+
+
+def _validate_init_hf_subdir(subdir: str | None) -> str | None:
+    """Validate optional HF repo subdirectory for ``--init-hf-subdir`` (relative POSIX path, no traversal/globs)."""
+    if subdir is None:
+        return None
+    raw = str(subdir)
+    if not raw or raw != raw.strip() or raw.startswith("/") or raw.endswith("/") or "\\" in raw:
+        raise ValueError(f"Refusing unsafe --init-hf-subdir path: {subdir!r}")
+    if not _CONFINED_REL_RE.match(raw):
+        raise ValueError(f"Refusing unsafe --init-hf-subdir path (disallowed characters): {subdir!r}")
+    if any(seg in ("", ".", "..") for seg in raw.split("/")):
+        raise ValueError(f"Refusing unsafe --init-hf-subdir path traversal: {subdir!r}")
+    return _local_validate_upload_name(raw)
+
+
+def _check_proof_binding(
+    proof: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+    manifest_file_sha256: str,
+    *,
+    family_name: str | None = None,
+) -> str:
     """Require the decontamination proof to be bound to the staged data; return the binding mode.
 
-    Bound means either ``data_manifest_sha256`` equals the SOURCE manifest SHA-256 (for a shard subset, the
-    ``subset.source_manifest_sha256`` recorded in the derived manifest), or the proof's per-file SHA-256 set
-    covers every staged shard listed in the manifest.
-
-    For a derived manifest (shard subset or full stage) the source SHA-256 is the one the derived manifest declares
-    about itself, written by ``stage``: the worker cannot see the source manifest, so this binding trusts the stage-written
-    field; ``verify_manifest`` still hashes every staged shard against the derived manifest.
+    Bound means ``data_manifest_sha256`` equals the SOURCE manifest SHA-256 (for a shard subset, the
+    ``subset.source_manifest_sha256`` recorded in the derived manifest), OR ``family_manifest_sha256[family_name]``
+    equals it for a multi-family proof, OR the proof's per-file SHA-256 set covers every staged shard listed in the
+    manifest.
     """
-    subset = manifest.get("subset")
+    subset = manifest.get("full_stage")
     if not isinstance(subset, dict):
-        subset = manifest.get("full_stage")
-    # NOTE: for a derived manifest (a shard subset, or a full stage whose absolute producer paths were scrubbed) the
-    # worker cannot see the source manifest; it trusts the derived manifest's own ``source_manifest_sha256``
-    # (written by stage). verify_manifest still hashes every staged shard.
+        subset = manifest.get("subset")
     source_sha = str(subset.get("source_manifest_sha256")) if isinstance(subset, dict) else manifest_file_sha256
     if proof.get("data_manifest_sha256") == source_sha:
         return "data_manifest_sha256"
+    fam_map = proof.get("family_manifest_sha256")
+    if family_name and isinstance(fam_map, Mapping) and fam_map.get(family_name) == source_sha:
+        return "family_manifest_sha256"
     staged = {str(r.get("sha256")) for r in _manifest_shard_records(manifest)}
     files = proof.get("files")
     covered = (
@@ -841,8 +930,10 @@ def _check_proof_binding(proof: Mapping[str, Any], manifest: Mapping[str, Any], 
     if staged and staged <= covered:
         return "per-file-sha256"
     raise ValueError(
-        "Decontamination proof is not bound to the staged data: it carries neither data_manifest_sha256 == "
-        f"{source_sha} nor per-file SHA-256 entries covering all {len(staged)} staged shards."
+        "Decontamination proof is not bound to the staged data"
+        + (f" (family {family_name!r})" if family_name else "")
+        + f": it carries neither data_manifest_sha256 == {source_sha} nor per-file SHA-256 entries covering all "
+        f"{len(staged)} staged shards."
     )
 
 
@@ -901,21 +992,29 @@ def _verify_decontamination_proof_file(proof_path: Path) -> dict[str, Any]:
     proof = json.loads(p.read_text(encoding="utf-8"))
     if not isinstance(proof, dict) or "blocked_hits" not in proof:
         raise ValueError(f"Malformed decontamination proof at {p}: missing 'blocked_hits'")
-    hits = int(proof["blocked_hits"])
-    if hits != 0:
-        raise ValueError(f"Decontamination gate failed ({p}): blocked_hits={hits} != 0")
+    raw_hits = proof["blocked_hits"]
+    if isinstance(raw_hits, bool) or not isinstance(raw_hits, int) or raw_hits != 0:
+        raise ValueError(f"Decontamination gate failed ({p}): blocked_hits={raw_hits!r} != 0")
+    if "eval_sources_checked_count" in proof or proof.get("schema") == "orrery-zero-decontamination-proof-v2":
+        raw_eval_cnt = proof.get("eval_sources_checked_count")
+        if isinstance(raw_eval_cnt, bool) or not isinstance(raw_eval_cnt, int) or raw_eval_cnt <= 0:
+            raise ValueError(
+                f"Decontamination gate failed ({p}): eval_sources_checked_count={raw_eval_cnt!r} must be >= 1"
+            )
     cpt_audit = proof.get("cpt_sample_audit")
     if isinstance(cpt_audit, dict) and "blocked_hits" in cpt_audit:
-        cpt_hits = int(cpt_audit["blocked_hits"])
-        if cpt_hits != 0:
-            raise ValueError(f"Decontamination gate failed ({p}): cpt_sample_audit blocked_hits={cpt_hits} != 0")
+        cpt_hits = cpt_audit["blocked_hits"]
+        if isinstance(cpt_hits, bool) or not isinstance(cpt_hits, int) or cpt_hits != 0:
+            raise ValueError(f"Decontamination gate failed ({p}): cpt_sample_audit blocked_hits={cpt_hits!r} != 0")
     files_section = proof.get("files")
     if isinstance(files_section, dict):
         for fname, meta in files_section.items():
-            if isinstance(meta, dict) and "blocked_hits" in meta and int(meta["blocked_hits"]) != 0:
-                raise ValueError(
-                    f"Decontamination gate failed ({p}): file {fname!r} blocked_hits={meta['blocked_hits']} != 0"
-                )
+            if isinstance(meta, dict) and "blocked_hits" in meta:
+                fhits = meta["blocked_hits"]
+                if isinstance(fhits, bool) or not isinstance(fhits, int) or fhits != 0:
+                    raise ValueError(
+                        f"Decontamination gate failed ({p}): file {fname!r} blocked_hits={fhits!r} != 0"
+                    )
     return proof
 
 
@@ -1142,6 +1241,8 @@ def _collect_staging_files(
     snapshot_dir: Path | None = None,
     data_manifest_override: Path | None = None,
     include_data_names: frozenset[str] | None = None,
+    family_stages: Sequence[tuple[str, Path, Path, frozenset[str], frozenset[str]]] | None = None,
+    families_json_override: Path | None = None,
 ) -> dict[str, Path]:
     _, hf_pro_stream = _import_controller_deps(repo_root)
     files: dict[str, tuple[Path, Path]] = {}
@@ -1207,7 +1308,7 @@ def _collect_staging_files(
         if not dd.is_dir():
             raise FileNotFoundError(f"Staging data_dir does not exist: {dd}")
         _assert_not_link_or_reparse(dd)
-        allowed_exts = set(hf_pro_stream.DATASET_UPLOAD_EXTENSIONS) | {".bin"}
+        allowed_exts = set(hf_pro_stream.DATASET_UPLOAD_EXTENSIONS) | {".bin", ".astb"}
         allowed_names = set(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES) | {"manifest.json"}
         for p in _safe_upload().iter_contained_files(
             dd,
@@ -1225,6 +1326,38 @@ def _collect_staging_files(
         if data_manifest_override is not None:
             ov = Path(data_manifest_override)
             files["data/manifest.json"] = (ov, ov.parent)
+
+    if family_stages:
+        allowed_exts = set(hf_pro_stream.DATASET_UPLOAD_EXTENSIONS) | {".bin", ".astb"}
+        allowed_names = set(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES) | {"manifest.json"}
+        for fam_name, fam_dir, fam_manifest_ov, fam_include, fam_required in family_stages:
+            if not _FAMILY_NAME_RE.match(fam_name):
+                raise ValueError(f"Refusing unsafe family name for staging: {fam_name!r}")
+            dd = Path(fam_dir)
+            if not dd.is_dir():
+                raise FileNotFoundError(f"Staging family {fam_name!r} dir does not exist: {dd}")
+            _assert_not_link_or_reparse(dd)
+            for p in _safe_upload().iter_contained_files(
+                dd,
+                skip_dir=lambda dname: dname.startswith(".") or dname == "__pycache__" or dname.startswith(("tmp", "work-")),
+            ):
+                fname = p.name
+                if fname.startswith(".") or fname.startswith(("tmp", "work-")):
+                    continue
+                rel = p.relative_to(dd)
+                if rel.as_posix() not in fam_include:
+                    continue
+                if rel.name in allowed_names or p.suffix.lower() in allowed_exts:
+                    _assert_not_link_or_reparse(p)
+                    files[f"data/{fam_name}/{rel.as_posix()}"] = (p, dd)
+            missing_req = sorted(req for req in fam_required if f"data/{fam_name}/{req}" not in files)
+            if missing_req:
+                raise FileNotFoundError(
+                    f"Staging family {fam_name!r} is missing required shard/sidecar file(s) on disk (or disallowed extension): {missing_req}"
+                )
+            files[f"data/{fam_name}/manifest.json"] = (fam_manifest_ov, fam_manifest_ov.parent)
+        if families_json_override is not None:
+            files["data/families.json"] = (families_json_override, families_json_override.parent)
 
     return _checked_files(files, snapshot_dir)
 
@@ -1830,11 +1963,22 @@ def run_preflight(
 
 STAGE_COMMIT_MAX_FILES = 200
 STAGE_COMMIT_MAX_BYTES = 4 * 1024 ** 3
-_STAGE_LAST_COMMIT_NAMES = ("data/manifest.json", STAGING_MANIFEST_NAME)
+_STAGE_LAST_COMMIT_NAMES = ("data/manifest.json", "data/families.json", STAGING_MANIFEST_NAME)
 
 
 _STALE_SCOPE_DIRS = ("orrery/", "tokenizer/", "orrery-zero/")
-_STALE_SCOPE_FILES = ("DECONTAMINATION-PROOF-ZERO.json", "FACTORY-MANIFEST.json", "data/manifest.json", STAGING_MANIFEST_NAME)
+_STALE_SCOPE_FILES = (
+    "DECONTAMINATION-PROOF-ZERO.json",
+    "FACTORY-MANIFEST.json",
+    "data/manifest.json",
+    "data/families.json",
+    STAGING_MANIFEST_NAME,
+)
+
+
+def _is_staged_family_manifest(name: str) -> bool:
+    parts = name.split("/")
+    return len(parts) == 3 and parts[0] == "data" and parts[2] == "manifest.json" and bool(_FAMILY_NAME_RE.match(parts[1]))
 
 
 def _find_stale_staged_files(api_obj: Any, staging_repo: str, *, keep: set[str], token: str | None) -> list[str]:
@@ -1846,18 +1990,23 @@ def _find_stale_staged_files(api_obj: Any, staging_repo: str, *, keep: set[str],
     if token is not None:
         list_kw["token"] = token
     existing = [str(n) for n in api_obj.list_repo_files(**list_kw)]
-    return sorted(n for n in existing if n not in keep and (n in _STALE_SCOPE_FILES or n.startswith(_STALE_SCOPE_DIRS)))
+    return sorted(
+        n
+        for n in existing
+        if n not in keep and (n in _STALE_SCOPE_FILES or n.startswith(_STALE_SCOPE_DIRS) or _is_staged_family_manifest(n))
+    )
 
 
 def _stage_commit_batches(file_map: Mapping[str, Path]) -> list[list[str]]:
     """Split the staged names into commits of bounded file count and bytes (a thousand-shard bundle in one commit
-    restarts from zero on any failure). The two manifests that make the bundle readable go in the LAST commit, so a
+    restarts from zero on any failure). The manifests that make the bundle readable go in the LAST commit, so a
     partial upload never reads as a complete bundle. Small bundles stay in one commit."""
-    last = [name for name in _STAGE_LAST_COMMIT_NAMES if name in file_map]
+    last = sorted(n for n in file_map if n in _STAGE_LAST_COMMIT_NAMES or _is_staged_family_manifest(n))
+    last_set = set(last)
     batches: list[list[str]] = []
     current: list[str] = []
     current_bytes = 0
-    for name in sorted(n for n in file_map if n not in last):
+    for name in sorted(n for n in file_map if n not in last_set):
         size = int(Path(file_map[name]).stat().st_size)
         if current and (len(current) >= STAGE_COMMIT_MAX_FILES or current_bytes + size > STAGE_COMMIT_MAX_BYTES):
             batches.append(current)
@@ -1875,6 +2024,7 @@ def stage_training_bundle(
     staging_repo: str,
     checkpoint_repo: str | None = None,
     data_dir: Path | None = None,
+    data_families: Path | None = None,
     proof_path: Path | None = None,
     manifest_path: Path | None = None,
     tokenizer_path: Path | None = None,
@@ -1931,10 +2081,13 @@ def stage_training_bundle(
         cand = root / DEFAULT_MANIFEST_REL
         eff_manifest = cand if cand.is_file() else None
 
+    if data_dir is not None and data_families is not None:
+        raise ValueError("--data-dir and --data-families are mutually exclusive")
     if max_train_shards is not None and data_dir is None:
         raise ValueError("--max-train-shards needs --data-dir")
     subset_info: dict[str, Any] | None = None
     source_manifest_sha: str | None = None
+    family_source_shas: dict[str, str] = {}
     if snapshot_dir is not None:
         Path(snapshot_dir).mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="orrery-stage-derived-") as derived_dir, (
@@ -1946,6 +2099,42 @@ def stage_training_bundle(
     ) as snapshot:
         manifest_override: Path | None = None
         include_names: frozenset[str] | None = None
+        family_stages: list[tuple[str, Path, Path, frozenset[str], frozenset[str]]] = []
+        families_json_override: Path | None = None
+        if data_families is not None:
+            from orrery.family_mix import parse_family_specs
+
+            fam_specs = parse_family_specs(data_families)
+            scrubbed_entries: list[dict[str, Any]] = []
+            for fam in fam_specs:
+                if not _FAMILY_NAME_RE.match(fam.name):
+                    raise ValueError(f"Family name {fam.name!r} must match [A-Za-z0-9_-]+ for cloud staging")
+                src_m = fam.manifest
+                if not src_m.is_file():
+                    raise FileNotFoundError(f"Family {fam.name!r} missing manifest: {src_m}")
+                src_bytes = src_m.read_bytes()
+                src_sha = hashlib.sha256(src_bytes).hexdigest()
+                family_source_shas[fam.name] = src_sha
+                derived_fam = _derive_full_manifest(json.loads(src_bytes.decode("utf-8")), src_sha)
+                fam_ov_dir = Path(derived_dir) / "families" / fam.name
+                fam_ov_dir.mkdir(parents=True, exist_ok=True)
+                fam_ov = fam_ov_dir / "manifest.json"
+                fam_ov.write_text(json.dumps(derived_fam, separators=(",", ":")), encoding="utf-8")
+                fam_required = frozenset(
+                    [str(rec["filename"]) for rec in _manifest_shard_records(derived_fam)]
+                    + _manifest_sidecar_filenames(derived_fam)
+                )
+                fam_include = fam_required | frozenset(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES)
+                family_stages.append((fam.name, fam.data_dir, fam_ov, fam_include, fam_required))
+                entry_obj: dict[str, Any] = {
+                    "name": fam.name,
+                    "manifest": f"{fam.name}/manifest.json",
+                    "weight": float(fam.weight),
+                    **fam.loader_overrides_dict(),
+                }
+                scrubbed_entries.append(entry_obj)
+            families_json_override = Path(derived_dir) / "families.json"
+            families_json_override.write_text(json.dumps(scrubbed_entries, indent=2) + "\n", encoding="utf-8")
         if data_dir is not None and (Path(data_dir) / "manifest.json").is_file():
             source_manifest_sha = _sha256_file(Path(data_dir) / "manifest.json")
         elif data_dir is not None and not private:
@@ -1969,6 +2158,7 @@ def stage_training_bundle(
             include_names = frozenset(
                 [str(info["filename"]) for info in derived["shards"]["train_shards"]]
                 + [str(derived["shards"]["val"]["filename"])]
+                + _manifest_sidecar_filenames(derived)
                 + sorted(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES)  # LICENSE / NOTICE / ATTRIBUTION.md travel with the data
             )
             subset_info = dict(derived["subset"])
@@ -1982,6 +2172,7 @@ def stage_training_bundle(
             manifest_override.write_text(json.dumps(derived_full, separators=(",", ":")), encoding="utf-8")
             include_names = frozenset(
                 [str(rec["filename"]) for rec in _manifest_shard_records(derived_full)]
+                + _manifest_sidecar_filenames(derived_full)
                 + sorted(hf_pro_stream.DATASET_UPLOAD_EXACT_NAMES)  # LICENSE / NOTICE / ATTRIBUTION.md travel with the data
             )
         file_map = _collect_staging_files(
@@ -1993,12 +2184,23 @@ def stage_training_bundle(
             snapshot_dir=Path(snapshot) if snapshot is not None else None,
             data_manifest_override=manifest_override,
             include_data_names=include_names,
+            family_stages=family_stages or None,
+            families_json_override=families_json_override,
         )
         proof: dict[str, Any] | None = None
         binding_mode: str | None = None
         if not calibration_no_proof:
             proof = hf_pro_stream._verify_decontamination_proof(file_map["DECONTAMINATION-PROOF-ZERO.json"])
-            if "data/manifest.json" in file_map:
+            if "data/families.json" in file_map:
+                fam_modes: list[str] = []
+                for fam_name, _, _, _, _ in family_stages:
+                    fm_key = f"data/{fam_name}/manifest.json"
+                    fm_obj = json.loads(file_map[fm_key].read_text(encoding="utf-8"))
+                    fam_modes.append(
+                        _check_proof_binding(proof, fm_obj, family_source_shas[fam_name], family_name=fam_name)
+                    )
+                binding_mode = ",".join(sorted(set(fam_modes)))
+            elif "data/manifest.json" in file_map:
                 staged_manifest = json.loads(file_map["data/manifest.json"].read_text(encoding="utf-8"))
                 binding_mode = _check_proof_binding(proof, staged_manifest, source_manifest_sha or "")
             elif data_dir is not None:
@@ -2014,6 +2216,11 @@ def stage_training_bundle(
         }
         if "data/manifest.json" in file_map:
             staged_file_hashes["data/manifest.json"] = _sha256_file(file_map["data/manifest.json"])
+        if "data/families.json" in file_map:
+            staged_file_hashes["data/families.json"] = _sha256_file(file_map["data/families.json"])
+            for fam_name, _, _, _, _ in family_stages:
+                fm_key = f"data/{fam_name}/manifest.json"
+                staged_file_hashes[fm_key] = _sha256_file(file_map[fm_key])
         staging_manifest_file.write_text(
             json.dumps(
                 {
@@ -2025,6 +2232,7 @@ def stage_training_bundle(
                         _sha256_file(file_map["DECONTAMINATION-PROOF-ZERO.json"]) if not calibration_no_proof else None
                     ),
                     "source_manifest_sha256": source_manifest_sha,
+                    **({"family_source_manifest_sha256": family_source_shas} if family_source_shas else {}),
                     "subset": subset_info,
                 },
                 indent=2,
@@ -2050,6 +2258,14 @@ def stage_training_bundle(
             if expected_tok_sha != tok_sha:
                 raise ValueError(
                     f"Staged tokenizer.json SHA-256 mismatch vs data/manifest.json: expected {expected_tok_sha}, got {tok_sha}"
+                )
+        for fam_name, _, _, _, _ in family_stages:
+            fm_key = f"data/{fam_name}/manifest.json"
+            fam_manifest = json.loads(file_map[fm_key].read_text(encoding="utf-8"))
+            expected_tok_sha = fam_manifest.get("tokenizer_json_sha256")
+            if expected_tok_sha != tok_sha:
+                raise ValueError(
+                    f"Staged tokenizer.json SHA-256 mismatch vs {fm_key}: expected {expected_tok_sha}, got {tok_sha}"
                 )
 
         ordered_names = sorted(file_map)
@@ -2192,6 +2408,11 @@ def launch_cloud_training(
     allow_owner_token_in_job: bool = False,
     fresh_run: bool = False,
     allow_resume_mismatch: bool = False,
+    schedule: str = "wsd",
+    decay_frac: float = 0.15,
+    init_hf_repo: str | None = None,
+    init_hf_subdir: str | None = None,
+    allow_public_init_hf: bool = False,
 ) -> dict[str, Any]:
     """Single launch path via hf_jobs_burst enforcing credit cap, single-GPU & max_params.
 
@@ -2238,6 +2459,16 @@ def launch_cloud_training(
         raise ValueError("staging_repo must be non-empty")
     if checkpoint_repo is not None and (not isinstance(checkpoint_repo, str) or not checkpoint_repo.strip()):
         raise ValueError("checkpoint_repo must be non-empty")
+    if schedule not in ("wsd", "cosine"):
+        raise ValueError(f"schedule must be 'wsd' or 'cosine', got {schedule!r}")
+    if isinstance(decay_frac, bool) or not isinstance(decay_frac, (int, float)) or not math.isfinite(float(decay_frac)) or not (0.0 <= float(decay_frac) < 1.0):
+        raise ValueError(f"decay_frac must be in [0, 1), got {decay_frac!r}")
+    eff_init_hf_repo = init_hf_repo.strip() if isinstance(init_hf_repo, str) and init_hf_repo.strip() else None
+    if init_hf_repo is not None and eff_init_hf_repo is None:
+        raise ValueError("init_hf_repo must be non-empty when provided")
+    eff_init_hf_subdir = _validate_init_hf_subdir(init_hf_subdir)
+    if eff_init_hf_subdir is not None and eff_init_hf_repo is None:
+        raise ValueError("--init-hf-subdir requires --init-hf-repo")
     if allow_multi_gpu:
         raise ValueError(
             "--allow-multi-gpu is refused: DDP bursts cannot resume (per-rank worker state) and ranks do not agree on "
@@ -2418,6 +2649,16 @@ def launch_cloud_training(
         worker_args.append("--fresh-run")
     if allow_resume_mismatch:
         worker_args.append("--allow-resume-mismatch")
+    if schedule != "wsd":
+        worker_args.extend(["--schedule", schedule])
+    if float(decay_frac) != 0.15:
+        worker_args.extend(["--decay-frac", str(float(decay_frac))])
+    if eff_init_hf_repo is not None:
+        worker_args.extend(["--init-hf-repo", eff_init_hf_repo])
+    if eff_init_hf_subdir is not None:
+        worker_args.extend(["--init-hf-subdir", eff_init_hf_subdir])
+    if allow_public_init_hf:
+        worker_args.append("--allow-public-init-hf")
 
     worker_args.extend(
         [
@@ -3070,11 +3311,11 @@ def _prune_old_remote_states(
     return doomed
 
 
-_IDENTITY_FILES = (STAGING_MANIFEST_NAME, "DECONTAMINATION-PROOF-ZERO.json", "data/manifest.json")
+_IDENTITY_FILES = (STAGING_MANIFEST_NAME, "DECONTAMINATION-PROOF-ZERO.json", "data/manifest.json", "data/families.json")
 _STAGED_CODE_DIRS = ("orrery", "tokenizer", "orrery-zero")
 # Root-level files the worker downloads by name (``base_patterns``): one left over from an earlier stage must not be
 # read when the current stage did not write it.
-_STAGED_ROOT_FILES = ("DECONTAMINATION-PROOF-ZERO.json", "FACTORY-MANIFEST.json", "data/manifest.json")
+_STAGED_ROOT_FILES = ("DECONTAMINATION-PROOF-ZERO.json", "FACTORY-MANIFEST.json", "data/manifest.json", "data/families.json")
 
 
 def _verify_staged_files(staged_dir: Path, staging_info: Mapping[str, Any] | None) -> bool:
@@ -3101,6 +3342,15 @@ def _verify_staged_files(staged_dir: Path, staging_info: Mapping[str, Any] | Non
                 f"Staged file {rel} is not listed in {STAGING_MANIFEST_NAME}: a stale file from an earlier stage. "
                 f"Delete it from the staging repo or re-stage into a fresh one."
             )
+    data_root = staged_dir / "data"
+    if data_root.is_dir():
+        for path in sorted(data_root.glob("*/manifest.json")):
+            rel = path.relative_to(staged_dir).as_posix()
+            if path.is_file() and rel not in files:
+                raise ValueError(
+                    f"Staged file {rel} is not listed in {STAGING_MANIFEST_NAME}: a stale family manifest from an earlier stage. "
+                    f"Delete it from the staging repo or re-stage into a fresh one."
+                )
     for top in _STAGED_CODE_DIRS:
         root = staged_dir / top
         if not root.is_dir():
@@ -3789,6 +4039,9 @@ def _run_remote_worker_impl(
     recipe: str | None = None,
     fresh_run: bool = False,
     allow_resume_mismatch: bool = False,
+    init_hf_repo: str | None = None,
+    init_hf_subdir: str | None = None,
+    allow_public_init_hf: bool = False,
 ) -> dict[str, Any]:
     """Bootstrap worker: pull staged bundle -> verify manifest/tokenizer -> resume -> train_lm -> upload."""
     worker_start_epoch = time.time()
@@ -3820,6 +4073,11 @@ def _run_remote_worker_impl(
 
         downloader = _snap
 
+    eff_init_hf_repo = init_hf_repo.strip() if isinstance(init_hf_repo, str) and init_hf_repo.strip() else None
+    eff_init_hf_subdir = _validate_init_hf_subdir(init_hf_subdir)
+    if eff_init_hf_subdir is not None and eff_init_hf_repo is None:
+        raise ValueError("--init-hf-subdir requires --init-hf-repo")
+
     # Only the files the staging manifest lists, plus code, tokenizer and proof, are downloaded, so stale files
     # left in a reused staging repo never reach the worker. Pass 1 fetches the small files; pass 2 the shards.
     base_patterns = [
@@ -3827,22 +4085,81 @@ def _run_remote_worker_impl(
         "DECONTAMINATION-PROOF-ZERO.json",
         "FACTORY-MANIFEST.json",
         "data/manifest.json",
+        "data/families.json",
+        "data/*/manifest.json",
         "tokenizer/*",
         "orrery/*.py",
         "orrery-zero/*",
     ]
     dl_kw: dict[str, Any] = {"repo_id": staging_repo, "repo_type": "dataset", "local_dir": str(staged_dir), "token": eff_token}
     downloader(**dl_kw, allow_patterns=list(base_patterns))
+    staged_families_file = staged_dir / "data" / "families.json"
     staged_manifest_file = staged_dir / "data" / "manifest.json"
-    if not staged_manifest_file.is_file():
+    use_families = staged_families_file.is_file()
+    if use_families and staged_manifest_file.is_file():
+        raise RuntimeError(
+            f"Staged bundle {staging_repo!r} contains both data/families.json and data/manifest.json; refusing ambiguous bundle."
+        )
+    if not use_families and not staged_manifest_file.is_file():
         raise FileNotFoundError(f"Staged bundle missing pretokenized shard manifest at {staged_manifest_file} (B2/T2).")
-    staged_manifest_bytes = staged_manifest_file.read_bytes()
-    staged_manifest = json.loads(staged_manifest_bytes.decode("utf-8"))
-    shard_names = [str(r["filename"]) for r in _manifest_shard_records(staged_manifest)]
+
+    family_manifest_entries: list[tuple[str, Path, bytes, dict[str, Any]]] = []
+    pass2_data_patterns: list[str] = []
+    staged_manifest_bytes = b""
+    staged_manifest: dict[str, Any] = {}
+    identity_paths: list[str] = list(_IDENTITY_FILES)
+    if use_families:
+        fam_raw = json.loads(staged_families_file.read_text(encoding="utf-8"))
+        if not isinstance(fam_raw, list) or not fam_raw:
+            raise ValueError("Staged data/families.json must be a non-empty JSON list")
+        seen_fams: set[str] = set()
+        for entry in fam_raw:
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"Staged data/families.json entry must be an object, got {type(entry).__name__}")
+            fam_name = str(entry.get("name", ""))
+            if not _FAMILY_NAME_RE.match(fam_name):
+                raise ValueError(f"Unsafe family name in staged data/families.json: {fam_name!r}")
+            if fam_name in seen_fams:
+                raise ValueError(f"Duplicate family name in staged data/families.json: {fam_name!r}")
+            seen_fams.add(fam_name)
+            expected_manifest_rel = f"{fam_name}/manifest.json"
+            if entry.get("manifest") != expected_manifest_rel:
+                raise ValueError(
+                    f"Staged data/families.json entry {fam_name!r} must have manifest={expected_manifest_rel!r}, "
+                    f"got {entry.get('manifest')!r}"
+                )
+            fm_rel = f"data/{fam_name}/manifest.json"
+            fm_path = staged_dir / fm_rel
+            if not fm_path.is_file():
+                raise FileNotFoundError(f"Staged family {fam_name!r} missing manifest at {fm_path}")
+            fm_bytes = fm_path.read_bytes()
+            fm_obj = json.loads(fm_bytes.decode("utf-8"))
+            family_manifest_entries.append((fam_name, fm_path, fm_bytes, fm_obj))
+            identity_paths.append(fm_rel)
+            for rec in _manifest_shard_records(fm_obj):
+                sfname = str(rec.get("filename", ""))
+                _local_validate_upload_name(sfname)
+                if "/" in sfname:
+                    raise ValueError(f"Refusing nested shard filename in staged family {fam_name!r}: {sfname!r}")
+                pass2_data_patterns.append(f"data/{fam_name}/{sfname}")
+            for sc in _manifest_sidecar_filenames(fm_obj):
+                pass2_data_patterns.append(f"data/{fam_name}/{sc}")
+    else:
+        staged_manifest_bytes = staged_manifest_file.read_bytes()
+        staged_manifest = json.loads(staged_manifest_bytes.decode("utf-8"))
+        for rec in _manifest_shard_records(staged_manifest):
+            sfname = str(rec.get("filename", ""))
+            _local_validate_upload_name(sfname)
+            if "/" in sfname:
+                raise ValueError(f"Refusing nested shard filename in staged manifest: {sfname!r}")
+            pass2_data_patterns.append(f"data/{sfname}")
+        for sc in _manifest_sidecar_filenames(staged_manifest):
+            pass2_data_patterns.append(f"data/{sc}")
+
     pass1_bytes = {
-        name: ((staged_dir / name).read_bytes() if (staged_dir / name).is_file() else None) for name in _IDENTITY_FILES
+        name: ((staged_dir / name).read_bytes() if (staged_dir / name).is_file() else None) for name in identity_paths
     }
-    downloader(**dl_kw, allow_patterns=[*base_patterns, *[f"data/{n}" for n in shard_names]])
+    downloader(**dl_kw, allow_patterns=[*base_patterns, *pass2_data_patterns])
     # The second pass fetches from the repo's current head: if the staging repo was re-staged between the passes, the
     # proof binding below would be checked against one manifest while training used another.
     for name, before in pass1_bytes.items():
@@ -3884,7 +4201,14 @@ def _run_remote_worker_impl(
         decontamination_mark = CALIBRATION_NO_PROOF_MARK
     else:
         proof = _verify_decontamination_proof_file(staged_dir / "DECONTAMINATION-PROOF-ZERO.json")
-        binding = _check_proof_binding(proof, staged_manifest, hashlib.sha256(staged_manifest_bytes).hexdigest())
+        if use_families:
+            bindings = [
+                _check_proof_binding(proof, fm_obj, hashlib.sha256(fm_bytes).hexdigest(), family_name=fam_name)
+                for fam_name, _, fm_bytes, fm_obj in family_manifest_entries
+            ]
+            binding = ",".join(sorted(set(bindings)))
+        else:
+            binding = _check_proof_binding(proof, staged_manifest, hashlib.sha256(staged_manifest_bytes).hexdigest())
         decontamination_mark = f"attested (proof bound by {binding})"
 
     # 3. Verify staged tokenizer + manifest shards (T2) BEFORE launching training.
@@ -3897,19 +4221,31 @@ def _run_remote_worker_impl(
         raise FileNotFoundError(
             f"Staged bundle missing required tokenizer/tokenizer.json at {tok_dir} (T2)."
         )
-    if not (data_dir / "manifest.json").is_file():
-        raise FileNotFoundError(
-            f"Staged bundle missing pretokenized shard manifest at {data_dir / 'manifest.json'} (B2/T2)."
-        )
-    verify_manifest(data_dir, tokenizer_dir=tok_dir)
     staged_train_tokens: int | None = None
-    try:
-        _staged_manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
-        staged_train_tokens = int(
-            sum(int(i["num_tokens"]) for i in _staged_manifest["shards"]["train_shards"])
-        )
-    except (OSError, ValueError, KeyError, TypeError):
-        staged_train_tokens = None
+    if use_families:
+        total_fam_tokens = 0
+        for fam_name, fm_path, _, fm_obj in family_manifest_entries:
+            verify_manifest(fm_path.parent, tokenizer_dir=tok_dir)
+            total_fam_tokens += sum(int(i["num_tokens"]) for i in (fm_obj.get("shards") or {}).get("train_shards", []))
+        staged_train_tokens = total_fam_tokens
+        h_mix = hashlib.sha256(staged_families_file.read_bytes())
+        for fam_name, _, fm_bytes, _ in sorted(family_manifest_entries, key=lambda x: x[0]):
+            h_mix.update(fam_name.encode("utf-8") + b"\x00" + fm_bytes)
+        data_manifest_sha = h_mix.hexdigest()
+    else:
+        if not (data_dir / "manifest.json").is_file():
+            raise FileNotFoundError(
+                f"Staged bundle missing pretokenized shard manifest at {data_dir / 'manifest.json'} (B2/T2)."
+            )
+        verify_manifest(data_dir, tokenizer_dir=tok_dir)
+        try:
+            _staged_manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+            staged_train_tokens = int(
+                sum(int(i["num_tokens"]) for i in _staged_manifest["shards"]["train_shards"])
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            staged_train_tokens = None
+        data_manifest_sha = hashlib.sha256(staged_manifest_bytes).hexdigest()
 
     # 4. Multi-GPU: refused. The launcher refuses it too. Every torchrun child would re-enter this worker with its own
     # temporary directory (re-downloading the bundle and the resume state once per rank), without the flavor/price
@@ -3974,6 +4310,45 @@ def _run_remote_worker_impl(
             )
         if calibrate:
             assert_calibration_repo_empty(api_obj, checkpoint_repo, eff_token)
+
+    init_hf_local_dir: Path | None = None
+    if eff_init_hf_repo is not None:
+        if not allow_public_init_hf:
+            init_info_kw: dict[str, Any] = {"repo_id": eff_init_hf_repo, "repo_type": "model"}
+            if eff_token is not None:
+                init_info_kw["token"] = eff_token
+            if getattr(api_obj.repo_info(**init_info_kw), "private", None) is not True:
+                raise RuntimeError(
+                    f"Init HF repo {eff_init_hf_repo!r} is not private. Pass --allow-public-init-hf to explicitly allow a public base checkpoint."
+                )
+        init_dl_root = eff_work / "init_hf"
+        init_dl_root.mkdir(parents=True, exist_ok=True)
+        prefix = f"{eff_init_hf_subdir}/" if eff_init_hf_subdir else ""
+        init_patterns = [
+            f"{prefix}config.json",
+            f"{prefix}*.safetensors",
+            f"{prefix}model.safetensors.index.json",
+            f"{prefix}tokenizer*.json",
+            f"{prefix}special_tokens_map.json",
+            f"{prefix}configuration_orrery.py",
+            f"{prefix}modeling_orrery.py",
+        ]
+        downloader(
+            repo_id=eff_init_hf_repo,
+            repo_type="model",
+            local_dir=str(init_dl_root),
+            token=eff_token,
+            allow_patterns=init_patterns,
+        )
+        init_hf_local_dir = (init_dl_root / eff_init_hf_subdir) if eff_init_hf_subdir else init_dl_root
+        if not (init_hf_local_dir / "config.json").is_file():
+            raise FileNotFoundError(
+                f"Init HF checkpoint missing config.json at {init_hf_local_dir} (from {eff_init_hf_repo}:{eff_init_hf_subdir or '.'})"
+            )
+        if not list(init_hf_local_dir.glob("*.safetensors")):
+            raise FileNotFoundError(
+                f"Init HF checkpoint missing *.safetensors weights at {init_hf_local_dir} (from {eff_init_hf_repo}:{eff_init_hf_subdir or '.'})"
+            )
 
     train_out_dir = eff_work / "train_out"
     train_out_dir.mkdir(parents=True, exist_ok=True)
@@ -4052,11 +4427,17 @@ def _run_remote_worker_impl(
                 f"adam_lr={chosen_adam_lr}; the CLI values muon_lr={float(muon_lr)} lr={float(lr)} are ignored.",
                 flush=True,
             )
+    data_source_argv = (
+        ["--data-families", str(staged_families_file)] if use_families else ["--data-dir", str(data_dir)]
+    )
+    model_source_argv = (
+        ["--resume", str(init_hf_local_dir)] if init_hf_local_dir is not None else ["--preset", preset]
+    )
     lr_sweep_table: list[dict[str, Any]] | None = None
     base_trial_argv = [
-        "--preset", preset,
+        *model_source_argv,
         "--device", device_spec,
-        "--data-dir", str(data_dir),
+        *data_source_argv,
         "--tokenizer-dir", str(tok_dir),
         "--seq-len", str(int(seq_len)),
         "--batch-size", str(int(batch_size)),
@@ -4109,7 +4490,12 @@ def _run_remote_worker_impl(
         "max_params": int(max_params) if max_params is not None else None,
         "fp8": bool(fp8),
         "seed": int(seed),
-        "data_manifest_sha256": hashlib.sha256(staged_manifest_bytes).hexdigest(),
+        "data_manifest_sha256": data_manifest_sha,
+        **(
+            {"init_hf_repo": eff_init_hf_repo, "init_hf_subdir": eff_init_hf_subdir}
+            if eff_init_hf_repo is not None
+            else {}
+        ),
     }
     if remote_resume_info is not None:
         stored_fp = remote_resume_info.get("run_fingerprint")
@@ -4134,9 +4520,9 @@ def _run_remote_worker_impl(
 
     # 6. Build real train_lm arguments (B2, B3, B4, B5, B6).
     train_argv = [
-        "--preset", preset,
+        *model_source_argv,
         "--device", device_spec,
-        "--data-dir", str(data_dir),
+        *data_source_argv,
         "--tokenizer-dir", str(tok_dir),
         "--out", str(train_out_dir),
         "--seq-len", str(int(seq_len)),
@@ -4183,6 +4569,8 @@ def _run_remote_worker_impl(
         train_argv.append("--ddp")
     if remote_resume_info is not None:
         train_argv.extend(["--resume-state", str(remote_resume_info["local_state_file"])])
+        if allow_resume_mismatch:
+            train_argv.append("--allow-resume-mismatch")
 
     uploader: _BackgroundCheckpointUploader | None = None
     if is_main_rank and not calibrate:
@@ -4360,6 +4748,8 @@ def _run_remote_worker_impl(
             if remote_resume_info is not None
             else None
         ),
+        "init_hf_repo": eff_init_hf_repo,
+        "init_hf_subdir": eff_init_hf_subdir,
         "tokens_seen": int(metrics.get("tokens_seen", 0)),
         "non_pad_tokens": int(metrics.get("non_pad_tokens", 0)),
         "tokens_per_sec": tok_per_s,
@@ -4552,6 +4942,9 @@ def _build_remote_worker_parser() -> argparse.ArgumentParser:
     wp.add_argument(
         "--train-flag", action="append", default=[], help="Allowlisted train_lm flag (--flag or --flag=VALUE); repeatable"
     )
+    wp.add_argument("--init-hf-repo", type=str, default=None, help="Private HF model repo to initialize Stage 2 weights from")
+    wp.add_argument("--init-hf-subdir", type=str, default=None, help="Optional subdirectory inside --init-hf-repo (e.g. 1b/stage-12.75B/hf)")
+    wp.add_argument("--allow-public-init-hf", action="store_true", help="Explicitly permit a public --init-hf-repo")
     wp.add_argument("--seed", type=int, default=1337)
     wp.add_argument("--device", type=str, default="auto")
     return wp
@@ -4618,6 +5011,9 @@ def main(argv: list[str] | None = None) -> Any:
             allow_legacy_tokenizer=wargs.allow_legacy_tokenizer,
             train_flags=wargs.train_flag,
             recipe=wargs.recipe,
+            init_hf_repo=wargs.init_hf_repo,
+            init_hf_subdir=wargs.init_hf_subdir,
+            allow_public_init_hf=wargs.allow_public_init_hf,
             seed=wargs.seed,
             device_spec=wargs.device,
             ddp=wargs.ddp,
@@ -4661,6 +5057,7 @@ def main(argv: list[str] | None = None) -> Any:
     sp_stage.add_argument("--staging-repo", type=str, required=True)
     sp_stage.add_argument("--checkpoint-repo", type=str, default=None)
     sp_stage.add_argument("--data-dir", type=Path, default=None)
+    sp_stage.add_argument("--data-families", type=Path, default=None, help="Multi-family JSON spec to stage under data/<family>/")
     sp_stage.add_argument("--proof", type=Path, default=None)
     sp_stage.add_argument("--manifest", type=Path, default=None)
     sp_stage.add_argument("--tokenizer", type=Path, required=True, help="Required tokenizer dir/file verified against manifest.json (T2)")
@@ -4748,6 +5145,25 @@ def main(argv: list[str] | None = None) -> Any:
         help="Allow --execute while ORRERY_HF_SPEND_LEDGER is set (otherwise a stray env var is refused)",
     )
     sp_launch.add_argument("--warmup", type=int, default=None, help="LR warmup steps (worker default 60)")
+    sp_launch.add_argument("--schedule", choices=("wsd", "cosine"), default="wsd", help="LR schedule (default wsd)")
+    sp_launch.add_argument("--decay-frac", type=float, default=0.15, help="Fraction of WSD schedule spent in final decay")
+    sp_launch.add_argument(
+        "--init-hf-repo",
+        type=str,
+        default=None,
+        help="Private HF model repo holding Stage 1 exported HF weights (passed to train_lm --resume on Stage 2)",
+    )
+    sp_launch.add_argument(
+        "--init-hf-subdir",
+        type=str,
+        default=None,
+        help="Optional subdirectory inside --init-hf-repo (e.g. 1b/stage-12.75B/hf)",
+    )
+    sp_launch.add_argument(
+        "--allow-public-init-hf",
+        action="store_true",
+        help="Explicitly allow initializing from a public --init-hf-repo (default refuses non-private repos)",
+    )
     sp_launch.add_argument("--lr-sweep", action="store_true")
     sp_launch.add_argument("--fp8", action="store_true")
     sp_launch.add_argument(
@@ -4873,6 +5289,7 @@ def main(argv: list[str] | None = None) -> Any:
             staging_repo=args.staging_repo,
             checkpoint_repo=args.checkpoint_repo,
             data_dir=args.data_dir,
+            data_families=args.data_families,
             proof_path=args.proof,
             manifest_path=args.manifest,
             tokenizer_path=args.tokenizer,
@@ -4931,6 +5348,11 @@ def main(argv: list[str] | None = None) -> Any:
             allow_owner_token_in_job=args.allow_owner_token_in_job,
             fresh_run=args.fresh_run,
             allow_resume_mismatch=args.allow_resume_mismatch,
+            schedule=args.schedule,
+            decay_frac=args.decay_frac,
+            init_hf_repo=args.init_hf_repo,
+            init_hf_subdir=args.init_hf_subdir,
+            allow_public_init_hf=args.allow_public_init_hf,
         )
         print(json.dumps(res, indent=2))
         return res

@@ -43,16 +43,36 @@ EXHAUSTION_POLICIES = ("error", "wrap")
 _MIX_SALT = 0x6D6978  # "mix": keeps the mixing stream apart from the loaders' own seeded streams
 _STATE_KIND = "mixed_family"
 _STATE_VERSION = 1
-_SPEC_KEYS = frozenset({"name", "manifest", "weight"})
+_REQUIRED_SPEC_KEYS = frozenset({"name", "manifest", "weight"})
+_OPTIONAL_SPEC_KEYS = frozenset(
+    {
+        "fim_rate",
+        "fim_spm_rate",
+        "fim_mode",
+        "fim_ast_fraction",
+        "fim_ast_sidecar",
+        "fim_ast_max_span",
+        "loss_mask_sidecar",
+    }
+)
+_SPEC_KEYS = _REQUIRED_SPEC_KEYS | _OPTIONAL_SPEC_KEYS
+_VALID_FIM_MODES = frozenset({"random", "ast"})
 
 
 @dataclass(frozen=True)
 class FamilySpec:
-    """One entry of a ``--data-families`` spec: a name, a manifest (or its directory) and a positive weight."""
+    """One entry of a ``--data-families`` spec: a name, a manifest (or its directory), weight, and optional loader overrides."""
 
     name: str
     manifest: Path
     weight: float
+    fim_rate: float | None = None
+    fim_spm_rate: float | None = None
+    fim_mode: str | None = None
+    fim_ast_fraction: float | None = None
+    fim_ast_sidecar: str | None = None
+    fim_ast_max_span: int | None = None
+    loss_mask_sidecar: str | None = None
 
     @property
     def data_dir(self) -> Path:
@@ -61,6 +81,23 @@ class FamilySpec:
     @property
     def manifest_path(self) -> Path:
         return self.manifest
+
+    def loader_overrides_dict(self) -> dict[str, Any]:
+        """Plain JSON dict of only the explicitly set per-family loader overrides (empty when none are set)."""
+        out: dict[str, Any] = {}
+        for field in (
+            "fim_rate",
+            "fim_spm_rate",
+            "fim_mode",
+            "fim_ast_fraction",
+            "fim_ast_sidecar",
+            "fim_ast_max_span",
+            "loss_mask_sidecar",
+        ):
+            val = getattr(self, field)
+            if val is not None:
+                out[field] = val
+        return out
 
 
 def _check_weight(name: str, weight: Any) -> float:
@@ -87,9 +124,11 @@ def _normalize(weights: Sequence[float]) -> list[float]:
 def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]]) -> list[FamilySpec]:
     """Parse a family spec: a JSON file path, an inline JSON string (starting with ``[``), or a list of mappings.
 
-    Each entry is ``{"name": str, "manifest": path, "weight": number}`` with no other keys. ``manifest`` may name a
-    ``manifest.json`` file or the directory holding it; relative paths resolve against the spec file's directory
-    (or the current directory for an inline spec). Names must be unique and non-empty; weights finite and > 0.
+    Each entry is ``{"name": str, "manifest": path, "weight": number}`` plus optional per-family loader overrides
+    (``fim_rate``, ``fim_spm_rate``, ``fim_mode``, ``fim_ast_fraction``, ``fim_ast_sidecar``, ``fim_ast_max_span``,
+    ``loss_mask_sidecar``) with no other keys. ``manifest`` may name a ``manifest.json`` file or the directory holding
+    it; relative paths resolve against the spec file's directory (or the current directory for an inline spec). Names
+    must be unique and non-empty; weights finite and > 0.
     """
     base = Path.cwd()
     if isinstance(spec, (str, os.PathLike)):
@@ -118,10 +157,10 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
         if not isinstance(entry, Mapping):
             raise ValueError(f"family spec entry {i} must be an object, got {type(entry).__name__}")
         extra = set(entry) - _SPEC_KEYS
-        missing = _SPEC_KEYS - set(entry)
+        missing = _REQUIRED_SPEC_KEYS - set(entry)
         if extra or missing:
             raise ValueError(
-                f"family spec entry {i}: expected exactly the keys name, manifest, weight "
+                f"family spec entry {i}: expected required keys name, manifest, weight "
                 f"(missing {sorted(missing)}, unexpected {sorted(extra)})"
             )
         name = entry["name"]
@@ -145,7 +184,66 @@ def parse_family_specs(spec: str | os.PathLike[str] | Sequence[Mapping[str, Any]
             raise ValueError(
                 f"family {name!r}: the manifest file must be named manifest.json (or give its directory), got {p.name!r}"
             )
-        out.append(FamilySpec(name=name, manifest=p.resolve(), weight=weight))
+
+        def _opt_unit_float(key: str) -> float | None:
+            raw_v = entry.get(key)
+            if raw_v is None:
+                return None
+            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                raise ValueError(f"family {name!r}: {key} must be a number in [0, 1], got {raw_v!r}")
+            v = float(raw_v)
+            if not math.isfinite(v) or not (0.0 <= v <= 1.0):
+                raise ValueError(f"family {name!r}: {key} must be in [0, 1], got {raw_v!r}")
+            return v
+
+        fim_rate = _opt_unit_float("fim_rate")
+        fim_spm_rate = _opt_unit_float("fim_spm_rate")
+        fim_ast_fraction = _opt_unit_float("fim_ast_fraction")
+        fim_mode_raw = entry.get("fim_mode")
+        if fim_mode_raw is not None:
+            if not isinstance(fim_mode_raw, str) or fim_mode_raw not in _VALID_FIM_MODES:
+                raise ValueError(
+                    f"family {name!r}: fim_mode must be one of {sorted(_VALID_FIM_MODES)}, got {fim_mode_raw!r}"
+                )
+            fim_mode: str | None = fim_mode_raw
+        else:
+            fim_mode = None
+        fim_ast_sidecar_raw = entry.get("fim_ast_sidecar")
+        if fim_ast_sidecar_raw is not None:
+            if not isinstance(fim_ast_sidecar_raw, str) or not fim_ast_sidecar_raw.strip():
+                raise ValueError(f"family {name!r}: fim_ast_sidecar must be a non-empty string, got {fim_ast_sidecar_raw!r}")
+            fim_ast_sidecar: str | None = fim_ast_sidecar_raw.strip()
+        else:
+            fim_ast_sidecar = None
+        fim_ast_max_span_raw = entry.get("fim_ast_max_span")
+        if fim_ast_max_span_raw is not None:
+            if isinstance(fim_ast_max_span_raw, bool) or not isinstance(fim_ast_max_span_raw, int) or fim_ast_max_span_raw < 1:
+                raise ValueError(f"family {name!r}: fim_ast_max_span must be an int >= 1, got {fim_ast_max_span_raw!r}")
+            fim_ast_max_span: int | None = int(fim_ast_max_span_raw)
+        else:
+            fim_ast_max_span = None
+        lms_raw = entry.get("loss_mask_sidecar")
+        if lms_raw is not None:
+            if not isinstance(lms_raw, str):
+                raise ValueError(f"family {name!r}: loss_mask_sidecar must be a string, got {lms_raw!r}")
+            loss_mask_sidecar: str | None = lms_raw.strip()
+        else:
+            loss_mask_sidecar = None
+
+        out.append(
+            FamilySpec(
+                name=name,
+                manifest=p.resolve(),
+                weight=weight,
+                fim_rate=fim_rate,
+                fim_spm_rate=fim_spm_rate,
+                fim_mode=fim_mode,
+                fim_ast_fraction=fim_ast_fraction,
+                fim_ast_sidecar=fim_ast_sidecar,
+                fim_ast_max_span=fim_ast_max_span,
+                loss_mask_sidecar=loss_mask_sidecar,
+            )
+        )
     return out
 
 
@@ -190,6 +288,7 @@ class MixedFamilyLoader:
         world_size: int = 1,
         exhaustion: str = "error",
         allow_manifest_mismatch: bool = False,
+        allow_heterogeneous_sidecars: bool = False,
     ) -> None:
         self._loaders: list[Any] = []
         try:
@@ -213,7 +312,7 @@ class MixedFamilyLoader:
                     raise ValueError(
                         f"family {m.name!r} loader has (batch_size, seq_len, rank, world)={geometry}, expected {want}"
                     )
-                if tuple(ld.sidecar_names) != tuple(first.sidecar_names):
+                if not allow_heterogeneous_sidecars and tuple(ld.sidecar_names) != tuple(first.sidecar_names):
                     raise ValueError(
                         f"family {m.name!r} has sidecars {tuple(ld.sidecar_names)} but {members[0].name!r} has "
                         f"{tuple(first.sidecar_names)}: every family must serve the same sidecars"
@@ -250,6 +349,7 @@ class MixedFamilyLoader:
         self.exhaustion = exhaustion
         self.manifest_sha256: tuple[str | None, ...] = tuple(m.manifest_sha256 for m in members)
         self.allow_manifest_mismatch = bool(allow_manifest_mismatch)
+        self.allow_heterogeneous_sidecars = bool(allow_heterogeneous_sidecars)
         self._call_index = 0
         self._batches: list[int] = [0] * len(self._loaders)
         self._tokens: list[int] = [0] * len(self._loaders)
@@ -294,7 +394,14 @@ class MixedFamilyLoader:
 
     @property
     def sidecar_names(self) -> tuple[str, ...]:
-        return tuple(self._loaders[0].sidecar_names)
+        if not self.allow_heterogeneous_sidecars:
+            return tuple(self._loaders[0].sidecar_names)
+        seen: list[str] = []
+        for ld in self._loaders:
+            for name in ld.sidecar_names:
+                if name not in seen:
+                    seen.append(name)
+        return tuple(seen)
 
     def unread_tokens_estimate(self) -> int:
         """Tokens this loader can still serve before the first family runs dry, at the configured mix.
