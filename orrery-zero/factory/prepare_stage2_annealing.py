@@ -762,6 +762,55 @@ def build_pretrain_ast_fim_family(
             int(train_recs[-1]["doc_range"][1]),
         ]
     derived["tokenizer_dir"] = Path(tokenizer_dir).name
+
+    # Fast path: if source manifest already carries verified `sidecars.ast` matching our selected train shards,
+    # copy & SHA-256-verify each `.astb` directly instead of re-parsing millions of ASTs.
+    src_ast_entry = (manifest.get("sidecars") or {}).get("ast")
+    src_ast_shards = src_ast_entry.get("train_shards") if isinstance(src_ast_entry, Mapping) else None
+    if isinstance(src_ast_shards, list) and len(src_ast_shards) >= len(train_recs):
+        selected_ast = src_ast_shards[: len(train_recs)]
+        can_reuse = True
+        for s_rec in selected_ast:
+            if not isinstance(s_rec, Mapping) or not s_rec.get("filename") or not s_rec.get("sha256"):
+                can_reuse = False
+                break
+            sfname = str(s_rec["filename"])
+            require_plain_shard_name(sfname, src_manifest_path)
+            if not (src_dir / sfname).is_file():
+                can_reuse = False
+                break
+        if can_reuse:
+            ast_train_entries = []
+            for s_rec in selected_ast:
+                sfname = str(s_rec["filename"])
+                shutil.copyfile(src_dir / sfname, out_dir / sfname)
+                actual_sha = _sha256_file(out_dir / sfname)
+                if actual_sha != str(s_rec["sha256"]):
+                    raise ValueError(f"Reused AST sidecar SHA-256 mismatch on {sfname}: {actual_sha} != {s_rec['sha256']}")
+                ast_train_entries.append(
+                    {"filename": sfname, "sha256": actual_sha, "num_bytes": int((out_dir / sfname).stat().st_size)}
+                )
+            derived.setdefault("sidecars", {})["ast"] = {
+                **dict(src_ast_entry),
+                "train_shards": ast_train_entries,
+            }
+            final_manifest_path = out_dir / "manifest.json"
+            final_manifest_path.write_text(json.dumps(derived, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            if (src_dir / "ast_spans.json").is_file():
+                ast_report = json.loads((src_dir / "ast_spans.json").read_text(encoding="utf-8"))
+                ast_report["manifest_sha256"] = _sha256_file(final_manifest_path)
+                (out_dir / "ast_spans.json").write_text(json.dumps(ast_report, indent=2) + "\n", encoding="utf-8")
+            else:
+                ast_report = {}
+            return {
+                "family": out_dir.name,
+                "manifest": str(final_manifest_path),
+                "train_shards": len(train_recs),
+                "train_tokens": kept_tokens,
+                "ast_languages": ast_report.get("languages", {}),
+                "reused_verified_ast": True,
+            }
+
     (out_dir / "manifest.json").write_text(json.dumps(derived, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     # Build AST-span sidecars into a temp sibling dir, then move .astb files into out_dir and attach sidecars.ast.
