@@ -705,21 +705,277 @@ def gen_surgical_edit(rng: random.Random, idx: int) -> dict[str, Any]:
     ], category="surgical_edit_verify", doc_id=f"surg_{idx}")
 
 
+# ---------------------------------------------------------------------------
+# Update-Aware Reasoning Categories (Layers 1 & 2: Delta State, Mid-Chat Revisions,
+# Version/API Drift Verification, and Post-Update Test/Binary Invalidation)
+# ---------------------------------------------------------------------------
+def gen_delta_state_propagation(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Multi-file edit where <thought> explicitly propagates signature/contract/line-offset deltas."""
+    sys_msg = (
+        "You are Orrery 1B, an update-aware coding agent. Tools: read_file(path, start_line, end_line), "
+        "edit_file(path, target, replacement), run_command(cmd). "
+        "After every edit, explicitly track PRIOR STATE -> UPDATE -> INVALIDATED callers/tests/lines -> PROPAGATE."
+    )
+    mod = rng.choice(MOD_NAMES)
+    sub = rng.choice(SUBDIRS)
+    fn = rng.choice(FN_NAMES)
+    caller_mod = rng.choice([m for m in MOD_NAMES if m != mod])
+    base_line = rng.randint(14, 90)
+    caller_line = rng.randint(20, 120)
+    n_pass = rng.randint(5, 28)
+    dur = round(rng.uniform(0.14, 1.95), 2)
+    pat = idx % 3
+
+    if pat == 0:
+        # Return None -> raise KeyError contract update + caller + test propagation
+        src_p = f"{sub}/{mod}.py"
+        caller_p = f"{sub}/{caller_mod}.py"
+        test_p = f"tests/test_{mod}.py"
+        return make_dialogue([
+            ("system", sys_msg),
+            ("user", f"Update `{fn}` in `{src_p}` to raise `KeyError` on missing key instead of returning `None`, and update `{caller_p}` and `{test_p}` so nothing breaks."),
+            ("assistant_tool", f"Reading `{src_p}` and `{caller_p}` to capture prior contract before editing.", json.dumps({"name": "read_file", "arguments": {"path": src_p, "start_line": base_line, "end_line": base_line + 12}}), None),
+            ("tool_response", f"{base_line}: def {fn}(store: dict, key: str):\n{base_line+1}:     return store.get(key)\n"),
+            ("assistant_tool", f"Editing `{src_p}` to raise `KeyError` when key is absent.", json.dumps({"name": "edit_file", "arguments": {"path": src_p, "target": f"    return store.get(key)", "replacement": "    if key not in store:\n        raise KeyError(f'missing key: {key}')\n    return store[key]"}}), None),
+            ("tool_response", json.dumps({"ok": True, "lines_changed": 3})),
+            ("assistant_tool", f"UPDATE-AWARE DELTA: `{fn}` changed from returning `None` to raising `KeyError`, and lines after {base_line+1} shifted by +2. This invalidates any caller checking `is None` in `{caller_p}`—reading `{caller_p}` now.", json.dumps({"name": "read_file", "arguments": {"path": caller_p, "start_line": caller_line, "end_line": caller_line + 10}}), None),
+            ("tool_response", f"{caller_line}: val = {fn}(cache, name)\n{caller_line+1}: if val is None:\n{caller_line+2}:     return default_val\n"),
+            ("assistant_tool", f"Propagating the updated `KeyError` contract into `{caller_p}`.", json.dumps({"name": "edit_file", "arguments": {"path": caller_p, "target": f"val = {fn}(cache, name)\nif val is None:\n    return default_val", "replacement": f"try:\n    val = {fn}(cache, name)\nexcept KeyError:\n    return default_val"}}), None),
+            ("tool_response", json.dumps({"ok": True, "lines_changed": 4})),
+            ("assistant_tool", f"Running `{test_p}` and caller tests after propagating all updates.", json.dumps({"name": "run_command", "arguments": {"cmd": f"pytest {test_p} tests/test_{caller_mod}.py -q"}}), None),
+            ("tool_response", json.dumps({"exit_code": 0, "stdout": f"{n_pass} passed in {dur}s"})),
+            ("assistant", f"Updated `{fn}` in `{src_p}` to raise `KeyError`, propagated the changed contract to `{caller_p}` (replacing the now-invalid `if val is None` check with `try/except KeyError`), and verified post-update with pytest: **{n_pass} passed in {dur}s**."),
+        ], category="delta_state_propagation", doc_id=f"dsp_{idx}")
+
+    elif pat == 1:
+        # Adding a required parameter and propagating to call site + shifted line awareness
+        src_p = f"{sub}/{mod}.py"
+        caller_p = f"{sub}/{caller_mod}.py"
+        param_nm = rng.choice(["timeout_s", "max_bytes", "strict", "retry_cap"])
+        def_v = rng.choice(["30.0", "65536", "True", "3"])
+        return make_dialogue([
+            ("system", sys_msg),
+            ("user", f"Add `{param_nm}` parameter to `{fn}` in `{src_p}` and pass `{param_nm}={def_v}` from `{caller_p}`."),
+            ("assistant_tool", f"Inspecting `{src_p}` at line {base_line}.", json.dumps({"name": "read_file", "arguments": {"path": src_p, "start_line": base_line, "end_line": base_line + 8}}), None),
+            ("tool_response", f"{base_line}: def {fn}(payload):\n{base_line+1}:     return len(payload)\n"),
+            ("assistant_tool", f"Updating signature of `{fn}` in `{src_p}`.", json.dumps({"name": "edit_file", "arguments": {"path": src_p, "target": f"def {fn}(payload):", "replacement": f"def {fn}(payload, *, {param_nm}={def_v}):"}}), None),
+            ("tool_response", json.dumps({"ok": True, "lines_changed": 1})),
+            ("assistant_tool", f"UPDATE-AWARE DELTA: `{fn}` now accepts keyword-only `{param_nm}`. Reading `{caller_p}` to pass it explicitly.", json.dumps({"name": "read_file", "arguments": {"path": caller_p, "start_line": caller_line, "end_line": caller_line + 8}}), None),
+            ("tool_response", f"{caller_line}: out = {fn}(buf)\n"),
+            ("assistant_tool", f"Updating call site in `{caller_p}`.", json.dumps({"name": "edit_file", "arguments": {"path": caller_p, "target": f"out = {fn}(buf)", "replacement": f"out = {fn}(buf, {param_nm}={def_v})"}}), None),
+            ("tool_response", json.dumps({"ok": True, "lines_changed": 1})),
+            ("assistant_tool", "Re-running targeted tests after both edits.", json.dumps({"name": "run_command", "arguments": {"cmd": f"pytest tests/test_{mod}.py tests/test_{caller_mod}.py -q"}}), None),
+            ("tool_response", json.dumps({"exit_code": 0, "stdout": f"{n_pass} passed in {dur}s"})),
+            ("assistant", f"Added keyword-only `{param_nm}={def_v}` to `{fn}` in `{src_p}`, propagated the explicit argument to `{caller_p}` (line {caller_line}), and verified post-update: **{n_pass} passed in {dur}s**."),
+        ], category="delta_state_propagation", doc_id=f"dsp_{idx}")
+
+    else:
+        # Line-offset shift awareness within the SAME file across two sequential edits
+        src_p = f"{sub}/{mod}.py"
+        second_line = base_line + rng.randint(15, 35)
+        const_nm = rng.choice(CONST_NAMES)
+        old_v = rng.choice([64, 128, 256])
+        new_v = old_v * 2
+        return make_dialogue([
+            ("system", sys_msg),
+            ("user", f"In `{src_p}`, add input validation to `{fn}` (around line {base_line}) AND raise `{const_nm}` (around line {second_line}) from `{old_v}` to `{new_v}`."),
+            ("assistant_tool", f"Reading `{src_p}` lines {base_line}-{second_line+5}.", json.dumps({"name": "read_file", "arguments": {"path": src_p, "start_line": base_line, "end_line": second_line + 5}}), None),
+            ("tool_response", f"{base_line}: def {fn}(n: int) -> int:\n{base_line+1}:     return n * 2\n...\n{second_line}: {const_nm} = {old_v}\n"),
+            ("assistant_tool", f"First edit at line {base_line} inserts 2 lines (+2 offset shift for everything below).", json.dumps({"name": "edit_file", "arguments": {"path": src_p, "target": f"def {fn}(n: int) -> int:\n    return n * 2", "replacement": f"def {fn}(n: int) -> int:\n    if n < 0:\n        raise ValueError('n must be >= 0')\n    return n * 2"}}), None),
+            ("tool_response", json.dumps({"ok": True, "lines_changed": 4})),
+            ("assistant_tool", f"UPDATE-AWARE DELTA: Inserting 2 lines shifted `{const_nm}` from line {second_line} to line {second_line+2}. Using exact target text to update `{const_nm}` safely.", json.dumps({"name": "edit_file", "arguments": {"path": src_p, "target": f"{const_nm} = {old_v}", "replacement": f"{const_nm} = {new_v}"}}), None),
+            ("tool_response", json.dumps({"ok": True, "lines_changed": 1})),
+            ("assistant_tool", "Verifying both updates with pytest.", json.dumps({"name": "run_command", "arguments": {"cmd": f"pytest tests/test_{mod}.py -q"}}), None),
+            ("tool_response", json.dumps({"exit_code": 0, "stdout": f"{n_pass} passed in {dur}s"})),
+            ("assistant", f"Applied both updates in `{src_p}` (validation in `{fn}` at line {base_line}, then `{const_nm} = {new_v}` at shifted line {second_line+2}) and verified: **{n_pass} passed in {dur}s**."),
+        ], category="delta_state_propagation", doc_id=f"dsp_{idx}")
+
+
+def gen_midchat_requirement_update(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Multi-turn conversation where user updates requirements mid-stream; model tracks what stays vs changes."""
+    sys_msg = (
+        "You are Orrery 1B, an update-aware coding assistant. "
+        "When a user revises requirements mid-conversation, explicitly preserve unchanged constraints while updating every part invalidated by the new requirement."
+    )
+    fn = rng.choice(FN_NAMES)
+    port = rng.randint(8010, 9400)
+    limit = rng.choice([50, 100, 250, 500])
+    pat = idx % 3
+
+    if pat == 0:
+        return make_dialogue([
+            ("system", sys_msg),
+            ("user", f"Write a Python helper `{fn}(items)` that reads a JSON file path and returns at most `{limit}` valid dicts."),
+            ("assistant",
+             f"```python\nimport json\nfrom pathlib import Path\n\ndef {fn}(path: Path) -> list[dict]:\n"
+             f"    data = json.loads(Path(path).read_text(encoding='utf-8'))\n"
+             f"    return [row for row in data if isinstance(row, dict)][:{limit}]\n```"),
+            ("user", "Actually update that: the input files can be 2 GB NDJSON (one JSON object per line), so stream line-by-line instead of slurping into RAM—keep the same limit."),
+            ("assistant",
+             f"Updated for streaming NDJSON while preserving the `{limit}`-item cap and `dict` filter (replaced `read_text()` + `json.loads()` which would load all 2 GB into RAM):\n"
+             f"```python\nimport json\nfrom pathlib import Path\n\ndef {fn}(path: Path) -> list[dict]:\n"
+             f"    out: list[dict] = []\n"
+             f"    with Path(path).open('r', encoding='utf-8') as fh:\n"
+             f"        for line in fh:\n"
+             f"            if not line.strip():\n"
+             f"                continue\n"
+             f"            row = json.loads(line)\n"
+             f"            if isinstance(row, dict):\n"
+             f"                out.append(row)\n"
+             f"                if len(out) >= {limit}:\n"
+             f"                    break\n"
+             f"    return out\n```"),
+        ], category="midchat_requirement_update", doc_id=f"mru_{idx}")
+
+    elif pat == 1:
+        return make_dialogue([
+            ("system", sys_msg),
+            ("user", f"Write a minimal Python HTTP health endpoint on `127.0.0.1:{port}` returning `{{\"ok\": true}}`."),
+            ("assistant",
+             f"```python\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n\nclass H(BaseHTTPRequestHandler):\n"
+             f"    def do_GET(self):\n"
+             f"        body = b'{{\"ok\":true}}'\n"
+             f"        self.send_response(200)\n"
+             f"        self.send_header('Content-Type', 'application/json')\n"
+             f"        self.send_header('Content-Length', str(len(body)))\n"
+             f"        self.end_headers()\n"
+             f"        self.wfile.write(body)\n\nHTTPServer(('127.0.0.1', {port}), H).serve_forever()\n```"),
+            ("user", "Change of plan: it needs to handle concurrent requests without blocking AND return 404 for paths other than `/health`, still bound strictly to loopback."),
+            ("assistant",
+             f"Preserved `127.0.0.1:{port}` loopback binding and JSON response; updated two invalidated parts (`HTTPServer` → `ThreadingHTTPServer` for concurrency, plus explicit `/health` route guard returning `404` otherwise):\n"
+             f"```python\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\nclass H(BaseHTTPRequestHandler):\n"
+             f"    def do_GET(self):\n"
+             f"        if self.path != '/health':\n"
+             f"            self.send_error(404)\n"
+             f"            return\n"
+             f"        body = b'{{\"ok\":true}}'\n"
+             f"        self.send_response(200)\n"
+             f"        self.send_header('Content-Type', 'application/json')\n"
+             f"        self.send_header('Content-Length', str(len(body)))\n"
+             f"        self.end_headers()\n"
+             f"        self.wfile.write(body)\n\nThreadingHTTPServer(('127.0.0.1', {port}), H).serve_forever()\n```"),
+        ], category="midchat_requirement_update", doc_id=f"mru_{idx}")
+
+    else:
+        key_a = rng.choice(["timeout_s", "batch_size", "max_retries", "port"])
+        old_key = f"legacy_{key_a}"
+        return make_dialogue([
+            ("system", sys_msg),
+            ("user", f"Parse config dict `cfg` in `{fn}(cfg)` by reading required integer key `{key_a}`."),
+            ("assistant", f"```python\ndef {fn}(cfg: dict) -> int:\n    return int(cfg['{key_a}'])\n```"),
+            ("user", f"Wait—older manifests still store it under `{old_key}`. Keep `{key_a}` as primary, fall back to `{old_key}` if missing, and reject booleans."),
+            ("assistant",
+             f"Updated `{fn}` while keeping `{key_a}` highest priority (added `{old_key}` fallback and explicit `isinstance(v, bool)` guard since `bool` is an `int` subclass in Python):\n"
+             f"```python\ndef {fn}(cfg: dict) -> int:\n"
+             f"    raw = cfg['{key_a}'] if '{key_a}' in cfg else cfg['{old_key}']\n"
+             f"    if isinstance(raw, bool):\n"
+             f"        raise TypeError('{key_a} must be an int, not bool')\n"
+             f"    return int(raw)\n```"),
+        ], category="midchat_requirement_update", doc_id=f"mru_{idx}")
+
+
+def gen_version_drift_verification(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Layer 2: Distinguish version-drifting CLI/API flags from stable facts; verify via tool or honest caveat."""
+    with_tools = (idx % 2 == 0)
+    mod = rng.choice(MOD_NAMES)
+    sub = rng.choice(SUBDIRS)
+    target_script = rng.choice([f"{sub}/{mod}.py", f"scripts/{mod}.ps1", f"ci/{mod}.yml", f"tools/{mod}.sh"])
+    patch_v = rng.randint(0, 14)
+    minor_v = rng.randint(1, 12)
+    tool_catalog = [
+        ("hf", "hf upload --help", f"hf-cli 0.{26 + minor_v}.{patch_v}: hf upload <repo_id> <local_path> [--repo-type model|dataset] [--private]"),
+        ("pytest", "pytest --version", f"pytest 8.{minor_v}.{patch_v}"),
+        ("cmake", "cmake --version", f"cmake version 3.{28 + (minor_v % 5)}.{patch_v}"),
+        ("git", "git --version", f"git version 2.{42 + (minor_v % 8)}.{patch_v}"),
+        ("torch", "python -c \"import torch; print(torch.__version__)\"", f"2.{5 + (minor_v % 9)}.{patch_v}+cu130"),
+        ("ruff", "ruff --version", f"ruff 0.{6 + (minor_v % 6)}.{patch_v}"),
+        ("ninja", "ninja --version", f"1.{10 + (minor_v % 4)}.{patch_v}"),
+        ("sccache", "sccache --version", f"sccache 0.{7 + (minor_v % 4)}.{patch_v}"),
+        ("uv", "uv --version", f"uv 0.{4 + (minor_v % 5)}.{patch_v}"),
+        ("cargo", "cargo --version", f"cargo 1.{78 + (minor_v % 10)}.{patch_v}"),
+    ]
+    tool_nm, cmd, out_val = rng.choice(tool_catalog)
+    if with_tools:
+        sys_msg = f"You are Orrery 1B, an update-aware engineering assistant. {TOOLS_CATALOG_SYS} Always verify version-sensitive CLI flags or installed library versions via tools instead of guessing from pretraining."
+        u = rng.choice([
+            f"Before editing `{target_script}`, check what exact `{tool_nm}` version/flags are installed in this environment.",
+            f"Verify the installed `{tool_nm}` version for `{target_script}` so we don't rely on stale CLI flags.",
+            f"Does this workspace's `{tool_nm}` match the flags used in `{target_script}`? Inspect it live first.",
+        ])
+        return make_dialogue([
+            ("system", sys_msg),
+            ("user", u),
+            ("assistant_tool", f"CLI flags and package versions drift across releases; checking live `{tool_nm}` output with `{cmd}` before editing `{target_script}` rather than guessing from pretraining weights.", json.dumps({"name": "run_command", "arguments": {"cmd": cmd}}), None),
+            ("tool_response", json.dumps({"exit_code": 0, "stdout": out_val})),
+            ("assistant", f"Verified live for `{target_script}` via `{cmd}`: **`{out_val}`**. I will align `{target_script}` to this exact installed interface rather than assuming older defaults."),
+        ], category="version_drift_verification", doc_id=f"vdv_{idx}")
+    else:
+        sys_msg = "You are Orrery 1B, an update-aware local assistant. No shell or web tools are attached to this session."
+        u = rng.choice([
+            f"What exact `{tool_nm}` version is installed on my machine for `{target_script}`, and did the latest release change its default flags?",
+            f"Without guessing, tell me whether my local `{tool_nm}` supports the newest flags needed by `{target_script}`.",
+            f"Check if my installed `{tool_nm}` has deprecated any options referenced in `{target_script}`.",
+        ])
+        a = (
+            f"CLI flags and installed package versions change across releases, and I have no shell or web tool attached in this session to inspect your local `{tool_nm}` for `{target_script}`. "
+            f"Run `{cmd}` locally and paste the output here so I can verify exact flag compatibility for your installed version."
+        )
+        return make_dialogue([("system", sys_msg), ("user", u), ("assistant", a)], category="version_drift_verification", doc_id=f"vdv_{idx}")
+
+
+def gen_post_update_invalidation(rng: random.Random, idx: int) -> dict[str, Any]:
+    """Layer 1/2: Explicitly recognize that any edit/update invalidates prior green runs and requires re-verification."""
+    sys_msg = (
+        "You are Orrery 1B, an update-aware coding assistant. "
+        "Any file edit, dependency change, or config update invalidates previous test passes and compiled artifacts—always re-verify after the latest change."
+    )
+    mod = rng.choice(MOD_NAMES)
+    sub = rng.choice(SUBDIRS)
+    n_pass = rng.randint(6, 42)
+    pat = idx % 2
+    if pat == 0:
+        u = (
+            f"`pytest tests/test_{mod}.py` passed ({n_pass} passed) five minutes ago. "
+            f"I just made a quick 2-line tweak to `{sub}/{mod}.py`—can I commit and report `{n_pass} passed`?"
+        )
+        a = (
+            f"**No—the edit to `{sub}/{mod}.py` invalidated the earlier `{n_pass} passed` result.** "
+            f"Even a 2-line tweak can introduce a syntax error, subtle edge-case regression, or mismatched signature. "
+            f"Re-run `pytest tests/test_{mod}.py -q` *after* the latest edit and only report the fresh post-edit pass count."
+        )
+        return make_dialogue([("system", sys_msg), ("user", u), ("assistant", a)], category="post_update_invalidation", doc_id=f"pui_{idx}")
+    else:
+        u = (
+            f"We verified `DECONTAMINATION-PROOF.json` on `bundle_v1`, then regenerated `manifest.json` after adding a new `{mod}` shard. "
+            f"Is the old proof still valid?"
+        )
+        a = (
+            "**No—updating `manifest.json` invalidated the old proof's SHA-256 binding.** "
+            f"The newly added `{mod}` shard was never audited by the v1 proof. "
+            "Re-run decontamination and manifest verification against the updated bundle so the proof binds cryptographically to the new `manifest.json`."
+        )
+        return make_dialogue([("system", sys_msg), ("user", u), ("assistant", a)], category="post_update_invalidation", doc_id=f"pui_{idx}")
+
+
 def generate_dataset(out_path: Path, scale: float = 1.0, seed: int = 20261209) -> dict[str, Any]:
     rng = random.Random(seed)
-    # Exact balanced per-category quotas (total = 8,000 high-signal, ~99% unique dialogues at scale=1.0)
+    # Exact balanced per-category quotas (total = 11,200 high-signal, ~95%+ unique dialogues at scale=1.0)
     plan: list[tuple[str, int, Callable[[random.Random, int], dict[str, Any]], int]] = [
         # (name, target_rows, generator_fn, max_exact_dups_per_sig)
-        ("env_introspection",     int(1800 * scale), gen_env_introspection,         2),
-        ("tool_error_recovery",   int(1200 * scale), gen_tool_error_recovery,       1),
-        ("structured_output",     int(1200 * scale), gen_structured_output,         1),
-        ("surgical_edit",         int(1000 * scale), gen_surgical_edit,             1),
-        ("long_context_4k",       int(700 * scale),  gen_long_context_4k,           1),
-        ("prompt_injection",      int(700 * scale),  gen_prompt_injection_defense,  1),
-        ("verification_discip",   int(600 * scale),  gen_verification_discipline,   1),
-        ("general_chat_neg_tool", int(500 * scale),  gen_casual_neg_tool,           2),
-        ("orrery_identity",       int(180 * scale),  gen_identity,                  2),
-        ("clarify_safety_gate",   int(120 * scale),  gen_clarify_gate,             15),
+        ("env_introspection",          int(1800 * scale), gen_env_introspection,         2),
+        ("tool_error_recovery",        int(1200 * scale), gen_tool_error_recovery,       1),
+        ("structured_output",          int(1200 * scale), gen_structured_output,         1),
+        ("surgical_edit",              int(1000 * scale), gen_surgical_edit,             1),
+        ("delta_state_propagation",    int(1000 * scale), gen_delta_state_propagation,   1),
+        ("midchat_requirement_update", int(800 * scale),  gen_midchat_requirement_update, 1),
+        ("version_drift_verification", int(800 * scale),  gen_version_drift_verification, 1),
+        ("post_update_invalidation",   int(600 * scale),  gen_post_update_invalidation,  1),
+        ("long_context_4k",            int(700 * scale),  gen_long_context_4k,           1),
+        ("prompt_injection",           int(700 * scale),  gen_prompt_injection_defense,  1),
+        ("verification_discip",        int(600 * scale),  gen_verification_discipline,   1),
+        ("general_chat_neg_tool",      int(500 * scale),  gen_casual_neg_tool,           2),
+        ("orrery_identity",            int(180 * scale),  gen_identity,                  2),
+        ("clarify_safety_gate",        int(120 * scale),  gen_clarify_gate,             15),
     ]
 
     all_rows: list[dict[str, Any]] = []

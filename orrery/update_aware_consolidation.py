@@ -1,0 +1,330 @@
+"""Layer 3A — Sleep-Wake Verified Failure-to-Update Consolidation for Orrery.
+
+Converts verified failure -> repair -> post-update-pass engineering episodes into:
+  1. Orrery native-token update-aware training JSONL (`"segments"` with exact
+     `"supervised": bool` assistant-only loss masking, compatible with
+     `prepare_stage2_annealing.row_to_segments` and `build_stage3_polish_shards.py`),
+  2. A durable append-only provenance ledger (`update_ledger.jsonl`) recording
+     every accepted/rejected episode, failure class, verification receipt, and
+     parent checkpoint identity for safe rollback,
+  3. Optional episodic memory export compatible with `orrery.delta_core.EpisodicVault`.
+
+Fail-closed invariants (NEVER consolidates noise, leaks, or unverified patches):
+  - Rejects episodes unless `verification.exit_code == 0`, `tests_executed >= 1`,
+    and `tests_failed == 0` (prevents "0 tests ran" silent-pass poisoning!).
+  - Rejects identical failed/repaired outputs or empty error signals.
+  - Rejects any episode containing personal paths or credential patterns.
+  - Supports optional held-out eval decontamination via `EvalFingerprintIndex`.
+  - Deduplicates episodes deterministically by content SHA-256.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+IM_START_ID = 4
+IM_END_ID = 5
+SYSTEM_ID = 6
+USER_ID = 7
+ASSISTANT_ID = 8
+THOUGHT_ID = 9
+TOOL_CALL_OPEN_ID = 16
+TOOL_CALL_CLOSE_ID = 17
+TOOL_RESP_OPEN_ID = 18
+TOOL_RESP_CLOSE_ID = 19
+
+# Self-safe pattern (no literal drive/home prefix in source, matching orrery_cloud_train's staging guard).
+_LEAK_RE = re.compile(
+    r"(?i)(?:[a-z]:[\\/]{1,4}users[/\\]{1,4}[^\\/<>%$\x00\s\"']"
+    r"|[/\\](?:home|users)[/\\]{1,4}[^\\/<>%$\x00\s\"']{2,}[/\\]"
+    r"|/root[/\\]{1,4}[^\\/<>%$\x00\s\"']"
+    r"|\bhf_[A-Za-z0-9]{20,}|\bghp_[A-Za-z0-9]{20,}|\bsk-(?:proj-)?[A-Za-z0-9]{20,}"
+    r"|\bAKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"
+)
+
+
+@dataclass(frozen=True)
+class VerificationReceipt:
+    """Observed post-update verification evidence required before consolidation."""
+
+    command: str
+    exit_code: int
+    tests_executed: int
+    tests_failed: int = 0
+    stdout_summary: str = ""
+
+
+@dataclass(frozen=True)
+class FailureRepairEpisode:
+    """One bounded failure -> diagnosis -> verified repair episode."""
+
+    episode_id: str
+    failure_class: str  # e.g. "compile_error", "test_failure", "edit_mismatch", "version_drift"
+    prompt: str
+    failed_attempt: str
+    error_signal: str
+    delta_diagnosis: str
+    repaired_attempt: str
+    verification: VerificationReceipt
+    parent_checkpoint: str = "unknown"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def content_sha256(self) -> str:
+        payload = json.dumps(
+            {
+                "prompt": self.prompt.strip(),
+                "failed_attempt": self.failed_attempt.strip(),
+                "error_signal": self.error_signal.strip(),
+                "repaired_attempt": self.repaired_attempt.strip(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _seg(text: str = "", *, supervised: bool = False, special_id: int | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"text": text, "supervised": bool(supervised)}
+    if special_id is not None:
+        out["special_id"] = int(special_id)
+    return out
+
+
+def validate_episode(
+    ep: FailureRepairEpisode,
+    *,
+    is_contaminated_fn: Callable[[str], bool] | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed gate deciding whether an episode is safe and verified for weight consolidation."""
+    if not ep.prompt.strip() or not ep.error_signal.strip() or not ep.repaired_attempt.strip():
+        return False, "empty_required_field"
+    if ep.failed_attempt.strip() == ep.repaired_attempt.strip():
+        return False, "no_actual_delta"
+    v = ep.verification
+    if isinstance(v.exit_code, bool) or int(v.exit_code) != 0:
+        return False, f"nonzero_exit_code:{v.exit_code}"
+    if isinstance(v.tests_executed, bool) or int(v.tests_executed) < 1:
+        return False, "zero_tests_executed"
+    if isinstance(v.tests_failed, bool) or int(v.tests_failed) != 0:
+        return False, f"tests_failed:{v.tests_failed}"
+
+    combined = "\n".join(
+        [
+            ep.prompt,
+            ep.failed_attempt,
+            ep.error_signal,
+            ep.delta_diagnosis,
+            ep.repaired_attempt,
+            v.command,
+            v.stdout_summary,
+        ]
+    )
+    m = _LEAK_RE.search(combined)
+    if m is not None:
+        return False, f"secret_or_personal_path_detected:{m.group(0)[:16]}"
+    if is_contaminated_fn is not None and is_contaminated_fn(combined):
+        return False, "eval_contaminated"
+    return True, "ok"
+
+
+def episode_to_training_row(ep: FailureRepairEpisode) -> dict[str, Any]:
+    """Format a verified failure->repair episode as an Orrery update-aware `"segments"` row.
+
+    Supervises ONLY the assistant's update-aware delta diagnosis, repaired attempt,
+    and post-update verification summary (never supervising user prompts or raw tool outputs).
+    """
+    sys_msg = (
+        "You are Orrery 1B, an update-aware coding assistant. "
+        "When an attempt fails, diagnose the exact delta invalidated by the error signal, "
+        "apply a targeted fix, and verify with a real post-update check."
+    )
+    verify_call = json.dumps({"name": "run_command", "arguments": {"cmd": ep.verification.command}})
+    verify_resp = json.dumps(
+        {
+            "exit_code": ep.verification.exit_code,
+            "tests_executed": ep.verification.tests_executed,
+            "tests_failed": ep.verification.tests_failed,
+            "stdout": ep.verification.stdout_summary,
+        }
+    )
+    thought = (
+        f"UPDATE-AWARE DELTA ({ep.failure_class}):\n"
+        f"- Prior attempt failed with: {ep.error_signal.strip()}\n"
+        f"- Root-cause delta: {ep.delta_diagnosis.strip()}\n"
+        f"- Applying targeted repair and running post-update verification."
+    )
+    final_answer = (
+        f"Diagnosed `{ep.failure_class}` ({ep.delta_diagnosis.strip()}). Updated fix:\n\n"
+        f"{ep.repaired_attempt.strip()}\n\n"
+        f"Verified post-update via `{ep.verification.command}`: "
+        f"**{ep.verification.tests_executed} executed, 0 failed** (exit 0)."
+    )
+
+    segs: list[dict[str, Any]] = [
+        # <system>
+        _seg("", supervised=False, special_id=IM_START_ID),
+        _seg("", supervised=False, special_id=SYSTEM_ID),
+        _seg("\n" + sys_msg, supervised=False),
+        _seg("", supervised=False, special_id=IM_END_ID),
+        _seg("\n", supervised=False),
+        # <user> initial task
+        _seg("", supervised=False, special_id=IM_START_ID),
+        _seg("", supervised=False, special_id=USER_ID),
+        _seg("\n" + ep.prompt.strip(), supervised=False),
+        _seg("", supervised=False, special_id=IM_END_ID),
+        _seg("\n", supervised=False),
+        # <user> observed failure feedback (masked out so we don't train on producing the broken code!)
+        _seg("", supervised=False, special_id=IM_START_ID),
+        _seg("", supervised=False, special_id=USER_ID),
+        _seg(
+            f"\nPrevious attempt:\n{ep.failed_attempt.strip()}\n\nObserved error:\n{ep.error_signal.strip()}\n"
+            "Diagnose what broke, apply the corrected update, and verify.",
+            supervised=False,
+        ),
+        _seg("", supervised=False, special_id=IM_END_ID),
+        _seg("\n", supervised=False),
+        # <assistant> update-aware thought + verification tool call
+        _seg("", supervised=False, special_id=IM_START_ID),
+        _seg("", supervised=False, special_id=ASSISTANT_ID),
+        _seg("\n", supervised=False),
+        _seg("", supervised=True, special_id=THOUGHT_ID),
+        _seg(thought + "\n", supervised=True),
+        _seg("", supervised=True, special_id=TOOL_CALL_OPEN_ID),
+        _seg(verify_call, supervised=True),
+        _seg("", supervised=True, special_id=TOOL_CALL_CLOSE_ID),
+        _seg("", supervised=True, special_id=IM_END_ID),
+        _seg("\n", supervised=False),
+        # <tool_response> strictly unsupervised
+        _seg("", supervised=False, special_id=TOOL_RESP_OPEN_ID),
+        _seg(verify_resp, supervised=False),
+        _seg("", supervised=False, special_id=TOOL_RESP_CLOSE_ID),
+        _seg("\n", supervised=False),
+        # <assistant> final verified update answer
+        _seg("", supervised=False, special_id=IM_START_ID),
+        _seg("", supervised=False, special_id=ASSISTANT_ID),
+        _seg("\n", supervised=False),
+        _seg(final_answer, supervised=True),
+        _seg("", supervised=True, special_id=IM_END_ID),
+        _seg("\n", supervised=False),
+    ]
+    return {
+        "segments": segs,
+        "meta": {
+            "source": "update_aware_consolidation",
+            "episode_id": ep.episode_id,
+            "failure_class": ep.failure_class,
+            "content_sha256": ep.content_sha256(),
+            "parent_checkpoint": ep.parent_checkpoint,
+            "tests_executed": ep.verification.tests_executed,
+        },
+    }
+
+
+def consolidate_episodes(
+    episodes: list[FailureRepairEpisode],
+    *,
+    out_jsonl: Path,
+    ledger_path: Path,
+    is_contaminated_fn: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Validate, deduplicate, emit native training rows, and append provenance ledger entries."""
+    out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+    seen_shas: set[str] = set()
+    if ledger_path.is_file():
+        for line in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                if rec.get("status") == "accepted" and rec.get("content_sha256"):
+                    seen_shas.add(str(rec["content_sha256"]))
+            except json.JSONDecodeError:
+                continue
+
+    accepted = 0
+    rejected = 0
+    duplicates = 0
+    reasons: dict[str, int] = {}
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    with out_jsonl.open("a", encoding="utf-8", newline="\n") as f_out, ledger_path.open(
+        "a", encoding="utf-8", newline="\n"
+    ) as f_led:
+        for ep in episodes:
+            csha = ep.content_sha256()
+            if csha in seen_shas:
+                duplicates += 1
+                f_led.write(
+                    json.dumps(
+                        {
+                            "timestamp_utc": ts,
+                            "episode_id": ep.episode_id,
+                            "failure_class": ep.failure_class,
+                            "content_sha256": csha,
+                            "status": "duplicate",
+                            "reason": "already_consolidated",
+                            "parent_checkpoint": ep.parent_checkpoint,
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+                continue
+
+            ok, reason = validate_episode(ep, is_contaminated_fn=is_contaminated_fn)
+            if not ok:
+                rejected += 1
+                reasons[reason] = reasons.get(reason, 0) + 1
+                f_led.write(
+                    json.dumps(
+                        {
+                            "timestamp_utc": ts,
+                            "episode_id": ep.episode_id,
+                            "failure_class": ep.failure_class,
+                            "content_sha256": csha,
+                            "status": "rejected",
+                            "reason": reason,
+                            "parent_checkpoint": ep.parent_checkpoint,
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+                continue
+
+            row = episode_to_training_row(ep)
+            f_out.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+            seen_shas.add(csha)
+            accepted += 1
+            f_led.write(
+                json.dumps(
+                    {
+                        "timestamp_utc": ts,
+                        "episode_id": ep.episode_id,
+                        "failure_class": ep.failure_class,
+                        "content_sha256": csha,
+                        "status": "accepted",
+                        "reason": "ok",
+                        "parent_checkpoint": ep.parent_checkpoint,
+                        "verification": asdict(ep.verification),
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+
+    return {
+        "accepted": accepted,
+        "rejected": rejected,
+        "duplicates": duplicates,
+        "rejection_reasons": reasons,
+        "out_jsonl": str(out_jsonl),
+        "ledger_path": str(ledger_path),
+    }
