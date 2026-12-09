@@ -30,9 +30,12 @@ import os
 import re
 import shutil
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+import numpy as np
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["HIP_VISIBLE_DEVICES"] = "-1"
@@ -73,6 +76,9 @@ DEFAULT_WEIGHTS: dict[str, float] = {
 _WS_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 _SUPPORTED_EVAL_SUFFIXES = frozenset({".jsonl", ".json", ".txt"})
+_HASH_PRIME_U64 = np.uint64(0x9E3779B185EBCA87)
+_MASK64 = (1 << 64) - 1
+_WORD_HASH_CACHE: dict[str, int] = {}
 _EVAL_META_KEYS = frozenset(
     {
         "id",
@@ -94,8 +100,22 @@ _EVAL_META_KEYS = frozenset(
         "timestamp_utc",
         "version",
         "url",
+        "system",
     }
 )
+
+
+@dataclass(frozen=True)
+class EvalFingerprintIndex:
+    """Compact, vectorized held-out eval fingerprint index (exact norms + sorted uint64 N-grams + indexed short norms)."""
+
+    exact_norms: frozenset[str]
+    ngram_hashes: np.ndarray  # sorted unique uint64 array
+    short_by_prefix4: dict[int, tuple[str, ...]]
+    short_by_word1: dict[str, tuple[str, ...]]  # short norms with 1..3 words indexed by first word
+    short_fallback: tuple[str, ...]  # short norms with 0 word tokens (punctuation-only)
+    checked_evals: tuple[str, ...]
+    ngram_n: int = 13
 
 
 def _sha256_file(path: Path) -> str:
@@ -108,6 +128,30 @@ def _sha256_file(path: Path) -> str:
 
 def _norm_text(text: str) -> str:
     return _WS_RE.sub(" ", text).strip().lower()
+
+
+def _word_hash_u64(word: str) -> int:
+    h = _WORD_HASH_CACHE.get(word)
+    if h is None:
+        h = int.from_bytes(hashlib.blake2b(word.encode("utf-8"), digest_size=8).digest(), "little")
+        if len(_WORD_HASH_CACHE) < 1_000_000:
+            _WORD_HASH_CACHE[word] = h
+    return h
+
+
+def _word_ngram_hashes_u64(words: list[str], n: int = 13) -> np.ndarray:
+    """Vectorized 64-bit polynomial hashes for all N-word windows in ``words``."""
+    m = len(words)
+    if m < n:
+        return np.empty(0, dtype=np.uint64)
+    arr = np.fromiter((_word_hash_u64(w) for w in words), dtype=np.uint64, count=m)
+    span = m - n + 1
+    with np.errstate(over="ignore"):
+        h = arr[:span].copy()
+        p = _HASH_PRIME_U64
+        for k in range(1, n):
+            h = h * p + arr[k : span + k]
+    return h
 
 
 def _word_ngrams(text: str, n: int = 13) -> set[tuple[str, ...]]:
@@ -202,18 +246,20 @@ def _verify_base_proof_binding(
 
 def load_eval_fingerprints(
     eval_paths: Sequence[Path], *, ngram_n: int = 13
-) -> tuple[set[str], set[tuple[str, ...]], set[str], list[str]]:
-    """Collect exact normalized texts, 13-word n-grams, and short-prompt norms from held-out eval files.
+) -> EvalFingerprintIndex:
+    """Collect exact normalized texts, sorted uint64 N-gram hashes, and 4-word-indexed short norms from held-out eval files.
 
     Fails closed if ``eval_paths`` is empty, any path is missing/unsupported, any JSON is malformed, or zero
-    usable fingerprints are loaded.
+    usable fingerprints are loaded. Skips directory-level ``manifest.json`` catalog files when scanning an eval dir.
     """
     if not eval_paths:
         raise ValueError("At least one --eval-path is required for fail-closed Stage 2 decontamination")
 
     exact_norms: set[str] = set()
-    ngrams: set[tuple[str, ...]] = set()
-    short_norms: set[str] = set()
+    ngram_chunks: list[np.ndarray] = []
+    short_prefix_buckets: dict[int, list[str]] = {}
+    short_word1_buckets: dict[str, list[str]] = {}
+    short_fallback_set: set[str] = set()
     checked: list[str] = []
 
     for raw_p in eval_paths:
@@ -221,20 +267,28 @@ def load_eval_fingerprints(
         if not p.exists():
             raise FileNotFoundError(f"Missing held-out eval path: {p}")
         if p.is_dir():
-            files = sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in _SUPPORTED_EVAL_SUFFIXES)
+            files = sorted(
+                f
+                for f in p.rglob("*")
+                if f.is_file()
+                and f.suffix.lower() in _SUPPORTED_EVAL_SUFFIXES
+                and not (f.parent == p and f.name.lower() == "manifest.json")
+            )
             if not files:
                 raise ValueError(f"Eval directory {p} contains no supported eval files ({sorted(_SUPPORTED_EVAL_SUFFIXES)})")
+            labels = [f"{p.name}/{f.relative_to(p).as_posix()}" for f in files]
         elif p.is_file():
             if p.suffix.lower() not in _SUPPORTED_EVAL_SUFFIXES:
                 raise ValueError(
                     f"Unsupported eval file extension for {p}: expected one of {sorted(_SUPPORTED_EVAL_SUFFIXES)}"
                 )
             files = [p]
+            labels = [p.name]
         else:
             raise ValueError(f"Eval path is neither a file nor a directory: {p}")
 
-        for f in files:
-            checked.append(f.name)
+        for f, label in zip(files, labels):
+            checked.append(label)
             txt = f.read_text(encoding="utf-8", errors="replace")
             extracted: list[str] = []
             suf = f.suffix.lower()
@@ -260,61 +314,107 @@ def load_eval_fingerprints(
                     if len(line.strip()) >= 24:
                         extracted.append(line.strip())
 
+            file_hashes: list[np.ndarray] = []
             for val in extracted:
                 norm = _norm_text(val)
                 if len(norm) >= 20:
                     exact_norms.add(norm)
-                val_ng = _word_ngrams(val, ngram_n)
-                if val_ng:
-                    ngrams.update(val_ng)
+                words = _WORD_RE.findall(norm)
+                if len(words) >= ngram_n:
+                    file_hashes.append(_word_ngram_hashes_u64(words, ngram_n))
                 elif len(norm) >= 24:
-                    # Short held-out prompts (< ngram_n words) cannot produce 13-grams; track for substring checks.
-                    short_norms.add(norm)
+                    # Short held-out prompts (< ngram_n words): index by 4-word prefix hash for O(words) lookup.
+                    if len(words) >= 4:
+                        p4 = int(_word_ngram_hashes_u64(words[:4], 4)[0])
+                        bucket = short_prefix_buckets.setdefault(p4, [])
+                        if norm not in bucket:
+                            bucket.append(norm)
+                    elif words:
+                        w0 = words[0]
+                        bucket1 = short_word1_buckets.setdefault(w0, [])
+                        if norm not in bucket1:
+                            bucket1.append(norm)
+                    else:
+                        short_fallback_set.add(norm)
+            if file_hashes:
+                ngram_chunks.append(np.unique(np.concatenate(file_hashes)))
 
-    unique_checked = sorted(set(checked))
-    if not unique_checked or (not exact_norms and not ngrams and not short_norms):
+    unique_checked = tuple(sorted(set(checked)))
+    ngram_hashes = np.unique(np.concatenate(ngram_chunks)) if ngram_chunks else np.empty(0, dtype=np.uint64)
+    short_by_prefix4 = {k: tuple(v) for k, v in short_prefix_buckets.items()}
+    short_by_word1 = {k: tuple(v) for k, v in short_word1_buckets.items()}
+    short_fallback = tuple(sorted(short_fallback_set))
+
+    if not unique_checked or (
+        not exact_norms and ngram_hashes.size == 0 and not short_by_prefix4 and not short_by_word1 and not short_fallback
+    ):
         raise ValueError(
             f"Loaded zero usable eval fingerprints from --eval-path ({[str(p) for p in eval_paths]}); refusing fail-open build."
         )
-    return exact_norms, ngrams, short_norms, unique_checked
+    return EvalFingerprintIndex(
+        exact_norms=frozenset(exact_norms),
+        ngram_hashes=ngram_hashes,
+        short_by_prefix4=short_by_prefix4,
+        short_by_word1=short_by_word1,
+        short_fallback=short_fallback,
+        checked_evals=unique_checked,
+        ngram_n=ngram_n,
+    )
+
+
+def _has_sorted_u64_hit(sorted_ref: np.ndarray, query: np.ndarray) -> bool:
+    if sorted_ref.size == 0 or query.size == 0:
+        return False
+    idx = np.searchsorted(sorted_ref, query)
+    valid = idx < sorted_ref.size
+    if not np.any(valid):
+        return False
+    return bool(np.any(sorted_ref[idx[valid]] == query[valid]))
 
 
 def is_contaminated_text(
     text: str,
-    exact_norms: set[str],
-    eval_ngrams: set[tuple[str, ...]],
-    short_norms: set[str] | None = None,
-    *,
-    ngram_n: int = 13,
+    index: EvalFingerprintIndex,
 ) -> bool:
-    """True when ``text`` matches any held-out prompt/solution by exact match, short substring, or N-gram overlap."""
-    if not exact_norms and not eval_ngrams and not short_norms:
-        return False
+    """True when ``text`` matches any held-out prompt/solution by exact match, 4-word-indexed short substring, or N-gram."""
     norm = _norm_text(text)
-    if norm:
-        if norm in exact_norms:
-            return True
-        if short_norms and any(sn in norm for sn in short_norms):
-            return True
-    if eval_ngrams and (_word_ngrams(text, ngram_n) & eval_ngrams):
+    if not norm:
+        return False
+    if norm in index.exact_norms:
         return True
+    if index.short_fallback and any(sn in norm for sn in index.short_fallback):
+        return True
+    words = _WORD_RE.findall(norm)
+    if index.ngram_hashes.size > 0 and len(words) >= index.ngram_n:
+        q = _word_ngram_hashes_u64(words, index.ngram_n)
+        if _has_sorted_u64_hit(index.ngram_hashes, q):
+            return True
+    if index.short_by_word1 and words:
+        w1_lookup = index.short_by_word1
+        for w in set(words):
+            cands = w1_lookup.get(w)
+            if cands is not None and any(sn in norm for sn in cands):
+                return True
+    if index.short_by_prefix4 and len(words) >= 4:
+        p4s = _word_ngram_hashes_u64(words, 4)
+        lookup = index.short_by_prefix4
+        for h4 in p4s.tolist():
+            cands = lookup.get(h4)
+            if cands is not None and any(sn in norm for sn in cands):
+                return True
     return False
 
 
 def is_contaminated_segments(
     segs: Sequence[Segment],
-    exact_norms: set[str],
-    eval_ngrams: set[tuple[str, ...]],
-    short_norms: set[str] | None = None,
-    *,
-    ngram_n: int = 13,
+    index: EvalFingerprintIndex,
 ) -> bool:
     """Check every individual segment text AND the joined full text for held-out eval contamination."""
     for s in segs:
-        if s.text and is_contaminated_text(s.text, exact_norms, eval_ngrams, short_norms, ngram_n=ngram_n):
+        if s.text and is_contaminated_text(s.text, index):
             return True
     full_text = "\n".join(s.text for s in segs if s.text)
-    return is_contaminated_text(full_text, exact_norms, eval_ngrams, short_norms, ngram_n=ngram_n)
+    return is_contaminated_text(full_text, index)
 
 
 def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
@@ -377,9 +477,7 @@ def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
 
 def _read_and_filter_jsonl(
     paths: Sequence[Path],
-    exact_norms: set[str],
-    eval_ngrams: set[tuple[str, ...]],
-    short_norms: set[str] | None = None,
+    eval_index: EvalFingerprintIndex,
     *,
     val_mod: int = 50,
     max_rows: int | None = None,
@@ -409,7 +507,7 @@ def _read_and_filter_jsonl(
                 except (json.JSONDecodeError, ValueError):
                     stats["dropped_invalid"] += 1
                     continue
-                if is_contaminated_segments(segs, exact_norms, eval_ngrams, short_norms):
+                if is_contaminated_segments(segs, eval_index):
                     stats["dropped_contaminated"] += 1
                     continue
                 full_text = "\n".join(s.text for s in segs if s.text)
@@ -607,7 +705,8 @@ def prepare_stage2_bundle(
     )
 
     # Validate --eval-path up front (even on dry_run) so missing/empty eval paths fail immediately.
-    exact_norms, eval_ngrams, short_norms, checked_evals = load_eval_fingerprints(eval_paths)
+    eval_index = load_eval_fingerprints(eval_paths)
+    checked_evals = list(eval_index.checked_evals)
 
     families_spec = [
         {
@@ -669,9 +768,7 @@ def prepare_stage2_bundle(
     )
 
     # 2. Instruct family (midtrain-structured + lossmask)
-    ins_train, ins_val, ins_stats = _read_and_filter_jsonl(
-        instruct_jsonls, exact_norms, eval_ngrams, short_norms
-    )
+    ins_train, ins_val, ins_stats = _read_and_filter_jsonl(instruct_jsonls, eval_index)
     ins_manifest = build_midtrain_shards.build(
         out_root / "opencode_instruct",
         ins_train,
@@ -684,9 +781,7 @@ def prepare_stage2_bundle(
     )
 
     # 3. Tool/Chat/Test family (midtrain-structured + lossmask)
-    tool_train, tool_val, tool_stats = _read_and_filter_jsonl(
-        tool_jsonls, exact_norms, eval_ngrams, short_norms
-    )
+    tool_train, tool_val, tool_stats = _read_and_filter_jsonl(tool_jsonls, eval_index)
     tool_manifest = build_midtrain_shards.build(
         out_root / "tool_chat_test",
         tool_train,

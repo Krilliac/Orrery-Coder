@@ -987,3 +987,92 @@ def test_cloud_trainer_stage2_recipe_allowlist_and_multifamily_stage_worker(tmp_
     assert wres2["resumed_from_remote"]["step"] == 2
     assert wres2["steps_completed"] == 4
     assert wres2["init_hf_repo"] == "u/stage1-ckpts"
+
+
+# --------------------------------------------------------------------------- 5. Pretrain shard decontam audit & clean copy
+
+def test_audit_pretrain_decontam_catches_leak_and_writes_clean_proof(tmp_path):
+    ap = _load_mod("audit_pretrain_decontam_test", FACTORY_DIR / "audit_pretrain_decontam.py")
+    ct = _load_mod("orrery_cloud_train_audit_test", HF_CLOUD_DIR / "orrery_cloud_train.py")
+
+    tok_dir = tmp_path / "tok"
+    tok, tok_sha = _make_bytelevel_tok(tok_dir)
+    shard_dir = tmp_path / "pre_dirty"
+    shard_dir.mkdir()
+    file_sep_id, eos_id = 15, 2
+
+    leaked_code = "def secret_eval_sentinel_func(alpha, beta):\n    # thirteen distinct words sentinel marker one two three four five six\n    return alpha + beta\n"
+    docs = [
+        [file_sep_id, *tok.encode(f"src/clean_{i}.py\ndef ok_{i}(x):\n    return x + {i}\n", add_special_tokens=False), eos_id]
+        for i in range(10)
+    ]
+    # Inject 1 leaked doc into train shard
+    docs.insert(4, [file_sep_id, *tok.encode(f"src/leaked.py\n{leaked_code}", add_special_tokens=False), eos_id])
+    val_docs, train_docs = docs[:2], docs[2:]
+
+    def _w(name: str, items: list[list[int]]) -> dict[str, Any]:
+        arr = np.asarray([t for d in items for t in d], dtype="<u2")
+        p = shard_dir / name
+        arr.tofile(p)
+        return {"filename": name, "num_tokens": int(arr.size), "num_bytes": int(arr.size * 2), "sha256": compute_file_sha256(p)}
+
+    vr = _w("val.bin", val_docs)
+    tr = _w("train_000.bin", train_docs)
+    tr["doc_range"] = [len(val_docs), len(val_docs) + len(train_docs)]
+    manifest = {
+        "format_version": 2,
+        "dtype": "uint16",
+        "file_sep_token_id": file_sep_id,
+        "eos_token_id": eos_id,
+        "tokenizer_dir": "tok",
+        "tokenizer_json_sha256": tok_sha,
+        "vocab_size": len(tok),
+        "complete": True,
+        "doc_ranges": {"tokenizer_skip": [0, 0], "val": [0, len(val_docs)], "train": [len(val_docs), len(val_docs) + len(train_docs)]},
+        "doc_counts": {"val": len(val_docs), "train": len(train_docs)},
+        "token_counts": {"val": vr["num_tokens"], "train": tr["num_tokens"]},
+        "shards": {"val": vr, "train_shards": [tr]},
+    }
+    (shard_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    eval_dir = tmp_path / "evalsets"
+    (eval_dir / "humaneval").mkdir(parents=True)
+    (eval_dir / "manifest.json").write_text(json.dumps({"schema": "catalog"}), encoding="utf-8")
+    (eval_dir / "humaneval" / "problems.jsonl").write_text(json.dumps({"prompt": leaked_code}) + "\n", encoding="utf-8")
+
+    # 1. Audit-only mode MUST refuse to mint a clean proof because 1 leaked doc exists
+    with pytest.raises(RuntimeError, match="1 contaminated doc"):
+        ap.audit_pretrain_shards(
+            shard_dir=shard_dir,
+            tokenizer_dir=tok_dir,
+            eval_paths=[eval_dir],
+            proof_out=tmp_path / "should_not_exist.json",
+        )
+    assert not (tmp_path / "should_not_exist.json").exists()
+
+    # 2. --clean-out-dir drops ONLY the 1 leaked doc and writes a valid bound blocked_hits=0 proof
+    clean_dir = tmp_path / "pre_clean"
+    proof_out = tmp_path / "DECONTAMINATION-PROOF-CLEAN.json"
+    res = ap.audit_pretrain_shards(
+        shard_dir=shard_dir,
+        tokenizer_dir=tok_dir,
+        eval_paths=[eval_dir],
+        proof_out=proof_out,
+        clean_out_dir=clean_dir,
+    )
+    assert res["dropped_contaminated_docs"] == 1
+    assert res["blocked_hits"] == 0
+    assert res["eval_sources_checked_count"] == 1  # manifest.json skipped; humaneval/problems.jsonl counted
+    proof = ct._verify_decontamination_proof_file(proof_out)
+    assert proof["eval_sources_checked"] == ["evalsets/humaneval/problems.jsonl"]
+
+    # 3. Re-auditing clean_dir in audit-only mode succeeds with 0 hits!
+    res2 = ap.audit_pretrain_shards(
+        shard_dir=clean_dir,
+        tokenizer_dir=tok_dir,
+        eval_paths=[eval_dir],
+        proof_out=tmp_path / "DECONTAMINATION-PROOF-REAUDIT.json",
+    )
+    assert res2["dropped_contaminated_docs"] == 0
+    assert res2["blocked_hits"] == 0
+
