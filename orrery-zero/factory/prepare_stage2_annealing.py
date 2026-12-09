@@ -171,6 +171,8 @@ def _extract_eval_texts(value: Any, out: list[str], *, key_hint: str = "") -> No
             out.append(stripped)
         return
     if isinstance(value, Mapping):
+        if str(value.get("role") or "").lower() == "system":
+            return
         for k, v in value.items():
             _extract_eval_texts(v, out, key_hint=str(k))
         return
@@ -322,20 +324,14 @@ def load_eval_fingerprints(
                 words = _WORD_RE.findall(norm)
                 if len(words) >= ngram_n:
                     file_hashes.append(_word_ngram_hashes_u64(words, ngram_n))
-                elif len(norm) >= 24:
-                    # Short held-out prompts (< ngram_n words): index by 4-word prefix hash for O(words) lookup.
-                    if len(words) >= 4:
-                        p4 = int(_word_ngram_hashes_u64(words[:4], 4)[0])
-                        bucket = short_prefix_buckets.setdefault(p4, [])
-                        if norm not in bucket:
-                            bucket.append(norm)
-                    elif words:
-                        w0 = words[0]
-                        bucket1 = short_word1_buckets.setdefault(w0, [])
-                        if norm not in bucket1:
-                            bucket1.append(norm)
-                    else:
-                        short_fallback_set.add(norm)
+                elif len(norm) >= 40 and len(words) >= 6:
+                    # Short held-out prompts (6..12 words, >= 40 chars): index by 4-word prefix hash for O(words) lookup.
+                    # Shorter (<40 char / <6 word) prompts are still caught via O(1) exact segment matching (`exact_norms`),
+                    # avoiding false-positive substring drops on generic phrases like "You are a helpful assistant".
+                    p4 = int(_word_ngram_hashes_u64(words[:4], 4)[0])
+                    bucket = short_prefix_buckets.setdefault(p4, [])
+                    if norm not in bucket:
+                        bucket.append(norm)
             if file_hashes:
                 ngram_chunks.append(np.unique(np.concatenate(file_hashes)))
 
