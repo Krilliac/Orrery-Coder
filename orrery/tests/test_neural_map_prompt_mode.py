@@ -412,3 +412,135 @@ def test_http_glue(inf: Any, exports: Path) -> None:
     assert inf.handle_get(eng, "/api/prompt/token", f"run={rid}&pos=99")[0] == 400
     assert inf.handle_get(eng, "/api/prompt/token", "run=nope&pos=0")[0] == 410
     assert inf.handle_get(eng, "/api/prompt/nope", "")[0] == 404
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Frontend (prompt_mode.js) and the server routes around it
+# --------------------------------------------------------------------------------------------------------------
+MAP_DIR = REPO_ROOT / "orrery-zero" / "ops" / "neural_map"
+PROMPT_JS = MAP_DIR / "prompt_mode.js"
+INDEX_HTML = MAP_DIR / "index.html"
+PROMPT_JS_TEST = Path(__file__).resolve().parent / "js" / "prompt_mode.test.mjs"
+
+
+def test_prompt_mode_node_unit_tests_pass() -> None:
+    import re
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.fail("node is not on PATH: the prompt-mode front-end tests cannot run (this is a failure, not a skip)")
+    assert PROMPT_JS_TEST.is_file(), PROMPT_JS_TEST
+    proc = subprocess.run(
+        [node, "--test", "--test-reporter=tap", str(PROMPT_JS_TEST)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(REPO_ROOT), timeout=180,
+    )
+    out = proc.stdout + "\n" + proc.stderr
+    counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
+    assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
+    # exit 0 with nothing run would also look green: require the real suite, fully passing
+    assert counts.get("tests", 0) >= 19, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("pass") == counts.get("tests"), counts
+    assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
+
+
+def test_index_html_publishes_what_prompt_mode_uses() -> None:
+    import re
+
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    js = PROMPT_JS.read_text(encoding="utf-8")
+    # loaded after the page's own module, from the same origin
+    tag = '<script type="module" src="/prompt_mode.js"></script>'
+    assert html.count(tag) == 1 and html.index(tag) > html.index("window.__orreryPromptHost = {")
+    host = re.search(r"window\.__orreryPromptHost = \{(.*?)\n\};", html, re.S)
+    assert host, "index.html must publish window.__orreryPromptHost"
+    published = set(re.findall(r"\b([A-Za-z_]\w*)\b", host.group(1)))
+    used = re.search(r"const \{([^}]*)\} = host;", js)
+    assert used, "prompt_mode.js must destructure its host"
+    names = [n.strip() for n in used.group(1).split(",") if n.strip()]
+    names += re.findall(r"\bhost\.(\w+)", js) + re.findall(r"\bconsts\.(\w+)", js)
+    assert len(names) >= 15, names
+    missing = sorted({n for n in names if n not in published})
+    assert not missing, f"prompt_mode.js uses host members index.html does not publish: {missing}"
+    # the one call site in the page
+    assert "promptHeadHook(qBase, kvBase)" in html
+    # every page element prompt_mode.js looks up exists in index.html; ids it creates itself start with pm-
+    ids = set(re.findall(r"getElementById\('([^']+)'\)", js))
+    ids |= set(re.findall(r"QUIET = \[([^\]]+)\]", js) and re.findall(r"'([^']+)'", re.search(r"QUIET = \[([^\]]+)\]", js).group(1)))
+    for sel in re.findall(r"document\.querySelector\('([^']+)'\)", js):
+        ids |= set(re.findall(r"#([A-Za-z][\w-]*)", sel))
+    page_ids = {i for i in ids if not i.startswith("pm-")}
+    assert {"chk-neurons", "chk-circuits", "chk-pulses", "topbar", "left-dock"} <= page_ids, page_ids
+    for i in sorted(page_ids):
+        assert f'id="{i}"' in html, f"prompt_mode.js looks up #{i}, which index.html does not have"
+    # and nothing prompt_mode.js creates collides with an id of the page
+    for i in set(re.findall(r"id: '([^']+)'", js)):
+        assert i.startswith("pm-") and f'id="{i}"' not in html, i
+
+
+@pytest.fixture()
+def live_server(exports: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The real neural-map HTTP handler on an ephemeral loopback port, with the tiny export as its only checkpoint."""
+    import threading as _threading
+    from http.server import ThreadingHTTPServer
+
+    monkeypatch.syspath_prepend(str(MAP_DIR))
+    name = "neural_map_server_under_test"
+    spec = importlib.util.spec_from_file_location(name, str(MAP_DIR / "server.py"))
+    assert spec is not None and spec.loader is not None
+    srv_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, srv_mod)
+    spec.loader.exec_module(srv_mod)
+    assert srv_mod.inference is not None, srv_mod._PROMPT_IMPORT_ERROR
+    srv_mod.configure_paths(tmp_path)
+    srv_mod.EXPORTS_DIR = exports
+    srv_mod._PROMPT_ENGINE = srv_mod.inference.PromptEngine(exports, precision="fp32", idle_unload_s=0)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.NeuralMapHandler)
+    thread = _threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield srv_mod, f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=10)
+
+
+def _http(url: str, *, data: bytes | None = None, headers: dict[str, str] | None = None) -> tuple[int, str, bytes]:
+    import urllib.error
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data is not None else "GET")
+    try:
+        with opener.open(req, timeout=60) as res:
+            return res.status, res.headers.get("Content-Type", ""), res.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+
+
+def test_server_routes_serve_the_frontend_and_guard_the_run(live_server: tuple[Any, str]) -> None:
+    srv_mod, base = live_server
+    status, ctype, body = _http(base + "/prompt_mode.js")
+    assert status == 200 and ctype.startswith("application/javascript") and body == PROMPT_JS.read_bytes()
+    status, _, body = _http(base + "/api/prompt/status")
+    st = json.loads(body)
+    assert status == 200 and [c["name"] for c in st["checkpoints"]] == ["tiny-0.01B"] and st["loaded"] is None
+    payload = json.dumps({"checkpoint": "tiny-0.01B", "text": PROMPT}).encode()
+    # a run is a POST and needs the page's CSRF token: no token, a wrong token and a GET are all refused
+    assert _http(base + "/api/prompt/run", data=payload, headers={"Content-Type": "application/json"})[0] == 403
+    assert _http(base + "/api/prompt/run", data=payload, headers={"X-Orrery-Token": "wrong"})[0] == 403
+    assert _http(base + "/api/prompt/run")[0] == 404
+    assert json.loads(_http(base + "/api/prompt/status")[2])["run_id"] is None      # none of them ran anything
+    good = {"Content-Type": "application/json", "X-Orrery-Token": srv_mod.CSRF_TOKEN}
+    assert _http(base + "/api/prompt/run", data=b"x" * (srv_mod.PROMPT_MAX_BODY + 1), headers=good)[0] == 413
+    status, _, body = _http(base + "/api/prompt/run", data=payload, headers=good)
+    assert status == 200, body
+    meta = json.loads(body)
+    assert meta["n_tokens"] == 10 and len(meta["docs"]) == 3 and meta["mask"]["matches_doc_ids"] is True
+    status, ctype, body = _http(base + f"/api/prompt/acts?run={meta['run_id']}&scope=mean")
+    assert status == 200 and ctype == "application/octet-stream" and len(body) == L * I * 2
+    info = json.loads(_http(base + f"/api/prompt/token?run={meta['run_id']}&pos=9")[2])
+    assert len(info["lens"]) == L + 1 and len(info["entropy_bits"]) == L and len(info["entropy_bits"][0]) == H
+    assert info["allowed_sources"] == 3            # document 2 is "<|file_sep|> t30 t31": position 9 sees exactly those
