@@ -1,4 +1,4 @@
-const CSRF = window.__ORRERY_CSRF__ || "";
+let CSRF = window.__ORRERY_CSRF__ || "";
 let pollPaused = false;
 let pollTimer = null;
 let currentTab = "logs";
@@ -26,13 +26,34 @@ async function apiGet(url) {
   return await r.json();
 }
 
-async function apiPost(url, body) {
+async function refreshCsrfToken() {
+  try {
+    const html = await (await fetch("/", { cache: "no-store" })).text();
+    const m = html.match(/window\.__ORRERY_CSRF__\s*=\s*"([^"]+)"/);
+    if (m && m[1]) {
+      CSRF = m[1];
+      window.__ORRERY_CSRF__ = CSRF;
+      return true;
+    }
+  } catch (e) {
+    console.error("CSRF refresh failed", e);
+  }
+  return false;
+}
+
+async function apiPost(url, body, _retried = false) {
   const r = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Orrery-Token": CSRF },
     body: JSON.stringify(body || {}),
   });
-  return await r.json();
+  const data = await r.json();
+  if (r.status === 403 && !_retried && String(data && data.error || "").toLowerCase().includes("csrf")) {
+    if (await refreshCsrfToken()) {
+      return await apiPost(url, body, true);
+    }
+  }
+  return data;
 }
 
 function escHtml(v) {

@@ -342,6 +342,7 @@
         <div class="toggle-row"><label><input type="checkbox" id="chk-gqa" checked><span class="dot" style="background:#749dff"></span>GQA Head Fan Arcs</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-circuits" checked><span class="dot" style="background:var(--green)"></span>Inter-Layer Circuits (Q/K/V)</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-vresid" checked><span class="dot" style="background:var(--magenta)"></span>Value-Residual Core (1−λ)</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-core" checked><span class="dot" style="background:#7ce8ff"></span>Central Core &amp; Norm Seals</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-embed" checked><span class="dot" style="background:#8ce7ff"></span>3D Token Embeddings Base</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-pulses" checked><span class="dot" style="background:#fff08a"></span>Live Signal Photons</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-forming-only"><span class="dot" style="background:var(--red)"></span>Growing Circuits Only (Δ&gt;0)</label></div>
@@ -430,6 +431,7 @@ const Q_RADIUS = 10.2;
 const MLP_R_MIN = 14.2;
 const MLP_R_MAX = 27.5;
 const EMBED_Y = -25.5;
+const APEX_Y = LAYER_Y0 + (NUM_LAYERS - 1) * LAYER_DY + 4.15;
 
 const layerY = (l) => LAYER_Y0 + l * LAYER_DY;
 const kvPos = (l, kv) => {
@@ -818,8 +820,344 @@ scene.add(selHalo);
 const gqaGroup = new THREE.Group();
 const circuitGroup = new THREE.Group();
 const vresidGroup = new THREE.Group();
+const coreGroup = new THREE.Group();
 const embedGroup = new THREE.Group();
-scene.add(gqaGroup, circuitGroup, vresidGroup, embedGroup);
+scene.add(gqaGroup, circuitGroup, vresidGroup, coreGroup, embedGroup);
+
+// =========================================================================
+// Central Core Architecture: Residual Spine, RMSNorm/QK-Norm Seals,
+// L0 Value-Residual Heart, Tied LM-Head Apex Crown & Clockwork Gyros
+// =========================================================================
+const CORE_HEIGHT = APEX_Y - EMBED_Y;
+const CORE_MID_Y = 0.5 * (APEX_Y + EMBED_Y);
+
+const coreUniforms = {
+  uTime: { value: 0 },
+  uPulseSpeed: { value: 1.0 },
+  uGradNorm: { value: 0.25 },
+  uShockY: { value: -999.0 },
+  uShockStr: { value: 0.0 },
+  uFinalNormScale: { value: 1.0 },
+};
+
+// 1. Translucent Fresnel + flowing energy-band Residual Stream Conduit
+const coreColumnGeo = new THREE.CylinderGeometry(0.72, 0.72, CORE_HEIGHT, 36, 64, true);
+const coreColumnMat = new THREE.ShaderMaterial({
+  uniforms: coreUniforms,
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */ `
+    varying vec3 vWorldPos;
+    varying vec3 vNormalDir;
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldPos = wp.xyz;
+      vNormalDir = normalize(mat3(modelMatrix) * normal);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform float uTime;
+    uniform float uPulseSpeed;
+    uniform float uGradNorm;
+    uniform float uShockY;
+    uniform float uShockStr;
+    varying vec3 vWorldPos;
+    varying vec3 vNormalDir;
+    varying vec2 vUv;
+    void main() {
+      vec3 viewDir = normalize(cameraPosition - vWorldPos);
+      float fresnel = pow(clamp(1.0 - abs(dot(viewDir, normalize(vNormalDir))), 0.0, 1.0), 1.75);
+      float y = vWorldPos.y;
+      float band1 = 0.5 + 0.5 * sin(y * 1.15 - uTime * (2.6 * uPulseSpeed) + vUv.x * 6.28318);
+      float band2 = 0.5 + 0.5 * sin(y * 2.40 - uTime * (4.1 * uPulseSpeed) - vUv.x * 12.56637);
+      float flow = 0.35 + 0.45 * pow(band1, 2.0) + 0.25 * pow(band2, 3.0);
+      float edgeFade = smoothstep(0.0, 0.06, vUv.y) * smoothstep(1.0, 0.94, vUv.y);
+      float shockDist = abs(y - uShockY);
+      float shock = uShockStr * exp(-shockDist * shockDist * 0.10);
+      vec3 baseCol = mix(vec3(0.14, 0.76, 1.0), vec3(0.92, 0.36, 1.0), 0.35 + 0.35 * sin(vUv.y * 3.14159 - uTime * 0.6));
+      vec3 shockCol = vec3(0.30, 1.0, 0.72);
+      vec3 col = mix(baseCol, shockCol, clamp(shock * 0.9, 0.0, 0.9));
+      float alpha = clamp((0.12 + 0.55 * fresnel) * flow * edgeFade * (0.62 + 0.28 * uGradNorm + 0.9 * shock), 0.0, 0.78);
+      gl_FragColor = vec4(col * (0.95 + 0.65 * shock), alpha);
+    }
+  `,
+});
+const coreColumnMesh = new THREE.Mesh(coreColumnGeo, coreColumnMat);
+coreColumnMesh.position.y = CORE_MID_Y;
+coreColumnMesh.raycast = () => {};
+coreGroup.add(coreColumnMesh);
+
+// 2. Quad-Helix Residual Stream Filaments + Inner Atrium Lattice
+{
+  const helixPos = [];
+  const helixCol = [];
+  const cCyan = new THREE.Color(0x38e8ff);
+  const cViolet = new THREE.Color(0x9d7dff);
+  const cMag = new THREE.Color(0xf45bff);
+  const segs = 140;
+  for (let s = 0; s < 4; s++) {
+    const baseAngle = (s / 4) * Math.PI * 2;
+    const rHelix = 1.24;
+    for (let i = 0; i < segs; i++) {
+      const t0 = i / segs;
+      const t1 = (i + 1) / segs;
+      const y0 = EMBED_Y + t0 * CORE_HEIGHT;
+      const y1 = EMBED_Y + t1 * CORE_HEIGHT;
+      const a0 = baseAngle + t0 * Math.PI * 3.2;
+      const a1 = baseAngle + t1 * Math.PI * 3.2;
+      helixPos.push(
+        Math.cos(a0) * rHelix, y0, Math.sin(a0) * rHelix,
+        Math.cos(a1) * rHelix, y1, Math.sin(a1) * rHelix
+      );
+      const col = (s % 2 === 0 ? cCyan : cMag).clone().lerp(cViolet, 0.35 + 0.45 * Math.sin(t0 * Math.PI));
+      helixCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
+    }
+  }
+  const hGeo = new THREE.BufferGeometry();
+  hGeo.setAttribute('position', new THREE.Float32BufferAttribute(helixPos, 3));
+  hGeo.setAttribute('color', new THREE.Float32BufferAttribute(helixCol, 3));
+  const hMat = new THREE.LineBasicMaterial({
+    vertexColors: true, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false,
+  });
+  const helixLines = new THREE.LineSegments(hGeo, hMat);
+  helixLines.raycast = () => {};
+  coreGroup.add(helixLines);
+
+  // Four vertical tied-weight mirror conduits (embed_tokens -> lm_head apex)
+  const conduitPos = [];
+  const conduitCol = [];
+  const cGold = new THREE.Color(0xffbe44);
+  for (let k = 0; k < 4; k++) {
+    const aBase = (k / 4) * Math.PI * 2 + Math.PI / 4;
+    for (let i = 0; i < 64; i++) {
+      const t0 = i / 64;
+      const t1 = (i + 1) / 64;
+      const y0 = EMBED_Y + t0 * CORE_HEIGHT;
+      const y1 = EMBED_Y + t1 * CORE_HEIGHT;
+      const r0 = 4.65 - 1.45 * Math.sin(t0 * Math.PI);
+      const r1 = 4.65 - 1.45 * Math.sin(t1 * Math.PI);
+      const a0 = aBase + t0 * 0.48;
+      const a1 = aBase + t1 * 0.48;
+      conduitPos.push(
+        Math.cos(a0) * r0, y0, Math.sin(a0) * r0,
+        Math.cos(a1) * r1, y1, Math.sin(a1) * r1
+      );
+      const col = cCyan.clone().lerp(cGold, t0);
+      conduitCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
+    }
+  }
+  const cdGeo = new THREE.BufferGeometry();
+  cdGeo.setAttribute('position', new THREE.Float32BufferAttribute(conduitPos, 3));
+  cdGeo.setAttribute('color', new THREE.Float32BufferAttribute(conduitCol, 3));
+  const cdMat = new THREE.LineBasicMaterial({
+    vertexColors: true, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false,
+  });
+  const conduitLines = new THREE.LineSegments(cdGeo, cdMat);
+  conduitLines.raycast = () => {};
+  coreGroup.add(conduitLines);
+}
+
+// 3. L0 ResFormer Value-Residual Heart (V_0 source crystal + gyro rings)
+const l0HeartGroup = new THREE.Group();
+l0HeartGroup.position.set(0, layerY(0), 0);
+coreGroup.add(l0HeartGroup);
+
+const l0HeartMesh = new THREE.Mesh(
+  new THREE.OctahedronGeometry(1.42, 1),
+  new THREE.MeshStandardMaterial({
+    color: 0xf45bff, emissive: 0x9b1fcc, emissiveIntensity: 1.15,
+    roughness: 0.2, metalness: 0.55, transparent: true, opacity: 0.88,
+  })
+);
+l0HeartMesh.userData = { kind: 'CORE_HEART' };
+l0HeartGroup.add(l0HeartMesh);
+
+const l0WireMesh = new THREE.Mesh(
+  new THREE.OctahedronGeometry(1.72, 1),
+  new THREE.MeshBasicMaterial({ color: 0xffa6ff, wireframe: true, transparent: true, opacity: 0.42, depthWrite: false })
+);
+l0WireMesh.raycast = () => {};
+l0HeartGroup.add(l0WireMesh);
+
+const l0Gyro1 = new THREE.Mesh(
+  new THREE.TorusGeometry(2.38, 0.048, 8, 64),
+  new THREE.MeshBasicMaterial({ color: 0x38e8ff, transparent: true, opacity: 0.68, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+l0Gyro1.rotation.x = Math.PI * 0.36;
+l0Gyro1.raycast = () => {};
+l0HeartGroup.add(l0Gyro1);
+
+const l0Gyro2 = new THREE.Mesh(
+  new THREE.TorusGeometry(2.92, 0.04, 8, 64),
+  new THREE.MeshBasicMaterial({ color: 0xf45bff, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+l0Gyro2.rotation.x = -Math.PI * 0.28;
+l0Gyro2.rotation.z = Math.PI * 0.22;
+l0Gyro2.raycast = () => {};
+l0HeartGroup.add(l0Gyro2);
+
+// 4. Per-Layer RMSNorm (attn_norm + ffn_norm) & QK-Norm Core Seals + Radial Spokes
+const attnNormGeo = new THREE.TorusGeometry(2.18, 0.055, 8, 48);
+attnNormGeo.rotateX(Math.PI / 2);
+const attnNormMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff, roughness: 0.28, metalness: 0.5, emissive: 0x0e385c, emissiveIntensity: 0.85,
+  transparent: true, opacity: 0.86,
+});
+const attnNormMesh = new THREE.InstancedMesh(attnNormGeo, attnNormMat, NUM_LAYERS);
+attnNormMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+coreGroup.add(attnNormMesh);
+
+const ffnNormGeo = new THREE.TorusGeometry(3.05, 0.042, 8, 64);
+ffnNormGeo.rotateX(Math.PI / 2);
+const ffnNormMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff, roughness: 0.3, metalness: 0.45, emissive: 0x1a2654, emissiveIntensity: 0.72,
+  transparent: true, opacity: 0.75,
+});
+const ffnNormMesh = new THREE.InstancedMesh(ffnNormGeo, ffnNormMat, NUM_LAYERS);
+ffnNormMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+coreGroup.add(ffnNormMesh);
+
+// 80 QK-Norm Crystalline Nodes (4 per layer at r = 3.85 between core & KV diamonds)
+const qkNodeGeo = new THREE.OctahedronGeometry(0.28, 0);
+const qkNodeMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff, roughness: 0.22, metalness: 0.5, emissive: 0x1e4472, emissiveIntensity: 0.9,
+});
+const qkNodeMesh = new THREE.InstancedMesh(qkNodeGeo, qkNodeMat, NUM_LAYERS * NUM_KV);
+qkNodeMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+qkNodeMesh.raycast = () => {};
+coreGroup.add(qkNodeMesh);
+
+// Core radial clockwork spokes (core r=2.18 -> QK-Norm r=3.85 -> KV diamond r=5.0)
+{
+  const spokePos = [];
+  const spokeCol = [];
+  const cSpoke = new THREE.Color(0x4cb8ff);
+  for (let l = 0; l < NUM_LAYERS; l++) {
+    const y = layerY(l);
+    for (let kv = 0; kv < NUM_KV; kv++) {
+      const a = (kv / NUM_KV) * Math.PI * 2 + l * 0.08;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      spokePos.push(ca * 2.18, y, sa * 2.18, ca * KV_RADIUS, y, sa * KV_RADIUS);
+      spokeCol.push(cSpoke.r, cSpoke.g, cSpoke.b, cSpoke.r * 0.45, cSpoke.g * 0.7, cSpoke.b);
+    }
+  }
+  const spGeo = new THREE.BufferGeometry();
+  spGeo.setAttribute('position', new THREE.Float32BufferAttribute(spokePos, 3));
+  spGeo.setAttribute('color', new THREE.Float32BufferAttribute(spokeCol, 3));
+  const spMat = new THREE.LineBasicMaterial({
+    vertexColors: true, transparent: true, opacity: 0.34, blending: THREE.AdditiveBlending, depthWrite: false,
+  });
+  const spokeLines = new THREE.LineSegments(spGeo, spMat);
+  spokeLines.raycast = () => {};
+  coreGroup.add(spokeLines);
+}
+
+// 5. Final RMSNorm (model.norm) & Tied Output LM-Head Apex Crown + Embedding Base Altar
+const apexGroup = new THREE.Group();
+apexGroup.position.set(0, APEX_Y, 0);
+coreGroup.add(apexGroup);
+
+const apexCrownMesh = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(1.38, 1),
+  new THREE.MeshStandardMaterial({
+    color: 0xffd268, emissive: 0xb86b08, emissiveIntensity: 1.05,
+    roughness: 0.22, metalness: 0.65, transparent: true, opacity: 0.9,
+  })
+);
+apexCrownMesh.userData = { kind: 'CORE_APEX' };
+apexGroup.add(apexCrownMesh);
+
+const apexWireMesh = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(1.82, 1),
+  new THREE.MeshBasicMaterial({ color: 0x38e8ff, wireframe: true, transparent: true, opacity: 0.38, depthWrite: false })
+);
+apexWireMesh.raycast = () => {};
+apexGroup.add(apexWireMesh);
+
+const finalNormRing = new THREE.Mesh(
+  new THREE.TorusGeometry(4.35, 0.085, 10, 72),
+  new THREE.MeshBasicMaterial({ color: 0xffbe44, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+finalNormRing.rotation.x = Math.PI / 2;
+finalNormRing.raycast = () => {};
+apexGroup.add(finalNormRing);
+
+const apexGyroOuter = new THREE.Mesh(
+  new THREE.TorusGeometry(6.3, 0.045, 8, 84),
+  new THREE.MeshBasicMaterial({ color: 0x38e8ff, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+apexGyroOuter.rotation.x = Math.PI * 0.38;
+apexGyroOuter.raycast = () => {};
+apexGroup.add(apexGyroOuter);
+
+// Embedding Base Pedestal Rings (y = EMBED_Y)
+const embedAltarInner = new THREE.Mesh(
+  new THREE.TorusGeometry(4.85, 0.065, 8, 72),
+  new THREE.MeshBasicMaterial({ color: 0x38e8ff, transparent: true, opacity: 0.58, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+embedAltarInner.position.y = EMBED_Y;
+embedAltarInner.rotation.x = Math.PI / 2;
+embedAltarInner.raycast = () => {};
+coreGroup.add(embedAltarInner);
+
+const embedAltarOuter = new THREE.Mesh(
+  new THREE.RingGeometry(15.65, 15.88, 96),
+  new THREE.MeshBasicMaterial({ color: 0x38e8ff, transparent: true, opacity: 0.20, side: THREE.DoubleSide, depthWrite: false })
+);
+embedAltarOuter.position.y = EMBED_Y;
+embedAltarOuter.rotation.x = -Math.PI / 2;
+embedAltarOuter.raycast = () => {};
+coreGroup.add(embedAltarOuter);
+
+// 6. Central Core Residual Stream Photons (rising along inner spine & value-residual arcs)
+const MAX_CORE_PHOTONS = 240;
+const corePhotonPos = new Float32Array(MAX_CORE_PHOTONS * 3);
+const corePhotonCol = new Float32Array(MAX_CORE_PHOTONS * 3);
+const corePhotonPhase = new Float32Array(MAX_CORE_PHOTONS);
+const corePhotonSpeed = new Float32Array(MAX_CORE_PHOTONS);
+const corePhotonLane = new Uint8Array(MAX_CORE_PHOTONS);
+for (let i = 0; i < MAX_CORE_PHOTONS; i++) {
+  corePhotonPhase[i] = Math.random();
+  corePhotonSpeed[i] = 0.11 + Math.random() * 0.22;
+  corePhotonLane[i] = i % 4;
+}
+const corePhotonGeo = new THREE.BufferGeometry();
+corePhotonGeo.setAttribute('position', new THREE.BufferAttribute(corePhotonPos, 3));
+corePhotonGeo.setAttribute('color', new THREE.BufferAttribute(corePhotonCol, 3));
+const corePhotonMat = new THREE.PointsMaterial({
+  size: 1.75, map: circleSpriteTex, alphaTest: 0.01, vertexColors: true, transparent: true, opacity: 0.90,
+  blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
+});
+const corePhotonPoints = new THREE.Points(corePhotonGeo, corePhotonMat);
+corePhotonPoints.frustumCulled = false;
+corePhotonPoints.raycast = () => {};
+coreGroup.add(corePhotonPoints);
+
+{
+  const _m = new THREE.Matrix4().makeScale(1, 1, 1);
+  const _c = new THREE.Color(0x38e8ff);
+  for (let i = 0; i < NUM_LAYERS; i++) {
+    attnNormMesh.setMatrixAt(i, _m);
+    attnNormMesh.setColorAt(i, _c);
+    ffnNormMesh.setMatrixAt(i, _m);
+    ffnNormMesh.setColorAt(i, _c);
+  }
+  for (let i = 0; i < NUM_LAYERS * NUM_KV; i++) {
+    qkNodeMesh.setMatrixAt(i, _m);
+    qkNodeMesh.setColorAt(i, _c);
+  }
+  attnNormMesh.instanceMatrix.needsUpdate = true;
+  if (attnNormMesh.instanceColor) attnNormMesh.instanceColor.needsUpdate = true;
+  ffnNormMesh.instanceMatrix.needsUpdate = true;
+  if (ffnNormMesh.instanceColor) ffnNormMesh.instanceColor.needsUpdate = true;
+  qkNodeMesh.instanceMatrix.needsUpdate = true;
+  if (qkNodeMesh.instanceColor) qkNodeMesh.instanceColor.needsUpdate = true;
+}
 
 // Build static GQA arcs (kv -> its 4 grouped Q heads across all 20 layers)
 const gqaLines = [];
@@ -1047,6 +1385,7 @@ function applyTimelinePosition(tVal, forceRebuild = false) {
 
   updateAttentionHeads(jA, jB, frac);
   updateValueResidualCore(jA, jB, frac);
+  updateCentralCore(jA, jB, frac);
   updateEmbeddings(jA, jB, frac);
   updateCircuits(jA, jB, frac);
   renderInspector(frac < 0.5 ? jA : jB);
@@ -1176,6 +1515,68 @@ function updateValueResidualCore(jA, jB, frac) {
     vertexColors: true, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false
   });
   vresidGroup.add(new THREE.LineSegments(geo, mat));
+}
+
+function updateCentralCore(jA, jB, frac) {
+  let qkIdx = 0;
+  for (let l = 0; l < NUM_LAYERS; l++) {
+    const inWin = l >= state.lMin && l <= state.lMax;
+    const layA = jA.layers[l] || {};
+    const layB = jB.layers[l] || {};
+    const y = layerY(l);
+    const isSel = state.selected && state.selected.layer === l;
+
+    const attnM = THREE.MathUtils.lerp(layA.attn_norm_mean ?? 1.0, layB.attn_norm_mean ?? 1.0, frac);
+    const ffnM = THREE.MathUtils.lerp(layA.ffn_norm_mean ?? 1.0, layB.ffn_norm_mean ?? 1.0, frac);
+    const qnM = THREE.MathUtils.lerp(layA.q_norm_mean ?? 1.0, layB.q_norm_mean ?? 1.0, frac);
+    const knM = THREE.MathUtils.lerp(layA.k_norm_mean ?? 1.0, layB.k_norm_mean ?? 1.0, frac);
+    const vg = THREE.MathUtils.lerp(layA.value_resid_gain ?? 0.5, layB.value_resid_gain ?? 0.5, frac);
+
+    const aScale = inWin ? (0.85 + 0.25 * Math.min(2.0, Math.abs(attnM))) * (isSel ? 1.15 : 1.0) : 0.0001;
+    _dummyObj.position.set(0, y, 0);
+    _dummyObj.rotation.set(0, 0, 0);
+    _dummyObj.scale.set(aScale, inWin ? (isSel ? 1.65 : 1.0) : 0.0001, aScale);
+    _dummyObj.updateMatrix();
+    attnNormMesh.setMatrixAt(l, _dummyObj.matrix);
+    if (isSel) _tmpCol.setHex(0x66f3ff);
+    else _tmpCol.setHSL(0.55 - Math.min(0.24, Math.abs(vg) * 0.12), 0.92, 0.58);
+    attnNormMesh.setColorAt(l, _tmpCol);
+
+    const fScale = inWin ? (0.85 + 0.22 * Math.min(2.0, Math.abs(ffnM))) * (isSel ? 1.12 : 1.0) : 0.0001;
+    _dummyObj.position.set(0, y, 0);
+    _dummyObj.rotation.set(0, 0, 0);
+    _dummyObj.scale.set(fScale, inWin ? (isSel ? 1.55 : 1.0) : 0.0001, fScale);
+    _dummyObj.updateMatrix();
+    ffnNormMesh.setMatrixAt(l, _dummyObj.matrix);
+    if (isSel) _tmpCol.setHex(0xffbe44);
+    else _tmpCol.setHSL(0.67 + Math.min(0.18, Math.abs(ffnM - 1.0) * 0.2), 0.85, 0.58);
+    ffnNormMesh.setColorAt(l, _tmpCol);
+
+    const qkScale = inWin ? (0.65 + 0.35 * Math.min(2.0, 0.5 * (Math.abs(qnM) + Math.abs(knM)))) * (isSel ? 1.35 : 1.0) : 0.0001;
+    for (let kv = 0; kv < NUM_KV; kv++) {
+      const a = (kv / NUM_KV) * Math.PI * 2 + l * 0.08;
+      _dummyObj.position.set(Math.cos(a) * 3.85, y, Math.sin(a) * 3.85);
+      _dummyObj.rotation.set(0, -a, Math.PI * 0.25);
+      _dummyObj.scale.setScalar(qkScale);
+      _dummyObj.updateMatrix();
+      qkNodeMesh.setMatrixAt(qkIdx, _dummyObj.matrix);
+      if (isSel) _tmpCol.setHex(0xffffff);
+      else _tmpCol.setHSL(0.49 + kv * 0.06, 0.9, 0.62);
+      qkNodeMesh.setColorAt(qkIdx, _tmpCol);
+      qkIdx++;
+    }
+  }
+  attnNormMesh.instanceMatrix.needsUpdate = true;
+  if (attnNormMesh.instanceColor) attnNormMesh.instanceColor.needsUpdate = true;
+  ffnNormMesh.instanceMatrix.needsUpdate = true;
+  if (ffnNormMesh.instanceColor) ffnNormMesh.instanceColor.needsUpdate = true;
+  qkNodeMesh.instanceMatrix.needsUpdate = true;
+  if (qkNodeMesh.instanceColor) qkNodeMesh.instanceColor.needsUpdate = true;
+
+  const fnA = (jA.global_stats && jA.global_stats.final_norm_mean != null) ? jA.global_stats.final_norm_mean : 1.0;
+  const fnB = (jB.global_stats && jB.global_stats.final_norm_mean != null) ? jB.global_stats.final_norm_mean : 1.0;
+  const fnMean = THREE.MathUtils.lerp(fnA, fnB, frac);
+  coreUniforms.uFinalNormScale.value = 0.82 + 0.28 * Math.min(2.2, Math.abs(fnMean));
 }
 
 function updateEmbeddings(jA, jB, frac) {
@@ -1587,6 +1988,8 @@ async function pollLive() {
 
     neuronUniforms.uPulseSpeed.value = Math.max(0.5, Math.min(2.6, (speedTok || 18000) / 18000));
     neuronUniforms.uGradNorm.value = Math.max(0.1, Math.min(1.5, d.grad_norm || 0.25));
+    coreUniforms.uPulseSpeed.value = neuronUniforms.uPulseSpeed.value;
+    coreUniforms.uGradNorm.value = neuronUniforms.uGradNorm.value;
     if (!state.selected) drawLossChart();
 
     // Check if background watcher discovered a new hourly checkpoint
@@ -1645,6 +2048,42 @@ renderer.domElement.addEventListener('pointermove', (e) => {
       return;
     }
   }
+  if (coreGroup.visible) {
+    const coreTargets = [l0HeartMesh, apexCrownMesh, attnNormMesh, ffnNormMesh];
+    const cHits = raycaster.intersectObjects(coreTargets, false);
+    if (cHits.length) {
+      const hObj = cHits[0].object;
+      if (hObj === l0HeartMesh) {
+        const g0 = curSnap.layers[0] ? curSnap.layers[0].value_resid_gain : 1.0;
+        showTooltip(e.clientX, e.clientY, 'L0 · ResFormer Core Heart',
+          `V₀ source emitter feeding L1–L19 via (1−λ)<br>L0 gain=${Number(g0).toFixed(3)} · central 2048-d residual spine`);
+        renderer.domElement.style.cursor = 'pointer';
+        return;
+      }
+      if (hObj === apexCrownMesh) {
+        const gs = curSnap.global_stats || {};
+        showTooltip(e.clientX, e.clientY, 'Apex · Final RMSNorm & Tied LM-Head',
+          `model.norm mean=${(gs.final_norm_mean ?? 1).toFixed(4)} · std=${(gs.final_norm_std ?? 0).toFixed(4)}<br>Tied weights ↔ bottom embed_tokens cloud`);
+        renderer.domElement.style.cursor = 'help';
+        return;
+      }
+      if (typeof cHits[0].instanceId === 'number') {
+        const l = cHits[0].instanceId;
+        const lay = curSnap.layers[l];
+        if (lay) {
+          const am = Number(lay.attn_norm_mean ?? 1.0);
+          const fm = Number(lay.ffn_norm_mean ?? 1.0);
+          const qm = Number(lay.q_norm_mean ?? 1.0);
+          const km = Number(lay.k_norm_mean ?? 1.0);
+          const vg = Number(lay.value_resid_gain ?? 0.0);
+          showTooltip(e.clientX, e.clientY, `Layer ${l} · Core RMSNorm & QK-Norm Seals`,
+            `attn_norm=${am.toFixed(3)} · ffn_norm=${fm.toFixed(3)}<br>q_norm=${qm.toFixed(2)} · k_norm=${km.toFixed(2)} · 1−λ=${vg.toFixed(3)}<br><span style="color:#8aa0c6">Click to isolate Layer ${l}</span>`);
+          renderer.domElement.style.cursor = 'pointer';
+          return;
+        }
+      }
+    }
+  }
   tooltip.style.display = 'none';
   renderer.domElement.style.cursor = 'grab';
 });
@@ -1670,6 +2109,17 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   const rHits = raycaster.intersectObjects(ringMeshes);
   if (rHits.length) {
     selectTarget({ kind: 'LAYER', layer: rHits[0].object.userData.layer });
+    return;
+  }
+  if (coreGroup.visible) {
+    const cHits = raycaster.intersectObjects([l0HeartMesh, attnNormMesh, ffnNormMesh], false);
+    if (cHits.length) {
+      if (cHits[0].object === l0HeartMesh) {
+        selectTarget({ kind: 'LAYER', layer: 0 });
+      } else if (typeof cHits[0].instanceId === 'number') {
+        selectTarget({ kind: 'LAYER', layer: cHits[0].instanceId });
+      }
+    }
   }
 });
 
@@ -1732,6 +2182,7 @@ document.getElementById('chk-heads').onchange = (e) => { qMesh.visible = e.targe
 document.getElementById('chk-gqa').onchange = (e) => { gqaGroup.visible = e.target.checked; };
 document.getElementById('chk-circuits').onchange = (e) => { circuitGroup.visible = e.target.checked; };
 document.getElementById('chk-vresid').onchange = (e) => { vresidGroup.visible = e.target.checked; };
+document.getElementById('chk-core').onchange = (e) => { coreGroup.visible = e.target.checked; };
 document.getElementById('chk-embed').onchange = (e) => { embedGroup.visible = e.target.checked; };
 document.getElementById('chk-pulses').onchange = (e) => { photonPoints.visible = e.target.checked; };
 document.getElementById('chk-forming-only').onchange = (e) => {
@@ -1791,13 +2242,36 @@ document.getElementById('btn-play').onclick = () => {
 };
 
 document.getElementById('btn-sync-wave').onclick = () => triggerDiLoCoShockwave();
+async function refreshNeuralCsrfToken() {
+  try {
+    const html = await (await fetch('/', { cache: 'no-store' })).text();
+    const m = html.match(/window\.__ORRERY_CSRF__\s*=\s*"([^"]+)"/);
+    if (m && m[1] && m[1] !== '__ORRERY_CSRF_TOKEN__') {
+      window.__ORRERY_CSRF__ = m[1];
+      return m[1];
+    }
+  } catch (e) { /* keep silent on transient hiccup */ }
+  return '';
+}
+
 document.getElementById('btn-rescan').onclick = async () => {
   const b = document.getElementById('btn-rescan');
   b.textContent = 'Scanning...';
-  await fetch('/api/rescan', {
+  const tok = window.__ORRERY_CSRF__ || '';
+  const hasToken = tok && tok !== '__ORRERY_CSRF_TOKEN__';
+  let resp = await fetch('/api/rescan', hasToken ? {
     method: 'POST',
-    headers: { 'X-Orrery-Token': window.__ORRERY_CSRF__ || '' },
-  });
+    headers: { 'X-Orrery-Token': tok },
+  } : undefined);
+  if (hasToken && resp.status === 403) {
+    const fresh = await refreshNeuralCsrfToken();
+    if (fresh) {
+      await fetch('/api/rescan', {
+        method: 'POST',
+        headers: { 'X-Orrery-Token': fresh },
+      });
+    }
+  }
   setTimeout(async () => {
     await initSnapshots();
     b.textContent = '↻ Rescan';
@@ -1842,6 +2316,7 @@ function animate() {
   const dt = Math.min(0.05, clock.getDelta());
   const now = clock.elapsedTime;
   neuronUniforms.uTime.value = now;
+  coreUniforms.uTime.value = now;
 
   // Smooth camera preset travel
   if (camLerpGoal) {
@@ -1869,8 +2344,50 @@ function animate() {
     }
     neuronUniforms.uShockY.value = state.shockY;
     neuronUniforms.uShockStr.value = state.shockStrength;
+    coreUniforms.uShockY.value = state.shockY;
+    coreUniforms.uShockStr.value = state.shockStrength;
   } else {
     neuronUniforms.uShockStr.value = 0;
+    coreUniforms.uShockStr.value = 0;
+  }
+
+  // Animate Central Core clockwork gyros, L0 heart, Apex crown & residual core stream photons
+  if (coreGroup.visible) {
+    const spd = coreUniforms.uPulseSpeed.value;
+    const heartPulse = 1.0 + 0.06 * Math.sin(now * 2.4 * spd);
+    l0HeartMesh.rotation.y = now * 0.45 * spd;
+    l0HeartMesh.scale.setScalar(heartPulse);
+    l0WireMesh.rotation.y = -now * 0.32 * spd;
+    l0Gyro1.rotation.z = now * 0.55 * spd;
+    l0Gyro2.rotation.y = -now * 0.42 * spd;
+
+    const apexS = coreUniforms.uFinalNormScale.value;
+    apexCrownMesh.rotation.y = -now * 0.38 * spd;
+    apexCrownMesh.scale.setScalar(apexS * (1.0 + 0.04 * Math.cos(now * 2.1 * spd)));
+    apexWireMesh.rotation.y = now * 0.25 * spd;
+    apexGyroOuter.rotation.z = -now * 0.30 * spd;
+    embedAltarInner.rotation.z = now * 0.14 * spd;
+
+    const cpArr = corePhotonGeo.attributes.position.array;
+    const ccArr = corePhotonGeo.attributes.color.array;
+    for (let i = 0; i < MAX_CORE_PHOTONS; i++) {
+      corePhotonPhase[i] = (corePhotonPhase[i] + dt * corePhotonSpeed[i] * spd) % 1.0;
+      const t = corePhotonPhase[i];
+      const lane = corePhotonLane[i];
+      const y = EMBED_Y + t * CORE_HEIGHT;
+      const ang = (lane / 4) * Math.PI * 2 + t * Math.PI * 3.2;
+      const r = 1.24 + 0.22 * Math.sin(t * Math.PI * 6.0 + lane);
+      cpArr[i * 3] = Math.cos(ang) * r;
+      cpArr[i * 3 + 1] = y;
+      cpArr[i * 3 + 2] = Math.sin(ang) * r;
+      const fade = Math.sin(t * Math.PI);
+      const isCyan = (lane % 2 === 0);
+      ccArr[i * 3] = (isCyan ? 0.24 : 0.96) * fade * 1.15;
+      ccArr[i * 3 + 1] = (isCyan ? 0.92 : 0.38) * fade * 1.15;
+      ccArr[i * 3 + 2] = 1.0 * fade * 1.15;
+    }
+    corePhotonGeo.attributes.position.needsUpdate = true;
+    corePhotonGeo.attributes.color.needsUpdate = true;
   }
 
   // Animate signal photons racing along real active inter-layer circuits
