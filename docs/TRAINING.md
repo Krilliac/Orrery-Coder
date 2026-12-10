@@ -412,6 +412,12 @@ If the cloud is ahead, the resume is refused with exit code 78, so `supervise_tr
 looping. Hand back first, or pass `--ignore-cloud-ahead` to resume the older local state on purpose and
 discard the cloud tokens. An unreadable hand-off receipt also refuses.
 
+**Unattended hand-back.** `orrery-zero/ops/handback_after_relay.py` chains these steps when the relay
+ends: it waits for the chain to finish cleanly, downloads and verifies the final cloud state, converts it,
+runs `check-resume`, points `latest.json`, and launches the coordinator and the Node1 worker. It fails
+closed at every step, and `--dry-run` stops before `latest.json`. See the
+[ops README](../orrery-zero/ops/README.md#unattended-handback_after_relaypy).
+
 ---
 
 ## 6. Evaluation methodology

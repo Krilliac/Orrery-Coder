@@ -1,0 +1,299 @@
+"""orrery-zero/ops/handback_after_relay.py: the unattended cloud->local hand-back wrapper, on fixture run directories.
+
+CPU only, micro model. Hugging Face, the process list, SSH and process launches are replaced by fakes; the converter
+and the CPU resume check run for real as subprocesses. Nothing outside pytest's tmp directories is written.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from orrery import handback_cloud_to_local as hb
+from orrery.tests.test_cloud_handback import _micro_preset, _relay_dir, world  # noqa: F401  (fixtures)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("ops_handback_after_relay", REPO_ROOT / "orrery-zero" / "ops" / "handback_after_relay.py")
+assert _spec is not None and _spec.loader is not None
+har = importlib.util.module_from_spec(_spec)
+sys.modules["ops_handback_after_relay"] = har
+_spec.loader.exec_module(har)
+
+JOB = "job-burst-2"
+
+
+def _done_chain() -> list[dict[str, Any]]:
+    return [
+        {"event": "launching_burst", "burst": 1, "prev_step": 0, "execute": True},
+        {"event": "job_submitted", "burst": 1, "job_id": "job-burst-1"},
+        {"event": "job_terminal", "burst": 1, "job_id": "job-burst-1", "stage": "COMPLETED"},
+        {"event": "burst_verified", "burst": 1, "job_id": "job-burst-1", "prev_step": 0, "new_step": 3},
+        {"event": "launching_burst", "burst": 2, "prev_step": 3, "execute": True},
+        {"event": "job_submitted", "burst": 2, "job_id": JOB},
+        {"event": "job_terminal", "burst": 2, "job_id": JOB, "stage": "COMPLETED"},
+        {"event": "burst_verified", "burst": 2, "job_id": JOB, "prev_step": 3, "new_step": 6},
+        {"event": "chain_complete", "end_burst": 2},
+    ]
+
+
+def _run_dir(world: dict[str, Any], name: str, *, chain: list[dict[str, Any]] | None = None, coord_repo: Path = REPO_ROOT,
+             data_dir: Path | None = None) -> Path:
+    run = _relay_dir(world, name, chain=_done_chain() if chain is None else chain)
+    relay = run / "cloud_relay"
+    (relay / "active_relay.json").write_text(json.dumps({
+        "checkpoint_repo": "test-owner/test-ckpt", "hf_namespace": "test-owner", "tokens_per_step": 64,
+        "job_id": JOB, "burst_index": 2,
+    }), encoding="utf-8")
+    (run / "launch_coordinator.ps1").write_text(
+        "\ufeff# fixture\n$ErrorActionPreference = 'Stop'\n"
+        f"$Py     = '{sys.executable}'\n$Repo   = '{coord_repo}'\n$Data   = '{data_dir or world['data_local']}'\n"
+        f"$Tok    = '{world['tok']}'\n$OutDir = '{run}'\n", encoding="utf-8")
+    (run / "launch_node1_worker.ps1").write_text(
+        "# Node1 worker fixture\n$Py   = 'C:\\node1\\python.exe'\n$Code = 'C:\\node1\\code'\n"
+        "Set-Location -LiteralPath $Code\n& $Py -u -m orrery.train_lm --diloco-role worker\n", encoding="utf-8")
+    return run
+
+
+class _FakeProc:
+    def __init__(self, cmd: list[str], on_start: Any = None) -> None:
+        self.cmd = cmd
+        self.pid = 4242
+        if on_start is not None:
+            on_start(cmd)
+
+    def poll(self) -> None:
+        return None
+
+
+@pytest.fixture
+def fakes(world, monkeypatch):
+    """Fake HF (pointer + state), an empty process list, no sleeping; records launches."""
+    cloud = world["cloud_state"]
+    header = hb.read_state_header(cloud)
+    state = {
+        "pointer": {"step": 6, "path": "state/step_000006/training_state.pt", "sha256": har.sha256_file(cloud),
+                    "size_bytes": cloud.stat().st_size, "run_id": header["extra"]["run_id"]},
+        "stage": "COMPLETED",
+        "processes": [],
+        "launched": [],
+        "ssh_probe": None,
+        "corrupt_download": False,
+    }
+
+    def hf_download(repo_id, filename, local_dir, *, force=False):
+        assert repo_id == "test-owner/test-ckpt"
+        dest = Path(local_dir) / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if filename == "latest.json":
+            dest.write_text(json.dumps(state["pointer"]), encoding="utf-8")
+        else:
+            shutil.copyfile(cloud, dest)
+            if state["corrupt_download"]:
+                with dest.open("r+b") as fh:
+                    fh.seek(100)
+                    fh.write(b"\x00\x01\x02")
+        return dest
+
+    def inspect_job(job_id, namespace):
+        assert (job_id, namespace) == (JOB, "test-owner")
+        return SimpleNamespace(status=SimpleNamespace(stage=state["stage"]))
+
+    def launch_detached(cmd, *, cwd, log_path):
+        state["launched"].append(list(cmd))
+        if cmd[0].lower().startswith("powershell") and cmd[-1].endswith("launch_coordinator.ps1"):
+            receipt = json.loads(next(Path(cwd, "runs").glob(f"*/{hb.HANDBACK_RECEIPT_NAME}")).read_text(encoding="utf-8"))
+            with Path(cwd, "metrics.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"event": "resume_schedule", "position": receipt["tokens"]["global_tokens_seen"]}) + "\n")
+                fh.write(json.dumps({"event": "train", "step": receipt["step_mapping"]["new_step"] + 1, "lr_mult": 0.8}) + "\n")
+        return _FakeProc(cmd)
+
+    def ssh_run(host, script, *, timeout=60.0):
+        if state["ssh_probe"] is None:
+            raise AssertionError("unexpected SSH call")
+        return 0, json.dumps(state["ssh_probe"])
+
+    monkeypatch.setattr(har, "hf_download", hf_download)
+    monkeypatch.setattr(har, "hf_api", lambda: SimpleNamespace(inspect_job=inspect_job))
+    monkeypatch.setattr(har, "list_processes", lambda: list(state["processes"]))
+    monkeypatch.setattr(har, "launch_detached", launch_detached)
+    monkeypatch.setattr(har, "ssh_run", ssh_run)
+    monkeypatch.setattr(har, "sleep", lambda s: None)
+    return state
+
+
+def _events(run: Path) -> list[dict[str, Any]]:
+    return har.read_jsonl(run / har.DEFAULT_EVENTS_LOG)
+
+
+def _names(run: Path) -> list[str]:
+    return [e["event"] for e in _events(run)]
+
+
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def test_chain_status_classifies_the_chain_log():
+    assert har.chain_status(_done_chain())["state"] == "done"
+    done = har.chain_status(_done_chain())
+    assert (done["burst"], done["job_id"], done["new_step"]) == (2, JOB, 6)
+    assert har.chain_status(_done_chain()[:-1])["state"] == "running"  # verified, chain not finished
+    assert har.chain_status(_done_chain()[:6])["state"] == "running"
+    budget = _done_chain()[:-1] + [{"event": "budget_complete", "burst": 3}]
+    assert har.chain_status(budget)["state"] == "done"
+    assert har.chain_status(_done_chain() + [{"event": "abort", "reason": "x"}])["state"] == "failed"
+    failed = _done_chain()[:6] + [{"event": "job_terminal", "burst": 2, "stage": "ERROR"}]
+    assert har.chain_status(failed)["state"] == "failed"
+    stuck = _done_chain()[:7] + [{"event": "burst_verified", "burst": 2, "job_id": JOB, "prev_step": 3, "new_step": 3}]
+    assert har.chain_status(stuck)["state"] == "failed"
+    assert har.chain_status([])["state"] == "failed"
+    # Only the last executed launch counts: an earlier burst's verification does not finish a later burst.
+    relaunched = _done_chain() + [{"event": "launching_burst", "burst": 3, "prev_step": 6, "execute": True}]
+    assert har.chain_status(relaunched)["state"] == "running"
+
+
+def test_ps1_vars_reads_single_quoted_assignments_only(tmp_path):
+    p = tmp_path / "x.ps1"
+    p.write_text("\ufeff$Py = 'C:\\py.exe'\n$Repo   = 'D:\\r'\n$X = \"no\"\n$env:Y = '1'\n", encoding="utf-8")
+    assert har.ps1_vars(p) == {"Py": "C:\\py.exe", "Repo": "D:\\r"}
+
+
+def test_dry_run_converts_and_checks_but_touches_neither_latest_nor_processes(world, fakes, tmp_path):
+    run = _run_dir(world, "har_dry")
+    latest_before = (run / "latest.json").read_bytes()
+    rc = har.main(["--run-dir", str(run), "--dry-run", "--dry-run-out-root", str(tmp_path / "dry")])
+    names = _names(run)
+    assert rc == har.EXIT_OK, _events(run)[-1]
+    for step in ("chain_status", "job_confirmed", "pointer", "download_verified", "cloud_state", "convert_ok", "check_ok",
+                 "preflight_ok", "dry_run_complete"):
+        assert step in names, step
+    assert (run / "latest.json").read_bytes() == latest_before and not list(run.glob("latest.json.pre-handback-*"))
+    assert fakes["launched"] == []
+    final = _events(run)[-1]
+    assert final["node1_launchable"] is False and "no --node1-ssh-host" in final["node1_reason"]
+    out = next((tmp_path / "dry").glob(f"*/{hb.HANDBACK_STATE_NAME}"))
+    receipt = json.loads((out.parent / hb.HANDBACK_RECEIPT_NAME).read_text(encoding="utf-8"))
+    assert receipt["tokens"]["global_tokens_seen"] == world["parent_global"] + 6 * 64
+
+
+def test_real_run_points_latest_launches_the_coordinator_and_prints_the_node1_command(world, fakes):
+    run = _run_dir(world, "har_real")
+    latest_before = (run / "latest.json").read_text(encoding="utf-8")
+    rc = har.main(["--run-dir", str(run)])
+    assert rc == har.EXIT_NODE1_MANUAL, _events(run)[-1]
+    names = _names(run)
+    assert names.index("check_ok") < names.index("latest_pointed") < names.index("coordinator_launched") < names.index("node1_manual")
+    from orrery.checkpointing import resolve_resume_target
+
+    target = resolve_resume_target("latest", run / "training_state.pt")
+    assert target.name == hb.HANDBACK_STATE_NAME and target.parent.parent == run / "runs"
+    backup = next(run.glob("latest.json.pre-handback-*"))
+    assert backup.read_text(encoding="utf-8") == latest_before
+    assert fakes["launched"] == [["powershell.exe", "-NoProfile", "-File", str(run / "launch_coordinator.ps1")]]
+    assert json.loads((target.parent / hb.HANDBACK_RECEIPT_NAME).read_text(encoding="utf-8"))["latest_json"]["backup"] == str(backup)
+
+
+def test_real_run_launches_node1_over_ssh_when_the_probe_passes(world, fakes):
+    run = _run_dir(world, "har_ssh")
+    fakes["ssh_probe"] = {"missing": [], "trainers": 0}
+    rc = har.main(["--run-dir", str(run), "--node1-ssh-host", "node1-test"])
+    assert rc == har.EXIT_OK, _events(run)[-1]
+    ssh_cmd = fakes["launched"][-1]
+    assert ssh_cmd[0] == "ssh" and ssh_cmd[-2] == "node1-test" and ssh_cmd[-1].startswith("powershell -NoProfile -EncodedCommand ")
+    assert ssh_cmd.index("ServerAliveInterval=30") < ssh_cmd.index("node1-test")
+    assert _names(run)[-2:] == ["node1_launched", "done"]
+
+
+def test_a_node1_worker_already_running_is_not_launched_twice(world, fakes):
+    run = _run_dir(world, "har_ssh_busy")
+    fakes["ssh_probe"] = {"missing": [], "trainers": 1}
+    assert har.main(["--run-dir", str(run), "--node1-ssh-host", "node1-test"]) == har.EXIT_NODE1_MANUAL
+    assert all(c[0] != "ssh" for c in fakes["launched"])
+
+
+def test_fails_closed_on_a_corrupt_download(world, fakes):
+    run = _run_dir(world, "har_sha")
+    fakes["corrupt_download"] = True
+    latest_before = (run / "latest.json").read_bytes()
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_FETCH
+    assert _events(run)[-1]["reason"] == "state_sha256_mismatch"
+    assert (run / "latest.json").read_bytes() == latest_before and fakes["launched"] == []
+
+
+def test_fails_closed_when_the_pointer_is_not_the_verified_step(world, fakes):
+    run = _run_dir(world, "har_ptr")
+    fakes["pointer"]["step"] = 7
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_FETCH
+    assert _events(run)[-1]["reason"] == "pointer_step_mismatch"
+
+
+def test_fails_closed_when_the_resume_check_fails(world, fakes):
+    run = _run_dir(world, "har_check", data_dir=world["root"] / "cloudfam")  # another manifest: the trainer refuses
+    latest_before = (run / "latest.json").read_bytes()
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_CHECK
+    assert (run / "latest.json").read_bytes() == latest_before and fakes["launched"] == []
+    assert "RESUME CHECK FAILED" in (run / "handback_after_relay.tools.log").read_text(encoding="utf-8")
+
+
+def test_fails_closed_on_a_chain_abort_or_a_failed_job(world, fakes):
+    run = _run_dir(world, "har_abort", chain=_done_chain()[:6] + [{"event": "abort", "burst": 2, "reason": "too_many_poll_errors"}])
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_REFUSED
+    assert _events(run)[-1]["reason"] == "chain_not_clean"
+    run2 = _run_dir(world, "har_job")
+    fakes["stage"] = "ERROR"
+    assert har.main(["--run-dir", str(run2)]) == har.EXIT_REFUSED
+    assert _events(run2)[-1]["reason"] == "job_not_completed"
+    assert not list((run2 / "cloud_relay").glob("handback_download/state/*"))
+
+
+def test_waits_for_the_chain_process_to_exit(world, fakes, monkeypatch):
+    run = _run_dir(world, "har_wait")
+    calls = {"n": 0}
+
+    def procs():
+        calls["n"] += 1
+        return [{"pid": 77, "command_line": "python chain_relay_bursts.py --start-burst 2"}] if calls["n"] < 3 else []
+
+    monkeypatch.setattr(har, "list_processes", procs)
+    assert har.main(["--run-dir", str(run), "--dry-run", "--dry-run-out-root", str(run / "dry")]) == har.EXIT_OK
+    assert calls["n"] >= 3
+
+
+def test_wait_times_out_and_a_vanished_chain_is_refused(world, fakes, monkeypatch):
+    run = _run_dir(world, "har_timeout", chain=_done_chain()[:6])
+    monkeypatch.setattr(har, "list_processes", lambda: [{"pid": 77, "command_line": "python resume_chain_after_burst.py"}])
+    assert har.main(["--run-dir", str(run), "--max-wait-hours", "0"]) == har.EXIT_TIMEOUT
+    run2 = _run_dir(world, "har_gone", chain=_done_chain()[:6])
+    monkeypatch.setattr(har, "list_processes", lambda: [])
+    assert har.main(["--run-dir", str(run2), "--chain-gone-grace-minutes", "0"]) == har.EXIT_REFUSED
+    assert _events(run2)[-1]["reason"] == "chain_process_gone_without_terminal_event"
+
+
+def test_real_run_refuses_while_a_trainer_runs_for_the_run_dir(world, fakes, monkeypatch):
+    run = _run_dir(world, "har_busy")
+    calls = {"n": 0}
+
+    def procs():
+        calls["n"] += 1  # the first call is the chain wait; the trainer shows up before latest.json is touched
+        return [] if calls["n"] == 1 else [{"pid": 99, "command_line": f"python -m orrery.supervise_train --out-dir {run}"}]
+
+    monkeypatch.setattr(har, "list_processes", procs)
+    latest_before = (run / "latest.json").read_bytes()
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_REFUSED
+    assert _events(run)[-1]["reason"] == "trainer_or_supervisor_running"
+    assert (run / "latest.json").read_bytes() == latest_before and fakes["launched"] == []
+
+
+def test_real_run_refuses_when_the_coordinator_repo_lacks_the_handback_code(world, fakes, tmp_path):
+    old_repo = tmp_path / "old_repo"
+    (old_repo / "orrery").mkdir(parents=True)
+    (old_repo / "orrery" / "train_lm.py").write_text("# an older trainer\n", encoding="utf-8")
+    run = _run_dir(world, "har_oldrepo", coord_repo=old_repo)
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_REFUSED
+    assert _events(run)[-1]["reason"] == "coordinator_repo_lacks_handback"
+    assert "download_start" not in _names(run)

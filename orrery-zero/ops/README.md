@@ -25,6 +25,43 @@ python -m orrery.handback_cloud_to_local --run-dir $ORRERY_RUN_DIR     --cloud-s
 - **Without a complete cloud training state:** `--cloud-hf-dir <export> --cloud-tokens N` (weights only, fresh inner optimizer). Alternatively, resume the export directly with `train_lm --resume <export> --resume-global-tokens N` so the LR schedule continues at N.
 - **Guard:** with `cloud_relay/handoff_receipt.json` present, the trainer refuses (exit 78; the supervisor stops) to resume any local state that verified cloud bursts (`chain_log.jsonl` `burst_verified`, mirrored `meta.json`) have trained past. `--ignore-cloud-ahead` overrides it and discards the cloud tokens.
 
+### Unattended: `handback_after_relay.py`
+
+`orrery-zero/ops/handback_after_relay.py` runs the whole hand-back when the relay chain ends. Every step fails closed, and it logs one JSON line per step to `<run_dir>/handback_after_relay.jsonl`. The steps:
+
+1. Wait until `chain_log.jsonl` shows the last burst `job_terminal` COMPLETED + `burst_verified` + `chain_complete`/`budget_complete`, with no chain process alive and HF `inspect_job` agreeing.
+2. Download the checkpoint repo's `latest.json` state and verify its step, size and SHA-256. The repo and namespace come from `active_relay.json`.
+3. Convert into `runs/<new id>`.
+4. Run `check-resume` with the coordinator's own `$Py`/`$Repo`/`$Data`/`$Tok` from `launch_coordinator.ps1`.
+5. Check that no trainer runs and that `latest.json` is unchanged and passes the guard, then back up and point `latest.json`.
+6. Launch `launch_coordinator.ps1` and confirm the first resumed step in `metrics.jsonl`.
+7. Start the Node1 worker over SSH when `--node1-ssh-host` is given and a read-only probe passes. Otherwise it prints the command and exits 8.
+
+```text
+# rehearsal: waits, downloads, converts into <run_dir>/handback_dryrun/<id>, checks; no latest.json change, no launch
+python orrery-zero/ops/handback_after_relay.py --run-dir $ORRERY_RUN_DIR --dry-run
+# the real thing (refuses until launch_coordinator.ps1's $Repo has this branch merged)
+python orrery-zero/ops/handback_after_relay.py --run-dir $ORRERY_RUN_DIR --node1-ssh-host <node1 alias>
+```
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Done |
+| 2 | Refused / chain not clean |
+| 3 | Wait timed out (`--max-wait-hours`, default 18) |
+| 4 | Download or pointer check |
+| 5 | Conversion |
+| 6 | Resume check |
+| 7 | Coordinator launch unconfirmed |
+| 8 | Coordinator up, start the Node1 worker by hand |
+
+Notes:
+
+- `launch_node1_worker.ps1` runs on Node1 itself (its paths are Node1's). Without `--node1-remote-script`, the run directory's copy is sent as an encoded PowerShell command (about 6.4 k characters, under cmd.exe's 8,191 limit).
+- The coordinator launch uses `--prune-parent-states 2`. Once the resumed run has saved two rolling states, the hand-off run's `state.step000012600.pt` is pruned as an ancestor rolling state. Copy it first if the pre-cloud local state must be kept.
+
 ## Known issues (ledger)
 
 | Date | Component | Issue | Status |
@@ -32,4 +69,4 @@ python -m orrery.handback_cloud_to_local --run-dir $ORRERY_RUN_DIR     --cloud-s
 | 2026-12-10 | `dashboard/hf_cloud_bridge.py` snapshot pull | Pulled `hf_step_*` snapshots were labelled with the newest cloud eval at pull time instead of the eval at the checkpoint's own step (e.g. `hf_step_0013426`, cloud step 826, carried the step-1000 eval). | Fixed in the repository (`eval_at_or_before`); the live dashboard keeps the old behaviour until its next restart, and snapshots already pulled keep their old labels. |
 | 2026-12-10 | `dashboard/hf_cloud_bridge.py` snapshot pull | The remote `latest.json` pointer's `tokens_seen` runs ahead of its `step`: `hf_step_0013426` (weights `state/step_000826`) recorded 233,570,304 tokens = 891 × 262,144 (+17.0 M, +0.7 %); `hf_step_0012742` (cloud step 142) recorded 87,293,952 = 333 × 262,144 (+50 M, +2.2 %). The training log's cloud tokens are always exactly cloud_step × 262,144, so `step` (which also names the weight file) is the reliable field. | Fixed in the repository: cloud tokens are now derived from the checkpoint step. Snapshots already pulled keep their old token counts. |
 | 2026-12-10 | `neural_map/extractor.py` | Hard-coded special-token names did not match tokenizer `tok32k_ml_v2` (ids 6-14 wrong names; ids 4, 5 and 15 in the wrong bracket style; ids 20-39 missing). | Fixed: the checkpoint's `tokenizer.json` names take precedence; fallback table corrected. Existing snapshots keep the old labels until re-extracted. |
-| 2026-12-10 | Cloud→local hand-back (`train_lm`, coordinator resume) | No path from the cloud relay back to the local coordinator: the cloud's single-GPU `training_state.pt` is not a coordinator state; a weights-only `--resume <HF export>` restarted the LR schedule (and warmup) at token 0; a supervisor restart (`--resume-state latest`) would silently resume the step-12,600 hand-off state and discard the cloud tokens. | Fixed on this branch (`feat/cloud-handback`): `orrery.handback_cloud_to_local` converter + receipt, `--resume-global-tokens` / `--resume-rewarmup-steps`, cloud-ahead guard (exit 78, `--ignore-cloud-ahead`). Not yet merged; the live coordinator imports another worktree. |
+| 2026-12-10 | Cloud→local hand-back (`train_lm`, coordinator resume) | No path from the cloud relay back to the local coordinator: the cloud's single-GPU `training_state.pt` is not a coordinator state; a weights-only `--resume <HF export>` restarted the LR schedule (and warmup) at token 0; a supervisor restart (`--resume-state latest`) would silently resume the step-12,600 hand-off state and discard the cloud tokens. | Fixed on this branch (`feat/cloud-handback`): `orrery.handback_cloud_to_local` converter + receipt, `--resume-global-tokens` / `--resume-rewarmup-steps`, cloud-ahead guard (exit 78, `--ignore-cloud-ahead`), unattended `handback_after_relay.py`. Not yet merged; the live coordinator imports another worktree. |
