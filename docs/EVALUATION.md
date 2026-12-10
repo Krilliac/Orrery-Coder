@@ -363,6 +363,8 @@ The machine is a 12-core desktop CPU with 12 torch threads.
 | `--quick` (50 rows, 80 problems) | 5 to 7 min | about 72 min | about 25 min | about 2 min |
 | `--full` (238 rows, 1,061 problems) | 24 to 33 min | about 16 h | about 5 to 6 h | about 10 to 15 min (g++ and dotnet builds, `--workers 4`) |
 
+**Threads.** Measured 2026-12-10 with `--plan` on the same desktop: at 4 threads an anchor row takes 17.3 s and greedy decode runs at 8.9 tokens/s; at 8 threads 8.1 to 8.4 s and 7.4 to 8.1 tokens/s. Decode is bound by one token at a time and does not scale with threads; the anchor does. For a many-checkpoint run, several processes with few threads each beat one with many. A one-VM GCP plan, signed-URL launch and cost table: `orrery-zero/ops/gcp/README.md`.
+
 Use `--plan` to measure on another machine or device. **No GPU figure here has been measured.** On a 16 GB
 GPU the anchor should take minutes, and generation is limited by the cost of each step of HF `generate`. Run `--plan
 --device cuda` before you rely on any GPU estimate.

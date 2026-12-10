@@ -192,6 +192,7 @@ def export_state_to_hf_and_gguf(
     export_dir: Path,
     stage_label: str,
     outtype: str = "f16",
+    with_gguf: bool = True,
 ) -> tuple[dict[str, Any], "OrreryForCausalLM", "PreTrainedTokenizerFast"]:
     """Export a training state to ``<export_dir>/hf`` (HF safetensors), a GGUF of ``outtype`` and a runtime note.
 
@@ -201,6 +202,9 @@ def export_state_to_hf_and_gguf(
     as-is (a float32 RMSNorm output meets a BF16 Linear); cast it to one dtype first. ``test_faithful_cpu_pytorch``
     casts it to float32, which holds every exported value exactly. The caller owns ``model`` and should drop it
     after the smoke (about 4 GB of float32 weights at 1B once cast).
+
+    With ``with_gguf=False`` only the HF directory is written: no GGUF and no runtime note, and ``info`` has no
+    ``gguf_*`` or ``runtime_note`` entries (the HF-only quality-baseline export uses this).
     """
     import torch
     from transformers import PreTrainedTokenizerFast
@@ -303,26 +307,26 @@ def export_state_to_hf_and_gguf(
     scrub_release_files(hf_dir)
     copy_remote_code(hf_dir)
 
-    print(f"[export] Exporting GGUF ({outtype}) -> {gguf_path.name}", flush=True)
-    export_orrery_to_gguf(
-        ckpt_dir=hf_dir,
-        out_path=gguf_path,
-        outtype=outtype,
-        model_name=f"Orrery-1B-OptB-{stage_label}",
-        write_modelfile=False,
-    )
-
     attn_vr = bool(getattr(config, "attn_value_residual", False))
     runtime_note = export_dir / "RUNTIME_NOTE.txt"
-    runtime_note.write_text(
-        f"Model: zero-core-1b-gqa ({stage_label})\n"
-        f"GGUF file: {gguf_path.name}\n"
-        f"attn_value_residual: {attn_vr}\n"
-        f"GGUF extension required: {'qwen3.attention.value_residual (Sonder-Inference SI patch 0004)' if attn_vr else 'stock qwen3'}\n"
-        f"Warning: Do NOT load attn_value_residual=True GGUFs into unpatched stock llama.cpp / stock Ollama;\n"
-        f"use Sonder-Inference (`sonder-infer --backend llamacpp`) or HF PyTorch `OrreryForCausalLM`.\n",
-        encoding="utf-8",
-    )
+    if with_gguf:
+        print(f"[export] Exporting GGUF ({outtype}) -> {gguf_path.name}", flush=True)
+        export_orrery_to_gguf(
+            ckpt_dir=hf_dir,
+            out_path=gguf_path,
+            outtype=outtype,
+            model_name=f"Orrery-1B-OptB-{stage_label}",
+            write_modelfile=False,
+        )
+        runtime_note.write_text(
+            f"Model: zero-core-1b-gqa ({stage_label})\n"
+            f"GGUF file: {gguf_path.name}\n"
+            f"attn_value_residual: {attn_vr}\n"
+            f"GGUF extension required: {'qwen3.attention.value_residual (Sonder-Inference SI patch 0004)' if attn_vr else 'stock qwen3'}\n"
+            f"Warning: Do NOT load attn_value_residual=True GGUFs into unpatched stock llama.cpp / stock Ollama;\n"
+            f"use Sonder-Inference (`sonder-infer --backend llamacpp`) or HF PyTorch `OrreryForCausalLM`.\n",
+            encoding="utf-8",
+        )
 
     info = {
         "stage_label": stage_label,
@@ -333,12 +337,15 @@ def export_state_to_hf_and_gguf(
         "global_tokens": global_tokens,
         "attn_value_residual": attn_vr,
         "hf_dir": str(hf_dir),
-        "gguf_path": str(gguf_path),
-        "gguf_bytes": gguf_path.stat().st_size,
-        "gguf_sha256": sha256_file(gguf_path),
-        "runtime_note": str(runtime_note),
         "precision": precision,
     }
+    if with_gguf:
+        info.update({
+            "gguf_path": str(gguf_path),
+            "gguf_bytes": gguf_path.stat().st_size,
+            "gguf_sha256": sha256_file(gguf_path),
+            "runtime_note": str(runtime_note),
+        })
     return info, model, tok
 
 
