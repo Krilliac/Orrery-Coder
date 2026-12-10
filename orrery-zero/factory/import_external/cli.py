@@ -36,8 +36,20 @@ def default_imports_root() -> Path:
     return resolve_work_root(REPO_ROOT) / "corpus_imports"
 
 
-def make_adapter(spec: Any, input_path: Path):
+INPUT_LAYOUTS = ("default", "file_rows")
+
+
+def make_adapter(spec: Any, input_path: Path, layout: str = "default"):
+    """The adapter of ``spec`` over ``input_path``. ``layout`` ``file_rows`` selects the prefiltered one-row-per-file
+    reader of Stack v3 (``StackV3FileRowsAdapter``); no other source has a second layout."""
     n = spec.name
+    if layout not in INPUT_LAYOUTS:
+        raise SpecError(f"unknown input layout {layout!r}")
+    if layout == "file_rows":
+        if n != "stack_v3_train_fresh":
+            raise SpecError(f"input layout file_rows exists only for stack_v3_train_fresh, not {n!r}")
+        from .adapters.stack_v3_train import StackV3FileRowsAdapter
+        return StackV3FileRowsAdapter(input_path, name=n, config=spec.adapter_config, languages=spec.languages)
     if n == "opc_annealing_human":
         from .adapters.opc_annealing_human import OpcAnnealingHumanAdapter
         return OpcAnnealingHumanAdapter(input_path)
@@ -86,10 +98,29 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--v4-raw", type=Path, required=True)
     p.add_argument("--sample-per-lang", type=int, default=2000)
     p.add_argument("--out", type=Path, default=CONFIG_DIR / "language_policy.json")
-    for name in ("run", "canary"):
+    for name in ("run", "canary", "gate-shards", "merge-shards"):
         p = sub.add_parser(name)
         p.add_argument("--source", required=True)
-        p.add_argument("--input", type=Path, required=True)
+        if name in ("run", "canary"):
+            p.add_argument("--input", type=Path, required=True)
+        elif name == "gate-shards":
+            p.add_argument("--inputs-root", type=Path, required=True,
+                           help="one sub-directory per input file, each holding exactly that file")
+            p.add_argument("--work", type=Path, required=True,
+                           help="per-task journal and output: <work>/<file dir>.u<first>-<last>/out")
+            p.add_argument("--code-commit", default="", help="commit of the code that gates: recorded in every shard.json")
+            p.add_argument("--worker", type=int, default=0, help="this worker's index (static size-balanced partition)")
+            p.add_argument("--workers", type=int, default=1)
+            p.add_argument("--task-rows", type=int, default=20000,
+                           help="split an input file into tasks of contiguous row groups of at most this many rows")
+        else:
+            p.add_argument("--code-commit", default="", help="refuse a shard that was gated by a different commit")
+            p.add_argument("--shards-root", type=Path, required=True, help="<shards-root>/<shard>/{shard.json,DONE,...}")
+            p.add_argument("--shard-list", type=Path, required=True,
+                           help="every shard name the family must contain, one per line (all must be complete)")
+            p.add_argument("--merge-work", type=Path, required=True, help="scratch for the merged journal (removed after publication)")
+        p.add_argument("--input-layout", choices=INPUT_LAYOUTS, default="default",
+                       help="file_rows: Stack v3 after the Stage 2 prefilter (one parquet row per file)")
         p.add_argument("--revision", required=True)
         p.add_argument("--v4-index", type=Path, required=True,
                        help="v4 index built by build-v4-index (exact dedup, held-out and near-duplicate protection need it)")
@@ -171,43 +202,10 @@ def powershell_grammar_needed(language_policy: dict[str, Any], spec: Any = None)
 
 
 def _cmd_run(a: argparse.Namespace) -> int:
-    spec = load_source(SOURCES_DIR / f"{a.source}.json", revision=a.revision)
-    try:
-        freeze = json.loads(a.eval_freeze.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise EvalFreezeError(f"eval freeze file unreadable: {a.eval_freeze}: {exc}") from exc
-    unavailable = freeze.get("unavailable") or {}
-    if unavailable:  # a missing eval is a recorded decision: always shown, and the run needs an explicit acknowledgement
-        print(f"eval freeze lists {len(unavailable)} unavailable eval(s):", file=sys.stderr)
-        for key, reason in sorted(unavailable.items()):
-            print(f"  unavailable {key}: {reason}", file=sys.stderr)
-        if not a.ack_unavailable:
-            raise EvalFreezeError(f"the eval freeze has {len(unavailable)} unavailable eval(s) (listed above): decontamination "
-                                  f"would run without them; pass --ack-unavailable to accept that")
-    stand_in = dict(freeze.get("stand_in") or {})
-    if stand_in:
-        print(f"NON-CANONICAL EVAL FREEZE: stand-in eval file(s): {json.dumps(stand_in, sort_keys=True)}", file=sys.stderr)
-        if a.cmd == "run" and not a.accept_stand_in_freeze:
-            raise EvalFreezeError("the eval freeze holds stand-in eval file(s) (listed above), so decontamination is not proven "
-                                  "canonical; pass --accept-stand-in-freeze to publish a run marked NON-CANONICAL EVAL FREEZE")
-    cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
-    # PowerShell is checked by tree-sitter-pwsh (never the pwsh worker). When the effective mode is stricter than tag_only,
-    # a missing grammar package is an error naming it, not a skipped check. tag_only (the shipped default) tags without it.
-    need_ps = powershell_grammar_needed(cfg.language_policy, spec)
-    parsers = ParserRegistry().with_tree_sitter(require=("powershell",) if need_ps else ())
-    suite = DeconSuite.from_freeze(freeze, a.eval_registry, parsers=parsers)  # verifies the freeze, fails closed
-    v4 = V4Index(a.v4_index)
-    acks = {}
-    for item in a.ack_anomaly:
-        g, _, why = item.partition("=")
-        if not g or not why:
-            raise SpecError(f"--ack-anomaly needs GATE=REASON, got {item!r}")
-        acks[g] = why
-    out_root = a.out or default_imports_root()
-    opts = RunOptions(seed=a.seed, sample_rows=a.sample_rows, sample_rate=a.sample_rate, max_rows=a.max_rows, ack=acks,
-                      against_family=list(a.against_family), v4_index=v4, decon=suite, parsers=parsers,
-                      eval_freeze_sha256=freeze["eval_freeze_sha256"], stand_in_freeze=stand_in)
-    job = Job(spec, make_adapter(spec, a.input), out_root)
+    spec, cfg, opts, out_root = _prepare_run(a)
+    if a.cmd in ("gate-shards", "merge-shards"):
+        return _cmd_sharded(a, spec, cfg, opts, out_root)
+    job = Job(spec, make_adapter(spec, a.input, a.input_layout), out_root)
     if a.cmd == "canary":
         from .canary import CanaryUnavailable, run_canaries
         from .pipeline import build_chain
@@ -226,6 +224,98 @@ def _cmd_run(a: argparse.Namespace) -> int:
         print(f"adapter stats: {json.dumps(stats, sort_keys=True)}", file=sys.stderr)
     print(res.message or f"published {[str(p) for p in res.published]}")
     return res.exit_code
+
+
+def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOptions, out_root: Path) -> int:
+    """gate-shards: Phase A of this worker's shards. merge-shards: the global Phase B / C over every shard output."""
+    from .canary import CanaryUnavailable, run_canaries
+    from .pipeline import build_chain
+    from .runner import build_canaries, make_context
+    from .sharded import GateSetup, ShardError, assign, gate_shard, merge_shards, plan_tasks, task_name
+    layout_adapter = make_adapter(spec, Path(a.shards_root if a.cmd == "merge-shards" else a.inputs_root) / "_none_",
+                                  a.input_layout)
+    chain = build_chain(cfg, path_blocklist=getattr(layout_adapter, "path_blocklist", ()))
+    job = Job(spec, layout_adapter, out_root)
+    try:
+        canaries = run_canaries(chain, make_context(job, cfg, opts), build_canaries(spec, opts))
+    except CanaryUnavailable as exc:
+        print(f"error: protections cannot be proven: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    from .minhash import DEFAULT_SEED, MinHasher
+    hasher = opts.v4_index.hasher if opts.v4_index else MinHasher(DEFAULT_SEED)  # as run_import
+    setup = GateSetup(spec=spec, cfg=cfg, opts=opts, chain=chain, hasher=hasher, canary_report=canaries,
+                        code_commit=a.code_commit)
+
+    def log(msg: str) -> None:
+        print(msg, file=sys.stderr, flush=True)
+
+    if a.cmd == "merge-shards":
+        names = [ln.strip() for ln in a.shard_list.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        res = merge_shards(setup, layout_adapter, a.shards_root, names, out_root, a.merge_work, log=log)
+        print(res.message or f"published {[str(p) for p in res.published]}")
+        return res.exit_code
+    def factory(d: Path) -> Any:
+        return make_adapter(spec, d, a.input_layout)
+
+    tasks: dict[str, tuple[str, list[str], int]] = {}  # task name -> (input dir name, units, rows)
+    for d in sorted(p for p in a.inputs_root.iterdir() if p.is_dir()):
+        for units, rows in plan_tasks(factory(d), a.task_rows):
+            tasks[task_name(d.name, units)] = (d.name, units, rows)
+    mine = assign({n: t[2] for n, t in tasks.items()}, a.worker, a.workers)
+    log(f"worker {a.worker}/{a.workers}: {len(mine)} of {len(tasks)} tasks, {sum(tasks[n][2] for n in mine)} rows")
+    failed = []
+    for name in mine:  # one failed task never stops the others; it stays without DONE and the merge refuses it
+        d, units, _rows = tasks[name]
+        try:
+            gate_shard(setup, factory, a.inputs_root / d, a.work / name, units=units, log=log)
+        except (ShardError, SchemaError, StateError, OSError, ValueError) as exc:
+            failed.append(name)
+            print(f"error: {name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    if failed:
+        print(f"{len(failed)} task(s) failed: {failed[:10]}", file=sys.stderr)
+        return EXIT_USAGE
+    return EXIT_OK
+
+
+def _prepare_run(a: argparse.Namespace) -> tuple[Any, GateConfig, RunOptions, Path]:
+    """Source, gate configuration and options of a run (shared by run, canary, gate-shards and merge-shards): verifies
+    the eval freeze (stand-in and unavailable evals need their flags), loads the v4 index and the decon suite."""
+    spec = load_source(SOURCES_DIR / f"{a.source}.json", revision=a.revision)
+    try:
+        freeze = json.loads(a.eval_freeze.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise EvalFreezeError(f"eval freeze file unreadable: {a.eval_freeze}: {exc}") from exc
+    unavailable = freeze.get("unavailable") or {}
+    if unavailable:  # a missing eval is a recorded decision: always shown, and the run needs an explicit acknowledgement
+        print(f"eval freeze lists {len(unavailable)} unavailable eval(s):", file=sys.stderr)
+        for key, reason in sorted(unavailable.items()):
+            print(f"  unavailable {key}: {reason}", file=sys.stderr)
+        if not a.ack_unavailable:
+            raise EvalFreezeError(f"the eval freeze has {len(unavailable)} unavailable eval(s) (listed above): decontamination "
+                                  f"would run without them; pass --ack-unavailable to accept that")
+    stand_in = dict(freeze.get("stand_in") or {})
+    if stand_in:
+        print(f"NON-CANONICAL EVAL FREEZE: stand-in eval file(s): {json.dumps(stand_in, sort_keys=True)}", file=sys.stderr)
+        if a.cmd in ("run", "gate-shards", "merge-shards") and not a.accept_stand_in_freeze:
+            raise EvalFreezeError("the eval freeze holds stand-in eval file(s) (listed above), so decontamination is not proven "
+                                  "canonical; pass --accept-stand-in-freeze to publish a run marked NON-CANONICAL EVAL FREEZE")
+    cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
+    # PowerShell is checked by tree-sitter-pwsh (never the pwsh worker). When the effective mode is stricter than tag_only,
+    # a missing grammar package is an error naming it, not a skipped check. tag_only (the shipped default) tags without it.
+    need_ps = powershell_grammar_needed(cfg.language_policy, spec)
+    parsers = ParserRegistry().with_tree_sitter(require=("powershell",) if need_ps else ())
+    suite = DeconSuite.from_freeze(freeze, a.eval_registry, parsers=parsers)  # verifies the freeze, fails closed
+    v4 = V4Index(a.v4_index)
+    acks = {}
+    for item in a.ack_anomaly:
+        g, _, why = item.partition("=")
+        if not g or not why:
+            raise SpecError(f"--ack-anomaly needs GATE=REASON, got {item!r}")
+        acks[g] = why
+    opts = RunOptions(seed=a.seed, sample_rows=a.sample_rows, sample_rate=a.sample_rate, max_rows=a.max_rows, ack=acks,
+                      against_family=list(a.against_family), v4_index=v4, decon=suite, parsers=parsers,
+                      eval_freeze_sha256=freeze["eval_freeze_sha256"], stand_in_freeze=stand_in)
+    return spec, cfg, opts, (a.out or default_imports_root())
 
 
 def _refuse_stand_in_family(family: Path, accepted: bool) -> None:
@@ -274,7 +364,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cur["calibrated_from"] = {"v4_raw": a.v4_raw.name, "sample_per_lang": a.sample_per_lang, "rates": cal["rates"]}
             reuse.atomic_write_json(a.out, cur)
             print(json.dumps(cal["parse"], sort_keys=True))
-        elif a.cmd in ("run", "canary"):
+        elif a.cmd in ("run", "canary", "gate-shards", "merge-shards"):
             return _cmd_run(a)
         elif a.cmd == "docs-revision":
             from .adapters.docs_repos import docs_manifest_revision, parse_repos
