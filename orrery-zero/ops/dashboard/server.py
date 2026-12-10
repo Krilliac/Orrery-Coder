@@ -793,6 +793,8 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
             with self._lock:
                 self._proc_cache["ts"] = 0.0
             if action == "stop":
+                if not pids:
+                    return {"ok": True, "message": "No coordinator processes found for this run; nothing to stop."}
                 return {"ok": True, "message": "Stopped Main RTX 5070 Ti Coordinator processes cleanly."}
             time.sleep(3.0)
 
@@ -1392,7 +1394,7 @@ def main() -> int:
 
     state = CommandCenterState(run_dir=args.run_dir.resolve(), port=args.port)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state))
-    print(f"ORRERY_DASHBOARD_READY http://127.0.0.1:{args.port} (run_dir={args.run_dir})", flush=True)
+    print(f"ORRERY_DASHBOARD_READY http://127.0.0.1:{args.port} (run_dir={state.run_dir})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
