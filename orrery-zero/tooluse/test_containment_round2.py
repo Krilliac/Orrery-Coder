@@ -198,6 +198,7 @@ def test_cleanup_does_not_close_pipe_owned_by_live_reader(monkeypatch, tmp_path,
         io.BytesIO.close(proc.stderr)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="process_containment builds Win32 Job Object structures (ctypes.wintypes) only on Windows")
 @pytest.mark.parametrize("api", ["SetInformationJobObject", "AssignProcessToJobObject"])
 def test_later_job_api_exception_closes_every_created_handle(monkeypatch, api):
     created, closed = [], []

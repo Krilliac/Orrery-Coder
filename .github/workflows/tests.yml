@@ -88,6 +88,13 @@ jobs:
           python -m pip install "pip==${PIP_VERSION}"
           python -m pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements-ci.txt
+      - name: Use a long-named temp folder on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        # The default TEMP is an 8.3 name (RUNNER~1) that differs from the resolved spelling pytest and the code use.
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Show shard
         shell: bash
         run: |

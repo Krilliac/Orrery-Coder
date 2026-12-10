@@ -168,7 +168,13 @@ def _norm_cmd(text: str) -> str:
 
 def _run_dir_regex(run_dir: Path) -> "re.Pattern[str]":
     """Regex matching the normalised run dir only at a path boundary (not as a prefix of a sibling dir)."""
-    rd = _norm_cmd(str(Path(run_dir).resolve())).rstrip("/")
+    text = str(run_dir)
+    if os.name != "nt" and re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", text):
+        # A Windows path named on a non-Windows host (the process list was read elsewhere): Path.resolve would prefix the cwd.
+        resolved = text
+    else:
+        resolved = str(Path(run_dir).resolve())
+    rd = _norm_cmd(resolved).rstrip("/")
     return re.compile(re.escape(rd) + r"(?=[/\s'\"]|$)")
 
 

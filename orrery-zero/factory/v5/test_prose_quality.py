@@ -14,7 +14,7 @@ from v5 import prose_quality as pq  # noqa: E402
 from v5.licence_v5 import LicencePolicyV5, normalize_licence  # noqa: E402
 
 CFG = pq.ProseConfig.load()
-SHARED_V4_POLICY_SHA256 = "f842c97c0fb762e6696eeb80a3ad5df744b29b65dd92c43fd87f51ead273df52"  # LF-normalised
+SHARED_V4_POLICY_SHA256 = "90bbdf1d231134728afeaf592b965231a40d0a1212219d88fd48c584cf787224"  # of the file with LF line endings
 
 SENT = ("The river runs to the sea and the people that live there have a quiet town with a market. ")
 
@@ -376,7 +376,7 @@ def test_shared_v4_policy_unchanged():
     shared = json.loads((FACTORY / "import_external" / "config" / "licence_policy.json").read_text(encoding="utf-8"))
     import hashlib
     raw = (FACTORY / "import_external" / "config" / "licence_policy.json").read_bytes()
-    assert hashlib.sha256(raw.replace(b"\n\n", b"\n")).hexdigest() == SHARED_V4_POLICY_SHA256
+    assert hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest() == SHARED_V4_POLICY_SHA256
     assert "share_alike_text" not in shared["classes"]
     from import_external.licence import LicencePolicy
     assert LicencePolicy.classify_loose("CC BY-SA") == "copyleft"

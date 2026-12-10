@@ -1,5 +1,6 @@
 """Cheap injected actors exercise training receipts; these are not model results."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -63,6 +64,7 @@ class LearningTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 run_cycle(scripted_success_actor, out, model_identity=FAKE_IDENTITY)
 
+    @unittest.skipUnless(os.name == "nt", "the scenario rotation includes the powershell dialect, which workspace_tools runs only through the pinned Windows PowerShell path")
     def test_self_asserted_success_does_not_pass_and_correction_is_replayed(self):
         actor = lambda messages: wire(action("final", answer="All done, all tests passed.", confidence="high"))
         with tempfile.TemporaryDirectory() as temp:

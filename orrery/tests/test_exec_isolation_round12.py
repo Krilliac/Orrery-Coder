@@ -188,6 +188,8 @@ def hook_listing(monkeypatch, before, after=None) -> None:
     real = os.scandir
 
     def scandir(path="."):
+        if isinstance(path, int):  # shutil.rmtree on POSIX lists through a directory descriptor, not a name
+            return real(path)
         here = Path(os.fspath(path))
         before(here)
         with real(path) as it:
