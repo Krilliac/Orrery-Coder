@@ -621,8 +621,9 @@ def quantize_blockwise_int8(
     padded = flat if rem == 0 else torch.cat([flat, flat.new_zeros(bs - rem)], dim=0)
     blocks = padded.view(-1, bs)
     amax = blocks.abs().amax(dim=-1)
-    safe = torch.isfinite(amax) & (amax > 0.0)
-    scale = torch.where(safe, amax / 127.0, torch.ones_like(amax))
+    raw_scale = amax / 127.0
+    safe = torch.isfinite(raw_scale) & (raw_scale > 0.0)
+    scale = torch.where(safe, raw_scale, torch.ones_like(amax))
     scaled = torch.nan_to_num(blocks / scale.unsqueeze(-1), nan=0.0, posinf=127.0, neginf=-127.0)
     q_blocks = torch.clamp(torch.round(scaled), -127, 127).to(torch.int8)
     q = q_blocks.reshape(-1)[:numel].reshape(tensor.shape).contiguous()
@@ -926,8 +927,8 @@ def _plain(value: Any) -> Any:
 
 
 def _install_state_tensor(src: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    """``src`` on ``device`` as ``dtype``, owned by the optimizer: copied only if ``.to`` did not already copy."""
-    t = src.to(device=device, dtype=dtype)
+    """``src`` on ``device`` as ``dtype``, contiguous and owned by the optimizer."""
+    t = src.to(device=device, dtype=dtype).contiguous()
     return t.clone() if t is src else t
 
 
@@ -1874,7 +1875,7 @@ class HybridMuonAdamW(Optimizer):
             if "momentum_buffer_int8" not in st:
                 self._init_int8_momentum_state(st, p)
             bs = int(st.get("momentum_buffer_block_size", self.int8_block_size))
-            q_flat = st["momentum_buffer_int8"].reshape(-1)
+            q_flat = st["momentum_buffer_int8"].view(-1)
             scales = st["momentum_buffer_scales"]
             total = q_flat.numel()
             n_cols = int(p.shape[1])

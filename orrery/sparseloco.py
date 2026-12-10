@@ -1235,9 +1235,9 @@ def iter_unpack_v2_delta(
 
 @torch.no_grad()
 def damp_optimizer_first_moments(optimizer: Any, factor: float) -> int:
-    """Scale first-moment buffers (``momentum_buffer``, ``exp_avg``) by ``factor`` while preserving second moments.
+    """Scale first-moment buffers (``momentum_buffer``, ``exp_avg``, and INT8 Muon state) by ``factor`` while preserving second moments.
 
-    ``normuon_v`` and ``exp_avg_sq`` are left completely intact. No-op when ``factor == 1.0``.
+    ``normuon_v``, ``samuon_v``, and ``exp_avg_sq`` are left completely intact. No-op when ``factor == 1.0``.
     """
     f = float(factor)
     if not (0.0 <= f <= 1.0):
@@ -1259,6 +1259,37 @@ def damp_optimizer_first_moments(optimizer: Any, factor: float) -> int:
                 else:
                     buf.mul_(f)
                 count += 1
+        q_int8 = st.get("momentum_buffer_int8")
+        scales = st.get("momentum_buffer_scales")
+        if isinstance(q_int8, torch.Tensor) and isinstance(scales, torch.Tensor) and scales.is_floating_point():
+            if f == 0.0:
+                q_int8.zero_()
+                scales.fill_(1.0)
+            else:
+                scales.mul_(f)
+                bad = (~torch.isfinite(scales)) | (scales <= 0.0)
+                if bool(bad.any().item()):
+                    bs = max(1, int(st.get("momentum_buffer_block_size", 2048)))
+                    numel = q_int8.numel()
+                    if numel > 0:
+                        bad_blocks = torch.nonzero(bad, as_tuple=False).reshape(-1).tolist()
+                        if q_int8.is_contiguous():
+                            q_flat = q_int8.view(-1)
+                            for b_idx in bad_blocks:
+                                lo = b_idx * bs
+                                hi = min(numel, (b_idx + 1) * bs)
+                                if lo < hi:
+                                    q_flat[lo:hi].zero_()
+                        else:
+                            q_flat = q_int8.reshape(-1).contiguous()
+                            for b_idx in bad_blocks:
+                                lo = b_idx * bs
+                                hi = min(numel, (b_idx + 1) * bs)
+                                if lo < hi:
+                                    q_flat[lo:hi].zero_()
+                            q_int8.copy_(q_flat.view(q_int8.shape))
+                    scales.masked_fill_(bad, 1.0)
+            count += 1
     return count
 
 

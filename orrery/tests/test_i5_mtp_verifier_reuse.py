@@ -288,3 +288,11 @@ def test_generate_mtp_speculative_handles_zero_budget_and_no_mtp_heads():
     hf_ref = model.generate(prompt, max_new_tokens=6, do_sample=False, use_cache=True)
     got, stats = generate_mtp_speculative(model, prompt, max_new_tokens=6, return_stats=True)
     assert torch.equal(got, hf_ref) and stats["generated_tokens"] == 6 and stats["target_forwards"] == 6
+
+
+def test_speculative_mtp_step_rejects_batch_gt_1():
+    cfg = _tiny_cfg()
+    model = _make_sensitive_model(cfg, seed=61)
+    bad_prefix = torch.randint(3, 120, (2, 8))
+    with pytest.raises(ValueError, match="requires shape"):
+        speculative_mtp_step(model, bad_prefix, None, eos_token_id=2)

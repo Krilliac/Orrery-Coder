@@ -305,3 +305,155 @@ def test_convert_to_ocp_fp8_linear_opt_in_default_false_and_compile_safe(monkeyp
     assert torch.isfinite(y_warm).all()
     # Stats were NOT mutated inside torch.compiler.is_compiling() during trace/compile.
     assert lp.get_ocp_fp8_weight_scale_cache_stats(m_cached)["misses"] == stats_before["misses"]
+
+
+@pytest.mark.parametrize("recipe", ["tensorwise", "rowwise"])
+def test_torch_compile_multistep_multi_microbatch_hits_cache_with_zero_recompiles_and_no_weight_amax(
+    recipe: str, monkeypatch
+):
+    monkeypatch.setattr(lp, "_can_use_hardware_fp8", lambda x, w: True)
+    monkeypatch.setattr(lp, "_call_scaled_mm", _fake_scaled_mm)
+
+    torch.manual_seed(203)
+    base = nn.Linear(32, 48, bias=True, dtype=torch.bfloat16)
+    m_compiled = nn.Sequential(
+        lp.OrreryFP8Linear.from_linear(copy.deepcopy(base), recipe=recipe, cache_weight_scales=True)
+    )
+    m_uncached = nn.Sequential(
+        lp.OrreryFP8Linear.from_linear(copy.deepcopy(base), recipe=recipe, cache_weight_scales=False)
+    )
+
+    def _count_fx_amax(gm: torch.fx.GraphModule) -> int:
+        return sum(1 for node in gm.graph.nodes if "amax" in str(node.target))
+
+    def _compile_with_spy(mod: nn.Module):
+        compiled_graphs: list[int] = []
+
+        def _backend(gm, example_inputs):
+            fwd_amax = _count_fx_amax(gm.fwd_body_0) if hasattr(gm, "fwd_body_0") else _count_fx_amax(gm)
+            compiled_graphs.append(fwd_amax)
+            return torch._dynamo.backends.debugging.aot_eager(gm, example_inputs)
+
+        return torch.compile(mod, backend=_backend, dynamic=False), compiled_graphs
+
+    torch._dynamo.reset()
+    uncached_compiled, uncached_graphs = _compile_with_spy(m_uncached)
+    y_u0 = uncached_compiled(torch.randn(2, 16, 32, dtype=torch.bfloat16))
+    y_u0.sum().backward()
+    assert len(uncached_graphs) == 1
+    assert uncached_graphs[0] == 2  # both activation x and weight w compute amax
+
+    torch._dynamo.reset()
+    compiled_mod, cached_graphs = _compile_with_spy(m_compiled)
+    opt_c = torch.optim.SGD(m_compiled.parameters(), lr=0.05)
+    opt_u = torch.optim.SGD(m_uncached.parameters(), lr=0.05)
+
+    for step in range(4):
+        lp.refresh_ocp_fp8_weight_scales(m_compiled)
+        opt_c.zero_grad(set_to_none=True)
+        opt_u.zero_grad(set_to_none=True)
+        for mb in range(4):
+            x_mb = torch.randn(2, 16, 32, dtype=torch.bfloat16)
+            xc = x_mb.clone().requires_grad_(True)
+            xu = x_mb.clone().requires_grad_(True)
+            yc = compiled_mod(xc)
+            yu = m_uncached(xu)
+            assert torch.equal(yc, yu), f"{recipe} step={step} mb={mb} forward mismatch"
+            g_out = torch.randn_like(yc)
+            yc.backward(g_out)
+            yu.backward(g_out)
+            assert xc.grad is not None and xu.grad is not None
+            assert torch.equal(xc.grad, xu.grad), f"{recipe} step={step} mb={mb} dx mismatch"
+        assert torch.equal(m_compiled[0].weight.grad, m_uncached[0].weight.grad)
+        assert torch.equal(m_compiled[0].bias.grad, m_uncached[0].bias.grad)
+        opt_c.step()
+        opt_u.step()
+        lp.bump_ocp_fp8_weight_generation(m_compiled)
+
+    # Compiled BEFORE step 0, refreshed in-place via .copy_() outside the graph:
+    # exactly 1 compilation total and ONLY 1 amax in fwd_body_0 (activation only, never weight!).
+    assert len(cached_graphs) == 1, f"unexpected Dynamo recompilations: {cached_graphs}"
+    assert cached_graphs[0] == 1, f"expected 1 amax (activation only), got {cached_graphs}"
+
+
+@pytest.mark.parametrize("recipe", ["tensorwise", "rowwise"])
+def test_load_state_dict_inplace_mutation_and_sync_invalidation(recipe: str, monkeypatch):
+    monkeypatch.setattr(lp, "_can_use_hardware_fp8", lambda x, w: True)
+    monkeypatch.setattr(lp, "_call_scaled_mm", _fake_scaled_mm)
+
+    torch.manual_seed(307)
+    mod = lp.OrreryFP8Linear(32, 48, bias=True, recipe=recipe, cache_weight_scales=True, dtype=torch.bfloat16)
+    # state_dict compatibility: non-persistent scale buffers are never persisted.
+    assert set(mod.state_dict().keys()) == {"weight", "bias"}
+
+    # Casting module dtype keeps non-persistent scale buffers in float32.
+    mod.to(torch.bfloat16)
+    assert mod._fp8_sw_buf.dtype == torch.float32 and mod._fp8_inv_sw_buf.dtype == torch.float32
+
+    torch._dynamo.reset()
+    compiled = torch.compile(mod, backend="aot_eager", dynamic=False)
+    x = torch.randn(2, 16, 32, dtype=torch.bfloat16)
+
+    sw_before = mod.compute_or_get_weight_scale().clone()
+    y_before = compiled(x)
+
+    # 1. load_state_dict with 10x scaled weights invalidates cache AND updates compiled buffers!
+    new_w = mod.weight.detach() * 10.0
+    mod.load_state_dict({"weight": new_w}, strict=False)
+    assert mod._cached_sw is None
+    sw_after_load = mod.compute_or_get_weight_scale()
+    expected_sw = lp._compute_fp8_weight_scale(new_w, recipe, lp.OCP_FP8_FWD_DTYPE, lp.OCP_E4M3_MAX)[0]
+    assert torch.allclose(sw_after_load, sw_before * 10.0, rtol=1e-2)
+    assert torch.equal(sw_after_load, expected_sw)
+    assert torch.equal(mod._fp8_sw_buf, expected_sw)
+
+    y_after_load = compiled(x)
+    ref_uncached = lp.OrreryFP8Linear.from_linear(
+        nn.Linear(32, 48, bias=True, dtype=torch.bfloat16), recipe=recipe, cache_weight_scales=False
+    )
+    ref_uncached.load_state_dict(mod.state_dict())
+    assert torch.equal(y_after_load, ref_uncached(x))
+    assert not torch.equal(y_after_load, y_before)
+
+    # 2. Untracked in-place weight mutation is caught eagerly by weight._version in make_key.
+    with torch.no_grad():
+        mod.weight.mul_(0.25)
+    sw_after_inplace = mod.compute_or_get_weight_scale()
+    expected_inplace = lp._compute_fp8_weight_scale(mod.weight, recipe, lp.OCP_FP8_FWD_DTYPE, lp.OCP_E4M3_MAX)[0]
+    assert torch.equal(sw_after_inplace, expected_inplace)
+    assert torch.equal(mod._fp8_sw_buf, expected_inplace)
+
+    # 3. Simulated SparseLoCo pull / sync after a skipped step via load_clean_model_state_dict + refresh.
+    from orrery.checkpointing import load_clean_model_state_dict
+
+    wrapper = nn.Sequential(mod)
+    pulled_w = mod.weight.detach() * 6.0
+    load_clean_model_state_dict(wrapper, {"0.weight": pulled_w, "0.bias": mod.bias.detach()}, strict=True)
+    lp.bump_ocp_fp8_weight_generation(wrapper)
+    lp.refresh_ocp_fp8_weight_scales(wrapper)
+    expected_pulled = lp._compute_fp8_weight_scale(pulled_w, recipe, lp.OCP_FP8_FWD_DTYPE, lp.OCP_E4M3_MAX)[0]
+    assert torch.equal(mod._fp8_sw_buf, expected_pulled)
+
+    # 4. Compiled post-step eval immediately after optimizer.step + bump + refresh has 0 drift vs uncached.
+    opt = torch.optim.SGD([mod.weight, mod.bias], lr=1.0)
+    opt.zero_grad(set_to_none=True)
+    y_step = compiled(x)
+    y_step.sum().backward()
+    opt.step()
+    lp.bump_ocp_fp8_weight_generation(wrapper)
+    lp.refresh_ocp_fp8_weight_scales(wrapper)
+    ref_post = lp.OrreryFP8Linear.from_linear(
+        nn.Linear(32, 48, bias=True, dtype=torch.bfloat16), recipe=recipe, cache_weight_scales=False
+    )
+    ref_post.load_state_dict(mod.state_dict())
+    with torch.no_grad():
+        assert torch.equal(compiled(x), ref_post(x))
+
+    # 5. Materializing a meta OrreryFP8Linear via .to_empty() succeeds without meta-copy errors.
+    meta_mod = lp.OrreryFP8Linear(32, 48, bias=False, recipe=recipe, cache_weight_scales=True, device="meta")
+    real_mod = meta_mod.to_empty(device="cpu")
+    with torch.no_grad():
+        real_mod.weight.normal_(0.0, 0.02)
+    lp.refresh_ocp_fp8_weight_scales(real_mod)
+    assert real_mod._fp8_sw_buf.device.type == "cpu" and real_mod._fp8_sw_buf.dtype == torch.float32
+    assert torch.isfinite(real_mod._fp8_sw_buf).all()

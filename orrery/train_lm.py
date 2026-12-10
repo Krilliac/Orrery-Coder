@@ -3713,6 +3713,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 ("--lm-head-lr-mult", opts["lm_head_lr_mult"] != 1.0),
                 ("--sr-bf16-weights", lp_opts["sr_bf16_weights"]),
                 ("--samuon-rho", lp_opts["samuon_rho"] > 0.0),
+                ("--muon-int8-block-size", int(getattr(args, "muon_int8_block_size", 2048)) != 2048),
             )
             if on
         ]
@@ -4661,7 +4662,8 @@ def _main_body(
     )
     ocp_fp8_converted = 0
     ocp_fp8_currently_enabled = False
-    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = None
+    cache_w_scales = False
+    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = refresh_ocp_fp8_weight_scales = None
     sr_bf16_report: dict[str, Any] | None = None
 
     fp8_converted = 0
@@ -4673,6 +4675,7 @@ def _main_body(
             convert_to_ocp_fp8_linear,
             ocp_fp8_should_decay,
             ocp_fp8_should_decay_tokens,
+            refresh_ocp_fp8_weight_scales,
             set_ocp_fp8_enabled,
         )
 
@@ -4722,6 +4725,15 @@ def _main_body(
             f"fp32_guards_ok={sr_bf16_report['fp32_guards_ok']})",
             flush=True,
         )
+    def _sync_ocp_fp8_weight_scales(*, bump: bool = True) -> None:
+        if ocp_fp8_converted <= 0:
+            return
+        if bump and bump_ocp_fp8_weight_generation is not None:
+            bump_ocp_fp8_weight_generation(model)
+        if refresh_ocp_fp8_weight_scales is not None and cache_w_scales and ocp_fp8_currently_enabled:
+            refresh_ocp_fp8_weight_scales(model)
+
+    _sync_ocp_fp8_weight_scales(bump=False)
     fp8_active = (fp8_converted > 0) or (ocp_fp8_converted > 0)
     if args.fp8:
         print(f"TorchAO FP8 active: {fp8_converted > 0} ({fp8_converted} modules converted)", flush=True)
@@ -5333,8 +5345,7 @@ def _main_body(
                 f"step={start_step}, tokens_seen={tokens_seen:,}",
                 flush=True,
             )
-            if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
-                bump_ocp_fp8_weight_generation(model)
+            _sync_ocp_fp8_weight_scales(bump=True)
             if (
                 getattr(args, "diloco_role", None) is None
                 and ocp_fp8_converted > 0
@@ -5389,9 +5400,14 @@ def _main_body(
                         flush=True,
                     )
             else:
+                snoo_state_label = (
+                    "bf16"
+                    if snoo._state_dtype == torch.bfloat16
+                    else ("fp32" if snoo._state_dtype == torch.float32 else str(snoo._state_dtype))
+                )
                 print(
                     f"SNOO outer Nesterov enabled (every={snoo.every}, lr={snoo.outer_lr}, "
-                    f"momentum={snoo.outer_momentum}, state_dtype={optim_opts['optim_state_dtype']}, offload=cpu)",
+                    f"momentum={snoo.outer_momentum}, state_dtype={snoo_state_label}, offload=cpu)",
                     flush=True,
                 )
 
@@ -5485,8 +5501,7 @@ def _main_body(
                 if isinstance(saved_worker_state, dict):
                     diloco_worker.load_state_dict(saved_worker_state)
                 join_info = diloco_worker.connect_and_pull(model)
-                if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
-                    bump_ocp_fp8_weight_generation(model)
+                _sync_ocp_fp8_weight_scales(bump=True)
                 if (
                     diloco_worker.fp8_decay_active
                     and ocp_fp8_converted > 0
@@ -5539,6 +5554,7 @@ def _main_body(
                 )
             worker = SparseLoCoWorker(args.coordinator, args.worker_id, density=args.sparse_density)
             v = worker.pull(model)
+            _sync_ocp_fp8_weight_scales(bump=True)
             if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                 unwrap_model(model).model.engram.place_table_on_cpu()
             print(
@@ -6089,6 +6105,7 @@ def _main_body(
                     shard_loader.set_shape(cur_bsz, cur_seq)
 
                 optimizer.zero_grad(set_to_none=True)
+                _sync_ocp_fp8_weight_scales(bump=False)
                 step_loss_t = torch.zeros((), device=device, dtype=torch.float32)
                 step_ce_t = torch.zeros((), device=device, dtype=torch.float32)
                 step_mtp_t = torch.zeros((), device=device, dtype=torch.float32)
@@ -6308,8 +6325,7 @@ def _main_body(
                         snoo_rec = snoo.step(model)
                         if snoo_rec is not None and is_main_process:
                             _log_event("snoo", step=step + 1, tokens=tokens_seen, **snoo_rec)
-                    if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
-                        bump_ocp_fp8_weight_generation(model)
+                    _sync_ocp_fp8_weight_scales(bump=True)
                 # The new weights, step number, counters and loader cursor become the step boundary together. The
                 # state stays checkpoint-ineligible (still "inside the optimizer step") until all of them are
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.
@@ -6377,8 +6393,7 @@ def _main_body(
                                 remote_wait_s=float(args.diloco_sync_timeout),
                                 is_final=is_final_step,
                             )
-                            if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
-                                bump_ocp_fp8_weight_generation(model)
+                            _sync_ocp_fp8_weight_scales(bump=True)
                             if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                                 unwrap_model(model).model.engram.place_table_on_cpu()
                             if float(args.diloco_mom_damp) < 1.0:
@@ -6472,8 +6487,7 @@ def _main_body(
                                     sync_rec["reconnected"] = True
                                     worker_sync_done = True
                             if worker_sync_done:
-                                if bump_ocp_fp8_weight_generation is not None and ocp_fp8_converted > 0:
-                                    bump_ocp_fp8_weight_generation(model)
+                                _sync_ocp_fp8_weight_scales(bump=True)
                                 if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                                     unwrap_model(model).model.engram.place_table_on_cpu()
                                 if float(args.diloco_mom_damp) < 1.0:
@@ -6513,6 +6527,7 @@ def _main_body(
                     # signal waits for it, and an error inside it leaves the flag set (no state of a mixed model).
                     in_sync_critical = True
                     sync_rec = worker.push_and_pull(model, local_steps=args.sync_every)
+                    _sync_ocp_fp8_weight_scales(bump=True)
                     if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                         unwrap_model(model).model.engram.place_table_on_cpu()
                     in_sync_critical = False

@@ -1124,6 +1124,8 @@ def speculative_mtp_step(
     rejection (2 tokens emitted) and the verifier's exact greedy bonus token ``v3`` on acceptance (3 tokens
     emitted), respecting ``max_new_tokens`` and ``eos_token_id``.
     """
+    if prefix_ids.ndim != 2 or prefix_ids.shape[0] != 1:
+        raise ValueError(f"speculative_mtp_step requires shape (1, T), got {tuple(prefix_ids.shape)}")
     if max_new_tokens is not None and int(max_new_tokens) <= 0:
         return (prefix_ids, 0, past_key_values) if return_cache else (prefix_ids, 0)
 

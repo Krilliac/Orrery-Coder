@@ -1,9 +1,12 @@
 """Integration tests for Revision-3 train_lm.py CLI wiring (T1 weight-scale cache + T5 INT8 Muon state)."""
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from orrery import train_lm
+from orrery.tests.test_training_fixes import run_env  # noqa: F401
 
 
 def _parse_and_validate(argv: list[str]):
@@ -48,6 +51,30 @@ def test_t5_int8_muon_state_cli_validation(tmp_path) -> None:
             base + ["--optimizer", "muon", "--optim-state-dtype", "int8", "--muon-int8-block-size", "0"]
         )
 
-    # Non-muon optimizer rejects --optim-state-dtype int8
+    # Non-muon optimizer rejects --optim-state-dtype int8 and --muon-int8-block-size
     with pytest.raises(ValueError, match="--optim-state-dtype"):
         _parse_and_validate(base + ["--optimizer", "adamw", "--optim-state-dtype", "int8"])
+    with pytest.raises(ValueError, match="--muon-int8-block-size"):
+        _parse_and_validate(base + ["--optimizer", "adamw", "--muon-int8-block-size", "1024"])
+
+
+def test_train_lm_main_cpu_smoke_with_t1_fp8_cache_and_t5_int8_muon(run_env, monkeypatch) -> None:
+    import orrery.lowprec_training as lp
+
+    monkeypatch.setattr(lp, "DEFAULT_OCP_FP8_MIN_DIM", 16)
+    metrics = train_lm.main(
+        run_env["argv"](
+            "--optimizer", "muon",
+            "--optim-state-dtype", "int8",
+            "--muon-int8-block-size", "1024",
+            "--ocp-fp8-linear",
+            "--ocp-fp8-recipe", "tensorwise",
+            "--ocp-fp8-cache-weight-scales",
+            "--grad-accum", "2",
+            "--steps", "2",
+            "--eval-every", "1",
+            "--save-state-every", "0",
+        )
+    )
+    assert metrics["steps_completed"] == 2
+    assert math.isfinite(metrics["final_val"]["val_loss"])

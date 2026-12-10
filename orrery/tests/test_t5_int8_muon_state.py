@@ -28,6 +28,7 @@ from orrery.muon import (  # noqa: E402
     quantize_blockwise_int8,
     resolve_state_dtype,
 )
+from orrery.sparseloco import damp_optimizer_first_moments  # noqa: E402
 
 
 def _tiny_cfg(**overrides) -> OrreryConfig:
@@ -354,3 +355,93 @@ def test_snoo_accepts_int8_state_dtype_gracefully():
             p.add_(0.01)
     stats = snoo.step(m)
     assert stats is not None and stats["outer_step"] == 1
+
+
+def test_quantize_blockwise_int8_subnormal_underflow_stays_finite_and_positive_scale():
+    # Subnormal amax=1e-44 has amax > 0.0, yet (amax / 127.0) underflows to 0.0 in float32.
+    bs = 16
+    x = torch.zeros(2 * bs, dtype=torch.float32)
+    x[0] = 1e-44
+    x[bs] = 2.0
+    q, scales = quantize_blockwise_int8(x, block_size=bs)
+    assert torch.isfinite(scales).all()
+    assert (scales > 0.0).all()
+    assert float(scales[0]) == 1.0
+    assert torch.equal(q[:bs], torch.zeros(bs, dtype=torch.int8))
+    recon = dequantize_blockwise_int8(q, scales, block_size=bs)
+    assert torch.isfinite(recon).all()
+
+
+def test_int8_muon_damp_optimizer_first_moments_and_noncontiguous_install():
+    torch.manual_seed(83)
+    p_big = nn.Parameter(torch.randn(192, 64))
+    p_big._muon_split_sizes = (128, 32, 32)
+    p_1d = nn.Parameter(torch.randn(64))
+    opt = HybridMuonAdamW(
+        [
+            {"params": [p_big], "use_muon": True, "lr": 1e-2, "weight_decay": 0.0},
+            {"params": [p_1d], "use_muon": False, "lr": 1e-3, "weight_decay": 0.0},
+        ],
+        normuon=True,
+        samuon_rho=0.1,
+        state_dtype="int8",
+        int8_block_size=2048,
+    )
+    p_big.grad = torch.randn_like(p_big)
+    p_1d.grad = torch.randn_like(p_1d)
+    opt.step()
+
+    st_big = opt.state[p_big]
+    st_1d = opt.state[p_1d]
+    nv_before = st_big["normuon_v"].clone()
+    sv_before = st_big["samuon_v"].clone()
+    v2_before = st_1d["exp_avg_sq"].clone()
+    exp_before = st_1d["exp_avg"].clone()
+    recon_before = dequantize_blockwise_int8(
+        st_big["momentum_buffer_int8"], st_big["momentum_buffer_scales"], 2048
+    )
+
+    # Partial damping (0 < f < 1): scales INT8 momentum blocks and exp_avg while leaving second moments/aux intact.
+    damped = damp_optimizer_first_moments(opt, 0.5)
+    assert damped == 2
+    recon_after = dequantize_blockwise_int8(
+        st_big["momentum_buffer_int8"], st_big["momentum_buffer_scales"], 2048
+    )
+    assert torch.allclose(recon_after, recon_before * 0.5, atol=1e-6)
+    assert torch.allclose(st_1d["exp_avg"], exp_before * 0.5, atol=1e-6)
+    assert torch.equal(st_big["normuon_v"], nv_before)
+    assert torch.equal(st_big["samuon_v"], sv_before)
+    assert torch.equal(st_1d["exp_avg_sq"], v2_before)
+
+    # Scale underflow guard during 0 < f < 1: tiny scale that underflows to 0 zeroes its block and restores scale=1.0.
+    st_big["momentum_buffer_scales"][0] = 1e-45
+    st_big["momentum_buffer_int8"].reshape(-1)[0] = 42
+    damp_optimizer_first_moments(opt, 0.5)
+    assert float(st_big["momentum_buffer_scales"][0]) == 1.0
+    assert torch.equal(
+        st_big["momentum_buffer_int8"].reshape(-1)[:2048],
+        torch.zeros(2048, dtype=torch.int8),
+    )
+
+    # Non-contiguous state tensors loaded via load_state_dict are installed contiguous so slice updates apply cleanly.
+    sd = copy.deepcopy(opt.state_dict())
+    for k, v in sd["state"].items():
+        if "momentum_buffer_int8" in v:
+            v["momentum_buffer_int8"] = v["momentum_buffer_int8"].t().contiguous().t()
+            assert not v["momentum_buffer_int8"].is_contiguous()
+    opt.load_state_dict(sd)
+    st_big = opt.state[p_big]
+    st_1d = opt.state[p_1d]
+    assert st_big["momentum_buffer_int8"].is_contiguous()
+    p_big.grad = torch.randn_like(p_big)
+    p_1d.grad = torch.randn_like(p_1d)
+    opt.step()
+    assert st_big["momentum_buffer_int8"].abs().sum().item() > 0
+
+    # Zero damping (f == 0.0): zeroes INT8 buffer and resets all scales to 1.0.
+    v2_before_zero = st_1d["exp_avg_sq"].clone()
+    assert damp_optimizer_first_moments(opt, 0.0) == 2
+    assert torch.equal(st_big["momentum_buffer_int8"], torch.zeros_like(st_big["momentum_buffer_int8"]))
+    assert torch.equal(st_big["momentum_buffer_scales"], torch.ones_like(st_big["momentum_buffer_scales"]))
+    assert torch.equal(st_1d["exp_avg"], torch.zeros_like(st_1d["exp_avg"]))
+    assert torch.equal(st_1d["exp_avg_sq"], v2_before_zero)
