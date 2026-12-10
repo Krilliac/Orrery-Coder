@@ -293,7 +293,7 @@ def test_canaries_skip_undated_when_undated_allowed_and_keep_old_set_otherwise()
 # ------------------------------------------------------------------ 3. Stack v3 adapter
 
 def _file(path, content, lang="Python", lt="permissive", ids=("MIT",), ts=None, **extra):
-    return {"path": path, "content": content, "language": lang, "license_type": lt, "detected_licenses": list(ids),
+    return {"file_path": path, "content": content, "language": lang, "license_type": lt, "detected_licenses": list(ids),
             "file_timestamp": ts, "content_id": extra.get("content_id", "c"), "is_vendor": False}
 
 
@@ -303,11 +303,11 @@ def _ts(y, m=1, d=1):
 
 def _write_v3(root: Path, repos, *, rows_per_group=2):
     root.mkdir(parents=True, exist_ok=True)
-    ft = pa.struct([("path", pa.string()), ("content", pa.string()), ("language", pa.string()),
+    ft = pa.struct([("file_path", pa.string()), ("content", pa.string()), ("language", pa.string()),
                     ("license_type", pa.string()), ("detected_licenses", pa.list_(pa.string())),
                     ("file_timestamp", pa.int64()), ("content_id", pa.string()), ("is_vendor", pa.bool_())])
-    schema = pa.schema([("repo_name", pa.string()), ("files", pa.list_(ft))])
-    tbl = pa.Table.from_pylist([{"repo_name": n, "files": fs} for n, fs in repos], schema=schema)
+    schema = pa.schema([("repo_path", pa.string()), ("files", pa.list_(ft))])
+    tbl = pa.Table.from_pylist([{"repo_path": n, "files": fs} for n, fs in repos], schema=schema)
     pq.write_table(tbl, root / "part-0.parquet", row_group_size=rows_per_group)
     return root
 
@@ -368,7 +368,7 @@ def test_stack_v3_wrong_field_names_fail_loudly(tmp_path, config, needle):
 def test_stack_v3_files_column_must_be_list_of_structs_and_unknown_options_refused(tmp_path):
     root = tmp_path / "bad"
     root.mkdir()
-    pq.write_table(pa.table({"repo_name": ["a"], "files": ["not nested"]}), root / "p.parquet")
+    pq.write_table(pa.table({"repo_path": ["a"], "files": ["not nested"]}), root / "p.parquet")
     ad = StackV3TrainAdapter(root)
     with pytest.raises(SchemaError, match="list of structs"):
         list(ad.rows("p.parquet#0"))
@@ -387,7 +387,7 @@ def test_stack_v3_nested_dotted_fields_and_missing_optionals(tmp_path):
            "meta": {"license_type": "permissive", "licenses": ["Apache-2.0"], "ts": "2024-03-04T05:06:07Z"}}
     pq.write_table(pa.Table.from_pylist([{"repo": "o/r", "blobs": [rec]}], schema=schema), root / "p.parquet")
     cfg = {"repo_field": "repo", "files_field": "blobs",
-           "file_fields": {"license_type": "meta.license_type", "detected_licenses": "meta.licenses", "file_timestamp": "meta.ts"}}
+           "file_fields": {"path": "path", "license_type": "meta.license_type", "detected_licenses": "meta.licenses", "file_timestamp": "meta.ts"}}
     ad = StackV3TrainAdapter(root, config=cfg)
     (row,) = list(ad.rows("p.parquet#0"))
     assert row.licence_meta == {"license_type": "permissive", "detected_licenses": ["Apache-2.0"]}

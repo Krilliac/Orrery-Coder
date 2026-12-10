@@ -31,10 +31,10 @@ from ..langscope import canonical_from_label, canonical_from_path
 
 # TODO-VERIFY: all names. Defaults mirror UltraData-Stack-v3-L2 (same crawl); dotted names descend into nested structs.
 DEFAULT_CONFIG: dict[str, Any] = {
-    "repo_field": "repo_name",
+    "repo_field": "repo_path",
     "files_field": "files",
     "file_fields": {
-        "path": "path",
+        "path": "file_path",
         "content": "content",
         "language": "language",
         "license_type": "license_type",
