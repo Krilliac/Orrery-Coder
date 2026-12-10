@@ -298,3 +298,7 @@ def test_the_precision_map_fails_closed(tmp_path):
     with pytest.raises(ValueError, match="written from no parameter"):
         G.round_weights_to_gguf(model, other)
     assert all(torch.equal(p.detach(), before[n]) for n, p in model.named_parameters())
+    assert model.fuse_projections() > 0  # one fused parameter whose slices are stored at different types
+    split = dict(types, **{"blk.0.attn_k.weight": 0})
+    with pytest.raises(ValueError, match="split across tensors of different types"):
+        G.reference_precision_map(model, split)

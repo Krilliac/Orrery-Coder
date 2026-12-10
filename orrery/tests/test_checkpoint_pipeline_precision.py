@@ -184,3 +184,19 @@ def test_stage_receipt_records_precision_and_that_native_parity_was_not_run(cp):
     assert receipt["precision"] == export_info["precision"]
     assert receipt["faithful_cpu_smoke"] == {"ok": True}
     assert receipt["sonder_infer_cpu_smoke"] == {"available": True, "ok": True}
+
+
+def test_the_returned_model_is_mixed_and_the_smoke_runs_it_at_the_exported_precision(cp, tmp_path):
+    state, expected, tok_dir = mixed_training_state(tmp_path / "state")
+    _, model, tok = cp.export_state_to_hf_and_gguf(state, tok_dir, tmp_path / "export", "stage-test", outtype="bf16")
+    with torch.no_grad(), pytest.raises(RuntimeError):  # mixed BF16 / float32 cannot run as returned (the contract)
+        model(torch.tensor([[1, 2, 3]]))
+    smoke = cp.test_faithful_cpu_pytorch(model, tok, max_new_tokens=2)
+    assert smoke["ok"] is True and smoke["all_finite"] is True and len(smoke["prompts"]) == len(cp.SMOKE_PROMPTS)
+    assert smoke["param_dtype"] == "float32 (from mixed export)"
+    params = dict(model.named_parameters())
+    assert {p.dtype for p in params.values()} == {torch.float32}
+    for name, value in expected.items():  # the smoke ran exactly the exported values
+        if name in params:
+            want = value if value.ndim <= 1 else value.to(torch.bfloat16)
+            assert torch.equal(params[name].detach(), want.float()), name

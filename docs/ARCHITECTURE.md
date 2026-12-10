@@ -405,8 +405,13 @@ names in the live `.pt` states, not the mathematics. The GGUF/HF exporters un-fu
   export as BF16 and keeps the training-state dtype (float32) of every 1-D tensor (RMSNorm and QK-norm
   gains, value-residual $\lambda$) and of the float32-guarded control weights; the export's `precision`
   manifest (also in `stage_receipt.json`) lists each tensor's training dtype, stored dtype and whether it
-  was converted. The GGUF writes matrices at `--outtype` and those norms, $\lambda$ and MoE routers as F32
-  from the HF values. The quantization gate's numeric check rounds each reference parameter to the type
+  was converted. Embeddings, an untied `lm_head` and Engram tables are matrices and are converted to BF16.
+  The preserved float32 norm gains reach the GGUF and any float32 load (`dtype=torch.float32`), but a
+  default or `dtype="auto"` `from_pretrained` loads them as BF16, because `config.json` records
+  `bfloat16`; only $\lambda$ stays float32 there, as the model builds it in float32. The GGUF writes
+  matrices at `--outtype` and those norms, $\lambda$ and MoE routers as F32 from the HF values. The
+  checkpoint pipeline's CPU smoke casts the exported model to float32, which holds every exported value
+  exactly. The quantization gate's numeric check rounds each reference parameter to the type
   the reference GGUF actually stores it as (`round_weights_to_gguf` in
   `orrery-zero/eval/quant_release_gate.py`, schema `gguf_tensor_names` in `orrery/export_gguf.py`). The
   stage receipt records `native_parity: not run`: the pipeline's upload is a private backup, not a

@@ -193,6 +193,15 @@ def export_state_to_hf_and_gguf(
     stage_label: str,
     outtype: str = "f16",
 ) -> tuple[dict[str, Any], "OrreryForCausalLM", "PreTrainedTokenizerFast"]:
+    """Export a training state to ``<export_dir>/hf`` (HF safetensors), a GGUF of ``outtype`` and a runtime note.
+
+    Returns ``(info, model, tok)``. ``info`` holds the paths, hashes, counts and the ``precision`` manifest
+    (``export_precision_record``). ``model`` is the CPU model that was saved, in the export's MIXED precision: BF16
+    matrices with float32 precision-protected tensors (``EXPORT_PRECISION_POLICY``). It cannot run a forward pass
+    as-is (a float32 RMSNorm output meets a BF16 Linear); cast it to one dtype first. ``test_faithful_cpu_pytorch``
+    casts it to float32, which holds every exported value exactly. The caller owns ``model`` and should drop it
+    after the smoke (about 4 GB of float32 weights at 1B once cast).
+    """
     import torch
     from transformers import PreTrainedTokenizerFast
     from orrery.configuration_orrery import OrreryConfig
@@ -339,7 +348,12 @@ def test_faithful_cpu_pytorch(
     *,
     max_new_tokens: int = 48,
 ) -> dict[str, Any]:
-    """100% architecture-faithful CPU PyTorch OrreryForCausalLM generation + finite-logit check (0 MB VRAM)."""
+    """100% architecture-faithful CPU PyTorch OrreryForCausalLM generation + finite-logit check (0 MB VRAM).
+
+    Casts ``model`` IN PLACE to float32 on CPU: the mixed BF16 / float32 export becomes one dtype without changing any
+    exported value (BF16 and float32 are both exact in float32), so the smoke runs the exported precision. Measured
+    2026-12-10 on a random-weight ``zero-core-1b-gqa`` (935M parameters, value residual on) on this CPU: about 5 GB
+    working set and about 6 s per 48-token prompt in float32 (about 1 s less in BF16)."""
     import torch
 
     with torch.no_grad():
@@ -353,14 +367,13 @@ def _run_faithful_cpu_pytorch(
     max_new_tokens: int = 48,
 ) -> dict[str, Any]:
     import torch
-    model = model.to(device="cpu", dtype=torch.bfloat16)
+    model = model.to(device="cpu", dtype=torch.float32)
     model.eval()
     results: dict[str, Any] = {
         "engine": "pytorch_cpu_orrery",
         "faithful_value_residual": bool(getattr(model.config, "attn_value_residual", False)),
-        # the smoke casts every parameter (incl. the float32 norms and lambdas of the export) to bfloat16: it checks
-        # finite logits and generation, not parity with the exported precision
-        "param_dtype": "bfloat16",
+        # every exported value, unchanged: BF16 matrices and float32 norms / lambdas, all held in float32
+        "param_dtype": "float32 (from mixed export)",
         "gpu_vram_mb": 0,
         "all_finite": True,
         "prompts": [],
