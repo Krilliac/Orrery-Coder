@@ -121,7 +121,8 @@ WINDOW_SAFETY_MARGIN = timedelta(minutes=5)
 
 DEFAULT_LEDGER_PATH = WORK_ROOT / "orrery-zero" / "hf_cloud_state" / "zerogpu_ledger.json"
 DEFAULT_HARVEST_DIR = WORK_ROOT / "orrery-zero" / "harvest"
-DEFAULT_WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+DEFAULT_WASI_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
 
 _FENCE_RE = re.compile(r"```(?:[A-Za-z0-9_-]*)\s*\n(.*?)```", re.DOTALL)
 _TOKEN_REDACT_RE = re.compile(r"hf_[A-Za-z0-9]{6,}")

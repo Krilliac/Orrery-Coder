@@ -8,13 +8,13 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[1]
-REPO = Path('D:/CodexScratch/orrery-coder-20261201/worktree')
+REPO = Path(os.environ.get('ORRERY_REPO_ROOT') or HERE.parents[2])
 os.environ.setdefault('PROCESSOR_ARCHITECTURE', 'AMD64')
 os.environ.setdefault('OMP_NUM_THREADS', '2')
 os.environ.setdefault('MKL_NUM_THREADS', '2')
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(REPO))
-sys.path.append(str(REPO.parent/'eval/wasm/runtime-env/Lib/site-packages'))
+sys.path.append(str(Path(os.environ.get('ORRERY_SCRATCH_DIR') or (Path.home()/'orrery-scratch'))/'eval/wasm/runtime-env/Lib/site-packages'))
 
 
 def module(name, path):

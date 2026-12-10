@@ -1,5 +1,5 @@
 {
-  "checkpoint": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round11\\base-1b",
+  "checkpoint": "<run-dir>\\orrery-round11\\base-1b",
   "index_sha256": "b2d76e32b8bc0d092586c1f312556381aaead30ddaf95d3da2189a9c21416f97",
   "lineage_sha256": "97b04b3390d25002e63819a296c1241101b3295e84d4561ed813daa79d527a55",
   "stored_parameter_elements": 1009856512,

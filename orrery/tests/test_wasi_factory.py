@@ -35,7 +35,8 @@ from orrery.wasi_factory import (
     strict_ast_family_hashes,
 )
 
-DEFAULT_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+DEFAULT_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
 RUNTIME = Path(os.environ.get("ORRERY_WASI_RUNTIME") or (str(DEFAULT_RUNTIME) if DEFAULT_RUNTIME.is_dir() else ""))
 
 
@@ -620,7 +621,7 @@ def test_decontaminator_36plus_sources_hard_fail_strict_ast_and_test_io(decontam
     assert proof["eval_sources_checked_count"] >= 38
 
     # Strict AST hash catches renamed clone of an eval snippet (even with ALL identifiers renamed)
-    he_path = Path(r"D:\CodexScratch\orrery-coder-20261201\data\raw\humaneval.jsonl")
+    he_path = _SCRATCH_DIR / "data" / "raw" / "humaneval.jsonl"
     if he_path.is_file():
         first_he = json.loads(he_path.read_text(encoding="utf-8").splitlines()[0])
         canon = first_he["canonical_solution"]

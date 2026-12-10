@@ -37,15 +37,10 @@ from orrery.train_lm import (
 
 CODE_VOCAB_SIZE = 32_768
 CODE_NUM_SPECIAL_TOKENS = 40
-DEFAULT_RELEASE_004_TRAIN = Path(
-    r"D:\CodexScratch\orrery-coder-20261201\data\foundation-03\release-004\train_documents.jsonl"
-)
-DEFAULT_RELEASE_004_DEV = Path(
-    r"D:\CodexScratch\orrery-coder-20261201\data\foundation-03\release-004\dev_documents.jsonl"
-)
-DEFAULT_CPT_V2_TRAIN = Path(
-    r"D:\CodexScratch\orrery-coder-20261201\data\cpt-v2\train_documents.jsonl"
-)
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+DEFAULT_RELEASE_004_TRAIN = _SCRATCH_DIR / "data" / "foundation-03" / "release-004" / "train_documents.jsonl"
+DEFAULT_RELEASE_004_DEV = _SCRATCH_DIR / "data" / "foundation-03" / "release-004" / "dev_documents.jsonl"
+DEFAULT_CPT_V2_TRAIN = _SCRATCH_DIR / "data" / "cpt-v2" / "train_documents.jsonl"
 
 def build_special_tokens(total: int = CODE_NUM_SPECIAL_TOKENS) -> list[str]:
     """The code tokenizer's special tokens at ids ``0..total-1``: ``formats.SPECIAL_TOKENS`` plus extra reserved ids."""

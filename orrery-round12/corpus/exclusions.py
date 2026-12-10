@@ -10,11 +10,13 @@ import hashlib
 import json
 import re
 from pathlib import Path
+import os
 
-WORK = Path(r"C:\Users\Nathan\Documents\Codex\2026-12-01\https-chatgpt-com-share-6b0f0f01-e980")
+WORK = Path(os.environ.get("ORRERY_WORK_DIR") or (Path.home() / "orrery-work"))
 REPO = WORK / "publish-orrery" / "repository"
-SCRATCH_DATA = Path(r"D:\CodexScratch\orrery-coder-20261201\data")
-WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+SCRATCH_DATA = _SCRATCH_DIR / "data"
+WASI_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
 
 # Historical domain regexes copied verbatim from audited R07/R08/R09 builders (no heavy module imports).
 R07_DOMAIN_BLOCK = re.compile(

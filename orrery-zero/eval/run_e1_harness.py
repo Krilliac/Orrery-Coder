@@ -41,8 +41,9 @@ from orrery.document_prompts import (  # noqa: E402
     shuffled_document_id,
 )
 
-DEFAULT_WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
-DEFAULT_HUMANEVAL_PATH = Path(r"D:\CodexScratch\orrery-coder-20261201\data\raw\humaneval.jsonl")
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+DEFAULT_WASI_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
+DEFAULT_HUMANEVAL_PATH = _SCRATCH_DIR / "data" / "raw" / "humaneval.jsonl"
 DEFAULT_MBPP_CACHE_PATH = WORK_ROOT / "orrery-zero" / "eval_cache" / "mbpp_sanitized_test.jsonl"
 DEFAULT_HELDOUT_BPB_PATH = WORK_ROOT / "orrery-zero" / "pretrain_shards" / "heldout_repo_split.jsonl"
 DEFAULT_RECEIPT_PATH = Path(__file__).resolve().with_name("E1-CONTROL-TRACK-RECEIPT.json")

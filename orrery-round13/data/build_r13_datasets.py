@@ -15,6 +15,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import os
 import random
 import re
 import sys
@@ -27,7 +28,8 @@ HERE = Path(__file__).resolve().parent
 R13 = HERE.parent
 WORK = R13.parent
 REPO = WORK / "publish-orrery" / "repository"
-SCRATCH = Path(r"D:\CodexScratch\orrery-coder-20261201")
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+SCRATCH = _SCRATCH_DIR
 SCRATCH_DATA = SCRATCH / "data"
 EVAL_DIR = SCRATCH / "eval"
 F03_EVAL = EVAL_DIR / "foundation-03"

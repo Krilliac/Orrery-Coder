@@ -24,6 +24,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import os
 import queue
 import re
 import sys
@@ -47,7 +48,8 @@ from orrery.workspace_tools import WorkspaceTools
 REPO_ROOT = Path(__file__).resolve().parent.parent
 R12_CORPUS_DIR = REPO_ROOT / "orrery-round12" / "corpus"
 R13_BUILD_PATH = REPO_ROOT / "orrery-round13" / "data" / "build_r13_datasets.py"
-SCRATCH_EVAL_DIR = Path(r"D:\CodexScratch\orrery-coder-20261201\eval")
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+SCRATCH_EVAL_DIR = _SCRATCH_DIR / "eval"
 
 CHAT_MARKER_RE = re.compile(
     r"<\|im_start\|>|<\|im_end\|>|<\|system\|>|<\|user\|>|<\|assistant\|>|<\|tool\|>|<bos>|<eos>"
@@ -774,8 +776,8 @@ def default_required_eval_files() -> list[Path]:
         f03 / "workspace/suite.json",
         f03 / "provider-unseen/suite.json",
         f03 / "visible-debug-03/protocol.json",
-        Path(r"D:\CodexScratch\orrery-coder-20261201\data\raw\mbpp.jsonl"),
-        Path(r"D:\CodexScratch\orrery-coder-20261201\data\raw\humaneval.jsonl"),
+        _SCRATCH_DIR / "data" / "raw" / "mbpp.jsonl",
+        _SCRATCH_DIR / "data" / "raw" / "humaneval.jsonl",
         SCRATCH_EVAL_DIR / "base-dev.jsonl",
         SCRATCH_EVAL_DIR / "dev-prompts.jsonl",
         SCRATCH_EVAL_DIR / "final-prompts.jsonl",
