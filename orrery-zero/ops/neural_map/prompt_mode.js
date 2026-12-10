@@ -254,7 +254,7 @@ export function validateRun(meta, arch) {
 // Page (runs only when index.html has published its host hook)
 // =====================================================================================================
 const CSS = `
-  body.pm-on #right-dock { display: none; }
+  body.pm-on #right-dock { visibility: hidden; pointer-events: none; }      /* not display:none: its charts size themselves from layout */
   body.pm-on .pm-weights-only { display: none; }
   #pm-panel { position: fixed; top: 68px; right: 12px; bottom: 112px; width: 388px; z-index: 16; display: none; flex-direction: column; overflow: hidden; }
   body.pm-on #pm-panel { display: flex; }
