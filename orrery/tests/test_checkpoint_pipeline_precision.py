@@ -200,3 +200,11 @@ def test_the_returned_model_is_mixed_and_the_smoke_runs_it_at_the_exported_preci
         if name in params:
             want = value if value.ndim <= 1 else value.to(torch.bfloat16)
             assert torch.equal(params[name].detach(), want.float()), name
+
+
+def test_with_gguf_false_writes_only_the_hf_directory(cp, tmp_path):
+    state, _expected, tok_dir = mixed_training_state(tmp_path / "state")
+    info, _model, _tok = cp.export_state_to_hf_and_gguf(state, tok_dir, tmp_path / "export", "stage-test", with_gguf=False)
+    assert not list((tmp_path / "export").glob("*.gguf")) and not (tmp_path / "export" / "RUNTIME_NOTE.txt").exists()
+    assert not {"gguf_path", "gguf_bytes", "gguf_sha256", "runtime_note"} & set(info)
+    assert (Path(info["hf_dir"]) / "model.safetensors").is_file() and info["precision"]["policy"]

@@ -1,39 +1,69 @@
 # Quality baseline on one disposable GCP CPU VM
 
 Files here: `export_cloud_snapshot.py` (HF export of a cloud-relay snapshot), `qb_gcp.py` (operator side: bundle, upload,
-launch, fetch), `qb_vm_startup.sh` (the GCE startup script), `test_qb_vm_startup.sh` (offline test of the startup script).
+launch, fetch), `qb_vm_startup.sh` (the GCE startup script), `test_qb_vm_startup.sh` (offline test of the startup script, including a root-only isolation case).
 The measurement itself is `python -m orrery.quality_baseline` (docs/EVALUATION.md); `../quality_baseline_vm.sh` installs
 the toolchains and wraps it. Nothing here creates a GCP resource unless you pass `--execute` or paste the printed command.
 
-## Credential design (why signed URLs)
+## Credential design (why signed URLs, why resumable sessions)
 
 Model-generated code runs natively on the VM, so the VM is created with `--no-service-account --no-scopes` and holds no
 credential at all: it cannot use `gcloud`, and the metadata server hands it no token. Everything crosses the boundary through
 V4 **signed URLs** that you mint on your machine and put in the instance metadata:
 
 * GET URLs for `repo.bundle`, `common.tar` and `ckpt-<label>.tar` (names and sha256 are in the metadata; the VM verifies every
-  download and stops on a mismatch).
-* One PUT URL per output object the run may write (`<mode>.<label>.out.tgz`, `.log`, `.status`, `undertrained.<label>.json`,
-  `vm.log`, `DONE`, `FAILED`). A leaked URL can overwrite one named object until it expires and can read nothing else.
-* URLs expire (default 48 h, at most 7 days). Metadata is readable by code on the VM, so treat the URLs as exposed
-  to it; that is acceptable only because each names a single object and verb, and expires.
-* The code under test runs as the unprivileged user `qb`; the repository, venv and bundle are root-owned and read-only to it.
-  `block-project-ssh-keys` is set and OS Login is off. `--max-run-duration` plus `--instance-termination-action=DELETE` and an
-  in-VM watchdog bound the cost of a stuck run.
+  download and stops on a mismatch). Used at boot only.
+* One **POST** URL per output object, signed with `x-goog-resumable: start`, `x-goog-if-generation-match: 0` (write-once) and
+  `x-goog-content-length-range: 0,<cap>` (default 512 MiB). Signing through service-account impersonation is capped at **12 h**
+  (gcloud `sign_url.py`), and runs take 7 to 28 h, so the VM, as root and at boot, opens one resumable upload session per output
+  object; each session URI (valid about a week, its own capability) is kept in a root-only directory and later receives one PUT.
+  Consequence: every object is **write-once**. `vm.log` and each `<mode>.<label>.log` are uploaded once, at the end; progress goes
+  out as numbered objects `progress.NN.txt`, one per hour (a log of the last 100 VM lines and the tail of each running log).
+  `--url-hours` defaults to and is capped at 12; it only has to cover the boot.
+* `--region` is the bucket's location, read once under your own credentials (`gcloud storage buckets describe`). Real gcloud
+  errors are printed, not summarised.
+* URLs in the metadata are readable by anything that can reach the metadata server, which is why the next point exists.
+
+Isolation on the VM (all checked before any model-generated code runs; a failed check ends the run with `FAILED`):
+
+* one unprivileged user per checkpoint (`qb1..qbN`), private home and private 700 output directories, so checkpoints cannot read
+  or tamper with each other; their processes are killed (`pkill -KILL -u`) before their output is archived;
+* `iptables` and `ip6tables` owner rules per uid: reject DNS on loopback, accept loopback, reject everything else (this also covers
+  169.254.169.254). The script verifies, as those users, that the metadata server and `storage.googleapis.com` are unreachable,
+  that `/proc/1/cmdline` is unreadable (`/proc` is remounted `hidepid=invisible`), and that `service-accounts/` in the metadata
+  server is 404 or empty. Root keeps egress for the uploads. No URL or URL JSON is ever put in an argument vector (curl reads it
+  from stdin with `-K -`; JSON travels in environment variables) and children get a clean `env -i` environment;
+* the repository, venv and bundle are root-owned and read-only to those users; `block-project-ssh-keys` is set and OS Login is off;
+* the in-VM watchdog fires at `--max-hours` (default 40); `--max-run-duration` is `max-hours + 1 h`, only a backstop.
+* Not isolated: a kernel exploit by generated code reaches the VM (which holds nothing but the write-once session URIs) and the
+  one-shot egress; a first C# control may need network for `dotnet restore` (blocked for these users; if that suite shows
+  `infra_error`, pre-warm the template cache as root in a follow-up).
 
 Alternatives rejected: a service account on the VM (credentials next to untrusted code), a public bucket, HMAC keys.
 
 ### One-time signer setup (yours; IAM changes, not done by these scripts)
 
-`gcloud storage sign-url` for a user account needs a service account to sign with. Checked read-only on 2026-12-10:
-`natew94@gmail.com` is **denied** `iam.serviceAccounts.getAccessToken` on the default compute service account, so signing
-fails until you either
+Checked read-only on 2026-12-10: bucket `orrery-stage2-971622685722` is in `US-CENTRAL1` with **uniform bucket-level access
+enabled** (so IAM Conditions work), and `natew94@gmail.com` is **denied** `iam.serviceAccounts.getAccessToken` on the default compute
+service account. Create a dedicated signer limited to the `qb/` prefix:
 
-* (recommended) create `qb-signer` (no project roles), grant it `roles/storage.objectAdmin` on the bucket, and grant yourself
-  `roles/iam.serviceAccountTokenCreator` on it, or
-* grant yourself `roles/iam.serviceAccountTokenCreator` on the compute default service account (broader: that account is Editor).
+```
+gcloud iam service-accounts create qb-signer --project project-62cc8508-92ef-4dc9-b3f
+gcloud storage buckets add-iam-policy-binding gs://orrery-stage2-971622685722 \
+    --member=serviceAccount:qb-signer@project-62cc8508-92ef-4dc9-b3f.iam.gserviceaccount.com --role=roles/storage.objectAdmin \
+    --condition='expression=resource.name.startsWith("projects/_/buckets/orrery-stage2-971622685722/objects/qb/"),title=qb-prefix-only,description=quality baseline runs only'
+gcloud iam service-accounts add-iam-policy-binding \
+    qb-signer@project-62cc8508-92ef-4dc9-b3f.iam.gserviceaccount.com --member=user:natew94@gmail.com \
+    --role=roles/iam.serviceAccountTokenCreator
+```
 
-Then pass `--signer <that service account email>`.
+(The signer needs no project role; the first binding is the only storage permission it gets, and only under `qb/`. It must be
+able to list/read/write there for the URLs to work; signed URLs themselves cannot reach outside `qb/<run>/`.)
+**After the run**, disable it (`gcloud iam service-accounts disable <signer>`; `launch` prints the line), which also invalidates
+any signed URL still in the VM's metadata. Re-enable it for the next run.
+
+All objects live under `gs://<BUCKET>/qb/<run>/{bundle,out}/`. `--run` and checkpoint labels must match
+`^[A-Za-z0-9][A-Za-z0-9._-]*$` (no `/`, no `..`), and `launch` refuses a `--run` whose `out/` already holds objects.
 
 ## Steps
 
@@ -49,8 +79,8 @@ All paths are yours; `<PY>` is the repository's Python. CPU only.
    It downloads the state at the commit that uploaded it when the snapshot's `state/` is empty (checking size and sha256 against
    the repo's LFS record), exports with `checkpoint_pipeline.export_state_to_hf_and_gguf(with_gguf=False)`, runs the CPU smoke
    and writes `exports/1b-stage-<X.XX>B-cloud/{hf,stage_receipt.json}`. Global tokens = handoff 2,224,160,768 + cloud step x 262,144.
-   It refuses an existing export directory and writes nothing else under the run directory.
-2. **Bundle** (local; commit first, the VM runs a git bundle of the commit):
+   It refuses an existing export directory, an unsafe `--label` and a `--work-dir` inside the run directory.
+2. **Bundle** (local; commit first):
 
    ```
    <PY> orrery-zero/ops/gcp/qb_gcp.py bundle --out <BUNDLE_DIR> --evalsets <EVALSETS> --anchor <ANCHOR_DIR> \
@@ -58,37 +88,42 @@ All paths are yours; `<PY>` is the repository's Python. CPU only.
        --checkpoints <EXPORTS>/1b-stage-1.00B/hf <EXPORTS>/1b-stage-2.25B-relay/hf <EXPORTS>/1b-stage-2.90B-cloud/hf <EXPORTS>/1b-stage-4.28B-cloud/hf
    ```
 
-   The histogram is that of `pretrain_shards_ml_v4r1` (the restamp keeps token ids, so it is the v4 histogram). Without it the
-   under-trained-token scan is skipped.
-3. **Upload** (this writes to the bucket; run the printed command yourself or add `--execute`):
+   `repo.bundle` is a **single parentless commit** of the tree (no history is shipped); its message names the source commit, and
+   the VM's receipts record that single commit. The histogram is that of `pretrain_shards_ml_v4r1` (the restamp keeps token ids).
+3. **Upload** (writes to the bucket; run the printed command yourself or add `--execute`):
 
    ```
    <PY> orrery-zero/ops/gcp/qb_gcp.py upload --bucket orrery-stage2-971622685722 --run <RUN> --bundle-dir <BUNDLE_DIR>
    ```
-4. **Launch** (signs the URLs, writes the metadata files, prints the `gcloud compute instances create` command):
+4. **Launch** (signs the URLs, writes the metadata files, prints the `gcloud compute instances create` command; with `--execute` it
+   runs it and deletes the metadata files, which hold the signed URLs):
 
    ```
    <PY> orrery-zero/ops/gcp/qb_gcp.py launch --bucket orrery-stage2-971622685722 --run <RUN> --bundle-dir <BUNDLE_DIR> \
        --project project-62cc8508-92ef-4dc9-b3f --zone us-central1-a --instance qb-1 --machine-type n2-standard-16 \
-       --signer <SIGNER_SA_EMAIL> --mode quick \
+       --signer qb-signer@project-62cc8508-92ef-4dc9-b3f.iam.gserviceaccount.com --mode quick \
        --checkpoints 1b-stage-1.00B 1b-stage-2.25B-relay 1b-stage-2.90B-cloud 1b-stage-4.28B-cloud \
        --full-checkpoints 1b-stage-2.25B-relay 1b-stage-4.28B-cloud
    ```
 
-   `--mode quick --full-checkpoints ...` runs quick on all four (4 processes, 4 threads each), then full on the listed ones
-   (2 processes, 8 threads each) on the same VM. Add `--execute` to create the VM.
-5. **Watch and fetch.** Objects appear under `gs://<BUCKET>/<RUN>/out/` as each process finishes; `vm.log` is refreshed every 5 minutes.
-   `DONE` or `FAILED` is the last object; the VM then powers off (the instance stays, stopped, until `--max-run-duration`
-   deletes it; delete it yourself earlier with `gcloud compute instances delete qb-1`).
+   Quick runs on all four (4 processes x 4 threads), then full on the listed ones (2 x 8 threads) on the same VM.
+5. **Watch and fetch.** `progress.NN.txt` appears hourly; per-process objects as each finishes; `DONE` or `FAILED` is last. The VM
+   then powers itself off, **which only stops it: it is NOT auto-deleted** (`--max-run-duration` deletes it later). Delete it once the
+   receipts are copied:
 
    ```
    <PY> orrery-zero/ops/gcp/qb_gcp.py fetch --bucket orrery-stage2-971622685722 --run <RUN> --dest <LOCAL_DIR> --execute
+   gcloud compute instances delete qb-1 --zone us-central1-a --project project-62cc8508-92ef-4dc9-b3f
+   gcloud iam service-accounts disable qb-signer@project-62cc8508-92ef-4dc9-b3f.iam.gserviceaccount.com
    ```
-6. **Later checkpoint (end of relay).** Repeat step 1 for its step, step 2 with only that export (a new bundle directory;
-   `common.tar` and `repo.bundle` are rebuilt, that is fine) and launch with a new `--run`, `--mode quick --full-checkpoints <label>`.
 
-Exit codes: a run that ends with 4 (a suite not measured) or 3 (infrastructure error) is reported in `<mode>.<label>.status`
-and makes the marker `FAILED`; its receipts are still uploaded.
+   `fetch` unpacks every `*.out.tgz` itself with `tarfile` filter `data` into a new empty directory; **never untar them by hand**
+   (they were written by a VM that ran model output).
+6. **Later checkpoint (end of relay).** Repeat step 1 for its step, step 2 with only that export (a new bundle directory) and
+   launch with a new `--run`, `--mode quick --full-checkpoints <label>`.
+
+A run that ends with exit 4 (a suite not measured) or 3 (infrastructure error) is reported in `<mode>.<label>.status` and makes the
+marker `FAILED`; its receipts are still uploaded.
 
 ## Time and cost: the one-VM plan (CPUS_ALL_REGIONS = 32, 16 taken by the data gate)
 
@@ -129,19 +164,21 @@ want a fixed, lower value, and keep it the same for every run you intend to comp
 
 ## Offline test
 
-`bash orrery-zero/ops/gcp/test_qb_vm_startup.sh` (WSL or Linux): metadata and signed URLs are `file://` URLs, the run is a stub.
-It checks DONE, FAILED, the thread split, quick-then-full and the sha256 refusal. It does not exercise apt, the venv or the
-real `quality_baseline` run (those are covered by `quality_baseline_vm.sh` on a real VM, not yet run on Linux).
+`bash orrery-zero/ops/gcp/test_qb_vm_startup.sh` (Linux or WSL; as root it also creates test users, installs and removes iptables
+rules and remounts `/proc`, then cleans up): GET URLs are `file://`, uploads go to a local HTTP server that speaks the resumable
+protocol and rejects a session start without the signed headers. Cases: DONE with the thread split and the histogram scan;
+FAILED with receipts still uploaded; sha256 refusal; unsafe label refusal; and (root) per-checkpoint users, output ownership and
+mode, iptables/ip6tables rules, hidepid and root-only sessions. It does not exercise apt, the venv or the real
+`quality_baseline` run, and cannot prove GCS accepts the signed headers (UNVERIFIED until the first launch).
 
 ## Notes from the 2026-12-10 preparation
 
 * Local checks: `--plan` at 4 and 8 threads (table above), a `--quick --limit-per-suite 2 --anchor-rows-per-language 1` smoke on
   `1b-stage-2.25B-relay` (anchor BPB 0.622 on 25 rows, gold-span BPB for 4 suites, `weights_match` true). No isolation backend is
-  provisioned on the dev machine (no `exec_isolation.json`, no `orrery-exec` WSL distro), so the smoke ran without execution
-  and every pass@1 suite reported `UNMEASURED`; code execution is proven only by the VM first run, which should start with
-  `--extra-args "--parts controls"`-style checking of one process if you want to see the toolchains pass before the long run.
+  provisioned on the dev machine, so the smoke ran without execution and every pass@1 suite reported `UNMEASURED`; code
+  execution is first exercised on the VM. To see the toolchains pass before the long run, launch once with
+  `--extra-args "--parts controls"`.
 * The under-trained-token scan runs on every checkpoint in seconds (embedding table only) when `token_histogram.npy` is in the bundle.
-  `recall_probes.py` and `arith_probes.py` are libraries without a CLI (they need a harness such as the ladder or quant gate to
-  call them); they are not part of this run.
+  `recall_probes.py` and `arith_probes.py` are libraries without a CLI; they are not part of this run.
 * The remote-code `.py` files in a cloud export are copied from the repository at export time and differ from the 2.25B export's;
   the evaluator loads the in-package model class, and the receipt records their hashes.

@@ -1,18 +1,19 @@
 """Operator-side helper for the GCP quality-baseline run (see README.md in this directory).
 
-Runs on the operator's machine, never on the VM. It creates no GCP resource by itself: ``bundle`` is local, ``sign``
-calls ``gcloud storage sign-url`` (a local signing call through the IAM API, no resource), and ``upload``, ``launch`` and
-``fetch`` PRINT the gcloud commands unless ``--execute`` is given.
+Runs on the operator's machine, never on the VM. It creates no GCP resource by itself: ``bundle`` is local, ``launch`` calls
+``gcloud storage sign-url`` (a signing call through the IAM API, no resource) and read-only ``gcloud storage`` lookups, and
+``upload``, ``launch`` and ``fetch`` PRINT the gcloud commands unless ``--execute`` is given.
 
-    bundle   build the local bundle directory: repo.bundle (git bundle of a ref), common.tar, ckpt-<label>.tar per
-             checkpoint (via quality_baseline_vm.sh pack-parts) and bundle.sha256.json
-    upload   copy the bundle directory to gs://BUCKET/RUN/bundle/
+    bundle   build the local bundle directory: repo.bundle (a single-commit git bundle of a ref: no history is shipped),
+             common.tar, ckpt-<label>.tar per checkpoint (via quality_baseline_vm.sh pack-parts) and bundle.sha256.json
+    upload   copy the bundle directory to gs://BUCKET/qb/RUN/bundle/
     launch   sign the URLs, write the metadata files and print (or run) the ``gcloud compute instances create`` command
-    fetch    copy gs://BUCKET/RUN/out/ to a local directory
+    fetch    copy gs://BUCKET/qb/RUN/out/ to a local directory and unpack every *.out.tgz safely (tarfile filter "data")
 
-Credentials: the signer is an account you control (``--signer``, a service account you may impersonate; it needs
-``roles/iam.serviceAccountTokenCreator`` for you and object access on the bucket for itself). Its key never exists and
-nothing it can do leaves your machine: the VM only ever sees URLs that name one object, one verb and expire.
+Signing: ``gcloud storage sign-url --impersonate-service-account`` (the signer needs roles/iam.serviceAccountTokenCreator for
+you); such URLs live at most 12 hours, so the GET URLs (bundle) are only good for the boot, and every output object is
+signed as a resumable-upload START (POST with x-goog-resumable: start); the VM opens the sessions once, at boot, and the
+session URIs (valid about a week) carry the later uploads.
 """
 from __future__ import annotations
 
@@ -20,21 +21,37 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 VM_SCRIPT = REPO_ROOT / "orrery-zero" / "ops" / "quality_baseline_vm.sh"
 STARTUP = HERE / "qb_vm_startup.sh"
-GCLOUD = os.environ.get("GCLOUD", "gcloud")
-MAX_SIGN_SECONDS = 7 * 24 * 3600  # V4 signed URLs live at most 7 days
+GCLOUD = os.environ.get("GCLOUD") or shutil.which("gcloud") or "gcloud"
+MAX_SIGN_HOURS = 12  # impersonated signing: the system-managed key may not outlive 12 h
+MAX_RUN_HOURS = 90  # progress objects are numbered with two digits
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+OBJECT_PREFIX = "qb"  # every object lives under gs://BUCKET/qb/<run>/ (the signer's IAM condition names this prefix)
 MODES = ("quick", "full")
+
+
+def check_name(kind: str, value: str) -> str:
+    if not NAME_RE.fullmatch(value) or ".." in value:
+        raise SystemExit(f"{kind} {value!r} must match {NAME_RE.pattern} and not contain '..'")
+    return value
+
+
+def run_base(bucket: str, run: str) -> str:
+    return f"gs://{bucket}/{OBJECT_PREFIX}/{check_name('run name', run)}"
 
 
 def find_bash() -> str:
@@ -63,9 +80,9 @@ def part_names(labels: Sequence[str]) -> list[str]:
     return ["repo.bundle", "common.tar", *[f"ckpt-{x}.tar" for x in labels]]
 
 
-def output_names(labels: Sequence[str], full_labels: Sequence[str], mode: str) -> list[str]:
-    """Every object name the VM may write: the exact set that gets a signed PUT URL."""
-    names = ["vm.log", "DONE", "FAILED"]
+def output_names(labels: Sequence[str], full_labels: Sequence[str], mode: str, max_hours: int = 40) -> list[str]:
+    """Every object name the VM may write: the exact set that gets a signed session-start URL (all of them write-once)."""
+    names = ["vm.log", "DONE", "FAILED", *[f"progress.{n:02d}.txt" for n in range(max_hours + 2)]]
     phases = [(mode, list(labels))]
     if mode == "quick" and full_labels:
         phases.append(("full", list(full_labels)))
@@ -76,21 +93,36 @@ def output_names(labels: Sequence[str], full_labels: Sequence[str], mode: str) -
     return names
 
 
-def quote(arg: str) -> str:
-    """Quoted for both bash and PowerShell: double quotes only when needed (no embedded quotes are ever passed)."""
-    return arg if arg and all(c.isalnum() or c in "-_./:=,@%+^" for c in arg) else '"' + arg.replace('"', '\\"') + '"'
+def printable(cmd: Sequence[str]) -> str:
+    """The command as text: bash quoting, plus a PowerShell form on Windows."""
+    text = " ".join(shlex.quote(c) for c in cmd)
+    if os.name == "nt":
+        ps = "& " + " ".join("'" + c.replace("'", "''") + "'" for c in cmd)
+        return f"{text}\n# PowerShell:\n{ps}"
+    return text
 
 
-def sign_urls(gs_urls: Sequence[str], verb: str, duration_s: int, signer: str, runner=subprocess.run) -> dict[str, str]:
+def bucket_region(bucket: str, runner: Callable[..., Any] = subprocess.run) -> str:
+    """The bucket's location, read once under the operator's own credentials (it is the signature's region)."""
+    proc = runner([GCLOUD, "storage", "buckets", "describe", f"gs://{bucket}", "--format=value(location)"],
+                  capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise SystemExit(f"could not read the location of gs://{bucket}:\n{proc.stderr.strip()[-800:]}")
+    return proc.stdout.strip().lower()
+
+
+def sign_urls(gs_urls: Sequence[str], verb: str, duration_s: int, signer: str, region: str,
+              headers: dict[str, str] | None = None, runner: Callable[..., Any] = subprocess.run) -> dict[str, str]:
     """{gs url: signed url} through one ``gcloud storage sign-url`` call (the signing is done by IAM for ``signer``)."""
-    if not 0 < duration_s <= MAX_SIGN_SECONDS:
-        raise SystemExit(f"signed URLs live at most 7 days, got {duration_s}s")
-    cmd = [GCLOUD, "storage", "sign-url", *gs_urls, f"--duration={duration_s}s", f"--http-verb={verb}",
+    if not 0 < duration_s <= MAX_SIGN_HOURS * 3600:
+        raise SystemExit(f"impersonated signed URLs live at most {MAX_SIGN_HOURS} h, got {duration_s}s")
+    cmd = [GCLOUD, "storage", "sign-url", *gs_urls, f"--duration={duration_s}s", f"--http-verb={verb}", f"--region={region}",
            f"--impersonate-service-account={signer}", "--format=json"]
+    if headers:  # '^:^' switches gcloud's list delimiter, because a content-length-range value contains a comma
+        cmd.append("--headers=^:^" + ":".join(f"{k}={v}" for k, v in headers.items()))
     proc = runner(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        raise SystemExit(f"gcloud storage sign-url failed ({proc.returncode}); the signer needs "
-                         f"roles/iam.serviceAccountTokenCreator for you:\n{proc.stderr.strip()[-600:]}")
+        raise SystemExit(f"gcloud storage sign-url failed ({proc.returncode}):\n{proc.stderr.strip()[-1500:]}")
     rows = json.loads(proc.stdout)
     out = {r["resource"]: r["signed_url"] for r in rows}
     missing = [u for u in gs_urls if u not in out]
@@ -99,60 +131,117 @@ def sign_urls(gs_urls: Sequence[str], verb: str, duration_s: int, signer: str, r
     return out
 
 
+def single_commit_bundle(out: Path, ref: str) -> str:
+    """A git bundle with ONE parentless commit holding ``ref``'s tree (no history leaves the machine). The commit message
+    names the source commit. Returns the source commit id."""
+    src = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", f"{ref}^{{commit}}"], capture_output=True, text=True,
+                         check=True).stdout.strip()
+    env = dict(os.environ, GIT_AUTHOR_NAME="qb", GIT_AUTHOR_EMAIL="qb@invalid", GIT_COMMITTER_NAME="qb",
+               GIT_COMMITTER_EMAIL="qb@invalid", GIT_AUTHOR_DATE="2000-01-01T00:00:00Z", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "work"
+        work.mkdir()
+        tarball = Path(td) / "src.tar"
+        subprocess.run(["git", "-C", str(REPO_ROOT), "archive", "--format=tar", "-o", str(tarball), src], check=True)
+        with tarfile.open(tarball) as tf:
+            tf.extractall(work, filter="data")
+        for cmd in (["init", "-q", "-b", "main"], ["add", "-A"],
+                    ["commit", "-q", "-m", f"qb source {src}"], ["bundle", "create", str(out), "HEAD"]):
+            subprocess.run(["git", "-C", str(work), *cmd], env=env, check=True, capture_output=True)
+    return src
+
+
+def safe_extract(tgz: Path, dest: Path) -> Path:
+    """Unpack one output archive into a NEW, empty directory with the 'data' filter (no links out, no absolute paths,
+    no special files, no setuid): the archive was written by code that ran model output."""
+    dest = Path(dest)
+    if dest.exists() and any(dest.iterdir()):
+        raise SystemExit(f"{dest} is not empty; refusing to unpack into it")
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tgz, "r:gz") as tf:
+        tf.extractall(dest, filter="data")
+    return dest
+
+
 def cmd_bundle(args: argparse.Namespace) -> int:
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    labels = [check_name("checkpoint label", Path(c).resolve().parent.name) for c in args.checkpoints]
     status = subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--untracked-files=no"],
                             capture_output=True, text=True, check=True).stdout.strip()
     if status and not args.allow_dirty:
-        raise SystemExit("the working tree has uncommitted changes; the VM runs a git bundle of a commit. Commit first "
-                         "(or --allow-dirty to bundle the last commit anyway; receipts then say what the commit was)")
-    subprocess.run(["git", "-C", str(REPO_ROOT), "bundle", "create", str(out / "repo.bundle"), args.ref], check=True)
+        raise SystemExit("the working tree has uncommitted changes; the VM runs a bundle of a commit's tree. Commit first "
+                         "(or --allow-dirty to bundle the last commit anyway)")
+    src = single_commit_bundle(out / "repo.bundle", args.ref)
     env = dict(os.environ, EVALSETS=str(args.evalsets), ANCHOR=str(args.anchor), SCRATCH=str(args.scratch), WORK=str(args.work))
     for key, val in (("TRAINING_MANIFEST", args.training_manifest), ("TOKEN_HISTOGRAM", args.token_histogram)):
         if val:
             env[key] = str(val)
     subprocess.run([find_bash(), str(VM_SCRIPT), "pack-parts", str(out), *[str(c) for c in args.checkpoints]], env=env, check=True)
-    labels = [Path(c).resolve().parent.name for c in args.checkpoints]
     sums = {n: sha256_file(out / n) for n in part_names(labels)}
     (out / "bundle.sha256.json").write_text(json.dumps(sums, indent=2) + "\n", encoding="utf-8")
+    print(f"source commit {src} (the VM's receipts show the single bundle commit; its message names this id)")
     for n in part_names(labels):
         print(f"{(out / n).stat().st_size / 1e6:10.1f} MB  {n}  {sums[n][:16]}")
     return 0
 
 
 def cmd_upload(args: argparse.Namespace) -> int:
-    cmd = [GCLOUD, "storage", "cp", "--no-clobber", *[str(p) for p in sorted(args.bundle_dir.glob("*")) if p.is_file()],
-           f"gs://{args.bucket}/{args.run}/bundle/"]
-    print(" ".join(quote(c) for c in cmd))
+    files = [str(p) for p in sorted(args.bundle_dir.glob("*")) if p.is_file() and not p.name.startswith(".")]
+    cmd = [GCLOUD, "storage", "cp", "--no-clobber", *files, f"{run_base(args.bucket, args.run)}/bundle/"]
+    print(printable(cmd))
     if args.execute:
         return subprocess.run(cmd, check=False).returncode
     return 0
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
-    cmd = [GCLOUD, "storage", "cp", "--recursive", f"gs://{args.bucket}/{args.run}/out/*", str(args.dest)]
-    print(" ".join(quote(c) for c in cmd))
-    if args.execute:
-        args.dest.mkdir(parents=True, exist_ok=True)
-        return subprocess.run(cmd, check=False).returncode
+    raw = args.dest / "raw"
+    cmd = [GCLOUD, "storage", "cp", "--recursive", f"{run_base(args.bucket, args.run)}/out/*", str(raw)]
+    print(printable(cmd))
+    print(f"# afterwards every *.out.tgz is unpacked with tarfile filter 'data' into {args.dest / 'extracted'}/<name>/ "
+          "(never untar them by hand: they come from a VM that ran model-generated code)")
+    print("# the VM is NOT deleted when it powers itself off (it is only stopped, and billed for its disk until deleted):\n"
+          "#   gcloud compute instances delete <instance> --zone <zone> --project <project>")
+    if not args.execute:
+        return 0
+    raw.mkdir(parents=True, exist_ok=True)
+    rc = subprocess.run(cmd, check=False).returncode
+    if rc != 0:
+        return rc
+    for tgz in sorted(raw.rglob("*.out.tgz")):
+        print("unpacked", safe_extract(tgz, args.dest / "extracted" / tgz.name.removesuffix(".out.tgz")))
     return 0
 
 
+def out_prefix_has_objects(base: str, runner: Callable[..., Any] = subprocess.run) -> bool:
+    proc = runner([GCLOUD, "storage", "ls", f"{base}/out/"], capture_output=True, text=True, check=False)
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
-    labels = list(args.checkpoints)
-    full_labels = list(args.full_checkpoints or [])
+    labels = [check_name("checkpoint label", x) for x in args.checkpoints]
+    full_labels = [check_name("checkpoint label", x) for x in (args.full_checkpoints or [])]
+    base = run_base(args.bucket, args.run)
+    if not 1 <= args.max_hours <= MAX_RUN_HOURS:
+        raise SystemExit(f"--max-hours must be 1..{MAX_RUN_HOURS}")
+    if not 0 < args.url_hours <= MAX_SIGN_HOURS:
+        raise SystemExit(f"--url-hours must be 1..{MAX_SIGN_HOURS}")
     sums = json.loads((args.bundle_dir / "bundle.sha256.json").read_text(encoding="utf-8"))
     for n in part_names(labels):
         if n not in sums:
             raise SystemExit(f"{n} is not in bundle.sha256.json: build the bundle with this checkpoint first")
     if args.mode == "full" and full_labels:
         raise SystemExit("--full-checkpoints only applies after a quick phase (--mode quick)")
+    if out_prefix_has_objects(base):
+        raise SystemExit(f"{base}/out/ already holds objects; use a new --run (outputs are write-once)")
+    region = bucket_region(args.bucket)
     duration = int(args.url_hours * 3600)
-    base = f"gs://{args.bucket}/{args.run}"
-    get = sign_urls([f"{base}/bundle/{n}" for n in part_names(labels)], "GET", duration, args.signer)
-    names = output_names(labels, full_labels, args.mode)
-    put = sign_urls([f"{base}/out/{n}" for n in names], "PUT", duration, args.signer)
+    get = sign_urls([f"{base}/bundle/{n}" for n in part_names(labels)], "GET", duration, args.signer, region)
+    names = output_names(labels, full_labels, args.mode, args.max_hours)
+    put = sign_urls([f"{base}/out/{n}" for n in names], "POST", duration, args.signer, region, headers={
+        "x-goog-resumable": "start", "x-goog-if-generation-match": "0",
+        "x-goog-content-length-range": f"0,{args.max_object_mb * 1024 * 1024}"})
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     meta_dir = args.bundle_dir / f"launch-{args.instance}-{stamp}"
     meta_dir.mkdir(parents=True)
@@ -163,11 +252,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "qb-run": args.run, "qb-bucket": args.bucket, "qb-mode": args.mode, "qb-checkpoints": " ".join(labels),
         "qb-full-checkpoints": " ".join(full_labels), "qb-parallel": str(args.parallel or len(labels)),
         "qb-threads": str(args.threads or ""), "qb-extra-args": args.extra_args or "", "qb-fim-rate": str(args.fim_rate),
-        "qb-poweroff": "1", "qb-max-hours": str(args.max_hours),
+        "qb-poweroff": "1", "qb-max-hours": str(args.max_hours), "qb-max-object-bytes": str(args.max_object_mb * 1024 * 1024),
     }
-    values = {k: v for k, v in values.items() if v != ""}
     files = {}
-    for key, value in values.items():
+    for key, value in ((k, v) for k, v in values.items() if v != ""):
         p = meta_dir / f"{key}.txt"
         p.write_text(value, encoding="utf-8", newline="")
         files[key] = p
@@ -175,14 +263,22 @@ def cmd_launch(args: argparse.Namespace) -> int:
            f"--machine-type={args.machine_type}", "--image-family=ubuntu-2404-lts-amd64", "--image-project=ubuntu-os-cloud",
            f"--boot-disk-size={args.disk_gb}GB", "--boot-disk-type=pd-balanced", "--no-service-account", "--no-scopes",
            "--shielded-secure-boot", "--shielded-vtpm", "--shielded-integrity-monitoring",
-           f"--max-run-duration={int(args.max_hours)}h", "--instance-termination-action=DELETE",
+           # the in-VM watchdog fires at max_hours; the platform limit one hour later is only the backstop
+           f"--max-run-duration={args.max_hours + 1}h", "--instance-termination-action=DELETE",
            "--metadata=block-project-ssh-keys=TRUE,enable-oslogin=FALSE",
            "--metadata-from-file=" + ",".join([f"startup-script={STARTUP}", *[f"{k}={v}" for k, v in files.items()]])]
-    print(f"# signed URLs valid {args.url_hours} h; metadata files in {meta_dir} (they hold the URLs: do not share or commit)")
-    print(" ".join(quote(c) for c in cmd))
-    if args.execute:
+    print(f"# signed URLs valid {args.url_hours} h (the VM opens its upload sessions at boot); metadata files: {meta_dir}")
+    print(printable(cmd))
+    print("# after the run: delete the VM yourself (a guest shutdown only stops it), then disable the signer service account:\n"
+          f"#   gcloud compute instances delete {args.instance} --zone {args.zone} --project {args.project}\n"
+          f"#   gcloud iam service-accounts disable {args.signer}")
+    if not args.execute:
+        print(f"# the metadata files hold the signed URLs: delete {meta_dir} once the instance is created")
+        return 0
+    try:
         return subprocess.run(cmd, check=False).returncode
-    return 0
+    finally:
+        shutil.rmtree(meta_dir, ignore_errors=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -216,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--machine-type", default="n2-standard-16")
             p.add_argument("--disk-gb", type=int, default=60)
             p.add_argument("--signer", required=True, help="service account that signs (you need TokenCreator on it)")
-            p.add_argument("--url-hours", type=float, default=48.0)
+            p.add_argument("--url-hours", type=float, default=float(MAX_SIGN_HOURS), help=f"1..{MAX_SIGN_HOURS}")
             p.add_argument("--mode", choices=MODES, default="quick")
             p.add_argument("--checkpoints", nargs="+", required=True, help="labels (the export directory names)")
             p.add_argument("--full-checkpoints", nargs="*", default=[], help="labels to run --full after the quick phase")
@@ -224,7 +320,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--threads", type=int, default=0, help="total torch threads (default: nproc of the VM)")
             p.add_argument("--extra-args", default="")
             p.add_argument("--fim-rate", type=float, default=0.0)
-            p.add_argument("--max-hours", type=int, default=40)
+            p.add_argument("--max-hours", type=int, default=40, help="in-VM watchdog; the platform limit is this plus 1 h")
+            p.add_argument("--max-object-mb", type=int, default=512, help="size cap written into every signed upload")
     return ap
 
 

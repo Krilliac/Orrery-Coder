@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -43,6 +44,7 @@ for _p in (REPO_ROOT, REPO_ROOT / "orrery-zero" / "ops"):
         sys.path.insert(0, str(_p))
 
 SCHEMA = "orrery-stage1-cloud-relay-snapshot-v1"
+LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 COMMIT_TITLE = "Upload Orrery-Zero training state step={step}"
 
 
@@ -129,6 +131,12 @@ def main(argv: list[str] | None = None) -> int:
     gtok = global_tokens_for(relay, cloud_step)
     stage_label = f"stage-{gtok / 1e9:.2f}B-cloud"
     label = args.label or f"1b-{stage_label}"
+    if not LABEL_RE.fullmatch(label) or ".." in label:
+        raise SystemExit(f"label {label!r} must be one safe path component matching {LABEL_RE.pattern}")
+    if args.work_dir is not None:
+        work_resolved = args.work_dir.resolve()
+        if work_resolved == run_dir or run_dir in work_resolved.parents:
+            raise SystemExit(f"--work-dir {work_resolved} is inside the run directory; use a scratch directory elsewhere")
     export_dir = run_dir / "exports" / label
     if export_dir.exists():
         raise SystemExit(f"{export_dir} exists; refusing to overwrite an export")

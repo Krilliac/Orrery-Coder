@@ -1,103 +1,152 @@
 #!/usr/bin/env bash
 # GCE startup script for the quality baseline on a disposable, credential-free CPU VM (Ubuntu 22.04/24.04).
 # Design, launch commands and the security reasoning: orrery-zero/ops/gcp/README.md. Pass it with
-# --metadata-from-file=startup-script=orrery-zero/ops/gcp/qb_vm_startup.sh (qb_gcp.py launch prints the whole command).
+# --metadata-from-file=startup-script=... (qb_gcp.py launch prints the whole command).
 #
-# The VM has NO service account and NO scopes, so it cannot talk to GCS with credentials. Everything crosses the
-# boundary through short-lived V4 signed URLs that the operator put in the instance metadata:
-#   qb-get-urls   JSON {name: signed GET url}  repo.bundle, common.tar, ckpt-<label>.tar
-#   qb-sha256     JSON {name: sha256}          every downloaded part is verified before it is used (fail closed)
-#   qb-put-urls   JSON {name: signed PUT url}  one URL per output object this script may write (nothing else is writable)
-# Other metadata (all strings): qb-run, qb-bucket (log lines only), qb-mode (quick|full), qb-checkpoints (labels, space or
-# comma separated), qb-full-checkpoints (optional: after the quick phase, a full phase on this subset), qb-parallel
-# (concurrent processes, default all), qb-threads (total torch threads, default nproc, split evenly), qb-extra-args
-# (appended to every quality_baseline run), qb-fim-rate (undertrained-token scan, default 0), qb-poweroff (1),
-# qb-max-hours (watchdog, default 40).
+# The VM has NO service account and NO scopes. Everything crosses the boundary through V4 signed URLs that the operator
+# put in the instance metadata (12 h at most, a limit of signing through impersonation):
+#   qb-get-urls   JSON {name: signed GET url}   repo.bundle, common.tar, ckpt-<label>.tar (used at boot only)
+#   qb-sha256     JSON {name: sha256}           every downloaded part is verified before it is used (fail closed)
+#   qb-put-urls   JSON {name: signed POST url}  one resumable-session start URL per output object
+# Runs take longer than 12 h, so the signed URLs are used ONCE, at boot, as root: for every output name a resumable upload
+# session is opened (headers x-goog-resumable: start, x-goog-if-generation-match: 0, x-goog-content-length-range: 0,<cap>).
+# A session URI is its own capability (about a week) and is kept root-only; each output object is later written once, by one
+# PUT to its session. Objects are therefore write-once: vm.log and each <mode>.<label>.log are uploaded once at the end, and
+# progress goes out as numbered objects progress.NN.txt (one per hour).
+# Other metadata: qb-run, qb-bucket (log lines only), qb-mode (quick|full), qb-checkpoints (labels), qb-full-checkpoints
+# (optional: after quick, full on this subset), qb-parallel, qb-threads (total torch threads, split evenly), qb-extra-args,
+# qb-fim-rate, qb-poweroff (1), qb-max-hours (watchdog, default 40), qb-max-object-bytes (default 536870912).
 #
-# Model-generated code runs natively, so as an unprivileged user (qb) with no sudo, in a VM that holds no credentials.
-# Output objects: <mode>.<label>.out.tgz (receipts, samples), <mode>.<label>.log, <mode>.<label>.status,
-# undertrained.<label>.json, vm.log, then DONE or FAILED. Each is uploaded as soon as its process finishes.
+# Isolation of model-generated code (it runs natively): one unprivileged user per checkpoint (qb1..qbN, private homes and
+# output dirs, nothing shared), /proc mounted hidepid=invisible, and iptables/ip6tables owner rules that reject every packet of
+# those uids except loopback (so neither the metadata server nor storage.googleapis.com is reachable). All of it is verified
+# before any such code runs; any failed check stops the run (FAILED). Root keeps egress for the uploads. No URL is ever put in
+# an argument vector: curl gets it on stdin (-K -), JSON travels in environment variables.
 #
-# Test hooks (not used on GCE): QB_METADATA_BASE (a file:// directory with one file per key), QB_WORKDIR, QB_RUN_AS (empty
-# = run as the current user), QB_SKIP_SETUP=1, QB_RUN_CMD (replaces the quality_baseline_vm.sh run command).
+# Output objects: <mode>.<label>.out.tgz, <mode>.<label>.log, <mode>.<label>.status, undertrained.<label>.json,
+# progress.NN.txt, vm.log, then DONE or FAILED.
+#
+# Test hooks (not used on GCE): QB_METADATA_BASE (file:// directory, one file per key), QB_WORKDIR, QB_SECRETS_DIR,
+# QB_RUN_AS= (empty: no users, no isolation, run as the current user), QB_RUN_AS=<prefix> (default qb), QB_SKIP_SETUP=1,
+# QB_RUN_CMD (replaces the quality_baseline_vm.sh run command).
 set -uo pipefail
 
 MD_BASE="${QB_METADATA_BASE:-http://metadata.google.internal/computeMetadata/v1/instance/attributes}"
 WORK="${QB_WORKDIR:-/var/lib/qb}"
-RUN_AS="${QB_RUN_AS-qb}"
+SECRETS="${QB_SECRETS_DIR:-/run/qb-secrets}"
+PREFIX="${QB_RUN_AS-qb}"
 VENV="${QB_VENV:-$WORK/venv}"
+SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 export PYTHONDONTWRITEBYTECODE=1 DEBIAN_FRONTEND=noninteractive
-mkdir -p "$WORK/up" "$WORK/logs"
+declare -A USER_OF=()
+umask 077
+mkdir -p "$WORK/up" "$WORK/logs" "$SECRETS/sessions"
+chmod 700 "$SECRETS"
+umask 022
 VMLOG="$WORK/vm.log"
 : > "$VMLOG"
 FAILED_REASONS=()
 
 log() { printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$VMLOG" >&2; }
 md() { curl -fsS -H 'Metadata-Flavor: Google' "$MD_BASE/$1" 2>/dev/null || true; }
-jget() {  # jget <json text> <key>: the string value, empty when absent
-    python3 -c 'import json,sys
-d=json.loads(sys.argv[1] or "{}")
-v=d.get(sys.argv[2])
-print("" if v is None else v)' "$1" "$2"
+jget() {  # jget <json> <key>: the JSON travels in the environment, never in argv
+    QB_J="$1" python3 -c 'import json,os,sys
+d=json.loads(os.environ.get("QB_J") or "{}")
+v=d.get(sys.argv[1])
+print("" if v is None else v)' "$2"
+}
+jkeys() { QB_J="$1" python3 -c 'import json,os
+print("\n".join(json.loads(os.environ.get("QB_J") or "{}")))'; }
+jmarker() {  # jmarker k v [k v ...]: a JSON object of strings, properly escaped
+    python3 -c 'import json,sys; a=sys.argv[1:]; print(json.dumps(dict(zip(a[0::2], a[1::2]))))' "$@"
+}
+curlu() {  # curlu <url> <curl args...>: the URL goes through stdin (-K -)
+    local url="$1"; shift
+    case "$url" in *'"'*|*'\'*|*$'\n'*) return 2 ;; esac
+    printf 'url = "%s"\n' "$url" | curl -K - "$@"
 }
 
 RUN="$(md qb-run)"; BUCKET="$(md qb-bucket)"; MODE="$(md qb-mode)"
 CKPTS="$(md qb-checkpoints | tr ',' ' ')"; FULL_CKPTS="$(md qb-full-checkpoints | tr ',' ' ')"
 PARALLEL="$(md qb-parallel)"; THREADS_TOTAL="$(md qb-threads)"; EXTRA="$(md qb-extra-args)"
-FIM="$(md qb-fim-rate)"; POWEROFF="$(md qb-poweroff)"; MAXH="$(md qb-max-hours)"
+FIM="$(md qb-fim-rate)"; POWEROFF="$(md qb-poweroff)"; MAXH="$(md qb-max-hours)"; MAX_OBJ="$(md qb-max-object-bytes)"
 GET_URLS="$(md qb-get-urls)"; PUT_URLS="$(md qb-put-urls)"; SHA256S="$(md qb-sha256)"
-: "${MODE:=quick}" "${POWEROFF:=1}" "${MAXH:=40}" "${FIM:=0}"
+: "${MODE:=quick}" "${POWEROFF:=1}" "${MAXH:=40}" "${FIM:=0}" "${MAX_OBJ:=536870912}"
 : "${THREADS_TOTAL:=$(nproc)}"
 
-put() {  # put <object name> <file>: PUT through the signed URL for that exact name
-    local name="$1" file="$2" url
-    url="$(jget "$PUT_URLS" "$name")"
-    [ -n "$url" ] || { echo "[$(date -u +%FT%TZ)] no signed PUT url for $name" >> "$VMLOG"; return 1; }
-    curl -fsS --retry 5 --retry-delay 10 --retry-all-errors -o /dev/null -T "$file" "$url" \
+put() {  # put <object name> <file>: one PUT to the object's resumable session (write-once)
+    local name="$1" file="$2" sess
+    sess="$(cat "$SECRETS/sessions/$name" 2>/dev/null)"
+    [ -n "$sess" ] || { echo "[$(date -u +%FT%TZ)] no upload session for $name" >> "$VMLOG"; return 1; }
+    curlu "$sess" -fsS --retry 5 --retry-delay 10 --retry-all-errors -o /dev/null -T "$file" \
         || { echo "[$(date -u +%FT%TZ)] upload of $name failed" >> "$VMLOG"; return 1; }
 }
 
-finish() {  # finish <FAILED|DONE>: last upload, then power off
-    local marker="$1"
+open_session() {  # open_session <name>: POST the signed start URL, keep the Location (the session URI) root-only
+    local name="$1" url loc
+    url="$(jget "$PUT_URLS" "$name")"
+    [ -n "$url" ] || return 1
+    loc="$(curlu "$url" -fsS --retry 3 --retry-delay 5 --retry-all-errors -X POST -d '' -D - -o /dev/null \
+            -H 'Content-Type:' -H 'x-goog-resumable: start' -H "x-goog-content-length-range: 0,$MAX_OBJ" \
+            -H 'x-goog-if-generation-match: 0' | tr -d '\r' | awk 'tolower($1)=="location:"{print $2; exit}')"
+    [ -n "$loc" ] || return 1
+    ( umask 077; printf '%s' "$loc" > "$SECRETS/sessions/$name" )
+}
+
+finish() {  # finish <FAILED|DONE>: last uploads, then power off
+    local marker="$1" u
     log "finishing: $marker"
+    for u in "${USER_OF[@]}"; do pkill -KILL -u "$u" 2>/dev/null || true; done
     put vm.log "$VMLOG" || true
-    printf '{"run":"%s","marker":"%s","utc":"%s","reasons":"%s"}\n' "$RUN" "$marker" "$(date -u +%FT%TZ)" \
-        "${FAILED_REASONS[*]:-}" > "$WORK/marker.json"
+    jmarker run "$RUN" marker "$marker" utc "$(date -u +%FT%TZ)" reasons "${FAILED_REASONS[*]:-}" > "$WORK/marker.json"
     put "$marker" "$WORK/marker.json" || true
     if [ "$POWEROFF" = 1 ]; then shutdown -h now || poweroff -f; fi
     [ "$marker" = DONE ] && exit 0 || exit 1
 }
 fail() { FAILED_REASONS+=("$*"); log "FAIL: $*"; finish FAILED; }
 
-# watchdog: a stuck run must not keep billing
-( sleep $((MAXH * 3600)); FAILED_REASONS+=("watchdog: exceeded ${MAXH}h"); log "watchdog fired"; \
-  put vm.log "$VMLOG" || true; printf '{"run":"%s","marker":"FAILED","reasons":"watchdog"}\n' "$RUN" > "$WORK/wd.json"; \
-  put FAILED "$WORK/wd.json" || true; [ "$POWEROFF" = 1 ] && { shutdown -h now || poweroff -f; } ) &
+# watchdog: a stuck run must not keep billing (it fires one hour before --max-run-duration)
+( sleep $((MAXH * 3600)); FAILED_REASONS+=("watchdog: exceeded ${MAXH}h"); log "watchdog fired"
+  jmarker run "$RUN" marker FAILED reasons watchdog > "$WORK/wd.json"
+  put vm.log "$VMLOG" || true; put FAILED "$WORK/wd.json" || true
+  if [ "$POWEROFF" = 1 ]; then shutdown -h now || poweroff -f; fi ) &
 WATCHDOG=$!
 
 log "run=$RUN bucket=$BUCKET mode=$MODE checkpoints='$CKPTS' full='$FULL_CKPTS' threads=$THREADS_TOTAL parallel='${PARALLEL}'"
-[ -n "$RUN" ] && [ -n "$CKPTS" ] || fail "metadata qb-run / qb-checkpoints missing"
+[[ "$RUN" =~ $NAME_RE ]] || fail "qb-run is not a safe name"
+[ -n "$CKPTS" ] || fail "metadata qb-checkpoints missing"
+for c in $CKPTS $FULL_CKPTS; do [[ "$c" =~ $NAME_RE ]] || fail "unsafe checkpoint label"; done
 case "$MODE" in quick|full) ;; *) fail "qb-mode must be quick or full, got '$MODE'" ;; esac
 [ -n "$GET_URLS" ] && [ -n "$PUT_URLS" ] && [ -n "$SHA256S" ] || fail "metadata qb-get-urls / qb-put-urls / qb-sha256 missing"
 for c in $FULL_CKPTS; do case " $CKPTS " in *" $c "*) ;; *) fail "qb-full-checkpoints entry $c is not in qb-checkpoints" ;; esac; done
+
+# 0. every output object gets its resumable session now, while the signed URLs are fresh (root, before any untrusted code)
+nsess=0
+for name in $(jkeys "$PUT_URLS"); do
+    [[ "$name" =~ $NAME_RE ]] || fail "unsafe output name in qb-put-urls"
+    open_session "$name" || fail "could not open an upload session for $name"
+    nsess=$((nsess + 1))
+done
+log "opened $nsess upload sessions"
 
 fetch() {  # fetch <part name> <dest file>: signed GET, then sha256 check
     local name="$1" dest="$2" url want got
     url="$(jget "$GET_URLS" "$name")"; want="$(jget "$SHA256S" "$name")"
     [ -n "$url" ] && [ -n "$want" ] || { log "no url or sha256 for $name"; return 1; }
-    curl -fsS --retry 5 --retry-delay 10 --retry-all-errors -o "$dest" "$url" || { log "download of $name failed"; return 1; }
+    curlu "$url" -fsS --retry 5 --retry-delay 10 --retry-all-errors -o "$dest" || { log "download of $name failed"; return 1; }
     got="$(sha256sum "$dest" | cut -d' ' -f1)"
     [ "$got" = "$want" ] || { log "sha256 mismatch for $name: $got != $want"; return 1; }
     log "fetched $name ($(stat -c %s "$dest") bytes, sha256 ok)"
 }
 
-# 1. the repository (a git bundle, so receipts record the exact commit) and the package manager bits it needs
+# 1. the repository (a git bundle, so receipts record the exact commit)
 command -v git >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq git; } || fail "could not install git"
 fetch repo.bundle "$WORK/repo.bundle" || fail "repo.bundle"
 REPO="$WORK/repo"
 rm -rf "$REPO"
 git clone -q "$WORK/repo.bundle" "$REPO" || fail "git clone of repo.bundle"
-log "repository at $(git -C "$REPO" rev-parse HEAD)"
+log "repository at $(git -C "$REPO" rev-parse HEAD): $(git -C "$REPO" log -1 --format=%s)"
 
 # 2. the inputs download while the toolchains install
 BUNDLE_ROOT="$WORK/extract"
@@ -120,40 +169,92 @@ BUNDLE="$BUNDLE_ROOT/bundle"
 [ -d "$BUNDLE/checkpoints" ] || fail "bundle has no checkpoints directory"
 for c in $CKPTS; do ls "$BUNDLE/checkpoints/$c"/*/config.json >/dev/null 2>&1 || fail "checkpoint $c is not in the bundle"; done
 
-# 3. an unprivileged user runs everything that executes model output; the repo, venv and bundle stay root-owned
+# 3. one user per checkpoint, then the isolation, then the output directories, all before any untrusted code runs
+i=0
+for c in $CKPTS; do i=$((i + 1)); USER_OF[$c]="${PREFIX:+$PREFIX$i}"; done
 OUT="$WORK/out"; mkdir -p "$OUT"
-if [ -n "$RUN_AS" ]; then
-    id "$RUN_AS" >/dev/null 2>&1 || useradd -m -s /bin/bash "$RUN_AS"
+if [ -n "$PREFIX" ]; then
+    [ "$(id -u)" = 0 ] || fail "isolation needs root"
+    for c in $CKPTS; do
+        u="${USER_OF[$c]}"
+        id "$u" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u" || fail "useradd $u"
+        chmod 700 "$(getent passwd "$u" | cut -d: -f6)"
+    done
     chmod -R a+rX "$REPO" "$BUNDLE_ROOT" "$VENV" 2>/dev/null || true
-    chown "$RUN_AS" "$OUT"
     chmod 755 "$WORK"
-    # the repo stays root-owned (generated code cannot edit it); let git in the receipts read it as qb
     git config --system --add safe.directory "$REPO"
+
+    command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 || fail "isolation: iptables/ip6tables missing"
+    for c in $CKPTS; do
+        uid="$(id -u "${USER_OF[$c]}")"
+        for ipt in iptables ip6tables; do
+            # inserted at the top in reverse order: DNS on lo rejected, lo accepted, everything else rejected
+            "$ipt" -I OUTPUT 1 -m owner --uid-owner "$uid" -m comment --comment qb-isolation -j REJECT \
+                && "$ipt" -I OUTPUT 1 -o lo -m owner --uid-owner "$uid" -m comment --comment qb-isolation -j ACCEPT \
+                && "$ipt" -I OUTPUT 1 -o lo -p tcp --dport 53 -m owner --uid-owner "$uid" -m comment --comment qb-isolation -j REJECT \
+                && "$ipt" -I OUTPUT 1 -o lo -p udp --dport 53 -m owner --uid-owner "$uid" -m comment --comment qb-isolation -j REJECT \
+                || fail "isolation: could not install $ipt rules for uid $uid"
+            [ "$("$ipt" -S OUTPUT | grep -c -- "--uid-owner $uid ")" -ge 4 ] || fail "isolation: $ipt rules for uid $uid not present"
+        done
+    done
+    mount -o remount,hidepid=invisible /proc || fail "isolation: could not remount /proc with hidepid=invisible"
+    for c in $CKPTS; do
+        u="${USER_OF[$c]}"
+        runuser -u "$u" -- cat /proc/1/cmdline >/dev/null 2>&1 && fail "isolation: $u can read /proc/1/cmdline"
+        runuser -u "$u" -- curl -sS --max-time 6 -o /dev/null -H 'Metadata-Flavor: Google' \
+            http://169.254.169.254/computeMetadata/v1/ >/dev/null 2>&1 && fail "isolation: $u reaches the metadata server"
+        runuser -u "$u" -- curl -sS --max-time 6 -o /dev/null https://storage.googleapis.com/ >/dev/null 2>&1 \
+            && fail "isolation: $u reaches storage.googleapis.com"
+    done
+    sa_body="$(curl -fsS --max-time 6 -H 'Metadata-Flavor: Google' "${MD_BASE%/attributes}/service-accounts/" 2>/dev/null)"
+    [ "$?" -ne 0 ] || [ -z "$sa_body" ] || fail "isolation: the metadata server lists service accounts"
+    log "isolation verified for ${#USER_OF[@]} users (iptables, ip6tables, hidepid, metadata, storage)"
 fi
-as_user() { if [ -n "$RUN_AS" ]; then runuser -u "$RUN_AS" -- env "$@"; else env "$@"; fi; }
-USER_HOME="$([ -n "$RUN_AS" ] && getent passwd "$RUN_AS" | cut -d: -f6 || echo "$WORK/home")"
-mkdir -p "$USER_HOME"; [ -n "$RUN_AS" ] && chown "$RUN_AS" "$USER_HOME"
+mkout() {  # mkout <dir> <label>: a directory only that label's user can use (root-owned in the no-users test mode)
+    if [ -n "$PREFIX" ]; then install -d -o "${USER_OF[$2]}" -m 700 "$1"; else install -d -m 700 "$1"; fi
+}
+mkdir -p "$OUT/undertrained" "$OUT/$MODE"
+[ -n "$FULL_CKPTS" ] && mkdir -p "$OUT/full"
+for c in $CKPTS; do mkout "$OUT/undertrained/$c" "$c"; mkout "$OUT/$MODE/$c" "$c"; done
+for c in $FULL_CKPTS; do mkout "$OUT/full/$c" "$c"; done
+mkdir -p "$WORK/home"
+
+user_home() { if [ -n "$PREFIX" ]; then getent passwd "${USER_OF[$1]}" | cut -d: -f6; else echo "$WORK/home"; fi; }
+as_user() {  # as_user <label> <env args...>: a clean environment, as that label's user
+    local label="$1"; shift
+    if [ -n "$PREFIX" ]; then
+        runuser -u "${USER_OF[$label]}" -- env -i PATH="$SAFE_PATH" LANG=C.UTF-8 "$@"
+    else
+        env -i PATH="$PATH" LANG=C.UTF-8 "$@"
+    fi
+}
+kill_user() { [ -n "$PREFIX" ] && pkill -KILL -u "${USER_OF[$1]}" 2>/dev/null; return 0; }
 
 # 4. the under-trained-token scan: reads only the embedding table, seconds per checkpoint
 if [ -f "$BUNDLE/token_histogram.npy" ]; then
     for c in $CKPTS; do
         ck="$(dirname "$(ls "$BUNDLE/checkpoints/$c"/*/config.json | head -n1)")"
-        mkdir -p "$OUT/undertrained"
-        if as_user HOME="$USER_HOME" CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" \
+        if as_user "$c" HOME="$(user_home "$c")" CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" \
               "$REPO/orrery-zero/eval/undertrained_tokens.py" --checkpoint "$ck" --histogram "$BUNDLE/token_histogram.npy" \
-              --fim-rate "$FIM" --out "$OUT/undertrained/$c.json" >> "$VMLOG" 2>&1; then
-            put "undertrained.$c.json" "$OUT/undertrained/$c.json" || true
+              --fim-rate "$FIM" --out "$OUT/undertrained/$c/report.json" >> "$VMLOG" 2>&1; then
+            kill_user "$c"
+            put "undertrained.$c.json" "$OUT/undertrained/$c/report.json" || true
         else
-            FAILED_REASONS+=("undertrained scan $c"); log "undertrained scan failed for $c"
+            kill_user "$c"; FAILED_REASONS+=("undertrained scan $c"); log "undertrained scan failed for $c"
         fi
     done
 else
     log "no token_histogram.npy in the bundle: the under-trained-token scan is skipped"
 fi
 
-# heartbeat: running logs and the VM log go out every 5 minutes
-( while true; do sleep 300; put vm.log "$VMLOG" || true
-    for f in "$WORK"/logs/*.log; do [ -f "$f" ] && put "$(basename "$f")" "$f" || true; done; done ) &
+# hourly progress: numbered, write-once objects
+( n=0; while [ "$n" -lt $((MAXH + 2)) ]; do
+    sleep 3600
+    f="$WORK/up/progress.$(printf '%02d' "$n").txt"
+    { date -u +%FT%TZ; tail -n 100 "$VMLOG"; for l in "$WORK"/logs/*.log; do [ -f "$l" ] && { echo "== $(basename "$l")"; tail -n 20 "$l"; }; done; } > "$f"
+    put "progress.$(printf '%02d' "$n").txt" "$f" || true
+    n=$((n + 1))
+done ) &
 HEARTBEAT=$!
 
 # 5. one quality_baseline process per checkpoint, threads split evenly
@@ -165,21 +266,19 @@ run_phase() {  # run_phase <mode> <labels...>
     local threads=$(( THREADS_TOTAL / par )); [ "$threads" -ge 1 ] || threads=1
     log "phase $mode: ${labels[*]} ($par at a time, $threads threads each)"
     declare -A pid_label=()
-    local next=0 running=0 done_pid label rc
+    local next=0 running=0 done_pid label rc home
     while [ "$next" -lt "$n" ] || [ "$running" -gt 0 ]; do
         while [ "$next" -lt "$n" ] && [ "$running" -lt "$par" ]; do
-            label="${labels[$next]}"; next=$((next + 1))
-            mkdir -p "$OUT/$mode/$label"
-            [ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$OUT/$mode"
+            label="${labels[$next]}"; next=$((next + 1)); home="$(user_home "$label")"
             if [ -n "${QB_RUN_CMD:-}" ]; then
                 # shellcheck disable=SC2086
-                ( cd "$REPO" && as_user HOME="$USER_HOME" QB_ONLY="$label" QB_THREADS="$threads" bash -c "$QB_RUN_CMD" _ \
+                ( cd "$REPO" && as_user "$label" HOME="$home" QB_ONLY="$label" QB_THREADS="$threads" bash -c "$QB_RUN_CMD" _ \
                     "$BUNDLE" "$OUT/$mode/$label" "--$mode" $EXTRA ) > "$WORK/logs/$mode.$label.log" 2>&1 &
             else
                 # shellcheck disable=SC2086
-                ( cd "$REPO" && as_user HOME="$USER_HOME" ORRERY_QB_DISPOSABLE_VM=1 QB_VENV="$VENV" QB_ONLY="$label" \
+                ( cd "$REPO" && as_user "$label" HOME="$home" ORRERY_QB_DISPOSABLE_VM=1 QB_VENV="$VENV" QB_ONLY="$label" \
                     QB_THREADS="$threads" CUDA_VISIBLE_DEVICES=-1 \
-                    ORRERY_MULTILANG_CACHE_DIR="$USER_HOME/cache/$mode-$label" \
+                    ORRERY_MULTILANG_CACHE_DIR="$home/cache/$mode-$label" \
                     QB_EXECUTION_ENVIRONMENT=disposable-gcp-vm \
                     bash "$REPO/orrery-zero/ops/quality_baseline_vm.sh" run "$BUNDLE" "$OUT/$mode/$label" "--$mode" $EXTRA ) \
                     > "$WORK/logs/$mode.$label.log" 2>&1 &
@@ -188,11 +287,12 @@ run_phase() {  # run_phase <mode> <labels...>
             log "started $mode $label (pid $!)"
         done
         wait -n -p done_pid; rc=$?
-        label="${pid_label[$done_pid]:-}"; running=$((running - 1))
+        label="${pid_label[$done_pid]:-}"
         [ -n "$label" ] || continue
+        running=$((running - 1))
+        kill_user "$label"   # nothing of that user may still run (or write) while its output is archived
         log "finished $mode $label exit=$rc"
-        printf '{"label":"%s","mode":"%s","exit_code":%d,"utc":"%s"}\n' "$label" "$mode" "$rc" "$(date -u +%FT%TZ)" \
-            > "$WORK/up/$mode.$label.status"
+        jmarker label "$label" mode "$mode" exit_code "$rc" utc "$(date -u +%FT%TZ)" > "$WORK/up/$mode.$label.status"
         tar -C "$OUT/$mode" -czf "$WORK/up/$mode.$label.out.tgz" "$label" || FAILED_REASONS+=("tar $mode $label")
         put "$mode.$label.out.tgz" "$WORK/up/$mode.$label.out.tgz" || FAILED_REASONS+=("upload $mode.$label.out.tgz")
         put "$mode.$label.log" "$WORK/logs/$mode.$label.log" || true
@@ -205,5 +305,4 @@ run_phase "$MODE" $CKPTS
 if [ "$MODE" = quick ] && [ -n "$FULL_CKPTS" ]; then run_phase full $FULL_CKPTS; fi
 
 kill "$HEARTBEAT" "$WATCHDOG" 2>/dev/null || true
-for f in "$WORK"/logs/*.log; do [ -f "$f" ] && put "$(basename "$f")" "$f" || true; done
 if [ "${#FAILED_REASONS[@]}" -eq 0 ]; then finish DONE; else finish FAILED; fi

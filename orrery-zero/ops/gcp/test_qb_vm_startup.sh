@@ -1,73 +1,163 @@
 #!/usr/bin/env bash
-# Offline test of qb_vm_startup.sh: metadata and every signed URL are file:// URLs (curl reads and writes them), setup is
-# skipped, the quality_baseline run is a stub. Needs bash, curl, python3, git, tar. Run it from anywhere:
-#   bash orrery-zero/ops/gcp/test_qb_vm_startup.sh
+# Offline test of qb_vm_startup.sh. GET urls are file:// URLs; the output "bucket" is a small local HTTP server that speaks
+# the resumable-upload protocol (POST start with the signed headers -> Location, PUT to the session). Setup is skipped and the
+# quality_baseline run is a stub. Needs bash, curl, python3, git, tar. The last case (one user per checkpoint, iptables,
+# hidepid, ownership) runs only as root, e.g. `wsl -d <distro> -u root -- bash orrery-zero/ops/gcp/test_qb_vm_startup.sh`.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$HERE/../../.." && pwd)"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/meta" "$T/parts" "$T/out"
+SRV=""
+cleanup() {
+    [ -n "$SRV" ] && kill "$SRV" 2>/dev/null || true
+    if [ "$(id -u)" = 0 ]; then
+        for ipt in iptables ip6tables; do
+            command -v "$ipt" >/dev/null 2>&1 || continue
+            "$ipt" -S OUTPUT 2>/dev/null | grep qb-isolation | sed 's/^-A/-D/' | while read -r r; do "$ipt" $r || true; done
+        done
+        mount -o remount,hidepid=off /proc 2>/dev/null || true
+        for u in qbt1 qbt2; do id "$u" >/dev/null 2>&1 && userdel -r "$u" >/dev/null 2>&1 || true; done
+    fi
+    rm -rf "$T"
+}
+trap cleanup EXIT
+mkdir -p "$T/meta" "$T/parts" "$T/out" "$T/venv/bin"
+chmod 755 "$T"
 
 # a tiny stand-in repository: the test is about the driver, not the code under test
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@invalid
 git init -q "$T/mini"
 printf 'x\n' > "$T/mini/file.txt"
 (cd "$T/mini" && git add file.txt && git commit -q -m init && git bundle create "$T/parts/repo.bundle" HEAD >/dev/null 2>&1)
-python3 - "$T" <<'PY'
+
+cat > "$T/mock_gcs.py" <<'PY'
+import http.server, json, os, sys
+out, hdrlog = sys.argv[1], sys.argv[2]
+seen = set()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        name = self.path.split("/start/")[1].split("?")[0]
+        h = {k.lower(): v for k, v in self.headers.items()}
+        ok = h.get("x-goog-resumable") == "start" and h.get("x-goog-if-generation-match") == "0" \
+            and h.get("x-goog-content-length-range", "").startswith("0,")
+        open(hdrlog, "a").write(json.dumps({"name": name, "ok": ok}) + "\n")
+        if not ok or name in seen:
+            self.send_response(412 if name in seen else 400); self.send_header("Content-Length", "0"); self.end_headers(); return
+        seen.add(name)
+        self.send_response(200)
+        self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/session/{name}")
+        self.send_header("Content-Length", "0"); self.end_headers()
+    def do_PUT(self):
+        name = self.path.split("/session/")[1]
+        n = int(self.headers.get("Content-Length", "0"))
+        open(os.path.join(out, name), "wb").write(self.rfile.read(n))
+        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(os.path.join(os.path.dirname(out), "port"), "w").write(str(srv.server_port))
+srv.serve_forever()
+PY
+start_srv() {
+    rm -f "$T/port"
+    python3 "$T/mock_gcs.py" "$T/out" "$T/starts.log" &
+    SRV=$!
+    for _ in $(seq 1 50); do [ -f "$T/port" ] && break; sleep 0.1; done
+    PORT="$(cat "$T/port")"
+}
+start_srv
+
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = --out ] && out="$2"; shift; done\necho "{\\"ok\\":1}" > "$out"\n' > "$T/venv/bin/python"
+chmod 755 "$T/venv/bin/python"
+
+make_meta() {  # make_meta <ckB tar is intact: 1|0>
+    python3 - "$T" "$PORT" <<'PY'
 import hashlib, io, json, sys, tarfile
-t = sys.argv[1]
+t, port = sys.argv[1], sys.argv[2]
 def add(tf, name, data=b"{}"):
     ti = tarfile.TarInfo(name); ti.size = len(data); tf.addfile(ti, io.BytesIO(data))
 with tarfile.open(f"{t}/parts/common.tar", "w") as tf:
-    add(tf, "bundle/checkpoints/.keep", b"")  # directory placeholder
     add(tf, "bundle/evalsets/manifest.json")
+    add(tf, "bundle/token_histogram.npy", b"hist")
 for label in ("ckA", "ckB"):
     with tarfile.open(f"{t}/parts/ckpt-{label}.tar", "w") as tf:
         add(tf, f"bundle/checkpoints/{label}/hf/config.json")
 names = ["repo.bundle", "common.tar", "ckpt-ckA.tar", "ckpt-ckB.tar"]
 sha = {n: hashlib.sha256(open(f"{t}/parts/{n}", "rb").read()).hexdigest() for n in names}
 get = {n: f"file://{t}/parts/{n}" for n in names}
-outs = ["vm.log", "DONE", "FAILED"]
+outs = ["vm.log", "DONE", "FAILED", "progress.00.txt", "undertrained.ckA.json", "undertrained.ckB.json"]
 for m, ls in (("quick", ("ckA", "ckB")), ("full", ("ckA",))):
     for l in ls:
         outs += [f"{m}.{l}.out.tgz", f"{m}.{l}.log", f"{m}.{l}.status"]
-put = {n: f"file://{t}/out/{n}" for n in outs}
+put = {n: f"http://127.0.0.1:{port}/start/{n}?X-Goog-Signature=abc" for n in outs}
 meta = {"qb-run": "t1", "qb-bucket": "b", "qb-mode": "quick", "qb-checkpoints": "ckA ckB", "qb-full-checkpoints": "ckA",
         "qb-parallel": "2", "qb-threads": "8", "qb-poweroff": "0", "qb-extra-args": "--limit-per-suite 2",
         "qb-get-urls": json.dumps(get), "qb-put-urls": json.dumps(put), "qb-sha256": json.dumps(sha)}
 for k, v in meta.items():
     open(f"{t}/meta/{k}", "w").write(v)
 PY
-
-run_vm() {
-    QB_METADATA_BASE="file://$T/meta" QB_WORKDIR="$T/work" QB_RUN_AS= QB_SKIP_SETUP=1 \
-        QB_RUN_CMD='echo "only=$QB_ONLY threads=$QB_THREADS args=${*:3}" > "$2/result.txt"; exit "${STUB_EXIT:-0}"' \
-        bash "$HERE/qb_vm_startup.sh" > "$T/stdout.txt" 2>&1
 }
+make_meta
 
-# 1. everything passes: DONE, one tgz per (mode, label), threads split 8 / 2
-run_vm || { cat "$T/stdout.txt"; echo "FAIL: run 1 exited non-zero"; exit 1; }
-for f in DONE vm.log quick.ckA.out.tgz quick.ckB.out.tgz full.ckA.out.tgz quick.ckA.status full.ckA.log; do
-    [ -f "$T/out/$f" ] || { cat "$T/stdout.txt"; echo "FAIL: missing $f"; exit 1; }
-done
+STUB='echo "only=$QB_ONLY threads=$QB_THREADS args=${*:3} user=$(id -un) owner=$(stat -c %U "$2")" > "$2/result.txt"'
+run_vm() {  # run_vm <QB_RUN_AS value>
+    QB_METADATA_BASE="file://$T/meta" QB_WORKDIR="$T/work" QB_SECRETS_DIR="$T/secrets" QB_RUN_AS="$1" QB_SKIP_SETUP=1 \
+        QB_VENV="$T/venv" QB_RUN_CMD="$STUB; exit ${STUB_EXIT:-0}" bash "$HERE/qb_vm_startup.sh" > "$T/stdout.txt" 2>&1
+}
+reset() {
+    kill "$SRV" 2>/dev/null || true
+    rm -rf "$T/out" "$T/work" "$T/secrets" "$T/starts.log"; mkdir -p "$T/out"
+    start_srv; make_meta
+}
+need() { for f in "$@"; do [ -f "$T/out/$f" ] || { cat "$T/stdout.txt"; echo "FAIL: missing $f"; exit 1; }; done; }
+
+# 1. no users: DONE, one tgz per (mode, label), threads split 8 / 2, the histogram scan, resumable headers
+run_vm "" || { cat "$T/stdout.txt"; echo "FAIL: run 1 exited non-zero"; exit 1; }
+need DONE vm.log quick.ckA.out.tgz quick.ckB.out.tgz full.ckA.out.tgz quick.ckA.status full.ckA.log undertrained.ckA.json undertrained.ckB.json
 [ ! -f "$T/out/FAILED" ] || { echo "FAIL: FAILED marker present"; exit 1; }
 tar -xzOf "$T/out/quick.ckA.out.tgz" ckA/result.txt | grep -q "only=ckA threads=4 args=--quick --limit-per-suite 2" \
     || { tar -xzOf "$T/out/quick.ckA.out.tgz" ckA/result.txt; echo "FAIL: quick args/threads"; exit 1; }
 tar -xzOf "$T/out/full.ckA.out.tgz" ckA/result.txt | grep -q "threads=8 args=--full" || { echo "FAIL: full phase threads"; exit 1; }
-echo "ok 1: DONE, receipts uploaded, threads split"
+if grep -q '"ok": false' "$T/starts.log"; then cat "$T/starts.log"; echo "FAIL: a session start lacked a signed header"; exit 1; fi
+[ "$(wc -l < "$T/starts.log")" -ge 15 ] || { echo "FAIL: sessions were not opened for every output"; exit 1; }
+echo "ok 1: DONE, receipts and histogram scan uploaded through resumable sessions, threads split"
 
 # 2. a failing run: FAILED marker, receipts still uploaded
-rm -rf "$T/out" "$T/work"; mkdir -p "$T/out"
-STUB_EXIT=4 run_vm && { echo "FAIL: run 2 should exit non-zero"; exit 1; }
+reset
+if STUB_EXIT=4 run_vm ""; then echo "FAIL: run 2 should exit non-zero"; exit 1; fi
 [ -f "$T/out/FAILED" ] && [ ! -f "$T/out/DONE" ] && [ -f "$T/out/quick.ckA.out.tgz" ] || { echo "FAIL: run 2 markers"; exit 1; }
 echo "ok 2: FAILED marker, receipts still uploaded"
 
 # 3. a corrupted part: fail closed before anything runs
-rm -rf "$T/out" "$T/work"; mkdir -p "$T/out"
+reset
 echo junk >> "$T/parts/ckpt-ckB.tar"
-run_vm && { echo "FAIL: run 3 should exit non-zero"; exit 1; }
+if run_vm ""; then echo "FAIL: run 3 should exit non-zero"; exit 1; fi
 [ -f "$T/out/FAILED" ] && [ ! -f "$T/out/quick.ckA.out.tgz" ] || { echo "FAIL: run 3 should stop before running"; exit 1; }
 grep -q "sha256 mismatch" "$T/work/vm.log" || { echo "FAIL: no sha mismatch in the log"; exit 1; }
 echo "ok 3: sha256 mismatch stops the run"
+
+# 4. a hostile label is refused before anything is downloaded
+reset
+printf 'ckA ../evil' > "$T/meta/qb-checkpoints"
+if run_vm ""; then echo "FAIL: run 4 should exit non-zero"; exit 1; fi
+grep -q "unsafe checkpoint label" "$T/work/vm.log" || { echo "FAIL: run 4 reason"; exit 1; }
+echo "ok 4: unsafe labels refused"
+
+# 5. as root: one user per checkpoint, output dirs owned by them, iptables owner rules, hidepid
+if [ "$(id -u)" = 0 ] && command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1; then
+    reset
+    run_vm qbt || { cat "$T/stdout.txt"; echo "FAIL: run 5 exited non-zero"; exit 1; }
+    need DONE quick.ckA.out.tgz quick.ckB.out.tgz full.ckA.out.tgz undertrained.ckA.json
+    tar -xzOf "$T/out/quick.ckA.out.tgz" ckA/result.txt | grep -q "user=qbt1 owner=qbt1" || { echo "FAIL: ckA not run as qbt1"; exit 1; }
+    tar -xzOf "$T/out/quick.ckB.out.tgz" ckB/result.txt | grep -q "user=qbt2 owner=qbt2" || { echo "FAIL: ckB not run as qbt2"; exit 1; }
+    [ "$(stat -c '%U %a' "$T/work/out/undertrained/ckA")" = "qbt1 700" ] || { echo "FAIL: undertrained dir ownership"; exit 1; }
+    [ "$(stat -c '%U %a' "$T/work/out/full/ckA")" = "qbt1 700" ] || { echo "FAIL: full dir ownership"; exit 1; }
+    [ "$(stat -c '%U %a' "$T/work/out/quick/ckB")" = "qbt2 700" ] || { echo "FAIL: quick dir ownership"; exit 1; }
+    [ "$(iptables -S OUTPUT | grep -c qb-isolation)" -ge 8 ] && [ "$(ip6tables -S OUTPUT | grep -c qb-isolation)" -ge 8 ] \
+        || { echo "FAIL: owner rules missing"; exit 1; }
+    if runuser -u qbt1 -- cat /proc/1/cmdline >/dev/null 2>&1; then echo "FAIL: hidepid"; exit 1; fi
+    [ "$(stat -c %a "$T/secrets")" = 700 ] || { echo "FAIL: secrets dir mode"; exit 1; }
+    if runuser -u qbt1 -- ls "$T/secrets" >/dev/null 2>&1; then echo "FAIL: qbt1 can read the sessions"; exit 1; fi
+    echo "ok 5: per-checkpoint users, ownership, iptables/ip6tables rules, hidepid, root-only sessions"
+else
+    echo "skip 5: needs root with iptables (try: wsl -u root)"
+fi
 echo "ALL OK"

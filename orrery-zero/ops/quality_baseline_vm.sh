@@ -140,7 +140,7 @@ cmd_setup() {
     . /etc/os-release
     sudo apt-get update
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip git g++ bash coreutils \
-        util-linux bsdextrautils wget ca-certificates
+        util-linux bsdextrautils wget ca-certificates iptables procps curl
     # .NET from the Ubuntu archive; the Microsoft repository (added for PowerShell) must not replace it with its own
     # dotnet packages (mixing the two breaks the SDK), so it is pinned below the archive for those packages.
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y dotnet-sdk-8.0
