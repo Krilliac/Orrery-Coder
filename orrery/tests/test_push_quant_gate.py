@@ -113,6 +113,7 @@ def numeric_record(kind: str = "bf16", normalized: float = 0.004, std: float = 2
     return {"prompt_set": QP.NUMERIC_PROMPT_SET, "prompts_sha256": QP.NUMERIC_PROMPTS_SHA256, "top_k": QP.NUMERIC_TOP_K,
             "metric": QP.NUMERIC_METRIC, "tolerance": tol, "prompts": prompts, "max_gap": max(p["gap"] for p in prompts),
             "max_normalized_gap": worst, "ok": worst <= tol and top1, "weight_kind": kind, "reference_weights_rounded_to": kind,
+            "reference_rounding": QP.NUMERIC_REFERENCE_ROUNDING,
             "reference_dtype": QP.NUMERIC_REFERENCE_DTYPE, "reference_device": "cpu", "hf_dtype": "bfloat16",
             "n_gpu_layers": 0}
 
@@ -414,6 +415,8 @@ def _loosened_tolerance(r):
         (lambda r: r["numeric_check"].update(metric="absolute-v0"), "metric"),
         (lambda r: r["numeric_check"].update(top_k=3), "top_k"),
         (lambda r: r["numeric_check"].update(reference_dtype="bfloat16"), "reference_dtype"),
+        (lambda r: r["numeric_check"].pop("reference_rounding"), "reference_rounding"),  # the pre-F03 all-tensor rule
+        (lambda r: r["numeric_check"].update(reference_rounding="weight-type-all-v0"), "reference_rounding"),
         (lambda r: r["numeric_check"].update(weight_kind="q8_0"), "no tolerance for weight_kind 'q8_0'"),
         (lambda r: r["numeric_check"].pop("weight_kind"), "no tolerance for weight_kind None"),
         (lambda r: r["numeric_check"].pop("reference_weights_rounded_to"), "reference_weights_rounded_to"),

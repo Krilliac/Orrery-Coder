@@ -10,10 +10,12 @@ the gate refuses to start a code suite without one, and there is no native-execu
 
 Export checks, both enabled by ``--hf-checkpoint`` (a release needs it): the HF sanity pass (the HF model vs the
 reference GGUF on the same probes; a disagreement voids the gate) and the numeric check (llama-server's top-5
-next-token log-probabilities for the reference GGUF vs a float32 PyTorch model whose weights were first rounded to the
-reference's weight type, on ``NUMERIC_PROMPTS``; each prompt's largest gap divided by that prompt's PyTorch logit std
-must be within ``quant_gate_protocol.NUMERIC_NORMALIZED_TOLERANCE`` for the weight type, and the top-1 tokens must
-agree; a miss voids the gate). The numeric check runs first, before any arm, on CPU unless ``--hf-device`` is given; a
+next-token log-probabilities for the reference GGUF vs a float32 PyTorch model each of whose parameters was first
+rounded to the type the reference GGUF stores it as: matrices to the weight type, the F32 norm gains, Q/K norms and
+value-residual lambdas left at their float32 values; ``round_weights_to_gguf``), on ``NUMERIC_PROMPTS``; each
+prompt's largest gap divided by that prompt's PyTorch logit std must be within
+``quant_gate_protocol.NUMERIC_NORMALIZED_TOLERANCE`` for the weight type, and the top-1 tokens must agree; a miss voids
+the gate). The numeric check runs first, before any arm, on CPU unless ``--hf-device`` is given; a
 miss or any exception inside it voids the run with zero arms measured. MBPP-sanitized is loaded once up front and must
 have exactly 257 tasks (its sha256 goes in the receipt); a missing or wrong-sized file voids the run before any arm. A
 reference that scores below ``REFERENCE_FLOOR`` on every probe is vacuous and voids the gate too. Every code suite at 0%
@@ -67,7 +69,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -98,6 +100,8 @@ PROMPT_TEMPLATE = "orrery-document-prompt-v1"  # orrery.document_prompts.encode_
 NUMERIC_TOP_K = QP.NUMERIC_TOP_K
 # torch dtype attribute for each unquantized GGUF weight kind (the numeric reference rounds its weights to it)
 WEIGHT_KIND_TORCH_DTYPE = {"bf16": "bfloat16", "f16": "float16", "f32": "float32"}
+# kind of each unquantized ggml tensor type (ggml.h: F32 = 0, F16 = 1, BF16 = 30)
+GGML_TYPE_KIND = {0: "f32", 1: "f16", 30: "bf16"}
 
 
 def _numeric_prompts() -> tuple[str, ...]:
@@ -434,21 +438,79 @@ def weight_kind(weight_types: Sequence[int]) -> str:
     raise ValueError(f"no numeric tolerance for reference weight types {sorted(types)}")
 
 
-def round_weights_to(model: Any, kind: str) -> str:
-    """Round every floating parameter of ``model`` (float32) to the GGUF weight type ``kind`` and back, in place.
+def reference_precision_map(model: Any, tensor_types: Mapping[str, int], *,
+                            loop_cond_folded: bool = False) -> tuple[dict[str, str], list[str]]:
+    """``({parameter name: kind}, [parameters with no GGUF tensor])`` for the numeric reference ``model``.
 
-    The numeric reference then holds the same weight values the export does, so the check sees only compute error.
-    Parameters shared by tied modules are visited once (``parameters()`` de-duplicates) and stay shared. Returns the
-    kind it applied (the receipt's ``reference_weights_rounded_to`` records this value, not the requested one).
-    Raises KeyError for an unknown ``kind``."""
+    Each floating parameter is mapped through the export schema (``export_gguf.gguf_tensor_names``, from
+    ``model.config``) to the GGUF tensor(s) written from it, and its kind is the ggml type those tensors are actually
+    stored as in ``tensor_types`` (``{GGUF tensor name: ggml type}`` read from the reference GGUF): matrices at the
+    export's weight type, norm gains / Q-K norms / value-residual lambdas / MoE routers at F32. Tied parameters appear
+    once (``named_parameters`` de-duplicates). Fails closed (ValueError) when a parameter has no place in the schema,
+    a mapped tensor is missing, a fused parameter's slices disagree, a type is not F32 / F16 / BF16, or a GGUF tensor
+    (other than the synthesized MoE ``exp_probs_b.bias``) is written from no parameter. Pure; reads nothing."""
+    from orrery.export_gguf import gguf_tensor_names
+
+    cfg = model.config.to_dict()
+    kinds: dict[str, str] = {}
+    not_stored: list[str] = []
+    covered: set[str] = set()
+    for name, prm in model.named_parameters():
+        if not prm.is_floating_point():
+            continue
+        targets = gguf_tensor_names(name, cfg, loop_cond_folded=loop_cond_folded)
+        if not targets:
+            not_stored.append(name)
+            continue
+        missing = [t for t in targets if t not in tensor_types]
+        if missing:
+            raise ValueError(f"reference parameter {name} maps to {missing}, which the reference GGUF does not contain")
+        found = {GGML_TYPE_KIND.get(int(tensor_types[t])) for t in targets}
+        if None in found:
+            raise ValueError(f"reference parameter {name} is stored as ggml type(s) {sorted({tensor_types[t] for t in targets})}"
+                             "; the numeric reference mirrors only F32 / F16 / BF16 tensors")
+        if len(found) != 1:
+            raise ValueError(f"reference parameter {name} is split across tensors of different types {sorted(found)}")
+        kinds[name] = found.pop()
+        covered.update(targets)
+    orphans = sorted(t for t in tensor_types if t not in covered and not t.endswith(".exp_probs_b.bias"))
+    if orphans:
+        raise ValueError(f"reference GGUF tensors {orphans[:8]} are written from no parameter of the reference model")
+    return kinds, not_stored
+
+
+def round_weights_to_gguf(model: Any, gguf_path: Path) -> dict[str, Any]:
+    """Round every floating parameter of the float32 ``model`` in place to the type the GGUF at ``gguf_path`` stores it
+    as, and back to float32 (per tensor: ``reference_precision_map`` on the GGUF's own tensor table).
+
+    The numeric reference then holds exactly the values the export stores, so the check sees only compute error: a
+    BF16 export's matrices are BF16-rounded while its F32 norm gains, Q/K norms and lambdas keep their float32 values.
+    Parameters with no tensor of their own (folded ``loop_cond``) stay float32; with a folded ``loop_cond`` the stored
+    ``token_embd.weight`` is the rounded fold, which no per-parameter rounding reproduces exactly (recorded as
+    ``loop_cond_folded``). Returns the record the receipt keeps: ``policy`` (``QP.NUMERIC_REFERENCE_ROUNDING``),
+    ``rounded_to`` (the loosest kind applied: what ``reference_weights_rounded_to`` records), ``kind_counts``,
+    ``tensor_kinds`` ({parameter: kind}), ``not_stored`` and ``loop_cond_folded``. Raises ValueError (see
+    ``reference_precision_map``) rather than compare against a guessed reference."""
     import torch
+    from orrery.export_gguf import read_gguf_header
 
-    dtype = getattr(torch, WEIGHT_KIND_TORCH_DTYPE[kind])
+    header = read_gguf_header(Path(gguf_path))
+    types = {name: int(t["type"]) for name, t in header["tensors"].items()}
+    folded = bool(header["metadata"].get("orrery.loop_cond_folded", False))
+    kinds, not_stored = reference_precision_map(model, types, loop_cond_folded=folded)
+    params = dict(model.named_parameters())
     with torch.no_grad():
-        for p in model.parameters():
-            if p.is_floating_point():
-                p.data = p.data.to(dtype).to(torch.float32)
-    return kind
+        for name, kind in kinds.items():
+            prm = params[name]
+            prm.data = prm.data.to(getattr(torch, WEIGHT_KIND_TORCH_DTYPE[kind])).to(torch.float32)
+        for name in not_stored:
+            params[name].data = params[name].data.to(torch.float32)
+    counts = {k: sum(1 for v in kinds.values() if v == k) for k in sorted(set(kinds.values()))}
+    rounded_to = next((k for k in ("bf16", "f16", "f32") if k in counts), None)
+    if rounded_to is None:
+        raise ValueError("the reference model has no parameter stored in the reference GGUF")
+    return {"policy": QP.NUMERIC_REFERENCE_ROUNDING, "rounded_to": rounded_to, "kind_counts": counts,
+            "tensor_kinds": dict(sorted(kinds.items())), "not_stored": sorted(not_stored), "loop_cond_folded": folded}
 
 
 def numeric_check(url: str, model: Any, tok: Any, *, tolerance: float, prompts: Sequence[str] = NUMERIC_PROMPTS,
@@ -459,7 +521,7 @@ def numeric_check(url: str, model: Any, tok: Any, *, tolerance: float, prompts: 
     the server's ids and PyTorch's logit std over the vocabulary; the gap, normalized gap and top-1 agreement are derived
     from those by ``QP.numeric_prompt_figures`` (the checker derives them again). ``ok`` when the largest normalized gap
     is within ``tolerance`` and every top-1 agrees: top-1 alone is not enough, a layer-order bug can keep it. The model
-    is borrowed (no grad); the caller rounds its weights (``round_weights_to``) before the call.
+    is borrowed (no grad); the caller rounds its weights (``round_weights_to_gguf``) before the call.
     """
     import torch
 
@@ -789,12 +851,14 @@ def _run(args: argparse.Namespace, serve: Callable[..., Any]) -> dict[str, Any]:
                 args.hf_checkpoint, tokenizer_dir=args.tokenizer_dir, device=device,
                 dtype=torch.float32, trust_remote_code=False, local_files_only=True)
             try:
-                rounded_to = round_weights_to(model, kind)
+                precision = round_weights_to_gguf(model, args.reference_gguf)
                 with serve_arm(args.reference_gguf) as url:
                     record = numeric_check(url, model.eval(), tok, tolerance=QP.NUMERIC_NORMALIZED_TOLERANCE[kind])
             finally:
                 del model
-            return dict(record, weight_kind=kind, reference_weights_rounded_to=rounded_to,
+            return dict(record, weight_kind=kind, reference_weights_rounded_to=precision["rounded_to"],
+                        reference_rounding=precision["policy"],
+                        reference_precision={k: v for k, v in precision.items() if k not in ("policy", "rounded_to")},
                         reference_dtype=QP.NUMERIC_REFERENCE_DTYPE, reference_device=str(device),
                         hf_dtype=args.hf_dtype, n_gpu_layers=args.n_gpu_layers)
 
