@@ -1,0 +1,86 @@
+{
+  "adapter": {
+    "_todo_verify": "Field names checked 2026-12-10 against the dataset card's dataset_info features (repo_path, files[].{content_id, content, size_bytes, file_path, file_timestamp (int64 Unix s), language (go-enry/Linguist name), is_vendor, license_type ('permissive'|'no_license'), detected_licenses}) and against shard part-00000 of the real data.",
+    "file_fields": {
+      "content": "content",
+      "detected_licenses": "detected_licenses",
+      "file_timestamp": "file_timestamp",
+      "language": "language",
+      "license_type": "license_type",
+      "path": "file_path"
+    },
+    "files_field": "files",
+    "optional_file_fields": {
+      "content_id": "content_id",
+      "is_vendor": "is_vendor"
+    },
+    "prefilter_languages": false,
+    "repo_field": "repo_path",
+    "report_dated_from": "2024-01-01"
+  },
+  "attribution_text": "HuggingFaceCode/stack-v3-train (The Stack v3). Per-file licences apply; permissive files only.",
+  "author": "HuggingFaceCode",
+  "dataset_id": "HuggingFaceCode/stack-v3-train",
+  "dataset_licence": "stack-v3-per-file",
+  "date_policy": {
+    "allow_undated": false,
+    "mode": "window",
+    "not_before": "2024-01-01"
+  },
+  "decon_blocklist_file": "recent_code_blocklist.json",
+  "excluded_configs": [],
+  "exercise_profile": "drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema"
+  ],
+  "family": "human_model_selected",
+  "generator": "none",
+  "languages": [
+    "batch",
+    "c",
+    "cmake",
+    "cpp",
+    "csharp",
+    "css",
+    "dockerfile",
+    "go",
+    "html",
+    "java",
+    "javascript",
+    "json",
+    "kotlin",
+    "lua",
+    "makefile",
+    "markdown",
+    "php",
+    "powershell",
+    "python",
+    "ruby",
+    "rust",
+    "shell",
+    "sql",
+    "typescript",
+    "yaml"
+  ],
+  "licence_allow": [
+    "permissive"
+  ],
+  "licence_url": "https://huggingface.co/datasets/HuggingFaceCode/stack-v3-train",
+  "name": "stack_v3_train_fresh",
+  "parse_overrides": {},
+  "pointer_source": false,
+  "priority": 40,
+  "provenance": "human_model_selected",
+  "revision": null,
+  "selector": null,
+  "title": "Stack v3 train (fresh, 2024+)",
+  "unverified_fields": [
+    "owner decision 2026-12-10 (Nathan, chat: 'Allow recent code'): window date policy replaces the 2022-06-01 cutoff for this source only",
+    "dataset_licence token 'stack-v3-per-file' and licence_url: dataset-card terms not read; dataset terms must be accepted by the owner before any download",
+    "family/provenance: human_model_selected chosen so the bulk-code mix cap (0.25 of language tokens) applies, not the 5M human_curated cap; the dataset card's selection method was not read",
+    "VERIFIED (shard part-00000, 2026-12-10): in all 14,565 multi-file repos every file carries the identical file_timestamp, so it is the repository snapshot time, not a per-file date. The 2024+ window therefore selects repositories whose snapshot/HEAD is 2024 or later (the current state of maintained repos), not code written in 2024+. The card's crawl ended 2025-08-07, which is the effective end of the window.",
+    "VERIFIED: license_type takes only 'permissive' and 'no_license' (card); ~94% of shard bytes are no_license, which permissive-only drops.",
+    "language labels are go-enry names; TSX and JSX are mapped by the adapter (language_aliases) to typescript/javascript"
+  ]
+}
