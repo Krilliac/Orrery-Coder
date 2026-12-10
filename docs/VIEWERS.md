@@ -172,6 +172,15 @@ before each pull, a leftover `checkpoints/_incoming` folder and any training sta
 under `hf_step_*` from a killed pull or extraction are deleted, so they cannot keep the 18 GiB
 free-disk check failing.
 
+Only one bridge per run directory pulls or cleans up. A bridge holds an exclusive OS lock on
+`cloud_relay/checkpoints/.bridge.lock` for its lifetime (released when the process ends). A second
+bridge on the same run directory (a second Command Center, say) logs that it runs read-only: it still
+polls and shows status, `cloud_relay.snapshot_pulls_read_only` is true, and *Sync HF → 3D Map* is
+refused there. It takes over on its next attempt once the first has gone.
+
+A pull counts as done only when the extractor exits 0 and `neural_map/snapshots/<id>.json` exists
+afterwards; exit 0 without that file is a failed pull and backs off like any other.
+
 #### Model architecture panel
 
 <img alt="Model architecture panel: a block diagram of token embedding, a decoder block repeated 20 times (RMSNorm, grouped-query attention with QK-RMSNorm, RoPE theta 10 k and value residual, RMSNorm, SwiGLU MLP) and final RMSNorm into the tied LM head; below it a specification table, a parameter budget summing to 968,973,331 with a consistency check, and the training recipe read from the newest HF checkpoint including 14 trainer flags." src="media/command_center_model_panel.jpg" width="880">

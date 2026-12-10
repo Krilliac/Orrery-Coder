@@ -148,6 +148,7 @@ class Pulled:
 
     def __init__(self) -> None:
         self.bundles: list[tuple[dict[str, Any], bytes]] = []
+        self.write_snapshot = True  # False: the extractor exits 0 without producing the snapshot
 
 
 def _make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hub: FakeHub, tag: str):
@@ -176,7 +177,11 @@ def _make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hub: FakeHub, 
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             wf = meta_p.parent / str(meta.get("weight_file") or "model.safetensors")
             pulled.bundles.append((meta, wf.read_bytes() if wf.is_file() else b""))
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if pulled.write_snapshot:
+                snap = bridge.run_dir / "neural_map" / "snapshots" / f"{meta['id']}.json"
+                snap.parent.mkdir(parents=True, exist_ok=True)
+                snap.write_text(json.dumps({"id": meta["id"]}), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stdout="EXTRACTOR_OK", stderr="")
 
     monkeypatch.setattr(mod, "subprocess", types.SimpleNamespace(run=_fake_extractor))
     return mod, bridge, pulled
@@ -383,12 +388,15 @@ def test_leftovers_of_a_killed_pull_are_removed_before_the_disk_gate(tmp_path: P
     assert not (bridge.ckpt_dir / "_incoming").exists() and not orphan.exists()
     assert kept.is_file() and (bridge.ckpt_dir / "hf_step_0013300" / "meta.json").is_file()
 
-    # A bridge that starts up finds them too.
+    # A bridge that starts up (after the first one is gone) finds them too.
     stale_incoming.parent.mkdir(parents=True)
     stale_incoming.write_bytes(b"x")
     orphan.write_bytes(b"x")
-    mod.HFCloudBridge(tmp_path, start_poller=False)
+    bridge.close()
+    successor = mod.HFCloudBridge(tmp_path, start_poller=False)
+    assert successor.owns_checkpoints() is True
     assert not (bridge.ckpt_dir / "_incoming").exists() and not orphan.exists() and kept.is_file()
+    successor.close()
 
 
 def test_failed_pulls_back_off_longer_each_time_and_reset_on_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -416,3 +424,56 @@ def test_failed_pulls_back_off_longer_each_time_and_reset_on_success(tmp_path: P
     hub.commits[0][1][_state_path(800)] = _weights(800)
     bridge._pull_snapshot_worker(prefer_safetensors=False)
     assert pulled.bundles and bridge._pull_failures == 0 and bridge.auto_pull_allowed() is True
+
+
+def test_a_second_bridge_on_the_same_run_dir_is_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    hub = FakeHub([{"latest.json": _pointer(800), _state_path(800): _weights(800)}])
+    mod, first, pulled = _make_bridge(tmp_path, monkeypatch, hub, "lock_first")
+    first.ckpt_dir.mkdir(parents=True, exist_ok=True)
+    assert first.owns_checkpoints() is True       # takes the lock for its lifetime
+
+    # The first bridge is mid-pull: its staging folder and a training state under extraction are live data.
+    incoming = first.ckpt_dir / "_incoming" / "weights" / "state" / "step_000800" / "training_state.pt"
+    incoming.parent.mkdir(parents=True)
+    incoming.write_bytes(b"being downloaded by the first bridge")
+    in_use = first.ckpt_dir / "hf_step_0013400" / "state" / "step_000800" / "training_state.pt"
+    in_use.parent.mkdir(parents=True)
+    in_use.write_bytes(b"being read by the first bridge's extractor")
+
+    capsys.readouterr()
+    second = mod.HFCloudBridge(tmp_path, start_poller=False)      # e.g. a second dashboard on another port
+    assert second.owns_checkpoints() is False
+    assert incoming.read_bytes() == b"being downloaded by the first bridge" and in_use.is_file()
+    assert "read-only" in capsys.readouterr().err
+
+    n_downloads = len(hub.downloads)
+    assert second.pull_snapshot_async()["ok"] is False
+    second._pull_snapshot_worker(prefer_safetensors=False)
+    assert len(hub.downloads) == n_downloads and not pulled.bundles
+    assert incoming.is_file() and in_use.is_file()
+    assert "another" in str(second._last_snapshot_pull_msg).lower()
+    assert second.get_status().get("snapshot_pulls_read_only") is True
+    assert second._pull_failures == 0             # being second is not a failed pull
+
+    # Once the first bridge is gone, the second can take over on its next attempt, and only then cleans up.
+    first.close()
+    second._pull_snapshot_worker(prefer_safetensors=False)
+    assert second.owns_checkpoints() is True
+    assert pulled.bundles and not (first.ckpt_dir / "_incoming").exists() and not in_use.exists()
+    second.close()
+
+
+def test_extractor_exit_0_without_a_snapshot_is_a_failed_pull(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = FakeHub([{"latest.json": _pointer(800), _state_path(800): _weights(800)}])
+    _mod, bridge, pulled = _make_bridge(tmp_path, monkeypatch, hub, "no_snapshot")
+    pulled.write_snapshot = False
+    bridge._pull_snapshot_worker(prefer_safetensors=False)
+    assert pulled.bundles, "the extractor ran"
+    assert bridge._last_extracted_cloud_step < 800, "a step with no snapshot must not be recorded as extracted"
+    assert bridge._pull_failures == 1 and bridge.auto_pull_allowed() is False
+    assert "hf_step_0013400.json" in bridge._last_snapshot_pull_msg and "auto-retry" in bridge._last_snapshot_pull_msg
+
+    pulled.write_snapshot = True
+    bridge._pull_snapshot_worker(prefer_safetensors=False)
+    assert bridge._last_extracted_cloud_step == 800 and bridge._pull_failures == 0
+    assert "Extracted" in bridge._last_snapshot_pull_msg

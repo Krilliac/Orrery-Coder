@@ -66,6 +66,47 @@ PULL_BACKOFF_BASE_S = 600.0
 PULL_BACKOFF_MAX_S = 7200.0
 
 
+def _try_lock_file(path: Path) -> Any | None:
+    """Take an exclusive, non-blocking OS lock on ``path``; the open file object, or None if another holder has it.
+
+    The lock lives as long as the returned file stays open and is dropped by the OS when the process ends, so
+    there is no stale lock to detect. Platform-specific: ``msvcrt.locking`` on Windows (per handle, so a second
+    open in the same process is refused too), ``fcntl.flock`` elsewhere (per open file description, likewise).
+    """
+    fh = open(path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def _unlock_file(fh: Any) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        fh.close()
+
+
 def pull_backoff_seconds(consecutive_failures: int) -> float:
     """Wait before the next automatic pull: 10 min after the first failure, doubling, capped at 2 h; 0 for none."""
     if consecutive_failures <= 0:
@@ -386,12 +427,17 @@ class HFCloudBridge:
         self._last_failed_pull_ts: float = 0.0
         self._pull_failures: int = 0            # consecutive failed pulls (pull thread writes, poll thread reads)
         self._pull_retry_after_ts: float = 0.0  # wall time before which no automatic pull is started
+        # Exclusive lock on checkpoints/ for this bridge's lifetime: only its holder cleans up or pulls there.
+        self._own_guard = threading.Lock()
+        self._ckpt_lock_file: Any | None = None
+        self._checkpoints_read_only = False
         self._last_snapshot_pull_msg: str | None = None
         # The bridge's clock (aware UTC). Read on the poll thread and by get_status(); tests replace it.
         self._clock = lambda: dt.datetime.now(dt.timezone.utc)
 
         self._load_cached_status()
-        self._remove_pull_leftovers()
+        if self.ckpt_dir.is_dir() and self.owns_checkpoints():
+            self._remove_pull_leftovers()
         if start_poller:
             threading.Thread(target=self._poll_loop, daemon=True).start()
 
@@ -413,15 +459,50 @@ class HFCloudBridge:
                 except Exception:
                     pass
 
+    def owns_checkpoints(self) -> bool:
+        """True when this bridge holds the exclusive lock on ``cloud_relay/checkpoints`` (taking it if it is free).
+
+        A second bridge on the same run directory (another dashboard process, say) does not get it and stays
+        read-only: it still polls and shows status, but never cleans up or pulls, because the staging folder
+        and the training state there may be the first bridge's live data. It gets the lock on a later call
+        once the holder has gone. Needs the directory to exist. Any thread.
+        """
+        with self._own_guard:
+            if self._ckpt_lock_file is not None:
+                return True
+            try:
+                self._ckpt_lock_file = _try_lock_file(self.ckpt_dir / ".bridge.lock")
+            except OSError:
+                self._ckpt_lock_file = None
+            held = self._ckpt_lock_file is not None
+            if not held and not self._checkpoints_read_only:
+                print(
+                    f"[hf-cloud-bridge] another bridge instance holds {self.ckpt_dir / '.bridge.lock'}: this one "
+                    "runs read-only (status only; no snapshot pulls, no cleanup)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            self._checkpoints_read_only = not held
+            return held
+
+    def close(self) -> None:
+        """Give up the checkpoints lock (process exit does the same). The poller thread, if any, keeps running."""
+        with self._own_guard:
+            if self._ckpt_lock_file is not None:
+                _unlock_file(self._ckpt_lock_file)
+                self._ckpt_lock_file = None
+
     def _remove_pull_leftovers(self) -> None:
         """Delete what a killed pull or a killed extraction left behind (bridge start, and before each pull).
+
+        Callers hold the checkpoints lock (``owns_checkpoints``); without it nothing is deleted.
 
         ``checkpoints/_incoming`` is the staging folder of a pull, and a ``*.pt`` under ``hf_step_*`` is a full
         training state that is only kept while the extractor reads it. Both are several GiB; left in place
         they can keep the free-disk gate closed for good. Exported ``model.safetensors`` files and every
         ``meta.json`` stay. Only called when no pull of this bridge is running.
         """
-        if not self.ckpt_dir.is_dir():
+        if not self.ckpt_dir.is_dir() or self._ckpt_lock_file is None:
             return
         shutil.rmtree(self.ckpt_dir / "_incoming", ignore_errors=True)
         for snap in self.ckpt_dir.glob("hf_step_*"):
@@ -820,6 +901,7 @@ class HFCloudBridge:
         with self._lock:
             st = dict(self._status)
         st.update(compute_progress_status(st, self._clock()))
+        st["snapshot_pulls_read_only"] = self._checkpoints_read_only
         return st
 
     def refresh_async(self) -> dict[str, Any]:
@@ -894,6 +976,8 @@ class HFCloudBridge:
         return {"ok": True, "message": "Switched viewers back to local 2-GPU mode (HF job itself is unaffected)."}
 
     def pull_snapshot_async(self, *, prefer_safetensors: bool = True) -> dict[str, Any]:
+        if self.ckpt_dir.is_dir() and not self.owns_checkpoints():
+            return {"ok": False, "status": "read_only", "error": "Another bridge instance owns this run's checkpoints."}
         with self._lock:
             if self._pulling_snapshot:
                 return {"ok": True, "status": "already_pulling"}
@@ -932,6 +1016,10 @@ class HFCloudBridge:
             ext_script = _resolve_extractor_script(self.run_dir)
             if ext_script is None:
                 self._last_snapshot_pull_msg = "Skipped pull: neural_map/extractor.py not found"
+                return
+            self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+            if not self.owns_checkpoints():
+                self._last_snapshot_pull_msg = "Skipped pull: another bridge instance owns this run's checkpoints (read-only)"
                 return
             self._remove_pull_leftovers()  # before measuring: a killed pull must not keep this gate closed
             du = shutil.disk_usage(str(self.run_dir.anchor or self.run_dir))
@@ -1098,7 +1186,14 @@ class HFCloudBridge:
                 text=True,
                 timeout=300,
             )
-            if r.returncode == 0:
+            # Exit 0 is not enough: the step counts as extracted only when its snapshot is really there.
+            snap_json = self.run_dir / "neural_map" / "snapshots" / f"{meta['id']}.json"
+            if r.returncode == 0 and not snap_json.is_file():
+                self._note_pull_failure(
+                    cloud_step,
+                    scrub_secrets(f"Extractor exited 0 but wrote no {snap_json.name}: {(r.stdout or r.stderr)[-140:]}"),
+                )
+            elif r.returncode == 0:
                 self._last_extracted_cloud_step = max(self._last_extracted_cloud_step, cloud_step)
                 self._pull_failures = 0
                 self._pull_retry_after_ts = 0.0
