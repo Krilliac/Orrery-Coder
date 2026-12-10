@@ -155,7 +155,7 @@ def cmd_pack(a: argparse.Namespace) -> int:
     by_root: dict[str, dict[str, Path]] = {}
     overlay: dict[str, Path] = {}
     foreign: list[str] = []
-    ignored = {"freeze": 0, "v4": 0, "input": 0, "python": 0, "git": 0}
+    ignored = {"freeze": 0, "v4": 0, "input": 0, "python": 0, "git": 0, "bytecode": 0}
     for p in sorted(opened):
         if p == freeze_path:
             ignored["freeze"] += 1
@@ -176,6 +176,8 @@ def cmd_pack(a: argparse.Namespace) -> int:
             if name == "":
                 if rel.startswith(".git/"):
                     ignored["git"] += 1
+                elif "__pycache__/" in rel or rel.endswith((".pyc", ".pyo")):
+                    ignored["bytecode"] += 1  # compiled by the packing run itself; the VM compiles its own
                 elif rel not in tracked:
                     overlay[rel] = p  # opened but untracked: git archive would not carry it
                 continue
