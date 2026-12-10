@@ -726,9 +726,17 @@ def schedule_overlay(run_dir: Path, *, max_points: int = 400) -> dict[str, Any]:
         "cloud": {"source": "cloud_relay/cloud_metrics.jsonl train", "count": len(cloud), "points": _thin(cloud, max_points)},
     }
     cfg = schedule_config(run_starts[-1]["run_config"]) if run_starts else None
+    last = run_starts[-1] if run_starts else {}
+    last_rc = last.get("run_config") or {}
+    mc = last_rc.get("model_config")
+    run_facts = {
+        "run_id": last.get("run_id"),
+        "seq_len": last_rc.get("seq_len"),
+        "model_config": {k: mc.get(k) for k in MODEL_CONFIG_KEYS if k in mc} if isinstance(mc, dict) else None,
+    }
     if cfg is None:
         return {"status": "not_recorded", "reason": "metrics.jsonl has no run_start record with a token-keyed schedule",
-                "recorded": recorded, "_all": {"local": local, "cloud": cloud}}
+                "recorded": recorded, "_all": {"local": local, "cloud": cloud}, "_run": run_facts}
     total, warm, stable = cfg["total_tokens"], cfg["warmup_tokens"], cfg["stable_end_tokens"]
     xs = sorted({0, warm, stable, total, *[int(warm * i / 8) for i in range(9)],
                  *[int(stable + (total - stable) * i / 8) for i in range(9)]})
@@ -741,6 +749,7 @@ def schedule_overlay(run_dir: Path, *, max_points: int = 400) -> dict[str, Any]:
         "curve": curve,
         "recorded": recorded,
         "_all": {"local": local, "cloud": cloud},
+        "_run": run_facts,
     }
 
 
@@ -1154,28 +1163,82 @@ def _receipts_cached(baseline_dir: Path | None) -> list[dict[str, Any]]:
     return _cached(f"receipts:{baseline_dir}", _stamp(*files), lambda: load_receipts(baseline_dir))
 
 
+def _read_index(run_dir: Path) -> list[dict[str, Any]]:
+    try:
+        doc = json.loads((Path(run_dir) / "neural_map" / "snapshots" / "index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [e for e in (doc.get("snapshots") or []) if isinstance(e, dict)]
+
+
+def logged_lr(entry: dict[str, Any], sched: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
+    """The ``lr_mult`` record at or just before a snapshot, and the largest gap that still counts as "at" it.
+
+    Cloud snapshots are looked up in the cloud relay log and local ones in ``metrics.jsonl``; an export on
+    either side of the hand-off falls back to the other log. The gap limit is ``LR_MAX_GAP_TOKENS`` or 1% of
+    the run, whichever is smaller.
+    """
+    cfg = sched.get("config")
+    tokens = int(entry.get("global_tokens") or 0)
+    pts = sched.get("_all") or {}
+    max_gap = LR_MAX_GAP_TOKENS
+    if cfg is not None:
+        max_gap = min(max_gap, max(int(cfg["unit_tokens"]), int(cfg["total_tokens"]) // 100))
+    cloud_first = entry.get("kind") == "hf_cloud"
+    order = ("cloud", "local") if cloud_first else ("local", "cloud")
+    for name in order:
+        rec = lr_at_tokens(pts.get(name) or [], tokens, max_gap=max_gap)
+        if rec is not None:
+            return dict(rec, log=name), max_gap
+    return None, max_gap
+
+
 def run_overlay(run_dir: Path, *, tok_dir: Path | None, baseline_dir: Path | None) -> dict[str, Any]:
+    """Run-level overlay document: RoPE spectrum, document mask, schedule, FP8 facts, receipt count.
+
+    The model config is the trainer's own (``run_config.model_config`` of the last ``run_start`` record), else a
+    checkpoint ``config.json`` (``load_model_config``). When both exist and disagree on ``intra_doc_mask`` the
+    mask block says so in ``checkpoint_config_note``: the run_start record is what training used.
+    """
     run_dir = Path(run_dir)
     ov_dir = run_dir / "neural_map" / "overlays"
-    sched = dict(_schedule_cached(run_dir))
+    full = _schedule_cached(run_dir)
+    sched = dict(full)
     sched.pop("_all", None)
-    config, source = load_model_config(run_dir, ov_dir)
-    window = None
+    run_facts = sched.pop("_run", None) or {}
+    snaps: list[dict[str, Any]] = []
+    for entry in _read_index(run_dir):
+        rec, _ = logged_lr(entry, full)
+        snaps.append({
+            "id": entry.get("id"), "label": entry.get("label"), "kind": entry.get("kind"),
+            "global_tokens": int(entry.get("global_tokens") or 0),
+            "lr_mult": rec["lr_mult"] if rec else None, "at_tokens": rec["at_tokens"] if rec else None,
+        })
+    sched["snapshots"] = snaps
+    ckpt_config, ckpt_source = load_model_config(run_dir, ov_dir)
+    trained = run_facts.get("model_config")
+    if isinstance(trained, dict) and trained.get("rope_theta") is not None and trained.get("head_dim") is not None:
+        config, source = trained, f"metrics.jsonl run_start {run_facts.get('run_id')} model_config"
+    else:
+        config, source = ckpt_config, ckpt_source
+    window = run_facts.get("seq_len") if isinstance(run_facts.get("seq_len"), int) else None
     doc_text = None
     cfg = sched.get("config") or {}
-    if cfg.get("unit_tokens"):
-        # seq_len of the training rows, from the same run_start record
-        for rec in _read_jsonl(run_dir / "metrics.jsonl"):
-            if rec.get("event") == "run_start" and isinstance(rec.get("run_config"), dict):
-                window = rec["run_config"].get("seq_len") or window
     if isinstance(config, dict) and isinstance(config.get("bos_token_id"), int):
         doc_text = token_texts(tok_dir, [config["bos_token_id"]]).get(config["bos_token_id"])
     structural = structural_overlay(config, source, window=window, doc_start_text=doc_text)
+    mask = structural["mask"]
+    if (config is not ckpt_config and isinstance(ckpt_config, dict) and mask.get("status") == "ok"
+            and bool(ckpt_config.get("intra_doc_mask")) != mask["intra_doc_mask"]):
+        mask["checkpoint_config_note"] = (
+            f"{ckpt_source} records intra_doc_mask = {str(bool(ckpt_config.get('intra_doc_mask'))).lower()} and "
+            f"bos_token_id = {ckpt_config.get('bos_token_id')}; the trainer's run_start record is shown here."
+        )
     receipts = _receipts_cached(baseline_dir)
     return {
         "schema": RUN_OVERLAY_SCHEMA,
         "rope": structural["rope"],
-        "mask": structural["mask"],
+        "mask": mask,
         "schedule": sched,
         "fp8": dict(FP8_STRUCTURAL, configured=cfg.get("fp8")),
         "benchmark": {"baseline_dir_configured": baseline_dir is not None, "receipts": len(receipts),
@@ -1186,11 +1249,7 @@ def run_overlay(run_dir: Path, *, tok_dir: Path | None, baseline_dir: Path | Non
 def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None) -> dict[str, Any] | None:
     run_dir = Path(run_dir)
     nm_dir = run_dir / "neural_map"
-    try:
-        entries = json.loads((nm_dir / "snapshots" / "index.json").read_text(encoding="utf-8")).get("snapshots") or []
-    except (OSError, ValueError):
-        entries = []
-    entry = next((e for e in entries if e.get("id") == snap_id), None)
+    entry = next((e for e in _read_index(run_dir) if e.get("id") == snap_id), None)
     if entry is None:
         return None
     sidecar: dict[str, Any] | None = None
@@ -1212,15 +1271,7 @@ def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None) 
     cfg = sched.get("config")
     tokens = int(entry.get("global_tokens") or 0)
     out["precision"] = precision_regime(tokens, cfg)
-    pts = (sched.get("_all") or {})
-    use = pts.get("cloud") if entry.get("kind") == "hf_cloud" else pts.get("local")
-    max_gap = LR_MAX_GAP_TOKENS
-    if cfg is not None:
-        max_gap = min(max_gap, max(int(cfg["unit_tokens"]), int(cfg["total_tokens"]) // 100))
-    rec = lr_at_tokens(use or [], tokens, max_gap=max_gap)
-    if rec is None:  # exports sit on either side of the hand-off: fall back to the other log
-        other = pts.get("local") if entry.get("kind") == "hf_cloud" else pts.get("cloud")
-        rec = lr_at_tokens(other or [], tokens, max_gap=max_gap)
+    rec, max_gap = logged_lr(entry, sched)
     lr: dict[str, Any]
     if rec is None:
         lr = _not_recorded(f"no lr_mult record within {max_gap:,} tokens before this snapshot")

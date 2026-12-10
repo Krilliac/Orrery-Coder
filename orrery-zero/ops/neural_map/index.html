@@ -1749,8 +1749,8 @@ const neuronUniforms = {
   uEnergyMax: { value: 3.0 },
   uDeltaMin: { value: 0.05 },
   uDeltaMax: { value: 0.45 },
-  uOvMin: { value: 0.5 },      // overlays.mjs lens 4: log2 range of the optimizer step multiplier
-  uOvMax: { value: 2.0 },
+  uOvMin: { value: -1.0 },     // overlays.mjs lens 4: log2 of the optimizer step multiplier at the two palette ends
+  uOvMax: { value: 1.0 },
 };
 
 const neuronMat = new THREE.ShaderMaterial({
@@ -1819,8 +1819,9 @@ const neuronMat = new THREE.ShaderMaterial({
       float intensity = eNorm;
       if (uLens < 0.5) intensity = dNorm;
       else if (uLens > 1.5 && uLens < 2.5) intensity = clamp(abs(gcos) * 2.2, 0.0, 1.0);
-      float oNorm = clamp((log2(max(aOverlay, 1e-6)) - uOvMin) / max(0.01, uOvMax - uOvMin), 0.0, 1.0);
-      if (uLens > 3.5) intensity = aOverlay < 0.0 ? 0.0 : abs(oNorm - 0.5) * 2.0;
+      float oLog = log2(max(aOverlay, 1e-6));   // 1x sits at the palette centre; each side has its own scale (overlays.mjs optLensT)
+      float oNorm = clamp(oLog < 0.0 ? 0.5 - 0.5 * oLog / min(uOvMin, -0.01) : 0.5 + 0.5 * oLog / max(uOvMax, 0.01), 0.0, 1.0);
+      if (uLens > 3.5) intensity = aOverlay < 0.0 ? 0.0 : 0.28 + 0.72 * abs(oNorm - 0.5) * 2.0;
 
       // Density LOD: a low-discrepancy hash decides which neurons are drawn; the top tail of the lens always is.
       float h2 = fract(aMeta.y * 0.61803398875 + layer * 0.137);

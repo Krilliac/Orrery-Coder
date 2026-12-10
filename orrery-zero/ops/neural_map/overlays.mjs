@@ -65,12 +65,25 @@ export function precisionOf(tokens, fp8) {
   return tokens >= fp8.switch_tokens ? 'bf16' : 'fp8';
 }
 
-// log2 colour range of the optimizer lens, symmetric around a multiplier of 1.0.
+// log2 colour range of the optimizer lens: [log2(p05), log2(p95)], each at least 0.05 away from 0. A multiplier of
+// 1.0 sits at the centre of the palette and the two sides are scaled separately (the distribution is lopsided:
+// a few rows with a tiny second moment take very large steps, so most rows sit a little below 1).
 export function optLensRange(stats) {
   const lo = stats && isNum(stats.p05) && stats.p05 > 0 ? Math.log2(stats.p05) : -0.5;
   const hi = stats && isNum(stats.p95) && stats.p95 > 0 ? Math.log2(stats.p95) : 0.5;
-  const span = Math.max(0.05, Math.abs(lo), Math.abs(hi));
-  return [-span, span];
+  return [Math.min(-0.05, lo), Math.max(0.05, hi)];
+}
+// Palette position of a multiplier: 0 = range[0] or below, 0.5 = exactly 1x, 1 = range[1] or above; -1 = no data.
+// The neuron shader in index.html computes the same expression from uOvMin / uOvMax.
+export function optLensT(v, range) {
+  if (!(v > 0)) return -1;
+  const l = Math.log2(v);
+  const t = l < 0 ? 0.5 - 0.5 * l / range[0] : 0.5 + 0.5 * l / range[1];
+  return Math.max(0, Math.min(1, t));
+}
+// The multiplier drawn at palette position t (inverse of optLensT).
+export function optLensValue(t, range) {
+  return t < 0.5 ? 2 ** (range[0] * (1 - 2 * t)) : 2 ** (range[1] * (2 * t - 1));
 }
 
 // [layers, neurons, 2] gate/up multipliers -> one value per neuron (geometric mean); NaN or <= 0 -> -1 (no data).
@@ -95,6 +108,50 @@ export function undertrainedTooltip(m) {
   return { title, html };
 }
 
+// Several flagged tokens on one point of the base (never-trained rows are nearly identical): one tooltip for all.
+export function clusterTooltip(ms, limit = 10) {
+  const never = ms.filter((m) => m.k === 'never').length;
+  const show = [...ms].sort((a, b) => (isNum(b.cos) ? b.cos : -2) - (isNum(a.cos) ? a.cos : -2)).slice(0, limit);
+  const rows = show.map((m) => {
+    const text = String(m.t ?? '').replace(/^ +| +$/g, (sp) => '␣'.repeat(sp.length));
+    return `<code>${esc(text)}</code> <span class="tt-hint">id ${esc(m.id)} · ${m.k === 'never' ? 'never' : 'weak'} · ${isNum(m.cos) ? m.cos.toFixed(4) : '—'}</span>`;
+  }).join('<br>');
+  const html = `<b>${never}</b> never-trained · <b>${ms.length - never}</b> weakly trained<br>`
+    + `<span class="tt-hint">Their embedding rows are nearly identical, so they land on one point of the PCA base. Highest scores (cosine to the never-trained mean):</span><br>${rows}`
+    + `${ms.length > limit ? `<br><span class="tt-hint">+ ${ms.length - limit} more · full list: Training signals → Under-trained tokens</span>` : ''}`;
+  return { title: `Under-trained tokens · ${ms.length} at this point`, html };
+}
+
+// Index of the point of [[x, y], ...] nearest to (px, py) within `radius`, or -1. Null entries are skipped.
+export function nearestWithin(points, px, py, radius) {
+  let best = -1, bestD = radius;
+  for (let i = 0; i < points.length; i++) {
+    const q = points[i];
+    if (!q) continue;
+    const d = Math.hypot(q[0] - px, q[1] - py);
+    if (d <= bestD) { bestD = d; best = i; }
+  }
+  return best;
+}
+
+// Greedy grouping of points [[x, y, z], ...] that lie within `radius` of a group's first member.
+export function groupNearby(points, radius) {
+  const groups = [];
+  const used = new Uint8Array(points.length);
+  for (let i = 0; i < points.length; i++) {
+    if (used[i]) continue;
+    const g = [i];
+    used[i] = 1;
+    for (let j = i + 1; j < points.length; j++) {
+      if (used[j]) continue;
+      const dx = points[j][0] - points[i][0], dy = points[j][1] - points[i][1], dz = points[j][2] - points[i][2];
+      if (dx * dx + dy * dy + dz * dz <= radius * radius) { g.push(j); used[j] = 1; }
+    }
+    groups.push(g);
+  }
+  return groups;
+}
+
 export function undertrainedSummary(ut) {
   if (!ut || ut.status !== 'ok') return { has: false, text: 'not recorded', reason: (ut && ut.reason) || 'no overlay data' };
   return { has: true, never: ut.never_trained_count, weak: ut.weak_count,
@@ -104,11 +161,14 @@ export function undertrainedSummary(ut) {
 const tag = (kind) => kind === 'meas' ? '<span class="tag meas">measured</span>' : '<span class="tag struct">structural</span>';
 const missing = (title, reason) => `<div class="ov-empty"><b>${esc(title)}</b><span>${esc(reason || '')}</span></div>`;
 
-export function benchmarkHtml(bm) {
+export function benchmarkHtml(bm, runBm) {
   if (!bm || bm.status !== 'ok' || !bm.receipt) {
     const why = bm && bm.status === 'no_receipt_for_snapshot'
       ? bm.reason : 'No quality-baseline receipt has been recorded for this checkpoint.';
-    return missing('No benchmark receipt for this snapshot', `${why} Receipts are <label>.baseline.json files written by orrery/quality_baseline.py and read from --baseline-dir.`);
+    const loaded = runBm
+      ? ` Receipts loaded: ${isNum(runBm.receipts) ? runBm.receipts : 0}${runBm.baseline_dir_configured ? '' : ' (the server was started without --baseline-dir)'}. Matching: ${runBm.matching || 'weights SHA-256 first, else checkpoint label = snapshot tag'}.`
+      : '';
+    return missing('No benchmark receipt for this snapshot', `${why} Receipts are <label>.baseline.json files written by orrery/quality_baseline.py and read from --baseline-dir.${loaded}`);
   }
   const r = bm.receipt;
   const a = r.anchor;
@@ -192,6 +252,11 @@ export function fp8Html(run, snapOverlay, index) {
     stateHtml = `<div class="ov-note">${tag('meas')} This snapshot's training state (run ${esc(st.run_id ?? '—')}) stores `
       + `<b>${st.scales_stored ? `${st.scale_tensors_stored.length} scale tensor(s)` : 'no FP8 scale or amax tensor'}</b>. `
       + `Its run_config records ocp_fp8_linear = ${esc(lp.ocp_fp8_linear)}, recipe ${esc(lp.ocp_fp8_recipe)}, fp8_decay_to_bf16_frac = ${esc(lp.fp8_decay_to_bf16_frac)}, sr_bf16_weights = ${esc(lp.sr_bf16_weights)}.</div>`;
+    if (cfg && isNum(lp.fp8_decay_to_bf16_frac) && isNum(cfg.decay_to_bf16_frac) && lp.fp8_decay_to_bf16_frac !== cfg.decay_to_bf16_frac) {
+      stateHtml += `<div class="ov-warn"><b>Configs disagree.</b> This state's run config has fp8_decay_to_bf16_frac = ${esc(lp.fp8_decay_to_bf16_frac)}; `
+        + `the run_start record the schedule is drawn from has ${esc(cfg.decay_to_bf16_frac)}. `
+        + `${lp.fp8_decay_to_bf16_frac > 0 ? 'The switch point above is the run_start record\'s.' : 'Under the state\'s own config no FP8 → BF16 switch is scheduled; the switch point above is the run_start record\'s.'}</div>`;
+    }
   } else {
     stateHtml = `<div class="ov-note">No training state for this snapshot, so there is no state file to check for stored scales.</div>`;
   }
@@ -208,6 +273,16 @@ export function tokensHtml(ut) {
     + `Score: ${esc(ut.definition.score)}; median over the whole vocabulary ${fmtSig(ut.cosine_median_all)}, over the never-trained rows ${fmtSig(ut.cosine_median_never)}. `
     + `<span class="ov-dim">Histogram ${esc(h.parent ?? '')}/${esc(h.file ?? '')} · FIM rate ${esc(ut.fim_rate)}${ut.fim_ids_treated_as_trained ? ' (ids 10–12 treated as trained)' : ''}.</span></div>`
     + `<table class="ov-table"><thead><tr><th>id</th><th>token</th><th>flag</th><th>score</th><th>rank</th><th>shard count</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+// One chip per snapshot with the learning-rate multiplier logged at it, or "not logged".
+export function snapshotLrStripHtml(list, selectedId) {
+  if (!Array.isArray(list) || !list.length) return '<span class="ov-dim">no snapshots</span>';
+  return list.map((e) => {
+    const logged = isNum(e.lr_mult);
+    return `<span class="ov-chip${e.id === selectedId ? ' ov-sel' : ''}" title="${esc(e.label ?? e.id)}${logged ? ` · logged at ${esc(fmtTokens(e.at_tokens))}` : ''}">`
+      + `${esc(fmtTokens(e.global_tokens))} ${logged ? `<b>×${fmtSig(e.lr_mult, 3)}</b>` : '<span class="ov-dim">not logged</span>'}</span>`;
+  }).join('');
 }
 
 export function scheduleFactsHtml(sched, snapOverlay, liveTok) {
@@ -232,6 +307,7 @@ export function ropeFactsHtml(rope, mask) {
     + `Computed from the checkpoint config; nothing here is learned. <span class="ov-dim">Source: ${esc(rope.source)}.</span></div>`;
   const maskHtml = `<div class="ov-facts">${tag('struct')} <b>Document mask.</b> ${mask && mask.status === 'ok'
     ? `${esc(mask.note)} Document-start token: <code>${esc(mask.document_start_text ?? '?')}</code> (id ${esc(mask.document_start_id)}).`
+      + `${mask.checkpoint_config_note ? ` <span class="ov-dim">Note: ${esc(mask.checkpoint_config_note)}</span>` : ''}`
     : esc((mask && mask.reason) || 'not recorded')}</div>`;
   return { top, mask: maskHtml };
 }
@@ -267,6 +343,10 @@ const CSS = `
 .ov-never td:nth-child(3) { color: #ff5c7a; } .ov-weak td:nth-child(3) { color: #ffb02e; }
 .ov-cols { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; }
 .ov-strip { display: flex; flex-wrap: wrap; gap: 4px; }
+.ov-chip.ov-sel { border-color: #fff; }
+.ov-chip b { color: #e8eefc; font-weight: 600; }
+.ov-warn { font-family: var(--mono); font-size: 10.5px; line-height: 1.6; color: #ffd9a0; border: 1px solid rgba(255,179,71,.55); background: rgba(255,179,71,.08); border-radius: 7px; padding: 7px 10px; }
+.ov-warn b { color: #ffb347; }
 .ov-chip { font-family: var(--mono); font-size: 9.5px; padding: 2px 6px; border-radius: 5px; background: rgba(14,22,44,.72); border: 1px solid rgba(120,175,255,.13); }
 .ov-charts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2.4fr); gap: 12px; }
 .ov-chart { position: relative; height: 170px; background: rgba(14,22,44,.55); border: 1px solid rgba(120,175,255,.13); border-radius: 8px; }
@@ -278,6 +358,7 @@ const CSS = `
 @media (max-width: 1250px) { .ov-cols, .ov-charts { grid-template-columns: 1fr; } }
 `;
 const NEVER_HEX = 0xff3b6b, WEAK_HEX = 0xffb02e;
+const MARKER_PX = 17;     // ring diameter of an under-trained marker, in CSS pixels at any distance
 const TABS = [['schedule', 'Schedule'], ['optimizer', 'Optimizer state'], ['fp8', 'FP8 precision'], ['benchmark', 'Benchmark'], ['tokens', 'Under-trained tokens'], ['rope', 'RoPE & mask']];
 
 function start(host) {
@@ -339,7 +420,7 @@ function start(host) {
       const xa = Math.max(box.l, X(a)), xb = Math.min(box.r, X(b));
       if (xb <= xa) continue;
       g.fillStyle = fill; g.fillRect(xa, box.t, xb - xa, box.b - box.t);
-      if (xb - xa > 34) { g.fillStyle = 'rgba(180,200,235,0.75)'; g.textAlign = 'center'; g.fillText(name, (xa + xb) / 2, box.t + 10); }
+      if (xb - xa > 34) { g.fillStyle = 'rgba(180,200,235,0.55)'; g.textAlign = 'center'; g.fillText(name, (xa + xb) / 2, box.b - 30); }
     }
     // axes
     g.strokeStyle = 'rgba(150,185,245,0.35)'; g.lineWidth = 1;
@@ -347,7 +428,7 @@ function start(host) {
     g.fillStyle = '#8496b8'; g.textAlign = 'right';
     for (const m of [0, 0.5, 1]) { g.fillText(m.toFixed(1), box.l - 4, Y(m) + 3); g.strokeStyle = 'rgba(130,175,255,0.10)'; g.beginPath(); g.moveTo(box.l, Y(m)); g.lineTo(box.r, Y(m)); g.stroke(); }
     g.textAlign = 'center';
-    for (const t of opts.ticks) g.fillText(fmtTokens(t), X(t), box.b + 12);
+    opts.ticks.forEach((t, i) => { g.textAlign = i === opts.ticks.length - 1 ? 'right' : 'center'; g.fillText(fmtTokens(t), i === opts.ticks.length - 1 ? box.r : X(t), box.b + 12); });
     g.save(); g.beginPath(); g.rect(box.l, box.t - 4, box.r - box.l, box.b - box.t + 5); g.clip();
     // configured curve (structural)
     g.strokeStyle = '#b9a8ff'; g.lineWidth = 1.6; g.setLineDash([5, 3]); g.beginPath();
@@ -362,6 +443,13 @@ function start(host) {
       for (const [t, m] of pts) { if (t < x0 || t > x1) continue; if (started) g.lineTo(X(t), Y(m)); else { g.moveTo(X(t), Y(m)); started = true; } }
       g.stroke();
       if (opts.dots) for (const [t, m] of pts) { if (t < x0 || t > x1) continue; g.beginPath(); g.arc(X(t), Y(m), 1.6, 0, TAU); g.fill(); }
+    }
+    // logged LR at every snapshot (measured): a diamond on the recorded value
+    for (const e of sched.snapshots || []) {
+      if (!isNum(e.lr_mult) || e.global_tokens < x0 || e.global_tokens > x1) continue;
+      const x = X(e.global_tokens), y = Y(e.lr_mult);
+      g.fillStyle = '#0a1020'; g.strokeStyle = '#ffffff'; g.lineWidth = 1.2;
+      g.beginPath(); g.moveTo(x, y - 4.5); g.lineTo(x + 4.5, y); g.lineTo(x, y + 4.5); g.lineTo(x - 4.5, y); g.closePath(); g.fill(); g.stroke();
     }
     // FP8 -> BF16 switch
     if (isNum(c.fp8.switch_tokens) && c.fp8.switch_tokens >= x0 && c.fp8.switch_tokens <= x1) {
@@ -402,7 +490,7 @@ function start(host) {
     g.fillStyle = '#8496b8'; g.textAlign = 'right';
     for (const v of [10, 100, 1000, 10000]) { if (v < wl[0] || v > wl[wl.length - 1]) continue; g.fillText(v.toLocaleString('en-US'), box.l - 4, Y(v) + 3); g.strokeStyle = 'rgba(130,175,255,0.10)'; g.beginPath(); g.moveTo(box.l, Y(v)); g.lineTo(box.r, Y(v)); g.stroke(); }
     g.textAlign = 'center';
-    for (const i of [0, 16, 32, 48, wl.length - 1]) g.fillText(`pair ${i}`, X(i), box.b + 12);
+    for (const i of [0, 16, 32, 48, wl.length - 1]) { g.textAlign = i === wl.length - 1 ? 'right' : 'center'; g.fillText(`pair ${i}`, i === wl.length - 1 ? box.r : X(i), box.b + 12); }
     const yw = Y(rope.window_tokens);
     g.strokeStyle = '#5ff0b4'; g.setLineDash([3, 3]); g.beginPath(); g.moveTo(box.l, yw); g.lineTo(box.r, yw); g.stroke(); g.setLineDash([]);
     g.fillStyle = '#5ff0b4'; g.textAlign = 'left'; g.fillText(`training window ${rope.window_tokens.toLocaleString('en-US')} tokens`, box.l + 6, yw - 4);
@@ -434,7 +522,8 @@ function start(host) {
         + `<div class="ov-charts"><div><div class="ov-chart-title">Warmup, first ${fmtTokens(zoomEnd)} tokens</div><div class="ov-chart"><canvas id="ov-cv-zoom"></canvas></div></div>`
         + `<div><div class="ov-chart-title">Whole run, 0 – ${fmtTokens(c.total_tokens)} tokens · learning-rate multiplier</div><div class="ov-chart"><canvas id="ov-cv-full"></canvas></div></div></div>`
         + `<div class="ov-key"><span><i style="background:#b9a8ff"></i>configured curve (structural)</span><span><i style="background:#4fd8ff"></i>recorded, local run · ${sched.recorded.local.count} sync records</span>`
-        + `<span><i style="background:#ffc66b"></i>recorded, cloud relay · ${sched.recorded.cloud.count} train records</span><span><i style="background:#fff"></i>selected snapshot</span><span><i style="background:#5ff0b4"></i>live</span><span><i style="background:#ffb347"></i>decay start and FP8 → BF16</span></div>`;
+        + `<span><i style="background:#ffc66b"></i>recorded, cloud relay · ${sched.recorded.cloud.count} train records</span><span><i style="background:#fff;height:7px;width:7px;transform:rotate(45deg);border-radius:0"></i>logged LR at a snapshot</span><span><i style="background:#fff"></i>selected snapshot</span><span><i style="background:#5ff0b4"></i>live</span><span><i style="background:#ffb347"></i>decay start and FP8 → BF16</span></div>`;
+      bodyEl.insertAdjacentHTML('beforeend', `<div><div class="ov-h">Logged learning-rate multiplier at each snapshot ${tag('meas')}</div><div class="ov-strip">${snapshotLrStripHtml(sched.snapshots, snap && snap.id)}</div></div>`);
       const snapTok = snap ? snap.global_tokens : null;
       drawSchedule(bodyEl.querySelector('#ov-cv-zoom'), sched, 0, zoomEnd, snapTok, liveTok, { ticks: [0, c.warmup_tokens, zoomEnd], dots: true });
       const T = c.total_tokens;
@@ -444,7 +533,7 @@ function start(host) {
     } else if (ui.tab === 'fp8') {
       bodyEl.innerHTML = fp8Html(run, ov, host.state.index) + wait;
     } else if (ui.tab === 'benchmark') {
-      bodyEl.innerHTML = wait || benchmarkHtml(ov && ov.benchmark);
+      bodyEl.innerHTML = wait || benchmarkHtml(ov && ov.benchmark, run.benchmark);
     } else if (ui.tab === 'tokens') {
       bodyEl.innerHTML = wait || tokensHtml(ov && ov.undertrained);
     } else {
@@ -466,11 +555,32 @@ function start(host) {
     g.strokeStyle = '#fff'; g.lineWidth = 7; g.beginPath(); g.arc(32, 32, 22, 0, TAU); g.stroke();
     const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
   })();
-  let markerObj = null, markerData = [];
+  let markerObj = null, markerData = [], markerLabels = [];
+  function clusterLabel(never, weak) {
+    const cv = document.createElement('canvas'); cv.width = 512; cv.height = 64;
+    const g = cv.getContext('2d');
+    g.font = "600 30px 'Cascadia Code', Consolas, monospace";
+    const parts = [[`${never} never-trained`, '#ff6f8f'], [weak ? ' · ' : '', '#aab8d8'], [weak ? `${weak} weak` : '', '#ffbe4d']];
+    const width = parts.reduce((w, [t]) => w + g.measureText(t).width, 0);
+    let x = (cv.width - width) / 2;
+    g.fillStyle = 'rgba(6,10,22,0.82)'; g.beginPath(); g.roundRect(x - 14, 8, width + 28, 48, 12); g.fill();
+    g.textBaseline = 'middle';
+    for (const [t, color] of parts) { g.fillStyle = color; g.fillText(t, x, 33); x += g.measureText(t).width; }
+    const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+    // constant size on screen: with sizeAttenuation off a sprite is drawn as if it stood 1 unit from the camera
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: true, depthWrite: false, sizeAttenuation: false }));
+    const unit = 2 * Math.tan(THREE.MathUtils.degToRad(host.camera.fov) / 2) / Math.max(1, window.innerHeight);   // 1 px
+    sp.scale.set(208 * unit, 26 * unit, 1);
+    sp.center.set(0.5, 0);
+    sp.renderOrder = 7;
+    return sp;
+  }
   function updateMarkers() {
     const ov = cur();
     const ms = ov && ov.undertrained && ov.undertrained.status === 'ok' ? ov.undertrained.markers.filter((m) => isNum(m.x)) : [];
     if (markerObj) { host.embedGroup.remove(markerObj); markerObj.geometry.dispose(); markerObj.material.dispose(); markerObj = null; }
+    for (const sp of markerLabels) { host.embedGroup.remove(sp); sp.material.map.dispose(); sp.material.dispose(); }
+    markerLabels = [];
     markerData = ms;
     if (!ms.length) return;
     const pos = new Float32Array(ms.length * 3), col = new Float32Array(ms.length * 3);
@@ -483,22 +593,37 @@ function start(host) {
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
     geo.boundingSphere = host.SCENE_SPHERE.clone();
-    markerObj = new THREE.Points(geo, new THREE.PointsMaterial({ size: 1.9, map: ringTex, alphaTest: 0.05, vertexColors: true, transparent: true, opacity: 0.95, depthWrite: false, depthTest: false }));
+    // a count label over every tight group (the never-trained rows share one point of the base)
+    const pts = ms.map((m, i) => [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]]);
+    for (const g of groupNearby(pts, 1.5)) {
+      if (g.length < 5) continue;
+      const never = g.filter((i) => ms[i].k === 'never').length;
+      const sp = clusterLabel(never, g.length - never);
+      const c = g.reduce((acc, i) => [acc[0] + pts[i][0], acc[1] + pts[i][1], acc[2] + pts[i][2]], [0, 0, 0]).map((v) => v / g.length);
+      sp.position.set(c[0], c[1] + 0.9, c[2]);
+      host.embedGroup.add(sp);
+      markerLabels.push(sp);
+    }
+    markerObj = new THREE.Points(geo, new THREE.PointsMaterial({ size: MARKER_PX * host.renderer.getPixelRatio(), sizeAttenuation: false, map: ringTex, alphaTest: 0.05, vertexColors: true, transparent: true, opacity: 0.95, depthWrite: false, depthTest: true }));
     markerObj.frustumCulled = false;
     markerObj.renderOrder = 6;
     host.embedGroup.add(markerObj);
   }
+  const _mv = new THREE.Vector3();
+  const toScreen = (v) => (v.z > -1 && v.z < 1 ? [(v.x + 1) / 2 * window.innerWidth, (1 - v.y) / 2 * window.innerHeight] : null);
   host.pick = (raycaster) => {
     if (!markerObj) return null;
-    const prev = raycaster.params.Points.threshold;
-    raycaster.params.Points.threshold = 0.55;
-    const hits = raycaster.intersectObject(markerObj, false);
-    raycaster.params.Points.threshold = prev;
-    if (!hits.length) return null;
-    hits.sort((a, b) => a.distanceToRay - b.distanceToRay);
-    const m = markerData[hits[0].index];
-    if (!m) return null;
-    const tt = undertrainedTooltip(m);
+    // The rings have a fixed size on screen, so they are picked on screen: the pointer is where the pick ray leaves
+    // the camera, and a marker is hit within its ring radius.
+    const ptr = toScreen(_mv.copy(raycaster.ray.direction).multiplyScalar(10).add(raycaster.ray.origin).project(host.camera));
+    if (!ptr) return null;
+    const attr = markerObj.geometry.attributes.position;
+    const scr = markerData.map((_, i) => toScreen(_mv.fromBufferAttribute(attr, i).project(host.camera)));
+    const hit = nearestWithin(scr, ptr[0], ptr[1], MARKER_PX / 2 + 2);
+    if (hit < 0) return null;
+    // every marker whose ring overlaps the one under the pointer belongs to the same tooltip
+    const group = markerData.filter((_, i) => scr[i] && Math.hypot(scr[i][0] - scr[hit][0], scr[i][1] - scr[hit][1]) <= 12);
+    const tt = group.length > 1 ? clusterTooltip(group) : undertrainedTooltip(markerData[hit]);
     return { type: 'OVERLAY', title: tt.title, html: tt.html, tag: 'meas' };
   };
   const key = document.getElementById('embed-key');
@@ -535,8 +660,7 @@ function start(host) {
     const src = kind === 'Q' ? optHeads.q : optHeads.kv;
     const v = src ? src[layer * (kind === 'Q' ? D.NUM_Q : D.NUM_KV) + h] : -1;
     if (!(v > 0)) { rgb[0] = 0.30; rgb[1] = 0.33; rgb[2] = 0.42; return; }
-    const t = (Math.log2(v) - optHeads.range[0]) / (optHeads.range[1] - optHeads.range[0]);
-    host.samplePalette(host.PALETTES.optstep, Math.max(0, Math.min(1, t)), _rgb);
+    host.samplePalette(host.PALETTES.optstep, optLensT(v, optHeads.range), _rgb);
     rgb[0] = _rgb[0]; rgb[1] = _rgb[1]; rgb[2] = _rgb[2];
   };
   async function bindOptimizer() {
@@ -579,17 +703,17 @@ function start(host) {
   const optReady = () => { const ov = cur(); return !!(ov && ov.optimizer && ov.optimizer.status === 'ok' && ov.optimizer.neuron_field && ov.optimizer.neuron_field.available && ui.optBound === ui.snapId); };
   ui.lensIndex = host.LENSES.length;
   host.LENSES.push({
-    name: 'Optimizer step size', pal: 'optstep', unit: 'NorMuon step multiplier (log₂)',
+    name: 'Optimizer step', pal: 'optstep', unit: 'NorMuon step × · 1× centred',
     desc: () => {
       const ov = cur();
       if (!ov) return 'Loading this snapshot\'s overlay…';
       if (!optReady()) return `<b>No optimizer state for this snapshot.</b> ${esc((ov.optimizer && ov.optimizer.reason) || '')} Neurons and heads are drawn grey.`;
-      return '<b>Neurons</b>: NorMuon relative step multiplier, √(gate row × up row), from the stored per-row second moment <code>normuon_v</code>; 1× = the matrix average, blue = smaller steps, orange = larger. <b>Heads</b>: mean multiplier of the head\'s rows in <code>qkv_proj</code> (Q rows, or √(K×V)). Measured from the training state, not from the weights.';
+      return '<b>Neurons</b>: NorMuon relative step multiplier, √(gate row × up row), from the stored per-row second moment <code>normuon_v</code>; 1× = the matrix average (centre of the scale), blue = smaller steps, orange = larger; the ends are the 5th and 95th percentile, each side scaled on its own. <b>Heads</b>: mean multiplier of the head\'s rows in <code>qkv_proj</code> (Q rows, or √(K×V)). Measured from the training state, not from the weights.';
     },
     ticks: () => {
       if (!optReady()) return [[0.5, 'no optimizer state']];
-      const lo = host.neuronUniforms.uOvMin.value, hi = host.neuronUniforms.uOvMax.value;
-      return [0, 0.25, 0.5, 0.75, 1].map((t) => [t, `${(2 ** (lo + (hi - lo) * t)).toFixed(2)}×`]);
+      const range = [host.neuronUniforms.uOvMin.value, host.neuronUniforms.uOvMax.value];
+      return [0, 0.25, 0.5, 0.75, 1].map((t) => [t, `${optLensValue(t, range).toFixed(2)}×`]);
     },
   });
   const lensGrid = document.querySelector('.lens-grid');
@@ -665,8 +789,8 @@ function start(host) {
       : `${rope.pairs} rings, one per RoPE pair`;
     host.showTooltip(x, y, `L${pk.layer} · QK-RMSNorm + RoPE`,
       `q_norm γ mean ${host.fmtNum(lay.q_norm_mean, 4)} <span class="tt-hint">(outer edge)</span><br>k_norm γ mean ${host.fmtNum(lay.k_norm_mean, 4)} <span class="tt-hint">(inner edge)</span><br>`
-      + `${pair}<br><span class="tt-hint">rings: θ = ${esc(rope.theta)}, inner = pair 0 (fastest). Dashes = whole turns across<br>the training window; one arc = a fraction of a turn. From config, not learned.</span>`
-      + `${mask && mask.status === 'ok' && mask.intra_doc_mask ? `<br><span class="tt-hint">Positions restart at each ${esc(mask.document_start_text ?? 'document start')};<br>attention is blocked across files.</span>` : ''}`
+      + `${pair}<br><span class="tt-hint">rings: θ = ${esc(rope.theta.toLocaleString('en-US'))}, inner = pair 0 (fastest). Dashes = whole turns across the training window; one arc = a fraction of a turn. From config, not learned.</span>`
+      + `${mask && mask.status === 'ok' && mask.intra_doc_mask ? `<br><span class="tt-hint">Positions restart at each ${esc(mask.document_start_text ?? 'document start')}; attention is blocked across files.</span>` : ''}`
       + `<br><span class="tt-hint">click to inspect</span>`, 'both');
     return true;
   };
@@ -711,6 +835,11 @@ function start(host) {
       loadSnapshot(id);
     }
     if (host.state.lens === ui.lensIndex && ui.optBound !== ui.snapId) bindOptimizer();
+    if (markerLabels.length) {
+      host.camera.getWorldDirection(_mv);
+      const show = !host.state.selected && Math.abs(_mv.y) <= 0.8;
+      for (const sp of markerLabels) sp.visible = show;
+    }
     const lt = host.liveTokens();
     if (ui.open && ui.tab === 'schedule' && Math.abs(lt - lastLive) > 2e6) { lastLive = lt; renderPanel(); }
   }, 250);

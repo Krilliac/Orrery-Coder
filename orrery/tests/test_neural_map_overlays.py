@@ -614,6 +614,10 @@ def test_sync_overlays_and_routes(ov, tmp_path: Path, stepped, monkeypatch):
     status, _, body = get("/api/overlays/run")
     run_doc = json.loads(body)
     assert status == 200 and run_doc["schedule"]["status"] == "ok" and "_all" not in run_doc["schedule"]
+    assert run_doc["schedule"]["snapshots"] == [
+        {"id": "pt_step_0000003", "label": "3K", "kind": "pt", "global_tokens": 3000, "lr_mult": 0.06, "at_tokens": 2000},
+        {"id": "hf_step_0000009", "label": "13M", "kind": "hf_cloud", "global_tokens": 13_000_000, "lr_mult": None, "at_tokens": None},
+    ]
     assert run_doc["fp8"]["scales_stored"] is False and run_doc["fp8"]["configured"]["switch_tokens"] == 12_750_000
     assert run_doc["rope"]["status"] == "not_recorded"            # no config.json in this run directory
     assert run_doc["benchmark"] == {"baseline_dir_configured": False, "receipts": 0,
@@ -701,7 +705,7 @@ def test_overlay_frontend_node_tests():
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # An exit code of 0 with nothing run would also look green: require real, fully passing tests.
-    assert counts.get("tests", 0) >= 14, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 16, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 
@@ -712,3 +716,29 @@ def test_index_html_hooks_for_the_overlay_module():
     assert "window.__orreryOverlayHost" in html and "attribute float aOverlay" in html
     for key in ("headColor", "pick", "bandTooltip"):
         assert f"overlayHost.{key}(" in html, key
+
+
+def test_run_overlay_prefers_the_trainers_model_config(ov, tmp_path: Path):
+    """The mask note follows run_start's model_config; a checkpoint config that disagrees is named, not used."""
+    trained = {"rope_theta": 10000.0, "head_dim": 128, "intra_doc_mask": True, "bos_token_id": 15,
+               "max_position_embeddings": 32768}
+    run = tmp_path / "run"
+    _write_jsonl(run / "metrics.jsonl", [{"event": "run_start", "run_id": "r9", "run_config": dict(RUN_CONFIG, model_config=trained)}])
+    ov_dir = run / "neural_map" / "overlays"
+    ov_dir.mkdir(parents=True)
+    exported = dict(trained, intra_doc_mask=False, bos_token_id=1)
+    (ov_dir / "model_config.json").write_text(json.dumps({"source": "early-export config.json", "config": exported}), encoding="utf-8")
+    doc = ov.run_overlay(run, tok_dir=None, baseline_dir=None)
+    assert doc["rope"]["status"] == "ok" and doc["rope"]["pairs"] == 64 and doc["rope"]["window_tokens"] == 100
+    assert "run_start r9" in doc["rope"]["source"] and "_run" not in doc["schedule"] and "_all" not in doc["schedule"]
+    assert doc["mask"]["intra_doc_mask"] is True and doc["mask"]["document_start_id"] == 15
+    assert "early-export config.json records intra_doc_mask = false" in doc["mask"]["checkpoint_config_note"]
+    # without a run_start model_config the checkpoint config is used, and there is nothing to disagree with
+    other = tmp_path / "other"
+    _write_jsonl(other / "metrics.jsonl", [{"event": "run_start", "run_id": "r1", "run_config": RUN_CONFIG}])
+    (other / "neural_map" / "overlays").mkdir(parents=True)
+    (other / "neural_map" / "overlays" / "model_config.json").write_text(
+        json.dumps({"source": "early-export config.json", "config": exported}), encoding="utf-8")
+    doc = ov.run_overlay(other, tok_dir=None, baseline_dir=None)
+    assert doc["rope"]["source"] == "early-export config.json" and doc["mask"]["intra_doc_mask"] is False
+    assert "checkpoint_config_note" not in doc["mask"]
