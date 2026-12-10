@@ -492,7 +492,7 @@
         <div class="toggle-row"><label><input type="checkbox" id="chk-neurons" checked><span class="dot" style="background:#3aa0ff"></span>112,640 SwiGLU Neurons</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-mlp-stages" checked><span class="dot" style="background:#5ff0b4"></span>SwiGLU Gate/Up/Down Ribs</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-circuits" checked><span class="dot" style="background:var(--green)"></span>Inter-Layer Circuits (Q/K/V)</label></div>
-        <div class="toggle-row"><label><input type="checkbox" id="chk-forming-only"><span class="dot" style="background:var(--red)"></span>Growing Circuits Only (Δ&gt;0)</label></div>
+        <div class="toggle-row"><label title="Circuits whose score rose against the previous snapshot. A circuit with no prior score there is new, not growing, and is left out."><input type="checkbox" id="chk-forming-only"><span class="dot" style="background:var(--red)"></span>Growing Circuits Only (Δ&gt;0)</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-embed" checked><span class="dot" style="background:#8ce7ff"></span>Token Embedding Base (PCA)</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-tie" checked><span class="dot" style="background:var(--gold)"></span>Tied Embed↔LM-Head &amp; Mask</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-pulses" checked><span class="dot" style="background:#fff08a"></span>Signal Photons<span class="tg-note" style="white-space:nowrap" title="Circuit photons run only along the circuits of a selected head or storey">on selection</span></label></div>
@@ -755,6 +755,105 @@
     };
   }
 
+  // ---- circuit deltas -------------------------------------------------------------
+  // A snapshot keeps only the top few edges per head. An edge with no prior score in the previous snapshot was
+  // not tracked there; its change is unknown ("new"), never 0. All helpers are pure and return plain data.
+  const DELTA_BASES = ['full_table', 'retained_topk', 'none'];
+  const circKey = (c) => `${c.sl}:${c.sh}:${c.dl}:${c.dk}:${c.dh}`;
+  // Per-circuit deltas of `snap` against the previous timeline snapshot. A snapshot whose extractor states a
+  // delta basis is used as sent. One from an older extractor (which wrote 0 for unmatched edges) is matched
+  // here against `prevSnap`'s retained edges, and whatever does not match stays null. Does not modify `snap`.
+  function circuitDeltaInfo(snap, prevSnap) {
+    const s = snap && typeof snap === 'object' ? snap : {};
+    const circ = (Array.isArray(s.circuits) ? s.circuits : []).filter((c) => c && typeof c === 'object');
+    const gs = s.global_stats && typeof s.global_stats === 'object' ? s.global_stats : {};
+    let list, basis, selectionNew = null, selectionDropped = null;
+    if (DELTA_BASES.includes(gs.circuit_delta_basis)) {
+      basis = gs.circuit_delta_basis;
+      list = circ.map((c) => ({ ...c, ds: isNum(c.ds) ? c.ds : null }));
+      selectionNew = toNum(gs.circuit_selection_new);
+      selectionDropped = toNum(gs.circuit_selection_dropped);
+    } else {
+      const prevCirc = prevSnap && typeof prevSnap === 'object' && Array.isArray(prevSnap.circuits) ? prevSnap.circuits : null;
+      if (!prevCirc) {
+        basis = 'none';
+        list = circ.map((c) => ({ ...c, ds: null, dstate: 'first' }));
+      } else {
+        basis = 'retained_topk';
+        const prior = new Map();
+        for (const pc of prevCirc) if (pc && typeof pc === 'object' && isNum(pc.s)) prior.set(circKey(pc), pc.s);
+        const seen = new Set();
+        list = circ.map((c) => {
+          const k = circKey(c);
+          seen.add(k);
+          return prior.has(k) && isNum(c.s) ? { ...c, ds: c.s - prior.get(k), dstate: undefined } : { ...c, ds: null, dstate: 'untracked' };
+        });
+        selectionNew = 0;
+        for (const k of seen) if (!prior.has(k)) selectionNew++;
+        selectionDropped = 0;
+        for (const k of prior.keys()) if (!seen.has(k)) selectionDropped++;
+      }
+    }
+    const matched = list.filter((c) => c.ds !== null).length;
+    return { list, matched, untracked: list.length - matched, basis, selectionNew, selectionDropped };
+  }
+  // The "growing circuits" view: measured positive deltas only, largest first. Untracked edges have no delta.
+  function growingCircuits(list, minDelta) {
+    const floor = minDelta === undefined ? 0.0005 : minDelta;
+    return (Array.isArray(list) ? list : []).filter((c) => c && isNum(c.ds) && c.ds > floor).sort((a, b) => b.ds - a.ds);
+  }
+  // Text of one circuit's delta cell. tone: up | down | new | none (the word carries the meaning, not the colour).
+  function circuitDeltaLabel(c) {
+    const o = c && typeof c === 'object' ? c : {};
+    if (isNum(o.ds)) {
+      return { text: `${o.ds >= 0 ? '+' : ''}${o.ds.toFixed(4)}`, tone: o.ds >= 0 ? 'up' : 'down', title: 'score change against the previous snapshot' };
+    }
+    if (o.dstate === 'first') return { text: DASH, tone: 'none', title: 'first snapshot: no earlier snapshot to compare against' };
+    return { text: 'new', tone: 'new', title: 'no prior score: this edge was not among the retained edges of the previous snapshot, so its change is unknown' };
+  }
+  // One line (and a tooltip) saying how many deltas were measured and how many edges had no history.
+  function circuitDeltaSummary(info) {
+    const i = info && typeof info === 'object' ? info : {};
+    const matched = toNum(i.matched) || 0, untracked = toNum(i.untracked) || 0, total = matched + untracked;
+    if (i.basis === 'none' || !DELTA_BASES.includes(i.basis)) {
+      return { short: 'no baseline', long: 'no earlier snapshot to compare against: no circuit has a measured change' };
+    }
+    const src = i.basis === 'full_table'
+      ? 'prior scores from the full edge table of the previous snapshot'
+      : 'prior scores from the retained edges of the previous snapshot';
+    const churn = toNum(i.selectionNew) !== null && toNum(i.selectionDropped) !== null
+      ? ` · ${toNum(i.selectionNew)} entered and ${toNum(i.selectionDropped)} left the retained set` : '';
+    return {
+      short: `${matched} measured${untracked ? ` · ${untracked} new` : ''}`,
+      long: (untracked
+        ? `${untracked} of ${total} retained circuits have no prior score (not retained in the previous snapshot) and are excluded from Δ and from the growing view`
+        : `all ${total} retained circuits have a measured Δ`) + ` · ${src}${churn}`,
+    };
+  }
+
+  // ---- artifact identity ---------------------------------------------------------
+  // Plain text (callers escape it). An HF cloud snapshot is "bound" when the bridge recorded the Hub commit and
+  // the SHA-256 of the weight file it read; snapshots pulled before that say "unverified source". Checkpoints
+  // read from the run directory were never downloaded and get no note.
+  const IDENTITY_FIELDS = ['hub_revision', 'weight_sha256', 'step'];
+  function identityText(entry) {
+    const e = entry && typeof entry === 'object' ? entry : {};
+    const id = e.identity && typeof e.identity === 'object' ? e.identity : {};
+    if (e.kind !== 'hf_cloud' && id.status !== 'bound' && id.status !== 'incomplete') return { status: 'local', short: '', long: '' };
+    const rev = typeof id.hub_revision === 'string' && /^[0-9a-f]{40}$/.test(id.hub_revision) ? id.hub_revision : '';
+    const sha = typeof id.weight_sha256 === 'string' && /^[0-9a-f]{64}$/.test(id.weight_sha256) ? id.weight_sha256 : '';
+    if (id.status === 'bound' && rev && sha) {
+      return { status: 'bound', short: `rev ${rev.slice(0, 8)}`, long: `bound to Hub revision ${rev.slice(0, 12)} · weights sha256 ${sha.slice(0, 12)}` };
+    }
+    const missing = (Array.isArray(id.missing) ? id.missing : []).filter((f) => IDENTITY_FIELDS.includes(f));
+    // plain sentence first, field names after
+    return {
+      status: 'incomplete',
+      short: 'unverified source',
+      long: `pulled before the Hub revision and weight hash were recorded${missing.length ? ` (missing: ${missing.join(', ')})` : ''}`,
+    };
+  }
+
   // ---- ΔW baseline wording -------------------------------------------------------
   // Plain text. `short` fits a card sub-line, `long` is for titles and the lens legend.
   function deltaBaselineText(snap) {
@@ -851,7 +950,18 @@
         title: `${shortText(gpu.name, 80) || 'main GPU'} · util ${util === null ? DASH : Math.round(util) + '%'} · ${temp === null ? DASH : Math.round(temp) + '°C'} · VRAM ${mem === null ? DASH : (mem / 1024).toFixed(1) + 'G'}${memT === null ? '' : ' of ' + (memT / 1024).toFixed(1) + 'G'}`,
       };
     }
-    return { isCloud, tokens, speed, loss, a, b, speedTok };
+    // Cloud numbers that are not current are named in words (the bridge's progress_status; absent on older servers).
+    let progressNote = '';
+    if (isCloud) {
+      if (cr.backend_ok === false) progressNote = 'no backend';
+      else if (cr.progress_status === 'stale' || cr.progress_status === 'stopped') progressNote = cr.progress_status;
+    }
+    if (progressNote) {
+      const why = shortText(cr.progress_status_reason, 160).replace(/[<>]/g, '');
+      speed.text += ` · ${progressNote}`;
+      speed.title += ` · not current: ${why || progressNote}`;
+    }
+    return { isCloud, tokens, speed, loss, a, b, speedTok, progressNote };
   }
 
   // Neuron radius wobble amplitude. Only a fresh gradient norm of the local run drives it; in HF-cloud mode the
@@ -979,7 +1089,7 @@
       const toKV = c.dk === 'K' || c.dk === 'V';
       if (!intIn(c.sl, viewer.layers) || !intIn(c.dl, viewer.layers) || !intIn(c.sh, viewer.qHeads)) continue;
       if (!intIn(c.dh, toKV ? viewer.kvHeads : viewer.qHeads) || !isNum(c.s)) continue;
-      if (!isNum(c.ds)) c.ds = 0;
+      if (!isNum(c.ds)) c.ds = null;      // no prior score: unknown change, not zero change
       keep.push(c);
     }
     const droppedCircuits = circ.length - keep.length;
@@ -1190,7 +1300,8 @@
   root.__orreryMapTest = {
     resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
     keepPin, snapshotHeld, declutterLabels,
-    DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel,
+    DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
+    circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
     pulseButton, toastText, validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub,
@@ -1207,11 +1318,12 @@ import { OrbitControls } from '/vendor/OrbitControls.js';
 // Pure helpers (formatting, escaping, validation, keyboard guard) live in the classic script above so they can
 // be unit-tested in node without WebGL.
 const {
-  DASH, escapeHtml, fmtNum, fmtPct, safeInt, circKind, kindLabel, embedCatHex, embedLegendHtml, embedTooltip,
+  DASH, escapeHtml, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText, embedCatHex, embedLegendHtml, embedTooltip,
   deltaBaselineText, hudStrings, gradNormWobble, linkStatus, pulseButton, toastText,
   validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
   keepPin, snapshotHeld, declutterLabels,
+  circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary,
 } = window.__orreryMapTest;
 
 // =========================================================================
@@ -2542,7 +2654,7 @@ function applyTimelinePosition(tVal, forceRebuild = false) {
   // (both labels are written with textContent: plain text, nothing here is parsed as HTML)
   const interpTok = entA.global_tokens + (entB.global_tokens - entA.global_tokens) * frac;
   const lbl = (iA === iB || frac < 0.002)
-    ? `${jA.label} · ${kindLabel(entA.kind)}${fmtNum(entA.val_loss, 4, '') ? ' · val loss ' + fmtNum(entA.val_loss, 4) : ''}`
+    ? `${jA.label} · ${kindLabel(entA.kind)}${identityText(entA).status === 'incomplete' ? ' · ' + identityText(entA).short : ''}${fmtNum(entA.val_loss, 4, '') ? ' · val loss ' + fmtNum(entA.val_loss, 4) : ''}`
     : `Morphing ${jA.label} → ${jB.label} · ${(interpTok / 1e9).toFixed(3)}B tokens · ${Math.round(frac * 100)}%`;
   setTextIfChanged(tlCurLabelEl, lbl);
   const base = deltaBaselineText(frac < 0.5 ? jA : jB);
@@ -2887,6 +2999,12 @@ function updateEmbeddings(jA, jB, frac) {
 }
 
 // ---- circuits ---------------------------------------------------------------------
+// The snapshot before `snap` on the timeline: its index entry, and its JSON when that is already loaded.
+function prevSnapshotOf(snap) {
+  const i = snap ? state.index.findIndex((e) => e.id === snap.id) : -1;
+  const entry = i > 0 ? state.index[i - 1] : null;
+  return { entry, json: entry ? (state.cacheJson.get(entry.id) || null) : null };
+}
 function circuitFilter(c, sel) {
   if (sel.kind === 'LAYER') return c.sl === sel.layer || c.dl === sel.layer;
   if (sel.kind === 'Q') return (c.sl === sel.layer && c.sh === sel.head) || (c.dl === sel.layer && (c.dk === 'Q' || c.dk === 'Q2') && c.dh === sel.head);
@@ -2896,7 +3014,8 @@ function circuitFilter(c, sel) {
 function updateCircuits(jA, jB, frac) {
   const ref = frac < 0.5 ? jA : jB;
   const sel = state.selected;
-  const key = `${ref.id}|${state.lMin}|${state.lMax}|${state.formingOnly}|${state.circPct}|${sel ? sel.kind + sel.layer + ':' + (sel.head ?? '') : ''}`;
+  // (the growing view of an older-format snapshot depends on the previous snapshot's JSON being loaded)
+  const key = `${ref.id}|${state.formingOnly && prevSnapshotOf(ref).json ? 1 : 0}|${state.lMin}|${state.lMax}|${state.formingOnly}|${state.circPct}|${sel ? sel.kind + sel.layer + ':' + (sel.head ?? '') : ''}`;
   if (key === circuitKey) return;
   circuitKey = key;
 
@@ -2911,8 +3030,9 @@ function updateCircuits(jA, jB, frac) {
     filtered = all.filter((c) => circuitFilter(c, sel));
   } else {
     filtered = all.filter((c) => c.sl >= state.lMin && c.dl <= state.lMax);
-    if (state.formingOnly) filtered = filtered.filter((c) => c.ds > 0.0005);
-    filtered.sort((a, b) => (state.formingOnly ? b.ds - a.ds : b.s - a.s));
+    // growing view: measured positive deltas only (an edge with no prior score is not "growing by 0")
+    if (state.formingOnly) filtered = growingCircuits(circuitDeltaInfo({ ...ref, circuits: filtered }, prevSnapshotOf(ref).json).list);
+    else filtered.sort((a, b) => b.s - a.s);
     filtered = filtered.slice(0, Math.max(16, Math.floor((filtered.length * state.circPct) / 100)));
   }
   if (!filtered.length) return;
@@ -3586,9 +3706,12 @@ function circuitRow(c, maxS, withDelta, target) {
   const cls = dk === '?' ? 'Q2' : dk;
   const dst = dk === 'K' || dk === 'V' ? 'KV' : 'Q';
   const sl = safeInt(c.sl), sh = safeInt(c.sh), dl = safeInt(c.dl), dh = safeInt(c.dh);
-  const s = Number(c.s), ds = Number(c.ds);
-  const d = withDelta && Number.isFinite(ds)
-    ? `<span class="ci-d" style="color:${ds >= 0 ? 'var(--green)' : 'var(--red)'}">${ds >= 0 ? '+' : ''}${ds.toFixed(4)}</span>`
+  const s = Number(c.s);
+  // an edge without a prior score reads "new", never "+0.0000"
+  const dLab = circuitDeltaLabel(c);
+  const dCol = { up: 'var(--green)', down: 'var(--red)', new: 'var(--gold)', none: 'var(--muted)' }[dLab.tone];
+  const d = withDelta
+    ? `<span class="ci-d" style="color:${dCol}" title="${escapeHtml(dLab.title)}">${escapeHtml(dLab.text)}</span>`
     : '<span class="ci-d"></span>';
   const tKind = target.kind === 'KV' ? 'KV' : 'Q';
   const tLayer = safeInt(target.layer), tHead = safeInt(target.head);
@@ -3604,7 +3727,7 @@ function circuitRow(c, maxS, withDelta, target) {
 function renderInspector(snap) {
   if (!snap) return;
   const sel = state.selected;
-  const key = `${snap.id}|${sel ? sel.kind + ':' + sel.layer + ':' + (sel.head ?? '') : 'global'}|${state.formingOnly}`;
+  const key = `${snap.id}|${sel ? sel.kind + ':' + sel.layer + ':' + (sel.head ?? '') : 'global'}|${state.formingOnly}|${prevSnapshotOf(snap).json ? 1 : 0}`;
   if (key === inspectorKey) {
     if (valChartObj) valChartObj.draw(-1);      // playhead marker moves while morphing
     return;
@@ -3624,16 +3747,16 @@ function renderInspector(snap) {
     // the sub-line names the baseline the ΔW was measured against (not necessarily the previous timeline tick)
     const dSub = base.has ? escapeHtml(base.short) : 'first snapshot';
 
-    // Top circuits with exact Δ against the previous visible snapshot
-    const snapIdx = state.index.findIndex((e) => e.id === snap.id);
-    const prevVis = snapIdx > 0 ? state.cacheJson.get(state.index[snapIdx - 1].id) : null;
-    const prevCircMap = new Map();
-    if (prevVis) for (const pc of prevVis.circuits || []) prevCircMap.set(`${pc.sl}:${pc.sh}:${pc.dl}:${pc.dk}:${pc.dh}`, pc.s);
-    const topCirc = (snap.circuits || []).map((c) => {
-      const k = `${c.sl}:${c.sh}:${c.dl}:${c.dk}:${c.dh}`;
-      return { ...c, ds: prevVis && prevCircMap.has(k) ? c.s - prevCircMap.get(k) : 0.0 };
-    }).sort((a, b) => (state.formingOnly ? b.ds - a.ds : b.s - a.s)).slice(0, 8);
+    // Top circuits with their Δ against the previous timeline snapshot. Edges with no prior score are "new":
+    // they are listed by strength, but never ranked or averaged as if their change were 0.
+    const prevVis = prevSnapshotOf(snap);
+    const dInfo = circuitDeltaInfo(snap, prevVis.json);
+    const dSum = circuitDeltaSummary(dInfo);
+    const topCirc = (state.formingOnly ? growingCircuits(dInfo.list) : dInfo.list.slice().sort((a, b) => b.s - a.s)).slice(0, 8);
     const maxS = Math.max(1e-6, ...topCirc.map((c) => c.s));
+    const dHead = dInfo.basis === 'none'
+      ? (prevVis.entry ? 'Δ baseline not loaded' : 'first snapshot')
+      : `Δ vs ${escapeHtml(String(prevVis.entry ? (prevVis.entry.label ?? prevVis.entry.id) : (snap.timeline_prev_id || 'previous snapshot')).split(' ')[0])} · ${escapeHtml(dSum.short)}`;
 
     bodyEl.innerHTML = `
       <div class="kv-grid">
@@ -3656,9 +3779,9 @@ function renderInspector(snap) {
       </div>
 
       <div>
-        <div class="sec-title"><span>${state.formingOnly ? 'Fastest-Forming Circuits' : 'Strongest Head Circuits'}</span><span class="st-read" style="color:var(--muted);font-size:9px;" title="Circuit Δ is the score change against the previous snapshot on the timeline">${prevVis ? 'Δ vs ' + escapeHtml(String(prevVis.label).split(' ')[0]) : 'first snapshot'}</span></div>
+        <div class="sec-title"><span>${state.formingOnly ? 'Fastest-Forming Circuits' : 'Strongest Head Circuits'}</span><span class="st-read" style="color:var(--muted);font-size:9px;" title="Circuit Δ is the score change against the previous snapshot on the timeline · ${escapeHtml(dSum.long)}">${dHead}</span></div>
         <div class="circuit-list">
-          ${topCirc.map((c) => circuitRow(c, maxS, true, { kind: 'Q', layer: c.sl, head: c.sh })).join('')}
+          ${topCirc.map((c) => circuitRow(c, maxS, true, { kind: 'Q', layer: c.sl, head: c.sh })).join('') || `<div style="color:var(--muted);font-size:11px;">No circuit with a measured increase${dInfo.untracked ? ` (${dInfo.untracked} have no prior score)` : ''}.</div>`}
         </div>
       </div>
 
@@ -4031,6 +4154,7 @@ function glideTo(target) {
       const base = deltaBaselineText(state.cacheJson.get(en.id) || en);
       showTooltip(e.clientX, e.clientY - 70, escapeHtml(String(en.label ?? en.id)),
         `${escapeHtml(kindLabel(en.kind))} · ${fmtNum(en.global_tokens / 1e9, 3)}B tokens<br>` +
+        `${identityText(en).long ? escapeHtml(identityText(en).long) + '<br>' : ''}` +
         `${typeof en.val_loss === 'number' ? `val loss ${fmtNum(en.val_loss, 4)}${typeof en.val_bpb === 'number' ? ' · bpb ' + fmtNum(en.val_bpb, 4) : ''}<br>` : ''}` +
         `${typeof gs.neuron_delta_mean === 'number' ? `mean neuron ΔW ${fmtPct(gs.neuron_delta_mean)} ${escapeHtml(base.has ? base.short : '(first snapshot: vs layer median)')}` : ''}`);
     } else {

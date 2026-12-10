@@ -10,6 +10,7 @@ Neural Map (:8789) morphs seamlessly across HF Cloud GPU runs.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -52,6 +53,71 @@ ACTIVE_STAGES = frozenset(
 )
 TERMINAL_STAGES = frozenset({"COMPLETED", "ERROR", "CANCELED", "CANCELLED", "DELETED", "FAILED", "TIMEOUT"})
 OPS_ROOT = Path(__file__).resolve().parent.parent
+ROOT_WEIGHTS = "model.safetensors"
+# A live job whose step has not advanced for this long is "stale" (its step log lines are seconds apart; an eval
+# or a compile pause is well inside five minutes). Override per relay with ``progress_stale_seconds``.
+PROGRESS_STALE_S = 300.0
+# With no successful backend answer for this long the job's state is "unknown" (polls are 12-45 s apart).
+# Override per relay with ``backend_stale_seconds``.
+BACKEND_STALE_S = 120.0
+# Automatic snapshot pulls wait this long after a failed pull, doubling per consecutive failure up to the cap
+# (a failed pull can have downloaded a multi-GiB training state first).
+PULL_BACKOFF_BASE_S = 600.0
+PULL_BACKOFF_MAX_S = 7200.0
+
+
+def _try_lock_file(path: Path) -> Any | None:
+    """Take an exclusive, non-blocking OS lock on ``path``; the open file object, or None if another holder has it.
+
+    The lock lives as long as the returned file stays open and is dropped by the OS when the process ends, so
+    there is no stale lock to detect. Platform-specific: ``msvcrt.locking`` on Windows (per handle, so a second
+    open in the same process is refused too), ``fcntl.flock`` elsewhere (per open file description, likewise).
+    """
+    fh = open(path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def _unlock_file(fh: Any) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        fh.close()
+
+
+def pull_backoff_seconds(consecutive_failures: int) -> float:
+    """Wait before the next automatic pull: 10 min after the first failure, doubling, capped at 2 h; 0 for none."""
+    if consecutive_failures <= 0:
+        return 0.0
+    return min(PULL_BACKOFF_MAX_S, PULL_BACKOFF_BASE_S * (2.0 ** min(consecutive_failures - 1, 16)))
+_HEX40_RE = re.compile(r"[0-9a-f]{40}")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class SnapshotIdentityError(RuntimeError):
+    """A pulled checkpoint could not be tied to one Hub revision, one pointer and one verified weight file."""
 
 
 def scrub_secrets(text: str) -> str:
@@ -70,6 +136,40 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _sha256_file(path: Path) -> str:
+    """SHA-256 of a file, read in 1 MiB blocks (the weight files are several GiB)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def safe_repo_path(raw: Any) -> str | None:
+    """``raw`` as a repo-relative POSIX path, or None when it is not one (absolute, drive, backslash, ``..``)."""
+    if not isinstance(raw, str):
+        return None
+    p = raw.strip()
+    if not p or len(p) > 512 or p.startswith("/") or any(ch in p for ch in ("\\", ":", "\x00")):
+        return None
+    if any(part in ("", ".", "..") for part in p.split("/")):
+        return None
+    return p
+
+
+def _hex64(raw: Any) -> str | None:
+    val = str(raw or "").strip().lower()
+    return val if _HEX64_RE.fullmatch(val) else None
+
+
+def _sibling_sha256(sibling: Any) -> str | None:
+    """The LFS SHA-256 the Hub lists for a file (``model_info(..., files_metadata=True)``), or None."""
+    lfs = getattr(sibling, "lfs", None)
+    if lfs is None:
+        return None
+    return _hex64(lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None))
 
 
 def parse_hf_job_logs(
@@ -201,6 +301,79 @@ def eval_at_or_before(evals: Any, global_step: int) -> dict[str, Any]:
     return best
 
 
+def _parse_utc(raw: Any) -> dt.datetime | None:
+    """An ISO-8601 time as an aware UTC datetime, or None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        val = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (val if val.tzinfo is not None else val.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc)
+
+
+def _age_s(raw: Any, now: dt.datetime) -> int | None:
+    then = _parse_utc(raw)
+    return None if then is None else max(0, int((now - then).total_seconds()))
+
+
+def _positive_seconds(raw: Any, default: float) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+
+def compute_progress_status(status: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
+    """Whether training is moving, judged at ``now`` from what was observed and when (pure; no I/O).
+
+    ``running``  the job reports a live stage and its step advanced within ``progress_stale_after_s``
+    ``stale``    the job reports a live stage but no step advance was observed for longer than that
+    ``stopped``  the last backend answer gave a terminal stage (that does not change with time)
+    ``unknown``  no job, the backend has not answered for ``backend_stale_after_s``, or a live job whose
+                 first step has not been seen yet
+
+    Polling is not progress: only ``last_step_advanced_at`` (set when the observed step rises) counts, and a
+    poll that fell back to cached logs does not count as a backend answer. Callers apply this when the status
+    is READ, so a status file from an earlier session cannot look live.
+    """
+    stale_after = _positive_seconds(status.get("progress_stale_after_s"), PROGRESS_STALE_S)
+    backend_after = _positive_seconds(status.get("backend_stale_after_s"), BACKEND_STALE_S)
+    backend_age = _age_s(status.get("last_backend_success_at"), now)
+    progress_age = _age_s(status.get("last_step_advanced_at"), now)
+    stage = str(status.get("last_known_job_stage") or status.get("job_stage") or "").upper()
+    last_poll_failed = bool(status.get("api_error"))
+
+    if not status.get("configured") or not str(status.get("job_id") or "").strip():
+        state, reason = "unknown", "no HF job is connected"
+    elif backend_age is None:
+        state, reason = "unknown", "the HF backend has not answered yet"
+    elif stage in TERMINAL_STAGES:
+        state, reason = "stopped", f"the job is {stage}"
+    elif backend_age > backend_after:
+        state, reason = "unknown", f"the HF backend has not answered for {backend_age} s"
+    elif stage not in ACTIVE_STAGES:
+        state, reason = "unknown", f"job stage {stage or 'UNKNOWN'}"
+    elif progress_age is None:
+        state, reason = "unknown", f"the job is {stage}; no training step observed yet"
+    elif progress_age > stale_after:
+        state, reason = "stale", f"the job is {stage} but no step advanced for {progress_age} s"
+    else:
+        state, reason = "running", f"step advanced {progress_age} s ago"
+    if last_poll_failed and state != "unknown":
+        reason += "; the last backend poll failed"
+    return {
+        "progress_status": state,
+        "progress_status_reason": reason,
+        "progress_age_s": progress_age,
+        "backend_age_s": backend_age,
+        "backend_ok": backend_age is not None and backend_age <= backend_after and not last_poll_failed,
+        "progress_stale_after_s": stale_after,
+        "backend_stale_after_s": backend_after,
+    }
+
+
 def _read_spend_ledger_usd(ledger_path: Path | None) -> float | None:
     """Sum recorded USD spend matching orrery_cloud_train.py (actual_usd for finalized_from_evidence, else estimated_usd)."""
     if ledger_path is None or not ledger_path.is_file():
@@ -252,9 +425,19 @@ class HFCloudBridge:
         self._last_extracted_cloud_step: int = -1
         self._last_failed_pull_step: int = -1
         self._last_failed_pull_ts: float = 0.0
+        self._pull_failures: int = 0            # consecutive failed pulls (pull thread writes, poll thread reads)
+        self._pull_retry_after_ts: float = 0.0  # wall time before which no automatic pull is started
+        # Exclusive lock on checkpoints/ for this bridge's lifetime: only its holder cleans up or pulls there.
+        self._own_guard = threading.Lock()
+        self._ckpt_lock_file: Any | None = None
+        self._checkpoints_read_only = False
         self._last_snapshot_pull_msg: str | None = None
+        # The bridge's clock (aware UTC). Read on the poll thread and by get_status(); tests replace it.
+        self._clock = lambda: dt.datetime.now(dt.timezone.utc)
 
         self._load_cached_status()
+        if self.ckpt_dir.is_dir() and self.owns_checkpoints():
+            self._remove_pull_leftovers()
         if start_poller:
             threading.Thread(target=self._poll_loop, daemon=True).start()
 
@@ -275,6 +458,79 @@ class HFCloudBridge:
                         self._last_extracted_cloud_step = cs
                 except Exception:
                     pass
+
+    def owns_checkpoints(self) -> bool:
+        """True when this bridge holds the exclusive lock on ``cloud_relay/checkpoints`` (taking it if it is free).
+
+        A second bridge on the same run directory (another dashboard process, say) does not get it and stays
+        read-only: it still polls and shows status, but never cleans up or pulls, because the staging folder
+        and the training state there may be the first bridge's live data. It gets the lock on a later call
+        once the holder has gone. Needs the directory to exist. Any thread.
+        """
+        with self._own_guard:
+            if self._ckpt_lock_file is not None:
+                return True
+            try:
+                self._ckpt_lock_file = _try_lock_file(self.ckpt_dir / ".bridge.lock")
+            except OSError:
+                self._ckpt_lock_file = None
+            held = self._ckpt_lock_file is not None
+            if not held and not self._checkpoints_read_only:
+                print(
+                    f"[hf-cloud-bridge] another bridge instance holds {self.ckpt_dir / '.bridge.lock'}: this one "
+                    "runs read-only (status only; no snapshot pulls, no cleanup)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            self._checkpoints_read_only = not held
+            return held
+
+    def close(self) -> None:
+        """Give up the checkpoints lock (process exit does the same). The poller thread, if any, keeps running."""
+        with self._own_guard:
+            if self._ckpt_lock_file is not None:
+                _unlock_file(self._ckpt_lock_file)
+                self._ckpt_lock_file = None
+
+    def _remove_pull_leftovers(self) -> None:
+        """Delete what a killed pull or a killed extraction left behind (bridge start, and before each pull).
+
+        Callers hold the checkpoints lock (``owns_checkpoints``); without it nothing is deleted.
+
+        ``checkpoints/_incoming`` is the staging folder of a pull, and a ``*.pt`` under ``hf_step_*`` is a full
+        training state that is only kept while the extractor reads it. Both are several GiB; left in place
+        they can keep the free-disk gate closed for good. Exported ``model.safetensors`` files and every
+        ``meta.json`` stay. Only called when no pull of this bridge is running.
+        """
+        if not self.ckpt_dir.is_dir() or self._ckpt_lock_file is None:
+            return
+        shutil.rmtree(self.ckpt_dir / "_incoming", ignore_errors=True)
+        for snap in self.ckpt_dir.glob("hf_step_*"):
+            if not snap.is_dir():
+                continue
+            for orphan in snap.rglob("*.pt"):
+                try:
+                    orphan.unlink()
+                except OSError:
+                    pass
+
+    def auto_pull_allowed(self) -> bool:
+        """False while the back-off after a failed pull is running (a manual pull is not held back)."""
+        return time.time() >= self._pull_retry_after_ts
+
+    def _note_pull_failure(self, cloud_step: int, message: str) -> None:
+        """Record a failed pull and push the next automatic one out (pull thread)."""
+        now = time.time()
+        if cloud_step > 0:
+            self._last_failed_pull_step = cloud_step
+        self._last_failed_pull_ts = now
+        self._pull_failures += 1
+        wait = pull_backoff_seconds(self._pull_failures)
+        self._pull_retry_after_ts = now + wait
+        self._last_snapshot_pull_msg = (
+            f"{message}; auto-retry in {int(wait // 60)} min (failure {self._pull_failures} in a row)"
+        )
+        print(f"[hf-cloud-bridge] snapshot pull failed: {self._last_snapshot_pull_msg}", file=sys.stderr, flush=True)
 
     def read_config(self) -> dict[str, Any] | None:
         if not self.config_path.is_file():
@@ -393,7 +649,11 @@ class HFCloudBridge:
             gpu_name = str(cfg.get("gpu_name") or "NVIDIA RTX PRO 6000 Blackwell 96GB")
             ledger_path = Path(cfg["spend_ledger_path"]) if cfg.get("spend_ledger_path") else None
 
-            now_utc = dt.datetime.now(dt.timezone.utc)
+            now_utc = self._clock()
+            with self._lock:
+                prev_status = dict(self._status)
+            # What was observed about THIS job on earlier polls (another job starts from nothing).
+            prev = prev_status if str(prev_status.get("job_id") or "") == job_id else {}
             job_stage = "UNKNOWN"
             job_message = None
             hf_ns = str(cfg.get("hf_namespace") or os.environ.get("ORRERY_HF_NAMESPACE") or "").strip()
@@ -455,14 +715,25 @@ class HFCloudBridge:
 
             train_by_step, eval_by_step = self._load_persisted_metrics()
             ts_now = now_utc.isoformat()
-            for r in parsed["trains"]:
-                r["time_utc"] = train_by_step.get(r["step"], {}).get("time_utc") or ts_now
-                train_by_step[int(r["step"])] = r
-            for e in parsed["evals"]:
-                e["time_utc"] = eval_by_step.get(e["step"], {}).get("time_utc") or ts_now
-                eval_by_step[int(e["step"])] = e
-            if parsed["trains"] or parsed["evals"]:
-                self._save_persisted_metrics(train_by_step, eval_by_step)
+            # Only a backend answer is an observation. After an API failure ``parsed`` holds the cached log:
+            # it may describe the device and the last upload, but nothing in it is stamped as seen now.
+            backend_ok = bool(job_id) and api_error is None
+            if backend_ok:
+                # A stored first-seen time is reused only for a row of THIS job. A relaunched job that replays
+                # steps an earlier job already logged is seeing them for the first time now.
+                def _first_seen(stored: dict[str, Any] | None) -> str:
+                    if stored and str(stored.get("job_id") or "") == job_id and stored.get("time_utc"):
+                        return str(stored["time_utc"])
+                    return ts_now
+
+                for r in parsed["trains"]:
+                    r["time_utc"] = _first_seen(train_by_step.get(r["step"]))
+                    train_by_step[int(r["step"])] = r
+                for e in parsed["evals"]:
+                    e["time_utc"] = _first_seen(eval_by_step.get(e["step"]))
+                    eval_by_step[int(e["step"])] = e
+                if parsed["trains"] or parsed["evals"]:
+                    self._save_persisted_metrics(train_by_step, eval_by_step)
 
             all_trains = [train_by_step[k] for k in sorted(train_by_step.keys())]
             all_evals = [eval_by_step[k] for k in sorted(eval_by_step.keys())]
@@ -509,6 +780,34 @@ class HFCloudBridge:
             is_live_job = job_stage in ACTIVE_STAGES
             relay_active = bool(cfg.get("active", True)) and (is_live_job or bool(cfg.get("pin_view", True)))
 
+            # --- freshness: five separate clocks, none of which is "we polled" -------------------------
+            last_backend_success_at = ts_now if backend_ok else prev.get("last_backend_success_at")
+            last_known_job_stage = job_stage if backend_ok else prev.get("last_known_job_stage")
+            # Training moved only if this job's newest step is higher than the highest one seen before.
+            progress_step = prev.get("progress_step")
+            last_step_advanced_at = prev.get("last_step_advanced_at")
+            cur_job_step = int(cur_job_last_train.get("step") or 0) if backend_ok else 0
+            if cur_job_step > 0 and (progress_step is None or cur_job_step > int(progress_step)):
+                progress_step = cur_job_step
+                # first-observed time of that step (now, unless an earlier session already recorded it)
+                last_step_advanced_at = cur_job_last_train.get("time_utc") or ts_now
+            # The remote pointer is committed after its state file, so it names a durable artifact.
+            remote = self._remote_latest if isinstance(self._remote_latest, dict) else {}
+            try:
+                ckpt_step = int(remote.get("step") or 0)
+            except (TypeError, ValueError):
+                ckpt_step = 0
+            last_checkpoint_step = ckpt_step if ckpt_step > 0 else None
+            pointer_time = _parse_utc(remote.get("updated_utc"))
+            if last_checkpoint_step is None:
+                last_checkpoint_uploaded_at = None
+            elif pointer_time is not None:
+                last_checkpoint_uploaded_at = pointer_time.isoformat()
+            elif prev_status.get("last_checkpoint_step") == last_checkpoint_step and prev_status.get("last_checkpoint_uploaded_at"):
+                last_checkpoint_uploaded_at = prev_status["last_checkpoint_uploaded_at"]
+            else:
+                last_checkpoint_uploaded_at = ts_now  # the pointer carries no time: when this step was first seen
+
             status_obj: dict[str, Any] = {
                 "configured": True,
                 "active": relay_active,
@@ -533,7 +832,18 @@ class HFCloudBridge:
                 "elapsed_minutes": round(elapsed_min, 1),
                 "remaining_minutes": round(max(0.0, max_minutes - elapsed_min), 1) if is_live_job else 0.0,
                 "created_at_utc": created_at_iso,
-                "polled_utc": ts_now,
+                "polled_utc": ts_now,  # same as last_poll_at (kept for older readers); NOT a training time
+                "last_poll_at": ts_now,
+                "last_backend_success_at": last_backend_success_at,
+                "last_known_job_stage": last_known_job_stage,
+                "last_step_advanced_at": last_step_advanced_at,
+                "progress_step": progress_step,
+                "last_checkpoint_uploaded_at": last_checkpoint_uploaded_at,
+                "last_checkpoint_step": last_checkpoint_step,
+                "last_eval_at": last_eval.get("time_utc"),
+                "last_eval_step": last_eval.get("step"),
+                "progress_stale_after_s": _positive_seconds(cfg.get("progress_stale_seconds"), PROGRESS_STALE_S),
+                "backend_stale_after_s": _positive_seconds(cfg.get("backend_stale_seconds"), BACKEND_STALE_S),
                 "handoff_tokens": handoff_tokens,
                 "handoff_step": handoff_step,
                 "cloud_tokens": cloud_tokens,
@@ -565,6 +875,7 @@ class HFCloudBridge:
                 "last_snapshot_pull_msg": self._last_snapshot_pull_msg,
                 "api_error": api_error,
             }
+            status_obj.update(compute_progress_status(status_obj, now_utc))
 
             with self._lock:
                 self._status = status_obj
@@ -574,10 +885,8 @@ class HFCloudBridge:
             auto_pull = bool(cfg.get("auto_pull_neural_snapshots", True))
             if auto_pull and ckpt_repo and not self._pulling_snapshot:
                 rem_step = int((self._remote_latest or {}).get("step") or 0)
-                failed_recently = (rem_step == self._last_failed_pull_step) and (
-                    time.time() - self._last_failed_pull_ts < 600.0
-                )
-                if not failed_recently and rem_step > self._last_extracted_cloud_step and (
+                # after a failed pull the next automatic one waits 10 min, doubling to 2 h (pull_backoff_seconds)
+                if self.auto_pull_allowed() and rem_step > self._last_extracted_cloud_step and (
                     job_stage == "COMPLETED" or (rem_step - max(0, self._last_extracted_cloud_step)) >= 600
                 ):
                     self.pull_snapshot_async(prefer_safetensors=(job_stage == "COMPLETED"))
@@ -588,8 +897,12 @@ class HFCloudBridge:
                 self._polling = False
 
     def get_status(self) -> dict[str, Any]:
+        """The last polled status, with the progress state judged at the time of this call (any thread)."""
         with self._lock:
-            return dict(self._status)
+            st = dict(self._status)
+        st.update(compute_progress_status(st, self._clock()))
+        st["snapshot_pulls_read_only"] = self._checkpoints_read_only
+        return st
 
     def refresh_async(self) -> dict[str, Any]:
         threading.Thread(target=self.poll_once, daemon=True).start()
@@ -663,6 +976,8 @@ class HFCloudBridge:
         return {"ok": True, "message": "Switched viewers back to local 2-GPU mode (HF job itself is unaffected)."}
 
     def pull_snapshot_async(self, *, prefer_safetensors: bool = True) -> dict[str, Any]:
+        if self.ckpt_dir.is_dir() and not self.owns_checkpoints():
+            return {"ok": False, "status": "read_only", "error": "Another bridge instance owns this run's checkpoints."}
         with self._lock:
             if self._pulling_snapshot:
                 return {"ok": True, "status": "already_pulling"}
@@ -675,7 +990,22 @@ class HFCloudBridge:
         return {"ok": True, "status": "started"}
 
     def _pull_snapshot_worker(self, *, prefer_safetensors: bool = True) -> None:
+        """Pull one checkpoint as a single bundle bound to one immutable Hub revision, then run the extractor.
+
+        The repo's commit sha is resolved once; the file listing, ``latest.json`` and the weights are all read
+        from that revision, so a pointer that moves while the pull runs cannot mix two checkpoints. The weights
+        are the file ``latest.json`` names. The root ``model.safetensors`` is used only when it is that same
+        artifact (the pointer names it, or the Hub lists it with the SHA-256 the pointer records). The
+        downloaded file is hashed and checked before the snapshot is labelled; anything that does not add up
+        is rejected and leaves no snapshot behind. Runs on the pull thread (one at a time, ``_pulling_snapshot``).
+
+        With the current publisher the root branches never fire: its pointer always names the training state
+        (``state/step_NNNNNN/training_state.pt``), whose hash an exported safetensors file cannot share, so
+        every pull downloads that state (about 6 GiB) and ``prefer_safetensors`` has no effect. Using the
+        end-of-burst export would need the publisher to bind it to a step (its release receipt); not built.
+        """
         temp_dl_path: Path | None = None
+        incoming: Path | None = None
         cloud_step = 0
         try:
             cfg = self.read_config() or {}
@@ -687,6 +1017,11 @@ class HFCloudBridge:
             if ext_script is None:
                 self._last_snapshot_pull_msg = "Skipped pull: neural_map/extractor.py not found"
                 return
+            self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+            if not self.owns_checkpoints():
+                self._last_snapshot_pull_msg = "Skipped pull: another bridge instance owns this run's checkpoints (read-only)"
+                return
+            self._remove_pull_leftovers()  # before measuring: a killed pull must not keep this gate closed
             du = shutil.disk_usage(str(self.run_dir.anchor or self.run_dir))
             if du.free < 18 * (1024 ** 3):
                 self._last_snapshot_pull_msg = f"Skipped pull: free disk {du.free / (1024**3):.1f} GiB < 18 GiB"
@@ -695,12 +1030,72 @@ class HFCloudBridge:
             from huggingface_hub import HfApi, hf_hub_download
 
             api = HfApi()
-            files = set(api.list_repo_files(repo_id=ckpt_repo, repo_type="model"))
-            latest_doc = self._poll_remote_latest(api, ckpt_repo) or {}
-            cloud_step = int(latest_doc.get("step") or self._status.get("cloud_step") or 0)
-            if cloud_step <= 0:
+            # Resolve the branch head to a commit sha ONCE. Everything below names that revision.
+            revision = str(getattr(api.model_info(repo_id=ckpt_repo), "sha", None) or "").strip().lower()
+            if not _HEX40_RE.fullmatch(revision):
+                raise SnapshotIdentityError("the Hub returned no commit sha for the checkpoint repo")
+            info = api.model_info(repo_id=ckpt_repo, revision=revision, files_metadata=True)
+            if str(getattr(info, "sha", None) or "").strip().lower() != revision:
+                raise SnapshotIdentityError(f"listing of revision {revision[:12]} came back for another commit")
+            files = {str(getattr(sib, "rfilename", "")): sib for sib in (getattr(info, "siblings", None) or [])}
+            if "latest.json" not in files:
                 self._last_snapshot_pull_msg = "No remote cloud checkpoint uploaded yet"
                 return
+
+            self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+            incoming = self.ckpt_dir / "_incoming"
+            shutil.rmtree(incoming, ignore_errors=True)
+            incoming.mkdir(parents=True, exist_ok=True)
+
+            pointer_file = Path(
+                hf_hub_download(
+                    repo_id=ckpt_repo,
+                    repo_type="model",
+                    filename="latest.json",
+                    revision=revision,
+                    local_dir=str(incoming / "pointer"),
+                    force_download=True,
+                )
+            )
+            latest_doc = json.loads(pointer_file.read_text(encoding="utf-8"))
+            if not isinstance(latest_doc, dict):
+                raise SnapshotIdentityError("latest.json is not a JSON object")
+            # The step comes from the pointer alone. The live job's step says nothing about an uploaded file.
+            try:
+                cloud_step = int(latest_doc.get("step") or 0)
+            except (TypeError, ValueError):
+                cloud_step = 0
+            if cloud_step <= 0:
+                self._last_snapshot_pull_msg = "Rejected pull: the latest.json pointer names no checkpoint step"
+                return
+
+            pointer_path = safe_repo_path(latest_doc.get("path"))
+            pointer_sha = _hex64(latest_doc.get("sha256"))
+            if pointer_path is None:
+                raise SnapshotIdentityError(
+                    f"the latest.json pointer for step {cloud_step} names no weight path, so no file in the repo "
+                    "can be tied to that step"
+                )
+            root_is_pointer_artifact = ROOT_WEIGHTS in files and (
+                pointer_path == ROOT_WEIGHTS
+                or (pointer_sha is not None and _sibling_sha256(files[ROOT_WEIGHTS]) == pointer_sha)
+            )
+            if prefer_safetensors and root_is_pointer_artifact:
+                repo_path = ROOT_WEIGHTS
+            elif pointer_path in files:
+                repo_path = pointer_path
+            elif root_is_pointer_artifact:
+                repo_path = ROOT_WEIGHTS
+            else:
+                raise SnapshotIdentityError(
+                    f"the pointer for step {cloud_step} names {pointer_path}, which is not in revision {revision[:12]}"
+                )
+            listed_sha = _sibling_sha256(files[repo_path])
+            if pointer_sha is not None and listed_sha is not None and listed_sha != pointer_sha:
+                raise SnapshotIdentityError(
+                    f"{repo_path} is listed with sha256 {listed_sha[:12]}, the pointer for step {cloud_step} "
+                    f"records {pointer_sha[:12]}"
+                )
 
             handoff_tokens = int(cfg.get("handoff_tokens") or 0)
             handoff_step = int(cfg.get("handoff_step") or 0)
@@ -712,38 +1107,41 @@ class HFCloudBridge:
             global_tokens = handoff_tokens + cloud_tokens
             global_step = handoff_step + cloud_step
 
-            snap_folder = self.ckpt_dir / f"hf_step_{global_step:07d}"
-            snap_folder.mkdir(parents=True, exist_ok=True)
-            is_temp_pt = False
+            staged = Path(
+                hf_hub_download(
+                    repo_id=ckpt_repo,
+                    repo_type="model",
+                    filename=repo_path,
+                    revision=revision,
+                    local_dir=str(incoming / "weights"),
+                    force_download=True,
+                )
+            )
+            weight_size = int(staged.stat().st_size)
+            weight_sha = _sha256_file(staged)
+            verified_by: list[str] = []
+            for source, expected in (("pointer_sha256", pointer_sha), ("hub_lfs_sha256", listed_sha)):
+                if expected is None:
+                    continue
+                if expected != weight_sha:
+                    raise SnapshotIdentityError(
+                        f"downloaded {repo_path} has sha256 {weight_sha[:12]}, {source} says {expected[:12]}"
+                    )
+                verified_by.append(source)
+            pointer_size = latest_doc.get("size_bytes")
+            if pointer_sha is not None and isinstance(pointer_size, int) and pointer_size != weight_size:
+                raise SnapshotIdentityError(
+                    f"downloaded {repo_path} is {weight_size} bytes, the pointer records {pointer_size}"
+                )
 
-            if prefer_safetensors and "model.safetensors" in files:
-                dl_path = Path(
-                    hf_hub_download(
-                        repo_id=ckpt_repo,
-                        repo_type="model",
-                        filename="model.safetensors",
-                        local_dir=str(snap_folder),
-                        force_download=True,
-                    )
-                )
-                weight_file = dl_path.name
-            elif latest_doc.get("path") and str(latest_doc["path"]) in files:
-                remote_pt = str(latest_doc["path"])
-                dl_path = Path(
-                    hf_hub_download(
-                        repo_id=ckpt_repo,
-                        repo_type="model",
-                        filename=remote_pt,
-                        local_dir=str(snap_folder),
-                        force_download=True,
-                    )
-                )
-                weight_file = str(dl_path.relative_to(snap_folder)).replace("\\", "/")
-                is_temp_pt = True
-                temp_dl_path = dl_path
-            else:
-                self._last_snapshot_pull_msg = "Remote checkpoint repo has no downloadable weights yet"
-                return
+            # Verified: only now does the file enter a snapshot folder and get a label.
+            snap_folder = self.ckpt_dir / f"hf_step_{global_step:07d}"
+            dl_path = snap_folder / repo_path
+            dl_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, dl_path)
+            weight_file = repo_path
+            if repo_path != ROOT_WEIGHTS:
+                temp_dl_path = dl_path  # a full training state: removed again once the extractor has read it
 
             _, eval_by_step = self._load_persisted_metrics()
             le = eval_at_or_before(eval_by_step.values(), global_step)
@@ -758,8 +1156,21 @@ class HFCloudBridge:
                 "global_tokens": global_tokens,
                 "val_loss": le.get("val_loss"),
                 "val_bpb": le.get("val_bpb"),
+                # The eval is the newest one at or before this checkpoint, not a measurement of these weights.
+                "eval_step": le.get("step"),
                 "weight_file": weight_file,
-                "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "timestamp_utc": self._clock().isoformat(),
+                "identity_status": "bound",
+                "hub_revision": revision,
+                "weight_repo_path": repo_path,
+                "weight_sha256": weight_sha,
+                "weight_size_bytes": weight_size,
+                "weight_verified_by": verified_by,
+                "pointer": {
+                    k: (scrub_secrets(latest_doc[k]) if isinstance(latest_doc[k], str) else latest_doc[k])
+                    for k in ("step", "run_id", "path", "sha256", "size_bytes", "updated_utc")
+                    if isinstance(latest_doc.get(k), (str, int))
+                },
             }
             _atomic_write_json(snap_folder / "meta.json", meta)
 
@@ -775,19 +1186,26 @@ class HFCloudBridge:
                 text=True,
                 timeout=300,
             )
-            if r.returncode == 0:
+            # Exit 0 is not enough: the step counts as extracted only when its snapshot is really there.
+            snap_json = self.run_dir / "neural_map" / "snapshots" / f"{meta['id']}.json"
+            if r.returncode == 0 and not snap_json.is_file():
+                self._note_pull_failure(
+                    cloud_step,
+                    scrub_secrets(f"Extractor exited 0 but wrote no {snap_json.name}: {(r.stdout or r.stderr)[-140:]}"),
+                )
+            elif r.returncode == 0:
                 self._last_extracted_cloud_step = max(self._last_extracted_cloud_step, cloud_step)
+                self._pull_failures = 0
+                self._pull_retry_after_ts = 0.0
                 self._last_snapshot_pull_msg = f"Extracted 3D Neural Map snapshot {global_tokens / 1e9:.3f}B · HF (s{global_step})"
             else:
-                self._last_failed_pull_step = cloud_step
-                self._last_failed_pull_ts = time.time()
-                self._last_snapshot_pull_msg = scrub_secrets(f"Extractor rc={r.returncode}: {(r.stderr or r.stdout)[-180:]}")
+                self._note_pull_failure(cloud_step, scrub_secrets(f"Extractor rc={r.returncode}: {(r.stderr or r.stdout)[-180:]}"))
         except Exception as exc:
-            if cloud_step > 0:
-                self._last_failed_pull_step = cloud_step
-                self._last_failed_pull_ts = time.time()
-            self._last_snapshot_pull_msg = scrub_secrets(f"Pull failed: {type(exc).__name__}: {exc}")[:200]
+            what = "Rejected pull" if isinstance(exc, SnapshotIdentityError) else f"Pull failed: {type(exc).__name__}"
+            self._note_pull_failure(cloud_step, scrub_secrets(f"{what}: {exc}")[:260])
         finally:
+            if incoming is not None:
+                shutil.rmtree(incoming, ignore_errors=True)
             if temp_dl_path is not None:
                 try:
                     temp_dl_path.unlink(missing_ok=True)

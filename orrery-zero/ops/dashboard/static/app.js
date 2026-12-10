@@ -241,6 +241,55 @@ function fmtAge(sec) {
   return (sec / 3600).toFixed(1) + "h ago";
 }
 
+/* Freshness of the HF relay. The bridge reports five separate clocks: the last poll attempt, the last backend
+   answer, the last observed step advance, the last checkpoint upload and the last eval. A poll is not
+   progress, so the line under "Last Update" is built from the step advance and the backend answer, and the
+   poll time only appears in the tooltip. Pure: `nowMs` is passed in. Returns plain text (never HTML). */
+const PROGRESS_STATES = ["running", "stale", "stopped", "unknown"];
+function relayFreshness(cr, nowMs) {
+  const r = cr && typeof cr === "object" ? cr : {};
+  const ageOf = (iso) => {
+    const ts = typeof iso === "string" ? Date.parse(iso) : NaN;
+    return Number.isFinite(ts) ? Math.max(0, (nowMs - ts) / 1000) : null;
+  };
+  const status = PROGRESS_STATES.includes(r.progress_status) ? r.progress_status : "unknown";
+  const pollAge = ageOf(r.last_poll_at || r.polled_utc);
+  const okAge = ageOf(r.last_backend_success_at);
+  const stepAge = ageOf(r.last_step_advanced_at);
+  const backendDown = !!r.api_error || r.backend_ok === false;
+
+  let sub;
+  if (backendDown) sub = "HF backend failing · " + (okAge !== null ? "last OK " + fmtAge(okAge) : "never answered");
+  else if (status === "stopped") sub = "Job stopped" + (stepAge !== null ? " · last step " + fmtAge(stepAge) : "");
+  else if (status === "stale") sub = "No new step · " + (stepAge !== null ? fmtAge(stepAge) : "—");
+  else if (status === "running" && stepAge !== null) sub = "Step advanced " + fmtAge(stepAge);
+  else sub = (pollAge !== null ? "HF poll " + fmtAge(pollAge) : "HF poll —") + " · no step observed";
+
+  const when = (iso, age) => (age === null ? "—" : new Date(Date.parse(iso)).toLocaleTimeString() + " (" + fmtAge(age) + ")");
+  const reason = typeof r.progress_status_reason === "string" && r.progress_status_reason ? " (" + r.progress_status_reason + ")" : "";
+  const stepNo = (v) => (num(v) !== null ? " · step " + num(v) : "");
+  const lines = [
+    "Training progress: " + status + reason,
+    "Last step advance: " + when(r.last_step_advanced_at, stepAge),
+    "Last HF backend answer: " + when(r.last_backend_success_at, okAge),
+    "Last poll attempt: " + when(r.last_poll_at || r.polled_utc, pollAge),
+    "Last checkpoint upload: " + when(r.last_checkpoint_uploaded_at, ageOf(r.last_checkpoint_uploaded_at)) +
+      (num(r.last_checkpoint_step) !== null ? " · cloud step " + num(r.last_checkpoint_step) : ""),
+    "Last eval: " + when(r.last_eval_at, ageOf(r.last_eval_at)) + stepNo(r.last_eval_step),
+  ];
+  if (r.api_error) lines.push("Backend error: " + String(r.api_error));
+  return {
+    status,
+    backendDown,
+    warn: backendDown || status === "stale",
+    sub,
+    title: lines.join("\n").replace(/[<>]/g, ""),
+    pillSuffix: backendDown ? " · NO BACKEND" : (status === "stale" ? " · STALE" : ""),
+    stepAge,
+    okAge,
+  };
+}
+
 function median(values) {
   const s = values.filter(Number.isFinite).slice().sort((a, b) => a - b);
   if (!s.length) return null;
@@ -1324,16 +1373,13 @@ function renderKpiExtras(data, isCloud, lossData) {
   // poll health
   drawSpark("sparkPoll", pollHistory, C.muted);
   const syncTile = $("kpiTileSync");
-  let stale = false;
-  if (isCloud && cr.polled_utc) {
-    const age = (Date.now() - Date.parse(cr.polled_utc)) / 1000;
-    stale = !!cr.job_live && Number.isFinite(age) && age > 300;
-    const ageTxt = fmtAge(age);
-    if (ageTxt) setText("kpiLastSync", "HF poll " + new Date(cr.polled_utc).toLocaleTimeString() + " · " + ageTxt);
-  }
+  // Cloud: the tile warns when the step stopped advancing or the HF backend stopped answering, however
+  // recently this page (or the bridge) polled.
+  const fresh = isCloud ? relayFreshness(cr, Date.now()) : null;
+  if (fresh) setText("kpiLastSync", fresh.sub);
   if (syncTile) {
-    syncTile.classList.toggle("stale", stale);
-    syncTile.title = stale ? "The HF job reports live, but its last data point is more than 5 minutes old." : "";
+    syncTile.classList.toggle("stale", !!fresh && fresh.warn);
+    syncTile.title = fresh ? fresh.title : "";
   }
 }
 
@@ -1362,10 +1408,14 @@ function renderProgressExtras(m, cr) {
   const eta = $("progEta");
   if (eta) {
     eta.textContent = "";
+    // No fresh progress: the server sends no ETA at all, and the chips say "paused" rather than a bare dash.
+    const suspended = m.eta_suspended === true;
+    const etaTxt = (h) => (suspended ? "paused" : fmtEta(h));
+    eta.title = suspended ? "ETA suspended: " + String(m.eta_suspended_reason || "no fresh training progress") : "";
     [
-      ["Next stage" + (m.next_stage_b ? " · " + m.next_stage_b + "B" : ""), fmtEta(m.eta_next_stage_h)],
-      ["Pre-decay · 12.75B", fmtEta(m.eta_pre_decay_h)],
-      ["Budget" + (total !== null ? " · " + (total / 1e9).toFixed(0) + "B" : ""), fmtEta(m.eta_15b_h)],
+      ["Next stage" + (m.next_stage_b ? " · " + m.next_stage_b + "B" : ""), etaTxt(m.eta_next_stage_h)],
+      ["Pre-decay · 12.75B", etaTxt(m.eta_pre_decay_h)],
+      ["Budget" + (total !== null ? " · " + (total / 1e9).toFixed(0) + "B" : ""), etaTxt(m.eta_15b_h)],
     ].forEach((pair) => {
       const chip = mk("div", "eta-chip");
       chip.appendChild(mk("span", "", pair[0]));
@@ -1810,7 +1860,8 @@ function applyStatus(data) {
       document.getElementById("activeRunId").textContent;
   }
   const dot = document.getElementById("liveDot");
-  dot.className = "brand-dot" + (isCloud ? (cr.job_live ? " cloud" : " stopped") : (c.running ? "" : " stopped"));
+  const fresh = relayFreshness(cr, Date.now());
+  dot.className = "brand-dot" + (isCloud ? (cr.job_live && !fresh.warn ? " cloud" : " stopped") : (c.running ? "" : " stopped"));
 
   const phaseBadge = document.getElementById("phaseBadge");
   if (isCloud) {
@@ -1887,7 +1938,7 @@ function applyStatus(data) {
 
   document.getElementById("kpiSyncAge").textContent = new Date().toLocaleTimeString();
   document.getElementById("kpiLastSync").textContent = isCloud
-    ? (cr.polled_utc ? "HF Poll " + new Date(cr.polled_utc).toLocaleTimeString() : "—")
+    ? fresh.sub
     : (m.last_sync_utc ? "Sync " + new Date(m.last_sync_utc).toLocaleTimeString() : "—");
 
   // HF Cloud GPU card (always visible with Connect / Auto-Detect / Local View)
@@ -1900,11 +1951,14 @@ function applyStatus(data) {
       document.getElementById("hfCloudTitle").title = String(cr.gpu_name || cr.flavor || "");
       const sp = document.getElementById("hfStatusPill");
       const stg = cr.job_stage || "STANDBY";
-      sp.textContent = cr.active ? stg : `${stg} (LOCAL VIEW)`;
+      sp.textContent = (cr.active ? stg : `${stg} (LOCAL VIEW)`) + fresh.pillSuffix;
+      sp.title = fresh.title;
       sp.className = "pill " + (cr.job_live ? "warn" : (stg === "COMPLETED" ? "ok" : (stg === "STANDBY" ? "info" : "bad")));
       document.getElementById("hfSpeed").textContent =
         cr.recent_tok_s
-          ? `${fmtNum(cr.recent_tok_s, 0)} tok/s · ${num(cr.tok_per_usd) !== null ? (cr.tok_per_usd / 1e6).toFixed(1) + "M" : "—"}/$`
+          ? `${fmtNum(cr.recent_tok_s, 0)} tok/s · ${num(cr.tok_per_usd) !== null ? (cr.tok_per_usd / 1e6).toFixed(1) + "M" : "—"}/$` +
+            // an old throughput sample carries its age
+            (fresh.status !== "running" && fresh.stepAge !== null ? ` · sample ${fmtAge(fresh.stepAge)}` : "")
           : "warming up…";
       document.getElementById("hfTokens").textContent =
         `+${fmtTok(cr.cloud_tokens)} · B#${orDash(cr.burst_index)} (${fmtNum(cr.elapsed_minutes, 0)}/${fmtNum(cr.max_minutes, 0)}m)`;

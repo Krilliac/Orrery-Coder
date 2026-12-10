@@ -140,7 +140,7 @@ LATEST_JSON_NAME = "latest.json"  # copy of orrery.checkpointing.LATEST_JSON_NAM
 # Child flags that decide lineage; the supervisor adds ``--resume-state latest`` itself. train_lm's argparse accepts
 # unique prefixes, so an abbreviation as short as the shortest unique one counts too (``--resume`` itself is the
 # separate HF-checkpoint flag and stays allowed).
-_LINEAGE_FLAGS = (("--resume-state", len("--resume-")), ("--new-run", len("--ne")))
+_LINEAGE_FLAGS = (("--resume-state", len("--resume-s")), ("--new-run", len("--ne")))
 # Child flags whose values the supervisor reads (out dir, state path, metrics log, deadline file). train_lm's argparse
 # accepts unique prefixes and last-wins repeats, while the supervisor reads only the full spelling once: refusing
 # abbreviated or repeated forms guarantees both sides watch the same paths.

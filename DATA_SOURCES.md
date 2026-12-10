@@ -96,6 +96,30 @@ This table summarizes retained notices; it does not replace the complete text or
 assign a single license to every bundled file. The release preserves applicable
 notices in [notices/](notices/), including the original SymPy and package notices.
 
+## Stage 2 fresh-data sources (planned, 2024+; not part of any released checkpoint)
+
+Owner decision, 2026-12-10 (Nathan, in chat: "Allow recent code"): Stage 2 may use recent code. The import gate's blanket
+date cutoff (2022-06-01; tldr 2023-01-01) no longer applies to the sources below, which use a date window instead (the evidence date must be
+2024-01-01 or later; the card says the crawl ended 2025-08-07); the existing import sources keep their cutoff. Licence policy for these sources is
+**permissive only**: no unlicensed files, no share-alike, no non-commercial. A repository/path blocklist (humaneval, mbpp,
+leetcode, livecodebench, codeforces, swe-bench, apps, codecontests, advent-of-code, euler and similar) runs before the
+decontamination gate and its counts go into each run report.
+
+- **HuggingFaceCode/stack-v3-train** (The Stack v3), source `stack_v3_train_fresh`: per-file licences apply; only permissive
+  files of repositories whose snapshot is dated 2024-01-01 or later, in the 25 Stage 1 languages. Measured on one shard: every
+  file of a repo carries the same `file_timestamp`, the repository snapshot time, so the window selects repositories maintained
+  in 2024-2025 (their current state), not code written then; about 94% of the bytes are `no_license` and are dropped. Field
+  names come from the dataset card; the card's terms are not yet verified and must be accepted by the owner before any download.
+- **UltraData-Stack-v3-L2 (fresh variant)**, source `ultradata_stack_v3_l2_fresh`: the same dataset as the existing
+  UltraData source (ODC-By 1.0 dataset licence, per-file licences), restricted to permissive files whose `file_timestamp` is 2024-01-01 or later (a snapshot time, as above).
+- **Official documentation repositories** (CPython `Doc/`, Rust book / reference / edition guide / Rust by Example,
+  Next.js `docs/`, kotlin-web-site, golang/website), source
+  `official_docs_fresh`: pinned local checkouts, permissive licences only (`licence_allow ["permissive"]`; share-alike is refused). The CC-BY-4.0 docs repos (TypeScript-Website, react.dev, dotnet/docs, PowerShell-Docs) are excluded for now, to be revisited. Pins, globs and licences are still `TODO-PIN` / unverified. MDN, cppreference and Stack Exchange are not used.
+
+Nothing from these sources is in any released checkpoint; per-source attribution and notices are produced by the import gate's
+`notices` command when (and only if) a run is published. Details, the open verification list and the decision ledger:
+`orrery-zero/factory/import_external/docs/stage2_fresh_data.md` and `DECISIONS.md`.
+
 ## Original post-training material
 
 Original authored synthetic coding/reliability situations and execution-recorded

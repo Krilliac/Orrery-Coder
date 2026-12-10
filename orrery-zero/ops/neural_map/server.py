@@ -154,6 +154,8 @@ def fetch_live_status() -> dict[str, Any]:
             "diloco_version": m.get("diloco_version"),
             "active_run_peer_lost": m.get("active_run_peer_lost"),
             "last_train_utc": m.get("last_train_utc"),
+            "progress_status": m.get("progress_status"),
+            "eta_suspended": m.get("eta_suspended"),
             "last_sync_utc": m.get("last_sync_utc"),
             "last_eval": m.get("last_eval"),
             "cloud_relay": {
@@ -173,6 +175,17 @@ def fetch_live_status() -> dict[str, Any]:
                 "elapsed_minutes": cr.get("elapsed_minutes"),
                 "max_minutes": cr.get("max_minutes"),
                 "remote_ckpt_step": (cr.get("remote_latest") or {}).get("step"),
+                # Freshness as the bridge reports it: a poll time is not a training time.
+                "progress_status": cr.get("progress_status"),
+                "progress_status_reason": cr.get("progress_status_reason"),
+                "backend_ok": cr.get("backend_ok"),
+                "last_poll_at": cr.get("last_poll_at"),
+                "last_backend_success_at": cr.get("last_backend_success_at"),
+                "last_step_advanced_at": cr.get("last_step_advanced_at"),
+                "last_checkpoint_uploaded_at": cr.get("last_checkpoint_uploaded_at"),
+                "last_checkpoint_step": cr.get("last_checkpoint_step"),
+                "last_eval_at": cr.get("last_eval_at"),
+                "last_eval_step": cr.get("last_eval_step"),
             } if cr.get("configured") else None,
             "main_gpu": {
                 "name": gpu.get("name"),

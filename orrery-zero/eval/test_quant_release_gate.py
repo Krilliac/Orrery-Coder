@@ -475,25 +475,11 @@ def test_a_numeric_check_record_with_mains_fields_passes_the_checker(monkeypatch
     rec = G.numeric_check("http://x", _FakeModel(LOGITS), tok, tolerance=QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"])
     assert rec["ok"] is True and len(rec["prompts"]) == QP.NUMERIC_PROMPT_COUNT
     full = json.loads(json.dumps(dict(rec, weight_kind="bf16", reference_weights_rounded_to="bf16",
+                                      reference_rounding=QP.NUMERIC_REFERENCE_ROUNDING,
                                       reference_dtype="float32", reference_device="cpu", hf_dtype="bfloat16",
                                       n_gpu_layers=0)))  # through JSON, as the receipt is read back
     assert QP.numeric_check_gaps(full) == []
     assert QP.numeric_check_gaps(dict(full, weight_kind="f16")) != []  # judged against the recorded type's band
-
-
-def test_round_weights_to_rounds_every_float_parameter_and_keeps_ties():
-    import torch
-
-    model = torch.nn.Sequential(torch.nn.Embedding(4, 3), torch.nn.Linear(3, 4, bias=True))
-    model[1].weight = model[0].weight  # tied, as tie_word_embeddings does (shapes 4x3)
-    with torch.no_grad():
-        for prm in model.parameters():
-            prm.copy_(torch.tensor(1.0 + 2.0 ** -12).expand_as(prm))  # not representable in bf16 or f16
-    assert G.round_weights_to(model, "bf16") == "bf16"  # the kind it applied
-    assert all(torch.all(prm == 1.0) and prm.dtype == torch.float32 for prm in model.parameters())
-    assert model[1].weight is model[0].weight
-    with pytest.raises(KeyError):
-        G.round_weights_to(model, "q8_0")
 
 
 class _FakeClient:
@@ -1214,7 +1200,7 @@ class _ProbeModel(_FakeModel):
 
 def _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir, *extra, rounded_returns=None):
     """``main`` with ``--hf-checkpoint`` (real ``_run``, real ``numeric`` closure and ``run_gate``) against fakes for the
-    model loader, ``round_weights_to``, the server and its logprobs. Returns (receipt, events, resolve_device specs)."""
+    model loader, ``round_weights_to_gguf``, the server and its logprobs. Returns (receipt, events, resolve_device specs)."""
     import run_e1_harness as H
 
     events: list = []
@@ -1232,11 +1218,13 @@ def _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir, *extra, rounded_re
     monkeypatch.setattr(H, "load_eval_model_and_tokenizer",
                         lambda *a, **kw: (_ProbeModel(LOGITS, events), None, {}))
 
-    def spy_round(model, kind):
-        events.append(("round", kind))
-        return kind if rounded_returns is None else rounded_returns
+    def spy_round(model, gguf):
+        events.append(("round", Path(gguf).name))
+        return {"policy": QP.NUMERIC_REFERENCE_ROUNDING, "rounded_to": rounded_returns or "bf16",
+                "kind_counts": {"bf16": 1, "f32": 1}, "tensor_kinds": {"w": "bf16", "norm": "f32"}, "not_stored": [],
+                "loop_cond_folded": False}
 
-    monkeypatch.setattr(G, "round_weights_to", spy_round)
+    monkeypatch.setattr(G, "round_weights_to_gguf", spy_round)
 
     @contextlib.contextmanager
     def serve(binary, gguf, *, ctx_size, n_gpu_layers, startup_timeout):
@@ -1253,22 +1241,26 @@ def _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir, *extra, rounded_re
 
 def test_the_production_numeric_closure_rounds_the_reference_weights_before_the_reference_forward_pass(
         monkeypatch, tmp_path, tok_dir):
-    """Mutant X15: deleting ``round_weights_to(model, kind)`` from ``_run``'s numeric closure must fail a test."""
+    """Mutant X15: deleting ``round_weights_to_gguf(model, reference_gguf)`` from ``_run``'s numeric closure must fail a
+    test."""
     receipt, events, _ = _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir)
-    rounds = [i for i, e in enumerate(events) if e == ("round", "bf16")]  # the reference GGUF is bf16
+    rounds = [i for i, e in enumerate(events) if e == ("round", "bf16.gguf")]  # rounded to the reference GGUF's types
     assert len(rounds) == 1, events
     first_forward = events.index("forward")
     assert rounds[0] < first_forward, events
     assert events[rounds[0] + 1] == ("serve", "bf16.gguf")  # the reference is served after rounding, before any forward
     numeric = receipt["numeric_check"]
     assert numeric["weight_kind"] == "bf16" and numeric["reference_weights_rounded_to"] == "bf16"
+    assert numeric["reference_rounding"] == QP.NUMERIC_REFERENCE_ROUNDING
+    assert numeric["reference_precision"] == {"kind_counts": {"bf16": 1, "f32": 1}, "loop_cond_folded": False,
+                                              "not_stored": [], "tensor_kinds": {"norm": "f32", "w": "bf16"}}
     assert numeric["ok"] is True and numeric["reference_device"] == "cpu"
 
 
 def test_the_receipt_records_the_kind_round_weights_to_returned_not_the_requested_one(monkeypatch, tmp_path, tok_dir):
     receipt, events, _ = _run_with_numeric_closure(monkeypatch, tmp_path, tok_dir, rounded_returns="f16")
     numeric = receipt["numeric_check"]
-    assert ("round", "bf16") in events
+    assert ("round", "bf16.gguf") in events
     assert numeric["weight_kind"] == "bf16" and numeric["reference_weights_rounded_to"] == "f16"
     assert any("reference_weights_rounded_to" in gap for gap in QP.numeric_check_gaps(json.loads(json.dumps(numeric))))
 

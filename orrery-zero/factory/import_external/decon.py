@@ -31,7 +31,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, Mapping, Optional
 
 from . import reuse
 from .framework import Gate, GateResult, Row, RunContext
@@ -251,10 +251,16 @@ def _resolve(entry: dict[str, Any], registry_path: Path, reg: dict[str, Any]) ->
     return (Path(root) if root else registry_path.parent) / p
 
 
-def freeze_evals(registry_path: Path, out_path: Optional[Path] = None, *, public_manifest: Optional[Path] = None) -> dict[str, Any]:
+def freeze_evals(registry_path: Path, out_path: Optional[Path] = None, *, public_manifest: Optional[Path] = None,
+                 stand_ins: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
     """Hash every registered eval file. A missing file, an empty registry, a duplicate id, or a registry that does not
     cover every required eval (``required_eval_keys``) fails closed, as does a file under the ``evalsets`` root that differs
-    from the committed public manifest (``_check_public_manifest``)."""
+    from the committed public manifest (``_check_public_manifest``).
+
+    ``stand_ins`` maps an eval id (or its registry path) to the reason a stand-in file was frozen instead of the canonical
+    one. The freeze then carries ``stand_in: {id: reason}`` (part of ``eval_freeze_sha256``, so it cannot be removed by hand
+    without failing ``verify_freeze``) and ``run`` / ``shards`` / ``tokens`` / ``repo-docs`` refuse it unless
+    ``--accept-stand-in-freeze`` is given."""
     registry_path = Path(registry_path)
     reg = json.loads(registry_path.read_text(encoding="utf-8"))
     entries = reg.get("entries") or []
@@ -286,10 +292,22 @@ def freeze_evals(registry_path: Path, out_path: Optional[Path] = None, *, public
                     "sha256": _sha256_file(p)})
         out_paths.append(p)
     _check_public_manifest(zip(out, out_paths), public_manifest)
+    stand: dict[str, str] = {}
+    for key, reason in (stand_ins or {}).items():
+        if not isinstance(reason, str) or not reason.strip():
+            raise EvalFreezeError(f"stand-in {key!r} needs a reason")
+        hit = [x for x in out if x["id"] == key or x["path"] == key]
+        if len(hit) != 1:
+            raise EvalFreezeError(f"stand-in {key!r} names no frozen eval (match an eval id or its registry path)")
+        hit[0]["stand_in"] = True
+        hit[0]["stand_in_reason"] = reason
+        stand[hit[0]["id"]] = reason
     out.sort(key=lambda x: x["id"])
     _check_coverage(out, unavailable)
     freeze = {"schema": "orrery-eval-freeze-v1", "env_root": reg.get("env_root"), "roots": _roots_table(reg), "entries": out,
-              "eval_freeze_sha256": _freeze_digest(out, unavailable)}
+              "eval_freeze_sha256": _freeze_digest(out, unavailable, stand)}
+    if stand:
+        freeze["stand_in"] = dict(sorted(stand.items()))
     if unavailable:  # visible in the freeze: a missing eval is a recorded decision, never a silent gap
         freeze["unavailable"] = dict(sorted(unavailable.items()))
     if out_path is not None:
@@ -297,12 +315,15 @@ def freeze_evals(registry_path: Path, out_path: Optional[Path] = None, *, public
     return freeze
 
 
-def _freeze_digest(entries: list[dict[str, Any]], unavailable: Optional[dict[str, str]] = None) -> str:
-    """Digest of the frozen files; the unavailable list is part of it only when non-empty (digests of freezes without one
-    are unchanged)."""
+def _freeze_digest(entries: list[dict[str, Any]], unavailable: Optional[dict[str, str]] = None,
+                   stand_in: Optional[Mapping[str, str]] = None) -> str:
+    """Digest of the frozen files; the unavailable list and the stand-in list are part of it only when non-empty (digests
+    of freezes without them are unchanged)."""
     payload: list[Any] = [(x["id"], x["path"], x["sha256"]) for x in entries]
     if unavailable:
         payload.append(("unavailable", sorted(unavailable.items())))
+    if stand_in:
+        payload.append(("stand_in", sorted(stand_in.items())))
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
@@ -345,7 +366,7 @@ def verify_freeze(freeze: dict[str, Any], registry_path: Path, *, public_manifes
             raise EvalFreezeError(f"frozen eval file changed: {e['id']}")
         resolved.append(p)
     _check_public_manifest(zip(freeze["entries"], resolved), public_manifest)
-    if _freeze_digest(freeze["entries"], unavailable) != freeze["eval_freeze_sha256"]:
+    if _freeze_digest(freeze["entries"], unavailable, freeze.get("stand_in") or None) != freeze["eval_freeze_sha256"]:
         raise EvalFreezeError("eval_freeze_sha256 does not match its entries")
 
 

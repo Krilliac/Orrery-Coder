@@ -66,7 +66,52 @@ environment: `ORRERY_REPO_ROOT`, `ORRERY_TOK_DIR`, `ORRERY_PYTHON`, `ORRERY_HF_R
 
 When the cloud relay is active and the local coordinator is not running, `/api/status` reports
 `mode = "hf_cloud"` and merges cloud tokens, loss, evaluations and series into the same fields
-(the `/api/...` routes in `make_handler`).
+(`merge_cloud_into_metrics` in `server.py`).
+
+#### Freshness: a poll is not progress
+
+The bridge keeps five clocks apart. All are UTC ISO-8601 strings in `cloud_relay` of `/api/status`
+(and in `cloud_status.json`); any of them can be `null`.
+
+| Field | Meaning | Moves when |
+|---|---|---|
+| `last_poll_at` | last attempt to ask the HF backend (`polled_utc` is the same value, kept for older readers) | every poll, also a failed one |
+| `last_backend_success_at` | last time the backend answered | a poll succeeds; a poll that fell back to the cached log does not count |
+| `last_step_advanced_at`, `progress_step` | last observed increase of the job's step, and that step | the newest step in a real backend answer is higher than any seen before for this job |
+| `last_checkpoint_uploaded_at`, `last_checkpoint_step` | time and cloud step of the newest remote `latest.json` pointer | the pointer names a new step (its own `updated_utc` is used when it has one) |
+| `last_eval_at`, `last_eval_step` | when the newest eval was first seen, and its step | a new eval line appears |
+
+`progress_status` is computed from these when the status is read (`compute_progress_status`), so a
+status file left by an earlier session cannot look live:
+
+| `progress_status` | Condition |
+|---|---|
+| `running` | the job reports a live stage and its step advanced within `progress_stale_after_s` (300 s; `progress_stale_seconds` in `active_relay.json` overrides it) |
+| `stale` | the job reports a live stage, but no step advance was observed for longer than that |
+| `stopped` | the last backend answer gave a terminal stage (`COMPLETED`, `ERROR`, `CANCELED`, ...) |
+| `unknown` | no job is connected, the backend has not answered for `backend_stale_after_s` (120 s; `backend_stale_seconds` overrides it), or a live job has not shown its first step yet |
+
+Basis for the 300 s limit: in the cloud log of this run the median gap between consecutive step lines is
+5.1 s and the largest, at eval steps, is 21 s (measured 2026-12-10), so a healthy job never comes near it.
+A step counts as first seen per job: when a relaunched job replays steps an earlier job already logged,
+they are stamped with the time the new job logged them.
+
+`progress_status_reason` says which rule applied, `progress_age_s` and `backend_age_s` are the two ages
+in seconds, and `backend_ok` is false as soon as the latest poll failed (`api_error` holds the error).
+
+In cloud mode `metrics.last_train_utc` is `last_step_advanced_at`, never the poll time, and
+`metrics.throughput_sample_utc` is the time of the step the throughput figure comes from. The ETAs are extrapolated only
+while `progress_status` is `running`; otherwise `eta_next_stage_h`, `eta_pre_decay_h` and `eta_15b_h`
+are `null`, `metrics.eta_suspended` is true and `metrics.eta_suspended_reason` repeats the reason. A
+pinned view of a finished job keeps its tokens, step and curves: only the claims about the present
+are withdrawn.
+
+On the page: the line under *Last Update* reads "Step advanced 20s ago", "No new step · 12m ago",
+"Job stopped · last step ..." or "HF backend failing · last OK 3m ago", and its tooltip lists all five
+clocks; the HF Cloud pill gains "· STALE" or "· NO BACKEND"; the ETA chips read "paused" with the
+reason in their tooltip; a throughput figure that is not from a running job carries "· sample 12m ago".
+The local 2-GPU mode is unchanged (its `last_train_utc` is the trainer's own record time). The Neural
+Cathedral HUD appends "· stale", "· stopped" or "· no backend" to its step / speed cell in cloud mode.
 
 <img alt="Loss and held-out val_bpb chart in Relay range: a short blue local-loss segment before a dashed hand-off line at 2.224 B tokens and step 12,600, eleven green cloud val_bpb points on the right axis between about 0.70 and 0.94, and the gold cloud training loss with its EMA around 1.25 to 1.35 at the right." src="media/command_center_loss_chart.jpg" width="880">
 
@@ -87,7 +132,54 @@ The card is fed by `hf_cloud_bridge.py`, which polls the job read-only (`HfApi`)
 `cloud_status.json`, `cloud_metrics.jsonl` and `hf_job_live.log` into `$ORRERY_RUN_DIR/cloud_relay/`.
 Buttons map to `POST /api/cloud/connect` (job id or auto-detect), `/api/cloud/refresh`,
 `/api/cloud/disconnect` (*Local View*) and `/api/cloud/pull_snapshot` (*Sync HF → 3D Map*: pull the
-newest cloud checkpoint, preferring safetensors, into `cloud_relay/checkpoints/` for the Neural Map).
+newest cloud checkpoint into `cloud_relay/checkpoints/` for the Neural Map).
+
+A pull is one bundle bound to one immutable Hub revision (`_pull_snapshot_worker`):
+
+1. The checkpoint repo's commit sha is resolved once. The file listing, `latest.json` and the weights
+   are all read from that revision, so a pointer that moves during the pull cannot mix two checkpoints.
+2. The weights are the file `latest.json` names (`path`). The root `model.safetensors` is used only
+   when it is that same artifact: the pointer names it, or the Hub lists it with the SHA-256 the
+   pointer records. A pointer without a `path` is refused. The step always comes from the pointer.
+   With the current publisher this root case never applies: its pointer always names the training
+   state (`state/step_NNNNNN/training_state.pt`), and an exported safetensors file cannot share that
+   hash, so every pull downloads the state (about 6 GiB). Tying the end-of-burst export to a step would
+   need the publisher's release receipt; that is not built.
+3. The download is staged, hashed, and checked against the pointer's `sha256` / `size_bytes` and the
+   Hub's LFS hash. A mismatch is rejected ("Rejected pull: ..." in the card) and leaves no snapshot.
+
+`cloud_relay/checkpoints/hf_step_<step>/meta.json` then records, next to the step and token fields:
+
+| Field | Meaning |
+|---|---|
+| `hub_revision` | the 40-hex commit sha everything was read from |
+| `weight_repo_path`, `weight_file` | path of the weights in the repo, and inside the snapshot folder |
+| `weight_sha256`, `weight_size_bytes` | hash and size of the file that was read |
+| `weight_verified_by` | which independent hashes it matched: `pointer_sha256`, `hub_lfs_sha256` (empty when neither was available) |
+| `pointer` | the `step`, `run_id`, `path`, `sha256`, `size_bytes`, `updated_utc` of the pointer at that revision |
+| `eval_step` | step of the eval shown with the snapshot (the newest one at or before it: an association, not a measurement of these weights) |
+| `identity_status` | `bound` |
+
+Checkpoints pulled before this binding existed have none of these fields. They are not rewritten; the
+extractor reports them as `identity: incomplete` (§2.6) and the Neural Cathedral says "unverified
+source" in the timeline label, with "pulled before the Hub revision and weight hash were recorded" in
+the tick tooltip.
+
+A failed automatic pull is not retried at once: the next one waits 10 minutes, doubling per consecutive
+failure up to 2 hours, and the wait is reset by a successful pull (`pull_backoff_seconds`; the card and
+the server's stderr say "auto-retry in N min"). *Sync HF → 3D Map* is not held back. At bridge start and
+before each pull, a leftover `checkpoints/_incoming` folder and any training state (`*.pt`) still lying
+under `hf_step_*` from a killed pull or extraction are deleted, so they cannot keep the 18 GiB
+free-disk check failing.
+
+Only one bridge per run directory pulls or cleans up. A bridge holds an exclusive OS lock on
+`cloud_relay/checkpoints/.bridge.lock` for its lifetime (released when the process ends). A second
+bridge on the same run directory (a second Command Center, say) logs that it runs read-only: it still
+polls and shows status, `cloud_relay.snapshot_pulls_read_only` is true, and *Sync HF → 3D Map* is
+refused there. It takes over on its next attempt once the first has gone.
+
+A pull counts as done only when the extractor exits 0 and `neural_map/snapshots/<id>.json` exists
+afterwards; exit 0 without that file is a failed pull and backs off like any other.
 
 #### Model architecture panel
 
@@ -301,6 +393,23 @@ and likewise $s_K$, $s_V$ per KV head. The snapshot keeps the 3 strongest source
 two-hop "Q2" scores ($l-2 \to l$) per layer. These composition scores ignore the norms, RoPE and the
 softmax that sit between the two matrices; they are not a measurement of information flow.
 
+`ds` is a number only when the edge has a prior score. Being absent from the previous snapshot's
+retained edges is not a score: such an edge has `ds = null` and `dstate = "untracked"` (`"first"` when
+there is no previous snapshot), the inspector shows "new" in place of a number, and it is left out of
+`circuit_delta_mean` and of the *Growing Circuits Only* view. To close that gap each snapshot also stores the
+full score table (`<id>.edges.f32`, §2.6): all 19 × (16×16 Q + 4×16 K + 4×16 V) = 7,296 adjacent scores and
+all 18 × 16×16 = 4,608 two-hop scores. When the previous snapshot has a table, every retained edge gets an
+exact `ds`. `global_stats` states which case applied:
+
+| `global_stats` key | Meaning |
+|---|---|
+| `circuit_delta_basis` | `full_table` (prior scores from the previous snapshot's table), `retained_topk` (only its retained edges were available), `none` (first snapshot) |
+| `circuit_delta_matched`, `circuit_delta_untracked` | retained edges with and without a prior score |
+| `circuit_delta_mean` | mean `ds` over the matched adjacent (Q/K/V) edges; `null` when there are none |
+| `circuit_selection_new`, `circuit_selection_dropped` | edges that entered and left the retained set since the previous snapshot |
+
+The inspector shows these next to the Δ baseline ("Δ vs 2.381B · 60 measured · 12 new").
+
 **Embeddings** (`select_embedding_tokens`, `extract_snapshot`): 960 tokens: the 24 special ids 0-23,
 then code keywords until the list reaches 240 entries (so at most 216 keywords), then a stratified
 sample) projected on the PCA basis, scaled by the snapshot's 95th
@@ -331,7 +440,21 @@ The inspector above shows L13 query head 15, the narrowest query head at the lat
 |---|---|
 | `<id>.json` | schema `orrery-neural-map-v1`: `id`, `label`, `tag`, `kind`, `step`, `global_tokens`, `val_loss`, `val_bpb`, `timestamp_utc`, `prev_id`, `extract_wall_s`, `arch`, `global_stats`, `layers`, `circuits`, `embeddings` |
 | `<id>.bin` | float16 array [20 layers, 5,632 neurons, 4 channels: energy, cos, angle, delta], C order, 901,120 bytes (`extract_snapshot`) |
-| `index.json` | `updated_utc`, `count`, `snapshots[]` with `json_url` and `bin_url` for each (`sync_all`) |
+| `<id>.edges.f32` | little-endian float32, 11,904 values, 47,616 bytes: the adjacent block (for each destination layer 1..19: Q[dst_q][src_q], K[dst_kv][src_q], V[dst_kv][src_q]; 7,296 values, 29,184 bytes) then the two-hop block (for each destination layer 2..19: Q2[dst_q][src_q]; 4,608 values). `edge_table_index` gives the row of an edge. Read by the extractor only; the page does not download it |
+| `index.json` | `updated_utc`, `count`, `snapshots[]` with `json_url`, `bin_url` and `identity` for each (`sync_all`) |
+
+Two blocks were added to `<id>.json` on 2026-12-10; snapshots written before then lack them and are
+still read:
+
+- `edge_table`: `schema` (`orrery-edge-table-v1`), `file`, `dtype` (`<f4`), `bytes`, `adjacent_count`,
+  `skip2_count`, the head counts and the row `order`. A snapshot without it has no table: deltas against it
+  fall back to its retained edges (`circuit_delta_basis = retained_topk`). `--force` re-extracts a
+  snapshot whose checkpoint file is still on disk and writes its table; nothing is backfilled otherwise.
+- `identity` (HF cloud snapshots): `status` (`bound` or `incomplete`), `hub_revision`, `weight_sha256`,
+  `weight_repo_path`, `step`, and `missing` (the fields that are absent). It is copied from the
+  checkpoint's `meta.json` when the snapshot is extracted. In `index.json` every entry has an `identity`:
+  `bound`, `incomplete` (an HF cloud snapshot extracted without the binding), or `local` (a checkpoint
+  read from the run directory, which was never downloaded).
 
 ### 2.7 Timeline
 
@@ -471,9 +594,14 @@ Command Center panel crops. The optional third argument limits either script to 
 
 ```console
 python -m pytest -q orrery/tests/test_ops_cloud_viewers.py orrery/tests/test_relay_watch.py \
-    orrery/tests/test_dashboard_frontend.py orrery/tests/test_neural_map_frontend.py
+    orrery/tests/test_dashboard_frontend.py orrery/tests/test_neural_map_frontend.py \
+    orrery/tests/test_ops_snapshot_identity.py orrery/tests/test_ops_progress_freshness.py \
+    orrery/tests/test_neural_map_edge_deltas.py
 ```
 
 Both `*_frontend` tests run `node --test orrery/tests/js/*.mjs`; a missing `node` is a failure, not a
 skip. The Neural Map test also runs the extractor on small random CPU tensors in a child process.
 `test_ops_cloud_viewers.py` covers the viewers, the HF cloud bridge, security and path hygiene.
+`test_ops_snapshot_identity.py` pulls snapshots from an in-memory Hub whose pointer moves between reads,
+`test_ops_progress_freshness.py` drives the bridge with a fake job backend and a test clock, and
+`test_neural_map_edge_deltas.py` runs `sync_all` on a 4-layer toy model. None of them uses the network.
