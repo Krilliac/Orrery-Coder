@@ -453,3 +453,50 @@ def test_process_query_tolerates_control_characters_in_command_lines(monkeypatch
     procs = har.list_processes()
     assert [p["pid"] for p in procs] == [7, 9]
     assert procs[1]["command_line"] == "tool.exe --arg a\tb\x01c"
+
+
+def test_a_slow_process_query_while_waiting_is_retried_not_fatal(world, fakes, monkeypatch):
+    """Live 2026-12-10 20:01Z: one CIM query took over 60 s under load and the unattended wait stopped with
+    ``process_query_failed`` four hours before the relay ended. A failed poll while waiting must only mean "not yet"."""
+    run = _run_dir(world, "har_slow_query")
+    calls = {"n": 0}
+
+    def procs():
+        calls["n"] += 1
+        if calls["n"] <= 7:  # two whole polls fail every retry, then one try of the third
+            raise har.subprocess.TimeoutExpired(cmd=["powershell.exe"], timeout=180)
+        return []
+
+    monkeypatch.setattr(har, "list_processes", procs)
+    assert har.main(["--run-dir", str(run), "--dry-run", "--dry-run-out-root", str(run / "dry")]) == har.EXIT_OK
+    retries = [e for e in _events(run) if e["event"] == "process_query_retry"]
+    assert len(retries) == 7 and retries[0]["error"].startswith("TimeoutExpired")
+
+
+def test_a_process_query_that_keeps_failing_still_refuses(world, fakes, monkeypatch):
+    run = _run_dir(world, "har_dead_query")
+
+    def procs():
+        raise har.subprocess.TimeoutExpired(cmd=["powershell.exe"], timeout=180)
+
+    monkeypatch.setattr(har, "list_processes", procs)
+    latest_before = (run / "latest.json").read_bytes()
+    assert har.main(["--run-dir", str(run), "--process-query-failures", "3"]) == har.EXIT_REFUSED
+    last = _events(run)[-1]
+    assert last["reason"] == "process_query_failed" and last["failed_polls"] == 3
+    assert last["error"].startswith("TimeoutExpired")
+    assert (run / "latest.json").read_bytes() == latest_before and fakes["launched"] == []
+
+
+def test_the_trainer_check_retries_a_failed_process_query(world, fakes, monkeypatch):
+    run = _run_dir(world, "har_trainer_retry")
+    calls = {"n": 0}
+
+    def procs():
+        calls["n"] += 1
+        if calls["n"] == 2:  # the first call is the chain wait; the trainer check's first try fails once
+            raise RuntimeError("process query failed (rc=1): transient")
+        return []
+
+    monkeypatch.setattr(har, "list_processes", procs)
+    assert har.main(["--run-dir", str(run), "--dry-run", "--dry-run-out-root", str(run / "dry")]) == har.EXIT_OK

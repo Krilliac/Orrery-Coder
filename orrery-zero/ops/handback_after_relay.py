@@ -100,6 +100,34 @@ class EventLog:
 # ------------------------------------------------------------------------------------------------------------------
 
 
+# The CIM query takes ~15 s on a loaded desktop and once took over 60 s (2026-12-10: one slow query stopped the whole
+# unattended wait). A slow or failed query is retried; only repeated failures refuse.
+PROCESS_QUERY_TIMEOUT_SECONDS = 180
+PROCESS_QUERY_ATTEMPTS = 3
+PROCESS_QUERY_RETRY_SECONDS = 20.0
+
+
+def describe_error(exc: BaseException) -> str:
+    """Type first, so a long message cut to 200 characters still says what failed (a timeout, a parse error, ...)."""
+    return f"{type(exc).__name__}: {exc}"[:300]
+
+
+def list_processes_retrying(log: "EventLog | None" = None) -> list[dict[str, Any]]:
+    """``list_processes`` with ``PROCESS_QUERY_ATTEMPTS`` tries; raises the last error when every try fails."""
+    last: BaseException | None = None
+    for attempt in range(1, PROCESS_QUERY_ATTEMPTS + 1):
+        try:
+            return list_processes()
+        except Exception as exc:
+            last = exc
+            if log is not None:
+                log("process_query_retry", attempt=attempt, of=PROCESS_QUERY_ATTEMPTS, error=describe_error(exc))
+            if attempt < PROCESS_QUERY_ATTEMPTS:
+                sleep(PROCESS_QUERY_RETRY_SECONDS)
+    assert last is not None
+    raise last
+
+
 def list_processes() -> list[dict[str, Any]]:
     """``[{"pid", "command_line"}]`` of every process (read-only CIM query). Raises on failure: callers fail closed."""
     ps = (
@@ -110,7 +138,7 @@ def list_processes() -> list[dict[str, Any]]:
     # (seen live: one process's command line made the strict parser stop the whole hand-back).
     ps = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + ps
     r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=60)
+                       encoding="utf-8", errors="replace", timeout=PROCESS_QUERY_TIMEOUT_SECONDS)
     if r.returncode != 0:
         raise RuntimeError(f"process query failed (rc={r.returncode}): {(r.stderr or '')[-200:]}")
     parsed = json.loads(r.stdout or "[]", strict=False)
@@ -354,12 +382,23 @@ def wait_for_chain(args: argparse.Namespace, relay: Path, log: EventLog) -> dict
     deadline = time.monotonic() + float(args.max_wait_hours) * 3600.0
     last_state = None
     gone_since: float | None = None
+    query_failures = 0
     while True:
         status = chain_status(read_jsonl(relay / "chain_log.jsonl"))
         try:
-            chain_procs = matching_processes(list_processes(), CHAIN_PROCESS_MARKERS)
-        except Exception as exc:  # cannot tell whether the chain still runs: fail closed
-            raise Refused(EXIT_REFUSED, "process_query_failed", error=str(exc)[:200]) from exc
+            chain_procs = matching_processes(list_processes_retrying(log), CHAIN_PROCESS_MARKERS)
+            query_failures = 0
+        except Exception as exc:
+            # Cannot tell whether the chain still runs. While waiting, that only means "not yet": nothing is touched
+            # until a later query succeeds. Refuse (fail closed) only after repeated failed polls.
+            query_failures += 1
+            if query_failures >= int(args.process_query_failures):
+                raise Refused(EXIT_REFUSED, "process_query_failed", error=describe_error(exc),
+                              failed_polls=query_failures) from exc
+            if time.monotonic() > deadline:
+                raise Refused(EXIT_TIMEOUT, "wait_timeout", max_wait_hours=args.max_wait_hours, chain=status)
+            sleep(float(args.poll_seconds))
+            continue
         key = (status["state"], status.get("burst"), bool(chain_procs))
         if key != last_state:
             log("chain_status", **status, chain_processes=[p["pid"] for p in chain_procs])
@@ -465,9 +504,9 @@ def refuse_if_trainer_running(run_dir: Path) -> None:
     """Refuse while a trainer, supervisor or coordinator launcher for ``run_dir`` runs (or the supervisor lock's pid
     is alive). Fails closed when the process list cannot be read."""
     try:
-        procs = list_processes()
+        procs = list_processes_retrying()
     except Exception as exc:
-        raise Refused(EXIT_REFUSED, "process_query_failed", error=str(exc)[:200]) from exc
+        raise Refused(EXIT_REFUSED, "process_query_failed", error=describe_error(exc)) from exc
     busy = matching_processes(procs, TRAINER_PROCESS_MARKERS, also=str(run_dir))
     lock = run_dir / "supervisor.lock"
     if lock.is_file():
@@ -671,6 +710,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Where --dry-run writes the converted state (default: <run-dir>/handback_dryrun)")
     p.add_argument("--events-log", type=Path, default=None, help=f"Default: <run-dir>/{DEFAULT_EVENTS_LOG}")
     p.add_argument("--poll-seconds", type=float, default=60.0)
+    p.add_argument("--process-query-failures", type=int, default=10,
+                   help="refuse only after this many consecutive polls whose process query failed every retry")
     p.add_argument("--max-wait-hours", type=float, default=18.0, help="Stop condition for the wait (exit 3)")
     p.add_argument("--chain-gone-grace-minutes", type=float, default=15.0,
                    help="Refuse when no chain process runs and the log shows no terminal event for this long")
