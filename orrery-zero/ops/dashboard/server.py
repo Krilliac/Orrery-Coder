@@ -1160,6 +1160,77 @@ except Exception as exc:
             return {"ok": False, "error": scrub_secrets(str(exc))}
 
 
+def merge_cloud_into_metrics(
+    metrics: dict[str, Any], cloud: dict[str, Any], *, coordinator_running: bool
+) -> dict[str, Any]:
+    """Merge an active HF cloud relay into the unified Stage 1 telemetry (mutates and returns ``metrics``).
+
+    ``cloud`` is ``HFCloudBridge.get_status()``. Its poll time is never a training time: ``last_train_utc``
+    becomes the relay's ``last_step_advanced_at`` (the last observed step increase; None when no step of this
+    job was seen), and the ETAs are extrapolated only while the relay's ``progress_status`` is ``running``.
+    When it is ``stale``, ``stopped`` or ``unknown`` the tokens, step and curves are still merged (a pinned
+    historical view stays usable) but the ETAs are None and ``eta_suspended`` says why. Pure apart from
+    mutating ``metrics``; called on the request thread.
+    """
+    if not (cloud.get("active") and not coordinator_running):
+        metrics["mode"] = "local_2gpu"
+        return metrics
+    metrics["exists"] = True
+    c_gtok = int(cloud.get("global_tokens") or 0)
+    loc_gtok = int(metrics.get("global_tokens_est") or 0)
+    eff_gtok = max(loc_gtok, c_gtok)
+    c_tps = float(cloud.get("recent_tok_s") or cloud.get("session_tok_s") or 0.0)
+    rate_for_eta = c_tps if c_tps > 100 else float(metrics.get("steady_committed_tok_s") or 0.0)
+    next_stage_b = next((m for m in STAGE_MILESTONES_B if m * 1e9 > eff_gtok), STAGE_MILESTONES_B[-1])
+    progress_status = str(cloud.get("progress_status") or "unknown")
+    progress_fresh = progress_status == "running"
+    if not progress_fresh:
+        rate_for_eta = 0.0  # an old throughput sample extrapolates to a date nobody can stand behind
+    metrics["mode"] = "hf_cloud"
+    metrics["progress_status"] = progress_status
+    metrics["progress_status_reason"] = cloud.get("progress_status_reason")
+    metrics["eta_suspended"] = not progress_fresh
+    metrics["eta_suspended_reason"] = None if progress_fresh else cloud.get("progress_status_reason")
+    metrics["global_tokens_committed"] = max(int(metrics.get("global_tokens_committed") or 0), c_gtok)
+    metrics["global_tokens_est"] = eff_gtok
+    metrics["progress_pct"] = round((eff_gtok / DEFAULT_TOTAL_TOKENS) * 100.0, 3)
+    metrics["next_stage_b"] = next_stage_b
+    metrics["eta_next_stage_h"] = round((next_stage_b * 1e9 - eff_gtok) / (rate_for_eta * 3600.0), 2) if rate_for_eta > 100 else None
+    metrics["eta_pre_decay_h"] = round(max(0.0, 12.75e9 - eff_gtok) / (rate_for_eta * 3600.0), 1) if rate_for_eta > 100 else None
+    metrics["eta_15b_h"] = round(max(0.0, DEFAULT_TOTAL_TOKENS - eff_gtok) / (rate_for_eta * 3600.0), 1) if rate_for_eta > 100 else None
+    if cloud.get("global_step"):
+        metrics["step"] = int(cloud["global_step"])
+    if cloud.get("loss") is not None:
+        metrics["loss"] = cloud["loss"]
+    if cloud.get("lr_mult") is not None:
+        metrics["lr_mult"] = cloud["lr_mult"]
+    if c_tps > 0:
+        metrics["steady_committed_tok_s"] = round(c_tps, 1)
+    # The throughput figure is as old as the last step that produced it.
+    metrics["throughput_sample_utc"] = cloud.get("last_step_advanced_at")
+    if cloud.get("last_eval"):
+        metrics["last_eval"] = cloud["last_eval"]
+    # "Training updated" is the last observed step increase, never the time of a poll.
+    metrics["last_train_utc"] = cloud.get("last_step_advanced_at")
+    # Append HF cloud points onto the unified train & eval curves
+    loc_tr = list(metrics.get("train_series") or [])
+    c_tr = list(cloud.get("train_series") or [])
+    if c_tr:
+        merged_tr = loc_tr + c_tr
+        if len(merged_tr) > 260:
+            stride = max(1, len(merged_tr) // 260)
+            sampled = merged_tr[::stride]
+            if sampled[-1]["step"] != merged_tr[-1]["step"]:
+                sampled.append(merged_tr[-1])
+            merged_tr = sampled
+        metrics["train_series"] = merged_tr
+    c_ev = list(cloud.get("eval_series") or [])
+    if c_ev:
+        metrics["eval_series"] = list(metrics.get("eval_series") or []) + c_ev
+    metrics["cloud_tps_series"] = list(cloud.get("tps_series") or [])
+    return metrics
+
+
 def make_handler(state: CommandCenterState):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -1253,53 +1324,7 @@ def make_handler(state: CommandCenterState):
                 metrics = state.parse_metrics()
                 cloud = state.cloud_bridge.get_status()
                 coord = state.get_coordinator_process()
-                # Merge active HF Cloud Relay progress seamlessly into unified Stage 1 telemetry
-                if cloud.get("active") and not coord.get("running"):
-                    metrics["exists"] = True
-                    c_gtok = int(cloud.get("global_tokens") or 0)
-                    loc_gtok = int(metrics.get("global_tokens_est") or 0)
-                    eff_gtok = max(loc_gtok, c_gtok)
-                    c_tps = float(cloud.get("recent_tok_s") or cloud.get("session_tok_s") or 0.0)
-                    rate_for_eta = c_tps if c_tps > 100 else float(metrics.get("steady_committed_tok_s") or 0.0)
-                    next_stage_b = next((m for m in STAGE_MILESTONES_B if m * 1e9 > eff_gtok), STAGE_MILESTONES_B[-1])
-                    metrics["mode"] = "hf_cloud"
-                    metrics["global_tokens_committed"] = max(int(metrics.get("global_tokens_committed") or 0), c_gtok)
-                    metrics["global_tokens_est"] = eff_gtok
-                    metrics["progress_pct"] = round((eff_gtok / DEFAULT_TOTAL_TOKENS) * 100.0, 3)
-                    metrics["next_stage_b"] = next_stage_b
-                    metrics["eta_next_stage_h"] = round((next_stage_b * 1e9 - eff_gtok) / (rate_for_eta * 3600.0), 2) if rate_for_eta > 100 else None
-                    metrics["eta_pre_decay_h"] = round(max(0.0, 12.75e9 - eff_gtok) / (rate_for_eta * 3600.0), 1) if rate_for_eta > 100 else None
-                    metrics["eta_15b_h"] = round(max(0.0, DEFAULT_TOTAL_TOKENS - eff_gtok) / (rate_for_eta * 3600.0), 1) if rate_for_eta > 100 else None
-                    if cloud.get("global_step"):
-                        metrics["step"] = int(cloud["global_step"])
-                    if cloud.get("loss") is not None:
-                        metrics["loss"] = cloud["loss"]
-                    if cloud.get("lr_mult") is not None:
-                        metrics["lr_mult"] = cloud["lr_mult"]
-                    if c_tps > 0:
-                        metrics["steady_committed_tok_s"] = round(c_tps, 1)
-                    if cloud.get("last_eval"):
-                        metrics["last_eval"] = cloud["last_eval"]
-                    if cloud.get("polled_utc"):
-                        metrics["last_train_utc"] = cloud["polled_utc"]
-                    # Append HF cloud points onto the unified train & eval curves
-                    loc_tr = list(metrics.get("train_series") or [])
-                    c_tr = list(cloud.get("train_series") or [])
-                    if c_tr:
-                        merged_tr = loc_tr + c_tr
-                        if len(merged_tr) > 260:
-                            stride = max(1, len(merged_tr) // 260)
-                            sampled = merged_tr[::stride]
-                            if sampled[-1]["step"] != merged_tr[-1]["step"]:
-                                sampled.append(merged_tr[-1])
-                            merged_tr = sampled
-                        metrics["train_series"] = merged_tr
-                    c_ev = list(cloud.get("eval_series") or [])
-                    if c_ev:
-                        metrics["eval_series"] = list(metrics.get("eval_series") or []) + c_ev
-                    metrics["cloud_tps_series"] = list(cloud.get("tps_series") or [])
-                else:
-                    metrics["mode"] = "local_2gpu"
+                merge_cloud_into_metrics(metrics, cloud, coordinator_running=bool(coord.get("running")))
                 self._send_json({
                     "server_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                     "run_dir": str(state.run_dir),

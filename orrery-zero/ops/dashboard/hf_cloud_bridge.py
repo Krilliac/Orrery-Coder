@@ -54,6 +54,11 @@ ACTIVE_STAGES = frozenset(
 TERMINAL_STAGES = frozenset({"COMPLETED", "ERROR", "CANCELED", "CANCELLED", "DELETED", "FAILED", "TIMEOUT"})
 OPS_ROOT = Path(__file__).resolve().parent.parent
 ROOT_WEIGHTS = "model.safetensors"
+# A live job whose step has not advanced for this long is "stale" (its step log lines are seconds apart; an eval
+# or a compile pause is well inside five minutes). Override per relay with ``progress_stale_seconds``.
+PROGRESS_STALE_S = 300.0
+# With no successful backend answer for this long the job's state is "unknown" (polls are 12-45 s apart).
+BACKEND_STALE_S = 120.0
 _HEX40_RE = re.compile(r"[0-9a-f]{40}")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -243,6 +248,79 @@ def eval_at_or_before(evals: Any, global_step: int) -> dict[str, Any]:
     return best
 
 
+def _parse_utc(raw: Any) -> dt.datetime | None:
+    """An ISO-8601 time as an aware UTC datetime, or None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        val = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (val if val.tzinfo is not None else val.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc)
+
+
+def _age_s(raw: Any, now: dt.datetime) -> int | None:
+    then = _parse_utc(raw)
+    return None if then is None else max(0, int((now - then).total_seconds()))
+
+
+def _positive_seconds(raw: Any, default: float) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+
+def compute_progress_status(status: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
+    """Whether training is moving, judged at ``now`` from what was observed and when (pure; no I/O).
+
+    ``running``  the job reports a live stage and its step advanced within ``progress_stale_after_s``
+    ``stale``    the job reports a live stage but no step advance was observed for longer than that
+    ``stopped``  the last backend answer gave a terminal stage (that does not change with time)
+    ``unknown``  no job, the backend has not answered for ``backend_stale_after_s``, or a live job whose
+                 first step has not been seen yet
+
+    Polling is not progress: only ``last_step_advanced_at`` (set when the observed step rises) counts, and a
+    poll that fell back to cached logs does not count as a backend answer. Callers apply this when the status
+    is READ, so a status file from an earlier session cannot look live.
+    """
+    stale_after = _positive_seconds(status.get("progress_stale_after_s"), PROGRESS_STALE_S)
+    backend_after = _positive_seconds(status.get("backend_stale_after_s"), BACKEND_STALE_S)
+    backend_age = _age_s(status.get("last_backend_success_at"), now)
+    progress_age = _age_s(status.get("last_step_advanced_at"), now)
+    stage = str(status.get("last_known_job_stage") or status.get("job_stage") or "").upper()
+    last_poll_failed = bool(status.get("api_error"))
+
+    if not status.get("configured") or not str(status.get("job_id") or "").strip():
+        state, reason = "unknown", "no HF job is connected"
+    elif backend_age is None:
+        state, reason = "unknown", "the HF backend has not answered yet"
+    elif stage in TERMINAL_STAGES:
+        state, reason = "stopped", f"the job is {stage}"
+    elif backend_age > backend_after:
+        state, reason = "unknown", f"the HF backend has not answered for {backend_age} s"
+    elif stage not in ACTIVE_STAGES:
+        state, reason = "unknown", f"job stage {stage or 'UNKNOWN'}"
+    elif progress_age is None:
+        state, reason = "unknown", f"the job is {stage}; no training step observed yet"
+    elif progress_age > stale_after:
+        state, reason = "stale", f"the job is {stage} but no step advanced for {progress_age} s"
+    else:
+        state, reason = "running", f"step advanced {progress_age} s ago"
+    if last_poll_failed and state != "unknown":
+        reason += "; the last backend poll failed"
+    return {
+        "progress_status": state,
+        "progress_status_reason": reason,
+        "progress_age_s": progress_age,
+        "backend_age_s": backend_age,
+        "backend_ok": backend_age is not None and backend_age <= backend_after and not last_poll_failed,
+        "progress_stale_after_s": stale_after,
+        "backend_stale_after_s": backend_after,
+    }
+
+
 def _read_spend_ledger_usd(ledger_path: Path | None) -> float | None:
     """Sum recorded USD spend matching orrery_cloud_train.py (actual_usd for finalized_from_evidence, else estimated_usd)."""
     if ledger_path is None or not ledger_path.is_file():
@@ -295,6 +373,8 @@ class HFCloudBridge:
         self._last_failed_pull_step: int = -1
         self._last_failed_pull_ts: float = 0.0
         self._last_snapshot_pull_msg: str | None = None
+        # The bridge's clock (aware UTC). Read on the poll thread and by get_status(); tests replace it.
+        self._clock = lambda: dt.datetime.now(dt.timezone.utc)
 
         self._load_cached_status()
         if start_poller:
@@ -435,7 +515,11 @@ class HFCloudBridge:
             gpu_name = str(cfg.get("gpu_name") or "NVIDIA RTX PRO 6000 Blackwell 96GB")
             ledger_path = Path(cfg["spend_ledger_path"]) if cfg.get("spend_ledger_path") else None
 
-            now_utc = dt.datetime.now(dt.timezone.utc)
+            now_utc = self._clock()
+            with self._lock:
+                prev_status = dict(self._status)
+            # What was observed about THIS job on earlier polls (another job starts from nothing).
+            prev = prev_status if str(prev_status.get("job_id") or "") == job_id else {}
             job_stage = "UNKNOWN"
             job_message = None
             hf_ns = str(cfg.get("hf_namespace") or os.environ.get("ORRERY_HF_NAMESPACE") or "").strip()
@@ -497,14 +581,18 @@ class HFCloudBridge:
 
             train_by_step, eval_by_step = self._load_persisted_metrics()
             ts_now = now_utc.isoformat()
-            for r in parsed["trains"]:
-                r["time_utc"] = train_by_step.get(r["step"], {}).get("time_utc") or ts_now
-                train_by_step[int(r["step"])] = r
-            for e in parsed["evals"]:
-                e["time_utc"] = eval_by_step.get(e["step"], {}).get("time_utc") or ts_now
-                eval_by_step[int(e["step"])] = e
-            if parsed["trains"] or parsed["evals"]:
-                self._save_persisted_metrics(train_by_step, eval_by_step)
+            # Only a backend answer is an observation. After an API failure ``parsed`` holds the cached log:
+            # it may describe the device and the last upload, but nothing in it is stamped as seen now.
+            backend_ok = bool(job_id) and api_error is None
+            if backend_ok:
+                for r in parsed["trains"]:
+                    r["time_utc"] = train_by_step.get(r["step"], {}).get("time_utc") or ts_now
+                    train_by_step[int(r["step"])] = r
+                for e in parsed["evals"]:
+                    e["time_utc"] = eval_by_step.get(e["step"], {}).get("time_utc") or ts_now
+                    eval_by_step[int(e["step"])] = e
+                if parsed["trains"] or parsed["evals"]:
+                    self._save_persisted_metrics(train_by_step, eval_by_step)
 
             all_trains = [train_by_step[k] for k in sorted(train_by_step.keys())]
             all_evals = [eval_by_step[k] for k in sorted(eval_by_step.keys())]
@@ -551,6 +639,34 @@ class HFCloudBridge:
             is_live_job = job_stage in ACTIVE_STAGES
             relay_active = bool(cfg.get("active", True)) and (is_live_job or bool(cfg.get("pin_view", True)))
 
+            # --- freshness: five separate clocks, none of which is "we polled" -------------------------
+            last_backend_success_at = ts_now if backend_ok else prev.get("last_backend_success_at")
+            last_known_job_stage = job_stage if backend_ok else prev.get("last_known_job_stage")
+            # Training moved only if this job's newest step is higher than the highest one seen before.
+            progress_step = prev.get("progress_step")
+            last_step_advanced_at = prev.get("last_step_advanced_at")
+            cur_job_step = int(cur_job_last_train.get("step") or 0) if backend_ok else 0
+            if cur_job_step > 0 and (progress_step is None or cur_job_step > int(progress_step)):
+                progress_step = cur_job_step
+                # first-observed time of that step (now, unless an earlier session already recorded it)
+                last_step_advanced_at = cur_job_last_train.get("time_utc") or ts_now
+            # The remote pointer is committed after its state file, so it names a durable artifact.
+            remote = self._remote_latest if isinstance(self._remote_latest, dict) else {}
+            try:
+                ckpt_step = int(remote.get("step") or 0)
+            except (TypeError, ValueError):
+                ckpt_step = 0
+            last_checkpoint_step = ckpt_step if ckpt_step > 0 else None
+            pointer_time = _parse_utc(remote.get("updated_utc"))
+            if last_checkpoint_step is None:
+                last_checkpoint_uploaded_at = None
+            elif pointer_time is not None:
+                last_checkpoint_uploaded_at = pointer_time.isoformat()
+            elif prev_status.get("last_checkpoint_step") == last_checkpoint_step and prev_status.get("last_checkpoint_uploaded_at"):
+                last_checkpoint_uploaded_at = prev_status["last_checkpoint_uploaded_at"]
+            else:
+                last_checkpoint_uploaded_at = ts_now  # the pointer carries no time: when this step was first seen
+
             status_obj: dict[str, Any] = {
                 "configured": True,
                 "active": relay_active,
@@ -575,7 +691,18 @@ class HFCloudBridge:
                 "elapsed_minutes": round(elapsed_min, 1),
                 "remaining_minutes": round(max(0.0, max_minutes - elapsed_min), 1) if is_live_job else 0.0,
                 "created_at_utc": created_at_iso,
-                "polled_utc": ts_now,
+                "polled_utc": ts_now,  # same as last_poll_at (kept for older readers); NOT a training time
+                "last_poll_at": ts_now,
+                "last_backend_success_at": last_backend_success_at,
+                "last_known_job_stage": last_known_job_stage,
+                "last_step_advanced_at": last_step_advanced_at,
+                "progress_step": progress_step,
+                "last_checkpoint_uploaded_at": last_checkpoint_uploaded_at,
+                "last_checkpoint_step": last_checkpoint_step,
+                "last_eval_at": last_eval.get("time_utc"),
+                "last_eval_step": last_eval.get("step"),
+                "progress_stale_after_s": _positive_seconds(cfg.get("progress_stale_seconds"), PROGRESS_STALE_S),
+                "backend_stale_after_s": BACKEND_STALE_S,
                 "handoff_tokens": handoff_tokens,
                 "handoff_step": handoff_step,
                 "cloud_tokens": cloud_tokens,
@@ -607,6 +734,7 @@ class HFCloudBridge:
                 "last_snapshot_pull_msg": self._last_snapshot_pull_msg,
                 "api_error": api_error,
             }
+            status_obj.update(compute_progress_status(status_obj, now_utc))
 
             with self._lock:
                 self._status = status_obj
@@ -630,8 +758,11 @@ class HFCloudBridge:
                 self._polling = False
 
     def get_status(self) -> dict[str, Any]:
+        """The last polled status, with the progress state judged at the time of this call (any thread)."""
         with self._lock:
-            return dict(self._status)
+            st = dict(self._status)
+        st.update(compute_progress_status(st, self._clock()))
+        return st
 
     def refresh_async(self) -> dict[str, Any]:
         threading.Thread(target=self.poll_once, daemon=True).start()
