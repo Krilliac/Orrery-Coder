@@ -315,6 +315,10 @@ test('the activation field uses the weight field\'s position formula (index.html
   const m = source.match(/\/\/ position-formula:begin\r?\n([\s\S]*?)\/\/ position-formula:end/);
   assert.ok(m, 'prompt_mode.js marks its copy of the position formula');
   const norm = (line) => line.trim().replace(/consts\./g, '').replace(/\s+/g, ' ');
+  // the literals are printed by fx(): the same function on both sides, or equal formulas could still print differently
+  const fxDef = 'const fx = (n) => Number(n).toFixed(4);';
+  assert.ok(index.includes(fxDef), 'index.html formats shader literals with fx()');
+  assert.ok(source.includes(fxDef), 'prompt_mode.js formats shader literals with the same fx()');
   const mine = m[1].split(/\r?\n/).map(norm).filter(Boolean);
   const names = ['energy', 'gcos', 'ang', 'eNorm', 'h2', 'rBase', 'aFinal', 'y'];
   assert.deepEqual(mine.map((l) => l.match(/^float (\w+) =/)[1]), names);
@@ -326,4 +330,16 @@ test('the activation field uses the weight field\'s position formula (index.html
   // both draw the point at (cos(aFinal) * r, y, sin(aFinal) * r); index.html adds its wobble to r, prompt mode does not
   assert.match(shader, /vec4\(cos\(aFinal\) \* r, y, sin\(aFinal\) \* r, 1\.0\)/);
   assert.match(source, /vec4\(cos\(aFinal\) \* rBase, y, sin\(aFinal\) \* rBase, 1\.0\)/);
+});
+
+test('quantileAbs: nearest-rank quantile of magnitudes', () => {
+  assert.equal(P.quantileAbs(new Float32Array([]), 0.999), 0);
+  assert.equal(P.quantileAbs(new Float32Array([-4, 1, -2, 3]), 1), 4);
+  assert.equal(P.quantileAbs(new Float32Array([-4, 1, -2, 3]), 0.5), 2);
+  assert.equal(P.quantileAbs(new Float32Array([-4, 1, -2, 3]), 0), 1);
+  const big = new Float32Array(1000).fill(1);
+  big[7] = -50;                                             // one outlier in a thousand
+  assert.equal(P.quantileAbs(big, 0.999), 1, 'the 99.9th percentile ignores a single outlier in 1000');
+  assert.equal(P.quantileAbs(big, 1), 50);
+  assert.deepEqual(Array.from(big.slice(6, 9)), [1, -50, 1], 'the input is not reordered');
 });

@@ -619,17 +619,26 @@ def test_mask_self_check_units(inf: Any) -> None:
 
 def test_trace_refuses_stacks_that_are_not_one_plain_pass(inf: Any) -> None:
     ids = torch.tensor(IDS, dtype=torch.long)
-    for attr, value, word in (("num_recursions", 2, "num_recursions"), ("unet_skips", True, "unet_skips")):
+    assert _model().model.split_blockers() == []                      # the plain model the other tests trace
+    for attr, value, word in (("num_recursions", 2, "num_recursions=2"), ("unet_skips", True, "unet_skips")):
         model = _model()
         setattr(model.config, attr, value)
         with pytest.raises(inf.PromptError, match=word) as exc:
             inf.trace(model, ids)
         assert exc.value.status == 422
+    # every feature the model itself lists as making the stack non-linear is refused (model.model.split_blockers())
+    for attr, word in (("adaptive_loop", "adaptive_loop"), ("pkm", "use_pkm_memory"), ("loop_cond", "use_loop_cond"),
+                       ("mor_router", "use_mor_gating"), ("value_res_gate", "use_value_residual"),
+                       ("unet_skip_gates", "unet_skips")):
+        model = _model()
+        setattr(model.model, attr, torch.nn.Identity())
+        with pytest.raises(inf.PromptError, match=word) as exc:
+            inf.trace(model, ids)
+        assert exc.value.status == 422
+    # dropout does nothing in eval mode, which is the only mode trace() accepts: not a reason to refuse
     model = _model()
-    model.model.adaptive_loop = object()
-    with pytest.raises(inf.PromptError, match="adaptive loop") as exc:
-        inf.trace(model, ids)
-    assert exc.value.status == 422
+    model.config.resid_dropout = 0.1
+    assert inf.trace(model, ids).acts.shape[0] == L
 
 
 def test_internal_errors_do_not_reach_the_page_with_local_paths(inf: Any, exports: Path, monkeypatch: pytest.MonkeyPatch,

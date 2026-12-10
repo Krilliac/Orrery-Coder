@@ -251,6 +251,14 @@ export function chipText(shown) {
   return s === '·' ? '␣' : s;
 }
 
+/** The q-quantile (0..1) of |x| over a typed array, nearest rank; 0 for an empty array. Allocates one copy. */
+export function quantileAbs(arr, q) {
+  const n = arr.length;
+  if (!n) return 0;
+  const mag = Float32Array.from(arr, Math.abs).sort();
+  return mag[Math.min(n - 1, Math.max(0, Math.ceil(q * n) - 1))];
+}
+
 /** How many entries a 3-D logit-lens label carries: five need about 1500 px of window beside the panel. */
 export function lensLabelCount(windowWidth) {
   return Number.isFinite(windowWidth) && windowWidth < 1500 ? 3 : 5;
@@ -332,6 +340,11 @@ const CSS = `
   #pm-ckpt { flex: 1; min-width: 0; background: rgba(14, 22, 44, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; font-family: var(--mono); font-size: 10.5px; }
   #pm-text { width: 100%; height: 118px; resize: vertical; background: rgba(4, 8, 20, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 8px; font-family: var(--mono); font-size: 11px; line-height: 1.4; user-select: text; tab-size: 4; white-space: pre; font-variant-ligatures: none; }
   #pm-text.collapsed:not(:focus) { height: 24px !important; padding-bottom: 0; overflow: hidden; resize: none; }      /* one line after a run; focus reopens it */
+  #pm-hint { margin-top: -6px; }
+  #pm-text.collapsed:not(:focus) + #pm-hint { display: none; }
+  #pm-panel details > summary { font-size: 10px; color: var(--muted); cursor: pointer; line-height: 1.45; }
+  #pm-panel details > summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
+  #pm-panel details > summary.pm-warn { color: var(--gold); }
   #pm-text:focus-visible, #pm-ckpt:focus-visible, .pm-tok:focus-visible, .pm-hd:focus-visible, .pm-seg button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
   #pm-run { border-color: var(--gold); color: var(--gold); font-weight: 700; padding: 5px 14px; }
   #pm-run[disabled] { opacity: 0.5; cursor: not-allowed; }
@@ -348,7 +361,8 @@ const CSS = `
   .pm-seg button[aria-pressed="true"] { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
   .pm-seg button kbd { font-family: var(--mono); font-size: 9.5px; border: 1px solid var(--border); border-radius: 3px; padding: 0 3px; margin-right: 4px; }
   #pm-tokens { position: sticky; top: -10px; z-index: 3; background: var(--panel-strong); padding: 6px 0 4px; margin: -6px 0 -4px; }
-  #pm-strip { display: flex; flex-wrap: wrap; gap: 2px; row-gap: 3px; max-height: 112px; overflow-y: auto; padding: 5px; background: rgba(4, 8, 20, 0.7); border: 1px solid var(--border); border-radius: 8px; align-content: flex-start; }
+  #pm-strip { display: flex; flex-wrap: wrap; gap: 2px; row-gap: 3px; max-height: 112px; overflow-y: auto; padding: 5px; background: rgba(4, 8, 20, 0.7); border: 1px solid var(--border); border-radius: 8px; align-content: flex-start; scroll-snap-type: y mandatory; scroll-padding: 5px; }
+  #pm-strip > * { scroll-snap-align: start; }      /* the strip always rests on a whole row: no half-clipped heading */
   #pm-strip[aria-busy="true"], #pm-detail[aria-busy="true"] { opacity: 0.4; pointer-events: none; }
   .pm-doc { flex-basis: 100%; font-family: var(--mono); font-size: 9.5px; color: var(--violet); letter-spacing: 0.04em; padding: 1px 1px 0; }
   .pm-doc:not(:first-child) { border-top: 1px dashed rgba(240, 107, 255, 0.6); margin-top: 3px; padding-top: 4px; }
@@ -388,6 +402,8 @@ const CSS = `
   #pm-share .bar { height: 5px; border-radius: 2px; background: rgba(120, 170, 255, 0.12); overflow: hidden; }
   #pm-share .bar i { display: block; height: 100%; background: var(--gold); }
   @media (max-width: 1180px) { #pm-panel { width: 320px; } }
+  /* a short window (1366 x 768 and the like): tighter rows and a 3-row strip, so the detail pane starts above the fold */
+  @media (max-height: 800px) { #pm-panel .dock-body { gap: 6px; } #pm-strip { max-height: 70px; } }
 `;
 
 function el(tag, props = {}, ...kids) {
@@ -420,7 +436,10 @@ export function boot(host) {
     scope: 'token',          // 'token' | 'peak' | 'mean' (activations only)
     status: null,            // /api/prompt/status, or null while the server does not answer
     meta: null,              // the run the server holds
-    pos: 0,
+    pos: 0,                  // the token whose data is on screen
+    pending: null,           // a token being read: the chip highlight moves there at once, pos only when its data arrives
+    scopeSeq: 0,
+    errKind: '',             // what the red status line is about: 'read' | 'network' | 'stale' | 'other' | ''
     info: null,              // /api/prompt/token for pos
     attn: null,              // Float32Array [L, H, T] for pos
     acts: null,              // Float32Array [L * I] for (scope, pos)
@@ -432,6 +451,7 @@ export function boot(host) {
     geoKey: '',
     savedTimeline: null,     // host.timeline.save() from before this module first moved the playhead
     entrySel: null,          // the page's selection when prompt mode was opened
+    peakScale: 1,            // colour scale of the "Max over prompt" scope: 99.9th percentile of the per-neuron peaks
     labelCount: lensLabelCount(window.innerWidth),
     statusTimer: 0,
   };
@@ -442,7 +462,7 @@ export function boot(host) {
   const actAttr = new THREE.BufferAttribute(new Float32Array(L * I), 1);
   actAttr.setUsage(THREE.DynamicDrawUsage);
   neuronGeo.setAttribute('aAct', actAttr);
-  const fx = (v) => (Number.isInteger(v) ? v.toFixed(1) : String(v));
+  const fx = (n) => Number(n).toFixed(4);      // the same literal format as index.html (checked by the drift test)
   const actUniforms = {
     uPx: neuronUniforms.uPx, uFogD: neuronUniforms.uFogD, uMorph: neuronUniforms.uMorph,
     uAlpha: neuronUniforms.uAlpha, uDensity: neuronUniforms.uDensity,
@@ -450,6 +470,7 @@ export function boot(host) {
     uFocusLayer: neuronUniforms.uFocusLayer, uFocusDim: neuronUniforms.uFocusDim,
     uEnergyMin: neuronUniforms.uEnergyMin, uEnergyMax: neuronUniforms.uEnergyMax,
     uActScale: { value: 1.0 }, uSigned: { value: 1.0 }, uHasData: { value: 0.0 }, uLensDim: { value: 1.0 },
+    uSizeK: { value: 1.0 }, uAlphaK: { value: 1.0 },
   };
   const actMat = new THREE.ShaderMaterial({
     uniforms: actUniforms,
@@ -465,7 +486,7 @@ export function boot(host) {
       attribute vec4 aDataB;
       attribute float aAct;
       uniform float uPx, uFogD, uMorph, uAlpha, uDensity, uLMin, uLMax, uFocusLayer, uFocusDim;
-      uniform float uEnergyMin, uEnergyMax, uActScale, uSigned, uHasData, uLensDim;
+      uniform float uEnergyMin, uEnergyMax, uActScale, uSigned, uHasData, uLensDim, uSizeK, uAlphaK;
       varying vec3 vColor;
       varying float vAlpha;
       float lerpAngle(float a, float b, float t) {
@@ -504,9 +525,9 @@ export function boot(host) {
         float focus = 1.0;
         if (uFocusLayer > -0.5) focus = abs(layer - uFocusLayer) < 0.5 ? 1.5 : uFocusDim;
         float fog = exp(-uFogD * uFogD * dist * dist);
-        gl_PointSize = clamp((1.3 + 7.0 * pow(t, 1.5)) * uPx * (112.0 / dist), 1.0, 12.0 * uPx);
+        gl_PointSize = clamp((1.3 + 7.0 * pow(t, 1.5)) * uSizeK * uPx * (112.0 / dist), 1.0, 12.0 * uPx);
         vColor = col;
-        vAlpha = clamp((0.04 + 1.1 * pow(t, 1.2)) * uAlpha * uLensDim * focus * fog, 0.0, 0.95);
+        vAlpha = clamp((0.04 + 1.1 * pow(t, 1.2)) * uAlphaK * uAlpha * uLensDim * focus * fog, 0.0, 0.95);
       }
     `,
     fragmentShader: /* glsl */ `
@@ -711,6 +732,7 @@ export function boot(host) {
     placeholder: 'Type code here, then Run (Ctrl+Enter). Tab indents; Esc then Tab leaves the box.',
   });
   const btnRun = el('button', { class: 'btn', id: 'pm-run', text: 'Run', title: 'Run the prompt on the CPU (Ctrl+Enter)', onclick: () => run() });
+  const hintEl = el('div', { id: 'pm-hint', class: 'pm-note', text: 'Ctrl+Enter runs · Tab indents · Esc then Tab leaves the box' });
   const statusEl = el('div', { id: 'pm-status', role: 'status', 'aria-live': 'polite' });
   const truncEl = el('div', { id: 'pm-trunc', class: 'pm-note pm-warn', role: 'status' });
   const limitsEl = el('div', { class: 'pm-note' });
@@ -720,6 +742,12 @@ export function boot(host) {
     el('span', {}, el('i', { class: 'pm-hatch-doc' }), 'masked: other document'),
     el('span', {}, el('i', { class: 'pm-hatch-future' }), 'masked: future token'));
   const maskEl = el('div', { class: 'pm-note' });
+  // Two paragraphs that are read once: after a run they fold to their summary line, so the detail pane fits a
+  // 1366 x 768 window. A warning always opens its paragraph.
+  const limitsSum = el('summary', { text: 'Server and limits' });
+  const limitsFold = el('details', { open: true }, limitsSum, limitsEl);
+  const maskSum = el('summary', {});
+  const maskFold = el('details', { style: 'display:none;' }, maskSum, maskEl);
   const geoEl = el('div', { class: 'pm-note' });
   const detailEl = el('div', { id: 'pm-detail', style: 'display:flex;flex-direction:column;gap:8px;' });
   const scopeSeg = el('div', { class: 'pm-seg', role: 'group', 'aria-label': 'Activation scope' });
@@ -729,7 +757,7 @@ export function boot(host) {
     scopeSeg.append(b);
     return b;
   });
-  const scopeBlock = el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: 'Activation scope' })), scopeSeg);
+  const scopeBlock = el('div', {}, scopeSeg);
   const LENSES = [['acts', 'Activations', 'neurons'], ['attn', 'Attention', 'heads, mask'], ['lens', 'Logit lens', 'per layer']];
   const tabSeg = el('div', { class: 'pm-seg', role: 'group', 'aria-label': 'Prompt lens. Keys 1, 2 and 3 switch.' });
   const tabBtns = LENSES.map(([id, label], i) => {
@@ -744,16 +772,16 @@ export function boot(host) {
   );
   const panel = el('aside', { id: 'pm-panel', class: 'glass hud-el', 'aria-label': 'Prompt mode' },
     el('div', { class: 'dock-head' },
-      el('span', { text: 'Prompt mode · the model running', title: 'Prompt mode · the model running' }),
+      el('span', { text: 'Prompt mode', title: 'Prompt mode: a real run of the model' }),
       el('button', { class: 'btn', id: 'pm-exit', style: 'padding:3px 10px;font-size:10px;', text: '✕ Exit prompt mode', onclick: () => setOn(false) })),
     el('div', { class: 'dock-body' },
       el('div', { class: 'pm-row' }, el('label', { for: 'pm-ckpt', text: 'Checkpoint' }), selCkpt),
-      txt,
+      txt, hintEl,
       el('div', { class: 'pm-row', style: 'justify-content:space-between;' }, sampleRow, btnRun),
-      statusEl, truncEl, limitsEl,
+      statusEl, truncEl, limitsFold,
       el('div', { id: 'pm-tokens' }, el('div', { class: 'sec-title' }, el('span', { text: 'Tokens' })), stripEl),
-      el('div', {}, stripCap, hatchKey, maskEl),
-      el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: 'Lens' })), tabSeg),
+      el('div', {}, stripCap, hatchKey, maskFold),
+      tabSeg,
       scopeBlock,
       detailEl,
       geoEl));
@@ -809,10 +837,21 @@ export function boot(host) {
   function sepToken() {
     return (pm.meta && pm.meta.mask.doc_start_token) || '<|file_sep|>';
   }
-  function setStatus(text, isErr = false) {
+  function setStatus(text, isErr = false, kind = 'other') {
+    pm.errKind = isErr ? kind : '';
     statusEl.textContent = text;
     statusEl.classList.toggle('err', isErr);
     statusEl.setAttribute('role', isErr ? 'alert' : 'status');
+  }
+  // A read that works again makes an earlier "could not read" line stale: put the run's own line back.
+  function clearError(kind) {
+    if (pm.errKind === kind && pm.meta) setStatus(timingText(pm.meta));
+  }
+  function setLimits(text, warn) {
+    limitsEl.className = warn ? 'pm-note pm-warn' : 'pm-note';
+    limitsEl.textContent = text;
+    limitsSum.className = warn ? 'pm-warn' : '';
+    limitsFold.open = warn || !pm.meta;
   }
   function syncRunButton() {
     const ready = !!(pm.status && pm.status.checkpoints.length);
@@ -861,10 +900,9 @@ export function boot(host) {
     } catch (err) {
       const d = describeError(err);
       pm.status = null;
-      limitsEl.className = 'pm-note pm-warn';
-      limitsEl.textContent = d.kind === 'network'
+      setLimits(d.kind === 'network'
         ? 'Cannot reach the viewer server (network error). Checking again every 5 s; Run comes back when it answers.'
-        : `Prompt mode is not available on this server (HTTP ${d.status || '?'}): ${d.text}. Checking again every 5 s.`;
+        : `Prompt mode is not available on this server (HTTP ${d.status || '?'}): ${d.text}. Checking again every 5 s.`, true);
       syncRunButton();
       return;
     }
@@ -879,13 +917,13 @@ export function boot(host) {
     if (keep && st.checkpoints.some((c) => c.name === keep)) selCkpt.value = keep;
     const lim = st.limits;
     if (!st.checkpoints.length) {
-      limitsEl.className = 'pm-note pm-warn';
-      limitsEl.textContent = 'No HF export found on the server (exports/<name>/hf): nothing to run.';
+      setLimits('No HF export found on the server (exports/<name>/hf): nothing to run.', true);
     } else {
-      limitsEl.className = 'pm-note';
-      limitsEl.textContent = `Runs on the server CPU: ${lim.threads} threads, ${lim.precision}, at most ${lim.max_prompt_tokens} tokens, one run at a time. `
-        + (st.loaded ? `In memory: ${st.loaded.name}.` : `No model in memory: the first run loads one, about 7–10 s (it is dropped after ${Math.round(lim.idle_unload_s / 60)} min idle).`);
+      setLimits(`Runs on the server CPU: ${lim.threads} threads, ${lim.precision}, at most ${lim.max_prompt_tokens} tokens, one run at a time. `
+        + (st.loaded ? `In memory: ${st.loaded.name}.` : `No model in memory: the first run loads one, about 7–10 s (it is dropped after ${Math.round(lim.idle_unload_s / 60)} min idle).`), false);
     }
+    // the server answers: a red "cannot reach the server" line from a failed run is no longer the state of things
+    if (pm.errKind === 'network') setStatus('The server answers again. The last run did not go through: run again.');
     syncRunButton();
   }
 
@@ -909,6 +947,7 @@ export function boot(host) {
       pm.meta = meta;
       pm.info = null; pm.attn = null; pm.acts = null; pm.actsKey = ''; pm.headMatrix = null;
       pm.pos = meta.n_tokens - 1;
+      pm.pending = null;
       if (pm.on) await alignGeometry(meta);      // a run that finishes after Exit must not move the timeline
       setStatus(timingText(meta));
       truncEl.textContent = truncationText(meta);
@@ -916,10 +955,12 @@ export function boot(host) {
       renderStrip();
       renderMask();
       updateGeometryNote();
-      await selectToken(pm.pos, false);
+      limitsFold.open = false;
+      await selectToken(pm.pos, pm.on);          // focus goes to the selected chip: the arrows step from there
     } catch (err) {
       const d = describeError(err);
-      setStatus(d.kind === 'network' ? 'Run failed: cannot reach the viewer server (network error). Nothing ran.' : `Run failed: ${d.text}`, true);
+      if (d.kind === 'network') setStatus('Run failed: cannot reach the viewer server (network error). Nothing ran.', true, 'network');
+      else setStatus(`Run failed: ${d.text}`, true);
     } finally {
       clearInterval(timer);
       pm.busy = false;
@@ -936,9 +977,14 @@ export function boot(host) {
     const want = meta.checkpoint.snapshot_id;
     try {
       if (!(cam && want && cam.snapshots().some((s) => s.id === want))) return;
-      const before = host.timeline ? host.timeline.save() : null;
-      if (await cam.setSnapshot(want)) {          // moves the playhead with no morph, stops playback, holds the snapshot
-        if (!pm.savedTimeline) pm.savedTimeline = before;
+      // Saved before the move starts, not after it: Exit can land while setSnapshot is still loading, and it must
+      // find what to put back.
+      const saved = pm.savedTimeline || (host.timeline ? host.timeline.save() : null);
+      pm.savedTimeline = saved;
+      await cam.setSnapshot(want);                // moves the playhead with no morph, stops playback, holds the snapshot
+      if (!pm.on) {                               // Exit came first and restored; this move landed after it: undo it
+        if (saved && host.timeline) host.timeline.restore(saved);
+        pm.savedTimeline = null;
       }
     } catch (_) { /* the note reports what the positions are */ }
   }
@@ -947,6 +993,8 @@ export function boot(host) {
   function staleRun() {
     pm.seq++;
     pm.meta = null; pm.info = null; pm.attn = null; pm.acts = null; pm.actsKey = ''; pm.headMatrix = null; pm.pos = 0;
+    pm.pending = null;
+    pm.scopeSeq++;
     actUniforms.uHasData.value = 0.0;
     clearLensSprites();
     truncEl.textContent = '';
@@ -954,15 +1002,15 @@ export function boot(host) {
     renderMask();
     updateGeometryNote();
     refresh();
-    setStatus('This run was replaced on the server. Run again.', true);
+    setStatus('This run was replaced on the server. Run again.', true, 'stale');
     btnRun.focus();
   }
 
   async function selectToken(pos, focus = true) {
     if (!pm.meta) return;
-    const T = pm.meta.n_tokens, prev = pm.pos;
-    pm.pos = Math.max(0, Math.min(T - 1, pos));
-    const seq = ++pm.seq, run = pm.meta.run_id, at = pm.pos;
+    const T = pm.meta.n_tokens, at = Math.max(0, Math.min(T - 1, pos));
+    const seq = ++pm.seq, run = pm.meta.run_id, scope = pm.scope;
+    pm.pending = at;                                    // the highlight moves now; pm.pos only with the data
     markStrip(focus);
     try {
       const [info, attn] = await Promise.all([
@@ -970,24 +1018,29 @@ export function boot(host) {
         getHalf(`/api/prompt/attn?run=${run}&pos=${at}`, L * H * T),
       ]);
       if (seq !== pm.seq) return;                       // a newer selection superseded this one
-      const acts = await fetchActs(pm.scope, at);
+      const acts = await fetchActs(scope, at);
       if (seq !== pm.seq) return;
-      pm.info = info;                                   // committed together: the panel never mixes two tokens
+      pm.pos = at;                                      // committed together: the panel never mixes two tokens
+      pm.pending = null;
+      pm.info = info;
       pm.attn = attn;
-      applyActs(acts, pm.scope, at);
+      applyActs(acts, scope, at);                       // scope === pm.scope: a scope change re-issues the selection
+      clearError('read');
       rebuildLensSprites();
       refresh();
     } catch (err) {
       if (seq !== pm.seq) return;
       const d = describeError(err);
       if (d.status === 410) { staleRun(); return; }
-      pm.pos = pm.info ? pm.info.pos : prev;             // everything on screen still belongs to this token
-      markStrip(false);
-      paintStrip();
-      setStatus(`Could not read token ${at}: ${d.text}. Still showing token ${pm.pos}.`, true);
+      pm.pending = null;                                 // pm.pos never moved: the screen still belongs to it
+      markStrip(focus);
+      refresh();
+      setStatus(`Could not read token ${at}: ${d.text}. `
+        + (pm.info ? `Still showing token ${pm.pos}.` : 'No token is shown yet: pick one to try again.'), true, 'read');
     }
   }
 
+  const PEAK_SIZE = 0.8, PEAK_ALPHA = 0.6;
   const actsKeyOf = (scope, pos) => (scope === 'token' ? `token:${pos}` : scope);
   async function fetchActs(scope, pos) {
     if (actsKeyOf(scope, pos) === pm.actsKey && pm.acts) return pm.acts;
@@ -1000,13 +1053,19 @@ export function boot(host) {
     actAttr.needsUpdate = true;
     actUniforms.uHasData.value = 1.0;
     actUniforms.uSigned.value = scope === 'mean' ? 0.0 : 1.0;
+    // Max over the prompt is a tail statistic: on the per-token scale most neurons of the upper storeys sit at the
+    // top and the additive points pile up to white. It gets its own scale (the 99.9th percentile of the peaks,
+    // as the mean scope has its own), and somewhat smaller, fainter points, so amber and blue stay readable.
+    if (scope === 'peak') pm.peakScale = quantileAbs(arr, 0.999);
     actUniforms.uActScale.value = actScale();
+    actUniforms.uSizeK.value = scope === 'peak' ? PEAK_SIZE : 1.0;
+    actUniforms.uAlphaK.value = scope === 'peak' ? PEAK_ALPHA : 1.0;
   }
 
   function actScale() {
     if (!pm.meta) return 1;
     const s = pm.meta.act_scale;
-    return Math.max(1e-6, pm.scope === 'mean' ? s.mean_abs_p999 : s.p999);
+    return Math.max(1e-6, pm.scope === 'mean' ? s.mean_abs_p999 : pm.scope === 'peak' ? pm.peakScale : s.p999);
   }
 
   // ---- rendering --------------------------------------------------------------------------------------------
@@ -1034,7 +1093,7 @@ export function boot(host) {
     if (!pm.meta) return;
     const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -8, ArrowDown: 8 }[e.key];
     let to = null;
-    if (step) to = pm.pos + step;
+    if (step) to = (pm.pending ?? pm.pos) + step;
     else if (e.key === 'Home') to = 0;
     else if (e.key === 'End') to = pm.meta.n_tokens - 1;
     if (to == null) return;
@@ -1046,8 +1105,9 @@ export function boot(host) {
   function tokButtons() { return stripEl.querySelectorAll('.pm-tok'); }
 
   function markStrip(focus) {
+    const mark = pm.pending ?? pm.pos;
     tokButtons().forEach((b) => {
-      const on = Number(b.dataset.i) === pm.pos;
+      const on = Number(b.dataset.i) === mark;
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
       b.tabIndex = on ? 0 : -1;
       if (on) {
@@ -1097,13 +1157,19 @@ export function boot(host) {
   function renderMask() {
     const meta = pm.meta;
     maskEl.replaceChildren();
+    maskFold.style.display = meta ? '' : 'none';
     if (!meta) return;
     const m = meta.mask;
+    maskSum.className = '';
+    maskFold.open = false;
     if (!m.intra_doc_active) {
-      maskEl.append('Mask: plain causal. This checkpoint\'s config has no intra-document mask, so every earlier token is visible.');
+      maskSum.textContent = 'Mask: plain causal';
+      maskEl.append('This checkpoint\'s config has no intra-document mask, so every earlier token is visible.');
       return;
     }
     const n = meta.docs.length;
+    maskSum.textContent = `Mask: intra-document, ${n} document${n === 1 ? '' : 's'}` + (m.matches_doc_ids ? ' · checked' : ' · WARNING: check failed');
+    if (!m.matches_doc_ids) { maskSum.className = 'pm-warn'; maskFold.open = true; }
     maskEl.append(el('b', { text: `Intra-document mask on: ${n} document${n === 1 ? '' : 's'}. ` }),
       `A ${m.doc_start_token || 'document-start'} token starts a new document; attention never crosses it and RoPE positions restart at 0. `,
       m.matches_doc_ids
@@ -1162,7 +1228,9 @@ export function boot(host) {
           el('div', { class: 'legend-desc' }, tagMeas(), pm.scope === 'token'
             ? `Input of down_proj at token ${pm.pos}, all ${(L * I).toLocaleString('en-US')} neurons. `
             : `For each neuron, its activation of largest magnitude over the ${meta.n_tokens} tokens (sign kept). `,
-          `Colour and size ∝ √(|a| / ${fmtAct(sc)}); ${fmtAct(sc)} is the 99.9th percentile of |a|, ${basis}, so stepping tokens keeps one scale. Largest |a| in the run: ${fmtAct(s.max)}.`));
+          pm.scope === 'token'
+            ? `Colour and size ∝ √(|a| / ${fmtAct(sc)}); ${fmtAct(sc)} is the 99.9th percentile of |a|, ${basis}, so stepping tokens keeps one scale. Largest |a| in the run: ${fmtAct(s.max)}.`
+            : `Colour and size ∝ √(|a| / ${fmtAct(sc)}); ${fmtAct(sc)} is the 99.9th percentile of these ${(L * I).toLocaleString('en-US')} peaks. This is not the scale of “This token” (${fmtAct(s.p999)}): peaks are the tail of every neuron, and on that scale the upper storeys would all be at the top. Largest |a| in the run: ${fmtAct(s.max)}.`));
       }
       legBody.append(el('div', { class: 'legend-desc' }, tagStruct(), 'Where a neuron sits (radius, angle, height) is still its weight statistics, not its activation. The density slider subsamples weak neurons; strong ones are always drawn. Heads are grey in this lens (see Attention).'));
     } else if (pm.lens === 'attn') {
@@ -1387,17 +1455,25 @@ export function boot(host) {
   async function setScope(id) {
     if (!SCOPES.some((s) => s[0] === id) || id === pm.scope) return;
     if (!pm.meta) { pm.scope = id; refresh(); return; }
-    const seq = ++pm.seq, at = pm.pos;
+    // Its own counter: a scope change never cancels a token read that is in flight (and the other way round).
+    const sseq = ++pm.scopeSeq, at = pm.pos;
     try {
       const arr = await fetchActs(id, at);
-      if (seq !== pm.seq) return;
+      if (sseq !== pm.scopeSeq) return;
       pm.scope = id;                                     // only once its data is here: label and field change together
+      if (pm.pending != null || pm.pos !== at || !pm.info) {
+        // a token read started or finished meanwhile with the old scope: read that token again in the new one
+        refresh();
+        await selectToken(pm.pending ?? pm.pos, false);
+        return;
+      }
       applyActs(arr, id, at);
+      clearError('read');
     } catch (err) {
-      if (seq !== pm.seq) return;
+      if (sseq !== pm.scopeSeq) return;
       const d = describeError(err);
       if (d.status === 410) { staleRun(); return; }
-      setStatus(`Could not read activations: ${d.text}. Still showing “${SCOPES.find((s) => s[0] === pm.scope)[1]}”.`, true);
+      setStatus(`Could not read activations: ${d.text}. Still showing “${SCOPES.find((s) => s[0] === pm.scope)[1]}”.`, true, 'read');
     }
     refresh();
   }
@@ -1418,7 +1494,10 @@ export function boot(host) {
       const sel = host.state.selected;
       pm.entrySel = sel ? { ...sel } : null;
       pm.selKey = '';
-      if (pm.meta && host.timeline) host.timeline.pause();          // a run is on show: its positions must not morph away
+      if (pm.meta && host.timeline) {                               // a run is on show: its positions must not morph away
+        if (!pm.savedTimeline) pm.savedTimeline = host.timeline.save();   // so that Exit resumes playback
+        host.timeline.pause();
+      }
       loadStatus();
       pm.statusTimer = setInterval(() => { if (!pm.busy && !pm.status) loadStatus(); }, 5000);
       renderStrip();

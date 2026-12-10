@@ -166,6 +166,9 @@ const fail = {};                         // route name -> HTTP status, or 'netwo
 let holdRun = null;                      // when set, the POST waits for this promise
 let runSeq = 0;
 const calls = [];
+const urls = [];
+const gate = {};                         // route name -> promise the answer waits for (a slow server)
+let snapDelay = 0, snapCalls = 0;        // the page's setSnapshot really awaits when snapDelay > 0
 const resp = (status, bodyValue) => ({ ok: status >= 200 && status < 300, status, json: async () => bodyValue, arrayBuffer: async () => bodyValue, text: async () => '' });
 const half = (n) => new ArrayBuffer(n * 2);
 function makeMeta() {
@@ -197,6 +200,8 @@ globalThis.fetch = async (url, opts = {}) => {
   const method = opts.method || 'GET';
   const name = url.split('?')[0].replace('/api/prompt/', '');
   calls.push(`${method} ${name}`);
+  urls.push(url);
+  if (gate[name]) await gate[name];
   if (fail[name] === 'network') throw new TypeError('fetch failed');
   if (fail[name]) return resp(fail[name], { error: `stub ${fail[name]}` });
   if (name === 'status') return resp(200, { available: true, checkpoints: [{ name: 'ck', global_tokens: 1e9, val_loss: 1.2 }], limits: { threads: 4, precision: 'bf16', max_prompt_tokens: 512, idle_unload_s: 300 }, loaded: null });
@@ -215,7 +220,12 @@ globalThis.window = {
   addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn); },
   __orreryCam: {
     snapshots: () => state.index,
-    setSnapshot: async (id) => { state.scrubT = state.index.findIndex((e) => e.id === id); state.playing = false; return { id }; },
+    setSnapshot: async (id) => {
+      snapCalls++;
+      if (snapDelay) await new Promise((r) => setTimeout(r, snapDelay));
+      state.scrubT = state.index.findIndex((e) => e.id === id); state.playing = false;
+      return { id };
+    },
   },
 };
 const frames = [];
@@ -280,6 +290,8 @@ test('a run moves the timeline to its checkpoint; Exit puts the timeline and the
   const chips = byId('pm-strip').querySelectorAll('.pm-tok');
   assert.deepEqual(chips.map((c) => c.textContent), ['def', '␣', '·f'], 'a lone space is drawn as ␣');
   assert.equal(pp.state().pos, 2);
+  assert.equal(document.activeElement.dataset.i, '2', 'after a run the focus is on the selected chip');
+  assert.equal(byId('pm-hint').textContent, 'Ctrl+Enter runs · Tab indents · Esc then Tab leaves the box');
   // the note follows the timeline: stepping away from the checkpoint is reported on the next frame
   state.scrubT = 1;
   frames[frames.length - 1]();
@@ -297,10 +309,14 @@ test('a run moves the timeline to its checkpoint; Exit puts the timeline and the
   assert.equal(state.scrubT, 1);
   assert.deepEqual(log.selected, [null]);
   assert.equal(state.selected, null);
-  pp.open();                                               // the run is still on show: Morph is paused, nothing else moves
+  assert.equal(state.playing, true);
+  pp.open();                                               // the run is still on show: Morph is paused while it is
   assert.equal(log.paused, 1);
+  assert.equal(state.playing, false);
   pp.close();
-  assert.equal(log.restored.length, 1, 'nothing was moved this time, so nothing is restored');
+  assert.equal(log.restored.length, 2);
+  assert.equal(state.playing, true, 'playback resumes on Exit');
+  assert.equal(state.scrubT, 1);
 });
 
 test('B2: heads are grey in the Activations lens and entropy-coloured in Attention, and the legend says so', async () => {
@@ -348,6 +364,9 @@ test('B1: a failed token read keeps the old token selected and labelled', async 
   delete fail.acts;
   await pp.setScope('mean');
   assert.equal(pp.state().scope, 'mean');
+  assert.match(pp.state().status, /^3 tokens · forward/, 'a read that works again replaces the stale red line');
+  assert.equal(byId('pm-status').getAttribute('role'), 'status');
+  assert.equal(byId('pm-status').classList.contains('err'), false);
   await pp.setScope('token');
   pp.close();
 });
@@ -412,9 +431,16 @@ test('an unreachable server and a 503 read differently, never overwrite the run 
   // a run that cannot reach the server says so and leaves Run usable
   fail.run = 'network';
   pp.setText('x');
+  let answer;
+  gate.status = new Promise((r) => { answer = r; });
   await pp.run();
-  await flush();
   assert.match(pp.state().status, /Run failed: cannot reach the viewer server \(network error\)\. Nothing ran\./);
+  assert.equal(byId('pm-status').classList.contains('err'), true);
+  answer();
+  delete gate.status;
+  await flush();
+  assert.equal(pp.state().status, 'The server answers again. The last run did not go through: run again.', 'the stale red line is replaced');
+  assert.equal(byId('pm-status').classList.contains('err'), false);
   assert.equal(byId('pm-run').disabled, false);
   delete fail.run;
   pp.close();
@@ -461,5 +487,123 @@ test('a truncated run says so on its own line and in the strip heading', async (
   assert.equal(byId('pm-trunc').classList.contains('pm-warn'), true);
   assert.match(byId('pm-strip').textContent, /^TRUNCATED to 3 of 900 tokens · document 0/);
   assert.doesNotMatch(pp.state().status, /TRUNCATED/);
+  pp.close();
+});
+
+const pressedChips = () => byId('pm-strip').querySelectorAll('.pm-tok[aria-pressed="true"]').map((b) => b.dataset.i);
+
+test('Exit while the snapshot move is still loading: the timeline ends where the user had it', async () => {
+  state.scrubT = 1; state.playing = true;
+  pp.open();
+  await flush();
+  const restored = log.restored.length, snaps = snapCalls;
+  snapDelay = 30;
+  const running = pp.run();
+  while (snapCalls === snaps) await new Promise((r) => setImmediate(r));       // setSnapshot is now awaiting
+  assert.equal(state.scrubT, 1, 'the move has not landed yet');
+  pp.close();                                                                   // Exit lands inside the window
+  assert.equal(log.restored.length, restored + 1, 'Exit found what to put back');
+  await running;
+  await flush();
+  snapDelay = 0;
+  assert.equal(log.restored.length, restored + 2, 'the move that landed after Exit was undone');
+  assert.equal(state.scrubT, 1);
+  assert.equal(state.playing, true);
+});
+
+test('B1 race: the highlight moves at once, the selection only when its data arrives', async () => {
+  pp.open();
+  await flush();
+  await pp.selectToken(2);
+  let release;
+  gate.token = new Promise((r) => { release = r; });
+  const reading = pp.selectToken(0);
+  await flush();
+  assert.equal(pp.state().pos, 2, 'the data on screen is still token 2');
+  assert.deepEqual(pressedChips(), ['0'], 'the chip being read is highlighted');
+  assert.match(textOf(), /Selected: token 2 /);
+  fail.token = 500;                                       // the slow read fails
+  release();
+  delete gate.token;
+  await reading;
+  delete fail.token;
+  assert.equal(pp.state().pos, 2);
+  assert.deepEqual(pressedChips(), ['2']);
+  assert.match(pp.state().status, /Could not read token 0: stub 500\. Still showing token 2\./);
+  assert.match(textOf(), /Selected: token 2 /);
+  // a slow read that is superseded never lands
+  gate.token = new Promise((r) => { release = r; });
+  const slow = pp.selectToken(0);
+  await flush();
+  delete gate.token;
+  await pp.selectToken(1);
+  release();
+  await slow;
+  await flush();
+  assert.equal(pp.state().pos, 1);
+  assert.deepEqual(pressedChips(), ['1']);
+  assert.match(pp.state().status, /^3 tokens · forward/, 'the next successful read clears the red line');
+  assert.equal(byId('pm-status').getAttribute('role'), 'status');
+  pp.close();
+});
+
+test('B1 race: a scope change and a token read in flight never leave one labelled as the other', async () => {
+  pp.open();
+  await flush();
+  const act = materials[0].uniforms;
+  // 1. the token read is slow, the scope changes meanwhile: the read is issued again in the new scope
+  let release;
+  gate.token = new Promise((r) => { release = r; });
+  const reading = pp.selectToken(0);
+  await flush();
+  const scoping = pp.setScope('peak');
+  await flush();
+  assert.equal(pp.state().scope, 'peak');
+  assert.equal(pp.state().pos, 1, 'token 0 has not arrived yet');
+  release();
+  delete gate.token;
+  await Promise.all([reading, scoping]);
+  await flush();
+  assert.equal(pp.state().pos, 0);
+  assert.equal(pp.state().scope, 'peak');
+  assert.deepEqual(pressedChips(), ['0']);
+  assert.match(urls.filter((u) => u.includes('/acts')).pop(), /scope=peak/);
+  assert.ok(act.uSizeK.value < 1 && act.uAlphaK.value < 1, 'Max over prompt draws smaller, fainter points');
+  assert.equal(act.uSigned.value, 1);
+  // 2. the scope read is slow, a token is selected meanwhile: it is not cancelled, and ends in the new scope
+  gate.acts = new Promise((r) => { release = r; });
+  const scoping2 = pp.setScope('mean');
+  await flush();
+  assert.equal(pp.state().scope, 'peak', 'the toggle waits for its data');
+  await pp.selectToken(2);                                // peak activations are already here: commits at once
+  assert.equal(pp.state().pos, 2, 'the scope change did not cancel the selection');
+  release();
+  delete gate.acts;
+  await scoping2;
+  await flush();
+  assert.equal(pp.state().pos, 2);
+  assert.equal(pp.state().scope, 'mean');
+  assert.equal(act.uSigned.value, 0, 'the field is drawn as the mean');
+  assert.equal(act.uSizeK.value, 1);
+  assert.match(urls.filter((u) => u.includes('/acts')).pop(), /scope=mean/);
+  assert.equal(byId('pm-status').classList.contains('err'), false);
+  await pp.setScope('token');
+  pp.close();
+});
+
+test('after a run the two read-once paragraphs fold to a summary line; a warning opens them', async () => {
+  pp.open();
+  await flush();
+  const folds = body.querySelectorAll('details');
+  assert.equal(folds.length, 2);
+  assert.equal(folds[0].open, false, 'server limits are folded once a run is shown');
+  assert.equal(folds[1].open, false);
+  assert.match(folds[1].textContent, /^Mask: intra-document, 1 document · checked/);
+  fail.status = 503;
+  pp.close();
+  pp.open();
+  await flush();
+  assert.equal(body.querySelectorAll('details')[0].open, true, 'a warning is never folded away');
+  delete fail.status;
   pp.close();
 });

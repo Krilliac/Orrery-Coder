@@ -107,12 +107,13 @@ def _trunk(model: torch.nn.Module) -> list[torch.nn.Module]:
     cfg = model.config
     # One pass through the stack is what the tower draws and what the hooks index by layer. A recursive trunk, U-Net
     # skips or an adaptive loop run blocks more than once or mix streams, so a per-layer picture would be wrong.
-    if int(getattr(cfg, "num_recursions", 1) or 1) > 1:
-        raise PromptError(f"num_recursions={cfg.num_recursions}: prompt mode supports a single pass through the layers only", 422)
-    if getattr(cfg, "unet_skips", False) or getattr(core, "unet_skip_gates", None) is not None:
-        raise PromptError("unet_skips is on: prompt mode supports a plain layer stack only", 422)
-    if getattr(core, "adaptive_loop", None) is not None:
-        raise PromptError("the adaptive loop is on: prompt mode supports a single pass through the layers only", 422)
+    # The model keeps the list of such features itself (split_blockers). resid_dropout is on that list only because
+    # of RNG streams across devices; trace() runs in eval mode, where dropout does nothing, so it is not a reason here.
+    blockers = [b for b in core.split_blockers() if not b.startswith("resid_dropout")]
+    if getattr(cfg, "unet_skips", False) and "unet_skips" not in blockers:
+        blockers.append("unet_skips")
+    if blockers:
+        raise PromptError(f"prompt mode supports one plain pass through the layers only; this model has: {', '.join(blockers)}", 422)
     blocks = [*core.prelude, *core.trunk, *core.coda]
     for i, block in enumerate(blocks):
         if getattr(block, "layer_type", None) != "gqa":
