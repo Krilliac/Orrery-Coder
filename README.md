@@ -153,11 +153,10 @@ of how the concepts relate.
 | [`orrery-zero/`](orrery-zero/PHASE1-RESULTS.md) | The from-scratch track: [`ops/`](orrery-zero/ops/README.md) (viewers, exporter, relay tools), [`hf_cloud/`](orrery-zero/hf_cloud/SETUP.md) (HF Jobs trainer and launcher), `factory/` (corpus builders, decontamination audits, tokenizer tools), `ladder/` (ablation runner), `eval/` (evaluation harnesses, quantisation gate), [`tooluse/`](orrery-zero/tooluse/README.md), [`exec_isolation/`](orrery-zero/exec_isolation/README.md) | current |
 | [`docs/`](docs/) | This documentation, the [speed-up and HF playbook](docs/SPEEDUP-AND-HF-PLAYBOOK.md), [update-aware reasoning](docs/UPDATE-AWARE-REASONING.md), media, and [`research/`](docs/research/README.md) | current; `research/` is historical |
 | `checkpoints/` | Configs, tokenizers and weight manifests of the earlier released checkpoints | historical releases |
-| `releases/`, `orrery-round*/`, `training-round*/`, `model-round04/`, `repair-round*/`, `compute-*05/`, `experiments/`, `archive/` | Per-round experiment protocols, results and receipts | historical records |
+| `orrery-round11/`, `orrery-round12/`, `orrery-round13/` | Only the frozen evaluation sets, decontamination helpers and ablation baseline that the live decontamination and ablation code reads | data for live tooling |
 | `chat.py`, `fetch_weights.py` | Chat CLI and release downloader for the earlier checkpoints | current for those checkpoints |
 | `tests/` | Root tests for the downloader and `trust_remote_code` opt-in | current |
 | [`notices/`](notices/) | Third-party licences and attributions | current |
-| `source_pack/` | Tooling to prepare and publish a source pack | tooling |
 
 Run directories (checkpoints, logs, snapshots, launch scripts of the live run) are kept outside the
 repository; the tools take them as `--run-dir` or `$ORRERY_RUN_DIR`.
@@ -197,8 +196,7 @@ tests skip on the CPU. The viewer tests also need `node`.
 | [docs/research/](docs/research/README.md) | Research notes: historical snapshot predating `zero-core-1b-gqa` |
 | [EVALUATION.md](EVALUATION.md), [HARDWARE.md](HARDWARE.md), [PRECISION.md](PRECISION.md), [DATA_SOURCES.md](DATA_SOURCES.md) | Earlier released checkpoints: evaluations, resource use, INT4 inference, data sources |
 | [FOUNDATION_PROVENANCE.md](FOUNDATION_PROVENANCE.md) | Data provenance of the foundation / 3B-family track |
-| [SOURCE_MAP.md](SOURCE_MAP.md) · [SECURITY-FIX-VERIFICATION.md](SECURITY-FIX-VERIFICATION.md) | Source lineage · security fix rounds |
-| Round reports | [Round 13 & Orrery-v3](releases/dense-1b-round13/README.md) ([metrics](orrery-round13/RESULTS.md)) · [Round 12 & Orrery-Delta](releases/dense-1b-round12/README.md) ([metrics](orrery-round12/RESULTS.md)) · [dense 1B round 11](releases/dense-1b-round11/README.md) |
+| Project history | Earlier experimental rounds were removed from the tree; they remain in git history before commit `8057802` |
 
 ---
 
@@ -207,16 +205,9 @@ tests skip on the CPU. The viewer tests also need `node`.
 This section describes three checkpoints published earlier as GitHub Release assets. They are
 separate from `zero-core-1b-gqa` and use a different tokenizer, data lineage and architecture.
 
-Earlier experiment rounds are reported separately. The
-[Round 13 & Orrery-v3 report](releases/dense-1b-round13/README.md) ([full metrics](orrery-round13/RESULTS.md))
-documents decontaminated `Orrery-Delta v2` (`orrery-delta-v2-1b`, `1,019,762,311` total /
-`1,011,374,727` active params, `+50%` blind `f03_humaneval_64` to `6/64`, `1/24` blind `f03_mbpp_24`,
-`3/3 True` CPU+WASI audits, F16 GGUF `0.02223` logit diff), the 5-pillar `Orrery-v3` architecture
-([`orrery/v3_core.py`](orrery/v3_core.py), `orrery-v3-1b`, `1,072,372,367` total / `1,063,984,783`
-active params), Node1 RX 9060 XT `3:1` hybrid + `16k` KV/state scaling results, and the `Orrery-Zero`
-100%-from-scratch WASI factory + fused WY kernel roadmap. See also the
-[Round 12 & Orrery-Delta report](releases/dense-1b-round12/README.md) ([full metrics](orrery-round12/RESULTS.md))
-and the [dense 1B round-eleven report](releases/dense-1b-round11/README.md).
+**Project history.** Earlier experimental rounds (the Round 11 to 13 dense-1B reports and
+Orrery-Delta / Orrery-v3 experiments, repair and training rounds, and release manifests) were
+removed from the tree. They remain in git history before commit `8057802`.
 
 The released checkpoints are small, experimental native PyTorch coding checkpoints, published for
 reproducible inference and further research. They generate code and structured tool actions, but their
@@ -249,8 +240,8 @@ Use a Python 3.12 environment and install the repository dependencies:
 python -m pip install -r requirements.txt
 ```
 
-Install GitHub CLI and authenticate an account that can access this private
-repository and its release assets. If needed, run `gh auth login`, then:
+Install GitHub CLI and sign in with `gh auth login` (the downloader drives
+`gh release download`), then:
 
 ```console
 python fetch_weights.py dense-214m
