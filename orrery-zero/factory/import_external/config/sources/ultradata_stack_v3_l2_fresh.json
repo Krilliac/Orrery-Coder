@@ -1,0 +1,40 @@
+{
+  "attribution_text": "UltraData-Stack-v3-L2, derived from The Stack v3 sources; ODC-By 1.0 with per-file licences. Permissive files only (2024+ window).",
+  "author": "unverified",
+  "dataset_id": "UltraData-Stack-v3-L2",
+  "dataset_licence": "odc-by-1.0",
+  "date_policy": {
+    "allow_undated": false,
+    "mode": "window",
+    "not_before": "2024-01-01"
+  },
+  "decon_blocklist_file": "recent_code_blocklist.json",
+  "excluded_configs": [],
+  "exercise_profile": "drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema"
+  ],
+  "family": "human_model_selected",
+  "generator": "none",
+  "languages": "canonical_minus_markdown",
+  "licence_allow": [
+    "permissive"
+  ],
+  "licence_url": "https://opendatacommons.org/licenses/by/1-0/",
+  "name": "ultradata_stack_v3_l2_fresh",
+  "parse_overrides": {},
+  "pointer_source": false,
+  "priority": 45,
+  "provenance": "human_model_selected",
+  "revision": null,
+  "selector": "quality_score / algo_rel_score (provenance only)",
+  "title": "UltraData-Stack-v3-L2 (fresh, 2024+)",
+  "unverified_fields": [
+    "owner decision 2026-12-10 (Nathan, chat: 'Allow recent code'): window date policy replaces the 2022-06-01 cutoff for this source only",
+    "dataset_id: organisation prefix not verified",
+    "author: not verified",
+    "licence_url: dataset licence not read from the card",
+    "source_meta.file_meta.file_timestamp: reliability and the share of files dated 2024+ not verified on the real data"
+  ]
+}

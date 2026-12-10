@@ -40,7 +40,9 @@ class UltraDataStackV3L2Adapter:
     name = "ultradata_stack_v3_l2"
     path_blocklist: tuple[tuple[str, str], ...] = ()
 
-    def __init__(self, input_dir: Path):
+    def __init__(self, input_dir: Path, *, name: Optional[str] = None):
+        if name:  # a second source config (the Stage 2 fresh variant) reuses this adapter under its own source name
+            self.name = name
         self.dir = Path(input_dir)
         self.algorithm: Optional[str] = None
 
