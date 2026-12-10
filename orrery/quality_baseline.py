@@ -1,0 +1,1458 @@
+"""Reproducible quality baseline + frozen-anchor runner for HF-format Orrery checkpoints (review F05 / F06).
+
+One JSON + one markdown receipt per checkpoint, built only from existing Orrery evaluators:
+
+* **Frozen anchor BPB** (F06). ``build-anchor`` selects one immutable slice of the shard set's per-language held-out
+  files (each file pinned by the shard manifest's sha256; a seeded, file-order-independent selection) and writes
+  ``anchor_docs.jsonl`` + ``anchor_manifest.json`` (content hash). ``run`` re-verifies that hash, encodes every document
+  exactly as the shard builder does (``<|file_sep|>`` id + literal ``{path}\\n{code}`` + ``<eos>``, no BOS), packs each
+  language into rows of ``--seq-len`` tokens (the trailing partial row is dropped and counted) and scores them with the
+  trainer's own fixed-batch validation, ``orrery.train_lm.evaluate_val``: token-weighted CE, ``packed_doc_mask`` for an
+  ``intra_doc_mask`` model, scored bytes from the byte-length table over exactly the scored targets. The same slice is
+  used for every checkpoint; ``--replay N`` scores it N times on one loaded checkpoint to measure eval variability, and
+  ``snr.compute_snr`` turns replays of >= 2 checkpoints into an equal-artifact signal/noise table.
+* **Frozen pass@1 suite** (F05). Greedy, one sample per problem: HumanEval+ and MBPP+ (EvalPlus exports registered in
+  ``eval_registry.json``, sha256-checked against the committed ``public_eval_manifest.json`` with ``decon``'s own
+  check), MultiPL-E HumanEval C++ / C# (same registry export) and the repo's Bash / PowerShell hand suites. Prompts use
+  the trained document framing ``<|file_sep|>{path}\\n{code}`` (``encode_document_prompt``: literal encoding, no special
+  tokens added, no chat format). Programs are assembled with the E1 harness (Python) or ``run_multilang_eval`` (other
+  languages) and executed through ``run_multilang_eval.run_sample`` -> ``executors.run_program``: an isolation backend
+  (``--isolation``) or explicit ``--allow-unsandboxed-exec``; never anything else. Per suite: pass@1 with a Wilson
+  interval over an explicit denominator (over-window, infra and toolchain-skipped problems stay in it as failures),
+  parse/compile success where measurable, gold-span BPB (``likelihood_code_eval.score_gold_items``), repetition and
+  output-limit rates, EOS/stop behaviour, and canonical / negative controls (references must pass, a deliberate wrong
+  answer must fail). A language whose toolchain is unavailable is reported ``UNMEASURED`` with the reason, never 0.
+* **Identity**: sha256 of weights / config / tokenizer / code files, anchor and eval dataset hashes, source commit and
+  dirty flag, dtype / device / numeric mode, the command and per-phase timings.
+
+Generation budget (F07 semantics, implemented here, ``run_multilang_eval`` is unchanged): the evaluated window
+``--window`` (default 2048, the trained context) is separate from the config's ``max_position_embeddings``; the budget is
+``min(max_new_tokens, window - prompt_len)``; a prompt that leaves no room is ``over_window`` (not generated, counted
+as a failure in the denominator and reported separately).
+
+Usage (placeholders, no real paths):
+    python -m orrery.quality_baseline build-anchor --shard-manifest <SHARDS>/manifest.json --out <ANCHOR_DIR>
+    python -m orrery.quality_baseline run --anchor <ANCHOR_DIR> --checkpoints <CKPT_A> <CKPT_B> --out-dir <OUT> --quick \\
+        --allow-unsandboxed-exec --device cpu
+    python -m orrery.quality_baseline run ... --plan          (time one anchor row + a short decode, print estimates)
+    python -m orrery.quality_baseline run ... --parts anchor --replay 3
+
+Ownership / threading: single-threaded except program execution, which runs in a ``ThreadPoolExecutor`` exactly like
+``run_multilang_eval.evaluate_language`` (``--workers``; forced to 1 under an isolation backend). The tokenizer is only
+used from the main thread (``encode_literal_batch`` toggles shared backend state). Each checkpoint's model is loaded,
+used and released before the next one is loaded. Nothing is written outside ``--out`` / ``--out-dir``; checkpoints and
+data are only read.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import gc
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_EVAL_DIR = REPO_ROOT / "orrery-zero" / "eval"
+_MULTILANG_DIR = _EVAL_DIR / "multilang"
+_FACTORY_DIR = REPO_ROOT / "orrery-zero" / "factory"
+for _p in (str(_FACTORY_DIR), str(_MULTILANG_DIR), str(_EVAL_DIR), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import likelihood_code_eval as LC  # noqa: E402
+import run_multilang_eval as RM  # noqa: E402
+import snr as SNR  # noqa: E402
+from import_external import decon as DECON  # noqa: E402
+from orrery import formats  # noqa: E402
+from orrery.artifact_paths import portable_path, portable_value  # noqa: E402
+from orrery.bpb import bpb as bits_per_byte  # noqa: E402
+from orrery.document_prompts import (  # noqa: E402
+    document_prompt_body,
+    encode_document_prompt,
+    encode_literal_batch,
+    resolve_checkpoint_doc_start,
+)
+
+SCHEMA = "orrery-quality-baseline-v1"
+ANCHOR_SCHEMA = "orrery-quality-anchor-v1"
+ANCHOR_DOCS = "anchor_docs.jsonl"
+ANCHOR_MANIFEST = "anchor_manifest.json"
+DEFAULT_SEQ_LEN = 2048
+DEFAULT_WINDOW = 2048
+DEFAULT_MAX_NEW_TOKENS = 384
+DEFAULT_CHARS_PER_LANGUAGE = 65536
+DEFAULT_MAX_DOC_CHARS = 32768
+DEFAULT_ANCHOR_SEED = 0
+REGISTRY_PATH = _FACTORY_DIR / "import_external" / "config" / "eval_registry.json"
+
+# Repetition: share of repeated token 4-grams in the raw generated ids; a sample is "repetitive" from REP_FLAG on, once
+# it has at least REP_MIN_TOKENS tokens (short completions cannot repeat meaningfully).
+REP_N = 4
+REP_FLAG = 0.5
+REP_MIN_TOKENS = 32
+
+# Deliberate wrong answers for the negative control: they compile/parse where the language allows, then must fail.
+_NEGATIVE_BODY = {
+    "cpp": "    return {};",
+    "cs": "        return default;",
+    "sh": "    echo __orrery_wrong_answer__",
+    "ps1": "    return '__orrery_wrong_answer__'",
+}
+
+# name -> spec. ``quick`` is the problem count of the fixed quick subset (the first N problems in dataset order).
+SUITES: dict[str, dict[str, Any]] = {
+    "humaneval_plus": {"language": "python", "exec_lang": "py", "root": "evalsets", "set": "humaneval_plus",
+                       "rel": "humaneval_plus/problems.jsonl", "quick": 20},
+    "mbpp_plus": {"language": "python", "exec_lang": "py", "root": "evalsets", "set": "mbpp_plus",
+                  "rel": "mbpp_plus/problems.jsonl", "quick": 20},
+    "multipl_e_cpp": {"language": "cpp", "exec_lang": "cpp", "root": "evalsets", "set": "multipl_e",
+                      "rel": "multipl_e/problems.jsonl", "filter_language": "cpp", "quick": 10},
+    "multipl_e_cs": {"language": "csharp", "exec_lang": "cs", "root": "evalsets", "set": "multipl_e",
+                     "rel": "multipl_e/problems.jsonl", "filter_language": "cs", "quick": 10},
+    "bash_suite": {"language": "bash", "exec_lang": "sh", "root": "repo",
+                   "rel": "orrery-zero/eval/multilang/bash_suite.jsonl", "quick": 10},
+    "powershell_suite": {"language": "powershell", "exec_lang": "ps1", "root": "repo",
+                         "rel": "orrery-zero/eval/multilang/powershell_suite.jsonl", "quick": 10},
+}
+PRESETS: dict[str, dict[str, Any]] = {
+    "quick": {"anchor_rows_per_language": 2, "suite_limit": {k: v["quick"] for k, v in SUITES.items()}},
+    "full": {"anchor_rows_per_language": None, "suite_limit": {k: None for k in SUITES}},
+}
+PARTS = ("anchor", "pass1", "gold", "controls")
+
+
+class BaselineError(RuntimeError):
+    """A condition that would make a receipt untrustworthy (hash mismatch, wrong framing, unusable input)."""
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# small helpers
+# ----------------------------------------------------------------------------------------------------------------------
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    return RM.sha256_file(Path(path))
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def path_label(path: Path | str) -> str:
+    """Portable label of a local path (the repo's convention: no user paths in receipts)."""
+    return portable_path(str(path), REPO_ROOT)
+
+
+def _peak_rss_bytes() -> int:
+    from audit_v4_corpus_gates import peak_rss_bytes
+
+    return int(peak_rss_bytes())
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with Path(path).open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def source_commit() -> dict[str, Any]:
+    """HEAD of this checkout and whether tracked files differ from it (None when git is unavailable)."""
+    def git(*argv: str) -> Optional[str]:
+        try:
+            out = subprocess.run(["git", "-C", str(REPO_ROOT), *argv], capture_output=True, text=True, timeout=30,
+                                 stdin=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout.strip() if out.returncode == 0 else None
+
+    head = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {"commit": head, "dirty": None if status is None else bool(status)}
+
+
+def portable_argv(argv: Sequence[str]) -> list[str]:
+    out = []
+    for arg in argv:
+        if len(arg) > 2 and (re.match(r"^[A-Za-z]:[\\/]", arg) or arg.startswith("/")):
+            out.append(path_label(arg))
+        else:
+            out.append(arg)
+    return out
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# frozen anchor: build
+# ----------------------------------------------------------------------------------------------------------------------
+def _selection_key(seed: int, lang: str, doc_id: str) -> str:
+    return sha256_bytes(f"{int(seed)}\0{lang}\0{doc_id}".encode("utf-8"))
+
+
+def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Sequence[str]] = None,
+                 chars_per_language: int = DEFAULT_CHARS_PER_LANGUAGE, max_doc_chars: int = DEFAULT_MAX_DOC_CHARS,
+                 seed: int = DEFAULT_ANCHOR_SEED) -> dict[str, Any]:
+    """Select the anchor slice from the shard set's pinned per-language held-out files and write it to ``out_dir``.
+
+    Every held-out file must hash to the shard manifest's ``heldout_files_sha256``. Per language, documents with text of
+    1..``max_doc_chars`` characters are ordered by ``sha256(seed, lang, sha1)`` (independent of file order) and taken until
+    their text reaches ``chars_per_language`` characters. An existing anchor in ``out_dir`` is never overwritten: an
+    identical rebuild returns it, a different one raises.
+    """
+    if chars_per_language < 1 or max_doc_chars < 1:
+        raise ValueError("chars_per_language and max_doc_chars must be >= 1")
+    shard_manifest = Path(shard_manifest)
+    manifest = json.loads(shard_manifest.read_text(encoding="utf-8"))
+    heldout = manifest.get("heldout_files") or {}
+    heldout_sha = manifest.get("heldout_files_sha256") or {}
+    available = list(manifest.get("languages") or [])
+    langs = sorted(languages) if languages else sorted(available)
+    if not langs:
+        raise BaselineError(f"{shard_manifest}: no languages")
+    unknown = [lang for lang in langs if lang not in available]
+    if unknown:
+        raise BaselineError(f"languages not in the shard manifest: {unknown}")
+    if not str(manifest.get("document_format", "")).startswith(formats.FILE_SEP):
+        raise BaselineError(f"{shard_manifest}: document_format {manifest.get('document_format')!r} is not the file_sep format")
+
+    lines: list[str] = []
+    per_language: dict[str, Any] = {}
+    for lang in langs:
+        fname = heldout.get(f"heldout_{lang}.jsonl")
+        if not fname:
+            raise BaselineError(f"{shard_manifest}: no held-out file for {lang}")
+        src = shard_manifest.parent / fname
+        want = heldout_sha.get(fname)
+        got = sha256_file(src)
+        if not want or got != want:
+            raise BaselineError(f"{fname}: sha256 {got} does not match the shard manifest ({want})")
+        candidates: list[tuple[str, int, dict[str, Any]]] = []
+        too_long = 0
+        empty = 0
+        with src.open("r", encoding="utf-8") as handle:
+            for index, line in enumerate(handle):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                text = row.get("text")
+                if not isinstance(text, str) or not text:
+                    empty += 1
+                    continue
+                if len(text) > max_doc_chars:
+                    too_long += 1
+                    continue
+                doc_id = str(row.get("sha1") or sha256_bytes(text.encode("utf-8")))
+                candidates.append((_selection_key(seed, lang, doc_id), index, row))
+        candidates.sort(key=lambda c: (c[0], c[1]))
+        chars = 0
+        n_bytes = 0
+        taken = 0
+        for _key, index, row in candidates:
+            if chars >= chars_per_language:
+                break
+            path = row.get("path") or ""
+            if not isinstance(path, str):
+                raise BaselineError(f"{fname} line {index}: path is not a string")
+            doc = {"lang": lang, "path": path, "text": row["text"], "sha1": row.get("sha1"), "repo": row.get("repo"),
+                   "license": row.get("license"), "source_file": fname, "source_line": index}
+            lines.append(json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+            chars += len(row["text"])
+            n_bytes += len(row["text"].encode("utf-8"))
+            taken += 1
+        if taken == 0:
+            raise BaselineError(f"{lang}: no held-out document of 1..{max_doc_chars} characters")
+        per_language[lang] = {"docs": taken, "chars": chars, "text_utf8_bytes": n_bytes, "candidates": len(candidates),
+                              "skipped_too_long": too_long, "skipped_empty": empty, "source_file": fname,
+                              "source_sha256": got}
+    docs_text = "\n".join(lines) + "\n"
+    docs_sha = sha256_bytes(docs_text.encode("utf-8"))
+    anchor_manifest = {
+        "schema": ANCHOR_SCHEMA,
+        "anchor_id": docs_sha[:16],
+        "docs_file": ANCHOR_DOCS,
+        "docs_sha256": docs_sha,
+        "n_docs": len(lines),
+        "per_language": per_language,
+        "selection": {
+            "rule": "per language: held-out docs with 1..max_doc_chars characters, ordered by "
+                    "sha256(f'{seed}\\0{lang}\\0{sha1}'), taken until chars_per_language characters",
+            "seed": int(seed), "chars_per_language": int(chars_per_language), "max_doc_chars": int(max_doc_chars),
+            "languages": langs,
+        },
+        "source": {
+            "shard_manifest_sha256": sha256_file(shard_manifest),
+            "dataset": manifest.get("dataset"), "format": manifest.get("format"),
+            "generation": manifest.get("generation"), "document_format": manifest.get("document_format"),
+            "file_sep_token_id": manifest.get("file_sep_token_id"), "eos_token_id": manifest.get("eos_token_id"),
+            "tokenizer_json_sha256": manifest.get("tokenizer_json_sha256"),
+            "heldout_repo_list_sha256": manifest.get("heldout_repo_list_sha256"),
+            "split_manifest_sha256": manifest.get("split_manifest_sha256"),
+        },
+    }
+    out_dir = Path(out_dir)
+    existing = out_dir / ANCHOR_MANIFEST
+    if existing.is_file():
+        old = json.loads(existing.read_text(encoding="utf-8"))
+        if old.get("docs_sha256") != docs_sha:
+            raise BaselineError(f"{out_dir} already holds a different anchor ({old.get('docs_sha256')}); anchors are "
+                                "immutable: choose a new directory")
+        load_anchor(out_dir)  # the existing files must still verify
+        return old
+    _write_text_atomic(out_dir / ANCHOR_DOCS, docs_text)
+    _write_text_atomic(existing, json.dumps(anchor_manifest, indent=2, sort_keys=True) + "\n")
+    return anchor_manifest
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# frozen anchor: load, pack, score
+# ----------------------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Anchor:
+    manifest: dict[str, Any]
+    manifest_sha256: str
+    docs: tuple[dict[str, Any], ...]
+
+
+def load_anchor(anchor_dir: Path) -> Anchor:
+    """Read an anchor and verify the documents file against the manifest's content hash (fails closed)."""
+    anchor_dir = Path(anchor_dir)
+    mpath = anchor_dir / ANCHOR_MANIFEST
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    if manifest.get("schema") != ANCHOR_SCHEMA:
+        raise BaselineError(f"{mpath}: not an {ANCHOR_SCHEMA} manifest")
+    docs_path = anchor_dir / manifest["docs_file"]
+    got = sha256_file(docs_path)
+    if got != manifest["docs_sha256"]:
+        raise BaselineError(f"{docs_path}: sha256 {got} differs from the anchor manifest ({manifest['docs_sha256']})")
+    docs = tuple(_read_jsonl(docs_path))
+    if len(docs) != int(manifest["n_docs"]):
+        raise BaselineError(f"{docs_path}: {len(docs)} documents, manifest says {manifest['n_docs']}")
+    return Anchor(manifest, sha256_file(mpath), docs)
+
+
+def require_file_sep_framing(tok: Any, doc_start: Optional[tuple[Optional[int], str]]) -> tuple[int, str]:
+    """The trained framing: a ``<|file_sep|>`` id opener. Anything else is refused (prompts would be out of regime)."""
+    if doc_start is None or doc_start[0] is None or not str(doc_start[1]).startswith("file_sep"):
+        raise BaselineError(f"checkpoint document opener {doc_start!r} is not the <|file_sep|> id framing of the shards")
+    if tok.get_vocab().get(formats.FILE_SEP) != int(doc_start[0]):
+        raise BaselineError(f"document opener id {doc_start[0]} is not the tokenizer's {formats.FILE_SEP} id")
+    if tok.convert_tokens_to_ids(formats.EOS) != formats.EOS_ID:
+        raise BaselineError(f"tokenizer {formats.EOS} id is not {formats.EOS_ID}")
+    return int(doc_start[0]), str(doc_start[1])
+
+
+def encode_anchor_documents(tok: Any, docs: Sequence[dict[str, Any]], doc_start: tuple[int, str]) -> list[list[int]]:
+    """``[<|file_sep|>] + literal(path \\n text) + [<eos>]`` per document: the shard builder's ``encode_documents``."""
+    bodies = [document_prompt_body(d["text"], doc_start, path=d.get("path") or "") for d in docs]
+    ids = encode_literal_batch(tok, bodies)
+    return [[int(doc_start[0])] + [int(t) for t in row] + [formats.EOS_ID] for row in ids]
+
+
+def pack_anchor(tok: Any, anchor: Anchor, doc_start: tuple[int, str], *, seq_len: int,
+                languages: Optional[Sequence[str]] = None, max_rows_per_language: Optional[int] = None) -> dict[str, Any]:
+    """Per language: the token stream of its documents (anchor order) cut into rows of exactly ``seq_len`` tokens.
+
+    Rows never pad; the trailing partial row is dropped and reported (``tail_tokens_dropped``), as the trainer's
+    ``load_val_tokens`` drops the remainder of ``val.bin``. ``max_rows_per_language`` keeps a prefix of the rows (the
+    quick preset), so a quick result is always a subset of the full one.
+    """
+    import torch
+
+    if seq_len < 2:
+        raise ValueError("seq_len must be >= 2")
+    want = list(languages) if languages else list(anchor.manifest["selection"]["languages"])
+    missing = [lang for lang in want if lang not in anchor.manifest["per_language"]]
+    if missing:
+        raise BaselineError(f"languages not in the anchor: {missing}")
+    packed: dict[str, Any] = {}
+    for lang in want:
+        docs = [d for d in anchor.docs if d["lang"] == lang]
+        stream: list[int] = []
+        for ids in encode_anchor_documents(tok, docs, doc_start):
+            stream.extend(ids)
+        n_rows = len(stream) // seq_len
+        tail = len(stream) - n_rows * seq_len
+        all_rows = torch.tensor(stream[: n_rows * seq_len], dtype=torch.long).view(n_rows, seq_len)
+        rows = all_rows if max_rows_per_language is None else all_rows[: int(max_rows_per_language)]
+        packed[lang] = {
+            "rows": rows.contiguous(),
+            "docs": len(docs),
+            "stream_tokens": len(stream),
+            "rows_available": n_rows,
+            "rows_used": int(rows.shape[0]),
+            "tail_tokens_dropped": tail,
+            "token_sha256": sha256_bytes(rows.numpy().astype("<i4").tobytes()),
+        }
+    return packed
+
+
+def numeric_mode(model: Any, device: Any, intra_doc: Optional[dict[str, Any]]) -> dict[str, Any]:
+    import torch
+
+    params = {str(p.dtype).replace("torch.", "") for p in model.parameters()}
+    bf16_cpu = device.type == "cpu" and "bfloat16" in params
+    return {
+        "device_type": device.type,
+        "param_dtypes": sorted(params),
+        "autocast": "bfloat16" if (device.type == "cuda" or bf16_cpu) else "none",
+        "float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "torch_threads": int(torch.get_num_threads()),
+        "deterministic_algorithms": bool(torch.are_deterministic_algorithms_enabled()),
+        "intra_doc_backend": intra_doc,
+        "attn_implementation": getattr(getattr(model, "config", None), "_attn_implementation", None),
+    }
+
+
+def score_anchor_once(model: Any, packed: dict[str, Any], device: Any, *, batch_size: int, byte_table: Any) -> dict[str, Any]:
+    """Score every packed language with ``train_lm.evaluate_val`` (one call per batch, so per-batch NLL is kept)."""
+    from orrery import train_lm as T
+
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    started = time.perf_counter()
+    per_language: dict[str, Any] = {}
+    doc_mask_flags = set()
+    for lang, info in packed.items():
+        rows = info["rows"]
+        if int(rows.shape[0]) == 0:
+            per_language[lang] = {"status": "too_short", "rows": 0, "stream_tokens": info["stream_tokens"],
+                                  "tail_tokens_dropped": info["tail_tokens_dropped"]}
+            continue
+        batch_nll: list[float] = []
+        tokens = 0
+        n_bytes = 0
+        for batch in rows.split(int(batch_size), dim=0):
+            res = T.evaluate_val(model, [batch.contiguous()], device, with_raw=True, byte_table=byte_table)
+            if "_raw_val_nll" not in res:
+                raise BaselineError("evaluate_val returned no raw NLL (byte table missing)")
+            nll = float(res["_raw_val_nll"])
+            if not math.isfinite(nll):
+                raise BaselineError(f"{lang}: non-finite anchor NLL")
+            batch_nll.append(nll)
+            tokens += int(res["val_tokens"])
+            n_bytes += int(res["val_bytes"])
+            doc_mask_flags.add(bool(res["val_packed_doc_mask"]))
+        nll_sum = math.fsum(batch_nll)
+        per_language[lang] = {
+            "status": "ok", "rows": int(rows.shape[0]), "scored_tokens": tokens, "scored_bytes": n_bytes,
+            "nll_nats": nll_sum, "mean_ce_nats": nll_sum / tokens, "bpb": bits_per_byte(nll_sum, n_bytes),
+            "batch_nll_nats": batch_nll,
+        }
+    ok = [v for v in per_language.values() if v["status"] == "ok"]
+    if not ok:
+        raise BaselineError("no anchor language has a full row")
+    total_nll = math.fsum(v["nll_nats"] for v in ok)
+    total_tokens = sum(v["scored_tokens"] for v in ok)
+    total_bytes = sum(v["scored_bytes"] for v in ok)
+    seconds = time.perf_counter() - started
+    return {
+        "per_language": per_language,
+        "total": {"nll_nats": total_nll, "scored_tokens": total_tokens, "scored_bytes": total_bytes,
+                  "mean_ce_nats": total_nll / total_tokens, "bpb": bits_per_byte(total_nll, total_bytes),
+                  "macro_bpb": statistics.fmean(v["bpb"] for v in ok), "languages_scored": len(ok)},
+        "packed_doc_mask": sorted(doc_mask_flags),
+        "seconds": seconds,
+        "input_tokens_per_second": sum(v["rows"] for v in ok) * int(next(iter(packed.values()))["rows"].shape[1]) / max(seconds, 1e-9),
+    }
+
+
+def replay_summary(passes: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Equal-artifact variability over N scoring passes of one checkpoint on one slice."""
+    bpbs = [p["total"]["bpb"] for p in passes]
+    nlls = [p["total"]["nll_nats"] for p in passes]
+    langs = sorted(passes[0]["per_language"])
+    per_lang_identical = all(
+        all(p["per_language"][lang].get("nll_nats") == passes[0]["per_language"][lang].get("nll_nats") for p in passes)
+        for lang in langs)
+    return {
+        "n": len(passes),
+        "bpb": bpbs,
+        "nll_nats": nlls,
+        "bpb_mean": statistics.fmean(bpbs),
+        "bpb_std": statistics.stdev(bpbs) if len(bpbs) >= 2 else None,
+        "bpb_range": max(bpbs) - min(bpbs),
+        "bitwise_identical_total_nll": all(n == nlls[0] for n in nlls),
+        "bitwise_identical_per_language_nll": per_lang_identical,
+        "seconds": [p["seconds"] for p in passes],
+    }
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# suites
+# ----------------------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Problem:
+    """One frozen problem. Callables are pure string functions of the model completion."""
+
+    suite: str
+    pid: str
+    exec_lang: str
+    prompt: str                       # text after the document header; the model continues it
+    path: str                         # file path written in the <|file_sep|> header
+    stops: tuple[str, ...]
+    skip_leading_newlines: bool       # stop strings are searched after the completion's leading newlines
+    prompt_transform: str
+    assemble: Callable[[str], str]    # completion -> full program (prompt + truncated completion + tests)
+    used_completion: Callable[[str], str]  # completion -> the part that enters the program
+    canonical_program: Optional[str]
+    negative_program: str
+    parse_mode: str                   # "python" (ast, in-process, no execution) | "compile" | "none"
+    candidate_source: Optional[Callable[[str], str]]
+    gold: Optional[tuple[str, str]]   # (context, reference completion) for gold-span BPB
+
+
+def _e1():
+    import run_e1_harness as H
+
+    return H
+
+
+def humaneval_plus_problems(rows: Sequence[dict[str, Any]], suite: str = "humaneval_plus") -> list[Problem]:
+    H = _e1()
+    out = []
+    for row in rows:
+        ep = str(row["entry_point"])
+        task = {"id": str(row["task_id"]), "benchmark": "humaneval", "prompt": str(row["prompt"]), "entry_point": ep}
+        tests = str(row["test"]).rstrip() + f"\n\ncheck({ep})\n"
+
+        def candidate(c: str, task: dict = task) -> str:
+            return H.assemble_candidate_source(task, c, strip_prompt_tail=True)
+
+        def assemble(c: str, candidate: Callable = candidate, tests: str = tests) -> str:
+            return candidate(c) + "\n\n" + tests
+
+        out.append(Problem(
+            suite=suite, pid=task["id"], exec_lang="py", prompt=H.generation_prompt(task, True),
+            path=f"{task['id'].replace('/', '_')}.py", stops=tuple(H.STOP_MARKERS), skip_leading_newlines=True,
+            prompt_transform="E1 humaneval: prompt.rstrip(); candidate = E1 assemble_candidate_source(strip_prompt_tail)",
+            assemble=assemble,
+            used_completion=lambda c: H._truncate_at_stop_markers(c.replace("\r\n", "\n"), skip_leading_newlines=True),
+            canonical_program=str(row["prompt"]) + str(row["canonical_solution"]) + "\n\n" + tests,
+            negative_program=str(row["prompt"]) + "    return None\n\n\n" + tests,
+            parse_mode="python", candidate_source=candidate,
+            gold=(str(row["prompt"]), str(row["canonical_solution"]))))
+    return out
+
+
+def mbpp_plus_problems(rows: Sequence[dict[str, Any]], suite: str = "mbpp_plus") -> list[Problem]:
+    H = _e1()
+    out = []
+    for row in rows:
+        prompt, header, ep = H._build_mbpp_prompt(row)
+        pid = f"Mbpp/{row['task_id']}"
+        task = {"id": pid, "benchmark": "mbpp_sanitized", "prompt": prompt, "header_prefix": header, "entry_point": ep}
+        imports = "\n".join(str(x).strip() for x in (row.get("test_imports") or []) if str(x).strip())
+        tests = (imports + "\n\n" if imports else "") + str(row["test"]).rstrip() + "\n"
+
+        def candidate(c: str, task: dict = task) -> str:
+            return H.assemble_candidate_source(task, c, strip_prompt_tail=True)
+
+        def assemble(c: str, candidate: Callable = candidate, tests: str = tests) -> str:
+            return candidate(c) + "\n\n" + tests
+
+        out.append(Problem(
+            suite=suite, pid=pid, exec_lang="py", prompt=H.generation_prompt(task, True),
+            path=f"Mbpp_{row['task_id']}.py", stops=tuple(H.STOP_MARKERS), skip_leading_newlines=True,
+            prompt_transform="E1 mbpp: '# Task:' header + tested signatures, .rstrip(); candidate = E1 assemble_candidate_source",
+            assemble=assemble,
+            used_completion=lambda c: H._truncate_at_stop_markers(c.replace("\r\n", "\n"), skip_leading_newlines=True),
+            canonical_program=header + str(row["code"]).strip("\n") + "\n\n" + tests,
+            negative_program=header + f"def {ep}(*args, **kwargs):\n    return None\n\n\n" + tests,
+            parse_mode="python", candidate_source=candidate, gold=(header, str(row["code"]))))
+    return out
+
+
+def multilang_problems(rows: Sequence[dict[str, Any]], suite: str, exec_lang: str, *, has_canonical: bool) -> list[Problem]:
+    out = []
+    for row in rows:
+        if not isinstance(row.get("tests"), str) or not row["tests"].strip():
+            raise BaselineError(f"{suite}/{row.get('name')}: no trusted test harness")
+        stops = tuple(row.get("stop_tokens") or [])
+        canonical = RM.assemble_program(row, str(row["canonical"])) if has_canonical else None
+        out.append(Problem(
+            suite=suite, pid=str(row["name"]), exec_lang=exec_lang, prompt=str(row["prompt"]),
+            path=f"{row['name']}.{exec_lang}", stops=stops, skip_leading_newlines=False,
+            prompt_transform="run_multilang_eval: prompt verbatim; program = prompt + completion cut at first stop + '\\n' + tests",
+            assemble=lambda c, row=row: RM.assemble_program(row, c),
+            used_completion=lambda c, stops=stops: RM.truncate_at_stop(c.replace("\r\n", "\n"), stops),
+            canonical_program=canonical, negative_program=RM.assemble_program(row, _NEGATIVE_BODY[exec_lang]),
+            parse_mode="compile" if exec_lang in ("cpp", "cs") else "none", candidate_source=None,
+            gold=(str(row["prompt"]), str(row["canonical"])) if has_canonical else None))
+    return out
+
+
+def resolve_suite_dataset(name: str, *, evalsets_root: Optional[Path], public_manifest: Path,
+                          registry_path: Path = REGISTRY_PATH) -> tuple[Path, dict[str, Any]]:
+    """The suite's file and its provenance; refuses a file that is not in the frozen registry or fails the freeze check."""
+    spec = SUITES[name]
+    registry = json.loads(Path(registry_path).read_text(encoding="utf-8"))
+    entry_id = f"{spec['root']}:{spec['rel']}"
+    entry = next((e for e in registry.get("entries", []) if e.get("id") == entry_id), None)
+    if entry is None:
+        raise BaselineError(f"{entry_id} is not in the frozen eval registry")
+    if spec["root"] == "repo":
+        path = REPO_ROOT / spec["rel"]
+        if not path.is_file():
+            raise BaselineError(f"{entry_id}: {path_label(path)} is missing")
+        return path, {"registry_id": entry_id, "sha256": sha256_file(path), "verified": "repo file (git-tracked)",
+                      "path": path_label(path)}
+    if evalsets_root is not None:
+        path = Path(evalsets_root) / spec["rel"]
+    else:
+        try:
+            path = DECON._resolve(entry, Path(registry_path), registry)
+        except DECON.EvalFreezeError as exc:
+            raise BaselineError(f"{entry_id}: {exc} (or pass --evalsets-root)") from None
+    if not path.is_file():
+        raise BaselineError(f"{entry_id}: {path_label(path)} is missing")
+    digest = sha256_file(path)
+    try:
+        DECON._check_public_manifest([({**entry, "sha256": digest}, path)], Path(public_manifest))
+    except DECON.EvalFreezeError as exc:
+        raise BaselineError(f"{entry_id}: freeze check failed: {exc}") from None
+    committed = json.loads(Path(public_manifest).read_text(encoding="utf-8"))["sets"][spec["set"]]
+    return path, {"registry_id": entry_id, "sha256": digest, "path": path_label(path),
+                  "verified": "committed public_eval_manifest.json + export root manifest.json",
+                  "hf_dataset": committed.get("hf_dataset"), "revision": committed.get("revision"),
+                  "license": committed.get("license")}
+
+
+def load_suite(name: str, path: Path, *, limit: Optional[int]) -> list[Problem]:
+    """Problems of one suite in dataset order; ``limit`` keeps the first N (the quick subset)."""
+    spec = SUITES[name]
+    rows = _read_jsonl(path)
+    if spec.get("filter_language"):
+        rows = [r for r in rows if r.get("language") == spec["filter_language"] and str(r.get("name", "")).startswith("HumanEval_")]
+    if limit is not None:
+        rows = rows[: int(limit)]
+    if name == "humaneval_plus":
+        problems = humaneval_plus_problems(rows)
+    elif name == "mbpp_plus":
+        problems = mbpp_plus_problems(rows)
+    else:
+        problems = multilang_problems(rows, name, spec["exec_lang"], has_canonical=spec["root"] == "repo")
+    if not problems:
+        raise BaselineError(f"suite {name} is empty")
+    return problems
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# generation
+# ----------------------------------------------------------------------------------------------------------------------
+def strict_generation_budget(window: int, prompt_len: int, requested: int) -> tuple[int, int]:
+    """``(budget, remaining)``: ``budget = min(requested, window - prompt_len)``, never negative, never above either."""
+    if window < 1:
+        raise ValueError(f"window must be >= 1, got {window}")
+    if requested < 1:
+        raise ValueError(f"max_new_tokens must be >= 1, got {requested}")
+    remaining = int(window) - int(prompt_len)
+    return max(0, min(int(requested), remaining)), remaining
+
+
+def repetition_stats(ids: Sequence[int], text: str) -> dict[str, Any]:
+    """Repeated-4-gram share of the generated ids and duplicate share of its non-blank lines."""
+    grams = [tuple(ids[i:i + REP_N]) for i in range(len(ids) - REP_N + 1)]
+    rep = (1.0 - len(set(grams)) / len(grams)) if grams else None
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    dup = (1.0 - len(set(lines)) / len(lines)) if len(lines) >= 2 else None
+    flagged = bool(rep is not None and len(ids) >= REP_MIN_TOKENS and rep >= REP_FLAG)
+    return {"rep4": rep, "dup_line_ratio": dup, "repetitive": flagged}
+
+
+def _stop_criteria(tok: Any, prompt_len: int, stops: Sequence[str], skip_leading_newlines: bool):
+    import torch
+    from transformers import StoppingCriteria, StoppingCriteriaList
+
+    active = [s for s in stops if s]
+
+    class StopOnStrings(StoppingCriteria):
+        def __call__(self, input_ids, scores, **kwargs):
+            done = False
+            if active and input_ids.shape[1] > prompt_len:
+                text = tok.decode(input_ids[0, prompt_len:].tolist(), skip_special_tokens=False)
+                start = (len(text) - len(text.lstrip("\n"))) if skip_leading_newlines else 0
+                done = any(text.find(s, start) >= 0 for s in active)
+            return torch.full((input_ids.shape[0],), done, dtype=torch.bool, device=input_ids.device)
+
+    return StoppingCriteriaList([StopOnStrings()])
+
+
+def greedy_complete(model: Any, tok: Any, prompt_ids: Sequence[int], *, device: Any, window: int, max_new_tokens: int,
+                    stops: Sequence[str], skip_leading_newlines: bool) -> dict[str, Any]:
+    """One greedy completion under the strict budget. ``ended_by``: eos | file_sep | stop_string | length | window."""
+    import torch
+
+    plen = len(prompt_ids)
+    budget, remaining = strict_generation_budget(window, plen, max_new_tokens)
+    base = {"prompt_len": plen, "budget": budget, "remaining": remaining, "requested": int(max_new_tokens)}
+    if budget <= 0:
+        return {**base, "status": "over_window", "new_ids": [], "text": "", "raw_text": "", "ended_by": "over_window",
+                "seconds": 0.0}
+    eos = formats.EOS_ID
+    sep = tok.get_vocab().get(formats.FILE_SEP)
+    stop_ids = [eos] + ([int(sep)] if sep is not None else [])
+    ids = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
+    started = time.perf_counter()
+    with torch.no_grad():
+        seq = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), max_new_tokens=budget,
+                             do_sample=False, use_cache=True, eos_token_id=stop_ids,
+                             pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else eos,
+                             stopping_criteria=_stop_criteria(tok, plen, stops, skip_leading_newlines))
+    seconds = time.perf_counter() - started
+    new = [int(t) for t in seq[0, plen:].tolist()]
+    raw = tok.decode(new, skip_special_tokens=False)
+    start = (len(raw) - len(raw.lstrip("\n"))) if skip_leading_newlines else 0
+    if new and new[-1] == eos:
+        ended_by = "eos"
+    elif new and sep is not None and new[-1] == int(sep):
+        ended_by = "file_sep"
+    elif any(s and raw.find(s, start) >= 0 for s in stops):
+        ended_by = "stop_string"
+    elif len(new) >= budget:
+        ended_by = "window" if budget < int(max_new_tokens) else "length"
+    else:
+        ended_by = "unknown"
+    return {**base, "status": "generated", "new_ids": new, "text": tok.decode(new, skip_special_tokens=True),
+            "raw_text": raw, "ended_by": ended_by, "seconds": seconds}
+
+
+def python_parses(source: str) -> bool:
+    """``ast.parse`` only: the candidate is parsed in-process and never executed here."""
+    try:
+        ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# execution: controls and model samples
+# ----------------------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ExecSettings:
+    allow_unsandboxed_exec: bool
+    isolation: Optional[str]
+    timeout: float
+    compile_timeout: float
+    workers: int
+
+    def backend(self) -> str:
+        return f"isolation:{self.isolation}" if self.isolation else ("native-unsandboxed (job-object containment only)"
+                                                                     if self.allow_unsandboxed_exec else "none")
+
+
+def toolchain(exec_lang: str, settings: ExecSettings) -> Any:
+    return RM.ex.execution_toolchains(allow_unsandboxed_exec=settings.allow_unsandboxed_exec)[exec_lang]
+
+
+def _run_programs(items: Sequence[tuple[str, str]], settings: ExecSettings, *, trusted: bool) -> list[Any]:
+    """Run ``(exec_lang, program)`` pairs; results in input order (``run_multilang_eval.run_sample`` semantics)."""
+    def run(item: tuple[str, str]) -> Any:
+        lang, program = item
+        return RM.run_sample(lang, program, tool_timeout=settings.timeout, compile_timeout=settings.compile_timeout,
+                             allow_unsandboxed_exec=settings.allow_unsandboxed_exec, trusted_input=trusted)
+
+    with ThreadPoolExecutor(max_workers=max(1, int(settings.workers))) as pool:
+        return list(pool.map(run, items))
+
+
+def run_controls(problems_by_suite: dict[str, list[Problem]], settings: ExecSettings) -> dict[str, Any]:
+    """Canonical programs must pass and deliberate wrong answers must fail, per suite (repo-authored, trusted input)."""
+    out: dict[str, Any] = {}
+    for suite, problems in problems_by_suite.items():
+        lang = problems[0].exec_lang
+        tool = toolchain(lang, settings)
+        if not tool.available:
+            out[suite] = {"status": "UNMEASURED", "reason": tool.version}
+            continue
+        canon = [p for p in problems if p.canonical_program is not None]
+        results = _run_programs([(p.exec_lang, p.canonical_program) for p in canon]
+                                + [(p.exec_lang, p.negative_program) for p in problems], settings, trusted=True)
+        canon_res, neg_res = results[: len(canon)], results[len(canon):]
+        failed = [{"id": p.pid, "status": r.status, "stderr_tail": portable_value(r.stderr_tail[-300:], REPO_ROOT)}
+                  for p, r in zip(canon, canon_res, strict=True) if not r.passed]
+        survivors = [p.pid for p, r in zip(problems, neg_res, strict=True) if r.passed]
+        neg_status: dict[str, int] = {}
+        for r in neg_res:
+            neg_status[r.status] = neg_status.get(r.status, 0) + 1
+        entry: dict[str, Any] = {
+            "status": "ok", "toolchain": tool.version,
+            "canonical": ({"available": False, "reason": "MultiPL-E has no reference solutions"} if not canon else
+                          {"available": True, "n": len(canon), "passed": len(canon) - len(failed), "failed": failed}),
+            "negative": {"n": len(problems), "failed": len(problems) - len(survivors), "survivors": survivors,
+                         "statuses": neg_status, "wrong_answer": "deliberate wrong body (see _NEGATIVE_BODY / "
+                                                                  "'return None' for Python)"},
+        }
+        entry["ok"] = (not failed) and (not survivors)
+        out[suite] = entry
+    return out
+
+
+def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device: Any, doc_start: tuple[int, str],
+                   window: int, max_new_tokens: int, settings: ExecSettings, sink: list[dict[str, Any]],
+                   progress: Callable[[str], None] = print) -> dict[str, Any]:
+    """Greedy pass@1 of one suite. The denominator is every selected problem."""
+    H = _e1()
+    suite = problems[0].suite
+    lang = problems[0].exec_lang
+    tool = toolchain(lang, settings)
+    entry: dict[str, Any] = {"suite": suite, "language": SUITES.get(suite, {}).get("language", lang),
+                             "exec_language": lang, "problems_selected": len(problems), "toolchain": tool.version,
+                             "execution_backend": settings.backend()}
+    if not tool.available:
+        entry.update(status="UNMEASURED", reason=tool.version)
+        return entry
+    gens: list[dict[str, Any]] = []
+    started = time.perf_counter()
+    for i, p in enumerate(problems):
+        ids = encode_document_prompt(tok, p.prompt, doc_start, path=p.path)
+        g = greedy_complete(model, tok, ids, device=device, window=window, max_new_tokens=max_new_tokens,
+                            stops=p.stops, skip_leading_newlines=p.skip_leading_newlines)
+        g["prompt_ids"] = ids
+        gens.append(g)
+        elapsed = time.perf_counter() - started
+        progress(f"  {suite} {i + 1}/{len(problems)} {p.pid}: {g['ended_by']} {len(g['new_ids'])} tok "
+                 f"{g['seconds']:.1f}s (eta {elapsed / (i + 1) * (len(problems) - i - 1) / 60:.1f} min)")
+    gen_seconds = time.perf_counter() - started
+    to_run = [(i, p.exec_lang, p.assemble(g["text"])) for i, (p, g) in enumerate(zip(problems, gens, strict=True))
+              if g["status"] == "generated"]
+    exec_started = time.perf_counter()
+    results = _run_programs([(lang_, prog) for _, lang_, prog in to_run], settings, trusted=False)
+    exec_seconds = time.perf_counter() - exec_started
+    by_index = {i: r for (i, _, _), r in zip(to_run, results, strict=True)}
+    counts: dict[str, int] = {}
+    ended: dict[str, int] = {}
+    passed = parse_ok = parse_n = compile_ok = compile_n = rep_flag = immediate_eos = 0
+    rep_values: list[float] = []
+    for i, (p, g) in enumerate(zip(problems, gens, strict=True)):
+        res = by_index.get(i)
+        status = res.status if res is not None else "over_window"
+        counts[status] = counts.get(status, 0) + 1
+        ended[g["ended_by"]] = ended.get(g["ended_by"], 0) + 1
+        passed += int(bool(res is not None and res.passed))
+        row: dict[str, Any] = {
+            "suite": p.suite, "id": p.pid, "path": p.path, "prompt_ids": g["prompt_ids"],
+            "prompt_sha256": sha256_bytes(p.prompt.encode("utf-8")), "prompt_len": g["prompt_len"],
+            "budget": g["budget"], "remaining": g["remaining"], "requested": g["requested"], "ended_by": g["ended_by"],
+            "new_ids": g["new_ids"], "raw_text": g["raw_text"], "completion": g["text"], "status": status,
+            "gen_seconds": round(g["seconds"], 3)}
+        if g["status"] == "generated":
+            used = p.used_completion(g["text"])
+            program = p.assemble(g["text"])
+            rep = repetition_stats(g["new_ids"], g["text"])
+            rep_flag += int(rep["repetitive"])
+            if rep["rep4"] is not None:
+                rep_values.append(rep["rep4"])
+            immediate_eos += int(g["ended_by"] == "eos" and len(g["new_ids"]) == 1)
+            row.update(completion_used=used, program_sha256=sha256_bytes(program.encode("utf-8")), **rep,
+                       exec_seconds=round(res.seconds, 3), stderr_tail=res.stderr_tail[-400:])
+            if p.parse_mode == "python" and p.candidate_source is not None:
+                ok = python_parses(p.candidate_source(g["text"]))
+                parse_n += 1
+                parse_ok += int(ok)
+                row["parse_ok"] = ok
+            elif p.parse_mode == "compile" and status in ("pass", "fail", "timeout", "compile_error"):
+                compile_n += 1
+                compile_ok += int(status != "compile_error")
+                row["compile_ok"] = status != "compile_error"
+        sink.append(row)
+    n = len(problems)
+    generated = sum(1 for g in gens if g["status"] == "generated")
+    entry.update(
+        status="ok", problems_scored=n, passed=passed, pass_at_1=H.wilson_interval(passed, n), counts=counts,
+        over_window=counts.get("over_window", 0), problems_generated=generated,
+        infra_errors=counts.get(RM.ex.STATUS_INFRA_ERROR, 0), toolchain_skipped=counts.get(RM.ex.STATUS_SKIPPED, 0),
+        denominator_note="every selected problem; over_window / infra_error / skipped count as failures",
+        parse=({"measured": True, "method": "ast.parse of the assembled candidate (no execution)", "n": parse_n,
+                "ok": parse_ok, "rate": parse_ok / parse_n if parse_n else None} if problems[0].parse_mode == "python"
+               else {"measured": True, "method": "executor compile phase (compile_error vs any later status)",
+                     "n": compile_n, "ok": compile_ok, "rate": compile_ok / compile_n if compile_n else None}
+               if problems[0].parse_mode == "compile"
+               else {"measured": False, "reason": "no separate parse phase in the executor for this language"}),
+        stop_behavior={"ended_by": ended, "eos_rate": (ended.get("eos", 0) + ended.get("file_sep", 0)) / generated
+                       if generated else None, "stop_string_rate": ended.get("stop_string", 0) / generated if generated else None,
+                       "output_limit_rate": (ended.get("length", 0) + ended.get("window", 0)) / generated if generated else None,
+                       "immediate_eos": immediate_eos},
+        repetition={"definition": f"rep4 = 1 - distinct/total token {REP_N}-grams of the raw generation; repetitive "
+                                  f"when rep4 >= {REP_FLAG} with >= {REP_MIN_TOKENS} tokens",
+                    "repetitive": rep_flag, "rate": rep_flag / generated if generated else None,
+                    "rep4_mean": statistics.fmean(rep_values) if rep_values else None},
+        gen_seconds=gen_seconds, exec_seconds=exec_seconds,
+        new_tokens_total=sum(len(g["new_ids"]) for g in gens),
+    )
+    entry["decode_tokens_per_second"] = entry["new_tokens_total"] / gen_seconds if gen_seconds > 0 else None
+    if entry["infra_errors"] or entry["toolchain_skipped"]:
+        entry["incomplete"] = True
+    return entry
+
+
+def score_gold(model: Any, tok: Any, problems_by_suite: dict[str, list[Problem]], *, device: Any,
+               doc_start: tuple[int, str], window: int, byte_table: Any) -> dict[str, Any]:
+    """Gold-span BPB per suite (``likelihood_code_eval``); over-window items are excluded and counted, never truncated."""
+    out: dict[str, Any] = {}
+    for suite, problems in problems_by_suite.items():
+        with_gold = [p for p in problems if p.gold is not None]
+        if not with_gold:
+            out[suite] = {"status": "UNMEASURED", "reason": "no reference solutions in this dataset"}
+            continue
+        items = [LC.GoldItem(suite, p.pid, p.path, p.gold[0], p.gold[1]) for p in with_gold]
+        keep, over = [], []
+        for it in items:
+            if len(LC.encode_gold_item(tok, it, doc_start).ids) > int(window):
+                over.append(it.name)
+            else:
+                keep.append(it)
+        if not keep:
+            out[suite] = {"status": "UNMEASURED", "reason": "every item is over the window", "over_window": over}
+            continue
+        started = time.perf_counter()
+        res = LC.score_gold_items(model, tok, keep, device=device, doc_start=doc_start, window=window, batch_size=1,
+                                  byte_table=byte_table)
+        s = res["sets"][suite]
+        out[suite] = {"status": "ok", "n_items": s["n_items"], "over_window_excluded": len(over), "over_window": over,
+                      "gold_tokens": s["gold_tokens"], "gold_bytes": s["gold_bytes"], "nll_nats": s["nll_nats"],
+                      "bpb": s["bpb"], "boundary_excluded": s["boundary_excluded"], "per_item_bpb": s["per_item_bpb"],
+                      "seconds": time.perf_counter() - started}
+    return {"window": int(window), "doc_start": list(doc_start), "suites": out,
+            "decontamination": "not checked here: likelihood_code_eval records bash/powershell suites as NOT covered by "
+                               "OrreryZeroDecontaminator; run likelihood_code_eval --decontamination-only before using "
+                               "gold-span numbers as clean"}
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# identity
+# ----------------------------------------------------------------------------------------------------------------------
+_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt")
+_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json")
+
+
+def checkpoint_identity(ckpt: Path) -> dict[str, Any]:
+    """sha256 of every top-level file of an HF checkpoint dir, grouped; a sibling ``stage_receipt.json`` is cross-checked."""
+    ckpt = Path(ckpt)
+    files: dict[str, Any] = {}
+    for f in sorted(p for p in ckpt.iterdir() if p.is_file()):
+        files[f.name] = {"bytes": f.stat().st_size, "sha256": sha256_file(f)}
+    weights = {k: v["sha256"] for k, v in files.items() if k.endswith(_WEIGHT_SUFFIXES)}
+    if not weights:
+        raise BaselineError(f"{path_label(ckpt)} holds no weight file")
+    ident: dict[str, Any] = {
+        "label": checkpoint_label(ckpt),
+        "path": path_label(ckpt),
+        "name_hint": "/".join(ckpt.resolve().parts[-2:]),
+        "files": files,
+        "weights_sha256": weights,
+        "config_sha256": files.get("config.json", {}).get("sha256"),
+        "tokenizer_sha256": {k: files[k]["sha256"] for k in _TOKENIZER_FILES if k in files},
+        "remote_code_files_sha256": {k: v["sha256"] for k, v in files.items() if k.endswith(".py")},
+    }
+    receipt = ckpt.parent / "stage_receipt.json"
+    if receipt.is_file():
+        rec = json.loads(receipt.read_text(encoding="utf-8"))
+        want = rec.get("safetensors_sha256")
+        got = weights.get("model.safetensors")
+        ident["stage_receipt"] = {
+            "sha256": sha256_file(receipt), "step": rec.get("step"), "global_tokens": rec.get("global_tokens"),
+            "main_tokens": rec.get("main_tokens"), "last_eval": rec.get("last_eval"), "hf_repo": rec.get("hf_repo"),
+            "hf_subdir": rec.get("hf_subdir"), "safetensors_sha256": want,
+            "weights_match": (want == got) if (want and got) else None}
+    else:
+        ident["stage_receipt"] = None
+    ident["training_progress"] = ({"step": ident["stage_receipt"]["step"], "global_tokens": ident["stage_receipt"]["global_tokens"],
+                                   "source": "stage_receipt.json"} if ident["stage_receipt"] else
+                                  {"step": None, "global_tokens": None, "source": "unknown (no stage receipt next to the checkpoint)"})
+    return ident
+
+
+def checkpoint_label(ckpt: Path) -> str:
+    p = Path(ckpt).resolve()
+    name = p.name
+    if name.lower() in ("hf", "release", "model", "export") and p.parent.name:
+        name = f"{p.parent.name}"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "checkpoint"
+
+
+def environment(device: Any) -> dict[str, Any]:
+    import numpy
+    import tokenizers
+    import torch
+    import transformers
+
+    env = {"python": platform.python_version(), "torch": torch.__version__, "transformers": transformers.__version__,
+           "tokenizers": tokenizers.__version__, "numpy": numpy.__version__, "platform": platform.platform(),
+           "processor": platform.processor(), "cpu_count": os.cpu_count(), "device": str(device),
+           "torch_threads": int(torch.get_num_threads())}
+    if device.type == "cuda":
+        env["cuda_device_name"] = torch.cuda.get_device_name(device)
+    return env
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# per-checkpoint run
+# ----------------------------------------------------------------------------------------------------------------------
+def load_checkpoint(ckpt: Path, device: Any, dtype: Any) -> tuple[Any, Any, dict[str, Any], tuple[int, str]]:
+    H = _e1()
+    model, tok, meta = H.load_eval_model_and_tokenizer(str(ckpt), device=device, dtype=dtype, local_files_only=True)
+    if meta.get("source_kind") != "orrery_release_dir":
+        raise BaselineError(f"{path_label(ckpt)} is not an Orrery HF release dir (source_kind={meta.get('source_kind')})")
+    doc_start = require_file_sep_framing(tok, resolve_checkpoint_doc_start(tok, model.config, recorded=meta.get("document_start")))
+    model.eval()
+    return model, tok, meta, doc_start
+
+
+def _byte_table(tok: Any, model: Any) -> Any:
+    from orrery import train_lm as T
+
+    table, reason = T.build_val_byte_table_with_reason(tok, int(getattr(model.config, "vocab_size", 0)) or None)
+    if table is None:
+        raise BaselineError(f"byte-length table unavailable: {reason}")
+    return table
+
+
+def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, anchor: Optional[Anchor],
+                   problems_by_suite: dict[str, list[Problem]], suite_meta: dict[str, Any], controls: dict[str, Any],
+                   settings: ExecSettings) -> dict[str, Any]:
+    import torch
+
+    H = _e1()
+    from orrery.modeling_orrery import configure_intra_doc_backend
+
+    timings: dict[str, float] = {}
+    t0 = time.perf_counter()
+    ident = checkpoint_identity(ckpt)
+    timings["hash_seconds"] = time.perf_counter() - t0
+    device = H.resolve_device(args.device)
+    dtype = H.resolve_dtype(args.dtype, device)
+    t1 = time.perf_counter()
+    model, tok, meta, doc_start = load_checkpoint(ckpt, device, dtype)
+    timings["load_seconds"] = time.perf_counter() - t1
+    intra = configure_intra_doc_backend(model, args.intra_doc_backend, device)
+    cfg = model.config
+    ident.update(model_type=getattr(cfg, "model_type", None), architectures=getattr(cfg, "architectures", None),
+                 param_count=int(meta.get("param_count", 0)), max_position_embeddings=getattr(cfg, "max_position_embeddings", None),
+                 layer_types=sorted(set(getattr(cfg, "trunk_layer_types", []) or [])),
+                 intra_doc_mask=bool(getattr(cfg, "intra_doc_mask", False)), document_start=list(doc_start),
+                 loaded_class=f"{type(model).__module__}.{type(model).__name__} (in-package; checkpoint remote code not executed)")
+    table = _byte_table(tok, model)
+    receipt: dict[str, Any] = {
+        "schema": SCHEMA, "created_utc": utc_now(), "checkpoint": ident,
+        "environment": {**environment(device), "dtype": str(dtype).replace("torch.", ""), **source_commit()},
+        "command": portable_argv(sys.argv), "mode": args.mode, "settings": settings_record(args, settings),
+        "numeric_mode": numeric_mode(model, device, intra),
+        "evaluated_window": int(args.window), "config_max_position_embeddings": getattr(cfg, "max_position_embeddings", None),
+        "notes": [],
+    }
+    tok_sha = ident["tokenizer_sha256"].get("tokenizer.json")
+    # anchor
+    if "anchor" in args.parts and anchor is not None:
+        t2 = time.perf_counter()
+        packed = pack_anchor(tok, anchor, doc_start, seq_len=args.seq_len, languages=args.anchor_languages,
+                             max_rows_per_language=args.anchor_rows_per_language)
+        passes = []
+        for k in range(int(args.replay)):
+            print(f"[{ident['label']}] anchor pass {k + 1}/{args.replay}", flush=True)
+            passes.append(score_anchor_once(model, packed, device, batch_size=args.anchor_batch_size, byte_table=table))
+        first = passes[0]
+        per_lang = {}
+        for lang, info in packed.items():
+            per_lang[lang] = {**first["per_language"][lang], "docs": info["docs"], "stream_tokens": info["stream_tokens"],
+                              "rows_available": info["rows_available"], "rows_used": info["rows_used"],
+                              "tail_tokens_dropped": info["tail_tokens_dropped"], "token_sha256": info["token_sha256"]}
+        rows_sha = sha256_bytes("".join(f"{lang}:{packed[lang]['token_sha256']}\n" for lang in sorted(packed)).encode())
+        receipt["anchor"] = {
+            "anchor_id": anchor.manifest["anchor_id"], "docs_sha256": anchor.manifest["docs_sha256"],
+            "manifest_sha256": anchor.manifest_sha256, "source": anchor.manifest["source"],
+            "tokenizer_matches_shard_tokenizer": (tok_sha == anchor.manifest["source"].get("tokenizer_json_sha256")),
+            "seq_len": int(args.seq_len), "batch_size": int(args.anchor_batch_size),
+            "rows_per_language_limit": args.anchor_rows_per_language,
+            "languages": sorted(packed), "scored_rows_sha256": rows_sha,
+            "masking": {"packed_doc_mask": first["packed_doc_mask"], "scored_targets": "x[:, 1:] of every row (trainer "
+                        "evaluate_val); special tokens count 0 bytes; path headers count as text bytes"},
+            "framing": "<|file_sep|> id + literal '{path}\\n{code}' + <eos> per document (shard builder encode_documents)",
+            "total": first["total"], "per_language": per_lang, "seconds": first["seconds"],
+            "input_tokens_per_second": first["input_tokens_per_second"],
+            "replay": replay_summary(passes),
+        }
+        if not receipt["anchor"]["tokenizer_matches_shard_tokenizer"]:
+            receipt["notes"].append("tokenizer.json differs from the shard tokenizer the anchor was drawn for")
+        timings["anchor_seconds"] = time.perf_counter() - t2
+    else:
+        receipt["anchor"] = {"status": "not run"}
+    # gold-span
+    if "gold" in args.parts and problems_by_suite:
+        t3 = time.perf_counter()
+        receipt["gold_span_bpb"] = score_gold(model, tok, problems_by_suite, device=device, doc_start=doc_start,
+                                              window=args.window, byte_table=table)
+        timings["gold_seconds"] = time.perf_counter() - t3
+    else:
+        receipt["gold_span_bpb"] = {"status": "not run"}
+    # pass@1
+    samples: list[dict[str, Any]] = []
+    if "pass1" in args.parts and problems_by_suite:
+        t4 = time.perf_counter()
+        suites = {}
+        for name, problems in problems_by_suite.items():
+            print(f"[{ident['label']}] pass@1 {name}: {len(problems)} problems", flush=True)
+            suites[name] = evaluate_suite(model, tok, problems, device=device, doc_start=doc_start, window=args.window,
+                                          max_new_tokens=args.max_new_tokens, settings=settings, sink=samples)
+            suites[name]["dataset"] = suite_meta[name]
+        receipt["pass_at_1"] = {"greedy": True, "samples_per_problem": 1, "max_new_tokens": int(args.max_new_tokens),
+                                "window": int(args.window), "framing": "<|file_sep|>{path}\\n{prompt}, add_special_tokens="
+                                "False (no <bos>, no chat format)", "suites": suites,
+                                "unmeasured": sorted(k for k, v in suites.items() if v.get("status") != "ok")}
+        timings["pass1_seconds"] = time.perf_counter() - t4
+    else:
+        receipt["pass_at_1"] = {"status": "not run"}
+    receipt["controls"] = controls
+    receipt["eval_datasets"] = suite_meta
+    out_dir = Path(args.out_dir)
+    label = ident["label"]
+    if samples:
+        spath = out_dir / label / "samples.jsonl"
+        _write_text_atomic(spath, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in samples))
+        receipt["samples_file"] = {"path": f"{label}/samples.jsonl", "sha256": sha256_file(spath), "rows": len(samples)}
+    timings["total_seconds"] = time.perf_counter() - t0
+    receipt["timings"] = timings
+    receipt["peak_rss_bytes"] = _peak_rss_bytes()
+    del model
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return receipt
+
+
+def settings_record(args: argparse.Namespace, settings: ExecSettings) -> dict[str, Any]:
+    return {"parts": list(args.parts), "seq_len": int(args.seq_len), "window": int(args.window),
+            "max_new_tokens": int(args.max_new_tokens), "anchor_rows_per_language": args.anchor_rows_per_language,
+            "anchor_languages": args.anchor_languages, "anchor_batch_size": int(args.anchor_batch_size),
+            "replay": int(args.replay), "suite_limit": args.suite_limit, "suites": list(args.suites),
+            "intra_doc_backend": args.intra_doc_backend, "execution_backend": settings.backend(),
+            "timeout": settings.timeout, "compile_timeout": settings.compile_timeout, "workers": settings.workers}
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# markdown + cross-checkpoint index
+# ----------------------------------------------------------------------------------------------------------------------
+def _fmt(v: Any, nd: int = 4) -> str:
+    if v is None:
+        return "n/a"
+    if isinstance(v, float):
+        return f"{v:.{nd}f}"
+    return str(v)
+
+
+def render_markdown(r: dict[str, Any]) -> str:
+    c = r["checkpoint"]
+    lines = [f"# Quality baseline: {c['label']}", "",
+             f"- Schema `{r['schema']}`, created {r['created_utc']}, mode `{r['mode']}`",
+             "- Weights sha256: " + ", ".join(f"`{k}` {v}" for k, v in c["weights_sha256"].items()),
+             f"- Config sha256 {c['config_sha256']}; tokenizer.json sha256 {c['tokenizer_sha256'].get('tokenizer.json')}",
+             f"- Training progress: step {c['training_progress']['step']}, global tokens "
+             f"{c['training_progress']['global_tokens']} ({c['training_progress']['source']})",
+             f"- Source commit {r['environment'].get('commit')} (dirty: {r['environment'].get('dirty')}); "
+             f"torch {r['environment']['torch']}, transformers {r['environment']['transformers']}",
+             f"- Device {r['environment']['device']}, dtype {r['environment']['dtype']}, numeric mode: autocast "
+             f"{r['numeric_mode']['autocast']}, threads {r['numeric_mode']['torch_threads']}, intra-doc backend "
+             f"{(r['numeric_mode']['intra_doc_backend'] or {}).get('resolved')}",
+             f"- Evaluated window {r['evaluated_window']} (config max positions {r['config_max_position_embeddings']})",
+             ""]
+    a = r.get("anchor") or {}
+    if a.get("total"):
+        t = a["total"]
+        lines += ["## Frozen anchor", "",
+                  f"Anchor `{a['anchor_id']}` (docs sha256 {a['docs_sha256']}), seq_len {a['seq_len']}, batch {a['batch_size']}, "
+                  f"rows/language limit {a['rows_per_language_limit']}, scored rows sha256 {a['scored_rows_sha256'][:16]}.",
+                  "",
+                  f"**Total BPB {t['bpb']:.5f}** (NLL {t['nll_nats']:.3f} nats over {t['scored_tokens']} tokens / "
+                  f"{t['scored_bytes']} bytes; macro {t['macro_bpb']:.5f}; {a['input_tokens_per_second']:.1f} input tok/s)",
+                  "", "| language | rows | scored tokens | scored bytes | NLL (nats) | BPB |", "|---|---:|---:|---:|---:|---:|"]
+        for lang, v in sorted(a["per_language"].items()):
+            if v.get("status") == "ok":
+                lines.append(f"| {lang} | {v['rows']} | {v['scored_tokens']} | {v['scored_bytes']} | {v['nll_nats']:.3f} | {v['bpb']:.5f} |")
+            else:
+                lines.append(f"| {lang} | 0 | - | - | - | {v.get('status')} |")
+        rp = a["replay"]
+        lines += ["", f"Replay: {rp['n']} pass(es); BPB range {rp['bpb_range']:.3g}, std {_fmt(rp['bpb_std'], 3)}, "
+                      f"bitwise-identical total NLL: {rp['bitwise_identical_total_nll']}", ""]
+    p = r.get("pass_at_1") or {}
+    if p.get("suites"):
+        lines += ["## Greedy pass@1", "", f"max_new_tokens {p['max_new_tokens']}, window {p['window']}, framing {p['framing']}", "",
+                  "| suite | status | pass@1 [95% CI] | passed/denominator | over window | parse/compile ok | EOS | output limit | repetitive |",
+                  "|---|---|---|---:|---:|---:|---:|---:|---:|"]
+        for name, s in p["suites"].items():
+            if s.get("status") != "ok":
+                lines.append(f"| {name} | {s.get('status')} ({s.get('reason')}) | - | -/{s.get('problems_selected')} | - | - | - | - | - |")
+                continue
+            ci = s["pass_at_1"]
+            pr = s["parse"]
+            parse = f"{pr['ok']}/{pr['n']}" if pr.get("measured") else "not measured"
+            sb = s["stop_behavior"]
+            lines.append(f"| {name} | ok | {ci['rate']:.3f} [{ci['ci_lo']:.3f}, {ci['ci_hi']:.3f}] | {s['passed']}/{s['problems_scored']} "
+                         f"| {s['over_window']} | {parse} | {_fmt(sb['eos_rate'], 2)} | {_fmt(sb['output_limit_rate'], 2)} "
+                         f"| {_fmt(s['repetition']['rate'], 2)} |")
+        lines.append("")
+    g = r.get("gold_span_bpb") or {}
+    if g.get("suites"):
+        lines += ["## Gold-span BPB", "", "| suite | items | over window | gold bytes | BPB |", "|---|---:|---:|---:|---:|"]
+        for name, s in g["suites"].items():
+            if s.get("status") == "ok":
+                lines.append(f"| {name} | {s['n_items']} | {s['over_window_excluded']} | {s['gold_bytes']} | {s['bpb']:.5f} |")
+            else:
+                lines.append(f"| {name} | - | - | - | {s.get('status')} ({s.get('reason')}) |")
+        lines += ["", f"Decontamination: {g['decontamination']}", ""]
+    if r.get("controls"):
+        lines += ["## Controls", "", "| suite | canonical pass | negative fail | ok |", "|---|---|---|---|"]
+        for name, s in r["controls"].items():
+            if s.get("status") != "ok":
+                lines.append(f"| {name} | {s.get('status')} ({s.get('reason')}) | - | - |")
+                continue
+            can = s["canonical"]
+            cs = f"{can['passed']}/{can['n']}" if can.get("available") else "n/a (" + can["reason"] + ")"
+            lines.append(f"| {name} | {cs} | {s['negative']['failed']}/{s['negative']['n']} | {s['ok']} |")
+        lines.append("")
+    lines += ["## Timings", "", "```", json.dumps(r["timings"], indent=1), "```", "",
+              f"Peak working set: {r['peak_rss_bytes'] / 2**30:.2f} GiB", ""]
+    if r.get("notes"):
+        lines += ["## Notes", ""] + [f"- {n}" for n in r["notes"]] + [""]
+    return "\n".join(lines)
+
+
+def write_index(out_dir: Path, receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Cross-checkpoint table; anchors are comparable only with identical scored rows and numeric mode."""
+    rows = []
+    for r in receipts:
+        a = r.get("anchor") or {}
+        rows.append({"label": r["checkpoint"]["label"], "weights_sha256": r["checkpoint"]["weights_sha256"],
+                     "training_progress": r["checkpoint"]["training_progress"],
+                     "anchor_bpb": (a.get("total") or {}).get("bpb"), "scored_rows_sha256": a.get("scored_rows_sha256"),
+                     "numeric_mode": {k: r["numeric_mode"][k] for k in ("device_type", "param_dtypes", "autocast")},
+                     "replay": a.get("replay")})
+    keys = {(row["scored_rows_sha256"], json.dumps(row["numeric_mode"], sort_keys=True)) for row in rows if row["anchor_bpb"] is not None}
+    index: dict[str, Any] = {"schema": SCHEMA + "-index", "created_utc": utc_now(), "checkpoints": rows,
+                             "anchor_comparable": len(keys) == 1}
+    runs = {row["label"]: {0: {"anchor_bpb": list(row["replay"]["bpb"])}} for row in rows
+            if row.get("replay") and row["replay"]["n"] >= 2}
+    if len(runs) >= 2 and len({len(v[0]["anchor_bpb"]) for v in runs.values()}) == 1:
+        table = SNR.compute_snr(runs, ["anchor_bpb"])
+        index["replay_snr"] = {**table, "choice": SNR.choose_metric(table),
+                               "note": "noise here is equal-artifact eval replay variability (std over --replay passes), "
+                                       "not training-tail noise; snr.py's SNR >= 1 rule is a local proposal"}
+    _write_text_atomic(out_dir / "baseline_index.json", json.dumps(index, indent=2) + "\n")
+    return index
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# plan (time estimates from a measured micro-calibration)
+# ----------------------------------------------------------------------------------------------------------------------
+def plan(args: argparse.Namespace, anchor: Optional[Anchor], problems_full: dict[str, int]) -> dict[str, Any]:
+    import torch
+
+    H = _e1()
+    device = H.resolve_device(args.device)
+    dtype = H.resolve_dtype(args.dtype, device)
+    ckpt = Path(args.checkpoints[0])
+    model, tok, _meta, doc_start = load_checkpoint(ckpt, device, dtype)
+    from orrery.modeling_orrery import configure_intra_doc_backend
+
+    configure_intra_doc_backend(model, args.intra_doc_backend, device)
+    table = _byte_table(tok, model)
+    rows_full: dict[str, int] = {}
+    one_row = None
+    if anchor is not None:
+        packed = pack_anchor(tok, anchor, doc_start, seq_len=args.seq_len, languages=args.anchor_languages)
+        rows_full = {lang: info["rows_available"] for lang, info in packed.items()}
+        one_row = next(info["rows"][:1] for info in packed.values() if info["rows_available"] > 0)
+    if one_row is None:
+        one_row = torch.randint(40, int(model.config.vocab_size), (1, args.seq_len))
+    one = {"x": {"rows": one_row, "docs": 0, "stream_tokens": 0, "rows_available": 1, "rows_used": 1,
+                 "tail_tokens_dropped": 0, "token_sha256": ""}}
+    score_anchor_once(model, one, device, batch_size=1, byte_table=table)  # warm-up
+    row_s = score_anchor_once(model, one, device, batch_size=1, byte_table=table)["seconds"]
+    prompt = [int(t) for t in one_row[0, :256].tolist()]
+    t = time.perf_counter()
+    g1 = greedy_complete(model, tok, prompt, device=device, window=args.window, max_new_tokens=1, stops=(), skip_leading_newlines=False)
+    prefill_s = time.perf_counter() - t
+    t = time.perf_counter()
+    g32 = greedy_complete(model, tok, prompt, device=device, window=args.window, max_new_tokens=32, stops=(), skip_leading_newlines=False)
+    t32 = time.perf_counter() - t
+    n32 = max(1, len(g32["new_ids"]) - len(g1["new_ids"]))
+    decode_tps = n32 / max(t32 - prefill_s, 1e-6)
+    est: dict[str, Any] = {}
+    for mode, preset in PRESETS.items():
+        lim = preset["anchor_rows_per_language"]
+        rows = sum(min(v, lim) if lim is not None else v for v in rows_full.values())
+        n_prob = sum(min(n, preset["suite_limit"][k]) if preset["suite_limit"][k] is not None else n
+                     for k, n in problems_full.items())
+        anchor_s = rows * row_s * int(args.replay)
+        gen_upper = n_prob * (prefill_s + args.max_new_tokens / decode_tps)
+        gold_s = n_prob * prefill_s * 2  # one forward per gold document of ~prompt+reference length
+        est[mode] = {"anchor_rows": rows, "problems": n_prob, "anchor_minutes": anchor_s / 60,
+                     "generation_minutes_upper_bound": gen_upper / 60, "gold_minutes_approx": gold_s / 60,
+                     "total_minutes_upper_bound_excl_execution": (anchor_s + gen_upper + gold_s) / 60}
+    result = {"device": str(device), "dtype": str(dtype).replace("torch.", ""), "torch_threads": torch.get_num_threads(),
+              "measured": {"anchor_row_seconds": row_s, "seq_len": int(args.seq_len), "prefill_256_seconds": prefill_s,
+                           "decode_tokens_per_second": decode_tps},
+              "anchor_rows_full": rows_full, "problems_full": problems_full, "estimates": est,
+              "notes": ["generation upper bound assumes every completion runs to max_new_tokens (the 2.2B handoff "
+                        "samples all did); execution time is toolchain-dependent and not included"],
+              "peak_rss_bytes": _peak_rss_bytes()}
+    del model
+    gc.collect()
+    return result
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------------------------------------------------------
+def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog="python -m orrery.quality_baseline", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    b = sub.add_parser("build-anchor", help="select and freeze the anchor slice from a shard set's held-out files")
+    b.add_argument("--shard-manifest", type=Path, required=True)
+    b.add_argument("--out", type=Path, required=True, help="new directory for anchor_docs.jsonl + anchor_manifest.json")
+    b.add_argument("--languages", nargs="+", default=None, help="default: every language of the shard manifest")
+    b.add_argument("--chars-per-language", type=int, default=DEFAULT_CHARS_PER_LANGUAGE)
+    b.add_argument("--max-doc-chars", type=int, default=DEFAULT_MAX_DOC_CHARS)
+    b.add_argument("--seed", type=int, default=DEFAULT_ANCHOR_SEED)
+
+    r = sub.add_parser("run", help="score checkpoints; one JSON + markdown receipt each")
+    r.add_argument("--checkpoints", nargs="+", type=Path, required=True, help="HF-format Orrery checkpoint dirs (read only)")
+    r.add_argument("--out-dir", type=Path, required=True)
+    r.add_argument("--anchor", type=Path, default=None, help="anchor dir from build-anchor (needed for the anchor part)")
+    size = r.add_mutually_exclusive_group()
+    size.add_argument("--quick", dest="mode", action="store_const", const="quick")
+    size.add_argument("--full", dest="mode", action="store_const", const="full")
+    r.set_defaults(mode="quick")
+    r.add_argument("--parts", nargs="+", choices=PARTS, default=list(PARTS))
+    r.add_argument("--suites", nargs="+", choices=sorted(SUITES), default=list(SUITES))
+    r.add_argument("--limit-per-suite", type=int, default=None, help="override the preset: first N problems of every suite")
+    r.add_argument("--anchor-rows-per-language", type=int, default=-1, help="override the preset (-1 = preset)")
+    r.add_argument("--anchor-languages", nargs="+", default=None, help="subset of the anchor's languages")
+    r.add_argument("--anchor-batch-size", type=int, default=1)
+    r.add_argument("--replay", type=int, default=1, help="anchor scoring passes per checkpoint (>= 2 measures variability)")
+    r.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
+    r.add_argument("--window", type=int, default=DEFAULT_WINDOW, help="evaluated generation/gold window (trained context)")
+    r.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
+    r.add_argument("--device", default="cpu", help="cpu | cuda | cuda:N")
+    r.add_argument("--dtype", default="auto", help="auto (cpu: float32, cuda: bfloat16) | float32 | bfloat16")
+    r.add_argument("--threads", type=int, default=None, help="torch CPU threads (default: torch's choice)")
+    r.add_argument("--intra-doc-backend", choices=("sdpa", "auto", "flex"), default="sdpa")
+    r.add_argument("--evalsets-root", type=Path, default=None, help="default: $ORRERY_PUBLIC_EVAL_ROOT (registry root)")
+    r.add_argument("--public-eval-manifest", type=Path, default=DECON.PUBLIC_MANIFEST_PATH)
+    r.add_argument("--allow-unsandboxed-exec", action="store_true")
+    r.add_argument("--isolation", choices=("windows-sandbox", "wsl", "auto"), default=None)
+    r.add_argument("--timeout", type=float, default=RM.ex.DEFAULT_RUN_TIMEOUT)
+    r.add_argument("--compile-timeout", type=float, default=RM.ex.DEFAULT_COMPILE_TIMEOUT)
+    r.add_argument("--workers", type=int, default=4)
+    r.add_argument("--plan", action="store_true", help="measure speed on the first checkpoint and print time estimates only")
+    args = ap.parse_args(argv)
+    if args.command == "run":
+        preset = PRESETS[args.mode]
+        if args.anchor_rows_per_language == -1:
+            args.anchor_rows_per_language = preset["anchor_rows_per_language"]
+        elif args.anchor_rows_per_language < 1:
+            ap.error("--anchor-rows-per-language must be >= 1 (or -1 for the preset)")
+        args.suite_limit = {k: (args.limit_per_suite if args.limit_per_suite is not None else preset["suite_limit"][k])
+                            for k in args.suites}
+        if args.replay < 1:
+            ap.error("--replay must be >= 1")
+        if "anchor" in args.parts and args.anchor is None:
+            ap.error("the anchor part needs --anchor")
+        if args.window < 1 or args.seq_len < 2 or args.max_new_tokens < 1:
+            ap.error("--window, --seq-len and --max-new-tokens must be positive")
+    return args
+
+
+def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
+    import torch
+
+    if args.threads is not None:
+        torch.set_num_threads(int(args.threads))
+    if args.isolation:
+        os.environ["ORRERY_EXEC_ISOLATION"] = args.isolation
+    workers = 1 if os.environ.get("ORRERY_EXEC_ISOLATION") else int(args.workers)
+    settings = ExecSettings(bool(args.allow_unsandboxed_exec), os.environ.get("ORRERY_EXEC_ISOLATION"),
+                            float(args.timeout), float(args.compile_timeout), workers)
+    if args.allow_unsandboxed_exec:
+        RM.require_execution_permission(True)
+    anchor = load_anchor(args.anchor) if args.anchor is not None else None
+    problems_by_suite: dict[str, list[Problem]] = {}
+    suite_meta: dict[str, Any] = {}
+    problems_full: dict[str, int] = {}
+    needs_suites = any(p in args.parts for p in ("pass1", "gold", "controls"))
+    for name in (args.suites if needs_suites else []):
+        try:
+            path, meta = resolve_suite_dataset(name, evalsets_root=args.evalsets_root, public_manifest=args.public_eval_manifest)
+        except BaselineError as exc:
+            suite_meta[name] = {"status": "UNMEASURED", "reason": str(exc)}
+            print(f"suite {name}: UNMEASURED ({exc})", flush=True)
+            continue
+        problems = load_suite(name, path, limit=args.suite_limit[name])
+        problems_by_suite[name] = problems
+        problems_full[name] = len(load_suite(name, path, limit=None)) if args.plan else len(problems)
+        meta.update(selected=len(problems), selected_ids_sha256=sha256_bytes("\n".join(p.pid for p in problems).encode()),
+                    selected_ids=[p.pid for p in problems], selection=f"first {args.suite_limit[name]} in dataset order"
+                    if args.suite_limit[name] is not None else "all")
+        suite_meta[name] = meta
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.plan:
+        result = plan(args, anchor, problems_full)
+        _write_text_atomic(out_dir / "plan.json", json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result, indent=2))
+        return [result]
+    controls: dict[str, Any] = {}
+    if "controls" in args.parts and problems_by_suite:
+        print("controls: canonical must pass, deliberate wrong answers must fail", flush=True)
+        controls = run_controls(problems_by_suite, settings)
+    receipts = []
+    for ckpt in args.checkpoints:
+        receipt = run_checkpoint(Path(ckpt), args, anchor=anchor, problems_by_suite=problems_by_suite,
+                                 suite_meta=suite_meta, controls=controls, settings=settings)
+        label = receipt["checkpoint"]["label"]
+        if any(r["checkpoint"]["label"] == label for r in receipts):
+            label = f"{label}-{next(iter(receipt['checkpoint']['weights_sha256'].values()))[:8]}"
+            receipt["checkpoint"]["label"] = label
+        _write_text_atomic(out_dir / f"{label}.baseline.json", json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
+        _write_text_atomic(out_dir / f"{label}.baseline.md", render_markdown(receipt))
+        print(f"wrote {label}.baseline.json / .md", flush=True)
+        receipts.append(receipt)
+    write_index(out_dir, receipts)
+    return receipts
+
+
+def main(argv: Optional[Sequence[str]] = None) -> Any:
+    args = _parse_args(argv)
+    if args.command == "build-anchor":
+        m = build_anchor(args.shard_manifest, args.out, languages=args.languages, chars_per_language=args.chars_per_language,
+                         max_doc_chars=args.max_doc_chars, seed=args.seed)
+        print(json.dumps({"anchor_id": m["anchor_id"], "docs_sha256": m["docs_sha256"], "n_docs": m["n_docs"]}, indent=2))
+        return m
+    return _run(args)
+
+
+if __name__ == "__main__":
+    main()
