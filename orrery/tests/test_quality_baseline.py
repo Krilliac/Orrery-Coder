@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -127,7 +129,7 @@ def _evalsets(root: Path, rows=HE_ROWS) -> tuple[Path, Path]:
     return root / "evalsets", committed
 
 
-def _stub_untrusted_exec(monkeypatch):
+def _stub_untrusted_exec(monkeypatch, *, stderr="stubbed", status="fail"):
     """Model samples are never executed in tests; trusted control programs run for real."""
     real = QB._run_programs
     seen = []
@@ -136,7 +138,7 @@ def _stub_untrusted_exec(monkeypatch):
         if trusted:
             return real(items, settings, trusted=True)
         seen.extend(items)
-        return [QB.RM.ex.ExecResult(False, "fail", "", "stubbed", 0.0) for _ in items]
+        return [QB.RM.ex.ExecResult(False, status, "", stderr, 0.0) for _ in items]
 
     monkeypatch.setattr(QB, "_run_programs", fake)
     return seen
@@ -215,13 +217,15 @@ def test_anchor_is_bitwise_identical_across_runs_and_replays_on_cpu_fp32(tmp_pat
 
 def test_receipt_schema_end_to_end(tmp_path, monkeypatch, anchor_dir, ckpt):
     evalsets, committed = _evalsets(tmp_path)
-    seen = _stub_untrusted_exec(monkeypatch)
+    # the stubbed executor reports a traceback that names a local file: it must not reach samples.jsonl
+    local_file = tmp_path / "w" / "main.py"
+    seen = _stub_untrusted_exec(monkeypatch, stderr=f'Traceback:\n  File "{local_file}", line 3\n')
     out = tmp_path / "out"
     receipts = QB.main([
-        "run", "--checkpoints", str(ckpt), "--anchor", str(anchor_dir), "--out-dir", str(out), "--quick",
+        "run", "--checkpoints", str(ckpt), "--anchor", str(anchor_dir), f"--out-dir={out}", "--quick",
         "--suites", "humaneval_plus", "--evalsets-root", str(evalsets), "--public-eval-manifest", str(committed),
         "--seq-len", "64", "--window", "128", "--max-new-tokens", "8", "--device", "cpu", "--allow-unsandboxed-exec",
-        "--workers", "1"])
+        "--execution-environment", "test-box", "--workers", "1"])
     r = receipts[0]
     label = r["checkpoint"]["label"]
     assert label == "run-0"
@@ -251,7 +255,18 @@ def test_receipt_schema_end_to_end(tmp_path, monkeypatch, anchor_dir, ckpt):
     assert g["status"] == "ok" and g["n_items"] == 2 and g["over_window_excluded"] == 1 and g["bpb"] > 0
     # controls ran for real: canonical solutions pass, the deliberate wrong answers fail
     ctl = on_disk["controls"]["humaneval_plus"]
-    assert ctl["ok"] is True and ctl["canonical"]["passed"] == 3 and ctl["negative"]["failed"] == 3
+    assert ctl["result"] == "passed" and ctl["ok"] is True and ctl["canonical"]["passed"] == 3
+    assert ctl["canonical"]["via"] == {"assemble": 3} and ctl["negative"]["caught"] == 3
+    # validity is gated on the controls, and recorded with the execution environment
+    assert s["controls"] == "passed" and s["valid"] is True and on_disk["pass_at_1"]["valid_suites"] == ["humaneval_plus"]
+    assert s["execution_environment"] == "test-box" and on_disk["settings"]["execution_environment"] == "test-box"
+    assert on_disk["settings"]["execution_backend"].startswith("native-unsandboxed") and on_disk["infra_errors"] == 0
+    gen = on_disk["pass_at_1"]["generation_config"]
+    assert gen["do_sample"] is False and gen["num_beams"] == 1 and gen["repetition_penalty"] == 1.0
+    assert gen["no_repeat_ngram_size"] == 0 and gen["min_length"] == 0 and gen["eos_token_id"] == [2, 15]
+    assert c["bos_token_id"] == 15 and on_disk["anchor"]["training_overlap"]["status"] == "unverified"
+    md = (out / f"{label}.baseline.md").read_text(encoding="utf-8")
+    assert "valid (controls)" in md and "yes (passed)" in md and "`test-box`" in md
     # raw samples preserve the input ids: <|file_sep|> opener, no <bos>, budget never above the window
     rows = [json.loads(x) for x in (out / label / "samples.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 3
@@ -262,8 +277,15 @@ def test_receipt_schema_end_to_end(tmp_path, monkeypatch, anchor_dir, ckpt):
             assert row["prompt_len"] + len(row["new_ids"]) <= 128
     over = [row for row in rows if row["status"] == "over_window"]
     assert len(over) == 1 and over[0]["budget"] == 0 and over[0]["new_ids"] == []
-    # no local absolute path leaks into the receipt
-    assert str(tmp_path) not in json.dumps(on_disk) and str(tmp_path).replace("\\", "/") not in json.dumps(on_disk)
+    executed = [row for row in rows if row["status"] != "over_window"]
+    assert all(row["redacted_fields"] == ["stderr_tail"] for row in executed)
+    # no local absolute path leaks into the receipt, the samples or the command line (incl. --out-dir=PATH)
+    samples_text = (out / label / "samples.jsonl").read_text(encoding="utf-8")
+    for text in (json.dumps(on_disk), samples_text):
+        assert str(tmp_path) not in text and str(tmp_path).replace("\\", "/") not in text
+        assert str(tmp_path).replace("\\", "\\\\") not in text
+    assert any(a.startswith("--out-dir=<WORK>/") for a in on_disk["command"])
+    assert "<local diagnostic redacted>" not in json.dumps(on_disk)
     assert json.loads((out / "baseline_index.json").read_text(encoding="utf-8"))["anchor_comparable"] is True
 
 
@@ -274,16 +296,17 @@ def test_controls_catch_a_broken_reference_and_a_weak_test(tmp_path):
     problems = QB.humaneval_plus_problems(rows)
     settings = QB.ExecSettings(True, None, 15.0, 30.0, 2)
     res = QB.run_controls({"humaneval_plus": problems}, settings)["humaneval_plus"]
-    assert res["status"] == "ok" and res["ok"] is False
+    assert res["status"] == "ok" and res["result"] == "failed" and res["ok"] is False
     assert res["canonical"]["passed"] == 2 and [f["id"] for f in res["canonical"]["failed"]] == ["HumanEval/1"]
-    assert res["negative"]["survivors"] == ["HumanEval/9"] and res["negative"]["failed"] == 2
+    assert res["negative"]["survivors"] == ["HumanEval/9"] and res["negative"]["caught"] == 2
+    assert QB.suite_validity({"humaneval_plus": res}, "humaneval_plus", QB.PARTS)[:2] == ("failed", False)
 
 
 def test_controls_and_suites_are_unmeasured_without_an_execution_permission(tmp_path, monkeypatch, ckpt):
     problems = QB.humaneval_plus_problems(HE_ROWS[:1])
     settings = QB.ExecSettings(False, None, 15.0, 30.0, 1)
     ctl = QB.run_controls({"humaneval_plus": problems}, settings)["humaneval_plus"]
-    assert ctl["status"] == "UNMEASURED" and "not probed" in ctl["reason"]
+    assert ctl["status"] == "UNMEASURED" and ctl["result"] == "not run" and "not probed" in ctl["reason"]
     model, tok, _m, doc_start = QB.load_checkpoint(ckpt, torch.device("cpu"), torch.float32)
     entry = QB.evaluate_suite(model, tok, problems, device=torch.device("cpu"), doc_start=doc_start, window=128,
                               max_new_tokens=4, settings=settings, sink=[])
@@ -375,3 +398,250 @@ def test_index_reports_replay_snr_for_two_checkpoints(tmp_path, tok_dir, anchor_
     assert snr["zero_noise"] is True and snr["signal"] > 0  # fp32 CPU replays are exact; two random models differ
     labels = {c["label"] for c in index["checkpoints"]}
     assert labels == {"run-0", "run-1"}
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# review fixes (B1-B3, S1-S7, NITs)
+# ------------------------------------------------------------------------------------------------------------------
+def test_colliding_labels_get_unique_samples_files(tmp_path, monkeypatch, tok_dir):
+    """B1: two checkpoints whose directories give the same label never share <out>/<label>/samples.jsonl."""
+    a = _make_checkpoint(tmp_path / "A", tok_dir, seed=0)
+    b = _make_checkpoint(tmp_path / "B", tok_dir, seed=1)
+    b_same = tmp_path / "B" / "run-0" / "hf"
+    b_same.parent.mkdir(parents=True)
+    b.rename(b_same)  # .../A/run-0/hf and .../B/run-0/hf: both label "run-0"
+    evalsets, committed = _evalsets(tmp_path, rows=HE_ROWS[:2])
+    _stub_untrusted_exec(monkeypatch)
+    out = tmp_path / "out"
+    receipts = QB.main(["run", "--checkpoints", str(a), str(b_same), "--parts", "pass1", "--suites", "humaneval_plus",
+                        "--evalsets-root", str(evalsets), "--public-eval-manifest", str(committed), "--window", "128",
+                        "--max-new-tokens", "4", "--out-dir", str(out), "--allow-unsandboxed-exec", "--workers", "1"])
+    labels = [r["checkpoint"]["label"] for r in receipts]
+    assert len(set(labels)) == 2 and all(lab.startswith("run-0-") for lab in labels)
+    paths = [r["samples_file"]["path"] for r in receipts]
+    assert len(set(paths)) == 2
+    for r in receipts:
+        assert _sha(out / r["samples_file"]["path"]) == r["samples_file"]["sha256"]
+        assert (out / f"{r['checkpoint']['label']}.baseline.json").is_file()
+    assert not (out / "run-0").exists()
+    with pytest.raises(QB.BaselineError, match="listed twice"):
+        QB.assign_labels([a, a], [QB.checkpoint_identity(a)] * 2)
+
+
+def test_negative_controls_count_only_real_failures(monkeypatch):
+    """B3: a negative is caught only by fail/compile_error; MultiPL-E (no references) is partial; neither is valid."""
+    problems = QB.humaneval_plus_problems(HE_ROWS[:2])
+    settings = QB.ExecSettings(True, None, 15.0, 30.0, 1)
+    monkeypatch.setattr(QB, "toolchain", lambda lang, s: QB.RM.ex.Toolchain(True, "stub", "stub", {}))
+
+    def runner(neg_statuses):
+        def fake(items, settings, *, trusted):
+            assert trusted
+            n_canon = len(items) - len(neg_statuses)
+            ok = [QB.RM.ex.ExecResult(True, "pass", "", "", 0.0)] * n_canon
+            return ok + [QB.RM.ex.ExecResult(st == "pass", st, "", "", 0.0) for st in neg_statuses]
+        return fake
+
+    for bad in ("infra_error", "timeout", "skipped_toolchain"):
+        monkeypatch.setattr(QB, "_run_programs", runner(["fail", bad]))
+        res = QB.run_controls({"humaneval_plus": problems}, settings)["humaneval_plus"]
+        assert res["result"] == "failed" and res["negative"]["caught"] == 1
+        assert res["negative"]["inconclusive"] == [{"id": "HumanEval/1", "status": bad}]
+        assert res["infra_errors"] == (1 if bad == "infra_error" else 0)
+    monkeypatch.setattr(QB, "_run_programs", runner(["compile_error", "fail"]))
+    assert QB.run_controls({"humaneval_plus": problems}, settings)["humaneval_plus"]["result"] == "passed"
+    mpe = QB.multilang_problems([{"name": "HumanEval_0_x", "language": "cpp", "prompt": "int f() {\n",
+                                  "tests": "}\nint main() { return f() == 1 ? 0 : 1; }\n", "stop_tokens": ["\n}"]}],
+                                "multipl_e_cpp", "cpp", has_canonical=False)
+    monkeypatch.setattr(QB, "_run_programs", runner(["fail"]))
+    ctl = QB.run_controls({"multipl_e_cpp": mpe}, settings)
+    assert ctl["multipl_e_cpp"]["result"] == "partial" and ctl["multipl_e_cpp"]["ok"] is False
+    assert QB.suite_validity(ctl, "multipl_e_cpp", QB.PARTS)[:2] == ("partial", False)
+    assert QB.suite_validity(ctl, "multipl_e_cpp", ("pass1",))[:2] == ("not run", False)
+
+
+def test_intra_doc_mask_with_a_different_bos_is_refused(tmp_path, tok_dir, ckpt):
+    """S1: an intra_doc_mask model whose bos_token_id is not the <|file_sep|> opener is out of regime."""
+    bad = tmp_path / "bad"
+    shutil.copytree(ckpt, bad)
+    cfg = json.loads((bad / "config.json").read_text(encoding="utf-8"))
+    cfg["bos_token_id"] = 1  # the opener stays <|file_sep|> (recorded), so only the mask/opener mismatch is wrong
+    cfg["document_start"] = {"id": 15, "kind": "file_sep"}
+    (bad / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(QB.BaselineError, match="bos_token_id=1"):
+        QB.load_checkpoint(bad, torch.device("cpu"), torch.float32)
+    QB.refuse_intra_doc_start_mismatch(type("C", (), {"intra_doc_mask": False, "bos_token_id": 1})(), (15, "file_sep"))
+
+
+def test_training_overlap_needs_a_matching_training_manifest(tmp_path, anchor_dir):
+    """S2: unverified without a training manifest, disjoint only when generation and split hashes match."""
+    anchor = QB.load_anchor(anchor_dir)
+    assert anchor.manifest["training_overlap"]["same_shard_set_train_split"].startswith("unverified")  # fixture: no split
+    src = {**anchor.manifest["source"], "heldout_repo_list_sha256": "a" * 64, "split_manifest_sha256": "b" * 64}
+    split_anchor = QB.Anchor({**anchor.manifest, "source": src, "training_overlap": QB.anchor_overlap_basis(src)},
+                             anchor.manifest_sha256, anchor.docs)
+    assert split_anchor.manifest["training_overlap"]["same_shard_set_train_split"] == "disjoint by repo split"
+    assert QB.training_overlap(split_anchor, None)["status"] == "unverified"
+    match = tmp_path / "train_manifest.json"
+    match.write_text(json.dumps({"generation": src["generation"], "heldout_repo_list_sha256": "a" * 64,
+                                 "split_manifest_sha256": "b" * 64}), encoding="utf-8")
+    ok = QB.training_overlap(split_anchor, match)
+    assert ok["status"] == "disjoint by repo split" and ok["training_manifest"]["sha256"] == _sha(match)
+    other = tmp_path / "cloud_manifest.json"
+    other.write_text(json.dumps({"generation": "gen-cloud", "heldout_repo_list_sha256": "a" * 64,
+                                 "split_manifest_sha256": "c" * 64}), encoding="utf-8")
+    mism = QB.training_overlap(split_anchor, other)
+    assert mism["status"] == "mismatch" and "generation" in mism["reason"]
+    assert QB.training_overlap(anchor, match)["status"] == "unverified"  # the anchor itself records no split
+
+
+def test_row_hash_includes_the_shape():
+    """S3: the same token stream cut at another seq_len never shares a row hash."""
+    stream = torch.arange(128, dtype=torch.long)
+    assert QB.rows_sha256(stream.view(2, 64)) != QB.rows_sha256(stream.view(4, 32))
+    assert QB.rows_sha256(stream.view(2, 64)) == QB.rows_sha256(stream.clone().view(2, 64))
+
+
+def test_compare_refuses_non_comparable_receipts(tmp_path, anchor_dir, ckpt):
+    """S4: receipts from different invocations compare only with equal keys (seq_len, backend, numeric mode, rows)."""
+    base = ["run", "--checkpoints", str(ckpt), "--anchor", str(anchor_dir), "--parts", "anchor", "--threads", "1"]
+    r64 = QB.main(base + ["--seq-len", "64", "--out-dir", str(tmp_path / "a")])[0]
+    r64b = QB.main(base + ["--seq-len", "64", "--out-dir", str(tmp_path / "b")])[0]
+    r32 = QB.main(base + ["--seq-len", "32", "--out-dir", str(tmp_path / "c")])[0]
+    same = QB.compare_receipts([r64, r64b])
+    assert same["refused"] == 0 and same["pairs"][0]["anchor"]["status"] == "comparable"
+    assert same["pairs"][0]["anchor"]["delta_bpb"] == 0.0
+    diff = QB.compare_receipts([r64, r32])
+    assert diff["refused"] == 1 and diff["pairs"][0]["anchor"]["status"] == "refused"
+    assert {"seq_len", "scored_rows_sha256"} <= set(diff["pairs"][0]["anchor"]["differs"])
+    other_backend = json.loads(json.dumps(r64b))
+    other_backend["numeric_mode"]["intra_doc_backend"]["resolved"] = "flex"
+    assert set(QB.compare_receipts([r64, other_backend])["pairs"][0]["anchor"]["differs"]) == {"intra_doc_backend"}
+    files = [tmp_path / d / "run-0.baseline.json" for d in ("a", "c")]
+    assert QB.cli(["compare", "--receipts", *map(str, files), "--out", str(tmp_path / "cmp.json")]) == QB.EXIT_REFUSED
+    assert json.loads((tmp_path / "cmp.json").read_text(encoding="utf-8"))["refused"] == 1
+    files = [tmp_path / d / "run-0.baseline.json" for d in ("a", "b")]
+    assert QB.cli(["compare", "--receipts", *map(str, files)]) == 0
+
+
+def test_greedy_decoding_ignores_the_checkpoint_generation_config(ckpt):
+    """S5: penalties / n-gram bans / min lengths in the model's generation_config cannot change the greedy path."""
+    model, tok, meta, doc_start = QB.load_checkpoint(ckpt, torch.device("cpu"), torch.float32)
+    ids = QB.encode_document_prompt(tok, "def f(x):\n    return", doc_start, path="a.py")
+    stop = set(QB.generation_stop_ids(tok))
+    manual = []
+    seq = list(ids)
+    with torch.no_grad():
+        for _ in range(12):
+            nxt = int(model(input_ids=torch.tensor([seq])).logits[0, -1].argmax())
+            manual.append(nxt)
+            seq.append(nxt)
+            if nxt in stop:
+                break
+    model.generation_config.repetition_penalty = 50.0
+    model.generation_config.no_repeat_ngram_size = 1
+    model.generation_config.min_new_tokens = 12
+    model.generation_config.suppress_tokens = sorted(set(manual))
+    got = QB.greedy_complete(model, tok, ids, device=torch.device("cpu"), window=2048, max_new_tokens=12, stops=(),
+                             skip_leading_newlines=False)
+    assert got["new_ids"] == manual
+    assert model.generation_config.repetition_penalty == 1.0 and model.generation_config.suppress_tokens is None
+    assert isinstance(meta["generation_config_replaced"], dict)
+
+
+MBPP_ROWS = [
+    {"task_id": 7, "prompt": "Write a function to add two numbers.", "code": "def add2(a, b):\n    return a + b\n",
+     "test": "assert add2(1, 2) == 3\nassert add2(0, 0) == 0\n", "test_list": ["assert add2(1, 2) == 3"],
+     "test_imports": []},
+    {"task_id": 8, "prompt": "Write a function to add two numbers via a helper.",
+     "code": "def _h(x):\n    return x\n\ndef add3(a, b):\n    return _h(a) + b\n",
+     "test": "assert add3(1, 2) == 3\nassert add3(2, 2) == 4\n", "test_list": ["assert add3(1, 2) == 3"],
+     "test_imports": []},
+]
+
+
+def test_python_references_go_through_the_model_assembly():
+    """S6: a completion-shaped reference is assembled exactly like model output and must pass that way."""
+    he = QB.humaneval_plus_problems(HE_ROWS[:2])
+    for p, row in zip(he, HE_ROWS[:2], strict=True):
+        reference = (row["prompt"] + row["canonical_solution"])[len(p.prompt):]
+        assert p.canonical_via == "assemble" and p.canonical_program == p.assemble(reference)
+    mb = QB.mbpp_plus_problems(MBPP_ROWS)
+    assert mb[0].canonical_via == "assemble" and mb[0].canonical_program == mb[0].assemble(MBPP_ROWS[0]["code"].strip())
+    assert mb[1].canonical_via.startswith("raw:") and "_h" in mb[1].canonical_program
+    res = QB.run_controls({"mbpp_plus": mb}, QB.ExecSettings(True, None, 15.0, 30.0, 2))["mbpp_plus"]
+    assert res["result"] == "passed" and res["canonical"]["via"] == {"assemble": 1, "raw": 1}
+    assert res["negative"]["caught"] == 2
+
+
+def test_public_eval_check_fails_on_the_wrong_root_and_repo_suites_are_pinned(tmp_path, monkeypatch):
+    """S7: decon.check_public_eval_file refuses a non-evalsets entry; the repo suites verify against a pinned hash."""
+    with pytest.raises(QB.DECON.EvalFreezeError, match="not the public eval root"):
+        QB.DECON.check_public_eval_file("repo:orrery-zero/eval/multilang/bash_suite.jsonl", registry_path=QB.REGISTRY_PATH)
+    evalsets, committed = _evalsets(tmp_path)
+    path, digest = QB.DECON.check_public_eval_file("evalsets:humaneval_plus/problems.jsonl", registry_path=QB.REGISTRY_PATH,
+                                                   root_dir=evalsets, public_manifest=committed)
+    assert digest == _sha(path)
+    _path, meta = QB.resolve_suite_dataset("powershell_suite", evalsets_root=None, public_manifest=committed)
+    assert meta["sha256_lf"] == QB.REPO_SUITE_SHA256_LF["powershell_suite"]
+    monkeypatch.setitem(QB.REPO_SUITE_SHA256_LF, "bash_suite", "0" * 64)
+    with pytest.raises(QB.BaselineError, match="pinned"):
+        QB.resolve_suite_dataset("bash_suite", evalsets_root=None, public_manifest=committed)
+
+
+def test_execution_environment_label_grants_nothing(monkeypatch):
+    base = ["run", "--checkpoints", "x", "--out-dir", "o", "--parts", "pass1"]
+    with pytest.raises(SystemExit):
+        QB._parse_args(base + ["--execution-environment", "disposable-gcp-vm"])
+    with pytest.raises(SystemExit):
+        QB._parse_args(base + ["--execution-environment", "../bad label", "--allow-unsandboxed-exec"])
+    args = QB._parse_args(base + ["--execution-environment", "disposable-gcp-vm", "--allow-unsandboxed-exec"])
+    assert args.execution_environment == "disposable-gcp-vm"
+
+
+def test_isolation_scope_restores_the_environment(monkeypatch):
+    s = QB.ExecSettings(False, "wsl", 1.0, 1.0, 1)
+    with QB.isolation_scope(s):
+        assert os.environ["ORRERY_EXEC_ISOLATION"] == "wsl"
+    assert "ORRERY_EXEC_ISOLATION" not in os.environ
+    monkeypatch.setenv("ORRERY_EXEC_ISOLATION", "auto")
+    with QB.isolation_scope(QB.ExecSettings(True, None, 1.0, 1.0, 1)):
+        assert "ORRERY_EXEC_ISOLATION" not in os.environ
+    assert os.environ["ORRERY_EXEC_ISOLATION"] == "auto"
+
+
+def test_portable_argv_and_compile_outcome(tmp_path):
+    argv = QB.portable_argv(["run", f"--out-dir={tmp_path}", str(tmp_path), "--quick", "--x=plain"])
+    assert str(tmp_path) not in " ".join(argv) and argv[1].startswith("--out-dir=<WORK>/") and argv[-1] == "--x=plain"
+    R = QB.RM.ex.ExecResult
+    assert QB.compile_outcome(R(False, "compile_error", "", "", 0.0)) is False
+    assert QB.compile_outcome(R(False, "timeout", "", "[compile timeout] cc1plus", 0.0)) is False
+    assert QB.compile_outcome(R(False, "timeout", "", "", 0.0)) is True  # the compiled program ran out of time
+    assert QB.compile_outcome(R(False, "timeout", "", "[isolation wall limit] x", 0.0)) is None
+    assert QB.compile_outcome(R(False, "infra_error", "", "", 0.0)) is None
+    assert QB.compile_outcome(R(True, "pass", "", "", 0.0)) is True
+
+
+def test_plan_without_a_full_anchor_row_is_a_clear_error(tmp_path, anchor_dir, ckpt):
+    with pytest.raises(QB.BaselineError, match="no anchor language has a full row"):
+        QB.main(["run", "--checkpoints", str(ckpt), "--anchor", str(anchor_dir), "--parts", "anchor", "--plan",
+                 "--seq-len", "1000000", "--out-dir", str(tmp_path / "p")])
+
+
+def test_build_anchor_refuses_an_incomplete_directory(tmp_path, tok_dir):
+    manifest = _shard_set(tmp_path / "shards", tok_dir)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / QB.ANCHOR_MANIFEST).write_text("", encoding="utf-8")  # claimed by a build that never finished
+    with pytest.raises(QB.BaselineError, match="incomplete anchor"):
+        QB.build_anchor(manifest, tmp_path / "a", chars_per_language=1500, max_doc_chars=4000)
+
+
+def test_infra_errors_make_the_cli_exit_non_zero(tmp_path, monkeypatch, ckpt):
+    evalsets, committed = _evalsets(tmp_path, rows=HE_ROWS[:1])
+    _stub_untrusted_exec(monkeypatch, status="infra_error")
+    code = QB.cli(["run", "--checkpoints", str(ckpt), "--parts", "pass1", "--suites", "humaneval_plus",
+                   "--evalsets-root", str(evalsets), "--public-eval-manifest", str(committed), "--window", "128",
+                   "--max-new-tokens", "4", "--out-dir", str(tmp_path / "o"), "--allow-unsandboxed-exec"])
+    assert code == QB.EXIT_INFRA
+    receipt = json.loads((tmp_path / "o" / "run-0.baseline.json").read_text(encoding="utf-8"))
+    assert receipt["infra_errors"] == 1 and receipt["pass_at_1"]["suites"]["humaneval_plus"]["valid"] is False

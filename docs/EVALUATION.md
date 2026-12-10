@@ -58,9 +58,14 @@ python -m orrery.quality_baseline run --checkpoints <CKPT_A> [<CKPT_B> ...] --an
 | `--seq-len` (2048), `--window` (2048), `--max-new-tokens` (384) | anchor row length, the evaluated generation and gold window, and the generation budget |
 | `--evalsets-root` | root of the public eval exports (default `$ORRERY_PUBLIC_EVAL_ROOT`) |
 | `--threads N` | number of torch CPU threads |
+| `--execution-environment LABEL` | a label for where code runs (for example `disposable-gcp-vm`), recorded next to the execution backend in every receipt. It grants nothing: native execution still needs `--allow-unsandboxed-exec` |
+| `--training-manifest PATH` | the shard manifest of the checkpoint's training set, checked against the anchor's repository split (see "Training overlap" below) |
 
-The device and dtype default to `cpu` and `float32`. On `cuda` the dtype defaults to `bfloat16`, and evaluation uses bf16
-autocast as the trainer's validation does. Checkpoints and data are only read. The run writes only under `--out-dir`.
+The device and dtype default to `cpu` and `float32`. On `cuda` the dtype defaults to `bfloat16`. Autocast applies to
+anchor scoring only, and follows the trainer's validation rule (`train_lm.evaluate_val` → `training_autocast`): bf16
+autocast on CUDA, and on CPU only when the parameters are bf16 (`--dtype bfloat16`). A CPU float32 run uses no
+autocast. Generation and gold-span scoring never use autocast; they run in the parameter dtype. The receipt records the
+result in `numeric_mode.autocast`. Checkpoints and data are only read. The run writes only under `--out-dir`.
 
 ### Code execution
 
@@ -68,7 +73,45 @@ Generated code runs only through `executors.run_program`. Either an isolation ba
 `ORRERY_EXEC_ISOLATION`; see `orrery-zero/exec_isolation/README.md`), or native execution is enabled explicitly with
 `--allow-unsandboxed-exec`. Native mode has job-object resource limits but no file, network or account isolation. With
 neither, every suite is reported `UNMEASURED` (the anchor and gold-span BPB still run). The receipt records the backend in
-`settings.execution_backend`.
+`settings.execution_backend` (native mode names the containment and OS: a Windows job object, or rlimits plus a process
+group on POSIX) and the `--execution-environment` label in `settings.execution_environment`. Each suite and each control
+entry carries both fields as well. The runner reads the isolation selection once and passes it in its settings; the
+process environment is changed only around executor calls (the executors read `ORRERY_EXEC_ISOLATION` and nothing else),
+and the old value is restored afterwards.
+
+### Running on a disposable Linux VM
+
+The full run is meant for a throwaway GCP Linux VM, with no Windows Sandbox. Native execution on the VM is still native
+execution, so the run must be started with `--allow-unsandboxed-exec` explicitly, and should be labelled:
+
+```
+python -m orrery.quality_baseline run --checkpoints <CKPT> --anchor <ANCHOR_DIR> --out-dir <OUT> --full \
+    --allow-unsandboxed-exec --execution-environment disposable-gcp-vm [--device cuda]
+```
+
+On Linux the existing executors find each toolchain on `PATH`: `g++ --version` (C++), `dotnet --version` (C#; the
+target framework is taken from the major version, and the restored project template is cached under
+`$ORRERY_MULTILANG_CACHE_DIR`, else `~/.cache/orrery/multilang`), `pwsh --version` (PowerShell), and `bash` from `PATH`
+(on Windows it is Git Bash). Python samples run with the evaluating interpreter (`sys.executable -I`). This was checked
+by reading `executors.detect_toolchains`; it has not been run on a Linux machine yet.
+
+Provisioning list (Debian or Ubuntu image):
+
+| Need | Package |
+|---|---|
+| Python 3 and a venv (3.12.10 was used here) | apt `python3`, `python3-venv`, `python3-pip` |
+| Model and evaluation code | pip `-r requirements.txt` (torch 2.14.1, transformers 5.24.1, safetensors 0.8.0, tokenizers 0.23.3) |
+| HumanEval+ / MBPP+ tests (they import numpy) | pip `numpy==2.5.5` (the `requirements-training.txt` pin), in the same venv that runs the evaluation |
+| C++ (MultiPL-E C++) | apt `g++` |
+| C# (MultiPL-E C#) | apt `dotnet-sdk-8.0` (in the Ubuntu archive; on Debian, from the Microsoft package repository) |
+| PowerShell suite | apt `powershell` (from the Microsoft package repository, `packages.microsoft.com`) |
+| Bash suite | `bash` (preinstalled), plus the coreutils / util-linux tools the suite's tests call |
+| Source commit in receipts | apt `git` |
+
+Before the full run, check that `python -m orrery.quality_baseline run ... --parts controls` reports
+`result: passed` for every suite (and `partial` for MultiPL-E). A toolchain that is missing shows up there as
+`UNMEASURED` with the probe's reason. The first C# control runs `dotnet restore` once for the cached template. The
+template has no package references, but whether that restore needs network access on a fresh VM has not been checked.
 
 ## 3. What a receipt contains
 
@@ -79,7 +122,12 @@ neither, every suite is reported `UNMEASURED` (the anchor and gold-span BPB stil
   - A `stage_receipt.json` beside the checkpoint, if there is one, is read and its `safetensors_sha256` is checked
     against the weights. Training progress is taken from that receipt and nowhere else. Without one it stays `unknown`.
   - The source commit and a dirty flag, the torch, transformers and tokenizers versions, the device, the dtype and the
-    command (with paths replaced by portable labels).
+    command (with paths replaced by portable labels, including `--opt=PATH` forms).
+  - The config's `bos_token_id` and `eos_token_id`. A model with `intra_doc_mask` whose `bos_token_id` is not the
+    `<|file_sep|>` id is refused, as `train_lm` refuses it on `--resume`: its mask would never open a new document.
+  - A `stage_receipt.json`'s `hf_repo` is not copied (it is shown as omitted).
+  - Labels are settled for every checkpoint before anything is written. Two checkpoints whose directories give the
+    same label get the first 8 hex digits of their weights sha256 appended, and the same directory listed twice is refused.
   - The timings and the peak working set.
 - **Numeric mode.**
   - The device type, the parameter dtypes, autocast, the float32 matmul precision and the thread count.
@@ -87,28 +135,46 @@ neither, every suite is reported `UNMEASURED` (the anchor and gold-span BPB stil
   - The evaluated window, kept separate from the config's `max_position_embeddings` (32,768 here, while training used 2,048).
 - **Anchor.**
   - The anchor id and hashes, and a `tokenizer_matches_shard_tokenizer` flag.
-  - `seq_len`, batch size, the row limit and the `scored_rows_sha256` of the exact token rows scored.
+  - `seq_len`, batch size, the row limit and the `scored_rows_sha256` of the exact token rows scored. Each row hash
+    covers the row shape (`n_rows x seq_len`) as well as the token ids, so the same stream cut at another `seq_len`
+    never shares a hash.
   - Masking. Each document is encoded as `<|file_sep|>` id + `{path}\n{code}` + `<eos>`. Each language's stream is cut into
     rows of `seq_len` tokens, and the trailing partial row is dropped and counted. The scored targets are `x[:, 1:]` of
     each row, as in `evaluate_val`. Special tokens count 0 bytes; path headers count as text.
   - Total NLL, scored tokens and bytes, BPB and macro BPB.
   - For each language: the same totals and the NLL of each batch, for paired comparisons.
   - `replay`: the BPB and NLL of each pass, their standard deviation and range, and whether the passes are bitwise identical.
+  - `training_overlap` (also written into `anchor_manifest.json` by `build-anchor`). The anchor's held-out files are
+    split from their own shard set's training split by repository, so that train split is `disjoint by repo split`
+    (when the shard manifest records `heldout_repo_list_sha256` and `split_manifest_sha256`). Any other training set
+    (for example the cloud `pretrain_v4_fim` family) is `unverified`, unless `--training-manifest PATH` names its shard
+    manifest and that manifest's `generation`, `heldout_repo_list_sha256` and `split_manifest_sha256` all equal the
+    anchor source's. Then the status is `disjoint by repo split`; if they differ it is `mismatch`.
 - **pass@1** (greedy, one sample per problem). Prompts are `<|file_sep|>{path}\n{prompt}` encoded with special tokens
   off: no `<bos>` and no chat format.
   - Python uses the E1 harness prompts (`prompt.rstrip()`, MBPP `# Task:` header) and E1 assembly. The other languages
     use `run_multilang_eval`'s assembly (prompt + completion cut at the first stop + tests).
+  - Decoding uses an explicit `GenerationConfig` (`do_sample=False`, `num_beams=1`, `repetition_penalty=1.0`,
+    `no_repeat_ngram_size=0`, `min_length=0`), recorded in `pass_at_1.generation_config`. The checkpoint's own
+    `generation_config.json` is replaced on load (what was replaced is recorded), so it cannot change the greedy path.
   - Per suite:
+    - `valid`, `controls` and `validity_reason`. A suite is valid only when its controls ran and passed. With
+      negative controls only (MultiPL-E has no reference solutions) the controls are `partial` and the suite is not
+      valid. The markdown shows validity next to each suite.
     - the pass rate with a 95 % Wilson interval over the full selected denominator. Problems that are over the window,
       hit an infrastructure error or have no toolchain count as failures and are reported separately.
     - parse success: `ast.parse` for Python, with nothing executed; the executor's compile phase for C++ and C#; "not
-      measured" for Bash and PowerShell.
+      measured" for Bash and PowerShell. A compile-phase timeout (`[compile timeout]`) counts as not compiled; a
+      timeout while the compiled program ran counts as compiled; infrastructure errors, skipped toolchains and isolation
+      wall-limit timeouts are left out and counted as `unknown`.
     - stop behaviour (`ended_by`: `eos`, `file_sep`, `stop_string`, `length` or `window`), the EOS rate, the
       output-limit rate and the number of immediate EOS.
     - repetition: `rep4 = 1 - distinct/total` token 4-grams; a sample is repetitive at `rep4 >= 0.5` with at least 32 tokens.
     - the dataset's registry id, sha256, revision and selected problem ids.
   - `samples.jsonl` keeps every prompt id list, the generated ids, the raw text, the part of the completion used and the
-    program's sha256.
+    program's sha256. Every row goes through `artifact_paths.portable_value`, like the receipt: a field that held a
+    local path (usually an executor `stderr_tail`) is replaced and listed in `redacted_fields`. The token ids are
+    never redacted, so the model's text can still be decoded from them.
 - **Gold-span BPB.** The likelihood of the reference completion, scored with `likelihood_code_eval`. Items over the window
   are excluded and counted, never truncated. MultiPL-E has no reference solutions, so it is `UNMEASURED` there.
   Decontamination is not re-checked by this runner: `likelihood_code_eval` records the Bash and PowerShell suites as not covered by the
@@ -119,16 +185,42 @@ neither, every suite is reported `UNMEASURED` (the anchor and gold-span BPB stil
   - C++ returns `{}` and C# returns `default`, both of which compile and then fail;
   - Bash and PowerShell echo a marker string.
 
-  A reference solution that fails, or a wrong answer that passes (a weak test), sets `ok: false`.
+  References and wrong answers go through the same assembly as model output. For Python that is the E1 assembly: the
+  HumanEval+ reference is the text after the stripped prompt, and an MBPP+ reference that is a single
+  `def <entry_point>` is fed in as a completion. An MBPP+ reference with imports, helpers or other top-level code cannot
+  be emitted as one completion (the E1 stop markers would cut it), so it runs as the raw program instead. On the frozen
+  export that is 75 of 378 problems, and `canonical.via` counts both kinds.
+
+  A wrong answer counts as caught only when it ends `fail` or `compile_error`. A timeout, an infrastructure error or a
+  skipped toolchain is `inconclusive`. `result` is `passed`, `partial` (no references; every negative caught),
+  `failed` (a reference failed, a wrong answer passed, or a negative was inconclusive) or `not run`.
+- **Eval set freeze.** EvalPlus and MultiPL-E files are checked by `decon.check_public_eval_file`, which fails unless
+  the registry entry is under the `evalsets` root and the file matches the committed public manifest and the export's
+  `manifest.json`. The repo's Bash and PowerShell suites are pinned by the sha256 of their LF-normalised bytes
+  (`REPO_SUITE_SHA256_LF`, equal to the git blob), so CRLF and LF checkouts verify alike.
 - **Index.** `baseline_index.json` lists the anchor BPB of every checkpoint. `anchor_comparable` is true only when all
-  of them scored the same rows in the same numeric mode. With two or more checkpoints and `--replay` of at least 2, the
+  of them have the same anchor comparability key (see §4). With two or more checkpoints and `--replay` of at least 2, the
   index also has a `snr.compute_snr` table. Its noise is the replay noise of one fixed checkpoint (`equal-artifact`), not
   the noise near the end of a training run. The `SNR >= 1` rule in `snr.py` is a local proposal, not a sourced threshold.
 
 ## 4. Comparability rules
 
-- Compare anchor BPB only when `scored_rows_sha256`, the numeric mode and `seq_len` are equal. CPU fp32, CPU bf16 and
-  CUDA bf16 are three different numeric modes.
+- Compare anchor BPB only when the anchor comparability key is equal: the anchor docs sha256, `scored_rows_sha256`,
+  `seq_len`, the document masking, the device type, the parameter dtypes, autocast and the resolved intra-document
+  backend (`numeric_mode.intra_doc_backend.resolved`). CPU fp32, CPU bf16 and CUDA bf16 are three different numeric modes.
+- pass@1 of a suite is compared only when the dataset sha256, the selected problem ids, the window, `max_new_tokens`,
+  the framing, the generation config, the execution backend and environment and the numeric mode are equal, and only
+  when the suite is valid in both receipts.
+- `compare` applies these rules to receipts from any invocations:
+
+  ```
+  python -m orrery.quality_baseline compare --receipts <OUT_A>/<label>.baseline.json <OUT_B>/<label>.baseline.json [--out cmp.json]
+  ```
+
+  It reports every pair. A comparable pair gets its BPB delta (total and per language) and its pass@1 deltas. A pair
+  that is not comparable is refused, with the fields that differ, and the command exits 2.
+- Exit codes: `run` exits 3 when any execution (model sample or control) ended in an infrastructure error; `compare`
+  exits 2 when it refused a pair; otherwise 0.
 - Anchor BPB is not the trainer's `val_bpb`. The local and cloud validation slices are separate series with different
   contents (TRAINING.md §6.3). The anchor is a third fixed slice that every checkpoint is scored on.
 - Before you decide between two candidates, measure replay variability on the hardware you will use (`--replay 3`), then
@@ -164,4 +256,5 @@ GPU the anchor should take minutes, and generation is limited by the cost of eac
   numpy must be installed there. Whether the isolation guests have numpy has not been checked.
 - Not covered by this runner yet: short code-context tasks and fixed infilling (FIM) tasks (both listed in F05). Add
   them only when a decision needs them.
-- It has not been checked whether the anchor's held-out repositories are also outside the cloud relay's staged training family.
+- Overlap with a training set other than the anchor's own shard set is only as good as the manifests: pass that set's
+  shard manifest as `--training-manifest`, or the receipt says `unverified`.

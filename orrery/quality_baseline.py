@@ -36,6 +36,11 @@ Usage (placeholders, no real paths):
         --allow-unsandboxed-exec --device cpu
     python -m orrery.quality_baseline run ... --plan          (time one anchor row + a short decode, print estimates)
     python -m orrery.quality_baseline run ... --parts anchor --replay 3
+    python -m orrery.quality_baseline compare --receipts <OUT_A>/<label>.baseline.json <OUT_B>/<label>.baseline.json
+
+Validity: a pass@1 suite is ``valid`` only when its controls ran and passed (references pass through the model-output
+assembly where they are completions; every deliberate wrong answer ends ``fail`` / ``compile_error``). Exit codes: 0,
+2 (``compare`` refused a non-comparable pair), 3 (a run hit infrastructure errors).
 
 Ownership / threading: single-threaded except program execution, which runs in a ``ThreadPoolExecutor`` exactly like
 ``run_multilang_eval.evaluate_language`` (``--workers``; forced to 1 under an isolation backend). The tokenizer is only
@@ -47,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import gc
 import hashlib
 import json
@@ -97,6 +103,12 @@ DEFAULT_CHARS_PER_LANGUAGE = 65536
 DEFAULT_MAX_DOC_CHARS = 32768
 DEFAULT_ANCHOR_SEED = 0
 REGISTRY_PATH = _FACTORY_DIR / "import_external" / "config" / "eval_registry.json"
+# The repo-authored hand suites, pinned by the sha256 of their LF-normalised bytes (the git blob content), so a checkout
+# with CRLF line endings (Windows autocrlf) and an LF checkout (the Linux VM) verify against the same value.
+REPO_SUITE_SHA256_LF = {
+    "bash_suite": "3428b59cb9b4666cb3e6ac300303178416b9c3a4db7955b0e805f3eeb292cd05",
+    "powershell_suite": "c03ebc02371bc03db02f50ab89ebe734efebc96b286258c903c2cc75e8138f0e",
+}
 
 # Repetition: share of repeated token 4-grams in the raw generated ids; a sample is "repetitive" from REP_FLAG on, once
 # it has at least REP_MIN_TOKENS tokens (short completions cannot repeat meaningfully).
@@ -149,6 +161,11 @@ def sha256_file(path: Path) -> str:
     return RM.sha256_file(Path(path))
 
 
+def sha256_lf(path: Path) -> str:
+    """sha256 of the file with CRLF line endings normalised to LF."""
+    return sha256_bytes(Path(path).read_bytes().replace(b"\r\n", b"\n"))
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -195,11 +212,19 @@ def source_commit() -> dict[str, Any]:
     return {"commit": head, "dirty": None if status is None else bool(status)}
 
 
+def _looks_like_abs_path(text: str) -> bool:
+    return len(text) > 2 and (re.match(r"^[A-Za-z]:[\\/]", text) is not None or text.startswith(("/", "\\\\")))
+
+
 def portable_argv(argv: Sequence[str]) -> list[str]:
+    """The command line with absolute paths (bare or as ``--opt=PATH``) replaced by portable labels."""
     out = []
     for arg in argv:
-        if len(arg) > 2 and (re.match(r"^[A-Za-z]:[\\/]", arg) or arg.startswith("/")):
+        if _looks_like_abs_path(arg):
             out.append(path_label(arg))
+        elif arg.startswith("-") and "=" in arg and _looks_like_abs_path(arg.split("=", 1)[1]):
+            opt, value = arg.split("=", 1)
+            out.append(f"{opt}={path_label(value)}")
         else:
             out.append(arg)
     return out
@@ -312,18 +337,92 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
             "split_manifest_sha256": manifest.get("split_manifest_sha256"),
         },
     }
+    anchor_manifest["training_overlap"] = anchor_overlap_basis(anchor_manifest["source"])
     out_dir = Path(out_dir)
-    existing = out_dir / ANCHOR_MANIFEST
-    if existing.is_file():
-        old = json.loads(existing.read_text(encoding="utf-8"))
-        if old.get("docs_sha256") != docs_sha:
-            raise BaselineError(f"{out_dir} already holds a different anchor ({old.get('docs_sha256')}); anchors are "
-                                "immutable: choose a new directory")
-        load_anchor(out_dir)  # the existing files must still verify
-        return old
-    _write_text_atomic(out_dir / ANCHOR_DOCS, docs_text)
-    _write_text_atomic(existing, json.dumps(anchor_manifest, indent=2, sort_keys=True) + "\n")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / ANCHOR_MANIFEST
+    # Commit point: exclusive creation of the manifest, so two concurrent builds can never both write (or mix) an anchor.
+    try:
+        fd = os.open(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+    except FileExistsError:
+        return _existing_anchor(out_dir, docs_sha)
+    tmp_docs = out_dir / f"{ANCHOR_DOCS}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    try:
+        tmp_docs.write_text(docs_text, encoding="utf-8", newline="\n")
+        os.replace(tmp_docs, out_dir / ANCHOR_DOCS)
+        payload = (json.dumps(anchor_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, payload[written:])
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        manifest_path.unlink(missing_ok=True)  # we own the claimed manifest: release it so a retry can build
+        tmp_docs.unlink(missing_ok=True)
+        raise
+    os.close(fd)
     return anchor_manifest
+
+
+def _existing_anchor(out_dir: Path, docs_sha: str) -> dict[str, Any]:
+    """An anchor directory that already has a manifest: identical content is returned, anything else refused."""
+    try:
+        old = json.loads((out_dir / ANCHOR_MANIFEST).read_text(encoding="utf-8"))
+    except ValueError:
+        raise BaselineError(f"{path_label(out_dir)} holds an incomplete anchor (another build is running or one was "
+                            "interrupted); anchors are immutable: choose a new directory") from None
+    if old.get("docs_sha256") != docs_sha:
+        raise BaselineError(f"{path_label(out_dir)} already holds a different anchor ({old.get('docs_sha256')}); anchors "
+                            "are immutable: choose a new directory")
+    load_anchor(out_dir)  # the existing files must still verify
+    return old
+
+
+_SPLIT_FIELDS = ("generation", "heldout_repo_list_sha256", "split_manifest_sha256")
+
+
+def anchor_overlap_basis(source: dict[str, Any]) -> dict[str, Any]:
+    """What is known, from the shard manifest alone, about overlap between the anchor and training data."""
+    split = bool(source.get("heldout_repo_list_sha256") and source.get("split_manifest_sha256"))
+    return {
+        "same_shard_set_train_split": ("disjoint by repo split" if split else
+                                       "unverified (the shard manifest records no repository split)"),
+        "other_training_sets": "unverified unless `run --training-manifest` names a shard manifest whose generation, "
+                               "heldout_repo_list_sha256 and split_manifest_sha256 all match the anchor source",
+        "basis": {k: source.get(k) for k in _SPLIT_FIELDS},
+    }
+
+
+def training_overlap(anchor: Anchor, training_manifest: Optional[Path]) -> dict[str, Any]:
+    """Overlap status of the anchor against the checkpoint's training set, as far as manifests can show it.
+
+    ``disjoint by repo split`` only when a training shard manifest is given and its generation, held-out repository list
+    and split manifest hashes equal the anchor source's (the anchor's held-out repos were split out of that very set);
+    ``unverified`` without one (e.g. a cloud ``pretrain_v4_fim`` checkpoint); ``mismatch`` when the hashes differ.
+    """
+    source = anchor.manifest["source"]
+    basis = anchor.manifest.get("training_overlap") or anchor_overlap_basis(source)
+    out: dict[str, Any] = {"anchor_basis": basis}
+    if training_manifest is None:
+        out.update(status="unverified", reason="no --training-manifest given: the checkpoint's training set is not checked "
+                                               "against the anchor's held-out split")
+        return out
+    path = Path(training_manifest)
+    tm = json.loads(path.read_text(encoding="utf-8"))
+    fields = {k: {"anchor": source.get(k), "training": tm.get(k)} for k in _SPLIT_FIELDS}
+    missing = [k for k, v in fields.items() if not v["anchor"] or not v["training"]]
+    differ = [k for k, v in fields.items() if k not in missing and v["anchor"] != v["training"]]
+    out["training_manifest"] = {"path": path_label(path), "sha256": sha256_file(path), "dataset": tm.get("dataset"),
+                                "fields": fields}
+    if differ:
+        out.update(status="mismatch", reason=f"training manifest differs from the anchor source in {differ}: the anchor's "
+                                             "held-out repositories may be in this training set")
+    elif missing:
+        out.update(status="unverified", reason=f"{missing} not recorded in the anchor source or the training manifest")
+    else:
+        out.update(status="disjoint by repo split", reason="the training manifest's generation and split hashes equal the "
+                                                           "anchor source's")
+    return out
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -404,9 +503,17 @@ def pack_anchor(tok: Any, anchor: Anchor, doc_start: tuple[int, str], *, seq_len
             "rows_available": n_rows,
             "rows_used": int(rows.shape[0]),
             "tail_tokens_dropped": tail,
-            "token_sha256": sha256_bytes(rows.numpy().astype("<i4").tobytes()),
+            "token_sha256": rows_sha256(rows),
         }
     return packed
+
+
+def rows_sha256(rows: Any) -> str:
+    """sha256 over the row shape (``n_rows x seq_len``) and the little-endian int32 token ids, so the same token stream
+    cut at another ``seq_len`` (or a different row count) never shares a hash."""
+    n_rows, seq_len = (int(d) for d in rows.shape)
+    header = f"orrery-anchor-rows-v2\0shape={n_rows}x{seq_len}\0seq_len={seq_len}\0".encode("ascii")
+    return sha256_bytes(header + rows.numpy().astype("<i4").tobytes())
 
 
 def numeric_mode(model: Any, device: Any, intra_doc: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -518,6 +625,7 @@ class Problem:
     assemble: Callable[[str], str]    # completion -> full program (prompt + truncated completion + tests)
     used_completion: Callable[[str], str]  # completion -> the part that enters the program
     canonical_program: Optional[str]
+    canonical_via: Optional[str]      # "assemble" (the model-output path) | "raw: <why the reference is not a completion>"
     negative_program: str
     parse_mode: str                   # "python" (ast, in-process, no execution) | "compile" | "none"
     candidate_source: Optional[Callable[[str], str]]
@@ -544,17 +652,33 @@ def humaneval_plus_problems(rows: Sequence[dict[str, Any]], suite: str = "humane
         def assemble(c: str, candidate: Callable = candidate, tests: str = tests) -> str:
             return candidate(c) + "\n\n" + tests
 
+        prompt = H.generation_prompt(task, True)
+        # The reference as the model would have to emit it: the text after the (stripped) generation prompt.
+        reference = (str(row["prompt"]) + str(row["canonical_solution"]))[len(prompt):]
         out.append(Problem(
-            suite=suite, pid=task["id"], exec_lang="py", prompt=H.generation_prompt(task, True),
+            suite=suite, pid=task["id"], exec_lang="py", prompt=prompt,
             path=f"{task['id'].replace('/', '_')}.py", stops=tuple(H.STOP_MARKERS), skip_leading_newlines=True,
             prompt_transform="E1 humaneval: prompt.rstrip(); candidate = E1 assemble_candidate_source(strip_prompt_tail)",
             assemble=assemble,
             used_completion=lambda c: H._truncate_at_stop_markers(c.replace("\r\n", "\n"), skip_leading_newlines=True),
-            canonical_program=str(row["prompt"]) + str(row["canonical_solution"]) + "\n\n" + tests,
-            negative_program=str(row["prompt"]) + "    return None\n\n\n" + tests,
+            canonical_program=assemble(reference), canonical_via="assemble",
+            negative_program=assemble("\n    return None\n"),
             parse_mode="python", candidate_source=candidate,
             gold=(str(row["prompt"]), str(row["canonical_solution"]))))
     return out
+
+
+def _completion_shaped(code: str, entry_point: str) -> Optional[str]:
+    """None when the MBPP reference is exactly one top-level ``def <entry_point>`` (a model can emit it after the prompt's
+    signature, and the E1 assembly keeps it whole); otherwise why it is not (preamble, helpers, top-level statements)."""
+    try:
+        body = ast.parse(code).body
+    except SyntaxError as exc:
+        return f"reference does not parse ({exc.msg})"
+    if len(body) == 1 and isinstance(body[0], ast.FunctionDef) and body[0].name == entry_point:
+        return None
+    return (f"reference has {len(body)} top-level statements besides/instead of a single def {entry_point}: the E1 stop "
+            "markers would cut it, so a model cannot emit it as one completion")
 
 
 def mbpp_plus_problems(rows: Sequence[dict[str, Any]], suite: str = "mbpp_plus") -> list[Problem]:
@@ -573,14 +697,17 @@ def mbpp_plus_problems(rows: Sequence[dict[str, Any]], suite: str = "mbpp_plus")
         def assemble(c: str, candidate: Callable = candidate, tests: str = tests) -> str:
             return candidate(c) + "\n\n" + tests
 
+        code = str(row["code"]).strip("\n")
+        not_shaped = _completion_shaped(code, ep)
         out.append(Problem(
             suite=suite, pid=pid, exec_lang="py", prompt=H.generation_prompt(task, True),
             path=f"Mbpp_{row['task_id']}.py", stops=tuple(H.STOP_MARKERS), skip_leading_newlines=True,
             prompt_transform="E1 mbpp: '# Task:' header + tested signatures, .rstrip(); candidate = E1 assemble_candidate_source",
             assemble=assemble,
             used_completion=lambda c: H._truncate_at_stop_markers(c.replace("\r\n", "\n"), skip_leading_newlines=True),
-            canonical_program=header + str(row["code"]).strip("\n") + "\n\n" + tests,
-            negative_program=header + f"def {ep}(*args, **kwargs):\n    return None\n\n\n" + tests,
+            canonical_program=assemble(code) if not_shaped is None else header + code + "\n\n" + tests,
+            canonical_via="assemble" if not_shaped is None else f"raw: {not_shaped}",
+            negative_program=assemble(f"def {ep}(*args, **kwargs):\n    return None\n"),
             parse_mode="python", candidate_source=candidate, gold=(header, str(row["code"]))))
     return out
 
@@ -598,7 +725,8 @@ def multilang_problems(rows: Sequence[dict[str, Any]], suite: str, exec_lang: st
             prompt_transform="run_multilang_eval: prompt verbatim; program = prompt + completion cut at first stop + '\\n' + tests",
             assemble=lambda c, row=row: RM.assemble_program(row, c),
             used_completion=lambda c, stops=stops: RM.truncate_at_stop(c.replace("\r\n", "\n"), stops),
-            canonical_program=canonical, negative_program=RM.assemble_program(row, _NEGATIVE_BODY[exec_lang]),
+            canonical_program=canonical, canonical_via="assemble" if has_canonical else None,
+            negative_program=RM.assemble_program(row, _NEGATIVE_BODY[exec_lang]),
             parse_mode="compile" if exec_lang in ("cpp", "cs") else "none", candidate_source=None,
             gold=(str(row["prompt"]), str(row["canonical"])) if has_canonical else None))
     return out
@@ -617,22 +745,20 @@ def resolve_suite_dataset(name: str, *, evalsets_root: Optional[Path], public_ma
         path = REPO_ROOT / spec["rel"]
         if not path.is_file():
             raise BaselineError(f"{entry_id}: {path_label(path)} is missing")
-        return path, {"registry_id": entry_id, "sha256": sha256_file(path), "verified": "repo file (git-tracked)",
+        lf = sha256_lf(path)
+        pinned = REPO_SUITE_SHA256_LF[name]
+        if lf != pinned:
+            raise BaselineError(f"{entry_id}: freeze check failed: LF-normalised sha256 {lf} differs from the pinned "
+                                f"{pinned} (update REPO_SUITE_SHA256_LF in the same change as a deliberate suite edit)")
+        return path, {"registry_id": entry_id, "sha256": sha256_file(path), "sha256_lf": lf,
+                      "verified": "repo file pinned by its LF-normalised sha256 (REPO_SUITE_SHA256_LF)",
                       "path": path_label(path)}
-    if evalsets_root is not None:
-        path = Path(evalsets_root) / spec["rel"]
-    else:
-        try:
-            path = DECON._resolve(entry, Path(registry_path), registry)
-        except DECON.EvalFreezeError as exc:
-            raise BaselineError(f"{entry_id}: {exc} (or pass --evalsets-root)") from None
-    if not path.is_file():
-        raise BaselineError(f"{entry_id}: {path_label(path)} is missing")
-    digest = sha256_file(path)
     try:
-        DECON._check_public_manifest([({**entry, "sha256": digest}, path)], Path(public_manifest))
+        path, digest = DECON.check_public_eval_file(entry_id, registry_path=Path(registry_path), root_dir=evalsets_root,
+                                                    public_manifest=Path(public_manifest))
     except DECON.EvalFreezeError as exc:
-        raise BaselineError(f"{entry_id}: freeze check failed: {exc}") from None
+        raise BaselineError(f"{entry_id}: freeze check failed: {exc}"
+                            + ("" if evalsets_root is not None else " (or pass --evalsets-root)")) from None
     committed = json.loads(Path(public_manifest).read_text(encoding="utf-8"))["sets"][spec["set"]]
     return path, {"registry_id": entry_id, "sha256": digest, "path": path_label(path),
                   "verified": "committed public_eval_manifest.json + export root manifest.json",
@@ -700,9 +826,46 @@ def _stop_criteria(tok: Any, prompt_len: int, stops: Sequence[str], skip_leading
     return StoppingCriteriaList([StopOnStrings()])
 
 
+# Pure greedy decoding: every knob that could change the argmax path is set explicitly (transformers fills only unset
+# (None) fields from the model's generation_config, and ``use_clean_generation_config`` replaces that too).
+GENERATION_SETTINGS: dict[str, Any] = {
+    "do_sample": False, "num_beams": 1, "num_return_sequences": 1, "repetition_penalty": 1.0,
+    "no_repeat_ngram_size": 0, "encoder_no_repeat_ngram_size": 0, "min_length": 0, "length_penalty": 1.0,
+    "use_cache": True,
+}
+
+
+def use_clean_generation_config(model: Any) -> dict[str, Any]:
+    """Replace the model's generation defaults (the checkpoint's ``generation_config.json``: penalties, min lengths, bad
+    words, suppressed tokens, ...) with ``GENERATION_SETTINGS``; returns what was replaced (non-default fields)."""
+    from transformers import GenerationConfig
+
+    current = getattr(model, "generation_config", None)
+    replaced = current.to_diff_dict() if current is not None else {}
+    replaced.pop("transformers_version", None)
+    model.generation_config = GenerationConfig(**GENERATION_SETTINGS)
+    return replaced
+
+
+def generation_stop_ids(tok: Any) -> list[int]:
+    """``<eos>`` ends a document; a ``<|file_sep|>`` would open the next one: both end a completion."""
+    sep = tok.get_vocab().get(formats.FILE_SEP)
+    return [formats.EOS_ID] + ([int(sep)] if sep is not None else [])
+
+
+def generation_config_for(budget: int, stop_ids: Sequence[int], pad_id: int) -> Any:
+    from transformers import GenerationConfig
+
+    return GenerationConfig(**GENERATION_SETTINGS, max_new_tokens=int(budget), eos_token_id=[int(t) for t in stop_ids],
+                            pad_token_id=int(pad_id))
+
+
 def greedy_complete(model: Any, tok: Any, prompt_ids: Sequence[int], *, device: Any, window: int, max_new_tokens: int,
                     stops: Sequence[str], skip_leading_newlines: bool) -> dict[str, Any]:
-    """One greedy completion under the strict budget. ``ended_by``: eos | file_sep | stop_string | length | window."""
+    """One greedy completion under the strict budget. ``ended_by``: eos | file_sep | stop_string | length | window.
+
+    Decoding uses an explicit ``GenerationConfig`` (``GENERATION_SETTINGS``); the model's own generation defaults are
+    replaced first (``use_clean_generation_config``), so a checkpoint's ``generation_config.json`` cannot alter it."""
     import torch
 
     plen = len(prompt_ids)
@@ -713,13 +876,13 @@ def greedy_complete(model: Any, tok: Any, prompt_ids: Sequence[int], *, device: 
                 "seconds": 0.0}
     eos = formats.EOS_ID
     sep = tok.get_vocab().get(formats.FILE_SEP)
-    stop_ids = [eos] + ([int(sep)] if sep is not None else [])
+    stop_ids = generation_stop_ids(tok)
+    use_clean_generation_config(model)
+    gen_config = generation_config_for(budget, stop_ids, tok.pad_token_id if tok.pad_token_id is not None else eos)
     ids = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
     started = time.perf_counter()
     with torch.no_grad():
-        seq = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), max_new_tokens=budget,
-                             do_sample=False, use_cache=True, eos_token_id=stop_ids,
-                             pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else eos,
+        seq = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), generation_config=gen_config,
                              stopping_criteria=_stop_criteria(tok, plen, stops, skip_leading_newlines))
     seconds = time.perf_counter() - started
     new = [int(t) for t in seq[0, plen:].tolist()]
@@ -751,21 +914,61 @@ def python_parses(source: str) -> bool:
 # ----------------------------------------------------------------------------------------------------------------------
 # execution: controls and model samples
 # ----------------------------------------------------------------------------------------------------------------------
+_ISOLATION_ENV = "ORRERY_EXEC_ISOLATION"
+_EXEC_ENV_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
 @dataclass(frozen=True)
 class ExecSettings:
+    """Immutable execution settings; shared read-only with the executor worker threads."""
+
     allow_unsandboxed_exec: bool
     isolation: Optional[str]
     timeout: float
     compile_timeout: float
     workers: int
+    execution_environment: Optional[str] = None  # a label for where native execution happens (e.g. disposable-gcp-vm)
 
     def backend(self) -> str:
-        return f"isolation:{self.isolation}" if self.isolation else ("native-unsandboxed (job-object containment only)"
-                                                                     if self.allow_unsandboxed_exec else "none")
+        containment = "job-object" if os.name == "nt" else "rlimit + process-group"
+        return f"isolation:{self.isolation}" if self.isolation else (
+            f"native-unsandboxed ({containment} containment only, {platform.system() or os.name})"
+            if self.allow_unsandboxed_exec else "none")
+
+    def record(self) -> dict[str, Any]:
+        return {"execution_backend": self.backend(), "isolation": self.isolation,
+                "allow_unsandboxed_exec": self.allow_unsandboxed_exec,
+                "execution_environment": self.execution_environment or "unlabelled"}
+
+
+@contextlib.contextmanager
+def isolation_scope(settings: ExecSettings):
+    """Select ``settings.isolation`` for the executors for the duration of the block, then restore the caller's value.
+
+    ``executors``/``execution_guard`` read the backend only from ``ORRERY_EXEC_ISOLATION`` (no parameter exists), so this
+    is the one place the variable is touched; it is entered on the main thread around a whole batch (the worker threads
+    only read it) and is a no-op when the variable already holds the selection.
+    """
+    previous = os.environ.get(_ISOLATION_ENV)
+    if previous == settings.isolation:
+        yield
+        return
+    if settings.isolation is None:
+        os.environ.pop(_ISOLATION_ENV, None)
+    else:
+        os.environ[_ISOLATION_ENV] = settings.isolation
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(_ISOLATION_ENV, None)
+        else:
+            os.environ[_ISOLATION_ENV] = previous
 
 
 def toolchain(exec_lang: str, settings: ExecSettings) -> Any:
-    return RM.ex.execution_toolchains(allow_unsandboxed_exec=settings.allow_unsandboxed_exec)[exec_lang]
+    with isolation_scope(settings):
+        return RM.ex.execution_toolchains(allow_unsandboxed_exec=settings.allow_unsandboxed_exec)[exec_lang]
 
 
 def _run_programs(items: Sequence[tuple[str, str]], settings: ExecSettings, *, trusted: bool) -> list[Any]:
@@ -775,40 +978,86 @@ def _run_programs(items: Sequence[tuple[str, str]], settings: ExecSettings, *, t
         return RM.run_sample(lang, program, tool_timeout=settings.timeout, compile_timeout=settings.compile_timeout,
                              allow_unsandboxed_exec=settings.allow_unsandboxed_exec, trusted_input=trusted)
 
-    with ThreadPoolExecutor(max_workers=max(1, int(settings.workers))) as pool:
+    with isolation_scope(settings), ThreadPoolExecutor(max_workers=max(1, int(settings.workers))) as pool:
         return list(pool.map(run, items))
 
 
+# A negative control is "caught" only by a real model-style failure. A timeout, an infrastructure error or a skipped
+# toolchain says nothing about whether the tests reject a wrong answer, so it never counts as caught.
+_NEGATIVE_CAUGHT = ("fail", "compile_error")
+
+
 def run_controls(problems_by_suite: dict[str, list[Problem]], settings: ExecSettings) -> dict[str, Any]:
-    """Canonical programs must pass and deliberate wrong answers must fail, per suite (repo-authored, trusted input)."""
+    """Per suite (repo-authored, trusted input): every reference must pass and every deliberate wrong answer must fail.
+
+    ``result``: ``passed`` (references ran and passed, every negative caught), ``partial`` (no references in the dataset,
+    every negative caught: MultiPL-E), ``failed`` (a reference failed, a negative passed, or a negative ended in a
+    status that proves nothing: timeout / infra_error / skipped_toolchain). Python references go through the same
+    assembly as model output when the reference is a completion (``canonical_via``).
+    """
     out: dict[str, Any] = {}
     for suite, problems in problems_by_suite.items():
         lang = problems[0].exec_lang
         tool = toolchain(lang, settings)
         if not tool.available:
-            out[suite] = {"status": "UNMEASURED", "reason": tool.version}
+            out[suite] = {"status": "UNMEASURED", "result": "not run", "ok": False, "reason": tool.version,
+                          **settings.record()}
             continue
         canon = [p for p in problems if p.canonical_program is not None]
         results = _run_programs([(p.exec_lang, p.canonical_program) for p in canon]
                                 + [(p.exec_lang, p.negative_program) for p in problems], settings, trusted=True)
         canon_res, neg_res = results[: len(canon)], results[len(canon):]
-        failed = [{"id": p.pid, "status": r.status, "stderr_tail": portable_value(r.stderr_tail[-300:], REPO_ROOT)}
+        failed = [{"id": p.pid, "status": r.status, "via": p.canonical_via,
+                   "stderr_tail": portable_value(r.stderr_tail[-300:], REPO_ROOT)}
                   for p, r in zip(canon, canon_res, strict=True) if not r.passed]
+        via: dict[str, int] = {}
+        for p in canon:
+            key = "assemble" if p.canonical_via == "assemble" else "raw"
+            via[key] = via.get(key, 0) + 1
         survivors = [p.pid for p, r in zip(problems, neg_res, strict=True) if r.passed]
+        inconclusive = [{"id": p.pid, "status": r.status} for p, r in zip(problems, neg_res, strict=True)
+                        if not r.passed and r.status not in _NEGATIVE_CAUGHT]
+        caught = len(problems) - len(survivors) - len(inconclusive)
         neg_status: dict[str, int] = {}
         for r in neg_res:
             neg_status[r.status] = neg_status.get(r.status, 0) + 1
+        infra = sum(1 for r in results if r.status == RM.ex.STATUS_INFRA_ERROR)
+        if failed or survivors or inconclusive:
+            result = "failed"
+        elif canon:
+            result = "passed"
+        else:
+            result = "partial"
         entry: dict[str, Any] = {
-            "status": "ok", "toolchain": tool.version,
-            "canonical": ({"available": False, "reason": "MultiPL-E has no reference solutions"} if not canon else
-                          {"available": True, "n": len(canon), "passed": len(canon) - len(failed), "failed": failed}),
-            "negative": {"n": len(problems), "failed": len(problems) - len(survivors), "survivors": survivors,
-                         "statuses": neg_status, "wrong_answer": "deliberate wrong body (see _NEGATIVE_BODY / "
-                                                                  "'return None' for Python)"},
+            "status": "ok", "result": result, "ok": result == "passed", "toolchain": tool.version, **settings.record(),
+            "canonical": ({"available": False, "reason": "the dataset has no reference solutions (MultiPL-E)"} if not canon
+                          else {"available": True, "n": len(canon), "passed": len(canon) - len(failed), "failed": failed,
+                                "via": via}),
+            "negative": {"n": len(problems), "caught": caught, "counted_as_caught": list(_NEGATIVE_CAUGHT),
+                         "survivors": survivors, "inconclusive": inconclusive, "statuses": neg_status,
+                         "wrong_answer": "deliberate wrong body (see _NEGATIVE_BODY / 'return None' for Python)"},
+            "infra_errors": infra,
         }
-        entry["ok"] = (not failed) and (not survivors)
         out[suite] = entry
     return out
+
+
+def suite_validity(controls: dict[str, Any], suite: str, parts: Sequence[str]) -> tuple[str, bool, str]:
+    """``(controls result, valid, reason)`` for one pass@1 suite: valid only when its controls ran and passed."""
+    if "controls" not in parts:
+        return "not run", False, "controls part not run"
+    c = controls.get(suite)
+    if c is None:
+        return "not run", False, "no controls for this suite"
+    result = c.get("result", "not run")
+    if result == "passed":
+        return result, True, "references passed and every negative control was caught"
+    if result == "partial":
+        return result, False, ("negative controls only (no reference solutions): the tests reject wrong answers, but "
+                               "no reference proves the harness can pass")
+    if result == "failed":
+        return result, False, "controls failed (see controls: a reference failed or a negative was not caught)"
+    return result, False, f"controls {result}: {c.get('reason')}"
 
 
 def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device: Any, doc_start: tuple[int, str],
@@ -821,7 +1070,7 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
     tool = toolchain(lang, settings)
     entry: dict[str, Any] = {"suite": suite, "language": SUITES.get(suite, {}).get("language", lang),
                              "exec_language": lang, "problems_selected": len(problems), "toolchain": tool.version,
-                             "execution_backend": settings.backend()}
+                             **settings.record()}
     if not tool.available:
         entry.update(status="UNMEASURED", reason=tool.version)
         return entry
@@ -845,7 +1094,7 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
     by_index = {i: r for (i, _, _), r in zip(to_run, results, strict=True)}
     counts: dict[str, int] = {}
     ended: dict[str, int] = {}
-    passed = parse_ok = parse_n = compile_ok = compile_n = rep_flag = immediate_eos = 0
+    passed = parse_ok = parse_n = compile_ok = compile_n = compile_unknown = compile_timeouts = rep_flag = immediate_eos = 0
     rep_values: list[float] = []
     for i, (p, g) in enumerate(zip(problems, gens, strict=True)):
         res = by_index.get(i)
@@ -874,11 +1123,16 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
                 parse_n += 1
                 parse_ok += int(ok)
                 row["parse_ok"] = ok
-            elif p.parse_mode == "compile" and status in ("pass", "fail", "timeout", "compile_error"):
-                compile_n += 1
-                compile_ok += int(status != "compile_error")
-                row["compile_ok"] = status != "compile_error"
-        sink.append(row)
+            elif p.parse_mode == "compile":
+                compiled = compile_outcome(res)
+                row["compile_ok"] = compiled
+                if compiled is None:
+                    compile_unknown += 1
+                else:
+                    compile_n += 1
+                    compile_ok += int(compiled)
+                    compile_timeouts += int(status == RM.ex.STATUS_TIMEOUT and not compiled)
+        sink.append(portable_sample_row(row))
     n = len(problems)
     generated = sum(1 for g in gens if g["status"] == "generated")
     entry.update(
@@ -888,8 +1142,11 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
         denominator_note="every selected problem; over_window / infra_error / skipped count as failures",
         parse=({"measured": True, "method": "ast.parse of the assembled candidate (no execution)", "n": parse_n,
                 "ok": parse_ok, "rate": parse_ok / parse_n if parse_n else None} if problems[0].parse_mode == "python"
-               else {"measured": True, "method": "executor compile phase (compile_error vs any later status)",
-                     "n": compile_n, "ok": compile_ok, "rate": compile_ok / compile_n if compile_n else None}
+               else {"measured": True, "method": "executor compile phase: compile_error and '[compile timeout]' are not "
+                                                 "ok, any status after a finished compile is ok; infra / skipped / "
+                                                 "isolation-wall timeouts are excluded (unknown)",
+                     "n": compile_n, "ok": compile_ok, "rate": compile_ok / compile_n if compile_n else None,
+                     "compile_timeouts": compile_timeouts, "unknown": compile_unknown}
                if problems[0].parse_mode == "compile"
                else {"measured": False, "reason": "no separate parse phase in the executor for this language"}),
         stop_behavior={"ended_by": ended, "eos_rate": (ended.get("eos", 0) + ended.get("file_sep", 0)) / generated
@@ -907,6 +1164,36 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
     if entry["infra_errors"] or entry["toolchain_skipped"]:
         entry["incomplete"] = True
     return entry
+
+
+def compile_outcome(res: Any) -> Optional[bool]:
+    """Did the program compile? None when the result cannot tell (infra error, skipped toolchain, a backend wall limit).
+
+    ``executors._finish`` marks a compile-phase timeout with a ``[compile timeout]`` stderr prefix (native and isolation
+    paths alike); any other timeout happened while the compiled program ran."""
+    status = res.status
+    if status == RM.ex.STATUS_COMPILE_ERROR:
+        return False
+    if status == RM.ex.STATUS_TIMEOUT:
+        if res.stderr_tail.startswith("[compile timeout]"):
+            return False
+        if res.stderr_tail.startswith("[isolation wall limit]"):
+            return None
+        return True
+    if status in (RM.ex.STATUS_PASS, RM.ex.STATUS_FAIL):
+        return True
+    return None
+
+
+def portable_sample_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A samples.jsonl row with every absolute path / path-bearing diagnostic replaced (``artifact_paths.portable_value``,
+    as for the receipt). Text fields that had to be redacted are listed; the token ids are kept, so the model's text is
+    still recoverable with the checkpoint's tokenizer."""
+    out = portable_value(row, REPO_ROOT)
+    redacted = sorted(k for k, v in row.items() if isinstance(v, str) and out.get(k) != v)
+    if redacted:
+        out["redacted_fields"] = redacted
+    return out
 
 
 def score_gold(model: Any, tok: Any, problems_by_suite: dict[str, list[Problem]], *, device: Any,
@@ -975,8 +1262,9 @@ def checkpoint_identity(ckpt: Path) -> dict[str, Any]:
         got = weights.get("model.safetensors")
         ident["stage_receipt"] = {
             "sha256": sha256_file(receipt), "step": rec.get("step"), "global_tokens": rec.get("global_tokens"),
-            "main_tokens": rec.get("main_tokens"), "last_eval": rec.get("last_eval"), "hf_repo": rec.get("hf_repo"),
-            "hf_subdir": rec.get("hf_subdir"), "safetensors_sha256": want,
+            "main_tokens": rec.get("main_tokens"), "last_eval": portable_value(rec.get("last_eval"), REPO_ROOT),
+            "hf_repo": "<omitted: remote repository names are not published in receipts>" if rec.get("hf_repo") else None,
+            "safetensors_sha256": want,
             "weights_match": (want == got) if (want and got) else None}
     else:
         ident["stage_receipt"] = None
@@ -1012,12 +1300,27 @@ def environment(device: Any) -> dict[str, Any]:
 # ----------------------------------------------------------------------------------------------------------------------
 # per-checkpoint run
 # ----------------------------------------------------------------------------------------------------------------------
+def refuse_intra_doc_start_mismatch(cfg: Any, doc_start: tuple[int, str]) -> None:
+    """Mirror of ``train_lm._refuse_intra_doc_start_mismatch``: an ``intra_doc_mask`` model opens a new document at its
+    ``bos_token_id``; if that is not the shards' document opener, the mask never opens and every score is out of regime."""
+    if not getattr(cfg, "intra_doc_mask", False):
+        return
+    bos = getattr(cfg, "bos_token_id", None)
+    if bos is None or int(bos) != int(doc_start[0]):
+        raise BaselineError(f"the checkpoint has intra_doc_mask=True with bos_token_id={bos}, but documents open with id "
+                            f"{doc_start[0]} ({doc_start[1]}): the intra-document mask would never open a new document")
+
+
 def load_checkpoint(ckpt: Path, device: Any, dtype: Any) -> tuple[Any, Any, dict[str, Any], tuple[int, str]]:
+    """Load model + tokenizer (in-package class, local files only), check the framing, and replace the checkpoint's
+    generation defaults (``meta["generation_config_replaced"]`` records what was replaced)."""
     H = _e1()
     model, tok, meta = H.load_eval_model_and_tokenizer(str(ckpt), device=device, dtype=dtype, local_files_only=True)
     if meta.get("source_kind") != "orrery_release_dir":
         raise BaselineError(f"{path_label(ckpt)} is not an Orrery HF release dir (source_kind={meta.get('source_kind')})")
     doc_start = require_file_sep_framing(tok, resolve_checkpoint_doc_start(tok, model.config, recorded=meta.get("document_start")))
+    refuse_intra_doc_start_mismatch(model.config, doc_start)
+    meta = {**meta, "generation_config_replaced": portable_value(use_clean_generation_config(model), REPO_ROOT)}
     model.eval()
     return model, tok, meta, doc_start
 
@@ -1031,18 +1334,19 @@ def _byte_table(tok: Any, model: Any) -> Any:
     return table
 
 
-def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, anchor: Optional[Anchor],
+def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, ident: dict[str, Any], label: str, anchor: Optional[Anchor],
                    problems_by_suite: dict[str, list[Problem]], suite_meta: dict[str, Any], controls: dict[str, Any],
-                   settings: ExecSettings) -> dict[str, Any]:
+                   settings: ExecSettings, overlap: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Score one checkpoint. ``ident`` (``checkpoint_identity``) and the invocation-unique ``label`` are settled by the
+    caller before anything is written, so ``<out>/<label>/samples.jsonl`` is never shared between checkpoints."""
     import torch
 
     H = _e1()
     from orrery.modeling_orrery import configure_intra_doc_backend
 
-    timings: dict[str, float] = {}
+    timings: dict[str, float] = {"hash_seconds": float(ident.get("hash_seconds", 0.0))}
     t0 = time.perf_counter()
-    ident = checkpoint_identity(ckpt)
-    timings["hash_seconds"] = time.perf_counter() - t0
+    ident = {**ident, "label": label}
     device = H.resolve_device(args.device)
     dtype = H.resolve_dtype(args.dtype, device)
     t1 = time.perf_counter()
@@ -1054,12 +1358,13 @@ def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, anchor: Optional[Anc
                  param_count=int(meta.get("param_count", 0)), max_position_embeddings=getattr(cfg, "max_position_embeddings", None),
                  layer_types=sorted(set(getattr(cfg, "trunk_layer_types", []) or [])),
                  intra_doc_mask=bool(getattr(cfg, "intra_doc_mask", False)), document_start=list(doc_start),
+                 bos_token_id=getattr(cfg, "bos_token_id", None), eos_token_id=getattr(cfg, "eos_token_id", None),
                  loaded_class=f"{type(model).__module__}.{type(model).__name__} (in-package; checkpoint remote code not executed)")
     table = _byte_table(tok, model)
     receipt: dict[str, Any] = {
         "schema": SCHEMA, "created_utc": utc_now(), "checkpoint": ident,
         "environment": {**environment(device), "dtype": str(dtype).replace("torch.", ""), **source_commit()},
-        "command": portable_argv(sys.argv), "mode": args.mode, "settings": settings_record(args, settings),
+        "command": ["python", "-m", "orrery.quality_baseline", *portable_argv(args.argv)], "mode": args.mode, "settings": settings_record(args, settings),
         "numeric_mode": numeric_mode(model, device, intra),
         "evaluated_window": int(args.window), "config_max_position_embeddings": getattr(cfg, "max_position_embeddings", None),
         "notes": [],
@@ -1072,7 +1377,7 @@ def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, anchor: Optional[Anc
                              max_rows_per_language=args.anchor_rows_per_language)
         passes = []
         for k in range(int(args.replay)):
-            print(f"[{ident['label']}] anchor pass {k + 1}/{args.replay}", flush=True)
+            print(f"[{label}] anchor pass {k + 1}/{args.replay}", flush=True)
             passes.append(score_anchor_once(model, packed, device, batch_size=args.anchor_batch_size, byte_table=table))
         first = passes[0]
         per_lang = {}
@@ -1094,6 +1399,7 @@ def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, anchor: Optional[Anc
             "total": first["total"], "per_language": per_lang, "seconds": first["seconds"],
             "input_tokens_per_second": first["input_tokens_per_second"],
             "replay": replay_summary(passes),
+            "training_overlap": overlap if overlap is not None else training_overlap(anchor, None),
         }
         if not receipt["anchor"]["tokenizer_matches_shard_tokenizer"]:
             receipt["notes"].append("tokenizer.json differs from the shard tokenizer the anchor was drawn for")
@@ -1114,13 +1420,25 @@ def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, anchor: Optional[Anc
         t4 = time.perf_counter()
         suites = {}
         for name, problems in problems_by_suite.items():
-            print(f"[{ident['label']}] pass@1 {name}: {len(problems)} problems", flush=True)
+            print(f"[{label}] pass@1 {name}: {len(problems)} problems", flush=True)
             suites[name] = evaluate_suite(model, tok, problems, device=device, doc_start=doc_start, window=args.window,
                                           max_new_tokens=args.max_new_tokens, settings=settings, sink=samples)
             suites[name]["dataset"] = suite_meta[name]
+            result, valid, reason = suite_validity(controls, name, args.parts)
+            ran = suites[name].get("status") == "ok"
+            suites[name].update(controls=result, valid=bool(valid and ran),
+                                validity_reason=reason if ran else f"suite {suites[name].get('status')}")
         receipt["pass_at_1"] = {"greedy": True, "samples_per_problem": 1, "max_new_tokens": int(args.max_new_tokens),
                                 "window": int(args.window), "framing": "<|file_sep|>{path}\\n{prompt}, add_special_tokens="
-                                "False (no <bos>, no chat format)", "suites": suites,
+                                "False (no <bos>, no chat format)",
+                                "generation_config": {
+                                    **GENERATION_SETTINGS,
+                                    "max_new_tokens": "min(max_new_tokens, window - prompt_len) per problem",
+                                    "eos_token_id": generation_stop_ids(tok),
+                                    "stop_strings": "per suite (Problem.stops), via a StoppingCriteria",
+                                    "checkpoint_generation_config_replaced": meta.get("generation_config_replaced")},
+                                "suites": suites,
+                                "valid_suites": sorted(k for k, v in suites.items() if v.get("valid")),
                                 "unmeasured": sorted(k for k, v in suites.items() if v.get("status") != "ok")}
         timings["pass1_seconds"] = time.perf_counter() - t4
     else:
@@ -1128,7 +1446,6 @@ def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, anchor: Optional[Anc
     receipt["controls"] = controls
     receipt["eval_datasets"] = suite_meta
     out_dir = Path(args.out_dir)
-    label = ident["label"]
     if samples:
         spath = out_dir / label / "samples.jsonl"
         _write_text_atomic(spath, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in samples))
@@ -1148,8 +1465,9 @@ def settings_record(args: argparse.Namespace, settings: ExecSettings) -> dict[st
             "max_new_tokens": int(args.max_new_tokens), "anchor_rows_per_language": args.anchor_rows_per_language,
             "anchor_languages": args.anchor_languages, "anchor_batch_size": int(args.anchor_batch_size),
             "replay": int(args.replay), "suite_limit": args.suite_limit, "suites": list(args.suites),
-            "intra_doc_backend": args.intra_doc_backend, "execution_backend": settings.backend(),
-            "timeout": settings.timeout, "compile_timeout": settings.compile_timeout, "workers": settings.workers}
+            "intra_doc_backend": args.intra_doc_backend, **settings.record(),
+            "timeout": settings.timeout, "compile_timeout": settings.compile_timeout, "workers": settings.workers,
+            "training_manifest": path_label(args.training_manifest) if args.training_manifest is not None else None}
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1177,6 +1495,8 @@ def render_markdown(r: dict[str, Any]) -> str:
              f"{r['numeric_mode']['autocast']}, threads {r['numeric_mode']['torch_threads']}, intra-doc backend "
              f"{(r['numeric_mode']['intra_doc_backend'] or {}).get('resolved')}",
              f"- Evaluated window {r['evaluated_window']} (config max positions {r['config_max_position_embeddings']})",
+             f"- Code execution: {r['settings']['execution_backend']}, environment "
+             f"`{r['settings']['execution_environment']}`",
              ""]
     a = r.get("anchor") or {}
     if a.get("total"):
@@ -1196,22 +1516,30 @@ def render_markdown(r: dict[str, Any]) -> str:
         rp = a["replay"]
         lines += ["", f"Replay: {rp['n']} pass(es); BPB range {rp['bpb_range']:.3g}, std {_fmt(rp['bpb_std'], 3)}, "
                       f"bitwise-identical total NLL: {rp['bitwise_identical_total_nll']}", ""]
+        ov = a.get("training_overlap") or {}
+        lines += [f"Training overlap: **{ov.get('status')}** ({ov.get('reason')}). Same shard set's train split: "
+                  f"{(ov.get('anchor_basis') or {}).get('same_shard_set_train_split')}.", ""]
     p = r.get("pass_at_1") or {}
     if p.get("suites"):
-        lines += ["## Greedy pass@1", "", f"max_new_tokens {p['max_new_tokens']}, window {p['window']}, framing {p['framing']}", "",
-                  "| suite | status | pass@1 [95% CI] | passed/denominator | over window | parse/compile ok | EOS | output limit | repetitive |",
-                  "|---|---|---|---:|---:|---:|---:|---:|---:|"]
+        lines += ["## Greedy pass@1", "", f"max_new_tokens {p['max_new_tokens']}, window {p['window']}, framing {p['framing']}",
+                  "", "A suite is **valid** only when its controls ran and passed (references pass, every wrong answer is "
+                  "caught); `partial` = negative controls only.", "",
+                  "| suite | status | valid (controls) | pass@1 [95% CI] | passed/denominator | over window | parse/compile ok "
+                  "| EOS | output limit | repetitive |",
+                  "|---|---|---|---|---:|---:|---:|---:|---:|---:|"]
         for name, s in p["suites"].items():
+            validity = f"{'yes' if s.get('valid') else 'NO'} ({s.get('controls')})"
             if s.get("status") != "ok":
-                lines.append(f"| {name} | {s.get('status')} ({s.get('reason')}) | - | -/{s.get('problems_selected')} | - | - | - | - | - |")
+                lines.append(f"| {name} | {s.get('status')} ({s.get('reason')}) | {validity} | - | -/{s.get('problems_selected')} "
+                             "| - | - | - | - | - |")
                 continue
             ci = s["pass_at_1"]
             pr = s["parse"]
             parse = f"{pr['ok']}/{pr['n']}" if pr.get("measured") else "not measured"
             sb = s["stop_behavior"]
-            lines.append(f"| {name} | ok | {ci['rate']:.3f} [{ci['ci_lo']:.3f}, {ci['ci_hi']:.3f}] | {s['passed']}/{s['problems_scored']} "
-                         f"| {s['over_window']} | {parse} | {_fmt(sb['eos_rate'], 2)} | {_fmt(sb['output_limit_rate'], 2)} "
-                         f"| {_fmt(s['repetition']['rate'], 2)} |")
+            lines.append(f"| {name} | ok | {validity} | {ci['rate']:.3f} [{ci['ci_lo']:.3f}, {ci['ci_hi']:.3f}] "
+                         f"| {s['passed']}/{s['problems_scored']} | {s['over_window']} | {parse} | {_fmt(sb['eos_rate'], 2)} "
+                         f"| {_fmt(sb['output_limit_rate'], 2)} | {_fmt(s['repetition']['rate'], 2)} |")
         lines.append("")
     g = r.get("gold_span_bpb") or {}
     if g.get("suites"):
@@ -1223,14 +1551,17 @@ def render_markdown(r: dict[str, Any]) -> str:
                 lines.append(f"| {name} | - | - | - | {s.get('status')} ({s.get('reason')}) |")
         lines += ["", f"Decontamination: {g['decontamination']}", ""]
     if r.get("controls"):
-        lines += ["## Controls", "", "| suite | canonical pass | negative fail | ok |", "|---|---|---|---|"]
+        lines += ["## Controls", "", "| suite | result | references pass (via) | negatives caught | inconclusive |",
+                  "|---|---|---|---|---:|"]
         for name, s in r["controls"].items():
             if s.get("status") != "ok":
-                lines.append(f"| {name} | {s.get('status')} ({s.get('reason')}) | - | - |")
+                lines.append(f"| {name} | {s.get('result')}: {s.get('status')} ({s.get('reason')}) | - | - | - |")
                 continue
             can = s["canonical"]
-            cs = f"{can['passed']}/{can['n']}" if can.get("available") else "n/a (" + can["reason"] + ")"
-            lines.append(f"| {name} | {cs} | {s['negative']['failed']}/{s['negative']['n']} | {s['ok']} |")
+            cs = (f"{can['passed']}/{can['n']} ({', '.join(f'{k} {v}' for k, v in sorted(can['via'].items()))})"
+                  if can.get("available") else "n/a (" + can["reason"] + ")")
+            neg = s["negative"]
+            lines.append(f"| {name} | {s['result']} | {cs} | {neg['caught']}/{neg['n']} | {len(neg['inconclusive'])} |")
         lines.append("")
     lines += ["## Timings", "", "```", json.dumps(r["timings"], indent=1), "```", "",
               f"Peak working set: {r['peak_rss_bytes'] / 2**30:.2f} GiB", ""]
@@ -1239,22 +1570,115 @@ def render_markdown(r: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _numeric_key(r: dict[str, Any]) -> dict[str, Any]:
+    nm = r.get("numeric_mode") or {}
+    return {"device_type": nm.get("device_type"), "param_dtypes": nm.get("param_dtypes"), "autocast": nm.get("autocast"),
+            "intra_doc_backend": (nm.get("intra_doc_backend") or {}).get("resolved")}
+
+
+def anchor_comparability_key(r: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Everything that must be equal for two anchor BPBs to be compared (None when the anchor was not scored)."""
+    a = r.get("anchor") or {}
+    if not a.get("total"):
+        return None
+    return {"schema": r.get("schema"), "anchor_docs_sha256": a.get("docs_sha256"),
+            "scored_rows_sha256": a.get("scored_rows_sha256"), "seq_len": a.get("seq_len"),
+            "packed_doc_mask": (a.get("masking") or {}).get("packed_doc_mask"), **_numeric_key(r)}
+
+
+def pass1_comparability_key(r: dict[str, Any], suite: str) -> Optional[dict[str, Any]]:
+    """Everything that must be equal for two pass@1 results of one suite to be compared (None when not measured)."""
+    p = r.get("pass_at_1") or {}
+    s = (p.get("suites") or {}).get(suite)
+    if not s or s.get("status") != "ok":
+        return None
+    gen = {k: v for k, v in (p.get("generation_config") or {}).items() if k != "checkpoint_generation_config_replaced"}
+    ds = s.get("dataset") or {}
+    return {"schema": r.get("schema"), "dataset_sha256": ds.get("sha256"), "selected_ids_sha256": ds.get("selected_ids_sha256"),
+            "window": p.get("window"), "max_new_tokens": p.get("max_new_tokens"), "framing": p.get("framing"),
+            "generation_config": gen, "execution_backend": s.get("execution_backend"),
+            "execution_environment": s.get("execution_environment"), **_numeric_key(r)}
+
+
+def _key_diff(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
+    return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+
+
+def compare_receipts(receipts: Sequence[dict[str, Any]], names: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Pairwise comparison of receipts (any invocations). A pair is compared only when its comparability keys are equal
+    (and, for pass@1, both suites are valid); otherwise it is refused with the fields that differ. ``refused`` counts
+    refused anchor / suite comparisons."""
+    if len(receipts) < 2:
+        raise BaselineError("compare needs at least two receipts")
+    for r in receipts:
+        if r.get("schema") != SCHEMA:
+            raise BaselineError(f"not a {SCHEMA} receipt (schema {r.get('schema')!r})")
+    names = list(names) if names is not None else [f"{i}:{r['checkpoint']['label']}" for i, r in enumerate(receipts)]
+    pairs = []
+    refused = 0
+    for i in range(len(receipts)):
+        for j in range(i + 1, len(receipts)):
+            ra, rb = receipts[i], receipts[j]
+            entry: dict[str, Any] = {"a": names[i], "b": names[j]}
+            ka, kb = anchor_comparability_key(ra), anchor_comparability_key(rb)
+            if ka is None or kb is None:
+                entry["anchor"] = {"status": "missing", "reason": "anchor not scored in " +
+                                   " and ".join(n for n, k in ((names[i], ka), (names[j], kb)) if k is None)}
+            elif _key_diff(ka, kb):
+                refused += 1
+                entry["anchor"] = {"status": "refused", "differs": {k: [ka.get(k), kb.get(k)] for k in _key_diff(ka, kb)}}
+            else:
+                ta, tb = ra["anchor"]["total"], rb["anchor"]["total"]
+                pla, plb = ra["anchor"]["per_language"], rb["anchor"]["per_language"]
+                entry["anchor"] = {
+                    "status": "comparable", "bpb": [ta["bpb"], tb["bpb"]], "delta_bpb": tb["bpb"] - ta["bpb"],
+                    "per_language_delta_bpb": {lang: plb[lang]["bpb"] - pla[lang]["bpb"] for lang in sorted(pla)
+                                               if pla[lang].get("status") == "ok" and (plb.get(lang) or {}).get("status") == "ok"}}
+            suites: dict[str, Any] = {}
+            names_a = set((ra.get("pass_at_1") or {}).get("suites") or {})
+            names_b = set((rb.get("pass_at_1") or {}).get("suites") or {})
+            for suite in sorted(names_a | names_b):
+                sa, sb = pass1_comparability_key(ra, suite), pass1_comparability_key(rb, suite)
+                if sa is None or sb is None:
+                    suites[suite] = {"status": "missing", "reason": "not measured in both receipts"}
+                    continue
+                va = ra["pass_at_1"]["suites"][suite]
+                vb = rb["pass_at_1"]["suites"][suite]
+                if _key_diff(sa, sb):
+                    refused += 1
+                    suites[suite] = {"status": "refused", "differs": {k: [sa.get(k), sb.get(k)] for k in _key_diff(sa, sb)}}
+                elif not (va.get("valid") and vb.get("valid")):
+                    refused += 1
+                    suites[suite] = {"status": "refused", "reason": "suite not valid in "
+                                     + " and ".join(n for n, v in ((names[i], va), (names[j], vb)) if not v.get("valid"))}
+                else:
+                    suites[suite] = {"status": "comparable", "passed": [va["passed"], vb["passed"]],
+                                     "denominator": [va["problems_scored"], vb["problems_scored"]],
+                                     "delta_pass_at_1": vb["pass_at_1"]["rate"] - va["pass_at_1"]["rate"]}
+            entry["pass_at_1"] = suites
+            pairs.append(entry)
+    return {"schema": SCHEMA + "-compare", "created_utc": utc_now(),
+            "receipts": [{"name": n, "weights_sha256": r["checkpoint"]["weights_sha256"], "created_utc": r.get("created_utc"),
+                          "anchor_key": anchor_comparability_key(r)} for n, r in zip(names, receipts, strict=True)],
+            "pairs": pairs, "refused": refused}
+
+
 def write_index(out_dir: Path, receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Cross-checkpoint table; anchors are comparable only with identical scored rows and numeric mode."""
+    """Cross-checkpoint table; anchors are comparable only with equal ``anchor_comparability_key`` (scored rows, seq_len,
+    masking, numeric mode, intra-doc backend)."""
     rows = []
     for r in receipts:
         a = r.get("anchor") or {}
         rows.append({"label": r["checkpoint"]["label"], "weights_sha256": r["checkpoint"]["weights_sha256"],
                      "training_progress": r["checkpoint"]["training_progress"],
-                     "anchor_bpb": (a.get("total") or {}).get("bpb"), "scored_rows_sha256": a.get("scored_rows_sha256"),
-                     "numeric_mode": {k: r["numeric_mode"][k] for k in ("device_type", "param_dtypes", "autocast")},
+                     "anchor_bpb": (a.get("total") or {}).get("bpb"), "anchor_key": anchor_comparability_key(r),
                      "replay": a.get("replay")})
-    keys = {(row["scored_rows_sha256"], json.dumps(row["numeric_mode"], sort_keys=True)) for row in rows if row["anchor_bpb"] is not None}
+    keys = {json.dumps(row["anchor_key"], sort_keys=True) for row in rows if row["anchor_key"] is not None}
     index: dict[str, Any] = {"schema": SCHEMA + "-index", "created_utc": utc_now(), "checkpoints": rows,
                              "anchor_comparable": len(keys) == 1}
     runs = {row["label"]: {0: {"anchor_bpb": list(row["replay"]["bpb"])}} for row in rows
             if row.get("replay") and row["replay"]["n"] >= 2}
-    if len(runs) >= 2 and len({len(v[0]["anchor_bpb"]) for v in runs.values()}) == 1:
+    if index["anchor_comparable"] and len(runs) >= 2 and len({len(v[0]["anchor_bpb"]) for v in runs.values()}) == 1:
         table = SNR.compute_snr(runs, ["anchor_bpb"])
         index["replay_snr"] = {**table, "choice": SNR.choose_metric(table),
                                "note": "noise here is equal-artifact eval replay variability (std over --replay passes), "
@@ -1283,7 +1707,11 @@ def plan(args: argparse.Namespace, anchor: Optional[Anchor], problems_full: dict
     if anchor is not None:
         packed = pack_anchor(tok, anchor, doc_start, seq_len=args.seq_len, languages=args.anchor_languages)
         rows_full = {lang: info["rows_available"] for lang, info in packed.items()}
-        one_row = next(info["rows"][:1] for info in packed.values() if info["rows_available"] > 0)
+        one_row = next((info["rows"][:1] for info in packed.values() if info["rows_available"] > 0), None)
+        if one_row is None:
+            raise BaselineError(f"no anchor language has a full row of --seq-len {args.seq_len} tokens "
+                                f"(stream tokens per language: { {k: v['stream_tokens'] for k, v in packed.items()} }); "
+                                "lower --seq-len or choose other --anchor-languages")
     if one_row is None:
         one_row = torch.randint(40, int(model.config.vocab_size), (1, args.seq_len))
     one = {"x": {"rows": one_row, "docs": 0, "stream_tokens": 0, "rows_available": 1, "rows_used": 1,
@@ -1363,13 +1791,31 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     r.add_argument("--evalsets-root", type=Path, default=None, help="default: $ORRERY_PUBLIC_EVAL_ROOT (registry root)")
     r.add_argument("--public-eval-manifest", type=Path, default=DECON.PUBLIC_MANIFEST_PATH)
     r.add_argument("--allow-unsandboxed-exec", action="store_true")
-    r.add_argument("--isolation", choices=("windows-sandbox", "wsl", "auto"), default=None)
+    r.add_argument("--isolation", choices=("windows-sandbox", "wsl", "auto"), default=None,
+                   help=f"isolation backend (default: ${_ISOLATION_ENV} if set)")
+    r.add_argument("--execution-environment", default=None, metavar="LABEL",
+                   help="label recorded next to the execution backend (e.g. disposable-gcp-vm); it grants nothing: native "
+                        "execution still needs --allow-unsandboxed-exec")
+    r.add_argument("--training-manifest", type=Path, default=None,
+                   help="shard manifest of the checkpoint's training set, checked against the anchor's repo split")
     r.add_argument("--timeout", type=float, default=RM.ex.DEFAULT_RUN_TIMEOUT)
     r.add_argument("--compile-timeout", type=float, default=RM.ex.DEFAULT_COMPILE_TIMEOUT)
     r.add_argument("--workers", type=int, default=4)
     r.add_argument("--plan", action="store_true", help="measure speed on the first checkpoint and print time estimates only")
+
+    c = sub.add_parser("compare", help="compare receipts from any invocations; refuses non-comparable pairs (exit 2)")
+    c.add_argument("--receipts", nargs="+", type=Path, required=True, help="<label>.baseline.json files")
+    c.add_argument("--out", type=Path, default=None, help="write the comparison JSON here")
     args = ap.parse_args(argv)
+    if args.command == "compare" and len(args.receipts) < 2:
+        ap.error("compare needs at least two --receipts")
     if args.command == "run":
+        if args.execution_environment is not None:
+            if not _EXEC_ENV_LABEL.match(args.execution_environment):
+                ap.error("--execution-environment must be 1-64 characters of [A-Za-z0-9._-]")
+            if not args.allow_unsandboxed_exec and args.isolation is None and os.environ.get(_ISOLATION_ENV) is None:
+                ap.error("--execution-environment only labels where code runs; native execution still needs an explicit "
+                         "--allow-unsandboxed-exec (or an isolation backend)")
         preset = PRESETS[args.mode]
         if args.anchor_rows_per_language == -1:
             args.anchor_rows_per_language = preset["anchor_rows_per_language"]
@@ -1391,14 +1837,17 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
 
     if args.threads is not None:
         torch.set_num_threads(int(args.threads))
-    if args.isolation:
-        os.environ["ORRERY_EXEC_ISOLATION"] = args.isolation
-    workers = 1 if os.environ.get("ORRERY_EXEC_ISOLATION") else int(args.workers)
-    settings = ExecSettings(bool(args.allow_unsandboxed_exec), os.environ.get("ORRERY_EXEC_ISOLATION"),
-                            float(args.timeout), float(args.compile_timeout), workers)
+    # The isolation selection is read here and carried in ExecSettings; the process environment is not changed
+    # (``isolation_scope`` selects it only around executor calls).
+    isolation = args.isolation if args.isolation else os.environ.get(_ISOLATION_ENV)
+    workers = 1 if isolation else int(args.workers)
+    settings = ExecSettings(bool(args.allow_unsandboxed_exec), isolation, float(args.timeout), float(args.compile_timeout),
+                            workers, args.execution_environment)
     if args.allow_unsandboxed_exec:
-        RM.require_execution_permission(True)
+        with isolation_scope(settings):
+            RM.require_execution_permission(True)
     anchor = load_anchor(args.anchor) if args.anchor is not None else None
+    overlap = training_overlap(anchor, args.training_manifest) if anchor is not None else None
     problems_by_suite: dict[str, list[Problem]] = {}
     suite_meta: dict[str, Any] = {}
     problems_full: dict[str, int] = {}
@@ -1407,7 +1856,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
         try:
             path, meta = resolve_suite_dataset(name, evalsets_root=args.evalsets_root, public_manifest=args.public_eval_manifest)
         except BaselineError as exc:
-            suite_meta[name] = {"status": "UNMEASURED", "reason": str(exc)}
+            suite_meta[name] = {"status": "UNMEASURED", "reason": portable_value(str(exc), REPO_ROOT)}
             print(f"suite {name}: UNMEASURED ({exc})", flush=True)
             continue
         problems = load_suite(name, path, limit=args.suite_limit[name])
@@ -1424,18 +1873,24 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
         _write_text_atomic(out_dir / "plan.json", json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, indent=2))
         return [result]
+    # Identity and labels are settled for every checkpoint before anything is scored or written.
+    identities = []
+    for ckpt in args.checkpoints:
+        t = time.perf_counter()
+        ident = checkpoint_identity(Path(ckpt))
+        identities.append({**ident, "hash_seconds": time.perf_counter() - t})
+    labels = assign_labels(args.checkpoints, identities)
     controls: dict[str, Any] = {}
     if "controls" in args.parts and problems_by_suite:
         print("controls: canonical must pass, deliberate wrong answers must fail", flush=True)
         controls = run_controls(problems_by_suite, settings)
     receipts = []
-    for ckpt in args.checkpoints:
-        receipt = run_checkpoint(Path(ckpt), args, anchor=anchor, problems_by_suite=problems_by_suite,
-                                 suite_meta=suite_meta, controls=controls, settings=settings)
-        label = receipt["checkpoint"]["label"]
-        if any(r["checkpoint"]["label"] == label for r in receipts):
-            label = f"{label}-{next(iter(receipt['checkpoint']['weights_sha256'].values()))[:8]}"
-            receipt["checkpoint"]["label"] = label
+    for ckpt, ident, label in zip(args.checkpoints, identities, labels, strict=True):
+        receipt = run_checkpoint(Path(ckpt), args, ident=ident, label=label, anchor=anchor,
+                                 problems_by_suite=problems_by_suite, suite_meta=suite_meta, controls=controls,
+                                 settings=settings, overlap=overlap)
+        receipt["infra_errors"] = infra_error_count(receipt)
+        receipt = portable_value(receipt, REPO_ROOT)  # defence in depth: no absolute local path reaches a receipt
         _write_text_atomic(out_dir / f"{label}.baseline.json", json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
         _write_text_atomic(out_dir / f"{label}.baseline.md", render_markdown(receipt))
         print(f"wrote {label}.baseline.json / .md", flush=True)
@@ -1444,15 +1899,79 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
     return receipts
 
 
+def assign_labels(checkpoints: Sequence[Path], identities: Sequence[dict[str, Any]]) -> list[str]:
+    """One label per checkpoint, unique within the invocation: the directory-derived label, suffixed with the first 8 hex
+    digits of the weights sha256 when it collides, then with a counter if that still collides. The same directory
+    passed twice is refused."""
+    resolved = [str(Path(c).resolve()) for c in checkpoints]
+    dupes = sorted({r for r in resolved if resolved.count(r) > 1})
+    if dupes:
+        raise BaselineError(f"the same checkpoint is listed twice: {[path_label(d) for d in dupes]}")
+    base = [str(i["label"]) for i in identities]
+    labels: list[str] = []
+    for b, ident in zip(base, identities, strict=True):
+        label = b if base.count(b) == 1 else f"{b}-{next(iter(sorted(ident['weights_sha256'].values())))[:8]}"
+        candidate, n = label, 2
+        while candidate in labels or (candidate in base and candidate != b):
+            candidate = f"{label}-{n}"
+            n += 1
+        labels.append(candidate)
+    return labels
+
+
+def infra_error_count(receipt: dict[str, Any]) -> int:
+    """Executions that ended in ``infra_error`` (model samples and controls); any makes the CLI exit non-zero."""
+    n = 0
+    for s in ((receipt.get("pass_at_1") or {}).get("suites") or {}).values():
+        n += int(s.get("infra_errors") or 0)
+    for c in (receipt.get("controls") or {}).values():
+        n += int(c.get("infra_errors") or 0)
+    return n
+
+
+EXIT_INFRA = 3
+EXIT_REFUSED = 2
+
+
 def main(argv: Optional[Sequence[str]] = None) -> Any:
     args = _parse_args(argv)
+    args.argv = list(sys.argv[1:] if argv is None else argv)  # the arguments actually parsed (recorded in receipts)
     if args.command == "build-anchor":
         m = build_anchor(args.shard_manifest, args.out, languages=args.languages, chars_per_language=args.chars_per_language,
                          max_doc_chars=args.max_doc_chars, seed=args.seed)
         print(json.dumps({"anchor_id": m["anchor_id"], "docs_sha256": m["docs_sha256"], "n_docs": m["n_docs"]}, indent=2))
         return m
+    if args.command == "compare":
+        receipts = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.receipts]
+        result = compare_receipts(receipts, [f"{i}:{Path(p).name}" for i, p in enumerate(args.receipts)])
+        text = json.dumps(result, indent=2) + "\n"
+        if args.out is not None:
+            _write_text_atomic(Path(args.out), text)
+        print(text, end="")
+        return result
     return _run(args)
 
 
+def exit_code(args_command: str, result: Any) -> int:
+    """0 = clean; ``EXIT_REFUSED`` (2) = compare refused a pair; ``EXIT_INFRA`` (3) = a run hit infrastructure errors."""
+    if args_command == "compare":
+        return EXIT_REFUSED if result.get("refused") else 0
+    if args_command == "run" and isinstance(result, list):
+        return EXIT_INFRA if any(int(r.get("infra_errors") or 0) for r in result) else 0
+    return 0
+
+
+def cli(argv: Optional[Sequence[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    result = main(argv)
+    command = next((a for a in argv if not a.startswith("-")), "")
+    code = exit_code(command, result)
+    if code == EXIT_INFRA:
+        print("infrastructure errors occurred (see infra_errors in the receipts): exit 3", file=sys.stderr)
+    elif code == EXIT_REFUSED:
+        print(f"{result['refused']} comparison(s) refused as not comparable: exit 2", file=sys.stderr)
+    return code
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(cli())

@@ -119,6 +119,35 @@ def _check_public_manifest(items: Iterable[tuple[dict[str, Any], Path]], public_
                                   f"committed manifest {mpath}")
 
 
+def check_public_eval_file(entry_id: str, *, registry_path: Path, root_dir: Optional[Path] = None,
+                           public_manifest: Optional[Path] = None) -> tuple[Path, str]:
+    """Resolve and freeze-check ONE registered public eval file; returns ``(path, sha256)``.
+
+    The entry must be registered under the ``evalsets`` root: any other root fails (``_check_public_manifest`` skips such
+    entries silently, so it cannot vouch for them). ``root_dir`` overrides the root's environment variable. The file's
+    sha256 must equal the committed public manifest's, and that entry must equal the export root's ``manifest.json``.
+    """
+    try:
+        reg = json.loads(Path(registry_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise EvalFreezeError(f"eval registry {registry_path} is unreadable: {exc}") from exc
+    entries = reg.get("entries") if isinstance(reg, dict) else None
+    entry = next((e for e in entries or [] if isinstance(e, dict) and e.get("id") == entry_id), None)
+    if entry is None:
+        raise EvalFreezeError(f"eval {entry_id} is not in the registry {registry_path}")
+    if entry.get("root") != PUBLIC_EVAL_ROOT:
+        raise EvalFreezeError(f"eval {entry_id}: root {entry.get('root')!r} is not the public eval root {PUBLIC_EVAL_ROOT!r}")
+    rel = Path(str(entry.get("path", "")))
+    if not str(entry.get("path", "")) or rel.is_absolute() or ".." in rel.parts:
+        raise EvalFreezeError(f"eval {entry_id}: path {entry.get('path')!r} is not relative to the {PUBLIC_EVAL_ROOT} root")
+    path = Path(root_dir) / rel if root_dir is not None else _resolve(entry, Path(registry_path), reg)
+    if not path.is_file():
+        raise EvalFreezeError(f"eval {entry_id}: {path} is missing")
+    digest = _sha256_file(path)
+    _check_public_manifest([({**entry, "sha256": digest}, path)], public_manifest)
+    return path, digest
+
+
 def required_eval_keys() -> frozenset[str]:
     """Every eval the gate must cover: ``root:relpath`` keys for ``default_required_eval_files()`` plus the public sets.
 
