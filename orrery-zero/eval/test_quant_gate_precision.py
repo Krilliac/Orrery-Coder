@@ -8,6 +8,8 @@ instead of testing the rounding loop on its own:
   values the exported GGUF stores (BF16 / F16 / F32 exports; tied and untied output; a fused Q/K/V and gate/up
   checkpoint layout), on a checkpoint whose RMSNorm / QK-norm gains are float32 values that neither BF16 nor F16 can
   hold and whose value-residual scalars include lambda = -1.833 and lambda = 0.3141592741;
+- the same holds for a GGUF produced by the checkpoint pipeline from a mixed-dtype training state, and the protected
+  tensors equal the training-state values themselves (original state -> HF artifact -> GGUF).
 
 CPU only, tiny models, no network, no llama.cpp binary: the server is never started (the numeric closure is stopped at
 ``numeric_check`` with the reference in hand).
@@ -15,6 +17,7 @@ CPU only, tiny models, no network, no llama.cpp binary: the server is never star
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -175,6 +178,33 @@ def test_the_gate_reference_holds_exactly_what_the_gguf_stores(monkeypatch, tmp_
     assert big[header["tensors"]["blk.0.attn_q.weight"]["type"]] == outtype
     assert header["tensors"]["blk.0.attn_q_norm.weight"]["type"] == export_gguf.GGML_TYPE_F32
     assert receipt["numeric_check"] is None  # voided at the capture: nothing about the reference is claimed
+
+
+# ---- training state -> checkpoint pipeline -> HF artifact -> GGUF -> gate reference ---------------------------------
+def _load_pipeline():
+    spec = importlib.util.spec_from_file_location("ops_checkpoint_pipeline_precision",
+                                                  str(REPO_ROOT / "orrery-zero" / "ops" / "checkpoint_pipeline.py"))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("outtype", ["bf16", "f16"])
+def test_training_state_to_gate_reference_keeps_the_protected_values(monkeypatch, tmp_path, outtype):
+    from orrery.tests.test_checkpoint_pipeline_precision import mixed_training_state
+
+    cp = _load_pipeline()
+    state, expected, tok_dir = mixed_training_state(tmp_path / "state")
+    info, _model, _tok = cp.export_state_to_hf_and_gguf(state, tok_dir, tmp_path / "export", "stage-test", outtype=outtype)
+    hf_dir, gguf = Path(info["hf_dir"]), Path(info["gguf_path"])
+    reference, _ = _gate_reference(monkeypatch, tmp_path, hf_dir, gguf)
+    _assert_reference_is_what_is_stored(reference, gguf, _sources(N_LAYERS, tied=True))
+    params = dict(reference.named_parameters())
+    for name, value in expected.items():
+        if value.ndim <= 1:  # norm gains and lambdas: the training-state float32 values, end to end
+            assert value.dtype == torch.float32 and torch.equal(params[name].detach(), value), name
+    assert json.loads(json.dumps(info["precision"]))["policy"] == cp.EXPORT_PRECISION_POLICY
 
 
 # ---- the per-tensor precision map: layouts the fixture above does not cover, and its fail-closed refusals -----------

@@ -401,6 +401,16 @@ names in the live `.pt` states, not the mathematics. The GGUF/HF exporters un-fu
   implement the value residual and therefore cannot run these files faithfully; the Command Center
   playground uses a value-residual-capable `sonder-infer` build or the faithful PyTorch CPU path
   ([VIEWERS.md](VIEWERS.md#14-model-playground)).
+- **Export precision.** `orrery-zero/ops/checkpoint_pipeline.py` stores the weight matrices of the HF
+  export as BF16 and keeps the training-state dtype (float32) of every 1-D tensor (RMSNorm and QK-norm
+  gains, value-residual $\lambda$) and of the float32-guarded control weights; the export's `precision`
+  manifest (also in `stage_receipt.json`) lists each tensor's training dtype, stored dtype and whether it
+  was converted. The GGUF writes matrices at `--outtype` and those norms, $\lambda$ and MoE routers as F32
+  from the HF values. The quantization gate's numeric check rounds each reference parameter to the type
+  the reference GGUF actually stores it as (`round_weights_to_gguf` in
+  `orrery-zero/eval/quant_release_gate.py`, schema `gguf_tensor_names` in `orrery/export_gguf.py`). The
+  stage receipt records `native_parity: not run`: the pipeline's upload is a private backup, not a
+  certified runtime release.
 - **Hard-coded viewers.** The Neural Map extractor and the dashboard's fallback model spec are written
   for exactly this shape (20 layers, $d = 2048$, $d_{ff} = 5632$) and would mis-read another preset.
 
