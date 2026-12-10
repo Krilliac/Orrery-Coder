@@ -96,6 +96,28 @@ This table summarizes retained notices; it does not replace the complete text or
 assign a single license to every bundled file. The release preserves applicable
 notices in [notices/](notices/), including the original SymPy and package notices.
 
+## Stage 2 fresh-data sources (planned, 2024+; not part of any released checkpoint)
+
+Owner decision, 2026-12-10 (Nathan, in chat: "Allow recent code"): Stage 2 may use recent code. The import gate's blanket
+date cutoff (2022-06-01; tldr 2023-01-01) no longer applies to the sources below, which use a date window (files provably
+dated 2024-01-01 or later) instead; the existing import sources keep their cutoff. Licence policy for these sources is
+**permissive only**: no unlicensed files, no share-alike, no non-commercial. A repository/path blocklist (humaneval, mbpp,
+leetcode, livecodebench, codeforces, swe-bench, apps, codecontests, advent-of-code, euler and similar) runs before the
+decontamination gate and its counts go into each run report.
+
+- **HuggingFaceCode/stack-v3-train** (The Stack v3), source `stack_v3_train_fresh`: per-file licences apply; only permissive
+  files dated 2024-01-01 or later, in the 25 Stage 1 languages. Dataset card, terms and field names are not yet verified.
+- **UltraData-Stack-v3-L2 (fresh variant)**, source `ultradata_stack_v3_l2_fresh`: the same dataset as the existing
+  UltraData source (ODC-By 1.0 dataset licence, per-file licences), restricted to permissive files dated 2024-01-01 or later.
+- **Official documentation repositories** (CPython `Doc/`, Rust book / reference / edition guide / Rust by Example,
+  TypeScript-Website, react.dev, Next.js `docs/`, kotlin-web-site, golang/website, dotnet/docs, PowerShell-Docs), source
+  `official_docs_fresh`: pinned local checkouts, licence per repository (permissive or attribution only; share-alike is
+  refused). Pins, globs and licences are still `TODO-PIN` / unverified. MDN, cppreference and Stack Exchange are not used.
+
+Nothing from these sources is in any released checkpoint; per-source attribution and notices are produced by the import gate's
+`notices` command when (and only if) a run is published. Details, the open verification list and the decision ledger:
+`orrery-zero/factory/import_external/docs/stage2_fresh_data.md` and `DECISIONS.md`.
+
 ## Original post-training material
 
 Original authored synthetic coding/reliability situations and execution-recorded
