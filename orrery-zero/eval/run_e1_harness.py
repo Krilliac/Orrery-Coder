@@ -669,6 +669,28 @@ def generation_inputs(
     return ids, torch.ones_like(ids) if mask is None else mask.to(device)
 
 
+def plan_new_tokens(ctx: int, prompt_len: int, requested: int) -> int:
+    """Strict generation budget: ``min(requested, ctx - prompt_len)``, or 0 when no position is left (over window).
+
+    There is deliberately no minimum: the former ``max(8, ...)`` asked for eight new tokens even when fewer positions
+    remained or fewer were requested. A result of 0 means the prompt fills the window: the caller must not generate and
+    must report the sample as ``over_window`` (a failure in the pass@k denominator, listed separately).
+    """
+    if int(requested) < 1:
+        raise ValueError(f"requested new tokens must be >= 1, got {requested}")
+    remaining = int(ctx) - int(prompt_len)
+    if remaining <= 0:
+        return 0
+    return min(int(requested), remaining)
+
+
+class Completions(list):
+    """List of completion strings; ``over_window`` is True when the prompt left no room to generate (the list then holds
+    empty placeholders, one per requested sample, and nothing was generated)."""
+
+    over_window: bool = False
+
+
 def _generate_completions(
     model: Any,
     tokenizer: Any,
@@ -690,10 +712,14 @@ def _generate_completions(
 
     prompt_len = int(input_ids.shape[1])
     max_ctx = int(getattr(getattr(model, "config", None), "max_position_embeddings", 2048) or 2048)
-    eff_new = max(8, min(int(max_new_tokens), max(8, max_ctx - prompt_len)))
+    eff_new = plan_new_tokens(max_ctx, prompt_len, max_new_tokens)
+    if eff_new == 0:
+        over = Completions([""] * int(n_samples))
+        over.over_window = True
+        return over
     stop_criteria = _make_stop_criteria(tokenizer, prompt_len, skip_leading_newlines=strip_prompt_tail)
 
-    outputs: list[str] = []
+    outputs: list[str] = Completions()
     remaining = int(n_samples)
     cur_bs = max(1, min(int(gen_batch_size), remaining))
     round_idx = 0
@@ -767,6 +793,7 @@ def evaluate_code_benchmark(
     t0 = time.perf_counter()
     greedy_candidates: list[str] = []
     greedy_raw: list[str] = []
+    greedy_over: list[str] = []  # task ids whose prompt left no room to generate (never executed as a pass)
     for t_idx, task in enumerate(tasks):
         comps = _generate_completions(
             model,
@@ -785,12 +812,15 @@ def evaluate_code_benchmark(
             path=f"{task['id'].replace('/', '_')}.py",
         )
         greedy_raw.append(comps[0])
+        if getattr(comps, "over_window", False):
+            greedy_over.append(task["id"])
         greedy_candidates.append(assemble_candidate_source(task, comps[0], strip_prompt_tail=strip_prompt_tail))
 
     greedy_results = pool.check_batch(
         [(greedy_candidates[i], tasks[i]["tests"], tasks[i]["imports"]) for i in range(len(tasks))]
     )
-    greedy_passed = sum(1 for r in greedy_results if r["passed"])
+    over_set = set(greedy_over)
+    greedy_passed = sum(1 for r, t in zip(greedy_results, tasks) if r["passed"] and t["id"] not in over_set)
     if sample_sink is not None:
         for t_idx, task in enumerate(tasks):
             sample_sink.append(
@@ -800,7 +830,8 @@ def evaluate_code_benchmark(
                     "kind": "greedy",
                     "sample_idx": 0,
                     "completion": greedy_raw[t_idx],
-                    "pass": bool(greedy_results[t_idx]["passed"]),
+                    "over_window": task["id"] in over_set,
+                    "pass": bool(greedy_results[t_idx]["passed"]) and task["id"] not in over_set,
                 }
             )
     greedy_ci = wilson_interval(greedy_passed, len(tasks))
@@ -824,6 +855,7 @@ def evaluate_code_benchmark(
         unique_total = 0
         raw_total = 0
         any_pass_count = 0
+        sampling_over: list[str] = []
         for t_idx, task in enumerate(tasks):
             raw_comps = _generate_completions(
                 model,
@@ -841,6 +873,13 @@ def evaluate_code_benchmark(
                 doc_start=doc_start,
                 path=f"{task['id'].replace('/', '_')}.py",
             )
+            if getattr(raw_comps, "over_window", False):
+                sampling_over.append(task["id"])
+                per_task_c.append(0)  # over-window: a failure that stays in the pass@k denominator, nothing is executed
+                if sample_sink is not None:
+                    sample_sink.append({"task_id": task["id"], "benchmark": task["benchmark"], "kind": "sample",
+                                        "sample_idx": 0, "completion": None, "over_window": True, "pass": False})
+                continue
             sources = [assemble_candidate_source(task, c, strip_prompt_tail=strip_prompt_tail) for c in raw_comps]
             raw_total += len(sources)
             unique_sources: list[str] = list(dict.fromkeys(sources))
@@ -878,7 +917,12 @@ def evaluate_code_benchmark(
             "pass_at_10_unbiased": round(sum(p10_list) / max(1, len(p10_list)), 6),
             "any_pass_at_n": wilson_interval(any_pass_count, len(tasks)),
         }
+        if sampling_over:
+            result["sampling"]["over_window_task_ids"] = sampling_over
 
+    if greedy_over:
+        result["over_window"] = {"greedy_task_ids": greedy_over, "count": len(greedy_over),
+                                 "denominator": "counted as a failure in pass@1 (stays in the denominator); not generated"}
     result["elapsed_seconds"] = round(time.perf_counter() - t0, 2)
     return result
 
