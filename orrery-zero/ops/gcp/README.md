@@ -26,10 +26,14 @@ V4 **signed URLs** that you mint on your machine and put in the instance metadat
 
 Isolation on the VM (all checked before any model-generated code runs; a failed check ends the run with `FAILED`):
 
-* one unprivileged user per checkpoint (`qb1..qbN`), private home and private 700 output directories, so checkpoints cannot read
-  or tamper with each other; their processes are killed (`pkill -KILL -u`) before their output is archived;
+* one unprivileged user per checkpoint (`qb1..qbN`), private home, private `TMPDIR` and private 700 output directories (created
+  with `install -d -o <user>` before any such code runs), so checkpoints cannot read or tamper with each other's results; their
+  processes are killed (`pkill -KILL -u`, repeated until none is left) before their output is archived, and they are listed in
+  `/etc/cron.deny` and `/etc/at.deny` so no job outlives that;
 * `iptables` and `ip6tables` owner rules per uid: reject DNS on loopback, accept loopback, reject everything else (this also covers
-  169.254.169.254). The script verifies, as those users, that the metadata server and `storage.googleapis.com` are unreachable,
+  169.254.169.254). The script verifies, as those users, that the metadata server and `storage.googleapis.com` are unreachable
+  (curl must fail with "no name", "refused" or "timeout"; any other result is inconclusive and fails the run), after positive
+  controls: root must reach both probes, `runuser` must work, and each user must be able to run curl and read its own `/proc` entry,
   that `/proc/1/cmdline` is unreadable (`/proc` is remounted `hidepid=invisible`), and that `service-accounts/` in the metadata
   server is 404 or empty. Root keeps egress for the uploads. No URL or URL JSON is ever put in an argument vector (curl reads it
   from stdin with `-K -`; JSON travels in environment variables) and children get a clean `env -i` environment;
@@ -57,8 +61,21 @@ gcloud iam service-accounts add-iam-policy-binding \
     --role=roles/iam.serviceAccountTokenCreator
 ```
 
-(The signer needs no project role; the first binding is the only storage permission it gets, and only under `qb/`. It must be
-able to list/read/write there for the URLs to work; signed URLs themselves cannot reach outside `qb/<run>/`.)
+(The signer needs no project role; the first binding is the only storage permission it gets, and only under `qb/`: it can read
+and create objects there, which is all the signed GET and resumable-start URLs need; it cannot list the bucket.)
+
+**State found on 2026-12-10 (read-only `gcloud storage buckets get-iam-policy`):** `qb-signer` exists, is enabled, and holds
+`roles/storage.objectAdmin` on the bucket **without a condition** (in the same binding as the default compute service account),
+so today it can sign URLs for every object in the bucket. Replace that binding with the conditional one above before the first
+launch:
+
+```
+gcloud storage buckets remove-iam-policy-binding gs://orrery-stage2-971622685722 \
+    --member=serviceAccount:qb-signer@project-62cc8508-92ef-4dc9-b3f.iam.gserviceaccount.com --role=roles/storage.objectAdmin \
+    --condition=None
+```
+
+then run the `add-iam-policy-binding ... --condition=...` line above.
 **After the run**, disable it (`gcloud iam service-accounts disable <signer>`; `launch` prints the line), which also invalidates
 any signed URL still in the VM's metadata. Re-enable it for the next run.
 
@@ -108,8 +125,9 @@ All paths are yours; `<PY>` is the repository's Python. CPU only.
 
    Quick runs on all four (4 processes x 4 threads), then full on the listed ones (2 x 8 threads) on the same VM.
 5. **Watch and fetch.** `progress.NN.txt` appears hourly; per-process objects as each finishes; `DONE` or `FAILED` is last. The VM
-   then powers itself off, **which only stops it: it is NOT auto-deleted** (`--max-run-duration` deletes it later). Delete it once the
-   receipts are copied:
+   then powers itself off, **which only stops it: it is NOT deleted** (do not count on `--max-run-duration` for a VM that is
+   already stopped; its disk is billed until you delete it). Delete it once the receipts are copied (`fetch --instance qb-1
+   --zone us-central1-a --project ...` prints the exact command):
 
    ```
    <PY> orrery-zero/ops/gcp/qb_gcp.py fetch --bucket orrery-stage2-971622685722 --run <RUN> --dest <LOCAL_DIR> --execute
@@ -167,8 +185,10 @@ want a fixed, lower value, and keep it the same for every run you intend to comp
 `bash orrery-zero/ops/gcp/test_qb_vm_startup.sh` (Linux or WSL; as root it also creates test users, installs and removes iptables
 rules and remounts `/proc`, then cleans up): GET URLs are `file://`, uploads go to a local HTTP server that speaks the resumable
 protocol and rejects a session start without the signed headers. Cases: DONE with the thread split and the histogram scan;
-FAILED with receipts still uploaded; sha256 refusal; unsafe label refusal; and (root) per-checkpoint users, output ownership and
-mode, iptables/ip6tables rules, hidepid and root-only sessions. It does not exercise apt, the venv or the real
+FAILED with receipts still uploaded; sha256 refusal; unsafe label refusal; a listed service account; a non-numeric metadata
+value; and (root, in private mount and pid namespaces) per-checkpoint users for the runs and the histogram scan, output ownership
+and mode, iptables/ip6tables rules, hidepid, the egress probes with root egress kept, root-only sessions, plus two fail-closed
+cases (a control probe root cannot reach; a probe the run users can reach). It does not exercise apt, the venv or the real
 `quality_baseline` run, and cannot prove GCS accepts the signed headers (UNVERIFIED until the first launch).
 
 ## Notes from the 2026-12-10 preparation

@@ -20,7 +20,9 @@
 # Isolation of model-generated code (it runs natively): one unprivileged user per checkpoint (qb1..qbN, private homes and
 # output dirs, nothing shared), /proc mounted hidepid=invisible, and iptables/ip6tables owner rules that reject every packet of
 # those uids except loopback (so neither the metadata server nor storage.googleapis.com is reachable). All of it is verified
-# before any such code runs; any failed check stops the run (FAILED). Root keeps egress for the uploads. No URL is ever put in
+# before any such code runs, each negative probe after a positive control (root reaches the probe, runuser works, the user can
+# run curl), and the metadata server must list no service account (404 or empty); any failed or inconclusive check stops the
+# run (FAILED). Private TMPDIR per user; the users are in cron.deny/at.deny. Root keeps egress for the uploads. No URL is ever put in
 # an argument vector: curl gets it on stdin (-K -), JSON travels in environment variables.
 #
 # Output objects: <mode>.<label>.out.tgz, <mode>.<label>.log, <mode>.<label>.status, undertrained.<label>.json,
@@ -28,7 +30,8 @@
 #
 # Test hooks (not used on GCE): QB_METADATA_BASE (file:// directory, one file per key), QB_WORKDIR, QB_SECRETS_DIR,
 # QB_RUN_AS= (empty: no users, no isolation, run as the current user), QB_RUN_AS=<prefix> (default qb), QB_SKIP_SETUP=1,
-# QB_RUN_CMD (replaces the quality_baseline_vm.sh run command).
+# QB_RUN_CMD (replaces the quality_baseline_vm.sh run command), QB_PROBE_URLS (the egress probes: root must reach each, the
+# run users none; default the metadata server and storage.googleapis.com).
 set -uo pipefail
 
 MD_BASE="${QB_METADATA_BASE:-http://metadata.google.internal/computeMetadata/v1/instance/attributes}"
@@ -43,9 +46,9 @@ declare -A USER_OF=()
 umask 077
 mkdir -p "$WORK/up" "$WORK/logs" "$SECRETS/sessions"
 chmod 700 "$SECRETS"
-umask 022
 VMLOG="$WORK/vm.log"
-: > "$VMLOG"
+: > "$VMLOG"   # root-only (umask 077): the run users have no reason to read it
+umask 022
 FAILED_REASONS=()
 
 log() { printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$VMLOG" >&2; }
@@ -94,10 +97,23 @@ open_session() {  # open_session <name>: POST the signed start URL, keep the Loc
     ( umask 077; printf '%s' "$loc" > "$SECRETS/sessions/$name" )
 }
 
+stop_bg() {  # stop_bg <pid...>: a background loop and its current child (its sleep), so nothing outlives the script
+    local pid kids
+    for pid in "$@"; do
+        [ -n "$pid" ] || continue
+        kids="$(pgrep -P "$pid" 2>/dev/null)"
+        kill "$pid" 2>/dev/null
+        # shellcheck disable=SC2086
+        [ -n "$kids" ] && kill $kids 2>/dev/null
+    done
+    return 0
+}
+
 finish() {  # finish <FAILED|DONE>: last uploads, then power off
     local marker="$1" u
     log "finishing: $marker"
-    for u in "${USER_OF[@]}"; do pkill -KILL -u "$u" 2>/dev/null || true; done
+    for u in "${USER_OF[@]}"; do [ -n "$u" ] && { pkill -KILL -u "$u" 2>/dev/null || true; }; done
+    stop_bg "${HEARTBEAT:-}" "${WATCHDOG:-}"
     put vm.log "$VMLOG" || true
     jmarker run "$RUN" marker "$marker" utc "$(date -u +%FT%TZ)" reasons "${FAILED_REASONS[*]:-}" > "$WORK/marker.json"
     put "$marker" "$WORK/marker.json" || true
@@ -105,13 +121,6 @@ finish() {  # finish <FAILED|DONE>: last uploads, then power off
     [ "$marker" = DONE ] && exit 0 || exit 1
 }
 fail() { FAILED_REASONS+=("$*"); log "FAIL: $*"; finish FAILED; }
-
-# watchdog: a stuck run must not keep billing (it fires one hour before --max-run-duration)
-( sleep $((MAXH * 3600)); FAILED_REASONS+=("watchdog: exceeded ${MAXH}h"); log "watchdog fired"
-  jmarker run "$RUN" marker FAILED reasons watchdog > "$WORK/wd.json"
-  put vm.log "$VMLOG" || true; put FAILED "$WORK/wd.json" || true
-  if [ "$POWEROFF" = 1 ]; then shutdown -h now || poweroff -f; fi ) &
-WATCHDOG=$!
 
 log "run=$RUN bucket=$BUCKET mode=$MODE checkpoints='$CKPTS' full='$FULL_CKPTS' threads=$THREADS_TOTAL parallel='${PARALLEL}'"
 [[ "$RUN" =~ $NAME_RE ]] || fail "qb-run is not a safe name"
@@ -129,6 +138,17 @@ for name in $(jkeys "$PUT_URLS"); do
     nsess=$((nsess + 1))
 done
 log "opened $nsess upload sessions"
+
+# numbers from the metadata are checked before any arithmetic uses them (bash arithmetic would evaluate an expression)
+for v in "$MAXH" "$MAX_OBJ" "$THREADS_TOTAL" "${PARALLEL:-1}"; do [[ "$v" =~ ^[0-9]{1,12}$ ]] || fail "non-numeric metadata value"; done
+[ "$MAXH" -ge 1 ] || fail "qb-max-hours must be at least 1"
+
+# watchdog: a stuck run must not keep billing (it fires one hour before --max-run-duration)
+( sleep $((MAXH * 3600)); FAILED_REASONS+=("watchdog: exceeded ${MAXH}h"); log "watchdog fired"
+  jmarker run "$RUN" marker FAILED reasons watchdog > "$WORK/wd.json"
+  put vm.log "$VMLOG" || true; put FAILED "$WORK/wd.json" || true
+  if [ "$POWEROFF" = 1 ]; then shutdown -h now || poweroff -f; fi ) &
+WATCHDOG=$!
 
 fetch() {  # fetch <part name> <dest file>: signed GET, then sha256 check
     local name="$1" dest="$2" url want got
@@ -173,12 +193,15 @@ for c in $CKPTS; do ls "$BUNDLE/checkpoints/$c"/*/config.json >/dev/null 2>&1 ||
 i=0
 for c in $CKPTS; do i=$((i + 1)); USER_OF[$c]="${PREFIX:+$PREFIX$i}"; done
 OUT="$WORK/out"; mkdir -p "$OUT"
+PROBES="${QB_PROBE_URLS:-http://169.254.169.254/computeMetadata/v1/ https://storage.googleapis.com/}"
+probe() { curl -sS --max-time 8 -o /dev/null -H 'Metadata-Flavor: Google' "$1"; }  # any HTTP answer is exit 0 (no -f)
 if [ -n "$PREFIX" ]; then
     [ "$(id -u)" = 0 ] || fail "isolation needs root"
     for c in $CKPTS; do
         u="${USER_OF[$c]}"
         id "$u" >/dev/null 2>&1 || useradd -m -s /bin/bash "$u" || fail "useradd $u"
         chmod 700 "$(getent passwd "$u" | cut -d: -f6)"
+        for f in /etc/cron.deny /etc/at.deny; do grep -qx "$u" "$f" 2>/dev/null || echo "$u" >> "$f"; done  # no jobs that outlive pkill
     done
     chmod -R a+rX "$REPO" "$BUNDLE_ROOT" "$VENV" 2>/dev/null || true
     chmod 755 "$WORK"
@@ -198,37 +221,72 @@ if [ -n "$PREFIX" ]; then
         done
     done
     mount -o remount,hidepid=invisible /proc || fail "isolation: could not remount /proc with hidepid=invisible"
+    awk '$2 == "/proc" && $3 == "proc"' /proc/mounts | tail -n 1 | grep -Eq 'hidepid=(invisible|2)' || fail "isolation: /proc is not mounted hidepid=invisible"
+
+    # positive controls first: without them each negative check below could pass for the wrong reason (no network, no curl,
+    # a broken runuser). Root must reach every probe (root keeps egress for the uploads) and read /proc/1/cmdline.
+    for p in $PROBES; do probe "$p" 2>/dev/null || fail "isolation control: root cannot reach $p"; done
+    [ -n "$(tr -d '\0' < /proc/1/cmdline 2>/dev/null)" ] || fail "isolation control: root cannot read /proc/1/cmdline"
     for c in $CKPTS; do
         u="${USER_OF[$c]}"
-        runuser -u "$u" -- cat /proc/1/cmdline >/dev/null 2>&1 && fail "isolation: $u can read /proc/1/cmdline"
-        runuser -u "$u" -- curl -sS --max-time 6 -o /dev/null -H 'Metadata-Flavor: Google' \
-            http://169.254.169.254/computeMetadata/v1/ >/dev/null 2>&1 && fail "isolation: $u reaches the metadata server"
-        runuser -u "$u" -- curl -sS --max-time 6 -o /dev/null https://storage.googleapis.com/ >/dev/null 2>&1 \
-            && fail "isolation: $u reaches storage.googleapis.com"
+        [ "$(runuser -u "$u" -- id -u 2>/dev/null)" = "$(id -u "$u")" ] || fail "isolation control: runuser -u $u does not work"
+        runuser -u "$u" -- cat /proc/self/cmdline >/dev/null 2>&1 || fail "isolation control: $u cannot read its own /proc entry"
+        runuser -u "$u" -- curl --version >/dev/null 2>&1 || fail "isolation control: $u cannot run curl"
+        if runuser -u "$u" -- cat /proc/1/cmdline >/dev/null 2>&1; then fail "isolation: $u can read /proc/1/cmdline"; fi
+        for p in $PROBES; do
+            runuser -u "$u" -- curl -sS --max-time 8 -o /dev/null -H 'Metadata-Flavor: Google' "$p" >/dev/null 2>&1; rc=$?
+            # 6: no name resolution, 7: connection refused (REJECT), 28: timeout; anything else is not proof of a block
+            case "$rc" in
+                6|7|28) ;;
+                0) fail "isolation: $u reaches $p" ;;
+                *) fail "isolation: probe of $p as $u is inconclusive (curl exit $rc)" ;;
+            esac
+        done
     done
-    sa_body="$(curl -fsS --max-time 6 -H 'Metadata-Flavor: Google' "${MD_BASE%/attributes}/service-accounts/" 2>/dev/null)"
-    [ "$?" -ne 0 ] || [ -z "$sa_body" ] || fail "isolation: the metadata server lists service accounts"
-    log "isolation verified for ${#USER_OF[@]} users (iptables, ip6tables, hidepid, metadata, storage)"
+    log "isolation verified for ${#USER_OF[@]} users (iptables, ip6tables, hidepid, probes: $PROBES)"
 fi
+# the VM has no service account: the listing is 404 or empty, anything else (a token source, an unreachable server) fails closed
+SA_URL="${MD_BASE%/attributes}/service-accounts/"
+case "$SA_URL" in
+    file://*) sa_dir="${SA_URL#file://}"
+              [ ! -e "$sa_dir" ] || [ -z "$(ls -A "$sa_dir" 2>/dev/null)" ] || fail "isolation: the metadata server lists service accounts" ;;
+    *) sa_out="$(curl -sS --max-time 8 -H 'Metadata-Flavor: Google' -w '\n%{http_code}' "$SA_URL" 2>/dev/null)"; sa_rc=$?
+       sa_code="${sa_out##*$'\n'}"; sa_body="${sa_out%$'\n'*}"; sa_body="${sa_body//[[:space:]]/}"
+       { [ "$sa_rc" -eq 0 ] && { [ "$sa_code" = 404 ] || { [ "$sa_code" = 200 ] && [ -z "$sa_body" ]; }; }; } \
+           || fail "isolation: service-accounts/ answered HTTP $sa_code (curl exit $sa_rc), expected 404 or empty" ;;
+esac
+log "metadata service-accounts/: none"
+
+user_home() { if [ -n "$PREFIX" ]; then getent passwd "${USER_OF[$1]}" | cut -d: -f6; else echo "$WORK/home"; fi; }
 mkout() {  # mkout <dir> <label>: a directory only that label's user can use (root-owned in the no-users test mode)
     if [ -n "$PREFIX" ]; then install -d -o "${USER_OF[$2]}" -m 700 "$1"; else install -d -m 700 "$1"; fi
 }
-mkdir -p "$OUT/undertrained" "$OUT/$MODE"
+mkdir -p "$OUT/undertrained" "$OUT/$MODE" "$WORK/home"
 [ -n "$FULL_CKPTS" ] && mkdir -p "$OUT/full"
-for c in $CKPTS; do mkout "$OUT/undertrained/$c" "$c"; mkout "$OUT/$MODE/$c" "$c"; done
+for c in $CKPTS; do
+    mkout "$OUT/undertrained/$c" "$c"; mkout "$OUT/$MODE/$c" "$c"
+    mkout "$(user_home "$c")/tmp" "$c"   # a private TMPDIR: no shared /tmp paths between checkpoints' tools
+done
 for c in $FULL_CKPTS; do mkout "$OUT/full/$c" "$c"; done
-mkdir -p "$WORK/home"
 
-user_home() { if [ -n "$PREFIX" ]; then getent passwd "${USER_OF[$1]}" | cut -d: -f6; else echo "$WORK/home"; fi; }
 as_user() {  # as_user <label> <env args...>: a clean environment, as that label's user
     local label="$1"; shift
     if [ -n "$PREFIX" ]; then
-        runuser -u "${USER_OF[$label]}" -- env -i PATH="$SAFE_PATH" LANG=C.UTF-8 "$@"
+        runuser -u "${USER_OF[$label]}" -- env -i PATH="$SAFE_PATH" LANG=C.UTF-8 TMPDIR="$(user_home "$label")/tmp" "$@"
     else
-        env -i PATH="$PATH" LANG=C.UTF-8 "$@"
+        env -i PATH="$PATH" LANG=C.UTF-8 TMPDIR="$WORK/home/tmp" "$@"
     fi
 }
-kill_user() { [ -n "$PREFIX" ] && pkill -KILL -u "${USER_OF[$1]}" 2>/dev/null; return 0; }
+kill_user() {  # kill_user <label>: SIGKILL every process of that user until none is left (a forking process can race one pkill)
+    [ -n "$PREFIX" ] || return 0
+    local u="${USER_OF[$1]}" k
+    for k in 1 2 3 4 5 6 7 8 9 10; do
+        pkill -KILL -u "$u" 2>/dev/null
+        pgrep -u "$u" >/dev/null 2>&1 || return 0
+        sleep 0.5
+    done
+    log "processes of $u survived 10 rounds of pkill -KILL"; return 1
+}
 
 # 4. the under-trained-token scan: reads only the embedding table, seconds per checkpoint
 if [ -f "$BUNDLE/token_histogram.npy" ]; then
@@ -237,7 +295,7 @@ if [ -f "$BUNDLE/token_histogram.npy" ]; then
         if as_user "$c" HOME="$(user_home "$c")" CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 "$VENV/bin/python" \
               "$REPO/orrery-zero/eval/undertrained_tokens.py" --checkpoint "$ck" --histogram "$BUNDLE/token_histogram.npy" \
               --fim-rate "$FIM" --out "$OUT/undertrained/$c/report.json" >> "$VMLOG" 2>&1; then
-            kill_user "$c"
+            kill_user "$c" || FAILED_REASONS+=("$c: processes survived pkill")
             put "undertrained.$c.json" "$OUT/undertrained/$c/report.json" || true
         else
             kill_user "$c"; FAILED_REASONS+=("undertrained scan $c"); log "undertrained scan failed for $c"
@@ -290,7 +348,8 @@ run_phase() {  # run_phase <mode> <labels...>
         label="${pid_label[$done_pid]:-}"
         [ -n "$label" ] || continue
         running=$((running - 1))
-        kill_user "$label"   # nothing of that user may still run (or write) while its output is archived
+        # nothing of that user may still run (or write) while its output is archived
+        kill_user "$label" || FAILED_REASONS+=("$label: processes survived pkill")
         log "finished $mode $label exit=$rc"
         jmarker label "$label" mode "$mode" exit_code "$rc" utc "$(date -u +%FT%TZ)" > "$WORK/up/$mode.$label.status"
         tar -C "$OUT/$mode" -czf "$WORK/up/$mode.$label.out.tgz" "$label" || FAILED_REASONS+=("tar $mode $label")
@@ -304,5 +363,4 @@ run_phase() {  # run_phase <mode> <labels...>
 run_phase "$MODE" $CKPTS
 if [ "$MODE" = quick ] && [ -n "$FULL_CKPTS" ]; then run_phase full $FULL_CKPTS; fi
 
-kill "$HEARTBEAT" "$WATCHDOG" 2>/dev/null || true
 if [ "${#FAILED_REASONS[@]}" -eq 0 ]; then finish DONE; else finish FAILED; fi

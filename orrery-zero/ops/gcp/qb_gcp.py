@@ -6,7 +6,7 @@ Runs on the operator's machine, never on the VM. It creates no GCP resource by i
 
     bundle   build the local bundle directory: repo.bundle (a single-commit git bundle of a ref: no history is shipped),
              common.tar, ckpt-<label>.tar per checkpoint (via quality_baseline_vm.sh pack-parts) and bundle.sha256.json
-    upload   copy the bundle directory to gs://BUCKET/qb/RUN/bundle/
+    upload   copy the bundle directory to gs://BUCKET/qb/RUN/bundle/ (refuses a gs://BUCKET/qb/RUN/ that already holds objects)
     launch   sign the URLs, write the metadata files and print (or run) the ``gcloud compute instances create`` command
     fetch    copy gs://BUCKET/qb/RUN/out/ to a local directory and unpack every *.out.tgz safely (tarfile filter "data")
 
@@ -186,9 +186,23 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def prefix_has_objects(prefix: str, runner: Callable[..., Any] = subprocess.run) -> bool:
+    """Whether ``prefix`` (a gs:// "directory") holds anything, read under the operator's credentials. Fails closed: only
+    gcloud's own "matched no objects" counts as empty; any other error (auth, a mistyped bucket) stops the command."""
+    proc = runner([GCLOUD, "storage", "ls", prefix], capture_output=True, text=True, check=False)
+    if proc.returncode == 0:
+        return bool(proc.stdout.strip())
+    if "matched no objects" in (proc.stderr or ""):
+        return False
+    raise SystemExit(f"could not list {prefix} ({proc.returncode}); refusing to continue:\n{(proc.stderr or '').strip()[-800:]}")
+
+
 def cmd_upload(args: argparse.Namespace) -> int:
+    base = run_base(args.bucket, args.run)
+    if prefix_has_objects(f"{base}/"):
+        raise SystemExit(f"{base}/ already holds objects; every run gets a new, empty prefix (pick a new --run)")
     files = [str(p) for p in sorted(args.bundle_dir.glob("*")) if p.is_file() and not p.name.startswith(".")]
-    cmd = [GCLOUD, "storage", "cp", "--no-clobber", *files, f"{run_base(args.bucket, args.run)}/bundle/"]
+    cmd = [GCLOUD, "storage", "cp", "--no-clobber", *files, f"{base}/bundle/"]
     print(printable(cmd))
     if args.execute:
         return subprocess.run(cmd, check=False).returncode
@@ -201,10 +215,14 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     print(printable(cmd))
     print(f"# afterwards every *.out.tgz is unpacked with tarfile filter 'data' into {args.dest / 'extracted'}/<name>/ "
           "(never untar them by hand: they come from a VM that ran model-generated code)")
-    print("# the VM is NOT deleted when it powers itself off (it is only stopped, and billed for its disk until deleted):\n"
-          "#   gcloud compute instances delete <instance> --zone <zone> --project <project>")
+    delete = [GCLOUD, "compute", "instances", "delete", args.instance or "<instance>", "--zone", args.zone or "<zone>",
+              "--project", args.project or "<project>"]
+    print("# the VM is NOT deleted when it powers itself off (it is only stopped, and its disk is billed until deleted):\n#   "
+          + " ".join(shlex.quote(c) for c in delete))
     if not args.execute:
         return 0
+    if raw.exists() and any(raw.iterdir()):
+        raise SystemExit(f"{raw} is not empty; fetch into a new --dest")
     raw.mkdir(parents=True, exist_ok=True)
     rc = subprocess.run(cmd, check=False).returncode
     if rc != 0:
@@ -215,8 +233,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 
 
 def out_prefix_has_objects(base: str, runner: Callable[..., Any] = subprocess.run) -> bool:
-    proc = runner([GCLOUD, "storage", "ls", f"{base}/out/"], capture_output=True, text=True, check=False)
-    return proc.returncode == 0 and bool(proc.stdout.strip())
+    return prefix_has_objects(f"{base}/out/", runner)
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
@@ -304,6 +321,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--bundle-dir", type=Path, required=True)
         if name == "fetch":
             p.add_argument("--dest", type=Path, required=True)
+            for opt in ("--instance", "--zone", "--project"):
+                p.add_argument(opt, help="only used to print the instance delete command")
         if name == "launch":
             p.add_argument("--bundle-dir", type=Path, required=True)
             p.add_argument("--project", required=True)

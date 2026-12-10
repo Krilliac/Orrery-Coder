@@ -108,16 +108,95 @@ def test_launch_refuses_a_used_out_prefix_and_bad_hours(tmp_path, monkeypatch):
         qb.main(base + ["--url-hours", "13"])
 
 
-def test_upload_and_fetch_print_commands_under_the_qb_prefix(tmp_path, capsys):
+def test_upload_and_fetch_print_commands_under_the_qb_prefix(tmp_path, capsys, monkeypatch):
+    listed = []
+    monkeypatch.setattr(qb, "prefix_has_objects", lambda prefix: listed.append(prefix) or False)
     (tmp_path / "common.tar").write_bytes(b"x")
     (tmp_path / ".hidden").write_bytes(b"x")
     assert qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "gs://bkt/qb/r1/bundle/" in out and "--no-clobber" in out and ".hidden" not in out
-    assert qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(tmp_path / "d")]) == 0
+    assert listed == ["gs://bkt/qb/r1/"]  # the whole run prefix must be empty before the first upload
+    assert qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(tmp_path / "d"), "--instance", "qb-1",
+                    "--zone", "us-central1-a", "--project", "p"]) == 0
     out = capsys.readouterr().out
-    assert "gs://bkt/qb/r1/out/*" in out and "NOT deleted" in out and "gcloud compute instances delete" in out
+    assert "gs://bkt/qb/r1/out/*" in out and "NOT deleted" in out
+    assert "compute instances delete qb-1 --zone us-central1-a --project p" in out
     assert not (tmp_path / "d").exists()  # printing creates nothing
+
+
+def test_prefix_listing_fails_closed():
+    def runner(rc, out="", err=""):
+        return lambda cmd, **kw: subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
+
+    assert qb.prefix_has_objects("gs://b/qb/r/", runner(0, "gs://b/qb/r/bundle/\n")) is True
+    assert qb.prefix_has_objects("gs://b/qb/r/", runner(1, err="ERROR: (gcloud.storage.ls) One or more URLs matched no objects.")) is False
+    with pytest.raises(SystemExit, match="PERMISSION_DENIED"):  # an auth error is not "empty"
+        qb.prefix_has_objects("gs://b/qb/r/", runner(1, err="ERROR: 403 PERMISSION_DENIED"))
+    assert qb.out_prefix_has_objects("gs://b/qb/r", runner(0, "gs://b/qb/r/out/DONE\n")) is True
+
+
+def test_upload_refuses_a_used_prefix_and_executes_cp(tmp_path, monkeypatch, capsys):
+    (tmp_path / "repo.bundle").write_bytes(b"x")
+    monkeypatch.setattr(qb, "prefix_has_objects", lambda prefix: True)
+    with pytest.raises(SystemExit, match="already holds objects"):
+        qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(tmp_path), "--execute"])
+    monkeypatch.setattr(qb, "prefix_has_objects", lambda prefix: False)
+    ran = []
+    monkeypatch.setattr(qb.subprocess, "run", lambda cmd, **kw: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    assert qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(tmp_path), "--execute"]) == 0
+    assert ran == [[qb.GCLOUD, "storage", "cp", "--no-clobber", str(tmp_path / "repo.bundle"), "gs://bkt/qb/r1/bundle/"]]
+
+
+def _tgz(path: Path, members: dict[str, bytes]) -> None:
+    import io
+    import tarfile
+    with tarfile.open(path, "w:gz") as tf:
+        for name, data in members.items():
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+
+
+def test_fetch_execute_unpacks_each_archive_safely(tmp_path, monkeypatch, capsys):
+    dest = tmp_path / "d"
+
+    def fake_cp(cmd, **kw):  # stands in for `gcloud storage cp --recursive .../out/* <raw>`
+        raw = Path(cmd[-1])
+        _tgz(raw / "quick.ck-a.out.tgz", {"ck-a/result.json": b"{}"})
+        (raw / "DONE").write_text("{}")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(qb.subprocess, "run", fake_cp)
+    assert qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(dest), "--execute"]) == 0
+    assert (dest / "extracted" / "quick.ck-a" / "ck-a" / "result.json").read_text() == "{}"
+    with pytest.raises(SystemExit, match="not empty"):  # a second fetch into the same --dest is refused
+        qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(dest), "--execute"])
+
+    dest2 = tmp_path / "d2"
+
+    def evil_cp(cmd, **kw):
+        _tgz(Path(cmd[-1]) / "quick.x.out.tgz", {"../../escape.txt": b"x"})
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(qb.subprocess, "run", evil_cp)
+    with pytest.raises(Exception):
+        qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(dest2), "--execute"])
+    assert not (tmp_path / "escape.txt").exists() and not (dest2 / "escape.txt").exists()
+
+
+def test_bucket_region_reads_the_location_and_shows_gcloud_stderr():
+    seen = []
+
+    def ok(cmd, **kw):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="US-CENTRAL1\n", stderr="")
+
+    assert qb.bucket_region("bkt", runner=ok) == "us-central1"
+    assert seen[0][1:] == ["storage", "buckets", "describe", "gs://bkt", "--format=value(location)"]
+    with pytest.raises(SystemExit, match="storage.buckets.get"):
+        qb.bucket_region("bkt", runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="ERROR: does not have storage.buckets.get access"))
 
 
 def test_safe_extract_blocks_traversal_links_and_non_empty_targets(tmp_path):
@@ -144,8 +223,19 @@ def test_safe_extract_blocks_traversal_links_and_non_empty_targets(tmp_path):
         qb.safe_extract(good, dest)
 
 
-def test_gcloud_resolves_through_which_or_the_environment(monkeypatch):
+def _load_fresh(name: str):
+    spec = importlib.util.spec_from_file_location(name, MOD_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_gcloud_resolves_through_the_environment_then_which(monkeypatch):
     import shutil
-    assert qb.GCLOUD  # never empty
     monkeypatch.setenv("GCLOUD", "C:/x/gcloud.cmd")
-    assert (os_get := __import__("os").environ.get("GCLOUD") or shutil.which("gcloud") or "gcloud") == "C:/x/gcloud.cmd"
+    assert _load_fresh("qb_gcp_env").GCLOUD == "C:/x/gcloud.cmd"
+    monkeypatch.delenv("GCLOUD")
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/opt/sdk/bin/gcloud" if name == "gcloud" else None)
+    assert _load_fresh("qb_gcp_which").GCLOUD == "/opt/sdk/bin/gcloud"
+    monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
+    assert _load_fresh("qb_gcp_bare").GCLOUD == "gcloud"
