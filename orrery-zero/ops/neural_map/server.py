@@ -32,6 +32,14 @@ if str(APP_DIR) not in sys.path:
 
 import extractor
 
+try:  # prompt mode is optional: a deployment without inference.py keeps every other route
+    import inference
+except Exception as _exc:  # pragma: no cover - reported through /api/prompt/status
+    inference = None  # type: ignore[assignment]
+    _PROMPT_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+else:
+    _PROMPT_IMPORT_ERROR = ""
+
 RUN_DIR = Path(os.environ.get("ORRERY_RUN_DIR") or Path.cwd()).resolve()
 TOK_DIR: Path | None = Path(os.environ["ORRERY_TOK_DIR"]).resolve() if os.environ.get("ORRERY_TOK_DIR") else None
 SNAP_DIR = RUN_DIR / "neural_map" / "snapshots"
@@ -43,6 +51,21 @@ _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _SYNC_LOCK = threading.Lock()
 _SYNC_STATE: dict[str, Any] = {"running": False, "last_utc": None, "last_error": None, "count": 0}
 CSRF_TOKEN = secrets.token_urlsafe(24)
+EXPORTS_DIR: Path | None = None              # HF exports offered to prompt mode; default <run_dir>/exports
+_PROMPT_ENGINE: Any = None
+_PROMPT_ENGINE_LOCK = threading.Lock()
+PROMPT_MAX_BODY = 262144
+
+
+def prompt_engine() -> Any:
+    """The process-wide prompt-mode engine (created on first use; it loads no model until a run asks for one)."""
+    global _PROMPT_ENGINE
+    if inference is None:
+        return None
+    with _PROMPT_ENGINE_LOCK:
+        if _PROMPT_ENGINE is None:
+            _PROMPT_ENGINE = inference.PromptEngine(EXPORTS_DIR or RUN_DIR / "exports", free_ram_gb=avail_ram_gb)
+        return _PROMPT_ENGINE
 
 
 def configure_paths(run_dir: Path, tok_dir: Path | None = None, status_url: str | None = None) -> None:
@@ -320,6 +343,23 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             self._send_bytes(fp.read_bytes(), ctype or "application/octet-stream", cache_control="public, max-age=86400")
             return
 
+        if path == "/prompt_mode.js":
+            fp = APP_DIR / "prompt_mode.js"
+            if not fp.is_file():
+                self._send_json({"error": "prompt_mode.js missing"}, 404)
+                return
+            self._send_bytes(fp.read_bytes(), "application/javascript; charset=utf-8")
+            return
+
+        if path.startswith("/api/prompt/"):
+            engine = prompt_engine()
+            if engine is None:
+                self._send_json({"available": False, "error": f"prompt mode is not available: {_PROMPT_IMPORT_ERROR}"}, 503)
+                return
+            status, ctype, body = inference.handle_get(engine, path, self.path.partition("?")[2])
+            self._send_bytes(body, ctype, status)
+            return
+
         if path == "/api/live":
             self._send_json(fetch_live_status())
             return
@@ -364,6 +404,21 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             threading.Thread(target=maybe_sync_checkpoints, kwargs={"force": False}, daemon=True).start()
             self._send_json({"queued": True, "sync_state": dict(_SYNC_STATE)})
             return
+        if path.startswith("/api/prompt/"):
+            engine = prompt_engine()
+            if engine is None:
+                self._send_json({"available": False, "error": f"prompt mode is not available: {_PROMPT_IMPORT_ERROR}"}, 503)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > PROMPT_MAX_BODY:
+                self._send_json({"error": f"body must be 0..{PROMPT_MAX_BODY} bytes with a Content-Length"}, 413)
+                return
+            status, ctype, body = inference.handle_post(engine, path, self.rfile.read(length))
+            self._send_bytes(body, ctype, status)
+            return
         self._send_json({"error": f"unknown route {path}"}, 404)
 
 
@@ -375,12 +430,22 @@ def main() -> int:
     ap.add_argument("--tok-dir", type=Path, default=TOK_DIR)
     ap.add_argument("--status-url", default=STATUS_URL)
     ap.add_argument("--watch-interval", type=int, default=120)
+    ap.add_argument("--snapshot-dir", type=Path, default=None,
+                    help="serve snapshots from this directory instead of <run-dir>/neural_map/snapshots (read only; "
+                         "the extractor still writes under --run-dir)")
+    ap.add_argument("--exports-dir", type=Path, default=None,
+                    help="HF exports offered to prompt mode (default <run-dir>/exports)")
     args = ap.parse_args()
 
     if args.host not in ALLOWED_LOOPBACK_HOSTS:
         raise SystemExit(f"REFUSING non-loopback --host {args.host!r}; allowed: {ALLOWED_LOOPBACK_HOSTS}")
 
     configure_paths(args.run_dir, tok_dir=args.tok_dir, status_url=args.status_url)
+    global SNAP_DIR, EXPORTS_DIR
+    if args.snapshot_dir is not None:
+        SNAP_DIR = Path(args.snapshot_dir).resolve()
+    if args.exports_dir is not None:
+        EXPORTS_DIR = Path(args.exports_dir).resolve()
 
     idx_path = SNAP_DIR / "index.json"
     if idx_path.is_file():

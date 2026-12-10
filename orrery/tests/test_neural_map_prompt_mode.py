@@ -1,0 +1,414 @@
+"""CPU tests for the Neural Cathedral prompt mode (``orrery-zero/ops/neural_map/inference.py``).
+
+A small random-init model with the 1B run's structure (GQA with shared KV heads, QK-norm, RoPE, intra-document
+mask, value residual, SwiGLU, tied embeddings) is traced and every recorded quantity is checked against an
+independent computation: the model's own logits, a manual MLP forward, a manual attention forward and the mask.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+INFERENCE_PY = REPO_ROOT / "orrery-zero" / "ops" / "neural_map" / "inference.py"
+
+BOS = 5
+L, H, KV, HD, D, I, V = 3, 4, 2, 8, 32, 48, 64
+#        doc 0 (no document start)   doc 1                 doc 2
+IDS = [7, 8, 9, 10, 11,              BOS, 20, 21, 22, 23,  BOS, 30, 31, 32]
+DOCS = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2]
+POS = [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3]
+
+
+@pytest.fixture(scope="module")
+def inf() -> Any:
+    name = "neural_map_inference_under_test"
+    spec = importlib.util.spec_from_file_location(name, str(INFERENCE_PY))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _model(**kw: Any) -> torch.nn.Module:
+    from orrery.configuration_orrery import OrreryConfig
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    cfg = dict(
+        vocab_size=V, hidden_size=D, intermediate_size=I, num_prelude_layers=0, num_trunk_layers=L,
+        num_coda_layers=0, num_recursions=1, max_recursions=1, num_attention_heads=H, num_key_value_heads=KV,
+        head_dim=HD, trunk_layer_types=["gqa"] * L, use_loop_cond=False, logit_softcap=0.0,
+        max_position_embeddings=64, bos_token_id=BOS, tie_word_embeddings=True,
+        intra_doc_mask=True, attn_value_residual=True,
+    )
+    cfg.update(kw)
+    torch.manual_seed(1234)
+    model = OrreryForCausalLM(OrreryConfig(**cfg)).eval()
+    # Random init leaves the residual-out projections near zero and lambda at its start value; perturb everything so
+    # no check passes because a term happens to vanish.
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    return model
+
+
+@pytest.fixture(scope="module")
+def traced(inf: Any) -> tuple[Any, torch.nn.Module, torch.Tensor]:
+    model = _model()
+    ids = torch.tensor(IDS, dtype=torch.long)
+    return inf.trace(model, ids, keep_logits=True), model, ids
+
+
+def test_shapes_and_dtypes(traced: tuple[Any, Any, Any]) -> None:
+    tr, _, _ = traced
+    t = len(IDS)
+    assert tr.acts.shape == (L, t, I) and tr.acts.dtype == np.float16
+    assert tr.attn.shape == (L, H, t, t) and tr.attn.dtype == np.float16
+    assert tr.entropy.shape == (L, H, t)
+    assert tr.allowed.shape == (t, t) and tr.allowed.dtype == np.bool_
+    assert tr.lens_ids.shape == (L + 1, t, 5) and tr.lens_p.shape == (L + 1, t, 5)
+    assert tr.final_p.shape == (L + 1, t) and tr.final_rank.shape == (L + 1, t)
+    assert tr.logits.shape == (t, V)
+    assert np.isfinite(tr.acts.astype(np.float32)).all() and np.isfinite(tr.lens_p).all()
+    # every attention row is a distribution; lens probabilities are sorted and bounded
+    np.testing.assert_allclose(tr.attn.astype(np.float32).sum(axis=-1), 1.0, atol=2e-3)
+    assert (np.diff(tr.lens_p, axis=-1) <= 1e-7).all() and (tr.lens_p.sum(axis=-1) <= 1.0 + 1e-5).all()
+
+
+def test_trace_leaves_the_model_untouched(inf: Any) -> None:
+    model = _model()
+    ids = torch.tensor(IDS, dtype=torch.long)
+    with torch.no_grad():
+        before = model(input_ids=ids.unsqueeze(0), packed_doc_mask=True).logits.clone()
+    tr = inf.trace(model, ids, keep_logits=True)
+    with torch.no_grad():
+        after = model(input_ids=ids.unsqueeze(0), packed_doc_mask=True).logits
+    assert torch.equal(before, after)                       # hooks and the _sdpa wrapper are gone
+    assert torch.equal(before[0], torch.from_numpy(tr.logits))   # and they never changed the output
+    for block in model.model.trunk:
+        assert "_sdpa" not in vars(block.mixer)
+        assert not block._forward_hooks and not block.ffn.ffn.down_proj._forward_pre_hooks
+    assert not model.model.rotary_emb._forward_pre_hooks
+
+
+def test_logit_lens_last_stream_equals_model_logits(traced: tuple[Any, Any, Any], inf: Any) -> None:
+    tr, model, ids = traced
+    with torch.no_grad():
+        real = model(input_ids=ids.unsqueeze(0), packed_doc_mask=True).logits[0].float()
+    p = torch.softmax(real, dim=-1)
+    top = torch.topk(p, 5, dim=-1)
+    assert np.array_equal(tr.lens_ids[-1], top.indices.numpy())
+    np.testing.assert_allclose(tr.lens_p[-1], top.values.numpy(), rtol=1e-5, atol=1e-7)
+    # the final answer is by definition top-1 of the last stream, with the model's own probability
+    assert (tr.final_rank[-1] == 0).all()
+    np.testing.assert_allclose(tr.final_p[-1], p.max(dim=-1).values.numpy(), rtol=1e-5, atol=1e-7)
+    # logit_lens on the residual leaving the last block is the model's output path
+    captured: dict[str, torch.Tensor] = {}
+    h = model.model.trunk[-1].register_forward_hook(lambda _m, _a, out: captured.__setitem__("x", out[0][0]))
+    try:
+        with torch.no_grad():
+            model(input_ids=ids.unsqueeze(0), packed_doc_mask=True)
+    finally:
+        h.remove()
+    with torch.no_grad():
+        np.testing.assert_allclose(inf.logit_lens(model, captured["x"]).numpy(), real.numpy(), rtol=1e-5, atol=1e-6)
+
+
+def test_logit_lens_stream_zero_is_the_embedding_through_the_head(traced: tuple[Any, Any, Any]) -> None:
+    tr, model, ids = traced
+    with torch.no_grad():
+        x0 = model.model.embed_tokens(ids)
+        p = torch.softmax(F.linear(model.model.norm(x0), model.model.embed_tokens.weight).float(), dim=-1)
+    top = torch.topk(p, 5, dim=-1)
+    np.testing.assert_allclose(tr.lens_p[0], top.values.numpy(), rtol=1e-5, atol=1e-7)
+    assert np.array_equal(tr.lens_ids[0], top.indices.numpy())
+
+
+def test_final_answer_rank_and_first_top1(traced: tuple[Any, Any, Any], inf: Any) -> None:
+    tr, _, _ = traced
+    final = tr.lens_ids[-1, :, 0]
+    for s in range(L + 1):
+        for i in range(len(IDS)):
+            assert (tr.final_rank[s, i] == 0) == (tr.lens_ids[s, i, 0] == final[i]) or tr.lens_p[s, i, 0] == tr.final_p[s, i]
+    rank = np.array([[3, 0, 2], [0, 0, 1], [1, 0, 0], [0, 0, 0]])          # [streams, positions]
+    first, stable = inf.first_top1(rank)
+    assert first.tolist() == [1, 0, 2] and stable.tolist() == [3, 0, 2]
+
+
+def test_activations_match_a_manual_mlp_forward(traced: tuple[Any, Any, Any]) -> None:
+    tr, model, ids = traced
+    ffn_in: dict[int, torch.Tensor] = {}
+    handles = [
+        block.ffn_norm.register_forward_hook(lambda _m, _a, out, i=i: ffn_in.__setitem__(i, out[0]))
+        for i, block in enumerate(model.model.trunk)
+    ]
+    try:
+        with torch.no_grad():
+            model(input_ids=ids.unsqueeze(0), packed_doc_mask=True)
+    finally:
+        for h in handles:
+            h.remove()
+    for i, block in enumerate(model.model.trunk):
+        mlp = block.ffn.ffn
+        with torch.no_grad():
+            x = ffn_in[i]
+            manual = F.silu(x @ mlp.gate_proj.weight.T) * (x @ mlp.up_proj.weight.T)        # [T, I]
+        for pos in (0, 6, len(IDS) - 1):
+            np.testing.assert_allclose(tr.acts[i, pos].astype(np.float32), manual[pos].numpy(), rtol=2e-3, atol=2e-3)
+        assert float(manual.abs().max()) > 1e-3                                             # not a vacuous zero match
+
+
+def test_attention_matches_a_manual_forward(traced: tuple[Any, Any, Any]) -> None:
+    """Recorded weights applied to the layer's own values reproduce the layer output (so they are the weights SDPA
+    used), including the shared KV heads and the value residual."""
+    tr, model, ids = traced
+    t = len(IDS)
+    seen: dict[int, dict[str, torch.Tensor]] = {}
+    patched = []
+    for i, block in enumerate(model.model.trunk):
+        inner = block.mixer._sdpa
+
+        def sdpa(q, k, v, attn_mask=None, is_causal=False, _i=i, _inner=inner):
+            out = _inner(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
+            seen[_i] = {"v": v[0].clone(), "out": out[0].clone()}
+            return out
+
+        block.mixer._sdpa = sdpa
+        patched.append(block.mixer)
+    try:
+        with torch.no_grad():
+            model(input_ids=ids.unsqueeze(0), packed_doc_mask=True)
+    finally:
+        for m in patched:
+            del m._sdpa
+    for i in range(L):
+        v = seen[i]["v"].repeat_interleave(H // KV, dim=0)                    # [H, T, hd]: query head h uses KV head h // 2
+        manual = torch.from_numpy(tr.attn[i].astype(np.float32)) @ v          # [H, T, hd]
+        np.testing.assert_allclose(manual.numpy(), seen[i]["out"].numpy(), atol=5e-3)
+        assert float(seen[i]["out"].abs().max()) > 1e-2
+    ent = -(tr.attn.astype(np.float64) * np.log2(np.clip(tr.attn.astype(np.float64), 1e-30, None))).sum(axis=-1)
+    np.testing.assert_allclose(tr.entropy, ent, atol=2e-2)
+    assert (tr.entropy <= np.log2(np.arange(1, t + 1))[None, None, :] + 1e-4).all()
+
+
+def test_doc_mask_blocks_cross_file_attention(traced: tuple[Any, Any, Any]) -> None:
+    tr, _, _ = traced
+    t = len(IDS)
+    assert tr.doc_mask_active and tr.mask_matches_doc_ids
+    assert tr.doc_ids.tolist() == DOCS
+    assert tr.positions.tolist() == POS                       # RoPE positions restart at each document start
+    for i in range(t):
+        for j in range(t):
+            want = j <= i and DOCS[i] == DOCS[j]
+            assert bool(tr.allowed[i, j]) == want
+            if not want:
+                assert float(np.abs(tr.attn[:, :, i, j]).max()) == 0.0, (i, j)
+    # a document's first token can only attend to itself
+    for start in (0, 5, 10):
+        assert (tr.attn[:, :, start, start] == 1.0).all() and (tr.entropy[:, :, start] == 0.0).all()
+    # something inside a document does get weight (the zeros above are the mask, not a dead model)
+    assert float(tr.attn[:, :, 9, 5:10].min()) > 0.0
+
+
+def test_other_document_cannot_change_a_documents_results(inf: Any) -> None:
+    """Behavioural proof of the mask: rewriting document 0 leaves document 1's activations, attention and lens alone."""
+    model = _model()
+    a = inf.trace(model, torch.tensor(IDS, dtype=torch.long))
+    changed = [40, 41, 42, 43, 44] + IDS[5:]
+    b = inf.trace(model, torch.tensor(changed, dtype=torch.long))
+    assert np.array_equal(a.acts[:, 5:], b.acts[:, 5:])
+    assert np.array_equal(a.attn[:, :, 5:, :], b.attn[:, :, 5:, :])
+    assert np.array_equal(a.lens_ids[:, 5:], b.lens_ids[:, 5:]) and np.array_equal(a.lens_p[:, 5:], b.lens_p[:, 5:])
+    assert not np.array_equal(a.acts[:, :5], b.acts[:, :5])
+
+
+def test_plain_causal_config_has_one_document(inf: Any) -> None:
+    model = _model(intra_doc_mask=False)
+    tr = inf.trace(model, torch.tensor(IDS, dtype=torch.long))
+    assert not tr.doc_mask_active and tr.mask_matches_doc_ids
+    assert tr.doc_ids.tolist() == [0] * len(IDS)
+    assert tr.positions.tolist() == list(range(len(IDS)))
+    assert np.array_equal(tr.allowed, np.tril(np.ones((len(IDS), len(IDS)), dtype=bool)))
+    assert float(tr.attn[:, :, 9, 0:5].min()) > 0.0           # BOS ids no longer split anything
+
+
+def test_trace_rejects_bad_input(inf: Any) -> None:
+    model = _model()
+    with pytest.raises(inf.PromptError):
+        inf.trace(model, torch.zeros((1, 4), dtype=torch.long))
+    with pytest.raises(inf.PromptError):
+        inf.trace(model.train(), torch.tensor(IDS, dtype=torch.long))
+
+
+# ---- engine and HTTP glue (a tiny export on disk) --------------------------------------------------------------
+@pytest.fixture(scope="module")
+def exports(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tokenizers = pytest.importorskip("tokenizers")
+    root = tmp_path_factory.mktemp("exports")
+    hf = root / "tiny-0.01B" / "hf"
+    hf.mkdir(parents=True)
+    _model().save_pretrained(str(hf))
+    vocab = {f"t{i}": i for i in range(V)}
+    vocab["<|file_sep|>"] = BOS
+    del vocab[f"t{BOS}"]
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="t3"))
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tok.add_special_tokens(["<|file_sep|>"])
+    tok.save(str(hf / "tokenizer.json"))
+    (root / "tiny-0.01B" / "stage_receipt.json").write_text(
+        json.dumps({"global_tokens": 10_000_000, "step": 7, "safetensors_sha256": "ab" * 32}), encoding="utf-8")
+    (root / "not-an-export").mkdir()
+    return root
+
+
+PROMPT = "t7 t8 t9 <|file_sep|> t20 t21 t22 <|file_sep|> t30 t31"
+
+
+def test_engine_run_and_readers(inf: Any, exports: Path) -> None:
+    eng = inf.PromptEngine(exports, precision="fp32", idle_unload_s=0)
+    st = eng.status()
+    assert [c["name"] for c in st["checkpoints"]] == ["tiny-0.01B"]
+    assert st["checkpoints"][0]["snapshot_id"] == "export_tiny-0_01B" and st["loaded"] is None
+    assert st["limits"]["max_prompt_tokens"] == 512 and st["limits"]["threads"] <= 4
+
+    meta = eng.run("tiny-0.01B", PROMPT)
+    t = meta["n_tokens"]
+    assert t == 10 and not meta["truncated"]
+    assert meta["checkpoint"]["name"] == "tiny-0.01B" and meta["checkpoint"]["weights_sha256"] == "ab" * 32
+    assert meta["checkpoint"]["arch"]["tied_embeddings"] is True
+    assert [tk["doc"] for tk in meta["tokens"]] == [0, 0, 0, 1, 1, 1, 1, 2, 2, 2]
+    assert [tk["pos"] for tk in meta["tokens"]] == [0, 1, 2, 0, 1, 2, 3, 0, 1, 2]
+    assert [tk["doc_start"] for tk in meta["tokens"]] == [False, False, False, True, False, False, False, True, False, False]
+    assert meta["tokens"][3]["text"] == "<|file_sep|>" and meta["mask"]["doc_start_token"] == "<|file_sep|>"
+    assert meta["mask"]["intra_doc_active"] and meta["mask"]["matches_doc_ids"]
+    assert [d["pos_last"] for d in meta["docs"]] == [2, 3, 2]
+    assert meta["timing"]["threads"] <= 4 and meta["timing"]["device"] == "cpu"
+    rid = meta["run_id"]
+
+    tok_acts = np.frombuffer(eng.acts_bytes(rid, "token", 4), dtype="<f2").reshape(L, I)
+    peak = np.frombuffer(eng.acts_bytes(rid, "peak"), dtype="<f2").reshape(L, I)
+    mean = np.frombuffer(eng.acts_bytes(rid, "mean"), dtype="<f2").reshape(L, I)
+    full = np.stack([np.frombuffer(eng.acts_bytes(rid, "token", i), dtype="<f2").reshape(L, I) for i in range(t)], axis=1)
+    assert np.array_equal(full[:, 4], tok_acts)
+    mag = np.abs(full.astype(np.float32))
+    np.testing.assert_allclose(np.abs(peak.astype(np.float32)), mag.max(axis=1), rtol=1e-6)
+    np.testing.assert_allclose(mean.astype(np.float32), mag.mean(axis=1), rtol=2e-3, atol=1e-4)
+
+    rows = np.frombuffer(eng.attn_rows_bytes(rid, 5), dtype="<f2").reshape(L, H, t)
+    head = np.frombuffer(eng.attn_head_bytes(rid, 1, 2), dtype="<f2").reshape(t, t)
+    assert np.array_equal(rows[1, 2], head[5])
+    assert float(np.abs(rows[:, :, :3]).max()) == 0.0 and float(np.abs(rows[:, :, 6:]).max()) == 0.0
+
+    info = eng.token_info(rid, 5)
+    assert info["allowed_sources"] == 3 and info["entropy_max_bits"] == pytest.approx(math.log2(3), abs=1e-4)
+    assert len(info["entropy_bits"]) == L and len(info["entropy_bits"][0]) == H
+    assert len(info["lens"]) == L + 1 and len(info["lens"][0]["top"]) == 5
+    assert info["lens"][-1]["final_rank"] == 0 and info["final"]["id"] == info["lens"][-1]["top"][0]["id"]
+    assert info["lens"][info["final"]["first_top1_stream"]]["final_rank"] == 0
+    assert all(s["final_rank"] == 0 for s in info["lens"][info["final"]["stable_top1_stream"]:])
+
+    for bad in (lambda: eng.acts_bytes(rid, "token", t), lambda: eng.acts_bytes(rid, "nope"),
+                lambda: eng.attn_head_bytes(rid, L, 0), lambda: eng.token_info(rid, "x")):
+        with pytest.raises(inf.PromptError):
+            bad()
+    with pytest.raises(inf.PromptError) as gone:
+        eng.token_info("0" * 16, 0)
+    assert gone.value.status == 410
+    with pytest.raises(inf.PromptError) as missing:
+        eng.run("no-such-export", PROMPT)
+    assert missing.value.status == 404
+    with pytest.raises(inf.PromptError):
+        eng.run("tiny-0.01B", "")
+    assert eng.unload() is True and eng.status()["loaded"] is None
+
+
+def test_engine_truncates_to_the_token_cap(inf: Any, exports: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inf, "MAX_PROMPT_TOKENS", 6)
+    eng = inf.PromptEngine(exports, precision="fp32", idle_unload_s=0)
+    meta = eng.run("tiny-0.01B", PROMPT)
+    assert meta["n_tokens"] == 6 and meta["n_tokens_full"] == 10 and meta["truncated"] is True
+    assert len(meta["tokens"]) == 6
+
+
+def test_engine_refuses_a_concurrent_run(inf: Any, exports: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = inf.PromptEngine(exports, precision="fp32", idle_unload_s=0)
+    eng.run("tiny-0.01B", PROMPT)                       # load once, outside the timed part
+    entered, release = threading.Event(), threading.Event()
+    real_trace = inf.trace
+
+    def slow_trace(*a: Any, **k: Any) -> Any:
+        entered.set()
+        assert release.wait(30)
+        return real_trace(*a, **k)
+
+    monkeypatch.setattr(inf, "trace", slow_trace)
+    result: dict[str, Any] = {}
+    th = threading.Thread(target=lambda: result.setdefault("meta", eng.run("tiny-0.01B", PROMPT)))
+    th.start()
+    try:
+        assert entered.wait(30)
+        assert eng.status()["busy"] is True
+        with pytest.raises(inf.Busy) as busy:
+            eng.run("tiny-0.01B", PROMPT)
+        assert busy.value.status == 409
+        status, _, body = inf.handle_post(eng, "/api/prompt/run", json.dumps({"checkpoint": "tiny-0.01B", "text": PROMPT}).encode())
+        assert status == 409 and "one run at a time" in json.loads(body)["error"]
+        assert eng.unload() is False                    # never unloads under a running forward
+    finally:
+        release.set()
+        th.join(30)
+    assert result["meta"]["n_tokens"] == 10 and eng.status()["busy"] is False
+
+
+def test_engine_low_ram_refuses_to_load(inf: Any, exports: Path) -> None:
+    eng = inf.PromptEngine(exports, precision="fp32", idle_unload_s=0, free_ram_gb=lambda: 0.5)
+    with pytest.raises(inf.PromptError) as err:
+        eng.run("tiny-0.01B", PROMPT)
+    assert err.value.status == 503 and "free RAM" in str(err.value)
+    assert eng.status()["loaded"] is None
+
+
+def test_engine_unloads_after_idle(inf: Any, exports: Path) -> None:
+    eng = inf.PromptEngine(exports, precision="fp32", idle_unload_s=0.2)
+    meta = eng.run("tiny-0.01B", PROMPT)
+    assert eng.status()["loaded"]["name"] == "tiny-0.01B"
+    deadline = threading.Event()
+    for _ in range(100):
+        if eng.status()["loaded"] is None:
+            break
+        deadline.wait(0.1)
+    assert eng.status()["loaded"] is None
+    # the finished run stays readable without the model
+    assert len(eng.token_info(meta["run_id"], 0)["lens"]) == L + 1
+
+
+def test_http_glue(inf: Any, exports: Path) -> None:
+    eng = inf.PromptEngine(exports, precision="fp32", idle_unload_s=0)
+    status, ctype, body = inf.handle_get(eng, "/api/prompt/status", "")
+    assert status == 200 and ctype.startswith("application/json") and json.loads(body)["available"] is True
+    for raw in (b"\xff", b"[]", b"{}"):
+        assert inf.handle_post(eng, "/api/prompt/run", raw)[0] == 400
+    assert inf.handle_post(eng, "/api/prompt/other", b"{}")[0] == 404
+    status, _, body = inf.handle_post(eng, "/api/prompt/run", json.dumps({"checkpoint": "tiny-0.01B", "text": PROMPT}).encode())
+    assert status == 200
+    rid = json.loads(body)["run_id"]
+    status, ctype, body = inf.handle_get(eng, "/api/prompt/acts", f"run={rid}&scope=token&pos=2")
+    assert status == 200 and ctype == "application/octet-stream" and len(body) == L * I * 2
+    status, _, body = inf.handle_get(eng, "/api/prompt/attn", f"run={rid}&pos=2")
+    assert status == 200 and len(body) == L * H * 10 * 2
+    status, _, body = inf.handle_get(eng, "/api/prompt/attn_head", f"run={rid}&layer=0&head=3")
+    assert status == 200 and len(body) == 10 * 10 * 2
+    assert inf.handle_get(eng, "/api/prompt/token", f"run={rid}&pos=99")[0] == 400
+    assert inf.handle_get(eng, "/api/prompt/token", "run=nope&pos=0")[0] == 410
+    assert inf.handle_get(eng, "/api/prompt/nope", "")[0] == 404
