@@ -1,2 +1,0 @@
-# Preserve the exact bytes referenced by the experiment seals on every OS.
-* -text whitespace=cr-at-eol

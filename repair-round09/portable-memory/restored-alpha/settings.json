@@ -1,6 +1,0 @@
-{
-  "worker_count": 3,
-  "batch_size": 8,
-  "artifact_suffix": ".alpha",
-  "cache_mode": "read-only"
-}

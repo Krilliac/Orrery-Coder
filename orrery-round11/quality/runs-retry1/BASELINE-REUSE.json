@@ -1,9 +1,0 @@
-{
-  "source": "orrery-round11\\quality\\runs",
-  "receipts": {
-    "baseline-qa.json": "9f420e131c93581b866d2961f0e3a0c7e3b87e252a084d28f65cd89f8d624287",
-    "baseline-code.json": "42458f39dfce05c8dae64c39fd4a9178f819693bec0c72e51993e4cf0273b22c"
-  },
-  "zero_previous_optimizer_updates": true,
-  "fix": "Optional nativecollator attention_mask access nowuses.get, as repohelper."
-}

@@ -1,5 +1,7 @@
 # Independent round11 final evaluation
 
+> **Archival note.** The evaluator scripts that used to live here (`evaluate.py`, `audit.py`, `prepare*.py`, `common.py`) were removed because they depended on earlier rounds that are no longer in the tree. They remain in git history up to and including commit `8057802`. This directory keeps the frozen data and result files that the decontamination tooling reads; the commands below are historical.
+
 This directory owns a sealed final set. Read its data after a checkpoint has been selected using separate development data. The source files contain 14 source-backed facts across four scopes, four missing-fact questions, two explicitly supplied direct answers, four Python repair tasks and four working controls. Twelve facts come from synthetic project configuration fixtures with realistic setting types. The other two facts are Python behavior checked in WASI. They are new to this training round. Report these results separately from the existing historical regression checks.
 
 The oracle has executed every Python reference and each broken/reference coding pair in the pinned CPython/WASI runtime. Every positive question's exact request reached its intended source record through the current strict lookup interface. Each missing question returned no supported record. `ORACLE.json` records the checks; `FROZEN.json` binds the sources, facts, questions and coding tests.

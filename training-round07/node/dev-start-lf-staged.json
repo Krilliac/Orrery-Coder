@@ -1,8 +1,0 @@
-{
-  "tag": "dev-start-lf",
-  "input_sha256": "28bfe29fd9aec07632e15b404fd6c1c61356ba65880253ff7262c50949890985",
-  "adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
-  "worker_sha256": "828e7ebcea4b198824ecdbe47caf62893c6623e92c01d1b1d89fb8733ae1e12d",
-  "transfer_seconds": 2.25,
-  "remote": "C:\\NewBuild\\workspaces\\orrery-ensemble-r06\\training-round07"
-}

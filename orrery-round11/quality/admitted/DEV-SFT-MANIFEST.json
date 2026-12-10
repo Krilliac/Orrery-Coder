@@ -1,8 +1,0 @@
-{
-  "rows": 54,
-  "groups": "QAbyprojectscope,codebynormalizedfamily; keepwholegroupstogether",
-  "file_sha256": "25b4458ffc97dbb56ef24a008c03868e98e7bc08dd25f39234b54766d2de7770",
-  "training_allowed": false,
-  "selection_or_independent_confirmation_only": true,
-  "source_manifest_sha256": "4848b542c1ee2cca1d35c12276665d71895a8f49f19a31e248c7c0b29f384723"
-}

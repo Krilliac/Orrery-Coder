@@ -1,8 +1,0 @@
-{
-  "tag": "mine22",
-  "input_sha256": "b61baa536da9c8c1128f71021bedb2c2683bbd83fd7b06f25391831d20403c30",
-  "adapter_sha256": "999d1a4558d6c0199e909120e6f7d5d9b92d1a9d00461cdee7f6ce28ce91cfc2",
-  "worker_sha256": "828e7ebcea4b198824ecdbe47caf62893c6623e92c01d1b1d89fb8733ae1e12d",
-  "transfer_seconds": 3.5780000000013388,
-  "remote": "C:\\NewBuild\\workspaces\\orrery-ensemble-r06\\training-round07"
-}

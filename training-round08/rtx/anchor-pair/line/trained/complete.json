@@ -1,8 +1,0 @@
-{
-  "complete": true,
-  "arms": [
-    "ordinary"
-  ],
-  "steps_per_arm": 512,
-  "schedule_sha256": "d3fdd4c5ef45ea620382c75cd5e7cf2dacb6544675f31ebc38eef61e7fff45e5"
-}

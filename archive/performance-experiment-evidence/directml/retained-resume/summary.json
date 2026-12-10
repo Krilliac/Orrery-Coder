@@ -1,8 +1,0 @@
-{
-  "device": "AMD Radeon(TM) Graphics",
-  "weights_bit_exact_on_resume": 26,
-  "optimizer_tensors_bit_exact_on_resume": 78,
-  "max_weight_delta_vs_cpu": 2.8118956834077835e-05,
-  "steps": 4,
-  "tokens": 512
-}

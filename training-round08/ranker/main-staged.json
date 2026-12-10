@@ -1,7 +1,0 @@
-{
-  "model.py": "18cd8132f8d183aa474f4921d3df59896b04afe4aa277ccf306d44621fffb976",
-  "train.py": "49aabd45bb8ae3a37cbe9a604de8f90f269c0b5797ae455fe4cd6648204b63a3",
-  "inputs/main-train.jsonl": "e63b64e893a35dd4fa19ca8b5aab89dba9639d31f616b508704f2936fd856672",
-  "inputs/main-dev.jsonl": "5f941ae016f29ab02ef5a54152828d2fa9719bf0bc91d01e2f3b81b1c256906d",
-  "score.py": "4db0c62ba45f56bdafc8834d28eefc46808b973a5ccf9623f564ddfd074cbbc4"
-}

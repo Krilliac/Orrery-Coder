@@ -1,8 +1,0 @@
-{
-  "out": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\orrery-round12\\node1\\job_b_data.json",
-  "bytes": 808731,
-  "sha256": "14180760f0d3f73bd9e99cb3a12a5aa53529387b8778a462edc61ac398523071",
-  "train_rows": 160,
-  "heldout_rows": 24,
-  "parity_prompts": 8
-}

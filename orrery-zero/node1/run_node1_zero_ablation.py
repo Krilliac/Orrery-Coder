@@ -1,7 +1,7 @@
 """Orchestrate Node1 RX 9060 XT Orrery-Zero Phase 1 HIP verification & matched hybrid ablation:
   1. Verify RX 9060 XT health & idle state via SSH.
   2. Upload full `orrery/` package + `orrery/tests/test_fused_deltanet.py` to Node1 workspace
-     `C:\\NewBuild\\workspaces\\orrery-ensemble-r06\\orrery-zero-node`.
+     `<node1-workspace>\\orrery-zero-node`.
   3. Run `pytest -q orrery/tests/test_fused_deltanet.py` on Node1 RX 9060 XT (`HIP_VISIBLE_DEVICES=1`).
   4. Run matched-scale 50-step ablation (`seed=120203`, `lr=3e-4`, `job_c_data.json`):
        - `arm5_v3_gqa`    : 5-pillar Orrery-v3 on 16-layer GQA trunk + `mtp_steps=2`
@@ -38,10 +38,11 @@ from orrery.artifact_paths import resolve_work_root  # noqa: E402
 
 WORK = resolve_work_root(REPO, outside=REPO.parent.parent)
 
-REMOTE_ROOT = r"C:\NewBuild\workspaces\orrery-ensemble-r06\orrery-zero-node"
-REMOTE_R13 = r"C:\NewBuild\workspaces\orrery-ensemble-r06\orrery-round13-node"
-REMOTE_R12 = r"C:\NewBuild\workspaces\orrery-ensemble-r06\orrery-round12-node"
-REMOTE_PY = r"C:\rocmbench\venv\Scripts\python.exe"
+REMOTE_BASE = os.environ.get("ORRERY_NODE1_WORK_DIR") or r"C:\orrery-node1"
+REMOTE_ROOT = REMOTE_BASE + r"\orrery-zero-node"
+REMOTE_R13 = REMOTE_BASE + r"\orrery-round13-node"
+REMOTE_R12 = REMOTE_BASE + r"\orrery-round12-node"
+REMOTE_PY = os.environ.get("ORRERY_NODE1_PYTHON") or r"C:\orrery-node1\venv\Scripts\python.exe"
 OPTIONS = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"]
 SSH_OPTS = [*OPTIONS, "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=20"]
 
@@ -921,7 +922,7 @@ if (-not (Test-Path '{REMOTE_ROOT}\tokenizer\tokenizer.json') -and (Test-Path '{
         worker_py.write_text(build_remote_worker_source(), encoding="utf-8", newline="\n")
         scp_to_node([worker_py], REMOTE_ROOT)
 
-    # Ensure pytest is reachable on Node1 without mutating C:\rocmbench\venv (stage pure-Python pytest deps outside REPO if needed)
+    # Ensure pytest is reachable on Node1 without mutating the Node1 venv (stage pure-Python pytest deps outside REPO if needed)
     has_pytest = run_remote_ps(rf"""
 $env:PYTHONPATH = '{REMOTE_ROOT};{REMOTE_ROOT}\_pytest_deps'
 $ErrorActionPreference = 'Continue'

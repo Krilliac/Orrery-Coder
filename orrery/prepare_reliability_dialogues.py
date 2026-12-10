@@ -248,7 +248,7 @@ def write_dataset(output: Path) -> dict:
         "variants and three dialogue tasks; these are 12 distinct situation types, not 288 "
         "independent tasks. Facts fields expose the generated arithmetic/set witnesses.\n\n"
         "Regenerate from the worktree: `python -m orrery.prepare_reliability_dialogues "
-        "--output D:/CodexScratch/orrery-coder-20261201/data/reliability`. "
+        "--output <scratch-dir>/data/reliability`. "
         "The manifest records deterministic content hashes and the generator hash. "
         "No external datasets, evaluation files, or model outputs are inputs. "
         "This directory is a training curriculum with internal family splits, not an evaluation result.\n",

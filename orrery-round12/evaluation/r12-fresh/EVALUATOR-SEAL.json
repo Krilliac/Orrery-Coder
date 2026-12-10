@@ -1,8 +1,0 @@
-{
-  "files": {
-    "common.py": "64f42746667de992d3c1f68ecd81251129d2c8470d94212dbdd7124dfaf4644f",
-    "evaluate_r12.py": "ba6eacb1fa88f8088399d77622dc8d815430b1daf4f315bb736a45e2e8d821bc",
-    "audit_r12.py": "7b3858c87c740dcb9809a6d21a227c1359a15793d04e35a9e213bac032810c8a"
-  },
-  "frozen_data_sha256": "9b937f5a38e988dbdea3e1b8e47012f291210d1f9ff200dedb76fb89c4cde47b"
-}

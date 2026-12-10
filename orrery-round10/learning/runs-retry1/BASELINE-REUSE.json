@@ -1,8 +1,0 @@
-{
-  "original": "orrery-round10\\learning\\runs",
-  "original_receipts": {
-    "baseline-dev-episodes.json": "ed13f614a0ba6ec9cce7d03781afd164ff1f3108b09cc34c100e386db743074c",
-    "baseline-coding.json": "3ba116cc678fd3cfc9d1e64621d0048b65b1773f025488edf737fafd9b3f7f2d"
-  },
-  "reason": "First forward failed before optimizer step; unchanged base/adapter/data. no_grad fixes inference RoPE cache only."
-}
