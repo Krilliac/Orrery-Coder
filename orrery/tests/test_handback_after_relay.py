@@ -26,6 +26,7 @@ sys.modules["ops_handback_after_relay"] = har
 _spec.loader.exec_module(har)
 
 JOB = "job-burst-2"
+REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 
 def _done_chain() -> list[dict[str, Any]]:
@@ -84,10 +85,11 @@ def fakes(world, monkeypatch):
         "launched": [],
         "ssh_probe": None,
         "corrupt_download": False,
+        "revision": REVISION,
     }
 
-    def hf_download(repo_id, filename, local_dir, *, force=False):
-        assert repo_id == "test-owner/test-ckpt"
+    def hf_download(repo_id, filename, local_dir, *, revision, force=False):
+        assert repo_id == "test-owner/test-ckpt" and revision == REVISION
         dest = Path(local_dir) / filename
         dest.parent.mkdir(parents=True, exist_ok=True)
         if filename == "latest.json":
@@ -119,7 +121,8 @@ def fakes(world, monkeypatch):
         return 0, json.dumps(state["ssh_probe"])
 
     monkeypatch.setattr(har, "hf_download", hf_download)
-    monkeypatch.setattr(har, "hf_api", lambda: SimpleNamespace(inspect_job=inspect_job))
+    monkeypatch.setattr(har, "hf_api", lambda: SimpleNamespace(
+        inspect_job=inspect_job, model_info=lambda repo_id: SimpleNamespace(sha=state["revision"])))
     monkeypatch.setattr(har, "list_processes", lambda: list(state["processes"]))
     monkeypatch.setattr(har, "launch_detached", launch_detached)
     monkeypatch.setattr(har, "ssh_run", ssh_run)
@@ -179,6 +182,16 @@ def test_dry_run_converts_and_checks_but_touches_neither_latest_nor_processes(wo
     out = next((tmp_path / "dry").glob(f"*/{hb.HANDBACK_STATE_NAME}"))
     receipt = json.loads((out.parent / hb.HANDBACK_RECEIPT_NAME).read_text(encoding="utf-8"))
     assert receipt["tokens"]["global_tokens_seen"] == world["parent_global"] + 6 * 64
+    parent = receipt["phase"]["parent_checkpoint"]
+    assert (parent["hf_repo"], parent["hf_revision"], parent["step"]) == ("test-owner/test-ckpt", REVISION, 6)
+    assert parent["sha256"] == fakes["pointer"]["sha256"]
+
+
+def test_fails_closed_when_the_repo_revision_is_not_a_commit(world, fakes):
+    run = _run_dir(world, "har_rev")
+    fakes["revision"] = "main"
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_FETCH
+    assert _events(run)[-1]["reason"] == "revision_not_a_commit_sha"
 
 
 def test_real_run_points_latest_launches_the_coordinator_and_prints_the_node1_command(world, fakes):

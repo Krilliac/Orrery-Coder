@@ -373,6 +373,22 @@ worker never resumes its own loader: every launch starts its share of the data a
 - the data position and the repeat risk;
 - the output's SHA-256 and the checks that ran.
 
+It also carries **phase records** (`phase`, `phases`; `run.json` holds them too), one per transition:
+`local_diloco` → `cloud_single` → `handback`. Each has a `phase_id` and a parent phase. The hand-back record holds:
+
+- the parent cloud checkpoint: path, SHA-256, HF repo and the immutable commit it was downloaded from
+  (`--cloud-hf-repo`, `--cloud-hf-revision`), plus the local hand-off state it continues;
+- the converter's git commit;
+- accepted parent global tokens, cloud-phase tokens and global committed tokens;
+- the step mapping with tokens per optimizer step for each mode (local 131,072, cloud 262,144);
+- the reset or preserve policy for the inner optimizer, outer momentum, error feedback, round anchor, version and counters;
+- the LR origin: schedule kind, warmup and decay boundaries and the target horizon in global tokens, and
+  the multiplier at the first resumed step;
+- the precision policy (FP8 recipe, FP8→BF16 switch in global tokens, the mode at resume);
+- the data position (local loader start and seed; cloud tokens consumed, family and manifest).
+
+The cloud record keeps that phase's own schedule (6 B horizon, 20-step warmup, no decay), mapped to global tokens.
+
 **`--write-latest`** is off by default. With it on, `--out-dir` must be `<run_dir>/runs/<run-id>`. The
 converter backs up `latest.json` to `latest.json.pre-handback-<utc>.bak` and points it at the new
 state. The unchanged supervisor command (`--resume-state latest`) then resumes the cloud weights at the

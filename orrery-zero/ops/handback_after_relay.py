@@ -7,8 +7,8 @@ Steps, each of which stops the wrapper on any doubt (nothing later runs after a 
             burst, then ``chain_complete`` or ``budget_complete``, no ``abort`` / ``launch_failed`` /
             ``resume_abort``; no chain supervisor process (``chain_relay_bursts.py``, ``resume_chain_after_burst.py``,
             ``launch_cloud_burst.py``) is alive; and HF ``inspect_job`` reports that burst's job COMPLETED.
-  2. fetch  the checkpoint repo's ``latest.json`` (repo and namespace from ``cloud_relay/active_relay.json``) and check
-            its step equals the verified step, then download ``state/step_NNNNNN/training_state.pt`` and check its
+  2. fetch  the checkpoint repo's current commit sha, then from that one immutable revision its ``latest.json`` (repo
+            and namespace from ``cloud_relay/active_relay.json``); check its step equals the verified step, then download ``state/step_NNNNNN/training_state.pt`` and check its
             size and SHA-256 against the pointer. ``huggingface_hub`` uses the stored login; the token is never read
             or printed here.
   3. convert with ``python -m orrery.handback_cloud_to_local`` into a NEW directory (``runs/<new run id>`` in a real
@@ -112,11 +112,11 @@ def hf_api() -> Any:
     return HfApi()
 
 
-def hf_download(repo_id: str, filename: str, local_dir: Path, *, force: bool = False) -> Path:
+def hf_download(repo_id: str, filename: str, local_dir: Path, *, revision: str, force: bool = False) -> Path:
     from huggingface_hub import hf_hub_download
 
     return Path(hf_hub_download(repo_id=repo_id, repo_type="model", filename=filename, local_dir=str(local_dir),
-                                force_download=force))
+                                revision=revision, force_download=force))
 
 
 def run_logged(cmd: list[str], *, env: dict[str, str], log_path: Path, timeout: float) -> int:
@@ -290,14 +290,23 @@ def confirm_job(status: dict[str, Any], namespace: str, log: EventLog) -> None:
 
 
 def fetch_state(args: argparse.Namespace, status: dict[str, Any], repo: str, download_dir: Path, log: EventLog) -> tuple[Path, dict[str, Any]]:
+    # One immutable revision for the pointer and the state it names (a later upload cannot mix the two).
     try:
-        pointer_path = hf_download(repo, "latest.json", download_dir / "_pointer", force=True)
+        revision = str(hf_api().model_info(repo).sha or "")
+    except Exception as exc:
+        raise Refused(EXIT_FETCH, "revision_lookup_failed", error=str(exc)[:200]) from exc
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise Refused(EXIT_FETCH, "revision_not_a_commit_sha", revision=revision[:80])
+    try:
+        pointer_path = hf_download(repo, "latest.json", download_dir / "_pointer", revision=revision, force=True)
         pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise Refused(EXIT_FETCH, "pointer_download_failed", error=str(exc)[:200]) from exc
+    pointer["_revision"] = revision
     step = int(pointer.get("step") or -1)
     rel = str(pointer.get("path") or "")
-    log("pointer", step=step, path=rel, run_id=pointer.get("run_id"), sha256=pointer.get("sha256"), size_bytes=pointer.get("size_bytes"))
+    log("pointer", step=step, path=rel, run_id=pointer.get("run_id"), sha256=pointer.get("sha256"),
+        size_bytes=pointer.get("size_bytes"), revision=revision)
     if step != status["new_step"]:
         raise Refused(EXIT_FETCH, "pointer_step_mismatch", pointer_step=step, verified_step=status["new_step"])
     if not re.fullmatch(r"state/step_\d{6,}/training_state\.pt", rel):
@@ -311,7 +320,7 @@ def fetch_state(args: argparse.Namespace, status: dict[str, Any], repo: str, dow
         raise Refused(EXIT_FETCH, "not_enough_disk_for_download", free_bytes=free, need_bytes=need)
     log("download_start", path=rel, size_bytes=size)
     try:
-        local = hf_download(repo, rel, download_dir)
+        local = hf_download(repo, rel, download_dir, revision=revision)
     except Exception as exc:
         raise Refused(EXIT_FETCH, "state_download_failed", error=str(exc)[:200]) from exc
     got_size = local.stat().st_size
@@ -568,7 +577,8 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
     py = coord["Py"]
     tool_log = run_dir / "handback_after_relay.tools.log"
     convert_cmd = [py, "-u", "-m", "orrery.handback_cloud_to_local", "--run-dir", str(run_dir), "--cloud-state", str(local),
-                   "--out-dir", str(out_dir), "--run-id", run_id]
+                   "--out-dir", str(out_dir), "--run-id", run_id, "--cloud-hf-repo", repo,
+                   "--cloud-hf-revision", str(pointer["_revision"])]
     log("convert_start", out_dir=str(out_dir), run_id=run_id)
     rc = run_logged(convert_cmd, env=subprocess_env(REPO_ROOT), log_path=tool_log, timeout=args.convert_timeout_minutes * 60)
     receipt_path = out_dir / hb.HANDBACK_RECEIPT_NAME
@@ -580,7 +590,10 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
     new_step = int(receipt["step_mapping"]["new_step"])
     if int(receipt["tokens"]["cloud_tokens"]) != cloud["tokens_seen"]:
         raise Refused(EXIT_CONVERT, "receipt_cloud_tokens_mismatch")
+    if (receipt.get("phase") or {}).get("parent_checkpoint", {}).get("hf_revision") != pointer["_revision"]:
+        raise Refused(EXIT_CONVERT, "receipt_phase_without_revision")
     log("convert_ok", state_file=str(state_file), global_tokens_seen=new_global, new_step=new_step,
+        phase_id=receipt["phase"]["phase_id"],
         inner_optimizer=receipt["reset"]["inner_optimizer"][:120], output_sha256=receipt["output"]["sha256"],
         size_bytes=receipt["output"]["size_bytes"], schedule=receipt["schedule_at_resume"])
 

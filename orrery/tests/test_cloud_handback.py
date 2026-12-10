@@ -15,7 +15,6 @@ CPU only, micro model (the 1B model is never built). Covers:
 from __future__ import annotations
 
 import json
-import math
 import secrets
 import shutil
 from pathlib import Path
@@ -356,6 +355,20 @@ def test_convert_cloud_state_and_resume_the_coordinator(world, tmp_path):
     trains = [t for t in _events(resumed_out, "train") if t["run_id"] == rs["run_id"]]
     assert trains[0]["step"] == 4 + cloud_step + 1
     assert trains[0]["lr_mult"] == pytest.approx(round(_schedule()(new_global), 6)) == pytest.approx(0.8)
+    # The phase record predicted exactly this: first resumed step, its LR, the decay boundary, the parent identity.
+    phase = receipt["phase"]
+    assert phase["step_mapping"]["first_resumed_local_step"] == trains[0]["step"]
+    assert phase["lr_origin"]["lr_mult_first_resumed_step"] == pytest.approx(trains[0]["lr_mult"], abs=1e-6)
+    assert phase["lr_origin"]["decay_start_global_tokens"] == rs["decay_start"] == 480
+    assert phase["progress"]["global_committed_tokens"] == rs["position"] == new_global
+    assert phase["parent_checkpoint"]["sha256"] == hb._sha256(world["cloud_state"])
+    assert phase["lineage_parent_state"]["sha256"] == hb._sha256(world["parent_file"])
+    assert phase["step_mapping"]["local_tokens_per_optimizer_step"] == TPS
+    assert phase["step_mapping"]["cloud_tokens_per_optimizer_step"] == 64
+    assert phase["data"]["local_loader_start"]["cursor"] == parent["loader_state_dict"]["cursor"]
+    assert phase["data"]["cloud_manifest_sha256"] == cloud["manifest_sha256"]
+    assert [p["phase_type"] for p in receipt["phases"]] == ["local_diloco", "cloud_single", "handback"]
+    assert json.loads((out / "run.json").read_text(encoding="utf-8"))["phase"]["phase_id"] == phase["phase_id"]
     assert rs["position"] == new_global and rs["position_source"] == "diloco coordinator state"
     assert m["diloco_v2"]["global_tokens_seen"] >= TOTAL
 
@@ -495,3 +508,104 @@ def test_cpu_resume_check_loads_the_converted_state_through_the_trainer_loaders(
     # point_latest only names states under <run_dir>/runs/.
     with pytest.raises(hb.HandbackError, match="not under"):
         hb.point_latest(run, state, run_id=receipt["run_id"], step=10)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# 4. Phase records (review F01): local_diloco -> cloud_single -> handback, deterministic fixtures
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _phase_fixture(*, local_rc, cloud_rc, handoff_global, handoff_step, cloud_step, cloud_tps, main_tokens, cursor):
+    cloud_tokens = cloud_step * cloud_tps
+    return hb.build_phase_records(
+        new_run_id="20991231T000000-beef",
+        parent={"run_id": "local-run", "path": "runs/local-run/state.pt", "step": handoff_step, "tokens_seen": main_tokens,
+                "global_tokens": handoff_global, "run_config": local_rc, "sha256": "a" * 64, "manifest_sha256": "m" * 64,
+                "loader": {"cursor": cursor, "epoch": 0, "epoch_seed": 1337, "shard_len": 10**9, "worker_rank": 0,
+                           "world_size": 2, "worker_weights": [0.7, 0.3]}, "parent": {"run_id": "older"}},
+        cloud={"kind": "training_state", "run_id": "cloud-run", "parent": {"run_id": "burst-1"}, "path": "dl/state.pt",
+               "step": cloud_step, "tokens_seen": cloud_tokens, "sha256": "c" * 64, "hf_repo": "owner/ckpt",
+               "hf_revision": "f" * 40, "run_config": cloud_rc, "loader": {"cursor": 123, "epoch": 1},
+               "manifest_sha256": "n" * 64},
+        handoff={"step": handoff_step, "global_tokens": handoff_global, "state_file": "state.pt", "sha256": "h" * 64},
+        relay_fingerprint={"staging_family": "pretrain_v4_fim", "batch_size": cloud_rc["batch_size"],
+                           "grad_accum": cloud_rc["grad_accum"], "seq_len": cloud_rc["seq_len"]},
+        reset={"inner_optimizer": "carried: ...", "diloco_outer_momentum": "zeroed", "diloco_outer_ef": "cleared",
+               "diloco_round_anchor": "none saved", "diloco_version": "252 -> 253", "diloco_counters_kept": {"sync_rounds": 252}},
+        inner_carried=True,
+        new_global=handoff_global + cloud_tokens,
+        new_step=handoff_step + cloud_step,
+        new_tokens_seen=main_tokens + cloud_tokens,
+        source_commit={"commit": "0" * 40, "dirty": False},
+    )
+
+
+_LOCAL_1B = {"batch_size": 2, "grad_accum": 32, "seq_len": 2048, "total_tokens": 15_000_000_000, "warmup": 500,
+             "warmup_tokens": 65_536_000, "schedule": "wsd", "decay_frac": 0.15, "min_lr_ratio": 0.0,
+             "muon_lr": 1e-3, "adam_lr": 6e-4,
+             "lowprec_opts": {"ocp_fp8_linear": True, "ocp_fp8_recipe": "tensorwise", "fp8_decay_to_bf16_frac": 0.15,
+                              "sr_bf16_weights": True}}
+_CLOUD_1B = {"batch_size": 32, "grad_accum": 4, "seq_len": 2048, "total_tokens": 6_000_000_000, "warmup": 20,
+             "warmup_tokens": 20 * 262_144, "schedule": "wsd", "decay_frac": 0.0, "min_lr_ratio": 0.0,
+             "muon_lr": 1e-3, "adam_lr": 6e-4,
+             "lowprec_opts": {"ocp_fp8_linear": True, "ocp_fp8_recipe": "tensorwise", "fp8_decay_to_bf16_frac": 0.0,
+                              "sr_bf16_weights": True}}
+
+
+def test_phase_records_for_the_1b_relay_geometry():
+    rec = _phase_fixture(local_rc=_LOCAL_1B, cloud_rc=_CLOUD_1B, handoff_global=2_224_160_768, handoff_step=12_600,
+                         cloud_step=4_032, cloud_tps=262_144, main_tokens=1_651_507_200, cursor=1_651_507_200)
+    local, cloud, back = rec["lineage"]
+    assert [p["phase_type"] for p in rec["lineage"]] == ["local_diloco", "cloud_single", "handback"]
+    assert rec["phase"] is back and back["parent_phase_id"] == cloud["phase_id"] and cloud["parent_phase_id"] == local["phase_id"]
+    assert len({p["phase_id"] for p in rec["lineage"]}) == 3
+    # Token offsets: the cloud's 4,032 steps are 262,144 tokens each, the local steps 131,072.
+    assert local["tokens_per_optimizer_step"] == 131_072 and cloud["tokens_per_optimizer_step"] == 262_144
+    assert cloud["phase_local_tokens"] == 1_056_964_608
+    assert back["progress"] == {"accepted_parent_global_tokens": 2_224_160_768, "cloud_phase_tokens": 1_056_964_608,
+                                "phase_local_tokens": 0, "global_committed_tokens": 3_281_125_376,
+                                "tokens_seen": 1_651_507_200 + 1_056_964_608}
+    assert back["step_mapping"]["first_resumed_local_step"] == 16_633
+    # LR: the local plan continues at the global position (stable, 1.0); decay starts at global 12.75 B.
+    lr = back["lr_origin"]
+    assert lr["decay_start_global_tokens"] == 12_750_000_000 and lr["target_horizon_global_tokens"] == 15_000_000_000
+    assert lr["warmup_end_global_tokens"] == 65_536_000 and lr["lr_mult_first_resumed_step"] == 1.0
+    assert lr["phase_at_position"] == "stable" and lr["position_tokens"] == 3_281_125_376
+    # The cloud phase re-warmed over 20 of its own steps from the hand-off, in global tokens; no decay in its horizon.
+    clr = cloud["lr_origin"]
+    assert clr["warmup_end_global_tokens"] == 2_224_160_768 + 5_242_880
+    assert clr["lr_mult_first_resumed_step"] == pytest.approx(1 / 20)
+    assert clr["decay_start_global_tokens"] == 2_224_160_768 + 6_000_000_000
+    # Precision: FP8 tensorwise until floor(0.85 x 15 B) = 12.75 B global; the cloud never switched.
+    assert back["precision"]["fp8_to_bf16_switch_global_tokens"] == 12_750_000_000
+    assert back["precision"]["mode_at_position"] == "fp8 tensorwise"
+    assert cloud["precision"]["fp8_to_bf16_switch_tokens"] is None and cloud["precision"]["mode_at_position"] == "fp8 tensorwise"
+    # Parent identity and data position.
+    assert back["parent_checkpoint"] == {"kind": "training_state", "path": "dl/state.pt", "sha256": "c" * 64,
+                                         "hf_repo": "owner/ckpt", "hf_revision": "f" * 40, "run_id": "cloud-run", "step": 4_032}
+    assert back["lineage_parent_state"]["sha256"] == "a" * 64 and local["end_checkpoint"]["step"] == 12_600
+    assert back["data"]["local_loader_start"]["cursor"] == 1_651_507_200 and back["data"]["local_loader_start"]["epoch_seed"] == 1337
+    assert back["data"]["cloud_tokens_consumed"] == 1_056_964_608 and back["data"]["cloud_family"] == "pretrain_v4_fim"
+    assert back["data"]["cloud_loader_carried"] is False and cloud["data"]["loader_at_end"]["cursor"] == 123
+    assert back["optimizer_policy"]["inner"]["policy"] == "preserve"
+    assert {k: v["policy"] for k, v in back["optimizer_policy"].items() if k != "inner"} == {
+        "outer_momentum": "reset", "outer_error_feedback": "reset", "diloco_round_anchor": "reset",
+        "diloco_version": "bump", "diloco_counters": "preserve"}
+    assert back["source_commit"]["commit"] == "0" * 40
+
+
+def test_phase_records_when_the_cloud_carries_the_run_past_the_decay_and_fp8_switch():
+    tiny_local = {"batch_size": 2, "grad_accum": 1, "seq_len": 16, "total_tokens": 640, "warmup": 5, "warmup_tokens": 160,
+                  "schedule": "wsd", "decay_frac": 0.25, "min_lr_ratio": 0.0,
+                  "lowprec_opts": {"ocp_fp8_linear": True, "ocp_fp8_recipe": "tensorwise", "fp8_decay_to_bf16_frac": 0.25}}
+    tiny_cloud = {"batch_size": 4, "grad_accum": 1, "seq_len": 16, "total_tokens": 6400, "warmup": 2, "warmup_tokens": 128,
+                  "schedule": "wsd", "decay_frac": 0.0, "min_lr_ratio": 0.0, "lowprec_opts": {}}
+    rec = _phase_fixture(local_rc=tiny_local, cloud_rc=tiny_cloud, handoff_global=448, handoff_step=14, cloud_step=1,
+                         cloud_tps=64, main_tokens=448, cursor=448)
+    back = rec["phase"]
+    assert back["progress"]["global_committed_tokens"] == 512 and back["step_mapping"]["first_resumed_local_step"] == 16
+    assert back["lr_origin"]["decay_start_global_tokens"] == 480 and back["lr_origin"]["phase_at_position"] == "decay"
+    assert back["lr_origin"]["lr_mult_first_resumed_step"] == pytest.approx(_schedule()(512))
+    assert back["precision"]["fp8_to_bf16_switch_global_tokens"] == 480
+    assert back["precision"]["mode_at_position"].startswith("bf16")
+    assert rec["lineage"][1]["precision"]["mode_at_position"].startswith("bf16 (no FP8")

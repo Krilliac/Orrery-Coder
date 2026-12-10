@@ -36,6 +36,7 @@ import json
 import math
 import os
 import pickle
+import re
 import secrets
 import shutil
 import struct
@@ -731,6 +732,211 @@ def _schedule_summary(run_config: dict[str, Any], position: int) -> dict[str, An
     }
 
 
+def _tokens_per_step(rc: dict[str, Any]) -> int | None:
+    try:
+        return int(rc["batch_size"]) * int(rc["grad_accum"]) * int(rc["seq_len"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _precision_policy(rc: dict[str, Any], position: int, *, offset: int = 0) -> dict[str, Any]:
+    """FP8 / BF16 policy of a run config at ``position`` (run-local tokens); ``offset`` maps run-local to global."""
+    lp = dict(rc.get("lowprec_opts") or {})
+    fp8 = bool(lp.get("ocp_fp8_linear"))
+    frac = float(lp.get("fp8_decay_to_bf16_frac") or 0.0)
+    total = int(rc.get("total_tokens") or 0)
+    switch = None
+    if fp8 and total > 0 and frac > 0.0:
+        switch = 0 if frac >= 1.0 else int(math.floor((1.0 - frac) * total))  # = lowprec_training.ocp_fp8_should_decay_tokens
+    switched = switch is not None and int(position) >= switch
+    recipe = lp.get("ocp_fp8_recipe")
+    return {
+        "ocp_fp8_linear": fp8,
+        "ocp_fp8_recipe": recipe,
+        "fp8_decay_to_bf16_frac": frac,
+        "fp8_to_bf16_switch_tokens": switch,
+        "fp8_to_bf16_switch_global_tokens": None if switch is None else switch + int(offset),
+        "mode_at_position": ("bf16 (past the FP8->BF16 decay switch)" if switched else f"fp8 {recipe}") if fp8 else "bf16 (no FP8 linears)",
+        "sr_bf16_weights": bool(lp.get("sr_bf16_weights")),
+    }
+
+
+def _lr_origin(rc: dict[str, Any], position: int, *, offset: int = 0, origin: str) -> dict[str, Any] | None:
+    """LR schedule of a run config: boundaries in run-local and global tokens, multiplier at ``position``."""
+    try:
+        sched = _schedule_summary(rc, position)
+    except (KeyError, TypeError, ValueError):
+        return None
+    glob = (lambda v: None if v is None else int(v) + int(offset))
+    return {
+        "origin": origin,
+        "schedule_kind": sched["kind"],
+        "target_horizon_tokens": sched["total_tokens"],
+        "warmup_tokens": sched["warmup_tokens"],
+        "stable_end_tokens": sched["stable_end_tokens"],
+        "decay_start_tokens": sched["decay_start_tokens"],
+        "global_offset_tokens": int(offset),
+        "warmup_end_global_tokens": glob(sched["warmup_tokens"]),
+        "decay_start_global_tokens": glob(sched["decay_start_tokens"]),
+        "target_horizon_global_tokens": glob(sched["total_tokens"]),
+        "position_tokens": int(position),
+        "lr_mult_first_resumed_step": sched["lr_mult"],
+        "phase_at_position": sched["phase"],
+        "peak_lrs": {"muon_lr": rc.get("muon_lr"), "adam_lr": rc.get("adam_lr")},
+    }
+
+
+def _relay_fingerprint(relay: Path) -> dict[str, Any] | None:
+    for path in (relay / "_chain_meta" / "latest.json", relay / "_meta_cache" / "latest.json"):
+        try:
+            fp = _read_json(path).get("run_fingerprint")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(fp, dict):
+            return fp
+    return None
+
+
+def _source_commit() -> dict[str, Any]:
+    """Git commit (and dirty flag) of the code doing the conversion; ``commit`` is None when git cannot tell."""
+    import subprocess
+
+    here = str(Path(__file__).resolve().parent)
+    try:
+        head = subprocess.run(["git", "-C", here, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=20)
+        dirty = subprocess.run(["git", "-C", here, "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"commit": None, "error": f"{type(exc).__name__}: {exc}"[:200]}
+    if head.returncode != 0:
+        return {"commit": None, "error": (head.stderr or "").strip()[:200]}
+    return {"commit": head.stdout.strip(), "dirty": bool(dirty.stdout.strip()) if dirty.returncode == 0 else None}
+
+
+_LOADER_KEYS = ("cursor", "epoch", "epoch_seed", "shard_len", "worker_rank", "world_size", "worker_weights")
+
+
+def build_phase_records(
+    *,
+    new_run_id: str,
+    parent: dict[str, Any],
+    cloud: dict[str, Any],
+    handoff: dict[str, Any],
+    relay_fingerprint: dict[str, Any] | None,
+    reset: dict[str, Any],
+    inner_carried: bool,
+    new_global: int,
+    new_step: int,
+    new_tokens_seen: int,
+    source_commit: dict[str, Any],
+) -> dict[str, Any]:
+    """Phase records for local_diloco -> cloud_single -> handback (review F01 / section 12). Pure: no I/O.
+
+    Returns ``{"phase": <the hand-back phase>, "lineage": [local_diloco, cloud_single, handback]}``. Tokens per
+    optimizer step are recorded per phase (local and cloud differ: 131,072 vs 262,144 in the 1B run) and never
+    assumed equal. Unknown fields stay ``None``; nothing is filled from other metadata.
+    """
+    p_rc, c_rc = dict(parent.get("run_config") or {}), dict(cloud.get("run_config") or {})
+    fp = dict(relay_fingerprint or {})
+    local_tps, cloud_tps = _tokens_per_step(p_rc), _tokens_per_step(c_rc)
+    if cloud_tps is None and all(fp.get(k) for k in ("batch_size", "grad_accum", "seq_len")):
+        cloud_tps = int(fp["batch_size"]) * int(fp["grad_accum"]) * int(fp["seq_len"])
+    h_global = int(handoff["global_tokens"])
+    c_tokens = int(cloud["tokens_seen"])
+    local_phase_id = f"phase-{parent.get('run_id')}-local_diloco"
+    cloud_phase_id = f"phase-{cloud.get('run_id') or 'unknown'}-cloud_single"
+    handback_phase_id = f"phase-{new_run_id}-handback"
+    local_phase = {
+        "phase_id": local_phase_id,
+        "phase_type": "local_diloco",
+        "run_id": parent.get("run_id"),
+        "parent": parent.get("parent"),
+        "end_checkpoint": {"path": parent.get("path"), "sha256": parent.get("sha256"), "hf_revision": None,
+                           "step": parent.get("step")},
+        "global_committed_tokens_at_end": int(parent["global_tokens"]),
+        "main_tokens_at_end": int(parent["tokens_seen"]),
+        "tokens_per_optimizer_step": local_tps,
+        "lr_origin": _lr_origin(p_rc, int(parent["global_tokens"]), origin="global-token schedule of the local plan"),
+        "precision": _precision_policy(p_rc, int(parent["global_tokens"])),
+        "data": {"manifest_sha256": parent.get("manifest_sha256"),
+                 "loader_at_end": {k: (parent.get("loader") or {}).get(k) for k in _LOADER_KEYS}},
+    }
+    cloud_lr = _lr_origin(c_rc, 0, offset=h_global, origin=(
+        "the cloud run's own schedule, restarted at cloud token 0 (weights-only start from the hand-off export); "
+        "global = hand-off global tokens + cloud tokens")) if c_rc else None
+    cloud_phase = {
+        "phase_id": cloud_phase_id,
+        "phase_type": "cloud_single",
+        "run_id": cloud.get("run_id"),
+        "parent_phase_id": local_phase_id,
+        "parent": cloud.get("parent"),
+        "start": {"accepted_parent_global_tokens": h_global, "handoff_step": int(handoff["step"]),
+                  "handoff_state_file": handoff.get("state_file"), "init": {k: fp.get(k) for k in ("init_hf_repo", "init_hf_subdir")}},
+        "end_checkpoint": {"path": cloud.get("file") or cloud.get("path"), "sha256": cloud.get("sha256"),
+                           "hf_repo": cloud.get("hf_repo"), "hf_revision": cloud.get("hf_revision"), "step": int(cloud["step"])},
+        "phase_local_tokens": c_tokens,
+        "global_committed_tokens_at_end": h_global + c_tokens,
+        "optimizer_steps": int(cloud["step"]),
+        "tokens_per_optimizer_step": cloud_tps,
+        "lr_origin": cloud_lr,
+        "precision": _precision_policy(c_rc, c_tokens, offset=h_global) if c_rc else None,
+        "data": {"family": fp.get("staging_family"), "manifest_sha256": cloud.get("manifest_sha256") or fp.get("data_manifest_sha256"),
+                 "tokens_consumed": c_tokens,
+                 "loader_at_end": {k: (cloud.get("loader") or {}).get(k) for k in _LOADER_KEYS} if cloud.get("loader") else None},
+    }
+    handback_phase = {
+        "phase_id": handback_phase_id,
+        "phase_type": "handback",
+        "run_id": new_run_id,
+        "parent_phase_id": cloud_phase_id,
+        "parent_checkpoint": {
+            "kind": cloud.get("kind"), "path": cloud.get("file") or cloud.get("path"), "sha256": cloud.get("sha256"),
+            "hf_repo": cloud.get("hf_repo"), "hf_revision": cloud.get("hf_revision"), "run_id": cloud.get("run_id"),
+            "step": int(cloud["step"]),
+        },
+        "lineage_parent_state": {"path": parent.get("path"), "sha256": parent.get("sha256"), "run_id": parent.get("run_id"),
+                                 "step": parent.get("step"), "role": "local hand-off state: run_config, loader, RNG, DiLoCo counters"},
+        "source_commit": source_commit,
+        "progress": {
+            "accepted_parent_global_tokens": h_global,
+            "cloud_phase_tokens": c_tokens,
+            "phase_local_tokens": 0,
+            "global_committed_tokens": int(new_global),
+            "tokens_seen": int(new_tokens_seen),
+        },
+        "step_mapping": {
+            "local_tokens_per_optimizer_step": local_tps,
+            "cloud_tokens_per_optimizer_step": cloud_tps,
+            "handoff_local_step": int(handoff["step"]),
+            "cloud_optimizer_steps": int(cloud["step"]),
+            "first_resumed_local_step": int(new_step) + 1,
+            "rule": "local step = hand-off step + cloud optimizer steps; a step's tokens depend on its phase "
+                    "(local and cloud steps are not equal in tokens)",
+        },
+        "optimizer_policy": {
+            "inner": {"policy": "preserve" if inner_carried else "reset", "detail": reset.get("inner_optimizer")},
+            "outer_momentum": {"policy": "reset", "detail": reset.get("diloco_outer_momentum")},
+            "outer_error_feedback": {"policy": "reset", "detail": reset.get("diloco_outer_ef")},
+            "diloco_round_anchor": {"policy": "reset", "detail": reset.get("diloco_round_anchor")},
+            "diloco_version": {"policy": "bump", "detail": reset.get("diloco_version")},
+            "diloco_counters": {"policy": "preserve", "detail": reset.get("diloco_counters_kept")},
+        },
+        "lr_origin": _lr_origin(p_rc, int(new_global), origin=(
+            "the local plan's global-token schedule, continued at the new global position (no re-warmup unless "
+            "train_lm --resume-rewarmup-steps)")),
+        "precision": _precision_policy(p_rc, int(new_global)),
+        "data": {
+            "local_loader_start": {k: (parent.get("loader") or {}).get(k) for k in _LOADER_KEYS},
+            "local_manifest_sha256": parent.get("manifest_sha256"),
+            "cloud_tokens_consumed": c_tokens,
+            "cloud_family": fp.get("staging_family"),
+            "cloud_manifest_sha256": cloud.get("manifest_sha256") or fp.get("data_manifest_sha256"),
+            "cloud_loader_carried": False,
+        },
+    }
+    return {"phase": handback_phase, "lineage": [local_phase, cloud_phase, handback_phase]}
+
+
 def _hf_cloud_model_state(
     hf_dir: Path, local_rc: dict[str, Any], local_model: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -813,6 +1019,8 @@ def convert(
     run_id: str | None = None,
     write_latest: bool = False,
     hash_sources: bool = True,
+    cloud_hf_repo: str | None = None,
+    cloud_hf_revision: str | None = None,
 ) -> dict[str, Any]:
     """Write the hand-back state, its ``run.json`` and ``handback_receipt.json`` into ``out_dir``; return the receipt.
 
@@ -965,6 +1173,7 @@ def convert(
                 raise HandbackError("--inner-optimizer carry needs --cloud-state (an HF export has no optimizer state)")
             carry_reasons = ["the source is an HF export (weights only): no optimizer state to carry"]
             c_opt = None
+            c_rc, c_loader, c_extra = {}, {}, {}
             cloud_info = {
                 "kind": "hf_export",
                 "path": str(Path(cloud_hf_dir).resolve()),
@@ -1227,6 +1436,34 @@ def convert(
             },
             "latest_json": None,
         }
+        if cloud_hf_revision is not None and not re.fullmatch(r"[0-9a-f]{40}", str(cloud_hf_revision)):
+            raise HandbackError(f"--cloud-hf-revision must be a 40-hex commit sha, got {cloud_hf_revision!r}")
+        phases = build_phase_records(
+            new_run_id=run_id,
+            parent={
+                "run_id": p_extra.get("run_id"), "path": str(parent_path.resolve()), "step": int(parent["step"]),
+                "tokens_seen": int(parent["tokens_seen"]), "global_tokens": p_pos, "run_config": p_rc,
+                "loader": parent.get("loader_state_dict") or {}, "manifest_sha256": parent.get("manifest_sha256"),
+                "sha256": receipt["sources"]["local_parent"].get("sha256"), "parent": p_extra.get("parent"),
+            },
+            cloud={
+                "kind": cloud_info["kind"], "run_id": cloud_info.get("run_id"), "parent": cloud_info.get("parent"),
+                "path": cloud_info["path"], "file": cloud_info.get("file"), "step": c_step, "tokens_seen": c_tokens,
+                "sha256": cloud_info.get("sha256"), "hf_repo": cloud_hf_repo, "hf_revision": cloud_hf_revision,
+                "run_config": c_rc, "loader": c_loader, "manifest_sha256": cloud_info.get("manifest_sha256"),
+            },
+            handoff={"step": handoff_step, "global_tokens": handoff_global, "state_file": handoff.get("state_file"),
+                     "sha256": receipt["sources"]["handoff_receipt"]["sha256"]},
+            relay_fingerprint=_relay_fingerprint(relay),
+            reset=reset,
+            inner_carried=carry,
+            new_global=new_global,
+            new_step=new_step,
+            new_tokens_seen=new_tokens,
+            source_commit=_source_commit(),
+        )
+        receipt["phase"] = phases["phase"]
+        receipt["phases"] = phases["lineage"]
         run_json = {
             "layout_version": 1,
             "run_id": run_id,
@@ -1234,6 +1471,8 @@ def convert(
             "parent": {"run_id": p_extra.get("run_id"), "step": int(parent["step"]), "file": str(parent_path.resolve())},
             "keep_last": None,
             "handback": {k: receipt[k] for k in ("tokens", "step_mapping")} | {"receipt": HANDBACK_RECEIPT_NAME},
+            "phase": phases["phase"],
+            "phases": phases["lineage"],
         }
         _write_json_atomic(out_dir / "run.json", run_json)
         _write_json_atomic(out_dir / HANDBACK_RECEIPT_NAME, receipt)
@@ -1450,6 +1689,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--write-latest", action="store_true",
                    help="Also back up and re-point <run-dir>/latest.json (needs --out-dir <run-dir>/runs/<run-id>)")
     p.add_argument("--no-source-sha256", action="store_true", help="Skip hashing the (multi-GB) source files")
+    p.add_argument("--cloud-hf-repo", default=None, help="HF repo the cloud state was downloaded from (recorded)")
+    p.add_argument("--cloud-hf-revision", default=None,
+                   help="Immutable HF commit sha the cloud state was downloaded from (recorded in the phase record)")
     return p
 
 
@@ -1491,6 +1733,8 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id,
             write_latest=args.write_latest,
             hash_sources=not args.no_source_sha256,
+            cloud_hf_repo=args.cloud_hf_repo,
+            cloud_hf_revision=args.cloud_hf_revision,
         )
     except HandbackError as exc:
         print(f"HANDBACK REFUSED: {exc}", file=sys.stderr, flush=True)

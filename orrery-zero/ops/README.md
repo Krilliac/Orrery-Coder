@@ -23,6 +23,7 @@ python -m orrery.handback_cloud_to_local --run-dir $ORRERY_RUN_DIR     --cloud-s
 - **Position:** `global_tokens_seen` = hand-off global tokens + cloud tokens; step = hand-off step + cloud steps.
 - **Data:** the local loader resumes at the hand-off cursor. The cloud's cursor belongs to another data family and is dropped, so documents the cloud saw can repeat locally (the receipt quantifies it).
 - **Without a complete cloud training state:** `--cloud-hf-dir <export> --cloud-tokens N` (weights only, fresh inner optimizer). Alternatively, resume the export directly with `train_lm --resume <export> --resume-global-tokens N` so the LR schedule continues at N.
+- **Phase records:** the receipt and `run.json` record the transition as phases (`local_diloco` → `cloud_single` → `handback`). They cover parent identity and hashes, the HF revision, the source commit, token offsets, per-mode tokens per step, the optimizer policy, the LR and precision boundaries in global tokens, and the data position.
 - **Guard:** with `cloud_relay/handoff_receipt.json` present, the trainer refuses (exit 78; the supervisor stops) to resume any local state that verified cloud bursts (`chain_log.jsonl` `burst_verified`, mirrored `meta.json`) have trained past. `--ignore-cloud-ahead` overrides it and discards the cloud tokens.
 
 ### Unattended: `handback_after_relay.py`
@@ -30,7 +31,7 @@ python -m orrery.handback_cloud_to_local --run-dir $ORRERY_RUN_DIR     --cloud-s
 `orrery-zero/ops/handback_after_relay.py` runs the whole hand-back when the relay chain ends. Every step fails closed, and it logs one JSON line per step to `<run_dir>/handback_after_relay.jsonl`. The steps:
 
 1. Wait until `chain_log.jsonl` shows the last burst `job_terminal` COMPLETED + `burst_verified` + `chain_complete`/`budget_complete`, with no chain process alive and HF `inspect_job` agreeing.
-2. Download the checkpoint repo's `latest.json` state and verify its step, size and SHA-256. The repo and namespace come from `active_relay.json`.
+2. Resolve the checkpoint repo's current commit sha, then download its `latest.json` and the state that file names, both from that one revision, and verify the step, size and SHA-256. The repo and namespace come from `active_relay.json`; the revision is recorded in the receipt's phase record.
 3. Convert into `runs/<new id>`.
 4. Run `check-resume` with the coordinator's own `$Py`/`$Repo`/`$Data`/`$Tok` from `launch_coordinator.ps1`.
 5. Check that no trainer runs and that `latest.json` is unchanged and passes the guard, then back up and point `latest.json`.
