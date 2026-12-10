@@ -268,23 +268,142 @@ def snapshot_identity_of_doc(doc: dict[str, Any]) -> dict[str, Any]:
     })
 
 
-def _recompute_circuit_deltas(cur_json: dict[str, Any], prev_json: dict[str, Any] | None) -> None:
-    """Recompute exact circuit deltas `ds` directly from `prev_json` so deltas always match the preceding timeline chip."""
+EDGE_TABLE_SCHEMA = "orrery-edge-table-v1"
+EDGE_TABLE_ORDER = (
+    "adjacent block first: for each destination layer 1..L-1, Q[dst_q][src_q], then K[dst_kv][src_q], then "
+    "V[dst_kv][src_q]; then the 2-hop block: for each destination layer 2..L-1, Q2[dst_q][src_q]"
+)
+
+
+def edge_table_layout() -> dict[str, int]:
+    """Sizes of the full edge score table for the current architecture constants.
+
+    Every composition score between a layer's O heads and the next layer's Q / K / V heads (the adjacent
+    block: 19 x (16x16 + 4x16 + 4x16) = 7,296 for the 1B model) followed by every 2-hop Q score (18 x 16x16 =
+    4,608). Stored as little-endian float32 in ``<id>.edges.f32`` (about 46.5 KiB in all, 28.5 KiB of it adjacent).
+    """
+    per_adjacent = NUM_Q_HEADS * NUM_Q_HEADS + 2 * NUM_KV_HEADS * NUM_Q_HEADS
+    adjacent = max(0, NUM_LAYERS - 1) * per_adjacent
+    skip2 = max(0, NUM_LAYERS - 2) * NUM_Q_HEADS * NUM_Q_HEADS
+    return {"per_adjacent_layer": per_adjacent, "adjacent_count": adjacent, "skip2_count": skip2, "count": adjacent + skip2}
+
+
+def edge_table_index(sl: int, sh: int, dl: int, dk: str, dh: int) -> int | None:
+    """Row of edge (source layer/head -> destination layer, kind, head) in the full table; None if it has none."""
+    if not (0 <= sh < NUM_Q_HEADS) or sl < 0 or dl >= NUM_LAYERS:
+        return None
+    qq = NUM_Q_HEADS * NUM_Q_HEADS
+    kq = NUM_KV_HEADS * NUM_Q_HEADS
+    if dk == "Q2":
+        if dl != sl + 2 or not (0 <= dh < NUM_Q_HEADS):
+            return None
+        return edge_table_layout()["adjacent_count"] + (dl - 2) * qq + dh * NUM_Q_HEADS + sh
+    if dl != sl + 1:
+        return None
+    base = (dl - 1) * (qq + 2 * kq)
+    if dk == "Q":
+        return base + dh * NUM_Q_HEADS + sh if 0 <= dh < NUM_Q_HEADS else None
+    if dk in ("K", "V"):
+        if not (0 <= dh < NUM_KV_HEADS):
+            return None
+        return base + qq + (kq if dk == "V" else 0) + dh * NUM_Q_HEADS + sh
+    return None
+
+
+def edge_table_descriptor(snap_id: str, n_bytes: int) -> dict[str, Any]:
+    layout = edge_table_layout()
+    return {
+        "schema": EDGE_TABLE_SCHEMA,
+        "file": f"{snap_id}.edges.f32",
+        "dtype": "<f4",
+        "bytes": int(n_bytes),
+        "adjacent_count": layout["adjacent_count"],
+        "skip2_count": layout["skip2_count"],
+        "num_layers": NUM_LAYERS,
+        "num_q_heads": NUM_Q_HEADS,
+        "num_kv_heads": NUM_KV_HEADS,
+        "order": EDGE_TABLE_ORDER,
+    }
+
+
+def load_edge_table(snap_dir: Path, doc: dict[str, Any]) -> np.ndarray | None:
+    """The full edge score table of snapshot ``doc``, or None (an older snapshot, another shape, a bad file).
+
+    The file name is built from the snapshot id, never taken from the descriptor.
+    """
+    desc = doc.get("edge_table")
+    layout = edge_table_layout()
+    if not isinstance(desc, dict) or desc.get("schema") != EDGE_TABLE_SCHEMA or desc.get("dtype") != "<f4":
+        return None
+    if desc.get("adjacent_count") != layout["adjacent_count"] or desc.get("skip2_count") != layout["skip2_count"]:
+        return None
+    path = Path(snap_dir) / f"{doc.get('id')}.edges.f32"
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) != 4 * layout["count"]:
+        return None
+    table = np.frombuffer(raw, dtype="<f4")
+    return table if bool(np.isfinite(table).all()) else None
+
+
+def _edge_key(c: dict[str, Any]) -> tuple[int, int, int, str, int]:
+    return (int(c["sl"]), int(c["sh"]), int(c["dl"]), str(c["dk"]), int(c["dh"]))
+
+
+def _recompute_circuit_deltas(
+    cur_json: dict[str, Any], prev_json: dict[str, Any] | None, prev_table: np.ndarray | None = None
+) -> None:
+    """Set each retained circuit's delta ``ds`` against the preceding timeline snapshot (mutates ``cur_json``).
+
+    The prior score comes from the previous snapshot's full edge table when it has one (every edge has a row,
+    so every delta is exact), else from its retained top-K list. An edge with no prior score there was simply
+    not tracked: it gets ``ds = None`` and ``dstate = "untracked"`` (``"first"`` when there is no previous
+    snapshot) and is left out of ``circuit_delta_mean``. Absence from a top-K list is not a score.
+    ``global_stats`` also gets the basis, the matched / untracked counts and the churn of the retained set.
+    """
+    circuits = cur_json.get("circuits") or []
+    gs = cur_json.setdefault("global_stats", {})
     prev_map: dict[tuple[int, int, int, str, int], float] = {}
     if prev_json is not None:
         for c in prev_json.get("circuits") or []:
-            key = (int(c["sl"]), int(c["sh"]), int(c["dl"]), str(c["dk"]), int(c["dh"]))
-            prev_map[key] = float(c["s"])
+            prev_map[_edge_key(c)] = float(c["s"])
+    table = None
+    if prev_json is not None and prev_table is not None and int(getattr(prev_table, "size", 0)) == edge_table_layout()["count"]:
+        table = prev_table
+
     adj_deltas: list[float] = []
-    for c in cur_json.get("circuits") or []:
-        key = (int(c["sl"]), int(c["sh"]), int(c["dl"]), str(c["dk"]), int(c["dh"]))
-        sc = float(c["s"])
-        ds = round(sc - prev_map.get(key, sc), 5) if prev_json is not None else 0.0
-        c["ds"] = ds
+    matched = 0
+    untracked = 0
+    cur_keys: set[tuple[int, int, int, str, int]] = set()
+    for c in circuits:
+        key = _edge_key(c)
+        cur_keys.add(key)
+        prior: float | None = None
+        if table is not None:
+            row = edge_table_index(*key)
+            if row is not None:
+                prior = round(float(table[row]), 5)
+        if prior is None:
+            prior = prev_map.get(key)
+        if prior is None:
+            c["ds"] = None
+            c["dstate"] = "first" if prev_json is None else "untracked"
+            untracked += 1
+            continue
+        c["ds"] = round(float(c["s"]) - prior, 5)
+        c.pop("dstate", None)
+        matched += 1
         if c.get("dk") != "Q2":
-            adj_deltas.append(ds)
-    gs = cur_json.setdefault("global_stats", {})
-    gs["circuit_delta_mean"] = round(float(np.mean(adj_deltas)), 5) if adj_deltas else 0.0
+            adj_deltas.append(c["ds"])
+
+    gs["circuit_delta_mean"] = round(float(np.mean(adj_deltas)), 5) if adj_deltas else None
+    gs["circuit_delta_basis"] = "none" if prev_json is None else ("full_table" if table is not None else "retained_topk")
+    gs["circuit_delta_matched"] = matched
+    gs["circuit_delta_untracked"] = untracked
+    gs["circuit_selection_new"] = len(cur_keys - set(prev_map)) if prev_json is not None else 0
+    gs["circuit_selection_dropped"] = len(set(prev_map) - cur_keys) if prev_json is not None else 0
 
 
 def _annotate_gap_metrics(
@@ -533,8 +652,14 @@ def extract_snapshot(
     basis_np: np.ndarray,
     emb_tokens: list[dict[str, Any]],
     prev_json: dict[str, Any] | None,
+    edge_table_out: list[np.ndarray] | None = None,
 ) -> tuple[dict[str, Any], bytes]:
-    """Extract real layer/head/neuron/circuit/embedding telemetry for one checkpoint."""
+    """Extract real layer/head/neuron/circuit/embedding telemetry for one checkpoint.
+
+    When ``edge_table_out`` is given, the full edge score table (float32, ``edge_table_layout()["count"]``
+    values) is appended to it. Circuit deltas are set against ``prev_json``'s retained edges here; ``sync_all``
+    sets them again from the previous snapshot's full table.
+    """
     t0 = time.perf_counter()
     basis = torch.from_numpy(basis_np)  # [2048, 3]
     neuron_bin = np.zeros((NUM_LAYERS, INTERMEDIATE_SIZE, 4), dtype=np.float16)
@@ -546,11 +671,9 @@ def extract_snapshot(
     o_heads_prev2: torch.Tensor | None = None     # [16, 2048, 128] (layer l-2)
     o_norms_prev2: torch.Tensor | None = None     # [16]
 
-    prev_circuit_map: dict[tuple[int, int, int, str, int], float] = {}
-    if prev_json is not None:
-        for c in prev_json.get("circuits_all_adj") or prev_json.get("circuits") or []:
-            key = (int(c["sl"]), int(c["sh"]), int(c["dl"]), str(c["dk"]), int(c["dh"]))
-            prev_circuit_map[key] = float(c["s"])
+    # Full score tables, one row block per destination layer (see edge_table_layout).
+    adj_blocks: list[torch.Tensor] = []
+    skip2_blocks: list[torch.Tensor] = []
 
     all_adj_circuits: list[dict[str, Any]] = []
     skip2_circuits: list[dict[str, Any]] = []
@@ -664,17 +787,14 @@ def extract_snapshot(
                         vals, idxs = torch.topk(c_q_norm[dst_h], k=3)
                         for val_t, src_t in zip(vals.tolist(), idxs.tolist()):
                             sc = round(val_t, 5)
-                            pk = (l - 1, int(src_t), l, "Q", dst_h)
-                            ds = round(sc - prev_circuit_map.get(pk, sc), 5)
-                            all_adj_circuits.append({"sl": l - 1, "sh": int(src_t), "dl": l, "dk": "Q", "dh": dst_h, "s": sc, "ds": ds})
+                            all_adj_circuits.append({"sl": l - 1, "sh": int(src_t), "dl": l, "dk": "Q", "dh": dst_h, "s": sc, "ds": None})
                     for dst_kv in range(NUM_KV_HEADS):
                         for dk, mat in (("K", c_k_norm), ("V", c_v_norm)):
                             vals, idxs = torch.topk(mat[dst_kv], k=3)
                             for val_t, src_t in zip(vals.tolist(), idxs.tolist()):
                                 sc = round(val_t, 5)
-                                pk = (l - 1, int(src_t), l, dk, dst_kv)
-                                ds = round(sc - prev_circuit_map.get(pk, sc), 5)
-                                all_adj_circuits.append({"sl": l - 1, "sh": int(src_t), "dl": l, "dk": dk, "dh": dst_kv, "s": sc, "ds": ds})
+                                all_adj_circuits.append({"sl": l - 1, "sh": int(src_t), "dl": l, "dk": dk, "dh": dst_kv, "s": sc, "ds": None})
+                    adj_blocks.append(torch.cat([c_q_norm.reshape(-1), c_k_norm.reshape(-1), c_v_norm.reshape(-1)]))
                     del o_prev_mat, prod_q, prod_k, prod_v
 
                 # 2-hop skip induction circuits (l-2 -> l) — top 4 strongest Q-links per layer
@@ -688,9 +808,8 @@ def extract_snapshot(
                         dst_h = int(fi) // NUM_Q_HEADS
                         src_h = int(fi) % NUM_Q_HEADS
                         sc = round(val_t, 5)
-                        pk = (l - 2, src_h, l, "Q2", dst_h)
-                        ds = round(sc - prev_circuit_map.get(pk, sc), 5)
-                        skip2_circuits.append({"sl": l - 2, "sh": src_h, "dl": l, "dk": "Q2", "dh": dst_h, "s": sc, "ds": ds})
+                        skip2_circuits.append({"sl": l - 2, "sh": src_h, "dl": l, "dk": "Q2", "dh": dst_h, "s": sc, "ds": None})
+                    skip2_blocks.append(flat.clone())
                     del o_prev2_mat, prod_q2
 
                 # Head stats
@@ -795,7 +914,12 @@ def extract_snapshot(
     e_all = neuron_bin[:, :, 0].astype(np.float32)
     d_all = neuron_bin[:, :, 3].astype(np.float32)
     c_scores = [c["s"] for c in all_adj_circuits]
-    c_deltas = [c["ds"] for c in all_adj_circuits]
+    if edge_table_out is not None:
+        blocks = adj_blocks + skip2_blocks
+        table = (torch.cat(blocks) if blocks else torch.zeros(0)).to(torch.float32).numpy().astype("<f4")
+        if table.size != edge_table_layout()["count"]:
+            raise RuntimeError(f"edge table has {table.size} scores, expected {edge_table_layout()['count']}")
+        edge_table_out.append(table)
 
     meta_json = {
         "schema": "orrery-neural-map-v1",
@@ -837,13 +961,13 @@ def extract_snapshot(
             "neuron_delta_p95": round(float(np.percentile(d_all, 95)), 4),
             "circuit_mean": round(float(np.mean(c_scores)), 5) if c_scores else 0.0,
             "circuit_max": round(float(np.max(c_scores)), 5) if c_scores else 0.0,
-            "circuit_delta_mean": round(float(np.mean(c_deltas)), 5) if c_deltas else 0.0,
             "value_resid_gains": [ly["value_resid_gain"] for ly in layers_out],
         },
         "layers": layers_out,
         "circuits": circuits_combined,
         "embeddings": embeddings_out,
     }
+    _recompute_circuit_deltas(meta_json, prev_json)
     return meta_json, neuron_bin.tobytes()
 
 
@@ -915,16 +1039,26 @@ def sync_all(
     seen_json_by_id: dict[str, dict[str, Any]] = {}
     prev_live_src: dict[str, Any] | None = None
     prev_json: dict[str, Any] | None = None
+    prev_table: np.ndarray | None = None   # full edge table of prev_json (None for snapshots older than the table)
 
     for src in all_items:
         jpath = snap_dir / f"{src['id']}.json"
         bpath = snap_dir / f"{src['id']}.bin"
+        epath = snap_dir / f"{src['id']}.edges.f32"
+        cur_table: np.ndarray | None = None
         has_live_file = src.get("path") is not None and Path(src["path"]).is_file()
         need = (force and has_live_file) or (not jpath.is_file()) or (not bpath.is_file())
 
         if need and has_live_file:
             print(f"[neural-map] Extracting {src['id']} ({src['label']}) from {src['path'].name}...", flush=True)
-            cur_json, bin_bytes = extract_snapshot(src, prev_live_src, basis, emb_tokens, prev_json)
+            tables: list[np.ndarray] = []
+            cur_json, bin_bytes = extract_snapshot(src, prev_live_src, basis, emb_tokens, prev_json, edge_table_out=tables)
+            cur_table = tables[0]
+            edge_bytes = cur_table.tobytes()
+            cur_json["edge_table"] = edge_table_descriptor(src["id"], len(edge_bytes))
+            tmp_e = epath.with_suffix(".f32.tmp")
+            tmp_e.write_bytes(edge_bytes)
+            os.replace(tmp_e, epath)
             tmp_b = bpath.with_suffix(".bin.tmp")
             tmp_j = jpath.with_suffix(".json.tmp")
             tmp_b.write_bytes(bin_bytes)
@@ -939,6 +1073,8 @@ def sync_all(
             )
         else:
             cur_json = json.loads(jpath.read_text(encoding="utf-8"))
+            cur_table = load_edge_table(snap_dir, cur_json)  # None for a snapshot extracted before the table existed
+        on_disk = json.dumps([cur_json.get("label"), cur_json.get("circuits"), cur_json.get("global_stats")], sort_keys=True)
 
         # Normalize label, recompute exact circuit deltas against visible preceding snapshot,
         # and annotate exact weight-delta baseline & token-rate normalized plasticity.
@@ -947,7 +1083,6 @@ def sync_all(
             cur_json.get("step"),
             kind=cur_json.get("kind"),
         )
-        dirty = cur_json.get("label") != norm_label
         cur_json["label"] = norm_label
 
         # Identify true weight-delta baseline (prev_id recorded at extraction time if still in timeline, else prev_json)
@@ -956,8 +1091,7 @@ def sync_all(
         if base_doc is None and prev_json is not None:
             base_doc = prev_json
 
-        old_cdm = (cur_json.get("global_stats") or {}).get("circuit_delta_mean")
-        _recompute_circuit_deltas(cur_json, prev_json)
+        _recompute_circuit_deltas(cur_json, prev_json, prev_table)
         _annotate_gap_metrics(
             cur_json,
             prev_json,
@@ -966,7 +1100,8 @@ def sync_all(
             delta_baseline_label=base_doc.get("label") if base_doc else None,
         )
         cur_json["timeline_prev_id"] = prev_json.get("id") if prev_json else None
-        if dirty or old_cdm != (cur_json.get("global_stats") or {}).get("circuit_delta_mean") or "delta_tokens" not in (cur_json.get("global_stats") or {}):
+        # Rewrite the snapshot only when its label, circuit deltas or aggregates actually changed.
+        if on_disk != json.dumps([cur_json.get("label"), cur_json.get("circuits"), cur_json.get("global_stats")], sort_keys=True):
             tmp_j = jpath.with_suffix(".json.tmp")
             tmp_j.write_text(json.dumps(cur_json, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp_j, jpath)
@@ -995,6 +1130,7 @@ def sync_all(
         if has_live_file:
             prev_live_src = src
         prev_json = cur_json
+        prev_table = cur_table
 
     index_doc = {
         "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

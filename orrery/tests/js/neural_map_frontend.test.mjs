@@ -328,7 +328,7 @@ test('validateSnapshot accepts a well-formed snapshot and names what is wrong wi
 test('sanitizeSnapshot drops rows the renderer cannot index and takes its id from the index entry', () => {
   const s = goodSnapshot();
   s.circuits.push(
-    { sl: 0, sh: 1, dl: 1, dk: 'V', dh: 3, s: 0.02 },                    // ok, ds defaults to 0
+    { sl: 0, sh: 1, dl: 1, dk: 'V', dh: 3, s: 0.02 },                    // ok; no delta is "no prior score", not 0
     { sl: 0, sh: 1, dl: 1, dk: 'V', dh: 4, s: 0.02, ds: 0 },             // KV head out of range
     { sl: 0, sh: 16, dl: 1, dk: 'Q', dh: 0, s: 0.02, ds: 0 },            // source head out of range
     { sl: 20, sh: 0, dl: 1, dk: 'Q', dh: 0, s: 0.02, ds: 0 },            // layer out of range
@@ -340,7 +340,8 @@ test('sanitizeSnapshot drops rows the renderer cannot index and takes its id fro
   const out = P.sanitizeSnapshot(s, VIEWER, { id: 'entry_id', delta_baseline_label: '0.9B' });
   assert.deepEqual(plain(out), { droppedCircuits: 7, droppedEmbeddings: 0 });
   assert.equal(s.circuits.length, 2);
-  assert.equal(s.circuits[1].ds, 0);
+  assert.equal(s.circuits[1].ds, null);
+  assert.equal(s.circuits[0].ds, 0.001);
   assert.equal(s.id, 'entry_id');
   assert.equal(s.delta_baseline_label, '0.9B');
   assert.equal(s.embeddings.length, 1);
@@ -788,4 +789,113 @@ test('the module shows the identity status in the timeline label and tick toolti
   const m = moduleBlock();
   assert.match(m, /identityText\(entA\)/);
   assert.match(m, /escapeHtml\(identityText\(en\)\.long\)/);
+});
+
+// ---- circuit deltas: an edge that was not tracked before is "new", never "+0.0000" -------------------
+const edge = (sl, sh, dl, dk, dh, s, extra) => ({ sl, sh, dl, dk, dh, s, ...(extra || {}) });
+
+test('sanitizeSnapshot keeps a missing circuit delta missing', () => {
+  const s = goodSnapshot();
+  s.circuits = [
+    edge(0, 1, 1, 'Q', 2, 0.04, { ds: null, dstate: 'untracked' }),
+    edge(0, 2, 1, 'Q', 3, 0.05, { ds: 'NaN' }),
+    edge(0, 3, 1, 'K', 0, 0.06, { ds: -0.002 }),
+    edge(0, 4, 1, 'V', 1, 0.07, { ds: 0 }),
+  ];
+  P.sanitizeSnapshot(s, VIEWER, {});
+  assert.deepEqual(plain(s.circuits.map((c) => c.ds)), [null, null, -0.002, 0]);
+});
+
+test('circuitDeltaInfo: extractor deltas are used as sent; untracked edges are counted, not zeroed', () => {
+  const snap = {
+    id: 'b',
+    global_stats: { circuit_delta_basis: 'retained_topk', circuit_selection_new: 2, circuit_selection_dropped: 1 },
+    circuits: [
+      edge(0, 1, 1, 'Q', 2, 0.07, { ds: 0.02 }),
+      edge(0, 3, 1, 'K', 0, 0.06, { ds: -0.03 }),
+      edge(0, 5, 1, 'V', 3, 0.20, { ds: null, dstate: 'untracked' }),
+      edge(0, 2, 1, 'Q', 5, 0.05, { ds: 0 }),
+    ],
+  };
+  // the previous snapshot is deliberately misleading: the extractor's answer wins when it states a basis
+  const prev = { id: 'a', circuits: [edge(0, 5, 1, 'V', 3, 0.19)] };
+  const info = plain(P.circuitDeltaInfo(snap, prev));
+  assert.deepEqual(info.list.map((c) => c.ds), [0.02, -0.03, null, 0]);
+  assert.deepEqual([info.matched, info.untracked, info.basis], [3, 1, 'retained_topk']);
+  assert.deepEqual([info.selectionNew, info.selectionDropped], [2, 1]);
+  assert.equal(snap.circuits[2].ds, null, 'the snapshot itself is not modified');
+
+  const full = plain(P.circuitDeltaInfo({ global_stats: { circuit_delta_basis: 'full_table' }, circuits: [edge(0, 5, 1, 'V', 3, 0.2, { ds: 0.075 })] }, null));
+  assert.deepEqual([full.matched, full.untracked, full.basis], [1, 0, 'full_table']);
+});
+
+test('circuitDeltaInfo: a snapshot from an older extractor is matched here, and the unmatched stay unknown', () => {
+  // the old extractor wrote ds = 0 for edges it could not match; those zeros must not be believed
+  const snap = { id: 'b', global_stats: {}, circuits: [
+    edge(0, 1, 1, 'Q', 2, 0.07, { ds: 0.02 }),
+    edge(0, 5, 1, 'V', 3, 0.20, { ds: 0 }),
+    edge(1, 2, 3, 'Q2', 4, 0.11, { ds: 0 }),
+  ] };
+  const prev = { id: 'a', circuits: [edge(0, 1, 1, 'Q', 2, 0.05), edge(0, 9, 1, 'Q', 9, 0.3)] };
+  const info = plain(P.circuitDeltaInfo(snap, prev));
+  assert.equal(info.basis, 'retained_topk');
+  assert.ok(Math.abs(info.list[0].ds - 0.02) < 1e-9);
+  assert.deepEqual(info.list.slice(1).map((c) => c.ds), [null, null]);
+  assert.deepEqual([info.matched, info.untracked, info.selectionNew, info.selectionDropped], [1, 2, 2, 1]);
+
+  // no previous snapshot loaded (or the first one): nothing is known
+  for (const none of [null, undefined, {}]) {
+    const first = plain(P.circuitDeltaInfo(snap, none));
+    assert.deepEqual(first.list.map((c) => c.ds), [null, null, null]);
+    assert.deepEqual([first.matched, first.untracked, first.basis], [0, 3, 'none']);
+  }
+  assert.deepEqual(plain(P.circuitDeltaInfo(null, null)), { list: [], matched: 0, untracked: 0, basis: 'none', selectionNew: null, selectionDropped: null });
+});
+
+test('growingCircuits: only measured positive deltas, largest first; untracked edges never appear', () => {
+  const list = [
+    edge(0, 1, 1, 'Q', 2, 0.07, { ds: 0.02 }),
+    edge(0, 5, 1, 'V', 3, 0.90, { ds: null }),          // strongest edge, but no prior score
+    edge(0, 3, 1, 'K', 0, 0.06, { ds: -0.03 }),
+    edge(0, 2, 1, 'Q', 5, 0.05, { ds: 0 }),
+    edge(0, 6, 1, 'Q', 6, 0.05, { ds: 0.0004 }),        // below the 0.0005 floor
+    edge(0, 7, 1, 'Q', 7, 0.05, { ds: 0.3 }),
+    edge(0, 8, 1, 'Q', 8, 0.05, {}),
+  ];
+  assert.deepEqual(plain(P.growingCircuits(list)).map((c) => c.sh), [7, 1]);
+  assert.deepEqual(plain(P.growingCircuits([])), []);
+  assert.deepEqual(plain(P.growingCircuits(null)), []);
+});
+
+test('circuitDeltaLabel: signed number for a measured delta, the word "new" for an untracked edge', () => {
+  assert.deepEqual(plain(P.circuitDeltaLabel({ ds: 0.0123 })), { text: '+0.0123', tone: 'up', title: 'score change against the previous snapshot' });
+  assert.equal(P.circuitDeltaLabel({ ds: -0.5 }).text, '-0.5000');
+  assert.equal(P.circuitDeltaLabel({ ds: -0.5 }).tone, 'down');
+  assert.equal(P.circuitDeltaLabel({ ds: 0 }).text, '+0.0000');           // a measured zero is still a number
+  for (const c of [{ ds: null }, { ds: null, dstate: 'untracked' }, {}, { ds: 'x' }, null]) {
+    const l = P.circuitDeltaLabel(c);
+    assert.equal(l.text, 'new');
+    assert.equal(l.tone, 'new');
+    assert.match(l.title, /no prior score/);
+  }
+  assert.equal(P.circuitDeltaLabel({ ds: null, dstate: 'first' }).text, P.DASH);
+  assert.match(P.circuitDeltaLabel({ ds: null, dstate: 'first' }).title, /first snapshot/);
+  // the summary line names how many were measured and how many were not
+  assert.equal(P.circuitDeltaSummary({ matched: 60, untracked: 12, basis: 'retained_topk', selectionNew: 12, selectionDropped: 9 }).short, '60 measured · 12 new');
+  assert.match(P.circuitDeltaSummary({ matched: 60, untracked: 12, basis: 'retained_topk', selectionNew: 12, selectionDropped: 9 }).long,
+    /12 of 72 retained circuits have no prior score .* excluded .* 12 entered and 9 left the retained set/);
+  assert.equal(P.circuitDeltaSummary({ matched: 72, untracked: 0, basis: 'full_table', selectionNew: 5, selectionDropped: 5 }).short, '72 measured');
+  assert.match(P.circuitDeltaSummary({ matched: 72, untracked: 0, basis: 'full_table', selectionNew: 5, selectionDropped: 5 }).long, /full edge table/);
+  assert.equal(P.circuitDeltaSummary({ matched: 0, untracked: 72, basis: 'none' }).short, 'no baseline');
+});
+
+test('the module takes circuit deltas from the pure helpers, with no zero default left', () => {
+  const m = moduleBlock();
+  assert.match(m, /circuitDeltaInfo\(/);
+  assert.match(m, /growingCircuits\(/);
+  assert.match(m, /circuitDeltaLabel\(/);
+  assert.match(m, /circuitDeltaSummary\(/);
+  assert.doesNotMatch(m, /prevCircMap/);
+  assert.doesNotMatch(m, /c\.ds > 0\.0005/);
+  assert.doesNotMatch(pureBlock(), /if \(!isNum\(c\.ds\)\) c\.ds = 0;/);
 });
