@@ -569,7 +569,8 @@ def vm_account(request, monkeypatch):
 
 
 @pytest.mark.parametrize("text", ["orrery-zero/tmp_cache/x", "<WORK>/tmp/f.json", "g++ (Ubuntu 13.2.0-23ubuntu4)",
-                                  "evalsets_root", "the runner is root-less", "<WORK>/external/0123456789abcdef/x.py"])
+                                  "evalsets_root", "the runner is root-less", "<WORK>/external/0123456789abcdef/x.py",
+                                  "runs-on: ubuntu-latest", "Root cause: Ubuntu 24.04"])
 def test_machine_literals_on_a_vm_keep_repo_paths_and_ordinary_words(vm_account, text):
     """Review: the temp dir and $HOME literals count only when not glued to a name; a stock account name (root,
     ubuntu, ...) is no user name to blank on."""
@@ -584,15 +585,33 @@ def test_machine_literals_on_a_vm_still_blank_real_paths(vm_account, text):
     assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
 
 
-@pytest.mark.parametrize("text", ["user nathanq not found", "user=nathanq@host", "NATHANQ: denied", "nathanq_cache",
-                                  _w("esc @@u002fnathanq@@u002fx"), "esc %255Cnathanq", "esc &#92;nathanq"])
-def test_a_user_name_is_caught_as_a_whole_word(local_user, text):
+@pytest.fixture(params=["USERNAME", "USER", "LOGNAME", "HOME"])
+def real_user(request, monkeypatch):
+    """The real local user name nathanq, from each of the variables the detector reads (HOME: its basename)."""
+    for k in ("USERNAME", "USERPROFILE", "HOME", "USER", "LOGNAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv(request.param, "/srv/people/" + USER if request.param == "HOME" else USER)
+    monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/qb-neutral-temp")
+
+
+@pytest.mark.parametrize("text", ["nathanq2", "xnathanq", "NATHANQ", "nathanq_x", "user nathanq not found",
+                                  "user=nathanq@host", _w("esc @@u002fnathanq@@u002fx"), "esc %255Cnathanq"])
+def test_the_real_user_name_is_caught_anywhere(real_user, text):
+    """Security review: the real user name is matched as a case-insensitive substring, glued forms included."""
     assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
 
 
-@pytest.mark.parametrize("text", ["xnathanq", "nathanqs", "9nathanq9"])
-def test_a_user_name_glued_inside_a_longer_word_is_not_the_user(local_user, text):
+@pytest.mark.parametrize("text", ["login as {u} failed", "user={u}@host", "id -u {u}"])
+def test_a_common_account_name_is_caught_as_a_whole_lowercase_word(vm_account, text):
+    assert ap.portable_value(text.replace("{u}", vm_account), Path("/w")) == ap.REDACTED_DIAGNOSTIC
+
+
+@pytest.mark.parametrize("text", ["proj/gpfs/x/y.py:3: error E1", "pkg/gpfs.cache/x/y.c: error"])
+def test_a_tail_that_matches_once_cut_is_blanked(local_user, text):
+    """The whole text names no local path, but its cut tail starts at a separator and reads as an absolute path."""
     assert ap.portable_value(text, Path("/w")) == text
+    assert ap.redacted_tail(text, len(text) - text.index("gpfs") + 1, Path("/w")) == ap.REDACTED_DIAGNOSTIC
+    assert ap.redacted_tail(text, 8, Path("/w")) == text[-8:]
 
 
 @pytest.mark.parametrize("path", ["/media/nathanq", "/run/media/nathanq", "/scratch/nathanq", "/data/nathanq/",

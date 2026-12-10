@@ -253,13 +253,18 @@ has not been checked.
       segment or close an expression, followed by a non-separator (a Unicode letter included);
     - a `file:` URL, percent-encoded `%5C`, `%2F` and `C%3A`, `~/` and `~name/`;
     - the literal values of `tempfile.gettempdir()`, `$HOME` and `$USERPROFILE` when not glued to a preceding name
-      character (`orrery-zero/tmp_cache` is not `/tmp`), and of `$USERNAME`, `$USER` and `$LOGNAME` as a whole word
-      (`_` and an escaped separator such as `\u002f` or `%5C` count as a boundary; `23ubuntu4` is not `ubuntu`); 3
-      characters or more, any case. Stock account names (`root`, `ubuntu`, `user`, `admin`, `runner`, `runneradmin`,
-      `vagrant`, `ec2-user`, `debian`, `pi`) are not used as a user name, since on a cloud VM or CI image they also
-      name a distro or a role in ordinary text (`g++ (Ubuntu 13.2.0-23ubuntu4)`, `evalsets_root`); paths under them
-      (their home directories) are still caught by the path rules. A `..` segment after a `<WORK>` label makes
-      the label count as an absolute path.
+      character (`orrery-zero/tmp_cache` is not `/tmp`), 3 characters or more, any case;
+    - the local user name (`$USERNAME`, `$USER`, `$LOGNAME` and the last component of `$HOME`, 3 characters or
+      more) anywhere in the text, any case, glued forms included (`nathanq2`, `xnathanq`, `nathanq_x`);
+    - a user name that is a stock account name (`root`, `ubuntu`, `user`, `admin`, `runner`, `runneradmin`,
+      `vagrant`, `ec2-user`, `debian`, `pi`) only as a whole lowercase word, `-` and `_` counted as part of a word:
+      on a cloud VM or CI image these also name a distro or a role in ordinary text, so `g++ (Ubuntu
+      13.2.0-23ubuntu4)`, `ubuntu-latest` and `evalsets_root` are kept while `user=ubuntu@host` is blanked, and the
+      account's home directory is caught by the path rules. Running as `root` therefore blanks every string with the
+      word `root` (dozens of the committed strings would be); the VM script runs as the login user.
+
+    A `..` segment after a `<WORK>` label makes the label count as an absolute path. A diagnostic tail is checked
+    again after it is cut, and blanked if the cut tail now reads as a path.
 
     Repo-relative paths that receipts record (`orrery/data_pipeline.py`, `orrery-zero/factory/data/x.json`,
     `orrery-zero/ops/run_status.py`, and this module's own `<WORK>/...` labels) are never touched. A guard test runs

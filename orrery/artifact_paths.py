@@ -151,16 +151,10 @@ _STATIC_LOCAL_PATH = (
 
 
 # Account names that VM, cloud and CI images ship with. They also name a distro or a role in ordinary text
-# ("g++ (Ubuntu 13.2.0-23ubuntu4)", "evalsets_root"), so they are not blanked on as a user name; a path under such an
-# account (its home directory, anything under the root account's home) is still caught by the path rules.
+# ("g++ (Ubuntu 13.2.0-23ubuntu4)", "evalsets_root", "ubuntu-latest"), so they count only as a whole lowercase word;
+# a path under such an account (its home directory) is caught by the path rules anyway.
 COMMON_ACCOUNT_NAMES = frozenset({"root", "ubuntu", "user", "admin", "runner", "runneradmin", "vagrant", "ec2-user",
                                   "debian", "pi"})
-
-
-# Where a user name may start: not after a letter or digit, except right after an escaped separator, which ends in
-# one (\u002f, \x2f, %2f, %255c, &#47; ...): an escaped separator before the name still names the user.
-_NAME_START = (r"(?:(?<![^\W_])|(?<=\\u002f)|(?<=\\u005c)|(?<=\\x2f)|(?<=\\x5c)|(?<=%2f)|(?<=%5c)|(?<=%252f)"
-               r"|(?<=%255c)|(?<=&#47;)|(?<=&#92;)|(?<=&#x2f;)|(?<=&#x5c;))")
 
 
 def _local_path_literals() -> list[str]:
@@ -174,29 +168,42 @@ def _local_path_literals() -> list[str]:
     return sorted(out, key=len, reverse=True)
 
 
+def _local_user_names() -> set[str]:
+    """$USERNAME, $USER, $LOGNAME and the basename of $HOME, as given."""
+    home = (os.environ.get("HOME") or "").strip().rstrip("\\/")
+    names = {os.environ.get("USERNAME"), os.environ.get("USER"), os.environ.get("LOGNAME"),
+             re.split(r"[\\/]", home)[-1] if home else None}
+    return {n.strip() for n in names if n and n.strip()}
+
+
 def _local_name_literals() -> list[str]:
-    """This machine's user name (at least 3 characters), unless it is a common account name."""
-    out: set[str] = set()
-    for v in (os.environ.get("USERNAME"), os.environ.get("USER"), os.environ.get("LOGNAME")):
-        v = (v or "").strip()
-        if len(v) >= 3 and v.casefold() not in COMMON_ACCOUNT_NAMES:
-            out.add(v)
-    return sorted(out, key=len, reverse=True)
+    """The real local user name (at least 3 characters, not a common account name): matched as a substring."""
+    return sorted((n for n in _local_user_names() if len(n) >= 3 and n.casefold() not in COMMON_ACCOUNT_NAMES),
+                  key=len, reverse=True)
+
+
+def _common_account_literals() -> list[str]:
+    """A local user name that is a common account name: matched only as a whole lowercase word."""
+    return sorted({n.casefold() for n in _local_user_names() if n.casefold() in COMMON_ACCOUNT_NAMES},
+                  key=len, reverse=True)
 
 
 def _local_literals() -> list[str]:
-    """Every literal the detector adds for this machine (paths first by length, then user names)."""
-    return _local_path_literals() + _local_name_literals()
+    """Every literal the detector adds for this machine (paths, user names, common account names)."""
+    return _local_path_literals() + _local_name_literals() + _common_account_literals()
 
 
 def local_path_pattern() -> re.Pattern[str]:
     """The fail-closed detector: anything that looks like a local path or names this machine's user.
 
-    A temp dir / home / profile literal counts only when it is not glued to a preceding name character (the lookbehind
-    of the static roots: orrery-zero/tmp_cache is not /tmp); a user name counts only as a whole word, with '_' read as a
-    boundary (nathanq_x is caught, 23ubuntu4 is not)."""
+    - A temp dir / home / profile literal counts when it is not glued to a preceding name character (the lookbehind of
+      the static roots: orrery-zero/tmp_cache is not /tmp).
+    - The real user name counts anywhere, any case, also glued (nathanq2, xnathanq, nathanq_x).
+    - A common account name (root, ubuntu, ...) counts only as a whole lowercase word, '-' and '_' included in a word
+      (user=ubuntu@host is caught; Ubuntu, 23ubuntu4, ubuntu-latest and evalsets_root are not)."""
     literals = "".join(rf"|(?<![A-Za-z0-9_.\-]){re.escape(v)}" for v in _local_path_literals())
-    literals += "".join(rf"|{_NAME_START}{re.escape(v)}(?![^\W_])" for v in _local_name_literals())
+    literals += "".join("|" + re.escape(v) for v in _local_name_literals())
+    literals += "".join(rf"|(?-i:(?<![\w-]){re.escape(v)}(?![\w-]))" for v in _common_account_literals())
     return re.compile(f"(?:{_STATIC_LOCAL_PATH}{literals})", re.IGNORECASE)
 
 
@@ -236,9 +243,12 @@ def _flags(text: str) -> bool:
 def redacted_tail(text: str | None, n: int, root: Path) -> str:
     """The last ``n`` characters of a diagnostic, redacted BEFORE slicing: the whole text is checked for local paths
     first (a cut could otherwise start inside a path, with the user name cut to ``athanq/AppData/...``, past what the
-    detector sees), and a blanked text stays blanked."""
+    detector sees), and a blanked text stays blanked. The cut tail is checked again and blanked if it now matches."""
     out = portable_text(text or "", root)
-    return out if out == REDACTED_DIAGNOSTIC else out[-n:]
+    if out == REDACTED_DIAGNOSTIC:
+        return out
+    tail = out[-n:]
+    return REDACTED_DIAGNOSTIC if _flags(tail) else tail
 
 
 def portable_value(value: Any, root: Path) -> Any:
