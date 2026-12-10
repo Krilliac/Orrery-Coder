@@ -69,6 +69,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--v4-raw", type=Path, required=True)
     p.add_argument("--v4-heldout", type=Path, nargs="*", default=[], help="held-out jsonl files")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--workers", type=int, default=1, help="processes for MinHash signatures (same index as 1; ~20 ms per row)")
+    p.add_argument("--dedup-file", type=Path, help="dedup_sha1.bin kept outside --v4-raw (default: <v4-raw>/dedup_sha1.bin)")
+    p = sub.add_parser("rebuild-v4-digests", help="recompute dedup_sha1.bin from the sha1 field of a split v4 corpus")
+    p.add_argument("--split-dir", type=Path, required=True, help="the train/ directory holding <lang>.jsonl")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--verify-every", type=int, default=20)
+    p.add_argument("--strict", action="store_true", help="fail on any stored-vs-recomputed digest mismatch")
     p = sub.add_parser("freeze-evals")
     p.add_argument("--registry", type=Path, default=CONFIG_DIR / "eval_registry.json")
     p.add_argument("--out", type=Path, required=True)
@@ -213,8 +220,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not a.v4_heldout:
                 print("warning: no --v4-heldout files: the index will have no held-out protection and `run` will refuse it",
                       file=sys.stderr)
-            m = build_v4_index(a.v4_raw, a.out, a.v4_heldout, log=print)
+            m = build_v4_index(a.v4_raw, a.out, a.v4_heldout, log=print, dedup_path=a.dedup_file, workers=a.workers)
             print(f"v4 index: {m['rows']} rows, sha256 {m['v4_index_sha256']}")
+        elif a.cmd == "rebuild-v4-digests":
+            from .v4_digests import rebuild_v4_digests
+            st = rebuild_v4_digests(a.split_dir, a.out, verify_every=a.verify_every, strict=a.strict, log=print)
+            print(f"{st['digests']} digests for {st['rows']} rows; verified {st['verified']}, "
+                  f"mismatched {st['mismatched']} (examples {st['mismatch_examples']}), skipped {st['skipped_redacted']} redacted; {a.out}")
         elif a.cmd == "freeze-evals":
             fr = freeze_evals(a.registry, a.out)
             print(f"eval freeze {fr['eval_freeze_sha256']} ({len(fr['entries'])} files)")

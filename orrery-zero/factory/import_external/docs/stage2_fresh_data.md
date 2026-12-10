@@ -82,3 +82,23 @@ changed.)
    `config/mix_caps.json` (shared with tldr). `mix_caps.json` was not edited.
 5. The canary set of a source without Python (the docs source, tldr) now gets its own date canaries in its first language, so
    its canary set changed (tldr passes).
+
+## Rebuilding the v4 digests and index on this machine (2026-12-10)
+
+No `dedup_sha1.bin` survives anywhere, but `fetch_multilang_corpus` stores `sha1 = dedup_digest(raw_text).hex()` in every
+corpus row, and the same 20 bytes were appended to `dedup_sha1.bin`. The split corpus
+(`split_ml_v4/<gen>/train/<lang>.jsonl`) keeps that field, so:
+
+```
+python -m import_external rebuild-v4-digests --split-dir <split_ml_v4/gen>/train --out <scratch>/dedup_sha1.bin
+python -m import_external build-v4-index --v4-raw <split_ml_v4/gen>/train --v4-heldout <gen>/heldout/heldout_clean.jsonl \
+    --dedup-file <scratch>/dedup_sha1.bin --out <scratch>/v4idx
+```
+
+`--dedup-file` (new) lets the corpus stay read-only: nothing is written under it. The digest count equals the row count (the check
+`build_v4_index` enforces): 4,962,051 digests for 4,962,051 train rows. Order across languages differs from the original append
+order, which does not matter (the digests are sorted and de-duplicated). **Not fully verified:** recomputing
+`dedup_digest(text)` agrees with the stored value for only about half of the sampled rows (119,780 agree, 114,908 do not, among
+rows without redaction tokens), so the text of the other rows changed after the digest was taken (cause not established). The
+stored values are the original-time digests; the current texts are covered by the k2 (normalised-text) and k3 indexes that
+`build_v4_index` derives from the text itself. The heldout side is `heldout_clean.jsonl` (15,178 documents).
