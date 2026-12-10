@@ -25,9 +25,24 @@ class PathBlocklistGate(Gate):
 
     def __init__(self, extra: tuple[tuple[str, str], ...] = ()):
         self.extra = tuple((re.compile(rx, re.I), reason) for rx, reason in extra)
+        self._spec_blocklist: dict[tuple[tuple[str, str, str], ...], tuple[tuple[str, Any, str], ...]] = {}
+
+    def _compiled_blocklist(self, spec: Any) -> tuple[tuple[str, Any, str], ...]:
+        """The source's ``decon_blocklist`` (recent-code sources), compiled once per distinct list."""
+        raw = getattr(spec, "decon_blocklist", ())
+        if not raw:
+            return ()
+        got = self._spec_blocklist.get(raw)
+        if got is None:
+            got = tuple((name, re.compile(rx, re.I), scope) for name, rx, scope in raw)
+            self._spec_blocklist[raw] = got
+        return got
 
     def check(self, row: Row, ctx: RunContext) -> GateResult:
         p = (row.path or "").replace("\\", "/")
+        for name, rx, scope in self._compiled_blocklist(ctx.spec):
+            if (scope != "path" and rx.search((row.repo or "").replace("\\", "/"))) or (scope != "repo" and rx.search(p)):
+                return self.drop(f"decon_blocklist:{name}")
         if row.upstream.get("blocked_reason"):
             return self.drop(str(row.upstream["blocked_reason"]))
         if row.upstream.get("is_vendor") is True or _VENDOR.search(p):
