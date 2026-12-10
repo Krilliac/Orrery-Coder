@@ -712,6 +712,12 @@ def extract_snapshot(
                         "p95_delta": round(float(torch.quantile(ndelta, 0.95).item()), 4),
                         "mean_cos": round(float(gate_up_cos.mean().item()), 4),
                         "pos_cos_pct": round(float((gate_up_cos > 0.1).float().mean().item() * 100.0), 2),
+                        # Optional (additive): per-stage mean row/column L2 norms of the three SwiGLU projections.
+                        # The viewer scales its gate/up/down ribs by them and falls back to a neutral structural
+                        # rendering for snapshots extracted before these fields existed.
+                        "gate_norm_mean": round(float(g_n.mean().item()), 4),
+                        "up_norm_mean": round(float(u_n.mean().item()), 4),
+                        "down_norm_mean": round(float(d_n.mean().item()), 4),
                         "hist": [int(c) for c in hist_counts.tolist()],
                         "hist_range": [round(float(hist_edges[0]), 3), round(float(hist_edges[-1]), 3)],
                     },
