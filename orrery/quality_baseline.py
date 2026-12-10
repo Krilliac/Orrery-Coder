@@ -83,7 +83,7 @@ import run_multilang_eval as RM  # noqa: E402
 import snr as SNR  # noqa: E402
 from import_external import decon as DECON  # noqa: E402
 from orrery import formats  # noqa: E402
-from orrery.artifact_paths import portable_path, portable_value  # noqa: E402
+from orrery.artifact_paths import REDACTED_DIAGNOSTIC, portable_path, portable_value  # noqa: E402
 from orrery.bpb import bpb as bits_per_byte  # noqa: E402
 from orrery.document_prompts import (  # noqa: E402
     document_prompt_body,
@@ -1030,7 +1030,7 @@ def run_controls(problems_by_suite: dict[str, list[Problem]], settings: ExecSett
                                 + [(p.exec_lang, p.negative_program) for p in problems], settings, trusted=True)
         canon_res, neg_res = results[: len(canon)], results[len(canon):]
         failed = [{"id": p.pid, "status": r.status, "via": p.canonical_via,
-                   "stderr_tail": portable_value(r.stderr_tail[-300:], REPO_ROOT)}
+                   "stderr_tail": redacted_tail(r.stderr_tail, 300)}
                   for p, r in zip(canon, canon_res, strict=True) if not r.passed]
         via: dict[str, int] = {}
         for p in canon:
@@ -1153,8 +1153,11 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
             if rep["rep4"] is not None:
                 rep_values.append(rep["rep4"])
             immediate_eos += int(g["ended_by"] == "eos" and len(g["new_ids"]) == 1)
+            stderr_tail = redacted_tail(res.stderr_tail, 400)
             row.update(completion_used=used, program_sha256=sha256_bytes(program.encode("utf-8")), **rep,
-                       exec_seconds=round(res.seconds, 3), stderr_tail=res.stderr_tail[-400:])
+                       exec_seconds=round(res.seconds, 3), stderr_tail=stderr_tail)
+            if stderr_tail == REDACTED_DIAGNOSTIC:
+                row["redacted_fields"] = ["stderr_tail"]
             if p.parse_mode == "python" and p.candidate_source is not None:
                 ok = python_parses(p.candidate_source(g["text"]))
                 parse_n += 1
@@ -1229,10 +1232,19 @@ def portable_sample_row(row: dict[str, Any]) -> dict[str, Any]:
     as for the receipt). Text fields that had to be redacted are listed; the token ids are kept, so the model's text is
     still recoverable with the checkpoint's tokenizer."""
     out = portable_value(row, REPO_ROOT)
-    redacted = sorted(k for k, v in row.items() if isinstance(v, str) and out.get(k) != v)
+    redacted = sorted({k for k, v in row.items() if isinstance(v, str) and out.get(k) != v}
+                      | set(row.get("redacted_fields") or ()))
     if redacted:
         out["redacted_fields"] = redacted
     return out
+
+
+def redacted_tail(text: Optional[str], n: int) -> str:
+    """The last ``n`` characters of an executor diagnostic, redacted BEFORE slicing: the whole tail is checked for local
+    paths first (a cut could otherwise start inside a path, with the user name cut to ``athanq/AppData/...``, past
+    what the detector sees), and a blanked tail stays blanked."""
+    out = portable_value(text or "", REPO_ROOT)
+    return out if out == REDACTED_DIAGNOSTIC else out[-n:]
 
 
 def gold_items(suite: str, problems: Sequence[Problem]) -> list[Any]:
@@ -1982,7 +1994,11 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
         try:
             path, meta = resolve_suite_dataset(name, evalsets_root=args.evalsets_root, public_manifest=args.public_eval_manifest)
         except BaselineError as exc:
-            suite_meta[name] = {"status": "UNMEASURED", "reason": portable_value(str(exc), REPO_ROOT)}
+            reason = portable_value(str(exc), REPO_ROOT)
+            if reason == REDACTED_DIAGNOSTIC:  # keep what happened; the redacted detail named a local path
+                reason = (f"{name}: dataset missing or failed its freeze check ({type(exc).__name__}; the detail named "
+                          "a local path and was redacted)")
+            suite_meta[name] = {"status": "UNMEASURED", "reason": reason}
             print(f"suite {name}: UNMEASURED ({exc})", flush=True)
             continue
         problems = load_suite(name, path, limit=args.suite_limit[name])
@@ -2058,11 +2074,13 @@ def assign_labels(checkpoints: Sequence[Path], identities: Sequence[dict[str, An
 
 def unavailable_suites(receipt: dict[str, Any]) -> list[str]:
     """Requested suites that produced no measurement: the dataset was missing or failed its freeze check (any run), or
-    the suite was UNMEASURED for a missing toolchain although execution was permitted."""
+    the suite was UNMEASURED, or some of its samples were skipped, for a missing toolchain although execution was
+    permitted."""
     out = {k for k, v in (receipt.get("eval_datasets") or {}).items() if v.get("status") == "UNMEASURED"}
     executing = (receipt.get("settings") or {}).get("execution_backend") not in (None, "none")
     if executing:
-        out |= {k for k, v in ((receipt.get("pass_at_1") or {}).get("suites") or {}).items() if v.get("status") != "ok"}
+        out |= {k for k, v in ((receipt.get("pass_at_1") or {}).get("suites") or {}).items()
+                if v.get("status") != "ok" or v.get("toolchain_skipped")}
         out |= {k for k, v in (receipt.get("controls") or {}).items()
                 if isinstance(v, dict) and v.get("status") not in (None, "ok")}
     return sorted(out)

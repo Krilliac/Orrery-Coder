@@ -92,40 +92,44 @@ on the VM is still native execution, so the run is started with `--allow-unsandb
 `--execution-environment disposable-gcp-vm`. `orrery-zero/ops/quality_baseline_vm.sh` does the whole recipe. It only
 reads the repository (bytecode caching is off; the venv, caches and outputs live outside the checkout).
 
-1. **Pack the inputs on the source machine** (Linux, macOS or Git Bash on Windows). The run reads the public eval
-   export, the anchor, the files of the eval registry's `scratch` and `work` roots (the gold-span contract freezes the
-   whole registry, so every registered file must be present), and the checkpoints:
+0. **Create a throwaway VM with no credentials** and delete it after the run. Model-generated code runs natively on
+   it, so it must have no service account and no API scopes, for example
+   `gcloud compute instances create qb-run --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud
+   --machine-type=<type> --no-service-account --no-scopes`, and afterwards
+   `gcloud compute instances delete qb-run` once the receipts are copied off.
+1. **Pack the inputs on the source machine** (Linux, macOS or Git Bash on Windows). Only what the run reads is copied:
+   the eval registry's `evalsets`, `scratch` and `work` files (the gold-span contract freezes the whole registry, so
+   every registered file must be present) plus the export's `manifest.json`, the anchor's two files, and per checkpoint
+   `config.json`, `model*.safetensors` (and `model.safetensors.index.json`), `tokenizer*`, `generation_config.json`,
+   `special_tokens_map.json`, `*.py` and a sibling `stage_receipt.json`. Dotfiles (`.env`, ...) are never copied.
 
    ```
-   EVALSETS=<public eval export> ANCHOR=<ANCHOR_DIR> SCRATCH=<coder scratch tree> WORK=<work root> \
-   CHECKPOINTS="<run-a>/hf <run-b>/hf" [TRAINING_MANIFEST=<SHARDS>/manifest.json] \
-       orrery-zero/ops/quality_baseline_vm.sh pack bundle.tar
+   EVALSETS=<public eval export> ANCHOR=<ANCHOR_DIR> SCRATCH=<coder scratch tree> WORK=<work root>    [TRAINING_MANIFEST=<SHARDS>/manifest.json]        orrery-zero/ops/quality_baseline_vm.sh pack bundle.tar <run-a>/hf [<run-b>/hf ...]
    ```
 
-   Only the files the registry lists are copied from `SCRATCH` (its `scratch` entries) and `WORK` (its `work` entries,
-   `orrery-zero/eval_cache/...`). Each checkpoint goes to `checkpoints/<parent dir name>/<dir name>`, with a
-   `stage_receipt.json` beside it if there is one, so its label is unchanged.
-2. **Copy the repository and the bundle to the VM**, for example `gcloud compute scp bundle.tar <vm>:~` and a
+   Each checkpoint goes to `checkpoints/<parent dir name>/<dir name>`, so its label is unchanged. Its identity block
+   hashes only the copied files, so a checkpoint dir with extra files (a README, optimizer state) shows a different
+   file list on the VM; the weights fingerprint is the same.
+2. **Copy the repository and the bundle to the VM**, for example `gcloud compute scp bundle.tar qb-run:~` and a
    `git clone` (or `git archive`) of the commit to evaluate. The receipt records the commit and whether the tree is dirty.
-3. **Set up and run on a fresh Ubuntu VM** (22.04 or 24.04; needs `sudo` and network for the packages):
+3. **Set up and run** (Ubuntu 22.04 or 24.04; needs `sudo` and network for the packages):
 
    ```
-   orrery-zero/ops/quality_baseline_vm.sh all ~/bundle.tar ~/qb_out --full
+   ORRERY_QB_DISPOSABLE_VM=1 orrery-zero/ops/quality_baseline_vm.sh all ~/bundle.tar ~/qb_out --full
    ```
 
-   `all` is `setup`, then extracting the bundle next to the tarball, then `run <bundle dir> <out dir> [args...]`; the
-   steps can also be called one at a time. `run` sets `ORRERY_PUBLIC_EVAL_ROOT=<bundle>/evalsets`,
+   `run` and `all` refuse to start unless `ORRERY_QB_DISPOSABLE_VM=1` is set. `all` is `setup`, then extracting the
+   bundle into a new `mktemp -d` directory outside the checkout, then `run <bundle dir> <out dir> [args...]`; the steps
+   can also be called one at a time. `run` sets `ORRERY_PUBLIC_EVAL_ROOT=<bundle>/evalsets`,
    `ORRERY_EVAL_SCRATCH_ROOT=<bundle>/scratch`, `ORRERY_EVAL_WORK_ROOT` and `ORRERY_WORK_ROOT` to `<bundle>/work`
    (so the gold-span contract can freeze the registry) and `CUDA_VISIBLE_DEVICES=-1` unless it is set, and calls:
 
    ```
-   python -m orrery.quality_baseline run --checkpoints <bundle>/checkpoints/*/* --anchor <bundle>/anchor \
-       --out-dir <OUT> --evalsets-root <bundle>/evalsets --allow-unsandboxed-exec \
-       --execution-environment disposable-gcp-vm --threads $(nproc) [--training-manifest <bundle>/training_manifest.json] \
-       [args...]
+   python -m orrery.quality_baseline run --checkpoints <bundle>/checkpoints/*/* --anchor <bundle>/anchor        --out-dir <OUT> --evalsets-root <bundle>/evalsets --allow-unsandboxed-exec        --execution-environment disposable-gcp-vm --threads $(nproc) [--training-manifest <bundle>/training_manifest.json]        [args...]
    ```
 
    It exits with the runner's code (3 for an infrastructure error, 4 for a requested suite that was not measured).
+4. **Copy the receipts off and delete the VM.**
 
 `setup` installs, on Debian or Ubuntu:
 
@@ -147,7 +151,7 @@ target framework is taken from the major version, and the restored project templ
 was checked by reading `executors.detect_toolchains`; the script has been syntax-checked and its `pack` step run on
 Windows (Git Bash), but `setup` and `run` have not been run on a Linux machine yet.
 
-Before the full run, check that `orrery-zero/ops/quality_baseline_vm.sh run <bundle> <out> --parts controls` reports
+Before the full run, check that `ORRERY_QB_DISPOSABLE_VM=1 orrery-zero/ops/quality_baseline_vm.sh run <bundle> <out> --parts controls` reports
 `result: passed` for every suite (and `partial` for MultiPL-E). A toolchain that is missing shows up there as
 `UNMEASURED` with the probe's reason, and the run exits 4. The first C# control runs `dotnet restore` once for the
 cached template. The template has no package references, but whether that restore needs network access on a fresh VM
@@ -222,21 +226,28 @@ has not been checked.
     - repetition: `rep4 = 1 - distinct/total` token 4-grams; a sample is repetitive at `rep4 >= 0.5` with at least 32 tokens.
     - the dataset's registry id, sha256, revision and selected problem ids.
   - `samples.jsonl` keeps every prompt id list, the generated ids, the raw text, the part of the completion used and the
-    program's sha256. Every row goes through `artifact_paths.portable_value`, like the receipt, and a text field in
-    which a local path was replaced (usually an executor `stderr_tail`) is listed in `redacted_fields`. Only the path
-    itself is replaced, by its `portable_path` label (`<WORK>/...` under the repository, else
-    `<WORK>/external/<16 hex digits of its sha256>/<file name>`); the rest of the message (an assertion, a compiler
-    error, a traceback's line numbers) is kept. Paths are recognised anywhere in a string: a `file://` URL, any Windows
-    drive or UNC path (a space continues an unquoted path when the next word reaches another separator, so
-    `C:\Program Files\x\y.py` is one path), a quoted absolute POSIX path, and an unquoted POSIX path under `/tmp`,
-    `/var`, `/srv`, `/opt`, `/mnt`, `/home`, `/Users`, `/root`, `/private`, `/run`, `/media`, `tempfile.gettempdir()`,
-    `$TMPDIR` or `$HOME`. The redaction fails closed: if the result still holds anything that looks like a local path
-    (a drive letter, a UNC prefix, a quoted `/`, `/home/`, `/Users/` or `/root/` anywhere, `file:`, or one of those
-    roots), the whole string is replaced by `<local diagnostic redacted>`, as before. A space inside the last component
-    of an unquoted path cannot be told from prose, so `C:\dir\My File.txt` keeps ` File.txt` (the drive and directories
-    are replaced). Every other
-    `portable_value` user (the likelihood report, the multilang and E1 receipts, the ladder and corpus receipts) gets the
-    same rule. The token ids are never redacted, so the model's text can still be decoded from them.
+    program's sha256. Every row goes through `artifact_paths.portable_value`, like the receipt, and a text field that
+    was blanked (usually an executor `stderr_tail`) is listed in `redacted_fields`. The token ids are never redacted,
+    so the model's text can still be decoded from them.
+  - **Redaction is whole-string and fails closed.** A string that is one path token (no whitespace, no `": "`) becomes
+    its `portable_path` label (`<WORK>/...` under the repository, else `<WORK>/external/<16 hex digits>/<file name>`),
+    and the label is checked again. Any other string in which the detector finds a local path becomes
+    `<local diagnostic redacted>` as a whole. The detector over-matches on purpose: a drive letter anywhere (`C:\`,
+    `-IC:\`, `/FoC:\`, and a drive-relative path: a drive letter, a colon and a directory name), `\\?\`, UNC
+    `\\server\` and `//server/`, a `home`, `Users` or `root` directory between two separators (any case, either
+    separator), profile folders (`AppData`, `OneDrive...`, `Desktop`,
+    `Documents`, `Downloads`), `/tmp`, `/var`, `/srv`, `/opt`, `/mnt`, `/media`, `/Volumes`, `/private`, `/run`,
+    `/scratch`, `/data` and `/workspace` anywhere, any other absolute POSIX path that starts a word, a quoted `/`,
+    `file:`, percent-encoded `%5C`, `%2F` and `C%3A`, `~/` and `~name/`, and the literal values of
+    `tempfile.gettempdir()`, `$HOME`, `$USERPROFILE`, `$USERNAME`, `$USER` and `$LOGNAME` (3 characters or more, any
+    case). A string over 4,096 characters that contains a separator is blanked without being parsed. `Path` objects
+    and bytes are redacted as text, and sets become lists. Executor stderr is redacted before it is cut to its tail,
+    so a cut can never start inside a path. Every other `portable_value` user (the likelihood report, the multilang and
+    E1 receipts, the ladder and corpus receipts) gets the same rule.
+  - **The trade-off:** a diagnostic that mentions a local path loses all of its text (the assertion or compiler error
+    with it), and the runner keeps no raw copy: neither the receipt nor `samples.jsonl` holds the unredacted stderr. To
+    see why a sample failed, rebuild its program from `samples.jsonl` (the prompt and the completion used) and run it
+    locally. A requested suite whose dataset error was blanked keeps a path-free summary as its `reason`.
 - **Gold-span BPB.** The likelihood of the reference completion, scored with `likelihood_code_eval`. Items over the window
   are excluded and counted, never truncated. MultiPL-E has no reference solutions, so it is `UNMEASURED` there. The block
   reuses the likelihood eval's own checks:
@@ -294,7 +305,8 @@ has not been checked.
   at all was comparable (`comparable: 0`, for example receipts with no measured part in common).
 - Exit codes: `run` exits 3 when any execution (model sample or control) ended in an infrastructure error, else 4 when
   a requested suite was not measured (`suites_unavailable`: its dataset was missing or failed its freeze check, or, with
-  execution permitted, its toolchain was missing); `compare` exits 2 as above; otherwise 0.
+  execution permitted, its toolchain was missing or some of its samples were skipped for a missing toolchain);
+  `compare` exits 2 as above; otherwise 0.
 - Anchor BPB is not the trainer's `val_bpb`. The local and cloud validation slices are separate series with different
   contents (TRAINING.md §6.3). The anchor is a third fixed slice that every checkpoint is scored on.
 - Before you decide between two candidates, measure replay variability on the hardware you will use (`--replay 3`), then

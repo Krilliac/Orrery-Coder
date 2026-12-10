@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Quality baseline on a disposable Linux VM (docs/EVALUATION.md, "Running on a disposable Linux VM").
 #
-#   pack   (source machine: Linux, macOS or Git Bash on Windows) collect everything the run reads into one tarball:
+#   pack   (source machine: Linux, macOS or Git Bash on Windows) copy only what the run reads into one tarball:
 #            EVALSETS=<public eval export>  ANCHOR=<anchor dir>  SCRATCH=<coder scratch tree>  WORK=<work root>
-#            CHECKPOINTS="<ckpt/hf> [<ckpt/hf> ...]"  [TRAINING_MANIFEST=<shard manifest.json>]
-#            orrery-zero/ops/quality_baseline_vm.sh pack <bundle.tar>
+#            [TRAINING_MANIFEST=<shard manifest.json>]
+#            orrery-zero/ops/quality_baseline_vm.sh pack <bundle.tar> <ckpt/hf> [<ckpt/hf> ...]
+#          Copied: the eval registry's evalsets / scratch / work files (plus the export's manifest.json), the anchor's
+#          two files, and per checkpoint config.json, model*.safetensors (+ index), tokenizer*, generation_config.json,
+#          special_tokens_map.json, *.py and a sibling stage_receipt.json. Never a dotfile (.env, ...).
 #   setup  (fresh Ubuntu VM, needs sudo and network) install the toolchains and a CPU-only venv
-#   run    (VM) read an extracted bundle (<bundle dir> is the "bundle" directory) and write receipts to <out dir>
-#            orrery-zero/ops/quality_baseline_vm.sh run <bundle dir> <out dir> [extra quality_baseline run args...]
-#   all    (VM) setup, extract <bundle.tar> next to it, then run: all <bundle.tar> <out dir> [extra args...]
+#   run    (VM) read an extracted bundle (<bundle dir> is the "bundle" directory) and write receipts to <out dir>;
+#          refuses unless ORRERY_QB_DISPOSABLE_VM=1 (generated code runs natively, unsandboxed):
+#            ORRERY_QB_DISPOSABLE_VM=1 orrery-zero/ops/quality_baseline_vm.sh run <bundle dir> <out dir> [args...]
+#   all    (VM) setup, extract <bundle.tar> into a fresh mktemp directory, then run: all <bundle.tar> <out dir> [args]
 #
 # The repository is only read: no file is written under it (bytecode caching is off, the venv, caches and outputs live
 # outside it). Every command fails the script (set -euo pipefail). The run itself exits non-zero when an execution hit an
@@ -33,37 +37,51 @@ for e in reg["entries"]:
 PY
 }
 
+copy_file() {  # copy_file <src> <dest>: a regular, non-dot file only
+    case "$(basename "$1")" in .*) die "refusing to pack a dotfile: $1" ;; esac
+    [ -f "$1" ] || die "missing: $1"
+    mkdir -p "$(dirname "$2")"
+    cp "$1" "$2"
+}
+
 cmd_pack() {
-    local tarball="${1:?usage: pack <bundle.tar>}"
-    need EVALSETS; need ANCHOR; need SCRATCH; need WORK; need CHECKPOINTS
+    local tarball="${1:?usage: pack <bundle.tar> <ckpt/hf> [<ckpt/hf> ...]}"
+    shift
+    [ "$#" -gt 0 ] || die "usage: pack <bundle.tar> <ckpt/hf> [<ckpt/hf> ...]"
+    need EVALSETS; need ANCHOR; need SCRATCH; need WORK
     command -v "${PYTHON:-python3}" >/dev/null 2>&1 || PYTHON=python
     STAGE="$(mktemp -d)"
     trap 'rm -rf "${STAGE:-}"' EXIT
     local stage="$STAGE"
-    mkdir -p "$stage/bundle/scratch" "$stage/bundle/work" "$stage/bundle/checkpoints"
-    cp -R "$EVALSETS" "$stage/bundle/evalsets"
-    cp -R "$ANCHOR" "$stage/bundle/anchor"
-    local rel
-    for root in scratch work; do
-        local src
-        if [ "$root" = scratch ]; then src="$SCRATCH"; else src="$WORK"; fi
+    mkdir -p "$stage/bundle/checkpoints"
+    local rel root src
+    for root in evalsets scratch work; do
+        case "$root" in evalsets) src="$EVALSETS" ;; scratch) src="$SCRATCH" ;; *) src="$WORK" ;; esac
         while IFS= read -r rel; do
             rel="${rel%$'\r'}"
-            [ -f "$src/$rel" ] || die "$root file missing: $rel (under $root root)"
-            mkdir -p "$stage/bundle/$root/$(dirname "$rel")"
-            cp "$src/$rel" "$stage/bundle/$root/$rel"
+            copy_file "$src/$rel" "$stage/bundle/$root/$rel"
         done < <(registry_files "$root")
     done
-    local ckpt name
-    for ckpt in $CHECKPOINTS; do
+    copy_file "$EVALSETS/manifest.json" "$stage/bundle/evalsets/manifest.json"
+    copy_file "$ANCHOR/anchor_manifest.json" "$stage/bundle/anchor/anchor_manifest.json"
+    copy_file "$ANCHOR/anchor_docs.jsonl" "$stage/bundle/anchor/anchor_docs.jsonl"
+    local ckpt name dest f base
+    for ckpt in "$@"; do
         ckpt="${ckpt%/}"
         name="$(basename "$(dirname "$ckpt")")"
         [ -f "$ckpt/config.json" ] || die "not an HF checkpoint dir: $ckpt"
         [ ! -e "$stage/bundle/checkpoints/$name" ] || die "two checkpoints share the parent name $name"
-        mkdir -p "$stage/bundle/checkpoints/$name"
-        cp -R "$ckpt" "$stage/bundle/checkpoints/$name/$(basename "$ckpt")"
+        dest="$stage/bundle/checkpoints/$name/$(basename "$ckpt")"
+        for f in "$ckpt"/*; do
+            base="$(basename "$f")"
+            case "$base" in
+                config.json|model*.safetensors|model.safetensors.index.json|tokenizer*|generation_config.json\
+                |special_tokens_map.json|*.py) [ -f "$f" ] && copy_file "$f" "$dest/$base" ;;
+            esac
+        done
+        [ -n "$(ls "$dest"/*.safetensors 2>/dev/null)" ] || die "no safetensors weights in $ckpt"
         if [ -f "$(dirname "$ckpt")/stage_receipt.json" ]; then
-            cp "$(dirname "$ckpt")/stage_receipt.json" "$stage/bundle/checkpoints/$name/"
+            copy_file "$(dirname "$ckpt")/stage_receipt.json" "$stage/bundle/checkpoints/$name/stage_receipt.json"
         fi
     done
     if [ -n "${TRAINING_MANIFEST:-}" ]; then
@@ -106,6 +124,8 @@ cmd_setup() {
 cmd_run() {
     local bundle="${1:?usage: run <bundle dir> <out dir> [args...]}" out="${2:?usage: run <bundle dir> <out dir> [args...]}"
     shift 2
+    [ "${ORRERY_QB_DISPOSABLE_VM:-}" = 1 ] || die "run executes model-generated code natively: only on a disposable VM \
+created with --no-service-account --no-scopes, and only with ORRERY_QB_DISPOSABLE_VM=1 set"
     bundle="$(cd "$bundle" && pwd)"
     [ -x "$VENV/bin/python" ] || die "no venv at $VENV: run setup first"
     [ -d "$bundle/evalsets" ] && [ -f "$bundle/anchor/anchor_manifest.json" ] || die "$bundle is not an unpacked bundle"
@@ -135,9 +155,11 @@ cmd_run() {
 cmd_all() {
     local tarball="${1:?usage: all <bundle.tar> <out dir> [args...]}" out="${2:?usage: all <bundle.tar> <out dir> [args...]}"
     shift 2
+    [ "${ORRERY_QB_DISPOSABLE_VM:-}" = 1 ] || die "set ORRERY_QB_DISPOSABLE_VM=1 (see run)"
     cmd_setup
     local dest
-    dest="$(dirname "$(realpath "$tarball")")"
+    dest="$(mktemp -d)"
+    case "$(realpath "$dest")/" in "$(realpath "$REPO")"/*) die "mktemp gave a directory inside the checkout: $dest" ;; esac
     tar -C "$dest" -xf - < "$tarball"
     cmd_run "$dest/bundle" "$out" "$@"
 }
@@ -147,5 +169,5 @@ case "${1:-}" in
     setup) shift; cmd_setup "$@" ;;
     run) shift; cmd_run "$@" ;;
     all) shift; cmd_all "$@" ;;
-    *) sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,22p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

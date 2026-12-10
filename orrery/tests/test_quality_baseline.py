@@ -723,7 +723,8 @@ def test_harness_failures_in_model_samples_make_the_suite_invalid_and_not_compar
     suite = bad["pass_at_1"]["suites"]["humaneval_plus"]
     assert bad["controls"]["humaneval_plus"]["result"] == "passed" and suite["controls"] == "passed"
     assert suite[field] == 2 and suite["valid"] is False and status.split("_")[0] in suite["validity_reason"]
-    assert code == (QB.EXIT_INFRA if status == "infra_error" else 0)
+    assert code == (QB.EXIT_INFRA if status == "infra_error" else QB.EXIT_INCOMPLETE)
+    assert bad["suites_unavailable"] == ([] if status == "infra_error" else ["humaneval_plus"])
     files = {d: str(tmp_path / d / "run-0.baseline.json") for d in ("ok1", "ok2", "bad")}
     assert QB.cli(["compare", "--receipts", files["ok1"], files["ok2"]]) == 0
     assert QB.cli(["compare", "--receipts", files["ok1"], files["bad"], "--out", str(tmp_path / "c.json")]) == QB.EXIT_REFUSED
@@ -738,7 +739,7 @@ def test_harness_failures_in_model_samples_make_the_suite_invalid_and_not_compar
 
 def test_a_missing_suite_fails_the_run_and_keeps_a_path_free_reason(tmp_path, ckpt):
     """Cycle 2 #3: a requested suite whose dataset is missing (or fails its freeze check) exits non-zero; the receipt
-    keeps the reason, with the path replaced rather than the whole message."""
+    keeps a reason; a detail that named a local path is redacted as a whole and replaced by a path-free summary."""
     _evalsets(tmp_path, rows=HE_ROWS[:1])
     committed = tmp_path / "committed_public_eval_manifest.json"
     missing = tmp_path / "no-such-evalsets"
@@ -750,7 +751,7 @@ def test_a_missing_suite_fails_the_run_and_keeps_a_path_free_reason(tmp_path, ck
     assert entry["status"] == "UNMEASURED" and entry["valid"] is False
     assert r["eval_datasets"]["humaneval_plus"]["status"] == "UNMEASURED"
     reason = entry["reason"]
-    assert reason and "redacted" not in reason and "<WORK>/external/" in reason
+    assert reason.startswith("humaneval_plus: dataset missing or failed its freeze check")
     assert str(tmp_path) not in text and str(tmp_path).replace("\\", "/") not in text
     assert str(tmp_path).replace("\\", "\\\\") not in text
 
@@ -803,3 +804,21 @@ def test_anchor_id_depends_on_document_content_and_order_only(tmp_path, tok_dir)
     assert [d["source_line"] for d in a["doc_sources"]] != [d["source_line"] for d in b["doc_sources"]]
     row = json.loads((tmp_path / "a1" / QB.ANCHOR_DOCS).read_text(encoding="utf-8").splitlines()[0])
     assert "source_file" not in row and "source_line" not in row
+
+
+def test_stderr_is_redacted_before_it_is_cut(monkeypatch):
+    """Cycle 3: a tail cut from a diagnostic can start inside a path (``athanq<sep>AppData...``), past anything that marks
+    it as a path; the whole tail is redacted first and only then cut, and a blanked tail stays blanked."""
+    from orrery import artifact_paths as ap
+
+    monkeypatch.setenv("USERNAME", "someone-else")
+    monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/qb-neutral-temp")
+    sep = chr(92)
+    tb = ("Traceback (most recent call last):\n  File \"C:" + sep + "Users" + sep + "nathanq" + sep + "proj" + sep
+          + "tmpab12" + sep + "main.py\", line 3, in <module>\n    assert f(1) == 2\nAssertionError\n")
+    cut = tb[tb.index("athanq"):]
+    assert ap.portable_value(cut, QB.REPO_ROOT) == cut  # the cut alone names the user, yet looks like no path
+    assert QB.redacted_tail(tb, len(cut)) == QB.REDACTED_DIAGNOSTIC
+    assert QB.redacted_tail(tb, 5) == QB.REDACTED_DIAGNOSTIC
+    assert QB.redacted_tail("AssertionError: assert f(1) == 2", 14) == "assert f(1) == 2"[-14:]
+    assert QB.redacted_tail(None, 10) == ""

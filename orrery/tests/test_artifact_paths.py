@@ -232,83 +232,184 @@ def test_site_keeps_two_levels_up_outside_publish_orrery(tmp_path, monkeypatch, 
     assert ap.resolve_work_root(fake, outside=outside_value) == fake.parent.parent
 
 
-# --------------------------------------------------------------------------- portable_value: paths inside free text
+# --------------------------------------------------------------------------- portable_value: fail-closed redaction
 
-@pytest.mark.parametrize("text,kept", [
-    ('Traceback:\n  File "C:\\Users\\me\\AppData\\Local\\Temp\\x\\main.py", line 3\nAssertionError: assert f(1) == 2',
-     ["Traceback:", ", line 3\nAssertionError: assert f(1) == 2", "/main.py"]),
-    ("C:\\Temp\\orrery_ml_cpp_ab\\main.cpp:3:5: error: expected ';'", [":3:5: error: expected ';'", "/main.cpp"]),
-    ("/tmp/orrery_ml_cpp_ab/main.cpp:3:5: error: x", [":3:5: error: x", "/main.cpp"]),
-    ("cannot open /var/lib/app/data.json: denied", ["cannot open ", ": denied", "/data.json"]),
-    ("see /srv/a/b.txt and /opt/tool/bin/t and /mnt/d/x", ["see ", " and "]),
-    ("No such file or directory: '/home/me/proj/reg.json'", ["No such file or directory: '", "/reg.json'"]),
-    ("No such file or directory: 'C:\\\\Users\\\\me\\\\reg.json'", ["No such file or directory: '", "/reg.json'"]),
-    ('cd "/data/some dir/x" && ls', ['cd "', '" && ls']),
-    ("see \\\\server\\share\\dir\\f.txt now", ["see ", " now"]),
-])
-def test_portable_value_replaces_only_the_path_inside_text(text, kept):
-    """Cycle 2 #6: the path segment becomes a label and the message around it (an assertion, a compiler error)
-    survives; no absolute local path is left."""
-    out = ap.portable_value(text, Path("/nonexistent-root") if os.name != "nt" else Path("Z:/nonexistent-root"))
-    assert "redacted" not in out and "<WORK>/external/" in out
-    for piece in kept:
-        assert piece in out
-    for local in ("C:\\", "C:/", "/tmp/", "/var/", "/srv/", "/opt/", "/mnt/", "/home/", "/data/some", "\\\\server",
-                  "Users"):
-        assert local not in out, (local, out)
+B = chr(92)
+USER = "nathanq"
 
 
-def test_portable_value_covers_the_temp_dir_and_home(monkeypatch):
-    monkeypatch.setenv("HOME", "/data/users/me")
-    monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/scratch/tmp-me")
-    out = ap.portable_value("failed: /data/users/me/proj/x.py and /scratch/tmp-me/run1/y.log (exit 1)", Path("/w"))
-    assert out.startswith("failed: <WORK>/external/") and out.endswith("/y.log (exit 1)")
-    assert "/data/users" not in out and "/scratch/" not in out
+def _w(text: str) -> str:
+    """Probe text is written with markers, so this file holds no home-path-shaped line (test_publication_security)."""
+    return text.replace("@@", B).replace("{U}", "Users").replace("{u}", "users").replace("{H}", "home")
 
 
-def test_portable_value_leaves_text_without_local_paths_alone():
-    for text in ("x/tmp/y and https://h/tmp/z", "a / b", "echo $HOME", "ratio 3/4", "path.split('.')"):
+# Every input of the cycle-3 adversarial probes (adv.py, adv2.py, adv3.py, trunc.py). Each holds a local path, a user
+# name or a profile folder; none of it may survive.
+ADVERSARIAL = [_w(t) for t in [
+    "C:@@Users@@nathanq@@proj@@x.py",
+    "error at C:@@Users@@nathanq@@proj@@x.py line 3",
+    "error at C:@@Users@@Jane nathanq: permission denied",
+    "cwd C:@@Users@@Jane nathanq",
+    "open C:@@Users@@o'nathanq@@x.py failed",
+    "open \"C:@@Users@@o'nathanq@@x.py\" failed",
+    "mixed C:@@Users/nathanq@@x/y.py here",
+    "long @@@@?@@C:@@Users@@nathanq@@x.py here",
+    "unc @@@@server@@share@@nathanq@@x.py here",
+    "unc fwd //server/share/nathanq/x.py here",
+    "url file:///C:/{U}/nathanq/x.py here",
+    "url file://localhost/C:/{U}/nathanq/x.py here",
+    "url file:/C:/{U}/nathanq/x.py here",
+    "url file://server/share/nathanq/x.py here",
+    "url file:///{H}/nathanq/x.py here",
+    "pct C%3A%5CUsers%5Cnathanq%5Cx.py here",
+    "pct file:///C%3A/{U}/nathanq/x here",
+    "pct %2Fhome%2Fnathanq%2Fx here",
+    "json C:@@@@@@@@Users@@@@@@@@nathanq@@@@@@@@x.py here",
+    "json C:@@@@Users@@@@nathanq@@@@x.py here",
+    "bytes b'C:@@@@Users@@@@nathanq@@@@x.py'",
+    "bytes b'/{H}/nathanq/x'",
+    "short C:@@PROGRA~1@@nathanq@@x here",
+    "short C:@@Users@@NATHAN~1@@AppData@@x here",
+    "wsl /mnt/c/{U}/nathanq/x here",
+    "mac /private/var/folders/ab/cd/T/nathanq here",
+    "tilde ~/x here and ~nathanq/x",
+    "flag -I/media/nathanq/disk/include here",
+    "flag -I/{H}/nathanq/include here",
+    "flag /IC:@@Users@@nathanq@@inc here",
+    "flag -IC:@@Users@@nathanq@@inc here",
+    "flag /FoC:@@Users@@nathanq@@x.obj here",
+    "flag -L/tmp/nathanq/lib here",
+    "scratch /scratch/nathanq/run/x.py here",
+    "data /data/nathanq/x.py here",
+    "work /workspace/nathanq/x.py here",
+    "vol /Volumes/nathanq-ssd/x.py here",
+    "lower /{u}/nathanq/x.py here",
+    "/srv/job failed: C:@@Users@@nathanq@@secret.txt",
+    "/tmp/build: user nathanq denied",
+    "C:@@job: see /{H}/nathanq/x and more",
+    "@@@@srv@@share@@x: see C:@@Users@@nathanq@@y",
+    "user nathanq not found",
+    "C:Users@@nathanq@@x drive-relative",
+    "wsl unc @@@@wsl$@@Ubuntu@@home@@nathanq@@x here",
+    "wsl unc @@@@wsl.localhost@@Ubuntu@@home@@nathanq@@x here",
+    "py File \"/{H}/nathanq/x.py\", line 3",
+    "tb File '/opt/x/y.py', line 3",
+    "media /media/nathanq/disk/x",
+    "run /run/media/nathanq/disk/x",
+    "colon /tmp/x.py:3:5: error",
+    "envpath PATH=/usr/bin:/{H}/nathanq/bin",
+    "D:@@sonder-eco@@wt@@x@@y.py here",
+    "/nathanq-only-one-comp here",
+    "x\u00a0C:@@Users@@nathanq@@x nbsp",
+    "tabC:@@Users@@nathanq@@x glued",
+    "C:@@Users@@nathanq@@x\nsecond line",
+    "first\n/{H}/nathanq/x",
+    "pathlib WindowsPath('C:/{U}/nathanq/x')",
+    "pathlib PosixPath('/{H}/nathanq/x')",
+    "1C:@@Users@@nathanq@@x digit-glued",
+    "_C:@@Users@@nathanq@@x underscore",
+    "zip archive.zip!C:@@Users@@nathanq",
+    "user=nathanq@host",
+    # adv2.py
+    "C:@@Users@@Jane Doe@@AppData@@x.py failed",
+    "C:@@Users@@Mary Jane Doe@@AppData@@x.py failed",
+    "C:@@Users@@nathan@@OneDrive - Contoso Ltd@@Documents@@x.py failed",
+    "C:@@Program Files (x86)@@Microsoft Visual Studio@@2022@@cl.exe failed",
+    "/{H}/nathan/My Documents/x y/z.py failed",
+    "error /{U}/Mary Jane Doe/x.py failed",
+    "error /{H}/nathan/a b c/x.py failed",
+    "error in C:@@Users@@nathan@@a,b@@x.py",
+    "error in C:@@Users@@nathan;x@@x.py",
+    "error in /{H}/nathan/[draft]/x.py",
+    "error in /tmp/nathan (copy)/x.py",
+    # adv3.py
+    "err: C:@@Users@@Mary Jane Doe@@AppData@@x.py failed",
+    "err: C:@@Users@@nathan@@OneDrive - Contoso Ltd@@Documents@@x.py failed",
+    "err: C:@@Program Files (x86)@@Microsoft Visual Studio@@2022@@cl.exe failed",
+    "err: C:@@Users@@Jane Doe (Admin)@@x.py failed",
+    "err: /{U}/Jane Doe (Admin)/x.py failed",
+    "err: /{H}/nathan/OneDrive - Contoso Ltd/x.py failed",
+    "/usr/bin/bash: line 1: C:@@Users@@nathan@@x.exe: command not found",
+    "C:@@msys64@@usr@@bin@@sh: /c/{U}/nathan/x: not found",
+    # trunc.py: a traceback tail that starts inside the user name, and an executor-truncated tail
+    'athanq@@AppData@@Local@@Temp@@tmpab12@@main.py", line 3, in <module>\n    assert f(1) == 2\nAssertionError\n',
+    'nathanq@@AppData@@Local@@Temp@@tmpab12@@main.py", line 3, in <module>\n    assert f(1) == 2\nAssertionError\n',
+    "[...truncated 9000 bytes...]\nme/nathanq/proj/x.py:3: error",
+]]
+FORBIDDEN = ("nathan", "athanq", "Jane", "Doe", "Contoso", "OneDrive", "AppData", "Users", "users", "C:", "D:", "c/",
+             "/home", "/tmp", "/opt", "/srv", "/mnt", "/media", "/run", "/private", "/scratch", "/data", "/workspace",
+             "/Volumes", "server", "wsl", "Program Files", "~", "%5C", "%2F", "file:")
+# Inputs whose only local part is the user's name: caught by the $USERNAME literal, never by shape.
+NAME_ONLY = {"user nathanq not found", "user=nathanq@host", "[...truncated 9000 bytes...]\nme/nathanq/proj/x.py:3: error"}
+
+
+@pytest.fixture
+def local_user(monkeypatch):
+    """A machine whose user is ``nathanq``: the probes' user name, with a temp dir and home outside the probes."""
+    monkeypatch.setenv("USERNAME", USER)
+    for k in ("USERPROFILE", "HOME", "USER", "LOGNAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/qb-neutral-temp")
+
+
+def _root() -> Path:
+    return Path("Z:/nonexistent-root") if os.name == "nt" else Path("/nonexistent-root")
+
+
+def _survivors(out: str) -> list[str]:
+    text = re.sub(r"<WORK>/external/[0-9a-f]{16}/", "", out)
+    return [f for f in FORBIDDEN if f in text]
+
+
+@pytest.mark.parametrize("text", ADVERSARIAL)
+def test_no_user_name_drive_or_root_survives(local_user, text):
+    """Cycle-3 adversarial probes: whatever the shape (spaces, quotes, mixed separators, UNC, \\\\?\\, file:// and
+    percent-encoded URLs, compiler flags glued to a path, a tail cut inside a path), the output holds no user name,
+    no drive and no local root: the string is blanked as a whole or, for a single path token, labelled."""
+    out = ap.portable_value(text, _root())
+    assert not _survivors(out), (text, out)
+    assert out == ap.REDACTED_DIAGNOSTIC or out.startswith("<WORK>/external/")
+
+
+@pytest.mark.parametrize("text", [t for t in ADVERSARIAL if t not in NAME_ONLY])
+def test_the_static_detector_needs_no_machine_literal(monkeypatch, text):
+    """Every input that carries a path is caught by shape alone, with no user name or home to match."""
+    for k in ("USERNAME", "USERPROFILE", "HOME", "USER", "LOGNAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/qb-neutral-temp")
+    out = ap.portable_value(text, _root())
+    assert out == ap.REDACTED_DIAGNOSTIC or (out.startswith("<WORK>/external/") and not _survivors(out)), (text, out)
+
+
+def test_paths_bytes_sets_and_colliding_keys(local_user):
+    from pathlib import PurePosixPath
+
+    root = _root()
+    assert ap.portable_value(Path(_w("C:/{U}/nathanq/x")), root).startswith("<WORK>/external/")
+    assert ap.portable_value(PurePosixPath(_w("/{H}/nathanq/x")), root).startswith("<WORK>/external/")
+    assert not _survivors(ap.portable_value(_w("C:@@Users@@nathanq").encode(), root))
+    assert ap.portable_value(_w("err C:@@{U}@@nathanq@@x ").encode() + b"\xff", root) == ap.REDACTED_DIAGNOSTIC
+    (only,) = ap.portable_value({_w("C:/{U}/nathanq/x")}, root)
+    assert only.startswith("<WORK>/external/") and not _survivors(only)
+    nested = ap.portable_value({_w("C:@@Users@@nathanq@@k"): [[_w("err /{H}/nathanq/x")], {"/tmp/a b": 1}]}, root)
+    assert not _survivors(json.dumps(nested))
+    collide = ap.portable_value({_w("a 'C:@@x"): 3, _w("b 'C:@@y"): 4, 'c "/x': 5}, root)
+    assert sorted(collide.values()) == [3, 4, 5] and not _survivors(json.dumps(collide))
+
+
+def test_long_diagnostics_with_a_separator_are_blanked_unparsed():
+    long_path = "x " + "a/" * 3000
+    assert ap.portable_value(long_path, Path("/w")) == ap.REDACTED_DIAGNOSTIC
+    assert ap.portable_value("C:" + B + "a" * 100_000, Path("/w")) == ap.REDACTED_DIAGNOSTIC
+    plain = "word " * 2000
+    assert ap.portable_value(plain, Path("/w")) == plain
+
+
+def test_text_without_local_paths_is_kept(local_user):
+    for text in ("a / b", "echo $HOME", "ratio 3/4", "see https://example.com/x for details",
+                 "Mbpp/2 failed: AssertionError", "eos/file_sep", ""):
         assert ap.portable_value(text, Path("/w")) == text
     root = Path("Z:/w") if os.name == "nt" else Path("/w")
     assert ap.portable_value({"p": str(root / "sub" / "f.json")}, root) == {"p": "<WORK>/sub/f.json"}
-
-
-# Inputs the segment-only redaction alone used to leak (each one fails without the fixes and the backstop): the
-# forbidden pieces are the parts of the local path that must not survive.
-LEAKY_TEXTS = [
-    pytest.param("run failed: C:\\Program Files\\Orrery Tools\\bin\\run.py: exit 1",
-                 ["Program Files", "Orrery Tools", "Tools\\bin", "bin\\run"], id="windows-path-with-spaces"),
-    pytest.param("loaded file:///C:/Users/me/proj/x.py and file:///tmp/build/y.py",
-                 ["file:", "C:/", "Users", "/tmp/"], id="file-url"),
-    pytest.param("copy to \\\\fs01\\team share\\proj\\a.py failed", ["fs01", "team share", "share\\proj"], id="unc"),
-    pytest.param("open failed: //home/x/proj/a.py (joined twice) at line 3", ["/home/", "home/x"], id="home-mid-line"),
-    pytest.param('Traceback (most recent call last):\n  File "/tmp/pytest-7/t/main.py", line 3, in <module>\n'
-                 "OSError: cannot read /tmp/orrery run/data.json: denied",
-                 ["/tmp/", "orrery run", "run/data.json"], id="tmp-path-in-traceback"),
-]
-
-
-def _absolute_path_left(out: str) -> bool:
-    return ap._local_path_left(out) or re.search(r"[A-Za-z]:[\\/]|\\\\|(?<![\w.~<>-])/(?:tmp|home|Users)\b", out) is not None
-
-
-@pytest.mark.parametrize("text,forbidden", LEAKY_TEXTS)
-def test_no_absolute_path_survives_portable_value(text, forbidden):
-    """Security review of cycle 2 #6: unquoted Windows paths with spaces, file:// URLs, UNC paths, /home in the middle
-    of a line and temp paths in a traceback are replaced (or the string is blanked); no absolute path survives."""
-    out = ap.portable_value(text, Path("Z:/nonexistent-root") if os.name == "nt" else Path("/nonexistent-root"))
-    assert not _absolute_path_left(out), out
-    for piece in forbidden:
-        assert piece not in out, (piece, out)
-
-
-@pytest.mark.parametrize("text,forbidden", LEAKY_TEXTS)
-def test_the_backstop_blanks_what_the_segment_redaction_misses(monkeypatch, text, forbidden):
-    """Fail closed: with the segment redaction disabled, the old detector still blanks the whole string."""
-    monkeypatch.setattr(ap, "redact_embedded_paths", lambda t, root: t)
-    assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
-
-
-def test_quoted_slash_and_relative_home_paths_are_blanked_as_before():
-    for text in ("path.split('/') and '/a'", "cp build/home/me/out.txt failed"):
-        assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
+    # a single path token is labelled, but a label that still names a local root is blanked too
+    assert ap.portable_value(str(root / "tmp" / "f.json"), root) == ap.REDACTED_DIAGNOSTIC
