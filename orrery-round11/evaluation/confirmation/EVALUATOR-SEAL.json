@@ -1,9 +1,0 @@
-{
-  "files": {
-    "common.py": "e5a950122aa4279282630e0f133822244e38fdbd03ea1337e65f5a1c1f6a940a",
-    "evaluate.py": "6049b62560a2fad88223d329f720261e98c281d1128fa08ebf24d97310bdf7fc",
-    "audit.py": "f21b57c96ee95302ef19ec557230fec795d3fcb8f97772dd64b2556c8b896c95"
-  },
-  "primary_evaluator_sha256": "705d1184cc709037efceade5a248664d2106186479d74f26c052b9905822c1aa",
-  "scoring_changes": "Fixture relocation and denominator counts only."
-}

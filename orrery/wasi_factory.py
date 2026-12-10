@@ -48,7 +48,7 @@ from orrery.workspace_tools import WorkspaceTools
 REPO_ROOT = Path(__file__).resolve().parent.parent
 R12_CORPUS_DIR = REPO_ROOT / "orrery-round12" / "corpus"
 R13_BUILD_PATH = REPO_ROOT / "orrery-round13" / "data" / "build_r13_datasets.py"
-_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
 SCRATCH_EVAL_DIR = _SCRATCH_DIR / "eval"
 
 CHAT_MARKER_RE = re.compile(

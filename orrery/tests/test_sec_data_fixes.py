@@ -172,8 +172,11 @@ def test_h6_ledger_save_is_atomic(harvest, tmp_path, monkeypatch):
 
 @pytest.fixture(scope="module")
 def decon():
-    from orrery.wasi_factory import OrreryZeroDecontaminator
+    from orrery.wasi_factory import OrreryZeroDecontaminator, default_required_eval_files
 
+    missing = [p for p in default_required_eval_files() if not p.is_file()]
+    if missing:
+        pytest.skip(f"{len(missing)} required eval files missing (set ORRERY_EVAL_SCRATCH_ROOT); first: {missing[0]}")
     return OrreryZeroDecontaminator()
 
 

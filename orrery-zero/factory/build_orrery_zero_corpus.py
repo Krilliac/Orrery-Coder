@@ -39,7 +39,7 @@ import warnings
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
 WASM_SITE = _SCRATCH_DIR / "eval" / "wasm" / "runtime-env" / "Lib" / "site-packages"
 DEFAULT_WASI_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
 SCRATCH_DATA = _SCRATCH_DIR / "data"

@@ -37,7 +37,7 @@ from orrery.train_lm import (
 
 CODE_VOCAB_SIZE = 32_768
 CODE_NUM_SPECIAL_TOKENS = 40
-_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
 DEFAULT_RELEASE_004_TRAIN = _SCRATCH_DIR / "data" / "foundation-03" / "release-004" / "train_documents.jsonl"
 DEFAULT_RELEASE_004_DEV = _SCRATCH_DIR / "data" / "foundation-03" / "release-004" / "dev_documents.jsonl"
 DEFAULT_CPT_V2_TRAIN = _SCRATCH_DIR / "data" / "cpt-v2" / "train_documents.jsonl"

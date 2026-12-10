@@ -10,11 +10,14 @@ import hashlib
 import json
 import re
 from pathlib import Path
+import warnings
+
+from orrery.artifact_paths import default_work_root
 import os
 
-WORK = Path(os.environ.get("ORRERY_WORK_DIR") or (Path.home() / "orrery-work"))
+WORK = default_work_root()  # ORRERY_WORK_ROOT, or the publish-orrery layout; raises when neither resolves
 REPO = WORK / "publish-orrery" / "repository"
-_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
 SCRATCH_DATA = _SCRATCH_DIR / "data"
 WASI_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
 
@@ -237,6 +240,13 @@ class ExclusionRegistry:
         self.historical_python_expressions: set[str] = set()
         self.source_manifests_checked: list[str] = []
         self._load()
+        if not self.source_manifests_checked:
+            warnings.warn(
+                f"ExclusionRegistry found none of the historical exclusion manifests under {WORK}; "
+                "no historical exclusions are loaded. Set ORRERY_WORK_ROOT to the workspace that holds them.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def _add_code(self, code: str):
         try:

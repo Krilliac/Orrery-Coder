@@ -41,7 +41,7 @@ from orrery.document_prompts import (  # noqa: E402
     shuffled_document_id,
 )
 
-_SCRATCH_DIR = Path(os.environ.get("ORRERY_SCRATCH_DIR") or (Path.home() / "orrery-scratch"))
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
 DEFAULT_WASI_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
 DEFAULT_HUMANEVAL_PATH = _SCRATCH_DIR / "data" / "raw" / "humaneval.jsonl"
 DEFAULT_MBPP_CACHE_PATH = WORK_ROOT / "orrery-zero" / "eval_cache" / "mbpp_sanitized_test.jsonl"

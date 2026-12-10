@@ -1,5 +1,7 @@
 # Unopened confirmation set
 
+> **Archival note.** The evaluator scripts that used to live here (`evaluate.py`, `audit.py`, `prepare*.py`, `common.py`) were removed because they depended on earlier rounds that are no longer in the tree. They remain in git history up to and including commit `8057802`. This directory keeps the frozen data and result files that the decontamination tooling reads; the commands below are historical.
+
 This separate set is reserved for a single confirmation after a later optimization has been selected. No model has been evaluated on it. It contains six configuration facts in two new synthetic project scopes, two missing settings, two literal Python repair tasks and two working controls. Direct-answer cases are absent from this smaller set.
 
 The reserved function families are `interleave_strings_with_tail` and `transpose_rectangular_rows`. The root received those names before any second optimization. Neither name appears in the first quality round's admitted train/dev function metadata. The setting fields also have zero exact overlap with that round's train/dev field metadata. Common language and Python primitives may recur.

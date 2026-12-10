@@ -38,7 +38,7 @@ from orrery.artifact_paths import resolve_work_root  # noqa: E402
 
 WORK = resolve_work_root(REPO, outside=REPO.parent.parent)
 
-REMOTE_BASE = os.environ.get("ORRERY_NODE1_WORKSPACE") or r"C:\orrery-node1"
+REMOTE_BASE = os.environ.get("ORRERY_NODE1_WORK_DIR") or r"C:\orrery-node1"
 REMOTE_ROOT = REMOTE_BASE + r"\orrery-zero-node"
 REMOTE_R13 = REMOTE_BASE + r"\orrery-round13-node"
 REMOTE_R12 = REMOTE_BASE + r"\orrery-round12-node"
@@ -922,7 +922,7 @@ if (-not (Test-Path '{REMOTE_ROOT}\tokenizer\tokenizer.json') -and (Test-Path '{
         worker_py.write_text(build_remote_worker_source(), encoding="utf-8", newline="\n")
         scp_to_node([worker_py], REMOTE_ROOT)
 
-    # Ensure pytest is reachable on Node1 without mutating the Node1 venv\venv (stage pure-Python pytest deps outside REPO if needed)
+    # Ensure pytest is reachable on Node1 without mutating the Node1 venv (stage pure-Python pytest deps outside REPO if needed)
     has_pytest = run_remote_ps(rf"""
 $env:PYTHONPATH = '{REMOTE_ROOT};{REMOTE_ROOT}\_pytest_deps'
 $ErrorActionPreference = 'Continue'

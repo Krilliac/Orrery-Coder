@@ -153,13 +153,27 @@ of how the concepts relate.
 | [`orrery-zero/`](orrery-zero/PHASE1-RESULTS.md) | The from-scratch track: [`ops/`](orrery-zero/ops/README.md) (viewers, exporter, relay tools), [`hf_cloud/`](orrery-zero/hf_cloud/SETUP.md) (HF Jobs trainer and launcher), `factory/` (corpus builders, decontamination audits, tokenizer tools), `ladder/` (ablation runner), `eval/` (evaluation harnesses, quantisation gate), [`tooluse/`](orrery-zero/tooluse/README.md), [`exec_isolation/`](orrery-zero/exec_isolation/README.md) | current |
 | [`docs/`](docs/) | This documentation, the [speed-up and HF playbook](docs/SPEEDUP-AND-HF-PLAYBOOK.md), [update-aware reasoning](docs/UPDATE-AWARE-REASONING.md), media, and [`research/`](docs/research/README.md) | current; `research/` is historical |
 | `checkpoints/` | Configs, tokenizers and weight manifests of the earlier released checkpoints | historical releases |
-| `orrery-round11/`, `orrery-round12/`, `orrery-round13/` | Only the frozen evaluation sets, decontamination helpers and ablation baseline that the live decontamination and ablation code reads | data for live tooling |
+| `orrery-round11/`, `orrery-round12/`, `orrery-round13/` | Only the frozen evaluation data, decontamination helpers and ablation baseline that the live decontamination and ablation code reads (the round-11 evaluator scripts were removed) | data for live tooling |
 | `chat.py`, `fetch_weights.py` | Chat CLI and release downloader for the earlier checkpoints | current for those checkpoints |
 | `tests/` | Root tests for the downloader and `trust_remote_code` opt-in | current |
 | [`notices/`](notices/) | Third-party licences and attributions | current |
 
 Run directories (checkpoints, logs, snapshots, launch scripts of the live run) are kept outside the
 repository; the tools take them as `--run-dir` or `$ORRERY_RUN_DIR`.
+
+### Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `ORRERY_RUN_DIR` | Live run directory (checkpoints, logs, snapshots) |
+| `ORRERY_REPO_ROOT` | Repository root, when a tool is run from outside the checkout |
+| `ORRERY_WORK_ROOT` | External workspace that holds corpora, `runs/` and historical exclusion manifests (must exist; no silent fallback) |
+| `ORRERY_EVAL_SCRATCH_ROOT` | Directory holding the `eval/` and `data/` trees of the coder scratch workspace (WASI runtime, public benchmark exports). Defaults to `~/orrery-scratch`; decontaminator tests skip when the required eval files are missing |
+| `ORRERY_WASI_RUNTIME` | WASI Python runtime directory (default `$ORRERY_EVAL_SCRATCH_ROOT/eval/wasm/runtime`) |
+| `ORRERY_REAL_TOKENIZER_JSON` | Optional real `tok32k_v1` tokenizer for one GGUF export test |
+| `ORRERY_NODE1_WORK_DIR`, `ORRERY_NODE1_PYTHON` | Node1 workspace and Python used by `orrery-zero/node1/run_node1_zero_ablation.py` |
+
+See also [`orrery-zero/ops/README.md`](orrery-zero/ops/README.md) for the ops variables.
 
 ## Working with the source
 
@@ -196,7 +210,7 @@ tests skip on the CPU. The viewer tests also need `node`.
 | [docs/research/](docs/research/README.md) | Research notes: historical snapshot predating `zero-core-1b-gqa` |
 | [EVALUATION.md](EVALUATION.md), [HARDWARE.md](HARDWARE.md), [PRECISION.md](PRECISION.md), [DATA_SOURCES.md](DATA_SOURCES.md) | Earlier released checkpoints: evaluations, resource use, INT4 inference, data sources |
 | [FOUNDATION_PROVENANCE.md](FOUNDATION_PROVENANCE.md) | Data provenance of the foundation / 3B-family track |
-| Project history | Earlier experimental rounds were removed from the tree; they remain in git history before commit `8057802` |
+| Project history | Earlier experimental rounds were removed from the tree; they remain in git history up to and including commit `8057802` |
 
 ---
 
@@ -207,7 +221,7 @@ separate from `zero-core-1b-gqa` and use a different tokenizer, data lineage and
 
 **Project history.** Earlier experimental rounds (the Round 11 to 13 dense-1B reports and
 Orrery-Delta / Orrery-v3 experiments, repair and training rounds, and release manifests) were
-removed from the tree. They remain in git history before commit `8057802`.
+removed from the tree. They remain in git history up to and including commit `8057802`.
 
 The released checkpoints are small, experimental native PyTorch coding checkpoints, published for
 reproducible inference and further research. They generate code and structured tool actions, but their
