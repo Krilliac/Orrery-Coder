@@ -1,7 +1,0 @@
-# Matched anchor representation follow-up
-
-The short-anchor policy frequently produced syntactically valid edit actions whose source text was ambiguous. This follow-up was proposed after observing the five native development results. It is separate from the primary round, and cannot reopen its checkpoint selection or confirmation.
-
-Use the same verified source repairs, source identities, starting round-06 adapter, tools, controls, learning rate, seed, ordinary token loss and 512 updates per arm. Both arms get identical histories. The short arm predicts the original unique short edit. The line arm predicts a source-changing edit aligned to whole lines, extending context only when needed for a unique match. Exclude an example from both arms if either answer exceeds the generation or context budget. Freeze both final adapters before exporting the new 24 repair / 4 working-control inputs. Run the start and both arms with one greedy and three sampled proposals on the RTX, with identical sampling settings. Evaluate validity and actual assertion passes separately. Higher action validity alone cannot promote an adapter.
-
-The new confirmation set is chosen by source-family hash, with no selection by previous model outputs or patch-grammar coverage. No new model is chosen or trained using its outcomes. Stop this round after this comparison and the previously queued independent diagnostics.

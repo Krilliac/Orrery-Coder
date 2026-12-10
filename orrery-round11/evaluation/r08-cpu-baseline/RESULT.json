@@ -1,13 +1,13 @@
 {
   "complete": true,
   "model_identity": {
-    "model": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\repair-round06\\base-release",
+    "model": "<run-dir>\\repair-round06\\base-release",
     "model_sha256": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84",
     "model_files_sha256": {
       "model.safetensors": "45a30f84a1ca9146c81aa566f9f41b0435487a283234157b8b8c5ddc51646d84"
     },
     "config_sha256": "92003c256e0c62895d8d5e4a43df58d1a3d5f9f9e18977bd83e69c828c9e3cb1",
-    "adapter": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\anchor-pair\\line\\trained\\ordinary-512\\repair-adapter.safetensors",
+    "adapter": "<run-dir>\\training-round08\\rtx\\anchor-pair\\line\\trained\\ordinary-512\\repair-adapter.safetensors",
     "adapter_sha256": "4bf0a6efe9880401d3958306efb839a88c6256c60f65de23f1832dd9d08f9d4a",
     "device": "cpu",
     "dtype": "float32",

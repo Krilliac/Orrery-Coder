@@ -43,6 +43,7 @@ def _materialise(tmp_path, monkeypatch, skip: str = ""):
     roots = {"repo": tmp_path / "repo", "scratch": tmp_path / "scratch", "evalsets": tmp_path / "pub",
              "work": tmp_path / "work"}
     monkeypatch.setenv("ORRERY_REPO_ROOT", str(roots["repo"]))
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path))  # exclusion registry: an existing, empty workspace
     monkeypatch.setenv("ORRERY_EVAL_WORK_ROOT", str(roots["work"]))
     monkeypatch.setenv("ORRERY_EVAL_SCRATCH_ROOT", str(roots["scratch"]))
     monkeypatch.setenv("ORRERY_PUBLIC_EVAL_ROOT", str(roots["evalsets"]))

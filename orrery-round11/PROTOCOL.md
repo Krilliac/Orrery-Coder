@@ -1,9 +1,0 @@
-# Dense growth and training
-
-This run starts with a dense 537,997,312-parameter checkpoint and the selected round-eight coding adapter. It aims to improve strict model-generated tool calls, correct answers with real source evidence and working code repairs. The target includes 14 of 14 grounded answers, four researched abstentions, four genuine repairs and preservation of the working controls. The previous final now serves as a regression set. Independent project questions and executable repairs were prepared separately for a new test.
-
-Expand all 20 SwiGLU intermediate dimensions from 4,096 to 9,216. Each new gate/up pair initially reproduces an old activation. Distribute its original output weight across its copies with fractions that sum to one. The dense model then has 1,009,856,512 distinct weight entries. At initialization the duplicate features intentionally reproduce the smaller model's function. New independent optimizer updates and held-out evaluation are required to show what the additional capacity learned.
-
-The workstation trains strict tool-using and coding adapters and then performs training and evaluation on the physical 1B model. Node1 trains a compatible feed-forward update against the inherited features and checks a physically widened block. Staged model contributions are composed in parameter space. The machines do not share VRAM or a synchronized optimizer.
-
-The quality experiment evaluates at most three settings with development selection. The enlarged-capacity trial uses a bounded training pass and development-set checks before the selected model sees the independent final. Preserve the prior checkpoint whenever the new model falls short. Allow up to 100 minutes overall for this round, stop each experiment at its declared step budget, and stop a failing infrastructure route after two repeated failures. An elapsed run or a larger file alone is not a training-quality claim.

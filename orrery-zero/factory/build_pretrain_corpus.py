@@ -41,7 +41,8 @@ from orrery.data_pipeline import (
 )
 from orrery.train_lm import legacy_tokenizer_problems
 
-DEFAULT_FOUNDATION_R004 = Path(r"D:\CodexScratch\orrery-coder-20261201\data\foundation-03\release-004")
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
+DEFAULT_FOUNDATION_R004 = _SCRATCH_DIR / "data" / "foundation-03" / "release-004"
 # The CPT corpus has no built-in location: pass --cpt-dir (or ORRERY_CPT_V2_DIR), or opt out with --no-cpt.
 CPT_V2_DIR_ENV = "ORRERY_CPT_V2_DIR"
 

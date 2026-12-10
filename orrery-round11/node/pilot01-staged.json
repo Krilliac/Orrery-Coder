@@ -1,6 +1,0 @@
-{
-  "worker.py": "ccf1d05c9e94e7749a2a83f51854db846fb109ddd7bb6db16346002654caca0c",
-  "pilot01-data.json": "e1a5c9e9cbe9d45580f98795251ac4e10a8708c2da6842be78249d4a65c1d609",
-  "probe.py": "9498d56b106e0155538012742f09f72a7faebfea09567a95d4ebba75f6b099be",
-  "parent.safetensors": "4bf0a6efe9880401d3958306efb839a88c6256c60f65de23f1832dd9d08f9d4a"
-}

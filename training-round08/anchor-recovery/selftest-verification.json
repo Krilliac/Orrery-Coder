@@ -1,9 +1,0 @@
-{
-  "one_site_unique_reconstruction_checks": 11,
-  "overlaps_included": true,
-  "utf8_and_deletion": true,
-  "max4_per_edit": true,
-  "global_max8_verified_unique_variants": true,
-  "workspace_tools_verified": true,
-  "actual_files_untouched": true
-}

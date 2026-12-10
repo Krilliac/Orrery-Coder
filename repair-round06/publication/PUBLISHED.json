@@ -1,9 +1,0 @@
-{
-  "private": true,
-  "branch": "experiments/repair-preferences-06",
-  "commit": "0e13aa25304415d6069f5f98b9de734e008fe9ef",
-  "parent_commit": "e0e3f1cd90f5178e36218ce8b9dbe71bc4e8364c",
-  "main_unchanged": "05c97e289ea0bc2f67ad52534b1249820b186d94",
-  "verified_blobs": 38,
-  "package_sha256": "2fbc30be9cbbdd199cd244e57265976d7a05897b21bfc8da94c7632ad978c588"
-}

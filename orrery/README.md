@@ -36,7 +36,7 @@ Every architectural default in `Orrery` was selected through controlled, equal-c
      2. *Contrastive Delta Output Head (`DeltaOutputHead`):* Causal context-copy pointer, orthogonal mutation gate `alpha_t`, and copy-suppression when mutating (`alpha_t > 0.5`).
      3. *Host-RAM Product-Key Micro-Memory + `EpisodicVault`:* `256 × 256 = 65,536` CPU-resident slots with zero-gradient WASI-verified episodic fast-writes (`write_verified_episode`).
      4. *Mental Compiler Head (`MentalCompilerHead`):* Execution-outcome value head + unassisted `K`-draft internal lookahead (`generate_with_mental_compiler`).
-   - Equal-seed 300-step 135M ablation on AMD RX 9060 XT showed `Adaptive Middle Loop + PKM` beat both Dense (`1.94501` CE, `22.04%` diverging-tok acc) and FlexOlmo MoE (`1.95163` CE, `19.41%`) at **1.92544 CE** and **22.56%** (`2,245.5 tok/s`); scaled to 1B (`Orrery-Delta-1B` `K=1`), it led the Round-12 shootout (see `orrery-round12/RESULTS.md`).
+   - Equal-seed 300-step 135M ablation on AMD RX 9060 XT showed `Adaptive Middle Loop + PKM` beat both Dense (`1.94501` CE, `22.04%` diverging-tok acc) and FlexOlmo MoE (`1.95163` CE, `19.41%`) at **1.92544 CE** and **22.56%** (`2,245.5 tok/s`); scaled to 1B (`Orrery-Delta-1B` `K=1`), it led the Round-12 shootout (report removed from the tree; see git history before commit `8057802`).
 
 ## Preset Ladder
 

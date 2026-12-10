@@ -1,7 +1,0 @@
-{
-  "receipt.json": "d5101894b2de3f39b40bd0efac282ab09c3b14d2a4d876a28086f59d34f8546a",
-  "manifest.json": "e75f4a6e99744fdffc8d7650e91d1d9296a89d6f5e4f8c5d5774f8aded2a7c28",
-  "metrics.json": "f3573cbb68a49859888c3ce06623e937be162ab612259ace4a11c0ac1f2fdb40",
-  "heldout_actions.json": "58aef1409546233cc0d1dec3646400c5d4215dd45ab68e18b02be40a5bdaa58b",
-  "delta.safetensors": "90dd740b0d596944f92e0953d911b5399e5aa052be503d2d71dd37b42e369945"
-}

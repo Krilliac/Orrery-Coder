@@ -187,7 +187,7 @@ def test_moe_balance_loss_top1_and_dense_unchanged():
 # --------------------------------------------------------------------------------------
 # 7. GGUF export refuses tokenizers the 'gpt-2' metadata does not describe
 # --------------------------------------------------------------------------------------
-REAL_TOKENIZER_JSON = Path("C:/Users/Nathan/Desktop/astra_wt/data/tok32k_v1/tokenizer.json")
+REAL_TOKENIZER_JSON = Path(os.environ.get("ORRERY_REAL_TOKENIZER_JSON") or "tok32k_v1/tokenizer.json")
 
 
 def _tok_dir_with(tmp_path: Path, mutate) -> Path:

@@ -76,7 +76,17 @@ SUITES = {
     "powershell_suite": ("ps1", HERE / "powershell_suite.jsonl"),
     "bash_suite": ("sh", HERE / "bash_suite.jsonl"),
 }
-STATUSES = ("pass", "fail", "compile_error", "timeout", "skipped", "infra_error")
+STATUSES = ("pass", "fail", "compile_error", "timeout", "skipped", "infra_error", "over_window")
+STATUS_OVER_WINDOW = "over_window"
+# Completion placeholder (JSON null, so it survives the completions cache) for a sample whose prompt left no position to
+# generate in: nothing is generated or executed; the sample is an ``over_window`` failure that stays in the denominator.
+OVER_WINDOW = None
+# Generation-budget policy version, part of every completions-cache key. "strict-v1" = min(requested, remaining) with no
+# 8-token floor and over_window for a full window; caches written under the old floor ("max(8, ...)") have no such key
+# component, so they are never reused (their completions were generated with a different budget).
+BUDGET_POLICY = "strict-v1"
+OVER_WINDOW_DENOMINATOR = ("counted as a failure in pass@k (the problem stays in the denominator, never executed); "
+                           "listed in 'names'")
 INFRA_RETRIES = 2  # extra attempts for one sample after the backend raised
 INFRA_RETRY_DELAY_S = 1.0
 MAX_CONSECUTIVE_INFRA = 5  # then the rest of the language is marked infra_error: a dead backend fails fast
@@ -361,7 +371,12 @@ def resolve_server_doc_start(tok: Any, args: argparse.Namespace) -> Optional[tup
 def build_server_generator(args: argparse.Namespace) -> tuple:
     """Generator with the same ``generate(prompt, stops, index, *, path)`` shape as the HF path, backed by llama-server."""
     from orrery.document_prompts import encode_document_prompt
+    from run_e1_harness import plan_new_tokens as _plan
     from transformers import PreTrainedTokenizerFast
+
+    def plan_new_tokens(window: Optional[int], plen: int, requested: int) -> int:
+        # Without --context-window the server enforces its own n_ctx, so only the request itself is bounded here.
+        return _plan(window, plen, requested) if window else _plan(plen + int(requested), plen, requested)
 
     if not args.server_url:
         raise SystemExit("--backend llamacpp-server requires --server-url")
@@ -383,10 +398,13 @@ def build_server_generator(args: argparse.Namespace) -> tuple:
             ids = encode_document_prompt(tok, prompt, doc_start, path=path)
         else:
             ids = tok(prompt, add_special_tokens=True)["input_ids"]
+        new = plan_new_tokens(getattr(args, "context_window", None), len(ids), args.max_new_tokens)
+        if new == 0:
+            return [OVER_WINDOW] * n
         out = []
         for k in range(n):
             seed = args.seed + index + k * 1_000_003
-            out.append(client.complete(ids, n_predict=args.max_new_tokens, stops=stops, seed=seed,
+            out.append(client.complete(ids, n_predict=new, stops=stops, seed=seed,
                                        temperature=float(args.temperature), top_p=float(args.top_p))["content"])
         return out
 
@@ -437,7 +455,11 @@ def build_generator(args: argparse.Namespace) -> tuple:
         ids, mask = H.generation_inputs(tok, prompt, device=device, doc_start=doc_start, path=path)
         plen = int(ids.shape[1])
         ctx = int(getattr(getattr(model, "config", None), "max_position_embeddings", 2048) or 2048)
-        new = max(8, min(args.max_new_tokens, max(8, ctx - plen)))
+        if getattr(args, "context_window", None):  # an explicit evaluated window never exceeds the model's own context
+            ctx = min(ctx, int(args.context_window))
+        new = H.plan_new_tokens(ctx, plen, args.max_new_tokens)
+        if new == 0:
+            return [OVER_WINDOW] * n
         kw: dict = {"input_ids": ids, "attention_mask": mask, "max_new_tokens": new, "use_cache": True,
                     "pad_token_id": tok.pad_token_id, "stopping_criteria": StoppingCriteriaList([StopOnTokens(plen, stops)])}
         if getattr(tok, "eos_token_id", None) is not None:
@@ -494,6 +516,9 @@ def summarize_language(report_key: str, exec_lang: str, problems: list, per_prob
                    "problems_loaded": len(problems), "problems_executed": len(executed_problems), "counts": counts}
     if dataset is not None:
         entry["dataset"] = dataset
+    over_names = [r["name"] for r in per_problem if STATUS_OVER_WINDOW in r["statuses"]]
+    if over_names:
+        entry["over_window"] = {"problems": len(over_names), "names": over_names, "denominator": OVER_WINDOW_DENOMINATOR}
     if note:
         entry["note"] = note
     if infra_problems:
@@ -593,7 +618,7 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
     for pi, p in enumerate(problems):
         comps = completions_for(p, pi)
         for si, c in enumerate(comps or []):
-            jobs.append((pi, si, p["name"], c, assemble_program(p, c)))
+            jobs.append((pi, si, p["name"], c, "" if c is OVER_WINDOW else assemble_program(p, c)))
 
     abort = threading.Event()
     streak = {"n": 0}
@@ -604,6 +629,8 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
         if abort.is_set():
             return job, ex.ExecResult(False, ex.STATUS_INFRA_ERROR, "",
                                       f"not run: {max_consecutive_infra} consecutive infrastructure errors", 0.0)
+        if completion is OVER_WINDOW:
+            return job, ex.ExecResult(False, STATUS_OVER_WINDOW, "", "prompt leaves no position inside the evaluation window", 0.0)
         res = run_sample(exec_lang, program, tool_timeout=tool_timeout, compile_timeout=compile_timeout,
                          allow_unsandboxed_exec=allow_unsandboxed_exec, trusted_input=trusted_input)
         with streak_lock:  # counted as samples finish, so a dead backend stops the queue without waiting for the reader
@@ -668,6 +695,13 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, 
 
 
 # --------------------------------------------------------------------------------------------------
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
+
+
 def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", default=None, help="HF id / Orrery release dir / .pt state (see run_e1_harness)")
@@ -686,7 +720,10 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap.add_argument("--n-samples", type=int, default=1, help="1 with temperature 0 = greedy pass@1")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--max-new-tokens", type=int, default=384)
+    ap.add_argument("--max-new-tokens", type=_positive_int, default=384)
+    ap.add_argument("--context-window", type=int, default=None,
+                    help="evaluated window in tokens (prompt + new); a prompt that fills it is reported over_window and not "
+                         "generated. HF default: the model's max_position_embeddings; the server backend then relies on its n_ctx")
     ap.add_argument("--limit", type=int, default=None, help="first N problems per language")
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--device", default="auto")
@@ -774,7 +811,10 @@ def main(argv: Optional[list] = None) -> dict:
             "tokenizer_fingerprint": path_fingerprint(args.tokenizer_dir),
             "data_manifest_fingerprint": path_fingerprint(args.data_manifest),
             "seed": args.seed, "temperature": args.temperature, "top_p": args.top_p, "n_samples": args.n_samples,
-            "max_new_tokens": args.max_new_tokens, "sample_batch": args.sample_batch}
+            "max_new_tokens": args.max_new_tokens, "sample_batch": args.sample_batch,
+            "budget": BUDGET_POLICY}
+        if args.context_window:  # part of the generation settings, so a cache made under another window is not reused
+            context["context_window"] = args.context_window
         if serving:  # a server's model is not identified by a path: a cache from another server must not be reused
             context.update(backend=args.backend, server_url=args.server_url)
             cache = CompletionCache(None, context)
@@ -839,6 +879,9 @@ def main(argv: Optional[list] = None) -> dict:
                     else f"{entry['language']}: pass@1={entry['pass_at_1']:.4f} over {entry['problems_executed']} problems")
             if entry.get("problems_infra_error") and entry["status"] == "ok":
                 head += f"  WARNING {entry['problems_infra_error']} problems excluded: infra_error ({entry['infra_error_reason']})"
+            if entry.get("over_window"):
+                head += (f"  WARNING {entry['over_window']['problems']} problems over_window (prompt fills the evaluation window): "
+                         "counted as failures, not generated")
             if entry.get("skipped_incomplete"):
                 head += (f"  WARNING {entry['problems_skipped']} problems not fully run: skipped, counted as failures "
                          f"({entry['skipped_reason']})")

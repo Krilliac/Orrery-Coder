@@ -23,7 +23,8 @@ from .langscope import _scan_comments, canonical_from_label, comment_spans
 HERE = Path(__file__).resolve().parent
 LICENCE_DATA = HERE / "licence_data"
 
-PER_FILE_TOKENS = frozenset({"stack-v2-per-file", "stack-v3-per-file", "odc-by+per-file", "refinecode-per-file"})
+PER_FILE_TOKENS = frozenset({"stack-v2-per-file", "stack-v3-per-file", "odc-by+per-file", "refinecode-per-file",
+                            "docs-per-repo"})  # docs-per-repo: official docs repos, one SPDX id per repo in the source config
 ALLOWED_CLASSES = frozenset({"permissive", "attribution", "no_license"})
 BLOCKED_CLASSES = frozenset({"copyleft", "restricted_no_training", "restricted_other"})
 # least to most restrictive (``_rank``: OR takes the least, AND the most restrictive class)
@@ -3070,6 +3071,13 @@ class RowLicenceGate(Gate):
             return self.quarantine("licence_unknown", ids=unknown)
         if not ids and lab not in self._LABELS:
             return self.quarantine("licence_missing")
+        allow = getattr(ctx.spec, "licence_allow", None)
+        if allow is not None:  # per-source narrowing (never widening): applied after every global check above passed
+            not_allowed = [i for i in ids if policy.classify_expression(i)[0] not in allow]
+            if not_allowed:
+                return self.drop("licence_not_allowed", ids=[i[:80] for i in not_allowed[:3]])
+            if lab and lab not in allow:
+                return self.drop("licence_not_allowed", label=lab)
         if notice or lab in ("permissive", "attribution"):
             row.licence_meta["notice_required"] = True  # MIT/BSD/Apache/CC-BY terms require the notice to travel
         return self.keep(label=label, ids=ids)

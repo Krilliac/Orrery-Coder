@@ -25,6 +25,7 @@ from orrery.tool_protocol import parse_action
 from orrery.train_lm import legacy_tokenizer_problems, tokenizer_missing_byte_symbols
 from orrery.wasi_factory import (
     OrreryZeroDecontaminator,
+    default_required_eval_files as wasi_factory_default_required_eval_files,
     WasiJudgePool,
     WorkspaceEpisodeSpec,
     augment_input_preservation_tests,
@@ -35,8 +36,10 @@ from orrery.wasi_factory import (
     strict_ast_family_hashes,
 )
 
-DEFAULT_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
-RUNTIME = Path(os.environ.get("ORRERY_WASI_RUNTIME") or (str(DEFAULT_RUNTIME) if DEFAULT_RUNTIME.is_dir() else ""))
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
+DEFAULT_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
+_runtime_env = os.environ.get("ORRERY_WASI_RUNTIME")
+RUNTIME = Path(_runtime_env) if _runtime_env else (DEFAULT_RUNTIME if DEFAULT_RUNTIME.is_dir() else None)
 
 
 @pytest.fixture(scope="module")
@@ -50,6 +53,9 @@ def judge_pool():
 
 @pytest.fixture(scope="module")
 def decontaminator():
+    missing = [p for p in wasi_factory_default_required_eval_files() if not p.is_file()]
+    if missing:
+        pytest.skip(f"{len(missing)} required eval files missing (set ORRERY_EVAL_SCRATCH_ROOT); first: {missing[0]}")
     return OrreryZeroDecontaminator()
 
 
@@ -620,7 +626,7 @@ def test_decontaminator_36plus_sources_hard_fail_strict_ast_and_test_io(decontam
     assert proof["eval_sources_checked_count"] >= 38
 
     # Strict AST hash catches renamed clone of an eval snippet (even with ALL identifiers renamed)
-    he_path = Path(r"D:\CodexScratch\orrery-coder-20261201\data\raw\humaneval.jsonl")
+    he_path = _SCRATCH_DIR / "data" / "raw" / "humaneval.jsonl"
     if he_path.is_file():
         first_he = json.loads(he_path.read_text(encoding="utf-8").splitlines()[0])
         canon = first_he["canonical_solution"]

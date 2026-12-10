@@ -1,7 +1,0 @@
-{
-  "source": "C:\\Users\\Nathan\\Documents\\Codex\\2026-12-01\\https-chatgpt-com-share-6b0f0f01-e980\\training-round08\\rtx\\grades-input\\weighted-1024-regression\\candidates.jsonl",
-  "source_sha256_at_snapshot": "5d576416cb63761762af87049a242a4e1c71a018e4ee5675cbdf7e81e8ce7f65",
-  "snapshot_sha256": "7afc21943c11a4ab63150ab6a97d835709e29262bc9b0178bee9d6ba6cc4276d",
-  "tasks": 24,
-  "scope": "First24completed R06 repair rows only; any separate working controls omitted. Previously used diagnostic,not new holdout. No regeneration."
-}

@@ -55,6 +55,70 @@ SMOKE_PROMPTS: tuple[tuple[str, str], ...] = (
 )
 
 
+# HF export precision (review F03-B). Weight matrices are stored as BF16 (half the size of the float32 master weights).
+# Tensors the trainer keeps in float32 for precision keep their training-state dtype: every 1-D tensor (RMSNorm and
+# QK-norm gains, value-residual lambdas, other gates and biases) and the 2-D control weights that
+# ``orrery.lowprec_training.verify_fp32_guards`` audits as float32 (MoE routers, DeltaNet alpha/beta, attention gates,
+# MTP heads). Embeddings are converted to BF16 like the other matrices (the GGUF stores them at the weight type
+# anyway). Every tensor's training dtype and stored dtype are recorded in the export's ``precision`` manifest.
+EXPORT_PRECISION_POLICY = "orrery-hf-export-precision-v1"
+EXPORT_MATRIX_DTYPE = "bfloat16"
+_PROTECTED_2D_TAGS: tuple[str, ...] = ("router", "alpha_proj", "beta_proj", "attn_gate", "mtp_heads")
+_SAFETENSORS_DTYPES = {"F64": "float64", "F32": "float32", "F16": "float16", "BF16": "bfloat16"}
+NATIVE_PARITY_NOT_RUN = {
+    "status": "not run",
+    "reason": "this pipeline runs no full-logit or cached-decode parity check of the GGUF in a native runtime against "
+              "the PyTorch model; the Sonder-Inference smoke (when available) only checks that the GGUF loads and generates",
+}
+
+
+def is_precision_protected(name: str, tensor: Any) -> bool:
+    """True when the HF export keeps ``tensor``'s training-state dtype (see ``EXPORT_PRECISION_POLICY``)."""
+    return int(tensor.ndim) <= 1 or any(tag in name for tag in _PROTECTED_2D_TAGS)
+
+
+def _dtype_name(dtype: Any) -> str:
+    return str(dtype).removeprefix("torch.")
+
+
+def _stored_hf_dtypes(hf_dir: Path) -> dict[str, str]:
+    """{tensor name: dtype} of every tensor in the safetensors file(s) ``save_pretrained`` wrote (header only)."""
+    from safetensors import safe_open
+
+    out: dict[str, str] = {}
+    for shard in sorted(hf_dir.glob("*.safetensors")):
+        with safe_open(str(shard), framework="pt", device="cpu") as fh:
+            for key in fh.keys():
+                raw = fh.get_slice(key).get_dtype()
+                out[key] = _SAFETENSORS_DTYPES.get(raw, raw.lower())
+    if not out:
+        raise RuntimeError(f"HF export wrote no safetensors file in {hf_dir}")
+    return out
+
+
+def export_precision_record(training_dtypes: dict[str, Any], hf_dir: Path, outtype: str) -> dict[str, Any]:
+    """The export's precision manifest: per stored tensor its training-state dtype, HF dtype and whether it was
+    converted, plus the list of converted tensors. Raises when a stored tensor has no training-state source."""
+    stored = _stored_hf_dtypes(hf_dir)
+    unknown = sorted(set(stored) - set(training_dtypes))
+    if unknown:
+        raise RuntimeError(f"HF export stored tensors with no training-state source: {unknown[:5]}")
+    tensors = {}
+    for name in sorted(stored):
+        train = _dtype_name(training_dtypes[name])
+        tensors[name] = {"training_dtype": train, "hf_dtype": stored[name], "converted": train != stored[name]}
+    return {
+        "policy": EXPORT_PRECISION_POLICY,
+        "rule": f"matrices -> {EXPORT_MATRIX_DTYPE}; 1-D tensors (norm gains, QK-norm gains, value-residual lambdas) "
+                f"and float32-guarded control weights ({', '.join(_PROTECTED_2D_TAGS)}) keep their training-state dtype",
+        "tensors": tensors,
+        "converted": sorted(n for n, r in tensors.items() if r["converted"]),
+        "gguf_outtype": outtype,
+        "gguf_note": f"the GGUF stores 2-D weights as {outtype} and norm gains, QK-norm gains, value-residual lambdas "
+                     "and MoE routers as F32, each from the HF values above",
+    }
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -129,6 +193,15 @@ def export_state_to_hf_and_gguf(
     stage_label: str,
     outtype: str = "f16",
 ) -> tuple[dict[str, Any], "OrreryForCausalLM", "PreTrainedTokenizerFast"]:
+    """Export a training state to ``<export_dir>/hf`` (HF safetensors), a GGUF of ``outtype`` and a runtime note.
+
+    Returns ``(info, model, tok)``. ``info`` holds the paths, hashes, counts and the ``precision`` manifest
+    (``export_precision_record``). ``model`` is the CPU model that was saved, in the export's MIXED precision: BF16
+    matrices with float32 precision-protected tensors (``EXPORT_PRECISION_POLICY``). It cannot run a forward pass
+    as-is (a float32 RMSNorm output meets a BF16 Linear); cast it to one dtype first. ``test_faithful_cpu_pytorch``
+    casts it to float32, which holds every exported value exactly. The caller owns ``model`` and should drop it
+    after the smoke (about 4 GB of float32 weights at 1B once cast).
+    """
     import torch
     from transformers import PreTrainedTokenizerFast
     from orrery.configuration_orrery import OrreryConfig
@@ -154,13 +227,18 @@ def export_state_to_hf_and_gguf(
     if not isinstance(raw_sd, dict):
         raise RuntimeError(f"State file missing model_state_dict: {state_path} (keys={sorted(payload.keys())})")
 
-    # Strip _orig_mod. / compile prefixes while keeping only model tensors (mmap avoids paging optimizer state!)
+    # Strip _orig_mod. / compile prefixes while keeping only model tensors (mmap avoids paging optimizer state!).
+    # Matrices become BF16; precision-protected tensors keep their training-state dtype (EXPORT_PRECISION_POLICY).
     clean_sd: dict[str, torch.Tensor] = {}
+    training_meta: dict[str, torch.Tensor] = {}  # shape + training dtype only (meta tensors), for the manifest
+    matrix_dtype = getattr(torch, EXPORT_MATRIX_DTYPE)
     for k, v in raw_sd.items():
         if not isinstance(v, torch.Tensor):
             continue
         nk = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
-        clean_sd[nk] = v.detach().to(device="cpu", dtype=torch.bfloat16 if v.is_floating_point() else v.dtype).clone()
+        target = v.dtype if not v.is_floating_point() or is_precision_protected(nk, v) else matrix_dtype
+        clean_sd[nk] = v.detach().to(device="cpu", dtype=target).clone()
+        training_meta[nk] = torch.empty(v.shape, dtype=v.dtype, device="meta")
 
     # Reconstruct exact OrreryConfig from preset + saved architecture overrides + detected value_lam
     from orrery import train_lm as _train_lm
@@ -183,11 +261,22 @@ def export_state_to_hf_and_gguf(
 
     if any(".qkv_proj." in k or ".gate_up_proj." in k for k in clean_sd):
         clean_sd = unfuse_projection_state_dict(clean_sd, config)
+        training_meta = unfuse_projection_state_dict(training_meta, config)
 
     if getattr(config, "tie_word_embeddings", True) and "model.embed_tokens.weight" in clean_sd:
         clean_sd["lm_head.weight"] = clean_sd["model.embed_tokens.weight"]
+        training_meta["lm_head.weight"] = training_meta["model.embed_tokens.weight"]
+    training_dtypes = {k: t.dtype for k, t in training_meta.items()}
+    del training_meta
 
-    model = OrreryForCausalLM(config).to(dtype=torch.bfloat16)
+    # Give every parameter its export dtype before loading, so load_state_dict copies values without a cast (a tied
+    # lm_head shares the embedding Parameter and follows it). Non-persistent buffers (RoPE caches) stay float32.
+    model = OrreryForCausalLM(config)
+    with torch.no_grad():
+        for name, prm in model.named_parameters():
+            if prm.is_floating_point():
+                src = clean_sd.get(name)
+                prm.data = prm.data.to(src.dtype if src is not None and src.is_floating_point() else matrix_dtype)
     missing, unexpected = model.load_state_dict(clean_sd, strict=False)
     model.eval()
     param_count = sum(p.numel() for p in model.parameters())
@@ -208,6 +297,7 @@ def export_state_to_hf_and_gguf(
         shutil.rmtree(hf_dir)
     hf_dir.mkdir(parents=True)
     model.save_pretrained(hf_dir, safe_serialization=True)
+    precision = export_precision_record(training_dtypes, hf_dir, outtype)
     tok = PreTrainedTokenizerFast.from_pretrained(str(tok_dir))
     tok.save_pretrained(hf_dir)
     scrub_release_files(hf_dir)
@@ -247,6 +337,7 @@ def export_state_to_hf_and_gguf(
         "gguf_bytes": gguf_path.stat().st_size,
         "gguf_sha256": sha256_file(gguf_path),
         "runtime_note": str(runtime_note),
+        "precision": precision,
     }
     return info, model, tok
 
@@ -257,7 +348,12 @@ def test_faithful_cpu_pytorch(
     *,
     max_new_tokens: int = 48,
 ) -> dict[str, Any]:
-    """100% architecture-faithful CPU PyTorch OrreryForCausalLM generation + finite-logit check (0 MB VRAM)."""
+    """100% architecture-faithful CPU PyTorch OrreryForCausalLM generation + finite-logit check (0 MB VRAM).
+
+    Casts ``model`` IN PLACE to float32 on CPU: the mixed BF16 / float32 export becomes one dtype without changing any
+    exported value (BF16 and float32 are both exact in float32), so the smoke runs the exported precision. Measured
+    2026-12-10 on a random-weight ``zero-core-1b-gqa`` (935M parameters, value residual on) on this CPU: about 5 GB
+    working set and about 6 s per 48-token prompt in float32 (about 1 s less in BF16)."""
     import torch
 
     with torch.no_grad():
@@ -271,11 +367,13 @@ def _run_faithful_cpu_pytorch(
     max_new_tokens: int = 48,
 ) -> dict[str, Any]:
     import torch
-    model = model.to(device="cpu", dtype=torch.bfloat16)
+    model = model.to(device="cpu", dtype=torch.float32)
     model.eval()
     results: dict[str, Any] = {
         "engine": "pytorch_cpu_orrery",
         "faithful_value_residual": bool(getattr(model.config, "attn_value_residual", False)),
+        # every exported value, unchanged: BF16 matrices and float32 norms / lambdas, all held in float32
+        "param_dtype": "float32 (from mixed export)",
         "gpu_vram_mb": 0,
         "all_finite": True,
         "prompts": [],
@@ -375,6 +473,41 @@ def test_sonder_infer_cpu(
         }
 
 
+def build_stage_receipt(
+    export_info: dict[str, Any],
+    cpu_smoke: dict[str, Any],
+    si_smoke: dict[str, Any],
+    metrics_info: dict[str, Any],
+) -> dict[str, Any]:
+    """The stage receipt uploaded beside the GGUF (pure). It states what the upload is (a private archival backup, not
+    a certified runtime release), that native parity was not run, and the export's per-tensor precision manifest."""
+    return {
+        "schema": "orrery-stage-receipt-v3",
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "model": "zero-core-1b-gqa",
+        "release_status": "private archival backup, not a certified runtime release",
+        "params": int(export_info.get("params") or 0),
+        "attn_value_residual": export_info["attn_value_residual"],
+        "gguf_extension": "qwen3.attention.value_residual" if export_info["attn_value_residual"] else "qwen3",
+        "stage_label": export_info["stage_label"],
+        "step": export_info["step"],
+        "main_tokens": export_info["main_tokens"],
+        "global_tokens": export_info["global_tokens"],
+        "gguf_file": Path(export_info["gguf_path"]).name,
+        "gguf_bytes": export_info["gguf_bytes"],
+        "gguf_sha256": export_info["gguf_sha256"],
+        "precision": export_info.get("precision"),
+        "last_eval": {
+            k: metrics_info.get("last_eval", {}).get(k)
+            for k in ("step", "tokens", "val_loss", "val_bpb", "val_ppl")
+            if k in metrics_info.get("last_eval", {})
+        },
+        "faithful_cpu_smoke": cpu_smoke,
+        "sonder_infer_cpu_smoke": si_smoke,
+        "native_parity": dict(NATIVE_PARITY_NOT_RUN),
+    }
+
+
 def upload_stage_to_private_hf(
     repo_id: str,
     export_info: dict[str, Any],
@@ -401,28 +534,7 @@ def upload_stage_to_private_hf(
     export_dir = Path(export_info["gguf_path"]).parent
     gguf_path = Path(export_info["gguf_path"])
 
-    receipt = {
-        "schema": "orrery-stage-receipt-v2",
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "model": "zero-core-1b-gqa",
-        "params": int(export_info.get("params") or 0),
-        "attn_value_residual": export_info["attn_value_residual"],
-        "gguf_extension": "qwen3.attention.value_residual" if export_info["attn_value_residual"] else "qwen3",
-        "stage_label": stage_label,
-        "step": export_info["step"],
-        "main_tokens": export_info["main_tokens"],
-        "global_tokens": export_info["global_tokens"],
-        "gguf_file": gguf_path.name,
-        "gguf_bytes": export_info["gguf_bytes"],
-        "gguf_sha256": export_info["gguf_sha256"],
-        "last_eval": {
-            k: metrics_info.get("last_eval", {}).get(k)
-            for k in ("step", "tokens", "val_loss", "val_bpb", "val_ppl")
-            if k in metrics_info.get("last_eval", {})
-        },
-        "faithful_cpu_smoke": cpu_smoke,
-        "sonder_infer_cpu_smoke": si_smoke,
-    }
+    receipt = build_stage_receipt(export_info, cpu_smoke, si_smoke, metrics_info)
     receipt_path = export_dir / "stage_receipt.json"
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 

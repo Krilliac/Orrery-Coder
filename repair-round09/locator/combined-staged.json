@@ -1,8 +1,0 @@
-{
-  "model.py": "dd2af8c51b1bebce05c6861fee8805d3693d7822aad47cfd9ad6e277d2cbff5f",
-  "train.py": "0e8f904759c52925d1b62cac566f92916e40af2549372894cd348277dec92719",
-  "baselines.py": "652b8fa99ed514dfed99c10a72ff131e719b4ab0f5e929074f488bdd4fcd8a2a",
-  "inputs/combined-train.jsonl": "ddad4ca1645a673a8a790fedf265b26a36c5e3dc7dde0d97e5c5b3e25f3e10b7",
-  "inputs/combined-dev.jsonl": "68e13e042e436012beca7ea75e2697ea0d5060bbe1b2b54518dccbda9f59cde0",
-  "score.py": "aa5a2d5c103953f49c969f9265c4233d498b9cfbde2759352819a6cf4e3d290c"
-}

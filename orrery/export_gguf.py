@@ -23,6 +23,13 @@ final logit softcap, follows the list):
 Neither GGUF architecture carries a final logit softcap: export refuses a softcap > 0 unless
 `allow_softcap_drop` is set, in which case the exported logits differ from PyTorch.
 
+Per-tensor precision: `--outtype` (F32 / F16 / BF16) applies to the 2-D weight matrices only. Norm gains
+(`attn_norm`, `ffn_norm` / `post_attention_norm`, `output_norm`), Q/K norms, value-residual lambdas
+(`attn_v_residual`) and MoE routers (`ffn_gate_inp`) are always written as F32 from the checkpoint's own values.
+`gguf_tensor_names` is the parameter -> GGUF tensor schema; the numeric release gate
+(`orrery-zero/eval/quant_release_gate.py`) uses it with the GGUF's recorded tensor types to round each reference
+parameter to the type it is actually stored in.
+
 Fails closed on unsupported features (`use_engram=True`, `num_recursions > 1`, `"deltanet"`
 layers, `use_prelude_injection`, `use_mor_gating`, `use_value_residual`, `attn_output_gate`,
 `kv_short_conv`, `embed_norm`, or `logit_softcap > 0`
@@ -711,6 +718,78 @@ def check_exportable_config(
             "for exact logit parity, or pass `--allow-softcap-drop` to export without softcap."
         )
     return softcap
+
+
+_DENSE_FFN_GGUF = {
+    "ffn.ffn.gate_proj.weight": ("ffn_gate.weight",),
+    "ffn.ffn.up_proj.weight": ("ffn_up.weight",),
+    "ffn.ffn.gate_up_proj.weight": ("ffn_gate.weight", "ffn_up.weight"),
+    "ffn.ffn.down_proj.weight": ("ffn_down.weight",),
+}
+_MOE_PROJ_GGUF = {
+    "gate_proj.weight": ("ffn_gate",),
+    "up_proj.weight": ("ffn_up",),
+    "gate_up_proj.weight": ("ffn_gate", "ffn_up"),
+    "down_proj.weight": ("ffn_down",),
+}
+
+
+def gguf_tensor_names(param_name: str, cfg: dict[str, Any], *, loop_cond_folded: bool = False) -> tuple[str, ...]:
+    """The GGUF tensor(s) ``export_orrery_to_gguf`` writes from model parameter ``param_name`` (the export schema).
+
+    ``param_name`` is a ``named_parameters`` / state-dict name of an ``OrreryForCausalLM`` built from ``cfg`` (a
+    ``torch.compile`` ``_orig_mod.`` prefix is ignored), in the canonical or the fused (``qkv_proj`` / ``gate_up_proj``)
+    layout; a fused parameter maps to every slice written from it. ``loop_cond_folded`` is the GGUF's
+    ``orrery.loop_cond_folded``: a folded export also writes the (tied) embedding to ``output.weight``. Returns ``()``
+    for a parameter that has no tensor of its own (``loop_cond`` gamma / beta / LoRA, folded into
+    ``token_embd.weight``). Raises ValueError for a parameter the export has no place for. Pure; no I/O.
+    """
+    name = param_name.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+    tied = bool(cfg.get("tie_word_embeddings", True))
+    if name == "model.embed_tokens.weight" or (name == "lm_head.weight" and tied):
+        return ("token_embd.weight", "output.weight") if tied and loop_cond_folded else ("token_embd.weight",)
+    if name == "lm_head.weight":
+        return ("output.weight",)
+    if name == "model.norm.weight":
+        return ("output_norm.weight",)
+    if name.startswith("model.loop_cond."):
+        return ()
+    layers = _collect_layer_prefixes(cfg)
+    for il, (prefix, _) in enumerate(layers):
+        if name.startswith(prefix + "."):
+            rest = name[len(prefix) + 1:]
+            break
+    else:
+        raise ValueError(f"Parameter {param_name!r} has no tensor in the GGUF export schema (not a layer parameter).")
+    is_moe = int(cfg.get("num_experts", 1)) > 1
+    value_residual = bool(cfg.get("attn_value_residual", False)) and len(layers) > 1
+    local: tuple[str, ...] | None = {
+        "attn_norm.weight": ("attn_norm.weight",),
+        "mixer.q_proj.weight": ("attn_q.weight",),
+        "mixer.k_proj.weight": ("attn_k.weight",),
+        "mixer.v_proj.weight": ("attn_v.weight",),
+        "mixer.qkv_proj.weight": ("attn_q.weight", "attn_k.weight", "attn_v.weight"),
+        "mixer.o_proj.weight": ("attn_output.weight",),
+        "mixer.q_norm.weight": ("attn_q_norm.weight",),
+        "mixer.k_norm.weight": ("attn_k_norm.weight",),
+        "ffn_norm.weight": ("post_attention_norm.weight",) if is_moe else ("ffn_norm.weight",),
+    }.get(rest)
+    if local is None and rest == "mixer.value_lam" and value_residual and il > 0:
+        local = ("attn_v_residual.weight",)
+    if local is None and not is_moe:
+        local = _DENSE_FFN_GGUF.get(rest)
+    if local is None and is_moe:
+        if rest == "ffn.router.weight":
+            local = ("ffn_gate_inp.weight",)
+        elif rest.startswith("ffn.shared_expert.") and rest[len("ffn.shared_expert."):] in _MOE_PROJ_GGUF:
+            local = tuple(f"{t}_shexp.weight" for t in _MOE_PROJ_GGUF[rest[len("ffn.shared_expert."):]])
+        elif rest.startswith("ffn.experts."):
+            expert, _, proj = rest[len("ffn.experts."):].partition(".")
+            if expert.isdigit() and int(expert) < int(cfg["num_experts"]) and proj in _MOE_PROJ_GGUF:
+                local = tuple(f"{t}_exps.weight" for t in _MOE_PROJ_GGUF[proj])
+    if local is None:
+        raise ValueError(f"Parameter {param_name!r} has no tensor in the GGUF export schema.")
+    return tuple(f"blk.{il}.{t}" for t in local)
 
 
 def _check_value_lam_keys(store: _CheckpointTensorStore, layers: list[tuple[str, str]], enabled: bool) -> None:

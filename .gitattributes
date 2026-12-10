@@ -1,18 +1,4 @@
 *.py text eol=lf
 checkpoints/** -text
 notices/** -text
-/archive/** -text
-/source_pack/** -text
-/model-round04/** -text
-/compute-lab05/** -text
-/compute-publication05/** -text
-/repair-round06/** -text
-/training-round07/** -text
-/training-round08/** -text
-/repair-round09/** -text
-/orrery-round10/** -text
 /orrery-round11/** -text
-/releases/dense-1b-round11/** -text
-/check_orrery_igpu.py -text
-/orrery_eval_finalize.py -text
-/orrery_eval_intake.py -text

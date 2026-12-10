@@ -204,8 +204,68 @@ def _canary_eligible(text: str) -> bool:
     return CANARY_MIN_CHARS <= len(text) <= CANARY_MAX_CHARS
 
 
+SIG_CHUNK = 256
+_WORKER_HASHER: Optional[MinHasher] = None
+
+
+def _sig_init(seed: int, num_perm: int) -> None:
+    global _WORKER_HASHER
+    _WORKER_HASHER = MinHasher(seed, num_perm)
+
+
+def _sig_chunk(texts: list[str]) -> np.ndarray:
+    assert _WORKER_HASHER is not None
+    return np.stack([_WORKER_HASHER.signature(strip_meta(t)) for t in texts])
+
+
+class _SigPool:
+    """Process pool computing MinHash signatures of v4 rows (the dominant cost of the index build, about 20 ms per row).
+    Results are consumed in submission order, so the index is byte-identical to the single-process build. Needs a hasher
+    built from ``(seed, num_perm)`` only."""
+
+    def __init__(self, hasher: MinHasher, workers: int):
+        import multiprocessing as mp
+        self.window = workers * 3  # chunks in flight: bounds memory, the input is never read ahead further
+        prm = hasher.params()
+        self._pool = mp.get_context("spawn").Pool(workers, initializer=_sig_init, initargs=(prm["seed"], prm["num_perm"]))
+
+    def submit(self, texts: list[str]) -> Any:
+        return self._pool.apply_async(_sig_chunk, (texts,))
+
+    def close(self) -> None:
+        self._pool.terminate()
+        self._pool.join()
+
+
+def _records_with_signatures(lines: Iterator[bytes], hasher: MinHasher, pool: Optional["_SigPool"]) -> Iterator[tuple[dict, np.ndarray]]:
+    if pool is None:
+        for line in lines:
+            rec = json.loads(line)
+            yield rec, hasher.signature(strip_meta(rec["text"]))
+        return
+    from collections import deque
+    inflight: deque = deque()
+    def drain_one() -> Iterator[tuple[dict, np.ndarray]]:
+        recs, fut = inflight.popleft()
+        for r, sg in zip(recs, fut.get()):
+            yield r, sg
+    buf: list[dict] = []
+    for line in lines:
+        buf.append(json.loads(line))
+        if len(buf) >= SIG_CHUNK:
+            inflight.append((buf, pool.submit([r["text"] for r in buf])))
+            buf = []
+            if len(inflight) >= pool.window:
+                yield from drain_one()
+    if buf:
+        inflight.append((buf, pool.submit([r["text"] for r in buf])))
+    while inflight:
+        yield from drain_one()
+
+
 def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] = (), *,
-                   hasher: Optional[MinHasher] = None, canary_seed: int = 1337, log=lambda m: None) -> dict[str, Any]:
+                   hasher: Optional[MinHasher] = None, canary_seed: int = 1337, log=lambda m: None,
+                   dedup_path: Optional[Path] = None, workers: int = 1) -> dict[str, Any]:
     """One pass over the v4 raw jsonl files (see module doc). Hard errors on any inconsistency.
 
     Accepts the legacy fetcher ``state.json`` (absolute ``dedup_path``, no ``source_identities``): only
@@ -215,7 +275,7 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
     hasher = hasher or MinHasher(DEFAULT_SEED)
     state_p = raw_dir / "state.json"
     state = json.loads(state_p.read_text(encoding="utf-8")) if state_p.exists() else None
-    dedup_p = raw_dir / "dedup_sha1.bin"
+    dedup_p = Path(dedup_path) if dedup_path is not None else raw_dir / "dedup_sha1.bin"  # a read-only corpus keeps it elsewhere
     if not dedup_p.is_file():
         raise V4IndexError(f"{dedup_p} not found")
     size = dedup_p.stat().st_size
@@ -248,24 +308,28 @@ def build_v4_index(raw_dir: Path, out_dir: Path, heldout_files: Iterable[Path] =
     # Runtime canaries are sampled here, in the pass that already reads every row: a bounded top-n by seeded key, so
     # the run never has to re-read the v4 raw files (and never holds them) to prove its dedup gates work.
     top_train, top_pii, top_held = _TopN(CANARY_TRAIN), _TopN(CANARY_PII), _TopN(CANARY_HELDOUT)
-    for p in files:
-        for line in _committed_lines(p, sizes.get(p.stem) if state else None):
-            rec = json.loads(line)
-            text = rec["text"]
-            k2s[row] = k2(text)
-            d3 = k3_of_v4_text(text)
-            if d3 is not None:
-                k3s[n3] = d3
-                n3 += 1
-            sigs[row] = hasher.signature(strip_meta(text))
-            if _canary_eligible(text):
-                key = _canary_key(canary_seed, "train", p.stem, row)
-                if top_train.wants(key):
-                    top_train.add(key, {"lang": p.stem, "path": rec.get("path", "x"), "text": text})
-                if ("<EMAIL>" in text or "<IP_ADDRESS>" in text) and top_pii.wants(key):
-                    top_pii.add(key, {"lang": p.stem, "path": rec.get("path", "x"), "text": text})
-            row += 1
-        log(f"v4 index: {p.stem} done ({row}/{total})")
+    pool = _SigPool(hasher, workers) if workers > 1 else None
+    try:
+        for p in files:
+            for rec, sig in _records_with_signatures(_committed_lines(p, sizes.get(p.stem) if state else None), hasher, pool):
+                text = rec["text"]
+                k2s[row] = k2(text)
+                d3 = k3_of_v4_text(text)
+                if d3 is not None:
+                    k3s[n3] = d3
+                    n3 += 1
+                sigs[row] = sig
+                if _canary_eligible(text):
+                    key = _canary_key(canary_seed, "train", p.stem, row)
+                    if top_train.wants(key):
+                        top_train.add(key, {"lang": p.stem, "path": rec.get("path", "x"), "text": text})
+                    if ("<EMAIL>" in text or "<IP_ADDRESS>" in text) and top_pii.wants(key):
+                        top_pii.add(key, {"lang": p.stem, "path": rec.get("path", "x"), "text": text})
+                row += 1
+            log(f"v4 index: {p.stem} done ({row}/{total})")
+    finally:
+        if pool is not None:
+            pool.close()
     sigs.flush()
     SortedDigestIndex.from_array(k2s).save(out_dir / "k2_train.npy")
     SortedDigestIndex.from_array(k3s[:n3]).save(out_dir / "k3_blob.npy")

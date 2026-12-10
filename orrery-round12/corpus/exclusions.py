@@ -10,11 +10,20 @@ import hashlib
 import json
 import re
 from pathlib import Path
+import warnings
 
-WORK = Path(r"C:\Users\Nathan\Documents\Codex\2026-12-01\https-chatgpt-com-share-6b0f0f01-e980")
+from orrery.artifact_paths import resolve_work_root
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+import os
+
+try:
+    WORK = resolve_work_root(_REPO_ROOT)  # import-time default; ExclusionRegistry re-resolves per instance
+except ValueError:  # only a set-but-invalid ORRERY_WORK_ROOT raises; keep the module importable
+    WORK = _REPO_ROOT.parent
 REPO = WORK / "publish-orrery" / "repository"
-SCRATCH_DATA = Path(r"D:\CodexScratch\orrery-coder-20261201\data")
-WASI_RUNTIME = Path(r"D:\CodexScratch\orrery-coder-20261201\eval\wasm\runtime")
+_SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
+SCRATCH_DATA = _SCRATCH_DIR / "data"
+WASI_RUNTIME = _SCRATCH_DIR / "eval" / "wasm" / "runtime"
 
 # Historical domain regexes copied verbatim from audited R07/R08/R09 builders (no heavy module imports).
 R07_DOMAIN_BLOCK = re.compile(
@@ -234,7 +243,17 @@ class ExclusionRegistry:
         self.historical_qa_scopes: set[str] = set()
         self.historical_python_expressions: set[str] = set()
         self.source_manifests_checked: list[str] = []
+        # ORRERY_WORK_ROOT, else the publish-orrery layout, else the repo's parent. Never raises for a clean clone:
+        # a missing workspace shows up as the zero-manifest RuntimeWarning below, not as an exception.
+        self.work = resolve_work_root(_REPO_ROOT)
         self._load()
+        if not self.source_manifests_checked:
+            warnings.warn(
+                f"ExclusionRegistry found none of the historical exclusion manifests under {self.work}; "
+                "no historical exclusions are loaded. Set ORRERY_WORK_ROOT to the workspace that holds them.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def _add_code(self, code: str):
         try:
@@ -248,35 +267,35 @@ class ExclusionRegistry:
 
     def _load(self):
         code_jsonl_paths = [
-            WORK / "training-round07/data/v1-safe/train.jsonl",
-            WORK / "training-round07/data/v1-safe/dev.jsonl",
-            WORK / "training-round07/data/v2/train.jsonl",
-            WORK / "training-round07/data/v2/dev.jsonl",
-            WORK / "training-round08/data/v1/cases-train.jsonl",
-            WORK / "training-round08/data/v1/cases-dev.jsonl",
-            WORK / "training-round08/data/fit-v1/cases-dev.jsonl",
-            WORK / "repair-round09/data/v1/train.jsonl",
-            WORK / "repair-round09/data/v1/dev.jsonl",
-            WORK / "repair-round09/data/v2/train.jsonl",
-            WORK / "repair-round09/data/v2/dev.jsonl",
-            WORK / "repair-round09/data/source-holdout-private.jsonl",
-            WORK / "orrery-round10/learning/data/guards.jsonl",
-            WORK / "orrery-round10/learning/data/controls.jsonl",
-            WORK / "orrery-round10/learning/data/heldout-edits.jsonl",
-            WORK / "orrery-round10/learning/data/anchor.jsonl",
-            WORK / "orrery-round11/quality/data/code-train-cases.jsonl",
-            WORK / "orrery-round11/quality/data/code-dev.jsonl",
-            WORK / "orrery-round11/quality/admitted/code-train-cases.jsonl",
-            WORK / "orrery-round11/quality/admitted/code-dev.jsonl",
-            WORK / "orrery-round11/refinement/corpus/train.jsonl",
-            WORK / "orrery-round11/refinement/corpus/dev.jsonl",
-            WORK / "orrery-round11/quality/admitted/train.jsonl",
-            WORK / "orrery-round11/quality/admitted/dev-sft.jsonl",
+            self.work / "training-round07/data/v1-safe/train.jsonl",
+            self.work / "training-round07/data/v1-safe/dev.jsonl",
+            self.work / "training-round07/data/v2/train.jsonl",
+            self.work / "training-round07/data/v2/dev.jsonl",
+            self.work / "training-round08/data/v1/cases-train.jsonl",
+            self.work / "training-round08/data/v1/cases-dev.jsonl",
+            self.work / "training-round08/data/fit-v1/cases-dev.jsonl",
+            self.work / "repair-round09/data/v1/train.jsonl",
+            self.work / "repair-round09/data/v1/dev.jsonl",
+            self.work / "repair-round09/data/v2/train.jsonl",
+            self.work / "repair-round09/data/v2/dev.jsonl",
+            self.work / "repair-round09/data/source-holdout-private.jsonl",
+            self.work / "orrery-round10/learning/data/guards.jsonl",
+            self.work / "orrery-round10/learning/data/controls.jsonl",
+            self.work / "orrery-round10/learning/data/heldout-edits.jsonl",
+            self.work / "orrery-round10/learning/data/anchor.jsonl",
+            self.work / "orrery-round11/quality/data/code-train-cases.jsonl",
+            self.work / "orrery-round11/quality/data/code-dev.jsonl",
+            self.work / "orrery-round11/quality/admitted/code-train-cases.jsonl",
+            self.work / "orrery-round11/quality/admitted/code-dev.jsonl",
+            self.work / "orrery-round11/refinement/corpus/train.jsonl",
+            self.work / "orrery-round11/refinement/corpus/dev.jsonl",
+            self.work / "orrery-round11/quality/admitted/train.jsonl",
+            self.work / "orrery-round11/quality/admitted/dev-sft.jsonl",
         ]
         for path in code_jsonl_paths:
             if not path.is_file():
                 continue
-            self.source_manifests_checked.append(str(path.relative_to(WORK)))
+            self.source_manifests_checked.append(str(path.relative_to(self.work)))
             for row in _iter_jsonl(path):
                 for key in ("family", "group_id"):
                     val = row.get(key)
@@ -294,29 +313,29 @@ class ExclusionRegistry:
 
         # JSON reservation manifests
         for path in [
-            WORK / "repair-round09/data/RESERVATIONS.json",
-            WORK / "training-round08/data/SPLIT.json",
-            WORK / "training-round08/data/anchor-followup/SELECTED.json",
-            WORK / "orrery-round11/quality/admitted/FAMILY-METADATA.json",
+            self.work / "repair-round09/data/RESERVATIONS.json",
+            self.work / "training-round08/data/SPLIT.json",
+            self.work / "training-round08/data/anchor-followup/SELECTED.json",
+            self.work / "orrery-round11/quality/admitted/FAMILY-METADATA.json",
         ]:
             if not path.is_file():
                 continue
-            self.source_manifests_checked.append(str(path.relative_to(WORK)))
+            self.source_manifests_checked.append(str(path.relative_to(self.work)))
             data = json.loads(path.read_text(encoding="utf-8"))
             self._visit_json(data)
 
         # Historical QA facts & fields (R10 & R11)
         for path in [
-            WORK / "orrery-round10/learning/data/facts.jsonl",
-            WORK / "orrery-round10/learning/data/dev.jsonl",
-            WORK / "orrery-round10/learning/data/final.jsonl",
-            WORK / "orrery-round11/quality/data/facts.jsonl",
-            WORK / "orrery-round11/quality/admitted/facts.jsonl",
-            WORK / "orrery-round11/quality/admitted/qa-dev.jsonl",
+            self.work / "orrery-round10/learning/data/facts.jsonl",
+            self.work / "orrery-round10/learning/data/dev.jsonl",
+            self.work / "orrery-round10/learning/data/final.jsonl",
+            self.work / "orrery-round11/quality/data/facts.jsonl",
+            self.work / "orrery-round11/quality/admitted/facts.jsonl",
+            self.work / "orrery-round11/quality/admitted/qa-dev.jsonl",
         ]:
             if not path.is_file():
                 continue
-            self.source_manifests_checked.append(str(path.relative_to(WORK)))
+            self.source_manifests_checked.append(str(path.relative_to(self.work)))
             for row in _iter_jsonl(path):
                 q = row.get("question") or row.get("request")
                 if isinstance(q, str):
@@ -329,9 +348,9 @@ class ExclusionRegistry:
                 if isinstance(row.get("scope"), str):
                     self.historical_qa_scopes.add(row["scope"])
 
-        field_meta = WORK / "orrery-round11/quality/data/FIELD-METADATA.json"
+        field_meta = self.work / "orrery-round11/quality/data/FIELD-METADATA.json"
         if field_meta.is_file():
-            self.source_manifests_checked.append(str(field_meta.relative_to(WORK)))
+            self.source_manifests_checked.append(str(field_meta.relative_to(self.work)))
             meta = json.loads(field_meta.read_text(encoding="utf-8"))
             for split_fields in meta.values():
                 if isinstance(split_fields, list):

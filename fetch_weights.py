@@ -1,9 +1,9 @@
-"""Fetch verified private release shards using the existing authenticated gh CLI.
+"""Fetch verified release shards using the existing authenticated gh CLI.
 
 Usage: python fetch_weights.py dense-214m
 Metadata/config/tokenizer files remain in checkpoints/<name>; downloaded weights
 are published beside weights.json for ordinary local Hugging Face loading.
-Requires Python 3.9+ and `gh auth login` for Krilliac/Orrery-Coder access.
+Requires Python 3.9+ and `gh auth login` (the downloader drives `gh release download` for Krilliac/Orrery-Coder).
 """
 from __future__ import annotations
 

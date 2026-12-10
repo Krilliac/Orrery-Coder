@@ -156,6 +156,79 @@ def get_windows_memory_info() -> dict[str, Any]:
         return {}
 
 
+_COORDINATOR_NEVER_MARKERS = (
+    "dashboard", "neural_map", "relay_watch", "chain_relay_bursts",
+    "resume_chain_after_burst", "checkpoint_pipeline", "extractor", "pytest",
+)
+
+
+def _norm_cmd(text: str) -> str:
+    return text.replace("\\", "/").replace('"', "").lower()
+
+
+def _run_dir_regex(run_dir: Path) -> "re.Pattern[str]":
+    """Regex matching the normalised run dir only at a path boundary (not as a prefix of a sibling dir)."""
+    rd = _norm_cmd(str(Path(run_dir).resolve())).rstrip("/")
+    return re.compile(re.escape(rd) + r"(?=[/\s'\"]|$)")
+
+
+def select_coordinator_pids(processes: list[tuple[int, str, str]], run_dir: Path, self_pid: int) -> list[int]:
+    """Pick only this run's coordinator processes from (pid, name, command line) tuples.
+
+    Matches python/powershell processes running ``launch_coordinator.ps1`` from ``run_dir``, or
+    ``orrery.supervise_train`` / ``orrery.train_lm`` with ``run_dir`` (at a path boundary) on the
+    command line. ``run_dir`` is resolved first. Never selects ``self_pid`` or any
+    viewer/relay/export/test process (see ``_COORDINATOR_NEVER_MARKERS``).
+    """
+    rx = _run_dir_regex(run_dir)
+    launcher_rx = re.compile(rx.pattern.replace(r"(?=", r"/launch_coordinator\.ps1(?=", 1))
+    out: list[int] = []
+    for pid, name, cmd in processes:
+        if pid == self_pid:
+            continue
+        low_name = (name or "").lower()
+        if "python" not in low_name and "powershell" not in low_name and "pwsh" not in low_name:
+            continue
+        norm = _norm_cmd(cmd or "")
+        if not norm:
+            continue
+        # Remove the run-dir text so a run dir whose own name contains a marker is not self-excluding.
+        scrubbed = rx.sub("", norm)
+        if any(m in scrubbed for m in _COORDINATOR_NEVER_MARKERS):
+            continue
+        is_trainer = ("orrery.train_lm" in norm or "orrery.supervise_train" in norm) and rx.search(norm)
+        if launcher_rx.search(norm) or is_trainer:
+            out.append(int(pid))
+    return out
+
+
+def _proc_tuples(allp: list[dict[str, Any]]) -> list[tuple[int, str, str]]:
+    return [(int(p["ProcessId"]), str(p.get("Name") or ""), str(p.get("CommandLine") or "")) for p in allp]
+
+
+def list_windows_processes(timeout: float = 8.0) -> list[dict[str, Any]] | None:
+    """Read-only python/powershell enumeration (Win32_Process). Returns None if enumeration failed."""
+    ps = (
+        "$ErrorActionPreference='Stop'; "
+        "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe' OR "
+        "Name='powershell.exe' OR Name='pwsh.exe'\" | "
+        "Select-Object ProcessId,Name,WorkingSetSize,CommandLine) | ConvertTo-Json -Compress"
+    )
+    enc = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-EncodedCommand", enc], capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        parsed = json.loads(r.stdout.strip())
+    except Exception:
+        return None
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    if not isinstance(parsed, list):
+        return None
+    return [p for p in parsed if isinstance(p, dict) and p.get("ProcessId") is not None]
+
+
 class CommandCenterState:
     """Thread-safe telemetry cache, process controller, and CPU-only job manager."""
 
@@ -434,37 +507,32 @@ class CommandCenterState:
         with self._lock:
             if now - self._proc_cache["ts"] < 3.0 and self._proc_cache["data"]:
                 return self._proc_cache["data"]
-        ps = (
-            "$ps = Get-CimInstance Win32_Process | Where-Object { "
-            "($_.Name -match 'python|powershell') -and ($_.CommandLine -match 'orrery-1b-optb-stage1-2gpu|launch_coordinator') "
-            "} | Select-Object ProcessId,Name,WorkingSetSize,CreationDate,CommandLine; "
-            "@($ps) | ConvertTo-Json -Compress"
-        )
         res: dict[str, Any] = {"running": False, "processes": []}
         try:
-            r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=5)
-            if r.returncode == 0 and r.stdout.strip():
-                parsed = json.loads(r.stdout.strip())
-                if isinstance(parsed, dict):
-                    parsed = [parsed]
-                procs = []
-                for p in parsed:
-                    cmd = str(p.get("CommandLine") or "")
-                    if "orrery-dashboard" in cmd:
-                        continue
-                    role = "trainer" if "orrery.train_lm" in cmd else ("supervisor" if "supervisor" in cmd else "launcher")
-                    procs.append({
-                        "pid": p.get("ProcessId"),
-                        "name": p.get("Name"),
-                        "role": role,
-                        "ws_mb": round(float(p.get("WorkingSetSize") or 0) / (1024**2), 1),
-                    })
-                res = {
-                    "running": any(x["role"] in ("trainer", "supervisor") for x in procs),
-                    "processes": procs,
-                }
+            allp = list_windows_processes(timeout=5)
+            if allp is None:
+                raise RuntimeError("process enumeration failed")
+            keep = set(select_coordinator_pids(_proc_tuples(allp), self.run_dir, os.getpid()))
+            procs = []
+            for p in allp:
+                if int(p["ProcessId"]) not in keep:
+                    continue
+                cmd = str(p.get("CommandLine") or "")
+                role = ("supervisor" if ("supervise_train" in cmd or "supervisor" in cmd)
+                        else ("trainer" if "orrery.train_lm" in cmd else "launcher"))
+                procs.append({
+                    "pid": p.get("ProcessId"),
+                    "name": p.get("Name"),
+                    "role": role,
+                    "ws_mb": round(float(p.get("WorkingSetSize") or 0) / (1024**2), 1),
+                })
+            res = {
+                "running": any(x["role"] in ("trainer", "supervisor") for x in procs),
+                "processes": procs,
+            }
         except Exception as exc:
             res["error"] = str(exc)
+            res["unknown"] = True
         with self._lock:
             self._proc_cache = {"ts": now, "data": res}
         return res
@@ -698,20 +766,41 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
             return {"ok": False, "error": f"Unsupported coordinator action: {action}"}
         proc_info = self.get_coordinator_process()
         if action in ("stop", "restart"):
-            stop_ps = (
-                "Get-CimInstance Win32_Process | Where-Object { "
-                "($_.Name -match 'python|powershell') -and ($_.CommandLine -match 'orrery-1b-optb-stage1-2gpu|launch_coordinator') "
-                "-and ($_.CommandLine -notmatch 'orrery-dashboard') "
-                "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-            )
-            subprocess.run(["powershell.exe", "-NoProfile", "-Command", stop_ps], capture_output=True, text=True, timeout=15)
+            allp = list_windows_processes(timeout=10)
+            if allp is None:
+                return {"ok": False, "error": "Could not enumerate processes; nothing was stopped or relaunched."}
+            pids = select_coordinator_pids(_proc_tuples(allp), self.run_dir, os.getpid())
+            if pids:
+                id_list = ",".join(str(int(x)) for x in pids)
+                subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-Command", f"Stop-Process -Id {id_list} -Force -ErrorAction SilentlyContinue"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                remaining: list[int] = list(pids)
+                for _ in range(10):
+                    time.sleep(0.5)
+                    again = list_windows_processes(timeout=10)
+                    if again is None:
+                        return {"ok": False, "error": "Stop sent, but could not re-enumerate processes to confirm; not relaunching."}
+                    alive = set(select_coordinator_pids(_proc_tuples(again), self.run_dir, os.getpid()))
+                    remaining = [x for x in pids if x in alive]
+                    if not remaining:
+                        break
+                if remaining:
+                    with self._lock:
+                        self._proc_cache["ts"] = 0.0
+                    return {"ok": False, "error": f"Coordinator processes still running after stop: {remaining}"}
             with self._lock:
                 self._proc_cache["ts"] = 0.0
             if action == "stop":
+                if not pids:
+                    return {"ok": True, "message": "No coordinator processes found for this run; nothing to stop."}
                 return {"ok": True, "message": "Stopped Main RTX 5070 Ti Coordinator processes cleanly."}
             time.sleep(3.0)
 
         if action in ("start", "resume", "restart"):
+            if action != "restart" and proc_info.get("unknown"):
+                return {"ok": False, "error": "Could not determine whether the coordinator is running; not launching."}
             if action != "restart" and proc_info.get("running"):
                 return {"ok": False, "error": "Coordinator is already running; use Restart or Stop first."}
             launcher = self.run_dir / "launch_coordinator.ps1"
@@ -749,7 +838,10 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
         if action in ("stop", "restart"):
             stop_n1 = (
                 "Get-CimInstance Win32_Process | Where-Object { "
-                "($_.Name -match 'python|powershell') -and ($_.CommandLine -match 'optb-stage1|launch_worker|orrery\\.train_lm') "
+                "($_.Name -match 'python|powershell') -and ($_.ProcessId -ne $PID) "
+                "-and (($_.CommandLine -match 'launch_worker|launch_node1_worker') "
+                "-or (($_.CommandLine -match 'orrery\\.(train_lm|supervise_train)') -and ($_.CommandLine -match 'optb-stage1'))) "
+                "-and ($_.CommandLine -notmatch 'dashboard|neural_map|relay_watch|chain_relay_bursts|resume_chain_after_burst|checkpoint_pipeline|extractor|pytest') "
                 "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
             )
             enc = base64.b64encode(stop_n1.encode("utf-16-le")).decode("ascii")
@@ -1300,9 +1392,9 @@ def main() -> int:
     ap.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR)
     args = ap.parse_args()
 
-    state = CommandCenterState(run_dir=args.run_dir, port=args.port)
+    state = CommandCenterState(run_dir=args.run_dir.resolve(), port=args.port)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state))
-    print(f"ORRERY_DASHBOARD_READY http://127.0.0.1:{args.port} (run_dir={args.run_dir})", flush=True)
+    print(f"ORRERY_DASHBOARD_READY http://127.0.0.1:{args.port} (run_dir={state.run_dir})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
