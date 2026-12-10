@@ -58,6 +58,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from orrery.execution_guard import (ExecutionRefused, require_execution_permission, selected_execution_backend,
                                     backend_capabilities, bounded_backend_text)
+from orrery.artifact_paths import redacted_tail
 from orrery.process_containment import spawn_contained
 _COMPLETION_TOKEN = contextvars.ContextVar("orrery_completion_token", default=None)
 
@@ -572,7 +573,10 @@ def ensure_cs_template() -> tuple:
                 (d / "Program.cs").unlink()
                 _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = d, None, None
                 return d, None
-            err = f"dotnet restore failed: {out.stderr[-300:] or out.stdout[-300:] or out.launch_error}"
+            # redacted before it is cut, so a cut cannot start inside a path (artifact_paths.redacted_tail)
+            detail = (redacted_tail(out.stderr, 300, REPO_ROOT) or redacted_tail(out.stdout, 300, REPO_ROOT)
+                      or redacted_tail(out.launch_error, 300, REPO_ROOT))
+            err = f"dotnet restore failed: {detail}"
         _CS_TEMPLATE_ERR = err
         _CS_ERR_RETRY_AT = time.monotonic() + _CS_ERROR_COOLDOWN_S
         return None, err

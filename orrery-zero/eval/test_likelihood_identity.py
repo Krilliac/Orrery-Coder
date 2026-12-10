@@ -322,3 +322,21 @@ def test_unavailable_eval_needs_an_explicit_acknowledgement(tmp_path, monkeypatc
     assert record["unavailable_acknowledged"] is True
     cmp = LC.comparability({"limit": None}, record, verdict)
     assert not any("unavailable" in r for r in cmp["reasons"])
+
+
+def test_report_blanks_error_messages_that_name_a_local_path(monkeypatch, tmp_path, tok):
+    """Through the likelihood report: a contract error that names a local file is blanked as a whole (fail closed, the
+    cycle-3 decision), and the contract still fails visibly."""
+    from orrery.artifact_paths import REDACTED_DIAGNOSTIC
+
+    reg, files = _registry(tmp_path)
+    monkeypatch.setattr(LC, "gold_set_files", lambda sets, mbpp=None: {s: files[s] for s in sets})
+    monkeypatch.setattr(LC, "_git_revision", lambda: "abc123")
+    missing = tmp_path / "no-such-freeze.json"
+    res, _ = _run_main(monkeypatch, tmp_path, tok, reg, extra=("--limit", "2", "--freeze", str(missing)))
+    errors = res["contract"]["errors"]
+    assert res["contract"]["ok"] is False and REDACTED_DIAGNOSTIC in errors
+    assert not any("no-such-freeze" in e for e in errors)
+    text = json.dumps(res)
+    assert str(tmp_path) not in text and str(tmp_path).replace("\\", "\\\\") not in text
+    assert str(tmp_path).replace("\\", "\\\\\\\\") not in text
