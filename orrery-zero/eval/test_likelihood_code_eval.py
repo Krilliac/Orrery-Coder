@@ -222,13 +222,11 @@ def test_decontamination_check_is_on_by_default_and_model_optional_only_for_chec
 
 
 def test_decontamination_only_runs_without_a_model(monkeypatch, tmp_path, capsys):
-    import types
-
     class Filter:
         def check_document(self, text):
             return None
 
-    monkeypatch.setitem(sys.modules, "orrery.wasi_factory", types.SimpleNamespace(OrreryZeroDecontaminator=Filter))
+    monkeypatch.setattr(LC, "build_eval_contract", lambda files, **k: ({"ok": True, "errors": []}, Filter()))
     out = tmp_path / "d.json"
     res = LC.main(["--decontamination-only", "--sets", "bash_suite", "--limit", "3", "--out", str(out)])
     assert res["decontamination"]["numbers_usable"] is False and res["decontamination"]["uncovered_sets"] == ["bash_suite"]
