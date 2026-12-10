@@ -102,7 +102,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0"); self.end_headers()
     def do_DELETE(self):
         open(os.path.join(os.path.dirname(out), "deletes.log"), "a").write(self.path.split("/session/")[1] + "\n")
-        self.send_response(499); self.send_header("Content-Length", "0"); self.end_headers()
+        st = os.path.join(os.path.dirname(out), "delete_status")  # 204 as the XML API answers, unless a test overrides it
+        self.send_response(int(open(st).read()) if os.path.exists(st) else 204)
+        self.send_header("Content-Length", "0"); self.end_headers()
     def do_PUT(self):
         name = self.path.split("/session/")[1]
         n = int(self.headers.get("Content-Length", "0"))
@@ -163,7 +165,7 @@ run_vm() {  # run_vm <QB_RUN_AS value>
 reset() {
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null || true
     if [ "$(id -u)" = 0 ]; then drop_mounts; fi
-    rm -rf "$T/out" "$T/work" "$T/secrets" "$T/starts.log" "$T/deletes.log" "$T/md" "$T/booted" "$T/leak.txt" "$T"/ci-*
+    rm -rf "$T/out" "$T/work" "$T/secrets" "$T/starts.log" "$T/deletes.log" "$T/delete_status" "$T/md" "$T/booted" "$T/leak.txt" "$T"/ci-*
     echo 0 > "$T/io_uring_disabled"
     # the stand-in metadata server is root-only, like the real one (the scans would rightly flag a readable copy)
     mkdir -p "$T/out" "$T/ci-run" "$T/ci-lib" "$MD"; chmod 755 "$T/ci-run" "$T/ci-lib"; chmod 700 "$T/md"
@@ -204,12 +206,15 @@ if run_vm ""; then echo "FAIL: a second boot should exit non-zero"; exit 1; fi
 mkdir -p "$T/secrets/sessions"; printf 'http://127.0.0.1:%s/session/FAILED' "$PORT" > "$T/secrets/sessions/FAILED"
 if run_vm ""; then echo "FAIL: a second boot should exit non-zero"; exit 1; fi
 [ -f "$T/out/FAILED" ] && grep -q "second boot" "$T/out/FAILED" && grep -q "second boot" "$T/work/vm.log" \
-    || { cat "$T/stdout.txt"; echo "FAIL: second boot not reported"; exit 1; }
+    && [ ! -e "$T/secrets/sessions" ] || { cat "$T/stdout.txt"; echo "FAIL: second boot not reported / sessions left"; exit 1; }
 echo "ok 2: a second boot uploads FAILED if it still can, and stops"
 
 # 3. a failing run: FAILED marker, receipts still uploaded
 reset
+echo 500 > "$T/delete_status"   # a cancel GCS does not confirm is logged, not counted
 if STUB_EXIT=4 run_vm ""; then echo "FAIL: run 3 should exit non-zero"; exit 1; fi
+grep -q "cancel of the DONE session failed (HTTP 500)" "$T/work/vm.log" && grep -q "cancelled 0 unused upload sessions" "$T/work/vm.log" \
+    || { cat "$T/work/vm.log"; echo "FAIL: run 3 counted an unconfirmed cancel"; exit 1; }
 [ -f "$T/out/FAILED" ] && [ ! -f "$T/out/DONE" ] && [ -f "$T/out/quick.ckA.out.tgz" ] || { echo "FAIL: run 3 markers"; exit 1; }
 grep -qx DONE "$T/deletes.log" || { echo "FAIL: run 3 did not cancel the DONE session"; exit 1; }
 echo "ok 3: FAILED marker, receipts still uploaded"
@@ -261,7 +266,7 @@ if [ "$(id -u)" = 0 ] && command -v iptables >/dev/null 2>&1 && command -v syste
     grep -q '"user":"qbt1"' "$T/out/undertrained.ckA.json" && grep -q '"user":"qbt2"' "$T/out/undertrained.ckB.json" \
         || { echo "FAIL: histogram scan not run as the label's user"; exit 1; }
     for d in ckA/out/undertrained/ckA:qbt1 ckB/out/undertrained/ckB:qbt2 ckA/out/quick/ckA:qbt1 ckB/out/quick/ckB:qbt2 \
-             ckA/out/full/ckA:qbt1 ckA/home/quick:qbt1 ckA/home/full:qbt1 ckA/home/undertrained:qbt1 ckB/tmp:qbt2 ckB/vartmp:qbt2; do
+             ckA/out/full/ckA:qbt1 ckA/home/quick:qbt1 ckA/home/full:qbt1 ckA/home/undertrained:qbt1 ckB/tmp/quick:qbt2 ckB/vartmp/quick:qbt2 ckA/tmp/full:qbt1 ckA/vartmp/undertrained:qbt1; do
         [ "$(stat -c '%U %a' "$T/work/lbl/${d%%:*}")" = "${d##*:} 700" ] || { echo "FAIL: ownership of ${d%%:*}"; exit 1; }
     done
     # each label on its own fixed-size ext4, nosuid,nodev; io_uring off
@@ -273,6 +278,7 @@ if [ "$(id -u)" = 0 ] && command -v iptables >/dev/null 2>&1 && command -v syste
     [ ! -e "$T/secrets/sessions" ] || { echo "FAIL: session URIs left"; exit 1; }
     for want in "sandbox: io_uring_setup refused (EPERM; root: ok)" "control: root connects to socket files" \
                 "sandbox: no socket file accepts a connection" "sandbox: writable directories are exactly the expected ones" \
+                "sandbox: each of root's" \
                 "sandbox: /tmp is on the label's own file system" "sandbox: /var/tmp is on the label's own file system"; do
         [ "$(grep -cF "ok   $want" "$T/work/vm.log")" = 2 ] || { cat "$T/work/vm.log"; echo "FAIL: judge line '$want' (twice)"; exit 1; }
     done
@@ -326,6 +332,8 @@ s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1], 0o
     run_vm qbt && { kill "$PLANT"; echo "FAIL: run 13 should exit non-zero"; exit 1; }
     kill "$PLANT" 2>/dev/null; rm -f "$T/plant.sock"
     expect_failed "run 13" "FAIL sandbox: no socket file accepts a connection .*plant.sock"
+    grep -q "FAIL sandbox: each of root's .*plant.sock.*'ok'" "$T/work/vm.log" \
+        || { cat "$T/work/vm.log"; echo "FAIL: run 13: root's socket list not retried in the unit"; exit 1; }
     echo "ok 13: a reachable host socket file stops the run"
 else
     echo "skip 8-12: needs root, iptables and a running systemd (try: wsl -d Ubuntu-24.04 -u root)"

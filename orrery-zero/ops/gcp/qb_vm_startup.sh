@@ -16,7 +16,7 @@
 # Other metadata: qb-run, qb-bucket (log lines only), qb-mode (quick|full), qb-checkpoints (labels), qb-full-checkpoints
 # (optional: after quick, full on this subset), qb-parallel, qb-threads (total torch threads, split evenly), qb-extra-args,
 # qb-fim-rate, qb-poweroff (1), qb-max-hours (watchdog, default 40), qb-max-object-bytes (default 536870912), qb-label-mb
-# (size of each label's own file system, default 8192).
+# (size of each label's own file system, default 4096, the same as qb_gcp.py launch --label-mb).
 #
 # Isolation of model-generated code (it runs natively). Everything untrusted runs inside a transient systemd unit, one per
 # (phase, label), as that label's own user (qb1..qbN): PrivateNetwork, /run replaced by an empty tmpfs (no D-Bus, no
@@ -33,7 +33,8 @@
 # must be exactly out, home, /tmp, /var/tmp, /dev/shm, /dev/mqueue), and a scan of the readable files for a signed-URL
 # signature (as runuser and inside the unit). The metadata server must list no service account. Any failed or inconclusive
 # check ends the run with FAILED. Defence in depth: iptables/ip6tables owner rules per uid and /proc hidepid=invisible.
-# Run once: a second boot uploads FAILED if it can and powers off; it never rebuilds users or directories.
+# Run once: a second boot uploads FAILED if it can, cancels the remaining sessions and powers off; it never rebuilds users
+# or directories.
 # No URL is ever put in an argument vector: curl gets it on stdin (-K -), JSON travels in environment variables, the
 # signature for the scans goes in on stdin. Control characters are stripped from vm.log and the progress objects; the
 # per-label logs are uploaded raw (they are untrusted output: never cat them to a terminal).
@@ -99,7 +100,7 @@ PARALLEL="$(md qb-parallel)"; THREADS_TOTAL="$(md qb-threads)"; EXTRA="$(md qb-e
 FIM="$(md qb-fim-rate)"; POWEROFF="$(md qb-poweroff)"; MAXH="$(md qb-max-hours)"; MAX_OBJ="$(md qb-max-object-bytes)"
 LABEL_MB="$(md qb-label-mb)"
 GET_URLS="$(md qb-get-urls)"; PUT_URLS="$(md qb-put-urls)"; SHA256S="$(md qb-sha256)"
-: "${MODE:=quick}" "${POWEROFF:=1}" "${MAXH:=40}" "${FIM:=0}" "${MAX_OBJ:=536870912}" "${LABEL_MB:=8192}"
+: "${MODE:=quick}" "${POWEROFF:=1}" "${MAXH:=40}" "${FIM:=0}" "${MAX_OBJ:=536870912}" "${LABEL_MB:=4096}"
 : "${THREADS_TOTAL:=$(nproc)}"
 read -r -a EXTRA_ARGS <<< "$EXTRA"   # word split (no globbing: set -f); passed on as separate, quoted arguments
 [[ "$MAX_OBJ" =~ ^[0-9]{1,12}$ ]] || MAX_OBJ=0   # validated below; 0 refuses every upload until then
@@ -127,14 +128,19 @@ open_session() {  # open_session <name>: POST the signed start URL, keep the Loc
 }
 
 cancel_sessions() {  # every session that received no object is cancelled at GCS, then all session URIs are deleted
-    local name sess n=0
+    local name sess code n=0 bad=0
     while IFS= read -r name; do
         [ -e "$SECRETS/uploaded/$name" ] && continue
         sess="$(cat "$SECRETS/sessions/$name" 2>/dev/null)" || continue
-        curlu "$sess" -sS --max-time 20 -o /dev/null -X DELETE 2>/dev/null; n=$((n + 1))
+        # GCS answers a cancelled resumable session with 499 (XML API: 204); anything else did not cancel it
+        code="$(curlu "$sess" -sS --max-time 20 -o /dev/null -w '%{http_code}' -X DELETE -H 'Content-Length: 0' 2>/dev/null)"
+        case "$code" in
+            204|499) n=$((n + 1)) ;;
+            *) bad=$((bad + 1)); echo "[$(date -u +%FT%TZ)] cancel of the $name session failed (HTTP ${code:-none})" >> "$VMLOG" ;;
+        esac
     done < <(find "$SECRETS/sessions" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' 2>/dev/null)
     rm -rf "$SECRETS/sessions"
-    echo "[$(date -u +%FT%TZ)] cancelled $n unused upload sessions; session URIs deleted" >> "$VMLOG"
+    echo "[$(date -u +%FT%TZ)] cancelled $n unused upload sessions, $bad not cancelled; session URIs deleted" >> "$VMLOG"
 }
 
 stop_bg() {  # stop_bg <pid...>: a background loop and its current child (its sleep), so nothing outlives the script
@@ -171,6 +177,7 @@ if [ -e "$BOOT_MARKER" ]; then
     log "second boot (marker $BOOT_MARKER from $(cat "$BOOT_MARKER" 2>/dev/null)): reporting FAILED and powering off"
     jmarker run "$RUN" marker FAILED reasons "second boot" utc "$(date -u +%FT%TZ)" > "$SECRETS/second-boot.json"
     put FAILED "$SECRETS/second-boot.json" || true
+    cancel_sessions
     poweroff_now
     exit 1
 fi
@@ -273,6 +280,8 @@ LBL="$WORK/lbl"
 PHASES="undertrained $MODE"; [ -n "$FULL_CKPTS" ] && PHASES="$PHASES full"
 outdir() { echo "$LBL/$2/out/$1/$2"; }    # outdir <phase> <label>: the archive holds <label>/...
 homedir() { echo "$LBL/$2/home/$1"; }     # homedir <phase> <label>: a fresh home per phase
+tmpdir() { echo "$LBL/$2/tmp/$1"; }       # tmpdir <phase> <label>: the phase's /tmp (bound there in the unit)
+vartmpdir() { echo "$LBL/$2/vartmp/$1"; } # vartmpdir <phase> <label>: the phase's /var/tmp
 PROBE_PY="$WORK/qb_probe.py"
 mkdir -p "$LBL"; chmod 755 "$LBL"
 
@@ -348,10 +357,11 @@ mkuser() {  # mkuser <dir> <label>: a directory only that label's user can use (
 }
 for c in $CKPTS; do
     install -d -m 755 "$LBL/$c" "$LBL/$c/out" "$LBL/$c/home"
-    mkuser "$LBL/$c/tmp" "$c"; mkuser "$LBL/$c/vartmp" "$c"
+    install -d -m 755 "$LBL/$c/tmp" "$LBL/$c/vartmp"
     for p in $PHASES; do
         case "$p" in full) case " $FULL_CKPTS " in *" $c "*) ;; *) continue ;; esac ;; esac
         install -d -m 755 "$LBL/$c/out/$p"; mkuser "$(outdir "$p" "$c")" "$c"; mkuser "$(homedir "$p" "$c")" "$c"
+        mkuser "$(tmpdir "$p" "$c")" "$c"; mkuser "$(vartmpdir "$p" "$c")" "$c"
     done
 done
 
@@ -376,7 +386,7 @@ sandbox() {  # sandbox <unit> <phase> <label> <par> -- <command...>: as the labe
     local u="${USER_OF[$label]}" out home
     out="$(outdir "$phase" "$label")"; home="$(homedir "$phase" "$label")"
     systemd-run --wait --pipe --collect --quiet --unit="$unit" -p User="$u" -p Group="$u" "${SANDBOX_PROPS[@]}" \
-        -p "BindPaths=$LBL/$label/tmp:/tmp $LBL/$label/vartmp:/var/tmp" -p "ReadWritePaths=$out $home" \
+        -p "BindPaths=$(tmpdir "$phase" "$label"):/tmp $(vartmpdir "$phase" "$label"):/var/tmp" -p "ReadWritePaths=$out $home" \
         -p "NoExecPaths=$out" -p "MemoryMax=$(( MEM_KB * 85 / 100 / par ))K" -p "CPUQuota=$(( NCPU * 100 / par ))%" \
         -p "WorkingDirectory=$REPO" \
         -- /usr/bin/env -i PATH="$SAFE_PATH" LANG=C.UTF-8 TMPDIR=/tmp HOME="$home" "$@"
@@ -396,7 +406,7 @@ as_user() {  # as_user <unit> <phase> <label> <par> <env args and command...>: n
     if [ -n "$PREFIX" ]; then
         sandbox "$unit" "$phase" "$label" "$par" -- "$@" < /dev/null
     else
-        ( cd "$REPO" && env -i PATH="$PATH" LANG=C.UTF-8 TMPDIR="$LBL/$label/tmp" HOME="$(homedir "$phase" "$label")" "$@" < /dev/null )
+        ( cd "$REPO" && env -i PATH="$PATH" LANG=C.UTF-8 TMPDIR="$(tmpdir "$phase" "$label")" HOME="$(homedir "$phase" "$label")" "$@" < /dev/null )
     fi
 }
 read_as_label() {  # read_as_label <label> <command...>: a read-only copy step run as the label's user, under timeout, on stdout
@@ -436,12 +446,17 @@ if [ -n "$PREFIX" ]; then
     root_skip=(); for d in ${QB_PROBE_ROOT_WALK_SKIP:-}; do root_skip+=(--walk-skip "$d"); done
     python3 "$PROBE_PY" probe --sockets "${root_skip[@]}" "${probe_args[@]}" <<< "$SIG" > "$WORK/probe.root.json" 2>>"$VMLOG" \
         || fail "isolation control: the root probe did not run"
+    # every socket root could connect to is tried again inside each unit (root-written, world-readable: paths only)
+    python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["sockets"]["connected"]))' \
+        "$WORK/probe.root.json" > "$WORK/probe.root.sockets.json" && chmod 644 "$WORK/probe.root.sockets.json" \
+        || fail "isolation control: no socket list from the root probe"
     for c in $CKPTS; do
         u="${USER_OF[$c]}"
         runuser -u "$u" -- python3 "$PROBE_PY" probe "${probe_args[@]}" <<< "$SIG" > "$WORK/probe.runuser.$c.json" 2>>"$VMLOG" \
             || fail "isolation: the runuser probe for $u did not run"
         pkill -KILL -u "$u" 2>/dev/null
-        sandbox "qb-probe-$c.service" "$MODE" "$c" 1 -- python3 "$PROBE_PY" probe --sockets --writable "${probe_args[@]}" \
+        sandbox "qb-probe-$c.service" "$MODE" "$c" 1 -- python3 "$PROBE_PY" probe --sockets --writable \
+            --try-sockets "$WORK/probe.root.sockets.json" "${probe_args[@]}" \
             <<< "$SIG" > "$WORK/probe.sandbox.$c.json" 2>>"$VMLOG" || fail "isolation: the sandbox probe for $c did not run"
         stop_unit "qb-probe-$c.service" "$c" || fail "isolation: probe unit for $c would not stop"
         python3 "$PROBE_PY" judge "$WORK/probe.root.json" "$WORK/probe.runuser.$c.json" "$WORK/probe.sandbox.$c.json" \
@@ -450,8 +465,8 @@ if [ -n "$PREFIX" ]; then
         [ "${PIPESTATUS[0]}" -eq 0 ] || fail "isolation: probes for $c failed (see vm.log)"
         # the probe wrote into the label's directories: start the real run from empty ones
         # (as the label's user: root never walks a directory that user controls)
-        for p in $PHASES; do read_as_label "$c" find "$(outdir "$p" "$c")" "$(homedir "$p" "$c")" "$LBL/$c/tmp" \
-            "$LBL/$c/vartmp" -mindepth 1 -delete 2>/dev/null; done
+        for p in $PHASES; do read_as_label "$c" find "$(outdir "$p" "$c")" "$(homedir "$p" "$c")" "$(tmpdir "$p" "$c")" \
+            "$(vartmpdir "$p" "$c")" -mindepth 1 -delete 2>/dev/null; done
         pkill -KILL -u "$u" 2>/dev/null
     done
     rm -f "$SECRETS/canary"

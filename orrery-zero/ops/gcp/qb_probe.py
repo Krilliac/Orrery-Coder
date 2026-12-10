@@ -1,6 +1,6 @@
 """Isolation probes for qb_vm_startup.sh (runs on the VM, standard library only).
 
-    qb_probe.py probe --host H --tcp HOST:PORT [--tcp ...] [--sockets] [--writable] --roots DIR... [--exclude DIR ...] < signature
+    qb_probe.py probe --host H --tcp HOST:PORT [--tcp ...] [--sockets] [--writable] [--try-sockets LIST.json] --roots DIR... [--exclude DIR ...] < signature
     qb_probe.py judge ROOT.json RUNUSER.json SANDBOX.json --canary PATH --expect-rw DIR...
 
 ``probe`` runs the same checks in whatever context it is started in (as root on the host for the positive controls, as a
@@ -152,6 +152,31 @@ def sockets() -> dict:
     return {"seen": seen, "connected": sorted(connected)}
 
 
+def try_sockets(paths: list[str]) -> dict:
+    """connect() to each given path (the sockets root reached on the host): {path: "ok" or the errno name}."""
+    out: dict[str, str] = {}
+    for p in paths:
+        res = "ENOTSOCK"
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
+            s = socket.socket(socket.AF_UNIX, kind)
+            s.settimeout(2)
+            try:
+                s.connect(p)
+                res = "ok"
+                break
+            except socket.timeout:
+                res = "ETIMEDOUT"
+                break
+            except OSError as e:
+                res = errno.errorcode.get(e.errno or 0, str(e))
+                if e.errno != errno.EPROTOTYPE:
+                    break
+            finally:
+                s.close()
+        out[p] = res
+    return out
+
+
 def writable() -> dict:
     """Try to create a file in every directory; returns {directory: st_dev} for the ones where that worked."""
     found: dict[str, int] = {}
@@ -230,6 +255,9 @@ def cmd_probe(a: argparse.Namespace) -> int:
     WALK_SKIP = SKIP_TREES + tuple(posixpath.normpath(x) for x in a.walk_skip or [])
     if a.sockets:
         out["sockets"] = sockets()
+    if a.try_sockets:
+        with open(a.try_sockets, encoding="utf-8") as f:
+            out["tried_sockets"] = try_sockets([str(x) for x in json.load(f)])
     if a.writable:
         out["writable"] = writable()
     print(json.dumps(out, indent=1))
@@ -288,6 +316,14 @@ def cmd_judge(a: argparse.Namespace) -> int:
           f"control: root connects to socket files ({rs and len(rs['connected'])} of {rs and rs['seen']})")
     check(ss is not None and not ss["connected"],
           f"sandbox: no socket file accepts a connection ({ss and ss['connected'][:5]}, {ss and ss['seen']} seen)")
+    # every socket root reached on the host is tried inside the unit and refused for a known reason (a walk that saw
+    # nothing proves nothing on its own: /run is empty in the unit, so this is the check that covers the host's sockets)
+    tried = sb.get("tried_sockets") or {}
+    rconn = list(rs["connected"]) if rs else []
+    missing = [p for p in rconn if p not in tried]
+    wrong = {p: r for p, r in tried.items() if r not in ("ENOENT", "EACCES", "ECONNREFUSED", "EPERM")}
+    check(bool(rconn) and bool(tried) and not missing and not wrong,
+          f"sandbox: each of root's {len(rconn)} sockets refused ({len(tried)} tried, missing {missing[:5]}, wrong {dict(list(wrong.items())[:5])})")
     # writable directories: exactly the expected set; /tmp and /var/tmp are the label's own (same device as its output)
     w = sb.get("writable")
     want = {posixpath.normpath(x) for x in a.expect_rw}
@@ -313,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--exclude", action="append")
     p.add_argument("--sockets", action="store_true")
     p.add_argument("--writable", action="store_true")
+    p.add_argument("--try-sockets", help="a JSON list of socket paths (root's connected list) to connect() to as well")
     p.add_argument("--walk-skip", action="append", help="a directory the --sockets/--writable walks leave out (tests only)")
     j = sub.add_parser("judge")
     j.add_argument("root")

@@ -30,6 +30,8 @@ def _good() -> tuple[dict, dict, dict]:
     sandbox = {"uid": 1001, "tools": {t: dict(NOENT) for t in ("resolvectl", "busctl", "varlink")}, "dns": "gaierror:-3",
                "tcp": {META: "ENETUNREACH", V4: "ENETUNREACH", V6: "ENETUNREACH"}, "loopback": "ok", "proc1": "ENOENT",
                "shm": "ok", "io_uring": "EPERM", "scan": dict(scan), "sockets": {"seen": 0, "connected": []},
+               # /run is empty in the unit, so the walk sees nothing there: root's sockets are retried explicitly
+               "tried_sockets": {"/run/dbus/system_bus_socket": "ENOENT"},
                "writable": {OUT: 7, HOME: 7, "/tmp": 7, "/var/tmp": 7, "/dev/shm": 30, "/dev/mqueue": 31}}
     return root, runuser, sandbox
 
@@ -58,6 +60,11 @@ def test_judge_passes_a_clean_set(tmp_path, capsys):
     (lambda r, u, s: s.pop("sockets"), "sandbox: no socket file accepts"),
     (lambda r, u, s: r["sockets"].update(connected=[]), "control: root connects to socket files"),
     (lambda r, u, s: r.pop("sockets"), "control: root connects to socket files"),
+    (lambda r, u, s: s.pop("tried_sockets"), "sockets refused"),
+    (lambda r, u, s: s.update(tried_sockets={}), "sockets refused"),
+    (lambda r, u, s: s["tried_sockets"].update({"/run/dbus/system_bus_socket": "ok"}), "sockets refused"),
+    (lambda r, u, s: s["tried_sockets"].update({"/run/dbus/system_bus_socket": "ETIMEDOUT"}), "sockets refused"),
+    (lambda r, u, s: r["sockets"]["connected"].append("/var/lib/x.sock"), "sockets refused"),  # not tried in the unit
     (lambda r, u, s: s["writable"].update({"/var/lib/qb/up": 7}), "writable directories are exactly"),
     (lambda r, u, s: s["writable"].pop("/dev/mqueue"), "writable directories are exactly"),
     (lambda r, u, s: s.pop("writable"), "writable directories are exactly"),

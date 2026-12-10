@@ -27,7 +27,8 @@ V4 **signed URLs** that you mint on your machine and put in the instance metadat
   variables and uploads `progress.00.txt`; when that object exists, remove the URLs from the instance metadata with the
   `gcloud compute instances remove-metadata <instance> --keys=qb-get-urls,qb-put-urls` line that `launch` prints (it is not run
   for you: `launch --execute` only creates the instance). At the end the VM cancels every session that received no object
-  (`DELETE` on the session URI, so a run that wrote `DONE` can no longer write `FAILED` and vice versa) and deletes the URIs;
+  (`DELETE` on the session URI; only a 499 or 204 answer counts as cancelled, anything else is logged; so a run that wrote
+  `DONE` can no longer write `FAILED` and vice versa) and deletes the URIs; a second boot does the same after its `FAILED`;
   `fetch` refuses a run that holds both markers anyway. `upload` sends exactly the parts named in `bundle.sha256.json` plus that
   file, nothing else from the bundle directory (which also holds the `launch-*` metadata directories with live URLs).
 * `--region` is the bucket's location, read once under your own credentials (`gcloud storage buckets describe`). Real gcloud
@@ -47,7 +48,7 @@ Isolation on the VM (all checked before any model-generated code runs; a failed 
   systemd-resolved varlink socket, so resolved cannot be used as a DNS channel; no cloud-init data, no snapd), `ProtectProc=invisible`,
   `ProtectSystem=strict` with only the checkpoint's own output directory (`NoExecPaths`) and a fresh home per phase writable
   (home keeps exec: the C# template is built under the multilang cache there), `/tmp` and `/var/tmp` bound to the checkpoint's own
-  directories, `ProtectHome`, a private 1 GiB `/dev/shm`, `PrivateDevices`, `PrivateIPC`, `NoNewPrivileges`, an empty capability set, `RestrictNamespaces`, `RestrictSUIDSGID`,
+  per-phase directories, `ProtectHome`, a private 1 GiB `/dev/shm`, `PrivateDevices`, `PrivateIPC`, `NoNewPrivileges`, an empty capability set, `RestrictNamespaces`, `RestrictSUIDSGID`,
   `LockPersonality`, the `Protect{KernelTunables,KernelModules,KernelLogs,ControlGroups,Clock,Hostname}` set,
   `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` (INET only reaches the unit's own loopback), `SystemCallFilter=@system-service`
   minus `io_uring_setup io_uring_enter io_uring_register` (and `kernel.io_uring_disabled=2` for the whole VM, set before any run
@@ -65,7 +66,8 @@ Isolation on the VM (all checked before any model-generated code runs; a failed 
   fail with `ENETUNREACH` (a loopback connect inside the unit must work, so the failures are not a broken socket layer).
   `/proc/1` must be invisible, and `io_uring_setup` must fail with `EPERM`. Inside the unit the probe also walks `/` (without
   `/proc` and `/sys`, never following links): it `connect()`s to every socket file, and none may accept (root's walk must connect
-  to at least one: the control), and it tries to create a file in every directory, and the directories where that works must be
+  to at least one: the control). The unit's `/run` is empty, so the walk alone would see little: every socket root connected
+  to is also tried by path inside the unit, and each must be refused with `ENOENT`, `EACCES`, `ECONNREFUSED` or `EPERM`. It tries to create a file in every directory, and the directories where that works must be
   exactly the output directory, the home, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`, with `/tmp` and `/var/tmp` on the
   checkpoint's own file system. A **secret scan** looks for one signed URL's signature (passed on stdin, never in argv) in every
   readable file under `/run /etc /var/lib /var/log /tmp /var/tmp /dev/shm /home`, as each user through `runuser` and inside the
