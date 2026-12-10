@@ -8,10 +8,13 @@
 #          Copied: the eval registry's evalsets / scratch / work files (plus the export's manifest.json), the anchor's
 #          two files, and per checkpoint config.json, model*.safetensors (+ index), tokenizer*, generation_config.json,
 #          special_tokens_map.json, *.py and a sibling stage_receipt.json. Never a dotfile (.env, ...).
+#   pack-parts <out dir> <ckpt/hf> ...   the same content split into common.tar and ckpt-<label>.tar (extract all into
+#          one directory; TOKEN_HISTOGRAM=<token_histogram.npy> is added to common.tar when set)
 #   setup  (fresh Ubuntu VM, needs sudo and network) install the toolchains and a CPU-only venv
 #   run    (VM) read an extracted bundle (<bundle dir> is the "bundle" directory) and write receipts to <out dir>;
 #          refuses unless ORRERY_QB_DISPOSABLE_VM=1 (generated code runs natively, unsandboxed):
 #            ORRERY_QB_DISPOSABLE_VM=1 orrery-zero/ops/quality_baseline_vm.sh run <bundle dir> <out dir> [args...]
+#          QB_ONLY="<label> ..." limits it to those checkpoints, QB_THREADS=N sets --threads (default nproc)
 #   all    (VM) setup, extract <bundle.tar> into a fresh mktemp directory, then run: all <bundle.tar> <out dir> [args]
 #
 # The repository is only read: no file is written under it (bytecode caching is off, the venv, caches and outputs live
@@ -26,6 +29,14 @@ export PYTHONDONTWRITEBYTECODE=1
 
 die() { echo "quality_baseline_vm: $*" >&2; exit 1; }
 need() { [ -n "${!1:-}" ] || die "set $1 (see the header of this script)"; }
+
+pick_python() {  # a Python that really runs (on Windows `python3` is often a Store stub that prints nothing)
+    local c
+    for c in "${PYTHON:-}" python3 python; do
+        [ -n "$c" ] && "$c" -c 'import json' >/dev/null 2>&1 && { PYTHON="$c"; return 0; }
+    done
+    die "no working python3/python on PATH (set PYTHON)"
+}
 
 registry_files() {  # registry paths under one root, one per line
     "${PYTHON:-python3}" - "$REGISTRY" "$1" <<'PY'
@@ -44,19 +55,12 @@ copy_file() {  # copy_file <src> <dest>: a regular, non-dot file only
     cp "$1" "$2"
 }
 
-cmd_pack() {
-    local tarball="${1:?usage: pack <bundle.tar> <ckpt/hf> [<ckpt/hf> ...]}"
-    shift
-    [ "$#" -gt 0 ] || die "usage: pack <bundle.tar> <ckpt/hf> [<ckpt/hf> ...]"
-    need EVALSETS; need ANCHOR; need SCRATCH; need WORK
-    command -v "${PYTHON:-python3}" >/dev/null 2>&1 || PYTHON=python
-    STAGE="$(mktemp -d)"
-    trap 'rm -rf "${STAGE:-}"' EXIT
-    local stage="$STAGE"
+stage_common() {  # stage_common <stage dir>: registry files, the anchor, the optional training manifest and histogram
+    local stage="$1" rel root src
     mkdir -p "$stage/bundle/checkpoints"
-    local rel root src
     for root in evalsets scratch work; do
         case "$root" in evalsets) src="$EVALSETS" ;; scratch) src="$SCRATCH" ;; *) src="$WORK" ;; esac
+        [ -n "$(registry_files "$root")" ] || die "the eval registry lists no files for root $root (no working python?)"
         while IFS= read -r rel; do
             rel="${rel%$'\r'}"
             copy_file "$src/$rel" "$stage/bundle/$root/$rel"
@@ -65,30 +69,70 @@ cmd_pack() {
     copy_file "$EVALSETS/manifest.json" "$stage/bundle/evalsets/manifest.json"
     copy_file "$ANCHOR/anchor_manifest.json" "$stage/bundle/anchor/anchor_manifest.json"
     copy_file "$ANCHOR/anchor_docs.jsonl" "$stage/bundle/anchor/anchor_docs.jsonl"
-    local ckpt name dest f base
-    for ckpt in "$@"; do
-        ckpt="${ckpt%/}"
-        name="$(basename "$(dirname "$ckpt")")"
-        [ -f "$ckpt/config.json" ] || die "not an HF checkpoint dir: $ckpt"
-        [ ! -e "$stage/bundle/checkpoints/$name" ] || die "two checkpoints share the parent name $name"
-        dest="$stage/bundle/checkpoints/$name/$(basename "$ckpt")"
-        for f in "$ckpt"/*; do
-            base="$(basename "$f")"
-            case "$base" in
-                config.json|model*.safetensors|model.safetensors.index.json|tokenizer*|generation_config.json\
-                |special_tokens_map.json|*.py) [ -f "$f" ] && copy_file "$f" "$dest/$base" ;;
-            esac
-        done
-        [ -n "$(ls "$dest"/*.safetensors 2>/dev/null)" ] || die "no safetensors weights in $ckpt"
-        if [ -f "$(dirname "$ckpt")/stage_receipt.json" ]; then
-            copy_file "$(dirname "$ckpt")/stage_receipt.json" "$stage/bundle/checkpoints/$name/stage_receipt.json"
-        fi
-    done
     if [ -n "${TRAINING_MANIFEST:-}" ]; then
         cp "$TRAINING_MANIFEST" "$stage/bundle/training_manifest.json"
     fi
-    tar -C "$stage" -cf - bundle > "$tarball"  # via stdout: GNU tar would read "C:/..." as a remote host
+    # the token histogram of the shard scan (optional): lets the VM run the under-trained-token scan
+    if [ -n "${TOKEN_HISTOGRAM:-}" ]; then
+        copy_file "$TOKEN_HISTOGRAM" "$stage/bundle/token_histogram.npy"
+    fi
+}
+
+stage_ckpt() {  # stage_ckpt <stage dir> <ckpt/hf>: one checkpoint, labelled by its parent directory name
+    local stage="$1" ckpt="${2%/}" name dest f base
+    name="$(basename "$(dirname "$ckpt")")"
+    [ -f "$ckpt/config.json" ] || die "not an HF checkpoint dir: $ckpt"
+    [ ! -e "$stage/bundle/checkpoints/$name" ] || die "two checkpoints share the parent name $name"
+    dest="$stage/bundle/checkpoints/$name/$(basename "$ckpt")"
+    for f in "$ckpt"/*; do
+        base="$(basename "$f")"
+        case "$base" in
+            config.json|model*.safetensors|model.safetensors.index.json|tokenizer*|generation_config.json\
+            |special_tokens_map.json|*.py) [ -f "$f" ] && copy_file "$f" "$dest/$base" ;;
+        esac
+    done
+    [ -n "$(ls "$dest"/*.safetensors 2>/dev/null)" ] || die "no safetensors weights in $ckpt"
+    if [ -f "$(dirname "$ckpt")/stage_receipt.json" ]; then
+        copy_file "$(dirname "$ckpt")/stage_receipt.json" "$stage/bundle/checkpoints/$name/stage_receipt.json"
+    fi
+}
+
+cmd_pack() {
+    local tarball="${1:?usage: pack <bundle.tar> <ckpt/hf> [<ckpt/hf> ...]}"
+    shift
+    [ "$#" -gt 0 ] || die "usage: pack <bundle.tar> <ckpt/hf> [<ckpt/hf> ...]"
+    need EVALSETS; need ANCHOR; need SCRATCH; need WORK
+    pick_python
+    STAGE="$(mktemp -d)"
+    trap 'rm -rf "${STAGE:-}"' EXIT
+    stage_common "$STAGE"
+    local ckpt
+    for ckpt in "$@"; do stage_ckpt "$STAGE" "$ckpt"; done
+    tar -C "$STAGE" -cf - bundle > "$tarball"  # via stdout: GNU tar would read "C:/..." as a remote host
     echo "wrote $tarball"
+}
+
+cmd_pack_parts() {  # the same content as pack, split: common.tar + one ckpt-<label>.tar per checkpoint (all under bundle/)
+    local outdir="${1:?usage: pack-parts <out dir> <ckpt/hf> [<ckpt/hf> ...]}"
+    shift
+    [ "$#" -gt 0 ] || die "usage: pack-parts <out dir> <ckpt/hf> [<ckpt/hf> ...]"
+    need EVALSETS; need ANCHOR; need SCRATCH; need WORK
+    pick_python
+    mkdir -p "$outdir"
+    STAGE="$(mktemp -d)"
+    trap 'rm -rf "${STAGE:-}"' EXIT
+    stage_common "$STAGE/common"
+    tar -C "$STAGE/common" -cf - bundle > "$outdir/common.tar"
+    echo "wrote $outdir/common.tar"
+    local ckpt name
+    for ckpt in "$@"; do
+        ckpt="${ckpt%/}"
+        name="$(basename "$(dirname "$ckpt")")"
+        stage_ckpt "$STAGE/ckpt-$name" "$ckpt"
+        tar -C "$STAGE/ckpt-$name" -cf - bundle > "$outdir/ckpt-$name.tar"
+        echo "wrote $outdir/ckpt-$name.tar"
+        rm -rf "$STAGE/ckpt-$name"
+    done
 }
 
 cmd_setup() {
@@ -96,7 +140,7 @@ cmd_setup() {
     . /etc/os-release
     sudo apt-get update
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip git g++ bash coreutils \
-        util-linux bsdextrautils wget ca-certificates
+        util-linux bsdextrautils wget ca-certificates iptables procps curl
     # .NET from the Ubuntu archive; the Microsoft repository (added for PowerShell) must not replace it with its own
     # dotnet packages (mixing the two breaks the SDK), so it is pinned below the archive for those packages.
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y dotnet-sdk-8.0
@@ -140,15 +184,18 @@ created with --no-service-account --no-scopes, and only with ORRERY_QB_DISPOSABL
     export DOTNET_CLI_TELEMETRY_OPTOUT=1
     local ckpts=() c
     for c in "$bundle"/checkpoints/*/*/config.json; do
-        [ -f "$c" ] && ckpts+=("$(dirname "$c")")
+        # QB_ONLY (optional): space-separated checkpoint labels (the parent directory name); others are skipped
+        if [ -f "$c" ] && { [ -z "${QB_ONLY:-}" ] || [[ " $QB_ONLY " == *" $(basename "$(dirname "$(dirname "$c")")") "* ]]; }; then
+            ckpts+=("$(dirname "$c")")
+        fi
     done
-    [ "${#ckpts[@]}" -gt 0 ] || die "no checkpoints under $bundle/checkpoints"
+    [ "${#ckpts[@]}" -gt 0 ] || die "no checkpoints under $bundle/checkpoints (QB_ONLY='${QB_ONLY:-}')"
     local extra=()
     [ -f "$bundle/training_manifest.json" ] && extra+=(--training-manifest "$bundle/training_manifest.json")
     cd "$REPO"
     "$VENV/bin/python" -m orrery.quality_baseline run --checkpoints "${ckpts[@]}" --anchor "$bundle/anchor" \
         --out-dir "$out" --evalsets-root "$bundle/evalsets" --allow-unsandboxed-exec \
-        --execution-environment "${QB_EXECUTION_ENVIRONMENT:-disposable-gcp-vm}" --threads "$(nproc)" \
+        --execution-environment "${QB_EXECUTION_ENVIRONMENT:-disposable-gcp-vm}" --threads "${QB_THREADS:-$(nproc)}" \
         "${extra[@]}" "$@"
 }
 
@@ -166,8 +213,9 @@ cmd_all() {
 
 case "${1:-}" in
     pack) shift; cmd_pack "$@" ;;
+    pack-parts) shift; cmd_pack_parts "$@" ;;
     setup) shift; cmd_setup "$@" ;;
     run) shift; cmd_run "$@" ;;
     all) shift; cmd_all "$@" ;;
-    *) sed -n '2,22p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,28p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac
