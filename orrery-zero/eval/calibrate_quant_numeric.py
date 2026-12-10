@@ -3,7 +3,8 @@
 For each logit scale ``s`` the small random-weight test checkpoint (``orrery.tests.test_gguf_export._save_small_model``)
 gets its final norm weight multiplied by ``s`` (s=1: logit std ~0.25, like random weights; s=8 / 16: ~2 / ~4, like a
 trained model), is saved, exported with ``export_gguf.py`` to each unquantized type, and served by the real llama-server
-on CPU. The gate's own ``numeric_check`` (reference weights rounded to the export type by ``round_weights_to``) measures:
+on CPU. The gate's own ``numeric_check`` (reference weights rounded, per tensor, to the types the exported GGUF stores
+them as, by ``round_weights_to_gguf``) measures:
 
 - ``honest``: the correct export;
 - ``rope_x1.1``: the same GGUF served with ``--rope-freq-base`` x1.1 (a RoPE-base export bug);
@@ -122,7 +123,7 @@ def measure(server: Path, folder: Path, model: Any, kind: str, *, tolerance: flo
     gguf = Path(export_gguf.export_orrery_to_gguf(folder, folder / f"model-{kind}.gguf", outtype=kind,
                                                   write_modelfile=False)["output_path"])
     reference = copy.deepcopy(model)
-    G.round_weights_to(reference, kind)
+    G.round_weights_to_gguf(reference, gguf)
     reference.eval()
     theta = float(model.config.rope_theta)
     out: dict[str, dict[str, Any]] = {}

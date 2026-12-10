@@ -11,7 +11,7 @@ Limits, stated so the result is not over-read: the fixture weights are random, s
 arm. The gate therefore voids the run (a reference below ``REFERENCE_FLOOR`` on every probe is vacuous), and the receipt is
 also a dry run (item limit, short decode, small context, no code suites, no isolation backend). What does check the
 export numerically is the gate's own numeric check (``quant_release_gate.numeric_check``): llama-server's top-5 next-token
-log-probabilities must match the float32 PyTorch model (weights rounded to the export type) within
+log-probabilities must match the float32 PyTorch model (weights rounded per tensor to the types the GGUF stores) within
 ``quant_gate_protocol.NUMERIC_NORMALIZED_TOLERANCE`` after dividing each prompt's gap by its PyTorch logit std, on the
 pinned prompt set (5 short prompts and 4 of ~400-480 tokens). ``test_numeric_check_passes_the_export_and_catches_export_bugs``
 shows the same bar rejecting a trunk-layer swap and a wrong RoPE base (x2, and x1.1 for bf16), and
@@ -142,6 +142,8 @@ def test_real_quantize_and_real_server_gate_run_is_void_and_refused(exported, bi
     num = receipt["numeric_check"]
     assert num["ok"] is True and num["weight_kind"] == "bf16" and num["tolerance"] == QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"]
     assert num["reference_weights_rounded_to"] == "bf16" and num["reference_device"] == "cpu"
+    assert num["reference_rounding"] == QP.NUMERIC_REFERENCE_ROUNDING
+    assert num["reference_precision"]["kind_counts"]["f32"] > 0  # the F32-stored norms were not BF16-rounded
     assert num["hf_dtype"] == "float32" and num["n_gpu_layers"] == 0
     assert num["prompt_set"] == QP.NUMERIC_PROMPT_SET and num["prompts_sha256"] == QP.NUMERIC_PROMPTS_SHA256
     assert len(num["prompts"]) == len(G.NUMERIC_PROMPTS) and QP.numeric_check_gaps(num) == []
@@ -226,7 +228,7 @@ def test_numeric_check_passes_the_export_and_catches_export_bugs(exported, binar
     assert model.dtype == torch.float32
     tok = PreTrainedTokenizerFast.from_pretrained(str(ckpt), local_files_only=True)
     rounded = copy.deepcopy(model)
-    G.round_weights_to(rounded, "bf16")  # what the gate's numeric() compares against
+    assert G.round_weights_to_gguf(rounded, ref)["rounded_to"] == "bf16"  # what the gate's numeric() compares against
     rounded.eval()
     theta = float(model.config.rope_theta)
     cases = [("bf16", ref, rounded, QP.NUMERIC_NORMALIZED_TOLERANCE["bf16"], (2.0, 1.1)),

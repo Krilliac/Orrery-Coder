@@ -59,11 +59,16 @@ NUMERIC_PROMPT_MAX_TOKENS = (25, 20, 19, 19, 21, 535, 525, 418, 614)
 NUMERIC_TOP_K = 5
 # The numeric check's metric. Per prompt: gap = max |llama-server logprob - PyTorch logprob| over the server's top-k next
 # tokens; normalized gap = gap / the PyTorch next-token logit standard deviation over the whole vocabulary (population
-# std). The PyTorch reference runs in float32 on weights first rounded to the reference GGUF's weight type (every
-# floating parameter: to that dtype and back), so only compute error is left. The check passes when the largest
-# normalized gap is within the tolerance and every prompt's top-1 token agrees.
+# std). The PyTorch reference runs in float32 on weights first rounded, tensor by tensor, to the type the reference GGUF
+# stores each one as (``NUMERIC_REFERENCE_ROUNDING``: matrices to the weight type and back; the F32 norm gains, Q/K
+# norms, value-residual lambdas and MoE routers keep their float32 values), so only compute error is left. The check
+# passes when the largest normalized gap is within the tolerance and every prompt's top-1 token agrees.
 NUMERIC_METRIC = "orrery-numeric-normalized-v1"
 NUMERIC_REFERENCE_DTYPE = "float32"
+# How the reference weights were rounded: per tensor, to the ggml type the reference GGUF records for the tensor(s)
+# written from that parameter (quant_release_gate.round_weights_to_gguf). Receipts from the earlier rule (every floating
+# parameter rounded to the weight type, which mis-rounded the F32-stored norms and lambdas) lack it and are refused.
+NUMERIC_REFERENCE_ROUNDING = "per-tensor-gguf-type-v1"
 # Max normalized gap allowed, by the reference GGUF's weight type. Measured 2026-12-07 by
 # orrery-zero/eval/calibrate_quant_numeric.py: the random-weight test checkpoint with its final norm scaled by s (logit
 # std ~0.25 / ~2 / ~4 at s = 1 / 8 / 16), export_gguf.py, the installed Ollama llama-server on CPU (-ngl 0), the 9
@@ -292,7 +297,8 @@ def numeric_check_gaps(numeric: Any) -> list[str]:
         return [f"numeric check: none recorded (prompt set {NUMERIC_PROMPT_SET})"]
     out: list[str] = []
     fixed = {"prompt_set": NUMERIC_PROMPT_SET, "prompts_sha256": NUMERIC_PROMPTS_SHA256, "metric": NUMERIC_METRIC,
-             "top_k": NUMERIC_TOP_K, "reference_dtype": NUMERIC_REFERENCE_DTYPE}
+             "top_k": NUMERIC_TOP_K, "reference_dtype": NUMERIC_REFERENCE_DTYPE,
+             "reference_rounding": NUMERIC_REFERENCE_ROUNDING}
     out.extend(f"numeric check: {key} is {numeric.get(key)!r}, not {want!r}" for key, want in fixed.items()
                if not _matches(want, numeric.get(key)))
     kind = numeric.get("weight_kind")
