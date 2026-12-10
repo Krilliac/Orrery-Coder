@@ -427,3 +427,32 @@ def test_gate_job_bundle_verify_and_env(tmp_path, capsys):
     (b / "roots" / "evalsets" / "a.jsonl").write_text("{} \n")
     assert gj.main(["verify", "--bundle", str(b)]) == 2
     assert "missing or changed" in capsys.readouterr().err
+
+
+def test_merge_refuses_a_shard_gated_by_another_code_commit(tmp_path):
+    spec = make_spec()
+    rows = _shard_rows()
+    names = []
+    for f, units in TASKS:
+        (tmp_path / "in" / f).mkdir(parents=True, exist_ok=True)
+        commit = "bbb" if units == ["s1#1"] else "aaa"
+        setup = _setup(spec)
+        setup.code_commit = commit
+        gate_shard(setup, _factory(rows), tmp_path / "in" / f, tmp_path / "work" / _tname(units), units=units)
+        names.append(f"{_tname(units)}/out")
+    assert json.loads((tmp_path / "work" / "s0_0" / "out" / "shard.json").read_text())["code_commit"] == "aaa"
+    merger = _setup(spec)
+    merger.code_commit = "aaa"
+    res = merge_shards(merger, ListAdapter({}), tmp_path / "work", names, tmp_path / "o", tmp_path / "m")
+    assert res.exit_code != 0 and "code commit bbb" in res.message and "s1_1/out" in res.message
+    merger.code_commit = ""  # no commit given (local runs): no check
+    res = merge_shards(merger, ListAdapter({}), tmp_path / "work", names, tmp_path / "o2", tmp_path / "m2")
+    assert res.exit_code == 0, res.message
+
+
+def test_a_journal_of_another_format_is_not_resumed(tmp_path):
+    from import_external.state import StateError, UnitJournal
+    assert UnitJournal(tmp_path, {"x": 1}).data["version"] == 2
+    (tmp_path / "state.json").write_text(json.dumps({"version": 1, "identity": {"x": 1}}))
+    with pytest.raises(StateError, match="journal format 1"):
+        UnitJournal(tmp_path, {"x": 1})

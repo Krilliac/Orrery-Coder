@@ -46,7 +46,7 @@ from .framework import GateChain, GateCounters, GateResult, Row, RowOutcome, Ver
 from .pipeline import GateConfig
 from .runner import (Job, RunOptions, RunResult, _identity, finish_run, make_context, phase_a, preflight_problems)
 from .spec import SourceSpec
-from .state import GateOutDirLock, STAGE_FILES, UnitJournal
+from .state import GateOutDirLock, JOURNAL_VERSION, STAGE_FILES, UnitJournal
 from .writer import cleanup_unpublished
 
 SHARD_SCHEMA = "orrery-import-shard-v1"
@@ -134,6 +134,7 @@ class GateSetup:
     hasher: Any
     canary_report: dict[str, Any]
     mode: str = "first_fail"
+    code_commit: str = ""  # commit of the code that gates (the job bundle's); recorded in shard.json, checked at merge
 
 
 class _UnitSubset:
@@ -206,7 +207,8 @@ def gate_shard(setup: GateSetup, adapter_factory: Callable[[Path], Any], shard_i
             "file_units": len(all_units), "counters": counters.to_json(), "rows_seen": journal.data["rows_seen"],
             "kept_sigs": journal.data["kept_sigs"], "extra": journal.data["extra"], "sizes": dict(sizes),
             "adapter_stats": adapter_stats(adapter_factory, shard_input, mine), "canaries": setup.canary_report,
-            "phase_a_seconds": seconds, "files": {n: _sha256(out_dir / n) for n in OUT_FILES}}
+            "phase_a_seconds": seconds, "code_commit": setup.code_commit,
+            "files": {n: _sha256(out_dir / n) for n in OUT_FILES}}
     if meta["units"] != mine:
         raise ShardError(f"{shard_input}: Phase A committed units {meta['units'][:3]}... instead of {mine[:3]}...")
     reuse.atomic_write_json(out_dir / SHARD_JSON, meta)
@@ -452,7 +454,7 @@ def build_merged_journal(spec: SourceSpec, shard_dirs: list[Path], metas: list[d
         sizes = {"survivors.jsonl": fs.tell(), "rejects.jsonl": fr.tell(), "signatures.u32": fg.tell()}
     _prune(counters)
     counters.invariant()
-    data = {"version": 1, "identity": identity, "units": units, "sizes": sizes, "counters": counters.to_json(),
+    data = {"version": JOURNAL_VERSION, "identity": identity, "units": units, "sizes": sizes, "counters": counters.to_json(),
             "rows_seen": seq_base, "kept_sigs": sig_out,
             "extra": {"sample_counts": {}, "decon_repos": sorted(decon_repos)}, "phase_a_done": True}
     if set(sizes) != set(STAGE_FILES):  # the journal format changed under this module
@@ -487,6 +489,9 @@ def merge_shards(setup: GateSetup, layout_adapter: Any, shards_root: Path, shard
         if meta["identity"] != want:
             diff = sorted(k for k in set(want) | set(meta["identity"]) if want.get(k) != meta["identity"].get(k))
             return RunResult(EXIT_USAGE, f"shard {name} was gated under another identity (differs in {diff})")
+        if setup.code_commit and meta.get("code_commit") != setup.code_commit:
+            return RunResult(EXIT_USAGE, f"shard {name} was gated by code commit {meta.get('code_commit') or '(none)'}, "
+                                         f"this merge runs {setup.code_commit}")
         if meta["canaries"].get("survivors"):
             return RunResult(EXIT_USAGE, f"shard {name}: canaries survived {meta['canaries']['survivors']}")
     # every unit of every input file exactly once (a file may be split over several shards by row group)

@@ -8,6 +8,7 @@ No gcloud calls and no network here: gate_vm_startup.sh moves the files; this sc
   verify      (VM) check an unpacked bundle against its BUNDLE.json
   env         (VM) shell exports that point the gate's data roots at the unpacked bundle
   vm-files    (VM) this VM's prefiltered input files: size-balanced over the VMs by the prefilter's kept-file counts
+  verify-shards (VM) which of a list of task directories hold a complete, intact Phase A output (restored from the bucket)
   shard-list  (merge VM) the merge's shard list from the listing of Phase A DONE markers; refuses an input file without a
               single finished task (the merge itself refuses a file whose row groups are not all covered)
 """
@@ -320,6 +321,24 @@ def cmd_shard_list(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_verify_shards(a: argparse.Namespace) -> int:
+    """Prints the names (from --tasks) whose ``<root>/<name>/out`` is a complete Phase A output (DONE matches shard.json and
+    every file matches its sha256); the others go to stderr with the reason. One process for any number of tasks."""
+    if str(FACTORY) not in sys.path:
+        sys.path.insert(0, str(FACTORY))
+    from import_external.sharded import ShardError, verify_shard_output
+    for line in Path(a.tasks).read_text(encoding="utf-8").splitlines():
+        name = line.strip()
+        if not name:
+            continue
+        try:
+            verify_shard_output(Path(a.root) / name / "out")
+            print(name)
+        except (ShardError, OSError, ValueError, KeyError) as exc:
+            print(f"not verified: {name}: {exc}", file=sys.stderr)
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -337,6 +356,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--vm", type=int, required=True)
     p.add_argument("--vms", type=int, required=True)
     p.add_argument("--expect", type=int, default=0, help="refuse unless the prefilter lists exactly this many shards")
+    p = sub.add_parser("verify-shards")
+    p.add_argument("--root", required=True, help="directory of task directories <name>/out")
+    p.add_argument("--tasks", required=True, help="file with one task name per line")
     p = sub.add_parser("shard-list")
     p.add_argument("--stats", required=True)
     p.add_argument("--done-listing", required=True, help="output of: gcloud storage ls 'gs://B/RUN/phase_a/*/out/DONE'")
@@ -344,7 +366,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     a = ap.parse_args(argv)
     try:
         return {"pack": cmd_pack, "verify": cmd_verify, "env": cmd_env, "vm-files": cmd_vm_files,
-                "shard-list": cmd_shard_list}[a.cmd](a)
+                "shard-list": cmd_shard_list, "verify-shards": cmd_verify_shards}[a.cmd](a)
     except JobError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

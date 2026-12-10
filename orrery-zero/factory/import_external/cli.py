@@ -108,11 +108,13 @@ def _parser() -> argparse.ArgumentParser:
                            help="one sub-directory per input file, each holding exactly that file")
             p.add_argument("--work", type=Path, required=True,
                            help="per-task journal and output: <work>/<file dir>.u<first>-<last>/out")
+            p.add_argument("--code-commit", default="", help="commit of the code that gates: recorded in every shard.json")
             p.add_argument("--worker", type=int, default=0, help="this worker's index (static size-balanced partition)")
             p.add_argument("--workers", type=int, default=1)
             p.add_argument("--task-rows", type=int, default=20000,
                            help="split an input file into tasks of contiguous row groups of at most this many rows")
         else:
+            p.add_argument("--code-commit", default="", help="refuse a shard that was gated by a different commit")
             p.add_argument("--shards-root", type=Path, required=True, help="<shards-root>/<shard>/{shard.json,DONE,...}")
             p.add_argument("--shard-list", type=Path, required=True,
                            help="every shard name the family must contain, one per line (all must be complete)")
@@ -241,7 +243,8 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
         return EXIT_USAGE
     from .minhash import DEFAULT_SEED, MinHasher
     hasher = opts.v4_index.hasher if opts.v4_index else MinHasher(DEFAULT_SEED)  # as run_import
-    setup = GateSetup(spec=spec, cfg=cfg, opts=opts, chain=chain, hasher=hasher, canary_report=canaries)
+    setup = GateSetup(spec=spec, cfg=cfg, opts=opts, chain=chain, hasher=hasher, canary_report=canaries,
+                        code_commit=a.code_commit)
 
     def log(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)

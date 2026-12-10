@@ -25,6 +25,8 @@ class StateError(RuntimeError):
 
 
 STAGE_FILES = ("survivors.jsonl", "rejects.jsonl", "signatures.u32")
+# 2: journal rows carry seq and the replay fields the sharded merge needs; a version 1 journal is not resumable
+JOURNAL_VERSION = 2
 
 
 class UnitJournal:
@@ -35,11 +37,14 @@ class UnitJournal:
         self.path = self.dir / "state.json"
         if self.path.exists():
             self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            if self.data.get("version") != JOURNAL_VERSION:
+                raise StateError(f"state.json is journal format {self.data.get('version')}, this code writes {JOURNAL_VERSION}: "
+                                 "use a new output directory")
             if self.data.get("identity") != identity:
                 raise StateError("state.json identity differs (source, revision, gate config or seed changed): "
                                  "use a new output directory")
         else:
-            self.data = {"version": 1, "identity": identity, "units": [], "sizes": {n: 0 for n in STAGE_FILES},
+            self.data = {"version": JOURNAL_VERSION, "identity": identity, "units": [], "sizes": {n: 0 for n in STAGE_FILES},
                          "counters": None, "rows_seen": 0, "kept_sigs": 0, "extra": {}, "phase_a_done": False}
         self._recover()
 
