@@ -509,28 +509,36 @@ when it moves the camera, and draws one frame before returning.
 Prompt mode runs one prompt through one checkpoint and draws three measured things on the tower.
 Open it with **▶ Prompt** in the top bar. A panel replaces the inspector on the right and the three
 prompt lenses replace the weight lenses on the left. **✕ Exit prompt mode** (panel head, left dock and
-top bar) puts everything back. The frontend is `neural_map/prompt_mode.js`, the backend
+top bar) puts everything back, including the selection and the timeline: a run moves the playhead to the
+weight snapshot of the checkpoint that ran (so the neurons sit where that checkpoint puts them) and holds
+it there; Exit returns the playhead, playback and live-follow to what they were. The frontend is `neural_map/prompt_mode.js`, the backend
 `neural_map/inference.py`; `index.html` only publishes `window.__orreryPromptHost`.
 
 **Using it.** Pick a checkpoint, type or paste code (or load one of the two examples), press **Run**
-(Ctrl+Enter in the text box; Tab indents, Shift+Tab leaves the box). The token strip then shows the prompt
-as the tokenizer split it (`·` space, `⏎` newline, `⇥` tab). Click a token, or focus the strip and use
+(Ctrl+Enter in the text box; Tab indents, and **Esc then Tab**, or Shift+Tab, leaves the box). After a run
+the text box folds to one line until it is focused again. The token strip then shows the prompt
+as the tokenizer split it (`·` space inside a token, `␣` a token that is one space, `⏎` newline, `⇥` tab).
+Keys **1 / 2 / 3** switch between the three lenses from anywhere outside a text field. A prompt longer
+than the cap is cut, and a gold TRUNCATED line under the status and in the strip heading says so. Click a token, or focus the strip and use
 ←/→ (↑/↓ move by 8, Home/End jump), to choose the token everything else refers to. After a run the
 last token is selected.
 
 | Lens | On the tower | In the panel |
 |---|---|---|
-| **Activations** | The neuron field shows `silu(gate(x)) · up(x)`, the input of `down_proj`, for all 112,640 neurons. Warm = positive, blue = negative; colour and point size ∝ √(\|a\| / scale). The scale is the 99.9th percentile of \|a\| over the whole run, so stepping through tokens keeps one scale | Scope toggle: **This token**, **Max over prompt** (per neuron, the activation of largest magnitude, sign kept) or **Mean over prompt** (mean \|a\|, one teal ramp, scaled to the 99.9th percentile of the per-neuron means). The 8 strongest neurons, and the share of each layer's neurons above a quarter of the scale |
-| **Attention** | Q-head spheres are coloured by the entropy of that head's attention from the selected token, as a fraction of the maximum log₂(visible tokens): pale gold = all weight on one token, indigo = spread evenly | A 20 × 16 grid of the same entropies (click a cell or a sphere to pick a head). The token strip is filled by where the selected token attends: the picked head, or the mean of a storey's 16 heads, of the 4 query heads on a KV head, or of all 320. For a picked head, its full T × T matrix |
-| **Logit lens** | One label per storey with the 5 most likely next tokens if the model stopped after that layer, whole percents. Gold = the model's final answer; a gold frame and ◆ mark the first layer where the answer is top-1 | The same table with finer percentages, the embedding row (`emb`, before layer 0), and a sentence naming the layer where the answer first becomes top-1 and, if it drops out again, the layer from which it stays |
+| **Activations** | The neuron field shows `silu(gate(x)) · up(x)`, the input of `down_proj`, for all 112,640 neurons. Warm = positive, blue = negative; colour and point size ∝ √(\|a\| / scale). The scale is the 99.9th percentile of \|a\| for the run (all activations of a short prompt; an even sample of them for a long one, and the legend says which), so stepping through tokens keeps one scale. The ramps keep their hue at the top (amber, blue) and never reach white. Heads are grey in this lens | Scope toggle: **This token**, **Max over prompt** (per neuron, the activation of largest magnitude, sign kept) or **Mean over prompt** (mean \|a\|, one teal ramp, scaled to the 99.9th percentile of the per-neuron means). The 8 strongest neurons, and the share of each layer's neurons above a quarter of the scale |
+| **Attention** | Q-head spheres are coloured by the entropy of that head's attention from the selected token, as a fraction of the maximum log₂(visible tokens): pale gold = all weight on one token, blue = spread evenly; a token that sees only itself has no entropy to measure, so its heads stay grey and its grid cells are hollow | A 20 × 16 grid of the same entropies (click a cell or a sphere to pick a head). The token strip is filled by where the selected token attends: the picked head, or the mean of a storey's 16 heads, of the 4 query heads on a KV head, or of all 320. For a picked head, its full T × T matrix |
+| **Logit lens** | One label per storey with the 5 most likely next tokens if the model stopped after that layer, whole percents. In a window narrower than 1500 px the labels carry the top 3 only, because five entries run under the panel and are clipped there; the panel table always has all 5. Gold = the model's final answer; a gold frame and ◆ mark the first layer where the answer is top-1 | The same table with finer percentages, the embedding row (`emb`, before layer 0), and a sentence naming the layer where the answer first becomes top-1 and, if it drops out again, the layer from which it stays |
 
 **The intra-document mask.** The run uses the regime the model trains in (`packed_doc_mask=True`):
 a `<|file_sep|>` token starts a new document, attention never crosses it, and RoPE positions restart at
 0. The strip prints one heading per document with its token range and RoPE positions; in the Attention
 lens, tokens the selected token cannot see are hatched (purple = other document, grey = future); the
 matrix shows the hidden earlier documents as solid purple blocks below the diagonal. Document ids and
-positions are read back from the mask and the RoPE call the model actually made, and the panel states
-whether that mask equals causal ∧ same document (it warns if not). The *Two files* example shows it.
+positions are read back from the mask and the RoPE call the model actually made. The panel states the
+result of three checks (it warns if any fails): the mask equals causal ∧ same document; the documents
+are the ones the `<|file_sep|>` ids define; the positions restart at 0 in each. In the matrix a masked
+future cell is neutral grey, apart from the dark blue of weight 0, and a prompt with more tokens than the
+matrix has pixels is max-pooled, so a single strong cell is never lost. The *Two files* example shows it.
 
 **What is and is not measured.**
 
@@ -585,7 +593,10 @@ refused when free RAM is below 1.6 × the weight file + 2 GB (4.9 GB for this ex
 arrives while another is in progress is refused (HTTP 409), not queued.
 
 **Endpoint contract** (`inference.py`; schema `orrery-prompt-run-v1`). Errors are `{"error": text}` with
-the status shown.
+the status shown. An unexpected failure answers 500 with the exception type only; the detail, which can
+carry local paths, goes to the server log. A model whose stack is not one plain pass (`num_recursions` > 1,
+`unet_skips`, an adaptive loop) is refused with 422. When the run the page holds was replaced by another
+tab (410), the page clears everything and asks for a new run.
 
 | Route | Returns |
 |---|---|
