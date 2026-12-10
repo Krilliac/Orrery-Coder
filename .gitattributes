@@ -2,3 +2,4 @@
 checkpoints/** -text
 notices/** -text
 /orrery-round11/** -text
+*.sh text eol=lf

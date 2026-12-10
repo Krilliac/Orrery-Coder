@@ -160,13 +160,31 @@ def _clean_upstream(up: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in up.items() if not k.startswith("_")}
 
 
-def _stage_row(row: Row, out: Any, sig_idx: Optional[int]) -> dict[str, Any]:
+def _stage_row(row: Row, out: Any, sig_idx: Optional[int], seq: int) -> dict[str, Any]:
     return {"row_id": row.row_id, "lang": row.lang, "path": row.path, "repo": row.repo, "config": row.config,
             "text": row.text, "verdict": int(out.verdict), "reason": out.reason, "gate": out.gate,
             "tags": sorted(row.tags), "upstream": _clean_upstream(row.upstream), "licence_meta": row.licence_meta,
             "raw_k1": row.raw_k1.hex() if row.raw_k1 else None, "gates_evaluated": out.gates_evaluated,
-            "pass_bits": out.pass_bits, "bytes": row.text_bytes(), "sig_idx": sig_idx,
+            "pass_bits": out.pass_bits, "bytes": row.text_bytes(), "sig_idx": sig_idx, "seq": seq,
             "audit": [(g, v.name, r) for g, v, r in out.all_reasons]}
+
+
+EXACT_DEDUP_BIT = gate_bit("exact_dedup")
+
+
+def _reject_record(row: Row, out: Any, seq: int, decon_repo: Optional[str]) -> dict[str, Any]:
+    """Journal record of a dropped row. ``seq`` is the row's position in the journal (survivors share the counter). A row
+    that passed the exact-dedup gate also records its K2 digest and its gate outcomes, and a row whose decon hit flags its
+    repository records the repository key: a sharded run (``sharded.py``) needs exactly these to replay the in-run exact
+    dedup across shards. The published rejects files carry only row_id, lang, reason and bytes (``FamilyWriter``)."""
+    rec: dict[str, Any] = {"row_id": row.row_id, "lang": row.lang, "gate": out.gate, "reason": out.reason,
+                           "bytes": row.text_bytes(), "pass_bits": out.pass_bits, "seq": seq}
+    if (out.pass_bits >> EXACT_DEDUP_BIT) & 1 and row.upstream.get("k2"):
+        rec.update(k2=row.upstream["k2"], gates_evaluated=out.gates_evaluated,
+                   audit=[(g, v.name, r) for g, v, r in out.all_reasons])
+    if decon_repo is not None:
+        rec["decon_repo"] = decon_repo
+    return rec
 
 
 def _spec_policy_identity(spec: SourceSpec) -> dict[str, Any]:
@@ -212,6 +230,9 @@ def _identity(job: Job, cfg: GateConfig, opts: RunOptions, mode: str) -> dict[st
     extra = _spec_policy_identity(job.spec)
     if extra:
         ident["spec_policy"] = extra
+    adapter_ident = getattr(job.adapter, "identity", None)  # e.g. an input layout; absent for most adapters
+    if callable(adapter_ident) and adapter_ident():
+        ident["adapter"] = adapter_ident()
     return ident
 
 
@@ -260,21 +281,23 @@ def phase_a(job: Job, cfg: GateConfig, opts: RunOptions, chain: GateChain, ctx: 
                         _seeded(opts.seed, "sample", row.row_id) / float(1 << 64) >= rate:
                     continue
                 sample_counts[lang_key] = sample_counts.get(lang_key, 0) + 1
+            seq = rows_seen
             rows_seen += 1
             out = chain.run(row, ctx, "all" if mode == "all" else "first_fail")
             counters.record(row, out, mode)
             if out.verdict is Verdict.DROP:
-                rejects.append(json.dumps({"row_id": row.row_id, "lang": row.lang, "gate": out.gate, "reason": out.reason,
-                                           "bytes": row.text_bytes(), "pass_bits": out.pass_bits}, sort_keys=True))
+                flagged = None
                 if out.gate == "decon" and row.upstream.get("decon_repo_like") and row.repo:
-                    decon_repos.add(f"{job.spec.name}\x1f{canon_repo(row.repo) or row.repo}")
+                    flagged = f"{job.spec.name}\x1f{canon_repo(row.repo) or row.repo}"
+                    decon_repos.add(flagged)
+                rejects.append(json.dumps(_reject_record(row, out, seq, flagged), sort_keys=True))
                 continue
             sig_idx = None
             if out.verdict is Verdict.KEEP:
                 sigs.append(row_signature(row, hasher).tobytes())
                 sig_idx = kept_sigs
                 kept_sigs += 1
-            survivors.append(json.dumps(_stage_row(row, out, sig_idx), sort_keys=True, default=str))
+            survivors.append(json.dumps(_stage_row(row, out, sig_idx, seq), sort_keys=True, default=str))
         journal.commit(unit, survivors=survivors, rejects=rejects, signatures=b"".join(sigs), counters=counters.to_json(),
                        rows_seen=rows_seen, kept_sigs=kept_sigs,
                        extra={"sample_counts": sample_counts, "decon_repos": sorted(decon_repos)})
@@ -300,7 +323,11 @@ def phase_b(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions,
         mats.append(sigs)
         for rec in e["journal"].iter_jsonl("survivors.jsonl"):
             if rec["verdict"] == int(Verdict.KEEP):
-                meta = {k: rec[k] for k in ("row_id", "lang", "repo", "path", "bytes", "upstream")}
+                # only what the decisions below read: at corpus scale (millions of kept rows) the full upstream dict
+                # of every row would dominate memory
+                up = rec["upstream"]
+                meta = {"row_id": rec["row_id"], "lang": rec["lang"], "repo": rec["repo"], "bytes": rec["bytes"],
+                        "upstream": {k: up[k] for k in ("date_bound", "problem_key") if k in up}}
                 flat.append((ji, rec["sig_idx"], meta))
     if not flat:
         return drops
@@ -376,25 +403,36 @@ def _report_md(spec: SourceSpec, report: dict[str, Any]) -> str:
     if "decon_blocklist_blocked" in report:
         lines.insert(-1, f"decon blocklist (repo/path, before the decon gate): "
                          f"{json.dumps(report['decon_blocklist_blocked'], sort_keys=True)}")
+    if "sharded" in report:
+        sh = report["sharded"]
+        lines.insert(-1, f"sharded run: {sh['shards']} shards (Phase A per shard, one global Phase B), input layout "
+                         f"`{sh['input_layout']}`, cross-shard exact duplicates {sh['cross_shard_exact_dups']}, "
+                         f"shard list sha256 `{sh['shard_list_sha256']}`")
     return "\n".join(lines)
+
+
+def preflight_problems(cfg: GateConfig, opts: RunOptions) -> list[str]:
+    """Why a production run must not start (empty when it may, or when required gates are not enforced)."""
+    problems: list[str] = []
+    if not opts.enforce_required_gates:
+        return problems
+    if opts.v4_index is None:
+        problems.append("no v4 index (exact dedup, held-out overlap and near-duplicate protection cannot run)")
+    if opts.v4_index is not None and opts.v4_index.heldout_docs == 0:
+        problems.append("the v4 index has no held-out documents (held-out overlap protection would pass everything)")
+    if opts.decon is None:
+        problems.append("no eval freeze / decontamination suite")
+    off = sorted(set(REQUIRED_PUBLISH_GATES) & set(cfg.disabled))
+    if off:
+        problems.append(f"required gates disabled: {off}")
+    return problems
 
 
 def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
     mode = "all" if cfg.audit_all else "first_fail"
-    result = RunResult(EXIT_OK)
-    if opts.enforce_required_gates:
-        problems = []
-        if opts.v4_index is None:
-            problems.append("no v4 index (exact dedup, held-out overlap and near-duplicate protection cannot run)")
-        if opts.v4_index is not None and opts.v4_index.heldout_docs == 0:
-            problems.append("the v4 index has no held-out documents (held-out overlap protection would pass everything)")
-        if opts.decon is None:
-            problems.append("no eval freeze / decontamination suite")
-        off = sorted(set(REQUIRED_PUBLISH_GATES) & set(cfg.disabled))
-        if off:
-            problems.append(f"required gates disabled: {off}")
-        if problems:
-            return RunResult(EXIT_USAGE, "refusing to run: " + "; ".join(problems))
+    problems = preflight_problems(cfg, opts)
+    if problems:
+        return RunResult(EXIT_USAGE, "refusing to run: " + "; ".join(problems))
     hasher = opts.v4_index.hasher if opts.v4_index else MinHasher(DEFAULT_SEED)
     locks: list[GateOutDirLock] = []
     entries: list[dict[str, Any]] = []
@@ -433,90 +471,105 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
             except SchemaError as exc:
                 return RunResult(EXIT_USAGE, f"{job.spec.name}: schema error: {exc}")
             entries.append({"job": job, "spec": job.spec, "journal": journal, "counters": counters})
-        lsh_stats: dict[str, int] = {}
-        drops = phase_b(entries, cfg, opts, lsh_stats)
-        # book Phase B drops, then judge anomalies per job
-        any_anomaly = False
-        for ji, e in enumerate(entries):
-            counters: GateCounters = e["counters"]
-            phase_b_counts: dict[str, int] = defaultdict(int)
-            info = kept_info(e["journal"])
-            for si, (gate, reason) in sorted(drops[ji].items()):
-                lang, nbytes = info[si]
-                counters.reclassify_kept_as_dropped(e["spec"].name, lang or "_unknown", gate, reason, nbytes)
-                phase_b_counts[f"{gate}:{reason}"] += 1
-            counters.invariant()
-            e["phase_b"] = dict(phase_b_counts)
-            active = [g for g in GATE_IDS if g not in cfg.disabled]
-            anomalies = find_anomalies(counters, e["spec"].name, e["spec"].expected_zero_gates, active, opts.anomaly_min_rows)
-            unacked = [a for a in anomalies if a["gate"] not in opts.ack]
-            e["anomalies"] = anomalies
-            if unacked:
-                any_anomaly = True
-                result.anomalies[e["spec"].name] = unacked
-        if any_anomaly:
-            result.exit_code = EXIT_ANOMALY
-            result.message = f"gate anomalies not acknowledged: {json.dumps(result.anomalies, sort_keys=True)}"
-            return result
-        if opts.enforce_required_gates:  # before anything is written: no partial publication across jobs
-            for e in entries:
-                for rec in e["journal"].iter_jsonl("survivors.jsonl"):
-                    if rec["verdict"] == int(Verdict.KEEP):
-                        gone = missing_required_gates(int(rec["gates_evaluated"]), int(rec["pass_bits"]))
-                        if gone:
-                            return RunResult(EXIT_USAGE, f"{e['spec'].name}: row {rec['row_id']} reached publication without "
-                                                         f"evaluating required gates {gone}; nothing published")
-        for ji, e in enumerate(entries):
-            job: Job = e["job"]
-            spec = e["spec"]
-            counters = e["counters"]
-            report = {"mode": mode, "gate_version": GATE_VERSION, "source": spec.name, "counters": counters.to_json(),
-                      "per_gate": counters.per_gate_totals(spec.name), "phase_b": e["phase_b"],
-                      "anomalies": e["anomalies"], "acks": {a["gate"]: opts.ack[a["gate"]] for a in e["anomalies"]},
-                      "canaries": canary_reports[spec.name], "unverified_fields": list(spec.unverified_fields),
-                      "lsh": {"phase_b": lsh_stats, "v4": opts.v4_index.lsh_report() if opts.v4_index else None},
-                      "sample": {"rows": opts.sample_rows, "rate": effective_sample_rate(job, opts),
-                                 "mode": ("seeded" if effective_sample_rate(job, opts) < 1.0 else "prefix")
-                                 if opts.sample_rows else None}}
-            if spec.decon_blocklist:
-                report["decon_blocklist_blocked"] = decon_blocklist_report(counters, spec)
-            if opts.stand_in_freeze:
-                report["non_canonical_eval_freeze"] = dict(sorted(opts.stand_in_freeze.items()))
-            comment_map = cfg.language_policy.get("starpii_comment_map")
-            w = FamilyWriter(job.family_dir, spec, gate_config_sha256=cfg.sha256(),
-                             v4_index_sha256=opts.v4_index.sha256 if opts.v4_index else None,
-                             eval_freeze_sha256=opts.eval_freeze_sha256, comment_map=comment_map,
-                             required_gates=REQUIRED_PUBLISH_GATES if opts.enforce_required_gates else ())
-            sigs = _load_sigs(e["journal"])
-            b_rejects = []
-            try:
-                for rec in e["journal"].iter_jsonl("survivors.jsonl"):
-                    if rec["verdict"] == int(Verdict.QUARANTINE):
-                        w.add_quarantined(rec)
-                    elif rec["verdict"] == int(Verdict.KEEP):
-                        d = drops[ji].get(rec["sig_idx"])
-                        if d:
-                            b_rejects.append({"row_id": rec["row_id"], "lang": rec["lang"], "gate": d[0], "reason": d[1],
-                                              "bytes": rec["bytes"]})
-                        else:
-                            w.add_kept(rec, sigs[rec["sig_idx"]])
-            except WriterError as exc:
-                w.abort()
-                return RunResult(EXIT_USAGE, f"{spec.name}: {exc}")
-            w.write_rejects(itertools.chain(e["journal"].iter_jsonl("rejects.jsonl"), b_rejects))
-            report["date_buckets"] = dict(sorted(w.date_buckets.items()))
-            gen = w.finish(report=report, report_md=_report_md(spec, report), canary_report=canary_reports[spec.name])
-            publish_manifest(job.family_dir, gen, spec, extra={
-                "gate_config_sha256": cfg.sha256(), "eval_freeze_sha256": opts.eval_freeze_sha256,
-                "v4_index_sha256": opts.v4_index.sha256 if opts.v4_index else None, "seed": opts.seed, "mode": mode,
-                "anomaly_acks": report["acks"], "counters": report["counters"]["rows"].get(spec.name, {}),
-                "required_gates": list(REQUIRED_PUBLISH_GATES) if opts.enforce_required_gates else None,
-                **({"non_canonical_eval_freeze": report["non_canonical_eval_freeze"]} if opts.stand_in_freeze else {})})
-            e["journal"].discard()
-            cleanup_unpublished(job.family_dir)  # the manifest now names the new generation: drop the superseded one
-            result.published.append(job.family_dir)
-            result.reports[spec.name] = report
-        return result
+        return finish_run(entries, cfg, opts, mode, canary_reports)
     finally:
         for lock in locks:
             lock.__exit__(None, None, None)
+
+
+def finish_run(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions, mode: str,
+               canary_reports: dict[str, Any], *, report_extra: Optional[dict[str, dict[str, Any]]] = None) -> RunResult:
+    """Phase B (global decisions over the kept rows of every entry), anomaly judgement, then Phase C (write and publish).
+
+    ``entries`` hold ``job``, ``spec``, ``journal`` (anything with ``data``, ``stage``, ``iter_jsonl`` and ``discard``
+    like ``UnitJournal``) and the Phase A ``counters``. The caller holds the output locks. ``report_extra`` adds keys
+    per source to GATE-REPORT and FAMILY-MANIFEST (a sharded run records its shards there)."""
+    result = RunResult(EXIT_OK)
+    report_extra = report_extra or {}
+    lsh_stats: dict[str, int] = {}
+    drops = phase_b(entries, cfg, opts, lsh_stats)
+    # book Phase B drops, then judge anomalies per job
+    any_anomaly = False
+    for ji, e in enumerate(entries):
+        counters: GateCounters = e["counters"]
+        phase_b_counts: dict[str, int] = defaultdict(int)
+        info = kept_info(e["journal"])
+        for si, (gate, reason) in sorted(drops[ji].items()):
+            lang, nbytes = info[si]
+            counters.reclassify_kept_as_dropped(e["spec"].name, lang or "_unknown", gate, reason, nbytes)
+            phase_b_counts[f"{gate}:{reason}"] += 1
+        counters.invariant()
+        e["phase_b"] = dict(phase_b_counts)
+        active = [g for g in GATE_IDS if g not in cfg.disabled]
+        anomalies = find_anomalies(counters, e["spec"].name, e["spec"].expected_zero_gates, active, opts.anomaly_min_rows)
+        unacked = [a for a in anomalies if a["gate"] not in opts.ack]
+        e["anomalies"] = anomalies
+        if unacked:
+            any_anomaly = True
+            result.anomalies[e["spec"].name] = unacked
+    if any_anomaly:
+        result.exit_code = EXIT_ANOMALY
+        result.message = f"gate anomalies not acknowledged: {json.dumps(result.anomalies, sort_keys=True)}"
+        return result
+    if opts.enforce_required_gates:  # before anything is written: no partial publication across jobs
+        for e in entries:
+            for rec in e["journal"].iter_jsonl("survivors.jsonl"):
+                if rec["verdict"] == int(Verdict.KEEP):
+                    gone = missing_required_gates(int(rec["gates_evaluated"]), int(rec["pass_bits"]))
+                    if gone:
+                        return RunResult(EXIT_USAGE, f"{e['spec'].name}: row {rec['row_id']} reached publication without "
+                                                     f"evaluating required gates {gone}; nothing published")
+    for ji, e in enumerate(entries):
+        job: Job = e["job"]
+        spec = e["spec"]
+        counters = e["counters"]
+        report = {"mode": mode, "gate_version": GATE_VERSION, "source": spec.name, "counters": counters.to_json(),
+                  "per_gate": counters.per_gate_totals(spec.name), "phase_b": e["phase_b"],
+                  "anomalies": e["anomalies"], "acks": {a["gate"]: opts.ack[a["gate"]] for a in e["anomalies"]},
+                  "canaries": canary_reports[spec.name], "unverified_fields": list(spec.unverified_fields),
+                  "lsh": {"phase_b": lsh_stats, "v4": opts.v4_index.lsh_report() if opts.v4_index else None},
+                  "sample": {"rows": opts.sample_rows, "rate": effective_sample_rate(job, opts),
+                             "mode": ("seeded" if effective_sample_rate(job, opts) < 1.0 else "prefix")
+                             if opts.sample_rows else None}}
+        if spec.decon_blocklist:
+            report["decon_blocklist_blocked"] = decon_blocklist_report(counters, spec)
+        if opts.stand_in_freeze:
+            report["non_canonical_eval_freeze"] = dict(sorted(opts.stand_in_freeze.items()))
+        extra_keys = dict(report_extra.get(spec.name, {}))
+        report.update(extra_keys)
+        comment_map = cfg.language_policy.get("starpii_comment_map")
+        w = FamilyWriter(job.family_dir, spec, gate_config_sha256=cfg.sha256(),
+                         v4_index_sha256=opts.v4_index.sha256 if opts.v4_index else None,
+                         eval_freeze_sha256=opts.eval_freeze_sha256, comment_map=comment_map,
+                         required_gates=REQUIRED_PUBLISH_GATES if opts.enforce_required_gates else ())
+        sigs = _load_sigs(e["journal"])
+        b_rejects = []
+        try:
+            for rec in e["journal"].iter_jsonl("survivors.jsonl"):
+                if rec["verdict"] == int(Verdict.QUARANTINE):
+                    w.add_quarantined(rec)
+                elif rec["verdict"] == int(Verdict.KEEP):
+                    d = drops[ji].get(rec["sig_idx"])
+                    if d:
+                        b_rejects.append({"row_id": rec["row_id"], "lang": rec["lang"], "gate": d[0], "reason": d[1],
+                                          "bytes": rec["bytes"]})
+                    else:
+                        w.add_kept(rec, sigs[rec["sig_idx"]])
+        except WriterError as exc:
+            w.abort()
+            return RunResult(EXIT_USAGE, f"{spec.name}: {exc}")
+        w.write_rejects(itertools.chain(e["journal"].iter_jsonl("rejects.jsonl"), b_rejects))
+        report["date_buckets"] = dict(sorted(w.date_buckets.items()))
+        gen = w.finish(report=report, report_md=_report_md(spec, report), canary_report=canary_reports[spec.name])
+        publish_manifest(job.family_dir, gen, spec, extra={
+            "gate_config_sha256": cfg.sha256(), "eval_freeze_sha256": opts.eval_freeze_sha256,
+            "v4_index_sha256": opts.v4_index.sha256 if opts.v4_index else None, "seed": opts.seed, "mode": mode,
+            "anomaly_acks": report["acks"], "counters": report["counters"]["rows"].get(spec.name, {}),
+            "required_gates": list(REQUIRED_PUBLISH_GATES) if opts.enforce_required_gates else None,
+            **({"non_canonical_eval_freeze": report["non_canonical_eval_freeze"]} if opts.stand_in_freeze else {}),
+            **extra_keys})
+        e["journal"].discard()
+        cleanup_unpublished(job.family_dir)  # the manifest now names the new generation: drop the superseded one
+        result.published.append(job.family_dir)
+        result.reports[spec.name] = report
+    return result

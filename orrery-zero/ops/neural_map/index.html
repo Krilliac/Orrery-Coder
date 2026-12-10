@@ -2843,6 +2843,9 @@ function updateAttentionHeads(jA, jB, frac) {
       kvBase.set(_rgb, i * 3);
     }
   }
+  // prompt mode (prompt_mode.js) recolours the heads by measured attention entropy while it is on
+  const promptHeadHook = window.__orreryPromptHost && window.__orreryPromptHost.headColorHook;
+  if (promptHeadHook) promptHeadHook(qBase, kvBase);
   qMesh.instanceMatrix.needsUpdate = true;
   kvMesh.instanceMatrix.needsUpdate = true;
   ringMesh.instanceMatrix.needsUpdate = true;
@@ -5236,6 +5239,28 @@ window.__orreryCam = {
   },
 };
 
+// Host hook for prompt mode (/prompt_mode.js): the scene objects it draws with. The page itself reads only
+// headColorHook (in updateAttentionHeads); everything else about prompt mode lives in that file.
+window.__orreryPromptHost = {
+  THREE, scene, camera, controls, renderer, neuronGeo, neuronPoints, neuronUniforms, state, layerY, selectTarget,
+  consts: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, MLP_R_MIN, MLP_R_MAX, LAYER_Y0, LAYER_DY, TWIST, Q_RADIUS },
+  redraw: () => applyTimelinePosition(state.scrubT, false),
+  headColorHook: null,
+  // The timeline as prompt mode found it: saved before it moves the playhead to the checkpoint that ran, put back
+  // on Exit. restore() also restores the hold (null = released, so a live poll follows new checkpoints again).
+  timeline: {
+    save: () => ({ scrubT: state.scrubT, atEnd: state.scrubT >= state.index.length - 1 - 1e-6, playing: state.playing, pin: snapPin }),
+    restore: (s) => {
+      glide = null;
+      state.playing = !!s.playing;
+      updatePlayBtn();
+      snapPin = s.pin;
+      setScrub(s.atEnd ? state.index.length - 1 : s.scrubT);
+    },
+    pause: () => { glide = null; state.playing = false; updatePlayBtn(); },
+  },
+};
+
 // =========================================================================
 // Boot
 // =========================================================================
@@ -5265,5 +5290,6 @@ Object.assign(overlayHost, {
 });
 </script>
 <script type="module" src="/overlays.mjs"></script>
+<script type="module" src="/prompt_mode.js"></script>
 </body>
 </html>
