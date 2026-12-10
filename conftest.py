@@ -2,18 +2,21 @@
 
 Tiers (one per test, assigned here so no test file needs editing; see README "Tests"):
 
-* ``release``   needs a native binary, a real tokenizer or a trained checkpoint.
+* ``release``   needs a native binary, a real tokenizer, real data or a trained checkpoint (see ``_RELEASE_*``).
 * ``backend``   needs or targets a CUDA/ROCm/DirectML device (explicit modules, or any test whose own skipif names a GPU).
 * ``cpu_model`` the module imports torch (builds a tiny model, masking, cache, export round-trip, resume).
-* ``fast``      everything else: pure-Python manifests, flags, metrics and data tooling.
+* ``fast``      everything else: pure-Python manifests, flags, metrics and data tooling. It builds no model, but it still
+                needs CPU torch installed: about a quarter of its modules import torch through transformers.
 
 Precedence is release > backend > cpu_model > fast.  Run a tier with ``-m fast`` and so on.
 
 Known failures are marked ``xfail(strict=False)`` with a reason and a pointer, never hidden: they are reported in the
 ``-rx`` summary, and an unexpected pass shows as XPASS.
 
-``--require-release-no-skips`` fails the run when any ``release`` test was skipped, so a release job cannot pass because
-the essential parity suite skipped for want of a binary.
+``--require-release-no-skips`` fails the run when any ``release`` test was skipped (including a skip at collection time,
+for example a module-level importorskip), so a release job cannot pass because the essential parity suite skipped for want
+of a binary.  Only skips whose reason matches ``_STRUCTURAL_SKIP`` are exempt: those are either/or branches of one test
+(for example the wsb-only versus legacy-only network spelling) that always skip on one side.
 """
 from __future__ import annotations
 
@@ -30,7 +33,23 @@ _RELEASE_MODULES = frozenset({
     "test_exec_isolation_wsb_e2e",       # boots a Windows Sandbox VM: ORRERY_WSB_E2E=1
     "test_exec_isolation_wsl_e2e",       # uses a WSL distro: ORRERY_WSL_E2E=1
 })
-_RELEASE_FIXTURES = frozenset({"binaries"})  # test_quant_gate_real_export's llama.cpp binaries fixture
+# Real-tokenizer / real-artifact tests, by skipif reason text (static marks) ...
+_RELEASE_REASON = re.compile(
+    r"tok32k_(?:code|ml)_v2 not available|real tok32k_v1 tokenizer|tiny smoke release|required eval files missing", re.I)
+# ... and by node id (in-body pytest.skip), matched against the id without the file's directory prefix.
+_RELEASE_NODEID = re.compile(
+    r"(?:test_data_resume\.py::test_populated_fineweb_edu_data_cache_integrity"
+    r"|test_tool_protocol_ids\.py::test_protocol_ids_locked_on_real_tokenizer"
+    r"|test_tool_protocol_ids\.py::test_tool_output_text_never_encodes_to_control_ids\[(?:v2|v2r1)\]"
+    r"|test_tool_output_ids\.py::test_tool_output_text_never_encodes_to_control_ids\[v2r1\]"
+    r"|test_wasi_factory\.py::test_production_code_tokenizer_v2"
+    r"|test_stage2_fresh\.py::test_repo_document_budget_matches_the_real_encoder_output)")
+# Skips that are one half of an either/or inside a release module and so always happen on one side.
+_STRUCTURAL_SKIP = re.compile(
+    r"only the wsb CLI driver has its own Networking spelling|legacy driver only|is not mapped"
+    r"|is not provisioned in the distro")
+_RELEASE_FIXTURES = frozenset({"binaries",         # test_quant_gate_real_export: llama.cpp binaries
+                               "decontaminator"})  # test_wasi_factory: skips when the real eval files are missing
 _BACKEND_MODULES = frozenset({
     "test_rocm_speedup", "test_fused_deltanet", "test_flex_doc_mask", "test_doc_mask_eager_hip_flex",
     "test_attn_backend", "test_directml_checkpoint", "test_directml_training",
@@ -38,12 +57,11 @@ _BACKEND_MODULES = frozenset({
 
 _PROVENANCE = ("Pre-existing failure on main: the legacy prep scripts orrery-zero/factory/fetch_stage2_sources.py "
                "(self-oss-instruct) and fetch_stage2_v2_upgrades.py (Magicoder) pull model-generated data and carry no "
-               "provenance guard. The fix is a data-policy decision (drop or refuse those sources), not a one-line guard; "
-               "see review F22 and docs/known-failures in the tests PR.")
+               "provenance guard (test asserts an empty list, so the failure is an AssertionError). The fix is a data-policy decision (drop or refuse those sources), not a one-line guard; "
+               "see review F22 (tracked in the review ledger, not fixed here).")
 _RECALL = ("Pre-existing failure on main: ladder code_hashes() reaches factory/restamp_tokenizer.py through "
            "factory/v5/shard_writer.py (a constant import), so the hashed closure is larger than this test assumes. "
            "Changing the closure changes every recorded code identity; needs an owner decision (review F22).")
-_FLAKE = "flaky under host load (thread/process timing); run alone with `-m load_sensitive`"
 KNOWN_FAILURES = {
     "orrery/tests/test_provenance_guard.py::test_audit_repo_prep_scripts_reports_zero_unguarded_scripts": _PROVENANCE,
     "orrery-zero/ladder/test_recall_ladder.py::"
@@ -68,13 +86,18 @@ def _imports_torch(path: Path) -> bool:
 
 def _tier(item: pytest.Item) -> str:
     module = Path(str(item.path)).stem
-    if module in _RELEASE_MODULES or _RELEASE_FIXTURES.intersection(getattr(item, "fixturenames", ())):
+    if (module in _RELEASE_MODULES or _RELEASE_FIXTURES.intersection(getattr(item, "fixturenames", ()))
+            or _RELEASE_NODEID.search(item.nodeid.replace("\\", "/"))):
         return "release"
     if module in _BACKEND_MODULES:
         return "backend"
     for mark in item.iter_markers("skipif"):
-        reason = mark.kwargs.get("reason") or (mark.args[1] if len(mark.args) > 1 else "")
-        if isinstance(reason, str) and _GPU_REASON.search(reason):
+        reason = mark.kwargs.get("reason", "")
+        if not isinstance(reason, str):
+            continue
+        if _RELEASE_REASON.search(reason):
+            return "release"
+        if _GPU_REASON.search(reason):
             return "backend"
     return "cpu_model" if _imports_torch(Path(str(item.path))) else "fast"
 
@@ -88,14 +111,37 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         item.add_marker(getattr(pytest.mark, _tier(item)))
         nodeid = item.nodeid.replace("\\", "/")
-        if nodeid in LOAD_SENSITIVE:
+        if item.get_closest_marker("commit_heavy"):
+            # Host commit exhaustion can kill CreateProcess with an access violation (ledger F17); keep these off the fast tier.
             item.add_marker(pytest.mark.load_sensitive)
         # parametrised ids append [..]; match the function id
         base = nodeid.split("[", 1)[0]
         if base in KNOWN_FAILURES:
-            item.add_marker(pytest.mark.xfail(reason=KNOWN_FAILURES[base], strict=False))
+            item.add_marker(pytest.mark.xfail(reason=KNOWN_FAILURES[base], strict=False, raises=AssertionError))
         if base in LOAD_SENSITIVE:
             item.add_marker(pytest.mark.load_sensitive)
+
+
+def _is_release_report(report) -> bool:
+    """A skip report for a release test.  A CollectReport (module-level skip) has no keywords and no node of its own, so
+    it counts as release when its file is a release module."""
+    keywords = getattr(report, "keywords", None)
+    if keywords is not None:
+        return "release" in keywords
+    nodeid = str(getattr(report, "nodeid", "")).replace("\\", "/")
+    return Path(nodeid.split("::", 1)[0]).stem in _RELEASE_MODULES
+
+
+def _skip_reason(report) -> str:
+    longrepr = getattr(report, "longrepr", None)
+    if isinstance(longrepr, tuple) and len(longrepr) == 3:
+        return str(longrepr[2])
+    return str(longrepr or "")
+
+
+def release_skips(reports) -> list:
+    """The skip reports that must fail a release run: release-tier and not a structural either/or skip."""
+    return [r for r in reports if _is_release_report(r) and not _STRUCTURAL_SKIP.search(_skip_reason(r))]
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -103,7 +149,12 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if not config.getoption("--require-release-no-skips"):
         return
     reporter = config.pluginmanager.get_plugin("terminalreporter")
-    skipped = [r for r in (reporter.stats.get("skipped", []) if reporter else []) if "release" in r.keywords]
-    if skipped and reporter:
+    if reporter is None:
+        return
+    skipped = release_skips(reporter.stats.get("skipped", []))
+    if skipped:
+        reporter.write_line("")
         reporter.write_line(f"--require-release-no-skips: {len(skipped)} release test(s) skipped; failing the run.", red=True)
+        for r in skipped[:20]:
+            reporter.write_line(f"  {r.nodeid}: {_skip_reason(r)}")
         session.exitstatus = pytest.ExitCode.TESTS_FAILED

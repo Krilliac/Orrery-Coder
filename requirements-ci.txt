@@ -1,4 +1,4 @@
-# CPU-only subset of requirements.txt for the fast CI tier (.github/workflows/tests.yml); see README "Tests" and review F24.
+# CPU-only subset of requirements.txt for the fast CI tier (.github/workflows/tests.yml); see README "Tests" and review F22.
 # torch is installed first from the CPU wheel index (https://download.pytorch.org/whl/cpu), at the version pinned in
 # requirements.txt, so it is not listed here. Left out on purpose, because they are optional accelerators that need a GPU
 # toolchain and are skipped by the tests when absent: triton / triton-windows, flash-linear-attention, torchao.

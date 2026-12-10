@@ -12,42 +12,90 @@ concurrency:
   group: tests-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CUDA_VISIBLE_DEVICES: "-1"
+  HIP_VISIBLE_DEVICES: "-1"
+  PYTHONUTF8: "1"
+  # torch is pinned to the version in requirements.txt and installed from the CPU wheel index.
+  TORCH_VERSION: "2.14.1"
+  PIP_VERSION: "26.3"
+
 jobs:
-  fast:
-    name: fast tier (${{ matrix.os }})
+  collect:
+    # Runs first and fast: an import or collection error in any tier fails here before the shards start.
+    name: collect whole suite (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    env:
-      CUDA_VISIBLE_DEVICES: "-1"
-      HIP_VISIBLE_DEVICES: "-1"
-      PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-ci.txt
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
       - name: Install CPU torch and the CI subset
         shell: bash
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "pip==${PIP_VERSION}"
+          python -m pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements-ci.txt
-      - name: Python fast tier
-        shell: bash
-        run: python -m pytest -q -m "fast and not load_sensitive"
-      - name: Collect the whole suite (catches import and collection errors in every tier)
+      - name: pytest --collect-only
         shell: bash
         run: python -m pytest --collect-only -q
-      - name: Viewer tests (node --test, one file at a time)
+
+  fast:
+    name: fast ${{ matrix.shard }} (${{ matrix.os }})
+    needs: collect
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # The shards split the tree by path; factory holds ~70% of the fast tests, so it is split three ways.
+        include:
+          - {shard: orrery-tests, args: "orrery/tests tests"}
+          - {shard: zero-eval-ladder-tooluse, args: "orrery-zero/eval orrery-zero/ladder orrery-zero/sizing orrery-zero/tooluse"}
+          - {shard: zero-factory-import-external, args: "orrery-zero/factory/import_external"}
+          - {shard: zero-factory-v5, args: "orrery-zero/factory/v5"}
+          - {shard: zero-factory-rest, args: "orrery-zero/factory --ignore=orrery-zero/factory/import_external --ignore=orrery-zero/factory/v5"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Install CPU torch and the CI subset
+        shell: bash
+        run: |
+          python -m pip install "pip==${PIP_VERSION}"
+          python -m pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-ci.txt
+      - name: Fast tier (${{ matrix.shard }})
+        shell: bash
+        run: python -m pytest -q -m "fast and not load_sensitive" ${{ matrix.args }}
+
+  viewers:
+    name: viewer tests (node --test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: node --test, one file at a time
         shell: bash
         run: |
           set -e
