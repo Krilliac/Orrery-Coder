@@ -3049,8 +3049,9 @@ def pull_cloud_checkpoint(
 ) -> dict[str, Any]:
     """Download checkpoint weights/receipt into ``WORK/orrery-zero/checkpoints/<run>`` (never inside REPO).
 
-    The multi-GB ``state/step_*`` training states are skipped unless ``include_state`` (they are for resuming a run on
-    the Hub, not for using the weights); ``latest.json`` and the release files are always fetched."""
+    The multi-GB ``state/step_*`` training states and ``milestones/*`` (full training states incl. optimizer, kept for
+    growing a model later) are skipped unless ``include_state`` (they are for resuming or growing a run, not for using
+    the weights); ``latest.json`` and the release files are always fetched."""
     if not isinstance(checkpoint_repo, str) or not checkpoint_repo.strip():
         raise ValueError("checkpoint_repo must be non-empty")
     clean_run = Path(run_name).name
@@ -3077,7 +3078,7 @@ def pull_cloud_checkpoint(
 
         downloader = _snap
 
-    dl_extra: dict[str, Any] = {} if include_state else {"ignore_patterns": [REMOTE_STATE_GLOB]}
+    dl_extra: dict[str, Any] = {} if include_state else {"ignore_patterns": [REMOTE_STATE_GLOB, REMOTE_MILESTONE_GLOB]}
     downloaded_path = downloader(
         repo_id=checkpoint_repo,
         repo_type="model",
@@ -3710,6 +3711,200 @@ def seeded_stop_margin_s(
     return min(max(float(base_margin_s), estimate), ceiling)
 
 
+PRE_DECAY_MILESTONE_NAME = "milestone-pre-decay.pt"  # what orrery.checkpointing.CheckpointRotator writes for tag "pre-decay"
+REMOTE_MILESTONE_GLOB = "milestones/*"
+
+# Model-config fields (orrery.configuration_orrery.OrreryConfig) a later growth step needs. Only keys the
+# release config.json (or the run's recorded model config) actually holds are copied; nothing is derived or invented.
+GROWTH_CONFIG_FIELDS = (
+    "vocab_size",
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_prelude_layers",
+    "num_trunk_layers",
+    "num_coda_layers",
+    "num_recursions",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "deltanet_heads",
+    "deltanet_head_dim",
+    "prelude_layer_types",
+    "trunk_layer_types",
+    "coda_layer_types",
+    "num_experts",
+    "tie_word_embeddings",
+    "max_position_embeddings",
+    "rope_theta",
+)
+
+
+def _remote_file_matches(
+    api_obj: Any, checkpoint_repo: str, remote_path: str, size_bytes: int, sha256: str, token: str | None
+) -> bool:
+    """True when ``remote_path`` already exists in the repo with this size and LFS SHA-256 (``HfApi.get_paths_info``).
+
+    Best effort: an API without ``get_paths_info``, a lookup error or a file without LFS metadata reads as "not there",
+    so the caller uploads."""
+    lookup = getattr(api_obj, "get_paths_info", None)
+    if lookup is None:
+        return False
+    kw: dict[str, Any] = {"repo_type": "model"}
+    if token is not None:
+        kw["token"] = token
+    try:
+        entries = lookup(checkpoint_repo, [remote_path], **kw)
+    except Exception:  # noqa: BLE001
+        return False
+    for entry in entries or []:
+        if getattr(entry, "path", None) != remote_path:
+            continue
+        lfs = getattr(entry, "lfs", None)
+        if getattr(entry, "size", None) == size_bytes and getattr(lfs, "sha256", None) == sha256:
+            return True
+    return False
+
+
+def _upload_pre_decay_milestone(
+    *,
+    api_obj: Any,
+    checkpoint_repo: str,
+    local_file: Path,
+    run_id: str,
+    token: str | None,
+    size_bytes: int,
+    sha256: str,
+) -> dict[str, Any]:
+    """Commit one run's write-once pre-decay milestone (full training state: weights, optimizer, counters) to
+    ``milestones/<run_id>/milestone-pre-decay.pt``, straight from the run directory (the rotator never rewrites or
+    deletes a milestone, so no staging copy is made). Skipped when the same path with the same size and SHA-256 is
+    already in the repo (a reused work dir still holding an earlier run's milestone). Nothing in this module deletes
+    under ``milestones/`` (``_prune_old_remote_states`` only looks at ``state/step_*``)."""
+    from huggingface_hub import CommitOperationAdd
+
+    remote_path = f"milestones/{run_id}/{PRE_DECAY_MILESTONE_NAME}"
+    record: dict[str, Any] = {"run_id": run_id, "path": remote_path, "sha256": sha256, "size_bytes": int(size_bytes)}
+    if _remote_file_matches(api_obj, checkpoint_repo, remote_path, int(size_bytes), sha256, token):
+        return {**record, "already_on_hub": True, "upload_seconds": 0.0}
+    commit_kw: dict[str, Any] = {
+        "repo_id": checkpoint_repo,
+        "repo_type": "model",
+        "operations": [CommitOperationAdd(path_in_repo=remote_path, path_or_fileobj=str(local_file))],
+        "commit_message": f"Upload Orrery-Zero pre-decay milestone run={run_id}",
+    }
+    if token is not None:
+        commit_kw["token"] = token
+    t0 = time.perf_counter()
+    api_obj.create_commit(**commit_kw)
+    return {**record, "already_on_hub": False, "upload_seconds": round(max(0.0, time.perf_counter() - t0), 4)}
+
+
+def _growth_facts_from_config(
+    config: Mapping[str, Any],
+    *,
+    source: str,
+    released_tokenizer_sha256: str | None,
+    training_tokenizer_sha256: str | None,
+    milestone_records: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    return {
+        "source": source,
+        "config": {k: config[k] for k in GROWTH_CONFIG_FIELDS if k in config},
+        "tokenizer": {
+            "vocab_size": config.get("vocab_size"),
+            # SHA-256 of the tokenizer.json shipped in the release (None when there is no release copy).
+            "tokenizer_json_sha256": released_tokenizer_sha256,
+            # The data manifest's tokenizer_json_sha256: the tokenizer the run trained with, and the value every
+            # saved state (the milestone too) carries as ``tokenizer_sha256``.
+            "training_tokenizer_json_sha256": training_tokenizer_sha256,
+        },
+        # The uploaded pre-decay milestone(s) a growth step starts from, with the SHA-256 computed at upload.
+        "milestones": [
+            {k: r.get(k) for k in ("run_id", "path", "sha256", "size_bytes")} for r in (milestone_records or [])
+        ],
+    }
+
+
+def build_growth_facts(
+    release_dir: Path,
+    *,
+    training_tokenizer_sha256: str | None = None,
+    milestone_records: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Architecture and tokenizer facts needed to grow the trained model later, read from the release directory.
+
+    ``config`` holds the ``GROWTH_CONFIG_FIELDS`` present in ``config.json`` (d_model is ``hidden_size``; the
+    per-layer block pattern is the prelude/trunk/coda ``*_layer_types`` lists, e.g. ``deltanet`` vs ``gqa``).
+    ``tokenizer`` holds the vocabulary size, the SHA-256 of the released ``tokenizer.json`` and the training-time
+    tokenizer hash passed in; ``milestones`` the uploaded milestones passed in. Returns None when the release has no
+    readable ``config.json`` (a calibration)."""
+    config_file = release_dir / "config.json"
+    if not config_file.is_file():
+        return None
+    try:
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    tokenizer_file = release_dir / "tokenizer.json"
+    return _growth_facts_from_config(
+        config,
+        source="release_config",
+        released_tokenizer_sha256=_sha256_file(tokenizer_file) if tokenizer_file.is_file() else None,
+        training_tokenizer_sha256=training_tokenizer_sha256,
+        milestone_records=milestone_records,
+    )
+
+
+def build_growth_facts_from_train_out(
+    train_out_dir: Path,
+    *,
+    training_tokenizer_sha256: str | None = None,
+    milestone_records: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Growth facts for a run that may not have reached its release (the failure receipt).
+
+    Uses the newest ``runs/<run_id>/run.json``: the release ``<train_out>/*-<run_id>/config.json`` when it exists
+    (``build_growth_facts``), else the model config the run recorded in ``run.json`` (``run_config.model_config``,
+    falling back to ``run_config.architecture``). Never opens a state or milestone file. None when nothing is found."""
+    runs_dir = train_out_dir / "runs"
+    try:
+        run_files = [p / "run.json" for p in runs_dir.iterdir() if (p / "run.json").is_file()]
+    except OSError:
+        return None
+    if not run_files:
+        return None
+    run_file = max(run_files, key=lambda p: p.stat().st_mtime_ns)
+    run_id = run_file.parent.name
+    for release in sorted(train_out_dir.glob(f"*-{run_id}")):
+        if release.is_dir() and (release / "config.json").is_file():
+            facts = build_growth_facts(
+                release, training_tokenizer_sha256=training_tokenizer_sha256, milestone_records=milestone_records
+            )
+            if facts is not None:
+                return facts
+    try:
+        run_meta = json.loads(run_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    run_config = run_meta.get("run_config") if isinstance(run_meta, dict) else None
+    if not isinstance(run_config, dict):
+        return None
+    for key in ("model_config", "architecture"):
+        config = run_config.get(key)
+        if isinstance(config, dict) and config:
+            return _growth_facts_from_config(
+                config,
+                source=f"run.json:run_config.{key}",
+                released_tokenizer_sha256=None,
+                training_tokenizer_sha256=training_tokenizer_sha256,
+                milestone_records=milestone_records,
+            )
+    return None
+
+
 class _BackgroundCheckpointUploader:
     """Watches train_out/latest.json and periodically uploads checkpoints + updates stop deadline (B5)."""
 
@@ -3749,6 +3944,15 @@ class _BackgroundCheckpointUploader:
         self.upload_count: int = 0
         # One entry per state upload that actually completed (both commits): what the receipt reports as uploaded.
         self.upload_records: list[dict[str, Any]] = []
+        # One entry per pre-decay milestone upload that completed (write-once files: each is uploaded once). Appended
+        # only under self._lock, where the already-uploaded check also runs.
+        self.milestone_records: list[dict[str, Any]] = []
+        # Every local milestone seen (relative to train_out_dir), uploaded or not: "never reached" vs "not uploaded".
+        self.milestones_seen: list[str] = []
+        # Milestone upload failures and final-flush skips, oldest first. Kept apart from ``errors`` (the state uploads).
+        self.milestone_errors: list[str] = []
+        # (run_id, size, mtime_ns) -> SHA-256, so a milestone that keeps failing is not re-read (several GB) per cycle.
+        self._milestone_digests: dict[tuple[str, int, int], str] = {}
 
     _STEP_STATE_RE = re.compile(r"^state\.step(\d+)\.pt$")
 
@@ -3829,6 +4033,128 @@ class _BackgroundCheckpointUploader:
             if plain.is_file():
                 return 0, None, plain
         return None
+
+    def _local_milestones(self) -> list[tuple[str, Path]]:
+        """``(run_id, path)`` of every ``runs/<run_id>/milestone-pre-decay.pt`` present now, sorted by run id."""
+        runs_dir = self.train_out_dir / "runs"
+        try:
+            with os.scandir(runs_dir) as entries:
+                run_names = sorted(e.name for e in entries if e.is_dir())
+        except OSError:
+            return []
+        found = []
+        for run_name in run_names:
+            src = runs_dir / run_name / PRE_DECAY_MILESTONE_NAME
+            if src.is_file():
+                found.append((run_name, src))
+        return found
+
+    def _final_flush_milestone_skip_reason(self, size_bytes: int) -> str | None:
+        """Why the final flush should not start a milestone upload now, or None to attempt it. Caller holds _lock.
+
+        After a SIGTERM the SIGKILL grace window is unknown, so nothing beyond the state is started. Otherwise the
+        upload must fit before the deadline together with one more state-sized upload reserved for the release
+        commit, both estimated from the last measured state upload. Without a measurement it is attempted (the state
+        is already safe when this runs)."""
+        if _WORKER_STOP:
+            return "skipped in the final flush: SIGTERM received (the release commit goes first)"
+        last = self.last_upload_info
+        if not last or not last.get("upload_bps"):
+            return None
+        bps = max(float(last["upload_bps"]), 1.0)
+        est_s = float(size_bytes) / bps
+        reserve_s = float(last.get("size_bytes") or 0) / bps
+        left_s = self.launch_epoch + self.total_budget_s - time.time()
+        if est_s + reserve_s > left_s:
+            return (
+                f"skipped in the final flush: an estimated {est_s:.0f}s upload plus {reserve_s:.0f}s reserved for the "
+                f"release commit does not fit the {max(left_s, 0.0):.0f}s left before the deadline"
+            )
+        return None
+
+    def _note_milestone_error(self, message: str) -> None:
+        self.milestone_errors.append(message)
+        print(
+            f"WARNING: pre-decay milestone not uploaded: {message}. The rolling state uploads are unaffected; the "
+            f"milestone stays in the run directory and is retried next cycle or in the final flush.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def sync_milestones(self, *, background: bool = False, final_flush: bool = False) -> int:
+        """Upload every not-yet-uploaded ``runs/<run_id>/milestone-pre-decay.pt`` (full training state incl. optimizer).
+
+        Returns the number uploaded. The already-uploaded check runs under ``_lock`` (the background pass and the
+        final flush can overlap when ``stop_and_flush``'s join times out), so each milestone is uploaded once. The
+        background pass abandons its retries when stop is requested; ``final_flush`` first checks the time budget
+        (``_final_flush_milestone_skip_reason``) and records a skip instead of uploading. The first upload failure
+        propagates; nothing is recorded before success, so the next cycle (or the final flush) retries."""
+        uploaded = 0
+        for run_name, src in self._local_milestones():
+            rel = f"runs/{run_name}/{PRE_DECAY_MILESTONE_NAME}"
+            with self._lock:
+                if rel not in self.milestones_seen:
+                    self.milestones_seen.append(rel)
+                if any(r.get("run_id") == run_name for r in self.milestone_records):
+                    continue
+                if background and self._stop_evt.is_set():
+                    break
+                try:
+                    st = src.stat()
+                except FileNotFoundError:
+                    continue
+                size_bytes = int(st.st_size)
+                digest_key = (run_name, size_bytes, int(st.st_mtime_ns))
+                if final_flush:
+                    reason = self._final_flush_milestone_skip_reason(size_bytes)
+                    if reason is not None:
+                        self._note_milestone_error(f"run={run_name}: {reason}")
+                        continue
+            # Hashed outside the lock (several GB: seconds) so a concurrent state upload is not held up by it.
+            digest = self._milestone_digests.get(digest_key)
+            if digest is None:
+                try:
+                    digest = _sha256_file(src)
+                except FileNotFoundError:
+                    continue
+                self._milestone_digests[digest_key] = digest
+            with self._lock:
+                if any(r.get("run_id") == run_name for r in self.milestone_records):
+                    continue
+                if background and self._stop_evt.is_set():
+                    break
+                info = _with_upload_retry(
+                    lambda: _upload_pre_decay_milestone(
+                        api_obj=self.api_obj,
+                        checkpoint_repo=self.checkpoint_repo,
+                        local_file=src,
+                        run_id=run_name,
+                        token=self.token,
+                        size_bytes=size_bytes,
+                        sha256=digest,
+                    ),
+                    what=f"pre-decay milestone upload run={run_name}",
+                    deadline_epoch=self.launch_epoch + self.total_budget_s,
+                    # As for the state uploads: only the background pass gives up on stop, which bounds how long it
+                    # can hold the lock against the final flush to the attempt in flight.
+                    stop_event=self._stop_evt if background else None,
+                )
+                self.milestone_records.append(info)
+                uploaded += 1
+        return uploaded
+
+    def milestone_upload_error(self) -> str | None:
+        """None when every milestone seen was uploaded (or none was seen); else the latest failure or skip reason.
+
+        Lock-free (list snapshots; the lists are append-only), so a receipt never waits on an upload in flight."""
+        done = {r.get("run_id") for r in list(self.milestone_records)}
+        pending = [rel for rel in list(self.milestones_seen) if rel.split("/")[1] not in done]
+        if not pending:
+            return None
+        errors = list(self.milestone_errors)
+        if errors:
+            return errors[-1]
+        return f"not uploaded (no attempt recorded): {', '.join(pending)}"
 
     def _update_deadline_from_upload(self, info: dict[str, Any]) -> None:
         # Reserve 3.0x the measured upload cycle time (1 in-flight + 1 final flush + the release commit) PLUS the base
@@ -3929,6 +4255,13 @@ class _BackgroundCheckpointUploader:
                         file=sys.stderr,
                         flush=True,
                     )
+                # The milestone after the rolling state, in its own try: a milestone that fails every cycle (Hub
+                # error, quota) must never keep the rolling state from uploading, nor count as a state failure.
+                if not self._stop_evt.is_set():
+                    try:
+                        self.sync_milestones(background=True)
+                    except Exception as exc:  # noqa: BLE001
+                        self._note_milestone_error(f"{type(exc).__name__}: {_redact(str(exc))}")
                 next_due = time.monotonic() + self.upload_interval_s
             self._stop_evt.wait(timeout=min(0.15, self.upload_interval_s))
 
@@ -3949,7 +4282,27 @@ class _BackgroundCheckpointUploader:
                     final_metrics.get("run_id"),
                     sp,
                 )
-        return self.sync_once(check_latest_json=True, extra_candidate=extra_cand)
+        # The rolling state first: it (and the release) is what the run must not lose. A state failure propagates
+        # (the caller records it as the final state flush error) and no milestone upload is started after it.
+        try:
+            info = self.sync_once(check_latest_json=True, extra_candidate=extra_cand)
+        except Exception:
+            for run_name, _src in self._local_milestones():
+                with self._lock:
+                    rel = f"runs/{run_name}/{PRE_DECAY_MILESTONE_NAME}"
+                    if rel not in self.milestones_seen:
+                        self.milestones_seen.append(rel)
+                    pending = not any(r.get("run_id") == run_name for r in self.milestone_records)
+                if pending:
+                    self._note_milestone_error(f"run={run_name}: skipped in the final flush: the final state flush failed")
+            raise
+        # Then the write-once pre-decay milestone, only if it fits the time left (see sync_milestones). Its failure is
+        # recorded in milestone_errors (the receipt's milestone_upload_error), never raised: it is not a state failure.
+        try:
+            self.sync_milestones(final_flush=True)
+        except Exception as exc:  # noqa: BLE001
+            self._note_milestone_error(f"{type(exc).__name__}: {_redact(str(exc))}")
+        return info
 
 
 FAILURE_RECEIPT_MARKER = "ORRERY_TRAIN_FAILURE_RECEIPT"
@@ -3970,9 +4323,24 @@ def _emit_failure_receipt(
     deadline_epoch: float,
     preset: str,
     recipe: str | None,
+    train_out_dir: Path | None = None,
+    training_tokenizer_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Record what a failed run left behind: print it to the job log and, on the main rank, commit it to the checkpoint
     repo. Best effort: nothing here may raise (the training error must reach the caller unchanged)."""
+    growth_facts: dict[str, Any] | None = None
+    milestone_error: str | None = None
+    try:
+        if uploader is not None:
+            milestone_error = uploader.milestone_upload_error()
+        if train_out_dir is not None:
+            growth_facts = build_growth_facts_from_train_out(
+                train_out_dir,
+                training_tokenizer_sha256=training_tokenizer_sha256,
+                milestone_records=list(uploader.milestone_records) if uploader is not None else None,
+            )
+    except Exception:  # noqa: BLE001
+        pass
     receipt: dict[str, Any] = {
         "schema": "orrery-zero-cloud-train-failure-receipt-v1",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -3984,6 +4352,10 @@ def _emit_failure_receipt(
         "calibration": bool(calibrate),
         "elapsed_from_launch_seconds": round(time.time() - launch_epoch, 3),
         "state_uploads": list(uploader.upload_records) if uploader is not None else [],
+        "milestone_uploads": list(uploader.milestone_records) if uploader is not None else [],
+        "milestones_seen": list(uploader.milestones_seen) if uploader is not None else [],
+        "milestone_upload_error": milestone_error,
+        "growth_facts": growth_facts,
         "upload_errors": list(uploader.errors) if uploader is not None else [],
         "committed": False,
     }
@@ -4752,6 +5124,10 @@ def _run_remote_worker_impl(
             deadline_epoch=eff_launch_epoch + total_budget_s,
             preset=preset,
             recipe=recipe,
+            train_out_dir=train_out_dir,
+            training_tokenizer_sha256=(
+                staged_manifest.get("tokenizer_json_sha256") if isinstance(staged_manifest, dict) else None
+            ),
         )
         raise
     else:
@@ -4838,6 +5214,12 @@ def _run_remote_worker_impl(
         # it survives in the job logs even if the upload (or the job timeout) goes wrong.
         print(f"{CALIBRATION_RECEIPT_MARKER} {json.dumps(calibration_receipt, separators=(',', ':'))}", flush=True)
 
+    milestone_upload_error = uploader.milestone_upload_error() if uploader is not None else None
+    # The tokenizer the run trained with: what train_lm read from the data manifest, else the staged manifest itself.
+    data_manifest_info = metrics.get("data_manifest")
+    training_tokenizer_sha256 = (
+        data_manifest_info.get("tokenizer_json_sha256") if isinstance(data_manifest_info, dict) else None
+    ) or (staged_manifest.get("tokenizer_json_sha256") if isinstance(staged_manifest, dict) else None)
     receipt: dict[str, Any] = {
         "schema": "orrery-zero-cloud-train-receipt-v2",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -4889,6 +5271,24 @@ def _run_remote_worker_impl(
         # their union (any byte of this run reached the checkpoint repo).
         "state_uploaded": bool(uploader is not None and uploader.upload_records),
         "state_uploads": list(uploader.upload_records) if uploader is not None else [],
+        # The write-once pre-decay milestone (full training state incl. optimizer) per run, kept under milestones/.
+        "milestone_uploads": list(uploader.milestone_records) if uploader is not None else [],
+        # Local milestones seen (relative to the training output dir): an entry here without an upload record means
+        # "reached but not uploaded" (see milestone_upload_error); an empty list means "never reached".
+        "milestones_seen": list(uploader.milestones_seen) if uploader is not None else [],
+        # Why a seen milestone is not on the Hub (failure or final-flush skip); None when all seen ones are. Separate
+        # from final_state_flush_error: a milestone failure alone does not fail the job.
+        "milestone_upload_error": milestone_upload_error,
+        # Architecture + tokenizer identity for growing this model later (None for a calibration: no release config).
+        "growth_facts": (
+            build_growth_facts(
+                release_dir,
+                training_tokenizer_sha256=training_tokenizer_sha256,
+                milestone_records=list(uploader.milestone_records) if uploader is not None else None,
+            )
+            if release_dir is not None
+            else None
+        ),
         "release_uploaded": False,
         "uploaded": bool(uploader is not None and uploader.upload_records),
         "uploaded_files": [],
@@ -4982,6 +5382,14 @@ def _run_remote_worker_impl(
         receipt = portable_value(receipt, eff_work)
         _atomic_write_text(receipt_path, json.dumps(receipt, indent=2) + "\n")
 
+    if milestone_upload_error:
+        print(
+            f"WARNING: the pre-decay milestone did not reach the Hub ({milestone_upload_error}). The state and the "
+            f"release are unaffected and the job still succeeds; the receipt records milestone_upload_error and "
+            f"milestones_seen.",
+            file=sys.stderr,
+            flush=True,
+        )
     if final_flush_error:
         raise RuntimeError(
             f"Final training-state upload failed after retries ({final_flush_error}); the release and receipt "

@@ -600,7 +600,7 @@ def test_8_9_pull_skips_the_state_history_unless_asked(ct, tmp_path):
     ct.pull_cloud_checkpoint(checkpoint_repo="u/c", out_root=tmp_path, downloader=downloader)
     ct.pull_cloud_checkpoint(checkpoint_repo="u/c", run_name="with-state", out_root=tmp_path, downloader=downloader,
                              include_state=True)
-    assert calls[0]["ignore_patterns"] == ["state/*"] and "ignore_patterns" not in calls[1]
+    assert calls[0]["ignore_patterns"] == ["state/*", "milestones/*"] and "ignore_patterns" not in calls[1]
 
 
 def test_13_background_upload_failures_are_logged_while_training_goes_on(ct, tmp_path, capsys):
