@@ -194,7 +194,8 @@ Generate = Callable[..., list]  # generate(prompt, stops, index, *, path="") -> 
 
 
 def arithmetic_results(generate: Generate, items: Sequence[dict[str, Any]]) -> dict[str, bool]:
-    completions = [generate(it["prompt"], list(arith.STOPS), i, path="arith_probe.py")[0] for i, it in enumerate(items)]
+    # None = over_window (the prompt filled the evaluation window; nothing was generated): an empty answer, i.e. a failure
+    completions = [generate(it["prompt"], list(arith.STOPS), i, path="arith_probe.py")[0] or "" for i, it in enumerate(items)]
     return arith.score(items, completions)
 
 
@@ -259,7 +260,7 @@ def mbpp_suite(*, tasks: Sequence[dict[str, Any]], limit: Optional[int], tool_ti
         programs = []
         for i, task in enumerate(tasks):
             completion = generate(H.generation_prompt(task), list(H.STOP_MARKERS), i, path=f"{task['id']}.py")[0]
-            source = H.assemble_candidate_source(task, completion)
+            source = H.assemble_candidate_source(task, completion or "")  # None = over_window: empty completion, a failure
             programs.append("\n".join(task["imports"]) + "\n" + source + "\n\n" + "\n".join(task["tests"]) + "\n")
 
         def execute(program: str):

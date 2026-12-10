@@ -23,17 +23,22 @@ counted (``boundary_excluded`` reports how many). Every other gold token and its
 Decontamination: ``decontamination_coverage`` asks a decontaminator whether a corpus document equal to
 ``context + gold`` would be dropped. The decontaminator is the one the active corpus uses: a ``DeconSuite`` built from
 the frozen eval registry (``factory/import_external/config/eval_registry.json`` -> ``freeze_evals`` -> ``from_freeze``),
-which includes the Bash and PowerShell suites. The legacy ``OrreryZeroDecontaminator`` default list (37 files) names
+which includes the Bash and PowerShell suites. It is the same registry/freeze contract and suite class, but it is not the
+corpus run's exact filter: this evaluator calls it without tree-sitter parsers (so no token-AST tier) and without row
+metadata (language, path, tags), only on the raw ``context + gold`` text. The legacy ``OrreryZeroDecontaminator`` default list (37 files) names
 neither suite and is no longer the evaluator's filter (recorded 2026-12-06: bash_suite 0/100 and powershell_suite 0/100
 blocked by it). ``build_eval_contract`` fails closed: a gold set missing from the registry/freeze, a frozen digest that
 differs from the file actually scored, or a freeze that cannot be built or verified leaves ``ok`` False, no filter is
-run, and the report is marked non-comparable (``comparability``). Plan C5-L1 requires the check before the numbers are
+run, and the report is marked non-comparable (``comparability``). A freeze carrying ``stand_in`` files is
+non-canonical and a freeze with ``unavailable`` evals is non-comparable unless ``--ack-unavailable`` (mirroring the
+corpus CLI); a ``--limit`` smoke run is always non-comparable. Plan C5-L1 requires the check before the numbers are
 used, so it runs by default (``--no-decontamination-check`` opts out); the result carries ``uncovered_sets`` and
 ``numbers_usable`` (False while any set is not fully blocked). ``--decontamination-only`` runs just that check (CPU, no
 model).
 
 Identity: the report's ``identity`` block records the model weights sha256, config and tokenizer sha256, the sha256 of
-every scored eval file, the rendering id (this module + ``document_prompts.py`` digests, doc-start), the source git
+every scored eval file and per-set item count, ``limit``, the rendering id (digests of this module,
+``document_prompts.py``, the MBPP prompt builder and ``bpb.py``, plus doc-start), the source git
 commit, dtype/device/backend and the command line. ``reports_comparable(a, b)`` refuses to compare reports whose
 identity is incomplete or differs in anything that changes the number (weights, tokenizer, eval content, rendering,
 registry/freeze digest, window).
@@ -60,6 +65,7 @@ REPO_ROOT = HERE.parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from orrery.artifact_paths import portable_value  # noqa: E402
 from orrery.bpb import bpb, build_byte_length_table  # noqa: E402
 from orrery.document_prompts import document_prompt_body, resolve_doc_start  # noqa: E402
 
@@ -299,19 +305,26 @@ class RegistryDecontaminator:
 
 
 def build_eval_contract(gold_files: dict[str, Path], *, registry_path: Path | None = None,
-                        freeze_path: Path | None = None) -> tuple[dict[str, Any], Any]:
+                        freeze_path: Path | None = None, ack_unavailable: bool = False,
+                        build_suite: bool = True) -> tuple[dict[str, Any], Any]:
     """``(record, decontaminator)`` from the frozen eval registry the active corpus uses; fails closed.
 
     ``record["ok"]`` is True only when every gold set is a registry entry whose frozen sha256 equals the digest of the
     file actually scored, and the freeze (built from the registry, or loaded from ``freeze_path``) verified and produced a
     decontamination suite. Any failure appends to ``record["errors"]`` and returns ``decontaminator`` None: the caller
     must then treat the numbers as non-comparable and unchecked, never as clean.
+
+    ``stand_in`` and ``unavailable`` are copied from the freeze into the record (``comparability`` turns them into
+    non-comparable reasons; ``ack_unavailable`` accepts the unavailable list, as ``--ack-unavailable`` does for the corpus
+    CLI). ``build_suite=False`` (``--no-decontamination-check``) records only the registry/freeze digests: no suite is built
+    and the decontaminator is None.
     """
     registry_path = Path(registry_path) if registry_path is not None else DEFAULT_REGISTRY
     errors: list[str] = []
     record: dict[str, Any] = {
         "schema": CONTRACT_SCHEMA, "registry_path": str(registry_path), "registry_sha256": None,
-        "eval_freeze_sha256": None, "freeze_source": "file" if freeze_path is not None else "built-from-registry",
+        "eval_freeze_sha256": None, "stand_in": {}, "unavailable": {}, "unavailable_acknowledged": bool(ack_unavailable),
+        "suite_built": False, "freeze_source": "file" if freeze_path is not None else "built-from-registry",
         "gold_sets": {}, "errors": errors, "ok": False}
     try:
         record["registry_sha256"] = _sha256_file(registry_path)
@@ -344,6 +357,8 @@ def build_eval_contract(gold_files: dict[str, Path], *, registry_path: Path | No
         freeze = (json.loads(Path(freeze_path).read_text(encoding="utf-8")) if freeze_path is not None
                   else decon.freeze_evals(registry_path))
         record["eval_freeze_sha256"] = freeze.get("eval_freeze_sha256")
+        record["stand_in"] = dict(freeze.get("stand_in") or {})
+        record["unavailable"] = dict(freeze.get("unavailable") or {})
     except (decon.EvalFreezeError, OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(f"eval freeze unavailable: {type(exc).__name__}: {exc}")
     if freeze is not None:
@@ -357,33 +372,46 @@ def build_eval_contract(gold_files: dict[str, Path], *, registry_path: Path | No
             else:
                 info["matches_freeze"] = True
     suite = None
+    if freeze is not None and not errors and not build_suite:
+        try:  # digests only: still verify the freeze so a changed or missing frozen file is an error, not a clean record
+            decon.verify_freeze(freeze, registry_path)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"eval freeze does not verify: {type(exc).__name__}: {exc}")
+        record["ok"] = not errors
+        return record, None
     if freeze is not None and not errors:
         try:
             suite = decon.DeconSuite.from_freeze(freeze, registry_path, parsers=None)
         except Exception as exc:  # noqa: BLE001 - EvalFreezeError, DeconAstTierError, parse errors: all fail closed
             errors.append(f"decontamination suite cannot be built from the freeze: {type(exc).__name__}: {exc}")
     record["ok"] = suite is not None and not errors
+    record["suite_built"] = suite is not None
     return record, (RegistryDecontaminator(suite, Row) if record["ok"] else None)
 
 
 def _weights_identity(model_spec: str) -> dict[str, Any]:
-    """sha256 over the weight files (same digest as ``orrery.modeling_orrery._dir_weights_sha256`` for a release dir, the
-    file digest for a ``training_state`` ``.pt``); ``sha256`` None for a hub id or a directory without weights."""
+    """Weight identity of ``model_spec``. ``weights_fingerprint`` (primary) is ``quant_gate_protocol.checkpoint_fingerprint``
+    for a release directory (config + per-file safetensors digests), the file digest for a ``training_state`` ``.pt``;
+    None for a hub id or an incomplete directory. ``dir_weights_sha256`` is the digest ``orrery.modeling_orrery`` records
+    for a directory (kept under its own label for comparison with those receipts)."""
+    from orrery.quant_gate_protocol import checkpoint_fingerprint
+
     path = Path(model_spec)
     if path.is_dir():
+        from orrery.modeling_orrery import _dir_weights_sha256
+
         files = sorted(path.glob("*.safetensors")) or sorted(path.glob("pytorch_model*.bin"))
-        if not files:
-            return {"sha256": None, "files": [], "reason": "no weight files in the model directory"}
-        h = hashlib.sha256()
-        for wf in files:
-            h.update(wf.name.encode("utf-8"))
-            with wf.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(chunk)
-        return {"sha256": h.hexdigest(), "files": [f.name for f in files]}
+        out: dict[str, Any] = {"weights_fingerprint": checkpoint_fingerprint(path),
+                               "dir_weights_sha256": _dir_weights_sha256(path), "files": [f.name for f in files]}
+        if out["weights_fingerprint"] is None:
+            out["reason"] = "no config.json plus *.safetensors in the model directory"
+        return out
     if path.is_file():
-        return {"sha256": _sha256_file(path), "files": [path.name]}
-    return {"sha256": None, "files": [], "reason": "not a local path (hub id): contents are not pinned"}
+        digest = _sha256_file(path)
+        return {"weights_fingerprint": {"weights_sha256": digest, "weights": {path.name: digest}},
+                "dir_weights_sha256": None, "files": [path.name]}
+    return {"weights_fingerprint": None, "dir_weights_sha256": None, "files": [],
+            "reason": "not a local path (hub id): contents are not pinned"}
 
 
 def _config_identity(model_spec: str, model: Any) -> dict[str, Any]:
@@ -409,18 +437,28 @@ def _git_revision() -> str | None:
 
 def build_identity(*, model_spec: str, model: Any, tokenizer: Any, tokenizer_dir: Path | None, device: Any, dtype: Any,
                    doc_start: tuple[int | None, str], window: int, command: Sequence[str], contract: dict[str, Any],
-                   gold_files: dict[str, Path]) -> dict[str, Any]:
+                   gold_files: dict[str, Path], limit: int | None = None,
+                   item_counts: dict[str, int] | None = None) -> dict[str, Any]:
     """Everything that decides whether two likelihood reports measure the same thing (see module docstring)."""
     import run_e1_harness as H
 
     rendering = {"id": RENDERING_ID, "doc_start": [doc_start[0], doc_start[1]], "window": int(window),
                  "module_sha256": _sha256_file(Path(__file__).resolve())}
-    doc_prompts = REPO_ROOT / "orrery" / "document_prompts.py"
-    rendering["document_prompts_sha256"] = _sha256_file(doc_prompts) if doc_prompts.is_file() else None
+    for key, rel in (("document_prompts_sha256", "document_prompts.py"), ("bpb_sha256", "bpb.py")):
+        f = REPO_ROOT / "orrery" / rel
+        rendering[key] = _sha256_file(f) if f.is_file() else None
+    try:  # the MBPP context header comes from the E1 harness prompt builder
+        import inspect
+
+        rendering["mbpp_prompt_builder_sha256"] = hashlib.sha256(inspect.getsource(H._build_mbpp_prompt).encode("utf-8")).hexdigest()
+    except (OSError, TypeError, AttributeError):
+        rendering["mbpp_prompt_builder_sha256"] = None
     return {
         "schema": IDENTITY_SCHEMA,
         "model": {"spec": model_spec, "weights": _weights_identity(model_spec), "config": _config_identity(model_spec, model)},
         "tokenizer": H.tokenizer_provenance(tokenizer, tokenizer_dir=tokenizer_dir, model_spec=model_spec),
+        "limit": limit,
+        "items": dict(item_counts or {}),
         "eval_files": {name: {"path": str(p), "sha256": _sha256_file(p)} for name, p in gold_files.items()},
         "rendering": rendering,
         "source_git_commit": _git_revision(),
@@ -435,8 +473,8 @@ def identity_gaps(identity: dict[str, Any]) -> list[str]:
     """Why an identity block cannot support a comparison: every missing content digest is named."""
     gaps: list[str] = []
     model = identity.get("model") or {}
-    if not (model.get("weights") or {}).get("sha256"):
-        gaps.append("model weights sha256 missing")
+    if not ((model.get("weights") or {}).get("weights_fingerprint") or {}).get("weights_sha256"):
+        gaps.append("model weights fingerprint missing")
     if not (model.get("config") or {}).get("sha256"):
         gaps.append("model config sha256 missing")
     if not (identity.get("tokenizer") or {}).get("tokenizer_json_sha256"):
@@ -457,6 +495,12 @@ def comparability(identity: dict[str, Any], contract: dict[str, Any], verdict: A
     reasons = identity_gaps(identity) + [f"contract: {e}" for e in contract.get("errors") or []]
     if not contract.get("ok"):
         reasons.append("eval contract not verified (registry/freeze)")
+    if contract.get("stand_in"):
+        reasons.append(f"non-canonical eval freeze: stand-in eval file(s) {sorted(contract['stand_in'])}")
+    if contract.get("unavailable") and not contract.get("unavailable_acknowledged"):
+        reasons.append(f"eval freeze lists unavailable eval(s) {sorted(contract['unavailable'])} (not acknowledged: --ack-unavailable)")
+    if identity.get("limit") is not None:
+        reasons.append(f"--limit {identity['limit']}: only a subset of the items was scored (smoke run)")
     if isinstance(verdict, dict):
         for name in verdict.get("uncovered_sets") or []:
             reasons.append(f"gold set {name} is not blocked by the decontamination filter")
@@ -477,6 +521,8 @@ def reports_comparable(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, list
     ia, ib = a.get("identity") or {}, b.get("identity") or {}
     pairs = {
         "tokenizer sha256": lambda i: (i.get("tokenizer") or {}).get("tokenizer_json_sha256"),
+        "limit": lambda i: i.get("limit"),
+        "per-set item counts": lambda i: i.get("items"),
         "eval file digests": lambda i: {k: v.get("sha256") for k, v in (i.get("eval_files") or {}).items()},
         "rendering": lambda i: i.get("rendering"),
         "eval registry sha256": lambda i: i.get("registry_sha256"),
@@ -510,6 +556,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     help="eval registry json (default: the corpus decontamination gate's config/eval_registry.json)")
     ap.add_argument("--freeze", type=Path, default=None,
                     help="a written eval freeze to verify and use instead of freezing the registry now")
+    ap.add_argument("--ack-unavailable", action="store_true",
+                    help="accept a freeze that lists unavailable evals (still recorded; otherwise the report is non-comparable)")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args(argv)
     if args.model is None and not args.decontamination_only:
@@ -528,13 +576,14 @@ def _load_items(args: argparse.Namespace) -> list[GoldItem]:
 
 def _decontamination_only(args: argparse.Namespace) -> dict[str, Any]:
     contract, decon = build_eval_contract(gold_set_files(args.sets, args.mbpp_path), registry_path=args.registry,
-                                          freeze_path=args.freeze)
+                                          freeze_path=args.freeze, ack_unavailable=args.ack_unavailable)
     if decon is None:
         verdict = {"sets": {}, "uncovered_sets": sorted(args.sets), "numbers_usable": False,
                    "error": "decontamination not run: " + "; ".join(contract["errors"])}
     else:
         verdict = decontamination_verdict(decontamination_coverage(_load_items(args), decon))
-    result = {"schema": SCHEMA + "-decontamination", "contract": contract, "decontamination": verdict}
+    result = portable_value({"schema": SCHEMA + "-decontamination", "contract": contract, "decontamination": verdict},
+                            REPO_ROOT)
     text = json.dumps(result, indent=2)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -565,7 +614,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                               batch_size=args.batch_size)
     result["model"] = args.model
     gold_files = gold_set_files(args.sets, args.mbpp_path)
-    contract, decon = build_eval_contract(gold_files, registry_path=args.registry, freeze_path=args.freeze)
+    contract, decon = build_eval_contract(gold_files, registry_path=args.registry, freeze_path=args.freeze,
+                                          ack_unavailable=args.ack_unavailable, build_suite=bool(args.decontamination_check))
     result["contract"] = contract
     if args.decontamination_check and decon is not None:
         result["decontamination"] = decontamination_verdict(decontamination_coverage(items, decon))
@@ -581,8 +631,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     result["identity"] = build_identity(
         model_spec=args.model, model=model, tokenizer=tok, tokenizer_dir=args.tokenizer_dir, device=device, dtype=dtype,
         doc_start=doc_start, window=args.window, command=[sys.executable, *(sys.argv if argv is None else ["<main>", *argv])],
-        contract=contract, gold_files=gold_files)
+        contract=contract, gold_files=gold_files, limit=args.limit,
+        item_counts={name: sum(1 for it in items if it.set_name == name) for name in args.sets})
     result["comparability"] = comparability(result["identity"], contract, result["decontamination"])
+    result = portable_value(result, REPO_ROOT)  # no absolute local paths (argv, executable, registry/file paths) in the report
     text = json.dumps(result, indent=2)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

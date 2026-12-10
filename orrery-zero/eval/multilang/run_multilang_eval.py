@@ -81,6 +81,10 @@ STATUS_OVER_WINDOW = "over_window"
 # Completion placeholder (JSON null, so it survives the completions cache) for a sample whose prompt left no position to
 # generate in: nothing is generated or executed; the sample is an ``over_window`` failure that stays in the denominator.
 OVER_WINDOW = None
+# Generation-budget policy version, part of every completions-cache key. "strict-v1" = min(requested, remaining) with no
+# 8-token floor and over_window for a full window; caches written under the old floor ("max(8, ...)") have no such key
+# component, so they are never reused (their completions were generated with a different budget).
+BUDGET_POLICY = "strict-v1"
 OVER_WINDOW_DENOMINATOR = ("counted as a failure in pass@k (the problem stays in the denominator, never executed); "
                            "listed in 'names'")
 INFRA_RETRIES = 2  # extra attempts for one sample after the backend raised
@@ -691,6 +695,13 @@ def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, 
 
 
 # --------------------------------------------------------------------------------------------------
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
+
+
 def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", default=None, help="HF id / Orrery release dir / .pt state (see run_e1_harness)")
@@ -709,7 +720,7 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     ap.add_argument("--n-samples", type=int, default=1, help="1 with temperature 0 = greedy pass@1")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--max-new-tokens", type=int, default=384)
+    ap.add_argument("--max-new-tokens", type=_positive_int, default=384)
     ap.add_argument("--context-window", type=int, default=None,
                     help="evaluated window in tokens (prompt + new); a prompt that fills it is reported over_window and not "
                          "generated. HF default: the model's max_position_embeddings; the server backend then relies on its n_ctx")
@@ -800,7 +811,8 @@ def main(argv: Optional[list] = None) -> dict:
             "tokenizer_fingerprint": path_fingerprint(args.tokenizer_dir),
             "data_manifest_fingerprint": path_fingerprint(args.data_manifest),
             "seed": args.seed, "temperature": args.temperature, "top_p": args.top_p, "n_samples": args.n_samples,
-            "max_new_tokens": args.max_new_tokens, "sample_batch": args.sample_batch}
+            "max_new_tokens": args.max_new_tokens, "sample_batch": args.sample_batch,
+            "budget": BUDGET_POLICY}
         if args.context_window:  # part of the generation settings, so a cache made under another window is not reused
             context["context_window"] = args.context_window
         if serving:  # a server's model is not identified by a path: a cache from another server must not be reused

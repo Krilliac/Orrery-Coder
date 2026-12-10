@@ -139,9 +139,77 @@ def test_e1_harness_reports_over_window_and_does_not_generate(monkeypatch):
                         lambda *a, **k: (torch.zeros((1, 64), dtype=torch.long), torch.ones((1, 64), dtype=torch.long)))
     out = H._generate_completions(model, _Tok(), "p", device=torch.device("cpu"), max_new_tokens=16, do_sample=False,
                                   n_samples=1, temperature=0.0, top_p=1.0, gen_batch_size=1, seed=0)
-    assert model.calls == [] and out.over_window is True and list(out) == [""]
+    assert model.calls == [] and out.over_window is True and list(out) == [None]
     monkeypatch.setattr(H, "generation_inputs",
                         lambda *a, **k: (torch.zeros((1, 60), dtype=torch.long), torch.ones((1, 60), dtype=torch.long)))
     out = H._generate_completions(model, _Tok(), "p", device=torch.device("cpu"), max_new_tokens=16, do_sample=False,
                                   n_samples=1, temperature=0.0, top_p=1.0, gen_batch_size=1, seed=0)
     assert model.calls == [4] and out.over_window is False
+
+
+def test_completion_cache_round_trips_the_over_window_placeholder(tmp_path):
+    path = tmp_path / "c.jsonl"
+    ctx = {"budget": rme.BUDGET_POLICY}
+    c = rme.CompletionCache(path, ctx)
+    prob = {"name": "a", "prompt": "p"}
+    c.put("sh", prob, [rme.OVER_WINDOW, "text"])
+    assert rme.CompletionCache(path, ctx).get("sh", prob) == [None, "text"]
+
+
+def test_cache_key_carries_the_budget_policy_so_floor_era_caches_are_not_reused(tmp_path):
+    prob = {"name": "a", "prompt": "p"}
+    old = rme.CompletionCache(None, {"seed": 1})
+    new = rme.CompletionCache(None, {"seed": 1, "budget": rme.BUDGET_POLICY})
+    assert old.key("sh", prob) != new.key("sh", prob) and rme.BUDGET_POLICY == "strict-v1"
+
+
+def test_max_new_tokens_below_one_is_rejected():
+    with pytest.raises(SystemExit):
+        rme.parse_args(["--max-new-tokens", "0"])
+    assert rme.parse_args(["--max-new-tokens", "1"]).max_new_tokens == 1
+
+
+def _tasks():
+    return [{"id": "T/over", "benchmark": "humaneval", "prompt": "over", "tests": "t", "imports": []},
+            {"id": "T/ok", "benchmark": "humaneval", "prompt": "ok", "tests": "t", "imports": []}]
+
+
+def test_e1_benchmark_accounts_for_over_window_in_greedy_and_sampling(monkeypatch):
+    import torch
+
+    def fake_generate(model, tok, prompt, **kw):
+        n = kw["n_samples"]
+        if prompt == "over":
+            out = H.Completions([None] * n)
+            out.over_window = True
+            return out
+        return H.Completions(["pass"] * n)
+
+    executed = []
+
+    class Pool:
+        def check_batch(self, items):
+            executed.extend(src for src, _t, _i in items)
+            return [{"passed": True} for _ in items]
+
+    monkeypatch.setattr(H, "_generate_completions", fake_generate)
+    monkeypatch.setattr(H, "assemble_candidate_source", lambda task, c, **k: f"{task['id']}:{c}")
+    sink = []
+    res = H.evaluate_code_benchmark(object(), object(), _tasks(), Pool(), device=torch.device("cpu"), n_samples=2,
+                                    temperature=0.5, sample_sink=sink)
+    assert all("T/over" not in src for src in executed)  # the prompt-only candidate is never executed
+    assert res["over_window"]["greedy_task_ids"] == ["T/over"] and "failure" in res["over_window"]["denominator"]
+    assert res["sampling"]["over_window_task_ids"] == ["T/over"]
+    assert res["sampling"]["pass_at_1_unbiased"] == pytest.approx(0.5)  # over-window task stays in the denominator
+    assert res["sampling"]["raw_candidates_total"] == 2
+    over = [r for r in sink if r["task_id"] == "T/over"]
+    assert over and all(r["over_window"] is True and r["pass"] is False and r["completion"] is None for r in over)
+    assert all(r["over_window"] is False for r in sink if r["task_id"] == "T/ok")
+
+
+def test_quant_gate_consumers_treat_over_window_as_a_failure():
+    import quant_release_gate as Q
+
+    gen = lambda prompt, stops, i, *, path="": [rme.OVER_WINDOW]  # noqa: E731
+    items = [{"prompt": "1+1=", "answer": "2", "id": "x", "kind": "k"}]
+    assert Q.arithmetic_results(gen, items) == {"x": False}

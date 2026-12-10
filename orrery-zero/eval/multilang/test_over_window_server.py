@@ -36,3 +36,10 @@ def test_server_budget_is_strict_and_over_window_skips_the_request(tok_dir):
         gen, _ = rme.build_generator(_args(srv.url, tok_dir, context_window=plen + 100, max_new_tokens=1))
         gen("hello world", [], 0)
         assert srv.requests[-1]["n_predict"] == 1
+
+
+def test_server_backend_without_a_context_window_only_bounds_the_request(tok_dir):
+    with FakeLlamaServer("ok") as srv:
+        gen, _ = rme.build_generator(_args(srv.url, tok_dir, context_window=None, max_new_tokens=7))
+        assert gen("hello world", [], 0) == ["ok"]
+        assert srv.requests[-1]["n_predict"] == 7

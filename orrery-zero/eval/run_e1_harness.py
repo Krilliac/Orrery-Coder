@@ -686,7 +686,7 @@ def plan_new_tokens(ctx: int, prompt_len: int, requested: int) -> int:
 
 class Completions(list):
     """List of completion strings; ``over_window`` is True when the prompt left no room to generate (the list then holds
-    empty placeholders, one per requested sample, and nothing was generated)."""
+    None placeholders, one per requested sample, and nothing was generated)."""
 
     over_window: bool = False
 
@@ -714,7 +714,7 @@ def _generate_completions(
     max_ctx = int(getattr(getattr(model, "config", None), "max_position_embeddings", 2048) or 2048)
     eff_new = plan_new_tokens(max_ctx, prompt_len, max_new_tokens)
     if eff_new == 0:
-        over = Completions([""] * int(n_samples))
+        over = Completions([None] * int(n_samples))
         over.over_window = True
         return over
     stop_criteria = _make_stop_criteria(tokenizer, prompt_len, skip_leading_newlines=strip_prompt_tail)
@@ -791,8 +791,8 @@ def evaluate_code_benchmark(
     (task id, kind, sample index, raw completion, pass).
     """
     t0 = time.perf_counter()
-    greedy_candidates: list[str] = []
-    greedy_raw: list[str] = []
+    greedy_candidates: list[str | None] = []
+    greedy_raw: list[str | None] = []
     greedy_over: list[str] = []  # task ids whose prompt left no room to generate (never executed as a pass)
     for t_idx, task in enumerate(tasks):
         comps = _generate_completions(
@@ -814,12 +814,16 @@ def evaluate_code_benchmark(
         greedy_raw.append(comps[0])
         if getattr(comps, "over_window", False):
             greedy_over.append(task["id"])
-        greedy_candidates.append(assemble_candidate_source(task, comps[0], strip_prompt_tail=strip_prompt_tail))
+        # an over-window task has no completion: its prompt-only candidate is never built or executed
+        greedy_candidates.append(None if comps[0] is None
+                                 else assemble_candidate_source(task, comps[0], strip_prompt_tail=strip_prompt_tail))
 
-    greedy_results = pool.check_batch(
-        [(greedy_candidates[i], tasks[i]["tests"], tasks[i]["imports"]) for i in range(len(tasks))]
-    )
     over_set = set(greedy_over)
+    run_idx = [i for i in range(len(tasks)) if greedy_candidates[i] is not None]
+    run_res = pool.check_batch([(greedy_candidates[i], tasks[i]["tests"], tasks[i]["imports"]) for i in run_idx])
+    greedy_results = [{"passed": False} for _ in tasks]
+    for i, res in zip(run_idx, run_res):
+        greedy_results[i] = res
     greedy_passed = sum(1 for r, t in zip(greedy_results, tasks) if r["passed"] and t["id"] not in over_set)
     if sample_sink is not None:
         for t_idx, task in enumerate(tasks):
@@ -897,6 +901,7 @@ def evaluate_code_benchmark(
                             "kind": "sample",
                             "sample_idx": s_idx,
                             "completion": raw_c,
+                            "over_window": False,
                             "pass": bool(passed_map.get(src, False)),
                         }
                     )
