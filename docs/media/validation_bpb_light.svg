@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 420" width="880" height="420" font-family="system-ui,-apple-system,&quot;Segoe UI&quot;,sans-serif" role="img" aria-label="Held-out validation: bits per byte">
+<rect width="880" height="420" rx="10" fill="#ffffff"/>
+<text x="64" y="24" font-size="16" font-weight="600" fill="#191919">Held-out validation: bits per byte</text>
+<text x="64" y="43" font-size="12" fill="#666666">Lower is better. Local and cloud runs score different held-out slices, so compare within a colour.</text>
+<line x1="64" x2="740" y1="327.4" y2="327.4" stroke="#e7e7e7" stroke-width="1"/>
+<text x="56" y="331.4" font-size="11" text-anchor="end" fill="#666666" style="font-variant-numeric:tabular-nums">0.75</text>
+<line x1="64" x2="740" y1="259.8" y2="259.8" stroke="#e7e7e7" stroke-width="1"/>
+<text x="56" y="263.8" font-size="11" text-anchor="end" fill="#666666" style="font-variant-numeric:tabular-nums">1.00</text>
+<line x1="64" x2="740" y1="192.2" y2="192.2" stroke="#e7e7e7" stroke-width="1"/>
+<text x="56" y="196.2" font-size="11" text-anchor="end" fill="#666666" style="font-variant-numeric:tabular-nums">1.25</text>
+<line x1="64" x2="740" y1="124.6" y2="124.6" stroke="#e7e7e7" stroke-width="1"/>
+<text x="56" y="128.6" font-size="11" text-anchor="end" fill="#666666" style="font-variant-numeric:tabular-nums">1.50</text>
+<text x="64.0" y="386" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">0</text>
+<text x="180.6" y="386" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">0.5B</text>
+<text x="297.3" y="386" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">1.0B</text>
+<text x="413.9" y="386" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">1.5B</text>
+<text x="530.5" y="386" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">2.0B</text>
+<text x="647.1" y="386" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">2.5B</text>
+<line x1="64" x2="740" y1="368" y2="368" stroke="#c2c2c2" stroke-width="1"/>
+<text x="402" y="410" font-size="11.5" text-anchor="middle" fill="#666666">Tokens trained</text>
+<text transform="translate(16,213) rotate(-90)" font-size="11.5" text-anchor="middle" fill="#666666">val_bpb (bits per UTF-8 byte)</text>
+<path d="M83.4,71.5 L102.3,164.1 L122.0,285.6 L142.1,253.4 L162.0,305.4 L182.0,304.1 L201.9,290.0 L221.9,311.1 L241.8,314.6 L261.8,302.7 L281.9,311.6 L301.9,314.5 L319.1,318.8 L339.9,313.3 L361.8,320.7 L383.6,322.0 L405.5,335.6 L427.4,328.0 L449.3,335.4 L471.1,302.4 L492.9,319.7 L514.7,340.3 L536.5,334.1 L558.3,256.1 L578.7,334.3" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="83.4" cy="71.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="102.3" cy="164.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="122.0" cy="285.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="142.1" cy="253.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="162.0" cy="305.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="182.0" cy="304.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="201.9" cy="290.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="221.9" cy="311.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="241.8" cy="314.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="261.8" cy="302.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="281.9" cy="311.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="301.9" cy="314.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="319.1" cy="318.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="339.9" cy="313.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="361.8" cy="320.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="383.6" cy="322.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="405.5" cy="335.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="427.4" cy="328.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="449.3" cy="335.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="471.1" cy="302.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="492.9" cy="319.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="514.7" cy="340.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="536.5" cy="334.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="558.3" cy="256.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="578.7" cy="334.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<path d="M595.0,321.8 L607.3,276.3 L619.5,323.4 L631.7,311.8 L644.0,325.1 L656.2,332.0 L668.4,341.2 L680.6,338.7 L692.9,326.3 L705.1,304.1 L717.3,332.1" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="595.0" cy="321.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="607.3" cy="276.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="619.5" cy="323.4" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="631.7" cy="311.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="644.0" cy="325.1" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="656.2" cy="332.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="668.4" cy="341.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="680.6" cy="338.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="692.9" cy="326.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="705.1" cy="304.1" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="717.3" cy="332.1" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="570.7" y="352.3" font-size="11" text-anchor="end" fill="#191919" style="font-variant-numeric:tabular-nums">0.725</text>
+<text x="725.3" y="348.1" font-size="11" text-anchor="start" fill="#191919" style="font-variant-numeric:tabular-nums">0.733</text>
+<circle cx="767" cy="74" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="784" y="78" font-size="11.5" fill="#191919">Local val slice</text>
+<circle cx="767" cy="94" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="784" y="98" font-size="11.5" fill="#191919">Cloud val slice</text>
+</svg>
