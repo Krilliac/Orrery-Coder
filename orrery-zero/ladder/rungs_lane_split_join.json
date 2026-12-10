@@ -1,0 +1,198 @@
+{
+  "schema": "orrery-ladder-rung-fragment-v1",
+  "lane": "split-join",
+  "notes": [
+    "Split-join ladder experiment (150M, C1 recipe, 50M tokens = 1526 steps, seeds 1337 and 2027). Run with orrery-zero/ladder/split_join_exp.py, NOT run_ladder.py: the arms need several chained training stages, which the experiment script drives through run_ladder.execute_run (same train loop, same evals).",
+    "SJ_base is an ordinary ladder rung. SJ_split_* receipts are derived from the joint-finetune stage receipt: spec is the BASE spec (tokens = N, the BASE budget, as the comparison label), final / curve are the joined model's evals, receipt.split_join holds every stage (steps, tokens, timings, half-model evals, join choices). Stage receipts live in <out>/stages/ and are not summarised.",
+    "The experiment script merges this fragment into rungs.json and writes <out>/rungs_merged.json; summarize with: run_ladder.py --rungs <out>/rungs_merged.json --out-dir <out> --summarize --only SJ --metric lang_macro (same data / tokenizer / heldout-lang overrides as the run).",
+    "Run on the v4r1 corpus like C5: --data-dir, --tokenizer-dir and --heldout-lang-dir overrides (recorded under cli_overrides); the heldout_lang_dir in this fragment is the usual v2 placeholder."
+  ],
+  "rungs": [
+    {
+      "id": "SJ_base",
+      "group": "SJ",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": null,
+      "description": "BASE: the C1 recipe end to end at zero-core-150m-gqa, N steps (50M tokens = the C5 rungs' step count 1526). Reference arm of the split-join ladder.",
+      "hypothesis": "Reference arm.",
+      "run": {
+        "preset": "zero-core-150m-gqa",
+        "tokens": 50000000,
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "SJ_split_eq",
+      "group": "SJ",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "SJ_base",
+      "description": "SPLIT-EQ: bottom half (embedding + layers [0, L/2) + final norm + own tied head) and top half (own embedding + layers [L/2, L) + final norm + own tied head) are trained independently for the BASE step count, joined (bottom embedding / tied head, top final norm), then finetuned jointly for 0.1 N steps with the C1 recipe. The spec tokens field is the BASE budget N (the comparison label); the real per-stage tokens are in receipt.split_join.",
+      "hypothesis": "Concept upper bound: independently trained halves, stitched and briefly finetuned, match BASE within the seed spread.",
+      "run": {
+        "preset": "zero-core-150m-gqa",
+        "tokens": 50000000,
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "SJ_split_eq_lr0p3",
+      "group": "SJ",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "SJ_base",
+      "description": "SPLIT-EQ with the joint finetune at 0.3x the C1 peak learning rates (join_lr_scale 0.3, fixed by this rung). Its bottom and top stages are the SJ_split_eq ones (same stage ids and specs), so only the join stage runs. The spec tokens field is the BASE budget N (the comparison label); the real per-stage tokens are in receipt.split_join.",
+      "hypothesis": "A gentler restart of the joint finetune loses less of the halves' trained state than the full C1 peak LR of SJ_split_eq.",
+      "run": {
+        "preset": "zero-core-150m-gqa",
+        "tokens": 50000000,
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "SJ_split_eq_adapter",
+      "group": "SJ",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "SJ_base",
+      "description": "SPLIT-EQ: bottom half (embedding + layers [0, L/2) + final norm + own tied head) and top half (own embedding + layers [L/2, L) + final norm + own tied head) are trained independently for the BASE step count, joined (bottom embedding / tied head, top final norm), then finetuned jointly for 0.1 N steps with the C1 recipe. The seam carries an identity-initialised linear adapter (extra parameters, so not the C1 architecture).",
+      "hypothesis": "The adapter closes part of the gap of SJ_split_eq.",
+      "run": {
+        "preset": "zero-core-150m-gqa",
+        "tokens": 50000000,
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "SJ_split_wall",
+      "group": "SJ",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "SJ_base",
+      "description": "SPLIT-WALL: as SPLIT-EQ but the bottom trains for the steps that fit in BASE's wall time minus the finetune time (main, measured step times), the top for 0.3x the bottom's steps (Node1 stand-in), then the same joint finetune; total modelled wall-clock = BASE. The spec tokens field is the BASE budget N (the comparison label); the real per-stage tokens are in receipt.split_join.",
+      "hypothesis": "At equal wall-clock on main + Node1 the split arm matches BASE within the seed spread.",
+      "run": {
+        "preset": "zero-core-150m-gqa",
+        "tokens": 50000000,
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    },
+    {
+      "id": "SJ_split_wall_adapter",
+      "group": "SJ",
+      "kind": "quality",
+      "seeds": [
+        1337,
+        2027
+      ],
+      "export_cost": false,
+      "compare_to": "SJ_base",
+      "description": "SPLIT-WALL: as SPLIT-EQ but the bottom trains for the steps that fit in BASE's wall time minus the finetune time (main, measured step times), the top for 0.3x the bottom's steps (Node1 stand-in), then the same joint finetune; total modelled wall-clock = BASE. The seam carries an identity-initialised linear adapter (extra parameters, so not the C1 architecture).",
+      "hypothesis": "The adapter closes part of the gap of SJ_split_wall.",
+      "run": {
+        "preset": "zero-core-150m-gqa",
+        "tokens": 50000000,
+        "muon_lr": 0.001,
+        "adam_lr": 0.0006,
+        "config_overrides": {
+          "attn_value_residual": true,
+          "intra_doc_mask": true
+        },
+        "optim_opts": {
+          "normuon": true,
+          "normuon_beta2": 0.95
+        },
+        "loader_opts": {
+          "doc_shuffle": true
+        },
+        "heldout_lang_dir": "orrery-zero/pretrain_shards_ml_v2"
+      }
+    }
+  ]
+}
