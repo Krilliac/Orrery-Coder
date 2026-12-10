@@ -107,11 +107,16 @@ def test_launch_prints_credential_free_command(tmp_path, monkeypatch, capsys):
     put = json.loads((meta / "qb-put-urls.txt").read_text(encoding="utf-8"))
     assert "full.ck-b.out.tgz" in put and "full.ck-a.out.tgz" not in put
     assert all(u.startswith("https://signed.example/POST/") for u in put.values())
-    assert seen["POST"][0] == 12 * 3600 and seen["POST"][3].startswith("gs://bkt/qb/run1/out/")
+    assert seen["POST"][0] == 2 * 3600 and seen["GET"][0] == 2 * 3600  # short-lived by default
+    assert seen["POST"][3].startswith("gs://bkt/qb/run1/out/")
     assert seen["POST"][2]["x-goog-resumable"] == "start" and seen["POST"][2]["x-goog-if-generation-match"] == "0"
     assert seen["POST"][2] == qb.SIGNED_HEADERS and seen["GET"][2] is None  # no length range: GCS ignores it on POST
     assert "progress.00.txt" in put and "vm.log" in put
     assert (meta / "qb-checkpoints.txt").read_text(encoding="utf-8") == "ck-a ck-b"
+    assert (meta / "qb-label-mb.txt").read_text(encoding="utf-8") == "4096"
+    # the operator is told how to drop the URLs from the metadata once the VM has opened its sessions
+    assert "gcloud storage ls gs://bkt/qb/run1/out/progress.00.txt" in cmd
+    assert "remove-metadata qb-1 --keys=qb-get-urls,qb-put-urls --zone=us-central1-a --project=proj-123" in cmd
 
 
 def test_launch_refuses_a_checkpoint_missing_from_the_bundle(tmp_path):
@@ -140,16 +145,32 @@ def test_launch_refuses_a_used_out_prefix_and_bad_hours(tmp_path, monkeypatch):
         qb.main(base)
     with pytest.raises(SystemExit, match="url-hours"):
         qb.main(base + ["--url-hours", "13"])
+    with pytest.raises(SystemExit, match="label-mb"):  # the label file systems must fit on the disk
+        qb.main(base + ["--label-mb", "40000"])
+    with pytest.raises(SystemExit, match="label-mb"):
+        qb.main(base + ["--label-mb", "16"])
+
+
+def _bundle_dir(d: Path, labels=("a",)) -> list[Path]:
+    names = qb.part_names(list(labels))
+    for n in names:
+        (d / n).write_bytes(b"x")
+    (d / "bundle.sha256.json").write_text(json.dumps({n: "0" * 64 for n in names}), encoding="utf-8")
+    return [d / n for n in [*names, "bundle.sha256.json"]]
 
 
 def test_upload_and_fetch_print_commands_under_the_qb_prefix(tmp_path, capsys, monkeypatch):
     listed = []
     monkeypatch.setattr(qb, "prefix_has_objects", lambda prefix: listed.append(prefix) or False)
-    (tmp_path / "common.tar").write_bytes(b"x")
+    _bundle_dir(tmp_path)
     (tmp_path / ".hidden").write_bytes(b"x")
+    (tmp_path / "stray.txt").write_bytes(b"x")
+    (tmp_path / "launch-qb-1-x").mkdir()
+    (tmp_path / "launch-qb-1-x" / "qb-put-urls.txt").write_text("{}")
     assert qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "gs://bkt/qb/r1/bundle/" in out and "--no-clobber" in out and ".hidden" not in out
+    assert "stray.txt" not in out and "qb-put-urls" not in out and "ckpt-a.tar" in out
     assert listed == ["gs://bkt/qb/r1/"]  # the whole run prefix must be empty before the first upload
     assert qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(tmp_path / "d"), "--instance", "qb-1",
                     "--zone", "us-central1-a", "--project", "proj-123"]) == 0
@@ -171,7 +192,8 @@ def test_prefix_listing_fails_closed():
 
 
 def test_upload_refuses_a_used_prefix_and_executes_cp(tmp_path, monkeypatch, capsys):
-    (tmp_path / "repo.bundle").write_bytes(b"x")
+    files = _bundle_dir(tmp_path)
+    (tmp_path / "extra.bin").write_bytes(b"x")
     monkeypatch.setattr(qb, "prefix_has_objects", lambda prefix: True)
     with pytest.raises(SystemExit, match="already holds objects"):
         qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(tmp_path), "--execute"])
@@ -179,7 +201,39 @@ def test_upload_refuses_a_used_prefix_and_executes_cp(tmp_path, monkeypatch, cap
     ran = []
     monkeypatch.setattr(qb.subprocess, "run", lambda cmd, **kw: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0))
     assert qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(tmp_path), "--execute"]) == 0
-    assert ran == [[qb.GCLOUD, "storage", "cp", "--no-clobber", str(tmp_path / "repo.bundle"), "gs://bkt/qb/r1/bundle/"]]
+    assert ran == [[qb.GCLOUD, "storage", "cp", "--no-clobber", *map(str, files), "gs://bkt/qb/r1/bundle/"]]
+
+
+def test_upload_refuses_an_incomplete_or_inconsistent_bundle(tmp_path, monkeypatch):
+    monkeypatch.setattr(qb, "prefix_has_objects", lambda prefix: False)
+    files = _bundle_dir(tmp_path, ("a", "b"))
+    files[2].unlink()  # ckpt-a.tar
+    with pytest.raises(SystemExit, match="missing bundle files"):
+        qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(tmp_path)])
+    (tmp_path / "bundle.sha256.json").write_text(json.dumps({"repo.bundle": "0", "x.tar": "0"}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="bundle.sha256.json names"):
+        qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(tmp_path)])
+    bad = tmp_path / "a&b"
+    bad.mkdir()
+    _bundle_dir(bad)
+    with pytest.raises(SystemExit, match="cmd.exe would interpret"):
+        qb.main(["upload", "--bucket", "bkt", "--run", "r1", "--bundle-dir", str(bad)])
+    with pytest.raises(SystemExit, match="cmd.exe would interpret"):
+        qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(tmp_path / "d%x")])
+
+
+def test_fetch_refuses_a_run_with_both_markers(tmp_path, monkeypatch):
+    def both(cmd, **kw):
+        raw = Path(cmd[-1])
+        _tgz(raw / "quick.ck-a.out.tgz", {"ck-a/result.json": b"{}"})
+        (raw / "DONE").write_text("{}")
+        (raw / "FAILED").write_text("{}")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(qb.subprocess, "run", both)
+    with pytest.raises(SystemExit, match="both DONE and FAILED"):
+        qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(tmp_path / "d"), "--execute"])
+    assert not (tmp_path / "d" / "extracted").exists()
 
 
 def _tgz(path: Path, members: dict[str, bytes]) -> None:
@@ -227,6 +281,8 @@ def test_bucket_region_reads_the_location_and_shows_gcloud_stderr():
         return subprocess.CompletedProcess(cmd, 0, stdout="US-CENTRAL1\n", stderr="")
 
     assert qb.bucket_region("bkt", runner=ok) == "us-central1"
+    with pytest.raises(SystemExit, match="not a plain region"):
+        qb.bucket_region("bkt", runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="us&calc\n", stderr=""))
     assert seen[0][1:] == ["storage", "buckets", "describe", "gs://bkt", "--format=value(location)"]
     with pytest.raises(SystemExit, match="storage.buckets.get"):
         qb.bucket_region("bkt", runner=lambda cmd, **kw: subprocess.CompletedProcess(
@@ -321,9 +377,9 @@ def test_arguments_survive_a_cmd_shim_exactly(tmp_path, monkeypatch, capsys):
     assert calls[0] == ["storage", "ls", "gs://bkt/qb/run1/out/"]
     assert calls[1] == ["storage", "buckets", "describe", "gs://bkt", "--format=value(location)"]
     assert calls[2] == [*["storage", "sign-url"], *[f"gs://bkt/qb/run1/bundle/{n}" for n in qb.part_names(["ck-a"])],
-                        "--duration=43200s", "--http-verb=GET", "--region=us-central1", sa, "--format=json"]
+                        "--duration=7200s", "--http-verb=GET", "--region=us-central1", sa, "--format=json"]
     outs = [f"gs://bkt/qb/run1/out/{n}" for n in qb.output_names(["ck-a"], [], "quick", 2)]
-    assert calls[3] == ["storage", "sign-url", *outs, "--duration=43200s", "--http-verb=POST", "--region=us-central1", sa,
+    assert calls[3] == ["storage", "sign-url", *outs, "--duration=7200s", "--http-verb=POST", "--region=us-central1", sa,
                         "--format=json", "--headers=x-goog-resumable=start,x-goog-if-generation-match=0"]
     assert calls[4] == create[1:]  # every argument of the instance create arrives unchanged
     assert "--no-restart-on-failure" in calls[4] and "--max-run-duration=3h" in calls[4]
@@ -380,3 +436,15 @@ def test_launch_refuses_names_that_cmd_would_interpret(tmp_path, flag, value):
             "--instance", "qb-1", "--signer", "qb-signer@proj-123.iam.gserviceaccount.com", "--checkpoints", "a", flag, value]
     with pytest.raises(SystemExit, match="must match"):
         qb.main(argv)
+
+
+@pytest.mark.parametrize("name", ["NUL", "x/nul.txt", "COM1.log", "lpt9", "CONIN$", "conout$.x", "aux .c",
+                                  "x/trailing.", "x/trailing ", "dir./f", "com\u00b9"])
+def test_safe_extract_refuses_windows_device_names_and_trailing_dots(tmp_path, name):
+    tgz = tmp_path / "w.out.tgz"
+    _tgz(tgz, {name: b"x"})
+    with pytest.raises(SystemExit, match="refusing member"):
+        qb.safe_extract(tgz, tmp_path / "out")
+    ok = tmp_path / "ok.out.tgz"
+    _tgz(ok, {"console/COM10.txt": b"x", "nullable.py": b"x"})  # near misses are ordinary names
+    assert (qb.safe_extract(ok, tmp_path / "ok") / "console" / "COM10.txt").exists()

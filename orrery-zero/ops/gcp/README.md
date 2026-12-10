@@ -16,13 +16,20 @@ V4 **signed URLs** that you mint on your machine and put in the instance metadat
 * One **POST** URL per output object, signed with `x-goog-resumable: start` and `x-goog-if-generation-match: 0` (write-once).
   GCS ignores `x-goog-content-length-range` on a POST, so the size cap (`--max-object-mb`, default 512 MiB) is enforced on the VM:
   every file is `stat`ed before its PUT, and an output directory is measured (`du --apparent-size`, at most 4x the cap) and archived
-  under `timeout` before that. The headers are plain `KEY=VALUE,...`: `gcloud.cmd` hands `%*` to cmd.exe unquoted, which strips
+  before that, both by the checkpoint's own user under `timeout` (root never opens a path in a directory that user controls; the
+  bytes reach root on a pipe, cut at the cap). The headers are plain `KEY=VALUE,...`: `gcloud.cmd` hands `%*` to cmd.exe unquoted, which strips
   `^` (so gcloud's `^:^` delimiter escape cannot be used) and would act on `& | < > %`. Signing through service-account impersonation is capped at **12 h**
   (gcloud `sign_url.py`), and runs take 7 to 28 h, so the VM, as root and at boot, opens one resumable upload session per output
   object; each session URI (valid about a week, its own capability) is kept in a root-only directory and later receives one PUT.
   Consequence: every object is **write-once**. `vm.log` and each `<mode>.<label>.log` are uploaded once, at the end; progress goes
   out as numbered objects `progress.NN.txt`, one per hour (a log of the last 100 VM lines and the tail of each running log).
-  `--url-hours` defaults to and is capped at 12; it only has to cover the boot.
+  `--url-hours` defaults to **2** (cap 12); it only has to cover the boot. Right after opening the sessions the VM drops the URL
+  variables and uploads `progress.00.txt`; when that object exists, remove the URLs from the instance metadata with the
+  `gcloud compute instances remove-metadata <instance> --keys=qb-get-urls,qb-put-urls` line that `launch` prints (it is not run
+  for you: `launch --execute` only creates the instance). At the end the VM cancels every session that received no object
+  (`DELETE` on the session URI, so a run that wrote `DONE` can no longer write `FAILED` and vice versa) and deletes the URIs;
+  `fetch` refuses a run that holds both markers anyway. `upload` sends exactly the parts named in `bundle.sha256.json` plus that
+  file, nothing else from the bundle directory (which also holds the `launch-*` metadata directories with live URLs).
 * `--region` is the bucket's location, read once under your own credentials (`gcloud storage buckets describe`). Real gcloud
   errors are printed, not summarised.
 * URLs in the metadata are readable by anything that can reach the metadata server, and cloud-init keeps a world-readable copy
@@ -38,20 +45,29 @@ Isolation on the VM (all checked before any model-generated code runs; a failed 
   checkpoint's own user (`qb1..qbN`, no login shell, `cron.deny`/`at.deny`):
   `PrivateNetwork` (no route at all: no metadata server, no storage, no DNS), `/run` replaced by an empty tmpfs (no D-Bus socket, no
   systemd-resolved varlink socket, so resolved cannot be used as a DNS channel; no cloud-init data, no snapd), `ProtectProc=invisible`,
-  `ProtectSystem=strict` with only the checkpoint's own output directories and home writable, `ProtectHome`, `PrivateTmp`, a private
-  `/dev/shm`, `PrivateDevices`, `PrivateIPC`, `NoNewPrivileges`, an empty capability set, `RestrictNamespaces`, `RestrictSUIDSGID`,
+  `ProtectSystem=strict` with only the checkpoint's own output directory (`NoExecPaths`) and a fresh home per phase writable
+  (home keeps exec: the C# template is built under the multilang cache there), `/tmp` and `/var/tmp` bound to the checkpoint's own
+  directories, `ProtectHome`, a private 1 GiB `/dev/shm`, `PrivateDevices`, `PrivateIPC`, `NoNewPrivileges`, an empty capability set, `RestrictNamespaces`, `RestrictSUIDSGID`,
   `LockPersonality`, the `Protect{KernelTunables,KernelModules,KernelLogs,ControlGroups,Clock,Hostname}` set,
   `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` (INET only reaches the unit's own loopback), `SystemCallFilter=@system-service`
-  with `SystemCallErrorNumber=EPERM` (a blocked call fails instead of killing the process: node, for one, probes io_uring and dies
+  minus `io_uring_setup io_uring_enter io_uring_register` (and `kernel.io_uring_disabled=2` for the whole VM, set before any run
+  user exists) with `SystemCallErrorNumber=EPERM` (a blocked call fails instead of killing the process: node, for one, probes io_uring and dies
   with SIGSYS otherwise), and per unit `MemoryMax` (85% of RAM / parallel), `CPUQuota` (CPUs / parallel) and `TasksMax=4096`.
   The unit is stopped through its cgroup (`systemctl kill`/`stop`), and its output is archived only after the unit is gone and the
-  user has no process left; otherwise the output is not archived and the run is `FAILED`.
+  user has no process left; otherwise neither the output nor the unit's log is uploaded and the run is `FAILED`.
+* **One file system per checkpoint.** Each checkpoint's output, homes and temp directories live on its own fixed-size ext4 image
+  (`--label-mb`, default 4096 MiB, loop-mounted `nosuid,nodev`; `launch` requires all of them plus 2 GB to fit in half of
+  `--disk-gb`), so a checkpoint that fills its space fails alone and cannot starve the VM's disk, the uploads or the others.
 * **Probes, each negative after its positive control** (`qb_probe.py`, judged in `vm.log`): as root on the host, resolvectl,
   `busctl --system list` and a varlink `ResolveHostname` call must work, the probe host must resolve, and the metadata server and
   a storage IPv4 literal must be reachable. Inside a unit with the same settings, resolvectl, busctl and varlinkctl must fail with
   "No such file or directory", name resolution must fail, and TCP to the metadata server, the IPv4 literal and an IPv6 literal must
   fail with `ENETUNREACH` (a loopback connect inside the unit must work, so the failures are not a broken socket layer).
-  `/proc/1` must be invisible. A **secret scan** looks for one signed URL's signature (passed on stdin, never in argv) in every
+  `/proc/1` must be invisible, and `io_uring_setup` must fail with `EPERM`. Inside the unit the probe also walks `/` (without
+  `/proc` and `/sys`, never following links): it `connect()`s to every socket file, and none may accept (root's walk must connect
+  to at least one: the control), and it tries to create a file in every directory, and the directories where that works must be
+  exactly the output directory, the home, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`, with `/tmp` and `/var/tmp` on the
+  checkpoint's own file system. A **secret scan** looks for one signed URL's signature (passed on stdin, never in argv) in every
   readable file under `/run /etc /var/lib /var/log /tmp /var/tmp /dev/shm /home`, as each user through `runuser` and inside the
   unit; it must find nothing, while root's scan must find a root-only canary with the same string.
 * Defence in depth on the host: `iptables`/`ip6tables` owner rules per uid (DNS on loopback rejected, loopback accepted,
@@ -67,6 +83,13 @@ Isolation on the VM (all checked before any model-generated code runs; a failed 
   first suspect: relax only that property and record why here. A first C# control may also need network for `dotnet restore`,
   which the unit does not have (pre-warm the cache as root in a follow-up).
 * Not isolated: a kernel exploit by generated code reaches the VM (which then holds the write-once session URIs and root's egress).
+* **Accepted residual: same-checkpoint receipt integrity.** Code generated by checkpoint X runs as X's user and can rewrite X's
+  own output (scores, samples, receipts) before it is archived. It cannot touch another checkpoint's output, the uploads or the
+  markers, and each phase starts with a fresh home, but the numbers for X are only as trustworthy as X's own generated code is
+  harmless. Treat an implausible receipt as suspect and rerun that checkpoint rather than trusting it.
+* Logs: control characters are stripped from `vm.log` and the `progress.NN.txt` objects. The per-checkpoint `<mode>.<label>.log`
+  files are uploaded as written (untrusted output): open them with a pager or editor, never `cat` them to a terminal. The
+  under-trained-token scan logs to `undertrained.<label>.log` on the VM (its tail is in the progress objects), not to `vm.log`.
 
 Alternatives rejected: a service account on the VM (credentials next to untrusted code), a public bucket, HMAC keys.
 
@@ -93,18 +116,15 @@ gcloud iam service-accounts add-iam-policy-binding \
 `objectViewer` for the signed GETs and `objectCreator` for the resumable starts. With `if-generation-match: 0` nothing is ever
 overwritten, so it needs neither delete nor update.)
 
-**State found on 2026-12-10 (read-only `gcloud storage buckets get-iam-policy`):** `qb-signer` exists, is enabled, and holds
-`roles/storage.objectAdmin` on the bucket **without a condition** (in the same binding as the default compute service account),
-so today it can sign URLs for every object in the bucket, including overwrites and deletes. Replace that binding with the two
-conditional ones above before the first launch:
+**State (read-only `gcloud storage buckets get-iam-policy`):** the two conditional bindings above are **applied** (as of
+2026-12-10 22:47Z, re-read the same evening): `qb-signer` holds only `roles/storage.objectViewer` and
+`roles/storage.objectCreator` on the bucket, both with the `qb-prefix-only` condition; the unconditional
+`roles/storage.objectAdmin` it held earlier that day is gone. Re-check before each launch:
 
 ```
-gcloud storage buckets remove-iam-policy-binding gs://orrery-stage2-971622685722 \
-    --member=serviceAccount:qb-signer@project-62cc8508-92ef-4dc9-b3f.iam.gserviceaccount.com --role=roles/storage.objectAdmin \
-    --condition=None
+gcloud storage buckets get-iam-policy gs://orrery-stage2-971622685722 --format=json
 ```
 
-then run the two `add-iam-policy-binding ... --condition=...` lines above.
 **After the run**, disable it (`gcloud iam service-accounts disable <signer>`; `launch` prints the line), which also invalidates
 any signed URL still in the VM's metadata. Re-enable it for the next run.
 
@@ -213,16 +233,21 @@ want a fixed, lower value, and keep it the same for every run you intend to comp
 
 `bash orrery-zero/ops/gcp/test_qb_vm_startup.sh` (Linux or WSL). GET URLs are `file://`, uploads go to a local HTTP server that
 speaks the resumable protocol and rejects a session start with the wrong headers (including a length range). Cases 1-7 need no
-privileges: DONE with the thread split, the histogram scan, quoted extra arguments and the cloud-init copy removed; a second boot
-reporting FAILED; FAILED with receipts; sha256 refusal; unsafe label; a listed service account and a non-numeric value; the
-on-VM size cap. Cases 8-12 need root, systemd and outbound network (`wsl -d Ubuntu-24.04 -u root -- bash ...`; the test runs in
-a private mount namespace with its own `/proc`, works under `/var/lib`, and removes its users, groups, rules, deny entries and
-units on exit): the full run in sandbox units with the judge passing every control and every negative probe, ownership and
-modes, the iptables rules, hidepid, no unit or process left; a reference unit getting `ENETUNREACH`; and three fail-closed cases
-(a control target root cannot reach, a world-readable copy of a signed URL, run users that already exist). It does not exercise
+privileges: DONE with the thread split, the histogram scan, quoted extra arguments, the cloud-init copy removed, the unused
+sessions cancelled (DELETE) and no session URI left, `progress.00.txt` right after the sessions open, no control character in
+`vm.log`; a second boot (silent after a finished run, FAILED while a session is left); FAILED with receipts; sha256 refusal; unsafe label; a listed service account and a non-numeric value; the
+on-VM size cap. Cases 8-13 need root, systemd and outbound network (`wsl -d Ubuntu-24.04 -u root -- bash ...`; the test runs in
+a mount namespace with its own `/proc` where only its work dir under `/var/lib` is shared with systemd, so the units see the
+label file systems; it removes its users, groups, mounts, rules, deny entries, `safe.directory` entries and units on exit, and
+leaves the real `kernel.io_uring_disabled` alone, so the unit's seccomp filter is what the io_uring check proves): the full run
+in sandbox units with the judge passing every control and every negative probe (io_uring, socket files, the exact writable
+set), each label on its own nosuid,nodev ext4, ownership and modes, the iptables rules, hidepid, no unit or process left; a
+reference unit getting `ENETUNREACH`; and four fail-closed cases (a control target root cannot reach, a world-readable copy of a
+signed URL, run users that already exist, a listening host socket file outside `/run`). It does not exercise
 apt, the venv, dotnet, pwsh or the real `quality_baseline` run, and cannot prove GCS behaviour (UNVERIFIED until the first launch).
 `orrery/tests/test_qb_gcp.py` covers the operator side, including a `.cmd` shim that records the exact arguments gcloud receives
-for the signing calls and the instance create, and hostile archives for `fetch`.
+for the signing calls and the instance create, hostile archives for `fetch` (including Windows device names and trailing dots or
+spaces), `fetch` refusing a run with both DONE and FAILED, and `upload` sending only the bundle parts.
 
 ## Notes from the 2026-12-10 preparation
 

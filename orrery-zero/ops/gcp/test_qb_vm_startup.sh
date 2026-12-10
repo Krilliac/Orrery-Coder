@@ -2,21 +2,32 @@
 # Offline test of qb_vm_startup.sh. GET urls are file:// URLs; the output "bucket" is a small local HTTP server that speaks
 # the resumable-upload protocol (POST start with the signed headers -> Location, PUT to the session). Setup is skipped and the
 # quality_baseline run is a stub. Needs bash, curl, python3, git, tar. Cases 1-7 need no privileges. Cases 8-12 (one user per
-# checkpoint inside systemd-run sandbox units, the probes with their root controls, iptables, hidepid, the secret scans)
-# need root, a running systemd and outbound network, e.g.
+# checkpoint inside systemd-run sandbox units on its own loop ext4, the probes with their root controls, iptables, hidepid,
+# io_uring, socket files, writable directories, the secret scans) need root, a running systemd and outbound network, e.g.
 #   wsl -d Ubuntu-24.04 -u root -- bash orrery-zero/ops/gcp/test_qb_vm_startup.sh
-# As root the test re-executes itself in a private mount namespace with its own /proc instance, so the hidepid remount
-# touches nothing else; its work dir is under /var/lib (the units' PrivateTmp and ProtectHome hide /tmp and /home). The
-# users, groups, iptables rules, cron/at deny entries and units it creates are removed on exit, also on INT/TERM/HUP.
+# As root the test runs itself in a new mount namespace with its own /proc instance (so the hidepid remount touches nothing
+# else) in which every mount is private except the work dir: that one is a shared bind mount, so the label file systems the
+# script mounts there are also seen by systemd's units. The work dir is under /var/lib (ProtectHome hides /home). The users,
+# groups, mounts, iptables rules, cron/at deny entries and units it creates are removed on exit, also on INT/TERM/HUP.
+# kernel.io_uring_disabled is not touched: the script writes a stand-in file, so the units' seccomp filter is what is tested.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ME="$HERE/$(basename "${BASH_SOURCE[0]}")"
 if [ "$(id -u)" = 0 ] && [ -z "${QB_TEST_IN_NS:-}" ] && command -v unshare >/dev/null 2>&1; then
-    exec env QB_TEST_IN_NS=1 unshare --mount --propagation private bash -c 'mount -t proc proc /proc && exec bash "$0" "$@"' "$ME" "$@"
+    T="$(mktemp -d -p /var/lib qb-test.XXXXXX)"
+    mount --bind "$T" "$T" && mount --make-shared "$T"
+    rc=0
+    QB_TEST_IN_NS=1 QB_TEST_T="$T" unshare --mount --propagation unchanged bash -c '
+        findmnt -rn -o TARGET | while read -r m; do
+            case "$m" in "$QB_TEST_T"|"$QB_TEST_T"/*) ;; *) mount --make-private "$m" 2>/dev/null ;; esac; done
+        mount -t proc proc /proc && exec bash "$0" "$@"' "$ME" "$@" || rc=$?
+    umount -l "$T" 2>/dev/null; rm -rf "$T"
+    exit "$rc"
 fi
-if [ "$(id -u)" = 0 ]; then T="$(mktemp -d -p /var/lib qb-test.XXXXXX)"; else T="$(mktemp -d)"; fi
+if [ -n "${QB_TEST_T:-}" ]; then T="$QB_TEST_T"; elif [ "$(id -u)" = 0 ]; then T="$(mktemp -d -p /var/lib qb-test.XXXXXX)"; else T="$(mktemp -d)"; fi
 SRV=""
 TEST_USERS="qbt1 qbt2"
+GITCONFIG_BEFORE="$( [ -e /etc/gitconfig ] && echo yes; true)"
 DENY_BEFORE="$(for f in /etc/cron.deny /etc/at.deny; do [ -e "$f" ] && printf '%s ' "$f"; done; true)"
 drop_rules() {
     for ipt in iptables ip6tables; do
@@ -33,6 +44,10 @@ drop_users() {
     done
     return 0
 }
+drop_mounts() {  # the label file systems (deepest first); the loop devices go with them (autoclear)
+    findmnt -rn -o TARGET | awk -v t="$T/" 'index($0, t) == 1' | sort -r | while read -r m; do umount "$m" || umount -l "$m"; done
+    return 0
+}
 cleanup() {
     trap - EXIT INT TERM HUP
     set +e
@@ -44,11 +59,16 @@ cleanup() {
         done
         drop_rules
         drop_users
+        drop_mounts
         for f in /etc/cron.deny /etc/at.deny; do  # a deny file this test created (it did not exist before) goes again
             case " $DENY_BEFORE " in *" $f "*) ;; *) [ -f "$f" ] && [ ! -s "$f" ] && rm -f "$f" ;; esac
         done
+        git -C / config --system --unset-all safe.directory "^$T/" 2>/dev/null
+        if [ -z "$GITCONFIG_BEFORE" ] && [ -f /etc/gitconfig ] && [ -z "$(git -C / config --system --list 2>/dev/null)" ]; then
+            rm -f /etc/gitconfig
+        fi
     fi
-    rm -rf "$T"
+    if [ -n "${QB_TEST_T:-}" ]; then find "$T" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; else rm -rf "$T"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -80,6 +100,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/session/{name}")
         self.send_header("Content-Length", "0"); self.end_headers()
+    def do_DELETE(self):
+        open(os.path.join(os.path.dirname(out), "deletes.log"), "a").write(self.path.split("/session/")[1] + "\n")
+        self.send_response(499); self.send_header("Content-Length", "0"); self.end_headers()
     def do_PUT(self):
         name = self.path.split("/session/")[1]
         n = int(self.headers.get("Content-Length", "0"))
@@ -121,7 +144,7 @@ for m, ls in (("quick", ("ckA", "ckB")), ("full", ("ckA",))):
         outs += [f"{m}.{l}.out.tgz", f"{m}.{l}.log", f"{m}.{l}.status"]
 put = {n: f"http://127.0.0.1:{port}/start/{n}?X-Goog-Signature={secrets.token_hex(64)}" for n in outs}
 meta = {"qb-run": "t1", "qb-bucket": "b", "qb-mode": "quick", "qb-checkpoints": "ckA ckB", "qb-full-checkpoints": "ckA",
-        "qb-parallel": "2", "qb-threads": "8", "qb-poweroff": "0", "qb-extra-args": "--limit-per-suite 2 *",
+        "qb-parallel": "2", "qb-threads": "8", "qb-poweroff": "0", "qb-extra-args": "--limit-per-suite 2 *", "qb-label-mb": "64",
         "qb-get-urls": json.dumps(get), "qb-put-urls": json.dumps(put), "qb-sha256": json.dumps(sha)}
 for k, v in meta.items():
     open(f"{t}/md/attributes/{k}", "w").write(v)
@@ -133,12 +156,15 @@ run_vm() {  # run_vm <QB_RUN_AS value>
     QB_METADATA_BASE="file://$MD" QB_WORKDIR="$T/work" QB_SECRETS_DIR="$T/secrets" QB_BOOT_MARKER="$T/booted" \
         QB_CLOUD_INIT_DIRS="$T/ci-run $T/ci-lib" QB_SCAN_ROOTS="/run /etc /var/lib /var/log /var/tmp /dev/shm" \
         QB_RUN_AS="$1" QB_SKIP_SETUP=1 QB_VENV="$T/venv" QB_RUN_CMD="$STUB; ${STUB_TAIL:-}exit ${STUB_EXIT:-0}" \
-        QB_PROBE_METADATA="${PROBE_METADATA_UNDER_TEST:-1.1.1.1:443}" \
+        QB_PROBE_METADATA="${PROBE_METADATA_UNDER_TEST:-1.1.1.1:443}" QB_IO_URING_SYSCTL="$T/io_uring_disabled" \
+        QB_PROBE_WALK_SKIP="/mnt /usr/lib/wsl /snap" QB_PROBE_ROOT_WALK_SKIP="/tmp /home /root /var/lib/docker /usr /opt" \
         bash "$HERE/qb_vm_startup.sh" > "$T/stdout.txt" 2>&1
 }
 reset() {
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null || true
-    rm -rf "$T/out" "$T/work" "$T/secrets" "$T/starts.log" "$T/md" "$T/booted" "$T/leak.txt" "$T"/ci-*
+    if [ "$(id -u)" = 0 ]; then drop_mounts; fi
+    rm -rf "$T/out" "$T/work" "$T/secrets" "$T/starts.log" "$T/deletes.log" "$T/md" "$T/booted" "$T/leak.txt" "$T"/ci-*
+    echo 0 > "$T/io_uring_disabled"
     # the stand-in metadata server is root-only, like the real one (the scans would rightly flag a readable copy)
     mkdir -p "$T/out" "$T/ci-run" "$T/ci-lib" "$MD"; chmod 755 "$T/ci-run" "$T/ci-lib"; chmod 700 "$T/md"
     if [ "$(id -u)" = 0 ]; then drop_rules; drop_users; fi
@@ -165,19 +191,27 @@ if grep -q '"ok": false' "$T/starts.log"; then cat "$T/starts.log"; echo "FAIL: 
 [ "$(wc -l < "$T/starts.log")" -ge 15 ] || { echo "FAIL: sessions were not opened for every output"; exit 1; }
 [ ! -e "$T/ci-run/instance-data.json" ] && [ "$(stat -c %a "$T/ci-run")" = 700 ] && [ "$(stat -c %a "$T/ci-lib")" = 700 ] \
     || { echo "FAIL: cloud-init data not removed / dirs not closed"; exit 1; }
-echo "ok 1: DONE, receipts and histogram scan through resumable sessions, threads split, cloud-init data removed"
+# the unused sessions (FAILED here) are cancelled at the end and no session URI is left on disk
+grep -qx FAILED "$T/deletes.log" && ! grep -qx DONE "$T/deletes.log" && [ ! -e "$T/secrets/sessions" ] \
+    || { cat "$T/deletes.log"; echo "FAIL: unused sessions not cancelled / session URIs left"; exit 1; }
+grep -q "upload sessions open" "$T/out/progress.00.txt" || { echo "FAIL: progress.00 not written after the sessions opened"; exit 1; }
+if LC_ALL=C grep -q '[[:cntrl:]]' <(tr -d '\n\t' < "$T/work/vm.log"); then echo "FAIL: control characters in vm.log"; exit 1; fi
+echo "ok 1: DONE, receipts and histogram scan through resumable sessions, threads split, cloud-init data removed, unused sessions cancelled"
 
-# 2. a second boot reports FAILED and does nothing else
-rm -f "$T/out/FAILED"
+# 2. a second boot reports FAILED (while it still has a session: a first boot that died) and does nothing else
+if run_vm ""; then echo "FAIL: a second boot should exit non-zero"; exit 1; fi
+[ ! -f "$T/out/FAILED" ] && grep -q "second boot" "$T/work/vm.log" || { echo "FAIL: second boot after a finished run"; exit 1; }
+mkdir -p "$T/secrets/sessions"; printf 'http://127.0.0.1:%s/session/FAILED' "$PORT" > "$T/secrets/sessions/FAILED"
 if run_vm ""; then echo "FAIL: a second boot should exit non-zero"; exit 1; fi
 [ -f "$T/out/FAILED" ] && grep -q "second boot" "$T/out/FAILED" && grep -q "second boot" "$T/work/vm.log" \
     || { cat "$T/stdout.txt"; echo "FAIL: second boot not reported"; exit 1; }
-echo "ok 2: a second boot uploads FAILED and stops"
+echo "ok 2: a second boot uploads FAILED if it still can, and stops"
 
 # 3. a failing run: FAILED marker, receipts still uploaded
 reset
 if STUB_EXIT=4 run_vm ""; then echo "FAIL: run 3 should exit non-zero"; exit 1; fi
 [ -f "$T/out/FAILED" ] && [ ! -f "$T/out/DONE" ] && [ -f "$T/out/quick.ckA.out.tgz" ] || { echo "FAIL: run 3 markers"; exit 1; }
+grep -qx DONE "$T/deletes.log" || { echo "FAIL: run 3 did not cancel the DONE session"; exit 1; }
 echo "ok 3: FAILED marker, receipts still uploaded"
 
 # 4. a corrupted part: fail closed before anything runs
@@ -211,7 +245,8 @@ reset
 printf 2000 > "$MD/qb-max-object-bytes"
 if STUB_TAIL='head -c 5000 /dev/urandom > "$2/blob"; ' run_vm ""; then echo "FAIL: run 7 should exit non-zero"; exit 1; fi
 [ -f "$T/out/FAILED" ] && [ ! -f "$T/out/quick.ckA.out.tgz" ] && [ -f "$T/out/quick.ckA.status" ] \
-    && grep -q "bytes > cap 2000, not uploaded" "$T/work/vm.log" || { cat "$T/work/vm.log"; echo "FAIL: run 7 size cap"; exit 1; }
+    && grep -q "quick.ckA.out.tgz: more than the cap of 2000 bytes, not uploaded" "$T/work/vm.log" \
+    || { cat "$T/work/vm.log"; echo "FAIL: run 7 size cap"; exit 1; }
 echo "ok 7: an over-cap output is not uploaded"
 
 # 8-12. as root: sandbox units, probes with controls, users, ownership, iptables, hidepid, secret scans
@@ -225,8 +260,21 @@ if [ "$(id -u)" = 0 ] && command -v iptables >/dev/null 2>&1 && command -v syste
     tar -xzOf "$T/out/full.ckA.out.tgz" ckA/result.txt | grep -q "user=qbt1 owner=qbt1" || { echo "FAIL: full ckA not run as qbt1"; exit 1; }
     grep -q '"user":"qbt1"' "$T/out/undertrained.ckA.json" && grep -q '"user":"qbt2"' "$T/out/undertrained.ckB.json" \
         || { echo "FAIL: histogram scan not run as the label's user"; exit 1; }
-    for d in out/undertrained/ckA:qbt1 out/undertrained/ckB:qbt2 out/quick/ckA:qbt1 out/quick/ckB:qbt2 out/full/ckA:qbt1 home/ckA:qbt1; do
-        [ "$(stat -c '%U %a' "$T/work/${d%%:*}")" = "${d##*:} 700" ] || { echo "FAIL: ownership of ${d%%:*}"; exit 1; }
+    for d in ckA/out/undertrained/ckA:qbt1 ckB/out/undertrained/ckB:qbt2 ckA/out/quick/ckA:qbt1 ckB/out/quick/ckB:qbt2 \
+             ckA/out/full/ckA:qbt1 ckA/home/quick:qbt1 ckA/home/full:qbt1 ckA/home/undertrained:qbt1 ckB/tmp:qbt2 ckB/vartmp:qbt2; do
+        [ "$(stat -c '%U %a' "$T/work/lbl/${d%%:*}")" = "${d##*:} 700" ] || { echo "FAIL: ownership of ${d%%:*}"; exit 1; }
+    done
+    # each label on its own fixed-size ext4, nosuid,nodev; io_uring off
+    for c in ckA ckB; do
+        [ "$(findmnt -no FSTYPE --mountpoint "$T/work/lbl/$c")" = ext4 ] && findmnt -no OPTIONS --mountpoint "$T/work/lbl/$c" \
+            | grep -q 'nosuid.*nodev' || { findmnt -R "$T"; echo "FAIL: $c is not on its own nosuid,nodev ext4"; exit 1; }
+    done
+    [ "$(cat "$T/io_uring_disabled")" = 2 ] || { echo "FAIL: io_uring_disabled not set to 2"; exit 1; }
+    [ ! -e "$T/secrets/sessions" ] || { echo "FAIL: session URIs left"; exit 1; }
+    for want in "sandbox: io_uring_setup refused (EPERM; root: ok)" "control: root connects to socket files" \
+                "sandbox: no socket file accepts a connection" "sandbox: writable directories are exactly the expected ones" \
+                "sandbox: /tmp is on the label's own file system" "sandbox: /var/tmp is on the label's own file system"; do
+        [ "$(grep -cF "ok   $want" "$T/work/vm.log")" = 2 ] || { cat "$T/work/vm.log"; echo "FAIL: judge line '$want' (twice)"; exit 1; }
     done
     [ "$(stat -c '%U %a' "$T/work/vm.log")" = "root 600" ] || { echo "FAIL: vm.log must be root-only"; exit 1; }
     grep -q "judge: 0 failure(s)" "$T/work/vm.log" && [ "$(grep -c '^ok   sandbox' "$T/work/vm.log")" -ge 20 ] \
@@ -268,6 +316,17 @@ except OSError as e: print(e.errno)' 2>&1 </dev/null)"
     run_vm qbt && { echo "FAIL: run 12 should exit non-zero"; exit 1; }
     expect_failed "run 12" "user qbt1 already exists"
     echo "ok 12: pre-existing run users are refused"
+
+    # 13. a host socket file the sandbox can reach (a listening socket outside /run) stops the run
+    reset
+    python3 -c 'import os, socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1], 0o666); s.listen(8); time.sleep(600)' "$T/plant.sock" &
+    PLANT=$!
+    for _ in $(seq 1 50); do [ -S "$T/plant.sock" ] && break; sleep 0.1; done
+    run_vm qbt && { kill "$PLANT"; echo "FAIL: run 13 should exit non-zero"; exit 1; }
+    kill "$PLANT" 2>/dev/null; rm -f "$T/plant.sock"
+    expect_failed "run 13" "FAIL sandbox: no socket file accepts a connection .*plant.sock"
+    echo "ok 13: a reachable host socket file stops the run"
 else
     echo "skip 8-12: needs root, iptables and a running systemd (try: wsl -d Ubuntu-24.04 -u root)"
 fi

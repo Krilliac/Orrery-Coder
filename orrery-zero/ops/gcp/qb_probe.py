@@ -1,13 +1,16 @@
 """Isolation probes for qb_vm_startup.sh (runs on the VM, standard library only).
 
-    qb_probe.py probe --host H --tcp HOST:PORT [--tcp ...] --roots DIR... [--exclude DIR ...] < signature
-    qb_probe.py judge ROOT.json RUNUSER.json SANDBOX.json --canary PATH
+    qb_probe.py probe --host H --tcp HOST:PORT [--tcp ...] [--sockets] [--writable] --roots DIR... [--exclude DIR ...] < signature
+    qb_probe.py judge ROOT.json RUNUSER.json SANDBOX.json --canary PATH --expect-rw DIR...
 
 ``probe`` runs the same checks in whatever context it is started in (as root on the host for the positive controls, as a
 run user through ``runuser``, and inside the sandbox unit) and prints one JSON object: the system-bus / resolved tools
 (resolvectl, busctl, varlinkctl), name resolution, TCP connects (each result is "ok" or the errno name), a loopback
 connect inside the same network namespace (a control: sockets work at all), ``/proc/1/cmdline``, a write to ``/dev/shm``,
-and a scan of the readable files under the roots for the secret read from stdin (one line; it is never in argv).
+``io_uring_setup`` (its errno), and a scan of the readable files under the roots for the secret read from stdin (one line;
+it is never in argv). ``--sockets`` walks ``/`` (without /proc and /sys, never following links) and ``connect()``s to every
+socket file; ``--writable`` tries to create (and removes) a file in every directory under ``/`` and reports where it could,
+with the directory's device number.
 
 ``judge`` applies the rules and exits non-zero on any failure, printing one line per check. A negative result only counts
 when its root control passed and it failed for the expected reason (e.g. ENETUNREACH, "No such file or directory"), so a
@@ -16,13 +19,16 @@ probe that could not run at all never reads as "blocked".
 from __future__ import annotations
 
 import argparse
+import ctypes
 import errno
 import json
 import os
+import posixpath
 import socket
 import stat
 import subprocess
 import sys
+import uuid
 
 MAX_SCAN_FILE = 64 * 1024 * 1024
 SKIP_TREES = ("/proc", "/sys")
@@ -86,6 +92,85 @@ def shm_write() -> None:
     os.unlink(path)
 
 
+IO_URING_SETUP = 425  # the same number on every architecture that has the syscall (generic table, Linux 5.1+)
+
+
+def io_uring() -> str:
+    """``io_uring_setup(1, &params)``: "ok" if a ring was created (it is closed again), else the errno name."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    params = ctypes.create_string_buffer(120)  # struct io_uring_params, zero-filled
+    fd = libc.syscall(ctypes.c_long(IO_URING_SETUP), ctypes.c_uint(1), params)
+    if fd >= 0:
+        os.close(fd)
+        return "ok"
+    e = ctypes.get_errno()
+    return errno.errorcode.get(e, str(e))
+
+
+WALK_SKIP: tuple[str, ...] = SKIP_TREES  # plus --walk-skip (a test hook: WSL's /mnt/c and friends)
+
+
+def walk_root(on_dir, on_entry) -> None:
+    """Every directory under / except /proc, /sys and --walk-skip, never following links: on_dir(path) per directory,
+    on_entry(path, lstat) per non-directory entry."""
+    for d, dirs, names in os.walk("/", followlinks=False, onerror=lambda e: None):
+        dirs[:] = [x for x in dirs if os.path.join(d, x) not in WALK_SKIP]
+        on_dir(d)
+        for n in names:
+            p = os.path.join(d, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            on_entry(p, st)
+
+
+def sockets() -> dict:
+    """connect() to every socket file (stream, then datagram, then seqpacket); returns the ones that accepted."""
+    connected: list[str] = []
+    seen = 0
+
+    def entry(p: str, st: os.stat_result) -> None:
+        nonlocal seen
+        if not stat.S_ISSOCK(st.st_mode):
+            return
+        seen += 1
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
+            s = socket.socket(socket.AF_UNIX, kind)
+            s.settimeout(2)
+            try:
+                s.connect(p)
+                connected.append(p)
+                return
+            except OSError as e:
+                if e.errno != errno.EPROTOTYPE:
+                    return
+            finally:
+                s.close()
+
+    walk_root(lambda d: None, entry)
+    return {"seen": seen, "connected": sorted(connected)}
+
+
+def writable() -> dict:
+    """Try to create a file in every directory; returns {directory: st_dev} for the ones where that worked."""
+    found: dict[str, int] = {}
+    name = f".qb-probe-{os.getpid()}-{uuid.uuid4().hex}"
+
+    def on_dir(d: str) -> None:
+        p = os.path.join(d, name)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            return
+        os.close(fd)
+        os.unlink(p)
+        found[d] = os.lstat(d).st_dev
+
+    walk_root(on_dir, lambda p, st: None)
+    return found
+
+
 def scan(roots: list[str], excludes: list[str], secret: bytes) -> dict:
     hits: list[str] = []
     files = denied = 0
@@ -138,8 +223,15 @@ def cmd_probe(a: argparse.Namespace) -> int:
         "loopback": loopback(),
         "proc1": file_probe(lambda: open("/proc/1/cmdline", "rb").close()),
         "shm": file_probe(shm_write),
+        "io_uring": io_uring(),
         "scan": scan(a.roots, a.exclude or [], secret),
     }
+    global WALK_SKIP
+    WALK_SKIP = SKIP_TREES + tuple(posixpath.normpath(x) for x in a.walk_skip or [])
+    if a.sockets:
+        out["sockets"] = sockets()
+    if a.writable:
+        out["writable"] = writable()
     print(json.dumps(out, indent=1))
     return 0
 
@@ -188,6 +280,25 @@ def cmd_judge(a: argparse.Namespace) -> int:
               f"sandbox: {t} has no bus/socket ({r['rc']}: {r['err'][:80]!r})")
     check(sb["dns"].startswith("gaierror"), f"sandbox: no name resolution ({sb['dns']})")
     check(sb["shm"] == "ok", f"control: sandbox /dev/shm is usable ({sb['shm']})")
+    # io_uring: the unit's seccomp filter (and on the VM also kernel.io_uring_disabled=2) refuses the ring
+    check(sb["io_uring"] == "EPERM", f"sandbox: io_uring_setup refused ({sb['io_uring']}; root: {root['io_uring']})")
+    # socket files: the root walk is the control (it must find and connect to the host's sockets)
+    rs, ss = root.get("sockets"), sb.get("sockets")
+    check(bool(rs) and rs["seen"] > 0 and len(rs["connected"]) > 0,
+          f"control: root connects to socket files ({rs and len(rs['connected'])} of {rs and rs['seen']})")
+    check(ss is not None and not ss["connected"],
+          f"sandbox: no socket file accepts a connection ({ss and ss['connected'][:5]}, {ss and ss['seen']} seen)")
+    # writable directories: exactly the expected set; /tmp and /var/tmp are the label's own (same device as its output)
+    w = sb.get("writable")
+    want = {posixpath.normpath(x) for x in a.expect_rw}
+    got = set(w or {})
+    check(w is not None and got == want,
+          f"sandbox: writable directories are exactly the expected ones (extra {sorted(got - want)[:8]}, missing {sorted(want - got)})")
+    first = posixpath.normpath(a.expect_rw[0])
+    if w and first in w:
+        dev = w[first]
+        for t in ("/tmp", "/var/tmp"):
+            check(w.get(t) == dev, f"sandbox: {t} is on the label's own file system (dev {w.get(t)} vs {dev})")
     print(f"judge: {len(bad)} failure(s)")
     return 1 if bad else 0
 
@@ -200,11 +311,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tcp", action="append", required=True)
     p.add_argument("--roots", nargs="+", required=True)
     p.add_argument("--exclude", action="append")
+    p.add_argument("--sockets", action="store_true")
+    p.add_argument("--writable", action="store_true")
+    p.add_argument("--walk-skip", action="append", help="a directory the --sockets/--writable walks leave out (tests only)")
     j = sub.add_parser("judge")
     j.add_argument("root")
     j.add_argument("runuser")
     j.add_argument("sandbox")
     j.add_argument("--canary", required=True)
+    j.add_argument("--expect-rw", nargs="+", required=True,
+                   help="the exact set of directories the sandbox may write to; the first is the label's output")
     a = ap.parse_args(argv)
     return cmd_probe(a) if a.cmd == "probe" else cmd_judge(a)
 

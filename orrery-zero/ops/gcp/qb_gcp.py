@@ -11,9 +11,10 @@ Runs on the operator's machine, never on the VM. It creates no GCP resource by i
     fetch    copy gs://BUCKET/qb/RUN/out/ to a local directory and unpack every *.out.tgz safely (tarfile filter "data")
 
 Signing: ``gcloud storage sign-url --impersonate-service-account`` (the signer needs roles/iam.serviceAccountTokenCreator for
-you); such URLs live at most 12 hours, so the GET URLs (bundle) are only good for the boot, and every output object is
+you); such URLs live at most 12 hours (2 by default), so the GET URLs (bundle) are only good for the boot, and every output object is
 signed as a resumable-upload START (POST with x-goog-resumable: start); the VM opens the sessions once, at boot, and the
-session URIs (valid about a week) carry the later uploads.
+session URIs (valid about a week) carry the later uploads. Once the VM has opened them, remove the two URL keys from the
+instance metadata (``launch`` prints the command).
 """
 from __future__ import annotations
 
@@ -50,17 +51,35 @@ GCE_RES = {
     "project": re.compile(r"^[a-z][-a-z0-9]{4,28}[a-z0-9]$"),
     "machine_type": re.compile(r"^[a-z0-9][-a-z0-9]{0,62}$"),
     "bucket": re.compile(r"^[a-z0-9][-a-z0-9._]{1,61}[a-z0-9]$"),
+    "region": re.compile(r"^[a-z0-9-]+$"),
     "signer": re.compile(r"^[a-z][-a-z0-9]{4,28}[a-z0-9]@[a-z][-a-z0-9]{4,28}[a-z0-9][.]iam[.]gserviceaccount[.]com$"),
 }
 SIGNED_HEADERS = {"x-goog-resumable": "start", "x-goog-if-generation-match": "0"}  # GCS ignores a length range on POST
 MAX_EXTRACT_MEMBERS = 200_000
 MAX_EXTRACT_BYTES = 8 * 1024 ** 3
+CMD_UNSAFE_PATH_CHARS = ',^&|<>%"'
+# Windows device names (with or without an extension): a member called NUL.txt or COM1 would not become a file there
+WINDOWS_RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+                              *[f"{d}{n}" for d in ("COM", "LPT") for n in "0123456789\u00b9\u00b2\u00b3"]})
 
 
 def check_gce(kind: str, value: str | None) -> str | None:
     if value is not None and not GCE_RES[kind].fullmatch(value):
         raise SystemExit(f"--{kind.replace('_', '-')} {value!r} must match {GCE_RES[kind].pattern}")
     return value
+
+
+def check_cmd_path(p: Path | str) -> Path:
+    """A local path that goes into a gcloud argument: on Windows gcloud.cmd hands it to cmd.exe unquoted."""
+    if any(ch in str(p) for ch in CMD_UNSAFE_PATH_CHARS):
+        raise SystemExit(f"{p}: the path holds a character gcloud or cmd.exe would interpret ({CMD_UNSAFE_PATH_CHARS}); "
+                         "use another directory")
+    return Path(p)
+
+
+def windows_unsafe(part: str) -> bool:
+    """A path component Windows would not store as written: a device name, or a trailing dot or space."""
+    return part.endswith((".", " ")) or part.split(".", 1)[0].rstrip(" ").upper() in WINDOWS_RESERVED
 
 
 def check_name(kind: str, value: str) -> str:
@@ -127,7 +146,10 @@ def bucket_region(bucket: str, runner: Callable[..., Any] = subprocess.run) -> s
                   capture_output=True, text=True, check=False)
     if proc.returncode != 0 or not proc.stdout.strip():
         raise SystemExit(f"could not read the location of gs://{bucket}:\n{proc.stderr.strip()[-800:]}")
-    return proc.stdout.strip().lower()
+    region = proc.stdout.strip().lower()
+    if not GCE_RES["region"].fullmatch(region):
+        raise SystemExit(f"gs://{bucket} reports the location {region!r}, which is not a plain region name")
+    return region
 
 
 def sign_urls(gs_urls: Sequence[str], verb: str, duration_s: int, signer: str, region: str,
@@ -194,7 +216,8 @@ def safe_extract(tgz: Path, dest: Path, max_members: int = MAX_EXTRACT_MEMBERS, 
     """Unpack one output archive into a NEW, empty directory. The archive was written by code that ran model output, and the
     tarfile 'data' filter alone has had bypasses (CVE-2025-4517, -4330, -4138 in Python <= 3.12.10), so every member is
     checked first, independently of the Python version: regular files and directories only (no symlinks, hard links,
-    devices or FIFOs), a relative POSIX path without '..', '.', empty or drive components, at most ``max_members``
+    devices or FIFOs), a relative POSIX path without '..', '.', empty or drive components, Windows device names (NUL, CON,
+    COM1, ... with or without an extension) or components ending in a dot or a space, at most ``max_members``
     members and ``max_bytes`` in total. Only then is the vetted list extracted, with the 'data' filter on top."""
     dest = Path(dest)
     if dest.exists() and any(dest.iterdir()):
@@ -207,7 +230,7 @@ def safe_extract(tgz: Path, dest: Path, max_members: int = MAX_EXTRACT_MEMBERS, 
             name = m.name.rstrip("/") if m.isdir() else m.name
             parts = name.split("/")
             bad_path = (not name or name.startswith("/") or "\\" in name or ":" in name
-                        or any(x in ("", ".", "..") for x in parts))
+                        or any(x in ("", ".", "..") or windows_unsafe(x) for x in parts))
             if not (m.isreg() or m.isdir()) or bad_path:
                 raise SystemExit(f"{tgz.name}: refusing member {m.name!r} (type {m.type!r})")
             total += max(m.size, 0)
@@ -257,7 +280,17 @@ def cmd_upload(args: argparse.Namespace) -> int:
     base = run_base(args.bucket, args.run)
     if prefix_has_objects(f"{base}/"):
         raise SystemExit(f"{base}/ already holds objects; every run gets a new, empty prefix (pick a new --run)")
-    files = [str(p) for p in sorted(args.bundle_dir.glob("*")) if p.is_file() and not p.name.startswith(".")]
+    # exactly the parts bundle.sha256.json names, plus that file: nothing else in the directory (e.g. a launch-* metadata
+    # directory with live signed URLs, or a stray file) is ever uploaded
+    sums = json.loads((args.bundle_dir / "bundle.sha256.json").read_text(encoding="utf-8"))
+    labels = sorted(n.removeprefix("ckpt-").removesuffix(".tar") for n in sums if n.startswith("ckpt-") and n.endswith(".tar"))
+    names = part_names([check_name("checkpoint label", x) for x in labels])
+    if sorted(sums) != sorted(names):
+        raise SystemExit(f"bundle.sha256.json names {sorted(sums)}, expected {sorted(names)}")
+    files = [str(check_cmd_path(args.bundle_dir / n)) for n in [*names, "bundle.sha256.json"]]
+    missing = [f for f in files if not Path(f).is_file()]
+    if missing:
+        raise SystemExit(f"missing bundle files: {missing}")
     cmd = [GCLOUD, "storage", "cp", "--no-clobber", *files, f"{base}/bundle/"]
     print(printable(cmd))
     if args.execute:
@@ -268,7 +301,7 @@ def cmd_upload(args: argparse.Namespace) -> int:
 def cmd_fetch(args: argparse.Namespace) -> int:
     for kind in ("instance", "zone", "project"):
         check_gce(kind, getattr(args, kind))
-    raw = args.dest / "raw"
+    raw = check_cmd_path(args.dest / "raw")
     cmd = [GCLOUD, "storage", "cp", "--recursive", f"{run_base(args.bucket, args.run)}/out/*", str(raw)]
     print(printable(cmd))
     print(f"# afterwards every *.out.tgz is unpacked with tarfile filter 'data' into {args.dest / 'extracted'}/<name>/ "
@@ -285,6 +318,10 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     rc = subprocess.run(cmd, check=False).returncode
     if rc != 0:
         return rc
+    markers = {m for m in ("DONE", "FAILED") if (raw / m).exists()}
+    if markers == {"DONE", "FAILED"}:
+        raise SystemExit(f"{raw} holds both DONE and FAILED: the run's outputs are not trustworthy; nothing was unpacked")
+    print(f"# run marker: {', '.join(sorted(markers)) or 'none (the run has not finished)'}")
     for tgz in sorted(raw.rglob("*.out.tgz")):
         print("unpacked", safe_extract(tgz, args.dest / "extracted" / tgz.name.removesuffix(".out.tgz")))
     return 0
@@ -297,8 +334,7 @@ def out_prefix_has_objects(base: str, runner: Callable[..., Any] = subprocess.ru
 def instance_create_command(args: argparse.Namespace, files: dict[str, Path]) -> list[str]:
     """The ``gcloud compute instances create`` argument vector (built here so a test can pass it through a .cmd shim)."""
     for p in [STARTUP, *files.values()]:
-        if any(ch in str(p) for ch in ',^&|<>%"'):
-            raise SystemExit(f"{p}: the path holds a character gcloud or cmd.exe would interpret; use another --bundle-dir")
+        check_cmd_path(p)
     return [GCLOUD, "compute", "instances", "create", args.instance, f"--project={args.project}", f"--zone={args.zone}",
             f"--machine-type={args.machine_type}", "--image-family=ubuntu-2404-lts-amd64", "--image-project=ubuntu-os-cloud",
             f"--boot-disk-size={args.disk_gb}GB", "--boot-disk-type=pd-balanced", "--no-service-account", "--no-scopes",
@@ -320,6 +356,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         raise SystemExit(f"--max-hours must be 1..{MAX_RUN_HOURS}")
     if not 0 < args.url_hours <= MAX_SIGN_HOURS:
         raise SystemExit(f"--url-hours must be 1..{MAX_SIGN_HOURS}")
+    if args.label_mb < 32 or len(labels) * args.label_mb + 2048 > args.disk_gb * 1024 // 2:
+        raise SystemExit(f"--label-mb {args.label_mb} x {len(labels)} labels (+2 GB) must fit in half of --disk-gb {args.disk_gb}")
     sums = json.loads((args.bundle_dir / "bundle.sha256.json").read_text(encoding="utf-8"))
     for n in part_names(labels):
         if n not in sums:
@@ -345,6 +383,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "qb-full-checkpoints": " ".join(full_labels), "qb-parallel": str(args.parallel or len(labels)),
         "qb-threads": str(args.threads or ""), "qb-extra-args": args.extra_args or "", "qb-fim-rate": str(args.fim_rate),
         "qb-poweroff": "1", "qb-max-hours": str(args.max_hours), "qb-max-object-bytes": str(args.max_object_mb * 1024 * 1024),
+        "qb-label-mb": str(args.label_mb),
     }
     files = {}
     for key, value in ((k, v) for k, v in values.items() if v != ""):
@@ -354,6 +393,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
     cmd = instance_create_command(args, files)
     print(f"# signed URLs valid {args.url_hours} h (the VM opens its upload sessions at boot); metadata files: {meta_dir}")
     print(printable(cmd))
+    remove = [GCLOUD, "compute", "instances", "remove-metadata", args.instance, "--keys=qb-get-urls,qb-put-urls",
+              f"--zone={args.zone}", f"--project={args.project}"]
+    print(f"# as soon as {base}/out/progress.00.txt exists (the VM writes it right after opening its upload sessions,\n"
+          "# a few minutes after boot), remove the signed URLs from the instance metadata; the VM no longer needs them, and\n"
+          f"# until then they stay valid for {args.url_hours} h:\n"
+          f"#   gcloud storage ls {base}/out/progress.00.txt\n#   " + " ".join(shlex.quote(c) for c in remove))
     print("# after the run: delete the VM yourself (a guest shutdown only stops it), then disable the signer service account:\n"
           f"#   gcloud compute instances delete {args.instance} --zone {args.zone} --project {args.project}\n"
           f"#   gcloud iam service-accounts disable {args.signer}")
@@ -400,7 +445,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--machine-type", default="n2-standard-16")
             p.add_argument("--disk-gb", type=int, default=60)
             p.add_argument("--signer", required=True, help="service account that signs (you need TokenCreator on it)")
-            p.add_argument("--url-hours", type=float, default=float(MAX_SIGN_HOURS), help=f"1..{MAX_SIGN_HOURS}")
+            p.add_argument("--url-hours", type=float, default=2.0, help=f"signed URL lifetime, 1..{MAX_SIGN_HOURS} (the VM "
+                           "uses them only at boot)")
             p.add_argument("--mode", choices=MODES, default="quick")
             p.add_argument("--checkpoints", nargs="+", required=True, help="labels (the export directory names)")
             p.add_argument("--full-checkpoints", nargs="*", default=[], help="labels to run --full after the quick phase")
@@ -410,6 +456,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--fim-rate", type=float, default=0.0)
             p.add_argument("--max-hours", type=int, default=40, help="in-VM watchdog; the platform limit is this plus 1 h")
             p.add_argument("--max-object-mb", type=int, default=512, help="size cap of every uploaded object, enforced on the VM")
+            p.add_argument("--label-mb", type=int, default=4096,
+                           help="size of each checkpoint's own file system on the VM (its output, homes and temp directories)")
     return ap
 
 
