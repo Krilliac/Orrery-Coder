@@ -130,6 +130,10 @@ def test_fp8_switch_and_precision_regime(ov):
     off = ov.schedule_config(dict(RUN_CONFIG, lowprec_opts={"ocp_fp8_linear": False, "fp8_decay_to_bf16_frac": 0.15}))
     assert off["fp8"]["switch_tokens"] is None and ov.precision_regime(0, off)["regime"] == "bf16"
     assert ov.precision_regime(0, None)["status"] == "not_recorded"
+    # a run whose own token 0 sits at the hand-off: the switch is reported in global tokens
+    shifted = ov.precision_regime(2_000_000 + 12_749_999, cfg, origin=2_000_000)
+    assert shifted["regime"] == "fp8" and shifted["switch_tokens"] == 14_750_000
+    assert ov.precision_regime(2_000_000 + 12_750_000, cfg, origin=2_000_000)["regime"] == "bf16"
 
 
 def _write_jsonl(path: Path, records) -> None:
@@ -345,7 +349,7 @@ def test_optimizer_overlay_reads_what_normuon_stores(ov, stepped):
         st = opt.state[p]
         assert tuple(st["normuon_v"].shape) == (2 * n, 1)      # one second moment per output row
         v = st["normuon_v"].reshape(-1).double().numpy()
-        expect = np.concatenate([ov.normuon_step_multiplier(v[:n], (n,)), ov.normuon_step_multiplier(v[n:], (n,))])
+        expect = np.concatenate([ov.normuon_row_gain(v[:n], (n,)), ov.normuon_row_gain(v[n:], (n,))])
         assert np.allclose(neuron[layer, :, 0], expect[:n], rtol=2e-3)
         assert np.allclose(neuron[layer, :, 1], expect[n:], rtol=2e-3)
         rec = by_name[f"model.trunk.{layer}.ffn.ffn.gate_up_proj.weight"]
@@ -355,7 +359,7 @@ def test_optimizer_overlay_reads_what_normuon_stores(ov, stepped):
         assert q["blocks"] == [32, 16, 16]
     lay0 = summary["layers"][0]
     assert set(lay0["momentum_norm"]) == {"qkv_proj", "o_proj", "gate_up_proj", "down_proj"}
-    assert len(lay0["q_mult"]) == 4 and len(lay0["k_mult"]) == 2 and len(lay0["v_mult"]) == 2
+    assert len(lay0["q_gain"]) == 4 and len(lay0["k_gain"]) == 2 and len(lay0["v_gain"]) == 2
     emb = by_name["model.embed_tokens.weight"]
     ref = opt.state[model.model.embed_tokens.weight]["exp_avg_sq"]
     assert emb["exp_avg_sq"]["mean"] == pytest.approx(float(ref.mean()), rel=1e-4)
@@ -366,30 +370,58 @@ def test_optimizer_overlay_reads_what_normuon_stores(ov, stepped):
     json.dumps(summary)  # serialisable as written
 
 
-def test_step_multiplier_is_what_normuon_applies(ov):
-    """With equal row norms in the orthogonalised update, out_row / in_row == multiplier(stored v), per matrix."""
+def _normuon_tall_block(rows: int = 256, cols: int = 64, steps: int = 40):
+    """A tall block driven the way Muon drives it: momentum -> Newton-Schulz -> NorMuon, with rows whose
+    gradients differ in scale by a log-normal factor (as the gate rows of a real layer do)."""
     from orrery import muon
 
-    g = torch.Generator().manual_seed(5)
-    rows, cols = 24, 40
-    orth = torch.randn(2, rows, cols, generator=g)
-    orth = orth / orth.norm(dim=-1, keepdim=True)                       # equal row norms
-    v_views = [torch.rand(rows, 1, generator=g) * 1e-3 + 1e-6 for _ in range(2)]
-    out = muon.normuon_normalize_(orth.clone(), v_views, beta2=0.95)    # updates v_views in place
-    ratio = (out.norm(dim=-1) / orth.norm(dim=-1)).double().numpy()
-    for i in range(2):
-        mult = ov.normuon_step_multiplier(v_views[i].reshape(-1).numpy(), (rows,))
-        assert np.allclose(ratio[i], mult, rtol=1e-4)
-        assert math.sqrt(float(np.mean(mult ** 2))) == pytest.approx(1.0, rel=1e-9)   # the rescale keeps the norm
+    g = torch.Generator().manual_seed(7)
+    v_views = [torch.zeros(rows, 1)]
+    mom = torch.zeros(rows, cols)
+    scale = torch.exp(torch.randn(rows, 1, generator=g))
+    orth = out = None
+    for _ in range(steps):
+        mom = 0.95 * mom + torch.randn(rows, cols, generator=g) * scale
+        orth = muon.newton_schulz_5(mom, steps=5)
+        out = muon.normuon_normalize_(orth.unsqueeze(0).clone(), v_views, beta2=0.95)[0]
+    return orth, out, v_views[0].reshape(-1).double().numpy()
 
 
-def test_step_multiplier_blocks_and_never_updated_rows(ov):
+def test_row_gain_is_the_factor_normuon_applies(ov):
+    """What the number is: the factor NorMuon multiplies each row of the orthogonalised update by, relative to
+    the other rows of the block. A high gain marks a row whose orthogonalised update has been small."""
+    orth, out, v = _normuon_tall_block()
+    gain = ov.normuon_row_gain(v, (v.shape[0],))
+    assert math.sqrt(float(np.mean(gain ** 2))) == pytest.approx(1.0, rel=1e-9)     # 1.0 = the block's RMS gain
+    in_norm = orth.norm(dim=-1).double().numpy()
+    per_row = (out.norm(dim=-1).double().numpy() / in_norm) / gain
+    # out_row = orth_row * gain * (one scalar for the whole matrix: the Frobenius rescale)
+    assert float(per_row.std() / per_row.mean()) < 1e-5
+    # the gain is high exactly where the row's orthogonalised update is small (measured -0.99)
+    assert float(np.corrcoef(np.log(gain), np.log(in_norm))[0, 1]) < -0.95
+
+
+def test_row_gain_is_not_the_step_size(ov):
+    """What the number is not: the size of the step a row takes. After Newton-Schulz and the gain the rows' steps
+    are nearly equal while the gain spans almost a decade, and the two are uncorrelated."""
+    _, out, v = _normuon_tall_block()
+    gain = ov.normuon_row_gain(v, (v.shape[0],))
+    step = out.norm(dim=-1).double().numpy()
+    step = step / math.sqrt(float(np.mean(step ** 2)))
+    g05, g95 = np.percentile(gain, [5, 95])
+    s05, s95 = np.percentile(step, [5, 95])
+    assert g95 / g05 > 5.0                                        # measured 7.9: the gain varies widely
+    assert s95 / s05 < 1.6                                        # measured 1.37: the steps do not
+    assert abs(float(np.corrcoef(gain, step)[0, 1])) < 0.3        # measured -0.09
+
+
+def test_row_gain_blocks_and_never_updated_rows(ov):
     v = np.array([1.0, 4.0, 0.0, 9.0, 9.0], dtype=np.float64)
-    out = ov.normuon_step_multiplier(v, (3, 2))
+    out = ov.normuon_row_gain(v, (3, 2))
     inv = np.array([1.0, 0.5])
     assert np.allclose(out[:2], inv / math.sqrt(float(np.mean(inv ** 2))))
     assert math.isnan(out[2]) and np.allclose(out[3:], [1.0, 1.0])
-    assert np.isnan(ov.normuon_step_multiplier(np.zeros(4), (4,))).all()
+    assert np.isnan(ov.normuon_row_gain(np.zeros(4), (4,))).all()
 
 
 def test_optimizer_overlay_fails_closed(ov, stepped):
@@ -615,13 +647,20 @@ def test_sync_overlays_and_routes(ov, tmp_path: Path, stepped, monkeypatch):
     run_doc = json.loads(body)
     assert status == 200 and run_doc["schedule"]["status"] == "ok" and "_all" not in run_doc["schedule"]
     assert run_doc["schedule"]["snapshots"] == [
-        {"id": "pt_step_0000003", "label": "3K", "kind": "pt", "global_tokens": 3000, "lr_mult": 0.06, "at_tokens": 2000},
-        {"id": "hf_step_0000009", "label": "13M", "kind": "hf_cloud", "global_tokens": 13_000_000, "lr_mult": None, "at_tokens": None},
+        {"id": "pt_step_0000003", "label": "3K", "kind": "pt", "side": "local", "global_tokens": 3000, "lr_mult": 0.06,
+         "at_tokens": 2000, "regime": "fp8", "relay_regime": None, "has_state": True},
+        # a cloud pull: the local config says BF16 past 12.75M tokens, and that must not be applied to it
+        {"id": "hf_step_0000009", "label": "13M", "kind": "hf_cloud", "side": "cloud", "global_tokens": 13_000_000, "lr_mult": None,
+         "at_tokens": None, "regime": None, "relay_regime": None, "has_state": False},
     ]
+    assert run_doc["schedule"]["label"] == "local run_start schedule"
+    assert run_doc["schedule"]["cloud"]["status"] == "not_recorded"
+    assert run_doc["schedule"]["cloud"]["reason"].startswith(ov.CLOUD_NOT_RECORDED)
+    assert run_doc["available"] == {"optimizer": ["pt_step_0000003"], "undertrained": []}
     assert run_doc["fp8"]["scales_stored"] is False and run_doc["fp8"]["configured"]["switch_tokens"] == 12_750_000
     assert run_doc["rope"]["status"] == "not_recorded"            # no config.json in this run directory
     assert run_doc["benchmark"] == {"baseline_dir_configured": False, "receipts": 0,
-                                    "matching": "weights SHA-256 first, else checkpoint label = snapshot tag"}
+                                    "matching": "weights SHA-256 first, else checkpoint label = snapshot tag with the same step and tokens"}
     status, _, body = get("/api/overlays/snapshot/pt_step_0000003")
     snap = json.loads(body)
     assert status == 200 and snap["optimizer"]["status"] == "ok" and snap["precision"]["regime"] == "fp8"
@@ -631,8 +670,14 @@ def test_sync_overlays_and_routes(ov, tmp_path: Path, stepped, monkeypatch):
     status, _, body = get("/api/overlays/snapshot/hf_step_0000009")
     cloud = json.loads(body)
     assert cloud["optimizer"]["status"] == "not_recorded" and "no optimizer state" in cloud["optimizer"]["reason"]
-    assert cloud["undertrained"]["status"] == "not_recorded" and cloud["precision"]["regime"] == "bf16"
-    assert cloud["lr"]["status"] == "not_recorded"
+    assert cloud["undertrained"]["status"] == "not_recorded"
+    assert cloud["side"]["side"] == "cloud" and cloud["precision"]["status"] == "not_recorded"
+    assert cloud["precision"]["reason"] == ov.CLOUD_NOT_RECORDED and "regime" not in cloud["precision"]
+    assert "Do not assume the local run's FP8 -> BF16 switch" in cloud["precision"]["assume"]
+    assert cloud["lr"]["status"] == "not_recorded" and "scheduled_lr_mult" not in cloud["lr"]
+    assert cloud["lr"]["config_note"].endswith(ov.CLOUD_NOT_RECORDED)
+    assert snap["side"]["side"] == "local" and snap["precision"]["config_source"] == "local run_start record"
+    assert snap["lr"]["config_source"] == "local run_start record"
     status, ctype, body = get("/api/overlays/opt/pt_step_0000003.opt.f16")
     assert status == 200 and ctype == "application/octet-stream" and len(body) == 384
     for bad in ("/api/overlays/opt/hf_step_0000009.opt.f16", "/api/overlays/opt/..%2f..%2fx.opt.f16",
@@ -644,11 +689,14 @@ def test_sync_overlays_and_routes(ov, tmp_path: Path, stepped, monkeypatch):
     bdir = tmp_path / "baselines"
     bdir.mkdir()
     (bdir / "c.baseline.json").write_text(json.dumps(_receipt("anything", SHA_A)), encoding="utf-8")
-    (bdir / "s.baseline.json").write_text(json.dumps(_receipt("state.step3", SHA_B)), encoding="utf-8")
+    same_progress = _receipt("state.step3", SHA_B)
+    same_progress["checkpoint"]["training_progress"] = {"step": 3, "global_tokens": 3000}
+    (bdir / "s.baseline.json").write_text(json.dumps(same_progress), encoding="utf-8")
     cloud = json.loads(get("/api/overlays/snapshot/hf_step_0000009", baseline_dir=bdir)[2])
     assert cloud["benchmark"]["matched_by"] == "sha256" and cloud["benchmark"]["receipt"]["file"] == "c.baseline.json"
     local = json.loads(get("/api/overlays/snapshot/pt_step_0000003", baseline_dir=bdir)[2])
     assert local["benchmark"]["matched_by"] == "label" and local["benchmark"]["receipt"]["anchor"]["bpb"] == 0.6530
+    assert local["benchmark"]["progress_checked"] == ["global_tokens", "step"]
     assert json.loads(get("/api/overlays/run", baseline_dir=bdir)[2])["benchmark"]["receipts"] == 2
 
 
@@ -705,7 +753,7 @@ def test_overlay_frontend_node_tests():
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # An exit code of 0 with nothing run would also look green: require real, fully passing tests.
-    assert counts.get("tests", 0) >= 16, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 18, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 
@@ -742,3 +790,199 @@ def test_run_overlay_prefers_the_trainers_model_config(ov, tmp_path: Path):
     doc = ov.run_overlay(other, tok_dir=None, baseline_dir=None)
     assert doc["rope"]["source"] == "early-export config.json" and doc["mask"]["intra_doc_mask"] is False
     assert "checkpoint_config_note" not in doc["mask"]
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Review fixes: the logged FP8 switch, the cloud relay's own config, sidecar redo, receipt cross-check, dirs
+# ---------------------------------------------------------------------------------------------------------
+def test_precision_prefers_the_logged_switch_event(ov, tmp_path: Path):
+    """train_lm logs ``ocp_fp8_decay_to_bf16`` when it really switches; that record beats the configured point."""
+    _write_jsonl(tmp_path / "metrics.jsonl", [
+        {"event": "run_start", "run_id": "r1", "run_config": RUN_CONFIG},
+        {"event": "ocp_fp8_decay_to_bf16", "step": 12_700, "global_tokens_seen": 12_760_000, "decay_frac": 0.15, "modules": 181},
+        {"event": "ocp_fp8_decay_to_bf16", "step": 12_600, "global_tokens_seen": 12_755_000, "decay_frac": 0.15, "modules": 181},
+    ])
+    sched = ov.schedule_overlay(tmp_path)
+    event = sched["fp8_event"]
+    assert event["global_tokens"] == 12_755_000 and event["modules"] == 181          # the earliest record
+    cfg = sched["config"]
+    assert cfg["fp8"]["switch_tokens"] == 12_750_000
+    between = ov.precision_regime(12_752_000, cfg, event=event)       # past the configured point, before the real switch
+    assert (between["regime"], between["kind"], between["switch_source"]) == ("fp8", "measured", "logged event")
+    after = ov.precision_regime(12_755_000, cfg, event=event)
+    assert (after["regime"], after["switch_tokens"]) == ("bf16", 12_755_000) and "logged" in after["reason"]
+    assert ov.precision_regime(12_752_000, cfg)["regime"] == "bf16"   # without the record: the configured point
+    # a run with no such record has no event
+    _write_jsonl(tmp_path / "plain" / "metrics.jsonl", [{"event": "run_start", "run_id": "r1", "run_config": RUN_CONFIG}])
+    assert ov.schedule_overlay(tmp_path / "plain")["fp8_event"] is None
+
+
+CLOUD_RUN_CONFIG = dict(RUN_CONFIG, total_tokens=20_000_000, warmup=20, decay_frac=0.0,
+                        lowprec_opts={"ocp_fp8_linear": True, "ocp_fp8_recipe": "tensorwise", "fp8_decay_to_bf16_frac": 0.0})
+
+
+def _relay_run(tmp_path: Path) -> Path:
+    """A run that handed over to a cloud relay at 2M tokens; the local config switches FP8 -> BF16 at 12.75M."""
+    run = tmp_path / "relay"
+    _write_jsonl(run / "metrics.jsonl", [
+        {"event": "run_start", "run_id": "r1", "run_config": RUN_CONFIG},
+        {"event": "diloco_sync", "global_tokens_seen": 1_999_000, "lr_mult": 1.0},
+    ])
+    _write_jsonl(run / "cloud_relay" / "cloud_metrics.jsonl", [
+        {"event": "train", "tokens": 2_001_000, "lr_mult": 0.05},
+        {"event": "train", "tokens": 2_499_000, "lr_mult": 1.0},
+        {"event": "train", "tokens": 13_999_000, "lr_mult": 1.0},
+    ])
+    (run / "cloud_relay" / "handoff_receipt.json").write_text(json.dumps({"global_tokens": 2_000_000, "step": 2000}), encoding="utf-8")
+    snaps = run / "neural_map" / "snapshots"
+    snaps.mkdir(parents=True)
+    (snaps / "index.json").write_text(json.dumps({"snapshots": [
+        {"id": "export_handoff", "kind": "export", "step": 2000, "global_tokens": 2_000_000, "tag": "h", "label": "2M"},
+        {"id": "pt_local", "kind": "live_pt", "step": 2000, "global_tokens": 2_100_000, "tag": "p", "label": "2.1M"},
+        {"id": "hf_a", "kind": "hf_cloud", "step": 2500, "global_tokens": 2_500_000, "tag": "a", "label": "2.5M"},
+        {"id": "export_b", "kind": "export", "step": 14000, "global_tokens": 14_000_000, "tag": "b", "label": "14M"},
+    ]}), encoding="utf-8")
+    (run / "neural_map" / "overlays").mkdir()
+    return run
+
+
+def test_cloud_snapshots_never_get_the_local_schedule_or_switch(ov, tmp_path: Path):
+    run = _relay_run(tmp_path)
+    get = lambda sid: ov.snapshot_overlay(run, sid, baseline_dir=None)  # noqa: E731
+    # the last local state and a local checkpoint file stay on the local config
+    for sid in ("export_handoff", "pt_local"):
+        doc = get(sid)
+        assert doc["side"]["side"] == "local" and doc["precision"]["regime"] == "fp8", sid
+        assert doc["precision"]["config_source"] == "local run_start record"
+    # export_b is past the LOCAL switch point (12.75M). With no relay state nothing is known about its precision.
+    late = get("export_b")
+    assert late["side"]["side"] == "cloud" and "exported after the hand-off" in late["side"]["reason"]
+    assert late["precision"]["status"] == "not_recorded" and late["precision"]["reason"] == ov.CLOUD_NOT_RECORDED
+    assert "regime" not in late["precision"] and "relay" not in late["precision"]
+    assert late["lr"]["lr_mult"] == 1.0 and late["lr"]["log"] == "cloud"           # the logged multiplier is still shown
+    assert "muon_lr" not in late["lr"] and "scheduled_lr_mult" not in late["lr"]   # no peak LR or schedule is made up
+    run_doc = ov.run_overlay(run, tok_dir=None, baseline_dir=None)
+    assert run_doc["schedule"]["cloud"]["status"] == "not_recorded"
+    assert run_doc["schedule"]["cloud"]["reason"].startswith(ov.CLOUD_NOT_RECORDED)
+    assert run_doc["schedule"]["handoff"]["global_tokens"] == 2_000_000
+    assert [(s["id"], s["side"], s["regime"]) for s in run_doc["schedule"]["snapshots"]] == [
+        ("export_handoff", "local", "fp8"), ("pt_local", "local", "fp8"), ("hf_a", "cloud", None), ("export_b", "cloud", None)]
+    assert run_doc["fp8"]["configured"]["switch_tokens"] == 12_750_000 and run_doc["fp8"]["cloud_configured"] is None
+
+    # A relay training state for hf_a arrives: its extra.run_config is the relay's own schedule.
+    cloud_cfg = ov.schedule_config(CLOUD_RUN_CONFIG)
+    facts = ov.state_run_facts({"step": 500, "tokens_seen": 500_000, "extra": {"run_id": "cloud-1", "run_config": CLOUD_RUN_CONFIG}})
+    assert facts["schedule"] == cloud_cfg and facts["run_id"] == "cloud-1" and facts["tokens_seen"] == 500_000
+    (run / "neural_map" / "overlays" / "hf_a.json").write_text(json.dumps({"state_run": facts}), encoding="utf-8")
+    run_doc = ov.run_overlay(run, tok_dir=None, baseline_dir=None)
+    cloud = run_doc["schedule"]["cloud"]
+    assert cloud["status"] == "ok" and cloud["origin_tokens"] == 2_000_000 and cloud["end_tokens"] == 22_000_000
+    assert cloud["source_snapshot"] == "hf_a" and "hf_a" in cloud["config_source"] and cloud["differing_snapshots"] == []
+    curve = dict(map(tuple, cloud["curve"]))
+    assert min(curve) == 2_000_000 and curve[2_000_000 + cloud_cfg["warmup_tokens"]] == 1.0 and curve[22_000_000] == 1.0
+    assert run_doc["fp8"]["cloud_configured"]["switch_tokens"] is None
+    own = get("hf_a")
+    assert own["precision"]["status"] == "ok" and own["precision"]["regime"] == "fp8" and own["precision"]["switch_tokens"] is None
+    assert own["precision"]["config_source"] == "this snapshot's training state (run cloud-1)"
+    assert own["lr"]["scheduled_lr_mult"] == 1.0 and own["lr"]["config_source"] == "this snapshot's training state"
+    # export_b has no state of its own: still "not recorded", now with the relay config named as a hint, not as fact
+    late = get("export_b")
+    assert late["precision"]["status"] == "not_recorded" and "regime" not in late["precision"]
+    assert late["precision"]["relay"]["regime"] == "fp8" and "hf_a" in late["precision"]["relay"]["config_source"]
+    assert "applies here only if" in late["precision"]["assume"]
+    assert "not this snapshot's own state" in late["lr"]["config_source"] and late["lr"]["muon_lr"] == pytest.approx(1e-3)
+    by_id = {s["id"]: s for s in run_doc["schedule"]["snapshots"]}
+    assert (by_id["hf_a"]["regime"], by_id["export_b"]["regime"], by_id["export_b"]["relay_regime"]) == ("fp8", None, "fp8")
+
+    # a state written by a LOCAL run id, or one whose token counter does not start at the hand-off, is not a relay state
+    sched = ov.schedule_overlay(run)
+    entry = {"id": "hf_a", "kind": "hf_cloud", "global_tokens": 2_500_000}
+    assert ov.cloud_state_origin(entry, dict(facts, run_id="r1"), sched) is None
+    assert ov.cloud_state_origin(entry, dict(facts, tokens_seen=400_000), sched) is None
+    assert ov.cloud_state_origin(entry, facts, sched) == 2_000_000
+
+
+def test_label_match_needs_the_same_training_progress(ov, tmp_path: Path):
+    (tmp_path / "r.baseline.json").write_text(json.dumps(_receipt("tag-x", SHA_B)), encoding="utf-8")
+    receipts = ov.load_receipts(tmp_path)
+    same = ov.match_receipt({"tag": "tag-x", "step": 12600, "global_tokens": 2_224_160_768}, None, receipts)
+    assert (same["status"], same["matched_by"], same["progress_checked"]) == ("ok", "label", ["global_tokens", "step"])
+    other = ov.match_receipt({"tag": "tag-x", "step": 12600, "global_tokens": 2_233_073_664}, None, receipts)
+    assert other["status"] == "no_receipt_for_snapshot" and "different global_tokens" in other["reason"]
+    assert "receipt" not in other
+    # a hash match does not depend on the label or the progress fields
+    assert ov.match_receipt({"tag": "tag-x", "step": 1}, {"weights_sha256": SHA_B}, receipts)["matched_by"] == "sha256"
+    # an entry or receipt without progress fields can only be matched by label, and says nothing was checked
+    assert ov.match_receipt({"tag": "tag-x"}, None, receipts)["progress_checked"] == []
+
+
+def test_sync_redoes_a_sidecar_when_an_input_arrives_and_loads_nothing_otherwise(ov, tmp_path: Path, stepped, monkeypatch):
+    import extractor
+    from safetensors.torch import save_file
+
+    run, tok, hist_path = _tiny_run(ov, tmp_path, stepped)
+    model, _, ckpt, _ = stepped
+    weights = tmp_path / "export" / "model.safetensors"
+    weights.parent.mkdir()
+    save_file({"model.embed_tokens.weight": ckpt["model_state_dict"]["model.embed_tokens.weight"].detach().clone().contiguous()}, str(weights))
+    np.save(run / "neural_map" / "semantic_basis.npy", np.linalg.qr(np.random.default_rng(3).normal(size=(HIDDEN, 3)))[0].astype(np.float32))
+    monkeypatch.setattr(extractor, "discover_sources", lambda _run: [{"id": "pt_step_0000003", "path": str(weights), "tag": "state.step3"}])
+    # the base's token selection is built for the 1B vocabulary; this table has 96 rows
+    monkeypatch.setattr(extractor, "select_embedding_tokens", lambda _tok: [{"id": i} for i in range(24, 96)])
+    monkeypatch.setattr(ov, "optimizer_overlay", (lambda real: lambda ck, arch=None: real(ck, ARCH))(ov.optimizer_overlay))
+    loads: list[str] = []
+    real_load = torch.load
+    monkeypatch.setattr(torch, "load", lambda path, *a, **k: (loads.append(str(path)), real_load(path, *a, **k))[1])
+    state_path = tmp_path / "training_state.pt"
+    side = run / "neural_map" / "overlays" / "pt_step_0000003.json"
+    quiet = dict(tok_dir=tok, log=lambda *_: None)
+
+    # 1. weights only, no histogram, no state: the hash is recorded all the same
+    assert ov.sync_overlays(run, **quiet)["written"] == ["pt_step_0000003"]
+    doc = json.loads(side.read_text(encoding="utf-8"))
+    assert doc["weights_sha256"] == hashlib.sha256(weights.read_bytes()).hexdigest()
+    assert doc["undertrained"]["status"] == "not_recorded" and "--token-histogram" in doc["undertrained"]["reason"]
+    assert doc["inputs"] == {"weights": True, "histogram": False, "state": False} and loads == []
+    assert ov.sync_overlays(run, **quiet)["written"] == []
+    # 2. a histogram is supplied later: the sidecar is redone, once
+    assert ov.sync_overlays(run, histogram_path=hist_path, **quiet)["written"] == ["pt_step_0000003"]
+    doc = json.loads(side.read_text(encoding="utf-8"))
+    assert doc["undertrained"]["status"] == "ok" and doc["undertrained"]["never_trained_count"] == 4
+    assert doc["optimizer"]["status"] == "not_recorded" and doc["state_run"]["status"] == "not_recorded"
+    assert ov.sync_overlays(run, histogram_path=hist_path, **quiet)["written"] == []
+    # 3. a training state is supplied later, without an id: opened once to find its snapshot and once to read it
+    states = [(None, state_path)]
+    assert ov.sync_overlays(run, histogram_path=hist_path, train_states=states, **quiet)["written"] == ["pt_step_0000003"]
+    doc = json.loads(side.read_text(encoding="utf-8"))
+    assert doc["optimizer"]["status"] == "ok" and doc["optimizer"]["matched_by"] == "step"
+    assert doc["undertrained"]["status"] == "ok" and doc["inputs"] == {"weights": True, "histogram": True, "state": True}
+    assert doc["state_run"]["run_id"] == "tiny" and doc["state_run"]["tokens_seen"] == 3000 and doc["state_run"]["schedule"] is None
+    assert loads == [str(state_path), str(state_path)]
+    # 4. the watcher's later ticks: nothing to write, and the state file is not opened again
+    for _ in range(3):
+        assert ov.sync_overlays(run, histogram_path=hist_path, train_states=states, **quiet)["written"] == []
+    assert len(loads) == 2
+    # 5. the weights go away: a forced rewrite keeps the scan and the hash made while they were on disk
+    monkeypatch.setattr(extractor, "discover_sources", lambda _run: [])
+    assert ov.sync_overlays(run, histogram_path=hist_path, train_states=states, force=True, **quiet)["written"] == ["pt_step_0000003"]
+    kept = json.loads(side.read_text(encoding="utf-8"))
+    assert kept["undertrained"]["status"] == "ok" and kept["weights_sha256"] == doc["weights_sha256"]
+
+
+def test_snapshot_and_overlay_dirs_are_parameters(ov, tmp_path: Path):
+    run = _relay_run(tmp_path)
+    moved = tmp_path / "elsewhere"
+    shutil.copytree(run / "neural_map", moved)
+    shutil.rmtree(run / "neural_map")
+    (moved / "overlays" / "hf_a.opt.f16").write_bytes(b"\x00\x3c" * 4)
+    assert ov.nm_dirs(run) == (run / "neural_map" / "snapshots", run / "neural_map" / "overlays")
+    assert ov.nm_dirs(run, moved / "snapshots") == (moved / "snapshots", moved / "overlays")
+    assert ov.nm_dirs(run, moved / "snapshots", tmp_path / "ov") == (moved / "snapshots", tmp_path / "ov")
+    get = lambda path, **kw: ov.handle_get(path, run_dir=run, **kw)  # noqa: E731
+    assert get("/api/overlays/snapshot/hf_a")[0] == 404                       # the default location is empty now
+    assert json.loads(get("/api/overlays/run")[2])["schedule"]["snapshots"] == []
+    status, _, body = get("/api/overlays/snapshot/hf_a", snapshot_dir=moved / "snapshots")
+    assert status == 200 and json.loads(body)["side"]["side"] == "cloud"
+    assert len(json.loads(get("/api/overlays/run", snapshot_dir=moved / "snapshots")[2])["schedule"]["snapshots"]) == 4
+    assert get("/api/overlays/opt/hf_a.opt.f16", snapshot_dir=moved / "snapshots")[0] == 200
+    assert get("/api/overlays/opt/hf_a.opt.f16", snapshot_dir=moved / "snapshots", overlay_dir=tmp_path / "ov")[0] == 404

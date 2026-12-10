@@ -7,7 +7,7 @@ receipt) or *structural* (computed from the run's configuration). Where a source
 Per-snapshot sidecars are written to ``<run_dir>/neural_map/overlays/``:
 
   ``<id>.json``     under-trained token scan, optimizer-state summary, FP8 facts of the supplied training state
-  ``<id>.opt.f16``  little-endian float16 ``[layers, neurons, 2]``: NorMuon relative step multiplier of each
+  ``<id>.opt.f16``  little-endian float16 ``[layers, neurons, 2]``: NorMuon row gain of each
                     SwiGLU neuron's gate row and up row (see ``optimizer_overlay``)
   ``model_config.json``  the checkpoint ``config.json`` fields the RoPE band is drawn from
 
@@ -286,8 +286,8 @@ def undertrained_overlay(
         "cosine_min_never": _r(float(cosine[never].min()), 4),
         "definition": {
             "never": "zero count in the shard token histogram",
-            "weak": f"non-zero count, but in the top {int(top_k)} by cosine to the mean never-trained embedding row",
-            "score": "cosine similarity of the token's embedding row to the mean of the never-trained rows",
+            "weak": f"non-zero count, but in the top {int(top_k)} by cosine to the mean embedding row of the never-seen ids",
+            "score": "cosine similarity of the token's embedding row to the mean of the never-seen rows",
         },
         "markers": markers,
     }
@@ -391,14 +391,19 @@ def _split_sizes(role: str, rows: int, arch: dict[str, int]) -> tuple[int, ...]:
     return (rows,)
 
 
-def normuon_step_multiplier(v_rows: np.ndarray, sizes: tuple[int, ...]) -> np.ndarray:
-    """Relative per-row step multiplier NorMuon applies, from its stored second moment ``normuon_v``.
+def normuon_row_gain(v_rows: np.ndarray, sizes: tuple[int, ...]) -> np.ndarray:
+    """NorMuon's relative per-row normalisation gain, from its stored second moment ``normuon_v``.
 
-    The update is ``orth_row / (sqrt(v_row) + eps)``, then each matrix is rescaled to its previous Frobenius
-    norm (``normuon_normalize_``). If the rows of the orthogonalised update have equal norms, the net factor on
-    row ``j`` is ``inv_j / rms(inv)`` with ``inv = 1 / (sqrt(v) + eps)``, taken over the rows of the same
-    matrix block. 1.0 is the block average; the value is a ratio, not a learning rate. Rows whose ``v`` is 0
-    (never updated) would divide by ``eps`` alone and are returned as NaN.
+    ``normuon_normalize_`` keeps ``v_row``, a running mean of the squared entries of that row of the
+    *orthogonalised* update, divides the row by ``sqrt(v_row) + eps`` and rescales the matrix to its previous
+    Frobenius norm. The factor a row is multiplied by, relative to the other rows of the same matrix block, is
+    therefore ``inv_j / rms(inv)`` with ``inv = 1 / (sqrt(v) + eps)``. 1.0 is the block's RMS gain.
+
+    What it means: a gain above 1 marks a row whose orthogonalised update has been *small* (NorMuon boosts it
+    toward the block average), a gain below 1 a row whose orthogonalised update has been large. What it does not
+    mean: it is not the size of the step the row takes. The gain cancels the row's own update norm, so the steps
+    come out roughly equal across rows and the gain does not predict them
+    (``test_row_gain_is_not_the_step_size``). Rows whose ``v`` is 0 (never updated) are returned as NaN.
     """
     v = np.asarray(v_rows, dtype=np.float64).reshape(-1)
     out = np.full(v.shape, np.nan, dtype=np.float64)
@@ -430,7 +435,7 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
 
     Muon-handled tensors store ``momentum_buffer`` (same shape as the weight) and, with NorMuon, ``normuon_v``
     of shape ``[rows, 1]``: one second moment per *output row*. For ``gate_up_proj`` those rows are the gate and
-    up rows of the SwiGLU neurons, so each neuron gets two multipliers (the returned array, ``[layers, neurons,
+    up rows of the SwiGLU neurons, so each neuron gets two row gains (the returned array, ``[layers, neurons,
     2]``, NaN where a row was never updated). For ``qkv_proj`` the rows are head dimensions, summarised per
     head; for ``o_proj`` and ``down_proj`` the rows are residual-stream dimensions, summarised per tensor only.
     AdamW-handled tensors (embedding, norm gains, scalars) store ``exp_avg`` / ``exp_avg_sq``.
@@ -477,9 +482,9 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
             if v_t is not None:
                 v = v_t.detach().to(torch.float32).reshape(-1).numpy().astype(np.float64)
                 sizes = _split_sizes(role, v.shape[0], arch)
-                mult = normuon_step_multiplier(v, sizes)
+                mult = normuon_row_gain(v, sizes)
                 rec["normuon_v"] = _stats(v)
-                rec["step_mult"] = _stats(mult)
+                rec["row_gain"] = _stats(mult)
                 rec["rows_never_updated"] = int((v <= 0).sum())
                 rec["blocks"] = list(sizes)
                 lay = layers.setdefault(layer, {}) if layer is not None else None
@@ -493,9 +498,9 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
                 elif lay is not None and role == "qkv_proj" and len(sizes) == 3:
                     hd, nq, nkv = arch["head_dim"], arch["num_q_heads"], arch["num_kv_heads"]
                     with np.errstate(invalid="ignore"):
-                        lay["q_mult"] = [_r(x, 4) for x in np.nanmean(mult[:sizes[0]].reshape(nq, hd), axis=1)]
-                        lay["k_mult"] = [_r(x, 4) for x in np.nanmean(mult[sizes[0]:sizes[0] + sizes[1]].reshape(nkv, hd), axis=1)]
-                        lay["v_mult"] = [_r(x, 4) for x in np.nanmean(mult[sizes[0] + sizes[1]:].reshape(nkv, hd), axis=1)]
+                        lay["q_gain"] = [_r(x, 4) for x in np.nanmean(mult[:sizes[0]].reshape(nq, hd), axis=1)]
+                        lay["k_gain"] = [_r(x, 4) for x in np.nanmean(mult[sizes[0]:sizes[0] + sizes[1]].reshape(nkv, hd), axis=1)]
+                        lay["v_gain"] = [_r(x, 4) for x in np.nanmean(mult[sizes[0] + sizes[1]:].reshape(nkv, hd), axis=1)]
         else:
             m1 = entry["exp_avg"].detach().to(torch.float32)
             rec["exp_avg_norm"] = _sig(float(torch.linalg.vector_norm(m1)))
@@ -526,7 +531,7 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
             row = neuron[l]
             if np.isfinite(row).any():
                 geo = np.sqrt(row[:, 0].astype(np.float64) * row[:, 1].astype(np.float64))
-                layers.setdefault(l, {})["neuron_step_mult"] = _stats(geo)
+                layers.setdefault(l, {})["neuron_row_gain"] = _stats(geo)
     all_geo = np.sqrt(neuron[:, :, 0].astype(np.float64) * neuron[:, :, 1].astype(np.float64)) if have_neuron else None
     groups = []
     for g in opt_sd.get("param_groups") or []:
@@ -545,12 +550,14 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
         "layers": [dict(layer=l, **layers[l]) for l in sorted(k for k in layers if k is not None)],
         "neuron_field": {
             "available": bool(have_neuron),
-            "channels": ["gate_row_step_mult", "up_row_step_mult"],
-            "lens_value": "sqrt(gate multiplier * up multiplier)",
+            "channels": ["gate_row_gain", "up_row_gain"],
+            "lens_value": "sqrt(gate row gain * up row gain)",
             "stats": _stats(all_geo) if all_geo is not None else None,
             "definition": (
-                "NorMuon relative step multiplier: (1/(sqrt(normuon_v)+eps)) / rms over the rows of the same matrix "
-                "block. Exact when the orthogonalised update has equal row norms; 1.0 = block average."
+                "NorMuon row gain: (1/(sqrt(normuon_v)+eps)) / rms over the rows of the same matrix block; "
+                "1.0 = the block's RMS gain. Above 1: the row's orthogonalised update has been small and NorMuon "
+                "boosts it toward the average. Below 1: it has been large and is damped. It is not the size of "
+                "the step the row takes; after the gain the rows' steps are roughly equal."
             ),
         },
         "embedding_rows_never_updated": {"count": embed_zero_count, "ids": embed_zero_rows,
@@ -584,6 +591,23 @@ def fp8_state_facts(ckpt: dict[str, Any]) -> dict[str, Any]:
         "fp8": {k: v for k, v in (run_config.get("fp8") or {}).items() if isinstance(v, (bool, int, float, str))},
         "fim_rate": (run_config.get("data_order") or {}).get("fim_rate"),
         "run_id": (ckpt.get("extra") or {}).get("run_id"),
+    }
+
+
+def state_run_facts(ckpt: dict[str, Any]) -> dict[str, Any]:
+    """Which run wrote a training state and the schedule / FP8 config that run recorded in it."""
+    extra = ckpt.get("extra") if isinstance(ckpt.get("extra"), dict) else {}
+    run_config = extra.get("run_config") if isinstance(extra.get("run_config"), dict) else {}
+    parent = extra.get("parent") if isinstance(extra.get("parent"), dict) else {}
+    step, tokens = ckpt.get("step"), ckpt.get("tokens_seen")
+    return {
+        "status": "ok",
+        "kind": "measured",
+        "run_id": extra.get("run_id"),
+        "parent_run_id": parent.get("run_id"),
+        "step": int(step) if isinstance(step, int) else None,
+        "tokens_seen": int(tokens) if isinstance(tokens, int) else None,
+        "schedule": schedule_config(run_config) if run_config else None,
     }
 
 
@@ -699,22 +723,50 @@ def _read_jsonl(path: Path) -> Iterable[dict[str, Any]]:
         return
 
 
-def schedule_overlay(run_dir: Path, *, max_points: int = 400) -> dict[str, Any]:
-    """The configured LR schedule and every recorded ``lr_mult``, keyed on global tokens (files are only read).
+def _curve(cfg: dict[str, Any], origin: int = 0) -> list[list[float]]:
+    """Corner points of the configured multiplier curve, in global tokens (``origin`` = where position 0 is)."""
+    total, warm, stable = cfg["total_tokens"], cfg["warmup_tokens"], cfg["stable_end_tokens"]
+    xs = sorted({0, warm, stable, total, *[int(warm * i / 8) for i in range(9)],
+                 *[int(stable + (total - stable) * i / 8) for i in range(9)]})
+    return [[origin + x, _r(lr_mult_at(min(x, total), cfg), 6)] for x in xs]
 
-    Config: the last ``run_start`` of ``metrics.jsonl``. Recorded local points: ``diloco_sync`` records
-    (``global_tokens_seen``, ``lr_mult``). Recorded cloud points: ``train`` records of
-    ``cloud_relay/cloud_metrics.jsonl`` (``tokens`` is already global there).
+
+def read_handoff(run_dir: Path) -> dict[str, Any] | None:
+    """``cloud_relay/handoff_receipt.json``: where the local run handed over to the cloud relay (None if absent)."""
+    try:
+        doc = json.loads((Path(run_dir) / "cloud_relay" / "handoff_receipt.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("global_tokens"), int):
+        return None
+    return {"global_tokens": int(doc["global_tokens"]), "step": doc.get("step"),
+            "source": "cloud_relay/handoff_receipt.json"}
+
+
+def schedule_overlay(run_dir: Path, *, max_points: int = 400) -> dict[str, Any]:
+    """The local run's configured LR schedule and every recorded ``lr_mult``, keyed on global tokens (read only).
+
+    Config: the last ``run_start`` of ``metrics.jsonl``; it describes the local run only. Recorded local points:
+    ``diloco_sync`` records (``global_tokens_seen``, ``lr_mult``). Recorded cloud points: ``train`` records of
+    ``cloud_relay/cloud_metrics.jsonl`` (``tokens`` is already global there). The cloud relay is a separate
+    training run with its own schedule; its config is not in these files (see ``cloud_schedule``).
+    ``fp8_event`` is the earliest logged ``ocp_fp8_decay_to_bf16`` record, when the run has reached its switch.
     """
     run_dir = Path(run_dir)
     run_starts: list[dict[str, Any]] = []
     local: list[list[float]] = []
+    fp8_event: dict[str, Any] | None = None
     for rec in _read_jsonl(run_dir / "metrics.jsonl"):
         ev = rec.get("event")
         if ev == "run_start" and isinstance(rec.get("run_config"), dict):
             run_starts.append(rec)
         elif ev == "diloco_sync" and rec.get("global_tokens_seen") and isinstance(rec.get("lr_mult"), (int, float)):
             local.append([int(rec["global_tokens_seen"]), float(rec["lr_mult"])])
+        elif ev == "ocp_fp8_decay_to_bf16" and isinstance(rec.get("global_tokens_seen"), int):
+            if fp8_event is None or int(rec["global_tokens_seen"]) < fp8_event["global_tokens"]:
+                fp8_event = {"global_tokens": int(rec["global_tokens_seen"]), "step": rec.get("step"),
+                             "decay_frac": rec.get("decay_frac"), "modules": rec.get("modules"),
+                             "source": "metrics.jsonl ocp_fp8_decay_to_bf16"}
     cloud: list[list[float]] = []
     for rec in _read_jsonl(run_dir / "cloud_relay" / "cloud_metrics.jsonl"):
         if rec.get("event") == "train" and rec.get("tokens") and isinstance(rec.get("lr_mult"), (int, float)):
@@ -731,26 +783,24 @@ def schedule_overlay(run_dir: Path, *, max_points: int = 400) -> dict[str, Any]:
     mc = last_rc.get("model_config")
     run_facts = {
         "run_id": last.get("run_id"),
+        "local_run_ids": sorted({str(r["run_id"]) for r in run_starts if r.get("run_id")}),
         "seq_len": last_rc.get("seq_len"),
         "model_config": {k: mc.get(k) for k in MODEL_CONFIG_KEYS if k in mc} if isinstance(mc, dict) else None,
     }
+    common = {"recorded": recorded, "handoff": read_handoff(run_dir), "fp8_event": fp8_event,
+              "_all": {"local": local, "cloud": cloud}, "_run": run_facts}
     if cfg is None:
-        return {"status": "not_recorded", "reason": "metrics.jsonl has no run_start record with a token-keyed schedule",
-                "recorded": recorded, "_all": {"local": local, "cloud": cloud}, "_run": run_facts}
-    total, warm, stable = cfg["total_tokens"], cfg["warmup_tokens"], cfg["stable_end_tokens"]
-    xs = sorted({0, warm, stable, total, *[int(warm * i / 8) for i in range(9)],
-                 *[int(stable + (total - stable) * i / 8) for i in range(9)]})
-    curve = [[x, _r(lr_mult_at(min(x, total), cfg), 6)] for x in xs]
-    return {
-        "status": "ok",
-        "kind": "structural curve, measured points",
-        "config": cfg,
-        "config_source": f"metrics.jsonl run_start {run_starts[-1].get('run_id')} ({len(run_starts)} run_start records)",
-        "curve": curve,
-        "recorded": recorded,
-        "_all": {"local": local, "cloud": cloud},
-        "_run": run_facts,
-    }
+        return dict(common, status="not_recorded",
+                    reason="metrics.jsonl has no run_start record with a token-keyed schedule")
+    return dict(
+        common,
+        status="ok",
+        kind="structural curve, measured points",
+        label="local run_start schedule",
+        config=cfg,
+        config_source=f"metrics.jsonl run_start {run_starts[-1].get('run_id')} ({len(run_starts)} run_start records)",
+        curve=_curve(cfg),
+    )
 
 
 def lr_at_tokens(points: list[list[float]], tokens: int, *, max_gap: int) -> dict[str, Any] | None:
@@ -766,25 +816,140 @@ def lr_at_tokens(points: list[list[float]], tokens: int, *, max_gap: int) -> dic
     return {"lr_mult": best[1], "at_tokens": int(best[0]), "gap_tokens": int(tokens - best[0])}
 
 
-def precision_regime(global_tokens: int, cfg: dict[str, Any] | None) -> dict[str, Any]:
-    """FP8 or BF16 for a snapshot, from the configured switch point (structural)."""
+def precision_regime(global_tokens: int, cfg: dict[str, Any] | None, *, event: dict[str, Any] | None = None,
+                     origin: int = 0) -> dict[str, Any]:
+    """FP8 or BF16 for a snapshot of the run ``cfg`` describes.
+
+    A logged ``ocp_fp8_decay_to_bf16`` record (``event``) wins: it is where the trainer really switched
+    (measured). Otherwise the configured switch point decides (structural). ``origin`` is the global-token
+    position of the run's own token 0 (the hand-off, for a cloud relay run); switch points are reported in
+    global tokens.
+    """
+    if event is not None and isinstance(event.get("global_tokens"), int):
+        at = int(event["global_tokens"])
+        after = int(global_tokens) >= at
+        fp8 = (cfg or {}).get("fp8") or {}
+        return {"status": "ok", "kind": "measured", "regime": "bf16" if after else "fp8",
+                "reason": f"{'at or after' if after else 'before'} the logged FP8 -> BF16 switch at {at:,} tokens "
+                          f"({event.get('source') or 'ocp_fp8_decay_to_bf16 record'})",
+                "recipe": fp8.get("recipe"), "switch_tokens": at, "switch_source": "logged event"}
     if cfg is None:
         return _not_recorded("no run_start record: the precision configuration of the run is unknown")
     fp8 = cfg["fp8"]
+    switch = None if fp8["switch_tokens"] is None else int(origin) + int(fp8["switch_tokens"])
     if not fp8["ocp_fp8_linear"]:
         regime = "bf16"
         why = "run_config has ocp_fp8_linear = false"
-    elif fp8["switch_tokens"] is None:
+    elif switch is None:
         regime = "fp8"
         why = "FP8 linears with no scheduled switch (fp8_decay_to_bf16_frac = 0)"
-    elif int(global_tokens) >= int(fp8["switch_tokens"]):
+    elif int(global_tokens) >= switch:
         regime = "bf16"
-        why = f"at or after the configured switch at {fp8['switch_tokens']:,} tokens"
+        why = f"at or after the configured switch at {switch:,} tokens (no switch record was logged)"
     else:
         regime = "fp8"
-        why = f"before the configured switch at {fp8['switch_tokens']:,} tokens"
+        why = f"before the configured switch at {switch:,} tokens"
     return {"status": "ok", "kind": "structural", "regime": regime, "reason": why, "recipe": fp8["recipe"],
-            "switch_tokens": fp8["switch_tokens"]}
+            "switch_tokens": switch, "switch_source": "config"}
+
+
+# --- which run a snapshot belongs to: the local run, or the cloud relay (a separate train_lm run) --------
+CLOUD_NOT_RECORDED = "not recorded (cloud relay runs its own schedule)"
+
+
+def cloud_state_origin(entry: dict[str, Any], state_run: dict[str, Any] | None, sched: dict[str, Any]) -> int | None:
+    """Global-token position of a cloud relay state's own token 0, or None when the state is not a relay state.
+
+    A relay state was written by a run that is not one of the local ``run_start`` runs, and its token counter
+    starts at the hand-off: ``snapshot global_tokens - tokens_seen`` equals the hand-off's ``global_tokens``.
+    """
+    handoff = sched.get("handoff") or {}
+    if not state_run or not handoff or not isinstance(state_run.get("tokens_seen"), int):
+        return None
+    if state_run.get("run_id") in set((sched.get("_run") or {}).get("local_run_ids") or []):
+        return None
+    origin = int(entry.get("global_tokens") or 0) - int(state_run["tokens_seen"])
+    return origin if origin == int(handoff["global_tokens"]) else None
+
+
+def snapshot_side(entry: dict[str, Any], state_run: dict[str, Any] | None, sched: dict[str, Any]) -> tuple[str, str]:
+    """``("local" | "cloud", why)``: which run trained a snapshot.
+
+    Cloud: its training state is a relay state, or it was pulled from the relay's checkpoints (``hf_cloud``), or
+    it is an export from after the hand-off. A ``live_pt`` checkpoint is a file of the local run directory and
+    the export at the hand-off itself is the local run's last state, so both stay local.
+    """
+    handoff = sched.get("handoff") or {}
+    tokens = int(entry.get("global_tokens") or 0)
+    if cloud_state_origin(entry, state_run, sched) is not None:
+        return "cloud", "its training state counts tokens from the hand-off"
+    if entry.get("kind") == "hf_cloud":
+        return "cloud", "pulled from the cloud relay's checkpoints"
+    if handoff and entry.get("kind") == "export" and tokens > int(handoff["global_tokens"]):
+        return "cloud", f"exported after the hand-off at {int(handoff['global_tokens']):,} tokens"
+    return "local", "trained by the local run"
+
+
+def cloud_schedule(entries: list[dict[str, Any]], states: dict[str, dict[str, Any]], sched: dict[str, Any]) -> dict[str, Any]:
+    """The cloud relay's own schedule, from the ``extra.run_config`` of a supplied relay training state.
+
+    ``states`` maps snapshot id to the ``state_run`` block of its overlay sidecar. The latest relay state is
+    used; ``differing_snapshots`` lists relay states whose recorded schedule is not the same. Without a relay
+    state the relay's config is not in any file the viewer reads, and this says so.
+    """
+    cands = []
+    for entry in entries:
+        sr = states.get(str(entry.get("id")))
+        origin = cloud_state_origin(entry, sr, sched)
+        if origin is not None and isinstance(sr.get("schedule"), dict):
+            cands.append((int(entry.get("global_tokens") or 0), str(entry["id"]), sr, origin))
+    if not cands:
+        return _not_recorded(
+            f"{CLOUD_NOT_RECORDED}: no cloud training state has been supplied (--train-state), and the relay log "
+            "records the multiplier only, not the configuration")
+    cands.sort(key=lambda c: (c[0], c[1]))
+    _, sid, sr, origin = cands[-1]
+    cfg = sr["schedule"]
+    return {
+        "status": "ok",
+        "kind": "structural curve from a recorded config",
+        "label": "cloud relay schedule",
+        "config": cfg,
+        "origin_tokens": origin,
+        "end_tokens": origin + int(cfg["total_tokens"]),
+        "config_source": f"extra.run_config of the training state of {sid} (run {sr.get('run_id')})",
+        "source_snapshot": sid,
+        "from_snapshots": [c[1] for c in cands],
+        "differing_snapshots": sorted({c[1] for c in cands if c[2]["schedule"] != cfg}),
+        "curve": _curve(cfg, origin),
+    }
+
+
+def snapshot_precision(entry: dict[str, Any], state_run: dict[str, Any] | None, sched: dict[str, Any],
+                       cloud: dict[str, Any]) -> dict[str, Any]:
+    """Precision regime of one snapshot from the config of the run that trained it (never the other run's)."""
+    tokens = int(entry.get("global_tokens") or 0)
+    side, why = snapshot_side(entry, state_run, sched)
+    if side == "local":
+        out = precision_regime(tokens, sched.get("config"), event=sched.get("fp8_event"))
+        return dict(out, side="local", side_reason=why, config_source="local run_start record")
+    origin = cloud_state_origin(entry, state_run, sched)
+    if origin is not None and isinstance(state_run.get("schedule"), dict):
+        out = precision_regime(tokens, state_run["schedule"], origin=origin)
+        return dict(out, side="cloud", side_reason=why,
+                    config_source=f"this snapshot's training state (run {state_run.get('run_id')})")
+    out = _not_recorded(CLOUD_NOT_RECORDED, side="cloud", side_reason=why)
+    if cloud.get("status") == "ok":
+        hint = precision_regime(tokens, cloud["config"], origin=int(cloud["origin_tokens"]))
+        out["relay"] = {"regime": hint["regime"], "reason": hint["reason"], "switch_tokens": hint["switch_tokens"],
+                        "recipe": hint["recipe"], "config_source": cloud["config_source"]}
+        out["assume"] = (
+            f"The relay state of {cloud['source_snapshot']} records this configuration. It applies here only if "
+            "this snapshot comes from the same relay run; nothing stored with this snapshot confirms that.")
+    else:
+        out["assume"] = ("Do not assume the local run's FP8 -> BF16 switch: it belongs to the local run_start "
+                         "config, and the cloud relay was started with its own arguments.")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -864,7 +1029,9 @@ def match_receipt(entry: dict[str, Any], sidecar: dict[str, Any] | None, receipt
     SHA-256: the snapshot's ``identity.weight_sha256`` (HF cloud snapshots) or the ``weights_sha256`` recorded
     in its overlay sidecar (hash of the weight file the overlay was extracted from) equals one of the receipt's
     ``checkpoint.weights_sha256`` values. Label: the receipt's ``checkpoint.label`` equals the snapshot's
-    ``tag`` (the export directory name). A label match is weaker and is reported as such.
+    ``tag`` (the export directory name). A label match is weaker and is reported as such; it is refused when
+    the receipt's ``training_progress`` step or global tokens differ from the snapshot's (``progress_checked``
+    lists the fields that were compared, and is empty when the receipt records no progress).
     """
     if not receipts:
         return {"status": "no_receipts", "reason": "no quality-baseline receipt has been supplied (--baseline-dir)"}
@@ -877,11 +1044,22 @@ def match_receipt(entry: dict[str, Any], sidecar: dict[str, Any] | None, receipt
         if shas & set(rec.get("weights_sha256") or []):
             return {"status": "ok", "kind": "measured", "matched_by": "sha256", "receipt": rec}
     tag = str(entry.get("tag") or "")
+    conflict = None
     for rec in receipts:
-        if tag and rec.get("label") == tag:
-            return {"status": "ok", "kind": "measured", "matched_by": "label", "receipt": rec}
-    return {"status": "no_receipt_for_snapshot",
-            "reason": f"{len(receipts)} receipt(s) loaded, none matches this snapshot's weights SHA-256 or label"}
+        if not tag or rec.get("label") != tag:
+            continue
+        both = [name for name in ("global_tokens", "step")
+                if isinstance(rec.get(name), int) and isinstance(entry.get(name), int)]
+        differ = [name for name in both if int(rec[name]) != int(entry[name])]
+        if differ:
+            conflict = (f"receipt {rec.get('file')} has this snapshot's label but a different "
+                        + " and ".join(f"{name} ({rec[name]:,} vs {int(entry[name]):,})" for name in differ))
+            continue
+        return {"status": "ok", "kind": "measured", "matched_by": "label", "progress_checked": both, "receipt": rec}
+    reason = f"{len(receipts)} receipt(s) loaded, none matches this snapshot's weights SHA-256 or label"
+    if conflict:
+        reason += f"; {conflict}, so it was not used"
+    return {"status": "no_receipt_for_snapshot", "reason": reason}
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -948,10 +1126,30 @@ def find_snapshots_for_state(ckpt: dict[str, Any], entries: list[dict[str, Any]]
     return [], None
 
 
+_STATE_MATCH: dict[tuple, tuple[list[str], str | None]] = {}
+
+
+def _sidecar_inputs(doc: dict[str, Any] | None) -> dict[str, bool]:
+    """Which inputs an existing sidecar was built with (derived from its blocks when it predates ``inputs``)."""
+    if not isinstance(doc, dict):
+        return {"weights": False, "histogram": False, "state": False}
+    got = doc.get("inputs")
+    if isinstance(got, dict):
+        return {k: bool(got.get(k)) for k in ("weights", "histogram", "state")}
+    ut_reason = str((doc.get("undertrained") or {}).get("reason") or "")
+    return {
+        "weights": "no longer on disk" not in ut_reason,
+        "histogram": (doc.get("undertrained") or {}).get("status") == "ok",
+        "state": (doc.get("optimizer") or {}).get("status") not in (None, "not_recorded"),
+    }
+
+
 def sync_overlays(
     run_dir: Path,
     *,
     out_dir: Path | None = None,
+    snapshot_dir: Path | None = None,
+    overlay_dir: Path | None = None,
     tok_dir: Path | None = None,
     histogram_path: Path | None = None,
     fim_rate: float = 0.0,
@@ -962,27 +1160,31 @@ def sync_overlays(
     hash_weights: bool = True,
     log=print,
 ) -> dict[str, Any]:
-    """Write the overlay sidecar of every snapshot whose checkpoint is on disk (and whose sidecar is missing).
+    """Write the overlay sidecar of every snapshot whose checkpoint is on disk.
 
-    ``run_dir`` is where checkpoints are *read* (never written); sidecars go to ``<out_dir>/overlays`` and the
-    snapshot list is ``<out_dir>/snapshots/index.json`` (``out_dir`` defaults to ``<run_dir>/neural_map``).
+    ``run_dir`` is where checkpoints are *read* (never written). The snapshot list is
+    ``<snapshot_dir>/index.json`` and sidecars go to ``overlay_dir``; by default those are
+    ``<out_dir>/snapshots`` and ``<out_dir>/overlays`` with ``out_dir = <run_dir>/neural_map``.
     ``train_states`` is a list of ``(snapshot id or None, path)``; an entry without an id is matched by step or
-    by hand-off tokens. A live ``state.step*.pt`` checkpoint is its own training state.
+    by hand-off tokens (the file is opened once for that and the answer is remembered for as long as the file
+    and the snapshot list do not change). A live ``state.step*.pt`` checkpoint is its own training state.
+
+    A sidecar is written when it is missing, with ``force``, or when an input it was built without is now
+    available: a token histogram, a training state, or the weight file. Nothing is loaded when no sidecar needs
+    writing, so the server's watcher can call this on every tick.
     """
     import extractor  # noqa: PLC0415
     import torch  # noqa: PLC0415
 
     run_dir = Path(run_dir).resolve()
     nm_dir = Path(out_dir).resolve() if out_dir is not None else run_dir / "neural_map"
-    snap_dir = nm_dir / "snapshots"
-    ov_dir = nm_dir / "overlays"
+    snap_dir = Path(snapshot_dir).resolve() if snapshot_dir is not None else nm_dir / "snapshots"
+    ov_dir = Path(overlay_dir).resolve() if overlay_dir is not None else snap_dir.parent / "overlays"
     idx_path = snap_dir / "index.json"
     if not idx_path.is_file():
         return {"written": [], "error": "no snapshots/index.json"}
     entries = json.loads(idx_path.read_text(encoding="utf-8")).get("snapshots") or []
-    ov_dir.mkdir(parents=True, exist_ok=True)
     sources = {s["id"]: s for s in extractor.discover_sources(run_dir)}
-
     handoff = None
     hp = run_dir / "cloud_relay" / "handoff_receipt.json"
     if hp.is_file():
@@ -990,52 +1192,85 @@ def sync_overlays(
             handoff = json.loads(hp.read_text(encoding="utf-8"))
         except ValueError:
             handoff = None
+    have_histogram = histogram_path is not None and Path(histogram_path).is_file()
 
-    histogram = None
-    hist_info: dict[str, Any] | None = None
-    if histogram_path is not None and Path(histogram_path).is_file():
-        histogram = np.load(str(histogram_path), allow_pickle=False)
-        hist_info = {"file": Path(histogram_path).name, "parent": Path(histogram_path).parent.name,
-                     "sha256": _sha256_file(Path(histogram_path)), "total_tokens": int(np.asarray(histogram).sum())}
-    basis_path = nm_dir / "semantic_basis.npy"
-    basis = np.load(basis_path).astype(np.float32) if basis_path.is_file() else None
-    emb_tokens = extractor.select_embedding_tokens(Path(tok_dir)) if tok_dir is not None else None
-
-    # Resolve supplied training states to snapshot ids (each is opened once here only when it has no id).
+    # Resolve supplied training states to snapshot ids. A state without an id has to be opened to read its
+    # step and token count; that is done once per (file, snapshot list) and cached.
     state_for: dict[str, tuple[Path, str]] = {}
+    index_key = tuple((str(e.get("id")), e.get("step"), e.get("global_tokens")) for e in entries)
     for sid, path in train_states or []:
         path = Path(path)
         if sid is not None:
             state_for[sid] = (path, "explicit")
             continue
-        ck = torch.load(str(path), map_location="cpu", mmap=True, weights_only=True)
-        ids, how = find_snapshots_for_state(ck, entries, handoff)
-        del ck
-        gc.collect()
-        if not ids:
-            log(f"[overlays] {path.name}: no snapshot matches this training state; skipped")
+        try:
+            st = path.stat()
+        except OSError:
+            log(f"[overlays] {path.name}: training state not found; skipped")
+            continue
+        key = (str(path), st.st_mtime_ns, st.st_size, index_key, json.dumps(handoff, sort_keys=True))
+        if key not in _STATE_MATCH:
+            ck = torch.load(str(path), map_location="cpu", mmap=True, weights_only=True)
+            _STATE_MATCH[key] = find_snapshots_for_state(ck, entries, handoff)
+            del ck
+            gc.collect()
+            if not _STATE_MATCH[key][0]:
+                log(f"[overlays] {path.name}: no snapshot matches this training state; skipped")
+        ids, how = _STATE_MATCH[key]
         for found in ids:
             state_for.setdefault(found, (path, str(how)))
 
-    written: list[str] = []
+    # What needs writing (cheap: only sidecar JSON is read here).
+    todo: list[tuple[dict[str, Any], dict[str, Any] | None, Path | None, str | None, dict[str, Any] | None]] = []
     for entry in entries:
         sid = str(entry.get("id") or "")
         if not _SAFE_ID_RE.fullmatch(sid) or (only and sid not in only):
             continue
-        jpath = ov_dir / f"{sid}.json"
         src = sources.get(sid)
         has_weights = src is not None and Path(src["path"]).is_file()
         state_path, state_how = state_for.get(sid, (None, None))
         if state_path is None and has_weights and Path(src["path"]).suffix == ".pt":
             state_path, state_how = Path(src["path"]), "checkpoint file"
-        if jpath.is_file() and not force:
-            continue
         if not has_weights and state_path is None:
             continue
+        jpath = ov_dir / f"{sid}.json"
+        old: dict[str, Any] | None = None
+        if jpath.is_file():
+            try:
+                old = json.loads(jpath.read_text(encoding="utf-8"))
+            except ValueError:
+                old = None
+            prev = _sidecar_inputs(old)
+            gained = ((has_weights and have_histogram and not prev["histogram"])
+                      or (state_path is not None and not prev["state"])
+                      or (has_weights and not prev["weights"]))
+            if old is not None and not force and not gained:
+                continue
+        todo.append((entry, src if has_weights else None, state_path, state_how, old))
+    if not todo:
+        return {"written": [], "overlay_dir": str(ov_dir)}
+
+    ov_dir.mkdir(parents=True, exist_ok=True)
+    histogram = None
+    hist_info: dict[str, Any] | None = None
+    if have_histogram:
+        histogram = np.load(str(histogram_path), allow_pickle=False)
+        hist_info = {"file": Path(histogram_path).name, "parent": Path(histogram_path).parent.name,
+                     "sha256": _sha256_file(Path(histogram_path)), "total_tokens": int(np.asarray(histogram).sum())}
+    basis_path = snap_dir.parent / "semantic_basis.npy"
+    basis = np.load(basis_path).astype(np.float32) if basis_path.is_file() else None
+    emb_tokens = extractor.select_embedding_tokens(Path(tok_dir)) if tok_dir is not None else None
+
+    written: list[str] = []
+    for entry, src, state_path, state_how, old in todo:
+        sid = str(entry["id"])
+        has_weights = src is not None
         t0 = time.perf_counter()
         doc: dict[str, Any] = {
             "schema": OVERLAY_SCHEMA, "id": sid, "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "weights_sha256": None,
+            "inputs": {"weights": has_weights, "histogram": bool(has_weights and histogram is not None),
+                       "state": state_path is not None},
         }
         snap_doc: dict[str, Any] = {}
         try:
@@ -1043,17 +1278,15 @@ def sync_overlays(
         except (OSError, ValueError):
             pass
 
-        # --- under-trained tokens ---
-        if not has_weights:
-            doc["undertrained"] = _not_recorded("the checkpoint weights of this snapshot are no longer on disk")
-        elif histogram is None:
-            doc["undertrained"] = _not_recorded("no token histogram was supplied (--token-histogram)")
-        elif basis is None or emb_tokens is None:
-            doc["undertrained"] = _not_recorded("semantic_basis.npy or the tokenizer directory is missing")
-        else:
+        # --- weight file identity (used to match benchmark receipts; does not need the histogram) ---
+        if has_weights:
             wpath = Path(src["path"])
-            if hash_weights and wpath.suffix == ".safetensors":
-                doc["weights_sha256"] = _sha256_file(wpath)
+            if wpath.suffix == ".safetensors":
+                old_sha = (old or {}).get("weights_sha256")
+                if hash_weights:
+                    doc["weights_sha256"] = _sha256_file(wpath)
+                elif isinstance(old_sha, str):
+                    doc["weights_sha256"] = old_sha
                 cfg_path = wpath.parent / "config.json"
                 if cfg_path.is_file() and not (ov_dir / "model_config.json").is_file():
                     try:
@@ -1063,7 +1296,22 @@ def sync_overlays(
                             {"source": f"{src['tag']} config.json", "config": kept}, indent=1).encode("utf-8"))
                     except ValueError:
                         pass
-            with extractor.CheckpointReader(wpath) as rdr:
+        elif isinstance((old or {}).get("weights_sha256"), str):
+            doc["weights_sha256"] = old["weights_sha256"]
+
+        # --- under-trained tokens ---
+        old_ut = (old or {}).get("undertrained")
+        if not has_weights:
+            # the weights are gone: keep a scan made while they were here
+            doc["undertrained"] = (old_ut if isinstance(old_ut, dict) and old_ut.get("status") == "ok"
+                                   else _not_recorded("the checkpoint weights of this snapshot are no longer on disk"))
+            doc["inputs"]["histogram"] = isinstance(old_ut, dict) and old_ut.get("status") == "ok"
+        elif histogram is None:
+            doc["undertrained"] = _not_recorded("no token histogram was supplied (--token-histogram)")
+        elif basis is None or emb_tokens is None:
+            doc["undertrained"] = _not_recorded("semantic_basis.npy or the tokenizer directory is missing")
+        else:
+            with extractor.CheckpointReader(Path(src["path"])) as rdr:
                 emb = rdr.get("model.embed_tokens.weight")
                 tids = torch.tensor([t["id"] for t in emb_tokens], dtype=torch.long)
                 # Same scale as extract_snapshot: 95th percentile of |coords| over the base's token selection.
@@ -1080,10 +1328,11 @@ def sync_overlays(
                 ut["markers_on_base_selection"] = sum(1 for m in ut["markers"] if m["id"] in base_ids)
             doc["undertrained"] = ut
 
-        # --- optimizer state + FP8 facts of the state ---
+        # --- optimizer state + what the state records about its run ---
         if state_path is None:
             doc["optimizer"] = _not_recorded("no optimizer state for this snapshot (HF weights only, no training state supplied)")
             doc["fp8_state"] = _not_recorded("no training state for this snapshot")
+            doc["state_run"] = _not_recorded("no training state for this snapshot")
         else:
             ck = torch.load(str(state_path), map_location="cpu", mmap=True, weights_only=True)
             try:
@@ -1092,6 +1341,7 @@ def sync_overlays(
                     doc["optimizer"] = {"status": "state_mismatch", "check": check,
                                         "reason": "the supplied training state's weights do not match this snapshot"}
                     doc["fp8_state"] = _not_recorded("the supplied training state does not match this snapshot")
+                    doc["state_run"] = _not_recorded("the supplied training state does not match this snapshot")
                 else:
                     summary, neuron = optimizer_overlay(ck)
                     summary["state_file"] = Path(state_path).name
@@ -1106,11 +1356,12 @@ def sync_overlays(
                     facts["status"] = "ok"
                     facts["kind"] = "measured"
                     doc["fp8_state"] = facts
+                    doc["state_run"] = state_run_facts(ck)
             finally:
                 del ck
                 gc.collect()
         doc["extract_wall_s"] = round(time.perf_counter() - t0, 2)
-        _atomic_write(jpath, json.dumps(doc, separators=(",", ":")).encode("utf-8"))
+        _atomic_write(ov_dir / f"{sid}.json", json.dumps(doc, separators=(",", ":")).encode("utf-8"))
         written.append(sid)
         ut = doc["undertrained"]
         log(f"[overlays] {sid}: undertrained={ut.get('never_trained_count', ut.get('status'))} "
@@ -1163,18 +1414,55 @@ def _receipts_cached(baseline_dir: Path | None) -> list[dict[str, Any]]:
     return _cached(f"receipts:{baseline_dir}", _stamp(*files), lambda: load_receipts(baseline_dir))
 
 
-def _read_index(run_dir: Path) -> list[dict[str, Any]]:
+def nm_dirs(run_dir: Path, snapshot_dir: Path | None = None, overlay_dir: Path | None = None) -> tuple[Path, Path]:
+    """``(snapshot dir, overlay dir)``: ``<run_dir>/neural_map/snapshots`` and the ``overlays`` directory beside
+    the snapshot directory, unless given."""
+    snap = Path(snapshot_dir) if snapshot_dir is not None else Path(run_dir) / "neural_map" / "snapshots"
+    return snap, (Path(overlay_dir) if overlay_dir is not None else snap.parent / "overlays")
+
+
+def _read_index(snapshot_dir: Path) -> list[dict[str, Any]]:
     try:
-        doc = json.loads((Path(run_dir) / "neural_map" / "snapshots" / "index.json").read_text(encoding="utf-8"))
+        doc = json.loads((Path(snapshot_dir) / "index.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     return [e for e in (doc.get("snapshots") or []) if isinstance(e, dict)]
 
 
-def logged_lr(entry: dict[str, Any], sched: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
+def _sidecar_facts_cached(overlay_dir: Path, ids: list[str]) -> dict[str, Any]:
+    """What the sidecars of ``ids`` hold: ``states`` (``{snapshot id: state_run block}``) and ``available``
+    (ids, in snapshot order, that have an optimizer summary / an under-trained scan)."""
+    paths = [Path(overlay_dir) / f"{sid}.json" for sid in ids if _SAFE_ID_RE.fullmatch(sid)]
+
+    def build() -> dict[str, Any]:
+        states: dict[str, dict[str, Any]] = {}
+        available: dict[str, list[str]] = {"optimizer": [], "undertrained": []}
+        for path in paths:
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            sr = doc.get("state_run")
+            if isinstance(sr, dict) and sr.get("status") == "ok":
+                states[path.stem] = sr
+            for name in available:
+                if isinstance(doc.get(name), dict) and doc[name].get("status") == "ok":
+                    available[name].append(path.stem)
+        return {"states": states, "available": available}
+
+    return _cached(f"sidecars:{overlay_dir}", _stamp(*paths), build)
+
+
+def _state_runs_cached(overlay_dir: Path, ids: list[str]) -> dict[str, dict[str, Any]]:
+    return _sidecar_facts_cached(overlay_dir, ids)["states"]
+
+
+def logged_lr(entry: dict[str, Any], sched: dict[str, Any], side: str | None = None) -> tuple[dict[str, Any] | None, int]:
     """The ``lr_mult`` record at or just before a snapshot, and the largest gap that still counts as "at" it.
 
-    Cloud snapshots are looked up in the cloud relay log and local ones in ``metrics.jsonl``; an export on
+    Cloud-side snapshots are looked up in the cloud relay log and local ones in ``metrics.jsonl``; an export on
     either side of the hand-off falls back to the other log. The gap limit is ``LR_MAX_GAP_TOKENS`` or 1% of
     the run, whichever is smaller.
     """
@@ -1184,7 +1472,7 @@ def logged_lr(entry: dict[str, Any], sched: dict[str, Any]) -> tuple[dict[str, A
     max_gap = LR_MAX_GAP_TOKENS
     if cfg is not None:
         max_gap = min(max_gap, max(int(cfg["unit_tokens"]), int(cfg["total_tokens"]) // 100))
-    cloud_first = entry.get("kind") == "hf_cloud"
+    cloud_first = side == "cloud" if side is not None else entry.get("kind") == "hf_cloud"
     order = ("cloud", "local") if cloud_first else ("local", "cloud")
     for name in order:
         rec = lr_at_tokens(pts.get(name) or [], tokens, max_gap=max_gap)
@@ -1193,28 +1481,40 @@ def logged_lr(entry: dict[str, Any], sched: dict[str, Any]) -> tuple[dict[str, A
     return None, max_gap
 
 
-def run_overlay(run_dir: Path, *, tok_dir: Path | None, baseline_dir: Path | None) -> dict[str, Any]:
-    """Run-level overlay document: RoPE spectrum, document mask, schedule, FP8 facts, receipt count.
+def run_overlay(run_dir: Path, *, tok_dir: Path | None, baseline_dir: Path | None,
+                snapshot_dir: Path | None = None, overlay_dir: Path | None = None) -> dict[str, Any]:
+    """Run-level overlay document: RoPE spectrum, document mask, schedules, FP8 facts, receipt count.
 
     The model config is the trainer's own (``run_config.model_config`` of the last ``run_start`` record), else a
     checkpoint ``config.json`` (``load_model_config``). When both exist and disagree on ``intra_doc_mask`` the
     mask block says so in ``checkpoint_config_note``: the run_start record is what training used.
+    ``schedule`` is the local run's; ``schedule.cloud`` is the cloud relay's own schedule, or says it is not
+    recorded. Each entry of ``schedule.snapshots`` carries the side it belongs to and its precision regime.
     """
     run_dir = Path(run_dir)
-    ov_dir = run_dir / "neural_map" / "overlays"
+    snap_dir, ov_dir = nm_dirs(run_dir, snapshot_dir, overlay_dir)
     full = _schedule_cached(run_dir)
+    entries = _read_index(snap_dir)
+    states = _state_runs_cached(ov_dir, [str(e.get("id")) for e in entries])
+    cloud = cloud_schedule(entries, states, full)
     sched = dict(full)
     sched.pop("_all", None)
     run_facts = sched.pop("_run", None) or {}
     snaps: list[dict[str, Any]] = []
-    for entry in _read_index(run_dir):
-        rec, _ = logged_lr(entry, full)
+    for entry in entries:
+        sr = states.get(str(entry.get("id")))
+        side, _ = snapshot_side(entry, sr, full)
+        rec, _ = logged_lr(entry, full, side)
+        prec = snapshot_precision(entry, sr, full, cloud)
         snaps.append({
-            "id": entry.get("id"), "label": entry.get("label"), "kind": entry.get("kind"),
+            "id": entry.get("id"), "label": entry.get("label"), "kind": entry.get("kind"), "side": side,
             "global_tokens": int(entry.get("global_tokens") or 0),
             "lr_mult": rec["lr_mult"] if rec else None, "at_tokens": rec["at_tokens"] if rec else None,
+            "regime": prec.get("regime"), "relay_regime": (prec.get("relay") or {}).get("regime"),
+            "has_state": sr is not None,
         })
     sched["snapshots"] = snaps
+    sched["cloud"] = cloud
     ckpt_config, ckpt_source = load_model_config(run_dir, ov_dir)
     trained = run_facts.get("model_config")
     if isinstance(trained, dict) and trained.get("rope_theta") is not None and trained.get("head_dim") is not None:
@@ -1237,23 +1537,36 @@ def run_overlay(run_dir: Path, *, tok_dir: Path | None, baseline_dir: Path | Non
     receipts = _receipts_cached(baseline_dir)
     return {
         "schema": RUN_OVERLAY_SCHEMA,
+        "available": _sidecar_facts_cached(ov_dir, [str(e.get("id")) for e in entries])["available"],
         "rope": structural["rope"],
         "mask": mask,
         "schedule": sched,
-        "fp8": dict(FP8_STRUCTURAL, configured=cfg.get("fp8")),
+        "fp8": dict(
+            FP8_STRUCTURAL,
+            configured=cfg.get("fp8"),
+            configured_source="local run_start record" if cfg else None,
+            cloud_configured=(cloud["config"]["fp8"] if cloud.get("status") == "ok" else None),
+            cloud_source=cloud.get("config_source"),
+            cloud_origin_tokens=cloud.get("origin_tokens"),
+            event=full.get("fp8_event"),
+        ),
         "benchmark": {"baseline_dir_configured": baseline_dir is not None, "receipts": len(receipts),
-                      "matching": "weights SHA-256 first, else checkpoint label = snapshot tag"},
+                      "matching": "weights SHA-256 first, else checkpoint label = snapshot tag with the same step and tokens"},
     }
 
 
-def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None) -> dict[str, Any] | None:
+def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None,
+                     snapshot_dir: Path | None = None, overlay_dir: Path | None = None) -> dict[str, Any] | None:
+    """Per-snapshot overlay document. Schedule and FP8 facts come from the run that trained the snapshot: the
+    local run_start record for a local snapshot, the relay's own config for a cloud one (or "not recorded")."""
     run_dir = Path(run_dir)
-    nm_dir = run_dir / "neural_map"
-    entry = next((e for e in _read_index(run_dir) if e.get("id") == snap_id), None)
+    snap_dir, ov_dir = nm_dirs(run_dir, snapshot_dir, overlay_dir)
+    entries = _read_index(snap_dir)
+    entry = next((e for e in entries if e.get("id") == snap_id), None)
     if entry is None:
         return None
     sidecar: dict[str, Any] | None = None
-    spath = nm_dir / "overlays" / f"{snap_id}.json"
+    spath = ov_dir / f"{snap_id}.json"
     if spath.is_file():
         try:
             sidecar = json.loads(spath.read_text(encoding="utf-8"))
@@ -1268,10 +1581,26 @@ def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None) 
         "fp8_state": (sidecar or {}).get("fp8_state") or _not_recorded("no training state for this snapshot"),
     }
     sched = _schedule_cached(run_dir)
-    cfg = sched.get("config")
+    states = _state_runs_cached(ov_dir, [str(e.get("id")) for e in entries])
+    state_run = states.get(snap_id)
+    cloud = cloud_schedule(entries, states, sched)
+    side, side_why = snapshot_side(entry, state_run, sched)
     tokens = int(entry.get("global_tokens") or 0)
-    out["precision"] = precision_regime(tokens, cfg)
-    rec, max_gap = logged_lr(entry, sched)
+    out["side"] = {"side": side, "reason": side_why, "handoff": sched.get("handoff")}
+    out["precision"] = snapshot_precision(entry, state_run, sched, cloud)
+
+    # The schedule this snapshot was trained under, and where its own token 0 sits.
+    own_origin = cloud_state_origin(entry, state_run, sched)
+    if side == "local":
+        cfg, origin, cfg_source = sched.get("config"), 0, "local run_start record"
+    elif own_origin is not None and isinstance(state_run.get("schedule"), dict):
+        cfg, origin, cfg_source = state_run["schedule"], own_origin, "this snapshot's training state"
+    elif cloud.get("status") == "ok":
+        cfg, origin = cloud["config"], int(cloud["origin_tokens"])
+        cfg_source = f"relay state of {cloud['source_snapshot']} (not this snapshot's own state)"
+    else:
+        cfg, origin, cfg_source = None, 0, None
+    rec, max_gap = logged_lr(entry, sched, side)
     lr: dict[str, Any]
     if rec is None:
         lr = _not_recorded(f"no lr_mult record within {max_gap:,} tokens before this snapshot")
@@ -1282,16 +1611,23 @@ def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None) 
             if isinstance(base.get(name), (int, float)):
                 lr[f"{name}_lr"] = _sig(base[name] * rec["lr_mult"], 6)
     if cfg is not None:
-        lr["scheduled_lr_mult"] = _r(lr_mult_at(min(tokens, cfg["total_tokens"]), cfg), 6)
+        lr["scheduled_lr_mult"] = _r(lr_mult_at(min(max(0, tokens - origin), cfg["total_tokens"]), cfg), 6)
+        lr["config_source"] = cfg_source
+    elif side == "cloud":
+        lr["config_note"] = f"peak LR and scheduled value {CLOUD_NOT_RECORDED}"
     out["lr"] = lr
     out["global_tokens"] = tokens
     out["benchmark"] = match_receipt(entry, sidecar, _receipts_cached(baseline_dir))
     return out
 
 
-def handle_get(path: str, *, run_dir: Path, tok_dir: Path | None = None,
-               baseline_dir: Path | None = None) -> tuple[int, str, bytes] | None:
-    """Answer an overlay GET route: ``(status, content type, body)``, or None when the path is not ours."""
+def handle_get(path: str, *, run_dir: Path, tok_dir: Path | None = None, baseline_dir: Path | None = None,
+               snapshot_dir: Path | None = None, overlay_dir: Path | None = None) -> tuple[int, str, bytes] | None:
+    """Answer an overlay GET route: ``(status, content type, body)``, or None when the path is not ours.
+
+    ``snapshot_dir`` / ``overlay_dir`` default to ``<run_dir>/neural_map/snapshots`` and the ``overlays``
+    directory beside the snapshot directory.
+    """
     if path == "/overlays.mjs":
         fp = APP_DIR / "overlays.mjs"
         if not fp.is_file():
@@ -1300,18 +1636,19 @@ def handle_get(path: str, *, run_dir: Path, tok_dir: Path | None = None,
     if not path.startswith("/api/overlays/"):
         return None
     rest = path[len("/api/overlays/"):]
+    dirs = {"snapshot_dir": snapshot_dir, "overlay_dir": overlay_dir}
     if rest == "run":
-        return _json(run_overlay(run_dir, tok_dir=tok_dir, baseline_dir=baseline_dir))
+        return _json(run_overlay(run_dir, tok_dir=tok_dir, baseline_dir=baseline_dir, **dirs))
     if rest.startswith("snapshot/"):
         sid = rest[len("snapshot/"):]
         if not _SAFE_ID_RE.fullmatch(sid) or ".." in sid:
             return _json({"error": "bad snapshot id"}, 400)
-        doc = snapshot_overlay(run_dir, sid, baseline_dir=baseline_dir)
+        doc = snapshot_overlay(run_dir, sid, baseline_dir=baseline_dir, **dirs)
         return _json(doc) if doc is not None else _json({"error": "snapshot not found"}, 404)
     if rest.startswith("opt/"):
         name = rest[len("opt/"):]
         sid = name[: -len(OPT_BIN_SUFFIX)] if name.endswith(OPT_BIN_SUFFIX) else ""
-        root = (Path(run_dir) / "neural_map" / "overlays").resolve()
+        root = nm_dirs(run_dir, snapshot_dir, overlay_dir)[1].resolve()
         fp = (root / f"{sid}{OPT_BIN_SUFFIX}").resolve()
         if not sid or not _SAFE_ID_RE.fullmatch(sid) or ".." in sid or not fp.is_file() or not fp.is_relative_to(root):
             return _json({"error": "no optimizer field for this snapshot"}, 404)

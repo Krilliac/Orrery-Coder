@@ -395,6 +395,8 @@ test('keyboard guard: keys on interactive elements never start Morph', () => {
   assert.equal(P.keyAction(key('ArrowRight', body)), 'next');
   assert.equal(P.keyAction(key('h', body)), 'hud');
   assert.equal(P.keyAction(key('A', body)), 'arch');
+  assert.equal(P.keyAction(key('t', body)), 'signals');
+  assert.equal(P.keyAction(key('T', canvas)), 'signals');
   assert.equal(P.keyAction(key('x', body)), null);
 
   const typing = [

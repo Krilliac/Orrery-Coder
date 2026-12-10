@@ -22,7 +22,7 @@ const noRawMarkup = (html, s) => {
 
 test('importing the module in node starts nothing', () => {
   assert.equal(typeof globalThis.window, 'undefined');
-  for (const name of ['esc', 'fmtTokens', 'fmtSig', 'fmtPct', 'ropeRingIndex', 'interpCurve', 'precisionOf', 'optLensRange',
+  for (const name of ['esc', 'fmtTokens', 'fmtSig', 'fmtPct', 'ropeRings', 'ropeRingPairs', 'ropeRingSource', 'interpCurve', 'optLensRange', 'fmtGain', 'retryDelayMs', 'avoidOverlap', 'chipLabel', 'availableHtml',
     'optLensT', 'optLensValue', 'clusterTooltip', 'groupNearby', 'nearestWithin', 'snapshotLrStripHtml',
     'combineOptChannels', 'undertrainedTooltip', 'undertrainedSummary', 'benchmarkHtml', 'optimizerHtml', 'fp8Html',
     'tokensHtml', 'scheduleFactsHtml', 'ropeFactsHtml']) assert.equal(typeof O[name], 'function', name);
@@ -43,14 +43,29 @@ test('formatting', () => {
   assert.equal(O.esc('<a href="x">&\'</a>'), '&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;');
 });
 
-test('ropeRingIndex: pair 0 at the inner edge, 64 rings, outside the band is -1', () => {
-  assert.equal(O.ropeRingIndex(6.7, 6.7, 8.5, 64), 0);
-  assert.equal(O.ropeRingIndex(8.5, 6.7, 8.5, 64), 63);
-  assert.equal(O.ropeRingIndex(7.61, 6.7, 8.5, 64), 32);
-  assert.equal(O.ropeRingIndex(6.69, 6.7, 8.5, 64), -1);
-  assert.equal(O.ropeRingIndex(8.51, 6.7, 8.5, 64), -1);
-  assert.equal(O.ropeRingIndex(NaN, 6.7, 8.5, 64), -1);
-  assert.equal(O.ropeRingIndex(7, 6.7, 8.5, 0), -1);
+test('RoPE rings: pair 0 at the inner edge, one ring per pair up to 64, runs of pairs above', () => {
+  const at = (r, pairs) => O.ropeRingPairs(r, 6.7, 8.5, pairs);
+  assert.deepEqual(at(6.7, 64), { ring: 0, rings: 64, first: 0, last: 0 });
+  assert.deepEqual(at(8.5, 64), { ring: 63, rings: 64, first: 63, last: 63 });
+  assert.deepEqual(at(7.61, 64), { ring: 32, rings: 64, first: 32, last: 32 });
+  for (const [r, pairs] of [[6.69, 64], [8.51, 64], [NaN, 64], [7, 0]]) assert.equal(at(r, pairs), null);
+  // 128 pairs (head_dim 256): the band still has 64 rings, each standing for two pairs and drawn with the first
+  assert.equal(O.ropeRings(128), 64);
+  assert.equal(O.ropeRings(32), 32);
+  assert.equal(O.ropeRings(0), 0);
+  assert.deepEqual(at(6.7, 128), { ring: 0, rings: 64, first: 0, last: 1 });
+  assert.deepEqual(at(7.61, 128), { ring: 32, rings: 64, first: 64, last: 65 });
+  assert.deepEqual(at(8.5, 128), { ring: 63, rings: 64, first: 126, last: 127 });
+  // 96 pairs: uneven runs, and still every pair belongs to exactly one ring
+  const seen = [];
+  for (let ring = 0; ring < 64; ring++) {
+    const hit = at(6.7 + (ring + 0.5) * 1.8 / 64, 96);
+    assert.equal(hit.ring, ring);
+    assert.equal(hit.first, O.ropeRingSource(ring, 96));
+    for (let p = hit.first; p <= hit.last; p++) seen.push(p);
+  }
+  assert.deepEqual(seen, Array.from({ length: 96 }, (_, i) => i));
+  assert.equal(O.ropeRingSource(5, 64), 5);
 });
 
 test('interpCurve is exact on the piecewise-linear WSD curve', () => {
@@ -63,47 +78,70 @@ test('interpCurve is exact on the piecewise-linear WSD curve', () => {
   assert.equal(O.interpCurve([], 1), null);
 });
 
-test('precisionOf mirrors the server rule', () => {
-  const fp8 = { ocp_fp8_linear: true, switch_tokens: 12_750_000_000 };
-  assert.equal(O.precisionOf(12_749_999_999, fp8), 'fp8');
-  assert.equal(O.precisionOf(12_750_000_000, fp8), 'bf16');
-  assert.equal(O.precisionOf(1, { ocp_fp8_linear: true, switch_tokens: null }), 'fp8');
-  assert.equal(O.precisionOf(1, { ocp_fp8_linear: false, switch_tokens: 5 }), 'bf16');
-  assert.equal(O.precisionOf(1, null), null);
-});
-
-test('optimizer lens: 1x at the palette centre, each side on its own scale, channel combination', () => {
-  assert.deepEqual(O.optLensRange({ p05: 0.25, p95: 2 }), [-2, 1]);
-  assert.deepEqual(O.optLensRange({ p05: 0.5, p95: 8 }), [-1, 3]);
-  assert.deepEqual(O.optLensRange({ p05: 1.2, p95: 0.9 }), [-0.05, 0.05]);   // never a zero-width side
+test('row-gain lens: one symmetric log range, 1x at the centre, tick labels are the true values', () => {
+  assert.deepEqual(O.optLensRange({ p05: 0.25, p95: 2 }), [-2, 2]);          // the wider side sets both ends
+  assert.deepEqual(O.optLensRange({ p05: 0.5, p95: 8 }), [-3, 3]);
+  assert.deepEqual(O.optLensRange({ p05: 1.01, p95: 0.99 }), [-0.05, 0.05]); // never a zero-width range
   assert.deepEqual(O.optLensRange(null), [-0.5, 0.5]);
-  const range = [-2, 1];
+  assert.deepEqual(O.optLensRange({}), [-0.5, 0.5]);
+  const range = [-2, 2];
   assert.equal(O.optLensT(1, range), 0.5);
   assert.equal(O.optLensT(0.25, range), 0);
   assert.equal(O.optLensT(0.5, range), 0.25);
-  assert.equal(O.optLensT(2, range), 1);
+  assert.equal(O.optLensT(2, range), 0.75);
+  assert.equal(O.optLensT(4, range), 1);
   assert.equal(O.optLensT(64, range), 1);
   assert.equal(O.optLensT(0.001, range), 0);
   assert.equal(O.optLensT(0, range), -1);
   assert.equal(O.optLensT(NaN, range), -1);
   assert.equal(O.optLensT(-1, range), -1);
   for (const t of [0, 0.25, 0.5, 0.75, 1]) assert.ok(Math.abs(O.optLensT(O.optLensValue(t, range), range) - t) < 1e-12, `round trip ${t}`);
-  assert.equal(O.optLensValue(0, range), 0.25);
-  assert.equal(O.optLensValue(0.5, range), 1);
-  assert.equal(O.optLensValue(1, range), 2);
+  // equal distances from the centre are equal ratios, and the labels say what is drawn there
+  assert.equal(O.optLensValue(0.25, range) * O.optLensValue(0.75, range), 1);
+  assert.deepEqual([0, 0.25, 0.5, 0.75, 1].map((t) => O.fmtGain(O.optLensValue(t, range))), ['0.25×', '0.5×', '1×', '2×', '4×']);
+  assert.equal(O.fmtGain(0.204), '0.2×');
+  assert.equal(O.fmtGain(4.87), '4.9×');
+  assert.equal(O.fmtGain(12.3), '12×');
+  assert.equal(O.fmtGain(NaN), '—');
   const out = new Float32Array(4);
   O.combineOptChannels(new Float32Array([4, 1, NaN, 2, 2, 0, 0.5, 0.5]), out);
   assert.deepEqual(Array.from(out), [2, -1, -1, 0.5]);
 });
 
+test('retry delay grows and is capped; overlap avoidance pulls one edge in', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 9].map(O.retryDelayMs), [2000, 2000, 4000, 8000, 16000, 30000, 30000]);
+  const mine = { left: 296, top: 500, right: 1500, bottom: 900 };
+  assert.equal(O.avoidOverlap(mine, { left: 1600, top: 0, right: 1900, bottom: 900 }), null);
+  assert.equal(O.avoidOverlap(mine, null), null);
+  assert.deepEqual(O.avoidOverlap(mine, { left: 296, top: 848, right: 1500, bottom: 960 }), { bottom: 60 });   // a bar 52 px into our lower edge
+  assert.deepEqual(O.avoidOverlap(mine, { left: 1448, top: 100, right: 1800, bottom: 880 }), { right: 60 });   // a side panel 52 px in from the right
+  assert.deepEqual(O.avoidOverlap(mine, { left: 0, top: 100, right: 348, bottom: 880 }), { left: 60 });
+});
+
+test('chips: "· HF" only on a cloud pull that shares its token count; available-on buttons jump to a snapshot', () => {
+  const snaps = [
+    { id: 'export_x', label: 'X <b>', kind: 'export', global_tokens: 2_895_249_408 },
+    { id: 'hf_x', label: 'X HF', kind: 'hf_cloud', global_tokens: 2_895_249_408 },
+    { id: 'hf_y', label: 'Y HF', kind: 'hf_cloud', global_tokens: 3_916_038_144 },
+  ];
+  assert.deepEqual(snaps.map((e) => O.chipLabel(e, snaps)), ['2.895B', '2.895B · HF', '3.916B']);
+  const html = O.availableHtml(['hf_x', 'export_x', 'gone'], snaps);
+  assert.ok(html.startsWith('<span class="ov-avail">Available on: '));
+  assert.equal((html.match(/<button type="button" class="ov-chip ov-jump"/g) || []).length, 2);
+  assert.ok(html.includes('data-snap="export_x"') && html.includes('data-snap="hf_x"') && html.includes('>2.895B · HF</button>'));
+  assert.ok(html.includes('X &lt;b&gt;') && !html.includes('X <b>'));
+  assert.equal(O.availableHtml([], snaps), '<span>Available on: no snapshot yet.</span>');
+  assert.equal(O.availableHtml(undefined, undefined), '<span>Available on: no snapshot yet.</span>');
+});
+
 test('under-trained tooltip: token text, score, kind; hostile text is escaped', () => {
   const never = O.undertrainedTooltip({ id: 15, t: '<|file_sep|>', k: 'never', cos: 0.96412, count: 0, rank: 3, n: 0.71 });
-  assert.equal(never.title, 'Never-trained token · id 15');
+  assert.equal(never.title, 'Never seen in training data · id 15');
   assert.ok(never.html.includes('<code>&lt;|file_sep|&gt;</code>'));
-  assert.ok(never.html.includes('<b>0.9641</b>') && never.html.includes('rank 3') && never.html.includes('never seen in training data'));
+  assert.ok(never.html.includes('<b>0.9641</b>') && never.html.includes('rank 3') && never.html.includes('shard count 0'));
   const weak = O.undertrainedTooltip({ id: 32486, t: ' UDPHS ', k: 'weak', cos: 0.9581, count: 1234567, rank: 9 });
-  assert.equal(weak.title, 'Weakly-trained token · id 32486');
-  assert.ok(weak.html.includes('<code>␣UDPHS␣</code>') && weak.html.includes('1,234,567') && !weak.html.includes('never seen'));
+  assert.equal(weak.title, 'Weak token · id 32486');
+  assert.ok(weak.html.includes('<code>␣UDPHS␣</code>') && weak.html.includes('1,234,567') && weak.html.includes('seen, but its embedding sits with the never-seen rows'));
   for (const s of HOSTILE) noRawMarkup(O.undertrainedTooltip({ id: 1, t: s, k: 'weak', cos: 0.5, count: 1 }).html, s);
 });
 
@@ -112,7 +150,7 @@ test('cluster tooltip: counts, highest scores first, the rest counted; grouping 
   for (let i = 0; i < 14; i++) ms.push({ id: i, t: i === 3 ? HOSTILE[1] : `<t${i}>`, k: i < 11 ? 'never' : 'weak', cos: 0.9 + i / 1000 });
   const tt = O.clusterTooltip(ms, 5);
   assert.equal(tt.title, 'Under-trained tokens · 14 at this point');
-  assert.ok(tt.html.includes('<b>11</b> never-trained') && tt.html.includes('<b>3</b> weakly trained'));
+  assert.ok(tt.html.includes('<b>11</b> never seen in training data') && tt.html.includes('<b>3</b> weak<br>'));
   assert.ok(tt.html.includes('+ 9 more') && tt.html.includes('nearly identical'));
   assert.ok(tt.html.indexOf('id 13 ') < tt.html.indexOf('id 12 ') && !tt.html.includes('id 8 '), 'sorted by score, cut at the limit');
   assert.ok(tt.html.includes('id 13 · weak · 0.9130'));
@@ -138,6 +176,9 @@ test('logged LR strip: a chip per snapshot, and "not logged" where there is no r
   assert.ok(html.includes('9B <span class="ov-dim">not logged</span>'));
   assert.equal((html.match(/ov-sel/g) || []).length, 1);
   assert.ok(html.includes('A &lt;x&gt;') && !html.includes('A <x>'));
+  const dup = O.snapshotLrStripHtml([{ id: 'e', kind: 'export', side: 'cloud', global_tokens: 2_895_249_408, lr_mult: 1, at_tokens: 1 },
+    { id: 'h', kind: 'hf_cloud', side: 'cloud', global_tokens: 2_895_249_408, lr_mult: 1, at_tokens: 1 }], 'e');
+  assert.ok(dup.includes('2.895B <b>×1</b>') && dup.includes('2.895B · HF <b>×1</b>') && dup.includes('cloud relay'));
   assert.ok(O.snapshotLrStripHtml([], 'a').includes('no snapshots') && O.snapshotLrStripHtml(null).includes('no snapshots'));
 });
 
@@ -148,13 +189,22 @@ test('under-trained summary and table: ok and not-recorded', () => {
     definition: { never: 'zero count', weak: 'top 50', score: 'cosine' }, histogram: { parent: 'shards', file: 'token_histogram.npy' },
     markers: [{ id: 0, t: '<pad>', k: 'never', cos: 0.96, rank: 12, count: 0 }, { id: 9, t: HOSTILE[1], k: 'weak', cos: 0.95, rank: 40, count: 7 }] };
   const s = O.undertrainedSummary(ut);
-  assert.equal(s.has, true); assert.equal(s.never, 65); assert.equal(s.weak, 7); assert.equal(s.text, '65 never · 7 weak');
+  assert.equal(s.has, true); assert.equal(s.never, 65); assert.equal(s.weak, 7); assert.equal(s.text, '65 never seen · 7 weak');
   const html = O.tokensHtml(ut);
-  assert.ok(html.includes('<b>65</b> never-trained') && html.includes('class="ov-never"') && html.includes('class="ov-weak"'));
-  assert.ok(html.includes('&lt;pad&gt;') && html.includes('measured'));
+  assert.ok(html.includes('<b>7</b> weak ids') && html.includes('<b>65</b> ids never seen in training data'));
+  assert.ok(html.includes('measured · weights + shard histogram'));
+  // weak first, each group under its own header; no "never-trained" / "weakly" spellings left
+  const weakAt = html.indexOf('Weak: seen in training'), neverAt = html.indexOf('Never seen in training data: zero count');
+  assert.ok(weakAt > 0 && neverAt > weakAt && html.indexOf('ov-group ov-weak') < html.indexOf('ov-group ov-never'));
+  assert.ok(!/never-trained|weakly/i.test(html));
+  assert.ok(html.includes('&lt;pad&gt;'));
   noRawMarkup(html, HOSTILE[1]);
-  assert.ok(O.tokensHtml({ status: 'not_recorded', reason: 'no token histogram was supplied' }).includes('no token histogram was supplied'));
-  assert.ok(O.tokensHtml(null).includes('not recorded'));
+  const snaps = [{ id: 'a', label: 'A', kind: 'export', global_tokens: 2_000_000_000 }];
+  const empty = O.tokensHtml({ status: 'not_recorded', reason: 'no token histogram was supplied (--token-histogram)' }, ['a'], snaps);
+  assert.ok(empty.includes('No under-trained token scan for this snapshot') && empty.includes('Reason: no token histogram was supplied'));
+  assert.ok(empty.includes('Available on: ') && empty.includes('data-snap="a"') && !empty.includes('<table'));
+  const none = O.tokensHtml(null);
+  assert.ok(none.includes('No under-trained token scan for this snapshot') && none.includes('--token-histogram') && none.includes('Available on: no snapshot yet.'));
 });
 
 const RECEIPT = {
@@ -200,6 +250,9 @@ test('benchmark panel: BPB, pass@1 with validity, repetition / output limit / EO
   const h2 = O.benchmarkHtml({ status: 'ok', matched_by: 'label', receipt: hostile });
   for (const s of HOSTILE.slice(0, 3)) noRawMarkup(h2, s);
   assert.ok(O.benchmarkHtml({ status: 'ok', matched_by: 'label', receipt: { ...RECEIPT, anchor: null, suites: [] } }).includes('no pass@1 suites'));
+  // a label match says whether the training progress was cross-checked
+  assert.ok(O.benchmarkHtml({ status: 'ok', matched_by: 'label', progress_checked: ['global_tokens', 'step'], receipt: RECEIPT }).includes('global_tokens and step agree'));
+  assert.ok(O.benchmarkHtml({ status: 'ok', matched_by: 'label', progress_checked: [], receipt: RECEIPT }).includes('no step or tokens to cross-check'));
 });
 
 const OPT = {
@@ -207,7 +260,7 @@ const OPT = {
   weights_check: { compared: 60, max_abs_diff: 0.000049, consistent: true },
   optimizer_options: { normuon: true, normuon_beta2: 0.95, ns_mode: 'turbo4', state_dtype: 'torch.float32' },
   layers: [
-    { layer: 0, momentum_norm: { o_proj: 0.04, qkv_proj: 0.07, down_proj: 0.01, gate_up_proj: 0.02 }, neuron_step_mult: { min: 0.21, p05: 0.275, median: 0.78, p95: 1.75, max: 2.6 } },
+    { layer: 0, momentum_norm: { o_proj: 0.04, qkv_proj: 0.07, down_proj: 0.01, gate_up_proj: 0.02 }, neuron_row_gain: { min: 0.21, p05: 0.275, median: 0.78, p95: 1.75, max: 2.6 } },
     { layer: 1, momentum_norm: { o_proj: 0.02, qkv_proj: 0.035, down_proj: 0.005, gate_up_proj: 0.01 } },
   ],
   tensors: [
@@ -216,60 +269,117 @@ const OPT = {
     { kind: 'adamw', role: 'attn_norm', exp_avg_sq: { mean: 4e-7, max: 3e-4, zero_frac: 0 } },
     { kind: 'muon', role: 'o_proj', momentum_norm: 0.04 },
   ],
-  neuron_field: { available: true, definition: 'NorMuon relative step multiplier' },
+  neuron_field: { available: true, definition: 'NorMuon row gain: relative to the block' },
   embedding_rows_never_updated: { count: 0, ids: [] },
 };
 
-test('optimizer panel: momentum per layer, AdamW second moments, and the three missing states', () => {
+test('optimizer panel: momentum per layer, row gain (never called a step), AdamW second moments, missing states', () => {
   const html = O.optimizerHtml(OPT);
   assert.ok(html.includes('measured') && html.includes('state step 12600') && html.includes('NorMuon on (β₂ 0.95)'));
   assert.ok(html.includes('<td>L0</td>') && html.includes('<td>L1</td>') && html.includes('0.275 – 1.75'));
+  assert.ok(html.includes('>row gain × p05–p95<') && html.includes('NorMuon row gain: relative to the block'));
+  assert.ok(!/neuron step|step ×|step multiplier|smaller steps|larger steps/i.test(html), 'the gain must not be called a step');
   assert.ok(html.includes('width:100.0%') && html.includes('width:50.0%'));
   assert.ok(html.includes('<td>embed_tokens</td><td>1</td>') && html.includes('<td>attn_norm</td><td>2</td>'));
-  assert.ok(html.includes('exp_avg_sq') && html.includes('<b>0</b>'));
-  const none = O.optimizerHtml({ status: 'not_recorded', reason: 'no optimizer state for this snapshot (HF weights only)' });
-  assert.ok(none.includes('No optimizer state for this snapshot') && none.includes('HF weights only') && !none.includes('<table'));
-  assert.ok(O.optimizerHtml(null).includes('No optimizer state for this snapshot'));
-  assert.ok(O.optimizerHtml({ status: 'state_mismatch', reason: 'x' }).includes('does not match this snapshot'));
-  assert.ok(O.optimizerHtml({ status: 'mapping_failed', reason: 'x' }).includes('could not be mapped'));
+  assert.ok(html.includes('exp_avg_sq') && html.includes('<b>0</b>') && html.includes('different test from the Under-trained tokens tab'));
+  const snaps = [{ id: 'a', label: 'A', kind: 'export', global_tokens: 2_000_000_000 }];
+  const none = O.optimizerHtml({ status: 'not_recorded', reason: 'no optimizer state for this snapshot (HF weights only, no training state supplied)' }, ['a'], snaps);
+  assert.equal((none.match(/o optimizer state for this snapshot/gi) || []).length, 1, 'the reason must not repeat the title');
+  assert.ok(none.includes('--train-state [SNAPSHOT_ID=]PATH') && none.includes('Available on: ') && none.includes('data-snap="a"') && !none.includes('<table'));
+  const bare = O.optimizerHtml(null);
+  assert.ok(bare.includes('No optimizer state for this snapshot') && bare.includes('--train-state') && bare.includes('Available on: no snapshot yet.'));
+  const mismatch = O.optimizerHtml({ status: 'state_mismatch', reason: 'x', check: { compared: 60, max_abs_diff: 0.25 } });
+  assert.ok(mismatch.includes('does not match this snapshot') && mismatch.includes('largest gap 0.25 over 60 norm gains') && mismatch.includes('--train-state'));
+  assert.ok(O.optimizerHtml({ status: 'mapping_failed', reason: 'order and shape' }).includes('could not be mapped'));
 });
 
-test('FP8 panel: on-the-fly note, regime per snapshot, state facts or their absence', () => {
-  const run = { fp8: { note: 'computed on the fly', source: 'orrery/lowprec_training.py', configured: { ocp_fp8_linear: true, switch_tokens: 12_750_000_000, decay_to_bf16_frac: 0.15 } } };
-  const index = [{ label: 'a', global_tokens: 2_250_000_000 }, { label: 'b', global_tokens: 13_000_000_000 }];
-  const snap = { precision: { status: 'ok', regime: 'fp8', reason: 'before the configured switch', recipe: 'tensorwise', switch_tokens: 12_750_000_000 },
-    fp8_state: { status: 'ok', run_id: 'r1', scales_stored: false, scale_tensors_stored: [], lowprec_opts: { ocp_fp8_linear: true, ocp_fp8_recipe: 'tensorwise', fp8_decay_to_bf16_frac: 0.15, sr_bf16_weights: true } } };
-  const html = O.fp8Html(run, snap, index);
-  assert.ok(html.includes('computed on the fly') && html.includes('structural') && html.includes('>FP8<'));
-  assert.ok(html.includes('12.75B') && html.includes('tensorwise') && html.includes('no FP8 scale or amax tensor'));
-  assert.ok(html.includes('2.25B FP8') && html.includes('13B BF16'));
-  assert.ok(!html.includes('Configs disagree'));
-  const cloud = structuredClone(snap);
-  cloud.fp8_state.lowprec_opts.fp8_decay_to_bf16_frac = 0;
-  const warned = O.fp8Html(run, cloud, index);
+const FP8_RUN = { fp8: { note: 'computed on the fly', source: 'orrery/lowprec_training.py', configured: { ocp_fp8_linear: true, switch_tokens: 12_750_000_000, decay_to_bf16_frac: 0.15 } } };
+const FP8_SNAPS = [
+  { id: 'a', label: 'a', kind: 'export', side: 'local', global_tokens: 2_250_000_000, regime: 'fp8' },
+  { id: 'b', label: 'b', kind: 'export', side: 'cloud', global_tokens: 2_895_249_408, regime: null, relay_regime: 'fp8' },
+  { id: 'c', label: 'c', kind: 'hf_cloud', side: 'cloud', global_tokens: 2_895_249_408, regime: 'fp8' },
+];
+const STATE_OK = { status: 'ok', run_id: 'r1', scales_stored: false, scale_tensors_stored: [],
+  lowprec_opts: { ocp_fp8_linear: true, ocp_fp8_recipe: 'tensorwise', fp8_decay_to_bf16_frac: 0.15, sr_bf16_weights: true } };
+
+test('FP8 panel, local snapshot: cards first, the switch names its config, regimes per snapshot from the server', () => {
+  const snap = { precision: { status: 'ok', kind: 'structural', side: 'local', regime: 'fp8', reason: 'before the configured switch at 12,750,000,000 tokens',
+    recipe: 'tensorwise', switch_tokens: 12_750_000_000, switch_source: 'config', config_source: 'local run_start record' }, fp8_state: STATE_OK };
+  const html = O.fp8Html(FP8_RUN, snap, FP8_SNAPS);
+  assert.ok(html.includes('>FP8<') && html.includes('12.75B') && html.includes('tensorwise') && html.includes('no FP8 scale or amax tensor'));
+  assert.ok(html.includes('configured, from local run_start record'));
+  assert.ok(html.indexOf('ov-cards') < html.indexOf('computed on the fly'), 'the cards lead; the long structural note follows');
+  assert.ok(html.includes('2.25B FP8') && html.includes('2.895B not recorded') && html.includes('2.895B · HF FP8'));
+  assert.ok(html.includes('another relay state records FP8'));
+  assert.ok(!html.includes('Configs disagree') && !html.includes('Two runs'));
+  const logged = structuredClone(snap);
+  Object.assign(logged.precision, { kind: 'measured', regime: 'bf16', switch_tokens: 12_600_000_000, switch_source: 'logged event' });
+  const lh = O.fp8Html(FP8_RUN, logged, FP8_SNAPS);
+  assert.ok(lh.includes('>BF16<') && lh.includes('12.6B') && lh.includes('logged by the trainer'));
+  // a local state whose own config differs from run_start: the notice sits above the cards
+  const odd = structuredClone(snap);
+  odd.fp8_state.lowprec_opts.fp8_decay_to_bf16_frac = 0;
+  const warned = O.fp8Html(FP8_RUN, odd, FP8_SNAPS);
   assert.ok(warned.includes('Configs disagree') && warned.includes('fp8_decay_to_bf16_frac = 0;') && warned.includes('has 0.15'));
-  assert.ok(warned.includes('no FP8 → BF16 switch is scheduled'));
-  const bare = O.fp8Html(run, { precision: { status: 'not_recorded', reason: 'no run_start record' }, fp8_state: { status: 'not_recorded' } }, []);
-  assert.ok(bare.includes('Precision regime not recorded') && bare.includes('no run_start record'));
-  assert.ok(bare.includes('No training state for this snapshot') && bare.includes('no snapshots'));
-  const unknown = O.fp8Html({ fp8: {} }, null, index);
-  assert.ok(unknown.includes('2.25B ?'), 'without a run config the strip must not guess a regime');
+  assert.ok(warned.indexOf('Configs disagree') < warned.indexOf('ov-cards'));
+});
+
+test('FP8 panel, cloud snapshot: never the local switch; its own state, or "not recorded"', () => {
+  const own = { precision: { status: 'ok', kind: 'structural', side: 'cloud', side_reason: 'its training state counts tokens from the hand-off', regime: 'fp8',
+    reason: 'FP8 linears with no scheduled switch (fp8_decay_to_bf16_frac = 0)', recipe: 'tensorwise', switch_tokens: null, switch_source: 'config',
+    config_source: "this snapshot's training state (run c1)" },
+    fp8_state: { ...STATE_OK, run_id: 'c1', lowprec_opts: { ...STATE_OK.lowprec_opts, fp8_decay_to_bf16_frac: 0 } } };
+  const html = O.fp8Html(FP8_RUN, own, FP8_SNAPS);
+  assert.ok(html.includes('Two runs, two configs') && html.indexOf('Two runs, two configs') < html.indexOf('ov-cards'));
+  assert.ok(html.includes('The FP8 → BF16 switch at 12.75B comes from the local run_start config') && html.includes('applies to the local run only'));
+  assert.ok(html.includes('Its own training state records no FP8 → BF16 switch'));
+  assert.ok(html.includes('<div class="v">none</div>') && html.includes('this snapshot&#39;s training state (run c1)'));
+  assert.ok(!html.includes('Configs disagree'));
+  const unknown = { precision: { status: 'not_recorded', side: 'cloud', side_reason: 'pulled from the cloud relay\'s checkpoints',
+    reason: 'not recorded (cloud relay runs its own schedule)', assume: 'Do not assume the local run\'s FP8 -> BF16 switch: it belongs to the local run_start config.' },
+    fp8_state: { status: 'not_recorded' } };
+  const nh = O.fp8Html(FP8_RUN, unknown, FP8_SNAPS);
+  assert.ok(nh.includes('not recorded (cloud relay runs its own schedule)') && nh.includes('Do not assume the local run'));
+  assert.ok(nh.includes('<div class="v ov-dim">not recorded</div>') && !/class="v ov-(fp8|bf16)"/.test(nh), 'no regime may be shown for it');
+  assert.ok(nh.includes('the 12.75B switch is the local run&#39;s') && nh.includes('No training state for this snapshot'));
+  const hinted = structuredClone(unknown);
+  hinted.precision.relay = { regime: 'fp8', reason: 'FP8 linears with no scheduled switch', config_source: 'extra.run_config of the training state of hf_x (run c1)' };
+  const hh = O.fp8Html(FP8_RUN, hinted, FP8_SNAPS);
+  assert.ok(hh.includes('>FP8?<') && hh.includes('training state of hf_x') && hh.includes('<div class="v ov-dim">not recorded</div>'));
+  const bare = O.fp8Html({ fp8: {} }, null, []);
+  assert.ok(bare.includes('no snapshots') && bare.includes('not recorded') && !/class="v ov-(fp8|bf16)"/.test(bare));
 });
 
 const SCHED = {
-  status: 'ok', config_source: 'metrics.jsonl run_start r1',
+  status: 'ok', config_source: 'metrics.jsonl run_start r1', handoff: { global_tokens: 2_224_160_768, step: 12600 },
   config: { kind: 'wsd', warmup_steps: 200, warmup_tokens: 52_428_800, stable_end_tokens: 12_750_000_000, total_tokens: 15_000_000_000,
     min_lr_ratio: 0, base_lr: { muon: 0.001, adam: 0.0006 }, fp8: { switch_tokens: 12_750_000_000 } },
+  cloud: { status: 'not_recorded', reason: 'not recorded (cloud relay runs its own schedule): no cloud training state has been supplied' },
 };
+const CLOUD_OK = { status: 'ok', origin_tokens: 2_224_160_768, end_tokens: 8_224_160_768, config_source: 'extra.run_config of the training state of hf_x (run c1)', differing_snapshots: [],
+  config: { kind: 'wsd', warmup_steps: 20, warmup_tokens: 5_242_880, stable_end_tokens: 6_000_000_000, total_tokens: 6_000_000_000,
+    min_lr_ratio: 0, base_lr: { muon: 0.001, adam: 0.0006 }, fp8: { switch_tokens: null } } };
 
-test('schedule facts: configured phases, the recorded LR of the snapshot, live or no live', () => {
-  const snap = { global_tokens: 2_224_160_768, lr: { status: 'ok', lr_mult: 1, at_tokens: 2_224_160_768, muon_lr: 0.001, adam_lr: 0.0006, scheduled_lr_mult: 1 } };
+test('schedule facts: the local schedule is labelled as such; the cloud relay has its own or is "not recorded"', () => {
+  const snap = { global_tokens: 2_224_160_768, side: { side: 'local' }, lr: { status: 'ok', lr_mult: 1, at_tokens: 2_224_160_768, muon_lr: 0.001, adam_lr: 0.0006, scheduled_lr_mult: 1, config_source: 'local run_start record' } };
   const html = O.scheduleFactsHtml(SCHED, snap, 4_300_000_000);
-  assert.ok(html.includes('WSD') && html.includes('200 steps') && html.includes('52.4M') && html.includes('12.75B') && html.includes('15B'));
-  assert.ok(html.includes('FP8 → BF16 at 12.75B') && html.includes('recorded lr_mult <b>1</b>') && html.includes('live</b> 4.3B'));
+  assert.ok(html.includes('<b>Local run_start schedule</b>') && html.includes('WSD') && html.includes('200 steps') && html.includes('52.4M') && html.includes('15B'));
+  assert.ok(html.includes('FP8 → BF16 at 12.75B (local run only)') && html.includes('recorded lr_mult <b>1</b>') && html.includes('live</b> 4.3B'));
+  assert.ok(html.includes('<b>Cloud relay schedule</b> · starts at the hand-off, 2.224B') && html.includes('not recorded (cloud relay runs its own schedule)'));
+  assert.ok(html.includes('(local run)') && html.includes('→ Muon 0.001 · AdamW 6.00e-4') && html.includes('(local run_start record)'));
+  const withCloud = O.scheduleFactsHtml({ ...SCHED, cloud: CLOUD_OK }, snap, 0);
+  assert.ok(withCloud.includes('warmup 20 steps (5.2M tokens)') && withCloud.includes('no decay phase, ends at 8.224B') && withCloud.includes('No FP8 → BF16 switch.'));
+  assert.ok(withCloud.includes('training state of hf_x') && !withCloud.includes('not recorded (cloud relay'));
+  // a cloud snapshot with no relay config: the logged multiplier is shown, no peak LR and no scheduled value are made up
+  const cloudSnap = { global_tokens: 3_916_038_144, side: { side: 'cloud' }, lr: { status: 'ok', lr_mult: 1, at_tokens: 3_915_907_072,
+    config_note: 'peak LR and scheduled value not recorded (cloud relay runs its own schedule)' } };
+  const ch = O.scheduleFactsHtml(SCHED, cloudSnap, 0);
+  assert.ok(ch.includes('(cloud relay)') && ch.includes('peak LR and scheduled value not recorded') && !ch.includes('→ Muon') && !ch.includes('· scheduled'));
   const missing = O.scheduleFactsHtml(SCHED, { global_tokens: 5, lr: { status: 'not_recorded', reason: 'no lr_mult record within 40M tokens' } }, 0);
   assert.ok(missing.includes('LR not logged at this snapshot') && missing.includes('no lr_mult record within 40M tokens') && missing.includes('no live telemetry'));
   assert.ok(O.scheduleFactsHtml({ status: 'not_recorded', reason: 'no run_start' }, null, 0).includes('Schedule not recorded'));
+  // no hand-off and no relay records: the cloud line is left out
+  assert.ok(!O.scheduleFactsHtml({ ...SCHED, handoff: null }, snap, 0).includes('Cloud relay schedule'));
 });
 
 test('RoPE facts: wavelengths, the structural tag and the document-mask note', () => {
@@ -279,6 +389,7 @@ test('RoPE facts: wavelengths, the structural tag and the document-mask note', (
     note: 'On packed training rows RoPE positions restart at 0 at every document-start token; attention is blocked across files.' };
   const html = O.ropeFactsHtml(rope, mask);
   assert.ok(html.top.includes('structural') && html.top.includes('θ = 10,000') && html.top.includes('64 dimension pairs'));
+  assert.ok(html.top.includes('RoPE (rotary position embedding)'));
   assert.ok(html.top.includes('6.28 tokens') && html.top.includes('54,410 tokens'));
   assert.ok(html.mask.includes('restart') && html.mask.includes('blocked across files') && html.mask.includes('&lt;|file_sep|&gt;') && html.mask.includes('id 15'));
   assert.ok(O.ropeFactsHtml(rope, { status: 'not_recorded', reason: 'no config.json' }).mask.includes('no config.json'));

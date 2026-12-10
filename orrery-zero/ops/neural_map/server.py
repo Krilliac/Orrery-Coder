@@ -228,7 +228,7 @@ def maybe_sync_checkpoints(force: bool = False) -> dict[str, Any]:
         if OVERLAY_OPTS["token_histogram"] is not None or OVERLAY_OPTS["train_states"]:
             overlays.sync_overlays(
                 RUN_DIR, tok_dir=TOK_DIR, histogram_path=OVERLAY_OPTS["token_histogram"],
-                fim_rate=OVERLAY_OPTS["fim_rate"], train_states=OVERLAY_OPTS["train_states"],
+                fim_rate=OVERLAY_OPTS["fim_rate"], train_states=OVERLAY_OPTS["train_states"], snapshot_dir=SNAP_DIR,
             )
         return {"status": "ok", "count": idx.get("count", 0)}
     except Exception as exc:
@@ -332,7 +332,8 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             self._send_json(fetch_live_status())
             return
 
-        overlay = overlays.handle_get(path, run_dir=RUN_DIR, tok_dir=TOK_DIR, baseline_dir=OVERLAY_OPTS["baseline_dir"])
+        overlay = overlays.handle_get(path, run_dir=RUN_DIR, tok_dir=TOK_DIR, baseline_dir=OVERLAY_OPTS["baseline_dir"],
+                                      snapshot_dir=SNAP_DIR)
         if overlay is not None:
             self._send_bytes(overlay[2], overlay[1], overlay[0])
             return
