@@ -456,6 +456,22 @@ def test_an_absolute_path_with_a_unicode_first_character_is_blanked(local_user, 
     assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
 
 
+@pytest.mark.parametrize("text", ["//10.0.0.5/share/x", "x //192.168.1.2/s/y", "\\\\10.0.0.5\\share\\x",
+                                  "//_srv/s/x", "see \\\\_srv\\s\\x now", "cp a '//host-1/s/x'", "(//$x/y/z)",
+                                  "err //10.0.0.5/share/x end", "err //_srv/s/x end", "err \\\\10.0.0.5\\share\\x end"])
+def test_unc_paths_with_any_host_are_blanked(local_user, text):
+    """Security review: a UNC host may start with a digit, '_' or '$' (an IP address, a service name)."""
+    out = ap.portable_value(text, Path("/w"))
+    assert out == ap.REDACTED_DIAGNOSTIC or out.startswith("<WORK>/external/"), out
+    assert "10.0" not in out and "192.168" not in out and "_srv" not in out and "host-1" not in out
+
+
+@pytest.mark.parametrize("text", ["n//2", "a = b//c", "${t//x/}", "data[n//2] + d[(i)//2/k]", "x = (a+b)//2/3",
+                                  "see https://example.com/a/b"])
+def test_integer_division_and_parameter_expansion_are_not_unc(local_user, text):
+    assert ap.portable_value(text, Path("/w")) == text
+
+
 def _names_a_local_path(text: str) -> bool:
     """Reference for the guard: a drive, a UNC / extended prefix, a user or profile directory, ~/, a quoted '/', or an
     absolute POSIX path (a '/' that does not continue a segment, followed by a non-separator)."""

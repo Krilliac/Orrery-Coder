@@ -236,7 +236,8 @@ has not been checked.
     machine or its user, and never lists what may come before a path (a positive allowlist fails open):
     - a drive letter anywhere (`C:` and a separator, also glued to a flag such as `-IC:` or `/FoC:`), a
       drive-relative path (a drive letter not glued to a word, a colon and a directory name), the `?` and `.`
-      extended prefixes and UNC paths, and `//server/` (a letter after `//`, not after `scheme:`);
+      extended prefixes and UNC paths with any host (`10.0.0.5`, `_srv`), and `//server/` with any host unless the `//`
+      follows a word character, `)`, `]`, `}` or a scheme's `:` (so `n//2`, `b//c`, `${t//x/}` and `https://` are kept);
     - a `home`, `Users` or `root` directory and a profile folder (`AppData`, `OneDrive...`, `Desktop`, `Documents`,
       `Downloads`) between two separators, anywhere, any case;
     - a local POSIX root (`/tmp`, `/var`, `/srv`, `/opt`, `/mnt`, `/media`, `/Volumes`, `/private`, `/run`,
