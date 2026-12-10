@@ -59,6 +59,7 @@ python -m orrery.quality_baseline run --checkpoints <CKPT_A> [<CKPT_B> ...] --an
 | `--evalsets-root` | root of the public eval exports (default `$ORRERY_PUBLIC_EVAL_ROOT`) |
 | `--threads N` | number of torch CPU threads |
 | `--execution-environment LABEL` | a label for where code runs (for example `disposable-gcp-vm`), recorded next to the execution backend in every receipt. It grants nothing: native execution still needs `--allow-unsandboxed-exec` |
+| `--gold-decontamination-check` / `--no-gold-decontamination-check`, `--eval-freeze PATH`, `--ack-unavailable` | the gold-span decontamination check (on by default), a written eval freeze to verify instead of freezing the registry now, and acceptance of a freeze that lists unavailable evals, all as in `likelihood_code_eval` |
 | `--training-manifest PATH` | the shard manifest of the checkpoint's training set, checked against the anchor's repository split (see "Training overlap" below) |
 
 The device and dtype default to `cpu` and `float32`. On `cuda` the dtype defaults to `bfloat16`. Autocast applies to
@@ -118,7 +119,9 @@ template has no package references, but whether that restore needs network acces
 `<OUT>/<label>.baseline.json` and `.md` per checkpoint, `<OUT>/<label>/samples.jsonl`, and `<OUT>/baseline_index.json`.
 
 - **Identity.**
-  - The sha256 of every top-level file of the checkpoint (weights, config, tokenizer files, remote code files).
+  - The sha256 of every top-level file of the checkpoint (weights, config, tokenizer files, remote code files). The
+    config and `*.safetensors` digests and the combined `weights_fingerprint` come from
+    `quant_gate_protocol.checkpoint_fingerprint`, the fingerprint the likelihood eval and the quant gate record.
   - A `stage_receipt.json` beside the checkpoint, if there is one, is read and its `safetensors_sha256` is checked
     against the weights. Training progress is taken from that receipt and nowhere else. Without one it stays `unknown`.
   - The source commit and a dirty flag, the torch, transformers and tokenizers versions, the device, the dtype and the
@@ -161,7 +164,10 @@ template has no package references, but whether that restore needs network acces
     - `valid`, `controls` and `validity_reason`. A suite is valid only when its controls ran and passed. With
       negative controls only (MultiPL-E has no reference solutions) the controls are `partial` and the suite is not
       valid. The markdown shows validity next to each suite.
-    - the pass rate with a 95 % Wilson interval over the full selected denominator. Problems that are over the window,
+    - the pass rate with a 95 % Wilson interval over the full selected denominator. The generation budget is
+      `run_e1_harness.plan_new_tokens(window, prompt_len, max_new_tokens)`. A prompt that leaves no room is
+      `over_window`, and the suite's `over_window` record (`problems`, `names`, `denominator`) has the same shape as in
+      `run_multilang_eval`. Problems that are over the window,
       hit an infrastructure error or have no toolchain count as failures and are reported separately.
     - parse success: `ast.parse` for Python, with nothing executed; the executor's compile phase for C++ and C#; "not
       measured" for Bash and PowerShell. A compile-phase timeout (`[compile timeout]`) counts as not compiled; a
@@ -176,9 +182,17 @@ template has no package references, but whether that restore needs network acces
     local path (usually an executor `stderr_tail`) is replaced and listed in `redacted_fields`. The token ids are
     never redacted, so the model's text can still be decoded from them.
 - **Gold-span BPB.** The likelihood of the reference completion, scored with `likelihood_code_eval`. Items over the window
-  are excluded and counted, never truncated. MultiPL-E has no reference solutions, so it is `UNMEASURED` there.
-  Decontamination is not re-checked by this runner: `likelihood_code_eval` records the Bash and PowerShell suites as not covered by the
-  corpus decontaminator.
+  are excluded and counted, never truncated. MultiPL-E has no reference solutions, so it is `UNMEASURED` there. The block
+  reuses the likelihood eval's own checks:
+  - `contract`: `likelihood_code_eval.build_eval_contract` over the files actually scored. Each must be a registry
+    entry whose frozen sha256 equals the file's digest, and the eval freeze must build (or verify, with `--eval-freeze`).
+    It fails closed. Freezing the registry needs every registry root to resolve: `ORRERY_PUBLIC_EVAL_ROOT`,
+    `ORRERY_EVAL_SCRATCH_ROOT` and the work root. `--evalsets-root` does not set them.
+  - `decontamination`: with `--gold-decontamination-check` (the default), the frozen-registry `DeconSuite`, wrapped in
+    `RegistryDecontaminator`, is asked whether each gold document would be dropped from the corpus. `numbers_usable` is
+    true only when every set is fully blocked. When the contract fails, nothing is checked and `numbers_usable` is false.
+  - `identity` and `comparability`: `build_identity` and `comparability`, as in a likelihood report. `compare` applies
+    `reports_comparable` to two gold-span blocks.
 - **Controls.** These run once per invocation, with repo-authored input. Every reference solution must pass, and a
   deliberate wrong answer must fail:
   - Python returns `None`;

@@ -245,7 +245,8 @@ def test_receipt_schema_end_to_end(tmp_path, monkeypatch, anchor_dir, ckpt):
     # pass@1: explicit denominator including the over-window problem, which is never generated
     s = on_disk["pass_at_1"]["suites"]["humaneval_plus"]
     assert s["status"] == "ok" and s["problems_selected"] == s["problems_scored"] == 3
-    assert s["over_window"] == 1 and s["problems_generated"] == 2 and len(seen) == 2
+    assert s["over_window"]["problems"] == 1 and s["over_window"]["names"] == ["HumanEval/2"]
+    assert s["over_window"]["denominator"] == QB.RM.OVER_WINDOW_DENOMINATOR and s["problems_generated"] == 2 and len(seen) == 2
     assert s["pass_at_1"]["n"] == 3 and {"rate", "ci_lo", "ci_hi"} <= set(s["pass_at_1"])
     assert s["parse"]["measured"] is True and s["parse"]["n"] == 2
     assert set(s["stop_behavior"]) >= {"ended_by", "eos_rate", "stop_string_rate", "output_limit_rate", "immediate_eos"}
@@ -253,6 +254,11 @@ def test_receipt_schema_end_to_end(tmp_path, monkeypatch, anchor_dir, ckpt):
     # gold-span: the over-window item is excluded and counted, the rest scored
     g = on_disk["gold_span_bpb"]["suites"]["humaneval_plus"]
     assert g["status"] == "ok" and g["n_items"] == 2 and g["over_window_excluded"] == 1 and g["bpb"] > 0
+    # the likelihood eval's contract / identity / comparability are reused and fail closed on a non-frozen export
+    gb = on_disk["gold_span_bpb"]
+    assert gb["contract"]["ok"] is False and gb["contract"]["errors"]
+    assert gb["decontamination"]["numbers_usable"] is False and gb["comparability"]["comparable"] is False
+    assert gb["identity"]["model"]["weights"]["weights_fingerprint"]["weights_sha256"] ==         c["weights_fingerprint"]["weights_sha256"]
     # controls ran for real: canonical solutions pass, the deliberate wrong answers fail
     ctl = on_disk["controls"]["humaneval_plus"]
     assert ctl["result"] == "passed" and ctl["ok"] is True and ctl["canonical"]["passed"] == 3
@@ -645,3 +651,28 @@ def test_infra_errors_make_the_cli_exit_non_zero(tmp_path, monkeypatch, ckpt):
     assert code == QB.EXIT_INFRA
     receipt = json.loads((tmp_path / "o" / "run-0.baseline.json").read_text(encoding="utf-8"))
     assert receipt["infra_errors"] == 1 and receipt["pass_at_1"]["suites"]["humaneval_plus"]["valid"] is False
+
+
+def test_gold_decontamination_reuses_the_frozen_registry_suite(tmp_path, monkeypatch):
+    """S8: gold documents are checked by likelihood_code_eval's contract + RegistryDecontaminator (fails closed)."""
+    from import_external import decon as D
+
+    monkeypatch.setattr(D, "required_eval_keys", lambda: frozenset())
+    suite_file = QB.REPO_ROOT / "orrery-zero" / "eval" / "multilang" / "bash_suite.jsonl"
+    reg = tmp_path / "registry.json"
+    reg.write_text(json.dumps({"schema": "orrery-eval-registry-v1", "entries": [
+        {"id": QB.LC.GOLD_SET_REGISTRY_IDS["bash_suite"], "path": str(suite_file), "kind": "jsonl", "lang": "shell"}]}),
+        encoding="utf-8")
+    problems = {"bash_suite": QB.load_suite("bash_suite", suite_file, limit=3)}
+    rec = QB.gold_decontamination(problems, {"bash_suite": suite_file}, check=True, freeze_path=None,
+                                  ack_unavailable=False, registry_path=reg)
+    assert rec["contract"]["ok"] is True and rec["contract"]["gold_sets"]["bash_suite"]["matches_freeze"] is True
+    assert rec["decontamination"]["sets"]["bash_suite"]["blocked"] == 3 and rec["decontamination"]["numbers_usable"]
+    # a scored file that differs from the frozen one fails closed: no filter, numbers not usable
+    edited = tmp_path / "bash_suite.jsonl"
+    edited.write_bytes(suite_file.read_bytes() + b"\n")
+    bad = QB.gold_decontamination(problems, {"bash_suite": edited}, check=True, freeze_path=None,
+                                  ack_unavailable=False, registry_path=reg)
+    assert bad["contract"]["ok"] is False and bad["decontamination"]["numbers_usable"] is False
+    assert QB.gold_decontamination(problems, {"bash_suite": suite_file}, check=False, freeze_path=None,
+                                   ack_unavailable=False, registry_path=reg)["decontamination"].startswith("not checked")

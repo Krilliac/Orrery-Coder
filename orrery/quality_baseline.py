@@ -789,13 +789,11 @@ def load_suite(name: str, path: Path, *, limit: Optional[int]) -> list[Problem]:
 # generation
 # ----------------------------------------------------------------------------------------------------------------------
 def strict_generation_budget(window: int, prompt_len: int, requested: int) -> tuple[int, int]:
-    """``(budget, remaining)``: ``budget = min(requested, window - prompt_len)``, never negative, never above either."""
+    """``(budget, remaining)``: the budget is ``run_e1_harness.plan_new_tokens`` (``min(requested, window - prompt_len)``,
+    0 = over window); ``remaining`` is reported next to it."""
     if window < 1:
         raise ValueError(f"window must be >= 1, got {window}")
-    if requested < 1:
-        raise ValueError(f"max_new_tokens must be >= 1, got {requested}")
-    remaining = int(window) - int(prompt_len)
-    return max(0, min(int(requested), remaining)), remaining
+    return _e1().plan_new_tokens(int(window), int(prompt_len), int(requested)), int(window) - int(prompt_len)
 
 
 def repetition_stats(ids: Sequence[int], text: str) -> dict[str, Any]:
@@ -872,7 +870,7 @@ def greedy_complete(model: Any, tok: Any, prompt_ids: Sequence[int], *, device: 
     budget, remaining = strict_generation_budget(window, plen, max_new_tokens)
     base = {"prompt_len": plen, "budget": budget, "remaining": remaining, "requested": int(max_new_tokens)}
     if budget <= 0:
-        return {**base, "status": "over_window", "new_ids": [], "text": "", "raw_text": "", "ended_by": "over_window",
+        return {**base, "status": RM.STATUS_OVER_WINDOW, "new_ids": [], "text": "", "raw_text": "", "ended_by": RM.STATUS_OVER_WINDOW,
                 "seconds": 0.0}
     eos = formats.EOS_ID
     sep = tok.get_vocab().get(formats.FILE_SEP)
@@ -1098,7 +1096,7 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
     rep_values: list[float] = []
     for i, (p, g) in enumerate(zip(problems, gens, strict=True)):
         res = by_index.get(i)
-        status = res.status if res is not None else "over_window"
+        status = res.status if res is not None else RM.STATUS_OVER_WINDOW
         counts[status] = counts.get(status, 0) + 1
         ended[g["ended_by"]] = ended.get(g["ended_by"], 0) + 1
         passed += int(bool(res is not None and res.passed))
@@ -1137,7 +1135,9 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
     generated = sum(1 for g in gens if g["status"] == "generated")
     entry.update(
         status="ok", problems_scored=n, passed=passed, pass_at_1=H.wilson_interval(passed, n), counts=counts,
-        over_window=counts.get("over_window", 0), problems_generated=generated,
+        over_window={"problems": counts.get(RM.STATUS_OVER_WINDOW, 0), "denominator": RM.OVER_WINDOW_DENOMINATOR,
+                     "names": [p.pid for p, g in zip(problems, gens, strict=True) if g["status"] == RM.STATUS_OVER_WINDOW]},
+        problems_generated=generated,
         infra_errors=counts.get(RM.ex.STATUS_INFRA_ERROR, 0), toolchain_skipped=counts.get(RM.ex.STATUS_SKIPPED, 0),
         denominator_note="every selected problem; over_window / infra_error / skipped count as failures",
         parse=({"measured": True, "method": "ast.parse of the assembled candidate (no execution)", "n": parse_n,
@@ -1196,16 +1196,45 @@ def portable_sample_row(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def gold_items(suite: str, problems: Sequence[Problem]) -> list[Any]:
+    return [LC.GoldItem(suite, p.pid, p.path, p.gold[0], p.gold[1]) for p in problems if p.gold is not None]
+
+
+def gold_decontamination(problems_by_suite: dict[str, list[Problem]], suite_paths: dict[str, Path], *, check: bool,
+                         freeze_path: Optional[Path], ack_unavailable: bool,
+                         registry_path: Path = REGISTRY_PATH) -> dict[str, Any]:
+    """Once per invocation: ``likelihood_code_eval.build_eval_contract`` over the gold-bearing suites' files (registry
+    entry + frozen digest of the file actually scored, fails closed) and, with ``check``, the frozen-registry
+    ``DeconSuite`` (via ``RegistryDecontaminator``) asked whether each gold document would be dropped from the corpus."""
+    gold_files = {name: Path(suite_paths[name]) for name, problems in problems_by_suite.items()
+                  if any(p.gold is not None for p in problems)}
+    if not gold_files:
+        return {"gold_files": {}, "contract": None, "decontamination": "no gold-bearing suite selected"}
+    contract, decontaminator = LC.build_eval_contract(gold_files, registry_path=registry_path, freeze_path=freeze_path,
+                                                      ack_unavailable=ack_unavailable, build_suite=check)
+    items = [it for name in gold_files for it in gold_items(name, problems_by_suite[name])]
+    if check and decontaminator is not None:
+        verdict: Any = LC.decontamination_verdict(LC.decontamination_coverage(items, decontaminator))
+    elif check:
+        verdict = {"sets": {}, "uncovered_sets": sorted(gold_files), "numbers_usable": False,
+                   "error": "decontamination not run: " + "; ".join(contract["errors"])}
+    else:
+        verdict = "not checked (--no-gold-decontamination-check): the gold-span numbers are not cleared for use"
+    return {"gold_files": gold_files, "contract": contract, "decontamination": verdict}
+
+
 def score_gold(model: Any, tok: Any, problems_by_suite: dict[str, list[Problem]], *, device: Any,
-               doc_start: tuple[int, str], window: int, byte_table: Any) -> dict[str, Any]:
-    """Gold-span BPB per suite (``likelihood_code_eval``); over-window items are excluded and counted, never truncated."""
+               doc_start: tuple[int, str], window: int, byte_table: Any, decon: dict[str, Any],
+               ckpt: Optional[Path] = None, dtype: Any = None, command: Sequence[str] = ()) -> dict[str, Any]:
+    """Gold-span BPB per suite (``likelihood_code_eval.score_gold_items``); over-window items are excluded and counted,
+    never truncated. ``decon`` is ``gold_decontamination``'s record; with ``ckpt`` the block also carries the likelihood
+    eval's ``build_identity`` and ``comparability`` (so ``reports_comparable`` applies to two gold blocks)."""
     out: dict[str, Any] = {}
     for suite, problems in problems_by_suite.items():
-        with_gold = [p for p in problems if p.gold is not None]
-        if not with_gold:
+        items = gold_items(suite, problems)
+        if not items:
             out[suite] = {"status": "UNMEASURED", "reason": "no reference solutions in this dataset"}
             continue
-        items = [LC.GoldItem(suite, p.pid, p.path, p.gold[0], p.gold[1]) for p in with_gold]
         keep, over = [], []
         for it in items:
             if len(LC.encode_gold_item(tok, it, doc_start).ids) > int(window):
@@ -1223,10 +1252,19 @@ def score_gold(model: Any, tok: Any, problems_by_suite: dict[str, list[Problem]]
                       "gold_tokens": s["gold_tokens"], "gold_bytes": s["gold_bytes"], "nll_nats": s["nll_nats"],
                       "bpb": s["bpb"], "boundary_excluded": s["boundary_excluded"], "per_item_bpb": s["per_item_bpb"],
                       "seconds": time.perf_counter() - started}
-    return {"window": int(window), "doc_start": list(doc_start), "suites": out,
-            "decontamination": "not checked here: likelihood_code_eval records bash/powershell suites as NOT covered by "
-                               "OrreryZeroDecontaminator; run likelihood_code_eval --decontamination-only before using "
-                               "gold-span numbers as clean"}
+    block: dict[str, Any] = {"window": int(window), "doc_start": list(doc_start), "suites": out,
+                             "contract": decon.get("contract"), "decontamination": decon.get("decontamination")}
+    scored = {k: v["n_items"] for k, v in out.items() if v.get("status") == "ok"}
+    gold_files = {k: v for k, v in decon.get("gold_files", {}).items() if k in scored}
+    if ckpt is not None and decon.get("contract") is not None and gold_files:
+        block["identity"] = LC.build_identity(
+            model_spec=str(ckpt), model=model, tokenizer=tok, tokenizer_dir=None, device=device, dtype=dtype,
+            doc_start=doc_start, window=window, command=list(command), contract=decon["contract"], gold_files=gold_files,
+            limit=None, item_counts=scored)
+        block["comparability"] = LC.comparability(block["identity"], decon["contract"], decon["decontamination"])
+    else:
+        block["comparability"] = {"comparable": False, "reasons": ["no eval contract for the scored gold sets"]}
+    return block
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1237,21 +1275,29 @@ _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_m
 
 
 def checkpoint_identity(ckpt: Path) -> dict[str, Any]:
-    """sha256 of every top-level file of an HF checkpoint dir, grouped; a sibling ``stage_receipt.json`` is cross-checked."""
+    """sha256 of every top-level file of an HF checkpoint dir, grouped; a sibling ``stage_receipt.json`` is cross-checked.
+
+    Config and ``*.safetensors`` digests come from ``quant_gate_protocol.checkpoint_fingerprint`` (the fingerprint the
+    likelihood eval and the quant gate record); every other file is hashed here, so each file is read once."""
+    from orrery.quant_gate_protocol import checkpoint_fingerprint
+
     ckpt = Path(ckpt)
+    fingerprint = checkpoint_fingerprint(ckpt)
+    if fingerprint is None:
+        raise BaselineError(f"{path_label(ckpt)} is not a release dir with config.json and *.safetensors weights")
+    known = {**fingerprint["weights"], "config.json": fingerprint["config_sha256"]}
     files: dict[str, Any] = {}
     for f in sorted(p for p in ckpt.iterdir() if p.is_file()):
-        files[f.name] = {"bytes": f.stat().st_size, "sha256": sha256_file(f)}
+        files[f.name] = {"bytes": f.stat().st_size, "sha256": known.get(f.name) or sha256_file(f)}
     weights = {k: v["sha256"] for k, v in files.items() if k.endswith(_WEIGHT_SUFFIXES)}
-    if not weights:
-        raise BaselineError(f"{path_label(ckpt)} holds no weight file")
     ident: dict[str, Any] = {
         "label": checkpoint_label(ckpt),
         "path": path_label(ckpt),
         "name_hint": "/".join(ckpt.resolve().parts[-2:]),
         "files": files,
+        "weights_fingerprint": fingerprint,
         "weights_sha256": weights,
-        "config_sha256": files.get("config.json", {}).get("sha256"),
+        "config_sha256": fingerprint["config_sha256"],
         "tokenizer_sha256": {k: files[k]["sha256"] for k in _TOKENIZER_FILES if k in files},
         "remote_code_files_sha256": {k: v["sha256"] for k, v in files.items() if k.endswith(".py")},
     }
@@ -1336,7 +1382,8 @@ def _byte_table(tok: Any, model: Any) -> Any:
 
 def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, ident: dict[str, Any], label: str, anchor: Optional[Anchor],
                    problems_by_suite: dict[str, list[Problem]], suite_meta: dict[str, Any], controls: dict[str, Any],
-                   settings: ExecSettings, overlap: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                   settings: ExecSettings, overlap: Optional[dict[str, Any]] = None,
+                   gold_decon: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Score one checkpoint. ``ident`` (``checkpoint_identity``) and the invocation-unique ``label`` are settled by the
     caller before anything is written, so ``<out>/<label>/samples.jsonl`` is never shared between checkpoints."""
     import torch
@@ -1410,7 +1457,8 @@ def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, ident: dict[str, Any
     if "gold" in args.parts and problems_by_suite:
         t3 = time.perf_counter()
         receipt["gold_span_bpb"] = score_gold(model, tok, problems_by_suite, device=device, doc_start=doc_start,
-                                              window=args.window, byte_table=table)
+                                              window=args.window, byte_table=table, decon=gold_decon or {},
+                                              ckpt=ckpt, dtype=dtype, command=receipt["command"])
         timings["gold_seconds"] = time.perf_counter() - t3
     else:
         receipt["gold_span_bpb"] = {"status": "not run"}
@@ -1538,7 +1586,7 @@ def render_markdown(r: dict[str, Any]) -> str:
             parse = f"{pr['ok']}/{pr['n']}" if pr.get("measured") else "not measured"
             sb = s["stop_behavior"]
             lines.append(f"| {name} | ok | {validity} | {ci['rate']:.3f} [{ci['ci_lo']:.3f}, {ci['ci_hi']:.3f}] "
-                         f"| {s['passed']}/{s['problems_scored']} | {s['over_window']} | {parse} | {_fmt(sb['eos_rate'], 2)} "
+                         f"| {s['passed']}/{s['problems_scored']} | {s['over_window']['problems']} | {parse} | {_fmt(sb['eos_rate'], 2)} "
                          f"| {_fmt(sb['output_limit_rate'], 2)} | {_fmt(s['repetition']['rate'], 2)} |")
         lines.append("")
     g = r.get("gold_span_bpb") or {}
@@ -1549,7 +1597,14 @@ def render_markdown(r: dict[str, Any]) -> str:
                 lines.append(f"| {name} | {s['n_items']} | {s['over_window_excluded']} | {s['gold_bytes']} | {s['bpb']:.5f} |")
             else:
                 lines.append(f"| {name} | - | - | - | {s.get('status')} ({s.get('reason')}) |")
-        lines += ["", f"Decontamination: {g['decontamination']}", ""]
+        dv = g.get("decontamination")
+        if isinstance(dv, dict):
+            dv = (f"numbers usable: {dv.get('numbers_usable')}, uncovered sets {dv.get('uncovered_sets')}"
+                  + (f" ({dv['error']})" if dv.get("error") else ""))
+        cmp_ = g.get("comparability") or {}
+        lines += ["", f"Decontamination (frozen-registry suite, likelihood_code_eval): {dv}",
+                  f"Comparable (likelihood_code_eval.comparability): {cmp_.get('comparable')}"
+                  + (f"; reasons: {'; '.join(cmp_.get('reasons') or [])}" if cmp_.get("reasons") else ""), ""]
     if r.get("controls"):
         lines += ["## Controls", "", "| suite | result | references pass (via) | negatives caught | inconclusive |",
                   "|---|---|---|---|---:|"]
@@ -1656,6 +1711,19 @@ def compare_receipts(receipts: Sequence[dict[str, Any]], names: Optional[Sequenc
                                      "denominator": [va["problems_scored"], vb["problems_scored"]],
                                      "delta_pass_at_1": vb["pass_at_1"]["rate"] - va["pass_at_1"]["rate"]}
             entry["pass_at_1"] = suites
+            ga, gb = ra.get("gold_span_bpb") or {}, rb.get("gold_span_bpb") or {}
+            if not ga.get("suites") or not gb.get("suites"):
+                entry["gold_span_bpb"] = {"status": "missing", "reason": "gold-span not scored in both receipts"}
+            else:
+                ok, reasons = LC.reports_comparable(ga, gb)  # the likelihood eval's own identity/comparability rule
+                if not ok:
+                    refused += 1
+                    entry["gold_span_bpb"] = {"status": "refused", "reasons": reasons}
+                else:
+                    both = sorted(k for k in ga["suites"] if ga["suites"][k].get("status") == "ok"
+                                  and (gb["suites"].get(k) or {}).get("status") == "ok")
+                    entry["gold_span_bpb"] = {"status": "comparable", "delta_bpb": {
+                        k: gb["suites"][k]["bpb"] - ga["suites"][k]["bpb"] for k in both}}
             pairs.append(entry)
     return {"schema": SCHEMA + "-compare", "created_utc": utc_now(),
             "receipts": [{"name": n, "weights_sha256": r["checkpoint"]["weights_sha256"], "created_utc": r.get("created_utc"),
@@ -1798,6 +1866,12 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
                         "execution still needs --allow-unsandboxed-exec")
     r.add_argument("--training-manifest", type=Path, default=None,
                    help="shard manifest of the checkpoint's training set, checked against the anchor's repo split")
+    r.add_argument("--gold-decontamination-check", action=argparse.BooleanOptionalAction, default=True,
+                   help="check the gold documents against the frozen-registry decontamination suite (likelihood_code_eval)")
+    r.add_argument("--eval-freeze", type=Path, default=None,
+                   help="a written eval freeze to verify and use instead of freezing the registry now")
+    r.add_argument("--ack-unavailable", action="store_true",
+                   help="accept a freeze that lists unavailable evals (recorded; otherwise gold-span is non-comparable)")
     r.add_argument("--timeout", type=float, default=RM.ex.DEFAULT_RUN_TIMEOUT)
     r.add_argument("--compile-timeout", type=float, default=RM.ex.DEFAULT_COMPILE_TIMEOUT)
     r.add_argument("--workers", type=int, default=4)
@@ -1851,6 +1925,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
     problems_by_suite: dict[str, list[Problem]] = {}
     suite_meta: dict[str, Any] = {}
     problems_full: dict[str, int] = {}
+    suite_paths: dict[str, Path] = {}
     needs_suites = any(p in args.parts for p in ("pass1", "gold", "controls"))
     for name in (args.suites if needs_suites else []):
         try:
@@ -1861,6 +1936,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
             continue
         problems = load_suite(name, path, limit=args.suite_limit[name])
         problems_by_suite[name] = problems
+        suite_paths[name] = path
         problems_full[name] = len(load_suite(name, path, limit=None)) if args.plan else len(problems)
         meta.update(selected=len(problems), selected_ids_sha256=sha256_bytes("\n".join(p.pid for p in problems).encode()),
                     selected_ids=[p.pid for p in problems], selection=f"first {args.suite_limit[name]} in dataset order"
@@ -1880,6 +1956,11 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
         ident = checkpoint_identity(Path(ckpt))
         identities.append({**ident, "hash_seconds": time.perf_counter() - t})
     labels = assign_labels(args.checkpoints, identities)
+    gold_decon = None
+    if "gold" in args.parts and problems_by_suite:
+        print("gold-span: eval contract + decontamination coverage (likelihood_code_eval)", flush=True)
+        gold_decon = gold_decontamination(problems_by_suite, suite_paths, check=args.gold_decontamination_check,
+                                          freeze_path=args.eval_freeze, ack_unavailable=args.ack_unavailable)
     controls: dict[str, Any] = {}
     if "controls" in args.parts and problems_by_suite:
         print("controls: canonical must pass, deliberate wrong answers must fail", flush=True)
@@ -1888,7 +1969,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
     for ckpt, ident, label in zip(args.checkpoints, identities, labels, strict=True):
         receipt = run_checkpoint(Path(ckpt), args, ident=ident, label=label, anchor=anchor,
                                  problems_by_suite=problems_by_suite, suite_meta=suite_meta, controls=controls,
-                                 settings=settings, overlap=overlap)
+                                 settings=settings, overlap=overlap, gold_decon=gold_decon)
         receipt["infra_errors"] = infra_error_count(receipt)
         receipt = portable_value(receipt, REPO_ROOT)  # defence in depth: no absolute local path reaches a receipt
         _write_text_atomic(out_dir / f"{label}.baseline.json", json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
@@ -1901,8 +1982,8 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
 
 def assign_labels(checkpoints: Sequence[Path], identities: Sequence[dict[str, Any]]) -> list[str]:
     """One label per checkpoint, unique within the invocation: the directory-derived label, suffixed with the first 8 hex
-    digits of the weights sha256 when it collides, then with a counter if that still collides. The same directory
-    passed twice is refused."""
+    digits of the combined weights fingerprint (``checkpoint_fingerprint``) when it collides, then with a counter if that
+    still collides. The same directory passed twice is refused."""
     resolved = [str(Path(c).resolve()) for c in checkpoints]
     dupes = sorted({r for r in resolved if resolved.count(r) > 1})
     if dupes:
@@ -1910,7 +1991,7 @@ def assign_labels(checkpoints: Sequence[Path], identities: Sequence[dict[str, An
     base = [str(i["label"]) for i in identities]
     labels: list[str] = []
     for b, ident in zip(base, identities, strict=True):
-        label = b if base.count(b) == 1 else f"{b}-{next(iter(sorted(ident['weights_sha256'].values())))[:8]}"
+        label = b if base.count(b) == 1 else f"{b}-{ident['weights_fingerprint']['weights_sha256'][:8]}"
         candidate, n = label, 2
         while candidate in labels or (candidate in base and candidate != b):
             candidate = f"{label}-{n}"
