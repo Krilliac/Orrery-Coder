@@ -226,9 +226,15 @@ has not been checked.
     which a local path was replaced (usually an executor `stderr_tail`) is listed in `redacted_fields`. Only the path
     itself is replaced, by its `portable_path` label (`<WORK>/...` under the repository, else
     `<WORK>/external/<16 hex digits of its sha256>/<file name>`); the rest of the message (an assertion, a compiler
-    error, a traceback's line numbers) is kept. Paths are recognised anywhere in a string: any Windows drive or UNC path,
-    a quoted absolute POSIX path, and an unquoted POSIX path under `/tmp`, `/var`, `/srv`, `/opt`, `/mnt`, `/home`,
-    `/Users`, `/root`, `/private`, `/run`, `/media`, `tempfile.gettempdir()`, `$TMPDIR` or `$HOME`. Every other
+    error, a traceback's line numbers) is kept. Paths are recognised anywhere in a string: a `file://` URL, any Windows
+    drive or UNC path (a space continues an unquoted path when the next word reaches another separator, so
+    `C:\Program Files\x\y.py` is one path), a quoted absolute POSIX path, and an unquoted POSIX path under `/tmp`,
+    `/var`, `/srv`, `/opt`, `/mnt`, `/home`, `/Users`, `/root`, `/private`, `/run`, `/media`, `tempfile.gettempdir()`,
+    `$TMPDIR` or `$HOME`. The redaction fails closed: if the result still holds anything that looks like a local path
+    (a drive letter, a UNC prefix, a quoted `/`, `/home/`, `/Users/` or `/root/` anywhere, `file:`, or one of those
+    roots), the whole string is replaced by `<local diagnostic redacted>`, as before. A space inside the last component
+    of an unquoted path cannot be told from prose, so `C:\dir\My File.txt` keeps ` File.txt` (the drive and directories
+    are replaced). Every other
     `portable_value` user (the likelihood report, the multilang and E1 receipts, the ladder and corpus receipts) gets the
     same rule. The token ids are never redacted, so the model's text can still be decoded from them.
 - **Gold-span BPB.** The likelihood of the reference completion, scored with `likelihood_code_eval`. Items over the window

@@ -104,6 +104,7 @@ def portable_path(path: str | Path, root: Path) -> str:
 _POSIX_LOCAL_ROOTS = ("/tmp", "/var", "/srv", "/opt", "/mnt", "/home", "/Users", "/root", "/private", "/run", "/media")
 # Characters that end an unquoted path inside free text (tracebacks, compiler output, error messages).
 _PATH_STOP = r"""\s"'<>|,;()\[\]{}`"""
+REDACTED_DIAGNOSTIC = "<local diagnostic redacted>"
 
 
 def _posix_local_roots() -> tuple[str, ...]:
@@ -114,32 +115,66 @@ def _posix_local_roots() -> tuple[str, ...]:
     return tuple(sorted(roots, key=len, reverse=True))
 
 
+def _unquoted_tail(separators: str) -> str:
+    """Path characters up to a stop character; a single space continues the path only when the next word reaches
+    another separator (``C:\\Program Files\\x\\y.py``), so prose after a path is kept."""
+    return rf"(?:[^{_PATH_STOP}]|[ ](?=[^{_PATH_STOP}]*[{separators}]))*"
+
+
 def _embedded_path_pattern() -> re.Pattern[str]:
     roots = "|".join(re.escape(r) for r in _posix_local_roots())
+    win_tail = _unquoted_tail(r"\\/")
+    posix_tail = _unquoted_tail("/")
     return re.compile(
+        # a file URL: the whole URL is one path (group "url" holds the part after the scheme)
+        rf"(?i:file://(?:localhost)?)(?P<url>/{win_tail})"
         # a quoted absolute path (may contain spaces): Windows drive, UNC, or POSIX with at least two components
-        r"""(?<=["'])(?:[A-Za-z]:[\\/]|\\\\[^"'\n\\]+\\|/[^"'\n/]+/)[^"'\n]*"""
+        r"""|(?<=["'])(?:[A-Za-z]:[\\/]|\\\\[^"'\n\\]+\\|/[^"'\n/]+/)[^"'\n]*"""
         # an unquoted Windows drive or UNC path
-        rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^{_PATH_STOP}]*"
-        rf"|(?<![\\\w])\\\\[^{_PATH_STOP}\\]+\\[^{_PATH_STOP}]*"
-        # an unquoted POSIX path under a local root
-        rf"|(?<![\w.~/-])(?:{roots})(?=/|[{_PATH_STOP}:]|$)[^{_PATH_STOP}]*"
+        rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]{win_tail}"
+        rf"|(?<![\\\w])\\\\[^{_PATH_STOP}\\]+\\{win_tail}"
+        # an unquoted POSIX path under a local root (also after another '/', as in a doubled separator)
+        rf"|(?<![\w.~-])(?:{roots})(?=/|[{_PATH_STOP}:]|$){posix_tail}"
     )
+
+
+def _label_match(m: re.Match[str], root: Path) -> str:
+    url = m.group("url")
+    if url is not None:  # file:///C:/x -> C:/x ; file:///tmp/x -> /tmp/x
+        path = url[1:] if re.match(r"/[A-Za-z]:[\\/]", url) else url
+        return portable_path(path, root)
+    return portable_path(m.group(0), root)
 
 
 def redact_embedded_paths(text: str, root: Path) -> str:
     """Replace every absolute local path inside ``text`` by its ``portable_path`` label, keeping the rest of the text
     (an assertion message or a compiler error survives; ``File "<WORK>/external/<id>/main.py", line 3``)."""
-    return _embedded_path_pattern().sub(lambda m: portable_path(m.group(0), root), text)
+    return _embedded_path_pattern().sub(lambda m: _label_match(m, root), text)
+
+
+def _local_path_left(text: str) -> bool:
+    """Fail-closed detector run after ``redact_embedded_paths``: anything that still looks like an absolute local path
+    (a drive letter, a UNC prefix, a quoted '/', /home|Users|root/ anywhere, a file:// URL, a local POSIX root)."""
+    roots = "|".join(re.escape(r) for r in _posix_local_roots())
+    return re.search(
+        r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]"
+        r"|\\\\[^\\\s\"']+\\"
+        r"|[\"']/"
+        r"|/(?:home|Users|root)/"
+        r"|(?i:file:/)"
+        rf"|(?<![\w.~-])(?:{roots})/",
+        text) is not None
 
 
 def portable_value(value: Any, root: Path) -> Any:
     """Label absolute path fields recursively, including paths used as mapping keys.
 
-    A one-line string that is itself an absolute path becomes its ``portable_path`` label. Inside any other string, each absolute
-    local path (any Windows drive or UNC path; a quoted absolute POSIX path; an unquoted POSIX path under /tmp, /var,
-    /srv, /opt, /mnt, /home, /Users, /root, ..., the temp dir or $HOME) is replaced by its label and the rest of the text
-    is kept."""
+    A one-line string that is itself an absolute path becomes its ``portable_path`` label. Inside any other string, each
+    absolute local path (a file:// URL; any Windows drive or UNC path, including one with spaces in a directory name; a
+    quoted absolute POSIX path; an unquoted POSIX path under /tmp, /var, /srv, /opt, /mnt, /home, /Users, /root, ...,
+    the temp dir or $HOME) is replaced by its label and the rest of the text is kept. Fail closed: if the result still
+    holds anything that looks like a local path (``_local_path_left``), the whole string becomes
+    ``REDACTED_DIAGNOSTIC``."""
     if isinstance(value, dict):
         return {portable_value(k, root): portable_value(v, root) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -147,5 +182,6 @@ def portable_value(value: Any, root: Path) -> Any:
     if isinstance(value, str):
         if "\n" not in value and (PureWindowsPath(value).is_absolute() or value.startswith("/")):
             return portable_path(value, root)
-        return redact_embedded_paths(value, root)
+        out = redact_embedded_paths(value, root)
+        return REDACTED_DIAGNOSTIC if _local_path_left(out) else out
     return value

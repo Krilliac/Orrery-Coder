@@ -7,6 +7,7 @@ import functools
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -266,7 +267,48 @@ def test_portable_value_covers_the_temp_dir_and_home(monkeypatch):
 
 
 def test_portable_value_leaves_text_without_local_paths_alone():
-    for text in ("path.split('/') and '/a'", "x/tmp/y and https://h/tmp/z", "a / b", "echo $HOME", "ratio 3/4"):
+    for text in ("x/tmp/y and https://h/tmp/z", "a / b", "echo $HOME", "ratio 3/4", "path.split('.')"):
         assert ap.portable_value(text, Path("/w")) == text
     root = Path("Z:/w") if os.name == "nt" else Path("/w")
     assert ap.portable_value({"p": str(root / "sub" / "f.json")}, root) == {"p": "<WORK>/sub/f.json"}
+
+
+# Inputs the segment-only redaction alone used to leak (each one fails without the fixes and the backstop): the
+# forbidden pieces are the parts of the local path that must not survive.
+LEAKY_TEXTS = [
+    pytest.param("run failed: C:\\Program Files\\Orrery Tools\\bin\\run.py: exit 1",
+                 ["Program Files", "Orrery Tools", "Tools\\bin", "bin\\run"], id="windows-path-with-spaces"),
+    pytest.param("loaded file:///C:/Users/me/proj/x.py and file:///tmp/build/y.py",
+                 ["file:", "C:/", "Users", "/tmp/"], id="file-url"),
+    pytest.param("copy to \\\\fs01\\team share\\proj\\a.py failed", ["fs01", "team share", "share\\proj"], id="unc"),
+    pytest.param("open failed: //home/x/proj/a.py (joined twice) at line 3", ["/home/", "home/x"], id="home-mid-line"),
+    pytest.param('Traceback (most recent call last):\n  File "/tmp/pytest-7/t/main.py", line 3, in <module>\n'
+                 "OSError: cannot read /tmp/orrery run/data.json: denied",
+                 ["/tmp/", "orrery run", "run/data.json"], id="tmp-path-in-traceback"),
+]
+
+
+def _absolute_path_left(out: str) -> bool:
+    return ap._local_path_left(out) or re.search(r"[A-Za-z]:[\\/]|\\\\|(?<![\w.~<>-])/(?:tmp|home|Users)\b", out) is not None
+
+
+@pytest.mark.parametrize("text,forbidden", LEAKY_TEXTS)
+def test_no_absolute_path_survives_portable_value(text, forbidden):
+    """Security review of cycle 2 #6: unquoted Windows paths with spaces, file:// URLs, UNC paths, /home in the middle
+    of a line and temp paths in a traceback are replaced (or the string is blanked); no absolute path survives."""
+    out = ap.portable_value(text, Path("Z:/nonexistent-root") if os.name == "nt" else Path("/nonexistent-root"))
+    assert not _absolute_path_left(out), out
+    for piece in forbidden:
+        assert piece not in out, (piece, out)
+
+
+@pytest.mark.parametrize("text,forbidden", LEAKY_TEXTS)
+def test_the_backstop_blanks_what_the_segment_redaction_misses(monkeypatch, text, forbidden):
+    """Fail closed: with the segment redaction disabled, the old detector still blanks the whole string."""
+    monkeypatch.setattr(ap, "redact_embedded_paths", lambda t, root: t)
+    assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
+
+
+def test_quoted_slash_and_relative_home_paths_are_blanked_as_before():
+    for text in ("path.split('/') and '/a'", "cp build/home/me/out.txt failed"):
+        assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
