@@ -660,9 +660,11 @@ def test_resume_check_only_runs_the_resume_checks_and_writes_nothing(world, tmp_
     shutil.copytree(world["local"], run)
     state = next((run / "runs").glob("*/state.step000000004.pt"))
     before = sorted((p.relative_to(run), p.stat().st_size) for p in run.rglob("*") if p.is_file())
+    dirs_before = sorted(p.relative_to(run) for p in run.rglob("*") if p.is_dir())
     out = train_lm.main(world["coord_argv"](run, "--resume-state", str(state), "--resume-check-only"))
-    assert out["resume_check_only"] is True and out["step"] == 4
+    assert out["resume_check_only"] is True and out["step"] == 4 and out["resume_lr_changes"] == []
     assert sorted((p.relative_to(run), p.stat().st_size) for p in run.rglob("*") if p.is_file()) == before
+    assert sorted(p.relative_to(run) for p in run.rglob("*") if p.is_dir()) == dirs_before
     with pytest.raises(ValueError, match="seed"):
         train_lm.main(world["coord_argv"](run, "--seed", "99", "--resume-state", str(state), "--resume-check-only"))
     with pytest.raises(ValueError, match="needs --resume-state"):

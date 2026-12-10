@@ -57,6 +57,7 @@ Exit codes:
 | 6 | Resume check |
 | 7 | Coordinator launch unconfirmed |
 | 8 | Coordinator up, start the Node1 worker by hand |
+| 9 | Inner optimizer could not be carried from the cloud state (the converter runs with `--inner-optimizer carry`) |
 
 Notes:
 

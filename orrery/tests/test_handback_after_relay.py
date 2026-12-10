@@ -93,8 +93,18 @@ def fakes(world, monkeypatch):
         "cim_result": {"rv": 0, "pid": 4711},
         "worker_joins": True,
         "trainer_cmds": [],
+        "probe_scripts": [],
         "run": None,
+        "cloud": cloud,
     }
+
+    def use_cloud(path):
+        h = hb.read_state_header(path)
+        state["cloud"] = path
+        state["pointer"].update(sha256=har.sha256_file(path), size_bytes=path.stat().st_size, run_id=h["extra"]["run_id"],
+                                step=int(h["step"]), path=f"state/step_{int(h['step']):06d}/training_state.pt")
+
+    state["use_cloud"] = use_cloud
 
     def hf_download(repo_id, filename, local_dir, *, revision, force=False):
         assert repo_id == "test-owner/test-ckpt" and revision == REVISION
@@ -103,7 +113,7 @@ def fakes(world, monkeypatch):
         if filename == "latest.json":
             dest.write_text(json.dumps(state["pointer"]), encoding="utf-8")
         else:
-            shutil.copyfile(cloud, dest)
+            shutil.copyfile(state["cloud"], dest)
             if state["corrupt_download"]:
                 with dest.open("r+b") as fh:
                     fh.seek(100)
@@ -126,6 +136,7 @@ def fakes(world, monkeypatch):
     def ssh_run(host, script, *, timeout=60.0):
         if state["ssh_probe"] is None:
             raise AssertionError("unexpected SSH call")
+        state["probe_scripts"].append(script)
         return 0, json.dumps(state["ssh_probe"])
 
     def ssh_stdin(host, script, *, timeout=120.0):
@@ -264,6 +275,9 @@ def test_real_run_creates_the_node1_worker_through_cim_and_waits_for_it_to_join(
     script = fakes["cim_scripts"][0]
     assert "Invoke-CimMethod -ClassName Win32_Process -MethodName Create" in script and "CurrentDirectory='C:\\node1\\code'" in script
     assert all(c[0] != "ssh" for c in fakes["launched"])  # nothing tied to a local SSH session
+    assert har.NODE1_MARKER in script  # the created command line carries the marker the probe looks for
+    probe = fakes["probe_scripts"][0]
+    assert har.NODE1_MARKER in probe and "launch_node1_worker" in probe and "orrery\\.train_lm" in probe
 
 
 def test_cim_failures_fall_back_to_the_printed_command(world, fakes):
@@ -279,7 +293,7 @@ def test_cim_failures_fall_back_to_the_printed_command(world, fakes):
     fakes["run"] = run2
     assert har.main(["--run-dir", str(run2), "--node1-launch", "cim", "--node1-ssh-host", "node1-test",
                      "--node1-confirm-minutes", "0"]) == har.EXIT_NODE1_MANUAL
-    assert "no sync round" in _events(run2)[-1]["reason"]
+    assert "no sync round" in _events(run2)[-1]["reason"] and "PID 7" in _events(run2)[-1]["reason"]
 
 
 def test_a_node1_worker_already_running_is_not_launched_twice(world, fakes):
@@ -369,6 +383,7 @@ def test_real_run_refuses_while_a_trainer_runs_for_the_run_dir(world, fakes, mon
     assert har.main(["--run-dir", str(run)]) == har.EXIT_REFUSED
     assert _events(run)[-1]["reason"] == "trainer_or_supervisor_running"
     assert (run / "latest.json").read_bytes() == latest_before and fakes["launched"] == []
+    assert fakes["trainer_cmds"] == []  # refused before the GPU resume check, not only before latest.json
 
 
 def test_real_run_refuses_when_the_coordinator_repo_lacks_the_handback_code(world, fakes, tmp_path):
@@ -379,3 +394,45 @@ def test_real_run_refuses_when_the_coordinator_repo_lacks_the_handback_code(worl
     assert har.main(["--run-dir", str(run)]) == har.EXIT_REFUSED
     assert _events(run)[-1]["reason"] == "coordinator_repo_lacks_handback"
     assert "download_start" not in _names(run)
+
+
+def test_refuses_unless_the_inner_optimizer_is_carried(world, fakes):
+    run = _run_dir(world, "har_nocarry")
+    fakes["use_cloud"](world["cloud_state_plain"])  # optimizer options differ: the converter cannot carry
+    latest_before = (run / "latest.json").read_bytes()
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_OPTIMIZER_NOT_CARRIED
+    assert _events(run)[-1]["reason"] == "inner_optimizer_not_carried"
+    assert (run / "latest.json").read_bytes() == latest_before and fakes["trainer_cmds"] == []
+
+
+def test_refuses_lr_changes_unless_accepted(world, fakes):
+    run = _run_dir(world, "har_lr", extra_child=("--muon-lr", "0.05"))
+    latest_before = (run / "latest.json").read_bytes()
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_CHECK
+    ev = _events(run)[-1]
+    assert ev["reason"] == "resume_lr_changes" and "muon_lr" in ev["changes"][0]
+    assert (run / "latest.json").read_bytes() == latest_before
+    run2 = _run_dir(world, "har_lr_ok", extra_child=("--muon-lr", "0.05"))
+    assert har.main(["--run-dir", str(run2), "--accept-lr-changes"]) == har.EXIT_NODE1_MANUAL
+    assert next(e for e in _events(run2) if e["event"] == "trainer_check_ok")["resume_lr_changes"]
+
+
+def _ps1(tmp_path, body, extra=""):
+    p = tmp_path / "launch_coordinator.ps1"
+    p.write_text("\ufeff$Py = 'C:\\py.exe'\n$Data = 'D:/data'\n" + extra
+                 + "$childArgs = @(\n    '--',\n    $Py, '-u', '-m', 'orrery.train_lm',\n" + body + "\n)\n", encoding="utf-8")
+    return p
+
+
+def test_ps1_child_args_resolves_only_what_it_can_read_exactly(tmp_path):
+    ok = _ps1(tmp_path, "    '--data-dir', $Data,  # trailing comment\n    # a comment line\n    '--note', 'it''s #1'")
+    assert har.ps1_child_args(ok) == ["--data-dir", "D:/data", "--note", "it's #1"]
+    for body in ('    "--data-dir", $Data', "    --data-dir", "    '--x', $env:FOO", "    '--x', $Unknown",
+                 "    '--x', ($Data + '/a')", "    '--x', 'unterminated"):
+        with pytest.raises(ValueError):
+            har.ps1_child_args(_ps1(tmp_path, body))
+    for extra_after in ("$childArgs += @('--seed', '1')\n", "$childArgs = @('--seed', '1')\n"):
+        p = _ps1(tmp_path, "    '--a'")
+        p.write_text(p.read_text(encoding="utf-8-sig") + extra_after, encoding="utf-8")
+        with pytest.raises(ValueError):
+            har.ps1_child_args(p)

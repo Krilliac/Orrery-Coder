@@ -36,7 +36,7 @@ Every step is logged as one JSON line to ``<run_dir>/handback_after_relay.jsonl`
 
 Exit codes: 0 done (or dry run passed), 2 refused / chain not clean, 3 wait timed out, 4 download or pointer check
 failed, 5 conversion failed, 6 resume check failed, 7 coordinator launch failed or unconfirmed, 8 coordinator launched
-but the Node1 worker must be started by hand (command printed).
+but the Node1 worker must be started by hand (command printed), 9 the cloud inner optimizer could not be carried.
 
 Threading: single-threaded; it starts detached processes (coordinator, SSH) and never stops or signals any process.
 """
@@ -61,6 +61,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 EXIT_OK, EXIT_REFUSED, EXIT_TIMEOUT, EXIT_FETCH, EXIT_CONVERT, EXIT_CHECK, EXIT_LAUNCH, EXIT_NODE1_MANUAL = 0, 2, 3, 4, 5, 6, 7, 8
+EXIT_OPTIMIZER_NOT_CARRIED = 9
+NODE1_MARKER = "orrery-handback-node1-worker"  # plain text in the created command line, found by the probe
 CHAIN_PROCESS_MARKERS = ("chain_relay_bursts.py", "resume_chain_after_burst.py", "launch_cloud_burst.py")
 TRAINER_PROCESS_MARKERS = ("orrery.train_lm", "orrery.supervise_train", "launch_coordinator")
 CHAIN_FAILURE_EVENTS = ("abort", "launch_failed", "resume_abort")
@@ -245,25 +247,68 @@ def ps1_env(path: Path) -> dict[str, str]:
     return {m.group(1): m.group(2) for m in _PS1_ENV.finditer(path.read_text(encoding="utf-8-sig"))}
 
 
+def _strip_ps1_comment(line: str) -> str:
+    """``line`` without a ``#`` comment that starts outside single quotes."""
+    quoted = False
+    for i, ch in enumerate(line):
+        if ch == "'":
+            quoted = not quoted
+        elif ch == "#" and not quoted:
+            return line[:i]
+    return line
+
+
+def _split_ps1_items(text: str) -> list[str]:
+    """Split an ``@( ... )`` body on commas and newlines outside single quotes (``''`` is an escaped quote)."""
+    items, cur, quoted = [], [], False
+    for ch in text:
+        if ch == "'":
+            quoted = not quoted
+            cur.append(ch)
+        elif ch in ",\n" and not quoted:
+            items.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if quoted:
+        raise ValueError("unterminated single-quoted string in $childArgs")
+    items.append("".join(cur).strip())
+    return [i for i in items if i]
+
+
+_PS1_SQ_ITEM = re.compile(r"^'((?:[^']|'')*)'$")
+_PS1_VAR_ITEM = re.compile(r"^\$([A-Za-z_]\w*)$")
+
+
 def ps1_child_args(path: Path) -> list[str]:
     """The ``train_lm`` arguments of ``launch_coordinator.ps1``: the ``$childArgs = @( ... )`` items after
-    ``'orrery.train_lm'``, with ``$Var`` references resolved from the script's single-quoted assignments.
-    Raises ``ValueError`` when the block is missing or names an unknown variable."""
+    ``'orrery.train_lm'``, ``$Var`` references resolved from the script's single-quoted assignments.
+
+    Fails loudly (``ValueError``) on anything it cannot resolve exactly: a missing block, a second assignment or a
+    ``$childArgs +=``, and any item that is not a single-quoted string or a ``$Name`` the script assigns with a
+    single-quoted string (double-quoted strings, bare words, ``$env:`` references, expressions)."""
     text = path.read_text(encoding="utf-8-sig")
-    m = re.search(r"^\s*\$childArgs\s*=\s*@\((.*?)^\s*\)", text, re.MULTILINE | re.DOTALL)
+    assigns = re.findall(r"^\s*\$childArgs\s*(\+?=)", text, re.MULTILINE | re.IGNORECASE)
+    if assigns != ["="]:
+        raise ValueError(f"{path}: expected exactly one '$childArgs = @(' assignment, found {assigns}")
+    if re.search(r"\$childArgs\s*\+=", text, re.IGNORECASE):
+        raise ValueError(f"{path}: $childArgs is appended to later ($childArgs +=)")
+    m = re.search(r"^\s*\$childArgs\s*=\s*@\((.*?)^\s*\)\s*$", text, re.MULTILINE | re.DOTALL)
     if m is None:
         raise ValueError(f"{path}: no $childArgs = @( ... ) block")
+    body = "\n".join(_strip_ps1_comment(line) for line in m.group(1).splitlines())
     vars_ = ps1_vars(path)
     items: list[str] = []
-    for line in m.group(1).splitlines():
-        line = line.split("#", 1)[0] if not line.strip().startswith("'") else line
-        for im in _PS1_ITEM.finditer(line):
-            if im.group(1) is not None:
-                items.append(im.group(1))
-            elif im.group(2) in vars_:
-                items.append(vars_[im.group(2)])
-            else:
-                raise ValueError(f"{path}: $childArgs names ${im.group(2)}, which the script does not assign")
+    for tok in _split_ps1_items(body):
+        sq = _PS1_SQ_ITEM.match(tok)
+        var = _PS1_VAR_ITEM.match(tok)
+        if sq:
+            items.append(sq.group(1).replace("''", "'"))
+        elif var and var.group(1) in vars_:
+            items.append(vars_[var.group(1)])
+        else:
+            raise ValueError(f"{path}: cannot resolve $childArgs item {tok!r} (only single-quoted strings and "
+                             "$Vars assigned a single-quoted string are accepted)")
     if "orrery.train_lm" not in items:
         raise ValueError(f"{path}: $childArgs does not run orrery.train_lm")
     return items[items.index("orrery.train_lm") + 1:]
@@ -412,9 +457,9 @@ def subprocess_env(pythonpath: Path) -> dict[str, str]:
     return env
 
 
-def preflight_launch(run_dir: Path, latest_sha_at_start: str | None, new_global: int, args: argparse.Namespace, log: EventLog) -> None:
-    from orrery import handback_cloud_to_local as hb
-
+def refuse_if_trainer_running(run_dir: Path) -> None:
+    """Refuse while a trainer, supervisor or coordinator launcher for ``run_dir`` runs (or the supervisor lock's pid
+    is alive). Fails closed when the process list cannot be read."""
     try:
         procs = list_processes()
     except Exception as exc:
@@ -429,6 +474,12 @@ def preflight_launch(run_dir: Path, latest_sha_at_start: str | None, new_global:
         busy += [p for p in procs if lock_pid and p["pid"] == lock_pid and p not in busy]
     if busy:
         raise Refused(EXIT_REFUSED, "trainer_or_supervisor_running", pids=[p["pid"] for p in busy])
+
+
+def preflight_launch(run_dir: Path, latest_sha_at_start: str | None, new_global: int, args: argparse.Namespace, log: EventLog) -> None:
+    from orrery import handback_cloud_to_local as hb
+
+    refuse_if_trainer_running(run_dir)
     latest = run_dir / "latest.json"
     now_sha = sha256_file(latest) if latest.is_file() else None
     if now_sha != latest_sha_at_start:
@@ -492,7 +543,9 @@ def node1_commands(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
         out["remote_log"] = log_path
         inner = body + f" *>> '{log_path.replace(chr(39), chr(39) * 2)}'"
         enc = base64.b64encode(inner.encode("utf-16-le")).decode("ascii")
-        out["create_command_line"] = f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {enc}"
+        # cmd.exe stays the worker loop's parent while it runs, so its command line carries the marker for the probe.
+        out["create_command_line"] = (f"cmd.exe /d /c title {NODE1_MARKER} & "
+                                      f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {enc}")
     if args.node1_ssh_host:
         out["from_this_pc"] = f"ssh {args.node1_ssh_host}  then:  {out['on_node1']}"
     return out
@@ -508,8 +561,8 @@ def node1_probe(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) -
         return cmds["error"]
     if not cmds.get("create_command_line"):
         return "launch_node1_worker.ps1 assigns no $Out (where the worker log would go)"
-    if len(cmds["create_command_line"]) > 32000:
-        return f"worker command line is {len(cmds['create_command_line'])} characters (Win32 limit 32,767); pass --node1-remote-script"
+    if len(cmds["create_command_line"]) > 8000:
+        return f"worker command line is {len(cmds['create_command_line'])} characters (cmd.exe limit 8,191); pass --node1-remote-script"
     v = cmds["vars"]
     paths = [p for p in (v.get("Py"), v.get("Code"), v.get("Out"), args.node1_remote_script) if p]
     if not (v.get("Py") and v.get("Code")):
@@ -517,7 +570,8 @@ def node1_probe(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) -
     quoted = ",".join("'" + p.replace("'", "''") + "'" for p in paths)
     probe = (
         f"$paths = @({quoted}); $missing = @($paths | Where-Object {{ -not (Test-Path -LiteralPath $_) }}); "
-        "$w = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'orrery\\.train_lm' }); "
+        "$w = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "
+        f"'orrery\\.train_lm|launch_node1_worker|launch_worker\\.ps1|{NODE1_MARKER}' }}); "
         "@{ missing = $missing; trainers = $w.Count } | ConvertTo-Json -Compress"
     )
     try:
@@ -535,8 +589,9 @@ def node1_probe(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) -
     return None
 
 
-def node1_create(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) -> str | None:
-    """Create the worker on Node1 through WMI (outside the SSH session); None on success, else the reason."""
+def node1_create(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) -> tuple[str | None, int | None]:
+    """Create the worker on Node1 through WMI (outside the SSH session): ``(None, pid)`` on success, else
+    ``(reason, pid or None)``."""
     cl = cmds["create_command_line"].replace("'", "''")
     cwd = cmds["vars"]["Code"].replace("'", "''")
     script = (
@@ -547,11 +602,12 @@ def node1_create(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) 
         rc, out = ssh_stdin(args.node1_ssh_host, script, timeout=120.0)
         res = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
     except Exception as exc:
-        return f"CIM create over SSH failed: {str(exc)[:160]}"
+        return f"CIM create over SSH failed: {str(exc)[:160]}", None
     log("node1_create", rc=rc, result=res, remote_log=cmds.get("remote_log"))
-    if rc != 0 or int(res.get("rv", -1)) != 0 or int(res.get("pid") or 0) <= 0:
-        return f"Win32_Process.Create did not start the worker (ssh rc={rc}, result={res})"
-    return None
+    pid = int(res.get("pid") or 0) or None
+    if rc != 0 or int(res.get("rv", -1)) != 0 or pid is None:
+        return f"Win32_Process.Create did not start the worker (ssh rc={rc}, result={res})", pid
+    return None, pid
 
 
 def confirm_worker(metrics: Path, offset: int, args: argparse.Namespace) -> dict[str, Any] | None:
@@ -620,6 +676,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--convert-timeout-minutes", type=float, default=60.0)
     p.add_argument("--check-timeout-minutes", type=float, default=30.0)
     p.add_argument("--trainer-check-timeout-minutes", type=float, default=30.0)
+    p.add_argument("--accept-lr-changes", action="store_true",
+                   help="Continue when the trainer's resume check reports changed learning rates (default: refuse)")
     p.add_argument("--node1-launch", choices=("print", "cim"), default="print",
                    help="print (default): print the worker command and exit 8 after the coordinator is up. cim: create "
                         "the worker on Node1 over SSH with Invoke-CimMethod Win32_Process Create (survives the SSH "
@@ -706,14 +764,23 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
     tool_log = run_dir / "handback_after_relay.tools.log"
     convert_cmd = [py, "-u", "-m", "orrery.handback_cloud_to_local", "--run-dir", str(run_dir), "--cloud-state", str(local),
                    "--out-dir", str(out_dir), "--run-id", run_id, "--cloud-hf-repo", repo,
-                   "--cloud-hf-revision", str(pointer["_revision"])]
-    log("convert_start", out_dir=str(out_dir), run_id=run_id)
+                   "--cloud-hf-revision", str(pointer["_revision"]), "--inner-optimizer", "carry"]
+    log("convert_start", out_dir=str(out_dir), run_id=run_id, inner_optimizer="carry")
+    convert_log_offset = tool_log.stat().st_size if tool_log.is_file() else 0
     rc = run_logged(convert_cmd, env=subprocess_env(REPO_ROOT), log_path=tool_log, timeout=args.convert_timeout_minutes * 60)
     receipt_path = out_dir / hb.HANDBACK_RECEIPT_NAME
     state_file = out_dir / hb.HANDBACK_STATE_NAME
     if rc != 0 or not receipt_path.is_file() or not state_file.is_file():
+        with tool_log.open("rb") as fh:
+            fh.seek(convert_log_offset)
+            convert_tail = fh.read().decode("utf-8", "replace")
+        if "--inner-optimizer carry" in convert_tail:
+            raise Refused(EXIT_OPTIMIZER_NOT_CARRIED, "inner_optimizer_not_carried", log=str(tool_log),
+                          detail=convert_tail.strip().splitlines()[-1][:400] if convert_tail.strip() else None)
         raise Refused(EXIT_CONVERT, "convert_failed", rc=rc, log=str(tool_log))
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if not str(receipt["reset"]["inner_optimizer"]).startswith("carried"):
+        raise Refused(EXIT_OPTIMIZER_NOT_CARRIED, "inner_optimizer_not_carried", detail=receipt["reset"]["inner_optimizer"][:400])
     new_global = int(receipt["tokens"]["global_tokens_seen"])
     new_step = int(receipt["step_mapping"]["new_step"])
     if int(receipt["tokens"]["cloud_tokens"]) != cloud["tokens_seen"]:
@@ -746,6 +813,7 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
     trainer_env = dict(os.environ)
     trainer_env.update(ps1_env(run_dir / "launch_coordinator.ps1"))
     trainer_env.update({"PYTHONPATH": str(check_repo), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"})
+    refuse_if_trainer_running(run_dir)  # the check takes the GPU the coordinator would use
     log("trainer_check_start", code_repo=str(check_repo), args=len(child))
     log_offset = tool_log.stat().st_size if tool_log.is_file() else 0
     rc = run_trainer_check(trainer_cmd, env=trainer_env, log_path=tool_log, timeout=args.trainer_check_timeout_minutes * 60)
@@ -755,7 +823,16 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
     if rc != 0 or "RESUME_CHECK_OK" not in tail:
         raise Refused(EXIT_CHECK, "trainer_resume_check_failed", rc=rc, log=str(tool_log),
                       last_lines=tail.strip().splitlines()[-3:])
-    log("trainer_check_ok")
+    ok_line = next(ln for ln in reversed(tail.splitlines()) if "RESUME_CHECK_OK" in ln)
+    try:
+        ok = json.loads(ok_line.split("RESUME_CHECK_OK", 1)[1].strip())
+    except ValueError as exc:
+        raise Refused(EXIT_CHECK, "trainer_resume_check_unparsed", line=ok_line[:300]) from exc
+    lr_changes = list(ok.get("resume_lr_changes") or [])
+    if lr_changes and not args.accept_lr_changes:
+        raise Refused(EXIT_CHECK, "resume_lr_changes", changes=lr_changes,
+                      hint="the launch arguments change a learning rate against the state; pass --accept-lr-changes to allow")
+    log("trainer_check_ok", step=ok.get("step"), resume_lr_changes=lr_changes)
     protect_parent_state(receipt, out_dir, log)
 
     cmds = node1_commands(run_dir, args)
@@ -797,11 +874,13 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
     reason = node1_probe(cmds, args, log)
     if reason is None:
         w_offset = metrics.stat().st_size if metrics.is_file() else 0
-        reason = node1_create(cmds, args, log)
+        reason, node1_pid = node1_create(cmds, args, log)
         if reason is None:
             joined = confirm_worker(metrics, w_offset, args)
             if joined is None:
-                reason = f"worker created but no sync round with it within {args.node1_confirm_minutes} min (see {cmds.get('remote_log')} on Node1)"
+                reason = (f"worker created on Node1 as PID {node1_pid} (cmd.exe running the worker loop; it may still "
+                          f"be running) but no sync round with it within {args.node1_confirm_minutes} min; see "
+                          f"{cmds.get('remote_log')} on Node1 before starting another")
             else:
                 log("node1_confirmed", **joined)
                 log("done", run_id=run_id, global_tokens_seen=new_global, new_step=new_step)
