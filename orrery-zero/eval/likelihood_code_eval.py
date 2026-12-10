@@ -77,6 +77,9 @@ GOLD_SET_REGISTRY_IDS = {
     "bash_suite": "repo:orrery-zero/eval/multilang/bash_suite.jsonl",
     "powershell_suite": "repo:orrery-zero/eval/multilang/powershell_suite.jsonl",
     "mbpp_sanitized_test": "work:orrery-zero/eval_cache/mbpp_sanitized_test.jsonl",
+    # gold sets scored by orrery.quality_baseline (the EvalPlus exports); not in GOLD_SETS: this CLI does not load them
+    "humaneval_plus": "evalsets:humaneval_plus/problems.jsonl",
+    "mbpp_plus": "evalsets:mbpp_plus/problems.jsonl",
 }
 RENDERING_ID = "likelihood-doc-v1"  # <doc_start> path \n context + gold, boundary token excluded (encode_gold_item)
 CONTRACT_SCHEMA = "orrery-likelihood-eval-contract-v1"

@@ -2,6 +2,7 @@
 import argparse
 import copy
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -164,6 +165,7 @@ def test_prior_development_source_is_rejected(tmp_path):
         verified_prior_practice(prior)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the scenario rotation includes the powershell dialect, which workspace_tools runs only through the pinned Windows PowerShell path")
 def test_verified_failed_train_family_drives_fresh_next_round(tmp_path):
     from orrery.tests.test_tool_learning import scripted_success_actor
     from orrery.tool_learning import local_model_identity, run_cycle as run_practice

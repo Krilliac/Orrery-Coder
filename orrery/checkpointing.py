@@ -1391,6 +1391,12 @@ class CheckpointRotator:
                     fout.flush()
                     os.fsync(fout.fileno())
             os.replace(tmp, dst)
+            # POSIX rename(2) does nothing when both names are hard links to one file, which is the case when dst already
+            # links to src: the temp name is then still there.
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
         except BaseException:
             if created:
                 try:

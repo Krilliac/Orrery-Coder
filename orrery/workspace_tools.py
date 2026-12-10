@@ -309,7 +309,9 @@ class WorkspaceTools:
                 script = base64.b64encode(_POWERSHELL_INSPECT.encode("utf-16-le")).decode("ascii")
                 command = [str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script]
             else:
-                command = [str(executable), "--noprofile", "--norc", "-c", _BASH_INSPECT, "orrery-inspect", request["op"]]
+                # --noprofile/--norc are bash options: a POSIX sh (dash on Linux) refuses them. The environment is already empty.
+                startup = ["--noprofile", "--norc"] if dialect == "bash" else []
+                command = [str(executable), *startup, "-c", _BASH_INSPECT, "orrery-inspect", request["op"]]
                 if request["op"] == "grep":
                     command.extend([request["pattern"], request["path"]])
                 elif request["op"] in {"list", "read"}:

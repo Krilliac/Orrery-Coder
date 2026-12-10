@@ -106,6 +106,7 @@ def test_go_build_is_offline_and_readonly(monkeypatch, tmp_path):
     assert captured["env"]["GOPROXY"] == "off" and captured["env"]["GOFLAGS"] == "-mod=readonly"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 Job Object / CreateProcess launch shape: ctypes.wintypes and subprocess.CREATE_NO_WINDOW exist only on Windows")
 def test_job_has_memory_process_and_cpu_limits(monkeypatch):
     captured = {}
     def set_limits(job, kind, pointer, size):
@@ -124,6 +125,7 @@ def test_job_has_memory_process_and_cpu_limits(monkeypatch):
     assert captured["flags"] & 0x4 and captured["cpu"] > 0
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 Job Object / CreateProcess launch shape: ctypes.wintypes and subprocess.CREATE_NO_WINDOW exist only on Windows")
 def test_shared_windows_launch_assigns_before_resume(monkeypatch):
     events = []
     proc = SimpleNamespace(pid=1, _handle=1, stdout=None, stderr=None, kill=lambda: events.append("kill"))

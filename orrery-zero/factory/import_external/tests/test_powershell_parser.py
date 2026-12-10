@@ -610,6 +610,7 @@ def test_backstop_lookbehinds_skip_only_non_keyword_tokens(monkeypatch):
 
 
 @needs_pwsh
+@pytest.mark.skipif(os.name != "nt", reason="the DSC configuration lookup (Import-DscResource -> ModuleNotFoundDuringParse) is Windows PowerShell's; pwsh on Linux has no PSDesiredStateConfiguration")
 def test_configuration_keyword_after_decrement_is_real(raw_ps):
     # The reason the configuration lookbehind re-admits ``--``: pwsh does the DSC lookup there.
     assert "ModuleNotFoundDuringParse" in _load_errors(raw_ps, LOADING_BYPASSES["dsc-after-decrement"]).split(",")
@@ -869,7 +870,9 @@ def _load_errors(parser: PowerShellParser, doc: str) -> str:
 def test_bypasses_really_trigger_a_lookup_in_pwsh(raw_ps, ps):
     """The danger is real (pwsh reports the lookup), and check() refuses it before pwsh ever sees it."""
     for name, doc in {**LOADING_BYPASSES, **AMBIGUOUS_BYPASSES}.items():
-        assert _load_errors(raw_ps, doc), name
+        # pwsh on Linux has no PSDesiredStateConfiguration, so it reports no DSC lookup; check() must still refuse the document.
+        if os.name == "nt" or not name.startswith("dsc"):
+            assert _load_errors(raw_ps, doc), name
         assert ps.check(doc) in ("load_directive", "prescan_untokenizable"), name
 
 

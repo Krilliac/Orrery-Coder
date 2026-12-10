@@ -697,7 +697,22 @@ def test_f1_in_folder_companions_are_uploaded_as_bytes_never_from_a_path(tmp_pat
     assert isinstance(hub.uploads[PROOF][0], bytes) and isinstance(hub.uploads[MANIFEST][0], bytes)
 
 
+def _require_inheriting_parent(tmp_path):
+    """Several tests below assume a plain new directory inherits its parent's access entries on Windows. A hosted runner's
+    temp folder does not hand any down, so a 'loose' directory there looks private and the premise is absent."""
+    import subprocess
+
+    probe = tmp_path / "inherit-probe"
+    os.mkdir(probe)
+    listing = subprocess.run(["icacls", str(probe)], capture_output=True, text=True).stdout
+    if "(I)" not in listing:
+        pytest.skip("this host's temp folder hands no inherited access entries to new directories (hosted CI runner), so "
+                    "the test's premise that a plain mkdir is loose does not hold")
+
+
 def test_f3_snapshot_directory_must_be_private_or_is_refused_and_removed(tmp_path, monkeypatch):
+    if os.name == "nt":
+        _require_inheriting_parent(tmp_path)
     # Simulate a runtime whose mkdir ignores the owner-only mode (Windows before Python 3.12.4, or a loose POSIX mode).
     def loose_mkdir(target):
         os.mkdir(target)
@@ -715,6 +730,8 @@ def test_f3_snapshot_directory_must_be_private_or_is_refused_and_removed(tmp_pat
 @pytest.mark.skipif(os.name != "nt", reason="Windows access lists")
 def test_f3_snapshot_directory_has_no_inherited_access_entries_on_windows(tmp_path):
     import subprocess
+
+    _require_inheriting_parent(tmp_path)
 
     parent = tmp_path / "shared"
     os.mkdir(parent)  # a plain directory: it takes its access entries from above and hands them down
@@ -734,6 +751,7 @@ def test_f3_snapshot_directory_has_no_inherited_access_entries_on_windows(tmp_pa
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows access lists")
 def test_relative_snapshot_dir_named_like_the_inherit_marker_is_still_refused(tmp_path, monkeypatch):
+    _require_inheriting_parent(tmp_path)
     parent = tmp_path / "shared"
     os.mkdir(parent)  # a plain directory: it hands its access entries down to children
     monkeypatch.chdir(parent)
