@@ -184,11 +184,36 @@ Linear Attention, TorchAO and DirectML are optional backends with their own plat
 ```console
 python -m orrery.train_lm --help
 python -m orrery.posttrain_code --help
-python -m pytest -q orrery/tests tests
+python -m pytest -q -m fast
 ```
 
-Set `CUDA_VISIBLE_DEVICES=-1` and `HIP_VISIBLE_DEVICES=-1` to keep the tests off the GPUs; CUDA-only
-tests skip on the CPU. The viewer tests also need `node`.
+## Tests
+
+`pytest.ini` collects `orrery/tests`, `orrery-zero` (data factory, import and decontamination, evaluation,
+ladder, sizing, tool use) and `tests`; plain `python -m pytest` runs all of them. `conftest.py`
+assigns every test one tier marker, so no test file carries it by hand:
+
+| Tier | Marker | Contents | Run when | Command |
+|---|---|---|---|---|
+| Fast | `fast` | Pure-Python manifests, flags, metrics, data tooling | Every pull request (CI) | `python -m pytest -m "fast and not load_sensitive"` |
+| CPU model | `cpu_model` | Tiny model, masking, cache, export schema and round-trip, resume (modules that import torch) | Model or export changes | `python -m pytest -m cpu_model` |
+| Backend | `backend` | CUDA, ROCm and DirectML kernels and precision paths; skips on CPU with the reason | Changes that touch supported devices, on a GPU host | `python -m pytest -m backend` |
+| Release | `release` | llama.cpp native parity, real quantize/server runs, isolation VMs, trained checkpoints | Certified model releases | `python -m pytest -m release --require-release-no-skips` |
+
+Viewer tests: `for f in orrery/tests/js/*.test.mjs; do node --test "$f"; done` (needs `node`).
+
+* Set `CUDA_VISIBLE_DEVICES=-1` and `HIP_VISIBLE_DEVICES=-1` to keep the tests off the GPUs. Leave
+  `ORRERY_EVAL_SCRATCH_ROOT` and `ORRERY_WORK_ROOT` unset for the fast tier: a clean clone passes without them.
+* Every skip prints its reason (`-rs`), including the missing binary or environment variable
+  (`ORRERY_LLAMA_PARITY_BIN`, `ORRERY_LLAMA_BIN_DIR`, `ORRERY_WSB_E2E`, `ORRERY_WSL_E2E`, `ORRERY_NET_TESTS`).
+  `--require-release-no-skips` fails a release run if any release-tier test skipped, so it cannot pass on skips alone.
+* Known failures are `xfail(strict=False)` with a reason in `conftest.py` (`KNOWN_FAILURES`) and show in the `-rx` summary.
+  `load_sensitive` marks two concurrency tests in `test_zerogpu_bench.py` that flake under host load; run them with
+  `-m load_sensitive`.
+* CI (`.github/workflows/tests.yml`) runs the fast tier and a whole-suite collection check on Ubuntu and Windows
+  with CPU torch and `requirements-ci.txt`, a subset that omits Triton, Flash Linear Attention and TorchAO.
+* `orrery-round11/12/13`, `checkpoints/`, `docs/` and `notices/` hold no active tests and are excluded from
+  collection (`norecursedirs` in `pytest.ini`).
 
 ## Documentation
 
