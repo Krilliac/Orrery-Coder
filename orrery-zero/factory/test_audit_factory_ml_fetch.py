@@ -153,7 +153,9 @@ def test_new_secret_rules_are_linear_time():
     t0 = time.perf_counter()
     for case in cases:
         fm._SECRET_RE.search(case)
-    assert time.perf_counter() - t0 < 2.0
+    # Loose wall-clock bound on purpose: a quadratic regression on these 200 KB inputs takes minutes, while a shared CI
+    # runner took 2.1 s for the linear scan (GitHub run 48583821618).
+    assert time.perf_counter() - t0 < 20.0
 
 
 # ----------------------------------------------------------------------------- truncated downloads
