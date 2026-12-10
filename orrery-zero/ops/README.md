@@ -33,16 +33,16 @@ python -m orrery.handback_cloud_to_local --run-dir $ORRERY_RUN_DIR     --cloud-s
 1. Wait until `chain_log.jsonl` shows the last burst `job_terminal` COMPLETED + `burst_verified` + `chain_complete`/`budget_complete`, with no chain process alive and HF `inspect_job` agreeing.
 2. Resolve the checkpoint repo's current commit sha, then download its `latest.json` and the state that file names, both from that one revision, and verify the step, size and SHA-256. The repo and namespace come from `active_relay.json`; the revision is recorded in the receipt's phase record.
 3. Convert into `runs/<new id>`.
-4. Run `check-resume` with the coordinator's own `$Py`/`$Repo`/`$Data`/`$Tok` from `launch_coordinator.ps1`.
+4. Run `check-resume` with the coordinator's own `$Py`/`$Repo`/`$Data`/`$Tok` from `launch_coordinator.ps1`. Then run the trainer itself with that script's exact `$childArgs` and `$env:` settings plus `--resume-state <new state> --resume-check-only`. This runs the guard and the run_config comparison (`_check_resume`) and writes nothing. The wrapper then hard-links the hand-off parent state into the new run directory as `milestone-handback-parent-step*.pt`.
 5. Check that no trainer runs and that `latest.json` is unchanged and passes the guard, then back up and point `latest.json`.
 6. Launch `launch_coordinator.ps1` and confirm the first resumed step in `metrics.jsonl`.
-7. Start the Node1 worker over SSH when `--node1-ssh-host` is given and a read-only probe passes. Otherwise it prints the command and exits 8.
+7. The Node1 worker: by default the wrapper prints the command and exits 8. With `--node1-launch cim --node1-ssh-host <alias>`, it runs a read-only probe, then `Invoke-CimMethod Win32_Process Create` over SSH. The worker is created by WMI outside the SSH session, so it survives the session ending, and its output goes to `worker_handback_<utc>.log` in Node1's `$Out`. The wrapper waits for a `diloco_sync` with `remote_participated`.
 
 ```text
 # rehearsal: waits, downloads, converts into <run_dir>/handback_dryrun/<id>, checks; no latest.json change, no launch
 python orrery-zero/ops/handback_after_relay.py --run-dir $ORRERY_RUN_DIR --dry-run
 # the real thing (refuses until launch_coordinator.ps1's $Repo has this branch merged)
-python orrery-zero/ops/handback_after_relay.py --run-dir $ORRERY_RUN_DIR --node1-ssh-host <node1 alias>
+python orrery-zero/ops/handback_after_relay.py --run-dir $ORRERY_RUN_DIR   # add --node1-launch cim --node1-ssh-host <alias> to start Node1 too
 ```
 
 Exit codes:
@@ -60,8 +60,8 @@ Exit codes:
 
 Notes:
 
-- `launch_node1_worker.ps1` runs on Node1 itself (its paths are Node1's). Without `--node1-remote-script`, the run directory's copy is sent as an encoded PowerShell command (about 6.4 k characters, under cmd.exe's 8,191 limit).
-- The coordinator launch uses `--prune-parent-states 2`. Once the resumed run has saved two rolling states, the hand-off run's `state.step000012600.pt` is pruned as an ancestor rolling state. Copy it first if the pre-cloud local state must be kept.
+- `launch_node1_worker.ps1` runs on Node1 itself (its paths are Node1's). Without `--node1-remote-script`, `--node1-launch cim` sends the run directory's copy inline over stdin. The create command line is about 6.7 k characters, under the Win32 limit of 32,767.
+- The coordinator launch uses `--prune-parent-states 2`, which would delete the hand-off run's `state.step000012600.pt` as an ancestor rolling state. The hard link `milestone-handback-parent-step000012600.pt` in the hand-back run directory keeps that data; milestones are never pruned.
 
 ## Known issues (ledger)
 
