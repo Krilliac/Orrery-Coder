@@ -13,6 +13,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_multilang_corpus as fm  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def _work_root_outside_the_publish_orrery_layout(tmp_path, monkeypatch):
+    """``parse_args`` resolves the default corpus dir from the work root; a clean clone has no ``publish-orrery`` layout
+    and no ``ORRERY_WORK_ROOT``, so pin one under tmp (nothing is created there)."""
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path / "work-root"))
+
+
 BODY = "x = 1\ny = 2\nname = value\n"
 SHA = "d" * 40
 
