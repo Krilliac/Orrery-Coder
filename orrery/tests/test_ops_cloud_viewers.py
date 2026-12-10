@@ -319,3 +319,82 @@ def test_playground_never_swaps_an_explicit_model_for_another_stages_gguf(tmp_pa
     r = st.run_playground_cpu({**base, "source": "latest_pt"})
     assert r["ok"] is True and r["model_file"] == "old-f16.gguf"
     assert "stage-old" in (r["fallback_note"] or "")
+
+def test_pulled_snapshot_is_labelled_with_the_eval_at_its_own_step() -> None:
+    bridge = _load_module("ops_hf_cloud_bridge_eval", OPS_ROOT / "dashboard" / "hf_cloud_bridge.py")
+    evals = [  # step = handoff 12600 + cloud_step
+        {"step": 13200, "cloud_step": 600, "val_bpb": 0.765},
+        {"step": 13400, "cloud_step": 800, "val_bpb": 0.808},
+        {"step": 13600, "cloud_step": 1000, "val_bpb": 0.758},  # newer than the checkpoint: must not be used
+    ]
+    assert bridge.eval_at_or_before(evals, 13426)["val_bpb"] == 0.808
+    assert bridge.eval_at_or_before(evals, 13400)["val_bpb"] == 0.808
+    assert bridge.eval_at_or_before(evals, 14100)["val_bpb"] == 0.758
+    assert bridge.eval_at_or_before(evals, 12742) == {}
+    assert bridge.eval_at_or_before([], 13426) == {}
+
+
+def test_pull_snapshot_worker_writes_meta_with_eval_at_checkpoint_global_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    bridge_mod = _load_module("ops_hf_cloud_bridge_pull_e2e", OPS_ROOT / "dashboard" / "hf_cloud_bridge.py")
+    bridge = bridge_mod.HFCloudBridge(tmp_path, start_poller=False)
+    bridge.relay_dir.mkdir(parents=True, exist_ok=True)
+    bridge.config_path.write_text(
+        json.dumps(
+            {
+                "checkpoint_repo": "example/fake-ckpt-repo",
+                "handoff_step": 12600,
+                "handoff_tokens": 2224160768,
+                "tokens_per_step": 262144,
+                "job_id": "job-test",
+                "flavor": "test-flavor",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rows = [
+        {"event": "eval", "step": 13200, "cloud_step": 600, "val_loss": 1.61, "val_bpb": 0.765},
+        {"event": "eval", "step": 13400, "cloud_step": 800, "val_loss": 1.70, "val_bpb": 0.808},
+        {"event": "eval", "step": 13600, "cloud_step": 1000, "val_loss": 1.58, "val_bpb": 0.758},
+    ]
+    bridge.metrics_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    # The newest eval is NOT the one that belongs to the (lagging) uploaded checkpoint.
+    bridge._status["last_eval"] = rows[-1]
+
+    class _FakeApi:
+        def list_repo_files(self, repo_id: str, repo_type: str = "model") -> list[str]:
+            return ["model.safetensors"]
+
+    def _fake_download(*, repo_id: str, repo_type: str, filename: str, local_dir: str, force_download: bool = False) -> str:
+        dest = Path(local_dir) / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"stub-weights")
+        return str(dest)
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.HfApi = _FakeApi  # type: ignore[attr-defined]
+    fake_hub.hf_hub_download = _fake_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+
+    monkeypatch.setattr(bridge, "_poll_remote_latest", lambda api, repo: {"step": 826, "tokens_seen": 891 * 262144})  # pointer runs ahead, as observed
+    monkeypatch.setattr(
+        bridge_mod.shutil, "disk_usage", lambda p: types.SimpleNamespace(total=1 << 40, used=0, free=1 << 40)
+    )
+    monkeypatch.setattr(
+        bridge_mod,
+        "subprocess",
+        types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr="")),
+    )
+
+    bridge._pull_snapshot_worker()
+
+    meta_path = bridge.ckpt_dir / "hf_step_0013426" / "meta.json"
+    assert meta_path.is_file(), bridge._last_snapshot_pull_msg
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["step"] == 13426 and meta["cloud_step"] == 826
+    assert meta["cloud_tokens"] == 826 * 262144 and meta["global_tokens"] == 2224160768 + 826 * 262144
+    assert meta["val_bpb"] == 0.808 and meta["val_loss"] == 1.70
+    assert meta["val_bpb"] != 0.758  # the newest eval (step 13600) is later than this checkpoint

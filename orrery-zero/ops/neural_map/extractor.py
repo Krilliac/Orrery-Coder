@@ -51,13 +51,17 @@ NUM_Q_HEADS = 16
 NUM_KV_HEADS = 4
 HEAD_DIM = 128
 
+# Fallback names for the 40 special ids of tokenizer tok32k_ml_v2 (mirrors orrery/formats.py SPECIAL_TOKENS).
+# The tokenizer.json added_tokens, when present, take precedence (see select_embedding_tokens).
 SPECIAL_NAMES = {
     0: "<pad>", 1: "<bos>", 2: "<eos>", 3: "<unk>",
-    4: "<im_start>", 5: "<im_end>", 6: "<system>", 7: "<user>",
-    8: "<assistant>", 9: "<thought>", 10: "<fim_prefix>", 11: "<fim_middle>",
-    12: "<fim_suffix>", 13: "<repo_name>", 14: "<file_name>", 15: "<file_sep>",
+    4: "<|im_start|>", 5: "<|im_end|>", 6: "<|system|>", 7: "<|user|>",
+    8: "<|assistant|>", 9: "<|tool|>", 10: "<|fim_prefix|>", 11: "<|fim_suffix|>",
+    12: "<|fim_middle|>", 13: "<|fim_pad|>", 14: "<|repo_name|>", 15: "<|file_sep|>",
     16: "<tool_call>", 17: "</tool_call>", 18: "<tool_response>", 19: "</tool_response>",
+    20: "<think>", 21: "</think>",
 }
+SPECIAL_NAMES.update({22 + i: f"<|reserved_{i}|>" for i in range(18)})
 
 CODE_KEYWORDS = {
     "def", "class", "return", "import", "from", "async", "await", "if", "else",
@@ -402,6 +406,7 @@ def select_embedding_tokens(tok_dir: Path) -> list[dict[str, Any]]:
     """Build deterministic list of ~960 meaningful tokens for the 3D embedding constellation."""
     tpath = tok_dir / "tokenizer.json"
     id_to_tok: dict[int, str] = {}
+    added: dict[int, str] = {}
     if tpath.is_file():
         doc = json.loads(tpath.read_text(encoding="utf-8"))
         vocab = (doc.get("model") or {}).get("vocab") or {}
@@ -409,8 +414,11 @@ def select_embedding_tokens(tok_dir: Path) -> list[dict[str, Any]]:
             id_to_tok[int(i)] = s
         for a in doc.get("added_tokens") or []:
             id_to_tok[int(a["id"])] = str(a["content"])
+            added[int(a["id"])] = str(a["content"])
 
     def clean_tok(tid: int) -> str:
+        if tid in added:  # the checkpoint's own tokenizer is the source of truth for special names
+            return added[tid]
         if tid in SPECIAL_NAMES:
             return SPECIAL_NAMES[tid]
         raw = id_to_tok.get(tid, f"tok_{tid}")
