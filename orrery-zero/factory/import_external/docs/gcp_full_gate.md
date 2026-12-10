@@ -52,7 +52,7 @@ Nothing here has run on GCP. Every number is marked **measured** (here, locally,
   `logs/<role>/`, `merge.DONE` or `merge.FAILED`, and the published family under `gs://BUCKET/RUN/family/`
   (`<out>/human_model_selected/stack_v3_train_fresh/import-gate-<version>/`, same layout as a single `run`).
 * The family differs from a single run's only in `GATE-REPORT.json` (new `sharded` section: task count, shard-list sha256,
-  `phase_a_seconds_total`) and the generation id.
+  `phase_a_seconds_total`; the same `sharded` entry is in `FAMILY-MANIFEST.json`, `sharded.py:531`) and the generation id.
 
 ### Determinism and resume
 
@@ -62,9 +62,15 @@ Nothing here has run on GCP. Every number is marked **measured** (here, locally,
   the same function over the prefilter's `kept_files` (`ops/gcp/gate_job.py` `vm-files`).
 * Resume, three levels: a task resumes mid-way from its unit journal (`sharded.py:168-180`); a finished task is skipped
   (`shard_done`); a VM recreated after deletion restores its finished tasks from the bucket
-  (`ops/gcp/gate_vm_startup.sh:101-108`) before running, and uploads new ones every 2 minutes and at the end (`:119-128`). A
+  (`ops/gcp/gate_vm_startup.sh`, one rsync, then `gate_job.py verify-shards`; a task that does not verify is deleted and recomputed) before running, and uploads new ones in batches every 2 minutes and at the end (`upload_done`). A
   failed task never stops the others (`cli.py:263-272`); the script then writes `vm/<i>.FAILED` and the merge refuses an input
   file without a finished task (`gate_job.py shard-list`, plus the merge's own coverage check).
+* Code identity: the VM passes the bundle's commit (`--code-commit`); every `shard.json` records it and `merge-shards` refuses a
+  shard gated by another commit (`sharded.py`, test `test_merge_refuses_a_shard_gated_by_another_code_commit`). The journal
+  format is versioned (`state.JOURNAL_VERSION` 2): a journal from before the replay fields was written is refused, not resumed.
+  `GATE_VERSION` was deliberately **not** bumped: it names the family directory (`runner.py:56`), the token-report and notices
+  globs (`cli.py:399-415`, `notices.py:24`), the v4 index manifest, and is asserted by several tests, while no production
+  journal of the old format exists.
 * The merge is skipped when `merge.DONE` exists (`gate_vm_startup.sh:146`).
 * Bundle: `gate_job.py pack` runs the gate's own `canary` command under an audit hook, so the bundle holds every eval file and
   historical exclusion manifest the gate really opens, plus `git archive` of the committed tree and the eval freeze. The v4
@@ -153,26 +159,32 @@ skipped every task took about 3 minutes of wall time (v4 index sync, exclusion r
 | item | estimate | basis |
 |---|---|---|
 | Phase A core-time | 65.5 M / 99 = 662,000 s = **184 core-hours** | measured rate x measured rows |
-| Phase A wall on 6 x n2-highmem-32 (32 workers each, 192 total) | 1 h at the measured rate; **plan 2 to 3 h** | assumed: n2 vCPUs are hyperthreads, so a worker is slower than on this machine, plus startup, downloads (9.3 GB per VM) and uploads |
-| Phase A cost | 6 x 2.5 h x about 2.10 USD/h = **about 32 USD** (range 20 to 45) | assumed on-demand price (32 vCPU + 256 GB, us-central1); check the price calculator |
+| Phase A wall on **one n2-highmem-16** (16 workers, `min(nproc, MemTotal / mem-per-worker-gb)` = min(16, 128 / 5) = 16) | 184 / 16 = 11.5 h at the measured rate; **plan 12 to 20 h** | assumed: n2 vCPUs are hyperthreads, so a worker is slower than on this machine; plus the up-front download of 56 GB and uploads |
+| Phase A cost | 16 h x about 1.05 USD/h = **about 17 USD** (range 12 to 21) | assumed on-demand price (16 vCPU + 128 GB, us-central1); check the price calculator |
 | Merge VM, n2-highmem-16 | **assumed 2 to 6 h, about 2 to 6 USD**; memory unmeasured | measured only on 7 tasks: 2 min 54 s wall, 3.1 GB peak RSS (mostly fixed start-up); the 65.5 M-row merge holds about 20 M survivors, whose 512-byte signatures alone are about 10 GB |
-| Disks | 6 x 300 GB + 500 GB pd-balanced for the run's hours, a few USD | assumed sizes |
+| Disks | 400 GB + 500 GB pd-balanced for the run's hours, a few USD | assumed sizes: inputs 56 GB, task outputs about 50 GB, venv and v4 index about 10 GB |
 | Bucket reads / writes, same region | no egress; storage of Phase A outputs and family a few USD per month | assumed |
 | Download of the family to the owner's machine | tens of GB at about 0.12 USD/GB, **about 3 to 8 USD** | assumed size, tier pricing |
-| **Total** | **about 40 to 90 USD, wall time about 6 to 12 h including the merge** | assumed |
+| **Total** | **about 25 to 40 USD, wall time about 14 to 26 h including the merge** | assumed |
+
+Phase A uploads are batched: every pass (2 minutes) is one `gcloud storage rsync` of all finished tasks' outputs and one of
+their `DONE` markers (about 8,800 tasks in all, so a per-task `cp` would have meant 17,600 `gcloud` starts).
 
 The Phase B / C merge is the one step whose memory has not been measured at scale. If it fails with an out-of-memory error, stop
-the merge VM, change its machine type (`gcloud compute instances set-machine-type`, for example `n2-highmem-32`) and start it:
+the merge VM, change its machine type and start it. The project allows 16 vCPU for the gate, so that means more memory per vCPU, not more vCPUs: `gcloud compute instances set-machine-type gate-merge --custom-vm-type=n2 --custom-cpu=16 --custom-memory=256GB --custom-extensions` (flags not tried here). Then start it:
 the script resumes and repeats only the merge.
 
 ### Quotas (read-only `gcloud` checks on the project used for the prefilter)
 
-* `CPUS_ALL_REGIONS` limit **32**: six n2-highmem-32 VMs need 192. **A quota increase to at least 200 is required before the
-  launch.** Alternatively run in waves of one VM. us-central1 `CPUS` and `N2_CPUS` limits are 200; `IN_USE_ADDRESSES` is 8
-  (7 VMs with an external address fit; the VMs need the internet for `apt` and `pip`).
+* `CPUS_ALL_REGIONS` limit **32**, and Google denied an increase. The limit is shared with a 16-vCPU benchmark VM that runs
+  at the same time, so the gate gets **16 vCPU: one n2-highmem-16 (16 vCPU, 128 GB)** for Phase A, and the same type for the
+  merge, after the Phase A VM is deleted (16 + 16 = 32). A larger VM, or a second one, would be refused. Before each create,
+  `gcloud compute instances list` must show only the benchmark VM. The worker count adapts: `P = min(nproc, MemTotal in GB /
+  mem-per-worker-gb)` (`gate_vm_startup.sh`, Phase A block), so the same script runs on any machine type. us-central1 `CPUS`
+  and `N2_CPUS` limits are 200; `IN_USE_ADDRESSES` is 8 (the VM needs the internet for `apt` and `pip`).
 * `PREEMPTIBLE_CPUS` is 0 in us-central1, so the commands below use standard VMs. Spot would cut the price by more than half and
   the script resumes after a preemption (`instances start`), but whether Spot VMs draw on the regular quota here is not verified.
-* Machine type and quota are different limits: confirm the zone has n2-highmem-32 capacity.
+* Machine type and quota are different limits: confirm the zone has n2-highmem-16 capacity.
 
 ## 5. What the tests do not show
 
@@ -197,11 +209,12 @@ Owner's machine, `bash`. Replace placeholders; project, bucket and zone are not 
 export PROJECT=<gcp-project-id> BUCKET=<bucket-name-without-gs://> ZONE=us-central1-a   # same region as the bucket
 export RUN=gate-$(date -u +%Y%m%d)   # one directory per attempt under gs://$BUCKET/
 export REV=3f58bb9bee8b439807d9e7cbe16bc2352c08b796   # --revision of the Stack v3 dataset the prefilter read
-export N=6
+export N=1   # vm-count: one Phase A VM
+export MT=n2-highmem-16   # machine type; 16 vCPU is what is left of the 32-vCPU project quota next to the benchmark VM
 gcloud config set project "$PROJECT"
 
-# --- 1. quota (once): request CPUS_ALL_REGIONS >= 200 in the console (IAM & Admin > Quotas). Check:
-gcloud compute project-info describe --format="value(quotas)" | tr ';' '\n' | grep CPUS_ALL_REGIONS
+# --- 1. only the benchmark VM may be running (CPUS_ALL_REGIONS is 32, $MT takes 16): check the list
+gcloud compute instances list --format="value(name,status)"
 
 # --- 2. pack the bundle from the committed branch (clean tree). The ORRERY_* roots are the data roots of the gate:
 #        ORRERY_PUBLIC_EVAL_ROOT, ORRERY_EVAL_SCRATCH_ROOT, ORRERY_EVAL_WORK_ROOT, ORRERY_WORK_ROOT (see gate_job.py)
@@ -219,30 +232,29 @@ cat > gate_args.txt <<'EOF'
 --ack-anomaly fetch_verify_decode=text_is_inline_in_the_parquet --ack-anomaly ai_marker=no_AI_marker_found --ack-anomaly lang_scope=prefiltered_to_the_25_languages_before_the_gate
 EOF
 
-# --- 5. Phase A: 6 x n2-highmem-32 (this creates billable resources: run only when you mean to)
-for i in $(seq 0 $((N-1))); do
-  gcloud compute instances create gate-a-$i --zone=$ZONE --machine-type=n2-highmem-32 \
-    --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
-    --boot-disk-size=300GB --boot-disk-type=pd-balanced \
-    --scopes=https://www.googleapis.com/auth/devstorage.read_write \
-    --metadata=role=phase_a,bucket=$BUCKET,run=$RUN,revision=$REV,vm-index=$i,vm-count=$N,expect-shards=8192 \
-    --metadata-from-file=startup-script=orrery-zero/ops/gcp/gate_vm_startup.sh,gate-args=gate_args.txt
-done
+# --- 5. Phase A: ONE $MT VM (this creates a billable resource: run only when you mean to)
+gcloud compute instances create gate-a-0 --zone=$ZONE --machine-type=$MT \
+  --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
+  --boot-disk-size=400GB --boot-disk-type=pd-balanced \
+  --scopes=https://www.googleapis.com/auth/devstorage.read_write \
+  --metadata=role=phase_a,bucket=$BUCKET,run=$RUN,revision=$REV,vm-index=0,vm-count=$N,expect-shards=8192 \
+  --metadata-from-file=startup-script=orrery-zero/ops/gcp/gate_vm_startup.sh,gate-args=gate_args.txt
 
-# --- 6. wait / poll (markers; the VM powers itself off at the end)
-gcloud storage ls gs://$BUCKET/$RUN/vm/                       # expect 0.DONE ... 5.DONE; any *.FAILED: read its logs
-gcloud storage ls "gs://$BUCKET/$RUN/phase_a/*/out/DONE" | wc -l   # tasks finished so far
-gcloud storage cat gs://$BUCKET/$RUN/logs/phase_a-0/run.log | tail -5
-gcloud compute instances list --filter="name~^gate-" --format="table(name,status)"
-gcloud compute instances get-serial-port-output gate-a-0 --zone=$ZONE | tail -30   # if a VM died before writing a marker
-# a stopped VM with no marker (preempted, crashed): gcloud compute instances start gate-a-<i> --zone=$ZONE   (it resumes)
-# a failed VM: fix the cause (see logs/phase_a-<i>/), then start it again; do not go on to the merge
+# --- 6. wait / poll (the VM powers itself off at the end, status TERMINATED)
+gcloud storage ls gs://$BUCKET/$RUN/vm/                       # 0.DONE when finished; 0.FAILED: read its logs
+gcloud storage ls "gs://$BUCKET/$RUN/phase_a/*/out/DONE" | wc -l   # tasks finished and uploaded so far (about 8,800 in all)
+gcloud storage cat gs://$BUCKET/$RUN/logs/phase_a-0/run.log | tail -5   # pushed every 2 minutes
+gcloud compute instances list --format="table(name,status)"
+gcloud compute instances get-serial-port-output gate-a-0 --zone=$ZONE | tail -30   # if it died before writing a marker
+# a stopped VM with no marker (crashed, preempted): gcloud compute instances start gate-a-0 --zone=$ZONE   (it resumes)
+# a failed run: fix the cause (see logs/phase_a-0/), then start it again; do not go on to the merge
 
-# --- 7. delete the Phase A VMs once all 6 markers are DONE (stopped VMs still cost their disks)
-gcloud compute instances delete $(for i in $(seq 0 $((N-1))); do printf 'gate-a-%s ' $i; done) --zone=$ZONE --quiet
+# --- 7. delete the Phase A VM once vm/0.DONE exists (this frees the 16 vCPU the merge VM needs), then confirm only the benchmark VM is left
+gcloud compute instances delete gate-a-0 --zone=$ZONE --quiet
+gcloud compute instances list --format="value(name,status)"   # only the benchmark VM before step 8
 
-# --- 8. merge: 1 x n2-highmem-16 (the script refuses to merge while a prefiltered file has no finished task)
-gcloud compute instances create gate-merge --zone=$ZONE --machine-type=n2-highmem-16 \
+# --- 8. merge: 1 x $MT (the script refuses to merge while a prefiltered file has no finished task)
+gcloud compute instances create gate-merge --zone=$ZONE --machine-type=$MT \
   --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
   --boot-disk-size=500GB --boot-disk-type=pd-balanced \
   --scopes=https://www.googleapis.com/auth/devstorage.read_write \
@@ -261,5 +273,6 @@ gcloud storage cp -r gs://$BUCKET/$RUN/family family_out/
 # optional, once the family is checked: gcloud storage rm -r gs://$BUCKET/$RUN/phase_a
 ```
 
-`gate-args` also accepts the optional `parallel`, `mem-per-worker-gb`, `task-rows` (default 20000), `keep-running=1` (do not
-power off, for debugging) and `v4`, `stats`, `inputs` (bucket locations) metadata keys; the header of `gate_vm_startup.sh` lists them.
+Optional metadata keys, each a key of its own next to `gate-args` (not part of it): `parallel`, `mem-per-worker-gb`, `task-rows`
+(default 20000), `keep-running=1` (do not power off, for debugging), `v4`, `stats` and `inputs` (bucket locations); the header of
+`gate_vm_startup.sh` lists them.
