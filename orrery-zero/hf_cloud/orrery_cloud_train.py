@@ -914,6 +914,16 @@ def _validate_init_hf_subdir(subdir: str | None) -> str | None:
     return _local_validate_upload_name(raw)
 
 
+def _validate_staging_family(family: str | None) -> str | None:
+    """Validate optional single-family selector ``--staging-family`` inside a multi-family staged bundle."""
+    if family is None:
+        return None
+    raw = str(family).strip()
+    if not raw or raw != str(family) or not _FAMILY_NAME_RE.match(raw):
+        raise ValueError(f"Refusing unsafe --staging-family name: {family!r}")
+    return raw
+
+
 def _check_proof_binding(
     proof: Mapping[str, Any],
     manifest: Mapping[str, Any],
@@ -2430,6 +2440,7 @@ def launch_cloud_training(
     init_hf_repo: str | None = None,
     init_hf_subdir: str | None = None,
     allow_public_init_hf: bool = False,
+    staging_family: str | None = None,
 ) -> dict[str, Any]:
     """Single launch path via hf_jobs_burst enforcing credit cap, single-GPU & max_params.
 
@@ -2486,6 +2497,7 @@ def launch_cloud_training(
     eff_init_hf_subdir = _validate_init_hf_subdir(init_hf_subdir)
     if eff_init_hf_subdir is not None and eff_init_hf_repo is None:
         raise ValueError("--init-hf-subdir requires --init-hf-repo")
+    eff_staging_family = _validate_staging_family(staging_family)
     if allow_multi_gpu:
         raise ValueError(
             "--allow-multi-gpu is refused: DDP bursts cannot resume (per-rank worker state) and ranks do not agree on "
@@ -2676,6 +2688,8 @@ def launch_cloud_training(
         worker_args.extend(["--init-hf-subdir", eff_init_hf_subdir])
     if allow_public_init_hf:
         worker_args.append("--allow-public-init-hf")
+    if eff_staging_family is not None:
+        worker_args.extend(["--staging-family", eff_staging_family])
 
     worker_args.extend(
         [
@@ -2771,6 +2785,7 @@ def launch_cloud_training(
         dry["preset"] = chosen_preset
         dry["max_params"] = chosen_max_params
         dry["staging_repo"] = eff_staging
+        dry["staging_family"] = eff_staging_family
         dry["checkpoint_repo"] = eff_checkpoint
         dry["recipe"] = recipe
         dry["train_flags"] = eff_train_flags
@@ -2856,6 +2871,7 @@ def launch_cloud_training(
         "max_params": chosen_max_params,
         "model_param_summary": spec.get("model_param_summary"),
         "staging_repo": eff_staging,
+        "staging_family": eff_staging_family,
         "checkpoint_repo": eff_checkpoint,
         "flavor": spec["hf_flavor"],
         "max_minutes": spec["max_minutes"],
@@ -4059,6 +4075,7 @@ def _run_remote_worker_impl(
     init_hf_repo: str | None = None,
     init_hf_subdir: str | None = None,
     allow_public_init_hf: bool = False,
+    staging_family: str | None = None,
 ) -> dict[str, Any]:
     """Bootstrap worker: pull staged bundle -> verify manifest/tokenizer -> resume -> train_lm -> upload."""
     worker_start_epoch = time.time()
@@ -4094,6 +4111,7 @@ def _run_remote_worker_impl(
     eff_init_hf_subdir = _validate_init_hf_subdir(init_hf_subdir)
     if eff_init_hf_subdir is not None and eff_init_hf_repo is None:
         raise ValueError("--init-hf-subdir requires --init-hf-repo")
+    eff_staging_family = _validate_staging_family(staging_family)
 
     # Only the files the staging manifest lists, plus code, tokenizer and proof, are downloaded, so stale files
     # left in a reused staging repo never reach the worker. Pass 1 fetches the small files; pass 2 the shards.
@@ -4119,6 +4137,10 @@ def _run_remote_worker_impl(
         )
     if not use_families and not staged_manifest_file.is_file():
         raise FileNotFoundError(f"Staged bundle missing pretokenized shard manifest at {staged_manifest_file} (B2/T2).")
+    if eff_staging_family is not None and not use_families:
+        raise ValueError(
+            f"--staging-family {eff_staging_family!r} requires a multi-family staged bundle with data/families.json"
+        )
 
     family_manifest_entries: list[tuple[str, Path, bytes, dict[str, Any]]] = []
     pass2_data_patterns: list[str] = []
@@ -4149,6 +4171,8 @@ def _run_remote_worker_impl(
             fm_path = staged_dir / fm_rel
             if not fm_path.is_file():
                 raise FileNotFoundError(f"Staged family {fam_name!r} missing manifest at {fm_path}")
+            if eff_staging_family is not None and fam_name != eff_staging_family:
+                continue
             fm_bytes = fm_path.read_bytes()
             fm_obj = json.loads(fm_bytes.decode("utf-8"))
             family_manifest_entries.append((fam_name, fm_path, fm_bytes, fm_obj))
@@ -4161,6 +4185,11 @@ def _run_remote_worker_impl(
                 pass2_data_patterns.append(f"data/{fam_name}/{sfname}")
             for sc in _manifest_sidecar_filenames(fm_obj):
                 pass2_data_patterns.append(f"data/{fam_name}/{sc}")
+        if eff_staging_family is not None and eff_staging_family not in seen_fams:
+            raise ValueError(
+                f"Requested --staging-family {eff_staging_family!r} not found in staged data/families.json "
+                f"(available: {sorted(seen_fams)})"
+            )
     else:
         staged_manifest_bytes = staged_manifest_file.read_bytes()
         staged_manifest = json.loads(staged_manifest_bytes.decode("utf-8"))
@@ -4444,9 +4473,12 @@ def _run_remote_worker_impl(
                 f"adam_lr={chosen_adam_lr}; the CLI values muon_lr={float(muon_lr)} lr={float(lr)} are ignored.",
                 flush=True,
             )
-    data_source_argv = (
-        ["--data-families", str(staged_families_file)] if use_families else ["--data-dir", str(data_dir)]
-    )
+    if eff_staging_family is not None:
+        data_source_argv = ["--data-dir", str(data_dir / eff_staging_family)]
+    elif use_families:
+        data_source_argv = ["--data-families", str(staged_families_file)]
+    else:
+        data_source_argv = ["--data-dir", str(data_dir)]
     model_source_argv = (
         ["--resume", str(init_hf_local_dir)] if init_hf_local_dir is not None else ["--preset", preset]
     )
@@ -4513,6 +4545,7 @@ def _run_remote_worker_impl(
             if eff_init_hf_repo is not None
             else {}
         ),
+        **({"staging_family": eff_staging_family} if eff_staging_family is not None else {}),
     }
     if remote_resume_info is not None:
         stored_fp = remote_resume_info.get("run_fingerprint")
@@ -4742,6 +4775,7 @@ def _run_remote_worker_impl(
         "schema": "orrery-zero-cloud-train-receipt-v2",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "staging_repo": staging_repo,
+        "staging_family": eff_staging_family,
         "checkpoint_repo": checkpoint_repo,
         "profile": profile,
         "preset": preset,
@@ -4962,6 +4996,7 @@ def _build_remote_worker_parser() -> argparse.ArgumentParser:
     wp.add_argument("--init-hf-repo", type=str, default=None, help="Private HF model repo to initialize Stage 2 weights from")
     wp.add_argument("--init-hf-subdir", type=str, default=None, help="Optional subdirectory inside --init-hf-repo (e.g. 1b/stage-12.75B/hf)")
     wp.add_argument("--allow-public-init-hf", action="store_true", help="Explicitly permit a public --init-hf-repo")
+    wp.add_argument("--staging-family", type=str, default=None, help="Train solely on one validated family inside a multi-family staged bundle via --data-dir")
     wp.add_argument("--seed", type=int, default=1337)
     wp.add_argument("--device", type=str, default="auto")
     return wp
@@ -5031,6 +5066,7 @@ def main(argv: list[str] | None = None) -> Any:
             init_hf_repo=wargs.init_hf_repo,
             init_hf_subdir=wargs.init_hf_subdir,
             allow_public_init_hf=wargs.allow_public_init_hf,
+            staging_family=wargs.staging_family,
             seed=wargs.seed,
             device_spec=wargs.device,
             ddp=wargs.ddp,
@@ -5180,6 +5216,12 @@ def main(argv: list[str] | None = None) -> Any:
         "--allow-public-init-hf",
         action="store_true",
         help="Explicitly allow initializing from a public --init-hf-repo (default refuses non-private repos)",
+    )
+    sp_launch.add_argument(
+        "--staging-family",
+        type=str,
+        default=None,
+        help="Train solely on one validated family inside a multi-family staged bundle (passed as pure --data-dir, skipping other families)",
     )
     sp_launch.add_argument("--lr-sweep", action="store_true")
     sp_launch.add_argument("--fp8", action="store_true")
@@ -5370,6 +5412,7 @@ def main(argv: list[str] | None = None) -> Any:
             init_hf_repo=args.init_hf_repo,
             init_hf_subdir=args.init_hf_subdir,
             allow_public_init_hf=args.allow_public_init_hf,
+            staging_family=args.staging_family,
         )
         print(json.dumps(res, indent=2))
         return res
