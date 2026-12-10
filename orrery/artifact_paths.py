@@ -105,23 +105,30 @@ MAX_DIAGNOSTIC_CHARS = 4096
 # Absolute POSIX locations that hold local, per-machine or per-user files; any mention of one blanks the string.
 _POSIX_LOCAL_ROOTS = ("tmp", "var", "srv", "opt", "mnt", "media", "Volumes", "private", "run", "scratch", "data",
                       "workspace")
+_ROOTS = "|".join(_POSIX_LOCAL_ROOTS)
+# The char that may follow a local root: '/', the end, or anything that cannot continue a name (so /data_pipeline is
+# not /data, but /data) /data` /data: are).
+_ROOT_END = r"(?=/|$|[^A-Za-z0-9_])"
 _STATIC_LOCAL_PATH = (
     r"[A-Za-z]:(?:\\|/(?!/))"                      # a drive letter anywhere: C:\  C:/  -IC:\  /FoC:\  1C:\
-    r"|(?:^|(?<=[\s\"'=(,]))[A-Za-z]:[A-Za-z][A-Za-z0-9._$~ -]*[\\/]"  # a drive-relative path: C:Users\x
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[A-Za-z][A-Za-z0-9._$~ -]*[\\/]"  # a drive-relative path: C:Users\x
     r"|\\\\[?.]\\"                                 # \\?\ and \\.\ prefixes
     r"|\\\\[^\\/\s]+[\\/]"                         # UNC \\server\ (also \\wsl$\)
-    r"|(?:^|(?<=[\s\"'=(,]))//[A-Za-z0-9._$-]+/"   # //server/ starting a token (not scheme:// nor a//b in code)
-    r"|[\"']/[A-Za-z0-9._~$-]"                     # a quoted absolute POSIX path
+    r"|(?<!:)//[A-Za-z][^/\s]*/"                   # //server/ (a letter first: not n//2 or ${t//[x]/} in code)
+    r"|[\"']/\S"                                   # a quoted absolute POSIX path (fail closed)
     r"|[\\/](?:home|users|root|documents and settings)[\\/]"
     r"|[\\/](?:appdata|onedrive[^\\/]*|desktop|documents|downloads)[\\/]"  # profile folders, also in a truncated tail
-    # a local POSIX root that starts a path (token start, or after a quote, whitespace, = : ( , or a -I -L -o /Fo
-    # flag) and ends at / or the token's end; `factory/data/` or `/data_pipeline` is not one
-    r"|(?:^|(?<=[\s\"'=:(,])|(?<=-I)|(?<=-L)|(?<=-o)|(?<=/Fo))/(?:" + "|".join(_POSIX_LOCAL_ROOTS)
-    + r")(?=/|$|[\s\"'),;:\]])"
+    # a local POSIX root whose '/' does not continue a path segment (orrery/data_pipeline.py, factory/data/x are
+    # repo-relative), so it is caught after a backtick, <, >, |, @, quotes, brackets, =, :, whitespace or the start ...
+    rf"|(?<![A-Za-z0-9_.\-])/(?:{_ROOTS}){_ROOT_END}"
+    # ... and glued to a compiler / linker flag or a --long-option=
+    rf"|(?:-I|-L|-isystem|-iquote|-o|/Fo|/Fe|/I|--[a-z-]+=)/(?:{_ROOTS}){_ROOT_END}"
     r"|(?<![A-Za-z0-9_])file:(?=/|\\|[A-Za-z]:|%)"  # a file: URL
     r"|%5c|%2f|[A-Za-z]%3a"                        # percent-encoded separators and drive colons
-    r"|(?:^|(?<=[\s\"'=:(,]))~[A-Za-z0-9._-]*/"     # ~/ and ~name/ starting a path
-    r"|(?:^|(?<=[\s=(\[,;:]))/[A-Za-z0-9._~$]"    # any other absolute POSIX path that starts a word
+    r"|(?<![A-Za-z0-9])~[A-Za-z0-9._-]*/"          # ~/ and ~name/
+    # any other absolute POSIX path: a '/' that does not continue a segment or close an expression, followed by any
+    # non-separator (Unicode letters included; not '*' of a /* comment)
+    r"|(?<![\w.\-/\\)\]}*])/[^\s/\\*]"
 )
 
 
@@ -148,7 +155,7 @@ def has_local_path(text: str) -> bool:
     return local_path_pattern().search(text) is not None
 
 
-_LABEL_PREFIX = re.compile(r"^<WORK>(?:/external/[0-9a-f]{16})?(?:/|$)")
+LABEL_TOKEN = re.compile(r"<WORK>(?:/external/[0-9a-f]{16})?")
 
 
 def portable_text(text: str, root: Path) -> str:
@@ -160,9 +167,14 @@ def portable_text(text: str, root: Path) -> str:
     if (text and not re.search(r"\s", text) and ": " not in text
             and (PureWindowsPath(text).is_absolute() or text.startswith("/"))):
         label = portable_path(text, root)
-        rest = _LABEL_PREFIX.sub("", label, count=1)
-        return REDACTED_DIAGNOSTIC if has_local_path("x/" + rest) else label  # every component checked, as a relative path
-    return REDACTED_DIAGNOSTIC if has_local_path(text) else text
+        return REDACTED_DIAGNOSTIC if _flags(label) else label
+    return REDACTED_DIAGNOSTIC if _flags(text) else text
+
+
+def _flags(text: str) -> bool:
+    """The detector, with this module's own labels (``<WORK>``, ``<WORK>/external/<id>``) read as a plain name: what
+    follows a label is repo-relative or a bare file name, and is checked like any other relative path."""
+    return has_local_path(LABEL_TOKEN.sub("WORKROOT", text))
 
 
 def portable_value(value: Any, root: Path) -> Any:

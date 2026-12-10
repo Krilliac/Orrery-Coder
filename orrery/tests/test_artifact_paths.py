@@ -422,8 +422,9 @@ def test_text_without_local_paths_is_kept(local_user):
 REPO_RELATIVE = ["orrery/data_pipeline.py", "orrery-zero/factory/data/x.json", "orrery-zero/ops/run_status.py",
                  "orrery-zero/tmp_cache/x", "docs/var_names.md", "orrery-zero/eval/multilang/data/humaneval.jsonl",
                  "orrery-zero/run/x.py", "a/var/b", "src/opt/x", "data/media/y", "x/scratch/z", "w/workspace/q",
-                 "app_file: app.py", "data[n//2] + data[n//2-1]", "sum(v[i:i+w])/w", "${t//[^aeiou]/}",
-                 "https://people.example.edu/~someone/APPS.tar.gz", "--- FILE: <path> ---"]
+                 "<WORK>/tmp/f.json", "<WORK>/external/0123456789abcdef/x.py", "app_file: app.py",
+                 "data[n//2] + data[n//2-1]", "sum(v[i:i+w])/w", "${t//[^aeiou]/}", "--- FILE: <path> ---",
+                 "see https://example.com/x/y", "a / b and 3/4"]
 
 
 @pytest.mark.parametrize("text", REPO_RELATIVE)
@@ -431,17 +432,39 @@ def test_repo_relative_paths_and_code_are_kept(local_user, text):
     assert ap.portable_value(text, Path("/w")) == text
 
 
-@pytest.mark.parametrize("text", ["-I/media/x", "-L/tmp/x", "--out=/tmp/x", "/FoC:" + B + "x", "-o/var/x", "x /run",
-                                  "(/data/x)", "'/srv/a'", "PATH=/usr/bin:/opt/b"])
-def test_local_roots_that_start_a_path_are_caught(local_user, text):
-    assert ap.portable_value("err " + text + " end", Path("/w")) == ap.REDACTED_DIAGNOSTIC
+# A local path after any prefix: punctuation, redirections, compiler and linker flags, long options.
+PREFIXES = ["`", "<", "|", "@", ">", "2>", "cmd >", "cmd 2>", "-isystem", "-isystem ", "-iquote", "-I", "-L", "-o",
+            "/Fo", "/Fe", "/I", "--out=", "--include-dir=", "=", ":", "(", "[", "'", '"', "{", ""]
+TARGETS = ["/tmp/x", _w("/{H}/u/x"), "/media/x", "/data", "C:" + B + "x", _w("/{H}/Jörg/x"), "/srv"]
+
+
+@pytest.mark.parametrize("prefix", PREFIXES)
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_local_path_after_any_prefix_is_blanked(local_user, prefix, target):
+    """Security review: no positive allowlist of what may precede a path. A root counts unless its '/' continues a path
+    segment; flags are listed explicitly; a Unicode first character is still a path."""
+    for text in (prefix + target, "err " + prefix + target + " end", "x" + prefix + target + "`"):
+        if text.startswith("x") and prefix == "":
+            continue  # "x/tmp/x" is a repo-relative path
+        out = ap.portable_value(text, Path("/w"))
+        assert out == ap.REDACTED_DIAGNOSTIC or out.startswith("<WORK>/external/"), (text, out)
+
+
+@pytest.mark.parametrize("text", ["err /Ölfile/x", "`/Åsa/notes`", "see '/été' now",
+                                  "a /日本/x"])
+def test_an_absolute_path_with_a_unicode_first_character_is_blanked(local_user, text):
+    assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
 
 
 def _names_a_local_path(text: str) -> bool:
-    """Reference for the guard: a drive, a UNC / extended prefix, a user or profile directory, ~/, or an absolute
-    POSIX path that starts a token. Independent of (and simpler than) the production detector."""
-    return re.search(r"[A-Za-z]:[\\/]|\\\\\S|[\\/](?:home|users|root|appdata|desktop|documents|downloads)[\\/]"
-                     r"|(?:^|[\s\"'=(,:\[])(?:~[\w.-]*)?/[\w.~$-]", text, re.IGNORECASE) is not None
+    """Reference for the guard: a drive, a UNC / extended prefix, a user or profile directory, ~/, a quoted '/', or an
+    absolute POSIX path (a '/' that does not continue a segment, followed by a non-separator)."""
+    return re.search(r"[A-Za-z]:[\\/]|\\\\\S|[\\/](?:home|users|root|appdata|onedrive|desktop|documents|downloads)[\\/]"
+                     r"|(?<![A-Za-z0-9])~[\w.-]*/|[\"']/\S|(?<![\w.\-/\\)\]}*])/[^\s/\\*]",
+                     text, re.IGNORECASE) is not None
+
+
+_REPO_RELATIVE_SHAPE = re.compile(r"[\w.@+-]+(?:/[\w.@+-]+)+/?")
 
 
 def _committed_strings():
@@ -475,21 +498,27 @@ def _committed_strings():
             yield name, s
 
 
-def test_committed_receipts_manifests_and_docs_without_local_paths_are_unchanged(monkeypatch):
-    """Guard against over-matching: every string in the committed json / jsonl / md files under orrery/ and orrery-zero/
-    that names no drive, UNC path, user or profile directory or absolute path comes back unchanged (repo-relative
-    paths in identity lists and manifests included). No exceptions are needed today. Run without this machine's user
-    name / home / temp dir, which blank any string containing them on purpose."""
+def test_committed_receipts_manifests_and_docs_keep_their_identity(monkeypatch):
+    """Guard against over-matching, over every string in the committed json / jsonl / md files under orrery/ and
+    orrery-zero/ (receipts, manifests, fixtures, docs):
+    - every repo-relative path (code-identity file lists, corpus manifests) comes back unchanged, unless it holds a
+      home / users / root component;
+    - every other string that names no drive, UNC path, user or profile directory, ~/ or absolute path comes back
+      unchanged.
+    No exceptions are needed today. Run without this machine's user name / home / temp dir, which blank any string
+    containing them on purpose."""
     for k in ("USERNAME", "USERPROFILE", "HOME", "USER", "LOGNAME"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/qb-neutral-temp")
-    checked = 0
+    checked = relative = 0
     changed = []
     for name, s in _committed_strings():
-        if len(s) > ap.MAX_DIAGNOSTIC_CHARS or _names_a_local_path(s):
+        if _REPO_RELATIVE_SHAPE.fullmatch(s) and not re.search(r"(?i)(?:^|/)(?:home|users|root)/", s):
+            relative += 1
+        elif len(s) > ap.MAX_DIAGNOSTIC_CHARS or _names_a_local_path(s):
             continue
         checked += 1
         if ap.portable_value(s, ROOT) != s:
             changed.append((name, s[:120]))
-    assert checked > 5000, checked
+    assert checked > 5000 and relative > 100, (checked, relative)
     assert not changed, changed[:20]

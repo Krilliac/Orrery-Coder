@@ -233,21 +233,29 @@ has not been checked.
     its `portable_path` label (`<WORK>/...` under the repository, else `<WORK>/external/<16 hex digits>/<file name>`),
     and the label is checked again. Any other string in which the detector finds a local path becomes
     `<local diagnostic redacted>` as a whole. The detector over-matches on purpose for anything that names this
-    machine or its user: a drive letter anywhere (`C:` followed by a separator, also glued to a flag such as `-IC:` or
-    `/FoC:`), a drive-relative path at the start of a token (a drive letter, a colon and a directory name), the `?` and
-    `.` extended prefixes and UNC paths, `//server/` at the start of a token, a `home`, `Users` or `root` directory
-    and a profile folder (`AppData`, `OneDrive...`, `Desktop`, `Documents`, `Downloads`) between two separators
-    anywhere (any case), a quoted absolute POSIX path, any absolute POSIX path that starts a word, a `file:` URL,
-    percent-encoded `%5C`, `%2F` and `C%3A`, `~/` or `~name/` starting a path, and the literal values of
-    `tempfile.gettempdir()`, `$HOME`, `$USERPROFILE`, `$USERNAME`, `$USER` and `$LOGNAME` (3 characters or more, any
-    case). The local POSIX roots (`/tmp`, `/var`, `/srv`, `/opt`, `/mnt`, `/media`, `/Volumes`, `/private`, `/run`,
-    `/scratch`, `/data`, `/workspace`) count only when they start a path (at the start of a token, after a quote,
-    whitespace, `=`, `:`, `(` or `,`, or glued to `-I`, `-L`, `-o` or `/Fo`) and end at a separator or the token's
-    end. So repo-relative paths that receipts record (`orrery/data_pipeline.py`, `orrery-zero/factory/data/x.json`,
-    `orrery-zero/ops/run_status.py`) are never touched; a guard test runs `portable_value` over every committed json,
-    jsonl and md file under `orrery/` and `orrery-zero/` and checks that each string naming no drive, UNC path, user
-    or profile directory or absolute path comes back unchanged (no exceptions needed).
-    case). A string over 4,096 characters that contains a separator is blanked without being parsed. `Path` objects
+    machine or its user, and never lists what may come before a path (a positive allowlist fails open):
+    - a drive letter anywhere (`C:` and a separator, also glued to a flag such as `-IC:` or `/FoC:`), a
+      drive-relative path (a drive letter not glued to a word, a colon and a directory name), the `?` and `.`
+      extended prefixes and UNC paths, and `//server/` (a letter after `//`, not after `scheme:`);
+    - a `home`, `Users` or `root` directory and a profile folder (`AppData`, `OneDrive...`, `Desktop`, `Documents`,
+      `Downloads`) between two separators, anywhere, any case;
+    - a local POSIX root (`/tmp`, `/var`, `/srv`, `/opt`, `/mnt`, `/media`, `/Volumes`, `/private`, `/run`,
+      `/scratch`, `/data`, `/workspace`) whose `/` does not continue a path segment (it is not after a letter, digit,
+      `_`, `.` or `-`), so after a backtick, `<`, `>`, `2>`, `|`, `@`, quotes, brackets, `=`, `:`, whitespace or at the
+      start, and glued to `-I`, `-L`, `-isystem`, `-iquote`, `-o`, `/Fo`, `/Fe`, `/I` or `--option=`; the root must end
+      at `/`, the end, or a character that cannot continue a name;
+    - a quoted `/` followed by anything but a space, and any other absolute POSIX path: a `/` that does not continue a
+      segment or close an expression, followed by a non-separator (a Unicode letter included);
+    - a `file:` URL, percent-encoded `%5C`, `%2F` and `C%3A`, `~/` and `~name/`;
+    - the literal values of `tempfile.gettempdir()`, `$HOME`, `$USERPROFILE`, `$USERNAME`, `$USER` and `$LOGNAME`
+      (3 characters or more, any case).
+
+    Repo-relative paths that receipts record (`orrery/data_pipeline.py`, `orrery-zero/factory/data/x.json`,
+    `orrery-zero/ops/run_status.py`, and this module's own `<WORK>/...` labels) are never touched. A guard test runs
+    `portable_value` over every string of the committed json, jsonl and md files under `orrery/` and `orrery-zero/`:
+    every repo-relative path, and every string that names no drive, UNC path, user or profile directory, `~/` or
+    absolute path, comes back unchanged (no exceptions needed).
+    A string over 4,096 characters that contains a separator is blanked without being parsed. `Path` objects
     and bytes are redacted as text, and sets become lists. Executor stderr is redacted before it is cut to its tail,
     so a cut can never start inside a path. Every other `portable_value` user (the likelihood report, the multilang and
     E1 receipts, the ladder and corpus receipts) gets the same rule.
