@@ -26,6 +26,7 @@ const EXPORTED = [
   "lossSummary", "tpsSummary", "paintLoss", "renderLossChart", "savePrefs", "syncRounds",
   "brandModeText", "fmtParamsShort", "applyStatus", "refreshAll", "pollTick",
   "playgroundGuard", "syncPlaygroundGuard", "playgroundStats", "runPlayground",
+  "relayFreshness",
   "MODEL_SPEC_FALLBACK", "prefs",
 ];
 const EPILOGUE = `
@@ -641,4 +642,121 @@ test("playground stats name the model that ran and label the rate honestly", () 
   assert.match(torch, /40 tok @ 9\.52 tok\/s \(gen 4\.2s · load 9\.1s\)/);
   assert.ok(!/incl\. load/.test(torch));
   assert.match(t.playgroundStats({}, undefined), /^— · requested — /);
+});
+
+// ---- freshness of the HF relay: polling is not progress ---------------------------------------------
+
+const NOW = Date.parse("2026-01-02T12:10:00Z");
+const ago = (sec) => new Date(NOW - sec * 1000).toISOString();
+// applyStatus reads the wall clock of its own vm realm, so page-level cases count back from the real now.
+const wallAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
+const relayAt = (over) => ({
+  configured: true, active: true, job_live: true, job_id: "j1", job_stage: "RUNNING",
+  last_poll_at: ago(4), polled_utc: ago(4), last_backend_success_at: ago(4), last_step_advanced_at: ago(20),
+  progress_status: "running", progress_status_reason: "step advanced 20 s ago", backend_ok: true, api_error: null,
+  recent_tok_s: 29000, tok_per_usd: 5e7,
+  ...over,
+});
+
+test("relayFreshness reports the step advance, not the poll", () => {
+  const { t } = load();
+  const ok = plain(t.relayFreshness(relayAt({}), NOW));
+  assert.equal(ok.status, "running");
+  assert.equal(ok.backendDown, false);
+  assert.equal(ok.warn, false);
+  assert.equal(ok.sub, "Step advanced 20s ago");
+  assert.equal(ok.pillSuffix, "");
+
+  // The page and the bridge both polled 4 s ago, but the step last moved 12 minutes ago.
+  const stale = plain(t.relayFreshness(relayAt({
+    last_step_advanced_at: ago(720), progress_status: "stale", progress_status_reason: "the job is RUNNING but no step advanced for 720 s",
+  }), NOW));
+  assert.equal(stale.status, "stale");
+  assert.equal(stale.warn, true);
+  assert.equal(stale.sub, "No new step · 12m ago");
+  assert.equal(stale.pillSuffix, " · STALE");
+  assert.match(stale.title, /Training progress: stale \(the job is RUNNING but no step advanced for 720 s\)/);
+  assert.match(stale.title, /Last step advance: .*12m ago/);
+  assert.match(stale.title, /Last poll attempt: .*4s ago/);
+  assert.ok(!/4s ago/.test(stale.sub), "the poll age must not be shown as the training age");
+
+  const stopped = plain(t.relayFreshness(relayAt({ job_live: false, job_stage: "COMPLETED", progress_status: "stopped", last_step_advanced_at: ago(7200) }), NOW));
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.sub, "Job stopped · last step 2.0h ago");
+  assert.equal(stopped.pillSuffix, "");            // the stage pill already says COMPLETED
+
+  // A payload from an older server has none of the fields: nothing is claimed.
+  const old = plain(t.relayFreshness({ configured: true, active: true, job_live: true, polled_utc: ago(4) }, NOW));
+  assert.equal(old.status, "unknown");
+  assert.equal(old.sub, "HF poll 4s ago · no step observed");
+  for (const junk of [null, undefined, {}, { progress_status: "<img src=x>", last_step_advanced_at: "nope" }]) {
+    const f = plain(t.relayFreshness(junk, NOW));
+    assert.equal(f.status, "unknown");
+    assert.ok(!/[<>]/.test(f.sub + f.title));
+  }
+});
+
+test("a backend failure stays visible although the local poll works", () => {
+  const { t, el, errors } = load();
+  const down = relayAt({
+    job_stage: "UNKNOWN", job_live: false, api_error: "ConnectionError: hub unreachable", backend_ok: false,
+    last_backend_success_at: ago(180), last_step_advanced_at: ago(200), progress_status: "unknown",
+    progress_status_reason: "the HF backend has not answered for 180 s",
+  });
+  const f = plain(t.relayFreshness(down, NOW));
+  assert.equal(f.backendDown, true);
+  assert.equal(f.warn, true);
+  assert.equal(f.sub, "HF backend failing · last OK 3m ago");
+  assert.equal(f.pillSuffix, " · NO BACKEND");
+  assert.match(f.title, /Backend error: ConnectionError: hub unreachable/);
+  assert.equal(plain(t.relayFreshness(relayAt({ api_error: "boom", backend_ok: false, last_backend_success_at: null }), NOW)).sub,
+    "HF backend failing · never answered");
+
+  // Through the page: the local /api/status answered fine, the tile still says the backend is failing.
+  t.applyStatus({
+    mode: "hf_cloud", metrics: {},
+    cloud_relay: { ...down, last_poll_at: wallAgo(4), last_backend_success_at: wallAgo(180), last_step_advanced_at: wallAgo(200) },
+  });
+  assert.deepEqual(renderErrors({ errors }), []);
+  assert.equal(el("kpiLastSync").textContent, "HF backend failing · last OK 3m ago");
+  assert.match(el("kpiTileSync").title, /Backend error: ConnectionError: hub unreachable/);
+  assert.match(el("hfStatusPill").textContent, /NO BACKEND$/);
+  assert.match(el("hfMetaLine").textContent, /API err: ConnectionError: hub unreachable/);
+});
+
+test("ETA chips are suspended while progress is stale, and say why", () => {
+  const { t, el, errors } = load();
+  const chips = () => el("progEta").children.map((c) => c.textContent);
+  t.applyStatus({
+    mode: "hf_cloud",
+    metrics: { eta_next_stage_h: 2.5, eta_pre_decay_h: 30, eta_15b_h: 100, eta_suspended: false, next_stage_b: 3, total_tokens_budget: 15e9 },
+    cloud_relay: relayAt({ last_poll_at: wallAgo(4), last_backend_success_at: wallAgo(4), last_step_advanced_at: wallAgo(20) }),
+  });
+  assert.deepEqual(renderErrors({ errors }), []);
+  assert.deepEqual(chips(), ["Next stage · 3B2.5 h", "Pre-decay · 12.75B30.0 h", "Budget · 15B4.2 d"]);
+  assert.equal(el("progEta").title, "");
+  assert.equal(el("kpiLastSync").textContent, "Step advanced 20s ago");
+  assert.equal(el("hfStatusPill").textContent, "RUNNING");
+  assert.ok(!/sample/.test(el("hfSpeed").textContent));
+
+  t.applyStatus({
+    mode: "hf_cloud",
+    metrics: {
+      eta_next_stage_h: null, eta_pre_decay_h: null, eta_15b_h: null, next_stage_b: 3, total_tokens_budget: 15e9,
+      eta_suspended: true, eta_suspended_reason: "the job is RUNNING but no step advanced for 720 s",
+    },
+    cloud_relay: relayAt({
+      last_poll_at: wallAgo(4), last_backend_success_at: wallAgo(4), last_step_advanced_at: wallAgo(720), progress_status: "stale",
+    }),
+  });
+  assert.deepEqual(chips(), ["Next stage · 3Bpaused", "Pre-decay · 12.75Bpaused", "Budget · 15Bpaused"]);
+  assert.equal(el("progEta").title, "ETA suspended: the job is RUNNING but no step advanced for 720 s");
+  assert.match(el("hfStatusPill").textContent, /^RUNNING · STALE$/);
+  assert.match(el("hfSpeed").textContent, /tok\/s .* · sample 12m ago$/);
+  assert.equal(el("kpiLastSync").textContent, "No new step · 12m ago");
+
+  // A missing ETA without the suspended flag is just unknown, as before.
+  t.applyStatus({ mode: "hf_cloud", metrics: { next_stage_b: 3 }, cloud_relay: relayAt({}) });
+  assert.deepEqual(chips().map((c) => c.slice(-1)), ["—", "—", "—"]);
+  assert.equal(el("progEta").title, "");
 });

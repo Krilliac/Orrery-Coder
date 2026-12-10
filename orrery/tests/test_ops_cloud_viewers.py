@@ -364,14 +364,38 @@ def test_pull_snapshot_worker_writes_meta_with_eval_at_checkpoint_global_step(
     # The newest eval is NOT the one that belongs to the (lagging) uploaded checkpoint.
     bridge._status["last_eval"] = rows[-1]
 
-    class _FakeApi:
-        def list_repo_files(self, repo_id: str, repo_type: str = "model") -> list[str]:
-            return ["model.safetensors"]
+    import hashlib
 
-    def _fake_download(*, repo_id: str, repo_type: str, filename: str, local_dir: str, force_download: bool = False) -> str:
+    weights = b"stub-weights"
+    head = "1" * 40
+    # The pointer names its weight file and hash; its tokens_seen runs ahead of its step, as observed.
+    pointer = {
+        "step": 826,
+        "tokens_seen": 891 * 262144,
+        "path": "model.safetensors",
+        "sha256": hashlib.sha256(weights).hexdigest(),
+        "size_bytes": len(weights),
+    }
+    tree = {"model.safetensors": weights, "latest.json": json.dumps(pointer).encode()}
+    seen_revisions: list[str | None] = []
+
+    class _FakeApi:
+        def model_info(self, repo_id: str, *, revision: str | None = None, files_metadata: bool = False):
+            return types.SimpleNamespace(
+                sha=revision or head,
+                siblings=[
+                    types.SimpleNamespace(rfilename=name, size=len(data), blob_id=None, lfs=None)
+                    for name, data in tree.items()
+                ],
+            )
+
+    def _fake_download(
+        *, repo_id: str, repo_type: str, filename: str, local_dir: str, revision: str | None = None, force_download: bool = False
+    ) -> str:
+        seen_revisions.append(revision)
         dest = Path(local_dir) / filename
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"stub-weights")
+        dest.write_bytes(tree[filename])
         return str(dest)
 
     fake_hub = types.ModuleType("huggingface_hub")
@@ -379,7 +403,6 @@ def test_pull_snapshot_worker_writes_meta_with_eval_at_checkpoint_global_step(
     fake_hub.hf_hub_download = _fake_download  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
 
-    monkeypatch.setattr(bridge, "_poll_remote_latest", lambda api, repo: {"step": 826, "tokens_seen": 891 * 262144})  # pointer runs ahead, as observed
     monkeypatch.setattr(
         bridge_mod.shutil, "disk_usage", lambda p: types.SimpleNamespace(total=1 << 40, used=0, free=1 << 40)
     )
@@ -398,3 +421,6 @@ def test_pull_snapshot_worker_writes_meta_with_eval_at_checkpoint_global_step(
     assert meta["cloud_tokens"] == 826 * 262144 and meta["global_tokens"] == 2224160768 + 826 * 262144
     assert meta["val_bpb"] == 0.808 and meta["val_loss"] == 1.70
     assert meta["val_bpb"] != 0.758  # the newest eval (step 13600) is later than this checkpoint
+    assert meta["eval_step"] == 13400  # the eval is an association (at or before), and says which step it is from
+    assert seen_revisions == [head, head]  # pointer and weights, both from the one resolved commit
+    assert meta["hub_revision"] == head and meta["weight_sha256"] == hashlib.sha256(weights).hexdigest()
