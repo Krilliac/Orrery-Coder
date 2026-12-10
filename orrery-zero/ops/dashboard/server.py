@@ -878,14 +878,21 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
             if si_bin is None:
                 return {"ok": False, "error": "No value_residual-capable sonder-infer.exe (SI patch 0004) built yet."}
             gguf = target_path if target_path.suffix == ".gguf" else next(target_path.parent.glob("*.gguf"), None)
+            fallback_note = None
+            if gguf is None and source != "latest_pt":
+                # An explicitly chosen model without a GGUF must not be swapped for another stage's GGUF:
+                # the output would be attributed to a model that never produced it.
+                return {"ok": False, "error": f"{source} has no exported GGUF. Pick the PyTorch CPU engine for it, "
+                        "or run the CPU GGUF export for this stage first."}
             if gguf is None:
-                # Auto-pick latest exported GGUF if user left source on latest_pt
+                # Source left on latest_pt (a training state, no GGUF): use the newest exported GGUF and say so
                 exps = self.list_checkpoints().get("exports") or []
                 for e in exps:
                     if e.get("gguf_rel"):
                         cand_g = (self.run_dir / e["gguf_rel"]).resolve()
                         if cand_g.is_file():
                             gguf = cand_g
+                            fallback_note = f"latest training state has no GGUF; ran newest exported GGUF {e.get('id')}"
                             break
             if gguf is None or not gguf.is_file():
                 return {"ok": False, "error": "No exported GGUF found yet. Click 'Run CPU Export' in Checkpoints tab first."}
@@ -913,6 +920,7 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
                 "engine": "sonder_infer_cpu",
                 "binary": si_bin.name,
                 "model_file": gguf.name,
+                "fallback_note": fallback_note,
                 "gpu_vram_mb": 0,
                 "wall_s": dt_s,
                 "load_s": dt_s,

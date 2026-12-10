@@ -184,12 +184,14 @@ def test_neural_map_server_csrf_and_loopback_guards(tmp_path: Path, monkeypatch:
     try:
         # GET /api/rescan must be rejected with 405
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)  # fresh socket: server may close after a rejection
         conn.request("GET", "/api/rescan")
         r = conn.getresponse()
         r.read()
         assert r.status == 405
 
         # POST /api/rescan without token -> 403
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)  # fresh socket: server may close after a rejection
         conn.request("POST", "/api/rescan", body=b"{}")
         r = conn.getresponse()
         r.read()
@@ -197,6 +199,7 @@ def test_neural_map_server_csrf_and_loopback_guards(tmp_path: Path, monkeypatch:
 
         # POST /api/rescan with evil Origin (including localhost prefix spoofing) -> 403 even with valid token
         for evil_origin in ("https://evil.example", "http://localhost.evil.com", "http://127.0.0.1.evil.com"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)  # fresh socket: server may close after a rejection
             conn.request(
                 "POST",
                 "/api/rescan",
@@ -209,12 +212,14 @@ def test_neural_map_server_csrf_and_loopback_guards(tmp_path: Path, monkeypatch:
 
         # GET /api/snapshots with spoofed Host header ([::1].evil.com / localhost.evil.com) -> 403
         for evil_host in ("[::1].evil.com:8789", "localhost.evil.com:8789", "evil.example:8789"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)  # fresh socket: server may close after a rejection
             conn.request("GET", "/api/snapshots", headers={"Host": evil_host})
             r = conn.getresponse()
             r.read()
             assert r.status == 403, f"Host {evil_host!r} must be rejected"
 
         # POST /api/rescan with valid CSRF token -> 200
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)  # fresh socket: server may close after a rejection
         conn.request(
             "POST",
             "/api/rescan",
@@ -262,3 +267,55 @@ def test_ops_tree_has_no_hardcoded_user_paths_or_secrets() -> None:
             m = pat.search(txt)
             assert m is None, f"Disallowed machine-specific/secret pattern {pat.pattern!r} matched in {fp}: {m.group(0)!r}"
     assert checked >= 10
+
+
+def test_playground_never_swaps_an_explicit_model_for_another_stages_gguf(tmp_path: Path, monkeypatch) -> None:
+    dash_dir = str(OPS_ROOT / "dashboard")
+    if dash_dir not in sys.path:
+        sys.path.insert(0, dash_dir)
+    srv_mod = _load_module("ops_dashboard_server_pg", OPS_ROOT / "dashboard" / "server.py")
+
+    run = tmp_path / "run"
+    (run / "exports" / "stage-new" / "hf").mkdir(parents=True)  # HF export without a GGUF
+    old_gguf = run / "exports" / "stage-old" / "old-f16.gguf"
+    old_gguf.parent.mkdir(parents=True)
+    old_gguf.write_bytes(b"gguf")
+    (run / "runs").mkdir()
+    state_pt = run / "runs" / "state.step1.pt"
+    state_pt.write_bytes(b"pt")
+
+    fake_bin = tmp_path / "sonder-infer.exe"
+    fake_bin.write_bytes(b"")
+    monkeypatch.setattr(srv_mod, "find_value_residual_sonder_infer", lambda: fake_bin)
+    calls: list[list[str]] = []
+
+    class _Done:
+        returncode, stdout, stderr = 0, "generated text", ""
+
+    def _fake_run(cmd, **_kw):
+        calls.append([str(c) for c in cmd])
+        return _Done()
+
+    monkeypatch.setattr(srv_mod.subprocess, "run", _fake_run)
+    st = srv_mod.CommandCenterState(run, 0)
+    orig_list = st.list_checkpoints
+
+    def _list():
+        d = orig_list()
+        d["states"] = [{"rel_path": "runs/state.step1.pt"}]
+        d["exports"] = [{"id": "stage-new", "gguf_rel": None}, {"id": "stage-old", "gguf_rel": "exports/stage-old/old-f16.gguf"}]
+        return d
+
+    monkeypatch.setattr(st, "list_checkpoints", _list)
+    base = {"prompt": "def f():", "max_new_tokens": 4, "engine": "sonder_infer_cpu"}
+
+    r = st.run_playground_cpu({**base, "source": "exports/stage-new/hf"})
+    assert r["ok"] is False and "no exported GGUF" in r["error"]
+    assert calls == []  # nothing ran, so nothing can be misattributed
+
+    r = st.run_playground_cpu({**base, "source": "exports/stage-old/old-f16.gguf"})
+    assert r["ok"] is True and r["model_file"] == "old-f16.gguf" and r["fallback_note"] is None
+
+    r = st.run_playground_cpu({**base, "source": "latest_pt"})
+    assert r["ok"] is True and r["model_file"] == "old-f16.gguf"
+    assert "stage-old" in (r["fallback_note"] or "")

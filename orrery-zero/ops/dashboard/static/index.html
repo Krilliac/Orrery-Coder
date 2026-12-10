@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
   <title>Orrery Command Center — 1B 2-GPU DiLoCo</title>
   <link rel="stylesheet" href="/static/styles.css" />
   <script>window.__ORRERY_CSRF__ = "__ORRERY_CSRF_TOKEN__";</script>
@@ -10,99 +11,154 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <div id="liveDot" class="brand-dot"></div>
-      <div>
-        <h1>Orrery Command Center</h1>
-        <div class="brand-sub"><span id="brandModeSub">zero-core-1b-gqa · 969M · 2-GPU Asymmetric DiLoCo v2.1</span> · <span id="activeRunId">—</span></div>
+      <div class="brand-mark" aria-hidden="true">
+        <span class="orbit orbit-a"></span>
+        <span class="orbit orbit-b"></span>
+        <div id="liveDot" class="brand-dot"></div>
+      </div>
+      <div class="brand-text">
+        <h1>Orrery <span class="brand-thin">Command Center</span></h1>
+        <div class="brand-sub brand-line" id="brandLine"><span id="brandModeSub">connecting…</span><span id="activeRunId" class="run-id">—</span></div>
       </div>
     </div>
     <div class="top-actions">
-      <span id="phaseBadge" class="pill info">FP8 · stable</span>
-      <span id="vrRuntimeBadge" class="pill warn">SI 0004: checking…</span>
-      <span class="pill ok">Playground/Export: 0 MB GPU</span>
-      <button id="pausePollBtn" onclick="togglePolling()">Pause Auto-Poll</button>
-      <button class="primary" onclick="refreshAll()">Refresh Now</button>
+      <div class="pill-group">
+        <span id="connBadge" class="pill bad" hidden>LINK LOST</span>
+        <span id="phaseBadge" class="pill info">FP8 · stable</span>
+        <span id="vrRuntimeBadge" class="pill warn">SI 0004: checking…</span>
+        <span class="pill ok pill-optional">Playground/Export: 0 MB GPU</span>
+      </div>
+      <div class="action-group">
+        <a id="cathedralLink" class="btn-link violet" href="http://127.0.0.1:8789/" target="_blank" rel="noopener noreferrer" title="Open the 3D Neural Cathedral viewer (port 8789)">3D Neural Cathedral ↗</a>
+        <button id="pausePollBtn" onclick="togglePolling()">Pause Auto-Poll</button>
+        <button class="primary" onclick="refreshAll()">Refresh Now</button>
+      </div>
     </div>
   </header>
 
   <main class="container">
-    <!-- Stage 1 15B Token Progress -->
-    <section class="panel">
+    <!-- Stage 1 Token Progress -->
+    <section class="panel hero">
       <div class="progress-wrap">
         <div class="progress-meta">
-          <div>
-            <span class="progress-big" id="progTokens">—</span>
-            <span class="brand-sub"> / 15.00B tokens (<span id="progPct">0.00%</span>)</span>
+          <div class="hero-read">
+            <div class="eyebrow">Stage 1 token budget</div>
+            <div class="hero-line">
+              <span class="progress-big" id="progTokens">—</span>
+              <span class="hero-of"> / <span id="progTotal">—</span> tokens</span>
+              <span class="hero-pct" id="progPct">—</span>
+            </div>
           </div>
-          <div class="brand-sub" id="progEta">Next milestone: — · Pre-decay (12.75B): — · 15B: —</div>
+          <div class="eta-chips" id="progEta"></div>
         </div>
-        <div class="progress-track">
-          <div id="progFill" class="progress-fill" style="width: 1%"></div>
+        <div class="progress-rail">
+          <div id="progFlags" class="progress-flags"></div>
+          <div class="progress-track">
+            <div id="progFill" class="progress-fill" style="width: 0.6%"></div>
+            <div id="progCloud" class="progress-cloud" hidden></div>
+          </div>
+          <div id="milestoneTicks" class="milestone-ticks"></div>
         </div>
-        <div id="milestoneTicks" class="milestone-ticks"></div>
       </div>
     </section>
 
     <!-- 6 KPI Cards -->
     <section class="kpi-grid">
-      <div class="kpi">
-        <div class="kpi-label" id="kpiCommittedLbl">Committed 2-GPU Speed</div>
+      <div class="kpi" id="kpiTileSpeed">
+        <div class="kpi-top">
+          <div class="kpi-label" id="kpiCommittedLbl" title="Committed training throughput">2-GPU Speed</div>
+          <span class="kpi-trend" id="kpiCommittedTrend"></span>
+        </div>
         <div class="kpi-val" id="kpiCommitted">—</div>
+        <canvas class="spark" id="sparkSpeed" aria-hidden="true"></canvas>
         <div class="kpi-sub" id="kpiSplit">Main — + Node1 —</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-label" id="kpiStepLbl">Global Step / Version</div>
+      <div class="kpi" id="kpiTileStep">
+        <div class="kpi-top">
+          <div class="kpi-label" id="kpiStepLbl" title="Global optimiser step; DiLoCo version or HF burst below">Global Step</div>
+          <span class="kpi-trend" id="kpiStepTrend"></span>
+        </div>
         <div class="kpi-val" id="kpiStep">—</div>
-        <div class="kpi-sub" id="kpiVersion">DiLoCo v— · 0 drops</div>
+        <div class="kpi-meter" id="kpiStepMeterWrap" title=""><div id="kpiStepMeter" style="width:0%"></div></div>
+        <div class="kpi-sub" id="kpiVersion">DiLoCo v— · — PeerLost</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-label">Held-Out val_bpb</div>
+      <div class="kpi" id="kpiTileVal">
+        <div class="kpi-top">
+          <div class="kpi-label">Held-Out val_bpb</div>
+          <span class="kpi-trend" id="kpiValTrend"></span>
+        </div>
         <div class="kpi-val" id="kpiValBpb">—</div>
+        <canvas class="spark" id="sparkVal" aria-hidden="true"></canvas>
         <div class="kpi-sub" id="kpiValLoss">val_loss — @ step —</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-label">Train Loss / Grad Norm</div>
+      <div class="kpi" id="kpiTileLoss">
+        <div class="kpi-top">
+          <div class="kpi-label" title="Training loss; gradient norm and LR multiplier below">Train Loss</div>
+          <span class="kpi-trend" id="kpiLossTrend"></span>
+        </div>
         <div class="kpi-val" id="kpiLoss">—</div>
+        <canvas class="spark" id="sparkLoss" aria-hidden="true"></canvas>
         <div class="kpi-sub" id="kpiGrad">grad_norm — · lr_mult —</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-label">Host Commit &amp; Run Disk</div>
+      <div class="kpi" id="kpiTileHost">
+        <div class="kpi-top">
+          <div class="kpi-label" title="Host commit charge and free space on the run disk">Run Disk &amp; Commit</div>
+          <span class="kpi-trend" id="kpiHostTrend"></span>
+        </div>
         <div class="kpi-val" id="kpiDisk">—</div>
+        <div class="kpi-meter" id="kpiCommitMeterWrap" title="Host commit charge in use"><div id="kpiCommitMeter" style="width:0%"></div></div>
         <div class="kpi-sub" id="kpiCommit">RAM — · Commit —</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-label">Last Update (Local)</div>
+      <div class="kpi" id="kpiTileSync">
+        <div class="kpi-top">
+          <div class="kpi-label" title="Local time of the last successful status poll">Last Update</div>
+          <span class="kpi-trend" id="kpiPollMs" title="Round-trip time of the last /api/status poll"></span>
+        </div>
         <div class="kpi-val" id="kpiSyncAge">—</div>
+        <canvas class="spark" id="sparkPoll" aria-hidden="true"></canvas>
         <div class="kpi-sub" id="kpiLastSync">Last sync —</div>
       </div>
     </section>
 
     <!-- Charts + Hardware Control Deck -->
-    <section class="grid-3">
-      <div class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title">Loss &amp; Held-Out val_bpb Curve</h2>
+    <section class="deck">
+      <div class="deck-main">
+        <div class="panel chart-panel chart-panel--loss">
+          <div class="panel-head">
+            <h2 class="panel-title">Loss &amp; Held-Out val_bpb Curve</h2>
+            <div class="chart-tools">
+              <div class="seg" id="lossRangeSeg" role="group" aria-label="Chart step range">
+                <button type="button" data-range="all" title="Every step in the series">Full</button>
+                <button type="button" data-range="relay" id="lossRangeRelay" title="From the HF cloud relay handoff onward" hidden>Relay</button>
+                <button type="button" data-range="recent" title="Most recent training points only">Recent</button>
+              </div>
+              <button type="button" class="toggle" id="lossEmaBtn" aria-pressed="true" title="Overlay an exponential moving average and fade the raw per-step loss">EMA</button>
+              <button type="button" class="toggle" id="lossLogBtn" aria-pressed="false" title="Logarithmic loss axis">Log</button>
+            </div>
+          </div>
           <div class="chart-legend">
-            <span><i class="swatch" style="background:#38bdf8"></i>Local Loss</span>
-            <span><i class="swatch" style="background:#fbbf24"></i>HF Cloud</span>
-            <span><i class="swatch" style="background:#34d399"></i>val_bpb</span>
+            <span><i class="swatch line" style="background:var(--c-local)"></i>Local 2-GPU loss</span>
+            <span><i class="swatch line" style="background:var(--c-cloud)"></i>HF cloud loss</span>
+            <span><i class="swatch dot" style="background:var(--c-val)"></i>val_bpb (right axis)</span>
+            <span><i class="swatch dash" style="color:var(--c-cloud)"></i>Relay handoff</span>
+            <span class="legend-note" id="lossChartNote"></span>
           </div>
+          <div id="lossChart" class="chart-box"></div>
         </div>
-        <div id="lossChart" class="chart-box"></div>
+
+        <div class="panel chart-panel chart-panel--tps">
+          <div class="panel-head">
+            <h2 class="panel-title" id="tpsChartTitle">Committed tok/s per DiLoCo Sync Round</h2>
+            <div class="chart-legend" id="tpsChartLegend">
+              <span><i class="swatch" style="background:var(--c-local)"></i>Main 5070 Ti</span>
+              <span><i class="swatch" style="background:var(--c-node1)"></i>Node1 9060 XT</span>
+            </div>
+          </div>
+          <div id="tpsChart" class="chart-box chart-box--short"></div>
+        </div>
       </div>
 
-      <div class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title" id="tpsChartTitle">Committed tok/s per DiLoCo Sync Round</h2>
-          <div class="chart-legend" id="tpsChartLegend">
-            <span><i class="swatch" style="background:#38bdf8"></i>Main 5070 Ti</span>
-            <span><i class="swatch" style="background:#a78bfa"></i>Node1 9060 XT</span>
-          </div>
-        </div>
-        <div id="tpsChart" class="chart-box"></div>
-      </div>
-
-      <div class="panel">
+      <aside class="panel deck-side">
         <div class="panel-head">
           <h2 class="panel-title">Dual-GPU Nodes &amp; Training Control</h2>
         </div>
@@ -110,42 +166,53 @@
           <!-- HF Cloud GPU Relay (always visible with live connector + auto-detect) -->
           <div class="hw-card hf-cloud-card" id="hfCloudCard">
             <div class="hw-head">
-              <div class="hw-name" id="hfCloudTitle">HF Cloud · RTX PRO 6000 96 GB</div>
+              <div class="hw-name"><i class="hw-glyph cloud"></i><span id="hfCloudTitle">HF Cloud</span></div>
               <span id="hfStatusPill" class="pill info">STANDBY</span>
             </div>
             <div class="hw-metrics">
-              <div><span>Live Speed / Efficiency</span><b id="hfSpeed">—</b></div>
-              <div><span>HF Tokens / Burst</span><b id="hfTokens">—</b></div>
-              <div><span>Budget Spent / Cap</span><b id="hfBudget">$0.00 / $49.80</b></div>
+              <div><span title="Live speed and tokens per dollar">Speed · tok/$</span><b id="hfSpeed">—</b></div>
+              <div><span title="Tokens trained on HF, burst number and burst minutes">Tokens / Burst</span><b id="hfTokens">—</b></div>
+              <div><span title="Budget spent and budget cap">Spent / Cap</span><b id="hfBudget">—</b></div>
             </div>
-            <div class="bar-mini"><div id="hfBudgetBar" class="hf-bar" style="width:0%"></div></div>
-            <div class="brand-sub" id="hfMetaLine" style="margin-bottom:8px;font-size:11px">Auto-connects when HF burst launches, or attach any HF Job ID below</div>
-            <div class="btn-row" style="margin-bottom:6px">
-              <input type="text" id="hfJobIdInput" placeholder="HF Job ID (blank = auto-detect)" style="flex:1;min-width:140px;font-size:11px;padding:4px 8px" />
+            <div class="meter-row">
+              <span class="meter-label">Budget</span>
+              <div class="bar-mini"><div id="hfBudgetBar" class="hf-bar" style="width:0%"></div></div>
+            </div>
+            <div class="meter-row">
+              <span class="meter-label">Burst clock</span>
+              <div class="bar-mini"><div id="hfBurstBar" class="burst-bar" style="width:0%"></div></div>
+              <span class="meter-val" id="hfBurstClock">—</span>
+            </div>
+            <div class="hw-meta" id="hfMetaLine">Auto-connects when HF burst launches, or attach any HF Job ID below</div>
+            <div class="hw-connect">
+              <input type="text" id="hfJobIdInput" placeholder="HF Job ID (blank = auto-detect)" autocomplete="off" spellcheck="false" />
               <button class="primary" onclick="connectHfJob(false)">Connect</button>
               <button class="good" onclick="connectHfJob(true)">Auto-Detect</button>
-              <button onclick="disconnectHfRelay()" title="Switch view back to local 2-GPU without canceling HF job">Local View</button>
             </div>
-            <div class="btn-row">
+            <div class="btn-row hw-actions">
               <a id="hfJobLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-link" style="display:none">Open HF Job ↗</a>
               <button onclick="refreshHfCloud()">Refresh HF Now</button>
               <button class="good" id="hfPullSnapBtn" onclick="pullHfSnapshot()">Sync HF → 3D Map</button>
+              <button class="ghost" onclick="disconnectHfRelay()" title="Switch view back to local 2-GPU without canceling HF job">Local View</button>
             </div>
           </div>
 
           <!-- Main RTX 5070 Ti -->
-          <div class="hw-card">
+          <div class="hw-card" id="mainCard">
             <div class="hw-head">
-              <div class="hw-name">Main · RTX 5070 Ti 16 GB (Coordinator)</div>
+              <div class="hw-name"><i class="hw-glyph local"></i><span>Main · RTX 5070 Ti</span><em title="16 GB · Coordinator">16 GB · Coord</em></div>
               <span id="coordStatusPill" class="pill">—</span>
             </div>
             <div class="hw-metrics">
-              <div><span>GPU Util / Clock</span><b id="mainUtil">—</b></div>
+              <div><span title="GPU utilisation and clock">Util / Clock</span><b id="mainUtil">—</b></div>
               <div><span>VRAM Used</span><b id="mainVram">—</b></div>
               <div><span>Temp / Power</span><b id="mainTherm">—</b></div>
             </div>
-            <div class="bar-mini"><div id="mainVramBar" style="width:0%"></div></div>
-            <div class="btn-row">
+            <div class="meter-row">
+              <span class="meter-label">VRAM</span>
+              <div class="bar-mini"><div id="mainVramBar" style="width:0%"></div></div>
+            </div>
+            <div class="btn-row hw-actions">
               <button class="good" onclick="controlCoord('resume')">Start / Resume</button>
               <button class="primary" onclick="controlCoord('restart')">Restart</button>
               <button class="danger" onclick="controlCoord('stop')">Stop</button>
@@ -153,23 +220,52 @@
           </div>
 
           <!-- Node1 RX 9060 XT -->
-          <div class="hw-card">
+          <div class="hw-card" id="node1Card">
             <div class="hw-head">
-              <div class="hw-name">Node1 · RX 9060 XT 16 GB (Worker)</div>
+              <div class="hw-name"><i class="hw-glyph node1"></i><span>Node1 · RX 9060 XT</span><em>16 GB · Worker</em></div>
               <span id="node1StatusPill" class="pill">—</span>
             </div>
             <div class="hw-metrics">
               <div><span>Worker Share</span><b id="node1Share">—</b></div>
-              <div><span>Node1 Free RAM</span><b id="node1Ram">—</b></div>
-              <div><span>Display/WHEA 4h</span><b id="node1Whea">—</b></div>
+              <div><span title="Node1 free RAM">Free RAM</span><b id="node1Ram">—</b></div>
+              <div><span title="Display / WHEA events in the last 4 hours">WHEA 4h</span><b id="node1Whea">—</b></div>
             </div>
-            <div class="btn-row">
+            <div class="btn-row hw-actions">
               <button class="good" onclick="controlNode1('start')">Start / Join</button>
               <button class="primary" onclick="controlNode1('restart')">Restart</button>
               <button class="danger" onclick="controlNode1('stop')">Stop</button>
-              <button onclick="controlNode1('health')">Probe Health</button>
+              <button class="ghost" onclick="controlNode1('health')">Probe Health</button>
             </div>
           </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- Model Architecture -->
+    <section class="panel model-panel" id="modelPanel">
+      <div class="panel-head">
+        <h2 class="panel-title">Model Architecture</h2>
+        <div class="model-head-right">
+          <span id="modelFingerprint" class="pill" hidden></span>
+          <span id="modelSpecSource" class="pill" title="">spec: export config.json</span>
+          <a id="cathedralLink2" class="btn-link violet" href="http://127.0.0.1:8789/" target="_blank" rel="noopener noreferrer">Open 3D Neural Cathedral ↗</a>
+        </div>
+      </div>
+      <div id="modelHero" class="model-hero"></div>
+      <div id="modelDiagram" class="model-diagram" role="img" aria-label="Block diagram of one decoder block repeated 20 times with tied token embedding and LM head"></div>
+      <div class="model-grid">
+        <div class="model-col">
+          <h3 class="sub-title">Specification</h3>
+          <div id="modelSpecGrid" class="spec-groups"></div>
+        </div>
+        <div class="model-col">
+          <h3 class="sub-title">Parameter budget</h3>
+          <div id="modelParamBar" class="param-bar"></div>
+          <div id="modelParamTable"></div>
+        </div>
+        <div class="model-col">
+          <h3 class="sub-title">Training recipe <span class="sub-note" id="modelRecipeNote"></span></h3>
+          <div id="modelRecipe" class="spec-groups single"></div>
         </div>
       </div>
     </section>
@@ -202,17 +298,28 @@
           </select>
           <input type="text" id="logFilter" placeholder="Filter lines (e.g. DiLoCo, eval, loss, PeerLost)…" oninput="fetchLogs()" style="min-width:260px" />
           <label class="inline-check"><input type="checkbox" id="logAutoScroll" checked /> Auto-scroll</label>
-          <button onclick="fetchLogs()">Reload Tail</button>
+          <label class="inline-check" title="Colour step / loss / tok/s fields, eval receipts, sync rounds and errors"><input type="checkbox" id="logTint" checked onchange="fetchLogs(true)" /> Highlight</label>
+          <button onclick="fetchLogs(true)">Reload Tail</button>
           <button onclick="copyLogs()">Copy</button>
           <span class="brand-sub" id="logMeta"></span>
         </div>
         <pre id="logConsole" class="log-console">Loading live logs…</pre>
+        <div class="log-key" aria-hidden="true">
+          <span><i class="lg-step">step</i></span>
+          <span><i class="lg-loss">loss</i></span>
+          <span><i class="lg-tok">tokens</i></span>
+          <span><i class="lg-speed">tok/s</i></span>
+          <span><i class="lg-eval">eval</i></span>
+          <span><i class="lg-sync">sync round</i></span>
+          <span><i class="lg-warn">warning</i></span>
+          <span><i class="lg-err">error</i></span>
+        </div>
       </div>
 
       <!-- Tab 2: CPU-Only Model Playground -->
       <div id="tab-playground" class="tab-pane">
         <div class="playground-grid">
-          <div style="display:flex;flex-direction:column;gap:10px">
+          <div class="pg-col">
             <div class="btn-row">
               <select id="pgSource" style="flex:1">
                 <option value="latest_pt">Latest Saved Checkpoint (.pt · CPU load)</option>
@@ -228,7 +335,7 @@
               <button onclick="setPreset('cpp')">C++ Clamp</button>
               <button onclick="setPreset('bash')">Bash Backup</button>
             </div>
-            <textarea id="pgPrompt" class="code-in">def fibonacci(n: int) -> int:
+            <textarea id="pgPrompt" class="code-in" spellcheck="false">def fibonacci(n: int) -> int:
     """Return the nth Fibonacci number."""
 </textarea>
             <div class="btn-row" style="align-items:center">
@@ -236,8 +343,9 @@
               <label class="brand-sub">Temp: <input id="pgTemp" type="number" value="0.0" min="0" max="1.5" step="0.1" style="width:72px" /></label>
               <button id="pgRunBtn" class="primary" onclick="runPlayground()">Generate on CPU (0 MB VRAM)</button>
             </div>
+            <div id="pgWarn" class="pg-warn" role="status" hidden></div>
           </div>
-          <div style="display:flex;flex-direction:column;gap:8px">
+          <div class="pg-col">
             <div class="panel-head" style="margin-bottom:0">
               <span class="panel-title">Generated Output</span>
               <span id="pgStats" class="brand-sub">Idle · 0 MB GPU</span>
@@ -262,16 +370,16 @@ Strictly runs with CUDA_VISIBLE_DEVICES="" so live 2-GPU training is unaffected.
           <button class="primary" onclick="runStage2Dryrun()">Preview Stage 2 HF Dry-Run ($0)</button>
         </div>
         <pre id="stage2Out" class="log-console" style="height:140px;display:none;margin-bottom:14px"></pre>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+        <div class="table-grid">
           <div>
-            <h3 class="panel-title" style="margin-bottom:8px">Saved Training States (.pt)</h3>
+            <h3 class="sub-title">Saved Training States (.pt)</h3>
             <table>
               <thead><tr><th>File</th><th>Size</th><th>Modified (UTC)</th></tr></thead>
               <tbody id="statesTbody"></tbody>
             </table>
           </div>
           <div>
-            <h3 class="panel-title" style="margin-bottom:8px">Exported Stages (HF + GGUF + Receipts)</h3>
+            <h3 class="sub-title">Exported Stages (HF + GGUF + Receipts)</h3>
             <table>
               <thead><tr><th>Stage</th><th>GGUF</th><th>CPU Smoke</th><th>HF Private</th></tr></thead>
               <tbody id="exportsTbody"></tbody>
