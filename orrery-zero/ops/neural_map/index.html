@@ -5204,6 +5204,19 @@ window.__orreryPromptHost = {
   consts: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, MLP_R_MIN, MLP_R_MAX, LAYER_Y0, LAYER_DY, TWIST, Q_RADIUS },
   redraw: () => applyTimelinePosition(state.scrubT, false),
   headColorHook: null,
+  // The timeline as prompt mode found it: saved before it moves the playhead to the checkpoint that ran, put back
+  // on Exit. restore() also restores the hold (null = released, so a live poll follows new checkpoints again).
+  timeline: {
+    save: () => ({ scrubT: state.scrubT, atEnd: state.scrubT >= state.index.length - 1 - 1e-6, playing: state.playing, pin: snapPin }),
+    restore: (s) => {
+      glide = null;
+      state.playing = !!s.playing;
+      updatePlayBtn();
+      snapPin = s.pin;
+      setScrub(s.atEnd ? state.index.length - 1 : s.scrubT);
+    },
+    pause: () => { glide = null; state.playing = false; updatePlayBtn(); },
+  },
 };
 
 // =========================================================================

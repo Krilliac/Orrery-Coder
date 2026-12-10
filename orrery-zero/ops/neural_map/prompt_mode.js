@@ -40,11 +40,12 @@ export function decodeHalf(buf, expect) {
 
 // Colour ramps: [t, r, g, b] stops, shared by the shader (glslRamp) and the CSS legends (cssRamp).
 export const RAMPS = {
-  pos: [[0, 0.07, 0.10, 0.20], [0.35, 0.78, 0.33, 0.10], [0.7, 1.0, 0.72, 0.26], [1, 1.0, 0.97, 0.82]],   // a > 0
-  neg: [[0, 0.07, 0.10, 0.20], [0.35, 0.22, 0.30, 0.86], [0.7, 0.38, 0.72, 1.0], [1, 0.85, 0.97, 1.0]],   // a < 0
+  // the two signed ramps keep their hue all the way up: a saturated end would read the same for + and -
+  pos: [[0, 0.07, 0.10, 0.20], [0.35, 0.78, 0.33, 0.10], [0.7, 1.0, 0.58, 0.18], [1, 1.0, 0.78, 0.30]],   // a > 0
+  neg: [[0, 0.07, 0.10, 0.20], [0.35, 0.22, 0.30, 0.86], [0.7, 0.30, 0.54, 1.0], [1, 0.40, 0.72, 1.0]],   // a < 0
   mag: [[0, 0.06, 0.11, 0.18], [0.35, 0.10, 0.52, 0.50], [0.7, 0.36, 0.90, 0.70], [1, 0.90, 1.0, 0.92]],  // mean |a|
   // attention entropy as a fraction of its maximum: 0 = all weight on one token, 1 = uniform over visible tokens
-  ent: [[0, 1.0, 0.96, 0.78], [0.25, 1.0, 0.70, 0.24], [0.6, 0.80, 0.30, 0.56], [1, 0.20, 0.26, 0.62]],
+  ent: [[0, 1.0, 0.96, 0.78], [0.25, 1.0, 0.70, 0.24], [0.6, 0.80, 0.30, 0.56], [1, 0.38, 0.50, 0.98]],
   att: [[0, 0.05, 0.08, 0.16], [0.4, 0.12, 0.46, 0.72], [0.75, 0.40, 0.86, 1.0], [1, 1.0, 1.0, 1.0]],     // weight
 };
 
@@ -227,6 +228,66 @@ export function declutter(ys, gap, prio = []) {
   return show;
 }
 
+/** A failed HTTP answer; `status` lets callers tell a replaced run (410) from other failures. */
+export class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
+
+/** What went wrong, for the status line: an HTTP answer, no answer at all (fetch rejects with a TypeError), or other. */
+export function describeError(err) {
+  if (err instanceof HttpError) return { kind: 'http', status: err.status, text: err.message };
+  if (err && err.name === 'TypeError') return { kind: 'network', status: 0, text: 'cannot reach the viewer server (network error)' };
+  return { kind: 'other', status: 0, text: String((err && err.message) || err) };
+}
+
+/** Text of a token chip. A token that is exactly one space is drawn as an open box, not a lone middle dot. */
+export function chipText(shown) {
+  const s = String(shown ?? '');
+  if (s === '') return '∅';
+  return s === '·' ? '␣' : s;
+}
+
+/** How many entries a 3-D logit-lens label carries: five need about 1500 px of window beside the panel. */
+export function lensLabelCount(windowWidth) {
+  return Number.isFinite(windowWidth) && windowWidth < 1500 ? 3 : 5;
+}
+
+/** The gold line shown when the prompt was cut at the token cap; '' when it was not. */
+export function truncationText(meta) {
+  if (!meta || !meta.truncated) return '';
+  return `TRUNCATED: the prompt is ${meta.n_tokens_full} tokens; only the first ${meta.n_tokens} ran. Everything shown is for those ${meta.n_tokens}.`;
+}
+
+// Attention-matrix colours that are not weights. "future" is a neutral grey, clearly apart from the weight ramp's
+// dark-blue floor, so a masked cell is never read as "weight 0".
+export const MATRIX_RGB = { future: [34, 38, 48], other: [61, 20, 64], visible: [30, 74, 110] };
+
+/**
+ * Max-pool a [T, T] attention matrix (row = reading token) to [n, n], n <= T. Per pooled cell: `w` is the largest
+ * weight among its visible cells (-1 when it has none; 0 when `data` is null), `kind` is 0 if any cell is visible,
+ * else 2 if any is hidden by a document boundary, else 1 (all future). With n == T this is the matrix itself.
+ */
+export function poolMatrix(tokens, data, T, n) {
+  const w = new Float32Array(n * n).fill(-1), kind = new Uint8Array(n * n).fill(1);
+  for (let i = 0; i < T; i++) {
+    const row = Math.min(n - 1, Math.floor(i * n / T)) * n;
+    for (let j = 0; j < T; j++) {
+      const o = row + Math.min(n - 1, Math.floor(j * n / T));
+      const why = blockReason(tokens, i, j);
+      if (!why) {
+        kind[o] = 0;
+        const v = data ? data[i * T + j] : 0;
+        if (v > w[o]) w[o] = v;
+      } else if (why === 'other document' && kind[o] === 1) kind[o] = 2;
+    }
+  }
+  return { w, kind };
+}
+
 export const SAMPLE_PROMPTS = {
   function: 'def fibonacci(n):\n    if n < 2:\n        return n\n    return fibonacci(n - 1) + fibonacci(n - 2)\n\nprint(',
   twoFiles: (sep) => `def area(w, h):\n    return w * h\n${sep}def perimeter(w, h):\n    return 2 * (w + `,
@@ -256,9 +317,11 @@ export function validateRun(meta, arch) {
 const CSS = `
   body.pm-on #right-dock { visibility: hidden; pointer-events: none; }      /* not display:none: its charts size themselves from layout */
   body.pm-on .pm-weights-only { display: none; }
-  #pm-panel { position: fixed; top: 68px; right: 12px; bottom: 112px; width: 388px; z-index: 16; display: none; flex-direction: column; overflow: hidden; }
+  #pm-panel { position: fixed; top: 68px; right: 12px; bottom: 112px; width: 388px; z-index: 16; display: none; flex-direction: column; overflow: hidden; color-scheme: dark; }
   body.pm-on #pm-panel { display: flex; }
-  #pm-panel .dock-head { color: var(--gold); }
+  #pm-panel .dock-head { color: var(--gold); gap: 8px; }
+  #pm-panel .dock-head > span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #pm-panel .dock-head > button { flex: none; white-space: nowrap; }
   #pm-panel .dock-body { gap: 10px; }
   #pm-panel .dock-body > * { flex: none; }
   #pm-exit, #pm-exit2 { border-color: rgba(255, 107, 127, 0.6); color: #ffb3bd; font-weight: 700; }
@@ -268,47 +331,60 @@ const CSS = `
   .pm-row label { font-size: 10px; color: var(--muted); }
   #pm-ckpt { flex: 1; min-width: 0; background: rgba(14, 22, 44, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; font-family: var(--mono); font-size: 10.5px; }
   #pm-text { width: 100%; height: 118px; resize: vertical; background: rgba(4, 8, 20, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 8px; font-family: var(--mono); font-size: 11px; line-height: 1.4; user-select: text; tab-size: 4; white-space: pre; font-variant-ligatures: none; }
+  #pm-text.collapsed:not(:focus) { height: 24px !important; padding-bottom: 0; overflow: hidden; resize: none; }      /* one line after a run; focus reopens it */
   #pm-text:focus-visible, #pm-ckpt:focus-visible, .pm-tok:focus-visible, .pm-hd:focus-visible, .pm-seg button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
   #pm-run { border-color: var(--gold); color: var(--gold); font-weight: 700; padding: 5px 14px; }
-  #pm-run[disabled] { opacity: 0.5; cursor: progress; }
+  #pm-run[disabled] { opacity: 0.5; cursor: not-allowed; }
+  #pm-run[aria-busy="true"] { cursor: progress; }
   #pm-status { font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.45; min-height: 14px; user-select: text; }
   #pm-status.err { color: var(--red); }
   .pm-note { font-size: 10px; color: var(--muted); line-height: 1.45; }
   .pm-note b { color: var(--text); font-weight: 600; }
   .pm-warn { color: var(--gold); }
+  #pm-trunc { font-weight: 700; }
+  #pm-trunc:empty { display: none; }
   .pm-seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; }
   .pm-seg button { background: rgba(14, 22, 44, 0.8); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 4px 4px; font-size: 10px; cursor: pointer; }
   .pm-seg button[aria-pressed="true"] { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
-  .pm-seg button[disabled] { opacity: 0.45; cursor: default; }
-  #pm-strip { display: flex; flex-wrap: wrap; gap: 2px; row-gap: 3px; max-height: 150px; overflow-y: auto; padding: 5px; background: rgba(4, 8, 20, 0.7); border: 1px solid var(--border); border-radius: 8px; align-content: flex-start; }
-  .pm-doc { flex-basis: 100%; font-family: var(--mono); font-size: 9px; color: var(--violet); letter-spacing: 0.04em; padding: 1px 1px 0; }
+  .pm-seg button kbd { font-family: var(--mono); font-size: 9.5px; border: 1px solid var(--border); border-radius: 3px; padding: 0 3px; margin-right: 4px; }
+  #pm-tokens { position: sticky; top: -10px; z-index: 3; background: var(--panel-strong); padding: 6px 0 4px; margin: -6px 0 -4px; }
+  #pm-strip { display: flex; flex-wrap: wrap; gap: 2px; row-gap: 3px; max-height: 112px; overflow-y: auto; padding: 5px; background: rgba(4, 8, 20, 0.7); border: 1px solid var(--border); border-radius: 8px; align-content: flex-start; }
+  #pm-strip[aria-busy="true"], #pm-detail[aria-busy="true"] { opacity: 0.4; pointer-events: none; }
+  .pm-doc { flex-basis: 100%; font-family: var(--mono); font-size: 9.5px; color: var(--violet); letter-spacing: 0.04em; padding: 1px 1px 0; }
   .pm-doc:not(:first-child) { border-top: 1px dashed rgba(240, 107, 255, 0.6); margin-top: 3px; padding-top: 4px; }
-  .pm-tok { font-family: var(--mono); font-size: 10.5px; line-height: 1.5; padding: 0 3px; border-radius: 3px; border: 1px solid rgba(120, 170, 255, 0.14); background: rgba(14, 22, 44, 0.8); color: var(--text); cursor: pointer; white-space: pre; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-variant-ligatures: none; }
+  .pm-doc .pm-warn { font-weight: 700; }
+  .pm-tok { font-family: var(--mono); font-size: 10.5px; line-height: 1.5; padding: 0 4px; min-width: 14px; border-radius: 8px; border: 1px solid rgba(120, 170, 255, 0.22); background: rgba(22, 32, 60, 0.9); color: var(--text); cursor: pointer; white-space: pre; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-variant-ligatures: none; }
   .pm-tok.sep { border-color: rgba(240, 107, 255, 0.7); color: var(--magenta); }
   .pm-tok[aria-pressed="true"] { outline: 2px solid var(--gold); outline-offset: 0; color: #fff; }
-  .pm-tok.blocked { background: repeating-linear-gradient(135deg, rgba(240, 107, 255, 0.20) 0 3px, rgba(8, 12, 26, 0.9) 3px 6px); color: var(--faint); border-color: rgba(240, 107, 255, 0.35); }
-  .pm-tok.future { background: repeating-linear-gradient(135deg, rgba(120, 140, 180, 0.14) 0 3px, rgba(8, 12, 26, 0.9) 3px 6px); color: var(--faint); }
+  .pm-tok.blocked, .pm-hatch-doc { background: repeating-linear-gradient(135deg, rgba(240, 107, 255, 0.24) 0 3px, rgba(8, 12, 26, 0.9) 3px 6px); }
+  .pm-tok.future, .pm-hatch-future { background: repeating-linear-gradient(135deg, rgba(150, 160, 185, 0.26) 0 3px, rgba(8, 12, 26, 0.9) 3px 6px); }
+  .pm-tok.blocked { color: var(--muted); border-color: rgba(240, 107, 255, 0.35); }
+  .pm-tok.future { color: var(--muted); }
   #pm-heads { display: grid; grid-template-columns: 24px repeat(4, 1fr); gap: 2px 7px; align-items: center; }
-  #pm-heads .lab { font-family: var(--mono); font-size: 8.5px; color: var(--muted); text-align: right; }
+  #pm-heads .lab { font-family: var(--mono); font-size: 9.5px; color: var(--muted); text-align: right; }
   #pm-heads .grp { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; }
-  .pm-hd { height: 9px; border: 0; border-radius: 2px; padding: 0; cursor: pointer; background: #2a3044; }
+  .pm-hd { height: 12px; border: 0; border-radius: 2px; padding: 0; cursor: pointer; background: #2a3044; }
+  .pm-hd.none { background: transparent; box-shadow: inset 0 0 0 1px var(--faint); }        /* not a measurement: hollow, not grey */
   .pm-hd[aria-pressed="true"] { outline: 2px solid #fff; outline-offset: 0; position: relative; z-index: 1; }
+  #pm-matrix-wrap { position: relative; margin-left: 7px; }
   #pm-matrix { width: 100%; aspect-ratio: 1; image-rendering: pixelated; border: 1px solid var(--border); border-radius: 6px; background: #05070f; cursor: crosshair; display: block; }
-  .pm-key { display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: 9.5px; color: var(--muted); }
+  #pm-matrix-tick { position: absolute; left: -7px; width: 6px; height: 3px; margin-top: -1px; background: var(--gold); border-radius: 1px; pointer-events: none; }
+  .pm-key { display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: 9.5px; color: var(--muted); align-items: center; }
   .pm-key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .pm-key i.wide { width: 60px; }
   #pm-lens-table { display: grid; grid-template-columns: 30px 1fr; gap: 2px 6px; font-family: var(--mono); font-size: 10px; }
-  #pm-lens-table .lab { color: var(--muted); text-align: right; padding-top: 1px; }
+  #pm-lens-table .lab { color: var(--muted); text-align: right; padding-top: 2px; }
   #pm-lens-table .row { display: flex; flex-wrap: wrap; gap: 2px 3px; padding: 1px 3px; border-radius: 4px; border: 1px solid transparent; min-width: 0; }
   #pm-lens-table .row.first { border-color: var(--gold); background: rgba(255, 198, 107, 0.10); }
-  #pm-lens-table .chip { white-space: pre; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  #pm-lens-table .chip { white-space: pre; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: rgba(120, 170, 255, 0.10); border-radius: 8px; padding: 0 5px; }
   #pm-lens-table .chip.top { color: var(--text); font-weight: 700; }
   #pm-lens-table .chip.ans { color: var(--gold); }
-  #pm-lens-table .chip small { font-size: 8.5px; opacity: 0.8; }
-  #pm-lens-table .mark { color: var(--gold); font-size: 9px; flex-basis: 100%; }
+  #pm-lens-table .chip small { font-size: 9.5px; }
+  #pm-lens-table .mark { color: var(--gold); font-size: 9.5px; flex-basis: 100%; }
   #pm-top-neurons { display: grid; grid-template-columns: auto auto 1fr; gap: 1px 10px; font-family: var(--mono); font-size: 10px; }
   #pm-top-neurons button { all: unset; cursor: pointer; color: var(--cyan); }
   #pm-top-neurons button:focus-visible { outline: 2px solid var(--cyan); }
-  #pm-share { display: grid; grid-template-columns: 24px 1fr 38px; gap: 1px 6px; font-family: var(--mono); font-size: 8.5px; color: var(--muted); align-items: center; }
+  #pm-share { display: grid; grid-template-columns: 24px 1fr 42px; gap: 1px 6px; font-family: var(--mono); font-size: 9.5px; color: var(--muted); align-items: center; }
   #pm-share .bar { height: 5px; border-radius: 2px; background: rgba(120, 170, 255, 0.12); overflow: hidden; }
   #pm-share .bar i { display: block; height: 100%; background: var(--gold); }
   @media (max-width: 1180px) { #pm-panel { width: 320px; } }
@@ -327,7 +403,13 @@ function el(tag, props = {}, ...kids) {
   return n;
 }
 
-function boot(host) {
+/**
+ * Builds prompt mode on the page. Ownership: everything created here (DOM, the activation Points, the lens sprites)
+ * belongs to this closure; the host's objects are only read, except for the documented switches (headColorHook,
+ * neuronPoints.visible, the two anatomy checkboxes, the selection and the timeline), all of which Exit puts back.
+ * Main thread only.
+ */
+export function boot(host) {
   const { THREE, scene, camera, neuronGeo, neuronPoints, neuronUniforms, layerY, consts } = host;
   const L = consts.NUM_LAYERS, I = consts.INTERMEDIATE, H = consts.NUM_Q, KV = consts.NUM_KV;
   const ARCH = { layers: L, intermediate: I, qHeads: H };
@@ -336,7 +418,7 @@ function boot(host) {
     on: false,
     lens: 'acts',            // 'acts' | 'attn' | 'lens'
     scope: 'token',          // 'token' | 'peak' | 'mean' (activations only)
-    status: null,            // /api/prompt/status
+    status: null,            // /api/prompt/status, or null while the server does not answer
     meta: null,              // the run the server holds
     pos: 0,
     info: null,              // /api/prompt/token for pos
@@ -347,7 +429,11 @@ function boot(host) {
     busy: false,
     seq: 0,
     selKey: '',
-    geometryNote: '',
+    geoKey: '',
+    savedTimeline: null,     // host.timeline.save() from before this module first moved the playhead
+    entrySel: null,          // the page's selection when prompt mode was opened
+    labelCount: lensLabelCount(window.innerWidth),
+    statusTimer: 0,
   };
 
   document.head.append(el('style', { text: CSS }));
@@ -371,7 +457,8 @@ function boot(host) {
     depthWrite: false,
     blending: THREE.AdditiveBlending,
     // The position block repeats the weight field's layout (index.html, neuron vertex shader) so that a neuron
-    // sits where it does in the weight lenses; only the wobble animations are left out.
+    // sits where it does in the weight lenses; only the wobble animations are left out. The lines between the
+    // two markers are compared with index.html by prompt_mode.test.mjs: change both or the test fails.
     vertexShader: /* glsl */ `
       attribute vec3 aMeta;
       attribute vec4 aDataA;
@@ -396,18 +483,19 @@ function boot(host) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         if (layer < uLMin - 0.1 || layer > uLMax + 0.1) return;
 
+        // position-formula:begin
         float energy = mix(aDataA.x, aDataB.x, uMorph);
         float gcos   = mix(aDataA.y, aDataB.y, uMorph);
         float ang    = lerpAngle(aDataA.z, aDataB.z, uMorph);
         float eNorm = clamp((energy - uEnergyMin) / max(0.05, uEnergyMax - uEnergyMin), 0.0, 1.0);
-
-        float t = sqrt(clamp(abs(aAct) / max(uActScale, 1e-6), 0.0, 1.0)) * uHasData;
         float h2 = fract(aMeta.y * 0.61803398875 + layer * 0.137);
-        if (h2 > uDensity && t < 0.45) return;          // the strongly active neurons are always drawn
-
         float rBase = ${fx(consts.MLP_R_MIN)} + ${fx(consts.MLP_R_MAX - consts.MLP_R_MIN)} * (0.05 + 0.75 * eNorm + 0.20 * aMeta.z);
         float aFinal = ang + (aMeta.z - 0.5) * 0.30 + layer * ${fx(consts.TWIST)};
         float y = ${fx(consts.LAYER_Y0)} + layer * ${fx(consts.LAYER_DY)} + clamp(gcos, -0.8, 0.8) * 0.95 + (h2 - 0.5) * 0.10;
+        // position-formula:end
+
+        float t = sqrt(clamp(abs(aAct) / max(uActScale, 1e-6), 0.0, 1.0)) * uHasData;
+        if (h2 > uDensity && t < 0.45) return;          // the strongly active neurons are always drawn
         vec4 mvPos = modelViewMatrix * vec4(cos(aFinal) * rBase, y, sin(aFinal) * rBase, 1.0);
         gl_Position = projectionMatrix * mvPos;
         float dist = max(8.0, -mvPos.z);
@@ -466,7 +554,8 @@ function boot(host) {
   const _c = [0, 0, 0];
   function headColorHook(qBase, kvBase) {
     const sel = host.state.selected;
-    const ent = pm.info ? pm.info.entropy_bits : null;
+    // Entropy colours only in the lenses whose legend explains them; the Activations lens keeps the heads grey.
+    const ent = (pm.info && pm.lens !== 'acts') ? pm.info.entropy_bits : null;
     const maxBits = pm.info ? pm.info.entropy_max_bits : 0;
     for (let l = 0; l < L; l++) {
       for (let h = 0; h < H; h++) {
@@ -486,18 +575,19 @@ function boot(host) {
   const lensGroup = new THREE.Group();
   lensGroup.visible = false;
   scene.add(lensGroup);
-  const LABEL_H = 0.018, LABEL_R = 6.0;      // just right of the KV diamonds: five entries must fit beside the panel
+  const LABEL_H = 0.018, LABEL_R = 6.0;      // just right of the KV diamonds: the entries must fit beside the panel
   let lensSprites = [];           // index = stream
 
   function makeLensSprite(row) {
     const px = 40, font = `${px}px 'Cascadia Code', Consolas, monospace`;
     const segs = [{ text: `${row.label} `, color: '#8496b8', bold: true }];
-    row.top.forEach((t, k) => {
+    if (row.firstTop1) segs.push({ text: '◆ ', color: '#ffc66b', bold: true });
+    const top = row.top.slice(0, pm.labelCount);
+    top.forEach((t, k) => {
       const color = t.isAnswer ? '#ffc66b' : (k === 0 ? '#f2f6ff' : '#93a3c4');
-      segs.push({ text: `${clip(t.text, 8) || '∅'}`, color, bold: k === 0 });
-      segs.push({ text: ` ${fmtPShort(t.p)}${k < row.top.length - 1 ? ' ' : ''}`, color: k === 0 ? color : '#6f7f9f', bold: false });
+      segs.push({ text: chipText(clip(t.text, 8)), color, bold: k === 0 });
+      segs.push({ text: ` ${fmtPShort(t.p)}${k < top.length - 1 ? ' ' : ''}`, color: k === 0 ? color : '#8496b8', bold: false });
     });
-    if (row.firstTop1) segs.push({ text: ' ◆', color: '#ffc66b', bold: true });
     const cv = document.createElement('canvas');
     let ctx = cv.getContext('2d');
     let w = 0;
@@ -574,12 +664,38 @@ function boot(host) {
     lensSprites.forEach((sp, i) => { sp.visible = show[i]; });
   }
 
+  // Which weight snapshot the neuron positions come from right now, compared with the checkpoint that ran.
+  function geometryKey() {
+    const st = host.state, idx = st.index || [];
+    if (!idx.length) return 'none';
+    const t = Math.max(0, Math.min(idx.length - 1, st.scrubT));
+    const frac = t - Math.floor(t);
+    if (frac > 0.002 && frac < 0.998) return `between:${idx[Math.floor(t)].id}:${idx[Math.ceil(t)].id}`;
+    return `at:${idx[Math.round(t)].id}`;
+  }
+  function updateGeometryNote() {
+    pm.geoKey = geometryKey();
+    if (!pm.meta) { geoEl.textContent = ''; return; }
+    const want = pm.meta.checkpoint.snapshot_id;
+    if (pm.geoKey === `at:${want}`) {
+      geoEl.className = 'pm-note';
+      geoEl.textContent = `Neuron positions: weight snapshot of this checkpoint (${want}).`
+        + (pm.savedTimeline ? ' The timeline was moved to it; Exit puts the timeline back.' : '');
+    } else {
+      geoEl.className = 'pm-note pm-warn';
+      geoEl.textContent = pm.geoKey.startsWith('between:')
+        ? 'Neuron positions are being morphed between two weight snapshots; colours are still this run\'s activations.'
+        : `Neuron positions come from the timeline's weight snapshot (${pm.geoKey.slice(3) || 'none'}), not from the checkpoint that ran (${want || 'no snapshot id'}). Colours are still this run's activations.`;
+    }
+  }
+
   function frame() {
     if (pm.on) {
       placeLensSprites();
       const sel = host.state.selected;
       const key = sel ? `${sel.kind}:${sel.layer}:${sel.head}` : '';
       if (key !== pm.selKey) { pm.selKey = key; onSelectionChanged(); }
+      if (pm.meta && geometryKey() !== pm.geoKey) updateGeometryNote();
     }
     requestAnimationFrame(frame);
   }
@@ -590,13 +706,21 @@ function boot(host) {
   if (actions) actions.prepend(btnOpen);
 
   const selCkpt = el('select', { id: 'pm-ckpt', 'aria-label': 'Checkpoint' });
-  const txt = el('textarea', { id: 'pm-text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Prompt (code)', placeholder: 'Type code here, then Run (Ctrl+Enter)' });
+  const txt = el('textarea', {
+    id: 'pm-text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Prompt (code). Tab indents; press Escape and then Tab to leave the box.',
+    placeholder: 'Type code here, then Run (Ctrl+Enter). Tab indents; Esc then Tab leaves the box.',
+  });
   const btnRun = el('button', { class: 'btn', id: 'pm-run', text: 'Run', title: 'Run the prompt on the CPU (Ctrl+Enter)', onclick: () => run() });
   const statusEl = el('div', { id: 'pm-status', role: 'status', 'aria-live': 'polite' });
+  const truncEl = el('div', { id: 'pm-trunc', class: 'pm-note pm-warn', role: 'status' });
   const limitsEl = el('div', { class: 'pm-note' });
   const stripEl = el('div', { id: 'pm-strip', role: 'group', 'aria-label': 'Prompt tokens. Arrow keys move between tokens.' });
   const stripCap = el('div', { class: 'pm-note' });
+  const hatchKey = el('div', { class: 'pm-key', style: 'display:none;' },
+    el('span', {}, el('i', { class: 'pm-hatch-doc' }), 'masked: other document'),
+    el('span', {}, el('i', { class: 'pm-hatch-future' }), 'masked: future token'));
   const maskEl = el('div', { class: 'pm-note' });
+  const geoEl = el('div', { class: 'pm-note' });
   const detailEl = el('div', { id: 'pm-detail', style: 'display:flex;flex-direction:column;gap:8px;' });
   const scopeSeg = el('div', { class: 'pm-seg', role: 'group', 'aria-label': 'Activation scope' });
   const SCOPES = [['token', 'This token'], ['peak', 'Max over prompt'], ['mean', 'Mean over prompt']];
@@ -606,6 +730,13 @@ function boot(host) {
     return b;
   });
   const scopeBlock = el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: 'Activation scope' })), scopeSeg);
+  const LENSES = [['acts', 'Activations', 'neurons'], ['attn', 'Attention', 'heads, mask'], ['lens', 'Logit lens', 'per layer']];
+  const tabSeg = el('div', { class: 'pm-seg', role: 'group', 'aria-label': 'Prompt lens. Keys 1, 2 and 3 switch.' });
+  const tabBtns = LENSES.map(([id, label], i) => {
+    const b = el('button', { 'aria-pressed': 'false', title: `${label} lens (key ${i + 1})`, onclick: () => setLens(id) }, el('kbd', { text: String(i + 1) }), label);
+    tabSeg.append(b);
+    return b;
+  });
   const sampleRow = el('div', { class: 'pm-row' },
     el('label', { text: 'Examples:' }),
     el('button', { class: 'btn', style: 'padding:2px 8px;font-size:10px;', text: 'Python function', onclick: () => { txt.value = SAMPLE_PROMPTS.function; txt.focus(); } }),
@@ -613,27 +744,29 @@ function boot(host) {
   );
   const panel = el('aside', { id: 'pm-panel', class: 'glass hud-el', 'aria-label': 'Prompt mode' },
     el('div', { class: 'dock-head' },
-      el('span', { text: 'Prompt mode · the model running' }),
+      el('span', { text: 'Prompt mode · the model running', title: 'Prompt mode · the model running' }),
       el('button', { class: 'btn', id: 'pm-exit', style: 'padding:3px 10px;font-size:10px;', text: '✕ Exit prompt mode', onclick: () => setOn(false) })),
     el('div', { class: 'dock-body' },
       el('div', { class: 'pm-row' }, el('label', { for: 'pm-ckpt', text: 'Checkpoint' }), selCkpt),
       txt,
       el('div', { class: 'pm-row', style: 'justify-content:space-between;' }, sampleRow, btnRun),
-      statusEl, limitsEl,
-      el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: 'Tokens' })), stripEl, stripCap, maskEl),
+      statusEl, truncEl, limitsEl,
+      el('div', { id: 'pm-tokens' }, el('div', { class: 'sec-title' }, el('span', { text: 'Tokens' })), stripEl),
+      el('div', {}, stripCap, hatchKey, maskEl),
+      el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: 'Lens' })), tabSeg),
       scopeBlock,
-      detailEl));
+      detailEl,
+      geoEl));
   document.body.append(panel);
 
   // left dock: prompt lenses take the place of the weight lenses while prompt mode is on
-  const LENSES = [['acts', 'Activations', 'neurons'], ['attn', 'Attention', 'heads, mask'], ['lens', 'Logit lens', 'per layer']];
   const lensBtns = LENSES.map(([id, a, b]) => el('button', { class: 'lens-btn', 'aria-pressed': 'false', onclick: () => setLens(id) },
     el('span', { class: 'lt', text: a }), el('span', { class: 'ls', text: b })));
   const legTitle = el('span', { class: 'legend-title' }), legUnit = el('span', { class: 'legend-unit' });
   const legBody = el('div', {});
   const lensBlock = el('div', { id: 'pm-lens-block', style: 'display:none;' },
     el('div', { class: 'sec-title' }, el('span', { text: 'Prompt lens (measured run)' })),
-    el('div', { class: 'lens-grid', style: 'grid-template-columns:1fr 1fr 1fr;' }, ...lensBtns),
+    el('div', { class: 'lens-grid', style: 'grid-template-columns:1fr 1fr 1fr;', role: 'group', 'aria-label': 'Prompt lens' }, ...lensBtns),
     el('div', { class: 'legend-card' }, el('div', { class: 'legend-head' }, legTitle, legUnit), legBody),
     el('button', { class: 'btn', id: 'pm-exit2', style: 'width:100%;margin-top:8px;', text: '✕ Exit prompt mode · back to weight lenses', onclick: () => setOn(false) }));
   const leftBody = document.querySelector('#left-dock .dock-body');
@@ -642,38 +775,68 @@ function boot(host) {
     leftBody.prepend(lensBlock);
   }
 
+  // Tab indents, which would trap a keyboard user in the box: Escape arms a one-shot release, so Esc then Tab moves
+  // on (Shift+Tab always leaves). Typing or leaving the box disarms it.
+  let tabReleases = false;
   txt.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }
-    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {      // Tab indents; Shift+Tab leaves
-      e.preventDefault();
-      const a = txt.selectionStart, b = txt.selectionEnd;
-      txt.setRangeText('    ', a, b, 'end');
+    else if (e.key === 'Escape' || e.key === 'Esc') tabReleases = true;
+    else if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (tabReleases) tabReleases = false;              // let the browser move focus
+      else {
+        e.preventDefault();
+        txt.setRangeText('    ', txt.selectionStart, txt.selectionEnd, 'end');
+      }
     }
     e.stopPropagation();
   });
+  txt.addEventListener('input', () => { tabReleases = false; });
+  txt.addEventListener('blur', () => { tabReleases = false; });
+
+  // 1 / 2 / 3 switch the lens from anywhere except a text field or a select
+  window.addEventListener('keydown', (e) => {
+    if (!pm.on || e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = e.target && e.target.tagName;
+    if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
+    const id = { 1: 'acts', 2: 'attn', 3: 'lens' }[e.key];
+    if (id) { e.preventDefault(); setLens(id); }
+  });
+  window.addEventListener('resize', () => {
+    const n = lensLabelCount(window.innerWidth);
+    if (n !== pm.labelCount) { pm.labelCount = n; rebuildLensSprites(); if (pm.on) renderLegend(); }
+  });
 
   function sepToken() {
-    return (pm.meta && pm.meta.mask.doc_start_token) || (pm.status && pm.status.doc_start_token) || '<|file_sep|>';
+    return (pm.meta && pm.meta.mask.doc_start_token) || '<|file_sep|>';
   }
   function setStatus(text, isErr = false) {
     statusEl.textContent = text;
     statusEl.classList.toggle('err', isErr);
     statusEl.setAttribute('role', isErr ? 'alert' : 'status');
   }
+  function syncRunButton() {
+    const ready = !!(pm.status && pm.status.checkpoints.length);
+    btnRun.disabled = pm.busy || !ready;
+    btnRun.textContent = pm.busy ? 'Running…' : 'Run';
+    btnRun.setAttribute('aria-busy', pm.busy ? 'true' : 'false');
+    stripEl.setAttribute('aria-busy', pm.busy ? 'true' : 'false');
+    detailEl.setAttribute('aria-busy', pm.busy ? 'true' : 'false');
+  }
 
   // ---- network --------------------------------------------------------------------------------------------
   async function errorOf(res) {
-    try { const j = await res.json(); if (j && j.error) return String(j.error); } catch (_) { /* not JSON */ }
-    return `HTTP ${res.status}`;
+    let text = `HTTP ${res.status}`;
+    try { const j = await res.json(); if (j && j.error) text = String(j.error); } catch (_) { /* not JSON */ }
+    return new HttpError(res.status, text);
   }
   async function getJson(url) {
     const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new Error(await errorOf(res));
+    if (!res.ok) throw await errorOf(res);
     return res.json();
   }
   async function getHalf(url, expect) {
     const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new Error(await errorOf(res));
+    if (!res.ok) throw await errorOf(res);
     return decodeHalf(await res.arrayBuffer(), expect);
   }
   async function freshToken() {
@@ -686,32 +849,44 @@ function boot(host) {
     const send = (tok) => fetch('/api/prompt/run', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Orrery-Token': tok }, body: JSON.stringify(body) });
     let res = await send(window.__ORRERY_CSRF__ || '');
     if (res.status === 403) res = await send(await freshToken());        // the server restarted: its token changed
-    if (!res.ok) throw new Error(await errorOf(res));
+    if (!res.ok) throw await errorOf(res);
     return res.json();
   }
 
+  // Availability goes to its own line (limitsEl): it never overwrites the status line, which may hold a run's error.
   async function loadStatus() {
+    let st;
     try {
-      pm.status = await getJson('/api/prompt/status');
+      st = await getJson('/api/prompt/status');
     } catch (err) {
+      const d = describeError(err);
       pm.status = null;
-      setStatus(`Prompt mode is not available on this server: ${err.message}`, true);
-      btnRun.disabled = true;
+      limitsEl.className = 'pm-note pm-warn';
+      limitsEl.textContent = d.kind === 'network'
+        ? 'Cannot reach the viewer server (network error). Checking again every 5 s; Run comes back when it answers.'
+        : `Prompt mode is not available on this server (HTTP ${d.status || '?'}): ${d.text}. Checking again every 5 s.`;
+      syncRunButton();
       return;
     }
+    pm.status = st;
     const keep = selCkpt.value;
     selCkpt.replaceChildren();
-    for (const c of pm.status.checkpoints) {
+    for (const c of st.checkpoints) {
       const tok = Number.isFinite(c.global_tokens) ? `${(c.global_tokens / 1e9).toFixed(2)}B tokens` : 'tokens unknown';
       const loss = Number.isFinite(c.val_loss) ? ` · val ${c.val_loss.toFixed(3)}` : '';
       selCkpt.append(el('option', { value: c.name, text: `${c.name} · ${tok}${loss}` }));
     }
-    if (keep && pm.status.checkpoints.some((c) => c.name === keep)) selCkpt.value = keep;
-    const lim = pm.status.limits;
-    limitsEl.textContent = `Runs on the server CPU: ${lim.threads} threads, ${lim.precision}, at most ${lim.max_prompt_tokens} tokens, one run at a time. `
-      + (pm.status.loaded ? `In memory: ${pm.status.loaded.name}.` : `No model in memory: the first run loads one (it is dropped after ${Math.round(lim.idle_unload_s / 60)} min idle).`);
-    btnRun.disabled = pm.busy || !pm.status.checkpoints.length;
-    if (!pm.status.checkpoints.length) setStatus('No HF export found on the server (exports/<name>/hf): nothing to run.', true);
+    if (keep && st.checkpoints.some((c) => c.name === keep)) selCkpt.value = keep;
+    const lim = st.limits;
+    if (!st.checkpoints.length) {
+      limitsEl.className = 'pm-note pm-warn';
+      limitsEl.textContent = 'No HF export found on the server (exports/<name>/hf): nothing to run.';
+    } else {
+      limitsEl.className = 'pm-note';
+      limitsEl.textContent = `Runs on the server CPU: ${lim.threads} threads, ${lim.precision}, at most ${lim.max_prompt_tokens} tokens, one run at a time. `
+        + (st.loaded ? `In memory: ${st.loaded.name}.` : `No model in memory: the first run loads one, about 7–10 s (it is dropped after ${Math.round(lim.idle_unload_s / 60)} min idle).`);
+    }
+    syncRunButton();
   }
 
   async function run() {
@@ -720,10 +895,11 @@ function boot(host) {
     if (!text) { setStatus('Type a prompt first.', true); txt.focus(); return; }
     if (!selCkpt.value) { setStatus('No checkpoint to run.', true); return; }
     pm.busy = true;
-    btnRun.disabled = true;
+    syncRunButton();
     const t0 = performance.now();
     const loaded = pm.status && pm.status.loaded && pm.status.loaded.name === selCkpt.value;
-    const tick = () => setStatus(`Running on the CPU… ${((performance.now() - t0) / 1000).toFixed(0)} s${loaded ? '' : ' (loading the model first)'}`);
+    const expect = loaded ? 'usually 0.2–4 s' : 'loading the model first, about 7–10 s, then 0.2–4 s';
+    const tick = () => setStatus(`Running on the CPU (${expect})… ${((performance.now() - t0) / 1000).toFixed(0)} s`);
     tick();
     const timer = setInterval(tick, 1000);
     try {
@@ -733,38 +909,58 @@ function boot(host) {
       pm.meta = meta;
       pm.info = null; pm.attn = null; pm.acts = null; pm.actsKey = ''; pm.headMatrix = null;
       pm.pos = meta.n_tokens - 1;
-      await alignGeometry(meta);
-      setStatus(timingText(meta) + (meta.truncated ? ` · TRUNCATED: the prompt is ${meta.n_tokens_full} tokens, only the first ${meta.n_tokens} ran` : ''));
+      if (pm.on) await alignGeometry(meta);      // a run that finishes after Exit must not move the timeline
+      setStatus(timingText(meta));
+      truncEl.textContent = truncationText(meta);
+      txt.classList.add('collapsed');
       renderStrip();
       renderMask();
+      updateGeometryNote();
       await selectToken(pm.pos, false);
     } catch (err) {
-      setStatus(`Run failed: ${err.message}`, true);
+      const d = describeError(err);
+      setStatus(d.kind === 'network' ? 'Run failed: cannot reach the viewer server (network error). Nothing ran.' : `Run failed: ${d.text}`, true);
     } finally {
       clearInterval(timer);
       pm.busy = false;
-      btnRun.disabled = false;
+      syncRunButton();
       loadStatus();
     }
   }
 
   // The neuron positions come from the weight snapshot on the timeline. Put the timeline on the snapshot of the
-  // checkpoint that ran when the viewer has it; otherwise say that the positions belong to another checkpoint.
+  // checkpoint that ran when the viewer has it (the note says so when it does not). What the timeline was doing
+  // before the first move is kept in pm.savedTimeline and put back by Exit.
   async function alignGeometry(meta) {
     const cam = window.__orreryCam;
     const want = meta.checkpoint.snapshot_id;
-    let ok = false;
     try {
-      if (cam && want && cam.snapshots().some((s) => s.id === want)) ok = !!(await cam.setSnapshot(want));
-    } catch (_) { ok = false; }
-    pm.geometryNote = ok
-      ? `Neuron positions: weight snapshot of this checkpoint (${want}); the timeline was moved to it.`
-      : `Neuron positions come from the timeline's weight snapshot, which is not this checkpoint (no snapshot ${want || 'id'} is loaded). Colours are still this run's activations.`;
+      if (!(cam && want && cam.snapshots().some((s) => s.id === want))) return;
+      const before = host.timeline ? host.timeline.save() : null;
+      if (await cam.setSnapshot(want)) {          // moves the playhead with no morph, stops playback, holds the snapshot
+        if (!pm.savedTimeline) pm.savedTimeline = before;
+      }
+    } catch (_) { /* the note reports what the positions are */ }
+  }
+
+  // The server keeps one run. When another tab replaced it nothing shown here is current any more: drop it all.
+  function staleRun() {
+    pm.seq++;
+    pm.meta = null; pm.info = null; pm.attn = null; pm.acts = null; pm.actsKey = ''; pm.headMatrix = null; pm.pos = 0;
+    actUniforms.uHasData.value = 0.0;
+    clearLensSprites();
+    truncEl.textContent = '';
+    renderStrip();
+    renderMask();
+    updateGeometryNote();
+    refresh();
+    setStatus('This run was replaced on the server. Run again.', true);
+    btnRun.focus();
   }
 
   async function selectToken(pos, focus = true) {
     if (!pm.meta) return;
-    const T = pm.meta.n_tokens;
+    const T = pm.meta.n_tokens, prev = pm.pos;
     pm.pos = Math.max(0, Math.min(T - 1, pos));
     const seq = ++pm.seq, run = pm.meta.run_id, at = pm.pos;
     markStrip(focus);
@@ -774,29 +970,36 @@ function boot(host) {
         getHalf(`/api/prompt/attn?run=${run}&pos=${at}`, L * H * T),
       ]);
       if (seq !== pm.seq) return;                       // a newer selection superseded this one
-      pm.info = info;
-      pm.attn = attn;
-      await loadActs(seq);
+      const acts = await fetchActs(pm.scope, at);
       if (seq !== pm.seq) return;
+      pm.info = info;                                   // committed together: the panel never mixes two tokens
+      pm.attn = attn;
+      applyActs(acts, pm.scope, at);
       rebuildLensSprites();
       refresh();
     } catch (err) {
-      if (seq === pm.seq) setStatus(`Could not read token ${at}: ${err.message}`, true);
+      if (seq !== pm.seq) return;
+      const d = describeError(err);
+      if (d.status === 410) { staleRun(); return; }
+      pm.pos = pm.info ? pm.info.pos : prev;             // everything on screen still belongs to this token
+      markStrip(false);
+      paintStrip();
+      setStatus(`Could not read token ${at}: ${d.text}. Still showing token ${pm.pos}.`, true);
     }
   }
 
-  async function loadActs(seq) {
-    const key = pm.scope === 'token' ? `token:${pm.pos}` : pm.scope;
-    if (key === pm.actsKey && pm.acts) return;
-    const url = `/api/prompt/acts?run=${pm.meta.run_id}&scope=${pm.scope}${pm.scope === 'token' ? `&pos=${pm.pos}` : ''}`;
-    const arr = await getHalf(url, L * I);
-    if (seq !== pm.seq) return;
+  const actsKeyOf = (scope, pos) => (scope === 'token' ? `token:${pos}` : scope);
+  async function fetchActs(scope, pos) {
+    if (actsKeyOf(scope, pos) === pm.actsKey && pm.acts) return pm.acts;
+    return getHalf(`/api/prompt/acts?run=${pm.meta.run_id}&scope=${scope}${scope === 'token' ? `&pos=${pos}` : ''}`, L * I);
+  }
+  function applyActs(arr, scope, pos) {
     pm.acts = arr;
-    pm.actsKey = key;
+    pm.actsKey = actsKeyOf(scope, pos);
     actAttr.array.set(arr);
     actAttr.needsUpdate = true;
     actUniforms.uHasData.value = 1.0;
-    actUniforms.uSigned.value = pm.scope === 'mean' ? 0.0 : 1.0;
+    actUniforms.uSigned.value = scope === 'mean' ? 0.0 : 1.0;
     actUniforms.uActScale.value = actScale();
   }
 
@@ -810,17 +1013,20 @@ function boot(host) {
   function renderStrip() {
     stripEl.replaceChildren();
     const meta = pm.meta;
-    if (!meta) { stripCap.textContent = 'No run yet: the token strip appears after Run.'; return; }
+    if (!meta) { stripCap.textContent = 'No run yet: the token strip appears after Run.'; hatchKey.style.display = 'none'; return; }
     let doc = -1;
     for (const t of meta.tokens) {
       if (t.doc !== doc) {
         doc = t.doc;
         const d = meta.docs.find((x) => x.doc === doc);
-        stripEl.append(el('div', { class: 'pm-doc', text: `document ${doc} · tokens ${d.start}–${d.end} · RoPE positions ${d.pos_first}–${d.pos_last}` }));
+        const head = el('div', { class: 'pm-doc' });
+        if (meta.truncated && d.start === 0) head.append(el('span', { class: 'pm-warn', text: `TRUNCATED to ${meta.n_tokens} of ${meta.n_tokens_full} tokens · ` }));
+        head.append(`document ${doc} · tokens ${d.start}–${d.end} · RoPE positions ${d.pos_first}–${d.pos_last}`);
+        stripEl.append(head);
       }
       stripEl.append(el('button', {
         class: `pm-tok${t.doc_start ? ' sep' : ''}`, 'data-i': t.i, tabindex: '-1', 'aria-pressed': 'false',
-        text: t.shown || '∅', onclick: () => selectToken(t.i),
+        text: chipText(t.shown), onclick: () => selectToken(t.i),
       }));
     }
   }
@@ -855,7 +1061,8 @@ function boot(host) {
     const meta = pm.meta;
     if (!meta) return;
     const q = pm.pos, tq = meta.tokens[q];
-    const showAttn = pm.lens === 'attn' && pm.attn;
+    const showAttn = pm.lens === 'attn' && !!pm.attn && !!pm.info && pm.info.pos === q;
+    hatchKey.style.display = showAttn ? '' : 'none';
     let agg = null, cover = null;
     if (showAttn) {
       cover = headsForSelection(host.state.selected, L, H, KV);
@@ -881,10 +1088,10 @@ function boot(host) {
       }
       b.title = title;
     });
-    const base = `Selected: token ${q} “${clip(tq.shown, 24)}” · document ${tq.doc} · RoPE position ${tq.pos}.`;
+    const base = `Selected: token ${q} “${clip(chipText(tq.shown), 24)}” · document ${tq.doc} · RoPE position ${tq.pos}.`;
     stripCap.textContent = showAttn
-      ? `${base} Fill = where it attends (${cover.label}); hatched = masked.`
-      : `${base} ←/→ steps, Home/End jump.`;
+      ? `${base} Fill = where it attends (${cover.label}).`
+      : `${base} ←/→ steps, Home/End jump. ␣ is a single space.`;
   }
 
   function renderMask() {
@@ -900,8 +1107,8 @@ function boot(host) {
     maskEl.append(el('b', { text: `Intra-document mask on: ${n} document${n === 1 ? '' : 's'}. ` }),
       `A ${m.doc_start_token || 'document-start'} token starts a new document; attention never crosses it and RoPE positions restart at 0. `,
       m.matches_doc_ids
-        ? 'Checked: the mask the model applied equals causal ∧ same document.'
-        : el('span', { class: 'pm-warn', text: 'WARNING: the mask the model applied does not equal causal ∧ same document; the hatching shown here is not reliable for this run.' }));
+        ? 'Checked: the mask the model applied equals causal ∧ same document, with documents split at that token.'
+        : el('span', { class: 'pm-warn', text: 'WARNING: the mask or the positions the model applied do not match causal ∧ same document split at that token; the hatching shown here is not reliable for this run.' }));
     if (n === 1) maskEl.append(` Put ${m.doc_start_token} between two files to see it.`);
   }
 
@@ -918,13 +1125,21 @@ function boot(host) {
     const what = pm.scope === 'token' ? `token ${pm.pos}` : pm.scope === 'peak' ? 'the max over the prompt' : 'the mean over the prompt';
     return `The dimmed neuron field still shows activations (${what}).`;
   }
+  function entropyLegend() {
+    const mb = pm.info.entropy_max_bits;
+    if (!(mb > 0)) {
+      return [el('div', { class: 'legend-desc' }, tagMeas(), `Token ${pm.pos} can see only itself (first token of its document), so every head has entropy 0 by construction: heads are drawn grey, not coloured, and there is no scale to show.`)];
+    }
+    return [...legendBar(RAMPS.ent, [[0, '0 · one token'], [1, `${mb.toFixed(2)} b · uniform`]]),
+      el('div', { class: 'legend-desc' }, tagMeas(), `Q-head spheres: entropy of each head's attention from token ${pm.pos}, as a fraction of the maximum log₂(${pm.info.allowed_sources}) = ${mb.toFixed(2)} bits (${pm.info.allowed_sources} visible tokens). Pale gold = focused on one token, blue = spread evenly.`)];
+  }
 
   function renderLegend() {
-    lensBtns.forEach((b, i) => {
+    [lensBtns, tabBtns].forEach((set) => set.forEach((b, i) => {
       const on = LENSES[i][0] === pm.lens;
       b.classList.toggle('active', on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
-    });
+    }));
     legBody.replaceChildren();
     const meta = pm.meta;
     const none = el('div', { class: 'legend-desc', text: 'No run yet. Nothing prompt-driven is drawn: neurons are dark and heads are grey until you run a prompt.' });
@@ -932,42 +1147,45 @@ function boot(host) {
       legTitle.textContent = 'SwiGLU activation';
       legUnit.textContent = 'silu(gate)·up';
       if (!meta) { legBody.append(none); return; }
-      const sc = actScale();
+      const sc = actScale(), s = meta.act_scale;
       const ticks = [0, 0.5, 1].map((t) => [t, fmtAct(sc * t * t)]);
+      const basis = s.sampled < s.of
+        ? `estimated from an even sample of ${s.sampled.toLocaleString('en-US')} of the run's ${s.of.toLocaleString('en-US')} activations`
+        : `over all ${s.of.toLocaleString('en-US')} activations of the run`;
       if (pm.scope === 'mean') {
         legBody.append(...legendBar(RAMPS.mag, ticks),
           el('div', { class: 'legend-desc' }, tagMeas(), `Mean |activation| of each neuron over the ${meta.n_tokens} prompt tokens. Colour and size ∝ √(value / ${fmtAct(sc)}); ${fmtAct(sc)} is the 99.9th percentile of the per-neuron means.`));
       } else {
         legBody.append(
           el('div', { class: 'legend-desc', text: 'positive' }), ...legendBar(RAMPS.pos, ticks),
-          el('div', { class: 'legend-desc', text: 'negative' }), ...legendBar(RAMPS.neg, ticks.map(([t, s]) => [t, t ? `−${s}` : s])),
+          el('div', { class: 'legend-desc', text: 'negative' }), ...legendBar(RAMPS.neg, ticks.map(([t, v]) => [t, t ? `−${v}` : v])),
           el('div', { class: 'legend-desc' }, tagMeas(), pm.scope === 'token'
             ? `Input of down_proj at token ${pm.pos}, all ${(L * I).toLocaleString('en-US')} neurons. `
             : `For each neuron, its activation of largest magnitude over the ${meta.n_tokens} tokens (sign kept). `,
-          `Colour and size ∝ √(|a| / ${fmtAct(sc)}); ${fmtAct(sc)} is the 99.9th percentile of |a| over the whole run, so stepping tokens keeps one scale. Largest |a| in the run: ${fmtAct(meta.act_scale.max)}.`));
+          `Colour and size ∝ √(|a| / ${fmtAct(sc)}); ${fmtAct(sc)} is the 99.9th percentile of |a|, ${basis}, so stepping tokens keeps one scale. Largest |a| in the run: ${fmtAct(s.max)}.`));
       }
-      legBody.append(el('div', { class: 'legend-desc' }, tagStruct(), 'Where a neuron sits (radius, angle, height) is still its weight statistics, not its activation. The density slider subsamples weak neurons; strong ones are always drawn.'));
+      legBody.append(el('div', { class: 'legend-desc' }, tagStruct(), 'Where a neuron sits (radius, angle, height) is still its weight statistics, not its activation. The density slider subsamples weak neurons; strong ones are always drawn. Heads are grey in this lens (see Attention).'));
     } else if (pm.lens === 'attn') {
       legTitle.textContent = 'Attention entropy';
       legUnit.textContent = 'bits / max';
       if (!meta || !pm.info) { legBody.append(none); return; }
-      const mb = pm.info.entropy_max_bits;
-      legBody.append(...legendBar(RAMPS.ent, [[0, '0 · one token'], [1, `${mb.toFixed(2)} b · uniform`]]),
-        el('div', { class: 'legend-desc' }, tagMeas(), mb > 0
-          ? `Q-head spheres: entropy of each head's attention from token ${pm.pos}, as a fraction of the maximum log₂(${pm.info.allowed_sources}) = ${mb.toFixed(2)} bits (${pm.info.allowed_sources} visible tokens). Pale gold = focused on one token, indigo = spread evenly.`
-          : `Token ${pm.pos} can see only itself (first token of its document), so every head has entropy 0 by construction: heads are drawn grey, not coloured.`),
+      legBody.append(...entropyLegend(),
         el('div', { class: 'legend-desc' }, tagStruct(), `KV diamonds are grey: a run records nothing per KV head. Head sizes, rings and rails still show weight statistics. ${dimNote()}`));
     } else {
       legTitle.textContent = 'Logit lens';
-      legUnit.textContent = 'top-5 per layer';
+      legUnit.textContent = `top-${pm.labelCount} per layer`;
       if (!meta || !pm.info) { legBody.append(none); return; }
       legBody.append(el('div', { class: 'legend-desc' }, tagMeas(),
-        `Labels on the storeys: the 5 most likely next tokens if the model stopped after that layer (final RMSNorm, then the tied LM head, on the residual stream at token ${pm.pos}). Gold = the model's final answer; ◆ and a gold frame mark the first layer where it is top-1. The last layer is the model's real output. Labels show whole percents; the panel table has the finer figures.`),
-        el('div', { class: 'legend-desc' }, tagStruct(), `Reading middle layers this way is an approximation: only the last layer was trained to feed the head. Head colours still show attention entropy for this token. ${dimNote()}`));
+        `Labels on the storeys: the ${pm.labelCount} most likely next tokens if the model stopped after that layer (final RMSNorm, then the tied LM head, on the residual stream at token ${pm.pos}). Gold = the model's final answer; ◆ and a gold frame mark the first layer where it is top-1. The last layer is the model's real output. Labels show whole percents`
+        + (pm.labelCount < 5 ? ' and only the top 3 in a window this narrow' : '') + '; the panel table has all 5 with finer figures.'),
+        el('div', { class: 'legend-desc', text: 'Head colours in this lens: attention entropy.' }), ...entropyLegend(),
+        el('div', { class: 'legend-desc' }, tagStruct(), `Reading middle layers this way is an approximation: only the last layer was trained to feed the head. ${dimNote()}`));
     }
   }
 
   function renderDetail() {
+    const act = document.activeElement;
+    const keep = act && act.classList && act.classList.contains('pm-hd') ? { l: act.dataset.l, h: act.dataset.h } : null;
     detailEl.replaceChildren();
     const meta = pm.meta;
     scopeBtns.forEach((b, i) => b.setAttribute('aria-pressed', SCOPES[i][0] === pm.scope ? 'true' : 'false'));
@@ -978,7 +1196,14 @@ function boot(host) {
     if (pm.lens === 'acts') renderActsDetail();
     else if (pm.lens === 'attn') renderAttnDetail();
     else renderLensDetail();
-    detailEl.append(el('div', { class: 'pm-note', text: pm.geometryNote }));
+    if (keep) {                                          // the grid was rebuilt: keep the keyboard where it was
+      const again = detailEl.querySelector(`.pm-hd[data-l="${keep.l}"][data-h="${keep.h}"]`);
+      if (again) {
+        detailEl.querySelectorAll('.pm-hd').forEach((b) => { b.tabIndex = -1; });
+        again.tabIndex = 0;
+        again.focus({ preventScroll: true });
+      }
+    }
   }
 
   function renderActsDetail() {
@@ -988,7 +1213,7 @@ function boot(host) {
     const grid = el('div', { id: 'pm-top-neurons' });
     for (const n of topNeurons(pm.acts, I, 8)) {
       grid.append(
-        el('button', { text: `L${n.layer}`, title: `Select storey L${n.layer}`, onclick: () => host.selectTarget({ kind: 'LAYER', layer: n.layer }, false) }),
+        el('button', { text: `L${n.layer}`, title: `Select storey L${n.layer}`, 'aria-label': `Select storey L${n.layer} (neuron ${n.index}, activation ${fmtAct(n.value)})`, onclick: () => host.selectTarget({ kind: 'LAYER', layer: n.layer }, false) }),
         el('span', { text: `#${n.index}` }), el('span', { text: fmtAct(n.value) }));
     }
     const thr = 0.25 * sc;
@@ -1021,10 +1246,10 @@ function boot(host) {
           const bits = info.entropy_bits[l][h], f = entropyFrac(bits, mb);
           const on = !!(sel && sel.kind === 'Q' && sel.layer === l && sel.head === h);
           grp.append(el('button', {
-            class: 'pm-hd', 'data-l': l, 'data-h': h, tabindex: on || (!cover.single && l === L - 1 && h === 0) ? '0' : '-1',
+            class: `pm-hd${f == null ? ' none' : ''}`, 'data-l': l, 'data-h': h, tabindex: on || (!cover.single && l === L - 1 && h === 0) ? '0' : '-1',
             'aria-pressed': on ? 'true' : 'false',
-            'aria-label': `Layer ${l} head ${h}, entropy ${bits.toFixed(2)} bits`,
-            title: `L${l} head ${h} (KV ${k}) · entropy ${bits.toFixed(2)} of ${mb.toFixed(2)} bits`,
+            'aria-label': f == null ? `Layer ${l} head ${h}, entropy not measurable for this token` : `Layer ${l} head ${h}, entropy ${bits.toFixed(2)} bits`,
+            title: f == null ? `L${l} head ${h} (KV ${k}) · one visible token: entropy is 0 by construction` : `L${l} head ${h} (KV ${k}) · entropy ${bits.toFixed(2)} of ${mb.toFixed(2)} bits`,
             style: f == null ? '' : `background:${rgbCss(sampleRamp(RAMPS.ent, f, _c))}`,
             onclick: () => host.selectTarget(on ? null : { kind: 'Q', layer: l, head: h }, false),
           }));
@@ -1044,6 +1269,7 @@ function boot(host) {
     });
 
     const cv = el('canvas', { id: 'pm-matrix', role: 'img' });
+    const tick = el('div', { id: 'pm-matrix-tick', title: `token ${pm.pos}`, style: `top:${((pm.pos + 0.5) / meta.n_tokens * 100).toFixed(3)}%` });
     const matCap = el('div', { class: 'pm-note' });
     drawMatrix(cv, matCap, cover);
     cv.addEventListener('click', (e) => {
@@ -1054,13 +1280,14 @@ function boot(host) {
       el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: `Head entropy at token ${pm.pos}` })), grid,
         el('div', { class: 'pm-note', text: mb > 0
           ? `One cell per query head (4 groups of 4 share a KV head). Colour = entropy / ${mb.toFixed(2)} bits. Click a cell or a sphere to pick a head; click again to clear.`
-          : 'Grey: this token sees only itself, so entropy is 0 by construction. Pick a later token.' })),
-      el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: cover.single ? `Attention matrix · ${cover.label}` : 'Mask the model applied' })), cv, matCap,
+          : 'Hollow cells: this token sees only itself, so entropy is 0 by construction and is not drawn as a measurement. Pick a later token.' })),
+      el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: cover.single ? `Attention matrix · ${cover.label}` : 'Mask the model applied' })),
+        el('div', { id: 'pm-matrix-wrap' }, cv, tick), matCap,
         el('div', { class: 'pm-key' },
-          el('span', {}, el('i', { style: `background:${cssRamp(RAMPS.att)}` }), 'weight (√ scale)'),
-          el('span', {}, el('i', { style: 'background:#3d1440' }), 'masked: other document'),
-          el('span', {}, el('i', { style: 'background:#0b0f1c;border:1px solid #2a3350' }), 'masked: future'),
-          el('span', {}, el('i', { style: 'background:#8a6a3a' }), 'selected row, masked part'))));
+          el('span', {}, el('i', { class: 'wide', style: `background:${cssRamp(RAMPS.att)}` }), 'weight 0 → 1 (√ scale)'),
+          el('span', {}, el('i', { style: `background:${rgbCss(MATRIX_RGB.other.map((v) => v / 255))}` }), 'masked: other document'),
+          el('span', {}, el('i', { style: `background:${rgbCss(MATRIX_RGB.future.map((v) => v / 255))}` }), 'masked: future'),
+          el('span', {}, el('i', { style: 'background:var(--gold);height:3px;vertical-align:3px' }), 'selected token (row)'))));
   }
 
   async function drawMatrix(cv, cap, cover) {
@@ -1073,35 +1300,44 @@ function boot(host) {
           const arr = await getHalf(`/api/prompt/attn_head?run=${meta.run_id}&layer=${cover.single.layer}&head=${cover.single.head}`, T * T);
           pm.headMatrix = { key, data: arr };
         } catch (err) {
-          cap.textContent = `Could not read the head's matrix: ${err.message}`;
+          const d = describeError(err);
+          if (d.status === 410) { staleRun(); return; }
+          cap.textContent = `Could not read the head's matrix: ${d.text}`;
           return;
         }
       }
       if (pm.headMatrix.key === key) data = pm.headMatrix.data;
     }
-    cv.width = T;
-    cv.height = T;
+    // More tokens than pixels: max-pool down to the drawn size, so a single strong cell is never dropped by resampling.
+    const n = Math.min(T, Math.max(64, Math.floor(detailEl.clientWidth) || 360));
+    const pooled = poolMatrix(toks, data, T, n);
+    const rowSel = Math.min(n - 1, Math.floor(pm.pos * n / T));
+    cv.width = n;
+    cv.height = n;
     const ctx = cv.getContext('2d');
-    const img = ctx.createImageData(T, T);
-    for (let i = 0; i < T; i++) {
-      for (let j = 0; j < T; j++) {
-        const o = (i * T + j) * 4;
-        const why = blockReason(toks, i, j);
-        let r, g, b;
-        if (why === 'future') { r = 11; g = 15; b = 28; }
-        else if (why === 'other document') { r = 61; g = 20; b = 64; }
-        else if (data) { sampleRamp(RAMPS.att, Math.sqrt(data[i * T + j]), _c); r = _c[0] * 255; g = _c[1] * 255; b = _c[2] * 255; }
-        else { r = 30; g = 74; b = 110; }
-        if (i === pm.pos && why) { r = r * 0.55 + 115; g = g * 0.55 + 89; b = b * 0.55 + 48; }       // gold wash on the masked part of the selected row
-        img.data[o] = r; img.data[o + 1] = g; img.data[o + 2] = b; img.data[o + 3] = 255;
+    const img = ctx.createImageData(n, n);
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        const o = i * n + j, kind = pooled.kind[o];
+        let rgb;
+        if (kind === 1) rgb = MATRIX_RGB.future;
+        else if (kind === 2) rgb = MATRIX_RGB.other;
+        else if (data) { sampleRamp(RAMPS.att, Math.sqrt(Math.max(0, pooled.w[o])), _c); rgb = [_c[0] * 255, _c[1] * 255, _c[2] * 255]; }
+        else rgb = MATRIX_RGB.visible;
+        const wash = i === rowSel && kind !== 0 ? 1 : 0;       // gold wash on the masked part of the selected row
+        img.data[o * 4] = wash ? rgb[0] * 0.55 + 115 : rgb[0];
+        img.data[o * 4 + 1] = wash ? rgb[1] * 0.55 + 89 : rgb[1];
+        img.data[o * 4 + 2] = wash ? rgb[2] * 0.55 + 48 : rgb[2];
+        img.data[o * 4 + 3] = 255;
       }
     }
     ctx.putImageData(img, 0, 0);
     cv.setAttribute('aria-label', `Attention ${T} by ${T}: rows are the reading token, columns the token read. ${meta.docs.length} document block${meta.docs.length === 1 ? '' : 's'} on the diagonal.`);
     cap.textContent = `${T} × ${T}: row = the token reading, column = the token read (0 at top-left). `
+      + (n < T ? `Drawn at ${n} × ${n}: each pixel is the largest weight among the cells it covers. ` : '')
       + (data ? 'Each row sums to 1 over its visible columns. ' : 'Blue = visible. Pick a head to fill it with that head\'s weights. ')
       + (meta.docs.length > 1 ? 'The purple blocks below the diagonal are earlier documents the mask hides. ' : '')
-      + 'Click a row to select that token.';
+      + 'The gold tick marks the selected token\'s row. Click a row to select that token.';
   }
 
   function renderLensDetail() {
@@ -1114,18 +1350,18 @@ function boot(host) {
       const cells = el('div', { class: `row${row.firstTop1 ? ' first' : ''}` });
       row.top.forEach((t, k) => {
         cells.append(el('span', { class: `chip${k === 0 ? ' top' : ''}${t.isAnswer ? ' ans' : ''}`, title: `token id ${t.id} · p = ${t.p}` },
-          clip(t.text, 14) || '∅', ' ', el('small', { text: fmtP(t.p) })));
+          chipText(clip(t.text, 14)), ' ', el('small', { text: fmtP(t.p) })));
       });
       if (row.firstTop1) cells.append(el('span', { class: 'mark', text: `◆ the final answer is top-1 here for the first time${row.stableFrom ? ' and stays top-1' : ''}` }));
       else if (row.stableFrom) cells.append(el('span', { class: 'mark', text: '◇ stays top-1 from here to the output' }));
       table.append(el('span', { class: 'lab', text: row.label, title: row.stream === 0 ? 'token embedding, before layer 0' : `residual stream after layer ${row.stream - 1}` }), cells);
     }
     detailEl.append(
-      el('div', { class: 'pm-note' }, `After token ${pm.pos} “${clip(tq.shown, 20)}” the model's output is `, el('b', { text: `“${clip(f.text, 24) || '∅'}” (${fmtP(f.p)})` }),
+      el('div', { class: 'pm-note' }, `After token ${pm.pos} “${clip(chipText(tq.shown), 20)}” the model's output is `, el('b', { text: `“${chipText(clip(f.text, 24))}” (${fmtP(f.p)})` }),
         `. It first becomes top-1 at ${streamLabel(f.first_top1_stream)}`
         + (f.stable_top1_stream === f.first_top1_stream ? ' and stays there.' : `, drops out again, and stays top-1 from ${streamLabel(f.stable_top1_stream)}.`)),
       el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: 'Top-5 after each layer (output at the top)' })), table,
-        el('div', { class: 'pm-note', text: 'emb = the token embedding before layer 0. Gold = the final answer wherever it appears. ⏎ newline, · space, ⇥ tab.' })));
+        el('div', { class: 'pm-note', text: 'emb = the token embedding before layer 0. Gold = the final answer wherever it appears. ⏎ newline, · space inside a token, ␣ a single space, ⇥ tab.' })));
   }
 
   function refresh() {
@@ -1143,38 +1379,62 @@ function boot(host) {
   }
 
   function setLens(id) {
+    if (!LENSES.some((l) => l[0] === id)) return;
     pm.lens = id;
     refresh();
   }
 
   async function setScope(id) {
-    pm.scope = id;
-    if (pm.meta) {
-      const seq = ++pm.seq;
-      try { await loadActs(seq); } catch (err) { setStatus(`Could not read activations: ${err.message}`, true); }
+    if (!SCOPES.some((s) => s[0] === id) || id === pm.scope) return;
+    if (!pm.meta) { pm.scope = id; refresh(); return; }
+    const seq = ++pm.seq, at = pm.pos;
+    try {
+      const arr = await fetchActs(id, at);
+      if (seq !== pm.seq) return;
+      pm.scope = id;                                     // only once its data is here: label and field change together
+      applyActs(arr, id, at);
+    } catch (err) {
+      if (seq !== pm.seq) return;
+      const d = describeError(err);
+      if (d.status === 410) { staleRun(); return; }
+      setStatus(`Could not read activations: ${d.text}. Still showing “${SCOPES.find((s) => s[0] === pm.scope)[1]}”.`, true);
     }
     refresh();
   }
 
   function setOn(on) {
-    pm.on = !!on;
-    document.body.classList.toggle('pm-on', pm.on);
-    lensBlock.style.display = pm.on ? '' : 'none';
-    btnOpen.classList.toggle('active', pm.on);
-    btnOpen.setAttribute('aria-pressed', pm.on ? 'true' : 'false');
-    btnOpen.textContent = pm.on ? '✕ Exit prompt' : '▶ Prompt';
-    host.headColorHook = pm.on ? headColorHook : null;
+    on = !!on;
+    if (on === pm.on) return;                            // nothing to enter or to restore twice
+    pm.on = on;
+    document.body.classList.toggle('pm-on', on);
+    lensBlock.style.display = on ? '' : 'none';
+    btnOpen.classList.toggle('active', on);
+    btnOpen.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btnOpen.textContent = on ? '✕ Exit prompt' : '▶ Prompt';
+    host.headColorHook = on ? headColorHook : null;
     syncNeuronVisibility();
-    quietWeightLayers(pm.on);
-    if (pm.on) {
+    quietWeightLayers(on);
+    if (on) {
+      const sel = host.state.selected;
+      pm.entrySel = sel ? { ...sel } : null;
       pm.selKey = '';
+      if (pm.meta && host.timeline) host.timeline.pause();          // a run is on show: its positions must not morph away
       loadStatus();
+      pm.statusTimer = setInterval(() => { if (!pm.busy && !pm.status) loadStatus(); }, 5000);
       renderStrip();
       markStrip(false);
+      updateGeometryNote();
       refresh();
       txt.focus();
     } else {
+      clearInterval(pm.statusTimer);
       lensGroup.visible = false;
+      // put back what prompt mode changed on the page: the selection it was opened with and the timeline
+      const sel = host.state.selected;
+      const same = (a, b) => (!a && !b) || (!!a && !!b && a.kind === b.kind && a.layer === b.layer && a.head === b.head);
+      if (!same(sel, pm.entrySel)) host.selectTarget(pm.entrySel, false);
+      if (pm.savedTimeline && host.timeline) host.timeline.restore(pm.savedTimeline);   // also releases the hold
+      pm.savedTimeline = null;
       host.redraw();
       btnOpen.focus();
     }
@@ -1187,6 +1447,7 @@ function boot(host) {
     setLens, setScope, state: () => ({ on: pm.on, lens: pm.lens, scope: pm.scope, pos: pm.pos, busy: pm.busy, run_id: pm.meta ? pm.meta.run_id : null, status: statusEl.textContent }),
   };
 
+  syncRunButton();
   renderLegend();
   renderDetail();
   requestAnimationFrame(frame);
