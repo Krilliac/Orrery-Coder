@@ -30,6 +30,14 @@ export PYTHONDONTWRITEBYTECODE=1
 die() { echo "quality_baseline_vm: $*" >&2; exit 1; }
 need() { [ -n "${!1:-}" ] || die "set $1 (see the header of this script)"; }
 
+pick_python() {  # a Python that really runs (on Windows `python3` is often a Store stub that prints nothing)
+    local c
+    for c in "${PYTHON:-}" python3 python; do
+        [ -n "$c" ] && "$c" -c 'import json' >/dev/null 2>&1 && { PYTHON="$c"; return 0; }
+    done
+    die "no working python3/python on PATH (set PYTHON)"
+}
+
 registry_files() {  # registry paths under one root, one per line
     "${PYTHON:-python3}" - "$REGISTRY" "$1" <<'PY'
 import json, sys
@@ -52,6 +60,7 @@ stage_common() {  # stage_common <stage dir>: registry files, the anchor, the op
     mkdir -p "$stage/bundle/checkpoints"
     for root in evalsets scratch work; do
         case "$root" in evalsets) src="$EVALSETS" ;; scratch) src="$SCRATCH" ;; *) src="$WORK" ;; esac
+        [ -n "$(registry_files "$root")" ] || die "the eval registry lists no files for root $root (no working python?)"
         while IFS= read -r rel; do
             rel="${rel%$'\r'}"
             copy_file "$src/$rel" "$stage/bundle/$root/$rel"
@@ -93,7 +102,7 @@ cmd_pack() {
     shift
     [ "$#" -gt 0 ] || die "usage: pack <bundle.tar> <ckpt/hf> [<ckpt/hf> ...]"
     need EVALSETS; need ANCHOR; need SCRATCH; need WORK
-    command -v "${PYTHON:-python3}" >/dev/null 2>&1 || PYTHON=python
+    pick_python
     STAGE="$(mktemp -d)"
     trap 'rm -rf "${STAGE:-}"' EXIT
     stage_common "$STAGE"
@@ -108,7 +117,7 @@ cmd_pack_parts() {  # the same content as pack, split: common.tar + one ckpt-<la
     shift
     [ "$#" -gt 0 ] || die "usage: pack-parts <out dir> <ckpt/hf> [<ckpt/hf> ...]"
     need EVALSETS; need ANCHOR; need SCRATCH; need WORK
-    command -v "${PYTHON:-python3}" >/dev/null 2>&1 || PYTHON=python
+    pick_python
     mkdir -p "$outdir"
     STAGE="$(mktemp -d)"
     trap 'rm -rf "${STAGE:-}"' EXIT
