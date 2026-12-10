@@ -609,3 +609,66 @@ def test_phase_records_when_the_cloud_carries_the_run_past_the_decay_and_fp8_swi
     assert back["precision"]["fp8_to_bf16_switch_global_tokens"] == 480
     assert back["precision"]["mode_at_position"].startswith("bf16")
     assert rec["lineage"][1]["precision"]["mode_at_position"].startswith("bf16 (no FP8")
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# 5. Review fixes: parameter order (S1), --resume-check-only (S5), malformed header position
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def test_optimizer_carry_check_refuses_a_permutation_of_same_shape_parameters():
+    from collections import OrderedDict
+
+    def stub(key):
+        return hb.TensorStub(hb.StorageStub("FloatStorage", 16, key), 0, (4, 4), (4, 1))
+
+    local = OrderedDict([("a.weight", stub("0")), ("b.weight", stub("1"))])
+    swapped = OrderedDict([("b.weight", stub("1")), ("a.weight", stub("0"))])
+    opt = {"optimizer_options": {}, "param_groups": [{"params": [0, 1], "use_muon": True}],
+           "state": {0: {"m": stub("2")}, 1: {"m": stub("3")}}}
+    assert hb.optimizer_carry_check(opt, opt, local, local) == []
+    reasons = hb.optimizer_carry_check(opt, opt, local, swapped)
+    assert reasons and "parameter order differs from index 0" in reasons[0]
+
+
+def test_convert_does_not_carry_moments_across_a_reordered_cloud_model(world, tmp_path):
+    from collections import OrderedDict
+
+    cloud = load_state_file(world["cloud_state"])
+    keys = list(cloud["model_state_dict"])
+    same = [(i, j) for i in range(len(keys)) for j in range(i + 1, len(keys))
+            if cloud["model_state_dict"][keys[i]].shape == cloud["model_state_dict"][keys[j]].shape
+            and cloud["model_state_dict"][keys[i]].data_ptr() != cloud["model_state_dict"][keys[j]].data_ptr()]
+    i, j = same[0]
+    keys[i], keys[j] = keys[j], keys[i]
+    cloud["model_state_dict"] = OrderedDict((k, cloud["model_state_dict"][k]) for k in keys)
+    permuted = tmp_path / "permuted.pt"
+    torch.save(cloud, permuted)
+    run = _relay_dir(world, "conv_perm")
+    receipt = hb.convert(run_dir=run, cloud_state=permuted, out_dir=tmp_path / "auto", hash_sources=False)
+    assert receipt["reset"]["inner_optimizer"].startswith("fresh") and "parameter order differs" in receipt["reset"]["inner_optimizer"]
+    assert receipt["checks"]["inner_optimizer_carry_refused"]
+    assert load_state_file(tmp_path / "auto" / hb.HANDBACK_STATE_NAME)["optimizer_state_dict"]["state"] == {}
+    with pytest.raises(hb.HandbackError, match="parameter order differs"):
+        hb.convert(run_dir=run, cloud_state=permuted, out_dir=tmp_path / "carry", inner_optimizer="carry", hash_sources=False)
+
+
+def test_resume_check_only_runs_the_resume_checks_and_writes_nothing(world, tmp_path):
+    run = world["root"] / "check_only_run"
+    if run.exists():
+        shutil.rmtree(run)
+    shutil.copytree(world["local"], run)
+    state = next((run / "runs").glob("*/state.step000000004.pt"))
+    before = sorted((p.relative_to(run), p.stat().st_size) for p in run.rglob("*") if p.is_file())
+    out = train_lm.main(world["coord_argv"](run, "--resume-state", str(state), "--resume-check-only"))
+    assert out["resume_check_only"] is True and out["step"] == 4
+    assert sorted((p.relative_to(run), p.stat().st_size) for p in run.rglob("*") if p.is_file()) == before
+    with pytest.raises(ValueError, match="seed"):
+        train_lm.main(world["coord_argv"](run, "--seed", "99", "--resume-state", str(state), "--resume-check-only"))
+    with pytest.raises(ValueError, match="needs --resume-state"):
+        train_lm.main(world["coord_argv"](run, "--resume-check-only"))
+
+
+def test_a_malformed_header_position_is_a_value_error():
+    with pytest.raises(ValueError, match="schedule position"):
+        hb.state_schedule_position({"extra": {"diloco_coordinator_state": {"global_tokens_seen": None}}})

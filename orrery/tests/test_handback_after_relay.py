@@ -44,19 +44,22 @@ def _done_chain() -> list[dict[str, Any]]:
 
 
 def _run_dir(world: dict[str, Any], name: str, *, chain: list[dict[str, Any]] | None = None, coord_repo: Path = REPO_ROOT,
-             data_dir: Path | None = None) -> Path:
+             data_dir: Path | None = None, extra_child: tuple[str, ...] = ()) -> Path:
     run = _relay_dir(world, name, chain=_done_chain() if chain is None else chain)
     relay = run / "cloud_relay"
     (relay / "active_relay.json").write_text(json.dumps({
         "checkpoint_repo": "test-owner/test-ckpt", "hf_namespace": "test-owner", "tokens_per_step": 64,
         "job_id": JOB, "burst_index": 2,
     }), encoding="utf-8")
+    child = world["coord_argv"](run, *extra_child)
+    items = ",\n".join(f"    '{a}'" for a in child)
     (run / "launch_coordinator.ps1").write_text(
         "\ufeff# fixture\n$ErrorActionPreference = 'Stop'\n"
         f"$Py     = '{sys.executable}'\n$Repo   = '{coord_repo}'\n$Data   = '{data_dir or world['data_local']}'\n"
-        f"$Tok    = '{world['tok']}'\n$OutDir = '{run}'\n", encoding="utf-8")
+        f"$Tok    = '{world['tok']}'\n$OutDir = '{run}'\n$env:CUDA_VISIBLE_DEVICES = '-1'\n"
+        f"$childArgs = @(\n    '--',\n    $Py, '-u', '-m', 'orrery.train_lm',\n{items}\n)\n", encoding="utf-8")
     (run / "launch_node1_worker.ps1").write_text(
-        "# Node1 worker fixture\n$Py   = 'C:\\node1\\python.exe'\n$Code = 'C:\\node1\\code'\n"
+        "# Node1 worker fixture\n$Py   = 'C:\\node1\\python.exe'\n$Code = 'C:\\node1\\code'\n$Out  = 'C:/node1/out'\n"
         "Set-Location -LiteralPath $Code\n& $Py -u -m orrery.train_lm --diloco-role worker\n", encoding="utf-8")
     return run
 
@@ -86,6 +89,11 @@ def fakes(world, monkeypatch):
         "ssh_probe": None,
         "corrupt_download": False,
         "revision": REVISION,
+        "cim_scripts": [],
+        "cim_result": {"rv": 0, "pid": 4711},
+        "worker_joins": True,
+        "trainer_cmds": [],
+        "run": None,
     }
 
     def hf_download(repo_id, filename, local_dir, *, revision, force=False):
@@ -120,12 +128,39 @@ def fakes(world, monkeypatch):
             raise AssertionError("unexpected SSH call")
         return 0, json.dumps(state["ssh_probe"])
 
+    def ssh_stdin(host, script, *, timeout=120.0):
+        state["cim_scripts"].append(script)
+        result = state["cim_result"]
+        if result.get("rv") == 0 and state["worker_joins"]:
+            run = state["run"]
+            with (run / "metrics.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"event": "diloco_sync", "step": 99, "remote_participated": True,
+                                     "remote_worker_id": "node1", "remote_tokens": 64}) + "\n")
+        return 0, json.dumps(result)
+
+    def run_trainer_check(cmd, *, env, log_path, timeout):
+        """In process (the micro preset is patched here, not in a subprocess); the same arguments train_lm gets."""
+        from orrery import train_lm
+
+        state["trainer_cmds"].append(list(cmd))
+        assert env["PYTHONPATH"] and env["CUDA_VISIBLE_DEVICES"] == "-1"
+        with Path(log_path).open("a", encoding="utf-8") as fh:
+            try:
+                out = train_lm.main(cmd[cmd.index("orrery.train_lm") + 1:])
+            except Exception as exc:  # a refused resume: like a non-zero exit
+                fh.write(f"{type(exc).__name__}: {exc}\n")
+                return 1
+            fh.write(f"RESUME_CHECK_OK {json.dumps(out)}\n")
+        return 0
+
     monkeypatch.setattr(har, "hf_download", hf_download)
     monkeypatch.setattr(har, "hf_api", lambda: SimpleNamespace(
         inspect_job=inspect_job, model_info=lambda repo_id: SimpleNamespace(sha=state["revision"])))
     monkeypatch.setattr(har, "list_processes", lambda: list(state["processes"]))
     monkeypatch.setattr(har, "launch_detached", launch_detached)
     monkeypatch.setattr(har, "ssh_run", ssh_run)
+    monkeypatch.setattr(har, "ssh_stdin", ssh_stdin)
+    monkeypatch.setattr(har, "run_trainer_check", run_trainer_check)
     monkeypatch.setattr(har, "sleep", lambda s: None)
     return state
 
@@ -178,7 +213,9 @@ def test_dry_run_converts_and_checks_but_touches_neither_latest_nor_processes(wo
     assert (run / "latest.json").read_bytes() == latest_before and not list(run.glob("latest.json.pre-handback-*"))
     assert fakes["launched"] == []
     final = _events(run)[-1]
-    assert final["node1_launchable"] is False and "no --node1-ssh-host" in final["node1_reason"]
+    assert final["node1_launchable"] is False and "--node1-launch print" in final["node1_reason"]
+    assert "trainer_check_ok" in names and "parent_state_protected" in names
+    assert fakes["trainer_cmds"][0][-3:-1] == ["--resume-state", str(next((tmp_path / "dry").glob(f"*/{hb.HANDBACK_STATE_NAME}")))]
     out = next((tmp_path / "dry").glob(f"*/{hb.HANDBACK_STATE_NAME}"))
     receipt = json.loads((out.parent / hb.HANDBACK_RECEIPT_NAME).read_text(encoding="utf-8"))
     assert receipt["tokens"]["global_tokens_seen"] == world["parent_global"] + 6 * 64
@@ -209,24 +246,56 @@ def test_real_run_points_latest_launches_the_coordinator_and_prints_the_node1_co
     assert backup.read_text(encoding="utf-8") == latest_before
     assert fakes["launched"] == [["powershell.exe", "-NoProfile", "-File", str(run / "launch_coordinator.ps1")]]
     assert json.loads((target.parent / hb.HANDBACK_RECEIPT_NAME).read_text(encoding="utf-8"))["latest_json"]["backup"] == str(backup)
+    import os
+
+    link = target.parent / "milestone-handback-parent-step000000004.pt"
+    parent = next((run / "runs").glob("*/state.step000000004.pt"))
+    assert os.path.samefile(link, parent) and os.stat(parent).st_nlink >= 2
+    assert names.index("trainer_check_ok") < names.index("parent_state_protected") < names.index("latest_pointed")
 
 
-def test_real_run_launches_node1_over_ssh_when_the_probe_passes(world, fakes):
-    run = _run_dir(world, "har_ssh")
+def test_real_run_creates_the_node1_worker_through_cim_and_waits_for_it_to_join(world, fakes):
+    run = _run_dir(world, "har_cim")
     fakes["ssh_probe"] = {"missing": [], "trainers": 0}
-    rc = har.main(["--run-dir", str(run), "--node1-ssh-host", "node1-test"])
+    fakes["run"] = run
+    rc = har.main(["--run-dir", str(run), "--node1-launch", "cim", "--node1-ssh-host", "node1-test"])
     assert rc == har.EXIT_OK, _events(run)[-1]
-    ssh_cmd = fakes["launched"][-1]
-    assert ssh_cmd[0] == "ssh" and ssh_cmd[-2] == "node1-test" and ssh_cmd[-1].startswith("powershell -NoProfile -EncodedCommand ")
-    assert ssh_cmd.index("ServerAliveInterval=30") < ssh_cmd.index("node1-test")
-    assert _names(run)[-2:] == ["node1_launched", "done"]
+    assert _names(run)[-3:] == ["node1_create", "node1_confirmed", "done"]
+    script = fakes["cim_scripts"][0]
+    assert "Invoke-CimMethod -ClassName Win32_Process -MethodName Create" in script and "CurrentDirectory='C:\\node1\\code'" in script
+    assert all(c[0] != "ssh" for c in fakes["launched"])  # nothing tied to a local SSH session
+
+
+def test_cim_failures_fall_back_to_the_printed_command(world, fakes):
+    run = _run_dir(world, "har_cim_fail")
+    fakes["ssh_probe"] = {"missing": [], "trainers": 0}
+    fakes["run"] = run
+    fakes["cim_result"] = {"rv": 2, "pid": 0}
+    assert har.main(["--run-dir", str(run), "--node1-launch", "cim", "--node1-ssh-host", "node1-test"]) == har.EXIT_NODE1_MANUAL
+    assert "Win32_Process.Create did not start" in _events(run)[-1]["reason"]
+    run2 = _run_dir(world, "har_cim_nojoin")
+    fakes["cim_result"] = {"rv": 0, "pid": 7}
+    fakes["worker_joins"] = False
+    fakes["run"] = run2
+    assert har.main(["--run-dir", str(run2), "--node1-launch", "cim", "--node1-ssh-host", "node1-test",
+                     "--node1-confirm-minutes", "0"]) == har.EXIT_NODE1_MANUAL
+    assert "no sync round" in _events(run2)[-1]["reason"]
 
 
 def test_a_node1_worker_already_running_is_not_launched_twice(world, fakes):
     run = _run_dir(world, "har_ssh_busy")
     fakes["ssh_probe"] = {"missing": [], "trainers": 1}
-    assert har.main(["--run-dir", str(run), "--node1-ssh-host", "node1-test"]) == har.EXIT_NODE1_MANUAL
-    assert all(c[0] != "ssh" for c in fakes["launched"])
+    assert har.main(["--run-dir", str(run), "--node1-launch", "cim", "--node1-ssh-host", "node1-test"]) == har.EXIT_NODE1_MANUAL
+    assert fakes["cim_scripts"] == []
+
+
+def test_fails_closed_when_the_launch_arguments_do_not_match_the_state(world, fakes):
+    run = _run_dir(world, "har_args", extra_child=("--seed", "99"))
+    latest_before = (run / "latest.json").read_bytes()
+    assert har.main(["--run-dir", str(run)]) == har.EXIT_CHECK
+    assert _events(run)[-1]["reason"] == "trainer_resume_check_failed"
+    assert (run / "latest.json").read_bytes() == latest_before and fakes["launched"] == []
+    assert not list((run / "runs").glob("*/milestone-handback-parent-*"))
 
 
 def test_fails_closed_on_a_corrupt_download(world, fakes):

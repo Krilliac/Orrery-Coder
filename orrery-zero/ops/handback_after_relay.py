@@ -16,13 +16,21 @@ Steps, each of which stops the wrapper on any doubt (nothing later runs after a 
   4. check  ``python -m orrery.handback_cloud_to_local check-resume`` with the coordinator's own Python and repository
             (``$Py`` / ``$Repo`` / ``$Data`` / ``$Tok`` read from ``launch_coordinator.ps1``): tokenizer and manifest
             SHA-256, strict model load, optimizer load, DiLoCo coordinator load, finite weights, expected position.
+            Then the trainer itself with the coordinator's exact launch arguments (the ``$childArgs`` of
+            ``launch_coordinator.ps1``, its ``$env:`` settings) plus ``--resume-state <new state> --resume-check-only``:
+            the cloud-ahead guard and the run_config comparison (``_check_resume``) run before latest.json moves.
+            The hand-back parent state is hard-linked into the new run directory as ``milestone-handback-parent...``
+            so ``--prune-parent-states`` cannot delete the last pre-cloud local state.
   5. point  (not with ``--dry-run``) after checking that no trainer or supervisor runs for the run directory, that
             ``latest.json`` did not change while the wrapper ran, that the cloud-ahead guard passes and that disk space
             is left: back up ``latest.json`` and point it at the new state.
   6. launch (not with ``--dry-run``) ``launch_coordinator.ps1`` (detached, output appended to
             ``coordinator_live.log``), wait until ``metrics.jsonl`` shows it resumed past the hand-back step, then
-            the Node1 worker: over SSH when ``--node1-ssh-host`` is given and a read-only probe finds its Python and
-            code and no worker running; otherwise print the exact command and exit 8 (coordinator up, worker manual).
+            the Node1 worker. Default (``--node1-launch print``): print the exact command and exit 8. Opt-in
+            ``--node1-launch cim``: a read-only SSH probe, then ``Invoke-CimMethod Win32_Process Create`` on Node1 so
+            the worker is created by WMI outside the SSH session's job object (it survives the session; nothing
+            persistent is installed), output appended to a log in Node1's ``$Out``; confirmed by a ``diloco_sync``
+            with ``remote_participated`` in ``metrics.jsonl`` within ``--node1-confirm-minutes``, else exit 8.
 
 Every step is logged as one JSON line to ``<run_dir>/handback_after_relay.jsonl`` (``--events-log``).
 
@@ -59,7 +67,6 @@ CHAIN_FAILURE_EVENTS = ("abort", "launch_failed", "resume_abort")
 CHAIN_DONE_EVENTS = ("chain_complete", "budget_complete")
 TERMINAL_JOB_STAGES = ("COMPLETED", "ERROR", "CANCELED", "CANCELLED", "FAILED", "TIMEOUT", "DELETED")
 DEFAULT_EVENTS_LOG = "handback_after_relay.jsonl"
-CMD_MAX_CHARS = 8000  # cmd.exe (the default OpenSSH shell on Windows) limits a command line to 8191 characters
 
 
 class Refused(Exception):
@@ -146,6 +153,18 @@ def ssh_run(host: str, ps_script: str, *, timeout: float = 60.0) -> tuple[int, s
     return r.returncode, r.stdout or ""
 
 
+def ssh_stdin(host: str, ps_script: str, *, timeout: float = 120.0) -> tuple[int, str]:
+    """Run a one-line PowerShell script on ``host`` read from stdin (no command-line length limit)."""
+    r = subprocess.run([*ssh_base(host), "powershell -NoProfile -NonInteractive -Command -"], input=ps_script + "\n",
+                       capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout or ""
+
+
+def run_trainer_check(cmd: list[str], *, env: dict[str, str], log_path: Path, timeout: float) -> int:
+    """The trainer's ``--resume-check-only`` run (a seam of its own: tests run it in-process)."""
+    return run_logged(cmd, env=env, log_path=log_path, timeout=timeout)
+
+
 def sleep(seconds: float) -> None:
     time.sleep(seconds)
 
@@ -215,6 +234,39 @@ _PS1_ASSIGN = re.compile(r"^\s*\$(\w+)\s*=\s*'([^']*)'\s*$", re.MULTILINE)
 def ps1_vars(path: Path) -> dict[str, str]:
     """Single-quoted ``$Name = '...'`` assignments of a launch script (no expansion, no execution)."""
     return {m.group(1): m.group(2) for m in _PS1_ASSIGN.finditer(path.read_text(encoding="utf-8-sig"))}
+
+
+_PS1_ENV = re.compile(r"^\s*\$env:(\w+)\s*=\s*'([^']*)'\s*$", re.MULTILINE)
+_PS1_ITEM = re.compile(r"'([^']*)'|\$(\w+)")
+
+
+def ps1_env(path: Path) -> dict[str, str]:
+    """Single-quoted ``$env:NAME = '...'`` assignments of a launch script."""
+    return {m.group(1): m.group(2) for m in _PS1_ENV.finditer(path.read_text(encoding="utf-8-sig"))}
+
+
+def ps1_child_args(path: Path) -> list[str]:
+    """The ``train_lm`` arguments of ``launch_coordinator.ps1``: the ``$childArgs = @( ... )`` items after
+    ``'orrery.train_lm'``, with ``$Var`` references resolved from the script's single-quoted assignments.
+    Raises ``ValueError`` when the block is missing or names an unknown variable."""
+    text = path.read_text(encoding="utf-8-sig")
+    m = re.search(r"^\s*\$childArgs\s*=\s*@\((.*?)^\s*\)", text, re.MULTILINE | re.DOTALL)
+    if m is None:
+        raise ValueError(f"{path}: no $childArgs = @( ... ) block")
+    vars_ = ps1_vars(path)
+    items: list[str] = []
+    for line in m.group(1).splitlines():
+        line = line.split("#", 1)[0] if not line.strip().startswith("'") else line
+        for im in _PS1_ITEM.finditer(line):
+            if im.group(1) is not None:
+                items.append(im.group(1))
+            elif im.group(2) in vars_:
+                items.append(vars_[im.group(2)])
+            else:
+                raise ValueError(f"{path}: $childArgs names ${im.group(2)}, which the script does not assign")
+    if "orrery.train_lm" not in items:
+        raise ValueError(f"{path}: $childArgs does not run orrery.train_lm")
+    return items[items.index("orrery.train_lm") + 1:]
 
 
 def sha256_file(path: Path) -> str:
@@ -421,35 +473,46 @@ def confirm_coordinator(proc: Any, metrics: Path, offset: int, new_step: int, ne
 
 
 def node1_commands(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
+    """The Node1 worker launch: the command to run by hand, and (for ``--node1-launch cim``) the CIM create line."""
     script = run_dir / "launch_node1_worker.ps1"
     if not script.is_file():
         return {"error": f"{script} not found"}
-    text = strip_ps1(script.read_text(encoding="utf-8-sig"))
-    enc = base64.b64encode(text.encode("utf-16-le")).decode("ascii")
-    out: dict[str, Any] = {"script": str(script), "vars": ps1_vars(script)}
+    vars_ = ps1_vars(script)
+    out: dict[str, Any] = {"script": str(script), "vars": vars_}
     if args.node1_remote_script:
         out["on_node1"] = f'powershell.exe -NoProfile -File "{args.node1_remote_script}"'
-        out["remote_cmd"] = f'powershell -NoProfile -File "{args.node1_remote_script}"'
+        body = f"& '{args.node1_remote_script.replace(chr(39), chr(39) * 2)}'"
     else:
-        out["on_node1"] = f'powershell.exe -NoProfile -File <copy of {script.name} on Node1>'
-        out["remote_cmd"] = f"powershell -NoProfile -EncodedCommand {enc}"
+        out["on_node1"] = f"powershell.exe -NoProfile -File <the copy of {script.name} on Node1>  (reference copy: {script})"
+        body = "& {\n" + strip_ps1(script.read_text(encoding="utf-8-sig")) + "}"
+    remote_out = vars_.get("Out")
+    if remote_out:
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        log_path = remote_out.rstrip("/\\") + f"/worker_handback_{stamp}.log"
+        out["remote_log"] = log_path
+        inner = body + f" *>> '{log_path.replace(chr(39), chr(39) * 2)}'"
+        enc = base64.b64encode(inner.encode("utf-16-le")).decode("ascii")
+        out["create_command_line"] = f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {enc}"
     if args.node1_ssh_host:
-        out["from_this_pc"] = " ".join([*ssh_base(args.node1_ssh_host), f'"{out["remote_cmd"][:80]}..."' if len(out["remote_cmd"]) > 120 else f'"{out["remote_cmd"]}"'])
-    out["remote_cmd_chars"] = len(out["remote_cmd"])
+        out["from_this_pc"] = f"ssh {args.node1_ssh_host}  then:  {out['on_node1']}"
     return out
 
 
 def node1_probe(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) -> str | None:
-    """None when the worker can be launched over SSH, else the reason it cannot."""
+    """None when the worker can be created over SSH + CIM, else the reason it cannot (read-only probe)."""
+    if args.node1_launch != "cim":
+        return "--node1-launch print (the default): start the worker by hand"
     if not args.node1_ssh_host:
-        return "no --node1-ssh-host (or ORRERY_NODE1_SSH_HOST) given"
+        return "--node1-launch cim needs --node1-ssh-host (or ORRERY_NODE1_SSH_HOST)"
     if "error" in cmds:
         return cmds["error"]
-    if cmds["remote_cmd_chars"] > CMD_MAX_CHARS:
-        return f"encoded launch command is {cmds['remote_cmd_chars']} characters (> {CMD_MAX_CHARS}); pass --node1-remote-script"
+    if not cmds.get("create_command_line"):
+        return "launch_node1_worker.ps1 assigns no $Out (where the worker log would go)"
+    if len(cmds["create_command_line"]) > 32000:
+        return f"worker command line is {len(cmds['create_command_line'])} characters (Win32 limit 32,767); pass --node1-remote-script"
     v = cmds["vars"]
-    paths = [p for p in (v.get("Py"), v.get("Code"), args.node1_remote_script) if p]
-    if not paths:
+    paths = [p for p in (v.get("Py"), v.get("Code"), v.get("Out"), args.node1_remote_script) if p]
+    if not (v.get("Py") and v.get("Code")):
         return "launch_node1_worker.ps1 names no $Py / $Code"
     quoted = ",".join("'" + p.replace("'", "''") + "'" for p in paths)
     probe = (
@@ -470,6 +533,64 @@ def node1_probe(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) -
     if int(res.get("trainers") or 0) > 0:
         return f"{res.get('trainers')} orrery.train_lm process(es) already running on Node1"
     return None
+
+
+def node1_create(cmds: dict[str, Any], args: argparse.Namespace, log: EventLog) -> str | None:
+    """Create the worker on Node1 through WMI (outside the SSH session); None on success, else the reason."""
+    cl = cmds["create_command_line"].replace("'", "''")
+    cwd = cmds["vars"]["Code"].replace("'", "''")
+    script = (
+        f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{cl}'; "
+        f"CurrentDirectory='{cwd}'}}; @{{ rv = [int]$r.ReturnValue; pid = [int]$r.ProcessId }} | ConvertTo-Json -Compress"
+    )
+    try:
+        rc, out = ssh_stdin(args.node1_ssh_host, script, timeout=120.0)
+        res = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+    except Exception as exc:
+        return f"CIM create over SSH failed: {str(exc)[:160]}"
+    log("node1_create", rc=rc, result=res, remote_log=cmds.get("remote_log"))
+    if rc != 0 or int(res.get("rv", -1)) != 0 or int(res.get("pid") or 0) <= 0:
+        return f"Win32_Process.Create did not start the worker (ssh rc={rc}, result={res})"
+    return None
+
+
+def confirm_worker(metrics: Path, offset: int, args: argparse.Namespace) -> dict[str, Any] | None:
+    """The first ``diloco_sync`` with ``remote_participated`` appended after ``offset``, or None at the deadline."""
+    deadline = time.monotonic() + float(args.node1_confirm_minutes) * 60.0
+    while True:
+        if metrics.is_file():
+            with metrics.open("rb") as fh:
+                fh.seek(offset)
+                for line in fh.read().decode("utf-8", "replace").splitlines():
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("event") == "diloco_sync" and row.get("remote_participated"):
+                        return {"step": row.get("step"), "remote_worker_id": row.get("remote_worker_id"),
+                                "remote_tokens": row.get("remote_tokens")}
+        if time.monotonic() > deadline:
+            return None
+        sleep(min(30.0, float(args.poll_seconds)))
+
+
+def protect_parent_state(receipt: dict[str, Any], out_dir: Path, log: EventLog) -> Path:
+    """Hard-link the local hand-back parent state into ``out_dir`` under a ``milestone-`` name (never pruned)."""
+    parent = Path(receipt["sources"]["local_parent"]["path"])
+    step = int(receipt["sources"]["local_parent"]["step"])
+    link = out_dir / f"milestone-handback-parent-step{step:09d}.pt"
+    try:
+        if not link.exists():
+            os.link(parent, link)
+        same = os.path.samefile(parent, link)
+        nlink = os.stat(link).st_nlink
+    except OSError as exc:
+        raise Refused(EXIT_REFUSED, "cannot_protect_parent_state", parent=str(parent), link=str(link),
+                      error=str(exc)[:200]) from exc
+    if not same:
+        raise Refused(EXIT_REFUSED, "parent_link_is_another_file", link=str(link))
+    log("parent_state_protected", parent=str(parent), link=str(link), links=nlink)
+    return link
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -498,10 +619,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-free-gb", type=float, default=20.0)
     p.add_argument("--convert-timeout-minutes", type=float, default=60.0)
     p.add_argument("--check-timeout-minutes", type=float, default=30.0)
+    p.add_argument("--trainer-check-timeout-minutes", type=float, default=30.0)
+    p.add_argument("--node1-launch", choices=("print", "cim"), default="print",
+                   help="print (default): print the worker command and exit 8 after the coordinator is up. cim: create "
+                        "the worker on Node1 over SSH with Invoke-CimMethod Win32_Process Create (survives the SSH "
+                        "session) and confirm it joined a sync round")
     p.add_argument("--node1-ssh-host", default=os.environ.get("ORRERY_NODE1_SSH_HOST") or None,
-                   help="SSH host alias of Node1 (default: $ORRERY_NODE1_SSH_HOST); without it the worker command is printed")
+                   help="SSH host alias of Node1 (default: $ORRERY_NODE1_SSH_HOST); used by --node1-launch cim")
     p.add_argument("--node1-remote-script", default=None,
-                   help="Path of launch_node1_worker.ps1 on Node1 (default: send the run directory's copy as an encoded command)")
+                   help="Path of launch_node1_worker.ps1 on Node1 (default: the run directory's copy, sent inline)")
+    p.add_argument("--node1-confirm-minutes", type=float, default=20.0,
+                   help="--node1-launch cim: how long to wait for a sync round the worker took part in")
     return p
 
 
@@ -607,6 +735,29 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
         raise Refused(EXIT_CHECK, "resume_check_failed", rc=rc, log=str(tool_log))
     log("check_ok", code_repo=str(check_repo))
 
+    # 4b. the trainer's own resume checks with the coordinator's exact launch arguments
+    try:
+        child = ps1_child_args(run_dir / "launch_coordinator.ps1")
+    except ValueError as exc:
+        raise Refused(EXIT_CHECK, "launch_coordinator_args_unparsed", error=str(exc)[:200]) from exc
+    if "--resume-state" in child or "--resume-check-only" in child:
+        raise Refused(EXIT_CHECK, "launch_coordinator_args_already_resume")
+    trainer_cmd = [py, "-u", "-m", "orrery.train_lm", *child, "--resume-state", str(state_file), "--resume-check-only"]
+    trainer_env = dict(os.environ)
+    trainer_env.update(ps1_env(run_dir / "launch_coordinator.ps1"))
+    trainer_env.update({"PYTHONPATH": str(check_repo), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"})
+    log("trainer_check_start", code_repo=str(check_repo), args=len(child))
+    log_offset = tool_log.stat().st_size if tool_log.is_file() else 0
+    rc = run_trainer_check(trainer_cmd, env=trainer_env, log_path=tool_log, timeout=args.trainer_check_timeout_minutes * 60)
+    with tool_log.open("rb") as fh:
+        fh.seek(log_offset)
+        tail = fh.read().decode("utf-8", "replace")
+    if rc != 0 or "RESUME_CHECK_OK" not in tail:
+        raise Refused(EXIT_CHECK, "trainer_resume_check_failed", rc=rc, log=str(tool_log),
+                      last_lines=tail.strip().splitlines()[-3:])
+    log("trainer_check_ok")
+    protect_parent_state(receipt, out_dir, log)
+
     cmds = node1_commands(run_dir, args)
     coordinator_cmd = ["powershell.exe", "-NoProfile", "-File", str(run_dir / "launch_coordinator.ps1")]
     if args.dry_run:
@@ -628,7 +779,9 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
     preflight_launch(run_dir, latest_sha_at_start, new_global, args, log)
     info = hb.point_latest(run_dir, state_file, run_id=run_id, step=new_step)
     receipt["latest_json"] = info
-    receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    from orrery.checkpointing import _write_json_atomic
+
+    _write_json_atomic(receipt_path, receipt)
     resolved = resolve_resume_target("latest", run_dir / "training_state.pt")
     if resolved.resolve() != state_file.resolve():
         raise Refused(EXIT_REFUSED, "latest_json_does_not_resolve_to_the_new_state", resolved=str(resolved))
@@ -642,15 +795,20 @@ def _run(args: argparse.Namespace, run_dir: Path, relay: Path, log: EventLog) ->
     first = confirm_coordinator(proc, metrics, offset, new_step, new_global, args, log)
     log("coordinator_confirmed", **first)
     reason = node1_probe(cmds, args, log)
-    if reason is not None:
-        log("node1_manual", reason=reason, on_node1=cmds.get("on_node1"), from_this_pc=cmds.get("from_this_pc"))
-        print(f"\nCoordinator is training. Start the Node1 worker by hand ({reason}):\n  {cmds.get('on_node1')}\n", flush=True)
-        return EXIT_NODE1_MANUAL
-    wproc = launch_detached([*ssh_base(args.node1_ssh_host, "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"),
-                             cmds["remote_cmd"]], cwd=run_dir, log_path=run_dir / "worker_node1_live.log")
-    log("node1_launched", pid=getattr(wproc, "pid", None), host=args.node1_ssh_host)
-    log("done", run_id=run_id, global_tokens_seen=new_global, new_step=new_step)
-    return EXIT_OK
+    if reason is None:
+        w_offset = metrics.stat().st_size if metrics.is_file() else 0
+        reason = node1_create(cmds, args, log)
+        if reason is None:
+            joined = confirm_worker(metrics, w_offset, args)
+            if joined is None:
+                reason = f"worker created but no sync round with it within {args.node1_confirm_minutes} min (see {cmds.get('remote_log')} on Node1)"
+            else:
+                log("node1_confirmed", **joined)
+                log("done", run_id=run_id, global_tokens_seen=new_global, new_step=new_step)
+                return EXIT_OK
+    log("node1_manual", reason=reason, on_node1=cmds.get("on_node1"), from_this_pc=cmds.get("from_this_pc"))
+    print(f"\nCoordinator is training. Start the Node1 worker by hand ({reason}):\n  {cmds.get('on_node1')}\n", flush=True)
+    return EXIT_NODE1_MANUAL
 
 
 if __name__ == "__main__":

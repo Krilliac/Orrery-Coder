@@ -3255,6 +3255,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "`python -m orrery.handback_cloud_to_local`.",
     )
     parser.add_argument(
+        "--resume-check-only",
+        action="store_true",
+        help="With --resume-state: run every resume check of this exact command (the cloud-ahead guard, the run_config "
+        "comparison against the state, tokenizer and manifest SHA-256, model / optimizer / loader load), print "
+        "RESUME_CHECK_OK and return before anything is written (no metrics, no run directory, no training step). "
+        "A failed check raises as a real resume would.",
+    )
+    parser.add_argument(
         "--prune-parent-states",
         type=int,
         default=None,
@@ -3604,6 +3612,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             )
     if int(getattr(args, "resume_rewarmup_steps", 0) or 0) < 0:
         problems.append(f"--resume-rewarmup-steps must be >= 0, got {args.resume_rewarmup_steps}")
+    if getattr(args, "resume_check_only", False) and args.resume_state is None:
+        problems.append("--resume-check-only needs --resume-state (the state to check)")
     if not (0.0 < args.toks_collapse_frac <= 1.0):
         problems.append(f"--toks-collapse-frac must be in (0, 1], got {args.toks_collapse_frac}")
     at_least("--vocab-size", args.vocab_size, 1)
@@ -5427,6 +5437,17 @@ def _main_body(
                 validate_extra=_check_resume,
                 trust_legacy_pickle=args.trust_legacy_state_pickle,
             )
+            if getattr(args, "resume_check_only", False):
+                # Every start-up and resume check of this command has passed; nothing has been written yet.
+                check = {
+                    "resume_check_only": True,
+                    "state": str(resume_file),
+                    "step": int(resumed["step"]),
+                    "tokens_seen": int(resumed["tokens_seen"]),
+                    "resume_lr_changes": list(resume_lr_changes),
+                }
+                print(f"RESUME_CHECK_OK {json.dumps(check)}", flush=True)
+                return check
             if engram_mode == "cpu" and unwrap_model(model).model.engram is not None:
                 if unwrap_model(model).model.engram.table.weight.device.type != "cpu":
                     unwrap_model(model).model.engram.place_table_on_cpu()

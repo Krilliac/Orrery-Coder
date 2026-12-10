@@ -235,14 +235,17 @@ def state_schedule_position(header: dict[str, Any]) -> tuple[int, str]:
     A DiLoCo coordinator state continues at ``global_tokens_seen`` plus the tokens of its unfinished round; a worker
     state at the global count it last pulled; any other state at its own ``tokens_seen``.
     """
-    extra = header.get("extra") if isinstance(header.get("extra"), dict) else {}
-    coord = extra.get("diloco_coordinator_state")
-    if isinstance(coord, dict) and "global_tokens_seen" in coord:
-        return int(coord["global_tokens_seen"]) + int(extra.get("diloco_round_tokens") or 0), "diloco_coordinator_state"
-    wst = extra.get("diloco_worker_state")
-    if isinstance(wst, dict) and "global_tokens_seen" in wst:
-        return int(wst["global_tokens_seen"]), "diloco_worker_state"
-    return int(header.get("tokens_seen") or 0), "tokens_seen"
+    try:
+        extra = header.get("extra") if isinstance(header.get("extra"), dict) else {}
+        coord = extra.get("diloco_coordinator_state")
+        if isinstance(coord, dict) and "global_tokens_seen" in coord:
+            return int(coord["global_tokens_seen"]) + int(extra.get("diloco_round_tokens") or 0), "diloco_coordinator_state"
+        wst = extra.get("diloco_worker_state")
+        if isinstance(wst, dict) and "global_tokens_seen" in wst:
+            return int(wst["global_tokens_seen"]), "diloco_worker_state"
+        return int(header.get("tokens_seen") or 0), "tokens_seen"
+    except (TypeError, KeyError, ValueError, AttributeError) as exc:  # a malformed header: a refusal, not a crash
+        raise ValueError(f"cannot read the schedule position from the state header: {type(exc).__name__}: {exc}") from exc
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -662,14 +665,36 @@ def _compare_architecture(local_rc: dict[str, Any], cloud_rc: dict[str, Any]) ->
     return diffs
 
 
-def optimizer_carry_check(local_opt: dict[str, Any], cloud_opt: dict[str, Any]) -> list[str]:
+def optimizer_carry_check(
+    local_opt: dict[str, Any],
+    cloud_opt: dict[str, Any],
+    local_model: dict[str, Any] | None = None,
+    cloud_model: dict[str, Any] | None = None,
+) -> list[str]:
     """Reasons the cloud inner optimizer state cannot be installed as the local one (empty list: it can).
 
-    Requires the same update rule (``optimizer_options``), the same parameter groups (count, ``use_muon``, parameter
-    indices) and, for every parameter, the same state entries with the same shapes and dtypes. The moments are then
-    exactly what the local optimizer would hold had it taken the cloud's steps on these weights.
+    Optimizer state is keyed by parameter index (``named_parameters`` order), not by name, so the two models must
+    list their parameters in the same order: ``local_model`` / ``cloud_model`` (the ``model_state_dict`` headers, in
+    saved order) must have identical key lists and identical shapes index by index. A permutation of two same-shape
+    parameters would otherwise pass every shape check and silently swap their moments. Also requires the same update
+    rule (``optimizer_options``), the same parameter groups (count, ``use_muon``, parameter indices) and, for every
+    parameter, the same state entries with the same shapes and dtypes.
     """
     reasons: list[str] = []
+    if local_model is not None and cloud_model is not None:
+        lk, ck = list(local_model), list(cloud_model)
+        if lk != ck:
+            first = next((i for i, (a, b) in enumerate(zip(lk, ck)) if a != b), min(len(lk), len(ck)))
+            reasons.append(
+                f"parameter order differs from index {first}: local {lk[first:first + 2]} cloud {ck[first:first + 2]} "
+                "(optimizer state is keyed by index, so the moments would land on the wrong parameters)"
+            )
+        else:
+            for i, k in enumerate(lk):
+                a, b = local_model[k], cloud_model[k]
+                if getattr(a, "shape", None) != getattr(b, "shape", None):
+                    reasons.append(f"parameter {i} ({k}): local shape {getattr(a, 'shape', None)} cloud {getattr(b, 'shape', None)}")
+                    break
     lo, co = local_opt.get("optimizer_options"), cloud_opt.get("optimizer_options")
     if lo != co:
         reasons.append(f"optimizer_options differ: local={lo!r} cloud={co!r}")
@@ -1133,7 +1158,7 @@ def convert(
             if cloud_step is not None and int(cloud_step) != c_step:
                 raise HandbackError(f"--cloud-step {cloud_step} disagrees with the state's step {c_step}")
             c_opt = cloud.get("optimizer_state_dict") or {}
-            carry_reasons = optimizer_carry_check(p_opt, c_opt)
+            carry_reasons = optimizer_carry_check(p_opt, c_opt, p_model, c_model)
             c_loader = cloud.get("loader_state_dict") or {}
             cloud_info = {
                 "kind": "training_state",
@@ -1190,6 +1215,10 @@ def convert(
         carry = not carry_reasons and inner_optimizer in ("auto", "carry")
         if inner_optimizer == "carry" and carry_reasons:
             raise HandbackError(f"--inner-optimizer carry: the cloud optimizer state does not fit: {carry_reasons[:5]}")
+        if cloud_state is not None and carry_reasons and inner_optimizer == "auto":
+            checks["inner_optimizer_carry_refused"] = list(carry_reasons)
+            print(f"WARNING: the cloud inner optimizer state is NOT carried (starting fresh): {carry_reasons[:3]}",
+                  file=sys.stderr, flush=True)
         opt_out = {k: _wrap_source(v, parent_src) for k, v in p_opt.items() if k != "state"}
         if carry:
             assert c_opt is not None
@@ -1614,7 +1643,7 @@ def cpu_resume_check(
     total = int(rc.get("total_tokens") or 0)
     schedule = make_lr_schedule(
         str(rc.get("schedule") or "wsd"), total, int(rc.get("warmup_tokens") or 0),
-        decay_frac=float(rc.get("decay_frac") or 0.0), min_lr_ratio=float(rc.get("min_lr_ratio") or 0.0),
+        decay_frac=float(rc.get("decay_frac") or 0.0), min_lr_ratio=rc.get("min_lr_ratio"),
         unit=int(rc.get("batch_size") or 1) * int(rc.get("grad_accum") or 1) * int(rc.get("seq_len") or 1),
     )
     coord = AsymmetricDiLoCoCoordinator(
