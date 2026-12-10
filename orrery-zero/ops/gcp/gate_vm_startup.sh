@@ -102,7 +102,8 @@ if [ ! -f /opt/v/.ok ]; then  # installed only counts once the bundle verifies a
   $PY -I -c "import numpy, pyarrow, torch, tree_sitter" >> $W/logs/run.log 2>&1 || fail "python imports failed (see run.log)"
   touch /opt/v/.ok
 fi
-eval "$($PY -I $C/orrery-zero/ops/gcp/gate_job.py env --bundle $B)" || fail "gate_job env failed"
+ENVSH=$($PY -I $C/orrery-zero/ops/gcp/gate_job.py env --bundle $B) || fail "gate_job env failed"
+eval "$ENVSH"
 export CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
 COMMIT=$($PY -I -c "import json,sys;print(json.load(open(sys.argv[1]))['commit'])" $B/BUNDLE.json) || fail "no commit in BUNDLE.json"
 GATE=("$PY" -I -W error:ExclusionRegistry:RuntimeWarning "$C/orrery-zero/factory/import_external/run_import_gate.py")
@@ -154,25 +155,34 @@ if [ "$ROLE" = phase_a ]; then
     comm -23 $W/finished.txt $W/uploaded_sorted.txt > $W/pending.txt
     [ -s $W/pending.txt ] || return 0
     rm -rf $W/up; mkdir -p $W/up
-    while read -r t; do mkdir -p "$W/up/$t/out" && cp -al "$W/work/$t/out/." "$W/up/$t/out/"; done < $W/pending.txt
+    while read -r t; do
+      mkdir -p "$W/up/$t/out" && cp -al "$W/work/$t/out/." "$W/up/$t/out/" || { log "cannot stage task $t for upload"; return 1; }
+    done < $W/pending.txt
     gcloud storage rsync -r --exclude='.*DONE$' $W/up "$G/phase_a" >/dev/null || { log "upload of task outputs failed (retry next pass)"; return 1; }
     gcloud storage rsync -r $W/up "$G/phase_a" >/dev/null || { log "upload of DONE markers failed (retry next pass)"; return 1; }
     cat $W/pending.txt >> $W/uploaded.txt
     log "uploaded $(wc -l < $W/pending.txt) tasks"
     rm -rf $W/up
   }
-  ( while sleep 120; do upload_done; push_logs; done ) & UPL=$!
+  rm -f $W/stop_upload
+  ( while true; do  # an upload pass every 2 minutes until the stop flag appears (checked every second)
+      for _ in $(seq 120); do [ -f $W/stop_upload ] && break; sleep 1; done
+      [ -f $W/stop_upload ] && break
+      upload_done; push_logs
+    done ) & UPL=$!
   pids=()
   for w in $(seq 0 $((P - 1))); do
     "${GATE[@]}" gate-shards "${COMMON[@]}" --inputs-root $W/in --work $W/work --worker $w --workers $P --task-rows $TROWS \
       > $W/logs/w$w.log 2>&1 & pids+=($!)
   done
   fails=0; for p in "${pids[@]}"; do wait "$p" || fails=$((fails + 1)); done
-  pkill -P $UPL 2>/dev/null; kill $UPL 2>/dev/null; wait $UPL 2>/dev/null
+  touch $W/stop_upload; wait $UPL  # lets a pass in flight finish
   upload_done
-  ntasks=$(ls -d $W/work/*/out/DONE 2>/dev/null | wc -l); nup=$(sort -u $W/uploaded.txt | wc -l)
-  if [ "$fails" -gt 0 ] || [ "$nup" -lt "$ntasks" ]; then
-    fail "$fails worker(s) failed; $nup of $ntasks finished tasks uploaded; logs in $G/logs/$TAG/"
+  ls -d $W/work/*/out/DONE 2>/dev/null | awk -F/ '{print $(NF-2)}' | sort > $W/finished.txt
+  sort -u $W/uploaded.txt > $W/uploaded_sorted.txt
+  ntasks=$(wc -l < $W/finished.txt); comm -23 $W/finished.txt $W/uploaded_sorted.txt > $W/not_uploaded.txt
+  if [ "$fails" -gt 0 ] || [ -s $W/not_uploaded.txt ]; then
+    fail "$fails worker(s) failed; $(wc -l < $W/not_uploaded.txt) of $ntasks finished tasks not uploaded (first: $(head -2 $W/not_uploaded.txt | tr '\n' ' ')); logs in $G/logs/$TAG/"
   fi
   finish "$G/vm/$I.DONE" "$(date -u +%FT%TZ) $ntasks tasks"
 fi

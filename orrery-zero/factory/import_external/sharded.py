@@ -212,7 +212,9 @@ def gate_shard(setup: GateSetup, adapter_factory: Callable[[Path], Any], shard_i
     if meta["units"] != mine:
         raise ShardError(f"{shard_input}: Phase A committed units {meta['units'][:3]}... instead of {mine[:3]}...")
     reuse.atomic_write_json(out_dir / SHARD_JSON, meta)
-    (out_dir / DONE).write_text(_sha256(out_dir / SHARD_JSON) + "\n", encoding="utf-8", newline="\n")
+    tmp_done = out_dir / (DONE + ".tmp")  # DONE appears complete or not at all (no torn marker after a crash)
+    tmp_done.write_text(_sha256(out_dir / SHARD_JSON) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp_done, out_dir / DONE)
     shutil.rmtree(jdir, ignore_errors=True)  # the output is complete; the journal is no longer needed
     log(f"{rels[0]} {mine[0].rpartition('#')[2]}..{mine[-1].rpartition('#')[2]}: {meta['rows_seen']} rows, "
         f"{meta['kept_sigs']} kept in Phase A, {seconds}s")

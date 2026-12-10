@@ -456,3 +456,38 @@ def test_a_journal_of_another_format_is_not_resumed(tmp_path):
     (tmp_path / "state.json").write_text(json.dumps({"version": 1, "identity": {"x": 1}}))
     with pytest.raises(StateError, match="journal format 1"):
         UnitJournal(tmp_path, {"x": 1})
+
+
+def test_merge_refuses_a_shard_without_a_code_commit(tmp_path):
+    spec = make_spec()
+    rows = _shard_rows()
+    names = []
+    for f, units in TASKS:
+        (tmp_path / "in" / f).mkdir(parents=True, exist_ok=True)
+        gate_shard(_setup(spec), _factory(rows), tmp_path / "in" / f, tmp_path / "work" / _tname(units), units=units)
+        names.append(f"{_tname(units)}/out")
+    meta = json.loads((tmp_path / "work" / "s0_0" / "out" / "shard.json").read_text())
+    assert meta["code_commit"] == ""
+    merger = _setup(spec)
+    merger.code_commit = "aaa"
+    res = merge_shards(merger, ListAdapter({}), tmp_path / "work", names, tmp_path / "o", tmp_path / "m")
+    assert res.exit_code != 0 and "(none)" in res.message
+
+
+def test_gate_job_verify_shards_lists_only_intact_tasks(tmp_path, capsys):
+    gj = _gate_job()
+    spec = make_spec()
+    rows = _shard_rows()
+    for f, units in TASKS:
+        (tmp_path / "in" / f).mkdir(parents=True, exist_ok=True)
+        gate_shard(_setup(spec), _factory(rows), tmp_path / "in" / f, tmp_path / "work" / _tname(units), units=units)
+    assert not list((tmp_path / "work").rglob("*.tmp"))  # DONE is renamed into place
+    (tmp_path / "work" / "s1_0" / "out" / DONE).unlink()  # unfinished
+    surv = tmp_path / "work" / "s2_0" / "out" / "survivors.jsonl.gz"
+    surv.write_bytes(surv.read_bytes() + b"x")  # damaged
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("s0_0\ns1_0\ns1_1\ns2_0\nnever_ran\n")
+    assert gj.main(["verify-shards", "--root", str(tmp_path / "work"), "--tasks", str(tasks)]) == 0
+    cap = capsys.readouterr()
+    assert cap.out.split() == ["s0_0", "s1_1"]
+    assert "not verified: s2_0" in cap.err and "not verified: s1_0" in cap.err and "not verified: never_ran" in cap.err

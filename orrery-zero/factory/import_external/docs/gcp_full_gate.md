@@ -122,18 +122,6 @@ bucket, real bundle and real v4 index (section 5 has what it does not prove):
   copies into the directory; `cp -r gs://.../out <dir>/` creates `<dir>/out/`. `cp -I` flattens everything into one destination
   directory, so it cannot keep the per-task layout and the script uses `rsync` instead. `--exclude` is a regex over the local
   path, which has `\` separators on Windows, so the script uses `.*DONE$` (no slash) and DONE was held back in that test.
-* Re-run after the batching, hardening and code-commit changes (bundle packed at the merged HEAD, `vm-count=1`, 2 inputs,
-  7 tasks): Phase A uploaded the tasks in two batched passes (one outputs call, one DONE call each), `vm/0.DONE`; a wiped-disk
-  restart restored and verified 7 of 7 tasks and recomputed none; `merge` produced a family equal to the local merge
-  (125 files, only `GATE-REPORT.json` differs) and removed a stale `merge.FAILED`. The stub bucket has no `rm` for the stale
-  `vm/0.FAILED` of that run (added to the stub afterwards); the real `gcloud storage rm` was exercised below.
-* Real `gcloud` against the bucket (tiny writes under `gate_dryrun/`, deleted afterwards, no VMs): `gcloud storage rsync -r
-  <local tree> gs://B/phase_a` keeps the `<task>/out/<file>` layout; `rsync -r gs://B/phase_a <local dir>` restores the same
-  layout; `ls "gs://B/phase_a/*/out/DONE"` lists the DONE objects and exits 1 when nothing matches; `rsync` of a missing source
-  exits 1; `cp - gs://...` writes a marker; `rm` of a missing object exits 1 (the script ignores it); `cp a b gs://.../dir/`
-  copies into the directory; `cp -r gs://.../out <dir>/` creates `<dir>/out/`. `cp -I` flattens everything into one destination
-  directory, so it cannot keep the per-task layout and the script uses `rsync` instead. `--exclude` is a regex over the local
-  path, which has `\` separators on Windows, so the script uses `.*DONE$` (no slash) and DONE was held back in that test.
 * Package pins on Linux: torch installed from the CPU index (`2.14.1+cpu` for the bundle's `2.14.1+cu130`), the rest `--no-deps`
   from the bundle's list; `triton-windows` and `nvidia-*` are skipped by the script. `fla-core`, `flash-linear-attention` and
   `torchao` install and import without triton (CPU); torchao prints "Failed to load ... .so" lines into the worker logs, harmless.
@@ -195,7 +183,7 @@ Phase A uploads are batched: every pass (2 minutes) is one `gcloud storage rsync
 their `DONE` markers (about 8,800 tasks in all, so a per-task `cp` would have meant 17,600 `gcloud` starts).
 
 The Phase B / C merge is the one step whose memory has not been measured at scale. If it fails with an out-of-memory error, stop
-the merge VM, change its machine type and start it. The project allows 16 vCPU for the gate, so that means more memory per vCPU, not more vCPUs: `gcloud compute instances set-machine-type gate-merge --custom-vm-type=n2 --custom-cpu=16 --custom-memory=256GB --custom-extensions` (flags not tried here). Then start it:
+the merge VM, change its machine type and start it. The project allows 16 vCPU for the gate, so that means more memory per vCPU, not more vCPUs: `gcloud compute instances set-machine-type gate-merge --zone=$ZONE --custom-vm-type=n2 --custom-cpu=16 --custom-memory=256GB --custom-extensions` (flags not tried here). Then start it:
 the script resumes and repeats only the merge.
 
 ### Quotas (read-only `gcloud` checks on the project used for the prefilter)
@@ -212,10 +200,10 @@ the script resumes and repeats only the merge.
 
 ## 5. What the tests do not show
 
-* No GCP run. The stubs replace `gcloud storage cp|ls|rsync` and the metadata server; the real `gcloud` behaviour (glob
-  semantics of `ls`, `rsync -r` into an existing directory, retries, auth scopes) is unverified. The prefilter job's first
-  attempt logged `cannot read job files`, which looks like a storage scope problem: the commands below pass the read-write
-  storage scope explicitly.
+* No GCP run. The stubs replace `gcloud storage cp|ls|rsync|rm` and the metadata server. The storage calls the script makes
+  were checked once against the real bucket (section 2), but not the instance side: metadata server, startup-script
+  execution, the service account's storage scope. The prefilter job's first attempt logged `cannot read job files`, which
+  looks like a storage scope problem: the commands below pass the read-write storage scope explicitly.
 * Whether Google's Ubuntu 24.04 image ships `gcloud`: I could not confirm it from the image documentation, so the script
   checks `command -v gcloud` and installs `google-cloud-cli` with snap, then apt (section 2: the snap path works on a plain
   Ubuntu 24.04). If neither works the script powers off with no marker; look at the serial console.
