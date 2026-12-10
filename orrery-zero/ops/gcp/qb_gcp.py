@@ -131,23 +131,38 @@ def sign_urls(gs_urls: Sequence[str], verb: str, duration_s: int, signer: str, r
     return out
 
 
-def single_commit_bundle(out: Path, ref: str) -> str:
-    """A git bundle with ONE parentless commit holding ``ref``'s tree (no history leaves the machine). The commit message
-    names the source commit. Returns the source commit id."""
-    src = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", f"{ref}^{{commit}}"], capture_output=True, text=True,
-                         check=True).stdout.strip()
+def single_commit_bundle(out: Path, ref: str, repo: Path | None = None) -> str:
+    """A git bundle with ONE parentless commit whose tree is exactly ``ref``'s tree object: the same blobs and the same modes,
+    because nothing is checked out and re-added (an extract-and-``git add`` on Windows drops executable bits and may convert
+    line endings). No history leaves the machine; the commit message names the source commit. The commit is made in a
+    temporary bare repository that borrows the source objects through ``objects/info/alternates``, so the source repository
+    gets no new object or ref. Returns the source commit id."""
+    repo = Path(repo or REPO_ROOT)
     env = dict(os.environ, GIT_AUTHOR_NAME="qb", GIT_AUTHOR_EMAIL="qb@invalid", GIT_COMMITTER_NAME="qb",
                GIT_COMMITTER_EMAIL="qb@invalid", GIT_AUTHOR_DATE="2000-01-01T00:00:00Z", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
+
+    def git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False, env=env)
+        if proc.returncode != 0:
+            raise SystemExit(f"git {' '.join(args[:2])} failed ({proc.returncode}):\n{proc.stderr.strip()[-800:]}")
+        return proc.stdout.strip()
+
+    src = git(repo, "rev-parse", f"{ref}^{{commit}}")
+    tree = git(repo, "rev-parse", f"{src}^{{tree}}")
+    objects = Path(git(repo, "rev-parse", "--git-path", "objects"))
+    if not objects.is_absolute():
+        objects = repo / objects
     with tempfile.TemporaryDirectory() as td:
-        work = Path(td) / "work"
-        work.mkdir()
-        tarball = Path(td) / "src.tar"
-        subprocess.run(["git", "-C", str(REPO_ROOT), "archive", "--format=tar", "-o", str(tarball), src], check=True)
-        with tarfile.open(tarball) as tf:
-            tf.extractall(work, filter="data")
-        for cmd in (["init", "-q", "-b", "main"], ["add", "-A"],
-                    ["commit", "-q", "-m", f"qb source {src}"], ["bundle", "create", str(out), "HEAD"]):
-            subprocess.run(["git", "-C", str(work), *cmd], env=env, check=True, capture_output=True)
+        tmp = Path(td) / "one.git"
+        git(Path(td), "init", "-q", "--bare", str(tmp))
+        (tmp / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        # newline="\n": git reads a CR as part of the path
+        (tmp / "objects" / "info" / "alternates").write_text(objects.resolve().as_posix() + "\n", encoding="utf-8", newline="\n")
+        commit = git(tmp, "commit-tree", tree, "-m", f"qb source {src}")
+        git(tmp, "update-ref", "HEAD", commit)
+        if git(tmp, "rev-parse", f"{commit}^{{tree}}") != tree or git(tmp, "rev-list", "--count", commit) != "1":
+            raise SystemExit("the bundle commit is not a single commit of the source tree")
+        git(tmp, "bundle", "create", str(out), "HEAD")
     return src
 
 

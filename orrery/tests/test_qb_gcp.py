@@ -18,6 +18,37 @@ sys.modules[_spec.name] = qb
 _spec.loader.exec_module(qb)
 
 
+def test_single_commit_bundle_keeps_the_exact_tree_and_no_history(tmp_path, monkeypatch):
+    for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t",
+                 "GIT_COMMITTER_EMAIL": "t@invalid"}.items():
+        monkeypatch.setenv(k, v)
+    src = tmp_path / "src"
+
+    def git(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    git(tmp_path, "init", "-q", str(src))
+    (src / "old.txt").write_bytes(b"history\n")
+    git(src, "add", "old.txt")
+    git(src, "commit", "-q", "-m", "first (must not ship)")
+    (src / "run.sh").write_bytes(b"#!/bin/sh\necho hi\n")
+    (src / "crlf.txt").write_bytes(b"a\r\nb\r\n")
+    git(src, "add", "run.sh", "crlf.txt")
+    git(src, "update-index", "--chmod=+x", "run.sh")  # executable in the tree even where the filesystem has no x bit
+    git(src, "commit", "-q", "-m", "second")
+    before = git(src, "for-each-ref")
+    out = tmp_path / "repo.bundle"
+    sid = qb.single_commit_bundle(out, "HEAD", repo=src)
+    assert sid == git(src, "rev-parse", "HEAD")
+    assert git(src, "for-each-ref") == before  # the source repository got no ref
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(out), str(clone))
+    assert git(clone, "rev-list", "--count", "HEAD") == "1"
+    assert git(clone, "log", "-1", "--format=%s %P") == f"qb source {sid}"  # parentless, names the source
+    assert git(clone, "rev-parse", "HEAD^{tree}") == git(src, "rev-parse", "HEAD^{tree}")
+    assert "100755" in git(clone, "ls-tree", "HEAD", "run.sh")
+
+
 def test_part_and_output_names():
     assert qb.part_names(["a", "b"]) == ["repo.bundle", "common.tar", "ckpt-a.tar", "ckpt-b.tar"]
     names = qb.output_names(["a", "b"], ["a"], "quick")
