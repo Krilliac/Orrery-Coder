@@ -765,7 +765,7 @@ function start(host) {
           float gap = mix(smoothstep(0.0, 0.22, fu) * smoothstep(1.0, 0.78, fu), 0.62, clamp(dr * 1.2, 0.0, 1.0));
           vec3 colK = vec3(1.00, 0.78, 0.42);
           vec3 colQ = vec3(0.31, 0.85, 1.00);
-          vec3 col = mix(colK, colQ, u) * lit * gap * 0.34;
+          vec3 col = mix(colK, colQ, u) * lit * gap * 0.55;
           float eIn = smoothstep(0.05, 0.0, u);
           float eOut = smoothstep(0.95, 1.0, u);
           col += colK * eIn * vQK.y * 0.85 + colQ * eOut * vQK.x * 0.85;
