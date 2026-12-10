@@ -9,11 +9,12 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
 
 from . import reuse
 from .framework import DateEvidence, GateChain, Row, RunContext, Verdict
+from .spec import BLOCKLIST_PROBE_REPO
 
 _PRE = DateEvidence("canary_pre", datetime(2020, 1, 1, tzinfo=timezone.utc), True, "canary")
 _POST = DateEvidence("canary_post", datetime(2024, 1, 1, tzinfo=timezone.utc), True, "canary")
@@ -21,9 +22,12 @@ _EICAR = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + "EICAR" + "-STANDARD-ANTIVIRUS-TEST-F
 
 
 def _body(tag: str) -> str:
-    return (f"def compute_{tag}(values, scale):\n    total = 0\n    for item in values:\n"
-            f"        total += item * scale\n    return total\n\n\ndef report_{tag}(values):\n"
-            f"    return compute_{tag}(values, 2) + len(values)\n")
+    """A small valid Python module whose every line carries the tag, so no line is a common code line: against a real v4
+    index a canary made of ``total = 0`` / ``return total`` overlaps held-out files (heldout_line_overlap) and would be
+    stopped by the wrong gate."""
+    return (f"def compute_{tag}(values_{tag}, scale_{tag}):\n    total_{tag} = 0\n    for item_{tag} in values_{tag}:\n"
+            f"        total_{tag} += item_{tag} * scale_{tag}\n    return total_{tag}\n\n\ndef report_{tag}(values_{tag}):\n"
+            f"    return compute_{tag}(values_{tag}, 2) + len(values_{tag})\n")
 
 
 _ZH_LINE = "这个函数用于计算输入列表中所有元素的加权总和并返回结果，处理边界条件时需要特别注意空列表和负数的情况，"
@@ -49,6 +53,17 @@ _ZH = _ZH_LINE * 5
 _ES = ("Esta función calcula la suma ponderada de los elementos de la lista y devuelve el resultado para que el "
        "llamador pueda usarlo en el cálculo del total, y también se encarga de los casos en los que la lista "
        "está vacía o contiene números negativos, porque eso es lo que los usuarios esperan de la biblioteca. ") * 3
+
+
+def _fixture_evidence(spec: Any) -> tuple[DateEvidence, DateEvidence]:
+    """(evidence a kept row carries, evidence that must be quarantined) for ``spec``'s date policy. The cutoff modes use
+    the fixed 2020 / 2024 pair; a ``window`` policy needs one date inside and one provably before the window."""
+    dp = spec.date_policy
+    if getattr(dp, "mode", None) != "window":
+        return _PRE, _POST
+    inside = datetime(dp.not_before.year, dp.not_before.month, dp.not_before.day, tzinfo=timezone.utc) + timedelta(hours=12)
+    before = datetime(dp.not_before.year, dp.not_before.month, dp.not_before.day, tzinfo=timezone.utc) - timedelta(days=1)
+    return DateEvidence("canary_in_window", inside, True, "canary"), DateEvidence("canary_before_window", before, True, "canary")
 
 
 @dataclass(frozen=True)
@@ -97,33 +112,77 @@ def _fixtures() -> list[CanarySpec]:
     ]
 
 
+_PROSE = "".join(ln + chr(10) for ln in (
+    "# Ownership and borrowing", "",
+    "Every value in the program has a single owner, and the owner decides when the value is dropped. A reference lets other code",
+    "read the value without taking ownership of it, and the compiler checks that no reference outlives the value it points to,",
+    "so the whole class of dangling pointer errors cannot occur in safe code.", "",
+    "The following sections describe how moves, copies and borrows interact when values are passed to functions."))
+
 FIXTURES = _fixtures()
 
 
 def canary_rows(spec: Any, *, source_lang_ok: Optional[Callable[[str], bool]] = None) -> list[tuple[Row, str]]:
     """-> [(row, expected "drop"|"quarantine")] applicable to ``spec`` (a SourceSpec)."""
     out: list[tuple[Row, str]] = []
+    pre_ev, post_ev = _fixture_evidence(spec)
+    allow = getattr(spec, "licence_allow", None)
+    # canaries aimed at a policy gate are built in a language the source carries, or lang_scope would stop them first
+    alt_lang = "python" if "python" in spec.languages else sorted(spec.languages)[0]
     for f in FIXTURES:
+        if f.cid == "date_undated" and getattr(spec.date_policy, "allow_undated", False):
+            continue  # a source that admits undated rows cannot have an undated canary quarantined
         if f.needs == "exercise_drop" and spec.exercise_profile != "drop":
             continue
         if f.needs == "not_markdown_source" and "markdown" in spec.languages:
             continue
         ev: list[DateEvidence] = []
         if f.dated:
-            ev = [_POST if f.post else _PRE]
+            ev = [post_ev if f.post else pre_ev]
         want_gate = f.gate
         want = f.expect
         if f.lang not in spec.languages:  # a source that does not carry this language stops it at the scope gate
             want, want_gate = "drop", "lang_scope"
+        label = f.licence_label
+        if allow is not None and label not in allow:  # the row-level narrowing would stop it before the gate under test
+            label = "permissive"
         row = Row(
             row_id=f"{spec.name}:canary:{f.cid}", source=spec.name, config=f.config, lang=f.lang, path=f.path,
             repo="canary/canary", text=f.text, upstream={"canary": f.cid},
-            licence_meta={"license_type": f.licence_label, "detected_licenses": []},
+            licence_meta={"license_type": label, "detected_licenses": []},
             date_evidence=ev, canary=f.cid, utf8_bytes_meta=len(f.text.encode("utf-8")))
         if want_gate:
             row.upstream["canary_gate"] = want_gate
         row.raw_k1 = reuse.dedup_digest(f.text)
         out.append((row, want))
+    if "python" not in spec.languages and getattr(spec.date_policy, "mode", "") != "report_only":
+        # the shared date fixtures are Python; a source without Python (docs) needs its own proof of the date gate
+        for cid, dated, post in (("date_post_cutoff_alt", True, True), ("date_undated_alt", False, False)):
+            if cid == "date_undated_alt" and getattr(spec.date_policy, "allow_undated", False):
+                continue
+            text = _PROSE if alt_lang == "markdown" else _body("alt")
+            r = Row(row_id=f"{spec.name}:canary:{cid}", source=spec.name, lang=alt_lang, path="docs/alt.md" if alt_lang == "markdown" else "pkg/alt.txt",
+                    repo="canary/canary", text=text, upstream={"canary": cid, "canary_gate": "date"},
+                    licence_meta={"license_type": "permissive", "detected_licenses": []},
+                    date_evidence=[post_ev] if dated and post else ([pre_ev] if dated else []), canary=cid,
+                    utf8_bytes_meta=len(text.encode("utf-8")))
+            r.raw_k1 = reuse.dedup_digest(text)
+            out.append((r, "quarantine"))
+    if allow is not None and "no_license" not in allow:
+        r = Row(row_id=f"{spec.name}:canary:licence_not_allowed", source=spec.name, lang=alt_lang, path="pkg/nl.py",
+                repo="canary/canary", text=_body("nl"), upstream={"canary": "licence_not_allowed", "canary_gate": "row_licence"},
+                licence_meta={"license_type": "no_license", "detected_licenses": []}, date_evidence=[pre_ev],
+                canary="licence_not_allowed", utf8_bytes_meta=len(_body("nl").encode("utf-8")))
+        r.raw_k1 = reuse.dedup_digest(r.text or "")
+        out.append((r, "drop"))
+    if getattr(spec, "decon_blocklist", ()):
+        r = Row(row_id=f"{spec.name}:canary:decon_blocklist_repo", source=spec.name, lang=alt_lang, path="pkg/solutions.py",
+                repo=BLOCKLIST_PROBE_REPO, text=_body("bl"), upstream={"canary": "decon_blocklist_repo",
+                                                                      "canary_gate": "path_blocklist"},
+                licence_meta={"license_type": "permissive", "detected_licenses": []}, date_evidence=[pre_ev],
+                canary="decon_blocklist_repo", utf8_bytes_meta=len(_body("bl").encode("utf-8")))
+        r.raw_k1 = reuse.dedup_digest(r.text or "")
+        out.append((r, "drop"))
     return out
 
 

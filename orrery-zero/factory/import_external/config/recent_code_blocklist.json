@@ -1,0 +1,80 @@
+{
+  "_doc": "Repo-name / path regexes (case-insensitive) for recent-code sources: matched with re.search on the repo name and/or the file path before the decon gate. Narrow on purpose where the bare word is common (apps, euler). Extend, never silently shorten: a pattern that matches the canary probe repo must remain.",
+  "patterns": [
+    {
+      "name": "humaneval",
+      "regex": "human[-_ .]?eval",
+      "scope": "both"
+    },
+    {
+      "name": "mbpp",
+      "regex": "mbpp",
+      "scope": "both"
+    },
+    {
+      "name": "leetcode",
+      "regex": "leet[-_ ]?code",
+      "scope": "both"
+    },
+    {
+      "name": "livecodebench",
+      "regex": "live[-_ ]?code[-_ ]?bench",
+      "scope": "both"
+    },
+    {
+      "name": "codeforces",
+      "regex": "code[-_ ]?forces",
+      "scope": "both"
+    },
+    {
+      "name": "swe_bench",
+      "regex": "swe[-_ ]?bench",
+      "scope": "both"
+    },
+    {
+      "name": "apps",
+      "regex": "(?:codeparrot|hendrycks)[-_/ ]?apps|(?:^|/)apps[-_ ]?(?:dataset|benchmark|eval)",
+      "scope": "both"
+    },
+    {
+      "name": "codecontests",
+      "regex": "(?:^|[-_/])code[-_ ]?contests?",
+      "scope": "both"
+    },
+    {
+      "name": "advent_of_code",
+      "regex": "advent[-_ ]?of[-_ ]?code|(?:^|[-_/])aoc[-_ ]?(?:19|20)\\d\\d",
+      "scope": "both"
+    },
+    {
+      "name": "euler",
+      "regex": "project[-_ ]?euler|(?:^|[-_/ ])euler[-_ ]?(?:\\d+|problems?)",
+      "scope": "both"
+    },
+    {
+      "name": "bigcodebench",
+      "regex": "big[-_ ]?code[-_ ]?bench",
+      "scope": "both"
+    },
+    {
+      "name": "evalplus",
+      "regex": "eval[-_ ]?plus",
+      "scope": "both"
+    },
+    {
+      "name": "multipl_e",
+      "regex": "multipl[-_ ]e(?:[-_/]|$)",
+      "scope": "both"
+    },
+    {
+      "name": "cruxeval",
+      "regex": "crux[-_ ]?eval",
+      "scope": "both"
+    },
+    {
+      "name": "ds1000",
+      "regex": "(?:^|[-_/])ds[-_ ]?1000",
+      "scope": "both"
+    }
+  ]
+}
