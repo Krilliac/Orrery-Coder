@@ -632,8 +632,8 @@
       <div class="ds"><span class="tag meas">measured</span>Up to 960 token embeddings (the 24 special tokens, code keywords/operators, then an even stride through the vocabulary) projected on one fixed 3-D basis: the top 3 principal directions of a 4,096-row sample of the embedding matrix, computed once from the newest checkpoint present when the map was first built and reused for every snapshot (<code>semantic_basis.npy</code>). Each snapshot's cloud is rescaled by its own 95th-percentile coordinate, so positions show direction and relative spread, not absolute norm. Color = token category (legend in the left panel). Hover for the token text, norm and drift.</div>
 
       <div><i class="sw" style="background:#ffc66b"></i></div>
-      <div class="nm">Tied embedding ↔ LM head<small>two gold buttress arcs</small></div>
-      <div class="ds"><span class="tag struct">structural</span><code>lm_head.weight</code> is the same tensor as <code>embed_tokens.weight</code> (32768 × 2048), so the base and the crown are one matrix. Photons run both ways to say "shared", not "flow".</div>
+      <div class="nm">Tied embedding ↔ LM head<small>two slim helical ribbons, cyan → gold</small></div>
+      <div class="ds"><span class="tag struct">structural</span><code>lm_head.weight</code> is the same tensor as <code>embed_tokens.weight</code> (32768 × 2048), so the base and the crown are one matrix: the same 32768 × 2048 weights are used at the input and at the output. The ribbons wind half a turn round the stack, cyan at the base and gold at the crown; photons run both ways to say "shared", not "flow".</div>
 
       <div><i class="sw" style="background:#ffd98f;border-radius:50%"></i></div>
       <div class="nm">Crown: final RMSNorm + LM head<small>apex</small></div>
@@ -1017,6 +1017,63 @@
     return { t: Math.min(t, nMax), follow: false };
   }
 
+  // Timeline index of a snapshot reference (camera hook): an integer is an index into ids, a string is an id.
+  // -1 when there is no such snapshot. A numeric string is an id, never an index.
+  function resolveSnapshotRef(ref, ids) {
+    if (!Array.isArray(ids)) return -1;
+    if (typeof ref === 'number') return Number.isInteger(ref) && ref >= 0 && ref < ids.length ? ref : -1;
+    return typeof ref === 'string' ? ids.indexOf(ref) : -1;
+  }
+  // remapScrub with a pinned snapshot (set by __orreryCam.setSnapshot): while the pinned id is still in the new
+  // index the playhead stays on it, even when it was the newest and a newer checkpoint arrives.
+  // Returns { t, follow, pinned }: pinned false means the pin is gone (or was never set) and remapScrub decided.
+  function remapScrubPinned(prevIds, nextIds, scrubT, pinId) {
+    const at = typeof pinId === 'string' ? nextIds.indexOf(pinId) : -1;
+    if (at >= 0) return { t: at, follow: false, pinned: true };
+    const r = remapScrub(prevIds, nextIds, scrubT);
+    return { t: r.t, follow: r.follow, pinned: false };
+  }
+
+  // The pin after the playhead moved to scrubT: kept only while the playhead sits exactly on the pinned snapshot,
+  // so any scrub, drag, glide or playback step away from it releases the hold. Returns the pin id or null.
+  function keepPin(pinId, ids, scrubT) {
+    if (typeof pinId !== 'string' || !Array.isArray(ids)) return null;
+    const at = ids.indexOf(pinId);
+    return at >= 0 && typeof scrubT === 'number' && Math.abs(scrubT - at) < 1e-6 ? pinId : null;
+  }
+  // setSnapshot's verdict after its wait: the timeline index of wantId when it is still the pinned snapshot and
+  // the playhead is on it, else -1. Works on ids, so an index reload that rebuilt the entries does not matter.
+  function snapshotHeld(ids, scrubT, pinId, wantId) {
+    if (typeof wantId !== 'string' || pinId !== wantId || !Array.isArray(ids)) return -1;
+    const at = ids.indexOf(wantId);
+    return at >= 0 && typeof scrubT === 'number' && Math.abs(scrubT - at) < 1e-6 ? at : -1;
+  }
+
+  // Which storey labels to draw so none overprints another. ys[i]: projected screen y of label i (any unit;
+  // non-finite = not projectable, never shown); minGap: one label height in the same unit; priority: indices to
+  // place first, most important first (selected / hovered storey, then the two ends). A priority label is dropped
+  // only when a more important one already holds its spot; the rest fill in, in index order, wherever they are at
+  // least minGap from everything shown. Writes true / false per label into out and returns it.
+  function declutterLabels(ys, minGap, priority, out) {
+    const n = ys.length;
+    const show = out || new Array(n);
+    for (let i = 0; i < n; i++) show[i] = false;
+    const gap = Number.isFinite(minGap) && minGap > 0 ? minGap : 0;
+    const free = (i) => {
+      if (!Number.isFinite(ys[i])) return false;
+      for (let j = 0; j < n; j++) if (show[j] && Math.abs(ys[j] - ys[i]) < gap) return false;
+      return true;
+    };
+    if (priority) {
+      for (let k = 0; k < priority.length; k++) {
+        const i = priority[k];
+        if (Number.isInteger(i) && i >= 0 && i < n && !show[i] && free(i)) show[i] = true;
+      }
+    }
+    for (let i = 0; i < n; i++) if (!show[i] && free(i)) show[i] = true;
+    return show;
+  }
+
   // ---- keyboard guard --------------------------------------------------------------
   const INTERACTIVE_ROLES = ['button', 'link', 'checkbox', 'radio', 'switch', 'slider', 'spinbutton', 'tab', 'menuitem', 'option', 'combobox', 'listbox', 'textbox', 'searchbox'];
   const attrOf = (el, name) => (el && typeof el.getAttribute === 'function' ? el.getAttribute(name) : null);
@@ -1075,7 +1132,64 @@
     return out;
   }
 
+  // ---- view geometry for the 3-D scene (plain numbers, no three.js) -------------------------------------
+  const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
+  const smooth01 = (x) => { const u = clamp01(x); return u * u * (3 - 2 * u); };
+
+  // Vertical field of view for a camera-hook call: the requested one when it is a usable angle, else the fallback.
+  // setView / applyPreset pass the page default as fallback, so a pose never inherits a previous call's fov.
+  function resolveFov(requested, fallback) {
+    return typeof requested === 'number' && Number.isFinite(requested) && requested > 1 && requested < 170 ? requested : fallback;
+  }
+
+  // Where a storey label is pinned: the point of the horizontal ring (radius, centred on the stack axis) that
+  // the camera sees as its left silhouette, i.e. the tangent point on the camera's left. Working in the XZ plane:
+  // cam = camera position, right = the camera's right vector. Writes { x, z } into out and returns it.
+  // A camera on or inside the ring has no tangent: the anchor then stays at most ~37 degrees round from the
+  // camera's bearing (cos clamped at 0.8) so it never lands on the camera; a camera on the axis uses -right.
+  function ringSilhouetteXZ(camX, camZ, rightX, rightZ, radius, out) {
+    const o = out || { x: 0, z: 0 };
+    const rl = Math.hypot(rightX, rightZ);
+    const rx = rl > 1e-9 ? rightX / rl : 1, rz = rl > 1e-9 ? rightZ / rl : 0;
+    const d = Math.hypot(camX, camZ);
+    if (!(d > 1e-6) || !(radius > 0)) { o.x = -rx * radius; o.z = -rz * radius; return o; }
+    const ux = camX / d, uz = camZ / d;                   // axis -> camera
+    let px = -uz, pz = ux;                                // perpendicular to it, pointed to the camera's left
+    if (px * rx + pz * rz > 0) { px = -px; pz = -pz; }
+    const c = Math.min(radius / d, 0.8);
+    const sn = Math.sqrt(1 - c * c);
+    o.x = radius * (c * ux + sn * px);
+    o.z = radius * (c * uz + sn * pz);
+    return o;
+  }
+
+  // Tied embedding <-> LM-head ribbons: two slim helices that hug the stack. For t in [0,1] (base -> crown) one
+  // strand sits at radius r and angle phi: it leaves the base at rBase, rides the body at rBody (just outside the
+  // query heads) and closes onto the crown at rTop, turning `turns` times on the way. Writes { r, phi } into out.
+  function tieStrand(t, phi0, cfg, out) {
+    const o = out || { r: 0, phi: 0 };
+    const u = clamp01(t);
+    o.r = u < 0.5 ? cfg.rBase + (cfg.rBody - cfg.rBase) * smooth01(u / 0.14)
+                  : cfg.rTop + (cfg.rBody - cfg.rTop) * smooth01((1 - u) / 0.14);
+    o.phi = phi0 + cfg.turns * 2 * Math.PI * u;
+    return o;
+  }
+  // Brightness of a ribbon along its length: full at the two ends (the matrix itself), faint along the body.
+  function tieGlow(t) {
+    const u = clamp01(t);
+    return 0.45 + 0.55 * Math.pow(Math.abs(2 * u - 1), 1.6);
+  }
+  // Opacity factor of the ribbons by how steeply the camera looks down / up (viewDirY = y of the unit view
+  // direction): full from the side, faded to 0.3 in plan views where they would only draw rings over the mandala.
+  function tieViewFade(viewDirY) {
+    const a = Math.abs(Number(viewDirY));
+    if (!Number.isFinite(a)) return 1;
+    return 1 - 0.7 * smooth01((a - 0.55) / 0.3);
+  }
+
   root.__orreryMapTest = {
+    resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
+    keepPin, snapshotHeld, declutterLabels,
     DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
@@ -1095,7 +1209,9 @@ import { OrbitControls } from '/vendor/OrbitControls.js';
 const {
   DASH, escapeHtml, fmtNum, fmtPct, safeInt, circKind, kindLabel, embedCatHex, embedLegendHtml, embedTooltip,
   deltaBaselineText, hudStrings, gradNormWobble, linkStatus, pulseButton, toastText,
-  validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub, keyAction, makeHalfTable, decodeHalfInto,
+  validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
+  resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
+  keepPin, snapshotHeld, declutterLabels,
 } = window.__orreryMapTest;
 
 // =========================================================================
@@ -1263,7 +1379,8 @@ scene.fog = new THREE.FogExp2(0x03060f, FOG_DENSITY);
   scene.background = bgTex;
 }
 
-const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.5, 520);
+const DEFAULT_FOV = 46;       // vertical degrees; every preset and __orreryCam.setView pose is framed for it
+const camera = new THREE.PerspectiveCamera(DEFAULT_FOV, window.innerWidth / window.innerHeight, 0.5, 520);
 camera.position.set(67, 22, 84);
 
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -1427,7 +1544,7 @@ const vresidGroup = new THREE.Group();    // V0 rails + taps
 const coreGroup = new THREE.Group();      // spine, norm rings, L0 heart, crown
 const stageGroup = new THREE.Group();     // SwiGLU gate/up/down ribs
 const embedGroup = new THREE.Group();
-const tieGroup = new THREE.Group();       // tied embed<->LM-head arcs, mask plate, captions
+const tieGroup = new THREE.Group();       // tied embed<->LM-head ribbons, mask plate, captions
 const labelGroup = new THREE.Group();     // storey labels
 scene.add(floorGroup, headGroup, gqaGroup, ropeGroup, circuitGroup, vresidGroup, coreGroup, stageGroup, embedGroup, tieGroup, labelGroup);
 
@@ -2107,38 +2224,57 @@ const ribStage = new Float32Array(NUM_LAYERS * 3).fill(0.6);   // per-layer brig
 let ribStageMeasured = false;
 
 // =========================================================================
-// Tied embedding <-> LM head arcs, attention-mask plate, captions (structural)
+// Tied embedding <-> LM head ribbons, attention-mask plate, captions (structural)
 // =========================================================================
+// Two slim helical ribbons from the embedding base to the crown, half a turn each, riding in the gap between the
+// query heads and the neuron field. Cyan at the base, gold at the crown, faint along the body: one matrix, two
+// ends. They stay inside the stack's own silhouette from every side and draw a ring, not a chord, in plan views.
 const TIE_PHIS = [0.55, 0.55 + Math.PI];
+const TIE_SHAPE = { rBase: 14.0, rBody: Q_RADIUS + 1.8, rTop: 2.0, turns: 0.5 };
+const TIE_OPACITY = 0.62;
+const TIE_PHOTON_OPACITY = 0.8;
 const tieCurves = TIE_PHIS.map((phi) => {
   const pts = [];
-  for (let i = 0; i <= 12; i++) {
-    const t = i / 12;
-    const r = 16.5 * (1 - t) + 2.0 * t + 27.0 * Math.pow(Math.sin(Math.PI * t), 0.85);
-    pts.push(polar(r, EMBED_Y + (APEX_Y - EMBED_Y) * t, phi));
+  const sp = { r: 0, phi: 0 };
+  for (let i = 0; i <= 48; i++) {
+    const t = i / 48;
+    tieStrand(t, phi, TIE_SHAPE, sp);
+    pts.push(polar(sp.r, EMBED_Y + (APEX_Y - EMBED_Y) * t, sp.phi));
   }
   return new THREE.CatmullRomCurve3(pts);
 });
+const tieMat = new THREE.MeshBasicMaterial({
+  vertexColors: true, transparent: true, opacity: TIE_OPACITY, blending: THREE.AdditiveBlending, depthWrite: false,
+});
 const tiePickMeshes = [];
-for (const curve of tieCurves) {
-  const tube = new THREE.Mesh(
-    new THREE.TubeGeometry(curve, 96, 0.07, 6, false),
-    new THREE.MeshBasicMaterial({ color: 0xffc66b, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false })
-  );
-  tube.raycast = () => {};
-  tieGroup.add(tube);
-  const pickMat = new THREE.MeshBasicMaterial();
-  pickMat.visible = false;                         // never drawn; raycast target only
-  const pick = new THREE.Mesh(new THREE.TubeGeometry(curve, 48, 0.9, 5, false), pickMat);
-  pick.userData = { kind: 'TIE' };
-  tieGroup.add(pick);
-  tiePickMeshes.push(pick);
+{
+  const cBase = new THREE.Color(0x6fdcff), cTop = new THREE.Color(0xffc66b), c = new THREE.Color();
+  for (const curve of tieCurves) {
+    const geo = new THREE.TubeGeometry(curve, 160, 0.075, 5, false);
+    const uv = geo.attributes.uv;
+    const col = new Float32Array(uv.count * 3);
+    for (let i = 0; i < uv.count; i++) {
+      const t = uv.getX(i);                           // 0 at the base, 1 at the crown
+      c.copy(cBase).lerp(cTop, t).multiplyScalar(tieGlow(t));
+      col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    const tube = new THREE.Mesh(geo, tieMat);
+    tube.raycast = () => {};
+    tieGroup.add(tube);
+    const pickMat = new THREE.MeshBasicMaterial();
+    pickMat.visible = false;                         // never drawn; raycast target only
+    const pick = new THREE.Mesh(new THREE.TubeGeometry(curve, 64, 0.7, 5, false), pickMat);
+    pick.userData = { kind: 'TIE' };
+    tieGroup.add(pick);
+    tiePickMeshes.push(pick);
+  }
 }
-const N_TIE_PHOTONS = 20;
+const N_TIE_PHOTONS = 12;
 const tiePhotonGeo = new THREE.BufferGeometry();
 tiePhotonGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N_TIE_PHOTONS * 3), 3));
 const tiePhotons = new THREE.Points(tiePhotonGeo, new THREE.PointsMaterial({
-  size: 1.5, map: dotTex, alphaTest: 0.01, color: 0xffdc9e, transparent: true, opacity: 0.9,
+  size: 1.1, map: dotTex, alphaTest: 0.01, color: 0xffe9c4, transparent: true, opacity: TIE_PHOTON_OPACITY,
   blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
 }));
 tiePhotons.frustumCulled = false;
@@ -2181,25 +2317,44 @@ function makeMaskPlateTexture() {
 }
 const captionGroup = new THREE.Group();     // hidden in steep top/bottom views where captions would cover the mandala
 tieGroup.add(captionGroup);
-const maskPlate = new THREE.Sprite(new THREE.SpriteMaterial({ map: makeMaskPlateTexture(), transparent: true, depthWrite: false }));
-maskPlate.scale.set(6.4, 7.2, 1);
-polar(33.0, EMBED_Y + 7.5, TIE_PHIS[0] + 0.42, maskPlate.position);
+// Attention-mask plate: a tag of the base. It keeps one screen size (like the captions) and placeLabels() parks it
+// every frame beside the "token embedding" caption, on the camera's right at the caption's depth: below the base
+// from the side, never in front of the stack or a caption, and hidden with the captions in plan views.
+const MASK_PLATE_H = 0.084;                 // fraction-of-view units, as makeLabel's height
+const MASK_PLATE_GAP = 0.008;               // clear space between the caption and the plate, same units
+const maskPlate = new THREE.Sprite(new THREE.SpriteMaterial({ map: makeMaskPlateTexture(), transparent: true, depthWrite: false, sizeAttenuation: false }));
+maskPlate.scale.set(MASK_PLATE_H * 320 / 360, MASK_PLATE_H, 1);
 maskPlate.userData = { kind: 'MASK' };
-tieGroup.add(maskPlate);
+// Captions, the plate and the storey labels are annotations, not scene geometry: no depth test, and drawn after
+// everything else (renderOrder), so neither the additive point clouds nor a head in front punches holes in them.
+maskPlate.material.depthTest = false;
+maskPlate.renderOrder = 10;
+captionGroup.add(maskPlate);
+const capE = makeLabel('token embedding 32768 × 2048', { color: '#bdeeff', plate: true, height: 0.026 });
+capE.position.set(0, EMBED_Y - 3.8, 0);
+maskPlate.position.copy(capE.position);
 {
-  const capE = makeLabel('token embedding 32768 × 2048', { color: '#bdeeff', plate: true, height: 0.026 });
-  capE.position.set(0, EMBED_Y - 3.8, 0);
   const capL = makeLabel('final RMSNorm → LM head (tied) → logits', { color: '#ffe6b8', plate: true, height: 0.026 });
   capL.position.set(0, APEX_Y + 3.8, 0);
+  capE.material.depthTest = false;
+  capL.material.depthTest = false;
+  capE.renderOrder = 10;
+  capL.renderOrder = 10;
   captionGroup.add(capE, capL);
 }
 
-// Storey labels: repositioned every frame onto the left silhouette, outside the neuron field (which reaches
-// MLP_R_MAX) so no glow sits behind them, and on a backing plate.
-const LABEL_R = MLP_R_MAX + 2.6;
+// Storey labels: pinned every frame to the left silhouette of their own storey's head ring (the visible edge of
+// the stack), right edge on the ring, so the column stays attached to the storeys at every azimuth, elevation
+// and zoom. They are drawn over the scene (no depth test, last in order) on a backing plate, and placeLabels()
+// thins them wherever two would overprint (close or elevated views foreshorten the storey spacing).
+const LABEL_R = Q_RADIUS + 2.6;
+const LABEL_H = 0.023;         // makeLabel height of a storey label (fraction-of-view units)
 const layerLabels = [];
 for (let l = 0; l < NUM_LAYERS; l++) {
-  const sp = makeLabel(`L${l}`, { color: '#e6eefc', height: 0.023, weight: 700, plate: true });
+  const sp = makeLabel(`L${l}`, { color: '#e6eefc', height: LABEL_H, weight: 700, plate: true });
+  sp.center.set(1, 0.5);
+  sp.material.depthTest = false;
+  sp.renderOrder = 10;
   sp.position.set(-LABEL_R, layerY(l), 0);
   labelGroup.add(sp);
   layerLabels.push(sp);
@@ -2303,7 +2458,8 @@ async function initSnapshots(opts = {}) {
     if (!firstLoad && prevIds.length === nextIds.length && prevIds.every((id, i) => id === nextIds[i])) return;   // nothing new
 
     if (glide) { state.scrubT = glide.to; glide = null; }     // a glide in flight targets an old index: land it first
-    const pos = remapScrub(prevIds, nextIds, state.scrubT);
+    const pos = remapScrubPinned(prevIds, nextIds, state.scrubT, snapPin);
+    if (!pos.pinned) snapPin = null;                           // the pinned snapshot is gone from the index
     const added = ok.filter((e) => !prevIds.includes(e.id));
     state.index = ok;
     state.indexVersion++;
@@ -3822,14 +3978,20 @@ const tlScrubEl = document.getElementById('tl-scrub');
 function setScrub(t, forceRebuild = false) {
   const maxIdx = Math.max(0, state.index.length - 1);
   state.scrubT = Math.max(0, Math.min(maxIdx, t));
+  // every playhead move goes through here (drag, glide, playback, index reload): off the pinned snapshot = released
+  if (snapPin !== null) snapPin = keepPin(snapPin, state.index.map((e) => e.id), state.scrubT);
   const v = String(Math.round((state.scrubT / Math.max(1, maxIdx)) * 1000));
   if (tlScrubEl.value !== v) tlScrubEl.value = v;
   applyTimelinePosition(state.scrubT, forceRebuild);
 }
 let glide = null;   // { from, to, t0, dur }
+// Snapshot id held by __orreryCam.setSnapshot, or null. While set, an index reload keeps the playhead on it
+// instead of following a newer checkpoint. Any timeline action by the user (scrub, step, play) releases it.
+let snapPin = null;
 function glideTo(target) {
   if (!state.index.length) return;
   const to = Math.max(0, Math.min(state.index.length - 1, target));
+  snapPin = null;
   state.playing = false;
   updatePlayBtn();
   const dist = Math.abs(to - state.scrubT);
@@ -3844,11 +4006,13 @@ function glideTo(target) {
     if (!g) return;
     const tok = g.lo + ((mx - g.padL) / (g.w - g.padL - g.padR)) * (g.hi - g.lo);
     glide = null;
+    snapPin = null;
     setScrub(tokToScrub(tok));
   };
   cv.addEventListener('pointerdown', (e) => {
     tl.dragging = true; tl.moved = false; tl.downX = e.clientX;
     cv.setPointerCapture(e.pointerId);
+    snapPin = null;
     state.playing = false;
     updatePlayBtn();
   });
@@ -4039,6 +4203,8 @@ const inWindow = (l) => l >= state.lMin && l <= state.lMax;
 // Returns the frontmost interactive thing under the ray: { type, layer?, head?, kv?, ... } or null.
 function pick() {
   let hit;
+  // the mask plate is drawn over the scene, so it is also the first thing under the pointer
+  if (tieGroup.visible && captionGroup.visible && first(maskPlate)) return { type: 'MASK' };
   if (headGroup.visible) {
     if ((hit = first(qMesh)) && inWindow(Math.floor(hit.instanceId / NUM_Q))) return { type: 'Q', layer: Math.floor(hit.instanceId / NUM_Q), head: hit.instanceId % NUM_Q };
     if ((hit = first(kvMesh)) && inWindow(Math.floor(hit.instanceId / NUM_KV))) return { type: 'KV', layer: Math.floor(hit.instanceId / NUM_KV), head: hit.instanceId % NUM_KV };
@@ -4058,7 +4224,6 @@ function pick() {
     }
   }
   if (tieGroup.visible) {
-    if (first(maskPlate)) return { type: 'MASK' };
     if (raycaster.intersectObjects(tiePickMeshes, false).length) return { type: 'TIE' };
   }
   if (embedPointsObj && embedGroup.visible && (hit = first(embedPointsObj)) && embedCurrentData[hit.index]) return { type: 'EMBED', token: embedCurrentData[hit.index] };
@@ -4127,7 +4292,7 @@ function describeHover(pk, x, y) {
       break;
     case 'TIE':
       showTooltip(x, y, 'Tied embedding ↔ LM head',
-        'lm_head.weight is the same tensor as embed_tokens.weight<br>(32768 × 2048). The base and the crown are one matrix.', 'struct');
+        'lm_head.weight is the same tensor as embed_tokens.weight<br>(32768 × 2048): one matrix used at the input (base, cyan end) and at the output (crown, gold end).', 'struct');
       break;
     case 'MASK':
       showTooltip(x, y, 'Causal ∧ intra-document attention mask',
@@ -4282,6 +4447,7 @@ document.getElementById('rng-lmin').oninput = syncLayerRange;
 document.getElementById('rng-lmax').oninput = syncLayerRange;
 
 document.getElementById('tl-scrub').oninput = (e) => {
+  snapPin = null;
   state.playing = false;
   glide = null;
   updatePlayBtn();
@@ -4299,6 +4465,7 @@ function updatePlayBtn() {
 function togglePlay() {
   if (state.index.length < 2) return;
   glide = null;
+  snapPin = null;
   state.playing = !state.playing;
   if (state.playing && state.scrubT >= state.index.length - 1.02) state.scrubT = 0;
   updatePlayBtn();
@@ -4441,7 +4608,7 @@ const CAM_PRESETS = {
   overview:  { pos: [67, 22, 84], tgt: [0, 5, 0] },
   core:      { pos: [1.8, -17, 3.4], tgt: [0, 18, 0] },
   top:       { pos: [0.1, 98, 7], tgt: [0, 4, 0] },
-  embed:     { pos: [-18.7, -18.5, 31.9], tgt: [0, EMBED_Y, 0] },   // not behind the mask plate (it stands at azimuth 0.97 rad, r 33)
+  embed:     { pos: [-18.7, -18.5, 31.9], tgt: [0, EMBED_Y, 0] },   // base, its caption and the mask plate beside it
   elevation: { pos: [0, 5, 138], tgt: [0, 5, 0] },
   crown:     { pos: [15, APEX_Y + 7, 21], tgt: [0, APEX_Y - 5, 0] },
 };
@@ -4544,6 +4711,7 @@ window.addEventListener('resize', () => {
 const clock = new THREE.Clock();
 const _pt = new THREE.Vector3();
 const _right = new THREE.Vector3();
+const _cap = new THREE.Vector3();
 const _sph = new THREE.Spherical();
 const easeInOut = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
 
@@ -4698,36 +4866,74 @@ function animate() {
   renderer.render(scene, camera);
 }
 
-// storey labels ride the left silhouette just outside the neuron field, whatever the orbit angle
+// Per-frame placement of everything that follows the camera: storey labels on the left silhouette of their
+// storey, the mask plate beside the base caption, and the tied-weight ribbons' fade in plan views.
+const _anchor = { x: 0, z: 0 };
+const _labelY = new Array(NUM_LAYERS).fill(0);
+const _labelShow = new Array(NUM_LAYERS).fill(true);
+const _labelPrio = [-1, -1, 0, NUM_LAYERS - 1];      // selected, hovered, then the two ends
 function placeLabels() {
   camera.getWorldDirection(_pt);
   const steep = Math.abs(_pt.y) > 0.8;
+  const tieFade = tieViewFade(_pt.y);
+  tieMat.opacity = TIE_OPACITY * tieFade;
+  tiePhotons.material.opacity = TIE_PHOTON_OPACITY * tieFade;
   captionGroup.visible = !steep;
   labelGroup.visible = state.showLabels && !steep;
+  _right.setFromMatrixColumn(camera.matrixWorld, 0);
+  if (captionGroup.visible) {
+    // sizeAttenuation-off sprites are scale * view depth wide in world units: step right by half the caption,
+    // the gap and half the plate at the caption's own depth, so the two never overlap at any zoom or fov
+    const depth = Math.max(0, _pt.dot(_cap.copy(capE.position).sub(camera.position)));
+    const step = depth * (0.5 * capE.scale.x + MASK_PLATE_GAP + 0.5 * maskPlate.scale.x);
+    maskPlate.position.copy(capE.position).addScaledVector(_right, step);
+  }
   if (labelGroup.visible) {
-    _right.setFromMatrixColumn(camera.matrixWorld, 0);
-    _right.y = 0;
-    if (_right.lengthSq() > 1e-6) {
-      _right.normalize().multiplyScalar(-LABEL_R);
-      for (let l = 0; l < NUM_LAYERS; l++) layerLabels[l].position.set(_right.x, layerY(l), _right.z);
+    ringSilhouetteXZ(camera.position.x, camera.position.z, _right.x, _right.z, LABEL_R, _anchor);
+    // thin the column where storeys project closer together than one label is tall (NDC y; a sizeAttenuation-off
+    // sprite of height h spans h / tan(fov / 2) NDC units at any depth)
+    camera.updateMatrixWorld();
+    for (let l = 0; l < NUM_LAYERS; l++) {
+      layerLabels[l].position.set(_anchor.x, layerY(l), _anchor.z);
+      _cap.copy(layerLabels[l].position).project(camera);
+      _labelY[l] = _cap.z > -1 && _cap.z < 1 ? _cap.y : NaN;           // behind the camera / outside the depth range
     }
+    const sel = state.selected ? state.selected.layer : -1, hov = state.hover ? state.hover.layer : -1;
+    _labelPrio[0] = Number.isInteger(sel) ? sel : -1;
+    _labelPrio[1] = Number.isInteger(hov) ? hov : -1;
+    const gap = 1.08 * LABEL_H / Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+    declutterLabels(_labelY, gap, _labelPrio, _labelShow);
+    for (let l = 0; l < NUM_LAYERS; l++) layerLabels[l].visible = _labelShow[l];
   }
 }
 
 // =========================================================================
 // Automation hook for screenshot surveys: window.__orreryCam. Unused by the page itself. Every call is instant
 // (no easing), turns auto-orbit off where it moves the camera, and draws one frame before it returns.
-//   setView({ azimuthDeg, elevationDeg, distance, target:[x,y,z] })   orbit pose around target; azimuth 0 = +Z, 90 = +X
-//   setCamera({ position:[x,y,z], target:[x,y,z], fov })               free pose (e.g. inside the spine)
-//   getView() · bounds() · layerY(l) · presets · applyPreset(name)
+//   setView({ azimuthDeg, elevationDeg, distance, target:[x,y,z], fov })   orbit pose around target; azimuth 0 = +Z,
+//                                    90 = +X. An omitted (or unusable) fov means the page default (bounds().defaultFov),
+//                                    NOT the previous call's: a setView after a wide-angle setCamera is framed normally.
+//   setCamera({ position:[x,y,z], target:[x,y,z], fov })               free pose (e.g. inside the spine); an omitted
+//                                    fov keeps the current one
+//   getView() · bounds() · layerY(l) · presets · applyPreset(name)     applyPreset also restores the default fov
 //   select({ layer, head?, kind? 'Q'|'KV'|'LAYER' } | null) · clearSelection() · setLens(name | index)
+//                                    select / clearSelection / setLens / setChrome redraw without moving the camera
+//   snapshots()                      [{ id, label, global_tokens, kind }] in timeline order (the loaded snapshots)
+//   setSnapshot(id | index)          Promise: puts the timeline exactly on that snapshot (string = id, integer = index
+//                                    into snapshots()), with no morph or glide, stops playback, and holds it: a live
+//                                    poll that finds a newer checkpoint no longer moves the playhead (a timeline action
+//                                    by the user releases the hold). Resolves to { index, id, label, global_tokens, kind }
+//                                    once the snapshot is bound and a frame is drawn, or to false for an unknown reference.
+//                                    The camera is not touched: same pose, different token count.
 //   setChrome(false) hides every 2-D panel, toast, tooltip and the vignette for clean captures
 //   ready: Promise<boolean> — resolves once the first snapshot set is drawn (false if none could be loaded)
 // =========================================================================
 let resolveCamReady;
 const camReady = new Promise((r) => { resolveCamReady = r; });
-function renderOnce() {
-  controls.update();
+function renderOnce(moveCamera = true) {
+  // moveCamera false: redraw from the exact current pose. controls.update() re-derives the camera from its orbit
+  // state (clamps, queued damping), which may shift a pose that setCamera placed by hand.
+  if (moveCamera) controls.update();
   placeLabels();
   emph.primed = false;                 // emphasis jumps to its target instead of easing
   stepEmphasis(0);
@@ -4740,7 +4946,8 @@ function camStop() {
 }
 function camPlace(pos, tgt, fov) {
   camStop();
-  if (Number.isFinite(fov) && fov > 1 && fov < 170) { camera.fov = fov; camera.updateProjectionMatrix(); updateViewScale(); }
+  const f = resolveFov(fov, camera.fov);
+  if (f !== camera.fov) { camera.fov = f; camera.updateProjectionMatrix(); updateViewScale(); }
   const dist = pos.distanceTo(tgt);
   if (!(dist > 1e-4)) return false;
   // OrbitControls clamps the camera-target distance: widen its limits to the requested pose (hook-only)
@@ -4757,6 +4964,9 @@ function camPlace(pos, tgt, fov) {
   renderOnce();
   return true;
 }
+const snapInfo = (e) => ({
+  id: e.id, label: String(e.label ?? e.id), global_tokens: e.global_tokens, kind: typeof e.kind === 'string' ? e.kind : null,
+});
 const vec3Of = (a, d) => (Array.isArray(a) && a.length === 3 && a.every(Number.isFinite) ? new THREE.Vector3(a[0], a[1], a[2]) : d.clone());
 window.__orreryCam = {
   ready: camReady,
@@ -4773,8 +4983,14 @@ window.__orreryCam = {
     kvHeadRadius: KV_RADIUS, ropeBandRadius: [BAND_R0, BAND_R1], qHeadRadius: Q_RADIUS,
     neuronFieldRadius: [MLP_R_MIN, MLP_R_MAX],
     stackRadius: MLP_R_MAX,                // outer radius of the storeys
-    labelRadius: LABEL_R,
-    outerRadius: 37,                       // tied-weight arcs and the mask plate reach about this far
+    labelRadius: LABEL_R,                  // storey labels: right edge on this ring, at its left silhouette
+    tieRadius: TIE_SHAPE.rBody,            // tied-weight ribbons ride here (rBase at the base, rTop at the crown)
+    outerRadius: MLP_R_MAX + 1,            // the storeys' neuron field ends just inside this (it was 37 while the
+                                           // tied-weight arcs and a world-space mask plate stood outside the stack).
+                                           // Not a hard bound: the screen-sized captions and mask plate, and stray
+                                           // embedding-cloud points, can reach past it. Frame shots by height
+                                           // (embedY .. crownY plus captions), not by this radius alone.
+    defaultFov: DEFAULT_FOV,               // what setView / applyPreset use when no fov is given
     cameraNear: camera.near, cameraFar: camera.far,
     minDistance: controls.minDistance, maxDistance: controls.maxDistance,
   }),
@@ -4794,12 +5010,12 @@ window.__orreryCam = {
     const dist = Number.isFinite(v.distance) && v.distance > 0 ? v.distance : cur.distance;
     const tgt = vec3Of(v.target, controls.target);
     const pos = new THREE.Vector3(Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)).multiplyScalar(dist).add(tgt);
-    return camPlace(pos, tgt, v.fov);
+    return camPlace(pos, tgt, resolveFov(v.fov, DEFAULT_FOV));
   },
   setCamera: (c = {}) => camPlace(vec3Of(c.position, camera.position), vec3Of(c.target, controls.target), c.fov),
   applyPreset: (name) => {
     const p = Object.prototype.hasOwnProperty.call(CAM_PRESETS, name) ? CAM_PRESETS[name] : null;
-    return p ? camPlace(new THREE.Vector3(...p.pos), new THREE.Vector3(...p.tgt)) : false;
+    return p ? camPlace(new THREE.Vector3(...p.pos), new THREE.Vector3(...p.tgt), DEFAULT_FOV) : false;
   },
   select: (s) => {
     if (!state.index.length) return false;
@@ -4812,25 +5028,45 @@ window.__orreryCam = {
     if (kind !== 'LAYER' && (!Number.isInteger(head) || head < 0 || head >= (kind === 'KV' ? NUM_KV : NUM_Q))) return false;
     setHover(null);
     selectTarget(kind === 'LAYER' ? { kind, layer } : { kind, layer, head }, false);
-    renderOnce();
+    renderOnce(false);
     return true;
   },
   clearSelection: () => {
     setHover(null);
     if (state.selected) selectTarget(null, false);
-    renderOnce();
+    renderOnce(false);
   },
   setLens: (name) => {
     const names = ['plasticity', 'energy', 'cos', 'depth'];
     const i = typeof name === 'number' ? name : names.indexOf(String(name).toLowerCase());
     const ok = setLens(i);
-    if (ok) renderOnce();
+    if (ok) renderOnce(false);
     return ok;
+  },
+  snapshots: () => state.index.map(snapInfo),
+  setSnapshot: async (ref) => {
+    const i = resolveSnapshotRef(ref, state.index.map((e) => e.id));
+    if (i < 0) return false;
+    const entry = state.index[i];
+    glide = null;
+    state.playing = false;
+    updatePlayBtn();
+    snapPin = entry.id;
+    setScrub(i, false);                  // an integer position: morph fraction 0, this snapshot's own data
+    renderOnce(false);
+    // one more frame through the page's own loop (texture uploads, per-frame placement); a hidden tab has no
+    // animation frames, so do not wait for one for ever
+    await new Promise((r) => { const t = setTimeout(r, 300); requestAnimationFrame(() => { clearTimeout(t); r(); }); });
+    // by id: an index reload during the wait replaces the entry objects but keeps a pinned snapshot in place
+    const at = snapshotHeld(state.index.map((e) => e.id), state.scrubT, snapPin, entry.id);
+    if (at < 0) return false;                                  // displaced meanwhile (user action, snapshot gone)
+    renderOnce(false);
+    return { index: at, ...snapInfo(state.index[at]) };
   },
   setChrome: (on) => {
     document.body.classList.toggle('chrome-off', !on);
     if (!on) { toggleArch(false); hideTooltip(); }
-    renderOnce();
+    renderOnce(false);
   },
 };
 

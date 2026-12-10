@@ -62,7 +62,7 @@ def test_node_unit_tests_pass() -> None:
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # An exit code of 0 with nothing run would also look green: require real, fully passing tests.
-    assert counts.get("tests", 0) >= 15, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 27, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 
@@ -127,8 +127,16 @@ def test_automation_hook_is_exposed() -> None:
     assert "window.__orreryCam = {" in module
     body = module[module.index("window.__orreryCam = {"):]
     for name in ("ready", "presets", "layerY", "bounds", "getView", "setView", "setCamera", "applyPreset",
-                 "select", "clearSelection", "setLens", "setChrome"):
+                 "select", "clearSelection", "setLens", "snapshots", "setSnapshot", "setChrome"):
         assert re.search(rf"^\s{{2}}{name}\b", body, re.M), f"__orreryCam.{name} is missing"
+    bounds = body[body.index("bounds:"):body.index("getView:")]
+    for key in ("stackRadius", "labelRadius", "tieRadius", "outerRadius", "defaultFov"):
+        assert re.search(rf"^\s{{4}}{key}:", bounds, re.M), f"__orreryCam.bounds().{key} is missing"
+    # the hook comment documents the fov rule: setView without fov means the default, not the previous call's
+    doc = module[module.index("// Automation hook for screenshot surveys"):module.index("let resolveCamReady")]
+    assert "bounds().defaultFov" in doc and "NOT the previous call's" in doc, doc
+    assert "without moving the camera" in doc, doc
+    assert "snapshots()" in doc and "setSnapshot(id | index)" in doc, doc
 
 
 def _mlp_dict_keys_from_source() -> set[str]:

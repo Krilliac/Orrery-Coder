@@ -463,3 +463,291 @@ test('half-float decode table', () => {
   P.decodeHalfInto(new Uint16Array([0x3C00, 0xC000, 0x7C00]), out, T);
   assert.deepEqual(Array.from(out), [1, -2, 0, 9]);
 });
+
+// ---- view geometry: camera-hook fov, storey-label anchor, tied-weight ribbons ---------------------------
+
+test('resolveFov: an omitted or unusable fov falls back, a usable one is kept', () => {
+  assert.equal(P.resolveFov(undefined, 46), 46);
+  assert.equal(P.resolveFov(null, 46), 46);
+  assert.equal(P.resolveFov(NaN, 46), 46);
+  assert.equal(P.resolveFov('80', 46), 46);
+  assert.equal(P.resolveFov(0, 46), 46);
+  assert.equal(P.resolveFov(1, 46), 46);
+  assert.equal(P.resolveFov(170, 46), 46);
+  assert.equal(P.resolveFov(Infinity, 46), 46);
+  assert.equal(P.resolveFov(80, 46), 80);
+  assert.equal(P.resolveFov(12.5, 46), 12.5);
+});
+
+test('the camera hook: setView and applyPreset restore the default fov, setCamera keeps the current one', () => {
+  const m = moduleBlock();
+  assert.match(m, /const DEFAULT_FOV = 46;/);
+  assert.match(m, /new THREE\.PerspectiveCamera\(DEFAULT_FOV,/);
+  const hook = m.slice(m.indexOf('window.__orreryCam = {'));
+  assert.match(hook, /return camPlace\(pos, tgt, resolveFov\(v\.fov, DEFAULT_FOV\)\);/);
+  assert.match(hook, /setCamera: \(c = \{\}\) => camPlace\([^\n]*, c\.fov\),/);
+  assert.match(hook, /camPlace\(new THREE\.Vector3\(\.\.\.p\.pos\), new THREE\.Vector3\(\.\.\.p\.tgt\), DEFAULT_FOV\)/);
+  assert.match(hook, /defaultFov: DEFAULT_FOV/);
+  // camPlace resolves against the current fov, so only an explicit, usable setCamera fov changes it
+  assert.match(m, /const f = resolveFov\(fov, camera\.fov\);/);
+  // setLens (and the other redraw-only calls) must not run the orbit controls, which can shift a hand-placed pose
+  const lens = hook.slice(hook.indexOf('  setLens:'), hook.indexOf('  setChrome:'));
+  assert.match(lens, /renderOnce\(false\)/);
+  assert.doesNotMatch(lens, /renderOnce\(\)|camPlace|controls\./);
+  assert.match(m, /function renderOnce\(moveCamera = true\) \{[\s\S]{0,400}?if \(moveCamera\) controls\.update\(\);/);
+});
+
+test('ringSilhouetteXZ: the label anchor is the tangent point on the camera\'s left, at every azimuth', () => {
+  const R = 13;
+  for (const D of [30, 46, 96, 210]) {
+    for (let az = 0; az < 360; az += 15) {
+      const a = (az * Math.PI) / 180;
+      const cam = { x: D * Math.sin(a), z: D * Math.cos(a) };           // azimuth 0 = +Z, 90 = +X (hook convention)
+      const right = { x: Math.cos(a), z: -Math.sin(a) };                // camera right when it looks at the axis
+      const p = P.ringSilhouetteXZ(cam.x, cam.z, right.x, right.z, R);
+      assert.ok(Math.abs(Math.hypot(p.x, p.z) - R) < 1e-9, 'anchor lies on the ring');
+      // tangent: the sight line camera -> anchor is perpendicular to the ring radius at the anchor
+      assert.ok(Math.abs((p.x - cam.x) * p.x + (p.z - cam.z) * p.z) < 1e-6, `tangent at az ${az}, D ${D}`);
+      assert.ok(p.x * right.x + p.z * right.z < 0, `on the camera's left at az ${az}`);
+      // it is the silhouette: no ring point projects further left (smaller right-coordinate / depth)
+      const fwd = { x: -Math.sin(a), z: -Math.cos(a) };
+      const screenX = (q) => ((q.x - cam.x) * right.x + (q.z - cam.z) * right.z) / ((q.x - cam.x) * fwd.x + (q.z - cam.z) * fwd.z);
+      const sx = screenX(p);
+      for (let k = 0; k < 72; k++) {
+        const q = { x: R * Math.cos(k * Math.PI / 36), z: R * Math.sin(k * Math.PI / 36) };
+        assert.ok(screenX(q) >= sx - 1e-9, `ring point ${k} is left of the anchor at az ${az}, D ${D}`);
+      }
+    }
+  }
+  // the anchor does not depend on the length of the right vector, and reuses the out object
+  const out = { x: 0, z: 0 };
+  assert.equal(P.ringSilhouetteXZ(0, 96, 5, 0, R, out), out);
+  assert.deepEqual(plain(out), plain(P.ringSilhouetteXZ(0, 96, 1, 0, R)));
+  assert.ok(out.x < 0);
+});
+
+test('ringSilhouetteXZ: a camera inside the ring or on the axis still gets a finite anchor away from itself', () => {
+  const R = 13;
+  for (const [cx, cz] of [[0, 0], [0, 0.3], [5, -2], [0, 13], [9.2, 9.2], [0, 14]]) {
+    const p = P.ringSilhouetteXZ(cx, cz, 1, 0, R);
+    assert.ok(Number.isFinite(p.x) && Number.isFinite(p.z));
+    assert.ok(Math.abs(Math.hypot(p.x, p.z) - R) < 1e-9);
+    assert.ok(Math.hypot(p.x - cx, p.z - cz) > 0.5 * R, `anchor too close to a camera at ${cx},${cz}`);
+  }
+  assert.deepEqual(plain(P.ringSilhouetteXZ(0, 0, 1, 0, R)), { x: -R, z: 0 });
+  // degenerate right vector (camera looking straight down): still finite
+  const d = P.ringSilhouetteXZ(0, 50, 0, 0, R);
+  assert.ok(Number.isFinite(d.x) && Number.isFinite(d.z));
+});
+
+test('tieStrand: the ribbons leave the base, hug the stack and close on the crown', () => {
+  const m = moduleBlock().match(/const TIE_SHAPE = \{ rBase: ([\d.]+), rBody: Q_RADIUS \+ ([\d.]+), rTop: ([\d.]+), turns: ([\d.]+) \};/);
+  assert.ok(m, 'module must define TIE_SHAPE');
+  const qR = Number(moduleBlock().match(/const Q_RADIUS = ([\d.]+);/)[1]);
+  const mlpMin = Number(moduleBlock().match(/const MLP_R_MIN = ([\d.]+);/)[1]);
+  const cfg = { rBase: Number(m[1]), rBody: qR + Number(m[2]), rTop: Number(m[3]), turns: Number(m[4]) };
+  assert.ok(cfg.rBody > qR && cfg.rBody < mlpMin, 'the body rides between the query heads and the neuron field');
+  assert.ok(cfg.rBase <= mlpMin, 'compact: the ribbons never leave the stack silhouette');
+  assert.ok(Math.abs(P.tieStrand(0, 0.55, cfg).r - cfg.rBase) < 1e-9);
+  assert.ok(Math.abs(P.tieStrand(1, 0.55, cfg).r - cfg.rTop) < 1e-9);
+  assert.ok(Math.abs(P.tieStrand(0.5, 0.55, cfg).r - cfg.rBody) < 1e-9);
+  assert.ok(Math.abs(P.tieStrand(0, 0.55, cfg).phi - 0.55) < 1e-12);
+  assert.ok(Math.abs(P.tieStrand(1, 0.55, cfg).phi - (0.55 + cfg.turns * 2 * Math.PI)) < 1e-12);
+  let prev = null;
+  for (let i = 0; i <= 200; i++) {
+    const s = P.tieStrand(i / 200, 0, cfg);
+    assert.ok(s.r <= Math.max(cfg.rBase, cfg.rBody) + 1e-9 && s.r >= cfg.rTop - 1e-9, `radius out of range at ${i}`);
+    if (prev) assert.ok(Math.abs(s.r - prev.r) < 0.6 && s.phi > prev.phi, `strand jumps at ${i}`);
+    prev = { r: s.r, phi: s.phi };
+  }
+  // out-of-range t is clamped, and the out object is reused
+  const out = { r: 0, phi: 0 };
+  assert.equal(P.tieStrand(-3, 0, cfg, out), out);
+  assert.ok(Math.abs(out.r - cfg.rBase) < 1e-9);
+  assert.ok(Math.abs(P.tieStrand(7, 0, cfg).r - cfg.rTop) < 1e-9);
+});
+
+test('tieGlow and tieViewFade: bright ends, faint body, faded (not gone) in plan views', () => {
+  assert.ok(Math.abs(P.tieGlow(0) - 1) < 1e-9 && Math.abs(P.tieGlow(1) - 1) < 1e-9);
+  assert.ok(P.tieGlow(0.5) < 0.6 && P.tieGlow(0.5) > 0.2);
+  for (let i = 0; i <= 20; i++) assert.ok(P.tieGlow(i / 20) > 0 && P.tieGlow(i / 20) <= 1);
+  assert.equal(P.tieViewFade(0), 1);
+  assert.equal(P.tieViewFade(0.5), 1);                 // elevation 30 degrees: untouched
+  assert.equal(P.tieViewFade(-0.5), 1);
+  assert.ok(Math.abs(P.tieViewFade(1) - 0.3) < 1e-9);  // straight down
+  assert.ok(Math.abs(P.tieViewFade(-1) - 0.3) < 1e-9); // straight up
+  assert.ok(Math.abs(P.tieViewFade(Math.sin(89 * Math.PI / 180)) - 0.3) < 1e-9);
+  let prev = 1;
+  for (let y = 0; y <= 1.0001; y += 0.02) { const f = P.tieViewFade(y); assert.ok(f <= prev + 1e-12 && f >= 0.3 - 1e-9); prev = f; }
+  assert.equal(P.tieViewFade(NaN), 1);
+});
+
+test('scene wiring: labels pinned to the storey silhouette, mask plate parked beside the base caption', () => {
+  const m = moduleBlock();
+  // labels: right edge on the head ring's left silhouette, inside the neuron field's inner radius
+  const lr = m.match(/const LABEL_R = Q_RADIUS \+ ([\d.]+);/);
+  assert.ok(lr, 'LABEL_R must hang off the query-head radius, not the neuron field');
+  const qR = Number(m.match(/const Q_RADIUS = ([\d.]+);/)[1]);
+  assert.ok(qR + Number(lr[1]) < Number(m.match(/const MLP_R_MIN = ([\d.]+);/)[1]));
+  assert.match(m, /sp\.center\.set\(1, 0\.5\);/);
+  const place = m.slice(m.indexOf('function placeLabels()'), m.indexOf('// Automation hook for screenshot surveys'));
+  assert.match(place, /ringSilhouetteXZ\(camera\.position\.x, camera\.position\.z, _right\.x, _right\.z, LABEL_R, _anchor\)/);
+  assert.match(place, /labelGroup\.visible = state\.showLabels && !steep;/);
+  assert.match(place, /captionGroup\.visible = !steep;/);
+  assert.match(place, /maskPlate\.position\.copy\(capE\.position\)\.addScaledVector\(_right, step\)/);
+  assert.match(place, /tieMat\.opacity = TIE_OPACITY \* tieFade;/);
+  // the plate is no longer a free-standing world-space board beside the stack
+  assert.doesNotMatch(m, /polar\(33\.0,/);
+  assert.match(m, /captionGroup\.add\(maskPlate\);/);
+  assert.match(m, /sizeAttenuation: false \}\)\);\r?\nmaskPlate\.scale/);
+  // hidden with the captions in plan views, so it must not be hoverable there
+  assert.match(m, /if \(tieGroup\.visible && captionGroup\.visible && first\(maskPlate\)\) return \{ type: 'MASK' \};/);
+  // annotations are not depth-tested: geometry in front must not punch holes in the caption, plate or labels
+  for (const who of ['maskPlate', 'capE', 'capL', 'sp']) {
+    assert.match(m, new RegExp(`\\b${who}\\.material\\.depthTest = false;\\r?\\n\\s*(?:capL\\.material\\.depthTest = false;\\r?\\n\\s*)?(?:capE|${who})\\.renderOrder = 10;`), `${who} must be drawn on top`);
+  }
+  // the column is thinned through the pure helper, selected / hovered storey first, then the two ends
+  assert.match(place, /declutterLabels\(_labelY, gap, _labelPrio, _labelShow\);/);
+  assert.match(m, /const _labelPrio = \[-1, -1, 0, NUM_LAYERS - 1\];/);
+  // the tie keeps its meaning in the tooltip and the architecture legend
+  assert.match(m, /lm_head\.weight is the same tensor as embed_tokens\.weight<br>\(32768 × 2048\)/);
+  assert.match(html, /the same 32768 × 2048 weights are used at the input and at the output/);
+  // bounds(): nothing stands outside the neuron field any more
+  assert.match(m, /outerRadius: MLP_R_MAX \+ 1,/);
+});
+
+// ---- camera hook: snapshot selection ----------------------------------------------------------------------
+
+test('resolveSnapshotRef: integers are timeline indices, strings are ids, everything else is unknown', () => {
+  const ids = ['s100', 's200', '7', 's300'];
+  assert.equal(P.resolveSnapshotRef(0, ids), 0);
+  assert.equal(P.resolveSnapshotRef(3, ids), 3);
+  assert.equal(P.resolveSnapshotRef('s200', ids), 1);
+  assert.equal(P.resolveSnapshotRef('7', ids), 2);          // a numeric string is an id, not index 7
+  assert.equal(P.resolveSnapshotRef('1', ids), -1);
+  for (const bad of [4, -1, 1.5, NaN, Infinity, 'nope', '', null, undefined, {}, [], true]) {
+    assert.equal(P.resolveSnapshotRef(bad, ids), -1, `accepted ${String(bad)}`);
+  }
+  assert.equal(P.resolveSnapshotRef(0, []), -1);
+  assert.equal(P.resolveSnapshotRef(0, null), -1);
+});
+
+test('remapScrubPinned: a pinned snapshot is held when a newer checkpoint arrives, and released when it is gone', () => {
+  const prev = ['a', 'b', 'c'];
+  const next = ['a', 'b', 'c', 'd'];
+  // unpinned, on the newest: follows (the behaviour the pin exists to stop)
+  assert.deepEqual(plain(P.remapScrubPinned(prev, next, 2, null)), { t: 3, follow: true, pinned: false });
+  // pinned on the newest: stays on it
+  assert.deepEqual(plain(P.remapScrubPinned(prev, next, 2, 'c')), { t: 2, follow: false, pinned: true });
+  // pinned on an older one whose index shifts
+  assert.deepEqual(plain(P.remapScrubPinned(prev, ['x', 'a', 'b', 'c'], 0, 'a')), { t: 1, follow: false, pinned: true });
+  // the pin wins over a stale scrub position
+  assert.deepEqual(plain(P.remapScrubPinned(prev, next, 0.4, 'b')), { t: 1, follow: false, pinned: true });
+  // pinned id dropped from the index: falls back to remapScrub and reports the pin as gone
+  const gone = plain(P.remapScrubPinned(prev, ['a', 'c', 'd'], 1, 'b'));
+  assert.equal(gone.pinned, false);
+  assert.deepEqual({ t: gone.t, follow: gone.follow }, plain(P.remapScrub(prev, ['a', 'c', 'd'], 1)));
+  assert.equal(P.remapScrubPinned(prev, next, 1, undefined).pinned, false);
+});
+
+test('the camera hook: snapshots() and setSnapshot() are wired to the pin, without morph or playback', () => {
+  const m = moduleBlock();
+  const hook = m.slice(m.indexOf('window.__orreryCam = {'));
+  assert.match(hook, /^  snapshots: \(\) => state\.index\.map\(snapInfo\),$/m);
+  assert.match(m, /const snapInfo = \(e\) => \(\{\s*id: e\.id, label: String\(e\.label \?\? e\.id\), global_tokens: e\.global_tokens, kind: /);
+  const body = hook.slice(hook.indexOf('  setSnapshot:'), hook.indexOf('  setChrome:'));
+  assert.match(body, /resolveSnapshotRef\(ref, state\.index\.map\(\(e\) => e\.id\)\)/);
+  assert.match(body, /if \(i < 0\) return false;/);
+  assert.match(body, /glide = null;\s*state\.playing = false;\s*updatePlayBtn\(\);\s*snapPin = entry\.id;\s*setScrub\(i, false\);/);
+  assert.doesNotMatch(body, /glideTo|camPlace|controls\.|renderOnce\(\)/);     // no easing, camera untouched
+  // the index reload honours the pin; every user timeline action releases it
+  assert.match(m, /const pos = remapScrubPinned\(prevIds, nextIds, state\.scrubT, snapPin\);\r?\n\s*if \(!pos\.pinned\) snapPin = null;/);
+  // every playhead move goes through setScrub, which keeps the pin only on the pinned snapshot (keepPin)
+  const scrub = m.slice(m.indexOf('function setScrub('), m.indexOf('let glide = null;'));
+  assert.match(scrub, /if \(snapPin !== null\) snapPin = keepPin\(snapPin, state\.index\.map\(\(e\) => e\.id\), state\.scrubT\);/);
+  // the post-wait verdict is by id (an index reload replaces the entry objects)
+  assert.match(body, /const at = snapshotHeld\(state\.index\.map\(\(e\) => e\.id\), state\.scrubT, snapPin, entry\.id\);\s*if \(at < 0\) return false;/);
+  assert.match(body, /return \{ index: at, \.\.\.snapInfo\(state\.index\[at\]\) \};/);
+  assert.doesNotMatch(body, /!== entry\b|indexOf\(entry\)/);
+  assert.doesNotMatch(m, /\bremapScrub\(/, 'the module must go through remapScrubPinned');
+});
+
+test('keepPin: the hold survives only while the playhead is exactly on the pinned snapshot', () => {
+  const ids = ['a', 'b', 'c', 'd'];
+  assert.equal(P.keepPin('c', ids, 2), 'c');                 // setSnapshot itself, or an index reload landing on it
+  assert.equal(P.keepPin('c', ids, 2.0000001), 'c');
+  assert.equal(P.keepPin('c', ids, 2.01), null);             // first frame of a drag, glide or playback step
+  assert.equal(P.keepPin('c', ids, 1.99), null);
+  assert.equal(P.keepPin('c', ids, 3), null);                // dragged to another snapshot
+  assert.equal(P.keepPin('c', ids, 0), null);
+  assert.equal(P.keepPin('gone', ids, 2), null);             // the pinned snapshot left the index
+  assert.equal(P.keepPin(null, ids, 2), null);
+  assert.equal(P.keepPin('c', null, 2), null);
+  assert.equal(P.keepPin('c', ids, NaN), null);
+  // a drag away then an index reload: the released pin no longer pulls the playhead back
+  const afterDrag = P.keepPin('c', ids, 0.4);
+  assert.deepEqual(plain(P.remapScrubPinned(ids, [...ids, 'e'], 0.4, afterDrag)), { t: 0.4, follow: false, pinned: false });
+  // no drag: the same reload keeps the playhead on the pinned snapshot
+  assert.deepEqual(plain(P.remapScrubPinned(ids, [...ids, 'e'], 2, P.keepPin('c', ids, 2))), { t: 2, follow: false, pinned: true });
+});
+
+test('snapshotHeld: setSnapshot succeeds by id, also across an index reload, and fails when displaced', () => {
+  const ids = ['a', 'b', 'c'];
+  assert.equal(P.snapshotHeld(ids, 1, 'b', 'b'), 1);
+  // index reloaded during the wait (fresh entry objects, a newer checkpoint appended, one prepended): still held
+  assert.equal(P.snapshotHeld([...ids, 'd'], 1, 'b', 'b'), 1);
+  assert.equal(P.snapshotHeld(['x', ...ids], 2, 'b', 'b'), 2);
+  assert.equal(P.snapshotHeld(ids, 2, 'c', 'c'), 2);         // the newest, with nothing newer
+  // displaced: pin released or re-pointed, playhead moved, snapshot gone
+  assert.equal(P.snapshotHeld(ids, 1, null, 'b'), -1);
+  assert.equal(P.snapshotHeld(ids, 1, 'c', 'b'), -1);
+  assert.equal(P.snapshotHeld(ids, 1.4, 'b', 'b'), -1);
+  assert.equal(P.snapshotHeld(ids, 2, 'b', 'b'), -1);
+  assert.equal(P.snapshotHeld(['a', 'c'], 1, 'b', 'b'), -1);
+  assert.equal(P.snapshotHeld(ids, 1, undefined, undefined), -1);
+  assert.equal(P.snapshotHeld(null, 1, 'b', 'b'), -1);
+});
+
+test('declutterLabels: no two shown labels overprint, priorities and the ends are kept', () => {
+  const overlaps = (ys, show, gap) => {
+    const on = ys.map((y, i) => [y, i]).filter(([, i]) => show[i]).sort((a, b) => a[0] - b[0]);
+    return on.some(([y], k) => k > 0 && y - on[k - 1][0] < gap - 1e-12);
+  };
+  // roomy column: everything is shown
+  const roomy = Array.from({ length: 20 }, (_, i) => i * 3);
+  assert.deepEqual(plain(P.declutterLabels(roomy, 2, [-1, -1, 0, 19])), new Array(20).fill(true));
+  // spacing just under one label: every 2nd label, both ends kept
+  const tight = Array.from({ length: 20 }, (_, i) => i * 1.2);
+  let show = plain(P.declutterLabels(tight, 2, [-1, -1, 0, 19]));
+  assert.ok(show[0] && show[19] && !overlaps(tight, show, 2));
+  assert.ok(show.filter(Boolean).length >= 9, `thinned too far: ${show.filter(Boolean).length}`);
+  // very tight: every 4th or so, ends still kept
+  const vtight = Array.from({ length: 20 }, (_, i) => i * 0.55);
+  show = plain(P.declutterLabels(vtight, 2, [-1, -1, 0, 19]));
+  assert.ok(show[0] && show[19] && !overlaps(vtight, show, 2));
+  assert.ok(show.filter(Boolean).length >= 4);
+  // the selected and the hovered storey are always among the shown ones, even next to an end
+  show = plain(P.declutterLabels(tight, 2, [7, 18, 0, 19]));
+  assert.ok(show[7] && show[18] && show[0] && !overlaps(tight, show, 2));
+  assert.equal(show[19], false, 'L19 gives way to the hovered L18 beside it');
+  show = plain(P.declutterLabels(tight, 2, [1, -1, 0, 19]));
+  assert.ok(show[1] && !show[0] && show[19]);
+  // foreshortened perspective column (spacing shrinks down the column, as in a close elevated view)
+  const persp = []; let y = 0;
+  for (let i = 0; i < 20; i++) { persp.push(y); y += 0.4 + 0.25 * i; }
+  show = plain(P.declutterLabels(persp, 2, [-1, -1, 0, 19]));
+  assert.ok(show[0] && show[19] && !overlaps(persp, show, 2));
+  assert.ok(show.slice(10).filter(Boolean).length > show.slice(0, 10).filter(Boolean).length, 'the roomy end keeps more labels');
+  // descending ys (screen y grows upward or downward: either way) and non-finite entries
+  const desc = tight.map((v) => -v);
+  show = plain(P.declutterLabels(desc, 2, [-1, -1, 0, 19]));
+  assert.ok(show[0] && show[19] && !overlaps(desc, show, 2));
+  const holes = roomy.slice(); holes[0] = NaN; holes[5] = Infinity;
+  show = plain(P.declutterLabels(holes, 2, [-1, -1, 0, 19]));
+  assert.ok(!show[0] && !show[5] && show[1] && show[19]);
+  // bad priorities and a bad gap are ignored; the out array is reused
+  const out = new Array(20).fill(true);
+  assert.equal(P.declutterLabels(roomy, NaN, [99, -3, 1.5, null], out), out);
+  assert.deepEqual(plain(out), new Array(20).fill(true));
+  assert.deepEqual(plain(P.declutterLabels([], 2, [0])), []);
+});
