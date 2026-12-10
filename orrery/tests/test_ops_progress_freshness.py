@@ -324,3 +324,51 @@ def test_dashboard_local_mode_is_left_alone() -> None:
     assert {k: m[k] for k in before} == before
     m = srv.merge_cloud_into_metrics(dict(before), {"configured": False, "active": False}, coordinator_running=False)
     assert m["mode"] == "local_2gpu" and m["eta_15b_h"] == 3.0
+
+
+def test_a_relaunched_job_replaying_earlier_steps_is_running_not_stale(tmp_path: Path, monkeypatch) -> None:
+    _mod, bridge, jobs, clock = _bridge(tmp_path, monkeypatch, "relaunch")
+    jobs.lines = [_step_line(s) for s in range(1, 401)]
+    assert bridge.poll_once()["progress_status"] == "running"
+
+    # Two hours later a second job resumes from the checkpoint at step 300 and logs steps the first job
+    # already logged. Those rows were first seen two hours ago, but for ANOTHER job.
+    clock.tick(7200)
+    cfg = json.loads(bridge.config_path.read_text(encoding="utf-8"))
+    cfg["job_id"] = "job-test-2"
+    bridge.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    last_adv = None
+    for newest in (301, 302, 350, 400, 401):
+        jobs.lines = [_step_line(s) for s in range(301, newest + 1)]
+        t = clock.tick(12)
+        st = bridge.poll_once()
+        assert st["job_id"] == "job-test-2"
+        assert st["progress_status"] == "running", (newest, st["progress_status_reason"])
+        assert st["progress_age_s"] == 0 and st["last_step_advanced_at"] == t, newest
+        assert st["progress_step"] == HANDOFF_STEP + newest
+        assert last_adv != st["last_step_advanced_at"]
+        last_adv = st["last_step_advanced_at"]
+    # the replayed rows now belong to the job that last logged them, with the time it logged them
+    rows = [json.loads(ln) for ln in bridge.metrics_path.read_text(encoding="utf-8").splitlines()]
+    by_step = {r["step"]: r for r in rows if r["event"] == "train"}
+    assert by_step[HANDOFF_STEP + 300]["job_id"] == "job-test-1"
+    assert by_step[HANDOFF_STEP + 350]["job_id"] == "job-test-2"
+    assert by_step[HANDOFF_STEP + 350]["time_utc"] > by_step[HANDOFF_STEP + 300]["time_utc"]
+    # and a re-poll of the same job does not restamp its own rows
+    before = by_step[HANDOFF_STEP + 350]["time_utc"]
+    clock.tick(12)
+    bridge.poll_once()
+    rows = [json.loads(ln) for ln in bridge.metrics_path.read_text(encoding="utf-8").splitlines()]
+    assert {r["step"]: r for r in rows if r["event"] == "train"}[HANDOFF_STEP + 350]["time_utc"] == before
+
+
+def test_backend_stale_threshold_is_configurable(tmp_path: Path, monkeypatch) -> None:
+    _mod, bridge, jobs, clock = _bridge(tmp_path, monkeypatch, "backend_cfg", backend_stale_seconds=600, progress_stale_seconds=900)
+    jobs.lines = [_step_line(1)]
+    st = bridge.poll_once()
+    assert st["backend_stale_after_s"] == 600 and st["progress_stale_after_s"] == 900
+    jobs.fail = ConnectionError("down")
+    clock.tick(300)
+    assert bridge.poll_once()["progress_status"] == "running"   # 300 s without an answer, limit 600 s
+    clock.tick(400)
+    assert bridge.poll_once()["progress_status"] == "unknown"

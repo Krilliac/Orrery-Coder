@@ -353,3 +353,66 @@ def test_snapshot_identity_status_reads_old_metas_without_rewriting_them(tmp_pat
     assert ext.snapshot_identity_of_doc({"kind": "hf_cloud", "step": 13200})["status"] == "incomplete"
     assert ext.snapshot_identity_of_doc({"kind": "hf_cloud", "identity": found["hf_step_0013400"]["identity"]})["status"] == "bound"
     assert ext.snapshot_identity_of_doc({"kind": "export", "step": 1})["status"] == "local"
+
+
+def test_leftovers_of_a_killed_pull_are_removed_before_the_disk_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = FakeHub([{"latest.json": _pointer(800), _state_path(800): _weights(800)}])
+    mod, bridge, pulled = _make_bridge(tmp_path, monkeypatch, hub, "leftovers")
+    # A pull that was killed mid-download, and an extraction that was killed before its state file was removed.
+    stale_incoming = bridge.ckpt_dir / "_incoming" / "weights" / "state" / "step_000700" / "training_state.pt"
+    stale_incoming.parent.mkdir(parents=True)
+    stale_incoming.write_bytes(b"half a download")
+    orphan = bridge.ckpt_dir / "hf_step_0013300" / "state" / "step_000700" / "training_state.pt"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_bytes(b"left by a killed extraction")
+    (bridge.ckpt_dir / "hf_step_0013300" / "meta.json").write_text(json.dumps({"id": "hf_step_0013300", "cloud_step": 700}), encoding="utf-8")
+    kept = bridge.ckpt_dir / "hf_step_0013100" / "model.safetensors"   # a kept export is not a leftover
+    kept.parent.mkdir(parents=True)
+    kept.write_bytes(b"export")
+
+    seen_at_gate: list[bool] = []
+
+    def _gate(_p):
+        seen_at_gate.append(stale_incoming.exists() or orphan.exists())
+        return types.SimpleNamespace(total=1 << 40, used=0, free=1 << 20)   # nearly full: the pull is skipped
+
+    monkeypatch.setattr(mod.shutil, "disk_usage", _gate)
+    bridge._pull_snapshot_worker(prefer_safetensors=False)
+    assert seen_at_gate == [False], "the leftovers must be gone before free space is measured"
+    assert "free disk" in str(bridge._last_snapshot_pull_msg)
+    assert not (bridge.ckpt_dir / "_incoming").exists() and not orphan.exists()
+    assert kept.is_file() and (bridge.ckpt_dir / "hf_step_0013300" / "meta.json").is_file()
+
+    # A bridge that starts up finds them too.
+    stale_incoming.parent.mkdir(parents=True)
+    stale_incoming.write_bytes(b"x")
+    orphan.write_bytes(b"x")
+    mod.HFCloudBridge(tmp_path, start_poller=False)
+    assert not (bridge.ckpt_dir / "_incoming").exists() and not orphan.exists() and kept.is_file()
+
+
+def test_failed_pulls_back_off_longer_each_time_and_reset_on_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = FakeHub([{"latest.json": _pointer(800), _state_path(800): b"wrong bytes"}], lfs_metadata=False)
+    mod, bridge, pulled = _make_bridge(tmp_path, monkeypatch, hub, "backoff")
+    assert [mod.pull_backoff_seconds(n) for n in (1, 2, 3, 4, 5, 6, 50)] == [600, 1200, 2400, 4800, 7200, 7200, 7200]
+    assert mod.pull_backoff_seconds(0) == 0
+
+    wall = [1_000_000.0]
+    monkeypatch.setattr(mod.time, "time", lambda: wall[0])
+    waits = []
+    for n in (1, 2, 3):
+        bridge._pull_snapshot_worker(prefer_safetensors=False)      # each try downloads the file, then rejects it
+        assert bridge._pull_failures == n
+        waits.append(bridge._pull_retry_after_ts - wall[0])
+        assert bridge.auto_pull_allowed() is False
+        assert f"auto-retry in {int(waits[-1] // 60)} min" in bridge._last_snapshot_pull_msg
+        wall[0] = bridge._pull_retry_after_ts - 1
+        assert bridge.auto_pull_allowed() is False
+        wall[0] += 2
+        assert bridge.auto_pull_allowed() is True
+    assert waits == [600, 1200, 2400]
+    assert len([1 for name, _rev in hub.downloads if name == _state_path(800)]) == 3
+
+    hub.commits[0][1][_state_path(800)] = _weights(800)
+    bridge._pull_snapshot_worker(prefer_safetensors=False)
+    assert pulled.bundles and bridge._pull_failures == 0 and bridge.auto_pull_allowed() is True

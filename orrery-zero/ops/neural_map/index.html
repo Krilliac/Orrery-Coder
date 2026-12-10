@@ -833,7 +833,7 @@
 
   // ---- artifact identity ---------------------------------------------------------
   // Plain text (callers escape it). An HF cloud snapshot is "bound" when the bridge recorded the Hub commit and
-  // the SHA-256 of the weight file it read; snapshots pulled before that say "identity incomplete". Checkpoints
+  // the SHA-256 of the weight file it read; snapshots pulled before that say "unverified source". Checkpoints
   // read from the run directory were never downloaded and get no note.
   const IDENTITY_FIELDS = ['hub_revision', 'weight_sha256', 'step'];
   function identityText(entry) {
@@ -846,10 +846,11 @@
       return { status: 'bound', short: `rev ${rev.slice(0, 8)}`, long: `bound to Hub revision ${rev.slice(0, 12)} · weights sha256 ${sha.slice(0, 12)}` };
     }
     const missing = (Array.isArray(id.missing) ? id.missing : []).filter((f) => IDENTITY_FIELDS.includes(f));
+    // plain sentence first, field names after
     return {
       status: 'incomplete',
-      short: 'identity incomplete',
-      long: `identity incomplete: ${missing.length ? 'no ' + missing.join(', ') + ' recorded' : 'pulled before the Hub revision and weight hash were recorded'}`,
+      short: 'unverified source',
+      long: `pulled before the Hub revision and weight hash were recorded${missing.length ? ` (missing: ${missing.join(', ')})` : ''}`,
     };
   }
 
@@ -949,7 +950,18 @@
         title: `${shortText(gpu.name, 80) || 'main GPU'} · util ${util === null ? DASH : Math.round(util) + '%'} · ${temp === null ? DASH : Math.round(temp) + '°C'} · VRAM ${mem === null ? DASH : (mem / 1024).toFixed(1) + 'G'}${memT === null ? '' : ' of ' + (memT / 1024).toFixed(1) + 'G'}`,
       };
     }
-    return { isCloud, tokens, speed, loss, a, b, speedTok };
+    // Cloud numbers that are not current are named in words (the bridge's progress_status; absent on older servers).
+    let progressNote = '';
+    if (isCloud) {
+      if (cr.backend_ok === false) progressNote = 'no backend';
+      else if (cr.progress_status === 'stale' || cr.progress_status === 'stopped') progressNote = cr.progress_status;
+    }
+    if (progressNote) {
+      const why = shortText(cr.progress_status_reason, 160).replace(/[<>]/g, '');
+      speed.text += ` · ${progressNote}`;
+      speed.title += ` · not current: ${why || progressNote}`;
+    }
+    return { isCloud, tokens, speed, loss, a, b, speedTok, progressNote };
   }
 
   // Neuron radius wobble amplitude. Only a fresh gradient norm of the local run drives it; in HF-cloud mode the
@@ -3002,7 +3014,8 @@ function circuitFilter(c, sel) {
 function updateCircuits(jA, jB, frac) {
   const ref = frac < 0.5 ? jA : jB;
   const sel = state.selected;
-  const key = `${ref.id}|${state.lMin}|${state.lMax}|${state.formingOnly}|${state.circPct}|${sel ? sel.kind + sel.layer + ':' + (sel.head ?? '') : ''}`;
+  // (the growing view of an older-format snapshot depends on the previous snapshot's JSON being loaded)
+  const key = `${ref.id}|${state.formingOnly && prevSnapshotOf(ref).json ? 1 : 0}|${state.lMin}|${state.lMax}|${state.formingOnly}|${state.circPct}|${sel ? sel.kind + sel.layer + ':' + (sel.head ?? '') : ''}`;
   if (key === circuitKey) return;
   circuitKey = key;
 
@@ -3714,7 +3727,7 @@ function circuitRow(c, maxS, withDelta, target) {
 function renderInspector(snap) {
   if (!snap) return;
   const sel = state.selected;
-  const key = `${snap.id}|${sel ? sel.kind + ':' + sel.layer + ':' + (sel.head ?? '') : 'global'}|${state.formingOnly}`;
+  const key = `${snap.id}|${sel ? sel.kind + ':' + sel.layer + ':' + (sel.head ?? '') : 'global'}|${state.formingOnly}|${prevSnapshotOf(snap).json ? 1 : 0}`;
   if (key === inspectorKey) {
     if (valChartObj) valChartObj.draw(-1);      // playhead marker moves while morphing
     return;

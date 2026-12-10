@@ -58,7 +58,19 @@ ROOT_WEIGHTS = "model.safetensors"
 # or a compile pause is well inside five minutes). Override per relay with ``progress_stale_seconds``.
 PROGRESS_STALE_S = 300.0
 # With no successful backend answer for this long the job's state is "unknown" (polls are 12-45 s apart).
+# Override per relay with ``backend_stale_seconds``.
 BACKEND_STALE_S = 120.0
+# Automatic snapshot pulls wait this long after a failed pull, doubling per consecutive failure up to the cap
+# (a failed pull can have downloaded a multi-GiB training state first).
+PULL_BACKOFF_BASE_S = 600.0
+PULL_BACKOFF_MAX_S = 7200.0
+
+
+def pull_backoff_seconds(consecutive_failures: int) -> float:
+    """Wait before the next automatic pull: 10 min after the first failure, doubling, capped at 2 h; 0 for none."""
+    if consecutive_failures <= 0:
+        return 0.0
+    return min(PULL_BACKOFF_MAX_S, PULL_BACKOFF_BASE_S * (2.0 ** min(consecutive_failures - 1, 16)))
 _HEX40_RE = re.compile(r"[0-9a-f]{40}")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -372,11 +384,14 @@ class HFCloudBridge:
         self._last_extracted_cloud_step: int = -1
         self._last_failed_pull_step: int = -1
         self._last_failed_pull_ts: float = 0.0
+        self._pull_failures: int = 0            # consecutive failed pulls (pull thread writes, poll thread reads)
+        self._pull_retry_after_ts: float = 0.0  # wall time before which no automatic pull is started
         self._last_snapshot_pull_msg: str | None = None
         # The bridge's clock (aware UTC). Read on the poll thread and by get_status(); tests replace it.
         self._clock = lambda: dt.datetime.now(dt.timezone.utc)
 
         self._load_cached_status()
+        self._remove_pull_leftovers()
         if start_poller:
             threading.Thread(target=self._poll_loop, daemon=True).start()
 
@@ -397,6 +412,44 @@ class HFCloudBridge:
                         self._last_extracted_cloud_step = cs
                 except Exception:
                     pass
+
+    def _remove_pull_leftovers(self) -> None:
+        """Delete what a killed pull or a killed extraction left behind (bridge start, and before each pull).
+
+        ``checkpoints/_incoming`` is the staging folder of a pull, and a ``*.pt`` under ``hf_step_*`` is a full
+        training state that is only kept while the extractor reads it. Both are several GiB; left in place
+        they can keep the free-disk gate closed for good. Exported ``model.safetensors`` files and every
+        ``meta.json`` stay. Only called when no pull of this bridge is running.
+        """
+        if not self.ckpt_dir.is_dir():
+            return
+        shutil.rmtree(self.ckpt_dir / "_incoming", ignore_errors=True)
+        for snap in self.ckpt_dir.glob("hf_step_*"):
+            if not snap.is_dir():
+                continue
+            for orphan in snap.rglob("*.pt"):
+                try:
+                    orphan.unlink()
+                except OSError:
+                    pass
+
+    def auto_pull_allowed(self) -> bool:
+        """False while the back-off after a failed pull is running (a manual pull is not held back)."""
+        return time.time() >= self._pull_retry_after_ts
+
+    def _note_pull_failure(self, cloud_step: int, message: str) -> None:
+        """Record a failed pull and push the next automatic one out (pull thread)."""
+        now = time.time()
+        if cloud_step > 0:
+            self._last_failed_pull_step = cloud_step
+        self._last_failed_pull_ts = now
+        self._pull_failures += 1
+        wait = pull_backoff_seconds(self._pull_failures)
+        self._pull_retry_after_ts = now + wait
+        self._last_snapshot_pull_msg = (
+            f"{message}; auto-retry in {int(wait // 60)} min (failure {self._pull_failures} in a row)"
+        )
+        print(f"[hf-cloud-bridge] snapshot pull failed: {self._last_snapshot_pull_msg}", file=sys.stderr, flush=True)
 
     def read_config(self) -> dict[str, Any] | None:
         if not self.config_path.is_file():
@@ -585,11 +638,18 @@ class HFCloudBridge:
             # it may describe the device and the last upload, but nothing in it is stamped as seen now.
             backend_ok = bool(job_id) and api_error is None
             if backend_ok:
+                # A stored first-seen time is reused only for a row of THIS job. A relaunched job that replays
+                # steps an earlier job already logged is seeing them for the first time now.
+                def _first_seen(stored: dict[str, Any] | None) -> str:
+                    if stored and str(stored.get("job_id") or "") == job_id and stored.get("time_utc"):
+                        return str(stored["time_utc"])
+                    return ts_now
+
                 for r in parsed["trains"]:
-                    r["time_utc"] = train_by_step.get(r["step"], {}).get("time_utc") or ts_now
+                    r["time_utc"] = _first_seen(train_by_step.get(r["step"]))
                     train_by_step[int(r["step"])] = r
                 for e in parsed["evals"]:
-                    e["time_utc"] = eval_by_step.get(e["step"], {}).get("time_utc") or ts_now
+                    e["time_utc"] = _first_seen(eval_by_step.get(e["step"]))
                     eval_by_step[int(e["step"])] = e
                 if parsed["trains"] or parsed["evals"]:
                     self._save_persisted_metrics(train_by_step, eval_by_step)
@@ -702,7 +762,7 @@ class HFCloudBridge:
                 "last_eval_at": last_eval.get("time_utc"),
                 "last_eval_step": last_eval.get("step"),
                 "progress_stale_after_s": _positive_seconds(cfg.get("progress_stale_seconds"), PROGRESS_STALE_S),
-                "backend_stale_after_s": BACKEND_STALE_S,
+                "backend_stale_after_s": _positive_seconds(cfg.get("backend_stale_seconds"), BACKEND_STALE_S),
                 "handoff_tokens": handoff_tokens,
                 "handoff_step": handoff_step,
                 "cloud_tokens": cloud_tokens,
@@ -744,10 +804,8 @@ class HFCloudBridge:
             auto_pull = bool(cfg.get("auto_pull_neural_snapshots", True))
             if auto_pull and ckpt_repo and not self._pulling_snapshot:
                 rem_step = int((self._remote_latest or {}).get("step") or 0)
-                failed_recently = (rem_step == self._last_failed_pull_step) and (
-                    time.time() - self._last_failed_pull_ts < 600.0
-                )
-                if not failed_recently and rem_step > self._last_extracted_cloud_step and (
+                # after a failed pull the next automatic one waits 10 min, doubling to 2 h (pull_backoff_seconds)
+                if self.auto_pull_allowed() and rem_step > self._last_extracted_cloud_step and (
                     job_stage == "COMPLETED" or (rem_step - max(0, self._last_extracted_cloud_step)) >= 600
                 ):
                     self.pull_snapshot_async(prefer_safetensors=(job_stage == "COMPLETED"))
@@ -856,6 +914,11 @@ class HFCloudBridge:
         artifact (the pointer names it, or the Hub lists it with the SHA-256 the pointer records). The
         downloaded file is hashed and checked before the snapshot is labelled; anything that does not add up
         is rejected and leaves no snapshot behind. Runs on the pull thread (one at a time, ``_pulling_snapshot``).
+
+        With the current publisher the root branches never fire: its pointer always names the training state
+        (``state/step_NNNNNN/training_state.pt``), whose hash an exported safetensors file cannot share, so
+        every pull downloads that state (about 6 GiB) and ``prefer_safetensors`` has no effect. Using the
+        end-of-burst export would need the publisher to bind it to a step (its release receipt); not built.
         """
         temp_dl_path: Path | None = None
         incoming: Path | None = None
@@ -870,6 +933,7 @@ class HFCloudBridge:
             if ext_script is None:
                 self._last_snapshot_pull_msg = "Skipped pull: neural_map/extractor.py not found"
                 return
+            self._remove_pull_leftovers()  # before measuring: a killed pull must not keep this gate closed
             du = shutil.disk_usage(str(self.run_dir.anchor or self.run_dir))
             if du.free < 18 * (1024 ** 3):
                 self._last_snapshot_pull_msg = f"Skipped pull: free disk {du.free / (1024**3):.1f} GiB < 18 GiB"
@@ -1007,7 +1071,7 @@ class HFCloudBridge:
                 # The eval is the newest one at or before this checkpoint, not a measurement of these weights.
                 "eval_step": le.get("step"),
                 "weight_file": weight_file,
-                "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "timestamp_utc": self._clock().isoformat(),
                 "identity_status": "bound",
                 "hub_revision": revision,
                 "weight_repo_path": repo_path,
@@ -1036,17 +1100,14 @@ class HFCloudBridge:
             )
             if r.returncode == 0:
                 self._last_extracted_cloud_step = max(self._last_extracted_cloud_step, cloud_step)
+                self._pull_failures = 0
+                self._pull_retry_after_ts = 0.0
                 self._last_snapshot_pull_msg = f"Extracted 3D Neural Map snapshot {global_tokens / 1e9:.3f}B · HF (s{global_step})"
             else:
-                self._last_failed_pull_step = cloud_step
-                self._last_failed_pull_ts = time.time()
-                self._last_snapshot_pull_msg = scrub_secrets(f"Extractor rc={r.returncode}: {(r.stderr or r.stdout)[-180:]}")
+                self._note_pull_failure(cloud_step, scrub_secrets(f"Extractor rc={r.returncode}: {(r.stderr or r.stdout)[-180:]}"))
         except Exception as exc:
-            if cloud_step > 0:
-                self._last_failed_pull_step = cloud_step
-                self._last_failed_pull_ts = time.time()
             what = "Rejected pull" if isinstance(exc, SnapshotIdentityError) else f"Pull failed: {type(exc).__name__}"
-            self._last_snapshot_pull_msg = scrub_secrets(f"{what}: {exc}")[:260]
+            self._note_pull_failure(cloud_step, scrub_secrets(f"{what}: {exc}")[:260])
         finally:
             if incoming is not None:
                 shutil.rmtree(incoming, ignore_errors=True)

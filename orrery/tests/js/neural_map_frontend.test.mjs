@@ -760,7 +760,7 @@ test('identityText: bound only with a commit sha and a weight hash; old HF snaps
   assert.equal(bound.status, 'bound');
   assert.match(bound.long, /revision cccccccccccc/);
   assert.match(bound.long, /sha256 dddddddddddd/);
-  assert.doesNotMatch(bound.short + bound.long, /incomplete/);
+  assert.doesNotMatch(bound.short + bound.long, /incomplete|unverified/);
 
   // an index written before the binding existed has no identity field at all
   for (const old of [
@@ -773,11 +773,12 @@ test('identityText: bound only with a commit sha and a weight hash; old HF snaps
   ]) {
     const t = P.identityText(old);
     assert.equal(t.status, 'incomplete', JSON.stringify(old));
-    assert.equal(t.short, 'identity incomplete');
-    assert.match(t.long, /^identity incomplete/);
+    assert.equal(t.short, 'unverified source');
+    assert.match(t.long, /^pulled before the Hub revision and weight hash were recorded/);
     assert.doesNotMatch(t.long, /[<>]/);
   }
-  assert.match(P.identityText({ kind: 'hf_cloud', identity: { status: 'incomplete', missing: ['hub_revision', '<b>'] } }).long, /hub_revision/);
+  assert.equal(P.identityText({ kind: 'hf_cloud', identity: { status: 'incomplete', missing: ['hub_revision', '<b>'] } }).long,
+    'pulled before the Hub revision and weight hash were recorded (missing: hub_revision)');
 
   // checkpoints read from the run directory were never downloaded: nothing to say
   for (const local of [{ kind: 'export' }, { kind: 'live_pt', identity: { status: 'local' } }, null, undefined, 'x']) {
@@ -898,4 +899,30 @@ test('the module takes circuit deltas from the pure helpers, with no zero defaul
   assert.doesNotMatch(m, /prevCircMap/);
   assert.doesNotMatch(m, /c\.ds > 0\.0005/);
   assert.doesNotMatch(pureBlock(), /if \(!isNum\(c\.ds\)\) c\.ds = 0;/);
+});
+
+// ---- the HUD says when the cloud numbers are not current ---------------------------------------------
+test('hudStrings: a stale, stopped or unreachable cloud job is named in words', () => {
+  const cloud = (over) => ({ mode: 'hf_cloud', step: 13426, cloud_relay: { active: true, recent_tok_s: 50000, ...over } });
+  const fresh = P.hudStrings(cloud({ progress_status: 'running', backend_ok: true }));
+  assert.equal(fresh.speed.text, 's13426 · 50.0k/s');
+  assert.equal(fresh.progressNote, '');
+  // an older server sends no status: nothing is claimed either way
+  assert.equal(P.hudStrings(cloud({})).speed.text, 's13426 · 50.0k/s');
+
+  const stale = P.hudStrings(cloud({ progress_status: 'stale', progress_status_reason: 'the job is RUNNING but no step advanced for 720 s', backend_ok: true }));
+  assert.equal(stale.speed.text, 's13426 · 50.0k/s · stale');
+  assert.equal(stale.progressNote, 'stale');
+  assert.match(stale.speed.title, /not current: the job is RUNNING but no step advanced for 720 s$/);
+
+  assert.equal(P.hudStrings(cloud({ progress_status: 'stopped' })).speed.text, 's13426 · 50.0k/s · stopped');
+  const down = P.hudStrings(cloud({ progress_status: 'unknown', backend_ok: false, progress_status_reason: '<b>x</b>' }));
+  assert.equal(down.speed.text, 's13426 · 50.0k/s · no backend');
+  assert.doesNotMatch(down.speed.title, /[<>]/);
+  // local mode never gets the note
+  assert.equal(P.hudStrings({ mode: 'local_2gpu', step: 5, cloud_relay: { active: false, progress_status: 'stale' } }).progressNote, '');
+});
+
+test('the circuit rebuild key notices when the previous snapshot finishes loading', () => {
+  assert.match(moduleBlock(), /const key = `\$\{ref\.id\}\|[^`]*prevSnapshotOf\(ref\)\.json \? 1 : 0/);
 });

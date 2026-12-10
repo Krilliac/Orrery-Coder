@@ -89,7 +89,12 @@ status file left by an earlier session cannot look live:
 | `running` | the job reports a live stage and its step advanced within `progress_stale_after_s` (300 s; `progress_stale_seconds` in `active_relay.json` overrides it) |
 | `stale` | the job reports a live stage, but no step advance was observed for longer than that |
 | `stopped` | the last backend answer gave a terminal stage (`COMPLETED`, `ERROR`, `CANCELED`, ...) |
-| `unknown` | no job is connected, the backend has not answered for `backend_stale_after_s` (120 s), or a live job has not shown its first step yet |
+| `unknown` | no job is connected, the backend has not answered for `backend_stale_after_s` (120 s; `backend_stale_seconds` overrides it), or a live job has not shown its first step yet |
+
+Basis for the 300 s limit: in the cloud log of this run the median gap between consecutive step lines is
+5.1 s and the largest, at eval steps, is 21 s (measured 2026-12-10), so a healthy job never comes near it.
+A step counts as first seen per job: when a relaunched job replays steps an earlier job already logged,
+they are stamped with the time the new job logged them.
 
 `progress_status_reason` says which rule applied, `progress_age_s` and `backend_age_s` are the two ages
 in seconds, and `backend_ok` is false as soon as the latest poll failed (`api_error` holds the error).
@@ -105,7 +110,8 @@ On the page: the line under *Last Update* reads "Step advanced 20s ago", "No new
 "Job stopped · last step ..." or "HF backend failing · last OK 3m ago", and its tooltip lists all five
 clocks; the HF Cloud pill gains "· STALE" or "· NO BACKEND"; the ETA chips read "paused" with the
 reason in their tooltip; a throughput figure that is not from a running job carries "· sample 12m ago".
-The local 2-GPU mode is unchanged (its `last_train_utc` is the trainer's own record time).
+The local 2-GPU mode is unchanged (its `last_train_utc` is the trainer's own record time). The Neural
+Cathedral HUD appends "· stale", "· stopped" or "· no backend" to its step / speed cell in cloud mode.
 
 <img alt="Loss and held-out val_bpb chart in Relay range: a short blue local-loss segment before a dashed hand-off line at 2.224 B tokens and step 12,600, eleven green cloud val_bpb points on the right axis between about 0.70 and 0.94, and the gold cloud training loss with its EMA around 1.25 to 1.35 at the right." src="media/command_center_loss_chart.jpg" width="880">
 
@@ -135,6 +141,10 @@ A pull is one bundle bound to one immutable Hub revision (`_pull_snapshot_worker
 2. The weights are the file `latest.json` names (`path`). The root `model.safetensors` is used only
    when it is that same artifact: the pointer names it, or the Hub lists it with the SHA-256 the
    pointer records. A pointer without a `path` is refused. The step always comes from the pointer.
+   With the current publisher this root case never applies: its pointer always names the training
+   state (`state/step_NNNNNN/training_state.pt`), and an exported safetensors file cannot share that
+   hash, so every pull downloads the state (about 6 GiB). Tying the end-of-burst export to a step would
+   need the publisher's release receipt; that is not built.
 3. The download is staged, hashed, and checked against the pointer's `sha256` / `size_bytes` and the
    Hub's LFS hash. A mismatch is rejected ("Rejected pull: ..." in the card) and leaves no snapshot.
 
@@ -151,8 +161,16 @@ A pull is one bundle bound to one immutable Hub revision (`_pull_snapshot_worker
 | `identity_status` | `bound` |
 
 Checkpoints pulled before this binding existed have none of these fields. They are not rewritten; the
-extractor reports them as `identity: incomplete` (§2.6) and the Neural Cathedral says "identity
-incomplete" in the timeline label and tick tooltip.
+extractor reports them as `identity: incomplete` (§2.6) and the Neural Cathedral says "unverified
+source" in the timeline label, with "pulled before the Hub revision and weight hash were recorded" in
+the tick tooltip.
+
+A failed automatic pull is not retried at once: the next one waits 10 minutes, doubling per consecutive
+failure up to 2 hours, and the wait is reset by a successful pull (`pull_backoff_seconds`; the card and
+the server's stderr say "auto-retry in N min"). *Sync HF → 3D Map* is not held back. At bridge start and
+before each pull, a leftover `checkpoints/_incoming` folder and any training state (`*.pt`) still lying
+under `hf_step_*` from a killed pull or extraction are deleted, so they cannot keep the 18 GiB
+free-disk check failing.
 
 #### Model architecture panel
 
