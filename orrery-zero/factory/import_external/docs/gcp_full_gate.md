@@ -110,6 +110,30 @@ bucket, real bundle and real v4 index (section 5 has what it does not prove):
 * `merge`: `merge.DONE`, family published to `family/`; rerun after `merge.DONE`: `merge.rerun`, no recompute.
 * The family equals a local `merge-shards` over the same 7 task outputs (computed on Windows): 125 files, all byte-identical
   except `GATE-REPORT.json` (`phase_a_seconds_total` only).
+* Re-run after the batching, hardening and code-commit changes (bundle packed at the merged HEAD, `vm-count=1`, 2 inputs,
+  7 tasks): Phase A uploaded the tasks in two batched passes (one outputs call, one DONE call each), `vm/0.DONE`; a wiped-disk
+  restart restored and verified 7 of 7 tasks and recomputed none; `merge` produced a family equal to the local merge
+  (125 files, only `GATE-REPORT.json` differs) and removed a stale `merge.FAILED`. The stub bucket has no `rm` for the stale
+  `vm/0.FAILED` of that run (added to the stub afterwards); the real `gcloud storage rm` was exercised below.
+* Real `gcloud` against the bucket (tiny writes under `gate_dryrun/`, deleted afterwards, no VMs): `gcloud storage rsync -r
+  <local tree> gs://B/phase_a` keeps the `<task>/out/<file>` layout; `rsync -r gs://B/phase_a <local dir>` restores the same
+  layout; `ls "gs://B/phase_a/*/out/DONE"` lists the DONE objects and exits 1 when nothing matches; `rsync` of a missing source
+  exits 1; `cp - gs://...` writes a marker; `rm` of a missing object exits 1 (the script ignores it); `cp a b gs://.../dir/`
+  copies into the directory; `cp -r gs://.../out <dir>/` creates `<dir>/out/`. `cp -I` flattens everything into one destination
+  directory, so it cannot keep the per-task layout and the script uses `rsync` instead. `--exclude` is a regex over the local
+  path, which has `\` separators on Windows, so the script uses `.*DONE$` (no slash) and DONE was held back in that test.
+* Re-run after the batching, hardening and code-commit changes (bundle packed at the merged HEAD, `vm-count=1`, 2 inputs,
+  7 tasks): Phase A uploaded the tasks in two batched passes (one outputs call, one DONE call each), `vm/0.DONE`; a wiped-disk
+  restart restored and verified 7 of 7 tasks and recomputed none; `merge` produced a family equal to the local merge
+  (125 files, only `GATE-REPORT.json` differs) and removed a stale `merge.FAILED`. The stub bucket has no `rm` for the stale
+  `vm/0.FAILED` of that run (added to the stub afterwards); the real `gcloud storage rm` was exercised below.
+* Real `gcloud` against the bucket (tiny writes under `gate_dryrun/`, deleted afterwards, no VMs): `gcloud storage rsync -r
+  <local tree> gs://B/phase_a` keeps the `<task>/out/<file>` layout; `rsync -r gs://B/phase_a <local dir>` restores the same
+  layout; `ls "gs://B/phase_a/*/out/DONE"` lists the DONE objects and exits 1 when nothing matches; `rsync` of a missing source
+  exits 1; `cp - gs://...` writes a marker; `rm` of a missing object exits 1 (the script ignores it); `cp a b gs://.../dir/`
+  copies into the directory; `cp -r gs://.../out <dir>/` creates `<dir>/out/`. `cp -I` flattens everything into one destination
+  directory, so it cannot keep the per-task layout and the script uses `rsync` instead. `--exclude` is a regex over the local
+  path, which has `\` separators on Windows, so the script uses `.*DONE$` (no slash) and DONE was held back in that test.
 * Package pins on Linux: torch installed from the CPU index (`2.14.1+cpu` for the bundle's `2.14.1+cu130`), the rest `--no-deps`
   from the bundle's list; `triton-windows` and `nvidia-*` are skipped by the script. `fla-core`, `flash-linear-attention` and
   `torchao` install and import without triton (CPU); torchao prints "Failed to load ... .so" lines into the worker logs, harmless.
