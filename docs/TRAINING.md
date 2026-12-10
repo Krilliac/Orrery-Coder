@@ -318,6 +318,100 @@ step 1,866. Bursts 3 and 4 had not been submitted.
 > of under six hours. At the end of each shift it saves its progress to a private online store, and the
 > next shift checks that the saved file is intact and belongs to this exact run before continuing.
 
+### 5.4 Cloud→local hand-back
+
+Bringing the run back from the cloud to the local coordinator had two gaps:
+
+- The cloud state is a single-GPU `train_lm` state, not a coordinator state, so `--resume-state latest`
+  could not use it.
+- A weights-only `--resume <HF dir>` restarted the LR schedule at token 0, warmup included.
+
+A supervisor restart of the local coordinator could also quietly resume the step-12,600 hand-off state
+and drop the cloud tokens. Three pieces close all three problems.
+
+**1. The converter: `python -m orrery.handback_cloud_to_local`.** It writes a coordinator resume state
+that continues the local lineage with the cloud's weights:
+
+```text
+python -m orrery.handback_cloud_to_local --run-dir $ORRERY_RUN_DIR \
+    --cloud-state <.../state/step_NNNNNN/training_state.pt> \
+    --out-dir $ORRERY_RUN_DIR/runs/<new-run-id> --run-id <new-run-id> [--write-latest]
+# weights only, when no complete cloud training state is available:
+python -m orrery.handback_cloud_to_local --run-dir $ORRERY_RUN_DIR \
+    --cloud-hf-dir <cloud HF export> --cloud-tokens <cloud tokens trained> --out-dir <dir>
+```
+
+The parent is the local state that `cloud_relay/handoff_receipt.json` names. The converter checks that
+the parent's coordinator position equals the receipt's `global_tokens`. It never loads a whole state into
+memory: it reads the pickle headers and copies tensor records one at a time, so converting a 10 GB state
+needs about one tensor's worth of RAM. It writes the new state, `run.json` and the receipt.
+
+| Field of the new state | Value | Why |
+|---|---|---|
+| Model weights | The cloud's, byte for byte. On the HF path they are fused or unfused to match the local layout and cast to the local dtypes. | Names, shapes, dtypes and weight tying are checked against the parent; any difference refuses the conversion, and so do non-finite weights. |
+| Inner optimizer (Muon/NorMuon + AdamW moments) | **Carried** from the cloud when the parameter set, the groups, the per-parameter state shapes and the `optimizer_options` all match; otherwise **fresh**. `--inner-optimizer auto` (the default) decides; `carry` or `fresh` forces it. Param groups, SR streams and telemetry come from the parent. | The moments belong to the cloud weights being carried over, so they stay valid. An optimizer that does not match cannot be mapped safely. The HF path is always fresh. |
+| DiLoCo outer momentum | **Zeroed**. The outer error-feedback buffers are cleared, and the round anchor is dropped and rebuilt from the new weights at load. | The momentum points along the parent's local trajectory, which the cloud's model has left. |
+| `global_tokens_seen` | Hand-off global tokens + cloud tokens (the cloud state's `tokens_seen`). | This is the LR-schedule position and sets the FP8 decay switch point; the FP8 flag is recomputed. |
+| `step` / `tokens_seen` | Parent step + cloud steps / parent tokens + cloud tokens. | Step numbering keeps increasing. A cloud step is 262,144 tokens; a local step is 131,072. |
+| Coordinator `version` | Parent + 1. | A worker session opened against an older snapshot is not used for the new round. |
+| Data loader | The **parent's** cursor (local corpus), not the cloud's. | The cloud read another data family (`pretrain_v4_fim`, its own manifest), so its cursor means nothing locally. |
+| Run identity | New `run_id`; `parent` = the hand-off state; `save_reason` `cloud_handback`; file `milestone-cloud-handback.pt`. | The `milestone-` name keeps the checkpoint rotator from pruning it. |
+
+**Data position and repeat risk.** The local loader picks up where Main stopped at the hand-off. The
+cloud trained on its own staged family, with another manifest and document order; how its documents
+relate to the local corpus is not established (§5.1). Any of them that are also in the local corpus can
+come up again locally: at most the cloud-token count's worth, spread over the rest of the run. The receipt gives the estimated number of planned passes over the local
+corpus. If that number is above 1, the run repeats data anyway. Separately from the hand-back, the Node1
+worker never resumes its own loader: every launch starts its share of the data at cursor 0.
+
+**Receipt.** `handback_receipt.json`, next to the state, records:
+
+- the sources (paths, sizes, SHA-256);
+- the tokens and the step mapping;
+- the schedule position at resume (LR multiplier, phase, decay start, tokens remaining);
+- what was reset and why;
+- the data position and the repeat risk;
+- the output's SHA-256 and the checks that ran.
+
+**`--write-latest`** is off by default. With it on, `--out-dir` must be `<run_dir>/runs/<run-id>`. The
+converter backs up `latest.json` to `latest.json.pre-handback-<utc>.bak` and points it at the new
+state. The unchanged supervisor command (`--resume-state latest`) then resumes the cloud weights at the
+right position.
+
+**2. Schedule position: `--resume-global-tokens N`.** Use it with `--resume` (weights only) or
+`--resume-state`. The LR schedule continues at global token N:
+
+- The first resumed step runs at `schedule(N)`.
+- The WSD decay, the pre-decay milestone and the FP8→BF16 switch fall at their configured global tokens.
+- On a single-GPU run, `tokens_seen` moves to N and the step budget is recomputed.
+- On a DiLoCo coordinator, `global_tokens_seen` moves to N.
+- A DiLoCo worker refuses the flag, since it follows the coordinator's broadcast.
+- A coordinator state saved in the middle of a round is refused.
+
+The flag applies once per lineage. The state records that it was applied, so a supervisor restart that
+repeats the launch flags does not rewind the schedule.
+
+`--resume-rewarmup-steps K` is optional. It scales the LR by a linear ramp, 1/K up to K/K, over the first
+K resumed steps, and a restart keeps the same ramp.
+
+At every resume the trainer prints and logs, as event `resume_schedule`:
+
+- the role, the schedule kind, the position and where it came from;
+- the LR multiplier and the phase;
+- warmup end, decay start, total and tokens remaining;
+- the FP8 decay start.
+
+**3. Guard.** When the run directory has a `cloud_relay/handoff_receipt.json`, every resume checks its
+schedule position against the furthest *verified* cloud training. Two sources give that position:
+
+- the `burst_verified` rows of `chain_log.jsonl`, counted as hand-off global + cloud step × cloud tokens
+  per step;
+- `global_tokens` in the `meta.json` of mirrored checkpoints.
+
+If the cloud is ahead, the resume is refused with exit code 78, so `supervise_train` stops instead of
+looping. Hand back first, or pass `--ignore-cloud-ahead` to resume the older local state on purpose and
+discard the cloud tokens. An unreadable hand-off receipt also refuses.
+
 ---
 
 ## 6. Evaluation methodology

@@ -45,6 +45,7 @@ import inspect
 import json
 import math
 import os
+import pickle
 import platform
 import re
 import random
@@ -3225,6 +3226,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "(weights_only) format, so a state file cannot run code; still only resume from files you wrote.",
     )
     parser.add_argument(
+        "--resume-global-tokens",
+        type=int,
+        default=None,
+        metavar="N",
+        help="On a resume (--resume or --resume-state) of a --total-tokens run, continue the LR schedule (warmup, WSD "
+        "decay start, FP8->BF16 switch) at global token N instead of the position the state records (a weights-only "
+        "--resume records none and would restart the warmup at 0). A DiLoCo coordinator sets its global_tokens_seen "
+        "to N; any other single-rank run sets tokens_seen to N. Applied once per lineage: the saved states record it, "
+        "and a later resume with the same N (a supervisor restart) leaves the position alone. Not for DiLoCo workers "
+        "(they follow the coordinator) or a state saved mid DiLoCo round.",
+    )
+    parser.add_argument(
+        "--resume-rewarmup-steps",
+        type=int,
+        default=0,
+        metavar="K",
+        help="After a resume, ramp this process's learning rate linearly over K steps (multiplying the schedule value) "
+        "from the step it is first applied; meant for a resume with a fresh inner optimizer state (a weights-only or "
+        "converted resume). The ramp start is saved with the states, so a restart mid-ramp continues it. 0 (default): "
+        "no ramp, the first resumed step runs at the schedule value.",
+    )
+    parser.add_argument(
+        "--ignore-cloud-ahead",
+        action="store_true",
+        help="Resume even when <out>/cloud_relay records cloud training past the resume position (the cloud's training "
+        "after that point is then dropped). Default: refuse; hand the cloud state back first with "
+        "`python -m orrery.handback_cloud_to_local`.",
+    )
+    parser.add_argument(
         "--prune-parent-states",
         type=int,
         default=None,
@@ -3560,6 +3590,20 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"--rope-theta must be a finite value >= 100, got {args.rope_theta}")
     if getattr(args, "reinit_control_rows", False) and args.resume is None:
         problems.append("--reinit-control-rows requires --resume (fresh Stage 1 -> Stage 2 checkpoint handoff)")
+    rgt = getattr(args, "resume_global_tokens", None)
+    if rgt is not None:
+        if args.resume is None and args.resume_state is None:
+            problems.append("--resume-global-tokens needs a resume (--resume or --resume-state)")
+        if args.total_tokens is None:
+            problems.append("--resume-global-tokens needs --total-tokens (the schedule must be keyed on tokens)")
+        elif not (0 <= int(rgt) < int(args.total_tokens)):
+            problems.append(f"--resume-global-tokens must be in [0, --total-tokens), got {rgt}")
+        if getattr(args, "diloco_role", None) == "worker":
+            problems.append(
+                "--resume-global-tokens is for the coordinator: a DiLoCo worker takes the global token count from it"
+            )
+    if int(getattr(args, "resume_rewarmup_steps", 0) or 0) < 0:
+        problems.append(f"--resume-rewarmup-steps must be >= 0, got {args.resume_rewarmup_steps}")
     if not (0.0 < args.toks_collapse_frac <= 1.0):
         problems.append(f"--toks-collapse-frac must be in (0, 1], got {args.toks_collapse_frac}")
     at_least("--vocab-size", args.vocab_size, 1)
@@ -4238,6 +4282,94 @@ def _resolve_auto_resume(args: argparse.Namespace) -> None:
     args.resume_state = "latest"
 
 
+def _resume_override_pending(requested: int | None, saved_record: Any) -> bool:
+    """True when ``--resume-global-tokens`` must move the schedule position on this resume.
+
+    A state saved after the override carries ``extra["resume_global_tokens"] = {"tokens": N, ...}``; resuming it with
+    the same N (a supervisor restart that repeats the launch flags) must not rewind the position to N again.
+    """
+    if requested is None:
+        return False
+    return not (isinstance(saved_record, dict) and saved_record.get("tokens") == int(requested))
+
+
+def _refuse_if_cloud_ahead(args: argparse.Namespace, state_path: Path, resume_file: Path | None) -> None:
+    """Raise ``ValueError`` when the state root's cloud relay trained past the position this resume continues from.
+
+    Torch-free and cheap: reads the relay's JSON records and only the pickled header of the resume state (no tensors).
+    Silent with no ``cloud_relay/handoff_receipt.json`` (no cloud hand-off), so other runs are unaffected.
+    """
+    from orrery.handback_cloud_to_local import (
+        cloud_ahead_refusal,
+        cloud_relay_evidence,
+        read_state_header,
+        state_schedule_position,
+    )
+
+    root = Path(state_path).parent
+    evidence = cloud_relay_evidence(root)
+    if evidence is None or evidence["max_cloud_global_tokens"] is None:
+        return
+    requested = getattr(args, "resume_global_tokens", None)
+    if resume_file is not None:
+        try:
+            header = read_state_header(resume_file)
+        except (OSError, ValueError, pickle.UnpicklingError, EOFError) as exc:
+            raise ValueError(
+                f"{root / 'cloud_relay'} records cloud training after the hand-off, and the position of the resume state "
+                f"{resume_file} cannot be read ({type(exc).__name__}: {exc}) to rule out losing it. Pass "
+                f"--ignore-cloud-ahead to resume anyway."
+            ) from exc
+        position, _src = state_schedule_position(header)
+        saved = (header.get("extra") or {}).get("resume_global_tokens") if isinstance(header.get("extra"), dict) else None
+        if _resume_override_pending(requested, saved):
+            position = int(requested)
+        label = str(resume_file)
+    else:
+        position = int(requested) if requested is not None else 0
+        label = f"--resume {args.resume} (weights only)"
+    message = cloud_ahead_refusal(root, position, resume_label=label)
+    if message is not None:
+        raise ValueError(message)
+
+
+def _resume_schedule_report(
+    schedule: LRSchedule,
+    *,
+    token_keyed: bool,
+    position: int,
+    position_source: str,
+    role: str,
+    rewarm_factor: float,
+    fp8_decay_frac: float,
+    fp8_active: bool | None,
+) -> dict[str, Any]:
+    """Where a resumed run's LR schedule stands: printed and logged (event ``resume_schedule``) at every resume."""
+    unit = "tokens" if token_keyed else "steps"
+    mult = float(schedule(int(position)))
+    phase = "warmup" if position < schedule.warmup else ("decay" if schedule.in_decay(int(position)) else "stable")
+    fp8_start = None
+    if token_keyed and fp8_decay_frac > 0.0:
+        fp8_start = 0 if fp8_decay_frac >= 1.0 else int(math.floor((1.0 - fp8_decay_frac) * schedule.total))
+    return {
+        "role": role,
+        "schedule": schedule.kind,
+        "unit": unit,
+        "position": int(position),
+        "position_source": position_source,
+        "lr_mult": round(mult, 8),
+        "first_step_lr_mult": round(mult * rewarm_factor, 8),
+        "phase": phase,
+        "warmup_end": int(schedule.warmup),
+        "stable_end": int(schedule.stable_end),
+        "decay_start": int(schedule.stable_end) if schedule.kind == "wsd" else int(schedule.warmup),
+        "total": int(schedule.total),
+        "remaining": max(0, int(schedule.total) - int(position)),
+        "fp8_decay_start": fp8_start,
+        "fp8_active": fp8_active,
+    }
+
+
 def cli_main(argv: list[str] | None = None) -> int:
     """Process exit code of a command-line run: 0, ``TOKS_COLLAPSE_EXIT_CODE`` for a collapse exit, or
     ``LINEAGE_REFUSED_EXIT_CODE`` when the run's lineage was refused at start-up (nothing was written)."""
@@ -4408,6 +4540,10 @@ def _main_body(
                     f"Continue one with --resume-state (a state file, a run directory under runs/, or 'latest'), pass "
                     f"--new-run to start another run next to them (nothing existing is changed), or use a new --out."
                 )
+        if args.resume_global_tokens is not None and resume_file is None and args.resume is None:
+            raise ValueError("--resume-global-tokens needs a resume, but --resume-state auto found no state to resume")
+        if (resume_file is not None or args.resume is not None) and not args.ignore_cloud_ahead:
+            _refuse_if_cloud_ahead(args, state_path, resume_file)
     except (ValueError, FileNotFoundError) as exc:
         exc.lineage_refused = True
         raise
@@ -5140,6 +5276,30 @@ def _main_body(
 
     resume_lr_changes: list[str] = []
     saved_warmup: dict[str, Any] = {}
+    # --resume-global-tokens: the record saved with every state of this lineage once applied (None: never applied),
+    # and the position to move to on this resume (None: keep the recorded one). See _resume_override_pending.
+    resume_gt_record: dict[str, Any] | None = None
+    override_gt: int | None = None
+    resume_position_source = "state"
+    resume_schedule_info: dict[str, Any] | None = None
+
+    def _apply_single_rank_override() -> None:
+        """Move a non-DiLoCo-v2 run's schedule position (its own ``tokens_seen``) to ``override_gt``."""
+        nonlocal tokens_seen, resume_gt_record, resume_position_source
+        assert override_gt is not None and token_keyed
+        previous = tokens_seen
+        tokens_seen = override_gt
+        remaining = max(0, args.total_tokens - tokens_seen)
+        target_steps = start_step + math.ceil(remaining / tokens_per_step)
+        args.steps = target_steps if explicit_steps is None else min(explicit_steps, target_steps)
+        run_config["end_step"] = args.steps
+        resume_gt_record = {"tokens": override_gt, "applied_at_step": start_step, "previous_position": previous}
+        resume_position_source = "--resume-global-tokens"
+        print(
+            f"Resume: --resume-global-tokens moves tokens_seen {previous:,} -> {override_gt:,} (the LR schedule, FP8 "
+            f"decay switch and run length follow it; step numbering stays at {start_step})",
+            flush=True,
+        )
 
     try:
         if resume_file is not None:
@@ -5283,6 +5443,19 @@ def _main_body(
             resumed_extra = dict(extra)
             non_pad_tokens = int(extra.get("non_pad_tokens", tokens_seen))
             resumed_nonfinite_skipped = int(extra.get("nonfinite_skipped_total", 0))
+            if isinstance(extra.get("resume_global_tokens"), dict):
+                resume_gt_record = dict(extra["resume_global_tokens"])  # carried into this lineage's next states
+            if _resume_override_pending(args.resume_global_tokens, resume_gt_record):
+                override_gt = int(args.resume_global_tokens)
+            elif args.resume_global_tokens is not None:
+                print(
+                    f"NOTE: --resume-global-tokens {args.resume_global_tokens:,} was already applied in this lineage "
+                    f"(at step {resume_gt_record.get('applied_at_step') if resume_gt_record else '?'}); the position "
+                    f"the state records is kept.",
+                    flush=True,
+                )
+            if override_gt is not None and getattr(args, "diloco_role", None) is None:
+                _apply_single_rank_override()
             if token_keyed:
                 anchored = saved_warmup.get("tokens")
                 if (
@@ -5373,6 +5546,14 @@ def _main_body(
                     f"({n_toggled} modules switched to plain BF16)",
                     flush=True,
                 )
+        elif args.resume is not None:
+            # A weights-only --resume records no position: without --resume-global-tokens the schedule starts at 0
+            # (warmup included). The FP8 -> BF16 switch of a single-rank run follows tokens_seen in the step loop.
+            resume_position_source = "weights-only resume (no recorded position)"
+            if args.resume_global_tokens is not None:
+                override_gt = int(args.resume_global_tokens)
+                if getattr(args, "diloco_role", None) is None:
+                    _apply_single_rank_override()
 
         if snoo_opts["snoo_every"] > 0:
             # Created AFTER --resume-state restores model weights so the anchor matches the live weights.
@@ -5450,6 +5631,27 @@ def _main_body(
                 saved_coord_state = resumed_extra.get("diloco_coordinator_state")
                 if isinstance(saved_coord_state, dict):
                     diloco_coord.load_state_dict(saved_coord_state, model=model)
+                    resume_position_source = "diloco coordinator state"
+                if override_gt is not None:
+                    if int(resumed_extra.get("diloco_round_steps", 0) or 0) > 0:
+                        raise ValueError(
+                            "--resume-global-tokens cannot move a coordinator state saved mid DiLoCo round "
+                            f"({int(resumed_extra['diloco_round_steps'])} steps into it): resume a round-boundary state "
+                            "or drop the flag."
+                        )
+                    previous_global = diloco_coord.reset_global_position(override_gt)
+                    resume_gt_record = {
+                        "tokens": override_gt,
+                        "applied_at_step": start_step,
+                        "previous_position": previous_global,
+                    }
+                    resume_position_source = "--resume-global-tokens"
+                    print(
+                        f"Resume: --resume-global-tokens moves the DiLoCo global_tokens_seen {previous_global:,} -> "
+                        f"{override_gt:,} (LR schedule, WSD decay and FP8 switch follow it; local tokens_seen "
+                        f"{tokens_seen:,} and step {start_step} are unchanged)",
+                        flush=True,
+                    )
                 if (
                     diloco_coord.fp8_decay_active
                     and ocp_fp8_converted > 0
@@ -5536,8 +5738,63 @@ def _main_body(
             if diloco_coord is not None
             else False
         )
+        if diloco_coord is not None and override_gt is not None and token_keyed:
+            # The recorded flag described the old position: a pre-decay milestone is still due iff N is before the decay.
+            diloco_pre_decay_saved = bool(schedule.in_decay(diloco_coord.global_tokens_seen))
         diloco_t_main_ema = 0.0
         diloco_t_worker_ema = 0.0
+
+        # --resume-rewarmup-steps: a linear LR ramp from the step it was first applied (kept across restarts).
+        rewarm_k = int(args.resume_rewarmup_steps or 0)
+        rewarm_record: dict[str, Any] | None = None
+        rewarm_anchor: int | None = None
+        resumed_run = resume_file is not None or args.resume is not None
+        if rewarm_k > 0 and not resumed_run:
+            print("NOTE: --resume-rewarmup-steps applies only to a resume; this fresh run uses its --warmup.", flush=True)
+        elif rewarm_k > 0:
+            saved_ramp = resumed_extra.get("resume_rewarmup")
+            if (
+                override_gt is None
+                and isinstance(saved_ramp, dict)
+                and saved_ramp.get("steps") == rewarm_k
+                and isinstance(saved_ramp.get("anchor_step"), int)
+            ):
+                rewarm_anchor = int(saved_ramp["anchor_step"])
+            else:
+                rewarm_anchor = start_step
+            rewarm_record = {"steps": rewarm_k, "anchor_step": rewarm_anchor}
+
+        if resumed_run:
+            if diloco_coord is not None:
+                sched_position = diloco_coord.global_tokens_seen + diloco_round_tokens
+                sched_role = "diloco_coordinator"
+            elif diloco_worker is not None:
+                sched_position = diloco_worker.global_tokens_seen
+                sched_role = "diloco_worker"
+                resume_position_source = "coordinator broadcast"
+            else:
+                sched_position = tokens_seen if token_keyed else start_step
+                sched_role = "single"
+            resume_schedule_info = _resume_schedule_report(
+                schedule,
+                token_keyed=token_keyed,
+                position=sched_position,
+                position_source=resume_position_source,
+                role=sched_role,
+                rewarm_factor=(min(1.0, max(0, start_step - rewarm_anchor + 1) / rewarm_k) if rewarm_anchor is not None else 1.0),
+                fp8_decay_frac=float(lowprec_opts["fp8_decay_to_bf16_frac"]),
+                fp8_active=bool(ocp_fp8_currently_enabled) if ocp_fp8_converted > 0 else None,
+            )
+            rs = resume_schedule_info
+            print(
+                f"Resume schedule ({rs['role']}): {rs['schedule']} at {rs['position']:,} {rs['unit']} "
+                f"(from {rs['position_source']}) | phase={rs['phase']} lr_mult={rs['lr_mult']:.6f}"
+                + (f" (first step x ramp = {rs['first_step_lr_mult']:.6f})" if rewarm_anchor is not None else "")
+                + f" | warmup ends {rs['warmup_end']:,} | decay starts {rs['decay_start']:,} | total {rs['total']:,}"
+                f" | remaining {rs['remaining']:,} {rs['unit']}"
+                + (f" | FP8->BF16 at {rs['fp8_decay_start']:,} (fp8 active={rs['fp8_active']})" if rs["fp8_decay_start"] is not None else ""),
+                flush=True,
+            )
 
         if args.coordinator:
             # After the resume above: ``pull`` loads the coordinator's current global weights into ``model`` and
@@ -5717,6 +5974,8 @@ def _main_body(
         )
         if resume_lr_changes:
             _log_event("resume_lr_change", step=start_step, changes=resume_lr_changes, base_lrs=base_lrs)
+        if resume_schedule_info is not None:
+            _log_event("resume_schedule", step=start_step, **resume_schedule_info)
 
         t0 = time.perf_counter()
         eval_seconds_total = 0.0
@@ -5858,6 +6117,8 @@ def _main_body(
                             "save_reason": reason,
                             "ns_bucket_bytes": ns_cap["bytes"],
                             "nonfinite_skipped_total": nonfinite_skipped_total,
+                            **({"resume_global_tokens": resume_gt_record} if resume_gt_record is not None else {}),
+                            **({"resume_rewarmup": rewarm_record} if rewarm_record is not None else {}),
                             **({"snoo_state": snoo.state_dict()} if snoo is not None else {}),
                             **(
                                 {
@@ -6081,6 +6342,8 @@ def _main_body(
                     sched_pos = tokens_seen if token_keyed else step
                     crossed_decay = schedule.in_decay(sched_pos) and not schedule.in_decay(sched_pos - schedule.unit)
                     mult = schedule(sched_pos)
+                if rewarm_anchor is not None and step - rewarm_anchor + 1 < rewarm_k:
+                    mult *= max(0, step - rewarm_anchor + 1) / rewarm_k
                 if saving_enabled and steps_completed > 0 and crossed_decay:
                     _save_state("pre-decay", milestone="pre-decay")
                     if diloco_coord is not None:

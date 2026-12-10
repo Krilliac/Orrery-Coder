@@ -1577,6 +1577,25 @@ class AsymmetricDiLoCoCoordinator:
 
         return ocp_fp8_should_decay_tokens(tokens_seen, eff_total, self.fp8_decay_to_bf16_frac)
 
+    def reset_global_position(self, global_tokens_seen: int) -> int:
+        """Move the global token count (the LR-schedule position) to ``global_tokens_seen``; return the previous count.
+
+        For a resume that must continue the schedule at a given position (``train_lm --resume-global-tokens``):
+        call before ``start_transport``. ``fp8_decay_active`` and ``training_complete`` are recomputed from the new
+        position (both can go back to False, unlike during training where they only latch on). Thread-safe (takes
+        ``self.lock``).
+        """
+        new_pos = int(global_tokens_seen)
+        if new_pos < 0:
+            raise ValueError(f"global_tokens_seen must be >= 0, got {global_tokens_seen}")
+        with self.lock:
+            previous = self.global_tokens_seen
+            self.global_tokens_seen = new_pos
+            self.fp8_decay_active = self._compute_fp8_decay_active(new_pos)
+            total = self._effective_total_tokens()
+            self.training_complete = bool(total > 0 and new_pos >= total)
+        return previous
+
     def schedule_state(self, global_tokens: int | None = None) -> dict[str, Any]:
         return _schedule_info(self.schedule, self.global_tokens_seen if global_tokens is None else global_tokens)
 
