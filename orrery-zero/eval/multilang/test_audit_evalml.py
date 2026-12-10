@@ -527,6 +527,19 @@ def test_persistent_restore_failure_is_retried_after_the_cooldown(monkeypatch, c
     assert ex.ensure_cs_template()[0] == cs_state
 
 
+def test_restore_stderr_is_redacted_before_it_is_cut(monkeypatch, cs_state):
+    """Review: the 300-character tail of a failed restore must not start inside a local path (it would keep the user
+    name cut to 'athanq/...', past what the detector sees): the whole stderr is redacted first."""
+    sep = chr(92)
+    tail = "athanq" + sep + "source" + sep + "repos" + sep + "app.csproj : error NU1301: unable to load the service index"
+    stderr = "C:" + sep + "Us" + "ers" + sep + "n" + tail + "." * (300 - len(tail))
+    assert len(stderr) > 300 and stderr[-300:].startswith("athanq")
+    monkeypatch.setattr(ex, "run_process", lambda argv, **kw: ex.ProcOutcome(1, "", stderr, False, 0.1, None))
+    template, err = ex.ensure_cs_template()
+    assert template is None and err == "dotnet restore failed: <local diagnostic redacted>", err
+    assert "athanq" not in err
+
+
 def test_skip_reason_reaches_the_report(monkeypatch, tmp_path):
     monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
     monkeypatch.setattr(ex, "run_program", lambda *a, **kw: ex.ExecResult(False, ex.STATUS_SKIPPED, "", "dotnet restore failed: offline", 0.0))

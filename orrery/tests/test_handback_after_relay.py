@@ -436,3 +436,20 @@ def test_ps1_child_args_resolves_only_what_it_can_read_exactly(tmp_path):
         p.write_text(p.read_text(encoding="utf-8-sig") + extra_after, encoding="utf-8")
         with pytest.raises(ValueError):
             har.ps1_child_args(p)
+
+
+def test_process_query_tolerates_control_characters_in_command_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A live run stopped at its first check: one process's command line held a raw control character and the
+    strict JSON parse refused the whole process list (``process_query_failed``)."""
+    out = json.dumps([{"ProcessId": 7, "CommandLine": "python -u chain_relay_bursts.py --execute"},
+                      {"ProcessId": 9, "CommandLine": "tool.exe --arg MARK"}]).replace("MARK", "a\tb\x01c")
+    assert "\x01" in out
+
+    def fake_run(cmd: list[str], **kw: Any) -> SimpleNamespace:
+        assert kw.get("encoding") == "utf-8"
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    monkeypatch.setattr(har.subprocess, "run", fake_run)
+    procs = har.list_processes()
+    assert [p["pid"] for p in procs] == [7, 9]
+    assert procs[1]["command_line"] == "tool.exe --arg a\tb\x01c"
