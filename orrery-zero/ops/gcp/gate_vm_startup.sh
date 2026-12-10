@@ -30,9 +30,17 @@ EXPECT=$(md expect-shards 8192)
 GATE_ARGS=$(md gate-args "")
 KEEP=$(md keep-running 0)
 W=/data; mkdir -p $W/logs; cd $W
+exec > >(tee -a $W/logs/startup.out) 2>&1  # every later line (apt, pip, gcloud errors) goes to a file that push_logs uploads
+export PATH="$PATH:/snap/bin"
 TAG="$ROLE$( [ "$ROLE" = phase_a ] && printf '%s' "-$(md vm-index)")"
 log() { echo "[$(date -u +%FT%TZ)] $*" | tee -a $W/logs/run.log; }
-push_logs() { gcloud storage cp -q $W/logs/* "$G/logs/$TAG/" >/dev/null 2>&1 || true; }
+push_logs() { sleep 1; gcloud storage cp -q $W/logs/* "$G/logs/$TAG/" >/dev/null 2>&1 || true; }
+if ! command -v gcloud >/dev/null 2>&1; then  # Google-provided Ubuntu images are documented to ship it; install if this one does not
+  log "gcloud not found: installing google-cloud-cli"
+  snap install google-cloud-cli --classic || { apt-get update -qq && apt-get install -y -qq google-cloud-cli; }
+  command -v gcloud >/dev/null 2>&1 || { log "cannot install gcloud: no marker can be written, see the serial console"; \
+    [ "$KEEP" = 1 ] || poweroff; exit 1; }
+fi
 finish() {  # $1: marker object, $2: text. Always ends the script; powers off unless keep-running=1.
   log "$2"; push_logs
   printf '%s\n' "$2" | gcloud storage cp - "$1" >/dev/null 2>&1 || log "cannot write $1"
