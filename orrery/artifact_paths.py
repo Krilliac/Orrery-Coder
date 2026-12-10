@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import tempfile
 from typing import Any
 
 
@@ -98,16 +99,53 @@ def portable_path(path: str | Path, root: Path) -> str:
     return f"<WORK>/external/{identity}/{name}"
 
 
+# Absolute POSIX locations that hold local, per-machine or per-user files. Any absolute path under one of them is
+# replaced wherever it appears inside a string (plus the temp dir and $HOME, which may live elsewhere).
+_POSIX_LOCAL_ROOTS = ("/tmp", "/var", "/srv", "/opt", "/mnt", "/home", "/Users", "/root", "/private", "/run", "/media")
+# Characters that end an unquoted path inside free text (tracebacks, compiler output, error messages).
+_PATH_STOP = r"""\s"'<>|,;()\[\]{}`"""
+
+
+def _posix_local_roots() -> tuple[str, ...]:
+    roots = set(_POSIX_LOCAL_ROOTS)
+    for extra in (tempfile.gettempdir(), os.environ.get("HOME"), os.environ.get("TMPDIR")):
+        if extra and extra.startswith("/") and extra.rstrip("/"):
+            roots.add(extra.rstrip("/"))
+    return tuple(sorted(roots, key=len, reverse=True))
+
+
+def _embedded_path_pattern() -> re.Pattern[str]:
+    roots = "|".join(re.escape(r) for r in _posix_local_roots())
+    return re.compile(
+        # a quoted absolute path (may contain spaces): Windows drive, UNC, or POSIX with at least two components
+        r"""(?<=["'])(?:[A-Za-z]:[\\/]|\\\\[^"'\n\\]+\\|/[^"'\n/]+/)[^"'\n]*"""
+        # an unquoted Windows drive or UNC path
+        rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^{_PATH_STOP}]*"
+        rf"|(?<![\\\w])\\\\[^{_PATH_STOP}\\]+\\[^{_PATH_STOP}]*"
+        # an unquoted POSIX path under a local root
+        rf"|(?<![\w.~/-])(?:{roots})(?=/|[{_PATH_STOP}:]|$)[^{_PATH_STOP}]*"
+    )
+
+
+def redact_embedded_paths(text: str, root: Path) -> str:
+    """Replace every absolute local path inside ``text`` by its ``portable_path`` label, keeping the rest of the text
+    (an assertion message or a compiler error survives; ``File "<WORK>/external/<id>/main.py", line 3``)."""
+    return _embedded_path_pattern().sub(lambda m: portable_path(m.group(0), root), text)
+
+
 def portable_value(value: Any, root: Path) -> Any:
-    """Label absolute path fields recursively, including paths used as mapping keys."""
+    """Label absolute path fields recursively, including paths used as mapping keys.
+
+    A one-line string that is itself an absolute path becomes its ``portable_path`` label. Inside any other string, each absolute
+    local path (any Windows drive or UNC path; a quoted absolute POSIX path; an unquoted POSIX path under /tmp, /var,
+    /srv, /opt, /mnt, /home, /Users, /root, ..., the temp dir or $HOME) is replaced by its label and the rest of the text
+    is kept."""
     if isinstance(value, dict):
         return {portable_value(k, root): portable_value(v, root) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [portable_value(item, root) for item in value]
     if isinstance(value, str):
-        if PureWindowsPath(value).is_absolute() or value.startswith("/"):
+        if "\n" not in value and (PureWindowsPath(value).is_absolute() or value.startswith("/")):
             return portable_path(value, root)
-        # Tracebacks and diagnostics can contain interpolated local filenames.
-        if re.search(r"""(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|["']/|/(?:home|Users|root)/)[^\n]*""", value):
-            return "<local diagnostic redacted>"
+        return redact_embedded_paths(value, root)
     return value

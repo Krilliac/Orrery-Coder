@@ -258,7 +258,8 @@ def test_receipt_schema_end_to_end(tmp_path, monkeypatch, anchor_dir, ckpt):
     gb = on_disk["gold_span_bpb"]
     assert gb["contract"]["ok"] is False and gb["contract"]["errors"]
     assert gb["decontamination"]["numbers_usable"] is False and gb["comparability"]["comparable"] is False
-    assert gb["identity"]["model"]["weights"]["weights_fingerprint"]["weights_sha256"] ==         c["weights_fingerprint"]["weights_sha256"]
+    gold_fingerprint = gb["identity"]["model"]["weights"]["weights_fingerprint"]
+    assert gold_fingerprint["weights_sha256"] == c["weights_fingerprint"]["weights_sha256"]
     # controls ran for real: canonical solutions pass, the deliberate wrong answers fail
     ctl = on_disk["controls"]["humaneval_plus"]
     assert ctl["result"] == "passed" and ctl["ok"] is True and ctl["canonical"]["passed"] == 3
@@ -530,9 +531,12 @@ def test_compare_refuses_non_comparable_receipts(tmp_path, anchor_dir, ckpt):
     assert QB.cli(["compare", "--receipts", *map(str, files)]) == 0
 
 
-def test_greedy_decoding_ignores_the_checkpoint_generation_config(ckpt):
-    """S5: penalties / n-gram bans / min lengths in the model's generation_config cannot change the greedy path."""
-    model, tok, meta, doc_start = QB.load_checkpoint(ckpt, torch.device("cpu"), torch.float32)
+def test_greedy_decoding_ignores_the_checkpoint_generation_config(tmp_path, ckpt):
+    """S5: a checkpoint's generation_config.json (penalties, n-gram bans, min lengths, suppressed tokens) is replaced at
+    load time, so it cannot change the greedy path; a model whose config was altered afterwards is refused."""
+    from transformers import GenerationConfig
+
+    model, tok, _meta, doc_start = QB.load_checkpoint(ckpt, torch.device("cpu"), torch.float32)
     ids = QB.encode_document_prompt(tok, "def f(x):\n    return", doc_start, path="a.py")
     stop = set(QB.generation_stop_ids(tok))
     manual = []
@@ -544,15 +548,19 @@ def test_greedy_decoding_ignores_the_checkpoint_generation_config(ckpt):
             seq.append(nxt)
             if nxt in stop:
                 break
-    model.generation_config.repetition_penalty = 50.0
-    model.generation_config.no_repeat_ngram_size = 1
-    model.generation_config.min_new_tokens = 12
-    model.generation_config.suppress_tokens = sorted(set(manual))
-    got = QB.greedy_complete(model, tok, ids, device=torch.device("cpu"), window=2048, max_new_tokens=12, stops=(),
+    hostile = tmp_path / "hostile"
+    shutil.copytree(ckpt, hostile)
+    GenerationConfig(repetition_penalty=50.0, no_repeat_ngram_size=1, min_new_tokens=12,
+                     suppress_tokens=sorted(set(manual))).save_pretrained(hostile)
+    model2, tok2, meta2, _doc_start2 = QB.load_checkpoint(hostile, torch.device("cpu"), torch.float32)
+    assert meta2["generation_config_replaced"]["repetition_penalty"] == 50.0
+    got = QB.greedy_complete(model2, tok2, ids, device=torch.device("cpu"), window=2048, max_new_tokens=12, stops=(),
                              skip_leading_newlines=False)
     assert got["new_ids"] == manual
-    assert model.generation_config.repetition_penalty == 1.0 and model.generation_config.suppress_tokens is None
-    assert isinstance(meta["generation_config_replaced"], dict)
+    model2.generation_config.repetition_penalty = 50.0
+    with pytest.raises(QB.BaselineError, match="clean greedy"):
+        QB.greedy_complete(model2, tok2, ids, device=torch.device("cpu"), window=2048, max_new_tokens=4, stops=(),
+                           skip_leading_newlines=False)
 
 
 MBPP_ROWS = [
@@ -676,3 +684,122 @@ def test_gold_decontamination_reuses_the_frozen_registry_suite(tmp_path, monkeyp
     assert bad["contract"]["ok"] is False and bad["decontamination"]["numbers_usable"] is False
     assert QB.gold_decontamination(problems, {"bash_suite": suite_file}, check=False, freeze_path=None,
                                    ack_unavailable=False, registry_path=reg)["decontamination"].startswith("not checked")
+
+
+def test_labels_that_differ_only_in_case_do_not_share_a_file(tmp_path):
+    """Cycle 2 #1: ``run-0`` and ``RUN-0`` name one file on a case-insensitive file system, so they collide."""
+    a, b = tmp_path / "A" / "run-0" / "hf", tmp_path / "B" / "RUN-0" / "hf"
+    idents = [{"label": "run-0", "weights_fingerprint": {"weights_sha256": "a" * 64}},
+              {"label": "RUN-0", "weights_fingerprint": {"weights_sha256": "b" * 64}}]
+    labels = QB.assign_labels([a, b], idents)
+    assert len({lab.casefold() for lab in labels}) == 2
+    assert labels == ["run-0-aaaaaaaa", "RUN-0-bbbbbbbb"]
+    # a derived label may not take a name another checkpoint has, in any case
+    idents3 = [{"label": "x", "weights_fingerprint": {"weights_sha256": "c" * 64}},
+               {"label": "X", "weights_fingerprint": {"weights_sha256": "c" * 64}},
+               {"label": "X-CCCCCCCC", "weights_fingerprint": {"weights_sha256": "d" * 64}}]
+    labels3 = QB.assign_labels([tmp_path / "1", tmp_path / "2", tmp_path / "3"], idents3)
+    assert len({lab.casefold() for lab in labels3}) == 3
+
+
+def _pass1_run(out: Path, ckpt: Path, evalsets: Path, committed: Path, *extra: str) -> int:
+    return QB.cli(["run", "--checkpoints", str(ckpt), "--parts", "pass1", "controls", "--suites", "humaneval_plus",
+                   "--evalsets-root", str(evalsets), "--public-eval-manifest", str(committed), "--window", "128",
+                   "--max-new-tokens", "4", "--out-dir", str(out), "--allow-unsandboxed-exec", "--workers", "1", *extra])
+
+
+@pytest.mark.parametrize("status,field", [("infra_error", "infra_errors"), ("skipped_toolchain", "toolchain_skipped")])
+def test_harness_failures_in_model_samples_make_the_suite_invalid_and_not_comparable(tmp_path, monkeypatch, ckpt,
+                                                                                    status, field):
+    """Cycle 2 #2: controls run and pass, yet a suite whose model samples hit infra_error / skipped_toolchain is invalid,
+    and compare refuses it."""
+    evalsets, committed = _evalsets(tmp_path, rows=HE_ROWS[:2])
+    _stub_untrusted_exec(monkeypatch, status="fail")
+    assert _pass1_run(tmp_path / "ok1", ckpt, evalsets, committed) == 0
+    assert _pass1_run(tmp_path / "ok2", ckpt, evalsets, committed) == 0
+    _stub_untrusted_exec(monkeypatch, status=status)
+    code = _pass1_run(tmp_path / "bad", ckpt, evalsets, committed)
+    bad = json.loads((tmp_path / "bad" / "run-0.baseline.json").read_text(encoding="utf-8"))
+    suite = bad["pass_at_1"]["suites"]["humaneval_plus"]
+    assert bad["controls"]["humaneval_plus"]["result"] == "passed" and suite["controls"] == "passed"
+    assert suite[field] == 2 and suite["valid"] is False and status.split("_")[0] in suite["validity_reason"]
+    assert code == (QB.EXIT_INFRA if status == "infra_error" else 0)
+    files = {d: str(tmp_path / d / "run-0.baseline.json") for d in ("ok1", "ok2", "bad")}
+    assert QB.cli(["compare", "--receipts", files["ok1"], files["ok2"]]) == 0
+    assert QB.cli(["compare", "--receipts", files["ok1"], files["bad"], "--out", str(tmp_path / "c.json")]) == QB.EXIT_REFUSED
+    cmp = json.loads((tmp_path / "c.json").read_text(encoding="utf-8"))
+    assert cmp["pairs"][0]["pass_at_1"]["humaneval_plus"]["status"] == "refused"
+    # an older receipt that still says valid is refused all the same
+    bad_valid = json.loads(json.dumps(bad))
+    bad_valid["pass_at_1"]["suites"]["humaneval_plus"]["valid"] = True
+    ok1 = json.loads(Path(files["ok1"]).read_text(encoding="utf-8"))
+    assert QB.compare_receipts([ok1, bad_valid])["refused"] == 1
+
+
+def test_a_missing_suite_fails_the_run_and_keeps_a_path_free_reason(tmp_path, ckpt):
+    """Cycle 2 #3: a requested suite whose dataset is missing (or fails its freeze check) exits non-zero; the receipt
+    keeps the reason, with the path replaced rather than the whole message."""
+    _evalsets(tmp_path, rows=HE_ROWS[:1])
+    committed = tmp_path / "committed_public_eval_manifest.json"
+    missing = tmp_path / "no-such-evalsets"
+    assert _pass1_run(tmp_path / "o", ckpt, missing, committed) == QB.EXIT_INCOMPLETE
+    text = (tmp_path / "o" / "run-0.baseline.json").read_text(encoding="utf-8")
+    r = json.loads(text)
+    assert r["suites_unavailable"] == ["humaneval_plus"]
+    entry = r["pass_at_1"]["suites"]["humaneval_plus"]
+    assert entry["status"] == "UNMEASURED" and entry["valid"] is False
+    assert r["eval_datasets"]["humaneval_plus"]["status"] == "UNMEASURED"
+    reason = entry["reason"]
+    assert reason and "redacted" not in reason and "<WORK>/external/" in reason
+    assert str(tmp_path) not in text and str(tmp_path).replace("\\", "/") not in text
+    assert str(tmp_path).replace("\\", "\\\\") not in text
+
+
+def test_pass1_comparability_key_covers_time_limits_workers_and_toolchain(tmp_path, monkeypatch, ckpt):
+    """Cycle 2 #4: wall-clock limits, parallelism and the toolchain version can turn a pass into a fail."""
+    evalsets, committed = _evalsets(tmp_path, rows=HE_ROWS[:1])
+    _stub_untrusted_exec(monkeypatch, status="fail")
+    assert _pass1_run(tmp_path / "a", ckpt, evalsets, committed) == 0
+    assert _pass1_run(tmp_path / "b", ckpt, evalsets, committed, "--timeout", "3", "--compile-timeout", "7") == 0
+    ra, rb = (json.loads((tmp_path / d / "run-0.baseline.json").read_text(encoding="utf-8")) for d in "ab")
+    differs = QB.compare_receipts([ra, rb])["pairs"][0]["pass_at_1"]["humaneval_plus"]["differs"]
+    assert {"timeout", "compile_timeout"} <= set(differs)
+    for field, value in (("workers", 9), ("toolchain", "Python 0.0.0")):
+        rc = json.loads(json.dumps(ra))
+        rc["pass_at_1"]["suites"]["humaneval_plus"][field] = value
+        assert set(QB.compare_receipts([ra, rc])["pairs"][0]["pass_at_1"]["humaneval_plus"]["differs"]) == {field}
+
+
+def test_compare_with_nothing_comparable_exits_non_zero(tmp_path, ckpt):
+    """Cycle 2 #5: two receipts with no measured part in common compare nothing, which is not a pass."""
+    evalsets, committed = _evalsets(tmp_path, rows=HE_ROWS[:1])
+    for d in ("a", "b"):  # no execution permission: the suite is UNMEASURED, nothing else was asked for
+        QB.main(["run", "--checkpoints", str(ckpt), "--parts", "pass1", "--suites", "humaneval_plus", "--evalsets-root",
+                 str(evalsets), "--public-eval-manifest", str(committed), "--window", "128", "--max-new-tokens", "4",
+                 "--out-dir", str(tmp_path / d)])
+    files = [str(tmp_path / d / "run-0.baseline.json") for d in "ab"]
+    assert QB.cli(["compare", "--receipts", *files, "--out", str(tmp_path / "c.json")]) == QB.EXIT_REFUSED
+    cmp = json.loads((tmp_path / "c.json").read_text(encoding="utf-8"))
+    assert cmp["refused"] == 0 and cmp["comparable"] == 0
+
+
+def test_anchor_id_depends_on_document_content_and_order_only(tmp_path, tok_dir):
+    """Cycle 2 #8: the same documents read from a reordered held-out file give the same anchor id; where each sat is
+    kept in the manifest (doc_sources), outside the hashed rows."""
+    import random
+
+    m = _shard_set(tmp_path / "shards", tok_dir)
+    a = QB.build_anchor(m, tmp_path / "a1", chars_per_language=1500, max_doc_chars=4000)
+    man = json.loads(m.read_text(encoding="utf-8"))
+    for fname in man["heldout_files"].values():
+        p = tmp_path / "shards" / fname
+        lines = p.read_text(encoding="utf-8").splitlines()
+        random.Random(1).shuffle(lines)
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        man["heldout_files_sha256"][fname] = _sha(p)
+    m.write_text(json.dumps(man), encoding="utf-8")
+    b = QB.build_anchor(m, tmp_path / "a2", chars_per_language=1500, max_doc_chars=4000)
+    assert a["anchor_id"] == b["anchor_id"]
+    assert [d["source_line"] for d in a["doc_sources"]] != [d["source_line"] for d in b["doc_sources"]]
+    row = json.loads((tmp_path / "a1" / QB.ANCHOR_DOCS).read_text(encoding="utf-8").splitlines()[0])
+    assert "source_file" not in row and "source_line" not in row

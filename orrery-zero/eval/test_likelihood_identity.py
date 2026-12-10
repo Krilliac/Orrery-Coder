@@ -322,3 +322,20 @@ def test_unavailable_eval_needs_an_explicit_acknowledgement(tmp_path, monkeypatc
     assert record["unavailable_acknowledged"] is True
     cmp = LC.comparability({"limit": None}, record, verdict)
     assert not any("unavailable" in r for r in cmp["reasons"])
+
+
+def test_report_keeps_error_messages_with_paths_replaced(monkeypatch, tmp_path, tok):
+    """Cycle 2 #6 through the likelihood report: a contract error that names a local file keeps its message; only the
+    path becomes a label (portable_value used to blank the whole string)."""
+    reg, files = _registry(tmp_path)
+    monkeypatch.setattr(LC, "gold_set_files", lambda sets, mbpp=None: {s: files[s] for s in sets})
+    monkeypatch.setattr(LC, "_git_revision", lambda: "abc123")
+    missing = tmp_path / "no-such-freeze.json"
+    res, _ = _run_main(monkeypatch, tmp_path, tok, reg, extra=("--limit", "2", "--freeze", str(missing)))
+    errors = res["contract"]["errors"]
+    freeze_errors = [e for e in errors if e.startswith("eval freeze unavailable")]
+    assert freeze_errors and all("redacted" not in e for e in errors)
+    assert "no-such-freeze.json" in freeze_errors[0] and "<WORK>/external/" in freeze_errors[0]
+    text = json.dumps(res)
+    assert str(tmp_path) not in text and str(tmp_path).replace("\\", "\\\\") not in text
+    assert str(tmp_path).replace("\\", "\\\\\\\\") not in text

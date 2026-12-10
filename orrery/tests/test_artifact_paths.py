@@ -229,3 +229,44 @@ def test_site_keeps_two_levels_up_outside_publish_orrery(tmp_path, monkeypatch, 
     expr = compile(ast.Expression(outside), rel, "eval")
     outside_value = eval(expr, {var: fake})  # noqa: S307 - a literal Path expression from our own source
     assert ap.resolve_work_root(fake, outside=outside_value) == fake.parent.parent
+
+
+# --------------------------------------------------------------------------- portable_value: paths inside free text
+
+@pytest.mark.parametrize("text,kept", [
+    ('Traceback:\n  File "C:\\Users\\me\\AppData\\Local\\Temp\\x\\main.py", line 3\nAssertionError: assert f(1) == 2',
+     ["Traceback:", ", line 3\nAssertionError: assert f(1) == 2", "/main.py"]),
+    ("C:\\Temp\\orrery_ml_cpp_ab\\main.cpp:3:5: error: expected ';'", [":3:5: error: expected ';'", "/main.cpp"]),
+    ("/tmp/orrery_ml_cpp_ab/main.cpp:3:5: error: x", [":3:5: error: x", "/main.cpp"]),
+    ("cannot open /var/lib/app/data.json: denied", ["cannot open ", ": denied", "/data.json"]),
+    ("see /srv/a/b.txt and /opt/tool/bin/t and /mnt/d/x", ["see ", " and "]),
+    ("No such file or directory: '/home/me/proj/reg.json'", ["No such file or directory: '", "/reg.json'"]),
+    ("No such file or directory: 'C:\\\\Users\\\\me\\\\reg.json'", ["No such file or directory: '", "/reg.json'"]),
+    ('cd "/data/some dir/x" && ls', ['cd "', '" && ls']),
+    ("see \\\\server\\share\\dir\\f.txt now", ["see ", " now"]),
+])
+def test_portable_value_replaces_only_the_path_inside_text(text, kept):
+    """Cycle 2 #6: the path segment becomes a label and the message around it (an assertion, a compiler error)
+    survives; no absolute local path is left."""
+    out = ap.portable_value(text, Path("/nonexistent-root") if os.name != "nt" else Path("Z:/nonexistent-root"))
+    assert "redacted" not in out and "<WORK>/external/" in out
+    for piece in kept:
+        assert piece in out
+    for local in ("C:\\", "C:/", "/tmp/", "/var/", "/srv/", "/opt/", "/mnt/", "/home/", "/data/some", "\\\\server",
+                  "Users"):
+        assert local not in out, (local, out)
+
+
+def test_portable_value_covers_the_temp_dir_and_home(monkeypatch):
+    monkeypatch.setenv("HOME", "/data/users/me")
+    monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/scratch/tmp-me")
+    out = ap.portable_value("failed: /data/users/me/proj/x.py and /scratch/tmp-me/run1/y.log (exit 1)", Path("/w"))
+    assert out.startswith("failed: <WORK>/external/") and out.endswith("/y.log (exit 1)")
+    assert "/data/users" not in out and "/scratch/" not in out
+
+
+def test_portable_value_leaves_text_without_local_paths_alone():
+    for text in ("path.split('/') and '/a'", "x/tmp/y and https://h/tmp/z", "a / b", "echo $HOME", "ratio 3/4"):
+        assert ap.portable_value(text, Path("/w")) == text
+    root = Path("Z:/w") if os.name == "nt" else Path("/w")
+    assert ap.portable_value({"p": str(root / "sub" / "f.json")}, root) == {"p": "<WORK>/sub/f.json"}

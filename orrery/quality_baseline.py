@@ -264,6 +264,7 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
         raise BaselineError(f"{shard_manifest}: document_format {manifest.get('document_format')!r} is not the file_sep format")
 
     lines: list[str] = []
+    doc_sources: list[dict[str, Any]] = []
     per_language: dict[str, Any] = {}
     for lang in langs:
         fname = heldout.get(f"heldout_{lang}.jsonl")
@@ -301,9 +302,12 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
             path = row.get("path") or ""
             if not isinstance(path, str):
                 raise BaselineError(f"{fname} line {index}: path is not a string")
+            # the hashed row holds document content only, so the anchor id depends on content and order, never on
+            # where a document sat in the held-out file; its location is kept in the manifest (doc_sources)
             doc = {"lang": lang, "path": path, "text": row["text"], "sha1": row.get("sha1"), "repo": row.get("repo"),
-                   "license": row.get("license"), "source_file": fname, "source_line": index}
+                   "license": row.get("license")}
             lines.append(json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+            doc_sources.append({"lang": lang, "sha1": row.get("sha1"), "source_file": fname, "source_line": index})
             chars += len(row["text"])
             n_bytes += len(row["text"].encode("utf-8"))
             taken += 1
@@ -321,6 +325,7 @@ def build_anchor(shard_manifest: Path, out_dir: Path, *, languages: Optional[Seq
         "docs_sha256": docs_sha,
         "n_docs": len(lines),
         "per_language": per_language,
+        "doc_sources": doc_sources,
         "selection": {
             "rule": "per language: held-out docs with 1..max_doc_chars characters, ordered by "
                     "sha256(f'{seed}\\0{lang}\\0{sha1}'), taken until chars_per_language characters",
@@ -845,6 +850,21 @@ def use_clean_generation_config(model: Any) -> dict[str, Any]:
     return replaced
 
 
+def has_clean_generation_config(model: Any) -> bool:
+    """True when the model's generation defaults are exactly ``GENERATION_SETTINGS`` (what ``use_clean_generation_config``
+    installs); transformers fills unset fields of the per-call config from them."""
+    from transformers import GenerationConfig
+
+    current = getattr(model, "generation_config", None)
+    if current is None:
+        return False
+    want = GenerationConfig(**GENERATION_SETTINGS).to_diff_dict()
+    got = current.to_diff_dict()
+    for d in (want, got):
+        d.pop("transformers_version", None)
+    return got == want
+
+
 def generation_stop_ids(tok: Any) -> list[int]:
     """``<eos>`` ends a document; a ``<|file_sep|>`` would open the next one: both end a completion."""
     sep = tok.get_vocab().get(formats.FILE_SEP)
@@ -862,8 +882,9 @@ def greedy_complete(model: Any, tok: Any, prompt_ids: Sequence[int], *, device: 
                     stops: Sequence[str], skip_leading_newlines: bool) -> dict[str, Any]:
     """One greedy completion under the strict budget. ``ended_by``: eos | file_sep | stop_string | length | window.
 
-    Decoding uses an explicit ``GenerationConfig`` (``GENERATION_SETTINGS``); the model's own generation defaults are
-    replaced first (``use_clean_generation_config``), so a checkpoint's ``generation_config.json`` cannot alter it."""
+    Decoding uses an explicit ``GenerationConfig`` (``GENERATION_SETTINGS``). The model's own generation defaults must be
+    the clean ones ``load_checkpoint`` installs (``use_clean_generation_config``); anything else is refused, so a
+    checkpoint's ``generation_config.json`` cannot alter the greedy path."""
     import torch
 
     plen = len(prompt_ids)
@@ -875,7 +896,9 @@ def greedy_complete(model: Any, tok: Any, prompt_ids: Sequence[int], *, device: 
     eos = formats.EOS_ID
     sep = tok.get_vocab().get(formats.FILE_SEP)
     stop_ids = generation_stop_ids(tok)
-    use_clean_generation_config(model)
+    if not has_clean_generation_config(model):
+        raise BaselineError("model.generation_config is not the clean greedy config (load the model with load_checkpoint, "
+                            "which replaces the checkpoint's generation defaults)")
     gen_config = generation_config_for(budget, stop_ids, tok.pad_token_id if tok.pad_token_id is not None else eos)
     ids = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
     started = time.perf_counter()
@@ -936,7 +959,8 @@ class ExecSettings:
     def record(self) -> dict[str, Any]:
         return {"execution_backend": self.backend(), "isolation": self.isolation,
                 "allow_unsandboxed_exec": self.allow_unsandboxed_exec,
-                "execution_environment": self.execution_environment or "unlabelled"}
+                "execution_environment": self.execution_environment or "unlabelled",
+                "timeout": self.timeout, "compile_timeout": self.compile_timeout, "workers": self.workers}
 
 
 @contextlib.contextmanager
@@ -1038,6 +1062,21 @@ def run_controls(problems_by_suite: dict[str, list[Problem]], settings: ExecSett
         }
         out[suite] = entry
     return out
+
+
+def pass1_validity(entry: dict[str, Any], controls: dict[str, Any], suite: str,
+                   parts: Sequence[str]) -> tuple[str, bool, str]:
+    """``(controls result, valid, reason)`` for a measured suite: its controls must have passed, and no model sample may
+    have ended in ``infra_error`` or ``skipped_toolchain`` (those are failures of the harness, not of the model, so the
+    pass rate would understate the model by an unknown amount)."""
+    result, valid, reason = suite_validity(controls, suite, parts)
+    if entry.get("status") != "ok":
+        return result, False, f"suite {entry.get('status')}"
+    if entry.get("infra_errors"):
+        return result, False, f"{entry['infra_errors']} sample(s) ended in infra_error"
+    if entry.get("toolchain_skipped"):
+        return result, False, f"{entry['toolchain_skipped']} sample(s) skipped for a missing toolchain"
+    return result, valid, reason
 
 
 def suite_validity(controls: dict[str, Any], suite: str, parts: Sequence[str]) -> tuple[str, bool, str]:
@@ -1464,18 +1503,21 @@ def run_checkpoint(ckpt: Path, args: argparse.Namespace, *, ident: dict[str, Any
         receipt["gold_span_bpb"] = {"status": "not run"}
     # pass@1
     samples: list[dict[str, Any]] = []
-    if "pass1" in args.parts and problems_by_suite:
+    if "pass1" in args.parts and args.suites:
         t4 = time.perf_counter()
         suites = {}
-        for name, problems in problems_by_suite.items():
+        for name in args.suites:
+            if name not in problems_by_suite:  # missing or failed its freeze check: recorded, never silently dropped
+                suites[name] = {"suite": name, "status": "UNMEASURED", "reason": suite_meta[name].get("reason"),
+                                "controls": "not run", "valid": False, "validity_reason": "suite dataset unavailable"}
+                continue
+            problems = problems_by_suite[name]
             print(f"[{label}] pass@1 {name}: {len(problems)} problems", flush=True)
             suites[name] = evaluate_suite(model, tok, problems, device=device, doc_start=doc_start, window=args.window,
                                           max_new_tokens=args.max_new_tokens, settings=settings, sink=samples)
             suites[name]["dataset"] = suite_meta[name]
-            result, valid, reason = suite_validity(controls, name, args.parts)
-            ran = suites[name].get("status") == "ok"
-            suites[name].update(controls=result, valid=bool(valid and ran),
-                                validity_reason=reason if ran else f"suite {suites[name].get('status')}")
+            suites[name].update(zip(("controls", "valid", "validity_reason"),
+                                    pass1_validity(suites[name], controls, name, args.parts), strict=True))
         receipt["pass_at_1"] = {"greedy": True, "samples_per_problem": 1, "max_new_tokens": int(args.max_new_tokens),
                                 "window": int(args.window), "framing": "<|file_sep|>{path}\\n{prompt}, add_special_tokens="
                                 "False (no <bos>, no chat format)",
@@ -1514,7 +1556,6 @@ def settings_record(args: argparse.Namespace, settings: ExecSettings) -> dict[st
             "anchor_languages": args.anchor_languages, "anchor_batch_size": int(args.anchor_batch_size),
             "replay": int(args.replay), "suite_limit": args.suite_limit, "suites": list(args.suites),
             "intra_doc_backend": args.intra_doc_backend, **settings.record(),
-            "timeout": settings.timeout, "compile_timeout": settings.compile_timeout, "workers": settings.workers,
             "training_manifest": path_label(args.training_manifest) if args.training_manifest is not None else None}
 
 
@@ -1652,7 +1693,16 @@ def pass1_comparability_key(r: dict[str, Any], suite: str) -> Optional[dict[str,
     return {"schema": r.get("schema"), "dataset_sha256": ds.get("sha256"), "selected_ids_sha256": ds.get("selected_ids_sha256"),
             "window": p.get("window"), "max_new_tokens": p.get("max_new_tokens"), "framing": p.get("framing"),
             "generation_config": gen, "execution_backend": s.get("execution_backend"),
-            "execution_environment": s.get("execution_environment"), **_numeric_key(r)}
+            "execution_environment": s.get("execution_environment"), "toolchain": s.get("toolchain"),
+            # wall-clock limits and parallelism decide timeouts, so they can turn a pass into a fail
+            "timeout": s.get("timeout"), "compile_timeout": s.get("compile_timeout"), "workers": s.get("workers"),
+            **_numeric_key(r)}
+
+
+def _suite_trustworthy(entry: dict[str, Any]) -> bool:
+    """Valid, and no sample ended in ``infra_error`` / ``skipped_toolchain`` (also checked here, not only through
+    ``valid``, so a receipt written before that rule cannot slip through)."""
+    return bool(entry.get("valid")) and not entry.get("infra_errors") and not entry.get("toolchain_skipped")
 
 
 def _key_diff(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
@@ -1702,10 +1752,11 @@ def compare_receipts(receipts: Sequence[dict[str, Any]], names: Optional[Sequenc
                 if _key_diff(sa, sb):
                     refused += 1
                     suites[suite] = {"status": "refused", "differs": {k: [sa.get(k), sb.get(k)] for k in _key_diff(sa, sb)}}
-                elif not (va.get("valid") and vb.get("valid")):
+                elif not (_suite_trustworthy(va) and _suite_trustworthy(vb)):
                     refused += 1
-                    suites[suite] = {"status": "refused", "reason": "suite not valid in "
-                                     + " and ".join(n for n, v in ((names[i], va), (names[j], vb)) if not v.get("valid"))}
+                    suites[suite] = {"status": "refused", "reason": "suite not valid (or with infra errors / skipped "
+                                     "toolchains) in " + " and ".join(n for n, v in ((names[i], va), (names[j], vb))
+                                                                      if not _suite_trustworthy(v))}
                 else:
                     suites[suite] = {"status": "comparable", "passed": [va["passed"], vb["passed"]],
                                      "denominator": [va["problems_scored"], vb["problems_scored"]],
@@ -1728,7 +1779,7 @@ def compare_receipts(receipts: Sequence[dict[str, Any]], names: Optional[Sequenc
     return {"schema": SCHEMA + "-compare", "created_utc": utc_now(),
             "receipts": [{"name": n, "weights_sha256": r["checkpoint"]["weights_sha256"], "created_utc": r.get("created_utc"),
                           "anchor_key": anchor_comparability_key(r)} for n, r in zip(names, receipts, strict=True)],
-            "pairs": pairs, "refused": refused}
+            "pairs": pairs, "refused": refused, "comparable": _count_comparable(pairs)}
 
 
 def write_index(out_dir: Path, receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -1971,6 +2022,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
                                  problems_by_suite=problems_by_suite, suite_meta=suite_meta, controls=controls,
                                  settings=settings, overlap=overlap, gold_decon=gold_decon)
         receipt["infra_errors"] = infra_error_count(receipt)
+        receipt["suites_unavailable"] = unavailable_suites(receipt)
         receipt = portable_value(receipt, REPO_ROOT)  # defence in depth: no absolute local path reaches a receipt
         _write_text_atomic(out_dir / f"{label}.baseline.json", json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
         _write_text_atomic(out_dir / f"{label}.baseline.md", render_markdown(receipt))
@@ -1983,21 +2035,46 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
 def assign_labels(checkpoints: Sequence[Path], identities: Sequence[dict[str, Any]]) -> list[str]:
     """One label per checkpoint, unique within the invocation: the directory-derived label, suffixed with the first 8 hex
     digits of the combined weights fingerprint (``checkpoint_fingerprint``) when it collides, then with a counter if that
-    still collides. The same directory passed twice is refused."""
-    resolved = [str(Path(c).resolve()) for c in checkpoints]
+    still collides. The same directory passed twice is refused. Labels are compared case-folded (they name files, and
+    Windows / macOS file systems are case-insensitive: ``run-0`` and ``RUN-0`` would be one file)."""
+    resolved = [os.path.normcase(str(Path(c).resolve())) for c in checkpoints]
     dupes = sorted({r for r in resolved if resolved.count(r) > 1})
     if dupes:
         raise BaselineError(f"the same checkpoint is listed twice: {[path_label(d) for d in dupes]}")
     base = [str(i["label"]) for i in identities]
+    folded = [b.casefold() for b in base]
+    taken: set[str] = set()
     labels: list[str] = []
     for b, ident in zip(base, identities, strict=True):
-        label = b if base.count(b) == 1 else f"{b}-{ident['weights_fingerprint']['weights_sha256'][:8]}"
+        label = b if folded.count(b.casefold()) == 1 else f"{b}-{ident['weights_fingerprint']['weights_sha256'][:8]}"
         candidate, n = label, 2
-        while candidate in labels or (candidate in base and candidate != b):
+        while candidate.casefold() in taken or (candidate.casefold() in folded and candidate.casefold() != b.casefold()):
             candidate = f"{label}-{n}"
             n += 1
+        taken.add(candidate.casefold())
         labels.append(candidate)
     return labels
+
+
+def unavailable_suites(receipt: dict[str, Any]) -> list[str]:
+    """Requested suites that produced no measurement: the dataset was missing or failed its freeze check (any run), or
+    the suite was UNMEASURED for a missing toolchain although execution was permitted."""
+    out = {k for k, v in (receipt.get("eval_datasets") or {}).items() if v.get("status") == "UNMEASURED"}
+    executing = (receipt.get("settings") or {}).get("execution_backend") not in (None, "none")
+    if executing:
+        out |= {k for k, v in ((receipt.get("pass_at_1") or {}).get("suites") or {}).items() if v.get("status") != "ok"}
+        out |= {k for k, v in (receipt.get("controls") or {}).items()
+                if isinstance(v, dict) and v.get("status") not in (None, "ok")}
+    return sorted(out)
+
+
+def _count_comparable(pairs: Sequence[dict[str, Any]]) -> int:
+    n = 0
+    for p in pairs:
+        n += int((p.get("anchor") or {}).get("status") == "comparable")
+        n += int((p.get("gold_span_bpb") or {}).get("status") == "comparable")
+        n += sum(1 for v in (p.get("pass_at_1") or {}).values() if v.get("status") == "comparable")
+    return n
 
 
 def infra_error_count(receipt: dict[str, Any]) -> int:
@@ -2012,6 +2089,7 @@ def infra_error_count(receipt: dict[str, Any]) -> int:
 
 EXIT_INFRA = 3
 EXIT_REFUSED = 2
+EXIT_INCOMPLETE = 4
 
 
 def main(argv: Optional[Sequence[str]] = None) -> Any:
@@ -2034,11 +2112,16 @@ def main(argv: Optional[Sequence[str]] = None) -> Any:
 
 
 def exit_code(args_command: str, result: Any) -> int:
-    """0 = clean; ``EXIT_REFUSED`` (2) = compare refused a pair; ``EXIT_INFRA`` (3) = a run hit infrastructure errors."""
+    """0 = clean; ``EXIT_REFUSED`` (2) = ``compare`` refused a pair or found nothing comparable; ``EXIT_INFRA`` (3) = a run
+    hit infrastructure errors; ``EXIT_INCOMPLETE`` (4) = a requested suite was not measured (dataset missing or failing its
+    freeze check, or no toolchain while execution was permitted)."""
     if args_command == "compare":
-        return EXIT_REFUSED if result.get("refused") else 0
+        return EXIT_REFUSED if result.get("refused") or not result.get("comparable") else 0
     if args_command == "run" and isinstance(result, list):
-        return EXIT_INFRA if any(int(r.get("infra_errors") or 0) for r in result) else 0
+        if any(int(r.get("infra_errors") or 0) for r in result):
+            return EXIT_INFRA
+        if any(r.get("suites_unavailable") for r in result):
+            return EXIT_INCOMPLETE
     return 0
 
 
@@ -2050,7 +2133,9 @@ def cli(argv: Optional[Sequence[str]] = None) -> int:
     if code == EXIT_INFRA:
         print("infrastructure errors occurred (see infra_errors in the receipts): exit 3", file=sys.stderr)
     elif code == EXIT_REFUSED:
-        print(f"{result['refused']} comparison(s) refused as not comparable: exit 2", file=sys.stderr)
+        print(f"{result['refused']} comparison(s) refused, {result['comparable']} comparable: exit 2", file=sys.stderr)
+    elif code == EXIT_INCOMPLETE:
+        print("requested suite(s) not measured (see suites_unavailable in the receipts): exit 4", file=sys.stderr)
     return code
 
 

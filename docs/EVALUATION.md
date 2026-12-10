@@ -30,14 +30,19 @@ python -m orrery.quality_baseline build-anchor --shard-manifest <SHARDS>/manifes
   characters (default 65,536). The seed is set with `--seed` (default 0).
 - **Output.** The builder writes `anchor_docs.jsonl` and `anchor_manifest.json`. The manifest records the content hash
   (`docs_sha256`; its first 16 hex digits are the `anchor_id`), the source hashes, the selection rule and per-language counts.
+  Each hashed row holds the document only (`lang`, `path`, `text`, `sha1`, `repo`, `license`), so the id depends on the
+  documents and their order and on nothing else. Where each document sat in its held-out file (`source_file`,
+  `source_line`) is listed in the manifest's `doc_sources`, outside the hash.
 - **Immutability.** A rebuild into the same directory that gives identical content does nothing. A rebuild with
   different content is refused. `run` checks the content hash again before it scores anything.
 - **Deterministic.** The same shard set and arguments always give the same `docs_sha256`, so a copy in a scratch
   folder is as good as the original.
 - **The pinned v4 build.** The anchor built from `pretrain_shards_ml_v4` with default arguments is
-  `bbaf474dcb120b0d` (`docs_sha256 bbaf474dcb120b0d1e94b88ca5f874f4df49dd788ffca4e0f8ba670a21dd3836`). It holds 867 documents
+  `18f8b5d64c7b2f56` (`docs_sha256 18f8b5d64c7b2f56289b95a1203f539a44cb773bbb974775154ce8d1e7e8a7c0`). It holds 867 documents
   and 1.81 MB of text, which packs into 238 rows of 2,048 tokens over 25 languages. The anchor holds held-out source code, so
-  keep it outside the repository.
+  keep it outside the repository. The earlier id `bbaf474dcb120b0d` is the same 867 documents in the same order, from
+  before the row locations were moved out of the hash; its token rows and BPB are identical, but `compare` treats the two
+  ids as different anchors, so score new checkpoints on `18f8b5d64c7b2f56`.
 
 ## 2. Run
 
@@ -82,37 +87,71 @@ and the old value is restored afterwards.
 
 ### Running on a disposable Linux VM
 
-The full run is meant for a throwaway GCP Linux VM, with no Windows Sandbox. Native execution on the VM is still native
-execution, so the run must be started with `--allow-unsandboxed-exec` explicitly, and should be labelled:
+The full run is meant for a throwaway Linux VM (for example a GCP CPU VM), with no Windows Sandbox. Native execution
+on the VM is still native execution, so the run is started with `--allow-unsandboxed-exec` and labelled
+`--execution-environment disposable-gcp-vm`. `orrery-zero/ops/quality_baseline_vm.sh` does the whole recipe. It only
+reads the repository (bytecode caching is off; the venv, caches and outputs live outside the checkout).
 
-```
-python -m orrery.quality_baseline run --checkpoints <CKPT> --anchor <ANCHOR_DIR> --out-dir <OUT> --full \
-    --allow-unsandboxed-exec --execution-environment disposable-gcp-vm [--device cuda]
-```
+1. **Pack the inputs on the source machine** (Linux, macOS or Git Bash on Windows). The run reads the public eval
+   export, the anchor, the files of the eval registry's `scratch` and `work` roots (the gold-span contract freezes the
+   whole registry, so every registered file must be present), and the checkpoints:
 
-On Linux the existing executors find each toolchain on `PATH`: `g++ --version` (C++), `dotnet --version` (C#; the
-target framework is taken from the major version, and the restored project template is cached under
-`$ORRERY_MULTILANG_CACHE_DIR`, else `~/.cache/orrery/multilang`), `pwsh --version` (PowerShell), and `bash` from `PATH`
-(on Windows it is Git Bash). Python samples run with the evaluating interpreter (`sys.executable -I`). This was checked
-by reading `executors.detect_toolchains`; it has not been run on a Linux machine yet.
+   ```
+   EVALSETS=<public eval export> ANCHOR=<ANCHOR_DIR> SCRATCH=<coder scratch tree> WORK=<work root> \
+   CHECKPOINTS="<run-a>/hf <run-b>/hf" [TRAINING_MANIFEST=<SHARDS>/manifest.json] \
+       orrery-zero/ops/quality_baseline_vm.sh pack bundle.tar
+   ```
 
-Provisioning list (Debian or Ubuntu image):
+   Only the files the registry lists are copied from `SCRATCH` (its `scratch` entries) and `WORK` (its `work` entries,
+   `orrery-zero/eval_cache/...`). Each checkpoint goes to `checkpoints/<parent dir name>/<dir name>`, with a
+   `stage_receipt.json` beside it if there is one, so its label is unchanged.
+2. **Copy the repository and the bundle to the VM**, for example `gcloud compute scp bundle.tar <vm>:~` and a
+   `git clone` (or `git archive`) of the commit to evaluate. The receipt records the commit and whether the tree is dirty.
+3. **Set up and run on a fresh Ubuntu VM** (22.04 or 24.04; needs `sudo` and network for the packages):
+
+   ```
+   orrery-zero/ops/quality_baseline_vm.sh all ~/bundle.tar ~/qb_out --full
+   ```
+
+   `all` is `setup`, then extracting the bundle next to the tarball, then `run <bundle dir> <out dir> [args...]`; the
+   steps can also be called one at a time. `run` sets `ORRERY_PUBLIC_EVAL_ROOT=<bundle>/evalsets`,
+   `ORRERY_EVAL_SCRATCH_ROOT=<bundle>/scratch`, `ORRERY_EVAL_WORK_ROOT` and `ORRERY_WORK_ROOT` to `<bundle>/work`
+   (so the gold-span contract can freeze the registry) and `CUDA_VISIBLE_DEVICES=-1` unless it is set, and calls:
+
+   ```
+   python -m orrery.quality_baseline run --checkpoints <bundle>/checkpoints/*/* --anchor <bundle>/anchor \
+       --out-dir <OUT> --evalsets-root <bundle>/evalsets --allow-unsandboxed-exec \
+       --execution-environment disposable-gcp-vm --threads $(nproc) [--training-manifest <bundle>/training_manifest.json] \
+       [args...]
+   ```
+
+   It exits with the runner's code (3 for an infrastructure error, 4 for a requested suite that was not measured).
+
+`setup` installs, on Debian or Ubuntu:
 
 | Need | Package |
 |---|---|
-| Python 3 and a venv (3.12.10 was used here) | apt `python3`, `python3-venv`, `python3-pip` |
-| Model and evaluation code | pip `-r requirements.txt` (torch 2.14.1, transformers 5.24.1, safetensors 0.8.0, tokenizers 0.23.3) |
-| HumanEval+ / MBPP+ tests (they import numpy) | pip `numpy==2.5.5` (the `requirements-training.txt` pin), in the same venv that runs the evaluation |
+| Python 3 and a venv (3.12.10 was used here) | apt `python3`, `python3-venv`, `python3-pip`; the venv is `$QB_VENV`, default `~/.venv-orrery-qb` |
+| Model and evaluation code | the CPU wheel of `torch==2.14.1` (`https://download.pytorch.org/whl/cpu`), then pip `-r requirements.txt` |
+| HumanEval+ / MBPP+ tests (they import numpy) | pip `numpy==2.5.5` (the `requirements-training.txt` pin), in the same venv |
 | C++ (MultiPL-E C++) | apt `g++` |
-| C# (MultiPL-E C#) | apt `dotnet-sdk-8.0` (in the Ubuntu archive; on Debian, from the Microsoft package repository) |
-| PowerShell suite | apt `powershell` (from the Microsoft package repository, `packages.microsoft.com`) |
-| Bash suite | `bash` (preinstalled), plus the coreutils / util-linux tools the suite's tests call |
+| C# (MultiPL-E C#) | apt `dotnet-sdk-8.0` from the Ubuntu archive. The Microsoft repository (added for PowerShell) is pinned below the archive for `dotnet*` packages, so the two sources are not mixed |
+| PowerShell suite | apt `powershell` from the Microsoft package repository (`packages-microsoft-prod.deb` for the image's `VERSION_ID`) |
+| Bash suite | `bash`, `coreutils`, `util-linux` and `bsdextrautils` (`rev`, `column`, `hexdump`) |
 | Source commit in receipts | apt `git` |
 
-Before the full run, check that `python -m orrery.quality_baseline run ... --parts controls` reports
+On Linux the existing executors find each toolchain on `PATH`: `g++ --version` (C++), `dotnet --version` (C#; the
+target framework is taken from the major version, and the restored project template is cached under
+`$ORRERY_MULTILANG_CACHE_DIR`, which `run` sets to `~/.cache/orrery/multilang` unless it is set), `pwsh --version`
+(PowerShell), and `bash` from `PATH`. Python samples run with the evaluating interpreter (`sys.executable -I`). This
+was checked by reading `executors.detect_toolchains`; the script has been syntax-checked and its `pack` step run on
+Windows (Git Bash), but `setup` and `run` have not been run on a Linux machine yet.
+
+Before the full run, check that `orrery-zero/ops/quality_baseline_vm.sh run <bundle> <out> --parts controls` reports
 `result: passed` for every suite (and `partial` for MultiPL-E). A toolchain that is missing shows up there as
-`UNMEASURED` with the probe's reason. The first C# control runs `dotnet restore` once for the cached template. The
-template has no package references, but whether that restore needs network access on a fresh VM has not been checked.
+`UNMEASURED` with the probe's reason, and the run exits 4. The first C# control runs `dotnet restore` once for the
+cached template. The template has no package references, but whether that restore needs network access on a fresh VM
+has not been checked.
 
 ## 3. What a receipt contains
 
@@ -131,6 +170,8 @@ template has no package references, but whether that restore needs network acces
   - A `stage_receipt.json`'s `hf_repo` is not copied (it is shown as omitted).
   - Labels are settled for every checkpoint before anything is written. Two checkpoints whose directories give the
     same label get the first 8 hex digits of their weights sha256 appended, and the same directory listed twice is refused.
+    Labels are compared case-folded, because they name files and Windows and macOS file systems ignore case: `run-0`
+    and `RUN-0` count as the same label.
   - The timings and the peak working set.
 - **Numeric mode.**
   - The device type, the parameter dtypes, autocast, the float32 matmul precision and the thread count.
@@ -161,9 +202,12 @@ template has no package references, but whether that restore needs network acces
     `no_repeat_ngram_size=0`, `min_length=0`), recorded in `pass_at_1.generation_config`. The checkpoint's own
     `generation_config.json` is replaced on load (what was replaced is recorded), so it cannot change the greedy path.
   - Per suite:
-    - `valid`, `controls` and `validity_reason`. A suite is valid only when its controls ran and passed. With
-      negative controls only (MultiPL-E has no reference solutions) the controls are `partial` and the suite is not
-      valid. The markdown shows validity next to each suite.
+    - `valid`, `controls` and `validity_reason`. A suite is valid only when its controls ran and passed and none of
+      its model samples ended in `infra_error` or `skipped_toolchain` (those are harness failures, so the pass rate
+      would understate the model by an unknown amount). With negative controls only (MultiPL-E has no reference
+      solutions) the controls are `partial` and the suite is not valid. The markdown shows validity next to each suite.
+    - A requested suite whose dataset is missing or fails its freeze check still gets an entry: `status: UNMEASURED`,
+      `valid: false` and the `reason`, and the receipt lists it in `suites_unavailable`.
     - the pass rate with a 95 % Wilson interval over the full selected denominator. The generation budget is
       `run_e1_harness.plan_new_tokens(window, prompt_len, max_new_tokens)`. A prompt that leaves no room is
       `over_window`, and the suite's `over_window` record (`problems`, `names`, `denominator`) has the same shape as in
@@ -178,9 +222,15 @@ template has no package references, but whether that restore needs network acces
     - repetition: `rep4 = 1 - distinct/total` token 4-grams; a sample is repetitive at `rep4 >= 0.5` with at least 32 tokens.
     - the dataset's registry id, sha256, revision and selected problem ids.
   - `samples.jsonl` keeps every prompt id list, the generated ids, the raw text, the part of the completion used and the
-    program's sha256. Every row goes through `artifact_paths.portable_value`, like the receipt: a field that held a
-    local path (usually an executor `stderr_tail`) is replaced and listed in `redacted_fields`. The token ids are
-    never redacted, so the model's text can still be decoded from them.
+    program's sha256. Every row goes through `artifact_paths.portable_value`, like the receipt, and a text field in
+    which a local path was replaced (usually an executor `stderr_tail`) is listed in `redacted_fields`. Only the path
+    itself is replaced, by its `portable_path` label (`<WORK>/...` under the repository, else
+    `<WORK>/external/<16 hex digits of its sha256>/<file name>`); the rest of the message (an assertion, a compiler
+    error, a traceback's line numbers) is kept. Paths are recognised anywhere in a string: any Windows drive or UNC path,
+    a quoted absolute POSIX path, and an unquoted POSIX path under `/tmp`, `/var`, `/srv`, `/opt`, `/mnt`, `/home`,
+    `/Users`, `/root`, `/private`, `/run`, `/media`, `tempfile.gettempdir()`, `$TMPDIR` or `$HOME`. Every other
+    `portable_value` user (the likelihood report, the multilang and E1 receipts, the ladder and corpus receipts) gets the
+    same rule. The token ids are never redacted, so the model's text can still be decoded from them.
 - **Gold-span BPB.** The likelihood of the reference completion, scored with `likelihood_code_eval`. Items over the window
   are excluded and counted, never truncated. MultiPL-E has no reference solutions, so it is `UNMEASURED` there. The block
   reuses the likelihood eval's own checks:
@@ -223,8 +273,10 @@ template has no package references, but whether that restore needs network acces
   `seq_len`, the document masking, the device type, the parameter dtypes, autocast and the resolved intra-document
   backend (`numeric_mode.intra_doc_backend.resolved`). CPU fp32, CPU bf16 and CUDA bf16 are three different numeric modes.
 - pass@1 of a suite is compared only when the dataset sha256, the selected problem ids, the window, `max_new_tokens`,
-  the framing, the generation config, the execution backend and environment and the numeric mode are equal, and only
-  when the suite is valid in both receipts.
+  the framing, the generation config, the execution backend and environment, the toolchain version, `--timeout`,
+  `--compile-timeout`, `--workers` (parallel programs share the machine, so the worker count can turn a pass into a
+  timeout) and the numeric mode are equal, and only when the suite is valid in both receipts with no `infra_error` or
+  `skipped_toolchain` sample (checked again by `compare`, so an older receipt that still says `valid` is refused too).
 - `compare` applies these rules to receipts from any invocations:
 
   ```
@@ -232,9 +284,11 @@ template has no package references, but whether that restore needs network acces
   ```
 
   It reports every pair. A comparable pair gets its BPB delta (total and per language) and its pass@1 deltas. A pair
-  that is not comparable is refused, with the fields that differ, and the command exits 2.
-- Exit codes: `run` exits 3 when any execution (model sample or control) ended in an infrastructure error; `compare`
-  exits 2 when it refused a pair; otherwise 0.
+  that is not comparable is refused, with the fields that differ, and the command exits 2. It also exits 2 when nothing
+  at all was comparable (`comparable: 0`, for example receipts with no measured part in common).
+- Exit codes: `run` exits 3 when any execution (model sample or control) ended in an infrastructure error, else 4 when
+  a requested suite was not measured (`suites_unavailable`: its dataset was missing or failed its freeze check, or, with
+  execution permitted, its toolchain was missing); `compare` exits 2 as above; otherwise 0.
 - Anchor BPB is not the trainer's `val_bpb`. The local and cloud validation slices are separate series with different
   contents (TRAINING.md §6.3). The anchor is a third fixed slice that every checkpoint is scored on.
 - Before you decide between two candidates, measure replay variability on the hardware you will use (`--replay 3`), then
