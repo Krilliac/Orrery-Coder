@@ -38,7 +38,7 @@ MODES = ("quick", "full")
 
 
 def find_bash() -> str:
-    """A POSIX bash: $QB_BASH, else Git for Windows' bash next to git (``C:\Windows\System32\bash.exe`` is WSL and cannot
+    """A POSIX bash: $QB_BASH, else Git for Windows' bash next to git (the System32 bash.exe is WSL and cannot
     read Windows paths), else the first bash on PATH."""
     if os.environ.get("QB_BASH"):
         return os.environ["QB_BASH"]

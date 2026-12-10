@@ -132,3 +132,16 @@ want a fixed, lower value, and keep it the same for every run you intend to comp
 `bash orrery-zero/ops/gcp/test_qb_vm_startup.sh` (WSL or Linux): metadata and signed URLs are `file://` URLs, the run is a stub.
 It checks DONE, FAILED, the thread split, quick-then-full and the sha256 refusal. It does not exercise apt, the venv or the
 real `quality_baseline` run (those are covered by `quality_baseline_vm.sh` on a real VM, not yet run on Linux).
+
+## Notes from the 2026-12-10 preparation
+
+* Local checks: `--plan` at 4 and 8 threads (table above), a `--quick --limit-per-suite 2 --anchor-rows-per-language 1` smoke on
+  `1b-stage-2.25B-relay` (anchor BPB 0.622 on 25 rows, gold-span BPB for 4 suites, `weights_match` true). No isolation backend is
+  provisioned on the dev machine (no `exec_isolation.json`, no `orrery-exec` WSL distro), so the smoke ran without execution
+  and every pass@1 suite reported `UNMEASURED`; code execution is proven only by the VM first run, which should start with
+  `--extra-args "--parts controls"`-style checking of one process if you want to see the toolchains pass before the long run.
+* The under-trained-token scan runs on every checkpoint in seconds (embedding table only) when `token_histogram.npy` is in the bundle.
+  `recall_probes.py` and `arith_probes.py` are libraries without a CLI (they need a harness such as the ladder or quant gate to
+  call them); they are not part of this run.
+* The remote-code `.py` files in a cloud export are copied from the repository at export time and differ from the 2.25B export's;
+  the evaluator loads the in-package model class, and the receipt records their hashes.
