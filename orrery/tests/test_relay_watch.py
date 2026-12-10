@@ -1,4 +1,4 @@
-"""CPU unit tests for orrery-zero/ops/relay_watch.py (read-only HF cloud relay watcher)."""
+"""CPU unit tests for orrery-zero/ops/relay_watch.py (read-only cloud relay + local run watcher)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -98,3 +98,76 @@ def test_once_mode_prints_status(tmp_path: Path, capsys):
     assert rw.main(["--run-dir", str(tmp_path), "--once"]) == 0
     assert "stage=RUNNING" in capsys.readouterr().out
     assert rw.main(["--run-dir", str(tmp_path / "missing"), "--once"]) == 2
+
+
+def _train(step, loss=1.3, grad=0.1, t="2026-12-10T06:00:00+00:00"):
+    return json.dumps({"event": "train", "run_id": "r1", "step": step, "loss": loss, "grad_norm": grad,
+                       "tokens": step * 131072, "tokens_per_sec": 9500.0, "time_utc": t})
+
+
+def test_local_events_eval_save_abort_runstart_and_anomaly():
+    ls = rw.LocalState()
+    lines = [
+        json.dumps({"event": "run_start", "run_id": "r1", "resumed_from": "state.pt"}),
+        _train(1),
+        json.dumps({"event": "eval", "step": 1, "val_loss": 1.6, "val_bpb": 0.75, "tokens": 131072}),
+        json.dumps({"event": "save", "step": 1, "milestone": True, "reason": "1B", "path": "m.pt"}),
+        json.dumps({"event": "save", "step": 2, "milestone": False, "reason": "periodic", "path": "s.pt"}),
+        _train(2, loss=float("nan")),
+        "not json",
+        json.dumps({"event": "abort", "step": 2, "reason": "nonfinite", "error": "loss is nan"}),
+    ]
+    ev = rw.check_local_events(lines, ls, now_s=0, stall_min=25, loss_ceiling=3.0)
+    kinds = [e.split()[1] for e in ev]
+    assert kinds == ["RUN_START", "EVAL", "SAVE", "LOSS", "ABORT"]
+    assert "val_bpb=0.75" in ev[1]
+    # anomaly fires once while it persists, re-arms after a clean step
+    assert rw.check_local_events([_train(3, loss=float("inf"))], ls, now_s=1, stall_min=25, loss_ceiling=3.0) == []
+    rw.check_local_events([_train(4)], ls, now_s=2, stall_min=25, loss_ceiling=3.0)
+    assert ls.loss_warned is False
+
+
+def test_local_stall_only_after_training_was_seen():
+    idle = rw.LocalState()
+    assert rw.check_local_events([], idle, now_s=10_000, stall_min=25, loss_ceiling=3.0) == []
+    ls = rw.LocalState()
+    rw.check_local_events([_train(1)], ls, now_s=0, stall_min=25, loss_ceiling=3.0)
+    assert rw.check_local_events([], ls, now_s=24 * 60, stall_min=25, loss_ceiling=3.0) == []
+    ev = rw.check_local_events([], ls, now_s=25 * 60, stall_min=25, loss_ceiling=3.0)
+    assert len(ev) == 1 and ev[0].startswith("LOCAL STALL")
+    assert rw.check_local_events([], ls, now_s=30 * 60, stall_min=25, loss_ceiling=3.0) == []
+    rw.check_local_events([_train(2)], ls, now_s=31 * 60, stall_min=25, loss_ceiling=3.0)
+    assert ls.stall_warned is False
+
+
+def test_poll_local_reads_utf16_logs_and_keeps_partial_metrics_line(tmp_path: Path):
+    metrics = tmp_path / "metrics.jsonl"
+    metrics.write_text(_train(1) + "\n", encoding="utf-8")
+    coord = tmp_path / "coordinator_live.log"
+    coord.write_text("step 1 | loss=1.3\n", encoding="utf-16")  # BOM + UTF-16-LE, like PowerShell Tee
+    ls = rw.LocalState()
+    rw.arm_local(tmp_path, ls, now_s=0, stall_min=25)
+    assert ls.last["step"] == 1 and ls.last_train_s is None  # old event: armed idle
+
+    eval_line = json.dumps({"event": "eval", "step": 2, "val_loss": 1.5, "val_bpb": 0.7, "tokens": 1})
+    with metrics.open("a", encoding="utf-8") as f:
+        f.write(eval_line[:20])  # partial write
+    with coord.open("a", encoding="utf-16-le") as f:
+        f.write("RuntimeError: NCCL timeout\n")
+    ev = rw.poll_local(tmp_path, ls, now_s=60, stall_min=25, loss_ceiling=3.0)
+    assert ev == ["LOCAL LOG coordinator_live.log: RuntimeError: NCCL timeout"]
+    with metrics.open("a", encoding="utf-8") as f:
+        f.write(eval_line[20:] + "\n")
+    ev = rw.poll_local(tmp_path, ls, now_s=120, stall_min=25, loss_ceiling=3.0)
+    assert ev == ["LOCAL EVAL step=2 val_loss=1.5 val_bpb=0.7 tok=0.000B"]
+
+
+def test_main_auto_mode_picks_what_exists(tmp_path: Path, capsys):
+    (tmp_path / "metrics.jsonl").write_text(_train(7) + "\n", encoding="utf-8")
+    assert rw.main(["--run-dir", str(tmp_path), "--once"]) == 0
+    out = capsys.readouterr().out
+    assert "LOCAL run=r1 step=7" in out and "stage=" not in out
+    assert rw.main(["--run-dir", str(tmp_path), "--once", "--mode", "cloud"]) == 2
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert rw.main(["--run-dir", str(empty), "--once"]) == 2
