@@ -102,3 +102,20 @@ order, which does not matter (the digests are sorted and de-duplicated). **Not f
 rows without redaction tokens), so the text of the other rows changed after the digest was taken (cause not established). The
 stored values are the original-time digests; the current texts are covered by the k2 (normalised-text) and k3 indexes that
 `build_v4_index` derives from the text itself. The heldout side is `heldout_clean.jsonl` (15,178 documents).
+
+## First gate run on one shard (2026-12-10, probe; not a published family)
+
+Shard `part-00000` of stack-v3-train (21,025 repos, 268,932 files, all with a parseable `file_timestamp`, 102,163 stamped 2024+),
+source `stack_v3_train_fresh`, real v4 index (rebuilt as above) and an eval freeze of 69 files. Canaries: 60 run, none survived.
+(The canary bodies were made tag-unique for this run: with a real v4 index the old generic bodies overlapped held-out lines and
+were stopped by `heldout_overlap` instead of the gate under test.) Result: 1,829 files kept (3.35 MB, about 0.88 M tokens at
+3.82 bytes/token), 1,791 quarantined `before_window`, 204 `file_licence:licence_unknown_spdx`, 9 `row_licence:licence_unknown`.
+First-fail drops by gate: lang_scope 40,243 (outside the 25 languages), path_blocklist 6,496 (leetcode 3,338, codeforces 614,
+advent_of_code 535, euler 43, vendor 1,893), exercise 5,969, row_licence 207,501 (`licence_not_allowed`, i.e. `no_license`),
+meta_size 184, hygiene 482, file_licence 53, english 119, parse 86, exact_dedup against v4 48 (k1 21, k2 27), heldout_overlap 2,311,
+near_dup_v4 17, decon 1,209 (problem_id 987, 13gram 199), placeholder 149; phase B: repo cap 123, near-dup within the import 109,
+decon repo 3. Two zero-drop anomalies (fetch_verify_decode, ai_marker) were acknowledged. Kept bytes are dominated by TypeScript
+(1.74 MB) and C# (0.63 MB). The held-out line-overlap drop is large because generic short files share many lines with the
+held-out set; its threshold (0.20) was not changed. The eval freeze used a stand-in for the one missing required file
+(`orrery-zero/eval_cache/mbpp_sanitized_test.jsonl` does not exist anywhere on this machine): MBPP task ids 11 to 510 from
+`evalsets/mbpp`, a superset of the sanitized test set; a real freeze needs the real file.

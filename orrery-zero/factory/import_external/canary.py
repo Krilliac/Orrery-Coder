@@ -22,9 +22,12 @@ _EICAR = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + "EICAR" + "-STANDARD-ANTIVIRUS-TEST-F
 
 
 def _body(tag: str) -> str:
-    return (f"def compute_{tag}(values, scale):\n    total = 0\n    for item in values:\n"
-            f"        total += item * scale\n    return total\n\n\ndef report_{tag}(values):\n"
-            f"    return compute_{tag}(values, 2) + len(values)\n")
+    """A small valid Python module whose every line carries the tag, so no line is a common code line: against a real v4
+    index a canary made of ``total = 0`` / ``return total`` overlaps held-out files (heldout_line_overlap) and would be
+    stopped by the wrong gate."""
+    return (f"def compute_{tag}(values_{tag}, scale_{tag}):\n    total_{tag} = 0\n    for item_{tag} in values_{tag}:\n"
+            f"        total_{tag} += item_{tag} * scale_{tag}\n    return total_{tag}\n\n\ndef report_{tag}(values_{tag}):\n"
+            f"    return compute_{tag}(values_{tag}, 2) + len(values_{tag})\n")
 
 
 _ZH_LINE = "这个函数用于计算输入列表中所有元素的加权总和并返回结果，处理边界条件时需要特别注意空列表和负数的情况，"
