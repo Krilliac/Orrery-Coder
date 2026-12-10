@@ -1372,6 +1372,7 @@ const PALETTES = {
   energy:     [[0.0, [0.11, 0.15, 0.48]], [0.35, [0.22, 0.50, 1.00]], [0.70, [0.26, 0.92, 0.82]], [1.0, [1.00, 0.93, 0.58]]],
   cos:        [[0.0, [1.00, 0.42, 0.36]], [0.50, [0.26, 0.25, 0.62]], [1.0, [0.24, 0.94, 0.76]]],
   depth:      [[0.0, [0.22, 0.86, 1.00]], [0.50, [0.56, 0.48, 1.00]], [1.0, [1.00, 0.62, 0.30]]],
+  optstep:    [[0.0, [0.16, 0.30, 0.78]], [0.50, [0.80, 0.84, 0.92]], [1.0, [1.00, 0.52, 0.16]]],   // overlays.mjs lens 4
 };
 const GROUP_TINT = [[0.35, 0.82, 1.00], [0.56, 0.61, 1.00], [0.77, 0.55, 1.00], [0.44, 0.94, 0.82]]; // KV group 0..3
 const COL = {
@@ -1724,6 +1725,7 @@ const neuronGeo = new THREE.BufferGeometry();
   neuronGeo.setAttribute('aMeta', new THREE.BufferAttribute(metaAttr, 3));
   neuronGeo.setAttribute('aDataA', new THREE.BufferAttribute(new Float32Array(TOTAL_NEURONS * 4), 4));
   neuronGeo.setAttribute('aDataB', new THREE.BufferAttribute(new Float32Array(TOTAL_NEURONS * 4), 4));
+  neuronGeo.setAttribute('aOverlay', new THREE.BufferAttribute(new Float32Array(TOTAL_NEURONS).fill(-1), 1)); // overlays.mjs lens 4; < 0 = no data
   neuronGeo.boundingSphere = SCENE_SPHERE.clone();
 }
 
@@ -1747,6 +1749,8 @@ const neuronUniforms = {
   uEnergyMax: { value: 3.0 },
   uDeltaMin: { value: 0.05 },
   uDeltaMax: { value: 0.45 },
+  uOvMin: { value: 0.5 },      // overlays.mjs lens 4: log2 range of the optimizer step multiplier
+  uOvMax: { value: 2.0 },
 };
 
 const neuronMat = new THREE.ShaderMaterial({
@@ -1758,6 +1762,7 @@ const neuronMat = new THREE.ShaderMaterial({
     attribute vec3 aMeta;   // x=layer, y=index, z=hash jitter
     attribute vec4 aDataA;  // x=energy, y=gate.up cos, z=angle, w=delta
     attribute vec4 aDataB;
+    attribute float aOverlay; // overlay lens value (optimizer step multiplier); < 0 = no data
 
     uniform float uTime;
     uniform float uPx;
@@ -1778,6 +1783,8 @@ const neuronMat = new THREE.ShaderMaterial({
     uniform float uEnergyMax;
     uniform float uDeltaMin;
     uniform float uDeltaMax;
+    uniform float uOvMin;
+    uniform float uOvMax;
 
     varying vec3 vColor;
     varying float vAlpha;
@@ -1790,6 +1797,7 @@ const neuronMat = new THREE.ShaderMaterial({
     ${glslPalette('palEnergy', PALETTES.energy)}
     ${glslPalette('palCos', PALETTES.cos)}
     ${glslPalette('palDepth', PALETTES.depth)}
+    ${glslPalette('palOptStep', PALETTES.optstep)}
 
     void main() {
       float layer = aMeta.x;
@@ -1811,6 +1819,8 @@ const neuronMat = new THREE.ShaderMaterial({
       float intensity = eNorm;
       if (uLens < 0.5) intensity = dNorm;
       else if (uLens > 1.5 && uLens < 2.5) intensity = clamp(abs(gcos) * 2.2, 0.0, 1.0);
+      float oNorm = clamp((log2(max(aOverlay, 1e-6)) - uOvMin) / max(0.01, uOvMax - uOvMin), 0.0, 1.0);
+      if (uLens > 3.5) intensity = aOverlay < 0.0 ? 0.0 : abs(oNorm - 0.5) * 2.0;
 
       // Density LOD: a low-discrepancy hash decides which neurons are drawn; the top tail of the lens always is.
       float h2 = fract(aMeta.y * 0.61803398875 + layer * 0.137);
@@ -1835,7 +1845,8 @@ const neuronMat = new THREE.ShaderMaterial({
       if (uLens < 0.5) col = palPlasticity(dNorm);
       else if (uLens < 1.5) col = palEnergy(eNorm);
       else if (uLens < 2.5) col = palCos(cNorm);
-      else col = palDepth(layer / 19.0);
+      else if (uLens < 3.5) col = palDepth(layer / 19.0);
+      else col = aOverlay < 0.0 ? vec3(0.16, 0.18, 0.24) : palOptStep(oNorm);
 
       vec3 shockCol = mix(vec3(0.30, 1.0, 0.72), vec3(1.0, 0.55, 0.62), 0.5 + 0.5 * sin(aFinal * 2.0));
       col = mix(col, shockCol, clamp(shock * 0.85, 0.0, 0.85));
@@ -2781,6 +2792,7 @@ function updateAttentionHeads(jA, jB, frac) {
       if (state.lens === 0) samplePalette(PALETTES.plasticity, (delta - qdLo) / qdSpan, _rgb);
       else if (state.lens === 1) samplePalette(PALETTES.energy, (en - enLo) / enSpan, _rgb);
       else if (state.lens === 2) { const t = GROUP_TINT[h >> 2]; _rgb[0] = t[0]; _rgb[1] = t[1]; _rgb[2] = t[2]; }
+      else if (state.lens > 3) overlayHost.headColor('Q', l, h, _rgb);
       else samplePalette(PALETTES.depth, l / 19, _rgb);
       if (isSel) { _rgb[0] = 1; _rgb[1] = 1; _rgb[2] = 1; }
       qBase.set(_rgb, i * 3);
@@ -2811,6 +2823,7 @@ function updateAttentionHeads(jA, jB, frac) {
       if (state.lens === 0) samplePalette(PALETTES.plasticity, (delta - kdLo) / kdSpan, _rgb);
       else if (state.lens === 1) samplePalette(PALETTES.energy, (en - kvLo) / kvSpan, _rgb);
       else if (state.lens === 2) { const t = GROUP_TINT[kv]; _rgb[0] = t[0]; _rgb[1] = t[1]; _rgb[2] = t[2]; }
+      else if (state.lens > 3) overlayHost.headColor('KV', l, kv, _rgb);
       else samplePalette(PALETTES.depth, l / 19, _rgb);
       if (isSel) { _rgb[0] = 1; _rgb[1] = 1; _rgb[2] = 1; }
       kvBase.set(_rgb, i * 3);
@@ -3251,6 +3264,13 @@ const pct = (v, d = 1) => `${(v * 100).toFixed(d)}%`;     // internal numbers on
 // =========================================================================
 // Lens legend (same palette stops as the shaders)
 // =========================================================================
+// Host object for overlays.mjs (under-trained tokens, RoPE spectrum, optimizer lens, training-signal panels).
+// The three hooks are no-ops until that module loads; the page works without it.
+const overlayHost = window.__orreryOverlayHost = {
+  headColor: (kind, layer, head, rgb) => { rgb[0] = 0.30; rgb[1] = 0.33; rgb[2] = 0.42; },
+  pick: () => null,
+  bandTooltip: () => false,
+};
 const LENSES = [
   {
     name: 'Plasticity ΔW', pal: 'plasticity', unit: 'relative ‖ΔW‖ / ‖W‖',
@@ -4327,6 +4347,7 @@ const inWindow = (l) => l >= state.lMin && l <= state.lMax;
 // Returns the frontmost interactive thing under the ray: { type, layer?, head?, kv?, ... } or null.
 function pick() {
   let hit;
+  if (embedGroup.visible && (hit = overlayHost.pick(raycaster))) return hit;       // overlays.mjs markers
   // the mask plate is drawn over the scene, so it is also the first thing under the pointer
   if (tieGroup.visible && captionGroup.visible && first(maskPlate)) return { type: 'MASK' };
   if (headGroup.visible) {
@@ -4362,7 +4383,7 @@ function pick() {
   if (Math.abs(_pt.y) > 0.8) return null;
   const discHits = raycaster.intersectObjects(pickDiscs, false);
   const disc = discHits.find((h) => inWindow(h.object.userData.layer));
-  if (ropeGroup.visible && (hit = first(ropeMesh)) && inWindow(hit.instanceId)) return { type: 'BAND', layer: hit.instanceId };
+  if (ropeGroup.visible && (hit = first(ropeMesh)) && inWindow(hit.instanceId)) return { type: 'BAND', layer: hit.instanceId, radius: Math.hypot(hit.point.x, hit.point.z) };
   if (disc) return { type: 'FLOOR', layer: disc.object.userData.layer };
   return null;
 }
@@ -4436,7 +4457,11 @@ function describeHover(pk, x, y) {
         `out = down( silu(gate·x) ⊙ up·x )<br>${measured ? `mean weight norm ${fmtNum(v, 3)} <span class="tt-hint">(brightness)</span>` : 'per-stage norms are not in this snapshot'}`, measured ? 'both' : 'struct');
       break;
     }
+    case 'OVERLAY':
+      showTooltip(x, y, pk.title, pk.html, pk.tag);      // overlays.mjs escapes its own text
+      break;
     case 'BAND':
+      if (overlayHost.bandTooltip(pk, lay, x, y)) break;
       showTooltip(x, y, `L${pk.layer} · QK-RMSNorm + RoPE`,
         `q_norm γ mean ${fmtNum(lay.q_norm_mean, 4)} <span class="tt-hint">(outer edge)</span><br>k_norm γ mean ${fmtNum(lay.k_norm_mean, 4)} <span class="tt-hint">(inner edge)</span><br><span class="tt-hint">dash lanes: rotary position embedding, θ = 10000,<br>64 frequency pairs per head (drawn as 5 octaves)</span>${hint}`, 'both');
       break;
@@ -4471,7 +4496,7 @@ function processHover() {
     setHover(null);
   }
   describeHover(pk, ev.x, ev.y);
-  renderer.domElement.style.cursor = (pk.type === 'TIE' || pk.type === 'MASK' || pk.type === 'APEX' || pk.type === 'EMBED' || pk.type === 'RIB') ? 'help' : 'pointer';
+  renderer.domElement.style.cursor = (pk.type === 'TIE' || pk.type === 'MASK' || pk.type === 'APEX' || pk.type === 'EMBED' || pk.type === 'RIB' || pk.type === 'OVERLAY') ? 'help' : 'pointer';
 }
 
 renderer.domElement.addEventListener('pointerdown', (e) => { ptrDown = { x: e.clientX, y: e.clientY }; });
@@ -5215,6 +5240,13 @@ initSnapshots().catch((err) => {
   }
 });
 animate();
+Object.assign(overlayHost, {
+  THREE, scene, camera, renderer, state, LENSES, PALETTES, neuronGeo, neuronUniforms, ropeMesh, ropeGroup, embedGroup,
+  dotTex, SCENE_SPHERE, shared, curSnap, liveTokens, setLens, showTooltip, hideTooltip, escapeHtml, fmtNum, samplePalette,
+  updateLensLegend: () => { legendKey = ''; updateLensLegend(); }, redraw: () => applyTimelinePosition(state.scrubT, true),
+  dims: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, HEAD_DIM, EMBED_Y, BAND_R0, BAND_R1 },
+});
 </script>
+<script type="module" src="/overlays.mjs"></script>
 </body>
 </html>
