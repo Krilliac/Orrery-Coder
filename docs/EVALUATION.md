@@ -236,8 +236,10 @@ has not been checked.
     machine or its user, and never lists what may come before a path (a positive allowlist fails open):
     - a drive letter anywhere (`C:` and a separator, also glued to a flag such as `-IC:` or `/FoC:`), a
       drive-relative path (a drive letter not glued to a word, a colon and a directory name), the `?` and `.`
-      extended prefixes and UNC paths with any host (`10.0.0.5`, `_srv`), and `//server/` with any host unless the `//`
-      follows a word character, `)`, `]`, `}` or a scheme's `:` (so `n//2`, `b//c`, `${t//x/}` and `https://` are kept);
+      extended prefixes and UNC paths, and `//server/`, with any host (`10.0.0.5`, `_srv`) and whatever comes before
+      it; the only exemption is a URL scheme's `://`. Integer division (`n//2`, `a = b//c`) has no trailing `/` and is
+      kept, but code shaped like `//x/` (bash `${t//x/}`, or `data[n//2-1]+data[n//2])/2`) is blanked: a diagnostic or
+      completion text holding it loses its text in the receipt, and the token ids in `samples.jsonl` still hold it;
     - a `home`, `Users` or `root` directory and a profile folder (`AppData`, `OneDrive...`, `Desktop`, `Documents`,
       `Downloads`) between two separators, anywhere, any case;
     - a local POSIX root (`/tmp`, `/var`, `/srv`, `/opt`, `/mnt`, `/media`, `/Volumes`, `/private`, `/run`,
@@ -255,7 +257,8 @@ has not been checked.
     `orrery-zero/ops/run_status.py`, and this module's own `<WORK>/...` labels) are never touched. A guard test runs
     `portable_value` over every string of the committed json, jsonl and md files under `orrery/` and `orrery-zero/`:
     every repo-relative path, and every string that names no drive, UNC path, user or profile directory, `~/` or
-    absolute path, comes back unchanged (no exceptions needed).
+    absolute path, comes back unchanged. The one listed exception is that `//x/` code trade-off (5 strings in
+    `bash_suite.jsonl` and `coding_holdout.json` today).
     A string over 4,096 characters that contains a separator is blanked without being parsed. `Path` objects
     and bytes are redacted as text, and sets become lists. Executor stderr is redacted before it is cut to its tail,
     so a cut can never start inside a path. Every other `portable_value` user (the likelihood report, the multilang and

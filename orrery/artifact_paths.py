@@ -114,9 +114,9 @@ _STATIC_LOCAL_PATH = (
     r"|(?<![A-Za-z0-9])[A-Za-z]:[A-Za-z][A-Za-z0-9._$~ -]*[\\/]"  # a drive-relative path: C:Users\x
     r"|\\\\[?.]\\"                                 # \\?\ and \\.\ prefixes
     r"|\\\\[^\\/\s]+[\\/]"                         # UNC \\server\ (any host: \\wsl$\, \\10.0.0.5\, \\_srv\)
-    # //server/ with any host (10.0.0.5, _srv, name); not after a word char, ) ] } or a URL scheme's ':', so code
-    # (n//2, a = b//c, ${t//x/}) and https:// are kept
-    r"|(?<![\w)\]}:])//[A-Za-z0-9_$-][^/\s]*/"
+    # //server/ with any host; only a URL scheme's :// is exempt. Integer division (n//2, a = b//c) has no trailing
+    # '/' and is kept; code such as ${t//x/} is blanked (fail closed; the token ids keep the model's text)
+    r"|(?<!:)//[^/\s]+/"
     r"|[\"']/\S"                                   # a quoted absolute POSIX path (fail closed)
     r"|[\\/](?:home|users|root|documents and settings)[\\/]"
     r"|[\\/](?:appdata|onedrive[^\\/]*|desktop|documents|downloads)[\\/]"  # profile folders, also in a truncated tail

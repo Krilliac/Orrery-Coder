@@ -423,7 +423,7 @@ REPO_RELATIVE = ["orrery/data_pipeline.py", "orrery-zero/factory/data/x.json", "
                  "orrery-zero/tmp_cache/x", "docs/var_names.md", "orrery-zero/eval/multilang/data/humaneval.jsonl",
                  "orrery-zero/run/x.py", "a/var/b", "src/opt/x", "data/media/y", "x/scratch/z", "w/workspace/q",
                  "<WORK>/tmp/f.json", "<WORK>/external/0123456789abcdef/x.py", "app_file: app.py",
-                 "data[n//2] + data[n//2-1]", "sum(v[i:i+w])/w", "${t//[^aeiou]/}", "--- FILE: <path> ---",
+                 "data[n//2] + data[n//2-1]", "sum(v[i:i+w])/w", "--- FILE: <path> ---",
                  "see https://example.com/x/y", "a / b and 3/4"]
 
 
@@ -458,23 +458,35 @@ def test_an_absolute_path_with_a_unicode_first_character_is_blanked(local_user, 
 
 @pytest.mark.parametrize("text", ["//10.0.0.5/share/x", "x //192.168.1.2/s/y", "\\\\10.0.0.5\\share\\x",
                                   "//_srv/s/x", "see \\\\_srv\\s\\x now", "cp a '//host-1/s/x'", "(//$x/y/z)",
-                                  "err //10.0.0.5/share/x end", "err //_srv/s/x end", "err \\\\10.0.0.5\\share\\x end"])
+                                  "err //10.0.0.5/share/x end", "err //_srv/s/x end", "x//fileserver/share/x",
+                                  "a)//srv/s/x", "a)//fileserver/share/x", "err x//fileserver/share/x end",
+                                  "err a)//srv/s/x end", "err \\\\10.0.0.5\\share\\x end"])
 def test_unc_paths_with_any_host_are_blanked(local_user, text):
-    """Security review: a UNC host may start with a digit, '_' or '$' (an IP address, a service name)."""
+    """Security review: a UNC host may start with a digit, '_' or '$' (an IP address, a service name), and nothing
+    before the // exempts it except a URL scheme's ':'."""
     out = ap.portable_value(text, Path("/w"))
     assert out == ap.REDACTED_DIAGNOSTIC or out.startswith("<WORK>/external/"), out
-    assert "10.0" not in out and "192.168" not in out and "_srv" not in out and "host-1" not in out
+    for host in ("10.0", "192.168", "_srv", "host-1", "fileserver", "srv/s"):
+        assert host not in out, (text, out)
 
 
-@pytest.mark.parametrize("text", ["n//2", "a = b//c", "${t//x/}", "data[n//2] + d[(i)//2/k]", "x = (a+b)//2/3",
+@pytest.mark.parametrize("text", ["n//2", "a = b//c", "x = (a+b)//2", "https://huggingface.co/org/repo",
                                   "see https://example.com/a/b"])
-def test_integer_division_and_parameter_expansion_are_not_unc(local_user, text):
+def test_integer_division_and_urls_are_not_unc(local_user, text):
+    """Integer division has no trailing '/', and a URL scheme's :// is the one exemption."""
     assert ap.portable_value(text, Path("/w")) == text
+
+
+@pytest.mark.parametrize("text", ["${t//x/}", "${t//[^aeiou]/}", "x = (a+b)//2/3"])
+def test_code_shaped_like_a_unc_path_is_blanked(local_user, text):
+    """The accepted trade-off: model-written code shaped like //host/ is blanked (its token ids keep the text)."""
+    assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
 
 
 def _names_a_local_path(text: str) -> bool:
     """Reference for the guard: a drive, a UNC / extended prefix, a user or profile directory, ~/, a quoted '/', or an
-    absolute POSIX path (a '/' that does not continue a segment, followed by a non-separator)."""
+    absolute POSIX path (a '/' that does not continue a segment, followed by a non-separator). //host/ is left out on
+    purpose so that code shaped like it shows up as a listed exception below."""
     return re.search(r"[A-Za-z]:[\\/]|\\\\\S|[\\/](?:home|users|root|appdata|onedrive|desktop|documents|downloads)[\\/]"
                      r"|(?<![A-Za-z0-9])~[\w.-]*/|[\"']/\S|(?<![\w.\-/\\)\]}*])/[^\s/\\*]",
                      text, re.IGNORECASE) is not None
@@ -521,13 +533,17 @@ def test_committed_receipts_manifests_and_docs_keep_their_identity(monkeypatch):
       home / users / root component;
     - every other string that names no drive, UNC path, user or profile directory, ~/ or absolute path comes back
       unchanged.
-    No exceptions are needed today. Run without this machine's user name / home / temp dir, which blank any string
-    containing them on purpose."""
+    The one listed exception is the accepted //host/ trade-off: code in the bash suite and the coding holdout whose
+    text has '//', a run without whitespace and another '/' (${t//[^aeiou]/}, ${s//+/}, data[n//2-1]+data[n//2])/2)
+    is blanked: 5 strings today. Run without this machine's user name / home / temp dir, which blank any
+    string containing them on purpose."""
     for k in ("USERNAME", "USERPROFILE", "HOME", "USER", "LOGNAME"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/qb-neutral-temp")
+    unc_shape = re.compile(r"(?<!:)//[^/\s]+/")
+    exception_files = {"orrery-zero/eval/multilang/bash_suite.jsonl", "orrery/coding_holdout.json"}
     checked = relative = 0
-    changed = []
+    changed, excepted = [], []
     for name, s in _committed_strings():
         if _REPO_RELATIVE_SHAPE.fullmatch(s) and not re.search(r"(?i)(?:^|/)(?:home|users|root)/", s):
             relative += 1
@@ -535,6 +551,7 @@ def test_committed_receipts_manifests_and_docs_keep_their_identity(monkeypatch):
             continue
         checked += 1
         if ap.portable_value(s, ROOT) != s:
-            changed.append((name, s[:120]))
+            (excepted if name in exception_files and unc_shape.search(s) else changed).append((name, s[:120]))
     assert checked > 5000 and relative > 100, (checked, relative)
     assert not changed, changed[:20]
+    assert {name for name, _ in excepted} == exception_files and len(excepted) <= 8, excepted
