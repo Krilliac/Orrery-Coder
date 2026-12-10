@@ -555,3 +555,65 @@ def test_committed_receipts_manifests_and_docs_keep_their_identity(monkeypatch):
     assert checked > 5000 and relative > 100, (checked, relative)
     assert not changed, changed[:20]
     assert {name for name, _ in excepted} == exception_files and len(excepted) <= 8, excepted
+
+
+@pytest.fixture(params=["ubuntu", "root"])
+def vm_account(request, monkeypatch):
+    """A cloud VM / CI image: temp dir /tmp, a stock account name and its home."""
+    for k in ("USERNAME", "USERPROFILE", "LOGNAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("USER", request.param)
+    monkeypatch.setenv("HOME", "/root" if request.param == "root" else _w("/{H}/") + request.param)
+    monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/tmp")
+    return request.param
+
+
+@pytest.mark.parametrize("text", ["orrery-zero/tmp_cache/x", "<WORK>/tmp/f.json", "g++ (Ubuntu 13.2.0-23ubuntu4)",
+                                  "evalsets_root", "the runner is root-less", "<WORK>/external/0123456789abcdef/x.py"])
+def test_machine_literals_on_a_vm_keep_repo_paths_and_ordinary_words(vm_account, text):
+    """Review: the temp dir and $HOME literals count only when not glued to a name; a stock account name (root,
+    ubuntu, ...) is no user name to blank on."""
+    assert ap.portable_value(text, Path("/w")) == text
+    assert ap.portable_value({text: 1}, Path("/w")) == {text: 1}
+
+
+@pytest.mark.parametrize("text", ["cannot open /tmp/x", "cannot open `/tmp`", "cannot open {home}/x", _w("see /ro" + "ot/x"),
+                                  "-I/tmp/inc"])
+def test_machine_literals_on_a_vm_still_blank_real_paths(vm_account, text):
+    text = text.replace("{home}", "/root" if vm_account == "root" else _w("/{H}/") + vm_account)
+    assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
+
+
+@pytest.mark.parametrize("text", ["user nathanq not found", "user=nathanq@host", "NATHANQ: denied", "nathanq_cache",
+                                  _w("esc @@u002fnathanq@@u002fx"), "esc %255Cnathanq", "esc &#92;nathanq"])
+def test_a_user_name_is_caught_as_a_whole_word(local_user, text):
+    assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC
+
+
+@pytest.mark.parametrize("text", ["xnathanq", "nathanqs", "9nathanq9"])
+def test_a_user_name_glued_inside_a_longer_word_is_not_the_user(local_user, text):
+    assert ap.portable_value(text, Path("/w")) == text
+
+
+@pytest.mark.parametrize("path", ["/media/nathanq", "/run/media/nathanq", "/scratch/nathanq", "/data/nathanq/",
+                                  "/Volumes/nathanq", _w("@@@@server@@{H}$@@nathanq"), _w("@@@@server@@{u}@@nathanq"),
+                                  _w("@@@@server@@nathanq"), _w("@@@@server@@share@@nathanq"), _w("/gpfs/{H}2/nathanq")])
+def test_a_label_never_keeps_a_basename_that_may_be_a_user_directory(path):
+    """Review: a per-user parent (media, scratch, data, Volumes), a UNC share root or a users / home component anywhere
+    (the UNC drive included) labels the path with ``input``."""
+    label = ap.portable_path(path, Path("/w"))
+    assert label.startswith("<WORK>/external/") and label.endswith("/input"), label
+    out = ap.portable_value(path, Path("/w"))
+    assert USER not in out.lower(), out
+
+
+@pytest.mark.parametrize("path,name", [("/gpfs/proj/x.py", "x.py"), (_w("@@@@server@@share@@proj@@x.py"), "x.py"),
+                                       ("/media/nathanq/run.log", "run.log")])
+def test_a_label_keeps_an_ordinary_basename(path, name):
+    assert ap.portable_path(path, Path("/w")).endswith("/" + name)
+
+
+@pytest.mark.parametrize("text", ["label <WORK>/../gpfs/x", "label <WORK>/external/0123456789abcdef/../../../gpfs/x",
+                                  "see <WORK>/a/../../gpfs/x", "<WORK>/..", "x <WORK>/../gpfs"])
+def test_a_label_followed_by_a_parent_segment_is_not_masked(local_user, text):
+    assert ap.portable_value(text, Path("/w")) == ap.REDACTED_DIAGNOSTIC

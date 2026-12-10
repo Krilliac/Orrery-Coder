@@ -230,7 +230,9 @@ has not been checked.
     was blanked (usually an executor `stderr_tail`) is listed in `redacted_fields`. The token ids are never redacted,
     so the model's text can still be decoded from them.
   - **Redaction is whole-string and fails closed.** A string that is one path token (no whitespace, no `": "`) becomes
-    its `portable_path` label (`<WORK>/...` under the repository, else `<WORK>/external/<16 hex digits>/<file name>`),
+    its `portable_path` label (`<WORK>/...` under the repository, else `<WORK>/external/<16 hex digits>/<file name>`,
+    with `input` as the name when the basename may be a user's directory: a component holding `users` or `home`, the
+    UNC host and share included, a parent named `media`, `scratch`, `data` or `Volumes`, or a UNC share root),
     and the label is checked again. Any other string in which the detector finds a local path becomes
     `<local diagnostic redacted>` as a whole. The detector over-matches on purpose for anything that names this
     machine or its user, and never lists what may come before a path (a positive allowlist fails open):
@@ -250,8 +252,14 @@ has not been checked.
     - a quoted `/` followed by anything but a space, and any other absolute POSIX path: a `/` that does not continue a
       segment or close an expression, followed by a non-separator (a Unicode letter included);
     - a `file:` URL, percent-encoded `%5C`, `%2F` and `C%3A`, `~/` and `~name/`;
-    - the literal values of `tempfile.gettempdir()`, `$HOME`, `$USERPROFILE`, `$USERNAME`, `$USER` and `$LOGNAME`
-      (3 characters or more, any case).
+    - the literal values of `tempfile.gettempdir()`, `$HOME` and `$USERPROFILE` when not glued to a preceding name
+      character (`orrery-zero/tmp_cache` is not `/tmp`), and of `$USERNAME`, `$USER` and `$LOGNAME` as a whole word
+      (`_` and an escaped separator such as `\u002f` or `%5C` count as a boundary; `23ubuntu4` is not `ubuntu`); 3
+      characters or more, any case. Stock account names (`root`, `ubuntu`, `user`, `admin`, `runner`, `runneradmin`,
+      `vagrant`, `ec2-user`, `debian`, `pi`) are not used as a user name, since on a cloud VM or CI image they also
+      name a distro or a role in ordinary text (`g++ (Ubuntu 13.2.0-23ubuntu4)`, `evalsets_root`); paths under them
+      (their home directories) are still caught by the path rules. A `..` segment after a `<WORK>` label makes
+      the label count as an absolute path.
 
     Repo-relative paths that receipts record (`orrery/data_pipeline.py`, `orrery-zero/factory/data/x.json`,
     `orrery-zero/ops/run_status.py`, and this module's own `<WORK>/...` labels) are never touched. A guard test runs
@@ -260,8 +268,9 @@ has not been checked.
     absolute path, comes back unchanged. The one listed exception is that `//x/` code trade-off (5 strings in
     `bash_suite.jsonl` and `coding_holdout.json` today).
     A string over 4,096 characters that contains a separator is blanked without being parsed. `Path` objects
-    and bytes are redacted as text, and sets become lists. Executor stderr is redacted before it is cut to its tail,
-    so a cut can never start inside a path. Every other `portable_value` user (the likelihood report, the multilang and
+    and bytes are redacted as text, and sets become lists. Executor stderr (and the `dotnet restore` error) is redacted before it
+    is cut to its tail, so a cut does not start inside a path the detector would have seen whole; a path that the
+    executor's own output buffer already cut is checked like any other text. Every other `portable_value` user (the likelihood report, the multilang and
     E1 receipts, the ladder and corpus receipts) gets the same rule.
   - **The trade-off:** a diagnostic that mentions a local path loses all of its text (the assertion or compiler error
     with it), and the runner keeps no raw copy: neither the receipt nor `samples.jsonl` holds the unredacted stderr. To

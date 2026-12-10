@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import re
 import tempfile
 from typing import Any
@@ -93,10 +93,26 @@ def portable_path(path: str | Path, root: Path) -> str:
     except ValueError:
         pass
     name = target.name
-    if not name or name in (".", "..") or target.parent.name.lower() in ("users", "home"):
+    if not name or name in (".", "..") or _may_name_a_user(target):
         name = "input"
     identity = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:16]
     return f"<WORK>/external/{identity}/{name}"
+
+
+# Parents whose children are often one directory per user (removable media, cluster scratch, shared data disks).
+_PER_USER_PARENTS = frozenset({"media", "scratch", "data", "volumes"})
+
+
+def _may_name_a_user(target: PurePath) -> bool:
+    """Whether the basename of an external path may be a user's directory, so the label must not keep it: a component
+    (the UNC drive included) that contains ``users`` or ``home`` (``home$``, ``home2``), a per-user parent
+    (``/media/<u>``, ``/run/media/<u>``, ``/scratch/<u>``, ``/data/<u>``, ``/Volumes/<u>``), or a UNC share root or
+    the first directory under one (``\\\\server\\<u>``, ``\\\\server\\share\\<u>``)."""
+    if any("users" in part.lower() or "home" in part.lower() for part in target.parts):
+        return True
+    if target.parent.name.lower() in _PER_USER_PARENTS:
+        return True
+    return isinstance(target, PureWindowsPath) and target.drive.startswith("\\\\") and len(target.parts) <= 2
 
 
 REDACTED_DIAGNOSTIC = "<local diagnostic redacted>"
@@ -134,12 +150,23 @@ _STATIC_LOCAL_PATH = (
 )
 
 
-def _local_literals() -> list[str]:
-    """This machine's temp dir, home, profile and user name (at least 3 characters), as plain text."""
-    values = {tempfile.gettempdir(), os.environ.get("HOME"), os.environ.get("USERPROFILE"), os.environ.get("USERNAME"),
-              os.environ.get("USER"), os.environ.get("LOGNAME")}
+# Account names that VM, cloud and CI images ship with. They also name a distro or a role in ordinary text
+# ("g++ (Ubuntu 13.2.0-23ubuntu4)", "evalsets_root"), so they are not blanked on as a user name; a path under such an
+# account (its home directory, anything under the root account's home) is still caught by the path rules.
+COMMON_ACCOUNT_NAMES = frozenset({"root", "ubuntu", "user", "admin", "runner", "runneradmin", "vagrant", "ec2-user",
+                                  "debian", "pi"})
+
+
+# Where a user name may start: not after a letter or digit, except right after an escaped separator, which ends in
+# one (\u002f, \x2f, %2f, %255c, &#47; ...): an escaped separator before the name still names the user.
+_NAME_START = (r"(?:(?<![^\W_])|(?<=\\u002f)|(?<=\\u005c)|(?<=\\x2f)|(?<=\\x5c)|(?<=%2f)|(?<=%5c)|(?<=%252f)"
+               r"|(?<=%255c)|(?<=&#47;)|(?<=&#92;)|(?<=&#x2f;)|(?<=&#x5c;))")
+
+
+def _local_path_literals() -> list[str]:
+    """This machine's temp dir, home and profile (at least 3 characters), with both separator spellings."""
     out: set[str] = set()
-    for v in values:
+    for v in (tempfile.gettempdir(), os.environ.get("HOME"), os.environ.get("USERPROFILE")):
         v = (v or "").strip().rstrip("\\/")
         if len(v) >= 3:
             out.add(v)
@@ -147,9 +174,29 @@ def _local_literals() -> list[str]:
     return sorted(out, key=len, reverse=True)
 
 
+def _local_name_literals() -> list[str]:
+    """This machine's user name (at least 3 characters), unless it is a common account name."""
+    out: set[str] = set()
+    for v in (os.environ.get("USERNAME"), os.environ.get("USER"), os.environ.get("LOGNAME")):
+        v = (v or "").strip()
+        if len(v) >= 3 and v.casefold() not in COMMON_ACCOUNT_NAMES:
+            out.add(v)
+    return sorted(out, key=len, reverse=True)
+
+
+def _local_literals() -> list[str]:
+    """Every literal the detector adds for this machine (paths first by length, then user names)."""
+    return _local_path_literals() + _local_name_literals()
+
+
 def local_path_pattern() -> re.Pattern[str]:
-    """The fail-closed detector: anything that looks like a local path or names this machine's user."""
-    literals = "".join("|" + re.escape(v) for v in _local_literals())
+    """The fail-closed detector: anything that looks like a local path or names this machine's user.
+
+    A temp dir / home / profile literal counts only when it is not glued to a preceding name character (the lookbehind
+    of the static roots: orrery-zero/tmp_cache is not /tmp); a user name counts only as a whole word, with '_' read as a
+    boundary (nathanq_x is caught, 23ubuntu4 is not)."""
+    literals = "".join(rf"|(?<![A-Za-z0-9_.\-]){re.escape(v)}" for v in _local_path_literals())
+    literals += "".join(rf"|{_NAME_START}{re.escape(v)}(?![^\W_])" for v in _local_name_literals())
     return re.compile(f"(?:{_STATIC_LOCAL_PATH}{literals})", re.IGNORECASE)
 
 
@@ -173,10 +220,25 @@ def portable_text(text: str, root: Path) -> str:
     return REDACTED_DIAGNOSTIC if _flags(text) else text
 
 
+# A '..' path segment anywhere in the text: a label followed by one could climb out of WORK.
+_DOTDOT_SEGMENT = re.compile(r"(?<![^\s\\/])\.\.(?![^\s\\/])")
+
+
 def _flags(text: str) -> bool:
     """The detector, with this module's own labels (``<WORK>``, ``<WORK>/external/<id>``) read as a plain name: what
-    follows a label is repo-relative or a bare file name, and is checked like any other relative path."""
-    return has_local_path(LABEL_TOKEN.sub("WORKROOT", text))
+    follows a label is repo-relative or a bare file name, and is checked like any other relative path. Text with a
+    ``..`` segment is checked unmasked, so ``<WORK>/../x`` reads as an absolute path and is blanked."""
+    if _DOTDOT_SEGMENT.search(text):
+        return has_local_path(text)
+    return has_local_path(LABEL_TOKEN.sub("QbWorkLabel", text))
+
+
+def redacted_tail(text: str | None, n: int, root: Path) -> str:
+    """The last ``n`` characters of a diagnostic, redacted BEFORE slicing: the whole text is checked for local paths
+    first (a cut could otherwise start inside a path, with the user name cut to ``athanq/AppData/...``, past what the
+    detector sees), and a blanked text stays blanked."""
+    out = portable_text(text or "", root)
+    return out if out == REDACTED_DIAGNOSTIC else out[-n:]
 
 
 def portable_value(value: Any, root: Path) -> Any:

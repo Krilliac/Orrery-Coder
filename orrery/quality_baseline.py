@@ -84,6 +84,7 @@ import snr as SNR  # noqa: E402
 from import_external import decon as DECON  # noqa: E402
 from orrery import formats  # noqa: E402
 from orrery.artifact_paths import REDACTED_DIAGNOSTIC, portable_path, portable_value  # noqa: E402
+from orrery.artifact_paths import redacted_tail as _redacted_tail  # noqa: E402
 from orrery.bpb import bpb as bits_per_byte  # noqa: E402
 from orrery.document_prompts import (  # noqa: E402
     document_prompt_body,
@@ -1239,12 +1240,9 @@ def portable_sample_row(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def redacted_tail(text: Optional[str], n: int) -> str:
-    """The last ``n`` characters of an executor diagnostic, redacted BEFORE slicing: the whole tail is checked for local
-    paths first (a cut could otherwise start inside a path, with the user name cut to ``athanq/AppData/...``, past
-    what the detector sees), and a blanked tail stays blanked."""
-    out = portable_value(text or "", REPO_ROOT)
-    return out if out == REDACTED_DIAGNOSTIC else out[-n:]
+def redacted_tail(text: str | None, n: int) -> str:
+    """The last ``n`` characters of an executor diagnostic, redacted before slicing (``artifact_paths.redacted_tail``)."""
+    return _redacted_tail(text, n, REPO_ROOT)
 
 
 def gold_items(suite: str, problems: Sequence[Problem]) -> list[Any]:
