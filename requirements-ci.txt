@@ -1,0 +1,15 @@
+# CPU-only subset of requirements.txt for the fast CI tier (.github/workflows/tests.yml); see README "Tests" and review F22.
+# torch is installed first from the CPU wheel index (https://download.pytorch.org/whl/cpu), at the version pinned in
+# requirements.txt, so it is not listed here. Left out on purpose, because they are optional accelerators that need a GPU
+# toolchain and are skipped by the tests when absent: triton / triton-windows, flash-linear-attention, torchao.
+# Every pin below is copied from requirements.txt / requirements-training.txt / requirements-test.txt; keep them in step.
+numpy==2.5.5
+transformers==5.24.1
+safetensors==0.8.0
+tokenizers==0.23.3
+huggingface_hub==2.5.0
+pyarrow==26.0.1
+datasets==5.2.0
+pytest==9.2.0
+wasmtime==51.0.0
+-r requirements-data.txt

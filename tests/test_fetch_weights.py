@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ class FetchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(os.path.realpath(self.temp.name))  # the code resolves the root; Windows TEMP can be an 8.3 name
         self.folder = self.root / 'checkpoints' / 'dense-214m'
         self.folder.mkdir(parents=True)
         self.payload = b'verified shard bytes'

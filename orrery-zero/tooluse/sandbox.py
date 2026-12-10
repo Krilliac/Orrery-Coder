@@ -572,6 +572,8 @@ class Sandbox:
                 info = component.lstat()
             except FileNotFoundError:
                 continue
+            except UnicodeEncodeError:  # a lone surrogate cannot be a POSIX file name; Windows' wide API would not raise here
+                raise SandboxError(f"path is not valid text: {relative!r}") from None
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                 raise SandboxError("linked work paths are not allowed")
             if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:

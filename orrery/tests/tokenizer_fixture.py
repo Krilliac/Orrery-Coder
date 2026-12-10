@@ -7,6 +7,7 @@ needs no network, no dataset and no untracked files. One directory per process, 
 from __future__ import annotations
 
 import atexit
+import os
 from importlib import import_module
 import shutil
 import tempfile
@@ -62,7 +63,9 @@ def _build(dst: Path, pretokenizer: str = "gpt2") -> None:
 def tiny_tokenizer_dir(pretokenizer: str = "gpt2") -> Path:
     """Directory holding ``tokenizer.json`` and ``tokenizer_config.json`` (built once per process per pre-tokenizer)."""
     if pretokenizer not in _dirs:
-        root = Path(tempfile.mkdtemp(prefix="orrery_tiny_tok_"))
+        # realpath: on Windows CI runners TEMP is an 8.3 short name (an 8.3 name such as RUNNER~1) while pytest tmp_path is the
+        # long spelling of the same folder, so relative_tokenizer_dir sees no shared parent and refuses an "account path".
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="orrery_tiny_tok_")))
         atexit.register(shutil.rmtree, root, True)
         _build(root / "tok", pretokenizer)
         _dirs[pretokenizer] = root / "tok"

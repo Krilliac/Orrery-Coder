@@ -13,6 +13,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_multilang_corpus as fm  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def _work_root_outside_the_publish_orrery_layout(tmp_path, monkeypatch):
+    """``parse_args`` resolves the default corpus dir from the work root; a clean clone has no ``publish-orrery`` layout
+    and no ``ORRERY_WORK_ROOT``, so pin one under tmp (nothing is created there)."""
+    monkeypatch.setenv("ORRERY_WORK_ROOT", str(tmp_path / "work-root"))
+
+
 BODY = "x = 1\ny = 2\nname = value\n"
 SHA = "d" * 40
 
@@ -146,7 +153,9 @@ def test_new_secret_rules_are_linear_time():
     t0 = time.perf_counter()
     for case in cases:
         fm._SECRET_RE.search(case)
-    assert time.perf_counter() - t0 < 2.0
+    # Loose wall-clock bound on purpose: a quadratic regression on these 200 KB inputs takes minutes, while a shared CI
+    # runner took 2.1 s for the linear scan (GitHub run 48583821618).
+    assert time.perf_counter() - t0 < 20.0
 
 
 # ----------------------------------------------------------------------------- truncated downloads

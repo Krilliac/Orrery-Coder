@@ -474,6 +474,7 @@ def test_run_decodes_bytes_with_the_requested_encoding(monkeypatch):
     assert api._run(["x"], encoding="cp850") == "\u00e9" and api._run(["x"]) == "\ufffd"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="winuser.Win32UserApi drives userenv.dll and ctypes.set_last_error, which exist only on Windows")
 @pytest.mark.parametrize("error,raises", [(5, True), (2, False), (3, False), (0, False)])
 def test_delete_profile_checks_the_result(error, raises):
     api = winuser.Win32UserApi.__new__(winuser.Win32UserApi)

@@ -12,7 +12,7 @@ class WorkspaceToolsTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="orrery-tools-test-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(os.path.realpath(self.temporary.name))  # the code resolves the root; Windows TEMP can be an 8.3 name
         self.name = "source space $literal;[x].py"
         (self.root / self.name).write_bytes(b"def double(x):\r\n    return x + x\r\n")
         (self.root / "notes.txt").write_text("public fixture\n", encoding="utf-8")

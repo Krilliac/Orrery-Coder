@@ -1,5 +1,6 @@
 """Evidence, isolation and protocol checks for original local training fixtures."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,6 +39,7 @@ class ToolDialogueTests(unittest.TestCase):
         self.assertIn("uppercase", json.dumps(rows[-1]["messages"]))
         self.assertEqual(len([t for t in receipt["trace"] if t["action"]["tool"] == "edit"]), 2)
 
+    @unittest.skipUnless(os.name == "nt", "the scenario rotation includes the powershell dialect, which workspace_tools runs only through the pinned Windows PowerShell path")
     def test_missing_policy_is_not_changed_or_claimed_complete(self):
         with tempfile.TemporaryDirectory() as temp:
             rows, receipt = execute_scenario(make_scenario("unknown_policy", 1), Path(temp), protocol_system())
@@ -48,6 +50,7 @@ class ToolDialogueTests(unittest.TestCase):
         docs = next(t["result"] for t in receipt["trace"] if t["action"]["tool"] == "docs")
         self.assertEqual(docs["status"], "not_found")
 
+    @unittest.skipUnless(os.name == "nt", "the scenario rotation includes the powershell dialect, which workspace_tools runs only through the pinned Windows PowerShell path")
     def test_direct_path_is_supplied_and_discovery_earns_its_path(self):
         for number in (0, 1, 2, 3):
             item = make_scenario("deadline", number)
