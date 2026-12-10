@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -34,6 +35,20 @@ STARTUP = HERE / "qb_vm_startup.sh"
 GCLOUD = os.environ.get("GCLOUD", "gcloud")
 MAX_SIGN_SECONDS = 7 * 24 * 3600  # V4 signed URLs live at most 7 days
 MODES = ("quick", "full")
+
+
+def find_bash() -> str:
+    """A POSIX bash: $QB_BASH, else Git for Windows' bash next to git (``C:\Windows\System32\bash.exe`` is WSL and cannot
+    read Windows paths), else the first bash on PATH."""
+    if os.environ.get("QB_BASH"):
+        return os.environ["QB_BASH"]
+    git = shutil.which("git")
+    if os.name == "nt" and git:
+        for rel in ("bin/bash.exe", "../bin/bash.exe", "../../bin/bash.exe"):
+            cand = (Path(git).parent / rel).resolve()
+            if cand.is_file():
+                return str(cand)
+    return shutil.which("bash") or "bash"
 
 
 def sha256_file(path: Path) -> str:
@@ -97,7 +112,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     for key, val in (("TRAINING_MANIFEST", args.training_manifest), ("TOKEN_HISTOGRAM", args.token_histogram)):
         if val:
             env[key] = str(val)
-    subprocess.run(["bash", str(VM_SCRIPT), "pack-parts", str(out), *[str(c) for c in args.checkpoints]], env=env, check=True)
+    subprocess.run([find_bash(), str(VM_SCRIPT), "pack-parts", str(out), *[str(c) for c in args.checkpoints]], env=env, check=True)
     labels = [Path(c).resolve().parent.name for c in args.checkpoints]
     sums = {n: sha256_file(out / n) for n in part_names(labels)}
     (out / "bundle.sha256.json").write_text(json.dumps(sums, indent=2) + "\n", encoding="utf-8")
