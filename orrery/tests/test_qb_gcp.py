@@ -67,10 +67,13 @@ def test_sign_urls_maps_resources_and_enforces_limits():
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows), stderr="")
 
     got = qb.sign_urls(["gs://b/r/x", "gs://b/r/y"], "PUT", 3600, "sa@example.iam", "us-central1",
-                       headers={"x-goog-content-length-range": "0,5"}, runner=runner)
+                       headers=dict(qb.SIGNED_HEADERS), runner=runner)
     assert got == {"gs://b/r/x": "https://signed/x", "gs://b/r/y": "https://signed/y"}
     assert "--http-verb=PUT" in calls[0] and "--impersonate-service-account=sa@example.iam" in calls[0]
-    assert "--region=us-central1" in calls[0] and "--headers=^:^x-goog-content-length-range=0,5" in calls[0]
+    assert "--region=us-central1" in calls[0] and "--headers=x-goog-resumable=start,x-goog-if-generation-match=0" in calls[0]
+    with pytest.raises(SystemExit, match="cmd.exe-safe"):  # a comma or caret would need gcloud's ^:^ escape, which cmd eats
+        qb.sign_urls(["gs://b/r/x"], "PUT", 60, "sa@example.iam", "us-central1", headers={"x-goog-content-length-range": "0,5"},
+                     runner=runner)
     with pytest.raises(SystemExit, match="12 h"):
         qb.sign_urls(["gs://b/r/x"], "GET", 13 * 3600, "sa@example.iam", "us-central1", runner=runner)
 
@@ -94,8 +97,8 @@ def test_launch_prints_credential_free_command(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(qb, "sign_urls", fake_sign)
     monkeypatch.setattr(qb, "bucket_region", lambda b: "us-central1")
     monkeypatch.setattr(qb, "out_prefix_has_objects", lambda base: False)
-    rc = qb.main(["launch", "--bucket", "bkt", "--run", "run1", "--bundle-dir", str(tmp_path), "--project", "proj",
-                  "--instance", "qb-1", "--signer", "sa@example.iam", "--checkpoints", *labels, "--full-checkpoints", "ck-b"])
+    rc = qb.main(["launch", "--bucket", "bkt", "--run", "run1", "--bundle-dir", str(tmp_path), "--project", "proj-123",
+                  "--instance", "qb-1", "--signer", "qb-signer@proj-123.iam.gserviceaccount.com", "--checkpoints", *labels, "--full-checkpoints", "ck-b"])
     assert rc == 0
     cmd = capsys.readouterr().out
     assert "--no-service-account" in cmd and "--no-scopes" in cmd and "--max-run-duration=41h" in cmd
@@ -106,7 +109,7 @@ def test_launch_prints_credential_free_command(tmp_path, monkeypatch, capsys):
     assert all(u.startswith("https://signed.example/POST/") for u in put.values())
     assert seen["POST"][0] == 12 * 3600 and seen["POST"][3].startswith("gs://bkt/qb/run1/out/")
     assert seen["POST"][2]["x-goog-resumable"] == "start" and seen["POST"][2]["x-goog-if-generation-match"] == "0"
-    assert seen["POST"][2]["x-goog-content-length-range"] == f"0,{512 * 1024 * 1024}" and seen["GET"][2] is None
+    assert seen["POST"][2] == qb.SIGNED_HEADERS and seen["GET"][2] is None  # no length range: GCS ignores it on POST
     assert "progress.00.txt" in put and "vm.log" in put
     assert (meta / "qb-checkpoints.txt").read_text(encoding="utf-8") == "ck-a ck-b"
 
@@ -114,8 +117,8 @@ def test_launch_prints_credential_free_command(tmp_path, monkeypatch, capsys):
 def test_launch_refuses_a_checkpoint_missing_from_the_bundle(tmp_path):
     (tmp_path / "bundle.sha256.json").write_text(json.dumps({"repo.bundle": "0", "common.tar": "0"}), encoding="utf-8")
     with pytest.raises(SystemExit, match="ckpt-x.tar"):
-        qb.main(["launch", "--bucket", "b", "--run", "r", "--bundle-dir", str(tmp_path), "--project", "p",
-                 "--instance", "i", "--signer", "s@x", "--checkpoints", "x"])
+        qb.main(["launch", "--bucket", "bkt", "--run", "r", "--bundle-dir", str(tmp_path), "--project", "proj-123",
+                 "--instance", "qb-1", "--signer", "qb-signer@proj-123.iam.gserviceaccount.com", "--checkpoints", "x"])
 
 
 @pytest.mark.parametrize("bad", ["a/b", "../x", "x..y/z", "", ".x", "a b"])
@@ -124,14 +127,14 @@ def test_run_and_label_names_are_validated(bad, tmp_path):
         qb.run_base("bkt", bad)
     (tmp_path / "bundle.sha256.json").write_text("{}", encoding="utf-8")
     with pytest.raises(SystemExit):
-        qb.main(["launch", "--bucket", "b", "--run", "ok", "--bundle-dir", str(tmp_path), "--project", "p", "--instance", "i",
-                 "--signer", "s@x", "--checkpoints", bad])
+        qb.main(["launch", "--bucket", "bkt", "--run", "ok", "--bundle-dir", str(tmp_path), "--project", "proj-123", "--instance", "qb-1",
+                 "--signer", "qb-signer@proj-123.iam.gserviceaccount.com", "--checkpoints", bad])
 
 
 def test_launch_refuses_a_used_out_prefix_and_bad_hours(tmp_path, monkeypatch):
     (tmp_path / "bundle.sha256.json").write_text(json.dumps({n: "0" for n in qb.part_names(["a"])}), encoding="utf-8")
-    base = ["launch", "--bucket", "b", "--run", "r", "--bundle-dir", str(tmp_path), "--project", "p", "--instance", "i",
-            "--signer", "s@x", "--checkpoints", "a"]
+    base = ["launch", "--bucket", "bkt", "--run", "r", "--bundle-dir", str(tmp_path), "--project", "proj-123", "--instance", "qb-1",
+            "--signer", "qb-signer@proj-123.iam.gserviceaccount.com", "--checkpoints", "a"]
     monkeypatch.setattr(qb, "out_prefix_has_objects", lambda b: True)
     with pytest.raises(SystemExit, match="already holds objects"):
         qb.main(base)
@@ -149,10 +152,10 @@ def test_upload_and_fetch_print_commands_under_the_qb_prefix(tmp_path, capsys, m
     assert "gs://bkt/qb/r1/bundle/" in out and "--no-clobber" in out and ".hidden" not in out
     assert listed == ["gs://bkt/qb/r1/"]  # the whole run prefix must be empty before the first upload
     assert qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(tmp_path / "d"), "--instance", "qb-1",
-                    "--zone", "us-central1-a", "--project", "p"]) == 0
+                    "--zone", "us-central1-a", "--project", "proj-123"]) == 0
     out = capsys.readouterr().out
     assert "gs://bkt/qb/r1/out/*" in out and "NOT deleted" in out
-    assert "compute instances delete qb-1 --zone us-central1-a --project p" in out
+    assert "compute instances delete qb-1 --zone us-central1-a --project proj-123" in out
     assert not (tmp_path / "d").exists()  # printing creates nothing
 
 
@@ -211,7 +214,7 @@ def test_fetch_execute_unpacks_each_archive_safely(tmp_path, monkeypatch, capsys
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(qb.subprocess, "run", evil_cp)
-    with pytest.raises(Exception):
+    with pytest.raises(SystemExit, match="refusing member"):
         qb.main(["fetch", "--bucket", "bkt", "--run", "r1", "--dest", str(dest2), "--execute"])
     assert not (tmp_path / "escape.txt").exists() and not (dest2 / "escape.txt").exists()
 
@@ -240,7 +243,7 @@ def test_safe_extract_blocks_traversal_links_and_non_empty_targets(tmp_path):
         ti = tarfile.TarInfo("../escape.txt")
         ti.size = 1
         tf.addfile(ti, io.BytesIO(data))
-    with pytest.raises(Exception):
+    with pytest.raises(SystemExit, match="refusing member"):
         qb.safe_extract(evil, tmp_path / "out1")
     assert not (tmp_path / "escape.txt").exists()
     good = tmp_path / "good.tgz"
@@ -270,3 +273,110 @@ def test_gcloud_resolves_through_the_environment_then_which(monkeypatch):
     assert _load_fresh("qb_gcp_which").GCLOUD == "/opt/sdk/bin/gcloud"
     monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
     assert _load_fresh("qb_gcp_bare").GCLOUD == "gcloud"
+
+
+FAKE_GCLOUD = r'''
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(argv) + "\n")
+if argv[:3] == ["storage", "buckets", "describe"]:
+    print("US-CENTRAL1")
+elif argv[:2] == ["storage", "ls"]:
+    sys.stderr.write("ERROR: (gcloud.storage.ls) One or more URLs matched no objects.\n")
+    sys.exit(1)
+elif argv[:2] == ["storage", "sign-url"]:
+    urls = [a for a in argv[2:] if not a.startswith("--")]
+    print(json.dumps([{"resource": u, "signed_url": "https://signed.example/" + u.rsplit("/", 1)[1]} for u in urls]))
+'''
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the .cmd shim needs cmd.exe")
+def test_arguments_survive_a_cmd_shim_exactly(tmp_path, monkeypatch, capsys):
+    """gcloud on Windows is gcloud.cmd: cmd.exe expands %* unquoted (it eats ^ and acts on & | < >). The shim mirrors the
+    real wrapper's `"python" "gcloud.py" %* & goto ...` line and records the argv python receives."""
+    shim_dir = tmp_path / "sdk"
+    shim_dir.mkdir()
+    (shim_dir / "fake_gcloud.py").write_text(FAKE_GCLOUD, encoding="utf-8")
+    (shim_dir / "gcloud.cmd").write_text(
+        f'@echo off\r\n"{sys.executable}" "%~dp0fake_gcloud.py" %* & goto lastline\r\n:lastline\r\n'
+        '"%COMSPEC%" /C exit %ERRORLEVEL%\r\n', encoding="utf-8")
+    log = tmp_path / "argv.jsonl"
+    monkeypatch.setenv("FAKE_GCLOUD_LOG", str(log))
+    monkeypatch.setattr(qb, "GCLOUD", str(shim_dir / "gcloud.cmd"))
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "bundle.sha256.json").write_text(json.dumps({n: "0" * 64 for n in qb.part_names(["ck-a"])}), encoding="utf-8")
+    argv = ["launch", "--bucket", "bkt", "--run", "run1", "--bundle-dir", str(bundle), "--project", "proj-123",
+            "--instance", "qb-1", "--signer", "qb-signer@proj-123.iam.gserviceaccount.com", "--checkpoints", "ck-a",
+            "--max-hours", "2"]
+    assert qb.main(argv) == 0
+    assert "LIVE signed URLs" in capsys.readouterr().out
+    meta = next(p for p in bundle.iterdir() if p.is_dir())
+    files = {p.stem: p for p in sorted(meta.iterdir())}
+    create = qb.instance_create_command(qb.build_parser().parse_args(argv), files)
+    assert subprocess.run(create, check=False).returncode == 0
+    calls = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+    sa = "--impersonate-service-account=qb-signer@proj-123.iam.gserviceaccount.com"
+    assert calls[0] == ["storage", "ls", "gs://bkt/qb/run1/out/"]
+    assert calls[1] == ["storage", "buckets", "describe", "gs://bkt", "--format=value(location)"]
+    assert calls[2] == [*["storage", "sign-url"], *[f"gs://bkt/qb/run1/bundle/{n}" for n in qb.part_names(["ck-a"])],
+                        "--duration=43200s", "--http-verb=GET", "--region=us-central1", sa, "--format=json"]
+    outs = [f"gs://bkt/qb/run1/out/{n}" for n in qb.output_names(["ck-a"], [], "quick", 2)]
+    assert calls[3] == ["storage", "sign-url", *outs, "--duration=43200s", "--http-verb=POST", "--region=us-central1", sa,
+                        "--format=json", "--headers=x-goog-resumable=start,x-goog-if-generation-match=0"]
+    assert calls[4] == create[1:]  # every argument of the instance create arrives unchanged
+    assert "--no-restart-on-failure" in calls[4] and "--max-run-duration=3h" in calls[4]
+
+
+def _tar_with(path: Path, add) -> Path:
+    import io
+    import tarfile
+    with tarfile.open(path, "w:gz") as tf:
+        add(tf, tarfile, io)
+    return path
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "chardev", "abs", "dotdot", "dot", "backslash", "drive"])
+def test_safe_extract_refuses_every_non_plain_member(tmp_path, kind):
+    def add(tf, tarfile, io):
+        ti = tarfile.TarInfo("lbl/ok.txt"); ti.size = 1; tf.addfile(ti, io.BytesIO(b"x"))
+        name = {"abs": "/etc/x", "dotdot": "lbl/../../x", "dot": "lbl/./x", "backslash": "lbl\\..\\x", "drive": "C:x"}.get(kind, "lbl/l")
+        ti = tarfile.TarInfo(name)
+        if kind == "symlink":
+            ti.type, ti.linkname = tarfile.SYMTYPE, "lbl/ok.txt"
+        elif kind == "hardlink":
+            ti.type, ti.linkname = tarfile.LNKTYPE, "lbl/ok.txt"
+        elif kind == "fifo":
+            ti.type = tarfile.FIFOTYPE
+        elif kind == "chardev":
+            ti.type = tarfile.CHRTYPE
+        else:
+            ti.size = 1
+        tf.addfile(ti, io.BytesIO(b"x") if ti.size else None)
+    tgz = _tar_with(tmp_path / "a.tgz", add)
+    with pytest.raises(SystemExit, match="refusing member"):
+        qb.safe_extract(tgz, tmp_path / "out")
+    assert not (tmp_path / "out").exists()  # nothing is written before every member passed
+
+
+def test_safe_extract_caps_members_and_bytes(tmp_path):
+    def many(tf, tarfile, io):
+        for i in range(5):
+            ti = tarfile.TarInfo(f"lbl/{i}"); ti.size = 4; tf.addfile(ti, io.BytesIO(b"abcd"))
+    tgz = _tar_with(tmp_path / "m.tgz", many)
+    with pytest.raises(SystemExit, match="more than 3 members"):
+        qb.safe_extract(tgz, tmp_path / "o1", max_members=3)
+    with pytest.raises(SystemExit, match="more than 10 bytes"):
+        qb.safe_extract(tgz, tmp_path / "o2", max_bytes=10)
+    assert (qb.safe_extract(tgz, tmp_path / "o3") / "lbl" / "4").read_bytes() == b"abcd"
+
+
+@pytest.mark.parametrize("flag,value", [("--instance", "qb-1&calc"), ("--zone", "us-central1-a|x"), ("--project", "p^q"),
+                                        ("--machine-type", "n2>x"), ("--signer", "a@b.com")])
+def test_launch_refuses_names_that_cmd_would_interpret(tmp_path, flag, value):
+    (tmp_path / "bundle.sha256.json").write_text(json.dumps({n: "0" for n in qb.part_names(["a"])}), encoding="utf-8")
+    argv = ["launch", "--bucket", "bkt", "--run", "r", "--bundle-dir", str(tmp_path), "--project", "proj-123",
+            "--instance", "qb-1", "--signer", "qb-signer@proj-123.iam.gserviceaccount.com", "--checkpoints", "a", flag, value]
+    with pytest.raises(SystemExit, match="must match"):
+        qb.main(argv)
