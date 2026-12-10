@@ -16,8 +16,8 @@ LOG error lines. Silence means nothing changed, so ``--heartbeat-min`` can add a
 
 Usage (e.g. as a Claude Code Monitor command, or in a terminal)::
 
-    python -u orrery-zero/ops/relay_watch.py --run-dir D:/OrreryRuns/<run>            # auto: both if present
-    python -u orrery-zero/ops/relay_watch.py --run-dir D:/OrreryRuns/<run> --mode local
+    python -u orrery-zero/ops/relay_watch.py --run-dir "$ORRERY_RUN_DIR"            # auto: both if present
+    python -u orrery-zero/ops/relay_watch.py --run-dir "$ORRERY_RUN_DIR" --mode local
     python -u orrery-zero/ops/relay_watch.py --once                                    # status line(s), exit
 
 ``--run-dir`` defaults to ``$ORRERY_RUN_DIR`` and then the current directory.

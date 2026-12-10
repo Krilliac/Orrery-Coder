@@ -183,6 +183,24 @@ def parse_hf_job_logs(
     }
 
 
+def eval_at_or_before(evals: Any, global_step: int) -> dict[str, Any]:
+    """The newest eval taken at or before ``global_step`` (eval records carry ``step`` = handoff_step + cloud_step).
+
+    A pulled checkpoint is labelled with the eval of the weights it holds, not with whatever eval is
+    newest when the pull happens (the uploaded checkpoint can lag the live job by hundreds of steps).
+    Global steps, not cloud steps, so a later relay that restarts its cloud-step counter from a new
+    hand-off cannot pick up an older relay's eval. Returns {} when no eval qualifies.
+    """
+    best: dict[str, Any] = {}
+    for e in evals or ():
+        st = e.get("step")
+        if st is None or int(st) > int(global_step):
+            continue
+        if not best or int(st) >= int(best.get("step") or -1):
+            best = e
+    return best
+
+
 def _read_spend_ledger_usd(ledger_path: Path | None) -> float | None:
     """Sum recorded USD spend matching orrery_cloud_train.py (actual_usd for finalized_from_evidence, else estimated_usd)."""
     if ledger_path is None or not ledger_path.is_file():
@@ -686,10 +704,11 @@ class HFCloudBridge:
 
             handoff_tokens = int(cfg.get("handoff_tokens") or 0)
             handoff_step = int(cfg.get("handoff_step") or 0)
-            cloud_tokens = int(latest_doc.get("tokens_seen") or self._status.get("cloud_tokens") or 0)
-            if cloud_tokens <= 0:
-                tps_step = int(cfg.get("tokens_per_step") or 262144)
-                cloud_tokens = cloud_step * tps_step
+            # Tokens follow the checkpoint step (the step also names the weight file). The pointer's
+            # tokens_seen has been seen running ahead of its step by 65-191 steps, while the training log's
+            # cloud tokens are always exactly cloud_step * tokens_per_step.
+            tps_step = int(cfg.get("tokens_per_step") or 262144)
+            cloud_tokens = cloud_step * tps_step
             global_tokens = handoff_tokens + cloud_tokens
             global_step = handoff_step + cloud_step
 
@@ -726,7 +745,8 @@ class HFCloudBridge:
                 self._last_snapshot_pull_msg = "Remote checkpoint repo has no downloadable weights yet"
                 return
 
-            le = self._status.get("last_eval") or {}
+            _, eval_by_step = self._load_persisted_metrics()
+            le = eval_at_or_before(eval_by_step.values(), global_step)
             meta = {
                 "id": f"hf_step_{global_step:07d}",
                 "source": "hf_cloud",

@@ -1,0 +1,599 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 470" width="880" height="470" font-family="system-ui,-apple-system,&quot;Segoe UI&quot;,sans-serif" role="img" aria-label="Value-residual mixing weight λ, by layer and training time">
+<rect width="880" height="470" rx="10" fill="#ffffff"/>
+<text x="64" y="24" font-size="16" font-weight="600" fill="#191919">Value-residual mixing weight λ, by layer and training time</text>
+<text x="64" y="43" font-size="12" fill="#666666">v = λ·v_own + (1−λ)·v_layer0. Initialised at 0.5. Red = negative λ (layer subtracts its own values).</text>
+<rect x="65.0" y="59.0" width="21.1" height="16.9" rx="2" fill="#dfe4ea"><title>L19 @ 0.12B tokens: λ=+0.07</title></rect>
+<rect x="65.0" y="77.9" width="21.1" height="16.9" rx="2" fill="#e9ebed"><title>L18 @ 0.12B tokens: λ=+0.03</title></rect>
+<rect x="65.0" y="96.9" width="21.1" height="16.9" rx="2" fill="#ebecee"><title>L17 @ 0.12B tokens: λ=+0.02</title></rect>
+<rect x="65.0" y="115.8" width="21.1" height="16.9" rx="2" fill="#e4e7eb"><title>L16 @ 0.12B tokens: λ=+0.05</title></rect>
+<rect x="65.0" y="134.8" width="21.1" height="16.9" rx="2" fill="#dee3ea"><title>L15 @ 0.12B tokens: λ=+0.08</title></rect>
+<rect x="65.0" y="153.7" width="21.1" height="16.9" rx="2" fill="#d9e0e8"><title>L14 @ 0.12B tokens: λ=+0.10</title></rect>
+<rect x="65.0" y="172.7" width="21.1" height="16.9" rx="2" fill="#d6dde7"><title>L13 @ 0.12B tokens: λ=+0.12</title></rect>
+<rect x="65.0" y="191.6" width="21.1" height="16.9" rx="2" fill="#cbd6e4"><title>L12 @ 0.12B tokens: λ=+0.17</title></rect>
+<rect x="65.0" y="210.6" width="21.1" height="16.9" rx="2" fill="#b9c9de"><title>L11 @ 0.12B tokens: λ=+0.25</title></rect>
+<rect x="65.0" y="229.5" width="21.1" height="16.9" rx="2" fill="#8eabd1"><title>L10 @ 0.12B tokens: λ=+0.45</title></rect>
+<rect x="65.0" y="248.5" width="21.1" height="16.9" rx="2" fill="#799cca"><title>L9 @ 0.12B tokens: λ=+0.55</title></rect>
+<rect x="65.0" y="267.4" width="21.1" height="16.9" rx="2" fill="#7e9fcc"><title>L8 @ 0.12B tokens: λ=+0.52</title></rect>
+<rect x="65.0" y="286.4" width="21.1" height="16.9" rx="2" fill="#80a1cd"><title>L7 @ 0.12B tokens: λ=+0.51</title></rect>
+<rect x="65.0" y="305.3" width="21.1" height="16.9" rx="2" fill="#7297c8"><title>L6 @ 0.12B tokens: λ=+0.58</title></rect>
+<rect x="65.0" y="324.3" width="21.1" height="16.9" rx="2" fill="#769aca"><title>L5 @ 0.12B tokens: λ=+0.56</title></rect>
+<rect x="65.0" y="343.2" width="21.1" height="16.9" rx="2" fill="#7b9dcb"><title>L4 @ 0.12B tokens: λ=+0.54</title></rect>
+<rect x="65.0" y="362.2" width="21.1" height="16.9" rx="2" fill="#9bb4d5"><title>L3 @ 0.12B tokens: λ=+0.39</title></rect>
+<rect x="65.0" y="381.1" width="21.1" height="16.9" rx="2" fill="#a2b9d7"><title>L2 @ 0.12B tokens: λ=+0.36</title></rect>
+<rect x="65.0" y="400.1" width="21.1" height="16.9" rx="2" fill="#a2b9d7"><title>L1 @ 0.12B tokens: λ=+0.36</title></rect>
+<rect x="88.1" y="59.0" width="21.1" height="16.9" rx="2" fill="#e8d2d2"><title>L19 @ 0.51B tokens: λ=-0.30</title></rect>
+<rect x="88.1" y="77.9" width="21.1" height="16.9" rx="2" fill="#e2b8b9"><title>L18 @ 0.51B tokens: λ=-0.57</title></rect>
+<rect x="88.1" y="96.9" width="21.1" height="16.9" rx="2" fill="#e2b9ba"><title>L17 @ 0.51B tokens: λ=-0.56</title></rect>
+<rect x="88.1" y="115.8" width="21.1" height="16.9" rx="2" fill="#efeeee"><title>L16 @ 0.51B tokens: λ=-0.01</title></rect>
+<rect x="88.1" y="134.8" width="21.1" height="16.9" rx="2" fill="#ecedee"><title>L15 @ 0.51B tokens: λ=+0.02</title></rect>
+<rect x="88.1" y="153.7" width="21.1" height="16.9" rx="2" fill="#d4dce7"><title>L14 @ 0.51B tokens: λ=+0.12</title></rect>
+<rect x="88.1" y="172.7" width="21.1" height="16.9" rx="2" fill="#efefef"><title>L13 @ 0.51B tokens: λ=-0.00</title></rect>
+<rect x="88.1" y="191.6" width="21.1" height="16.9" rx="2" fill="#b8c8de"><title>L12 @ 0.51B tokens: λ=+0.26</title></rect>
+<rect x="88.1" y="210.6" width="21.1" height="16.9" rx="2" fill="#7b9dcb"><title>L11 @ 0.51B tokens: λ=+0.54</title></rect>
+<rect x="88.1" y="229.5" width="21.1" height="16.9" rx="2" fill="#4578ba"><title>L10 @ 0.51B tokens: λ=+0.79</title></rect>
+<rect x="88.1" y="248.5" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L9 @ 0.51B tokens: λ=+0.82</title></rect>
+<rect x="88.1" y="267.4" width="21.1" height="16.9" rx="2" fill="#4c7cbc"><title>L8 @ 0.51B tokens: λ=+0.75</title></rect>
+<rect x="88.1" y="286.4" width="21.1" height="16.9" rx="2" fill="#5180be"><title>L7 @ 0.51B tokens: λ=+0.73</title></rect>
+<rect x="88.1" y="305.3" width="21.1" height="16.9" rx="2" fill="#4175b9"><title>L6 @ 0.51B tokens: λ=+0.80</title></rect>
+<rect x="88.1" y="324.3" width="21.1" height="16.9" rx="2" fill="#5180be"><title>L5 @ 0.51B tokens: λ=+0.73</title></rect>
+<rect x="88.1" y="343.2" width="21.1" height="16.9" rx="2" fill="#5381bf"><title>L4 @ 0.51B tokens: λ=+0.72</title></rect>
+<rect x="88.1" y="362.2" width="21.1" height="16.9" rx="2" fill="#7fa0cc"><title>L3 @ 0.51B tokens: λ=+0.52</title></rect>
+<rect x="88.1" y="381.1" width="21.1" height="16.9" rx="2" fill="#81a2cd"><title>L2 @ 0.51B tokens: λ=+0.51</title></rect>
+<rect x="88.1" y="400.1" width="21.1" height="16.9" rx="2" fill="#80a1cc"><title>L1 @ 0.51B tokens: λ=+0.52</title></rect>
+<rect x="111.3" y="59.0" width="21.1" height="16.9" rx="2" fill="#dc9d9e"><title>L19 @ 0.99B tokens: λ=-0.85</title></rect>
+<rect x="111.3" y="77.9" width="21.1" height="16.9" rx="2" fill="#d78888"><title>L18 @ 0.99B tokens: λ=-1.08</title></rect>
+<rect x="111.3" y="96.9" width="21.1" height="16.9" rx="2" fill="#d68384"><title>L17 @ 0.99B tokens: λ=-1.12</title></rect>
+<rect x="111.3" y="115.8" width="21.1" height="16.9" rx="2" fill="#e3baba"><title>L16 @ 0.99B tokens: λ=-0.55</title></rect>
+<rect x="111.3" y="134.8" width="21.1" height="16.9" rx="2" fill="#eee9ea"><title>L15 @ 0.99B tokens: λ=-0.06</title></rect>
+<rect x="111.3" y="153.7" width="21.1" height="16.9" rx="2" fill="#cdd7e4"><title>L14 @ 0.99B tokens: λ=+0.16</title></rect>
+<rect x="111.3" y="172.7" width="21.1" height="16.9" rx="2" fill="#ebdfdf"><title>L13 @ 0.99B tokens: λ=-0.17</title></rect>
+<rect x="111.3" y="191.6" width="21.1" height="16.9" rx="2" fill="#b2c4dc"><title>L12 @ 0.99B tokens: λ=+0.28</title></rect>
+<rect x="111.3" y="210.6" width="21.1" height="16.9" rx="2" fill="#5f8ac2"><title>L11 @ 0.99B tokens: λ=+0.66</title></rect>
+<rect x="111.3" y="229.5" width="21.1" height="16.9" rx="2" fill="#326ab4"><title>L10 @ 0.99B tokens: λ=+0.88</title></rect>
+<rect x="111.3" y="248.5" width="21.1" height="16.9" rx="2" fill="#3169b4"><title>L9 @ 0.99B tokens: λ=+0.88</title></rect>
+<rect x="111.3" y="267.4" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L8 @ 0.99B tokens: λ=+0.81</title></rect>
+<rect x="111.3" y="286.4" width="21.1" height="16.9" rx="2" fill="#4779bb"><title>L7 @ 0.99B tokens: λ=+0.78</title></rect>
+<rect x="111.3" y="305.3" width="21.1" height="16.9" rx="2" fill="#386eb6"><title>L6 @ 0.99B tokens: λ=+0.85</title></rect>
+<rect x="111.3" y="324.3" width="21.1" height="16.9" rx="2" fill="#487abb"><title>L5 @ 0.99B tokens: λ=+0.77</title></rect>
+<rect x="111.3" y="343.2" width="21.1" height="16.9" rx="2" fill="#4a7bbc"><title>L4 @ 0.99B tokens: λ=+0.76</title></rect>
+<rect x="111.3" y="362.2" width="21.1" height="16.9" rx="2" fill="#779bca"><title>L3 @ 0.99B tokens: λ=+0.56</title></rect>
+<rect x="111.3" y="381.1" width="21.1" height="16.9" rx="2" fill="#7498c9"><title>L2 @ 0.99B tokens: λ=+0.57</title></rect>
+<rect x="111.3" y="400.1" width="21.1" height="16.9" rx="2" fill="#7498c9"><title>L1 @ 0.99B tokens: λ=+0.57</title></rect>
+<rect x="134.4" y="59.0" width="21.1" height="16.9" rx="2" fill="#db9898"><title>L19 @ 1.05B tokens: λ=-0.91</title></rect>
+<rect x="134.4" y="77.9" width="21.1" height="16.9" rx="2" fill="#d68384"><title>L18 @ 1.05B tokens: λ=-1.12</title></rect>
+<rect x="134.4" y="96.9" width="21.1" height="16.9" rx="2" fill="#d57e7f"><title>L17 @ 1.05B tokens: λ=-1.17</title></rect>
+<rect x="134.4" y="115.8" width="21.1" height="16.9" rx="2" fill="#e1b2b2"><title>L16 @ 1.05B tokens: λ=-0.64</title></rect>
+<rect x="134.4" y="134.8" width="21.1" height="16.9" rx="2" fill="#ede5e5"><title>L15 @ 1.05B tokens: λ=-0.10</title></rect>
+<rect x="134.4" y="153.7" width="21.1" height="16.9" rx="2" fill="#cdd7e5"><title>L14 @ 1.05B tokens: λ=+0.16</title></rect>
+<rect x="134.4" y="172.7" width="21.1" height="16.9" rx="2" fill="#eadada"><title>L13 @ 1.05B tokens: λ=-0.22</title></rect>
+<rect x="134.4" y="191.6" width="21.1" height="16.9" rx="2" fill="#b1c3dc"><title>L12 @ 1.05B tokens: λ=+0.29</title></rect>
+<rect x="134.4" y="210.6" width="21.1" height="16.9" rx="2" fill="#5c88c1"><title>L11 @ 1.05B tokens: λ=+0.68</title></rect>
+<rect x="134.4" y="229.5" width="21.1" height="16.9" rx="2" fill="#2f68b3"><title>L10 @ 1.05B tokens: λ=+0.89</title></rect>
+<rect x="134.4" y="248.5" width="21.1" height="16.9" rx="2" fill="#2f68b3"><title>L9 @ 1.05B tokens: λ=+0.89</title></rect>
+<rect x="134.4" y="267.4" width="21.1" height="16.9" rx="2" fill="#3e72b8"><title>L8 @ 1.05B tokens: λ=+0.82</title></rect>
+<rect x="134.4" y="286.4" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L7 @ 1.05B tokens: λ=+0.80</title></rect>
+<rect x="134.4" y="305.3" width="21.1" height="16.9" rx="2" fill="#356cb5"><title>L6 @ 1.05B tokens: λ=+0.86</title></rect>
+<rect x="134.4" y="324.3" width="21.1" height="16.9" rx="2" fill="#4779bb"><title>L5 @ 1.05B tokens: λ=+0.78</title></rect>
+<rect x="134.4" y="343.2" width="21.1" height="16.9" rx="2" fill="#497abb"><title>L4 @ 1.05B tokens: λ=+0.77</title></rect>
+<rect x="134.4" y="362.2" width="21.1" height="16.9" rx="2" fill="#769aca"><title>L3 @ 1.05B tokens: λ=+0.56</title></rect>
+<rect x="134.4" y="381.1" width="21.1" height="16.9" rx="2" fill="#7398c9"><title>L2 @ 1.05B tokens: λ=+0.57</title></rect>
+<rect x="134.4" y="400.1" width="21.1" height="16.9" rx="2" fill="#7297c8"><title>L1 @ 1.05B tokens: λ=+0.58</title></rect>
+<rect x="157.6" y="59.0" width="21.1" height="16.9" rx="2" fill="#d99091"><title>L19 @ 1.10B tokens: λ=-0.99</title></rect>
+<rect x="157.6" y="77.9" width="21.1" height="16.9" rx="2" fill="#d47c7d"><title>L18 @ 1.10B tokens: λ=-1.20</title></rect>
+<rect x="157.6" y="96.9" width="21.1" height="16.9" rx="2" fill="#d37879"><title>L17 @ 1.10B tokens: λ=-1.24</title></rect>
+<rect x="157.6" y="115.8" width="21.1" height="16.9" rx="2" fill="#dfacac"><title>L16 @ 1.10B tokens: λ=-0.70</title></rect>
+<rect x="157.6" y="134.8" width="21.1" height="16.9" rx="2" fill="#ebdfdf"><title>L15 @ 1.10B tokens: λ=-0.16</title></rect>
+<rect x="157.6" y="153.7" width="21.1" height="16.9" rx="2" fill="#ced8e5"><title>L14 @ 1.10B tokens: λ=+0.15</title></rect>
+<rect x="157.6" y="172.7" width="21.1" height="16.9" rx="2" fill="#e9d3d4"><title>L13 @ 1.10B tokens: λ=-0.29</title></rect>
+<rect x="157.6" y="191.6" width="21.1" height="16.9" rx="2" fill="#b1c3dc"><title>L12 @ 1.10B tokens: λ=+0.29</title></rect>
+<rect x="157.6" y="210.6" width="21.1" height="16.9" rx="2" fill="#5884c0"><title>L11 @ 1.10B tokens: λ=+0.70</title></rect>
+<rect x="157.6" y="229.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L10 @ 1.10B tokens: λ=+0.91</title></rect>
+<rect x="157.6" y="248.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L9 @ 1.10B tokens: λ=+0.91</title></rect>
+<rect x="157.6" y="267.4" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L8 @ 1.10B tokens: λ=+0.83</title></rect>
+<rect x="157.6" y="286.4" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L7 @ 1.10B tokens: λ=+0.80</title></rect>
+<rect x="157.6" y="305.3" width="21.1" height="16.9" rx="2" fill="#336bb5"><title>L6 @ 1.10B tokens: λ=+0.87</title></rect>
+<rect x="157.6" y="324.3" width="21.1" height="16.9" rx="2" fill="#4779bb"><title>L5 @ 1.10B tokens: λ=+0.78</title></rect>
+<rect x="157.6" y="343.2" width="21.1" height="16.9" rx="2" fill="#497abc"><title>L4 @ 1.10B tokens: λ=+0.77</title></rect>
+<rect x="157.6" y="362.2" width="21.1" height="16.9" rx="2" fill="#7599c9"><title>L3 @ 1.10B tokens: λ=+0.57</title></rect>
+<rect x="157.6" y="381.1" width="21.1" height="16.9" rx="2" fill="#7196c8"><title>L2 @ 1.10B tokens: λ=+0.58</title></rect>
+<rect x="157.6" y="400.1" width="21.1" height="16.9" rx="2" fill="#7196c8"><title>L1 @ 1.10B tokens: λ=+0.58</title></rect>
+<rect x="180.7" y="59.0" width="21.1" height="16.9" rx="2" fill="#d78a8b"><title>L19 @ 1.16B tokens: λ=-1.05</title></rect>
+<rect x="180.7" y="77.9" width="21.1" height="16.9" rx="2" fill="#d37778"><title>L18 @ 1.16B tokens: λ=-1.25</title></rect>
+<rect x="180.7" y="96.9" width="21.1" height="16.9" rx="2" fill="#d27475"><title>L17 @ 1.16B tokens: λ=-1.28</title></rect>
+<rect x="180.7" y="115.8" width="21.1" height="16.9" rx="2" fill="#dea7a7"><title>L16 @ 1.16B tokens: λ=-0.75</title></rect>
+<rect x="180.7" y="134.8" width="21.1" height="16.9" rx="2" fill="#ebdddd"><title>L15 @ 1.16B tokens: λ=-0.19</title></rect>
+<rect x="180.7" y="153.7" width="21.1" height="16.9" rx="2" fill="#cad5e4"><title>L14 @ 1.16B tokens: λ=+0.17</title></rect>
+<rect x="180.7" y="172.7" width="21.1" height="16.9" rx="2" fill="#e7cecf"><title>L13 @ 1.16B tokens: λ=-0.34</title></rect>
+<rect x="180.7" y="191.6" width="21.1" height="16.9" rx="2" fill="#b0c3dc"><title>L12 @ 1.16B tokens: λ=+0.29</title></rect>
+<rect x="180.7" y="210.6" width="21.1" height="16.9" rx="2" fill="#5784c0"><title>L11 @ 1.16B tokens: λ=+0.71</title></rect>
+<rect x="180.7" y="229.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L10 @ 1.16B tokens: λ=+0.91</title></rect>
+<rect x="180.7" y="248.5" width="21.1" height="16.9" rx="2" fill="#2e67b3"><title>L9 @ 1.16B tokens: λ=+0.89</title></rect>
+<rect x="180.7" y="267.4" width="21.1" height="16.9" rx="2" fill="#3c71b7"><title>L8 @ 1.16B tokens: λ=+0.83</title></rect>
+<rect x="180.7" y="286.4" width="21.1" height="16.9" rx="2" fill="#4476ba"><title>L7 @ 1.16B tokens: λ=+0.79</title></rect>
+<rect x="180.7" y="305.3" width="21.1" height="16.9" rx="2" fill="#346cb5"><title>L6 @ 1.16B tokens: λ=+0.86</title></rect>
+<rect x="180.7" y="324.3" width="21.1" height="16.9" rx="2" fill="#4678ba"><title>L5 @ 1.16B tokens: λ=+0.78</title></rect>
+<rect x="180.7" y="343.2" width="21.1" height="16.9" rx="2" fill="#4879bb"><title>L4 @ 1.16B tokens: λ=+0.77</title></rect>
+<rect x="180.7" y="362.2" width="21.1" height="16.9" rx="2" fill="#7499c9"><title>L3 @ 1.16B tokens: λ=+0.57</title></rect>
+<rect x="180.7" y="381.1" width="21.1" height="16.9" rx="2" fill="#7096c8"><title>L2 @ 1.16B tokens: λ=+0.59</title></rect>
+<rect x="180.7" y="400.1" width="21.1" height="16.9" rx="2" fill="#7096c8"><title>L1 @ 1.16B tokens: λ=+0.59</title></rect>
+<rect x="203.9" y="59.0" width="21.1" height="16.9" rx="2" fill="#d78788"><title>L19 @ 1.22B tokens: λ=-1.08</title></rect>
+<rect x="203.9" y="77.9" width="21.1" height="16.9" rx="2" fill="#d27374"><title>L18 @ 1.22B tokens: λ=-1.29</title></rect>
+<rect x="203.9" y="96.9" width="21.1" height="16.9" rx="2" fill="#d17171"><title>L17 @ 1.22B tokens: λ=-1.31</title></rect>
+<rect x="203.9" y="115.8" width="21.1" height="16.9" rx="2" fill="#dda3a3"><title>L16 @ 1.22B tokens: λ=-0.79</title></rect>
+<rect x="203.9" y="134.8" width="21.1" height="16.9" rx="2" fill="#ead8d8"><title>L15 @ 1.22B tokens: λ=-0.24</title></rect>
+<rect x="203.9" y="153.7" width="21.1" height="16.9" rx="2" fill="#cbd6e4"><title>L14 @ 1.22B tokens: λ=+0.17</title></rect>
+<rect x="203.9" y="172.7" width="21.1" height="16.9" rx="2" fill="#e7cbcc"><title>L13 @ 1.22B tokens: λ=-0.37</title></rect>
+<rect x="203.9" y="191.6" width="21.1" height="16.9" rx="2" fill="#afc2db"><title>L12 @ 1.22B tokens: λ=+0.30</title></rect>
+<rect x="203.9" y="210.6" width="21.1" height="16.9" rx="2" fill="#5482bf"><title>L11 @ 1.22B tokens: λ=+0.72</title></rect>
+<rect x="203.9" y="229.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L10 @ 1.22B tokens: λ=+0.91</title></rect>
+<rect x="203.9" y="248.5" width="21.1" height="16.9" rx="2" fill="#2c66b2"><title>L9 @ 1.22B tokens: λ=+0.90</title></rect>
+<rect x="203.9" y="267.4" width="21.1" height="16.9" rx="2" fill="#3a70b7"><title>L8 @ 1.22B tokens: λ=+0.84</title></rect>
+<rect x="203.9" y="286.4" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L7 @ 1.22B tokens: λ=+0.80</title></rect>
+<rect x="203.9" y="305.3" width="21.1" height="16.9" rx="2" fill="#336bb5"><title>L6 @ 1.22B tokens: λ=+0.87</title></rect>
+<rect x="203.9" y="324.3" width="21.1" height="16.9" rx="2" fill="#4577ba"><title>L5 @ 1.22B tokens: λ=+0.79</title></rect>
+<rect x="203.9" y="343.2" width="21.1" height="16.9" rx="2" fill="#4779bb"><title>L4 @ 1.22B tokens: λ=+0.78</title></rect>
+<rect x="203.9" y="362.2" width="21.1" height="16.9" rx="2" fill="#7498c9"><title>L3 @ 1.22B tokens: λ=+0.57</title></rect>
+<rect x="203.9" y="381.1" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L2 @ 1.22B tokens: λ=+0.59</title></rect>
+<rect x="203.9" y="400.1" width="21.1" height="16.9" rx="2" fill="#7096c8"><title>L1 @ 1.22B tokens: λ=+0.59</title></rect>
+<rect x="227.0" y="59.0" width="21.1" height="16.9" rx="2" fill="#d68384"><title>L19 @ 1.27B tokens: λ=-1.12</title></rect>
+<rect x="227.0" y="77.9" width="21.1" height="16.9" rx="2" fill="#d17071"><title>L18 @ 1.27B tokens: λ=-1.32</title></rect>
+<rect x="227.0" y="96.9" width="21.1" height="16.9" rx="2" fill="#d16d6e"><title>L17 @ 1.27B tokens: λ=-1.35</title></rect>
+<rect x="227.0" y="115.8" width="21.1" height="16.9" rx="2" fill="#dc9e9f"><title>L16 @ 1.27B tokens: λ=-0.84</title></rect>
+<rect x="227.0" y="134.8" width="21.1" height="16.9" rx="2" fill="#e9d6d6"><title>L15 @ 1.27B tokens: λ=-0.26</title></rect>
+<rect x="227.0" y="153.7" width="21.1" height="16.9" rx="2" fill="#cbd6e4"><title>L14 @ 1.27B tokens: λ=+0.17</title></rect>
+<rect x="227.0" y="172.7" width="21.1" height="16.9" rx="2" fill="#e6c8c9"><title>L13 @ 1.27B tokens: λ=-0.40</title></rect>
+<rect x="227.0" y="191.6" width="21.1" height="16.9" rx="2" fill="#aec1db"><title>L12 @ 1.27B tokens: λ=+0.30</title></rect>
+<rect x="227.0" y="210.6" width="21.1" height="16.9" rx="2" fill="#5381bf"><title>L11 @ 1.27B tokens: λ=+0.72</title></rect>
+<rect x="227.0" y="229.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L10 @ 1.27B tokens: λ=+0.91</title></rect>
+<rect x="227.0" y="248.5" width="21.1" height="16.9" rx="2" fill="#2d67b3"><title>L9 @ 1.27B tokens: λ=+0.90</title></rect>
+<rect x="227.0" y="267.4" width="21.1" height="16.9" rx="2" fill="#3c71b7"><title>L8 @ 1.27B tokens: λ=+0.83</title></rect>
+<rect x="227.0" y="286.4" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L7 @ 1.27B tokens: λ=+0.80</title></rect>
+<rect x="227.0" y="305.3" width="21.1" height="16.9" rx="2" fill="#346bb5"><title>L6 @ 1.27B tokens: λ=+0.87</title></rect>
+<rect x="227.0" y="324.3" width="21.1" height="16.9" rx="2" fill="#4477ba"><title>L5 @ 1.27B tokens: λ=+0.79</title></rect>
+<rect x="227.0" y="343.2" width="21.1" height="16.9" rx="2" fill="#4779bb"><title>L4 @ 1.27B tokens: λ=+0.78</title></rect>
+<rect x="227.0" y="362.2" width="21.1" height="16.9" rx="2" fill="#7398c9"><title>L3 @ 1.27B tokens: λ=+0.57</title></rect>
+<rect x="227.0" y="381.1" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L2 @ 1.27B tokens: λ=+0.59</title></rect>
+<rect x="227.0" y="400.1" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L1 @ 1.27B tokens: λ=+0.59</title></rect>
+<rect x="250.1" y="59.0" width="21.1" height="16.9" rx="2" fill="#d57f80"><title>L19 @ 1.32B tokens: λ=-1.17</title></rect>
+<rect x="250.1" y="77.9" width="21.1" height="16.9" rx="2" fill="#d16d6e"><title>L18 @ 1.32B tokens: λ=-1.35</title></rect>
+<rect x="250.1" y="96.9" width="21.1" height="16.9" rx="2" fill="#d06a6b"><title>L17 @ 1.32B tokens: λ=-1.38</title></rect>
+<rect x="250.1" y="115.8" width="21.1" height="16.9" rx="2" fill="#db9b9b"><title>L16 @ 1.32B tokens: λ=-0.88</title></rect>
+<rect x="250.1" y="134.8" width="21.1" height="16.9" rx="2" fill="#e8d1d1"><title>L15 @ 1.32B tokens: λ=-0.31</title></rect>
+<rect x="250.1" y="153.7" width="21.1" height="16.9" rx="2" fill="#cad5e4"><title>L14 @ 1.32B tokens: λ=+0.17</title></rect>
+<rect x="250.1" y="172.7" width="21.1" height="16.9" rx="2" fill="#e5c5c5"><title>L13 @ 1.32B tokens: λ=-0.44</title></rect>
+<rect x="250.1" y="191.6" width="21.1" height="16.9" rx="2" fill="#aec1db"><title>L12 @ 1.32B tokens: λ=+0.30</title></rect>
+<rect x="250.1" y="210.6" width="21.1" height="16.9" rx="2" fill="#5180be"><title>L11 @ 1.32B tokens: λ=+0.73</title></rect>
+<rect x="250.1" y="229.5" width="21.1" height="16.9" rx="2" fill="#2964b2"><title>L10 @ 1.32B tokens: λ=+0.92</title></rect>
+<rect x="250.1" y="248.5" width="21.1" height="16.9" rx="2" fill="#2d66b3"><title>L9 @ 1.32B tokens: λ=+0.90</title></rect>
+<rect x="250.1" y="267.4" width="21.1" height="16.9" rx="2" fill="#3b70b7"><title>L8 @ 1.32B tokens: λ=+0.84</title></rect>
+<rect x="250.1" y="286.4" width="21.1" height="16.9" rx="2" fill="#4175b9"><title>L7 @ 1.32B tokens: λ=+0.80</title></rect>
+<rect x="250.1" y="305.3" width="21.1" height="16.9" rx="2" fill="#346bb5"><title>L6 @ 1.32B tokens: λ=+0.87</title></rect>
+<rect x="250.1" y="324.3" width="21.1" height="16.9" rx="2" fill="#4577ba"><title>L5 @ 1.32B tokens: λ=+0.79</title></rect>
+<rect x="250.1" y="343.2" width="21.1" height="16.9" rx="2" fill="#4678bb"><title>L4 @ 1.32B tokens: λ=+0.78</title></rect>
+<rect x="250.1" y="362.2" width="21.1" height="16.9" rx="2" fill="#7498c9"><title>L3 @ 1.32B tokens: λ=+0.57</title></rect>
+<rect x="250.1" y="381.1" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L2 @ 1.32B tokens: λ=+0.59</title></rect>
+<rect x="250.1" y="400.1" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L1 @ 1.32B tokens: λ=+0.59</title></rect>
+<rect x="273.3" y="59.0" width="21.1" height="16.9" rx="2" fill="#d47c7c"><title>L19 @ 1.38B tokens: λ=-1.20</title></rect>
+<rect x="273.3" y="77.9" width="21.1" height="16.9" rx="2" fill="#d06a6b"><title>L18 @ 1.38B tokens: λ=-1.39</title></rect>
+<rect x="273.3" y="96.9" width="21.1" height="16.9" rx="2" fill="#cf6868"><title>L17 @ 1.38B tokens: λ=-1.41</title></rect>
+<rect x="273.3" y="115.8" width="21.1" height="16.9" rx="2" fill="#da9798"><title>L16 @ 1.38B tokens: λ=-0.91</title></rect>
+<rect x="273.3" y="134.8" width="21.1" height="16.9" rx="2" fill="#e7cfcf"><title>L15 @ 1.38B tokens: λ=-0.33</title></rect>
+<rect x="273.3" y="153.7" width="21.1" height="16.9" rx="2" fill="#cad5e3"><title>L14 @ 1.38B tokens: λ=+0.17</title></rect>
+<rect x="273.3" y="172.7" width="21.1" height="16.9" rx="2" fill="#e4c2c2"><title>L13 @ 1.38B tokens: λ=-0.47</title></rect>
+<rect x="273.3" y="191.6" width="21.1" height="16.9" rx="2" fill="#adc1db"><title>L12 @ 1.38B tokens: λ=+0.30</title></rect>
+<rect x="273.3" y="210.6" width="21.1" height="16.9" rx="2" fill="#507fbe"><title>L11 @ 1.38B tokens: λ=+0.74</title></rect>
+<rect x="273.3" y="229.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L10 @ 1.38B tokens: λ=+0.92</title></rect>
+<rect x="273.3" y="248.5" width="21.1" height="16.9" rx="2" fill="#2c65b2"><title>L9 @ 1.38B tokens: λ=+0.90</title></rect>
+<rect x="273.3" y="267.4" width="21.1" height="16.9" rx="2" fill="#3a6fb7"><title>L8 @ 1.38B tokens: λ=+0.84</title></rect>
+<rect x="273.3" y="286.4" width="21.1" height="16.9" rx="2" fill="#4174b9"><title>L7 @ 1.38B tokens: λ=+0.81</title></rect>
+<rect x="273.3" y="305.3" width="21.1" height="16.9" rx="2" fill="#336bb5"><title>L6 @ 1.38B tokens: λ=+0.87</title></rect>
+<rect x="273.3" y="324.3" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L5 @ 1.38B tokens: λ=+0.79</title></rect>
+<rect x="273.3" y="343.2" width="21.1" height="16.9" rx="2" fill="#4678bb"><title>L4 @ 1.38B tokens: λ=+0.78</title></rect>
+<rect x="273.3" y="362.2" width="21.1" height="16.9" rx="2" fill="#7398c8"><title>L3 @ 1.38B tokens: λ=+0.57</title></rect>
+<rect x="273.3" y="381.1" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L2 @ 1.38B tokens: λ=+0.59</title></rect>
+<rect x="273.3" y="400.1" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L1 @ 1.38B tokens: λ=+0.59</title></rect>
+<rect x="296.4" y="59.0" width="21.1" height="16.9" rx="2" fill="#d37879"><title>L19 @ 1.44B tokens: λ=-1.24</title></rect>
+<rect x="296.4" y="77.9" width="21.1" height="16.9" rx="2" fill="#cf6767"><title>L18 @ 1.44B tokens: λ=-1.42</title></rect>
+<rect x="296.4" y="96.9" width="21.1" height="16.9" rx="2" fill="#cf6566"><title>L17 @ 1.44B tokens: λ=-1.44</title></rect>
+<rect x="296.4" y="115.8" width="21.1" height="16.9" rx="2" fill="#da9595"><title>L16 @ 1.44B tokens: λ=-0.94</title></rect>
+<rect x="296.4" y="134.8" width="21.1" height="16.9" rx="2" fill="#e7cccc"><title>L15 @ 1.44B tokens: λ=-0.36</title></rect>
+<rect x="296.4" y="153.7" width="21.1" height="16.9" rx="2" fill="#c9d4e3"><title>L14 @ 1.44B tokens: λ=+0.18</title></rect>
+<rect x="296.4" y="172.7" width="21.1" height="16.9" rx="2" fill="#e4bfbf"><title>L13 @ 1.44B tokens: λ=-0.50</title></rect>
+<rect x="296.4" y="191.6" width="21.1" height="16.9" rx="2" fill="#acc0da"><title>L12 @ 1.44B tokens: λ=+0.31</title></rect>
+<rect x="296.4" y="210.6" width="21.1" height="16.9" rx="2" fill="#4c7cbc"><title>L11 @ 1.44B tokens: λ=+0.76</title></rect>
+<rect x="296.4" y="229.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L10 @ 1.44B tokens: λ=+0.92</title></rect>
+<rect x="296.4" y="248.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L9 @ 1.44B tokens: λ=+0.91</title></rect>
+<rect x="296.4" y="267.4" width="21.1" height="16.9" rx="2" fill="#3a70b7"><title>L8 @ 1.44B tokens: λ=+0.84</title></rect>
+<rect x="296.4" y="286.4" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L7 @ 1.44B tokens: λ=+0.81</title></rect>
+<rect x="296.4" y="305.3" width="21.1" height="16.9" rx="2" fill="#326ab4"><title>L6 @ 1.44B tokens: λ=+0.87</title></rect>
+<rect x="296.4" y="324.3" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L5 @ 1.44B tokens: λ=+0.80</title></rect>
+<rect x="296.4" y="343.2" width="21.1" height="16.9" rx="2" fill="#4578ba"><title>L4 @ 1.44B tokens: λ=+0.79</title></rect>
+<rect x="296.4" y="362.2" width="21.1" height="16.9" rx="2" fill="#7297c8"><title>L3 @ 1.44B tokens: λ=+0.58</title></rect>
+<rect x="296.4" y="381.1" width="21.1" height="16.9" rx="2" fill="#6e94c7"><title>L2 @ 1.44B tokens: λ=+0.60</title></rect>
+<rect x="296.4" y="400.1" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L1 @ 1.44B tokens: λ=+0.59</title></rect>
+<rect x="319.6" y="59.0" width="21.1" height="16.9" rx="2" fill="#d27576"><title>L19 @ 1.49B tokens: λ=-1.27</title></rect>
+<rect x="319.6" y="77.9" width="21.1" height="16.9" rx="2" fill="#ce6364"><title>L18 @ 1.49B tokens: λ=-1.46</title></rect>
+<rect x="319.6" y="96.9" width="21.1" height="16.9" rx="2" fill="#ce6162"><title>L17 @ 1.49B tokens: λ=-1.48</title></rect>
+<rect x="319.6" y="115.8" width="21.1" height="16.9" rx="2" fill="#d99191"><title>L16 @ 1.49B tokens: λ=-0.98</title></rect>
+<rect x="319.6" y="134.8" width="21.1" height="16.9" rx="2" fill="#e6c8c8"><title>L15 @ 1.49B tokens: λ=-0.41</title></rect>
+<rect x="319.6" y="153.7" width="21.1" height="16.9" rx="2" fill="#c9d5e3"><title>L14 @ 1.49B tokens: λ=+0.17</title></rect>
+<rect x="319.6" y="172.7" width="21.1" height="16.9" rx="2" fill="#e3bdbd"><title>L13 @ 1.49B tokens: λ=-0.52</title></rect>
+<rect x="319.6" y="191.6" width="21.1" height="16.9" rx="2" fill="#adc0da"><title>L12 @ 1.49B tokens: λ=+0.31</title></rect>
+<rect x="319.6" y="210.6" width="21.1" height="16.9" rx="2" fill="#4c7dbd"><title>L11 @ 1.49B tokens: λ=+0.75</title></rect>
+<rect x="319.6" y="229.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L10 @ 1.49B tokens: λ=+0.92</title></rect>
+<rect x="319.6" y="248.5" width="21.1" height="16.9" rx="2" fill="#2c65b2"><title>L9 @ 1.49B tokens: λ=+0.90</title></rect>
+<rect x="319.6" y="267.4" width="21.1" height="16.9" rx="2" fill="#396fb6"><title>L8 @ 1.49B tokens: λ=+0.84</title></rect>
+<rect x="319.6" y="286.4" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L7 @ 1.49B tokens: λ=+0.81</title></rect>
+<rect x="319.6" y="305.3" width="21.1" height="16.9" rx="2" fill="#326ab4"><title>L6 @ 1.49B tokens: λ=+0.88</title></rect>
+<rect x="319.6" y="324.3" width="21.1" height="16.9" rx="2" fill="#4477ba"><title>L5 @ 1.49B tokens: λ=+0.79</title></rect>
+<rect x="319.6" y="343.2" width="21.1" height="16.9" rx="2" fill="#4678bb"><title>L4 @ 1.49B tokens: λ=+0.78</title></rect>
+<rect x="319.6" y="362.2" width="21.1" height="16.9" rx="2" fill="#7297c8"><title>L3 @ 1.49B tokens: λ=+0.58</title></rect>
+<rect x="319.6" y="381.1" width="21.1" height="16.9" rx="2" fill="#6e94c7"><title>L2 @ 1.49B tokens: λ=+0.60</title></rect>
+<rect x="319.6" y="400.1" width="21.1" height="16.9" rx="2" fill="#6e94c7"><title>L1 @ 1.49B tokens: λ=+0.60</title></rect>
+<rect x="342.7" y="59.0" width="21.1" height="16.9" rx="2" fill="#d27373"><title>L19 @ 1.54B tokens: λ=-1.29</title></rect>
+<rect x="342.7" y="77.9" width="21.1" height="16.9" rx="2" fill="#ce6161"><title>L18 @ 1.54B tokens: λ=-1.48</title></rect>
+<rect x="342.7" y="96.9" width="21.1" height="16.9" rx="2" fill="#cd5f60"><title>L17 @ 1.54B tokens: λ=-1.50</title></rect>
+<rect x="342.7" y="115.8" width="21.1" height="16.9" rx="2" fill="#d98f90"><title>L16 @ 1.54B tokens: λ=-1.00</title></rect>
+<rect x="342.7" y="134.8" width="21.1" height="16.9" rx="2" fill="#e5c4c4"><title>L15 @ 1.54B tokens: λ=-0.45</title></rect>
+<rect x="342.7" y="153.7" width="21.1" height="16.9" rx="2" fill="#c8d4e3"><title>L14 @ 1.54B tokens: λ=+0.18</title></rect>
+<rect x="342.7" y="172.7" width="21.1" height="16.9" rx="2" fill="#e3baba"><title>L13 @ 1.54B tokens: λ=-0.55</title></rect>
+<rect x="342.7" y="191.6" width="21.1" height="16.9" rx="2" fill="#acc0da"><title>L12 @ 1.54B tokens: λ=+0.31</title></rect>
+<rect x="342.7" y="210.6" width="21.1" height="16.9" rx="2" fill="#4b7cbc"><title>L11 @ 1.54B tokens: λ=+0.76</title></rect>
+<rect x="342.7" y="229.5" width="21.1" height="16.9" rx="2" fill="#2762b1"><title>L10 @ 1.54B tokens: λ=+0.92</title></rect>
+<rect x="342.7" y="248.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L9 @ 1.54B tokens: λ=+0.91</title></rect>
+<rect x="342.7" y="267.4" width="21.1" height="16.9" rx="2" fill="#386fb6"><title>L8 @ 1.54B tokens: λ=+0.85</title></rect>
+<rect x="342.7" y="286.4" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L7 @ 1.54B tokens: λ=+0.81</title></rect>
+<rect x="342.7" y="305.3" width="21.1" height="16.9" rx="2" fill="#326ab4"><title>L6 @ 1.54B tokens: λ=+0.88</title></rect>
+<rect x="342.7" y="324.3" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L5 @ 1.54B tokens: λ=+0.80</title></rect>
+<rect x="342.7" y="343.2" width="21.1" height="16.9" rx="2" fill="#4678bb"><title>L4 @ 1.54B tokens: λ=+0.78</title></rect>
+<rect x="342.7" y="362.2" width="21.1" height="16.9" rx="2" fill="#7297c8"><title>L3 @ 1.54B tokens: λ=+0.58</title></rect>
+<rect x="342.7" y="381.1" width="21.1" height="16.9" rx="2" fill="#6d93c7"><title>L2 @ 1.54B tokens: λ=+0.60</title></rect>
+<rect x="342.7" y="400.1" width="21.1" height="16.9" rx="2" fill="#6d93c7"><title>L1 @ 1.54B tokens: λ=+0.60</title></rect>
+<rect x="365.9" y="59.0" width="21.1" height="16.9" rx="2" fill="#d16f70"><title>L19 @ 1.60B tokens: λ=-1.33</title></rect>
+<rect x="365.9" y="77.9" width="21.1" height="16.9" rx="2" fill="#cd5e5f"><title>L18 @ 1.60B tokens: λ=-1.51</title></rect>
+<rect x="365.9" y="96.9" width="21.1" height="16.9" rx="2" fill="#cc5c5c"><title>L17 @ 1.60B tokens: λ=-1.54</title></rect>
+<rect x="365.9" y="115.8" width="21.1" height="16.9" rx="2" fill="#d88d8d"><title>L16 @ 1.60B tokens: λ=-1.02</title></rect>
+<rect x="365.9" y="134.8" width="21.1" height="16.9" rx="2" fill="#e4c1c1"><title>L15 @ 1.60B tokens: λ=-0.48</title></rect>
+<rect x="365.9" y="153.7" width="21.1" height="16.9" rx="2" fill="#c9d4e3"><title>L14 @ 1.60B tokens: λ=+0.18</title></rect>
+<rect x="365.9" y="172.7" width="21.1" height="16.9" rx="2" fill="#e2b7b7"><title>L13 @ 1.60B tokens: λ=-0.59</title></rect>
+<rect x="365.9" y="191.6" width="21.1" height="16.9" rx="2" fill="#acc0da"><title>L12 @ 1.60B tokens: λ=+0.31</title></rect>
+<rect x="365.9" y="210.6" width="21.1" height="16.9" rx="2" fill="#4a7bbc"><title>L11 @ 1.60B tokens: λ=+0.77</title></rect>
+<rect x="365.9" y="229.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L10 @ 1.60B tokens: λ=+0.92</title></rect>
+<rect x="365.9" y="248.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L9 @ 1.60B tokens: λ=+0.91</title></rect>
+<rect x="365.9" y="267.4" width="21.1" height="16.9" rx="2" fill="#386eb6"><title>L8 @ 1.60B tokens: λ=+0.85</title></rect>
+<rect x="365.9" y="286.4" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L7 @ 1.60B tokens: λ=+0.81</title></rect>
+<rect x="365.9" y="305.3" width="21.1" height="16.9" rx="2" fill="#336bb5"><title>L6 @ 1.60B tokens: λ=+0.87</title></rect>
+<rect x="365.9" y="324.3" width="21.1" height="16.9" rx="2" fill="#4275b9"><title>L5 @ 1.60B tokens: λ=+0.80</title></rect>
+<rect x="365.9" y="343.2" width="21.1" height="16.9" rx="2" fill="#4577ba"><title>L4 @ 1.60B tokens: λ=+0.79</title></rect>
+<rect x="365.9" y="362.2" width="21.1" height="16.9" rx="2" fill="#7197c8"><title>L3 @ 1.60B tokens: λ=+0.58</title></rect>
+<rect x="365.9" y="381.1" width="21.1" height="16.9" rx="2" fill="#6d93c7"><title>L2 @ 1.60B tokens: λ=+0.60</title></rect>
+<rect x="365.9" y="400.1" width="21.1" height="16.9" rx="2" fill="#6c93c6"><title>L1 @ 1.60B tokens: λ=+0.61</title></rect>
+<rect x="389.0" y="59.0" width="21.1" height="16.9" rx="2" fill="#d16e6f"><title>L19 @ 1.65B tokens: λ=-1.34</title></rect>
+<rect x="389.0" y="77.9" width="21.1" height="16.9" rx="2" fill="#cd5d5d"><title>L18 @ 1.65B tokens: λ=-1.52</title></rect>
+<rect x="389.0" y="96.9" width="21.1" height="16.9" rx="2" fill="#cc5b5b"><title>L17 @ 1.65B tokens: λ=-1.54</title></rect>
+<rect x="389.0" y="115.8" width="21.1" height="16.9" rx="2" fill="#d88b8b"><title>L16 @ 1.65B tokens: λ=-1.04</title></rect>
+<rect x="389.0" y="134.8" width="21.1" height="16.9" rx="2" fill="#e4bebf"><title>L15 @ 1.65B tokens: λ=-0.51</title></rect>
+<rect x="389.0" y="153.7" width="21.1" height="16.9" rx="2" fill="#c9d5e3"><title>L14 @ 1.65B tokens: λ=+0.17</title></rect>
+<rect x="389.0" y="172.7" width="21.1" height="16.9" rx="2" fill="#e1b4b5"><title>L13 @ 1.65B tokens: λ=-0.61</title></rect>
+<rect x="389.0" y="191.6" width="21.1" height="16.9" rx="2" fill="#acc0da"><title>L12 @ 1.65B tokens: λ=+0.31</title></rect>
+<rect x="389.0" y="210.6" width="21.1" height="16.9" rx="2" fill="#497abc"><title>L11 @ 1.65B tokens: λ=+0.77</title></rect>
+<rect x="389.0" y="229.5" width="21.1" height="16.9" rx="2" fill="#2661b1"><title>L10 @ 1.65B tokens: λ=+0.93</title></rect>
+<rect x="389.0" y="248.5" width="21.1" height="16.9" rx="2" fill="#2a65b2"><title>L9 @ 1.65B tokens: λ=+0.91</title></rect>
+<rect x="389.0" y="267.4" width="21.1" height="16.9" rx="2" fill="#376db6"><title>L8 @ 1.65B tokens: λ=+0.85</title></rect>
+<rect x="389.0" y="286.4" width="21.1" height="16.9" rx="2" fill="#3f73b8"><title>L7 @ 1.65B tokens: λ=+0.82</title></rect>
+<rect x="389.0" y="305.3" width="21.1" height="16.9" rx="2" fill="#326ab4"><title>L6 @ 1.65B tokens: λ=+0.88</title></rect>
+<rect x="389.0" y="324.3" width="21.1" height="16.9" rx="2" fill="#4275b9"><title>L5 @ 1.65B tokens: λ=+0.80</title></rect>
+<rect x="389.0" y="343.2" width="21.1" height="16.9" rx="2" fill="#4577ba"><title>L4 @ 1.65B tokens: λ=+0.79</title></rect>
+<rect x="389.0" y="362.2" width="21.1" height="16.9" rx="2" fill="#7297c8"><title>L3 @ 1.65B tokens: λ=+0.58</title></rect>
+<rect x="389.0" y="381.1" width="21.1" height="16.9" rx="2" fill="#6d93c7"><title>L2 @ 1.65B tokens: λ=+0.60</title></rect>
+<rect x="389.0" y="400.1" width="21.1" height="16.9" rx="2" fill="#6c93c6"><title>L1 @ 1.65B tokens: λ=+0.60</title></rect>
+<rect x="412.1" y="59.0" width="21.1" height="16.9" rx="2" fill="#d06d6d"><title>L19 @ 1.71B tokens: λ=-1.36</title></rect>
+<rect x="412.1" y="77.9" width="21.1" height="16.9" rx="2" fill="#cc5b5c"><title>L18 @ 1.71B tokens: λ=-1.54</title></rect>
+<rect x="412.1" y="96.9" width="21.1" height="16.9" rx="2" fill="#cc5a5b"><title>L17 @ 1.71B tokens: λ=-1.55</title></rect>
+<rect x="412.1" y="115.8" width="21.1" height="16.9" rx="2" fill="#d78a8a"><title>L16 @ 1.71B tokens: λ=-1.06</title></rect>
+<rect x="412.1" y="134.8" width="21.1" height="16.9" rx="2" fill="#e3bdbd"><title>L15 @ 1.71B tokens: λ=-0.52</title></rect>
+<rect x="412.1" y="153.7" width="21.1" height="16.9" rx="2" fill="#cad5e4"><title>L14 @ 1.71B tokens: λ=+0.17</title></rect>
+<rect x="412.1" y="172.7" width="21.1" height="16.9" rx="2" fill="#e1b3b3"><title>L13 @ 1.71B tokens: λ=-0.63</title></rect>
+<rect x="412.1" y="191.6" width="21.1" height="16.9" rx="2" fill="#adc0da"><title>L12 @ 1.71B tokens: λ=+0.31</title></rect>
+<rect x="412.1" y="210.6" width="21.1" height="16.9" rx="2" fill="#487abb"><title>L11 @ 1.71B tokens: λ=+0.77</title></rect>
+<rect x="412.1" y="229.5" width="21.1" height="16.9" rx="2" fill="#2662b1"><title>L10 @ 1.71B tokens: λ=+0.93</title></rect>
+<rect x="412.1" y="248.5" width="21.1" height="16.9" rx="2" fill="#2b65b2"><title>L9 @ 1.71B tokens: λ=+0.91</title></rect>
+<rect x="412.1" y="267.4" width="21.1" height="16.9" rx="2" fill="#396fb6"><title>L8 @ 1.71B tokens: λ=+0.84</title></rect>
+<rect x="412.1" y="286.4" width="21.1" height="16.9" rx="2" fill="#3f73b8"><title>L7 @ 1.71B tokens: λ=+0.81</title></rect>
+<rect x="412.1" y="305.3" width="21.1" height="16.9" rx="2" fill="#326ab4"><title>L6 @ 1.71B tokens: λ=+0.87</title></rect>
+<rect x="412.1" y="324.3" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L5 @ 1.71B tokens: λ=+0.80</title></rect>
+<rect x="412.1" y="343.2" width="21.1" height="16.9" rx="2" fill="#4577ba"><title>L4 @ 1.71B tokens: λ=+0.79</title></rect>
+<rect x="412.1" y="362.2" width="21.1" height="16.9" rx="2" fill="#7196c8"><title>L3 @ 1.71B tokens: λ=+0.58</title></rect>
+<rect x="412.1" y="381.1" width="21.1" height="16.9" rx="2" fill="#6c93c6"><title>L2 @ 1.71B tokens: λ=+0.61</title></rect>
+<rect x="412.1" y="400.1" width="21.1" height="16.9" rx="2" fill="#6b92c6"><title>L1 @ 1.71B tokens: λ=+0.61</title></rect>
+<rect x="435.3" y="59.0" width="21.1" height="16.9" rx="2" fill="#d0696a"><title>L19 @ 1.75B tokens: λ=-1.39</title></rect>
+<rect x="435.3" y="77.9" width="21.1" height="16.9" rx="2" fill="#cc5858"><title>L18 @ 1.75B tokens: λ=-1.58</title></rect>
+<rect x="435.3" y="96.9" width="21.1" height="16.9" rx="2" fill="#cc5858"><title>L17 @ 1.75B tokens: λ=-1.58</title></rect>
+<rect x="435.3" y="115.8" width="21.1" height="16.9" rx="2" fill="#d78787"><title>L16 @ 1.75B tokens: λ=-1.09</title></rect>
+<rect x="435.3" y="134.8" width="21.1" height="16.9" rx="2" fill="#e3baba"><title>L15 @ 1.75B tokens: λ=-0.55</title></rect>
+<rect x="435.3" y="153.7" width="21.1" height="16.9" rx="2" fill="#c9d5e3"><title>L14 @ 1.75B tokens: λ=+0.17</title></rect>
+<rect x="435.3" y="172.7" width="21.1" height="16.9" rx="2" fill="#e0b1b1"><title>L13 @ 1.75B tokens: λ=-0.65</title></rect>
+<rect x="435.3" y="191.6" width="21.1" height="16.9" rx="2" fill="#acc0da"><title>L12 @ 1.75B tokens: λ=+0.31</title></rect>
+<rect x="435.3" y="210.6" width="21.1" height="16.9" rx="2" fill="#4678bb"><title>L11 @ 1.75B tokens: λ=+0.78</title></rect>
+<rect x="435.3" y="229.5" width="21.1" height="16.9" rx="2" fill="#2662b1"><title>L10 @ 1.75B tokens: λ=+0.93</title></rect>
+<rect x="435.3" y="248.5" width="21.1" height="16.9" rx="2" fill="#2a64b2"><title>L9 @ 1.75B tokens: λ=+0.91</title></rect>
+<rect x="435.3" y="267.4" width="21.1" height="16.9" rx="2" fill="#376eb6"><title>L8 @ 1.75B tokens: λ=+0.85</title></rect>
+<rect x="435.3" y="286.4" width="21.1" height="16.9" rx="2" fill="#3e72b8"><title>L7 @ 1.75B tokens: λ=+0.82</title></rect>
+<rect x="435.3" y="305.3" width="21.1" height="16.9" rx="2" fill="#3169b4"><title>L6 @ 1.75B tokens: λ=+0.88</title></rect>
+<rect x="435.3" y="324.3" width="21.1" height="16.9" rx="2" fill="#4275b9"><title>L5 @ 1.75B tokens: λ=+0.80</title></rect>
+<rect x="435.3" y="343.2" width="21.1" height="16.9" rx="2" fill="#4477ba"><title>L4 @ 1.75B tokens: λ=+0.79</title></rect>
+<rect x="435.3" y="362.2" width="21.1" height="16.9" rx="2" fill="#7096c8"><title>L3 @ 1.75B tokens: λ=+0.59</title></rect>
+<rect x="435.3" y="381.1" width="21.1" height="16.9" rx="2" fill="#6c93c6"><title>L2 @ 1.75B tokens: λ=+0.61</title></rect>
+<rect x="435.3" y="400.1" width="21.1" height="16.9" rx="2" fill="#6a92c6"><title>L1 @ 1.75B tokens: λ=+0.61</title></rect>
+<rect x="458.4" y="59.0" width="21.1" height="16.9" rx="2" fill="#cf6667"><title>L19 @ 1.81B tokens: λ=-1.43</title></rect>
+<rect x="458.4" y="77.9" width="21.1" height="16.9" rx="2" fill="#cb5556"><title>L18 @ 1.81B tokens: λ=-1.60</title></rect>
+<rect x="458.4" y="96.9" width="21.1" height="16.9" rx="2" fill="#cb5556"><title>L17 @ 1.81B tokens: λ=-1.60</title></rect>
+<rect x="458.4" y="115.8" width="21.1" height="16.9" rx="2" fill="#d68585"><title>L16 @ 1.81B tokens: λ=-1.11</title></rect>
+<rect x="458.4" y="134.8" width="21.1" height="16.9" rx="2" fill="#e2b7b7"><title>L15 @ 1.81B tokens: λ=-0.58</title></rect>
+<rect x="458.4" y="153.7" width="21.1" height="16.9" rx="2" fill="#c9d5e3"><title>L14 @ 1.81B tokens: λ=+0.17</title></rect>
+<rect x="458.4" y="172.7" width="21.1" height="16.9" rx="2" fill="#e0aeaf"><title>L13 @ 1.81B tokens: λ=-0.67</title></rect>
+<rect x="458.4" y="191.6" width="21.1" height="16.9" rx="2" fill="#adc0da"><title>L12 @ 1.81B tokens: λ=+0.31</title></rect>
+<rect x="458.4" y="210.6" width="21.1" height="16.9" rx="2" fill="#4577ba"><title>L11 @ 1.81B tokens: λ=+0.79</title></rect>
+<rect x="458.4" y="229.5" width="21.1" height="16.9" rx="2" fill="#2561b0"><title>L10 @ 1.81B tokens: λ=+0.94</title></rect>
+<rect x="458.4" y="248.5" width="21.1" height="16.9" rx="2" fill="#2964b2"><title>L9 @ 1.81B tokens: λ=+0.91</title></rect>
+<rect x="458.4" y="267.4" width="21.1" height="16.9" rx="2" fill="#366db6"><title>L8 @ 1.81B tokens: λ=+0.86</title></rect>
+<rect x="458.4" y="286.4" width="21.1" height="16.9" rx="2" fill="#3e73b8"><title>L7 @ 1.81B tokens: λ=+0.82</title></rect>
+<rect x="458.4" y="305.3" width="21.1" height="16.9" rx="2" fill="#3068b4"><title>L6 @ 1.81B tokens: λ=+0.89</title></rect>
+<rect x="458.4" y="324.3" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L5 @ 1.81B tokens: λ=+0.81</title></rect>
+<rect x="458.4" y="343.2" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L4 @ 1.81B tokens: λ=+0.80</title></rect>
+<rect x="458.4" y="362.2" width="21.1" height="16.9" rx="2" fill="#7096c8"><title>L3 @ 1.81B tokens: λ=+0.59</title></rect>
+<rect x="458.4" y="381.1" width="21.1" height="16.9" rx="2" fill="#6b92c6"><title>L2 @ 1.81B tokens: λ=+0.61</title></rect>
+<rect x="458.4" y="400.1" width="21.1" height="16.9" rx="2" fill="#6a91c6"><title>L1 @ 1.81B tokens: λ=+0.62</title></rect>
+<rect x="481.6" y="59.0" width="21.1" height="16.9" rx="2" fill="#ce6364"><title>L19 @ 1.87B tokens: λ=-1.46</title></rect>
+<rect x="481.6" y="77.9" width="21.1" height="16.9" rx="2" fill="#ca5354"><title>L18 @ 1.87B tokens: λ=-1.62</title></rect>
+<rect x="481.6" y="96.9" width="21.1" height="16.9" rx="2" fill="#ca5354"><title>L17 @ 1.87B tokens: λ=-1.62</title></rect>
+<rect x="481.6" y="115.8" width="21.1" height="16.9" rx="2" fill="#d68384"><title>L16 @ 1.87B tokens: λ=-1.12</title></rect>
+<rect x="481.6" y="134.8" width="21.1" height="16.9" rx="2" fill="#e1b3b4"><title>L15 @ 1.87B tokens: λ=-0.62</title></rect>
+<rect x="481.6" y="153.7" width="21.1" height="16.9" rx="2" fill="#c8d4e3"><title>L14 @ 1.87B tokens: λ=+0.18</title></rect>
+<rect x="481.6" y="172.7" width="21.1" height="16.9" rx="2" fill="#dfacac"><title>L13 @ 1.87B tokens: λ=-0.70</title></rect>
+<rect x="481.6" y="191.6" width="21.1" height="16.9" rx="2" fill="#abbfda"><title>L12 @ 1.87B tokens: λ=+0.31</title></rect>
+<rect x="481.6" y="210.6" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L11 @ 1.87B tokens: λ=+0.80</title></rect>
+<rect x="481.6" y="229.5" width="21.1" height="16.9" rx="2" fill="#2460b0"><title>L10 @ 1.87B tokens: λ=+0.94</title></rect>
+<rect x="481.6" y="248.5" width="21.1" height="16.9" rx="2" fill="#2a64b2"><title>L9 @ 1.87B tokens: λ=+0.91</title></rect>
+<rect x="481.6" y="267.4" width="21.1" height="16.9" rx="2" fill="#366db6"><title>L8 @ 1.87B tokens: λ=+0.86</title></rect>
+<rect x="481.6" y="286.4" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L7 @ 1.87B tokens: λ=+0.82</title></rect>
+<rect x="481.6" y="305.3" width="21.1" height="16.9" rx="2" fill="#2f68b4"><title>L6 @ 1.87B tokens: λ=+0.89</title></rect>
+<rect x="481.6" y="324.3" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L5 @ 1.87B tokens: λ=+0.81</title></rect>
+<rect x="481.6" y="343.2" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L4 @ 1.87B tokens: λ=+0.80</title></rect>
+<rect x="481.6" y="362.2" width="21.1" height="16.9" rx="2" fill="#6f95c7"><title>L3 @ 1.87B tokens: λ=+0.59</title></rect>
+<rect x="481.6" y="381.1" width="21.1" height="16.9" rx="2" fill="#6a92c6"><title>L2 @ 1.87B tokens: λ=+0.61</title></rect>
+<rect x="481.6" y="400.1" width="21.1" height="16.9" rx="2" fill="#6990c5"><title>L1 @ 1.87B tokens: λ=+0.62</title></rect>
+<rect x="504.7" y="59.0" width="21.1" height="16.9" rx="2" fill="#cd5f60"><title>L19 @ 1.92B tokens: λ=-1.50</title></rect>
+<rect x="504.7" y="77.9" width="21.1" height="16.9" rx="2" fill="#ca5051"><title>L18 @ 1.92B tokens: λ=-1.65</title></rect>
+<rect x="504.7" y="96.9" width="21.1" height="16.9" rx="2" fill="#ca5152"><title>L17 @ 1.92B tokens: λ=-1.65</title></rect>
+<rect x="504.7" y="115.8" width="21.1" height="16.9" rx="2" fill="#d58181"><title>L16 @ 1.92B tokens: λ=-1.15</title></rect>
+<rect x="504.7" y="134.8" width="21.1" height="16.9" rx="2" fill="#e0b0b0"><title>L15 @ 1.92B tokens: λ=-0.66</title></rect>
+<rect x="504.7" y="153.7" width="21.1" height="16.9" rx="2" fill="#c7d3e3"><title>L14 @ 1.92B tokens: λ=+0.18</title></rect>
+<rect x="504.7" y="172.7" width="21.1" height="16.9" rx="2" fill="#dfa9a9"><title>L13 @ 1.92B tokens: λ=-0.73</title></rect>
+<rect x="504.7" y="191.6" width="21.1" height="16.9" rx="2" fill="#aabeda"><title>L12 @ 1.92B tokens: λ=+0.32</title></rect>
+<rect x="504.7" y="210.6" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L11 @ 1.92B tokens: λ=+0.81</title></rect>
+<rect x="504.7" y="229.5" width="21.1" height="16.9" rx="2" fill="#225faf"><title>L10 @ 1.92B tokens: λ=+0.95</title></rect>
+<rect x="504.7" y="248.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L9 @ 1.92B tokens: λ=+0.92</title></rect>
+<rect x="504.7" y="267.4" width="21.1" height="16.9" rx="2" fill="#346cb5"><title>L8 @ 1.92B tokens: λ=+0.86</title></rect>
+<rect x="504.7" y="286.4" width="21.1" height="16.9" rx="2" fill="#3c71b8"><title>L7 @ 1.92B tokens: λ=+0.83</title></rect>
+<rect x="504.7" y="305.3" width="21.1" height="16.9" rx="2" fill="#2f68b3"><title>L6 @ 1.92B tokens: λ=+0.89</title></rect>
+<rect x="504.7" y="324.3" width="21.1" height="16.9" rx="2" fill="#3f73b9"><title>L5 @ 1.92B tokens: λ=+0.81</title></rect>
+<rect x="504.7" y="343.2" width="21.1" height="16.9" rx="2" fill="#4275b9"><title>L4 @ 1.92B tokens: λ=+0.80</title></rect>
+<rect x="504.7" y="362.2" width="21.1" height="16.9" rx="2" fill="#6e94c7"><title>L3 @ 1.92B tokens: λ=+0.60</title></rect>
+<rect x="504.7" y="381.1" width="21.1" height="16.9" rx="2" fill="#6a91c6"><title>L2 @ 1.92B tokens: λ=+0.62</title></rect>
+<rect x="504.7" y="400.1" width="21.1" height="16.9" rx="2" fill="#6890c5"><title>L1 @ 1.92B tokens: λ=+0.62</title></rect>
+<rect x="527.9" y="59.0" width="21.1" height="16.9" rx="2" fill="#cd5d5e"><title>L19 @ 1.98B tokens: λ=-1.52</title></rect>
+<rect x="527.9" y="77.9" width="21.1" height="16.9" rx="2" fill="#c94e4f"><title>L18 @ 1.98B tokens: λ=-1.68</title></rect>
+<rect x="527.9" y="96.9" width="21.1" height="16.9" rx="2" fill="#c94f4f"><title>L17 @ 1.98B tokens: λ=-1.67</title></rect>
+<rect x="527.9" y="115.8" width="21.1" height="16.9" rx="2" fill="#d57f80"><title>L16 @ 1.98B tokens: λ=-1.16</title></rect>
+<rect x="527.9" y="134.8" width="21.1" height="16.9" rx="2" fill="#e0aeae"><title>L15 @ 1.98B tokens: λ=-0.68</title></rect>
+<rect x="527.9" y="153.7" width="21.1" height="16.9" rx="2" fill="#c9d4e3"><title>L14 @ 1.98B tokens: λ=+0.18</title></rect>
+<rect x="527.9" y="172.7" width="21.1" height="16.9" rx="2" fill="#dea7a7"><title>L13 @ 1.98B tokens: λ=-0.75</title></rect>
+<rect x="527.9" y="191.6" width="21.1" height="16.9" rx="2" fill="#abbfda"><title>L12 @ 1.98B tokens: λ=+0.31</title></rect>
+<rect x="527.9" y="210.6" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L11 @ 1.98B tokens: λ=+0.81</title></rect>
+<rect x="527.9" y="229.5" width="21.1" height="16.9" rx="2" fill="#2360b0"><title>L10 @ 1.98B tokens: λ=+0.94</title></rect>
+<rect x="527.9" y="248.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L9 @ 1.98B tokens: λ=+0.92</title></rect>
+<rect x="527.9" y="267.4" width="21.1" height="16.9" rx="2" fill="#346bb5"><title>L8 @ 1.98B tokens: λ=+0.87</title></rect>
+<rect x="527.9" y="286.4" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L7 @ 1.98B tokens: λ=+0.82</title></rect>
+<rect x="527.9" y="305.3" width="21.1" height="16.9" rx="2" fill="#2e67b3"><title>L6 @ 1.98B tokens: λ=+0.90</title></rect>
+<rect x="527.9" y="324.3" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L5 @ 1.98B tokens: λ=+0.81</title></rect>
+<rect x="527.9" y="343.2" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L4 @ 1.98B tokens: λ=+0.79</title></rect>
+<rect x="527.9" y="362.2" width="21.1" height="16.9" rx="2" fill="#6e94c7"><title>L3 @ 1.98B tokens: λ=+0.60</title></rect>
+<rect x="527.9" y="381.1" width="21.1" height="16.9" rx="2" fill="#6991c5"><title>L2 @ 1.98B tokens: λ=+0.62</title></rect>
+<rect x="527.9" y="400.1" width="21.1" height="16.9" rx="2" fill="#6890c5"><title>L1 @ 1.98B tokens: λ=+0.62</title></rect>
+<rect x="551.0" y="59.0" width="21.1" height="16.9" rx="2" fill="#cc5b5c"><title>L19 @ 2.03B tokens: λ=-1.54</title></rect>
+<rect x="551.0" y="77.9" width="21.1" height="16.9" rx="2" fill="#c94c4d"><title>L18 @ 2.03B tokens: λ=-1.70</title></rect>
+<rect x="551.0" y="96.9" width="21.1" height="16.9" rx="2" fill="#c94d4e"><title>L17 @ 2.03B tokens: λ=-1.69</title></rect>
+<rect x="551.0" y="115.8" width="21.1" height="16.9" rx="2" fill="#d47d7e"><title>L16 @ 2.03B tokens: λ=-1.18</title></rect>
+<rect x="551.0" y="134.8" width="21.1" height="16.9" rx="2" fill="#dfabab"><title>L15 @ 2.03B tokens: λ=-0.71</title></rect>
+<rect x="551.0" y="153.7" width="21.1" height="16.9" rx="2" fill="#c9d4e3"><title>L14 @ 2.03B tokens: λ=+0.17</title></rect>
+<rect x="551.0" y="172.7" width="21.1" height="16.9" rx="2" fill="#dda4a5"><title>L13 @ 2.03B tokens: λ=-0.78</title></rect>
+<rect x="551.0" y="191.6" width="21.1" height="16.9" rx="2" fill="#abbfda"><title>L12 @ 2.03B tokens: λ=+0.32</title></rect>
+<rect x="551.0" y="210.6" width="21.1" height="16.9" rx="2" fill="#3e72b8"><title>L11 @ 2.03B tokens: λ=+0.82</title></rect>
+<rect x="551.0" y="229.5" width="21.1" height="16.9" rx="2" fill="#225fb0"><title>L10 @ 2.03B tokens: λ=+0.95</title></rect>
+<rect x="551.0" y="248.5" width="21.1" height="16.9" rx="2" fill="#2763b1"><title>L9 @ 2.03B tokens: λ=+0.92</title></rect>
+<rect x="551.0" y="267.4" width="21.1" height="16.9" rx="2" fill="#336bb5"><title>L8 @ 2.03B tokens: λ=+0.87</title></rect>
+<rect x="551.0" y="286.4" width="21.1" height="16.9" rx="2" fill="#3c71b7"><title>L7 @ 2.03B tokens: λ=+0.83</title></rect>
+<rect x="551.0" y="305.3" width="21.1" height="16.9" rx="2" fill="#2f68b3"><title>L6 @ 2.03B tokens: λ=+0.89</title></rect>
+<rect x="551.0" y="324.3" width="21.1" height="16.9" rx="2" fill="#3f73b8"><title>L5 @ 2.03B tokens: λ=+0.82</title></rect>
+<rect x="551.0" y="343.2" width="21.1" height="16.9" rx="2" fill="#4175b9"><title>L4 @ 2.03B tokens: λ=+0.80</title></rect>
+<rect x="551.0" y="362.2" width="21.1" height="16.9" rx="2" fill="#6d94c7"><title>L3 @ 2.03B tokens: λ=+0.60</title></rect>
+<rect x="551.0" y="381.1" width="21.1" height="16.9" rx="2" fill="#678fc5"><title>L2 @ 2.03B tokens: λ=+0.63</title></rect>
+<rect x="551.0" y="400.1" width="21.1" height="16.9" rx="2" fill="#668fc5"><title>L1 @ 2.03B tokens: λ=+0.63</title></rect>
+<rect x="574.1" y="59.0" width="21.1" height="16.9" rx="2" fill="#cc595a"><title>L19 @ 2.08B tokens: λ=-1.56</title></rect>
+<rect x="574.1" y="77.9" width="21.1" height="16.9" rx="2" fill="#c84a4b"><title>L18 @ 2.08B tokens: λ=-1.72</title></rect>
+<rect x="574.1" y="96.9" width="21.1" height="16.9" rx="2" fill="#c94c4c"><title>L17 @ 2.08B tokens: λ=-1.70</title></rect>
+<rect x="574.1" y="115.8" width="21.1" height="16.9" rx="2" fill="#d47b7c"><title>L16 @ 2.08B tokens: λ=-1.21</title></rect>
+<rect x="574.1" y="134.8" width="21.1" height="16.9" rx="2" fill="#dfa9a9"><title>L15 @ 2.08B tokens: λ=-0.73</title></rect>
+<rect x="574.1" y="153.7" width="21.1" height="16.9" rx="2" fill="#c7d3e3"><title>L14 @ 2.08B tokens: λ=+0.18</title></rect>
+<rect x="574.1" y="172.7" width="21.1" height="16.9" rx="2" fill="#dda3a3"><title>L13 @ 2.08B tokens: λ=-0.79</title></rect>
+<rect x="574.1" y="191.6" width="21.1" height="16.9" rx="2" fill="#aabfda"><title>L12 @ 2.08B tokens: λ=+0.32</title></rect>
+<rect x="574.1" y="210.6" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L11 @ 2.08B tokens: λ=+0.83</title></rect>
+<rect x="574.1" y="229.5" width="21.1" height="16.9" rx="2" fill="#225faf"><title>L10 @ 2.08B tokens: λ=+0.95</title></rect>
+<rect x="574.1" y="248.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L9 @ 2.08B tokens: λ=+0.92</title></rect>
+<rect x="574.1" y="267.4" width="21.1" height="16.9" rx="2" fill="#346bb5"><title>L8 @ 2.08B tokens: λ=+0.87</title></rect>
+<rect x="574.1" y="286.4" width="21.1" height="16.9" rx="2" fill="#3c71b7"><title>L7 @ 2.08B tokens: λ=+0.83</title></rect>
+<rect x="574.1" y="305.3" width="21.1" height="16.9" rx="2" fill="#2d67b3"><title>L6 @ 2.08B tokens: λ=+0.90</title></rect>
+<rect x="574.1" y="324.3" width="21.1" height="16.9" rx="2" fill="#3e72b8"><title>L5 @ 2.08B tokens: λ=+0.82</title></rect>
+<rect x="574.1" y="343.2" width="21.1" height="16.9" rx="2" fill="#4174b9"><title>L4 @ 2.08B tokens: λ=+0.81</title></rect>
+<rect x="574.1" y="362.2" width="21.1" height="16.9" rx="2" fill="#6d93c7"><title>L3 @ 2.08B tokens: λ=+0.60</title></rect>
+<rect x="574.1" y="381.1" width="21.1" height="16.9" rx="2" fill="#678fc5"><title>L2 @ 2.08B tokens: λ=+0.63</title></rect>
+<rect x="574.1" y="400.1" width="21.1" height="16.9" rx="2" fill="#668fc5"><title>L1 @ 2.08B tokens: λ=+0.63</title></rect>
+<rect x="597.3" y="59.0" width="21.1" height="16.9" rx="2" fill="#cc5859"><title>L19 @ 2.13B tokens: λ=-1.57</title></rect>
+<rect x="597.3" y="77.9" width="21.1" height="16.9" rx="2" fill="#c8494a"><title>L18 @ 2.13B tokens: λ=-1.73</title></rect>
+<rect x="597.3" y="96.9" width="21.1" height="16.9" rx="2" fill="#c84a4b"><title>L17 @ 2.13B tokens: λ=-1.72</title></rect>
+<rect x="597.3" y="115.8" width="21.1" height="16.9" rx="2" fill="#d37979"><title>L16 @ 2.13B tokens: λ=-1.23</title></rect>
+<rect x="597.3" y="134.8" width="21.1" height="16.9" rx="2" fill="#dea7a7"><title>L15 @ 2.13B tokens: λ=-0.75</title></rect>
+<rect x="597.3" y="153.7" width="21.1" height="16.9" rx="2" fill="#c8d4e3"><title>L14 @ 2.13B tokens: λ=+0.18</title></rect>
+<rect x="597.3" y="172.7" width="21.1" height="16.9" rx="2" fill="#dda1a2"><title>L13 @ 2.13B tokens: λ=-0.81</title></rect>
+<rect x="597.3" y="191.6" width="21.1" height="16.9" rx="2" fill="#abbfda"><title>L12 @ 2.13B tokens: λ=+0.31</title></rect>
+<rect x="597.3" y="210.6" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L11 @ 2.13B tokens: λ=+0.82</title></rect>
+<rect x="597.3" y="229.5" width="21.1" height="16.9" rx="2" fill="#225faf"><title>L10 @ 2.13B tokens: λ=+0.95</title></rect>
+<rect x="597.3" y="248.5" width="21.1" height="16.9" rx="2" fill="#2762b1"><title>L9 @ 2.13B tokens: λ=+0.93</title></rect>
+<rect x="597.3" y="267.4" width="21.1" height="16.9" rx="2" fill="#336bb5"><title>L8 @ 2.13B tokens: λ=+0.87</title></rect>
+<rect x="597.3" y="286.4" width="21.1" height="16.9" rx="2" fill="#3a70b7"><title>L7 @ 2.13B tokens: λ=+0.84</title></rect>
+<rect x="597.3" y="305.3" width="21.1" height="16.9" rx="2" fill="#2e67b3"><title>L6 @ 2.13B tokens: λ=+0.89</title></rect>
+<rect x="597.3" y="324.3" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L5 @ 2.13B tokens: λ=+0.82</title></rect>
+<rect x="597.3" y="343.2" width="21.1" height="16.9" rx="2" fill="#4174b9"><title>L4 @ 2.13B tokens: λ=+0.81</title></rect>
+<rect x="597.3" y="362.2" width="21.1" height="16.9" rx="2" fill="#6c93c6"><title>L3 @ 2.13B tokens: λ=+0.60</title></rect>
+<rect x="597.3" y="381.1" width="21.1" height="16.9" rx="2" fill="#678fc5"><title>L2 @ 2.13B tokens: λ=+0.63</title></rect>
+<rect x="597.3" y="400.1" width="21.1" height="16.9" rx="2" fill="#658ec4"><title>L1 @ 2.13B tokens: λ=+0.64</title></rect>
+<rect x="620.4" y="59.0" width="21.1" height="16.9" rx="2" fill="#cb5657"><title>L19 @ 2.17B tokens: λ=-1.59</title></rect>
+<rect x="620.4" y="77.9" width="21.1" height="16.9" rx="2" fill="#c84848"><title>L18 @ 2.17B tokens: λ=-1.74</title></rect>
+<rect x="620.4" y="96.9" width="21.1" height="16.9" rx="2" fill="#c8494a"><title>L17 @ 2.17B tokens: λ=-1.73</title></rect>
+<rect x="620.4" y="115.8" width="21.1" height="16.9" rx="2" fill="#d37778"><title>L16 @ 2.17B tokens: λ=-1.25</title></rect>
+<rect x="620.4" y="134.8" width="21.1" height="16.9" rx="2" fill="#dea5a6"><title>L15 @ 2.17B tokens: λ=-0.77</title></rect>
+<rect x="620.4" y="153.7" width="21.1" height="16.9" rx="2" fill="#c6d2e2"><title>L14 @ 2.17B tokens: λ=+0.19</title></rect>
+<rect x="620.4" y="172.7" width="21.1" height="16.9" rx="2" fill="#dda0a1"><title>L13 @ 2.17B tokens: λ=-0.82</title></rect>
+<rect x="620.4" y="191.6" width="21.1" height="16.9" rx="2" fill="#a9bdd9"><title>L12 @ 2.17B tokens: λ=+0.33</title></rect>
+<rect x="620.4" y="210.6" width="21.1" height="16.9" rx="2" fill="#3a70b7"><title>L11 @ 2.17B tokens: λ=+0.84</title></rect>
+<rect x="620.4" y="229.5" width="21.1" height="16.9" rx="2" fill="#225faf"><title>L10 @ 2.17B tokens: λ=+0.95</title></rect>
+<rect x="620.4" y="248.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L9 @ 2.17B tokens: λ=+0.92</title></rect>
+<rect x="620.4" y="267.4" width="21.1" height="16.9" rx="2" fill="#336bb5"><title>L8 @ 2.17B tokens: λ=+0.87</title></rect>
+<rect x="620.4" y="286.4" width="21.1" height="16.9" rx="2" fill="#3b70b7"><title>L7 @ 2.17B tokens: λ=+0.83</title></rect>
+<rect x="620.4" y="305.3" width="21.1" height="16.9" rx="2" fill="#2d66b3"><title>L6 @ 2.17B tokens: λ=+0.90</title></rect>
+<rect x="620.4" y="324.3" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L5 @ 2.17B tokens: λ=+0.82</title></rect>
+<rect x="620.4" y="343.2" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L4 @ 2.17B tokens: λ=+0.81</title></rect>
+<rect x="620.4" y="362.2" width="21.1" height="16.9" rx="2" fill="#6d93c7"><title>L3 @ 2.17B tokens: λ=+0.60</title></rect>
+<rect x="620.4" y="381.1" width="21.1" height="16.9" rx="2" fill="#668fc4"><title>L2 @ 2.17B tokens: λ=+0.63</title></rect>
+<rect x="620.4" y="400.1" width="21.1" height="16.9" rx="2" fill="#648dc4"><title>L1 @ 2.17B tokens: λ=+0.64</title></rect>
+<rect x="643.6" y="59.0" width="21.1" height="16.9" rx="2" fill="#cb5556"><title>L19 @ 2.22B tokens: λ=-1.60</title></rect>
+<rect x="643.6" y="77.9" width="21.1" height="16.9" rx="2" fill="#c84849"><title>L18 @ 2.22B tokens: λ=-1.73</title></rect>
+<rect x="643.6" y="96.9" width="21.1" height="16.9" rx="2" fill="#c94b4c"><title>L17 @ 2.22B tokens: λ=-1.71</title></rect>
+<rect x="643.6" y="115.8" width="21.1" height="16.9" rx="2" fill="#d3797a"><title>L16 @ 2.22B tokens: λ=-1.23</title></rect>
+<rect x="643.6" y="134.8" width="21.1" height="16.9" rx="2" fill="#dea6a6"><title>L15 @ 2.22B tokens: λ=-0.76</title></rect>
+<rect x="643.6" y="153.7" width="21.1" height="16.9" rx="2" fill="#c7d3e3"><title>L14 @ 2.22B tokens: λ=+0.19</title></rect>
+<rect x="643.6" y="172.7" width="21.1" height="16.9" rx="2" fill="#dda2a2"><title>L13 @ 2.22B tokens: λ=-0.80</title></rect>
+<rect x="643.6" y="191.6" width="21.1" height="16.9" rx="2" fill="#aabeda"><title>L12 @ 2.22B tokens: λ=+0.32</title></rect>
+<rect x="643.6" y="210.6" width="21.1" height="16.9" rx="2" fill="#3e72b8"><title>L11 @ 2.22B tokens: λ=+0.82</title></rect>
+<rect x="643.6" y="229.5" width="21.1" height="16.9" rx="2" fill="#2460b0"><title>L10 @ 2.22B tokens: λ=+0.94</title></rect>
+<rect x="643.6" y="248.5" width="21.1" height="16.9" rx="2" fill="#2a64b2"><title>L9 @ 2.22B tokens: λ=+0.91</title></rect>
+<rect x="643.6" y="267.4" width="21.1" height="16.9" rx="2" fill="#356cb5"><title>L8 @ 2.22B tokens: λ=+0.86</title></rect>
+<rect x="643.6" y="286.4" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L7 @ 2.22B tokens: λ=+0.82</title></rect>
+<rect x="643.6" y="305.3" width="21.1" height="16.9" rx="2" fill="#2f68b4"><title>L6 @ 2.22B tokens: λ=+0.89</title></rect>
+<rect x="643.6" y="324.3" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L5 @ 2.22B tokens: λ=+0.81</title></rect>
+<rect x="643.6" y="343.2" width="21.1" height="16.9" rx="2" fill="#4376ba"><title>L4 @ 2.22B tokens: λ=+0.80</title></rect>
+<rect x="643.6" y="362.2" width="21.1" height="16.9" rx="2" fill="#6e94c7"><title>L3 @ 2.22B tokens: λ=+0.60</title></rect>
+<rect x="643.6" y="381.1" width="21.1" height="16.9" rx="2" fill="#6890c5"><title>L2 @ 2.22B tokens: λ=+0.62</title></rect>
+<rect x="643.6" y="400.1" width="21.1" height="16.9" rx="2" fill="#678fc5"><title>L1 @ 2.22B tokens: λ=+0.63</title></rect>
+<rect x="666.7" y="59.0" width="21.1" height="16.9" rx="2" fill="#cb5556"><title>L19 @ 2.31B tokens: λ=-1.60</title></rect>
+<rect x="666.7" y="77.9" width="21.1" height="16.9" rx="2" fill="#c84849"><title>L18 @ 2.31B tokens: λ=-1.74</title></rect>
+<rect x="666.7" y="96.9" width="21.1" height="16.9" rx="2" fill="#c84a4b"><title>L17 @ 2.31B tokens: λ=-1.72</title></rect>
+<rect x="666.7" y="115.8" width="21.1" height="16.9" rx="2" fill="#d37979"><title>L16 @ 2.31B tokens: λ=-1.23</title></rect>
+<rect x="666.7" y="134.8" width="21.1" height="16.9" rx="2" fill="#dea5a6"><title>L15 @ 2.31B tokens: λ=-0.77</title></rect>
+<rect x="666.7" y="153.7" width="21.1" height="16.9" rx="2" fill="#c6d2e2"><title>L14 @ 2.31B tokens: λ=+0.19</title></rect>
+<rect x="666.7" y="172.7" width="21.1" height="16.9" rx="2" fill="#dda1a1"><title>L13 @ 2.31B tokens: λ=-0.81</title></rect>
+<rect x="666.7" y="191.6" width="21.1" height="16.9" rx="2" fill="#a9bdd9"><title>L12 @ 2.31B tokens: λ=+0.33</title></rect>
+<rect x="666.7" y="210.6" width="21.1" height="16.9" rx="2" fill="#3b71b7"><title>L11 @ 2.31B tokens: λ=+0.83</title></rect>
+<rect x="666.7" y="229.5" width="21.1" height="16.9" rx="2" fill="#2460b0"><title>L10 @ 2.31B tokens: λ=+0.94</title></rect>
+<rect x="666.7" y="248.5" width="21.1" height="16.9" rx="2" fill="#2863b1"><title>L9 @ 2.31B tokens: λ=+0.92</title></rect>
+<rect x="666.7" y="267.4" width="21.1" height="16.9" rx="2" fill="#346bb5"><title>L8 @ 2.31B tokens: λ=+0.87</title></rect>
+<rect x="666.7" y="286.4" width="21.1" height="16.9" rx="2" fill="#3b70b7"><title>L7 @ 2.31B tokens: λ=+0.83</title></rect>
+<rect x="666.7" y="305.3" width="21.1" height="16.9" rx="2" fill="#2e67b3"><title>L6 @ 2.31B tokens: λ=+0.90</title></rect>
+<rect x="666.7" y="324.3" width="21.1" height="16.9" rx="2" fill="#3d72b8"><title>L5 @ 2.31B tokens: λ=+0.82</title></rect>
+<rect x="666.7" y="343.2" width="21.1" height="16.9" rx="2" fill="#4074b9"><title>L4 @ 2.31B tokens: λ=+0.81</title></rect>
+<rect x="666.7" y="362.2" width="21.1" height="16.9" rx="2" fill="#6d93c7"><title>L3 @ 2.31B tokens: λ=+0.60</title></rect>
+<rect x="666.7" y="381.1" width="21.1" height="16.9" rx="2" fill="#678fc5"><title>L2 @ 2.31B tokens: λ=+0.63</title></rect>
+<rect x="666.7" y="400.1" width="21.1" height="16.9" rx="2" fill="#668fc5"><title>L1 @ 2.31B tokens: λ=+0.63</title></rect>
+<rect x="689.9" y="59.0" width="21.1" height="16.9" rx="2" fill="#ca5253"><title>L19 @ 2.46B tokens: λ=-1.63</title></rect>
+<rect x="689.9" y="77.9" width="21.1" height="16.9" rx="2" fill="#c74647"><title>L18 @ 2.46B tokens: λ=-1.76</title></rect>
+<rect x="689.9" y="96.9" width="21.1" height="16.9" rx="2" fill="#c84849"><title>L17 @ 2.46B tokens: λ=-1.74</title></rect>
+<rect x="689.9" y="115.8" width="21.1" height="16.9" rx="2" fill="#d37677"><title>L16 @ 2.46B tokens: λ=-1.26</title></rect>
+<rect x="689.9" y="134.8" width="21.1" height="16.9" rx="2" fill="#dda1a2"><title>L15 @ 2.46B tokens: λ=-0.81</title></rect>
+<rect x="689.9" y="153.7" width="21.1" height="16.9" rx="2" fill="#c4d1e2"><title>L14 @ 2.46B tokens: λ=+0.20</title></rect>
+<rect x="689.9" y="172.7" width="21.1" height="16.9" rx="2" fill="#dc9f9f"><title>L13 @ 2.46B tokens: λ=-0.83</title></rect>
+<rect x="689.9" y="191.6" width="21.1" height="16.9" rx="2" fill="#a7bcd9"><title>L12 @ 2.46B tokens: λ=+0.33</title></rect>
+<rect x="689.9" y="210.6" width="21.1" height="16.9" rx="2" fill="#376eb6"><title>L11 @ 2.46B tokens: λ=+0.85</title></rect>
+<rect x="689.9" y="229.5" width="21.1" height="16.9" rx="2" fill="#205daf"><title>L10 @ 2.46B tokens: λ=+0.96</title></rect>
+<rect x="689.9" y="248.5" width="21.1" height="16.9" rx="2" fill="#2762b1"><title>L9 @ 2.46B tokens: λ=+0.93</title></rect>
+<rect x="689.9" y="267.4" width="21.1" height="16.9" rx="2" fill="#326ab4"><title>L8 @ 2.46B tokens: λ=+0.87</title></rect>
+<rect x="689.9" y="286.4" width="21.1" height="16.9" rx="2" fill="#396fb6"><title>L7 @ 2.46B tokens: λ=+0.84</title></rect>
+<rect x="689.9" y="305.3" width="21.1" height="16.9" rx="2" fill="#2c66b2"><title>L6 @ 2.46B tokens: λ=+0.90</title></rect>
+<rect x="689.9" y="324.3" width="21.1" height="16.9" rx="2" fill="#3b71b7"><title>L5 @ 2.46B tokens: λ=+0.83</title></rect>
+<rect x="689.9" y="343.2" width="21.1" height="16.9" rx="2" fill="#3f73b8"><title>L4 @ 2.46B tokens: λ=+0.81</title></rect>
+<rect x="689.9" y="362.2" width="21.1" height="16.9" rx="2" fill="#6a92c6"><title>L3 @ 2.46B tokens: λ=+0.62</title></rect>
+<rect x="689.9" y="381.1" width="21.1" height="16.9" rx="2" fill="#648dc4"><title>L2 @ 2.46B tokens: λ=+0.64</title></rect>
+<rect x="689.9" y="400.1" width="21.1" height="16.9" rx="2" fill="#648dc4"><title>L1 @ 2.46B tokens: λ=+0.64</title></rect>
+<text x="56" y="71.5" font-size="11" text-anchor="end" fill="#666666">L19</text>
+<text x="56" y="109.4" font-size="11" text-anchor="end" fill="#666666">L17</text>
+<text x="56" y="147.3" font-size="11" text-anchor="end" fill="#666666">L15</text>
+<text x="56" y="185.2" font-size="11" text-anchor="end" fill="#666666">L13</text>
+<text x="56" y="223.1" font-size="11" text-anchor="end" fill="#666666">L11</text>
+<text x="56" y="260.9" font-size="11" text-anchor="end" fill="#666666">L9</text>
+<text x="56" y="298.8" font-size="11" text-anchor="end" fill="#666666">L7</text>
+<text x="56" y="336.7" font-size="11" text-anchor="end" fill="#666666">L5</text>
+<text x="56" y="374.6" font-size="11" text-anchor="end" fill="#666666">L3</text>
+<text x="56" y="412.5" font-size="11" text-anchor="end" fill="#666666">L1</text>
+<text x="75.6" y="436" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">0.12B</text>
+<text x="168.1" y="436" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">1.10B</text>
+<text x="260.7" y="436" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">1.32B</text>
+<text x="353.3" y="436" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">1.54B</text>
+<text x="445.9" y="436" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">1.75B</text>
+<text x="538.4" y="436" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">1.98B</text>
+<text x="631.0" y="436" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">2.17B</text>
+<text x="700.4" y="436" font-size="11" text-anchor="middle" fill="#666666" style="font-variant-numeric:tabular-nums">2.46B</text>
+<text x="388" y="460" font-size="11.5" text-anchor="middle" fill="#666666">Snapshot (tokens trained; columns are not evenly spaced in tokens)</text>
+<text transform="translate(16,238) rotate(-90)" font-size="11.5" text-anchor="middle" fill="#666666">Layer (input at bottom)</text>
+<rect x="742" y="68.0" width="14" height="9.0" fill="#1757ac"/>
+<rect x="742" y="76.5" width="14" height="9.0" fill="#2863b1"/>
+<rect x="742" y="85.0" width="14" height="9.0" fill="#386eb6"/>
+<rect x="742" y="93.5" width="14" height="9.0" fill="#497abb"/>
+<rect x="742" y="102.0" width="14" height="9.0" fill="#5986c1"/>
+<rect x="742" y="110.5" width="14" height="9.0" fill="#6a91c6"/>
+<rect x="742" y="119.0" width="14" height="9.0" fill="#7b9dcb"/>
+<rect x="742" y="127.5" width="14" height="9.0" fill="#8ba9d0"/>
+<rect x="742" y="136.0" width="14" height="9.0" fill="#9cb5d5"/>
+<rect x="742" y="144.5" width="14" height="9.0" fill="#adc0da"/>
+<rect x="742" y="153.0" width="14" height="9.0" fill="#bdcce0"/>
+<rect x="742" y="161.5" width="14" height="9.0" fill="#ced8e5"/>
+<rect x="742" y="170.0" width="14" height="9.0" fill="#dee3ea"/>
+<rect x="742" y="178.5" width="14" height="9.0" fill="#efefef"/>
+<rect x="742" y="187.0" width="14" height="9.0" fill="#ede8e8"/>
+<rect x="742" y="195.5" width="14" height="9.0" fill="#ece0e0"/>
+<rect x="742" y="204.0" width="14" height="9.0" fill="#ead9d9"/>
+<rect x="742" y="212.5" width="14" height="9.0" fill="#e8d1d2"/>
+<rect x="742" y="221.0" width="14" height="9.0" fill="#e6caca"/>
+<rect x="742" y="229.5" width="14" height="9.0" fill="#e5c3c3"/>
+<rect x="742" y="238.0" width="14" height="9.0" fill="#e3bbbc"/>
+<rect x="742" y="246.5" width="14" height="9.0" fill="#e1b4b4"/>
+<rect x="742" y="255.0" width="14" height="9.0" fill="#dfadad"/>
+<rect x="742" y="263.5" width="14" height="9.0" fill="#dea5a6"/>
+<rect x="742" y="272.0" width="14" height="9.0" fill="#dc9e9e"/>
+<rect x="742" y="280.5" width="14" height="9.0" fill="#da9697"/>
+<rect x="742" y="289.0" width="14" height="9.0" fill="#d88f90"/>
+<rect x="742" y="297.5" width="14" height="9.0" fill="#d78888"/>
+<rect x="742" y="306.0" width="14" height="9.0" fill="#d58081"/>
+<rect x="742" y="314.5" width="14" height="9.0" fill="#d37979"/>
+<rect x="742" y="323.0" width="14" height="9.0" fill="#d27172"/>
+<rect x="742" y="331.5" width="14" height="9.0" fill="#d06a6b"/>
+<rect x="742" y="340.0" width="14" height="9.0" fill="#ce6363"/>
+<rect x="742" y="348.5" width="14" height="9.0" fill="#cc5b5c"/>
+<rect x="742" y="357.0" width="14" height="9.0" fill="#cb5455"/>
+<rect x="742" y="365.5" width="14" height="9.0" fill="#c94d4d"/>
+<rect x="742" y="374.0" width="14" height="9.0" fill="#c74546"/>
+<rect x="742" y="382.5" width="14" height="9.0" fill="#c53e3f"/>
+<rect x="742" y="391.0" width="14" height="9.0" fill="#c43637"/>
+<rect x="742" y="399.5" width="14" height="9.0" fill="#c22f30"/>
+<text x="762" y="76" font-size="11" fill="#191919">λ = +1</text>
+<text x="762" y="408" font-size="11" fill="#191919">λ = −2</text>
+</svg>

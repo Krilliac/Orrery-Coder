@@ -1,0 +1,127 @@
+{
+ "checkpoint": "1b-stage-2.25B-relay export (global step 12600, 2.224B tokens)",
+ "date": "2026-12-10",
+ "device": "CPU (PyTorch, faithful value residual)",
+ "results": [
+  {
+   "_name": "python_fib",
+   "_prompt": "def fibonacci(n: int) -> int:\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 13.1,
+   "output": "    return n - fibonacci(n - 1) + fibonacci(n - 2) + fibonacci(n - 3) + fibonacci(n - 4) + fibonacci(n - 5) + fibonacci(n - 6) + fibonacci(n - 7) + fibonacci(n - 8) + fibonacci(n - 9) + fibon"
+  },
+  {
+   "_name": "python_is_prime",
+   "_prompt": "def is_prime(n):\n",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 10.81,
+   "output": "    \"\"\"Return True if n is a prime number\"\"\"\n    if n < 2:\n        raise ValueError(\"n must be a positive number\")\n    return n % 2 == 0\n\n\ndef is_prime_2(n):\n    \"\"\"Return True if n is a prime number\"\"\"\n    if n < 2:\n        raise ValueError(\"n must be a positive number\")\n    return n % 2 == 0\n\n\ndef is_prime_3(n):\n    \"\"\""
+  },
+  {
+   "_name": "python_class",
+   "_prompt": "class Stack:\n    def __init__(self):\n        self.items = []\n\n    def push(self, item):\n",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 10.85,
+   "output": "        self.items.append(item)\n\n    def pop(self):\n        if self.items[0] == None:\n            raise Exception(\"Stack is empty\")\n        else:\n            self.items[0].pop()\n\n    def __len__(self):\n        return len(self.items)\n\n    def __iter__(self):\n        return iter(self.items)\n\n    def __next__(self):\n        if self.items[0] == None:\n            raise Exception(\"Stack is empty\")\n        else:\n            return"
+  },
+  {
+   "_name": "rust_bsearch",
+   "_prompt": "fn binary_search(arr: &[i32], target: i32) -> Option<usize> {\n",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 13.06,
+   "output": "    let mut index = 0;\n    for i in 0..arr.len() {\n        if arr[i] > target {\n            index = i;\n        }\n    }\n    return index;\n}\n\nfn binary_search2(arr: &[i32], target: i32) -> Option<usize> {\n    let mut index = 0;\n    for i in 0..arr.len() {\n        if arr[i] > target {\n            index = i;\n        }\n   "
+  },
+  {
+   "_name": "cpp_clamp",
+   "_prompt": "#include <algorithm>\n\ntemplate <typename T>\nT clamp(T v, T lo, T hi) {\n",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 13.22,
+   "output": "    if (lo < hi) {\n        return v;\n    }\n    else {\n        return v < lo ? lo : hi;\n    }\n}\n\ntemplate <typename T>\nT clamp(T v, T lo, T hi) {\n    if (lo < hi) {\n        return v;\n    }\n    else {\n        return v < lo ? lo : hi;\n    }\n}\n\ntemplate <typename T>\nT clamp(T v, T lo, T hi) {\n    if"
+  },
+  {
+   "_name": "bash_backup",
+   "_prompt": "#!/usr/bin/env bash\n# Back up a directory into a timestamped tar.gz\nset -euo pipefail\n",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 15.89,
+   "output": "IFS=$'\\n\\t'\n\n# Check that the directory exists\nif [ ! -d \"$1\" ]; then\n    echo \"Error: Directory $1 not found\"\n    exit 1\nfi\n\n# Check that the file exists\nif [ ! -f \"$1\" ]; then\n    echo \"Error: File $1 not found\"\n    exit 1\nfi\n\n# Check that the file is a tar.gz\nif [ -f \"$1\" ];"
+  },
+  {
+   "_name": "js_debounce",
+   "_prompt": "function debounce(fn, ms) {\n",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 13.97,
+   "output": "    if (this._debounce) {\n      clearTimeout(this._debounce);\n      this._debounce = null;\n      return fn.apply(this, arguments);\n    }\n    return fn.apply(this, arguments);\n  }\n\n  /**\n   * @param {Function} fn\n   * @param {Number} ms\n   * @return {Function}\n   * @example\n   * debounce(10, 100) // => 10\n   * debounce"
+  },
+  {
+   "_name": "sql_query",
+   "_prompt": "-- Top 5 customers by total order value\nSELECT",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 14.57,
+   "output": "\n    customer1.id,\n    customer1.name,\n    customer1.address,\n    customer1.phone,\n    customer1.email,\n    customer1.phonenumber,\n    customer1.telephone,\n    customer1.telephone2,\n    customer1.telephone3,\n    customer1.telephone4,\n    customer1.telephone5,\n    customer1.telephone6,\n    customer1.telephone7,\n    customer1.telephone8"
+  },
+  {
+   "_name": "json_config",
+   "_prompt": "{\n  \"name\": \"orrery\",\n  \"version\": \"1.0.0\",\n",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 10.18,
+   "output": "  \"description\": \"A simple, fast, and easy-to-use API for working with data from the API\",\n  \"main\": \"main.js\",\n  \"scripts\": {\n    \"test\": \"echo \\\"Error: no test specified\\\" && exit 1\"\n  },\n  \"repository\": {\n    \"type\": \"git\",\n    \"url\": \"git+https://github.com/eriksorrery/orrery.git\"\n  },\n  \"author"
+  },
+  {
+   "_name": "english_prose",
+   "_prompt": "The quick brown fox",
+   "_temp": 0.0,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 13.71,
+   "output": " jumps over the lazy dog\", async () => {\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n      await wait(500);\n"
+  },
+  {
+   "_name": "python_fib_sampled",
+   "_prompt": "def fibonacci(n: int) -> int:\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+   "_temp": 0.6,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 15,
+   "tok_per_s": 11.54,
+   "output": "    return n + (n - 1) // 2\n<eos>"
+  },
+  {
+   "_name": "single_char",
+   "_prompt": "2",
+   "_temp": 0.6,
+   "engine": "pytorch_cpu_orrery",
+   "faithful_value_residual": true,
+   "generated_tokens": 96,
+   "tok_per_s": 14.31,
+   "output": "x2, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3x3x3, 3"
+  }
+ ]
+}
