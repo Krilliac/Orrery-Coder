@@ -1,7 +1,0 @@
-{
-  "used-query.py": "9f0b8e4286f78aa7fcd597ef656b45f7e2db40ce4c01b863d6643228c1b03335",
-  "policy_trial.py": "c221d15a726c84493bc28044c045cc123a517e9938d751f9cc0e8b665cbff611",
-  "common.py": "d226492e4e5ddac728f8d17c867927c8fcb7ef0939b7c071580dee24f9b2902e",
-  "cycle.py": "1e4fe89a0a96894f1e79d4fb2a95ebb83a3e39c39e5eff8d5b902ffd6d2b6af7",
-  "note": "Actual query source snapshot matches the immutable model trial receipt. Other listed workflow source files unchanged during measured run."
-}

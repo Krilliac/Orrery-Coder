@@ -1,6 +1,0 @@
-{
-  "complete": true,
-  "controller_start_utc": "2026-12-02T18:22:45.322668+00:00",
-  "controller_seconds": 21.860000000000582,
-  "stdout_tail": "STEP 12 0.4385 0.0005563723971135914 0.0020501811522990465\nSTEP 13 0.438 0.0005182720487937331 0.0018351597245782614\nSTEP 14 0.4377 0.000497023924253881 0.001742394408211112\nCOMPLETE {\"complete\": true, \"input_tokens_per_second\": 2852.3297947178808, \"target_tokens_per_second\": 323.50705339452, \"worker_seconds\": 19.01600000000326, \"peak_allocated_bytes\": 7474023936, \"adapter_delta_l2\": 1.2642264868130362}\n"
-}

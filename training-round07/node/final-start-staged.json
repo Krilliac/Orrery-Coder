@@ -1,8 +1,0 @@
-{
-  "tag": "final-start",
-  "input_sha256": "7b9ea4c1293d94e82d1fec073da1885bead8e2a8b48dd8da79b0def4c970fffb",
-  "adapter_sha256": "21bfc956b3872c50f634a9d43c82f6a592ffe6d58a4c298a4d9cf8d2776dd1ba",
-  "worker_sha256": "ac815ded326feafea2905fc3212efed31c067977d8469de4a4fb17c624df5e72",
-  "transfer_seconds": 2.375,
-  "remote": "C:\\NewBuild\\workspaces\\orrery-ensemble-r06\\training-round07"
-}

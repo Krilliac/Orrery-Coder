@@ -1,5 +1,0 @@
-{
-  "worker_count": 7,
-  "batch_size": 8,
-  "cache_mode": "read-only"
-}

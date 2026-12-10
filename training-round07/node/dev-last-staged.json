@@ -1,8 +1,0 @@
-{
-  "tag": "dev-last",
-  "input_sha256": "28bfe29fd9aec07632e15b404fd6c1c61356ba65880253ff7262c50949890985",
-  "adapter_sha256": "1664c1b82e36c3a7a87d882d102dfb5a2342eacd31ae6e6f2192c98e5d9b96bd",
-  "worker_sha256": "828e7ebcea4b198824ecdbe47caf62893c6623e92c01d1b1d89fb8733ae1e12d",
-  "transfer_seconds": 2.139999999999418,
-  "remote": "C:\\NewBuild\\workspaces\\orrery-ensemble-r06\\training-round07"
-}

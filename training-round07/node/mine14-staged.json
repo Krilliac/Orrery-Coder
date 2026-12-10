@@ -1,8 +1,0 @@
-{
-  "tag": "mine14",
-  "input_sha256": "d61a2ae22c933ce12079cce69ae06b24af2c88fb6ae513b0b4396a117973d32f",
-  "adapter_sha256": "8a743a6eb8b12f7c21650ccbdd58cf857a8a8e567257ceeb164be765b58b7b43",
-  "worker_sha256": "828e7ebcea4b198824ecdbe47caf62893c6623e92c01d1b1d89fb8733ae1e12d",
-  "transfer_seconds": 2.110000000000582,
-  "remote": "C:\\NewBuild\\workspaces\\orrery-ensemble-r06\\training-round07"
-}
