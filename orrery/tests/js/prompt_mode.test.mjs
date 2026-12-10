@@ -238,3 +238,92 @@ test('page wiring: dynamic text never goes through innerHTML, and the POST carri
   assert.equal((source.match(/method: '/g) || []).length, 1, 'exactly one non-GET request: the run');
   assert.match(source, /if \(typeof window !== 'undefined' && window\.__orreryPromptHost\) boot\(/);
 });
+
+test('the signed activation ramps keep their hue at the top, and the entropy ramp ends in a readable blue', () => {
+  const pos = P.sampleRamp(P.RAMPS.pos, 1), neg = P.sampleRamp(P.RAMPS.neg, 1), ent = P.sampleRamp(P.RAMPS.ent, 1);
+  assert.ok(pos[0] - pos[2] > 0.5, 'strong positive stays warm (not white)');
+  assert.ok(neg[2] - neg[0] > 0.5, 'strong negative stays blue (not white)');
+  assert.ok(ent[2] > 0.9 && ent[1] >= 0.45, 'diffuse attention is a bright blue, not near-black indigo');
+});
+
+test('chipText: a lone space is an open box, an empty token is marked, everything else is unchanged', () => {
+  assert.equal(P.chipText('·'), '␣');
+  assert.equal(P.chipText('··'), '··');
+  assert.equal(P.chipText('·f'), '·f');
+  assert.equal(P.chipText(''), '∅');
+  assert.equal(P.chipText(null), '∅');
+});
+
+test('describeError tells an HTTP answer from no answer at all', () => {
+  const gone = new P.HttpError(410, 'that run is no longer held');
+  assert.deepEqual(P.describeError(gone), { kind: 'http', status: 410, text: 'that run is no longer held' });
+  assert.equal(P.describeError(new TypeError('Failed to fetch')).kind, 'network');
+  assert.equal(P.describeError(new TypeError('Failed to fetch')).status, 0);
+  assert.deepEqual(P.describeError(new Error('expected 8 bytes, got 6')), { kind: 'other', status: 0, text: 'expected 8 bytes, got 6' });
+  assert.equal(P.describeError('boom').text, 'boom');
+});
+
+test('lensLabelCount and truncationText', () => {
+  assert.equal(P.lensLabelCount(1600), 5);
+  assert.equal(P.lensLabelCount(1500), 5);
+  assert.equal(P.lensLabelCount(1366), 3);
+  assert.equal(P.lensLabelCount(undefined), 5);
+  assert.equal(P.truncationText({ truncated: false, n_tokens: 5, n_tokens_full: 5 }), '');
+  assert.equal(P.truncationText(null), '');
+  assert.match(P.truncationText({ truncated: true, n_tokens: 512, n_tokens_full: 627 }), /^TRUNCATED: the prompt is 627 tokens; only the first 512 ran\./);
+});
+
+test('matrix colours: "future" is a neutral grey that cannot be mistaken for weight 0', () => {
+  const [r, g, b] = P.MATRIX_RGB.future;
+  assert.ok(Math.max(r, g, b) - Math.min(r, g, b) <= 16, 'neutral');
+  const floor = P.sampleRamp(P.RAMPS.att, 0).map((v) => v * 255);
+  const dist = Math.hypot(r - floor[0], g - floor[1], b - floor[2]);
+  assert.ok(dist >= 25, `future grey must differ from the ramp floor (distance ${dist.toFixed(1)})`);
+  assert.notDeepEqual(P.MATRIX_RGB.future, P.MATRIX_RGB.other);
+});
+
+test('poolMatrix: identity at full size; pooled cells keep the largest visible weight and the mask kind', () => {
+  // 4 tokens, two documents of two: rows 2-3 cannot see columns 0-1
+  const toks = [0, 0, 1, 1].map((doc, i) => ({ i, doc }));
+  const data = new Float32Array([
+    1, 0, 0, 0,
+    0.25, 0.75, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0.1, 0.9,
+  ]);
+  const full = P.poolMatrix(toks, data, 4, 4);
+  assert.deepEqual(Array.from(full.kind), [0, 1, 1, 1, 0, 0, 1, 1, 2, 2, 0, 1, 2, 2, 0, 0]);
+  assert.equal(full.w[0], 1);
+  assert.equal(full.w[4], 0.25);
+  assert.equal(full.w[5], 0.75);
+  assert.equal(full.w[1], -1, 'a masked cell has no weight at all');
+  const half = P.poolMatrix(toks, data, 4, 2);
+  assert.deepEqual(Array.from(half.kind), [0, 1, 2, 0], 'visible wins, then other-document, then future');
+  assert.equal(half.w[0], 1, 'max, not mean: a single strong cell survives pooling');
+  assert.equal(half.w[3], 1, "rows 2-3 x columns 2-3 hold 1, 0.1 and 0.9: the largest is kept");
+  assert.equal(half.w[1], -1);
+  const maskOnly = P.poolMatrix(toks, null, 4, 4);
+  assert.equal(maskOnly.w[0], 0);
+  assert.deepEqual(Array.from(maskOnly.kind), Array.from(full.kind));
+});
+
+test('the activation field uses the weight field\'s position formula (index.html), line for line', () => {
+  const index = fs.readFileSync(path.resolve(path.dirname(SRC), 'index.html'), 'utf8');
+  const a = index.indexOf('const neuronMat = new THREE.ShaderMaterial('), b = index.indexOf('const neuronPoints = new THREE.Points(');
+  assert.ok(a > 0 && b > a, 'the neuron shader block of index.html was found');
+  const shader = index.slice(a, b);
+  const m = source.match(/\/\/ position-formula:begin\r?\n([\s\S]*?)\/\/ position-formula:end/);
+  assert.ok(m, 'prompt_mode.js marks its copy of the position formula');
+  const norm = (line) => line.trim().replace(/consts\./g, '').replace(/\s+/g, ' ');
+  const mine = m[1].split(/\r?\n/).map(norm).filter(Boolean);
+  const names = ['energy', 'gcos', 'ang', 'eNorm', 'h2', 'rBase', 'aFinal', 'y'];
+  assert.deepEqual(mine.map((l) => l.match(/^float (\w+) =/)[1]), names);
+  for (const name of names) {
+    const theirs = shader.split(/\r?\n/).map(norm).filter((l) => new RegExp(`^float ${name} =`).test(l));
+    assert.equal(theirs.length, 1, `index.html defines ${name} once in the neuron shader`);
+    assert.equal(mine.find((l) => l.startsWith(`float ${name} =`)), theirs[0], `${name} drifted between index.html and prompt_mode.js`);
+  }
+  // both draw the point at (cos(aFinal) * r, y, sin(aFinal) * r); index.html adds its wobble to r, prompt mode does not
+  assert.match(shader, /vec4\(cos\(aFinal\) \* r, y, sin\(aFinal\) \* r, 1\.0\)/);
+  assert.match(source, /vec4\(cos\(aFinal\) \* rBase, y, sin\(aFinal\) \* rBase, 1\.0\)/);
+});

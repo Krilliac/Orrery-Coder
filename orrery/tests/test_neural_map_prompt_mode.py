@@ -421,6 +421,7 @@ MAP_DIR = REPO_ROOT / "orrery-zero" / "ops" / "neural_map"
 PROMPT_JS = MAP_DIR / "prompt_mode.js"
 INDEX_HTML = MAP_DIR / "index.html"
 PROMPT_JS_TEST = Path(__file__).resolve().parent / "js" / "prompt_mode.test.mjs"
+PROMPT_PAGE_JS_TEST = Path(__file__).resolve().parent / "js" / "prompt_mode_page.test.mjs"
 
 
 def test_prompt_mode_node_unit_tests_pass() -> None:
@@ -432,15 +433,16 @@ def test_prompt_mode_node_unit_tests_pass() -> None:
     if not node:
         pytest.fail("node is not on PATH: the prompt-mode front-end tests cannot run (this is a failure, not a skip)")
     assert PROMPT_JS_TEST.is_file(), PROMPT_JS_TEST
+    assert PROMPT_PAGE_JS_TEST.is_file(), PROMPT_PAGE_JS_TEST
     proc = subprocess.run(
-        [node, "--test", "--test-reporter=tap", str(PROMPT_JS_TEST)],
+        [node, "--test", "--test-reporter=tap", str(PROMPT_JS_TEST), str(PROMPT_PAGE_JS_TEST)],
         capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(REPO_ROOT), timeout=180,
     )
     out = proc.stdout + "\n" + proc.stderr
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # exit 0 with nothing run would also look green: require the real suite, fully passing
-    assert counts.get("tests", 0) >= 19, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 36, f"expected both node suites to run their tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 
@@ -534,7 +536,21 @@ def test_server_routes_serve_the_frontend_and_guard_the_run(live_server: tuple[A
     assert _http(base + "/api/prompt/run")[0] == 404
     assert json.loads(_http(base + "/api/prompt/status")[2])["run_id"] is None      # none of them ran anything
     good = {"Content-Type": "application/json", "X-Orrery-Token": srv_mod.CSRF_TOKEN}
-    assert _http(base + "/api/prompt/run", data=b"x" * (srv_mod.PROMPT_MAX_BODY + 1), headers=good)[0] == 413
+    # An oversized body is refused from its Content-Length alone, before any of it is read. The length is declared
+    # and no body is sent: actually sending 256 KB races the server's close and aborts the connection on Windows.
+    import http.client
+    import urllib.parse
+
+    netloc = urllib.parse.urlsplit(base).netloc
+    conn = http.client.HTTPConnection(netloc, timeout=60)
+    try:
+        conn.putrequest("POST", "/api/prompt/run")
+        for key, value in {**good, "Content-Length": str(srv_mod.PROMPT_MAX_BODY + 1)}.items():
+            conn.putheader(key, value)
+        conn.endheaders()
+        assert conn.getresponse().status == 413
+    finally:
+        conn.close()
     status, _, body = _http(base + "/api/prompt/run", data=payload, headers=good)
     assert status == 200, body
     meta = json.loads(body)
@@ -544,3 +560,99 @@ def test_server_routes_serve_the_frontend_and_guard_the_run(live_server: tuple[A
     info = json.loads(_http(base + f"/api/prompt/token?run={meta['run_id']}&pos=9")[2])
     assert len(info["lens"]) == L + 1 and len(info["entropy_bits"]) == L and len(info["entropy_bits"][0]) == H
     assert info["allowed_sources"] == 3            # document 2 is "<|file_sep|> t30 t31": position 9 sees exactly those
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Review round 2: the mask self-check, unsupported architectures, error text
+# --------------------------------------------------------------------------------------------------------------
+def test_mask_self_check_catches_a_plain_causal_mask(inf: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RED proof for the self-check. If the model applied a plain causal mask to a multi-document prompt, the mask is
+    still "causal AND same document" for the one document it implies, so comparing the mask with itself passes.
+    The check must also compare the document partition with the one the <|file_sep|> ids define."""
+    import orrery.modeling_orrery as mo
+
+    model = _model()
+    ids = torch.tensor(IDS, dtype=torch.long)
+    assert inf.trace(model, ids).mask_matches_doc_ids is True                 # the honest model passes
+
+    def causal_only(self: Any) -> torch.Tensor:
+        t = self.doc_ids.shape[1]
+        return torch.ones(t, t, dtype=torch.bool).tril().view(1, 1, t, t)
+
+    monkeypatch.setattr(mo._AttnForwardCtx, "dense_mask", causal_only)
+    broken = inf.trace(model, ids)
+    assert broken.doc_ids.tolist() == [0] * len(IDS)                          # read back from the mask: one document
+    idx = np.arange(len(IDS))
+    assert bool(((idx[:, None] >= idx[None, :]) == broken.allowed).all())     # ... and self-consistent with it
+    assert float(np.abs(broken.attn[:, :, 9, :5]).max()) > 0.0                # attention really crossed the file boundary
+    assert broken.mask_matches_doc_ids is False
+
+
+def test_mask_self_check_units(inf: Any) -> None:
+    ids = np.array(IDS, dtype=np.int64)
+    docs, pos = np.array(DOCS, dtype=np.int64), np.array(POS, dtype=np.int64)
+    idx = np.arange(len(IDS))
+    allowed = (idx[:, None] >= idx[None, :]) & (docs[:, None] == docs[None, :])
+    assert inf.mask_self_check(allowed, docs, pos, ids, BOS, True) is True
+    # a leading document start does not shift the partition
+    lead = np.array([BOS, 7, 8, BOS, 9], dtype=np.int64)
+    d2, p2, i2 = np.array([0, 0, 0, 1, 1]), np.array([0, 1, 2, 0, 1]), np.arange(5)
+    a2 = (i2[:, None] >= i2[None, :]) & (d2[:, None] == d2[None, :])
+    assert inf.mask_self_check(a2, d2, p2, lead, BOS, True) is True
+    # positions that do not restart per document
+    assert inf.mask_self_check(allowed, docs, idx, ids, BOS, True) is False
+    # one leaked cell across a boundary
+    leak = allowed.copy()
+    leak[6, 2] = True
+    assert inf.mask_self_check(leak, docs, pos, ids, BOS, True) is False
+    # a partition that is self-consistent but split in the wrong place
+    wrong = np.array([0] * 4 + [1] * 6 + [2] * 4, dtype=np.int64)
+    wrong_allowed = (idx[:, None] >= idx[None, :]) & (wrong[:, None] == wrong[None, :])
+    wrong_first = np.r_[True, np.diff(wrong) != 0]
+    wrong_pos = idx - np.maximum.accumulate(np.where(wrong_first, idx, 0))
+    assert inf.mask_self_check(wrong_allowed, wrong, wrong_pos, ids, BOS, True) is False
+    # the plain causal regime: one document, positions 0..T-1, the document-start id means nothing
+    causal = idx[:, None] >= idx[None, :]
+    assert inf.mask_self_check(causal, np.zeros(len(IDS), dtype=np.int64), idx, ids, BOS, False) is True
+    assert inf.mask_self_check(causal, np.zeros(len(IDS), dtype=np.int64), idx, ids, BOS, True) is False
+
+
+def test_trace_refuses_stacks_that_are_not_one_plain_pass(inf: Any) -> None:
+    ids = torch.tensor(IDS, dtype=torch.long)
+    for attr, value, word in (("num_recursions", 2, "num_recursions"), ("unet_skips", True, "unet_skips")):
+        model = _model()
+        setattr(model.config, attr, value)
+        with pytest.raises(inf.PromptError, match=word) as exc:
+            inf.trace(model, ids)
+        assert exc.value.status == 422
+    model = _model()
+    model.model.adaptive_loop = object()
+    with pytest.raises(inf.PromptError, match="adaptive loop") as exc:
+        inf.trace(model, ids)
+    assert exc.value.status == 422
+
+
+def test_internal_errors_do_not_reach_the_page_with_local_paths(inf: Any, exports: Path, monkeypatch: pytest.MonkeyPatch,
+                                                              capsys: pytest.CaptureFixture[str]) -> None:
+    eng = inf.PromptEngine(exports, precision="fp32", idle_unload_s=0)
+    secret = str(exports / "tiny-0.01B" / "hf" / "model.safetensors")
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise OSError(f"cannot read {secret}")
+
+    monkeypatch.setattr(eng, "run", boom)
+    status, _, body = inf.handle_post(eng, "/api/prompt/run", json.dumps({"checkpoint": "tiny-0.01B", "text": PROMPT}).encode())
+    assert status == 500
+    text = json.loads(body)["error"]
+    assert text == "internal error (OSError); the details are in the server log"
+    assert str(exports) not in body.decode("utf-8") and "safetensors" not in text
+    monkeypatch.setattr(eng, "status", boom)
+    status, _, body = inf.handle_get(eng, "/api/prompt/status", "")
+    assert status == 500 and str(exports) not in body.decode("utf-8")
+    assert secret in capsys.readouterr().err                                   # the detail is kept, on the server side
+
+
+def test_gpu_is_hidden_unconditionally() -> None:
+    src = INFERENCE_PY.read_text(encoding="utf-8")
+    assert 'os.environ["CUDA_VISIBLE_DEVICES"] = "-1"' in src and "setdefault(\"CUDA_VISIBLE_DEVICES\"" not in src
+    assert src.index('os.environ["CUDA_VISIBLE_DEVICES"] = "-1"') < src.index("import torch")
