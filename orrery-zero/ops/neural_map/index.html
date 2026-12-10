@@ -755,6 +755,28 @@
     };
   }
 
+  // ---- artifact identity ---------------------------------------------------------
+  // Plain text (callers escape it). An HF cloud snapshot is "bound" when the bridge recorded the Hub commit and
+  // the SHA-256 of the weight file it read; snapshots pulled before that say "identity incomplete". Checkpoints
+  // read from the run directory were never downloaded and get no note.
+  const IDENTITY_FIELDS = ['hub_revision', 'weight_sha256', 'step'];
+  function identityText(entry) {
+    const e = entry && typeof entry === 'object' ? entry : {};
+    const id = e.identity && typeof e.identity === 'object' ? e.identity : {};
+    if (e.kind !== 'hf_cloud' && id.status !== 'bound' && id.status !== 'incomplete') return { status: 'local', short: '', long: '' };
+    const rev = typeof id.hub_revision === 'string' && /^[0-9a-f]{40}$/.test(id.hub_revision) ? id.hub_revision : '';
+    const sha = typeof id.weight_sha256 === 'string' && /^[0-9a-f]{64}$/.test(id.weight_sha256) ? id.weight_sha256 : '';
+    if (id.status === 'bound' && rev && sha) {
+      return { status: 'bound', short: `rev ${rev.slice(0, 8)}`, long: `bound to Hub revision ${rev.slice(0, 12)} · weights sha256 ${sha.slice(0, 12)}` };
+    }
+    const missing = (Array.isArray(id.missing) ? id.missing : []).filter((f) => IDENTITY_FIELDS.includes(f));
+    return {
+      status: 'incomplete',
+      short: 'identity incomplete',
+      long: `identity incomplete: ${missing.length ? 'no ' + missing.join(', ') + ' recorded' : 'pulled before the Hub revision and weight hash were recorded'}`,
+    };
+  }
+
   // ---- ΔW baseline wording -------------------------------------------------------
   // Plain text. `short` fits a card sub-line, `long` is for titles and the lens legend.
   function deltaBaselineText(snap) {
@@ -1190,7 +1212,7 @@
   root.__orreryMapTest = {
     resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
     keepPin, snapshotHeld, declutterLabels,
-    DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel,
+    DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
     pulseButton, toastText, validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub,
@@ -1207,7 +1229,7 @@ import { OrbitControls } from '/vendor/OrbitControls.js';
 // Pure helpers (formatting, escaping, validation, keyboard guard) live in the classic script above so they can
 // be unit-tested in node without WebGL.
 const {
-  DASH, escapeHtml, fmtNum, fmtPct, safeInt, circKind, kindLabel, embedCatHex, embedLegendHtml, embedTooltip,
+  DASH, escapeHtml, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText, embedCatHex, embedLegendHtml, embedTooltip,
   deltaBaselineText, hudStrings, gradNormWobble, linkStatus, pulseButton, toastText,
   validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
@@ -2542,7 +2564,7 @@ function applyTimelinePosition(tVal, forceRebuild = false) {
   // (both labels are written with textContent: plain text, nothing here is parsed as HTML)
   const interpTok = entA.global_tokens + (entB.global_tokens - entA.global_tokens) * frac;
   const lbl = (iA === iB || frac < 0.002)
-    ? `${jA.label} · ${kindLabel(entA.kind)}${fmtNum(entA.val_loss, 4, '') ? ' · val loss ' + fmtNum(entA.val_loss, 4) : ''}`
+    ? `${jA.label} · ${kindLabel(entA.kind)}${identityText(entA).status === 'incomplete' ? ' · ' + identityText(entA).short : ''}${fmtNum(entA.val_loss, 4, '') ? ' · val loss ' + fmtNum(entA.val_loss, 4) : ''}`
     : `Morphing ${jA.label} → ${jB.label} · ${(interpTok / 1e9).toFixed(3)}B tokens · ${Math.round(frac * 100)}%`;
   setTextIfChanged(tlCurLabelEl, lbl);
   const base = deltaBaselineText(frac < 0.5 ? jA : jB);
@@ -4031,6 +4053,7 @@ function glideTo(target) {
       const base = deltaBaselineText(state.cacheJson.get(en.id) || en);
       showTooltip(e.clientX, e.clientY - 70, escapeHtml(String(en.label ?? en.id)),
         `${escapeHtml(kindLabel(en.kind))} · ${fmtNum(en.global_tokens / 1e9, 3)}B tokens<br>` +
+        `${identityText(en).long ? escapeHtml(identityText(en).long) + '<br>' : ''}` +
         `${typeof en.val_loss === 'number' ? `val loss ${fmtNum(en.val_loss, 4)}${typeof en.val_bpb === 'number' ? ' · bpb ' + fmtNum(en.val_bpb, 4) : ''}<br>` : ''}` +
         `${typeof gs.neuron_delta_mean === 'number' ? `mean neuron ΔW ${fmtPct(gs.neuron_delta_mean)} ${escapeHtml(base.has ? base.short : '(first snapshot: vs layer median)')}` : ''}`);
     } else {

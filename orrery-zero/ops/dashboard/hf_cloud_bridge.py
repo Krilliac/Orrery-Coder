@@ -10,6 +10,7 @@ Neural Map (:8789) morphs seamlessly across HF Cloud GPU runs.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -52,6 +53,13 @@ ACTIVE_STAGES = frozenset(
 )
 TERMINAL_STAGES = frozenset({"COMPLETED", "ERROR", "CANCELED", "CANCELLED", "DELETED", "FAILED", "TIMEOUT"})
 OPS_ROOT = Path(__file__).resolve().parent.parent
+ROOT_WEIGHTS = "model.safetensors"
+_HEX40_RE = re.compile(r"[0-9a-f]{40}")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class SnapshotIdentityError(RuntimeError):
+    """A pulled checkpoint could not be tied to one Hub revision, one pointer and one verified weight file."""
 
 
 def scrub_secrets(text: str) -> str:
@@ -70,6 +78,40 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _sha256_file(path: Path) -> str:
+    """SHA-256 of a file, read in 1 MiB blocks (the weight files are several GiB)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def safe_repo_path(raw: Any) -> str | None:
+    """``raw`` as a repo-relative POSIX path, or None when it is not one (absolute, drive, backslash, ``..``)."""
+    if not isinstance(raw, str):
+        return None
+    p = raw.strip()
+    if not p or len(p) > 512 or p.startswith("/") or any(ch in p for ch in ("\\", ":", "\x00")):
+        return None
+    if any(part in ("", ".", "..") for part in p.split("/")):
+        return None
+    return p
+
+
+def _hex64(raw: Any) -> str | None:
+    val = str(raw or "").strip().lower()
+    return val if _HEX64_RE.fullmatch(val) else None
+
+
+def _sibling_sha256(sibling: Any) -> str | None:
+    """The LFS SHA-256 the Hub lists for a file (``model_info(..., files_metadata=True)``), or None."""
+    lfs = getattr(sibling, "lfs", None)
+    if lfs is None:
+        return None
+    return _hex64(lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None))
 
 
 def parse_hf_job_logs(
@@ -675,7 +717,17 @@ class HFCloudBridge:
         return {"ok": True, "status": "started"}
 
     def _pull_snapshot_worker(self, *, prefer_safetensors: bool = True) -> None:
+        """Pull one checkpoint as a single bundle bound to one immutable Hub revision, then run the extractor.
+
+        The repo's commit sha is resolved once; the file listing, ``latest.json`` and the weights are all read
+        from that revision, so a pointer that moves while the pull runs cannot mix two checkpoints. The weights
+        are the file ``latest.json`` names. The root ``model.safetensors`` is used only when it is that same
+        artifact (the pointer names it, or the Hub lists it with the SHA-256 the pointer records). The
+        downloaded file is hashed and checked before the snapshot is labelled; anything that does not add up
+        is rejected and leaves no snapshot behind. Runs on the pull thread (one at a time, ``_pulling_snapshot``).
+        """
         temp_dl_path: Path | None = None
+        incoming: Path | None = None
         cloud_step = 0
         try:
             cfg = self.read_config() or {}
@@ -695,12 +747,72 @@ class HFCloudBridge:
             from huggingface_hub import HfApi, hf_hub_download
 
             api = HfApi()
-            files = set(api.list_repo_files(repo_id=ckpt_repo, repo_type="model"))
-            latest_doc = self._poll_remote_latest(api, ckpt_repo) or {}
-            cloud_step = int(latest_doc.get("step") or self._status.get("cloud_step") or 0)
-            if cloud_step <= 0:
+            # Resolve the branch head to a commit sha ONCE. Everything below names that revision.
+            revision = str(getattr(api.model_info(repo_id=ckpt_repo), "sha", None) or "").strip().lower()
+            if not _HEX40_RE.fullmatch(revision):
+                raise SnapshotIdentityError("the Hub returned no commit sha for the checkpoint repo")
+            info = api.model_info(repo_id=ckpt_repo, revision=revision, files_metadata=True)
+            if str(getattr(info, "sha", None) or "").strip().lower() != revision:
+                raise SnapshotIdentityError(f"listing of revision {revision[:12]} came back for another commit")
+            files = {str(getattr(sib, "rfilename", "")): sib for sib in (getattr(info, "siblings", None) or [])}
+            if "latest.json" not in files:
                 self._last_snapshot_pull_msg = "No remote cloud checkpoint uploaded yet"
                 return
+
+            self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+            incoming = self.ckpt_dir / "_incoming"
+            shutil.rmtree(incoming, ignore_errors=True)
+            incoming.mkdir(parents=True, exist_ok=True)
+
+            pointer_file = Path(
+                hf_hub_download(
+                    repo_id=ckpt_repo,
+                    repo_type="model",
+                    filename="latest.json",
+                    revision=revision,
+                    local_dir=str(incoming / "pointer"),
+                    force_download=True,
+                )
+            )
+            latest_doc = json.loads(pointer_file.read_text(encoding="utf-8"))
+            if not isinstance(latest_doc, dict):
+                raise SnapshotIdentityError("latest.json is not a JSON object")
+            # The step comes from the pointer alone. The live job's step says nothing about an uploaded file.
+            try:
+                cloud_step = int(latest_doc.get("step") or 0)
+            except (TypeError, ValueError):
+                cloud_step = 0
+            if cloud_step <= 0:
+                self._last_snapshot_pull_msg = "Rejected pull: the latest.json pointer names no checkpoint step"
+                return
+
+            pointer_path = safe_repo_path(latest_doc.get("path"))
+            pointer_sha = _hex64(latest_doc.get("sha256"))
+            if pointer_path is None:
+                raise SnapshotIdentityError(
+                    f"the latest.json pointer for step {cloud_step} names no weight path, so no file in the repo "
+                    "can be tied to that step"
+                )
+            root_is_pointer_artifact = ROOT_WEIGHTS in files and (
+                pointer_path == ROOT_WEIGHTS
+                or (pointer_sha is not None and _sibling_sha256(files[ROOT_WEIGHTS]) == pointer_sha)
+            )
+            if prefer_safetensors and root_is_pointer_artifact:
+                repo_path = ROOT_WEIGHTS
+            elif pointer_path in files:
+                repo_path = pointer_path
+            elif root_is_pointer_artifact:
+                repo_path = ROOT_WEIGHTS
+            else:
+                raise SnapshotIdentityError(
+                    f"the pointer for step {cloud_step} names {pointer_path}, which is not in revision {revision[:12]}"
+                )
+            listed_sha = _sibling_sha256(files[repo_path])
+            if pointer_sha is not None and listed_sha is not None and listed_sha != pointer_sha:
+                raise SnapshotIdentityError(
+                    f"{repo_path} is listed with sha256 {listed_sha[:12]}, the pointer for step {cloud_step} "
+                    f"records {pointer_sha[:12]}"
+                )
 
             handoff_tokens = int(cfg.get("handoff_tokens") or 0)
             handoff_step = int(cfg.get("handoff_step") or 0)
@@ -712,38 +824,41 @@ class HFCloudBridge:
             global_tokens = handoff_tokens + cloud_tokens
             global_step = handoff_step + cloud_step
 
-            snap_folder = self.ckpt_dir / f"hf_step_{global_step:07d}"
-            snap_folder.mkdir(parents=True, exist_ok=True)
-            is_temp_pt = False
+            staged = Path(
+                hf_hub_download(
+                    repo_id=ckpt_repo,
+                    repo_type="model",
+                    filename=repo_path,
+                    revision=revision,
+                    local_dir=str(incoming / "weights"),
+                    force_download=True,
+                )
+            )
+            weight_size = int(staged.stat().st_size)
+            weight_sha = _sha256_file(staged)
+            verified_by: list[str] = []
+            for source, expected in (("pointer_sha256", pointer_sha), ("hub_lfs_sha256", listed_sha)):
+                if expected is None:
+                    continue
+                if expected != weight_sha:
+                    raise SnapshotIdentityError(
+                        f"downloaded {repo_path} has sha256 {weight_sha[:12]}, {source} says {expected[:12]}"
+                    )
+                verified_by.append(source)
+            pointer_size = latest_doc.get("size_bytes")
+            if pointer_sha is not None and isinstance(pointer_size, int) and pointer_size != weight_size:
+                raise SnapshotIdentityError(
+                    f"downloaded {repo_path} is {weight_size} bytes, the pointer records {pointer_size}"
+                )
 
-            if prefer_safetensors and "model.safetensors" in files:
-                dl_path = Path(
-                    hf_hub_download(
-                        repo_id=ckpt_repo,
-                        repo_type="model",
-                        filename="model.safetensors",
-                        local_dir=str(snap_folder),
-                        force_download=True,
-                    )
-                )
-                weight_file = dl_path.name
-            elif latest_doc.get("path") and str(latest_doc["path"]) in files:
-                remote_pt = str(latest_doc["path"])
-                dl_path = Path(
-                    hf_hub_download(
-                        repo_id=ckpt_repo,
-                        repo_type="model",
-                        filename=remote_pt,
-                        local_dir=str(snap_folder),
-                        force_download=True,
-                    )
-                )
-                weight_file = str(dl_path.relative_to(snap_folder)).replace("\\", "/")
-                is_temp_pt = True
-                temp_dl_path = dl_path
-            else:
-                self._last_snapshot_pull_msg = "Remote checkpoint repo has no downloadable weights yet"
-                return
+            # Verified: only now does the file enter a snapshot folder and get a label.
+            snap_folder = self.ckpt_dir / f"hf_step_{global_step:07d}"
+            dl_path = snap_folder / repo_path
+            dl_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, dl_path)
+            weight_file = repo_path
+            if repo_path != ROOT_WEIGHTS:
+                temp_dl_path = dl_path  # a full training state: removed again once the extractor has read it
 
             _, eval_by_step = self._load_persisted_metrics()
             le = eval_at_or_before(eval_by_step.values(), global_step)
@@ -758,8 +873,21 @@ class HFCloudBridge:
                 "global_tokens": global_tokens,
                 "val_loss": le.get("val_loss"),
                 "val_bpb": le.get("val_bpb"),
+                # The eval is the newest one at or before this checkpoint, not a measurement of these weights.
+                "eval_step": le.get("step"),
                 "weight_file": weight_file,
                 "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "identity_status": "bound",
+                "hub_revision": revision,
+                "weight_repo_path": repo_path,
+                "weight_sha256": weight_sha,
+                "weight_size_bytes": weight_size,
+                "weight_verified_by": verified_by,
+                "pointer": {
+                    k: (scrub_secrets(latest_doc[k]) if isinstance(latest_doc[k], str) else latest_doc[k])
+                    for k in ("step", "run_id", "path", "sha256", "size_bytes", "updated_utc")
+                    if isinstance(latest_doc.get(k), (str, int))
+                },
             }
             _atomic_write_json(snap_folder / "meta.json", meta)
 
@@ -786,8 +914,11 @@ class HFCloudBridge:
             if cloud_step > 0:
                 self._last_failed_pull_step = cloud_step
                 self._last_failed_pull_ts = time.time()
-            self._last_snapshot_pull_msg = scrub_secrets(f"Pull failed: {type(exc).__name__}: {exc}")[:200]
+            what = "Rejected pull" if isinstance(exc, SnapshotIdentityError) else f"Pull failed: {type(exc).__name__}"
+            self._last_snapshot_pull_msg = scrub_secrets(f"{what}: {exc}")[:260]
         finally:
+            if incoming is not None:
+                shutil.rmtree(incoming, ignore_errors=True)
             if temp_dl_path is not None:
                 try:
                     temp_dl_path.unlink(missing_ok=True)

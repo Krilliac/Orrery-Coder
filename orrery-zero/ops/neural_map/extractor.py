@@ -215,6 +215,59 @@ def format_snapshot_label(global_tokens: int, step: int | None, *, kind: str | N
     return f"{tok_s} (s{int(step)})" if step is not None else tok_s
 
 
+_HEX40_RE = re.compile(r"[0-9a-f]{40}")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def snapshot_identity(meta: dict[str, Any]) -> dict[str, Any]:
+    """Artifact binding of an HF cloud checkpoint, read from its ``meta.json`` (never written back).
+
+    ``bound`` needs all three: an immutable Hub revision (a 40-hex commit sha, not a branch name), the SHA-256
+    of the weight file that was read, and the step. Checkpoints pulled before the bridge recorded these are
+    ``incomplete``; ``missing`` names what is absent.
+    """
+    rev = str(meta.get("hub_revision") or "").strip().lower()
+    sha = str(meta.get("weight_sha256") or "").strip().lower()
+    step = meta.get("step")
+    missing: list[str] = []
+    if not _HEX40_RE.fullmatch(rev):
+        missing.append("hub_revision")
+    if not _HEX64_RE.fullmatch(sha):
+        missing.append("weight_sha256")
+    if isinstance(step, bool) or not isinstance(step, int):
+        missing.append("step")
+    wpath = meta.get("weight_repo_path")
+    return {
+        "status": "incomplete" if missing else "bound",
+        "hub_revision": rev if "hub_revision" not in missing else None,
+        "weight_sha256": sha if "weight_sha256" not in missing else None,
+        "weight_repo_path": str(wpath) if isinstance(wpath, str) and wpath else None,
+        "step": step if "step" not in missing else None,
+        "missing": missing,
+    }
+
+
+def snapshot_identity_of_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    """Identity of an extracted snapshot JSON, as recorded when it was extracted.
+
+    HF cloud snapshots extracted before the binding existed carry no ``identity`` block and are reported as
+    ``incomplete`` (the snapshot file is left as it is). Checkpoints read from the run directory are ``local``:
+    they were never downloaded, so there is no Hub revision to bind them to.
+    """
+    if str(doc.get("kind") or "") != "hf_cloud":
+        return {"status": "local", "hub_revision": None, "weight_sha256": None, "weight_repo_path": None,
+                "step": doc.get("step"), "missing": []}
+    recorded = doc.get("identity")
+    if not isinstance(recorded, dict):
+        recorded = {}
+    return snapshot_identity({
+        "hub_revision": recorded.get("hub_revision"),
+        "weight_sha256": recorded.get("weight_sha256"),
+        "weight_repo_path": recorded.get("weight_repo_path"),
+        "step": recorded.get("step") if recorded.get("step") is not None else doc.get("step"),
+    })
+
+
 def _recompute_circuit_deltas(cur_json: dict[str, Any], prev_json: dict[str, Any] | None) -> None:
     """Recompute exact circuit deltas `ds` directly from `prev_json` so deltas always match the preceding timeline chip."""
     prev_map: dict[tuple[int, int, int, str, int], float] = {}
@@ -369,6 +422,7 @@ def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
                 "diloco_version": None,
                 "timestamp_utc": meta.get("timestamp_utc") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wpath.stat().st_mtime)),
                 "mtime": wpath.stat().st_mtime,
+                "identity": snapshot_identity(meta),
             })
 
     found.sort(key=lambda r: (r["global_tokens"], r["step"] or 0, r["mtime"]))
@@ -755,6 +809,8 @@ def extract_snapshot(
         "val_bpb": src["val_bpb"],
         "timestamp_utc": src["timestamp_utc"],
         "prev_id": prev_src["id"] if prev_src else None,
+        # Which artifact these numbers were read from (HF cloud checkpoints only; see snapshot_identity).
+        "identity": src.get("identity") if str(src.get("kind") or "") == "hf_cloud" else None,
         "extract_wall_s": round(time.perf_counter() - t0, 2),
         "arch": {
             "model": "zero-core-1b-gqa",
@@ -931,6 +987,7 @@ def sync_all(
             "delta_baseline_id": cur_json.get("delta_baseline_id"),
             "delta_baseline_label": cur_json.get("delta_baseline_label"),
             "delta_tokens": cur_json.get("delta_tokens", 0),
+            "identity": snapshot_identity_of_doc(cur_json),
             "global_stats": cur_json["global_stats"],
             "json_url": f"/api/snapshot/{cur_json['id']}.json",
             "bin_url": f"/api/snapshot/{cur_json['id']}.bin",

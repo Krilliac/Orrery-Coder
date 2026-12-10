@@ -751,3 +751,41 @@ test('declutterLabels: no two shown labels overprint, priorities and the ends ar
   assert.deepEqual(plain(out), new Array(20).fill(true));
   assert.deepEqual(plain(P.declutterLabels([], 2, [0])), []);
 });
+
+// ---- artifact identity of a snapshot (which Hub commit and weight file it was read from) ----------------
+test('identityText: bound only with a commit sha and a weight hash; old HF snapshots say identity incomplete', () => {
+  const rev = 'c'.repeat(40), sha = 'd'.repeat(64);
+  const bound = P.identityText({ kind: 'hf_cloud', identity: { status: 'bound', hub_revision: rev, weight_sha256: sha, step: 13400 } });
+  assert.equal(bound.status, 'bound');
+  assert.match(bound.long, /revision cccccccccccc/);
+  assert.match(bound.long, /sha256 dddddddddddd/);
+  assert.doesNotMatch(bound.short + bound.long, /incomplete/);
+
+  // an index written before the binding existed has no identity field at all
+  for (const old of [
+    { kind: 'hf_cloud' },
+    { kind: 'hf_cloud', identity: null },
+    { kind: 'hf_cloud', identity: { status: 'incomplete', missing: ['hub_revision', 'weight_sha256'] } },
+    { kind: 'hf_cloud', identity: { status: 'bound', hub_revision: 'main', weight_sha256: sha } },   // a branch is not immutable
+    { kind: 'hf_cloud', identity: { status: 'bound', hub_revision: rev } },
+    { kind: 'hf_cloud', identity: { status: '<img src=x onerror=1>' } },
+  ]) {
+    const t = P.identityText(old);
+    assert.equal(t.status, 'incomplete', JSON.stringify(old));
+    assert.equal(t.short, 'identity incomplete');
+    assert.match(t.long, /^identity incomplete/);
+    assert.doesNotMatch(t.long, /[<>]/);
+  }
+  assert.match(P.identityText({ kind: 'hf_cloud', identity: { status: 'incomplete', missing: ['hub_revision', '<b>'] } }).long, /hub_revision/);
+
+  // checkpoints read from the run directory were never downloaded: nothing to say
+  for (const local of [{ kind: 'export' }, { kind: 'live_pt', identity: { status: 'local' } }, null, undefined, 'x']) {
+    assert.deepEqual(plain(P.identityText(local)), { status: 'local', short: '', long: '' });
+  }
+});
+
+test('the module shows the identity status in the timeline label and tick tooltip', () => {
+  const m = moduleBlock();
+  assert.match(m, /identityText\(entA\)/);
+  assert.match(m, /escapeHtml\(identityText\(en\)\.long\)/);
+});
