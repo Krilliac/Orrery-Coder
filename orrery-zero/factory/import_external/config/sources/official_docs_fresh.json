@@ -64,28 +64,6 @@
       {
         "exclude": [],
         "include": [
-          "packages/documentation/copy/en/**/*.md"
-        ],
-        "lang": "markdown",
-        "licence": "CC-BY-4.0",
-        "pin": "TODO-PIN",
-        "repo_url": "https://github.com/microsoft/TypeScript-Website",
-        "slug": "typescript-website"
-      },
-      {
-        "exclude": [],
-        "include": [
-          "src/content/**/*.md"
-        ],
-        "lang": "markdown",
-        "licence": "CC-BY-4.0",
-        "pin": "TODO-PIN",
-        "repo_url": "https://github.com/reactjs/react.dev",
-        "slug": "react-dev"
-      },
-      {
-        "exclude": [],
-        "include": [
           "docs/**/*.mdx",
           "docs/**/*.md"
         ],
@@ -117,32 +95,10 @@
         "pin": "TODO-PIN",
         "repo_url": "https://github.com/golang/website",
         "slug": "golang-website"
-      },
-      {
-        "exclude": [],
-        "include": [
-          "docs/**/*.md"
-        ],
-        "lang": "markdown",
-        "licence": "CC-BY-4.0",
-        "pin": "TODO-PIN",
-        "repo_url": "https://github.com/dotnet/docs",
-        "slug": "dotnet-docs"
-      },
-      {
-        "exclude": [],
-        "include": [
-          "reference/docs-conceptual/**/*.md"
-        ],
-        "lang": "markdown",
-        "licence": "CC-BY-4.0",
-        "pin": "TODO-PIN",
-        "repo_url": "https://github.com/MicrosoftDocs/PowerShell-Docs",
-        "slug": "powershell-docs"
       }
     ]
   },
-  "attribution_text": "Official documentation repositories (CPython, Rust, TypeScript, React, Next.js, Kotlin, Go, .NET, PowerShell); licence and copyright notices per repository, see the source config.",
+  "attribution_text": "Official documentation repositories (CPython, Rust, Next.js, Kotlin, Go); licence and copyright notices per repository, see the source config.",
   "author": "documentation contributors of each repository",
   "dataset_id": "official-docs-repos",
   "dataset_licence": "docs-per-repo",
@@ -166,8 +122,7 @@
     "markdown"
   ],
   "licence_allow": [
-    "permissive",
-    "attribution"
+    "permissive"
   ],
   "licence_url": "https://spdx.org/licenses/",
   "name": "official_docs_fresh",

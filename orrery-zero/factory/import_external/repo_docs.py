@@ -10,7 +10,9 @@ one JSON record per document, ``{"segments": [...], "meta": {...}}``, with segme
 
 There is deliberately no ``<|file_sep|>`` (id 15): it is the document-start token of training, which ``--doc-shuffle``
 splits on and the intra-document attention mask restarts at, so a repo document using it would fall apart into files.
-The encoder appends EOS; the budget counts the opener and EOS (2 tokens), the repo line and every file segment.
+The encoder (``build_midtrain_shards.encode_documents``) writes ``[15 doc_start] + segments + [EOS]``, so a document costs 3
+framing tokens (doc start, the id-14 opener, EOS); the budget counts those, the repo line and every file segment. The id-15
+doc-start token is added by the encoder only, never stored in the record.
 Code is normalised like the family builder does (CRLF to LF, outer whitespace stripped). Files are ordered by
 (directory, path); a document holds at least ``min_files`` (default 2, as in the family) and at most ``max_files`` (8) files;
 a file that cannot fit a document alone is skipped and counted, never truncated.
@@ -38,7 +40,7 @@ DEFAULT_BUDGET_TOKENS = 4096
 DEFAULT_MIN_FILES = 2
 DEFAULT_MAX_FILES = 8
 ID_REPO_NAME = 14  # <|repo_name|>; orrery.formats.SPECIAL_TOKEN_IDS
-SPECIAL_TOKENS_PER_DOC = 2  # opener + EOS
+SPECIAL_TOKENS_PER_DOC = 3  # <|file_sep|> doc start + <|repo_name|> opener + EOS (build_midtrain_shards.encode_documents)
 SHARDS = 64
 
 

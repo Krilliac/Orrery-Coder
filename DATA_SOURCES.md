@@ -113,9 +113,8 @@ decontamination gate and its counts go into each run report.
 - **UltraData-Stack-v3-L2 (fresh variant)**, source `ultradata_stack_v3_l2_fresh`: the same dataset as the existing
   UltraData source (ODC-By 1.0 dataset licence, per-file licences), restricted to permissive files whose `file_timestamp` is 2024-01-01 or later (a snapshot time, as above).
 - **Official documentation repositories** (CPython `Doc/`, Rust book / reference / edition guide / Rust by Example,
-  TypeScript-Website, react.dev, Next.js `docs/`, kotlin-web-site, golang/website, dotnet/docs, PowerShell-Docs), source
-  `official_docs_fresh`: pinned local checkouts, licence per repository (permissive or attribution only, e.g. CC-BY-4.0 with its attribution notice; share-alike is
-  refused). Pins, globs and licences are still `TODO-PIN` / unverified. MDN, cppreference and Stack Exchange are not used.
+  Next.js `docs/`, kotlin-web-site, golang/website), source
+  `official_docs_fresh`: pinned local checkouts, permissive licences only (`licence_allow ["permissive"]`; share-alike is refused). The CC-BY-4.0 docs repos (TypeScript-Website, react.dev, dotnet/docs, PowerShell-Docs) are excluded for now, to be revisited. Pins, globs and licences are still `TODO-PIN` / unverified. MDN, cppreference and Stack Exchange are not used.
 
 Nothing from these sources is in any released checkpoint; per-source attribution and notices are produced by the import gate's
 `notices` command when (and only if) a run is published. Details, the open verification list and the decision ledger:

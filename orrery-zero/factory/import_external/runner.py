@@ -70,6 +70,9 @@ class RunOptions:
     parsers: Optional[ParserRegistry] = None
     anomaly_min_rows: int = 50
     eval_freeze_sha256: Optional[str] = None
+    # ``{eval id: reason}`` when the eval freeze holds stand-in files (see decon.freeze_evals); every artefact of the run
+    # then says so (NON-CANONICAL EVAL FREEZE).
+    stand_in_freeze: dict[str, str] = field(default_factory=dict)
     # Production default. When True the run refuses to start without the v4 index and the decon suite, with a
     # required gate disabled, and refuses to publish a row that skipped a required gate. Only tests that exercise a
     # single gate in isolation switch it off; the CLI cannot.
@@ -179,8 +182,18 @@ def _spec_policy_identity(spec: SourceSpec) -> dict[str, Any]:
         out["decon_blocklist"] = [list(e) for e in spec.decon_blocklist]
     ac = {k: v for k, v in spec.adapter_config.items() if not str(k).startswith("_")}  # "_" keys are notes, not settings
     if ac:  # field names, repo pins/globs/licences: a changed adapter setting never resumes an old journal
-        out["adapter_config_sha256"] = hashlib.sha256(json.dumps(ac, sort_keys=True).encode("utf-8")).hexdigest()
+        eff = _effective_adapter_config(spec, ac)  # merged with the adapter's defaults: a changed default changes the identity
+        out["adapter_config_sha256"] = hashlib.sha256(json.dumps(eff, sort_keys=True).encode("utf-8")).hexdigest()
     return out
+
+
+def _effective_adapter_config(spec: SourceSpec, ac: dict[str, Any]) -> dict[str, Any]:
+    """The adapter's settings as it will use them: the source's keys over the adapter's ``DEFAULT_CONFIG``. Adapters
+    without defaults are hashed as written."""
+    if spec.name == "stack_v3_train_fresh":
+        from .adapters.stack_v3_train import _merged
+        return _merged(ac)
+    return ac
 
 
 def decon_blocklist_report(counters: GateCounters, spec: SourceSpec) -> dict[str, int]:
@@ -346,7 +359,12 @@ def phase_b(entries: list[dict[str, Any]], cfg: GateConfig, opts: RunOptions,
 
 
 def _report_md(spec: SourceSpec, report: dict[str, Any]) -> str:
-    lines = [f"# GATE-REPORT {spec.name} ({GATE_VERSION})", "", f"revision `{spec.revision}`  mode `{report['mode']}`", "",
+    lines = [f"# GATE-REPORT {spec.name} ({GATE_VERSION})", ""]
+    if report.get("non_canonical_eval_freeze"):
+        lines += ["**NON-CANONICAL EVAL FREEZE**: stand-in eval file(s) were frozen instead of the canonical ones: "
+                  f"{json.dumps(report['non_canonical_eval_freeze'], sort_keys=True)}. Decontamination against those evals is "
+                  "not proven; do not build a training family from this run.", ""]
+    lines += [f"revision `{spec.revision}`  mode `{report['mode']}`", "",
              "| gate | seen | first-fail dropped | quarantined | would also fail |", "|---|---|---|---|---|"]
     for g in GATE_IDS:
         t = report["per_gate"].get(g)
@@ -462,6 +480,8 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
                                  if opts.sample_rows else None}}
             if spec.decon_blocklist:
                 report["decon_blocklist_blocked"] = decon_blocklist_report(counters, spec)
+            if opts.stand_in_freeze:
+                report["non_canonical_eval_freeze"] = dict(sorted(opts.stand_in_freeze.items()))
             comment_map = cfg.language_policy.get("starpii_comment_map")
             w = FamilyWriter(job.family_dir, spec, gate_config_sha256=cfg.sha256(),
                              v4_index_sha256=opts.v4_index.sha256 if opts.v4_index else None,
@@ -490,7 +510,8 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
                 "gate_config_sha256": cfg.sha256(), "eval_freeze_sha256": opts.eval_freeze_sha256,
                 "v4_index_sha256": opts.v4_index.sha256 if opts.v4_index else None, "seed": opts.seed, "mode": mode,
                 "anomaly_acks": report["acks"], "counters": report["counters"]["rows"].get(spec.name, {}),
-                "required_gates": list(REQUIRED_PUBLISH_GATES) if opts.enforce_required_gates else None})
+                "required_gates": list(REQUIRED_PUBLISH_GATES) if opts.enforce_required_gates else None,
+                **({"non_canonical_eval_freeze": report["non_canonical_eval_freeze"]} if opts.stand_in_freeze else {})})
             e["journal"].discard()
             cleanup_unpublished(job.family_dir)  # the manifest now names the new generation: drop the superseded one
             result.published.append(job.family_dir)

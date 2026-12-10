@@ -77,6 +77,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--verify-every", type=int, default=20)
     p.add_argument("--strict", action="store_true", help="fail on any stored-vs-recomputed digest mismatch")
     p = sub.add_parser("freeze-evals")
+    p.add_argument("--allow-stand-in", action="append", default=[], metavar="ID_OR_PATH=REASON",
+                   help="the frozen file for this eval is a stand-in, not the canonical file: the freeze is marked "
+                        "stand_in and every run / family built on it is NON-CANONICAL")
     p.add_argument("--registry", type=Path, default=CONFIG_DIR / "eval_registry.json")
     p.add_argument("--out", type=Path, required=True)
     p = sub.add_parser("calibrate")
@@ -101,10 +104,14 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--seed", type=int, default=1337)
         p.add_argument("--max-rows", type=int)
         p.add_argument("--ack-anomaly", action="append", default=[], metavar="GATE=REASON")
+        p.add_argument("--accept-stand-in-freeze", action="store_true",
+                       help="run although the eval freeze holds stand-in eval files (the report is marked NON-CANONICAL EVAL FREEZE)")
         p.add_argument("--ack-unavailable", action="store_true",
                        help="run although the eval freeze lists unavailable evals (never silent: the list is always printed)")
     for name in ("tokens", "shards"):
         p = sub.add_parser(name)
+        p.add_argument("--accept-stand-in-freeze", action="store_true",
+                       help="build from a family whose eval freeze held stand-in files (NON-CANONICAL)")
         p.add_argument("--family", type=Path, required=True)
         p.add_argument("--tokenizer-dir", type=Path, required=True)
         if name == "tokens":
@@ -116,6 +123,8 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("docs-revision", help="print the 40-hex revision of the docs source (sha1 of its slug=pin lines)")
     p.add_argument("--source", default="official_docs_fresh")
     p = sub.add_parser("repo-docs", help="pack kept file rows of a published family into repo-level documents")
+    p.add_argument("--accept-stand-in-freeze", action="store_true",
+                   help="pack a family whose eval freeze held stand-in files (NON-CANONICAL)")
     p.add_argument("--family", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--budget-tokens", type=int, default=4096)
@@ -175,6 +184,12 @@ def _cmd_run(a: argparse.Namespace) -> int:
         if not a.ack_unavailable:
             raise EvalFreezeError(f"the eval freeze has {len(unavailable)} unavailable eval(s) (listed above): decontamination "
                                   f"would run without them; pass --ack-unavailable to accept that")
+    stand_in = dict(freeze.get("stand_in") or {})
+    if stand_in:
+        print(f"NON-CANONICAL EVAL FREEZE: stand-in eval file(s): {json.dumps(stand_in, sort_keys=True)}", file=sys.stderr)
+        if a.cmd == "run" and not a.accept_stand_in_freeze:
+            raise EvalFreezeError("the eval freeze holds stand-in eval file(s) (listed above), so decontamination is not proven "
+                                  "canonical; pass --accept-stand-in-freeze to publish a run marked NON-CANONICAL EVAL FREEZE")
     cfg = GateConfig.load(CONFIG_DIR, audit_all=a.audit_all_gates)
     # PowerShell is checked by tree-sitter-pwsh (never the pwsh worker). When the effective mode is stricter than tag_only,
     # a missing grammar package is an error naming it, not a skipped check. tag_only (the shipped default) tags without it.
@@ -191,7 +206,7 @@ def _cmd_run(a: argparse.Namespace) -> int:
     out_root = a.out or default_imports_root()
     opts = RunOptions(seed=a.seed, sample_rows=a.sample_rows, sample_rate=a.sample_rate, max_rows=a.max_rows, ack=acks,
                       against_family=list(a.against_family), v4_index=v4, decon=suite, parsers=parsers,
-                      eval_freeze_sha256=freeze["eval_freeze_sha256"])
+                      eval_freeze_sha256=freeze["eval_freeze_sha256"], stand_in_freeze=stand_in)
     job = Job(spec, make_adapter(spec, a.input), out_root)
     if a.cmd == "canary":
         from .canary import CanaryUnavailable, run_canaries
@@ -213,6 +228,20 @@ def _cmd_run(a: argparse.Namespace) -> int:
     return res.exit_code
 
 
+def _refuse_stand_in_family(family: Path, accepted: bool) -> None:
+    """A family published from a run whose eval freeze held stand-in files carries ``non_canonical_eval_freeze`` in its
+    FAMILY-MANIFEST.json; building tokens, shards or repo documents from it needs ``--accept-stand-in-freeze``."""
+    mp = Path(family) / "FAMILY-MANIFEST.json"
+    if not mp.is_file():
+        return  # the command's own check reports an unpublished family
+    nc = json.loads(mp.read_text(encoding="utf-8")).get("non_canonical_eval_freeze")
+    if nc:
+        print(f"NON-CANONICAL EVAL FREEZE: {family} was gated against stand-in eval file(s): {json.dumps(nc, sort_keys=True)}",
+              file=sys.stderr)
+        if not accepted:
+            raise EvalFreezeError("this family was published with a stand-in eval freeze; pass --accept-stand-in-freeze to use it")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     a = _parser().parse_args(argv)
     try:
@@ -228,8 +257,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"{st['digests']} digests for {st['rows']} rows; verified {st['verified']}, "
                   f"mismatched {st['mismatched']} (examples {st['mismatch_examples']}), skipped {st['skipped_redacted']} redacted; {a.out}")
         elif a.cmd == "freeze-evals":
-            fr = freeze_evals(a.registry, a.out)
-            print(f"eval freeze {fr['eval_freeze_sha256']} ({len(fr['entries'])} files)")
+            stand = {}
+            for item in a.allow_stand_in:
+                k, _, why = item.partition("=")
+                if not k or not why.strip():
+                    raise SpecError(f"--allow-stand-in needs ID_OR_PATH=REASON, got {item!r}")
+                stand[k] = why
+            fr = freeze_evals(a.registry, a.out, stand_ins=stand or None)
+            print(f"eval freeze {fr['eval_freeze_sha256']} ({len(fr['entries'])} files)"
+                  + (f"; NON-CANONICAL, stand-in: {sorted(fr['stand_in'])}" if fr.get("stand_in") else ""))
         elif a.cmd == "calibrate":
             samples = _sample_v4(a.v4_raw, a.sample_per_lang)
             cal = calibrate(samples, ParserRegistry().with_tree_sitter(require=("powershell",) if "powershell" in samples else ()))
@@ -245,6 +281,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw = json.loads((SOURCES_DIR / f"{a.source}.json").read_text(encoding="utf-8"))
             print(docs_manifest_revision(parse_repos(raw.get("adapter", {}))))
         elif a.cmd == "repo-docs":
+            _refuse_stand_in_family(a.family, a.accept_stand_in_freeze)
             from .repo_docs import iter_generation_records, pack_records, token_counter_from_tokenizer
             counter = token_counter_from_tokenizer(a.tokenizer_dir) if a.tokenizer_dir else None
             kw = {"count_tokens": counter} if counter else {}
@@ -252,10 +289,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               min_files=a.min_files, source=a.family.name, **kw)
             print(json.dumps(st, sort_keys=True))
         elif a.cmd == "tokens":
+            _refuse_stand_in_family(a.family, a.accept_stand_in_freeze)
             caps = json.loads(a.mix_caps.read_text(encoding="utf-8")) if a.mix_caps and a.mix_caps.exists() else None
             rep = token_report(a.family, a.tokenizer_dir, v4_manifest=a.v4_manifest, mix_caps=caps)
             print(f"{rep['kept_tokens_total']} kept tokens, {rep['quarantine_tokens_total']} quarantine tokens")
         elif a.cmd == "shards":
+            _refuse_stand_in_family(a.family, a.accept_stand_in_freeze)
             m = build_shards(a.family, a.tokenizer_dir, val_frac=a.val_frac, shard_tokens=a.shard_tokens)
             print(f"{m['token_counts']['train']} train tokens in {len(m['shards']['train_shards'])} shards")
         elif a.cmd == "notices":

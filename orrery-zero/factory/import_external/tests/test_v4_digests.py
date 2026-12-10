@@ -76,7 +76,9 @@ def test_index_builds_from_a_read_only_corpus_with_the_digest_file_elsewhere(tmp
         build_v4_index(d, tmp_path / "idx2", [held], dedup_path=tmp_path / "dd.bin")
 
 
-def test_parallel_signatures_give_the_identical_index(tmp_path):
+def test_parallel_signatures_give_the_identical_index(tmp_path, monkeypatch):
+    from import_external import dedup
+    monkeypatch.setattr(dedup, "SIG_CHUNK", 1)  # one row per chunk: many chunks in flight, so cross-chunk ordering is exercised
     texts = [body(i) + f"\n# line {i}\n" * (i % 7) for i in range(1, 40)]
     d = _corpus(tmp_path, {"python": texts[:25], "go": texts[25:]})
     rebuild_v4_digests(d, tmp_path / "dd.bin", verify_every=1)

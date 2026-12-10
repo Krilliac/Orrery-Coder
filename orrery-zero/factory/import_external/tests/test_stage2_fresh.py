@@ -547,13 +547,14 @@ def test_shipped_docs_config_is_unpinned_permissive_and_refuses_to_run():
     s = load_source(CONFIG_DIR / "sources" / "official_docs_fresh.json", revision=REV)
     repos = parse_repos(s.adapter_config)
     assert {r["slug"] for r in repos} >= {"cpython", "rust-book", "rust-reference", "rust-edition-guide", "rust-by-example",
-                                          "typescript-website", "react-dev", "nextjs-docs", "kotlin-web-site",
-                                          "golang-website", "dotnet-docs", "powershell-docs"}
+                                          "nextjs-docs", "kotlin-web-site", "golang-website"}
+    assert not {r["slug"] for r in repos} & {"typescript-website", "react-dev", "dotnet-docs", "powershell-docs"}
     assert all(r["pin"] == PIN_PLACEHOLDER for r in repos)
     for r in repos:
         check_repo_licence(r["slug"], r["licence"])
     assert not any(b in json.dumps(s.adapter_config).lower() for b in ("mdn", "cppreference", "stackexchange", "stackoverflow"))
-    assert s.dataset_licence_class == "per_file" and s.licence_allow == frozenset({"permissive", "attribution"})
+    assert s.dataset_licence_class == "per_file" and s.licence_allow == frozenset({"permissive"})
+    assert not any("CC-BY" in r["licence"].upper() for r in repos)
     with pytest.raises(PinError):
         docs_manifest_revision(repos)
 
@@ -583,12 +584,12 @@ def test_repo_documents_match_the_repo_4k_family_layout_and_never_use_file_sep()
     assert got["meta"]["source"] == "repo_4k_continuation" and got["meta"]["num_files"] == 3 and got["meta"]["repo"] == "o/r"
 
 
-def test_repo_document_budget_counts_opener_eos_and_repo_line():
+def test_repo_document_budget_counts_doc_start_opener_eos_and_repo_line():
     from import_external.repo_docs import doc_tokens
     big = "z = 1\n" * 600
     ct = approx_tokens
     seg_big = ct("\n--- FILE: big.py ---\n" + big.strip() + "\n")
-    base = 2 + ct("o/r\n")
+    base = 3 + ct("o/r\n")
     docs, skipped = pack_repo("o/r", [("a.py", "x = 1\n"), ("big.py", big), ("c.py", "w = 3\n")], budget_tokens=base + seg_big - 1)
     assert skipped == 1 and [d["meta"]["paths"] for d in docs] == [["a.py", "c.py"]]
     one = "q = 1\n" * 100
@@ -732,3 +733,55 @@ def test_docs_glob_cannot_leave_the_checkout_through_a_symlink(tmp_path):
     pin = _git(repo, "rev-parse", "HEAD")
     ad = DocsReposAdapter(tmp_path / "co", config=_docs_cfg({"book": pin}))
     assert "secret.md" not in " ".join(r.path for r in ad.rows("book"))
+
+
+def _real_encoder_and_counter():
+    import os
+    tok_dir = Path(os.environ.get("ORRERY_TOK32K_DIR", "D:/OrreryData/tok32k_ml_v2"))
+    if not (tok_dir / "tokenizer.json").exists():
+        pytest.skip(f"tokenizer not found at {tok_dir} (set ORRERY_TOK32K_DIR)")
+    from import_external import reuse
+    reuse.build_multilang_shards()  # puts the factory dir on sys.path
+    import prepare_stage2_annealing as psa
+    enc, _sha, vocab = psa._default_encode_fn(tok_dir)
+    return psa, enc, vocab, (lambda text: len(enc([text])[0]))
+
+
+def test_repo_document_budget_matches_the_real_encoder_output():
+    """The packer's token count must equal what the real encoder (doc_start + segments + EOS) writes for the record,
+    and no document may exceed the budget."""
+    from build_midtrain_shards import encode_documents  # noqa: E402 (factory dir is on sys.path via reuse)
+    psa, enc, vocab, counter = _real_encoder_and_counter()
+    files = [(f"pkg/m{i}.py", f"def f{i}(x):\n    return x + {i}\n" * 6) for i in range(12)]
+    budget = 300
+    docs, skipped = pack_repo("owner/repo", files, budget_tokens=budget, count_tokens=counter)
+    assert docs and len(docs) > 1
+    for d in docs:
+        segs = psa.row_to_segments(d)  # the annealing loader accepts the record and its extra meta keys
+        toks, _mask = encode_documents([segs], enc, vocab_size=vocab)[0]
+        assert toks[0] == 15 and toks[-1] == 2 and int((toks == 15).sum()) == 1  # one doc start only, no file_sep inside
+        assert len(toks) <= budget
+        assert len(toks) == d["meta"]["tokens"]
+
+
+def test_repo_document_budget_with_stub_encoder_counts_three_framing_tokens():
+    from build_midtrain_shards import Segment, encode_documents
+    from import_external import reuse
+    reuse.build_multilang_shards()
+    docs, _ = pack_repo("o/r", [("a.py", "x = 1\n"), ("b.py", "y = 2\n")], budget_tokens=4096, count_tokens=len)
+    segs = [Segment(s["text"], s.get("special_id"), s["supervised"]) for s in docs[0]["segments"]]
+    toks, _ = encode_documents([segs], lambda texts: [[100 + (ord(c) % 50) for c in t] for t in texts], vocab_size=1000)[0]
+    assert len(toks) == docs[0]["meta"]["tokens"]
+
+
+def test_identity_hashes_the_merged_adapter_config_so_a_changed_default_changes_it(monkeypatch):
+    from import_external.adapters import stack_v3_train as sv3
+    from import_external.runner import _spec_policy_identity
+    shipped = load_source(CONFIG_DIR / "sources" / "stack_v3_train_fresh.json", revision=REV)
+    before = _spec_policy_identity(shipped)["adapter_config_sha256"]
+    assert _spec_policy_identity(shipped)["adapter_config_sha256"] == before
+    monkeypatch.setitem(sv3.DEFAULT_CONFIG, "batch_size", 64)
+    assert _spec_policy_identity(shipped)["adapter_config_sha256"] != before
+    # a source with no adapter settings still has none in its identity
+    monkeypatch.undo()
+    assert "adapter_config_sha256" not in _spec_policy_identity(make_spec("stack_v3_train_fresh", adapter={}))

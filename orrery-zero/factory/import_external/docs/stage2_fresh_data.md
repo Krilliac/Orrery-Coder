@@ -31,8 +31,9 @@ edited). Licence policy for the new sources is permissive-only, even where the g
   works) under its own source name, same dataset, window 2024-01-01, permissive-only, blocklist. Languages stay
   `canonical_minus_markdown` like the base config.
 * `official_docs_fresh` (adapter `adapters/docs_repos.py`): local, pinned checkouts of CPython `Doc/`, rust-lang
-  book / reference / edition-guide / rust-by-example, TypeScript-Website, react.dev, next.js `docs/`, kotlin-web-site,
-  golang/website, dotnet/docs, PowerShell-Docs. No MDN, cppreference or Stack Exchange. Checkouts are read from
+  book / reference / edition-guide / rust-by-example, next.js `docs/`, kotlin-web-site, golang/website. Permissive-only
+  (`licence_allow ["permissive"]`). Excluded: CC-BY-4.0, revisit (TypeScript-Website, react.dev, dotnet/docs, PowerShell-Docs;
+  see DECISIONS.md). No MDN, cppreference or Stack Exchange. Checkouts are read from
   `<--input>/<slug>` (or the directory named by `ORRERY_DOCS_CHECKOUTS`); the code never clones. Every pin is the placeholder
   `TODO-PIN` and **refuses to run** until a human pins a 40-hex commit. The run `--revision` must equal the docs manifest
   revision (`python -m import_external docs-revision` prints it: sha1 of the sorted `slug=pin` lines). Per-repo SPDX licences
@@ -119,3 +120,20 @@ decon repo 3. Two zero-drop anomalies (fetch_verify_decode, ai_marker) were ackn
 held-out set; its threshold (0.20) was not changed. The eval freeze used a stand-in for the one missing required file
 (`orrery-zero/eval_cache/mbpp_sanitized_test.jsonl` does not exist anywhere on this machine): MBPP task ids 11 to 510 from
 `evalsets/mbpp`, a superset of the sanitized test set; a real freeze needs the real file.
+
+## Known limits of the fresh sources (read before training)
+
+* **Unmarked AI-generated code.** Code dated 2024 or later may contain AI-generated code that carries no marker, and no gate
+  detects it. The `ai_marker` gate only sees explicit markers (co-author trailers, generator banners). The owner accepted
+  recent code knowing this ("Allow recent code", 2026-12-10).
+* **Stand-in eval files.** `freeze-evals --allow-stand-in ID_OR_PATH=REASON` freezes a stand-in file and marks the freeze
+  (`stand_in` in the freeze, part of `eval_freeze_sha256`). `run` then refuses unless `--accept-stand-in-freeze` is given; an
+  accepted run prints and records `NON-CANONICAL EVAL FREEZE` (GATE-REPORT.json / .md, FAMILY-MANIFEST.json
+  `non_canonical_eval_freeze`), and `tokens`, `shards` and `repo-docs` refuse such a family without the same flag. The one stand-in
+  used so far is `mbpp_sanitized_test.jsonl` (MBPP ids 11 to 510 from `evalsets/mbpp`, a superset of the sanitized test set).
+  Sanitized MBPP rewrites some prompts, so the 13-gram prompt decontamination may miss the sanitized wording; the problem id
+  and code checks still cover those tasks. A canonical freeze needs the real file.
+* **Repo documents** cost 3 framing tokens each (doc start id 15, the id-14 opener, EOS), checked against the real tok32k
+  encoder in `test_repo_document_budget_matches_the_real_encoder_output` (skipped if the tokenizer directory is absent; set
+  `ORRERY_TOK32K_DIR`). `prepare_stage2_annealing.row_to_segments` reads only `segments`; the extra `meta` keys (`repo`,
+  `paths`, `tokens`) are ignored there.
