@@ -239,8 +239,9 @@ Stock llama.cpp or Ollama would load these GGUFs but ignore the value residual
 <img alt="Neural Cathedral with its panels: the 20-storey 3-D model in the centre, a lens and anatomy panel on the left with the plasticity lens selected, a global anatomy panel on the right with neuron energy, plasticity, circuit coupling, final-norm gain, a value-residual bar chart, norm gains and the strongest head circuits, and a timeline of 29 snapshots along the bottom." src="media/cathedral_ui_overview.jpg" width="880">
 
 The Neural Cathedral renders, for each saved checkpoint ("snapshot"), statistics computed **from the
-weights alone**. It does not run the model on any input, so nothing it shows is an activation, an
-attention pattern or a measured information flow.
+weights alone**. Those views do not run the model on any input, so nothing they show is an activation, an
+attention pattern or a measured information flow. The one exception is **prompt mode** (§2.10), which is
+off until you open it: it runs a prompt you type through a checkpoint and draws what the model did.
 
 ### 2.1 Launch
 
@@ -251,7 +252,9 @@ python orrery-zero/ops/neural_map/server.py --run-dir "$ORRERY_RUN_DIR" --tok-di
 
 Options (`main` in `neural_map/server.py`): `--host` (default `127.0.0.1`; any non-loopback host is refused),
 `--port` 8789, `--status-url` (default `http://127.0.0.1:8788/api/status`, the Command Center, used for
-live telemetry), `--watch-interval` 120 s. The server prints `ORRERY_NEURAL_MAP_READY ...`.
+live telemetry), `--watch-interval` 120 s, `--snapshot-dir` (serve snapshots from another directory, read
+only) and `--exports-dir` (the HF exports offered to prompt mode; default `<run-dir>/exports`). The server
+prints `ORRERY_NEURAL_MAP_READY ...`.
 
 The page needs Three.js r160+ (`three.module.min.js` and `OrbitControls.js`), which are **not in the
 repository**: place them in `$ORRERY_RUN_DIR/neural_map/vendor/` or `orrery-zero/ops/neural_map/vendor/`
@@ -259,7 +262,8 @@ repository**: place them in `$ORRERY_RUN_DIR/neural_map/vendor/` or `orrery-zero
 
 Server routes: `GET /` (page with the CSRF token injected), `/vendor/<name>`, `/api/live` (proxy of the
 Command Center status), `/api/snapshots` (index plus sync state), `/api/snapshot/<id>.json|.bin`
-(path-confined); `POST /api/rescan` needs a loopback Host/Origin and `X-Orrery-Token`. A watcher thread
+(path-confined), `/prompt_mode.js` and `/api/prompt/*` (§2.10); `POST /api/rescan` and
+`POST /api/prompt/run` need a loopback Host/Origin and `X-Orrery-Token`. A watcher thread
 re-extracts when new checkpoints appear and enough RAM is free (`maybe_sync_checkpoints`, `watcher_loop`).
 
 ### 2.2 Extracting snapshots
@@ -496,8 +500,108 @@ when it moves the camera, and draws one frame before returning.
 > layer, and the base and the crown are the shared word table. Colours and sizes come from measurements
 > of the stored numbers (how big they are, how much they changed since an earlier save, named in the
 > timeline bar). It is a
-> picture of the model's *anatomy*, not of the model *thinking*: nothing here shows what happens when
-> the model reads a prompt.
+> picture of the model's *anatomy*, not of the model *thinking*. To see the model at work, open
+> **Prompt** (§2.10): you type some code, the model reads it once, and the same building lights up
+> with what each neuron, attention head and layer did for the word you point at.
+
+### 2.10 Prompt mode
+
+Prompt mode runs one prompt through one checkpoint and draws three measured things on the tower.
+Open it with **▶ Prompt** in the top bar. A panel replaces the inspector on the right and the three
+prompt lenses replace the weight lenses on the left. **✕ Exit prompt mode** (panel head, left dock and
+top bar) puts everything back. The frontend is `neural_map/prompt_mode.js`, the backend
+`neural_map/inference.py`; `index.html` only publishes `window.__orreryPromptHost`.
+
+**Using it.** Pick a checkpoint, type or paste code (or load one of the two examples), press **Run**
+(Ctrl+Enter in the text box; Tab indents, Shift+Tab leaves the box). The token strip then shows the prompt
+as the tokenizer split it (`·` space, `⏎` newline, `⇥` tab). Click a token, or focus the strip and use
+←/→ (↑/↓ move by 8, Home/End jump), to choose the token everything else refers to. After a run the
+last token is selected.
+
+| Lens | On the tower | In the panel |
+|---|---|---|
+| **Activations** | The neuron field shows `silu(gate(x)) · up(x)`, the input of `down_proj`, for all 112,640 neurons. Warm = positive, blue = negative; colour and point size ∝ √(\|a\| / scale). The scale is the 99.9th percentile of \|a\| over the whole run, so stepping through tokens keeps one scale | Scope toggle: **This token**, **Max over prompt** (per neuron, the activation of largest magnitude, sign kept) or **Mean over prompt** (mean \|a\|, one teal ramp, scaled to the 99.9th percentile of the per-neuron means). The 8 strongest neurons, and the share of each layer's neurons above a quarter of the scale |
+| **Attention** | Q-head spheres are coloured by the entropy of that head's attention from the selected token, as a fraction of the maximum log₂(visible tokens): pale gold = all weight on one token, indigo = spread evenly | A 20 × 16 grid of the same entropies (click a cell or a sphere to pick a head). The token strip is filled by where the selected token attends: the picked head, or the mean of a storey's 16 heads, of the 4 query heads on a KV head, or of all 320. For a picked head, its full T × T matrix |
+| **Logit lens** | One label per storey with the 5 most likely next tokens if the model stopped after that layer, whole percents. Gold = the model's final answer; a gold frame and ◆ mark the first layer where the answer is top-1 | The same table with finer percentages, the embedding row (`emb`, before layer 0), and a sentence naming the layer where the answer first becomes top-1 and, if it drops out again, the layer from which it stays |
+
+**The intra-document mask.** The run uses the regime the model trains in (`packed_doc_mask=True`):
+a `<|file_sep|>` token starts a new document, attention never crosses it, and RoPE positions restart at
+0. The strip prints one heading per document with its token range and RoPE positions; in the Attention
+lens, tokens the selected token cannot see are hatched (purple = other document, grey = future); the
+matrix shows the hidden earlier documents as solid purple blocks below the diagonal. Document ids and
+positions are read back from the mask and the RoPE call the model actually made, and the panel states
+whether that mask equals causal ∧ same document (it warns if not). The *Two files* example shows it.
+
+**What is and is not measured.**
+
+- Measured from the run: neuron colour and size, Q-head colour, the strip fill, the matrix, every
+  logit-lens token and percentage, the timings in the status line.
+- Not measured by a run, and labelled so in the legend: where a neuron sits (still its weight statistics
+  from the timeline snapshot), head sizes, rings and rails (weight statistics), and the KV diamonds
+  (drawn grey: nothing is recorded per KV head). Circuits and photons are switched off on entry, through
+  their own checkboxes, and restored on exit; they are weight statistics and would read as the prompt
+  flowing.
+- A token that sees only itself (the first token of a document) has entropy 0 by construction. Its
+  heads are drawn grey rather than coloured as "focused".
+- Before the first run nothing prompt-driven is drawn, and the legend says so.
+- After a run the timeline is moved to the weight snapshot of the checkpoint that ran, when the viewer
+  has it (`export_<name>`), so that neuron positions and activations belong to the same weights. If it
+  does not, the panel says the positions come from another checkpoint.
+
+**Limits.**
+
+- The logit lens applies the final RMSNorm and the tied LM head to a middle layer's residual stream.
+  Only the last layer was trained to feed that head, so earlier rows are an approximation; the last row
+  is the model's real output (tested to equal its logits).
+- Attention weights are recomputed from the exact q, k and mask tensors each layer passed to
+  `scaled_dot_product_attention`, in float32. The model itself runs in bf16, so they can differ from the
+  internal values in the last bits. Activations are stored as float16.
+- At most 512 tokens; a longer prompt is truncated and the status line says so in capitals. Prompts are
+  capped at 32,768 characters.
+- One run is kept on the server. A second browser tab that runs a prompt replaces it, and the first tab is
+  told to run again (HTTP 410).
+- Only this architecture is drawn (20 GQA layers, 16 query heads, 5,632 neurons, one SwiGLU expert); a
+  checkpoint of another shape is refused with the reason.
+- The 3-D lens labels reach roughly 350 px to the right of the spine in a 900 px-high window; in a narrow window the panel covers
+  their ends. The panel table always has all of them.
+
+**CPU cost** (measured 2026-12-10 on the `1b-stage-4.28B-cloud` export, Ryzen 9 9900X3D, 4 torch
+threads, bf16, while a cloud relay and both viewers were running):
+
+| Prompt tokens | Forward | Logit lens | Total per run |
+|---|---|---|---|
+| 16 | 0.10 s | 0.11 s | 0.23 s |
+| 81 | 0.23 s | 0.32 s | 0.6 s |
+| 154 | 0.40 s | 0.61 s | 1.1 s |
+| 327 | 1.09 s | 1.31 s | 2.6 s |
+| 512 | 1.9 s | 1.9 s | 4.1 to 4.2 s |
+
+The first run also loads the model: 7.0 s cold, 2.9 s when the file was still in the OS cache. Stepping
+to another token costs no model time (5 to 35 ms for the three reads). Server process memory: 2.9 GB
+working set with the model resting, **4.0 GB peak working set** and 4.9 GB peak commit during the
+512-token runs. The model is CPU only (`CUDA_VISIBLE_DEVICES=-1` is set before torch is imported), uses
+at most 4 threads, is loaded on the first run and dropped after 5 minutes without a request. A load is
+refused when free RAM is below 1.6 × the weight file + 2 GB (4.9 GB for this export), and a run that
+arrives while another is in progress is refused (HTTP 409), not queued.
+
+**Endpoint contract** (`inference.py`; schema `orrery-prompt-run-v1`). Errors are `{"error": text}` with
+the status shown.
+
+| Route | Returns |
+|---|---|
+| `GET /api/prompt/status` | `{available, checkpoints: [{name, snapshot_id, global_tokens, step, val_loss, weights_bytes, weights_sha256, …}], limits: {max_prompt_tokens, max_prompt_chars, threads, device, precision, idle_unload_s, concurrent_runs}, loaded, busy, busy_seconds, run_id}`. Checkpoints are the `<exports-dir>/<name>/hf` directories, newest first; the hash is quoted from `stage_receipt.json`, not recomputed |
+| `POST /api/prompt/run` | Body `{"checkpoint": name, "text": prompt}`, at most 262,144 bytes, with `X-Orrery-Token`. Returns the run: `run_id`, `checkpoint` (with `arch`), `n_tokens`, `n_tokens_full`, `truncated`, `tokens: [{i, id, text, shown, doc, pos, doc_start}]`, `docs: [{doc, start, end, pos_first, pos_last}]`, `mask: {intra_doc_active, regime, matches_doc_ids, doc_start_id, doc_start_token}`, `shapes`, `act_scale: {p50, p99, p999, max, mean_abs_p999, sampled, of}`, `timing`. 400 bad body or empty prompt, 403 no token, 404 unknown checkpoint, 409 busy, 413 too large, 422 unsupported architecture, 503 not enough RAM |
+| `GET /api/prompt/token?run=&pos=` | `{pos, allowed_sources, entropy_max_bits, entropy_bits[layer][head], lens: [{stream, after_layer, top: [{id, text, p}] × 5, final_p, final_rank}] × 21, final: {id, text, p, first_top1_stream, stable_top1_stream}}`. Stream 0 is the embedding, stream *s* the residual after layer *s* − 1 |
+| `GET /api/prompt/acts?run=&scope=token\|peak\|mean[&pos=]` | little-endian float16, `[20, 5632]` (225,280 bytes) |
+| `GET /api/prompt/attn?run=&pos=` | little-endian float16, `[20, 16, T]`: where token `pos` attends, per query head |
+| `GET /api/prompt/attn_head?run=&layer=&head=` | little-endian float16, `[T, T]`, row = reading token, column = token read |
+
+A reader with a `run` id the server no longer holds answers 410. When `inference.py` cannot be
+imported (no torch, for example) every `/api/prompt/*` route answers 503 with the reason and the rest of
+the viewer is unaffected.
+
+For scripted captures the page exposes `window.__orreryPrompt` (`open`, `close`, `setText`, `run`,
+`selectToken`, `setLens('acts' | 'attn' | 'lens')`, `setScope('token' | 'peak' | 'mean')`, `state`).
 
 ---
 
@@ -596,7 +700,7 @@ Command Center panel crops. The optional third argument limits either script to 
 python -m pytest -q orrery/tests/test_ops_cloud_viewers.py orrery/tests/test_relay_watch.py \
     orrery/tests/test_dashboard_frontend.py orrery/tests/test_neural_map_frontend.py \
     orrery/tests/test_ops_snapshot_identity.py orrery/tests/test_ops_progress_freshness.py \
-    orrery/tests/test_neural_map_edge_deltas.py
+    orrery/tests/test_neural_map_edge_deltas.py orrery/tests/test_neural_map_prompt_mode.py
 ```
 
 Both `*_frontend` tests run `node --test orrery/tests/js/*.mjs`; a missing `node` is a failure, not a
@@ -604,4 +708,8 @@ skip. The Neural Map test also runs the extractor on small random CPU tensors in
 `test_ops_cloud_viewers.py` covers the viewers, the HF cloud bridge, security and path hygiene.
 `test_ops_snapshot_identity.py` pulls snapshots from an in-memory Hub whose pointer moves between reads,
 `test_ops_progress_freshness.py` drives the bridge with a fake job backend and a test clock, and
-`test_neural_map_edge_deltas.py` runs `sync_all` on a 4-layer toy model. None of them uses the network.
+`test_neural_map_edge_deltas.py` runs `sync_all` on a 4-layer toy model.
+`test_neural_map_prompt_mode.py` traces a 3-layer random model (shapes, last logit-lens row = the model's
+logits, activations and attention against a manual forward, the document mask), drives the engine's
+limits (token cap, one run at a time, low RAM, idle unload), starts the real HTTP handler on a loopback
+port, and runs `node --test orrery/tests/js/prompt_mode.test.mjs`. None of them uses the network.
