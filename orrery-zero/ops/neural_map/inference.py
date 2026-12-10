@@ -37,13 +37,16 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
-os.environ.setdefault("HIP_VISIBLE_DEVICES", "-1")
+# Forced, not setdefault: this process must never touch a GPU, whatever the launching shell exported. It only has
+# an effect if it runs before torch initialises a device, which is why it sits above the torch import.
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+os.environ["HIP_VISIBLE_DEVICES"] = "-1"
 
 import numpy as np
 import torch
@@ -57,7 +60,8 @@ MIN_FREE_RAM_GB = 2.0          # headroom required on top of the model itself be
 SCHEMA = "orrery-prompt-run-v1"
 PRECISIONS = ("bf16", "fp32")
 # bf16 is the dtype the exports are stored in. Measured on the 1B export with 4 threads (Zen 5, AVX512_BF16) it was
-# also the lighter choice: about 3.9 GB peak working set against 5.5 GB for fp32, and no slower.
+# also the lighter choice: about 4.0 GB peak working set (4.9 GB peak commit) over 512-token runs, against 5.5 GB
+# peak working set for fp32, and no slower.
 DEFAULT_PRECISION = "bf16"
 
 
@@ -94,12 +98,21 @@ class Trace:
     final_rank: np.ndarray     # [L+1, T] int32: its rank there (0 = top-1)
     logits: np.ndarray | None  # [T, V] float32 model output (kept only when asked for; tests)
     doc_mask_active: bool      # the intra-document path ran (packed_doc_mask=True)
-    mask_matches_doc_ids: bool # allowed == causal AND same document, for the doc_ids above
+    mask_matches_doc_ids: bool # mask_self_check(): mask, document partition and positions all match the rule
     seconds: dict[str, float]
 
 
 def _trunk(model: torch.nn.Module) -> list[torch.nn.Module]:
     core = model.model
+    cfg = model.config
+    # One pass through the stack is what the tower draws and what the hooks index by layer. A recursive trunk, U-Net
+    # skips or an adaptive loop run blocks more than once or mix streams, so a per-layer picture would be wrong.
+    if int(getattr(cfg, "num_recursions", 1) or 1) > 1:
+        raise PromptError(f"num_recursions={cfg.num_recursions}: prompt mode supports a single pass through the layers only", 422)
+    if getattr(cfg, "unet_skips", False) or getattr(core, "unet_skip_gates", None) is not None:
+        raise PromptError("unet_skips is on: prompt mode supports a plain layer stack only", 422)
+    if getattr(core, "adaptive_loop", None) is not None:
+        raise PromptError("the adaptive loop is on: prompt mode supports a single pass through the layers only", 422)
     blocks = [*core.prelude, *core.trunk, *core.coda]
     for i, block in enumerate(blocks):
         if getattr(block, "layer_type", None) != "gqa":
@@ -122,6 +135,33 @@ def logit_lens(model: torch.nn.Module, resid: torch.Tensor) -> torch.Tensor:
     if cap > 0.0:
         logits = cap * torch.tanh(logits / cap)
     return logits
+
+
+def mask_self_check(allowed: np.ndarray, doc_ids: np.ndarray, positions: np.ndarray, ids: np.ndarray,
+                    doc_start_id: int | None, use_doc: bool) -> bool:
+    """Whether what the model applied is the rule the page describes. Three independent comparisons:
+
+    * ``allowed`` (the mask tensor) equals causal AND same document for ``doc_ids`` (read back from that mask);
+    * the document partition equals the one the token ids define: a new document at every ``doc_start_id`` when the
+      intra-document path is on, one document otherwise. Without this a plain causal mask would pass the first
+      comparison (it is "causal AND same document" for a single document);
+    * the RoPE positions restart at 0 in each of those documents.
+    """
+    seq = int(ids.shape[0])
+    idx = np.arange(seq)
+    rule = (idx[:, None] >= idx[None, :]) & (doc_ids[:, None] == doc_ids[None, :])
+    if allowed.shape != rule.shape or not bool((rule == allowed).all()):
+        return False
+    if use_doc and doc_start_id is not None:
+        want_docs = np.cumsum(ids == int(doc_start_id))
+        want_docs = want_docs - want_docs[0]
+    else:
+        want_docs = np.zeros(seq, dtype=np.int64)
+    if not np.array_equal(doc_ids, want_docs):
+        return False
+    first = np.r_[True, np.diff(want_docs) != 0]
+    want_pos = idx - np.maximum.accumulate(np.where(first, idx, 0))
+    return bool(np.array_equal(np.asarray(positions).reshape(-1), want_pos))
 
 
 @torch.no_grad()
@@ -237,16 +277,16 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
     doc_ids = np.zeros(seq, dtype=np.int64)
     for i in range(1, seq):
         doc_ids[i] = doc_ids[i - 1] + (0 if allowed_np[i, i - 1] else 1)
-    idx = np.arange(seq)
-    expect = (idx[:, None] >= idx[None, :]) & (doc_ids[:, None] == doc_ids[None, :])
-    positions = seen["positions"] if seen["positions"] is not None else idx.astype(np.int64)
+    positions = seen["positions"] if seen["positions"] is not None else np.arange(seq, dtype=np.int64)
+    ids_np = ids.detach().cpu().numpy().astype(np.int64)
+    mask_ok = mask_self_check(allowed_np, doc_ids, positions, ids_np, getattr(cfg, "bos_token_id", None), use_doc)
     return Trace(
-        ids=ids.detach().cpu().numpy().astype(np.int64),
+        ids=ids_np,
         acts=np.stack(acts), attn=np.stack(attn), entropy=np.stack(entropy),
         allowed=allowed_np, doc_ids=doc_ids, positions=positions,
         lens_ids=lens_ids, lens_p=lens_p, final_p=final_p, final_rank=final_rank,
         logits=logits.numpy().copy() if keep_logits else None,
-        doc_mask_active=use_doc, mask_matches_doc_ids=bool((expect == allowed_np).all()),
+        doc_mask_active=use_doc, mask_matches_doc_ids=mask_ok,
         seconds={"forward": t1 - t0, "lens": t2 - t1},
     )
 
@@ -641,6 +681,14 @@ def _json(obj: Any, status: int = 200) -> Response:
     return status, _JSON, json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def _internal_error(exc: BaseException) -> Response:
+    """An unexpected failure. The detail (which can carry local paths) goes to the server's stderr; the page gets
+    the exception type only."""
+    print(f"[prompt mode] internal error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+    return _json({"error": f"internal error ({type(exc).__name__}); the details are in the server log"}, 500)
+
+
 def handle_get(engine: PromptEngine, path: str, query: str) -> Response:
     q = {k: v[-1] for k, v in urllib.parse.parse_qs(query).items()}
     try:
@@ -658,6 +706,8 @@ def handle_get(engine: PromptEngine, path: str, query: str) -> Response:
         return _json({"error": f"unknown route {path}"}, 404)
     except PromptError as exc:
         return _json({"error": str(exc)}, exc.status)
+    except Exception as exc:
+        return _internal_error(exc)
 
 
 def handle_post(engine: PromptEngine, path: str, body: bytes) -> Response:
@@ -673,5 +723,5 @@ def handle_post(engine: PromptEngine, path: str, body: bytes) -> Response:
         return _json(engine.run(req.get("checkpoint"), req.get("text")))
     except PromptError as exc:
         return _json({"error": str(exc)}, exc.status)
-    except Exception as exc:  # a failed forward must not take the viewer down; the page shows the message
-        return _json({"error": f"{type(exc).__name__}: {exc}"}, 500)
+    except Exception as exc:  # a failed forward must not take the viewer down
+        return _internal_error(exc)

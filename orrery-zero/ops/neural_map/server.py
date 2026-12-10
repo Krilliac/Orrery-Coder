@@ -36,7 +36,11 @@ try:  # prompt mode is optional: a deployment without inference.py keeps every o
     import inference
 except Exception as _exc:  # pragma: no cover - reported through /api/prompt/status
     inference = None  # type: ignore[assignment]
-    _PROMPT_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+    # The page gets the exception type (and the missing module's name); the full text can carry local paths and
+    # goes to stderr only.
+    print(f"[prompt mode] not available: {type(_exc).__name__}: {_exc}", file=sys.stderr, flush=True)
+    _missing = getattr(_exc, "name", None) if isinstance(_exc, ImportError) else None
+    _PROMPT_IMPORT_ERROR = type(_exc).__name__ + (f" (module {_missing!r} is missing)" if _missing else "") + "; see the server log"
 else:
     _PROMPT_IMPORT_ERROR = ""
 
