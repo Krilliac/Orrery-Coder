@@ -106,10 +106,14 @@ def list_processes() -> list[dict[str, Any]]:
         "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | "
         "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
     )
-    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=60)
+    # UTF-8 out of PowerShell, and a non-strict parse: a command line may hold raw control characters
+    # (seen live: one process's command line made the strict parser stop the whole hand-back).
+    ps = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + ps
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=60)
     if r.returncode != 0:
         raise RuntimeError(f"process query failed (rc={r.returncode}): {(r.stderr or '')[-200:]}")
-    parsed = json.loads(r.stdout or "[]")
+    parsed = json.loads(r.stdout or "[]", strict=False)
     if isinstance(parsed, dict):
         parsed = [parsed]
     return [{"pid": int(p.get("ProcessId") or 0), "command_line": str(p.get("CommandLine") or "")} for p in parsed]
