@@ -165,7 +165,40 @@ def _stage_row(row: Row, out: Any, sig_idx: Optional[int]) -> dict[str, Any]:
             "audit": [(g, v.name, r) for g, v, r in out.all_reasons]}
 
 
+def _spec_policy_identity(spec: SourceSpec) -> dict[str, Any]:
+    """Recency-window date policy, licence narrowing and repo blocklist of a source: part of a run's identity so a changed
+    policy never resumes an old journal. Empty (and left out of the identity) for sources that use none of them."""
+    out: dict[str, Any] = {}
+    dp = spec.date_policy
+    if dp.mode == "window":
+        out["date_window"] = [dp.not_before.isoformat(), dp.not_after.isoformat() if dp.not_after else None, dp.allow_undated]
+    if spec.licence_allow is not None:
+        out["licence_allow"] = sorted(spec.licence_allow)
+    if spec.decon_blocklist:
+        out["decon_blocklist"] = [list(e) for e in spec.decon_blocklist]
+    return out
+
+
+def decon_blocklist_report(counters: GateCounters, spec: SourceSpec) -> dict[str, int]:
+    """Rows the repo/path blocklist stopped (before the decon gate), by pattern name, from the path_blocklist counters."""
+    out: dict[str, int] = defaultdict(int)
+    for (src, _lang, gate), st in counters.gates.items():
+        if src == spec.name and gate == "path_blocklist":
+            for reason, n in st.dropped.items():
+                if reason.startswith("decon_blocklist:"):
+                    out[reason.split(":", 1)[1]] += n
+    return {name: out.get(name, 0) for name, _rx, _scope in spec.decon_blocklist}
+
+
 def _identity(job: Job, cfg: GateConfig, opts: RunOptions, mode: str) -> dict[str, Any]:
+    ident = _identity_base(job, cfg, opts, mode)
+    extra = _spec_policy_identity(job.spec)
+    if extra:
+        ident["spec_policy"] = extra
+    return ident
+
+
+def _identity_base(job: Job, cfg: GateConfig, opts: RunOptions, mode: str) -> dict[str, Any]:
     return {"source": job.spec.name, "revision": job.spec.revision, "gate_version": GATE_VERSION, "gate_config": cfg.sha256(),
             "seed": opts.seed, "mode": mode, "sample_rows": opts.sample_rows, "sample_rate": effective_sample_rate(job, opts),
             "max_rows": opts.max_rows, "v4_index": opts.v4_index.sha256 if opts.v4_index else None,
@@ -318,6 +351,9 @@ def _report_md(spec: SourceSpec, report: dict[str, Any]) -> str:
     lines += ["", f"phase B drops: {json.dumps(report['phase_b'], sort_keys=True)}",
               f"anomalies: {json.dumps(report['anomalies'], sort_keys=True)}", f"acks: {json.dumps(report['acks'], sort_keys=True)}",
               f"canaries: {report['canaries'].get('total', 0)} run, survivors {report['canaries'].get('survivors', [])}", ""]
+    if "decon_blocklist_blocked" in report:
+        lines.insert(-1, f"decon blocklist (repo/path, before the decon gate): "
+                         f"{json.dumps(report['decon_blocklist_blocked'], sort_keys=True)}")
     return "\n".join(lines)
 
 
@@ -420,6 +456,8 @@ def run_import(jobs: list[Job], cfg: GateConfig, opts: RunOptions) -> RunResult:
                       "sample": {"rows": opts.sample_rows, "rate": effective_sample_rate(job, opts),
                                  "mode": ("seeded" if effective_sample_rate(job, opts) < 1.0 else "prefix")
                                  if opts.sample_rows else None}}
+            if spec.decon_blocklist:
+                report["decon_blocklist_blocked"] = decon_blocklist_report(counters, spec)
             comment_map = cfg.language_policy.get("starpii_comment_map")
             w = FamilyWriter(job.family_dir, spec, gate_config_sha256=cfg.sha256(),
                              v4_index_sha256=opts.v4_index.sha256 if opts.v4_index else None,

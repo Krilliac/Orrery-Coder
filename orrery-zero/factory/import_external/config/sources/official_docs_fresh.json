@@ -1,0 +1,187 @@
+{
+  "adapter": {
+    "_todo_verify": "TODO-PIN every pin (40-hex commit) after reviewing the checkout; TODO-VERIFY every include glob and every licence against the LICENSE files at the pin. A placeholder pin refuses the run. Checkouts live in <--input>/<slug>; compute the run --revision with the docs-revision command.",
+    "checkouts_env": "ORRERY_DOCS_CHECKOUTS",
+    "repos": [
+      {
+        "exclude": [
+          "Doc/build/**",
+          "Doc/locales/**"
+        ],
+        "include": [
+          "Doc/**/*.rst"
+        ],
+        "lang": "markdown",
+        "licence": "PSF-2.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/python/cpython",
+        "slug": "cpython"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "src/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "MIT OR Apache-2.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/rust-lang/book",
+        "slug": "rust-book"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "src/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "MIT OR Apache-2.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/rust-lang/reference",
+        "slug": "rust-reference"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "src/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "MIT OR Apache-2.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/rust-lang/edition-guide",
+        "slug": "rust-edition-guide"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "src/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "MIT OR Apache-2.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/rust-lang/rust-by-example",
+        "slug": "rust-by-example"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "packages/documentation/copy/en/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "CC-BY-4.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/microsoft/TypeScript-Website",
+        "slug": "typescript-website"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "src/content/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "CC-BY-4.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/reactjs/react.dev",
+        "slug": "react-dev"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "docs/**/*.mdx",
+          "docs/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "MIT",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/vercel/next.js",
+        "slug": "nextjs-docs"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "docs/topics/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "Apache-2.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/JetBrains/kotlin-web-site",
+        "slug": "kotlin-web-site"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "_content/doc/**/*.md",
+          "_content/ref/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "BSD-3-Clause",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/golang/website",
+        "slug": "golang-website"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "docs/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "CC-BY-4.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/dotnet/docs",
+        "slug": "dotnet-docs"
+      },
+      {
+        "exclude": [],
+        "include": [
+          "reference/docs-conceptual/**/*.md"
+        ],
+        "lang": "markdown",
+        "licence": "CC-BY-4.0",
+        "pin": "TODO-PIN",
+        "repo_url": "https://github.com/MicrosoftDocs/PowerShell-Docs",
+        "slug": "powershell-docs"
+      }
+    ]
+  },
+  "attribution_text": "Official documentation repositories (CPython, Rust, TypeScript, React, Next.js, Kotlin, Go, .NET, PowerShell); licence and copyright notices per repository, see the source config.",
+  "author": "documentation contributors of each repository",
+  "dataset_id": "official-docs-repos",
+  "dataset_licence": "docs-per-repo",
+  "date_policy": {
+    "allow_undated": false,
+    "mode": "window",
+    "not_before": "2024-01-01"
+  },
+  "excluded_configs": [],
+  "exercise_profile": "drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema",
+    "meta_size",
+    "row_licence",
+    "prefetch_dedup"
+  ],
+  "family": "human_curated",
+  "generator": "none",
+  "languages": [
+    "markdown"
+  ],
+  "licence_allow": [
+    "permissive",
+    "attribution"
+  ],
+  "licence_url": "https://spdx.org/licenses/",
+  "name": "official_docs_fresh",
+  "parse_overrides": {},
+  "pointer_source": false,
+  "priority": 15,
+  "provenance": "human",
+  "revision": null,
+  "selector": null,
+  "title": "Official documentation repositories (fresh, 2024+)",
+  "unverified_fields": [
+    "owner decision 2026-12-10 (Nathan, chat: 'Allow recent code'): window date policy replaces the 2022-06-01 cutoff for this source only",
+    "pins: all TODO-PIN",
+    "include globs and per-repo SPDX licences: not checked against the checkouts",
+    "commit date of each pin: must be 2024-01-01 or later to pass the window"
+  ]
+}

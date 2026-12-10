@@ -1,0 +1,86 @@
+{
+  "adapter": {
+    "_todo_verify": "TODO-VERIFY every name below against the real HuggingFaceCode/stack-v3-train dataset card and parquet schema; defaults mirror UltraData-Stack-v3-L2 (same crawl). The adapter raises SchemaError listing any missing name.",
+    "file_fields": {
+      "content": "content",
+      "detected_licenses": "detected_licenses",
+      "file_timestamp": "file_timestamp",
+      "language": "language",
+      "license_type": "license_type",
+      "path": "path"
+    },
+    "files_field": "files",
+    "optional_file_fields": {
+      "content_id": "content_id",
+      "is_vendor": "is_vendor"
+    },
+    "prefilter_languages": false,
+    "repo_field": "repo_name",
+    "report_dated_from": "2024-01-01"
+  },
+  "attribution_text": "HuggingFaceCode/stack-v3-train (The Stack v3). Per-file licences apply; permissive files only.",
+  "author": "unverified",
+  "dataset_id": "HuggingFaceCode/stack-v3-train",
+  "dataset_licence": "stack-v3-per-file",
+  "date_policy": {
+    "allow_undated": false,
+    "mode": "window",
+    "not_before": "2024-01-01"
+  },
+  "decon_blocklist_file": "recent_code_blocklist.json",
+  "excluded_configs": [],
+  "exercise_profile": "drop",
+  "expected_zero_gates": [
+    "oracle",
+    "intake_schema"
+  ],
+  "family": "human_model_selected",
+  "generator": "none",
+  "languages": [
+    "batch",
+    "c",
+    "cmake",
+    "cpp",
+    "csharp",
+    "css",
+    "dockerfile",
+    "go",
+    "html",
+    "java",
+    "javascript",
+    "json",
+    "kotlin",
+    "lua",
+    "makefile",
+    "markdown",
+    "php",
+    "powershell",
+    "python",
+    "ruby",
+    "rust",
+    "shell",
+    "sql",
+    "typescript",
+    "yaml"
+  ],
+  "licence_allow": [
+    "permissive"
+  ],
+  "licence_url": "https://huggingface.co/datasets/HuggingFaceCode/stack-v3-train",
+  "name": "stack_v3_train_fresh",
+  "parse_overrides": {},
+  "pointer_source": false,
+  "priority": 40,
+  "provenance": "human_model_selected",
+  "revision": null,
+  "selector": null,
+  "title": "Stack v3 train (fresh, 2024+)",
+  "unverified_fields": [
+    "owner decision 2026-12-10 (Nathan, chat: 'Allow recent code'): window date policy replaces the 2022-06-01 cutoff for this source only",
+    "adapter field names (repo_field, files_field, file_fields, optional_file_fields): not read from the dataset card",
+    "dataset_licence token 'stack-v3-per-file' and licence_url: dataset-card terms not read; dataset terms must be accepted by the owner before any download",
+    "file_timestamp semantics and reliability: not verified (commit time vs crawl time), nor the share of files dated 2024+",
+    "license_type / detected_licenses value vocabulary: assumed to match UltraData (permissive, no_license, copyleft, ...)",
+    "family/provenance: human_model_selected chosen so the bulk-code mix cap (0.25 of language tokens) applies, not the 5M human_curated cap; the dataset card's selection method was not read"
+  ]
+}

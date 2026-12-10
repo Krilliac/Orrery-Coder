@@ -44,9 +44,15 @@ def make_adapter(spec: Any, input_path: Path):
     if n == "stack_edu":
         from .adapters.stack_edu import StackEduAdapter
         return StackEduAdapter(input_path)
-    if n == "ultradata_stack_v3_l2":
+    if n in ("ultradata_stack_v3_l2", "ultradata_stack_v3_l2_fresh"):
         from .adapters.ultradata_stack_v3_l2 import UltraDataStackV3L2Adapter
-        return UltraDataStackV3L2Adapter(input_path)
+        return UltraDataStackV3L2Adapter(input_path, name=n)
+    if n == "stack_v3_train_fresh":
+        from .adapters.stack_v3_train import StackV3TrainAdapter
+        return StackV3TrainAdapter(input_path, name=n, config=spec.adapter_config, languages=spec.languages)
+    if n == "official_docs_fresh":
+        from .adapters.docs_repos import DocsReposAdapter
+        return DocsReposAdapter(input_path, name=n, config=spec.adapter_config, revision=spec.revision)
     if n == "midtool_code":
         from .adapters.midtool_code import MidtoolCodeAdapter
         return MidtoolCodeAdapter(input_path)
@@ -100,6 +106,14 @@ def _parser() -> argparse.ArgumentParser:
         else:
             p.add_argument("--val-frac", type=float, default=0.01)
             p.add_argument("--shard-tokens", type=int, default=4_000_000)
+    p = sub.add_parser("docs-revision", help="print the 40-hex revision of the docs source (sha1 of its slug=pin lines)")
+    p.add_argument("--source", default="official_docs_fresh")
+    p = sub.add_parser("repo-docs", help="pack kept file rows of a published family into repo-level documents")
+    p.add_argument("--family", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--budget-tokens", type=int, default=4096)
+    p.add_argument("--min-files", type=int, default=1)
+    p.add_argument("--tokenizer-dir", type=Path, help="count real tokens (default: conservative byte estimate)")
     p = sub.add_parser("notices")
     p.add_argument("--imports", type=Path)
     p.add_argument("--out", type=Path, default=REPO_ROOT / "notices" / "imports")
@@ -185,6 +199,9 @@ def _cmd_run(a: argparse.Namespace) -> int:
         print(json.dumps(rep, indent=2, sort_keys=True))
         return EXIT_OK
     res = run_import([job], cfg, opts)
+    stats = getattr(job.adapter, "stats", None)
+    if stats:  # adapter-side counters (for example the share of files stamped in the date window) are never silent
+        print(f"adapter stats: {json.dumps(stats, sort_keys=True)}", file=sys.stderr)
     print(res.message or f"published {[str(p) for p in res.published]}")
     return res.exit_code
 
@@ -211,6 +228,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(cal["parse"], sort_keys=True))
         elif a.cmd in ("run", "canary"):
             return _cmd_run(a)
+        elif a.cmd == "docs-revision":
+            from .adapters.docs_repos import docs_manifest_revision, parse_repos
+            raw = json.loads((SOURCES_DIR / f"{a.source}.json").read_text(encoding="utf-8"))
+            print(docs_manifest_revision(parse_repos(raw.get("adapter", {}))))
+        elif a.cmd == "repo-docs":
+            from .repo_docs import iter_generation_records, pack_records, token_counter_from_tokenizer
+            counter = token_counter_from_tokenizer(a.tokenizer_dir) if a.tokenizer_dir else None
+            kw = {"count_tokens": counter} if counter else {}
+            st = pack_records(iter_generation_records(a.family), a.out, budget_tokens=a.budget_tokens,
+                              min_files=a.min_files, source=a.family.name, **kw)
+            print(json.dumps(st, sort_keys=True))
         elif a.cmd == "tokens":
             caps = json.loads(a.mix_caps.read_text(encoding="utf-8")) if a.mix_caps and a.mix_caps.exists() else None
             rep = token_report(a.family, a.tokenizer_dir, v4_manifest=a.v4_manifest, mix_caps=caps)

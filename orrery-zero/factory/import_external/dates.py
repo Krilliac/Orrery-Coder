@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Protocol
 
@@ -67,6 +67,16 @@ def parse_timestamp(value: Any) -> Optional[datetime]:
 class UltraDataFileTimestampProvider:
     """``source_meta.file_meta.file_timestamp`` (GitHub-metadata grade). Reads ``row.upstream['file_timestamp']``."""
     name = "ultradata.file_timestamp"
+
+    def evidence(self, row: Row) -> list[DateEvidence]:
+        d = parse_timestamp(row.upstream.get("file_timestamp"))
+        return [DateEvidence("file_timestamp", d, True, self.name)] if d else []
+
+
+class StackV3FileTimestampProvider:
+    """Per-file timestamp of a Stack v3 record. Reads ``row.upstream['file_timestamp']`` set by the adapter. Same
+    GitHub-metadata grade as the UltraData one (its reliability on the real data is still to be verified)."""
+    name = "stackv3.file_timestamp"
 
     def evidence(self, row: Row) -> list[DateEvidence]:
         d = parse_timestamp(row.upstream.get("file_timestamp"))
@@ -144,6 +154,19 @@ class DateResolver:
             ev.extend(p.evidence(row))
         return ev
 
+    def bucket_window(self, row: Row, not_before: date, not_after: Optional[date]) -> tuple[str, Optional[DateEvidence]]:
+        """-> ("in_window"|"before_window"|"after_window"|"undated", deciding evidence). ``not_after`` is inclusive of
+        its whole day."""
+        provable = [e for e in self.collect(row) if e.provable_upper_bound and e.value is not None]
+        if not provable:
+            return "undated", None
+        best = min(provable, key=lambda e: e.value)  # type: ignore[arg-type,return-value]
+        if best.value < _day_start(not_before):  # type: ignore[operator]
+            return "before_window", best
+        if not_after is not None and best.value >= _day_start(not_after) + timedelta(days=1):  # type: ignore[operator]
+            return "after_window", best
+        return "in_window", best
+
     def bucket(self, row: Row, cutoff: date) -> tuple[str, Optional[DateEvidence]]:
         """-> ("pre_cutoff"|"post_cutoff"|"undated", deciding evidence)."""
         cut = datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=timezone.utc)
@@ -154,13 +177,20 @@ class DateResolver:
         return ("pre_cutoff" if best.value < cut else "post_cutoff"), best  # type: ignore[operator]
 
 
+def _day_start(d: date) -> datetime:
+    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+
+
 class DateGate(Gate):
-    """Gate 5. Quarantines (never drops) rows that are not provably before the cutoff."""
+    """Gate 5. Quarantines (never drops) rows that are not provably before the cutoff, or (``window`` mode) not provably
+    inside ``[not_before, not_after]``. Window mode judges the earliest provable evidence, like the cutoff modes."""
     id = "date"
 
     def check(self, row: Row, ctx: RunContext) -> GateResult:
         resolver: DateResolver = ctx.date_resolver or DateResolver()
         policy = ctx.spec.date_policy
+        if policy.mode == "window":
+            return self._check_window(row, resolver, policy)
         bucket, ev = resolver.bucket(row, policy.cutoff)
         row.tags.add(f"date:{bucket}")
         if ev is not None:
@@ -169,3 +199,14 @@ class DateGate(Gate):
         if bucket == "pre_cutoff" or policy.mode == "report_only":
             return self.keep(bucket=bucket)
         return self.quarantine(bucket, cutoff=policy.cutoff.isoformat())
+
+    def _check_window(self, row: Row, resolver: DateResolver, policy: Any) -> GateResult:
+        bucket, ev = resolver.bucket_window(row, policy.not_before, policy.not_after)
+        row.tags.add(f"date:{bucket}")
+        if ev is not None:
+            row.upstream["date_bound"] = ev.value.isoformat() if ev.value else None
+            row.upstream["date_evidence"] = ev.origin
+        if bucket == "in_window" or (bucket == "undated" and policy.allow_undated):
+            return self.keep(bucket=bucket)
+        return self.quarantine(bucket, not_before=policy.not_before.isoformat(),
+                               not_after=policy.not_after.isoformat() if policy.not_after else None)

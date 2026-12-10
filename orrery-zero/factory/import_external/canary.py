@@ -9,11 +9,12 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
 
 from . import reuse
 from .framework import DateEvidence, GateChain, Row, RunContext, Verdict
+from .spec import BLOCKLIST_PROBE_REPO
 
 _PRE = DateEvidence("canary_pre", datetime(2020, 1, 1, tzinfo=timezone.utc), True, "canary")
 _POST = DateEvidence("canary_post", datetime(2024, 1, 1, tzinfo=timezone.utc), True, "canary")
@@ -49,6 +50,17 @@ _ZH = _ZH_LINE * 5
 _ES = ("Esta función calcula la suma ponderada de los elementos de la lista y devuelve el resultado para que el "
        "llamador pueda usarlo en el cálculo del total, y también se encarga de los casos en los que la lista "
        "está vacía o contiene números negativos, porque eso es lo que los usuarios esperan de la biblioteca. ") * 3
+
+
+def _fixture_evidence(spec: Any) -> tuple[DateEvidence, DateEvidence]:
+    """(evidence a kept row carries, evidence that must be quarantined) for ``spec``'s date policy. The cutoff modes use
+    the fixed 2020 / 2024 pair; a ``window`` policy needs one date inside and one provably before the window."""
+    dp = spec.date_policy
+    if getattr(dp, "mode", None) != "window":
+        return _PRE, _POST
+    inside = datetime(dp.not_before.year, dp.not_before.month, dp.not_before.day, tzinfo=timezone.utc) + timedelta(days=1)
+    before = datetime(dp.not_before.year, dp.not_before.month, dp.not_before.day, tzinfo=timezone.utc) - timedelta(days=1)
+    return DateEvidence("canary_in_window", inside, True, "canary"), DateEvidence("canary_before_window", before, True, "canary")
 
 
 @dataclass(frozen=True)
@@ -103,27 +115,49 @@ FIXTURES = _fixtures()
 def canary_rows(spec: Any, *, source_lang_ok: Optional[Callable[[str], bool]] = None) -> list[tuple[Row, str]]:
     """-> [(row, expected "drop"|"quarantine")] applicable to ``spec`` (a SourceSpec)."""
     out: list[tuple[Row, str]] = []
+    pre_ev, post_ev = _fixture_evidence(spec)
+    allow = getattr(spec, "licence_allow", None)
     for f in FIXTURES:
+        if f.cid == "date_undated" and getattr(spec.date_policy, "allow_undated", False):
+            continue  # a source that admits undated rows cannot have an undated canary quarantined
         if f.needs == "exercise_drop" and spec.exercise_profile != "drop":
             continue
         if f.needs == "not_markdown_source" and "markdown" in spec.languages:
             continue
         ev: list[DateEvidence] = []
         if f.dated:
-            ev = [_POST if f.post else _PRE]
+            ev = [post_ev if f.post else pre_ev]
         want_gate = f.gate
         want = f.expect
         if f.lang not in spec.languages:  # a source that does not carry this language stops it at the scope gate
             want, want_gate = "drop", "lang_scope"
+        label = f.licence_label
+        if allow is not None and label not in allow:  # the row-level narrowing would stop it before the gate under test
+            label = "permissive"
         row = Row(
             row_id=f"{spec.name}:canary:{f.cid}", source=spec.name, config=f.config, lang=f.lang, path=f.path,
             repo="canary/canary", text=f.text, upstream={"canary": f.cid},
-            licence_meta={"license_type": f.licence_label, "detected_licenses": []},
+            licence_meta={"license_type": label, "detected_licenses": []},
             date_evidence=ev, canary=f.cid, utf8_bytes_meta=len(f.text.encode("utf-8")))
         if want_gate:
             row.upstream["canary_gate"] = want_gate
         row.raw_k1 = reuse.dedup_digest(f.text)
         out.append((row, want))
+    if allow is not None and "no_license" not in allow:
+        r = Row(row_id=f"{spec.name}:canary:licence_not_allowed", source=spec.name, lang="python", path="pkg/nl.py",
+                repo="canary/canary", text=_body("nl"), upstream={"canary": "licence_not_allowed", "canary_gate": "row_licence"},
+                licence_meta={"license_type": "no_license", "detected_licenses": []}, date_evidence=[pre_ev],
+                canary="licence_not_allowed", utf8_bytes_meta=len(_body("nl").encode("utf-8")))
+        r.raw_k1 = reuse.dedup_digest(r.text or "")
+        out.append((r, "drop"))
+    if getattr(spec, "decon_blocklist", ()):
+        r = Row(row_id=f"{spec.name}:canary:decon_blocklist_repo", source=spec.name, lang="python", path="pkg/solutions.py",
+                repo=BLOCKLIST_PROBE_REPO, text=_body("bl"), upstream={"canary": "decon_blocklist_repo",
+                                                                      "canary_gate": "path_blocklist"},
+                licence_meta={"license_type": "permissive", "detected_licenses": []}, date_evidence=[pre_ev],
+                canary="decon_blocklist_repo", utf8_bytes_meta=len(_body("bl").encode("utf-8")))
+        r.raw_k1 = reuse.dedup_digest(r.text or "")
+        out.append((r, "drop"))
     return out
 
 

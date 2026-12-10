@@ -34,10 +34,22 @@ class ProvenanceClass(str, enum.Enum):
     TRAJECTORY = "trajectory"
 
 
+DATE_MODES = ("require_provable", "report_only", "window")
+
+
 @dataclass(frozen=True)
 class DatePolicy:
+    """``require_provable`` / ``report_only``: ``cutoff`` is the date content must provably predate.
+
+    ``window`` (Stage 2 fresh-data sources, owner decision 2026-12-10): content must be provably dated inside
+    ``[not_before, not_after]`` (``not_after`` optional, inclusive of that whole day). ``cutoff`` then carries
+    ``not_before`` so provenance records and the writer, which read ``cutoff``, keep working. ``allow_undated`` admits rows
+    with no provable date evidence (default: they are quarantined)."""
     cutoff: date
-    mode: Literal["require_provable", "report_only"] = "require_provable"
+    mode: Literal["require_provable", "report_only", "window"] = "require_provable"
+    not_before: Optional[date] = None
+    not_after: Optional[date] = None
+    allow_undated: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,6 +77,9 @@ class SourceSpec:
     dataset_terms_text: str = ""
     unverified_fields: tuple[str, ...] = ()
     pointer_source: bool = False
+    licence_allow: Optional[frozenset[str]] = None  # row-level classes admitted; only ever a subset of the global policy
+    decon_blocklist: tuple[tuple[str, str, str], ...] = ()  # (name, regex, scope) matched on repo name and/or path
+    adapter_config: Mapping[str, Any] = field(default_factory=dict)  # adapter-specific settings (field names, repos)
 
     @property
     def model_generated(self) -> bool:
@@ -77,9 +92,107 @@ class SourceSpec:
 
 
 def _as_date(v: Any) -> date:
+    if isinstance(v, datetime):
+        return v.date()
     if isinstance(v, date):
         return v
     return datetime.strptime(str(v), "%Y-%m-%d").date()
+
+
+# Row-level licence classes the global policy admits (licence.ALLOWED_CLASSES); ``licence_allow`` may only name a subset.
+_NARROWABLE = ("permissive", "attribution", "no_license")
+BLOCKLIST_SCOPES = ("repo", "path", "both")
+BLOCKLIST_PROBE_REPO = "canary/humaneval-solutions"  # every non-empty blocklist must match this (the canary relies on it)
+_BLOCKLIST_RX_MAX = 400
+
+
+def _parse_date_policy(name: str, dp: Any) -> DatePolicy:
+    if not isinstance(dp, Mapping):
+        raise SpecError(f"{name}: invalid date_policy: not an object")
+    mode = dp.get("mode", "require_provable")
+    window_keys = {"not_before", "not_after", "allow_undated"} & set(dp)
+    if mode != "window":
+        if window_keys:
+            raise SpecError(f"{name}: date_policy.{sorted(window_keys)[0]} is only valid with mode 'window'")
+        try:
+            policy = DatePolicy(_as_date(dp["cutoff"]), mode)
+        except (KeyError, ValueError) as exc:
+            raise SpecError(f"{name}: invalid date_policy: {exc}") from None
+        if mode not in ("require_provable", "report_only"):
+            raise SpecError(f"{name}: invalid date_policy.mode")
+        return policy
+    unknown = set(dp) - {"mode", "not_before", "not_after", "allow_undated", "cutoff"}
+    if unknown:
+        raise SpecError(f"{name}: date_policy has unknown keys {sorted(unknown)}")
+    if "not_before" not in dp:
+        raise SpecError(f"{name}: date_policy mode 'window' needs not_before")
+    try:
+        not_before = _as_date(dp["not_before"])
+        not_after = _as_date(dp["not_after"]) if dp.get("not_after") is not None else None
+        cutoff = _as_date(dp["cutoff"]) if "cutoff" in dp else not_before
+    except ValueError as exc:
+        raise SpecError(f"{name}: invalid date_policy: {exc}") from None
+    if cutoff != not_before:
+        raise SpecError(f"{name}: date_policy.cutoff must equal not_before in window mode (or be omitted)")
+    if not_after is not None and not_after < not_before:
+        raise SpecError(f"{name}: date_policy.not_after is before not_before")
+    allow_undated = dp.get("allow_undated", False)
+    if not isinstance(allow_undated, bool):
+        raise SpecError(f"{name}: date_policy.allow_undated must be true or false")
+    return DatePolicy(cutoff, "window", not_before, not_after, allow_undated)
+
+
+def _parse_licence_allow(name: str, raw: Any) -> Optional[frozenset[str]]:
+    """``licence_allow`` narrows the row-level licence policy; a class the global policy does not admit is refused
+    (a source can never widen the policy)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or not all(isinstance(c, str) for c in raw):
+        raise SpecError(f"{name}: licence_allow must be a non-empty list of licence classes")
+    wide = sorted(set(raw) - set(_NARROWABLE))
+    if wide:
+        raise SpecError(f"{name}: licence_allow {wide} would widen the global licence policy "
+                        f"(allowed to narrow to: {list(_NARROWABLE)})")
+    return frozenset(raw)
+
+
+def _parse_blocklist(name: str, raw: Any, file_ref: Any) -> tuple[tuple[str, str, str], ...]:
+    """Inline ``decon_blocklist`` entries plus those of ``decon_blocklist_file`` (a name under ``config/``)."""
+    entries: list[Any] = []
+    if file_ref is not None:
+        if not isinstance(file_ref, str) or Path(file_ref).name != file_ref or not file_ref.endswith(".json"):
+            raise SpecError(f"{name}: decon_blocklist_file must be a bare .json file name under config/")
+        try:
+            data = json.loads((CONFIG_DIR / file_ref).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SpecError(f"{name}: cannot read decon_blocklist_file {file_ref}: {exc}") from None
+        entries.extend(data.get("patterns", []) if isinstance(data, Mapping) else [])
+        if not entries:
+            raise SpecError(f"{name}: decon_blocklist_file {file_ref} has no patterns")
+    if raw is not None:
+        if not isinstance(raw, list):
+            raise SpecError(f"{name}: decon_blocklist must be a list of {{name, regex, scope}} objects")
+        entries.extend(raw)
+    out: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for e in entries:
+        if not isinstance(e, Mapping) or not isinstance(e.get("name"), str) or not isinstance(e.get("regex"), str):
+            raise SpecError(f"{name}: each decon_blocklist entry needs string 'name' and 'regex'")
+        nm, rx, scope = e["name"], e["regex"], e.get("scope", "both")
+        if not re.fullmatch(r"[a-z0-9_]{1,40}", nm) or nm in seen:
+            raise SpecError(f"{name}: decon_blocklist name {nm!r} is invalid or duplicated")
+        if scope not in BLOCKLIST_SCOPES or not rx or len(rx) > _BLOCKLIST_RX_MAX:
+            raise SpecError(f"{name}: decon_blocklist entry {nm!r}: bad scope or regex length")
+        try:
+            re.compile(rx, re.I)
+        except re.error as exc:
+            raise SpecError(f"{name}: decon_blocklist entry {nm!r}: invalid regex: {exc}") from None
+        seen.add(nm)
+        out.append((nm, rx, scope))
+    if out and not any(s != "path" and re.search(rx, BLOCKLIST_PROBE_REPO, re.I) for _n, rx, s in out):
+        raise SpecError(f"{name}: no decon_blocklist pattern matches the canary probe repo {BLOCKLIST_PROBE_REPO!r}: "
+                        f"the blocklist cannot be proven (keep the humaneval pattern)")
+    return tuple(out)
 
 
 def load_source(src: Path | str | Mapping[str, Any], *, revision: Optional[str] = None,
@@ -134,13 +247,12 @@ def load_source(src: Path | str | Mapping[str, Any], *, revision: Optional[str] 
     unknown = langset - set(reuse.CANONICAL_LANGS)
     if unknown:
         raise SpecError(f"{name}: languages outside the 25 canonical languages: {sorted(unknown)}")
-    dp = raw.get("date_policy") or {}
-    try:
-        date_policy = DatePolicy(_as_date(dp["cutoff"]), dp.get("mode", "require_provable"))
-    except (KeyError, ValueError) as exc:
-        raise SpecError(f"{name}: invalid date_policy: {exc}") from None
-    if date_policy.mode not in ("require_provable", "report_only"):
-        raise SpecError(f"{name}: invalid date_policy.mode")
+    date_policy = _parse_date_policy(name, raw.get("date_policy") or {})
+    licence_allow = _parse_licence_allow(name, raw.get("licence_allow"))
+    blocklist = _parse_blocklist(name, raw.get("decon_blocklist"), raw.get("decon_blocklist_file"))
+    adapter_config = raw.get("adapter", {})
+    if not isinstance(adapter_config, Mapping):
+        raise SpecError(f"{name}: adapter must be an object")
     profile = raw.get("exercise_profile", "drop")
     if profile not in ("drop", "cap_not_drop"):
         raise SpecError(f"{name}: invalid exercise_profile")
@@ -153,7 +265,8 @@ def load_source(src: Path | str | Mapping[str, Any], *, revision: Optional[str] 
         priority=int(raw.get("priority", 100)), expected_zero_gates=frozenset(raw.get("expected_zero_gates", [])),
         dataset_licence_class=licence_class, title=str(raw.get("title", "")), author=str(raw.get("author", "")),
         dataset_terms_text=terms, unverified_fields=tuple(raw.get("unverified_fields", [])),
-        pointer_source=bool(raw.get("pointer_source", False)),
+        pointer_source=bool(raw.get("pointer_source", False)), licence_allow=licence_allow,
+        decon_blocklist=blocklist, adapter_config=dict(adapter_config),
     )
 
 
