@@ -8,3 +8,16 @@ local-runs/
 
 # machine-specific isolation backend configuration (host toolchain paths)
 orrery-zero/exec_isolation/exec_isolation.json
+
+# logs, secrets, weights and editor/OS litter
+*.log
+.env
+.env.*
+*.pt
+*.gguf
+.vscode/
+.idea/
+*.swp
+.DS_Store
+*.tmp
+node_modules/
