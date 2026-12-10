@@ -182,8 +182,9 @@ def _day_start(d: date) -> datetime:
 
 
 class DateGate(Gate):
-    """Gate 5. Quarantines (never drops) rows that are not provably before the cutoff, or (``window`` mode) not provably
-    inside ``[not_before, not_after]``. Window mode judges the earliest provable evidence, like the cutoff modes."""
+    """Gate 5. Quarantines (never drops) rows that are not provably before the cutoff, or (``window`` mode) whose earliest
+    provable evidence date is outside ``[not_before, not_after]``. The window judges an evidence date (for Stack v3 the
+    repository snapshot time), not when the code was written."""
     id = "date"
 
     def check(self, row: Row, ctx: RunContext) -> GateResult:

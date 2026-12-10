@@ -10,7 +10,7 @@ edited). Licence policy for the new sources is permissive-only, even where the g
 
 | piece | where | behaviour |
 |---|---|---|
-| date policy mode `window` | `spec.py` `DatePolicy`, `dates.py` `DateGate` | `{"mode": "window", "not_before": "2024-01-01", "not_after": null, "allow_undated": false}`. The earliest provable date evidence decides: inside the window passes, before it is quarantined `before_window`, after it `after_window`, undated is quarantined `undated` unless `allow_undated` is true. `not_after` is inclusive of its whole day. `cutoff` is omitted or equal to `not_before` (provenance records read `cutoff`). `require_provable` / `report_only` are unchanged and reject window keys. |
+| date policy mode `window` | `spec.py` `DatePolicy`, `dates.py` `DateGate` | `{"mode": "window", "not_before": "2024-01-01", "not_after": null, "allow_undated": false}`. The earliest provable date-evidence value decides (an evidence date, not the date the code was written): inside the window passes, before it is quarantined `before_window`, after it `after_window`, undated is quarantined `undated` unless `allow_undated` is true. `not_after` is inclusive of its whole day. `cutoff` is omitted or equal to `not_before` (provenance records read `cutoff`). `require_provable` / `report_only` are unchanged and reject window keys. |
 | licence narrowing | `spec.py` `licence_allow`, `licence.py` `RowLicenceGate` | A list drawn from `permissive`, `attribution`, `no_license`; anything else (`copyleft`, `per_file`, `unknown`, ...) is a `SpecError` ("would widen"). Applied after every global check: a row whose id classes or `license_type` label is outside the list is DROPPED `licence_not_allowed`. Permissive-only = `["permissive"]` (no `no_license`, no CC-BY attribution ids, no share-alike). It never relaxes a global drop or quarantine. |
 | repo/path blocklist | `spec.py` `decon_blocklist` / `decon_blocklist_file`, `hygiene.py` `PathBlocklistGate`, `config/recent_code_blocklist.json` | Case-insensitive regexes (`{name, regex, scope: repo\|path\|both}`) matched on repo name and file path, applied in gate 2, before the decon gate. Reason `decon_blocklist:<name>`. The run report gets `decon_blocklist_blocked` (count per pattern) and a line in `GATE-REPORT.md`. A blocklist must match the canary probe repo `canary/humaneval-solutions`, and a canary proves it on every run. |
 | run identity | `runner.py` | Window, licence list and blocklist enter the run identity only when set, so existing journals/identities are byte-identical. |
@@ -21,8 +21,8 @@ edited). Licence policy for the new sources is permissive-only, even where the g
 ## Sources (config/sources)
 
 * `stack_v3_train_fresh` (adapter `adapters/stack_v3_train.py`): HuggingFaceCode/stack-v3-train, one parquet row per repo with
-  nested files, flattened to file rows (repo, path, language, licence, `file_timestamp`). All field names are configurable
-  under `adapter` and are **TODO-VERIFY** (defaults mirror UltraData). Each unit's schema is checked against them and a missing
+  nested files, flattened to file rows (repo, path, language, licence, `file_timestamp`). Field names (from the dataset card:
+  `repo_path`, `files[].file_path`, ...) are configurable under `adapter`. Each unit's schema is checked against them and a missing
   name raises `SchemaError` listing it; a missing key inside a record also fails loudly, a null `content` becomes
   `missing_field`. 25 Stage 1 languages (via the repo's language mapping in the language gate; `prefilter_languages` skips
   early and counts). Window not_before 2024-01-01, permissive-only, blocklist. The adapter's `stats` (files, dated files, files
@@ -40,30 +40,45 @@ edited). Licence policy for the new sources is permissive-only, even where the g
   `SourceBlocked` (exit 3). Date evidence is the pinned commit's committer date. The dataset licence token is `docs-per-repo`
   (added to `PER_FILE_TOKENS`).
 
+## What the date window means for Stack v3 (measured)
+
+On shard `part-00000` of HuggingFaceCode/stack-v3-train, in all 14,565 multi-file repositories every file carries the
+identical `file_timestamp`: it is the **repository snapshot time**, not a per-file date. The `window` policy therefore
+selects repositories whose snapshot / HEAD is 2024-01-01 or later (the current state of maintained repos), **not code that was
+written in 2024+**. The card says the crawl ended 2025-08-07, which is the effective end of the window (`not_after` is left
+open). The date gate judges an evidence date, nothing more.
+
+Single-shard yield (one shard, 1.23 GB uncompressed text per 399 MB shard, 21,025 repos in 11 row groups; measured by the
+coordinator's probe, not by the gate): files in scope and permissive and not vendor = 41 MB; of that, 2024+ = 9 MB. About 94%
+of the bytes are `no_license`, which permissive-only drops. Bytes per token with the 32k tokenizer is about 3.82. Extrapolation
+to the whole dataset is unverified.
+
 ## Repo-level documents
 
 `python -m import_external repo-docs --family <published family dir> --out docs.jsonl [--budget-tokens 4096] [--tokenizer-dir D]`
-packs the **kept** file rows of one repo into documents of `<|file_sep|>{path}\n{code}` per file
-(`orrery.formats.build_repo_context`, the trainer's runtime format; not the `--- FILE: path ---` layout), files sorted by path, at
-most the token budget per document (default 4096). Files that exceed the budget alone are skipped and counted, never truncated.
-Without `--tokenizer-dir` tokens are estimated as `ceil(utf8_bytes/3)` (conservative). It applies no policy of its own: only rows
-that passed every gate as file rows are packed. A repo's files can span languages, so records are first sharded by repo hash.
+packs the **kept** file rows of one repo into documents in the existing `repo_4k` family layout, record for record the one
+`build_stage2_repo_4k_fim._build_continuation_doc` writes (a test compares them): `{"segments": [...], "meta": {...}}` with an
+opener segment `<|repo_name|>` (special id 14, unsupervised), a `"<repo>\n"` segment (unsupervised) and one supervised segment
+per file, `--- FILE: <path> ---\n<code>\n` (with a leading `\n` after the first). **There is no `<|file_sep|>`**: id 15 is the
+document-start token in training, `--doc-shuffle` splits and shuffles on it and the intra-document attention mask restarts at it,
+so a repo document built with it would be cut into separate files. The encoder appends EOS; the budget (default 4096 tokens)
+counts opener + EOS, the repo line and every file segment. Code is cleaned like the family builder (CRLF to LF, strip), files are
+ordered by (directory, path), 2 to 8 files per document, and a file that cannot fit alone is skipped and counted, never
+truncated. Without `--tokenizer-dir` tokens are estimated as `ceil(utf8_bytes/3)` (conservative). It applies no policy of its
+own. (The runtime/inference repo prompt, which does use `<|file_sep|>`, is a separate open owner decision; `formats.py` was not
+changed.)
 
-## Still to verify on the real data (nothing here has seen a real file)
+## Still to verify
 
-1. Stack v3 field names, nesting, dtypes (see TODO-VERIFY in `stack_v3_train_fresh.json`), the `license_type` /
-   `detected_licenses` value vocabulary, and whether `content_id` exists and which hash it is.
-2. Dataset-card terms and licence of `HuggingFaceCode/stack-v3-train` (the `stack-v3-per-file` token and `licence_url` were
-   not read); dataset terms must be accepted by the owner before any download.
-3. What `file_timestamp` really is (commit time, crawl time, last-modified) and how reliable it is. The window gate trusts it as
-   a provable bound exactly like the cutoff gate does for UltraData. Note a bound is an upper bound on when the content
-   existed: a file first committed in 2015 but re-snapshotted in 2024 would be dated 2024.
-4. Share of files dated 2024+ per language (adapter `stats`), share undated, share with unparseable timestamps; and the
-   post-gate yield per language (GATE-REPORT counters).
-5. Gating: the first real run must be `--sample-rows` first; check the `licence_not_allowed`, `before_window`, `undated` and
-   `decon_blocklist` counts for plausibility, and the false-positive rate of the blocklist (`apps` and `euler` patterns are
-   deliberately narrow; extend, do not silently shorten).
-6. Docs: pins, include globs and per-repo licences against the LICENSE files at each pin; the pinned commit date must be
-   2024-01-01 or later; mix caps: `official_docs_fresh` is `human_curated` and so falls under the family cap
-   (`max_total_tokens` 5,000,000 in `config/mix_caps.json`, shared with tldr); `stack_v3_train_fresh` is `human_model_selected`
-   (family and provenance unverified). `config/mix_caps.json` was not edited.
+1. Stack v3: dataset-card terms and the `stack-v3-per-file` licence token (owner must accept terms before any download); the
+   family/provenance choice. Field names are now taken from the card and the shard schema (see above); the first gate run on the
+   shard is recorded in the run report of that run.
+2. The yield beyond one shard, per language, and the post-gate yield per language (GATE-REPORT counters, adapter `stats`).
+3. Gating: first runs use `--sample-rows`; check `licence_not_allowed`, `before_window`, `undated` and `decon_blocklist` counts and
+   the blocklist false-positive rate (`apps` and `euler` are deliberately narrow; `multipl_e`, `codecontests`, `ds1000` are
+   anchored).
+4. Docs: pins, include globs and per-repo licences against the LICENSE files at each pin; every pinned commit must be dated
+   2024-01-01 or later; mix caps: `official_docs_fresh` is `human_curated` and so falls under the 5,000,000-token family cap in
+   `config/mix_caps.json` (shared with tldr). `mix_caps.json` was not edited.
+5. The canary set of a source without Python (the docs source, tldr) now gets its own date canaries in its first language, so
+   its canary set changed (tldr passes).

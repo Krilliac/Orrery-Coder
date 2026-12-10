@@ -139,10 +139,11 @@ class DocsReposAdapter:
 
     def _files(self, r: Mapping[str, Any]) -> list[Path]:
         base = self.dir / r["slug"]
+        root = base.resolve()
         picked: dict[str, Path] = {}
         for g in r["include"]:
             for p in base.glob(g):
-                if p.is_file():
+                if p.is_file() and p.resolve().is_relative_to(root):  # a symlink must not lead out of the checkout
                     picked[p.relative_to(base).as_posix()] = p
         for g in r.get("exclude", []):
             for p in base.glob(g):

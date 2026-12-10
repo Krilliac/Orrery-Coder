@@ -1,6 +1,7 @@
 """Run driver: canaries, Phase A (streaming, resumable), Phase B (global dedup/caps), Phase C (write + publish)."""
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
@@ -176,6 +177,9 @@ def _spec_policy_identity(spec: SourceSpec) -> dict[str, Any]:
         out["licence_allow"] = sorted(spec.licence_allow)
     if spec.decon_blocklist:
         out["decon_blocklist"] = [list(e) for e in spec.decon_blocklist]
+    ac = {k: v for k, v in spec.adapter_config.items() if not str(k).startswith("_")}  # "_" keys are notes, not settings
+    if ac:  # field names, repo pins/globs/licences: a changed adapter setting never resumes an old journal
+        out["adapter_config_sha256"] = hashlib.sha256(json.dumps(ac, sort_keys=True).encode("utf-8")).hexdigest()
     return out
 
 

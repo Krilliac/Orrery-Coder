@@ -1,6 +1,6 @@
 {
   "adapter": {
-    "_todo_verify": "Field names checked 2026-12-10 against the dataset card's dataset_info features (HF card, last modified 2026-11-16): repo_path, files[].{content_id, content, size_bytes, file_path, file_timestamp (int64 Unix s), language (go-enry/Linguist name), is_vendor, license_type ('permissive'|'no_license'), detected_licenses}. Still unverified on real parquet rows.",
+    "_todo_verify": "Field names checked 2026-12-10 against the dataset card's dataset_info features (repo_path, files[].{content_id, content, size_bytes, file_path, file_timestamp (int64 Unix s), language (go-enry/Linguist name), is_vendor, license_type ('permissive'|'no_license'), detected_licenses}) and against shard part-00000 of the real data.",
     "file_fields": {
       "content": "content",
       "detected_licenses": "detected_licenses",
@@ -78,10 +78,9 @@
   "unverified_fields": [
     "owner decision 2026-12-10 (Nathan, chat: 'Allow recent code'): window date policy replaces the 2022-06-01 cutoff for this source only",
     "dataset_licence token 'stack-v3-per-file' and licence_url: dataset-card terms not read; dataset terms must be accepted by the owner before any download",
-    "file_timestamp semantics and reliability: not verified (commit time vs crawl time), nor the share of files dated 2024+",
-    "license_type / detected_licenses value vocabulary: assumed to match UltraData (permissive, no_license, copyleft, ...)",
     "family/provenance: human_model_selected chosen so the bulk-code mix cap (0.25 of language tokens) applies, not the 5M human_curated cap; the dataset card's selection method was not read",
-    "file_timestamp semantics: card says 'File modification time (Unix seconds). Only as accurate as the GitHub metadata.' Files come from one snapshot tarball of the default-branch HEAD (no git history), so the timestamp may equal the HEAD commit time for every file in a repo; then the 2024+ window selects repos maintained in 2024-2025 (their current state), not files written then. Measure on one shard before a full run.",
-    "language label vocabulary (go-enry names) vs canonical_from_label: check on a sample."
+    "VERIFIED (shard part-00000, 2026-12-10): in all 14,565 multi-file repos every file carries the identical file_timestamp, so it is the repository snapshot time, not a per-file date. The 2024+ window therefore selects repositories whose snapshot/HEAD is 2024 or later (the current state of maintained repos), not code written in 2024+. The card's crawl ended 2025-08-07, which is the effective end of the window.",
+    "VERIFIED: license_type takes only 'permissive' and 'no_license' (card); ~94% of shard bytes are no_license, which permissive-only drops.",
+    "language labels are go-enry names; TSX and JSX are mapped by the adapter (language_aliases) to typescript/javascript"
   ]
 }

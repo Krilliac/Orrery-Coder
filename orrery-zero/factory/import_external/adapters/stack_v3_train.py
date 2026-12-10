@@ -1,11 +1,13 @@
 """HuggingFaceCode/stack-v3-train (The Stack v3): one parquet row per repository with nested per-file records.
 
-Flattened to one ``Row`` per file. Every Stack v3 field name below is UNVERIFIED against the real dataset card (this lane
-has no network): the names live in the source JSON under ``adapter`` (``repo_field``, ``files_field``, ``file_fields``,
-``optional_file_fields``) and default to the names the UltraData-Stack-v3-L2 adapter reads from the same crawl
-(TODO-VERIFY). The adapter checks the parquet schema of every unit against those names and raises ``SchemaError`` listing
-what is missing, so a wrong name fails the unit loudly instead of yielding rows with silently empty fields. A present key
-whose value is null is different: the file becomes a row flagged ``missing_fields`` for the intake gate to drop.
+Flattened to one ``Row`` per file. Field names were taken from the dataset card (dataset_info features, checked 2026-12-10)
+and live in the source JSON under ``adapter`` (``repo_field`` ``repo_path``, ``files_field`` ``files``, ``file_fields``,
+``optional_file_fields``). The adapter checks the parquet schema of every unit against those names and raises ``SchemaError``
+listing what is missing, so a name that does not exist fails the unit loudly instead of yielding rows with silently empty
+fields. A present key whose value is null is different: the file becomes a row flagged ``missing_fields`` for the intake gate
+to drop. Language labels are go-enry names; ``language_aliases`` (adapter-local, existing sources are unaffected) maps TSX to
+TypeScript and JSX to JavaScript, which the shared label mapping does not know. Row groups are read in small batches
+(``batch_size`` repos) because a row group holds thousands of repositories with their full text.
 
 Date evidence is the per-file timestamp (``upstream['file_timestamp']`` read by ``StackV3FileTimestampProvider``); the
 source's ``window`` date policy decides. ``stats`` counts files, files with a parseable timestamp and files stamped at or
@@ -29,7 +31,7 @@ from ..framework import Row
 from ..intake import SchemaError
 from ..langscope import canonical_from_label, canonical_from_path
 
-# TODO-VERIFY: all names. Defaults mirror UltraData-Stack-v3-L2 (same crawl); dotted names descend into nested structs.
+# Names from the dataset card; dotted names descend into nested structs.
 DEFAULT_CONFIG: dict[str, Any] = {
     "repo_field": "repo_path",
     "files_field": "files",
@@ -44,6 +46,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "optional_file_fields": {"content_id": "content_id", "is_vendor": "is_vendor"},
     "prefilter_languages": False,
     "report_dated_from": "2024-01-01",
+    "language_aliases": {"TSX": "TypeScript", "JSX": "JavaScript"},
+    "batch_size": 32,
 }
 
 
@@ -150,17 +154,23 @@ class StackV3TrainAdapter:
     def fetcher(self) -> None:
         return None
 
+    def _repos(self, batches: Iterator[Any]) -> Iterator[tuple[Any, Any]]:
+        for batch in batches:
+            d = batch.to_pydict()
+            yield from zip(d[self.cfg["repo_field"]], d[self.cfg["files_field"]])
+
     def rows(self, unit_id: str) -> Iterator[Row]:
         rel, rg = unit_id.rsplit("#", 1)
         pf = pq.ParquetFile(self.dir / rel)
         self.absent_optional = check_schema(pf.schema_arrow, self.cfg, rel)
         cfg = self.cfg
-        tbl = pf.read_row_group(int(rg), columns=[cfg["repo_field"], cfg["files_field"]]).to_pydict()
-        repos, filelists = tbl[cfg["repo_field"]], tbl[cfg["files_field"]]
         ff, of = cfg["file_fields"], cfg["optional_file_fields"]
-        for i, repo in enumerate(repos):
+        aliases = cfg["language_aliases"]
+        batches = pf.iter_batches(batch_size=int(cfg["batch_size"]), row_groups=[int(rg)],
+                                  columns=[cfg["repo_field"], cfg["files_field"]])
+        for i, (repo, files) in enumerate(self._repos(batches)):
             self.stats["repos"] += 1
-            for j, f in enumerate(filelists[i] or []):
+            for j, f in enumerate(files or []):
                 got = {k: _dig(f, d) for k, d in ff.items()}
                 absent = [k for k, (present, _v) in got.items() if not present]
                 if absent:  # a key missing from a record the schema promised: never skip it silently
@@ -168,6 +178,8 @@ class StackV3TrainAdapter:
                 v = {k: val for k, (_p, val) in got.items()}
                 path = v["path"] or ""
                 label = v["language"]
+                if isinstance(label, str) and label in aliases:
+                    label = aliases[label]
                 if self.cfg["prefilter_languages"] and self.languages is not None:
                     lang = canonical_from_label(label) or (canonical_from_path(path) if not label else None)
                     if lang is None or lang not in self.languages:

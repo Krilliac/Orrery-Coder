@@ -38,7 +38,7 @@
     },
     {
       "name": "codecontests",
-      "regex": "code[-_ ]?contests?",
+      "regex": "(?:^|[-_/])code[-_ ]?contests?",
       "scope": "both"
     },
     {
@@ -63,7 +63,7 @@
     },
     {
       "name": "multipl_e",
-      "regex": "multipl[-_ ]?e(?:[-_/]|$)",
+      "regex": "multipl[-_ ]e(?:[-_/]|$)",
       "scope": "both"
     },
     {
@@ -73,7 +73,7 @@
     },
     {
       "name": "ds1000",
-      "regex": "ds[-_ ]?1000",
+      "regex": "(?:^|[-_/])ds[-_ ]?1000",
       "scope": "both"
     }
   ]

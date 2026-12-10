@@ -558,27 +558,51 @@ def test_shipped_docs_config_is_unpinned_permissive_and_refuses_to_run():
         docs_manifest_revision(repos)
 
 
-# ------------------------------------------------------------------ 3. repo-level documents
+# ------------------------------------------------------------------ 3. repo-level documents (repo_4k family layout)
 
-def test_repo_documents_use_runtime_format_and_budget():
-    from orrery import formats
-    files = [("b.py", "y = 2\n"), ("a.py", "x = 1\n")]
+def _family_builder():
+    import importlib
+    return importlib.import_module("build_stage2_repo_4k_fim")
+
+
+def test_repo_documents_match_the_repo_4k_family_layout_and_never_use_file_sep():
+    fam = _family_builder()
+    files = [("pkg/b.py", "y = 2\r\nz = 3\r\n"), ("a.py", "\n\nx = 1\n\n"), ("pkg/a/c.py", "w = 4\n")]
     docs, skipped = pack_repo("o/r", files, budget_tokens=4096)
     assert skipped == 0 and len(docs) == 1
-    assert docs[0]["text"] == "<|file_sep|>a.py\nx = 1\n<|file_sep|>b.py\ny = 2\n"
-    assert docs[0]["text"] == formats.build_repo_context([("a.py", "x = 1\n"), ("b.py", "y = 2\n")])
-    assert "--- FILE" not in docs[0]["text"] and docs[0]["paths"] == ["a.py", "b.py"]
+    cleaned = [(p, fam._clean_code(c)) for p, c in files]
+    ordered = sorted(cleaned, key=lambda x: (fam._dir_prefix(x[0]), x[0]))
+    want = fam._build_continuation_doc("o/r", ordered, "mixed")
+    got = docs[0]
+    assert got["segments"] == want["segments"]  # byte-for-byte the family's segments
+    assert got["segments"][0] == {"text": "", "supervised": False, "special_id": 14}
+    assert got["segments"][1] == {"text": "o/r\n", "supervised": False}
+    assert got["segments"][2]["text"].startswith("--- FILE: a.py ---\nx = 1\n") and got["segments"][3]["text"].startswith("\n--- FILE: ")
+    blob = json.dumps(got)
+    assert "<|file_sep|>" not in blob and "special_id\": 15" not in blob
+    assert got["meta"]["source"] == "repo_4k_continuation" and got["meta"]["num_files"] == 3 and got["meta"]["repo"] == "o/r"
+
+
+def test_repo_document_budget_counts_opener_eos_and_repo_line():
+    from import_external.repo_docs import doc_tokens
     big = "z = 1\n" * 600
-    n_big = approx_tokens(formats.build_file_document("big.py", big))
-    docs, skipped = pack_repo("o/r", [("a.py", "x = 1\n"), ("big.py", big), ("c.py", "w = 3\n")], budget_tokens=n_big - 1)
-    assert skipped == 1 and [d["paths"] for d in docs] == [["a.py", "c.py"]]
-    one = approx_tokens("<|file_sep|>f0.py\n" + "q = 1\n" * 100)
-    many = [(f"f{i}.py", "q = 1\n" * 100) for i in range(5)]
-    docs, _ = pack_repo("o/r", many, budget_tokens=2 * one)
-    assert [len(d["paths"]) for d in docs] == [2, 2, 1] and all(d["tokens"] <= 2 * one for d in docs)
+    ct = approx_tokens
+    seg_big = ct("\n--- FILE: big.py ---\n" + big.strip() + "\n")
+    base = 2 + ct("o/r\n")
+    docs, skipped = pack_repo("o/r", [("a.py", "x = 1\n"), ("big.py", big), ("c.py", "w = 3\n")], budget_tokens=base + seg_big - 1)
+    assert skipped == 1 and [d["meta"]["paths"] for d in docs] == [["a.py", "c.py"]]
+    one = "q = 1\n" * 100
+    n_one = ct("\n--- FILE: f0.py ---\n" + one.strip() + "\n")
+    many = [(f"f{i}.py", one) for i in range(5)]
+    docs, _ = pack_repo("o/r", many, budget_tokens=base + 2 * n_one)
+    assert [d["meta"]["num_files"] for d in docs] == [2, 2] and all(d["meta"]["tokens"] <= base + 2 * n_one for d in docs)
+    assert all(doc_tokens(d, ct) == d["meta"]["tokens"] for d in docs)
+    # a lone trailing file is below min_files=2 and produces no document, as in the family
+    assert len(pack_repo("o/r", many, budget_tokens=10 ** 6, max_files=8)[0]) == 1
+    assert len(pack_repo("o/r", many[:1], budget_tokens=10 ** 6)[0]) == 0
+    assert [d["meta"]["num_files"] for d in pack_repo("o/r", many + [("g.py", one)], budget_tokens=10 ** 6, max_files=4)[0]] == [4, 2]
     with pytest.raises(ValueError):
         pack_repo("o/r", many, budget_tokens=0)
-    assert pack_repo("o/r", [("a.py", "x")], min_files=2)[0] == []
 
 
 def test_pack_records_groups_by_repo_across_languages_deterministically(tmp_path):
@@ -589,10 +613,11 @@ def test_pack_records_groups_by_repo_across_languages_deterministically(tmp_path
     out1, out2 = tmp_path / "one" / "docs.jsonl", tmp_path / "two" / "docs.jsonl"
     st = pack_records(recs, out1, source="fam")
     pack_records(list(reversed(recs)), out2, source="fam")
-    assert st == {"repos": 2, "documents": 2, "files_packed": 3, "files_skipped_too_large": 0, "records_without_repo": 2}
+    assert st == {"repos": 2, "documents": 1, "files_packed": 2, "files_skipped_too_large": 0, "records_without_repo": 2}
     assert out1.read_bytes() == out2.read_bytes()
-    docs = {d["repo"]: d for d in read_jsonl(out1)}
-    assert docs["o/a"]["text"] == "<|file_sep|>x.py\nx = 1\n<|file_sep|>y.rs\nfn y() {}\n" and docs["o/a"]["source"] == "fam"
+    (doc,) = read_jsonl(out1)
+    assert doc["meta"]["repo"] == "o/a" and doc["meta"]["source"] == "fam"
+    assert [s["text"] for s in doc["segments"]] == ["", "o/a\n", "--- FILE: x.py ---\nx = 1\n", "\n--- FILE: y.rs ---\nfn y() {}\n"]
     assert not list(out1.parent.glob("repo_docs_*")) and not list(out1.parent.glob("*.tmp"))
 
 
@@ -607,10 +632,103 @@ def test_repo_docs_cli_reads_a_published_family(tmp_path):
     out = tmp_path / "repo_docs.jsonl"
     assert main(["repo-docs", "--family", str(res.published[0]), "--out", str(out), "--budget-tokens", "4096"]) == 0
     (doc,) = read_jsonl(out)
-    assert doc["repo"] == "o/r" and doc["text"].startswith("<|file_sep|>pkg/m0.py\n") and doc["text"].count("<|file_sep|>") == 3
+    assert doc["meta"]["repo"] == "o/r" and doc["meta"]["num_files"] == 3 and doc["segments"][0]["special_id"] == 14
+    assert doc["segments"][2]["text"].startswith("--- FILE: pkg/m0.py ---\n") and "<|file_sep|>" not in json.dumps(doc)
 
 
 def test_cli_docs_revision_requires_real_pins(capsys):
     from import_external.cli import main
     assert main(["docs-revision"]) == 2  # the shipped config carries TODO-PIN placeholders (PinError -> usage exit)
     assert "pin" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ review fixes (round 2)
+
+def test_canaries_run_on_every_shipped_source_config():
+    names = []
+    for p in sorted((CONFIG_DIR / "sources").glob("*.json")):
+        spec = load_source(p, revision=REV)
+        rep = run_canaries(build_chain(CFG), ctx_for(spec, CFG), canary_rows(spec))
+        assert rep["survivors"] == [] and rep["mismatches"] == [] and rep["total"] > 0, p.name
+        names.append(p.stem)
+    assert {"official_docs_fresh", "stack_v3_train_fresh", "ultradata_stack_v3_l2_fresh", "tldr_pages"} <= set(names)
+
+
+def test_docs_source_canaries_are_built_in_its_language_and_prove_the_date_gate():
+    spec = load_source(CONFIG_DIR / "sources" / "official_docs_fresh.json", revision=REV)
+    cs = {r.canary: r for r, _e in canary_rows(spec)}
+    assert cs["licence_not_allowed"].lang == "markdown" and cs["date_post_cutoff_alt"].lang == "markdown"
+    rep = run_canaries(build_chain(CFG), ctx_for(spec, CFG), list(canary_rows(spec)))
+    assert rep["results"]["date_post_cutoff_alt"]["reason"] == "before_window"
+    assert rep["results"]["date_undated_alt"]["reason"] == "undated"
+
+
+def test_canary_in_window_evidence_is_not_before_at_noon():
+    from import_external.canary import _fixture_evidence
+    inside, before = _fixture_evidence(make_spec(date_policy=dict(WINDOW)))
+    assert inside.value == _dt(2024, 1, 1, 12) and before.value < _dt(2024, 1, 1)
+
+
+@pytest.mark.parametrize("repo, path", [("x/unicode_contest", "src/a.py"), ("x/y", "src/multiple_choice.py"),
+                                         ("x/y", "x/unicode_contest.py"), ("app/y", "app/ids1000.go"),
+                                         ("x/multiple-e", "a.py"), ("x/ids-1000", "a.py")])
+def test_blocklist_does_not_match_lookalikes(repo, path):
+    ctx = ctx_for(make_spec(decon_blocklist_file="recent_code_blocklist.json"))
+    assert PathBlocklistGate().check(mk_row(body(1), repo=repo, path=path), ctx).verdict is Verdict.KEEP
+
+
+@pytest.mark.parametrize("repo, name", [("x/MultiPL-E", "multipl_e"), ("x/multipl_e", "multipl_e"), ("x/code_contests", "codecontests"),
+                                        ("x/ds1000", "ds1000"), ("x/DS-1000", "ds1000")])
+def test_blocklist_anchored_patterns_still_match(repo, name):
+    ctx = ctx_for(make_spec(decon_blocklist_file="recent_code_blocklist.json"))
+    assert PathBlocklistGate().check(mk_row(body(1), repo=repo, path="a.py"), ctx).reason == f"decon_blocklist:{name}"
+
+
+def test_adapter_config_enters_identity_only_when_set_and_ignores_note_keys():
+    from import_external.runner import _identity, _spec_policy_identity
+    plain = Job(make_spec(), ListAdapter({}), Path("."))
+    assert "spec_policy" not in _identity(plain, CFG, RunOptions(), "first_fail")
+    a = _spec_policy_identity(make_spec(adapter={"x": 1, "_note": "a"}))
+    b = _spec_policy_identity(make_spec(adapter={"x": 1, "_note": "b"}))
+    c = _spec_policy_identity(make_spec(adapter={"x": 2}))
+    assert a == b and a != c and len(a["adapter_config_sha256"]) == 64
+    for n in ("stack_edu", "ultradata_stack_v3_l2", "tldr_pages", "midtool_code", "opc_annealing_human"):
+        assert _spec_policy_identity(load_source(CONFIG_DIR / "sources" / f"{n}.json", revision=REV)) == {}
+
+
+def test_stack_v3_batches_and_tsx_jsx_aliases(tmp_path):
+    repos = [(f"o/r{i}", [_file(f"a{i}.tsx", body(i), "TSX", ts=_ts(2024, 6, 1)),
+                          _file(f"b{i}.jsx", body(i + 100), "JSX", ts=_ts(2024, 6, 1))]) for i in range(5)]
+    d = _write_v3(tmp_path / "v3", repos, rows_per_group=5)
+    ad = StackV3TrainAdapter(d, config={"batch_size": 2})
+    rows = list(ad.rows("part-0.parquet#0"))
+    assert len(rows) == 10 and ad.stats["repos"] == 5
+    assert [r.lang for r in rows[:2]] == ["TypeScript", "JavaScript"]
+    from import_external.langscope import canonical_from_label
+    assert {canonical_from_label(r.lang) for r in rows} == {"typescript", "javascript"}
+    assert len({r.row_id for r in rows}) == 10 and rows[3].row_id.endswith("#0:1:1")
+
+
+def test_window_provenance_records_mode_and_not_after(tmp_path):
+    spec = make_spec(date_policy={"mode": "window", "not_before": "2024-01-01", "not_after": "2025-08-07"})
+    row = mk_row(body(1), repo="o/r", path="pkg/m.py", rid="stack_edu:1", dated=False)
+    row.date_evidence = _ev(_dt(2024, 5, 5))
+    res = run_import([Job(spec, ListAdapter({"u": [row]}), tmp_path)], CFG, RunOptions(**RUN_OPTS))
+    (prov,) = [p for p in read_jsonl(_gen(res) / "provenance" / "python.jsonl") if p["verdict"] == "keep"]
+    assert prov["date"]["mode"] == "window" and prov["date"]["not_after"] == "2025-08-07" and prov["date"]["bucket"] == "in_window"
+
+
+def test_docs_glob_cannot_leave_the_checkout_through_a_symlink(tmp_path):
+    repo, sha = _make_docs_repo(tmp_path / "co", "book", "2024-05-05T00:00:00+00:00")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("# secret\n", encoding="utf-8")
+    try:
+        (repo / "src" / "link").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "link", date_iso="2024-05-06T00:00:00+00:00")
+    pin = _git(repo, "rev-parse", "HEAD")
+    ad = DocsReposAdapter(tmp_path / "co", config=_docs_cfg({"book": pin}))
+    assert "secret.md" not in " ".join(r.path for r in ad.rows("book"))

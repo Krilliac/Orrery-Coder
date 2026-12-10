@@ -112,7 +112,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--family", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--budget-tokens", type=int, default=4096)
-    p.add_argument("--min-files", type=int, default=1)
+    p.add_argument("--min-files", type=int, default=2)
     p.add_argument("--tokenizer-dir", type=Path, help="count real tokens (default: conservative byte estimate)")
     p = sub.add_parser("notices")
     p.add_argument("--imports", type=Path)

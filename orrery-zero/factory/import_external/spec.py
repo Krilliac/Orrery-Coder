@@ -41,7 +41,7 @@ DATE_MODES = ("require_provable", "report_only", "window")
 class DatePolicy:
     """``require_provable`` / ``report_only``: ``cutoff`` is the date content must provably predate.
 
-    ``window`` (Stage 2 fresh-data sources, owner decision 2026-12-10): content must be provably dated inside
+    ``window`` (Stage 2 fresh-data sources, owner decision 2026-12-10): the earliest provable evidence date of a row must lie inside
     ``[not_before, not_after]`` (``not_after`` optional, inclusive of that whole day). ``cutoff`` then carries
     ``not_before`` so provenance records and the writer, which read ``cutoff``, keep working. ``allow_undated`` admits rows
     with no provable date evidence (default: they are quarantined)."""
