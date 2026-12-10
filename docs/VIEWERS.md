@@ -1,0 +1,479 @@
+# Viewers and monitoring tools
+
+Three read-mostly tools observe the Stage 1 run of `zero-core-1b-gqa`:
+
+| Tool | Path | Port | What it shows |
+|---|---|---|---|
+| **Command Center** | `orrery-zero/ops/dashboard/` | 8788 | training telemetry, cloud relay status, model specification, CPU playground, exports |
+| **Neural Cathedral** (3D Live Neural Map) | `orrery-zero/ops/neural_map/` | 8789 | a 3-D rendering of statistics computed from the checkpoint weights, over training time |
+| **relay_watch** | `orrery-zero/ops/relay_watch.py` | none (console) | one line per notable event in the cloud relay or local run |
+
+All three run on the CPU, bind to the loopback interface only, and read from a run directory
+(`--run-dir`, default `$ORRERY_RUN_DIR`). A one-paragraph overview of every ops tool and its
+environment variables is in [orrery-zero/ops/README.md](../orrery-zero/ops/README.md). The launch
+scripts used for the live deployment (`start_dashboard.ps1`, `launch_neural_map.ps1`) are copies kept in
+the run directory, not in the repository; whether those copies match the repository versions has not
+been checked.
+
+The Neural Cathedral front end (`neural_map/index.html`) is under active development; this document
+describes the version on the current branch.
+
+---
+
+## 1. Command Center (`:8788`)
+
+<img alt="Command Center top of page: header with HF cloud spend, a Stage 1 token-budget bar at 2.825 B of 15.00 B tokens with relay hand-off and relay-target markers, six KPI cards (cloud speed, global step, held-out val_bpb, train loss, disk and commit memory, last update), the loss and val_bpb chart, and the training-control side deck." src="media/command_center_top.jpg" width="880">
+
+### 1.1 Launch
+
+```console
+CUDA_VISIBLE_DEVICES=-1 HIP_VISIBLE_DEVICES=-1 \
+python orrery-zero/ops/dashboard/server.py --port 8788 --run-dir "$ORRERY_RUN_DIR"
+```
+
+The server prints `ORRERY_DASHBOARD_READY http://127.0.0.1:<port> (run_dir=...)`. `--port` defaults to
+8788 and `--run-dir` to `$ORRERY_RUN_DIR`, else `./orrery_run` (`main` in `server.py`). Optional
+environment: `ORRERY_REPO_ROOT`, `ORRERY_TOK_DIR`, `ORRERY_PYTHON`, `ORRERY_HF_REPO`,
+`ORRERY_NODE1_SSH_HOST`, `ORRERY_NODE1_WORK_DIR`, `ORRERY_STAGE2_SCRIPT`, `ORRERY_TOTAL_TOKENS`
+(default 15e9, `DEFAULT_TOTAL_TOKENS`), `ORRERY_SONDER_INFER_BIN` (module constants of `server.py`).
+
+### 1.2 Security model
+
+- The HTTP server binds `127.0.0.1` only (`ThreadingHTTPServer(("127.0.0.1", port), ...)` in
+  `main`).
+- Every request is host-checked (Host must be `127.0.0.1` or `localhost`).
+- Every POST additionally needs a loopback `Origin` (if present) and the header `X-Orrery-Token`, whose
+  value must equal a random per-process token (`secrets.token_hex(24)`, compared with
+  `compare_digest`; `CommandCenterState.__init__` and `_check_post_security` in `make_handler`). The page receives the token when it is served
+  (placeholder `__ORRERY_CSRF_TOKEN__` in `static/index.html`); after a 403 the front end re-fetches the
+  page token (`refreshCsrfToken()` in `static/app.js`).
+- Log tails and API responses pass through a secret scrubber (`scrub_secrets` in `hf_cloud_bridge.py`).
+- Only allow-listed actions exist; there is no arbitrary command execution (module docstring of
+  `server.py`).
+
+### 1.3 Panels
+
+| Panel | Content |
+|---|---|
+| Header | model name and size, HF cloud state and spend against cap, GGUF/playground readiness, links to the Neural Cathedral, auto-poll pause and refresh |
+| Stage 1 token budget | global tokens against 15.0 B, milestone ticks at 0.5, 1, 2.5, 5, 7.5, 10, 12.75 (pre-decay) and 15 B (`STAGE_MILESTONES_B`), relay hand-off and relay-target markers, ETAs to the next milestone, to 12.75 B and to 15 B |
+| KPI cards | throughput (cloud tokens/s and tokens per dollar in cloud mode), global step, latest held-out val_bpb, train loss, disk and memory commit, time of last update |
+| Loss & held-out val_bpb curve | local loss (blue), HF cloud loss (gold), val_bpb on a right axis (green), relay hand-off marker; ranges *Full*, *Relay*, *Recent*; optional EMA and log scale |
+| Throughput | committed tokens/s per DiLoCo sync round; in cloud mode, the cloud GPU speed with session average, median and the local 2-GPU baseline |
+| Dual-GPU nodes & training control | the HF Cloud card (below) and one card per local GPU (utilisation, clock, VRAM, temperature, power; *Start/Resume*, *Restart*, *Stop*) |
+| Model architecture | specification, parameter budget and the recipe recorded in the newest HF checkpoint |
+| Tabs | *Live Output & Logs*, *Model Playground* (CPU), *Checkpoints / Exports & Private HF*, *Background Jobs* |
+
+When the cloud relay is active and the local coordinator is not running, `/api/status` reports
+`mode = "hf_cloud"` and merges cloud tokens, loss, evaluations and series into the same fields
+(the `/api/...` routes in `make_handler`).
+
+<img alt="Loss and held-out val_bpb chart in Relay range: a short blue local-loss segment before a dashed hand-off line at 2.224 B tokens and step 12,600, eleven green cloud val_bpb points on the right axis between about 0.70 and 0.94, and the gold cloud training loss with its EMA around 1.25 to 1.35 at the right." src="media/command_center_loss_chart.jpg" width="880">
+
+The step axis of this chart is the dashboard's step label ($12{,}600 + \text{cloud step}$ after the
+hand-off); a cloud step holds 262,144 tokens, a local step 131,072 ([TRAINING.md §3.2](TRAINING.md#32-batch-size)).
+Local and cloud val_bpb use different validation slices and are not comparable.
+
+<img alt="HF cloud GPU speed chart: warm tokens per second over about 2,290 burst steps, flat near 50 k with six brief dips marked in red, a dashed median at 50.9 k and a dashed local 2-GPU baseline at 15 k labelled cloud times 3.4." src="media/command_center_throughput.jpg" width="880">
+
+The "local 2-GPU baseline" line in this chart is drawn from the dashboard's own baseline value; the
+planned local net rate in the launcher header is ~19.3-19.8 k tokens/s ([TRAINING.md §4](TRAINING.md#4-local-phase-two-gpu-asynchronous-diloco)).
+
+#### HF Cloud card
+
+<img alt="HF Cloud card for the rtx-pro-6000 flavour, state RUNNING: about 50.8 k tokens per second and 66.5 M tokens per dollar, plus 600.57 M tokens in burst 2 at 190 of 348 minutes, an estimated 10.55 of 49.80 dollars spent (39.25 left), budget and burst-clock bars, and buttons Connect, Auto-Detect, Open HF Job, Refresh HF Now, Sync HF to 3D Map and Local View." src="media/command_center_hf_cloud_card.jpg" width="422">
+
+The card is fed by `hf_cloud_bridge.py`, which polls the job read-only (`HfApi`) and writes
+`cloud_status.json`, `cloud_metrics.jsonl` and `hf_job_live.log` into `$ORRERY_RUN_DIR/cloud_relay/`.
+Buttons map to `POST /api/cloud/connect` (job id or auto-detect), `/api/cloud/refresh`,
+`/api/cloud/disconnect` (*Local View*) and `/api/cloud/pull_snapshot` (*Sync HF → 3D Map*: pull the
+newest cloud checkpoint, preferring safetensors, into `cloud_relay/checkpoints/` for the Neural Map).
+
+#### Model architecture panel
+
+<img alt="Model architecture panel: a block diagram of token embedding, a decoder block repeated 20 times (RMSNorm, grouped-query attention with QK-RMSNorm, RoPE theta 10 k and value residual, RMSNorm, SwiGLU MLP) and final RMSNorm into the tied LM head; below it a specification table, a parameter budget summing to 968,973,331 with a consistency check, and the training recipe read from the newest HF checkpoint including 14 trainer flags." src="media/command_center_model_panel.jpg" width="880">
+
+The specification comes from the export `config.json`; if none is available the panel falls back to
+the constant `MODEL_SPEC_FALLBACK` in `static/app.js`, which mirrors the export config and is
+hard-coded to this model's shape. The parameter budget is recomputed from the formula and checked
+against the reported count. The recipe block shows the cloud checkpoint's `run_fingerprint`. Its *FP8*
+row is the fingerprint's `fp8` field, i.e. the TorchAO `--fp8` path, which is off; the OCP FP8 linears
+the run actually uses are enabled by `--ocp-fp8-linear` and appear in the trainer-flag list.
+
+### 1.4 Model playground
+
+`POST /api/playground/generate` (`run_playground_cpu` in `server.py`) runs generation on the CPU
+only (it sets `CUDA_VISIBLE_DEVICES=-1` and `HIP_VISIBLE_DEVICES=-1` for the child process). Limits:
+prompt 1-4,000 characters, 1-256 new tokens, temperature 0-1.5. The source checkpoint must lie inside
+the run directory.
+
+| Engine | What runs | Notes |
+|---|---|---|
+| `pytorch_cpu` (default) | a subprocess with the faithful `OrreryForCausalLM`, weights memory-mapped | honours the value residual; greedy, or temperature with top-p 0.9; reports `faithful_value_residual` and tokens/s |
+| `sonder_infer_cpu` | `sonder-infer generate --backend llamacpp --n-gpu-layers 0` on a GGUF, 180 s timeout | the binary is found via `ORRERY_SONDER_INFER_BIN` and accepted only if it (or a sibling DLL) contains the byte strings `attn_v_residual` / `value_residual` (`find_value_residual_sonder_infer`); it is not part of this repository |
+
+**The playground never swaps an explicitly chosen model.** If the user picks a specific checkpoint and
+it has no GGUF, the request fails with an error instead of silently running another stage's GGUF
+(`run_playground_cpu`). Only the `latest_pt` source may fall back to the newest exported GGUF, and the
+response then carries a `fallback_note`.
+
+Stock llama.cpp or Ollama would load these GGUFs but ignore the value residual
+(`qwen3.attention.value_residual` is an extension key), so their output would not be the model's.
+
+### 1.5 Routes
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/`, `/index.html`, `/static/*` | page and assets |
+| GET | `/api/status` | metrics, cloud relay, GPUs, coordinator/worker, jobs |
+| GET | `/api/checkpoints` | local states and exports |
+| GET | `/api/logs?source=…&lines=&q=` | sources `coordinator`, `worker`, `metrics`, `eval_log`, `hf_cloud`, `hf_metrics`, `job:<id>` |
+| POST | `/api/control/coordinator`, `/api/control/node1` | start, resume, restart, stop the local trainers |
+| POST | `/api/control/export` | CPU export via `checkpoint_pipeline.py` (`.pt` → HF safetensors → GGUF → smoke test → optional private upload) |
+| POST | `/api/control/stage2_dryrun` | Stage 2 dry run |
+| POST | `/api/playground/generate` | §1.4 |
+| POST | `/api/cloud/refresh`, `/connect`, `/disconnect`, `/pull_snapshot` | HF cloud card |
+
+> **In plain words.** The Command Center is a private web page on your own machine that shows how far
+> training has got, how fast it is going, how much the cloud has cost, and what the model looks like
+> on paper. It can start or stop the local trainers and try the model out on the CPU. It only answers
+> requests from the same computer, and every button press must carry a secret code that only the page
+> itself knows.
+
+---
+
+## 2. Neural Cathedral (`:8789`)
+
+<img alt="Neural Cathedral with its panels: the 20-storey 3-D model in the centre, a lens and anatomy panel on the left with the plasticity lens selected, a global anatomy panel on the right with neuron energy, plasticity, circuit coupling, final-norm gain, a value-residual bar chart, norm gains and the strongest head circuits, and a timeline of 29 snapshots along the bottom." src="media/cathedral_ui_overview.jpg" width="880">
+
+The Neural Cathedral renders, for each saved checkpoint ("snapshot"), statistics computed **from the
+weights alone**. It does not run the model on any input, so nothing it shows is an activation, an
+attention pattern or a measured information flow.
+
+### 2.1 Launch
+
+```console
+CUDA_VISIBLE_DEVICES=-1 HIP_VISIBLE_DEVICES=-1 \
+python orrery-zero/ops/neural_map/server.py --run-dir "$ORRERY_RUN_DIR" --tok-dir "$ORRERY_TOK_DIR"
+```
+
+Options (`main` in `neural_map/server.py`): `--host` (default `127.0.0.1`; any non-loopback host is refused),
+`--port` 8789, `--status-url` (default `http://127.0.0.1:8788/api/status`, the Command Center, used for
+live telemetry), `--watch-interval` 120 s. The server prints `ORRERY_NEURAL_MAP_READY ...`.
+
+The page needs Three.js r160+ (`three.module.min.js` and `OrbitControls.js`), which are **not in the
+repository**: place them in `$ORRERY_RUN_DIR/neural_map/vendor/` or `orrery-zero/ops/neural_map/vendor/`
+(searched in that order, `VENDOR_DIRS`).
+
+Server routes: `GET /` (page with the CSRF token injected), `/vendor/<name>`, `/api/live` (proxy of the
+Command Center status), `/api/snapshots` (index plus sync state), `/api/snapshot/<id>.json|.bin`
+(path-confined); `POST /api/rescan` needs a loopback Host/Origin and `X-Orrery-Token`. A watcher thread
+re-extracts when new checkpoints appear and enough RAM is free (`maybe_sync_checkpoints`, `watcher_loop`).
+
+### 2.2 Extracting snapshots
+
+```console
+python orrery-zero/ops/neural_map/extractor.py --run-dir "$ORRERY_RUN_DIR" [--tok-dir DIR] [--out-dir DIR] [--force]
+```
+
+The extractor runs on the CPU (4 threads). `CheckpointReader` (`extractor.py`) reads unfused HF
+safetensors and fused live `.pt` states (memory-mapped, `weights_only`). Sources (`discover_sources`): live states `pt_step_*`, milestone exports `export_*`, and cloud checkpoints pulled
+by the Command Center `hf_step_*`. Snapshots are archived, so they survive checkpoint rotation. They live
+under `$ORRERY_RUN_DIR/neural_map/snapshots/` and are never committed. As of 2026-12-10 the run has 29
+snapshots. The latest, `hf_step_0013426`, is labelled 2,457,731,072 tokens ("2.458B" in the page), but its
+weights are cloud step 826, i.e. 2,440,691,712 tokens (≈2.44 B); `hf_step_0012742` is labelled 2.31 B
+but holds ≈2.26 B (2,261,385,216 tokens). Both were pulled before a 2026-12-10 fix that now derives cloud
+tokens from the cloud step × 262,144 tokens (ledger: "Known issues" in
+[orrery-zero/ops/README.md](../orrery-zero/ops/README.md)).
+
+The extractor is hard-coded to this model (20 layers, 16/4 heads, 5,632 neurons; constants `NUM_LAYERS` … `HEAD_DIM` in `extractor.py`).
+The special-token ids and names of the live tokenizer are listed in
+[TRAINING.md §1.3](TRAINING.md#13-tokenizer-tok32k_ml_v2).
+
+### 2.3 Visual grammar
+
+Each of the 20 layers is a horizontal **storey**; L0 sits just above the token-embedding base and L19
+just below the crown. Moving outward from the axis on every storey:
+
+```mermaid
+flowchart LR
+    spine["Residual spine"] --> rings["RMSNorm rings"]
+    rings --> rails["V0 rails"]
+    rails --> kv["4 KV heads, diamonds"]
+    kv --> band["QK-norm and RoPE band"]
+    band --> q["16 Q heads in 4 clusters, spheres"]
+    q --> field["SwiGLU neuron field"]
+```
+
+Each element is either **measured** (driven by numbers read from the snapshot's weights) or
+**structural** (an illustration of the architecture with no learned statistic behind it). The in-page
+*Architecture* panel tags every element the same way.
+
+| Element | Kind | Encoding |
+|---|---|---|
+| Residual spine (central column) | structural | the 2,048-wide residual stream; rising photons and band speed follow live throughput and gradient norm from `/api/live`, not the snapshot |
+| Pre-attention RMSNorm ring (inner) | measured | radius and brightness ∝ mean gain of `attn_norm.weight` |
+| Pre-MLP RMSNorm ring (outer, slightly higher) | measured | radius and brightness ∝ mean gain of `ffn_norm.weight` |
+| KV heads, 4 per storey (diamonds) | measured | size ∝ $\sqrt{\lVert W_K\rVert \lVert W_V\rVert}$ (`kn`, `vn`); colour by lens from `kd`/`vd`; ring arc = value-projection effective rank / 128 (`vrk`) |
+| Q heads, 16 per storey in 4 clusters (spheres) | measured | size ∝ output-projection norm $\lVert W_O\rVert$ (`on`); colour by lens; ring arc = effective rank of $W_Q$ / 128 (`rk`); each cluster of 4 shares the KV diamond at its focus |
+| GQA fans | structural | lines from each KV diamond to the 4 Q heads that share it |
+| QK-norm + RoPE band (annulus between KV and Q) | measured edges, structural lanes | inner gold edge ∝ `k_norm_mean`, outer cyan edge ∝ `q_norm_mean`; the five rotating dash lanes illustrate RoPE frequencies |
+| Value-residual rails and taps (magenta) | measured | four rails carry layer 0's values (one per KV group) up the stack; each tap's width and brightness ∝ $\lvert 1-\lambda\rvert$; gold taps mark $1 - \lambda > 1$ ($\lambda < 0$) |
+| SwiGLU neuron field (outer disc) | measured, with fixed jitter | all 5,632 neurons per storey. Radius: 5 % + 75 % × normalised energy + 20 % × a fixed per-neuron random value, of the span from the inner to the outer field radius. Angle: the `angle` channel ± 0.15 rad of per-neuron jitter, plus a twist of 0.045 rad per storey. Height: gate/up cosine clamped to ±0.8, × 0.95, plus a small hash offset. Colour by lens; a density slider subsamples, the top tail of the active lens is always drawn (neuron vertex shader in `index.html`) |
+| Gate/up/down ribs | structural | two feeds (gate, up) leave the pre-MLP ring, one line (down) returns to the spine; brightness follows per-stage mean norms when the snapshot has them |
+| Inter-layer circuits (curves between storeys) | measured | composition scores (§2.5): cyan Q, gold K, magenta V between adjacent layers; mint "Q2" across one skipped layer; brightness ∝ score; only the top-% set by a slider is drawn |
+| Embedding base (point cloud under L0) | measured | up to 960 token embeddings projected on a fixed 3-D PCA basis; colour = token category (special, keyword/operator, syntax, identifier, general text) |
+| Tied-embedding ribbons (two helices, cyan to gold) | structural | the input embedding and the LM head are one matrix; photons run both ways to say "shared", not "flow" |
+| Crown | measured | gold ring radius and crown size ∝ mean gain of the final RMSNorm |
+| Attention-mask plate (small panel by the base) | structural | causal ∧ same-document mask, drawn for three example documents; not data |
+| Pulse wave up the storeys | event marker | a DiLoCo merge in local mode, a saved checkpoint in cloud mode, or a manual replay |
+
+<img alt="Close-up of storeys L4 to L18 from an oblique angle: Q-head spheres in blue, grey and gold shades with rank rings, KV diamonds near the axis, the bright central spine with norm rings, and the faint neuron point field extending outward." src="media/cathedral_storeys_L10_L14.jpg" width="880">
+
+<table>
+<tr>
+<td width="50%"><img alt="Top-down view of the stack: four spiral arms of Q-head spheres around a bright central spine, each arm one GQA cluster, twisting slightly from storey to storey, surrounded by the faint neuron field." src="media/cathedral_top.jpg"></td>
+<td width="50%"><img alt="View from inside the residual spine looking up: concentric cyan, violet and gold norm rings, KV diamonds and Q-head spheres around a bright central glow." src="media/cathedral_inside_spine.jpg"></td>
+</tr>
+<tr>
+<td>Plan view. The four arms are the four GQA clusters of each storey; they twist by 0.045 rad per storey (`TWIST`), a layout choice, not data.</td>
+<td>Camera inside the spine at L10, looking toward the crown (75° field of view).</td>
+</tr>
+</table>
+
+### 2.4 Lenses
+
+A lens chooses what colour encodes (`setLens`; order `plasticity`, `energy`, `cos`, `depth`):
+
+| Lens | Neurons | Heads | Scale |
+|---|---|---|---|
+| **Plasticity ΔW** | `delta` (relative change since the baseline snapshot) | Q: $\tfrac12(\Delta W_Q + \Delta W_O)$; KV: $\tfrac12(\Delta W_K + \Delta W_V)$ | window centred on the snapshot's mean Δ, sized from the mean-to-95th-percentile spread; heads stretched over their 5th-95th percentile |
+| **Energy ‖W‖** | `energy` | Q: $\sqrt{\lVert W_Q\rVert \lVert W_O\rVert}$ | same construction from energy statistics |
+| **Gate·Up cosine** | `cos`, fixed scale −0.45…+0.45 | KV-group tint (no head value) | fixed |
+| **Layer depth** | storey index L0…L19 | storey index | fixed |
+
+Because the plasticity and energy scales are re-fitted for every snapshot, colours compare elements
+**within** one snapshot; the same colour in two snapshots does not mean the same value.
+
+<img alt="The same view in four lenses side by side: plasticity (mostly blue with scattered gold and pink), energy (cyan and pale tones, brighter rings in the upper storeys), cos (blue-violet with cyan accents), and depth (a gradient from blue at the base to warm orange at the top)." src="media/cathedral_lenses.jpg" width="880">
+
+### 2.5 What the numbers mean
+
+All quantities are computed from weights by `extractor.py`; no data passes through the model.
+
+**Per neuron** $j$ of a layer (stored as 4 float16 channels; `extract_snapshot`):
+
+| Channel | Definition | Range / caveat |
+|---|---|---|
+| `energy` | $\big(\lVert g_j\rVert\,\lVert u_j\rVert\,\lVert d_j\rVert\big)^{1/3}$ with $g_j, u_j$ the gate and up rows and $d_j$ the down column (L2 norms, floor $10^{-12}$) | a size measure, not an activation |
+| `cos` | $\cos(g_j, u_j)$ | −1…1; layer statistic `pos_cos_pct` = share with cos > 0.1 |
+| `angle` | $\operatorname{atan2}$ of $d_j$ projected on the first two axes of a fixed PCA basis | the basis = top-3 right singular vectors of 4,096 evenly spaced, mean-centred embedding rows of the newest checkpoint at first build, cached as `semantic_basis.npy`; a position in that frozen basis, **not** a semantic label |
+| `delta` | $\tfrac12\Big(\frac{\lVert g_j(t) - g_j(t')\rVert}{\lVert g_j(t')\rVert} + \frac{\lVert d_j(t) - d_j(t')\rVert}{\lVert d_j(t')\rVert}\Big)$, $t'$ = the snapshot's delta baseline (below) | the up row is not included; for the first snapshot (no baseline) it is a proxy $\lvert e_j - \tilde e\rvert / \tilde e$ (energy vs layer median), clamped to [0, 2], not a weight change |
+
+**Per head** (`extract_snapshot`). Query head $h$ belongs to KV group $\lfloor h/4 \rfloor$.
+
+| Field | Definition |
+|---|---|
+| `qn`, `on` | Frobenius norms of the head's $W_Q$ slice (128 × 2,048) and $W_O$ column slice (2,048 × 128) |
+| `qd`, `od` | relative changes $\lVert W(t) - W(t')\rVert_F / \lVert W(t')\rVert_F$ |
+| `rk` | effective rank of the $W_Q$ slice as a participation ratio, $\operatorname{tr}(G)^2 / \operatorname{tr}(G^2)$ with $G = W W^\top$; between 1 and 128 (`effective_rank`) |
+| `kn`, `vn`, `kd`, `vd` | the same norms and changes for a KV head's $W_K$ and $W_V$ slices |
+| `krk`, `vrk` | participation ratios of the $W_K$ and $W_V$ slices |
+
+The participation ratio equals 128 when all 128 singular values of the slice are equal and approaches 1
+when one direction dominates. It describes the spread of the weight spectrum, not which positions or
+tokens a head attends to.
+
+**Per layer** (`extract_snapshot`): mean and standard deviation of `attn_norm`/`ffn_norm`
+gains, `q_norm_mean`, `k_norm_mean`, `value_lam` (raw $\lambda$; none at L0), `value_resid_gain`
+$= 1 - \lambda$ (fixed 1.0 at L0, the source of $v_0$), MLP energy mean/p95/max, Δ mean/p95, mean cos,
+`pos_cos_pct`, mean gate/up/down norms, and a 12-bin energy histogram.
+
+**Circuits** (`extract_snapshot`; `ds` recomputed by `_recompute_circuit_deltas`). For a destination head in layer $l+1$ and a source head in
+layer $l$:
+
+$$
+s_Q = \frac{\lVert W_Q^{(l+1)}\, W_O^{(l)} \rVert_F}{\lVert W_Q^{(l+1)} \rVert_F\, \lVert W_O^{(l)} \rVert_F}
+$$
+
+and likewise $s_K$, $s_V$ per KV head. The snapshot keeps the 3 strongest sources per destination
+(`sl, sh, dl, dk, dh, s`, and `ds`, the change in score since the preceding snapshot on the timeline), plus the 4 strongest
+two-hop "Q2" scores ($l-2 \to l$) per layer. These composition scores ignore the norms, RoPE and the
+softmax that sit between the two matrices; they are not a measurement of information flow.
+
+**Embeddings** (`select_embedding_tokens`, `extract_snapshot`): 960 tokens: the 24 special ids 0-23,
+then code keywords until the list reaches 240 entries (so at most 216 keywords), then a stratified
+sample) projected on the PCA basis, scaled by the snapshot's 95th
+percentile, with norm `n` and relative change `d`.
+
+**Delta baseline.** Weight changes (neuron Δ, head `qd`/`od`/`kd`/`vd`, embedding `d`) are measured
+against the snapshot's *delta baseline*: the snapshot that was newest when this one was extracted,
+recorded as `delta_baseline_id` and shown in the timeline bar ("ΔW measured vs …"). It is not
+necessarily the neighbouring snapshot on the timeline: `hf_step_0013426` is measured against the
+2.224 B hand-off export (+234 M tokens by label), `pt_step_0011202` against the 1.00 B export
+(+933 M tokens). Circuit `ds` is the exception and uses the preceding timeline snapshot (`sync_all`).
+
+**Snapshot validation numbers.** `val_loss`/`val_bpb` in a snapshot are not evaluated on that
+checkpoint. Local snapshots copy the nearest evaluation at or before the snapshot step (+10 steps
+tolerance; `lookup_step_telemetry`). Cloud snapshots pulled before the 2026-12-10 fix carry the
+evaluation that was current at pull time (for `hf_step_0013426` the cloud-step-1,000 evaluation,
+val_loss 1.6145, val_bpb 0.7585); later pulls use the evaluation at or before the checkpoint's own step
+(`eval_at_or_before` in `hf_cloud_bridge.py`).
+
+<img alt="Inspector on layer 13, query head 15 in KV group 3: W_Q and W_O norms 52.29 and 57.95, plasticity 22.7 and 19.9 percent, effective rank 43.7 of 128, value-residual 1 minus lambda 1.834 so lambda is minus 0.834, norm gains, a GQA grid of the layer's 16 heads with their ranks, an MLP energy histogram, and four connected circuits with scores near 0.025." src="media/cathedral_ui_inspect_L13.jpg" width="880">
+
+The inspector above shows L13 query head 15, the narrowest query head at the latest snapshot
+(effective rank 43.7 of 128), with $1 - \lambda = 1.834$ for its layer.
+
+### 2.6 Snapshot format
+
+| File | Content |
+|---|---|
+| `<id>.json` | schema `orrery-neural-map-v1`: `id`, `label`, `tag`, `kind`, `step`, `global_tokens`, `val_loss`, `val_bpb`, `timestamp_utc`, `prev_id`, `extract_wall_s`, `arch`, `global_stats`, `layers`, `circuits`, `embeddings` |
+| `<id>.bin` | float16 array [20 layers, 5,632 neurons, 4 channels: energy, cos, angle, delta], C order, 901,120 bytes (`extract_snapshot`) |
+| `index.json` | `updated_utc`, `count`, `snapshots[]` with `json_url` and `bin_url` for each (`sync_all`) |
+
+### 2.7 Timeline
+
+The bottom bar lists the loaded snapshots in token order with the val-loss series above them.
+*Morph* plays through them, interpolating every measured quantity between neighbouring snapshots
+(the label then reads "Morphing A → B · tokens · %"). The bar also states which checkpoint the
+plasticity Δ is measured against.
+
+<img alt="Six frames of the same camera pose in the plasticity lens at 0.12, 0.51, 0.99, 1.49, 1.98 and 2.46 billion tokens (the last labelled 2.46 billion, weights at about 2.44 billion), each coloured by change against its own delta baseline: the first frame is uniformly dark blue, the 0.51 B frame is dominated by gold and pink in the middle and upper storeys, and later frames return to mostly blue with scattered warm accents." src="media/evolution_plasticity.jpg" width="880">
+
+The 0.12 B frame shows the first-snapshot proxy (no baseline), not a weight change, and every frame's
+colour scale is fitted to that frame (§2.4).
+
+<img alt="Six frames of the same camera pose in the energy lens at 0.12, 0.51, 0.99, 1.49, 1.98 and 2.46 billion tokens: cyan and pale storeys over blue lower storeys, with the overall pattern changing little between frames." src="media/evolution_energy.jpg" width="880">
+
+### 2.8 Automation hook `window.__orreryCam`
+
+For scripted screenshots the page exposes `window.__orreryCam` (`index.html`, comment block above its
+definition). The page itself never calls it. Every call is instant (no easing), turns auto-orbit off
+when it moves the camera, and draws one frame before returning.
+
+| Member | Behaviour |
+|---|---|
+| `ready` | Promise resolving to `true` once the first snapshot set is drawn (`false` if none loaded) |
+| `setView({azimuthDeg, elevationDeg, distance, target, fov})` | orbit pose around `target` (azimuth 0 = +Z, 90 = +X). An omitted or unusable `fov` means the page default (`bounds().defaultFov`, 46°), **not** the previous call's, so a `setView` after a wide-angle `setCamera` is framed normally |
+| `setCamera({position, target, fov})` | free pose (e.g. inside the spine); an omitted `fov` keeps the current one |
+| `getView()`, `bounds()`, `layerY(l)`, `presets`, `applyPreset(name)` | current pose; scene radii and heights; storey height; preset names (`overview`, `core`, `top`, `embed`, `elevation`, `crown`). `applyPreset` also restores the default fov |
+| `select({layer, head?, kind?})`, `clearSelection()` | select a storey (`'LAYER'`), a query head (`'Q'`) or a KV head (`'KV'`); redraws without moving the camera |
+| `setLens(name \| index)` | `plasticity`, `energy`, `cos`, `depth` |
+| `snapshots()` | `[{id, label, global_tokens, kind}]` in timeline order |
+| `setSnapshot(id \| index)` | Promise. A string is an id, an integer an index into `snapshots()`. Puts the timeline exactly on that snapshot with no morph, stops playback, and **holds** it: a live poll that finds a newer checkpoint no longer moves the playhead (a user timeline action releases the hold). Resolves to `{index, id, label, global_tokens, kind}` once bound and drawn, or `false` for an unknown reference. The camera is not moved |
+| `setChrome(false)` | hides all 2-D panels, toasts, tooltips and the vignette |
+
+### 2.9 Plain-language summary
+
+> **In plain words.** The Neural Cathedral turns a saved copy of the model's numbers into a 3-D
+> building. Each floor is one layer. Spheres and diamonds are the attention heads, the outer cloud of
+> dots is the layer's 5,632 neurons, the pink rails show how much each layer borrows from the first
+> layer, and the base and the crown are the shared word table. Colours and sizes come from measurements
+> of the stored numbers (how big they are, how much they changed since an earlier save, named in the
+> timeline bar). It is a
+> picture of the model's *anatomy*, not of the model *thinking*: nothing here shows what happens when
+> the model reads a prompt.
+
+---
+
+## 3. `relay_watch.py`
+
+A read-only console watcher that prints one line per event for the HF relay and/or the local run
+(module docstring of `orrery-zero/ops/relay_watch.py`). It never writes to the files it reads, never contacts Hugging
+Face and never touches a GPU.
+
+| Mode | Reads | Events |
+|---|---|---|
+| cloud | `cloud_relay/cloud_status.json`, `chain_log.jsonl`, `hf_job_live.log` | `STAGE` change, new `EVAL`, `STALE` poller (status older than `--stale-min`), `STALL` (tokens flat for `--stall-min` while running), `LOSS` anomaly (NaN/inf or above `--loss-ceiling`), `BUDGET` over cap, new `CHAIN` entries, `LOG` error lines (Traceback, Error, OOM, nan, inf, Killed, FAILED, Exception) |
+| local | `metrics.jsonl`; tails `coordinator_live.log` and `worker_*_live.log` (UTF-8, or the UTF-16 written by PowerShell's `Tee`) | prefixed `LOCAL`: `RUN_START`, `EVAL`, milestone `SAVE`, `ABORT`, loss or grad-norm anomaly, `STALL`, log errors |
+
+CLI (`main` in `relay_watch.py`):
+
+```console
+python -u orrery-zero/ops/relay_watch.py --run-dir "$ORRERY_RUN_DIR"            # auto: whichever sources exist
+python -u orrery-zero/ops/relay_watch.py --run-dir "$ORRERY_RUN_DIR" --mode local
+python -u orrery-zero/ops/relay_watch.py --once                                  # print status line(s) and exit
+```
+
+| Flag | Default |
+|---|---|
+| `--run-dir` | `$ORRERY_RUN_DIR`, else the current directory |
+| `--interval` | 60 s between polls |
+| `--stale-min` / `--stall-min` | 15 / 25 minutes |
+| `--loss-ceiling` | 3.0 |
+| `--heartbeat-min` | 0 (off); otherwise also print a status line this often |
+| `--mode` | `auto` (also `cloud`, `local`, `both`) |
+| `--once` | print the status and exit |
+
+Silence means nothing changed.
+
+> **In plain words.** `relay_watch` is a smoke alarm for the training run: it stays quiet while things
+> are normal and prints a line when something changes or looks wrong, such as the cloud job stopping,
+> the loss jumping, or the budget being exceeded.
+
+---
+
+## 4. Regenerating the README media
+
+The charts and screenshots in [`docs/media/`](media/) are produced by two scripts in
+`orrery-zero/ops/readme_media/`.
+
+### 4.1 Charts: `make_charts.py`
+
+```console
+python orrery-zero/ops/readme_media/make_charts.py "$ORRERY_RUN_DIR" docs/media
+```
+
+It reads
+`metrics.jsonl`, `cloud_relay/cloud_metrics.jsonl` and `neural_map/snapshots/` and writes:
+
+| Output | Content |
+|---|---|
+| `training_loss_{light,dark}.svg`, `training_loss.csv` | train CE loss against tokens; local tokens interpolated between DiLoCo sync records; rolling medians (41 local, 61 cloud points); hand-off marker |
+| `validation_bpb_{light,dark}.svg`, `validation_bpb.csv` | val_bpb per slice, labelled with the last value |
+| `qhead_rank_{light,dark}.svg`, `value_lambda_{light,dark}.svg`, `layer_dynamics.csv` | per-layer, per-snapshot heat maps of mean Q-head `rk` and of $\lambda = 1 - $ `value_resid_gain` |
+
+The hand-off step (`HANDOFF_STEP`) is read from `cloud_relay/handoff_receipt.json` in the run
+directory. Snapshots are de-duplicated by step, keeping the export when a live state and an export share
+a step (the step-12,600 hand-off export and `pt_step_0012600` hold the same weights), so the heat maps
+have 28 columns for 29 snapshots.
+
+### 4.2 Screenshots: `capture_viewers.mjs`
+
+```console
+node orrery-zero/ops/readme_media/capture_viewers.mjs <cdpPort> <outDir> [all|cathedral|command]
+python orrery-zero/ops/readme_media/assemble_media.py <outDir> docs/media [all|cathedral|command]
+```
+
+Requirements: both viewers running on `127.0.0.1:8789` and `127.0.0.1:8788`; a Chromium-based browser
+started with `--remote-debugging-port=<cdpPort>`; a Node.js version with global `fetch` and
+`WebSocket`. The script drives the browser over the DevTools protocol at 1600 × 1000, uses only GET
+requests (it logs any non-GET request it observes), and drives the Neural Cathedral through
+`window.__orreryCam`.
+
+It writes PNG files: `cathedral_ui_overview`, `cathedral_ui_inspect_L13` (L13, Q head 15),
+`cathedral_hero`, `cathedral_top`, `cathedral_inside_spine`, `cathedral_storeys_L10_L14`,
+`cathedral_lens_{energy,cos,depth,plasticity}`, `evo_{plasticity,energy}_<tokens>B` (the snapshots
+nearest 0.12, 0.5, 1.0, 1.5 and 2.0 B tokens plus the latest, in one fixed pose), `command_center_full`,
+`command_center_top`, one `cc_*` crop per Command Center panel, and `evolution_meta.json` /
+`command_center_rects.json`. Before each Command Center capture it replaces any 24-character hex string
+(an HF job id) in the page text with `‹job id›`, so the committed images carry no job identifiers.
+
+`assemble_media.py` (needs Pillow) turns those PNGs into the JPEG files in `docs/media/`: single shots
+capped at 1600 px wide, the four-lens composite, the two six-frame evolution strips, and the renamed
+Command Center panel crops. The optional third argument limits either script to one viewer.
+
+---
+
+## 5. Tests
+
+```console
+python -m pytest -q orrery/tests/test_ops_cloud_viewers.py orrery/tests/test_relay_watch.py \
+    orrery/tests/test_dashboard_frontend.py orrery/tests/test_neural_map_frontend.py
+```
+
+Both `*_frontend` tests run `node --test orrery/tests/js/*.mjs`; a missing `node` is a failure, not a
+skip. The Neural Map test also runs the extractor on small random CPU tensors in a child process.
+`test_ops_cloud_viewers.py` covers the viewers, the HF cloud bridge, security and path hygiene.

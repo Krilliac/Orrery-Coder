@@ -4,12 +4,19 @@
 
 For coding chat, tool-assisted workspace sessions, post-training, and evaluation, see the [coding runbook](CODING.md).
 
+> **Current model.** The model being trained now is the from-scratch preset `zero-core-1b-gqa`
+> (968,973,331 parameters with `--attn-value-residual`; see [Orrery-Zero presets](#orrery-zero-presets)).
+> Its architecture is specified in [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) and its training in
+> [docs/TRAINING.md](../docs/TRAINING.md). The ablations summarised below were run on FineWeb-Edu shards
+> and predate that track; `zero-core-1b-gqa` trains on a multi-language code corpus and turns off the
+> logit soft-cap and every optional pillar described here.
+
 ## Evidence-Driven Architecture
 
 Every architectural default in `Orrery` was selected through controlled, equal-clock, multi-seed ablations on an RTX 5070 Ti over frozen, document-disjoint FineWeb-Edu shards:
 
 1. **Untied RoPE GQA Primary Backbone (`Orrery-1B` / `3B` / `9B`):**
-   - Full untied RoPE Grouped-Query Attention with QK-RMSNorm, SwiGLU FFN, and Logit Softcap (`30.0`), using native `SDPA(enable_gqa=True)` and fused chunked cross-entropy (`FLA FusedLinearCrossEntropyLoss` with exact PyTorch checkpointed fallback).
+   - Full untied RoPE Grouped-Query Attention with QK-RMSNorm, SwiGLU FFN, and Logit Softcap (`30.0`, the configuration default; every `zero-core-*` preset sets `0.0`), using native `SDPA(enable_gqa=True)` and fused chunked cross-entropy (`FLA FusedLinearCrossEntropyLoss` with exact PyTorch checkpointed fallback).
    - Beat 4-pass weight-tied recursion by **>1.1 nats** and **2.2×–3.3× throughput** during from-scratch pretraining, and outperformed hybrid linear-attention controls across all tested seeds at `seq=512` and `seq=2048` (with **4.1× stronger deep-context utilization** across positions `0..511 → 1024..2047`).
 2. **First-Class Mamba-2 Gated DeltaNet (`Orrery-Long` `8k+` Context):**
    - Canonical multi-scale `-exp(A_log) * softplus(alpha_proj(x) + dt_bias)` Gated DeltaNet fused inside `flash-linear-attention` Triton kernels (plus an exact pure-PyTorch chunkwise fallback that solves the unit-triangular system in FP32).
@@ -59,6 +66,30 @@ How to read the table:
 - **On GPU** is `core_vram_params` from `parameter_summary()`: everything except the Engram table, which sits in host RAM with `engram_device="cpu"`. It still includes every routed expert (907M for `1b`, not the 214M of `1b-core`).
 - The `*-core` presets are the dense Stage-1 models that `grow_model.py` upcycles into the full presets.
 
+### Orrery-Zero presets
+
+The `PRESETS.update(...)` block in `train_lm.py` also defines ten `zero-core-*` presets for the from-scratch Orrery-Zero track
+(all on `_ZERO_CORE_COMMON`: tied embeddings, no Engram, one expert, no MTP,
+logit soft-cap `0.0`, chunked cross-entropy). They are not in the table above or in
+`test_orrery_presets_meta_instantiate`; the sizes below are the ones stated in each preset's comment,
+except for `zero-core-1b-gqa`, whose count is derived exactly in
+[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#4-parameter-count-968973331).
+
+| Preset | Shape (layers, `d`, MLP, heads Q/KV) | Size per preset comment |
+|---|---|---:|
+| `zero-core-30m-gqa` | 10L GQA, 384, 1,152, 6/2 | 29.80M |
+| `zero-core-smoke-60m` | 8L GQA, 512, 1,408, 8/2 | 39.33M |
+| `zero-core-62m-gqa` | 16L GQA, 512, 1,408, 8/2 | 61.88M |
+| `zero-core-62m-hybrid` | 16L 3:1 GatedDeltaNet:GQA, 512, 1,088, 8/2 | 62.07M |
+| `zero-core-62m-deepthin` | 30L GQA, 384, 1,088, 6/2 | 62.01M |
+| `zero-core-125m-deepthin` | 30L GQA, 576, 1,536, 9/3 | 125.08M |
+| `zero-core-150m-gqa` | 16L GQA, 768, 2,688, 12/4 | 149.45M |
+| `zero-core-150m-hybrid` | 16L 3:1 GatedDeltaNet:GQA, 768, 2,240, 12/4 | 149.81M |
+| `zero-core-350m-gqa` | 24L GQA, 1,024, 3,456, 16/4 | 351.33M |
+| `zero-core-1b-gqa` | 20L GQA, 2,048, 5,632, 16/4, head dim 128 | 968,973,312 (968,973,331 with `--attn-value-residual`) |
+
+The live `zero-core-1b-gqa` run adds `--intra-doc-mask` and `--attn-value-residual` (flags defined in `build_arg_parser`).
+
 ## Expert Merge: Read This First
 
 `merge_experts.py` splices each branch's `experts.<idx>` tensors into the base checkpoint. It does **not** touch the router:
@@ -96,7 +127,7 @@ Order of work for a new run: build the tokenizer, prepare shards with it, train 
 **Tokenizer (`train_lm.py --build-tokenizer-only`)**
 
 - `--tokenizer-dir DIR`: where the tokenizer is built, or loaded from if it already exists (an existing one is never rebuilt).
-- `--vocab-size` (default 32,768): 64 reserved special tokens at ids 0-63 (`<pad> <bos> <eos> <unk>`, six chat markers, `<|reserved_N|>`), all 256 byte symbols, then merges. A `<bos>` post-processor makes `tokenizer(prompt)` start with `<bos>`.
+- `--vocab-size` (default 32,768): 64 reserved special tokens at ids 0-63 (the 40-entry `orrery.formats` table at ids 0-39: `<pad> <bos> <eos> <unk>`, six chat markers, FIM, repo/file, tool-call and think markers, `<|reserved_0|>`..`<|reserved_17|>`; then `<|reserved_18|>`..`<|reserved_41|>`; `NUM_SPECIAL_TOKENS` and `build_special_tokens` in `train_lm.py`), all 256 byte symbols, then merges. A `<bos>` post-processor makes `tokenizer(prompt)` start with `<bos>`. The tokenizer of the live `zero-core-1b-gqa` run, `tok32k_ml_v2`, was not built with this default: it has only the 40 table entries as specials (ids 0-39); see [docs/TRAINING.md](../docs/TRAINING.md#13-tokenizer-tok32k_ml_v2).
 - `--tokenizer-sample-bytes` (default 1 GiB): how much text the tokenizer is trained on. `--tokenizer-sample-prob` (default 1.0) keeps each document read with the given probability; below 1.0 about `1/p` times as much is read for the same bytes.
 - `--data-files PATH`: sample local parquet files instead of streaming from the Hub. `PATH` is a directory (its `*.parquet`), a glob, or one file; files are ordered by file name. The sample is whole row groups taken at a fixed stride over the row groups of all files (group `(start + i * step) mod G`, with `step` near `G / 1.618` and coprime with `G`, and `start` derived from `--seed` and the files' row-group table), read until the byte target is reached. The stride is not an equal spacing: how many groups are needed is only known after reading them, and this stride keeps any number of groups spread over the whole corpus (on the 14-file FineWeb-Edu `sample/10BT` set, the first 220 of 9,673 row groups fall in every file, 27 to 92 groups apart). `--dataset-revision REV` is recorded as given.
 - Without `--data-files` the tokenizer reads the head of the Hub stream in order. That sample is head-biased: it only sees the start of the dataset, in whatever order the dataset is stored (FineWeb-Edu is stored in crawl-dump blocks).

@@ -1,0 +1,649 @@
+# Training `zero-core-1b-gqa`: Stage 1 pre-training
+
+This document records how the Stage 1 pre-training run of `zero-core-1b-gqa` is configured, how it is
+measured, and what has been observed so far. The model itself is specified in
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+**Snapshot date: 2026-12-10 (about 09:30 UTC).** The run is in progress. Every token count, loss, cost
+and weight statistic below is a point-in-time value and will change. Values quoted "as of 2026-12-10"
+come from the run directory's logs (`metrics.jsonl`, `cloud_relay/cloud_status.json`,
+`cloud_relay/cloud_metrics.jsonl`, `neural_map/snapshots/`) and from the chart tables in
+[`docs/media/`](media/). The run directory is outside the repository; it is referred to as
+`$ORRERY_RUN_DIR`.
+
+Measured and inferred statements are kept apart: a sentence that interprets a measurement says so.
+
+---
+
+## 0. At a glance
+
+| Item | Value |
+|---|---|
+| Model | `zero-core-1b-gqa`, 968,973,331 parameters, dense |
+| Objective | next-token cross-entropy on packed 2,048-token rows, intra-document mask |
+| Corpus | `orrery-multilang-code-v1`: 25 languages, 5,049,792,350 training tokens (≈4.32 B distinct; small languages upsampled up to 4×) |
+| Stage 1 token target | 15.0 B tokens (pre-decay milestone 12.75 B = 85 %) |
+| Optimisers | Muon (NorMuon, Turbo-4 Newton-Schulz) on hidden matrices; AdamW on the rest |
+| Schedule | warmup-stable-decay (WSD), linear decay over the final 15 % |
+| Precision | bf16 autocast, OCP FP8 matmuls, stochastic-rounding bf16 weights, fp32 optimiser state; FP8 switched to BF16 for the final 15 % |
+| Hardware, phase A | 2 local 16 GB GPUs (NVIDIA + AMD) under asynchronous DiLoCo; the run continues from the step-12,600 state (2.224 B tokens) |
+| Hardware, phase B | HF Cloud Relay: one rented NVIDIA RTX PRO 6000 Blackwell 96 GB, resuming the same run |
+| Progress as of 2026-12-10 09:29 UTC | 2,726,166,528 global tokens (18.2 % of 15 B) |
+| Latest held-out val_bpb | 0.725 bits/byte (local slice, step 12,500, 2.21 B tokens); 0.733 bits/byte (cloud slice, 2.80 B tokens, latest in the chart data). The two slices are not comparable (§6.3) |
+
+> **In plain words.** The model is being taught to predict the next piece of source code, one piece at a
+> time, from about 5 billion pieces of code in 25 languages (about 4.3 billion of them distinct), read
+> about three times over (15 billion pieces in total). Two home GPUs did the first 2.2 billion; a rented cloud GPU is continuing the same run.
+> It is about one fifth of the way through. The quality score (bits per byte, lower is better) has
+> fallen from 4.92 at the start to about 0.7.
+
+---
+
+## 1. Data and tokenizer
+
+### 1.1 Corpus
+
+| Property | Value |
+|---|---|
+| Dataset name / format | `orrery-multilang-code-v1` / `orrery-file-sep-v1`, uint16 token shards |
+| Shard set | `pretrain_shards_ml_v4` (outside the repository) |
+| Document format | `<\|file_sep\|>{path}\n{code}<eos>`; FIM rate 0.0 in Stage 1 |
+| Training tokens | 5,049,792,350 written to the shards, ≈4.32 B of them distinct: 18 of 25 languages have an effective repeat > 1 (up to 4×), while python, c, cpp, javascript, shell, java and csharp are sub-sampled. 5,678,920 training documents counting repeats (4,962,051 distinct documents available before sampling) |
+| Validation split | 2,001,146 tokens in 1,744 documents, repository-disjoint from training |
+| Mixing | temperature sampling with $\alpha = 0.5$, per-language repeat cap 4.0×, seed 1337, global document shuffle |
+| Epochs | `--allow-epochs`: 15 B target / 5.05 B shard tokens ≈ 3 passes over the shards, so a language capped at 4× is seen ≈ 12× over Stage 1 |
+
+A decontamination proof file exists for this shard set; its contents were not re-checked for this
+document. Older manifests in the repository describe earlier corpora and must not be used for this run:
+`orrery-zero/factory/PRETRAIN-CORPUS-MANIFEST.json` (a 57.8 M-token corpus) and
+`orrery-zero/tokenizer/TOKENIZER-V2-MANIFEST.json` (self-declared stale).
+
+### 1.2 Per-language mix
+
+Planned sampling weight and the training tokens actually written (from the shard manifest,
+`mix.per_language`, field `actual_train_tokens`). `batch`, `cmake` and `dockerfile` reached the 4× repeat
+cap (effective repeat 3.99-4.00); python (0.61×), c and cpp (0.67×) use only part of what was available.
+
+| Language | Weight | Train tokens | Language | Weight | Train tokens |
+|---|---:|---:|---|---:|---:|
+| python | 8.95 % | 454.3 M | sql | 3.61 % | 183.7 M |
+| cpp | 7.28 % | 370.1 M | powershell | 3.54 % | 179.7 M |
+| csharp | 6.65 % | 338.0 M | php | 2.98 % | 151.5 M |
+| c | 6.64 % | 337.6 M | css | 2.82 % | 143.1 M |
+| javascript | 6.31 % | 320.7 M | ruby | 2.66 % | 135.0 M |
+| java | 6.30 % | 319.9 M | kotlin | 2.66 % | 134.9 M |
+| typescript | 5.55 % | 282.3 M | yaml | 2.23 % | 113.3 M |
+| shell | 5.08 % | 258.1 M | lua | 1.88 % | 95.4 M |
+| rust | 4.70 % | 238.9 M | makefile | 1.85 % | 93.8 M |
+| html | 4.68 % | 237.6 M | json | 1.84 % | 93.2 M |
+| go | 4.67 % | 237.1 M | cmake | 1.08 % | 43.0 M |
+| markdown | 4.21 % | 213.9 M | batch | 0.93 % | 40.1 M |
+| | | | dockerfile | 0.92 % | 34.6 M |
+
+### 1.3 Tokenizer `tok32k_ml_v2`
+
+- Byte-level BPE, vocabulary 32,768 = 40 special tokens (ids 0-39) + 256 byte symbols + 32,472 merges.
+- `tokenizer.json` SHA-256 `4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba`.
+- Special ids: 0 `<pad>`, 1 `<bos>`, 2 `<eos>`, 3 `<unk>`, 4 `<|im_start|>`, 5 `<|im_end|>`,
+  6 `<|system|>`, 7 `<|user|>`, 8 `<|assistant|>`, 9 `<|tool|>`, 10 `<|fim_prefix|>`,
+  11 `<|fim_suffix|>`, 12 `<|fim_middle|>`, 13 `<|fim_pad|>`, 14 `<|repo_name|>`, 15 `<|file_sep|>`,
+  16 `<tool_call>`, 17 `</tool_call>`, 18 `<tool_response>`, 19 `</tool_response>`, 20 `<think>`,
+  21 `</think>`, 22-39 `<|reserved_0|>`..`<|reserved_17|>`. The source of truth for the chat format is
+  `orrery/formats.py` ([RUNTIME-FORMAT.md](../orrery/docs/RUNTIME-FORMAT.md)).
+- Pre-training shards contain only ids 2 and 15 below 40; chat, tool and think tokens appear only in
+  later-stage data. Their embedding rows are therefore essentially untrained in Stage 1. The Stage 2
+  plan passes `--reinit-control-rows`, which re-initialises rows 4, 5, 14 and 16-21 (`<|im_start|>`,
+  `<|im_end|>`, `<|repo_name|>`, tool-call and think markers; `orrery/train_lm.py`). The separate
+  `CONTROL_ROW_IDS` in `orrery/posttrain_code.py` omits 14.
+- The exported `tokenizer.json` has a post-processor that prepends `<bos>` (id 1), a token the model
+  never saw in Stage 1. Prompts for this checkpoint should be encoded with `add_special_tokens=False`.
+  A restamped variant without the automatic `<bos>` (`tok32k_ml_v2r1`) exists; the live run uses
+  `tok32k_ml_v2`.
+- Compression on the local validation slice: 6,324,029 UTF-8 bytes / 1,999,919 tokens
+  = **3.162 bytes per token**.
+
+> **In plain words.** The training text is real source code from 25 languages, with Python, C++, C#, C,
+> JavaScript and Java the largest shares. Small languages are sampled more often than their raw size
+> would suggest: within the prepared data a file is repeated at most four times, and because the whole
+> data set is read about three times, the most-repeated files are seen about twelve times. The tokenizer splits text into 32,768
+> possible pieces; on average one piece covers about 3.2 characters (bytes) of code. A few
+> "control" tokens for chat and tool use exist in the vocabulary but are not used until later stages.
+
+---
+
+## 2. Optimisers
+
+Implemented in `orrery/muon.py` (`HybridMuonAdamW.from_model`). The parameter split is
+tabulated in [ARCHITECTURE.md §4.1](ARCHITECTURE.md#41-parameter-split-by-optimiser): 901,775,360
+parameters on Muon, 67,197,971 on AdamW.
+
+**Muon** (all 2-D hidden matrices: q, k, v, o, gate, up, down):
+
+- learning rate $10^{-3}$ (`--muon-lr`), momentum 0.95 with Nesterov, decoupled weight decay 0.05
+  ($W \leftarrow W(1 - \eta\,\mathrm{wd})$, `HybridMuonAdamW._step_muon_group`);
+- the momentum is orthogonalised by a Newton-Schulz iteration; `--muon-ns-mode turbo4` uses the
+  "Turbo-Muon AOL-preconditioned 4-step" variant (5 requested steps, 4 effective; `HybridMuonAdamW._ns_single`) on the
+  coordinator and in the cloud, the standard 5-step iteration on the AMD worker;
+- update scale $0.2\sqrt{\max(\text{rows}, \text{cols})}$ (`_step_muon_group`);
+- `--normuon --normuon-beta2 0.95`: per-neuron second-moment normalisation of the orthogonalised
+  update (`normuon_normalize_`).
+
+**AdamW** (embedding, all RMSNorm/QK-norm gains, the 19 value-residual scalars): learning rate
+$6 \times 10^{-4}$, $\beta = (0.9, 0.95)$, $\epsilon = 10^{-8}$, weight decay 0.0 for all of these tensors.
+
+**Other settings:** gradient-norm clip 1.0; `--mu-centering` (subtract the mean embedding row after
+every step); `--nonfinite-policy skip` (skip a step with a non-finite loss or gradient, at most 8 in a
+row); optimiser state in fp32; z-loss off.
+
+> **In plain words.** An optimiser decides how to nudge each number after every batch. Muon treats each
+> weight matrix as a whole and makes its update "balanced" across directions, which tends to spread
+> learning evenly. AdamW, the long-standing default, handles the token table and the small knobs.
+> Weight decay slowly pulls weights toward zero so they do not grow without need.
+
+---
+
+## 3. Schedule, batch size and precision
+
+### 3.1 Learning-rate schedule (WSD)
+
+`LRSchedule` (`orrery/train_lm.py`) returns a multiplier $m(t)$ on both base learning rates.
+With warmup length $W$, total $T$ and decay fraction $f$, the flat phase ends at $S = T - fT$:
+
+$$
+m(t) = \begin{cases}
+\min\!\big(1,\ (t + u)/W\big) & t < W \\
+1 & W \le t < S \\
+1 - \dfrac{t - S}{T - S} & S \le t \le T
+\end{cases}
+$$
+
+($u$ is the size of one update in the schedule's position unit, e.g. 131,072 tokens per step in the local run; the WSD floor is 0.)
+
+| Setting | Local DiLoCo phase | HF Cloud Relay phase |
+|---|---|---|
+| Warmup | 500 steps = 65,536,000 tokens | 20 steps |
+| Total $T$ | 15,000,000,000 tokens (end step 114,441) | 6,000,000,000 tokens |
+| Decay fraction $f$ | 0.15, so the flat phase ends at 12.75 B | 0.0 (no decay) |
+| Observed multiplier | 1.0 (stable phase) | 1.0 (flat) |
+
+The cloud relay resumes the model weights with its own schedule configuration. How its 6 B horizon is
+reconciled with the planned 15 B decay is not established in the run records; the decay phase has not
+started in either phase.
+
+### 3.2 Batch size
+
+| Phase | Composition | Tokens per optimiser step |
+|---|---|---:|
+| Local, per worker step | batch 2 × gradient accumulation 32 × 2,048 | 131,072 |
+| HF Cloud Relay | batch 32 × accumulation 4 × 2,048 | 262,144 |
+
+Global tokens in the local phase count both DiLoCo workers. After the hand-off the dashboard's "global
+step" is a label, $12{,}600 + \text{cloud step}$; a cloud step holds twice as many tokens as a local
+step, so steps are not a uniform token axis. All charts below use tokens.
+
+### 3.3 Precision
+
+- bf16 autocast for activations; optimiser state fp32.
+- `--ocp-fp8-linear --ocp-fp8-recipe tensorwise`: eligible 2-D hidden `Linear` layers run their matrix
+  multiplications in OCP FP8 (e4m3fn forward, e5m2 backward, per-tensor scales) via
+  `torch._scaled_mm`, on NVIDIA Blackwell (sm_120) and AMD RDNA4 (gfx1200) (flag help in `build_arg_parser`).
+- `--sr-bf16-weights`: those weights are stored in bf16 and updated with unbiased stochastic rounding;
+  norms, QK-norm, $\lambda$, embeddings, the output head and the cross-entropy stay fp32
+  (flag help of `--sr-bf16-weights`).
+- `--fp8-decay-to-bf16-frac 0.15`: the local configuration switches the FP8 linears back to BF16 for the
+  final 15 % of the schedule (flag help of `--fp8-decay-to-bf16-frac`). The cloud relay does not pass this flag (it has
+  no decay phase).
+
+Other performance flags: `--compile --compile-mode blocks`, `--fused-projections`,
+`--combine-step-stats`, `--attn-backend cudnn`, `--intra-doc-backend flex`, `--doc-shuffle`. Measured
+throughput for each step of this configuration is in
+[SPEEDUP-AND-HF-PLAYBOOK.md](SPEEDUP-AND-HF-PLAYBOOK.md).
+
+> **In plain words.** The learning rate ramps up briefly, stays flat for most of training, then falls to
+> zero over the last 15 %; that final fall typically gives a further drop in loss, and it has not
+> started yet. To fit and run fast on consumer GPUs, most multiplications use 8-bit floating-point
+> numbers, and the stored weights use 16-bit numbers that are rounded randomly (but without bias) so
+> that tiny updates are not lost. The last 15 % is planned in 16-bit for accuracy.
+
+---
+
+## 4. Local phase: two-GPU asynchronous DiLoCo
+
+DiLoCo trains one model on several machines that synchronise rarely: each worker takes many local
+optimiser steps, then the workers exchange the *change* in their weights (a pseudo-gradient) and an
+outer optimiser applies the averaged change. Orrery's implementation ("Asymmetric DiLoCo v2.1") is in
+`orrery/sparseloco.py`; settings come from the run directory's launcher scripts.
+
+| Item | Coordinator (rank 0) | Worker (rank 1) |
+|---|---|---|
+| GPU (per launcher header) | NVIDIA RTX 5070 Ti 16 GB, CUDA | AMD RX 9060 XT 16 GB, ROCm gfx1200 |
+| Throughput (approx.) | ~14,850 tokens/s | ~6,056 tokens/s |
+| Shard split | `--worker-weights 0.70,0.30`: disjoint shard split | |
+| Token share per sync round (observed) | ≈ 75 % (merge weight 0.746) | ≈ 25 % |
+| Newton-Schulz mode | `turbo4` | `standard` |
+| Evaluation | every 500 steps | none (`--eval-every 0`) |
+
+- Synchronisation every 50 coordinator inner steps (`--sync-every 50`), asynchronous pull
+  (`--diloco-async-pull`, `--diloco-lead-mult 0.75`, wait for the worker up to 300 s).
+- Outer optimiser: Nesterov momentum, outer learning rate 0.85, momentum 0.65
+  (`--diloco-outer-lr`, `--diloco-outer-momentum` defaults, "MuLoCo default").
+- Wire format: push `dense_int4`, pull `int4_g64` (4-bit quantised deltas); ~515 MB each way per sync.
+- Link: private 2.5 GbE between the two machines, authenticated with a pre-shared key file.
+- Supervision: `orrery.supervise_train --min-free-gb 20 --max-restarts 12`; save every
+  60 min, keep the last 2, milestone every 20,000 steps.
+- Planned net rate: ~19.3-19.8 k tokens/s, i.e. 12.75 B tokens in ~7.5 days and 15.0 B in ~9.1 days.
+
+Last recorded sync (2026-12-10 06:02 UTC, sync version 254; 267 sync events in the log): coordinator 50 steps /
+6,553,600 tokens, worker 17 steps / 2,228,224 tokens, phase `stable`, 2,241,855,488 global tokens.
+The local log holds 1,362 train, 25 eval, 38 save, 8 run-start (restarts/resumes) and 1 abort events.
+
+**Status:** the local run trained on to coordinator step 12,720 (last train event 2026-12-10 06:05 UTC)
+and was then paused. The cloud relay resumed from the step-12,600 state (2,224,160,768 global tokens),
+so ≈17.7 M tokens of local training after that state were not carried forward. The plan is to resume
+local DiLoCo after the relay, toward 12.75 B and 15.0 B tokens.
+
+> **In plain words.** Two different home GPUs (one NVIDIA, one AMD) train copies of the same model and
+> compare notes every 50 steps instead of after every step, because a home network is too slow to
+> share every update. The faster card does about three quarters of the reading. When they compare notes they send a
+> compressed (4-bit) summary of what changed, about half a gigabyte each way.
+
+---
+
+## 5. HF Cloud Relay
+
+### 5.1 What it is
+
+The HF Cloud Relay continues **the same run** on a rented Hugging Face Jobs GPU while the local GPUs are
+paused. It is a chain of time-boxed jobs ("bursts"). Each burst:
+
+1. resumes from a remote pointer `latest.json` plus `state/step_XXXXXX/training_state.pt` in a private
+   Hugging Face model repository, after verifying the state's SHA-256 and a `run_fingerprint` (preset,
+   optimiser, learning rates, schedule, batch, sequence length, seed, data family);
+2. trains for at most 348 minutes;
+3. uploads the training state first and commits the pointer last, so an interrupted upload never
+   publishes a pointer to an incomplete state (`_upload_training_state_snapshot` in
+   `orrery-zero/hf_cloud/orrery_cloud_train.py`).
+
+The first cloud state was initialised from the local hand-off export (step 12,600). The cloud job uses
+the same preset with the intra-document mask (`--intra-doc-backend=flex`; every cloud evaluation
+reports `val_packed_doc_mask: True`) and the value residual (the $\lambda$ scalars differ between the
+2.224 B hand-off export and both cloud-trained snapshots, whose weights are at ≈2.26 B and ≈2.44 B
+tokens; see §8). Its trainer flags match the local
+performance flags (FP8, SR-bf16, NorMuon, Turbo-4, mu-centering).
+
+**Data in the cloud.** The relay reads a staged, decontaminated data family `pretrain_v4_fim`
+(360 shards, 2,426,391,156 training tokens, 1,806,060 validation tokens), not the full 5.05 B
+local corpus; with `--allow-epochs` it wraps. The Stage 2 runbook (run directory) lists this family
+with "FIM 10..12 at runtime", which we read as: the FIM sentinels (ids 10-12) are written by the data
+loader at training time when a FIM rate is set, not stored in the shards. The relay sets no
+`--fim-rate` (default 0.0), so on that reading Stage 1 cloud training applies no FIM. Exactly how the family's documents relate to the local corpus is not established in the
+records used here.
+
+### 5.2 Why, and what it costs
+
+| Quantity | Value (as of 2026-12-10) |
+|---|---|
+| GPU flavour | `rtx-pro-6000`: NVIDIA RTX PRO 6000 Blackwell, 96 GB |
+| Price | USD 2.75 per hour |
+| Throughput | ~50.5-50.9 k tokens/s (session 50,509 tokens/s; recent 50,778.5 tokens/s) |
+| Tokens per dollar | ~66.5 M |
+| Hard cumulative cap | USD 49.80 |
+| Burst plan | burst 1 (sanity, USD 1.8334) + bursts 2-4 at ≤ 348 min ≈ USD 15.95 each = USD 49.6834 |
+| Expected relay end | ~5.36 B global tokens after burst 4 |
+
+The relay runs at about 2.6× the planned local net rate for a fixed, capped cash cost.
+
+**Live status at 2026-12-10 09:29:45 UTC:** burst 2 running (157.4 of 348 minutes), cloud step 1,915,
+502,005,760 cloud tokens, 2,726,166,528 global tokens, estimated spend USD 9.05 of USD 49.80 (USD 1.8334
+for burst 1 plus a running estimate for burst 2, not a billed figure), latest remote checkpoint at cloud
+step 1,866. Bursts 3 and 4 had not been submitted.
+
+### 5.3 Tools
+
+- `orrery-zero/ops/stage1_cloud_relay.py` (in the repository): a dry-run-by-default launcher and
+  fail-closed burst supervisor (`--execute`, `--end-burst N`, `--budget-cap-usd`, default 49.80;
+  `--flavor`, default `rtx-pro-6000`; batch 32 × 4 × 2,048). It writes
+  `$ORRERY_RUN_DIR/cloud_relay/active_relay.json` for the viewers.
+- The live chain was driven by two scripts kept in the run directory, not in the repository
+  (`launch_cloud_burst.py`, `chain_relay_bursts.py`). They stop on a non-completed job, zero step
+  progress or a repeated API error, and check a spend ledger (also outside the repository) before each
+  burst.
+- `orrery-zero/ops/dashboard/hf_cloud_bridge.py` polls the job read-only and writes
+  `cloud_status.json`, `cloud_metrics.jsonl` and a scrubbed log tail into `$ORRERY_RUN_DIR/cloud_relay/`.
+- `orrery-zero/ops/relay_watch.py` prints one line per relay event ([VIEWERS.md §3](VIEWERS.md#3-relay_watchpy)).
+- Setup, preflight and calibration of HF Jobs: [orrery-zero/hf_cloud/SETUP.md](../orrery-zero/hf_cloud/SETUP.md).
+
+> **In plain words.** Instead of waiting for the home GPUs, the run was handed to one large rented GPU
+> that is about two and a half times faster, with a hard spending limit of USD 49.80. It works in shifts
+> of under six hours. At the end of each shift it saves its progress to a private online store, and the
+> next shift checks that the saved file is intact and belongs to this exact run before continuing.
+
+---
+
+## 6. Evaluation methodology
+
+### 6.1 Validation loss
+
+`evaluate_val` (`orrery/train_lm.py`) computes pure next-token cross-entropy (no auxiliary
+terms) as a token-weighted mean over all scored targets of the validation slice, with the same
+intra-document mask as training (`val_packed_doc_mask: true`). Perplexity is reported as
+$\exp(\min(20, \text{loss}))$.
+
+### 6.2 Bits per byte (val_bpb)
+
+Loss per token depends on the tokenizer; bits per byte does not, which makes it the primary metric:
+
+$$
+\text{val\_bpb} = \frac{\sum_t \text{NLL}_t}{N_{\text{bytes}} \ln 2}
+= \frac{\text{val\_loss}}{\ln 2 \cdot (N_{\text{bytes}} / N_{\text{tokens}})}
+$$
+
+where $\text{NLL}_t$ is the negative log-likelihood (nats) of target token $t$ and $N_{\text{bytes}}$ is
+the total UTF-8 byte length of the scored target tokens (special tokens count 0 bytes). Code:
+`bpb()` in `orrery/bpb.py`, the per-id byte table `build_byte_length_table` checked by
+`check_byte_length_table` (same module), and `evaluate_val`. If the byte table cannot be built,
+`val_bpb` is disabled and `val_bpb_unavailable` is logged.
+
+A model that guesses uniformly over 32,768 tokens has loss $\ln 32768 \approx 10.40$ nats; the first
+local evaluation (step 0) measured 10.7876 nats = 4.92 bits/byte.
+
+### 6.3 Two validation slices, not comparable
+
+| Slice | Source | Size | Bytes per token | Cadence |
+|---|---|---|---:|---|
+| Local | first 1,999,919 scored tokens (245 batches) of the v4 `val` shard | 2,001,146 tokens in the shard | 3.162 | every 500 coordinator steps |
+| Cloud | `val.bin` of the staged `pretrain_v4_fim` family | 1,806,060 tokens | ≈ 3.071 (derived: $1.6051 / (0.75405 \ln 2)$) | every 200 cloud steps |
+
+The slices contain different documents and compress differently, so a local value and a cloud value
+differ for reasons other than model quality. **Compare only within one slice.** The charts use separate
+colours for this reason.
+
+### 6.4 Noise
+
+Single evaluations fluctuate. Apart from the two largest outliers, successive values move by up to
+~0.27 nats in loss (≈0.12 bits/byte). Upward spikes recorded so far (from
+[validation_bpb.csv](media/validation_bpb.csv) and the cloud log):
+
+| Slice | Tokens | Step label | val_bpb | Change from previous eval |
+|---|---:|---:|---:|---|
+| local | 0.33 B | 2,000 | 1.024 | +0.119 bits/byte (≈ +0.26 nats) |
+| local | 1.75 B | 10,000 | 0.842 | +0.122 bits/byte (≈ +0.27 nats) |
+| local | 2.12 B | 12,000 | 1.014 | +0.288 bits/byte (+0.63 nats; loss 2.2217) |
+| cloud | 2.33 B | 13,000 | 0.939 | +0.168 bits/byte (+0.36 nats; loss 1.9987) |
+| cloud | 2.75 B | 14,600 | 0.836 | +0.082 bits/byte (+0.17 nats; loss 1.7797) |
+
+Each spike was followed by a lower value at the next evaluation. Trends should be read
+over several evaluations, not from one point. Training
+loss is logged per step on different data in the two phases and is noisier still.
+
+The Neural Map snapshots are not evaluations of their checkpoint. Local snapshots copy
+`val_loss`/`val_bpb` from the nearest evaluation at or before the snapshot step (+10 steps tolerance;
+`lookup_step_telemetry` in `orrery-zero/ops/neural_map/extractor.py`), so neighbouring snapshots often
+repeat a value. Cloud snapshots pulled before a 2026-12-10 fix carry the evaluation that was current at
+pull time (e.g. `hf_step_0013426`, cloud step 826, carries the cloud-step-1,000 evaluation); pulls after
+the fix use the evaluation at or before the checkpoint's own step (ledger: "Known issues" in
+[orrery-zero/ops/README.md](../orrery-zero/ops/README.md)).
+
+> **In plain words.** Bits per byte asks: "if the model were used to compress this held-out code, how
+> many bits would each character cost?" Fewer bits means better prediction. The home run and the cloud
+> run are scored on two different held-out samples, like two different exams, so their scores cannot
+> be compared with each other. Any single score can jump around; look at the trend.
+
+---
+
+## 7. Results so far (as of 2026-12-10)
+
+### 7.1 Training loss
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/training_loss_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="media/training_loss_light.svg">
+  <img alt="Training loss against tokens trained. The rolling median falls steeply in the first few hundred million tokens and then slowly, to about 1.3 nats per token by the 2.22 billion-token hand-off to the cloud relay; the cloud segment continues at a similar level, around 1.25." src="media/training_loss_light.svg" width="880">
+</picture>
+
+Table view: [training_loss.csv](media/training_loss.csv) (1,264 local and 2,354 cloud points, up to 2.84 B tokens; columns
+`source`, `tokens`, `train_ce_loss`). Local tokens are interpolated between DiLoCo sync records.
+
+Windowed medians of the logged training loss (derived from the CSV above; nats per token):
+
+| Token window | Phase | Points | Median | 10th-90th percentile |
+|---|---|---:|---:|---|
+| 0.45-0.55 B | local | 58 | 1.589 | 1.408-1.774 |
+| 0.95-1.05 B | local | 58 | 1.439 | 1.158-1.605 |
+| 1.45-1.55 B | local | 53 | 1.378 | 1.077-1.492 |
+| 1.95-2.05 B | local | 53 | 1.349 | 1.177-1.436 |
+| 2.12-2.23 B | local | 61 | 1.328 | 1.072-1.482 |
+| 2.50-2.85 B | cloud | 1,302 | 1.249 | 1.076-1.371 |
+
+The local and cloud phases train on different data (§5.1), so a level change across the hand-off is
+not by itself evidence of a change in model quality.
+
+### 7.2 Held-out bits per byte
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/validation_bpb_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="media/validation_bpb_light.svg">
+  <img alt="Held-out bits per byte against tokens trained, local slice in one colour and cloud slice in another. The local slice falls from 1.70 at 0.08 billion tokens to 0.725 at 2.21 billion with one outlier near 1.01; the cloud slice ranges between 0.70 and 0.94 from 2.28 to 2.80 billion tokens, with a spike to 0.836 at 2.75 billion and a latest value of 0.733." src="media/validation_bpb_light.svg" width="880">
+</picture>
+
+Table view: [validation_bpb.csv](media/validation_bpb.csv) (25 local and 11 cloud rows; the step-0 evaluation is not in the table).
+
+| Slice | Tokens | Step label | val_loss (nats) | val_bpb |
+|---|---:|---:|---:|---:|
+| local | 0 | 0 | 10.7876 | 4.92 |
+| local | 0.08 B | 500 | | 1.696 |
+| local | 1.93 B | 11,000 | 1.5398 | 0.7025 |
+| local | 2.03 B | 11,500 | 1.5902 | 0.7255 |
+| local | 2.12 B | 12,000 | 2.2217 | 1.0136 (outlier) |
+| local | 2.21 B | 12,500 | 1.5881 | 0.7246 (hand-off eval) |
+| cloud | 2.28 B | 12,800 | 1.6411 | 0.77095 |
+| cloud | 2.33 B | 13,000 | 1.9987 | 0.93894 (spike) |
+| cloud | 2.59 B | 14,000 | 1.4878 | 0.69893 |
+| cloud | 2.64 B | 14,200 | 1.508 | 0.70846 |
+| cloud | 2.70 B | 14,400 | 1.6051 | 0.75405 |
+| cloud | 2.75 B | 14,600 | 1.7797 | 0.83607 (spike) |
+| cloud | 2.80 B | 14,800 | 1.5598 | 0.73279 (latest in the chart data) |
+
+Reading (inferred): on the local slice val_bpb fell by a factor of about 2.3 between 0.08 B and 2.2 B
+tokens and was still drifting down slowly in the stable phase. On the cloud slice the eleven values so
+far (0.70-0.94) show no clear trend beyond the noise band. The learning-rate decay, which typically produces a further
+drop, has not begun.
+
+> **In plain words.** Both curves go down quickly at first and then flatten, which is the normal shape
+> for language-model training. The cloud scores bounce around within a band; eleven points over about
+> 0.5 billion tokens are too few, and too noisy, to say whether they are still improving.
+
+---
+
+## 8. Weight-space findings
+
+Source: the 29 Neural Map snapshots in `$ORRERY_RUN_DIR/neural_map/snapshots/`, summarised in
+[layer_dynamics.csv](media/layer_dynamics.csv) by `orrery-zero/ops/readme_media/make_charts.py` (28
+columns: the local `pt_step_0012600` state duplicates the step-12,600 hand-off export and is dropped).
+
+**Token labels of the two cloud snapshots.** They were pulled before a 2026-12-10 fix and carry token
+counts from the remote pointer, which ran ahead of the weights. `hf_step_0013426` is labelled
+2,457,731,072 tokens ("2.46 B") but its weights are cloud step 826, i.e. 2,440,691,712 tokens (≈2.44 B);
+`hf_step_0012742` is labelled 2.31 B but is cloud step 142, i.e. 2,261,385,216 tokens (≈2.26 B). The
+tables below keep the labels, marked "2.46 B\*", because the CSV and the viewer use them (ledger:
+"Known issues" in [orrery-zero/ops/README.md](../orrery-zero/ops/README.md)). Statistic definitions are in
+[VIEWERS.md §2.5](VIEWERS.md#25-what-the-numbers-mean).
+
+**Caveat that applies to this whole section:** these are statistics of the weights, computed without
+running the model on any input. They describe how parameters are shaped, not what the model does with a
+prompt. A behavioural claim needs activation measurements on real inputs.
+
+### 8.1 No sign of dead or frozen units
+
+At the latest snapshot (2.46 B\*). Its plasticity Δ is measured against its delta-baseline snapshot,
+the one that was newest when it was extracted: the 2.224 B hand-off export (+234 M tokens by label,
+≈+217 M by cloud step). Each snapshot records its own baseline (`delta_baseline_id`).
+
+- 0 of 112,640 MLP neurons have energy below 25 % of their layer's median ("dead" heuristic), and 0 %
+  have relative change $|\Delta| < 10^{-4}$ against that baseline ("frozen" heuristic).
+- Mean neuron energy per layer is 4.3-6.1; from L3 upward the 1st and 99th percentiles lie within about
+  ±20 % of the mean.
+- Gate/up cosine has mean $|\bar c| \le 0.006$ in every layer: gate and up rows are not redundant copies.
+- Relative plasticity (Δ, against the same 2.224 B baseline) is similar in all layers (0.19-0.22),
+  consistent with Muon's orthogonalised updates spreading change evenly (an interpretation).
+- Mean neuron energy rose from 2.06 (0.12 B tokens) to 5.76 (2.46 B\*), flattening after ~1.5 B; the mean
+  final-RMSNorm gain fell from 0.858 to 0.446.
+- No discontinuity appears in any per-layer statistic at the local-to-cloud hand-off (2.224 B tokens).
+
+### 8.2 Trend 1: query-head effective rank is narrowing in L11-L14
+
+Effective rank of each query head's $W_Q$ slice (participation ratio, maximum 128), averaged over the
+16 heads of a layer:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/qhead_rank_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="media/qhead_rank_light.svg">
+  <img alt="Heat map of mean query-head effective rank by layer (rows) and snapshot (columns, 28). Layer 0 stays near 115 to 119 and layers 3 to 10 near 95 to 112; layers 11 to 14 darken steadily, layer 13 most, to a mean of about 58 at the latest snapshot; layers 15 to 19 and layers 1 and 2 decline more moderately." src="media/qhead_rank_light.svg" width="880">
+</picture>
+
+Table view: [layer_dynamics.csv](media/layer_dynamics.csv) (column `mean_q_head_effective_rank`).
+
+| Tokens | L10 | L11 | L12 | L13 | L14 | Narrowest single head |
+|---|---:|---:|---:|---:|---:|---|
+| 0.12 B | 108.7 | 109.1 | 109.2 | 110.3 | 110.2 | 91.3 (L2) |
+| 0.99 B | 110.9 | 102.4 | 97.5 | 85.6 | 104.5 | 57.5 (L2) |
+| 1.54 B | 109.0 | 92.5 | 86.2 | 68.0 | 92.9 | 53.1 (L13) |
+| 2.03 B | 106.8 | 85.6 | 79.4 | 61.6 | 85.9 | 47.1 (L13) |
+| 2.46 B\* | 104.9 | 81.6 | 75.3 | 58.0 | 81.8 | 43.7 (L13, head 15) |
+
+\* Labelled 2.46 B; weights at ≈2.44 B (see above).
+
+Other layers, first snapshot → latest (2.46 B\*), from [layer_dynamics.csv](media/layer_dynamics.csv):
+L0 stays at ≈115-119; L1 108.0 → 82.7 and L2 102.5 → 88.0 (both fell early); L3-L10 stay at
+≈95-112; L15 110.2 → 89.9, L16 111.2 → 91.1, L17 111.9 → 95.6, L18 112.0 → 100.5, L19 112.1 → 100.6.
+The narrowing is therefore strongest in L11-L14 but also present, more weakly, in L15-L19. In L13 it
+has recently proceeded at about 1 rank unit per 100 M tokens (68.0 at 1.54 B, 58.0 at 2.46 B\*) and has
+not plateaued. Interpretation (hedged): narrowing is partly expected specialisation; the weights
+alone cannot show whether these heads are becoming positional or "attention-sink" heads. That requires
+an activation probe on real prompts.
+
+### 8.3 Trend 2: value-residual $\lambda$ has gone negative in upper layers
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/value_lambda_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="media/value_lambda_light.svg">
+  <img alt="Heat map of the value-residual mixing weight lambda by layer (rows 1 to 19) and snapshot (columns, 28), on a diverging scale from minus 2 to plus 1. Layers 4 to 11 sit near plus 0.81 to 0.96; layer 13 and layers 15 to 19 turn increasingly negative over training, reaching about minus 0.83 to minus 1.76." src="media/value_lambda_light.svg" width="880">
+</picture>
+
+Table view: [layer_dynamics.csv](media/layer_dynamics.csv) (column `value_lambda`). The table below
+shows $1 - \lambda$, the weight on layer 0's values ("value_resid_gain" in the extractor); $\lambda$
+starts at 0.5 everywhere, i.e. $1 - \lambda = 0.5$.
+
+| Tokens | L12 | L13 | L15 | L17 | L19 |
+|---|---:|---:|---:|---:|---:|
+| 0.12 B | 0.83 | 0.88 | 0.92 | 0.98 | 0.93 |
+| 0.99 B | 0.72 | 1.17 | 1.06 | 2.12 | 1.85 |
+| 2.03 B | 0.68 | 1.78 | 1.71 | 2.69 | 2.54 |
+| 2.46 B\* | 0.67 | 1.83 | 1.81 | 2.74 | 2.63 |
+
+Latest (2.46 B\*) $1 - \lambda$ for every layer: L1 0.358, L2 0.358, L3 0.385, L4 0.186, L5 0.169, L6 0.096,
+L7 0.156, L8 0.126, L9 0.073, L10 0.043, L11 0.149, L12 0.667, L13 1.834, L14 0.802, L15 1.808,
+L16 2.261, L17 2.740, L18 2.764, L19 2.631.
+
+So layers L4-L11 rely mostly on their own values ($\lambda \approx 0.81$-$0.96$), while L13 and
+L15-L19 have $\lambda \approx -0.83$ to $-1.76$: they add about 1.8-2.8 times layer 0's values and
+subtract a fraction of their own. The growth is flattening (L17: 2.12 at 1 B tokens, 2.74 at 2.46 B\*).
+Loss keeps improving, so this is not by itself an instability. Whether to bound $\lambda$ (clamp or
+sigmoid) in a future run is a design choice, not a defect established here.
+
+> **In plain words.** Looking only at the stored numbers: no part of the network has gone dead or stopped
+> learning. Two slow trends stand out. In layers 11-14 some attention heads are using fewer independent
+> directions over time (they may be specialising, but the weights alone cannot say at what). And the
+> upper layers have learned to lean heavily on the first layer's content by turning their mixing dial
+> below zero. Neither trend has hurt the loss so far.
+
+---
+
+## 9. Qualitative sample behaviour
+
+A 12-prompt suite was run on 2026-12-10 on the hand-off export `1b-stage-2.25B-relay` (step 12,600,
+2.224 B tokens) on the CPU, with the faithful PyTorch model including the value residual: 10 prompts
+with greedy decoding and 2 sampled at temperature 0.6, at most 96 new tokens each. The full transcript
+is [prompt_suite_2.25B.json](media/prompt_suite_2.25B.json). Observations (no scores):
+
+- **Form.** Completions stay in the prompt's language and are well indented and formatted (Python,
+  Rust, C++, Bash, JavaScript, SQL, JSON). The JSON continuation (`package.json`-style fields) is
+  plausible as written.
+- **Correctness.** Every algorithmic completion is wrong: `fibonacci` (greedy and sampled), `is_prime`
+  (returns `n % 2 == 0`), `Stack.pop`, `binary_search` (a linear scan returning `usize` where
+  `Option<usize>` is declared) and `clamp`.
+- **Repetition.** All 10 greedy completions run to the 96-token limit. Six of them repeat: a growing
+  chain of terms (`fibonacci`), copies of the whole function (`is_prime_2`, `binary_search2`, `clamp`),
+  a column list (`telephone2` … `telephone8` in SQL), and a repeated line (`await wait(500);`).
+- **Sampling.** Of the two sampled completions, the `fibonacci` one ended with `<eos>` after 15 tokens;
+  the single-character prompt `2` repeated a pattern (`3x3x3, …`) to the token limit.
+- **English.** The one English prompt ("The quick brown fox") was continued as JavaScript test code.
+
+These are 12 samples, not a measurement.
+
+This is a **pre-training checkpoint, not an instruction-tuned assistant**. Coding quality (for example
+pass rates on held-out programming tasks) has **not been measured** for `zero-core-1b-gqa`; none of the
+coding results in [EVALUATION.md](../EVALUATION.md) apply to it.
+
+> **In plain words.** The model already writes code that looks like code in the right language, but in
+> these samples it never did the right thing, and with the simplest decoding it tends to repeat itself. It has not yet been taught to follow instructions or hold a conversation; that comes in later
+> stages.
+
+---
+
+## 10. Limitations
+
+- **Single run, single seed, in progress.** No repeat runs; every number is from one trajectory and will
+  change.
+- **Two non-comparable validation slices** (§6.3), and noisy single evaluations (§6.4).
+- **Data differs between phases.** The cloud relay trains on a 2.43 B-token staged family rather than
+  the 5.05 B-token local corpus; the effect on the final model is not measured.
+- **Schedule reconciliation is open.** The cloud relay runs a flat schedule with a 6 B horizon; the
+  15 B decay plan applies to the local configuration (§3.1).
+- **No capability measurements** for this model yet (§9).
+- **Weight statistics are not behaviour** (§8).
+- **Hardware and throughput figures for the local machines** come from launcher-script headers and the
+  playbook, not from measurements repeated for this document.
+- **Untrained control tokens.** Chat/tool/think token embeddings receive essentially no training signal
+  in Stage 1.
+
+---
+
+## 11. After Stage 1 (planned, not executed)
+
+Everything in this section is **planned**. The scripts are dry runs kept in the run directory (not in
+the repository); USD 0 has been spent on them.
+
+| Stage | Plan |
+|---|---|
+| 1 (current) | 15.0 B tokens (12.75 B pre-decay), sequence 2,048, local 2-GPU DiLoCo + cloud relay |
+| 2: 4K anneal | Forks from the 12.75 B pre-decay Stage 1 checkpoint (so the planned total is 12.75 B + ~5.5 B ≈ 18.25 B tokens; the Stage 1 decay to 15 B is not on this path). HF Jobs `rtx-pro-6000`, USD 100 cap (~36.4 h, ~5.5 B tokens est.); recipe `d1-stage2-4k` (`TRAIN_RECIPES` in `orrery_cloud_train.py`): sequence 4,096, RoPE $\theta$ 50,000, re-initialised control rows, Muon lr $6 \times 10^{-4}$, AdamW lr $3 \times 10^{-4}$, warmup 100. Mix: `pretrain_v4_fim` 0.32, `opencode_instruct` 0.26, `tool_chat_test` 0.16, `repo_4k_fim` 0.14, `math_prose_anneal` 0.12 (3.89 B unique tokens; 24 decontamination suites) |
+| 2.5: 8K tail (optional) | `d1-stage2-8k-tail`: sequence 8,192, RoPE $\theta$ 150,000, gradient checkpointing, Muon lr $2 \times 10^{-4}$, AdamW lr $10^{-4}$, warmup 50, ~500 M tokens, cosine (`TRAIN_RECIPES` in `orrery_cloud_train.py`) |
+| 3A: SFT polish | local, sequence 4,096, ~120 M tokens |
+| 3B: preference tuning (DPO) | `orrery/posttrain_preferences.py`, 400 steps, lr $5 \times 10^{-6}$, $\beta = 0.1$, 3,083 train / 162 validation pairs |
+| 3C: RFT consolidation | `orrery-zero/factory/stage3c_rft_consolidate.py`; only samples that pass execution gates (exit 0, ≥ 1 test executed, 0 failed, non-empty change, no secrets, decontaminated) |
+| 3D: MTP draft head | `orrery-zero/ladder/train_mtp_head_posthoc.py`, frozen trunk (SHA-256-verified), 25 M tokens |
+| 3E: quantisation gate | llama-imatrix calibration, Q8_0 / Q6_K / Q4_K_M, `orrery-zero/eval/quant_release_gate.py` |
+| 3F: experimental | `UpdateAwareDeltaCell` CPU verification ([UPDATE-AWARE-REASONING.md](UPDATE-AWARE-REASONING.md)) |
+
+The Stage 2/3 runbook is kept in the run directory, not in the repository.
+
+> **In plain words.** After this first, longest phase, the plan is a shorter phase on longer files and
+> on instruction-style data, then several small "finishing" phases that teach conversation, prefer
+> better answers, and package the model in smaller file formats. None of these has been run yet.
+
+---
+
+## 12. Reproducing and checking
+
+- Trainer help: `python -m orrery.train_lm --help`; the full flag reference is
+  [orrery/README.md](../orrery/README.md).
+- Measured throughput ladder and copy-paste recipes (single GPU, AMD worker, two-GPU DiLoCo, ZeroGPU,
+  HF Jobs): [SPEEDUP-AND-HF-PLAYBOOK.md](SPEEDUP-AND-HF-PLAYBOOK.md).
+- A single-GPU fallback recipe exists at
+  [orrery-zero/train/RECIPE-1B-SINGLE-GPU.md](../orrery-zero/train/RECIPE-1B-SINGLE-GPU.md). It predates
+  the live recipe (no FP8, SR-bf16, Turbo-4 or DiLoCo) and is kept as a historical reference.
+- CPU test suite: `python -m pytest -q orrery/tests tests` after `pip install -r requirements-test.txt`;
+  set `CUDA_VISIBLE_DEVICES=-1` and `HIP_VISIBLE_DEVICES=-1` to keep GPUs untouched.
+- Earlier research notes ([docs/research/](research/README.md)) are a historical snapshot that predates
+  this model, the value residual, intra-document masking, FP8/SR-bf16, DiLoCo v2.1 and the relay.
