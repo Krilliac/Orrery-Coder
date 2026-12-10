@@ -1,0 +1,1919 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Orrery 1B — 3D Live Neural Map</title>
+<script>window.__ORRERY_CSRF__ = "__ORRERY_CSRF_TOKEN__";</script>
+<style>
+  :root {
+    --bg: #040711;
+    --panel: rgba(8, 13, 26, 0.80);
+    --panel-strong: rgba(10, 16, 32, 0.92);
+    --border: rgba(110, 175, 255, 0.18);
+    --border-hi: rgba(96, 210, 255, 0.45);
+    --text: #e6eefc;
+    --muted: #8aa0c6;
+    --cyan: #38e8ff;
+    --gold: #ffbe44;
+    --magenta: #f45bff;
+    --green: #3ee89c;
+    --red: #ff5b7c;
+    --violet: #9d7dff;
+    --mono: 'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace;
+    --sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(ellipse at 50% 45%, #0b1429 0%, #050814 55%, #02040a 100%);
+    color: var(--text); font-family: var(--sans); font-size: 12px;
+    user-select: none;
+  }
+  #canvas-wrap { position: fixed; inset: 0; z-index: 1; }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  /* Glass Panels */
+  .glass {
+    background: var(--panel);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+  .hud-hidden .hud-el { opacity: 0; pointer-events: none; transform: scale(0.98); }
+  .hud-el { transition: opacity 0.25s ease, transform 0.25s ease; }
+
+  /* Top Telemetry Bar */
+  #topbar {
+    position: fixed; top: 12px; left: 12px; right: 12px; z-index: 20;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 9px 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 240px; }
+  .brand-orb {
+    width: 11px; height: 11px; border-radius: 50%;
+    background: var(--cyan);
+    box-shadow: 0 0 12px var(--cyan), 0 0 24px rgba(56, 232, 255, 0.5);
+    animation: pulse-orb 2.2s infinite ease-in-out;
+  }
+  @keyframes pulse-orb { 0%,100% { transform: scale(0.9); opacity: 0.85; } 50% { transform: scale(1.25); opacity: 1; } }
+  .brand-title { font-weight: 700; font-size: 13px; letter-spacing: 0.04em; color: #f4f8ff; }
+  .brand-sub { font-size: 10px; color: var(--muted); font-family: var(--mono); }
+
+  .metrics-strip { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: center; }
+  .metric-pill {
+    display: flex; flex-direction: column; gap: 1px;
+    padding: 2px 9px; border-left: 1px solid rgba(120, 175, 255, 0.16);
+  }
+  .metric-pill:first-child { border-left: none; }
+  .m-label { font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+  .m-val { font-family: var(--mono); font-size: 12px; font-weight: 600; color: #f2f7ff; }
+  .m-val.cyan { color: var(--cyan); }
+  .m-val.green { color: var(--green); }
+  .m-val.gold { color: var(--gold); }
+  .m-val.magenta { color: var(--magenta); }
+
+  .top-actions { display: flex; align-items: center; gap: 7px; }
+  .btn {
+    background: rgba(24, 38, 68, 0.72); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px;
+    transition: all 0.15s ease;
+  }
+  .btn:hover { border-color: var(--border-hi); background: rgba(34, 56, 98, 0.85); color: #fff; }
+  .btn.active { background: rgba(56, 232, 255, 0.18); border-color: var(--cyan); color: var(--cyan); }
+  .btn.gold-btn { border-color: rgba(255, 190, 68, 0.45); color: var(--gold); }
+  .btn.gold-btn:hover { background: rgba(255, 190, 68, 0.18); }
+
+  /* Left Control Panel */
+  #left-dock {
+    position: fixed; top: 68px; left: 12px; bottom: 86px; width: 268px; z-index: 15;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .dock-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    font-weight: 700; font-size: 11px; letter-spacing: 0.07em; text-transform: uppercase; color: var(--cyan);
+  }
+  .dock-body { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 12px; }
+  .dock-body::-webkit-scrollbar { width: 5px; }
+  .dock-body::-webkit-scrollbar-thumb { background: rgba(120, 175, 255, 0.25); border-radius: 3px; }
+
+  .sec-title {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--muted); margin-bottom: 6px; font-weight: 700;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .lens-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .lens-btn {
+    padding: 7px 8px; border-radius: 8px; border: 1px solid var(--border);
+    background: rgba(18, 28, 52, 0.6); color: var(--muted); cursor: pointer;
+    text-align: left; transition: all 0.15s;
+  }
+  .lens-btn .lt { font-size: 11px; font-weight: 700; color: var(--text); display: block; }
+  .lens-btn .ls { font-size: 9px; font-family: var(--mono); opacity: 0.85; }
+  .lens-btn.active { border-color: var(--cyan); background: rgba(56, 232, 255, 0.15); }
+  .lens-btn.active .lt { color: var(--cyan); }
+
+  .toggle-list { display: flex; flex-direction: column; gap: 5px; }
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 6px; border-radius: 6px; cursor: pointer;
+  }
+  .toggle-row:hover { background: rgba(255,255,255,0.04); }
+  .toggle-row label { cursor: pointer; display: flex; align-items: center; gap: 7px; font-size: 11px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .toggle-row input[type="checkbox"] { accent-color: var(--cyan); width: 14px; height: 14px; cursor: pointer; }
+
+  .slider-row { display: flex; flex-direction: column; gap: 6px; }
+  .slider-row .sr-head { display: flex; justify-content: space-between; align-items: center; font-size: 10px; color: var(--muted); line-height: 1.2; }
+  .slider-row .sr-val { font-family: var(--mono); color: var(--cyan); }
+  input[type="range"] {
+    -webkit-appearance: none; appearance: none;
+    width: 100%; height: 18px; margin: 0; background: transparent; cursor: pointer;
+  }
+  input[type="range"]::-webkit-slider-runnable-track {
+    height: 4px; border-radius: 3px; background: rgba(110, 175, 255, 0.22);
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 13px; height: 13px; border-radius: 50%; margin-top: -4.5px;
+    background: var(--cyan); border: 2px solid #081224;
+    box-shadow: 0 0 8px rgba(56, 232, 255, 0.55);
+  }
+  input[type="range"]::-moz-range-track {
+    height: 4px; border-radius: 3px; background: rgba(110, 175, 255, 0.22);
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 13px; height: 13px; border-radius: 50%;
+    background: var(--cyan); border: 2px solid #081224;
+  }
+  .dual-range {
+    position: relative; width: 100%; height: 20px; display: flex; align-items: center;
+  }
+  .dual-range-track {
+    position: absolute; left: 0; right: 0; height: 4px; border-radius: 3px;
+    background: rgba(110, 175, 255, 0.22); pointer-events: none;
+  }
+  .dual-range-fill {
+    position: absolute; height: 4px; border-radius: 3px;
+    background: linear-gradient(90deg, var(--cyan), var(--violet)); pointer-events: none;
+  }
+  .dual-range input[type="range"] {
+    position: absolute; left: 0; top: 0; width: 100%; height: 20px; margin: 0;
+    background: transparent; pointer-events: none;
+  }
+  .dual-range input[type="range"]::-webkit-slider-runnable-track { background: transparent; }
+  .dual-range input[type="range"]::-webkit-slider-thumb { pointer-events: auto; position: relative; z-index: 2; }
+  .dual-range input[type="range"]::-moz-range-track { background: transparent; }
+  .dual-range input[type="range"]::-moz-range-thumb { pointer-events: auto; position: relative; z-index: 2; }
+
+  .cam-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .legend-bar {
+    height: 8px; border-radius: 4px; margin: 4px 0 3px;
+    border: 1px solid rgba(255,255,255,0.12);
+  }
+  .legend-labels { display: flex; justify-content: space-between; font-size: 9px; font-family: var(--mono); color: var(--muted); }
+
+  /* Right Inspector Panel */
+  #right-dock {
+    position: fixed; top: 68px; right: 12px; bottom: 86px; width: 312px; z-index: 15;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .kv-card {
+    background: rgba(16, 25, 48, 0.72); border: 1px solid rgba(110, 175, 255, 0.14);
+    border-radius: 8px; padding: 7px 8px;
+  }
+  .kv-card .k { font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kv-card .v { font-family: var(--mono); font-size: 13px; font-weight: 700; margin-top: 2px; }
+
+  .circuit-list { display: flex; flex-direction: column; gap: 4px; }
+  .circuit-item {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 5px 7px; border-radius: 7px; background: rgba(18, 28, 54, 0.65);
+    border: 1px solid rgba(110, 175, 255, 0.12); cursor: pointer; font-family: var(--mono); font-size: 10px;
+    transition: border-color 0.12s;
+  }
+  .circuit-item:hover { border-color: var(--cyan); background: rgba(34, 58, 102, 0.7); }
+  .badge {
+    font-size: 9px; padding: 1px 5px; border-radius: 4px; font-weight: 700;
+  }
+  .b-Q { background: rgba(56, 232, 255, 0.18); color: var(--cyan); }
+  .b-K { background: rgba(255, 190, 68, 0.18); color: var(--gold); }
+  .b-V { background: rgba(244, 91, 255, 0.18); color: var(--magenta); }
+  .b-Q2 { background: rgba(62, 232, 156, 0.18); color: var(--green); }
+
+  .mini-chart {
+    width: 100%; height: 68px; background: rgba(8, 14, 30, 0.72);
+    border: 1px solid rgba(110, 175, 255, 0.14); border-radius: 8px; padding: 4px;
+  }
+  .vlam-bars {
+    display: flex; align-items: flex-end; gap: 2px; height: 62px; padding: 6px 5px 2px;
+    background: rgba(8, 14, 30, 0.72); border: 1px solid rgba(110, 175, 255, 0.14); border-radius: 8px;
+  }
+  .vlam-bar {
+    flex: 1; border-radius: 2px 2px 0 0; min-height: 3px; cursor: pointer;
+    transition: opacity 0.12s, transform 0.12s;
+  }
+  .vlam-bar:hover { opacity: 1 !important; transform: scaleY(1.06); }
+
+  /* Bottom Timeline Scrubber */
+  #timeline-bar {
+    position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 20;
+    padding: 10px 16px; display: flex; align-items: center; gap: 14px;
+  }
+  .tl-pills { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow-x: auto; }
+  .tl-pill {
+    padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: rgba(16, 26, 50, 0.75); color: var(--muted); cursor: pointer;
+    font-family: var(--mono); font-size: 11px; white-space: nowrap; transition: all 0.15s;
+  }
+  .tl-pill:hover { border-color: var(--border-hi); color: #fff; }
+  .tl-pill.active {
+    background: linear-gradient(135deg, rgba(56, 232, 255, 0.24), rgba(157, 125, 255, 0.22));
+    border-color: var(--cyan); color: #fff; box-shadow: 0 0 14px rgba(56, 232, 255, 0.22);
+  }
+  .tl-scrub-wrap { flex: 1; display: flex; flex-direction: column; gap: 6px; min-width: 180px; padding: 0 2px; }
+  .tl-meta { display: flex; justify-content: space-between; gap: 10px; font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.25; }
+
+  /* Hover Tooltip */
+  #tooltip {
+    position: fixed; z-index: 30; pointer-events: none; display: none;
+    padding: 8px 10px; max-width: 260px; font-family: var(--mono); font-size: 10px; line-height: 1.45;
+  }
+  #tooltip .tt-title { font-weight: 700; color: var(--cyan); font-size: 11px; margin-bottom: 3px; }
+
+  /* Floating Shockwave Toast */
+  #toast {
+    position: fixed; top: 72px; left: 50%; transform: translateX(-50%); z-index: 25;
+    padding: 7px 14px; font-family: var(--mono); font-size: 11px; color: var(--green);
+    border-color: rgba(62, 232, 156, 0.45); opacity: 0; pointer-events: none; transition: opacity 0.35s;
+  }
+  #toast.show { opacity: 1; }
+
+  /* Loading overlay */
+  #loader {
+    position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 12px;
+    background: rgba(4, 7, 17, 0.94); transition: opacity 0.4s ease;
+  }
+  #loader.done { opacity: 0; pointer-events: none; }
+  .spinner {
+    width: 42px; height: 42px; border-radius: 50%;
+    border: 3px solid rgba(56, 232, 255, 0.16); border-top-color: var(--cyan);
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Collapsed docks */
+  .dock-collapsed { height: 38px !important; bottom: auto !important; }
+  .dock-collapsed .dock-body { display: none; }
+  #hud-restore {
+    position: fixed; top: 12px; right: 12px; z-index: 40; display: none;
+  }
+  .hud-hidden #hud-restore { display: inline-flex; }
+</style>
+</head>
+<body>
+
+<div id="canvas-wrap"></div>
+
+<div id="loader">
+  <div class="spinner"></div>
+  <div style="font-weight:700;letter-spacing:0.06em;font-size:14px;">ORRERY 1B · 3D LIVE NEURAL MAP</div>
+  <div id="loader-msg" style="font-family:var(--mono);font-size:11px;color:var(--muted);">Loading real weight tensors (112,640 MLP neurons · 400 GQA heads · real circuits)...</div>
+</div>
+
+<button id="hud-restore" class="btn glass" onclick="toggleHUD()">Show HUD (H)</button>
+
+<div id="toast" class="glass">⚡ DiLoCo Dual-GPU Weight Merge Sync</div>
+
+<!-- Top Bar -->
+<header id="topbar" class="glass hud-el">
+  <div class="brand">
+    <div class="brand-orb" id="live-orb"></div>
+    <div>
+      <div class="brand-title">ORRERY 1B · NEURAL CATHEDRAL</div>
+      <div class="brand-sub" id="arch-sub">zero-core-1b-gqa · 969M params · 20L · 112,640 SwiGLU · 320Q/80KV</div>
+    </div>
+  </div>
+  <div class="metrics-strip">
+    <div class="metric-pill"><span class="m-label">Committed</span><span class="m-val cyan" id="m-tokens">—</span></div>
+    <div class="metric-pill"><span class="m-label">Step / Speed</span><span class="m-val green" id="m-speed">—</span></div>
+    <div class="metric-pill"><span class="m-label" id="m-loss-lbl">Live Loss / Val BPB</span><span class="m-val gold" id="m-loss">—</span></div>
+    <div class="metric-pill"><span class="m-label" id="m-diloco-lbl">DiLoCo 2-GPU</span><span class="m-val magenta" id="m-diloco">—</span></div>
+    <div class="metric-pill"><span class="m-label" id="m-gpu-lbl">Main 5070 Ti</span><span class="m-val" id="m-gpu">—</span></div>
+  </div>
+  <div class="top-actions">
+    <button class="btn gold-btn" id="btn-sync-wave" title="Replay Dual-GPU DiLoCo Merge Shockwave">⚡ Sync Wave</button>
+    <button class="btn" id="btn-rescan" title="Scan disk for newly saved hourly checkpoints">↻ Rescan</button>
+    <button class="btn" onclick="toggleHUD()" title="Toggle Cinema Mode (H)">HUD</button>
+  </div>
+</header>
+
+<!-- Left Control Dock -->
+<aside id="left-dock" class="glass hud-el">
+  <div class="dock-head">
+    <span>Neural Lenses &amp; Layers</span>
+    <button class="btn" style="padding:2px 6px;font-size:10px;" onclick="toggleDock('left-dock')">—</button>
+  </div>
+  <div class="dock-body">
+    <div>
+      <div class="sec-title"><span>Color Lens (Real Weights)</span></div>
+      <div class="lens-grid">
+        <button class="lens-btn active" data-lens="0"><span class="lt">Plasticity ΔW</span><span class="ls">Weight velocity</span></button>
+        <button class="lens-btn" data-lens="1"><span class="lt">Energy ‖W‖</span><span class="ls">SwiGLU norm</span></button>
+        <button class="lens-btn" data-lens="2"><span class="lt">Gate·Up Cos</span><span class="ls">Specialization</span></button>
+        <button class="lens-btn" data-lens="3"><span class="lt">Layer Depth</span><span class="ls">L0 → L19</span></button>
+      </div>
+      <div class="legend-bar" id="legend-bar"></div>
+      <div class="legend-labels"><span id="leg-lo">Settled / Low</span><span id="leg-mid">Mid</span><span id="leg-hi">Actively Forming</span></div>
+    </div>
+
+    <div>
+      <div class="sec-title"><span>Anatomy Visibility</span></div>
+      <div class="toggle-list">
+        <div class="toggle-row"><label><input type="checkbox" id="chk-neurons" checked><span class="dot" style="background:var(--cyan)"></span>112,640 SwiGLU Neurons</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-heads" checked><span class="dot" style="background:var(--gold)"></span>400 GQA Heads (320Q+80KV)</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-gqa" checked><span class="dot" style="background:#749dff"></span>GQA Head Fan Arcs</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-circuits" checked><span class="dot" style="background:var(--green)"></span>Inter-Layer Circuits (Q/K/V)</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-vresid" checked><span class="dot" style="background:var(--magenta)"></span>Value-Residual Core (1−λ)</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-embed" checked><span class="dot" style="background:#8ce7ff"></span>3D Token Embeddings Base</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-pulses" checked><span class="dot" style="background:#fff08a"></span>Live Signal Photons</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-forming-only"><span class="dot" style="background:var(--red)"></span>Growing Circuits Only (Δ&gt;0)</label></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-title"><span>Signal &amp; Circuit Filters</span></div>
+      <div class="slider-row">
+        <div class="sr-head"><span>Circuit Top-% Cutoff</span><span class="sr-val" id="val-circ-pct">35%</span></div>
+        <input type="range" id="rng-circ" min="5" max="100" value="35" step="5" />
+      </div>
+      <div class="slider-row" style="margin-top:7px;">
+        <div class="sr-head"><span>Neuron Brightness</span><span class="sr-val" id="val-n-alpha">0.7×</span></div>
+        <input type="range" id="rng-alpha" min="0.2" max="2.2" value="0.7" step="0.1" />
+      </div>
+      <div class="slider-row" style="margin-top:8px;">
+        <div class="sr-head"><span>Layer Window</span><span class="sr-val" id="val-lrange">L0 – L19</span></div>
+        <div class="dual-range" id="lwin-dual">
+          <div class="dual-range-track"></div>
+          <div class="dual-range-fill" id="lwin-fill" style="left:0%;width:100%;"></div>
+          <input type="range" id="rng-lmin" min="0" max="19" value="0" step="1" aria-label="Min layer" />
+          <input type="range" id="rng-lmax" min="0" max="19" value="19" step="1" aria-label="Max layer" />
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-title"><span>Camera Presets</span></div>
+      <div class="cam-grid">
+        <button class="btn" onclick="setCamPreset('overview')">Cathedral</button>
+        <button class="btn" onclick="setCamPreset('core')">Inside Core</button>
+        <button class="btn" onclick="setCamPreset('top')">Top Mandala</button>
+        <button class="btn" onclick="setCamPreset('embed')">Embeddings</button>
+        <button class="btn" id="btn-orbit" onclick="toggleAutoOrbit()" style="grid-column:span 2;justify-content:center;">⟳ Auto-Orbit: ON</button>
+      </div>
+    </div>
+  </div>
+</aside>
+
+<!-- Right Inspector Dock -->
+<aside id="right-dock" class="glass hud-el">
+  <div class="dock-head">
+    <span id="insp-header">Global Neural Telemetry</span>
+    <div style="display:flex;gap:4px;">
+      <button class="btn" id="btn-clear-sel" style="padding:2px 6px;font-size:10px;display:none;" onclick="clearSelection()">Reset</button>
+      <button class="btn" style="padding:2px 6px;font-size:10px;" onclick="toggleDock('right-dock')">—</button>
+    </div>
+  </div>
+  <div class="dock-body" id="insp-body">
+    <!-- Dynamic inspector content -->
+  </div>
+</aside>
+
+<!-- Bottom Timeline Scrubber -->
+<footer id="timeline-bar" class="glass hud-el">
+  <button class="btn" id="btn-play" title="Play smooth weight evolution across checkpoints">▶ Morph</button>
+  <div class="tl-pills" id="tl-pills"></div>
+  <div class="tl-scrub-wrap">
+    <div class="tl-meta">
+      <span id="tl-cur-label">Loading checkpoints...</span>
+      <span id="tl-delta-label">Click any Head or Layer Ring to inspect real circuits</span>
+    </div>
+    <input type="range" id="tl-scrub" min="0" max="1000" value="1000" step="1" />
+  </div>
+</footer>
+
+<div id="tooltip" class="glass"></div>
+
+<script type="module">
+import * as THREE from '/vendor/three.module.min.js';
+import { OrbitControls } from '/vendor/OrbitControls.js';
+
+// =========================================================================
+// Architecture Constants (Orrery 1B zero-core-1b-gqa)
+// =========================================================================
+const NUM_LAYERS = 20;
+const INTERMEDIATE = 5632;
+const TOTAL_NEURONS = NUM_LAYERS * INTERMEDIATE; // 112,640 real SwiGLU neurons
+const NUM_Q = 16;
+const NUM_KV = 4;
+const LAYER_Y0 = -22.0;
+const LAYER_DY = 2.85;
+const KV_RADIUS = 5.0;
+const Q_RADIUS = 10.2;
+const MLP_R_MIN = 14.2;
+const MLP_R_MAX = 27.5;
+const EMBED_Y = -25.5;
+
+const layerY = (l) => LAYER_Y0 + l * LAYER_DY;
+const kvPos = (l, kv) => {
+  const a = (kv / NUM_KV) * Math.PI * 2 + l * 0.08;
+  return new THREE.Vector3(Math.cos(a) * KV_RADIUS, layerY(l), Math.sin(a) * KV_RADIUS);
+};
+const qPos = (l, h) => {
+  const a = (h / NUM_Q) * Math.PI * 2 + l * 0.08;
+  return new THREE.Vector3(Math.cos(a) * Q_RADIUS, layerY(l), Math.sin(a) * Q_RADIUS);
+};
+
+// =========================================================================
+// Application State
+// =========================================================================
+const state = {
+  index: [],           // snapshot index metadata
+  cacheJson: new Map(),// id -> full json
+  cacheBin: new Map(), // id -> Float32Array(TOTAL_NEURONS * 4)
+  scrubT: 1.0,         // [0 .. N-1] continuous timeline position
+  idxA: 0,
+  idxB: 0,
+  morph: 0,
+  playing: false,
+  playSpeed: 0.16,
+  lens: 0,             // 0=delta, 1=energy, 2=cos, 3=depth
+  circPct: 35,
+  formingOnly: false,
+  lMin: 0,
+  lMax: 19,
+  neuronAlpha: 0.7,
+  autoOrbit: true,
+  selected: null,      // null | { kind: 'Q'|'KV'|'LAYER', layer, head? }
+  live: null,
+  lastDilocoVersion: null,
+  shockY: -999,
+  shockStrength: 0,
+  shockTime: -10,
+  circCurves: [],      // active rendered circuit specs for signal photons
+};
+
+// =========================================================================
+// Three.js Scene Setup
+// =========================================================================
+const wrap = document.getElementById('canvas-wrap');
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+wrap.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x040711, 0.0052);
+
+const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.5, 450);
+camera.position.set(54, 18, 64);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.target.set(0, 4.5, 0);
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.42;
+controls.minDistance = 8;
+controls.maxDistance = 175;
+
+// Subtle lighting for faceted attention heads
+scene.add(new THREE.AmbientLight(0x88b0ff, 0.65));
+const dirLight1 = new THREE.DirectionalLight(0x66e6ff, 1.3);
+dirLight1.position.set(40, 60, 40);
+scene.add(dirLight1);
+const dirLight2 = new THREE.DirectionalLight(0xff77ee, 0.9);
+dirLight2.position.set(-45, -20, -35);
+scene.add(dirLight2);
+
+// Procedural soft circular glow texture so WebGL Points render as crisp circles (never hard squares!)
+function createCircleSprite() {
+  const cv = document.createElement('canvas');
+  cv.width = 64; cv.height = 64;
+  const ctx = cv.getContext('2d');
+  const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+  grad.addColorStop(0.35, 'rgba(255,255,255,0.75)');
+  grad.addColorStop(0.75, 'rgba(255,255,255,0.18)');
+  grad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.needsUpdate = true;
+  return tex;
+}
+const circleSpriteTex = createCircleSprite();
+
+// Starfield dust for spatial depth (soft circular sprites kept outside near camera frustum)
+{
+  const starGeo = new THREE.BufferGeometry();
+  const N = 1200;
+  const pos = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) {
+    const r = 125 + Math.random() * 145;
+    const th = Math.random() * Math.PI * 2;
+    const ph = Math.acos(2 * Math.random() - 1);
+    pos[i * 3] = r * Math.sin(ph) * Math.cos(th);
+    pos[i * 3 + 1] = r * Math.cos(ph);
+    pos[i * 3 + 2] = r * Math.sin(ph) * Math.sin(th);
+  }
+  starGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const starMat = new THREE.PointsMaterial({
+    color: 0x5c7ec8, size: 1.0, map: circleSpriteTex, alphaTest: 0.01,
+    transparent: true, opacity: 0.28, depthWrite: false
+  });
+  scene.add(new THREE.Points(starGeo, starMat));
+}
+
+// =========================================================================
+// Architectural Layer Rings (L0..L19)
+// =========================================================================
+const ringsGroup = new THREE.Group();
+scene.add(ringsGroup);
+const ringMeshes = [];
+for (let l = 0; l < NUM_LAYERS; l++) {
+  const y = layerY(l);
+  const g1 = new THREE.RingGeometry(Q_RADIUS - 0.05, Q_RADIUS + 0.05, 96);
+  g1.rotateX(-Math.PI / 2);
+  const m1 = new THREE.MeshBasicMaterial({
+    color: 0x2f5da8, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false
+  });
+  const mesh1 = new THREE.Mesh(g1, m1);
+  mesh1.position.y = y;
+  mesh1.userData = { kind: 'LAYER', layer: l };
+  ringsGroup.add(mesh1);
+  ringMeshes.push(mesh1);
+
+  const g2 = new THREE.RingGeometry(MLP_R_MAX + 0.1, MLP_R_MAX + 0.2, 96);
+  g2.rotateX(-Math.PI / 2);
+  const m2 = new THREE.MeshBasicMaterial({
+    color: 0x1f3a6d, transparent: true, opacity: 0.14, side: THREE.DoubleSide, depthWrite: false
+  });
+  const mesh2 = new THREE.Mesh(g2, m2);
+  mesh2.position.y = y;
+  ringsGroup.add(mesh2);
+}
+
+// =========================================================================
+// 112,640 REAL SwiGLU MLP Neurons — Custom GPU Morphing Shader
+// =========================================================================
+const neuronGeo = new THREE.BufferGeometry();
+{
+  const dummyPos = new Float32Array(TOTAL_NEURONS * 3);
+  const metaAttr = new Float32Array(TOTAL_NEURONS * 3); // layer, normIdx(0..1), seedJitter
+  let p = 0;
+  for (let l = 0; l < NUM_LAYERS; l++) {
+    for (let i = 0; i < INTERMEDIATE; i++) {
+      // Deterministic golden-ratio seed per neuron
+      const j = ((i * 2654435761) >>> 0) / 4294967296.0;
+      metaAttr[p * 3] = l;
+      metaAttr[p * 3 + 1] = i / INTERMEDIATE;
+      metaAttr[p * 3 + 2] = j;
+      p++;
+    }
+  }
+  neuronGeo.setAttribute('position', new THREE.BufferAttribute(dummyPos, 3));
+  neuronGeo.setAttribute('aMeta', new THREE.BufferAttribute(metaAttr, 3));
+  neuronGeo.setAttribute('aDataA', new THREE.BufferAttribute(new Float32Array(TOTAL_NEURONS * 4), 4));
+  neuronGeo.setAttribute('aDataB', new THREE.BufferAttribute(new Float32Array(TOTAL_NEURONS * 4), 4));
+  neuronGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 5, 0), 80);
+}
+
+const neuronUniforms = {
+  uTime: { value: 0 },
+  uMorph: { value: 0 },
+  uLens: { value: 0 },
+  uAlpha: { value: 0.7 },
+  uLMin: { value: 0.0 },
+  uLMax: { value: 19.0 },
+  uSelLayer: { value: -1.0 },
+  uPulseSpeed: { value: 1.0 },
+  uGradNorm: { value: 0.25 },
+  uShockY: { value: -999.0 },
+  uShockStr: { value: 0.0 },
+  uEnergyMin: { value: 1.4 },
+  uEnergyMax: { value: 3.0 },
+  uDeltaMin: { value: 0.05 },
+  uDeltaMax: { value: 0.45 },
+};
+
+const neuronMat = new THREE.ShaderMaterial({
+  uniforms: neuronUniforms,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */ `
+    attribute vec3 aMeta;   // x=layer, y=normIdx, z=jitter
+    attribute vec4 aDataA;  // x=energy, y=cos, z=angle, w=delta
+    attribute vec4 aDataB;
+
+    uniform float uTime;
+    uniform float uMorph;
+    uniform float uLens;
+    uniform float uAlpha;
+    uniform float uLMin;
+    uniform float uLMax;
+    uniform float uSelLayer;
+    uniform float uPulseSpeed;
+    uniform float uGradNorm;
+    uniform float uShockY;
+    uniform float uShockStr;
+    uniform float uEnergyMin;
+    uniform float uEnergyMax;
+    uniform float uDeltaMin;
+    uniform float uDeltaMax;
+
+    varying vec3 vColor;
+    varying float vAlpha;
+
+    float lerpAngle(float a, float b, float t) {
+      float diff = mod(b - a + 3.14159265, 6.2831853) - 3.14159265;
+      return a + diff * t;
+    }
+
+    vec3 palettePlasticity(float t) {
+      // Deep royal blue -> electric cyan -> solar gold -> hot magenta
+      vec3 c0 = vec3(0.08, 0.18, 0.48);
+      vec3 c1 = vec3(0.10, 0.78, 1.00);
+      vec3 c2 = vec3(1.00, 0.76, 0.22);
+      vec3 c3 = vec3(1.00, 0.26, 0.82);
+      if (t < 0.35) return mix(c0, c1, t / 0.35);
+      if (t < 0.72) return mix(c1, c2, (t - 0.35) / 0.37);
+      return mix(c2, c3, (t - 0.72) / 0.28);
+    }
+
+    vec3 paletteEnergy(float t) {
+      vec3 c0 = vec3(0.10, 0.14, 0.40);
+      vec3 c1 = vec3(0.26, 0.56, 1.00);
+      vec3 c2 = vec3(0.24, 0.96, 0.80);
+      vec3 c3 = vec3(1.00, 0.94, 0.52);
+      if (t < 0.35) return mix(c0, c1, t / 0.35);
+      if (t < 0.70) return mix(c1, c2, (t - 0.35) / 0.35);
+      return mix(c2, c3, (t - 0.70) / 0.30);
+    }
+
+    vec3 paletteCos(float c) {
+      // c in [-1, 1]: negative = coral/amber gating, zero = indigo, positive = emerald/cyan
+      float u = clamp((c + 0.45) / 0.90, 0.0, 1.0);
+      vec3 neg = vec3(1.00, 0.36, 0.32);
+      vec3 mid = vec3(0.32, 0.30, 0.75);
+      vec3 pos = vec3(0.18, 0.95, 0.78);
+      return u < 0.5 ? mix(neg, mid, u * 2.0) : mix(mid, pos, (u - 0.5) * 2.0);
+    }
+
+    vec3 paletteDepth(float lnorm) {
+      vec3 a = vec3(0.20, 0.88, 1.00);
+      vec3 b = vec3(0.55, 0.44, 1.00);
+      vec3 c = vec3(1.00, 0.58, 0.26);
+      return lnorm < 0.5 ? mix(a, b, lnorm * 2.0) : mix(b, c, (lnorm - 0.5) * 2.0);
+    }
+
+    void main() {
+      float layer = aMeta.x;
+      if (layer < uLMin - 0.1 || layer > uLMax + 0.1) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        gl_PointSize = 0.0;
+        vAlpha = 0.0;
+        return;
+      }
+
+      float energy = mix(aDataA.x, aDataB.x, uMorph);
+      float gcos   = mix(aDataA.y, aDataB.y, uMorph);
+      float ang    = lerpAngle(aDataA.z, aDataB.z, uMorph);
+      float delta  = mix(aDataA.w, aDataB.w, uMorph);
+
+      float eNorm = clamp((energy - uEnergyMin) / max(0.05, uEnergyMax - uEnergyMin), 0.0, 1.0);
+      float dNorm = clamp((delta - uDeltaMin) / max(0.04, uDeltaMax - uDeltaMin), 0.0, 1.0);
+
+      // Radial coordinate driven by real SwiGLU energy + subtle organic spread
+      float rBase = ${MLP_R_MIN.toFixed(2)} + (${(MLP_R_MAX - MLP_R_MIN).toFixed(2)}) * (0.14 + 0.66 * eNorm + 0.20 * aMeta.z);
+      // Tiny angular dispersion around semantic projection angle so neurons form crisp clouds not thin lines
+      float aFinal = ang + (aMeta.z - 0.5) * 0.42 + layer * 0.08;
+
+      float yBase = ${LAYER_Y0.toFixed(2)} + layer * ${LAYER_DY.toFixed(2)};
+      float yJitter = (gcos * 0.75) + (fract(aMeta.y * 97.31) - 0.5) * 0.55;
+      float y = yBase + yJitter;
+
+      // Live training upward wave & DiLoCo dual-GPU sync shockwave
+      float trainWave = 0.5 + 0.5 * sin(y * 0.35 - uTime * (1.8 * uPulseSpeed) + aFinal * 2.0);
+      float shockDist = abs(y - uShockY);
+      float shock = uShockStr * exp(-shockDist * shockDist * 0.08);
+      float r = rBase + shock * 2.1 + trainWave * (0.16 * uGradNorm);
+
+      vec3 pos = vec3(cos(aFinal) * r, y, sin(aFinal) * r);
+      vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+      gl_Position = projectionMatrix * mvPos;
+
+      // Color lens
+      vec3 col;
+      if (uLens < 0.5) col = palettePlasticity(dNorm);
+      else if (uLens < 1.5) col = paletteEnergy(eNorm);
+      else if (uLens < 2.5) col = paletteCos(gcos);
+      else col = paletteDepth(layer / 19.0);
+
+      // Shockwave blends electric emerald + coral highlight
+      vec3 shockCol = mix(vec3(0.24, 1.0, 0.65), vec3(1.0, 0.42, 0.55), 0.5 + 0.5 * sin(aFinal * 2.0));
+      col = mix(col, shockCol, clamp(shock * 0.85, 0.0, 0.85));
+
+      float selBoost = 1.0;
+      if (uSelLayer >= -0.5) {
+        selBoost = abs(layer - uSelLayer) < 0.5 ? 1.55 : 0.22;
+      }
+
+      float intensity = (uLens < 0.5) ? (0.12 + 0.88 * dNorm) : (0.14 + 0.86 * eNorm);
+      float ptSize = (1.35 + 2.95 * intensity + 2.4 * shock) * (115.0 / max(10.0, -mvPos.z));
+      gl_PointSize = clamp(ptSize, 1.0, 9.5);
+
+      vColor = col * (0.72 + 0.35 * trainWave + 0.8 * shock);
+      vAlpha = clamp((0.08 + 0.36 * intensity + 0.32 * shock) * uAlpha * selBoost, 0.012, 0.78);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    varying vec3 vColor;
+    varying float vAlpha;
+    void main() {
+      vec2 uv = gl_PointCoord - vec2(0.5);
+      float d = dot(uv, uv);
+      if (d > 0.25) discard;
+      float core = exp(-d * 18.0);
+      gl_FragColor = vec4(vColor * (0.85 + 0.55 * core), vAlpha * core);
+    }
+  `,
+});
+
+const neuronPoints = new THREE.Points(neuronGeo, neuronMat);
+neuronPoints.frustumCulled = false;
+scene.add(neuronPoints);
+
+// =========================================================================
+// Attention Heads: 320 Q-Heads (InstancedMesh) + 80 KV-Heads (InstancedMesh)
+// =========================================================================
+const qGeo = new THREE.IcosahedronGeometry(0.58, 1);
+const qMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff, roughness: 0.25, metalness: 0.35, emissive: 0x102848, emissiveIntensity: 0.75
+});
+const qMesh = new THREE.InstancedMesh(qGeo, qMat, NUM_LAYERS * NUM_Q);
+qMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+{
+  const _initM = new THREE.Matrix4().makeScale(0.0001, 0.0001, 0.0001);
+  const _initC = new THREE.Color(0x38e8ff);
+  for (let i = 0; i < NUM_LAYERS * NUM_Q; i++) {
+    qMesh.setMatrixAt(i, _initM);
+    qMesh.setColorAt(i, _initC);
+  }
+  qMesh.instanceMatrix.needsUpdate = true;
+  if (qMesh.instanceColor) qMesh.instanceColor.needsUpdate = true;
+}
+scene.add(qMesh);
+
+const kvGeo = new THREE.OctahedronGeometry(0.78, 0);
+const kvMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff, roughness: 0.22, metalness: 0.45, emissive: 0x26124e, emissiveIntensity: 0.85
+});
+const kvMesh = new THREE.InstancedMesh(kvGeo, kvMat, NUM_LAYERS * NUM_KV);
+kvMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+{
+  const _initM = new THREE.Matrix4().makeScale(0.0001, 0.0001, 0.0001);
+  const _initC = new THREE.Color(0x9d7dff);
+  for (let i = 0; i < NUM_LAYERS * NUM_KV; i++) {
+    kvMesh.setMatrixAt(i, _initM);
+    kvMesh.setColorAt(i, _initC);
+  }
+  kvMesh.instanceMatrix.needsUpdate = true;
+  if (kvMesh.instanceColor) kvMesh.instanceColor.needsUpdate = true;
+}
+scene.add(kvMesh);
+
+// Selection highlight halo
+const selHaloGeo = new THREE.RingGeometry(0.95, 1.35, 32);
+const selHaloMat = new THREE.MeshBasicMaterial({
+  color: 0x38e8ff, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthWrite: false
+});
+const selHalo = new THREE.Mesh(selHaloGeo, selHaloMat);
+selHalo.visible = false;
+scene.add(selHalo);
+
+// =========================================================================
+// Dynamic Line Layers: GQA Arcs, Inter-Layer Circuits, Value-Residual Core
+// =========================================================================
+const gqaGroup = new THREE.Group();
+const circuitGroup = new THREE.Group();
+const vresidGroup = new THREE.Group();
+const embedGroup = new THREE.Group();
+scene.add(gqaGroup, circuitGroup, vresidGroup, embedGroup);
+
+// Build static GQA arcs (kv -> its 4 grouped Q heads across all 20 layers)
+const gqaLines = [];
+function buildGQAArcs() {
+  gqaGroup.clear();
+  gqaLines.length = 0;
+  const positions = [];
+  const colors = [];
+  const c = new THREE.Color(0x5588ff);
+  for (let l = 0; l < NUM_LAYERS; l++) {
+    for (let h = 0; h < NUM_Q; h++) {
+      const kv = Math.floor(h / 4);
+      const p0 = kvPos(l, kv);
+      const p1 = qPos(l, h);
+      const mid = p0.clone().lerp(p1, 0.5);
+      mid.y += 0.42;
+      const curve = new THREE.QuadraticBezierCurve3(p0, mid, p1);
+      const pts = curve.getPoints(8);
+      for (let i = 0; i < pts.length - 1; i++) {
+        positions.push(pts[i].x, pts[i].y, pts[i].z, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z);
+        colors.push(c.r, c.g, c.b, c.r * 0.7, c.g * 0.9, c.b);
+      }
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const mat = new THREE.LineBasicMaterial({
+    vertexColors: true, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false
+  });
+  gqaGroup.add(new THREE.LineSegments(geo, mat));
+}
+buildGQAArcs();
+
+// Signal Photons flowing along real active inter-layer circuits
+const MAX_PHOTONS = 900;
+const photonPos = new Float32Array(MAX_PHOTONS * 3);
+const photonCol = new Float32Array(MAX_PHOTONS * 3);
+const photonPhase = new Float32Array(MAX_PHOTONS);
+const photonSpeed = new Float32Array(MAX_PHOTONS);
+for (let i = 0; i < MAX_PHOTONS; i++) {
+  photonPhase[i] = Math.random();
+  photonSpeed[i] = 0.16 + Math.random() * 0.34;
+}
+const photonGeo = new THREE.BufferGeometry();
+photonGeo.setAttribute('position', new THREE.BufferAttribute(photonPos, 3));
+photonGeo.setAttribute('color', new THREE.BufferAttribute(photonCol, 3));
+const photonMat = new THREE.PointsMaterial({
+  size: 2.1, map: circleSpriteTex, alphaTest: 0.01, vertexColors: true, transparent: true, opacity: 0.92,
+  blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true
+});
+const photonPoints = new THREE.Points(photonGeo, photonMat);
+photonPoints.frustumCulled = false;
+scene.add(photonPoints);
+
+// Embedding cloud mesh (rebuilt when snapshot morphs)
+let embedPointsObj = null;
+let embedCurrentData = [];
+
+// =========================================================================
+// Helpers: Half-float decoder (IEEE 754 float16 -> float32)
+// =========================================================================
+function decodeFloat16Buffer(arrayBuffer) {
+  const u16 = new Uint16Array(arrayBuffer);
+  const out = new Float32Array(u16.length);
+  for (let i = 0; i < u16.length; i++) {
+    const h = u16[i];
+    const s = (h & 0x8000) >> 15;
+    const e = (h & 0x7C00) >> 10;
+    const f = h & 0x03FF;
+    let v;
+    if (e === 0) {
+      v = (s ? -1 : 1) * Math.pow(2, -14) * (f / 1024);
+    } else if (e === 0x1F) {
+      v = f ? NaN : (s ? -Infinity : Infinity);
+    } else {
+      v = (s ? -1 : 1) * Math.pow(2, e - 15) * (1 + f / 1024);
+    }
+    out[i] = Number.isFinite(v) ? v : 0;
+  }
+  return out;
+}
+
+function colorForDelta(t) {
+  const c = new THREE.Color();
+  if (t < 0.35) c.setRGB(0.12 + t * 0.4, 0.32 + t * 1.4, 0.85 + t * 0.4);
+  else if (t < 0.72) {
+    const u = (t - 0.35) / 0.37;
+    c.setRGB(0.2 + u * 0.8, 0.85 - u * 0.1, 1.0 - u * 0.75);
+  } else {
+    const u = (t - 0.72) / 0.28;
+    c.setRGB(1.0, 0.75 - u * 0.45, 0.25 + u * 0.65);
+  }
+  return c;
+}
+
+// =========================================================================
+// Data Loading & Snapshot Caching
+// =========================================================================
+async function loadSnapshot(entry) {
+  if (!state.cacheJson.has(entry.id)) {
+    const [jr, br] = await Promise.all([
+      fetch(entry.json_url).then((r) => r.json()),
+      fetch(entry.bin_url).then((r) => r.arrayBuffer()),
+    ]);
+    state.cacheJson.set(entry.id, jr);
+    state.cacheBin.set(entry.id, decodeFloat16Buffer(br));
+  }
+  return {
+    json: state.cacheJson.get(entry.id),
+    bin: state.cacheBin.get(entry.id),
+  };
+}
+
+async function initSnapshots() {
+  const res = await fetch('/api/snapshots').then((r) => r.json());
+  state.index = res.snapshots || [];
+  if (!state.index.length) {
+    document.getElementById('loader-msg').textContent = 'No snapshots found yet — run extractor.py or click Rescan.';
+    return;
+  }
+  // Preload all snapshots (each is ~1.1 MB total -> instant smooth scrubbing across entire training!)
+  for (let i = 0; i < state.index.length; i++) {
+    document.getElementById('loader-msg').textContent =
+      `Loading checkpoint ${i + 1}/${state.index.length} (${state.index[i].label})...`;
+    await loadSnapshot(state.index[i]);
+  }
+  renderTimelinePills();
+  state.scrubT = Math.max(0, state.index.length - 1);
+  document.getElementById('tl-scrub').value = '1000';
+  applyTimelinePosition(state.scrubT, true);
+  document.getElementById('loader').classList.add('done');
+}
+
+function renderTimelinePills() {
+  const box = document.getElementById('tl-pills');
+  box.innerHTML = '';
+  state.index.forEach((entry, i) => {
+    const b = document.createElement('button');
+    b.className = 'tl-pill';
+    b.textContent = entry.label;
+    b.dataset.idx = i;
+    b.title = `${entry.tag} | ${(entry.global_tokens / 1e9).toFixed(3)}B tokens${entry.val_loss ? ' | val_loss ' + entry.val_loss : ''}`;
+    b.onclick = () => {
+      state.playing = false;
+      updatePlayBtn();
+      state.scrubT = i;
+      const denom = Math.max(1, state.index.length - 1);
+      document.getElementById('tl-scrub').value = String(Math.round((i / denom) * 1000));
+      applyTimelinePosition(i, true);
+    };
+    box.appendChild(b);
+  });
+}
+
+// =========================================================================
+// Apply Snapshot State (A <-> B Morphing) to All 3D Meshes
+// =========================================================================
+let lastLoadedPair = '';
+
+function applyTimelinePosition(tVal, forceRebuild = false) {
+  if (!state.index.length) return;
+  const maxIdx = Math.max(0, state.index.length - 1);
+  const clamped = Math.max(0, Math.min(maxIdx, tVal));
+  const iA = Math.floor(clamped);
+  const iB = Math.min(maxIdx, iA + 1);
+  const frac = clamped - iA;
+
+  state.idxA = iA;
+  state.idxB = iB;
+  state.morph = frac;
+  neuronUniforms.uMorph.value = frac;
+
+  const entA = state.index[iA];
+  const entB = state.index[iB];
+  const jA = state.cacheJson.get(entA.id);
+  const jB = state.cacheJson.get(entB.id);
+  if (!jA || !jB) return;
+
+  const pairKey = `${entA.id}|${entB.id}`;
+  if (pairKey !== lastLoadedPair || forceRebuild) {
+    lastLoadedPair = pairKey;
+    const bA = state.cacheBin.get(entA.id);
+    const bB = state.cacheBin.get(entB.id);
+    neuronGeo.attributes.aDataA.array.set(bA);
+    neuronGeo.attributes.aDataA.needsUpdate = true;
+    neuronGeo.attributes.aDataB.array.set(bB);
+    neuronGeo.attributes.aDataB.needsUpdate = true;
+
+    const gsA = jA.global_stats;
+    const gsB = jB.global_stats;
+    // Keep energy & delta ranges synchronized with the exact interpolated snapshot (never abruptly pinned to jB alone!)
+    const eMean = THREE.MathUtils.lerp(gsA.neuron_energy_mean, gsB.neuron_energy_mean, frac);
+    const eP99  = THREE.MathUtils.lerp(gsA.neuron_energy_p99, gsB.neuron_energy_p99, frac);
+    const dMean = THREE.MathUtils.lerp(gsA.neuron_delta_mean, gsB.neuron_delta_mean, frac);
+    const dP95  = THREE.MathUtils.lerp(gsA.neuron_delta_p95, gsB.neuron_delta_p95, frac);
+    neuronUniforms.uEnergyMin.value = Math.max(0.5, eMean * 0.65);
+    neuronUniforms.uEnergyMax.value = Math.max(1.5, eP99);
+    neuronUniforms.uDeltaMin.value = Math.max(0.0, dMean * 0.55);
+    neuronUniforms.uDeltaMax.value = Math.max(0.12, dP95 * 1.10);
+  } else {
+    const gsA = jA.global_stats;
+    const gsB = jB.global_stats;
+    const eMean = THREE.MathUtils.lerp(gsA.neuron_energy_mean, gsB.neuron_energy_mean, frac);
+    const eP99  = THREE.MathUtils.lerp(gsA.neuron_energy_p99, gsB.neuron_energy_p99, frac);
+    const dMean = THREE.MathUtils.lerp(gsA.neuron_delta_mean, gsB.neuron_delta_mean, frac);
+    const dP95  = THREE.MathUtils.lerp(gsA.neuron_delta_p95, gsB.neuron_delta_p95, frac);
+    neuronUniforms.uEnergyMin.value = Math.max(0.5, eMean * 0.65);
+    neuronUniforms.uEnergyMax.value = Math.max(1.5, eP99);
+    neuronUniforms.uDeltaMin.value = Math.max(0.0, dMean * 0.55);
+    neuronUniforms.uDeltaMax.value = Math.max(0.12, dP95 * 1.10);
+  }
+  updateLensLegend(state.lens);
+
+  // Update active timeline pill & readout
+  const nearest = frac < 0.5 ? iA : iB;
+  document.querySelectorAll('.tl-pill').forEach((el) => {
+    el.classList.toggle('active', Number(el.dataset.idx) === nearest);
+  });
+  const interpTok = entA.global_tokens + (entB.global_tokens - entA.global_tokens) * frac;
+  const lbl = iA === iB
+    ? `Snapshot: ${entA.label} (${(entA.global_tokens / 1e9).toFixed(3)}B tokens${entA.val_loss ? ' · val_loss ' + entA.val_loss : ''})`
+    : `Morphing ${entA.label} → ${entB.label} (${(interpTok / 1e9).toFixed(3)}B tokens · ${Math.round(frac * 100)}%)`;
+  document.getElementById('tl-cur-label').textContent = lbl;
+
+  updateAttentionHeads(jA, jB, frac);
+  updateValueResidualCore(jA, jB, frac);
+  updateEmbeddings(jA, jB, frac);
+  updateCircuits(jA, jB, frac);
+  renderInspector(frac < 0.5 ? jA : jB);
+}
+
+const _dummyObj = new THREE.Object3D();
+const _tmpCol = new THREE.Color();
+
+function updateAttentionHeads(jA, jB, frac) {
+  // Find max norms/deltas for clean visual scaling
+  let maxQD = 0.08, maxQN = 1.0;
+  for (let l = 0; l < NUM_LAYERS; l++) {
+    for (const qh of jB.layers[l].q_heads) {
+      maxQD = Math.max(maxQD, qh.qd + qh.od);
+      maxQN = Math.max(maxQN, Math.sqrt(qh.qn * qh.on));
+    }
+  }
+
+  let qi = 0;
+  let kvi = 0;
+  for (let l = 0; l < NUM_LAYERS; l++) {
+    const inWin = l >= state.lMin && l <= state.lMax;
+    const layA = jA.layers[l];
+    const layB = jB.layers[l];
+    ringMeshes[l].visible = inWin;
+
+    for (let h = 0; h < NUM_Q; h++) {
+      const a = layA.q_heads[h];
+      const b = layB.q_heads[h];
+      const norm = THREE.MathUtils.lerp(Math.sqrt(a.qn * a.on), Math.sqrt(b.qn * b.on), frac);
+      const delta = THREE.MathUtils.lerp(a.qd + a.od, b.qd + b.od, frac);
+      const pos = qPos(l, h);
+      const isSel = state.selected && state.selected.kind === 'Q' && state.selected.layer === l && state.selected.head === h;
+      const sc = inWin ? (0.58 + 0.85 * (norm / maxQN)) * (isSel ? 1.55 : 1.0) : 0.0001;
+      _dummyObj.position.copy(pos);
+      _dummyObj.scale.setScalar(sc);
+      _dummyObj.rotation.set(0, l * 0.2 + h * 0.3, 0);
+      _dummyObj.updateMatrix();
+      qMesh.setMatrixAt(qi, _dummyObj.matrix);
+
+      if (isSel) _tmpCol.setHex(0xffffff);
+      else _tmpCol.copy(colorForDelta(Math.min(1, delta / maxQD)));
+      qMesh.setColorAt(qi, _tmpCol);
+      qi++;
+    }
+
+    for (let kv = 0; kv < NUM_KV; kv++) {
+      const a = layA.kv_heads[kv];
+      const b = layB.kv_heads[kv];
+      const norm = THREE.MathUtils.lerp(Math.sqrt(a.kn * a.vn), Math.sqrt(b.kn * b.vn), frac);
+      const delta = THREE.MathUtils.lerp(a.kd + a.vd, b.kd + b.vd, frac);
+      const pos = kvPos(l, kv);
+      const isSel = state.selected && state.selected.kind === 'KV' && state.selected.layer === l && state.selected.head === kv;
+      const sc = inWin ? (0.68 + 0.55 * Math.min(1.5, norm / Math.max(0.5, maxQN * 0.6))) * (isSel ? 1.5 : 1.0) : 0.0001;
+      _dummyObj.position.copy(pos);
+      _dummyObj.scale.setScalar(sc);
+      _dummyObj.rotation.set(0, -l * 0.15 + kv * 0.7, 0);
+      _dummyObj.updateMatrix();
+      kvMesh.setMatrixAt(kvi, _dummyObj.matrix);
+
+      if (isSel) _tmpCol.setHex(0xffffff);
+      else _tmpCol.setHSL(0.75 - Math.min(0.28, (delta / maxQD) * 0.3), 0.92, 0.62);
+      kvMesh.setColorAt(kvi, _tmpCol);
+      kvi++;
+    }
+  }
+  qMesh.instanceMatrix.needsUpdate = true;
+  if (qMesh.instanceColor) qMesh.instanceColor.needsUpdate = true;
+  kvMesh.instanceMatrix.needsUpdate = true;
+  if (kvMesh.instanceColor) kvMesh.instanceColor.needsUpdate = true;
+
+  // Update selection halo
+  if (state.selected && (state.selected.kind === 'Q' || state.selected.kind === 'KV')) {
+    const p = state.selected.kind === 'Q'
+      ? qPos(state.selected.layer, state.selected.head)
+      : kvPos(state.selected.layer, state.selected.head);
+    selHalo.position.copy(p);
+    selHalo.visible = true;
+  } else {
+    selHalo.visible = false;
+  }
+}
+
+function updateValueResidualCore(jA, jB, frac) {
+  vresidGroup.clear();
+  const positions = [];
+  const colors = [];
+  for (let l = 1; l < NUM_LAYERS; l++) {
+    if (l < state.lMin || l > state.lMax) continue;
+    const gA = jA.layers[l].value_resid_gain ?? 0.5;
+    const gB = jB.layers[l].value_resid_gain ?? 0.5;
+    const gain = THREE.MathUtils.lerp(gA, gB, frac);
+    const absGain = Math.min(2.5, Math.abs(gain));
+    // Strong bypass (>0.8) glows blazing magenta/gold; low bypass (<0.3) is cool quiet indigo
+    const col = new THREE.Color();
+    if (gain > 1.0) {
+      const u = Math.min(1, (gain - 1.0) / 1.2);
+      col.setRGB(0.85 + 0.15 * u, 0.25 + 0.52 * u, 0.95 - 0.55 * u);
+    } else {
+      const u = Math.min(1, absGain);
+      col.setRGB(0.18 + 0.45 * u, 0.24 + 0.18 * u, 0.62 + 0.35 * u);
+    }
+    const dim = 0.25 + 0.75 * Math.min(1, absGain / 1.8);
+    for (let kv = 0; kv < NUM_KV; kv++) {
+      const p0 = kvPos(0, kv);
+      const p1 = kvPos(l, kv);
+      // Graceful inward parabolic arc through the central core atrium
+      const ctrl = new THREE.Vector3(
+        (p0.x + p1.x) * (0.22 - Math.min(0.14, absGain * 0.05)),
+        (p0.y + p1.y) * 0.5,
+        (p0.z + p1.z) * (0.22 - Math.min(0.14, absGain * 0.05))
+      );
+      const curve = new THREE.QuadraticBezierCurve3(p0, ctrl, p1);
+      const pts = curve.getPoints(16);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const fade = 0.45 + 0.55 * (i / (pts.length - 1));
+        positions.push(pts[i].x, pts[i].y, pts[i].z, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z);
+        colors.push(col.r * dim * fade, col.g * dim * fade, col.b * dim * fade,
+                    col.r * dim * fade, col.g * dim * fade, col.b * dim * fade);
+      }
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const mat = new THREE.LineBasicMaterial({
+    vertexColors: true, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false
+  });
+  vresidGroup.add(new THREE.LineSegments(geo, mat));
+}
+
+function updateEmbeddings(jA, jB, frac) {
+  const eA = jA.embeddings || [];
+  const eB = jB.embeddings || [];
+  const N = Math.min(eA.length, eB.length);
+  if (!N) return;
+  embedCurrentData = [];
+
+  if (!embedPointsObj) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+    const mat = new THREE.PointsMaterial({
+      size: 1.35, map: circleSpriteTex, alphaTest: 0.01, vertexColors: true, transparent: true, opacity: 0.85,
+      blending: THREE.AdditiveBlending, depthWrite: false
+    });
+    embedPointsObj = new THREE.Points(geo, mat);
+    embedGroup.add(embedPointsObj);
+  }
+  const posArr = embedPointsObj.geometry.attributes.position.array;
+  const colArr = embedPointsObj.geometry.attributes.color.array;
+  const c = new THREE.Color();
+  for (let i = 0; i < N; i++) {
+    const a = eA[i], b = eB[i];
+    const x = THREE.MathUtils.lerp(a.x, b.x, frac) * 16.0;
+    const z = THREE.MathUtils.lerp(a.y, b.y, frac) * 16.0;
+    const y = EMBED_Y + THREE.MathUtils.lerp(a.z, b.z, frac) * 2.8;
+    posArr[i * 3] = x;
+    posArr[i * 3 + 1] = y;
+    posArr[i * 3 + 2] = z;
+    if (b.c === 'special') c.setHex(0xffbe44);
+    else if (b.c === 'keyword') c.setHex(0x38e8ff);
+    else if (b.c === 'syntax') c.setHex(0xf45bff);
+    else if (b.c === 'ident') c.setHex(0x3ee89c);
+    else c.setHex(0x5277b8);
+    colArr[i * 3] = c.r;
+    colArr[i * 3 + 1] = c.g;
+    colArr[i * 3 + 2] = c.b;
+    embedCurrentData.push({ x, y, z, meta: b });
+  }
+  embedPointsObj.geometry.attributes.position.needsUpdate = true;
+  embedPointsObj.geometry.attributes.color.needsUpdate = true;
+}
+
+function updateCircuits(jA, jB, frac) {
+  circuitGroup.clear();
+  state.circCurves = [];
+  const ref = frac < 0.5 ? jA : jB;
+  const all = ref.circuits || [];
+  if (!all.length) return;
+
+  // Sort by strength (or growth when formingOnly) and keep top circPct%
+  let filtered = all.filter((c) => c.sl >= state.lMin && c.dl <= state.lMax);
+  if (state.formingOnly) {
+    filtered = filtered.filter((c) => c.ds > 0.0005);
+  }
+  // If a specific head/layer is selected, highlight ALL its incident circuits!
+  const sel = state.selected;
+  if (sel) {
+    filtered = all.filter((c) => {
+      if (sel.kind === 'LAYER') return c.sl === sel.layer || c.dl === sel.layer;
+      if (sel.kind === 'Q') return (c.sl === sel.layer && c.sh === sel.head) || (c.dl === sel.layer && (c.dk === 'Q' || c.dk === 'Q2') && c.dh === sel.head);
+      if (sel.kind === 'KV') return (c.dl === sel.layer && (c.dk === 'K' || c.dk === 'V') && c.dh === sel.head);
+      return false;
+    });
+  } else {
+    filtered.sort((a, b) => (state.formingOnly ? b.ds - a.ds : b.s - a.s));
+    const keep = Math.max(24, Math.floor((filtered.length * state.circPct) / 100));
+    filtered = filtered.slice(0, keep);
+  }
+
+  const positions = [];
+  const colors = [];
+  const maxS = Math.max(0.03, ...filtered.map((c) => c.s));
+
+  for (const c of filtered) {
+    const p0 = qPos(c.sl, c.sh);
+    const p1 = (c.dk === 'K' || c.dk === 'V') ? kvPos(c.dl, c.dh) : qPos(c.dl, c.dh);
+    const mid = p0.clone().lerp(p1, 0.5);
+    // Outward organic curve so circuits sweep around the core cleanly
+    const radial = new THREE.Vector3(mid.x, 0, mid.z);
+    if (radial.length() > 0.1) radial.normalize().multiplyScalar(c.dk === 'Q2' ? 3.8 : 1.6);
+    mid.add(radial);
+    const curve = new THREE.QuadraticBezierCurve3(p0, mid, p1);
+    const pts = curve.getPoints(10);
+
+    const col = new THREE.Color();
+    if (c.dk === 'Q') col.setHex(0x38e8ff);
+    else if (c.dk === 'K') col.setHex(0xffbe44);
+    else if (c.dk === 'V') col.setHex(0xf45bff);
+    else col.setHex(0x3ee89c); // Q2 2-hop skip induction
+
+    const str = Math.min(1, c.s / maxS);
+    const boost = sel ? 1.0 : (0.28 + 0.72 * str);
+    for (let i = 0; i < pts.length - 1; i++) {
+      positions.push(pts[i].x, pts[i].y, pts[i].z, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z);
+      colors.push(col.r * boost, col.g * boost, col.b * boost,
+                  col.r * boost, col.g * boost, col.b * boost);
+    }
+    state.circCurves.push({ curve, col, strength: str });
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const mat = new THREE.LineBasicMaterial({
+    vertexColors: true, transparent: true, opacity: sel ? 0.95 : 0.68,
+    blending: THREE.AdditiveBlending, depthWrite: false
+  });
+  circuitGroup.add(new THREE.LineSegments(geo, mat));
+}
+
+// =========================================================================
+// Inspector Panel Rendering (Global / Head / Layer)
+// =========================================================================
+function renderInspector(snap) {
+  const headEl = document.getElementById('insp-header');
+  const bodyEl = document.getElementById('insp-body');
+  const clrBtn = document.getElementById('btn-clear-sel');
+  if (!snap) return;
+
+  const sel = state.selected;
+  clrBtn.style.display = sel ? 'inline-flex' : 'none';
+
+  if (!sel) {
+    headEl.textContent = `Global Anatomy · ${snap.label}`;
+    const gs = snap.global_stats;
+    const vgains = gs.value_resid_gains || [];
+    const maxVg = Math.max(1.5, ...vgains.map((v) => Math.abs(v)));
+
+    // Compute peak Value-Residual layer dynamically & show exact token-rate plasticity + delta baseline
+    let peakL = 0, peakV = -Infinity;
+    vgains.forEach((v, l) => { if (v > peakV) { peakV = v; peakL = l; } });
+    const dGapM = gs.delta_tokens ? (gs.delta_tokens / 1e6) : 0;
+    const dRate = gs.neuron_delta_per_100m ? `${(gs.neuron_delta_per_100m * 100).toFixed(1)}%/100M` : 'baseline';
+    const dSub = dGapM > 0 ? `${dRate} (+${dGapM.toFixed(0)}M tok)` : 'initial snapshot';
+
+    // Top 8 strongest or fastest-growing circuits (exact ds vs visible previous snapshot)
+    const snapIdx = state.index.findIndex((e) => e.id === snap.id);
+    const prevVis = snapIdx > 0 ? state.cacheJson.get(state.index[snapIdx - 1].id) : null;
+    const prevCircMap = new Map();
+    if (prevVis) {
+      for (const pc of prevVis.circuits || []) {
+        prevCircMap.set(`${pc.sl}:${pc.sh}:${pc.dl}:${pc.dk}:${pc.dh}`, pc.s);
+      }
+    }
+    const circWithExactDs = (snap.circuits || []).map((c) => {
+      const k = `${c.sl}:${c.sh}:${c.dl}:${c.dk}:${c.dh}`;
+      const ds = prevVis ? (prevCircMap.has(k) ? c.s - prevCircMap.get(k) : 0.0) : 0.0;
+      return { ...c, ds };
+    });
+    const topCirc = circWithExactDs
+      .sort((a, b) => (state.formingOnly ? b.ds - a.ds : b.s - a.s))
+      .slice(0, 8);
+
+    bodyEl.innerHTML = `
+      <div class="kv-grid">
+        <div class="kv-card"><div class="k">MLP Energy Mean</div><div class="v" style="color:var(--cyan)">${gs.neuron_energy_mean.toFixed(3)}</div></div>
+        <div class="kv-card" title="Weight delta vs ${snap.delta_baseline_label || 'previous'}"><div class="k">Plasticity ΔW</div><div class="v" style="color:var(--gold)">${(gs.neuron_delta_mean * 100).toFixed(1)}%</div><div style="font-size:9px;font-family:var(--mono);color:var(--muted);margin-top:1px;">${dSub}</div></div>
+        <div class="kv-card"><div class="k">Circuit Coupling</div><div class="v" style="color:var(--green)">${gs.circuit_mean.toFixed(4)}</div></div>
+        <div class="kv-card"><div class="k">Peak Circuit</div><div class="v" style="color:var(--magenta)">${gs.circuit_max.toFixed(4)}</div></div>
+      </div>
+
+      <div>
+        <div class="sec-title"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Value-Residual Gain (1−λ) · L0→L19</span><span style="font-family:var(--mono);color:var(--magenta);white-space:nowrap;flex-shrink:0;margin-left:6px;">Click layer</span></div>
+        <div class="vlam-bars" id="vlam-bars">
+          ${vgains.map((v, l) => {
+            const h = Math.max(5, Math.round((Math.abs(v) / maxVg) * 52));
+            const col = v > 1.0 ? 'linear-gradient(to top, #f45bff, #ffbe44)' : (v < 0.25 ? '#355088' : '#38e8ff');
+            return `<div class="vlam-bar" data-layer="${l}" style="height:${h}px;background:${col};opacity:0.85;" title="L${l}: 1−λ = ${v.toFixed(3)}"></div>`;
+          }).join('')}
+        </div>
+        <div class="legend-labels" style="margin-top:3px;"><span>L0 (${(vgains[0] ?? 1).toFixed(2)})</span><span>Mid L9 (${(vgains[9] ?? 0).toFixed(2)})</span><span>Peak L${peakL} (${(peakV > -1e9 ? peakV : 0).toFixed(2)})</span></div>
+      </div>
+
+      <div>
+        <div class="sec-title"><span>${state.formingOnly ? 'Fastest-Forming Circuits' : 'Strongest Real Head Circuits'}</span><span style="font-family:var(--mono);font-size:9px;color:var(--muted);white-space:nowrap;">${prevVis ? 'Δ vs ' + prevVis.label.split(' ')[0] : 'initial'}</span></div>
+        <div class="circuit-list">
+          ${topCirc.map((c) => `
+            <div class="circuit-item" data-sl="${c.sl}" data-sh="${c.sh}">
+              <span>L${c.sl}·Q${c.sh} → L${c.dl}·${c.dk === 'K' || c.dk === 'V' ? 'KV' : 'Q'}${c.dh}</span>
+              <span style="display:flex;align-items:center;gap:5px;">
+                <span class="badge b-${c.dk}">${c.dk}</span>
+                <span>${c.s.toFixed(4)}</span>
+                <span style="color:${c.ds >= 0 ? 'var(--green)' : 'var(--red)'}">${c.ds >= 0 ? '+' : ''}${c.ds.toFixed(4)}</span>
+              </span>
+            </div>`).join('')}
+        </div>
+      </div>
+
+      <div>
+        <div class="sec-title"><span>Live Training Loss Curve</span><span id="loss-chart-lbl" style="font-family:var(--mono);color:var(--gold)"></span></div>
+        <canvas id="loss-canvas" class="mini-chart" width="286" height="68"></canvas>
+      </div>
+    `;
+    bindInspectorHandlers();
+    drawLossChart();
+    return;
+  }
+
+  // Layer or Head Inspector
+  const lay = snap.layers[sel.layer];
+  const isQ = sel.kind === 'Q';
+  const isKV = sel.kind === 'KV';
+  headEl.textContent = isQ ? `Layer ${sel.layer} · Q-Head ${sel.head} (KV${Math.floor(sel.head / 4)})`
+    : isKV ? `Layer ${sel.layer} · KV-Head ${sel.head}` : `Layer ${sel.layer} · Full Cross-Section`;
+
+  let cardsHtml = '';
+  if (isQ) {
+    const qh = lay.q_heads[sel.head];
+    cardsHtml = `
+      <div class="kv-card"><div class="k">‖W_Q‖ / ‖W_O‖</div><div class="v" style="color:var(--cyan)">${qh.qn.toFixed(2)} / ${qh.on.toFixed(2)}</div></div>
+      <div class="kv-card"><div class="k">Head Plasticity ΔW</div><div class="v" style="color:var(--gold)">${((qh.qd + qh.od) * 50).toFixed(1)}%</div></div>
+      <div class="kv-card"><div class="k">Effective Rank</div><div class="v" style="color:var(--green)">${qh.rk.toFixed(1)} / 128</div></div>
+      <div class="kv-card"><div class="k">Value-Resid (1−λ)</div><div class="v" style="color:var(--magenta)">${lay.value_resid_gain.toFixed(3)}</div></div>
+    `;
+  } else if (isKV) {
+    const kvh = lay.kv_heads[sel.head];
+    cardsHtml = `
+      <div class="kv-card"><div class="k">‖W_K‖ / ‖W_V‖</div><div class="v" style="color:var(--violet)">${kvh.kn.toFixed(2)} / ${kvh.vn.toFixed(2)}</div></div>
+      <div class="kv-card"><div class="k">KV Plasticity ΔW</div><div class="v" style="color:var(--gold)">${((kvh.kd + kvh.vd) * 50).toFixed(1)}%</div></div>
+      <div class="kv-card"><div class="k">K / V Eff. Rank</div><div class="v" style="color:var(--green)">${kvh.krk.toFixed(0)} / ${kvh.vrk.toFixed(0)}</div></div>
+      <div class="kv-card"><div class="k">GQA Q-Group</div><div class="v" style="color:var(--cyan)">Q${sel.head * 4}..Q${sel.head * 4 + 3}</div></div>
+    `;
+  } else {
+    cardsHtml = `
+      <div class="kv-card"><div class="k">MLP Energy (5,632)</div><div class="v" style="color:var(--cyan)">${lay.mlp.mean_energy.toFixed(3)}</div></div>
+      <div class="kv-card"><div class="k">MLP Plasticity ΔW</div><div class="v" style="color:var(--gold)">${(lay.mlp.mean_delta * 100).toFixed(1)}%</div></div>
+      <div class="kv-card"><div class="k">Value-Resid (1−λ)</div><div class="v" style="color:var(--magenta)">${lay.value_resid_gain.toFixed(3)}</div></div>
+      <div class="kv-card"><div class="k">Gate·Up Cos&gt;0.1</div><div class="v" style="color:var(--green)">${lay.mlp.pos_cos_pct.toFixed(1)}%</div></div>
+    `;
+  }
+
+  // Incident circuits
+  const inc = (snap.circuits || []).filter((c) => {
+    if (sel.kind === 'LAYER') return c.sl === sel.layer || c.dl === sel.layer;
+    if (isQ) return (c.sl === sel.layer && c.sh === sel.head) || (c.dl === sel.layer && (c.dk === 'Q' || c.dk === 'Q2') && c.dh === sel.head);
+    return (c.dl === sel.layer && (c.dk === 'K' || c.dk === 'V') && c.dh === sel.head);
+  }).sort((a, b) => b.s - a.s).slice(0, 10);
+
+  const hist = lay.mlp.hist || [];
+  const maxH = Math.max(1, ...hist);
+
+  bodyEl.innerHTML = `
+    <div class="kv-grid">${cardsHtml}</div>
+    <div class="kv-grid" style="margin-top:2px;">
+      <div class="kv-card"><div class="k">Attn / FFN Norm</div><div class="v" style="font-size:11px;">${lay.attn_norm_mean.toFixed(3)} / ${lay.ffn_norm_mean.toFixed(3)}</div></div>
+      <div class="kv-card"><div class="k">QK-Norm Mean</div><div class="v" style="font-size:11px;">Q ${lay.q_norm_mean.toFixed(2)} · K ${lay.k_norm_mean.toFixed(2)}</div></div>
+    </div>
+
+    <div>
+      <div class="sec-title"><span>Layer ${sel.layer} SwiGLU Neuron Energy Dist. (5,632)</span></div>
+      <div class="vlam-bars">
+        ${hist.map((cnt) => `<div class="vlam-bar" style="height:${Math.max(3, Math.round((cnt / maxH) * 52))}px;background:linear-gradient(to top,#1d4ed8,#38e8ff);opacity:0.9;" title="${cnt} neurons"></div>`).join('')}
+      </div>
+      <div class="legend-labels" style="margin-top:3px;"><span>${lay.mlp.hist_range[0]}</span><span>mean ${lay.mlp.mean_energy}</span><span>p95 ${lay.mlp.p95_energy}</span></div>
+    </div>
+
+    <div>
+      <div class="sec-title"><span>Connected Real Circuits (${inc.length})</span></div>
+      <div class="circuit-list">
+        ${inc.map((c) => `
+          <div class="circuit-item" data-sl="${c.sl === sel.layer ? c.dl : c.sl}" data-sh="${c.sl === sel.layer ? c.dh : c.sh}" data-dk="${c.sl === sel.layer && (c.dk === 'K' || c.dk === 'V') ? 'KV' : 'Q'}">
+            <span>L${c.sl}·Q${c.sh} → L${c.dl}·${c.dk === 'K' || c.dk === 'V' ? 'KV' : 'Q'}${c.dh}</span>
+            <span style="display:flex;align-items:center;gap:5px;">
+              <span class="badge b-${c.dk}">${c.dk}</span>
+              <span>${c.s.toFixed(4)}</span>
+            </span>
+          </div>`).join('') || '<div style="color:var(--muted);font-size:11px;">No top-k circuits in slice.</div>'}
+      </div>
+    </div>
+  `;
+  bindInspectorHandlers();
+}
+
+function bindInspectorHandlers() {
+  document.querySelectorAll('#vlam-bars .vlam-bar').forEach((el) => {
+    el.onclick = () => selectTarget({ kind: 'LAYER', layer: Number(el.dataset.layer) });
+  });
+  document.querySelectorAll('.circuit-item').forEach((el) => {
+    el.onclick = () => selectTarget({
+      kind: el.dataset.dk === 'KV' ? 'KV' : 'Q',
+      layer: Number(el.dataset.sl),
+      head: Number(el.dataset.sh),
+    });
+  });
+}
+
+function selectTarget(sel) {
+  state.selected = sel;
+  neuronUniforms.uSelLayer.value = sel ? sel.layer : -1.0;
+  applyTimelinePosition(state.scrubT, false);
+  if (sel) {
+    const ty = layerY(sel.layer);
+    controls.target.lerp(new THREE.Vector3(0, ty, 0), 0.75);
+  }
+}
+
+window.clearSelection = () => {
+  state.selected = null;
+  neuronUniforms.uSelLayer.value = -1.0;
+  applyTimelinePosition(state.scrubT, false);
+};
+
+function drawLossChart() {
+  const cv = document.getElementById('loss-canvas');
+  if (!cv || !state.live || !state.live.recent_trains || !state.live.recent_trains.length) return;
+  const ctx = cv.getContext('2d');
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  const rows = state.live.recent_trains.filter((r) => typeof r.loss === 'number');
+  // Append the live current step/loss if newer than the last strided train_series entry so the sparkline always moves!
+  if (typeof state.live.loss === 'number' && typeof state.live.step === 'number') {
+    const lastRow = rows[rows.length - 1];
+    if (!lastRow || state.live.step > (lastRow.step || 0)) {
+      rows.push({ step: state.live.step, loss: state.live.loss });
+    } else if (state.live.step === lastRow.step) {
+      rows[rows.length - 1] = { step: state.live.step, loss: state.live.loss };
+    }
+  }
+  const pts = rows.map((r) => r.loss);
+  if (pts.length < 2) return;
+  const mn = Math.min(...pts) * 0.96, mx = Math.max(...pts) * 1.04;
+  ctx.strokeStyle = '#ffbe44';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  let lastX = 4, lastY = h / 2;
+  pts.forEach((v, i) => {
+    const x = (i / (pts.length - 1)) * (w - 14) + 6;
+    const y = h - 8 - ((v - mn) / Math.max(0.01, mx - mn)) * (h - 16);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    lastX = x; lastY = y;
+  });
+  ctx.stroke();
+  // Highlight live endpoint dot
+  ctx.fillStyle = '#38e8ff';
+  ctx.beginPath();
+  ctx.arc(lastX, lastY, 3.0, 0, Math.PI * 2);
+  ctx.fill();
+  const s0 = rows[0].step || '';
+  const s1 = rows[rows.length - 1].step || '';
+  const lbl = document.getElementById('loss-chart-lbl');
+  if (lbl) lbl.textContent = `s${s0}→s${s1} · ${pts[pts.length - 1].toFixed(3)}`;
+}
+
+// =========================================================================
+// Live Telemetry Polling (/api/live -> 8788 proxy) + DiLoCo Sync Shockwave
+// =========================================================================
+function triggerDiLoCoShockwave(labelText) {
+  state.shockY = LAYER_Y0 - 6;
+  state.shockStrength = 1.0;
+  state.shockTime = performance.now() * 0.001;
+  const toast = document.getElementById('toast');
+  toast.textContent = labelText || '⚡ DiLoCo Dual-GPU Outer Merge Wave (Main RTX 5070 Ti + Node1 RX 9060 XT)';
+  toast.classList.add('show');
+  setTimeout(() => toast.classList.remove('show'), 3600);
+}
+
+async function pollLive() {
+  try {
+    const d = await fetch('/api/live').then((r) => r.json());
+    if (!d.ok) return;
+    state.live = d;
+    const cr = d.cloud_relay || null;
+    const isCloud = d.mode === 'hf_cloud' && cr && cr.active;
+    const gtok = d.global_tokens_est || d.global_tokens_committed || 0;
+    const budget = d.total_tokens_budget || 15e9;
+    document.getElementById('m-tokens').textContent = `${(gtok / 1e9).toFixed(3)}B / ${(budget / 1e9).toFixed(0)}B (${(d.progress_pct || 0).toFixed(1)}%)`;
+    const speedTok = isCloud ? (cr.recent_tok_s || d.steady_committed_tok_s || 0) : (d.steady_committed_tok_s || 0);
+    document.getElementById('m-speed').textContent = isCloud
+      ? `HF s${d.step || 0} · ${Math.round(speedTok).toLocaleString()} tok/s`
+      : `s${d.step || 0} · ${Math.round(speedTok).toLocaleString()} tok/s`;
+    const le = d.last_eval || {};
+    const lossLblEl = document.getElementById('m-loss-lbl');
+    if (lossLblEl) lossLblEl.textContent = le.step ? `Live Loss / Eval s${le.step} BPB` : 'Live Loss / Val BPB';
+    document.getElementById('m-loss').textContent = `${(d.loss || 0).toFixed(3)} / ${le.val_bpb ? le.val_bpb.toFixed(4) : '—'}`;
+    const orbEl = document.getElementById('live-orb');
+    const dilLbl = document.getElementById('m-diloco-lbl');
+    const gpuLbl = document.getElementById('m-gpu-lbl');
+    if (isCloud) {
+      if (orbEl) { orbEl.style.background = 'var(--gold)'; orbEl.style.boxShadow = '0 0 12px var(--gold), 0 0 24px rgba(255,190,68,0.55)'; }
+      if (dilLbl) dilLbl.textContent = 'HF Cloud GPU';
+      if (gpuLbl) gpuLbl.textContent = 'HF Burst / Ckpt';
+      const spent = cr.live_spent_usd != null ? `$${Number(cr.live_spent_usd).toFixed(2)}/$${Number(cr.budget_cap_usd || 49.8).toFixed(2)}` : '—';
+      document.getElementById('m-diloco').textContent = `${cr.flavor || 'rtx-pro-6000'} · ${cr.job_stage || '—'} · ${spent}`;
+      const ckptTxt = cr.remote_ckpt_step ? `ckpt s${cr.remote_ckpt_step}` : `${Math.round(cr.elapsed_minutes || 0)}/${Math.round(cr.max_minutes || 0)}m`;
+      document.getElementById('m-gpu').textContent = `B#${cr.burst_index || 1} · +${((cr.cloud_tokens || 0) / 1e9).toFixed(3)}B · ${ckptTxt}`;
+      if (cr.remote_ckpt_step != null) {
+        if (state.lastHfCkptStep != null && cr.remote_ckpt_step > state.lastHfCkptStep) {
+          triggerDiLoCoShockwave(`⚡ HF Cloud Checkpoint Saved (step ${cr.remote_ckpt_step}) — RTX PRO 6000 96GB!`);
+        }
+        state.lastHfCkptStep = cr.remote_ckpt_step;
+      }
+    } else {
+      if (orbEl) { orbEl.style.background = 'var(--cyan)'; orbEl.style.boxShadow = '0 0 12px var(--cyan), 0 0 24px rgba(56,232,255,0.5)'; }
+      if (dilLbl) dilLbl.textContent = 'DiLoCo 2-GPU';
+      if (gpuLbl) gpuLbl.textContent = 'Main 5070 Ti';
+      document.getElementById('m-diloco').textContent = `v${d.diloco_version || 0} · N1 ${(d.node1_share_pct || 0).toFixed(1)}% · lost=${d.active_run_peer_lost ?? 0}`;
+      const gpu = d.main_gpu || {};
+      document.getElementById('m-gpu').textContent = `${Math.round(gpu.util_pct || 0)}% · ${Math.round(gpu.temp_c || 0)}°C · ${((gpu.mem_used_mib || 0) / 1024).toFixed(1)}G`;
+      if (d.diloco_version != null) {
+        if (state.lastDilocoVersion !== null && d.diloco_version > state.lastDilocoVersion) {
+          triggerDiLoCoShockwave(`⚡ Live DiLoCo Sync v${d.diloco_version} — Main RTX 5070 Ti + Node1 RX 9060 XT Merged!`);
+        }
+        state.lastDilocoVersion = d.diloco_version;
+      }
+    }
+
+    neuronUniforms.uPulseSpeed.value = Math.max(0.5, Math.min(2.6, (speedTok || 18000) / 18000));
+    neuronUniforms.uGradNorm.value = Math.max(0.1, Math.min(1.5, d.grad_norm || 0.25));
+    if (!state.selected) drawLossChart();
+
+    // Check if background watcher discovered a new hourly checkpoint
+    if (d.sync_state && d.sync_state.count > state.index.length) {
+      await initSnapshots();
+    }
+  } catch (e) { /* keep silent on transient hiccup */ }
+}
+
+// =========================================================================
+// Raycasting (Hover & Click on 320 Q-Heads, 80 KV-Heads, 20 Layer Rings)
+// =========================================================================
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+const tooltip = document.getElementById('tooltip');
+let ptrDown = { x: 0, y: 0 };
+
+renderer.domElement.addEventListener('pointerdown', (e) => { ptrDown = { x: e.clientX, y: e.clientY }; });
+
+renderer.domElement.addEventListener('pointermove', (e) => {
+  mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+
+  const curSnap = state.cacheJson.get((state.index[state.morph < 0.5 ? state.idxA : state.idxB] || {}).id);
+  if (!curSnap) return;
+
+  const qHits = qMesh.visible ? raycaster.intersectObject(qMesh) : [];
+  if (qHits.length) {
+    const idx = qHits[0].instanceId;
+    const l = Math.floor(idx / NUM_Q), h = idx % NUM_Q;
+    const qh = curSnap.layers[l].q_heads[h];
+    showTooltip(e.clientX, e.clientY, `Layer ${l} · Q-Head ${h} (KV${qh.kv})`,
+      `‖W_Q‖=${qh.qn}  ‖W_O‖=${qh.on}<br>ΔW=${((qh.qd + qh.od) * 50).toFixed(1)}% · Rank=${qh.rk}/128<br><span style="color:#8aa0c6">Click to isolate circuits</span>`);
+    renderer.domElement.style.cursor = 'pointer';
+    return;
+  }
+  const kvHits = kvMesh.visible ? raycaster.intersectObject(kvMesh) : [];
+  if (kvHits.length) {
+    const idx = kvHits[0].instanceId;
+    const l = Math.floor(idx / NUM_KV), kv = idx % NUM_KV;
+    const kvh = curSnap.layers[l].kv_heads[kv];
+    showTooltip(e.clientX, e.clientY, `Layer ${l} · KV-Head ${kv}`,
+      `‖W_K‖=${kvh.kn}  ‖W_V‖=${kvh.vn}<br>ΔW=${((kvh.kd + kvh.vd) * 50).toFixed(1)}% · Group Q${kv * 4}..Q${kv * 4 + 3}<br><span style="color:#8aa0c6">Click to isolate circuits</span>`);
+    renderer.domElement.style.cursor = 'pointer';
+    return;
+  }
+  if (embedPointsObj && embedGroup.visible) {
+    raycaster.params.Points.threshold = 0.85;
+    const eHits = raycaster.intersectObject(embedPointsObj);
+    if (eHits.length && embedCurrentData[eHits[0].index]) {
+      const m = embedCurrentData[eHits[0].index].meta;
+      showTooltip(e.clientX, e.clientY, `Token #${m.id} [${m.c}]`,
+        `<code>${escapeHtml(m.t)}</code><br>‖e‖=${m.n} · Δe=${(m.d * 100).toFixed(1)}%`);
+      renderer.domElement.style.cursor = 'crosshair';
+      return;
+    }
+  }
+  tooltip.style.display = 'none';
+  renderer.domElement.style.cursor = 'grab';
+});
+
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (Math.hypot(e.clientX - ptrDown.x, e.clientY - ptrDown.y) > 5) return;
+  mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+
+  const qHits = qMesh.visible ? raycaster.intersectObject(qMesh) : [];
+  if (qHits.length) {
+    const idx = qHits[0].instanceId;
+    selectTarget({ kind: 'Q', layer: Math.floor(idx / NUM_Q), head: idx % NUM_Q });
+    return;
+  }
+  const kvHits = kvMesh.visible ? raycaster.intersectObject(kvMesh) : [];
+  if (kvHits.length) {
+    const idx = kvHits[0].instanceId;
+    selectTarget({ kind: 'KV', layer: Math.floor(idx / NUM_KV), head: idx % NUM_KV });
+    return;
+  }
+  const rHits = raycaster.intersectObjects(ringMeshes);
+  if (rHits.length) {
+    selectTarget({ kind: 'LAYER', layer: rHits[0].object.userData.layer });
+  }
+});
+
+function showTooltip(x, y, title, html) {
+  tooltip.innerHTML = `<div class="tt-title">${title}</div><div>${html}</div>`;
+  tooltip.style.display = 'block';
+  tooltip.style.left = Math.min(window.innerWidth - 270, x + 14) + 'px';
+  tooltip.style.top = Math.min(window.innerHeight - 100, y + 14) + 'px';
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// =========================================================================
+// UI Controls Wiring
+// =========================================================================
+const LENS_LEGENDS = [
+  ['linear-gradient(90deg, #142e7a, #1ac7ff, #ffc238, #ff42d1)', 'Settled (0%)', 'Mid ΔW', 'Forming Fast'],
+  ['linear-gradient(90deg, #1a2466, #428fff, #3df5cc, #fff085)', 'Quiet ‖W‖', 'Median', 'High Energy'],
+  ['linear-gradient(90deg, #ff5c52, #524cbf, #2ef2c7)', 'Inhibitory (−)', 'Orthogonal', 'Aligned (+)'],
+  ['linear-gradient(90deg, #33e0ff, #8c70ff, #ff9442)', 'L0 Lexical', 'L10 Mid', 'L19 Apex'],
+];
+function updateLensLegend(l) {
+  const [grad, lo, mid, hi] = LENS_LEGENDS[l];
+  document.getElementById('legend-bar').style.background = grad;
+  if (l === 0) {
+    // Reflect the ACTUAL per-snapshot normalized shader scale (uDeltaMin .. uDeltaMax) so ring colors always match!
+    const dLo = neuronUniforms.uDeltaMin.value * 100;
+    const dHi = neuronUniforms.uDeltaMax.value * 100;
+    const dMid = 0.5 * (dLo + dHi);
+    document.getElementById('leg-lo').textContent = `Rel ≤${dLo.toFixed(0)}%`;
+    document.getElementById('leg-mid').textContent = `Mid ${dMid.toFixed(0)}%`;
+    document.getElementById('leg-hi').textContent = `Fast ≥${dHi.toFixed(0)}%`;
+  } else if (l === 1) {
+    const eLo = neuronUniforms.uEnergyMin.value;
+    const eHi = neuronUniforms.uEnergyMax.value;
+    document.getElementById('leg-lo').textContent = `${eLo.toFixed(2)}`;
+    document.getElementById('leg-mid').textContent = `${(0.5 * (eLo + eHi)).toFixed(2)}`;
+    document.getElementById('leg-hi').textContent = `${eHi.toFixed(2)}`;
+  } else {
+    document.getElementById('leg-lo').textContent = lo;
+    document.getElementById('leg-mid').textContent = mid;
+    document.getElementById('leg-hi').textContent = hi;
+  }
+}
+updateLensLegend(0);
+
+document.querySelectorAll('.lens-btn').forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll('.lens-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.lens = Number(btn.dataset.lens);
+    neuronUniforms.uLens.value = state.lens;
+    updateLensLegend(state.lens);
+  };
+});
+
+document.getElementById('chk-neurons').onchange = (e) => { neuronPoints.visible = e.target.checked; };
+document.getElementById('chk-heads').onchange = (e) => { qMesh.visible = e.target.checked; kvMesh.visible = e.target.checked; };
+document.getElementById('chk-gqa').onchange = (e) => { gqaGroup.visible = e.target.checked; };
+document.getElementById('chk-circuits').onchange = (e) => { circuitGroup.visible = e.target.checked; };
+document.getElementById('chk-vresid').onchange = (e) => { vresidGroup.visible = e.target.checked; };
+document.getElementById('chk-embed').onchange = (e) => { embedGroup.visible = e.target.checked; };
+document.getElementById('chk-pulses').onchange = (e) => { photonPoints.visible = e.target.checked; };
+document.getElementById('chk-forming-only').onchange = (e) => {
+  state.formingOnly = e.target.checked;
+  applyTimelinePosition(state.scrubT, false);
+};
+
+document.getElementById('rng-circ').oninput = (e) => {
+  state.circPct = Number(e.target.value);
+  document.getElementById('val-circ-pct').textContent = `${state.circPct}%`;
+  applyTimelinePosition(state.scrubT, false);
+};
+document.getElementById('rng-alpha').oninput = (e) => {
+  state.neuronAlpha = Number(e.target.value);
+  neuronUniforms.uAlpha.value = state.neuronAlpha;
+  document.getElementById('val-n-alpha').textContent = `${state.neuronAlpha.toFixed(1)}×`;
+};
+function syncLayerRange() {
+  let a = Number(document.getElementById('rng-lmin').value);
+  let b = Number(document.getElementById('rng-lmax').value);
+  if (a > b) [a, b] = [b, a];
+  state.lMin = a; state.lMax = b;
+  neuronUniforms.uLMin.value = a; neuronUniforms.uLMax.value = b;
+  document.getElementById('val-lrange').textContent = `L${a} – L${b}`;
+  const fill = document.getElementById('lwin-fill');
+  if (fill) {
+    const leftPct = (a / 19) * 100;
+    const rightPct = (b / 19) * 100;
+    fill.style.left = `${leftPct}%`;
+    fill.style.width = `${Math.max(2, rightPct - leftPct)}%`;
+  }
+  applyTimelinePosition(state.scrubT, false);
+}
+document.getElementById('rng-lmin').oninput = syncLayerRange;
+document.getElementById('rng-lmax').oninput = syncLayerRange;
+
+document.getElementById('tl-scrub').oninput = (e) => {
+  state.playing = false;
+  updatePlayBtn();
+  const maxIdx = Math.max(0, state.index.length - 1);
+  state.scrubT = (Number(e.target.value) / 1000) * maxIdx;
+  applyTimelinePosition(state.scrubT, false);
+};
+
+function updatePlayBtn() {
+  const b = document.getElementById('btn-play');
+  b.textContent = state.playing ? '⏸ Pause' : '▶ Morph';
+  b.classList.toggle('active', state.playing);
+}
+document.getElementById('btn-play').onclick = () => {
+  if (state.index.length < 2) return;
+  state.playing = !state.playing;
+  if (state.playing && state.scrubT >= state.index.length - 1.02) {
+    state.scrubT = 0;
+  }
+  updatePlayBtn();
+};
+
+document.getElementById('btn-sync-wave').onclick = () => triggerDiLoCoShockwave();
+document.getElementById('btn-rescan').onclick = async () => {
+  const b = document.getElementById('btn-rescan');
+  b.textContent = 'Scanning...';
+  await fetch('/api/rescan', {
+    method: 'POST',
+    headers: { 'X-Orrery-Token': window.__ORRERY_CSRF__ || '' },
+  });
+  setTimeout(async () => {
+    await initSnapshots();
+    b.textContent = '↻ Rescan';
+  }, 4500);
+};
+
+window.toggleDock = (id) => document.getElementById(id).classList.toggle('dock-collapsed');
+window.toggleHUD = () => document.body.classList.toggle('hud-hidden');
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'h' || e.key === 'H') toggleHUD();
+  if (e.key === ' ') { e.preventDefault(); document.getElementById('btn-play').click(); }
+  if (e.key === 'Escape') clearSelection();
+});
+
+let camLerpGoal = null;
+window.setCamPreset = (name) => {
+  if (name === 'overview') camLerpGoal = { pos: new THREE.Vector3(54, 18, 64), tgt: new THREE.Vector3(0, 4.5, 0) };
+  else if (name === 'core') camLerpGoal = { pos: new THREE.Vector3(0.5, -14, 7.5), tgt: new THREE.Vector3(0, 22, 0) };
+  else if (name === 'top') camLerpGoal = { pos: new THREE.Vector3(0.1, 86, 6), tgt: new THREE.Vector3(0, 4, 0) };
+  else if (name === 'embed') camLerpGoal = { pos: new THREE.Vector3(24, -22, 32), tgt: new THREE.Vector3(0, EMBED_Y, 0) };
+};
+window.toggleAutoOrbit = () => {
+  state.autoOrbit = !state.autoOrbit;
+  controls.autoRotate = state.autoOrbit;
+  document.getElementById('btn-orbit').textContent = `⟳ Auto-Orbit: ${state.autoOrbit ? 'ON' : 'OFF'}`;
+};
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// =========================================================================
+// Main 60 FPS Render Loop
+// =========================================================================
+const clock = new THREE.Clock();
+const _pt = new THREE.Vector3();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, clock.getDelta());
+  const now = clock.elapsedTime;
+  neuronUniforms.uTime.value = now;
+
+  // Smooth camera preset travel
+  if (camLerpGoal) {
+    camera.position.lerp(camLerpGoal.pos, 0.08);
+    controls.target.lerp(camLerpGoal.tgt, 0.08);
+    if (camera.position.distanceTo(camLerpGoal.pos) < 0.35) camLerpGoal = null;
+  }
+
+  // Timeline auto-morph playback (0.12B -> 0.51B -> 0.985B -> 1.046B -> loop)
+  if (state.playing && state.index.length > 1) {
+    const maxIdx = state.index.length - 1;
+    state.scrubT += dt * state.playSpeed * maxIdx;
+    if (state.scrubT >= maxIdx) {
+      state.scrubT = 0; // smooth loop
+    }
+    document.getElementById('tl-scrub').value = String(Math.round((state.scrubT / maxIdx) * 1000));
+    applyTimelinePosition(state.scrubT, false);
+  }
+
+  // DiLoCo Dual-GPU Sync Shockwave propagation up all 20 layers
+  if (state.shockStrength > 0.01) {
+    state.shockY += dt * 34.0;
+    if (state.shockY > layerY(NUM_LAYERS - 1) + 12) {
+      state.shockStrength *= Math.pow(0.15, dt);
+    }
+    neuronUniforms.uShockY.value = state.shockY;
+    neuronUniforms.uShockStr.value = state.shockStrength;
+  } else {
+    neuronUniforms.uShockStr.value = 0;
+  }
+
+  // Animate signal photons racing along real active inter-layer circuits
+  if (photonPoints.visible && state.circCurves.length) {
+    const nC = state.circCurves.length;
+    const pArr = photonGeo.attributes.position.array;
+    const cArr = photonGeo.attributes.color.array;
+    const spdScale = neuronUniforms.uPulseSpeed.value;
+    for (let i = 0; i < MAX_PHOTONS; i++) {
+      const ci = i % nC;
+      const spec = state.circCurves[ci];
+      photonPhase[i] = (photonPhase[i] + dt * photonSpeed[i] * spdScale) % 1.0;
+      spec.curve.getPoint(photonPhase[i], _pt);
+      pArr[i * 3] = _pt.x;
+      pArr[i * 3 + 1] = _pt.y;
+      pArr[i * 3 + 2] = _pt.z;
+      const fade = Math.sin(photonPhase[i] * Math.PI);
+      cArr[i * 3] = spec.col.r * fade * 1.2;
+      cArr[i * 3 + 1] = spec.col.g * fade * 1.2;
+      cArr[i * 3 + 2] = spec.col.b * fade * 1.2;
+    }
+    photonGeo.attributes.position.needsUpdate = true;
+    photonGeo.attributes.color.needsUpdate = true;
+  }
+
+  if (selHalo.visible) {
+    selHalo.lookAt(camera.position);
+    const pulse = 1.0 + 0.14 * Math.sin(now * 5.0);
+    selHalo.scale.setScalar(pulse);
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+// Boot
+initSnapshots().then(() => {
+  pollLive();
+  setInterval(pollLive, 2500);
+  // Subtle opening wave so the user immediately sees the model alive
+  setTimeout(() => triggerDiLoCoShockwave('⚡ Live Orrery 1B Neural Cathedral — Real Weights Active'), 1200);
+});
+animate();
+</script>
+</body>
+</html>

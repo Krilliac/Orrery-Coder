@@ -107,6 +107,27 @@ def test_sr_bf16_conversion_dtypes_vram_and_fp32_guards():
         lp.verify_fp32_guards(model)
 
 
+def test_sr_bf16_upcasts_bf16_hf_resume_guarded_layers_to_fp32():
+    """Simulates loading a BF16 HF export via --resume and enabling --sr-bf16-weights."""
+    import orrery.lowprec_training as lp
+
+    model = _mini_model(seed=13).to(dtype=torch.bfloat16)
+    assert all(p.dtype == torch.bfloat16 for p in model.parameters() if p.is_floating_point())
+
+    report = lp.apply_sr_bf16_weights(model)
+    assert report["fp32_guards_ok"] is True
+    assert report["converted_modules"] > 0
+    for name, mod in model.named_modules():
+        if isinstance(mod, RMSNorm):
+            assert mod.weight.dtype == torch.float32, f"RMSNorm {name} was not restored to fp32"
+        if lp.is_sr_bf16_eligible_linear(name, mod):
+            assert mod.weight.dtype == torch.bfloat16
+    assert model.model.embed_tokens.weight.dtype == torch.float32
+    assert model.lm_head.weight.dtype == torch.float32
+    value_lams = [p for n, p in model.named_parameters() if n.endswith("value_lam")]
+    assert value_lams and all(p.dtype == torch.float32 for p in value_lams)
+
+
 def test_sr_bf16_weight_update_is_unbiased_below_half_ulp():
     import orrery.lowprec_training as lp
 

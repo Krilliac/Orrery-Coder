@@ -28,10 +28,10 @@ def test_validate_staging_family_rejects_unsafe_names() -> None:
             oct_mod._validate_staging_family(bad)
 
 
-def test_launch_dry_run_forwards_staging_family() -> None:
+def test_launch_dry_run_forwards_staging_family(tmp_path: Path) -> None:
     res = oct_mod.launch_cloud_training(
-        staging_repo="krill156/orrery-optb-stage2-staging",
-        checkpoint_repo="krill156/orrery-optb-stage1-cloud-ckpt",
+        staging_repo="u/staging-bundle",
+        checkpoint_repo="u/ckpt-repo",
         profile="core-1b-gqa",
         preset="zero-core-1b-gqa",
         flavor="rtx-pro-6000",
@@ -42,12 +42,96 @@ def test_launch_dry_run_forwards_staging_family() -> None:
         allow_epochs=True,
         staging_family="pretrain_v4_fim",
         execute=False,
+        spend_ledger_path=tmp_path / "spend.json",
         linux_resolver=lambda deps, py: {"platform": "linux", "python": py, "packages": len(deps), "versions": {}},
     )
     assert res["staging_family"] == "pretrain_v4_fim"
     sargs = res["run_uv_job_kwargs"]["script_args"]
     idx = sargs.index("--staging-family")
     assert sargs[idx + 1] == "pretrain_v4_fim"
+
+
+def test_launch_xet_disabled_uses_https_hub_script_transport_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HF_HUB_DISABLE_XET", "1")
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token_1234567890")
+    monkeypatch.setenv("ORRERY_TEST_JOB_TOKEN", "hf_scoped_job_token_1234567890")
+    ledger_path = tmp_path / "spend.json"
+
+    class FakeHubApi:
+        def __init__(self, private: bool = True) -> None:
+            self.private = private
+            self.uploaded: list[dict[str, Any]] = []
+            self.run_job_calls: list[dict[str, Any]] = []
+            self.run_uv_job_calls: list[dict[str, Any]] = []
+
+        def create_repo(self, **kw: Any) -> None:
+            return None
+
+        def repo_info(self, **kw: Any) -> Any:
+            return type("Info", (), {"private": self.private})()
+
+        def upload_file(self, **kw: Any) -> Any:
+            self.uploaded.append(kw)
+            return type("CommitInfo", (), {"oid": "deadbeef1234567890"})()
+
+        def run_job(self, **kw: Any) -> Any:
+            self.run_job_calls.append(kw)
+            return type("JobInfo", (), {"id": "job-https-1", "url": "https://huggingface.co/jobs/u/job-https-1"})()
+
+        def run_uv_job(self, **kw: Any) -> Any:
+            self.run_uv_job_calls.append(kw)
+            raise AssertionError("run_uv_job should not be called when HF_HUB_DISABLE_XET=1")
+
+    # 1. Fail-closed on non-private checkpoint repo BEFORE recording pending spend
+    pub_api = FakeHubApi(private=False)
+    with pytest.raises(RuntimeError, match="not private"):
+        oct_mod.launch_cloud_training(
+            staging_repo="u/staging-bundle",
+            checkpoint_repo="u/public-ckpt",
+            profile="core-1b-gqa",
+            preset="zero-core-1b-gqa",
+            flavor="rtx-pro-6000",
+            max_minutes=15,
+            total_tokens=1_000_000_000,
+            staging_family="pretrain_v4_fim",
+            execute=True,
+            job_token_env="ORRERY_TEST_JOB_TOKEN",
+            api=pub_api,
+            spend_ledger_path=ledger_path,
+            linux_resolver=lambda deps, py: {"platform": "linux", "python": py, "packages": len(deps), "versions": {}},
+        )
+    assert not ledger_path.exists()
+    assert len(pub_api.run_job_calls) == 0
+
+    # 2. Private checkpoint repo stages _runner/orrery_cloud_train.py with commit OID + sha256 verify and calls run_job
+    priv_api = FakeHubApi(private=True)
+    res = oct_mod.launch_cloud_training(
+        staging_repo="u/staging-bundle",
+        checkpoint_repo="u/private-ckpt",
+        profile="core-1b-gqa",
+        preset="zero-core-1b-gqa",
+        flavor="rtx-pro-6000",
+        max_minutes=15,
+        total_tokens=1_000_000_000,
+        staging_family="pretrain_v4_fim",
+        execute=True,
+        job_token_env="ORRERY_TEST_JOB_TOKEN",
+        api=priv_api,
+        spend_ledger_path=ledger_path,
+        linux_resolver=lambda deps, py: {"platform": "linux", "python": py, "packages": len(deps), "versions": {}},
+    )
+    assert res["executed"] is True
+    assert res["job_id"] == "job-https-1"
+    assert len(priv_api.uploaded) == 1
+    assert priv_api.uploaded[0]["path_in_repo"] == "_runner/orrery_cloud_train.py"
+    assert len(priv_api.run_job_calls) == 1
+    assert len(priv_api.run_uv_job_calls) == 0
+    cmd_str = " ".join(str(x) for x in priv_api.run_job_calls[0]["command"])
+    assert "deadbeef1234567890" in cmd_str
+    assert "runner sha256 mismatch" in cmd_str
+    assert "assert " not in cmd_str
 
 
 def test_worker_staging_family_downloads_only_selected_and_uses_data_dir(

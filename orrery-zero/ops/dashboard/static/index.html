@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Orrery Command Center — 1B 2-GPU DiLoCo</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script>window.__ORRERY_CSRF__ = "__ORRERY_CSRF_TOKEN__";</script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div id="liveDot" class="brand-dot"></div>
+      <div>
+        <h1>Orrery Command Center</h1>
+        <div class="brand-sub"><span id="brandModeSub">zero-core-1b-gqa · 969M · 2-GPU Asymmetric DiLoCo v2.1</span> · <span id="activeRunId">—</span></div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="phaseBadge" class="pill info">FP8 · stable</span>
+      <span id="vrRuntimeBadge" class="pill warn">SI 0004: checking…</span>
+      <span class="pill ok">Playground/Export: 0 MB GPU</span>
+      <button id="pausePollBtn" onclick="togglePolling()">Pause Auto-Poll</button>
+      <button class="primary" onclick="refreshAll()">Refresh Now</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Stage 1 15B Token Progress -->
+    <section class="panel">
+      <div class="progress-wrap">
+        <div class="progress-meta">
+          <div>
+            <span class="progress-big" id="progTokens">—</span>
+            <span class="brand-sub"> / 15.00B tokens (<span id="progPct">0.00%</span>)</span>
+          </div>
+          <div class="brand-sub" id="progEta">Next milestone: — · Pre-decay (12.75B): — · 15B: —</div>
+        </div>
+        <div class="progress-track">
+          <div id="progFill" class="progress-fill" style="width: 1%"></div>
+        </div>
+        <div id="milestoneTicks" class="milestone-ticks"></div>
+      </div>
+    </section>
+
+    <!-- 6 KPI Cards -->
+    <section class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label" id="kpiCommittedLbl">Committed 2-GPU Speed</div>
+        <div class="kpi-val" id="kpiCommitted">—</div>
+        <div class="kpi-sub" id="kpiSplit">Main — + Node1 —</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label" id="kpiStepLbl">Global Step / Version</div>
+        <div class="kpi-val" id="kpiStep">—</div>
+        <div class="kpi-sub" id="kpiVersion">DiLoCo v— · 0 drops</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Held-Out val_bpb</div>
+        <div class="kpi-val" id="kpiValBpb">—</div>
+        <div class="kpi-sub" id="kpiValLoss">val_loss — @ step —</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Train Loss / Grad Norm</div>
+        <div class="kpi-val" id="kpiLoss">—</div>
+        <div class="kpi-sub" id="kpiGrad">grad_norm — · lr_mult —</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Host Commit &amp; Run Disk</div>
+        <div class="kpi-val" id="kpiDisk">—</div>
+        <div class="kpi-sub" id="kpiCommit">RAM — · Commit —</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Last Update (Local)</div>
+        <div class="kpi-val" id="kpiSyncAge">—</div>
+        <div class="kpi-sub" id="kpiLastSync">Last sync —</div>
+      </div>
+    </section>
+
+    <!-- Charts + Hardware Control Deck -->
+    <section class="grid-3">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Loss &amp; Held-Out val_bpb Curve</h2>
+          <div class="chart-legend">
+            <span><i class="swatch" style="background:#38bdf8"></i>Local Loss</span>
+            <span><i class="swatch" style="background:#fbbf24"></i>HF Cloud</span>
+            <span><i class="swatch" style="background:#34d399"></i>val_bpb</span>
+          </div>
+        </div>
+        <div id="lossChart" class="chart-box"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title" id="tpsChartTitle">Committed tok/s per DiLoCo Sync Round</h2>
+          <div class="chart-legend" id="tpsChartLegend">
+            <span><i class="swatch" style="background:#38bdf8"></i>Main 5070 Ti</span>
+            <span><i class="swatch" style="background:#a78bfa"></i>Node1 9060 XT</span>
+          </div>
+        </div>
+        <div id="tpsChart" class="chart-box"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Dual-GPU Nodes &amp; Training Control</h2>
+        </div>
+        <div class="hw-stack">
+          <!-- HF Cloud GPU Relay (always visible with live connector + auto-detect) -->
+          <div class="hw-card hf-cloud-card" id="hfCloudCard">
+            <div class="hw-head">
+              <div class="hw-name" id="hfCloudTitle">HF Cloud · RTX PRO 6000 96 GB</div>
+              <span id="hfStatusPill" class="pill info">STANDBY</span>
+            </div>
+            <div class="hw-metrics">
+              <div><span>Live Speed / Efficiency</span><b id="hfSpeed">—</b></div>
+              <div><span>HF Tokens / Burst</span><b id="hfTokens">—</b></div>
+              <div><span>Budget Spent / Cap</span><b id="hfBudget">$0.00 / $49.80</b></div>
+            </div>
+            <div class="bar-mini"><div id="hfBudgetBar" class="hf-bar" style="width:0%"></div></div>
+            <div class="brand-sub" id="hfMetaLine" style="margin-bottom:8px;font-size:11px">Auto-connects when HF burst launches, or attach any HF Job ID below</div>
+            <div class="btn-row" style="margin-bottom:6px">
+              <input type="text" id="hfJobIdInput" placeholder="HF Job ID (blank = auto-detect)" style="flex:1;min-width:140px;font-size:11px;padding:4px 8px" />
+              <button class="primary" onclick="connectHfJob(false)">Connect</button>
+              <button class="good" onclick="connectHfJob(true)">Auto-Detect</button>
+              <button onclick="disconnectHfRelay()" title="Switch view back to local 2-GPU without canceling HF job">Local View</button>
+            </div>
+            <div class="btn-row">
+              <a id="hfJobLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-link" style="display:none">Open HF Job ↗</a>
+              <button onclick="refreshHfCloud()">Refresh HF Now</button>
+              <button class="good" id="hfPullSnapBtn" onclick="pullHfSnapshot()">Sync HF → 3D Map</button>
+            </div>
+          </div>
+
+          <!-- Main RTX 5070 Ti -->
+          <div class="hw-card">
+            <div class="hw-head">
+              <div class="hw-name">Main · RTX 5070 Ti 16 GB (Coordinator)</div>
+              <span id="coordStatusPill" class="pill">—</span>
+            </div>
+            <div class="hw-metrics">
+              <div><span>GPU Util / Clock</span><b id="mainUtil">—</b></div>
+              <div><span>VRAM Used</span><b id="mainVram">—</b></div>
+              <div><span>Temp / Power</span><b id="mainTherm">—</b></div>
+            </div>
+            <div class="bar-mini"><div id="mainVramBar" style="width:0%"></div></div>
+            <div class="btn-row">
+              <button class="good" onclick="controlCoord('resume')">Start / Resume</button>
+              <button class="primary" onclick="controlCoord('restart')">Restart</button>
+              <button class="danger" onclick="controlCoord('stop')">Stop</button>
+            </div>
+          </div>
+
+          <!-- Node1 RX 9060 XT -->
+          <div class="hw-card">
+            <div class="hw-head">
+              <div class="hw-name">Node1 · RX 9060 XT 16 GB (Worker)</div>
+              <span id="node1StatusPill" class="pill">—</span>
+            </div>
+            <div class="hw-metrics">
+              <div><span>Worker Share</span><b id="node1Share">—</b></div>
+              <div><span>Node1 Free RAM</span><b id="node1Ram">—</b></div>
+              <div><span>Display/WHEA 4h</span><b id="node1Whea">—</b></div>
+            </div>
+            <div class="btn-row">
+              <button class="good" onclick="controlNode1('start')">Start / Join</button>
+              <button class="primary" onclick="controlNode1('restart')">Restart</button>
+              <button class="danger" onclick="controlNode1('stop')">Stop</button>
+              <button onclick="controlNode1('health')">Probe Health</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom Tabbed Workspace -->
+    <section class="panel">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="logs" onclick="switchTab('logs')">Live Output &amp; Logs</button>
+        <button class="tab-btn" data-tab="playground" onclick="switchTab('playground')">Model Playground (CPU · 0 MB GPU)</button>
+        <button class="tab-btn" data-tab="checkpoints" onclick="switchTab('checkpoints')">Checkpoints, Exports &amp; Private HF</button>
+        <button class="tab-btn" data-tab="jobs" onclick="switchTab('jobs')">Background Jobs (<span id="jobsCount">0</span>)</button>
+      </div>
+
+      <!-- Tab 1: Live Logs -->
+      <div id="tab-logs" class="tab-pane active">
+        <div class="log-controls">
+          <select id="logSource" onchange="fetchLogs()">
+            <option value="hf_cloud">HF Cloud Job Live Log (hf_job_live.log)</option>
+            <option value="hf_metrics">HF Cloud Metrics (cloud_metrics.jsonl)</option>
+            <option value="coordinator" selected>Main Coordinator Log (coordinator_live.log)</option>
+            <option value="worker">Node1 Worker Log (worker_node1_live.log)</option>
+            <option value="metrics">Metrics Stream (metrics.jsonl)</option>
+            <option value="eval_log">Sonder / CPU Eval Receipts (sonder_eval_log.jsonl)</option>
+          </select>
+          <select id="logLines" onchange="fetchLogs()">
+            <option value="80">Last 80 lines</option>
+            <option value="180" selected>Last 180 lines</option>
+            <option value="400">Last 400 lines</option>
+            <option value="800">Last 800 lines</option>
+          </select>
+          <input type="text" id="logFilter" placeholder="Filter lines (e.g. DiLoCo, eval, loss, PeerLost)…" oninput="fetchLogs()" style="min-width:260px" />
+          <label class="inline-check"><input type="checkbox" id="logAutoScroll" checked /> Auto-scroll</label>
+          <button onclick="fetchLogs()">Reload Tail</button>
+          <button onclick="copyLogs()">Copy</button>
+          <span class="brand-sub" id="logMeta"></span>
+        </div>
+        <pre id="logConsole" class="log-console">Loading live logs…</pre>
+      </div>
+
+      <!-- Tab 2: CPU-Only Model Playground -->
+      <div id="tab-playground" class="tab-pane">
+        <div class="playground-grid">
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="btn-row">
+              <select id="pgSource" style="flex:1">
+                <option value="latest_pt">Latest Saved Checkpoint (.pt · CPU load)</option>
+              </select>
+              <select id="pgEngine">
+                <option value="sonder_infer_cpu" selected>Sonder-Inference CPU (Fast GGUF · SI Patch 0004)</option>
+                <option value="pytorch_cpu">PyTorch CPU (Faithful FP32 · Slower)</option>
+              </select>
+            </div>
+            <div class="btn-row">
+              <button onclick="setPreset('python')">Python Fib</button>
+              <button onclick="setPreset('rust')">Rust BSearch</button>
+              <button onclick="setPreset('cpp')">C++ Clamp</button>
+              <button onclick="setPreset('bash')">Bash Backup</button>
+            </div>
+            <textarea id="pgPrompt" class="code-in">def fibonacci(n: int) -> int:
+    """Return the nth Fibonacci number."""
+</textarea>
+            <div class="btn-row" style="align-items:center">
+              <label class="brand-sub">Max tokens: <input id="pgMaxTok" type="number" value="48" min="4" max="256" style="width:76px" /></label>
+              <label class="brand-sub">Temp: <input id="pgTemp" type="number" value="0.0" min="0" max="1.5" step="0.1" style="width:72px" /></label>
+              <button id="pgRunBtn" class="primary" onclick="runPlayground()">Generate on CPU (0 MB VRAM)</button>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div class="panel-head" style="margin-bottom:0">
+              <span class="panel-title">Generated Output</span>
+              <span id="pgStats" class="brand-sub">Idle · 0 MB GPU</span>
+            </div>
+            <pre id="pgOutput" class="pg-output">Pick a checkpoint stage or latest .pt and click Generate on CPU.
+Strictly runs with CUDA_VISIBLE_DEVICES="" so live 2-GPU training is unaffected.</pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Checkpoints, Exports & HF -->
+      <div id="tab-checkpoints" class="tab-pane">
+        <div class="btn-row" style="margin-bottom:14px;align-items:center">
+          <select id="expOuttype">
+            <option value="f16" selected>GGUF F16</option>
+            <option value="bf16">GGUF BF16</option>
+            <option value="f32">GGUF F32</option>
+          </select>
+          <input type="text" id="expStageLabel" placeholder="Stage label (auto if blank)" style="width:200px" />
+          <label class="inline-check"><input type="checkbox" id="expUploadHf" /> Also upload to private HF (configured private HF repo)</label>
+          <button class="good" onclick="triggerExport()">Run CPU Export + Faithful Smoke Test</button>
+          <button class="primary" onclick="runStage2Dryrun()">Preview Stage 2 HF Dry-Run ($0)</button>
+        </div>
+        <pre id="stage2Out" class="log-console" style="height:140px;display:none;margin-bottom:14px"></pre>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+          <div>
+            <h3 class="panel-title" style="margin-bottom:8px">Saved Training States (.pt)</h3>
+            <table>
+              <thead><tr><th>File</th><th>Size</th><th>Modified (UTC)</th></tr></thead>
+              <tbody id="statesTbody"></tbody>
+            </table>
+          </div>
+          <div>
+            <h3 class="panel-title" style="margin-bottom:8px">Exported Stages (HF + GGUF + Receipts)</h3>
+            <table>
+              <thead><tr><th>Stage</th><th>GGUF</th><th>CPU Smoke</th><th>HF Private</th></tr></thead>
+              <tbody id="exportsTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Background Jobs -->
+      <div id="tab-jobs" class="tab-pane">
+        <div id="jobsList" class="brand-sub">No background jobs started in this session yet.</div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toastBar" class="toast-bar"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

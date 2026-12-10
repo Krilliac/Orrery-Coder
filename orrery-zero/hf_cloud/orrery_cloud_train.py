@@ -1082,8 +1082,22 @@ _HOME_PATH = re.compile(
 )
 
 
+_HOME_PATH_ANCHORS = (b"users", b"home", b"root")
+
+
 def _contains_home_path(data: bytes) -> bool:
-    return bool(_HOME_PATH.search(data) or (b"\x00" in data and _HOME_PATH.search(data.replace(b"\x00", b""))))
+    # Fast C-level anchor pre-check: every alternation in _HOME_PATH requires one of users/home/root
+    # (case-insensitively), turning multi-GB binary safetensors scans from ~180s into ~4s without
+    # weakening match semantics on UTF-8 or NUL-interleaved UTF-16 payloads.
+    low = data.lower()
+    if any(tok in low for tok in _HOME_PATH_ANCHORS) and _HOME_PATH.search(data):
+        return True
+    if b"\x00" in data:
+        stripped = data.replace(b"\x00", b"")
+        low2 = stripped.lower()
+        if any(tok in low2 for tok in _HOME_PATH_ANCHORS) and _HOME_PATH.search(stripped):
+            return True
+    return False
 
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -2837,6 +2851,54 @@ def launch_cloud_training(
     kw["token"] = eff_token
 
     ledger_warnings: list[str] = []
+    xet_disabled = str(os.environ.get("HF_HUB_DISABLE_XET") or "").strip().lower() in ("1", "true", "yes")
+    hub_script_rj_kw: dict[str, Any] | None = None
+    if xet_disabled and not calibrate and hasattr(api_obj, "run_job") and hasattr(api_obj, "upload_file"):
+        # huggingface_hub 2.x run_uv_job uploads local scripts via Xet-only HF Buckets, which stalls on Windows
+        # when Xet is disabled. Stage the pinned script over HTTPS BEFORE recording pending spend in the ledger.
+        api_obj.create_repo(repo_id=eff_checkpoint, repo_type="model", private=True, exist_ok=True, token=eff_token)
+        if getattr(api_obj.repo_info(repo_id=eff_checkpoint, repo_type="model", token=eff_token), "private", None) is not True:
+            raise RuntimeError(f"Refusing hub-script submit: {eff_checkpoint!r} is not private.")
+        script_path = Path(kw["script"])
+        script_sha = _sha256_file(script_path)
+        up_info = api_obj.upload_file(
+            path_or_fileobj=str(script_path),
+            path_in_repo="_runner/orrery_cloud_train.py",
+            repo_id=eff_checkpoint,
+            repo_type="model",
+            commit_message=f"Stage pinned worker runner ({script_sha[:12]})",
+            token=eff_token,
+        )
+        rev = getattr(up_info, "oid", None)
+        rev_arg = f", revision={rev!r}" if isinstance(rev, str) and rev else ""
+        boot = (
+            "import hashlib, os, pathlib, runpy, sys; "
+            "from huggingface_hub import hf_hub_download; "
+            f"p = hf_hub_download(repo_id={eff_checkpoint!r}, filename='_runner/orrery_cloud_train.py', "
+            f"repo_type='model'{rev_arg}, token=os.environ.get('HF_TOKEN')); "
+            f"got = hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest(); "
+            f"got == {script_sha!r} or (_ for _ in ()).throw(RuntimeError(f'runner sha256 mismatch: {{got}}')); "
+            "sys.argv = [p, *sys.argv[1:]]; "
+            "runpy.run_path(p, run_name='__main__')"
+        )
+        uv_cmd_prefix: list[str] = ["uv", "run", "--python", str(kw.get("python") or "3.12")]
+        for dep in kw.get("dependencies") or ():
+            uv_cmd_prefix.extend(["--with", str(dep)])
+        uv_cmd_prefix.extend(["--", "python", "-c", boot])
+        hub_script_rj_kw = {
+            "image": kw["image"],
+            "uv_cmd_prefix": uv_cmd_prefix,
+            "env": kw.get("env"),
+            "secrets": kw["secrets"],
+            "flavor": kw["flavor"],
+            "timeout": kw["timeout"],
+            "attempts": kw.get("attempts"),
+            "name": kw.get("name"),
+            "labels": kw.get("labels"),
+            "token": eff_token,
+            **({"namespace": kw["namespace"]} if kw.get("namespace") else {}),
+        }
+
     with _ledger_lock(ledger_file):
         prior_spend = recorded_spend_usd(ledger_file)
         cumulative = _cumulative(prior_spend)
@@ -2849,7 +2911,12 @@ def launch_cloud_training(
             # The job's deadline is measured from this epoch: take it at the last moment (after the resolve, the
             # ledger lock and the pending entry), not before the parameter measurement and the uv resolve.
             kw["script_args"] = _with_launch_epoch(kw["script_args"], time.time())
-        job_info = api_obj.run_uv_job(**kw)
+        if hub_script_rj_kw is not None:
+            rj_call = {k: v for k, v in hub_script_rj_kw.items() if k != "uv_cmd_prefix"}
+            rj_call["command"] = [*hub_script_rj_kw["uv_cmd_prefix"], *list(kw["script_args"])]
+            job_info = api_obj.run_job(**rj_call)
+        else:
+            job_info = api_obj.run_uv_job(**kw)
         try:
             finalize_spend(entry_id, getattr(job_info, "id", None), ledger_file)
         except Exception as exc:  # noqa: BLE001

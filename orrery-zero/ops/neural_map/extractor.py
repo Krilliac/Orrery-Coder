@@ -1,0 +1,952 @@
+"""CPU-only real-weight neural anatomy & circuit telemetry extractor for Orrery 1B.
+
+Reads Orrery 1B checkpoints (both unfused HF `model.safetensors` exports and fused
+live `state.step*.pt` checkpoints via low-RAM `mmap`) with ZERO GPU VRAM usage
+(`CUDA_VISIBLE_DEVICES=-1`) and extracts:
+  - All 112,640 real SwiGLU MLP neurons (20 layers x 5,632): composite L2 energy,
+    gate/up cosine specialization, shared semantic angle, and exact inter-checkpoint
+    relative plasticity delta ||W(t) - W(t-1)|| / ||W(t-1)||.
+  - All 320 Q-heads + 80 KV-heads: Frobenius norms, effective participation rank,
+    QK-norm scales, and per-head delta velocity.
+  - Real ResFormer Value-Residual (`value_lam`) skip gains (`1 - value_lam`) from L0 -> L1..L19.
+  - Real inter-layer Transformer circuit composition scores (normalized Frobenius
+    Q-, K-, and V-composition ||W_{Q/K/V}^{l+1} @ W_O^{l}||_F) + 2-hop induction links
+    and their formation deltas across checkpoints.
+  - Real 3D PCA token embedding constellation (all special tokens + code/syntax/sampled vocab).
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+# Strictly CPU-only BEFORE importing torch
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+os.environ["HIP_VISIBLE_DEVICES"] = "-1"
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("MKL_NUM_THREADS", "4")
+
+import numpy as np
+import torch
+from safetensors import safe_open
+
+torch.set_num_threads(4)
+
+RUN_DIR = Path(os.environ.get("ORRERY_RUN_DIR") or Path.cwd())
+TOK_DIR = Path(os.environ.get("ORRERY_TOK_DIR") or (RUN_DIR / "tokenizer"))
+OUT_DIR = RUN_DIR / "neural_map"
+SNAP_DIR = OUT_DIR / "snapshots"
+BASIS_PATH = OUT_DIR / "semantic_basis.npy"
+
+NUM_LAYERS = 20
+HIDDEN_SIZE = 2048
+INTERMEDIATE_SIZE = 5632
+NUM_Q_HEADS = 16
+NUM_KV_HEADS = 4
+HEAD_DIM = 128
+
+SPECIAL_NAMES = {
+    0: "<pad>", 1: "<bos>", 2: "<eos>", 3: "<unk>",
+    4: "<im_start>", 5: "<im_end>", 6: "<system>", 7: "<user>",
+    8: "<assistant>", 9: "<thought>", 10: "<fim_prefix>", 11: "<fim_middle>",
+    12: "<fim_suffix>", 13: "<repo_name>", 14: "<file_name>", 15: "<file_sep>",
+    16: "<tool_call>", 17: "</tool_call>", 18: "<tool_response>", 19: "</tool_response>",
+}
+
+CODE_KEYWORDS = {
+    "def", "class", "return", "import", "from", "async", "await", "if", "else",
+    "for", "while", "try", "except", "struct", "impl", "fn", "pub", "let", "mut",
+    "const", "template", "typename", "void", "int", "float", "bool", "string",
+    "function", "export", "SELECT", "WHERE", "git", "cmake", "pytest", "torch",
+    "Error", "Exception", "True", "False", "None", "null", "self", "this",
+}
+
+
+class CheckpointReader:
+    """Unified low-RAM reader for unfused safetensors and fused mmap .pt states."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.kind = "safetensors" if path.suffix == ".safetensors" else "pt"
+        self._sf = None
+        self._ckpt = None
+        self._msd: dict[str, torch.Tensor] | None = None
+        self.meta: dict[str, Any] = {}
+
+    def __enter__(self) -> "CheckpointReader":
+        if self.kind == "safetensors":
+            self._sf = safe_open(str(self.path), framework="pt", device="cpu")
+        else:
+            self._ckpt = torch.load(str(self.path), map_location="cpu", mmap=True, weights_only=True)
+            raw_sd = self._ckpt.get("model_state_dict") or self._ckpt.get("model") or {}
+            self._msd = {
+                k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                for k, v in raw_sd.items()
+            }
+            self.meta = {
+                "step": self._ckpt.get("step"),
+                "tokens_seen": self._ckpt.get("tokens_seen"),
+                "extra": self._ckpt.get("extra") or {},
+            }
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._sf = None
+        self._msd = None
+        self._ckpt = None
+        gc.collect()
+
+    def keys(self) -> set[str]:
+        if self.kind == "safetensors":
+            assert self._sf is not None
+            return set(self._sf.keys())
+        assert self._msd is not None
+        return set(self._msd.keys())
+
+    def get(self, key: str) -> torch.Tensor:
+        if self.kind == "safetensors":
+            assert self._sf is not None
+            return self._sf.get_tensor(key).float()
+        assert self._msd is not None
+        return self._msd[key].detach().float()
+
+    def get_layer_qkv(self, layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ks = self.keys()
+        fused_k = f"model.trunk.{layer}.mixer.qkv_proj.weight"
+        if fused_k in ks:
+            qkv = self.get(fused_k)
+            q = qkv[:2048].contiguous()
+            k = qkv[2048:2560].contiguous()
+            v = qkv[2560:3072].contiguous()
+            del qkv
+            return q, k, v
+        q = self.get(f"model.trunk.{layer}.mixer.q_proj.weight")
+        k = self.get(f"model.trunk.{layer}.mixer.k_proj.weight")
+        v = self.get(f"model.trunk.{layer}.mixer.v_proj.weight")
+        return q, k, v
+
+    def get_layer_mlp(self, layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ks = self.keys()
+        fused_k = f"model.trunk.{layer}.ffn.ffn.gate_up_proj.weight"
+        if fused_k in ks:
+            gu = self.get(fused_k)
+            gate = gu[:INTERMEDIATE_SIZE].contiguous()
+            up = gu[INTERMEDIATE_SIZE:].contiguous()
+            del gu
+        else:
+            gate = self.get(f"model.trunk.{layer}.ffn.ffn.gate_proj.weight")
+            up = self.get(f"model.trunk.{layer}.ffn.ffn.up_proj.weight")
+        down = self.get(f"model.trunk.{layer}.ffn.ffn.down_proj.weight")
+        return gate, up, down
+
+
+def load_metrics_index(run_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read DiLoCo sync and eval series from metrics.jsonl to map step -> global tokens & eval."""
+    syncs: list[dict[str, Any]] = []
+    evals: list[dict[str, Any]] = []
+    mpath = run_dir / "metrics.jsonl"
+    if not mpath.is_file():
+        return syncs, evals
+    for line in mpath.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        ev = rec.get("event")
+        if ev == "diloco_sync" and rec.get("global_tokens_seen"):
+            syncs.append(rec)
+        elif ev == "eval" and rec.get("val_loss") is not None:
+            evals.append(rec)
+    syncs.sort(key=lambda r: int(r.get("step") or 0))
+    evals.sort(key=lambda r: int(r.get("step") or 0))
+    return syncs, evals
+
+
+def lookup_step_telemetry(
+    step: int | None,
+    syncs: list[dict[str, Any]],
+    evals: list[dict[str, Any]],
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"global_tokens": None, "val_loss": None, "val_bpb": None, "diloco_version": None}
+    if step is None:
+        return out
+    best_sync = None
+    for s in syncs:
+        if int(s.get("step") or 0) <= step + 50:
+            best_sync = s
+        else:
+            break
+    if best_sync is not None:
+        st_s = int(best_sync.get("step") or 0)
+        gtok = int(best_sync.get("global_tokens_seen") or 0)
+        # Extrapolate tiny gap (<50 steps) with main batch 131,072 tok/step
+        if step > st_s and (step - st_s) < 60:
+            gtok += (step - st_s) * 131072
+        out["global_tokens"] = gtok
+        out["diloco_version"] = best_sync.get("version")
+    best_eval = None
+    for e in evals:
+        if int(e.get("step") or 0) <= step + 10:
+            best_eval = e
+        else:
+            break
+    if best_eval is not None:
+        out["val_loss"] = round(float(best_eval["val_loss"]), 4)
+        if best_eval.get("val_bpb") is not None:
+            out["val_bpb"] = round(float(best_eval["val_bpb"]), 4)
+    return out
+
+
+def format_snapshot_label(global_tokens: int, step: int | None, *, kind: str | None = None) -> str:
+    """Uniform 3-decimal token label + step number whenever available (e.g. `1.046B (s6196)` or `2.512B · HF (s12710)`)."""
+    tok_s = f"{float(global_tokens) / 1e9:.3f}B"
+    if kind == "hf_cloud":
+        tok_s = f"{tok_s} · HF"
+    return f"{tok_s} (s{int(step)})" if step is not None else tok_s
+
+
+def _recompute_circuit_deltas(cur_json: dict[str, Any], prev_json: dict[str, Any] | None) -> None:
+    """Recompute exact circuit deltas `ds` directly from `prev_json` so deltas always match the preceding timeline chip."""
+    prev_map: dict[tuple[int, int, int, str, int], float] = {}
+    if prev_json is not None:
+        for c in prev_json.get("circuits") or []:
+            key = (int(c["sl"]), int(c["sh"]), int(c["dl"]), str(c["dk"]), int(c["dh"]))
+            prev_map[key] = float(c["s"])
+    adj_deltas: list[float] = []
+    for c in cur_json.get("circuits") or []:
+        key = (int(c["sl"]), int(c["sh"]), int(c["dl"]), str(c["dk"]), int(c["dh"]))
+        sc = float(c["s"])
+        ds = round(sc - prev_map.get(key, sc), 5) if prev_json is not None else 0.0
+        c["ds"] = ds
+        if c.get("dk") != "Q2":
+            adj_deltas.append(ds)
+    gs = cur_json.setdefault("global_stats", {})
+    gs["circuit_delta_mean"] = round(float(np.mean(adj_deltas)), 5) if adj_deltas else 0.0
+
+
+def _annotate_gap_metrics(
+    cur_json: dict[str, Any],
+    prev_json: dict[str, Any] | None,
+    *,
+    delta_baseline_id: str | None = None,
+    delta_baseline_tokens: int | None = None,
+    delta_baseline_label: str | None = None,
+) -> None:
+    """Attach exact token-gap and rate-normalized plasticity (`%/100M tok`) metadata."""
+    gs = cur_json.setdefault("global_stats", {})
+    base_tok = delta_baseline_tokens if delta_baseline_tokens is not None else (
+        int(prev_json.get("global_tokens") or 0) if prev_json is not None else None
+    )
+    cur_tok = int(cur_json.get("global_tokens") or 0)
+    gap = (cur_tok - base_tok) if (base_tok is not None and cur_tok > base_tok) else 0
+    cur_json["delta_baseline_id"] = delta_baseline_id or (prev_json.get("id") if prev_json else None)
+    cur_json["delta_baseline_label"] = delta_baseline_label or (prev_json.get("label") if prev_json else None)
+    cur_json["delta_tokens"] = int(gap)
+    gs["delta_tokens"] = int(gap)
+    nd_mean = float(gs.get("neuron_delta_mean") or 0.0)
+    gs["neuron_delta_per_100m"] = round(nd_mean / (gap / 1e8), 4) if gap > 0 else 0.0
+
+
+def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
+    """Discover all valid export safetensors + live hourly .pt checkpoints, sorted by tokens."""
+    syncs, evals = load_metrics_index(run_dir)
+    found: list[dict[str, Any]] = []
+
+    exports_dir = run_dir / "exports"
+    if exports_dir.is_dir():
+        for d in sorted(exports_dir.iterdir()):
+            sf = d / "hf" / "model.safetensors"
+            if not sf.is_file():
+                continue
+            rc_path = d / "stage_receipt.json"
+            step = None
+            gtok = None
+            val_loss = None
+            val_bpb = None
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(sf.stat().st_mtime))
+            if rc_path.is_file():
+                try:
+                    rc = json.loads(rc_path.read_text(encoding="utf-8"))
+                    step = rc.get("step")
+                    gtok = rc.get("global_tokens")
+                    le = rc.get("last_eval") or {}
+                    val_loss = le.get("val_loss")
+                    val_bpb = le.get("val_bpb")
+                    ts = rc.get("timestamp_utc") or ts
+                except Exception:
+                    pass
+            m = re.search(r"stage-([0-9.]+)B", d.name)
+            if gtok is None and m:
+                gtok = int(float(m.group(1)) * 1e9)
+            label = format_snapshot_label(int(gtok or 0), step)
+            snap_id = f"export_{d.name.replace('.', '_')}"
+            found.append({
+                "id": snap_id,
+                "label": label,
+                "tag": d.name,
+                "kind": "export",
+                "path": sf,
+                "step": step,
+                "global_tokens": int(gtok or 0),
+                "val_loss": round(float(val_loss), 4) if val_loss is not None else None,
+                "val_bpb": round(float(val_bpb), 4) if val_bpb is not None else None,
+                "timestamp_utc": ts,
+                "mtime": sf.stat().st_mtime,
+            })
+
+    runs_dir = run_dir / "runs"
+    if runs_dir.is_dir():
+        now = time.time()
+        for pt in sorted(runs_dir.rglob("state.step*.pt"), key=lambda p: p.stat().st_mtime):
+            st = pt.stat()
+            # Skip tiny/incomplete or actively-being-written files (<15s old)
+            if st.st_size < 1_000_000_000 or (now - st.st_mtime) < 15.0:
+                continue
+            m = re.search(r"step(\d+)", pt.name)
+            step = int(m.group(1)) if m else None
+            if step is None:
+                continue
+            # Avoid duplicating a step already represented by an export
+            if any(x["step"] == step for x in found):
+                continue
+            tel = lookup_step_telemetry(step, syncs, evals)
+            gtok = tel["global_tokens"] or (step * 170000)
+            found.append({
+                "id": f"pt_step_{step:07d}",
+                "label": format_snapshot_label(int(gtok), step),
+                "tag": f"step-{step}",
+                "kind": "live_pt",
+                "path": pt,
+                "step": step,
+                "global_tokens": int(gtok),
+                "val_loss": tel["val_loss"],
+                "val_bpb": tel["val_bpb"],
+                "diloco_version": tel["diloco_version"],
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime)),
+                "mtime": st.st_mtime,
+            })
+
+    cloud_ckpts = run_dir / "cloud_relay" / "checkpoints"
+    if cloud_ckpts.is_dir():
+        for d in sorted(cloud_ckpts.iterdir()):
+            meta_p = d / "meta.json"
+            if not d.is_dir() or not meta_p.is_file():
+                continue
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            wf = meta.get("weight_file") or "model.safetensors"
+            wpath = d / wf
+            if not wpath.is_file():
+                continue
+            step = meta.get("step")
+            gtok = int(meta.get("global_tokens") or 0)
+            snap_id = str(meta.get("id") or f"hf_{d.name}")
+            if any(x["id"] == snap_id for x in found):
+                continue
+            lbl = f"{gtok / 1e9:.3f}B · HF" + (f" (s{int(step)})" if step is not None else "")
+            found.append({
+                "id": snap_id,
+                "label": lbl,
+                "tag": f"hf-{d.name}",
+                "kind": "hf_cloud",
+                "path": wpath,
+                "step": int(step) if step is not None else None,
+                "global_tokens": gtok,
+                "val_loss": round(float(meta["val_loss"]), 4) if meta.get("val_loss") is not None else None,
+                "val_bpb": round(float(meta["val_bpb"]), 4) if meta.get("val_bpb") is not None else None,
+                "diloco_version": None,
+                "timestamp_utc": meta.get("timestamp_utc") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wpath.stat().st_mtime)),
+                "mtime": wpath.stat().st_mtime,
+            })
+
+    found.sort(key=lambda r: (r["global_tokens"], r["step"] or 0, r["mtime"]))
+    return found
+
+
+def load_or_build_semantic_basis(
+    sources: list[dict[str, Any]],
+    *,
+    out_dir: Path | None = None,
+) -> np.ndarray:
+    """Compute a fixed orthonormal [2048, 3] PCA basis from the latest checkpoint embeddings."""
+    target_out = out_dir or OUT_DIR
+    basis_path = target_out / "semantic_basis.npy"
+    if basis_path.is_file():
+        arr = np.load(basis_path)
+        if arr.shape == (HIDDEN_SIZE, 3):
+            return arr.astype(np.float32)
+    ref = sources[-1]["path"]
+    with CheckpointReader(ref) as rdr:
+        emb = rdr.get("model.embed_tokens.weight")  # [32768, 2048]
+        # Subsample 4096 rows deterministically + center for fast SVD
+        idx = torch.linspace(0, emb.shape[0] - 1, 4096).long()
+        sub = emb[idx]
+        sub = sub - sub.mean(dim=0, keepdim=True)
+        _, _, vh = torch.linalg.svd(sub, full_matrices=False)
+        basis = vh[:3].T.contiguous().numpy().astype(np.float32)  # [2048, 3]
+        del emb, sub, vh
+    target_out.mkdir(parents=True, exist_ok=True)
+    np.save(basis_path, basis)
+    return basis
+
+
+def select_embedding_tokens(tok_dir: Path) -> list[dict[str, Any]]:
+    """Build deterministic list of ~960 meaningful tokens for the 3D embedding constellation."""
+    tpath = tok_dir / "tokenizer.json"
+    id_to_tok: dict[int, str] = {}
+    if tpath.is_file():
+        doc = json.loads(tpath.read_text(encoding="utf-8"))
+        vocab = (doc.get("model") or {}).get("vocab") or {}
+        for s, i in vocab.items():
+            id_to_tok[int(i)] = s
+        for a in doc.get("added_tokens") or []:
+            id_to_tok[int(a["id"])] = str(a["content"])
+
+    def clean_tok(tid: int) -> str:
+        if tid in SPECIAL_NAMES:
+            return SPECIAL_NAMES[tid]
+        raw = id_to_tok.get(tid, f"tok_{tid}")
+        return raw.replace("\u0120", " ").replace("\u010a", "\\n").replace("\u0109", "\\t")[:24]
+
+    chosen: list[dict[str, Any]] = []
+    seen: set[int] = set()
+
+    # 1. All special tokens 0..23
+    for tid in range(24):
+        seen.add(tid)
+        chosen.append({"id": tid, "text": clean_tok(tid), "cat": "special"})
+
+    # 2. Code keywords & operators
+    for tid in range(24, 32768):
+        if len(chosen) >= 240:
+            break
+        s = clean_tok(tid).strip()
+        if s in CODE_KEYWORDS or s in ("->", "=>", "::", "==", "!=", "&&", "||", "[]", "{}", "()", "def ", "fn "):
+            if tid not in seen:
+                seen.add(tid)
+                chosen.append({"id": tid, "text": clean_tok(tid), "cat": "keyword"})
+
+    # 3. Stratified sample across full 32K vocab (total 960 tokens)
+    stride = max(1, (32768 - 24) // (960 - len(chosen)))
+    for tid in range(24, 32768, stride):
+        if len(chosen) >= 960:
+            break
+        if tid in seen:
+            continue
+        seen.add(tid)
+        txt = clean_tok(tid)
+        stripped = txt.strip()
+        if any(c in stripped for c in "{}()[]<>=+-*/:;."):
+            cat = "syntax"
+        elif stripped.isidentifier() and len(stripped) >= 2:
+            cat = "ident"
+        else:
+            cat = "general"
+        chosen.append({"id": tid, "text": txt, "cat": cat})
+
+    return chosen
+
+
+def effective_rank(mat: torch.Tensor) -> float:
+    """Participation ratio (tr(G)^2 / tr(G^2)) of a head projection [128, 2048]."""
+    g = mat @ mat.T  # [128, 128]
+    tr = float(torch.trace(g).item())
+    tr2 = float((g * g).sum().item())
+    if tr2 <= 1e-18:
+        return 0.0
+    return round((tr * tr) / tr2, 2)
+
+
+def extract_snapshot(
+    src: dict[str, Any],
+    prev_src: dict[str, Any] | None,
+    basis_np: np.ndarray,
+    emb_tokens: list[dict[str, Any]],
+    prev_json: dict[str, Any] | None,
+) -> tuple[dict[str, Any], bytes]:
+    """Extract real layer/head/neuron/circuit/embedding telemetry for one checkpoint."""
+    t0 = time.perf_counter()
+    basis = torch.from_numpy(basis_np)  # [2048, 3]
+    neuron_bin = np.zeros((NUM_LAYERS, INTERMEDIATE_SIZE, 4), dtype=np.float16)
+
+    layers_out: list[dict[str, Any]] = []
+    # Keep per-layer head projections briefly ONLY for adjacent-layer circuit composition
+    o_heads_prev: torch.Tensor | None = None      # [16, 2048, 128] (layer l-1)
+    o_norms_prev: torch.Tensor | None = None      # [16]
+    o_heads_prev2: torch.Tensor | None = None     # [16, 2048, 128] (layer l-2)
+    o_norms_prev2: torch.Tensor | None = None     # [16]
+
+    prev_circuit_map: dict[tuple[int, int, int, str, int], float] = {}
+    if prev_json is not None:
+        for c in prev_json.get("circuits_all_adj") or prev_json.get("circuits") or []:
+            key = (int(c["sl"]), int(c["sh"]), int(c["dl"]), str(c["dk"]), int(c["dh"]))
+            prev_circuit_map[key] = float(c["s"])
+
+    all_adj_circuits: list[dict[str, Any]] = []
+    skip2_circuits: list[dict[str, Any]] = []
+
+    prev_ctx = CheckpointReader(prev_src["path"]) if prev_src is not None else None
+    with CheckpointReader(src["path"]) as cur:
+        if prev_ctx is not None:
+            prev_ctx.__enter__()
+        try:
+            # --- 1. Token embeddings constellation ---
+            emb = cur.get("model.embed_tokens.weight")  # [32768, 2048]
+            tids = torch.tensor([t["id"] for t in emb_tokens], dtype=torch.long)
+            emb_sub = emb[tids]  # [N, 2048]
+            emb_norms = torch.linalg.vector_norm(emb_sub, dim=1)
+            emb_coords = emb_sub @ basis  # [N, 3]
+            # Normalize cloud scale cleanly into ~[-1, 1] per axis using p95
+            scale = torch.quantile(emb_coords.abs(), 0.95).clamp(min=1e-6)
+            emb_coords = emb_coords / scale
+
+            if prev_ctx is not None:
+                p_emb = prev_ctx.get("model.embed_tokens.weight")[tids]
+                emb_delta = torch.linalg.vector_norm(emb_sub - p_emb, dim=1) / torch.linalg.vector_norm(p_emb, dim=1).clamp(min=1e-6)
+                del p_emb
+            else:
+                emb_delta = (emb_norms / emb_norms.mean().clamp(min=1e-6) - 1.0).abs().clamp(0.0, 2.0)
+
+            embeddings_out = []
+            for i, meta in enumerate(emb_tokens):
+                embeddings_out.append({
+                    "id": meta["id"],
+                    "t": meta["text"],
+                    "c": meta["cat"],
+                    "x": round(float(emb_coords[i, 0].item()), 4),
+                    "y": round(float(emb_coords[i, 1].item()), 4),
+                    "z": round(float(emb_coords[i, 2].item()), 4),
+                    "n": round(float(emb_norms[i].item()), 4),
+                    "d": round(float(emb_delta[i].item()), 4),
+                })
+            final_norm = cur.get("model.norm.weight")
+            final_norm_mean = round(float(final_norm.mean().item()), 4)
+            final_norm_std = round(float(final_norm.std().item()), 4)
+            del emb, emb_sub, final_norm
+
+            # --- 2. Layer-by-layer extraction (L0 .. L19) ---
+            for l in range(NUM_LAYERS):
+                q, k, v = cur.get_layer_qkv(l)
+                o = cur.get(f"model.trunk.{l}.mixer.o_proj.weight")  # [2048, 2048]
+                q_norm_w = cur.get(f"model.trunk.{l}.mixer.q_norm.weight")
+                k_norm_w = cur.get(f"model.trunk.{l}.mixer.k_norm.weight")
+                attn_norm_w = cur.get(f"model.trunk.{l}.attn_norm.weight")
+                ffn_norm_w = cur.get(f"model.trunk.{l}.ffn_norm.weight")
+
+                vlam_key = f"model.trunk.{l}.mixer.value_lam"
+                if vlam_key in cur.keys():
+                    vlam = float(cur.get(vlam_key).item())
+                    vresid_gain = round(1.0 - vlam, 4)
+                    vlam = round(vlam, 4)
+                else:
+                    vlam = None
+                    vresid_gain = 1.0 if l == 0 else 0.0
+
+                q_heads_t = q.view(NUM_Q_HEADS, HEAD_DIM, HIDDEN_SIZE)    # [16, 128, 2048]
+                k_heads_t = k.view(NUM_KV_HEADS, HEAD_DIM, HIDDEN_SIZE)   # [4, 128, 2048]
+                v_heads_t = v.view(NUM_KV_HEADS, HEAD_DIM, HIDDEN_SIZE)   # [4, 128, 2048]
+                o_heads_t = o.view(HIDDEN_SIZE, NUM_Q_HEADS, HEAD_DIM).permute(1, 0, 2).contiguous()  # [16, 2048, 128]
+
+                q_frob = torch.linalg.matrix_norm(q_heads_t, dim=(1, 2))
+                k_frob = torch.linalg.matrix_norm(k_heads_t, dim=(1, 2))
+                v_frob = torch.linalg.matrix_norm(v_heads_t, dim=(1, 2))
+                o_frob = torch.linalg.matrix_norm(o_heads_t, dim=(1, 2))
+
+                if prev_ctx is not None:
+                    pq, pk, pv = prev_ctx.get_layer_qkv(l)
+                    po = prev_ctx.get(f"model.trunk.{l}.mixer.o_proj.weight")
+                    pq_h = pq.view(NUM_Q_HEADS, HEAD_DIM, HIDDEN_SIZE)
+                    pk_h = pk.view(NUM_KV_HEADS, HEAD_DIM, HIDDEN_SIZE)
+                    pv_h = pv.view(NUM_KV_HEADS, HEAD_DIM, HIDDEN_SIZE)
+                    po_h = po.view(HIDDEN_SIZE, NUM_Q_HEADS, HEAD_DIM).permute(1, 0, 2)
+                    q_delta = torch.linalg.matrix_norm(q_heads_t - pq_h, dim=(1, 2)) / torch.linalg.matrix_norm(pq_h, dim=(1, 2)).clamp(min=1e-6)
+                    k_delta = torch.linalg.matrix_norm(k_heads_t - pk_h, dim=(1, 2)) / torch.linalg.matrix_norm(pk_h, dim=(1, 2)).clamp(min=1e-6)
+                    v_delta = torch.linalg.matrix_norm(v_heads_t - pv_h, dim=(1, 2)) / torch.linalg.matrix_norm(pv_h, dim=(1, 2)).clamp(min=1e-6)
+                    o_delta = torch.linalg.matrix_norm(o_heads_t - po_h, dim=(1, 2)) / torch.linalg.matrix_norm(po_h, dim=(1, 2)).clamp(min=1e-6)
+                    del pq, pk, pv, po, pq_h, pk_h, pv_h, po_h
+                else:
+                    q_delta = torch.zeros(NUM_Q_HEADS)
+                    k_delta = torch.zeros(NUM_KV_HEADS)
+                    v_delta = torch.zeros(NUM_KV_HEADS)
+                    o_delta = torch.zeros(NUM_Q_HEADS)
+
+                # --- Real Inter-Layer Circuit Composition (l-1 -> l) ---
+                layer_q_comp_mean = 0.0
+                if o_heads_prev is not None and o_norms_prev is not None:
+                    # Q-composition: [16, 128, 2048] x [16, 2048, 128] -> Frobenius per (src, dst)
+                    # Do batched matmul via reshape: q_flat [2048, 2048] @ o_prev_flat [2048, 2048] -> [16, 128, 16, 128]
+                    o_prev_mat = o_heads_prev.permute(1, 0, 2).reshape(HIDDEN_SIZE, NUM_Q_HEADS * HEAD_DIM)
+                    # Q-comp
+                    prod_q = (q @ o_prev_mat).view(NUM_Q_HEADS, HEAD_DIM, NUM_Q_HEADS, HEAD_DIM)
+                    c_q = torch.linalg.vector_norm(prod_q, dim=(1, 3))  # [dst_q=16, src_o=16]
+                    denom_q = (q_frob[:, None] * o_norms_prev[None, :]).clamp(min=1e-6)
+                    c_q_norm = c_q / denom_q
+                    layer_q_comp_mean = round(float(c_q_norm.mean().item()), 5)
+                    # K-comp: [4, 128, 16, 128]
+                    prod_k = (k @ o_prev_mat).view(NUM_KV_HEADS, HEAD_DIM, NUM_Q_HEADS, HEAD_DIM)
+                    c_k_norm = torch.linalg.vector_norm(prod_k, dim=(1, 3)) / (k_frob[:, None] * o_norms_prev[None, :]).clamp(min=1e-6)
+                    # V-comp: [4, 128, 16, 128]
+                    prod_v = (v @ o_prev_mat).view(NUM_KV_HEADS, HEAD_DIM, NUM_Q_HEADS, HEAD_DIM)
+                    c_v_norm = torch.linalg.vector_norm(prod_v, dim=(1, 3)) / (v_frob[:, None] * o_norms_prev[None, :]).clamp(min=1e-6)
+
+                    # Store top links per destination head so EVERY layer has rich, clean wiring
+                    for dst_h in range(NUM_Q_HEADS):
+                        vals, idxs = torch.topk(c_q_norm[dst_h], k=3)
+                        for val_t, src_t in zip(vals.tolist(), idxs.tolist()):
+                            sc = round(val_t, 5)
+                            pk = (l - 1, int(src_t), l, "Q", dst_h)
+                            ds = round(sc - prev_circuit_map.get(pk, sc), 5)
+                            all_adj_circuits.append({"sl": l - 1, "sh": int(src_t), "dl": l, "dk": "Q", "dh": dst_h, "s": sc, "ds": ds})
+                    for dst_kv in range(NUM_KV_HEADS):
+                        for dk, mat in (("K", c_k_norm), ("V", c_v_norm)):
+                            vals, idxs = torch.topk(mat[dst_kv], k=3)
+                            for val_t, src_t in zip(vals.tolist(), idxs.tolist()):
+                                sc = round(val_t, 5)
+                                pk = (l - 1, int(src_t), l, dk, dst_kv)
+                                ds = round(sc - prev_circuit_map.get(pk, sc), 5)
+                                all_adj_circuits.append({"sl": l - 1, "sh": int(src_t), "dl": l, "dk": dk, "dh": dst_kv, "s": sc, "ds": ds})
+                    del o_prev_mat, prod_q, prod_k, prod_v
+
+                # 2-hop skip induction circuits (l-2 -> l) — top 4 strongest Q-links per layer
+                if o_heads_prev2 is not None and o_norms_prev2 is not None:
+                    o_prev2_mat = o_heads_prev2.permute(1, 0, 2).reshape(HIDDEN_SIZE, NUM_Q_HEADS * HEAD_DIM)
+                    prod_q2 = (q @ o_prev2_mat).view(NUM_Q_HEADS, HEAD_DIM, NUM_Q_HEADS, HEAD_DIM)
+                    c_q2 = torch.linalg.vector_norm(prod_q2, dim=(1, 3)) / (q_frob[:, None] * o_norms_prev2[None, :]).clamp(min=1e-6)
+                    flat = c_q2.reshape(-1)
+                    vals, idxs = torch.topk(flat, k=4)
+                    for val_t, fi in zip(vals.tolist(), idxs.tolist()):
+                        dst_h = int(fi) // NUM_Q_HEADS
+                        src_h = int(fi) % NUM_Q_HEADS
+                        sc = round(val_t, 5)
+                        pk = (l - 2, src_h, l, "Q2", dst_h)
+                        ds = round(sc - prev_circuit_map.get(pk, sc), 5)
+                        skip2_circuits.append({"sl": l - 2, "sh": src_h, "dl": l, "dk": "Q2", "dh": dst_h, "s": sc, "ds": ds})
+                    del o_prev2_mat, prod_q2
+
+                # Head stats
+                q_heads_out = []
+                for h in range(NUM_Q_HEADS):
+                    q_heads_out.append({
+                        "h": h,
+                        "kv": h // 4,
+                        "qn": round(float(q_frob[h].item()), 4),
+                        "on": round(float(o_frob[h].item()), 4),
+                        "qd": round(float(q_delta[h].item()), 4),
+                        "od": round(float(o_delta[h].item()), 4),
+                        "rk": effective_rank(q_heads_t[h]),
+                    })
+                kv_heads_out = []
+                for kv_i in range(NUM_KV_HEADS):
+                    kv_heads_out.append({
+                        "kv": kv_i,
+                        "kn": round(float(k_frob[kv_i].item()), 4),
+                        "vn": round(float(v_frob[kv_i].item()), 4),
+                        "kd": round(float(k_delta[kv_i].item()), 4),
+                        "vd": round(float(v_delta[kv_i].item()), 4),
+                        "krk": effective_rank(k_heads_t[kv_i]),
+                        "vrk": effective_rank(v_heads_t[kv_i]),
+                    })
+
+                # Shift O-head history buffers
+                o_heads_prev2, o_norms_prev2 = o_heads_prev, o_norms_prev
+                o_heads_prev, o_norms_prev = o_heads_t, o_frob
+                del q, k, v, o, q_heads_t, k_heads_t, v_heads_t
+
+                # --- Real SwiGLU MLP Neurons (5,632 per layer -> 112,640 total) ---
+                gate, up, down = cur.get_layer_mlp(l)  # gate/up [5632, 2048], down [2048, 5632]
+                g_n = torch.linalg.vector_norm(gate, dim=1)          # [5632]
+                u_n = torch.linalg.vector_norm(up, dim=1)            # [5632]
+                d_n = torch.linalg.vector_norm(down, dim=0)          # [5632]
+                energy = (g_n * u_n * d_n).clamp(min=1e-12).pow(1.0 / 3.0)
+                gate_up_cos = ((gate * up).sum(dim=1) / (g_n * u_n).clamp(min=1e-6)).clamp(-1.0, 1.0)
+
+                # Project down_proj columns [2048, 5632] onto shared 2D semantic plane -> angle in [0, 2pi)
+                proj2 = basis[:, :2].T @ down  # [2, 5632]
+                angles = torch.atan2(proj2[1], proj2[0])  # [-pi, pi]
+
+                if prev_ctx is not None:
+                    pg, pu, pd = prev_ctx.get_layer_mlp(l)
+                    # Combined relative weight plasticity across gate + down
+                    dg = torch.linalg.vector_norm(gate - pg, dim=1) / torch.linalg.vector_norm(pg, dim=1).clamp(min=1e-6)
+                    dd = torch.linalg.vector_norm(down - pd, dim=0) / torch.linalg.vector_norm(pd, dim=0).clamp(min=1e-6)
+                    ndelta = 0.5 * (dg + dd)
+                    del pg, pu, pd, dg, dd
+                else:
+                    # For earliest snapshot, show deviation from layer median energy as early formation intensity
+                    med = energy.median().clamp(min=1e-6)
+                    ndelta = ((energy - med) / med).abs().clamp(0.0, 2.0)
+
+                # Pack 4 real float16 channels per neuron
+                neuron_bin[l, :, 0] = energy.numpy().astype(np.float16)
+                neuron_bin[l, :, 1] = gate_up_cos.numpy().astype(np.float16)
+                neuron_bin[l, :, 2] = angles.numpy().astype(np.float16)
+                neuron_bin[l, :, 3] = ndelta.numpy().astype(np.float16)
+
+                hist_counts, hist_edges = np.histogram(energy.numpy(), bins=12)
+                layers_out.append({
+                    "layer": l,
+                    "attn_norm_mean": round(float(attn_norm_w.mean().item()), 4),
+                    "attn_norm_std": round(float(attn_norm_w.std().item()), 4),
+                    "ffn_norm_mean": round(float(ffn_norm_w.mean().item()), 4),
+                    "ffn_norm_std": round(float(ffn_norm_w.std().item()), 4),
+                    "q_norm_mean": round(float(q_norm_w.mean().item()), 4),
+                    "k_norm_mean": round(float(k_norm_w.mean().item()), 4),
+                    "value_lam": vlam,
+                    "value_resid_gain": vresid_gain,
+                    "q_comp_mean": layer_q_comp_mean,
+                    "q_heads": q_heads_out,
+                    "kv_heads": kv_heads_out,
+                    "mlp": {
+                        "mean_energy": round(float(energy.mean().item()), 4),
+                        "p95_energy": round(float(torch.quantile(energy, 0.95).item()), 4),
+                        "max_energy": round(float(energy.max().item()), 4),
+                        "mean_delta": round(float(ndelta.mean().item()), 4),
+                        "p95_delta": round(float(torch.quantile(ndelta, 0.95).item()), 4),
+                        "mean_cos": round(float(gate_up_cos.mean().item()), 4),
+                        "pos_cos_pct": round(float((gate_up_cos > 0.1).float().mean().item() * 100.0), 2),
+                        "hist": [int(c) for c in hist_counts.tolist()],
+                        "hist_range": [round(float(hist_edges[0]), 3), round(float(hist_edges[-1]), 3)],
+                    },
+                })
+                del gate, up, down, g_n, u_n, d_n, energy, gate_up_cos, proj2, angles, ndelta
+                del q_norm_w, k_norm_w, attn_norm_w, ffn_norm_w
+        finally:
+            if prev_ctx is not None:
+                prev_ctx.__exit__(None, None, None)
+
+    circuits_combined = all_adj_circuits + skip2_circuits
+    # Compute global telemetry aggregates
+    e_all = neuron_bin[:, :, 0].astype(np.float32)
+    d_all = neuron_bin[:, :, 3].astype(np.float32)
+    c_scores = [c["s"] for c in all_adj_circuits]
+    c_deltas = [c["ds"] for c in all_adj_circuits]
+
+    meta_json = {
+        "schema": "orrery-neural-map-v1",
+        "id": src["id"],
+        "label": src["label"],
+        "tag": src["tag"],
+        "kind": src["kind"],
+        "step": src["step"],
+        "global_tokens": src["global_tokens"],
+        "val_loss": src["val_loss"],
+        "val_bpb": src["val_bpb"],
+        "timestamp_utc": src["timestamp_utc"],
+        "prev_id": prev_src["id"] if prev_src else None,
+        "extract_wall_s": round(time.perf_counter() - t0, 2),
+        "arch": {
+            "model": "zero-core-1b-gqa",
+            "params": 968973331,
+            "num_layers": NUM_LAYERS,
+            "hidden_size": HIDDEN_SIZE,
+            "intermediate_size": INTERMEDIATE_SIZE,
+            "num_q_heads": NUM_Q_HEADS,
+            "num_kv_heads": NUM_KV_HEADS,
+            "head_dim": HEAD_DIM,
+            "vocab_size": 32768,
+            "total_mlp_neurons": NUM_LAYERS * INTERMEDIATE_SIZE,
+            "total_q_heads": NUM_LAYERS * NUM_Q_HEADS,
+            "total_kv_heads": NUM_LAYERS * NUM_KV_HEADS,
+            "attn_value_residual": True,
+        },
+        "global_stats": {
+            "final_norm_mean": final_norm_mean,
+            "final_norm_std": final_norm_std,
+            "neuron_energy_mean": round(float(e_all.mean()), 4),
+            "neuron_energy_p95": round(float(np.percentile(e_all, 95)), 4),
+            "neuron_energy_p99": round(float(np.percentile(e_all, 99)), 4),
+            "neuron_delta_mean": round(float(d_all.mean()), 4),
+            "neuron_delta_p95": round(float(np.percentile(d_all, 95)), 4),
+            "circuit_mean": round(float(np.mean(c_scores)), 5) if c_scores else 0.0,
+            "circuit_max": round(float(np.max(c_scores)), 5) if c_scores else 0.0,
+            "circuit_delta_mean": round(float(np.mean(c_deltas)), 5) if c_deltas else 0.0,
+            "value_resid_gains": [ly["value_resid_gain"] for ly in layers_out],
+        },
+        "layers": layers_out,
+        "circuits": circuits_combined,
+        "embeddings": embeddings_out,
+    }
+    return meta_json, neuron_bin.tobytes()
+
+
+def sync_all(
+    run_dir: Path = RUN_DIR,
+    force: bool = False,
+    *,
+    tok_dir: Path | None = None,
+    out_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Scan checkpoints, extract missing snapshots on CPU, preserve rotated historical snapshots, and write index.json."""
+    run_dir = Path(run_dir).resolve()
+    target_out = Path(out_dir).resolve() if out_dir is not None else (run_dir / "neural_map")
+    snap_dir = target_out / "snapshots"
+    basis_path = target_out / "semantic_basis.npy"
+    resolved_tok_dir = (
+        Path(tok_dir).resolve()
+        if tok_dir is not None
+        else Path(os.environ.get("ORRERY_TOK_DIR") or (run_dir / "tokenizer"))
+    )
+
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    live_sources = discover_sources(run_dir)
+    live_by_id = {s["id"]: s for s in live_sources}
+
+    # Preserve ALL previously extracted snapshots (.json + .bin) in snap_dir so checkpoint rotation
+    # (`--keep-last 2`) never deletes historical morph points from the timeline on Rescan!
+    archived_by_id: dict[str, dict[str, Any]] = {}
+    for jf in sorted(snap_dir.glob("*.json")):
+        if jf.name in ("index.json", "index.json.tmp") or jf.name.endswith(".tmp"):
+            continue
+        bf = jf.with_suffix(".bin")
+        if not bf.is_file():
+            continue
+        try:
+            doc = json.loads(jf.read_text(encoding="utf-8"))
+            sid = str(doc.get("id") or jf.stem)
+            if sid not in live_by_id:
+                kind = doc.get("kind") or "archived_pt"
+                archived_by_id[sid] = {
+                    "id": sid,
+                    "label": format_snapshot_label(int(doc.get("global_tokens") or 0), doc.get("step"), kind=kind),
+                    "tag": doc.get("tag") or sid,
+                    "kind": kind,
+                    "path": None,
+                    "step": doc.get("step"),
+                    "global_tokens": int(doc.get("global_tokens") or 0),
+                    "val_loss": doc.get("val_loss"),
+                    "val_bpb": doc.get("val_bpb"),
+                    "timestamp_utc": doc.get("timestamp_utc") or "",
+                    "mtime": jf.stat().st_mtime,
+                }
+        except Exception:
+            continue
+
+    all_items = list(live_sources) + list(archived_by_id.values())
+    all_items.sort(key=lambda r: (r["global_tokens"], r["step"] or 0, r.get("mtime") or 0))
+    if not all_items:
+        return {"snapshots": [], "error": "no checkpoints found"}
+
+    basis = (
+        load_or_build_semantic_basis(live_sources, out_dir=target_out)
+        if live_sources
+        else np.load(basis_path).astype(np.float32)
+    )
+    emb_tokens = select_embedding_tokens(resolved_tok_dir)
+
+    index_entries: list[dict[str, Any]] = []
+    seen_json_by_id: dict[str, dict[str, Any]] = {}
+    prev_live_src: dict[str, Any] | None = None
+    prev_json: dict[str, Any] | None = None
+
+    for src in all_items:
+        jpath = snap_dir / f"{src['id']}.json"
+        bpath = snap_dir / f"{src['id']}.bin"
+        has_live_file = src.get("path") is not None and Path(src["path"]).is_file()
+        need = (force and has_live_file) or (not jpath.is_file()) or (not bpath.is_file())
+
+        if need and has_live_file:
+            print(f"[neural-map] Extracting {src['id']} ({src['label']}) from {src['path'].name}...", flush=True)
+            cur_json, bin_bytes = extract_snapshot(src, prev_live_src, basis, emb_tokens, prev_json)
+            tmp_b = bpath.with_suffix(".bin.tmp")
+            tmp_j = jpath.with_suffix(".json.tmp")
+            tmp_b.write_bytes(bin_bytes)
+            tmp_j.write_text(json.dumps(cur_json, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp_b, bpath)
+            os.replace(tmp_j, jpath)
+            print(
+                f"  done in {cur_json['extract_wall_s']}s | bin={len(bin_bytes):,}B "
+                f"json={jpath.stat().st_size:,}B | energy_mean={cur_json['global_stats']['neuron_energy_mean']} "
+                f"circuit_mean={cur_json['global_stats']['circuit_mean']}",
+                flush=True,
+            )
+        else:
+            cur_json = json.loads(jpath.read_text(encoding="utf-8"))
+
+        # Normalize label, recompute exact circuit deltas against visible preceding snapshot,
+        # and annotate exact weight-delta baseline & token-rate normalized plasticity.
+        norm_label = format_snapshot_label(
+            int(cur_json.get("global_tokens") or 0),
+            cur_json.get("step"),
+            kind=cur_json.get("kind"),
+        )
+        dirty = cur_json.get("label") != norm_label
+        cur_json["label"] = norm_label
+
+        # Identify true weight-delta baseline (prev_id recorded at extraction time if still in timeline, else prev_json)
+        orig_prev_id = cur_json.get("prev_id")
+        base_doc = seen_json_by_id.get(orig_prev_id) if orig_prev_id else prev_json
+        if base_doc is None and prev_json is not None:
+            base_doc = prev_json
+
+        old_cdm = (cur_json.get("global_stats") or {}).get("circuit_delta_mean")
+        _recompute_circuit_deltas(cur_json, prev_json)
+        _annotate_gap_metrics(
+            cur_json,
+            prev_json,
+            delta_baseline_id=base_doc.get("id") if base_doc else None,
+            delta_baseline_tokens=int(base_doc.get("global_tokens") or 0) if base_doc else None,
+            delta_baseline_label=base_doc.get("label") if base_doc else None,
+        )
+        cur_json["timeline_prev_id"] = prev_json.get("id") if prev_json else None
+        if dirty or old_cdm != (cur_json.get("global_stats") or {}).get("circuit_delta_mean") or "delta_tokens" not in (cur_json.get("global_stats") or {}):
+            tmp_j = jpath.with_suffix(".json.tmp")
+            tmp_j.write_text(json.dumps(cur_json, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp_j, jpath)
+
+        seen_json_by_id[cur_json["id"]] = cur_json
+        index_entries.append({
+            "id": cur_json["id"],
+            "label": cur_json["label"],
+            "tag": cur_json["tag"],
+            "kind": cur_json["kind"],
+            "step": cur_json["step"],
+            "global_tokens": cur_json["global_tokens"],
+            "val_loss": cur_json["val_loss"],
+            "val_bpb": cur_json["val_bpb"],
+            "timestamp_utc": cur_json["timestamp_utc"],
+            "prev_id": cur_json.get("prev_id"),
+            "timeline_prev_id": cur_json.get("timeline_prev_id"),
+            "delta_baseline_id": cur_json.get("delta_baseline_id"),
+            "delta_baseline_label": cur_json.get("delta_baseline_label"),
+            "delta_tokens": cur_json.get("delta_tokens", 0),
+            "global_stats": cur_json["global_stats"],
+            "json_url": f"/api/snapshot/{cur_json['id']}.json",
+            "bin_url": f"/api/snapshot/{cur_json['id']}.bin",
+        })
+        if has_live_file:
+            prev_live_src = src
+        prev_json = cur_json
+
+    index_doc = {
+        "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "count": len(index_entries),
+        "snapshots": index_entries,
+    }
+    tmp_idx = snap_dir / "index.json.tmp"
+    tmp_idx.write_text(json.dumps(index_doc, indent=2), encoding="utf-8")
+    os.replace(tmp_idx, snap_dir / "index.json")
+    return index_doc
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Extract real Orrery 1B 3D neural map telemetry (CPU-only).")
+    ap.add_argument("--run-dir", type=Path, default=RUN_DIR)
+    ap.add_argument("--tok-dir", type=Path, default=None)
+    ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+    idx = sync_all(args.run_dir, force=args.force, tok_dir=args.tok_dir, out_dir=args.out_dir)
+    print(f"EXTRACTOR_OK count={idx.get('count')} snapshots={[s['label'] for s in idx.get('snapshots', [])]}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

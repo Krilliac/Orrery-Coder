@@ -1,0 +1,264 @@
+"""CPU unit tests for orrery-zero/ops web viewers, HF cloud bridge, security, and path hygiene."""
+from __future__ import annotations
+
+import argparse
+import http.client
+import importlib.util
+import json
+import re
+import sys
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+OPS_ROOT = REPO_ROOT / "orrery-zero" / "ops"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_hf_cloud_bridge_parses_steps_evals_scrubs_secrets_and_uses_actual_usd(tmp_path: Path) -> None:
+    bridge = _load_module("ops_hf_cloud_bridge", OPS_ROOT / "dashboard" / "hf_cloud_bridge.py")
+
+    for secret_sample, leaked_fragment in (
+        ("token=hf_AbCdEfGhIjKlMnOpQrStUvWxYz", "hf_AbCdEf"),
+        ("--diloco-psk supersecretkey123", "supersecretkey123"),
+        ("--psk=anothersecret999", "anothersecret999"),
+        ("ORRERY_DILOCO_PSK=mytopsecretvalue", "mytopsecretvalue"),
+        ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload", "eyJhbGci"),
+    ):
+        scrubbed = bridge.scrub_secrets(secret_sample)
+        assert "[REDACTED]" in scrubbed
+        assert leaked_fragment not in scrubbed
+
+    sample = [
+        "Device: cuda (NVIDIA RTX PRO 6000 Blackwell Server Edition) | rank=0/1 ddp=False",
+        "step     1/20000 | seq=2048 | loss=1.5200 | ce=1.5200 | lr_mult=0.0500 | ep=0 | tok=262,144 | 5,200 tok/s | wall=50.4s",
+        "step     2/20000 | seq=2048 | loss=1.4810 | ce=1.4810 | lr_mult=0.1000 | ep=0 | tok=524,288 | 9,412 tok/s | wall=55.6s",
+        "step     3/20000 | seq=2048 | loss=1.4520 | ce=1.4520 | lr_mult=0.1500 | ep=0 | tok=786,432 | 12,934 tok/s | wall=60.8s",
+        "  EVAL step 3 (wall=64.0s): {'val_loss': 1.5421, 'val_bpb': 0.7036, 'val_ppl': 4.67}",
+    ]
+    parsed = bridge.parse_hf_job_logs(
+        sample,
+        job_id="job-test-1",
+        burst_index=1,
+        handoff_tokens=2_224_160_768,
+        handoff_step=12600,
+    )
+    assert parsed["device_name"] == "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    assert len(parsed["trains"]) == 3
+    last = parsed["trains"][-1]
+    assert last["step"] == 12603
+    assert last["cloud_step"] == 3
+    assert last["tokens"] == 2_224_160_768 + 786_432
+    assert last["recent_tok_s"] > 49_000.0
+    assert len(parsed["evals"]) == 1
+    assert parsed["evals"][0]["val_loss"] == 1.5421
+    assert parsed["evals"][0]["val_bpb"] == 0.7036
+
+    # Spend ledger must honor actual_usd on finalized_from_evidence entries
+    ledger = tmp_path / "spend.json"
+    ledger.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"job_id": "j1", "status": "finalized_from_evidence", "estimated_usd": 10.0, "actual_usd": 1.25},
+                    {"job_id": "j2", "status": "pending", "estimated_usd": 2.50},
+                    {"job_id": "j3", "status": "submitted", "estimated_usd": 0.75},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert bridge._read_spend_ledger_usd(ledger) == pytest.approx(4.50, abs=1e-4)
+    assert bridge._read_spend_ledger_usd(tmp_path / "missing.json") is None
+
+
+def test_dashboard_server_path_confinement_and_secret_scrubbing(tmp_path: Path) -> None:
+    dash_dir = str(OPS_ROOT / "dashboard")
+    if dash_dir not in sys.path:
+        sys.path.insert(0, dash_dir)
+    srv_mod = _load_module("ops_dashboard_server", OPS_ROOT / "dashboard" / "server.py")
+
+    root = tmp_path / "run_a"
+    sibling = tmp_path / "run_a_sibling"
+    root.mkdir()
+    sibling.mkdir()
+    inside = root / "exports" / "stage1"
+    inside.mkdir(parents=True)
+    outside = sibling / "secret.bin"
+    outside.write_bytes(b"x")
+
+    assert srv_mod._is_confined_path(root, "exports/stage1") == inside.resolve()
+    assert srv_mod._is_confined_path(root, ".") == root.resolve()
+    assert srv_mod._is_confined_path(root, str(outside)) is None
+    assert srv_mod._is_confined_path(root, "../run_a_sibling/secret.bin") is None
+    assert srv_mod._is_confined_path(root, "exports/\x00bad") is None
+
+    scrubbed = srv_mod.scrub_secrets("cmd --diloco-psk=abc123456789 HF_TOKEN=hf_SecretToken99999")
+    assert "abc123456789" not in scrubbed
+    assert "hf_SecretToken99999" not in scrubbed
+
+
+def test_neural_map_discover_format_reader_and_confined_sync(tmp_path: Path) -> None:
+    ext = _load_module("ops_neural_extractor", OPS_ROOT / "neural_map" / "extractor.py")
+    ckpt_dir = tmp_path / "cloud_relay" / "checkpoints" / "hf_step_0014000"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "model.safetensors").write_bytes(b"stub")
+    (ckpt_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": "hf_step_0014000",
+                "source": "hf_cloud",
+                "step": 14000,
+                "global_tokens": 3_120_000_000,
+                "val_loss": 1.4912,
+                "val_bpb": 0.6801,
+                "weight_file": "model.safetensors",
+            }
+        ),
+        encoding="utf-8",
+    )
+    found = ext.discover_sources(tmp_path)
+    assert len(found) == 1
+    assert found[0]["id"] == "hf_step_0014000"
+    assert found[0]["kind"] == "hf_cloud"
+    assert " · HF" in found[0]["label"]
+    assert ext.format_snapshot_label(3_120_000_000, 14000, kind="hf_cloud") == "3.120B · HF (s14000)"
+    assert ext.format_snapshot_label(3_120_000_000, 14000, kind="export") == "3.120B (s14000)"
+
+    # CheckpointReader strips _orig_mod. prefixes and uses weights_only=True
+    pt_path = tmp_path / "compiled.pt"
+    torch.save(
+        {
+            "step": 7,
+            "tokens_seen": 1024,
+            "model_state_dict": {
+                "_orig_mod.model.embed_tokens.weight": torch.ones((4, 4), dtype=torch.bfloat16),
+                "model.trunk.0._orig_mod.mixer.o_proj.weight": torch.zeros((4, 4), dtype=torch.bfloat16),
+            },
+        },
+        pt_path,
+    )
+    with ext.CheckpointReader(pt_path) as rdr:
+        ks = rdr.keys()
+        assert "model.embed_tokens.weight" in ks
+        assert "model.trunk.0.mixer.o_proj.weight" in ks
+        assert rdr.get("model.embed_tokens.weight").dtype == torch.float32
+
+    # Empty run_dir sync creates neural_map/snapshots strictly inside tmp_path, NEVER in OPS_ROOT
+    empty_run = tmp_path / "empty_run"
+    empty_run.mkdir()
+    res = ext.sync_all(empty_run)
+    assert res["snapshots"] == []
+    assert (empty_run / "neural_map" / "snapshots").is_dir()
+    assert not (OPS_ROOT / "neural_map" / "snapshots").exists()
+
+
+def test_neural_map_server_csrf_and_loopback_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    nm_dir = str(OPS_ROOT / "neural_map")
+    if nm_dir not in sys.path:
+        sys.path.insert(0, nm_dir)
+    nm_srv = _load_module("ops_neural_map_server", OPS_ROOT / "neural_map" / "server.py")
+    nm_srv.configure_paths(tmp_path)
+    assert nm_srv.avail_ram_gb() > 0.0
+
+    # Prevent background extractor thread from actually touching disk during HTTP test
+    monkeypatch.setattr(nm_srv, "maybe_sync_checkpoints", lambda force=False: {"status": "ok"})
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), nm_srv.NeuralMapHandler)
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        # GET /api/rescan must be rejected with 405
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/rescan")
+        r = conn.getresponse()
+        r.read()
+        assert r.status == 405
+
+        # POST /api/rescan without token -> 403
+        conn.request("POST", "/api/rescan", body=b"{}")
+        r = conn.getresponse()
+        r.read()
+        assert r.status == 403
+
+        # POST /api/rescan with evil Origin (including localhost prefix spoofing) -> 403 even with valid token
+        for evil_origin in ("https://evil.example", "http://localhost.evil.com", "http://127.0.0.1.evil.com"):
+            conn.request(
+                "POST",
+                "/api/rescan",
+                body=b"{}",
+                headers={"X-Orrery-Token": nm_srv.CSRF_TOKEN, "Origin": evil_origin},
+            )
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 403, f"Origin {evil_origin!r} must be rejected"
+
+        # GET /api/snapshots with spoofed Host header ([::1].evil.com / localhost.evil.com) -> 403
+        for evil_host in ("[::1].evil.com:8789", "localhost.evil.com:8789", "evil.example:8789"):
+            conn.request("GET", "/api/snapshots", headers={"Host": evil_host})
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 403, f"Host {evil_host!r} must be rejected"
+
+        # POST /api/rescan with valid CSRF token -> 200
+        conn.request(
+            "POST",
+            "/api/rescan",
+            body=b"{}",
+            headers={"X-Orrery-Token": nm_srv.CSRF_TOKEN, "Origin": f"http://127.0.0.1:{port}"},
+        )
+        r = conn.getresponse()
+        body = json.loads(r.read().decode("utf-8"))
+        assert r.status == 200
+        assert body["queued"] is True
+        conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_stage1_cloud_relay_validates_minutes_and_checkpoint_pipeline_gates_upload(tmp_path: Path) -> None:
+    relay = _load_module("ops_stage1_cloud_relay", OPS_ROOT / "stage1_cloud_relay.py")
+    bad_args = argparse.Namespace(max_minutes=0, flavor="rtx-pro-6000")
+    with pytest.raises(ValueError, match="max-minutes"):
+        relay.launch_single_burst(bad_args)
+
+    cp = _load_module("ops_checkpoint_pipeline", OPS_ROOT / "checkpoint_pipeline.py")
+    with pytest.raises(ValueError, match="non-empty"):
+        cp.upload_stage_to_private_hf("", {}, {"ok": True}, {}, {})
+    with pytest.raises(RuntimeError, match="smoke test failed"):
+        cp.upload_stage_to_private_hf("u/private-repo", {}, {"ok": False}, {}, {})
+
+
+def test_ops_tree_has_no_hardcoded_user_paths_or_secrets() -> None:
+    bad_patterns = [
+        re.compile(r"[A-Za-z]:\\(?:Users|OrreryRuns|OrreryData|sonder-eco|stress9060)", re.IGNORECASE),
+        re.compile(r"hf_[A-Za-z0-9]{20,}"),
+        re.compile(r"10\.77\.0\.\d+"),
+        re.compile(r"node1-link", re.IGNORECASE),
+        re.compile(r"\bdisk_d_(?:free|total)_gib\b"),
+    ]
+    checked = 0
+    for fp in sorted(OPS_ROOT.rglob("*")):
+        if not fp.is_file() or fp.suffix not in (".py", ".html", ".js", ".css", ".md"):
+            continue
+        checked += 1
+        txt = fp.read_text(encoding="utf-8")
+        for pat in bad_patterns:
+            m = pat.search(txt)
+            assert m is None, f"Disallowed machine-specific/secret pattern {pat.pattern!r} matched in {fp}: {m.group(0)!r}"
+    assert checked >= 10

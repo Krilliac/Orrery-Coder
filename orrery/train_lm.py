@@ -4492,6 +4492,12 @@ def _main_body(
 
     if args.resume is not None:
         model = OrreryForCausalLM.from_pretrained(args.resume)
+        # HF exports persist BF16 weights; restore FP32 master weights on --resume so RMSNorm, QK-Norm,
+        # embeddings, and value_lam remain FP32 (required by --sr-bf16-weights FP32 guards and FP32 training).
+        if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
+            model = model.to(dtype=torch.float32)
+            if getattr(model.config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
+                model.tie_weights()
         cfg = model.config
         if getattr(args, "rope_theta", None) is not None:
             old_theta = float(getattr(cfg, "rope_theta", 10000.0))

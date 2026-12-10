@@ -1,0 +1,10 @@
+# Orrery Ops — Live Web Viewers, Milestone Exporter & HF Cloud Relay
+
+Portable, CPU-only (`CUDA_VISIBLE_DEVICES=-1`, `0 MB` local GPU VRAM) operational tools for monitoring and exporting Orrery 1B training runs across both local 2-GPU DiLoCo and Hugging Face Jobs cloud GPU bursts:
+
+- **`dashboard/` (`:8788` Orrery Command Center):** Localhost-only (`127.0.0.1`) control & telemetry dashboard with CSRF-protected POST controls, secret-scrubbed log tails, CPU-only Model Playground, and **`hf_cloud_bridge.py`** for live HF Jobs GPU monitoring (`HfApi.inspect_job` + `fetch_job_logs` + remote `latest.json`, budget tracker, gold HF continuation curve, and 1-click snapshot pull to the 3D Neural Map).
+- **`neural_map/` (`:8789` 3D Live Neural Map):** Real-weight Three.js telemetry viewer (112,640 SwiGLU neurons, 320Q/80KV GQA heads, value-residual skip core, inter-layer circuits, 3D PCA token embeddings) with CPU mmap `extractor.py` supporting local `.pt` / HF `.safetensors` exports AND pulled HF Cloud checkpoints (`*.B · HF`). Pass `--run-dir <path>` so snapshots live under `<run_dir>/neural_map/snapshots/` (never inside the git repo). Vendor Three.js r160+ (`three.module.min.js` and `OrbitControls.js`) into `<run_dir>/neural_map/vendor/` (or `neural_map/vendor/`) before opening the 3D scene offline.
+- **`checkpoint_pipeline.py`:** CPU-only `.pt` → HF safetensors + GGUF export, faithful CPU `OrreryForCausalLM` + optional value-residual `sonder-infer` smoke verification, and fail-closed `private=True` HF stage upload (`HF_HUB_DISABLE_XET=1`).
+- **`stage1_cloud_relay.py`:** Dry-run-by-default HF Jobs Stage 1 relay burst launcher and fail-closed sequential burst supervisor (strict cumulative USD spend cap, `--staging-family` single-family pretrain reuse, automatic `active_relay.json` updates for `:8788` and `:8789`).
+
+All host-specific paths are configured via CLI flags or environment variables (`ORRERY_RUN_DIR`, `ORRERY_TOK_DIR`, `ORRERY_REPO_ROOT`, `ORRERY_HF_REPO`, `ORRERY_HF_NAMESPACE`, `ORRERY_NODE1_SSH_HOST`, `ORRERY_NODE1_WORK_DIR`, `ORRERY_SONDER_INFER_BIN`).
