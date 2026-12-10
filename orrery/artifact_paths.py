@@ -107,18 +107,21 @@ _POSIX_LOCAL_ROOTS = ("tmp", "var", "srv", "opt", "mnt", "media", "Volumes", "pr
                       "workspace")
 _STATIC_LOCAL_PATH = (
     r"[A-Za-z]:(?:\\|/(?!/))"                      # a drive letter anywhere: C:\  C:/  -IC:\  /FoC:\  1C:\
-    r"|(?<![A-Za-z0-9])[A-Za-z]:[^\s\\/:\"'|]+[\\/]"  # a drive-relative path: C:Users\x
+    r"|(?:^|(?<=[\s\"'=(,]))[A-Za-z]:[A-Za-z][A-Za-z0-9._$~ -]*[\\/]"  # a drive-relative path: C:Users\x
     r"|\\\\[?.]\\"                                 # \\?\ and \\.\ prefixes
     r"|\\\\[^\\/\s]+[\\/]"                         # UNC \\server\ (also \\wsl$\)
-    r"|(?<!:)//[^/\s]+/"                           # //server/ (not the // of scheme://)
-    r"|[\"']/"                                     # a quoted absolute POSIX path (as on main)
+    r"|(?:^|(?<=[\s\"'=(,]))//[A-Za-z0-9._$-]+/"   # //server/ starting a token (not scheme:// nor a//b in code)
+    r"|[\"']/[A-Za-z0-9._~$-]"                     # a quoted absolute POSIX path
     r"|[\\/](?:home|users|root|documents and settings)[\\/]"
     r"|[\\/](?:appdata|onedrive[^\\/]*|desktop|documents|downloads)[\\/]"  # profile folders, also in a truncated tail
-    r"|/(?:" + "|".join(_POSIX_LOCAL_ROOTS) + r")(?![A-Za-z0-9])"
-    r"|file:"
+    # a local POSIX root that starts a path (token start, or after a quote, whitespace, = : ( , or a -I -L -o /Fo
+    # flag) and ends at / or the token's end; `factory/data/` or `/data_pipeline` is not one
+    r"|(?:^|(?<=[\s\"'=:(,])|(?<=-I)|(?<=-L)|(?<=-o)|(?<=/Fo))/(?:" + "|".join(_POSIX_LOCAL_ROOTS)
+    + r")(?=/|$|[\s\"'),;:\]])"
+    r"|(?<![A-Za-z0-9_])file:(?=/|\\|[A-Za-z]:|%)"  # a file: URL
     r"|%5c|%2f|[A-Za-z]%3a"                        # percent-encoded separators and drive colons
-    r"|~[A-Za-z0-9._-]*/"                          # ~/ and ~name/
-    r"|(?:^|(?<=[\s=(\[,;:]))/[A-Za-z0-9._~$-]"   # any other absolute POSIX path that starts a word
+    r"|(?:^|(?<=[\s\"'=:(,]))~[A-Za-z0-9._-]*/"     # ~/ and ~name/ starting a path
+    r"|(?:^|(?<=[\s=(\[,;:]))/[A-Za-z0-9._~$]"    # any other absolute POSIX path that starts a word
 )
 
 

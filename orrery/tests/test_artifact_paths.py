@@ -411,5 +411,85 @@ def test_text_without_local_paths_is_kept(local_user):
         assert ap.portable_value(text, Path("/w")) == text
     root = Path("Z:/w") if os.name == "nt" else Path("/w")
     assert ap.portable_value({"p": str(root / "sub" / "f.json")}, root) == {"p": "<WORK>/sub/f.json"}
-    # a single path token is labelled, but a label that still names a local root is blanked too
-    assert ap.portable_value(str(root / "tmp" / "f.json"), root) == ap.REDACTED_DIAGNOSTIC
+    # a single path token is labelled; a repo-relative label keeps components named like local roots
+    assert ap.portable_value(str(root / "tmp" / "f.json"), root) == "<WORK>/tmp/f.json"
+    # ... but one under a user-directory component never keeps that component
+    under_home = ap.portable_value(str(root / "x" / _w("{H}") / "f.json"), root)
+    assert under_home == ap.REDACTED_DIAGNOSTIC or under_home.startswith("<WORK>/external/")
+
+
+# Repo-relative paths that receipts record (code-identity file lists, corpus manifests): never redacted.
+REPO_RELATIVE = ["orrery/data_pipeline.py", "orrery-zero/factory/data/x.json", "orrery-zero/ops/run_status.py",
+                 "orrery-zero/tmp_cache/x", "docs/var_names.md", "orrery-zero/eval/multilang/data/humaneval.jsonl",
+                 "orrery-zero/run/x.py", "a/var/b", "src/opt/x", "data/media/y", "x/scratch/z", "w/workspace/q",
+                 "app_file: app.py", "data[n//2] + data[n//2-1]", "sum(v[i:i+w])/w", "${t//[^aeiou]/}",
+                 "https://people.example.edu/~someone/APPS.tar.gz", "--- FILE: <path> ---"]
+
+
+@pytest.mark.parametrize("text", REPO_RELATIVE)
+def test_repo_relative_paths_and_code_are_kept(local_user, text):
+    assert ap.portable_value(text, Path("/w")) == text
+
+
+@pytest.mark.parametrize("text", ["-I/media/x", "-L/tmp/x", "--out=/tmp/x", "/FoC:" + B + "x", "-o/var/x", "x /run",
+                                  "(/data/x)", "'/srv/a'", "PATH=/usr/bin:/opt/b"])
+def test_local_roots_that_start_a_path_are_caught(local_user, text):
+    assert ap.portable_value("err " + text + " end", Path("/w")) == ap.REDACTED_DIAGNOSTIC
+
+
+def _names_a_local_path(text: str) -> bool:
+    """Reference for the guard: a drive, a UNC / extended prefix, a user or profile directory, ~/, or an absolute
+    POSIX path that starts a token. Independent of (and simpler than) the production detector."""
+    return re.search(r"[A-Za-z]:[\\/]|\\\\\S|[\\/](?:home|users|root|appdata|desktop|documents|downloads)[\\/]"
+                     r"|(?:^|[\s\"'=(,:\[])(?:~[\w.-]*)?/[\w.~$-]", text, re.IGNORECASE) is not None
+
+
+def _committed_strings():
+    import subprocess
+
+    files = subprocess.run(["git", "ls-files", "orrery/*.json", "orrery/*.jsonl", "orrery/*.md", "orrery-zero/*.json",
+                            "orrery-zero/*.jsonl", "orrery-zero/*.md"], cwd=ROOT, capture_output=True, text=True,
+                           check=True).stdout.split()
+    assert len(files) > 50  # the scan must actually see the repo's receipts, manifests and docs
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                yield k
+                yield from walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                yield from walk(v)
+        elif isinstance(obj, str):
+            yield obj
+
+    for name in files:
+        text = (ROOT / name).read_text(encoding="utf-8", errors="replace")
+        if name.endswith(".md"):
+            items = text.splitlines()
+        elif name.endswith(".jsonl"):
+            items = [s for line in text.splitlines() if line.strip() for s in walk(json.loads(line))]
+        else:
+            items = list(walk(json.loads(text)))
+        for s in items:
+            yield name, s
+
+
+def test_committed_receipts_manifests_and_docs_without_local_paths_are_unchanged(monkeypatch):
+    """Guard against over-matching: every string in the committed json / jsonl / md files under orrery/ and orrery-zero/
+    that names no drive, UNC path, user or profile directory or absolute path comes back unchanged (repo-relative
+    paths in identity lists and manifests included). No exceptions are needed today. Run without this machine's user
+    name / home / temp dir, which blank any string containing them on purpose."""
+    for k in ("USERNAME", "USERPROFILE", "HOME", "USER", "LOGNAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(ap.tempfile, "gettempdir", lambda: "/qb-neutral-temp")
+    checked = 0
+    changed = []
+    for name, s in _committed_strings():
+        if len(s) > ap.MAX_DIAGNOSTIC_CHARS or _names_a_local_path(s):
+            continue
+        checked += 1
+        if ap.portable_value(s, ROOT) != s:
+            changed.append((name, s[:120]))
+    assert checked > 5000, checked
+    assert not changed, changed[:20]
