@@ -12,13 +12,14 @@ import re
 from pathlib import Path
 import warnings
 
-from orrery.artifact_paths import default_work_root
+from orrery.artifact_paths import resolve_work_root
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 import os
 
 try:
-    WORK = default_work_root()  # import-time default; ExclusionRegistry re-resolves per instance
-except ValueError:  # keep the module importable; ExclusionRegistry() fails loudly instead
-    WORK = Path.home() / "orrery-work"
+    WORK = resolve_work_root(_REPO_ROOT)  # import-time default; ExclusionRegistry re-resolves per instance
+except ValueError:  # only a set-but-invalid ORRERY_WORK_ROOT raises; keep the module importable
+    WORK = _REPO_ROOT.parent
 REPO = WORK / "publish-orrery" / "repository"
 _SCRATCH_DIR = Path(os.environ.get("ORRERY_EVAL_SCRATCH_ROOT") or (Path.home() / "orrery-scratch"))
 SCRATCH_DATA = _SCRATCH_DIR / "data"
@@ -242,7 +243,9 @@ class ExclusionRegistry:
         self.historical_qa_scopes: set[str] = set()
         self.historical_python_expressions: set[str] = set()
         self.source_manifests_checked: list[str] = []
-        self.work = default_work_root()  # ORRERY_WORK_ROOT or the publish-orrery layout; raises ValueError otherwise
+        # ORRERY_WORK_ROOT, else the publish-orrery layout, else the repo's parent. Never raises for a clean clone:
+        # a missing workspace shows up as the zero-manifest RuntimeWarning below, not as an exception.
+        self.work = resolve_work_root(_REPO_ROOT)
         self._load()
         if not self.source_manifests_checked:
             warnings.warn(
