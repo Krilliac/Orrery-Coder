@@ -110,7 +110,9 @@ def measure_sparsity(
             stats[layer].add(args[0][0].float())
         return hook
 
-    for seq in sequences:
+    t0 = time.perf_counter()
+    for k, seq in enumerate(sequences):
+        print(f"  sequence {k + 1}/{len(sequences)} ({time.perf_counter() - t0:.0f}s)", file=sys.stderr, flush=True)
         handles = [b.ffn.ffn.down_proj.register_forward_pre_hook(make_hook(i)) for i, b in enumerate(blocks)]
         try:
             model(input_ids=torch.tensor([list(seq)], dtype=torch.long), **kwargs)

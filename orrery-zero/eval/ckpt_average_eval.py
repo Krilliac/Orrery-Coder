@@ -69,7 +69,10 @@ def score_model(model: torch.nn.Module, sequences: Sequence[Sequence[int]], byte
     from orrery.train_lm import evaluate_val
 
     rows = []
-    for seq in sequences:
+    t0 = time.perf_counter()
+    for k, seq in enumerate(sequences):
+        if k % 8 == 0:
+            print(f"  scoring sequence {k}/{len(sequences)} ({time.perf_counter() - t0:.0f}s)", flush=True)
         x = torch.tensor([list(seq)], dtype=torch.long)
         r = evaluate_val(model, [x], torch.device("cpu"), with_raw=True, byte_table=byte_table)
         rows.append({"nll_nats": float(r["_raw_val_nll"]), "bytes": int(r["val_bytes"]), "tokens": int(r["val_tokens"])})
