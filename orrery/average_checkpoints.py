@@ -6,7 +6,7 @@ apart) is a free-gain candidate before the decay; this is the tool that builds t
 * ``--mode uniform``: every input weighs ``1/N``.
 * ``--mode ema --ema-decay d``: the inputs are given oldest first and weigh ``d ** (N - 1 - i)``, normalised to sum
   to 1 (the newest one weighs most). ``--weights`` gives explicit weights instead (normalised).
-* The average is built one tensor at a time in float32 from memory mapped inputs, so peak RAM is about two float32
+* The average is built one tensor at a time in float64 from memory mapped inputs, so peak RAM is about two float64
   tensors plus the (input dtype) output that is held until it is written. The output keeps each tensor's input
   dtype; non floating tensors must be identical in every input and are copied.
 * It refuses inputs whose ``config.json``, ``tokenizer.json`` (and ``tokenizer_config.json``), tensor names, shapes
@@ -160,9 +160,9 @@ def average_checkpoints(
                         raise AverageError(f"non floating tensor {key!r} differs in {f}; it cannot be averaged")
                 averaged[key] = first.clone()
                 continue
-            acc = first.to(torch.float32).mul_(w[0])
+            acc = first.to(torch.float64).mul_(w[0])
             for h, wi in zip(handles[1:], w[1:]):
-                acc.add_(h.get_tensor(key).to(torch.float32), alpha=wi)
+                acc.add_(h.get_tensor(key).to(torch.float64), alpha=wi)
             if not bool(torch.isfinite(acc).all()):
                 raise AverageError(f"tensor {key!r} has non finite values in the average")
             averaged[key] = acc.to(first.dtype).contiguous()
@@ -191,7 +191,7 @@ def average_checkpoints(
         "config_sha256": sha256_file(out / "config.json"),
         "tensor_count": n_tensors,
         "output": {"path": str(weights_out), "sha256": sha256_file(weights_out), "bytes": weights_out.stat().st_size},
-        "accumulate_dtype": "float32",
+        "accumulate_dtype": "float64",
     }
     (out / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
