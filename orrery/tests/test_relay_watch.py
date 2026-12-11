@@ -171,3 +171,55 @@ def test_main_auto_mode_picks_what_exists(tmp_path: Path, capsys):
     empty = tmp_path / "empty"
     empty.mkdir()
     assert rw.main(["--run-dir", str(empty), "--once"]) == 2
+
+
+def _sync(step, remote=0, t="2026-12-11T06:44:03+00:00"):
+    d = {"event": "diloco_sync", "time_utc": t, "step": step, "main_tokens": 6553600,
+         "remote_tokens": remote, "remote_steps": 0 if not remote else 50,
+         "remote_worker_id": None if not remote else "node1"}
+    return json.dumps(d)
+
+
+def _loc(lines, ls):
+    return rw.check_local_events(lines, ls, now_s=0, stall_min=25, loss_ceiling=3.0)
+
+
+def test_worker_absent_after_two_main_only_rounds():
+    ls = rw.LocalState()
+    ev = _loc([_sync(25781), _sync(25831)], ls)
+    assert ev == ["LOCAL WORKER ABSENT: last 2 sync rounds main-only (remote_tokens 0) "
+                  "since step 25781 / time 2026-12-11T06:44:03+00:00"]
+    missing = rw.LocalState()  # a missing remote_tokens field counts as absent
+    ev = _loc([json.dumps({"event": "diloco_sync", "step": 1}), json.dumps({"event": "diloco_sync", "step": 2})], missing)
+    assert len(ev) == 1 and "since step 1" in ev[0]
+
+
+def test_no_worker_alert_after_single_main_only_round():
+    ls = rw.LocalState()
+    assert _loc([_sync(1)], ls) == []
+    assert _loc([_sync(2, remote=100)], ls) == []  # streak broken by a participating round
+    assert _loc([_sync(3)], ls) == []
+
+
+def test_worker_back_event_once():
+    ls = rw.LocalState()
+    _loc([_sync(1), _sync(2)], ls)
+    ev = _loc([_sync(3, remote=6553600)], ls)
+    assert ev == ["LOCAL WORKER BACK: step 3 remote_tokens 6553600"]
+    assert _loc([_sync(4, remote=6553600)], ls) == []
+    assert len(_loc([_sync(5), _sync(6)], ls)) == 1  # a new absence reports again
+
+
+def test_worker_absent_not_repeated_while_unchanged():
+    ls = rw.LocalState()
+    assert len(_loc([_sync(1), _sync(2)], ls)) == 1
+    assert _loc([_sync(3), _sync(4), _sync(5)], ls) == []
+
+
+def test_no_worker_alert_without_diloco_events():
+    ls = rw.LocalState()
+    assert _loc([_train(1), _train(2), _train(3)], ls) == []
+    ls2 = rw.LocalState()
+    ev = rw.check_local_events([_sync(1), _sync(2), _sync(3)], ls2, now_s=0, stall_min=25,
+                               loss_ceiling=3.0, absent_rounds=3)
+    assert len(ev) == 1 and "last 3 sync rounds" in ev[0]
