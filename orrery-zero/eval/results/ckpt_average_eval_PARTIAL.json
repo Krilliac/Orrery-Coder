@@ -1,7 +1,15 @@
 {
-  "status": "INCOMPLETE: the Node1 run was still scoring when this was committed; only the baseline pooled bpb had finished",
+  "status": "NOT OBTAINED: averaged-model scores missing. The Node1 run was killed by a Node1 reboot (GPU driver recovery) before avg3_uniform/avg3_ema05 were scored; not relaunched because Node1's GPU is back in DiLoCo training. Only the newest-checkpoint baseline finished.",
   "heldout": "heldout_overlap_v4/heldout_clean.jsonl, 64 mixed-language sequences, first <=192 tokens, float32 CPU",
-  "finished": {"newest_5.33B": {"pooled_bpb": 0.72401, "score_seconds": 2554.2}},
-  "pending": ["avg3_uniform (2.90B,4.28B,5.33B)", "avg3_ema05 (decay 0.5)"],
-  "full_output_when_done": "node1:C:\\orrery-avg\\out\\ckpt_average_eval.json"
+  "finished": {
+    "newest_5.33B": {
+      "pooled_bpb": 0.72401,
+      "score_seconds": 2554.2
+    }
+  },
+  "pending": [
+    "avg3_uniform (2.90B,4.28B,5.33B)",
+    "avg3_ema05 (decay 0.5)"
+  ],
+  "full_output_when_done": null
 }
