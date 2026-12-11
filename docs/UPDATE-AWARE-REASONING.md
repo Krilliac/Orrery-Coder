@@ -26,7 +26,7 @@ Implemented in `orrery-zero/factory/generate_stage3_polish_sft.py` and materiali
 
 Implemented in `orrery/update_aware_consolidation.py`:
 
-- **Fail-closed verification gate (`validate_episode`):** Rejects any failure→repair episode unless `exit_code == 0`, `tests_executed >= 1`, `tests_failed == 0`, `repaired_attempt != failed_attempt`, zero personal paths/credentials match, and optional 24-suite `EvalFingerprintIndex` check passes.
+- **Fail-closed verification gate (`validate_episode`):** Rejects any failure→repair episode unless `exit_code == 0`, `tests_executed >= 1`, `tests_failed == 0`, `repaired_attempt != failed_attempt`, zero personal paths/credentials match, and optional 24-suite `EvalFingerprintIndex` check passes. It is also task-pinned against test-based reward hacking: the receipt command must equal the task's `task_test_command`, the pinned `task_test_files` hashes must be unchanged in `test_files_after`, diff repairs may only touch `task_editable_paths` (never test or runner-config files), Python repairs must parse, and episodes without a task test spec are rejected (`missing_task_test_spec`). Details: [TRAINING.md](TRAINING.md) Stage 3C.
 - **Native update-aware trace formatting (`episode_to_training_row`):** Emits Orrery ChatML v1 `"segments"` rows (`supervised=False` on prompts, broken attempts, and `<tool_response>`; `supervised=True` on `<think>` delta diagnosis, verification call, and verified repair).
 - **Provenance ledger (`consolidate_episodes`):** Deduplicates by `content_sha256` and appends every accepted/rejected/duplicate decision + verification receipt + `parent_checkpoint` pointer to `update_ledger.jsonl` for auditable rollback.
 

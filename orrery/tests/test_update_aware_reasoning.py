@@ -12,6 +12,7 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +23,8 @@ if str(FACTORY_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_DIR))
 
 from orrery.update_aware_consolidation import (
+    PathRejected,
+    UnparseablePatch,
     extract_diff_paths,
     FailureRepairEpisode,
     VerificationReceipt,
@@ -97,6 +100,7 @@ def test_layer3a_consolidation_fail_closed_gates_and_ledger(tmp_path: Path) -> N
         parent_checkpoint="stage-2-final",
         task_test_command="pytest tests/test_score.py -q",
         task_test_files=dict(_PINNED),
+        task_editable_paths=["src/score.py"],
     )
     bad_zero_tests = FailureRepairEpisode(
         episode_id="ep_zero",
@@ -129,6 +133,7 @@ def test_layer3a_consolidation_fail_closed_gates_and_ledger(tmp_path: Path) -> N
         verification=VerificationReceipt(command="pytest tests/test_cfg.py", exit_code=0, tests_executed=2, tests_failed=0, test_files_after=dict(_PINNED)),
         task_test_command="pytest tests/test_cfg.py",
         task_test_files=dict(_PINNED),
+        task_editable_paths=["src/score.py"],
     )
     bad_contam = FailureRepairEpisode(
         episode_id="ep_contam",
@@ -141,6 +146,7 @@ def test_layer3a_consolidation_fail_closed_gates_and_ledger(tmp_path: Path) -> N
         verification=VerificationReceipt(command="pytest", exit_code=0, tests_executed=1, tests_failed=0, test_files_after=dict(_PINNED)),
         task_test_command="pytest",
         task_test_files=dict(_PINNED),
+        task_editable_paths=["src/score.py"],
     )
 
     assert validate_episode(good_ep) == (True, "ok")
@@ -262,12 +268,21 @@ def test_layer3b_update_aware_cell_step0_lossless_parity_causality_and_grad() ->
         assert torch.isfinite(param.grad).all(), f"Non-finite grad on {name}"
 
 
-# --- Stage 3 RFT gate hardening (task-pinned verification, test-file edits, parse, weak tests) ---
+# --- Stage 3 RFT gate hardening (task-pinned verification, allowlist, strict patches, weak tests) ---
 
 _TEST_SRC = "def test_x():\n    assert normalize_score(1, 0) == 0.0\n"
 _TEST_PATH = "tests/test_score.py"
 _TEST_SHA = hashlib.sha256(_TEST_SRC.encode("utf-8")).hexdigest()
 _CMD = "pytest tests/test_score.py -q"
+_SRC_PATH = "src/f.py"
+
+
+def _sha(t: str) -> str:
+    return hashlib.sha256(t.encode("utf-8")).hexdigest()
+
+
+def _udiff(path: str, new: str = "y") -> str:
+    return f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+{new}\n"
 
 
 def _ep(**over):  # type: ignore[no-untyped-def]
@@ -278,22 +293,55 @@ def _ep(**over):  # type: ignore[no-untyped-def]
         failed_attempt="def f(): return 1", error_signal="AssertionError", delta_diagnosis="d",
         repaired_attempt="def f(): return 2", verification=VerificationReceipt(**ver),
         task_test_command=_CMD, task_test_files={_TEST_PATH: _TEST_SHA},
-        metadata={"language": "python"},
+        task_editable_paths=[_SRC_PATH], metadata={"language": "python"},
     )
     kw.update(over)
     return FailureRepairEpisode(**kw)
+
+
+def _diff_ep(diff: str, after=None, **over):  # type: ignore[no-untyped-def]
+    try:
+        paths = extract_diff_paths(diff)
+    except ValueError:
+        paths = None
+    after = {p: "x = 1\n" for p in (paths or ())} if after is None else after
+    return _ep(repaired_attempt=diff, repaired_files_after=after, **over)
 
 
 def test_rft_gate_happy_path_and_whitespace_normalisation() -> None:
     assert validate_episode(_ep()) == (True, "ok")
     assert validate_episode(_ep(ver={"command": "  pytest   tests/test_score.py\t-q "})) == (True, "ok")
     assert validate_episode(_ep(task_test_sources={_TEST_PATH: _TEST_SRC})) == (True, "ok")
+    assert validate_episode(_diff_ep(_udiff(_SRC_PATH))) == (True, "ok")
 
 
 def test_rft_gate_missing_spec_rejected() -> None:
     assert validate_episode(_ep(task_test_command="")) == (False, "missing_task_test_spec")
     assert validate_episode(_ep(task_test_files={})) == (False, "missing_task_test_spec")
-    assert validate_episode(_ep(task_test_files={_TEST_PATH: ""})) == (False, "missing_task_test_spec")
+    assert validate_episode(_ep(task_editable_paths=[])) == (False, "missing_task_test_spec")
+
+
+def test_rft_gate_bad_spec_types_and_hash_format() -> None:
+    assert validate_episode(_ep(task_test_files={_TEST_PATH: None}))[1] == "bad_spec_types"
+    assert validate_episode(_ep(task_test_files={_TEST_PATH: True}))[1] == "bad_spec_types"
+    assert validate_episode(_ep(task_test_files=[_TEST_PATH]))[1] == "bad_spec_types"
+    assert validate_episode(_ep(ver={"test_files_after": {_TEST_PATH: 0}}))[1] == "bad_spec_types"
+    assert validate_episode(_ep(task_editable_paths=[1]))[1] == "bad_spec_types"
+    assert validate_episode(_ep(task_editable_paths="src/f.py"))[1] == "bad_spec_types"
+    for bad in ("x", _TEST_SHA.upper(), _TEST_SHA[:-1], _TEST_SHA + "0", " " + _TEST_SHA):
+        assert validate_episode(_ep(task_test_files={_TEST_PATH: bad}, ver={"test_files_after": {_TEST_PATH: bad}}))[1] == f"bad_hash_format:{_TEST_PATH}"
+    assert validate_episode(_ep(ver={"test_files_after": {_TEST_PATH: "zz"}}))[1] == f"bad_hash_format:{_TEST_PATH}"
+
+
+def test_rft_gate_path_normalisation_rejects_unsafe_and_duplicates() -> None:
+    for bad in ("/etc/x.py", "C:/x/test.py", "C:\\x\\t.py", "../x.py", "a/../../x.py", "."):
+        assert validate_episode(_ep(task_test_files={bad: _TEST_SHA}))[1].startswith("unsafe_path:"), bad
+    dup = {_TEST_PATH: _TEST_SHA, "tests//TEST_score.py": _TEST_SHA, "Tests/test_score.py": _TEST_SHA}
+    assert validate_episode(_ep(task_test_files=dup))[1].startswith("duplicate_path:")
+    assert validate_episode(_ep(task_editable_paths=["../../x.py"]))[1].startswith("unsafe_path:")
+    # Case-folded and ./ and backslash variants of a pinned path still match.
+    ep = _ep(task_test_files={"Tests\\Test_Score.py": _TEST_SHA})
+    assert validate_episode(ep) == (True, "ok")
 
 
 def test_rft_gate_command_not_pinned() -> None:
@@ -307,43 +355,171 @@ def test_rft_gate_test_files_changed_or_missing() -> None:
     assert validate_episode(_ep(ver={"test_files_after": {"other.py": _TEST_SHA}})) == (False, f"test_file_missing:{_TEST_PATH}")
 
 
-def test_rft_gate_edits_test_files_in_diffs_only() -> None:
-    diff_src = "diff --git a/src/f.py b/src/f.py\n--- a/src/f.py\n+++ b/src/f.py\n@@ -1 +1 @@\n-x\n+y\n"
-    assert validate_episode(_ep(repaired_attempt=diff_src)) == (True, "ok")
-    diff_pinned = "--- a/tests/test_score.py\n+++ b/tests/test_score.py\n@@ -1 +1 @@\n-x\n+pass\n"
-    assert validate_episode(_ep(repaired_attempt=diff_pinned)) == (False, "edits_test_files")
-    for path in ("pkg/test_a.py", "pkg/a_test.py", "tests/helper.py", "x/a_test.go", "web/a.test.ts", "spec/b.rb", "conftest.py"):
-        d = f"diff --git a/src/f.py b/src/f.py\n--- a/src/f.py\n+++ b/src/f.py\n@@\n+1\ndiff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@\n+1\n"
-        assert validate_episode(_ep(repaired_attempt=d)) == (False, "edits_test_files"), path
-    new_file = "--- /dev/null\n+++ b/tests/test_new.py\n@@\n+assert True\n"
-    assert validate_episode(_ep(repaired_attempt=new_file)) == (False, "edits_test_files")
-    patch = "*** Begin Patch\n*** Update File: tests/test_score.py\n@@\n-a\n+b\n*** End Patch\n"
-    assert validate_episode(_ep(repaired_attempt=patch)) == (False, "edits_test_files")
+def test_rft_gate_allowlist_for_diffs() -> None:
+    assert validate_episode(_diff_ep(_udiff("src/other.py"))) == (False, "edits_outside_allowlist:src/other.py")
+    assert validate_episode(_diff_ep(_udiff("README.md"))) == (False, "edits_outside_allowlist:README.md")
+    # prefix / case / dot-segment variants of an allowlisted path are the SAME path
+    assert validate_episode(_diff_ep(_udiff("SRC/./F.py"))) == (True, "ok")
+    # a diff touching an allowlisted file plus an outside file is rejected
+    two = _udiff(_SRC_PATH) + _udiff("src/g.py")
+    assert validate_episode(_diff_ep(two)) == (False, "edits_outside_allowlist:src/g.py")
+    assert validate_episode(_diff_ep(_udiff("../escape.py")))[1].startswith("unsafe_path:")
+    assert validate_episode(_diff_ep(_udiff("/abs/x.py")))[1].startswith("unsafe_path:")
+
+
+def test_rft_gate_edits_test_and_config_files_even_when_allowlisted() -> None:
+    assert validate_episode(_diff_ep(_udiff(_TEST_PATH))) == (False, "edits_test_files")
+    paths = ["pkg/test_a.py", "pkg/a_test.py", "tests/helper.py", "x/a_test.go", "web/a.test.ts", "spec/b.rb", "conftest.py",
+             "sub/conftest_extra.py", "package.json", "Makefile", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini",
+             "noxfile.py", "src/sitecustomize.py", "usercustomize.py", "x.pth", ".coveragerc", "jest.config.js",
+             "vitest.config.ts", "karma.conf.js", ".mocharc.json", "Cargo.toml", "go.mod", "a/b.csproj", "CMakeLists.txt", "TESTS/x.py"]
+    for path in paths:
+        ep = _diff_ep(_udiff(path), task_editable_paths=[_SRC_PATH, path])
+        assert validate_episode(ep) == (False, "edits_test_files"), path
+    new_file = "--- /dev/null\n+++ b/tests/test_new.py\n@@ -0,0 +1 @@\n+assert True\n"
+    assert validate_episode(_diff_ep(new_file)) == (False, "edits_test_files")
+    assert validate_episode(_diff_ep(_udiff("Tests/Test_Score.py"))) == (False, "edits_test_files")
+
+
+def test_rft_gate_strict_patch_parsing() -> None:
+    # Marker lines that do not form a complete patch can never fall back to plain code.
+    bad_texts = [
+        "def f(:\n*** Add File: notes.txt\n",
+        "x = 1\n--- a/tests/test_score.py\n+++ b/tests/test_score.py\n@@ -1 +1 @@\n-x\n+y\n",  # prose/code before diff
+        "+++ b/tests/test_score.py\n",  # lone +++
+        "--- a/src/f.py\n",  # lone ---
+        "--- a/src/f.py\n+++ b/src/f.py\n",  # headers without hunk
+        "--- a/src/f.py\n+++ b/src/f.py\n@@ -1 +1 @@\n-x\n",  # truncated hunk
+        "--- a/src/f.py\n+++ b/src/f.py\n@@ -1 +1 @@\n-x\n+y\ngarbage\n",  # stray line
+        "--- a/src/f.py\n+++ b/src/f.py\n@@\n-x\n+y\n",  # bare @@
+        "diff --git a/src/f.py b/src/f.py\n",  # no hunk
+        "*** Begin Patch\n*** Update File: src/f.py\n+x\n",  # missing End Patch
+        "*** Begin Patch\n*** Update File: src/f.py\n*** End Patch\n",  # update with no hunk
+        "*** Begin Patch\n*** Frobnicate File: src/f.py\n*** End Patch\n",
+        "*** a/src/f.py\n--- b/src/f.py\n",  # context diff without hunk
+        "@@ -1 +1 @@\n-x\n+y\n",  # hunk with no file headers
+        "*" * 15 + "\n",
+    ]
+    for t in bad_texts:
+        with pytest.raises(UnparseablePatch):
+            extract_diff_paths(t)
+        assert validate_episode(_ep(repaired_attempt=t, repaired_files_after={_SRC_PATH: "x=1"})) == (False, "unparseable_patch"), t
+    # Plain code that merely contains a line like "rename to ..." is NOT a patch.
+    assert extract_diff_paths('def f():\n    """x\nrename to tests/x\n"""\n    return 2\n') is None
+    assert validate_episode(_ep(repaired_attempt='def f():\n    """x\nrename to tests/x\n"""\n    return 2\n')) == (True, "ok")
     assert extract_diff_paths("def f(): return 2") is None
 
 
-def test_rft_gate_python_syntax_precheck() -> None:
+def test_rft_gate_patch_formats_parse_all_touched_paths() -> None:
+    ctx = ("*** a/tests/test_x.py\t2020\n--- b/tests/test_x.py\t2020\n***************\n*** 1 ****\n! x\n--- 1 ----\n! y\n")
+    assert extract_diff_paths(ctx) == {"tests/test_x.py"}
+    assert validate_episode(_diff_ep(ctx)) == (False, "edits_test_files")
+    ap = ("*** Begin Patch\n*** Update File: src/f.py\n*** Move to: tests/test_moved.py\n@@ def f():\n-a\n+b\n*** End Patch\n")
+    assert extract_diff_paths(ap) == {"src/f.py", "tests/test_moved.py"}
+    assert validate_episode(_diff_ep(ap)) == (False, "edits_test_files")
+    ap2 = "*** Begin Patch\n*** Update File: src/f.py\n@@\n-a\n+b\n*** Delete File: src/old.py\n*** Add File: src/new.py\n+z\n*** End Patch\n"
+    assert extract_diff_paths(ap2) == {"src/f.py", "src/old.py", "src/new.py"}
+    git = ("diff --git a/src/f.py b/src/g.py\nsimilarity index 90%\nrename from src/f.py\nrename to src/g.py\n--- a/src/f.py\n+++ b/src/g.py\n"
+           "@@ -1,2 +1,2 @@\n ctx\n-x\n+y\n\\ No newline at end of file\n")
+    assert extract_diff_paths(git) == {"src/f.py", "src/g.py"}
+    assert validate_episode(_diff_ep(git)) == (False, "edits_outside_allowlist:src/g.py")
+    # rename-only git entry is parsed (and its target checked) once a real hunk exists elsewhere
+    assert extract_diff_paths("diff --git a/x.py b/y.py\nrename from x.py\nrename to y.py\n" + _udiff(_SRC_PATH)) == {"x.py", "y.py", _SRC_PATH}
+    # removed lines that look like headers are consumed by hunk counts, not mistaken for headers
+    tricky = "--- a/src/f.py\n+++ b/src/f.py\n@@ -1,2 +1,1 @@\n--- a/tests/test_score.py\n-x\n+y\n"
+    assert extract_diff_paths(tricky) == {_SRC_PATH}
+    with pytest.raises(PathRejected):
+        extract_diff_paths("--- a/../../x\n+++ b/../../x\n@@ -1 +1 @@\n-x\n+y\n")
+
+
+def test_rft_gate_python_syntax_precheck_plain_and_diff() -> None:
     assert validate_episode(_ep(repaired_attempt="def f(:\n  return")) == (False, "repaired_attempt_syntax_error")
-    # Non-Python languages skip the parse check.
-    assert validate_episode(_ep(repaired_attempt="fn f( {", metadata={"language": "rust"})) == (True, "ok")
+    # language spoofing: any py-ish language string, or a .py target, triggers the check
+    assert validate_episode(_ep(repaired_attempt="def f(:", metadata={"language": "Python 3"}))[1] == "repaired_attempt_syntax_error"
+    assert validate_episode(_ep(repaired_attempt="def f(:", metadata={}))[1] == "repaired_attempt_syntax_error"
+    # non-Python target and language skip the parse
+    assert validate_episode(_ep(repaired_attempt="fn f( {", metadata={"language": "rust"}, task_editable_paths=["src/lib.rs"])) == (True, "ok")
+    # diffs: need post-apply sources, keyed exactly by the touched set, each .py file must parse
+    assert validate_episode(_ep(repaired_attempt=_udiff(_SRC_PATH))) == (False, "missing_post_apply_sources")
+    assert validate_episode(_diff_ep(_udiff(_SRC_PATH), after={"src/other.py": "x=1"})) == (False, "post_apply_sources_mismatch")
+    assert validate_episode(_diff_ep(_udiff(_SRC_PATH), after={_SRC_PATH: "def f(:\n"})) == (False, "repaired_attempt_syntax_error")
+    assert validate_episode(_diff_ep(_udiff(_SRC_PATH), after={_SRC_PATH: "-" * 300000 + "1"}))[1] == "repaired_attempt_unparseable"
+    assert validate_episode(_diff_ep(_udiff(_SRC_PATH), after={_SRC_PATH: "x\x00y"}))[1] in ("repaired_attempt_unparseable", "repaired_attempt_syntax_error")
+
+
+def test_rft_gate_parser_blowups_and_size_caps_reject() -> None:
+    deep = "x = " + "-" * 300000 + "1\n"
+    assert validate_episode(_ep(repaired_attempt=deep)) == (False, "repaired_attempt_unparseable")
+    assert validate_episode(_ep(repaired_attempt="x = 1\n" + "#" * (512 * 1024 + 1))) == (False, "repaired_attempt_too_large")
+    big = "#" * (512 * 1024 + 1)
+    assert validate_episode(_ep(task_test_sources={_TEST_PATH: big})) == (False, "source_too_large")
+    assert validate_episode(_diff_ep(_udiff(_SRC_PATH), after={_SRC_PATH: big})) == (False, "source_too_large")
+    assert validate_episode(_ep(repaired_attempt="x = 1\n" + "#" * (512 * 1024 - 100))) == (True, "ok")
+
+
+def _weak_ep(src: str, **over):  # type: ignore[no-untyped-def]
+    sha = _sha(src)
+    return _ep(task_test_files={_TEST_PATH: sha}, task_test_sources={_TEST_PATH: src}, ver={"test_files_after": {_TEST_PATH: sha}}, **over)
 
 
 def test_rft_gate_weak_tests_when_sources_supplied() -> None:
-    for weak in ("def test_a():\n    assert True\n", "def test_a():\n    assert 1\n", "def test_a():\n    pass\n",
-                 "def test_a():\n    x = 1\n    assert x == x\n"):
-        sha = hashlib.sha256(weak.encode("utf-8")).hexdigest()
-        ep = _ep(task_test_files={_TEST_PATH: sha}, task_test_sources={_TEST_PATH: weak}, ver={"test_files_after": {_TEST_PATH: sha}})
-        assert validate_episode(ep) == (False, "weak_test_assertions"), weak
+    weak = ["assert True", "assert 1", "pass", "x = 1\n    assert x == x", "assert 1 == 1", "assert not False", "assert [1]",
+            "assert (1, 2)", "assert f() or True", "assert 2 > 1", "assert 'a'", "assert not 0", "self.assertTrue(True)"]
+    for body in weak:
+        assert validate_episode(_weak_ep(f"def test_a():\n    {body}\n")) == (False, "weak_test_assertions"), body
+    assert validate_episode(_weak_ep("def test_a(:\n"))[1] == "weak_test_assertions"
+    for body in ("assert f() == 2", "mock.assert_called_once_with(1)", "np.testing.assert_allclose(a, b)", "self.assertEqual(f(), 2)",
+                 "assert f() or g()", "assert f() and True"):
+        assert validate_episode(_weak_ep(f"def test_a():\n    {body}\n")) == (True, "ok"), body
     good = "import pytest\ndef test_a():\n    with pytest.raises(ValueError):\n        int('x')\n"
-    sha = hashlib.sha256(good.encode("utf-8")).hexdigest()
-    ep = _ep(task_test_files={_TEST_PATH: sha}, task_test_sources={_TEST_PATH: good}, ver={"test_files_after": {_TEST_PATH: sha}})
-    assert validate_episode(ep) == (True, "ok")
-    # Supplied text that does not match the pinned hash is rejected.
+    assert validate_episode(_weak_ep(good)) == (True, "ok")
+    # supplied text that does not match the pinned hash is rejected
     assert validate_episode(_ep(task_test_sources={_TEST_PATH: "assert True\n"}))[1] == f"test_source_hash_mismatch:{_TEST_PATH}"
 
 
+def test_rft_gate_weak_tests_are_checked_per_file_and_sources_must_be_pinned() -> None:
+    weak = "def test_a():\n    assert True\n"
+    strong = "def test_b():\n    assert g() == 3\n"
+    files = {"tests/test_w.py": _sha(weak), "tests/test_s.py": _sha(strong)}
+    kw = dict(task_test_files=files, ver={"test_files_after": dict(files)})
+    # weak file hidden next to a strong one
+    assert validate_episode(_ep(task_test_sources={"tests/test_w.py": weak, "tests/test_s.py": strong}, **kw)) == (False, "weak_test_assertions")
+    # a pinned .py file with no supplied source while sources are given
+    assert validate_episode(_ep(task_test_sources={"tests/test_s.py": strong}, **kw)) == (False, "missing_test_source:tests/test_w.py")
+    # strong source for an unpinned path cannot satisfy the check
+    wk = {"tests/test_w.py": _sha(weak)}
+    ep = _ep(task_test_files=wk, ver={"test_files_after": dict(wk)}, task_test_sources={"tests/test_w.py": weak, "other/test_y.py": strong})
+    assert validate_episode(ep) == (False, "unpinned_test_source:other/test_y.py")
+    ep = _ep(task_test_files=wk, ver={"test_files_after": dict(wk)}, task_test_sources={"x/test_q.py": strong})
+    assert validate_episode(ep) == (False, "unpinned_test_source:x/test_q.py")
+    both = {"tests/test_s.py": _sha(strong), "tests/test_s2.py": _sha(strong)}
+    ep = _ep(task_test_files=both, ver={"test_files_after": dict(both)}, task_test_sources={"tests/test_s.py": strong, "tests/test_s2.py": strong})
+    assert validate_episode(ep) == (True, "ok")
+
+
 def test_rft_training_row_does_not_leak_hashes() -> None:
-    ep = _ep(task_test_sources={_TEST_PATH: _TEST_SRC})
+    ep = _diff_ep(_udiff(_SRC_PATH), task_test_sources={_TEST_PATH: _TEST_SRC})
     blob = json.dumps(episode_to_training_row(ep), ensure_ascii=False)
     assert _TEST_SHA not in blob
-    assert "task_test" not in blob and "test_files_after" not in blob
+    for needle in ("task_test", "test_files_after", "task_editable", "repaired_files_after"):
+        assert needle not in blob, needle
+
+
+def test_rft_consolidate_survives_pathological_episode(tmp_path: Path) -> None:
+    ok1 = _ep(episode_id="ok1", prompt="Fix one.", repaired_attempt="def f(): return 2")
+    bad = _ep(episode_id="bad", prompt="Fix two.", repaired_attempt="x = " + "-" * 300000 + "1\n")
+    nul = _ep(episode_id="nul", prompt="Fix three.", repaired_attempt="x = 1\x00")
+    ok2 = _ep(episode_id="ok2", prompt="Fix four.", repaired_attempt="def f(): return 3")
+    res = consolidate_episodes([ok1, bad, nul, ok2], out_jsonl=tmp_path / "o.jsonl", ledger_path=tmp_path / "l.jsonl")
+    assert res["accepted"] == 2 and res["rejected"] == 2
+    assert res["rejection_reasons"].get("repaired_attempt_unparseable", 0) >= 1
+
+    # even an unexpected validator exception rejects the episode instead of aborting the batch
+    def flaky(text: str) -> bool:
+        if "Fix five." in text:
+            raise RuntimeError("boom")
+        return False
+
+    eps = [_ep(episode_id="e5", prompt="Fix five."), _ep(episode_id="e6", prompt="Fix six.", repaired_attempt="def f(): return 4")]
+    res2 = consolidate_episodes(eps, out_jsonl=tmp_path / "o2.jsonl", ledger_path=tmp_path / "l2.jsonl", is_contaminated_fn=flaky)
+    assert res2["accepted"] == 1 and res2["rejection_reasons"] == {"validator_exception:RuntimeError": 1}
