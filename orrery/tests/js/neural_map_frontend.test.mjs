@@ -255,7 +255,7 @@ test('pulse wording is mode-aware: no DiLoCo merge is claimed in HF-cloud mode',
   assert.doesNotMatch(P.toastText('boot', { isCloud: null, count: 3 }), /DiLoCo|HF/);
   assert.equal(P.toastText('hf_ckpt', { count: 1174, gpu: 'NVIDIA RTX PRO 6000' }), '⚡ HF cloud checkpoint saved · cloud step 1174 · NVIDIA RTX PRO 6000');
   assert.equal(P.toastText('diloco', { count: 255 }), '⚡ DiLoCo outer sync v255 merged (main + node1)');
-  assert.match(P.toastText('new_keep', { label: '2.6B' }), /position is kept/);
+  assert.equal(P.toastText('new_keep', { label: '2.6B' }), 'New checkpoint 2.6B is on the timeline · your position is kept · ↩ Live (L) goes to it');
   assert.match(P.toastText('new_follow', { label: '2.6B' }), /following live/);
   for (const k of ['boot', 'replay', 'hf_ckpt', 'diloco']) assert.doesNotMatch(P.toastText(k, {}), /Real Weights Active|5070|9060/);
 });
@@ -610,7 +610,8 @@ test('scene wiring: labels pinned to the storey silhouette, mask plate parked be
     assert.match(m, new RegExp(`\\b${who}\\.material\\.depthTest = false;\\r?\\n\\s*(?:capL\\.material\\.depthTest = false;\\r?\\n\\s*)?(?:capE|${who})\\.renderOrder = 10;`), `${who} must be drawn on top`);
   }
   // the column is thinned through the pure helper, selected / hovered storey first, then the two ends
-  assert.match(place, /declutterLabels\(_labelY, gap, _labelPrio, _labelShow\);/);
+  assert.match(place, /const k = labelFitScale\(_labelY, gap, LABEL_MIN_SCALE\);/);
+  assert.match(place, /declutterLabels\(_labelY, gap \* k, _labelPrio, _labelShow\);/);
   assert.match(m, /const _labelPrio = \[-1, -1, 0, NUM_LAYERS - 1\];/);
   // the tie keeps its meaning in the tooltip and the architecture legend
   assert.match(m, /lm_head\.weight is the same tensor as embed_tokens\.weight<br>\(32768 × 2048\)/);
@@ -978,7 +979,7 @@ function loadLoop(opts = {}) {
   const ctx = {
     env,
     circuitChangeEvents: P.circuitChangeEvents, brainLiveValues: P.brainLiveValues, deltaBaselineText: P.deltaBaselineText,
-    parseCircuitRank: P.parseCircuitRank, selectCircuits: P.selectCircuits, spreadByStorey: P.spreadByStorey,
+    parseCircuitRank: P.parseCircuitRank, selectCircuits: P.selectCircuits, spreadByStorey: P.spreadByStorey, circuitBoost: P.circuitBoost,
     performance: { now: () => env.nowMs },
     requestAnimationFrame: (fn) => { const id = env.nextId++; env.rafs.set(id, fn); return id; },
     cancelAnimationFrame: (id) => { env.rafs.delete(id); },
@@ -1039,7 +1040,7 @@ function loadLoop(opts = {}) {
       AMBIENT_RATES, AMBIENT_DISPLAY_FPS, FINISH_FPS, AMBIENT_SPEED, sceneInputEvent,
       lights, LIGHTS, lightsStart, lightsStop, lightUp, setLightsOn, setLightsGain, lightsMoving,
       noteTimelineRef, flashSnapshotChanges, lightUpLive, markLinkLost, circuitGroup, link, LIGHT_HEX, LIGHT_COL,
-      setCircuitRank, renderCircuitRank, CIRC_RANK_KEY, CIRC_RANK_NOTE, CIRC_MIN_BOOST, MAX_LIGHT_EDGES,
+      setCircuitRank, renderCircuitRank, CIRC_RANK_KEY, CIRC_RANK_NOTE, MAX_LIGHT_EDGES,
       lightsMode, pulseAlone, toggleBrain, brainIsOpen, renderBrain, brainShow, BRAIN_SHOW, brainContext,
       setDpr: (d) => { currentDpr = d; requestRender(); },
       set: (k, v) => { if (k === 'camTween') camTween = v; else if (k === 'glide') glide = v; else pendingHover = v; } };
@@ -2650,7 +2651,8 @@ function loadTopbar(opts = {}) {
   const m = moduleBlock().replace(/\r\n/g, '\n');
   const a = m.indexOf('function setPill(valId, part, lblId) {'), b = m.indexOf('function renderPulseButton() {');
   assert.ok(a >= 0 && b > a, 'the module no longer has setPill ... renderPulseButton');
-  const env = { width: opts.width ?? 2560, els: {}, docListeners: {}, winListeners: {}, observers: [], store: { 'orrery.neuralMap.compactHeader': opts.stored ?? null }, measured: 0 };
+  const env = { width: opts.width ?? 2560, els: {}, docListeners: {}, winListeners: {}, observers: [], store: { 'orrery.neuralMap.compactHeader': opts.stored ?? null }, measured: 0,
+    timers: new Map(), nextTimer: 1 };
   let ctx = null;
   const stubEl = (tagName = 'DIV', id = '') => {
     const el = { tagName, id, textContent: '', className: '', title: '', hidden: false, attrs: {}, dataset: {}, classes: new Set(), kids: [], listeners: {}, onclick: null, onchange: null, checked: false, parent: null };
@@ -2712,6 +2714,8 @@ function loadTopbar(opts = {}) {
       addEventListener: (type, fn) => { (env.docListeners[type] ||= []).push(fn); } },
     window: { localStorage: { getItem: (k) => env.store[k] ?? null, setItem: (k, v) => { env.store[k] = String(v); } },
       addEventListener: (type, fn, cap) => { (env.winListeners[type] ||= []).push({ fn, cap }); } },
+    setTimeout: (fn, ms) => { const id = env.nextTimer++; env.timers.set(id, { fn, ms }); return id; },
+    clearTimeout: (id) => { env.timers.delete(id); },
     ResizeObserver: opts.noObserver ? undefined : function ResizeObserver(fn) { const o = { fn, targets: [], observe(t) { o.targets.push(t); } }; env.observers.push(o); return o; },
   };
   vm.runInNewContext(`const topbarEl = document.getElementById('topbar');\n${m.slice(a, b)}\n;globalThis.__t = { fit, fitTopbar, setPill, setMoreOpen, moreIsOpen, setStatPop, statPopIsOpen, renderStatPop, pillParts };`, ctx, { filename: 'orrery-map-topbar.js' });
@@ -2736,6 +2740,8 @@ function loadTopbar(opts = {}) {
     // a click: the button's own handler, then the listeners of its ancestors
     click(bt) { if (bt.onclick) bt.onclick({ target: bt }); for (let p = bt.parent; p; p = p.parent) for (const fn of p.listeners.click || []) fn({ target: bt }); },
     press(target) { for (const fn of env.docListeners.pointerdown || []) fn({ target }); },
+    // let every pending timer fire; returns their delays
+    runTimers() { const due = [...env.timers.values()]; env.timers.clear(); for (const tm of due) tm.fn(); return due.map((tm) => tm.ms); },
     level: () => ctx.__t.fit.state.level,
     fits: () => env.need() <= env.width,
   };
@@ -2933,7 +2939,7 @@ test('stats pop-up: every stat in full, opened by focus, hover or click, closed 
   assert.equal(rows.filter((r) => r.classes.has('sp-off')).length, st.drop);
   assert.ok(rows[14].textContent.startsWith('<img src=x onerror=1>'), 'hostile text is written as text');
   const m = moduleBlock();
-  assert.doesNotMatch(m.slice(m.indexOf('function renderStatPop() {'), m.indexOf('function setStatPop(open) {')), /innerHTML/);
+  assert.doesNotMatch(m.slice(m.indexOf('function renderStatPop() {'), m.indexOf('function setStatPop(open, pinned) {')), /innerHTML/);
   // a poll while it is open rewrites it
   T.live({ ...LOCAL, step: 99 });
   assert.equal(box.kids[4].textContent, 's99 · 12.7k/s');
@@ -2942,9 +2948,43 @@ test('stats pop-up: every stat in full, opened by focus, hover or click, closed 
   assert.equal(pop.hidden, true); assert.equal(btn.getAttribute('aria-expanded'), 'false'); assert.ok(ev.stopped);
   T.click(btn); assert.equal(pop.hidden, false);
   T.topbar.fire('mouseleave'); assert.equal(pop.hidden, false, 'focused: it stays');
+  // a click toggles: the second one closes it, the third opens it again
+  T.click(btn); assert.equal(pop.hidden, true, 'a click on the open (pinned) pop-up closes it'); assert.equal(btn.getAttribute('aria-expanded'), 'false');
+  T.click(btn); assert.equal(pop.hidden, false);
   T.byId('btn-arch').focus(); assert.equal(pop.hidden, true, 'blur closes it');
   btn.fire('mouseenter'); assert.equal(pop.hidden, false);
   T.topbar.fire('mouseleave'); assert.equal(pop.hidden, true);
+  // a hover is a preview: it closes once the pointer has left the button and the pop-up, not the whole bar
+  btn.fire('mouseenter');
+  btn.fire('mouseleave', { relatedTarget: T.topbar });
+  assert.equal(pop.hidden, false, 'not at once: the pointer may be on its way to the pop-up');
+  pop.fire('mouseenter');
+  assert.deepEqual(T.runTimers(), [], 'reaching the pop-up cancels the close');
+  assert.equal(pop.hidden, false);
+  pop.fire('mouseleave', { relatedTarget: box });
+  assert.equal(T.env.timers.size, 0, 'moving inside the pop-up is not leaving it');
+  pop.fire('mouseleave', { relatedTarget: T.byId('btn-arch') });
+  assert.equal(pop.hidden, false);
+  assert.deepEqual(T.runTimers(), [250]);
+  assert.equal(pop.hidden, true, 'the pointer left both: closed, though it is still inside the bar');
+  // back on the button before the time is up: it stays
+  btn.fire('mouseenter'); btn.fire('mouseleave', { relatedTarget: T.strip }); btn.fire('mouseenter');
+  assert.deepEqual(T.runTimers(), []); assert.equal(pop.hidden, false);
+  // a click pins a preview: leaving does not close it, a second click does
+  T.click(btn);
+  btn.fire('mouseleave', { relatedTarget: T.topbar }); T.runTimers(); T.topbar.fire('mouseleave');
+  assert.equal(pop.hidden, false, 'pinned by the click');
+  T.click(btn); assert.equal(pop.hidden, true);
+  // Esc: a pinned or focused pop-up takes the key; one the pointer opened in passing closes and lets it through
+  T.click(btn);
+  { const e = T.key(T.byId('btn-arch'), 'Escape'); assert.equal(pop.hidden, true); assert.ok(e.stopped && e.prevented, 'pinned: Esc belongs to the pop-up'); }
+  btn.fire('mouseenter'); assert.equal(pop.hidden, false);
+  { const e = T.key(T.byId('btn-arch'), 'Escape'); assert.equal(pop.hidden, true); assert.ok(!e.stopped && !e.prevented, 'hovered open: closed, and the page still gets its Esc'); }
+  // a keyboard user: focus opens it, Enter (a click) pins, Enter again closes, and it does not reopen by itself
+  btn.focus(); assert.equal(pop.hidden, false);
+  T.click(btn); assert.equal(pop.hidden, false);
+  T.click(btn); assert.equal(pop.hidden, true);
+  T.byId('btn-arch').focus();
   btn.fire('mouseenter');
   T.press(box); assert.equal(pop.hidden, false, 'a press on the pop-up keeps it');
   T.press(T.byId('btn-arch')); assert.equal(pop.hidden, true);
@@ -2992,7 +3032,11 @@ test('top bar markup, styles and wiring: nothing clips, nothing polls, nothing d
   const fitCode = m.slice(m.indexOf('// ---- Top bar fit'), m.indexOf('function renderPulseButton() {'));
   assert.ok(fitCode.length > 2000);
   assert.match(fitCode, /const fitObserver = new ResizeObserver\(\(\) => fitTopbar\(\)\);\n {2}fitObserver\.observe\(topbarEl\);\n {2}fitObserver\.observe\(actionsEl\);/);
-  assert.doesNotMatch(fitCode.replace(/\/\/[^\n]*/g, ''), /requestRender|requestAnimationFrame|setTimeout|setInterval|MutationObserver|innerHTML/, 'header layout is DOM only: no frame, no timer');
+  const fitBare = fitCode.replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(fitBare, /requestRender|requestAnimationFrame|setInterval|MutationObserver|innerHTML/, 'header layout is DOM only: no frame, nothing that repeats');
+  // the one timer: the stats pop-up's 250 ms before a hover preview closes (one shot, DOM only, cleared by setStatPop)
+  assert.deepEqual(fitBare.match(/setTimeout\([^\n]*/g), ['setTimeout(() => {']);
+  assert.match(fitBare, /statPop\.leaveTimer = setTimeout\(\(\) => \{\n\s*statPop\.leaveTimer = 0;\n\s*if \(!statPop\.pinned && document\.activeElement !== statBtnEl\) setStatPop\(false\);\n\s*\}, STAT_POP_GRACE_MS\);/);
   const live = m.slice(m.indexOf('function applyLive(d) {'), m.indexOf('let pollBusy = false;'));
   assert.match(live, /renderPulseButton\(\);\n {2}fitTopbar\(\);[^\n]*\n {2}if \(statPopIsOpen\(\)\) renderStatPop\(\);/);
   assert.match(m, /if \(hidden\) \{ setMoreOpen\(false\); setStatPop\(false\); \}/, 'hiding the HUD leaves no menu or pop-up open');
@@ -3291,16 +3335,16 @@ test('rank links: the rebuild key, the selection and the brightness floor are wi
   assert.doesNotMatch(body, /filtered\.slice\(0, Math\.max\(16/);
   // brightness: one score scale over everything drawn, and a floor that is higher per storey
   assert.match(body, /for \(const c of filtered\) \{ maxS = Math\.max\(maxS, c\.s\); minS = Math\.min\(minS, c\.s\); \}/);
-  assert.match(body, /const floorB = CIRC_MIN_BOOST\[state\.circRank\];/);
-  assert.match(body, /const boost = sel \? \(0\.22 \+ 0\.6 \* str\) : \(floorB \+ \(1 - floorB\) \* str \* str\);/);
+  assert.match(body, /const str = \(c\.s - minS\) \/ spanS;\n\s*const boost = circuitBoost\(str, state\.circRank, !!sel\);/);
   const L = loadLoop();
-  assert.equal(L.t.CIRC_MIN_BOOST.model, 0.16, 'whole model draws as it did');
-  assert.ok(L.t.CIRC_MIN_BOOST.storey > 0.16 && L.t.CIRC_MIN_BOOST.storey <= 0.3, 'per storey: visible, still clearly the dim end');
+  assert.equal(P.CIRC_MIN_BOOST.model, 0.16, 'whole model draws as it did');
+  assert.ok(P.CIRC_MIN_BOOST.storey > 0.16 && P.CIRC_MIN_BOOST.storey <= 0.3, 'per storey: visible, still clearly the dim end');
   // the control: next to the cutoff slider, per storey first; the note under it is the text the code writes
   const row = html.match(/id="rng-circ"[^\n]*\n\s*<\/div>\s*<div class="slider-row"[^>]* title="([^"]+)">\s*<div class="sr-head"><label for="sel-circ-rank">Rank links<\/label><select id="sel-circ-rank"[^>]*><option value="storey" selected>per storey<\/option><option value="model">whole model<\/option><\/select><\/div>\s*<div class="circ-note" id="circ-rank-note">([^<]+)<\/div>/);
   assert.ok(row, 'the Rank links control follows the Circuit Top-% Cutoff slider');
   assert.equal(row[2], L.t.CIRC_RANK_NOTE.storey);
-  for (const phrase of ['Per storey', 'Whole model', 'real score on one scale for the whole model', 'never rescaled per storey', 'a minimum so it stays visible']) {
+  for (const phrase of ['Per storey', 'Whole model', 'real score on one scale for the whole model', 'never rescaled per storey', 'a minimum so it stays visible',
+    'The scale is relative to the links drawn', 'is not an absolute score']) {
     assert.ok(row[1].includes(phrase), `the tooltip no longer says: ${phrase}`);
   }
   assert.match(m, /document\.getElementById\('sel-circ-rank'\)\.onchange = \(e\) => setCircuitRank\(e\.target\.value\);/);
@@ -3426,4 +3470,566 @@ test('change lights: the caps of a flash are shared out over the storeys, on one
   assert.ok(flash.length <= L.t.MAX_LIGHT_EDGES);
   assert.deepEqual(Object.keys(perStorey(flash.filter((x) => x.c.kind === 'new'), (x) => x.c.dl)), STOREYS_1_19);
   runToIdle(L);
+});
+
+// =========================================================================
+// Polish after review: what is filtered before the light caps, the per-storey brightness curve, labels that shrink
+// before any is hidden, the label layout run for real, and the Live control of the timeline.
+// =========================================================================
+test('change lights: what will not be lit is left out before the caps are shared out', () => {
+  const prev = storeySnapshot('prev');
+  // rises: large under L14, under a tenth of the largest above it (a stated basis, ds as sent)
+  const risen = { id: 'now', global_stats: { circuit_delta_basis: 'full_table' },
+    circuits: prev.circuits.map((c, i) => ({ ...c, ds: (c.dl >= 14 ? 0.0006 : 0.01) * (1 + (i % 5) / 5) })) };
+  const plainEv = plain(P.circuitChangeEvents(risen, null).events);
+  assert.equal(plainEv.length, 32);
+  // the fault: the cap was shared out first, and the small rises that took places were thrown away afterwards
+  assert.equal(plainEv.filter((e) => e.amount >= 0.1).length, 26, 'six of the 32 places went to rises the flash then dropped');
+  const strict = P.circuitChangeEvents(risen, null, { minRel: { up: 0.1 } });
+  const up = plain(strict.events);
+  assert.equal(up.length, 32, 'the whole cap goes to rises that count');
+  assert.ok(up.every((e) => e.kind === 'up' && e.amount >= 0.1 && e.dl < 14));
+  assert.ok(Object.values(perStorey(up)).every((v) => v === 2 || v === 3), `still storey by storey: ${JSON.stringify(perStorey(up))}`);
+  assert.equal(strict.counts.up, 1440, 'counts are the totals of the snapshot');
+  assert.equal(up[0].amount, 1, 'and the scale is still the largest rise of the whole model');
+  // keep: one storey gets the whole of each cap
+  const moved = { id: 'moved', circuits: prev.circuits.map((c) => ({ ...c, sh: c.sh + 16 })) };
+  const one = P.circuitChangeEvents(moved, prev, { keep: (c) => c.dl === 18 });
+  assert.deepEqual(plain(one.counts), { new: 1440, up: 0, down: 0, dropped: 1440 });
+  assert.deepEqual(perStorey(plain(one.events.filter((e) => e.kind === 'new'))), { 18: 48 });
+  assert.deepEqual(perStorey(plain(one.events.filter((e) => e.kind === 'dropped'))), { 18: 16 });
+  assert.ok(plain(one.events)[0].amount < 1, 'L18 is not rescaled to its own largest');
+  assert.equal(P.circuitChangeEvents(moved, prev, { keep: () => false }).events.length, 0);
+  // without options nothing changed
+  assert.deepEqual(plain(P.circuitChangeEvents(moved, prev, {}).events), plain(P.circuitChangeEvents(moved, prev).events));
+
+  // the page's flash: the threshold and the window / selection are applied before the caps
+  const L = loadLoop();
+  const show = (a, b) => {
+    L.t.state.index = [{ id: a.id }, { id: b.id }];
+    L.t.state.cacheJson.set(a.id, a); L.t.state.cacheJson.set(b.id, b);
+    L.t.noteTimelineRef(a); L.t.noteTimelineRef(b);
+    const items = L.env.fills.at(-1);
+    runToIdle(L);
+    return items;
+  };
+  const flashUp = show(prev, risen);
+  assert.equal(flashUp.filter((it) => it.c.kind === 'up').length, 32, 'a flash lights 32 risers, not the 26 left after the threshold');
+  L.t.state.selected = { kind: 'LAYER', layer: 18 };
+  const flashSel = show(prev, moved);
+  assert.equal(flashSel.filter((it) => it.c.kind === 'new').length, 48, 'one storey selected: the whole cap is its own');
+  assert.equal(flashSel.filter((it) => it.c.kind === 'dropped').length, 16);
+  assert.ok(flashSel.every((it) => it.c.sl === 18 || it.c.dl === 18));
+  L.t.state.selected = null;
+  L.t.state.lMin = 14;
+  const flashWin = show(prev, moved);
+  assert.equal(flashWin.filter((it) => it.c.kind === 'new').length, 48);
+  assert.ok(flashWin.every((it) => it.c.sl >= 14));
+  // a sync: its 16 + 16 are taken inside the window too
+  L.t.state.circCurves = moved.circuits.filter((c) => c.sl >= 14).slice(0, 5).map((c) => ({ c, strength: 0.2 }));
+  assert.equal(L.t.lightUpLive('sync', 1), true);
+  const sync = L.env.fills.at(-1);
+  assert.ok(sync.every((it) => it.c.sl >= 14));
+  assert.ok(sync.filter((it) => it.amp >= 1.2).length >= 16, `the 16 that entered stand out: ${sync.filter((it) => it.amp >= 1.2).length}`);
+  runToIdle(L);
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /circuitChangeEvents\(ref, prevSnapshotOf\(ref\)\.json, \{ keep: lightable, minRel: FLASH_MIN_REL \}\);/);
+  assert.match(m, /const FLASH_MIN_REL = \{ up: 0\.1 \};/);
+  assert.match(m, /caps: \{ new: 16, up: 16, down: 0, dropped: 0 \}, keep: lightable \}\)\.events\) \{/);
+  const flash = m.slice(m.indexOf('function flashSnapshotChanges(ref) {'), m.indexOf('function lightUpLive(kind, strength) {'));
+  assert.doesNotMatch(flash, /continue;/, 'nothing is thrown away after the caps');
+});
+
+test('circuitBoost: whole model as before; per storey the weak links can be told apart', () => {
+  for (const str of [0, 0.01, 0.1, 0.25, 0.5, 0.9, 1]) {
+    assert.equal(P.circuitBoost(str, 'model', false), 0.16 + 0.84 * str * str, `whole model, ${str}: the formula the page always used`);
+    assert.equal(P.circuitBoost(str, 'storey', true), 0.22 + 0.6 * str, 'a selection is drawn the same in both modes');
+    assert.equal(P.circuitBoost(str, 'model', true), 0.22 + 0.6 * str);
+  }
+  assert.equal(P.circuitBoost(0, 'storey', false), P.CIRC_MIN_BOOST.storey);
+  assert.equal(P.circuitBoost(1, 'storey', false), 1);
+  let prev = -1;
+  for (let i = 0; i <= 100; i++) { const b = P.circuitBoost(i / 100, 'storey', false); assert.ok(b > prev, 'a higher score is never dimmer'); prev = b; }
+  // the dim range (where the upper storeys of pt_step_0025379 lie: str 0 to about 0.1)
+  const step = P.circuitBoost(0.1, 'storey', false) - P.circuitBoost(0.02, 'storey', false);
+  const stepSquared = 0.74 * (0.1 * 0.1 - 0.02 * 0.02);
+  assert.ok(step > 0.1 && stepSquared < 0.01, `a visible step where str squared gave ${stepSquared.toFixed(4)}: ${step.toFixed(3)}`);
+  // still the dim end: a weak link stays well under a strong one
+  assert.ok(P.circuitBoost(0.1, 'storey', false) < 0.55 && P.circuitBoost(0.6, 'storey', false) > 0.8);
+  for (const bad of [NaN, undefined, null, -3]) assert.equal(P.circuitBoost(bad, 'storey', false), P.CIRC_MIN_BOOST.storey);
+  assert.equal(P.circuitBoost(7, 'storey', false), 1);
+  assert.equal(P.circuitBoost(0.5, 'nonsense', false), P.circuitBoost(0.5, 'storey', false));
+});
+
+test('labelFitScale: the labels shrink before any is hidden, in steps, and never below the floor', () => {
+  const col = (n, spacing) => Array.from({ length: n }, (_, i) => i * spacing);
+  assert.equal(P.labelFitScale(col(20, 30), 26, 0.75), 1);
+  assert.equal(P.labelFitScale(col(20, 26), 26, 0.75), 1, 'boxes that touch are not too close');
+  // the surveyed case: 25.1 px between storeys, 26 px labels
+  const k = P.labelFitScale(col(20, 25.1), 26, 0.75);
+  assert.equal(k, 0.95);
+  assert.ok(P.declutterLabels(col(20, 25.1), 26 * k, [-1, -1, 0, 19]).every(Boolean), 'all 20 stay');
+  assert.equal(P.declutterLabels(col(20, 25.1), 26, [-1, -1, 0, 19]).filter(Boolean).length, 10, 'what the same view showed before: every other one');
+  // every spacing down to the floor keeps every label; the size moves in twentieths
+  for (let sp = 26; sp >= 19.5; sp -= 0.1) {
+    const s = P.labelFitScale(col(20, sp), 26, 0.75);
+    assert.ok(s <= sp / 26 + 1e-12 && s >= 0.75 && Math.abs(s * 20 - Math.round(s * 20)) < 1e-9, `${sp.toFixed(1)} px: ${s}`);
+    assert.ok(P.declutterLabels(col(20, sp), 26 * s - 1e-9, null).every(Boolean), `${sp.toFixed(1)} px: none hidden`);
+  }
+  // closer than the floor allows: the floor, and the thinning takes over
+  assert.equal(P.labelFitScale(col(20, 12), 26, 0.75), 0.75);
+  const thin = P.declutterLabels(col(20, 12), 26 * 0.75, [-1, -1, 0, 19]);
+  assert.ok(thin.filter(Boolean).length < 20 && thin.filter(Boolean).length >= 10 && thin[0] && thin[19]);
+  // storeys outside the window or the view take no room; one label alone is full size
+  assert.equal(P.labelFitScale([NaN, 0, NaN, NaN, 60, 90], 26, 0.75), 1);
+  assert.equal(P.labelFitScale([NaN, 0, NaN, 25, NaN], 26, 0.75), 0.95);
+  assert.equal(P.labelFitScale([5, NaN], 26, 0.75), 1);
+  assert.equal(P.labelFitScale([], 26, 0.75), 1);
+  for (const gap of [0, NaN, -1]) assert.equal(P.labelFitScale(col(5, 1), gap, 0.75), 1);
+  assert.equal(P.labelFitScale(col(5, 10), 26, NaN), 1, 'no usable floor: no shrinking');
+});
+
+// The label layout as the page runs it: placeLabels(), settleLabels(), renderOnce() and the labelRects() hook, cut
+// out of the module and run against a pinhole camera (at (0, eyeY, dist), looking down -z) and plain objects in
+// place of the three.js sprites. Only what three.js and the DOM would do is replaced.
+function loadLabels(opts = {}) {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const cut = (from, to) => {
+    const a = m.indexOf(from), b = m.indexOf(to, a);
+    assert.ok(a >= 0 && b > a, `the module no longer contains ${from} ... ${to}`);
+    return m.slice(a, b);
+  };
+  const layout = cut('const _anchor = { x: 0, z: 0 };', '// =========================================================================\n// Automation hook for screenshot surveys');
+  const once = cut('function renderOnce(moveCamera = true) {', 'function camStop() {');
+  const rects = cut('  labelRects: () => {', '  setChrome: (on) => {');
+  const obstacles = cut('  setLabelObstacles: (fn) =>', '  labelCoversCaption: (sp) => {');
+  const floats = cut('  floatLabel: (sprite, line) =>', '  dims: {');
+  const num = (re) => { const mm = m.match(re); assert.ok(mm, `the module no longer has ${re}`); return Number(mm[1]); };
+  const env = { W: opts.width ?? 1700, H: opts.height ?? 960, calls: [], lineMoves: 0, minScale: num(/const LABEL_MIN_SCALE = ([\d.]+);/) };
+  const ctx = {
+    env, Math, Number, Array,
+    LABEL_H: num(/const LABEL_H = ([\d.]+);/), LABEL_GAP: num(/const LABEL_GAP = ([\d.]+);/), LABEL_MIN_SCALE: num(/const LABEL_MIN_SCALE = ([\d.]+);/),
+    MASK_PLATE_GAP: num(/const MASK_PLATE_GAP = ([\d.]+);/),
+    tieViewFade: P.tieViewFade, ringSilhouetteXZ: P.ringSilhouetteXZ, declutterLabels: P.declutterLabels, labelFitScale: P.labelFitScale,
+    spriteRectNdc: P.spriteRectNdc, rectsOverlap: P.rectsOverlap, viewBoundsNdc: P.viewBoundsNdc, pickFloatSpot: P.pickFloatSpot, FLOAT_SPOTS: P.FLOAT_SPOTS,
+    window: { get innerWidth() { return env.W; }, get innerHeight() { return env.H; }, __orreryPromptHost: { onFrame: null } },
+    document: { body: { classList: { contains: () => false } }, getElementById: () => null },
+  };
+  const prelude = `
+    const NUM_LAYERS = 20, LABEL_R = 14, DY = 4, TIE_OPACITY = 1, TIE_PHOTON_OPACITY = 1;
+    const layerY = (l) => l * DY;
+    class V3 {
+      constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+      set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+      copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+      clone() { return new V3(this.x, this.y, this.z); }
+      sub(v) { this.x -= v.x; this.y -= v.y; this.z -= v.z; return this; }
+      dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z; }
+      addScaledVector(v, k) { this.x += v.x * k; this.y += v.y * k; this.z += v.z * k; return this; }
+      equals(v) { return this.x === v.x && this.y === v.y && this.z === v.z; }
+      setFromMatrixColumn(mat, i) { return this.set(i === 0 ? 1 : 0, i === 1 ? 1 : 0, 0); }       // camera right / up
+      project(cam) {                                                                                // pinhole, looking down -z
+        const depth = cam.position.z - this.z, tanH = Math.tan(cam.fov * Math.PI / 360);
+        if (depth <= 0) return this.set(0, 0, 2);
+        return this.set((this.x - cam.position.x) / (depth * tanH * cam.aspect), (this.y - cam.position.y) / (depth * tanH), 0);
+      }
+    }
+    const THREE = { Vector3: V3, MathUtils: { degToRad: (d) => d * Math.PI / 180 } };
+    const camera = { fov: 46, aspect: env.W / env.H, position: new V3(0, 38, 150), matrixWorld: {}, quaternion: {},
+      getWorldDirection: (v) => v.set(0, 0, -1), updateMatrixWorld() {} };
+    const root = { visible: true, parent: null, localToWorld: (v) => v, worldToLocal: (v) => v };
+    const group = () => ({ visible: true, parent: root, children: [], localToWorld: (v) => v, worldToLocal: (v) => v });
+    const sprite = (w, h, cx, cy, parent) => { const sp = { position: new V3(), scale: { x: w, y: h, set(x, y) { sp.scale.x = x; sp.scale.y = y; } },
+      center: { x: cx, y: cy }, visible: true, parent, userData: {}, material: { opacity: 1 } }; if (parent.children) parent.children.push(sp); return sp; };
+    const labelGroup = group(), captionGroup = group(), embedGroup = group();
+    const _labelShow = new Array(NUM_LAYERS).fill(true);
+    const layerLabels = [];
+    for (let l = 0; l < NUM_LAYERS; l++) {
+      const sp = sprite(LABEL_H * 2.4, LABEL_H, 1, 0.5, labelGroup);
+      sp.userData.lit = true; sp.userData.w = sp.scale.x; sp.userData.h = sp.scale.y;
+      layerLabels.push(sp);
+    }
+    const capE = sprite(0.3, 0.026, 0.5, 0.5, captionGroup), capL = sprite(0.3, 0.026, 0.5, 0.5, captionGroup), maskPlate = sprite(0.05, 0.05, 0.5, 0.5, captionGroup);
+    capE.position.set(0, -6, 0); capL.position.set(0, 84, 0);
+    const tieMat = { opacity: 1 }, tiePhotons = { material: { opacity: 1 } };
+    const state = { showLabels: true, selected: null, hover: null };
+    const _pt = new V3(), _right = new V3(), _cap = new V3();
+    const scene = {}, emph = { primed: true };
+    const controls = { update() { env.calls.push('controls'); } };
+    const stepEmphasis = () => { env.calls.push('emphasis'); };
+    const renderer = { render() { env.calls.push('render'); } };
+    const line = () => ({ geometry: { attributes: { position: { needsUpdate: false, end: null, setXYZ(i, x, y, z) { this.end = [i, x, y, z]; env.lineMoves++; } } } } });
+  `;
+  const epilogue = `
+    ;const cam = { ${rects} };
+    const promptHost = { ${obstacles} };
+    const overlayHost = { ${floats} };
+    globalThis.__t = { camera, layerLabels, labelGroup, captionGroup, embedGroup, capE, capL, maskPlate, state, sprite, line, V3,
+      placeLabels, settleLabels, renderOnce, labelLayout, labelRects: cam.labelRects, setLabelObstacles: promptHost.setLabelObstacles,
+      floatLabel: overlayHost.floatLabel, unfloatLabel: overlayHost.unfloatLabel, promptHost: window.__orreryPromptHost, DY, LABEL_R };
+  `;
+  vm.runInNewContext(prelude + layout + once + epilogue, ctx, { filename: 'orrery-map-labels.js' });
+  const t = ctx.__t;
+  return {
+    t, env,
+    // put the camera `dist` in front of the stack and draw one frame through the hook
+    view(dist, eyeY = 38) { t.camera.position.set(0, eyeY, dist); env.calls.length = 0; t.renderOnce(); return plain(t.labelRects()); },
+  };
+}
+// do two [left, top, right, bottom] px rectangles overlap?
+const pxOverlap = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+const shownStoreys = (r) => r.storeys.filter((s) => s.shown);
+const storeyOverlaps = (r) => { const sh = shownStoreys(r); let n = 0; for (let i = 0; i < sh.length; i++) for (let j = i + 1; j < sh.length; j++) if (pxOverlap(sh[i].rect, sh[j].rect)) n++; return n; };
+
+test('label layout, run: every storey label stays through the normal range, smaller where the storeys are close', () => {
+  for (const [W, H] of [[1700, 960], [1920, 1080], [1280, 720]]) {
+    const L = loadLabels({ width: W, height: H });
+    const full = 0.023 / Math.tan(23 * Math.PI / 180) * 0.5 * H;        // one full-size label, px
+    const floor = L.env.minScale;
+    assert.ok(floor >= 0.6 && floor <= 0.8, 'the smallest label is still a readable size');
+    let sawFull = false, sawShrunk = false, sawThinned = false;
+    for (let dist = 120; dist <= 420; dist += 5) {
+      const r = L.view(dist);
+      const sh = shownStoreys(r);
+      const spacing = Math.abs(r.storeys[1].y - r.storeys[0].y);
+      assert.equal(storeyOverlaps(r), 0, `${W}x${H}, distance ${dist}: no two shown storey labels overlap`);
+      assert.ok(Math.abs(r.gap - full * r.labelScale) < 0.11, 'the reported gap is the height of a label as drawn');
+      for (const s of sh) assert.ok(Math.abs((s.rect[3] - s.rect[1]) - full * r.labelScale) < 0.21, 'the sprites really are that size');
+      // (0.2 px either side of a boundary is rounding of the reported positions)
+      if (spacing >= full + 0.2) { assert.equal(r.labelScale, 1, `distance ${dist}: room for full-size labels`); sawFull = true; }
+      if (spacing >= full * floor + 0.2) {
+        assert.equal(sh.length, 20, `${W}x${H}, distance ${dist} (${spacing.toFixed(1)} px apart, labels ${full.toFixed(1)} px): all 20 labels, at ${r.labelScale}`);
+        if (r.labelScale < 1) sawShrunk = true;
+      } else if (spacing < full * floor - 0.2) {
+        assert.equal(r.labelScale, floor);
+        assert.ok(sh.length < 20 && sh.length >= 10 && r.storeys[0].shown && r.storeys[19].shown, `distance ${dist}: thinned to ${sh.length}`);
+        sawThinned = true;
+      }
+    }
+    assert.ok(sawFull && sawShrunk && sawThinned, 'the sweep covers full size, shrunk and thinned views');
+    // back to a close view: full size again (the size is not sticky)
+    assert.equal(L.view(120).labelScale, 1);
+  }
+  // one step from the default view, as surveyed: 25.1 px between storeys against 26 px labels at 1700 x 960
+  const L = loadLabels();
+  const spacingAt = (d) => { const r = L.view(d); return Math.abs(r.storeys[1].y - r.storeys[0].y); };
+  let dist = 150;
+  while (spacingAt(dist) > 25.1) dist += 0.25;
+  const r = L.view(dist);
+  assert.equal(shownStoreys(r).length, 20);
+  assert.equal(r.labelScale, 0.95);
+  // a storey outside the layer window takes no room and is not shown
+  for (let l = 0; l < 20; l++) L.t.layerLabels[l].userData.lit = l >= 5 && l <= 9;
+  // (the page's writeEmphasis() sets .visible from lit as well; placeLabels() does it here)
+  assert.deepEqual(shownStoreys(L.view(dist)).map((s) => s.layer), [5, 6, 7, 8, 9]);
+  // labels off: none is shown, and nothing throws
+  for (let l = 0; l < 20; l++) L.t.layerLabels[l].userData.lit = true;
+  L.t.state.showLabels = false;
+  assert.equal(shownStoreys(L.view(dist)).length, 0);
+});
+
+test('label layout, run: a floating label and the count badge step aside; the hook frame settles them too', () => {
+  const L = loadLabels();
+  const t = L.t;
+  L.view(150);
+  // a label on a leader line whose home is on the L3 storey label, and a badge (no line) on L0
+  const on = (l) => { const sp = t.layerLabels[l]; return [sp.position.x - 3, l * t.DY - 0.6, sp.position.z]; };
+  const full = t.sprite(0.25, 0.021, 0.5, 0, t.embedGroup), badge = t.sprite(0.03, 0.02, 0.5, 0, t.embedGroup);
+  full.position.set(...on(3)); badge.position.set(...on(0));
+  full.userData.ink = 0.9;
+  const ln = t.line();
+  t.floatLabel(full, ln);
+  t.floatLabel(badge);                       // overlays.mjs registers the badge like this: no line
+  badge.visible = false;
+  const clear = (rect, r) => shownStoreys(r).every((s) => !pxOverlap(rect, s.rect)) && r.captions.every((c) => !c || !pxOverlap(rect, c));
+  let r = L.view(150);
+  assert.deepEqual(L.env.calls, ['controls', 'emphasis', 'render'], 'renderOnce: camera, emphasis, then the frame');
+  assert.equal(r.floaters.length, 2);
+  assert.ok(r.floaters[0].shown && r.floaters[0].spot > 0, 'home is on a storey label: it moved');
+  assert.ok(clear(r.floaters[0].rect, r), `the label covers no storey label or caption: ${JSON.stringify(r.floaters[0])}`);
+  assert.ok(L.env.lineMoves >= 1 && ln.geometry.attributes.position.end[0] === 1 && ln.geometry.attributes.position.needsUpdate, 'the leader line ends at the label');
+  assert.ok(!r.floaters[1].shown && r.floaters[1].spot === 0, 'a hidden badge is not placed');
+  // something is selected: overlays.mjs swaps the label for the badge
+  full.visible = false; badge.visible = true;
+  const home = badge.position.clone();
+  // where it would be drawn without the layout: on the L0 label
+  const l0 = r.storeys[0].rect;
+  r = L.view(150);
+  assert.ok(r.floaters[1].shown && r.floaters[1].spot > 0, 'the badge was on L0: it stepped aside');
+  assert.ok(clear(r.floaters[1].rect, r), `the badge covers no storey label: ${JSON.stringify(r.floaters[1])} L0 ${JSON.stringify(l0)}`);
+  assert.ok(!badge.position.equals(home));
+  assert.ok(Math.hypot(badge.position.x - home.x, badge.position.y - home.y) < 25, 'and it stays near its cluster');
+  // with the storey labels off its home is free again
+  t.state.showLabels = false;
+  r = L.view(150);
+  assert.equal(r.floaters[1].spot, 0);
+  assert.ok(Math.hypot(badge.position.x - home.x, badge.position.y - home.y) < 1e-9);
+  t.state.showLabels = true;
+  // prompt mode's hand-over: its frame callback runs inside the hook frame, before the labels are settled, and a
+  // row it places on the mask plate sends the plate to the caption's other side
+  const row = t.sprite(0.2, 0.021, 0.5, 0.5, t.embedGroup);
+  t.setLabelObstacles(() => [row]);
+  t.promptHost.onFrame = () => { L.env.calls.push('prompt'); row.position.copy(t.maskPlate.position); };
+  r = L.view(150);
+  assert.deepEqual(L.env.calls, ['controls', 'emphasis', 'prompt', 'render'], 'the hook frame runs prompt mode\'s frame like a page frame');
+  assert.equal(r.plateSide, -1, 'settled in the same frame: the plate gave way');
+  assert.equal(r.others.length, 1);
+  assert.ok(!pxOverlap(r.mask, r.others[0].rect));
+  t.promptHost.onFrame = null;
+  t.setLabelObstacles(null);
+  row.visible = false;
+  assert.equal(L.view(150).plateSide, 1);
+  // unfloat: gone from the layout
+  t.unfloatLabel(badge); t.unfloatLabel(full);
+  assert.equal(L.view(150).floaters.length, 0);
+  // the page's two frame paths settle in the same order
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const once = m.slice(m.indexOf('function renderOnce(moveCamera = true) {'), m.indexOf('function camStop() {'));
+  assert.match(once, /placeLabels\(\);[\s\S]*stepEmphasis\(0\);[\s\S]*if \(promptFrame\) promptFrame\(\);\n\s*settleLabels\(\);\n\s*renderer\.render\(scene, camera\);/);
+  const ov = fs.readFileSync(path.join(path.dirname(INDEX), 'overlays.mjs'), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(ov, /if \(host\.floatLabel\) host\.floatLabel\(badge\);/);
+  assert.match(ov, /for \(const c of clusters\) if \(host\.unfloatLabel\) host\.unfloatLabel\(c\.badge\);/);
+});
+// The timeline's playhead code (setScrub, glideTo, togglePlay, the Live control), cut out of the module. There is
+// no timer and no animation frame in the context: anything that tried to start one would throw.
+function loadTimeline(opts = {}) {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const cut = (from, to) => {
+    const a = m.indexOf(from), b = m.indexOf(to, a);
+    assert.ok(a >= 0 && b > a, `the module no longer contains ${from} ... ${to}`);
+    return m.slice(a, b);
+  };
+  const head = cut('const tlScrubEl = ', "{\n  const cv = document.getElementById('tl-canvas');");
+  const play = cut('function updatePlayBtn() {', "document.getElementById('tl-speed').onchange");
+  const env = { els: {}, applies: 0, renders: 0, writes: 0, nowMs: 0 };
+  const byId = (id) => (env.els[id] ||= (() => {
+    const el = { id, value: '', title: '', disabled: false, attrs: {}, classes: new Set(), onclick: null, _text: '' };
+    Object.defineProperty(el, 'textContent', { get: () => el._text, set: (v) => { el._text = String(v); env.writes++; } });
+    el.classList = { toggle(c, on) { if (on) el.classes.add(c); else el.classes.delete(c); } };
+    el.setAttribute = (k, v) => { el.attrs[k] = String(v); };
+    return el;
+  })());
+  const ctx = {
+    env, liveFollowState: P.liveFollowState, keepPin: P.keepPin,
+    performance: { now: () => env.nowMs }, document: { getElementById: byId },
+  };
+  const ids = opts.ids || ['a', 'b', 'c'];
+  const prelude = `
+    const state = { index: ${JSON.stringify(ids.map((id) => ({ id })))}, scrubT: ${ids.length - 1}, playing: false, reduceMotion: ${!!opts.reduceMotion}, playRate: 1 };
+    function applyTimelinePosition() { env.applies++; }
+    function requestRender() { env.renders++; }
+  `;
+  const epilogue = `
+    ;globalThis.__t = { state, setScrub, glideTo, togglePlay, goLive, renderLiveBtn, updatePlayBtn, stepPrev, stepNext, liveState, LIVE_BTN,
+      get glide() { return glide; }, get pin() { return snapPin; },
+      hold(id) { snapPin = id; setScrub(state.index.findIndex((e) => e.id === id)); },      // what __orreryCam.setSnapshot does
+      // the frame loop's glide step at progress u (drawFrame): the last one clears the glide first
+      glideStep(u) { const g = glide; if (u >= 1) glide = null; setScrub(g.from + (g.to - g.from) * u); },
+      // what the snapshot loader does when the index is rebuilt with nextIds
+      reload(nextIds, remap) {
+        const prevIds = state.index.map((e) => e.id);
+        if (glide) { state.scrubT = glide.to; glide = null; }
+        const pos = remap(prevIds, nextIds, state.scrubT, snapPin);
+        if (!pos.pinned) snapPin = null;
+        state.index = nextIds.map((id) => ({ id }));
+        setScrub(pos.t, true);
+        return pos;
+      } };
+  `;
+  vm.runInNewContext(prelude + head + play + epilogue, ctx, { filename: 'orrery-map-timeline.js' });
+  const t = ctx.__t;
+  const btn = byId('btn-live');
+  return { t, env, btn, chip: () => ({ text: btn.textContent, pressed: btn.attrs['aria-pressed'], lit: btn.classes.has('active'), title: btn.title }) };
+}
+const LIVE_ON = { text: '● Live', pressed: 'true', lit: true }, LIVE_OFF = { text: '↩ Live', pressed: 'false', lit: false };
+const chipIs = (L, want, why) => { const c = L.chip(); assert.deepEqual({ text: c.text, pressed: c.pressed, lit: c.lit }, want, why); };
+
+test('liveFollowState: live only on the newest snapshot, not playing and not held', () => {
+  assert.equal(P.liveFollowState(3, 2, false, false), 'live');
+  assert.equal(P.liveFollowState(3, 2 - 5e-4, false, false), 'live', "remapScrub's tolerance: this position is followed");
+  assert.equal(P.liveFollowState(3, 1.99, false, false), 'away');
+  assert.equal(P.liveFollowState(3, 0, false, false), 'away');
+  assert.equal(P.liveFollowState(3, 2, true, false), 'away', 'Morph is playing');
+  assert.equal(P.liveFollowState(3, 2, false, true), 'away', 'held by setSnapshot, also on the newest');
+  assert.equal(P.liveFollowState(1, 0, false, false), 'live', 'one snapshot: it is the newest');
+  for (const n of [0, null, undefined, NaN, -1]) assert.equal(P.liveFollowState(n, 0, false, false), 'none');
+  assert.equal(P.liveFollowState(3, NaN, false, false), 'away');
+  // agreement with the loader: whatever is 'live' is followed when a checkpoint arrives, whatever is 'away' is not
+  for (const t of [0, 0.5, 1, 1.5, 1.9985, 1.9995, 2]) {
+    assert.equal(P.remapScrubPinned(['a', 'b', 'c'], ['a', 'b', 'c', 'd'], t, null).follow, P.liveFollowState(3, t, false, false) === 'live', `position ${t}`);
+  }
+});
+
+test('Live control: the chip says following, playing, scrubbed back or held', () => {
+  const L = loadTimeline();
+  chipIs(L, LIVE_ON, 'the page opens on the newest snapshot');
+  assert.match(L.chip().title, /^Following the newest snapshot.*\(L\)$/);
+  // Morph playback (it restarts from the first snapshot, as before)
+  L.t.togglePlay();
+  assert.equal(L.t.state.playing, true); assert.equal(L.t.state.scrubT, 0);
+  chipIs(L, LIVE_OFF, 'playing');
+  assert.match(L.chip().title, /^Back to the newest snapshot.*stops Morph playback \(L\)$/);
+  L.t.setScrub(1.4);
+  chipIs(L, LIVE_OFF);
+  L.t.togglePlay();                          // paused in the middle
+  chipIs(L, LIVE_OFF, 'paused away from the newest');
+  // scrubbed: back is away, the last snapshot is live again
+  L.t.setScrub(2); chipIs(L, LIVE_ON, 'dragged to the newest');
+  L.t.setScrub(1); chipIs(L, LIVE_OFF, 'scrubbed back');
+  L.t.stepNext(); chipIs(L, LIVE_ON, 'gliding to the newest: following already');
+  L.t.glideStep(1);
+  chipIs(L, LIVE_ON);
+  L.t.stepPrev(); chipIs(L, LIVE_OFF, 'gliding away from it');
+  L.t.glideStep(1);
+  // held on the newest snapshot (setSnapshot): a new checkpoint would not be followed, and the chip says so
+  L.t.hold('c');
+  assert.equal(L.t.state.scrubT, 2);
+  chipIs(L, LIVE_OFF, 'held');
+  L.t.setScrub(1.5);                         // moving off it releases the hold
+  assert.equal(L.t.pin, null);
+  L.t.setScrub(2); chipIs(L, LIVE_ON);
+  // the chip is rewritten only when its state changes
+  const writes = L.env.writes;
+  L.t.setScrub(2); L.t.renderLiveBtn(); L.t.updatePlayBtn(); L.t.renderLiveBtn();
+  assert.equal(L.env.writes - writes, 1, 'only the play button rewrote its own text');
+  // no snapshot at all
+  const E = loadTimeline({ ids: [] });
+  assert.equal(E.btn.disabled, true); assert.equal(E.chip().pressed, 'false');
+  assert.equal(E.t.goLive(), false);
+});
+
+test('Live control: pressing it stops Morph, releases the hold and glides to the newest snapshot', () => {
+  const L = loadTimeline();
+  // already live: nothing happens, nothing is drawn
+  assert.equal(L.btn.onclick, L.t.goLive, 'the chip is the button');
+  assert.equal(L.t.goLive(), false);
+  assert.deepEqual([L.env.applies, L.env.renders], [0, 0]);
+  // while Morph plays
+  L.t.togglePlay(); L.t.setScrub(0.7);
+  const before = [L.env.applies, L.env.renders];
+  assert.equal(L.btn.onclick(), true);
+  assert.equal(L.t.state.playing, false, 'Morph stopped');
+  assert.equal(L.env.els['btn-play'].textContent, '▶ Morph');
+  assert.deepEqual({ from: L.t.glide.from, to: L.t.glide.to }, { from: 0.7, to: 2 }, 'the page\'s own glide, to the last index');
+  assert.deepEqual([L.env.applies - before[0], L.env.renders - before[1]], [0, 1], 'one frame request: the glide draws the rest');
+  chipIs(L, LIVE_ON, 'on its way: following');
+  L.t.glideStep(0.5); chipIs(L, LIVE_ON);
+  L.t.glideStep(1);
+  assert.equal(L.t.state.scrubT, 2); assert.equal(L.t.glide, null);
+  // a second press during the glide does not restart it
+  L.t.setScrub(0); L.t.goLive();
+  const g = L.t.glide;
+  assert.equal(L.t.goLive(), false); assert.equal(L.t.glide, g);
+  L.t.glideStep(1);
+  // from a held snapshot: the hold goes
+  L.t.hold('a'); chipIs(L, LIVE_OFF);
+  L.t.goLive();
+  assert.equal(L.t.pin, null);
+  assert.equal(L.t.glide.to, 2);
+  L.t.glideStep(1);
+  // held on the newest itself: no distance to glide, the hold still goes, and it is live
+  L.t.hold('c'); chipIs(L, LIVE_OFF);
+  assert.equal(L.t.goLive(), true);
+  assert.equal(L.t.pin, null); assert.equal(L.t.glide, null);
+  chipIs(L, LIVE_ON);
+  // reduced motion: a jump
+  const R = loadTimeline({ reduceMotion: true });
+  R.t.setScrub(0);
+  R.t.goLive();
+  assert.equal(R.t.glide, null); assert.equal(R.t.state.scrubT, 2);
+  chipIs(R, LIVE_ON);
+});
+
+test('Live control: after Live a new checkpoint is followed; away or held it is not', () => {
+  // pressed, and the glide has landed
+  let L = loadTimeline();
+  L.t.togglePlay(); L.t.setScrub(1.2);
+  L.t.goLive(); L.t.glideStep(1);
+  let pos = L.t.reload(['a', 'b', 'c', 'd'], P.remapScrubPinned);
+  assert.deepEqual(plain(pos), { t: 3, follow: true, pinned: false });
+  assert.equal(L.t.state.scrubT, 3); chipIs(L, LIVE_ON, 'still following, on the new one');
+  // pressed, and the checkpoint arrives while the glide is in flight
+  L = loadTimeline();
+  L.t.setScrub(0); L.t.goLive(); L.t.glideStep(0.3);
+  pos = L.t.reload(['a', 'b', 'c', 'd'], P.remapScrubPinned);
+  assert.equal(pos.follow, true); assert.equal(L.t.state.scrubT, 3); chipIs(L, LIVE_ON);
+  // and a second one after that
+  assert.equal(L.t.reload(['a', 'b', 'c', 'd', 'e'], P.remapScrubPinned).follow, true);
+  assert.equal(L.t.state.scrubT, 4);
+  // not pressed: scrubbed back keeps its place, and the toast names the way back
+  L = loadTimeline();
+  L.t.setScrub(1);
+  pos = L.t.reload(['a', 'b', 'c', 'd'], P.remapScrubPinned);
+  assert.deepEqual(plain(pos), { t: 1, follow: false, pinned: false });
+  chipIs(L, LIVE_OFF);
+  assert.match(P.toastText('new_keep', { label: 'd' }), /↩ Live \(L\)/);
+  L.t.goLive(); L.t.glideStep(1);
+  assert.equal(L.t.state.scrubT, 3);
+  // held on what was the newest: stays, until Live
+  L = loadTimeline();
+  L.t.hold('c');
+  pos = L.t.reload(['a', 'b', 'c', 'd'], P.remapScrubPinned);
+  assert.equal(pos.pinned, true); assert.equal(L.t.state.scrubT, 2); chipIs(L, LIVE_OFF);
+  L.t.goLive(); L.t.glideStep(1);
+  assert.equal(L.t.reload(['a', 'b', 'c', 'd', 'e'], P.remapScrubPinned).follow, true);
+});
+
+test('Live control: the L key, the markup and the wiring', () => {
+  const body = el('BODY'), canvas = el('CANVAS', {}, body);
+  assert.equal(P.keyAction(key('l', body)), 'live');
+  assert.equal(P.keyAction(key('L', canvas)), 'live');
+  assert.equal(P.keyAction(key('l', el('BUTTON', {}, body))), 'live', 'a letter cannot activate a button');
+  // never while typing
+  for (const t of [el('INPUT', { type: 'text' }, body), el('TEXTAREA', {}, body), el('SELECT', {}, body), el('DIV', { contenteditable: 'true' }, body),
+    el('DIV', {}, body, { isContentEditable: true }), el('SPAN', {}, el('DIV', { role: 'textbox' }, body))]) {
+    assert.equal(P.keyAction(key('l', t)), null, `L in ${t.tagName} is a letter`);
+    assert.equal(P.keyAction(key('L', t)), null);
+  }
+  assert.equal(P.keyAction(key('l', body, { repeat: true })), null, 'holding L does nothing more');
+  for (const mod of ['ctrlKey', 'metaKey', 'altKey', 'isComposing']) assert.equal(P.keyAction(key('l', body, { [mod]: true })), null, `${mod}+L is the browser's`);
+  // the other keys are what they were
+  assert.equal(P.keyAction(key('h', body)), 'hud'); assert.equal(P.keyAction(key('a', body)), 'arch'); assert.equal(P.keyAction(key('t', body)), 'signals');
+  assert.equal(P.keyAction(key(' ', body)), 'play');
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /case 'live': goLive\(\); break;/);
+  // markup: in the timeline's controls, under ▶ Morph, drawn live before the script runs
+  const page = html.replace(/\r\n/g, '\n');
+  const bar = page.slice(page.indexOf('<footer id="timeline-bar"'), page.indexOf('</footer>'));
+  assert.match(bar, /id="btn-play"[\s\S]*<div class="row">\s*<select id="tl-speed"[\s\S]*<\/select>\s*<button class="btn active" id="btn-live" aria-pressed="true" title="Following the newest snapshot[^"]*\(L\)">● Live<\/button>\s*<\/div>/);
+  const L = loadTimeline();
+  assert.equal(L.chip().title, bar.match(/id="btn-live"[^>]* title="([^"]+)"/)[1], 'the title in the markup is the one the code writes');
+  for (const st of ['live', 'away', 'none']) assert.match(L.t.LIVE_BTN[st].title, /\(L\)$/, 'every state names the key');
+  // every place the state can change rewrites the chip: playhead moves, a glide starting, play / pause, the slider
+  const fnBody = (name) => { const a = m.indexOf(`function ${name}(`); return m.slice(a, m.indexOf('\n}\n', a)); };
+  for (const name of ['setScrub', 'glideTo', 'updatePlayBtn']) assert.match(fnBody(name), /renderLiveBtn\(\);/, name);
+  assert.match(m, /getElementById\('tl-scrub'\)\.oninput = \(e\) => \{[\s\S]{0,400}?applyTimelinePosition\(state\.scrubT, false\);\n\s*renderLiveBtn\(\);\n\};/);
+  // no loop of its own
+  const live = m.slice(m.indexOf('const LIVE_BTN = {'), m.indexOf('function glideTo(target) {')) + fnBody('goLive');
+  assert.doesNotMatch(live, /setInterval|setTimeout|requestAnimationFrame|requestRender/);
+  // it fits: the second row of the controls is the select and the chip, and the select gives way
+  const css = page.slice(page.indexOf('<style>'), page.indexOf('</style>'));
+  assert.match(css, /#tl-speed \{[^}]*flex: 1 1 0; width: 0; min-width: 0;\s*\}/, 'the select takes what the chip leaves: the controls are no wider than the row above');
+  assert.match(css, /\.tl-controls #btn-live \{ flex: none; min-width: 58px;[^}]*white-space: nowrap; \}/);
+});
+
+test('pickFloatSpot: a label whose home is out of view is not pulled in on top of another label', () => {
+  const bounds = { x0: -1, y0: -0.8, x1: 1, y1: 1 };            // a panel covers the bottom tenth of the view
+  const w = 0.03, h = 0.04, out = {};
+  const home = { x: 0, y: -0.99 };                              // under the panel
+  // the only spots inside the bounds (7 heights up) all lie on a caption: stay home
+  const caption = [{ x0: -0.4, y0: -0.78, x1: 0.4, y1: -0.6 }];
+  assert.equal(P.pickFloatSpot(home, w, h, caption, 1, bounds, 0, 0.005, 0.005, out), 0);
+  assert.ok(out.y0 === home.y && Math.abs(out.x0 - (home.x - w / 2)) < 1e-12, 'the rectangle is the one at home');
+  // a previous spot that is blocked now does not hold it there either
+  const blocked = P.FLOAT_SPOTS.findIndex((sp) => sp[0] === 0 && sp[1] === 7);
+  assert.ok(blocked > 0);
+  assert.equal(P.pickFloatSpot(home, w, h, caption, 1, bounds, blocked, 0.005, 0.005, out), 0);
+  // with room in view (a narrower caption) it does come into view, clear of the caption
+  const narrow = [{ x0: -0.4, y0: -0.78, x1: -0.01, y1: -0.6 }];
+  const spot = P.pickFloatSpot(home, w, h, narrow, 1, bounds, 0, 0.005, 0.005, out);
+  assert.ok(spot > 0 && out.y0 >= bounds.y0 && !P.rectsOverlap(out, narrow[0], 0.005, 0.005));
+  // a home in view with no free spot still takes the spot that covers the fewest (unchanged)
+  const wall = [{ x0: -1, y0: -1, x1: 1, y1: 1 }];
+  const inView = P.pickFloatSpot({ x: 0, y: 0 }, w, h, wall, 1, bounds, 0, 0.005, 0.005, out);
+  assert.equal(inView, 0);
 });

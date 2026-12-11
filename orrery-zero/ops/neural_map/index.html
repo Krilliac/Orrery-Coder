@@ -397,8 +397,11 @@
   #btn-play { min-width: 82px; }
   #tl-speed {
     background: rgba(22, 34, 62, 0.72); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
-    font-size: 10px; font-family: var(--mono); padding: 3px 4px; cursor: pointer; width: 100%;
+    font-size: 10px; font-family: var(--mono); padding: 3px 4px; cursor: pointer; flex: 1 1 0; width: 0; min-width: 0;
   }
+  /* "● Live" while the newest snapshot is followed, "↩ Live" to go back to it: one width for both */
+  .tl-controls #btn-live { flex: none; min-width: 58px; padding: 2px 6px; font-size: 10px; white-space: nowrap; }
+  #btn-live.active { cursor: default; }
   .tl-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .tl-meta { display: flex; justify-content: space-between; gap: 10px; font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.25; }
   .tl-meta span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -632,7 +635,7 @@
         <div class="sr-head"><span>Circuit Top-% Cutoff</span><span class="sr-val" id="val-circ-pct">5%</span></div>
         <input type="range" id="rng-circ" min="5" max="100" value="5" step="5" aria-label="Circuit top percent" />
       </div>
-      <div class="slider-row" style="margin-top:7px;" title="How the Circuit Top-% Cutoff ranks the links. Per storey: every storey keeps the top-% of the links that arrive in it (at least one), so links are drawn all the way up. Whole model: one ranking over all storeys, which is the strongest links anywhere and can leave the weaker upper storeys empty. Either way brightness is the link's real score on one scale for the whole model, never rescaled per storey: a storey with weaker links looks dimmer, with a minimum so it stays visible. The step and sync lights of Light Up Changes run along the links drawn here.">
+      <div class="slider-row" style="margin-top:7px;" title="How the Circuit Top-% Cutoff ranks the links. Per storey: every storey keeps the top-% of the links that arrive in it (at least one), so links are drawn all the way up. Whole model: one ranking over all storeys, which is the strongest links anywhere and can leave the weaker upper storeys empty. Either way brightness follows the link's real score on one scale for the whole model, never rescaled per storey: a storey with weaker links looks dimmer, with a minimum so it stays visible. The scale is relative to the links drawn: the weakest link drawn is the dimmest and the strongest the brightest, so brightness compares the links on screen and is not an absolute score. Per storey the weak end of the scale is stretched, so two weak links can still be told apart. The step and sync lights of Light Up Changes run along the links drawn here.">
         <div class="sr-head"><label for="sel-circ-rank">Rank links</label><select id="sel-circ-rank" class="sr-select" aria-describedby="circ-rank-note"><option value="storey" selected>per storey</option><option value="model">whole model</option></select></div>
         <div class="circ-note" id="circ-rank-note">per storey: each storey's strongest links; brightness is the real score, so a storey with weaker links is dimmer</div>
       </div>
@@ -834,12 +837,15 @@
       <button class="btn" id="btn-play" aria-pressed="false" title="Play smooth weight evolution across checkpoints (Space)">▶ Morph</button>
       <button class="btn" id="btn-next" title="Next checkpoint (→)" aria-label="Next checkpoint">⏭</button>
     </div>
-    <select id="tl-speed" aria-label="Morph playback speed" title="Morph playback speed">
-      <option value="0.5">0.5× speed</option>
-      <option value="1" selected>1× speed</option>
-      <option value="2">2× speed</option>
-      <option value="4">4× speed</option>
-    </select>
+    <div class="row">
+      <select id="tl-speed" aria-label="Morph playback speed" title="Morph playback speed">
+        <option value="0.5">0.5× speed</option>
+        <option value="1" selected>1× speed</option>
+        <option value="2">2× speed</option>
+        <option value="4">4× speed</option>
+      </select>
+      <button class="btn active" id="btn-live" aria-pressed="true" title="Following the newest snapshot: a new checkpoint is shown as soon as it arrives (L)">● Live</button>
+    </div>
   </div>
   <div class="tl-main">
     <div class="tl-meta">
@@ -1007,6 +1013,19 @@
     for (let i = 0; i < list.length && keep.size < 16; i++) keep.add(i);
     return list.filter((c, i) => keep.has(i));
   }
+  // How bright a drawn circuit is: the factor its colour is multiplied by. str is 0..1, where the circuit's score
+  // lies between the weakest and the strongest circuit DRAWN (one scale for every storey, never one per storey).
+  //   model   0.16 + 0.84 str^2     as the page always drew it: the strongest few stand out
+  //   storey  0.26 + 0.74 sqrt(str) most of what is drawn per storey is weak, and str^2 put all of it on the
+  //           floor; the square root spreads the weak end, so a weaker link is still visibly dimmer than the next
+  //   selected (either mode): the selection's own circuits, 0.22 + 0.6 str
+  const CIRC_MIN_BOOST = { storey: 0.26, model: 0.16 };
+  function circuitBoost(str, rank, selected) {
+    const t = clamp(toNum(str) || 0, 0, 1);
+    if (selected) return 0.22 + 0.6 * t;
+    if (parseCircuitRank(rank) === 'model') return 0.16 + 0.84 * t * t;
+    return CIRC_MIN_BOOST.storey + (1 - CIRC_MIN_BOOST.storey) * Math.sqrt(t);
+  }
   // Reorders `items` (strongest first) so that the first `cap` of them are spread over the storeys: taken round by
   // round, every storey's strongest, then every storey's second, and so on. The round that does not fit whole
   // gives its places to its strongest. The first `cap` come back strongest first and the rest follow in their old
@@ -1068,13 +1087,18 @@
   //   dropped  in the previous retained set and not in this one (drawn from the previous snapshot's entry)
   // amount is 0..1 within its kind (new: 0.5..1 by score), on one scale for the whole model. Each kind keeps `cap`
   // events; when there are more, they are taken storey by storey (spreadByStorey on the destination storey), so
-  // the weaker upper storeys are not crowded out by the lower ones. No baseline = no
+  // the weaker upper storeys are not crowded out by the lower ones. What the caller will not use is left out
+  // BEFORE the caps are shared out, so it takes no place: opts.keep(c) says which circuits count (the layer
+  // window or the selection), opts.minRel[kind] is the smallest share of the model's largest change of that kind
+  // that counts. counts are the totals in the snapshot, before either. No baseline = no
   // events. Without `prevSnap`, "new" is known only for a snapshot whose extractor stated the retained_topk basis.
   const CHANGE_CAPS = { new: 48, up: 32, down: 16, dropped: 16 };
   function circuitChangeEvents(snap, prevSnap, opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const floor = isNum(o.floor) ? o.floor : 0.0005;
     const caps = { ...CHANGE_CAPS, ...(o.caps && typeof o.caps === 'object' ? o.caps : {}) };
+    const keep = typeof o.keep === 'function' ? o.keep : null;
+    const minRel = o.minRel && typeof o.minRel === 'object' ? o.minRel : {};
     const info = circuitDeltaInfo(snap, prevSnap);
     const found = { new: [], up: [], down: [], dropped: [] };
     const counts = { new: 0, up: 0, down: 0, dropped: 0 };
@@ -1094,9 +1118,11 @@
     if (prevCirc) for (const pc of prevCirc) if (!keys.has(circKey(pc))) found.dropped.push({ c: pc, mag: isNum(pc.s) ? Math.abs(pc.s) : 0 });
     const events = [];
     for (const kind of ['new', 'up', 'down', 'dropped']) {
-      const list = found[kind].sort((a, b) => b.mag - a.mag);
-      counts[kind] = list.length;
-      const top = list.length ? Math.max(1e-9, list[0].mag) : 1;
+      const all = found[kind].sort((a, b) => b.mag - a.mag);
+      counts[kind] = all.length;
+      const top = all.length ? Math.max(1e-9, all[0].mag) : 1;
+      const least = toNum(minRel[kind]) || 0;
+      const list = keep || least > 0 ? all.filter((x) => (!keep || keep(x.c)) && clamp(x.mag / top, 0, 1) >= least) : all;
       const cap = Math.max(0, toNum(caps[kind]) || 0);
       for (const { c, mag } of spreadByStorey(list, cap, (x) => x.c.dl).slice(0, cap)) {
         const rel = clamp(mag / top, 0, 1);
@@ -1409,7 +1435,7 @@
       case 'new_follow':
         return `New checkpoint ${shortText(c.label, 60) || DASH} · following live`;
       case 'new_keep':
-        return `New checkpoint ${shortText(c.label, 60) || DASH} is on the timeline · your position is kept`;
+        return `New checkpoint ${shortText(c.label, 60) || DASH} is on the timeline · your position is kept · ↩ Live (L) goes to it`;
       default:
         return '';
     }
@@ -1531,6 +1557,17 @@
     return { t: r.t, follow: r.follow, pinned: false };
   }
 
+  // The "Live" control of the timeline: is the view on the newest snapshot and following new ones?
+  //   'live'  on the newest snapshot (or gliding to it), not playing, not held: a new checkpoint is followed
+  //   'away'  Morph is playing, the playhead is on an older snapshot, or setSnapshot holds it
+  //   'none'  no snapshot is loaded
+  // count: snapshots on the timeline; at: where the playhead is or is gliding to; the tolerance is remapScrub's.
+  function liveFollowState(count, at, playing, pinned) {
+    const n = toNum(count);
+    if (n === null || n < 1) return 'none';
+    const t = toNum(at);
+    return !playing && !pinned && t !== null && t >= n - 1 - 1e-3 ? 'live' : 'away';
+  }
   // The pin after the playhead moved to scrubT: kept only while the playhead sits exactly on the pinned snapshot,
   // so any scrub, drag, glide or playback step away from it releases the hold. Returns the pin id or null.
   function keepPin(pinId, ids, scrubT) {
@@ -1569,6 +1606,23 @@
     }
     for (let i = 0; i < n; i++) if (!show[i] && free(i)) show[i] = true;
     return show;
+  }
+
+  // How much the storey labels shrink so that all of them fit: 1 while the closest two are at least minGap (one
+  // full-size label) apart, down to minScale as the storeys come closer, in steps of a twentieth so the size
+  // does not change with every camera step. Below minScale the labels stay at minScale and declutterLabels()
+  // (with minGap * the returned scale) starts hiding some. ys: as for declutterLabels.
+  function labelFitScale(ys, minGap, minScale) {
+    const lo = Number.isFinite(minScale) && minScale > 0 && minScale < 1 ? minScale : 1;
+    if (!(Number.isFinite(minGap) && minGap > 0) || !ys) return 1;
+    let closest = Infinity, prev = NaN;
+    for (let i = 0; i < ys.length; i++) {
+      if (!Number.isFinite(ys[i])) continue;
+      if (Number.isFinite(prev)) closest = Math.min(closest, Math.abs(ys[i] - prev));
+      prev = ys[i];
+    }
+    if (closest >= minGap) return 1;
+    return Math.max(lo, Math.floor((closest / minGap) * 20 + 1e-9) / 20);
   }
 
   // ---- screen-space label layout -----------------------------------------------------
@@ -1613,8 +1667,10 @@
   // obstacles[0..n): rectangles it must not cover; bounds: the rectangle it must stay inside; prev: the spot it
   // had in the last frame. Home wins when it is free; otherwise the previous spot is kept while it is still free
   // (a label that jumps between two equally good spots at every camera step is worse than either), then the
-  // nearest free one. With no free spot it takes the one that covers the fewest labels. Returns the index into
-  // FLOAT_SPOTS and writes the rectangle into out.
+  // nearest free one. With no free spot it takes the one that covers the fewest labels; unless home itself is
+  // outside the bounds (off the view or under a panel, as a count badge near the base is in some poses): then it
+  // stays home, where it covers nothing that can be seen, and is not pulled into view on top of a label. Returns
+  // the index into FLOAT_SPOTS and writes the rectangle into out.
   function pickFloatSpot(home, w, h, obstacles, n, bounds, prev, padX, padY, out) {
     const r = out || {};
     const at = (i) => {
@@ -1626,11 +1682,13 @@
       return hits;
     };
     let best = 0, bestHits = at(0);
+    const homeOut = bestHits === Infinity;
     if (bestHits > 0 && Number.isInteger(prev) && prev > 0 && prev < FLOAT_SPOTS.length && at(prev) === 0) { best = prev; bestHits = 0; }
     for (let i = 1; i < FLOAT_SPOTS.length && bestHits > 0; i++) {
       const hits = at(i);
       if (hits < bestHits) { best = i; bestHits = hits; }
     }
+    if (homeOut && bestHits > 0) best = 0;
     at(best);
     return best;
   }
@@ -1657,7 +1715,7 @@
   }
   // Global shortcut for a keydown, or null when the key belongs to the focused element.
   //   Escape        always (closes the dialog / clears the selection)
-  //   H, A, T       anywhere except while typing (letters never activate a button)
+  //   H, A, T, L    anywhere except while typing (letters never activate a button)
   //   Space, ← , →  only from the page background: on any interactive element they are that element's keys
   function keyAction(e) {
     if (!e || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return null;
@@ -1668,6 +1726,7 @@
     if (k === 'h' || k === 'H') return e.repeat ? null : 'hud';
     if (k === 'a' || k === 'A') return e.repeat ? null : 'arch';
     if (k === 't' || k === 'T') return e.repeat ? null : 'signals';
+    if (k === 'l' || k === 'L') return e.repeat ? null : 'live';
     if (cls === 'interactive') return null;
     if (k === ' ' || k === 'Spacebar') return e.repeat ? null : 'play';
     if (k === 'ArrowLeft') return 'prev';
@@ -1754,7 +1813,7 @@
     keepPin, snapshotHeld, declutterLabels, spriteRectNdc, rectsOverlap, viewBoundsNdc, FLOAT_SPOTS, pickFloatSpot,
     DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
     circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues, fmtCount,
-    CIRCUIT_RANKS, parseCircuitRank, selectCircuits, spreadByStorey,
+    CIRCUIT_RANKS, parseCircuitRank, selectCircuits, spreadByStorey, CIRC_MIN_BOOST, circuitBoost, labelFitScale, liveFollowState,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
     pulseButton, toastText, validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub,
@@ -1779,7 +1838,7 @@ const {
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
   keepPin, snapshotHeld, declutterLabels, spriteRectNdc, rectsOverlap, viewBoundsNdc, FLOAT_SPOTS, pickFloatSpot,
   circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues,
-  parseCircuitRank, selectCircuits, spreadByStorey,
+  parseCircuitRank, selectCircuits, spreadByStorey, circuitBoost, labelFitScale, liveFollowState,
 } = window.__orreryMapTest;
 
 // =========================================================================
@@ -3202,6 +3261,12 @@ const LABEL_H = 0.023;         // makeLabel height of a storey label (fraction-o
 // storey is inside the layer window (userData.lit, written by writeEmphasis()). Each of the two sets .visible
 // from both, so the frame that is drawn last never decides alone.
 const LABEL_GAP = 1.0;         // closest two labels may come, in label heights: boxes touch, the plates inside keep 6% clear
+// Before any label is hidden the whole column shrinks, down to this share of LABEL_H (labelFitScale): one camera
+// step from the default view the storeys are 25 px apart and a label is 26 px high, and hiding every other label
+// for one pixel is worse than labels 5% smaller. Only closer than this are labels thinned out. 0.65 keeps all 20
+// through the surveyed range (elevation up to 30 degrees at 1.2 times the default distance, 1700 x 960 and
+// 1920 x 1080: tools/label_survey.mjs), where a label is still 17 px high.
+const LABEL_MIN_SCALE = 0.65;
 const _labelShow = new Array(NUM_LAYERS).fill(true);
 const layerLabels = [];
 for (let l = 0; l < NUM_LAYERS; l++) {
@@ -3211,6 +3276,7 @@ for (let l = 0; l < NUM_LAYERS; l++) {
   sp.renderOrder = 10;
   sp.position.set(-LABEL_R, layerY(l), 0);
   sp.userData.lit = true;
+  sp.userData.w = sp.scale.x; sp.userData.h = sp.scale.y;      // full size; placeLabels() scales the column from it
   labelGroup.add(sp);
   layerLabels.push(sp);
 }
@@ -3387,19 +3453,20 @@ function lightsFill(items) {
 function lightable(c) {
   return state.selected ? circuitFilter(c, state.selected) : (c.sl >= state.lMin && c.dl <= state.lMax);
 }
+const FLASH_MIN_REL = { up: 0.1 };
 // The timeline moved to the newer snapshot `ref`: light what changed in its circuits against the one before it.
 function flashSnapshotChanges(ref) {
   if (!lights.on || !circuitGroup.visible) return false;
-  const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json);
+  // Only circuits inside the layer window or of the selection, and only rises of a tenth of the largest rise at
+  // least ("rose sharply"): both are applied before the caps are shared out over the storeys, so a circuit that
+  // would not be lit takes no place (one selected storey gets the whole of each cap).
+  const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json, { keep: lightable, minRel: FLASH_MIN_REL });
   const items = [];
   const rank = { new: 0, up: 0 };
   for (const e of events) {
-    if (!lightable(e)) continue;
     if (e.kind === 'new') items.push({ c: e, col: LIGHT_COL.new, amp: 0.9 + 0.7 * e.amount, t0: Math.min(0.4, 0.012 * rank.new++), mode: 0 });
-    else if (e.kind === 'up') {
-      if (e.amount < 0.1) continue;                                 // "rose sharply": a tenth of the largest rise at least
-      items.push({ c: e, col: LIGHT_COL.up, amp: 0.5 + 0.9 * e.amount, t0: Math.min(0.3, 0.1 + 0.008 * rank.up++), mode: 1 });
-    } else items.push({ c: e, col: LIGHT_COL.down, amp: 0.3 + 0.35 * e.amount, t0: 0, mode: 1 });
+    else if (e.kind === 'up') items.push({ c: e, col: LIGHT_COL.up, amp: 0.5 + 0.9 * e.amount, t0: Math.min(0.3, 0.1 + 0.008 * rank.up++), mode: 1 });
+    else items.push({ c: e, col: LIGHT_COL.down, amp: 0.3 + 0.35 * e.amount, t0: 0, mode: 1 });
   }
   return lightUp('flash', items);
 }
@@ -3420,8 +3487,8 @@ function lightUpLive(kind, strength) {
     if (latest && latest.id === lights.refId) {
       const key = (c) => `${c.sl}:${c.sh}:${c.dl}:${c.dk}:${c.dh}`;
       const byKey = new Map(items.map((it) => [key(it.c), it]));
-      for (const e of circuitChangeEvents(latest, prevSnapshotOf(latest).json, { caps: { new: 16, up: 16, down: 0, dropped: 0 } }).events) {
-        if (!lightable(e)) continue;
+      // (the window or the selection first, then the caps: see flashSnapshotChanges)
+      for (const e of circuitChangeEvents(latest, prevSnapshotOf(latest).json, { caps: { new: 16, up: 16, down: 0, dropped: 0 }, keep: lightable }).events) {
         const amp = 1.2 + 0.8 * e.amount;
         const hit = byKey.get(key(e));
         if (hit) hit.amp = Math.max(hit.amp, amp);
@@ -3974,9 +4041,6 @@ const CIRC_RANK_NOTE = {
   storey: "per storey: each storey's strongest links; brightness is the real score, so a storey with weaker links is dimmer",
   model: 'whole model: the strongest links anywhere; storeys with weaker links may show none',
 };
-// The dimmest a drawn circuit gets (its colour times this). Per storey the weakest links drawn are far below the
-// strongest, so the floor is higher there: dimmer than the rest, which is true, and still visible.
-const CIRC_MIN_BOOST = { storey: 0.26, model: 0.16 };
 state.circRank = (() => { try { return parseCircuitRank(window.localStorage.getItem(CIRC_RANK_KEY)); } catch (err) { return 'storey'; } })();
 function renderCircuitRank() {
   document.getElementById('sel-circ-rank').value = state.circRank;
@@ -4023,8 +4087,7 @@ function updateCircuits(jA, jB, frac) {
   const positions = [];
   const colors = [];
   // Brightness is the score on one scale for everything drawn (never rescaled per storey), so a storey whose
-  // links are weaker looks dimmer: that is what the scores say.
-  const floorB = CIRC_MIN_BOOST[state.circRank];
+  // links are weaker looks dimmer: that is what the scores say. The curve is circuitBoost (pure, unit-tested).
   let maxS = 0.03, minS = Infinity;
   for (const c of filtered) { maxS = Math.max(maxS, c.s); minS = Math.min(minS, c.s); }
   const spanS = Math.max(1e-6, maxS - minS);
@@ -4038,7 +4101,7 @@ function updateCircuits(jA, jB, frac) {
     const pts = curve.getPoints(10);
     const base = COL[c.dk] || COL.Q2;
     const str = (c.s - minS) / spanS;
-    const boost = sel ? (0.22 + 0.6 * str) : (floorB + (1 - floorB) * str * str);
+    const boost = circuitBoost(str, state.circRank, !!sel);
     const col = lin(base[0], base[1], base[2]).clone();
     for (let i = 0; i < pts.length - 1; i++) {
       positions.push(pts[i].x, pts[i].y, pts[i].z, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z);
@@ -5097,11 +5160,33 @@ function setScrub(t, forceRebuild = false) {
   const v = String(Math.round((state.scrubT / Math.max(1, maxIdx)) * 1000));
   if (tlScrubEl.value !== v) tlScrubEl.value = v;
   applyTimelinePosition(state.scrubT, forceRebuild);
+  renderLiveBtn();
 }
 let glide = null;   // { from, to, t0, dur }
 // Snapshot id held by __orreryCam.setSnapshot, or null. While set, an index reload keeps the playhead on it
 // instead of following a newer checkpoint. Any timeline action by the user (scrub, step, play) releases it.
 let snapPin = null;
+// "Live": the way back to the newest snapshot after Morph playback, a scrub or a held snapshot. The chip says
+// which of the two states the timeline is in (liveFollowState, pure) and is rewritten only where that can change:
+// every playhead move (setScrub), the start of a glide, play / pause, and a hold being set. No timer, no frame.
+const LIVE_BTN = {
+  live: { text: '● Live', title: 'Following the newest snapshot: a new checkpoint is shown as soon as it arrives (L)' },
+  away: { text: '↩ Live', title: 'Back to the newest snapshot, and follow new checkpoints again: stops Morph playback (L)' },
+  none: { text: '↩ Live', title: 'No snapshot is loaded yet (L)' },
+};
+const liveBtnEl = document.getElementById('btn-live');
+let liveBtnState = '';
+const liveState = () => liveFollowState(state.index.length, glide ? glide.to : state.scrubT, state.playing, snapPin !== null);
+function renderLiveBtn() {
+  const st = liveState();
+  if (st === liveBtnState) return;
+  liveBtnState = st;
+  liveBtnEl.textContent = LIVE_BTN[st].text;
+  liveBtnEl.title = LIVE_BTN[st].title;
+  liveBtnEl.classList.toggle('active', st === 'live');
+  liveBtnEl.setAttribute('aria-pressed', String(st === 'live'));
+  liveBtnEl.disabled = st === 'none';
+}
 function glideTo(target) {
   if (!state.index.length) return;
   const to = Math.max(0, Math.min(state.index.length - 1, target));
@@ -5111,6 +5196,7 @@ function glideTo(target) {
   const dist = Math.abs(to - state.scrubT);
   if (state.reduceMotion || dist < 1e-4) { glide = null; setScrub(to); return; }
   glide = { from: state.scrubT, to, t0: performance.now(), dur: Math.min(1500, 450 + 90 * dist) };
+  renderLiveBtn();
   requestRender();
 }
 {
@@ -5370,29 +5456,55 @@ function renderStatPop() {
   }
   document.getElementById('stat-pop-box').replaceChildren(...rows);
 }
-function setStatPop(open) {
+// Hover or focus opens it as a preview: it goes when the pointer has left both the button and the pop-up (after
+// STAT_POP_GRACE_MS, the time to cross the gap between them), or when the focus leaves. A click pins it: it then
+// stays until the button is clicked again, Esc, a press anywhere else, or the focus leaving.
+const STAT_POP_GRACE_MS = 250;
+const statPop = { pinned: false, leaveTimer: 0 };
+function setStatPop(open, pinned) {
   open = !!open && fit.state.short;
+  clearTimeout(statPop.leaveTimer);
+  statPop.leaveTimer = 0;
+  statPop.pinned = open && (!!pinned || (statPop.pinned && statPopIsOpen()));
   if (open === statPopIsOpen()) return;
   if (open) renderStatPop();
   statPopEl.hidden = !open;
   statBtnEl.classList.toggle('active', open);
   statBtnEl.setAttribute('aria-expanded', String(open));
 }
-statBtnEl.onclick = () => setStatPop(true);
+statBtnEl.onclick = () => { if (statPopIsOpen() && statPop.pinned) setStatPop(false); else setStatPop(true, true); };
 statBtnEl.addEventListener('mouseenter', () => setStatPop(true));
 statBtnEl.addEventListener('focus', () => setStatPop(true));
-statBtnEl.addEventListener('blur', () => setStatPop(false));
-// the pointer may travel from the button onto the pop-up: both are inside the bar
-topbarEl.addEventListener('mouseleave', () => { if (document.activeElement !== statBtnEl) setStatPop(false); });
+statBtnEl.addEventListener('blur', (e) => { if (!statPopEl.contains(e.relatedTarget)) setStatPop(false); });
+// the pointer left the button or the pop-up for something that is neither: a preview closes, unless the pointer
+// comes back to one of them in time or the button has the focus
+const statPopLeft = (e) => {
+  const to = e.relatedTarget || null;
+  if (!statPopIsOpen() || statPop.pinned || to === statBtnEl || (to && statPopEl.contains(to))) return;
+  clearTimeout(statPop.leaveTimer);
+  statPop.leaveTimer = setTimeout(() => {
+    statPop.leaveTimer = 0;
+    if (!statPop.pinned && document.activeElement !== statBtnEl) setStatPop(false);
+  }, STAT_POP_GRACE_MS);
+};
+statBtnEl.addEventListener('mouseleave', statPopLeft);
+statPopEl.addEventListener('mouseleave', statPopLeft);
+statPopEl.addEventListener('mouseenter', () => { clearTimeout(statPop.leaveTimer); statPop.leaveTimer = 0; });
+// out of the bar altogether: no wait
+topbarEl.addEventListener('mouseleave', () => { if (!statPop.pinned && document.activeElement !== statBtnEl) setStatPop(false); });
 document.addEventListener('pointerdown', (e) => {
   if (moreIsOpen() && !moreWrapEl.contains(e.target)) setMoreOpen(false);
   if (statPopIsOpen() && e.target !== statBtnEl && !statPopEl.contains(e.target)) setStatPop(false);
 });
-// Esc closes an open menu or pop-up and nothing else: capture, so the page's own Esc (dialogs, selection) waits
+// Esc closes an open menu or pop-up and nothing else: capture, so the page's own Esc (dialogs, selection) waits.
+// A pop-up that the pointer merely opened in passing closes too, but does not take the key: that Esc was meant
+// for the page (a dialog, the selection).
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || !(moreIsOpen() || statPopIsOpen())) return;
+  const mine = moreIsOpen() || statPop.pinned || document.activeElement === statBtnEl;
   setMoreOpen(false, moreWrapEl.contains(document.activeElement) ? 'button' : '');
   setStatPop(false);
+  if (!mine) return;
   e.preventDefault();
   e.stopImmediatePropagation();
 }, true);
@@ -5790,6 +5902,7 @@ document.getElementById('tl-scrub').oninput = (e) => {
   const maxIdx = Math.max(0, state.index.length - 1);
   state.scrubT = (Number(e.target.value) / 1000) * maxIdx;
   applyTimelinePosition(state.scrubT, false);
+  renderLiveBtn();
 };
 
 function updatePlayBtn() {
@@ -5797,6 +5910,7 @@ function updatePlayBtn() {
   b.textContent = state.playing ? '⏸ Pause' : '▶ Morph';
   b.classList.toggle('active', state.playing);
   b.setAttribute('aria-pressed', String(state.playing));
+  renderLiveBtn();
 }
 function togglePlay() {
   if (state.index.length < 2) return;
@@ -5812,6 +5926,16 @@ const stepNext = () => glideTo(Math.floor((glide ? glide.to : state.scrubT) + 1e
 document.getElementById('btn-play').onclick = togglePlay;
 document.getElementById('btn-prev').onclick = stepPrev;
 document.getElementById('btn-next').onclick = stepNext;
+
+// Stops Morph playback, releases a held snapshot and glides to the newest one (glideTo does all three; with
+// reduced motion it is a jump). From there a new checkpoint is followed again. Already live: nothing to do, no frame.
+function goLive() {
+  if (liveState() !== 'away') return false;
+  glideTo(state.index.length - 1);
+  return true;
+}
+liveBtnEl.onclick = goLive;
+renderLiveBtn();
 document.getElementById('tl-speed').onchange = (e) => { state.playRate = Number(e.target.value) || 1; };
 
 document.getElementById('btn-sync-wave').onclick = () => triggerPulse(toastText('replay', { isCloud: state.isCloud }));
@@ -6024,6 +6148,7 @@ window.addEventListener('keydown', (e) => {
     case 'arch': toggleArch(); break;
     case 'signals': if (!archIsOpen() && !brainIsOpen()) overlayHost.toggleSignals(); break;   // overlays.mjs panel; not under an open dialog
     case 'play': e.preventDefault(); togglePlay(); break;
+    case 'live': goLive(); break;
     case 'prev': stepPrev(); break;
     case 'next': stepNext(); break;
     case 'escape':
@@ -6498,7 +6623,13 @@ function placeLabels() {
     _labelPrio[0] = Number.isInteger(sel) ? sel : -1;
     _labelPrio[1] = Number.isInteger(hov) ? hov : -1;
     const gap = LABEL_GAP * LABEL_H / Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
-    declutterLabels(_labelY, gap, _labelPrio, _labelShow);
+    // all of them a little smaller before any is hidden; written only when the size changes
+    const k = labelFitScale(_labelY, gap, LABEL_MIN_SCALE);
+    if (k !== labelLayout.labelScale) {
+      labelLayout.labelScale = k;
+      for (let l = 0; l < NUM_LAYERS; l++) layerLabels[l].scale.set(layerLabels[l].userData.w * k, layerLabels[l].userData.h * k, 1);
+    }
+    declutterLabels(_labelY, gap * k, _labelPrio, _labelShow);
     for (let l = 0; l < NUM_LAYERS; l++) layerLabels[l].visible = _labelShow[l] && layerLabels[l].userData.lit;
   }
 }
@@ -6519,6 +6650,7 @@ const labelLayout = {
   bounds: { x0: -1, y0: -1, x1: 1, y1: 1 },      // the part of the view no panel covers (readLabelBounds)
   plateSide: 1,                 // 1: the mask plate is on the caption's right (its place), -1: moved to the left
   plateDrop: 0,                 // NDC the plate was lowered by in the last frame (labelRects() reports both)
+  labelScale: 1,                // size of the storey labels against LABEL_H in the last frame (placeLabels)
 };
 const _lr = { x0: 0, y0: 0, x1: 0, y1: 0 }, _lr2 = { x0: 0, y0: 0, x1: 0, y1: 0 };
 const _lp = new THREE.Vector3();
@@ -6666,6 +6798,10 @@ function renderOnce(moveCamera = true) {
   placeLabels();
   emph.primed = false;                 // emphasis jumps to its target instead of easing
   stepEmphasis(0);
+  // the same order as drawFrame(): a frame drawn through the hook leaves the labels where a page frame would
+  const promptFrame = window.__orreryPromptHost.onFrame;
+  if (promptFrame) promptFrame();
+  settleLabels();
   renderer.render(scene, camera);
 }
 function camStop() {
@@ -6793,7 +6929,8 @@ window.__orreryCam = {
     return { index: at, ...snapInfo(state.index[at]) };
   },
   // Where the scene's labels are on screen after the last drawn frame, in CSS px from the top left:
-  // { viewport, gap (px two storey labels must be apart), storeys: [{ layer, shown, lit, y, rect }],
+  // { viewport, gap (px two storey labels must be apart at the size they have now), labelScale (that size against
+  //   the full one: 1, or down to LABEL_MIN_SCALE where the storeys are close), storeys: [{ layer, shown, lit, y, rect }],
   //   captions: [rect], mask: rect, plateSide (1 right, -1 left), plateDrop (px), floaters: [{ spot, shown, rect }], others: [{ shown, rect }] }.
   // rect is [left, top, right, bottom], or null for a label that is not on screen. Read-only.
   labelRects: () => {
@@ -6804,7 +6941,8 @@ window.__orreryCam = {
     const labelsOn = shownInScene(labelGroup), captionsOn = shownInScene(captionGroup);
     return {
       viewport: [W, H],
-      gap: Math.round(LABEL_GAP * LABEL_H / tanH * 0.5 * H * 10) / 10,
+      gap: Math.round(LABEL_GAP * LABEL_H * labelLayout.labelScale / tanH * 0.5 * H * 10) / 10,
+      labelScale: labelLayout.labelScale,
       storeys: layerLabels.map((sp, l) => ({ layer: l, shown: labelsOn && sp.visible, lit: sp.userData.lit, y: Number.isFinite(_labelY[l]) ? Math.round((1 - _labelY[l]) * 0.5 * H * 10) / 10 : null, rect: of(sp) })),
       captions: captionsOn ? captionGroup.children.filter((sp) => sp !== maskPlate && sp.visible).map(of) : [],
       mask: captionsOn ? of(maskPlate) : null,

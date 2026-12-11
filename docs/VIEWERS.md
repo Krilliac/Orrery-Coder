@@ -451,9 +451,17 @@ circuits into every storey (76 in all).
 
 **Brightness is never rescaled per storey.** In both modes it is the circuit's score on one scale: from the
 lowest to the highest score among the circuits drawn, whatever their storey. A storey whose links are weaker
-is therefore dimmer, which is what the scores say; only the selection is per storey. The dimmest circuit is
-drawn at 26 % of its colour in *per storey* mode and at 16 % in *whole model* mode (the floor is higher per
-storey because many more of the circuits drawn sit near the bottom of the scale, and they must stay visible).
+is therefore dimmer, which is what the scores say; only the selection is per storey. Brightness is relative
+to the circuits drawn, not an absolute score: change the cutoff or the layer window and the same circuit can
+be drawn brighter or dimmer.
+
+The curve (`circuitBoost`, with `str` the circuit's place between the lowest and highest score drawn, 0 to 1):
+
+| Rank links | Colour is multiplied by | Why |
+|---|---|---|
+| whole model | `0.16 + 0.84 · str²` | unchanged: the few strongest circuits stand out |
+| per storey | `0.26 + 0.74 · √str` | most circuits drawn per storey are weak (on `pt_step_0025379` the upper storeys lie at `str` 0 to 0.1). With `str²` all of them sat on the floor and looked alike; the square root spreads the weak end, so a weaker link is visibly dimmer than the next one, and still clearly dimmer than a strong one |
+| a selection (either) | `0.22 + 0.6 · str` | unchanged |
 
 **Embeddings** (`select_embedding_tokens`, `extract_snapshot`): 960 tokens: the 24 special ids 0-23,
 then code keywords until the list reaches 240 entries (so at most 216 keywords), then a stratified
@@ -507,6 +515,26 @@ The bottom bar lists the loaded snapshots in token order with the val-loss serie
 *Morph* plays through them, interpolating every measured quantity between neighbouring snapshots
 (the label then reads "Morphing A → B · tokens · %"). The bar also states which checkpoint the
 plasticity Δ is measured against.
+
+**Live.** *Morph* loops over all snapshots and stops wherever it is, and a new checkpoint is only
+followed while the playhead is on the newest one. The **Live** chip under *▶ Morph* says which state
+the timeline is in, and is the way back:
+
+| Chip | Means | Pressing it (or the **L** key) |
+|---|---|---|
+| **● Live** (lit, `aria-pressed="true"`) | the playhead is on the newest snapshot, or gliding to it: a new checkpoint is shown as soon as it arrives | nothing, and no frame is drawn |
+| **↩ Live** | *Morph* is playing, the playhead is on an older snapshot, or a snapshot is held (`__orreryCam.setSnapshot`, prompt mode) | stops *Morph*, releases the hold, and glides to the newest snapshot (a jump with reduced motion). From there new checkpoints are followed again |
+
+**L** works anywhere except in a text field, a select or another typing control, like **H**, **A** and
+**T**; with Ctrl, Alt or Cmd it is the browser's. The toast of a checkpoint that arrives while you are
+elsewhere names it: "New checkpoint … is on the timeline · your position is kept · ↩ Live (L) goes
+to it". Starting *Morph* from the newest snapshot still restarts at the first one.
+
+The chip is rewritten only when the state can change (a playhead move, a glide starting, play or
+pause, a hold): it has no timer and asks for no frame. Pressing it costs the frames of the glide, and
+of the change flash that any move to a newer snapshot shows (§2.13); then the page is idle again
+(§2.12). It shares the second row of the timeline controls with the speed select, so the bar is no
+wider than before, at any window width.
 
 <img alt="Six frames of the same camera pose in the plasticity lens at 0.12, 0.51, 0.99, 1.49, 1.98 and 2.46 billion tokens (the last labelled 2.46 billion, weights at about 2.44 billion), each coloured by change against its own delta baseline: the first frame is uniformly dark blue, the 0.51 B frame is dominated by gold and pink in the middle and upper storeys, and later frames return to mostly blue with scattered warm accents." src="media/evolution_plasticity.jpg" width="880">
 
@@ -905,7 +933,11 @@ then every storey's second, and so on), and not given to the 128 brightest of th
 which on a checkpoint with weaker upper storeys would all lie in the lower ones. With a selection
 the light is the selection's own circuits, brightest first. A flash keeps at most 48 circuits that
 entered, 32 that rose, 16 that fell and 16 that left; each of these caps is shared out over the
-storeys in the same way. Brightness is not rescaled: within its kind it is still measured against
+storeys in the same way. What a flash will not light is left out **before** the caps are shared out:
+circuits outside the *Layer Window* or the selection, and rises under a tenth of the largest rise.
+So a small rise never takes the place of one that would be lit, and with one storey selected the
+whole of each cap goes to that storey. The sync pulse's 16 + 16 are taken inside the window or the
+selection in the same way. Brightness is not rescaled: within its kind it is still measured against
 the largest change in the whole model.
 A score that **rose** is always the same orange-red, whatever the kind of circuit, so it cannot be
 confused with the warm white of a circuit that entered. The *⚡ Pulse* button replays the wave only.
@@ -1027,8 +1059,13 @@ length of the strings), not on fixed widths; the widths below are for the local 
   Choosing an item runs it and closes the menu. The three buttons do not move in the page; in a wide bar
   they are ordinary buttons.
 - **▾** opens a pop-up with all five stats, unshortened, each with its long form (the text of the pill's
-  tooltip); stats that are not in the bar are marked. It opens on hover, focus or click and closes on Esc,
-  on blur, or when the pointer leaves the bar. So every value is either in the bar or one hover away.
+  tooltip); stats that are not in the bar are marked. Hover or focus opens it as a preview, which closes
+  when the pointer has left both the button and the pop-up (after 250 ms, the time to cross from one to
+  the other; at once when it leaves the bar) or when the focus leaves. A click pins it: it then stays
+  until the button is clicked again, Esc, a press anywhere else, or the focus leaving. Esc closes it
+  either way; a pinned or focused pop-up takes the key, while one the pointer merely opened in passing
+  lets the same Esc through to the page (a dialog, the selection). So every value is either in the bar
+  or one hover away.
 - **Compact header** (Render Quality) keeps the bar at step 3 at every width; a narrow window still goes
   further. The choice is stored in `localStorage` (`orrery.neuralMap.compactHeader`).
 - All of this is DOM work driven by one `ResizeObserver` on the bar and its button row, plus a check after
@@ -1044,13 +1081,34 @@ the camera has its place and before the scene is rendered. It costs no frame of 
 
 | Label | Rule |
 |---|---|
-| Storey labels `L0`-`L19` | Thinned where two would overprint, as before: the selected and the hovered storey first, then `L0` and `L19`, then the rest from `L0` up wherever one still has room. Two labels may now come as close as their boxes allow (the old rule kept 8% more, which hid `L1` and `L3` in the default view while every storey above them was shown). A storey outside the layer window has no label and takes no room. One place decides: before, the layer-window code and the thinning each set the label's visibility, and whichever ran in the last drawn frame won |
+| Storey labels `L0`-`L19` | **Smaller before fewer.** Where the storeys project closer together than one label is high, the whole column shrinks first, in steps of 5 %, down to 65 % of its size (17 px high at 1700 × 960), and only below that are labels hidden. One camera step out from the default view the storeys are 25 px apart and a label is 26 px high: that used to hide every other label, and now draws all twenty 5 % smaller. Measured with `tools/label_survey.mjs` at 1700 × 960 and 1920 × 1080: all 20 labels in each of 192 poses (every 30° of azimuth, elevation 0 to 30°, 0.85 to 1.2 times the default distance), against 72 of 192 before; far views (1.45 times and more) still thin to as few as 10. Thinned where two would still overprint, as before: the selected and the hovered storey first, then `L0` and `L19`, then the rest from `L0` up wherever one still has room. Two labels may now come as close as their boxes allow (the old rule kept 8% more, which hid `L1` and `L3` in the default view while every storey above them was shown). A storey outside the layer window has no label and takes no room. One place decides: before, the layer-window code and the thinning each set the label's visibility, and whichever ran in the last drawn frame won |
 | Under-trained token count (*65 never seen in training · 6 weak*) | A floating label on a leader line. Its home is above its cluster on the embedding base. When it would cover a storey label, a caption, the mask plate or a logit-lens row there, it takes the nearest spot where it covers none, inside the part of the view no panel covers, and the leader line follows. It keeps a spot while that spot stays free, and returns home as soon as home is free |
+| Under-trained count badge (*71*) | Takes the label's place while something is selected, and in plan views. It is part of the same layout (a floating label without a line): on `L0`/`L1`, a caption or a logit-lens row it steps aside, by a few of its own widths at most. When its home is off the view or under a panel and no free spot is in view, it stays home and is not pulled into view on top of a label |
 | Attention-mask plate | Stands on the right of the *token embedding* caption. When a logit-lens row of prompt mode would touch it, it goes to the caption's left, and from there below any label it would still touch |
 | Logit-lens rows (prompt mode) | Thinned as before. A row that would run into a caption is not drawn; the panel's table has every row |
 
-`window.__orreryCam.labelRects()` (§2.8) reports the result, which is how the layout is checked in a
-browser.
+`window.__orreryCam.labelRects()` (§2.8) reports the result (with `labelScale`, the size of the storey
+labels against their full size, and `gap`, the height of a label as drawn), which is how the layout is
+checked in a browser. A frame drawn through the hook (`setView`, `select`, `setSnapshot`, …) settles the
+labels and runs prompt mode's per-frame placement exactly like a frame of the page, so what the hook
+reports is what a user sees.
+
+**Checking it.** The node suite runs `placeLabels()`, `settleLabels()`, `renderOnce()` and `labelRects()`
+themselves against a pinhole camera and plain objects in place of the sprites
+(`neural_map_frontend.test.mjs`, "label layout, run"). The browser survey is kept in the repository and
+is not part of the default test run:
+
+```console
+python orrery-zero/ops/neural_map/tools/label_survey_server.py --run-dir <run dir> --port 18941
+chrome --headless=new --remote-debugging-port=19441 --enable-gpu --use-angle=d3d11 --user-data-dir=<scratch dir> about:blank
+node orrery-zero/ops/neural_map/tools/label_survey.mjs http://127.0.0.1:18941 19441 <out dir> --shots
+```
+
+`label_survey_server.py` is a stand-in for the viewer's server: it serves the page from the checkout and
+real snapshots read-only, loads no model and starts no extraction. `label_survey.mjs` orbits the camera
+(288 poses per window size, once with nothing selected and once with a storey selected), counts the storey labels
+shown and the pairs of shown scene labels whose rectangles overlap, writes `label_survey.json`, and
+exits 1 on any overlap or on a thinned column inside the normal range.
 
 Two related panel fixes. The prompt panel's **Checkpoint** select has a line of its own, so the label
 `<name> · <tokens> · val <loss>` is not cut off, and its tooltip repeats the label. The left dock's

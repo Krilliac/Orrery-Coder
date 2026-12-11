@@ -885,6 +885,7 @@ function start(host) {
   function disposeMarkers() {
     for (const o of markerObjs) { host.embedGroup.remove(o); o.geometry.dispose(); o.material.dispose(); }
     for (const c of clusters) if (host.unfloatLabel) host.unfloatLabel(c.full);
+    for (const c of clusters) if (host.unfloatLabel) host.unfloatLabel(c.badge);
     for (const c of clusters) for (const o of [c.full, c.badge, c.line]) { host.embedGroup.remove(o); if (o.material.map) o.material.map.dispose(); o.material.dispose(); if (o.geometry && o.isLine) o.geometry.dispose(); }
     markerObjs = []; clusters = [];
   }
@@ -929,6 +930,9 @@ function start(host) {
       // the page moves the label (and the end of its line) aside when it would cover a storey label, a caption,
       // the mask plate or a logit-lens row; where it stands here is its home
       if (host.floatLabel) host.floatLabel(full, line);
+      // the badge takes the label's place while something is selected (and in plan views): it steps aside the same
+      // way, without a line (it stays within a few of its own widths of the cluster)
+      if (host.floatLabel) host.floatLabel(badge);
       clusters.push({ full, badge, line });
     }
   }
