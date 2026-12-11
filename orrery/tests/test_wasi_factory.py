@@ -33,6 +33,7 @@ from orrery.wasi_factory import (
     execute_workspace_episode,
     generate_ambiguous_policy_specs,
     generate_readonly_inspection_specs,
+    extract_test_io_signatures,
     strict_ast_family_hashes,
 )
 
@@ -687,3 +688,75 @@ def test_decontaminator_36plus_sources_hard_fail_strict_ast_and_test_io(decontam
     assert decontaminator.check_workspace_item(leak_tb, strict_stems=True) is not None
     with pytest.raises(ValueError, match="Decontamination leak"):
         decontaminator.verify_zero_leakage([("intentional_leak", [leak_tb])])
+
+
+# ---------------------------------------------------------------------------
+# Pathologically nested source: a deterministic reject, never an exception (Stage 2 gate lost workers to these)
+# ---------------------------------------------------------------------------
+
+
+def _empty_decontaminator() -> OrreryZeroDecontaminator:
+    """A decontaminator with no eval content (no scratch eval files needed): every blocklist empty."""
+    d = OrreryZeroDecontaminator.__new__(OrreryZeroDecontaminator)
+    for name in ("blocked_row_ids", "blocked_group_ids", "blocked_problem_hashes", "blocked_code_hashes",
+                 "blocked_15grams", "blocked_ast_hashes", "blocked_strict_ast_large", "blocked_strict_ast_all",
+                 "blocked_test_io_rich", "blocked_test_io_medium", "_fn_set", "_fn_fold"):
+        setattr(d, name, set())
+    for name in ("blocked_norm_prompts", "blocked_mbpp_ids", "_slices_other"):
+        setattr(d, name, set())
+    d._slices_72 = set()
+    return d
+
+
+_DEEP_PLUS = "def fresh_total():\n    return " + "+".join(["1"] * 400) + "\n"  # parses; deepcopy recurses too deep
+_DEEP_LAMBDA = "def fresh_total():\n    return " + "lambda:" * 3000 + "1\n"  # parser stack overflow (MemoryError)
+_DEEP_PLUS_PARSE = "def fresh_total():\n    return " + "+".join(["1"] * 20000) + "\n"  # RecursionError inside ast.parse
+
+
+@pytest.mark.parametrize("src", [_DEEP_PLUS, _DEEP_LAMBDA, _DEEP_PLUS_PARSE])
+def test_check_document_rejects_unanalyzable_deep_source(src):
+    d = _empty_decontaminator()
+    assert d.check_document({"text": src}) == "decontam_unanalyzable"
+    assert d.check_document(src) == "decontam_unanalyzable"  # str form, same decision, repeatable
+
+
+def test_check_document_still_skips_ordinary_syntax_errors_and_nested_parens():
+    d = _empty_decontaminator()
+    assert d.check_document({"text": "def broken(:\n    pass\n"}) is None  # not Python: AST checks skipped, as before
+    assert d.check_document({"text": "def f():\n    x = " + "(" * 5000 + "1" + ")" * 5000 + "\n"}) is None  # SyntaxError
+
+
+def test_other_memory_errors_are_not_mistaken_for_deep_nesting(monkeypatch):
+    import orrery.wasi_factory as wf
+
+    def boom(*_a, **_k):
+        raise MemoryError("out of memory")
+
+    monkeypatch.setattr(wf, "extract_test_io_signatures", boom)
+    d = _empty_decontaminator()
+    with pytest.raises(MemoryError, match="out of memory"):
+        d._check_test_io("assert f(1) == 2\n")
+    with monkeypatch.context() as m:  # ast is process-wide: undo before pytest itself needs it again
+        m.setattr(wf.ast, "parse", boom)
+        with pytest.raises(MemoryError, match="out of memory"):
+            d.check_document({"text": "def f():\n    return 1\n"})
+        with pytest.raises(MemoryError, match="out of memory"):
+            d.check_coding_item(prompt="", code="def f():\n    return 1\n")
+
+
+def test_extract_test_io_signatures_and_check_test_io_on_deep_source():
+    deep = "assert fresh_total(1) == " + "-" * 30000 + "1\n"
+    with pytest.raises(MemoryError):
+        extract_test_io_signatures(deep)  # the extractor itself still raises; the gate-facing check turns it into a reject
+    d = _empty_decontaminator()
+    assert d._check_test_io(deep) == "decontam_unanalyzable"
+    assert d._check_test_io([deep]) == "decontam_unanalyzable"
+    assert d.check_document({"text": deep}) == "decontam_unanalyzable"
+    assert d._check_test_io("assert fresh_total(1) == 2\n") is None
+
+
+@pytest.mark.parametrize("src", [_DEEP_PLUS, _DEEP_LAMBDA, _DEEP_PLUS_PARSE])
+def test_check_coding_item_fails_closed_on_unanalyzable_code(src):
+    d = _empty_decontaminator()
+    assert d.check_coding_item(prompt="", code=src) == "decontam_unanalyzable"
+    assert d.check_coding_item(prompt="", code="def broken(:\n    pass\n") is None  # SyntaxError still a skip

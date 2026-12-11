@@ -2,6 +2,7 @@
 prefiltered Stack v3 layout (one parquet row per file) yields the same rows as the repository layout. Synthetic data only."""
 from __future__ import annotations
 
+import argparse
 import gzip
 import importlib.util
 import json
@@ -491,3 +492,210 @@ def test_gate_job_verify_shards_lists_only_intact_tasks(tmp_path, capsys):
     cap = capsys.readouterr()
     assert cap.out.split() == ["s0_0", "s1_1"]
     assert "not verified: s2_0" in cap.err and "not verified: s1_0" in cap.err and "not verified: never_ran" in cap.err
+
+
+# ------------------------------------------------------------------ one task's unexpected exception never kills the worker
+
+
+def test_gate_shards_worker_survives_an_unexpected_exception_in_one_task(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    from import_external import cli, sharded
+
+    spec = make_spec()
+    rows = _shard_rows()
+    for f in ("s0", "s1", "s2"):
+        (tmp_path / "in" / f).mkdir(parents=True)
+    real = sharded.gate_shard
+    seen = []
+
+    def flaky(setup, factory, shard_input, work, **kw):
+        seen.append(Path(work).name)
+        if Path(work).name.startswith("s1."):
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(setup, factory, shard_input, work, **kw)
+
+    monkeypatch.setattr(sharded, "gate_shard", flaky)
+    monkeypatch.setattr(cli, "make_adapter", lambda _spec, d, _layout: _factory(rows)(d))
+    a = argparse.Namespace(cmd="gate-shards", inputs_root=tmp_path / "in", shards_root=None, input_layout="repo",
+                           task_rows=1000, worker=0, workers=1, work=tmp_path / "work", code_commit="c0ffee")
+    rc = cli._cmd_sharded(a, spec, CFG, RunOptions(**OPTS), tmp_path / "out")
+    err = capsys.readouterr().err
+    assert rc == cli.EXIT_USAGE  # non-zero: a task failed
+    assert len(seen) == 3  # every task was tried, in order, after the failing one too
+    assert "RecursionError" in err and "s1.u00000-00001" in err and "1 task(s) failed" in err
+    assert (tmp_path / "work" / "s0.u00000-00000" / "out" / DONE).exists()
+    assert (tmp_path / "work" / "s2.u00000-00000" / "out" / DONE).exists()
+    assert not (tmp_path / "work" / "s1.u00000-00001" / "out" / DONE).exists()
+
+
+def test_gate_job_shard_list_requires_every_planned_task(tmp_path, capsys):
+    gj = _gate_job()
+    stats = tmp_path / "stats.jsonl"
+    stats.write_text("".join(json.dumps({"shard": n, "kept_files": 3, "files": 3}) + "\n" for n in ("a", "b")))
+    planned_names = ["a.u00000-00003", "a.u00004-00007", "a.u00008-00009", "b.u00000-00003"]
+    planned = tmp_path / "planned.txt"
+    planned.write_text("\n".join(planned_names) + "\n")
+    listing = tmp_path / "done.txt"
+    out = tmp_path / "list.txt"
+
+    def run():
+        return gj.main(["shard-list", "--stats", str(stats), "--done-listing", str(listing), "--planned-tasks", str(planned),
+                        "--out", str(out)])
+
+    def write(names):
+        listing.write_text("".join(f"gs://b/run/phase_a/{n}/out/DONE\n" for n in names))
+
+    write(planned_names[:1] + planned_names[2:])  # the middle task of file a is missing, yet every file has a task
+    assert run() == 2
+    err = capsys.readouterr().err
+    assert "1 of 4 planned" in err and "a.u00004-00007" in err
+    write(planned_names)
+    assert run() == 0
+    assert out.read_text().split() == sorted(f"{n}/out" for n in planned_names)
+    write(planned_names + ["a.u00010-00011"])  # a finished task nobody planned
+    assert run() == 2
+    assert "not in the planned list" in capsys.readouterr().err
+    planned.write_text("\n".join(planned_names[:3]) + "\n")  # the plan of the VM that owned file b is missing
+    write(planned_names)
+    assert run() == 2
+    assert "no planned task" in capsys.readouterr().err
+    planned.write_text("\n".join(planned_names) + "\n")
+    # without --planned-tasks the old per-file check is all there is
+    write(planned_names[:1] + planned_names[2:])
+    assert gj.main(["shard-list", "--stats", str(stats), "--done-listing", str(listing), "--out", str(out)]) == 0
+
+
+def test_planned_tasks_file_equals_the_union_of_what_the_workers_are_assigned(tmp_path, capsys):
+    from import_external.sharded import planned_tasks
+
+    root = tmp_path / "in"
+    for i, groups in enumerate((7, 3, 5)):  # 3 input dirs, each <name>/<name>.parquet with several row groups
+        d = root / f"part-{i:05d}-x"
+        d.mkdir(parents=True)
+        pq.write_table(pa.table({"repo_path": ["o/r"] * groups * 2, "file_path": [f"{j}.py" for j in range(groups * 2)]}),
+                       d / f"{d.name}.parquet", row_group_size=2)
+    spec = load_source(CONFIG_DIR / "sources" / "stack_v3_train_fresh.json", revision=REV)
+    out = tmp_path / "planned_tasks.txt"
+    argv = ["plan-tasks", "--inputs-root", str(root), "--task-rows", "5", "--source", "stack_v3_train_fresh",
+            "--revision", REV, "--input-layout", "file_rows", "--out", str(out)]
+    gj = _gate_job()
+    assert gj.main(argv) == 0
+    first = out.read_bytes()
+    assert gj.main(argv) == 0 and out.read_bytes() == first  # a rerun writes the same bytes
+    names = first.decode().split()
+    assert names == sorted(names) and len(names) > 3
+    tasks = planned_tasks(lambda d: make_adapter(spec, d, "file_rows"), root, 5)
+    assert sorted(tasks) == names
+    for workers in (1, 2, 4):
+        mine = sum((assign({n: t[2] for n, t in tasks.items()}, w, workers) for w in range(workers)), [])
+        assert sorted(mine) == names and len(mine) == len(set(mine))  # the workers' union is the plan, no overlap
+
+
+def test_merge_accepts_declared_extra_commits_and_records_them(tmp_path):
+    spec = make_spec()
+    rows = _shard_rows()
+    names = []
+    for f, units in TASKS:
+        (tmp_path / "in" / f).mkdir(parents=True, exist_ok=True)
+        setup = _setup(spec)
+        setup.code_commit = {"s1#1": "ccc", "s2#0": "bbb"}.get(units[0], "aaa")  # three commits in one run
+        gate_shard(setup, _factory(rows), tmp_path / "in" / f, tmp_path / "work" / _tname(units), units=units)
+        names.append(f"{_tname(units)}/out")
+
+    def merge(tag, allow):
+        merger = _setup(spec)
+        merger.code_commit = "aaa"
+        merger.allow_commits = allow
+        return merge_shards(merger, ListAdapter({}), tmp_path / "work", names, tmp_path / f"o{tag}", tmp_path / f"m{tag}")
+
+    res = merge("1", ())
+    assert res.exit_code != 0 and "code commit" in res.message
+    res = merge("2", ("bbb",))  # ccc is still undeclared
+    assert res.exit_code != 0 and "code commit ccc" in res.message and "accepts ['bbb']" in res.message
+    res = merge("3", ("bbb", "ccc"))
+    assert res.exit_code == 0, res.message
+    report = json.loads((_gen(res.published[0]) / "GATE-REPORT.json").read_text())["sharded"]
+    assert report["code_commit"] == "aaa" and report["allowed_code_commits"] == ["bbb", "ccc"]
+    assert report["shards_by_code_commit"] == {"aaa": 2, "bbb": 1, "ccc": 1}
+    # a shard that recorded no commit is never covered by an allowance
+    import shutil
+    shutil.rmtree(tmp_path / "work" / "s0_0")
+    gate_shard(_setup(spec), _factory(rows), tmp_path / "in" / "s0", tmp_path / "work" / "s0_0", units=["s0#0"])  # commit ""
+    res = merge("4", ("bbb", "ccc"))
+    assert res.exit_code != 0 and "(none)" in res.message
+
+
+def test_gate_shards_plan_follows_task_rows(tmp_path, monkeypatch):
+    import argparse
+
+    from import_external import cli, sharded
+
+    class FourUnits(ListAdapter):
+        def unit_rows(self, unit):
+            return 1
+
+    (tmp_path / "in" / "d").mkdir(parents=True)
+    monkeypatch.setattr(cli, "make_adapter", lambda _spec, _d, _layout: FourUnits({f"d#{i}": [] for i in range(4)}))
+    seen = []
+    monkeypatch.setattr(sharded, "gate_shard", lambda setup, factory, shard_input, work, **kw: seen.append(Path(work).name))
+    a = argparse.Namespace(cmd="gate-shards", inputs_root=tmp_path / "in", shards_root=None, input_layout="repo",
+                           task_rows=2, worker=0, workers=1, work=tmp_path / "work", code_commit="")
+    assert cli._cmd_sharded(a, make_spec(), CFG, RunOptions(**OPTS), tmp_path / "out") == cli.EXIT_OK
+    assert seen == ["d.u00000-00001", "d.u00002-00003"]  # 4 one-row units, at most 2 rows a task
+
+
+def test_plan_tasks_command_reports_a_bad_source_as_an_error(tmp_path, capsys):
+    gj = _gate_job()
+    rc = gj.main(["plan-tasks", "--inputs-root", str(tmp_path), "--task-rows", "5", "--source", "no_such_source",
+                  "--revision", REV, "--input-layout", "file_rows", "--out", str(tmp_path / "p.txt")])
+    assert rc == 2 and capsys.readouterr().err.startswith("error:")
+
+
+def test_an_allowed_commit_does_not_excuse_another_identity(tmp_path):
+    spec = make_spec()
+    rows = _shard_rows()
+    names = []
+    other_cfg = GateConfig.load(disabled={"decon", "hygiene"})  # a different gate configuration
+    for f, units in TASKS:
+        (tmp_path / "in" / f).mkdir(parents=True, exist_ok=True)
+        odd = units == ["s1#1"]
+        setup = GateSetup(spec=spec, cfg=other_cfg if odd else CFG, opts=RunOptions(**OPTS),
+                          chain=build_chain(other_cfg if odd else CFG), hasher=_hasher(), canary_report=dict(NO_CANARIES))
+        setup.code_commit = "b" * 40 if odd else "a" * 40
+        gate_shard(setup, _factory(rows), tmp_path / "in" / f, tmp_path / "work" / _tname(units), units=units)
+        names.append(f"{_tname(units)}/out")
+    merger = _setup(spec)
+    merger.code_commit = "a" * 40
+    merger.allow_commits = ("b" * 40,)
+    res = merge_shards(merger, ListAdapter({}), tmp_path / "work", names, tmp_path / "o", tmp_path / "m")
+    assert res.exit_code != 0 and "another identity" in res.message and "s1_1/out" in res.message
+
+
+def test_plan_tasks_command_reports_a_bad_revision_as_an_error(tmp_path, capsys):
+    gj = _gate_job()
+    rc = gj.main(["plan-tasks", "--inputs-root", str(tmp_path), "--task-rows", "5", "--source", "stack_v3_train_fresh",
+                  "--revision", "not-a-sha", "--input-layout", "file_rows", "--out", str(tmp_path / "p.txt")])
+    assert rc == 2 and capsys.readouterr().err.startswith("error:") and not (tmp_path / "p.txt").exists()
+
+
+@pytest.mark.parametrize("value", ["", "abc1234", "A" * 40, "a" * 39, "a" * 41, "g" * 40])
+def test_allow_code_commit_rejects_anything_but_a_full_lowercase_sha(value):
+    from import_external import cli
+
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli._commit_arg(value)
+
+
+def test_allow_code_commit_accepts_a_full_sha_on_the_merge_command_only():
+    from import_external import cli
+
+    full = "0123456789abcdef" * 2 + "01234567"
+    assert cli._commit_arg(full) == full
+    base = ["--source", "s", "--shards-root", "r", "--shard-list", "l", "--merge-work", "w", "--revision", "x",
+            "--v4-index", "i", "--eval-freeze", "f"]
+    p = cli._parser()
+    a = p.parse_args(["merge-shards", "--allow-code-commit", full, "--allow-code-commit", "f" * 40, *base])
+    assert a.allow_code_commit == [full, "f" * 40]
+    with pytest.raises(SystemExit):
+        p.parse_args(["merge-shards", "--allow-code-commit", "abc1234", *base])

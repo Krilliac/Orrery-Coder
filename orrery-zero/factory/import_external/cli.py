@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -37,6 +38,12 @@ def default_imports_root() -> Path:
 
 
 INPUT_LAYOUTS = ("default", "file_rows")
+
+
+def _commit_arg(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", value):  # shard.json records the full sha, and the comparison is exact
+        raise argparse.ArgumentTypeError(f"not a full commit sha (40 lowercase hex digits): {value!r}")
+    return value
 
 
 def make_adapter(spec: Any, input_path: Path, layout: str = "default"):
@@ -115,6 +122,9 @@ def _parser() -> argparse.ArgumentParser:
                            help="split an input file into tasks of contiguous row groups of at most this many rows")
         else:
             p.add_argument("--code-commit", default="", help="refuse a shard that was gated by a different commit")
+            p.add_argument("--allow-code-commit", action="append", default=[], type=_commit_arg, metavar="SHA",
+                           help="also accept shards gated by this commit (repeatable); recorded in the report. Only for "
+                                "a rerun whose already-finished tasks cannot be affected by the code change")
             p.add_argument("--shards-root", type=Path, required=True, help="<shards-root>/<shard>/{shard.json,DONE,...}")
             p.add_argument("--shard-list", type=Path, required=True,
                            help="every shard name the family must contain, one per line (all must be complete)")
@@ -231,7 +241,7 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
     from .canary import CanaryUnavailable, run_canaries
     from .pipeline import build_chain
     from .runner import build_canaries, make_context
-    from .sharded import GateSetup, ShardError, assign, gate_shard, merge_shards, plan_tasks, task_name
+    from .sharded import GateSetup, ShardError, assign, gate_shard, merge_shards, planned_tasks
     layout_adapter = make_adapter(spec, Path(a.shards_root if a.cmd == "merge-shards" else a.inputs_root) / "_none_",
                                   a.input_layout)
     chain = build_chain(cfg, path_blocklist=getattr(layout_adapter, "path_blocklist", ()))
@@ -244,7 +254,7 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
     from .minhash import DEFAULT_SEED, MinHasher
     hasher = opts.v4_index.hasher if opts.v4_index else MinHasher(DEFAULT_SEED)  # as run_import
     setup = GateSetup(spec=spec, cfg=cfg, opts=opts, chain=chain, hasher=hasher, canary_report=canaries,
-                        code_commit=a.code_commit)
+                        code_commit=a.code_commit, allow_commits=tuple(getattr(a, "allow_code_commit", None) or ()))
 
     def log(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)
@@ -257,10 +267,7 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
     def factory(d: Path) -> Any:
         return make_adapter(spec, d, a.input_layout)
 
-    tasks: dict[str, tuple[str, list[str], int]] = {}  # task name -> (input dir name, units, rows)
-    for d in sorted(p for p in a.inputs_root.iterdir() if p.is_dir()):
-        for units, rows in plan_tasks(factory(d), a.task_rows):
-            tasks[task_name(d.name, units)] = (d.name, units, rows)
+    tasks = planned_tasks(factory, a.inputs_root, a.task_rows)  # task name -> (input dir name, units, rows)
     mine = assign({n: t[2] for n, t in tasks.items()}, a.worker, a.workers)
     log(f"worker {a.worker}/{a.workers}: {len(mine)} of {len(tasks)} tasks, {sum(tasks[n][2] for n in mine)} rows")
     failed = []
@@ -268,7 +275,9 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
         d, units, _rows = tasks[name]
         try:
             gate_shard(setup, factory, a.inputs_root / d, a.work / name, units=units, log=log)
-        except (ShardError, SchemaError, StateError, OSError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - ShardError/SchemaError/StateError/OSError/ValueError and anything
+            # unexpected (RecursionError, MemoryError...): the task stays without DONE and the worker goes on. Not
+            # BaseException: KeyboardInterrupt / SystemExit still stop the worker.
             failed.append(name)
             print(f"error: {name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     if failed:

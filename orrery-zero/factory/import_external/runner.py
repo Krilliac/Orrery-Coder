@@ -408,6 +408,9 @@ def _report_md(spec: SourceSpec, report: dict[str, Any]) -> str:
         lines.insert(-1, f"sharded run: {sh['shards']} shards (Phase A per shard, one global Phase B), input layout "
                          f"`{sh['input_layout']}`, cross-shard exact duplicates {sh['cross_shard_exact_dups']}, "
                          f"shard list sha256 `{sh['shard_list_sha256']}`")
+        if sh.get("allowed_code_commits"):
+            lines.insert(-1, f"mixed-commit merge: merge commit `{sh.get('code_commit')}`, allowed {sh['allowed_code_commits']}, "
+                             f"shards by commit {json.dumps(sh.get('shards_by_code_commit', {}), sort_keys=True)}")
     return "\n".join(lines)
 
 

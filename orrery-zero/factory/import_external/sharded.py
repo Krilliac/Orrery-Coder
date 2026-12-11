@@ -31,6 +31,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import heapq
+from collections import Counter
 import json
 import os
 import shutil
@@ -135,6 +136,9 @@ class GateSetup:
     canary_report: dict[str, Any]
     mode: str = "first_fail"
     code_commit: str = ""  # commit of the code that gates (the job bundle's); recorded in shard.json, checked at merge
+    # merge only: further commits whose shards the merge accepts besides ``code_commit`` (recorded in the report); every
+    # other identity check stays strict. Never covers a shard that recorded no commit.
+    allow_commits: tuple[str, ...] = ()
 
 
 class _UnitSubset:
@@ -248,6 +252,17 @@ def task_name(shard: str, units: list[str]) -> str:
     """Directory / object name of a task: ``<shard>.u<first>-<last>`` (row-group numbers)."""
     first, last = unit_order(units[0])[1], unit_order(units[-1])[1]
     return f"{shard}.u{first:05d}-{last:05d}"
+
+
+def planned_tasks(adapter_factory: Callable[[Path], Any], inputs_root: Path, task_rows: int
+                  ) -> dict[str, tuple[str, list[str], int]]:
+    """Every task of the input directories under ``inputs_root`` -> {task name: (input dir name, units, rows)}. The one
+    place the plan is computed: ``gate-shards`` workers assign from it and Phase A records it (``plan-tasks``) for the merge."""
+    tasks: dict[str, tuple[str, list[str], int]] = {}
+    for d in sorted(p for p in Path(inputs_root).iterdir() if p.is_dir()):
+        for units, rows in plan_tasks(adapter_factory(d), task_rows):
+            tasks[task_name(d.name, units)] = (d.name, units, rows)
+    return tasks
 
 
 def assign(tasks: dict[str, int], worker: int, workers: int) -> list[str]:
@@ -491,9 +506,10 @@ def merge_shards(setup: GateSetup, layout_adapter: Any, shards_root: Path, shard
         if meta["identity"] != want:
             diff = sorted(k for k in set(want) | set(meta["identity"]) if want.get(k) != meta["identity"].get(k))
             return RunResult(EXIT_USAGE, f"shard {name} was gated under another identity (differs in {diff})")
-        if setup.code_commit and meta.get("code_commit") != setup.code_commit:
+        if setup.code_commit and meta.get("code_commit") not in {setup.code_commit, *setup.allow_commits}:
             return RunResult(EXIT_USAGE, f"shard {name} was gated by code commit {meta.get('code_commit') or '(none)'}, "
-                                         f"this merge runs {setup.code_commit}")
+                                         f"this merge runs {setup.code_commit}"
+                                         + (f" and accepts {sorted(setup.allow_commits)}" if setup.allow_commits else ""))
         if meta["canaries"].get("survivors"):
             return RunResult(EXIT_USAGE, f"shard {name}: canaries survived {meta['canaries']['survivors']}")
     # every unit of every input file exactly once (a file may be split over several shards by row group)
@@ -533,6 +549,8 @@ def merge_shards(setup: GateSetup, layout_adapter: Any, shards_root: Path, shard
         extra = {setup.spec.name: {"sharded": {
             "shards": len(dirs), "input_files": len(rels), "input_layout": (layout_adapter.identity() or {}).get("input_layout", "default")
             if callable(getattr(layout_adapter, "identity", None)) else "default",
+            "code_commit": setup.code_commit, "allowed_code_commits": sorted(set(setup.allow_commits)),
+            "shards_by_code_commit": dict(sorted(Counter(str(m.get("code_commit") or "") for m in metas).items())),
             "cross_shard_exact_dups": n_dups, "shard_list_sha256": hashlib.sha256(listing.encode("utf-8")).hexdigest(),
             "adapter_stats": dict(sorted(stats.items())),
             "phase_a_seconds_total": round(sum(float(m.get("phase_a_seconds", 0)) for m in metas), 1)}}}
