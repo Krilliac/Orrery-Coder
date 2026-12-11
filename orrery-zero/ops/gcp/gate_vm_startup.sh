@@ -14,7 +14,8 @@
 # Every line of output goes to /data/logs/startup.out, which is uploaded to gs://BUCKET/RUN/logs/<role>/ with the other logs.
 #
 # Metadata (required): role, bucket, run, revision. phase_a also: vm-index, vm-count. merge also: vm-count.
-# Metadata (optional): parallel (default: min(vCPUs, RAM GB / mem-per-worker-gb)), mem-per-worker-gb (default 5),
+# Metadata (optional): allow-commits (merge: sha1;sha2, other commits whose Phase A shards are accepted; recorded in the report),
+#   parallel (default: min(vCPUs, RAM GB / mem-per-worker-gb)), mem-per-worker-gb (default 5),
 #   task-rows (20000), gate-args (extra gate flags, e.g. the --ack-anomaly pairs), expect-shards (8192),
 #   v4 (gs:// dir of the v4 index; default gs://BUCKET/import_state/import_state_v4_rebuilt_2026-12-10/v4idx),
 #   stats (default gs://BUCKET/stackv3_prefilter/job/stats.jsonl), inputs (default gs://BUCKET/stackv3_prefilter/out),
@@ -37,6 +38,7 @@ STATS=$(md stats "gs://$BUCKET/stackv3_prefilter/job/stats.jsonl")
 INPUTS=$(md inputs "gs://$BUCKET/stackv3_prefilter/out")
 EXPECT=$(md expect-shards 8192)
 GATE_ARGS=$(md gate-args "")
+ALLOW_COMMITS=$(md allow-commits "")  # merge only: "sha1;sha2" (see the merge step)
 W=/data; mkdir -p $W/logs; cd $W
 exec > >(tee -a $W/logs/startup.out) 2>&1  # every later line (apt, pip, gcloud errors) goes to a file that push_logs uploads
 export PATH="$PATH:/snap/bin"
@@ -68,12 +70,24 @@ if [ ! -x /opt/v/bin/python ] || [ ! -f /opt/v/.ok ]; then
   python3 -m venv /opt/v || fail "python3 -m venv failed"
 fi
 mkdir -p /opt/gate
-if [ ! -f /opt/gate/bundle/BUNDLE.json ]; then
+# The bundle in the bucket is the authority: a VM restarted after the bundle was repacked must not keep running the cached one.
+# /opt/gate/bundle.sha holds the sha256 of the bucket's BUNDLE.json the cached bundle was fetched with; any difference (or no
+# stamp, or no cached bundle) re-fetches. The new bundle is unpacked beside the old one and swapped in with one rename; the
+# venv marker is dropped so the pinned packages are rechecked, and `gate_job verify` below checks the result either way.
+BSHA=$(gcloud storage cat "$G/bundle/BUNDLE.json" | sha256sum | cut -d' ' -f1) || fail "cannot read $G/bundle/BUNDLE.json"
+[ -n "$BSHA" ] || fail "empty $G/bundle/BUNDLE.json"
+if [ ! -f /opt/gate/bundle/BUNDLE.json ] || [ "$(cat /opt/gate/bundle.sha 2>/dev/null)" != "$BSHA" ]; then
   gcloud storage cp "$G/bundle/gate_bundle.tar.gz" /opt/gate/ || fail "cannot read the bundle"
-  rm -rf /opt/gate/unpack /opt/gate/bundle; mkdir -p /opt/gate/unpack
+  rm -rf /opt/gate/unpack /opt/gate/bundle.old; mkdir -p /opt/gate/unpack
   tar -xzf /opt/gate/gate_bundle.tar.gz -C /opt/gate/unpack || fail "cannot unpack the bundle"
-  mv /opt/gate/unpack/bundle /opt/gate/bundle || fail "the bundle archive has no bundle/ directory"
-fi
+  [ -f /opt/gate/unpack/bundle/BUNDLE.json ] || fail "the bundle archive has no bundle/BUNDLE.json"
+  [ -d /opt/gate/bundle ] && mv /opt/gate/bundle /opt/gate/bundle.old
+  mv /opt/gate/unpack/bundle /opt/gate/bundle || fail "cannot move the new bundle into place"
+  printf '%s\n' "$BSHA" > /opt/gate/bundle.sha
+  rm -rf /opt/gate/bundle.old; rm -f /opt/v/.ok
+  BSRC=fetched
+else BSRC=cached; fi
+log "bundle $BSRC: BUNDLE.json sha256 $BSHA, commit $(/opt/v/bin/python -c "import json;print(json.load(open('/opt/gate/bundle/BUNDLE.json'))['commit'])" 2>/dev/null || python3 -c "import json;print(json.load(open('/opt/gate/bundle/BUNDLE.json'))['commit'])")"
 B=/opt/gate/bundle; C=$B/code; PY=/opt/v/bin/python
 if [ ! -f /opt/v/.ok ]; then
   # torch from the CPU index (no CUDA wheels), then the rest at the versions the bundle was packed with
@@ -208,7 +222,10 @@ if [ "$ROLE" = merge ]; then
   gcloud storage rsync -r "$G/phase_a" $W/shards >/dev/null || fail "cannot download Phase A outputs"
   log "merge: $(wc -l < $W/shard_list.txt) tasks"
   ( while sleep 300; do push_logs; done ) & PL=$!
-  /usr/bin/time -v "${GATE[@]}" merge-shards "${COMMON[@]}" --shards-root $W/shards --shard-list $W/shard_list.txt \
+  ALLOW=(); IFS=';' read -ra _AC <<< "$ALLOW_COMMITS"
+  for c in "${_AC[@]}"; do [ -n "$c" ] && ALLOW+=(--allow-code-commit "$c"); done
+  [ "${#ALLOW[@]}" -gt 0 ] && log "merge accepts shards gated by other commits: ${ALLOW_COMMITS} (own commit $COMMIT)"
+  /usr/bin/time -v "${GATE[@]}" merge-shards "${COMMON[@]}" "${ALLOW[@]}" --shards-root $W/shards --shard-list $W/shard_list.txt \
       --merge-work $W/merge --out $W/out > $W/logs/merge.log 2>&1
   rc=$?; kill $PL 2>/dev/null
   [ "$rc" = 0 ] || fail "merge-shards exit $rc (see $G/logs/$TAG/merge.log)"

@@ -589,3 +589,63 @@ def test_planned_tasks_file_equals_the_union_of_what_the_workers_are_assigned(tm
     for workers in (1, 2, 4):
         mine = sum((assign({n: t[2] for n, t in tasks.items()}, w, workers) for w in range(workers)), [])
         assert sorted(mine) == names and len(mine) == len(set(mine))  # the workers' union is the plan, no overlap
+
+
+def test_merge_accepts_declared_extra_commits_and_records_them(tmp_path):
+    spec = make_spec()
+    rows = _shard_rows()
+    names = []
+    for f, units in TASKS:
+        (tmp_path / "in" / f).mkdir(parents=True, exist_ok=True)
+        setup = _setup(spec)
+        setup.code_commit = {"s1#1": "ccc", "s2#0": "bbb"}.get(units[0], "aaa")  # three commits in one run
+        gate_shard(setup, _factory(rows), tmp_path / "in" / f, tmp_path / "work" / _tname(units), units=units)
+        names.append(f"{_tname(units)}/out")
+
+    def merge(tag, allow):
+        merger = _setup(spec)
+        merger.code_commit = "aaa"
+        merger.allow_commits = allow
+        return merge_shards(merger, ListAdapter({}), tmp_path / "work", names, tmp_path / f"o{tag}", tmp_path / f"m{tag}")
+
+    res = merge("1", ())
+    assert res.exit_code != 0 and "code commit" in res.message
+    res = merge("2", ("bbb",))  # ccc is still undeclared
+    assert res.exit_code != 0 and "code commit ccc" in res.message and "accepts ['bbb']" in res.message
+    res = merge("3", ("bbb", "ccc"))
+    assert res.exit_code == 0, res.message
+    report = json.loads((_gen(res.published[0]) / "GATE-REPORT.json").read_text())["sharded"]
+    assert report["code_commit"] == "aaa" and report["allowed_code_commits"] == ["bbb", "ccc"]
+    assert report["shards_by_code_commit"] == {"aaa": 2, "bbb": 1, "ccc": 1}
+    # a shard that recorded no commit is never covered by an allowance
+    import shutil
+    shutil.rmtree(tmp_path / "work" / "s0_0")
+    gate_shard(_setup(spec), _factory(rows), tmp_path / "in" / "s0", tmp_path / "work" / "s0_0", units=["s0#0"])  # commit ""
+    res = merge("4", ("bbb", "ccc"))
+    assert res.exit_code != 0 and "(none)" in res.message
+
+
+def test_gate_shards_plan_follows_task_rows(tmp_path, monkeypatch):
+    import argparse
+
+    from import_external import cli, sharded
+
+    class FourUnits(ListAdapter):
+        def unit_rows(self, unit):
+            return 1
+
+    (tmp_path / "in" / "d").mkdir(parents=True)
+    monkeypatch.setattr(cli, "make_adapter", lambda _spec, _d, _layout: FourUnits({f"d#{i}": [] for i in range(4)}))
+    seen = []
+    monkeypatch.setattr(sharded, "gate_shard", lambda setup, factory, shard_input, work, **kw: seen.append(Path(work).name))
+    a = argparse.Namespace(cmd="gate-shards", inputs_root=tmp_path / "in", shards_root=None, input_layout="repo",
+                           task_rows=2, worker=0, workers=1, work=tmp_path / "work", code_commit="")
+    assert cli._cmd_sharded(a, make_spec(), CFG, RunOptions(**OPTS), tmp_path / "out") == cli.EXIT_OK
+    assert seen == ["d.u00000-00001", "d.u00002-00003"]  # 4 one-row units, at most 2 rows a task
+
+
+def test_plan_tasks_command_reports_a_bad_source_as_an_error(tmp_path, capsys):
+    gj = _gate_job()
+    rc = gj.main(["plan-tasks", "--inputs-root", str(tmp_path), "--task-rows", "5", "--source", "no_such_source",
+                  "--revision", REV, "--input-layout", "file_rows", "--out", str(tmp_path / "p.txt")])
+    assert rc == 2 and capsys.readouterr().err.startswith("error:")

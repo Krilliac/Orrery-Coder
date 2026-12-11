@@ -65,9 +65,26 @@ Nothing here has run on GCP. Every number is marked **measured** (here, locally,
   (`ops/gcp/gate_vm_startup.sh`, one rsync, then `gate_job.py verify-shards`; a task that does not verify is deleted and recomputed) before running, and uploads new ones in batches every 2 minutes and at the end (`upload_done`). A
   failed task never stops the others (`cli.py:263-272`); the script then writes `vm/<i>.FAILED` and the merge refuses an input
   file without a finished task (`gate_job.py shard-list`, plus the merge's own coverage check).
+* Task plan: before any worker starts, every Phase A VM writes its sorted planned task names (`gate_job.py plan-tasks`, the same
+  `sharded.planned_tasks` call, `--task-rows` and inputs as its `gate-shards` workers; byte-identical on a rerun) and uploads
+  them to `gs://BUCKET/RUN/plan/<vm-index>.txt`. The merge VM downloads `plan/*.txt`, requires exactly `vm-count` files (so
+  `vm-count` is mandatory metadata for the merge too), concatenates them and passes `--planned-tasks` to `gate_job.py
+  shard-list`. That refuses: a missing plan file, an input file with no planned task, a finished task nobody planned, and any
+  planned task without a DONE marker (a file with 2 of its 3 tasks done fails, the missing ones listed). A missing plan
+  fails the merge loudly; there is no fallback to the weaker one-task-per-file check.
+* Decontamination of unanalyzable source: a document whose AST analysis hits `RecursionError` or the parser's `MemoryError`
+  ("Parser stack overflowed") is dropped with reason `decontam_unanalyzable` (`wasi_factory.py` `check_document`,
+  `_check_test_io`, `check_coding_item`). It is counted like any other decon drop under the key `decon:decontam_unanalyzable`
+  in `counters` (per `(source, language)` `dropped`, and the gate's `dropped` reasons) of each task's `shard.json` and of the
+  merged `GATE-REPORT.json`. A worker also survives any other exception in one task (that task stays without DONE).
 * Code identity: the VM passes the bundle's commit (`--code-commit`); every `shard.json` records it and `merge-shards` refuses a
   shard gated by another commit (`sharded.py`, test `test_merge_refuses_a_shard_gated_by_another_code_commit`). The journal
   format is versioned (`state.JOURNAL_VERSION` 2): a journal from before the replay fields was written is refused, not resumed.
+  A rerun of only some tasks under a newer commit needs the explicit allowance `merge-shards --allow-code-commit <sha>`
+  (repeatable; metadata `allow-commits=sha1;sha2` on the merge VM). The merge then accepts shards of its own commit plus the
+  declared ones (never a shard with no recorded commit); every other identity field (eval freeze, v4 index, gate version,
+  configuration, units) stays strict, and the report's `sharded` section records `code_commit`, `allowed_code_commits` and
+  `shards_by_code_commit` (also one line in `GATE-REPORT.md`). Use it only when the old shards cannot differ under the new code.
   `GATE_VERSION` was deliberately **not** bumped: it names the family directory (`runner.py:56`), the token-report and notices
   globs (`cli.py:399-415`, `notices.py:24`), the v4 index manifest, and is asserted by several tests, while no production
   journal of the old format exists.
@@ -270,7 +287,7 @@ gcloud compute instances create gate-merge --zone=$ZONE --machine-type=$MT \
   --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
   --boot-disk-size=500GB --boot-disk-type=pd-balanced \
   --scopes=https://www.googleapis.com/auth/devstorage.read_write \
-  --metadata=role=merge,bucket=$BUCKET,run=$RUN,revision=$REV,expect-shards=8192 \
+  --metadata=role=merge,bucket=$BUCKET,run=$RUN,revision=$REV,vm-count=$N,expect-shards=8192 \
   --metadata-from-file=startup-script=orrery-zero/ops/gcp/gate_vm_startup.sh,gate-args=gate_args.txt
 gcloud storage ls gs://$BUCKET/$RUN/merge.DONE gs://$BUCKET/$RUN/merge.FAILED   # one of them appears
 gcloud storage cat gs://$BUCKET/$RUN/logs/merge/run.log | tail -5
@@ -285,6 +302,33 @@ gcloud storage cp -r gs://$BUCKET/$RUN/family family_out/
 # optional, once the family is checked: gcloud storage rm -r gs://$BUCKET/$RUN/phase_a
 ```
 
-Optional metadata keys, each a key of its own next to `gate-args` (not part of it): `parallel`, `mem-per-worker-gb`, `task-rows`
+Optional metadata keys, each a key of its own next to `gate-args` (not part of it): `allow-commits` (merge VM only: `sha1;sha2`,
+see "Rerunning part of a finished run"), `parallel`, `mem-per-worker-gb`, `task-rows`
 (default 20000), `keep-running=1` (do not power off, for debugging), `v4`, `stats` and `inputs` (bucket locations); the header of
 `gate_vm_startup.sh` lists them.
+
+## Rerunning part of a finished run (after a code fix)
+
+Case: a Phase A attempt finished most tasks under commit `OLD`, some workers died, and a fix (commit `NEW`) must complete the
+rest without recomputing the finished ones. The finished tasks stay in `gs://BUCKET/RUN/phase_a/`; Phase A restores them,
+verifies them (`verify-shards`) and runs only the tasks without a DONE marker.
+
+Why mixing is allowed here: a task that finished under `OLD` contained no document that raised, so the new guards (deterministic
+`decontam_unanalyzable` drop instead of an exception) cannot change its output; the per-task exception handler and the
+`planned_tasks` refactor change no output either. Do not use the allowance for a change that can alter outputs.
+
+1. Commit the fix on a clean tree and note `NEW` (`git rev-parse HEAD`) and `OLD` (the commit in the finished tasks' `shard.json`).
+2. Pack a new bundle at `NEW` (step 2 of the commands above, same freeze and v4 index) and upload it over the run's bundle:
+   `gcloud storage cp gate_bundle/gate_bundle.tar.gz gate_bundle/BUNDLE.json gs://$BUCKET/$RUN/bundle/`.
+3. Phase A VM: `gcloud compute instances add-metadata gate-a-0 --zone=$ZONE --metadata-from-file=startup-script=orrery-zero/ops/gcp/gate_vm_startup.sh`
+   (the startup script is copied into the instance metadata when it is created, so a restarted VM runs the OLD script until
+   this is done), then `gcloud compute instances start gate-a-0 --zone=$ZONE`. On start the script compares the bucket's
+   `BUNDLE.json` sha256 with the one it cached (`/opt/gate/bundle.sha`), re-fetches and swaps the bundle when they differ,
+   verifies it, and logs `bundle fetched|cached: ... commit <sha>` in `logs/phase_a-<i>/run.log`. It writes `plan/<i>.txt`
+   again, restores and verifies the finished tasks, and works through the rest. Every Phase A VM of the run must have run
+   once under the new script (a VM with nothing left to do still writes its plan), or the merge refuses the missing plan.
+4. When every `vm/<i>.DONE` exists, create the merge VM with `vm-count=$N` and `allow-commits=<OLD>` (several: `OLD1;OLD2`):
+   `--metadata=role=merge,bucket=$BUCKET,run=$RUN,revision=$REV,vm-count=$N,allow-commits=<OLD>,expect-shards=8192` plus the same
+   `--metadata-from-file=startup-script=...,gate-args=gate_args.txt`. The merge's own commit is the new bundle's.
+5. After the merge, read `family/.../GATE-REPORT.json` `sharded`: `allowed_code_commits` is `[OLD]` and `shards_by_code_commit`
+   shows how many shards each commit gated.

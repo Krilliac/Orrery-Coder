@@ -702,6 +702,9 @@ def _empty_decontaminator() -> OrreryZeroDecontaminator:
                  "blocked_15grams", "blocked_ast_hashes", "blocked_strict_ast_large", "blocked_strict_ast_all",
                  "blocked_test_io_rich", "blocked_test_io_medium", "_fn_set", "_fn_fold"):
         setattr(d, name, set())
+    for name in ("blocked_norm_prompts", "blocked_mbpp_ids", "_slices_other"):
+        setattr(d, name, set())
+    d._slices_72 = set()
     return d
 
 
@@ -723,6 +726,24 @@ def test_check_document_still_skips_ordinary_syntax_errors_and_nested_parens():
     assert d.check_document({"text": "def f():\n    x = " + "(" * 5000 + "1" + ")" * 5000 + "\n"}) is None  # SyntaxError
 
 
+def test_other_memory_errors_are_not_mistaken_for_deep_nesting(monkeypatch):
+    import orrery.wasi_factory as wf
+
+    def boom(*_a, **_k):
+        raise MemoryError("out of memory")
+
+    monkeypatch.setattr(wf, "extract_test_io_signatures", boom)
+    d = _empty_decontaminator()
+    with pytest.raises(MemoryError, match="out of memory"):
+        d._check_test_io("assert f(1) == 2\n")
+    with monkeypatch.context() as m:  # ast is process-wide: undo before pytest itself needs it again
+        m.setattr(wf.ast, "parse", boom)
+        with pytest.raises(MemoryError, match="out of memory"):
+            d.check_document({"text": "def f():\n    return 1\n"})
+        with pytest.raises(MemoryError, match="out of memory"):
+            d.check_coding_item(prompt="", code="def f():\n    return 1\n")
+
+
 def test_extract_test_io_signatures_and_check_test_io_on_deep_source():
     deep = "assert fresh_total(1) == " + "-" * 30000 + "1\n"
     with pytest.raises(MemoryError):
@@ -737,8 +758,5 @@ def test_extract_test_io_signatures_and_check_test_io_on_deep_source():
 @pytest.mark.parametrize("src", [_DEEP_PLUS, _DEEP_LAMBDA, _DEEP_PLUS_PARSE])
 def test_check_coding_item_fails_closed_on_unanalyzable_code(src):
     d = _empty_decontaminator()
-    for name in ("blocked_norm_prompts", "blocked_mbpp_ids", "_slices_other", "blocked_strict_ast_all"):
-        setattr(d, name, set())
-    d._slices_72 = set()
     assert d.check_coding_item(prompt="", code=src) == "decontam_unanalyzable"
     assert d.check_coding_item(prompt="", code="def broken(:\n    pass\n") is None  # SyntaxError still a skip

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -37,6 +38,12 @@ def default_imports_root() -> Path:
 
 
 INPUT_LAYOUTS = ("default", "file_rows")
+
+
+def _commit_arg(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{7,64}", value):
+        raise argparse.ArgumentTypeError(f"not a commit sha (7-64 lowercase hex digits): {value!r}")
+    return value
 
 
 def make_adapter(spec: Any, input_path: Path, layout: str = "default"):
@@ -115,6 +122,9 @@ def _parser() -> argparse.ArgumentParser:
                            help="split an input file into tasks of contiguous row groups of at most this many rows")
         else:
             p.add_argument("--code-commit", default="", help="refuse a shard that was gated by a different commit")
+            p.add_argument("--allow-code-commit", action="append", default=[], type=_commit_arg, metavar="SHA",
+                           help="also accept shards gated by this commit (repeatable); recorded in the report. Only for "
+                                "a rerun whose already-finished tasks cannot be affected by the code change")
             p.add_argument("--shards-root", type=Path, required=True, help="<shards-root>/<shard>/{shard.json,DONE,...}")
             p.add_argument("--shard-list", type=Path, required=True,
                            help="every shard name the family must contain, one per line (all must be complete)")
@@ -244,7 +254,7 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
     from .minhash import DEFAULT_SEED, MinHasher
     hasher = opts.v4_index.hasher if opts.v4_index else MinHasher(DEFAULT_SEED)  # as run_import
     setup = GateSetup(spec=spec, cfg=cfg, opts=opts, chain=chain, hasher=hasher, canary_report=canaries,
-                        code_commit=a.code_commit)
+                        code_commit=a.code_commit, allow_commits=tuple(getattr(a, "allow_code_commit", None) or ()))
 
     def log(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)

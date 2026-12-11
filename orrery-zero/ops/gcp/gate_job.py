@@ -306,7 +306,11 @@ def cmd_plan_tasks(a: argparse.Namespace) -> int:
     from import_external.cli import SOURCES_DIR, make_adapter
     from import_external.sharded import planned_tasks
     from import_external.spec import load_source
-    spec = load_source(SOURCES_DIR / f"{a.source}.json", revision=a.revision)
+    from import_external.spec import SpecError
+    try:
+        spec = load_source(SOURCES_DIR / f"{a.source}.json", revision=a.revision)
+    except (SpecError, OSError) as exc:
+        raise JobError(f"cannot load source {a.source}: {exc}") from exc
     names = sorted(planned_tasks(lambda d: make_adapter(spec, d, a.input_layout), Path(a.inputs_root), a.task_rows))
     if not names:
         raise JobError(f"{a.inputs_root}: no tasks planned")
