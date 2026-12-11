@@ -194,8 +194,10 @@ def test_top_bar_fit_states_menu_and_popup_are_wired() -> None:
     assert re.findall(r'<div class="metric-pill" data-prio="(\d)">', bar) == ["3", "1", "2", "4", "5"]
     # stats pop-up: opened by hover, focus and click, filled as text
     assert 'id="btn-stats" aria-expanded="false" aria-controls="stat-pop"' in bar and 'id="stat-pop" role="group"' in bar
-    for wiring in ("statBtnEl.onclick = () => setStatPop(true);", "statBtnEl.addEventListener('mouseenter', () => setStatPop(true));",
-                   "statBtnEl.addEventListener('focus', () => setStatPop(true));", "statBtnEl.addEventListener('blur', () => setStatPop(false));"):
+    for wiring in ("statBtnEl.onclick = () => { if (statPopIsOpen() && statPop.pinned) setStatPop(false); else setStatPop(true, true); };",
+                   "statBtnEl.addEventListener('mouseenter', () => setStatPop(true));",
+                   "statBtnEl.addEventListener('mouseleave', statPopLeft);", "statPopEl.addEventListener('mouseleave', statPopLeft);",
+                   "statBtnEl.addEventListener('focus', () => setStatPop(true));", "statBtnEl.addEventListener('blur', (e) => { if (!statPopEl.contains(e.relatedTarget)) setStatPop(false); });"):
         assert wiring in module, wiring
     # measured, not polled: one ResizeObserver, and the old width breakpoints that hid pills are gone
     assert module.count("new ResizeObserver(") == 1
@@ -255,7 +257,9 @@ def test_rank_links_control_and_honesty() -> None:
     assert "document.getElementById('sel-circ-rank').onchange = (e) => setCircuitRank(e.target.value);" in module
     assert "|${state.circPct}|${state.circRank}|" in module, "the mode is part of the circuit rebuild key"
     assert "filtered = selectCircuits(filtered, state.circPct, state.circRank);" in module
-    assert "const CIRC_MIN_BOOST = { storey: 0.26, model: 0.16 };" in module
+    assert "const CIRC_MIN_BOOST = { storey: 0.26, model: 0.16 };" in pure and "function circuitBoost(" in pure
+    assert "const boost = circuitBoost(str, state.circRank, !!sel);" in module
+    assert "The scale is relative to the links drawn" in tip and "is not an absolute score" in tip
     # lights: the places of a light and the caps of a flash are shared out over the storeys
     assert "return lightUp(kind, state.selected ? items : spreadByStorey(items, MAX_LIGHT_EDGES, (it) => it.c.dl));" in module
     assert "spreadByStorey(list, cap, (x) => x.c.dl).slice(0, cap)" in pure
@@ -272,6 +276,52 @@ def test_rank_links_control_and_honesty() -> None:
     for phrase in ("**Which circuits are drawn** (`selectCircuits`)", "`orrery.neuralMap.circuitRank`", "| **per storey** (default) |",
                    "| **whole model** |", "**Brightness is never rescaled per storey.**",
                    "the places are shared out over the destination storeys", "each of these caps is shared out over the"):
+        assert phrase in doc, f"docs/VIEWERS.md no longer says: {phrase}"
+
+
+def test_live_control_label_polish_and_survey_tools() -> None:
+    """The Live chip of the timeline, labels that shrink before any is hidden, the count badge in the label layout,
+    the hook frame that settles labels, and the survey tools kept in the repository (docs/VIEWERS.md §2.7, §2.16)."""
+    html = _html()
+    module = _module(html)
+    pure = _script(html, '<script id="orrery-map-pure">')
+    # Live: markup under Morph, one handler, the key, the toast, no loop of its own
+    bar = html[html.index('<footer id="timeline-bar"'):html.index("</footer>")]
+    assert re.search(r'<button class="btn active" id="btn-live" aria-pressed="true" title="Following the newest snapshot[^"]*\(L\)">● Live</button>', bar)
+    assert bar.index('id="btn-play"') < bar.index('id="tl-speed"') < bar.index('id="btn-live"')
+    for fn in ("function liveFollowState(", "function labelFitScale(", "function circuitBoost("):
+        assert fn in pure, fn
+    assert "if (k === 'l' || k === 'L') return e.repeat ? null : 'live';" in pure
+    assert "your position is kept · ↩ Live (L) goes to it" in pure
+    assert "liveBtnEl.onclick = goLive;" in module and "case 'live': goLive(); break;" in module
+    go = module[module.index("function goLive() {"):module.index("liveBtnEl.onclick = goLive;")]
+    assert "if (liveState() !== 'away') return false;" in go and "glideTo(state.index.length - 1);" in go
+    assert not re.search(r"setTimeout|setInterval|requestAnimationFrame", go)
+    assert module.count("renderLiveBtn();") >= 5, "playhead moves, glide start, play / pause, the slider, and the first draw"
+    # labels: smaller before fewer; the badge and the hook frame are part of the layout
+    assert re.search(r"const LABEL_MIN_SCALE = 0\.\d+;", module)
+    assert "const k = labelFitScale(_labelY, gap, LABEL_MIN_SCALE);" in module
+    assert "declutterLabels(_labelY, gap * k, _labelPrio, _labelShow);" in module
+    once = module[module.index("function renderOnce(moveCamera = true) {"):module.index("function camStop() {")]
+    assert re.search(r"if \(promptFrame\) promptFrame\(\);\s*settleLabels\(\);\s*renderer\.render\(scene, camera\);", once)
+    assert "if (homeOut && bestHits > 0) best = 0;" in pure
+    overlays = (MAP_DIR / "overlays.mjs").read_text(encoding="utf-8")
+    assert "if (host.floatLabel) host.floatLabel(badge);" in overlays
+    assert "if (host.unfloatLabel) host.unfloatLabel(c.badge);" in overlays
+    # the survey tools: in the repository, no machine paths, never the live ports, and not collected by the suites
+    tools = MAP_DIR / "tools"
+    driver = (tools / "label_survey.mjs").read_text(encoding="utf-8")
+    server = (tools / "label_survey_server.py").read_text(encoding="utf-8")
+    for text in (driver, server):
+        assert not re.search(r"\b[A-Za-z]:[\\/]|/Users/|8788|8789", text), "no drive letters, user paths or live ports in the tools"
+    assert "labelRects()" in driver and "process.exit(failed ? 1 : 0);" in driver
+    assert '("127.0.0.1", args.port)' in server and "ap.add_argument(\"--run-dir\", type=Path, required=True" in server
+    assert not list(tools.glob("*.test.mjs")) and not list(tools.glob("test_*.py"))
+    doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
+    for phrase in ("**Live.**", "| **● Live** (lit, `aria-pressed=\"true\"`) |", "| **↩ Live** |", "or the **L** key",
+                   "↩ Live (L) goes", "**Smaller before fewer.**", "Under-trained count badge", "tools/label_survey.mjs",
+                   "label_survey_server.py --run-dir <run dir>", "A click pins it", "left out **before** the caps are shared out",
+                   "`0.26 + 0.74 · √str`", "not an absolute score"):
         assert phrase in doc, f"docs/VIEWERS.md no longer says: {phrase}"
 
 
@@ -321,7 +371,7 @@ def test_light_up_changes_controls_and_honesty() -> None:
     assert 0.6 <= pulse_s <= sync_s <= flash_s <= 1.5 and 500 <= hold_ms <= 2500 and 24 <= pulse_fps <= 30
     assert "lights.t += dt;" in module, "a light runs on frame time, not on the Ambient speed"
     # drawn from what the page already has: the snapshot pair's retained circuits, and the live poll
-    assert "const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json);" in module
+    assert "const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json, { keep: lightable, minRel: FLASH_MIN_REL });" in module
     assert "const stepStrength = livePulseStrength(liveNow, lights.lastLive);" in module
     # cheap: two preallocated objects with one shared shader function, no per-frame buffer writes
     assert module.count("new THREE.ShaderMaterial({\n  uniforms: { ...lightsU,") == 2
