@@ -145,6 +145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     inf = load_inference_module()
 
     from transformers import PreTrainedTokenizerFast
+    from orrery.average_checkpoints import sha256_file
     from orrery.document_prompts import resolve_checkpoint_doc_start, resolve_doc_start
     from heldout_sample import select_heldout_token_sequences
 
@@ -161,6 +162,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "schema": "orrery-activation-sparsity-v1",
         "model_dir": ns.model_dir,
         "heldout": ns.heldout,
+        "heldout_sha256": sha256_file(Path(ns.heldout)),
+        "seed": ns.seed,
         "precision": "float32 (CPU)",
         "n_sequences": len(seqs),
         "max_tokens": ns.max_tokens,

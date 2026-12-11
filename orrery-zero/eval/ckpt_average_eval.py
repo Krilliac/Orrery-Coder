@@ -96,6 +96,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("--models needs NAME=DIR entries and --baseline must be one of the names")
 
     from transformers import PreTrainedTokenizerFast
+    from orrery.average_checkpoints import sha256_file
     from orrery.bpb import build_byte_length_table, check_byte_length_table
     from orrery.document_prompts import resolve_checkpoint_doc_start, resolve_doc_start
     from orrery.modeling_orrery import OrreryForCausalLM
@@ -107,6 +108,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_byte_length_table(tok, table)
     seqs = None
     results: dict[str, Any] = {}
+    heldout_sha = sha256_file(Path(ns.heldout))
+    ln2 = math.log(2.0)
+
+    def build_output(complete: bool) -> dict[str, Any]:
+        assert seqs is not None
+        comparisons = {
+            f"{name}_vs_{ns.baseline}": compare(results[name]["rows"], results[ns.baseline]["rows"])
+            for name, _ in specs if name != ns.baseline and name in results and ns.baseline in results
+        }
+        return {
+            "schema": "orrery-ckpt-average-eval-v1",
+            "complete": complete,
+            "heldout": ns.heldout,
+            "heldout_sha256": heldout_sha,
+            "baseline": ns.baseline,
+            "n_sequences": len(seqs),
+            "max_tokens": ns.max_tokens,
+            "seed": ns.seed,
+            "precision": "float32 (CPU)",
+            "sequences": [{k: s[k] for k in ("lang", "repo", "path", "sha1")} | {"n_tokens": len(s["ids"])} for s in seqs],
+            "models": {k: {kk: vv for kk, vv in v.items() if kk != "rows"} | {"pooled_bpb": v["pooled_bpb"]} for k, v in results.items()},
+            "per_sequence": {k: v["rows"] for k, v in results.items()},
+            "comparisons": comparisons,
+        }
+
+    out_path = Path(ns.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     for name, d in specs:
         t0 = time.perf_counter()
         model = OrreryForCausalLM.from_pretrained(d, torch_dtype=torch.float32, local_files_only=True).eval()
@@ -118,7 +146,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         load_s = time.perf_counter() - t0
         t1 = time.perf_counter()
         rows = score_model(model, [s["ids"] for s in seqs], table)
-        ln2 = math.log(2.0)
         results[name] = {
             "dir": d,
             "rows": rows,
@@ -129,26 +156,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{name}: pooled bpb {results[name]['pooled_bpb']:.5f} ({len(rows)} seqs, {results[name]['score_seconds']}s)", flush=True)
         del model
         gc.collect()
+        out_path.write_text(json.dumps(build_output(False), indent=2) + "\n", encoding="utf-8")
     assert seqs is not None
-    comparisons = {
-        f"{name}_vs_{ns.baseline}": compare(results[name]["rows"], results[ns.baseline]["rows"])
-        for name, _ in specs if name != ns.baseline
-    }
-    out = {
-        "schema": "orrery-ckpt-average-eval-v1",
-        "heldout": ns.heldout,
-        "baseline": ns.baseline,
-        "n_sequences": len(seqs),
-        "max_tokens": ns.max_tokens,
-        "seed": ns.seed,
-        "precision": "float32 (CPU)",
-        "sequences": [{k: s[k] for k in ("lang", "repo", "path", "sha1")} | {"n_tokens": len(s["ids"])} for s in seqs],
-        "models": {k: {kk: vv for kk, vv in v.items() if kk != "rows"} | {"pooled_bpb": v["pooled_bpb"]} for k, v in results.items()},
-        "per_sequence": {k: v["rows"] for k, v in results.items()},
-        "comparisons": comparisons,
-    }
-    Path(ns.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(ns.out).write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    out = build_output(True)
+    comparisons = out["comparisons"]
+    out_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(comparisons, indent=2))
     return 0
 
