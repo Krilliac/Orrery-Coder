@@ -45,40 +45,69 @@ def _load_episodes(path: Path) -> list[FailureRepairEpisode]:
     `verification`: `test_files_after` ({path: sha256}). Values are passed through WITHOUT type
     coercion: wrongly typed values are rejected by the gate (`bad_spec_types`), and old-format episodes
     lacking the task spec load fine but are REJECTED (`missing_task_test_spec`), never silently accepted.
+    A malformed line (bad JSON, non-object episode, non-object `verification`/`metadata`) becomes a
+    placeholder episode that the gate rejects as `malformed_episode_line:<n>`; it never aborts the batch.
     """
     eps: list[FailureRepairEpisode] = []
     for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
-        raw = json.loads(line)
-        ver = raw.get("verification") or {}
-        eps.append(
-            FailureRepairEpisode(
-                episode_id=str(raw.get("episode_id") or f"ep_{idx:05d}"),
-                failure_class=str(raw.get("failure_class") or "unknown"),
-                prompt=str(raw.get("prompt") or ""),
-                failed_attempt=str(raw.get("failed_attempt") or ""),
-                error_signal=str(raw.get("error_signal") or ""),
-                delta_diagnosis=str(raw.get("delta_diagnosis") or ""),
-                repaired_attempt=str(raw.get("repaired_attempt") or ""),
-                verification=VerificationReceipt(
-                    command=str(ver.get("command") or ""),
-                    exit_code=int(ver.get("exit_code", 1)) if not isinstance(ver.get("exit_code"), bool) else 1,
-                    tests_executed=int(ver.get("tests_executed", 0)) if not isinstance(ver.get("tests_executed"), bool) else 0,
-                    tests_failed=int(ver.get("tests_failed", 1)) if not isinstance(ver.get("tests_failed"), bool) else 1,
-                    stdout_summary=str(ver.get("stdout_summary") or ""),
-                    test_files_after=ver.get("test_files_after") or {},
-                ),
-                parent_checkpoint=str(raw.get("parent_checkpoint") or "stage3a"),
-                metadata=dict(raw.get("metadata") or {}),
-                task_test_command=raw.get("task_test_command") or "",
-                task_test_files=raw.get("task_test_files") or {},
-                task_test_sources=raw.get("task_test_sources") or {},
-                task_editable_paths=raw.get("task_editable_paths") or [],
-                repaired_files_after=raw.get("repaired_files_after") or {},
+        try:
+            eps.append(_parse_episode(line, idx))
+        except Exception:  # noqa: BLE001 - a bad line becomes a rejected placeholder, never aborts the batch
+            eps.append(
+                FailureRepairEpisode(
+                    episode_id=f"malformed_line_{idx:05d}",
+                    failure_class="malformed",
+                    prompt="",
+                    failed_attempt="",
+                    error_signal="",
+                    delta_diagnosis="",
+                    repaired_attempt="",
+                    verification=VerificationReceipt(command="", exit_code=1, tests_executed=0, tests_failed=1),
+                    metadata={"_malformed_line": idx},
+                )
             )
-        )
     return eps
+
+
+def _parse_episode(line: str, idx: int) -> FailureRepairEpisode:
+    raw = json.loads(line)
+    if not isinstance(raw, dict):
+        raise ValueError("episode is not an object")
+    ver = raw.get("verification")
+    if ver is None:
+        ver = {}
+    meta = raw.get("metadata")
+    if meta is None:
+        meta = {}
+    if not isinstance(ver, dict) or not isinstance(meta, dict):
+        raise ValueError("verification/metadata must be objects")
+    # Receipt numbers pass through untouched: the gate requires exact ints (no coercion here).
+    return FailureRepairEpisode(
+        episode_id=str(raw.get("episode_id") or f"ep_{idx:05d}"),
+        failure_class=str(raw.get("failure_class") or "unknown"),
+        prompt=str(raw.get("prompt") or ""),
+        failed_attempt=str(raw.get("failed_attempt") or ""),
+        error_signal=str(raw.get("error_signal") or ""),
+        delta_diagnosis=str(raw.get("delta_diagnosis") or ""),
+        repaired_attempt=str(raw.get("repaired_attempt") or ""),
+        verification=VerificationReceipt(
+            command=ver.get("command") or "",
+            exit_code=ver.get("exit_code", 1),
+            tests_executed=ver.get("tests_executed", 0),
+            tests_failed=ver.get("tests_failed", 1),
+            stdout_summary=str(ver.get("stdout_summary") or ""),
+            test_files_after=ver.get("test_files_after") or {},
+        ),
+        parent_checkpoint=str(raw.get("parent_checkpoint") or "stage3a"),
+        metadata=dict(meta),
+        task_test_command=raw.get("task_test_command") or "",
+        task_test_files=raw.get("task_test_files") or {},
+        task_test_sources=raw.get("task_test_sources") or {},
+        task_editable_paths=raw.get("task_editable_paths") or [],
+        repaired_files_after=raw.get("repaired_files_after") or {},
+    )
 
 
 def run_stage3c_consolidation(

@@ -19,14 +19,19 @@ Fail-closed invariants (NEVER consolidates noise, leaks, or unverified patches):
     REJECTED (`missing_task_test_spec`), never accepted; wrongly typed spec values are `bad_spec_types`.
   - Allowlist of editable files: a diff/patch repair may only touch `task_editable_paths`
     (`edits_outside_allowlist:<path>`), and never a pinned test file, test-pattern path or runner/config
-    file even if allowlisted (`edits_test_files`). A plain-code repair carries no paths: it targets exactly
-    the one allowlisted file the task names.
+    file even if allowlisted (`edits_test_files`). A plain-code repair carries no paths: the task must
+    allowlist exactly ONE file, which must itself clear the denylist. Allowlist/pinned membership is
+    case-sensitive; the denylist is case-folded.
+  - `repaired_files_after` is required for plain AND diff repairs; its keys must equal the touched set
+    (diff) or the single editable path (plain) exactly.
+  - Receipt numbers (`exit_code`, `tests_executed`, `tests_failed`) must be exact `int` (not bool/float/str).
   - Strict patch parsing: unified/git diff, context diff and `*** Begin Patch` formats must be fully well
-    formed with >= 1 hunk. Text with any diff/patch marker line that does not fully parse is
+    formed with >= 1 hunk. Text with any diff/patch marker line (even indented; this over-rejects YAML or
+    markdown inside Python strings, which fails closed) that does not fully parse is
     `unparseable_patch` and never falls back to plain code.
   - Python repairs (language starts with "py", or a touched/target path ends in `.py`) must parse with
-    `ast.parse` (never executed): plain code directly; diffs via the harness-supplied
-    `repaired_files_after` (`missing_post_apply_sources`). Other languages skip the parse.
+    `ast.parse` (never executed): the plain repaired text and the harness-supplied
+    `repaired_files_after` contents (`missing_post_apply_sources`). Other languages skip the parse.
   - Weak-test heuristic (per pinned `.py` file, only when `task_test_sources` text is supplied).
   - Size cap 512 KiB per repaired attempt / source; parser blow-ups reject, never raise.
   - Rejects identical failed/repaired outputs or empty error signals.
@@ -132,9 +137,13 @@ _PROTECTED_NAME_GLOBS = (
     "conftest*.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "noxfile.py",
     "sitecustomize.py", "usercustomize.py", "*.pth", ".coveragerc", "package.json", "makefile",
     "gnumakefile", "jest.config.*", "jest.setup.*", "vitest.config.*", "vitest.workspace.*",
-    "karma.conf.*", ".mocharc.*", "mocha.opts", "cargo.toml", "go.mod", "*.csproj", "cmakelists.txt",
+    "karma.conf.*", ".mocharc*", "mocha.opts", "cargo.toml", "go.mod", "*.csproj", "cmakelists.txt",
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml", "babel.config.*",
+    "*pytest_plugin*.py", "go.sum", "manifest.in", "directory.build.props", "directory.build.targets",
+    "phpunit.xml*", ".rspec", "rakefile", "build.rs", "tsconfig*.json", "setup.py",
 )
-_TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec", "specs", "testing"})
+# `.github` covers CI workflows (.github/workflows/*).
+_TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec", "specs", "testing", ".github"})
 _DIFF_PREFIXES = frozenset({"a", "b", "c", "i", "w", "o"})
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -146,8 +155,10 @@ _CTX_OLD_RE = re.compile(r"^\*\*\* \d+(?:,\d+)? \*\*\*\*$")
 _CTX_NEW_RE = re.compile(r"^--- \d+(?:,\d+)? ----$")
 _AP_ENTRY_RE = re.compile(r"^\*\*\* (Update|Add|Delete) File: (.+)$")
 _STARS = "*" * 15
+# Markers are recognised even when indented (an indented diff hidden in plain text or a string is still a
+# marker): this over-rejects YAML/markdown/diff-looking text inside Python strings, which fails closed.
 _MARKER_RE = re.compile(
-    r"^(?:diff --git |---(?:[ \t]|$)|\+\+\+(?:[ \t]|$)|\*\*\* |\*{15}$|@@(?: |$))", re.M
+    r"^[ \t]*(?:diff --git |---(?:[ \t]|$)|\+\+\+(?:[ \t]|$)|\*\*\* |\*{15}|@@(?: |$))", re.M
 )
 
 
@@ -392,7 +403,13 @@ def _patch_entries(text: str) -> list[list[str]] | None:
     Raises UnparseablePatch for marker-bearing text that is not fully well formed, and PathRejected
     for unsafe touched paths. Never falls back to plain code once a marker is present.
     """
-    lines = text.replace("\r\n", "\n").split("\n")
+    norm = text.replace("\r\n", "\n")
+    lines = norm.split("\n")
+    if norm and len(norm.splitlines()) != len(lines) - (1 if norm.endswith("\n") else 0):
+        # Exotic line separators (lone CR, VT, FF, NEL, U+2028...): another consumer may see extra lines,
+        # so any marker under that permissive reading fails closed instead of hiding a header.
+        if _MARKER_RE.search("\n".join(norm.splitlines())):
+            raise UnparseablePatch("exotic_line_separator")
     if lines and lines[-1] == "":
         lines.pop()
     first = next((k for k, ln in enumerate(lines) if ln.strip() != ""), None)
@@ -443,6 +460,13 @@ def _py_parse_reason(src: str) -> str | None:
     return None
 
 
+_CONST_NAMES = frozenset({"int", "float", "str", "bool", "list", "tuple", "set", "dict", "bytes", "complex", "object", "frozenset"})
+_PURE_BUILTINS = frozenset({
+    "isinstance", "len", "bool", "str", "int", "float", "abs", "min", "max", "sum", "sorted", "list", "tuple",
+    "set", "dict", "any", "all", "repr", "type", "frozenset", "round", "bytes", "reversed",
+})
+
+
 def _const_evaluable(node: ast.AST) -> bool:
     """True if an assert test is decidable from literals alone (so it can never test the code under test)."""
     try:
@@ -450,13 +474,26 @@ def _const_evaluable(node: ast.AST) -> bool:
         return True
     except (ValueError, TypeError, SyntaxError):
         pass
+    if isinstance(node, ast.Name):
+        return node.id in _CONST_NAMES
     if isinstance(node, ast.Compare):
         if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.Is, ast.LtE, ast.GtE)) \
                 and ast.dump(node.left) == ast.dump(node.comparators[0]):
             return True
         return _const_evaluable(node.left) and all(_const_evaluable(c) for c in node.comparators)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+    if isinstance(node, ast.UnaryOp):
         return _const_evaluable(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _const_evaluable(node.left) and _const_evaluable(node.right)
+    if isinstance(node, ast.IfExp):
+        return _const_evaluable(node.body) and _const_evaluable(node.orelse)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_const_evaluable(e) for e in node.elts)
+    if isinstance(node, ast.Call):
+        return (
+            isinstance(node.func, ast.Name) and node.func.id in _PURE_BUILTINS and not node.keywords
+            and all(_const_evaluable(a) for a in node.args)
+        )
     if isinstance(node, ast.BoolOp):
         if isinstance(node.op, ast.Or):
             for v in node.values:
@@ -469,26 +506,53 @@ def _const_evaluable(node: ast.AST) -> bool:
     return False
 
 
+def _is_test_source_name(path: str) -> bool:
+    name = path.casefold().rsplit("/", 1)[-1]
+    return name.endswith(".py") and any(fnmatch.fnmatch(name, g) for g in ("test_*.py", "*_test.py", "*_tests.py"))
+
+
+def _meaningful_in(fn: ast.AST) -> bool:
+    ctx_calls = {
+        id(item.context_expr) for n in ast.walk(fn) if isinstance(n, (ast.With, ast.AsyncWith)) for item in n.items
+    }
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assert):
+            if not _const_evaluable(node.test):
+                return True
+        elif isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute):
+                attr = f.attr
+                recv_self = isinstance(f.value, ast.Name) and f.value.id in ("self", "cls")
+                recv_pytest = isinstance(f.value, ast.Name) and f.value.id == "pytest"
+            elif isinstance(f, ast.Name):
+                attr, recv_self, recv_pytest = f.id, False, False
+            else:
+                continue
+            if attr in ("raises", "warns") and (recv_pytest or isinstance(f, ast.Name)):
+                # only a context manager or the callable form actually checks anything
+                if node.args and (id(node) in ctx_calls or len(node.args) >= 2):
+                    return True
+                continue
+            if attr.startswith("assert") and isinstance(f, ast.Attribute):
+                if recv_self and (not node.args or all(_const_evaluable(a) for a in node.args)):
+                    continue
+                return True
+    return False
+
+
 def _has_meaningful_assert(source: str) -> bool:
-    """True iff the source parses and contains at least one non-trivial assertion."""
+    """True iff the source parses, has >= 1 test function, and EVERY `test*` function/method has a
+    non-trivial assertion (one strong test never covers weak siblings)."""
     try:
         tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assert):
-                if not _const_evaluable(node.test):
-                    return True
-            elif isinstance(node, ast.Call):
-                f = node.func
-                attr = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
-                if attr in ("raises", "warns"):
-                    return True
-                if attr.startswith("assert"):
-                    if attr in ("assertTrue", "assert_", "assertFalse") and node.args and _const_evaluable(node.args[0]):
-                        continue
-                    return True
+        tests = [
+            n for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")
+        ]
+        return bool(tests) and all(_meaningful_in(t) for t in tests)
     except (SyntaxError, ValueError, MemoryError, RecursionError, TypeError):
         return False
-    return False
 
 
 def _is_str_map(d: Any) -> bool:
@@ -496,14 +560,15 @@ def _is_str_map(d: Any) -> bool:
 
 
 def _norm_map(d: dict[str, str]) -> dict[str, tuple[str, str]]:
-    """{casefolded normalised path: (display path, value)}; PathRejected on unsafe/duplicate paths."""
+    """{normalised path (case-sensitive): (display path, value)}; PathRejected on unsafe/duplicate paths."""
     out: dict[str, tuple[str, str]] = {}
+    folded: set[str] = set()
     for k, x in d.items():
         n = _norm_path(k)
-        key = n.casefold()
-        if key in out:
+        if n in out or n.casefold() in folded:
             raise PathRejected(f"duplicate_path:{n}")
-        out[key] = (n, x)
+        folded.add(n.casefold())
+        out[n] = (n, x)
     return out
 
 
@@ -529,15 +594,10 @@ def _validate_task_pinning(ep: "FailureRepairEpisode") -> tuple[bool, str]:
         after = _norm_map(v.test_files_after)
         sources = _norm_map(ep.task_test_sources)
         post_apply = _norm_map(ep.repaired_files_after)
-        editable: set[str] = set()
-        for p in ep.task_editable_paths:
-            editable.add(_norm_path(p).casefold())
+        editable = [_norm_path(p) for p in ep.task_editable_paths]
     except PathRejected as exc:
         return False, exc.reason
-    for key, (disp, h) in pinned.items():
-        if _HASH_RE.fullmatch(h) is None:
-            return False, f"bad_hash_format:{disp}"
-    for key, (disp, h) in after.items():
+    for _k, (disp, h) in list(pinned.items()) + list(after.items()):
         if _HASH_RE.fullmatch(h) is None:
             return False, f"bad_hash_format:{disp}"
 
@@ -563,41 +623,50 @@ def _validate_task_pinning(ep: "FailureRepairEpisode") -> tuple[bool, str]:
     except PathRejected as exc:
         return False, exc.reason
 
+    pinned_folded = {k.casefold() for k in pinned}
+
+    def protected(path: str) -> bool:
+        # Denylist is case-folded (that direction only ever over-rejects).
+        return path.casefold() in pinned_folded or _is_protected_path(path)
+
+    editable_set = set(editable)
     touched: dict[str, str] = {}
     if entries is not None:
+        # Diff repair: every touched path (all prefix candidates) clears the denylist, then the allowlist
+        # (case-sensitive), and the harness' post-apply file set must equal the touched set exactly.
         for cands in entries:
-            if any(c.casefold() in pinned or _is_protected_path(c) for c in cands):
+            if any(protected(c) for c in cands):
                 return False, "edits_test_files"
         for cands in entries:
-            if cands[0].casefold() not in editable:
+            if cands[0] not in editable_set:
                 return False, f"edits_outside_allowlist:{cands[0]}"
-            touched[cands[0].casefold()] = cands[0]
+            touched[cands[0]] = cands[0]
+        targets = list(touched)
+    else:
+        # Plain code carries no paths: it targets exactly the ONE allowlisted file the task names.
+        if len(editable_set) != 1 or len(editable) != 1:
+            return False, "plain_repair_needs_single_target"
+        targets = editable
+        if protected(targets[0]):
+            return False, "edits_test_files"
+    if not post_apply:
+        return False, "missing_post_apply_sources"
+    if set(post_apply) != set(targets):
+        return False, "post_apply_sources_mismatch"
 
     meta = ep.metadata if isinstance(ep.metadata, dict) else {}
     lang = str(meta.get("language") or meta.get("lang") or "").strip().lower()
-    # Diff repairs: the touched files. Plain code: the single allowlisted file the task names.
-    target_paths = list(touched.values()) if entries is not None else [_norm_path(p) for p in ep.task_editable_paths]
-    python = lang.startswith("py") or any(p.lower().endswith(".py") for p in target_paths)
+    python = lang.startswith("py") or any(t.lower().endswith(".py") for t in targets)
     if python:
         if entries is None:
             reason = _py_parse_reason(ep.repaired_attempt)
             if reason is not None:
                 return False, reason
-        else:
-            if not post_apply:
-                return False, "missing_post_apply_sources"
-            if set(post_apply) != set(touched):
-                return False, "post_apply_sources_mismatch"
-            for key, (disp, txt) in sorted(post_apply.items()):
-                if disp.lower().endswith(".py"):
-                    reason = _py_parse_reason(txt)
-                    if reason is not None:
-                        return False, reason
-    elif entries is not None:
-        if not post_apply:
-            return False, "missing_post_apply_sources"
-        if set(post_apply) != set(touched):
-            return False, "post_apply_sources_mismatch"
+        for key, (disp, txt) in sorted(post_apply.items()):
+            if disp.lower().endswith(".py") or entries is None:
+                reason = _py_parse_reason(txt)
+                if reason is not None:
+                    return False, reason
 
     if sources:
         for key, (disp, txt) in sources.items():
@@ -606,7 +675,7 @@ def _validate_task_pinning(ep: "FailureRepairEpisode") -> tuple[bool, str]:
             if hashlib.sha256(_utf8(txt)).hexdigest() != pinned[key][1]:
                 return False, f"test_source_hash_mismatch:{disp}"
         for key, (disp, _h) in pinned.items():
-            if disp.lower().endswith(".py"):
+            if _is_test_source_name(disp):
                 if key not in sources:
                     return False, f"missing_test_source:{disp}"
                 if not _has_meaningful_assert(sources[key][1]):
@@ -627,16 +696,22 @@ def validate_episode(
     is_contaminated_fn: Callable[[str], bool] | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed gate deciding whether an episode is safe and verified for weight consolidation."""
+    bad_line = ep.metadata.get("_malformed_line") if isinstance(ep.metadata, dict) else None
+    if bad_line:
+        return False, f"malformed_episode_line:{bad_line}"
     if not ep.prompt.strip() or not ep.error_signal.strip() or not ep.repaired_attempt.strip():
         return False, "empty_required_field"
     if ep.failed_attempt.strip() == ep.repaired_attempt.strip():
         return False, "no_actual_delta"
     v = ep.verification
-    if isinstance(v.exit_code, bool) or int(v.exit_code) != 0:
+    # Exact int only (no bool, float or numeric string coercion).
+    if type(v.exit_code) is not int or type(v.tests_executed) is not int or type(v.tests_failed) is not int:
+        return False, "bad_spec_types"
+    if v.exit_code != 0:
         return False, f"nonzero_exit_code:{v.exit_code}"
-    if isinstance(v.tests_executed, bool) or int(v.tests_executed) < 1:
+    if v.tests_executed < 1:
         return False, "zero_tests_executed"
-    if isinstance(v.tests_failed, bool) or int(v.tests_failed) != 0:
+    if v.tests_failed != 0:
         return False, f"tests_failed:{v.tests_failed}"
     ok_pin, pin_reason = _validate_task_pinning(ep)
     if not ok_pin:
