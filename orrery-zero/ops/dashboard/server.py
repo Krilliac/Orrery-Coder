@@ -33,6 +33,9 @@ from typing import Any
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import http_drain  # noqa: E402
 from hf_cloud_bridge import HFCloudBridge, scrub_secrets  # noqa: E402
 
 OPS_ROOT = Path(__file__).resolve().parent.parent
@@ -1253,24 +1256,7 @@ def make_handler(state: CommandCenterState):
             self.wfile.write(body)
 
         def _drain_body(self) -> None:
-            """Read and discard the request body (bounded) before a rejection response.
-
-            Closing a socket with unread received data makes Windows send an RST (WSAECONNABORTED on the client).
-            """
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                self.close_connection = True
-                return
-            if length <= 0:
-                return
-            if length > 65536:
-                self.close_connection = True
-                length = 65536
-            try:
-                self.rfile.read(length)
-            except OSError:
-                self.close_connection = True
+            http_drain.drain_request_body(self)
 
         def _check_post_security(self) -> bool:
             host = (self.headers.get("Host") or "").split(":")[0].lower()
@@ -1297,7 +1283,7 @@ def make_handler(state: CommandCenterState):
             if length <= 0:
                 return {}
             if length > 1_000_000:
-                self._drain_body()
+                self.close_connection = True  # oversize: reject without waiting on the body
                 return {}
             raw = self.rfile.read(length)
             try:
