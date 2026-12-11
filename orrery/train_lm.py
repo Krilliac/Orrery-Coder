@@ -3430,6 +3430,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diloco-lead-mult", type=float, default=0.5, help="Lead-time SYNC_SOON multiplier on EMA worker step time (0.5 balanced, 1.0 zero-Main-wait)")
     parser.add_argument("--diloco-async-pull", action=argparse.BooleanOptionalAction, default=True, help="Overlap coordinator delta-pull TX on a 1-slot background thread (default: on)")
     parser.add_argument("--diloco-fp16-patch-h2d", action="store_true", help="Use FP16 residual patch H2D on worker pull (halves OCuLink pull bytes with exact anchor sync)")
+    parser.add_argument(
+        "--diloco-merge-weights",
+        choices=("convex", "fednova"),
+        default="convex",
+        help="Coordinator merge weights when the remote participates: convex = token shares T_i/(T_0+T_1) (sum to 1, default); "
+        "fednova = H_0*B_i/(T_0+T_1) (legacy; sums to >1 with equal per-step batch, over-applying the delta)",
+    )
+    parser.add_argument(
+        "--diloco-min-remote-steps",
+        type=int,
+        default=4,
+        help="Skip (merge Main solo) a remote push with fewer inner steps than max(this, ceil(--diloco-min-remote-steps-frac * main_steps)); must be >= 1",
+    )
+    parser.add_argument(
+        "--diloco-min-remote-steps-frac",
+        type=float,
+        default=0.25,
+        help="Fraction of Main's round steps a remote push needs to be merged (see --diloco-min-remote-steps); in [0, 1]",
+    )
     parser.add_argument("--diloco-sync-timeout", type=float, default=120.0, help="Seconds coordinator waits for remote worker push before continuing solo")
     parser.add_argument(
         "--diloco-heartbeat-timeout",
@@ -3694,6 +3713,10 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"--diloco-mom-damp must be in [0, 1], got {args.diloco_mom_damp}")
         if not (math.isfinite(float(getattr(args, "diloco_lead_mult", 0.5))) and float(args.diloco_lead_mult) >= 0.0):
             problems.append(f"--diloco-lead-mult must be finite >= 0, got {args.diloco_lead_mult}")
+        if int(getattr(args, "diloco_min_remote_steps", 4)) < 1:
+            problems.append(f"--diloco-min-remote-steps must be >= 1, got {args.diloco_min_remote_steps}")
+        if not (math.isfinite(float(getattr(args, "diloco_min_remote_steps_frac", 0.25))) and 0.0 <= float(args.diloco_min_remote_steps_frac) <= 1.0):
+            problems.append(f"--diloco-min-remote-steps-frac must be in [0, 1], got {args.diloco_min_remote_steps_frac}")
         if not (math.isfinite(float(getattr(args, "diloco_sync_timeout", 120.0))) and float(args.diloco_sync_timeout) > 0.0):
             problems.append(f"--diloco-sync-timeout must be finite > 0, got {args.diloco_sync_timeout}")
         hb_to = float(getattr(args, "diloco_heartbeat_timeout", DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S))
@@ -5834,6 +5857,9 @@ def _main_body(
                     outer_warmup_rounds=int(getattr(args, "diloco_outer_warmup_rounds", 0)),
                     use_rda=bool(getattr(args, "diloco_rda", False)),
                     async_pull_tx=bool(getattr(args, "diloco_async_pull", True)),
+                    merge_weights=str(getattr(args, "diloco_merge_weights", "convex")),
+                    min_remote_steps=int(getattr(args, "diloco_min_remote_steps", 4)),
+                    min_remote_steps_frac=float(getattr(args, "diloco_min_remote_steps_frac", 0.25)),
                     fp8_decay_to_bf16_frac=float(lowprec_opts["fp8_decay_to_bf16_frac"]),
                     total_tokens=args.total_tokens if token_keyed else None,
                 )
@@ -5886,7 +5912,10 @@ def _main_body(
                     f"Asymmetric DiLoCo v2 coordinator listening on {bound_host}:{bound_port} "
                     f"(version {diloco_coord.version}, global_tokens={diloco_coord.global_tokens_seen:,}, "
                     f"H={args.sync_every}, outer_lr={args.diloco_outer_lr}, outer_mom={args.diloco_outer_momentum}, "
-                    f"mom_dtype={args.diloco_momentum_dtype}, pull_codec={args.diloco_pull_codec})",
+                    f"mom_dtype={args.diloco_momentum_dtype}, pull_codec={args.diloco_pull_codec}, "
+                    f"merge_weights={getattr(args, 'diloco_merge_weights', 'convex')}, "
+                    f"min_remote_steps={getattr(args, 'diloco_min_remote_steps', 4)}/"
+                    f"{getattr(args, 'diloco_min_remote_steps_frac', 0.25)})",
                     flush=True,
                 )
                 wait_s = float(getattr(args, "diloco_wait_for_worker", 0.0))

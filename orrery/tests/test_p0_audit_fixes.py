@@ -67,6 +67,8 @@ def test_diloco_coordinator_global_token_fp8_decay_broadcast_and_resume():
         schedule=sched,
         fp8_decay_to_bf16_frac=0.15,
         total_tokens=1000,
+        min_remote_steps=1,
+        min_remote_steps_frac=0.0,
     )
     assert coord.fp8_decay_active is False
 

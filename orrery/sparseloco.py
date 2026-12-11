@@ -1400,6 +1400,9 @@ class _PeerSession:
         self.worker_id: str | None = None
 
 
+DILOCO_MERGE_WEIGHT_MODES: tuple[str, ...] = ("convex", "fednova")
+
+
 class AsymmetricDiLoCoCoordinator:
     """In-process Asymmetric DiLoCo / SparseLoCo v2 coordinator on Main.
 
@@ -1431,9 +1434,18 @@ class AsymmetricDiLoCoCoordinator:
         async_pull_tx: bool = True,
         fp8_decay_to_bf16_frac: float = 0.0,
         total_tokens: int | None = None,
+        merge_weights: str = "convex",
+        min_remote_steps: int = 4,
+        min_remote_steps_frac: float = 0.25,
     ) -> None:
         if pull_codec not in ("int4_g64", "fp32_exact"):
             raise ValueError(f"pull_codec must be 'int4_g64' or 'fp32_exact', got {pull_codec!r}")
+        if merge_weights not in DILOCO_MERGE_WEIGHT_MODES:
+            raise ValueError(f"merge_weights must be one of {DILOCO_MERGE_WEIGHT_MODES}, got {merge_weights!r}")
+        if int(min_remote_steps) < 1:
+            raise ValueError(f"min_remote_steps must be >= 1, got {min_remote_steps}")
+        if not (math.isfinite(float(min_remote_steps_frac)) and 0.0 <= float(min_remote_steps_frac) <= 1.0):
+            raise ValueError(f"min_remote_steps_frac must be in [0, 1], got {min_remote_steps_frac}")
         if not (math.isfinite(float(outer_lr)) and float(outer_lr) > 0.0):
             raise ValueError(f"outer_lr must be finite > 0, got {outer_lr}")
         if not (0.0 <= float(outer_momentum) < 1.0):
@@ -1443,6 +1455,9 @@ class AsymmetricDiLoCoCoordinator:
         if not (math.isfinite(float(fp8_decay_to_bf16_frac)) and 0.0 <= float(fp8_decay_to_bf16_frac) <= 1.0):
             raise ValueError(f"fp8_decay_to_bf16_frac must be in [0, 1], got {fp8_decay_to_bf16_frac}")
         self.lock = threading.Lock()
+        self.merge_weights = str(merge_weights)
+        self.min_remote_steps = int(min_remote_steps)
+        self.min_remote_steps_frac = float(min_remote_steps_frac)
         self.outer_lr = float(outer_lr)
         self.outer_momentum = float(outer_momentum)
         self.auto_outer_lr = bool(auto_outer_lr)
@@ -1795,9 +1810,14 @@ class AsymmetricDiLoCoCoordinator:
         remote_worker_id: str | None = None,
         is_final: bool = False,
     ) -> dict[str, Any]:
-        """Run one synchronous FedNova-weighted Asymmetric DiLoCo outer round.
+        """Run one synchronous Asymmetric DiLoCo outer round (``merge_weights``: ``convex`` default, or ``fednova``).
 
-        Aggregation rule: ``Delta_global = (H_0 / (T_0 + T_1)) * (B_0 * Delta_0 + B_1 * Delta_1)`` where
+        ``convex`` weights are ``T_i / (T_0 + T_1)`` (sum to 1). The ``fednova`` rule below is kept for comparison;
+        with equal per-step batch its weights sum to ``H_0 / (H_0 + H_1) * 2`` > 1 and over-apply the delta.
+        A remote with fewer steps than ``max(min_remote_steps, ceil(min_remote_steps_frac * main_steps))`` is skipped
+        (solo merge, ``remote_skipped_reason="too_few_steps"``).
+
+        FedNova aggregation rule: ``Delta_global = (H_0 / (T_0 + T_1)) * (B_0 * Delta_0 + B_1 * Delta_1)`` where
         ``B_i = T_i / H_i``. Reduces identically to single-GPU (``Delta_0``) when ``T_1 == 0``, to
         ``(T_0 / (T_0 + T_1)) * (Delta_0 + Delta_1)`` when ``B_0 == B_1``, and to exact symmetric DiLoCo
         (``0.5 * (Delta_0 + Delta_1)``) when ``B_0 == B_1`` and ``H_0 == H_1``, while staying unbiased for
@@ -1891,12 +1911,38 @@ class AsymmetricDiLoCoCoordinator:
                     remote_iter = None
 
             remote_participated = remote_iter is not None and r_tokens > 0
+            # Too-few-steps gate: a remote delta from only a handful of inner steps (e.g. the first round after a
+            # worker relaunch) is treated exactly like a round with no remote. The unconsumed remote_iter is simply
+            # never advanced; momentum, outer EF, r_ema/t_n1_ema/t_prep_ema, worker_stats and remote counters are
+            # untouched. A live peer still receives the normal pull (live_peer_used is unchanged), so it re-syncs.
+            remote_skipped_reason: str | None = None
+            remote_min_steps_required = 0
+            skipped_r_tokens = 0
+            skipped_r_steps = 0
             if remote_participated:
-                b0 = float(main_tokens) / float(main_steps)
-                b1 = float(r_tokens) / float(r_steps)
-                denom = float(main_tokens + r_tokens)
-                w_main = float(main_steps) * b0 / denom
-                w_remote = float(main_steps) * b1 / denom
+                remote_min_steps_required = max(
+                    self.min_remote_steps, int(math.ceil(self.min_remote_steps_frac * float(main_steps)))
+                )
+                if r_steps < remote_min_steps_required:
+                    remote_skipped_reason = "too_few_steps"
+                    skipped_r_tokens = r_tokens
+                    skipped_r_steps = r_steps
+                    remote_participated = False
+                    _LOGGER.warning(
+                        "Skipping remote delta from %s: %d steps < required %d (main_steps=%d); merging Main solo",
+                        r_wid, r_steps, remote_min_steps_required, int(main_steps),
+                    )
+            if remote_participated:
+                if self.merge_weights == "fednova":
+                    b0 = float(main_tokens) / float(main_steps)
+                    b1 = float(r_tokens) / float(r_steps)
+                    denom = float(main_tokens + r_tokens)
+                    w_main = float(main_steps) * b0 / denom
+                    w_remote = float(main_steps) * b1 / denom
+                else:
+                    denom = float(main_tokens + r_tokens)
+                    w_main = float(main_tokens) / denom
+                    w_remote = float(r_tokens) / denom
                 r_round = float(r_tokens) / float(main_tokens)
                 r_ema_next = r_round if self.r_ema <= 0.0 else (0.7 * self.r_ema + 0.3 * r_round)
                 if push_meta is not None:
@@ -2115,6 +2161,7 @@ class AsymmetricDiLoCoCoordinator:
                 "remote_participated": remote_participated,
                 "weight_main": round(w_main, 6),
                 "weight_remote": round(w_remote, 6),
+                "merge_weights": self.merge_weights,
                 "outer_lr_used": round(eff_outer_lr, 6),
                 "outer_mom_used": round(eff_outer_mom, 6),
                 "r_round": round(r_round, 4),
@@ -2128,6 +2175,11 @@ class AsymmetricDiLoCoCoordinator:
             }
             if remote_rejected_reason is not None:
                 rec["remote_rejected"] = remote_rejected_reason
+            if remote_skipped_reason is not None:
+                rec["remote_skipped_reason"] = remote_skipped_reason
+                rec["remote_skipped_tokens"] = int(skipped_r_tokens)
+                rec["remote_skipped_steps"] = int(skipped_r_steps)
+                rec["remote_min_steps_required"] = int(remote_min_steps_required)
             self.history.append(rec)
             # Attach pull payload only for direct in-process callers (not over network).
             if remote_push is not None and pull_tensors is not None and pull_meta is not None:
