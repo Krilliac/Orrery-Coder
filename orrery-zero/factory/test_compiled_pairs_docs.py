@@ -254,7 +254,7 @@ def test_c_directive_parsing_edge_cases_are_rejected(snippet):
 
 
 def test_c_directive_allowlist_accepts_ordinary_preprocessing():
-    ok = "#ifndef A_H\n#define A_H 1\n#  if defined(A_H) && 1\n#    pragma once\n#  endif\n#undef A_H\n#line 5\n#\n#include <stdio.h>\n#endif\n"
+    ok = "#ifndef A_H\n#define A_H 1\n#  if defined(A_H) && 1\n#    pragma once\n#  endif\n#undef A_H\n#pragma GCC diagnostic ignored \"-Wunused\"\n#pragma pack(1)\n#\n#include <stdio.h>\n#endif\n"
     assert U.c_reject_reason(_c(ok)) is None
 
 
@@ -385,3 +385,29 @@ def test_annealing_row_to_segments_refuses_non_train_compiled_pairs_rows():
     absent = {"segments": [{"text": "x", "supervised": True}], "meta": {"source": "compiled_pairs"}}
     with pytest.raises(ValueError, match="refused"):
         S2.row_to_segments(absent)
+
+
+@pytest.mark.parametrize("snippet", [
+    '#line 1 "../stubs/stdio.h"\nint x = ;\n',
+    '# line 5\nint a;\n',
+    '#pragma GCC dependency "../stubs/stdio.h"\n',
+    '#pragma GCC poison printf\n',
+    '#pragma clang __debug dump x\n',
+    '#pragma GCC  \t dependency "x"\n',
+    '#pragma comment(lib, "x")\n',
+    '#pragma weak foo\n',
+    '#pragma include_alias("a", "b")\n',
+])
+def test_c_rejects_line_directive_and_pragmas_outside_the_allowlist(snippet):
+    assert U.c_reject_reason(_c(snippet)) is not None
+
+
+@pytest.mark.parametrize("snippet", ["#pragma once\n", "#pragma pack(push, 1)\n", "#pragma GCC diagnostic push\n",
+                                     "#pragma clang diagnostic ignored \"-Wx\"\n", "#pragma STDC FP_CONTRACT ON\n"])
+def test_c_allows_the_pragma_allowlist(snippet):
+    assert U.c_reject_reason(_c(snippet + "int f(void) { return 1; }\n")) is None
+
+
+@pytest.mark.parametrize("macro", ["__DATE__", "__TIME__", "__TIMESTAMP__"])
+def test_c_rejects_build_time_macros(macro):
+    assert U.c_reject_reason(_c(f"const char *t = {macro};\n")) is not None

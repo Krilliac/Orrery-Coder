@@ -22,10 +22,12 @@ Nothing here ever runs ``a.out`` or links: the only products are ``.s`` text fil
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures as cf
 import json
 import os
 import re
+import selectors
 import shutil
 import subprocess
 import sys
@@ -36,7 +38,7 @@ from typing import Any, Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from compiled_pairs import mutations, noise, units  # noqa: E402
+from compiled_pairs import bpf_filter, mutations, noise, units  # noqa: E402
 
 STUBS = HERE / "stubs"
 OPTS = ("O0", "O2", "Os")
@@ -45,7 +47,10 @@ SANDBOX_STUBS, SANDBOX_IN, SANDBOX_OUT, SANDBOX_RUST = "/stubs", "/in", "/out", 
 # a "does it compile" verdict does not depend on the compiler version.
 C_STRICT = ["-Werror=implicit-function-declaration", "-Werror=implicit-int", "-Werror=int-conversion",
             "-Werror=incompatible-pointer-types", "-Werror=return-type"]
-MAX_TOTAL_AS = 12 << 30  # workers x the largest per-process address-space cap must stay at or under this
+MAX_TOTAL_AS = 12 << 30  # default: workers x the largest per-process address-space cap stays at or under this (--max-total-as-gib)
+STDERR_CAP = 256 * 1024          # bytes of compiler stderr kept; the rest is read and discarded
+DISCARD_KILL = 64 * 1024 * 1024  # a process that prints more than this to stdout+stderr is killed
+MAX_ASM_BYTES = 4 << 20          # an assembly output larger than this is not read into memory
 
 LIMITS = {
     "c": {"timeout": 20, "as_bytes": 2 << 30},
@@ -54,27 +59,37 @@ LIMITS = {
 }
 # Paths that must not exist inside the sandbox (probed by check_isolation).
 FORBIDDEN_IN_SANDBOX = ("/home", "/mnt", "/run", "/root", "/etc/passwd", "/var", "/media", "/srv")
+# Directories that may exist but must be empty inside (WSL mounts GPU driver libraries under /usr/lib/wsl).
+EMPTY_IN_SANDBOX = ("/usr/lib/wsl",)
 
 
 class FarmError(RuntimeError):
     pass
 
 
-def max_workers(requested: int) -> int:
-    """Largest worker count <= ``requested`` for which workers x the biggest RLIMIT_AS cap fits MAX_TOTAL_AS."""
+def max_workers(requested: int, total_as: int = MAX_TOTAL_AS) -> int:
+    """Largest worker count <= ``requested`` for which workers x the biggest RLIMIT_AS cap fits ``total_as``."""
     biggest = max(v["as_bytes"] for v in LIMITS.values())
-    return max(1, min(requested, MAX_TOTAL_AS // biggest))
+    return max(1, min(requested, total_as // biggest))
 
 
-def sandbox_prefix(timeout: int, as_bytes: int, indir: Path, outdir: Path, rust_sysroot: Optional[str] = None) -> list[str]:
+def _wsl_dir_present() -> bool:
+    return Path("/usr/lib/wsl").is_dir()
+
+
+def sandbox_prefix(timeout: int, as_bytes: int, indir: Path, outdir: Path, rust_sysroot: Optional[str] = None,
+                   seccomp_fd: Optional[int] = None) -> list[str]:
     """argv prefix that runs the rest of the command inside the sandbox. Pure (no I/O): tested without bwrap."""
     cmd = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
            "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LC_ALL", "C", "--setenv", "HOME", SANDBOX_OUT,
-           "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+           "--setenv", "SOURCE_DATE_EPOCH", "0",
+           "--ro-bind", "/usr", "/usr", *(["--tmpfs", "/usr/lib/wsl"] if _wsl_dir_present() else []), "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
            "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin",
            "--hostname", "sandbox", "--dev", "/dev", "--tmpfs", "/tmp",
            "--ro-bind", str(STUBS), SANDBOX_STUBS, "--ro-bind", str(indir), SANDBOX_IN, "--bind", str(outdir), SANDBOX_OUT,
            "--chdir", SANDBOX_OUT]
+    if seccomp_fd is not None:
+        cmd += ["--seccomp", str(seccomp_fd)]
     if rust_sysroot:
         # No /proc in the sandbox (its mountinfo would show host paths), so ld.so cannot resolve rustc's $ORIGIN rpath: say where
         # the libraries are instead. rustc is also told its sysroot explicitly (see rust_cmd).
@@ -84,33 +99,102 @@ def sandbox_prefix(timeout: int, as_bytes: int, indir: Path, outdir: Path, rust_
     return cmd
 
 
+def _seccomp_memfd() -> int:
+    """An inheritable memfd holding the BPF program, positioned at 0 for ``bwrap --seccomp FD``. Caller closes it."""
+    fd = os.memfd_create("seccomp", 0)
+    os.write(fd, bpf_filter.build_filter())
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.set_inheritable(fd, True)
+    return fd
+
+
+def _spawn(argv: list[str], stdin_text: Optional[str], timeout: float, pass_fds: tuple[int, ...] = ()) -> tuple[int, bytes, bytes]:
+    """Run ``argv`` with stdout and stderr read in bounded memory: each keeps at most STDERR_CAP bytes (more is read and discarded
+    so the child never blocks), and a child that writes more than DISCARD_KILL bytes is killed. -> (returncode, stdout, stderr);
+    returncode 124 on wall-clock timeout, 125 when killed for output volume."""
+    with tempfile.TemporaryFile() as stdin_file:
+        if stdin_text is not None:
+            stdin_file.write(stdin_text.encode("utf-8", "replace"))
+            stdin_file.seek(0)
+        p = subprocess.Popen(argv, stdin=stdin_file if stdin_text is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, pass_fds=pass_fds)
+        kept = {"out": bytearray(), "err": bytearray()}
+        total, rc_override = 0, None
+        sel = selectors.DefaultSelector()
+        assert p.stdout is not None and p.stderr is not None
+        sel.register(p.stdout, selectors.EVENT_READ, "out")
+        sel.register(p.stderr, selectors.EVENT_READ, "err")
+        deadline = time.monotonic() + timeout
+        try:
+            while sel.get_map():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    rc_override = 124
+                    break
+                for key, _ in sel.select(min(left, 1.0)):
+                    chunk = os.read(key.fileobj.fileno(), 65536)  # type: ignore[union-attr]
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        continue
+                    total += len(chunk)
+                    buf = kept[key.data]
+                    if len(buf) < STDERR_CAP:
+                        buf += chunk[:STDERR_CAP - len(buf)]
+                    if total > DISCARD_KILL:
+                        rc_override = 125
+                        break
+                if rc_override:
+                    break
+        finally:
+            if rc_override:
+                p.kill()
+            sel.close()
+            try:
+                rc = p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                rc = p.wait()
+            p.stdout.close()
+            p.stderr.close()
+    return rc_override or rc, bytes(kept["out"]), bytes(kept["err"])
+
+
 def check_isolation(rust_sysroot: Optional[str] = None) -> None:
-    """Fail closed. bwrap must exist and work, the sandbox must hold only loopback, and none of the host locations in
-    FORBIDDEN_IN_SANDBOX (which include the WSL interop socket directory under /run and the Windows drives under /mnt) may be
-    visible inside it."""
+    """Fail closed. bwrap must exist and work; none of the host locations in FORBIDDEN_IN_SANDBOX may be visible inside; the WSL
+    driver directory must be empty; there is no /proc and the hostname is ``sandbox``; the network namespace holds only loopback; and
+    the seccomp filter must be ACTIVE (``unshare -U`` fails inside, and, as a control, works in a sandbox built without the filter)."""
     if not shutil.which("bwrap"):
         raise FarmError("bwrap is not installed: refusing to compile untrusted sources without a filesystem sandbox")
     with tempfile.TemporaryDirectory(prefix="farm_probe_") as d:
         indir, outdir = Path(d) / "in", Path(d) / "out"
         indir.mkdir()
         outdir.mkdir()
-        probes = " && ".join([f"test ! -e {p}" for p in FORBIDDEN_IN_SANDBOX] + ["test ! -e /proc/self", 'test "$(hostname)" = sandbox'])
-        argv = sandbox_prefix(10, 1 << 30, indir, outdir, rust_sysroot) + ["sh", "-c", probes]
+        probes = " && ".join([f"test ! -e {p}" for p in FORBIDDEN_IN_SANDBOX]
+                             + [f'test -z "$(ls -A {p} 2>/dev/null)"' for p in EMPTY_IN_SANDBOX]
+                             + ["test ! -e /proc/self", 'test "$(hostname)" = sandbox',
+                                "command -v unshare >/dev/null", "! unshare -U true 2>/dev/null"])
+        fd = _seccomp_memfd()
+        try:
+            rc, _o, err = _spawn(sandbox_prefix(10, 1 << 30, indir, outdir, rust_sysroot, fd) + ["sh", "-c", probes], None, 30, (fd,))
+            if rc != 0:
+                raise FarmError("sandbox probe failed (bwrap unusable, a host path is visible, /usr/lib/wsl is not empty, /proc is present, "
+                                f"the hostname leaks, or the seccomp filter is not active): rc={rc} {err.decode('utf-8', 'replace').strip()[:300]}")
+        except OSError as exc:
+            raise FarmError(f"cannot run bwrap: {exc}") from exc
+        finally:
+            os.close(fd)
+        # control: without the filter the same unshare must work, otherwise the check above proves nothing
+        rc, _o, err = _spawn(sandbox_prefix(10, 1 << 30, indir, outdir, rust_sysroot) + ["unshare", "-U", "true"], None, 30)
+        if rc != 0:
+            raise FarmError("cannot verify the seccomp filter: `unshare -U` also fails in a sandbox built without it "
+                            f"({err.decode('utf-8', 'replace').strip()[:200]})")
         # The network probe needs /proc/net/dev, so it gets a throwaway sandbox WITH /proc; no unit ever runs there.
         net = sandbox_prefix(10, 1 << 30, indir, outdir, rust_sysroot)
         net[net.index("--dev"):net.index("--dev")] = ["--proc", "/proc"]
-        net += ["cat", "/proc/net/dev"]
-        try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
-                raise FarmError(f"sandbox probe failed (bwrap unusable, a host path is visible, /proc is present or the hostname leaks): "
-                                f"rc={r.returncode} {r.stderr.strip()[:300]}")
-            r = subprocess.run(net, capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise FarmError(f"cannot run bwrap: {exc}") from exc
-        if r.returncode != 0:
-            raise FarmError(f"sandbox probe failed (network probe): rc={r.returncode} {r.stderr.strip()[:300]}")
-        ifaces = [ln.split(":")[0].strip() for ln in r.stdout.splitlines()[2:] if ":" in ln]
+        rc, out, err = _spawn(net + ["cat", "/proc/net/dev"], None, 30)
+        if rc != 0:
+            raise FarmError(f"sandbox probe failed (network probe): rc={rc} {err.decode('utf-8', 'replace').strip()[:300]}")
+        ifaces = [ln.split(":")[0].strip() for ln in out.decode("utf-8", "replace").splitlines()[2:] if ":" in ln]
         if any(i != "lo" for i in ifaces):
             raise FarmError(f"network namespace is not isolated, interfaces: {ifaces}")
 
@@ -144,17 +228,22 @@ def rustc_is_nightly(sysroot: str) -> bool:
 
 def run(cmd: list[str], indir: Path, outdir: Path, lang: str, rust_sysroot: Optional[str] = None,
         stdin: Optional[str] = None) -> tuple[int, str, str, float]:
-    """-> (returncode, stdout, stderr, seconds); 124 on timeout, 127 when the sandbox itself could not start."""
+    """-> (returncode, stdout, stderr, seconds); 124 on timeout, 125 when killed for output volume, 127 when the sandbox could not
+    start. stdout and stderr are capped at STDERR_CAP bytes each."""
     lim = LIMITS[lang]
     t0 = time.monotonic()
-    argv = sandbox_prefix(lim["timeout"], lim["as_bytes"], indir, outdir, rust_sysroot) + cmd
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", input=stdin, timeout=lim["timeout"] + 15)
-        return r.returncode, r.stdout, r.stderr[:20000], time.monotonic() - t0
-    except subprocess.TimeoutExpired:
-        return 124, "", "timeout", time.monotonic() - t0
+        fd = _seccomp_memfd()
+    except OSError as exc:
+        return 127, "", f"seccomp filter unavailable: {exc}", time.monotonic() - t0
+    try:
+        argv = sandbox_prefix(lim["timeout"], lim["as_bytes"], indir, outdir, rust_sysroot, fd) + cmd
+        rc, out, err = _spawn(argv, stdin, lim["timeout"] + 15, (fd,))
+        return rc, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), time.monotonic() - t0
     except OSError as exc:
         return 127, "", f"sandbox launch failed: {exc}", time.monotonic() - t0
+    finally:
+        os.close(fd)
 
 
 def c_cmd(compiler: str, arch: str, lang: str, opt: str, name: str, out: Optional[str], mode: str) -> list[str]:
@@ -168,6 +257,7 @@ def c_cmd(compiler: str, arch: str, lang: str, opt: str, name: str, out: Optiona
         cmd += ["-fno-exceptions", "-fno-rtti"]
     cmd += ["-nostdinc", "-isystem", SANDBOX_STUBS, f"-{opt}", "-fno-asynchronous-unwind-tables", "-fno-stack-protector", "-fno-ident",
             f"-ffile-prefix-map={SANDBOX_IN}=.", "-fdiagnostics-color=never"]
+    cmd.append("-fmax-errors=20" if compiler == "gcc" else "-ferror-limit=20")  # (-w is not used: it also silences -Werror=<warning>)
     if lang == "c":
         cmd += C_STRICT
     if arch == "x86_64":
@@ -248,11 +338,14 @@ def process_unit(u: dict[str, Any], rust_sysroot: Optional[str], legacy: bool, t
             rc, _so, err, secs = run(cmd, indir, outdir, lang, rs)
             out = outdir / outname
             v: dict[str, Any] = {"arch": arch, "compiler": comp, "opt": opt, "ok": rc == 0 and out.is_file(), "rc": rc, "secs": round(secs, 3)}
+            if v["ok"] and out.stat().st_size > MAX_ASM_BYTES:
+                v["ok"], v["stderr"] = False, f"assembly larger than {MAX_ASM_BYTES} bytes, skipped"
+                out.unlink()
             if v["ok"]:
                 v["asm"] = out.read_text(encoding="utf-8", errors="replace")
                 v["demangle"] = _demangle(v["asm"], indir, outdir) if lang == "cpp" else {}
                 out.unlink()
-            else:
+            elif "stderr" not in v:
                 v["stderr"] = noise.clean_diagnostic(err)
             res["variants"].append(v)
             if arch == "x86_64" and opt == "O0":
@@ -293,27 +386,57 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--in", dest="inp", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--workers", type=int, default=1, help="parallel units (default 1; capped by --max-total-as-gib)")
+    ap.add_argument("--max-total-as-gib", type=int, default=MAX_TOTAL_AS >> 30,
+                    help="workers x the largest per-process address-space cap must fit this; raise it on a big VM (default 12)")
+    ap.add_argument("--memory-max", default=None, help="e.g. 8G: re-exec under `systemd-run --user --scope -p MemoryMax=...` "
+                                                      "when available (fails open with a warning)")
     ap.add_argument("--max-mutations", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
+    if a.memory_max and not os.environ.get("FARM_IN_SCOPE"):
+        if shutil.which("systemd-run"):
+            probe = subprocess.run(["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={a.memory_max}", "true"],
+                                   capture_output=True, timeout=30)
+            if probe.returncode == 0:
+                os.environ["FARM_IN_SCOPE"] = "1"
+                os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={a.memory_max}",
+                                          sys.executable, *sys.argv])
+        print("WARNING: --memory-max requested but systemd-run --user --scope is unavailable; continuing without a cgroup cap "
+              "(per-process RLIMIT_AS caps still apply)", file=sys.stderr)
     sysroot = rustc_sysroot()
     check_isolation(sysroot)
     tools = {"gcc": bool(tool_path("gcc")), "clang": bool(tool_path("clang"))}
     legacy = bool(sysroot) and rustc_is_nightly(sysroot)  # once per run
-    workers = max_workers(a.workers)
+    workers = max_workers(a.workers, a.max_total_as_gib << 30)
     print(json.dumps({"tools": tools, "rust_sysroot": bool(sysroot), "legacy_mangling": legacy, "workers": workers,
                       "isolation": "bwrap --unshare-all, ro /usr /stubs /in, rw /out, no /home /mnt /run"}), file=sys.stderr)
     rows = [json.loads(ln) for ln in a.inp.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if any(r["lang"] == "rust" for r in rows) and not sysroot:
         raise FarmError("rust units given but no rustc found")
     a.out.parent.mkdir(parents=True, exist_ok=True)
+    # Bounded in flight (2 x workers) and each result is written as it completes: memory does not grow with the unit count.
+    done_n = 0
+    pending: set[cf.Future] = set()
+    it = iter(rows)
     with cf.ThreadPoolExecutor(max_workers=workers) as ex, open(a.out, "w", encoding="utf-8") as fh:
-        futs = [ex.submit(_safe_process, r, sysroot, legacy, tools, a.max_mutations, a.seed) for r in rows]
-        for i, f in enumerate(futs, 1):
-            fh.write(json.dumps(f.result(), ensure_ascii=False) + "\n")
-            if i % 10 == 0:
-                print(f"{i}/{len(rows)}", file=sys.stderr)
+        def top_up() -> None:
+            while len(pending) < 2 * workers:
+                r = next(it, None)
+                if r is None:
+                    return
+                pending.add(ex.submit(_safe_process, r, sysroot, legacy, tools, a.max_mutations, a.seed))
+        top_up()
+        while pending:
+            finished, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
+            for f in finished:
+                pending.discard(f)
+                fh.write(json.dumps(f.result(), ensure_ascii=False) + "\n")
+                fh.flush()
+                done_n += 1
+                if done_n % 10 == 0:
+                    print(f"{done_n}/{len(rows)}", file=sys.stderr)
+            top_up()
     return 0
 
 

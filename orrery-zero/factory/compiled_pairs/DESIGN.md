@@ -198,12 +198,25 @@ faked bwrap):
    the remedy is fewer workers, not a bigger cap (not yet observed either way).
 7. **One unit never aborts the farm**: every unit, including its `c++filt` call, runs inside `try/except`; a failure becomes a
    `farm_error:<Type>` rejection for that unit.
-8. **Production container** (not built): the same flags expressed as `docker run --network none --read-only --cap-drop ALL
-   --security-opt no-new-privileges --pids-limit --memory --cpus`, a non-root uid, source mounted read-only, tmpfs for `/tmp`, a
-   VM with no service-account scopes beyond reading the input prefix and writing the output prefix, and an egress deny rule.
-   Credentials never enter the sandbox; the input is a JSONL of source text only.
+8. **Production sandbox** (not built as an image): the SAME bubblewrap sandbox on the Debian VM, not docker (docker would put
+   `/etc` and `/proc` back). `farm.py` is run on the VM as an unprivileged user with `bwrap`, `python3`, the compilers and
+   `systemd` installed from the base image; the `check_isolation` gate (no host dirs, empty `/usr/lib/wsl`, no `/proc`, hostname
+   `sandbox`, loopback only, seccomp active) must pass at start or the run aborts. The VM has no service-account scopes beyond
+   reading the input prefix and writing the output prefix, plus an egress deny rule. Credentials never enter the sandbox; the
+   input is a JSONL of source text only. The VM needs unprivileged user namespaces enabled (Debian 12 default: `kernel.unprivileged_userns_clone=1`; verify at
+   start-up, the gate reports it).
+9. **Seccomp** (`bpf_filter.py`, pure Python classic BPF handed to `bwrap --seccomp`): denies `bpf`, `userfaultfd`, `keyctl`,
+   `add_key`, `request_key`, `perf_event_open`, `io_uring_*`, `ptrace`, `mount`, `umount2`, `pivot_root`, `unshare`, `setns`,
+   `chroot`, `kexec_*`, `reboot`, `swapon/off`, the new mount API, `clone` with any `CLONE_NEW*` flag, and `clone3` (ENOSYS, libc
+   falls back to `clone`); a foreign architecture is killed. No libseccomp dependency. `check_isolation` proves it is live:
+   `unshare -U true` fails inside the filtered sandbox and succeeds in a control sandbox without it.
+10. **Bounded output and memory**: compiler stdout/stderr are read through bounded buffers (256 KiB kept, a process printing more
+   than 64 MiB is killed), `-fmax-errors=20` / `-ferror-limit=20`, assembly over 4 MB is skipped, at most `2 x workers` units are in
+   flight and each result is written as it completes, `SOURCE_DATE_EPOCH=0`, and `__DATE__`/`__TIME__`/`__TIMESTAMP__` are rejected.
+   `-w` is deliberately NOT passed: it would also silence the `-Werror=` diagnostics that `C_STRICT` relies on. Optional
+   `--memory-max 8G` re-executes under `systemd-run --user --scope -p MemoryMax=` and warns when that is unavailable.
 
-What is still missing: a seccomp profile and a measurement that the sandbox works on the target host (Ubuntu 24.04 can restrict
+What is still missing: a measurement that the sandbox and seccomp filter work on the target host (Ubuntu 24.04 can restrict
 unprivileged user namespaces through AppArmor; bwrap then needs a profile or a sysctl change).
 
 ## 7. Decontamination
@@ -313,8 +326,8 @@ spot may draw on regular quota (`gcp_full_gate.md` says unverified); plan on-dem
 
 *Machine*: one `n2-standard-16` (16 vCPU, 64 GB) at about $0.78/h on-demand (the figure `ops/gcp/README.md` uses, itself marked
 UNVERIFIED), a 200 GB `pd-balanced` disk, the farm image (gcc, clang, `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross`, rustc with
-both targets, binutils) pulled from Artifact Registry or built on the VM. Each compiler process is memory-capped (2 to 8 GiB); 14 workers
-fit 64 GB.
+both targets, binutils) pulled from Artifact Registry or built on the VM. Each compiler process is address-space capped (C 2, C++ 3, Rust 4 GiB), and `farm.py` limits workers x 4 GiB to
+`--max-total-as-gib` (default 12, so 3 workers). On the 64 GB VM pass `--max-total-as-gib 56 --workers 14`; the default local run uses 1 worker.
 
 *Compile time*: measured on this machine, small files: C 0.06 s per compile (99 compiles, 5.9 s summed), Rust 0.07 s (60 compiles,
 4.0 s summed). Planning values with a 2.5x margin for 4x larger files and hyperthreads: C 0.15 s, Rust 0.5 s.

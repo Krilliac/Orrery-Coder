@@ -21,12 +21,15 @@ _WS = r"[ \t\f\v]"
 # A directive line: optional blanks, `#` (or its digraph `%:`), optional blanks, then the directive name and the rest of the line.
 _INCLUDE = re.compile(r"^" + _WS + r"*(?:#|%:)" + _WS + r"*(\w*)(.*)$", re.M)
 _ALLOWED_DIRECTIVES = frozenset({"include", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "pragma", "error",
-                                 "warning", "line"})
+                                 "warning"})  # `line` is NOT allowed: `#line 1 "../x.h"` makes gcc echo that file's text into caret diagnostics
 
 
 # Strictest-simple rules (yield is not a goal here): no C++ raw string literals at all, and no line continuation inside a directive.
 _RAW_STRING = re.compile(r'(?<![A-Za-z0-9_])(?:u8|u|U|L)?R"')
 _DIRECTIVE_SPLICE = re.compile(r"^" + _WS + r"*(?:#|%:)[^\n]*\\[ \t\f\v]*\n", re.M)
+
+
+_PRAGMA_OK = re.compile(r"^" + _WS + r"*(?:once|pack|STDC|GCC" + _WS + r"+diagnostic|clang" + _WS + r"+diagnostic)\b")
 
 
 def normalize_newlines(text: str) -> str:
@@ -40,10 +43,12 @@ def _directive_kind_problem(kind: str, rest: str) -> Optional[str]:
         return None if not rest.strip() else "directive_unknown"  # `#` followed by anything else is not a directive we know
     if kind not in _ALLOWED_DIRECTIVES:
         return f"directive_{kind}"
+    if kind == "pragma" and not _PRAGMA_OK.match(rest):
+        return "pragma_not_allowed"  # GCC dependency, GCC poison, clang __debug, include_alias, comment, weak ... all rejected
     return None
-_ANGLE = re.compile(r"^\s*<([^>]+)>\s*$")
-_C_BANNED = re.compile(r"\b(asm|__asm__|__asm|_Pragma|__has_include|__has_include_next|__has_embed|__has_c_attribute)\b|\.incbin"
-                       r"|#[ \t]*pragma[ \t]+(?:comment|weak|GCC[ \t]+dependency|include_alias)\b")
+_ANGLE = re.compile(r"^" + _WS + r"*<([^>]+)>" + _WS + r"*$")
+_C_BANNED = re.compile(r"\b(asm|__asm__|__asm|_Pragma|__has_include|__has_include_next|__has_embed|__has_c_attribute"
+                       r"|__DATE__|__TIME__|__TIMESTAMP__)\b|\.incbin")
 _FUNC = re.compile(r"\)\s*\{")
 # Trigraphs are NOT mapped: gcc and clang in gnu modes ignore them, so mapping them would make the filter read a different file than
 # the compiler. Any `??` + one of `=/'()!<>-` rejects the unit instead.

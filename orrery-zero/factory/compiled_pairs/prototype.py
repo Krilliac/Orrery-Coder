@@ -161,7 +161,7 @@ def wsl_path(p: Path) -> str:
     return "/mnt/" + drive + "/" + "/".join(p.parts[1:]).replace("\\", "/")
 
 
-def run_farm(units_path: Path, results_path: Path, workers: int = 3, timeout: int = 3000) -> None:
+def run_farm(units_path: Path, results_path: Path, workers: int = 1, timeout: int = 3000) -> None:
     cmd = ["wsl", *(["-d", WSL_DISTRO] if WSL_DISTRO else []), "--", "python3", wsl_path(HERE / "farm.py"), "--in", wsl_path(units_path), "--out",
            wsl_path(results_path), "--workers", str(workers)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")
@@ -212,7 +212,7 @@ def _pick(vs: list[dict[str, str]], *want: tuple[str, str, str]) -> list[dict[st
     return [idx[w] for w in want if w in idx]
 
 
-def build_documents(results: list[dict[str, Any]], count_tokens: Callable[[str], int], seed: int = 0) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def build_documents(results: Iterable[dict[str, Any]], count_tokens: Callable[[str], int], seed: int = 0) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     out: list[dict[str, Any]] = []
     st: dict[str, Any] = {"asm_dups_dropped": 0, "pair_docs_over_budget": 0, "fix_docs_over_budget": 0, "fix_dup": 0, "fix_not_error": 0,
                           "fix_too_many_errors": 0, "mutation_candidates": Counter(), "mutation_validated": Counter(),
@@ -286,7 +286,7 @@ def build_documents(results: list[dict[str, Any]], count_tokens: Callable[[str],
     return out, st
 
 
-def summarize(results: list[dict[str, Any]], documents: list[dict[str, Any]], dstats: dict[str, Any], sel: dict[str, Any]) -> dict[str, Any]:
+def summarize(results: Iterable[dict[str, Any]], documents: list[dict[str, Any]], dstats: dict[str, Any], sel: dict[str, Any]) -> dict[str, Any]:
     comp = Counter()
     per_unit = Counter()
     attempts = Counter()
@@ -343,7 +343,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--n-cpp", type=int, default=10)
     ap.add_argument("--n-rust", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--skip-farm", action="store_true", help="reuse an existing results.jsonl")
     a = ap.parse_args(argv)
     if a.n_c + a.n_cpp > 50 or a.n_rust > 20:
@@ -362,11 +362,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not a.skip_farm:
         run_farm(units_path, results_path, a.workers)
     text_by_id = {u["id"]: u["text"] for u in sel_units}
-    results = list(read_rows(results_path))
-    for r in results:
-        r["_text"] = text_by_id[r["id"]]
+
+    def stream_results() -> Iterable[dict[str, Any]]:
+        """results.jsonl one row at a time (it holds every variant's assembly): read twice, never held whole."""
+        for r in read_rows(results_path):
+            r["_text"] = text_by_id[r["id"]]
+            yield r
     count = make_token_counter(a.tokenizer)
-    documents, dstats = build_documents(results, count, a.seed)
+    documents, dstats = build_documents(stream_results(), count, a.seed)
     # the same blocked_hits proof the other families carry: every emitted document, re-checked as a whole. A document that hits
     # (generated assembly can: a run of `.zero`/`.long` lines matched an eval 13-gram) is DROPPED, then the proof is recomputed.
     kept = [d for d in documents if not decon_hit("".join(s["text"] for s in d["segments"]), index)]
@@ -376,7 +379,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     with open(a.scratch / "documents.jsonl", "w", encoding="utf-8") as fh:
         for d in documents:
             fh.write(json.dumps(d, ensure_ascii=False) + "\n")
-    rep = summarize(results, documents, dstats, sel)
+    rep = summarize(stream_results(), documents, dstats, sel)
     rep["blocked_hits"] = blocked
     rep["examples"] = pick_examples(documents)
     (a.scratch / "report.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")

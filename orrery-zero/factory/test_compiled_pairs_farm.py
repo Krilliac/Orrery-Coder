@@ -50,22 +50,87 @@ def test_check_isolation_fails_closed_without_bwrap(monkeypatch):
         F.check_isolation()
 
 
-def test_check_isolation_fails_when_a_probe_finds_a_host_path_or_a_nic(monkeypatch):
+def _fake_isolation(monkeypatch, replies):
+    """replies: successive (rc, stdout, stderr) answers of _spawn: [filtered probe, unfiltered control, network probe]."""
     monkeypatch.setattr(F.shutil, "which", lambda name: "/usr/bin/bwrap")
+    monkeypatch.setattr(F, "_seccomp_memfd", lambda: os.open(os.devnull, os.O_RDONLY))
+    it = iter(replies)
+    monkeypatch.setattr(F, "_spawn", lambda argv, stdin, timeout, pass_fds=(): next(it))
 
-    class R:
-        def __init__(self, rc, out="", err=""):
-            self.returncode, self.stdout, self.stderr = rc, out, err
 
-    monkeypatch.setattr(F.subprocess, "run", lambda *a, **k: R(1, "", "test failed"))
+NET_OK = b"Inter-|\n face |\n    lo: 0\n"
+
+
+def test_check_isolation_fails_when_a_probe_finds_a_host_path_or_a_nic(monkeypatch):
+    _fake_isolation(monkeypatch, [(1, b"", b"test failed")])
     with pytest.raises(F.FarmError, match="probe failed"):
         F.check_isolation()
-    nic = "Inter-|\n face |\n    lo: 0\n  eth0: 5\n"
-    monkeypatch.setattr(F.subprocess, "run", lambda *a, **k: R(0, nic))
+    _fake_isolation(monkeypatch, [(0, b"", b""), (0, b"", b""), (0, b"Inter-|\n face |\n    lo: 0\n  eth0: 5\n", b"")])
     with pytest.raises(F.FarmError, match="not isolated"):
         F.check_isolation()
-    monkeypatch.setattr(F.subprocess, "run", lambda *a, **k: R(0, "Inter-|\n face |\n    lo: 0\n"))
+    _fake_isolation(monkeypatch, [(0, b"", b""), (0, b"", b""), (0, NET_OK, b"")])
     F.check_isolation()  # a clean probe passes
+
+
+def test_check_isolation_requires_the_seccomp_control_to_work_without_the_filter(monkeypatch):
+    # filtered probe passes, but the unfiltered control also fails: the check proves nothing, so it must refuse
+    _fake_isolation(monkeypatch, [(0, b"", b""), (1, b"", b"unshare: denied")])
+    with pytest.raises(F.FarmError, match="cannot verify the seccomp filter"):
+        F.check_isolation()
+
+
+def test_isolation_probe_asserts_unshare_fails_wsl_dir_empty_and_filter_is_passed():
+    assert "/usr/lib/wsl" in F.EMPTY_IN_SANDBOX
+    argv = F.sandbox_prefix(20, 2 << 30, Path("/host/in"), Path("/host/out"), None, 7)
+    assert argv[argv.index("--seccomp") + 1] == "7"
+    assert "--seccomp" not in _argv()
+
+
+def test_sandbox_sets_source_date_epoch_and_masks_usr_lib_wsl(monkeypatch):
+    monkeypatch.setattr(F, "_wsl_dir_present", lambda: True)
+    argv = _argv()
+    i = argv.index("SOURCE_DATE_EPOCH")
+    assert argv[i + 1] == "0"
+    assert argv.index("--tmpfs") < len(argv) and argv[argv.index("/usr/lib/wsl") - 1] == "--tmpfs"
+    assert argv.index("/usr/lib/wsl") > argv.index("/usr")  # tmpfs goes after the /usr bind
+    monkeypatch.setattr(F, "_wsl_dir_present", lambda: False)
+    assert "/usr/lib/wsl" not in _argv()
+
+
+def test_asm_compiles_cap_the_error_count():
+    gcc = F.c_cmd("gcc", "x86_64", "c", "O2", "a.c", "o.s", "asm")
+    clang = F.c_cmd("clang", "x86_64", "c", "O2", "a.c", "o.s", "asm")
+    assert "-fmax-errors=20" in gcc and "-ferror-limit=20" in clang
+
+
+def test_max_workers_cap_is_configurable():
+    assert F.max_workers(14) == 3
+    assert F.max_workers(14, 56 << 30) == 14
+    assert F.max_workers(0) == 1
+
+
+def test_bpf_filter_denies_namespace_and_attack_surface_syscalls_and_allows_ordinary_ones():
+    from compiled_pairs import bpf_filter as B
+    for arch, nums in B.SYSCALLS.items():
+        prog = B.build_filter(arch)
+        assert len(prog) % 8 == 0
+        for name in ("unshare", "setns", "mount", "umount2", "pivot_root", "ptrace", "bpf", "userfaultfd", "keyctl", "add_key",
+                     "request_key", "perf_event_open", "io_uring_setup", "io_uring_enter", "io_uring_register"):
+            assert B.simulate(prog, arch, nums[name]) == B.RET_ERRNO | B.EPERM, (arch, name)
+        assert B.simulate(prog, arch, nums["clone"], (0x11,)) == B.RET_ALLOW          # fork-style clone
+        assert B.simulate(prog, arch, nums["clone"], (0x10000000,)) == B.RET_ERRNO | B.EPERM   # CLONE_NEWUSER
+        assert B.simulate(prog, arch, nums["clone"], (0x00020000,)) == B.RET_ERRNO | B.EPERM   # CLONE_NEWNS
+        assert B.simulate(prog, arch, nums["clone3"]) == B.RET_ERRNO | B.ENOSYS
+        assert B.simulate(prog, arch, 0) == B.RET_ALLOW and B.simulate(prog, arch, 1) == B.RET_ALLOW
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="farm runs on Linux (selectors on pipes)")
+def test_spawn_caps_captured_stderr_and_kills_an_output_bomb():
+    py = sys.executable
+    rc, out, err = F._spawn([py, "-c", "import sys; sys.stderr.write('e'*1000000)"], None, 30)
+    assert rc == 0 and len(err) == F.STDERR_CAP
+    rc, out, err = F._spawn([py, "-c", "import sys\nwhile True: sys.stderr.write('e'*65536)"], None, 60)
+    assert rc == 125 and len(err) <= F.STDERR_CAP
 
 
 def test_probe_command_lists_wsl_interop_and_windows_drive_locations():

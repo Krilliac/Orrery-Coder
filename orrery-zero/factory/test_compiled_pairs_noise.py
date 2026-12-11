@@ -144,3 +144,9 @@ def test_cleaned_assembly_keeps_no_sandbox_path_after_scrubbed_file_directive():
 
 def test_backtick_before_a_path_is_scrubbed():
     assert noise.clean_diagnostic("note: see `/home/u/proj/src/lib.rs` for details") == "note: see `lib.rs` for details"
+
+
+def test_clean_diagnostic_scrubs_relative_parent_paths():
+    out = noise.clean_diagnostic("x.c:1:1: error: in file included from ../stubs/stdio.h:3:4 and ./../../etc/passwd:1: note")
+    assert "../" not in out and "./" not in out
+    assert "stdio.h:3:4" in out

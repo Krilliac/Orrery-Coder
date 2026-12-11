@@ -266,6 +266,8 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # start (line start, whitespace, quote, bracket, `=` or `:`), so a division such as `a / b / c` is left alone.
 _COMP = r"[\w.+@~-](?:[\w .+@~-]*[\w.+@~-])?"
 _ABS_PATH = re.compile(r"(?:(?<=\s)|(?<=['\"`(\[=:])|^)(?:[A-Za-z]:[\\/]|/|~[\\/])(?:" + _COMP + r"[\\/])+(?=" + _COMP + r")", re.M)
+# Relative paths that climb out of the unit directory (`../stubs/stdio.h`, `./../x`): the prefix goes, the basename stays.
+_REL_PATH = re.compile(r"(?<![\w.])(?:\.{1,2}[\\/])+(?:[\w.+@~-]+[\\/])*(?=[\w.+@~-])")
 _HOME_DIRS = re.compile(r"(?:~|\$HOME)[\\/]\.(?:rustup|cargo)\b[\w/\\.-]*")
 
 
@@ -277,6 +279,7 @@ def clean_diagnostic(stderr: str, *, max_lines: int = 40, max_chars: int = 4000)
     The diagnostic text itself (message, caret lines, notes, error codes) is untouched."""
     text = _ANSI.sub("", stderr.replace("\r\n", "\n"))
     text = _HOME_DIRS.sub("", text)
+    text = _REL_PATH.sub("", text)
     text = _ABS_PATH.sub("", text)  # `/in/a.c` -> `a.c`; `/opt/rust/lib/x.rs` -> `x.rs`; `C:\\u\\p q\\a.c` -> `a.c`
     lines = [ln.rstrip() for ln in text.split("\n")]
     while lines and not lines[-1]:
