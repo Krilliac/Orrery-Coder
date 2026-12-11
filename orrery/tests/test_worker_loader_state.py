@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import socket
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -164,3 +167,130 @@ def test_atomic_write_keeps_old_file_on_failure(shard: Path, tmp_path: Path, mon
     monkeypatch.setattr(a, "state_dict", lambda: (_ for _ in ()).throw(RuntimeError("x")))
     assert not T._worker_loader_write_state(state, a, 3, base_seq_len=SEQ, base_batch_size=2)
     assert state.read_bytes() == before
+
+
+# --- wiring through train_lm.main (coordinator + worker loopback, two launches) ---------------------------------------
+from orrery.tests.test_asymmetric_diloco import _MICRO_PRESET, _make_mini_env, _tiny_train_argv  # noqa: E402
+
+
+def _launch_pair(tmp_path: Path, tag: str, data_coord, data_worker, tok_dir, key_file, state: Path, coord_state: Path) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    coord_argv = _tiny_train_argv(
+        data_coord, tok_dir, tmp_path / f"c_{tag}",
+        "--steps", "4", "--world-size", "2", "--worker-rank", "0", "--worker-weights", "1.0,0.5",
+        "--diloco-role", "coordinator", "--diloco-host", "127.0.0.1", "--diloco-port", str(port),
+        "--diloco-allowed-peer", "127.0.0.1", "--diloco-secret-file", str(key_file),
+        "--diloco-streams", "2", "--diloco-sync-timeout", "15.0", "--diloco-wait-for-worker", "15.0",
+        "--sync-every", "2", "--save-state-every", "0", "--worker-loader-state", str(coord_state),
+    )
+    worker_argv = _tiny_train_argv(
+        data_worker, tok_dir, tmp_path / f"w_{tag}",
+        "--steps", "2", "--world-size", "2", "--worker-rank", "1", "--worker-weights", "1.0,0.5",
+        "--diloco-role", "worker", "--worker-id", "node1-test",
+        "--diloco-host", "127.0.0.1", "--diloco-port", str(port),
+        "--diloco-secret-file", str(key_file), "--diloco-streams", "2",
+        "--diloco-sync-timeout", "15.0", "--sync-every", "2", "--save-state-every", "0",
+        "--worker-loader-state", str(state),
+    )
+    errs: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            T.main(worker_argv)
+        except BaseException as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    wt = threading.Thread(target=run)
+    wt.start()
+    T.main(coord_argv)
+    wt.join(timeout=60)
+    assert not wt.is_alive()
+    assert not errs, errs
+
+
+def test_worker_cursor_survives_relaunch_through_main(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setitem(T.PRESETS, "tiny", dict(_MICRO_PRESET))
+    data_coord, tok_dir = _make_mini_env(tmp_path, "c", n_tokens=8192)
+    data_worker, _ = _make_mini_env(tmp_path, "w", n_tokens=8192)
+    key_file = tmp_path / "pp.key"
+    key_file.write_bytes(secrets.token_bytes(32))
+    state = tmp_path / "wstate.json"
+    coord_state = tmp_path / "cstate.json"
+
+    _launch_pair(tmp_path, "1", data_coord, data_worker, tok_dir, key_file, state, coord_state)
+    out1 = capsys.readouterr().out
+    assert "WORKER_LOADER_FRESH" in out1
+    assert state.exists(), "the worker did not write its cursor"
+    assert not coord_state.exists(), "the coordinator wrote a worker cursor"
+    assert "only apply to --diloco-role worker" in out1  # the coordinator was told the flag is ignored
+    s1 = json.loads(state.read_text(encoding="utf-8"))
+    assert s1["loader"]["cursor"] == 2 * 2 * 16
+
+    _launch_pair(tmp_path, "2", data_coord, data_worker, tok_dir, key_file, state, coord_state)
+    out2 = capsys.readouterr().out
+    assert "WORKER_LOADER_RESUMED cursor=64" in out2
+    s2 = json.loads(state.read_text(encoding="utf-8"))
+    assert s2["loader"]["cursor"] == 128
+    assert not coord_state.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_rejected_state_is_kept_and_signal_is_not_swallowed(shard: Path, tmp_path: Path) -> None:
+    state = tmp_path / "w.json"
+    a = _loader(shard)
+    _take(a, 3)
+    T._worker_loader_write_state(state, a, 1, base_seq_len=SEQ, base_batch_size=2)
+    original = state.read_bytes()
+    b = _loader(shard, epoch_seed=7)
+    assert _restore(state, 0, b).startswith("WORKER_LOADER_FRESH")
+    assert (tmp_path / "w.json.rejected").read_bytes() == original
+    a.state_dict = lambda: (_ for _ in ()).throw(T._GracefulTermSignal(15))  # type: ignore[method-assign]
+    with pytest.raises(T._GracefulTermSignal):
+        T._worker_loader_write_state(state, a, 2, base_seq_len=SEQ, base_batch_size=2)
+    assert state.read_bytes() == original
+
+
+# --- doc_shuffle (the Node1 configuration) ------------------------------------------------------------------------------
+def _ds_shard(tmp_path: Path) -> Path:
+    rng = np.random.default_rng(0)
+    toks = rng.integers(20, 30000, size=20000).astype(np.uint16)
+    pos = np.cumsum(rng.integers(5, 60, size=2000))
+    toks[pos[pos < 20000]] = 1
+    p = tmp_path / "ds_train_000.bin"
+    toks.tofile(p)
+    return p
+
+
+def _ds_loader(p: Path, **kw) -> PinnedShardLoader:
+    return PinnedShardLoader(
+        [p], seq_len=SEQ, batch_size=2, worker_rank=1, world_size=2, pin_memory=False,
+        worker_weights=(0.7, 0.3), doc_shuffle=True, **kw,
+    )
+
+
+@pytest.mark.parametrize("pre", [5, 3])
+def test_doc_shuffle_restore_across_epoch_wrap(tmp_path: Path, pre: int) -> None:
+    p = _ds_shard(tmp_path)
+    st = tmp_path / "s.json"
+    a = _ds_loader(p, allow_epochs=True)
+    per_epoch = a.shard_len // (2 * SEQ)
+    _take(a, per_epoch + pre)
+    assert a.epoch == 1
+    assert T._worker_loader_write_state(st, a, 9, base_seq_len=SEQ, base_batch_size=2)
+    expected = _take(a, per_epoch + 4)  # runs through the next wrap
+    b = _ds_loader(p, allow_epochs=True)
+    assert _restore(st, 0, b).startswith("WORKER_LOADER_RESUMED")
+    assert _same(_take(b, per_epoch + 4), expected)
+
+
+def test_doc_shuffle_start_tokens_matches_sequential_read(tmp_path: Path) -> None:
+    p = _ds_shard(tmp_path)
+    a = _ds_loader(p, allow_epochs=True)
+    batches = a.shard_len // (2 * SEQ) + 7
+    _take(a, batches)
+    expected = _take(a, 5)
+    b = _ds_loader(p, allow_epochs=True)
+    _restore(None, batches * 2 * SEQ, b)
+    assert _same(_take(b, 5), expected)

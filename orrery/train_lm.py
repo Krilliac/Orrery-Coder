@@ -3226,7 +3226,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="DiLoCo worker only: when no valid --worker-loader-state was restored, start this many tokens into the "
         "worker's slice (rounded down to a whole --seq-len row; past the slice end it wraps into the next epoch, "
-        "which needs --allow-epochs).",
+        "which needs --allow-epochs). Without --worker-loader-state the offset is re-applied on every launch, so a "
+        "relaunch restarts at that offset rather than where the last launch stopped.",
     )
     parser.add_argument("--world-size", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1337)
@@ -4227,8 +4228,8 @@ def _worker_loader_write_state(path: Path, loader: Any, step: int, *, base_seq_l
                 tmp.unlink()
             except OSError:
                 pass
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, _GracefulTermSignal)):
+            raise  # a stop request that landed during the save must still stop the run
         return False
 
 
@@ -4310,6 +4311,11 @@ def _worker_loader_restore_or_skip(
                 return line
         except Exception as exc:  # noqa: BLE001 - a bad or stale state file must never crash the worker
             reason = f"saved state at {path} rejected ({type(exc).__name__}: {exc})"
+            try:
+                shutil.copy2(path, path.with_name(path.name + ".rejected"))  # the next save would overwrite it
+                reason += f"; kept a copy as {path.name}.rejected"
+            except OSError:
+                pass
             print(f"WARNING: worker loader state not restored: {reason}; starting from the fresh position.", flush=True)
     if start_tokens > 0:
         try:
@@ -5296,8 +5302,19 @@ def _main_body(
                     base_batch_size=int(args.batch_size),
                 )
             else:
+                print(
+                    "WARNING: --worker-loader-state / --worker-data-start-tokens are not supported with --data-families; "
+                    "the worker data cursor will NOT be saved or restored.",
+                    flush=True,
+                )
                 print("WORKER_LOADER_FRESH reason='worker loader state is not supported with --data-families'", flush=True)
                 worker_loader_state_path = None
+        elif getattr(args, "worker_loader_state", None) is not None or int(getattr(args, "worker_data_start_tokens", 0)) > 0:
+            print(
+                f"WARNING: --worker-loader-state / --worker-data-start-tokens only apply to --diloco-role worker "
+                f"(this run's role is {getattr(args, 'diloco_role', None)!r}); ignored.",
+                flush=True,
+            )
         print(
             f"Loaded pretokenized shards from {train_desc}, "
             f"rank={args.worker_rank}/{args.world_size} ({shard_loader.shard_len:,} train tok), "
@@ -7691,13 +7708,15 @@ def _main_body(
             diloco_coord.stop_transport()
         if diloco_worker is not None:
             diloco_worker.close()
-        if worker_loader_state_path is not None and shard_loader is not None and worker_loader_step > 0:
-            _worker_loader_write_state(
-                worker_loader_state_path, shard_loader, worker_loader_step,
-                base_seq_len=int(args.seq_len), base_batch_size=int(args.batch_size),
-            )
-        if shard_loader is not None:
-            shard_loader.close()
+        try:
+            if worker_loader_state_path is not None and shard_loader is not None and worker_loader_step > 0:
+                _worker_loader_write_state(
+                    worker_loader_state_path, shard_loader, worker_loader_step,
+                    base_seq_len=int(args.seq_len), base_batch_size=int(args.batch_size),
+                )
+        finally:
+            if shard_loader is not None:
+                shard_loader.close()
 
 
 if __name__ == "__main__":
