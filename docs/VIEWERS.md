@@ -968,6 +968,39 @@ runs its usual bounded burst (§2.13), or a held highlight under reduced motion.
 toast gives the reason: *Light Up Changes* is off, *Inter-Layer Circuits* are hidden, the snapshot has no
 earlier one loaded to compare with, or no circuit in the layer window or selection changed enough.
 
+### 2.15 Top bar fit
+
+The top bar never cuts a value off. The page measures the bar and, while something would overflow, steps
+through the states below in order and stops at the first one that fits. A wider window takes the steps
+back in reverse. Which state a window gets depends on what the bar holds (the number of buttons, the
+length of the strings), not on fixed widths; the widths below are for the local 2-GPU strings with the
+*Prompt* and *Training signals* buttons present.
+
+| Step | What changes | Seen at about |
+|---|---|---|
+| 0 | Nothing: the full bar | 1750 px and wider |
+| 1 | Smaller gaps and paddings; the architecture sub-line under the title goes | 1600-1700 px |
+| 2 | *Pulse / Sync Wave*, *Rescan* and *HUD* move under a **⋯ More** menu | 1366-1500 px |
+| 3 | The remaining buttons show their icon only. The label stays as the button's accessible name and the tooltip says what it does | 1100-1300 px |
+| 4 | The last pill loses its secondary part (GPU temperature; cloud tokens of the burst), and a **▾** button appears after the pills | below 1100 px, or with long strings |
+| 5 | The title is *ORRERY 1B* | |
+| 6-9 | Whole pills leave the bar, least important first: main GPU (or HF burst), DiLoCo (or HF cloud spend), committed tokens, loss / BPB. Step and tok/s stay. The button reads **+N ▾** | below about 1000 px |
+| 10 | Last resort: the title may end in an ellipsis | below about 500 px |
+
+- **⋯ More** is a menu button: Enter, Space, a click or ↓ open it on the first item (↑ on the last), ↑ ↓
+  Home End move inside it, Esc closes it and returns the focus to the button, Tab closes it and moves on.
+  Choosing an item runs it and closes the menu. The three buttons do not move in the page; in a wide bar
+  they are ordinary buttons.
+- **▾** opens a pop-up with all five stats, unshortened, each with its long form (the text of the pill's
+  tooltip); stats that are not in the bar are marked. It opens on hover, focus or click and closes on Esc,
+  on blur, or when the pointer leaves the bar. So every value is either in the bar or one hover away.
+- **Compact header** (Render Quality) keeps the bar at step 3 at every width; a narrow window still goes
+  further. The choice is stored in `localStorage` (`orrery.neuralMap.compactHeader`).
+- All of this is DOM work driven by one `ResizeObserver` on the bar and its button row, plus a check after
+  a telemetry poll whose strings changed length. It starts no timer and asks for no 3-D frame (§2.12): a
+  window resize draws the one frame it always drew, and a key press or click draws the page's usual one
+  frame for any input.
+
 ---
 
 ## 3. `relay_watch.py`

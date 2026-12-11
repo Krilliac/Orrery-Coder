@@ -165,6 +165,46 @@ def test_ambient_sliders_are_wired() -> None:
     assert "if (loop.sched === 'slow') return `≤${loop.slowFps} fps`;" in module
 
 
+def test_top_bar_fit_states_menu_and_popup_are_wired() -> None:
+    """The top bar never clips: fit states set by fitTopbar(), a More menu for the less-used actions, icon-only
+    buttons that keep their name, and a pop-up holding every stat in full (docs/VIEWERS.md §2.15)."""
+    html = _html()
+    module = _module(html)
+    pure = _script(html, '<script id="orrery-map-pure">')
+    bar = html[html.index('<header id="topbar"'):html.index("</header>")]
+    css = re.sub(r"/\*.*?\*/", "", html[html.index("<style>"):html.index("</style>")], flags=re.S)
+    # More menu: a menu button that names its menu, and the three less-used actions inside it
+    assert re.search(r'<button class="btn b-split" id="btn-more" title="[^"]+" aria-haspopup="menu" aria-expanded="false" '
+                     r'aria-controls="more-menu"><span class="b-ico">⋯</span><span class="b-lbl"> More</span></button>', bar)
+    menu = bar[bar.index('<div class="more-menu" id="more-menu">'):]
+    assert re.findall(r'<button class="btn[^"]*" id="([^"]+)"', menu) == ["btn-sync-wave", "btn-rescan", "btn-hud"]
+    for key in ("ArrowDown", "ArrowUp", "Home", "End", "Tab"):
+        assert f"e.key === '{key}'" in module, f"the More menu does not handle {key}"
+    assert "moreBtnEl.onclick = () => setMoreOpen(!moreIsOpen(), 'first');" in module
+    assert "moreMenuEl.setAttribute('role', 'menu');" in module and "b.setAttribute('role', 'menuitem'); b.tabIndex = -1;" in module
+    assert "setMoreOpen(false, moreWrapEl.contains(document.activeElement) ? 'button' : '');" in module, "Esc gives the focus back"
+    # icon-only: the label is split off by the tested pure helper and hidden from view only
+    assert "function splitBtnLabel(text) {" in pure and "function topbarFitState(level) {" in pure
+    assert "const parts = splitBtnLabel(b.textContent);" in module and "b.classList.add('b-split');" in module
+    assert re.search(r"#topbar\.fit-icons \.b-split \.b-lbl \{\s*position: absolute; width: 1px; height: 1px; overflow: hidden;", css)
+    # the states, as classes on the bar, each with a rule
+    assert "for (const k of ['tight', 'more', 'icons', 'short', 'brief', 'squeeze']) {" in module
+    for cls in ("fit-tight", "fit-more", "fit-icons", "fit-short", "fit-brief", "fit-squeeze"):
+        assert f"#topbar.{cls} " in css, f"no rule for {cls}"
+    assert re.findall(r'<div class="metric-pill" data-prio="(\d)">', bar) == ["3", "1", "2", "4", "5"]
+    # stats pop-up: opened by hover, focus and click, filled as text
+    assert 'id="btn-stats" aria-expanded="false" aria-controls="stat-pop"' in bar and 'id="stat-pop" role="group"' in bar
+    for wiring in ("statBtnEl.onclick = () => setStatPop(true);", "statBtnEl.addEventListener('mouseenter', () => setStatPop(true));",
+                   "statBtnEl.addEventListener('focus', () => setStatPop(true));", "statBtnEl.addEventListener('blur', () => setStatPop(false));"):
+        assert wiring in module, wiring
+    # measured, not polled: one ResizeObserver, and the old width breakpoints that hid pills are gone
+    assert module.count("new ResizeObserver(") == 1
+    assert not re.search(r"@media \((?:max|min)-width[^{]*\{[^@]*\.metric-pill", css)
+    assert 'id="chk-compact">Compact header</label>' in html
+    doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
+    assert "### 2.15 Top bar fit" in doc and "Compact header" in doc and "⋯ More" in doc
+
+
 def test_light_up_changes_controls_and_honesty() -> None:
     """"Light Up Changes": a toggle that is on by default, an intensity slider, and a legend that says where each
     light is measured from. The lights are finite: buffers allocated once, one uniform moves them."""

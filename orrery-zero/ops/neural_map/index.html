@@ -81,9 +81,10 @@
   .brand-title { font-weight: 700; font-size: 13px; letter-spacing: 0.06em; color: #f6f9ff; white-space: nowrap; }
   .brand-sub { font-size: 10px; color: var(--muted); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  /* Pills never shrink: their strings are kept short (full text in the title) and whole pills drop at the
-     breakpoints below, so a value is either fully visible or not shown at all. */
-  .metrics-strip { display: flex; align-items: center; gap: 2px; flex-wrap: nowrap; justify-content: center; flex: 1 1 0; min-width: 0; overflow: hidden; }
+  /* Pills never shrink, so a value is either fully visible or not in the bar at all. fitTopbar() measures the
+     bar and steps through the .fit-* states below until nothing overflows; a pill that leaves the bar stays
+     readable in #stat-pop. "safe center": if something is too wide for one moment, it overflows at the end only. */
+  .metrics-strip { display: flex; align-items: center; gap: 2px; flex-wrap: nowrap; justify-content: center; justify-content: safe center; flex: 1 1 0; min-width: 0; overflow: hidden; }
   .metric-pill {
     display: flex; flex-direction: column; gap: 1px; flex: 0 0 auto;
     padding: 2px 8px; border-left: 1px solid rgba(120, 175, 255, 0.14);
@@ -106,6 +107,58 @@
   .m-val.magenta { color: var(--magenta); }
 
   .top-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+  /* The less-used actions. In a wide bar #more-menu is a plain row and #btn-more is not shown; with .fit-more the
+     row becomes a drop-down menu under #btn-more. The buttons never move in the DOM. */
+  .more-wrap { position: relative; display: flex; align-items: center; }
+  .more-menu { display: flex; align-items: center; gap: 6px; }
+  #btn-more, #btn-stats { display: none; }
+  /* A button label split into icon and text by fitTopbar(): " Text" keeps its space, so it looks like the unsplit label */
+  .btn.b-split { gap: 0; }
+  .b-lbl { white-space: pre; }
+
+  /* ---- top bar fit states (set by fitTopbar(), in this order; each one includes the ones before it) ---- */
+  #topbar.fit-tight { gap: 8px; padding: 9px 10px; }
+  #topbar.fit-tight #arch-sub { display: none; }
+  #topbar.fit-tight .metric-pill { padding: 2px 6px; }
+  #topbar.fit-tight .m-label { letter-spacing: 0.05em; }
+  #topbar.fit-tight .m-val { font-size: 11.5px; }
+  #topbar.fit-tight .top-actions, #topbar.fit-tight .more-menu { gap: 4px; }
+  #topbar.fit-tight .top-actions .btn { padding: 6px 8px; }
+  #topbar.fit-more #btn-more { display: inline-flex; }
+  #topbar.fit-more .more-menu {
+    display: none; position: absolute; top: calc(100% + 10px); right: 0; z-index: 30;
+    flex-direction: column; align-items: stretch; gap: 4px; padding: 6px; min-width: 148px;
+    background: rgba(8, 13, 28, 0.97); border: 1px solid var(--border-hi); border-radius: 10px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6);
+  }
+  #topbar.fit-more .more-menu.open { display: flex; }
+  #topbar.fit-more .more-menu .btn { justify-content: flex-start; padding: 7px 10px; }
+  #topbar.fit-icons .b-split { padding: 6px 8px; min-width: 30px; justify-content: center; font-size: 13px; line-height: 13px; }
+  #topbar.fit-icons .b-split .b-lbl {          /* still the button's accessible name; the title is the tooltip */
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%);
+  }
+  #topbar.fit-short #btn-stats { display: inline-flex; flex: 0 0 auto; margin-left: 4px; padding: 5px 7px; font-family: var(--mono); }
+  #topbar.fit-brief .brand-tail { display: none; }
+  #topbar[data-drop] .metric-pill[data-prio="5"],
+  #topbar:is([data-drop="2"], [data-drop="3"], [data-drop="4"]) .metric-pill[data-prio="4"],
+  #topbar:is([data-drop="3"], [data-drop="4"]) .metric-pill[data-prio="3"],
+  #topbar[data-drop="4"] .metric-pill[data-prio="2"] { display: none; }
+  /* Last resort, far below any window the page is meant for: the title gives way with an ellipsis, the stats do not */
+  #topbar.fit-squeeze .brand { flex: 1 1 0; }
+  #topbar.fit-squeeze .brand-title { overflow: hidden; text-overflow: ellipsis; }
+  #topbar.fit-squeeze .metrics-strip { flex: 0 1 auto; }
+  /* Every stat in full: opened from #btn-stats by hover, focus or click. A child of the bar (the strip clips). */
+  .stat-pop { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); z-index: 30; padding-top: 14px; max-width: calc(100% - 24px); }
+  .stat-pop[hidden] { display: none; }
+  .stat-pop-box {
+    display: grid; grid-template-columns: auto auto; gap: 5px 14px; align-items: baseline; padding: 10px 12px;
+    background: rgba(8, 13, 28, 0.97); border: 1px solid var(--border-hi); border-radius: 10px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6); user-select: text;
+  }
+  .sp-lbl { font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); white-space: nowrap; }
+  .sp-lbl.sp-off::after { content: ' · not in the bar'; color: var(--faint); }
+  .sp-val { white-space: nowrap; }
+  .sp-full { grid-column: 1 / -1; margin-top: -3px; font-size: 10px; color: var(--muted); overflow-wrap: anywhere; }
   .btn {
     background: rgba(22, 34, 62, 0.72); color: var(--text);
     border: 1px solid var(--border); border-radius: 8px;
@@ -433,9 +486,7 @@
   .arch-note b { color: var(--text); }
 
   @media (max-width: 1599px) { #arch-sub { display: none; } }
-  @media (max-width: 1365px) { .metrics-strip .metric-pill:nth-child(n+5) { display: none; } }
   @media (max-width: 1180px) {
-    .metrics-strip .metric-pill:nth-child(n+4) { display: none; }
     #arch-overlay, #brain-overlay { left: 12px; right: 12px; z-index: 22; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -464,24 +515,31 @@
   <div class="brand">
     <div class="brand-orb" id="live-orb"></div>
     <div>
-      <div class="brand-title">ORRERY 1B · NEURAL CATHEDRAL</div>
+      <div class="brand-title">ORRERY 1B<span class="brand-tail"> · NEURAL CATHEDRAL</span></div>
       <div class="brand-sub" id="arch-sub">zero-core-1b-gqa · 969M params · 20L · 112,640 SwiGLU · 320Q/80KV</div>
     </div>
   </div>
   <div class="metrics-strip" id="metrics-strip" tabindex="-1" role="group" aria-label="Live training telemetry">
-    <div class="metric-pill"><span class="m-label">Committed</span><span class="m-val cyan" id="m-tokens">—</span></div>
-    <div class="metric-pill"><span class="m-label">Step · Tok/s</span><span class="m-val green" id="m-speed">—</span></div>
-    <div class="metric-pill"><span class="m-label" id="m-loss-lbl">Loss / Val BPB</span><span class="m-val gold" id="m-loss">—</span></div>
-    <div class="metric-pill"><span class="m-label" id="m-diloco-lbl">Run</span><span class="m-val magenta" id="m-diloco">—</span></div>
-    <div class="metric-pill"><span class="m-label" id="m-gpu-lbl">GPU</span><span class="m-val" id="m-gpu">—</span></div>
+    <div class="metric-pill" data-prio="3"><span class="m-label">Committed</span><span class="m-val cyan" id="m-tokens">—</span></div>
+    <div class="metric-pill" data-prio="1"><span class="m-label">Step · Tok/s</span><span class="m-val green" id="m-speed">—</span></div>
+    <div class="metric-pill" data-prio="2"><span class="m-label" id="m-loss-lbl">Loss / Val BPB</span><span class="m-val gold" id="m-loss">—</span></div>
+    <div class="metric-pill" data-prio="4"><span class="m-label" id="m-diloco-lbl">Run</span><span class="m-val magenta" id="m-diloco">—</span></div>
+    <div class="metric-pill" data-prio="5"><span class="m-label" id="m-gpu-lbl">GPU</span><span class="m-val" id="m-gpu">—</span></div>
+    <button class="btn" id="btn-stats" aria-expanded="false" aria-controls="stat-pop" aria-label="Show all telemetry, unshortened">▾</button>
   </div>
+  <div class="stat-pop" id="stat-pop" role="group" aria-label="All live telemetry, unshortened" hidden><div class="stat-pop-box" id="stat-pop-box"></div></div>
   <div id="link-chip" role="status" aria-live="polite" hidden></div>
   <div class="top-actions">
     <button class="btn" id="btn-arch" title="Architecture legend: what each shape is and which real data drives it (A)" aria-expanded="false" aria-controls="arch-overlay">◈ Architecture</button>
     <button class="btn" id="btn-brain" title="Brain ↔ Model: how the parts of this model compare with a brain, and where the comparison is loose" aria-expanded="false" aria-controls="brain-overlay">🧠 Brain ↔ Model</button>
-    <button class="btn gold-btn" id="btn-sync-wave" title="Replay the pulse animation (visual only).">⚡ Pulse</button>
-    <button class="btn" id="btn-rescan" title="Scan disk for newly saved hourly checkpoints">↻ Rescan</button>
-    <button class="btn" onclick="toggleHUD()" title="Toggle Cinema Mode (H)">HUD</button>
+    <div class="more-wrap" id="more-wrap">
+      <button class="btn b-split" id="btn-more" title="More actions: replay the pulse, rescan, hide the HUD" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu"><span class="b-ico">⋯</span><span class="b-lbl"> More</span></button>
+      <div class="more-menu" id="more-menu">
+        <button class="btn gold-btn" id="btn-sync-wave" title="Replay the pulse animation (visual only).">⚡ Pulse</button>
+        <button class="btn" id="btn-rescan" title="Scan disk for newly saved hourly checkpoints">↻ Rescan</button>
+        <button class="btn" id="btn-hud" onclick="toggleHUD()" title="Toggle Cinema Mode (H)">HUD</button>
+      </div>
+    </div>
   </div>
 </header>
 
@@ -602,6 +660,7 @@
         <div class="sr-head"><span>Ambient speed</span><span class="sr-val" id="val-amb-speed">1×</span></div>
         <input type="range" id="rng-amb-speed" min="0.25" max="3" value="1" step="0.25" aria-label="Ambient motion speed" aria-valuetext="1×" />
       </div>
+      <div class="toggle-row" style="margin-top:7px;"><label title="Keeps the top bar in its compact form at every window width: tighter spacing, icon-only buttons, and Pulse, Rescan and HUD under More. A narrow window does this by itself; this page remembers the choice."><input type="checkbox" id="chk-compact">Compact header</label></div>
     </div>
   </div>
 </aside>
@@ -1155,6 +1214,7 @@
       b = {
         label: 'HF Burst / Ckpt',
         text: !any ? DASH : `B${burst === null ? DASH : burst} +${fmtTokB(ctok)} · ${ck !== null ? 's' + ck : minTxt}`,
+        compact: !any ? DASH : `B${burst === null ? DASH : burst} · ${ck !== null ? 's' + ck : minTxt}`,   // a narrow bar: without the cloud tokens
         title: `burst #${burst === null ? DASH : burst} · +${fmtTokB(ctok)} cloud tokens · last remote checkpoint at cloud step ${ck === null ? DASH : ck} · ${minTxt} elapsed`,
       };
     } else {
@@ -1171,6 +1231,9 @@
         label: 'Main GPU',
         text: util === null && temp === null && mem === null ? DASH
           : `${util === null ? DASH : Math.round(util) + '%'} · ${temp === null ? DASH : Math.round(temp) + '°C'} · ${mem === null ? DASH : (mem / 1024).toFixed(1) + 'G'}`,
+        // a narrow bar: without the temperature, which stays in the title and in the stats pop-up
+        compact: util === null && temp === null && mem === null ? DASH
+          : `${util === null ? DASH : Math.round(util) + '%'} · ${mem === null ? DASH : (mem / 1024).toFixed(1) + 'G'}`,
         title: `${shortText(gpu.name, 80) || 'main GPU'} · util ${util === null ? DASH : Math.round(util) + '%'} · ${temp === null ? DASH : Math.round(temp) + '°C'} · VRAM ${mem === null ? DASH : (mem / 1024).toFixed(1) + 'G'}${memT === null ? '' : ' of ' + (memT / 1024).toFixed(1) + 'G'}`,
       };
     }
@@ -1216,6 +1279,33 @@
     }
     const age = fmtAge((toNum(st.nowMs) || 0) - (toNum(st.lastOkMs) || 0));
     return { lost: true, text: `LINK LOST · stats ${age} old`, title: `/api/live is failing${why ? ' (' + why + ')' : ''}. The top bar shows the last good values, ${age} old.` };
+  }
+
+  // ---- top bar fit ---------------------------------------------------------------------
+  // The states the top bar goes through as it runs out of room, mildest first. fitTopbar() in the module applies
+  // level 0, 1, 2, ... and stops at the first one where nothing overflows. Each level keeps what the ones before
+  // it did:
+  //   1 tight    smaller gaps and paddings, no architecture sub-line
+  //   2 more     Pulse / Rescan / HUD go under the "More" menu
+  //   3 icons    the remaining buttons show their icon only (label kept for assistive tech, title as tooltip)
+  //   4 short    values lose their secondary parts (part.compact); the "all telemetry" pop-up button appears
+  //   5 brief    the title is "ORRERY 1B"
+  //   6..9       whole pills leave the bar, least important first (data-prio 5, 4, 3, 2); they stay in the pop-up
+  //   10 squeeze the title may end in an ellipsis: the only state that can cut text, far below 1100 px
+  const TOPBAR_FIT_MAX = 10;
+  const TOPBAR_COMPACT_LEVEL = 3;          // the "Compact header" toggle starts here instead of at 0
+  function topbarFitState(level) {
+    const raw = toNum(level);
+    const n = raw === null ? 0 : clamp(Math.round(raw), 0, TOPBAR_FIT_MAX);
+    return { level: n, tight: n >= 1, more: n >= 2, icons: n >= 3, short: n >= 4, brief: n >= 5, drop: clamp(n - 5, 0, 4), squeeze: n >= 10 };
+  }
+  // "▶ Prompt" -> { icon: '▶', label: ' Prompt' }; null when the text has no leading icon ("HUD", "Scanning...").
+  // icon + label is the text unchanged, so a split button still reads and compares as before.
+  function splitBtnLabel(text) {
+    if (typeof text !== 'string') return null;
+    const m = text.match(/^(\S+)(\s+\S[\s\S]*)$/);
+    if (!m || [...m[1]].length > 2 || /[A-Za-z0-9]/.test(m[1])) return null;
+    return { icon: m[1], label: m[2] };
   }
 
   // ---- mode-aware pulse / toast wording ------------------------------------------------
@@ -1530,6 +1620,7 @@
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
     pulseButton, toastText, validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub,
+    TOPBAR_FIT_MAX, TOPBAR_COMPACT_LEVEL, topbarFitState, splitBtnLabel,
     classifyTarget, keyAction, makeHalfTable, decodeHalfInto,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -1545,6 +1636,7 @@ import { OrbitControls } from '/vendor/OrbitControls.js';
 const {
   DASH, escapeHtml, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText, embedCatHex, embedLegendHtml, embedTooltip,
   deltaBaselineText, hudStrings, gradNormWobble, linkStatus, pulseButton, toastText,
+  TOPBAR_FIT_MAX, TOPBAR_COMPACT_LEVEL, topbarFitState, splitBtnLabel,
   validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
   keepPin, snapshotHeld, declutterLabels,
@@ -4945,14 +5037,203 @@ function markLinkLost(why) {
   if (brainIsOpen()) renderBrain();    // Brain ↔ Model: telemetry rows go back to "—"
 }
 function setPill(valId, part, lblId) {
+  pillParts[valId] = part;
   const el = document.getElementById(valId);
-  if (el.textContent !== part.text) el.textContent = part.text;
+  const text = pillText(part);          // part.compact while the bar is in its "short" state
+  if (el.textContent !== text) el.textContent = text;
   el.title = part.title;                // full, unshortened string
   if (lblId && part.label) {
     const le = document.getElementById(lblId);
     if (le.textContent !== part.label) le.textContent = part.label;
   }
 }
+// ---- Top bar fit ---------------------------------------------------------------------------------------------
+// The bar never clips: fitTopbar() applies the states of topbarFitState() (pure, unit-tested) one after the other
+// and stops at the first where neither the stats strip nor the bar overflows. It runs when a ResizeObserver
+// reports a new size of the bar or of its button row (a window resize, a button added by prompt_mode.js or
+// overlays.mjs, a label that changed) and after a poll whose strings changed length. No timer, no polling, and
+// nothing here touches the 3-D scene: no requestRender().
+const COMPACT_KEY = 'orrery.neuralMap.compactHeader';     // 'on' | 'off'
+const TOPBAR_PILLS = ['m-tokens', 'm-speed', 'm-loss', 'm-diloco', 'm-gpu'];
+const stripEl = document.getElementById('metrics-strip');
+const actionsEl = topbarEl.querySelector('.top-actions');
+const moreWrapEl = document.getElementById('more-wrap');
+const moreBtnEl = document.getElementById('btn-more');
+const moreMenuEl = document.getElementById('more-menu');
+const statBtnEl = document.getElementById('btn-stats');
+const statPopEl = document.getElementById('stat-pop');
+const pillParts = {};                  // value element id -> the hudStrings() part it shows
+const fit = {
+  state: topbarFitState(0),            // what the bar shows now
+  min: (() => { try { return window.localStorage.getItem(COMPACT_KEY) === 'on'; } catch (err) { return false; } })() ? TOPBAR_COMPACT_LEVEL : 0,
+  key: '',                             // what the last fit was computed for
+  menuRoles: false,
+};
+const pillText = (part) => (fit.state.short && part.compact ? part.compact : part.text);
+function applyFitState(st) {
+  const prev = fit.state;
+  fit.state = st;
+  for (const k of ['tight', 'more', 'icons', 'short', 'brief', 'squeeze']) {
+    if (st[k] !== prev[k]) topbarEl.classList.toggle(`fit-${k}`, st[k]);
+  }
+  if (st.drop !== prev.drop) {
+    if (st.drop) topbarEl.dataset.drop = String(st.drop); else delete topbarEl.dataset.drop;
+    statBtnEl.textContent = st.drop ? `+${st.drop} ▾` : '▾';
+    statBtnEl.setAttribute('aria-label', st.drop
+      ? `Show all telemetry: ${st.drop} ${st.drop === 1 ? 'stat is' : 'stats are'} not in the bar`
+      : 'Show all telemetry, unshortened');
+  }
+  if (st.icons) {
+    // Buttons of the row itself (also the ones other scripts add, and after they rewrite their text): icon and
+    // label get a span each, so the label can be hidden from view only.
+    for (const b of actionsEl.children) {
+      if (b.tagName !== 'BUTTON' || b.firstElementChild) continue;
+      const parts = splitBtnLabel(b.textContent);
+      if (!parts) continue;
+      const ico = document.createElement('span'); ico.className = 'b-ico'; ico.textContent = parts.icon;
+      const lbl = document.createElement('span'); lbl.className = 'b-lbl'; lbl.textContent = parts.label;
+      b.replaceChildren(ico, lbl);
+      b.classList.add('b-split');
+    }
+  }
+  if (st.short !== prev.short) {
+    for (const id of TOPBAR_PILLS) {
+      if (pillParts[id]) document.getElementById(id).textContent = pillText(pillParts[id]);
+    }
+  }
+}
+const topbarFits = () => stripEl.scrollWidth <= stripEl.clientWidth && topbarEl.scrollWidth <= topbarEl.clientWidth;
+function fitTopbar() {
+  const w = topbarEl.clientWidth;
+  if (!w) return;                      // not laid out (chrome off): the observer calls again when it is
+  // Everything the needed width depends on. Values are monospace, so their length stands for their width; if a
+  // glyph is wider than that, the topbarFits() below still catches it.
+  const key = [w, fit.min, actionsEl.textContent,
+    ...TOPBAR_PILLS.map((id) => { const p = pillParts[id]; return p ? `${p.label || ''}:${p.text.length}:${(p.compact || '').length}` : ''; })].join('|');
+  if (key === fit.key && topbarFits()) return;
+  let n = fit.min;
+  applyFitState(topbarFitState(n));
+  while (n < TOPBAR_FIT_MAX && !topbarFits()) applyFitState(topbarFitState(++n));
+  fit.key = key;
+  const st = fit.state;
+  if (st.more !== fit.menuRoles) {     // a menu only while it is one: in the wide bar these are plain buttons
+    fit.menuRoles = st.more;
+    if (st.more) { moreMenuEl.setAttribute('role', 'menu'); moreMenuEl.setAttribute('aria-label', 'More actions'); }
+    else { moreMenuEl.removeAttribute('role'); moreMenuEl.removeAttribute('aria-label'); }
+    for (const b of moreMenuEl.children) {
+      if (st.more) { b.setAttribute('role', 'menuitem'); b.tabIndex = -1; }
+      else { b.removeAttribute('role'); b.removeAttribute('tabindex'); }
+    }
+  }
+  if (!st.more) setMoreOpen(false);
+  if (!st.short) setStatPop(false);
+  else if (statPopIsOpen()) renderStatPop();
+}
+
+// "More" menu: Enter / Space / click / ArrowDown open it on the first item (ArrowUp: on the last), the arrows,
+// Home and End move inside it, Esc closes it and gives the focus back to the button, Tab closes it and moves on.
+const moreIsOpen = () => moreMenuEl.classList.contains('open');
+function setMoreOpen(open, focus) {
+  open = !!open && fit.state.more;
+  if (open !== moreIsOpen()) {
+    moreMenuEl.classList.toggle('open', open);
+    moreBtnEl.classList.toggle('active', open);
+    moreBtnEl.setAttribute('aria-expanded', String(open));
+  }
+  const items = moreMenuEl.children;
+  if (open && focus === 'first') items[0].focus();
+  else if (open && focus === 'last') items[items.length - 1].focus();
+  else if (focus === 'button') moreBtnEl.focus();
+}
+moreBtnEl.onclick = () => setMoreOpen(!moreIsOpen(), 'first');
+moreWrapEl.addEventListener('keydown', (e) => {
+  if (!fit.state.more || e.ctrlKey || e.metaKey || e.altKey) return;
+  const items = [...moreMenuEl.children];
+  const at = items.indexOf(document.activeElement);
+  let to = null;                        // 'first' | 'last' | an index
+  if (e.key === 'ArrowDown') to = at < 0 ? 'first' : (at + 1) % items.length;
+  else if (e.key === 'ArrowUp') to = at < 0 ? 'last' : (at + items.length - 1) % items.length;
+  else if (e.key === 'Home' && at >= 0) to = 'first';
+  else if (e.key === 'End' && at >= 0) to = 'last';
+  else if (e.key === 'Tab') { setMoreOpen(false); return; }       // the focus moves on by itself
+  if (to === null) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (typeof to === 'number') items[to].focus(); else setMoreOpen(true, to);
+});
+moreMenuEl.addEventListener('click', (e) => {     // after the item's own handler: the menu closes, the button has the focus
+  if (moreIsOpen() && e.target && typeof e.target.closest === 'function' && e.target.closest('button')) setMoreOpen(false, 'button');
+});
+moreWrapEl.addEventListener('focusout', (e) => {
+  if (moreIsOpen() && !moreWrapEl.contains(e.relatedTarget)) setMoreOpen(false);
+});
+
+// Stats pop-up: every stat of the bar, unshortened, with the long form of each. Text only (textContent).
+const statPopIsOpen = () => !statPopEl.hidden;
+function renderStatPop() {
+  const rows = [];
+  for (const id of TOPBAR_PILLS) {
+    const valEl = document.getElementById(id);
+    const part = pillParts[id];
+    const lbl = document.createElement('span');
+    lbl.className = 'sp-lbl';
+    lbl.textContent = valEl.previousElementSibling.textContent;
+    lbl.classList.toggle('sp-off', valEl.offsetParent === null);          // the pill is not in the bar
+    const val = document.createElement('span');
+    val.className = `${valEl.className} sp-val`;          // the pill's own colour, dimmed with it while the link is lost
+    val.textContent = part ? part.text : valEl.textContent;
+    rows.push(lbl, val);
+    if (part && part.title) {
+      const full = document.createElement('small');
+      full.className = 'sp-full';
+      full.textContent = part.title;
+      rows.push(full);
+    }
+  }
+  document.getElementById('stat-pop-box').replaceChildren(...rows);
+}
+function setStatPop(open) {
+  open = !!open && fit.state.short;
+  if (open === statPopIsOpen()) return;
+  if (open) renderStatPop();
+  statPopEl.hidden = !open;
+  statBtnEl.classList.toggle('active', open);
+  statBtnEl.setAttribute('aria-expanded', String(open));
+}
+statBtnEl.onclick = () => setStatPop(true);
+statBtnEl.addEventListener('mouseenter', () => setStatPop(true));
+statBtnEl.addEventListener('focus', () => setStatPop(true));
+statBtnEl.addEventListener('blur', () => setStatPop(false));
+// the pointer may travel from the button onto the pop-up: both are inside the bar
+topbarEl.addEventListener('mouseleave', () => { if (document.activeElement !== statBtnEl) setStatPop(false); });
+document.addEventListener('pointerdown', (e) => {
+  if (moreIsOpen() && !moreWrapEl.contains(e.target)) setMoreOpen(false);
+  if (statPopIsOpen() && e.target !== statBtnEl && !statPopEl.contains(e.target)) setStatPop(false);
+});
+// Esc closes an open menu or pop-up and nothing else: capture, so the page's own Esc (dialogs, selection) waits
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !(moreIsOpen() || statPopIsOpen())) return;
+  setMoreOpen(false, moreWrapEl.contains(document.activeElement) ? 'button' : '');
+  setStatPop(false);
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}, true);
+
+document.getElementById('chk-compact').checked = fit.min > 0;
+document.getElementById('chk-compact').onchange = (e) => {
+  fit.min = e.target.checked ? TOPBAR_COMPACT_LEVEL : 0;
+  try { window.localStorage.setItem(COMPACT_KEY, fit.min ? 'on' : 'off'); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  fitTopbar();
+};
+if (typeof ResizeObserver === 'function') {
+  const fitObserver = new ResizeObserver(() => fitTopbar());
+  fitObserver.observe(topbarEl);
+  fitObserver.observe(actionsEl);
+} else {
+  window.addEventListener('resize', fitTopbar);
+  fitTopbar();
+}
+
 function renderPulseButton() {
   const pb = pulseButton(state.isCloud);
   const b = document.getElementById('btn-sync-wave');
@@ -4970,6 +5251,8 @@ function applyLive(d) {
   setPill('m-gpu', hs.b, 'm-gpu-lbl');
   liveOrbEl.classList.toggle('cloud', hs.isCloud);
   renderPulseButton();
+  fitTopbar();                         // DOM only; a no-op unless a string changed length
+  if (statPopIsOpen()) renderStatPop();
 
   let synced = false;                  // this poll reported a DiLoCo sync or a saved cloud checkpoint
   if (hs.isCloud) {
@@ -5402,6 +5685,7 @@ window.toggleDock = (id) => {
 window.toggleHUD = () => {
   const hidden = document.body.classList.toggle('hud-hidden');
   if (hidden) { toggleArch(false); toggleBrain(false); }       // the dialogs are part of the HUD: do not leave an invisible focus trap
+  if (hidden) { setMoreOpen(false); setStatPop(false); }                // and no open menu or pop-up of the top bar
 };
 // Architecture dialog: opening moves focus into it, Tab / Shift+Tab stay inside, Esc (or A, or Close) closes
 // and focus goes back to where it was.
