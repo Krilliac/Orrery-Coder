@@ -4,7 +4,7 @@
 set -uo pipefail
 MD=http://metadata.google.internal/computeMetadata/v1/instance/attributes
 BUCKET=$(curl -s -H "Metadata-Flavor: Google" $MD/bucket)
-PAR=$(curl -s -H "Metadata-Flavor: Google" $MD/parallel || echo 16)
+PAR=$(curl -sf -H "Metadata-Flavor: Google" $MD/parallel || echo 16)
 DS=https://huggingface.co/datasets/HuggingFaceCode/stack-v3-train/resolve/main
 W=/work; mkdir -p $W/in $W/out; cd $W
 log() { echo "[$(date -u +%FT%TZ)] $*" | tee -a $W/run.log; }

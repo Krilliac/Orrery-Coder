@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from import_external import extra_langs, langscope, reuse
+from import_external import extra_langs, langscope, licence, reuse
 from import_external.adapters.stack_v3_train import StackV3TrainAdapter
 from import_external.framework import Verdict
 from import_external.langscope import (EnglishScopeGate, LanguageScopeGate, canonical_from_label, canonical_from_path,
@@ -135,7 +135,7 @@ def test_gate_results_for_a_25_language_source_do_not_change_for_any_label():
     labels = ["Assembly", "Unix Assembly", "XML", "TOML", "GLSL", "HLSL", "Cuda", "WGSL", "Python", "Swift"]
     got = _drop_signature(spec, [mk_row("x = 1\n" * 20, lang=lb, path="a/b.asm") for lb in labels])
     assert got[:8] == [(Verdict.DROP, "lang_outside_25", lb) for lb in labels[:8]]
-    assert got[8][0] is Verdict.KEEP and got[8][1:] == (got[8][1], "python")
+    assert got[8][0] is Verdict.KEEP and got[8][2] == "python"
     assert got[9] == (Verdict.DROP, "lang_outside_25", "Swift")
     unlabeled = LanguageScopeGate().check(mk_row("x\n" * 40, lang="", path="boot/start.asm"), ctx_for(spec))
     assert (unlabeled.verdict, unlabeled.reason) == (Verdict.DROP, "lang_unmapped")
@@ -154,7 +154,7 @@ def test_existing_source_configs_keep_their_language_sets():
 def test_a_source_listing_a_new_language_validates_and_unknown_still_refused():
     assert make_spec(languages=["python", "assembly"]).languages == frozenset({"python", "assembly"})
     assert make_spec(languages=ALL_NEW_SPEC).languages == frozenset(NEW)
-    with pytest.raises(SpecError, match="outside the 25 canonical languages"):
+    with pytest.raises(SpecError, match="outside the 25 canonical languages and the added ones"):
         make_spec(languages=["python", "swift"])
 
 
@@ -389,4 +389,103 @@ def test_newlangs_startup_script_only_touches_its_own_prefix():
     assert "stackv3_prefilter/" not in new
     gs = re.findall(r"gs://\$BUCKET/(\S+?)[\"\s]", new)
     assert gs and all(p.startswith("stackv3_prefilter_newlangs/") for p in gs)
-    assert new.replace("stackv3_prefilter_newlangs/", "stackv3_prefilter/").splitlines()[2:] == old.splitlines()[2:]  # line 2 is the header comment
+    same = new.replace("stackv3_prefilter_newlangs/", "stackv3_prefilter/").replace("curl -sf -H", "curl -s -H")
+    assert same.splitlines()[2:] == old.splitlines()[2:]  # line 2 is the header comment; the only other change is curl -f
+    assert 'curl -sf -H "Metadata-Flavor: Google" $MD/parallel || echo 16' in new
+
+
+# --------------------------------------------------------------------------- licence scanning in the new languages' own comment syntax
+
+from import_external.licence import FileLicenceScanner, LicencePolicy  # noqa: E402
+
+_SCAN = FileLicenceScanner(LicencePolicy(), texts={})
+_NOTICE = "Released under GPL v3 and later, see the licence file"
+_CODE = {"assembly": "start:\n    mov eax, 1\n    ret\n", "hlsl": "float4 f;\n", "glsl": "void main() {}\n",
+         "cuda": "__global__ void k() {}\n", "wgsl": "fn f() {}\n", "xml": "<a/>\n", "toml": "[a]\nb = 1\n"}
+_FORMS = {  # language -> comment openers/closers carrying a notice
+    "assembly": [("; ", ""), ("@ ", ""), ("# ", ""), ("// ", ""), ("/* ", " */")],
+    "hlsl": [("// ", ""), ("/* ", " */")], "glsl": [("// ", ""), ("/* ", " */")], "cuda": [("// ", ""), ("/* ", " */")],
+    "wgsl": [("// ", ""), ("/* ", " */")], "xml": [("<!-- ", " -->")], "toml": [("# ", "")],
+}
+_ASM_FILLER = {"assembly": "mov eax, 1\n" * 3}
+
+
+def _licence_cases():
+    for lang, forms in _FORMS.items():
+        for op, cl in forms:
+            yield lang, op, cl, "header"
+            yield lang, op, cl, "body"
+
+
+@pytest.mark.parametrize("lang, op, cl, where", list(_licence_cases()))
+def test_copyleft_notice_in_each_new_languages_comment_is_dropped(lang, op, cl, where):
+    note = f"{op}{_NOTICE}{cl}\n"
+    code = _CODE[lang]
+    text = note + code if where == "header" else code + (code * 6) + note + code
+    for label in (lang, {"assembly": "Assembly", "xml": "XML", "toml": "TOML", "cuda": "Cuda"}.get(lang, lang.upper())):
+        res = _SCAN.scan(text, label, None)
+        assert res.drop_reason == "copyleft_header", (label, where, res.drop_reason)
+    clean = code + (code * 6) + f"{op}A plain note about the loop counter{cl}\n"
+    assert _SCAN.scan(clean, lang, None).drop_reason is None
+
+
+def test_the_same_notice_after_a_semicolon_is_not_a_comment_for_the_shared_fallback():
+    """The 25 are untouched: ``;`` is not a body-comment start for an unknown language, and JSON/Markdown stay as before."""
+    text = _CODE["assembly"] * 7 + "; " + _NOTICE + "\n"
+    assert _SCAN.scan(text, "somethingelse", None).drop_reason is None
+    assert licence._BODY_COMMENT_START == ("//", "#", "/*", "--", "<!--", "rem ")
+
+
+# --------------------------------------------------------------------------- the string scanner is linear
+
+def _old_skip(text, i, q, n):
+    j = i + 1
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == q:
+            return j + 1
+        if c == "\n":
+            return -1
+        j += 1
+    return -1
+
+
+def test_skip_string_with_memo_equals_the_original_everywhere():
+    import random
+    rng = random.Random(7)
+    for _ in range(300):
+        text = "".join(rng.choice("\\\"'\nab ") for _ in range(rng.randint(0, 60)))
+        dead = {"\"": set(), "'": set()}
+        for i, ch in enumerate(text):
+            if ch in dead:
+                assert langscope._skip_string(text, i, ch, len(text), dead[ch]) == _old_skip(text, i, ch, len(text))
+
+
+@pytest.mark.parametrize("lang", ["python", "c", "javascript", "assembly", "toml", "shell", "html"])
+def test_pathological_unclosed_quote_line_is_linear(lang):
+    import time
+    line = '\\"' * (500_000)  # 1 MB: escaped quotes that never close
+    t0 = time.perf_counter()
+    comment_spans(lang, line + "\n")
+    comment_spans(lang, ("'" + "\\'") * 300_000 + "\n")
+    assert time.perf_counter() - t0 < 1.0
+
+
+def test_scan_comments_results_unchanged_by_the_memo():
+    import random
+    rng = random.Random(11)
+    cfgs = [langscope._FAMILY[k] for k in ("c", "python", "shell", "toml", "assembly", "javascript")]
+    saved = langscope._skip_string
+    for _ in range(300):
+        text = "".join(rng.choice("\\\"'`\n#/;*ab ") for _ in range(rng.randint(0, 80)))
+        for cfg in cfgs:
+            new = langscope._scan_comments(text, cfg)
+            langscope._skip_string = lambda t, i, q, n, dead=None: _old_skip(t, i, q, n)
+            try:
+                old = langscope._scan_comments(text, cfg)
+            finally:
+                langscope._skip_string = saved
+            assert new == old

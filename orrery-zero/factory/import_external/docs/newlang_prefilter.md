@@ -33,7 +33,10 @@ Stack v3 pass **not launched** (no VM was started; launch after review).
   `LLVM`, `XSLT`, `WebAssembly` are not included.
 * Comment-gate limits: `#` is a comment marker (GAS on x86/RISC-V/MIPS), so ARM `#imm` and `#include` lines count as comment text for
   the English gate (harmless, no code is removed); SPARC `!`, m68k `|` and column-0 `*` are not recognised.
-* Licence-header scanning (`licence.py`) treats the new languages with its generic line-prefix fallback (`#`, `//`, `/*`, `;`, `<!--`).
+* Licence scanning (`licence.py`) uses each new language's own comment syntax (`_FAMILY`) for the body-comment scan and the
+  banner scan, so a copyleft notice in an assembly `;` or `@` comment is dropped like one in C. `leading_comment_block` takes
+  `lang` and opens an assembly header with `@` too. The shared fallback (`_BODY_COMMENT_START`) is unchanged, so JSON, Markdown
+  and unknown languages behave as before.
 
 ## Differences from the 25-language pass
 
@@ -84,6 +87,13 @@ gcloud compute instances create orrery-stackv3-prefilter-newlangs --project=$PRO
   --scopes=https://www.googleapis.com/auth/devstorage.read_write,https://www.googleapis.com/auth/logging.write \
   --metadata=bucket=$BUCKET,parallel=16 --metadata-from-file=startup-script=orrery-zero/ops/gcp/stackv3_prefilter_newlangs_startup.sh
 ```
+
+The startup script's `parallel` metadata read uses `curl -f`, so a missing key falls back to 16 workers (the original script
+would have set `parallel` to the 404 page).
+
+**Spot preemption:** a preempted VM is stopped (`--instance-termination-action=STOP`), not deleted, and nothing restarts it. Run
+`gcloud compute instances start orrery-stackv3-prefilter-newlangs --zone=$ZONE`; the startup script re-runs and skips every shard
+whose output already exists under `$P/out/`.
 
 The VM powers itself off when `$P/out/` holds 8,192 files (`$P/job/DONE` is written); delete it afterwards with
 `gcloud compute instances delete orrery-stackv3-prefilter-newlangs --zone=$ZONE`. The command is the 2026-12-10 run's (read from

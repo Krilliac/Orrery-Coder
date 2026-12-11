@@ -114,10 +114,21 @@ _FAMILY.update({
 })
 
 
-def _skip_string(text: str, i: int, q: str, n: int) -> int:
-    """End index (exclusive) of a single-line string starting at ``i``, or -1 when it does not close on its line."""
+def _skip_string(text: str, i: int, q: str, n: int, dead: Optional[set[int]] = None) -> int:
+    """End index (exclusive) of a single-line string starting at ``i``, or -1 when it does not close on its line.
+
+    ``dead`` (optional, one set per quote character per scan) memoises positions from which a scan is known to fail: what the
+    scan does from position ``j`` depends only on ``j`` and ``q``, so a later opener that reaches a dead position fails too.
+    That keeps a long line of unclosed, escaped quotes linear instead of quadratic; the result is the same either way.
+    """
     j = i + 1
+    seen: list[int] = []
     while j < n:
+        if dead is not None:
+            if j in dead:
+                dead.update(seen)
+                return -1
+            seen.append(j)
         c = text[j]
         if c == "\\":
             j += 2
@@ -125,8 +136,12 @@ def _skip_string(text: str, i: int, q: str, n: int) -> int:
         if c == q:
             return j + 1
         if c == "\n":
+            if dead is not None:
+                dead.update(seen)
             return -1
         j += 1
+    if dead is not None:
+        dead.update(seen)
     return -1
 
 
@@ -136,6 +151,7 @@ def _scan_comments(text: str, cfg: dict[str, Any]) -> list[tuple[int, int]]:
         return []
     rx = re.compile("|".join(re.escape(m) for m in sorted(set(markers), key=len, reverse=True)))
     spans: list[tuple[int, int]] = []
+    dead: dict[str, set[int]] = {}
     n = len(text)
     i = 0
     while i < n:
@@ -144,7 +160,7 @@ def _scan_comments(text: str, cfg: dict[str, Any]) -> list[tuple[int, int]]:
             break
         tok, s = m.group(0), m.start()
         if tok in cfg["quotes"] and len(tok) == 1:
-            end = _skip_string(text, s, tok, n)
+            end = _skip_string(text, s, tok, n, dead.setdefault(tok, set()))
             i = end if end > 0 else s + 1
             continue
         blk = next((b for b in cfg["block"] if b[0] == tok), None)

@@ -15,6 +15,7 @@ from typing import Any, Iterable, Optional
 ASSEMBLY = "assembly"
 PROVISIONAL_LANGS: tuple[str, ...] = ("hlsl", "glsl", "cuda", "wgsl", "xml", "toml")
 NEW_LANGS: tuple[str, ...] = (ASSEMBLY,) + PROVISIONAL_LANGS
+NEW_LANG_SET = frozenset(NEW_LANGS)
 
 # go-enry / Linguist label (compared exactly, as the Stack v3 ``language`` column carries them) -> key. All but "Game Boy
 # Assembly" were seen in Stack v3 shard part-00000 (2026-12-11); that one is a Linguist name not seen in the sample. The prefilter script
@@ -47,7 +48,7 @@ EXTRA_EXTENSIONS: tuple[tuple[str, str], ...] = (
 
 def extended_for(languages: Optional[Iterable[str]]) -> bool:
     """True when a source's language set asks for any of the new languages (and only then do they resolve)."""
-    return languages is not None and not set(NEW_LANGS).isdisjoint(languages)
+    return languages is not None and not NEW_LANG_SET.isdisjoint(languages)
 
 
 def label_to_key(label: Any) -> Optional[str]:
