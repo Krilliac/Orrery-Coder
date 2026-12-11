@@ -6,8 +6,9 @@ apart) is a free-gain candidate before the decay; this is the tool that builds t
 * ``--mode uniform``: every input weighs ``1/N``.
 * ``--mode ema --ema-decay d``: the inputs are given oldest first and weigh ``d ** (N - 1 - i)``, normalised to sum
   to 1 (the newest one weighs most). ``--weights`` gives explicit weights instead (normalised).
-* The average is built one tensor at a time in float64 from memory mapped inputs, so peak RAM is about two float64
-  tensors plus the (input dtype) output that is held until it is written. The output keeps each tensor's input
+* The average is built one tensor at a time in float64 from memory mapped inputs. The whole averaged model (in the
+  input dtype) is held in RAM until ``save_file`` writes it, plus the temporaries of the tensor being averaged (about
+  two float64 copies of the largest tensor). The output keeps each tensor's input
   dtype; non floating tensors must be identical in every input and are copied.
 * It refuses inputs whose ``config.json``, ``tokenizer.json`` (and ``tokenizer_config.json``), tensor names, shapes
   or dtypes differ, and non finite results.
@@ -205,6 +206,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--ema-decay", type=float, default=None)
     ap.add_argument("--weights", type=float, nargs="+", default=None, help="explicit weights (normalised)")
     ns = ap.parse_args(argv)
+    if ns.weights is not None and ns.mode == "ema" and ns.ema_decay is not None:
+        print("REFUSED: --weights cannot be combined with --mode ema --ema-decay; give one or the other", file=sys.stderr)
+        return 2
+    out_resolved = Path(ns.out).resolve()
+    for spec in ns.inputs:
+        src = Path(spec)
+        src_dir = src if src.is_dir() else src.parent
+        if src_dir.resolve() == out_resolved:
+            print(f"REFUSED: --out {ns.out} is the same folder as input {spec}; choose a new output folder", file=sys.stderr)
+            return 2
     try:
         receipt = average_checkpoints(ns.inputs, ns.out, mode=ns.mode, ema_decay=ns.ema_decay, weights=ns.weights)
     except AverageError as exc:

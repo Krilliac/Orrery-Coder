@@ -62,7 +62,7 @@ def test_two_model_uniform_average_matches_hand_computation(tmp_path: Path) -> N
     assert load_file(str(tmp_path / "out2" / "model.safetensors"))["w"].tolist() == [2.0, 1.0]
 
 
-def test_bf16_inputs_average_in_float32_and_keep_dtype(tmp_path: Path) -> None:
+def test_bf16_inputs_average_in_float64_and_keep_dtype(tmp_path: Path) -> None:
     a, b = _tensors(3, torch.bfloat16), _tensors(4, torch.bfloat16)
     dirs = [_write(tmp_path, "a", a), _write(tmp_path, "b", b)]
     average_checkpoints(dirs, tmp_path / "out")
@@ -138,3 +138,15 @@ def test_cli_returns_2_on_refusal_and_0_on_success(tmp_path: Path, capsys: pytes
     assert main(["--inputs", str(a), str(c), "--out", str(tmp_path / "good")]) == 0
     assert (tmp_path / "good" / "model.safetensors").is_file()
     assert "REFUSED" in capsys.readouterr().err
+
+
+def test_cli_refuses_weights_with_ema_and_out_equal_to_an_input(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    t = _tensors(1)
+    a, b = _write(tmp_path, "a", t), _write(tmp_path, "b", t)
+    assert main(["--inputs", str(a), str(b), "--out", str(tmp_path / "o"), "--mode", "ema", "--ema-decay", "0.5",
+                 "--weights", "1", "3"]) == 2
+    assert "--weights" in capsys.readouterr().err
+    assert main(["--inputs", str(a), str(b), "--out", str(a)]) == 2
+    err = capsys.readouterr().err
+    assert "REFUSED" in err and "same folder" in err
+    assert not (tmp_path / "o").exists()
