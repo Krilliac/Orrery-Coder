@@ -442,10 +442,10 @@ test('stopText: one sentence per stop reason; nothing when no output was asked f
 
 test('chosenText: the probability, greedy or sampled, and the position whose output chose the token', () => {
   assert.equal(P.chosenText(OUT_META.tokens[3], OUT_META.generation),
-    'Output token 3 “t3”: chosen with p = 50% (greedy: the most likely token) from the model\'s output at token 2.');
+    'Output token 3 “t3” (id 43): chosen with p = 50% (greedy: the most likely token) from the model\'s output at token 2.');
   const sampledTok = tok(3, { gen: genOf(3, { mode: 'sampled', p: 0.031, rank: 6, p_sampling: 0.052 }) });
   assert.equal(P.chosenText(sampledTok, { temperature: 0.8, top_p: 0.95, seed: 7 }),
-    'Output token 3 “t3”: chosen with p = 3.1% in the model\'s distribution (rank 7), 5.2% in the one sampled from (T=0.8, top-p=0.95, seed=7) from the model\'s output at token 2.');
+    'Output token 3 “t3” (id 43): chosen with p = 3.1% in the model\'s distribution (rank 7), 5.2% in the one sampled from (T=0.8, top-p=0.95, seed=7) from the model\'s output at token 2.');
   assert.equal(P.chosenText(OUT_META.tokens[0], OUT_META.generation), '', 'a prompt token was not chosen by the model');
 });
 
@@ -506,4 +506,44 @@ test('Play output is built on a timeout chain, never on a frame loop or an inter
   assert.match(play, /setTimeout\(step, delay\)/);
   assert.doesNotMatch(play, /setInterval|requestAnimationFrame|requestRender/, 'frames come only from the token selection each step makes');
   assert.doesNotMatch(source, /requestAnimationFrame/);
+});
+
+test('the Output box remembers whether it was left open', () => {
+  const data = {};
+  const storage = { getItem: (k) => (k in data ? data[k] : null), setItem: (k, v) => { data[k] = String(v); } };
+  assert.equal(P.loadOutOpen(storage), true, 'open until the user folds it');
+  assert.equal(P.saveOutOpen(storage, false), true);
+  assert.equal(data[P.OUT_OPEN_KEY], '0');
+  assert.equal(P.loadOutOpen(storage), false);
+  P.saveOutOpen(storage, true);
+  assert.equal(P.loadOutOpen(storage), true);
+  assert.equal(P.loadOutOpen(null), true);
+  assert.equal(P.saveOutOpen(null, false), false);
+});
+
+test('fmtProb: a positive probability too small to print is "<1e-6", never 0; an exact 0 stays 0', () => {
+  assert.equal(P.fmtProb(0.25), '0.25');
+  assert.equal(P.fmtProb(0.000001), '0.000001');
+  assert.equal(P.fmtProb(4.9e-7), '<1e-6');
+  assert.equal(P.fmtProb(3.2e-9), '<1e-6');
+  assert.equal(P.fmtProb(0), '0');
+  assert.equal(P.fmtProb(null), '?');
+  assert.equal(P.fmtProb(NaN), '?');
+});
+
+test('altLabel: the accessible name of an alternative carries the token id, not only the tooltip', () => {
+  assert.equal(P.altLabel({ id: 43, text: 't3', p: 0.5, p_sampling: null, chosen: true }), 't3, token id 43, probability 50%, chosen');
+  assert.equal(P.altLabel({ id: 44, text: '·', p: 0.031, p_sampling: 0.052, chosen: false }), '␣, token id 44, probability 3.1%, sampling probability 0.052');
+  assert.equal(P.altLabel({ id: 45, text: 'x', p: 0.001, p_sampling: 3.2e-9, chosen: false }), 'x, token id 45, probability 0.1%, sampling probability <1e-6');
+  assert.equal(P.altLabel({ id: 46, text: 'y', p: 0.001, p_sampling: 0, chosen: false }), 'y, token id 46, probability 0.1%, sampling probability 0, outside the top-p nucleus');
+});
+
+test('the slow path (no KV cache) is said in the status line, with the reason', () => {
+  assert.equal(P.slowPathText(OUT_META), '', 'a run without the field, or with the cache, says nothing');
+  assert.equal(P.slowPathText({ ...OUT_META, generation: { ...OUT_META.generation, decode: 'kv_cache', decode_reason: null } }), '');
+  const slow = { ...OUT_META, generation: { ...OUT_META.generation, decode: 'recompute', decode_reason: 'the model returned no cache' } };
+  assert.equal(P.slowPathText(slow), 'slow path: no KV cache (the model returned no cache)');
+  assert.match(P.timingText(slow), /generate 1\.23 s \(2\.4 tokens\/s\) · slow path: no KV cache \(the model returned no cache\) · forward/);
+  assert.equal(P.slowPathText({ ...slow, generation: { ...slow.generation, decode_reason: null } }), 'slow path: no KV cache (the server gave no reason)');
+  assert.equal(P.slowPathText({ ...META, generation: { decode: 'recompute' } }), '', 'nothing was generated: nothing was slow');
 });

@@ -22,8 +22,10 @@ Generation (optional, ``max_new_tokens`` > 0): the continuation is produced firs
 ``generate`` (greedy, or temperature / top-p sampling from a seeded generator), and the single traced forward pass
 then covers prompt + output, so every output token has activations, attention and a logit lens like a prompt token.
 ``generate`` runs in the same regime as the trace: with ``intra_doc_mask`` only the last document (from the last
-``<|file_sep|>`` on) can influence the next token, so that document alone is fed, with a KV cache, on the plain causal
+document-start token on) can influence the next token, so that document alone is fed, with a KV cache, on the plain causal
 path. That is the same function as the packed-row forward at the last position (tested), at a fraction of the cost.
+The document start is ``config.bos_token_id``, which is what the model's mask uses; in the 1B exports that is the
+tokenizer's ``<|file_sep|>`` (id 15). A checkpoint where the two differ is reported when it is loaded.
 The token at position t is chosen from the logits at position t-1; each output token records that explicitly.
 
 Resource rules (the host also runs training data loading): CPU only, at most ``MAX_THREADS`` torch threads, one
@@ -38,6 +40,7 @@ the tests call with a small random model.
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import math
 import os
@@ -67,6 +70,7 @@ TOP_K = 5
 DEFAULT_MAX_NEW_TOKENS = 48    # output tokens generated when a request does not say
 MAX_NEW_TOKENS = 256           # hard cap per run; prompt + output also stays within MAX_PROMPT_TOKENS
 MAX_TEMPERATURE = 5.0
+MIN_TEMPERATURE = 1e-3         # smallest sampling temperature; below it logits / T overflows long before it matters. 0 = greedy
 MAX_SEED = 2 ** 32 - 1
 FILE_SEP_TOKEN = "<|file_sep|>"   # the document boundary of the tokenizer (id 15 in the 1B exports)
 STOP_REASONS = ("eos", "file_sep", "max_new_tokens", "window")
@@ -324,9 +328,24 @@ class GenSettings:
 
 
 def _number(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise PromptError(f"{name} must be a finite number")
-    return float(value)
+    try:
+        out = float(value)             # a JSON integer too large for a float raises here, not in a range check
+    except OverflowError:
+        raise PromptError(f"{name} must be a finite number") from None
+    if not math.isfinite(out):
+        raise PromptError(f"{name} must be a finite number")
+    return out
+
+
+def _p6(value: float | None) -> float | None:
+    """A probability for JSON: 6 decimals, except that a positive value too small for that keeps two significant
+    digits instead of becoming 0.0 (0.0 is reserved for "excluded", e.g. outside the top-p nucleus)."""
+    if value is None:
+        return None
+    out = round(value, 6)
+    return float(f"{value:.1e}") if out == 0.0 and value > 0.0 else out
 
 
 def _integer(value: Any, name: str) -> int:
@@ -343,8 +362,8 @@ def parse_generation(max_new_tokens: Any = None, temperature: Any = None, top_p:
     if not 0 <= n <= MAX_NEW_TOKENS:
         raise PromptError(f"max_new_tokens must be in 0..{MAX_NEW_TOKENS}")
     temp = 0.0 if temperature is None else _number(temperature, "temperature")
-    if not 0.0 <= temp <= MAX_TEMPERATURE:
-        raise PromptError(f"temperature must be in 0..{MAX_TEMPERATURE:g} (0 is greedy)")
+    if temp != 0.0 and not MIN_TEMPERATURE <= temp <= MAX_TEMPERATURE:
+        raise PromptError(f"temperature must be 0 (greedy) or in {MIN_TEMPERATURE:g}..{MAX_TEMPERATURE:g}")
     p = 1.0 if top_p is None else _number(top_p, "top_p")
     if not 0.0 < p <= 1.0:
         raise PromptError("top_p must be greater than 0 and at most 1")
@@ -362,6 +381,7 @@ class Generation:
     steps: list[dict[str, Any]]    # one record per generated token, see generate()
     stop_reason: str | None        # one of STOP_REASONS, or None when nothing was asked for
     decode: str                    # "kv_cache" or "recompute"
+    decode_reason: str | None      # why there was no KV cache (None when there was one)
     context_start: int             # index of the first token the model could see at the first step
     seed: int | None               # the seed of the sampling generator (None for greedy)
     seconds: float
@@ -374,9 +394,22 @@ def _sampling_dist(logits: torch.Tensor, temperature: float, top_p: float) -> to
     if top_p < 1.0:
         sp, si = torch.sort(p, descending=True)
         keep = (torch.cumsum(sp, dim=0) - sp) < top_p
+        keep[0] = True       # a top_p below float32's smallest positive value compares as 0 and would keep nothing
         p = torch.zeros_like(p).scatter_(0, si, torch.where(keep, sp, torch.zeros_like(sp)))
         p = p / p.sum()
     return p
+
+
+def _cache_refusal(model: torch.nn.Module) -> str | None:
+    """Why ``model.forward`` cannot be called with a KV cache, read from its signature; None when it can."""
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return "the model's forward signature cannot be read"
+    if any(q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values()):
+        return None
+    missing = [name for name in ("use_cache", "past_key_values") if name not in params]
+    return f"the model's forward has no {' / '.join(missing)}" if missing else None
 
 
 @torch.no_grad()
@@ -397,8 +430,11 @@ def generate(model: torch.nn.Module, ids: torch.Tensor, *, max_new_tokens: int, 
 
     Regime: the same as ``trace``. With ``intra_doc_mask`` the next token depends only on the last document (attention
     never crosses a document start and RoPE positions restart there), so only ``ids[context_start:]`` is fed, on the
-    plain causal path, which allows the KV cache. ``kv_cache``: None tries the cache and falls back to recomputing
-    the whole forward pass per step if the model refuses it; True requires it; False always recomputes.
+    plain causal path, which allows the KV cache. ``kv_cache``: None uses the cache when the model has one and
+    otherwise recomputes the whole forward pass per step (much slower; ``decode_reason`` says why, and the page shows
+    it); True requires the cache (422 without); False always recomputes. "Has none" means: the forward signature has
+    no ``use_cache`` / ``past_key_values``, the model raises ``NotImplementedError`` for them, or it returns no cache.
+    Any other exception of the cached forward is a bug and propagates.
 
     Cost per step: one forward of one token with the cache (prefill: one forward of the context); a full forward of
     the growing sequence without. Allocations: the cache, and a [V] float32 softmax (plus a sort when top_p < 1).
@@ -431,16 +467,23 @@ def generate(model: torch.nn.Module, ids: torch.Tensor, *, max_new_tokens: int, 
 
     cache: Any = None
     decode = "recompute"
+    decode_reason: str | None = "the caller asked for no cache" if kv_cache is False else None
     logits: torch.Tensor | None = None
     if max_new_tokens > 0 and kv_cache is not False:
-        try:
-            out = model(input_ids=torch.tensor([seq[start:]], dtype=torch.long), use_cache=True, packed_doc_mask=False)
-            if out.past_key_values is None:
-                raise ValueError("the model returned no cache")
-            cache, logits, decode = out.past_key_values, out.logits[0, -1], "kv_cache"
-        except (TypeError, ValueError, NotImplementedError) as exc:
-            if kv_cache:
-                raise PromptError(f"this model cannot generate with a KV cache ({type(exc).__name__})", 422) from exc
+        decode_reason = _cache_refusal(model)
+        if decode_reason is None:
+            try:
+                out = model(input_ids=torch.tensor([seq[start:]], dtype=torch.long), use_cache=True, packed_doc_mask=False)
+                # Reading out.past_key_values makes transformers log a one-time deprecation line ("use `cache`");
+                # it is the name OrreryForCausalLM's output and forward use, so it stays.
+                if out.past_key_values is None:
+                    decode_reason = "the model returned no cache"
+                else:
+                    cache, logits, decode = out.past_key_values, out.logits[0, -1], "kv_cache"
+            except NotImplementedError:
+                decode_reason = "the model raised NotImplementedError for use_cache"
+        if decode_reason is not None and kv_cache:
+            raise PromptError(f"this model cannot generate with a KV cache: {decode_reason}", 422)
     new_ids: list[int] = []
     steps: list[dict[str, Any]] = []
     stop: str | None = None
@@ -452,6 +495,8 @@ def generate(model: torch.nn.Module, ids: torch.Tensor, *, max_new_tokens: int, 
         if not bool(torch.isfinite(p_model).all()):
             raise PromptError("the model produced non-finite logits while generating", 500)
         p_samp = _sampling_dist(logits, temperature, top_p) if sampled else None
+        if p_samp is not None and not (bool(torch.isfinite(p_samp).all()) and float(p_samp.sum()) > 0.0):
+            raise PromptError("the sampling distribution is not finite at this temperature", 500)
         nxt = int(torch.multinomial(p_samp, 1, generator=rng)) if p_samp is not None else int(p_model.argmax())
         top = torch.topk(p_model, min(top_k, p_model.numel()))
         pos = len(seq)
@@ -485,7 +530,8 @@ def generate(model: torch.nn.Module, ids: torch.Tensor, *, max_new_tokens: int, 
             logits = None
     if stop is None and max_new_tokens > 0:
         stop = "max_new_tokens"
-    return Generation(ids=new_ids, steps=steps, stop_reason=stop, decode=decode, context_start=start,
+    return Generation(ids=new_ids, steps=steps, stop_reason=stop, decode=decode,
+                      decode_reason=None if decode == "kv_cache" else decode_reason, context_start=start,
                       seed=int(seed) if sampled and seed is not None else None, seconds=time.perf_counter() - t0)
 
 
@@ -605,7 +651,7 @@ class PromptEngine:
                 "limits": {
                     "max_prompt_tokens": MAX_PROMPT_TOKENS, "max_prompt_chars": MAX_PROMPT_CHARS,
                     "max_new_tokens": MAX_NEW_TOKENS, "default_max_new_tokens": DEFAULT_MAX_NEW_TOKENS,
-                    "max_temperature": MAX_TEMPERATURE,
+                    "max_temperature": MAX_TEMPERATURE, "min_temperature": MIN_TEMPERATURE,
                     "threads": min(MAX_THREADS, torch.get_num_threads()), "device": "cpu",
                     "precision": self.precision, "idle_unload_s": self.idle_unload_s, "concurrent_runs": 1,
                 },
@@ -681,6 +727,15 @@ class PromptEngine:
         tok.no_truncation()
         dt = time.perf_counter() - t0
         cfg = model.config
+        # The model splits documents at config.bos_token_id; the page and the docs call that token <|file_sep|>.
+        # They are the same id in the exports this was written for. Say so loudly when a checkpoint differs.
+        file_sep = tok.token_to_id(FILE_SEP_TOKEN)
+        doc_start = getattr(cfg, "bos_token_id", None)
+        sep_ok = file_sep is not None and doc_start is not None and int(file_sep) == int(doc_start)
+        if bool(getattr(cfg, "intra_doc_mask", False)) and not sep_ok:
+            print(f"[prompt mode] WARNING: checkpoint {name}: config.bos_token_id = {doc_start} but the tokenizer's "
+                  f"{FILE_SEP_TOKEN} is {file_sep}. Documents are split at id {doc_start} (the model's rule); "
+                  f"a {FILE_SEP_TOKEN} typed in a prompt will not start a new document.", file=sys.stderr, flush=True)
         with self._state:
             self._model, self._tok = model, tok
             self._loaded = {
@@ -691,6 +746,7 @@ class PromptEngine:
                     "hidden": int(cfg.hidden_size), "intermediate": int(cfg.intermediate_size),
                     "vocab": int(cfg.vocab_size), "intra_doc_mask": bool(getattr(cfg, "intra_doc_mask", False)),
                     "doc_start_id": getattr(cfg, "bos_token_id", None),
+                    "file_sep_id": file_sep, "doc_start_is_file_sep": sep_ok,
                     "value_residual": bool(getattr(cfg, "attn_value_residual", False)),
                     "tied_embeddings": model.lm_head.weight is model.model.embed_tokens.weight,
                 },
@@ -800,11 +856,11 @@ class PromptEngine:
                     "doc_start": doc_start is not None and tid == doc_start,
                     "output": True,
                     "gen": {
-                        "from_pos": int(step["from_pos"]), "p": round(step["p"], 6), "rank": int(step["rank"]),
+                        "from_pos": int(step["from_pos"]), "p": _p6(step["p"]), "rank": int(step["rank"]),
                         "mode": step["mode"],
-                        "p_sampling": round(step["p_sampling"], 6) if step["p_sampling"] is not None else None,
-                        "top": [{"id": int(a["id"]), "text": tok_text(int(a["id"])), "p": round(a["p"], 6),
-                                 "p_sampling": round(a["p_sampling"], 6) if a["p_sampling"] is not None else None,
+                        "p_sampling": _p6(step["p_sampling"]),
+                        "top": [{"id": int(a["id"]), "text": tok_text(int(a["id"])), "p": _p6(a["p"]),
+                                 "p_sampling": _p6(a["p_sampling"]),
                                  "chosen": int(a["id"]) == tid} for a in step["top"]],
                     },
                 })
@@ -840,6 +896,7 @@ class PromptEngine:
                     "seed": gen.seed if gen is not None else (gen_cfg.seed if gen_cfg.sampled else None),
                     "mode": "sampled" if gen_cfg.sampled else "greedy",
                     "decode": gen.decode if gen is not None else None,
+                    "decode_reason": gen.decode_reason if gen is not None else None,
                     "context_start": gen.context_start if gen is not None else None,
                     "eos_id": eos_id, "file_sep_ids": list(file_sep_ids),
                     # how far the trace's last-layer lens at t-1 is from the step that chose token t (same model,

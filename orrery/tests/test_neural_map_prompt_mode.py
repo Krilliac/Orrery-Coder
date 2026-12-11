@@ -443,7 +443,7 @@ def test_prompt_mode_node_unit_tests_pass() -> None:
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # exit 0 with nothing run would also look green: require the real suite, fully passing
-    assert counts.get("tests", 0) >= 64, f"expected both node suites to run their tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 71, f"expected both node suites to run their tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 
@@ -818,6 +818,7 @@ def test_engine_reaches_each_stop_reason(inf: Any, exports: Path, monkeypatch: p
 def test_window_and_cap_enforcement(inf: Any, exports: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     eng = _engine(inf, exports)
     assert eng.status()["limits"]["max_new_tokens"] == 256 and eng.status()["limits"]["default_max_new_tokens"] == 48
+    assert eng.status()["limits"]["min_temperature"] == 0.001 and eng.status()["limits"]["max_temperature"] == 5.0
     # default: 48 new tokens when the request does not say
     default = eng.run(CK, PROMPT)
     assert default["generation"]["max_new_tokens"] == 48 and default["output_len"] <= 48
@@ -847,7 +848,12 @@ def test_window_and_cap_enforcement(inf: Any, exports: Path, monkeypatch: pytest
     ("max_new_tokens", True), ("max_new_tokens", [8]),
     ("temperature", -0.1), ("temperature", 5.01), ("temperature", "hot"), ("temperature", True),
     ("temperature", float("nan")), ("temperature", float("inf")),
+    # an integer too large for a float (OverflowError in float()), and positive temperatures so small that
+    # logits / T overflows: all refused up front, never a 500 after the model has loaded
+    ("temperature", 10 ** 400), ("temperature", -(10 ** 400)), ("temperature", 1e-39), ("temperature", 1e-300),
+    ("temperature", 9.9e-4), ("temperature", 5e-324),
     ("top_p", 0), ("top_p", -0.5), ("top_p", 1.01), ("top_p", "0.9"), ("top_p", float("nan")),
+    ("top_p", 10 ** 400), ("max_new_tokens", 10 ** 400), ("seed", 10 ** 400),
     ("seed", -1), ("seed", 2 ** 32), ("seed", 1.5), ("seed", "7"), ("seed", False),
 ])
 def test_bad_generation_params_are_400(inf: Any, exports: Path, field: str, value: Any) -> None:
@@ -863,6 +869,8 @@ def test_generation_params_at_their_limits_are_accepted(inf: Any, exports: Path)
     eng = _engine(inf, exports)
     for extra in ({"max_new_tokens": 0}, {"max_new_tokens": 3, "temperature": 0, "top_p": 1, "seed": 0},
                   {"max_new_tokens": 3, "temperature": 5.0, "top_p": 0.01, "seed": 2 ** 32 - 1},
+                  {"max_new_tokens": 6, "temperature": 0.001, "top_p": 1e-300, "seed": 1},      # the smallest allowed
+                  {"max_new_tokens": 6, "temperature": 0.001, "top_p": 1, "seed": 1},
                   {"max_new_tokens": None, "temperature": None, "top_p": None, "seed": None}):
         body = json.dumps({"checkpoint": CK, "text": PROMPT, **extra}).encode()
         status, _, answer = inf.handle_post(eng, "/api/prompt/run", body)
@@ -961,22 +969,143 @@ def test_kv_cache_and_recompute_generate_the_same(inf: Any) -> None:
     # a model that refuses the cache is generated from by recomputing (kv_cache=None), or refused when it is required
     model = _model()
     real_forward = model.forward
+    ids = torch.tensor(IDS, dtype=torch.long)
+    want = inf.generate(model, ids, max_new_tokens=5)
+    assert want.decode == "kv_cache" and want.decode_reason is None
+    assert inf.generate(model, ids, max_new_tokens=5, kv_cache=False).decode_reason == "the caller asked for no cache"
 
-    def no_cache(*a: Any, **k: Any) -> Any:
+    def not_implemented(*a: Any, **k: Any) -> Any:
         if k.get("use_cache"):
-            raise ValueError("no cache here")
+            raise NotImplementedError("no cache here")
         return real_forward(*a, **k)
 
-    model.forward = no_cache                                  # instance attribute; the class is untouched
-    ids = torch.tensor(IDS, dtype=torch.long)
-    auto = inf.generate(model, ids, max_new_tokens=5)
-    assert auto.decode == "recompute"
+    def no_cache_params(input_ids: Any = None, packed_doc_mask: Any = None) -> Any:
+        return real_forward(input_ids=input_ids, packed_doc_mask=packed_doc_mask)
+
+    def returns_no_cache(*a: Any, **k: Any) -> Any:
+        out = real_forward(*a, **k)
+        out.past_key_values = None
+        return out
+
+    for fake, reason in ((not_implemented, "the model raised NotImplementedError for use_cache"),
+                         (no_cache_params, "the model's forward has no use_cache / past_key_values"),
+                         (returns_no_cache, "the model returned no cache")):
+        model.forward = fake                                  # instance attribute; the class is untouched
+        auto = inf.generate(model, ids, max_new_tokens=5)
+        assert auto.decode == "recompute" and auto.decode_reason == reason and auto.ids == want.ids
+        with pytest.raises(inf.PromptError) as err:
+            inf.generate(model, ids, max_new_tokens=5, kv_cache=True)
+        assert err.value.status == 422 and reason in str(err.value)
+        del model.forward
+
+    # any other failure of the cached forward is a bug: it must surface, not be hidden behind the slow path
+    def broken(*a: Any, **k: Any) -> Any:
+        if k.get("use_cache"):
+            raise ValueError("a real bug")
+        return real_forward(*a, **k)
+
+    model.forward = broken
+    with pytest.raises(ValueError, match="a real bug"):
+        inf.generate(model, ids, max_new_tokens=5)
     del model.forward
-    assert auto.ids == inf.generate(model, ids, max_new_tokens=5).ids
-    model.forward = no_cache
+
+
+def test_engine_reports_the_slow_path_and_its_reason(inf: Any, exports: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _engine(inf, exports)
+    fast = eng.run(CK, PROMPT, max_new_tokens=5)
+    assert fast["generation"]["decode"] == "kv_cache" and fast["generation"]["decode_reason"] is None
+    monkeypatch.setattr(inf, "_cache_refusal", lambda _m: "the model's forward has no use_cache")
+    slow = eng.run(CK, PROMPT, max_new_tokens=5)
+    assert slow["generation"]["decode"] == "recompute"
+    assert slow["generation"]["decode_reason"] == "the model's forward has no use_cache"
+    assert _out_ids(slow) == _out_ids(fast) and slow["generation"]["trace_check"]["top1_match"] is True
+
+
+def test_generation_in_bf16_runs_and_reports_how_it_compares_with_the_trace(inf: Any, exports: Path) -> None:
+    """bf16 is the default precision of the server. Rounding there makes near-ties flip between the cached step and
+    the full traced pass, so nothing here demands that they agree: the run must complete, every stored number must
+    be a probability, and trace_check must report what it found (top-1 agreement and the largest difference)."""
+    eng = inf.PromptEngine(exports, precision="bf16", idle_unload_s=0)
+    assert eng.status()["limits"]["precision"] == "bf16"
+    for kw in ({}, {"temperature": 0.9, "top_p": 0.95, "seed": 3}):
+        meta = eng.run(CK, PROMPT, max_new_tokens=40, **kw)
+        assert meta["timing"]["precision"] == "bf16" and meta["checkpoint"]["precision"] == "bf16"
+        assert 1 <= meta["output_len"] <= 40 and meta["stop_reason"] in inf.STOP_REASONS
+        assert meta["generation"]["decode"] == "kv_cache"
+        check = meta["generation"]["trace_check"]
+        assert isinstance(check["top1_match"], bool) and 0.0 <= check["max_abs_dp"] <= 1.0
+        for tk in meta["tokens"][meta["prompt_len"]:]:
+            g = tk["gen"]
+            assert g["from_pos"] == tk["i"] - 1 and 0.0 < g["p"] <= 1.0 and len(g["top"]) == 5
+            assert all(0.0 <= a["p"] <= 1.0 for a in g["top"])
+            assert g["top"][0]["p"] >= g["top"][-1]["p"]
+            if kw:
+                assert 0.0 < g["p_sampling"] <= 1.0
+            else:
+                assert g["rank"] == 0 and g["top"][0]["id"] == tk["id"]
+        # the readers work for output positions of a bf16 run
+        last = meta["n_tokens"] - 1
+        assert len(eng.token_info(meta["run_id"], last)["lens"]) == L + 1
+        assert len(eng.acts_bytes(meta["run_id"], "token", last)) == L * I * 2
+        # the same request again gives the same output in bf16 too (greedy, or sampled with its seed)
+        assert _out_ids(eng.run(CK, PROMPT, max_new_tokens=40, **kw)) == _out_ids(meta)
+
+
+def test_tiny_probabilities_are_not_rounded_to_zero(inf: Any) -> None:
+    assert inf._p6(None) is None
+    assert inf._p6(0.0) == 0.0                       # excluded stays exactly 0
+    assert inf._p6(0.1234567) == 0.123457
+    assert inf._p6(6e-7) == 1e-06 and inf._p6(5e-7) == 5e-07 and inf._p6(4.9e-7) == 4.9e-07
+    assert inf._p6(3.21e-9) == 3.2e-09 and inf._p6(1e-30) == 1e-30
+    # an extreme but allowed temperature: the sampling distribution stays finite, and tokens it all but excludes
+    # keep a positive (tiny) probability instead of 0.0
+    model = _model()
+    gen = inf.generate(model, torch.tensor(IDS, dtype=torch.long), max_new_tokens=4, temperature=inf.MIN_TEMPERATURE, seed=1)
+    assert len(gen.ids) == 4 and all(0.0 < s["p_sampling"] <= 1.0 for s in gen.steps)
+    # a top_p too small for float32 still keeps the top token (it used to keep nothing: NaN, then a crash)
+    tiny = inf._sampling_dist(torch.tensor([3.0, 1.0, 0.5, -2.0]), 1.0, 1e-300)
+    assert tiny.tolist() == [1.0, 0.0, 0.0, 0.0]
+    logits = torch.tensor([1000.0, 0.0, -1000.0])
+    d = inf._sampling_dist(logits, inf.MIN_TEMPERATURE, 1.0)
+    assert bool(torch.isfinite(d).all()) and float(d[0]) == 1.0
+
+
+def test_non_finite_sampling_distribution_is_reported_not_crashed(inf: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _model()
+    monkeypatch.setattr(inf, "_sampling_dist", lambda logits, _t, _p: torch.full_like(logits, float("nan")))
     with pytest.raises(inf.PromptError) as err:
-        inf.generate(model, ids, max_new_tokens=5, kv_cache=True)
-    assert err.value.status == 422
+        inf.generate(model, torch.tensor(IDS, dtype=torch.long), max_new_tokens=3, temperature=1.0, seed=1)
+    assert err.value.status == 500 and "sampling distribution" in str(err.value)
+
+
+def test_load_warns_when_doc_start_is_not_file_sep(inf: Any, exports: Path, tmp_path: Path,
+                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    import shutil
+    tokenizers = pytest.importorskip("tokenizers")
+
+    eng = _engine(inf, exports)
+    eng.run(CK, PROMPT, max_new_tokens=0)
+    arch = eng.status()["loaded"]["arch"]
+    assert arch["doc_start_id"] == BOS and arch["file_sep_id"] == BOS and arch["doc_start_is_file_sep"] is True
+    assert "WARNING" not in capsys.readouterr().err
+    # the same weights with a tokenizer whose <|file_sep|> is another id than config.bos_token_id
+    root = tmp_path / "exports"
+    shutil.copytree(exports / CK, root / CK)
+    vocab = {f"t{i}": i for i in range(V)}
+    vocab["<|file_sep|>"] = 6
+    del vocab["t6"]
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="t3"))
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tok.add_special_tokens(["<|file_sep|>"])
+    tok.save(str(root / CK / "hf" / "tokenizer.json"))
+    other = _engine(inf, root)
+    meta = other.run(CK, "t7 t8 <|file_sep|> t20 t5 t21", max_new_tokens=0)
+    err = capsys.readouterr().err
+    assert "WARNING" in err and "config.bos_token_id = 5" in err and "<|file_sep|> is 6" in err
+    arch = other.status()["loaded"]["arch"]
+    assert arch["file_sep_id"] == 6 and arch["doc_start_is_file_sep"] is False
+    assert meta["checkpoint"]["arch"]["doc_start_is_file_sep"] is False
+    assert [tk["doc"] for tk in meta["tokens"]] == [0, 0, 0, 0, 1, 1]        # split at id 5 (the model's rule), not at <|file_sep|>
 
 
 def test_generate_leaves_the_model_untouched(inf: Any) -> None:
