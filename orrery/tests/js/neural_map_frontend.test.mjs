@@ -2210,8 +2210,19 @@ test('brain panel: "Show me" closes the panel and costs at most one frame, plus 
     const O = fresh();
     O.t.setLightsOn(false);
     click(O, 'change');
-    assert.equal(plain(O.env.calls).filter((c) => c.startsWith('toast:')).length, 1);
+    assert.deepEqual(plain(O.env.calls).filter((c) => c.startsWith('toast:')), ['toast:No change light to replay: Light Up Changes is off']);
     assert.equal(runToIdle(O), 1);
+    // each of the other reasons the replay can light nothing has its own words
+    const why = (prep) => { const W = fresh(); prep(W); click(W, 'change'); runToIdle(W); return plain(W.env.calls).filter((c) => c.startsWith('toast:')); };
+    assert.deepEqual(why((W) => { W.t.circuitGroup.visible = false; }), ['toast:No change light to replay: Inter-Layer Circuits are hidden']);
+    assert.deepEqual(why((W) => { W.t.state.index = [{ id: 'b' }]; }), ['toast:No change light to replay: this snapshot has no earlier one loaded to compare with']);
+    assert.deepEqual(why((W) => { W.t.state.cacheJson.delete('a'); }), ['toast:No change light to replay: this snapshot has no earlier one loaded to compare with']);
+    assert.deepEqual(why((W) => { W.t.state.cacheJson.set('a', W.t.state.cacheJson.get('b')); }),
+      ['toast:No change light to replay: no circuit in the layer window or selection changed enough to light']);
+    assert.deepEqual(why((W) => { W.t.state.lMin = 18; W.t.state.lMax = 19; }),
+      ['toast:No change light to replay: no circuit in the layer window or selection changed enough to light']);
+    assert.deepEqual(why((W) => { W.t.state.index = []; }), ['toast:No change light to replay: no snapshot is loaded']);
+    assert.deepEqual(why(() => {}), [], 'and when it lights, no toast');
   }
   // strength with the circuits switched off: they come back through the page's own checkbox handler, still one frame
   {

@@ -851,7 +851,7 @@ prompt mode, §2.10).
 
 | Light | When | What is lit | Measured from |
 |---|---|---|---|
-| **Flash** (1.4 s) | the timeline moves to a newer snapshot: a scrub, a glide, *Morph* playback, or a new snapshot from the watcher that the playhead follows | circuits that **entered** the retained top set: a warm white light travelling from the source head to the target, brightest for the highest score. Circuits whose score **rose**: a glow in the circuit's own colour, scaled by the rise; a rise under a tenth of the largest one is left out. Circuits that **fell or left** the set: a short, dim, cool blue glow. The heads at both ends light with their circuit | weights: the retained circuits of the snapshot against the snapshot before it on the timeline, the same deltas as the *Growing Circuits* view (§2.5) |
+| **Flash** (1.4 s) | the timeline moves to a newer snapshot: a scrub, a glide, *Morph* playback, or a new snapshot from the watcher that the playhead follows | circuits that **entered** the retained top set: a warm white light travelling from the source head to the target, brightest for the highest score. Circuits whose score **rose**: a glow in one fixed orange-red (`#ff6b4a`), scaled by the rise; a rise under a tenth of the largest one is left out. Circuits that **fell or left** the set: a short, dim, cool blue glow. The heads at both ends light with their circuit | weights: the retained circuits of the snapshot against the snapshot before it on the timeline, the same deltas as the *Growing Circuits* view (§2.5) |
 | **Step pulse** (0.6 s, 30 frames per second) | an answered `/api/live` poll reports a higher `step` than the previous answered poll | a pale light running through the circuits on screen, from the lowest storey up. Brightness 0.3 to 1: the larger of grad norm ÷ 1.5 and the change in train loss ÷ 0.1 since the previous poll | telemetry: `step`, `grad_norm`, `loss` |
 | **Sync pulse** (1.2 s) | a poll reports a DiLoCo sync (`diloco_version` rose) or, in HF-cloud mode, a saved checkpoint: the same events as the wave | the step pulse at 1.5 times the brightness. If the timeline shows the latest snapshot, the 16 circuits that entered its retained set and the 16 that rose most are brighter still | telemetry for the event; weights for which circuits stand out |
 
@@ -921,9 +921,14 @@ Each row has a brain side, a model side, a fit badge and, where the page has one
 
 | Badge | Meaning |
 |---|---|
-| close fit | the same idea in both |
-| partial fit | the idea is shared, how it works differs |
-| loose fit | an analogy only |
+| partial fit | the same role, but the mechanism differs in ways that matter |
+| loose fit | a shared word or a shared idea, little else |
+
+No row is rated a close fit. The ratings are the ones in [BRAIN.md](BRAIN.md), and a test pins them row by
+row: connection strength, signal propagation, learning, what learning leaves behind, internal state, scale,
+memory, excitation and inhibition, and unused capacity are partial; information carrier, physical
+substrate, energy, neuromodulation and development are loose. The memory row merges BRAIN.md's long-term
+memory (partial) and working memory (loose).
 
 | Row | *Here, now* shows | Source | *Show me* |
 |---|---|---|---|
@@ -947,7 +952,7 @@ first snapshot (no ΔW), with nothing selected, or when prompt mode or the overl
 estimated. During cloud training the substrate row names the cloud GPU and the energy row stays “—”,
 because the cloud job does not report power and the local card is not the one training.
 
-The brain figures (about 86 billion neurons, about 10<sup>14</sup> synapses, about 20 W) are fixed text;
+The brain figures (about 86 billion neurons, about 10<sup>14</sup> to 10<sup>15</sup> synapses, about 20 W) are fixed text;
 their sources are in [BRAIN.md](BRAIN.md). In the page that file is named as a path, not linked: the page
 loads nothing from another origin.
 
@@ -955,11 +960,13 @@ loads nothing from another origin.
 *Close* closes it and focus returns to the button. Opening one of the two dialogs closes the other. The
 badges say their fit in words.
 
-**Cost.** Opening, closing and updating the panel is DOM work and draws no frame. Values update on the
-existing live poll while the panel is open; it has no timer of its own. A *Show me* closes the panel and
-asks for at most one frame. The change-light replay then runs its usual bounded burst (§2.13), or a held
-highlight under reduced motion; with *Light Up Changes* off, or on the first snapshot, a toast says why
-nothing lit.
+**Cost.** The panel's own code is DOM work and asks for no frame. Values update on the existing live poll
+while the panel is open, with no timer of its own, and a poll draws nothing. Opening, closing and
+*Show me* cost at most one frame per click: the page draws one frame for any click or key press outside a
+text field (§2.12), and a *Show me* that changes the scene shares that frame. The change-light replay then
+runs its usual bounded burst (§2.13), or a held highlight under reduced motion. When nothing lights, a
+toast gives the reason: *Light Up Changes* is off, *Inter-Layer Circuits* are hidden, the snapshot has no
+earlier one loaded to compare with, or no circuit in the layer window or selection changed enough.
 
 ---
 

@@ -241,7 +241,7 @@ def test_brain_model_panel_markup_and_wiring() -> None:
     assert re.findall(r'<th scope="col">(?:<span class="sr-only">)?([^<]+)', panel) == [
         "Comparison", "Brain", "This model", "Fit", "Here, now", "Show in the viewer"]
     rows = re.findall(r'<tr data-brain-row="([a-z]+)"><th scope="row">([^<]+)</th><td>(.+?)</td><td>(.+?)</td>'
-                      r'<td><span class="bm-fit bm-(close|partial|loose)">([a-z ]+)</span></td><td class="bm-live">(.+?)</td><td class="bm-act">(.*?)</td></tr>', panel)
+                      r'<td><span class="bm-fit bm-(partial|loose)">([a-z ]+)</span></td><td class="bm-live">(.+?)</td><td class="bm-act">(.*?)</td></tr>', panel)
     assert [r[0] for r in rows] == ["carrier", "strength", "propagation", "learning", "change", "state", "substrate", "scale", "energy",
                                     "memory", "balance", "neuromodulation", "development", "unused"]
     assert panel.count("<tr data-brain-row=") == len(rows) == 14
@@ -262,7 +262,8 @@ def test_brain_model_panel_markup_and_wiring() -> None:
     assert src("strength") == src("change") == "measured from weights"
     assert src("learning") == src("substrate") == src("energy") == "telemetry"
     assert src("state") == "activations for one prompt"
-    assert "86 billion neurons" in by_id["scale"][2] and "10<sup>14</sup> synapses" in by_id["scale"][2]
+    assert "86 billion neurons" in by_id["scale"][2] and "10<sup>14</sup> to 10<sup>15</sup> synapses" in by_id["scale"][2]
+    assert "kg" not in by_id["substrate"][2], "docs/BRAIN.md has no source for a brain mass"
     assert "20 W" in by_id["energy"][2] and "context window" in by_id["memory"][3] and "SwiGLU" in by_id["balance"][3]
     # no number of this model is typed into the table: its values are written by the page
     model_side = " ".join(r[3] for r in rows)
@@ -288,6 +289,51 @@ def test_brain_model_panel_markup_and_wiring() -> None:
     assert "live: link.lost ? null : state.live," in module and "arch: snap ? snap.arch : null," in module
     doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
     assert "### 2.14 Brain ↔ Model" in doc and "](BRAIN.md)" in doc
+
+
+# The "How close" column of docs/BRAIN.md (sections 3 and 4), row by row. BRAIN.md rates no comparison close.
+# "memory" merges its long-term memory (partial) and working memory (loose) rows.
+BRAIN_RATINGS = {
+    "carrier": "loose", "strength": "partial", "propagation": "partial", "learning": "partial", "change": "partial",
+    "state": "partial", "substrate": "loose", "scale": "partial", "energy": "loose", "memory": "partial",
+    "balance": "partial", "neuromodulation": "loose", "development": "loose", "unused": "partial",
+}
+# panel row -> the "Aspect" cell of the BRAIN.md row it takes its rating from
+BRAIN_DOC_ROWS = {
+    "carrier": "Information carrier", "strength": "Connection strength", "propagation": "Propagation", "learning": "Learning",
+    "change": "Learning", "state": "Internal state", "substrate": "Substrate", "scale": "Scale", "energy": "Energy",
+    "memory": "Long-term memory", "balance": "Excitation and inhibition", "neuromodulation": "Neuromodulation",
+    "development": "Development", "unused": "Unused capacity",
+}
+
+
+def test_brain_model_panel_ratings_match_brain_md() -> None:
+    html = _html().replace("\r\n", "\n")
+    panel = html[html.index('<section id="brain-overlay"'):]
+    panel = panel[:panel.index("</section>")]
+    shown = dict(re.findall(r'<tr data-brain-row="([a-z]+)">.*?<span class="bm-fit bm-([a-z]+)">', panel))
+    assert shown == BRAIN_RATINGS
+    words = dict(re.findall(r'<tr data-brain-row="([a-z]+)">.*?<span class="bm-fit bm-[a-z]+">([a-z ]+)</span>', panel))
+    assert words == {rid: f"{fit} fit" for rid, fit in BRAIN_RATINGS.items()}
+    # nothing is rated close: no badge, no style for one, and the header and the docs say so
+    assert "bm-close" not in html and "close fit</span>" not in html
+    lede = panel[panel.index('<p class="bm-lede" id="brain-lede">'):panel.index("</p>")]
+    assert "No row is a close fit." in lede and "<i>close fit</i>" not in lede
+    doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
+    section = doc[doc.index("### 2.14 Brain ↔ Model"):]
+    assert "| close fit |" not in section and "No row is rated a close fit." in section
+    # when docs/BRAIN.md is in the tree (it is written on another branch), its table has to agree
+    brain_md = ROOT / "docs" / "BRAIN.md"
+    if brain_md.is_file():
+        rated = {}
+        for line in brain_md.read_text(encoding="utf-8").splitlines():
+            cells = [c.strip() for c in line.split("|")]
+            if len(cells) >= 8 and cells[5] in ("close", "partial", "loose", "none"):
+                rated[cells[1]] = cells[5]
+        assert "close" not in rated.values()
+        for rid, aspect in BRAIN_DOC_ROWS.items():
+            assert rated.get(aspect) == BRAIN_RATINGS[rid], f"{rid}: BRAIN.md rates {aspect!r} {rated.get(aspect)!r}"
+        assert rated.get("Working memory") == "loose"
 
 
 def test_automation_hook_is_exposed() -> None:

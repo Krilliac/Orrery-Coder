@@ -406,7 +406,6 @@
   .bm-table tbody th { font-weight: 600; color: #f4f8ff; width: 15%; }
   .bm-table td { color: #c5d2ea; }
   .bm-fit { display: inline-block; padding: 1px 7px; border-radius: 9px; font-family: var(--mono); font-size: 9px; white-space: nowrap; border: 1px solid; }
-  .bm-close { color: var(--green); border-style: solid; }
   .bm-partial { color: var(--gold); border-style: dashed; }
   .bm-loose { color: var(--muted); border-style: dotted; }
   .bm-live { width: 21%; }
@@ -726,26 +725,26 @@
   </div>
   <div class="arch-body" id="brain-body" tabindex="0" role="document" aria-label="Brain and model comparison (scrollable)">
     <p class="bm-lede" id="brain-lede"><b>This compares mechanisms. Nothing here measures thoughts or feelings.</b>
-      Each row says how well the comparison holds: a <i>close fit</i> is the same idea in both, a <i>partial fit</i> shares the idea and differs in how it works, a <i>loose fit</i> is an analogy only.
+      Each row says how well the comparison holds: a <i>partial fit</i> is the same role with a mechanism that differs in ways that matter, a <i>loose fit</i> is a shared idea and little else. No row is a close fit.
       The values under <i>Here, now</i> are this model's own: <i>measured from weights</i> comes from the snapshot on the timeline, <i>telemetry</i> from the live training status, and <i>activations for one prompt</i> exist only in prompt mode. “—” means the page has no value. Long version: <code>docs/BRAIN.md</code> in the repository.</p>
     <table class="bm-table" id="brain-table">
       <caption class="sr-only">Brain and model, row by row: the brain side, the model side, how well the comparison fits, this model's current value, and a button that shows it in the viewer</caption>
       <thead><tr><th scope="col">Comparison</th><th scope="col">Brain</th><th scope="col">This model</th><th scope="col">Fit</th><th scope="col">Here, now</th><th scope="col"><span class="sr-only">Show in the viewer</span></th></tr></thead>
       <tbody id="brain-rows">
-        <tr data-brain-row="carrier"><th scope="row">Information carrier</th><td>Electrical spikes and chemical signals between cells</td><td>Vectors of numbers handed from layer to layer</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-carrier">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"></td></tr>
-        <tr data-brain-row="strength"><th scope="row">Connection strength</th><td>Synapse: how strongly one neuron drives another</td><td>Weight: one number in a matrix</td><td><span class="bm-fit bm-close">close fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-strength">—</span><small class="bm-src">measured from weights</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="strength" title="Energy lens and strongest circuits">Show me<span class="sr-only">: Energy lens and strongest circuits</span></button></td></tr>
+        <tr data-brain-row="carrier"><th scope="row">Information carrier</th><td>Electrical spikes and chemical signals between cells</td><td>Vectors of numbers handed from layer to layer</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-carrier">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="strength"><th scope="row">Connection strength</th><td>Synapse: how strongly one neuron drives another</td><td>Weight: one number in a matrix</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-strength">—</span><small class="bm-src">measured from weights</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="strength" title="Energy lens and strongest circuits">Show me<span class="sr-only">: Energy lens and strongest circuits</span></button></td></tr>
         <tr data-brain-row="propagation"><th scope="row">Signal propagation</th><td>Neurons fire when their input crosses a threshold, in loops, all the time</td><td>One forward pass per token, layer by layer, with no loops inside a pass</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-propagation">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="propagation" title="Open prompt mode">Show me<span class="sr-only">: Open prompt mode</span></button></td></tr>
         <tr data-brain-row="learning"><th scope="row">Learning</th><td>Plasticity: a synapse changes with the activity around it</td><td>Optimisation: one global loss moves every weight by gradient steps</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-learning">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="learning" title="Live telemetry readout">Show me<span class="sr-only">: Live telemetry readout</span></button></td></tr>
-        <tr data-brain-row="change"><th scope="row">What learning leaves behind</th><td>Synapses strengthened, weakened, grown or pruned</td><td>ΔW: how far the weights moved between two snapshots</td><td><span class="bm-fit bm-close">close fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-change">—</span><small class="bm-src">measured from weights</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="change" title="Plasticity lens and replay the change light">Show me<span class="sr-only">: Plasticity lens and replay the change light</span></button></td></tr>
+        <tr data-brain-row="change"><th scope="row">What learning leaves behind</th><td>Synapses strengthened, weakened, grown or pruned</td><td>ΔW: how far the weights moved between two snapshots</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-change">—</span><small class="bm-src">measured from weights</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="change" title="Plasticity lens and replay the change light">Show me<span class="sr-only">: Plasticity lens and replay the change light</span></button></td></tr>
         <tr data-brain-row="state"><th scope="row">Internal state</th><td>Ongoing electrical and chemical activity</td><td>Activations: they exist only while a prompt is being processed</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-state">—</span><small class="bm-src">activations for one prompt</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="state" title="Open prompt mode">Show me<span class="sr-only">: Open prompt mode</span></button></td></tr>
-        <tr data-brain-row="substrate"><th scope="row">Physical substrate</th><td>Living tissue: cells, blood, about 1.4 kg</td><td>Arithmetic on a GPU</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-substrate">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
-        <tr data-brain-row="scale"><th scope="row">Scale</th><td>About 86 billion neurons and about 10<sup>14</sup> synapses</td><td>Parameters (weights); a "neuron" here is one MLP unit</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-scale">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="substrate"><th scope="row">Physical substrate</th><td>Living tissue: cells that grow and repair</td><td>Arithmetic on a GPU</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-substrate">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="scale"><th scope="row">Scale</th><td>About 86 billion neurons and about 10<sup>14</sup> to 10<sup>15</sup> synapses</td><td>Parameters (weights); a "neuron" here is one MLP unit</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-scale">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"></td></tr>
         <tr data-brain-row="energy"><th scope="row">Energy</th><td>About 20 W</td><td>The GPU's power draw while training</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-energy">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
         <tr data-brain-row="memory"><th scope="row">Memory</th><td>Long-term in synapses; working memory in sustained activity</td><td>Long-term in weights; working memory is the context window</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-memory">—</span><small class="bm-src">from the run configuration</small></td><td class="bm-act"></td></tr>
-        <tr data-brain-row="balance"><th scope="row">Excitation and inhibition</th><td>A neuron is excitatory or inhibitory, for all its outputs</td><td>The sign of each weight; the SwiGLU gate scales a unit up or down</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-none">no live value</span></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="balance"><th scope="row">Excitation and inhibition</th><td>A neuron is excitatory or inhibitory, for all its outputs</td><td>The sign of each weight; the SwiGLU gate scales a unit up or down</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-none">no live value</span></td><td class="bm-act"></td></tr>
         <tr data-brain-row="neuromodulation"><th scope="row">Neuromodulation</th><td>Dopamine and others change how readily circuits learn</td><td>The learning-rate schedule: one multiplier for the whole model</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-neuromodulation">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
         <tr data-brain-row="development"><th scope="row">Development</th><td>Critical periods: very plastic early, stable later</td><td>Warmup, stable and decay phases of training</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-development">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
-        <tr data-brain-row="unused"><th scope="row">Unused capacity</th><td>Silent synapses: present, not yet in use</td><td>Under-trained tokens: embedding rows training rarely or never touched</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-unused">—</span><small class="bm-src">measured from weights and the training data</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="unused" title="Under-trained tokens list">Show me<span class="sr-only">: Under-trained tokens list</span></button></td></tr>
+        <tr data-brain-row="unused"><th scope="row">Unused capacity</th><td>Silent synapses: present, not yet in use</td><td>Under-trained tokens: embedding rows training rarely or never touched</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-unused">—</span><small class="bm-src">measured from weights and the training data</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="unused" title="Under-trained tokens list">Show me<span class="sr-only">: Under-trained tokens list</span></button></td></tr>
       </tbody>
     </table>
   </div>
@@ -5512,7 +5511,7 @@ const BRAIN_SHOW = {
   change() {
     setLens(LENSES.findIndex((l) => l.pal === 'plasticity'));
     const snap = curSnap();
-    if (!snap || !flashSnapshotChanges(snap)) showToast('No change light to replay: Light Up Changes is off, or this snapshot has no earlier one to compare with');
+    if (!snap || !flashSnapshotChanges(snap)) showToast(`No change light to replay: ${brainReplayWhy(snap)}`);
   },
   propagation() { brainOpenPrompt(); },
   state() { brainOpenPrompt(); },
@@ -5527,6 +5526,14 @@ const BRAIN_SHOW = {
     else showToast('The training-signals panel is not loaded');
   },
 };
+// Why the replay lit nothing, in the order flashSnapshotChanges gives up.
+function brainReplayWhy(snap) {
+  if (!snap) return 'no snapshot is loaded';
+  if (!lights.on) return 'Light Up Changes is off';
+  if (!circuitGroup.visible) return 'Inter-Layer Circuits are hidden';
+  if (!prevSnapshotOf(snap).json) return 'this snapshot has no earlier one loaded to compare with';
+  return 'no circuit in the layer window or selection changed enough to light';
+}
 function brainOpenPrompt() {
   const pm = window.__orreryPrompt;
   if (pm && typeof pm.open === 'function') pm.open();
