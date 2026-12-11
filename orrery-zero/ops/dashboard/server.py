@@ -814,8 +814,8 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
                 return {"ok": False, "error": f"Missing {launcher}"}
             log_path = self.run_dir / "coordinator_live.log"
             CREATE_NEW_PROCESS_GROUP = 0x00000200
-            DETACHED_PROCESS = 0x00000008
-            cflags = (CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS) if sys.platform == "win32" else 0
+            CREATE_NO_WINDOW = 0x08000000  # not DETACHED_PROCESS: powershell.exe without a console exits rc 0, script never runs
+            cflags = (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW) if sys.platform == "win32" else 0
             log_fh = log_path.open("a", encoding="utf-8", errors="replace")
             try:
                 subprocess.Popen(
