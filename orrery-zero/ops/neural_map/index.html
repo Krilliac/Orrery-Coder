@@ -3832,6 +3832,7 @@ const overlayHost = window.__orreryOverlayHost = {
   bandTooltip: () => false,
   toggleSignals: () => {},
   escape: () => false,
+  resetOverlayRetries: () => {},
 };
 const LENSES = [
   {
@@ -5228,6 +5229,7 @@ async function refreshNeuralCsrfToken() {
 document.getElementById('btn-rescan').onclick = async () => {
   const b = document.getElementById('btn-rescan');
   b.textContent = 'Scanning...';
+  overlayHost.resetOverlayRetries();      // overlay documents that were missing are looked for again
   try {
     const tok = window.__ORRERY_CSRF__ || '';
     const hasToken = tok && tok !== '__ORRERY_CSRF_TOKEN__';

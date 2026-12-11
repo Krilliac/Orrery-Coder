@@ -112,6 +112,48 @@ export function retryDelayMs(failures) {
   return Math.min(30000, 2000 * 2 ** Math.max(0, Math.min(10, failures - 1)));
 }
 
+// Loads the overlay document of a snapshot, at most once at a time per id, and backs off when it fails: the server
+// answers 404 for a snapshot that has no overlay document, and that answer does not change from one tick to the
+// next. want(id) is safe to call on every tick. It fetches when the id is not cached, not in flight, has failed
+// fewer than `limit` times and its wait (retryDelayMs) is over. onData(id) is called only when a document was
+// cached: a failure changes nothing that is shown, so it must not redraw anything. reset() forgets the failures
+// (Rescan, or a reloaded snapshot index), not the documents.
+//   fetchJson(id) -> Promise of the document, or of null / a rejection when there is none
+export const SNAPSHOT_RETRY_LIMIT = 6;
+export function makeSnapshotLoader({ fetchJson, now, onData, limit = SNAPSHOT_RETRY_LIMIT }) {
+  const cache = new Map();
+  const pending = new Set();
+  const failed = new Map();        // id -> { failures, retryAt }
+  let epoch = 0;                   // reset() while a fetch is in flight: its failure belongs to the old count
+  const ready = (id) => {
+    const f = failed.get(id);
+    return !f || (f.failures < limit && now() >= f.retryAt);
+  };
+  async function want(id) {
+    if (!id || cache.has(id) || pending.has(id) || !ready(id)) return false;
+    pending.add(id);
+    const started = epoch;
+    let doc = null;
+    try { doc = await fetchJson(id); } catch (e) { doc = null; }
+    pending.delete(id);
+    if (doc !== null && doc !== undefined) {
+      cache.set(id, doc);
+      failed.delete(id);
+      onData(id);
+    } else if (started === epoch) {
+      const failures = (failed.get(id) ? failed.get(id).failures : 0) + 1;
+      failed.set(id, { failures, retryAt: now() + retryDelayMs(failures) });
+    }
+    return true;
+  }
+  return {
+    cache, want,
+    reset() { failed.clear(); epoch += 1; },
+    failures: (id) => (failed.get(id) ? failed.get(id).failures : 0),
+    gaveUp: (id) => !!failed.get(id) && failed.get(id).failures >= limit,
+  };
+}
+
 // Where to move a panel so it no longer covers `other` (rects are { left, top, right, bottom } in CSS pixels).
 // Returns null when they do not overlap, else one of { bottom }, { left } or { right }: how far to pull that edge in.
 export function avoidOverlap(mine, other, gap = 8) {
@@ -513,7 +555,7 @@ const TABS = [['schedule', 'Schedule'], ['optimizer', 'Optimizer state'], ['fp8'
 function start(host) {
   const { THREE } = host;
   const D = host.dims;
-  const ui = { tab: 'schedule', open: false, run: null, snapId: '', cache: new Map(), pending: new Set(), optBound: '', optFailures: 0, optRetryAt: 0, optBusy: false, lensIndex: -1 };
+  const ui = { tab: 'schedule', open: false, run: null, snapId: '', cache: null, optBound: '', optFailures: 0, optRetryAt: 0, optBusy: false, lensIndex: -1 };
   const cur = () => ui.cache.get(ui.snapId) || null;
   // The page draws on demand: every change to something in the 3-D scene has to ask for a frame.
   const requestRender = () => { if (host.requestRender) host.requestRender(); };
@@ -1130,16 +1172,20 @@ function start(host) {
       if (ui.open) renderPanel();
     } catch (e) { /* the page works without overlays */ }
   }
-  async function loadSnapshot(id) {
-    if (ui.cache.has(id) || ui.pending.has(id)) return;
-    ui.pending.add(id);
-    try {
+  // A failed load is tried again after a growing wait and given up after SNAPSHOT_RETRY_LIMIT tries; it redraws
+  // nothing and leaves the optimizer field's own back-off alone (see makeSnapshotLoader).
+  const snapLoader = makeSnapshotLoader({
+    fetchJson: async (id) => {
       const res = await fetch(`/api/overlays/snapshot/${encodeURIComponent(id)}`);
-      if (res.ok) ui.cache.set(id, await res.json());
-    } catch (e) { /* retried on the next tick */ }
-    ui.pending.delete(id);
-    if (ui.snapId === id) onSnapshotData();
-  }
+      return res.ok ? res.json() : null;
+    },
+    now: () => performance.now(),
+    onData: (id) => { if (ui.snapId === id) onSnapshotData(); },
+  });
+  ui.cache = snapLoader.cache;
+  host.resetOverlayRetries = () => snapLoader.reset();       // Rescan: look again for what was missing
+  let seenIndexVersion = host.state.indexVersion;
+  // The snapshot on screen changed, or its overlay document arrived.
   function onSnapshotData() {
     updateMarkers();
     injectAnatomy();
@@ -1152,13 +1198,12 @@ function start(host) {
   setInterval(() => {
     const snap = host.curSnap();
     const id = snap ? snap.id : '';
+    if (host.state.indexVersion !== seenIndexVersion) { seenIndexVersion = host.state.indexVersion; snapLoader.reset(); }
     if (id !== ui.snapId) {
       ui.snapId = id;
-      if (id && !ui.cache.has(id)) loadSnapshot(id);
       onSnapshotData();
-    } else if (id && !ui.cache.has(id)) {
-      loadSnapshot(id);
     }
+    snapLoader.want(id);          // a no-op when it is cached, in flight, waiting to be retried or given up
     const lensOn = host.state.lens === ui.lensIndex;
     if (lensOn && ui.optBound !== ui.snapId) bindOptimizer();
     if (legendBar) legendBar.classList.toggle('ov-nodata', lensOn && !optReady());

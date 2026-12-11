@@ -753,6 +753,10 @@ window like the Architecture overlay and its tab row scrolls sideways. If the pr
 (`open(tab)`, `close()`, `current()`, `markers()`, `markerScreen(i)`, `optReady()`, `rope`) is an automation
 hook, unused by the page.
 
+A snapshot with no overlay document answers 404 on `/api/overlays/snapshot/<id>`. The page asks again
+after 2 s, 4 s, 8 s, 16 s and 30 s, then stops (six tries); a failed try draws nothing. *Rescan* and a
+reloaded snapshot index start the count again.
+
 ### 2.12 Rendering on demand, idle and ambient motion
 
 The scene is drawn **only while something changes**. The page shares its GPU with the training job
