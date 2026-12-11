@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional
 
 from .framework import Gate, GateResult, Row, RunContext, Verdict
+from .extra_langs import NEW_LANGS as _NEW_LANGS_T
 from .langscope import _FAMILY as _COMMENT_FAMILY
 from .langscope import _scan_comments, canonical_from_label, comment_spans
 
@@ -561,6 +562,7 @@ _PROSE_CUT = re.compile(r"[ \t]\|")
 _KV_ANNOTATION = re.compile(
     r"[&*?]?(?:optional|option|union|list|vec|array|str|string|bytes|any|object|none|null|nil|int|bool|boolean|unknown|"
     r"text|varchar|char)\b(?:[\[<(].*)?(?:[ \t]*(?:=.*|;|,))?[ \t]*$", re.IGNORECASE)
+_NEW_LANGS = frozenset(_NEW_LANGS_T)  # assembly, hlsl, glsl, cuda, wgsl, xml, toml: keys, not dataset labels
 _CODE_LANGS = frozenset((
     "python", "py", "typescript", "ts", "tsx", "javascript", "js", "jsx", "rust", "rs", "go", "c", "cpp", "c++", "java",
     "kotlin", "csharp", "c#", "php", "ruby", "rb", "lua", "swift", "scala", "dart", "haskell", "sql", "shell", "bash",
@@ -1737,6 +1739,8 @@ def _body_comment_lines(text: str, lang: Optional[str], parsers: Any = None) -> 
     Pure function; allocates one string per comment line.
     """
     key = canonical_from_label(lang) if lang else None
+    if key is None and lang and lang.strip().lower() in _NEW_LANGS:
+        key = lang.strip().lower()  # the new languages' own comment syntax (assembly ``;`` and ``@``), never the generic fallback
     if key is not None and (key == "python" or key in _COMMENT_FAMILY):
         spans = comment_spans(key, text, parsers)
         if not spans and parsers is not None:
@@ -1751,8 +1755,10 @@ def _body_comment_lines(text: str, lang: Optional[str], parsers: Any = None) -> 
     return [line for line in text.split("\n") if line.lstrip().lower().startswith(_BODY_COMMENT_START)]
 
 
-def leading_comment_block(text: str, max_lines: int = 60) -> str:
-    """The first contiguous comment region (at most ``max_lines`` lines), after blanks and a shebang."""
+def leading_comment_block(text: str, max_lines: int = 60, lang: Optional[str] = None) -> str:
+    """The first contiguous comment region (at most ``max_lines`` lines), after blanks and a shebang. ``lang`` assembly
+    also opens a comment with ``@`` (ARM GAS)."""
+    starts = _COMMENT_START + ("@",) if (lang or "").strip().lower() == "assembly" else _COMMENT_START
     out: list[str] = []
     started = False
     in_block = False
@@ -1769,7 +1775,7 @@ def leading_comment_block(text: str, max_lines: int = 60) -> str:
             out.append(line)
             if "*/" in s or "-->" in s or s.endswith('"""') or s.endswith("'''"):
                 in_block = False
-        elif s.lower().startswith(_COMMENT_START):
+        elif s.lower().startswith(starts):
             out.append(line)
             if (s.startswith("/*") and "*/" not in s) or (s.startswith("<!--") and "-->" not in s) or \
                     (s[:3] in ('"""', "'''") and s.count(s[:3]) == 1):
@@ -2681,7 +2687,7 @@ class FileLicenceScanner:
                     if val and val.lower() not in _NULLISH:
                         values.append(val)
             self._markdown_prose_values(text, values, soft, allow_h1=label in _PROSE_LANGS)
-        if label in _CODE_LANGS or not label:
+        if label in _CODE_LANGS or label in _NEW_LANGS or not label:
             banner_spans: Optional[tuple[list[int], list[int]]] = None
             for m in _BANNER_LICENSE.finditer(text):
                 nl = text.rfind("\n", max(0, m.start() - 300), m.start())
@@ -2692,7 +2698,7 @@ class FileLicenceScanner:
                     in_comment = "*/" not in bstrip[2:]
                 elif bstrip.startswith("<!--"):
                     in_comment = "-->" not in bstrip[4:]
-                elif bstrip.startswith(_COMMENT_LEAD):
+                elif bstrip.startswith(_COMMENT_LEAD) or (label == "assembly" and bstrip.startswith("@")):
                     in_comment = True
                 if not in_comment:
                     for opener in ("//", "/*", "<!--"):
@@ -2707,6 +2713,8 @@ class FileLicenceScanner:
                 if not in_comment:
                     if banner_spans is None:
                         canon = canonical_from_label(label) if label else None
+                        if canon is None and label in _NEW_LANGS:
+                            canon = label
                         if canon is not None and canon in _COMMENT_FAMILY:
                             raw_spans = comment_spans(canon, text, None)
                             if canon == "python":
@@ -2947,7 +2955,7 @@ class FileLicenceScanner:
         # literals (licence pickers, constants) are not searched, and compatibility remarks are skipped.
         # Both token scans also read the NFKC views of the comment text (a fullwidth "GPL v3", "GPL<ZWSP>v3"); the
         # comment lines themselves are found on the original text, so the grammar/lexer runs once.
-        lead = leading_comment_block(text)
+        lead = leading_comment_block(text, lang=lang)
         if lead:
             for view in _nfkc_views(lead):
                 for rx in (_BARE_TOKEN, _BARE_TOKEN_CS):

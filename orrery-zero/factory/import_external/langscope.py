@@ -1,4 +1,4 @@
-"""Language scope (the 25 canonical languages) and the English-comment gate. No language-ID model."""
+"""Language scope (the 25 canonical languages, plus the opt-in languages of extra_langs) and the English-comment gate. No language-ID model."""
 from __future__ import annotations
 
 import functools
@@ -8,7 +8,7 @@ import tokenize
 import unicodedata
 from typing import Any, Optional
 
-from . import reuse
+from . import extra_langs, reuse
 from .framework import Gate, GateResult, Row, RunContext
 
 _ALIASES = {
@@ -19,8 +19,13 @@ _ALIASES = {
 }
 
 
-def canonical_from_label(label: Any) -> Optional[str]:
-    """Dataset language label -> one of the 25 canonical keys, or None."""
+def canonical_from_label(label: Any, extended: bool = False) -> Optional[str]:
+    """Dataset language label -> one of the 25 canonical keys, or None.
+
+    ``extended=True`` additionally resolves the languages of ``extra_langs.NEW_LANGS`` when the 25-language lookup finds
+    nothing, so the answer for every label the 25 know is the same either way. Callers pass ``extra_langs.extended_for``
+    of the source's language set; the default keeps every existing source on the 25-language behaviour.
+    """
     if not isinstance(label, str) or not label.strip():
         return None
     key = label.strip().lower()
@@ -31,19 +36,25 @@ def canonical_from_label(label: Any) -> Optional[str]:
     mapped = reuse.fm.GITHUB_LANG_MAP.get(label.strip())
     if mapped:
         return mapped
-    return reuse.fm.STARCODER_FOLDER_MAP.get(key)
+    mapped = reuse.fm.STARCODER_FOLDER_MAP.get(key)
+    if mapped is None and extended:
+        return extra_langs.label_to_key(label)
+    return mapped
 
 
-def canonical_from_path(path: str) -> Optional[str]:
+def canonical_from_path(path: str, extended: bool = False) -> Optional[str]:
     gh = reuse.fm.github_lang_from_path(path)
     if gh:
-        return reuse.fm.GITHUB_LANG_MAP.get(gh) or reuse.fm.GITHUB_LANG_MAP.get(gh.title())
+        got = reuse.fm.GITHUB_LANG_MAP.get(gh) or reuse.fm.GITHUB_LANG_MAP.get(gh.title())
+        if got is None and extended:
+            return extra_langs.path_to_key(path)  # e.g. ``.asm`` is "Assembly" upstream, which the 25 do not map
+        return got
     low = (path or "").lower()
     for ext, lang in ((".json", "json"), (".yaml", "yaml"), (".yml", "yaml"), (".kt", "kotlin"), (".kts", "kotlin"),
                       (".mk", "makefile"), (".cmake", "cmake")):
         if low.endswith(ext):
             return lang
-    return None
+    return extra_langs.path_to_key(path) if extended else None
 
 
 class LanguageScopeGate(Gate):
@@ -54,9 +65,10 @@ class LanguageScopeGate(Gate):
         spec = ctx.spec
         if row.config is not None and row.config in spec.excluded_configs:
             return self.drop("config_excluded", config=row.config)
-        lang = canonical_from_label(row.lang)
+        ext = extra_langs.extended_for(spec.languages)
+        lang = canonical_from_label(row.lang, ext)
         if lang is None and not (isinstance(row.lang, str) and row.lang.strip()):
-            lang = canonical_from_path(row.path)
+            lang = canonical_from_path(row.path, ext)
             if lang is None:
                 return self.drop("lang_unmapped")
         if lang is None:
@@ -91,12 +103,32 @@ _FAMILY.update({
     "lua": _cfg(("--",), (("--[[", "]]"),), "\"'"), "html": _cfg((), (("<!--", "-->"),), ""),
     "batch": _cfg(("::", "REM ", "rem "), (), ""),
 })
+# Languages added after the 25 (``extra_langs``). Assembly dialects differ: ``;`` (x86 NASM/MASM, Z80, 6502), ``#`` (GAS on
+# x86 / RISC-V / MIPS, and preprocessor lines, which then count as comment text), ``//`` and ``/* */`` (GAS C-style, ARM64),
+# ``@`` (ARM GAS). ``!`` (SPARC), ``|`` (m68k GAS) and column-0 ``*`` (m68k) are not recognised.
+_C_LIKE = _cfg(("//",), (("/*", "*/"),), "\"")
+_FAMILY.update({
+    "assembly": _cfg((";", "#", "//", "@"), (("/*", "*/"),), "\"'"),
+    "hlsl": _C_LIKE, "glsl": _C_LIKE, "cuda": _C_LIKE, "wgsl": _C_LIKE,
+    "xml": _cfg((), (("<!--", "-->"),), ""), "toml": _cfg(("#",), (), "\"'"),
+})
 
 
-def _skip_string(text: str, i: int, q: str, n: int) -> int:
-    """End index (exclusive) of a single-line string starting at ``i``, or -1 when it does not close on its line."""
+def _skip_string(text: str, i: int, q: str, n: int, dead: Optional[set[int]] = None) -> int:
+    """End index (exclusive) of a single-line string starting at ``i``, or -1 when it does not close on its line.
+
+    ``dead`` (optional, one set per quote character per scan) memoises positions from which a scan is known to fail: what the
+    scan does from position ``j`` depends only on ``j`` and ``q``, so a later opener that reaches a dead position fails too.
+    That keeps a long line of unclosed, escaped quotes linear instead of quadratic; the result is the same either way.
+    """
     j = i + 1
+    seen: list[int] = []
     while j < n:
+        if dead is not None:
+            if j in dead:
+                dead.update(seen)
+                return -1
+            seen.append(j)
         c = text[j]
         if c == "\\":
             j += 2
@@ -104,8 +136,12 @@ def _skip_string(text: str, i: int, q: str, n: int) -> int:
         if c == q:
             return j + 1
         if c == "\n":
+            if dead is not None:
+                dead.update(seen)
             return -1
         j += 1
+    if dead is not None:
+        dead.update(seen)
     return -1
 
 
@@ -115,6 +151,7 @@ def _scan_comments(text: str, cfg: dict[str, Any]) -> list[tuple[int, int]]:
         return []
     rx = re.compile("|".join(re.escape(m) for m in sorted(set(markers), key=len, reverse=True)))
     spans: list[tuple[int, int]] = []
+    dead: dict[str, set[int]] = {}
     n = len(text)
     i = 0
     while i < n:
@@ -123,7 +160,7 @@ def _scan_comments(text: str, cfg: dict[str, Any]) -> list[tuple[int, int]]:
             break
         tok, s = m.group(0), m.start()
         if tok in cfg["quotes"] and len(tok) == 1:
-            end = _skip_string(text, s, tok, n)
+            end = _skip_string(text, s, tok, n, dead.setdefault(tok, set()))
             i = end if end > 0 else s + 1
             continue
         blk = next((b for b in cfg["block"] if b[0] == tok), None)

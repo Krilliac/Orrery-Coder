@@ -9,8 +9,10 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping, Optional
 
-from . import reuse
+from . import extra_langs, reuse
 from .licence import LicencePolicy, NoTrainingScanner, SourceBlocked
+
+_ALLOWED_LANGS = frozenset(reuse.CANONICAL_LANGS) | frozenset(extra_langs.NEW_LANGS)
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
@@ -244,9 +246,9 @@ def load_source(src: Path | str | Mapping[str, Any], *, revision: Optional[str] 
         langset = frozenset(langs)
     else:
         raise SpecError(f"{name}: languages must be a list or 'canonical_minus_markdown'")
-    unknown = langset - set(reuse.CANONICAL_LANGS)
+    unknown = langset - _ALLOWED_LANGS
     if unknown:
-        raise SpecError(f"{name}: languages outside the 25 canonical languages: {sorted(unknown)}")
+        raise SpecError(f"{name}: languages outside the 25 canonical languages and the added ones ({', '.join(extra_langs.NEW_LANGS)}): {sorted(unknown)}")
     date_policy = _parse_date_policy(name, raw.get("date_policy") or {})
     licence_allow = _parse_licence_allow(name, raw.get("licence_allow"))
     blocklist = _parse_blocklist(name, raw.get("decon_blocklist"), raw.get("decon_blocklist_file"))

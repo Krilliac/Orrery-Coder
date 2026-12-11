@@ -36,6 +36,7 @@ import pyarrow.parquet as pq
 from ..dates import StackV3FileTimestampProvider, parse_timestamp
 from ..framework import Row
 from ..intake import SchemaError
+from ..extra_langs import extended_for
 from ..langscope import canonical_from_label, canonical_from_path
 
 # Names from the dataset card; dotted names descend into nested structs.
@@ -176,7 +177,8 @@ class StackV3TrainAdapter:
         if isinstance(label, str) and label in aliases:
             label = aliases[label]
         if self.cfg["prefilter_languages"] and self.languages is not None:
-            lang = canonical_from_label(label) or (canonical_from_path(path) if not label else None)
+            ext = extended_for(self.languages)
+            lang = canonical_from_label(label, ext) or (canonical_from_path(path, ext) if not label else None)
             if lang is None or lang not in self.languages:
                 self.stats["files_skipped_language"] += 1
                 return None
