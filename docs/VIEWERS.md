@@ -762,7 +762,7 @@ it draws no frames, and *Render Quality* reads `idle`.
 | Situation | Frames |
 |---|---|
 | New data (a snapshot, a live poll that changes the scene), a selection, lens, toggle, slider, resize, an overlay or prompt-mode change | one frame, plus as many as the motion it starts needs |
-| Motion that ends by itself: camera travel, timeline glide, the sync wave, orbit damping after a drag or wheel, hover and selection emphasis | every display frame until it ends (in an unfocused window: at the ambient frame rate, 12 frames per second at least) |
+| Motion that ends by itself: camera travel, timeline glide, the sync wave, orbit damping after a drag or wheel, hover and selection emphasis, a change light (§2.13) | every display frame until it ends (in an unfocused window: at the ambient frame rate, 12 frames per second at least) |
 | Motion the user started: *Morph* playback, *Auto-Orbit* | every display frame while the window is focused |
 | Nothing above (idle), or the window is not focused | the **Ambient frame rate** setting: *Off* (default) = none; *6*, *12*, *24*, *30* = that many frames per second; *60* = every display frame |
 | Tab hidden | none; one frame when it is shown again |
@@ -829,13 +829,65 @@ frame. The states:
 | `— fps` | drawing at the display rate, no full second measured yet (also the text before the first frame) |
 | `≤N fps` | a timer-paced rate, `N` = 6, 12, 24 or 30: the *Ambient frame rate* while idle or unfocused, or motion that ends by itself finishing in an unfocused window (`≤12 fps` with *Off* or *6*) |
 | `waiting for focus` | *Morph* playback or *Auto-Orbit* is on, the window is not focused and *Ambient frame rate* is *Off*: no frames until the window is focused (the *Pause* and *Auto-Orbit: ON* buttons keep their state) |
-| `idle` | nothing is moving: no frames |
+| `idle` | nothing is moving: no frames (also while a still change light is held, §2.13) |
 | `paused` | the tab is hidden |
 
 For add-on code: `requestRender()` (also `host.requestRender` for `overlays.mjs` and `prompt_mode.js`)
 must follow every change to what the scene shows; a change without it is not drawn until the next
 frame something else asks for. Prompt mode has no frame loop: the page calls its `host.onFrame` once
 per drawn frame.
+
+### 2.13 Light Up Changes
+
+*Anatomy Visibility → Light Up Changes* (on by default) lights the circuits when training changes the
+model. There are two sources, and the legend under the toggles names the source of each colour.
+**None of the lights is an activation**: nothing here shows which circuits a prompt uses (that is
+prompt mode, §2.10).
+
+| Light | When | What is lit | Measured from |
+|---|---|---|---|
+| **Flash** (1.4 s) | the timeline moves to a newer snapshot: a scrub, a glide, *Morph* playback, or a new snapshot from the watcher that the playhead follows | circuits that **entered** the retained top set: a warm white light travelling from the source head to the target, brightest for the highest score. Circuits whose score **rose**: a glow in the circuit's own colour, scaled by the rise; a rise under a tenth of the largest one is left out. Circuits that **fell or left** the set: a short, dim, cool blue glow. The heads at both ends light with their circuit | weights: the retained circuits of the snapshot against the snapshot before it on the timeline, the same deltas as the *Growing Circuits* view (§2.5) |
+| **Step pulse** (0.6 s) | an answered `/api/live` poll reports a higher `step` than the previous answered poll | a pale light running through the circuits on screen, from the lowest storey up. Brightness 0.3 to 1: the larger of grad norm ÷ 1.5 and the change in train loss ÷ 0.1 since the previous poll | telemetry: `step`, `grad_norm`, `loss` |
+| **Sync pulse** (1.2 s) | a poll reports a DiLoCo sync (`diloco_version` rose) or, in HF-cloud mode, a saved checkpoint: the same events as the wave | the step pulse at 1.5 times the brightness. If the timeline shows the latest snapshot, the 16 circuits that entered its retained set and the 16 that rose most are brighter still | telemetry for the event; weights for which circuits stand out |
+
+A flash compares a snapshot with the one directly before it, also when the playhead jumped over
+several. Moving to an older snapshot, the first snapshot shown, and a snapshot with no earlier one
+(`circuit_delta_basis` `none`) light nothing. Lights follow the circuits: the storey window or the
+selection limits them, and with *Inter-Layer Circuits* off there are none. One light runs at a time:
+a flash replaces a pulse, and a pulse does not start during a flash or a sync pulse. At most 128
+circuits are lit, the brightest first. The *⚡ Pulse* button replays the wave only.
+
+If the link is lost, nothing pulses: a pulse needs an answered poll, a running pulse goes out, and
+the first answered poll afterwards is a new baseline and not a step. A flash is measured from
+snapshots and does not depend on the link.
+
+**Cost.** Every light ends by itself. While it runs it is motion that ends by itself (§2.12): every
+display frame in a focused window, then the page is `idle` again. With training running and the
+window in use, a step pulse on each 2.5 s poll means the page draws for about a quarter of the time
+instead of not at all; switch the toggle off to get that back. A 0.6 s pulse never fills the full
+second that *Auto* quality measures; a 1.4 s flash can, and that second is a real run of
+display-rate frames. The buffers are allocated once and written only when a light starts; while it
+runs, one shader uniform moves it.
+
+| Situation | Flash | Step pulse | Sync pulse |
+|---|---|---|---|
+| Focused window, or the pointer or keyboard used in the last 1.5 s | moves, every display frame | moves | moves |
+| Unfocused window, *Ambient frame rate* 6 to 60 | moves at that rate (12 fps at least) | moves | moves |
+| Unfocused window, *Ambient frame rate* *Off* | still | not shown | still |
+| `prefers-reduced-motion` | still | not shown | still |
+| Tab hidden, or the toggle off | not shown | not shown | not shown |
+
+A **still** light is one highlight with no travel: one frame draws it, a single timer takes it down
+1.6 s later with one more frame, and no frame is drawn in between (the readout says `idle`).
+
+*Ambient speed* (§2.12) scales how fast a light runs: at 0.25× a flash takes 5.6 s, at 3× under
+half a second. *Density & Filters → Change Light Intensity* (0.25× to 2×) scales brightness only.
+Both settings are stored in the browser:
+
+| Setting | `localStorage` key | Stored as |
+|---|---|---|
+| *Light Up Changes* | `orrery.neuralMap.lightChanges` | `on`, `off` (anything else: on) |
+| *Change Light Intensity* | `orrery.neuralMap.lightIntensity` | the number, e.g. `1.5` |
 
 ---
 

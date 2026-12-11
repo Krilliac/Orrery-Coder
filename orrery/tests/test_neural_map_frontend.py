@@ -157,8 +157,60 @@ def test_ambient_sliders_are_wired() -> None:
     assert "amb-btn" not in html and "data-ambient" not in html and "AMBIENT_FPS" not in module
     # one timer at the chosen rate, the display itself for 60, and a readout that names the rate
     assert "const rateSched = (fps) => (fps <= 0 ? '' : fps >= AMBIENT_DISPLAY_FPS ? 'run' : 'slow');" in module
-    assert len(re.findall(r"\bsetTimeout\(slowTick,", module)) == 1
+    # two timers in the page, in branches that exclude each other: the ambient rate, and the hold of a still light
+    assert len(re.findall(r"\bsetTimeout\(slowTick,", module)) == 2
+    assert "loop.timer = setTimeout(slowTick, Math.max(0, due - performance.now() - SLOW_SLACK_MS));" in module
     assert "if (loop.sched === 'slow') return `≤${loop.slowFps} fps`;" in module
+
+
+def test_light_up_changes_controls_and_honesty() -> None:
+    """"Light Up Changes": a toggle that is on by default, an intensity slider, and a legend that says where each
+    light is measured from. The lights are finite: buffers allocated once, one uniform moves them."""
+    html = _html()
+    module = _module(html)
+    row = re.search(r'<div class="toggle-row"><label title="([^"]+)"><input type="checkbox" id="chk-lights" checked>'
+                    r'<span class="dot"[^>]*></span>Light Up Changes<span class="tg-note"[^>]*>([^<]+)</span></label></div>', html)
+    assert row, "the Light Up Changes toggle is missing or not checked by default"
+    tip, note = row.group(1), row.group(2)
+    assert note == "weights · telemetry"
+    for phrase in ("measured from the weights", "live telemetry", "not which circuits were active",
+                   "then the page stops drawing again", "draws for part of every few seconds",
+                   "With reduced motion", "one still highlight", "step pulses are not shown"):
+        assert phrase in tip, f"the toggle's tooltip no longer says: {phrase}"
+    # the toggle sits with the other anatomy toggles, the slider with the other sliders
+    anatomy = html[html.index("Anatomy Visibility"):html.index("Density &amp; Filters")]
+    assert 'id="chk-lights"' in anatomy and 'id="lights-legend"' in anatomy
+    filters = html[html.index("Density &amp; Filters"):html.index("Render Quality")]
+    assert re.search(r'<div class="sr-head"><span>Change Light Intensity</span><span class="sr-val" id="val-lights">1×</span></div>\s*'
+                     r'<input type="range" id="rng-lights" min="0\.25" max="2" value="1" step="0\.25" aria-label="[^"]+" aria-valuetext="1×" />', filters)
+    # the legend: every colour, and for each group where it is measured from; nothing is called an activation
+    legend = html[html.index('<div class="lights-legend" id="lights-legend"'):]
+    legend = legend[:legend.index("</div>")]
+    labels = re.findall(r"<span><i style=\"background:[^\"]+\"></i>([^<]+)</span>", legend)
+    assert labels == ["entered top set", "score rose", "fell or left", "step pulse, stronger on a sync"], labels
+    sources = re.findall(r'<span class="ll-src">([^<]+)</span>', legend)
+    assert sources == ["weight change between snapshots · measured from weights", "live telemetry · not activations"], sources
+    assert "None of them is an activation." in legend
+    # wiring and storage
+    assert "document.getElementById('chk-lights').onchange = (e) => setLightsOn(e.target.checked);" in module
+    assert "document.getElementById('rng-lights').oninput = (e) => setLightsGain(e.target.value);" in module
+    assert "const LIGHTS_KEY = 'orrery.neuralMap.lightChanges';" in module
+    assert "const LIGHTS_GAIN_KEY = 'orrery.neuralMap.lightIntensity';" in module
+    assert "getItem(LIGHTS_KEY) !== 'off'" in module, "on unless the user switched it off"
+    # every light has a fixed length, and the lengths are short
+    m = re.search(r"const LIGHTS = \{ flashS: ([\d.]+), syncS: ([\d.]+), pulseS: ([\d.]+), holdMs: (\d+),", module)
+    assert m, "the light durations moved"
+    flash_s, sync_s, pulse_s, hold_ms = float(m.group(1)), float(m.group(2)), float(m.group(3)), int(m.group(4))
+    assert 0.6 <= pulse_s <= sync_s <= flash_s <= 1.5 and 500 <= hold_ms <= 2500
+    # drawn from what the page already has: the snapshot pair's retained circuits, and the live poll
+    assert "const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json);" in module
+    assert "const stepStrength = livePulseStrength(liveNow, lights.lastLive);" in module
+    # cheap: two preallocated objects with one shared shader function, no per-frame buffer writes
+    assert module.count("new THREE.ShaderMaterial({\n  uniforms: { ...lightsU,") == 2
+    assert "const MAX_LIGHT_EDGES = 128;" in module
+    fill = module[module.index("function lightsFill(items) {"):module.index("function lightable(c) {")]
+    assert "needsUpdate = true" in fill and "new Float32Array" not in fill and "new THREE." not in fill
+    assert module.count("lightsFill(") == 2, "lightsFill is defined once and called once, when a light starts"
 
 
 def test_automation_hook_is_exposed() -> None:

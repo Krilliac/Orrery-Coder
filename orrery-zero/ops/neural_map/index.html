@@ -256,6 +256,12 @@
   .amb-ticks span:last-child { left: auto; right: 0; transform: none; }
   .amb-ticks span.on { color: var(--cyan); }
 
+  /* what the "Light Up Changes" colours mean, and where each one is measured from */
+  .lights-legend { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 2px 9px; font-size: 9.5px; color: var(--muted); line-height: 1.35; }
+  .lights-legend i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; }
+  .lights-legend .ll-src { flex-basis: 100%; font-family: var(--mono); font-size: 8.5px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.04em; }
+  .lights-legend.off { opacity: 0.45; }
+
   /* Right Inspector Panel */
   #right-dock {
     position: fixed; top: 68px; right: 12px; bottom: 112px; width: 324px; z-index: 15;
@@ -507,7 +513,14 @@
         <div class="toggle-row"><label><input type="checkbox" id="chk-embed" checked><span class="dot" style="background:#8ce7ff"></span>Token Embedding Base (PCA)</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-tie" checked><span class="dot" style="background:var(--gold)"></span>Tied Embed↔LM-Head &amp; Mask</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-pulses" checked><span class="dot" style="background:#fff08a"></span>Signal Photons<span class="tg-note" style="white-space:nowrap" title="Circuit photons run only along the circuits of a selected head or storey">on selection</span></label></div>
+        <div class="toggle-row"><label title="Lights up the circuits when training changes the model. A flash when the timeline moves to a newer snapshot shows weight changes between the two snapshots, measured from the weights: circuits that entered the retained top set, circuits whose score rose, and circuits that fell or left. A soft pulse on each new training step, stronger on a sync, is live telemetry (step, grad norm, loss): it shows that training moved, not which circuits were active. Each light lasts about a second and then the page stops drawing again, so while training runs and this window is in use the page draws for part of every few seconds. With reduced motion, or in an unfocused window with Ambient frame rate Off, a weight change is one still highlight and step pulses are not shown."><input type="checkbox" id="chk-lights" checked><span class="dot" style="background:#ffeb9e"></span>Light Up Changes<span class="tg-note" style="white-space:nowrap">weights · telemetry</span></label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-labels" checked><span class="dot" style="background:#c8d6f2"></span>Storey Labels</label></div>
+      </div>
+      <div class="lights-legend" id="lights-legend" title="What the lights of Light Up Changes mean. None of them is an activation.">
+        <span><i style="background:#ffeb9e"></i>entered top set</span><span><i style="background:var(--cyan)"></i>score rose</span><span><i style="background:#4d75ff"></i>fell or left</span>
+        <span class="ll-src">weight change between snapshots · measured from weights</span>
+        <span><i style="background:#e6f0ff"></i>step pulse, stronger on a sync</span>
+        <span class="ll-src">live telemetry · not activations</span>
       </div>
     </div>
 
@@ -520,6 +533,10 @@
       <div class="slider-row" style="margin-top:7px;">
         <div class="sr-head"><span>Neuron Brightness</span><span class="sr-val" id="val-n-alpha">1.0×</span></div>
         <input type="range" id="rng-alpha" min="0.2" max="2.4" value="1.0" step="0.1" aria-label="Neuron brightness" />
+      </div>
+      <div class="slider-row" style="margin-top:7px;" title="How bright the lights of Light Up Changes are. It changes brightness only, not how long they last or how many frames are drawn.">
+        <div class="sr-head"><span>Change Light Intensity</span><span class="sr-val" id="val-lights">1×</span></div>
+        <input type="range" id="rng-lights" min="0.25" max="2" value="1" step="0.25" aria-label="Change light intensity" aria-valuetext="1×" />
       </div>
       <div class="slider-row" style="margin-top:7px;">
         <div class="sr-head"><span>Circuit Top-% Cutoff</span><span class="sr-val" id="val-circ-pct">5%</span></div>
@@ -861,6 +878,60 @@
         ? `${untracked} of ${total} retained circuits have no prior score (not retained in the previous snapshot) and are excluded from Δ and from the growing view`
         : `all ${total} retained circuits have a measured Δ`) + ` · ${src}${churn}`,
     };
+  }
+
+  // ---- change lights ("Light Up Changes") ------------------------------------------
+  // What changed in the retained circuits of `snap` against the snapshot before it, as plain data for the flash:
+  //   new      in this snapshot's retained set and not in the previous one's
+  //   up/down  the score moved by more than `floor` (ds, measured the same way as the growing view)
+  //   dropped  in the previous retained set and not in this one (drawn from the previous snapshot's entry)
+  // amount is 0..1 within its kind (new: 0.5..1 by score). Each kind keeps its `cap` largest. No baseline = no
+  // events. Without `prevSnap`, "new" is known only for a snapshot whose extractor stated the retained_topk basis.
+  const CHANGE_CAPS = { new: 48, up: 32, down: 16, dropped: 16 };
+  function circuitChangeEvents(snap, prevSnap, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const floor = isNum(o.floor) ? o.floor : 0.0005;
+    const caps = { ...CHANGE_CAPS, ...(o.caps && typeof o.caps === 'object' ? o.caps : {}) };
+    const info = circuitDeltaInfo(snap, prevSnap);
+    const found = { new: [], up: [], down: [], dropped: [] };
+    const counts = { new: 0, up: 0, down: 0, dropped: 0 };
+    if (info.basis === 'none') return { events: [], counts, basis: info.basis };
+    const prevCirc = prevSnap && typeof prevSnap === 'object' && Array.isArray(prevSnap.circuits)
+      ? prevSnap.circuits.filter((c) => c && typeof c === 'object') : null;
+    const prevKeys = prevCirc ? new Set(prevCirc.map(circKey)) : null;
+    const keys = new Set();
+    for (const c of info.list) {
+      const k = circKey(c);
+      keys.add(k);
+      const isNew = prevKeys ? !prevKeys.has(k) : (info.basis === 'retained_topk' && c.ds === null && c.dstate !== 'first');
+      if (isNew) found.new.push({ c, mag: isNum(c.s) ? Math.abs(c.s) : 0 });
+      else if (isNum(c.ds) && c.ds > floor) found.up.push({ c, mag: c.ds });
+      else if (isNum(c.ds) && c.ds < -floor) found.down.push({ c, mag: -c.ds });
+    }
+    if (prevCirc) for (const pc of prevCirc) if (!keys.has(circKey(pc))) found.dropped.push({ c: pc, mag: isNum(pc.s) ? Math.abs(pc.s) : 0 });
+    const events = [];
+    for (const kind of ['new', 'up', 'down', 'dropped']) {
+      const list = found[kind].sort((a, b) => b.mag - a.mag);
+      counts[kind] = list.length;
+      const top = list.length ? Math.max(1e-9, list[0].mag) : 1;
+      for (const { c, mag } of list.slice(0, Math.max(0, toNum(caps[kind]) || 0))) {
+        const rel = clamp(mag / top, 0, 1);
+        events.push({ kind, amount: kind === 'new' ? 0.5 + 0.5 * rel : rel, sl: c.sl, sh: c.sh, dl: c.dl, dk: c.dk, dh: c.dh });
+      }
+    }
+    return { events, counts, basis: info.basis };
+  }
+  // How bright the telemetry pulse of one live poll is, 0.3..1; 0 = no new training step since the previous poll
+  // (or no previous poll to compare with). now / prev: { step, loss, gradNorm }; gradNorm is 0..1.5 and already 0
+  // when the reading is stale or not from this trainer (gradNormWobble).
+  function livePulseStrength(now, prev) {
+    const n = now && typeof now === 'object' ? now : {}, p = prev && typeof prev === 'object' ? prev : {};
+    const step = toNum(n.step), was = toNum(p.step);
+    if (step === null || was === null || step <= was) return 0;
+    const grad = isNum(n.gradNorm) ? clamp(n.gradNorm / 1.5, 0, 1) : 0;
+    const loss = toNum(n.loss), lossWas = toNum(p.loss);
+    const moved = loss !== null && lossWas !== null ? clamp(Math.abs(loss - lossWas) / 0.1, 0, 1) : 0;
+    return 0.3 + 0.7 * Math.max(grad, moved);
   }
 
   // ---- artifact identity ---------------------------------------------------------
@@ -1334,7 +1405,7 @@
     resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
     keepPin, snapshotHeld, declutterLabels,
     DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
-    circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary,
+    circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
     pulseButton, toastText, validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub,
@@ -1356,7 +1427,7 @@ const {
   validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
   keepPin, snapshotHeld, declutterLabels,
-  circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary,
+  circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength,
 } = window.__orreryMapTest;
 
 // =========================================================================
@@ -1483,7 +1554,7 @@ const state = {
   lastHfCkptStep: null,
   shockY: -999,
   shockStrength: 0,
-  circCurves: [],       // active rendered circuit specs for signal photons
+  circCurves: [],       // active rendered circuit specs for signal photons and change lights
   showLabels: true,
   reduceMotion: !!(reduceMotionQuery && reduceMotionQuery.matches),
   quality: 'auto',
@@ -1498,7 +1569,8 @@ if (state.reduceMotion) state.autoOrbit = false;
 //   requestRender()   one call for every change to what the scene shows (data, selection, lens, toggles, camera,
 //                     resize, overlays, prompt mode). It draws one frame; scheduleNext() keeps frames coming for
 //                     as long as something is still moving, then lets the loop stop.
-//   finite motion     camera travel, timeline glide, shock wave, orbit damping, emphasis easing, hover: every
+//   finite motion     camera travel, timeline glide, shock wave, orbit damping, emphasis easing, hover, a
+//                     moving change light ("Light Up Changes"): every
 //                     frame while the window is attended; while it is not, at the ambient frame rate (FINISH_FPS
 //                     at least) until they finish.
 //   open-ended motion Morph playback and Auto-Orbit (both started by the user): every frame while attended.
@@ -1606,6 +1678,96 @@ function renderAmbientControls() {
 document.getElementById('rng-amb-fps').oninput = (e) => setAmbientFps(AMBIENT_RATES[Number(e.target.value)]);
 document.getElementById('rng-amb-speed').oninput = (e) => setAmbientSpeed(e.target.value);
 renderAmbientControls();
+
+// ---- "Light Up Changes": when a light runs, and for how long ----------------------------------------------------
+// One light at a time, and every light ends: it is finite motion while it moves, and the loop stops after it.
+//   'flash'  the timeline moved to a newer snapshot: weight changes between the two (measured from weights)
+//   'pulse'  a live poll reported a new training step (telemetry)
+//   'sync'   a live poll reported a DiLoCo sync or a saved cloud checkpoint (telemetry)
+// A light is still (one highlight, no travel) with reduced motion, and in an unattended window with Ambient frame
+// rate Off: one frame puts it up, one timer takes it down after holdMs, and no frame is drawn in between. A step
+// pulse is not shown still. What is lit, and how, is the business of lightsFill (further down, needs the scene).
+const LIGHTS = { flashS: 1.4, syncS: 1.2, pulseS: 0.6, holdMs: 1600, gainMin: 0.25, gainMax: 2, gainStep: 0.25 };
+const LIGHTS_KEY = 'orrery.neuralMap.lightChanges';       // 'on' | 'off'
+const LIGHTS_GAIN_KEY = 'orrery.neuralMap.lightIntensity';
+const parseLightsGain = (raw) => {
+  const n = Number(raw);
+  if (raw === null || raw === '' || !Number.isFinite(n)) return 1;
+  return Math.max(LIGHTS.gainMin, Math.min(LIGHTS.gainMax, Math.round(n / LIGHTS.gainStep) * LIGHTS.gainStep));
+};
+const lights = {
+  on: (() => { try { return window.localStorage.getItem(LIGHTS_KEY) !== 'off'; } catch (err) { return true; } })(),
+  gain: (() => { try { return parseLightsGain(window.localStorage.getItem(LIGHTS_GAIN_KEY)); } catch (err) { return 1; } })(),
+  kind: '',             // '' = no light | 'flash' | 'pulse' | 'sync'
+  t: 0,                 // seconds the light has run; advances on drawn frames, at the "Ambient speed"
+  dur: 0,               // seconds it runs for
+  still: false,         // a still highlight instead of a moving light
+  holdUntil: 0,         // performance.now() at which a still highlight is taken down
+  refId: null,          // id of the snapshot the timeline shows (the nearer one of a morphing pair)
+  lastLive: null,       // { step, loss, gradNorm } of the previous answered live poll; null after a lost link
+};
+const lightsMoving = () => lights.kind !== '' && !lights.still;
+// Starts a light. Returns 'move', 'still', or '' when it is not shown.
+function lightsStart(kind) {
+  if (!lights.on || document.hidden) return '';
+  if (lights.kind === 'flash' && kind !== 'flash') return '';     // telemetry does not interrupt a weight change
+  if (lights.kind === 'sync' && kind === 'pulse') return '';
+  const still = state.reduceMotion || (!loopAttended() && loop.ambientFps === 0);
+  if (still && kind === 'pulse') return '';                        // a step every few seconds is not worth a still picture
+  lights.kind = kind;
+  lights.t = 0;
+  lights.dur = kind === 'flash' ? LIGHTS.flashS : kind === 'sync' ? LIGHTS.syncS : LIGHTS.pulseS;
+  lights.still = still;
+  lights.holdUntil = still ? performance.now() + LIGHTS.holdMs : 0;
+  requestRender();
+  return still ? 'still' : 'move';
+}
+function lightsStop() {
+  lights.kind = '';
+  lights.t = 0;
+  lights.still = false;
+  lights.holdUntil = 0;
+}
+// Once per drawn frame, before it is drawn: dt seconds of light time, and the end of the light.
+function lightsStep(dt) {
+  if (lights.kind === '') return;
+  if (lights.still) { if (performance.now() >= lights.holdUntil) lightsStop(); return; }
+  if (state.reduceMotion) { lightsStop(); return; }                // motion was switched off while it ran
+  lights.t += dt * loop.ambientSpeed;
+  if (lights.t >= lights.dur) lightsStop();
+}
+// Lights `items` (see lightsFill) as a light of `kind`, if there is something to light and the light may run.
+function lightUp(kind, items) {
+  if (!items.length || !lightsStart(kind)) return false;
+  lightsFill(items);
+  return true;
+}
+function setLightsOn(on) {
+  lights.on = !!on;
+  try { window.localStorage.setItem(LIGHTS_KEY, lights.on ? 'on' : 'off'); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  if (!lights.on) lightsStop();
+  renderLightsControls();
+  requestRender();
+}
+function setLightsGain(v) {
+  lights.gain = parseLightsGain(String(v));
+  try { window.localStorage.setItem(LIGHTS_GAIN_KEY, String(lights.gain)); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  renderLightsControls();
+  requestRender();
+}
+function renderLightsControls() {
+  const text = ambientSpeedText(lights.gain);
+  const el = document.getElementById('rng-lights');
+  el.value = String(lights.gain);
+  el.disabled = !lights.on;
+  el.setAttribute('aria-valuetext', text);
+  document.getElementById('val-lights').textContent = text;
+  document.getElementById('chk-lights').checked = lights.on;
+  document.getElementById('lights-legend').classList.toggle('off', !lights.on);
+}
+document.getElementById('chk-lights').onchange = (e) => setLightsOn(e.target.checked);
+document.getElementById('rng-lights').oninput = (e) => setLightsGain(e.target.value);
+renderLightsControls();
 // Pointer or keyboard use on the page: attention, and one frame. Also the safety net for a control whose handler
 // changes the scene without calling requestRender() itself. Events that cannot change the scene by themselves are
 // left out, so typing in the prompt box or scrolling a dock does not draw the 3-D scene once per key or wheel
@@ -2704,6 +2866,206 @@ photonPoints.raycast = () => {};
 photonPoints.visible = !state.reduceMotion;
 scene.add(photonPoints);
 
+// =========================================================================
+// Change lights ("Light Up Changes"): up to MAX_LIGHT_EDGES circuits lit along their length, and their two ends
+// =========================================================================
+// Buffers are allocated once and written only when a light starts (lightsFill). While it runs, one uniform (uP,
+// its progress) moves it: nothing is computed per frame on the CPU. Each lit circuit has
+//   aU     position along the circuit, 0 at the source head, 1 at the target
+//   aCol   colour (linear), aAmp brightness, aT0 the progress at which this circuit starts
+//   aMode  0 = a light travelling from source to target with a fading trail, 1 = the whole circuit glows and fades
+const MAX_LIGHT_EDGES = 128;
+const LIGHT_SEG = 10;
+const LIGHT_COL = {
+  new: lin(1.00, 0.92, 0.62).clone(),        // entered the retained set
+  down: lin(0.30, 0.46, 1.00).clone(),       // score fell, or left the retained set
+  live: lin(0.90, 0.94, 1.00).clone(),       // telemetry: a training step or a sync
+};
+const lightsU = { uP: { value: 0 }, uStill: { value: 0 }, uGain: { value: 1 } };
+const LIGHT_GLSL = /* glsl */ `
+  attribute float aU;
+  attribute vec3 aCol;
+  attribute float aAmp;
+  attribute float aT0;
+  attribute float aMode;
+  uniform float uP;
+  uniform float uStill;
+  uniform float uGain;
+  uniform float uFogD;
+  varying vec3 vCol;
+  vec3 lightColour(float dist) {
+    float q = clamp((uP - aT0) / 0.6, 0.0, 1.0);
+    float head = q * 1.3 - 0.15;
+    float x = (aU - head) / 0.13;
+    float travel = (exp(-x * x) + 0.3 * step(aU, head) * (1.0 - q)) * smoothstep(0.0, 0.06, q) * (1.0 - smoothstep(0.9, 1.0, q));
+    float glow = smoothstep(0.0, 0.18, q) * (1.0 - smoothstep(0.35, 1.0, q));
+    float level = mix(mix(travel, glow, aMode), 0.7, uStill);
+    return aCol * (aAmp * uGain * level * exp(-uFogD * uFogD * dist * dist));
+  }
+`;
+const lightLineGeo = new THREE.BufferGeometry();
+const lightNodeGeo = new THREE.BufferGeometry();
+for (const [geo, n] of [[lightLineGeo, MAX_LIGHT_EDGES * LIGHT_SEG * 2], [lightNodeGeo, MAX_LIGHT_EDGES * 2]]) {
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  geo.setAttribute('aU', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setAttribute('aCol', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  geo.setAttribute('aAmp', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setAttribute('aT0', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setDrawRange(0, 0);
+}
+const lightLines = new THREE.LineSegments(lightLineGeo, new THREE.ShaderMaterial({
+  uniforms: { ...lightsU, uFogD: shared.uFogD },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: LIGHT_GLSL + /* glsl */ `
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vCol = lightColour(-mv.z);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    varying vec3 vCol;
+    void main() { gl_FragColor = vec4(vCol, 1.0); }
+  `,
+}));
+const lightNodes = new THREE.Points(lightNodeGeo, new THREE.ShaderMaterial({
+  uniforms: { ...lightsU, uFogD: shared.uFogD, uPx: shared.uPx, uViewScale: shared.uViewScale },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: LIGHT_GLSL + /* glsl */ `
+    uniform float uPx;
+    uniform float uViewScale;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      float d = max(6.0, -mv.z);
+      vCol = lightColour(d);
+      gl_PointSize = min(2.2 * uViewScale * uPx / d, 90.0 * uPx);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    varying vec3 vCol;
+    void main() {
+      float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
+      if (d > 1.0) discard;
+      gl_FragColor = vec4(vCol * pow(1.0 - d, 2.0), 1.0);
+    }
+  `,
+}));
+for (const obj of [lightLines, lightNodes]) {
+  obj.frustumCulled = false;
+  obj.raycast = () => {};
+  obj.visible = false;
+  scene.add(obj);
+}
+// The two ends of a circuit, and the bowed middle of its curve written into `mid`. null for an edge whose heads
+// this page does not draw.
+function circuitEnds(c, mid) {
+  const toKV = c.dk === 'K' || c.dk === 'V';
+  const p0 = Q_POS[c.sl * NUM_Q + c.sh];
+  const p1 = toKV ? KV_POS[c.dl * NUM_KV + c.dh] : Q_POS[c.dl * NUM_Q + c.dh];
+  if (!p0 || !p1) return null;
+  mid.copy(p0).lerp(p1, 0.5);
+  const rr = Math.hypot(mid.x, mid.z);
+  if (rr > 0.1) {
+    const push = c.dk === 'Q2' ? 3.4 : (toKV ? -0.6 : 1.5);    // Q/Q2 bow outward, K/V dip inward
+    mid.x += (mid.x / rr) * push;
+    mid.z += (mid.z / rr) * push;
+  }
+  return [p0, p1];
+}
+const _lightMid = new THREE.Vector3();
+// Writes the circuits to light into the buffers. items: [{ c: { sl, sh, dl, dk, dh }, col: THREE.Color (linear),
+// amp, t0: 0..0.4, mode: 0 | 1 }], brightest first; anything past MAX_LIGHT_EDGES is left out.
+function lightsFill(items) {
+  const L = lightLineGeo.attributes, N = lightNodeGeo.attributes;
+  let n = 0;
+  for (const it of items) {
+    if (n >= MAX_LIGHT_EDGES) break;
+    const ends = circuitEnds(it.c, _lightMid);
+    if (!ends) continue;
+    const [p0, p1] = ends;
+    const put = (A, v, x, y, z, u) => {
+      A.position.array[v * 3] = x; A.position.array[v * 3 + 1] = y; A.position.array[v * 3 + 2] = z;
+      A.aU.array[v] = u;
+      A.aCol.array[v * 3] = it.col.r; A.aCol.array[v * 3 + 1] = it.col.g; A.aCol.array[v * 3 + 2] = it.col.b;
+      A.aAmp.array[v] = it.amp; A.aT0.array[v] = it.t0; A.aMode.array[v] = it.mode;
+    };
+    const at = (v, u) => {                      // the same quadratic curve the circuit itself is drawn on
+      const a = (1 - u) * (1 - u), b = 2 * (1 - u) * u, cc = u * u;
+      put(L, v, a * p0.x + b * _lightMid.x + cc * p1.x, a * p0.y + b * _lightMid.y + cc * p1.y, a * p0.z + b * _lightMid.z + cc * p1.z, u);
+    };
+    for (let k = 0; k < LIGHT_SEG; k++) {
+      at((n * LIGHT_SEG + k) * 2, k / LIGHT_SEG);
+      at((n * LIGHT_SEG + k) * 2 + 1, (k + 1) / LIGHT_SEG);
+    }
+    put(N, n * 2, p0.x, p0.y, p0.z, 0);
+    put(N, n * 2 + 1, p1.x, p1.y, p1.z, 1);
+    n++;
+  }
+  for (const A of [L, N]) for (const name of ['position', 'aU', 'aCol', 'aAmp', 'aT0', 'aMode']) A[name].needsUpdate = true;
+  lightLineGeo.setDrawRange(0, n * LIGHT_SEG * 2);
+  lightNodeGeo.setDrawRange(0, n * 2);
+  return n;
+}
+// Which circuits a light may touch: the ones inside the storey window, or of the selection, like the circuits
+// themselves.
+function lightable(c) {
+  return state.selected ? circuitFilter(c, state.selected) : (c.sl >= state.lMin && c.dl <= state.lMax);
+}
+// The timeline moved to the newer snapshot `ref`: light what changed in its circuits against the one before it.
+function flashSnapshotChanges(ref) {
+  if (!lights.on || !circuitGroup.visible) return false;
+  const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json);
+  const items = [];
+  const rank = { new: 0, up: 0 };
+  for (const e of events) {
+    if (!lightable(e)) continue;
+    if (e.kind === 'new') items.push({ c: e, col: LIGHT_COL.new, amp: 0.9 + 0.7 * e.amount, t0: Math.min(0.4, 0.012 * rank.new++), mode: 0 });
+    else if (e.kind === 'up') {
+      if (e.amount < 0.1) continue;                                 // "rose sharply": a tenth of the largest rise at least
+      const b = COL[e.dk] || COL.Q2;
+      items.push({ c: e, col: lin(b[0], b[1], b[2]).clone(), amp: 0.5 + 0.9 * e.amount, t0: Math.min(0.3, 0.1 + 0.008 * rank.up++), mode: 1 });
+    } else items.push({ c: e, col: LIGHT_COL.down, amp: 0.3 + 0.35 * e.amount, t0: 0, mode: 1 });
+  }
+  return lightUp('flash', items);
+}
+// A live poll reported training progress: a light runs up through the circuits on screen, storey by storey.
+// strength 0..1 is how large the update was (grad norm or loss change). A sync also picks out the circuits that
+// changed most in the latest snapshot, when that is the snapshot on screen. Telemetry, not activations.
+function lightUpLive(kind, strength) {
+  if (link.lost || !lights.on || !circuitGroup.visible || !state.circCurves.length) return false;
+  const span = Math.max(1, NUM_LAYERS - 1);
+  const items = state.circCurves.map((spec) => ({
+    c: spec.c, col: LIGHT_COL.live, amp: strength * (0.35 + 0.55 * spec.strength) * (kind === 'sync' ? 1.5 : 1),
+    t0: 0.4 * (spec.c.sl / span), mode: 0,
+  }));
+  if (kind === 'sync') {
+    const latest = state.index.length ? state.cacheJson.get(state.index[state.index.length - 1].id) : null;
+    if (latest && latest.id === lights.refId) {
+      const key = (c) => `${c.sl}:${c.sh}:${c.dl}:${c.dk}:${c.dh}`;
+      const byKey = new Map(items.map((it) => [key(it.c), it]));
+      for (const e of circuitChangeEvents(latest, prevSnapshotOf(latest).json, { caps: { new: 16, up: 16, down: 0, dropped: 0 } }).events) {
+        if (!lightable(e)) continue;
+        const amp = 1.2 + 0.8 * e.amount;
+        const hit = byKey.get(key(e));
+        if (hit) hit.amp = Math.max(hit.amp, amp);
+        else items.push({ c: e, col: LIGHT_COL.live, amp, t0: 0.4 * (e.sl / span), mode: 0 });
+      }
+    }
+  }
+  items.sort((a, b) => b.amp - a.amp);
+  return lightUp(kind, items);
+}
+// Called with the snapshot the timeline shows, on every timeline update: a move to a newer one is a flash.
+function noteTimelineRef(ref) {
+  if (ref.id === lights.refId) return;
+  const was = lights.refId === null ? -1 : state.index.findIndex((e) => e.id === lights.refId);
+  const now = state.index.findIndex((e) => e.id === ref.id);
+  lights.refId = ref.id;
+  if (was >= 0 && now > was) flashSnapshotChanges(ref);
+}
+
 // Embedding cloud (created on first snapshot)
 let embedPointsObj = null;
 let embedCurrentData = [];
@@ -2879,6 +3241,7 @@ function applyTimelinePosition(tVal, forceRebuild = false) {
   updateStageRibs(frac < 0.5 ? jA : jB);
   updateEmbeddings(jA, jB, frac);
   updateCircuits(jA, jB, frac);
+  noteTimelineRef(frac < 0.5 ? jA : jB);
   applyEmphasis();
   renderInspector(frac < 0.5 ? jA : jB);
   drawTimeline();
@@ -3261,17 +3624,9 @@ function updateCircuits(jA, jB, frac) {
   const mid = new THREE.Vector3();
 
   for (const c of filtered) {
-    const p0 = Q_POS[c.sl * NUM_Q + c.sh];
-    const toKV = c.dk === 'K' || c.dk === 'V';
-    const p1 = toKV ? KV_POS[c.dl * NUM_KV + c.dh] : Q_POS[c.dl * NUM_Q + c.dh];
-    if (!p0 || !p1) continue;
-    mid.copy(p0).lerp(p1, 0.5);
-    const rr = Math.hypot(mid.x, mid.z);
-    if (rr > 0.1) {
-      const push = c.dk === 'Q2' ? 3.4 : (toKV ? -0.6 : 1.5);    // Q/Q2 bow outward, K/V dip inward
-      mid.x += (mid.x / rr) * push;
-      mid.z += (mid.z / rr) * push;
-    }
+    const ends = circuitEnds(c, mid);
+    if (!ends) continue;
+    const [p0, p1] = ends;
     const curve = new THREE.QuadraticBezierCurve3(p0, mid.clone(), p1);
     const pts = curve.getPoints(10);
     const base = COL[c.dk] || COL.Q2;
@@ -3282,7 +3637,7 @@ function updateCircuits(jA, jB, frac) {
       positions.push(pts[i].x, pts[i].y, pts[i].z, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z);
       colors.push(col.r * boost, col.g * boost, col.b * boost, col.r * boost, col.g * boost, col.b * boost);
     }
-    state.circCurves.push({ curve, col, strength: str });
+    state.circCurves.push({ curve, col, strength: str, c });
   }
 
   const geo = new THREE.BufferGeometry();
@@ -4443,6 +4798,10 @@ function markLinkLost(why) {
   link.error = String(why || '');
   if (shared.uGradNorm.value !== 0) requestRender();
   shared.uGradNorm.value = 0;          // nothing live to wobble to
+  // ... and nothing live to light up: a telemetry light that is running goes out, and the next answered poll
+  // is a new baseline, not a step
+  lights.lastLive = null;
+  if (lights.kind === 'pulse' || lights.kind === 'sync') { lightsStop(); requestRender(); }
   renderLink();
 }
 function setPill(valId, part, lblId) {
@@ -4472,18 +4831,20 @@ function applyLive(d) {
   liveOrbEl.classList.toggle('cloud', hs.isCloud);
   renderPulseButton();
 
+  let synced = false;                  // this poll reported a DiLoCo sync or a saved cloud checkpoint
   if (hs.isCloud) {
     const step = num(d.cloud_relay.remote_ckpt_step, null);
     if (step !== null) {
       if (state.lastHfCkptStep != null && step > state.lastHfCkptStep) {
         triggerPulse(toastText('hf_ckpt', { count: step, gpu: d.cloud_relay.gpu_name }));
+        synced = true;
       }
       state.lastHfCkptStep = step;
     }
   } else {
     const ver = num(d.diloco_version, null);
     if (ver !== null) {
-      if (state.lastDilocoVersion !== null && ver > state.lastDilocoVersion) triggerPulse(toastText('diloco', { count: ver }));
+      if (state.lastDilocoVersion !== null && ver > state.lastDilocoVersion) { triggerPulse(toastText('diloco', { count: ver })); synced = true; }
       state.lastDilocoVersion = ver;
     }
   }
@@ -4493,6 +4854,12 @@ function applyLive(d) {
   shared.uPulseSpeed.value = hs.speedTok === null ? 1.0 : Math.max(0.5, Math.min(2.6, hs.speedTok / 18000));
   const wobble = gradNormWobble(d, hs.isCloud);
   if (wobble !== shared.uGradNorm.value) { shared.uGradNorm.value = wobble; requestRender(); }
+  // "Light Up Changes": a sync, or a new training step since the previous answered poll (telemetry)
+  const liveNow = { step: num(d.step, null), loss: num(d.loss, null), gradNorm: wobble };
+  const stepStrength = livePulseStrength(liveNow, lights.lastLive);
+  lights.lastLive = liveNow;
+  if (synced) lightUpLive('sync', 1);
+  else if (stepStrength > 0) lightUpLive('pulse', stepStrength);
   if (!state.selected) drawLossChart();
   drawTimeline();
 }
@@ -5131,6 +5498,7 @@ function animate() {
     } else {
       perf.frames = 0; perf.acc = 0; perf.skip = false;
     }
+    lightsStep(dt);
     drawFrame(dt);
   } finally {
     loop.inFrame = false;
@@ -5139,7 +5507,7 @@ function animate() {
 }
 // Motion that ends by itself, and motion the user started that does not.
 function finiteMotion() {
-  return loop.again || !!camTween || !!glide || state.shockStrength > 0.01 || emph.dirty || !!pendingHover;
+  return loop.again || !!camTween || !!glide || state.shockStrength > 0.01 || emph.dirty || !!pendingHover || lightsMoving();
 }
 function openEndedMotion() {
   return (state.playing && state.index.length > 1) || controls.autoRotate;
@@ -5176,6 +5544,11 @@ function scheduleNext() {
     loop.slowDue = due;
     loop.slowFps = fps;
     loop.timer = setTimeout(slowTick, Math.max(0, due - performance.now() - SLOW_SLACK_MS));
+  } else if (next === '' && lights.still && lights.kind !== '' && !document.hidden) {
+    // a still change light is up and nothing else draws: the one timer takes it down, with no frame in between
+    // (loop.live stays false: no animation time passes while it is held)
+    loop.sched = 'hold';
+    loop.timer = setTimeout(slowTick, Math.max(0, lights.holdUntil - performance.now()));
   }
   // written after every frame (setTextIfChanged makes that free): resolution and density change without the
   // loop state changing, and "paused" has to go when the tab is shown again
@@ -5188,7 +5561,7 @@ function scheduleNext() {
 //   "≤N fps"             a timer-paced rate: Ambient frame rate 6, 12, 24 or 30 (N = that rate), or motion finishing
 //                        in an unattended window (N = that rate, 12 at least)
 //   "waiting for focus"  Morph playback or Auto-Orbit is on, the window is not attended and Ambient frame rate is Off
-//   "idle"               nothing is moving: no frames
+//   "idle"               nothing is moving: no frames (also while a still change light is held)
 //   "paused"             the tab is hidden
 function loopStateText() {
   if (document.hidden) return 'paused';
@@ -5254,6 +5627,16 @@ function drawFrame(dt) {
     shared.uShockStr.value = state.shockStrength;
   } else {
     shared.uShockStr.value = 0;
+  }
+
+  // change lights: lightsStep() already moved the light on; here only its uniforms and whether it is drawn
+  const lit = lights.kind !== '' && circuitGroup.visible;
+  lightLines.visible = lit;
+  lightNodes.visible = lit;
+  if (lit) {
+    lightsU.uP.value = lights.still ? 1 : lights.t / lights.dur;
+    lightsU.uStill.value = lights.still ? 1 : 0;
+    lightsU.uGain.value = lights.gain;
   }
 
   const spd = shared.uPulseSpeed.value;
