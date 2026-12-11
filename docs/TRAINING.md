@@ -737,7 +737,7 @@ the repository); USD 0 has been spent on them.
 | 2.5: 8K tail (optional) | `d1-stage2-8k-tail`: sequence 8,192, RoPE $\theta$ 150,000, gradient checkpointing, Muon lr $2 \times 10^{-4}$, AdamW lr $10^{-4}$, warmup 50, ~500 M tokens, cosine (`TRAIN_RECIPES` in `orrery_cloud_train.py`) |
 | 3A: SFT polish | local, sequence 4,096, ~120 M tokens |
 | 3B: preference tuning (DPO) | `orrery/posttrain_preferences.py`, 400 steps, lr $5 \times 10^{-6}$, $\beta = 0.1$, 3,083 train / 162 validation pairs |
-| 3C: RFT consolidation | `orrery-zero/factory/stage3c_rft_consolidate.py`; only samples that pass execution gates (exit 0, ≥ 1 test executed, 0 failed, non-empty change, no secrets, decontaminated) |
+| 3C: RFT consolidation | `orrery-zero/factory/stage3c_rft_consolidate.py`; only samples that pass execution gates (exit 0, ≥ 1 test executed, 0 failed, non-empty change, no secrets, decontaminated) and the task-pinned anti-reward-hacking gates: the receipt command must equal the task's `task_test_command`, the pinned `task_test_files` hashes must be unchanged in `test_files_after`, diff-form repairs may not edit test files, Python repairs must parse, and weak Python tests are rejected when their text is supplied. Episodes without a task test spec (old format) are rejected as `missing_task_test_spec` |
 | 3D: MTP draft head | `orrery-zero/ladder/train_mtp_head_posthoc.py`, frozen trunk (SHA-256-verified), 25 M tokens |
 | 3E: quantisation gate | llama-imatrix calibration, Q8_0 / Q6_K / Q4_K_M, `orrery-zero/eval/quant_release_gate.py` |
 | 3F: experimental | `UpdateAwareDeltaCell` CPU verification ([UPDATE-AWARE-REASONING.md](UPDATE-AWARE-REASONING.md)) |

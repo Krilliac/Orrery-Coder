@@ -3,7 +3,8 @@
 Reads candidate engineering failure -> repair episodes from JSONL (produced by Stage 3A on-policy
 rollouts or verified sandbox sessions), gates EVERY episode through `orrery.update_aware_consolidation`
 (requiring `exit_code == 0`, `tests_executed >= 1`, `tests_failed == 0`, actual delta, zero secrets/personal
-paths, and 24-suite held-out eval decontamination), and emits:
+paths, task-pinned test command/file hashes, no test-file edits, and 24-suite held-out eval
+decontamination; episodes without a task test spec are rejected), and emits:
   1. ChatML v1 SFT consolidation JSONL (`consolidated_sft_v1.jsonl`, real `<think>`=20/21)
   2. On-policy DPO preference JSONL (`consolidated_dpo_pairs.jsonl`, `chosen=repaired`, `rejected=failed`)
   3. Durable append-only provenance ledger (`update_ledger.jsonl`) for rollback auditing.
@@ -35,7 +36,18 @@ from orrery.update_aware_consolidation import (  # noqa: E402
 )
 
 
+def _str_map(v: Any) -> dict[str, str]:
+    return {str(k): str(x) for k, x in v.items()} if isinstance(v, dict) else {}
+
+
 def _load_episodes(path: Path) -> list[FailureRepairEpisode]:
+    """Parse candidate episodes. Nothing is re-run here.
+
+    Task-pinned fields (set by the task source, never the model): `task_test_command`,
+    `task_test_files` ({path: sha256}), optional `task_test_sources` ({path: text}); and in
+    `verification`: `test_files_after` ({path: sha256}). Old-format episodes lacking the task spec
+    load fine but are REJECTED by the gate (`missing_task_test_spec`), never silently accepted.
+    """
     eps: list[FailureRepairEpisode] = []
     for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
@@ -57,9 +69,13 @@ def _load_episodes(path: Path) -> list[FailureRepairEpisode]:
                     tests_executed=int(ver.get("tests_executed", 0)) if not isinstance(ver.get("tests_executed"), bool) else 0,
                     tests_failed=int(ver.get("tests_failed", 1)) if not isinstance(ver.get("tests_failed"), bool) else 1,
                     stdout_summary=str(ver.get("stdout_summary") or ""),
+                    test_files_after=_str_map(ver.get("test_files_after")),
                 ),
                 parent_checkpoint=str(raw.get("parent_checkpoint") or "stage3a"),
                 metadata=dict(raw.get("metadata") or {}),
+                task_test_command=str(raw.get("task_test_command") or ""),
+                task_test_files=_str_map(raw.get("task_test_files")),
+                task_test_sources=_str_map(raw.get("task_test_sources")),
             )
         )
     return eps

@@ -345,6 +345,15 @@ def test_extra_families_repo4k_toolace_exec_stage3_dpo_rft_imatrix(tmp_path: Pat
                 "prompt": "Fix off by one in sum_range.", "failed_attempt": "return sum(range(n))",
                 "error_signal": "AssertionError: expected 15 got 10", "delta_diagnosis": "Use range(n + 1).",
                 "repaired_attempt": "return sum(range(n + 1))",
+                "task_test_command": "pytest -q", "task_test_files": {"tests/test_r.py": "ab" * 32},
+                "verification": {"command": "pytest -q", "exit_code": 0, "tests_executed": 3, "tests_failed": 0, "stdout_summary": "3 passed",
+                                 "test_files_after": {"tests/test_r.py": "ab" * 32}},
+            }),
+            # Old-format episode (no task test spec, otherwise "perfect") must be rejected, not accepted.
+            json.dumps({
+                "episode_id": "old_format", "failure_class": "test_failure",
+                "prompt": "Fix y.", "failed_attempt": "return 1", "error_signal": "err",
+                "delta_diagnosis": "fix", "repaired_attempt": "return 2",
                 "verification": {"command": "pytest -q", "exit_code": 0, "tests_executed": 3, "tests_failed": 0, "stdout_summary": "3 passed"},
             }),
             json.dumps({
@@ -357,7 +366,10 @@ def test_extra_families_repo4k_toolace_exec_stage3_dpo_rft_imatrix(tmp_path: Pat
         encoding="utf-8",
     )
     rft_res = rft_mod.run_stage3c_consolidation(ep_in, rft_dir, [eval_file], dry_run=False)
-    assert rft_res["accepted"] == 1 and rft_res["rejected"] == 1 and rft_res["dpo_pairs_written"] == 1
+    assert rft_res["accepted"] == 1 and rft_res["rejected"] == 2 and rft_res["dpo_pairs_written"] == 1
+    assert rft_res["rejection_reasons"].get("missing_task_test_spec") == 1
+    assert "ab" * 32 not in (rft_dir / "consolidated_sft_v1.jsonl").read_text(encoding="utf-8")
+    assert "ab" * 32 not in (rft_dir / "consolidated_dpo_pairs.jsonl").read_text(encoding="utf-8")
 
     # Run 2 with colliding episode_id="ep_00001" that is rejected (contaminated + exit_code=1) MUST NOT leak into DPO or overwrite Run 1!
     ep_in2 = tmp_path / "episodes2.jsonl"

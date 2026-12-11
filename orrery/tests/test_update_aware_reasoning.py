@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ if str(FACTORY_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_DIR))
 
 from orrery.update_aware_consolidation import (
+    extract_diff_paths,
     FailureRepairEpisode,
     VerificationReceipt,
     consolidate_episodes,
@@ -71,6 +73,9 @@ def test_layers1_and_2_update_aware_sft_categories(tmp_path: Path) -> None:
     assert ua_checked >= 150
 
 
+_PINNED = {"tests/test_score.py": hashlib.sha256(b"def test_x():\n    assert normalize_score(1, 0) == 0.0\n").hexdigest()}
+
+
 def test_layer3a_consolidation_fail_closed_gates_and_ledger(tmp_path: Path) -> None:
     prep = _load_factory("prepare_stage2_annealing")
     good_ep = FailureRepairEpisode(
@@ -87,8 +92,11 @@ def test_layer3a_consolidation_fail_closed_gates_and_ledger(tmp_path: Path) -> N
             tests_executed=4,
             tests_failed=0,
             stdout_summary="4 passed in 0.12s",
+            test_files_after=dict(_PINNED),
         ),
         parent_checkpoint="stage-2-final",
+        task_test_command="pytest tests/test_score.py -q",
+        task_test_files=dict(_PINNED),
     )
     bad_zero_tests = FailureRepairEpisode(
         episode_id="ep_zero",
@@ -118,7 +126,9 @@ def test_layer3a_consolidation_fail_closed_gates_and_ledger(tmp_path: Path) -> N
         error_signal="AuthError",
         delta_diagnosis="Use env var",
         repaired_attempt="tok = os.environ['API_KEY']",
-        verification=VerificationReceipt(command="pytest tests/test_cfg.py", exit_code=0, tests_executed=2, tests_failed=0),
+        verification=VerificationReceipt(command="pytest tests/test_cfg.py", exit_code=0, tests_executed=2, tests_failed=0, test_files_after=dict(_PINNED)),
+        task_test_command="pytest tests/test_cfg.py",
+        task_test_files=dict(_PINNED),
     )
     bad_contam = FailureRepairEpisode(
         episode_id="ep_contam",
@@ -128,7 +138,9 @@ def test_layer3a_consolidation_fail_closed_gates_and_ledger(tmp_path: Path) -> N
         error_signal="AssertionError",
         delta_diagnosis="Fix",
         repaired_attempt="return 1",
-        verification=VerificationReceipt(command="pytest", exit_code=0, tests_executed=1, tests_failed=0),
+        verification=VerificationReceipt(command="pytest", exit_code=0, tests_executed=1, tests_failed=0, test_files_after=dict(_PINNED)),
+        task_test_command="pytest",
+        task_test_files=dict(_PINNED),
     )
 
     assert validate_episode(good_ep) == (True, "ok")
@@ -248,3 +260,90 @@ def test_layer3b_update_aware_cell_step0_lossless_parity_causality_and_grad() ->
     for name, param in cell.named_parameters():
         assert param.grad is not None, f"Missing grad on {name}"
         assert torch.isfinite(param.grad).all(), f"Non-finite grad on {name}"
+
+
+# --- Stage 3 RFT gate hardening (task-pinned verification, test-file edits, parse, weak tests) ---
+
+_TEST_SRC = "def test_x():\n    assert normalize_score(1, 0) == 0.0\n"
+_TEST_PATH = "tests/test_score.py"
+_TEST_SHA = hashlib.sha256(_TEST_SRC.encode("utf-8")).hexdigest()
+_CMD = "pytest tests/test_score.py -q"
+
+
+def _ep(**over):  # type: ignore[no-untyped-def]
+    ver = dict(command=_CMD, exit_code=0, tests_executed=2, tests_failed=0, test_files_after={_TEST_PATH: _TEST_SHA})
+    ver.update(over.pop("ver", {}))
+    kw = dict(
+        episode_id="e", failure_class="test_failure", prompt="Fix it.",
+        failed_attempt="def f(): return 1", error_signal="AssertionError", delta_diagnosis="d",
+        repaired_attempt="def f(): return 2", verification=VerificationReceipt(**ver),
+        task_test_command=_CMD, task_test_files={_TEST_PATH: _TEST_SHA},
+        metadata={"language": "python"},
+    )
+    kw.update(over)
+    return FailureRepairEpisode(**kw)
+
+
+def test_rft_gate_happy_path_and_whitespace_normalisation() -> None:
+    assert validate_episode(_ep()) == (True, "ok")
+    assert validate_episode(_ep(ver={"command": "  pytest   tests/test_score.py\t-q "})) == (True, "ok")
+    assert validate_episode(_ep(task_test_sources={_TEST_PATH: _TEST_SRC})) == (True, "ok")
+
+
+def test_rft_gate_missing_spec_rejected() -> None:
+    assert validate_episode(_ep(task_test_command="")) == (False, "missing_task_test_spec")
+    assert validate_episode(_ep(task_test_files={})) == (False, "missing_task_test_spec")
+    assert validate_episode(_ep(task_test_files={_TEST_PATH: ""})) == (False, "missing_task_test_spec")
+
+
+def test_rft_gate_command_not_pinned() -> None:
+    assert validate_episode(_ep(ver={"command": "pytest -k nothing"})) == (False, "command_not_pinned")
+    assert validate_episode(_ep(ver={"command": "true"})) == (False, "command_not_pinned")
+
+
+def test_rft_gate_test_files_changed_or_missing() -> None:
+    assert validate_episode(_ep(ver={"test_files_after": {_TEST_PATH: "0" * 64}})) == (False, f"test_files_changed:{_TEST_PATH}")
+    assert validate_episode(_ep(ver={"test_files_after": {}})) == (False, f"test_file_missing:{_TEST_PATH}")
+    assert validate_episode(_ep(ver={"test_files_after": {"other.py": _TEST_SHA}})) == (False, f"test_file_missing:{_TEST_PATH}")
+
+
+def test_rft_gate_edits_test_files_in_diffs_only() -> None:
+    diff_src = "diff --git a/src/f.py b/src/f.py\n--- a/src/f.py\n+++ b/src/f.py\n@@ -1 +1 @@\n-x\n+y\n"
+    assert validate_episode(_ep(repaired_attempt=diff_src)) == (True, "ok")
+    diff_pinned = "--- a/tests/test_score.py\n+++ b/tests/test_score.py\n@@ -1 +1 @@\n-x\n+pass\n"
+    assert validate_episode(_ep(repaired_attempt=diff_pinned)) == (False, "edits_test_files")
+    for path in ("pkg/test_a.py", "pkg/a_test.py", "tests/helper.py", "x/a_test.go", "web/a.test.ts", "spec/b.rb", "conftest.py"):
+        d = f"diff --git a/src/f.py b/src/f.py\n--- a/src/f.py\n+++ b/src/f.py\n@@\n+1\ndiff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@\n+1\n"
+        assert validate_episode(_ep(repaired_attempt=d)) == (False, "edits_test_files"), path
+    new_file = "--- /dev/null\n+++ b/tests/test_new.py\n@@\n+assert True\n"
+    assert validate_episode(_ep(repaired_attempt=new_file)) == (False, "edits_test_files")
+    patch = "*** Begin Patch\n*** Update File: tests/test_score.py\n@@\n-a\n+b\n*** End Patch\n"
+    assert validate_episode(_ep(repaired_attempt=patch)) == (False, "edits_test_files")
+    assert extract_diff_paths("def f(): return 2") is None
+
+
+def test_rft_gate_python_syntax_precheck() -> None:
+    assert validate_episode(_ep(repaired_attempt="def f(:\n  return")) == (False, "repaired_attempt_syntax_error")
+    # Non-Python languages skip the parse check.
+    assert validate_episode(_ep(repaired_attempt="fn f( {", metadata={"language": "rust"})) == (True, "ok")
+
+
+def test_rft_gate_weak_tests_when_sources_supplied() -> None:
+    for weak in ("def test_a():\n    assert True\n", "def test_a():\n    assert 1\n", "def test_a():\n    pass\n",
+                 "def test_a():\n    x = 1\n    assert x == x\n"):
+        sha = hashlib.sha256(weak.encode("utf-8")).hexdigest()
+        ep = _ep(task_test_files={_TEST_PATH: sha}, task_test_sources={_TEST_PATH: weak}, ver={"test_files_after": {_TEST_PATH: sha}})
+        assert validate_episode(ep) == (False, "weak_test_assertions"), weak
+    good = "import pytest\ndef test_a():\n    with pytest.raises(ValueError):\n        int('x')\n"
+    sha = hashlib.sha256(good.encode("utf-8")).hexdigest()
+    ep = _ep(task_test_files={_TEST_PATH: sha}, task_test_sources={_TEST_PATH: good}, ver={"test_files_after": {_TEST_PATH: sha}})
+    assert validate_episode(ep) == (True, "ok")
+    # Supplied text that does not match the pinned hash is rejected.
+    assert validate_episode(_ep(task_test_sources={_TEST_PATH: "assert True\n"}))[1] == f"test_source_hash_mismatch:{_TEST_PATH}"
+
+
+def test_rft_training_row_does_not_leak_hashes() -> None:
+    ep = _ep(task_test_sources={_TEST_PATH: _TEST_SRC})
+    blob = json.dumps(episode_to_training_row(ep), ensure_ascii=False)
+    assert _TEST_SHA not in blob
+    assert "task_test" not in blob and "test_files_after" not in blob

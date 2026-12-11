@@ -12,6 +12,15 @@ Converts verified failure -> repair -> post-update-pass engineering episodes int
 Fail-closed invariants (NEVER consolidates noise, leaks, or unverified patches):
   - Rejects episodes unless `verification.exit_code == 0`, `tests_executed >= 1`,
     and `tests_failed == 0` (prevents "0 tests ran" silent-pass poisoning!).
+  - Task-pinned verification (anti reward hacking): the episode must carry the task source's
+    `task_test_command` and `task_test_files` ({path: sha256}); the receipt's command must equal the
+    pinned command (whitespace-normalised) and its `test_files_after` hashes must equal the pinned ones.
+    Episodes without a task spec (old format) are REJECTED (`missing_task_test_spec`), never accepted.
+  - Rejects repaired attempts that edit test files (`edits_test_files`). This only applies when the
+    repaired attempt is a diff/patch (unified diff, `diff --git`, or `*** Update File:` blocks); plain
+    code carries no paths, so there it relies on the hash check above.
+  - Python repaired code must pass `ast.parse` (never executed). Other languages skip this check.
+  - Weak-test heuristic (Python only, only when `task_test_sources` contents are supplied).
   - Rejects identical failed/repaired outputs or empty error signals.
   - Rejects any episode containing personal paths or credential patterns.
   - Supports optional held-out eval decontamination via `EvalFingerprintIndex`.
@@ -20,6 +29,8 @@ Fail-closed invariants (NEVER consolidates noise, leaks, or unverified patches):
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import ast
+import fnmatch
 import hashlib
 import json
 import re
@@ -55,6 +66,8 @@ class VerificationReceipt:
     tests_executed: int
     tests_failed: int = 0
     stdout_summary: str = ""
+    # {path: sha256} of the pinned test files, measured by the harness AFTER the repaired attempt ran.
+    test_files_after: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -71,6 +84,11 @@ class FailureRepairEpisode:
     verification: VerificationReceipt
     parent_checkpoint: str = "unknown"
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Set by the TASK SOURCE, never by the model under training.
+    task_test_command: str = ""
+    task_test_files: dict[str, str] = field(default_factory=dict)  # {path: sha256}
+    # Optional {path: file text} of the pinned tests, enabling the Python weak-test heuristic.
+    task_test_sources: dict[str, str] = field(default_factory=dict)
 
     def content_sha256(self) -> str:
         payload = json.dumps(
@@ -84,6 +102,149 @@ class FailureRepairEpisode:
             separators=(",", ":"),
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+_TEST_NAME_GLOBS = (
+    "test_*.py", "*_test.py", "conftest.py", "*_test.go", "*_test.rs", "*.test.ts", "*.test.tsx",
+    "*.test.js", "*.test.jsx", "*.spec.ts", "*.spec.tsx", "*.spec.js", "*.spec.jsx", "*_spec.rb",
+    "*test.java", "*tests.java", "*test.cs", "*tests.cs", "test_*.cpp", "*_test.cpp", "*_test.cc",
+)
+_TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec", "specs", "testing"})
+_PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$")
+
+
+def _norm_path(p: str) -> str:
+    p = str(p).strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _norm_cmd(c: str) -> str:
+    return " ".join(str(c).split())
+
+
+def _looks_like_test_path(path: str) -> bool:
+    parts = _norm_path(path).lower().split("/")
+    if any(d in _TEST_DIRS for d in parts[:-1]):
+        return True
+    return any(fnmatch.fnmatch(parts[-1], g) for g in _TEST_NAME_GLOBS)
+
+
+def _strip_diff_prefix(p: str) -> str:
+    p = p.split("\t", 1)[0].strip().strip('"')
+    if p.startswith(("a/", "b/")):
+        p = p[2:]
+    return _norm_path(p)
+
+
+def extract_diff_paths(text: str) -> set[str] | None:
+    """Return the file paths touched by a diff/patch, or None when `text` is not a diff (plain code)."""
+    paths: set[str] = set()
+    is_diff = False
+    lines = text.splitlines()
+    for i, ln in enumerate(lines):
+        if ln.startswith("diff --git "):
+            is_diff = True
+            rest = ln[len("diff --git "):]
+            m = re.match(r'^"?a/(.+?)"? "?b/(.+?)"?$', rest)
+            if m:
+                paths.update((_norm_path(m.group(1)), _norm_path(m.group(2))))
+            else:
+                paths.update(_strip_diff_prefix(t) for t in rest.split())
+        elif ln.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+            is_diff = True
+            for raw in (ln[4:], lines[i + 1][4:]):
+                q = _strip_diff_prefix(raw)
+                if q and q != "dev/null" and q != "/dev/null":
+                    paths.add(q)
+        elif ln.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            is_diff = True
+            paths.add(_strip_diff_prefix(ln.split(" ", 2)[2]))
+        else:
+            m2 = _PATCH_FILE_RE.match(ln)
+            if m2:
+                is_diff = True
+                paths.add(_norm_path(m2.group(1)))
+    return paths if is_diff else None
+
+
+def _is_python(ep: "FailureRepairEpisode") -> bool:
+    lang = str(ep.metadata.get("language") or ep.metadata.get("lang") or "").strip().lower()
+    if lang:
+        return lang in ("python", "py", "python3")
+    return bool(ep.task_test_files) and all(_norm_path(p).lower().endswith(".py") for p in ep.task_test_files)
+
+
+def _has_meaningful_assert(source: str) -> bool | None:
+    """True if the source has a non-trivial assertion; False if not; None if it does not parse."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            t = node.test
+            if isinstance(t, ast.Constant):
+                continue  # assert True / assert 1 / assert "x"
+            if (
+                isinstance(t, ast.Compare)
+                and len(t.ops) == 1
+                and isinstance(t.ops[0], (ast.Eq, ast.Is, ast.LtE, ast.GtE))
+                and ast.dump(t.left) == ast.dump(t.comparators[0])
+            ):
+                continue  # assert x == x
+            return True
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute):
+                if f.attr in ("raises", "warns") and isinstance(f.value, ast.Name) and f.value.id == "pytest":
+                    return True
+                if f.attr.startswith("assert") and isinstance(f.value, ast.Name) and f.value.id in ("self", "cls"):
+                    if f.attr in ("assertTrue", "assertIsNotNone") and node.args and isinstance(node.args[0], ast.Constant):
+                        continue
+                    return True
+    return False
+
+
+def _validate_task_pinning(ep: "FailureRepairEpisode") -> tuple[bool, str]:
+    """Task-pinned verification, test-file edit, syntax and weak-test gates (never executes anything)."""
+    v = ep.verification
+    if not _norm_cmd(ep.task_test_command) or not ep.task_test_files:
+        return False, "missing_task_test_spec"
+    pinned = {_norm_path(k): str(h).strip().lower() for k, h in ep.task_test_files.items()}
+    if "" in pinned or any(not h for h in pinned.values()):
+        return False, "missing_task_test_spec"
+    if _norm_cmd(v.command) != _norm_cmd(ep.task_test_command):
+        return False, "command_not_pinned"
+    after = {_norm_path(k): str(h).strip().lower() for k, h in (v.test_files_after or {}).items()}
+    for path in sorted(pinned):
+        if path not in after:
+            return False, f"test_file_missing:{path}"
+        if after[path] != pinned[path]:
+            return False, f"test_files_changed:{path}"
+
+    touched = extract_diff_paths(ep.repaired_attempt)
+    if touched is not None:
+        for path in sorted(touched):
+            if path in pinned or _looks_like_test_path(path):
+                return False, "edits_test_files"
+
+    if _is_python(ep):
+        # Diffs are not Python source; the syntax pre-check applies to plain-code attempts only.
+        if touched is None:
+            try:
+                ast.parse(ep.repaired_attempt)
+            except (SyntaxError, ValueError):
+                return False, "repaired_attempt_syntax_error"
+        py_sources = {_norm_path(k): t for k, t in ep.task_test_sources.items() if _norm_path(k).lower().endswith(".py")}
+        if py_sources:
+            for path, text in sorted(py_sources.items()):
+                if path in pinned and hashlib.sha256(text.encode("utf-8")).hexdigest() != pinned[path]:
+                    return False, f"test_source_hash_mismatch:{path}"
+            results = [_has_meaningful_assert(t) for t in py_sources.values()]
+            if not any(r is True for r in results):
+                return False, "weak_test_assertions"
+    return True, "ok"
 
 
 def _seg(text: str = "", *, supervised: bool = False, special_id: int | None = None) -> dict[str, Any]:
@@ -110,6 +271,9 @@ def validate_episode(
         return False, "zero_tests_executed"
     if isinstance(v.tests_failed, bool) or int(v.tests_failed) != 0:
         return False, f"tests_failed:{v.tests_failed}"
+    ok_pin, pin_reason = _validate_task_pinning(ep)
+    if not ok_pin:
+        return False, pin_reason
 
     combined = "\n".join(
         [
