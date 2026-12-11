@@ -911,6 +911,56 @@ A **still** light is one highlight with no travel: one frame draws it, a single 
 | *Light Up Changes* | `orrery.neuralMap.lightChanges` | `on`, `off` (anything else: on) |
 | *Change Light Intensity* | `orrery.neuralMap.lightIntensity` | the number, e.g. `1.5` |
 
+### 2.14 Brain ↔ Model
+
+The *🧠 Brain ↔ Model* button in the top bar opens a table that sets parts of a brain beside parts of this
+model. It compares mechanisms. Nothing in it measures thoughts or feelings. The full comparison, with the
+reasons behind each rating, is in [BRAIN.md](BRAIN.md); the panel keeps to one line a side.
+
+Each row has a brain side, a model side, a fit badge and, where the page has one, this model's own value:
+
+| Badge | Meaning |
+|---|---|
+| close fit | the same idea in both |
+| partial fit | the idea is shared, how it works differs |
+| loose fit | an analogy only |
+
+| Row | *Here, now* shows | Source | *Show me* |
+|---|---|---|---|
+| Information carrier | hidden size | model config in the snapshot | |
+| Connection strength | weight norms of the selected head or storey | measured from weights | *Energy* lens, circuits on |
+| Signal propagation | number of layers | model config in the snapshot | opens prompt mode (§2.10) |
+| Learning | step, loss and phase | telemetry (`/api/live`) | puts the focus on the top-bar readout |
+| What learning leaves behind | the snapshot's mean ΔW and what it is measured against | measured from weights | *Plasticity* lens, and replays the change light (§2.13) |
+| Internal state | whether prompt mode has a run loaded | activations for one prompt | opens prompt mode |
+| Physical substrate | GPU name and load | telemetry | |
+| Scale | parameter count and MLP units | model config in the snapshot | |
+| Energy | GPU power draw | telemetry | |
+| Memory | training context window | run configuration (§2.11) | |
+| Excitation and inhibition | no live value | | |
+| Neuromodulation | learning-rate multiplier | telemetry | |
+| Development | schedule phase | telemetry | |
+| Unused capacity | never-seen and weak token counts | under-trained scan (§2.11) | opens *Training signals → Under-trained tokens* |
+
+A value the page does not have is shown as “—”: before the first poll, while the link is lost, on the
+first snapshot (no ΔW), with nothing selected, or when prompt mode or the overlays did not load. Nothing is
+estimated. During cloud training the substrate row names the cloud GPU and the energy row stays “—”,
+because the cloud job does not report power and the local card is not the one training.
+
+The brain figures (about 86 billion neurons, about 10<sup>14</sup> synapses, about 20 W) are fixed text;
+their sources are in [BRAIN.md](BRAIN.md). In the page that file is named as a path, not linked: the page
+loads nothing from another origin.
+
+**Keyboard.** The panel is a modal dialog like *Architecture*: focus moves into it, Tab stays inside, Esc or
+*Close* closes it and focus returns to the button. Opening one of the two dialogs closes the other. The
+badges say their fit in words.
+
+**Cost.** Opening, closing and updating the panel is DOM work and draws no frame. Values update on the
+existing live poll while the panel is open; it has no timer of its own. A *Show me* closes the panel and
+asks for at most one frame. The change-light replay then runs its usual bounded burst (§2.13), or a held
+highlight under reduced motion; with *Light Up Changes* off, or on the first snapshot, a toast says why
+nothing lit.
+
 ---
 
 ## 3. `relay_watch.py`

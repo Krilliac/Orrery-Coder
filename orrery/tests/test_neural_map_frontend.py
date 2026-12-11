@@ -221,6 +221,75 @@ def test_light_up_changes_controls_and_honesty() -> None:
     assert module.count("lightsFill(") == 2, "lightsFill is defined once and called once, when a light starts"
 
 
+def test_brain_model_panel_markup_and_wiring() -> None:
+    html = _html().replace("\r\n", "\n")
+    module = _module(html)
+    # the button, and a dialog a screen reader announces with its honesty line
+    assert re.search(r'<button class="btn" id="btn-brain" title="[^"]+" aria-expanded="false" aria-controls="brain-overlay">🧠 Brain ↔ Model</button>', html)
+    assert ('<section id="brain-overlay" class="glass hud-el" role="dialog" aria-modal="true" aria-labelledby="brain-title" '
+            'aria-describedby="brain-lede" tabindex="-1">') in html
+    panel = html[html.index('<section id="brain-overlay"'):]
+    panel = panel[:panel.index("</section>")]
+    assert '<button class="btn" id="btn-brain-close"' in panel and "Close (Esc)" in panel
+    lede = panel[panel.index('<p class="bm-lede" id="brain-lede">'):panel.index("</p>")]
+    for said in ("This compares mechanisms. Nothing here measures thoughts or feelings.", "measured from weights", "telemetry",
+                 "activations for one prompt", "means the page has no value", "docs/BRAIN.md"):
+        assert said in lede, f"the panel header no longer says: {said}"
+    assert len(re.sub(r"<[^>]+>", "", lede).split()) < 110, "the header is short; the long version is docs/BRAIN.md"
+    # a real table: caption, column headers, a row header per comparison
+    assert '<table class="bm-table" id="brain-table">' in panel and '<caption class="sr-only">' in panel
+    assert re.findall(r'<th scope="col">(?:<span class="sr-only">)?([^<]+)', panel) == [
+        "Comparison", "Brain", "This model", "Fit", "Here, now", "Show in the viewer"]
+    rows = re.findall(r'<tr data-brain-row="([a-z]+)"><th scope="row">([^<]+)</th><td>(.+?)</td><td>(.+?)</td>'
+                      r'<td><span class="bm-fit bm-(close|partial|loose)">([a-z ]+)</span></td><td class="bm-live">(.+?)</td><td class="bm-act">(.*?)</td></tr>', panel)
+    assert [r[0] for r in rows] == ["carrier", "strength", "propagation", "learning", "change", "state", "substrate", "scale", "energy",
+                                    "memory", "balance", "neuromodulation", "development", "unused"]
+    assert panel.count("<tr data-brain-row=") == len(rows) == 14
+    sources = {"measured from weights", "telemetry", "activations for one prompt", "from the model config", "from the run configuration",
+               "measured from weights and the training data"}
+    for rid, topic, brain, model, fit, fit_text, live, act in rows:
+        assert topic.strip() and brain.strip() and model.strip(), rid
+        assert fit_text == f"{fit} fit", f"{rid}: the badge says its fit in words, not by colour alone"
+        if rid == "balance":
+            assert live == '<span class="bm-none">no live value</span>'
+        else:
+            m = re.fullmatch(rf'<span class="bm-val" id="bm-live-{rid}">—</span><small class="bm-src">([^<]+)</small>', live)
+            assert m and m.group(1) in sources, f"{rid}: {live}"
+        if act:
+            assert re.fullmatch(rf'<button class="btn bm-go" data-brain-go="{rid}" title="[^"]+">Show me<span class="sr-only">: [^<]+</span></button>', act), act
+    by_id = {r[0]: r for r in rows}
+    src = lambda rid: re.search(r'<small class="bm-src">([^<]+)</small>', by_id[rid][6]).group(1)
+    assert src("strength") == src("change") == "measured from weights"
+    assert src("learning") == src("substrate") == src("energy") == "telemetry"
+    assert src("state") == "activations for one prompt"
+    assert "86 billion neurons" in by_id["scale"][2] and "10<sup>14</sup> synapses" in by_id["scale"][2]
+    assert "20 W" in by_id["energy"][2] and "context window" in by_id["memory"][3] and "SwiGLU" in by_id["balance"][3]
+    # no number of this model is typed into the table: its values are written by the page
+    model_side = " ".join(r[3] for r in rows)
+    assert not re.search(r"\d", model_side), "the model column has a hardcoded number"
+    # every "Show me" is wired to an action, and every action has a button
+    wired = [r[0] for r in rows if r[7]]
+    assert wired == ["strength", "propagation", "learning", "change", "state", "unused"]
+    show = module[module.index("const BRAIN_SHOW = {"):module.index("function brainOpenPrompt() {")]
+    assert sorted(re.findall(r"^  ([a-z]+)\(\) \{", show, re.M)) == sorted(wired)
+    assert "document.getElementById('brain-rows').addEventListener('click'" in module
+    assert "if (b) brainShow(b.dataset.brainGo);" in module
+    for call in ("setLens(LENSES.findIndex((l) => l.pal === 'energy'))", "setLens(LENSES.findIndex((l) => l.pal === 'plasticity'))",
+                 "flashSnapshotChanges(snap)", "pm.open()", "ov.open('tokens')", "document.getElementById('metrics-strip').focus()"):
+        assert call in module, f"a Show me no longer calls {call}"
+    # the hooks it reads exist where it expects them
+    overlays = (MAP_DIR / "overlays.mjs").read_text(encoding="utf-8")
+    assert "open: (tab) => setOpen(true, tab), close: () => setOpen(false), state: ui, current: cur," in overlays
+    assert "['tokens', 'Under-trained tokens']" in overlays
+    prompt = (MAP_DIR / "prompt_mode.js").read_text(encoding="utf-8")
+    assert "open: () => setOn(true)," in prompt and "run_id: pm.meta ? pm.meta.run_id : null" in prompt
+    assert '<div class="metrics-strip" id="metrics-strip" tabindex="-1" role="group" aria-label="Live training telemetry">' in html
+    # the live values are computed by the pure function, from the snapshot and the last answered poll
+    assert "live: link.lost ? null : state.live," in module and "arch: snap ? snap.arch : null," in module
+    doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
+    assert "### 2.14 Brain ↔ Model" in doc and "](BRAIN.md)" in doc
+
+
 def test_automation_hook_is_exposed() -> None:
     module = _module(_html())
     assert "window.__orreryCam = {" in module

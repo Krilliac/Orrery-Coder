@@ -116,7 +116,7 @@
   .btn:hover { border-color: var(--border-hi); background: rgba(32, 52, 94, 0.85); color: #fff; }
   .btn:focus-visible, .lens-btn:focus-visible, .q-btn:focus-visible,
   .circuit-item:focus-visible, .gqa-q:focus-visible, .gqa-kv:focus-visible, .arch-body:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
-  #arch-overlay:focus { outline: none; }
+  #arch-overlay:focus, #brain-overlay:focus, #metrics-strip:focus { outline: none; }
   .btn.active { background: rgba(79, 216, 255, 0.16); border-color: var(--cyan); color: var(--cyan); }
   .btn.gold-btn { border-color: rgba(255, 198, 107, 0.42); color: var(--gold); }
   .btn.gold-btn:hover { background: rgba(255, 198, 107, 0.16); }
@@ -390,12 +390,29 @@
   .hud-hidden #hud-restore { display: inline-flex; }
 
   /* Architecture overlay */
-  #arch-overlay {
+  #arch-overlay, #brain-overlay {
     position: fixed; top: 68px; left: 296px; right: 348px; bottom: 112px; z-index: 18;
     display: none; flex-direction: column; overflow: hidden; background: var(--panel-strong);
     min-width: 420px;
   }
-  #arch-overlay.open { display: flex; }
+  #arch-overlay.open, #brain-overlay.open { display: flex; }
+  #metrics-strip:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; border-radius: 9px; }
+  /* Brain ↔ Model: a real table, so a screen reader reads each row with its headers */
+  .bm-lede { font-size: 11px; line-height: 1.5; color: #c5d2ea; }
+  .bm-lede b { color: #f4f8ff; }
+  .bm-table { width: 100%; border-collapse: collapse; font-size: 11px; line-height: 1.42; }
+  .bm-table th, .bm-table td { padding: 6px 6px; border-top: 1px solid rgba(120, 175, 255, 0.09); text-align: left; vertical-align: top; }
+  .bm-table thead th { font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 700; border-top: none; }
+  .bm-table tbody th { font-weight: 600; color: #f4f8ff; width: 15%; }
+  .bm-table td { color: #c5d2ea; }
+  .bm-fit { display: inline-block; padding: 1px 7px; border-radius: 9px; font-family: var(--mono); font-size: 9px; white-space: nowrap; border: 1px solid; }
+  .bm-close { color: var(--green); border-style: solid; }
+  .bm-partial { color: var(--gold); border-style: dashed; }
+  .bm-loose { color: var(--muted); border-style: dotted; }
+  .bm-live { width: 21%; }
+  .bm-val { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--cyan); overflow-wrap: anywhere; }
+  .bm-src, .bm-none { display: block; font-family: var(--mono); font-size: 8.5px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.04em; }
+  .bm-go { padding: 3px 8px; font-size: 10px; white-space: nowrap; }
   .arch-body { flex: 1; overflow-y: auto; padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 12px; user-select: text; }
   .arch-body::-webkit-scrollbar { width: 5px; }
   .arch-body::-webkit-scrollbar-thumb { background: rgba(120, 175, 255, 0.25); border-radius: 3px; }
@@ -420,7 +437,7 @@
   @media (max-width: 1365px) { .metrics-strip .metric-pill:nth-child(n+5) { display: none; } }
   @media (max-width: 1180px) {
     .metrics-strip .metric-pill:nth-child(n+4) { display: none; }
-    #arch-overlay { left: 12px; right: 12px; z-index: 22; }
+    #arch-overlay, #brain-overlay { left: 12px; right: 12px; z-index: 22; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -452,7 +469,7 @@
       <div class="brand-sub" id="arch-sub">zero-core-1b-gqa · 969M params · 20L · 112,640 SwiGLU · 320Q/80KV</div>
     </div>
   </div>
-  <div class="metrics-strip">
+  <div class="metrics-strip" id="metrics-strip" tabindex="-1" role="group" aria-label="Live training telemetry">
     <div class="metric-pill"><span class="m-label">Committed</span><span class="m-val cyan" id="m-tokens">—</span></div>
     <div class="metric-pill"><span class="m-label">Step · Tok/s</span><span class="m-val green" id="m-speed">—</span></div>
     <div class="metric-pill"><span class="m-label" id="m-loss-lbl">Loss / Val BPB</span><span class="m-val gold" id="m-loss">—</span></div>
@@ -462,6 +479,7 @@
   <div id="link-chip" role="status" aria-live="polite" hidden></div>
   <div class="top-actions">
     <button class="btn" id="btn-arch" title="Architecture legend: what each shape is and which real data drives it (A)" aria-expanded="false" aria-controls="arch-overlay">◈ Architecture</button>
+    <button class="btn" id="btn-brain" title="Brain ↔ Model: how the parts of this model compare with a brain, and where the comparison is loose" aria-expanded="false" aria-controls="brain-overlay">🧠 Brain ↔ Model</button>
     <button class="btn gold-btn" id="btn-sync-wave" title="Replay the pulse animation (visual only).">⚡ Pulse</button>
     <button class="btn" id="btn-rescan" title="Scan disk for newly saved hourly checkpoints">↻ Rescan</button>
     <button class="btn" onclick="toggleHUD()" title="Toggle Cinema Mode (H)">HUD</button>
@@ -700,6 +718,39 @@
   </div>
 </section>
 
+<!-- Brain ↔ Model: the comparison table. Static text; only the "Here, now" values are written by the page. -->
+<section id="brain-overlay" class="glass hud-el" role="dialog" aria-modal="true" aria-labelledby="brain-title" aria-describedby="brain-lede" tabindex="-1">
+  <div class="dock-head">
+    <span id="brain-title">Brain ↔ Model · what corresponds to what</span>
+    <button class="btn" id="btn-brain-close" style="padding:2px 8px;font-size:10px;">Close (Esc)</button>
+  </div>
+  <div class="arch-body" id="brain-body" tabindex="0" role="document" aria-label="Brain and model comparison (scrollable)">
+    <p class="bm-lede" id="brain-lede"><b>This compares mechanisms. Nothing here measures thoughts or feelings.</b>
+      Each row says how well the comparison holds: a <i>close fit</i> is the same idea in both, a <i>partial fit</i> shares the idea and differs in how it works, a <i>loose fit</i> is an analogy only.
+      The values under <i>Here, now</i> are this model's own: <i>measured from weights</i> comes from the snapshot on the timeline, <i>telemetry</i> from the live training status, and <i>activations for one prompt</i> exist only in prompt mode. “—” means the page has no value. Long version: <code>docs/BRAIN.md</code> in the repository.</p>
+    <table class="bm-table" id="brain-table">
+      <caption class="sr-only">Brain and model, row by row: the brain side, the model side, how well the comparison fits, this model's current value, and a button that shows it in the viewer</caption>
+      <thead><tr><th scope="col">Comparison</th><th scope="col">Brain</th><th scope="col">This model</th><th scope="col">Fit</th><th scope="col">Here, now</th><th scope="col"><span class="sr-only">Show in the viewer</span></th></tr></thead>
+      <tbody id="brain-rows">
+        <tr data-brain-row="carrier"><th scope="row">Information carrier</th><td>Electrical spikes and chemical signals between cells</td><td>Vectors of numbers handed from layer to layer</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-carrier">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="strength"><th scope="row">Connection strength</th><td>Synapse: how strongly one neuron drives another</td><td>Weight: one number in a matrix</td><td><span class="bm-fit bm-close">close fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-strength">—</span><small class="bm-src">measured from weights</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="strength" title="Energy lens and strongest circuits">Show me<span class="sr-only">: Energy lens and strongest circuits</span></button></td></tr>
+        <tr data-brain-row="propagation"><th scope="row">Signal propagation</th><td>Neurons fire when their input crosses a threshold, in loops, all the time</td><td>One forward pass per token, layer by layer, with no loops inside a pass</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-propagation">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="propagation" title="Open prompt mode">Show me<span class="sr-only">: Open prompt mode</span></button></td></tr>
+        <tr data-brain-row="learning"><th scope="row">Learning</th><td>Plasticity: a synapse changes with the activity around it</td><td>Optimisation: one global loss moves every weight by gradient steps</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-learning">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="learning" title="Live telemetry readout">Show me<span class="sr-only">: Live telemetry readout</span></button></td></tr>
+        <tr data-brain-row="change"><th scope="row">What learning leaves behind</th><td>Synapses strengthened, weakened, grown or pruned</td><td>ΔW: how far the weights moved between two snapshots</td><td><span class="bm-fit bm-close">close fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-change">—</span><small class="bm-src">measured from weights</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="change" title="Plasticity lens and replay the change light">Show me<span class="sr-only">: Plasticity lens and replay the change light</span></button></td></tr>
+        <tr data-brain-row="state"><th scope="row">Internal state</th><td>Ongoing electrical and chemical activity</td><td>Activations: they exist only while a prompt is being processed</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-state">—</span><small class="bm-src">activations for one prompt</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="state" title="Open prompt mode">Show me<span class="sr-only">: Open prompt mode</span></button></td></tr>
+        <tr data-brain-row="substrate"><th scope="row">Physical substrate</th><td>Living tissue: cells, blood, about 1.4 kg</td><td>Arithmetic on a GPU</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-substrate">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="scale"><th scope="row">Scale</th><td>About 86 billion neurons and about 10<sup>14</sup> synapses</td><td>Parameters (weights); a "neuron" here is one MLP unit</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-scale">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="energy"><th scope="row">Energy</th><td>About 20 W</td><td>The GPU's power draw while training</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-energy">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="memory"><th scope="row">Memory</th><td>Long-term in synapses; working memory in sustained activity</td><td>Long-term in weights; working memory is the context window</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-memory">—</span><small class="bm-src">from the run configuration</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="balance"><th scope="row">Excitation and inhibition</th><td>A neuron is excitatory or inhibitory, for all its outputs</td><td>The sign of each weight; the SwiGLU gate scales a unit up or down</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-none">no live value</span></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="neuromodulation"><th scope="row">Neuromodulation</th><td>Dopamine and others change how readily circuits learn</td><td>The learning-rate schedule: one multiplier for the whole model</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-neuromodulation">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="development"><th scope="row">Development</th><td>Critical periods: very plastic early, stable later</td><td>Warmup, stable and decay phases of training</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-development">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="unused"><th scope="row">Unused capacity</th><td>Silent synapses: present, not yet in use</td><td>Under-trained tokens: embedding rows training rarely or never touched</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-unused">—</span><small class="bm-src">measured from weights and the training data</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="unused" title="Under-trained tokens list">Show me<span class="sr-only">: Under-trained tokens list</span></button></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
 <!-- Bottom Timeline -->
 <footer id="timeline-bar" class="glass hud-el">
   <div class="tl-controls">
@@ -934,6 +985,75 @@
     const loss = toNum(n.loss), lossWas = toNum(p.loss);
     const moved = loss !== null && lossWas !== null ? clamp(Math.abs(loss - lossWas) / 0.1, 0, 1) : 0;
     return 0.3 + 0.7 * Math.max(grad, moved);
+  }
+
+  // ---- Brain ↔ Model: the "Here, now" value of each row ------------------------------
+  // Plain text per row id, from what the page already holds. A value the page does not have is DASH: nothing
+  // is estimated or defaulted. ctx: { arch, stats (the snapshot's global_stats), baseline (label of the snapshot
+  // the deltas are measured against), sel ({ kind, layer, head }), layer (the selected storey's record),
+  // live (the last answered /api/live payload, null when the link is lost), prompt (null = prompt mode is not
+  // loaded, else { run_id }), undertrained (null or { never, weak }), windowTokens }.
+  function fmtCount(v) {
+    const n = toNum(v);
+    if (n === null || n < 0) return DASH;
+    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `${Math.round(n / 1e6)}M`;
+    return Math.round(n).toLocaleString('en-US');
+  }
+  function brainLiveValues(ctx) {
+    const obj = (v) => (v && typeof v === 'object' ? v : {});
+    const c = obj(ctx), arch = obj(c.arch), gs = obj(c.stats), live = c.live && typeof c.live === 'object' ? c.live : null;
+    const pos = (v) => { const n = toNum(v); return n !== null && n > 0 ? n : null; };
+    const out = {};
+
+    const hidden = pos(arch.hidden_size), layers = pos(arch.num_layers), params = pos(arch.params), mlp = pos(arch.total_mlp_neurons);
+    out.carrier = hidden === null ? DASH : `${hidden.toLocaleString('en-US')} numbers per token position`;
+    out.propagation = layers === null ? DASH : `${layers} layers per token`;
+    out.scale = params === null ? DASH : `${fmtCount(params)} parameters${mlp === null ? '' : ` · ${mlp.toLocaleString('en-US')} MLP units`}`;
+
+    // connection strength: the weight norms of what is selected
+    const sel = c.sel && typeof c.sel === 'object' ? c.sel : null, lay = obj(c.layer);
+    const heads = (list) => (Array.isArray(list) ? list.filter((h) => h && typeof h === 'object') : []);
+    if (!sel) out.strength = `${DASH} · select a head or a storey`;
+    else if (sel.kind === 'Q') {
+      const h = heads(lay.q_heads).find((x) => x.h === sel.head);
+      out.strength = h && (toNum(h.qn) !== null || toNum(h.on) !== null) ? `L${sel.layer}·Q${sel.head}: ‖W_Q‖ ${fmtNum(h.qn, 2)} · ‖W_O‖ ${fmtNum(h.on, 2)}` : DASH;
+    } else if (sel.kind === 'KV') {
+      const h = heads(lay.kv_heads).find((x) => x.kv === sel.head);
+      out.strength = h && (toNum(h.kn) !== null || toNum(h.vn) !== null) ? `L${sel.layer}·KV${sel.head}: ‖W_K‖ ${fmtNum(h.kn, 2)} · ‖W_V‖ ${fmtNum(h.vn, 2)}` : DASH;
+    } else {
+      const qn = heads(lay.q_heads).map((x) => toNum(x.qn)).filter((v) => v !== null);
+      out.strength = qn.length ? `L${sel.layer}: mean ‖W_Q‖ ${(qn.reduce((a, b) => a + b, 0) / qn.length).toFixed(2)} over ${qn.length} heads` : DASH;
+    }
+
+    const base = typeof c.baseline === 'string' && c.baseline.trim() ? ` vs ${c.baseline.trim().slice(0, 40)}` : '';
+    out.change = toNum(gs.neuron_delta_mean) === null || !base ? DASH : `${fmtPct(gs.neuron_delta_mean)} mean ΔW${base}`;
+
+    // telemetry: only from an answered poll
+    const L = obj(live);
+    const step = toNum(L.step), loss = toNum(L.loss), phase = shortText(L.phase, 24), lr = toNum(L.lr_mult);
+    out.learning = step === null && loss === null && !phase ? DASH
+      : `step ${step === null ? DASH : step} · loss ${fmtNum(loss, 3)} · phase ${phase || DASH}`;
+    out.neuromodulation = lr === null ? DASH : `learning rate × ${lr.toFixed(3)}`;
+    out.development = phase ? `phase: ${phase}` : DASH;
+    const cr = obj(L.cloud_relay), cloud = L.mode === 'hf_cloud' && cr.active === true;
+    const gpu = obj(L.main_gpu), util = toNum(gpu.util_pct), watts = toNum(gpu.power_w);
+    if (cloud) {
+      out.substrate = shortText(cr.gpu_name, 48) || DASH;
+      out.energy = DASH;                 // the cloud GPU's power is not reported; the local card is not the one training
+    } else {
+      const name = shortText(gpu.name, 48);
+      out.substrate = !name && util === null ? DASH : `${name || 'GPU'}${util === null ? '' : ` · ${Math.round(util)}% busy`}`;
+      out.energy = watts === null ? DASH : `${Math.round(watts)} W now`;
+    }
+
+    const win = pos(c.windowTokens);
+    out.memory = win === null ? DASH : `${win.toLocaleString('en-US')} tokens of context in training`;
+    const pm = c.prompt && typeof c.prompt === 'object' ? c.prompt : null;
+    out.state = !pm ? DASH : (pm.run_id !== null && pm.run_id !== undefined ? 'a prompt run is loaded' : 'no prompt run loaded');
+    const ut = c.undertrained && typeof c.undertrained === 'object' ? c.undertrained : null;
+    out.unused = !ut || toNum(ut.never) === null || toNum(ut.weak) === null ? DASH : `${toNum(ut.never)} tokens never seen · ${toNum(ut.weak)} weak`;
+    return out;
   }
 
   // ---- artifact identity ---------------------------------------------------------
@@ -1407,7 +1527,7 @@
     resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
     keepPin, snapshotHeld, declutterLabels,
     DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
-    circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength,
+    circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues, fmtCount,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
     pulseButton, toastText, validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub,
@@ -1429,7 +1549,7 @@ const {
   validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
   keepPin, snapshotHeld, declutterLabels,
-  circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength,
+  circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues,
 } = window.__orreryMapTest;
 
 // =========================================================================
@@ -4823,6 +4943,7 @@ function markLinkLost(why) {
   lights.lastLive = null;
   if (lights.kind === 'pulse' || lights.kind === 'sync') { lightsStop(); requestRender(); }
   renderLink();
+  if (brainIsOpen()) renderBrain();    // Brain ↔ Model: telemetry rows go back to "—"
 }
 function setPill(valId, part, lblId) {
   const el = document.getElementById(valId);
@@ -4882,6 +5003,7 @@ function applyLive(d) {
   else if (stepStrength > 0) lightUpLive('pulse', stepStrength);
   if (!state.selected) drawLossChart();
   drawTimeline();
+  if (brainIsOpen()) renderBrain();    // Brain ↔ Model: its telemetry rows follow the poll (DOM only)
 }
 
 let pollBusy = false;                  // one poll at a time: a slow response must not stack requests
@@ -5280,7 +5402,7 @@ window.toggleDock = (id) => {
 };
 window.toggleHUD = () => {
   const hidden = document.body.classList.toggle('hud-hidden');
-  if (hidden) toggleArch(false);       // the dialog is part of the HUD: do not leave an invisible focus trap
+  if (hidden) { toggleArch(false); toggleBrain(false); }       // the dialogs are part of the HUD: do not leave an invisible focus trap
 };
 // Architecture dialog: opening moves focus into it, Tab / Shift+Tab stay inside, Esc (or A, or Close) closes
 // and focus goes back to where it was.
@@ -5291,6 +5413,7 @@ function toggleArch(force) {
   const wasOpen = archIsOpen();
   const open = typeof force === 'boolean' ? force : !wasOpen;
   if (open === wasOpen) return;
+  if (open) toggleBrain(false);          // one dialog at a time
   archEl.classList.toggle('open', open);
   const b = document.getElementById('btn-arch');
   b.classList.toggle('active', open);
@@ -5307,7 +5430,7 @@ function toggleArch(force) {
     if (back && back.isConnected && (!cur || cur === document.body || archEl.contains(cur))) back.focus();
   }
 }
-function archTrapTab(e) {
+function archTrapTab(e, archEl = document.getElementById('arch-overlay')) {      // also the Brain ↔ Model dialog
   const items = [...archEl.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
     .filter((el) => !el.disabled && el.offsetParent !== null);
   if (!items.length) { e.preventDefault(); archEl.focus(); return; }
@@ -5320,19 +5443,123 @@ function archTrapTab(e) {
 document.getElementById('btn-arch').onclick = () => toggleArch();
 document.getElementById('btn-arch-close').onclick = () => toggleArch(false);
 
+// =========================================================================
+// Brain ↔ Model: a dialog with the comparison table. The text is in the markup; the page writes only the "Here, now"
+// values (brainLiveValues, pure), when the dialog opens and after each live poll while it is open. All of it is
+// DOM work: nothing here asks for a frame except a "Show me" that changes the scene, and that asks for one.
+// =========================================================================
+const brainEl = document.getElementById('brain-overlay');
+let brainReturnFocus = null;
+const brainIsOpen = () => brainEl.classList.contains('open');
+function brainContext() {
+  const snap = curSnap() || null;
+  const sel = state.selected || null;
+  const ov = window.__orreryOverlays || null;          // overlays.mjs, when it loaded
+  const ovDoc = ov && typeof ov.current === 'function' ? ov.current() : null;
+  const ut = ovDoc && ovDoc.undertrained && ovDoc.undertrained.status === 'ok' && Array.isArray(ovDoc.undertrained.markers) ? ovDoc.undertrained.markers : null;
+  const run = ov && ov.state ? ov.state.run : null;
+  const pm = window.__orreryPrompt || null;            // prompt_mode.js, when it loaded
+  return {
+    arch: snap ? snap.arch : null,
+    stats: snap ? snap.global_stats : null,
+    baseline: snap ? deltaBaselineText(snap).label : '',
+    sel,
+    layer: snap && sel && Array.isArray(snap.layers) ? snap.layers[sel.layer] : null,
+    live: link.lost ? null : state.live,
+    prompt: pm && typeof pm.state === 'function' ? { run_id: pm.state().run_id } : null,
+    undertrained: ut ? { never: ut.filter((m) => m && m.k === 'never').length, weak: ut.filter((m) => m && m.k !== 'never').length } : null,
+    windowTokens: run && run.rope && run.rope.status === 'ok' ? run.rope.window_tokens : null,
+  };
+}
+function renderBrain() {
+  const values = brainLiveValues(brainContext());
+  for (const id of Object.keys(values)) {
+    const el = document.getElementById(`bm-live-${id}`);
+    if (el) setTextIfChanged(el, values[id]);
+  }
+}
+function toggleBrain(force) {
+  const wasOpen = brainIsOpen();
+  const open = typeof force === 'boolean' ? force : !wasOpen;
+  if (open === wasOpen) return;
+  if (open) toggleArch(false);           // one dialog at a time
+  brainEl.classList.toggle('open', open);
+  const b = document.getElementById('btn-brain');
+  b.classList.toggle('active', open);
+  b.setAttribute('aria-expanded', String(open));
+  if (open) {
+    renderBrain();
+    const cur = document.activeElement;
+    brainReturnFocus = cur && cur !== document.body && typeof cur.focus === 'function' ? cur : b;
+    document.getElementById('btn-brain-close').focus();
+  } else {
+    const back = brainReturnFocus;
+    brainReturnFocus = null;
+    const cur = document.activeElement;
+    if (back && back.isConnected && (!cur || cur === document.body || brainEl.contains(cur))) back.focus();
+  }
+}
+// "Show me": the dialog closes and the viewer goes to the place the row is about, through functions the page
+// already has. A scene change is one frame request, made by setLens or the checkbox handler; the rest is DOM.
+const BRAIN_SHOW = {
+  // the energy lens (weight norms), with the circuits on: by default they are the strongest by score
+  strength() {
+    const chk = document.getElementById('chk-circuits');
+    if (!chk.checked) { chk.checked = true; chk.onchange({ target: chk }); }
+    setLens(LENSES.findIndex((l) => l.pal === 'energy'));
+  },
+  // the plasticity lens, and the change light of the snapshot on screen against the one before it
+  change() {
+    setLens(LENSES.findIndex((l) => l.pal === 'plasticity'));
+    const snap = curSnap();
+    if (!snap || !flashSnapshotChanges(snap)) showToast('No change light to replay: Light Up Changes is off, or this snapshot has no earlier one to compare with');
+  },
+  propagation() { brainOpenPrompt(); },
+  state() { brainOpenPrompt(); },
+  // the live readout in the top bar: bring the HUD back if it is hidden, and put the focus on it
+  learning() {
+    if (document.body.classList.contains('hud-hidden')) window.toggleHUD();
+    document.getElementById('metrics-strip').focus();
+  },
+  unused() {
+    const ov = window.__orreryOverlays;
+    if (ov && typeof ov.open === 'function') ov.open('tokens');
+    else showToast('The training-signals panel is not loaded');
+  },
+};
+function brainOpenPrompt() {
+  const pm = window.__orreryPrompt;
+  if (pm && typeof pm.open === 'function') pm.open();
+  else showToast('Prompt mode is not loaded');
+}
+function brainShow(id) {
+  if (!Object.prototype.hasOwnProperty.call(BRAIN_SHOW, id)) return false;
+  toggleBrain(false);
+  BRAIN_SHOW[id]();
+  return true;
+}
+document.getElementById('btn-brain').onclick = () => toggleBrain();
+document.getElementById('btn-brain-close').onclick = () => toggleBrain(false);
+document.getElementById('brain-rows').addEventListener('click', (e) => {
+  const b = e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-brain-go]') : null;
+  if (b) brainShow(b.dataset.brainGo);
+});
+
 // Global shortcuts. keyAction() (pure, unit-tested) returns null whenever the key belongs to the focused
 // element: Space on a checkbox, button, select or slider never starts Morph, and nothing fires while typing.
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Tab' && archIsOpen()) { archTrapTab(e); return; }
+  if (e.key === 'Tab' && brainIsOpen()) { archTrapTab(e, brainEl); return; }
   switch (keyAction(e)) {
     case 'hud': window.toggleHUD(); break;
     case 'arch': toggleArch(); break;
-    case 'signals': if (!archIsOpen()) overlayHost.toggleSignals(); break;   // overlays.mjs panel; not under the open dialog
+    case 'signals': if (!archIsOpen() && !brainIsOpen()) overlayHost.toggleSignals(); break;   // overlays.mjs panel; not under an open dialog
     case 'play': e.preventDefault(); togglePlay(); break;
     case 'prev': stepPrev(); break;
     case 'next': stepNext(); break;
     case 'escape':
-      if (archIsOpen()) toggleArch(false);
+      if (brainIsOpen()) toggleBrain(false);
+      else if (archIsOpen()) toggleArch(false);
       else if (!overlayHost.escape()) window.clearSelection();
       break;
     default:

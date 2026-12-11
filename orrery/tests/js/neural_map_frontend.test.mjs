@@ -947,17 +947,24 @@ function loadLoop(opts = {}) {
   const lightGlue = cut('const LIGHT_HEX = {', 'const lightsU = {')
     + cut('function lightable(c) {', '// Embedding cloud (created on first snapshot)')
     + cut('function prevSnapshotOf(snap) {', 'function updateCircuits(jA, jB, frac) {')
-    + cut('function markLinkLost(why) {', 'function setPill(valId, part, lblId) {');
+    + cut('function markLinkLost(why) {', 'function setPill(valId, part, lblId) {')
+    // Brain ↔ Model: the dialog, its live values and "Show me" (the lens, prompt mode and overlays are stubbed)
+    + cut("const brainEl = document.getElementById('brain-overlay');", '// Global shortcuts. keyAction() (pure, unit-tested)');
   const env = {
     nowMs: 1000, rafs: new Map(), nextId: 1, timers: new Map(), docListeners: {}, winListeners: {},
-    adapt: [], draws: [], onDraw: null, els: {}, fills: [], lit: [],
+    adapt: [], draws: [], onDraw: null, els: {}, fills: [], lit: [], calls: [],
     // localStorage: opts.stored is the ambient frame rate key, opts.storedSpeed the ambient speed key
     store: { 'orrery.neuralMap.ambientMotion': opts.stored ?? null, 'orrery.neuralMap.ambientSpeed': opts.storedSpeed ?? null,
       'orrery.neuralMap.lightChanges': opts.storedLights ?? null, 'orrery.neuralMap.lightIntensity': opts.storedLightGain ?? null },
   };
   const stubEl = () => {
     const el = { textContent: '', value: '', attrs: {}, classes: new Set(), oninput: null, setAttribute(k, val) { el.attrs[k] = val; } };
-    el.classList = { toggle(c, on) { if (on) el.classes.add(c); else el.classes.delete(c); } };
+    el.classList = { toggle(c, on) { if (on === undefined) on = !el.classes.has(c); if (on) el.classes.add(c); else el.classes.delete(c); return on; },
+      contains: (c) => el.classes.has(c) };
+    el.isConnected = true; el.checked = false; el.listeners = {};
+    el.focus = () => { ctx.document.activeElement = el; };
+    el.contains = (other) => other === el || (el.kids || []).includes(other);
+    el.addEventListener = (type, fn) => { (el.listeners[type] ||= []).push(fn); };
     return el;
   };
   const byId = (id) => (env.els[id] ||= stubEl());
@@ -969,14 +976,14 @@ function loadLoop(opts = {}) {
   env.slide = (el, value) => { el.value = String(value); el.oninput({ target: el }); };
   const ctx = {
     env,
-    circuitChangeEvents: P.circuitChangeEvents,
+    circuitChangeEvents: P.circuitChangeEvents, brainLiveValues: P.brainLiveValues, deltaBaselineText: P.deltaBaselineText,
     performance: { now: () => env.nowMs },
     requestAnimationFrame: (fn) => { const id = env.nextId++; env.rafs.set(id, fn); return id; },
     cancelAnimationFrame: (id) => { env.rafs.delete(id); },
     setTimeout: (fn, ms) => { const id = env.nextId++; env.timers.set(id, { fn, ms }); return id; },
     clearTimeout: (id) => { env.timers.delete(id); },
     document: {
-      hidden: false,
+      hidden: false, activeElement: null, body: stubEl(),
       hasFocus: () => opts.focused !== false,
       querySelectorAll: (sel) => (sel === '#amb-fps-ticks span' ? env.ticks : []),
       getElementById: byId,
@@ -1013,20 +1020,29 @@ function loadLoop(opts = {}) {
     const THREE = { Color: function Color(hex) { this.hex = hex; } };      // the page's LIGHT_COL is built from LIGHT_HEX
     // the stub writes every item, like the page does for circuits whose heads it draws (env.fillWrites overrides)
     function lightsFill(items) { env.fills.push(items); return env.fillWrites === undefined ? items.length : env.fillWrites; }
+    // stand-ins for what a Brain ↔ Model "Show me" calls. The page's setLens ends in applyTimelinePosition,
+    // whose first statement is requestRender(); its checkbox handler asks for a frame too (both checked below).
+    const LENSES = [{ pal: 'plasticity' }, { pal: 'energy' }, { pal: 'cos' }];
+    const curSnap = () => state.cacheJson.get((state.index[state.index.length - 1] || {}).id);
+    function setLens(i) { env.calls.push('lens:' + (LENSES[i] || {}).pal); requestRender(); return true; }
+    function toggleArch(force) { env.calls.push('arch:' + force); }
+    function showToast(text) { env.calls.push('toast:' + text); }
+    document.getElementById('chk-circuits').onchange = (e) => { circuitGroup.visible = e.target.checked; requestRender(); };
+    window.toggleHUD = () => { env.calls.push('hud'); document.body.classList.toggle('hud-hidden'); };
   `;
   const epilogue = `
     ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbientFps, setAmbientSpeed, ambientStep,
       AMBIENT_RATES, AMBIENT_DISPLAY_FPS, FINISH_FPS, AMBIENT_SPEED, sceneInputEvent,
       lights, LIGHTS, lightsStart, lightsStop, lightUp, setLightsOn, setLightsGain, lightsMoving,
       noteTimelineRef, flashSnapshotChanges, lightUpLive, markLinkLost, circuitGroup, link, LIGHT_HEX, LIGHT_COL,
-      lightsMode, pulseAlone,
+      lightsMode, pulseAlone, toggleBrain, brainIsOpen, renderBrain, brainShow, BRAIN_SHOW, brainContext,
       setDpr: (d) => { currentDpr = d; requestRender(); },
       set: (k, v) => { if (k === 'camTween') camTween = v; else if (k === 'glide') glide = v; else pendingHover = v; } };
   `;
   vm.runInNewContext(prelude + setup + frame + lightGlue + epilogue, ctx, { filename: 'orrery-map-loop.js' });
   const t = ctx.__t;
   const api = {
-    t, env, doc: ctx.document,
+    t, env, doc: ctx.document, win: ctx.window,
     pendingRafs: () => env.rafs.size,
     pendingTimers: () => env.timers.size,
     // run the one pending animation frame, `ms` later
@@ -1994,6 +2010,251 @@ test('change lights: a move to another snapshot ends the running light; nothing 
   assert.equal(L.t.lights.kind, '');
   L.frame();
   assert.ok(L.idle());
+});
+
+// =========================================================================
+// Brain ↔ Model
+// =========================================================================
+const BRAIN_IDS = ['carrier', 'strength', 'propagation', 'learning', 'change', 'state', 'substrate', 'scale', 'energy', 'memory',
+  'balance', 'neuromodulation', 'development', 'unused'];
+const BRAIN_LIVE_IDS = BRAIN_IDS.filter((id) => id !== 'balance');
+const BRAIN_CTX = {
+  arch: { params: 968973331, num_layers: 20, hidden_size: 2048, total_mlp_neurons: 112640 },
+  stats: { neuron_delta_mean: 0.2479 },
+  baseline: 'step 24,000',
+  sel: { kind: 'Q', layer: 3, head: 5 },
+  layer: { q_heads: [{ h: 4, qn: 50, on: 30 }, { h: 5, qn: 51.2635, on: 38.4921 }], kv_heads: [{ kv: 1, kn: 56.644, vn: 52.5668 }] },
+  live: { mode: 'local_2gpu', step: 25110, loss: 2.71234, phase: 'stable', lr_mult: 1, main_gpu: { name: 'RTX 5070 Ti', util_pct: 97.6, power_w: 281.4 } },
+  prompt: { run_id: 'r1' },
+  undertrained: { never: 12, weak: 30 },
+  windowTokens: 4096,
+};
+
+test('brain panel: every live value comes from the page\'s data, and a missing one is a dash', () => {
+  const v = plain(P.brainLiveValues(BRAIN_CTX));
+  assert.deepEqual(Object.keys(v).sort(), [...BRAIN_LIVE_IDS].sort());
+  assert.deepEqual(v, {
+    carrier: '2,048 numbers per token position',
+    propagation: '20 layers per token',
+    scale: '969M parameters · 112,640 MLP units',
+    strength: 'L3·Q5: ‖W_Q‖ 51.26 · ‖W_O‖ 38.49',
+    change: '24.8% mean ΔW vs step 24,000',
+    learning: 'step 25110 · loss 2.712 · phase stable',
+    neuromodulation: 'learning rate × 1.000',
+    development: 'phase: stable',
+    substrate: 'RTX 5070 Ti · 98% busy',
+    energy: '281 W now',
+    memory: '4,096 tokens of context in training',
+    state: 'a prompt run is loaded',
+    unused: '12 tokens never seen · 30 weak',
+  });
+  // nothing known: every row is a dash (the strength row says what to do), and no number appears anywhere
+  for (const empty of [undefined, null, {}, { arch: 'x', stats: 7, live: 'no', sel: null, layer: [], prompt: null, undertrained: null },
+    { arch: { params: 'many', num_layers: NaN, hidden_size: null, total_mlp_neurons: -1 }, stats: { neuron_delta_mean: 'x' }, live: {}, windowTokens: 0 }]) {
+    const e = P.brainLiveValues(empty);
+    assert.deepEqual(Object.keys(e).sort(), [...BRAIN_LIVE_IDS].sort());
+    for (const [id, text] of Object.entries(e)) {
+      assert.ok(id === 'strength' ? text.startsWith('—') : text === '—', `${id}: "${text}"`);
+      assert.doesNotMatch(text, /\d|NaN|undefined|null/, `${id}: "${text}"`);
+    }
+  }
+  // the parameter count is the snapshot's, whatever it is
+  assert.equal(P.brainLiveValues({ arch: { params: 1234567890 } }).scale, '1.23B parameters');
+  assert.equal(P.brainLiveValues({ arch: { params: 41000000, total_mlp_neurons: 9216 } }).scale, '41M parameters · 9,216 MLP units');
+  // the selection decides the weight norms: a KV head, a storey, an element the snapshot has no record of
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: { kind: 'KV', layer: 3, head: 1 } }).strength, 'L3·KV1: ‖W_K‖ 56.64 · ‖W_V‖ 52.57');
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: { kind: 'LAYER', layer: 3 } }).strength, 'L3: mean ‖W_Q‖ 50.63 over 2 heads');
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: { kind: 'Q', layer: 3, head: 9 } }).strength, '—');
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: { kind: 'Q', layer: 3, head: 5 }, layer: null }).strength, '—');
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: null }).strength, '— · select a head or a storey');
+  // the first snapshot has nothing to be compared with: no ΔW
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, baseline: '' }).change, '—');
+  // a lost link: every telemetry row is a dash, the rows measured from weights stay
+  const lost = P.brainLiveValues({ ...BRAIN_CTX, live: null });
+  for (const id of ['learning', 'neuromodulation', 'development', 'substrate', 'energy']) assert.equal(lost[id], '—', id);
+  assert.equal(lost.scale, v.scale); assert.equal(lost.change, v.change);
+  // a partial payload shows what it has and dashes for the rest
+  assert.equal(P.brainLiveValues({ live: { step: 7 } }).learning, 'step 7 · loss — · phase —');
+  assert.equal(P.brainLiveValues({ live: { main_gpu: { name: 'RTX 5070 Ti' } } }).substrate, 'RTX 5070 Ti');
+  assert.equal(P.brainLiveValues({ live: { main_gpu: { name: 'RTX 5070 Ti' } } }).energy, '—');
+  // cloud training: the GPU is the cloud job's, and its power is not reported (the local card's is not shown instead)
+  const cloud = P.brainLiveValues({ live: { mode: 'hf_cloud', cloud_relay: { active: true, gpu_name: 'Nvidia L40S' }, main_gpu: { name: 'RTX 5070 Ti', util_pct: 3, power_w: 40 } } });
+  assert.equal(cloud.substrate, 'Nvidia L40S');
+  assert.equal(cloud.energy, '—');
+  assert.equal(P.brainLiveValues({ live: { mode: 'hf_cloud', cloud_relay: { active: true } } }).substrate, '—');
+  // prompt mode: not loaded, loaded with no run, loaded with a run
+  assert.equal(P.brainLiveValues({ prompt: null }).state, '—');
+  assert.equal(P.brainLiveValues({ prompt: { run_id: null } }).state, 'no prompt run loaded');
+  assert.equal(P.brainLiveValues({ undertrained: { never: 0, weak: 0 } }).unused, '0 tokens never seen · 0 weak');
+});
+
+function withBrain(L) {
+  withTimeline(L);
+  L.t.state.index = [{ id: 'a' }, { id: 'b' }];
+  L.t.noteTimelineRef(SNAP_B);            // the newest snapshot is on screen (its flash is run to the end)
+  runToIdle(L);
+  L.env.fills.length = 0; L.env.calls.length = 0; L.env.draws.length = 0;
+  L.vals = () => Object.fromEntries(BRAIN_LIVE_IDS.map((id) => [id, L.env.els[`bm-live-${id}`].textContent]));
+  return L;
+}
+
+test('brain panel: opening, closing and live updates draw nothing', () => {
+  const L = withBrain(loadLoop());
+  const btn = L.env.els['btn-brain'], dlg = L.env.els['brain-overlay'], close = L.env.els['btn-brain-close'];
+  dlg.kids = [close];
+  L.doc.activeElement = btn;
+  btn.onclick();
+  assert.equal(L.t.brainIsOpen(), true);
+  assert.equal(btn.attrs['aria-expanded'], 'true');
+  assert.equal(L.doc.activeElement, close, 'focus moves into the dialog');
+  assert.deepEqual(plain(L.env.calls), ['arch:false'], 'the Architecture dialog is closed first: one dialog at a time');
+  // nothing is known yet (no arch in the test snapshots, no poll answered, no prompt mode, no overlays): dashes
+  for (const [id, text] of Object.entries(L.vals())) assert.ok(text.startsWith('—'), `${id}: "${text}"`);
+  // a live poll while it is open
+  L.t.state.live = BRAIN_CTX.live;
+  L.t.state.cacheJson.get('b').arch = BRAIN_CTX.arch;
+  L.t.renderBrain();
+  assert.equal(L.vals().learning, 'step 25110 · loss 2.712 · phase stable');
+  assert.equal(L.vals().energy, '281 W now');
+  assert.equal(L.vals().scale, '969M parameters · 112,640 MLP units');
+  // prompt mode and the overlays, once they are loaded
+  L.win.__orreryPrompt = { state: () => ({ run_id: null }), open() { L.env.calls.push('prompt'); } };
+  L.win.__orreryOverlays = { current: () => ({ undertrained: { status: 'ok', markers: [{ k: 'never' }, { k: 'weak' }, { k: 'weak' }] } }),
+    state: { run: { rope: { status: 'ok', window_tokens: 4096 } } }, open(tab) { L.env.calls.push(`overlay:${tab}`); } };
+  L.t.renderBrain();
+  assert.equal(L.vals().state, 'no prompt run loaded');
+  assert.equal(L.vals().unused, '1 tokens never seen · 2 weak');
+  assert.equal(L.vals().memory, '4,096 tokens of context in training');
+  // the link is lost: telemetry rows go back to dashes, the others stay
+  L.t.markLinkLost('no answer within 8 s');
+  assert.equal(L.vals().learning, '—');
+  assert.equal(L.vals().energy, '—');
+  assert.equal(L.vals().scale, '969M parameters · 112,640 MLP units');
+  // Esc / Close
+  close.onclick();
+  assert.equal(L.t.brainIsOpen(), false);
+  assert.equal(btn.attrs['aria-expanded'], 'false');
+  assert.equal(L.doc.activeElement, btn, 'focus goes back to the button that opened it');
+  // closed: a poll writes nothing
+  L.t.link.lost = false;
+  const before = L.vals();
+  L.t.state.live = { ...BRAIN_CTX.live, step: 99999 };
+  assert.deepEqual(L.vals(), before);
+  assert.equal(L.env.draws.length, 0, 'not one frame for any of it');
+  assert.ok(L.idle(), 'and nothing scheduled');
+  // the page's wiring: the poll and the lost link update an open panel and nothing else; no timer or rAF of its own
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /drawTimeline\(\);\n  if \(brainIsOpen\(\)\) renderBrain\(\);[^\n]*\n\}\n\nlet pollBusy = false;/);
+  assert.match(m, /renderLink\(\);\n  if \(brainIsOpen\(\)\) renderBrain\(\);[^\n]*\n\}\nfunction setPill\(/);
+  const code = m.slice(m.indexOf("const brainEl = document.getElementById('brain-overlay');"), m.indexOf('// Global shortcuts. keyAction() (pure, unit-tested)'));
+  assert.doesNotMatch(code, /setTimeout|setInterval|requestAnimationFrame|requestRender\(/, 'the panel has no timer, no rAF and no frame request of its own');
+  assert.match(m, /if \(e\.key === 'Tab' && brainIsOpen\(\)\) \{ archTrapTab\(e, brainEl\); return; \}/);
+  assert.match(m, /case 'escape':\n\s*if \(brainIsOpen\(\)\) toggleBrain\(false\);/);
+  assert.match(m, /if \(hidden\) \{ toggleArch\(false\); toggleBrain\(false\); \}/);
+});
+
+test('brain panel: "Show me" closes the panel and costs at most one frame, plus the bounded flash replay', () => {
+  const html0 = html.replace(/\r\n/g, '\n');
+  const rows = [...html0.matchAll(/<tr data-brain-row="([a-z]+)">/g)].map((x) => x[1]);
+  assert.deepEqual(rows, BRAIN_IDS);
+  const buttons = [...html0.matchAll(/data-brain-go="([a-z]+)"/g)].map((x) => x[1]);
+  const fresh = () => {
+    const L = withBrain(loadLoop());
+    L.win.__orreryPrompt = { state: () => ({ run_id: null }), open() { L.env.calls.push('prompt'); } };
+    L.win.__orreryOverlays = { current: () => null, state: { run: null }, open(tab) { L.env.calls.push(`overlay:${tab}`); } };
+    L.env.els['btn-brain'].onclick();
+    L.env.calls.length = 0;
+    return L;
+  };
+  assert.deepEqual(Object.keys(fresh().t.BRAIN_SHOW).sort(), [...buttons].sort(), 'every button has an action and every action a button');
+  const click = (L, id) => L.env.els['brain-rows'].listeners.click[0]({ target: { closest: (sel) => (sel === '[data-brain-go]' ? { dataset: { brainGo: id } } : null) } });
+  const frames = {};
+  for (const id of buttons) {
+    const L = fresh();
+    click(L, id);
+    assert.equal(L.t.brainIsOpen(), false, `${id}: the panel is out of the way`);
+    assert.ok(L.pendingRafs() <= 1 && L.pendingTimers() === 0, `${id}: at most one frame asked for`);
+    frames[id] = runToIdle(L);
+    assert.ok(L.idle(), `${id}: and the page is idle again`);
+    L.calls = plain(L.env.calls);
+    frames[`${id}:calls`] = L.calls;
+  }
+  assert.deepEqual(frames['strength:calls'], ['lens:energy']);
+  assert.equal(frames.strength, 1);
+  assert.deepEqual(frames['propagation:calls'], ['prompt']);
+  assert.deepEqual(frames['state:calls'], ['prompt']);
+  assert.equal(frames.propagation, 0, 'prompt mode draws for itself');
+  assert.deepEqual(frames['unused:calls'], ['overlay:tokens']);
+  assert.equal(frames.unused, 0);
+  assert.deepEqual(frames['learning:calls'], []);
+  assert.equal(frames.learning, 0);
+  // plasticity: the lens, and the change light of the snapshot on screen against the one before it, once
+  assert.deepEqual(frames['change:calls'], ['lens:plasticity']);
+  assert.ok(frames.change >= 84 && frames.change <= 88, `the flash replay took ${frames.change} frames (1.4 s at 60 Hz)`);
+  {
+    const L = fresh();
+    click(L, 'change');
+    assert.equal(L.env.fills.length, 1);
+    assert.deepEqual(plain(L.env.fills[0].map((it) => `${it.c.kind} ${it.c.sl}`)), ['new 5', 'new 6', 'up 0', 'down 1', 'dropped 2']);
+    // reduced motion: the lens frame and a held highlight, no motion
+    const R = fresh();
+    R.t.state.reduceMotion = true;
+    click(R, 'change');
+    R.frame();
+    assert.equal(R.env.lit.at(-1).still, true);
+    assert.equal(R.pendingRafs(), 0);
+    R.timer(); R.frame(0);
+    assert.ok(R.idle());
+    assert.equal(R.env.draws.length, 2);
+    // lights off, or nothing to compare with: the lens changes, a toast says why nothing lit, one frame
+    const O = fresh();
+    O.t.setLightsOn(false);
+    click(O, 'change');
+    assert.equal(plain(O.env.calls).filter((c) => c.startsWith('toast:')).length, 1);
+    assert.equal(runToIdle(O), 1);
+  }
+  // strength with the circuits switched off: they come back through the page's own checkbox handler, still one frame
+  {
+    const L = fresh();
+    const chk = L.env.els['chk-circuits'];
+    chk.checked = false; L.t.circuitGroup.visible = false;
+    click(L, 'strength');
+    assert.equal(chk.checked, true);
+    assert.equal(L.t.circuitGroup.visible, true);
+    assert.equal(runToIdle(L), 1);
+    chk.checked = true;
+  }
+  // learning: the HUD comes back if it was hidden, and focus lands on the telemetry strip
+  {
+    const L = fresh();
+    L.doc.body.classList.toggle('hud-hidden', true);
+    click(L, 'learning');
+    assert.deepEqual(plain(L.env.calls), ['hud']);
+    assert.equal(L.doc.activeElement, L.env.els['metrics-strip']);
+    assert.ok(L.idle());
+  }
+  // prompt mode or the overlays did not load: a toast, no error, no frame
+  {
+    const L = withBrain(loadLoop());
+    L.env.els['btn-brain'].onclick(); L.env.calls.length = 0;
+    click(L, 'state'); L.env.els['btn-brain'].onclick(); click(L, 'unused');
+    assert.equal(plain(L.env.calls).filter((c) => c.startsWith('toast:')).length, 2);
+    assert.ok(L.idle());
+    // a click that is not on a button, and an id that is not a row, do nothing
+    L.env.els['btn-brain'].onclick();
+    L.env.els['brain-rows'].listeners.click[0]({ target: { closest: () => null } });
+    assert.equal(L.t.brainIsOpen(), true);
+    assert.equal(L.t.brainShow('toString'), false);
+    assert.equal(L.t.brainIsOpen(), true);
+  }
+  // what the stubs stand for: the real lens change and the real checkbox handler each ask for the frame themselves
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /function setLens\(i\) \{[\s\S]{0,500}?applyTimelinePosition\(state\.scrubT, false\);\n  return true;\n\}/);
+  assert.match(m, /function applyTimelinePosition\(tVal, forceRebuild = false\) \{\n  requestRender\(\);/);
+  assert.match(m, /const bindToggle = \(id, fn\) => \{ const el = document\.getElementById\(id\); el\.onchange = \(e\) => \{ fn\(e\.target\.checked\); requestRender\(\); \}; \};/);
+  assert.match(m, /bindToggle\('chk-circuits', \(on\) => \{ circuitGroup\.visible = on; \}\);/);
+  assert.ok(m.includes("LENSES.findIndex((l) => l.pal === 'energy')") && m.includes("LENSES.findIndex((l) => l.pal === 'plasticity')"));
+  assert.match(m, /pal: 'plasticity'/); assert.match(m, /pal: 'energy'/);
 });
 
 test('render loop: a hidden tab has nothing scheduled, and draws one frame when shown', () => {
