@@ -17,7 +17,25 @@ MIN_BYTES, MAX_BYTES, MAX_LINES = 150, 32_768, 1_200
 C_STD_HEADERS = frozenset(p.name for p in STUB_DIR.glob("*.h")) if STUB_DIR.is_dir() else frozenset()
 CXX_WRAPPERS = frozenset(p.name for p in STUB_DIR.iterdir() if p.is_file() and "." not in p.name) if STUB_DIR.is_dir() else frozenset()
 
-_INCLUDE = re.compile(r"^[ \t]*#[ \t]*(\w*)(.*)$", re.M)
+_WS = r"[ \t\f\v]"
+# A directive line: optional blanks, `#` (or its digraph `%:`), optional blanks, then the directive name and the rest of the line.
+_INCLUDE = re.compile(r"^" + _WS + r"*(?:#|%:)" + _WS + r"*(\w*)(.*)$", re.M)
+_ALLOWED_DIRECTIVES = frozenset({"include", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "pragma", "error",
+                                 "warning", "line"})
+
+
+def normalize_newlines(text: str) -> str:
+    """CR and CRLF become LF, so a lone CR cannot hide a directive from one reader and show it to another."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _directive_kind_problem(kind: str, rest: str) -> Optional[str]:
+    """None for an allowlisted directive (or the null directive ``#`` alone); else the reason code."""
+    if kind == "":
+        return None if not rest.strip() else "directive_unknown"  # `#` followed by anything else is not a directive we know
+    if kind not in _ALLOWED_DIRECTIVES:
+        return f"directive_{kind}"
+    return None
 _ANGLE = re.compile(r"^\s*<([^>]+)>\s*$")
 _C_BANNED = re.compile(r"\b(asm|__asm__|__asm|_Pragma|__has_include|__has_include_next|__has_embed|__has_c_attribute)\b|\.incbin"
                        r"|#[ \t]*pragma[ \t]+(?:comment|weak|GCC[ \t]+dependency|include_alias)\b")
@@ -78,17 +96,25 @@ def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
         return "too_large"
     if "\x00" in text:
         return "binary"
+    text = normalize_newlines(text)
     if _C_BANNED.search(text):
         return "asm_or_embed"  # also on the raw text: a ban word hidden by an odd splice still shows here or below
+    # Defence in depth against a lexing mismatch with the compiler (C++ digit separators 1'000, raw strings R"x(...)x" can
+    # desync the comment/string stripper below): every `#` / `%:` line of the UNSTRIPPED text must be an allowlisted directive.
+    for m in _INCLUDE.finditer(text):
+        bad = _directive_kind_problem(m.group(1), m.group(2))
+        if bad:
+            return bad
     clean = c_translation_phases_1_to_3(text)
     if _C_BANNED.search(clean):
         return "asm_or_embed"
     for m in _INCLUDE.finditer(clean):
         kind, rest = m.group(1), m.group(2)
-        if kind in ("", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "pragma", "error", "warning", "line"):
-            continue
+        bad = _directive_kind_problem(kind, rest)
+        if bad:
+            return bad
         if kind != "include":
-            return f"directive_{kind}"
+            continue
         am = _ANGLE.match(rest)
         if not am:
             return "local_or_computed_include"
@@ -105,9 +131,16 @@ def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
 
 # Identifiers that can read a file or the environment at compile time. Banned ANYWHERE in the text (code, comments, strings),
 # so renames (`use std::include_str as s`), `macro_rules!` that pass the name through, and path forms (`std::env!`) all fail.
-_RS_BANNED_IDENT = re.compile(r"\b(include_str|include_bytes|include|env|option_env|asm|global_asm|concat_idents|compile_error|proc_macro|cfg_attr)\b")
+_RS_BANNED_IDENT = re.compile(r"\b(include_str|include_bytes|include|env|option_env|asm|global_asm|concat_idents|compile_error|proc_macro|cfg_attr|debugger_visualizer)\b")
 # Attributes that load other files or change linking, in any position and over several lines.
 _RS_BANNED_ATTR = re.compile(r"#\s*!?\s*\[[^\]]*\b(feature|path|link|link_name|global_allocator|panic_handler)\b", re.S)
+# Attribute allowlist: only attributes that cannot load a file, run code or change linking. Everything else is rejected;
+# crate-level `#![...]` is restricted further.
+_RS_ATTR = re.compile(r"#\s*(!?)\s*\[\s*(?:unsafe\s*\(\s*)?([A-Za-z_][\w]*(?:::[A-Za-z_]\w*)*)")
+_RS_ATTRS_OK = frozenset({"derive", "inline", "cfg", "allow", "warn", "deny", "forbid", "expect", "must_use", "repr", "test", "doc",
+                          "non_exhaustive", "no_mangle", "cold", "track_caller", "deprecated", "automatically_derived",
+                          "rustfmt::skip", "clippy::all", "ignore", "should_panic", "default", "derive_const"})
+_RS_CRATE_ATTRS_OK = frozenset({"allow", "warn", "deny", "forbid", "doc"})
 # Any `mod name;` (file module), whatever precedes it: `pub mod`, `pub(crate) mod`, after an attribute on the same line.
 _RS_MOD_FILE = re.compile(r"\bmod\s+(?:r#)?\w+\s*;")
 _RS_EXTERN_CRATE = re.compile(r"\bextern\s+crate\b")
@@ -119,6 +152,7 @@ _RS_STD_DERIVES = frozenset({"Debug", "Clone", "Copy", "PartialEq", "Eq", "Parti
 
 
 def rust_reject_reason(text: str) -> Optional[str]:
+    text = normalize_newlines(text)
     n = len(text.encode("utf-8", "replace"))
     if n < MIN_BYTES:
         return "too_small"
@@ -128,6 +162,10 @@ def rust_reject_reason(text: str) -> Optional[str]:
         return "binary"
     if _RS_BANNED_IDENT.search(text) or _RS_BANNED_ATTR.search(text) or _RS_MOD_FILE.search(text) or _RS_EXTERN_CRATE.search(text):
         return "banned_construct"
+    for m in _RS_ATTR.finditer(text):
+        name = m.group(2)
+        if name not in (_RS_CRATE_ATTRS_OK if m.group(1) else _RS_ATTRS_OK):
+            return "attribute_not_allowed"
     if _RS_SIBLING.search(text):
         return "sibling_module_path"  # crate::x / super::x name modules that live in other files of the repository
     for m in _RS_USE.finditer(text):

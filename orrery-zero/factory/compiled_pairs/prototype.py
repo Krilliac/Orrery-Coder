@@ -343,7 +343,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--n-cpp", type=int, default=10)
     ap.add_argument("--n-rust", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--skip-farm", action="store_true", help="reuse an existing results.jsonl")
     a = ap.parse_args(argv)
     if a.n_c + a.n_cpp > 50 or a.n_rust > 20:
@@ -367,7 +367,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         r["_text"] = text_by_id[r["id"]]
     count = make_token_counter(a.tokenizer)
     documents, dstats = build_documents(results, count, a.seed)
-    # the same blocked_hits proof the other families carry: every emitted document, re-checked as a whole
+    # the same blocked_hits proof the other families carry: every emitted document, re-checked as a whole. A document that hits
+    # (generated assembly can: a run of `.zero`/`.long` lines matched an eval 13-gram) is DROPPED, then the proof is recomputed.
+    kept = [d for d in documents if not decon_hit("".join(s["text"] for s in d["segments"]), index)]
+    dstats["decon_dropped_documents"] = len(documents) - len(kept)
+    documents = kept
     blocked = sum(decon_hit("".join(s["text"] for s in d["segments"]), index) for d in documents)
     with open(a.scratch / "documents.jsonl", "w", encoding="utf-8") as fh:
         for d in documents:

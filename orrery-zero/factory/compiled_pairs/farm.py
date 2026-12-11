@@ -205,13 +205,14 @@ def _stage(work: Path, name: str, text: str) -> tuple[Path, Path]:
     indir, outdir = work / "in", work / "out"
     indir.mkdir(parents=True)
     outdir.mkdir()
-    (indir / name).write_text(text.replace("\r\n", "\n"), encoding="utf-8")
+    (indir / name).write_text(units.normalize_newlines(text), encoding="utf-8", newline="\n")
     return indir, outdir
 
 
 def process_unit(u: dict[str, Any], rust_sysroot: Optional[str], legacy: bool, tools: dict[str, bool], max_mutations: int,
                  seed: int) -> dict[str, Any]:
     lang = u["lang"]
+    u = {**u, "text": units.normalize_newlines(u["text"])}
     res: dict[str, Any] = {k: u.get(k) for k in ("id", "lang", "repo", "path", "sha1", "license", "source")}
     res["variants"], res["mutations"], res["reject"], res["mutants_rejected_static"] = [], [], None, 0
     why = units.reject_reason(u["text"], lang)

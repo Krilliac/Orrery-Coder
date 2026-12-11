@@ -237,3 +237,45 @@ def test_c_phase_1_to_3_does_not_reject_innocent_text():
 ])
 def test_rust_bypass_forms_are_all_rejected(snippet):
     assert U.rust_reject_reason(_rs(snippet + "\n")) is not None
+
+
+# ----------------------------------------------------------------------------- second security pass (defence in depth)
+
+
+@pytest.mark.parametrize("snippet", [
+    '#include <stdio.h>\r#include "/etc/passwd"\r',           # lone CR line endings
+    '\f#\v include "x.h"', '#\fdefine X 1\n#\f\v include "x.h"',  # form feed / vertical tab around the '#'
+    '#!shebang-like', '#"x.h"', '# 12 "file.c"', '#\\\ninclude "x.h"', '%:\tinclude "x.h"', '#unknowndir x',
+    "int x = 1'000; char *s = R\"x(\n#include \"/etc/passwd\"\n)x\";\n#include \"/etc/hosts\"",
+])
+def test_c_directive_parsing_edge_cases_are_rejected(snippet):
+    assert U.c_reject_reason(_c(snippet + "\n")) is not None
+
+
+def test_c_directive_allowlist_accepts_ordinary_preprocessing():
+    ok = "#ifndef A_H\n#define A_H 1\n#  if defined(A_H) && 1\n#    pragma once\n#  endif\n#undef A_H\n#line 5\n#\n#include <stdio.h>\n#endif\n"
+    assert U.c_reject_reason(_c(ok)) is None
+
+
+def test_cpp_digit_separator_and_raw_string_cannot_hide_a_directive():
+    src = "int big = 1'000'000;\nconst char *r = R\"x(\n#embed \"/etc/passwd\"\n)x\";\n#include <cstdio>\n"
+    assert U.c_reject_reason(_c(src), "cpp") is not None  # the unstripped-text allowlist sees the #embed line
+    assert U.c_reject_reason(_c("int big = 1'000'000;\n#include <cstdio>\n"), "cpp") is None
+
+
+def test_newlines_are_normalised():
+    assert U.normalize_newlines("a\r\nb\rc\n") == "a\nb\nc\n"
+
+
+@pytest.mark.parametrize("snippet", [
+    '#![debugger_visualizer(natvis_file = "/etc/passwd")]', '#[debugger_visualizer(gdb_script_file = "x")]\nstruct S;',
+    "#![no_std]", '#![crate_type = "lib"]', "#[link(name = \"c\")] extern \"C\" {}", "#[unknown_attr]\nstruct S;",
+    "#[cfg_attr(all(), inline)]\nfn g() {}", "#![feature(test)]", "#[global_allocator]\nstatic A: u8 = 0;",
+])
+def test_rust_attribute_allowlist_rejects_everything_else(snippet):
+    assert U.rust_reject_reason(_rs(snippet + "\n")) is not None
+
+
+def test_rust_attribute_allowlist_accepts_common_attributes():
+    ok = "#![allow(dead_code)]\n#[derive(Debug, Clone, PartialEq)]\n#[repr(C)]\nstruct S { a: u8 }\n#[inline]\n#[must_use]\nfn g() -> u8 { 1 }\n#[cfg(test)]\nmod t { #[test] fn x() {} }\n"
+    assert U.rust_reject_reason(_rs(ok)) is None
