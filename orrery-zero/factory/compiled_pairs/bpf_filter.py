@@ -7,7 +7,7 @@ u8 jf, u32 k), native endian (little endian on x86-64 and AArch64). Policy: ALLO
   ``perf_event_open``, ``io_uring_setup/enter/register``, ``ptrace``, ``kexec_*``, ``reboot``, ``swapon/swapoff``, ``chroot``;
 * ways to change the mount or namespace layout: ``mount``, ``umount2``, ``pivot_root``, ``unshare``, ``setns``, the new mount API
   (``open_tree``, ``move_mount``, ``fsopen``, ``fsconfig``, ``fsmount``, ``fspick``, ``mount_setattr``);
-* ``clone`` with any ``CLONE_NEW*`` flag (plain fork/vfork/thread clones stay allowed), and ``clone3`` entirely (its flags are in a
+* ``clone`` with any ``CLONE_NEW*`` flag (plain fork/vfork/thread clones stay allowed), and ``clone3`` entirely, ``syslog`` (kernel log), and ``socket``/``socketpair`` for any family but AF_UNIX (1) (its flags are in a
   struct the filter cannot read, so it returns ENOSYS and libc falls back to ``clone``).
 Denied calls fail with EPERM (ENOSYS for ``clone3``). A foreign architecture, and on x86_64 any number with the x32 bit (0x40000000) set, is killed.
 
@@ -31,12 +31,14 @@ SYSCALLS: dict[str, dict[str, int]] = {
                "io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427, "ptrace": 101, "kexec_load": 246,
                "kexec_file_load": 320, "reboot": 169, "swapon": 167, "swapoff": 168, "chroot": 161, "mount": 165, "umount2": 166,
                "pivot_root": 155, "unshare": 272, "setns": 308, "open_tree": 428, "move_mount": 429, "fsopen": 430,
-               "fsconfig": 431, "fsmount": 432, "fspick": 433, "mount_setattr": 442, "clone": 56, "clone3": 435},
+               "fsconfig": 431, "fsmount": 432, "fspick": 433, "mount_setattr": 442, "clone": 56, "clone3": 435,
+               "syslog": 103, "socket": 41, "socketpair": 53},
     "aarch64": {"bpf": 280, "userfaultfd": 282, "keyctl": 219, "add_key": 217, "request_key": 218, "perf_event_open": 241,
                 "io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427, "ptrace": 117, "kexec_load": 104,
                 "kexec_file_load": 294, "reboot": 142, "swapon": 224, "swapoff": 225, "chroot": 51, "mount": 40, "umount2": 39,
                 "pivot_root": 41, "unshare": 97, "setns": 268, "open_tree": 428, "move_mount": 429, "fsopen": 430,
-                "fsconfig": 431, "fsmount": 432, "fspick": 433, "mount_setattr": 442, "clone": 220, "clone3": 435},
+                "fsconfig": 431, "fsmount": 432, "fspick": 433, "mount_setattr": 442, "clone": 220, "clone3": 435,
+                "syslog": 116, "socket": 198, "socketpair": 199},
 }
 
 LD_W_ABS, JEQ_K, JGE_K, JSET_K, RET_K = 0x20, 0x15, 0x35, 0x45, 0x06
@@ -52,7 +54,7 @@ def host_arch() -> str:
 def build_filter(arch: Optional[str] = None) -> bytes:
     arch = arch or host_arch()
     nums = SYSCALLS[arch]
-    plain = sorted(v for k, v in nums.items() if k not in ("clone", "clone3"))
+    plain = sorted(v for k, v in nums.items() if k not in ("clone", "clone3", "socket", "socketpair"))
     # ops: (code, jt_label|int, jf_label|int, k) with labels resolved to relative offsets afterwards
     ops: list[tuple[int, object, object, int]] = []
     labels: dict[str, int] = {}
@@ -70,11 +72,17 @@ def build_filter(arch: Optional[str] = None) -> bytes:
         ops.append((JEQ_K, "deny", 0, n))
     ops.append((JEQ_K, "nosys", 0, nums["clone3"]))
     ops.append((JEQ_K, "clone", 0, nums["clone"]))
+    ops.append((JEQ_K, "sock", 0, nums["socket"]))
+    ops.append((JEQ_K, "sock", 0, nums["socketpair"]))
     L("allow")
     ops.append((RET_K, 0, 0, RET_ALLOW))
     L("clone")  # only clone() reaches here: CLONE_NEW* in the flags (args[0], low 32 bits) is denied, everything else allowed
     ops.append((LD_W_ABS, 0, 0, OFF_ARG0))
     ops.append((JSET_K, "deny", 0, CLONE_NEW_MASK))
+    ops.append((RET_K, 0, 0, RET_ALLOW))
+    L("sock")  # socket()/socketpair(): only AF_UNIX (1); AF_VSOCK, AF_NETLINK, AF_INET ... are denied
+    ops.append((LD_W_ABS, 0, 0, OFF_ARG0))
+    ops.append((JEQ_K, 0, 1, 1))  # AF_UNIX: fall into the RET_ALLOW below, anything else skips it into deny
     ops.append((RET_K, 0, 0, RET_ALLOW))
     L("deny")
     ops.append((RET_K, 0, 0, RET_ERRNO | EPERM))

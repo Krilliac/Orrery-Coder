@@ -305,8 +305,18 @@ def _stage(work: Path, name: str, text: str) -> tuple[Path, Path]:
     indir, outdir = work / "in", work / "out"
     indir.mkdir(parents=True)
     outdir.mkdir()
-    (indir / name).write_text(units.normalize_newlines(text), encoding="utf-8", newline="\n")
+    src = indir / name
+    src.write_text(units.normalize_newlines(text), encoding="utf-8", newline="\n")
+    os.utime(src, (0, 0))  # __TIMESTAMP__ (also reachable by token pasting) must not embed the run's clock
     return indir, outdir
+
+
+def zero_stub_times() -> None:
+    """The bind-mounted stub headers are read by the compilers too: give them mtime 0 as well (once per run)."""
+    stubs = Path(__file__).resolve().parent / "stubs"
+    for p in stubs.rglob("*"):
+        if p.is_file():
+            os.utime(p, (0, 0))
 
 
 def process_unit(u: dict[str, Any], rust_sysroot: Optional[str], legacy: bool, tools: dict[str, bool], max_mutations: int,
@@ -361,12 +371,19 @@ def process_unit(u: dict[str, Any], rust_sysroot: Optional[str], legacy: bool, t
                 continue
             mi, mo = _stage(work / f"m_{cand.kind}", name, cand.text)
             diags: dict[str, str] = {}
+            capped = False
             for comp in comps:
                 cmd = (rust_cmd("O0", name, "m.rmeta", "check", crate, legacy) if lang == "rust"
                        else c_cmd(comp, "x86_64", lang, "O0", name, None, "check"))
                 rc, _so, err, _ = run(cmd, mi, mo, lang, rs)
+                if rc == 125:  # output volume cap hit: the diagnostic is truncated and flooded, so the mutant is unusable
+                    capped = True
+                    break
                 if rc not in (0, 124, 127) and noise.error_count(err) >= 1:
                     diags[comp] = noise.clean_diagnostic(err)
+            if capped:
+                res["mutants_rejected_static"] += 1
+                continue
             res["mutations"].append({"kind": cand.kind, "line": cand.line, "before": cand.before, "after": cand.after,
                                      "text": cand.text, "diags": diags, "compiled_anyway": [c for c in comps if c not in diags]})
         return res
@@ -406,6 +423,7 @@ def main(argv: Optional[list[str]] = None) -> int:
               "(per-process RLIMIT_AS caps still apply)", file=sys.stderr)
     sysroot = rustc_sysroot()
     check_isolation(sysroot)
+    zero_stub_times()
     tools = {"gcc": bool(tool_path("gcc")), "clang": bool(tool_path("clang"))}
     legacy = bool(sysroot) and rustc_is_nightly(sysroot)  # once per run
     workers = max_workers(a.workers, a.max_total_as_gib << 30)

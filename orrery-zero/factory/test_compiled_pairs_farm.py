@@ -276,3 +276,45 @@ def test_sandbox_has_neutral_hostname_no_proc_and_rust_uses_explicit_sysroot():
     assert r[r.index("--sysroot") + 1] == "/opt/rust"
     assert "/opt/rust=/rustc" in r
     assert not any("someone" in x for x in r)
+
+
+def test_stage_zeroes_source_mtime_and_stub_times(tmp_path):
+    indir, _ = F._stage(tmp_path, "a.c", "int x;\n")
+    st = (indir / "a.c").stat()
+    assert st.st_mtime == 0 and st.st_atime == 0
+    F.zero_stub_times()
+    stubs = Path(F.__file__).resolve().parent / "stubs"
+    assert all(p.stat().st_mtime == 0 for p in stubs.rglob("*") if p.is_file())
+
+
+def test_output_capped_mutant_compile_is_not_used(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_run(cmd, indir, outdir, lang, rs=None, stdin=None):
+        calls["n"] += 1
+        if indir.parent.name.startswith("m_"):
+            return 125, "", "e" * 100 + "\nx.c:1:1: error: boom\n", 0.0
+        if "-S" in cmd:
+            (outdir / cmd[cmd.index("-o") + 1].rsplit("/", 1)[1]).write_text("\t.text\nf:\n\tret\n")
+        return 0, "", "", 0.0
+
+    monkeypatch.setattr(F, "run", fake_run)
+    monkeypatch.setattr(F, "tool_path", lambda n: "/usr/bin/" + n)
+    u = {"id": "u1", "lang": "c", "repo": "r", "path": "a.c", "sha1": "s", "license": "mit", "source": "t",
+         "text": "/* " + "pad " * 80 + "*/\nint add(int a, int b) {\n    int c = a + b;\n    return c;\n}\n"
+         "int twice(int a) {\n    int d = add(a, a);\n    return d;\n}\n"}
+    res = F.process_unit(u, None, False, {"gcc": True, "clang": False}, 8, 0)
+    assert res.get("reject") is None, res.get("reject")
+    assert res["mutations"] == [] and res["mutants_rejected_static"] > 0
+
+
+def test_bpf_filter_denies_syslog_and_non_unix_sockets():
+    from compiled_pairs import bpf_filter as B
+    for arch, nums in B.SYSCALLS.items():
+        prog = B.build_filter(arch)
+        assert B.simulate(prog, arch, nums["syslog"]) == B.RET_ERRNO | B.EPERM
+        for name in ("socket", "socketpair"):
+            assert B.simulate(prog, arch, nums[name], (1,)) == B.RET_ALLOW, (arch, name)  # AF_UNIX
+            for fam in (2, 10, 16, 40):  # INET, INET6, NETLINK, VSOCK
+                assert B.simulate(prog, arch, nums[name], (fam,)) == B.RET_ERRNO | B.EPERM, (arch, name, fam)
+    assert B.SYSCALLS["x86_64"]["syslog"] == 103 and B.SYSCALLS["aarch64"]["syslog"] == 116
