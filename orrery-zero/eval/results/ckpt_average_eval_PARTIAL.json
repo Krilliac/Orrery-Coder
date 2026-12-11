@@ -7,7 +7,7 @@
       "score_seconds": 2554.2
     }
   },
-  "pending": [
+  "not_obtained": [
     "avg3_uniform (2.90B,4.28B,5.33B)",
     "avg3_ema05 (decay 0.5)"
   ],

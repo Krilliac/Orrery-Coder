@@ -1,7 +1,8 @@
 {
   "schema": "orrery-activation-sparsity-v1",
-  "model_dir": "C:\\orrery-avg\\ckpt\\5.33B",
-  "heldout": "C:\\orrery-avg\\data\\heldout_clean.jsonl",
+  "model_dir": "ckpt/5.33B",
+  "heldout": "data/heldout_clean.jsonl",
+  "path_note": "Paths are relative to Node1's scratch dir (the run dir, formerly C:\\orrery-avg).",
   "precision": "float32 (CPU)",
   "n_sequences": 24,
   "max_tokens": 512,
