@@ -1912,9 +1912,12 @@ class AsymmetricDiLoCoCoordinator:
 
             remote_participated = remote_iter is not None and r_tokens > 0
             # Too-few-steps gate: a remote delta from only a handful of inner steps (e.g. the first round after a
-            # worker relaunch) is treated exactly like a round with no remote. The unconsumed remote_iter is simply
-            # never advanced; momentum, outer EF, r_ema/t_n1_ema/t_prep_ema, worker_stats and remote counters are
-            # untouched. A live peer still receives the normal pull (live_peer_used is unchanged), so it re-syncs.
+            # worker relaunch) is merged as a solo round: the remote delta gets weight 0. The unconsumed remote_iter is
+            # simply never advanced (it was fully validated when built); momentum takes only Main's delta, and r_ema/
+            # t_n1_ema/t_prep_ema, worker_stats and remote counters are untouched. A live peer still receives the normal
+            # pull (live_peer_used is unchanged), so with pull_codec=int4_g64 the round stays on the coupled int4 path and
+            # updates outer EF exactly as a solo round with a live peer would. The worker is not told its push was skipped,
+            # so with push_ef enabled the worker's EF commit for that push is lost (live dense_int4 runs with push_ef off).
             remote_skipped_reason: str | None = None
             remote_min_steps_required = 0
             skipped_r_tokens = 0
