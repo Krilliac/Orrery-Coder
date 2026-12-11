@@ -205,10 +205,11 @@ for name in $(jkeys "$PUT_URLS"); do
     open_session "$name" || fail "could not open an upload session for $name"
     nsess=$((nsess + 1))
 done
+# gcloud storage sign-url emits lowercase V4 parameters (x-goog-signature), so the key is matched case-insensitively
 # the signature of one start URL is what the secret scans look for; after that the start URLs are not kept
 SIG="$(QB_J="$PUT_URLS" python3 -c 'import json,os,urllib.parse as u
 d=json.loads(os.environ["QB_J"]); q=u.parse_qs(u.urlsplit(next(iter(d.values()))).query)
-print((q.get("X-Goog-Signature") or [""])[0])')"
+print(next((v[0] for k, v in q.items() if k.lower() == "x-goog-signature" and v), ""))')"
 unset PUT_URLS
 log "opened $nsess upload sessions (the operator can now remove qb-get-urls and qb-put-urls from the metadata)"
 # progress.00 right away: its appearance in the bucket tells the operator the sessions are open

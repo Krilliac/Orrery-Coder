@@ -144,7 +144,7 @@ outs = ["vm.log", "DONE", "FAILED", "progress.00.txt", "undertrained.ckA.json", 
 for m, ls in (("quick", ("ckA", "ckB")), ("full", ("ckA",))):
     for l in ls:
         outs += [f"{m}.{l}.out.tgz", f"{m}.{l}.log", f"{m}.{l}.status"]
-put = {n: f"http://127.0.0.1:{port}/start/{n}?X-Goog-Signature={secrets.token_hex(64)}" for n in outs}
+put = {n: f"http://127.0.0.1:{port}/start/{n}?x-goog-algorithm=GOOG4-RSA-SHA256&x-goog-expires=60&x-goog-signature={secrets.token_hex(64)}" for n in outs}
 meta = {"qb-run": "t1", "qb-bucket": "b", "qb-mode": "quick", "qb-checkpoints": "ckA ckB", "qb-full-checkpoints": "ckA",
         "qb-parallel": "2", "qb-threads": "8", "qb-poweroff": "0", "qb-extra-args": "--limit-per-suite 2 *", "qb-label-mb": "64",
         "qb-get-urls": json.dumps(get), "qb-put-urls": json.dumps(put), "qb-sha256": json.dumps(sha)}
@@ -335,6 +335,21 @@ s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1], 0o
     grep -q "FAIL sandbox: each of root's .*plant.sock.*'ok'" "$T/work/vm.log" \
         || { cat "$T/work/vm.log"; echo "FAIL: run 13: root's socket list not retried in the unit"; exit 1; }
     echo "ok 13: a reachable host socket file stops the run"
+
+    # 14. the signature lookup ignores the case of the parameter name (gcloud emits lowercase; run 8 already uses it)
+    reset
+    sed -i 's/x-goog-signature=/X-Goog-Signature=/g' "$MD/qb-put-urls"
+    grep -q 'X-Goog-Signature=' "$MD/qb-put-urls" || { echo "FAIL: run 14 setup"; exit 1; }
+    run_vm qbt || { cat "$T/work/vm.log"; echo "FAIL: run 14 (mixed-case signature name) exited non-zero"; exit 1; }
+    need DONE
+    echo "ok 14: X-Goog-Signature in any case gets past the signature check"
+
+    # 15. a start URL with no signature at all still fails closed
+    reset
+    sed -i 's/x-goog-signature=/x-goog-other=/g' "$MD/qb-put-urls"
+    run_vm qbt && { echo "FAIL: run 15 should exit non-zero"; exit 1; }
+    expect_failed "run 15" "isolation control: no X-Goog-Signature"
+    echo "ok 15: no signature in qb-put-urls stops the run"
 else
     echo "skip 8-12: needs root, iptables and a running systemd (try: wsl -d Ubuntu-24.04 -u root)"
 fi
