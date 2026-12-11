@@ -17,10 +17,47 @@ MIN_BYTES, MAX_BYTES, MAX_LINES = 150, 32_768, 1_200
 C_STD_HEADERS = frozenset(p.name for p in STUB_DIR.glob("*.h")) if STUB_DIR.is_dir() else frozenset()
 CXX_WRAPPERS = frozenset(p.name for p in STUB_DIR.iterdir() if p.is_file() and "." not in p.name) if STUB_DIR.is_dir() else frozenset()
 
-_INCLUDE = re.compile(r"^\s*#\s*(include|include_next|import|embed)\b(.*)$", re.M)
-_ANGLE = re.compile(r"^\s*<([^>]+)>\s*(?:(?://|/\*).*)?$")
-_C_BANNED = re.compile(r"\b(asm|__asm__|__asm|__has_embed|__has_include_next)\b|\.incbin|#\s*pragma\s+(?:comment|weak)\b")
+_INCLUDE = re.compile(r"^[ \t]*#[ \t]*(\w*)(.*)$", re.M)
+_ANGLE = re.compile(r"^\s*<([^>]+)>\s*$")
+_C_BANNED = re.compile(r"\b(asm|__asm__|__asm|_Pragma|__has_include|__has_include_next|__has_embed|__has_c_attribute)\b|\.incbin"
+                       r"|#[ \t]*pragma[ \t]+(?:comment|weak|GCC[ \t]+dependency|include_alias)\b")
 _FUNC = re.compile(r"\)\s*\{")
+_TRIGRAPHS = (("??=", "#"), ("??/", "\\"), ("??'", "^"), ("??(", "["), ("??)", "]"), ("??!", "|"), ("??<", "{"), ("??>", "}"), ("??-", "~"))
+_SPLICE = re.compile(r"\\[ \t]*\r?\n")
+
+
+def c_translation_phases_1_to_3(text: str) -> str:
+    """What the preprocessor sees after phases 1-3: trigraphs mapped (even though gnu modes ignore them: stricter is safe),
+    backslash-newline splices joined (also with trailing blanks, which gcc accepts), comments replaced by one space
+    (string and character literals are skipped), and the ``%:`` digraph read as ``#``. The include and ban checks run on
+    this text, so ``#\\<newline>include``, ``#/**/include`` and ``%:include`` are seen as ``#include``."""
+    for tri, rep in _TRIGRAPHS:
+        text = text.replace(tri, rep)
+    text = _SPLICE.sub("", text)
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            out.append(" ")
+        elif c == "/" and text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            nl = text.count("\n", i, n if j < 0 else j)
+            out.append(" " + "\n" * nl)  # keep line structure so a directive cannot swallow the next line
+            i = n if j < 0 else j + 2
+        elif c in "\"'":
+            j = i + 1
+            while j < n and text[j] not in (c, "\n"):
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out).replace("%:%:", "##").replace("%:", "#")
+
 
 C_EXT = {".c": "c"}
 CXX_EXT = {".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp"}
@@ -33,7 +70,7 @@ def language_of(path: str) -> Optional[str]:
 
 
 def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
-    """None when the C/C++ file may be compiled, else a short reason code."""
+    """None when the C/C++ file may be compiled, else a short reason code. The directive checks see phases 1-3 output."""
     n = len(text.encode("utf-8", "replace"))
     if n < MIN_BYTES:
         return "too_small"
@@ -41,8 +78,15 @@ def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
         return "too_large"
     if "\x00" in text:
         return "binary"
-    for m in _INCLUDE.finditer(text):
+    if _C_BANNED.search(text):
+        return "asm_or_embed"  # also on the raw text: a ban word hidden by an odd splice still shows here or below
+    clean = c_translation_phases_1_to_3(text)
+    if _C_BANNED.search(clean):
+        return "asm_or_embed"
+    for m in _INCLUDE.finditer(clean):
         kind, rest = m.group(1), m.group(2)
+        if kind in ("", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "pragma", "error", "warning", "line"):
+            continue
         if kind != "include":
             return f"directive_{kind}"
         am = _ANGLE.match(rest)
@@ -54,17 +98,19 @@ def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
         ok = (C_STD_HEADERS | CXX_WRAPPERS) if lang == "cpp" else C_STD_HEADERS
         if name not in ok:
             return "unstubbed_header"
-    if _C_BANNED.search(text):
-        return "asm_or_embed"
-    if not _FUNC.search(text):
+    if not _FUNC.search(clean):
         return "no_function"
     return None
 
 
-_RS_BANNED = re.compile(
-    r"\b(include_str|include_bytes|include|env|option_env|asm|global_asm|concat_idents|compile_error)\s*!"
-    r"|#!?\[\s*(feature|path|link|link_name|proc_macro|global_allocator|panic_handler)\b"
-    r"|\bextern\s+crate\b|^\s*(?:pub\s+)?mod\s+\w+\s*;|\bproc_macro\b", re.M)
+# Identifiers that can read a file or the environment at compile time. Banned ANYWHERE in the text (code, comments, strings),
+# so renames (`use std::include_str as s`), `macro_rules!` that pass the name through, and path forms (`std::env!`) all fail.
+_RS_BANNED_IDENT = re.compile(r"\b(include_str|include_bytes|include|env|option_env|asm|global_asm|concat_idents|compile_error|proc_macro|cfg_attr)\b")
+# Attributes that load other files or change linking, in any position and over several lines.
+_RS_BANNED_ATTR = re.compile(r"#\s*!?\s*\[[^\]]*\b(feature|path|link|link_name|global_allocator|panic_handler)\b", re.S)
+# Any `mod name;` (file module), whatever precedes it: `pub mod`, `pub(crate) mod`, after an attribute on the same line.
+_RS_MOD_FILE = re.compile(r"\bmod\s+(?:r#)?\w+\s*;")
+_RS_EXTERN_CRATE = re.compile(r"\bextern\s+crate\b")
 _RS_USE = re.compile(r"^\s*(?:pub(?:\([\w: ]+\))?\s+)?use\s+(?:::)?(\w+)", re.M)
 _RS_OK_ROOTS = frozenset({"std", "core", "alloc", "self"})
 _RS_SIBLING = re.compile(r"(?<![\w:])(?:crate|super)::")
@@ -80,7 +126,7 @@ def rust_reject_reason(text: str) -> Optional[str]:
         return "too_large"
     if "\x00" in text:
         return "binary"
-    if _RS_BANNED.search(text):
+    if _RS_BANNED_IDENT.search(text) or _RS_BANNED_ATTR.search(text) or _RS_MOD_FILE.search(text) or _RS_EXTERN_CRATE.search(text):
         return "banned_construct"
     if _RS_SIBLING.search(text):
         return "sibling_module_path"  # crate::x / super::x name modules that live in other files of the repository

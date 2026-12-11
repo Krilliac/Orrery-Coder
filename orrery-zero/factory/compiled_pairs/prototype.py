@@ -26,7 +26,14 @@ from compiled_pairs import docbuilder as docs  # noqa: E402
 from compiled_pairs import noise, units  # noqa: E402
 
 DATA_ROOT = os.environ.get("ORRERY_DATA_DIR")  # the directory that holds pretrain_shards_ml_v4/, tok32k_ml_v2/, evalsets/
-DEFAULT_CORPUS = Path(DATA_ROOT) / "pretrain_shards_ml_v4" if DATA_ROOT else None
+def _newest(pattern: str) -> Optional[Path]:
+    hits = sorted(Path(DATA_ROOT).glob(pattern)) if DATA_ROOT else []
+    return hits[-1] if hits else None
+
+
+DEFAULT_CORPUS = _newest("split_ml_v4/gen-*/train")  # TRAIN-side raw rows: c.jsonl, cpp.jsonl, rust.jsonl
+DEFAULT_HELDOUT_REPOS = _newest("import_state_v4*/v4idx/heldout_repos.json")
+PROTOTYPE_SPLIT = "prototype_train"  # never "train": docbuilder.to_shard_segments refuses it
 DEFAULT_TOKENIZER = Path(DATA_ROOT) / "tok32k_ml_v2" if DATA_ROOT else None
 DEFAULT_EVALSETS = Path(DATA_ROOT) / "evalsets" if DATA_ROOT else None
 DECON_SETS = ("humaneval", "mbpp", "cruxeval", "multipl_e")  # prototype subset; the real freeze has all 24 suites
@@ -61,38 +68,76 @@ def decon_hit(text: str, index: set[int]) -> bool:
     return not index.isdisjoint(decon.ngram_hashes(text))
 
 
-def select_units(corpus: Path, n_c: int, n_cpp: int, n_rust: int, seed: int, index: set[int],
+def load_heldout_repos(path: Path) -> frozenset[str]:
+    """Canonical names of every held-out repository (the v4 split's list). Fails closed on a missing or empty list."""
+    from import_external import dedup  # type: ignore
+    if not path.is_file():
+        raise SystemExit(f"held-out repository list not found: {path} (refusing to select without it)")
+    repos = json.loads(path.read_text(encoding="utf-8")).get("repos") or []
+    if not repos:
+        raise SystemExit(f"{path} lists no repositories: refusing to select without a held-out list")
+    return frozenset(c for c in (dedup.canon_repo(r) for r in repos) if c)
+
+
+def reservoir(rows: Iterable[dict[str, Any]], accept: Callable[[dict[str, Any]], bool], k: int, rng: random.Random) -> list[dict[str, Any]]:
+    """Uniform sample of ``k`` accepted rows from a stream, in constant memory."""
+    keep: list[dict[str, Any]] = []
+    seen = 0
+    for r in rows:
+        if not accept(r):
+            continue
+        seen += 1
+        if len(keep) < k:
+            keep.append(r)
+        else:
+            j = rng.randrange(seen)
+            if j < k:
+                keep[j] = r
+    return keep
+
+
+def select_units(corpus: Path, n_c: int, n_cpp: int, n_rust: int, seed: int, index: set[int], heldout: frozenset[str],
                  max_bytes: int = 9000, min_bytes: int = 400) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Random sample (seeded) of statically acceptable units. Returns (units, selection stats)."""
-    stats: dict[str, Any] = {"scanned": Counter(), "static_reject": Counter(), "decon_blocked": 0, "dup": 0, "non_permissive": 0}
+    """Seeded sample of statically acceptable units from TRAIN-side rows (``corpus`` holds ``c.jsonl``, ``cpp.jsonl``,
+    ``rust.jsonl``), never from a held-out repository. Returns (units, selection stats)."""
+    from import_external import dedup  # type: ignore
+    stats: dict[str, Any] = {"scanned": Counter(), "static_reject": Counter(), "decon_blocked": 0, "dup": 0, "non_permissive": 0,
+                             "heldout_repo_skipped": 0}
     seen = docs.Deduper()
     picked: list[dict[str, Any]] = []
-    plan = (("c", "*heldout_c.jsonl", n_c), ("cpp", "*heldout_cpp.jsonl", n_cpp), ("rust", "*heldout_rust.jsonl", n_rust))
     rng = random.Random(seed)
-    for lang, pat, want in plan:
-        files = sorted(corpus.glob(pat))
-        if not files:
-            continue
-        rows = [r for r in read_rows(files[0])]
-        rng.shuffle(rows)
-        got = 0
-        for r in rows:
-            if got >= want:
-                break
-            if units.language_of(r["path"]) != lang:
-                continue
+
+    def cheap(lang: str) -> Callable[[dict[str, Any]], bool]:
+        def ok(r: dict[str, Any]) -> bool:
+            if units.language_of(r.get("path", "")) != lang:
+                return False
             stats["scanned"][lang] += 1
             if r.get("license") != "permissive":
                 stats["non_permissive"] += 1
-                continue
+                return False
+            if dedup.canon_repo(r.get("repo")) in heldout:
+                stats["heldout_repo_skipped"] += 1
+                return False
             n = len(r["text"].encode("utf-8"))
             if not (min_bytes <= n <= max_bytes):
                 stats["static_reject"][f"{lang}:size"] += 1
-                continue
+                return False
             why = units.reject_reason(r["text"], lang)
             if why:
                 stats["static_reject"][f"{lang}:{why}"] += 1
-                continue
+                return False
+            return True
+        return ok
+
+    for lang, fname, want in (("c", "c.jsonl", n_c), ("cpp", "cpp.jsonl", n_cpp), ("rust", "rust.jsonl", n_rust)):
+        path = corpus / fname
+        if not path.is_file() or want <= 0:
+            continue
+        cand = reservoir(read_rows(path), cheap(lang), max(want * 6, 50), rng)
+        got = 0
+        for r in cand:
+            if got >= want:
+                break
             if decon_hit(r["text"], index):
                 stats["decon_blocked"] += 1
                 continue
@@ -130,7 +175,15 @@ def run_farm(units_path: Path, results_path: Path, workers: int = 3, timeout: in
 
 def make_token_counter(tokenizer_dir: Path) -> Callable[[str], int]:
     from tokenizers import Tokenizer  # type: ignore
-    tok = Tokenizer.from_file(str(tokenizer_dir / "tokenizer.json"))
+    return literal_counter(Tokenizer.from_file(str(tokenizer_dir / "tokenizer.json")))
+
+
+def literal_counter(tok: Any) -> Callable[[str], int]:
+    """Counts exactly as the trainer encodes document text (``orrery.document_prompts.encode_literal_batch``): special-token
+    strings inside a document are data and are tokenised as bytes (``encode_special_tokens = True``), not matched."""
+    if not hasattr(tok, "encode_special_tokens"):
+        raise TypeError("tokenizer backend lacks encode_special_tokens: refusing to count with special-token matching on")
+    tok.encode_special_tokens = True
 
     def count(text: str) -> int:
         return len(tok.encode(text, add_special_tokens=False).ids)
@@ -163,7 +216,7 @@ def build_documents(results: list[dict[str, Any]], count_tokens: Callable[[str],
     out: list[dict[str, Any]] = []
     st: dict[str, Any] = {"asm_dups_dropped": 0, "pair_docs_over_budget": 0, "fix_docs_over_budget": 0, "fix_dup": 0, "fix_not_error": 0,
                           "fix_too_many_errors": 0, "mutation_candidates": Counter(), "mutation_validated": Counter(),
-                          "mutation_compiled_anyway": Counter(), "raw_asm_lines": 0, "clean_asm_lines": 0}
+                          "mutation_compiled_anyway": Counter(), "raw_asm_lines": 0, "clean_asm_lines": 0, "dropped_doc_error": Counter()}
     fix_seen = docs.Deduper()
     for res in results:
         if res.get("reject"):
@@ -194,7 +247,11 @@ def build_documents(results: list[dict[str, Any]], count_tokens: Callable[[str],
         for direction, vlist in groups:
             if not vlist:
                 continue
-            d = docs.build_pair_doc(row, src, vlist, lang=lang, count_tokens=count_tokens, direction=direction)
+            try:
+                d = docs.build_pair_doc(row, src, vlist, lang=lang, count_tokens=count_tokens, direction=direction, split=PROTOTYPE_SPLIT)
+            except docs.DocError as exc:  # host path / secret / forged header: the whole document is dropped
+                st["dropped_doc_error"][str(exc).split(": ", 1)[-1][:40]] += 1
+                continue
             if d is None:
                 st["pair_docs_over_budget"] += 1
                 continue
@@ -214,13 +271,17 @@ def build_documents(results: list[dict[str, Any]], count_tokens: Callable[[str],
                 st["fix_dup"] += 1
                 continue
             st["mutation_validated"][m["kind"]] += 1
-            d = docs.build_fix_doc(row, src, m["text"], diags[comp], compiler=comp, lang=lang, mutation_kind=m["kind"],
-                                   mutation_line=m["line"], count_tokens=count_tokens)
+            try:
+                d = docs.build_fix_doc(row, src, m["text"], diags[comp], compiler=comp, lang=lang, mutation_kind=m["kind"],
+                                       mutation_line=m["line"], count_tokens=count_tokens, split=PROTOTYPE_SPLIT)
+            except docs.DocError as exc:
+                st["dropped_doc_error"][str(exc).split(": ", 1)[-1][:40]] += 1
+                continue
             if d is None:
                 st["fix_docs_over_budget"] += 1
                 continue
             out.append(d)
-    for k in ("mutation_candidates", "mutation_validated", "mutation_compiled_anyway"):
+    for k in ("mutation_candidates", "mutation_validated", "mutation_compiled_anyway", "dropped_doc_error"):
         st[k] = dict(st[k])
     return out, st
 
@@ -275,6 +336,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scratch", type=Path, required=True)
     ap.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, required=DEFAULT_CORPUS is None)
+    ap.add_argument("--heldout-repos", type=Path, default=DEFAULT_HELDOUT_REPOS, required=DEFAULT_HELDOUT_REPOS is None)
     ap.add_argument("--tokenizer", type=Path, default=DEFAULT_TOKENIZER, required=DEFAULT_TOKENIZER is None)
     ap.add_argument("--evalsets", type=Path, default=DEFAULT_EVALSETS, required=DEFAULT_EVALSETS is None)
     ap.add_argument("--n-c", type=int, default=40)
@@ -289,7 +351,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     a.scratch.mkdir(parents=True, exist_ok=True)
     units_path, results_path = a.scratch / "units.jsonl", a.scratch / "results.jsonl"
     index = build_decon_index(a.evalsets, DECON_SETS)
-    sel_units, sel = select_units(a.corpus, a.n_c, a.n_cpp, a.n_rust, a.seed, index)
+    heldout = load_heldout_repos(a.heldout_repos)
+    sel_units, sel = select_units(a.corpus, a.n_c, a.n_cpp, a.n_rust, a.seed, index, heldout)
+    sel["heldout_repos_excluded"] = len(heldout)
     sel["decon_index_ngrams"] = len(index)
     sel["decon_sets"] = list(DECON_SETS)
     sel["selected"] = Counter(u["lang"] for u in sel_units)

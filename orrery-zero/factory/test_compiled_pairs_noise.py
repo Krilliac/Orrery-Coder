@@ -116,3 +116,27 @@ def test_error_count_gcc_clang_rustc():
     assert noise.error_count("a.c:1:1: error: x\na.c:2:2: warning: y\na.c:3:3: error: z") == 2
     assert noise.error_count("error[E0382]: borrow of moved value\n --> a.rs:1:1\nerror: aborting due to 1 previous error") == 2
     assert noise.error_count("a.c:1:1: warning: only a warning") == 0
+
+
+def test_diagnostic_paths_of_every_shape_are_scrubbed():
+    cases = {
+        "/tmp/farm_ab/in/main.c:3:5: error: x": "main.c:3:5: error: x",
+        " --> /in/a.rs:3:5": " --> a.rs:3:5",
+        "/home/u/my dir/proj/src.cc:1:1: err": "src.cc:1:1: err",
+        "C:\\Users\\Bob Smith\\p\\a.c:1:1: error": "a.c:1:1: error",
+        "note: in /opt/rust/lib/rustlib/src/core/mod.rs:1": "note: in mod.rs:1",
+        "bad /tmp/x/out.rmeta here": "bad out.rmeta here",
+        "cannot find '/mnt/c/Users/x/f.h'": "cannot find 'f.h'",
+        "see ~/.cargo/registry/x.rs": "see",
+        "x = a / b / c;": "x = a / b / c;",
+    }
+    for raw, want in cases.items():
+        got = noise.clean_diagnostic(raw)
+        assert got == want, (raw, got)
+        for bad in ("/tmp/", "/home/", "/mnt/", "/Users/", ".cargo", "\\Users"):
+            assert bad not in got
+
+
+def test_cleaned_assembly_keeps_no_sandbox_path_after_scrubbed_file_directive():
+    asm = '\t.file\t"/in/a.c"\nf:\n\tret\n\t.ident\t"x"\n'
+    assert "/in/" not in noise.clean_asm(asm) and "/tmp/farm_" not in noise.clean_asm(asm)

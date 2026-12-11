@@ -262,7 +262,11 @@ def instruction_count(asm: str) -> int:
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_ABS_PATH = re.compile(r"(?:[A-Za-z]:)?(?:/[\w.+@-]+)+/([\w.+@-]+\.(?:c|h|cc|cpp|cxx|rs))")
+# An absolute path of any extension (or none), spaces allowed inside a component but not at its edges, and only where a path can
+# start (line start, whitespace, quote, bracket, `=` or `:`), so a division such as `a / b / c` is left alone.
+_COMP = r"[\w.+@~-](?:[\w .+@~-]*[\w.+@~-])?"
+_ABS_PATH = re.compile(r"(?:(?<=\s)|(?<=['\"(\[=:])|^)(?:[A-Za-z]:[\\/]|/|~[\\/])(?:" + _COMP + r"[\\/])+(?=" + _COMP + r")", re.M)
+_HOME_DIRS = re.compile(r"(?:~|\$HOME)[\\/]\.(?:rustup|cargo)\b[\w/\\.-]*")
 
 
 def clean_diagnostic(stderr: str, *, max_lines: int = 40, max_chars: int = 4000) -> str:
@@ -272,7 +276,8 @@ def clean_diagnostic(stderr: str, *, max_lines: int = 40, max_chars: int = 4000)
     sandbox path reaches a document), trims trailing blanks, and caps the length (a cut ends with a marker line).
     The diagnostic text itself (message, caret lines, notes, error codes) is untouched."""
     text = _ANSI.sub("", stderr.replace("\r\n", "\n"))
-    text = _ABS_PATH.sub(lambda m: m.group(1), text)
+    text = _HOME_DIRS.sub("", text)
+    text = _ABS_PATH.sub("", text)  # `/in/a.c` -> `a.c`; `/opt/rust/lib/x.rs` -> `x.rs`; `C:\\u\\p q\\a.c` -> `a.c`
     lines = [ln.rstrip() for ln in text.split("\n")]
     while lines and not lines[-1]:
         lines.pop()

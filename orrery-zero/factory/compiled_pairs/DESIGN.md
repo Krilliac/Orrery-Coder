@@ -69,13 +69,20 @@ A unit is one source file that has to compile alone. Selection is static and run
 
 * Size 150 B to 32 KiB (the prototype used 400 B to 9,000 B so that source plus assembly fits one 4K document), at most 1,200 lines,
   at least one function.
-* **C and C++**: every `#include` must be a literal `<name>` that is a header we stub (`stubs/`: stddef, stdint, stdbool, stdarg,
+* **C and C++**: the checks run on the text **after translation phases 1-3** (trigraphs mapped, backslash-newline joined, comments
+  replaced by a space, the `%:` digraph read as `#`), so `#\<newline>include`, `#/**/include` and `%:include` are seen as
+  `#include`. Every `#include` must be a literal `<name>` that is a header we stub (`stubs/`: stddef, stdint, stdbool, stdarg,
   limits, float, errno, assert, ctype, string, stdlib, stdio, math, time, inttypes, setjmp, signal, plus `cstdio`-style wrappers).
-  Rejected: `"local.h"`, computed includes, any path in an `<...>` include (`/`, `\`, `..`), `#include_next`, `#import`,
-  `#embed`, `__has_embed`, inline `asm` / `.incbin`.
-* **Rust**: std/core/alloc only. Rejected: `extern crate`, `use` of any other crate, non-std `derive`, `mod x;` (file module),
-  `crate::` / `super::` paths (siblings in other files), `include_str!` / `include_bytes!` / `include!` / `env!` / `option_env!`,
-  `asm!`, `#![feature]`, `#[path]`, `#[link]`, proc macros.
+  Rejected: `"local.h"`, computed includes, any path in an `<...>` include (`/`, `\`, `..`), any directive other than the
+  plain preprocessing ones (`#include_next`, `#import`, `#embed`, ...), `__has_include`, `__has_include_next`, `__has_embed`,
+  `_Pragma`, `#pragma GCC dependency` / `include_alias`, inline `asm`, `.incbin`.
+* **Rust**: std/core/alloc only. The identifiers `include_str`, `include_bytes`, `include`, `env`, `option_env`, `asm`,
+  `global_asm`, `concat_idents`, `compile_error`, `proc_macro` and `cfg_attr` are banned **anywhere in the text** (so a rename such as
+  `use std::include_str as s`, a `macro_rules!` that passes the name through, and `std::env!` all fail; so does `std::env::args`,
+  accepted as a yield cost). Attributes containing `feature`, `path`, `link`, `link_name`, `global_allocator` or `panic_handler`,
+  every `mod name;` form (`pub`, `pub(crate)`, after an attribute), `extern crate`, `use` of any other crate, non-std `derive`
+  and `crate::` / `super::` paths are rejected.
+  The whole filter is applied again to **every mutant** before it is compiled.
 * **Header stubbing.** The prototype compiles with `-nostdinc -isystem stubs/`: declaration-only headers with LP64 types taken
   from the compiler's predefined macros (`__SIZE_TYPE__`, `__INT32_TYPE__`...). It makes the AArch64 cross target work with no
   sysroot and keeps host paths unreachable. It is a deliberately small tier: a call to a function the stub does not declare is a
@@ -149,29 +156,46 @@ rejects gets that compiler's text.
 
 ## 6. Sandboxing: compile only, NEVER execute
 
-Compilers run on untrusted code. The farm rules (`farm.py`, the module docstring has the same list):
+Compilers run on untrusted code. `unshare -r` alone is not a boundary (the mapped root bypasses file modes), so the farm uses
+**bubblewrap** and fails closed. Rules (`farm.py`; `sandbox_prefix` is tested without bwrap, `check_isolation` is tested with a
+faked bwrap):
 
-1. **Never run a build output.** Products are `.s` text and `.rmeta`. No link step, no `a.out`, no `rustc --crate-type bin` to a
-   linked executable, no `-fsanitize` run, no `cargo`/`build.rs`/proc macro (rejected statically), no `#pragma` that loads a plugin.
-   The farm has no code path that calls `exec` on anything it produced.
-2. **Static filter first** (section 3): nothing that can read a file we did not choose gets to a compiler.
-3. **Per compiler process** (prototype, measured to work under WSL2): `unshare -rn` (new user and network namespace; the farm
-   checks `/proc/net/dev` holds only `lo` and refuses to start otherwise), `prlimit` (CPU seconds, address space 2 GiB C /
-   3 GiB C++ / 8 GiB Rust, 64 MiB file size, 256 files, 512 processes, no core files), `timeout -k 2`, `env -i` with a fixed `PATH`,
-   a fresh temp directory per unit, the source in a `0555` directory as a `0444` file, outputs to a separate directory.
-   `-nostdinc -isystem stubs/` so host headers are not on the include path; the source is copied under a neutral basename so
-   `__FILE__` shows nothing about the host.
-4. **Production container** (not built): one container per batch, `--network none`, `--read-only` root, source mounted
-   read-only, `tmpfs` for outputs, `--cap-drop ALL`, `--security-opt no-new-privileges`, default seccomp, `--pids-limit`,
-   `--memory`, `--cpus`, a non-root uid, one unit per `docker run` (or per `bwrap` if Docker is not wanted on the VM). The VM
-   itself has no service account scopes beyond reading the input bucket and writing the output prefix, and an egress deny rule.
-   Output files are parsed as text only; the host never opens them as anything else.
-5. **No host paths in documents**: includes by absolute path are rejected before compiling, diagnostics are path-scrubbed, and
-   the documents are scanned for `/home/`, `/Users/`, `C:\`, `/tmp/` before shards are built.
-6. Credentials never enter the container. The input is a JSONL of source text only.
+1. **Never run a build output.** Products are `.s` text and `.rmeta`. No link step, no `a.out`, no sanitizer run, no
+   `cargo`/`build.rs`/proc macro (rejected statically). The farm has no code path that executes anything it produced.
+2. **Static filter first** (section 3), applied to every original **and every mutant**: nothing that can read a file we did not
+   choose gets to a compiler.
+3. **Every process that touches a unit runs in bwrap, including `c++filt`**: `--unshare-all` (user, pid, ipc, uts, cgroup and
+   network namespaces), `--die-with-parent --new-session --cap-drop ALL --clearenv`. The filesystem it sees is exactly: `/usr`
+   read-only (the toolchain; `/bin /lib /lib64 /sbin` are symlinks into it), `/stubs` read-only, `/in` (the one source file)
+   read-only, `/out` (a fresh empty host directory, the only writable place that outlives the process; a tmpfs would vanish with the
+   process), a private `/tmp` tmpfs, `/proc`, `/dev`, and for Rust the rustc sysroot read-only at `/opt/rust`. **No `/home`, `/mnt`,
+   `/run` (so no WSL interop socket and no Windows drive), `/root`, `/etc`, `/var`.** Inside: `prlimit` (CPU, address space,
+   64 MiB files, 256 open files, 512 processes, no core) and `timeout -k 2`.
+4. **`check_isolation` fails closed**: bwrap missing is an error ("refusing to compile untrusted sources without a filesystem
+   sandbox"); it then runs a probe inside the sandbox that asserts `/home /mnt /run /root /etc/passwd /var /media /srv` do not exist
+   and that only `lo` is present, and refuses to start otherwise. WSL's binfmt `WSLInterop` entry is a kernel-wide setting that
+   stays visible under `/proc`; it is inert here because executing a Windows binary needs a Windows file (no `/mnt`) and the
+   `/run/WSL` socket (no `/run`), neither of which exists inside. That reasoning is the design, not a measurement (section 14).
+5. **No host path can reach an output.** Compilers see `/in/<name>` and write `/out/...`; `-ffile-prefix-map=/in=.` (gcc, clang)
+   and `--remap-path-prefix /in=.` (rustc) remove even that; diagnostics are scrubbed of absolute paths of any extension, with
+   spaces allowed (`noise.clean_diagnostic`); and every document, part, repo name and path is scanned by
+   `docbuilder.host_leak`, which **drops the whole document** on `/home/ /Users/ /mnt/ /tmp/ /root/ /run/WSL ~/.rustup ~/.cargo`,
+   a Windows drive path, a path segment equal to a runtime account name (read from `USER`/`USERNAME`/`LOGNAME` and the
+   password database when the process starts, never hardcoded) or a secret pattern (private-key header, AWS/GitHub/OpenAI/Slack/
+   Google/Hugging Face token shapes). A source that merely mentions `/tmp/` is dropped too; that is the price of a zero-tolerance
+   rule, and the drop count is reported.
+6. **Memory**: per-process address-space caps (C 2 GiB, C++ 3 GiB, Rust 4 GiB); the worker count is capped so that
+   workers x the largest cap is at most 12 GiB (`max_workers`: 3 workers). If rustc cannot start under a 4 GiB address-space cap
+   the remedy is fewer workers, not a bigger cap (not yet observed either way).
+7. **One unit never aborts the farm**: every unit, including its `c++filt` call, runs inside `try/except`; a failure becomes a
+   `farm_error:<Type>` rejection for that unit.
+8. **Production container** (not built): the same flags expressed as `docker run --network none --read-only --cap-drop ALL
+   --security-opt no-new-privileges --pids-limit --memory --cpus`, a non-root uid, source mounted read-only, tmpfs for `/tmp`, a
+   VM with no service-account scopes beyond reading the input prefix and writing the output prefix, and an egress deny rule.
+   Credentials never enter the sandbox; the input is a JSONL of source text only.
 
-What the prototype does **not** have: a read-only bind mount (needs root or a container), a seccomp profile, a separate pid
-namespace. The user-namespace root mapping and `prlimit` are the only privilege and resource controls beyond file modes.
+What is still missing: a seccomp profile and a measurement that the sandbox works on the target host (Ubuntu 24.04 can restrict
+unprivileged user namespaces through AppArmor; bwrap then needs a profile or a sysctl change).
 
 ## 7. Decontamination
 
@@ -191,10 +215,13 @@ The same `blocked_hits = 0` proof as every other family. Two layers:
    did not (a mutation can in principle create a hit; not seen).
 4. The prototype blocklist gap noted in section 3 (compiler test suites) also helps here: those files are the most likely to
    resemble evaluation snippets.
-5. Heldout repos: units come from the **train** side of the repo split (`split_ml_v4`, `heldout_repos.json`). The prototype read
-   `heldout_*.jsonl` because they are the only untokenised copies on this disk; that is fine for a prototype that is never
-   trained on, and wrong for production, which must read the train-side raw rows (or the Stack v3 fresh output) and exclude every
-   repo in the heldout list.
+5. **Held-out repositories are excluded.** `select_units` reads the **train** side of the repo split
+   (`split_ml_v4/gen-*/train/{c,cpp,rust}.jsonl`) and drops every row whose canonical repository (`dedup.canon_repo`, the v4
+   split's own function) is in `v4idx/heldout_repos.json`; the list is required, and an absent or empty list stops the run.
+   The earlier prototype run read `heldout_*.jsonl` instead (rows that are by definition held out); that was wrong for anything
+   but a throwaway and its results are superseded (section 12). Documents are tagged `meta.split`: the prototype writes
+   `"prototype_train"`, and `docbuilder.to_shard_segments` raises `ShardRefused` for anything but `"train"`, so prototype output
+   cannot reach `build_midtrain_shards`.
 
 ## 8. Dedup
 
@@ -298,9 +325,16 @@ of 14 h on the VM, a fixed VM count of 1, `poweroff` on completion, the three bu
 batches so a stop loses at most one batch. Nothing here needs a GPU. Input: the C/C++/Rust rows only (read from the prefilter
 output or from the gate's family, then sampled), not the 56 GB prefilter.
 
-## 12. Prototype results (measured)
+## 12. Prototype results (measured, SUPERSEDED: to be re-run)
 
-Scratch only (`prototype.py --scratch <dir>`), never committed. Input: the held-out raw rows (see section 7.5), permissive only,
+**These numbers come from the first prototype run, which has since been found to be wrong in three ways: it ran under `unshare -rn`
+(not a filesystem boundary), it read held-out rows, and its documents contained host paths** (`/tmp/farm_...` and the account
+name appeared in `documents.jsonl` and `results.jsonl`). The scratch output was deleted. The code now has the fixes in sections 3, 6
+and 7.5, but **the prototype has not been re-run**: bwrap is not installed in WSL and installing it needs a system package that
+was not installed without approval. Treat the figures below as indicative of the compile matrix, noise stripping and token sizes
+only; the compile rates in particular were measured with the weaker filter and sandbox.
+
+Scratch only (`prototype.py --scratch <dir>`), never committed. First-run input: the held-out raw rows, permissive only,
 13-gram decon, exact dedup. Tooling: gcc 13.3, clang 18.1, rustc 1.94 nightly (2026-01-15), all inside WSL2 Ubuntu 24.04; no system
 package was installed. Locally the Windows host has gcc 16.1 (MinGW, x86-64 only), clang 22.1 and rustc 1.97 (windows-msvc only); none
 of them has an AArch64 sysroot or an AArch64 Rust std, which is why the farm ran in WSL.
@@ -338,6 +372,12 @@ of them has an AArch64 sysroot or an AArch64 Rust std, which is why the farm ran
 
 ## 14. Not done and unverified
 
+* **bwrap is not installed in WSL (Ubuntu 24.04), so the bwrap sandbox has never run.** `sandbox_prefix` and `check_isolation` are
+  unit-tested with the process layer faked; whether bwrap works under this WSL kernel and AppArmor, whether rustc starts under a 4 GiB
+  address-space cap, and that `/proc/sys/fs/binfmt_misc/WSLInterop` is inert inside, are UNVERIFIED. Install `bubblewrap` (one apt
+  package) to proceed.
+* The prototype has not been re-run since the fixes; section 12 is from the earlier, weaker run.
+
 * No GCP VM was launched; every cost is arithmetic from the docs' $0.78/h price, which the docs mark UNVERIFIED.
 * Actual credit spent so far: not recorded in the repository (section 11).
 * AArch64 with **gcc** and AArch64 with **rustc** did not run (no cross gcc, no AArch64 Rust std locally); the farm supports them by
@@ -345,7 +385,7 @@ of them has an AArch64 sysroot or an AArch64 Rust std, which is why the farm ran
 * The Windows-native compilers were not used for the matrix (no Linux headers, no AArch64 sysroot); WSL was.
 * The Itanium demangling path (`c++filt` map) is covered by unit tests but no C++ file compiled in the prototype, so it has not been
   exercised on real C++ assembly.
-* The sandbox is process-level (namespaces + rlimits), not a container; the container design is not built or tested.
+* The container design is not built or tested.
 * The full decontamination proof (24 suites, AST tiers, `audit_pretrain_decontam.py` on built shards) was not run; the prototype used a
   13-gram stand-in over 4 suites.
 * Shards were not built from the prototype documents (`build_midtrain_shards.encode_documents` is only exercised by a unit test).

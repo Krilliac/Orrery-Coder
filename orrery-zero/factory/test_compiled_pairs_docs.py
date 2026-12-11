@@ -168,3 +168,72 @@ def test_rust_selection_rejects_external_crates_embeds_and_sibling_modules():
 def test_language_and_crate_type():
     assert [U.language_of(p) for p in ("a.c", "b.CPP", "c.rs", "d.h", "e.py")] == ["c", "cpp", "rust", None, None]
     assert U.rust_crate_type("fn main() {}") == "bin" and U.rust_crate_type("pub fn f() {}") == "lib"
+
+
+# ----------------------------------------------------------------------------- host-path and secret scan, selection bypasses
+
+
+@pytest.mark.parametrize("text,reason", [
+    ("open(/home/alice/x)", "host_path:/home/"), ("C:\\Users\\bob\\a.c", "host_path:drive"), ("see /mnt/c/data", "host_path:/mnt/"),
+    ("fopen(\"/tmp/x\")", "host_path:/tmp/"), ("~/.rustup/toolchains", "host_path:~/.rustup"), ("~/.cargo/bin", "host_path:~/.cargo"),
+    ("D:\\proj\\a.c", "host_path:drive"), ("x D:/proj/a.c", "host_path:drive"),
+    ("-----BEGIN RSA PRIVATE KEY-----", "secret"), ("key AKIAABCDEFGHIJKLMNOP", "secret"),
+])
+def test_host_leak_detects_paths_and_secrets(text, reason):
+    assert D.host_leak(text, usernames=()) == reason
+
+
+def test_host_leak_username_comes_from_the_runtime_not_the_source_and_matches_segments_only():
+    assert D.host_leak("/data/zed42/x", usernames=["zed42"]) == "host_path:username_segment"
+    assert D.host_leak("D:\\zed42\\x", usernames=["zed42"]) is not None
+    assert D.host_leak("author zed42 wrote this", usernames=["zed42"]) is None
+    assert D.host_leak("/data/zed42extra/x", usernames=["zed42"]) is None
+    assert isinstance(D.runtime_usernames(), frozenset)
+    import os
+    old = os.environ.get("USER")
+    os.environ["USER"] = "Qwxyz9"
+    try:
+        assert "qwxyz9" in D.runtime_usernames()
+        assert D.host_leak("/srv/qwxyz9/a") == "host_path:username_segment"
+    finally:
+        if old is None:
+            os.environ.pop("USER")
+        else:
+            os.environ["USER"] = old
+
+
+def test_build_doc_refuses_a_part_with_a_host_path_or_a_leaky_repo_name():
+    with pytest.raises(D.DocError):
+        D.build_doc("r", [("a.s", '.string "/tmp/farm_x/in/a.c"', True)], {})
+    with pytest.raises(D.DocError):
+        D.build_doc("r", [("/home/x/a.c", "int x;", True)], {})
+
+
+@pytest.mark.parametrize("snippet", [
+    '#include "/etc/passwd"', "%:include <stdio.h>\n%:include \"x.h\"", "#\\\ninclude \"x.h\"", "#/**/include \"x.h\"",
+    "# /* c */ include </etc/hosts>", '#if __has_include("/abs/x.h")\n#endif', "??=include \"x.h\"", '_Pragma("GCC dependency \\"/etc/passwd\\"")',
+    "#   include   MACRO", "#include <stdio.h> \\\n<../x.h>",
+])
+def test_c_bypass_forms_are_all_rejected(snippet):
+    assert U.c_reject_reason(_c(snippet + "\n")) is not None
+
+
+def test_c_phase_1_to_3_does_not_reject_innocent_text():
+    ok = "// #include \"x.h\" in a comment\n/* #include <nope.h> */\n#include <stdio.h>\nconst char *s = \"#include <nope.h>\";\n"
+    assert U.c_reject_reason(_c(ok)) is None
+    assert U.c_translation_phases_1_to_3("#\\\ninclude <a.h>") == "#include <a.h>"
+    assert U.c_translation_phases_1_to_3("%:include <a.h>") == "#include <a.h>"
+    assert U.c_translation_phases_1_to_3("#/**/include <a.h>").replace(" ", "") == "#include<a.h>"
+
+
+@pytest.mark.parametrize("snippet", [
+    'use std::include_str as s;\nconst X: &str = s!("/etc/passwd");',
+    "use core::env as e;\nconst X: &str = e!(\"HOME\");",
+    "macro_rules! m { ($i:ident) => { $i!(\"/etc/passwd\") } }\nconst X: &str = m!(include_str);",
+    '#[cfg_attr(all(), path = "/etc/passwd")]\npub(crate) mod x;',
+    "pub(crate) mod x;", "pub(super) mod y ;", "#[path = \"../q.rs\"] mod z { }",
+    'const X: &[u8] = std::include_bytes!("a");', 'const X: Option<&str> = option_env!("A");', 'const X: &str = std::env!("A");',
+    "fn g() { let _ = std::env::args(); }",
+])
+def test_rust_bypass_forms_are_all_rejected(snippet):
+    assert U.rust_reject_reason(_rs(snippet + "\n")) is not None
