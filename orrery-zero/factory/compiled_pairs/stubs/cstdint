@@ -1,0 +1,5 @@
+#ifndef _STUB_Cstdint
+#define _STUB_Cstdint
+#include <stdint.h>
+namespace std {}
+#endif

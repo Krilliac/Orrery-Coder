@@ -1,0 +1,5 @@
+#ifndef _STUB_Cctype
+#define _STUB_Cctype
+#include <ctype.h>
+namespace std {}
+#endif

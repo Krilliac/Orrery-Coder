@@ -1,0 +1,5 @@
+#ifndef _STUB_Cstring
+#define _STUB_Cstring
+#include <string.h>
+namespace std {}
+#endif
