@@ -18,6 +18,14 @@ The forward pass runs in the regime the model trains in: ``packed_doc_mask=True`
 crosses that boundary, and RoPE positions restart there. Document ids and positions reported to the page are read
 back from the tensors the model used (the dense mask and the ``RotaryEmbedding`` call), not re-derived.
 
+Generation (optional, ``max_new_tokens`` > 0): the continuation is produced first, on the same CPU model, by
+``generate`` (greedy, or temperature / top-p sampling from a seeded generator), and the single traced forward pass
+then covers prompt + output, so every output token has activations, attention and a logit lens like a prompt token.
+``generate`` runs in the same regime as the trace: with ``intra_doc_mask`` only the last document (from the last
+``<|file_sep|>`` on) can influence the next token, so that document alone is fed, with a KV cache, on the plain causal
+path. That is the same function as the packed-row forward at the last position (tested), at a fraction of the cost.
+The token at position t is chosen from the logits at position t-1; each output token records that explicitly.
+
 Resource rules (the host also runs training data loading): CPU only, at most ``MAX_THREADS`` torch threads, one
 model in memory, loaded on first use and dropped after ``IDLE_UNLOAD_S`` seconds without a request, one run at a
 time (a second concurrent run is refused with ``Busy``).
@@ -56,6 +64,12 @@ MAX_PROMPT_CHARS = 32768
 MAX_THREADS = 4
 IDLE_UNLOAD_S = 300.0
 TOP_K = 5
+DEFAULT_MAX_NEW_TOKENS = 48    # output tokens generated when a request does not say
+MAX_NEW_TOKENS = 256           # hard cap per run; prompt + output also stays within MAX_PROMPT_TOKENS
+MAX_TEMPERATURE = 5.0
+MAX_SEED = 2 ** 32 - 1
+FILE_SEP_TOKEN = "<|file_sep|>"   # the document boundary of the tokenizer (id 15 in the 1B exports)
+STOP_REASONS = ("eos", "file_sep", "max_new_tokens", "window")
 MIN_FREE_RAM_GB = 2.0          # headroom required on top of the model itself before a load is attempted
 SCHEMA = "orrery-prompt-run-v1"
 PRECISIONS = ("bf16", "fp32")
@@ -292,6 +306,189 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
     )
 
 
+# --------------------------------------------------------------------------------------------------------------
+# Generation (pure: model + ids in, ids and per-step records out)
+# --------------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class GenSettings:
+    """Validated generation settings of one request. ``temperature`` 0 is greedy; ``seed`` None lets the server draw one."""
+
+    max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
+    temperature: float = 0.0
+    top_p: float = 1.0
+    seed: int | None = None
+
+    @property
+    def sampled(self) -> bool:
+        return self.temperature > 0.0
+
+
+def _number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise PromptError(f"{name} must be a finite number")
+    return float(value)
+
+
+def _integer(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PromptError(f"{name} must be an integer")
+    return value
+
+
+def parse_generation(max_new_tokens: Any = None, temperature: Any = None, top_p: Any = None,
+                     seed: Any = None) -> GenSettings:
+    """Validate the optional generation fields of a run request. ``None`` means "not given" and takes the default;
+    anything of the wrong type or out of range raises ``PromptError`` (HTTP 400). Nothing is clamped silently."""
+    n = DEFAULT_MAX_NEW_TOKENS if max_new_tokens is None else _integer(max_new_tokens, "max_new_tokens")
+    if not 0 <= n <= MAX_NEW_TOKENS:
+        raise PromptError(f"max_new_tokens must be in 0..{MAX_NEW_TOKENS}")
+    temp = 0.0 if temperature is None else _number(temperature, "temperature")
+    if not 0.0 <= temp <= MAX_TEMPERATURE:
+        raise PromptError(f"temperature must be in 0..{MAX_TEMPERATURE:g} (0 is greedy)")
+    p = 1.0 if top_p is None else _number(top_p, "top_p")
+    if not 0.0 < p <= 1.0:
+        raise PromptError("top_p must be greater than 0 and at most 1")
+    sd = None if seed is None else _integer(seed, "seed")
+    if sd is not None and not 0 <= sd <= MAX_SEED:
+        raise PromptError(f"seed must be in 0..{MAX_SEED}")
+    return GenSettings(max_new_tokens=n, temperature=temp, top_p=p, seed=sd)
+
+
+@dataclass
+class Generation:
+    """The continuation of one prompt. Plain Python values, owned by the caller."""
+
+    ids: list[int]                 # the generated token ids, in order (a stop token is included as the last one)
+    steps: list[dict[str, Any]]    # one record per generated token, see generate()
+    stop_reason: str | None        # one of STOP_REASONS, or None when nothing was asked for
+    decode: str                    # "kv_cache" or "recompute"
+    context_start: int             # index of the first token the model could see at the first step
+    seed: int | None               # the seed of the sampling generator (None for greedy)
+    seconds: float
+
+
+def _sampling_dist(logits: torch.Tensor, temperature: float, top_p: float) -> torch.Tensor:
+    """The distribution a sampled step draws from: softmax(logits / T), then nucleus truncation to the smallest set of
+    most likely tokens whose mass reaches ``top_p`` (the top token always stays), renormalised. [V] float32."""
+    p = torch.softmax(logits / temperature, dim=-1)
+    if top_p < 1.0:
+        sp, si = torch.sort(p, descending=True)
+        keep = (torch.cumsum(sp, dim=0) - sp) < top_p
+        p = torch.zeros_like(p).scatter_(0, si, torch.where(keep, sp, torch.zeros_like(sp)))
+        p = p / p.sum()
+    return p
+
+
+@torch.no_grad()
+def generate(model: torch.nn.Module, ids: torch.Tensor, *, max_new_tokens: int, temperature: float = 0.0,
+             top_p: float = 1.0, seed: int | None = None, eos_id: int | None = None,
+             file_sep_ids: tuple[int, ...] = (), top_k: int = TOP_K, kv_cache: bool | None = None,
+             on_step: Callable[[int], None] | None = None) -> Generation:
+    """Continue ``ids`` ([T] long, CPU) by at most ``max_new_tokens`` tokens. The model must be in eval mode; it is
+    not modified. Stops after emitting ``eos_id`` ("eos") or one of ``file_sep_ids`` ("file_sep"), else at the cap
+    ("max_new_tokens"). The caller applies the window and reports "window" itself.
+
+    Each step record describes the token placed at absolute position ``i``, which was chosen from the model's output
+    at position ``from_pos`` = ``i - 1``: ``id``, ``p`` (its probability in the model's own distribution, softmax of
+    the logits at temperature 1, which is what the logit lens shows for ``from_pos``), ``rank`` there (0 = top-1),
+    ``mode`` ("greedy" or "sampled"), ``p_sampling`` (its probability in the distribution actually drawn from, after
+    temperature and top-p; None for greedy) and ``top``: the ``top_k`` most likely tokens of the model's distribution
+    at that step, each with ``id``, ``p`` and ``p_sampling``.
+
+    Regime: the same as ``trace``. With ``intra_doc_mask`` the next token depends only on the last document (attention
+    never crosses a document start and RoPE positions restart there), so only ``ids[context_start:]`` is fed, on the
+    plain causal path, which allows the KV cache. ``kv_cache``: None tries the cache and falls back to recomputing
+    the whole forward pass per step if the model refuses it; True requires it; False always recomputes.
+
+    Cost per step: one forward of one token with the cache (prefill: one forward of the context); a full forward of
+    the growing sequence without. Allocations: the cache, and a [V] float32 softmax (plus a sort when top_p < 1).
+    """
+    if ids.dim() != 1 or ids.numel() < 1:
+        raise PromptError("ids must be a non-empty 1-D tensor")
+    if model.training:
+        raise PromptError("generate needs model.eval()", 500)
+    _trunk(model)                                      # the same architectures as trace(), refused before any work
+    cfg = model.config
+    use_doc = bool(getattr(cfg, "intra_doc_mask", False))
+    doc_start = getattr(cfg, "bos_token_id", None)
+    seq: list[int] = [int(t) for t in ids.tolist()]
+    start = 0
+    if use_doc and doc_start is not None:
+        for i in range(len(seq) - 1, -1, -1):
+            if seq[i] == doc_start:
+                start = i
+                break
+    sampled = temperature > 0.0
+    if sampled and seed is None:
+        seed = secrets.randbits(32)
+    rng = torch.Generator(device="cpu").manual_seed(int(seed)) if sampled else None
+    stops_file = {int(t) for t in file_sep_ids}
+    t0 = time.perf_counter()
+
+    def full_last() -> torch.Tensor:
+        kwargs: dict[str, Any] = {"packed_doc_mask": True} if use_doc else {}
+        return model(input_ids=torch.tensor([seq], dtype=torch.long), **kwargs).logits[0, -1]
+
+    cache: Any = None
+    decode = "recompute"
+    logits: torch.Tensor | None = None
+    if max_new_tokens > 0 and kv_cache is not False:
+        try:
+            out = model(input_ids=torch.tensor([seq[start:]], dtype=torch.long), use_cache=True, packed_doc_mask=False)
+            if out.past_key_values is None:
+                raise ValueError("the model returned no cache")
+            cache, logits, decode = out.past_key_values, out.logits[0, -1], "kv_cache"
+        except (TypeError, ValueError, NotImplementedError) as exc:
+            if kv_cache:
+                raise PromptError(f"this model cannot generate with a KV cache ({type(exc).__name__})", 422) from exc
+    new_ids: list[int] = []
+    steps: list[dict[str, Any]] = []
+    stop: str | None = None
+    while len(new_ids) < max_new_tokens:
+        if logits is None:
+            logits = full_last()
+        logits = logits.float()
+        p_model = torch.softmax(logits, dim=-1)
+        if not bool(torch.isfinite(p_model).all()):
+            raise PromptError("the model produced non-finite logits while generating", 500)
+        p_samp = _sampling_dist(logits, temperature, top_p) if sampled else None
+        nxt = int(torch.multinomial(p_samp, 1, generator=rng)) if p_samp is not None else int(p_model.argmax())
+        top = torch.topk(p_model, min(top_k, p_model.numel()))
+        pos = len(seq)
+        steps.append({
+            "i": pos, "from_pos": pos - 1, "id": nxt, "p": float(p_model[nxt]),
+            "rank": int((p_model > p_model[nxt]).sum()), "mode": "sampled" if sampled else "greedy",
+            "p_sampling": float(p_samp[nxt]) if p_samp is not None else None,
+            "top": [{"id": int(t), "p": float(v), "p_sampling": float(p_samp[int(t)]) if p_samp is not None else None}
+                    for t, v in zip(top.indices.tolist(), top.values.tolist())],
+        })
+        seq.append(nxt)
+        new_ids.append(nxt)
+        if on_step is not None:
+            on_step(len(new_ids))
+        if eos_id is not None and nxt == eos_id:
+            stop = "eos"
+            break
+        if nxt in stops_file:
+            stop = "file_sep"
+            break
+        if len(new_ids) >= max_new_tokens:
+            break
+        if cache is not None:
+            # A generated document start that is not a stop id begins a new document: nothing before it is visible
+            # any more, so the cache starts again from that token (the packed-row forward does the same).
+            fresh = use_doc and doc_start is not None and nxt == doc_start
+            out = model(input_ids=torch.tensor([[nxt]], dtype=torch.long), past_key_values=None if fresh else cache,
+                        use_cache=True, packed_doc_mask=False)
+            cache, logits = out.past_key_values, out.logits[0, -1]
+        else:
+            logits = None
+    if stop is None and max_new_tokens > 0:
+        stop = "max_new_tokens"
+    return Generation(ids=new_ids, steps=steps, stop_reason=stop, decode=decode, context_start=start,
+                      seed=int(seed) if sampled and seed is not None else None, seconds=time.perf_counter() - t0)
+
+
 def first_top1(final_rank: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """For [S, T] ranks of the final answer per residual stream: the first stream where it is top-1, and the first
     stream from which it stays top-1 to the end. Both are stream indices (0 = entering layer 0, s = after layer s-1)."""
@@ -394,6 +591,7 @@ class PromptEngine:
         self._last_used = 0.0
         self._run: dict[str, Any] | None = None
         self._busy_since: float | None = None
+        self._progress: dict[str, Any] | None = None   # what the run in progress is doing (None when idle)
         self._reaper: threading.Thread | None = None
 
     # ---- status -------------------------------------------------------------------------------------------
@@ -406,12 +604,15 @@ class PromptEngine:
                 "checkpoints": discover_checkpoints(self.exports_dir),
                 "limits": {
                     "max_prompt_tokens": MAX_PROMPT_TOKENS, "max_prompt_chars": MAX_PROMPT_CHARS,
+                    "max_new_tokens": MAX_NEW_TOKENS, "default_max_new_tokens": DEFAULT_MAX_NEW_TOKENS,
+                    "max_temperature": MAX_TEMPERATURE,
                     "threads": min(MAX_THREADS, torch.get_num_threads()), "device": "cpu",
                     "precision": self.precision, "idle_unload_s": self.idle_unload_s, "concurrent_runs": 1,
                 },
                 "loaded": dict(self._loaded) if self._loaded else None,
                 "busy": busy is not None,
                 "busy_seconds": round(time.time() - busy, 1) if busy is not None else None,
+                "progress": dict(self._progress) if busy is not None and self._progress else None,
                 "run_id": self._run["meta"]["run_id"] if self._run else None,
             }
 
@@ -501,9 +702,19 @@ class PromptEngine:
         return dt
 
     # ---- run ------------------------------------------------------------------------------------------------
-    def run(self, checkpoint: str, text: str) -> dict[str, Any]:
+    def _set_progress(self, phase: str, generated: int = 0, of: int = 0) -> None:
+        with self._state:
+            self._progress = {"phase": phase, "generated": int(generated), "max_new_tokens": int(of)}
+
+    def run(self, checkpoint: str, text: str, *, max_new_tokens: Any = None, temperature: Any = None,
+            top_p: Any = None, seed: Any = None) -> dict[str, Any]:
+        """Run ``text`` through ``checkpoint``: generate up to ``max_new_tokens`` output tokens (default
+        ``DEFAULT_MAX_NEW_TOKENS``; 0 generates nothing), then trace prompt + output in one forward pass. Returns the
+        run's metadata (JSON-ready). One run at a time: raises ``Busy`` while another holds the lock. The idle reaper
+        cannot unload the model during a run, however long it generates: ``unload`` needs the same lock."""
         if not isinstance(checkpoint, str) or not isinstance(text, str):
             raise PromptError("body must be {\"checkpoint\": str, \"text\": str}")
+        gen_cfg = parse_generation(max_new_tokens, temperature, top_p, seed)
         if not text:
             raise PromptError("the prompt is empty")
         if len(text) > MAX_PROMPT_CHARS:
@@ -513,6 +724,7 @@ class PromptEngine:
         try:
             with self._state:
                 self._busy_since = time.time()
+                self._progress = {"phase": "load", "generated": 0, "max_new_tokens": gen_cfg.max_new_tokens}
             t_start = time.perf_counter()
             load_s = self._ensure_loaded(checkpoint)
             model, tok = self._model, self._tok
@@ -524,11 +736,43 @@ class PromptEngine:
             n_full = len(ids_full)
             ids_list, offsets = ids_full[:MAX_PROMPT_TOKENS], offsets[:MAX_PROMPT_TOKENS]
             tok_s = time.perf_counter() - t_tok
-            tr = trace(model, torch.tensor(ids_list, dtype=torch.long))
+            prompt_len = len(ids_list)
+            doc_start = getattr(model.config, "bos_token_id", None)
+            use_doc = bool(getattr(model.config, "intra_doc_mask", False))
+            eos_id = getattr(model.config, "eos_token_id", None)
+            file_sep = tok.token_to_id(FILE_SEP_TOKEN)
+            file_sep_ids = tuple(sorted({int(t) for t in (file_sep, doc_start if use_doc else None) if t is not None}))
+            # Prompt + output stays within the window the trace is sized for.
+            budget = min(gen_cfg.max_new_tokens, MAX_PROMPT_TOKENS - prompt_len)
+            gen: Generation | None = None
+            if budget > 0:
+                self._set_progress("generate", 0, budget)
+                gen = generate(
+                    model, torch.tensor(ids_list, dtype=torch.long), max_new_tokens=budget,
+                    temperature=gen_cfg.temperature, top_p=gen_cfg.top_p, seed=gen_cfg.seed, eos_id=eos_id,
+                    file_sep_ids=file_sep_ids, on_step=lambda n: self._set_progress("generate", n, budget),
+                )
+            out_ids = gen.ids if gen is not None else []
+            if gen is None:
+                stop_reason = "window" if gen_cfg.max_new_tokens > 0 else None
+            elif gen.stop_reason == "max_new_tokens" and budget < gen_cfg.max_new_tokens:
+                stop_reason = "window"
+            else:
+                stop_reason = gen.stop_reason
+            self._set_progress("trace", len(out_ids), max(budget, 0))
+            t_trace = time.perf_counter()
+            tr = trace(model, torch.tensor(ids_list + out_ids, dtype=torch.long))
+            trace_s = time.perf_counter() - t_trace
             t_post = time.perf_counter()
 
-            seq = len(ids_list)
-            doc_start = getattr(model.config, "bos_token_id", None)
+            seq = prompt_len + len(out_ids)
+            vocab_cache: dict[int, str] = {}
+
+            def tok_text(tid: int) -> str:
+                if tid not in vocab_cache:
+                    vocab_cache[tid] = _visible(tok.decode([tid], skip_special_tokens=False) or (tok.id_to_token(tid) or ""))
+                return vocab_cache[tid]
+
             tokens = []
             for i, tid in enumerate(ids_list):
                 a, b = offsets[i]
@@ -538,6 +782,34 @@ class PromptEngine:
                     "doc": int(tr.doc_ids[i]), "pos": int(tr.positions[i]),
                     "doc_start": doc_start is not None and tid == doc_start,
                 })
+            # Output tokens: the same fields, plus "gen", the step that chose the token (position i from the model's
+            # output at position i - 1). Probabilities are the generation step's own, not re-read from the trace.
+            max_dp, top1_same = 0.0, True
+            for k, step in enumerate(gen.steps if gen is not None else []):
+                i, tid = prompt_len + k, int(step["id"])
+                piece = tok.decode([tid], skip_special_tokens=False) or (tok.id_to_token(tid) or "")
+                lens_ids, lens_p = tr.lens_ids[-1, i - 1], tr.lens_p[-1, i - 1]
+                top1_same = top1_same and int(lens_ids[0]) == int(step["top"][0]["id"])
+                for alt in step["top"]:
+                    hit = np.nonzero(lens_ids == alt["id"])[0]
+                    if hit.size:
+                        max_dp = max(max_dp, abs(float(lens_p[hit[0]]) - alt["p"]))
+                tokens.append({
+                    "i": i, "id": tid, "text": piece, "shown": _visible(piece),
+                    "doc": int(tr.doc_ids[i]), "pos": int(tr.positions[i]),
+                    "doc_start": doc_start is not None and tid == doc_start,
+                    "output": True,
+                    "gen": {
+                        "from_pos": int(step["from_pos"]), "p": round(step["p"], 6), "rank": int(step["rank"]),
+                        "mode": step["mode"],
+                        "p_sampling": round(step["p_sampling"], 6) if step["p_sampling"] is not None else None,
+                        "top": [{"id": int(a["id"]), "text": tok_text(int(a["id"])), "p": round(a["p"], 6),
+                                 "p_sampling": round(a["p_sampling"], 6) if a["p_sampling"] is not None else None,
+                                 "chosen": int(a["id"]) == tid} for a in step["top"]],
+                    },
+                })
+            stop_included = bool(out_ids) and stop_reason in ("eos", "file_sep")
+            out_text = tok.decode(out_ids[:-1] if stop_included else out_ids, skip_special_tokens=False) if out_ids else ""
             docs = []
             for d in sorted(set(tr.doc_ids.tolist())):
                 members = np.nonzero(tr.doc_ids == d)[0]
@@ -551,13 +823,6 @@ class PromptEngine:
             peak_idx = mag.argmax(axis=1)                                                       # [L, I]
             peak = np.take_along_axis(tr.acts, peak_idx[:, None, :], axis=1)[:, 0, :]           # signed value at max |a|
             mean_abs = mag.mean(axis=1).astype(np.float16)
-            vocab_cache: dict[int, str] = {}
-
-            def tok_text(tid: int) -> str:
-                if tid not in vocab_cache:
-                    vocab_cache[tid] = _visible(tok.decode([tid], skip_special_tokens=False) or (tok.id_to_token(tid) or ""))
-                return vocab_cache[tid]
-
             lens_text = [[[tok_text(int(t)) for t in row] for row in stream] for stream in tr.lens_ids]
             total_s = time.perf_counter() - t_start
             meta = {
@@ -565,7 +830,24 @@ class PromptEngine:
                 "run_id": secrets.token_hex(8),
                 "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "checkpoint": dict(self._loaded or {}),
-                "n_tokens": seq, "n_tokens_full": n_full, "truncated": n_full > seq,
+                # n_tokens counts everything that was traced (prompt + output); n_tokens_full and truncated are
+                # about the prompt alone.
+                "n_tokens": seq, "n_tokens_full": n_full, "truncated": n_full > prompt_len,
+                "prompt_len": prompt_len, "output_len": len(out_ids), "stop_reason": stop_reason,
+                "generation": {
+                    "max_new_tokens": gen_cfg.max_new_tokens, "budget": max(budget, 0),
+                    "temperature": gen_cfg.temperature, "top_p": gen_cfg.top_p,
+                    "seed": gen.seed if gen is not None else (gen_cfg.seed if gen_cfg.sampled else None),
+                    "mode": "sampled" if gen_cfg.sampled else "greedy",
+                    "decode": gen.decode if gen is not None else None,
+                    "context_start": gen.context_start if gen is not None else None,
+                    "eos_id": eos_id, "file_sep_ids": list(file_sep_ids),
+                    # how far the trace's last-layer lens at t-1 is from the step that chose token t (same model,
+                    # same regime; the cached step and the full traced forward can differ in the last bits)
+                    "trace_check": {"top1_match": top1_same, "max_abs_dp": round(max_dp, 6)} if out_ids else None,
+                },
+                "output": {"start": prompt_len, "text": out_text, "ids": [int(t) for t in out_ids],
+                           "stop_token_included": stop_included},
                 "tokens": tokens, "docs": docs,
                 "mask": {
                     "intra_doc_active": tr.doc_mask_active,
@@ -585,6 +867,9 @@ class PromptEngine:
                 },
                 "timing": {"load_s": round(load_s, 2), "tokenize_s": round(tok_s, 4),
                            "forward_s": round(tr.seconds["forward"], 3), "lens_s": round(tr.seconds["lens"], 3),
+                           "generate_s": round(gen.seconds, 3) if gen is not None else 0.0,
+                           "trace_s": round(trace_s, 3),
+                           "tokens_per_s": round(len(out_ids) / gen.seconds, 2) if gen is not None and gen.seconds > 0 and out_ids else None,
                            "post_s": round(time.perf_counter() - t_post, 3), "total_s": round(total_s, 2),
                            "threads": torch.get_num_threads(), "device": "cpu", "precision": self.precision},
             }
@@ -597,6 +882,7 @@ class PromptEngine:
         finally:
             with self._state:
                 self._busy_since = None
+                self._progress = None
             self._run_lock.release()
 
     # ---- readers (immutable results) -------------------------------------------------------------------------
@@ -721,7 +1007,10 @@ def handle_post(engine: PromptEngine, path: str, body: bytes) -> Response:
             raise PromptError("body must be UTF-8 JSON") from None
         if not isinstance(req, dict):
             raise PromptError("body must be a JSON object")
-        return _json(engine.run(req.get("checkpoint"), req.get("text")))
+        return _json(engine.run(
+            req.get("checkpoint"), req.get("text"), max_new_tokens=req.get("max_new_tokens"),
+            temperature=req.get("temperature"), top_p=req.get("top_p"), seed=req.get("seed"),
+        ))
     except PromptError as exc:
         return _json({"error": str(exc)}, exc.status)
     except Exception as exc:  # a failed forward must not take the viewer down
