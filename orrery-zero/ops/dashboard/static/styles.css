@@ -138,7 +138,12 @@ body {
 }
 .run-id { color: var(--dim); }
 
-/* orrery glyph: two orbit rings around the live status dot */
+/* orrery glyph: two orbit rings around the live status dot.
+   The rings stand still between polls and step once for every answered /api/status poll (tickLiveMark in
+   app.js sets their rotation). A ring that keeps stepping means the page is receiving data; a ring that stopped
+   means it is not. Nothing here animates for ever: the page shares its GPU with the training job it shows, and
+   an endless animation makes the browser produce a frame at every vsync. One step is a short, stepped
+   transform transition (compositor-only, six frames). */
 .brand-mark {
   position: relative;
   flex: 0 0 34px;
@@ -152,8 +157,9 @@ body {
   border: 1px solid var(--border-hi);
   border-radius: 50%;
 }
-.orbit-a { inset: 0; animation: orbit-spin 18s linear infinite; }
-.orbit-b { inset: 7px; border-color: rgba(148, 170, 200, 0.22); animation: orbit-spin 11s linear infinite reverse; }
+.orbit { transition: transform 0.4s steps(6, end); }
+.orbit-a { inset: 0; }
+.orbit-b { inset: 7px; border-color: rgba(148, 170, 200, 0.22); }
 .orbit::after {
   content: "";
   position: absolute;
@@ -166,7 +172,6 @@ body {
   background: var(--muted);
 }
 .orbit-b::after { background: var(--violet); }
-@keyframes orbit-spin { to { transform: rotate(360deg); } }
 
 .brand-dot {
   width: 9px;
@@ -920,7 +925,10 @@ button.ghost:hover:not(:disabled) { background: var(--surface-3); border-color: 
 }
 .model-diagram svg { display: block; width: 100%; min-width: 1040px; height: auto; }
 .md-wire { stroke: var(--border-hi); stroke-width: 1.5; fill: none; }
-.md-flow { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 2 16; stroke-linecap: round; fill: none; opacity: 0.9; animation: md-flow 1.6s linear infinite; }
+/* The data-flow dashes are still by default. stroke-dashoffset cannot be animated on the compositor (every frame
+   is a repaint of the diagram), so they travel only for two passes when the diagram is pointed at or focused. */
+.md-flow { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 2 16; stroke-linecap: round; fill: none; opacity: 0.9; }
+.model-diagram:hover .md-flow, .model-diagram:focus-within .md-flow { animation: md-flow 1.6s linear 2; }
 @keyframes md-flow { to { stroke-dashoffset: -18; } }
 .md-arrow { fill: var(--border-hi); }
 .md-skip { stroke: var(--emerald); stroke-width: 1.3; fill: none; opacity: 0.85; }
@@ -1208,4 +1216,6 @@ tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
     transition: none !important;
     scroll-behavior: auto !important;
   }
+  /* the live rings do not step either: the status dot's colour carries the state */
+  .orbit { transform: none !important; }
 }

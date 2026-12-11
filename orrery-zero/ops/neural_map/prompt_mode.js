@@ -549,10 +549,14 @@ export function boot(host) {
   scene.add(actPoints);
 
   const chkNeurons = document.getElementById('chk-neurons');
+  // The page draws on demand (index.html, "Render on demand"): every change to what prompt mode shows in the
+  // 3-D scene asks the page for a frame. Prompt mode has no frame loop of its own.
+  const requestRender = () => { if (host.requestRender) host.requestRender(); };
   function syncNeuronVisibility() {
     const want = chkNeurons ? chkNeurons.checked : true;
     neuronPoints.visible = want && !pm.on;
     actPoints.visible = want && pm.on;
+    requestRender();
   }
   if (chkNeurons) chkNeurons.addEventListener('change', syncNeuronVisibility);   // runs after the page's own handler
 
@@ -648,6 +652,7 @@ export function boot(host) {
       sp.material.dispose();
     }
     lensSprites = [];
+    requestRender();
   }
 
   function rebuildLensSprites() {
@@ -660,6 +665,7 @@ export function boot(host) {
       lensGroup.add(sp);
       return sp;
     });
+    requestRender();
   }
 
   const _right = new THREE.Vector3(), _proj = new THREE.Vector3();
@@ -710,6 +716,8 @@ export function boot(host) {
     }
   }
 
+  // Called by the page once per frame it draws, before the scene is rendered (host.onFrame). Everything checked
+  // here changes only together with something that makes the page draw: the camera, the selection, the timeline.
   function frame() {
     if (pm.on) {
       placeLensSprites();
@@ -718,7 +726,6 @@ export function boot(host) {
       if (key !== pm.selKey) { pm.selKey = key; onSelectionChanged(); }
       if (pm.meta && geometryKey() !== pm.geoKey) updateGeometryNote();
     }
-    requestAnimationFrame(frame);
   }
 
   // ---- DOM ------------------------------------------------------------------------------------------------
@@ -996,6 +1003,7 @@ export function boot(host) {
     pm.pending = null;
     pm.scopeSeq++;
     actUniforms.uHasData.value = 0.0;
+    requestRender();
     clearLensSprites();
     truncEl.textContent = '';
     renderStrip();
@@ -1060,6 +1068,7 @@ export function boot(host) {
     actUniforms.uActScale.value = actScale();
     actUniforms.uSizeK.value = scope === 'peak' ? PEAK_SIZE : 1.0;
     actUniforms.uAlphaK.value = scope === 'peak' ? PEAK_ALPHA : 1.0;
+    requestRender();
   }
 
   function actScale() {
@@ -1435,6 +1444,7 @@ export function boot(host) {
   function refresh() {
     lensGroup.visible = pm.on && pm.lens === 'lens' && !!pm.info;
     actUniforms.uLensDim.value = pm.lens === 'acts' ? 1.0 : 0.3;      // the field steps back behind heads / labels
+    requestRender();
     scopeBlock.style.display = pm.lens === 'acts' ? '' : 'none';
     renderLegend();
     paintStrip();
@@ -1508,6 +1518,7 @@ export function boot(host) {
     } else {
       clearInterval(pm.statusTimer);
       lensGroup.visible = false;
+      requestRender();
       // put back what prompt mode changed on the page: the selection it was opened with and the timeline
       const sel = host.state.selected;
       const same = (a, b) => (!a && !b) || (!!a && !!b && a.kind === b.kind && a.layer === b.layer && a.head === b.head);
@@ -1529,7 +1540,8 @@ export function boot(host) {
   syncRunButton();
   renderLegend();
   renderDetail();
-  requestAnimationFrame(frame);
+  host.onFrame = frame;
+  requestRender();
 }
 
 if (typeof window !== 'undefined' && window.__orreryPromptHost) boot(window.__orreryPromptHost);

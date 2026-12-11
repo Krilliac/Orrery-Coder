@@ -62,7 +62,7 @@ def test_node_unit_tests_pass() -> None:
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # An exit code of 0 with nothing run would also look green: require real, fully passing tests.
-    assert counts.get("tests", 0) >= 27, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 60, f"expected the node suite to run its tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 

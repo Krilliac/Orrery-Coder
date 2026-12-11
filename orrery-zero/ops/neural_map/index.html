@@ -70,11 +70,14 @@
     width: 11px; height: 11px; border-radius: 50%; flex: none;
     background: var(--cyan);
     box-shadow: 0 0 12px var(--cyan), 0 0 24px rgba(79, 216, 255, 0.5);
-    animation: pulse-orb 2.2s infinite ease-in-out;
+    /* One beat per answered /api/live poll (pollLive toggles .beat): a short stepped transition, not an endless
+       animation, which would make the browser compose a frame at every vsync while the 3-D scene is idle. */
+    transform: scale(0.9); opacity: 0.85;
+    transition: transform 0.5s steps(5, end), opacity 0.5s steps(5, end);
   }
+  .brand-orb.beat { transform: scale(1.25); opacity: 1; }
   .brand-orb.cloud { background: var(--gold); box-shadow: 0 0 12px var(--gold), 0 0 24px rgba(255, 198, 107, 0.55); }
-  .brand-orb.lost { background: var(--red); box-shadow: 0 0 10px var(--red); animation: none; }
-  @keyframes pulse-orb { 0%,100% { transform: scale(0.9); opacity: 0.85; } 50% { transform: scale(1.25); opacity: 1; } }
+  .brand-orb.lost { background: var(--red); box-shadow: 0 0 10px var(--red); }
   .brand-title { font-weight: 700; font-size: 13px; letter-spacing: 0.06em; color: #f6f9ff; white-space: nowrap; }
   .brand-sub { font-size: 10px; color: var(--muted); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -111,7 +114,7 @@
     transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
   }
   .btn:hover { border-color: var(--border-hi); background: rgba(32, 52, 94, 0.85); color: #fff; }
-  .btn:focus-visible, .lens-btn:focus-visible, .q-btn:focus-visible,
+  .btn:focus-visible, .lens-btn:focus-visible, .q-btn:focus-visible, .amb-btn:focus-visible,
   .circuit-item:focus-visible, .gqa-q:focus-visible, .gqa-kv:focus-visible, .arch-body:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
   #arch-overlay:focus { outline: none; }
   .btn.active { background: rgba(79, 216, 255, 0.16); border-color: var(--cyan); color: var(--cyan); }
@@ -240,12 +243,14 @@
   .cam-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
   .cam-grid .btn { justify-content: center; }
   .q-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
-  .q-btn {
+  .q-btn, .amb-btn {
     padding: 5px 2px; border-radius: 7px; border: 1px solid var(--border); cursor: pointer;
     background: rgba(16, 26, 50, 0.6); color: var(--muted); font-size: 10px; font-weight: 700; font-family: var(--sans);
   }
-  .q-btn:hover { color: #fff; border-color: var(--border-hi); }
-  .q-btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
+  .q-btn:hover, .amb-btn:hover { color: #fff; border-color: var(--border-hi); }
+  .q-btn.active, .amb-btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
+  .amb-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; align-items: center; margin-top: 6px; }
+  .amb-row > span { color: var(--muted); font-size: 10px; }
 
   /* Right Inspector Panel */
   #right-dock {
@@ -362,6 +367,7 @@
     border: 3px solid rgba(79, 216, 255, 0.16); border-top-color: var(--cyan);
     animation: spin 0.9s linear infinite;
   }
+  #loader.done .spinner { animation: none; }       /* the hidden loader must not keep the compositor busy */
   @keyframes spin { to { transform: rotate(360deg); } }
 
   /* Collapsed docks */
@@ -407,6 +413,7 @@
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
+    .brand-orb { transform: none !important; opacity: 1 !important; }      /* no beat: the colour carries the state */
   }
 </style>
 </head>
@@ -534,7 +541,7 @@
         <button class="btn" onclick="setCamPreset('embed')">Embeddings</button>
         <button class="btn" onclick="setCamPreset('elevation')">Elevation</button>
         <button class="btn" onclick="setCamPreset('crown')">Crown</button>
-        <button class="btn" id="btn-orbit" onclick="toggleAutoOrbit()" style="grid-column:span 2;" aria-pressed="true">⟳ Auto-Orbit: ON</button>
+        <button class="btn" id="btn-orbit" onclick="toggleAutoOrbit()" style="grid-column:span 2;" aria-pressed="false" title="Turns the camera slowly around the tower. Draws every frame while it is on and the window is focused.">⟳ Auto-Orbit: OFF</button>
       </div>
     </div>
 
@@ -545,6 +552,11 @@
         <button class="q-btn" data-q="low" aria-pressed="false" title="Integrated GPUs: 1× resolution, sparse neurons">Low</button>
         <button class="q-btn" data-q="balanced" aria-pressed="false">Balanced</button>
         <button class="q-btn" data-q="high" aria-pressed="false" title="Full resolution, dense neuron field">High</button>
+      </div>
+      <div class="amb-row" role="group" aria-label="Ambient motion while idle or unfocused">
+        <span title="The scene is drawn only while something changes. This chooses what happens the rest of the time.">Ambient motion</span>
+        <button class="amb-btn active" data-ambient="off" aria-pressed="true" title="Default. No frames are drawn while nothing changes or the window is unfocused: pulses, photons and the rotating core hold still, and Morph playback and Auto-Orbit wait for the window to be focused again.">Off</button>
+        <button class="amb-btn" data-ambient="low" aria-pressed="false" title="Pulses, photons, Morph playback and Auto-Orbit keep moving at about 12 frames per second while idle or unfocused. Costs GPU time all the time the tab is visible.">Low</button>
       </div>
     </div>
   </div>
@@ -1429,6 +1441,11 @@ const lin = (r, g, b) => _lin.setRGB(Math.min(1, r), Math.min(1, g), Math.min(1,
 // Application state
 // =========================================================================
 const reduceMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+// Auto-Orbit is off unless this browser's user turned it on (toggleAutoOrbit stores the choice).
+const AUTO_ORBIT_KEY = 'orrery.neuralMap.autoOrbit';
+const readAutoOrbit = () => {
+  try { return window.localStorage.getItem(AUTO_ORBIT_KEY) === 'on'; } catch (err) { return false; }
+};
 const state = {
   index: [],            // snapshot index metadata
   cacheJson: new Map(), // id -> full json
@@ -1450,8 +1467,8 @@ const state = {
   lMax: 19,
   neuronAlpha: 1.0,
   density: 0.35,
-  autoOrbit: true,
-  selected: null,       // null | { kind: 'Q'|'KV'|'LAYER', layer, head? }
+  autoOrbit: readAutoOrbit(),   // off until the user turns it on: while on, every frame is drawn (see "Render on demand")
+  selected: null,      // null | { kind: 'Q'|'KV'|'LAYER', layer, head? }
   hover: null,          // null | { layer, kv? }  (transient focus from pointer / charts)
   live: null,
   lastDilocoVersion: null,
@@ -1465,6 +1482,115 @@ const state = {
   syncing: false,
 };
 if (state.reduceMotion) state.autoOrbit = false;
+
+// =========================================================================
+// Render on demand
+// =========================================================================
+// The page shares its GPU with the training job it shows, so a frame is drawn only when something changed.
+//   requestRender()   one call for every change to what the scene shows (data, selection, lens, toggles, camera,
+//                     resize, overlays, prompt mode). It draws one frame; scheduleNext() keeps frames coming for
+//                     as long as something is still moving, then lets the loop stop.
+//   finite motion     camera travel, timeline glide, shock wave, orbit damping, emphasis easing, hover: every
+//                     frame while the window is attended, AMBIENT_FPS while it is not, until they finish.
+//   open-ended motion Morph playback and Auto-Orbit (both started by the user): every frame while attended.
+//   ambient motion    shader pulses, photons, the rotating heart and crown. They advance on every frame that is
+//                     drawn for another reason and never ask for one themselves, unless "Ambient motion" is Low.
+//   idle policy       what happens when nothing above applies, or the window is not attended ("Ambient motion"):
+//                     Off (default) = no frames at all; Low = AMBIENT_FPS frames per second.
+//   hidden tab        nothing is scheduled; becoming visible draws one frame.
+// "Attended" = the window has focus, or the pointer or keyboard was used on the page in the last 1.5 s (a wheel
+// or drag on an unfocused window still gets full-rate frames).
+const AMBIENT_FPS = 12;
+const ATTEND_MS = 1500;
+const AMBIENT_KEY = 'orrery.neuralMap.ambientMotion';
+const readAmbient = () => {
+  try { return window.localStorage.getItem(AMBIENT_KEY) === 'low' ? 'low' : 'off'; } catch (err) { return 'off'; }
+};
+const loop = {
+  raf: 0,               // id of the pending animation frame, 0 = none
+  timer: 0,             // id of the pending AMBIENT_FPS tick, 0 = none
+  inFrame: false,       // animate() is running: requestRender() only notes that one more frame is wanted
+  again: false,         // requestRender() was called during the frame being drawn
+  live: false,          // the previous frame scheduled this one: the time between them is animation time
+  sched: '',            // how the pending frame was scheduled: 'run' (next vsync), 'slow' (AMBIENT_FPS), '' (on demand)
+  lastT: 0,             // performance.now() / 1000 of the previous frame
+  ambientT: 0,          // seconds of drawn animation time: the shaders' uTime. Stands still while no frame is drawn.
+  focused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+  attendUntil: 0,       // performance.now() until which pointer / keyboard use counts as attention
+  ambient: readAmbient(),   // 'off' | 'low'
+  fps: null,            // last measured display-rate second, null while there is none (the readout's "N fps")
+};
+function requestRender() {
+  if (loop.inFrame) { loop.again = true; return; }
+  if (loop.raf || document.hidden) return;         // a frame is already coming; a hidden tab draws when it is shown
+  if (loop.timer) { clearTimeout(loop.timer); loop.timer = 0; }
+  loop.sched = '';
+  loop.raf = requestAnimationFrame(animate);
+}
+function slowTick() {
+  loop.timer = 0;
+  if (document.hidden) { loop.live = false; return; }
+  loop.raf = requestAnimationFrame(animate);
+}
+const loopAttended = () => loop.focused || performance.now() < loop.attendUntil;
+function setAmbient(v) {
+  loop.ambient = v === 'low' ? 'low' : 'off';
+  try { window.localStorage.setItem(AMBIENT_KEY, loop.ambient); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  renderAmbientBtns();
+  requestRender();
+}
+function renderAmbientBtns() {
+  document.querySelectorAll('.amb-btn').forEach((b) => {
+    const on = b.dataset.ambient === loop.ambient;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+}
+document.querySelectorAll('.amb-btn').forEach((b) => { b.onclick = () => setAmbient(b.dataset.ambient); });
+renderAmbientBtns();
+// Pointer or keyboard use on the page: attention, and one frame. Also the safety net for a control whose handler
+// changes the scene without calling requestRender() itself. Events that cannot change the scene by themselves are
+// left out, so typing in the prompt box or scrolling a dock does not draw the 3-D scene once per key or wheel
+// notch: anything in a text field (a handler there that does change the scene asks for its own frame), and a
+// wheel anywhere but over the canvas.
+const TEXT_ENTRY_INPUT = /^(?:text|search|url|tel|email|password|number|date|datetime-local|month|week|time)$/i;
+function sceneInputEvent(e) {
+  const t = e && e.target;
+  if (!t || typeof t.tagName !== 'string') return true;
+  const tag = t.tagName.toUpperCase();
+  if (tag === 'TEXTAREA' || t.isContentEditable === true || (tag === 'INPUT' && TEXT_ENTRY_INPUT.test(t.type || 'text'))) return false;
+  if (e.type === 'wheel') return typeof t.closest === 'function' && !!t.closest('#canvas-wrap');
+  return true;
+}
+const noteAttention = (e) => {
+  if (!sceneInputEvent(e)) return;
+  loop.attendUntil = performance.now() + ATTEND_MS;
+  requestRender();
+};
+for (const type of ['pointerdown', 'pointerup', 'wheel', 'keydown', 'input', 'change', 'click']) {
+  document.addEventListener(type, noteAttention, { capture: true, passive: true });
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    // pause entirely: nothing stays scheduled while the tab cannot be seen
+    if (loop.raf) { cancelAnimationFrame(loop.raf); loop.raf = 0; }
+    if (loop.timer) { clearTimeout(loop.timer); loop.timer = 0; }
+    loop.live = false;
+    loop.sched = '';
+    loop.fps = null;
+    renderLoopReadout();
+  } else {
+    requestRender();
+  }
+});
+window.addEventListener('blur', () => {
+  // the frame that is pending (if any) is drawn; scheduleNext() then applies the idle policy
+  loop.focused = false;
+  loop.attendUntil = 0;
+  if (!loop.raf) renderLoopReadout();        // nothing pending: say now that playback / orbit wait for focus
+});
+window.addEventListener('focus', () => { loop.focused = true; requestRender(); });
+window.addEventListener('pageshow', requestRender);
 
 const QUALITY = {
   low:      { dprCap: 1.0, density: 0.15, photons: 140, corePhotons: 24 },
@@ -1485,6 +1611,7 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.12;
 wrap.appendChild(renderer.domElement);
+renderer.domElement.addEventListener('webglcontextrestored', requestRender);
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0x03060f, FOG_DENSITY);
@@ -2636,6 +2763,7 @@ const _rgb = [0, 0, 0];
 const curSnap = () => state.cacheJson.get((state.index[state.morph < 0.5 ? state.idxA : state.idxB] || {}).id);
 
 function applyTimelinePosition(tVal, forceRebuild = false) {
+  requestRender();
   if (!state.index.length) return;
   const maxIdx = Math.max(0, state.index.length - 1);
   const clamped = Math.max(0, Math.min(maxIdx, tVal));
@@ -3141,6 +3269,7 @@ function applyEmphasis() {
   neuronUniforms.uFocusLayer.value = f.layer;
   neuronUniforms.uFocusDim.value = f.strong ? 0.25 : 0.55;
   emph.dirty = true;
+  requestRender();
 }
 function easeArray(cur, tgt, k) {
   let moving = false;
@@ -3254,6 +3383,7 @@ function setHover(h) {
   if (same) return;
   state.hover = h;
   if (state.index.length) applyEmphasis();
+  requestRender();
 }
 
 // =========================================================================
@@ -4159,6 +4289,7 @@ function glideTo(target) {
   const dist = Math.abs(to - state.scrubT);
   if (state.reduceMotion || dist < 1e-4) { glide = null; setScrub(to); return; }
   glide = { from: state.scrubT, to, t0: performance.now(), dur: Math.min(1500, 450 + 90 * dist) };
+  requestRender();
 }
 {
   const cv = document.getElementById('tl-canvas');
@@ -4232,6 +4363,7 @@ function triggerPulse(text) {
   if (!state.reduceMotion) {
     state.shockY = LAYER_Y0 - 6;
     state.shockStrength = 1.0;
+    requestRender();
   }
   showToast(text);
 }
@@ -4251,6 +4383,7 @@ function renderLink() {
 function markLinkLost(why) {
   link.lost = true;
   link.error = String(why || '');
+  if (shared.uGradNorm.value !== 0) requestRender();
   shared.uGradNorm.value = 0;          // nothing live to wobble to
   renderLink();
 }
@@ -4296,8 +4429,10 @@ function applyLive(d) {
       state.lastDilocoVersion = ver;
     }
   }
+  // uPulseSpeed only scales motion (no frame of its own); the grad-norm wobble changes the picture itself
   shared.uPulseSpeed.value = hs.speedTok === null ? 1.0 : Math.max(0.5, Math.min(2.6, hs.speedTok / 18000));
-  shared.uGradNorm.value = gradNormWobble(d, hs.isCloud);
+  const wobble = gradNormWobble(d, hs.isCloud);
+  if (wobble !== shared.uGradNorm.value) { shared.uGradNorm.value = wobble; requestRender(); }
   if (!state.selected) drawLossChart();
   drawTimeline();
 }
@@ -4325,6 +4460,7 @@ async function pollLive() {
     } else {
       link.lost = false; link.everOk = true; link.okAtMs = Date.now(); link.error = '';
       renderLink();
+      if (!document.hidden) liveOrbEl.classList.toggle('beat');     // the live orb beats once per answered poll
       try { applyLive(d); } catch (err) { console.warn('[neural-map] live telemetry could not be shown', err); }
     }
     // The background watcher changed the snapshot set (sync_state is present even when the status proxy failed).
@@ -4521,6 +4657,7 @@ function processHover() {
 renderer.domElement.addEventListener('pointerdown', (e) => { ptrDown = { x: e.clientX, y: e.clientY }; });
 renderer.domElement.addEventListener('pointermove', (e) => {
   pointerInside = true;
+  noteAttention();                               // the hover raycast runs in the frame this asks for
   if (e.buttons) { hideTooltip(); return; }      // dragging the camera
   pendingHover = { x: e.clientX, y: e.clientY };
 });
@@ -4560,7 +4697,7 @@ function setLens(i) {
 document.querySelectorAll('.lens-btn').forEach((btn) => { btn.onclick = () => setLens(Number(btn.dataset.lens)); });
 document.getElementById('embed-key').innerHTML = embedLegendHtml();
 
-const bindToggle = (id, fn) => { const el = document.getElementById(id); el.onchange = (e) => fn(e.target.checked); };
+const bindToggle = (id, fn) => { const el = document.getElementById(id); el.onchange = (e) => { fn(e.target.checked); requestRender(); }; };
 bindToggle('chk-neurons', (on) => { neuronPoints.visible = on; });
 bindToggle('chk-heads', (on) => { headGroup.visible = on; selHalo.visible = on && !!state.selected && state.selected.kind !== 'LAYER'; });
 bindToggle('chk-gqa', (on) => { gqaGroup.visible = on; });
@@ -4585,6 +4722,7 @@ document.getElementById('rng-alpha').oninput = (e) => {
   state.neuronAlpha = Number(e.target.value);
   neuronUniforms.uAlpha.value = state.neuronAlpha;
   document.getElementById('val-n-alpha').textContent = `${state.neuronAlpha.toFixed(1)}×`;
+  requestRender();
 };
 function setDensity(d, fromUser) {
   state.density = Math.max(0.05, Math.min(1, d));
@@ -4592,6 +4730,7 @@ function setDensity(d, fromUser) {
   const pctVal = Math.round(state.density * 100);
   document.getElementById('val-density').textContent = `${pctVal}%`;
   if (!fromUser) document.getElementById('rng-density').value = String(pctVal);
+  requestRender();
 }
 document.getElementById('rng-density').oninput = (e) => setDensity(Number(e.target.value) / 100, true);
 
@@ -4637,6 +4776,7 @@ function togglePlay() {
   state.playing = !state.playing;
   if (state.playing && state.scrubT >= state.index.length - 1.02) state.scrubT = 0;
   updatePlayBtn();
+  requestRender();
 }
 const stepPrev = () => glideTo(Math.ceil((glide ? glide.to : state.scrubT) - 1e-6) - 1);
 const stepNext = () => glideTo(Math.floor((glide ? glide.to : state.scrubT) + 1e-6) + 1);
@@ -4760,6 +4900,7 @@ function flyTo(pos, tgt, seconds) {
     camera.position.copy(pos);
     controls.target.copy(tgt);
     camTween = null;
+    requestRender();
     return;
   }
   const sFrom = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
@@ -4769,10 +4910,16 @@ function flyTo(pos, tgt, seconds) {
   sTo.theta = sFrom.theta + dTheta;
   camTween = { t0: performance.now(), dur: seconds * 1000, fromTgt: controls.target.clone(), toTgt: tgt.clone(), sFrom, sTo };
   controls.autoRotate = false;
+  requestRender();
 }
 controls.addEventListener('start', () => {
   if (camTween) { camTween = null; controls.autoRotate = state.autoOrbit; }
+  requestRender();
 });
+// 'change' fires from controls.update() whenever the camera moved (drag, wheel, damping still settling, auto-orbit):
+// during a frame it asks for the next one, so damping runs until the camera is at rest and then the loop stops.
+controls.addEventListener('change', requestRender);
+controls.addEventListener('end', requestRender);
 const CAM_PRESETS = {
   overview:  { pos: [67, 22, 84], tgt: [0, 5, 0] },
   core:      { pos: [1.8, -17, 3.4], tgt: [0, 18, 0] },
@@ -4788,8 +4935,11 @@ window.setCamPreset = (name) => {
 };
 window.toggleAutoOrbit = () => {
   state.autoOrbit = !state.autoOrbit;
+  // only the user's own toggle is remembered: reduced motion and the automation hook switch it off without storing
+  try { window.localStorage.setItem(AUTO_ORBIT_KEY, state.autoOrbit ? 'on' : 'off'); } catch (err) { /* private mode: lasts for this page load */ }
   if (!camTween) controls.autoRotate = state.autoOrbit;
   renderOrbitBtn();
+  requestRender();
 };
 function renderOrbitBtn() {
   const b = document.getElementById('btn-orbit');
@@ -4804,10 +4954,12 @@ function setDpr(d) {
   currentDpr = d;
   renderer.setPixelRatio(d);
   shared.uPx.value = d;
+  requestRender();
 }
 function applyPhotonBudget(preset) {
   photonGeo.setDrawRange(0, Math.min(MAX_PHOTONS, preset.photons));
   corePhotonGeo.setDrawRange(0, Math.min(MAX_CORE_PHOTONS, preset.corePhotons));
+  requestRender();
 }
 let photonBudget = QUALITY.balanced;
 function setQuality(q) {
@@ -4856,6 +5008,7 @@ if (reduceMotionQuery) {
       glide = null;
       renderOrbitBtn();
     }
+    requestRender();          // motion on or off: the shader time and the photons change with it
   };
   if (reduceMotionQuery.addEventListener) reduceMotionQuery.addEventListener('change', onRM);
 }
@@ -4866,6 +5019,7 @@ window.addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
   updateViewScale();
+  requestRender();
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     drawTimeline();
@@ -4877,31 +5031,96 @@ window.addEventListener('resize', () => {
 // =========================================================================
 // Render loop
 // =========================================================================
-const clock = new THREE.Clock();
 const _pt = new THREE.Vector3();
 const _right = new THREE.Vector3();
 const _cap = new THREE.Vector3();
 const _sph = new THREE.Spherical();
 const easeInOut = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
 
+// One frame of the on-demand loop. Never schedules itself: requestRender() schedules a frame, scheduleNext() the
+// one after it, and only while something is moving (see "Render on demand").
 function animate() {
-  requestAnimationFrame(animate);
-  const rawDt = clock.getDelta();
-  const dt = Math.min(0.05, rawDt);
-  const now = clock.elapsedTime;
-  const motion = !state.reduceMotion;
-  shared.uTime.value = motion ? now : 0;
-
-  // fps meter + adaptive resolution (Auto quality)
-  perf.frames++;
-  perf.acc += rawDt;
-  if (rawDt > 0.25) perf.skip = true;            // tab was hidden or the main thread stalled: not a GPU signal
-  if (perf.acc >= 1.0) {
-    const fps = perf.frames / perf.acc;
-    document.getElementById('fps-readout').textContent = `${fps.toFixed(0)} fps · ${currentDpr.toFixed(2)}× · ${Math.round(state.density * 100)}%`;
-    if (!perf.skip && state.quality === 'auto' && !document.hidden && state.index.length) adaptQuality(fps);
-    perf.frames = 0; perf.acc = 0; perf.skip = false;
+  loop.raf = 0;
+  if (document.hidden) { loop.live = false; return; }
+  const t = performance.now() / 1000;
+  const rawDt = loop.live ? t - loop.lastT : 0;      // a frame drawn after an idle stretch starts from standstill
+  loop.lastT = t;
+  // Auto quality measures only frames that followed each other at the display rate. Idle gaps, AMBIENT_FPS frames
+  // and single on-demand frames say nothing about GPU speed and must not lower the resolution.
+  const measured = loop.live && loop.sched === 'run';
+  const dt = Math.min(measured ? 0.05 : 0.2, rawDt);
+  loop.inFrame = true;                             // from here on requestRender() only sets loop.again
+  loop.again = false;
+  // Everything after inFrame = true is inside the try: a throw anywhere in a frame (the readout, the quality
+  // step, a draw) must not leave inFrame set, which would turn every later requestRender() into a no-op.
+  try {
+    if (measured) {
+      perf.frames++;
+      perf.acc += rawDt;
+      if (rawDt > 0.25) perf.skip = true;            // the main thread stalled: not a GPU signal
+      if (perf.acc >= 1.0) {
+        const fps = perf.frames / perf.acc;
+        const usable = !perf.skip;
+        perf.frames = 0; perf.acc = 0; perf.skip = false;
+        loop.fps = fps;
+        if (usable && state.quality === 'auto' && loopAttended() && state.index.length) adaptQuality(fps);
+      }
+    } else {
+      perf.frames = 0; perf.acc = 0; perf.skip = false;
+    }
+    drawFrame(dt);
+  } finally {
+    loop.inFrame = false;
+    scheduleNext();
   }
+}
+// Motion that ends by itself, and motion the user started that does not.
+function finiteMotion() {
+  return loop.again || !!camTween || !!glide || state.shockStrength > 0.01 || emph.dirty || !!pendingHover;
+}
+function openEndedMotion() {
+  return (state.playing && state.index.length > 1) || controls.autoRotate;
+}
+function scheduleNext() {
+  let next = '';
+  if (!document.hidden) {
+    const attended = loopAttended();
+    const idleRate = loop.ambient === 'low' ? 'slow' : '';       // the idle policy
+    if (finiteMotion()) next = attended ? 'run' : 'slow';         // bounded: finishes at the low rate when unattended
+    else if (openEndedMotion()) next = attended ? 'run' : idleRate;
+    else if (!state.reduceMotion) next = idleRate;                // ambient motion only; reduced motion = none
+  }
+  loop.live = next !== '';
+  loop.sched = next;
+  if (next !== 'run') loop.fps = null;             // a measured second belongs to the run it was measured in
+  if (next === 'run') loop.raf = requestAnimationFrame(animate);
+  else if (next === 'slow') loop.timer = setTimeout(slowTick, 1000 / AMBIENT_FPS);
+  // written after every frame (setTextIfChanged makes that free): resolution and density change without the
+  // loop state changing, and "paused" has to go when the tab is shown again
+  try { renderLoopReadout(); } catch (err) { console.warn('[neural-map] the render readout could not be written', err); }
+}
+// What the loop is doing, then resolution and neuron density. Every state it can show:
+//   "N fps"              the last full second of consecutive display-rate frames
+//   "— fps"              drawing at the display rate, no full second measured yet
+//   "≤12 fps"            the low rate (Ambient motion Low, or motion finishing in an unfocused window)
+//   "waiting for focus"  Morph playback or Auto-Orbit is on, the window is not attended and Ambient motion is Off
+//   "idle"               nothing is moving: no frames
+//   "paused"             the tab is hidden
+function loopStateText() {
+  if (document.hidden) return 'paused';
+  if (loop.sched === 'run') return loop.fps === null ? '— fps' : `${loop.fps.toFixed(0)} fps`;
+  if (loop.sched === 'slow') return `≤${AMBIENT_FPS} fps`;
+  return openEndedMotion() && !loopAttended() ? 'waiting for focus' : 'idle';
+}
+function renderLoopReadout() {
+  setTextIfChanged(document.getElementById('fps-readout'), `${loopStateText()} · ${currentDpr.toFixed(2)}× · ${Math.round(state.density * 100)}%`);
+}
+
+function drawFrame(dt) {
+  const motion = !state.reduceMotion;
+  if (motion) loop.ambientT += dt;
+  const now = loop.ambientT;
+  shared.uTime.value = motion ? now : 0;
 
   // eased camera travel between presets (orbits around the target instead of cutting through the structure)
   if (camTween) {
@@ -4918,6 +5137,9 @@ function animate() {
 
   // timeline: glide to a checkpoint, or continuous morph playback. A snapshot that cannot be applied must not
   // take the render loop down with it: stop the motion, say so once, keep drawing.
+  // (The step's own requestRender() is dropped: scheduleNext() reads glide and state.playing directly, and
+  // playback must not count as motion that still has to finish when the idle policy says stop.)
+  const againBeforeTimeline = loop.again;
   try {
     if (glide) {
       const u = Math.min(1, (performance.now() - glide.t0) / glide.dur);
@@ -4937,6 +5159,7 @@ function animate() {
     console.error('[neural-map] timeline step failed; playback stopped', err);
     showToast('A snapshot could not be drawn: playback stopped (details in the console)');
   }
+  loop.again = againBeforeTimeline;
 
   // DiLoCo sync shockwave travelling up the storeys
   if (state.shockStrength > 0.01) {
@@ -5025,13 +5248,19 @@ function animate() {
     selHalo.scale.setScalar(motion ? 1.0 + 0.12 * Math.sin(now * 5.0) : 1.0);
   }
 
-  controls.update();
+  // dt: auto-orbit keeps its speed at any frame rate. Its 'change' event is open-ended motion (read from
+  // controls.autoRotate in scheduleNext); without auto-orbit a 'change' is a drag or damping still settling.
+  const againBeforeControls = loop.again;
+  controls.update(dt);
+  if (controls.autoRotate) loop.again = againBeforeControls;
   placeLabels();
 
   if (pendingHover) {
     try { processHover(); } catch (err) { hideTooltip(); console.warn('[neural-map] hover failed', err); }
   }
   stepEmphasis(dt);
+  const promptFrame = window.__orreryPromptHost.onFrame;      // lens labels follow the camera
+  if (promptFrame) promptFrame();
   renderer.render(scene, camera);
 }
 
@@ -5245,6 +5474,8 @@ window.__orreryPromptHost = {
   THREE, scene, camera, controls, renderer, neuronGeo, neuronPoints, neuronUniforms, state, layerY, selectTarget,
   consts: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, MLP_R_MIN, MLP_R_MAX, LAYER_Y0, LAYER_DY, TWIST, Q_RADIUS },
   redraw: () => applyTimelinePosition(state.scrubT, false),
+  requestRender,          // prompt mode calls this after every change to what it draws
+  onFrame: null,          // set by prompt mode: called once per drawn frame, before the scene is rendered
   headColorHook: null,
   // The timeline as prompt mode found it: saved before it moves the playhead to the checkpoint that ran, put back
   // on Exit. restore() also restores the hold (null = released, so a live poll follows new checkpoints again).
@@ -5257,7 +5488,7 @@ window.__orreryPromptHost = {
       snapPin = s.pin;
       setScrub(s.atEnd ? state.index.length - 1 : s.scrubT);
     },
-    pause: () => { glide = null; state.playing = false; updatePlayBtn(); },
+    pause: () => { glide = null; state.playing = false; updatePlayBtn(); requestRender(); },
   },
 };
 
@@ -5281,11 +5512,12 @@ initSnapshots().catch((err) => {
     setTimeout(() => triggerPulse(toastText('boot', { isCloud: state.isCloud, count: state.index.length })), 1200);
   }
 });
-animate();
+requestRender();
 Object.assign(overlayHost, {
   THREE, scene, camera, renderer, state, LENSES, PALETTES, neuronGeo, neuronUniforms, ropeMesh, ropeGroup, embedGroup,
   dotTex, SCENE_SPHERE, shared, curSnap, liveTokens, setLens, showTooltip, hideTooltip, escapeHtml, fmtNum, samplePalette,
   updateLensLegend: () => { legendKey = ''; updateLensLegend(); }, redraw: () => applyTimelinePosition(state.scrubT, true),
+  requestRender,
   dims: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, HEAD_DIM, EMBED_Y, BAND_R0, BAND_R1 },
 });
 </script>
