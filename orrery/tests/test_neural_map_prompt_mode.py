@@ -1456,18 +1456,22 @@ def test_compare_generated_answer_scoring_rules(inf: Any, ckpts: dict[str, Any])
         hit = next((a for a in accept if a in texts[r["name"]]), None)
         assert r["pass"] is (hit is not None) and r["generated"]["matched"] == hit
     assert next(r for r in job["results"] if r["name"] == "rig")["generated"]["matched"] == accept[1]
-    # regex, searched anywhere in the answer
-    import re
+    # a wildcard pattern, searched anywhere in the answer: the first word, any one character, the second word
+    import re                       # the oracle of this test, on a pattern the test builds
 
-    pattern = rf"^{re.escape(words[0])}\s+{re.escape(words[1])}\b"
-    job = run({"rule": "regex", "pattern": pattern})
+    pattern = f"{words[0]}?{words[1]}"
+    oracle = re.compile(f"{re.escape(words[0])}.{re.escape(words[1])}", re.DOTALL)
+    job = run({"rule": "wildcard", "pattern": pattern})
+    assert job["spec"]["pattern"] == pattern and "wildcard pattern anywhere" in job["rule_text"]
     for r in job["results"]:
-        m = re.search(pattern, texts[r["name"]])
+        m = oracle.search(texts[r["name"]])
         assert r["pass"] is (m is not None) and r["generated"]["matched"] == (m.group(0) if m else None)
     assert next(r for r in job["results"] if r["name"] == "rig")["pass"] is True
 
 
-def test_score_text_and_regex_safety_limits(inf: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_score_text_and_the_wildcard_rule(inf: Any) -> None:
+    import random
+    import re as _re                # an oracle for patterns this test builds itself; never on the module's side
     import time as _time
 
     def spec(**kw: Any) -> Any:
@@ -1478,82 +1482,145 @@ def test_score_text_and_regex_safety_limits(inf: Any, monkeypatch: pytest.Monkey
     assert inf.score_text(spec(rule="exact", expected="a b"), "a b c") == (False, None)
     assert inf.score_text(spec(rule="contains", accept=["zz", "b c"]), "a b c") == (True, "b c")
     assert inf.score_text(spec(rule="contains", accept=["B"]), "a b c") == (False, None)          # case-sensitive
-    assert inf.score_text(spec(rule="regex", pattern=r"\d{2,3}\s*\+"), "x = 12 + 3") == (True, "12 +")
-    assert inf.score_text(spec(rule="regex", pattern=r"^\d+$"), "x = 12") == (False, None)
-    assert inf.score_text(spec(rule="regex", pattern=r"[Rr]eturn\s+(?:n|m)"), "  return n") == (True, "return n")
 
-    # a pattern that backtracks without end is stopped by the clock and gives no verdict (not a fail)
-    monkeypatch.setattr(inf, "COMPARE_REGEX_TIMEOUT_S", 0.2)
-    evil = spec(rule="regex", pattern=r"(a|aa)+$")
-    t0 = _time.perf_counter()
-    with pytest.raises(inf.PromptError) as err:
-        inf.score_text(evil, "a" * 64 + "b")
-    assert err.value.status == 422 and "did not finish" in str(err.value)
-    assert _time.perf_counter() - t0 < 5.0
+    W = inf.wildcard_search
+    # a literal is found anywhere (the rule is not anchored), case-sensitively
+    assert W("b c", "a b c d") == (2, 5) and W("B", "a b c") is None and W("abc", "ab") is None
+    assert W("a", "") is None and W("a", "a") == (0, 1)
+    # "*": any run of characters, including none and including line breaks
+    assert W("a*c", "xxabcxx") == (2, 5) and W("a*c", "ac") == (0, 2) and W("a*c", "a\n\nc") == (0, 4) and W("a*c", "ca") is None
+    assert W("*", "") == (0, 0) and W("*", "anything") == (0, 0)            # "*" alone matches every answer, the empty one too
+    assert W("***", "abc") == (0, 0) and W("", "abc") == (0, 0) and W("", "") == (0, 0)
+    # a leading or trailing "*" changes nothing about whether it matches (the search is already "anywhere")
+    for pat, text in (("ab", "xxabxx"), ("ab", "xxaxbxx"), ("a?c", "abc"), ("a?c", "ac")):
+        assert (W(pat, text) is None) == (W("*" + pat, text) is None) == (W(pat + "*", text) is None) == (W("*" + pat + "*", text) is None)
+    assert W("return*b", "x\n  return a + b\n") == (4, 16)
+    # "?": exactly one character, any character
+    assert W("a?c", "abc") == (0, 3) and W("a?c", "ac") is None and W("a?c", "a\nc") == (0, 3) and W("a?c", "abbc") is None
+    assert W("?", "") is None and W("?", "x") == (0, 1) and W("???", "ab") is None and W("???", "abcd") == (0, 3)
+    assert W("a?*c", "ac") is None and W("a?*c", "abc") == (0, 3) and W("a*?c", "abbbc") == (0, 5)
+    # everything else is literal: no escapes, classes, groups, anchors or repeats
+    for lit in ("(", ")", "+", "[", "]", "{2}", "\\", ".", "^", "$", "|", "\\d", "[a-z]", "(a|b)+", "a{2,3}", "^a$", "\\*"):
+        if "*" in lit:
+            continue
+        assert W(lit, "<" + lit + ">") == (1, 1 + len(lit)), lit
+    assert W(".", "abc") is None and W("a+", "aaa") is None and W("[ab]", "a") is None and W("^a", "a") is None and W("a|b", "a") is None
+    assert W("f(x) + [1]", "y = f(x) + [1]\n") == (4, 14) and W("\\d", "5") is None
+    # "\" does not escape: "\*" is a backslash followed by any run
+    assert W("\\*z", "a\\bcz") == (1, 5) and W("\\*z", "a*z") is None
+    # a literal "*" or "?" in the answer can only be matched as any character
+    assert W("a?b", "a?b") == (0, 3) and W("a?b", "a*b") == (0, 3)
+    # which match is reported: the one that ends first, and of those the shortest
+    assert W("a*b", "aXaYbZb") == (2, 5) and W("a", "bab a") == (1, 2) and W("a*", "xaaa") == (1, 2) and W("*a", "xaaa") == (1, 2)
 
-    # The bound on compiling does not depend on how the pattern is laid out. In verbose mode a comment or a line
-    # break can stand between a group and its repeat, so a rule that looks for "){n}" is walked around:
-    # (?x)(a{100})#\n{100} is 28 characters and expands to 10^6 items (+274 MB measured); one more level is ~32 GB,
-    # compiled on the HTTP thread. Every case here is refused before regex.compile sees it; none may take time.
-    # (No case is larger than two levels of 100, so this test is safe to run against code without the bound.)
-    compiled: list[str] = []
-    real_compile = inf._regex.compile
-    monkeypatch.setattr(inf._regex, "compile", lambda pat, *a, **k: (compiled.append(pat), real_compile(pat, *a, **k))[1])
+    # against an independent oracle on small random cases (patterns built here from a 3-letter alphabet)
+    rng = random.Random(20261211)
+    for _ in range(4000):
+        pat = "".join(rng.choice("ab*?(") for _ in range(rng.randint(0, 6)))
+        text = "".join(rng.choice("ab(") for _ in range(rng.randint(0, 9)))
+        oracle = _re.compile("".join(".*" if c == "*" else "." if c == "?" else _re.escape(c) for c in pat), _re.DOTALL)
+        got = W(pat, text)
+        assert (got is not None) == (oracle.search(text) is not None), (pat, text, got)
+        if got is not None:
+            assert 0 <= got[0] <= got[1] <= len(text) and oracle.fullmatch(text[got[0]:got[1]]) is not None, (pat, text, got)
+
+    # through the rule: what matched is reported, cut to the answer cap
+    assert inf.score_text(spec(rule="wildcard", pattern="return a ? b"), "  return a + b\n") == (True, "return a + b")
+    assert inf.score_text(spec(rule="wildcard", pattern="return a ? b"), "  return a +  b\n") == (False, None)
+    assert inf.score_text(spec(rule="wildcard", pattern="def *(*):"), "x\ndef add(a, b):\n    pass") == (True, "def add(a, b):")
+    assert inf.score_text(spec(rule="wildcard", pattern="*"), "") == (True, "")
+    long_hit = inf.score_text(spec(rule="wildcard", pattern="a*z"), "a" + "m" * 900 + "z")
+    assert long_hit[0] is True and len(long_hit[1]) == inf.COMPARE_MAX_ANSWER_CHARS
+    with pytest.raises(inf.PromptError) as err:                      # an absurdly long answer: no verdict, not a fail
+        inf.score_text(spec(rule="wildcard", pattern="a"), "b" * (inf.COMPARE_MAX_SCORED_CHARS + 1))
+    assert err.value.status == 422 and "no verdict" in str(err.value)
+    assert inf.score_text(spec(rule="wildcard", pattern="a"), "b" * inf.COMPARE_MAX_SCORED_CHARS) == (False, None)
+
+    # worst cases, at the pattern cap and far past any answer 64 tokens can make: no input makes it slow. A
+    # backtracking matcher needs astronomically many steps for the first two.
+    cap = inf.COMPARE_MAX_WILDCARD_CHARS
+    assert cap == 200
+    hard = [
+        ("*a" * (cap // 2), "a" * 2000),                    # 100 stars, every one with a choice at every character
+        ("*a" * (cap // 2 - 1) + "*b", "a" * 2000),         # ... and it fails only at the very end
+        ("a*" * (cap // 2), "a" * 1999 + "b"),
+        ("?" * cap, "a" * 2000), ("?" * cap, "a" * (cap - 1)),
+        ("*?" * (cap // 2), "ab" * 1000), ("a" * cap, ("a" * 199 + "b") * 10),
+        ("*a?" * (cap // 3) + "*b", "a" * 2000),
+    ]
+    want = [True, False, True, True, False, True, False, False]
     t0 = _time.perf_counter()
-    for bad, why in (
-        ("(?x)(a{100})#\n{100}", "(?"),               # the reviewed bypass: a comment hides the repeat from the group
-        ("(?x)(a{100})#c\n{100}", "(?"),
-        ("(?x)(a{50}) # c\n {50}", "(?"),
-        ("(?x:(a{100})#\n{100})", "(?"),              # scoped verbose flag
-        ("(a{100})(?#c){100}", "(?"),                 # an inline comment between the group and the repeat
-        ("(a{100})(?x)#\n{100}", "(?"),               # the flag turned on mid-pattern
-        ("(?i)return", "(?"), ("(?s:a.b)", "(?"), ("(?P<n>a)", "(?"), ("(?=a)b", "(?"), ("(?<!a)b", "(?"), ("(?>a+)b", "(?"),
-        ("a(?R)?b", "(?"), (r"\(?x", "(?"),            # a test on the text: an escaped paren before ? is refused too
-        # the product of every counted repeat, nested or not, whatever stands between them
-        ("(a{100}){100}", "multiply to 10000"), ("(?:a{100}){11}", "multiply to 1100"), ("(a{100}) {100}", "multiply to 10000"),
-        ("(a{100}){ 100 }", "multiply to 10000"), ("a{100}b{100}", "multiply to 10000"), ("a{,100}b{,100}", "multiply to 10000"),
-        ("(a{100,}){11,}", "multiply to 1100"), ("((a{2,50})*){1,50}", "multiply to 2500"), ("[ab]{40}(?:c|d{30})", "multiply to 1200"),
-        ("a{2}b{2}c{2}d{2}e{2}", "5 counted repeats"), ("((((a{1}){1}){1}){1}){1}", "5 counted repeats"),
-    ):
+    got_hard = [W(pat, text) is not None for pat, text in hard]
+    took = _time.perf_counter() - t0
+    assert got_hard == want
+    assert took < 0.5, f"{len(hard)} worst-case searches took {took:.3f} s"
+    print(f"wildcard worst cases: {len(hard)} searches in {took * 1000:.1f} ms")
+    t0 = _time.perf_counter()
+    assert inf.score_text(spec(rule="wildcard", pattern="*a" * 99 + "*b"), "a" * inf.COMPARE_MAX_SCORED_CHARS) == (False, None)
+    assert _time.perf_counter() - t0 < 0.5
+
+    # validation: every string up to the cap is a pattern; nothing else is
+    assert spec(rule="wildcard", pattern="x" * cap).pattern == "x" * cap
+    assert spec(rule="wildcard", pattern="(((a)+)+)+ {999}{999} (?x) [z-a] \\").rule == "wildcard"    # plain characters here
+    for bad, why in (("x" * (cap + 1), "limit is 200"), ("", "non-empty"), (None, "non-empty"), (5, "non-empty"), (["a"], "non-empty"), (True, "non-empty")):
         with pytest.raises(inf.PromptError) as err:
-            spec(rule="regex", pattern=bad)
+            spec(rule="wildcard", pattern=bad)
         assert err.value.status == 400 and why in str(err.value), (bad, str(err.value))
-    assert compiled == [], f"refused patterns reached regex.compile: {compiled}"
-    assert _time.perf_counter() - t0 < 1.0
-    # at the limits it is accepted, compiles at once and still scores
-    t0 = _time.perf_counter()
-    assert spec(rule="regex", pattern="a{100}[bc]{1,10}" + "d" * 184).pattern.startswith("a{100}")
-    for ok in ("((a{10}){10}){10}", "(?:(?:a{10}){10}){10}", "(((a{5}){5}){5}){8}", "a{4}b{4}c{4}d{4}", "(?:ab){3}", "a{0}b{0,}", "x{}y{,}"):
-        assert spec(rule="regex", pattern=ok).pattern == ok
-    assert _time.perf_counter() - t0 < 2.0
-    assert inf.score_text(spec(rule="regex", pattern="(?:ab){3}"), "xabababx") == (True, "ababab")
-    assert (inf.COMPARE_MAX_REGEX_REPEAT, inf.COMPARE_MAX_REGEX_REPEATS, inf.COMPARE_MAX_REGEX_EXPANSION) == (100, 4, 1000)
-
-    # patterns refused before anything is compiled or locked, each quickly
-    t0 = _time.perf_counter()
-    for bad, why in (
-        ("a" * 201, "characters"),                     # too long
-        ("((a{99}){99}){99}", "multiply to 970299"),   # nested counted repeats multiply when compiled
-        ("((a{10}){10}){11}", "multiply to 1100"),
-        ("a{101}", "larger than"), ("a{2,5000}", "larger than"), ("a{99999999999}", "larger than"),
-        ("(unclosed", "does not compile"), ("a**", "does not compile"), ("[z-a]", "does not compile"),
-        ("", "non-empty"),
-    ):
+    # the regex rule is gone: refused by name, with what to use instead, whatever comes with it
+    for extra in ({"pattern": "abc"}, {"pattern": "(" * 22 + "a" + ")+" * 22}, {}):
         with pytest.raises(inf.PromptError) as err:
-            spec(rule="regex", pattern=bad)
-        assert err.value.status == 400 and why in str(err.value), (bad, str(err.value))
-    for not_str in (5, ["a"], {"a": 1}, True):
-        with pytest.raises(inf.PromptError) as err:
-            spec(rule="regex", pattern=not_str)
-        assert err.value.status == 400
-    assert _time.perf_counter() - t0 < 2.0
+            spec(rule="regex", **extra)
+        assert err.value.status == 400 and "'regex' is not supported" in str(err.value) and "wildcard" in str(err.value)
+    assert inf.COMPARE_RULES == ("exact", "contains", "wildcard")
 
-    # without the 'regex' package the rule is refused, never run on the standard library's matcher
-    monkeypatch.setattr(inf, "_regex", None)
-    with pytest.raises(inf.PromptError) as err:
-        spec(rule="regex", pattern="abc")
-    assert err.value.status == 501 and "regex" in str(err.value)
-    assert spec(rule="exact", expected="abc").rule == "exact"            # the other rules do not need it
+
+def test_no_request_pattern_is_ever_compiled_as_a_regular_expression(inf: Any) -> None:
+    """inference.py has no regular-expression engine at all: not imported, not reachable. A pattern from a request
+    cannot be compiled by a module that is not there (compiling one cost seconds and gigabytes: nested groups with
+    '+' are exponential in regex.compile, with no counted repeat and no inline flag in the pattern)."""
+    import ast
+
+    tree = ast.parse(INFERENCE_PY.read_text(encoding="utf-8"))
+    banned = {"re", "regex", "fnmatch", "glob", "sre_compile", "sre_parse", "_sre"}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported.add((node.module or "").split(".")[0])
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name):            # a bare eval / exec / compile / __import__ (model.eval() is a method)
+                assert fn.id not in ("__import__", "eval", "exec", "compile"), f"{fn.id}() at line {node.lineno}"
+            elif isinstance(fn, ast.Attribute):
+                assert fn.attr not in ("import_module", "compile", "fullmatch", "finditer"), f".{fn.attr}() at line {node.lineno}"
+    assert not (imported & banned), f"inference.py imports {sorted(imported & banned)}"
+    for name in ("re", "regex", "_regex", "fnmatch", "check_regex", "COMPARE_REGEX_TIMEOUT_S", "COMPARE_MAX_REGEX_CHARS"):
+        assert not hasattr(inf, name), name
+    # scoring a wildcard answer with every regular-expression entry point booby-trapped: none is called
+    import re as _re
+    import fnmatch as _fn
+
+    def trap(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("a regular expression was compiled while scoring")
+
+    saved = [(_re, "compile", _re.compile), (_re, "_compile", _re._compile), (_fn, "translate", _fn.translate)]
+    try:
+        import regex as _rx
+        saved.append((_rx, "compile", _rx.compile))
+    except ImportError:
+        pass
+    try:
+        for mod, attr, _ in saved:
+            setattr(mod, attr, trap)
+        sp = inf.parse_compare({"mode": "generate", "text": "x", "rule": "wildcard", "pattern": "((a)+)+ *b?"})
+        assert inf.score_text(sp, "((a)+)+ xxbz") == (True, "((a)+)+ xxbz")
+        assert sp.public()["pattern"] == "((a)+)+ *b?" and "wildcard pattern" in sp.rule_text()
+        with pytest.raises(inf.PromptError):
+            inf.parse_compare({"mode": "generate", "text": "x", "rule": "regex", "pattern": "((a)+)+"})
+    finally:
+        for mod, attr, real in saved:
+            setattr(mod, attr, real)
 
 
 CMP_BAD = [
@@ -1591,9 +1658,14 @@ CMP_BAD = [
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": "a"}, 400, "accept"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": ["a", ""]}, 400, "accept"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": ["a"] * 17}, 400, "accept"),
-    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "(a{50}){50}"}, 400, "multiply to 2500"),
-    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "(?x)(a{100})#\n{100}"}, 400, "(?"),
-    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "x" * 201}, 400, "limit"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "abc"}, 400, "'regex' is not supported"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "(" * 22 + "a" + ")+" * 22}, 400, "'regex' is not supported"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "wildcard"}, 400, "non-empty"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "wildcard", "pattern": ""}, 400, "non-empty"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "wildcard", "pattern": ["a"]}, 400, "non-empty"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "wildcard", "pattern": "x" * 201}, 400, "limit"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "wildcard", "pattern": "a", "expected": "a"}, 400, "does not apply"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "pattern": "a"}, 400, "does not apply"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "max_new_tokens": 0}, 400, "max_new_tokens"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "max_new_tokens": 65}, 400, "max_new_tokens"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "max_new_tokens": "8"}, 400, "integer"),
@@ -1634,8 +1706,9 @@ def test_compare_requests_are_validated_before_any_lock(inf: Any, ckpts: dict[st
     assert status == 404 and "nothing to compare" in json.loads(out)["error"]
     # the limits the page reads
     lim = eng.status()["limits"]["compare"]
-    assert lim["max_new_tokens"] == 64 and lim["default_max_new_tokens"] == 32 and lim["max_regex_chars"] == 200
-    assert lim["rules"] == ["exact", "contains", "regex"] and lim["code_execution"] is False and lim["regex_available"] is True
+    assert lim["max_new_tokens"] == 64 and lim["default_max_new_tokens"] == 32 and lim["max_wildcard_chars"] == 200
+    assert lim["rules"] == ["exact", "contains", "wildcard"] and lim["code_execution"] is False and lim["regex"] is False
+    assert not [k for k in lim if "regex" in k and k != "regex"], "no regex limit is left in the status"
 
 
 def test_compare_checkpoint_errors_are_per_checkpoint(inf: Any, ckpts: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
@@ -1857,7 +1930,7 @@ def test_compare_routes_on_the_real_server(live_server: tuple[Any, str]) -> None
     srv_mod, base = live_server
     good = {"Content-Type": "application/json", "X-Orrery-Token": srv_mod.CSRF_TOKEN}
     assert json.loads(_http(base + "/api/prompt/compare/status")[2]) == {"schema": "orrery-prompt-compare-v1", "job": None}
-    payload = json.dumps({"mode": "generate", "text": PROMPT, "rule": "regex", "pattern": r"t\d+", "max_new_tokens": 3}).encode()
+    payload = json.dumps({"mode": "generate", "text": PROMPT, "rule": "wildcard", "pattern": "t?*", "max_new_tokens": 3}).encode()
     # starting and cancelling are POSTs behind the page's CSRF token
     assert _http(base + "/api/prompt/compare", data=payload, headers={"Content-Type": "application/json"})[0] == 403
     assert _http(base + "/api/prompt/compare/cancel", data=b"", headers={"X-Orrery-Token": "wrong"})[0] == 403

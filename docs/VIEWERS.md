@@ -810,40 +810,33 @@ no verdict and its row shows the reason (the count depends on each checkpoint's 
 - **Generated answer.** Every checkpoint continues the prompt **greedy** (temperature 0, no sampling,
   the same `generate` as a run) for at most the chosen number of tokens (default 32, cap 64), and the
   answer is scored as text by one rule: *exact match* after trimming whitespace at both ends; *contains
-  any of* a list of accepted strings (one per line, case-sensitive, at most 16); or a *regex* searched
-  anywhere in the answer.
+  any of* a list of accepted strings (one per line, case-sensitive, at most 16); or a *wildcard
+  pattern* found anywhere in the answer (below).
 
 **Generated code is never executed.** Scoring by running the answer against tests is not supported:
 there is no sandbox on this machine, and running model output as Python without one is unsafe. The form
 says so, the status route reports `limits.compare.code_execution: false`, and no rule name exists for it.
 
-**Regex safety.** The pattern is compiled and searched with the third-party `regex` module (a
-dependency of transformers), whose matcher takes a timeout: one second per answer. A search that runs
-out of time gives that checkpoint *no verdict* (an error row), never a fail. The standard library's
-`re` cannot be interrupted, so it is not used; without `regex` the rule is refused with 501 and nothing
-falls back.
+**The wildcard rule.** A pattern of at most 200 characters in which `*` matches any run of characters
+(including none, and including line breaks), `?` matches exactly one character, and every other
+character matches itself, case-sensitively. There is nothing else: no escapes, classes, groups, anchors
+or repeats, so `( ) + [ ] \\ . ^ $` are ordinary characters, and a literal `*` or `?` cannot be asked
+for (`?` matches one, as it matches any character). The pattern passes when it matches **anywhere in the
+answer**: it is not anchored to the start or the end, as if it were written `*pattern*`, and the form
+says so. `return a ? b` passes on `  return a + b⏎`; `def *(*):` passes on any answer with such a line;
+`*` alone passes on every answer, the empty one included. The result's `matched` is the stretch that
+matched: the match that ends first, and of those the shortest.
 
-The timeout bounds matching only. Compiling is bounded separately, before `regex` sees the pattern,
-because `regex` expands counted repeats when it compiles and nested ones multiply: three nested `{999}`
-exhaust memory, and that happens on the HTTP thread. The bound is deliberately cruder than the regex
-grammar so that no way of writing the pattern gets around it (an earlier rule that looked for a repeat
-right after a group was walked around in verbose mode, where a comment can stand between the two:
-`(?x)(a{100})#⏎{100}`, 28 characters, a million items). A pattern is refused with 400 when
+It is matched by a loop in `inference.py` (`wildcard_search`) that tracks which pattern positions are
+reachable after each character: at most two passes over the answer, O(answer length × pattern length)
+in the worst case, no backtracking and nothing compiled. 100 stars against 2,000 characters take about
+a millisecond. An answer over 65,536 characters (64 tokens never come near it) gets no verdict.
 
-- it is longer than 200 characters;
-- it contains `(?` other than the plain non-capturing group `(?:`. That rules out every inline flag
-  (`(?x)`, `(?i)`, `(?s:…)`), named groups, lookarounds, `(?#…)` comments, conditionals and recursion.
-  It is a test on the text, so an escaped `\(?` or a `(?` inside a character class is refused too
-  (write `\({0,1}`, or `[(]?`);
-- it has more than 4 counted repeats (`{n}`, `{n,}`, `{,m}`, `{n,m}`), or one larger than 100;
-- the product of all its counted repeats is over 1000, taking the larger number of `{n,m}` and n for
-  `{n,}`. The product is taken over the whole pattern as if every repeat were nested in every other, so
-  it bounds the expansion whatever the nesting is; the price is that `a{100}b{100}` is refused although
-  it is harmless.
-
-`*`, `+` and `?` are not limited (they are not expanded); for case-insensitive matching write the
-class (`[Rr]eturn`). The limits are in `limits.compare` (`max_regex_chars`, `max_regex_repeat`,
-`max_regex_repeats`, `max_regex_expansion`, `regex_timeout_s`).
+**Regular expressions are not offered.** Compiling a pattern from a request can take unbounded time and
+memory before any matching timeout applies (nested groups with `+` cost gigabytes in the compiler), and
+this server shares a PC with a training run; two rounds of rules on the pattern text did not close that.
+`inference.py` imports no regular-expression module, a test checks it, and `rule: "regex"` is a 400 that
+names the wildcard rule.
 
 **One model at a time.** The comparison runs on one worker thread that holds the same lock as a normal
 run for its whole length, so the two never overlap: a run during a comparison, or a comparison during a
@@ -918,12 +911,12 @@ checkpoint costs no load when it is the one already in memory.
 
 | Route | Returns |
 |---|---|
-| `POST /api/prompt/compare` | Starts a comparison; with `X-Orrery-Token`. Body: `mode` (`"probe"` or `"generate"`), optional `checkpoints` (a list of export names; left out: all), and for a probe exactly one of `text` (the prefix) and `prefix_ids` (1 to 512 token ids) plus exactly one of `target` (text, at most 512 characters) and `target_id`; for a generated answer `text`, `rule` (`"exact"`, `"contains"`, `"regex"`) with `expected`, `accept` (1 to 16 strings) or `pattern` (at most 200 characters), and optional `max_new_tokens` (1 to 64, default 32). `source_text` and `source_pos` are optional notes for a `prefix_ids` probe (the prompt text and position it came from); they are echoed and not scored. A field of the other mode, or `temperature` / `top_p` / `seed`, is a 400: comparisons are greedy. Everything is validated before any lock is taken. Answers **202** with the job (below). 400 bad body or field, 403 no token, 404 unknown checkpoint or no export, 409 a run or comparison in progress, 413 prompt too large, 501 regex rule without the `regex` package |
+| `POST /api/prompt/compare` | Starts a comparison; with `X-Orrery-Token`. Body: `mode` (`"probe"` or `"generate"`), optional `checkpoints` (a list of export names; left out: all), and for a probe exactly one of `text` (the prefix) and `prefix_ids` (1 to 512 token ids) plus exactly one of `target` (text, at most 512 characters) and `target_id`; for a generated answer `text`, `rule` (`"exact"`, `"contains"`, `"wildcard"`) with `expected`, `accept` (1 to 16 strings) or `pattern` (a wildcard pattern of at most 200 characters; `"regex"` is refused with 400), and optional `max_new_tokens` (1 to 64, default 32). `source_text` and `source_pos` are optional notes for a `prefix_ids` probe (the prompt text and position it came from); they are echoed and not scored. A field of the other mode, or `temperature` / `top_p` / `seed`, is a 400: comparisons are greedy. Everything is validated before any lock is taken. Answers **202** with the job (below). 400 bad body or field, 403 no token, 404 unknown checkpoint or no export, 409 a run or comparison in progress, 413 prompt too large |
 | `GET /api/prompt/compare/status` | `{schema: "orrery-prompt-compare-v1", job}`; `job` is null before the first comparison, else `{job_id, state: "running" \| "done" \| "cancelled" \| "error", utc, spec, rule_text, precision, total, finished, cached, cancel_requested, current: {index, name, phase: "load" \| "tokenize" \| "probe" \| "generate" \| "score", generated, max_new_tokens} \| null, error, elapsed_s, results}`. `results` is in training order, one per checkpoint: `{name, snapshot_id, global_tokens, step, val_loss, state: "pending" \| "running" \| "done" \| "error" \| "skipped", cached, pass: true \| false \| null, error, timing: {load_s, tokenize_s, forward_s, lens_s \| generate_s, tokens_per_s, score_s; total_s, threads, device, precision}}` plus `probe: {prompt_tokens, prompt_tokens_full, truncated, target: {id, text, n_tokens, first_token_only}, rank (0 = first), p, ties (other tokens at exactly the target's probability), competitor: {id, text, p}, top: [{id, text, p, target}] × 5, streams: [{stream, after_layer, finite, rank, p, top_id, top_text, top_p}] × 21 (rank, p and top are null when `finite` is false), first_lead_stream, stable_lead_stream, nonfinite_streams, lens_matches_output (null when the last stream is not finite)}` or `generated: {prompt_tokens, prompt_tokens_full, truncated, text, n_tokens, stop_reason, stop_token_included, decoding: "greedy", decode, decode_reason, matched}`. `truncated` is always false (a prompt over the window is an error of that checkpoint). Results appear as each checkpoint finishes |
 | `POST /api/prompt/compare/cancel` | Asks the running comparison to stop (with `X-Orrery-Token`; no body). Returns the job; a no-op when none is running |
 
 `GET /api/prompt/status` also carries `compare: {job_id, state}` (null before the first comparison) and
-`limits.compare` (the caps above, `regex_available`, `code_execution: false`); while a comparison runs,
+`limits.compare` (the caps above, `max_wildcard_chars`, `regex: false`, `code_execution: false`); while a comparison runs,
 `busy` is true and `progress.phase` is `"compare"`. For scripted captures `window.__orreryPrompt.compare`
 has `open`, `setForm({mode, target, rule, answer, max_new_tokens})`, `setSubset(names | null)`,
 `useSelected`, `start`, `cancel`, `poll`, `openResult(name)` and `state`.
@@ -1480,5 +1473,5 @@ port, and runs `node --test` on `prompt_mode.test.mjs`, `prompt_mode_page.test.m
 `prompt_mode_compare.test.mjs`. For Compare checkpoints it writes five tiny random checkpoints (three
 seeds, one rigged to pass, one without a receipt) and checks the probe against `trace` and the logit
 lens, ties and non-finite lens streams, the training order, that no model is alive when the next is
-loaded, each scoring rule, the regex limits (with the verbose-mode bypass and its variants) and timeout, the 400s with the run lock held, per-checkpoint errors, cancel, the cache, and the
+loaded, each scoring rule, the wildcard matcher (its semantics, an independent oracle on random cases, worst-case time, and that no regular-expression module is imported or called), the 400s with the run lock held, per-checkpoint errors, cancel, the cache, and the
 lock against a normal run. No test loads a real checkpoint. None of them uses the network.

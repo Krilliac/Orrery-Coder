@@ -161,20 +161,18 @@ test('table rows: probe numbers, a greedy answer, an error', () => {
   assert.equal(g.sub, '11 tokens, stopped by max_new_tokens, matched “return a + b” · 7.6 s (load 7.1 s, generate 2.00 s)');
   assert.match(g.timing, /generate 2\.00 s/);
   assert.equal(P.compareRow(result('a', 'pending', { state: 'done', pass: false, generated: genBody('') }), 0, s).detail, '(no output)');
-  // a typed target of several tokens, a truncated prefix and a lens that rounds differently are all said
+  // a typed target of several tokens and a lens that rounds differently are both said
   const odd = result('a', 'fail');
-  Object.assign(odd.probe, { truncated: true, lens_matches_output: false, target: { id: 9, text: '·a', n_tokens: 3, first_token_only: true } });
-  Object.assign(odd.probe, { prompt_tokens: 512, prompt_tokens_full: 600 });
+  Object.assign(odd.probe, { lens_matches_output: false, target: { id: 9, text: '·a', n_tokens: 3, first_token_only: true } });
   const oddRow = P.compareRow(odd, 0, s);
   // ... as text of the row (notes), not in the tooltip
   assert.deepEqual(oddRow.notes, [
     'The typed target is 3 tokens here: only its first, “·a”, is scored.',
-    'The prefix was cut to 512 of 600 tokens.',
     'The logit lens of the last layer and the model output disagree on the rank (rounding).',
   ]);
   assert.doesNotMatch(oddRow.full, /tokens|cut|disagree/);
-  const cutGen = P.compareRow(result('a', 'pending', { state: 'done', pass: false, generated: { ...genBody('x'), truncated: true, prompt_tokens: 512, prompt_tokens_full: 700 } }), 0, s);
-  assert.deepEqual(cutGen.notes, ['The prompt was cut to 512 of 700 tokens.']);
+  // a prompt over the token window never reaches a row as a cut result: the server makes it an error of the checkpoint
+  assert.doesNotMatch(fs.readFileSync(SRC, 'utf8').match(/export function compareRow[\s\S]*?\r?\n}\r?\n/)[0], /truncated/);
   // a target that ties the most likely token passes by the rule, and the row says it is a tie
   const tie = result('b', 'pass');
   tie.probe.ties = 2;
@@ -219,15 +217,20 @@ test('the request is built from the form, or says what is missing', () => {
     { body: { mode: 'generate', text: ctx.text, rule: 'exact', max_new_tokens: 8, expected: ' a + b' } });
   assert.deepEqual(P.compareRequest({ mode: 'generate', rule: 'contains', answer: 'a + b\r\n\n  \nb + a', max_new_tokens: 999 }, ctx),
     { body: { mode: 'generate', text: ctx.text, rule: 'contains', max_new_tokens: 64, accept: ['a + b', 'b + a'] } });
-  assert.deepEqual(P.compareRequest({ mode: 'generate', rule: 'regex', answer: 'a\\s*\\+\\s*b' }, ctx),
-    { body: { mode: 'generate', text: ctx.text, rule: 'regex', max_new_tokens: 32, pattern: 'a\\s*\\+\\s*b' } });
+  // a wildcard pattern goes out as typed: nothing in it is escaped, trimmed or interpreted by the page
+  assert.deepEqual(P.compareRequest({ mode: 'generate', rule: 'wildcard', answer: ' return a ? b* (x+[1]) ' }, ctx),
+    { body: { mode: 'generate', text: ctx.text, rule: 'wildcard', max_new_tokens: 32, pattern: ' return a ? b* (x+[1]) ' } });
+  // the regex rule does not exist any more: a form value left over from before falls back to the default rule
+  assert.equal(P.normalizeCompare({ mode: 'generate', rule: 'regex', answer: 'a+' }).rule, P.CMP_DEFAULTS.rule);
+  assert.deepEqual(P.CMP_RULES.map((r) => r[0]), ['contains', 'exact', 'wildcard']);
+  assert.doesNotMatch(JSON.stringify(P.CMP_RULES) + JSON.stringify(P.CMP_LIMITS), /regex/i);
   for (const [form, why] of [
     [{ mode: 'generate', rule: 'exact', answer: ' ' }, /expected answer/],
     [{ mode: 'generate', rule: 'contains', answer: '\n \n' }, /at least one/],
     [{ mode: 'generate', rule: 'contains', answer: Array.from({ length: 17 }, (_, i) => `s${i}`).join('\n') }, /At most 16/],
     [{ mode: 'generate', rule: 'contains', answer: 'x'.repeat(513) }, /longer than 512/],
-    [{ mode: 'generate', rule: 'regex', answer: '' }, /regex/],
-    [{ mode: 'generate', rule: 'regex', answer: 'x'.repeat(201) }, /longer than 200/],
+    [{ mode: 'generate', rule: 'wildcard', answer: '' }, /wildcard pattern/],
+    [{ mode: 'generate', rule: 'wildcard', answer: 'x'.repeat(201) }, /longer than 200/],
     [{ mode: 'generate', rule: 'exact', answer: 'x'.repeat(513) }, /longer than 512/],
   ]) assert.match(P.compareRequest(form, ctx).error, why);
   assert.match(P.compareRequest({ mode: 'generate', rule: 'exact', answer: 'x' }, { ...ctx, text: '' }).error, /prompt/);
@@ -581,7 +584,7 @@ test('the Compare checkpoints button sits beside Run and opens the scoring form'
   modes[1].click();
   assert.equal(byId('pm-cmp-probe').style.display, 'none');
   assert.equal(byId('pm-cmp-gen').style.display, '');
-  assert.deepEqual(byId('pm-cmp-rule').options.map((o) => o.attrs.value), ['contains', 'exact', 'regex']);
+  assert.deepEqual(byId('pm-cmp-rule').options.map((o) => o.attrs.value), ['contains', 'exact', 'wildcard']);
   // honesty: greedy is said, and code-test scoring is said not to exist
   assert.match(byId('pm-cmp-gen').textContent, /greedy \(temperature 0, no sampling\)/);
   assert.match(byId('pm-cmp-nocode').textContent, /not supported yet/);
@@ -735,15 +738,22 @@ test('clicking a result runs that checkpoint in prompt mode with the same prompt
 });
 
 test('a generated-answer comparison: the answers are labelled greedy and a click re-runs greedy with the same cap', async () => {
-  pp.compare.setForm({ mode: 'generate', rule: 'regex', answer: 'o0\\s+o1', max_new_tokens: 2 });
+  pp.compare.setForm({ mode: 'generate', rule: 'wildcard', answer: 'o0?o1*', max_new_tokens: 2 });
   pp.compare.setSubset(['a', 'c', 'd']);
   assert.match(byId('pm-cmp-ckfold').textContent, /^Checkpoints: 3 of 4, oldest first/);
+  // the form says what the pattern language is and how it is matched, and that there is no regex
+  const help = byId('pm-cmp-gen').textContent;
+  assert.match(help, /Pass: the pattern matches anywhere in the answer \(it is not anchored to its start or end\)/);
+  assert.match(help, /\* is any run of characters, also none and also line breaks; \? is exactly one character; every other character is literal and case-sensitive, with no escapes/);
+  assert.match(help, /At most 200 characters\. Regular expressions are not offered\./);
+  assert.equal(byId('pm-cmp-answer').placeholder, 'a pattern, e.g. return a ? b*');
+  assert.deepEqual(byId('pm-cmp-rule').options.map((o) => o.textContent), ['contains any of', 'exact match (trimmed)', 'wildcard pattern (* and ?)']);
   await pp.compare.start();
   await flush();
-  assert.deepEqual(posts('compare').pop(), { mode: 'generate', text: PROMPT, rule: 'regex', max_new_tokens: 2, pattern: 'o0\\s+o1', checkpoints: ['a', 'c', 'd'] });
+  assert.deepEqual(posts('compare').pop(), { mode: 'generate', text: PROMPT, rule: 'wildcard', max_new_tokens: 2, pattern: 'o0?o1*', checkpoints: ['a', 'c', 'd'] });
   const spec = server.job.spec;
   const done = (name, pass, text) => result(name, 'pending', { state: 'done', pass, generated: genBody(text, pass ? text : null), timing: { ...TIMING, forward_s: undefined, generate_s: 0.12, tokens_per_s: 16 } });
-  server.next.push({ ...makeJob(spec, { a: 'pending' }), state: 'done', total: 3, finished: 3, rule_text: 'generated answer (greedy, at most 2 tokens, compared as text, never executed): pass when it matches the regex anywhere in it', results: [done('a', false, 'x y'), done('c', true, 'o0 o1'), done('d', true, 'o0 o1')] });
+  server.next.push({ ...makeJob(spec, { a: 'pending' }), state: 'done', total: 3, finished: 3, rule_text: 'generated answer (greedy, at most 2 tokens, compared as text, never executed): pass when it contains a match of the wildcard pattern anywhere in it (* any run of characters, ? one character, everything else literal, case-sensitive)', results: [done('a', false, 'x y'), done('c', true, 'o0 o1'), done('d', true, 'o0 o1')] });
   await tick();
   assert.deepEqual(byId('pm-cmp-table').querySelectorAll('th').map((th) => th.textContent), ['Checkpoint', 'Tokens', 'Result', 'Answer (greedy)', '']);
   assert.deepEqual(rows().map(cells), [
@@ -752,7 +762,7 @@ test('a generated-answer comparison: the answers are labelled greedy and a click
     ['d', '4.0M', '● PASS', '“o0 o1”', ''],
   ]);
   assert.match(byId('pm-cmp-ruletext').textContent, /greedy, at most 2 tokens, compared as text, never executed/);
-  assert.match(byId('pm-cmp-ruletext').textContent, /Regex: o0\\s\+o1/);
+  assert.match(byId('pm-cmp-ruletext').textContent, /Pattern: “o0\?o1\*”\./);
   assert.equal(byId('pm-cmp-summary').textContent, 'First observed pass between 1.0M and 3.0M tokens (fails at a, passes at c). Resolution is limited to the saved checkpoints.');
   const pair = byId('pm-cmp-pair');
   assert.match(pair.children[0].textContent, /^a · 1\.0M tokens · FAIL, the last before · greedyx y$/);

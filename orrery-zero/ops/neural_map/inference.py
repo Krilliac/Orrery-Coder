@@ -41,8 +41,9 @@ Compare checkpoints (``/api/prompt/compare``): the same prompt and one scoring r
 checkpoints in training order (``global_tokens``), one after the other, so the page can show at which saved
 checkpoint the model first gets the prompt right. Two scoring modes: a teacher-forced next-token ``probe`` (rank and
 probability of a target token after the prefix, at the final layer and in the logit lens of every stream) and a
-greedy ``generate`` scored by exact match, "contains any of" or a regex. Generated text is only ever compared as
-text; it is never executed. The job runs on one worker thread that holds the run lock from start to finish, so a
+greedy ``generate`` scored by exact match, "contains any of" or a wildcard pattern (``*`` and ``?``, matched by a
+small loop in this file: no pattern a request sends is ever compiled as a regular expression). Generated text is
+only ever compared as text; it is never executed. The job runs on one worker thread that holds the run lock from start to finish, so a
 comparison and a normal run never overlap, and it loads one model at a time: ``_ensure_loaded`` drops the model in
 memory before it reads the next. Results are cached in memory per (checkpoint file, precision, scoring spec).
 """
@@ -55,7 +56,6 @@ import inspect
 import json
 import math
 import os
-import re
 import secrets
 import sys
 import threading
@@ -73,11 +73,6 @@ os.environ["HIP_VISIBLE_DEVICES"] = "-1"
 
 import numpy as np
 import torch
-
-try:  # third-party, a dependency of transformers. Its matcher takes a timeout; the standard library's re has none.
-    import regex as _regex
-except Exception:  # pragma: no cover - regex scoring is then refused (501); every other rule works
-    _regex = None  # type: ignore[assignment]
 
 MAX_PROMPT_TOKENS = 512
 MAX_PROMPT_CHARS = 32768
@@ -102,17 +97,14 @@ DEFAULT_PRECISION = "bf16"
 # Compare checkpoints
 COMPARE_SCHEMA = "orrery-prompt-compare-v1"
 COMPARE_MODES = ("probe", "generate")
-COMPARE_RULES = ("exact", "contains", "regex")
+COMPARE_RULES = ("exact", "contains", "wildcard")
 COMPARE_DEFAULT_NEW_TOKENS = 32   # output tokens per checkpoint when a generated-answer request does not say
 COMPARE_MAX_NEW_TOKENS = 64       # hard cap per checkpoint (a comparison repeats the generation for every checkpoint)
 COMPARE_MAX_CHECKPOINTS = 64
 COMPARE_MAX_ACCEPT = 16           # accepted strings of the "contains" rule
 COMPARE_MAX_ANSWER_CHARS = 512    # an expected answer, an accepted string or a typed probe target
-COMPARE_MAX_REGEX_CHARS = 200
-COMPARE_MAX_REGEX_REPEAT = 100    # largest number allowed in one counted repeat {n,m}
-COMPARE_MAX_REGEX_REPEATS = 4     # counted repeats in one pattern
-COMPARE_MAX_REGEX_EXPANSION = 1000  # largest product of the counted repeats of one pattern (as if all were nested)
-COMPARE_REGEX_TIMEOUT_S = 1.0     # wall-clock limit of one regex search over one generated answer
+COMPARE_MAX_WILDCARD_CHARS = 200  # a wildcard pattern
+COMPARE_MAX_SCORED_CHARS = 65536  # an answer longer than this gets no wildcard verdict (64 tokens never come near it)
 COMPARE_CACHE_ENTRIES = 256       # finished per-checkpoint results kept in memory (least recently used go first)
 MAX_TOKEN_ID = 2 ** 31 - 1
 
@@ -584,87 +576,92 @@ def first_top1(final_rank: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 # --------------------------------------------------------------------------------------------------------------
 # Compare checkpoints (pure: request -> spec, text -> verdict, model + ids -> probe)
 # --------------------------------------------------------------------------------------------------------------
-# A counted repeat {n}, {n,}, {,m} or {n,m}, wherever it stands and with or without blanks: read from the raw pattern
-# text by one fixed, linear standard-library pattern. Nothing here depends on how the pattern is laid out.
-_COUNTED_REPEAT = re.compile(r"\{\s*(\d*)\s*(?:,\s*(\d*)\s*)?\}")
+def wildcard_search(pattern: str, text: str) -> tuple[int, int] | None:
+    """Find ``pattern`` anywhere in ``text``. Returns ``(start, end)`` of a match (``text[start:end]``) or None.
 
+    The whole pattern language: ``*`` matches any run of characters, including none and including line breaks;
+    ``?`` matches exactly one character; every other character matches itself, case-sensitively. There are no
+    escapes, no classes and no anchors, so ``( + [ \\ . ^ $`` are ordinary characters and a literal ``*`` or ``?``
+    cannot be asked for (``?`` matches one, like any character). The match is not anchored: the pattern may match
+    any stretch of the text, as if it were written ``*pattern*``. An empty pattern matches at (0, 0).
 
-def check_regex(pattern: Any) -> Any:
-    """Validate and compile the pattern of the "regex" scoring rule. Returns the compiled ``regex`` pattern.
-
-    Choice made here: the third-party ``regex`` module with its ``timeout`` argument, not the standard library's
-    ``re`` (which cannot be interrupted, so one pattern with catastrophic backtracking would hold the run lock for
-    good). ``regex`` is a dependency of transformers, so it is present wherever a checkpoint can be loaded; without
-    it the rule is refused (501) and nothing falls back to ``re``. The timeout bounds matching.
-
-    Compiling is bounded separately and before ``regex`` sees the pattern, because ``regex`` expands counted
-    repeats when it compiles and nested ones multiply (three nested ``{999}`` run out of memory), on the HTTP
-    thread. The bound is deliberately cruder than the grammar, so that no layout of the pattern gets around it:
-
-    - at most ``COMPARE_MAX_REGEX_CHARS`` characters;
-    - no ``(?`` other than the plain non-capturing group ``(?:``. That refuses every inline flag (``(?x)`` verbose
-      mode, where a comment or a line break can stand between a group and its repeat; ``(?i)``, ``(?s:...)``),
-      named groups, lookarounds, comments ``(?#...)``, conditionals and recursion. It is a test on the text, so an
-      escaped ``\\(?`` or a ``(?`` inside a character class is refused too;
-    - at most ``COMPARE_MAX_REGEX_REPEATS`` counted repeats, each at most ``COMPARE_MAX_REGEX_REPEAT``, and the
-      product of all of them (the larger number of ``{n,m}``; ``{n,}`` counts as n) at most
-      ``COMPARE_MAX_REGEX_EXPANSION``. The product is taken over the whole pattern as if every repeat were nested
-      in every other, so it is an upper bound on the expansion whatever the nesting really is.
-
-    ``*``, ``+`` and ``?`` are not limited: they are not expanded.
+    Nothing is compiled: no ``re``, no ``regex``, no ``fnmatch``. It is a position-set simulation (which pattern
+    positions can be reached after each character), held as the bits of one integer: one pass over the text for
+    the end of the earliest-ending match and one pass back for the start of the shortest match that ends there.
+    Cost: at most ``2 * len(text)`` steps, each a few operations on integers of ``len(pattern) + 1`` bits, so
+    O(len(text) * len(pattern)) bit operations in the worst case and no backtracking for any input. Pure: no
+    allocation beyond one small table per distinct pattern character.
     """
+    stars = False
+    pat: list[str] = []
+    for ch in pattern:                      # "**" means what "*" means; without doubles one closure step is enough
+        if ch == "*" and stars:
+            continue
+        stars = ch == "*"
+        pat.append(ch)
+
+    def first_end(seq: list[str], chars: str, anchored: bool) -> int | None:
+        """Number of characters of ``chars`` read when ``seq`` first matches a stretch ending there; the stretch
+        starts anywhere, or at 0 when ``anchored``."""
+        m = len(seq)
+        star = any_one = 0
+        table: dict[str, int] = {}
+        for k, ch in enumerate(seq):
+            if ch == "*":
+                star |= 1 << k
+            elif ch == "?":
+                any_one |= 1 << k
+            else:
+                table[ch] = table.get(ch, 0) | (1 << k)
+        accept = 1 << m
+        state = 1                           # bit k: seq[:k] has been matched by the characters read so far
+        state |= (state & star) << 1        # a star may match nothing
+        if state & accept:
+            return 0
+        for j, c in enumerate(chars):
+            state = ((state & (table.get(c, 0) | any_one)) << 1) | (state & star)
+            if not anchored:
+                state |= 1                  # a match may start after any character
+            state |= (state & star) << 1
+            if state & accept:
+                return j + 1
+            if not state:
+                return None                 # anchored, and no position is reachable any more
+        return None
+
+    end = first_end(pat, text, anchored=False)
+    if end is None:
+        return None
+    back = first_end(pat[::-1], text[:end][::-1], anchored=True)
+    return (end - back if back is not None else end), end
+
+
+def check_wildcard(pattern: Any) -> str:
+    """Validate the pattern of the "wildcard" rule: a non-empty string of at most ``COMPARE_MAX_WILDCARD_CHARS``
+    characters. Every string is a valid pattern (see ``wildcard_search``); nothing is compiled or interpreted here."""
     if not isinstance(pattern, str) or not pattern:
         raise PromptError("pattern must be a non-empty string")
-    if len(pattern) > COMPARE_MAX_REGEX_CHARS:
-        raise PromptError(f"the regex is {len(pattern)} characters; the limit is {COMPARE_MAX_REGEX_CHARS}")
-    if _regex is None:
-        raise PromptError("regex scoring needs the Python 'regex' package on the server (its matcher has a timeout; "
-                          "the standard library's has none). Use 'exact' or 'contains'.", 501)
-    at = pattern.find("(?")
-    while at >= 0:
-        if pattern[at + 2: at + 3] != ":":
-            raise PromptError("the regex uses '(?': inline flags such as (?x) or (?i), named groups, lookarounds and "
-                              "comments are not accepted here; only the plain group (?:...) is")
-        at = pattern.find("(?", at + 2)
-    repeats = 0
-    product = 1
-    for m in _COUNTED_REPEAT.finditer(pattern):
-        nums = [g for g in m.groups() if g]
-        if not nums:
-            continue                       # "{}" and "{,}" hold no number
-        if any(len(g) > 4 or int(g) > COMPARE_MAX_REGEX_REPEAT for g in nums):
-            raise PromptError(f"a counted repeat in the regex is larger than {COMPARE_MAX_REGEX_REPEAT}")
-        repeats += 1
-        product *= max(1, max(int(g) for g in nums))
-    if repeats > COMPARE_MAX_REGEX_REPEATS:
-        raise PromptError(f"the regex has {repeats} counted repeats; the limit is {COMPARE_MAX_REGEX_REPEATS}")
-    if product > COMPARE_MAX_REGEX_EXPANSION:
-        raise PromptError(f"the counted repeats of the regex multiply to {product}; the limit is "
-                          f"{COMPARE_MAX_REGEX_EXPANSION} (use * or + where the exact count does not matter)")
-    try:
-        return _regex.compile(pattern)
-    except (_regex.error, MemoryError, RecursionError, OverflowError, ValueError) as exc:
-        raise PromptError(f"the regex does not compile: {str(exc)[:200] or type(exc).__name__}") from None
+    if len(pattern) > COMPARE_MAX_WILDCARD_CHARS:
+        raise PromptError(f"the pattern is {len(pattern)} characters; the limit is {COMPARE_MAX_WILDCARD_CHARS}")
+    return pattern
 
 
 @dataclass(frozen=True)
 class CompareSpec:
-    """One validated comparison: the pinned prompt and what counts as correct. Immutable; ``compiled`` is the
-    compiled pattern of the regex rule (shared, read only) and is not part of the identity."""
+    """One validated comparison: the pinned prompt and what counts as correct. Immutable, plain values only."""
 
     mode: str                              # "probe" | "generate"
     text: str | None = None                # the prompt (probe: the prefix), tokenised by each checkpoint's tokenizer
     prefix_ids: tuple[int, ...] | None = None   # probe only: the prefix as token ids instead of text
     target: str | None = None              # probe: the continuation as text (its first token is the target)
     target_id: int | None = None           # probe: the target token id
-    rule: str | None = None                # generate: "exact" | "contains" | "regex"
+    rule: str | None = None                # generate: "exact" | "contains" | "wildcard"
     expected: str | None = None            # exact
     accept: tuple[str, ...] = ()           # contains
-    pattern: str | None = None             # regex
+    pattern: str | None = None             # wildcard
     max_new_tokens: int | None = None      # generate
     source_text: str | None = None         # not used for scoring: the prompt text a prefix_ids probe came from
     source_pos: int | None = None          # not used for scoring: the position of the probed token in that run
-    compiled: Any = None
 
     def key(self) -> str:
         """Identity of what is scored (the cache key together with the checkpoint): everything except the notes."""
@@ -696,7 +693,7 @@ class CompareSpec:
         if self.rule == "contains":
             n = len(self.accept)
             return head + (f"contains any of the {n} accepted strings" if n > 1 else "contains the accepted string") + " (case-sensitive)"
-        return head + f"matches the regex anywhere in it ('regex' module, {COMPARE_REGEX_TIMEOUT_S:g} s limit per answer)"
+        return head + "contains a match of the wildcard pattern anywhere in it (* any run of characters, ? one character, everything else literal, case-sensitive)"
 
 
 _COMPARE_FIELDS = {
@@ -727,8 +724,8 @@ def _prompt_text(value: Any, name: str = "text") -> str:
 
 def parse_compare(req: Any) -> CompareSpec:
     """Validate the body of ``POST /api/prompt/compare`` (without its ``checkpoints`` list, which needs the disk).
-    Pure and lock-free: every malformed request is refused here (HTTP 400; 413 for an oversized prompt; 501 for the
-    regex rule without the ``regex`` package). Nothing is clamped silently, and a field that does not apply to the
+    Pure and lock-free: every malformed request is refused here (HTTP 400; 413 for an oversized prompt). Nothing is
+    compiled or run for it. Nothing is clamped silently, and a field that does not apply to the
     chosen mode is an error (sampling settings included: comparisons are greedy)."""
     if not isinstance(req, dict):
         raise PromptError("body must be a JSON object")
@@ -769,9 +766,13 @@ def parse_compare(req: Any) -> CompareSpec:
                            source_text=source_text, source_pos=source_pos)
     text = _prompt_text(req.get("text"))
     rule = req.get("rule")
+    if rule == "regex":
+        raise PromptError("rule 'regex' is not supported: this server does not compile regular expressions from a "
+                          "request (compiling one can take unbounded time and memory). Use 'wildcard' "
+                          "(* any run of characters, ? one character), 'contains' or 'exact'")
     if not isinstance(rule, str) or rule not in COMPARE_RULES:
         raise PromptError(f"rule must be one of {', '.join(COMPARE_RULES)}")
-    for name, owner in (("expected", "exact"), ("accept", "contains"), ("pattern", "regex")):
+    for name, owner in (("expected", "exact"), ("accept", "contains"), ("pattern", "wildcard")):
         if owner != rule and req.get(name) is not None:
             raise PromptError(f"{name} does not apply to rule {rule!r}")
     n = COMPARE_DEFAULT_NEW_TOKENS if req.get("max_new_tokens") is None else _integer(req.get("max_new_tokens"), "max_new_tokens")
@@ -780,7 +781,6 @@ def parse_compare(req: Any) -> CompareSpec:
     expected: str | None = None
     accept: tuple[str, ...] = ()
     pattern: str | None = None
-    compiled: Any = None
     if rule == "exact":
         expected = _answer(req.get("expected"), "expected")
     elif rule == "contains":
@@ -789,27 +789,27 @@ def parse_compare(req: Any) -> CompareSpec:
             raise PromptError(f"accept must be a list of 1..{COMPARE_MAX_ACCEPT} strings")
         accept = tuple(_answer(a, "accept[]") for a in raw)
     else:
-        compiled = check_regex(req.get("pattern"))
-        pattern = req.get("pattern")
+        pattern = check_wildcard(req.get("pattern"))
     return CompareSpec(mode="generate", text=text, rule=rule, expected=expected, accept=accept, pattern=pattern,
-                       max_new_tokens=n, compiled=compiled, source_text=source_text, source_pos=source_pos)
+                       max_new_tokens=n, source_text=source_text, source_pos=source_pos)
 
 
 def score_text(spec: CompareSpec, text: str) -> tuple[bool, str | None]:
-    """Whether a generated answer passes the spec's rule, and what matched (the accepted string or the regex match;
-    None for the exact rule and for a fail). The answer is compared as text and nothing else is done with it.
-    A regex search that exceeds ``COMPARE_REGEX_TIMEOUT_S`` raises ``PromptError`` (422): no verdict, not a fail."""
+    """Whether a generated answer passes the spec's rule, and what matched (the accepted string or the stretch the
+    wildcard pattern matched, cut to ``COMPARE_MAX_ANSWER_CHARS``; None for the exact rule and for a fail). The
+    answer is compared as text and nothing else is done with it. An answer longer than
+    ``COMPARE_MAX_SCORED_CHARS`` is not searched for a wildcard pattern: ``PromptError`` (422), no verdict."""
     if spec.rule == "exact":
         return text.strip() == (spec.expected or "").strip(), None
     if spec.rule == "contains":
         hit = next((a for a in spec.accept if a in text), None)
         return hit is not None, hit
-    if spec.rule == "regex":
-        try:
-            m = spec.compiled.search(text, timeout=COMPARE_REGEX_TIMEOUT_S)
-        except TimeoutError:
-            raise PromptError(f"the regex did not finish within {COMPARE_REGEX_TIMEOUT_S:g} s on this answer: no verdict", 422) from None
-        return m is not None, (m.group(0)[:COMPARE_MAX_ANSWER_CHARS] if m is not None else None)
+    if spec.rule == "wildcard":
+        if len(text) > COMPARE_MAX_SCORED_CHARS:
+            raise PromptError(f"the answer is {len(text)} characters; the wildcard rule scores at most "
+                              f"{COMPARE_MAX_SCORED_CHARS}: no verdict", 422)
+        span = wildcard_search(spec.pattern or "", text)
+        return span is not None, (text[span[0]:span[1]][:COMPARE_MAX_ANSWER_CHARS] if span is not None else None)
     raise PromptError(f"unknown rule {spec.rule!r}", 500)
 
 
@@ -1029,12 +1029,12 @@ class PromptEngine:
                     "threads": min(MAX_THREADS, torch.get_num_threads()), "device": "cpu",
                     "precision": self.precision, "idle_unload_s": self.idle_unload_s, "concurrent_runs": 1,
                     "compare": {
-                        "modes": list(COMPARE_MODES), "rules": list(COMPARE_RULES), "regex_available": _regex is not None,
+                        "modes": list(COMPARE_MODES), "rules": list(COMPARE_RULES),
                         "default_max_new_tokens": COMPARE_DEFAULT_NEW_TOKENS, "max_new_tokens": COMPARE_MAX_NEW_TOKENS,
                         "max_checkpoints": COMPARE_MAX_CHECKPOINTS, "max_accept": COMPARE_MAX_ACCEPT,
-                        "max_answer_chars": COMPARE_MAX_ANSWER_CHARS, "max_regex_chars": COMPARE_MAX_REGEX_CHARS,
-                        "max_regex_repeat": COMPARE_MAX_REGEX_REPEAT, "max_regex_repeats": COMPARE_MAX_REGEX_REPEATS, "max_regex_expansion": COMPARE_MAX_REGEX_EXPANSION,
-                        "regex_timeout_s": COMPARE_REGEX_TIMEOUT_S, "code_execution": False,
+                        "max_answer_chars": COMPARE_MAX_ANSWER_CHARS, "max_wildcard_chars": COMPARE_MAX_WILDCARD_CHARS,
+                        "regex": False,     # no rule compiles a regular expression from a request
+                        "code_execution": False,
                     },
                 },
                 "loaded": dict(self._loaded) if self._loaded else None,

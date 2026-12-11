@@ -511,9 +511,9 @@ export function validateRun(meta, arch) {
 // server measures; everything here only words and orders what it sent. Wording rule: "first observed pass", never
 // "learned at": a comparison sees the saved checkpoints and nothing between them.
 
-export const CMP_LIMITS = { maxNew: 64, maxAccept: 16, maxAnswerChars: 512, maxRegexChars: 200 };
+export const CMP_LIMITS = { maxNew: 64, maxAccept: 16, maxAnswerChars: 512, maxWildcardChars: 200 };
 export const CMP_DEFAULTS = { mode: 'probe', target: '', rule: 'contains', answer: '', max_new_tokens: 32 };
-export const CMP_RULES = [['contains', 'contains any of'], ['exact', 'exact match (trimmed)'], ['regex', 'regex']];
+export const CMP_RULES = [['contains', 'contains any of'], ['exact', 'exact match (trimmed)'], ['wildcard', 'wildcard pattern (* and ?)']];
 /** Shown wherever a scoring rule is chosen: generated code is compared as text and never run. */
 export const CMP_NO_CODE = 'Scoring by running the generated code against tests is not supported yet: this machine has no sandbox, so generated code is never executed. Answers are compared as text only.';
 
@@ -624,8 +624,8 @@ const cmpShown = (text) => String(text ?? '').replace(/\r/g, '␍').replace(/\n/
 /**
  * One row of the results table, as text: nothing here is HTML. `summary` is compareSummary of all results.
  * Everything a reader needs is in fields that are shown as text: `detail` (the numbers, the answer, or the whole
- * error), `notes` (what qualifies the verdict: a tie, a target scored on its first token only, a cut prompt, a lens
- * that could not be read) and `sub` (how the answer ended, timings, cache). `full` is extra precision for a
+ * error), `notes` (what qualifies the verdict: a tie, a target scored on its first token only, a lens that rounds
+ * differently; a prompt over the token window is an error of the checkpoint, never a cut) and `sub` (how the answer ended, timings, cache). `full` is extra precision for a
  * tooltip (ids, unrounded probabilities) and repeats nothing that is needed to read the row.
  */
 export function compareRow(r, i, summary) {
@@ -640,14 +640,12 @@ export function compareRow(r, i, summary) {
     full = `target “${chipText(p.target.text)}” (id ${p.target.id}): rank ${p.rank + 1}, probability ${fmtProb(p.p)}; strongest competitor “${chipText(c.text)}” (id ${c.id}) at ${fmtProb(c.p)}`;
     if (tied) notes.push(`Tied for first with ${p.ties} other token${p.ties === 1 ? '' : 's'} at exactly this probability: a pass by the rule (nothing is more likely), not a clear lead.`);
     if (p.target.first_token_only) notes.push(`The typed target is ${p.target.n_tokens} tokens here: only its first, “${chipText(p.target.text)}”, is scored.`);
-    if (p.truncated) notes.push(`The prefix was cut to ${p.prompt_tokens} of ${p.prompt_tokens_full} tokens.`);
     if (p.lens_matches_output === false) notes.push('The logit lens of the last layer and the model output disagree on the rank (rounding).');
     lead = leadText(p);
   } else if (r.generated) {
     const g = r.generated;
     detail = g.n_tokens ? `“${clip(cmpShown(g.text), 30)}”` : '(no output)';
     full = g.text;
-    if (g.truncated) notes.push(`The prompt was cut to ${g.prompt_tokens} of ${g.prompt_tokens_full} tokens.`);
     sub.push(`${g.n_tokens} token${g.n_tokens === 1 ? '' : 's'}, stopped by ${g.stop_reason || 'nothing'}${g.matched != null ? `, matched “${clip(cmpShown(g.matched), 24)}”` : ''}`);
     lead = '—';
   } else if (r.error) {
@@ -742,8 +740,8 @@ export function compareRequest(form, ctx) {
       if (accept.some((s) => s.length > CMP_LIMITS.maxAnswerChars)) return { error: `An accepted string is longer than ${CMP_LIMITS.maxAnswerChars} characters.` };
       body.accept = accept;
     } else {
-      if (!f.answer) return { error: 'Type the regex.' };
-      if (f.answer.length > CMP_LIMITS.maxRegexChars) return { error: `The regex is longer than ${CMP_LIMITS.maxRegexChars} characters.` };
+      if (!f.answer) return { error: 'Type the wildcard pattern.' };
+      if (f.answer.length > CMP_LIMITS.maxWildcardChars) return { error: `The pattern is longer than ${CMP_LIMITS.maxWildcardChars} characters.` };
       body.pattern = f.answer;
     }
   }
@@ -1386,7 +1384,7 @@ export function boot(host) {
   const cmpRule = el('select', { id: 'pm-cmp-rule', 'aria-label': 'Scoring rule for the generated answer' });
   for (const [id, label] of CMP_RULES) cmpRule.append(el('option', { value: id, text: label }));
   const cmpN = el('input', { id: 'pm-cmp-n', type: 'number', min: '1', max: String(CMP_LIMITS.maxNew), step: '1', 'aria-label': `Output tokens per checkpoint, 1 to ${CMP_LIMITS.maxNew}` });
-  const cmpAnswer = el('textarea', { id: 'pm-cmp-answer', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Expected answer, accepted strings (one per line) or regex' });
+  const cmpAnswer = el('textarea', { id: 'pm-cmp-answer', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Expected answer, accepted strings (one per line) or wildcard pattern' });
   const cmpGenNote = el('div', { class: 'pm-note' });
   const cmpGen = el('div', { id: 'pm-cmp-gen' },
     el('div', { class: 'pm-row' }, el('label', { for: 'pm-cmp-rule', text: 'Pass when the greedy answer' }), cmpRule),
@@ -1781,12 +1779,12 @@ export function boot(host) {
     cmpRule.value = f.rule;
     cmpN.value = String(f.max_new_tokens);
     cmpAnswer.value = f.answer;
-    cmpAnswer.placeholder = f.rule === 'exact' ? 'the expected answer' : f.rule === 'contains' ? 'accepted strings, one per line' : 'a regex, e.g. return\\s+a\\s*\\+\\s*b';
+    cmpAnswer.placeholder = f.rule === 'exact' ? 'the expected answer' : f.rule === 'contains' ? 'accepted strings, one per line' : 'a pattern, e.g. return a ? b*';
     cmpGenNote.textContent = (f.rule === 'exact'
       ? 'Pass: the answer equals this text after trimming whitespace at both ends.'
       : f.rule === 'contains'
         ? `Pass: the answer contains any of these strings (one per line, case-sensitive, at most ${CMP_LIMITS.maxAccept}).`
-        : `Pass: the regex matches anywhere in the answer. Python "regex" syntax, at most ${CMP_LIMITS.maxRegexChars} characters, 1 s per answer; a counted repeat {n} only on a single character or class.`)
+        : `Pass: the pattern matches anywhere in the answer (it is not anchored to its start or end). * is any run of characters, also none and also line breaks; ? is exactly one character; every other character is literal and case-sensitive, with no escapes: ( + [ \\ . are ordinary characters. At most ${CMP_LIMITS.maxWildcardChars} characters. Regular expressions are not offered.`)
       + ` Every checkpoint generates greedy (temperature 0, no sampling), at most ${f.max_new_tokens} tokens.`;
   }
   function setCompareForm(patch) {
@@ -1882,7 +1880,7 @@ export function boot(host) {
       ? (spec.target != null ? `Target: “${cmpShown(spec.target)}”.` : `Target: token id ${spec.target_id}, after a prefix of ${spec.prefix_ids.length} token ids.`)
       : spec.rule === 'exact' ? `Expected: “${cmpShown(spec.expected)}”.`
         : spec.rule === 'contains' ? `Accepted: ${spec.accept.map((a) => `“${cmpShown(a)}”`).join(', ')}.`
-          : `Regex: ${spec.pattern}`;
+          : `Pattern: “${cmpShown(spec.pattern)}”.`;
     setText(cmpRuleText, `Scoring rule: ${job.rule_text}. ${what}${pinned != null ? ` Prompt: “${clip(cmpShown(pinned), 80)}”.` : ''}`);
     setText(cmpHeadDetail, probe ? 'Target rank · p' : 'Answer (greedy)');
     setText(cmpHeadLead, probe ? 'Leads from' : '');
