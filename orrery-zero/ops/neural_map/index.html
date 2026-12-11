@@ -261,6 +261,11 @@
   .slider-row { display: flex; flex-direction: column; gap: 6px; }
   .slider-row .sr-head { display: flex; justify-content: space-between; align-items: center; font-size: 10px; color: var(--muted); line-height: 1.2; }
   .slider-row .sr-val { font-family: var(--mono); color: var(--cyan); }
+  .slider-row .sr-select {
+    font: inherit; font-family: var(--mono); color: var(--cyan); background: rgba(8, 14, 28, 0.9);
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 4px; padding: 1px 3px; cursor: pointer;
+  }
+  .slider-row .circ-note { font-size: 9px; line-height: 1.35; color: var(--faint); }
   input[type="range"] {
     -webkit-appearance: none; appearance: none;
     width: 100%; height: 18px; margin: 0; background: transparent; cursor: pointer;
@@ -627,6 +632,10 @@
         <div class="sr-head"><span>Circuit Top-% Cutoff</span><span class="sr-val" id="val-circ-pct">5%</span></div>
         <input type="range" id="rng-circ" min="5" max="100" value="5" step="5" aria-label="Circuit top percent" />
       </div>
+      <div class="slider-row" style="margin-top:7px;" title="How the Circuit Top-% Cutoff ranks the links. Per storey: every storey keeps the top-% of the links that arrive in it (at least one), so links are drawn all the way up. Whole model: one ranking over all storeys, which is the strongest links anywhere and can leave the weaker upper storeys empty. Either way brightness is the link's real score on one scale for the whole model, never rescaled per storey: a storey with weaker links looks dimmer, with a minimum so it stays visible. The step and sync lights of Light Up Changes run along the links drawn here.">
+        <div class="sr-head"><label for="sel-circ-rank">Rank links</label><select id="sel-circ-rank" class="sr-select" aria-describedby="circ-rank-note"><option value="storey" selected>per storey</option><option value="model">whole model</option></select></div>
+        <div class="circ-note" id="circ-rank-note">per storey: each storey's strongest links; brightness is the real score, so a storey with weaker links is dimmer</div>
+      </div>
       <div class="slider-row" style="margin-top:8px;">
         <div class="sr-head"><span>Layer Window</span><span class="sr-val" id="val-lrange">L0 – L19</span></div>
         <div class="dual-range" id="lwin-dual">
@@ -760,7 +769,7 @@
 
       <div><i class="sw" style="background:linear-gradient(90deg,#4fd8ff,#ffc66b,#f06bff,#5ff0b4)"></i></div>
       <div class="nm">Inter-layer circuits<small>curves between storeys</small></div>
-      <div class="ds"><span class="tag meas">measured</span>Weight-only composition score between a head's output projection and a later head's input projection: ‖W<sub>Q/K/V</sub><sup>l+1</sup>·W<sub>O</sub><sup>l</sup>‖<sub>F</sub> / (‖W<sub>Q/K/V</sub><sup>l+1</sup>‖<sub>F</sub>·‖W<sub>O</sub><sup>l</sup>‖<sub>F</sub>). Cyan Q, gold K, magenta V link adjacent layers; the snapshot keeps the 3 strongest source heads per destination head. Mint Q2 is the same Q score across a skipped layer (l → l+2), the 4 strongest per layer. It is computed from weights alone (no activations, no data). Brightness ∝ score; only the top-% set by the slider is drawn.</div>
+      <div class="ds"><span class="tag meas">measured</span>Weight-only composition score between a head's output projection and a later head's input projection: ‖W<sub>Q/K/V</sub><sup>l+1</sup>·W<sub>O</sub><sup>l</sup>‖<sub>F</sub> / (‖W<sub>Q/K/V</sub><sup>l+1</sup>‖<sub>F</sub>·‖W<sub>O</sub><sup>l</sup>‖<sub>F</sub>). Cyan Q, gold K, magenta V link adjacent layers; the snapshot keeps the 3 strongest source heads per destination head. Mint Q2 is the same Q score across a skipped layer (l → l+2), the 4 strongest per layer. It is computed from weights alone (no activations, no data). Brightness ∝ score, on one scale for the whole model; only the top-% set by the slider is drawn. <b>Rank links</b> says how that top-% is taken: <i>per storey</i> (default) keeps each storey's own strongest links, so weaker storeys still show theirs, dimmer; <i>whole model</i> keeps the strongest links anywhere, which can leave whole storeys without one.</div>
 
       <div><i class="sw" style="background:#8ce7ff;border-radius:50%"></i></div>
       <div class="nm">Embedding base<small>point cloud under L0</small></div>
@@ -970,6 +979,59 @@
     const floor = minDelta === undefined ? 0.0005 : minDelta;
     return (Array.isArray(list) ? list : []).filter((c) => c && isNum(c.ds) && c.ds > floor).sort((a, b) => b.ds - a.ds);
   }
+  // ---- which circuits are drawn ("Rank links") -------------------------------------------
+  // 'storey': every destination storey keeps its own strongest links. 'model': one ranking over the whole model
+  // (where the weaker upper storeys can lose every link to the lower ones). Anything unknown is 'storey'.
+  const CIRCUIT_RANKS = ['storey', 'model'];
+  function parseCircuitRank(raw) { return raw === 'model' ? 'model' : 'storey'; }
+  // The circuits to draw, out of `sorted` (strongest first: by score, or by rise in the growing view). Order is
+  // kept, `sorted` is not modified.
+  //   model   the first max(16, floor(length * pct / 100))
+  //   storey  per destination storey (dl) its first max(1, round(count * pct / 100)); if that leaves fewer than
+  //           the 16 the whole-model ranking always shows, the strongest of the rest fill up to 16
+  function selectCircuits(sorted, pct, rank) {
+    const list = Array.isArray(sorted) ? sorted : [];
+    const p = Number(pct);
+    if (parseCircuitRank(rank) === 'model') return list.slice(0, Math.max(16, Math.floor((list.length * p) / 100)));
+    const groups = new Map();
+    list.forEach((c, i) => {
+      const k = c && typeof c === 'object' ? c.dl : undefined;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(i);
+    });
+    const keep = new Set();
+    for (const idx of groups.values()) {
+      const n = Math.max(1, Math.round((idx.length * (Number.isFinite(p) ? p : 0)) / 100));
+      for (let k = 0; k < n && k < idx.length; k++) keep.add(idx[k]);
+    }
+    for (let i = 0; i < list.length && keep.size < 16; i++) keep.add(i);
+    return list.filter((c, i) => keep.has(i));
+  }
+  // Reorders `items` (strongest first) so that the first `cap` of them are spread over the storeys: taken round by
+  // round, every storey's strongest, then every storey's second, and so on. The round that does not fit whole
+  // gives its places to its strongest. The first `cap` come back strongest first and the rest follow in their old
+  // order. With no more than `cap` items nothing changes. storeyOf(item) names the storey (default: item.dl).
+  function spreadByStorey(items, cap, storeyOf) {
+    const list = Array.isArray(items) ? items : [];
+    const n = Math.max(0, Math.floor(toNum(cap) || 0));
+    if (list.length <= n) return list.slice();
+    const of = typeof storeyOf === 'function' ? storeyOf : (it) => (it && typeof it === 'object' ? it.dl : undefined);
+    const groups = new Map();
+    list.forEach((it, i) => {
+      const k = of(it);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(i);
+    });
+    const picked = new Set();
+    for (let round = 0; picked.size < n; round++) {
+      const cand = [];
+      for (const g of groups.values()) if (round < g.length) cand.push(g[round]);
+      if (!cand.length) break;
+      cand.sort((a, b) => a - b);
+      for (const i of cand.slice(0, n - picked.size)) picked.add(i);
+    }
+    return list.filter((it, i) => picked.has(i)).concat(list.filter((it, i) => !picked.has(i)));
+  }
   // Text of one circuit's delta cell. tone: up | down | new | none (the word carries the meaning, not the colour).
   function circuitDeltaLabel(c) {
     const o = c && typeof c === 'object' ? c : {};
@@ -1004,7 +1066,9 @@
   //   new      in this snapshot's retained set and not in the previous one's
   //   up/down  the score moved by more than `floor` (ds, measured the same way as the growing view)
   //   dropped  in the previous retained set and not in this one (drawn from the previous snapshot's entry)
-  // amount is 0..1 within its kind (new: 0.5..1 by score). Each kind keeps its `cap` largest. No baseline = no
+  // amount is 0..1 within its kind (new: 0.5..1 by score), on one scale for the whole model. Each kind keeps `cap`
+  // events; when there are more, they are taken storey by storey (spreadByStorey on the destination storey), so
+  // the weaker upper storeys are not crowded out by the lower ones. No baseline = no
   // events. Without `prevSnap`, "new" is known only for a snapshot whose extractor stated the retained_topk basis.
   const CHANGE_CAPS = { new: 48, up: 32, down: 16, dropped: 16 };
   function circuitChangeEvents(snap, prevSnap, opts) {
@@ -1033,7 +1097,8 @@
       const list = found[kind].sort((a, b) => b.mag - a.mag);
       counts[kind] = list.length;
       const top = list.length ? Math.max(1e-9, list[0].mag) : 1;
-      for (const { c, mag } of list.slice(0, Math.max(0, toNum(caps[kind]) || 0))) {
+      const cap = Math.max(0, toNum(caps[kind]) || 0);
+      for (const { c, mag } of spreadByStorey(list, cap, (x) => x.c.dl).slice(0, cap)) {
         const rel = clamp(mag / top, 0, 1);
         events.push({ kind, amount: kind === 'new' ? 0.5 + 0.5 * rel : rel, sl: c.sl, sh: c.sh, dl: c.dl, dk: c.dk, dh: c.dh });
       }
@@ -1689,6 +1754,7 @@
     keepPin, snapshotHeld, declutterLabels, spriteRectNdc, rectsOverlap, viewBoundsNdc, FLOAT_SPOTS, pickFloatSpot,
     DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
     circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues, fmtCount,
+    CIRCUIT_RANKS, parseCircuitRank, selectCircuits, spreadByStorey,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
     pulseButton, toastText, validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub,
@@ -1713,6 +1779,7 @@ const {
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
   keepPin, snapshotHeld, declutterLabels, spriteRectNdc, rectsOverlap, viewBoundsNdc, FLOAT_SPOTS, pickFloatSpot,
   circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues,
+  parseCircuitRank, selectCircuits, spreadByStorey,
 } = window.__orreryMapTest;
 
 // =========================================================================
@@ -1826,6 +1893,7 @@ const state = {
   playRate: 1.0,        // multiplier on 1.2 checkpoints / second
   lens: 0,              // 0=delta, 1=energy, 2=cos, 3=depth
   circPct: 5,
+  circRank: 'storey',   // 'storey' | 'model': how the top-% is ranked (the stored choice is read at "Rank links")
   formingOnly: false,
   lMin: 0,
   lMax: 19,
@@ -3282,7 +3350,7 @@ function circuitEnds(c, mid) {
 }
 const _lightMid = new THREE.Vector3();
 // Writes the circuits to light into the buffers. items: [{ c: { sl, sh, dl, dk, dh }, col: THREE.Color (linear),
-// amp, t0: 0..0.4, mode: 0 | 1 }], brightest first; anything past MAX_LIGHT_EDGES is left out.
+// amp, t0: 0..0.4, mode: 0 | 1 }], the ones to keep first; anything past MAX_LIGHT_EDGES is left out.
 function lightsFill(items) {
   const L = lightLineGeo.attributes, N = lightNodeGeo.attributes;
   let n = 0;
@@ -3338,6 +3406,8 @@ function flashSnapshotChanges(ref) {
 // A live poll reported training progress: a light runs up through the circuits on screen, storey by storey.
 // strength 0..1 is how large the update was (grad norm or loss change). A sync also picks out the circuits that
 // changed most in the latest snapshot, when that is the snapshot on screen. Telemetry, not activations.
+// More circuits than MAX_LIGHT_EDGES: the places are shared out over the storeys (spreadByStorey), so the light
+// reaches the top storey. With a selection it is the selection's own circuits, brightest first.
 function lightUpLive(kind, strength) {
   if (link.lost || !lights.on || !circuitGroup.visible || !state.circCurves.length) return false;
   const span = Math.max(1, NUM_LAYERS - 1);
@@ -3360,7 +3430,7 @@ function lightUpLive(kind, strength) {
     }
   }
   items.sort((a, b) => b.amp - a.amp);
-  return lightUp(kind, items);
+  return lightUp(kind, state.selected ? items : spreadByStorey(items, MAX_LIGHT_EDGES, (it) => it.c.dl));
 }
 // Called with the snapshot the timeline shows, on every timeline update: a move to a newer one is a flash.
 // Any move ends the light that was running: it belongs to the snapshot that was shown (after a move back, the
@@ -3898,11 +3968,36 @@ function circuitFilter(c, sel) {
   if (sel.kind === 'KV') return c.dl === sel.layer && (c.dk === 'K' || c.dk === 'V') && c.dh === sel.head;
   return false;
 }
+// "Rank links": how the Circuit Top-% Cutoff picks the circuits to draw (selectCircuits). The choice is stored.
+const CIRC_RANK_KEY = 'orrery.neuralMap.circuitRank';     // 'storey' | 'model'
+const CIRC_RANK_NOTE = {
+  storey: "per storey: each storey's strongest links; brightness is the real score, so a storey with weaker links is dimmer",
+  model: 'whole model: the strongest links anywhere; storeys with weaker links may show none',
+};
+// The dimmest a drawn circuit gets (its colour times this). Per storey the weakest links drawn are far below the
+// strongest, so the floor is higher there: dimmer than the rest, which is true, and still visible.
+const CIRC_MIN_BOOST = { storey: 0.26, model: 0.16 };
+state.circRank = (() => { try { return parseCircuitRank(window.localStorage.getItem(CIRC_RANK_KEY)); } catch (err) { return 'storey'; } })();
+function renderCircuitRank() {
+  document.getElementById('sel-circ-rank').value = state.circRank;
+  document.getElementById('circ-rank-note').textContent = CIRC_RANK_NOTE[state.circRank];
+}
+// One rebuild of the circuits (the rank is part of circuitKey) and one frame: applyTimelinePosition asks for it.
+function setCircuitRank(v) {
+  const rank = parseCircuitRank(v);
+  if (rank === state.circRank) { renderCircuitRank(); return; }
+  state.circRank = rank;
+  try { window.localStorage.setItem(CIRC_RANK_KEY, rank); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  renderCircuitRank();
+  applyTimelinePosition(state.scrubT, false);
+}
+document.getElementById('sel-circ-rank').onchange = (e) => setCircuitRank(e.target.value);
+renderCircuitRank();
 function updateCircuits(jA, jB, frac) {
   const ref = frac < 0.5 ? jA : jB;
   const sel = state.selected;
   // (the growing view of an older-format snapshot depends on the previous snapshot's JSON being loaded)
-  const key = `${ref.id}|${state.formingOnly && prevSnapshotOf(ref).json ? 1 : 0}|${state.lMin}|${state.lMax}|${state.formingOnly}|${state.circPct}|${sel ? sel.kind + sel.layer + ':' + (sel.head ?? '') : ''}`;
+  const key = `${ref.id}|${state.formingOnly && prevSnapshotOf(ref).json ? 1 : 0}|${state.lMin}|${state.lMax}|${state.formingOnly}|${state.circPct}|${state.circRank}|${sel ? sel.kind + sel.layer + ':' + (sel.head ?? '') : ''}`;
   if (key === circuitKey) return;
   circuitKey = key;
 
@@ -3920,12 +4015,16 @@ function updateCircuits(jA, jB, frac) {
     // growing view: measured positive deltas only (an edge with no prior score is not "growing by 0")
     if (state.formingOnly) filtered = growingCircuits(circuitDeltaInfo({ ...ref, circuits: filtered }, prevSnapshotOf(ref).json).list);
     else filtered.sort((a, b) => b.s - a.s);
-    filtered = filtered.slice(0, Math.max(16, Math.floor((filtered.length * state.circPct) / 100)));
+    // "Rank links": the top-% of each destination storey, or of the whole model (also in the growing view)
+    filtered = selectCircuits(filtered, state.circPct, state.circRank);
   }
   if (!filtered.length) return;
 
   const positions = [];
   const colors = [];
+  // Brightness is the score on one scale for everything drawn (never rescaled per storey), so a storey whose
+  // links are weaker looks dimmer: that is what the scores say.
+  const floorB = CIRC_MIN_BOOST[state.circRank];
   let maxS = 0.03, minS = Infinity;
   for (const c of filtered) { maxS = Math.max(maxS, c.s); minS = Math.min(minS, c.s); }
   const spanS = Math.max(1e-6, maxS - minS);
@@ -3939,7 +4038,7 @@ function updateCircuits(jA, jB, frac) {
     const pts = curve.getPoints(10);
     const base = COL[c.dk] || COL.Q2;
     const str = (c.s - minS) / spanS;
-    const boost = sel ? (0.22 + 0.6 * str) : (0.16 + 0.84 * str * str);
+    const boost = sel ? (0.22 + 0.6 * str) : (floorB + (1 - floorB) * str * str);
     const col = lin(base[0], base[1], base[2]).clone();
     for (let i = 0; i < pts.length - 1; i++) {
       positions.push(pts[i].x, pts[i].y, pts[i].z, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z);
