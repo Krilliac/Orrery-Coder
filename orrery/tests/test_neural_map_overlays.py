@@ -675,7 +675,7 @@ def test_sync_overlays_and_routes(ov, tmp_path: Path, stepped, monkeypatch):
     assert cloud["precision"]["reason"] == ov.CLOUD_NOT_RECORDED and "regime" not in cloud["precision"]
     assert "Do not assume the local run's FP8 -> BF16 switch" in cloud["precision"]["assume"]
     assert cloud["lr"]["status"] == "not_recorded" and "scheduled_lr_mult" not in cloud["lr"]
-    assert cloud["lr"]["config_note"].endswith(ov.CLOUD_NOT_RECORDED)
+    assert cloud["lr"]["config_note"] == ov.LR_CLOUD_NOT_RECORDED and "relay" not in cloud["lr"]
     assert snap["side"]["side"] == "local" and snap["precision"]["config_source"] == "local run_start record"
     assert snap["lr"]["config_source"] == "local run_start record"
     status, ctype, body = get("/api/overlays/opt/pt_step_0000003.opt.f16")
@@ -890,7 +890,11 @@ def test_cloud_snapshots_never_get_the_local_schedule_or_switch(ov, tmp_path: Pa
     assert late["precision"]["status"] == "not_recorded" and "regime" not in late["precision"]
     assert late["precision"]["relay"]["regime"] == "fp8" and "hf_a" in late["precision"]["relay"]["config_source"]
     assert "applies here only if" in late["precision"]["assume"]
-    assert "not this snapshot's own state" in late["lr"]["config_source"] and late["lr"]["muon_lr"] == pytest.approx(1e-3)
+    # ... and the same for its learning rate: the logged multiplier stays, nothing absolute is taken from hf_a's state
+    assert late["lr"]["lr_mult"] == 1.0 and late["lr"]["config_note"] == ov.LR_CLOUD_NOT_RECORDED
+    assert not {"muon_lr", "adam_lr", "scheduled_lr_mult", "config_source"} & set(late["lr"])
+    assert "hf_a" in late["lr"]["relay"]["config_source"] and late["lr"]["relay"]["scheduled_lr_mult"] == 1.0
+    assert late["lr"]["relay"]["base_lr"] == cloud_cfg["base_lr"] and "applies here only if" in late["lr"]["assume"]
     by_id = {s["id"]: s for s in run_doc["schedule"]["snapshots"]}
     assert (by_id["hf_a"]["regime"], by_id["export_b"]["regime"], by_id["export_b"]["relay_regime"]) == ("fp8", None, "fp8")
 
@@ -986,3 +990,58 @@ def test_snapshot_and_overlay_dirs_are_parameters(ov, tmp_path: Path):
     assert len(json.loads(get("/api/overlays/run", snapshot_dir=moved / "snapshots")[2])["schedule"]["snapshots"]) == 4
     assert get("/api/overlays/opt/hf_a.opt.f16", snapshot_dir=moved / "snapshots")[0] == 200
     assert get("/api/overlays/opt/hf_a.opt.f16", snapshot_dir=moved / "snapshots", overlay_dir=tmp_path / "ov")[0] == 404
+
+
+def test_only_an_export_borrows_the_other_runs_lr_log(ov, tmp_path: Path):
+    sched = {"config": None, "_all": {"local": [[1_000_000, 1.0]], "cloud": [[2_001_000, 0.05], [2_400_000, 1.0]]}}
+    at = lambda kind, side: ov.logged_lr({"kind": kind, "global_tokens": 2_450_000}, sched, side)[0]  # noqa: E731
+    # a cloud checkpoint reads the cloud log
+    own = at("hf_cloud", "cloud")
+    assert own["log"] == "cloud" and own["log_matches_side"] is True and own["log_source"] == "cloud relay log"
+    # a local checkpoint is never given the relay's record, however near
+    far = {"config": None, "_all": {"local": [], "cloud": sched["_all"]["cloud"]}}
+    assert ov.logged_lr({"kind": "live_pt", "global_tokens": 2_450_000}, far, "local")[0] is None
+    assert ov.logged_lr({"kind": "hf_cloud", "global_tokens": 2_450_000}, {"config": None, "_all": {"local": [[2_449_000, 1.0]], "cloud": []}}, "cloud")[0] is None
+    # an export may, and the record says so
+    borrowed = ov.logged_lr({"kind": "export", "global_tokens": 2_450_000}, far, "local")[0]
+    assert borrowed["log"] == "cloud" and borrowed["log_matches_side"] is False
+    assert "cloud relay log" in borrowed["log_source"] and "no record in the local run log" in borrowed["log_source"]
+
+    # end to end: a local-side export whose only nearby record is the relay's gets no base-LR product
+    run = _relay_run(tmp_path)
+    _write_jsonl(run / "metrics.jsonl", [{"event": "run_start", "run_id": "r1", "run_config": RUN_CONFIG}])
+    _write_jsonl(run / "cloud_relay" / "cloud_metrics.jsonl", [{"event": "train", "tokens": 1_999_500, "lr_mult": 0.25}])
+    doc = ov.snapshot_overlay(run, "export_handoff", baseline_dir=None)
+    assert doc["side"]["side"] == "local" and doc["lr"]["log"] == "cloud" and doc["lr"]["lr_mult"] == 0.25
+    assert "muon_lr" not in doc["lr"] and "adam_lr" not in doc["lr"]
+    assert "other run's log" in doc["lr"]["config_note"]
+    # the local checkpoint beside it shows no multiplier at all
+    assert ov.snapshot_overlay(run, "pt_local", baseline_dir=None)["lr"]["status"] == "not_recorded"
+
+
+def test_a_missing_explicit_train_state_is_skipped_with_a_log_line(ov, tmp_path: Path):
+    run = _relay_run(tmp_path)
+    lines: list[str] = []
+    ov.sync_overlays(run, train_states=[("hf_a", tmp_path / "gone" / "training_state.pt"), (None, tmp_path / "also_gone.pt")],
+                     log=lines.append)
+    skipped = [ln for ln in lines if "training state not found; skipped" in ln]
+    assert len(skipped) == 2 and "training_state.pt" in skipped[0] and "also_gone.pt" in skipped[1]
+    assert not list((run / "neural_map" / "overlays").glob("*"))        # nothing was written for it
+
+
+def test_server_keeps_overlay_sidecars_under_the_run_dir(tmp_path: Path, monkeypatch):
+    monkeypatch.syspath_prepend(str(MAP_DIR))
+    name = "neural_map_server_overlay_dir_test"
+    spec = importlib.util.spec_from_file_location(name, str(MAP_DIR / "server.py"))
+    srv = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, srv)
+    spec.loader.exec_module(srv)
+    run = tmp_path / "run"
+    srv.configure_paths(run)
+    srv.SNAP_DIR = (tmp_path / "read_only_elsewhere" / "snapshots").resolve()      # what --snapshot-dir does
+    assert srv.overlay_dir() == run.resolve() / "neural_map" / "overlays"
+    assert tmp_path / "read_only_elsewhere" not in srv.overlay_dir().parents
+    # both overlay entry points are given that directory explicitly (the default would sit beside SNAP_DIR)
+    src = (MAP_DIR / "server.py").read_text(encoding="utf-8")
+    assert src.count("overlay_dir=overlay_dir()") == 2
+    assert len(re.findall(r"overlays\.(?:sync_overlays|handle_get)\(", src)) == 2

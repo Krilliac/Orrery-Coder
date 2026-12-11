@@ -375,6 +375,21 @@ test('schedule facts: the local schedule is labelled as such; the cloud relay ha
     config_note: 'peak LR and scheduled value not recorded (cloud relay runs its own schedule)' } };
   const ch = O.scheduleFactsHtml(SCHED, cloudSnap, 0);
   assert.ok(ch.includes('(cloud relay)') && ch.includes('peak LR and scheduled value not recorded') && !ch.includes('→ Muon') && !ch.includes('· scheduled'));
+  // ... and when another relay state's config exists it is a hint on its own line, after the measured sentence
+  const hinted = O.scheduleFactsHtml(SCHED, { global_tokens: 3_916_038_144, side: { side: 'cloud' }, lr: { status: 'ok', lr_mult: 1, at_tokens: 3_915_907_072,
+    log: 'cloud', log_source: 'cloud relay log', log_matches_side: true, config_note: 'peak LR and scheduled multiplier: not recorded for this snapshot',
+    relay: { config_source: 'extra.run_config of the training state of hf_x', base_lr: { muon: 0.001, adam: 0.0006 }, scheduled_lr_mult: 1 },
+    assume: 'The relay state of hf_x records this configuration. It applies here only if this snapshot comes from the same relay run.' } }, 0);
+  const [measured, hintLine] = hinted.split('<div class="ov-facts ov-hintline">');
+  const sentence = measured.slice(measured.lastIndexOf('<b>Selected snapshot</b>'));
+  assert.ok(sentence.includes('in the cloud relay log') && sentence.includes('peak LR and scheduled multiplier: not recorded for this snapshot'));
+  assert.ok(!sentence.includes('Muon') && !sentence.includes('scheduled 1') && !sentence.includes('hf_x'));
+  assert.ok(hintLine.includes('relay config seen elsewhere') && hintLine.includes('applies here only if') && hintLine.includes('Muon 0.001') && hintLine.includes('hf_x'));
+  // a multiplier borrowed from the other run's log says so and carries no absolute LR
+  const borrowed = O.scheduleFactsHtml(SCHED, { global_tokens: 2_224_160_768, side: { side: 'local' }, lr: { status: 'ok', lr_mult: 0.25, at_tokens: 2_224_000_000,
+    log: 'cloud', log_source: 'cloud relay log (no record in the local run log (metrics.jsonl) near this export)', log_matches_side: false,
+    config_note: "peak LR not computed: the multiplier comes from the other run's log", scheduled_lr_mult: 1, config_source: 'local run_start record' } }, 0);
+  assert.ok(borrowed.includes('class="ov-bad">in the cloud relay log (no record in the local run log') && !borrowed.includes('→ Muon'));
   const missing = O.scheduleFactsHtml(SCHED, { global_tokens: 5, lr: { status: 'not_recorded', reason: 'no lr_mult record within 40M tokens' } }, 0);
   assert.ok(missing.includes('LR not logged at this snapshot') && missing.includes('no lr_mult record within 40M tokens') && missing.includes('no live telemetry'));
   assert.ok(O.scheduleFactsHtml({ status: 'not_recorded', reason: 'no run_start' }, null, 0).includes('Schedule not recorded'));

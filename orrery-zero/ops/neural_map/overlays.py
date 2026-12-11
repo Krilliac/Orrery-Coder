@@ -1200,13 +1200,13 @@ def sync_overlays(
     index_key = tuple((str(e.get("id")), e.get("step"), e.get("global_tokens")) for e in entries)
     for sid, path in train_states or []:
         path = Path(path)
-        if sid is not None:
-            state_for[sid] = (path, "explicit")
-            continue
         try:
             st = path.stat()
         except OSError:
             log(f"[overlays] {path.name}: training state not found; skipped")
+            continue
+        if sid is not None:
+            state_for[sid] = (path, "explicit")
             continue
         key = (str(path), st.st_mtime_ns, st.st_size, index_key, json.dumps(handoff, sort_keys=True))
         if key not in _STATE_MATCH:
@@ -1459,12 +1459,18 @@ def _state_runs_cached(overlay_dir: Path, ids: list[str]) -> dict[str, dict[str,
     return _sidecar_facts_cached(overlay_dir, ids)["states"]
 
 
+LR_CLOUD_NOT_RECORDED = "peak LR and scheduled multiplier: not recorded for this snapshot"
+LR_LOG_NAMES = {"local": "local run log (metrics.jsonl)", "cloud": "cloud relay log"}
+
+
 def logged_lr(entry: dict[str, Any], sched: dict[str, Any], side: str | None = None) -> tuple[dict[str, Any] | None, int]:
     """The ``lr_mult`` record at or just before a snapshot, and the largest gap that still counts as "at" it.
 
-    Cloud-side snapshots are looked up in the cloud relay log and local ones in ``metrics.jsonl``; an export on
-    either side of the hand-off falls back to the other log. The gap limit is ``LR_MAX_GAP_TOKENS`` or 1% of
-    the run, whichever is smaller.
+    Cloud-side snapshots are looked up in the cloud relay log and local ones in ``metrics.jsonl``. Only an
+    export (``kind == "export"``) falls back to the other run's log, because an export at the hand-off belongs
+    to both; a checkpoint of one run is never given the other run's record. The record names its log in
+    ``log`` and ``log_source``, and ``log_matches_side`` is False for a fallback. The gap limit is
+    ``LR_MAX_GAP_TOKENS`` or 1% of the run, whichever is smaller.
     """
     cfg = sched.get("config")
     tokens = int(entry.get("global_tokens") or 0)
@@ -1473,11 +1479,15 @@ def logged_lr(entry: dict[str, Any], sched: dict[str, Any], side: str | None = N
     if cfg is not None:
         max_gap = min(max_gap, max(int(cfg["unit_tokens"]), int(cfg["total_tokens"]) // 100))
     cloud_first = side == "cloud" if side is not None else entry.get("kind") == "hf_cloud"
-    order = ("cloud", "local") if cloud_first else ("local", "cloud")
+    own, other = ("cloud", "local") if cloud_first else ("local", "cloud")
+    order = (own, other) if entry.get("kind") == "export" else (own,)
     for name in order:
         rec = lr_at_tokens(pts.get(name) or [], tokens, max_gap=max_gap)
         if rec is not None:
-            return dict(rec, log=name), max_gap
+            source = LR_LOG_NAMES[name]
+            if name != own:
+                source += f" (no record in the {LR_LOG_NAMES[own]} near this export)"
+            return dict(rec, log=name, log_source=source, log_matches_side=name == own), max_gap
     return None, max_gap
 
 
@@ -1595,9 +1605,6 @@ def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None,
         cfg, origin, cfg_source = sched.get("config"), 0, "local run_start record"
     elif own_origin is not None and isinstance(state_run.get("schedule"), dict):
         cfg, origin, cfg_source = state_run["schedule"], own_origin, "this snapshot's training state"
-    elif cloud.get("status") == "ok":
-        cfg, origin = cloud["config"], int(cloud["origin_tokens"])
-        cfg_source = f"relay state of {cloud['source_snapshot']} (not this snapshot's own state)"
     else:
         cfg, origin, cfg_source = None, 0, None
     rec, max_gap = logged_lr(entry, sched, side)
@@ -1607,14 +1614,30 @@ def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None,
     else:
         lr = dict(rec, status="ok", kind="measured")
         base = (cfg or {}).get("base_lr") or {}
-        for name in ("muon", "adam"):
-            if isinstance(base.get(name), (int, float)):
-                lr[f"{name}_lr"] = _sig(base[name] * rec["lr_mult"], 6)
+        # A multiplier logged by the other run is never multiplied by this run's base LR.
+        if rec["log_matches_side"]:
+            for name in ("muon", "adam"):
+                if isinstance(base.get(name), (int, float)):
+                    lr[f"{name}_lr"] = _sig(base[name] * rec["lr_mult"], 6)
+        elif cfg is not None:
+            lr["config_note"] = "peak LR not computed: the multiplier comes from the other run's log"
     if cfg is not None:
         lr["scheduled_lr_mult"] = _r(lr_mult_at(min(max(0, tokens - origin), cfg["total_tokens"]), cfg), 6)
         lr["config_source"] = cfg_source
     elif side == "cloud":
-        lr["config_note"] = f"peak LR and scheduled value {CLOUD_NOT_RECORDED}"
+        # No state of its own: nothing absolute is stated. Another relay state's config is a hint, kept apart.
+        lr["config_note"] = LR_CLOUD_NOT_RECORDED
+        if cloud.get("status") == "ok":
+            ccfg, corigin = cloud["config"], int(cloud["origin_tokens"])
+            hint: dict[str, Any] = {
+                "config_source": cloud["config_source"],
+                "base_lr": ccfg.get("base_lr"),
+                "scheduled_lr_mult": _r(lr_mult_at(min(max(0, tokens - corigin), ccfg["total_tokens"]), ccfg), 6),
+            }
+            lr["relay"] = hint
+            lr["assume"] = (
+                f"The relay state of {cloud['source_snapshot']} records this configuration. It applies here only if "
+                "this snapshot comes from the same relay run; nothing stored with this snapshot confirms that.")
     out["lr"] = lr
     out["global_tokens"] = tokens
     out["benchmark"] = match_receipt(entry, sidecar, _receipts_cached(baseline_dir))

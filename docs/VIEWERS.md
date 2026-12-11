@@ -651,7 +651,13 @@ scan and hash made while they were there. The server's watcher runs the same syn
 `--token-histogram` or `--train-state`; when nothing needs writing it loads nothing, and a state given
 without an `ID=` prefix is opened once to find its snapshot and not again while the file and the snapshot
 list are unchanged. `snapshot_dir` and `overlay_dir` are parameters of `sync_overlays` and `handle_get`
-(default `neural_map/snapshots` and the `overlays` directory beside it). A training state is opened with
+(default `neural_map/snapshots` and the `overlays` directory beside it); the server always passes
+`<run-dir>/neural_map/overlays`, so `--snapshot-dir` stays read only. A logged `lr_mult` is looked up in the
+snapshot's own run log; only an export may borrow the other run's record, the panel says which log it came
+from, and a borrowed multiplier is never multiplied by a base LR. A cloud snapshot without its own state shows
+"peak LR and scheduled multiplier: not recorded for this snapshot", with another relay state's config on a
+separate hint line. A `--train-state` file that does not exist is skipped with a log line, with or without an
+`ID=` prefix. A training state is opened with
 `mmap=True, weights_only=True`, reduced one tensor at a time, and two states are never open together. A
 state without an `ID=` prefix is matched to snapshots by step, or for a cloud state by hand-off tokens +
 `tokens_seen`; before it is used its norm gains and value lambdas are compared with the snapshot's

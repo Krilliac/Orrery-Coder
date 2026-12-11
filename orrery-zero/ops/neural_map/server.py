@@ -64,6 +64,12 @@ _PROMPT_ENGINE_LOCK = threading.Lock()
 PROMPT_MAX_BODY = 262144
 
 
+def overlay_dir() -> Path:
+    """Where overlay sidecars are written and read: always under the run directory, so ``--snapshot-dir`` stays
+    read only."""
+    return RUN_DIR / "neural_map" / "overlays"
+
+
 def prompt_engine() -> Any:
     """The process-wide prompt-mode engine (created on first use; it loads no model until a run asks for one)."""
     global _PROMPT_ENGINE
@@ -256,6 +262,7 @@ def maybe_sync_checkpoints(force: bool = False) -> dict[str, Any]:
             overlays.sync_overlays(
                 RUN_DIR, tok_dir=TOK_DIR, histogram_path=OVERLAY_OPTS["token_histogram"],
                 fim_rate=OVERLAY_OPTS["fim_rate"], train_states=OVERLAY_OPTS["train_states"], snapshot_dir=SNAP_DIR,
+                overlay_dir=overlay_dir(),
             )
         return {"status": "ok", "count": idx.get("count", 0)}
     except Exception as exc:
@@ -377,7 +384,7 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             return
 
         overlay = overlays.handle_get(path, run_dir=RUN_DIR, tok_dir=TOK_DIR, baseline_dir=OVERLAY_OPTS["baseline_dir"],
-                                      snapshot_dir=SNAP_DIR)
+                                      snapshot_dir=SNAP_DIR, overlay_dir=overlay_dir())
         if overlay is not None:
             self._send_bytes(overlay[2], overlay[1], overlay[0])
             return

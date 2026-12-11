@@ -282,7 +282,7 @@ export function optimizerHtml(opt, avail, snaps) {
     + `<div class="ov-cols"><div><div class="ov-h">Muon / NorMuon tensors · momentum ‖m‖<sub>F</sub> per layer</div>`
     + `<table class="ov-table"><thead><tr><th></th><th>o_proj</th><th>qkv_proj</th><th>down_proj</th><th>gate_up_proj</th><th title="NorMuon row gain of the layer's neurons, 5th–95th percentile. Above 1: rows whose orthogonalised update has been small. Not a step size.">row gain × p05–p95</th><th>min / max</th></tr></thead><tbody>${rows}</tbody></table></div>`
     + `<div><div class="ov-h">AdamW tensors · second moment <code>exp_avg_sq</code></div>`
-    + `<table class="ov-table"><thead><tr><th>tensor</th><th>count</th><th>mean (median over tensors)</th><th>max</th><th>zero entries</th></tr></thead><tbody>${adamRows}</tbody></table>`
+    + `<table class="ov-table"><thead><tr><th>tensor</th><th title="number of tensors in the group">n</th><th title="mean of exp_avg_sq per tensor; median over the tensors of the group">mean</th><th title="largest entry of exp_avg_sq">max</th><th title="share of entries that are exactly zero">zero</th></tr></thead><tbody>${adamRows}</tbody></table>`
     + `<div class="ov-note">Embedding rows the optimizer never updated (all-zero <code>exp_avg_sq</code>): <b>${isNum(ez.count) ? ez.count : '—'}</b>${Array.isArray(ez.ids) && ez.ids.length ? ` · ids ${esc(ez.ids.slice(0, 24).join(', '))}${ez.ids.length > 24 ? ', …' : ''}` : ''}. This is a different test from the Under-trained tokens tab: a row can receive gradient (for example through the tied output head) without its token ever appearing in the training data.</div>`
     + `<div class="ov-note">${esc((opt.neuron_field || {}).definition || '')} NorMuon stores one second moment per output row: for <code>gate_up_proj</code> those are the neurons' gate and up rows (the lens shows √(gate×up)); for <code>o_proj</code> and <code>down_proj</code> the rows are residual dimensions, so they are summarised here only.</div></div></div>`;
 }
@@ -387,10 +387,20 @@ export function scheduleFactsHtml(sched, snapOverlay, liveTok) {
   const cloud = sched.cloud;
   const lr = snapOverlay && snapOverlay.lr;
   const side = snapOverlay && snapOverlay.side && snapOverlay.side.side;
-  const peak = lr && isNum(lr.muon_lr) ? ` → Muon ${fmtSig(lr.muon_lr)} · AdamW ${fmtSig(lr.adam_lr)}` : (lr && lr.config_note ? ` <span class="ov-dim">(${esc(lr.config_note)})</span>` : '');
+  const peak = lr && isNum(lr.muon_lr) ? ` → Muon ${fmtSig(lr.muon_lr)} · AdamW ${fmtSig(lr.adam_lr)}` : '';
+  const note = lr && lr.config_note ? ` · <span class="ov-dim">${esc(lr.config_note)}</span>` : '';
+  const logSrc = lr && lr.log_source ? ` <span class="${lr.log_matches_side === false ? 'ov-bad' : 'ov-dim'}">in the ${esc(lr.log_source)}</span>` : '';
   const lrTxt = lr && lr.status === 'ok'
-    ? `${tag('meas')} recorded lr_mult <b>${fmtSig(lr.lr_mult, 4)}</b> at ${fmtTokens(lr.at_tokens)}${peak}`
-    : (snapOverlay ? `<span class="ov-dim">LR not logged at this snapshot${lr && lr.reason ? ` (${esc(lr.reason)})` : ''}</span>` : '<span class="ov-dim">loading…</span>');
+    ? `${tag('meas')} recorded lr_mult <b>${fmtSig(lr.lr_mult, 4)}</b> at ${fmtTokens(lr.at_tokens)}${logSrc}${peak}${note}`
+    : (snapOverlay ? `<span class="ov-dim">LR not logged at this snapshot${lr && lr.reason ? ` (${esc(lr.reason)})` : ''}</span>${note}` : '<span class="ov-dim">loading…</span>');
+  // Another relay state's config is a hint on its own line, never part of the measured sentence.
+  const relay = lr && lr.relay;
+  const hint = relay
+    ? `<div class="ov-facts ov-hintline"><span class="tag">relay config seen elsewhere</span> ${esc(lr.assume || '')} `
+      + `${relay.base_lr && isNum(relay.base_lr.muon) ? `It records peak LR Muon ${fmtSig(relay.base_lr.muon)} · AdamW ${fmtSig(relay.base_lr.adam)}` : 'It records no peak LR'}`
+      + `${isNum(relay.scheduled_lr_mult) ? ` and a scheduled multiplier of ${fmtSig(relay.scheduled_lr_mult, 4)} at this token count` : ''}. `
+      + `<span class="ov-dim">${esc(relay.config_source || '')}</span></div>`
+    : '';
   const sch = lr && isNum(lr.scheduled_lr_mult) ? ` · scheduled ${fmtSig(lr.scheduled_lr_mult, 4)} <span class="ov-dim">(${esc(lr.config_source || 'local run_start record')})</span>` : '';
   let cloudHtml = '';
   if (cloud && (sched.handoff || cloud.status === 'ok' || ((sched.recorded || {}).cloud || {}).count)) {
@@ -405,7 +415,8 @@ export function scheduleFactsHtml(sched, snapOverlay, liveTok) {
     + `${isNum(c.fp8.switch_tokens) ? `FP8 → BF16 at ${fmtTokens(c.fp8.switch_tokens)} (local run only).` : 'No FP8 → BF16 switch configured.'} <span class="ov-dim">${esc(sched.config_source)}</span></div>`
     + cloudHtml
     + `<div class="ov-facts"><b>Selected snapshot</b> ${snapOverlay ? fmtTokens(snapOverlay.global_tokens) : '—'}${side ? ` <span class="ov-dim">(${side === 'cloud' ? 'cloud relay' : 'local run'})</span>` : ''}: ${lrTxt}${sch}`
-    + `${liveTok > 0 ? ` · <b style="color:var(--green)">live</b> ${fmtTokens(liveTok)}` : ' · <span class="ov-dim">no live telemetry</span>'}</div>`;
+    + `${liveTok > 0 ? ` · <b style="color:var(--green)">live</b> ${fmtTokens(liveTok)}` : ' · <span class="ov-dim">no live telemetry</span>'}</div>`
+    + hint;
 }
 
 export function ropeFactsHtml(rope, mask) {
@@ -427,14 +438,18 @@ export function ropeFactsHtml(rope, mask) {
 const COL = { localCfg: '#b9a8ff', localRec: '#4fd8ff', cloudCfg: '#ff7ac8', cloudRec: '#ff7ac8', fp8: '#ffb347', live: '#5ff0b4', handoff: '#9fb0cf' };
 const CSS = `
 #ov-panel { position: fixed; left: 296px; right: 348px; bottom: 112px; height: min(46vh, 430px); z-index: 17; display: none;
+  container-type: inline-size; container-name: ovp;
   flex-direction: column; overflow: hidden; background: var(--panel-strong, rgba(8,13,28,.94)); }
 #ov-panel.open { display: flex; }
 #ov-panel .dock-head { gap: 8px; }
 #ov-title { flex: none; width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#ov-tabs { display: flex; gap: 4px; flex: 1; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+#ov-tabs { display: flex; gap: 4px; flex: 1; min-width: 0; flex-wrap: nowrap; overflow-x: auto; padding: 3px 2px;
+  scrollbar-width: thin; scrollbar-color: rgba(120,175,255,.32) transparent; }
 #ov-tabs .btn { padding: 3px 9px; font-size: 10px; flex: none; white-space: nowrap; }
 #ov-tabs .btn:focus-visible, .ov-card:focus-visible, .ov-jump:focus-visible, #ov-body:focus-visible { outline: 2px solid var(--cyan, #4fd8ff); outline-offset: 1px; }
-#ov-body { flex: 1; overflow: auto; padding: 10px 14px 12px; font-size: 11px; line-height: 1.5; display: flex; flex-direction: column; gap: 9px; user-select: text; }
+#ov-body { flex: 1; overflow: auto; padding: 0 14px 12px; font-size: 11px; line-height: 1.5; display: flex; flex-direction: column; gap: 9px; user-select: text; }
+/* the top inset is a spacer, not padding, so a sticky table header rests flush against the top edge */
+#ov-body::before { content: ""; flex: none; height: 1px; }
 #ov-body::-webkit-scrollbar { width: 5px; height: 5px; }
 #ov-body::-webkit-scrollbar-thumb { background: rgba(120,175,255,.25); border-radius: 3px; }
 #ov-body code { font-family: var(--mono); font-variant-ligatures: none; }
@@ -455,7 +470,7 @@ const CSS = `
 button.ov-card { font: inherit; color: inherit; text-align: left; cursor: pointer; display: block; width: 100%; }
 button.ov-card span { display: block; }
 .ov-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 10px; }
-.ov-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 3px 8px 3px 0; border-bottom: 1px solid rgba(120,175,255,.18); white-space: nowrap; position: sticky; top: -10px; background: var(--panel-strong, #080d1c); }
+.ov-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 3px 8px 3px 0; border-bottom: 1px solid rgba(120,175,255,.18); white-space: nowrap; position: sticky; top: 0; z-index: 1; background: #080d1c; }
 .ov-table td { padding: 2px 8px 2px 0; border-bottom: 1px solid rgba(120,175,255,.06); white-space: nowrap; }
 .ov-table td code, #tooltip, #tooltip code { font-variant-ligatures: none; }
 .ov-table td.ov-bar { position: relative; min-width: 74px; }
@@ -464,7 +479,8 @@ button.ov-card span { display: block; }
 .ov-table tr.ov-group th { position: static; padding-top: 8px; font-size: 10px; }
 .ov-table tr.ov-group.ov-never th { color: #ff5c7a; } .ov-table tr.ov-group.ov-weak th { color: #ffb02e; }
 .ov-cols { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 18px; }
-.ov-cols > div { min-width: 0; overflow-x: auto; }
+/* no overflow on the columns: an overflow box would become the scroll container of the sticky table headers */
+.ov-cols > div { min-width: 0; }
 .ov-strip { display: flex; flex-wrap: wrap; gap: 4px; }
 .ov-chip { font-family: var(--mono); font-size: 9.5px; padding: 2px 6px; border-radius: 5px; background: rgba(14,22,44,.72); border: 1px solid rgba(120,175,255,.13); }
 .ov-chip.ov-sel { border-color: #fff; }
@@ -484,9 +500,11 @@ button.ov-card span { display: block; }
 .gk.ring.weak { border-style: dashed; }
 .glyph-key .gk-sub { grid-column: 1 / -1; margin-top: 4px; font-size: 9px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 #legend-bar.ov-nodata { filter: grayscale(1) opacity(.4); }
-@media (max-width: 1250px) { .ov-cols, .ov-charts { grid-template-columns: 1fr; } }
-@media (max-width: 1180px) { #ov-panel { left: 12px; right: 12px; z-index: 22; } }
-@media (max-width: 760px) { #ov-title { width: 120px; } }
+.ov-hintline { color: var(--muted); }
+/* Layout follows the panel's own width, not the window's: the side panels take a fixed 644 px. */
+@container ovp (max-width: 900px) { .ov-cols, .ov-charts { grid-template-columns: 1fr; } }
+@container ovp (max-width: 860px) { #ov-title { width: auto; max-width: 170px; } #ov-title .ov-tpre { display: none; } }
+@media (max-width: 1440px) { #ov-panel { left: 12px; right: 12px; z-index: 22; } }
 `;
 const NEVER_HEX = 0xff3b6b, WEAK_HEX = 0xffb02e;
 const MARKER_PX = 19;     // ring diameter of an under-trained marker, in CSS pixels at any distance
@@ -515,7 +533,7 @@ function start(host) {
     const b = document.createElement('button');
     b.className = 'btn'; b.dataset.tab = key; b.id = `ov-tab-${key}`; b.textContent = label;
     b.setAttribute('role', 'tab'); b.setAttribute('aria-controls', 'ov-body');
-    b.onclick = () => { ui.tab = key; renderPanel(); };
+    b.onclick = () => { ui.tab = key; renderPanel(); bodyEl.scrollTop = 0; };
     tabsEl.appendChild(b);
   }
   // Arrow keys move along the tab row (the page's own shortcuts leave keys on a focused button alone).
@@ -527,7 +545,9 @@ function start(host) {
     e.preventDefault(); e.stopPropagation();
     ui.tab = TABS[to][0];
     renderPanel();
+    bodyEl.scrollTop = 0;
     tabBtn(ui.tab).focus();
+    tabBtn(ui.tab).scrollIntoView({ inline: 'nearest', block: 'nearest' });
   });
   bodyEl.addEventListener('click', (e) => {
     const chip = e.target.closest && e.target.closest('.ov-jump');
@@ -539,14 +559,20 @@ function start(host) {
   openBtn.setAttribute('aria-expanded', 'false'); openBtn.setAttribute('aria-controls', 'ov-panel');
   const actions = document.querySelector('.top-actions');
   if (actions) actions.insertBefore(openBtn, actions.firstChild);
-  const setOpen = (on, tab, focus = false) => {
+  const setOpen = (on, tab, focus = false, openerTab = null) => {
     const had = panel.contains(document.activeElement);
+    const tabChanged = !!tab && tab !== ui.tab;
     ui.open = on; if (tab) ui.tab = tab;
+    if (on) ui.openerTab = openerTab;
     panel.classList.toggle('open', on);
     openBtn.classList.toggle('active', on);
     openBtn.setAttribute('aria-expanded', String(on));
-    if (on) { renderPanel(); avoidOtherPanels(); if (focus) tabBtn(ui.tab).focus(); }
-    else if (had || focus) openBtn.focus();
+    if (on) { renderPanel(); if (tabChanged) bodyEl.scrollTop = 0; avoidOtherPanels(); if (focus) tabBtn(ui.tab).focus(); }
+    else if (had || focus) {
+      // back to whatever opened the panel: an anatomy card (re-created on every refresh, so found again by tab) or the button
+      const card = ui.openerTab && document.querySelector(`.ov-card[data-tab="${ui.openerTab}"]`);
+      (card || openBtn).focus();
+    }
   };
   openBtn.onclick = () => setOpen(!ui.open, null, true);
   panel.querySelector('#ov-close').onclick = () => setOpen(false, null, true);
@@ -640,13 +666,18 @@ function start(host) {
       g.textAlign = 'left'; g.fillStyle = COL.localRec; g.fillText('logged, local', box.l + 6, yl);
       g.textAlign = 'right'; g.fillStyle = COL.localCfg; g.fillText('local run_start schedule', Math.min(box.r - 4, X(c.stable_end_tokens) - 6), yl);
       if (inX(handoff)) {
-        const xh = X(handoff) + 9;
+        // the cloud labels start right of the hand-off, or right of a marker line that would cut through them
+        const bandLabel = cloud ? 'cloud relay schedule (band)' : 'cloud relay schedule: not recorded';
+        const wLab = g.measureText(bandLabel).width;
+        let xh = X(handoff) + 9;
+        for (const t of [snapTok, liveTok].filter((v) => isNum(v) && v >= x0 && v <= x1).sort((a, b) => a - b)) {
+          if (X(t) > xh - 6 && X(t) < xh + wLab + 4) xh = X(t) + 7;
+        }
+        xh = Math.max(box.l + 4, Math.min(xh, box.r - wLab - 4));
         g.textAlign = 'left';
         if (((sched.recorded || {}).cloud || {}).count) { g.fillStyle = COL.cloudRec; g.fillText('logged, cloud', xh, yl + 12); }
         g.fillStyle = 'rgba(255,122,200,0.75)';
-        g.fillText(cloud ? 'cloud relay schedule (band)' : 'cloud relay schedule: not recorded', xh, yl + 24);
-        g.fillStyle = COL.handoff;
-        g.fillText(`hand-off ${fmtTokens(handoff)}: the relay restarts its warm-up, so its logged line begins near 0`, xh, box.b - 18);
+        g.fillText(bandLabel, xh, yl + 24);
       }
     }
     if (inX(c.fp8.switch_tokens)) {
@@ -654,16 +685,32 @@ function start(host) {
       g.fillText(`local config: decay starts, FP8→BF16 · ${fmtTokens(c.fp8.switch_tokens)}`, X(c.fp8.switch_tokens) - 4, box.b - 6);
     }
     // markers: selected snapshot and live
-    const mark = (t, color, label, dy) => {
+    const mark = (t, color, label, dy, align) => {
       if (!(t >= x0 && t <= x1)) return;
       const x = X(t);
       g.strokeStyle = color; g.lineWidth = 1.2; g.beginPath(); g.moveTo(x, box.t + 2); g.lineTo(x, box.b); g.stroke();
       g.fillStyle = color; g.beginPath(); g.moveTo(x, box.t + 2); g.lineTo(x - 4, box.t - 5); g.lineTo(x + 4, box.t - 5); g.closePath(); g.fill();
-      g.textAlign = x > (box.l + box.r) / 2 ? 'right' : 'left';
-      g.fillText(label, x + (g.textAlign === 'right' ? -6 : 6), box.t + dy);
+      const w = g.measureText(label).width + 8;
+      let side = align || (x > (box.l + box.r) / 2 ? 'right' : 'left');
+      if (side === 'right' && x - w < box.l) side = 'left';
+      if (side === 'left' && x + w > box.r) side = 'right';
+      // a dark plate keeps the label readable where another line runs behind it
+      g.fillStyle = 'rgba(8,13,28,0.86)';
+      g.fillRect(side === 'right' ? x - w - 1 : x + 3, box.t + dy - 9, w - 2, 12);
+      g.fillStyle = color; g.textAlign = side;
+      g.fillText(label, x + (side === 'right' ? -6 : 6), box.t + dy);
     };
-    if (liveTok > 0) mark(liveTok, COL.live, `live ${fmtTokens(liveTok)}`, 76);
-    if (isNum(snapTok)) mark(snapTok, '#ffffff', `you are here ${fmtTokens(snapTok)}`, 64);
+    // When the two marker lines are close their labels go to opposite sides, away from each other.
+    const hereLabel = `you are here ${fmtTokens(snapTok)}`, liveLabel = `live ${fmtTokens(liveTok)}`;
+    const bothIn = liveTok > 0 && isNum(snapTok) && liveTok >= x0 && liveTok <= x1 && snapTok >= x0 && snapTok <= x1;
+    const near = bothIn && Math.abs(X(liveTok) - X(snapTok)) < Math.max(g.measureText(hereLabel).width, g.measureText(liveLabel).width) + 16;
+    // ... unless that would push "you are here" across the hand-off line; then it stays on the live side, on its plate
+    const hw = g.measureText(hereLabel).width + 10;
+    const crossesHandoff = inX(handoff) && snapTok > handoff && X(snapTok) - hw < X(handoff) + 4;
+    const hereSide = near ? (snapTok <= liveTok ? (crossesHandoff ? 'left' : 'right') : 'left') : undefined;
+    const liveSide = near ? (snapTok <= liveTok ? 'left' : 'right') : undefined;
+    if (liveTok > 0) mark(liveTok, COL.live, liveLabel, 76, liveSide);
+    if (isNum(snapTok)) mark(snapTok, '#ffffff', hereLabel, 64, hereSide);
   }
 
   function drawRope(cv, rope) {
@@ -705,8 +752,8 @@ function start(host) {
     const snap = host.curSnap();
     const ov = cur();
     const titleEl = panel.querySelector('#ov-title');
-    titleEl.textContent = `Training signals · ${snap ? snap.label : 'no snapshot'}`;
-    titleEl.title = titleEl.textContent;
+    titleEl.innerHTML = `<span class="ov-tpre">Training signals · </span>${esc(snap ? snap.label : 'no snapshot')}`;
+    titleEl.title = `Training signals · ${snap ? snap.label : 'no snapshot'}`;
     const run = ui.run;
     if (!run) { bodyEl.innerHTML = missing('Overlay data not loaded', 'The server did not answer /api/overlays/run.'); return; }
     const wait = snap && !ov ? '<div class="ov-note">loading this snapshot\'s overlay…</div>' : '';
@@ -730,7 +777,7 @@ function start(host) {
         + `<span><i class="band" style="border-color:${COL.cloudCfg}"></i>cloud relay schedule ${cloudOk ? '(structural, from a relay state)' : '· not recorded'}</span>`
         + `<span><i style="border-color:${COL.cloudRec}"></i>logged, cloud relay · ${sched.recorded.cloud.count} train records</span>`
         + `<span><i class="dia"></i>logged LR at a snapshot</span><span><i style="border-color:#fff"></i>selected snapshot</span><span><i style="border-color:${COL.live}"></i>live</span>`
-        + `<span><i class="dot" style="border-color:${COL.handoff}"></i>hand-off to the cloud relay</span>`
+        + `<span><i class="dot" style="border-color:${COL.handoff}"></i>hand-off to the cloud relay${sched.handoff ? ` at ${fmtTokens(sched.handoff.global_tokens)}: the relay restarts its warm-up, so its logged line begins near 0` : ''}</span>`
         + `<span><i class="dot" style="border-color:${COL.fp8}"></i>local config: decay start and FP8 → BF16</span></div>`;
       bodyEl.insertAdjacentHTML('beforeend', `<div><div class="ov-h">Logged learning-rate multiplier at each snapshot ${tag('meas')}</div><div class="ov-strip">${snapshotLrStripHtml(snaps, snap && snap.id)}</div></div>`);
       const snapTok = snap ? snap.global_tokens : null;
@@ -787,7 +834,7 @@ function start(host) {
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false, sizeAttenuation: false }));
     sp.scale.set(wPx * pxUnit(), hPx * pxUnit(), 1);
     sp.center.set(0.5, 0);
-    sp.renderOrder = 9;
+    sp.renderOrder = 12;      // above the storey labels (10)
     return sp;
   }
   function disposeMarkers() {
@@ -875,7 +922,7 @@ function start(host) {
       + `<span class="v" style="color:#ff5c7a">${s.has ? s.never : '—'}</span><span class="s">${s.has ? `never seen · ${s.weak} weak` : (ov ? 'not recorded' : 'loading…')}</span></button>`
       + `<button type="button" class="kv-card ov-card" data-tab="fp8" title="${esc(p && p.status === 'ok' ? `Precision regime, ${p.config_source || ''}; recorded learning-rate multiplier (opens FP8 precision)` : (p && p.reason) || 'no overlay data')}"><span class="k">Precision · LR</span>`
       + `<span class="v ${prec === 'FP8' ? 'ov-fp8' : prec === 'BF16' ? 'ov-bf16' : 'ov-dim'}"${prec === 'not recorded' || prec === 'loading…' ? ' style="font-size:11px"' : ''}>${prec}</span><span class="s">${esc(lr)}</span></button>`);
-    grid.querySelectorAll('.ov-card').forEach((n) => { n.onclick = () => setOpen(true, n.dataset.tab, true); });
+    grid.querySelectorAll('.ov-card').forEach((n) => { n.onclick = () => setOpen(true, n.dataset.tab, true, n.dataset.tab); });
   }
   if (inspBody) new MutationObserver(() => { if (!inspBody.querySelector('.ov-card')) injectAnatomy(); }).observe(inspBody, { childList: true });
 
