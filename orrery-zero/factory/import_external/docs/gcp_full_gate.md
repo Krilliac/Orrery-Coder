@@ -317,6 +317,12 @@ Why mixing is allowed here: a task that finished under `OLD` contained no docume
 `decontam_unanalyzable` drop instead of an exception) cannot change its output; the per-task exception handler and the
 `planned_tasks` refactor change no output either. Do not use the allowance for a change that can alter outputs.
 
+The operator must check the whole `OLD..NEW` diff of gate code (`git diff OLD NEW -- orrery-zero orrery`), not only the
+fix branch. For the run that prompted this, `OLD..NEW` also contains commits 81088ba, d6c6285 and 0536977, which touch
+`langscope`, `licence`, `adapters/stack_v3_train`, `spec` and `extra_langs`. Reading (by code review, not by a run): they do not
+change `stack_v3_train_fresh` output, because its config lists only the 25 canonical languages, `extended_for` is False and
+the `_NEW_LANGS` branches never fire. Re-read the diff for any other run.
+
 1. Commit the fix on a clean tree and note `NEW` (`git rev-parse HEAD`) and `OLD` (the commit in the finished tasks' `shard.json`).
 2. Pack a new bundle at `NEW` (step 2 of the commands above, same freeze and v4 index) and upload it over the run's bundle:
    `gcloud storage cp gate_bundle/gate_bundle.tar.gz gate_bundle/BUNDLE.json gs://$BUCKET/$RUN/bundle/`.
@@ -327,8 +333,9 @@ Why mixing is allowed here: a task that finished under `OLD` contained no docume
    verifies it, and logs `bundle fetched|cached: ... commit <sha>` in `logs/phase_a-<i>/run.log`. It writes `plan/<i>.txt`
    again, restores and verifies the finished tasks, and works through the rest. Every Phase A VM of the run must have run
    once under the new script (a VM with nothing left to do still writes its plan), or the merge refuses the missing plan.
-4. When every `vm/<i>.DONE` exists, create the merge VM with `vm-count=$N` and `allow-commits=<OLD>` (several: `OLD1;OLD2`):
-   `--metadata=role=merge,bucket=$BUCKET,run=$RUN,revision=$REV,vm-count=$N,allow-commits=<OLD>,expect-shards=8192` plus the same
+4. When every `vm/<i>.DONE` exists, create the merge VM with `vm-count=$N` and `allow-commits` set to the full 40-hex sha of
+   `OLD` (several: `OLD1;OLD2`). Quote the value, or the `;` ends the shell command:
+   `--metadata="role=merge,bucket=$BUCKET,run=$RUN,revision=$REV,vm-count=$N,allow-commits=<OLD 40-hex>,expect-shards=8192"` plus the same
    `--metadata-from-file=startup-script=...,gate-args=gate_args.txt`. The merge's own commit is the new bundle's.
 5. After the merge, read `family/.../GATE-REPORT.json` `sharded`: `allowed_code_commits` is `[OLD]` and `shards_by_code_commit`
    shows how many shards each commit gated.

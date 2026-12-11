@@ -81,10 +81,19 @@ if [ ! -f /opt/gate/bundle/BUNDLE.json ] || [ "$(cat /opt/gate/bundle.sha 2>/dev
   rm -rf /opt/gate/unpack /opt/gate/bundle.old; mkdir -p /opt/gate/unpack
   tar -xzf /opt/gate/gate_bundle.tar.gz -C /opt/gate/unpack || fail "cannot unpack the bundle"
   [ -f /opt/gate/unpack/bundle/BUNDLE.json ] || fail "the bundle archive has no bundle/BUNDLE.json"
-  [ -d /opt/gate/bundle ] && mv /opt/gate/bundle /opt/gate/bundle.old
-  mv /opt/gate/unpack/bundle /opt/gate/bundle || fail "cannot move the new bundle into place"
-  printf '%s\n' "$BSHA" > /opt/gate/bundle.sha
+  # the tarball and the uploaded BUNDLE.json must be the same pack (pack copies one file to both); the old bundle and its
+  # stamp stay untouched when they are not
+  USHA=$(sha256sum /opt/gate/unpack/bundle/BUNDLE.json | cut -d' ' -f1)
+  [ "$USHA" = "$BSHA" ] || fail "gate_bundle.tar.gz holds a BUNDLE.json (sha256 $USHA) that is not the uploaded BUNDLE.json ($BSHA): upload both files from one pack"
+  if [ -e /opt/gate/bundle ]; then
+    mv -T /opt/gate/bundle /opt/gate/bundle.old || fail "cannot move the cached bundle aside"
+  fi
+  if [ -e /opt/gate/bundle ] || ! mv -T /opt/gate/unpack/bundle /opt/gate/bundle; then
+    [ -e /opt/gate/bundle.old ] && [ ! -e /opt/gate/bundle ] && mv -T /opt/gate/bundle.old /opt/gate/bundle  # put the old one back
+    fail "cannot move the new bundle into place"
+  fi
   rm -rf /opt/gate/bundle.old; rm -f /opt/v/.ok
+  printf '%s\n' "$BSHA" > /opt/gate/bundle.sha
   BSRC=fetched
 else BSRC=cached; fi
 log "bundle $BSRC: BUNDLE.json sha256 $BSHA, commit $(/opt/v/bin/python -c "import json;print(json.load(open('/opt/gate/bundle/BUNDLE.json'))['commit'])" 2>/dev/null || python3 -c "import json;print(json.load(open('/opt/gate/bundle/BUNDLE.json'))['commit'])")"

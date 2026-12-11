@@ -2,6 +2,7 @@
 prefiltered Stack v3 layout (one parquet row per file) yields the same rows as the repository layout. Synthetic data only."""
 from __future__ import annotations
 
+import argparse
 import gzip
 import importlib.util
 import json
@@ -649,3 +650,52 @@ def test_plan_tasks_command_reports_a_bad_source_as_an_error(tmp_path, capsys):
     rc = gj.main(["plan-tasks", "--inputs-root", str(tmp_path), "--task-rows", "5", "--source", "no_such_source",
                   "--revision", REV, "--input-layout", "file_rows", "--out", str(tmp_path / "p.txt")])
     assert rc == 2 and capsys.readouterr().err.startswith("error:")
+
+
+def test_an_allowed_commit_does_not_excuse_another_identity(tmp_path):
+    spec = make_spec()
+    rows = _shard_rows()
+    names = []
+    other_cfg = GateConfig.load(disabled={"decon", "hygiene"})  # a different gate configuration
+    for f, units in TASKS:
+        (tmp_path / "in" / f).mkdir(parents=True, exist_ok=True)
+        odd = units == ["s1#1"]
+        setup = GateSetup(spec=spec, cfg=other_cfg if odd else CFG, opts=RunOptions(**OPTS),
+                          chain=build_chain(other_cfg if odd else CFG), hasher=_hasher(), canary_report=dict(NO_CANARIES))
+        setup.code_commit = "b" * 40 if odd else "a" * 40
+        gate_shard(setup, _factory(rows), tmp_path / "in" / f, tmp_path / "work" / _tname(units), units=units)
+        names.append(f"{_tname(units)}/out")
+    merger = _setup(spec)
+    merger.code_commit = "a" * 40
+    merger.allow_commits = ("b" * 40,)
+    res = merge_shards(merger, ListAdapter({}), tmp_path / "work", names, tmp_path / "o", tmp_path / "m")
+    assert res.exit_code != 0 and "another identity" in res.message and "s1_1/out" in res.message
+
+
+def test_plan_tasks_command_reports_a_bad_revision_as_an_error(tmp_path, capsys):
+    gj = _gate_job()
+    rc = gj.main(["plan-tasks", "--inputs-root", str(tmp_path), "--task-rows", "5", "--source", "stack_v3_train_fresh",
+                  "--revision", "not-a-sha", "--input-layout", "file_rows", "--out", str(tmp_path / "p.txt")])
+    assert rc == 2 and capsys.readouterr().err.startswith("error:") and not (tmp_path / "p.txt").exists()
+
+
+@pytest.mark.parametrize("value", ["", "abc1234", "A" * 40, "a" * 39, "a" * 41, "g" * 40])
+def test_allow_code_commit_rejects_anything_but_a_full_lowercase_sha(value):
+    from import_external import cli
+
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli._commit_arg(value)
+
+
+def test_allow_code_commit_accepts_a_full_sha_on_the_merge_command_only():
+    from import_external import cli
+
+    full = "0123456789abcdef" * 2 + "01234567"
+    assert cli._commit_arg(full) == full
+    base = ["--source", "s", "--shards-root", "r", "--shard-list", "l", "--merge-work", "w", "--revision", "x",
+            "--v4-index", "i", "--eval-freeze", "f"]
+    p = cli._parser()
+    a = p.parse_args(["merge-shards", "--allow-code-commit", full, "--allow-code-commit", "f" * 40, *base])
+    assert a.allow_code_commit == [full, "f" * 40]
+    with pytest.raises(SystemExit):
+        p.parse_args(["merge-shards", "--allow-code-commit", "abc1234", *base])

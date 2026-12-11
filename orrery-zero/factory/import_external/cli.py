@@ -41,8 +41,8 @@ INPUT_LAYOUTS = ("default", "file_rows")
 
 
 def _commit_arg(value: str) -> str:
-    if not re.fullmatch(r"[0-9a-f]{7,64}", value):
-        raise argparse.ArgumentTypeError(f"not a commit sha (7-64 lowercase hex digits): {value!r}")
+    if not re.fullmatch(r"[0-9a-f]{40}", value):  # shard.json records the full sha, and the comparison is exact
+        raise argparse.ArgumentTypeError(f"not a full commit sha (40 lowercase hex digits): {value!r}")
     return value
 
 
