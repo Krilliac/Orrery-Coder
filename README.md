@@ -13,6 +13,9 @@ training tokens (weights at ≈2.44 B; see [TRAINING.md §8](docs/TRAINING.md#8-
 (Neural Cathedral, [docs/VIEWERS.md](docs/VIEWERS.md)). Shapes and colours are weight statistics, not
 activations.</sub>
 
+**Video tour (4 min):** [LLM Training in 3D | Inside Orrery 1B, Layer by Layer](https://www.youtube.com/watch?v=a34s9X4jV3A),
+the Neural Cathedral stepping through the training checkpoints.
+
 ## Abstract
 
 `zero-core-1b-gqa` is a 20-layer, 2,048-wide transformer with grouped-query attention (16 query /

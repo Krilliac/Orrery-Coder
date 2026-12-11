@@ -18,6 +18,10 @@ been checked.
 The Neural Cathedral front end (`neural_map/index.html`) is under active development; this document
 describes the version on the current branch.
 
+A 4-minute video tour of the Neural Cathedral across the training checkpoints:
+[LLM Training in 3D | Inside Orrery 1B, Layer by Layer](https://www.youtube.com/watch?v=a34s9X4jV3A).
+It was recorded from an earlier build, so some controls described below may look different in it.
+
 ---
 
 ## 1. Command Center (`:8788`)
