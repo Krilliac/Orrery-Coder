@@ -231,6 +231,13 @@ def build(
     return manifest
 
 
+def refuse_unshardable(row: dict, where: str) -> None:
+    """Rows of the compiled_pairs family carry ``meta.split``; anything but ``"train"`` (prototype output) must not reach a shard."""
+    meta = row.get("meta") if isinstance(row, dict) else None
+    if isinstance(meta, dict) and meta.get("source") == "compiled_pairs" and meta.get("split") != "train":
+        raise ValueError(f"{where}: compiled_pairs document with meta.split={meta.get('split')!r} refused (only 'train' may be sharded)")
+
+
 def _read_jsonl(path: Path) -> list[list[Segment]]:
     docs: list[list[Segment]] = []
     with Path(path).open("r", encoding="utf-8") as f:
@@ -238,7 +245,9 @@ def _read_jsonl(path: Path) -> list[list[Segment]]:
             if not line.strip():
                 continue
             try:
-                segs = json.loads(line)["segments"]
+                row = json.loads(line)
+                refuse_unshardable(row, f"{path}:{ln}")
+                segs = row["segments"]
                 docs.append([Segment(str(s.get("text", "")), s.get("special_id"), bool(s.get("supervised", True))) for s in segs])
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 raise ValueError(f"{path}:{ln}: not a structured document ({exc})") from exc

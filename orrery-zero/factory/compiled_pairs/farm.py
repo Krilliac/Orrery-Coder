@@ -11,7 +11,7 @@ Sandbox, for EVERY process that touches a unit (compilers and ``c++filt``), fail
     network namespaces (no network at all), no inherited environment;
   * the only filesystem it sees: ``/usr`` read-only (the toolchain; ``/bin /lib /lib64 /sbin`` are symlinks into it),
     ``/stubs`` read-only, ``/in`` (the one source file) read-only, ``/out`` (a fresh empty host directory, the only writable
-    place that outlives the process), a private ``/tmp`` tmpfs, ``/proc`` and ``/dev``; for Rust the rustc sysroot read-only at
+    place that outlives the process), a private ``/tmp`` tmpfs, ``/dev`` (no ``/proc``: its mountinfo would show host paths); for Rust the rustc sysroot read-only at
     ``/opt/rust``. No ``/home``, ``/mnt``, ``/run`` (so no WSL interop socket and no Windows drive), ``/root``, ``/etc``;
   * ``prlimit`` (CPU, address space, file size, open files, processes, no core) and ``timeout -k`` inside bwrap;
   * ``-nostdinc -isystem /stubs`` for C and C++, and ``-ffile-prefix-map=/in=.`` / ``--remap-path-prefix /in=.`` so even the
@@ -72,11 +72,13 @@ def sandbox_prefix(timeout: int, as_bytes: int, indir: Path, outdir: Path, rust_
            "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LC_ALL", "C", "--setenv", "HOME", SANDBOX_OUT,
            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
            "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin",
-           "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+           "--hostname", "sandbox", "--dev", "/dev", "--tmpfs", "/tmp",
            "--ro-bind", str(STUBS), SANDBOX_STUBS, "--ro-bind", str(indir), SANDBOX_IN, "--bind", str(outdir), SANDBOX_OUT,
            "--chdir", SANDBOX_OUT]
     if rust_sysroot:
-        cmd += ["--ro-bind", rust_sysroot, SANDBOX_RUST]
+        # No /proc in the sandbox (its mountinfo would show host paths), so ld.so cannot resolve rustc's $ORIGIN rpath: say where
+        # the libraries are instead. rustc is also told its sysroot explicitly (see rust_cmd).
+        cmd += ["--ro-bind", rust_sysroot, SANDBOX_RUST, "--setenv", "LD_LIBRARY_PATH", f"{SANDBOX_RUST}/lib"]
     cmd += ["--", "prlimit", f"--cpu={timeout + 5}", f"--as={as_bytes}", "--fsize=67108864", "--nofile=256", "--nproc=512",
             "--core=0", "timeout", "-k", "2", str(timeout)]
     return cmd
@@ -92,14 +94,22 @@ def check_isolation(rust_sysroot: Optional[str] = None) -> None:
         indir, outdir = Path(d) / "in", Path(d) / "out"
         indir.mkdir()
         outdir.mkdir()
-        probes = " && ".join(f"test ! -e {p}" for p in FORBIDDEN_IN_SANDBOX) + " && test ! -e /proc/self/root/mnt"
-        argv = sandbox_prefix(10, 1 << 30, indir, outdir, rust_sysroot) + ["sh", "-c", probes + " && cat /proc/net/dev"]
+        probes = " && ".join([f"test ! -e {p}" for p in FORBIDDEN_IN_SANDBOX] + ["test ! -e /proc/self", 'test "$(hostname)" = sandbox'])
+        argv = sandbox_prefix(10, 1 << 30, indir, outdir, rust_sysroot) + ["sh", "-c", probes]
+        # The network probe needs /proc/net/dev, so it gets a throwaway sandbox WITH /proc; no unit ever runs there.
+        net = sandbox_prefix(10, 1 << 30, indir, outdir, rust_sysroot)
+        net[net.index("--dev"):net.index("--dev")] = ["--proc", "/proc"]
+        net += ["cat", "/proc/net/dev"]
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                raise FarmError(f"sandbox probe failed (bwrap unusable, a host path is visible, /proc is present or the hostname leaks): "
+                                f"rc={r.returncode} {r.stderr.strip()[:300]}")
+            r = subprocess.run(net, capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise FarmError(f"cannot run bwrap: {exc}") from exc
         if r.returncode != 0:
-            raise FarmError(f"sandbox probe failed (bwrap unusable or a host path is visible inside): rc={r.returncode} {r.stderr.strip()[:300]}")
+            raise FarmError(f"sandbox probe failed (network probe): rc={r.returncode} {r.stderr.strip()[:300]}")
         ifaces = [ln.split(":")[0].strip() for ln in r.stdout.splitlines()[2:] if ":" in ln]
         if any(i != "lo" for i in ifaces):
             raise FarmError(f"network namespace is not isolated, interfaces: {ifaces}")
@@ -171,7 +181,7 @@ def rust_cmd(opt: str, name: str, out: str, mode: str, crate_type: str, legacy_m
     lvl = {"O0": "0", "O2": "2", "Os": "s"}[opt]
     cmd = [f"{SANDBOX_RUST}/bin/rustc", "--edition", "2021", "--crate-type", crate_type, "--crate-name", "unit", "--cap-lints", "allow",
            "-C", f"opt-level={lvl}", "-C", "debuginfo=0", "-C", "force-unwind-tables=no", "-C", "codegen-units=1", "--color", "never",
-           "--remap-path-prefix", f"{SANDBOX_IN}=."]
+           "--sysroot", SANDBOX_RUST, "--remap-path-prefix", f"{SANDBOX_IN}=.", "--remap-path-prefix", f"{SANDBOX_RUST}=/rustc"]
     if legacy_mangling:  # v0 is the default on recent nightlies; the legacy scheme is what noise.demangle_rust_legacy decodes
         cmd += ["-Z", "unstable-options", "-C", "symbol-mangling-version=legacy"]
     cmd += ["--emit=metadata"] if mode == "check" else ["--emit=asm"]

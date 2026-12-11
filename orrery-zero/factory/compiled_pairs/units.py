@@ -45,17 +45,16 @@ _ANGLE = re.compile(r"^\s*<([^>]+)>\s*$")
 _C_BANNED = re.compile(r"\b(asm|__asm__|__asm|_Pragma|__has_include|__has_include_next|__has_embed|__has_c_attribute)\b|\.incbin"
                        r"|#[ \t]*pragma[ \t]+(?:comment|weak|GCC[ \t]+dependency|include_alias)\b")
 _FUNC = re.compile(r"\)\s*\{")
-_TRIGRAPHS = (("??=", "#"), ("??/", "\\"), ("??'", "^"), ("??(", "["), ("??)", "]"), ("??!", "|"), ("??<", "{"), ("??>", "}"), ("??-", "~"))
+# Trigraphs are NOT mapped: gcc and clang in gnu modes ignore them, so mapping them would make the filter read a different file than
+# the compiler. Any `??` + one of `=/'()!<>-` rejects the unit instead.
+_TRIGRAPH_ANY = re.compile(r"\?\?[=/'()!<>-]")
 _SPLICE = re.compile(r"\\[ \t]*\r?\n")
 
 
 def c_translation_phases_1_to_3(text: str) -> str:
-    """What the preprocessor sees after phases 1-3: trigraphs mapped (even though gnu modes ignore them: stricter is safe),
-    backslash-newline splices joined (also with trailing blanks, which gcc accepts), comments replaced by one space
+    """What the preprocessor sees after phases 1-3 (trigraphs are rejected earlier, never mapped): backslash-newline splices joined (also with trailing blanks, which gcc accepts), comments replaced by one space
     (string and character literals are skipped), and the ``%:`` digraph read as ``#``. The include and ban checks run on
     this text, so ``#\\<newline>include``, ``#/**/include`` and ``%:include`` are seen as ``#include``."""
-    for tri, rep in _TRIGRAPHS:
-        text = text.replace(tri, rep)
     text = _SPLICE.sub("", text)
     out: list[str] = []
     i, n = 0, len(text)
@@ -92,6 +91,25 @@ def language_of(path: str) -> Optional[str]:
     return C_EXT.get(ext) or CXX_EXT.get(ext) or RUST_EXT.get(ext)
 
 
+_INCLUDE_LINE = re.compile(r"^" + _WS + r"*(?:#|%:)" + _WS + r"*include\b(.*)$", re.M)
+
+
+def _include_target_problem(text: str, lang: str) -> Optional[str]:
+    """Every include directive in ``text`` (raw or splice-joined, comments NOT stripped) must be ``<name>`` with a stubbed ``name``:
+    no quoted target and no absolute or relative path, anywhere, even inside what the stripper believes is a comment."""
+    ok = (C_STD_HEADERS | CXX_WRAPPERS) if lang == "cpp" else C_STD_HEADERS
+    for m in _INCLUDE_LINE.finditer(text):
+        am = _ANGLE.match(re.sub(r"/\*.*?\*/|//.*$", "", m.group(1)))
+        if not am:
+            return "local_or_computed_include"
+        name = am.group(1).strip()
+        if "/" in name or "\\" in name or ".." in name:
+            return "path_include"
+        if name not in ok:
+            return "unstubbed_header"
+    return None
+
+
 def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
     """None when the C/C++ file may be compiled, else a short reason code. The directive checks see phases 1-3 output."""
     n = len(text.encode("utf-8", "replace"))
@@ -104,10 +122,21 @@ def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
     text = normalize_newlines(text)
     if _C_BANNED.search(text):
         return "asm_or_embed"  # also on the raw text: a ban word hidden by an odd splice still shows here or below
-    if _RAW_STRING.search(text):
+    if _TRIGRAPH_ANY.search(text):
+        return "trigraph"
+    mapped = text
+    if _SPLICE.search(mapped):
+        return "line_continuation"  # blunt: a backslash-newline anywhere rejects the unit
+    joined = _SPLICE.sub("", mapped)
+    if _RAW_STRING.search(mapped) or _RAW_STRING.search(joined):
         return "raw_string_literal"
     if _DIRECTIVE_SPLICE.search(text):
         return "directive_line_continuation"
+    if _C_BANNED.search(joined):
+        return "asm_or_embed"
+    bad = _include_target_problem(text, lang)
+    if bad:
+        return bad
     # Defence in depth against a lexing mismatch with the compiler (C++ digit separators 1'000, raw strings R"x(...)x" can
     # desync the comment/string stripper below): every `#` / `%:` line of the UNSTRIPPED text must be an allowlisted directive.
     for m in _INCLUDE.finditer(text):
@@ -145,7 +174,7 @@ def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
 
 # Identifiers that can read a file or the environment at compile time. Banned ANYWHERE in the text (code, comments, strings),
 # so renames (`use std::include_str as s`), `macro_rules!` that pass the name through, and path forms (`std::env!`) all fail.
-_RS_BANNED_IDENT = re.compile(r"\b(include_str|include_bytes|include|env|option_env|asm|global_asm|concat_idents|compile_error|proc_macro|cfg_attr|debugger_visualizer)\b")
+_RS_BANNED_IDENT = re.compile(r"\b(include_str|include_bytes|include|env|option_env|asm|global_asm|concat_idents|compile_error|proc_macro|cfg_attr|debugger_visualizer|macro_rules)\b")
 # Attributes that load other files or change linking, in any position and over several lines.
 _RS_BANNED_ATTR = re.compile(r"#\s*!?\s*\[[^\]]*\b(feature|path|link|link_name|global_allocator|panic_handler)\b", re.S)
 # Attribute allowlist: only attributes that cannot load a file, run code or change linking. Everything else is rejected;

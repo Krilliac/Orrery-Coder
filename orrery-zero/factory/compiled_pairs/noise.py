@@ -265,7 +265,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # An absolute path of any extension (or none), spaces allowed inside a component but not at its edges, and only where a path can
 # start (line start, whitespace, quote, bracket, `=` or `:`), so a division such as `a / b / c` is left alone.
 _COMP = r"[\w.+@~-](?:[\w .+@~-]*[\w.+@~-])?"
-_ABS_PATH = re.compile(r"(?:(?<=\s)|(?<=['\"(\[=:])|^)(?:[A-Za-z]:[\\/]|/|~[\\/])(?:" + _COMP + r"[\\/])+(?=" + _COMP + r")", re.M)
+_ABS_PATH = re.compile(r"(?:(?<=\s)|(?<=['\"`(\[=:])|^)(?:[A-Za-z]:[\\/]|/|~[\\/])(?:" + _COMP + r"[\\/])+(?=" + _COMP + r")", re.M)
 _HOME_DIRS = re.compile(r"(?:~|\$HOME)[\\/]\.(?:rustup|cargo)\b[\w/\\.-]*")
 
 

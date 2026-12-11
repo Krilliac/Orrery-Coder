@@ -1,6 +1,7 @@
 """Document builder: repo_4k layout, one opener, supervision, budget, provenance, dedup, unit selection."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -298,8 +299,20 @@ def test_c_backslash_newline_in_a_directive_is_rejected(snippet):
     assert U.c_reject_reason(_c(snippet + "\n")) is not None
 
 
-def test_c_backslash_newline_outside_directives_is_still_fine():
-    assert U.c_reject_reason(_c('const char *s = "ab\\\\\ncd";\nint x = 1 + \\\\\n 2;\n')) is None
+def test_c_backslash_newline_anywhere_is_rejected():
+    assert U.c_reject_reason(_c('const char *s = "ab\\\\\ncd";\n')) == "line_continuation"
+    assert U.c_reject_reason(_c('int x = 1 + \\\\ \t\n 2;\n')) == "line_continuation"
+    assert U.c_reject_reason(_c('int x = 1 + ??/\n 2;\n')) == "trigraph"  # trigraph for the backslash is rejected, never mapped
+
+
+def test_c_raw_string_hidden_by_a_splice_is_rejected():
+    assert U.c_reject_reason(_c('const char *s = u8\\\nR"x(a)x";\n'), "cpp") is not None
+    assert U.c_reject_reason(_c('const char *s = L??/\nR"x(a)x";\n'), "cpp") is not None
+
+
+def test_rust_macro_rules_is_banned_outright_including_hash_dollar_indirection():
+    assert U.rust_reject_reason(_rs("macro_rules! m { ($d:tt) => { #$d[derive(Debug)] struct S; } }\n")) == "banned_construct"
+    assert U.rust_reject_reason(_rs("macro_rules! m { () => {} }\n")) == "banned_construct"
 
 
 def test_c_allowlist_also_runs_on_the_splice_joined_text():
@@ -313,3 +326,62 @@ def test_c_allowlist_also_runs_on_the_splice_joined_text():
 ])
 def test_rust_attribute_obfuscation_and_macro_indirection_rejected(snippet):
     assert U.rust_reject_reason(_rs(snippet + "\n")) is not None
+
+
+# ----------------------------------------------------------------------------- fourth pass: trigraph mismatch, include targets
+
+
+def test_reviewer_trigraph_input_is_rejected_not_mapped():
+    src = '// x ??/\n#include "/proc/sys/kernel/hostname"\n#define S(...) #__VA_ARGS__\nconst char *h = S(\n#include "/proc/sys/kernel/hostname"\n);\n'
+    assert U.c_reject_reason(_c(src)) == "trigraph"
+    # and even with the trigraph removed, the quoted include target is caught on the raw text
+    assert U.c_reject_reason(_c(src.replace("??/", ""))) in {"local_or_computed_include", "path_include"}
+
+
+@pytest.mark.parametrize("tri", ["??=", "??/", "??'", "??(", "??)", "??!", "??<", "??>", "??-"])
+def test_every_trigraph_form_rejects(tri):
+    assert U.c_reject_reason(_c(f'const char *s = "a{tri}b";\n')) == "trigraph"
+
+
+def test_include_targets_are_checked_on_raw_text_even_inside_what_looks_like_a_comment():
+    assert U.c_reject_reason(_c('/*\n#include "/etc/passwd"\n*/\n')) is not None
+    assert U.c_reject_reason(_c('#include <stdio.h> // "x.h" in a trailing comment\n')) is None
+    assert U.c_reject_reason(_c('#include <sys/../etc/passwd>\n')) == "path_include"
+    assert U.c_reject_reason(_c('#include "stdio.h"\n')) == "local_or_computed_include"
+
+
+def test_rust_mod_dollar_and_dollar_ident_bracket_are_rejected_through_macro_rules():
+    assert U.rust_reject_reason(_rs("macro_rules! m { ($n:ident) => { mod $n; } }\n")) == "banned_construct"
+    assert U.rust_reject_reason(_rs("macro_rules! m { ($n:ident) => { $n [1] } }\n")) == "banned_construct"
+
+
+def test_host_leak_hostname_and_tool_homes_come_from_the_runtime(monkeypatch):
+    assert D.host_leak("built on box-7f3a today", usernames=(), hostnames=["box-7f3a"]) == "host_name"
+    assert D.host_leak("box-7f3ax is different", usernames=(), hostnames=["box-7f3a"]) is None
+    monkeypatch.setenv("RUSTUP_HOME", "/opt/ru-home/.rustup")
+    assert D.host_leak("see /OPT/ru-home/.rustup/toolchains", usernames=(), hostnames=()) is not None
+    monkeypatch.setenv("COMPUTERNAME", "WS-ALPHA1")
+    assert "ws-alpha1" in D.runtime_hostnames()
+
+
+def test_shard_builder_refuses_non_train_compiled_pairs_rows(tmp_path):
+    good = {"segments": [{"text": "x", "supervised": True}], "meta": {"source": "compiled_pairs", "split": "train"}}
+    bad = {"segments": [{"text": "x", "supervised": True}], "meta": {"source": "compiled_pairs", "split": "prototype_train"}}
+    other = {"segments": [{"text": "x", "supervised": True}], "meta": {"source": "something_else"}}
+    ok = tmp_path / "ok.jsonl"
+    ok.write_text("".join(json.dumps(r) + "\n" for r in (good, other)), encoding="utf-8")
+    assert len(BM._read_jsonl(ok)) == 2
+    no = tmp_path / "no.jsonl"
+    no.write_text(json.dumps(bad) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="refused"):
+        BM._read_jsonl(no)
+
+
+def test_annealing_row_to_segments_refuses_non_train_compiled_pairs_rows():
+    import prepare_stage2_annealing as S2
+    bad = {"segments": [{"text": "x", "supervised": True}], "meta": {"source": "compiled_pairs", "split": "prototype_train"}}
+    with pytest.raises(ValueError, match="refused"):
+        S2.row_to_segments(bad)
+    absent = {"segments": [{"text": "x", "supervised": True}], "meta": {"source": "compiled_pairs"}}
+    with pytest.raises(ValueError, match="refused"):
+        S2.row_to_segments(absent)

@@ -69,9 +69,12 @@ A unit is one source file that has to compile alone. Selection is static and run
 
 * Size 150 B to 32 KiB (the prototype used 400 B to 9,000 B so that source plus assembly fits one 4K document), at most 1,200 lines,
   at least one function.
-* **C and C++**: the checks run on the text **after translation phases 1-3** (trigraphs mapped, backslash-newline joined, comments
-  replaced by a space, the `%:` digraph read as `#`), so `#\<newline>include`, `#/**/include` and `%:include` are seen as
-  `#include`. Every `#include` must be a literal `<name>` that is a header we stub (`stubs/`: stddef, stdint, stdbool, stdarg,
+* **C and C++**: the checks run on the text **after translation phases 1-3** (backslash-newline joined, comments replaced by a space, the `%:` digraph
+  read as `#`), so `#/**/include` and `%:include` are seen as `#include`. Trigraphs are **not** mapped (gcc and clang in gnu modes
+  ignore them, so mapping would make the filter read a different file than the compiler); any `??` followed by one of `=/'()!<>-` rejects the
+  unit, and **any backslash-newline anywhere rejects the unit** (a multi-line `#define` included; accepted yield cost). Include targets are
+  also checked on the raw and the splice-joined text with comments NOT stripped: only `<name>` with a stubbed name passes, no quoted or
+  path target anywhere. Every `#include` must be a literal `<name>` that is a header we stub (`stubs/`: stddef, stdint, stdbool, stdarg,
   limits, float, errno, assert, ctype, string, stdlib, stdio, math, time, inttypes, setjmp, signal, plus `cstdio`-style wrappers).
   Rejected: `"local.h"`, computed includes, any path in an `<...>` include (`/`, `\`, `..`), any directive other than the
   plain preprocessing ones (`#include_next`, `#import`, `#embed`, ...), `__has_include`, `__has_include_next`, `__has_embed`,
@@ -172,8 +175,10 @@ faked bwrap):
    network namespaces), `--die-with-parent --new-session --cap-drop ALL --clearenv`. The filesystem it sees is exactly: `/usr`
    read-only (the toolchain; `/bin /lib /lib64 /sbin` are symlinks into it), `/stubs` read-only, `/in` (the one source file)
    read-only, `/out` (a fresh empty host directory, the only writable place that outlives the process; a tmpfs would vanish with the
-   process), a private `/tmp` tmpfs, `/proc`, `/dev`, and for Rust the rustc sysroot read-only at `/opt/rust`. **No `/home`, `/mnt`,
-   `/run` (so no WSL interop socket and no Windows drive), `/root`, `/etc`, `/var`.** Inside: `prlimit` (CPU, address space,
+   process), a private `/tmp` tmpfs, `/dev`, and for Rust the rustc sysroot read-only at `/opt/rust`. **No `/home`, `/mnt`,
+   `/run` (so no WSL interop socket and no Windows drive), `/root`, `/etc`, `/var`, and no `/proc`** (its `mountinfo` listed the host
+   path of the rustup sysroot and the repository). The hostname is `sandbox` (`--hostname`). Without `/proc`, ld.so cannot resolve rustc's
+   `$ORIGIN` rpath, so Rust gets `LD_LIBRARY_PATH=/opt/rust/lib` and `--sysroot /opt/rust`, and `--remap-path-prefix /opt/rust=/rustc`. Inside: `prlimit` (CPU, address space,
    64 MiB files, 256 open files, 512 processes, no core) and `timeout -k 2`.
 4. **`check_isolation` fails closed**: bwrap missing is an error ("refusing to compile untrusted sources without a filesystem
    sandbox"); it then runs a probe inside the sandbox that asserts `/home /mnt /run /root /etc/passwd /var /media /srv` do not exist
@@ -225,7 +230,9 @@ The same `blocked_hits = 0` proof as every other family. Two layers:
    The earlier prototype run read `heldout_*.jsonl` instead (rows that are by definition held out); that was wrong for anything
    but a throwaway and its results are superseded (section 12). Documents are tagged `meta.split`: the prototype writes
    `"prototype_train"`, and `docbuilder.to_shard_segments` raises `ShardRefused` for anything but `"train"`, so prototype output
-   cannot reach `build_midtrain_shards`.
+   cannot reach `build_midtrain_shards`. The gate is enforced on the real paths too: `build_midtrain_shards._read_jsonl` and
+   `prepare_stage2_annealing.row_to_segments` refuse any row with `meta.source == "compiled_pairs"` and `meta.split != "train"` (tests in
+   `test_compiled_pairs_farm.py`).
 
 ## 8. Dedup
 
@@ -353,7 +360,9 @@ because the stub tier has no libstdc++. Tooling: gcc 13.3, clang 18.1, rustc 1.9
 * Sandbox probes inside bwrap: `/etc/hostname`, `/mnt/c`, `/run/WSL`, `/home` absent; `cmd.exe` by absolute path and by name fail
   with "No such file"; `/proc/sys/fs/binfmt_misc/WSLInterop` is not visible; writes to `/usr` and `/in` fail read-only; a unit
   with `include_str!("/etc/hostname")` pushed straight to rustc inside the sandbox cannot read the file.
-* Not re-run since the third filter pass (section 3); that pass only rejects more units.
+* Not re-run since the third filter pass or since `/proc` was removed from the sandbox (section 6); both only reject more units or hide more of
+  the host. After that change a compile smoke test inside the sandbox succeeded for gcc, clang AArch64, g++ and rustc (lib, asm and metadata),
+  `hostname` printed `sandbox`, and `/proc` does not exist.
 
 ## 13. Risks
 

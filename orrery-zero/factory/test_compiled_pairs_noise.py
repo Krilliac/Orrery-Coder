@@ -140,3 +140,7 @@ def test_diagnostic_paths_of_every_shape_are_scrubbed():
 def test_cleaned_assembly_keeps_no_sandbox_path_after_scrubbed_file_directive():
     asm = '\t.file\t"/in/a.c"\nf:\n\tret\n\t.ident\t"x"\n'
     assert "/in/" not in noise.clean_asm(asm) and "/tmp/farm_" not in noise.clean_asm(asm)
+
+
+def test_backtick_before_a_path_is_scrubbed():
+    assert noise.clean_diagnostic("note: see `/home/u/proj/src/lib.rs` for details") == "note: see `lib.rs` for details"

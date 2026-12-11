@@ -190,3 +190,14 @@ def test_literal_counter_switches_special_matching_off_like_the_trainer():
 def test_real_tokenizer_counts_control_strings_as_bytes():
     count = P.make_token_counter(Path(os.environ["ORRERY_DATA_DIR"]) / "tok32k_ml_v2")
     assert count("<|im_start|>") > 1 and count("<eos>") > 1
+
+
+def test_sandbox_has_neutral_hostname_no_proc_and_rust_uses_explicit_sysroot():
+    a = _argv(rust="/home/someone/.rustup/toolchains/x")
+    assert a[a.index("--hostname") + 1] == "sandbox"
+    assert "--proc" not in a
+    assert a[a.index("LD_LIBRARY_PATH") + 1] == "/opt/rust/lib"
+    r = F.rust_cmd("O2", "a.rs", "o.s", "asm", "lib")
+    assert r[r.index("--sysroot") + 1] == "/opt/rust"
+    assert "/opt/rust=/rustc" in r
+    assert not any("someone" in x for x in r)

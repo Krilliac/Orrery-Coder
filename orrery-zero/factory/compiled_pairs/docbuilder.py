@@ -23,6 +23,7 @@ import getpass
 import hashlib
 import os
 import re
+import socket
 import sys
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
@@ -70,7 +71,19 @@ def runtime_usernames() -> frozenset[str]:
     return frozenset(n.lower() for n in names if len(n) >= 3)
 
 
-def host_leak(text: str, usernames: Optional[Iterable[str]] = None) -> Optional[str]:
+def runtime_hostnames() -> frozenset[str]:
+    """Machine names of the host this runs on, read at runtime (4+ characters, so a one-letter name cannot match everything)."""
+    names = {socket.gethostname(), os.environ.get("HOSTNAME", ""), os.environ.get("COMPUTERNAME", "")}
+    return frozenset(n.lower() for n in names if len(n) >= 4)
+
+
+def runtime_tool_homes() -> frozenset[str]:
+    """Toolchain home directories named by the environment (RUSTUP_HOME, CARGO_HOME), as forward-slash lowercase strings."""
+    out = {os.environ.get(k, "") for k in ("RUSTUP_HOME", "CARGO_HOME")}
+    return frozenset(p.replace("\\", "/").rstrip("/").lower() for p in out if len(p) > 3)
+
+
+def host_leak(text: str, usernames: Optional[Iterable[str]] = None, hostnames: Optional[Iterable[str]] = None) -> Optional[str]:
     """Reason string when ``text`` shows a host path, a path segment equal to a runtime account name, or a secret; else None.
     The caller drops the whole document."""
     for lit in _HOST_LITERALS:
@@ -83,6 +96,13 @@ def host_leak(text: str, usernames: Optional[Iterable[str]] = None) -> Optional[
     for n in names:
         if re.search(r"[/\\]" + re.escape(n) + r"(?:[/\\]|$)", low, re.M):
             return "host_path:username_segment"
+    for h in (runtime_hostnames() if hostnames is None else frozenset(x.lower() for x in hostnames if x)):
+        if re.search(r"(?<![\w-])" + re.escape(h) + r"(?![\w-])", low):
+            return "host_name"
+    fwd = low.replace("\\", "/")
+    for home in runtime_tool_homes():
+        if home in fwd:
+            return "host_path:tool_home"
     if _SECRET_REGEX.search(text):
         return "secret"
     return None
