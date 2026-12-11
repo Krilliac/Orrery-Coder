@@ -269,7 +269,8 @@ def test_token_weighted_outer_aggregation_boundary_cases(
             remote_tokens=rem_tok,
             remote_steps=rem_steps,
         )
-        expected_delta = {k: expected_w * (d0_map[k] + d1_map[k]) for k in w0_init}
+        # Convex merge: weights are the token shares and sum to 1 (the old FedNova weights summed to > 1).
+        expected_delta = {k: expected_w * d0_map[k] + (1.0 - expected_w) * d1_map[k] for k in w0_init}
     else:
         rec = coord.step_round(base, main_tokens=main_tok, main_steps=main_steps)
         expected_delta = d0_map
@@ -316,7 +317,9 @@ def test_coordinator_state_dict_resume_is_exact_and_omits_duplicate_weights():
     m1 = _TinyTiedModel(d=64, vocab=128, seed=13)
     m2 = _TinyTiedModel(d=64, vocab=128, seed=13)
     sched = train_lm.make_lr_schedule("wsd", steps=1000, warmup=100, decay_frac=0.2, unit=100)
-    c1 = sl.AsymmetricDiLoCoCoordinator(m1, outer_lr=0.7, outer_momentum=0.7, momentum_dtype="bf16", schedule=sched)
+    c1 = sl.AsymmetricDiLoCoCoordinator(
+        m1, outer_lr=0.7, outer_momentum=0.7, momentum_dtype="bf16", schedule=sched, min_remote_steps=1, min_remote_steps_frac=0.0
+    )
 
     for r_idx in range(2):
         with torch.no_grad():
@@ -331,7 +334,9 @@ def test_coordinator_state_dict_resume_is_exact_and_omits_duplicate_weights():
 
     # Restore into fresh model + coordinator and run round 3 identically on both.
     m2.load_state_dict(m1.state_dict())
-    c2 = sl.AsymmetricDiLoCoCoordinator(m2, outer_lr=0.7, outer_momentum=0.7, momentum_dtype="bf16", schedule=sched)
+    c2 = sl.AsymmetricDiLoCoCoordinator(
+        m2, outer_lr=0.7, outer_momentum=0.7, momentum_dtype="bf16", schedule=sched, min_remote_steps=1, min_remote_steps_frac=0.0
+    )
     c2.load_state_dict(saved, model=m2)
 
     with torch.no_grad():
@@ -379,6 +384,8 @@ def test_pp_transport_loopback_sync_coupled_exact_replica_and_fault_rejoin():
         pull_codec="int4_g64",
         schedule=sched,
         snapshot_chunk_bytes=8192,  # force multi-chunk fp32 snapshot!
+        min_remote_steps=1,  # the 1-step Node1 rounds below exercise the transport, not the gate
+        min_remote_steps_frac=0.0,
     )
     host, port = coord.start_transport("127.0.0.1", 0, key, allowed_peer="127.0.0.1", config=cfg)
     worker = sl.AsymmetricDiLoCoWorker(host, port, "node1-9060xt", key, density=0.05, config=cfg)
@@ -727,6 +734,7 @@ def test_train_lm_diloco_v2_global_wsd_pre_decay_milestone_and_e2e_worker_loopba
         "--diloco-role", "coordinator", "--diloco-host", "127.0.0.1", "--diloco-port", str(port),
         "--diloco-allowed-peer", "127.0.0.1", "--diloco-secret-file", str(key_file),
         "--diloco-streams", "2", "--diloco-sync-timeout", "15.0", "--diloco-wait-for-worker", "15.0",
+        "--diloco-min-remote-steps", "1", "--diloco-min-remote-steps-frac", "0",
         "--sync-every", "2", "--save-state-every", "2",
     )
     worker_argv = _tiny_train_argv(
@@ -1001,6 +1009,7 @@ def test_total_tokens_diloco_shortfall_scaling_clean_worker_shutdown_and_final_m
         "--diloco-role", "coordinator", "--diloco-host", "127.0.0.1", "--diloco-port", str(port),
         "--diloco-allowed-peer", "127.0.0.1", "--diloco-secret-file", str(key_file),
         "--diloco-streams", "2", "--diloco-sync-timeout", "10.0", "--diloco-wait-for-worker", "10.0",
+        "--diloco-min-remote-steps", "1", "--diloco-min-remote-steps-frac", "0",
         "--sync-every", "2", "--save-state-every", "2",
     ))
     wt.join(timeout=20.0)
@@ -1040,7 +1049,7 @@ def test_v21_upgrades_dense_int4_default_fednova_rda_lead_time_async_pull_and_fp
     # Equal per-step drift g=0.01 -> d0 = H_0*g = 0.10, d1 = H_1*g = 0.20 -> unbiased FedNova must yield d_comb == 0.10 (NOT 0.15!).
     m_fn = _TinyTiedModel(d=64, vocab=128, seed=51)
     coord_fn = sl.AsymmetricDiLoCoCoordinator(
-        m_fn, outer_lr=1.0, outer_momentum=0.0, momentum_dtype="fp32", pull_codec="fp32_exact"
+        m_fn, outer_lr=1.0, outer_momentum=0.0, momentum_dtype="fp32", pull_codec="fp32_exact", merge_weights="fednova"
     )
     w0 = {k: v.clone() for k, v in coord_fn.weights.items()}
     with torch.no_grad():
@@ -1102,7 +1111,9 @@ def test_v21_upgrades_dense_int4_default_fednova_rda_lead_time_async_pull_and_fp
     )
     m_main = _TinyTiedModel(d=64, vocab=128, seed=53)
     m_node = _TinyTiedModel(d=64, vocab=128, seed=54)
-    coord_async = sl.AsymmetricDiLoCoCoordinator(m_main, async_pull_tx=True)
+    coord_async = sl.AsymmetricDiLoCoCoordinator(
+        m_main, async_pull_tx=True, min_remote_steps=1, min_remote_steps_frac=0.0
+    )
     host, port = coord_async.start_transport("127.0.0.1", 0, key, allowed_peer="127.0.0.1", config=cfg)
     worker_async = sl.AsymmetricDiLoCoWorker(host, port, "n1-v21", key, fp16_patch_h2d=True, config=cfg)
     try:
