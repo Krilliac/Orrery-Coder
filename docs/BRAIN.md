@@ -34,7 +34,7 @@ Related documents: [GLOSSARY.md](GLOSSARY.md) (terms) · [VIEWERS.md](VIEWERS.md
 The Neural Cathedral draws the 5,632 hidden units ("neurons") of every layer, 112,640 in all. A hidden unit
 is defined by row *j* of the gate matrix, row *j* of the up matrix and column *j* of the down matrix
 ([ARCHITECTURE.md §3.7](ARCHITECTURE.md#37-swiglu-mlp-intermediate-size-5632)). The picture below pairs its
-parts with the parts of a neuron. Only the first two pairings are close; the rest are loose.
+parts with the parts of a neuron. Ratings, from the first pairing down: synapses to weights partial (a neuron's dendrites add nonlinear processing of their own), cell body to dot product partial, axon to down column partial, and threshold to SiLU loose.
 
 ```mermaid
 flowchart LR
@@ -50,8 +50,8 @@ flowchart LR
         dot --> sil["SiLU of gate, times up: a smooth gate, not a spike"]
         sil --> dn["Down column: 2,048 weights to the residual stream"]
     end
-    syn -.->|"close"| w
-    soma -.->|"close"| dot
+    syn -.->|"partial"| w
+    soma -.->|"partial"| dot
     thr -.->|"loose"| sil
     ax -.->|"partial"| dn
 ```
@@ -75,7 +75,7 @@ carried by whether and when spikes occur.
 **In Orrery:** the nearest counterpart is the vector of numbers that each layer reads and writes, the
 residual stream of 2,048 values per token. It is a continuous quantity, not a pulse train, and it has no
 timing. You can see its real values for a prompt in prompt mode (Activations lens), and the central spine of
-every storey stands for it as a structural drawing (a picture of the architecture, with no data behind it).
+every storey stands for it as a structural drawing (a picture of the architecture, with no weight or activation data behind it; its photons follow live throughput).
 
 ### 2.2 Chemical signalling
 
@@ -101,11 +101,13 @@ form and unused ones go. This is thought to underlie learning and memory.
   delta baseline ([VIEWERS.md §2.4](VIEWERS.md#24-lenses)).
 - The **Δ statistics** are defined in [§2.5](VIEWERS.md#25-what-the-numbers-mean): `delta` per neuron,
   `qd`/`od`/`kd`/`vd` per head, a per-layer mean and the circuit score change `ds`. The timeline bar names
-  the baseline ("ΔW measured vs …"), and *Morph* plays the changes forward through the 29 snapshots.
-- **Light Up Changes** is the viewer's toggle that flashes circuits when the timeline moves to a newer
-  snapshot, from weight changes between the two snapshots, and pulses on each new training step from live
-  telemetry. Its documentation (section "Light Up Changes" of `VIEWERS.md`) is being added by a separate
-  change, so it is not linked here. None of its lights is an activation.
+  the baseline ("ΔW measured vs …"), and *Morph* plays the changes forward through the 29 snapshots (as of 2026-12-10).
+- **Light Up Changes** flashes circuits when the timeline moves to a newer snapshot, from the change in
+  circuit scores against the snapshot directly before it, and pulses on each new training step and each
+  DiLoCo sync from live telemetry ([VIEWERS.md §2.13](VIEWERS.md#213-light-up-changes)). None of its lights
+  is an activation.
+- The first snapshot has no baseline, so its plasticity Δ is a proxy, not a weight change
+  ([VIEWERS.md §2.5](VIEWERS.md#25-what-the-numbers-mean)).
 - A measured result: at the latest snapshot, relative plasticity is similar in all layers (0.19 to 0.22),
   and 0 of 112,640 neurons are frozen
   ([TRAINING.md §8.1](TRAINING.md#81-no-sign-of-dead-or-frozen-units)).
@@ -140,8 +142,8 @@ measured for this model, and in the 12 sample completions every algorithmic one 
 
 | Aspect | Brain | Orrery model | Where to see it in Orrery | How close | Where it breaks |
 |---|---|---|---|---|---|
-| Information carrier | Electrochemical signals: spikes, graded voltages, transmitter release | Numbers: bf16 activations, FP8 matrix products | Prompt mode, Activations lens: all 112,640 neuron outputs for a token ([§2.10](VIEWERS.md#210-prompt-mode)) | loose | Numbers are exact, deterministic and have no timing; the brain's signal depends on timing and chemistry |
-| Connection strength | Synaptic efficacy | Weights | Energy lens (norm of each neuron's three vectors), head norms `qn`/`on`, the inspector ([§2.5](VIEWERS.md#25-what-the-numbers-mean)) | close | A weight is one fixed signed number at inference; a synapse also changes over milliseconds to minutes, and has structure |
+| Information carrier | Electrochemical signals: spikes, graded voltages, transmitter release | Numbers: bf16 activations, FP8 matrix products | Prompt mode, Activations lens: all 112,640 neuron outputs for a token ([§2.10](VIEWERS.md#210-prompt-mode)) | loose | Numbers are discrete values, with FP8 matrix products in training, and have no timing; the brain's signal depends on timing and chemistry |
+| Connection strength | Synaptic efficacy | Weights | Energy lens (norm of each neuron's three vectors), head norms `qn`/`on`, the inspector ([§2.5](VIEWERS.md#25-what-the-numbers-mean)) | partial | A weight is one fixed signed number at inference; a synapse also changes over milliseconds to minutes, and has structure |
 | Propagation | Neurons fire and pass signals on | Matrix multiplications, layer by layer | Prompt mode: Logit lens shows the best guess after every layer; the pulse wave up the storeys marks merges, not signal flow | partial | All 968,973,331 parameters are used for every token (dense), nothing is all-or-none, and layers run in strict order |
 | Learning | Synaptic plasticity | Parameter optimisation (Muon and AdamW) | Plasticity lens and Δ statistics (Cathedral); Optimizer state tab (Cathedral); the loss curve (Command Center) | partial | Biological change is local and activity-driven; here it follows a global gradient (see section 4, learning signal) |
 | Internal state | Neural and chemical activity | Activations, KV cache, optimiser state | Activations lens for one prompt; Optimizer state tab for the training state | partial | Activations vanish when the prompt ends; there is no chemical state and no mood-like background state |
@@ -155,18 +157,18 @@ measured for this model, and in the 12 sample completions every algorithmic one 
 
 | Aspect | Brain | Orrery model | Where to see it in Orrery | How close | Where it breaks |
 |---|---|---|---|---|---|
-| Scale | About 86 billion neurons; synapses of the order of 10^14 to 10^15 (estimates) | 112,640 hidden units; 968,973,331 parameters | Command Center, Model architecture panel (parameter budget); Neural Cathedral global anatomy ([§1.3](VIEWERS.md#13-panels)) | partial | The brain has roughly 10^5 to 10^6 times as many synapses as the model has parameters, and about 760,000 times as many neurons as the model has hidden units. A hidden unit has 3 × 2,048 = 6,144 weights; a neuron roughly 10^3 to 10^4 synapses (derived from the two estimates). Parameters and synapses are not equivalent units |
-| Energy | About 20 W | One RTX 5070 Ti measured at a median 265.9 W in the training configuration; the cloud GPU is listed at 600 W | [SPEEDUP-AND-HF-PLAYBOOK.md](SPEEDUP-AND-HF-PLAYBOOK.md) (power column); per-GPU power on the Command Center cards | loose | About 13 times the brain's power for one local GPU, 30 times for the cloud GPU's listed limit, but the GPU only learns code while the brain runs a whole body. The docs give no power figure for the AMD GPU and no wall-power figure for the run |
-| Speed | Spikes last about 1 ms; conduction speeds from roughly 0.5 to 120 m/s | A forward pass is one fixed sequence of matrix multiplications; one local GPU trains at 14,317 tokens/s | Throughput panel; the status line in prompt mode (forward 0.10 s for 16 tokens on CPU, 1.9 s for 512) | loose | Both are fast in different ways: the brain is slow per step and massively parallel; the model's step is a fixed-order calculation. 14,317 tokens/s is about 70 µs per training token (derived), not a latency |
+| Scale | About 86 billion neurons; synapses of the order of 10^14 to 10^15 (estimates; see section 7) | 112,640 hidden units; 968,973,331 parameters | Command Center, Model architecture panel (parameter budget, [§1.3](VIEWERS.md#13-panels)); Neural Cathedral global anatomy | partial | The brain has roughly 10^5 to 10^6 times as many synapses as the model has parameters, and about 760,000 times as many neurons as the model has hidden units. A hidden unit has 3 × 2,048 = 6,144 weights; a neuron roughly 10^3 to 10^4 synapses (derived from the two estimates). Parameters and synapses are not equivalent units |
+| Energy | About 20 W | One RTX 5070 Ti measured at a median 265.9 W in the training configuration; the RTX PRO 6000 Blackwell has a 600 W power limit (nvidia-smi `power.limit` on the ZeroGPU benchmark device); its draw was not measured | [SPEEDUP-AND-HF-PLAYBOOK.md](SPEEDUP-AND-HF-PLAYBOOK.md) (power column); per-GPU power on the Command Center cards | loose | About 13 times the brain's power for one local GPU, 30 times for that card's power limit, not its draw, but the GPU only learns code while the brain runs a whole body. The docs give no power figure for the AMD GPU and no wall-power figure for the run |
+| Speed | Spikes last about 1 ms; conduction speeds from roughly 0.5 to 120 m/s | A forward pass is one fixed sequence of matrix multiplications; one local GPU is benchmarked at 14,317 tokens/s | Throughput panel; the status line in prompt mode (forward 0.10 s for 16 tokens on CPU, 1.9 s for 512) | loose | Both are fast in different ways: the brain is slow per step and massively parallel; the model's step is a fixed-order calculation. 14,317 tokens/s is about 70 µs per training token (derived), not a latency |
 | Spikes vs continuous values | All-or-none spikes, timing matters | Continuous numbers; SiLU is smooth | Activations lens: warm for positive, blue for negative, sized by magnitude | none | The model has no spike timing and no rate code in time. Spiking networks exist, but this is not one |
 
 ### 4.2 Signalling
 
 | Aspect | Brain | Orrery model | Where to see it in Orrery | How close | Where it breaks |
 |---|---|---|---|---|---|
-| Excitation and inhibition | Glutamate excites and GABA inhibits; a given neuron usually releases mainly one kind | Weights are positive or negative; the SiLU gate scales the up path and is slightly negative for negative input | Activations lens: warm (positive) and blue (negative) neurons; gold value-residual taps where $\lambda < 0$ ([§2.3](VIEWERS.md#23-visual-grammar)) | partial | In the model, one unit mixes positive and negative weights freely; no unit is "an inhibitory cell". In the upper layers $\lambda$ is negative: they subtract part of their own values |
+| Excitation and inhibition | In the adult brain, glutamate mostly excites and GABA mostly inhibits; a given neuron usually releases mainly one kind | Weights are positive or negative; the SiLU gate scales the up path and is slightly negative for negative input | Activations lens: warm (positive) and blue (negative) neurons; gold value-residual taps where $\lambda < 0$ ([§2.3](VIEWERS.md#23-visual-grammar)) | partial | In the model, one unit mixes positive and negative weights freely; no unit is "an inhibitory cell". In the upper layers $\lambda$ is negative: they subtract part of their own values |
 | Neuromodulation | Dopamine, serotonin and acetylcholine shift the state of whole regions over seconds to hours | The learning-rate schedule (warmup, stable, decay) scales every update | Neural Cathedral Training signals panel, Schedule tab ([§2.11](VIEWERS.md#211-training-signal-overlays)); the warmup-stable-decay curve | loose | The schedule is fixed in advance and acts only during training. It does not react to events, and nothing modulates the model while it answers a prompt |
-| Noise | Vesicle release and channel opening are probabilistic | Stochastic gradients (shuffled batches), stochastic rounding of bf16 weights, sampling temperature at generation, dropout is 0.0 | Loss and val_bpb chart with EMA ([§1.3](VIEWERS.md#13-panels)); noise table in [TRAINING.md §6.4](TRAINING.md#64-noise) | loose | Biological noise is part of the signal path at run time. Here, noise enters in training and in sampling, and greedy decoding is deterministic |
+| Noise | Vesicle release and channel opening are probabilistic | Stochastic gradients (shuffled batches), stochastic rounding of bf16 weights, sampling temperature at generation, dropout is 0.0 | Loss and val_bpb chart with EMA ([§1.3](VIEWERS.md#13-panels)); evaluation-noise table in [TRAINING.md §6.4](TRAINING.md#64-noise) | loose | Biological noise is part of the signal path at run time. Here, noise enters in training and in sampling, and greedy decoding is deterministic |
 | Sparsity | A small fraction of neurons fire at once (see Lennie 2003) | Dense: every parameter is used for every token; SiLU activations are rarely exactly zero | Activations lens shows the whole field for a token. `GET /api/prompt/acts` returns the `[20, 5632]` values if you want to count | loose | The repo reports no sparsity figure for this model. Mixture-of-experts would make a model sparse; it is off here ([ARCHITECTURE.md §5](ARCHITECTURE.md#5-deliberately-absent)) |
 
 ### 4.3 Memory and attention
@@ -183,7 +185,7 @@ measured for this model, and in the 12 sample completions every algorithmic one 
 | Aspect | Brain | Orrery model | Where to see it in Orrery | How close | Where it breaks |
 |---|---|---|---|---|---|
 | Learning signal | Local plasticity (for example Hebbian change, long-term potentiation) shaped by neuromodulators; how the brain assigns credit for errors is an open question | One global signal: the loss gradient is backpropagated through all 20 layers, then Muon or AdamW apply it | Command Center loss curve; Cathedral Optimizer state tab (momentum norms, NorMuon row gains); Plasticity lens for the result | loose | Backpropagation needs exact error information sent backwards through the same weights, which is not known to happen in cortex. Orrery's plasticity lens shows the outcome, not a local rule |
-| Lifelong learning vs train-then-freeze | Learns continuously, with new experience | Weights change only during training; at inference they are frozen and only the context adapts | Timeline of 29 snapshots; the hand-off from local to cloud training ([TRAINING.md §5](TRAINING.md#5-hf-cloud-relay)) | partial | The model cannot learn from a conversation unless it is trained again. The brain does not usually forget everything it learned when a new thing is learned; models can ("catastrophic forgetting"), and this run has not measured it |
+| Lifelong learning vs train-then-freeze | Learns continuously, with new experience | Weights change only during training; at inference they are frozen and only the context adapts | Timeline of 29 snapshots (as of 2026-12-10); the hand-off from local to cloud training ([TRAINING.md §5](TRAINING.md#5-hf-cloud-relay)) | partial | The model cannot learn from a conversation unless it is trained again. The brain does not usually forget everything it learned when a new thing is learned; models can lose much of it ("catastrophic forgetting"), and this run has not measured it |
 | Development | Critical periods: windows in which experience shapes circuits especially strongly | Warmup (500 local steps), a long stable phase, a final 15 % linear decay; later Stage 2 data on longer files and instructions (planned) | Cathedral Schedule tab; Command Center token budget with the 12.75 B pre-decay milestone ([§1.3](VIEWERS.md#13-panels)); [TRAINING.md §3.1](TRAINING.md#31-learning-rate-schedule-wsd) | loose | The schedule is chosen by engineers, and data order is a design choice. Nothing in the model closes a window by itself. Stage 2 is planned, not executed ([TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed)) |
 | Sleep and consolidation | A hypothesis in neuroscience: offline replay moves recent memories into more stable form | DiLoCo: every 50 coordinator steps the two workers' weight changes are merged by an outer optimiser | The pulse wave up the storeys on each merge; the Throughput panel per sync round ([TRAINING.md §4](TRAINING.md#4-local-phase-two-gpu-asynchronous-diloco)) | loose | This is the weakest analogy here. DiLoCo merges two workers' updates to save network traffic; it replays nothing and has no "awake" model. It is used to compare notes, not to consolidate |
 
@@ -192,19 +194,19 @@ measured for this model, and in the 12 sample completions every algorithmic one 
 | Aspect | Brain | Orrery model | Where to see it in Orrery | How close | Where it breaks |
 |---|---|---|---|---|---|
 | Synaptic pruning | Many synapses are removed during development | Weight decay (0.05 on the Muon matrices) pulls weights gently toward zero; no weight is removed | Energy lens; per-layer energy histograms; the dead and frozen counts (0 and 0 of 112,640) | loose | Decay shrinks and never deletes. The viewer's top-K circuit retention (3 strongest sources per destination head) is a display choice made to keep snapshots small. It is not pruning, and the model is not changed by it |
-| Unused capacity | Silent synapses and inactive cells that can be recruited | The token embedding rows for ids never seen in training; dead or frozen neurons (none found) | The pink and amber rings on the embedding base, the under-trained token list in the Cathedral's Training signals panel ([§2.11](VIEWERS.md#211-training-signal-overlays)) | partial | Never-seen ids are unused capacity by construction, not by decay. FIM and reserved tokens show as never trained because this run has `fim_rate` 0.0 (below) |
-| Redundancy and damage tolerance | Function often survives the loss of some cells, and recovers | Not measured | The gate/up cosine lens shows neurons are not copies of each other (mean $\lvert c \rvert \le$ 0.006 per layer, [TRAINING.md §8.1](TRAINING.md#81-no-sign-of-dead-or-frozen-units)) | none | No Orrery tool removes parts of the model and measures what is left. The model does tolerate 4-bit quantised weight changes between DiLoCo workers and FP8 matmuls, which is numerical tolerance, not damage tolerance |
+| Unused capacity | Silent synapses and inactive cells that can be recruited | The token embedding rows for ids never seen in training; dead or frozen neurons (none found) | The pink and amber rings on the embedding base, the under-trained token list in the Cathedral's Training signals panel ([§2.11](VIEWERS.md#211-training-signal-overlays)) | partial | Never-seen ids are unused capacity by construction, not by decay. The FIM ids 10-12 show as never trained because this run has `fim_rate` 0.0. The chat, tool, think and reserved ids never occur in Stage 1 data (below) |
+| Redundancy and damage tolerance | Function often survives the loss of some cells, and recovers | Not measured | Gate·Up cosine lens ([§2.4](VIEWERS.md#24-lenses)) | none | Nothing in Orrery compares neurons with one another. The gate/up cosine lens shows only that each neuron's gate and up rows are not copies of each other (\|mean cos\| ≤ 0.006 in every layer, [TRAINING.md §8.1](TRAINING.md#81-no-sign-of-dead-or-frozen-units)). No Orrery tool removes parts of the model and measures what is left. The model does tolerate 4-bit quantised weight changes between DiLoCo workers and FP8 matmuls, which is numerical tolerance, not damage tolerance |
 
-**Why FIM and reserved tokens show as never trained.** The tokenizer has 40 special ids. Pre-training shards
-contain only ids 2 and 15 below 40 ([TRAINING.md §1.3](TRAINING.md#13-tokenizer-tok32k_ml_v2)). The
-fill-in-the-middle ids (10 to 13) only appear in data when a FIM rate above 0 is set. The run records
-`run_config.data_order.fim_rate` as 0.0 in `run.json`: 11 of the 12 run records in the run directory carry
-the key, and all 11 read 0.0 (read only). So these rows never received a training signal, and the
+**Why the FIM and control tokens show as never trained.** The tokenizer has 40 special ids. Pre-training
+shards contain only ids 2 and 15 below 40 ([TRAINING.md §1.3](TRAINING.md#13-tokenizer-tok32k_ml_v2)). The
+fill-in-the-middle sentinels (ids 10 to 12) are inserted by the data loader only when a FIM rate above 0 is
+set; `<|fim_pad|>` (13) is not. The run records `run_config.data_order.fim_rate` as 0.0 in `run.json`. As of
+2026-12-10, 11 of the 12 run records carry the key and all 11 read 0.0 (read only; the records are in the
+local run directory, not in this repository). So these rows never received a training signal, and the
 under-trained token scan, which counts ids with a zero count in the shard token histogram, flags them. When
-`fim_rate` is above 0 the scan treats the FIM ids as trained (`fim_ids_treated_as_trained` in the overlay
-sidecar), which is not the case for this run. The same goes for the chat, tool and think tokens and the
-reserved ids ([TRAINING.md §1.3](TRAINING.md#13-tokenizer-tok32k_ml_v2)). The planned Stage 2 re-initialises
-rows 4, 5, 14 and 16 to 21.
+`fim_rate` is above 0 the scan treats the FIM ids 10 to 12 as trained (`fim_ids_treated_as_trained` in the
+overlay sidecar), which is not the case for this run; id 13 stays flagged either way. The chat, tool, think
+and reserved ids never occur in Stage 1 data. The planned Stage 2 re-initialises rows 4, 5, 14 and 16 to 21.
 
 ---
 
@@ -256,8 +258,9 @@ about neurotransmitters, development or sleep) are textbook-level summaries with
 | Quantity | Estimate used | Source |
 |---|---|---|
 | Neurons in the human brain | About 86 billion | Azevedo et al. 2009, *J. Comp. Neurol.* 513:532 |
-| Synapses | Of the order of 10^14 to 10^15 | An order-of-magnitude estimate, not a measured count |
-| Power | About 20 W, roughly 20 % of resting energy use | Raichle & Gusnard 2002, *PNAS* 99:10237 |
+| Synapses | Of the order of 10^14 to 10^15 | An order-of-magnitude estimate, not a measured count. Support for the low end: Pakkenberg et al. 2003 (about 1.5 × 10^14 neocortical synapses) |
+| Share of body energy | Roughly 20 % of the body's resting oxygen and energy use | Raichle & Gusnard 2002, *PNAS* 99:10237 |
+| Power | About 20 W | Derived: about 20 % of a resting metabolic rate near 100 W |
 | Long-term potentiation | Activity-dependent strengthening of synapses | Bliss & Lømo 1973, *J. Physiol.* 232:331 |
 | Sparse firing | A small share of neurons active at once | Lennie 2003, *Curr. Biol.* 13:493 |
 
