@@ -381,6 +381,8 @@ const host = {
   consts: { NUM_LAYERS: L, INTERMEDIATE: I, NUM_Q: H, NUM_KV: KV, MLP_R_MIN: 14.5, MLP_R_MAX: 27, LAYER_Y0: -20, LAYER_DY: 2.85, TWIST: 0.045, Q_RADIUS: 10.4 },
   redraw: () => { log.redraw++; },
   headColorHook: null,
+  canvasTexture: (cv) => { log.textures = (log.textures || 0) + 1; return { image: cv, dispose() {} }; },      // the page's pixel-held texture
+  repaint: null,
   requestRender: () => { log.renders++; },      // a 3-D frame: following a comparison must never ask for one
   onFrame: null,
   timeline: { save: () => ({ scrubT: state.scrubT, playing: state.playing }), restore: () => {}, pause: () => {} },
@@ -802,4 +804,44 @@ test('Exit takes the markers off the timeline; opening again puts them back and 
   assert.equal(pollTimers().length, 0, 'no timer survives Exit');
   assert.equal(lastMarks(), null);
   assert.equal(frames.length, 0);
+});
+
+test('after a lost graphics context: the attention matrix is drawn again, once; labels are pixel-held textures', async () => {
+  let canvases = 0;
+  const create = document.createElement;
+  document.createElement = (t) => { if (String(t).toLowerCase() === 'canvas') canvases++; return create(t); };
+  try {
+    assert.equal(typeof host.repaint, 'function', 'prompt mode hands the page its redraw');
+    host.repaint();
+    assert.equal(canvases, 0, 'prompt mode is closed: nothing to draw');
+    server.job = null;
+    server.reportCompare = false;
+    pp.open();
+    await flush();
+    // the logit-lens labels of the run on show were made through the host's canvasTexture, never from a live canvas
+    pp.setLens('lens');
+    await pp.selectToken(1);
+    assert.ok(log.textures >= L + 1, `one pixel-held texture per lens label, got ${log.textures}`);
+    canvases = 0;
+    host.repaint();
+    assert.equal(canvases, 0, 'the lens pane has no 2-D canvas: its labels survive as pixels');
+    pp.setLens('acts');
+    host.repaint();
+    assert.equal(canvases, 0, 'neither has the activations pane');
+    pp.setLens('attn');
+    await flush();
+    const renders = log.renders;
+    canvases = 0;
+    host.repaint();
+    await flush();
+    assert.equal(canvases, 1, 'the matrix is drawn again on a fresh canvas');
+    assert.equal(byId('pm-detail').querySelectorAll('canvas#pm-matrix').length, 1);
+    assert.equal(log.renders, renders, 'the page asks for the scene frame itself (repaintAfterContextLoss)');
+    assert.equal(frames.length, 0);
+    pp.close();
+    host.repaint();
+    assert.equal(canvases, 1);
+  } finally {
+    document.createElement = create;
+  }
 });

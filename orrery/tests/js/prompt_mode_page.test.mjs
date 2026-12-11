@@ -156,6 +156,8 @@ const host = {
   consts: { NUM_LAYERS: L, INTERMEDIATE: I, NUM_Q: H, NUM_KV: KV, MLP_R_MIN: 14.5, MLP_R_MAX: 27, LAYER_Y0: -20, LAYER_DY: 2.85, TWIST: 0.045, Q_RADIUS: 10.4 },
   redraw: () => { log.redraw++; qBase.fill(-1); if (host.headColorHook) host.headColorHook(qBase, kvBase); },
   headColorHook: null,
+  canvasTexture: (cv) => { log.textures = (log.textures || 0) + 1; return { image: cv, dispose() {} }; },      // the page's pixel-held texture
+  repaint: null,
   requestRender: () => { log.renders++; },      // the page draws on demand: prompt mode asks for each frame
   onFrame: null,
   timeline: {

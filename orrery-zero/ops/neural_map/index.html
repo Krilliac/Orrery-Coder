@@ -2265,6 +2265,8 @@ function repaintPanels() {
   inspectorKey = '';
   renderInspector(curSnap());
   overlayHost.repaint();
+  const promptHost = window.__orreryPromptHost;
+  if (promptHost && promptHost.repaint) promptHost.repaint();
 }
 function queuePanelRepaint() {
   clearTimeout(panelRepaintTimer);
@@ -5114,7 +5116,7 @@ function drawTimelineMarks(ctx, w, S) {
     const right = xFirst + 10 + ctx.measureText('first observed pass').width <= w;
     ctx.fillStyle = '#5ff0b4';
     ctx.textAlign = right ? 'left' : 'right'; ctx.textBaseline = 'middle';
-    ctx.fillText('first observed pass', xFirst + (right ? 10 : -10), y + 12);
+    ctx.fillText('first observed pass', xFirst + (right ? 10 : -10), y);
   }
 }
 // Timeline layout that only changes with the canvas size, the token range or the index: tick x positions, axis
@@ -7046,6 +7048,8 @@ window.__orreryCam = {
 // headColorHook (in updateAttentionHeads); everything else about prompt mode lives in that file.
 window.__orreryPromptHost = {
   THREE, scene, camera, controls, renderer, neuronGeo, neuronPoints, neuronUniforms, state, layerY, selectTarget,
+  canvasTexture,          // painted textures are held as pixels, so they survive a lost graphics context
+  repaint: null,          // set by prompt mode: draws its 2-D canvas again after a lost context (repaintPanels)
   consts: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, MLP_R_MIN, MLP_R_MAX, LAYER_Y0, LAYER_DY, TWIST, Q_RADIUS },
   redraw: () => applyTimelinePosition(state.scrubT, false),
   requestRender,          // prompt mode calls this after every change to what it draws

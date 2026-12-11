@@ -445,7 +445,7 @@ def test_prompt_mode_node_unit_tests_pass() -> None:
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # exit 0 with nothing run would also look green: require the real suite, fully passing
-    assert counts.get("tests", 0) >= 90, f"expected the three node suites to run their tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 92, f"expected the three node suites to run their tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 

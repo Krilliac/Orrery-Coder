@@ -892,7 +892,7 @@ const CSS = `
   .pm-cmp-tag { display: block; font-size: 9.5px; color: var(--gold); }
   #pm-cmp-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   #pm-cmp-pair .cap { font-size: 9.5px; color: var(--muted); margin-bottom: 2px; line-height: 1.35; }
-  #pm-cmp-pair pre { margin: 0; max-height: 96px; overflow: auto; background: rgba(4, 8, 20, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; font-family: var(--mono); font-size: 10.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; font-variant-ligatures: none; }
+  #pm-cmp-pair pre { margin: 0; max-height: 124px; overflow: auto; background: rgba(4, 8, 20, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; font-family: var(--mono); font-size: 10.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; font-variant-ligatures: none; }
   @media (max-width: 1180px) { #pm-panel { width: 320px; } }
   /* a short window (1366 x 768 and the like): tighter rows and a 3-row strip, so the detail pane starts above the fold */
   @media (max-height: 800px) { #pm-panel .dock-body { gap: 6px; } #pm-strip { max-height: 70px; } #pm-out-text { max-height: 72px; } }
@@ -1137,7 +1137,7 @@ export function boot(host) {
       ctx.fillText(s.text, x, cv.height / 2 + 2);
       x += s.w;
     }
-    const tex = new THREE.CanvasTexture(cv);
+    const tex = host.canvasTexture(cv);        // held as pixels: a lost graphics context does not blank the label
     tex.colorSpace = THREE.SRGBColorSpace;
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: false, sizeAttenuation: false }));
     sp.scale.set(LABEL_H * cv.width / cv.height, LABEL_H, 1);
@@ -2599,6 +2599,11 @@ export function boot(host) {
   renderLegend();
   renderDetail();
   host.onFrame = frame;
+  // After a lost graphics context the browser hands back empty 2-D canvases. Prompt mode has one: the attention
+  // matrix, which is drawn again on a fresh canvas. Everything else in the panel (the output, the comparison
+  // table, the legends) is DOM text and CSS, the lens labels are textures held as pixels, and the comparison
+  // markers are redrawn by the page with its timeline. Called once per recovery by the page (repaintPanels).
+  host.repaint = () => { if (pm.on && pm.meta && pm.lens === 'attn') renderDetail(); };
   requestRender();
 }
 
