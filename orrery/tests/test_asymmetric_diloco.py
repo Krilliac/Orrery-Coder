@@ -1183,3 +1183,102 @@ def test_accept_loop_does_not_guillotine_boundary_offset_or_slow_handshakes(monk
         coord.stop_transport()
         # Idle stop_transport() must wake cleanly via 0.2s select() poll without hanging.
         assert (time.monotonic() - t_stop0) < 2.0
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# 5. Accept-loop robustness and bounded snapshot staging
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _loopback_cfg() -> pp_transport.ChannelConfig:
+    return pp_transport.ChannelConfig(
+        run_id="test-diloco-v2", n_streams=2, recv_timeout=15.0, send_timeout=15.0,
+        progress_timeout=10.0, heartbeat_interval=0.5, missed_heartbeats=3,
+    )
+
+
+@pytest.mark.parametrize("exc_factory", [lambda: MemoryError("injected"), lambda: RuntimeError("injected")])
+def test_accept_loop_survives_snapshot_send_failure_then_second_worker_joins(monkeypatch, exc_factory):
+    monkeypatch.setattr(sl, "_ACCEPT_ERROR_BACKOFF_S", 0.05)
+    key = pp_transport.PreSharedKey(secrets.token_bytes(32))
+    cfg = _loopback_cfg()
+    main_model = _TinyTiedModel(d=16, vocab=32, seed=3)
+    coord = sl.AsymmetricDiLoCoCoordinator(
+        main_model, outer_lr=0.7, outer_momentum=0.7, momentum_dtype="bf16", pull_codec="int4_g64",
+        snapshot_chunk_bytes=2048,
+    )
+    real_send = sl.send_fp32_snapshot
+    calls = {"n": 0}
+
+    def flaky_send(*args: Any, **kwargs: Any) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise exc_factory()
+        return real_send(*args, **kwargs)
+
+    monkeypatch.setattr(sl, "send_fp32_snapshot", flaky_send)
+    host, port = coord.start_transport("127.0.0.1", 0, key, allowed_peer="127.0.0.1", config=cfg)
+    bad = sl.AsymmetricDiLoCoWorker(host, port, "bad", key, density=0.05, config=cfg)
+    good = sl.AsymmetricDiLoCoWorker(host, port, "good", key, density=0.05, config=cfg)
+    try:
+        with pytest.raises(Exception):
+            bad.connect_and_pull(_TinyTiedModel(d=16, vocab=32, seed=5), timeout=3.0)
+        assert coord._accept_thread is not None and coord._accept_thread.is_alive()
+        assert coord._peer is None and coord._pending_peer is None
+        assert not coord._peer_joined.is_set()
+
+        node1 = _TinyTiedModel(d=16, vocab=32, seed=77)
+        join = good.connect_and_pull(node1, timeout=10.0)
+        assert join["version"] == 0
+        assert calls["n"] == 2
+        for k, v in sl.canonical_state_dict(main_model).items():
+            assert torch.equal(sl.canonical_state_dict(node1)[k], v)
+        assert coord._accept_thread.is_alive()
+    finally:
+        bad.close()
+        good.close()
+        coord.stop_transport()
+
+
+def test_snapshot_staging_never_requests_more_than_chunk_cap(monkeypatch):
+    key = pp_transport.PreSharedKey(secrets.token_bytes(32))
+    cfg = _loopback_cfg()
+    requested: list[int] = []
+    real_acquire = pp_transport._HostPool.acquire
+
+    def spy(self, nbytes: int):
+        requested.append(int(nbytes))
+        return real_acquire(self, nbytes)
+
+    monkeypatch.setattr(pp_transport._HostPool, "acquire", spy)
+    cap = 4096
+    weights = {f"w{i}": torch.full((256,), float(i), dtype=torch.float32) for i in range(40)}  # 40 KiB total, 1 KiB each
+    listener = pp_transport.Listener("127.0.0.1", 0)
+    out: dict[str, Any] = {}
+
+    def _server() -> None:
+        ch = listener.accept(key, config=cfg, allowed_peer="127.0.0.1", timeout=10.0)
+        try:
+            out["sent"] = sl.send_fp32_snapshot(ch, weights, step=0, meta={}, max_chunk_bytes=cap, timeout=10.0)
+        finally:
+            ch.close(timeout=2.0)
+
+    t = threading.Thread(target=_server)
+    t.start()
+    cli = pp_transport.connect("127.0.0.1", listener.port, key, config=cfg, timeout=10.0)
+    try:
+        got = 0
+        idx = 0
+        total_chunks = None
+        while total_chunks is None or idx < total_chunks:
+            tensors, meta = cli.recv(sl._TAG_SNAP, step=0, microbatch=idx, timeout=10.0)
+            total_chunks = int(meta["total_chunks"])
+            got += len(tensors)
+            idx += 1
+        assert got == len(weights) and total_chunks > 1
+    finally:
+        t.join(timeout=10.0)
+        cli.close(timeout=2.0)
+        listener.close()
+    assert out["sent"] == 40 * 1024
+    assert requested and max(requested) <= cap
