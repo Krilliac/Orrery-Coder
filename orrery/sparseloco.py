@@ -1630,6 +1630,7 @@ class AsymmetricDiLoCoCoordinator:
             heartbeat_interval=DEFAULT_DILOCO_HEARTBEAT_INTERVAL_S,
             missed_heartbeats=DEFAULT_DILOCO_MISSED_HEARTBEATS,
         )
+        pp_transport._allowed_peer(allowed_peer, allow_any_peer)  # fail fast on a bad peer config (ValueError)
         self._transport_cfg = cfg
         self._transport_key = key
         self._stop_transport.clear()
@@ -2071,7 +2072,7 @@ class AsymmetricDiLoCoCoordinator:
                         try:
                             tx_ch.send(_TAG_PULL, tx_tensors, send_meta)
                             tx_ch.flush()
-                        except (pp_transport.TransportError, OSError) as exc:
+                        except Exception as exc:  # noqa: BLE001 - any failure must reach _join_pull_tx, never die silently
                             err_box[0] = exc
 
                     th = threading.Thread(target=_tx_pull, name="diloco-pull-tx", daemon=True)

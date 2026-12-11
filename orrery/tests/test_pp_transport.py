@@ -264,6 +264,44 @@ def test_mismatched_settings_fail_the_handshake():
             bg.result(30)
 
 
+@pytest.mark.parametrize("phase", ["control", "data"])
+def test_non_oserror_during_server_handshake_closes_the_accepted_socket(phase, monkeypatch):
+    secret = secrets.token_bytes(32)
+    seen: list[socket.socket] = []
+    if phase == "control":
+        def boom(ctrl, *a, **kw):
+            seen.append(ctrl)
+            raise MemoryError("injected")
+
+        monkeypatch.setattr(pp, "_server_auth", boom)
+    else:
+        real_recv = pp._hs_recv
+        real_accept = pp._accept_from
+        data_conns: list[socket.socket] = []
+
+        def recording_accept(lsock, allowed, deadline, what, buf):
+            conn, addr = real_accept(lsock, allowed, deadline, what, buf)
+            if what == "data":
+                data_conns.append(conn)
+            return conn, addr
+
+        def recv(conn, kind, *a, **kw):
+            if kind == pp._K_DATA_HELLO:
+                seen.extend(data_conns)
+                raise MemoryError("injected")
+            return real_recv(conn, kind, *a, **kw)
+
+        monkeypatch.setattr(pp, "_accept_from", recording_accept)
+        monkeypatch.setattr(pp, "_hs_recv", recv)
+    with pp.Listener(HOST, 0) as lst:
+        bg = _Bg(pp.connect, HOST, lst.port, pp.PreSharedKey(secret), config=CFG, timeout=5.0)
+        with pytest.raises(MemoryError):
+            lst.accept(pp.PreSharedKey(secret), config=CFG, allowed_peer=HOST, timeout=5.0)
+        with pytest.raises(Exception):
+            bg.result(30)
+    assert seen and all(s.fileno() == -1 for s in seen), "an accepted socket leaked"
+
+
 def test_refused_source_address_never_gets_a_channel():
     server, client = _pair(allowed_peer="192.0.2.1", timeout=1.5)  # TEST-NET-1: never the loopback source
     assert isinstance(server, pp.HandshakeError) and "no control connection" in str(server), server
