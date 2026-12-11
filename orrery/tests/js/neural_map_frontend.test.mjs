@@ -2339,6 +2339,85 @@ test('render loop: Auto quality reads only display-rate frames, never idle or th
   assert.deepEqual(L.env.adapt.filter((f) => f < 20), []);
 });
 
+// A lost graphics context (the browser's GPU process restarting) empties every GPU-backed canvas. Seen in a tab left
+// open beside a training run: the scene's background texture came back transparent, so each additive halo cut a
+// black disc out of the page background; the labels were blank; the panel charts stayed empty.
+test('lost graphics context: scene textures are held as pixels, not as canvases', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  // no texture of the page keeps a canvas as its source: three.js would upload the emptied canvas again
+  assert.doesNotMatch(m, /new THREE\.CanvasTexture\(/);
+  const src = m.match(/\nfunction canvasTexture\(cv\) \{\n[\s\S]*?\n\}\n/);
+  assert.ok(src, 'function canvasTexture(cv) not found');
+  const made = [];
+  const THREE = { Texture: class { constructor(image) { this.image = image; this.needsUpdate = false; made.push(this); } } };
+  const canvasTexture = new Function('THREE', `${src[0]}; return canvasTexture;`)(THREE);
+  const pixels = { width: 8, height: 4, data: new Uint8ClampedArray(8 * 4 * 4) };
+  const calls = [];
+  const cv = { width: 8, height: 4, getContext: (kind) => ({ getImageData: (...a) => { calls.push([kind, ...a]); return pixels; } }) };
+  const tex = canvasTexture(cv);
+  assert.deepEqual(calls, [['2d', 0, 0, 8, 4]], 'the whole canvas is read once');
+  assert.equal(tex.image, pixels, 'the texture holds the pixels');
+  assert.notEqual(tex.image, cv);
+  assert.equal(tex.needsUpdate, true);
+  assert.equal(made.length, 1);
+  // every painted texture of the page goes through it: background, glow dots, labels, the mask plate
+  assert.match(m, /const bgTex = canvasTexture\(cv\);\s*bgTex\.colorSpace = THREE\.SRGBColorSpace;\s*scene\.background = bgTex;/);
+  assert.match(m, /function makeGlowTexture\(inner\) \{[\s\S]{0,700}?return canvasTexture\(cv\);\n\}/);
+  assert.match(m, /function makeLabel\(text, opts = \{\}\) \{[\s\S]{0,1800}?const tex = canvasTexture\(cv\);/);
+  assert.match(m, /function makeMaskPlateTexture\(\) \{[\s\S]{0,1800}?const tex = canvasTexture\(cv\);/);
+  // overlays.mjs paints its marker rings and count labels the same way
+  assert.match(m, /Object\.assign\(overlayHost, \{[\s\S]{0,400}?\bcanvasTexture,/);
+  const ov = fs.readFileSync(path.join(path.dirname(INDEX), 'overlays.mjs'), 'utf8');
+  assert.doesNotMatch(ov, /new THREE\.CanvasTexture\(/);
+  assert.equal((ov.match(/host\.canvasTexture\(cv\)/g) || []).length, 2);
+});
+
+test('lost graphics context: the 2-D panels are drawn again, once per recovery', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  // the WebGL canvas, any 2-D canvas (the event does not bubble: capture), and a tab that is shown again
+  assert.match(m, /renderer\.domElement\.addEventListener\('webglcontextrestored', repaintAfterContextLoss\);/);
+  assert.match(m, /document\.addEventListener\('contextrestored', repaintAfterContextLoss, true\);/);
+  assert.match(m, /document\.addEventListener\('visibilitychange', \(\) => \{ if \(!document\.hidden\) queuePanelRepaint\(\); \}\);/);
+  const body = (name) => { const f = m.match(new RegExp(`\\nfunction ${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}\\n`)); assert.ok(f, `function ${name} not found`); return f[0]; };
+  // run the two functions against stand-ins: several canvases reporting one loss give one redraw of everything
+  const log = [];
+  const timers = [];
+  const env = {
+    requestRender: () => log.push('frame'),
+    drawTimeline: () => log.push('timeline'),
+    renderInspector: (snap) => log.push(`inspector:${snap}:${JSON.stringify(env.key())}`),
+    curSnap: () => 'snap',
+    overlayHost: { repaint: () => log.push('overlays') },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms, live: true }); return timers.length; },
+    clearTimeout: (id) => { if (id) timers[id - 1].live = false; },
+  };
+  const make = new Function(...Object.keys(env).filter((k) => k !== 'key'), `let inspectorKey = 'stale'; let panelRepaintTimer = 0;
+    ${body('repaintPanels')} ${body('queuePanelRepaint')} ${body('repaintAfterContextLoss')}
+    return { repaintAfterContextLoss, queuePanelRepaint, key: () => inspectorKey };`);
+  const made = make(...Object.keys(env).filter((k) => k !== 'key').map((k) => env[k]));
+  env.key = made.key;
+  for (let i = 0; i < 5; i++) made.repaintAfterContextLoss();
+  assert.deepEqual(log, ['frame', 'frame', 'frame', 'frame', 'frame'], 'requestRender() coalesces the frames itself');
+  const live = timers.filter((t) => t.live);
+  assert.equal(live.length, 1, 'one pending panel redraw');
+  live[0].fn();
+  // the inspector is rebuilt (its key is cleared first), so its charts are drawn on fresh canvases
+  assert.deepEqual(log.slice(5), ['timeline', 'inspector:snap:""', 'overlays']);
+  // no loop: the redraw schedules nothing
+  assert.equal(timers.length, 5);
+  // a tab shown again: the panels only (the render loop's own handler asks for the frame)
+  made.queuePanelRepaint();
+  assert.equal(log.length, 8);
+  assert.equal(timers.length, 6);
+  assert.equal(timers[5].live, true);
+  timers[5].fn();
+  assert.deepEqual(log.slice(8), ['timeline', 'inspector:snap:""', 'overlays']);
+  // overlays.mjs hands over its panel redraw; until it loads the hook is a no-op
+  assert.match(m, /const overlayHost = window\.__orreryOverlayHost = \{[\s\S]{0,600}?\brepaint: \(\) => \{\},/);
+  const ov = fs.readFileSync(path.join(path.dirname(INDEX), 'overlays.mjs'), 'utf8');
+  assert.match(ov, /host\.repaint = renderPanel;/);
+});
+
 test('render loop: every scene-changing entry point of the page asks for a frame', () => {
   const m = moduleBlock().replace(/\r\n/g, '\n');
   const fnBody = (src, name) => {
@@ -2367,7 +2446,8 @@ test('render loop: every scene-changing entry point of the page asks for a frame
   assert.match(m, /getElementById\('rng-alpha'\)\.oninput = \(e\) => \{[\s\S]{0,300}?requestRender\(\);\n\};/);
   assert.match(m, /window\.addEventListener\('resize', \(\) => \{[\s\S]{0,300}?requestRender\(\);/);
   assert.match(m, /const onRM = \(e\) => \{[\s\S]{0,400}?requestRender\(\);/);
-  assert.match(m, /addEventListener\('webglcontextrestored', requestRender\)/);
+  assert.match(m, /addEventListener\('webglcontextrestored', repaintAfterContextLoss\)/);
+  assert.match(m, /function repaintAfterContextLoss\(\) \{\s*requestRender\(\);/);
   assert.match(m, /addEventListener\('pointermove', \(e\) => \{\s*pointerInside = true;\s*noteAttention\(\);/);
   assert.match(m, /for \(const type of \['pointerdown', 'pointerup', 'wheel', 'keydown', 'input', 'change', 'click'\]\) \{\s*document\.addEventListener\(type, noteAttention,/);
   assert.match(m, /const noteAttention = \(e\) => \{\s*if \(!sceneInputEvent\(e\)\) return;\s*loop\.attendUntil = performance\.now\(\) \+ ATTEND_MS;\s*requestRender\(\);\s*\};/);
