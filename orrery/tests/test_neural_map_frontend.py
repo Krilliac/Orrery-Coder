@@ -148,6 +148,8 @@ def test_ambient_sliders_are_wired() -> None:
     assert "draws frames continuously for as long as the tab is visible" in rate_tip and "GPU time" in rate_tip
     assert "every display frame" in rate_tip
     assert "not how many frames are drawn" in speed_tip and "Reduced motion still means no motion" in speed_tip
+    for moved in ("tied embedding strands", "selection halo", "does not change the lights of Light Up Changes"):
+        assert moved in speed_tip, f"the Ambient speed tooltip no longer says: {moved}"
     # wiring: both sliders, both localStorage keys, the old buttons are gone
     assert "document.getElementById('rng-amb-fps').oninput = (e) => setAmbientFps(AMBIENT_RATES[Number(e.target.value)]);" in module
     assert "document.getElementById('rng-amb-speed').oninput = (e) => setAmbientSpeed(e.target.value);" in module
@@ -157,7 +159,7 @@ def test_ambient_sliders_are_wired() -> None:
     assert "amb-btn" not in html and "data-ambient" not in html and "AMBIENT_FPS" not in module
     # one timer at the chosen rate, the display itself for 60, and a readout that names the rate
     assert "const rateSched = (fps) => (fps <= 0 ? '' : fps >= AMBIENT_DISPLAY_FPS ? 'run' : 'slow');" in module
-    # two timers in the page, in branches that exclude each other: the ambient rate, and the hold of a still light
+    # two timers in the page, in branches that exclude each other: a paced rate, and the hold of a still light
     assert len(re.findall(r"\bsetTimeout\(slowTick,", module)) == 2
     assert "loop.timer = setTimeout(slowTick, Math.max(0, due - performance.now() - SLOW_SLACK_MS));" in module
     assert "if (loop.sched === 'slow') return `≤${loop.slowFps} fps`;" in module
@@ -174,7 +176,7 @@ def test_light_up_changes_controls_and_honesty() -> None:
     tip, note = row.group(1), row.group(2)
     assert note == "weights · telemetry"
     for phrase in ("measured from the weights", "live telemetry", "not which circuits were active",
-                   "then the page stops drawing again", "draws for part of every few seconds",
+                   "whatever the Ambient speed", "then the page stops drawing again", "draws for part of every few seconds",
                    "With reduced motion", "one still highlight", "step pulses are not shown"):
         assert phrase in tip, f"the toggle's tooltip no longer says: {phrase}"
     # the toggle sits with the other anatomy toggles, the slider with the other sliders
@@ -186,11 +188,16 @@ def test_light_up_changes_controls_and_honesty() -> None:
     # the legend: every colour, and for each group where it is measured from; nothing is called an activation
     legend = html[html.index('<div class="lights-legend" id="lights-legend"'):]
     legend = legend[:legend.index("</div>")]
-    labels = re.findall(r"<span><i style=\"background:[^\"]+\"></i>([^<]+)</span>", legend)
+    labels = re.findall(r"<span><i data-light=\"[a-z]+\" style=\"background:#[0-9a-f]{6}\"></i>([^<]+)</span>", legend)
     assert labels == ["entered top set", "score rose", "fell or left", "step pulse, stronger on a sync"], labels
     sources = re.findall(r'<span class="ll-src">([^<]+)</span>', legend)
     assert sources == ["weight change between snapshots · measured from weights", "live telemetry · not activations"], sources
     assert "None of them is an activation." in legend
+    assert '<span class="ll-note">A sync pulse is brightest on the circuits that changed most in the latest weights.</span>' in legend
+    # the swatches are literal colours, the same table the code lights with (the node suite checks every kind)
+    swatches = dict(re.findall(r'<i data-light="([a-z]+)" style="background:(#[0-9a-f]{6})">', legend))
+    table = dict(re.findall(r"^  (new|up|down|live): '(#[0-9a-f]{6})',", module, re.M))
+    assert swatches == table and len(set(table.values())) == 4, (swatches, table)
     # wiring and storage
     assert "document.getElementById('chk-lights').onchange = (e) => setLightsOn(e.target.checked);" in module
     assert "document.getElementById('rng-lights').oninput = (e) => setLightsGain(e.target.value);" in module
@@ -198,10 +205,11 @@ def test_light_up_changes_controls_and_honesty() -> None:
     assert "const LIGHTS_GAIN_KEY = 'orrery.neuralMap.lightIntensity';" in module
     assert "getItem(LIGHTS_KEY) !== 'off'" in module, "on unless the user switched it off"
     # every light has a fixed length, and the lengths are short
-    m = re.search(r"const LIGHTS = \{ flashS: ([\d.]+), syncS: ([\d.]+), pulseS: ([\d.]+), holdMs: (\d+),", module)
+    m = re.search(r"const LIGHTS = \{ flashS: ([\d.]+), syncS: ([\d.]+), pulseS: ([\d.]+), pulseFps: (\d+), holdMs: (\d+),", module)
     assert m, "the light durations moved"
-    flash_s, sync_s, pulse_s, hold_ms = float(m.group(1)), float(m.group(2)), float(m.group(3)), int(m.group(4))
-    assert 0.6 <= pulse_s <= sync_s <= flash_s <= 1.5 and 500 <= hold_ms <= 2500
+    flash_s, sync_s, pulse_s, pulse_fps, hold_ms = float(m.group(1)), float(m.group(2)), float(m.group(3)), int(m.group(4)), int(m.group(5))
+    assert 0.6 <= pulse_s <= sync_s <= flash_s <= 1.5 and 500 <= hold_ms <= 2500 and 24 <= pulse_fps <= 30
+    assert "lights.t += dt;" in module, "a light runs on frame time, not on the Ambient speed"
     # drawn from what the page already has: the snapshot pair's retained circuits, and the live poll
     assert "const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json);" in module
     assert "const stepStrength = livePulseStrength(liveNow, lights.lastLive);" in module

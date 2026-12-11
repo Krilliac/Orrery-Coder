@@ -260,6 +260,7 @@
   .lights-legend { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 2px 9px; font-size: 9.5px; color: var(--muted); line-height: 1.35; }
   .lights-legend i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; }
   .lights-legend .ll-src { flex-basis: 100%; font-family: var(--mono); font-size: 8.5px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.04em; }
+  .lights-legend .ll-note { flex-basis: 100%; font-size: 9px; color: var(--faint); }
   .lights-legend.off { opacity: 0.45; }
 
   /* Right Inspector Panel */
@@ -513,14 +514,15 @@
         <div class="toggle-row"><label><input type="checkbox" id="chk-embed" checked><span class="dot" style="background:#8ce7ff"></span>Token Embedding Base (PCA)</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-tie" checked><span class="dot" style="background:var(--gold)"></span>Tied Embed↔LM-Head &amp; Mask</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-pulses" checked><span class="dot" style="background:#fff08a"></span>Signal Photons<span class="tg-note" style="white-space:nowrap" title="Circuit photons run only along the circuits of a selected head or storey">on selection</span></label></div>
-        <div class="toggle-row"><label title="Lights up the circuits when training changes the model. A flash when the timeline moves to a newer snapshot shows weight changes between the two snapshots, measured from the weights: circuits that entered the retained top set, circuits whose score rose, and circuits that fell or left. A soft pulse on each new training step, stronger on a sync, is live telemetry (step, grad norm, loss): it shows that training moved, not which circuits were active. Each light lasts about a second and then the page stops drawing again, so while training runs and this window is in use the page draws for part of every few seconds. With reduced motion, or in an unfocused window with Ambient frame rate Off, a weight change is one still highlight and step pulses are not shown."><input type="checkbox" id="chk-lights" checked><span class="dot" style="background:#ffeb9e"></span>Light Up Changes<span class="tg-note" style="white-space:nowrap">weights · telemetry</span></label></div>
+        <div class="toggle-row"><label title="Lights up the circuits when training changes the model. A flash when the timeline moves to a newer snapshot shows weight changes between the two snapshots, measured from the weights: circuits that entered the retained top set, circuits whose score rose, and circuits that fell or left. A soft pulse on each new training step, stronger on a sync, is live telemetry (step, grad norm, loss): it shows that training moved, not which circuits were active. Each light lasts about a second, whatever the Ambient speed, and then the page stops drawing again, so while training runs and this window is in use the page draws for part of every few seconds. With reduced motion, or in an unfocused window with Ambient frame rate Off, a weight change is one still highlight and step pulses are not shown."><input type="checkbox" id="chk-lights" checked><span class="dot" style="background:#ffeb9e"></span>Light Up Changes<span class="tg-note" style="white-space:nowrap">weights · telemetry</span></label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-labels" checked><span class="dot" style="background:#c8d6f2"></span>Storey Labels</label></div>
       </div>
       <div class="lights-legend" id="lights-legend" title="What the lights of Light Up Changes mean. None of them is an activation.">
-        <span><i style="background:#ffeb9e"></i>entered top set</span><span><i style="background:var(--cyan)"></i>score rose</span><span><i style="background:#4d75ff"></i>fell or left</span>
+        <span><i data-light="new" style="background:#ffeb9e"></i>entered top set</span><span><i data-light="up" style="background:#ff6b4a"></i>score rose</span><span><i data-light="down" style="background:#4d75ff"></i>fell or left</span>
         <span class="ll-src">weight change between snapshots · measured from weights</span>
-        <span><i style="background:#e6f0ff"></i>step pulse, stronger on a sync</span>
+        <span><i data-light="live" style="background:#e6f0ff"></i>step pulse, stronger on a sync</span>
         <span class="ll-src">live telemetry · not activations</span>
+        <span class="ll-note">A sync pulse is brightest on the circuits that changed most in the latest weights.</span>
       </div>
     </div>
 
@@ -579,7 +581,7 @@
         <input type="range" id="rng-amb-fps" min="0" max="5" value="0" step="1" aria-label="Ambient frame rate while idle or unfocused" aria-valuetext="Off" />
         <div class="amb-ticks" id="amb-fps-ticks" aria-hidden="true"><span style="--i:0" class="on">Off</span><span style="--i:1">6</span><span style="--i:2">12</span><span style="--i:3">24</span><span style="--i:4">30</span><span style="--i:5">60</span></div>
       </div>
-      <div class="slider-row" style="margin-top:7px;" title="How fast the ambient motion moves: pulses, photons and the rotating heart and crown. 1× is the normal speed, which also follows the training throughput. It changes the speed only, not how many frames are drawn: with Ambient frame rate Off the motion still advances only on frames drawn for another reason. Reduced motion still means no motion.">
+      <div class="slider-row" style="margin-top:7px;" title="How fast the ambient motion moves: pulses, photons (also the ones on the tied embedding strands), the rotating heart and crown, and the beat of the selection halo. 1× is the normal speed, which also follows the training throughput. It changes the speed only, not how many frames are drawn: with Ambient frame rate Off the motion still advances only on frames drawn for another reason. It does not change the lights of Light Up Changes, which always take the same time. Reduced motion still means no motion.">
         <div class="sr-head"><span>Ambient speed</span><span class="sr-val" id="val-amb-speed">1×</span></div>
         <input type="range" id="rng-amb-speed" min="0.25" max="3" value="1" step="0.25" aria-label="Ambient motion speed" aria-valuetext="1×" />
       </div>
@@ -1681,13 +1683,15 @@ renderAmbientControls();
 
 // ---- "Light Up Changes": when a light runs, and for how long ----------------------------------------------------
 // One light at a time, and every light ends: it is finite motion while it moves, and the loop stops after it.
+// A light takes the same time at every "Ambient speed": that slider is for the ambient motion only, and a light
+// that ran slower would keep the page drawing between one live poll and the next.
 //   'flash'  the timeline moved to a newer snapshot: weight changes between the two (measured from weights)
 //   'pulse'  a live poll reported a new training step (telemetry)
 //   'sync'   a live poll reported a DiLoCo sync or a saved cloud checkpoint (telemetry)
 // A light is still (one highlight, no travel) with reduced motion, and in an unattended window with Ambient frame
 // rate Off: one frame puts it up, one timer takes it down after holdMs, and no frame is drawn in between. A step
 // pulse is not shown still. What is lit, and how, is the business of lightsFill (further down, needs the scene).
-const LIGHTS = { flashS: 1.4, syncS: 1.2, pulseS: 0.6, holdMs: 1600, gainMin: 0.25, gainMax: 2, gainStep: 0.25 };
+const LIGHTS = { flashS: 1.4, syncS: 1.2, pulseS: 0.6, pulseFps: 30, holdMs: 1600, gainMin: 0.25, gainMax: 2, gainStep: 0.25 };
 const LIGHTS_KEY = 'orrery.neuralMap.lightChanges';       // 'on' | 'off'
 const LIGHTS_GAIN_KEY = 'orrery.neuralMap.lightIntensity';
 const parseLightsGain = (raw) => {
@@ -1699,7 +1703,7 @@ const lights = {
   on: (() => { try { return window.localStorage.getItem(LIGHTS_KEY) !== 'off'; } catch (err) { return true; } })(),
   gain: (() => { try { return parseLightsGain(window.localStorage.getItem(LIGHTS_GAIN_KEY)); } catch (err) { return 1; } })(),
   kind: '',             // '' = no light | 'flash' | 'pulse' | 'sync'
-  t: 0,                 // seconds the light has run; advances on drawn frames, at the "Ambient speed"
+  t: 0,                 // seconds the light has run; advances on drawn frames, in frame time (dt)
   dur: 0,               // seconds it runs for
   still: false,         // a still highlight instead of a moving light
   holdUntil: 0,         // performance.now() at which a still highlight is taken down
@@ -1707,20 +1711,26 @@ const lights = {
   lastLive: null,       // { step, loss, gradNorm } of the previous answered live poll; null after a lost link
 };
 const lightsMoving = () => lights.kind !== '' && !lights.still;
-// Starts a light. Returns 'move', 'still', or '' when it is not shown.
-function lightsStart(kind) {
+// May a light of `kind` start now, and how: 'move', 'still', or '' when it is not shown.
+function lightsMode(kind) {
   if (!lights.on || document.hidden) return '';
   if (lights.kind === 'flash' && kind !== 'flash') return '';     // telemetry does not interrupt a weight change
-  if (lights.kind === 'sync' && kind === 'pulse') return '';
+  if (lights.kind !== '' && kind === 'pulse') return '';           // a step never restarts or replaces a running light
   const still = state.reduceMotion || (!loopAttended() && loop.ambientFps === 0);
   if (still && kind === 'pulse') return '';                        // a step every few seconds is not worth a still picture
+  return still ? 'still' : 'move';
+}
+// Starts a light whose circuits are already in the buffers. Returns the mode, as lightsMode does.
+function lightsStart(kind) {
+  const mode = lightsMode(kind);
+  if (!mode) return '';
   lights.kind = kind;
   lights.t = 0;
   lights.dur = kind === 'flash' ? LIGHTS.flashS : kind === 'sync' ? LIGHTS.syncS : LIGHTS.pulseS;
-  lights.still = still;
-  lights.holdUntil = still ? performance.now() + LIGHTS.holdMs : 0;
+  lights.still = mode === 'still';
+  lights.holdUntil = lights.still ? performance.now() + LIGHTS.holdMs : 0;
   requestRender();
-  return still ? 'still' : 'move';
+  return mode;
 }
 function lightsStop() {
   lights.kind = '';
@@ -1733,14 +1743,18 @@ function lightsStep(dt) {
   if (lights.kind === '') return;
   if (lights.still) { if (performance.now() >= lights.holdUntil) lightsStop(); return; }
   if (state.reduceMotion) { lightsStop(); return; }                // motion was switched off while it ran
-  lights.t += dt * loop.ambientSpeed;
+  lights.t += dt;                                                  // frame time: the "Ambient speed" is not applied
   if (lights.t >= lights.dur) lightsStop();
 }
 // Lights `items` (see lightsFill) as a light of `kind`, if there is something to light and the light may run.
 function lightUp(kind, items) {
-  if (!items.length || !lightsStart(kind)) return false;
-  lightsFill(items);
-  return true;
+  if (!items.length || !lightsMode(kind)) return false;
+  if (lightsFill(items) === 0) {
+    // none of them could be drawn, and the buffers of a light that was running are gone: no light
+    if (lights.kind !== '') { lightsStop(); requestRender(); }
+    return false;
+  }
+  return lightsStart(kind) !== '';
 }
 function setLightsOn(on) {
   lights.on = !!on;
@@ -2876,11 +2890,14 @@ scene.add(photonPoints);
 //   aMode  0 = a light travelling from source to target with a fading trail, 1 = the whole circuit glows and fades
 const MAX_LIGHT_EDGES = 128;
 const LIGHT_SEG = 10;
-const LIGHT_COL = {
-  new: lin(1.00, 0.92, 0.62).clone(),        // entered the retained set
-  down: lin(0.30, 0.46, 1.00).clone(),       // score fell, or left the retained set
-  live: lin(0.90, 0.94, 1.00).clone(),       // telemetry: a training step or a sync
+// The four colours, as the legend's swatches show them (sRGB hex; THREE.Color converts to the linear working space).
+const LIGHT_HEX = {
+  new: '#ffeb9e',      // entered the retained set
+  up: '#ff6b4a',       // score rose: one colour for every kind of circuit, so it cannot be taken for another entry
+  down: '#4d75ff',     // score fell, or left the retained set
+  live: '#e6f0ff',     // telemetry: a training step or a sync
 };
+const LIGHT_COL = Object.fromEntries(Object.entries(LIGHT_HEX).map(([k, hex]) => [k, new THREE.Color(hex)]));
 const lightsU = { uP: { value: 0 }, uStill: { value: 0 }, uGain: { value: 1 } };
 const LIGHT_GLSL = /* glsl */ `
   attribute float aU;
@@ -3006,7 +3023,7 @@ function lightsFill(items) {
   for (const A of [L, N]) for (const name of ['position', 'aU', 'aCol', 'aAmp', 'aT0', 'aMode']) A[name].needsUpdate = true;
   lightLineGeo.setDrawRange(0, n * LIGHT_SEG * 2);
   lightNodeGeo.setDrawRange(0, n * 2);
-  return n;
+  return n;                                     // how many circuits were written: 0 = nothing to light
 }
 // Which circuits a light may touch: the ones inside the storey window, or of the selection, like the circuits
 // themselves.
@@ -3024,8 +3041,7 @@ function flashSnapshotChanges(ref) {
     if (e.kind === 'new') items.push({ c: e, col: LIGHT_COL.new, amp: 0.9 + 0.7 * e.amount, t0: Math.min(0.4, 0.012 * rank.new++), mode: 0 });
     else if (e.kind === 'up') {
       if (e.amount < 0.1) continue;                                 // "rose sharply": a tenth of the largest rise at least
-      const b = COL[e.dk] || COL.Q2;
-      items.push({ c: e, col: lin(b[0], b[1], b[2]).clone(), amp: 0.5 + 0.9 * e.amount, t0: Math.min(0.3, 0.1 + 0.008 * rank.up++), mode: 1 });
+      items.push({ c: e, col: LIGHT_COL.up, amp: 0.5 + 0.9 * e.amount, t0: Math.min(0.3, 0.1 + 0.008 * rank.up++), mode: 1 });
     } else items.push({ c: e, col: LIGHT_COL.down, amp: 0.3 + 0.35 * e.amount, t0: 0, mode: 1 });
   }
   return lightUp('flash', items);
@@ -3058,11 +3074,14 @@ function lightUpLive(kind, strength) {
   return lightUp(kind, items);
 }
 // Called with the snapshot the timeline shows, on every timeline update: a move to a newer one is a flash.
+// Any move ends the light that was running: it belongs to the snapshot that was shown (after a move back, the
+// newer snapshot's changes must not glow over the older one).
 function noteTimelineRef(ref) {
   if (ref.id === lights.refId) return;
   const was = lights.refId === null ? -1 : state.index.findIndex((e) => e.id === lights.refId);
   const now = state.index.findIndex((e) => e.id === ref.id);
   lights.refId = ref.id;
+  if (lights.kind !== '') { lightsStop(); requestRender(); }
   if (was >= 0 && now > was) flashSnapshotChanges(ref);
 }
 
@@ -5508,8 +5527,17 @@ function animate() {
   }
 }
 // Motion that ends by itself, and motion the user started that does not.
+function sceneMotion() {
+  return loop.again || !!camTween || !!glide || state.shockStrength > 0.01 || emph.dirty || !!pendingHover;
+}
 function finiteMotion() {
-  return loop.again || !!camTween || !!glide || state.shockStrength > 0.01 || emph.dirty || !!pendingHover || lightsMoving();
+  return sceneMotion() || lightsMoving();
+}
+// A step pulse is the only thing moving: it comes with every live poll, so it is drawn at LIGHTS.pulseFps by the
+// timer instead of at the display rate (a quarter of the frames on a 120 Hz display), and is never measured by
+// Auto quality. Flashes and sync pulses are rare and keep the display rate.
+function pulseAlone() {
+  return lights.kind === 'pulse' && lightsMoving() && !sceneMotion() && !openEndedMotion();
 }
 function openEndedMotion() {
   return (state.playing && state.index.length > 1) || controls.autoRotate;
@@ -5524,6 +5552,7 @@ function scheduleNext() {
       // bounded: in an unattended window it finishes at the ambient frame rate, FINISH_FPS at least
       fps = Math.max(FINISH_FPS, loop.ambientFps);
       next = attended ? 'run' : rateSched(fps);
+      if (attended && pulseAlone() && rateSched(loop.ambientFps) !== 'run') { fps = LIGHTS.pulseFps; next = 'slow'; }
     } else if (openEndedMotion() || !state.reduceMotion) {
       // Morph playback and Auto-Orbit: display rate while attended, else the idle policy.
       // Nothing but ambient motion: the idle policy; reduced motion = none.
@@ -5561,7 +5590,8 @@ function scheduleNext() {
 //   "— fps"              drawing at the display rate, no full second measured yet
 //   "N fps" / "— fps"    also Ambient frame rate 60 while idle or unfocused: it is drawn at the display rate
 //   "≤N fps"             a timer-paced rate: Ambient frame rate 6, 12, 24 or 30 (N = that rate), or motion finishing
-//                        in an unattended window (N = that rate, 12 at least)
+//                        in an unattended window (N = that rate, 12 at least), or a step pulse of "Light Up
+//                        Changes" with nothing else moving (N = 30)
 //   "waiting for focus"  Morph playback or Auto-Orbit is on, the window is not attended and Ambient frame rate is Off
 //   "idle"               nothing is moving: no frames (also while a still change light is held)
 //   "paused"             the tab is hidden

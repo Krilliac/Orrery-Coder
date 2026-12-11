@@ -803,8 +803,9 @@ frames are drawn, so with *Ambient frame rate* *Off* the motion still advances o
 for another reason. It scales the clock the pulses, photons and rotations run on, so moving the
 slider changes their pace without a jump. The pulse and photon speed also follows the training
 throughput from `/api/live` (0.5× to 2.6×, 1× at 18,000 tokens per second or with no reading); the
-slider multiplies on top of that. *Morph* playback, *Auto-Orbit*, camera travel and the sync wave
-keep their own speed.
+slider multiplies on top of that. It also sets the pace of the photons on the tied embedding strands
+and of the beat of the selection halo, which run on the same clock. *Morph* playback, *Auto-Orbit*,
+camera travel, the sync wave and the lights of *Light Up Changes* (§2.13) keep their own speed.
 
 Motion that ends by itself still finishes in an unfocused window, at the ambient frame rate and at
 12 frames per second at least. Using the pointer or keyboard on the page counts as focus for 1.5 s,
@@ -831,7 +832,7 @@ frame. The states:
 |---|---|
 | `N fps` | the last full second of consecutive display-rate frames, kept until the next one or until drawing stops. With *Ambient frame rate* *60* this is also the idle and unfocused state |
 | `— fps` | drawing at the display rate, no full second measured yet (also the text before the first frame) |
-| `≤N fps` | a timer-paced rate, `N` = 6, 12, 24 or 30: the *Ambient frame rate* while idle or unfocused, or motion that ends by itself finishing in an unfocused window (`≤12 fps` with *Off* or *6*) |
+| `≤N fps` | a timer-paced rate, `N` = 6, 12, 24 or 30: the *Ambient frame rate* while idle or unfocused, motion that ends by itself finishing in an unfocused window (`≤12 fps` with *Off* or *6*), or a step pulse of *Light Up Changes* (`≤30 fps`, §2.13) |
 | `waiting for focus` | *Morph* playback or *Auto-Orbit* is on, the window is not focused and *Ambient frame rate* is *Off*: no frames until the window is focused (the *Pause* and *Auto-Orbit: ON* buttons keep their state) |
 | `idle` | nothing is moving: no frames (also while a still change light is held, §2.13) |
 | `paused` | the tab is hidden |
@@ -851,31 +852,49 @@ prompt mode, §2.10).
 | Light | When | What is lit | Measured from |
 |---|---|---|---|
 | **Flash** (1.4 s) | the timeline moves to a newer snapshot: a scrub, a glide, *Morph* playback, or a new snapshot from the watcher that the playhead follows | circuits that **entered** the retained top set: a warm white light travelling from the source head to the target, brightest for the highest score. Circuits whose score **rose**: a glow in the circuit's own colour, scaled by the rise; a rise under a tenth of the largest one is left out. Circuits that **fell or left** the set: a short, dim, cool blue glow. The heads at both ends light with their circuit | weights: the retained circuits of the snapshot against the snapshot before it on the timeline, the same deltas as the *Growing Circuits* view (§2.5) |
-| **Step pulse** (0.6 s) | an answered `/api/live` poll reports a higher `step` than the previous answered poll | a pale light running through the circuits on screen, from the lowest storey up. Brightness 0.3 to 1: the larger of grad norm ÷ 1.5 and the change in train loss ÷ 0.1 since the previous poll | telemetry: `step`, `grad_norm`, `loss` |
+| **Step pulse** (0.6 s, 30 frames per second) | an answered `/api/live` poll reports a higher `step` than the previous answered poll | a pale light running through the circuits on screen, from the lowest storey up. Brightness 0.3 to 1: the larger of grad norm ÷ 1.5 and the change in train loss ÷ 0.1 since the previous poll | telemetry: `step`, `grad_norm`, `loss` |
 | **Sync pulse** (1.2 s) | a poll reports a DiLoCo sync (`diloco_version` rose) or, in HF-cloud mode, a saved checkpoint: the same events as the wave | the step pulse at 1.5 times the brightness. If the timeline shows the latest snapshot, the 16 circuits that entered its retained set and the 16 that rose most are brighter still | telemetry for the event; weights for which circuits stand out |
 
 A flash compares a snapshot with the one directly before it, also when the playhead jumped over
 several. Moving to an older snapshot, the first snapshot shown, and a snapshot with no earlier one
-(`circuit_delta_basis` `none`) light nothing. Lights follow the circuits: the storey window or the
-selection limits them, and with *Inter-Layer Circuits* off there are none. One light runs at a time:
-a flash replaces a pulse, and a pulse does not start during a flash or a sync pulse. At most 128
-circuits are lit, the brightest first. The *⚡ Pulse* button replays the wave only.
+(`circuit_delta_basis` `none`) light nothing. Moving the playhead to any other snapshot ends the
+light that was running, so the changes of a newer snapshot never glow over an older one.
+
+Which circuits can light:
+
+- A **flash** uses every retained circuit of the snapshot that lies inside the *Layer Window*, or
+  that belongs to the selection. It does **not** follow the *Circuit Top-% Cutoff*: a circuit that
+  entered, rose or fell is lit whether or not the cutoff draws it.
+- A **step pulse** and a **sync pulse** run along the circuits that are on screen, so the cutoff,
+  the window, the selection and *Growing Circuits Only* all limit them. The extra circuits a sync
+  picks out follow the flash rule.
+- With *Inter-Layer Circuits* off there are no lights.
+
+One light runs at a time: a flash replaces a pulse, a sync pulse replaces a step pulse, and a step
+pulse never starts while any light is running. At most 128 circuits are lit, the brightest first.
+A score that **rose** is always the same orange-red, whatever the kind of circuit, so it cannot be
+confused with the warm white of a circuit that entered. The *⚡ Pulse* button replays the wave only.
 
 If the link is lost, nothing pulses: a pulse needs an answered poll, a running pulse goes out, and
 the first answered poll afterwards is a new baseline and not a step. A flash is measured from
 snapshots and does not depend on the link.
 
-**Cost.** Every light ends by itself. While it runs it is motion that ends by itself (§2.12): every
-display frame in a focused window, then the page is `idle` again. With training running and the
-window in use, a step pulse on each 2.5 s poll means the page draws for about a quarter of the time
-instead of not at all; switch the toggle off to get that back. A 0.6 s pulse never fills the full
-second that *Auto* quality measures; a 1.4 s flash can, and that second is a real run of
-display-rate frames. The buffers are allocated once and written only when a light starts; while it
-runs, one shader uniform moves it.
+**Cost.** Every light ends by itself, after the same time at every *Ambient speed*. A flash and a
+sync pulse are motion that ends by itself (§2.12): every display frame in a focused window, then the
+page is `idle` again. A step pulse with nothing else moving is drawn by a timer at 30 frames per
+second (readout `≤30 fps`), about 18 frames, so a fast display does not multiply its cost; if
+something else is moving it is drawn on those frames. With training running and the window in use,
+a step pulse on each 2.5 s poll means the page draws for about a quarter of the time instead of not
+at all; switch the toggle off to get that back. *Auto* quality never measures a step pulse
+(timer-paced frames are not measured); a 1.4 s flash can fill a measured second, and that second is
+a real run of display-rate frames. On a renderer below 20 frames per second a light takes longer
+than its nominal time, because one frame advances it by 0.05 s at most; the number of frames stays
+bounded. The buffers are allocated once and written only when a light starts; while it runs, one
+shader uniform moves it.
 
 | Situation | Flash | Step pulse | Sync pulse |
 |---|---|---|---|
-| Focused window, or the pointer or keyboard used in the last 1.5 s | moves, every display frame | moves | moves |
+| Focused window, or the pointer or keyboard used in the last 1.5 s | moves, every display frame | moves, 30 frames per second | moves, every display frame |
 | Unfocused window, *Ambient frame rate* 6 to 60 | moves at that rate (12 fps at least) | moves | moves |
 | Unfocused window, *Ambient frame rate* *Off* | still | not shown | still |
 | `prefers-reduced-motion` | still | not shown | still |
@@ -884,9 +903,8 @@ runs, one shader uniform moves it.
 A **still** light is one highlight with no travel: one frame draws it, a single timer takes it down
 1.6 s later with one more frame, and no frame is drawn in between (the readout says `idle`).
 
-*Ambient speed* (§2.12) scales how fast a light runs: at 0.25× a flash takes 5.6 s, at 3× under
-half a second. *Density & Filters → Change Light Intensity* (0.25× to 2×) scales brightness only.
-Both settings are stored in the browser:
+*Ambient speed* (§2.12) does not change the lights. *Density & Filters → Change Light Intensity*
+(0.25× to 2×) scales their brightness only. Both settings are stored in the browser:
 
 | Setting | `localStorage` key | Stored as |
 |---|---|---|

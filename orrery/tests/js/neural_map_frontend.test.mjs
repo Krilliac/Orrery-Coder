@@ -944,7 +944,8 @@ function loadLoop(opts = {}) {
   const setup = cut('const AMBIENT_RATES = ', '\nconst QUALITY = {');
   const frame = cut('function animate() {', 'function drawFrame(dt) {');
   // "Light Up Changes": what picks the circuits to light and starts the light (the buffers it fills are stubbed)
-  const lightGlue = cut('function lightable(c) {', '// Embedding cloud (created on first snapshot)')
+  const lightGlue = cut('const LIGHT_HEX = {', 'const lightsU = {')
+    + cut('function lightable(c) {', '// Embedding cloud (created on first snapshot)')
     + cut('function prevSnapshotOf(snap) {', 'function updateCircuits(jA, jB, frac) {')
     + cut('function markLinkLost(why) {', 'function setPill(valId, part, lblId) {');
   const env = {
@@ -1009,14 +1010,16 @@ function loadLoop(opts = {}) {
     const renderLink = () => {};
     const COL = { Q: [0, 0, 1], K: [1, 0, 0], V: [1, 0, 1], Q2: [0, 1, 0] };
     const lin = (r, g, b) => ({ clone: () => ({ r, g, b }) });
-    const LIGHT_COL = { new: 'new', down: 'down', live: 'live' };
-    function lightsFill(items) { env.fills.push(items); }
+    const THREE = { Color: function Color(hex) { this.hex = hex; } };      // the page's LIGHT_COL is built from LIGHT_HEX
+    // the stub writes every item, like the page does for circuits whose heads it draws (env.fillWrites overrides)
+    function lightsFill(items) { env.fills.push(items); return env.fillWrites === undefined ? items.length : env.fillWrites; }
   `;
   const epilogue = `
     ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbientFps, setAmbientSpeed, ambientStep,
       AMBIENT_RATES, AMBIENT_DISPLAY_FPS, FINISH_FPS, AMBIENT_SPEED, sceneInputEvent,
       lights, LIGHTS, lightsStart, lightsStop, lightUp, setLightsOn, setLightsGain, lightsMoving,
-      noteTimelineRef, flashSnapshotChanges, lightUpLive, markLinkLost, circuitGroup, link,
+      noteTimelineRef, flashSnapshotChanges, lightUpLive, markLinkLost, circuitGroup, link, LIGHT_HEX, LIGHT_COL,
+      lightsMode, pulseAlone,
       setDpr: (d) => { currentDpr = d; requestRender(); },
       set: (k, v) => { if (k === 'camTween') camTween = v; else if (k === 'glide') glide = v; else pendingHover = v; } };
   `;
@@ -1465,12 +1468,14 @@ function runToIdle(L, ms = 1000 / 60, limit = 2000) {
   let n = 0;
   while (L.pendingRafs() || L.pendingTimers()) {
     assert.ok(n < limit, `still drawing after ${limit} frames: the light never ended`);
-    if (L.pendingTimers()) L.timer();
-    L.frame(ms);
+    // a timer-paced frame is drawn at the display refresh after its timer; a display-rate frame one refresh later
+    if (L.pendingTimers()) { L.timer(); L.frame(Math.ceil(L.env.nowMs / ms - 1e-9) * ms - L.env.nowMs); } else L.frame(ms);
     n++;
   }
   return n;
 }
+// which legend entry an item's colour is: 'new' | 'up' | 'down' | 'live'
+const lightName = (L, it) => Object.keys(L.t.LIGHT_COL).find((k) => L.t.LIGHT_COL[k] === it.col);
 function withTimeline(L) {
   L.t.state.index = [{ id: 'a' }, { id: 'b' }];
   L.t.state.cacheJson.set('a', SNAP_A);
@@ -1486,10 +1491,10 @@ test('change lights: a move to a newer snapshot flashes what changed, for a boun
   assert.equal(L.env.fills.length, 0);
   L.t.noteTimelineRef(SNAP_B);
   assert.equal(L.env.fills.length, 1);
-  const lit = L.env.fills[0].map((it) => `${it.c.kind} ${it.c.sl} mode${it.mode} ${it.col.r === undefined ? it.col : 'kind-colour'}`);
+  const lit = L.env.fills[0].map((it) => `${it.c.kind} ${it.c.sl} mode${it.mode} ${lightName(L, it)}`);
   assert.deepEqual(plain(lit), [
     'new 5 mode0 new', 'new 6 mode0 new',          // travelling flash, source to target
-    'up 0 mode1 kind-colour',                        // glow in the circuit's own colour; the 0.003 rise is left out
+    'up 0 mode1 up',                                 // glow in the one colour of a rise; the 0.003 rise is left out
     'down 1 mode1 down', 'dropped 2 mode1 down',     // brief cool dim glow
   ]);
   const amp = L.env.fills[0].map((it) => it.amp);
@@ -1612,27 +1617,58 @@ test('change lights: a live step is a short pulse, a sync a stronger one, and ne
   assert.equal(L.t.lights.kind, 'pulse');
   const quiet = L.env.fills.at(-1);
   assert.equal(quiet.length, 5, 'the circuits on screen');
-  assert.ok(quiet.every((it) => it.mode === 0 && it.col === 'live'), 'a travelling light in the telemetry colour');
+  assert.ok(quiet.every((it) => it.mode === 0 && lightName(L, it) === 'live'), 'a travelling light in the telemetry colour');
   assert.ok(quiet.every((it, i) => i === 0 || it.amp <= quiet[i - 1].amp), 'brightest first');
   // it runs up the tower: a circuit starting higher starts later
   const bySl = [...quiet].sort((a, b) => a.c.sl - b.c.sl);
   assert.ok(bySl.every((it, i) => i === 0 || it.t0 >= bySl[i - 1].t0) && bySl.at(-1).t0 > bySl[0].t0);
-  const frames = runToIdle(L);
-  assert.ok(frames >= 36 && frames <= 40, `a step pulse took ${frames} frames (0.6 s at 60 Hz)`);
+  // nothing else moves: the pulse is paced by the timer at 30 fps, on any display
+  L.frame();
+  assert.equal(L.t.pulseAlone(), true);
+  assert.equal(L.pendingRafs(), 0, 'not frame-to-frame');
+  assert.equal(L.pendingTimers(), 1);
+  assert.equal(L.env.readout.textContent, '≤30 fps · 1.00× · 35%');
+  const frames = 1 + runToIdle(L);
+  assert.ok(frames >= 19 && frames <= 21, `a step pulse took ${frames} frames (0.6 s at 30 fps)`);
   assert.ok(L.idle());
+  for (const hz of [60, 120, 144, 240]) {
+    L.t.lightUpLive('pulse', 0.3);
+    const t0 = L.env.nowMs;
+    const n = runToIdle(L, 1000 / hz);
+    assert.ok(n >= 19 && n <= 22, `${hz} Hz: a step pulse took ${n} frames`);
+    assert.ok(L.env.nowMs - t0 < 750, `${hz} Hz: and ${L.env.nowMs - t0} ms`);
+  }
+  // with other motion on screen the pulse rides on its display-rate frames
+  L.t.set('camTween', {});
+  L.t.lightUpLive('pulse', 0.3);
+  L.frame(); L.frame();
+  assert.equal(L.t.pulseAlone(), false);
+  assert.equal(L.pendingRafs(), 1);
+  assert.equal(L.pendingTimers(), 0);
+  L.t.set('camTween', null);
+  runToIdle(L);
+  // a step during a step pulse does not restart it: the light ends when it was going to
+  L.t.lightUpLive('pulse', 0.3);
+  L.frame(); for (let i = 0; i < 8; i++) { L.timer(); L.frame(0); }
+  const fillsBefore = L.env.fills.length, tBefore = L.t.lights.t;
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.equal(L.env.fills.length, fillsBefore, 'the buffers of the running pulse are left alone');
+  assert.equal(L.t.lights.t, tBefore);
+  assert.ok(runToIdle(L) <= 12);
   // a bigger update is brighter, not longer
   L.t.lightUpLive('pulse', 1);
   const loud = L.env.fills.at(-1);
   assert.ok(loud[0].amp > quiet[0].amp * 3);
-  assert.equal(runToIdle(L), frames);
+  { const n = runToIdle(L); assert.ok(n >= 19 && n <= 22, `the loud pulse took ${n} frames`); }
   // a pulse on every poll (2.5 s) for a minute: each one ends, and no burst is taken for GPU speed
   for (let i = 0; i < 24; i++) {
     L.env.nowMs += 2500;
     assert.equal(L.t.lightUpLive('pulse', 0.5), true);
     const n = runToIdle(L);
-    assert.ok(n >= 36 && n <= 40);
+    assert.ok(n >= 19 && n <= 22);
   }
-  assert.deepEqual(plain(L.env.adapt), [], 'a 0.6 s burst never fills a measured second');
+  assert.deepEqual(plain(L.env.adapt), [], 'timer-paced pulses are never measured');
+  assert.equal(L.t.perf.frames, 0);
   // a sync: longer and stronger, and the circuits that changed most in the latest snapshot stand out
   L.t.noteTimelineRef(SNAP_B);            // the timeline shows the latest snapshot
   runToIdle(L);
@@ -1644,7 +1680,7 @@ test('change lights: a live step is a short pulse, a sync a stronger one, and ne
   const sync = L.env.fills.at(-1);
   assert.deepEqual(plain(sync.slice(0, 3).map((it) => it.c.sl).sort()), [0, 5, 6], 'the new and the risen circuits lead');
   assert.ok(sync[0].amp >= 1.7 && sync[0].amp > stepB[0].amp * 1.5);
-  assert.ok(sync.every((it) => it.col === 'live'), 'still telemetry: one colour');
+  assert.ok(sync.every((it) => lightName(L, it) === 'live'), 'still telemetry: one colour');
   const syncFrames = runToIdle(L);
   assert.ok(syncFrames >= 72 && syncFrames <= 76, `a sync took ${syncFrames} frames (1.2 s at 60 Hz)`);
   // with an older snapshot on screen a sync is only the stronger pulse: nothing of the latest one is drawn over it
@@ -1670,7 +1706,7 @@ test('change lights: a live step is a short pulse, a sync a stronger one, and ne
 test('change lights: a lost link lights nothing and puts a running telemetry light out', () => {
   const L = withTimeline(loadLoop());
   L.t.lightUpLive('pulse', 1);
-  L.frame(); L.frame(); L.frame();
+  L.frame(); L.timer(); L.frame(0); L.timer(); L.frame(0);
   assert.equal(L.t.lights.kind, 'pulse');
   L.t.lights.lastLive = { step: 10, loss: 2 };
   L.t.markLinkLost('no answer within 8 s');
@@ -1816,21 +1852,44 @@ test('change lights: an unattended window gets one still frame with Ambient Off,
   assert.equal(L.t.lights.kind, '');
 });
 
-test('change lights: the ambient speed sets how long a light takes, never whether it ends', () => {
-  const frames = {};
+test('change lights: a light takes the same time at every ambient speed', () => {
+  const frames = {}, ms = {};
   for (const speed of [0.25, 1, 3]) {
-    const L = withTimeline(loadLoop({ storedSpeed: String(speed) }));
-    L.t.noteTimelineRef(SNAP_B);
-    frames[speed] = runToIdle(L);
-    assert.ok(L.idle());
+    for (const kind of ['flash', 'pulse', 'sync']) {
+      const L = withTimeline(loadLoop({ storedSpeed: String(speed) }));
+      assert.equal(L.t.loop.ambientSpeed, speed);
+      const t0 = L.env.nowMs;
+      if (kind === 'flash') L.t.noteTimelineRef(SNAP_B); else L.t.lightUpLive(kind, 1);
+      (frames[kind] ||= []).push(runToIdle(L));
+      (ms[kind] ||= []).push(Math.round(L.env.nowMs - t0));
+      assert.ok(L.idle());
+    }
   }
-  assert.ok(frames[1] >= 84 && frames[1] <= 88, JSON.stringify(frames));
-  assert.ok(frames[3] >= 28 && frames[3] <= 31, JSON.stringify(frames));
-  assert.ok(frames[0.25] >= 336 && frames[0.25] <= 340, JSON.stringify(frames));
+  for (const kind of ['flash', 'pulse', 'sync']) {
+    assert.equal(new Set(frames[kind]).size, 1, `${kind}: the same number of frames at 0.25×, 1× and 3×: ${frames[kind]}`);
+    assert.equal(new Set(ms[kind]).size, 1, `${kind}: the same time at 0.25×, 1× and 3×: ${ms[kind]} ms`);
+  }
+  assert.ok(frames.flash[0] >= 84 && frames.flash[0] <= 88, JSON.stringify(frames));
+  assert.ok(frames.sync[0] >= 72 && frames.sync[0] <= 76, JSON.stringify(frames));
+  assert.ok(frames.pulse[0] >= 19 && frames.pulse[0] <= 22, JSON.stringify(frames));
+  // the slowest speed and a poll every 2.5 s: a pulse is long over before the next one, and the page is idle between
+  const L = withTimeline(loadLoop({ storedSpeed: '0.25' }));
+  let drawing = 0;
+  for (let i = 0; i < 20; i++) {
+    const t0 = L.env.nowMs;
+    assert.equal(L.t.lightUpLive('pulse', 1), true, `poll ${i}: the previous pulse has ended`);
+    runToIdle(L);
+    drawing += L.env.nowMs - t0;
+    assert.ok(L.idle());
+    L.env.nowMs = t0 + 2500;
+  }
+  assert.ok(drawing / (20 * 2500) < 0.3, `drawing ${(100 * drawing / (20 * 2500)).toFixed(0)}% of the time at 0.25×`);
   // the frame: lightsStep before the draw, and the buffers are written only when a light starts
   const m = moduleBlock().replace(/\r\n/g, '\n');
   assert.match(m, /lightsStep\(dt\);\s*drawFrame\(dt\);\s*\} finally \{/);
-  assert.match(m, /\|\| !!pendingHover \|\| lightsMoving\(\);/);
+  assert.match(m, /function finiteMotion\(\) \{\s*return sceneMotion\(\) \|\| lightsMoving\(\);/);
+  assert.match(m, /lights\.t \+= dt;/);
+  assert.doesNotMatch(m.slice(m.indexOf('const LIGHTS = {'), m.indexOf('function setLightsOn(on) {')), /=[^\n]*ambientSpeed/, 'the ambient speed is not applied to lights');
   const draw = m.slice(m.indexOf('function drawFrame(dt) {'));
   assert.doesNotMatch(draw.slice(0, draw.indexOf('renderer.render(scene, camera);')), /lightsFill|needsUpdate = true;[^\n]*light/i);
   assert.match(draw, /const lit = lights\.kind !== '' && circuitGroup\.visible;\s*lightLines\.visible = lit;\s*lightNodes\.visible = lit;/);
@@ -1838,6 +1897,103 @@ test('change lights: the ambient speed sets how long a light takes, never whethe
   assert.equal((m.match(/\blightsFill\(items\)/g) || []).length, 2, 'defined once, called once (from lightUp)');
   assert.equal((m.match(/new THREE\.BufferAttribute\(new Float32Array\(n(?: \* 3)?\)/g) || []).length, 6, 'the light buffers are allocated once, at load');
   assert.match(m, /noteTimelineRef\(frac < 0\.5 \? jA : jB\);/);
+});
+
+test('change lights: the legend swatches are the colours the code lights with, and no two are alike', () => {
+  const legend = html.slice(html.indexOf('<div class="lights-legend" id="lights-legend"'));
+  const swatch = Object.fromEntries([...legend.slice(0, legend.indexOf('</div>')).matchAll(/<i data-light="([a-z]+)" style="background:(#[0-9a-f]{6})"><\/i>([^<]+)</g)]
+    .map((x) => [x[1], { hex: x[2], label: x[3] }]));
+  assert.deepEqual(Object.keys(swatch), ['new', 'up', 'down', 'live'], 'four entries, each with a literal colour');
+  assert.deepEqual(Object.values(swatch).map((x) => x.label), ['entered top set', 'score rose', 'fell or left', 'step pulse, stronger on a sync']);
+  const L = withTimeline(loadLoop());
+  assert.deepEqual(plain(L.t.LIGHT_HEX), Object.fromEntries(Object.entries(swatch).map(([k, v]) => [k, v.hex])), 'the page\'s colour table');
+  // what each kind of event is actually lit with, for every kind of circuit
+  const prev = { id: 'a', circuits: [] }, next = { id: 'b', circuits: [] };
+  let n = 0;
+  for (const dk of ['Q', 'K', 'V', 'Q2']) {
+    const dh = () => (dk === 'K' || dk === 'V' ? n % 4 : n % 16);
+    n++; prev.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.2)); next.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.3));   // rose
+    n++; prev.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.3)); next.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.2));   // fell
+    n++; next.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.3));                                                               // entered
+    n++; prev.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.3));                                                               // left
+  }
+  L.t.state.cacheJson.set('a', prev); L.t.state.cacheJson.set('b', next);
+  L.t.lights.refId = 'a';
+  L.t.noteTimelineRef(next);
+  const used = {};
+  for (const it of L.env.fills.at(-1)) (used[`${it.c.kind}`] ||= new Set()).add(`${it.c.dk}:${it.col.hex}`);
+  for (const [kind, key] of [['new', 'new'], ['up', 'up'], ['down', 'down'], ['dropped', 'down']]) {
+    assert.deepEqual([...used[kind]].sort(), ['K', 'Q', 'Q2', 'V'].map((dk) => `${dk}:${swatch[key].hex}`).sort(),
+      `${kind}: every kind of circuit is lit in the legend's "${swatch[key].label}" colour`);
+  }
+  runToIdle(L);
+  L.t.state.circCurves = next.circuits.map((c) => ({ c, strength: 0.5 }));
+  for (const kind of ['pulse', 'sync']) {
+    L.t.lightUpLive(kind, 1);
+    assert.deepEqual([...new Set(L.env.fills.at(-1).map((it) => it.col.hex))], [swatch.live.hex], `${kind}: the telemetry colour only`);
+    runToIdle(L);
+  }
+  // distinct at a glance: every pair of swatches is far apart in RGB
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const keys = Object.keys(swatch);
+  for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) {
+    const a = rgb(swatch[keys[i]].hex), b = rgb(swatch[keys[j]].hex);
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    assert.ok(d > 90, `${keys[i]} ${swatch[keys[i]].hex} and ${keys[j]} ${swatch[keys[j]].hex} are only ${d.toFixed(0)} apart`);
+  }
+  // the colour of a rise is not one of the circuit colours (a K rise would read as "entered")
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.doesNotMatch(m.slice(m.indexOf('function flashSnapshotChanges(ref) {'), m.indexOf('function lightUpLive(kind, strength) {')), /COL\[/);
+  assert.match(m, /const LIGHT_COL = Object\.fromEntries\(Object\.entries\(LIGHT_HEX\)\.map\(\(\[k, hex\]\) => \[k, new THREE\.Color\(hex\)\]\)\);/);
+  assert.match(html, /<span class="ll-note">A sync pulse is brightest on the circuits that changed most in the latest weights\.<\/span>/);
+});
+
+test('change lights: a move to another snapshot ends the running light; nothing written means no light', () => {
+  // back to an older snapshot while the newer one's flash runs: it goes out with the frame of the move
+  let L = withTimeline(loadLoop());
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame(); L.frame(); L.frame();
+  assert.equal(L.t.lights.kind, 'flash');
+  L.t.noteTimelineRef(SNAP_A);
+  assert.equal(L.t.lights.kind, '', 'the flash of the newer snapshot is not shown over the older one');
+  L.frame();
+  assert.equal(L.env.lit.at(-1), null);
+  assert.ok(L.idle());
+  // ... a still one too, and its timer with it
+  L.t.state.reduceMotion = true;
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame();
+  assert.equal(L.pendingTimers(), 1);
+  L.t.noteTimelineRef(SNAP_A);
+  L.frame();
+  assert.equal(L.env.lit.at(-1), null);
+  assert.ok(L.idle(), 'no hold timer is left behind');
+  L.t.state.reduceMotion = false;
+  // ... and a pulse that was running along the circuits of the snapshot that was shown
+  L.t.lightUpLive('pulse', 1);
+  L.frame();
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.t.lights.kind, 'flash', 'forward: the flash takes over');
+  runToIdle(L);
+  // lightsFill could draw none of the items: no light starts, and no frame is asked for
+  L = withTimeline(loadLoop());
+  L.env.fillWrites = 0;
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.env.fills.length, 1, 'it was tried');
+  assert.equal(L.t.lights.kind, '');
+  assert.ok(L.idle());
+  assert.equal(L.t.lightUpLive('sync', 1), false);
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.ok(L.idle());
+  // ... and when that happens to the light that replaces a running one, the running one ends (its buffers are gone)
+  L.env.fillWrites = undefined;
+  L.t.lightUpLive('pulse', 1);
+  L.frame();
+  L.env.fillWrites = 0;
+  assert.equal(L.t.lightUpLive('sync', 1), false);
+  assert.equal(L.t.lights.kind, '');
+  L.frame();
+  assert.ok(L.idle());
 });
 
 test('render loop: a hidden tab has nothing scheduled, and draws one frame when shown', () => {
