@@ -400,7 +400,7 @@
     font-size: 10px; font-family: var(--mono); padding: 3px 4px; cursor: pointer; flex: 1 1 0; width: 0; min-width: 0;
   }
   /* "● Live" while the newest snapshot is followed, "↩ Live" to go back to it: one width for both */
-  .tl-controls #btn-live { flex: none; min-width: 58px; padding: 2px 6px; font-size: 10px; white-space: nowrap; }
+  .tl-controls #btn-live { flex: none; min-width: 62px; padding: 2px 7px; font-size: 11px; font-weight: 600; white-space: nowrap; }
   #btn-live.active { cursor: default; }
   .tl-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .tl-meta { display: flex; justify-content: space-between; gap: 10px; font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.25; }
@@ -6148,7 +6148,7 @@ window.addEventListener('keydown', (e) => {
     case 'arch': toggleArch(); break;
     case 'signals': if (!archIsOpen() && !brainIsOpen()) overlayHost.toggleSignals(); break;   // overlays.mjs panel; not under an open dialog
     case 'play': e.preventDefault(); togglePlay(); break;
-    case 'live': goLive(); break;
+    case 'live': if (!archIsOpen() && !brainIsOpen()) goLive(); break;   // not under an open dialog
     case 'prev': stepPrev(); break;
     case 'next': stepNext(); break;
     case 'escape':
@@ -6276,6 +6276,7 @@ if (reduceMotionQuery) {
       camTween = null;
       glide = null;
       renderOrbitBtn();
+      renderLiveBtn();        // a Live glide stopped part-way is no longer following
     }
     requestRender();          // motion on or off: the shader time and the photons change with it
   };
