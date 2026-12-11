@@ -574,7 +574,8 @@ _INT4_MAX_Q = 7
 _INT4_BIAS = 7
 _INT4_MAX_BIASED = 14
 _DEFAULT_SMALL_THRESHOLD = 2048
-_DEFAULT_SNAPSHOT_CHUNK_BYTES = 512 << 20
+_DEFAULT_SNAPSHOT_CHUNK_BYTES = 256 << 20
+_ACCEPT_ERROR_BACKOFF_S = 0.5
 _DILOCO_SR_SEED = 0xD110C0
 DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S = 30.0
 DEFAULT_DILOCO_HEARTBEAT_INTERVAL_S = 5.0
@@ -1667,6 +1668,15 @@ class AsymmetricDiLoCoCoordinator:
                     if self._stop_transport.is_set():
                         break
                     continue
+                except Exception as exc:  # noqa: BLE001 - a failing connection must never kill the accept thread
+                    _LOGGER.warning(
+                        "AsymmetricDiLoCo handshake with a new peer failed (%s: %s); still accepting",
+                        type(exc).__name__, exc,
+                    )
+                    if self._stop_transport.wait(_ACCEPT_ERROR_BACKOFF_S):
+                        break
+                    continue
+                sess: _PeerSession | None = None
                 try:
                     with self.lock:
                         snap_meta = {
@@ -1696,9 +1706,25 @@ class AsymmetricDiLoCoCoordinator:
                                 self._pending_peer.channel.close(timeout=1.0)
                             self._pending_peer = sess
                         self._peer_joined.set()
-                except (pp_transport.TransportError, OSError) as exc:
-                    _LOGGER.warning("AsymmetricDiLoCo snapshot send to new peer failed: %s", exc)
-                    ch.close(timeout=1.0)
+                except Exception as exc:  # noqa: BLE001 - includes MemoryError; the coordinator keeps training solo
+                    _LOGGER.warning(
+                        "AsymmetricDiLoCo join of peer %s failed (%s: %s); dropping it and still accepting",
+                        getattr(ch, "peer", "?"), type(exc).__name__, exc,
+                    )
+                    with self.lock:
+                        # No half-initialised peer may stay registered: the sync path must see the worker as absent.
+                        if sess is not None and self._peer is sess:
+                            self._peer = None
+                        if sess is not None and self._pending_peer is sess:
+                            self._pending_peer = None
+                        if self._peer is None and self._pending_peer is None:
+                            self._peer_joined.clear()
+                    try:
+                        ch.close(timeout=1.0)  # also releases the channel's pooled staging buffers
+                    except Exception:  # noqa: BLE001
+                        _LOGGER.debug("closing failed join channel raised", exc_info=True)
+                    if self._stop_transport.wait(_ACCEPT_ERROR_BACKOFF_S):
+                        break
 
         self._accept_thread = threading.Thread(target=_accept_loop, name="diloco-accept", daemon=True)
         self._accept_thread.start()
