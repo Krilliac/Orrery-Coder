@@ -742,7 +742,7 @@ the repository); USD 0 has been spent on them.
 | 3E: quantisation gate | llama-imatrix calibration, Q8_0 / Q6_K / Q4_K_M, `orrery-zero/eval/quant_release_gate.py` |
 | 3F: experimental | `UpdateAwareDeltaCell` CPU verification ([UPDATE-AWARE-REASONING.md](UPDATE-AWARE-REASONING.md)) |
 
-The Stage 2/3 runbook is kept in the run directory, not in the repository.
+The Stage 2/3 runbook is kept in the run directory, not in the repository. The repository copy of the Stage 2 plan (mix, schedule, gates, open items) is [STAGE2_PLAN.md](STAGE2_PLAN.md).
 
 > **In plain words.** After this first, longest phase, the plan is a shorter phase on longer files and
 > on instruction-style data, then several small "finishing" phases that teach conversation, prefer
