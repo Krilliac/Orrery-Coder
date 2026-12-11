@@ -53,6 +53,22 @@ DEFAULT_PYTHON = Path(os.environ.get("ORRERY_PYTHON") or sys.executable)
 DEFAULT_HF_REPO = os.environ.get("ORRERY_HF_REPO", "")
 DEFAULT_NODE1_SSH_HOST = os.environ.get("ORRERY_NODE1_SSH_HOST", "")
 DEFAULT_NODE1_WORK_DIR = os.environ.get("ORRERY_NODE1_WORK_DIR", "")
+NODE1_UNCONFIGURED_MSG = (
+    "Node1 status not configured: set ORRERY_NODE1_SSH_HOST on the dashboard server (see start_dashboard.ps1)."
+)
+NODE1_INVALID_HOST_MSG = (
+    "Node1 status not configured: ORRERY_NODE1_SSH_HOST is set but is not a valid SSH host name "
+    "(see start_dashboard.ps1)."
+)
+
+
+def node1_ssh_configured() -> bool:
+    """True when ORRERY_NODE1_SSH_HOST holds a usable host. False means Node1 is never probed over SSH."""
+    return bool(DEFAULT_NODE1_SSH_HOST) and _SSH_HOST_RE.fullmatch(DEFAULT_NODE1_SSH_HOST) is not None
+
+
+def node1_unconfigured_message() -> str:
+    return NODE1_INVALID_HOST_MSG if DEFAULT_NODE1_SSH_HOST else NODE1_UNCONFIGURED_MSG
 DEFAULT_TOTAL_TOKENS = int(os.environ.get("ORRERY_TOTAL_TOKENS") or 15_000_000_000)
 STAGE_MILESTONES_B = (0.5, 1.0, 2.5, 5.0, 7.5, 10.0, 12.75, 15.0)
 
@@ -573,8 +589,11 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
   gpuwatch_tail = $gwTail
 } | ConvertTo-Json -Compress -Depth 4
 """
-        if not DEFAULT_NODE1_SSH_HOST or not _SSH_HOST_RE.fullmatch(DEFAULT_NODE1_SSH_HOST):
+        # "status" tells the card why there is no live reading: "unconfigured" (no SSH host set, so
+        # nothing was probed), "unreachable" (a configured host did not answer) or "ok".
+        if not node1_ssh_configured():
             data["status"] = "unconfigured"
+            data["status_detail"] = node1_unconfigured_message()
             with self._lock:
                 self._node1_cache = {"ts": time.time(), "data": data}
                 self._node1_polling = False
@@ -607,6 +626,7 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
                 data["ssh_err"] = scrub_secrets((r.stderr or r.stdout or "").strip())[-200:]
         except Exception as exc:
             data["ssh_err"] = scrub_secrets(str(exc))[-200:]
+        data["status"] = "ok" if data["reachable"] else "unreachable"
         with self._lock:
             self._node1_cache = {"ts": time.time(), "data": data}
             self._node1_polling = False
@@ -840,10 +860,14 @@ $gwTail = if ($gw) { @(Get-Content $gw.FullName -Tail 2) } else { @() }
             return {"ok": False, "error": f"Unsupported Node1 action: {action}"}
         if action == "health":
             res = self._poll_node1_sync()
-            return {"ok": bool(res.get("reachable")), "node1": res}
+            out: dict[str, Any] = {"ok": bool(res.get("reachable")), "node1": res}
+            if res.get("status") == "unconfigured":
+                out["status"] = "unconfigured"
+                out["error"] = node1_unconfigured_message()
+            return out
 
-        if not DEFAULT_NODE1_SSH_HOST or not _SSH_HOST_RE.fullmatch(DEFAULT_NODE1_SSH_HOST):
-            return {"ok": False, "error": "ORRERY_NODE1_SSH_HOST is not configured or invalid."}
+        if not node1_ssh_configured():
+            return {"ok": False, "status": "unconfigured", "error": node1_unconfigured_message()}
         if action in ("stop", "restart"):
             stop_n1 = (
                 "Get-CimInstance Win32_Process | Where-Object { "

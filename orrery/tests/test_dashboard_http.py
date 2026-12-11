@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import http.client
 import importlib.util
+import json
 import socket
 import sys
+import subprocess
 import threading
 import time
 from http.server import ThreadingHTTPServer
@@ -67,3 +69,82 @@ def test_oversize_declared_body_without_sending_it_replies_promptly(dashboard) -
         assert time.monotonic() - t0 < 5.0
         assert first.startswith(b"HTTP/1.")
         assert b" 404 " in first.split(b"\r\n", 1)[0]
+
+
+def _forbid_ssh(*_args, **_kwargs):
+    raise AssertionError("ssh must not be started when ORRERY_NODE1_SSH_HOST is not configured")
+
+
+def _post_json(port: int, token: str, path: str, body: dict) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    try:
+        conn.request(
+            "POST", path, body=json.dumps(body).encode("utf-8"),
+            headers={"X-Orrery-Token": token, "Content-Type": "application/json"},
+        )
+        r = conn.getresponse()
+        return r.status, json.loads(r.read().decode("utf-8"))
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("host", ["", "bad host; rm -rf"])
+def test_node1_without_ssh_host_is_unconfigured_not_unreachable(dashboard, monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    state, _port = dashboard
+    mod = sys.modules["ops_dashboard_server_http"]
+    monkeypatch.setattr(mod, "DEFAULT_NODE1_SSH_HOST", host)
+    monkeypatch.setattr(mod.subprocess, "run", _forbid_ssh)
+    monkeypatch.setattr(mod.subprocess, "Popen", _forbid_ssh)
+
+    data = state._poll_node1_sync()
+    assert data["status"] == "unconfigured"
+    assert data["reachable"] is False and data["worker_running"] is False
+    assert "ssh_err" not in data
+    assert data["status_detail"].startswith("Node1 status not configured:")
+    assert "ORRERY_NODE1_SSH_HOST" in data["status_detail"] and "start_dashboard.ps1" in data["status_detail"]
+    # The poll result is what /api/status hands to the card.
+    assert state._node1_cache["data"]["status"] == "unconfigured"
+
+
+@pytest.mark.parametrize("action", ["start", "stop", "restart", "health"])
+def test_node1_controls_say_unconfigured_over_http(dashboard, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    state, port = dashboard
+    mod = sys.modules["ops_dashboard_server_http"]
+    monkeypatch.setattr(mod, "DEFAULT_NODE1_SSH_HOST", "")
+    monkeypatch.setattr(mod.subprocess, "run", _forbid_ssh)
+    monkeypatch.setattr(mod.subprocess, "Popen", _forbid_ssh)
+
+    status, body = _post_json(port, state.csrf_token, "/api/control/node1", {"action": action})
+    assert status == 200
+    assert body["ok"] is False
+    assert body["status"] == "unconfigured"
+    assert body["error"].startswith("Node1 status not configured: set ORRERY_NODE1_SSH_HOST")
+    assert "unreachable" not in body["error"].lower()
+
+
+def test_configured_node1_that_does_not_answer_is_unreachable(dashboard, monkeypatch: pytest.MonkeyPatch) -> None:
+    state, _port = dashboard
+    mod = sys.modules["ops_dashboard_server_http"]
+    monkeypatch.setattr(mod, "DEFAULT_NODE1_SSH_HOST", "node1.test.invalid")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="ssh: connect to host node1.test.invalid port 22: timed out")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    data = state._poll_node1_sync()
+    assert len(calls) == 1 and calls[0][0] == "ssh" and "node1.test.invalid" in calls[0]
+    assert data["status"] == "unreachable"
+    assert data["reachable"] is False
+    assert "timed out" in data["ssh_err"]
+    assert "status_detail" not in data
+
+    def fake_run_ok(cmd, **_kwargs):
+        out = json.dumps({"worker_running": True, "free_ram_gb": 20.5, "total_ram_gb": 31.9, "display_whea_4h": 0})
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run_ok)
+    data = state._poll_node1_sync()
+    assert data["status"] == "ok"
+    assert data["reachable"] is True and data["worker_running"] is True
