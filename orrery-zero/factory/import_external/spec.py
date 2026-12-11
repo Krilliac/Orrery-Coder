@@ -9,7 +9,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping, Optional
 
-from . import reuse
+from . import extra_langs, reuse
 from .licence import LicencePolicy, NoTrainingScanner, SourceBlocked
 
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
@@ -244,7 +244,7 @@ def load_source(src: Path | str | Mapping[str, Any], *, revision: Optional[str] 
         langset = frozenset(langs)
     else:
         raise SpecError(f"{name}: languages must be a list or 'canonical_minus_markdown'")
-    unknown = langset - set(reuse.CANONICAL_LANGS)
+    unknown = langset - set(reuse.CANONICAL_LANGS) - set(extra_langs.NEW_LANGS)
     if unknown:
         raise SpecError(f"{name}: languages outside the 25 canonical languages: {sorted(unknown)}")
     date_policy = _parse_date_policy(name, raw.get("date_policy") or {})
