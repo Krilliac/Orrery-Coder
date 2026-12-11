@@ -237,7 +237,8 @@ def test_worker_cursor_survives_relaunch_through_main(tmp_path: Path, monkeypatc
     assert s1["loader"]["cursor"] == 2 * 2 * 16
     # The post-sync save (the only record that survives a hard kill) must run in addition to the exit save.
     assert len(calls) >= 2, f"expected a post-sync save and an exit save, got {calls}"
-    assert calls[0] == (2, 64), calls
+    # A coordinator-driven extra sync can add an earlier save; the sync at step 2 must precede the final exit save.
+    assert (2, 64) in calls[:-1], calls
     calls.clear()
 
     _launch_pair(tmp_path, "2", data_coord, data_worker, tok_dir, key_file, state, coord_state)
