@@ -941,18 +941,26 @@ function loadLoop(opts = {}) {
     assert.ok(a >= 0 && b > a, `the module no longer contains ${from} ... ${to}`);
     return m.slice(a, b);
   };
-  const setup = cut('const AMBIENT_FPS = ', '\nconst QUALITY = {');
+  const setup = cut('const AMBIENT_RATES = ', '\nconst QUALITY = {');
   const frame = cut('function animate() {', 'function drawFrame(dt) {');
   const env = {
     nowMs: 1000, rafs: new Map(), nextId: 1, timers: new Map(), docListeners: {}, winListeners: {},
-    readout: { textContent: '' }, adapt: [], draws: [], onDraw: null, stored: opts.stored ?? null,
-    ambientBtns: ['off', 'low'].map((v) => ({
-      dataset: { ambient: v }, attrs: {}, classes: new Set(), onclick: null,
-      classList: { toggle(c, on) { if (on) this.o.classes.add(c); else this.o.classes.delete(c); } },
-      setAttribute(k, val) { this.attrs[k] = val; },
-    })),
+    adapt: [], draws: [], onDraw: null, els: {},
+    // localStorage: opts.stored is the ambient frame rate key, opts.storedSpeed the ambient speed key
+    store: { 'orrery.neuralMap.ambientMotion': opts.stored ?? null, 'orrery.neuralMap.ambientSpeed': opts.storedSpeed ?? null },
   };
-  env.ambientBtns.forEach((b) => { b.classList.o = b; });
+  const stubEl = () => {
+    const el = { textContent: '', value: '', attrs: {}, classes: new Set(), oninput: null, setAttribute(k, val) { el.attrs[k] = val; } };
+    el.classList = { toggle(c, on) { if (on) el.classes.add(c); else el.classes.delete(c); } };
+    return el;
+  };
+  const byId = (id) => (env.els[id] ||= stubEl());
+  env.readout = byId('fps-readout');
+  env.rate = byId('rng-amb-fps');
+  env.speed = byId('rng-amb-speed');
+  env.ticks = [0, 1, 2, 3, 4, 5].map(stubEl);
+  // what the browser does when the user moves a slider: the new value, then the input event
+  env.slide = (el, value) => { el.value = String(value); el.oninput({ target: el }); };
   const ctx = {
     env,
     performance: { now: () => env.nowMs },
@@ -963,12 +971,12 @@ function loadLoop(opts = {}) {
     document: {
       hidden: false,
       hasFocus: () => opts.focused !== false,
-      querySelectorAll: (sel) => (sel === '.amb-btn' ? env.ambientBtns : []),
-      getElementById: () => env.readout,
+      querySelectorAll: (sel) => (sel === '#amb-fps-ticks span' ? env.ticks : []),
+      getElementById: byId,
       addEventListener: (type, fn) => { (env.docListeners[type] ||= []).push(fn); },
     },
     window: {
-      localStorage: { getItem: () => env.stored, setItem: (_k, v) => { env.stored = String(v); } },
+      localStorage: { getItem: (k) => env.store[k] ?? null, setItem: (k, v) => { env.store[k] = String(v); } },
       addEventListener: (type, fn) => { (env.winListeners[type] ||= []).push(fn); },
     },
   };
@@ -983,7 +991,8 @@ function loadLoop(opts = {}) {
     function drawFrame(dt) { env.draws.push(dt); if (env.onDraw) env.onDraw(); }
   `;
   const epilogue = `
-    ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbient, AMBIENT_FPS, sceneInputEvent,
+    ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbientFps, setAmbientSpeed, ambientStep,
+      AMBIENT_RATES, AMBIENT_DISPLAY_FPS, FINISH_FPS, AMBIENT_SPEED, sceneInputEvent,
       setDpr: (d) => { currentDpr = d; requestRender(); },
       set: (k, v) => { if (k === 'camTween') camTween = v; else if (k === 'glide') glide = v; else pendingHover = v; } };
   `;
@@ -1001,7 +1010,7 @@ function loadLoop(opts = {}) {
       env.rafs.delete(id);
       fn(env.nowMs);
     },
-    // let the one pending AMBIENT_FPS timer fire
+    // let the one pending low-rate timer fire
     timer() {
       assert.equal(env.timers.size, 1, `expected exactly one pending timer, found ${env.timers.size}`);
       const [id, tm] = [...env.timers.entries()][0];
@@ -1034,7 +1043,7 @@ test('render loop: animate() never schedules itself unconditionally', () => {
   assert.doesNotMatch(body, /requestAnimationFrame/);
   assert.match(body, /finally \{\s*loop\.inFrame = false;\s*scheduleNext\(\);/);
   assert.match(body, /loop\.inFrame = true;[^\n]*\n\s*loop\.again = false;\n(?:\s*\/\/[^\n]*\n)*\s*try \{/, 'nothing between inFrame = true and the try');
-  // every requestAnimationFrame(animate) in the page: requestRender, the AMBIENT_FPS tick, and scheduleNext's 'run'
+  // every requestAnimationFrame(animate) in the page: requestRender, the low-rate tick, and scheduleNext's 'run'
   assert.equal((m.match(/requestAnimationFrame\(animate\)/g) || []).length, 3);
   assert.match(m, /if \(next === 'run'\) loop\.raf = requestAnimationFrame\(animate\);/);
   assert.doesNotMatch(m, /^animate\(\);/m, 'boot must ask for a frame, not start a loop');
@@ -1090,8 +1099,8 @@ test('render loop: Morph playback and Auto-Orbit run while attended; unfocused t
     assert.equal(L.pendingRafs(), 1, 'focus resumes');
     L.frame(); L.frame();
     assert.equal(L.pendingRafs(), 1);
-    // Low: unfocused motion continues at AMBIENT_FPS, through a timer and never frame-to-frame
-    L.t.setAmbient('low');
+    // 12 fps: unfocused motion continues at that rate, through a timer and never frame-to-frame
+    L.t.setAmbientFps(12);
     L.fire('window', 'blur');
     L.frame();
     assert.equal(L.pendingRafs(), 0);
@@ -1101,7 +1110,7 @@ test('render loop: Morph playback and Auto-Orbit run while attended; unfocused t
     L.frame();
     assert.equal(L.pendingRafs(), 0);
     assert.equal(L.pendingTimers(), 1);
-    assert.match(L.env.readout.textContent, new RegExp(`^≤${L.t.AMBIENT_FPS} fps`));
+    assert.match(L.env.readout.textContent, /^≤12 fps/);
   }
 });
 
@@ -1127,40 +1136,239 @@ test('render loop: finite motion in an unfocused window finishes at the low rate
   assert.equal(L.pendingTimers(), 1);
 });
 
-test('render loop: ambient motion is off by default, Low is a timer, reduced motion means none', () => {
-  const L = loadLoop();
-  assert.equal(L.t.loop.ambient, 'off');
-  assert.ok(L.t.AMBIENT_FPS <= 15);
-  assert.deepEqual(L.env.ambientBtns.map((b) => b.attrs['aria-pressed']), ['true', 'false']);
-  L.env.ambientBtns[1].onclick();
-  assert.equal(L.t.loop.ambient, 'low');
-  assert.equal(L.env.stored, 'low', 'the choice is remembered');
-  assert.deepEqual(L.env.ambientBtns.map((b) => b.attrs['aria-pressed']), ['false', 'true']);
-  L.frame();
-  assert.equal(L.pendingRafs(), 0, 'ambient motion never runs frame-to-frame');
-  assert.equal(L.pendingTimers(), 1);
-  let frames = 0;
+const AMBIENT_STORE = 'orrery.neuralMap.ambientMotion';
+const AMBIENT_SPEED_STORE = 'orrery.neuralMap.ambientSpeed';
+// Runs a timer-paced loop for `seconds` on a display that refreshes every `vsyncMs`: each timer fires when it is
+// due, and its animation frame is drawn at the next refresh. Returns the number of frames drawn.
+function runSlow(L, seconds, vsyncMs) {
   const t0 = L.env.nowMs;
-  while (L.env.nowMs - t0 < 10000) { L.timer(); L.frame(0); frames++; }
-  assert.ok(frames / 10 <= 15, `ambient rate ${frames / 10} fps`);
-  assert.ok(frames / 10 >= 5, `ambient rate ${frames / 10} fps`);
-  // a real change is drawn at once, not at the next tick, and the tick is not doubled
-  L.t.requestRender();
-  assert.equal(L.pendingTimers(), 0);
-  assert.equal(L.pendingRafs(), 1);
+  let frames = 0;
+  while (L.env.nowMs - t0 < seconds * 1000) {
+    assert.equal(L.pendingRafs(), 0, 'a timer-paced rate never has a frame pending next to its timer');
+    L.timer();
+    assert.equal(L.pendingTimers(), 0);
+    L.frame(Math.ceil(L.env.nowMs / vsyncMs) * vsyncMs - L.env.nowMs);
+    frames++;
+  }
+  return frames;
+}
+
+test('render loop: ambient frame rate is Off by default, and Off draws no idle frames', () => {
+  const L = loadLoop();
+  assert.equal(L.t.loop.ambientFps, 0);
+  assert.deepEqual([...L.t.AMBIENT_RATES], [0, 6, 12, 24, 30, 60]);
+  assert.equal(L.env.rate.value, '0');
+  assert.equal(L.env.els['val-amb-fps'].textContent, 'Off');
+  assert.equal(L.env.rate.attrs['aria-valuetext'], 'Off');
+  assert.deepEqual(L.env.ticks.map((el) => el.classes.has('on')), [true, false, false, false, false, false]);
+  assert.ok(L.idle(), 'loading the page schedules nothing');
+  L.t.requestRender(); L.frame();
+  assert.ok(L.idle(), 'Off: one frame for the request, then no animation frame and no timer');
+  L.env.nowMs += 60000;
+  assert.ok(L.idle());
+  assert.equal(L.env.draws.length, 1);
+  assert.equal(L.env.store[AMBIENT_STORE], null, 'nothing is stored until the user chooses');
+  // back to Off from a running rate: the loop stops after the frame that was pending
+  L.env.slide(L.env.rate, 5);
+  L.frame(); L.frame();
+  L.env.slide(L.env.rate, 0);
+  assert.equal(L.env.store[AMBIENT_STORE], 'off');
   L.frame();
-  assert.equal(L.pendingTimers(), 1);
+  assert.ok(L.idle());
+  assert.match(L.env.readout.textContent, /^idle/);
+});
+
+test('render loop: each ambient frame rate maps to its schedule, timer interval and readout', () => {
+  for (const [stop, fps] of [[1, 6], [2, 12], [3, 24], [4, 30]]) {
+    const L = loadLoop();
+    L.env.slide(L.env.rate, stop);
+    assert.equal(L.t.loop.ambientFps, fps);
+    assert.equal(L.env.store[AMBIENT_STORE], String(fps), 'the choice is remembered');
+    assert.equal(L.env.els['val-amb-fps'].textContent, `${fps} fps`);
+    assert.equal(L.env.rate.attrs['aria-valuetext'], `${fps} fps`);
+    assert.deepEqual(L.env.ticks.map((el) => el.classes.has('on')), [0, 1, 2, 3, 4, 5].map((i) => i === stop));
+    L.frame();
+    assert.equal(L.t.loop.sched, 'slow');
+    assert.equal(L.pendingRafs(), 0, `${fps} fps never runs frame-to-frame`);
+    assert.equal(L.pendingTimers(), 1);
+    assert.equal(L.env.readout.textContent, `≤${fps} fps · 1.00× · 35%`);
+    const ms = [...L.env.timers.values()][0].ms;
+    assert.ok(ms <= 1000 / fps && ms >= 1000 / fps - 5, `${fps} fps: first tick after ${ms} ms`);
+    // on a 60 Hz and on a 144 Hz display: close to the chosen rate, never above it
+    for (const vsync of [1000 / 60, 1000 / 144]) {
+      const frames = runSlow(L, 10, vsync);
+      assert.ok(frames / 10 <= fps + 0.11, `${fps} fps on ${Math.round(1000 / vsync)} Hz: drew ${frames / 10} fps`);
+      assert.ok(frames / 10 >= fps * 0.9, `${fps} fps on ${Math.round(1000 / vsync)} Hz: drew ${frames / 10} fps`);
+    }
+    assert.equal(L.env.adapt.length, 0, 'timer-paced frames are never read as GPU speed');
+    // a real change is drawn at once, not at the next tick, and the tick is not doubled
+    L.t.requestRender();
+    assert.equal(L.pendingTimers(), 0);
+    assert.equal(L.pendingRafs(), 1);
+    L.frame();
+    assert.equal(L.pendingTimers(), 1);
+    assert.equal(L.pendingRafs(), 0);
+    // a display slower than the chosen rate: every tick still waits for its one frame, nothing stacks up
+    for (let i = 0; i < 20; i++) {
+      L.timer();
+      assert.equal(L.pendingRafs(), 1);
+      assert.equal(L.pendingTimers(), 0, 'no second timer while the frame is pending');
+      L.frame(400);
+    }
+    assert.equal(L.pendingTimers(), 1);
+    // prefers-reduced-motion: no ambient frames at any rate
+    L.t.state.reduceMotion = true;
+    L.timer(); L.frame();
+    assert.ok(L.idle(), `prefers-reduced-motion: no ambient frames at ${fps} fps`);
+  }
+});
+
+test('render loop: ambient frame rate 60 is drawn by requestAnimationFrame, never by a timer', () => {
+  const L = loadLoop();
+  L.env.slide(L.env.rate, 5);
+  assert.equal(L.t.loop.ambientFps, 60);
+  assert.equal(L.env.store[AMBIENT_STORE], '60');
+  assert.equal(L.env.els['val-amb-fps'].textContent, '60 fps (display rate)');
+  L.frame();
+  for (let i = 0; i < 200; i++) {
+    assert.equal(L.t.loop.sched, 'run');
+    assert.equal(L.pendingRafs(), 1);
+    assert.equal(L.pendingTimers(), 0, 'the display paces the frames: no timer');
+    L.frame(1000 / 144);
+  }
+  assert.equal(L.env.readout.textContent, '144 fps · 1.00× · 35%', 'the readout is the measured display rate');
+  assert.ok(L.env.adapt.length >= 1, 'attended display-rate frames are a GPU measurement');
+  // unfocused: still every display frame (the user chose it), shown in the readout, never steering the quality
+  L.fire('window', 'blur');
+  const before = L.env.adapt.length;
+  for (let i = 0; i < 400; i++) { L.frame(1000 / 30); assert.equal(L.pendingRafs(), 1); assert.equal(L.pendingTimers(), 0); }
+  assert.equal(L.env.adapt.length, before, 'frames of an unattended window are never read as GPU speed');
+  assert.equal(L.env.readout.textContent, '30 fps · 1.00× · 35%');
+  // ... including the second in which the window is focused again
+  L.fire('window', 'focus');
+  for (let i = 0; i < 20; i++) L.frame(1000 / 30);
+  assert.equal(L.env.adapt.length, before, 'a second that began unattended is not used');
+  for (let i = 0; i < 70; i++) L.frame(1000 / 60);
+  assert.ok(L.env.adapt.length > before, 'the next full attended second is');
+  // reduced motion: nothing to keep moving
   L.t.state.reduceMotion = true;
-  L.timer(); L.frame();
-  assert.ok(L.idle(), 'prefers-reduced-motion: no ambient frames even with Low');
-  L.env.ambientBtns[0].onclick();
-  assert.equal(L.env.stored, 'off');
-  assert.equal(loadLoop({ stored: 'low' }).t.loop.ambient, 'low');
-  assert.equal(loadLoop({ stored: 'garbage' }).t.loop.ambient, 'off');
+  L.frame();
+  assert.ok(L.idle(), 'prefers-reduced-motion: no ambient frames at 60 either');
+  // hidden: nothing pending
+  L.t.state.reduceMotion = false;
+  L.t.requestRender(); L.frame(); L.frame();
+  L.doc.hidden = true; L.fire('document', 'visibilitychange');
+  assert.ok(L.idle());
+  assert.match(L.env.readout.textContent, /^paused/);
+});
+
+test('render loop: an unattended window follows the ambient frame rate, for motion that ends and motion that does not', () => {
+  // [stored value, Morph playback or Auto-Orbit unattended, motion that ends by itself unattended]
+  for (const [stored, openEnded, finite] of [
+    [null, 'waiting for focus', '≤12 fps'],
+    ['6', '≤6 fps', '≤12 fps'],
+    ['12', '≤12 fps', '≤12 fps'],
+    ['24', '≤24 fps', '≤24 fps'],
+    ['30', '≤30 fps', '≤30 fps'],
+    ['60', '— fps', '— fps'],
+  ]) {
+    const state = (L) => L.env.readout.textContent.split(' · ')[0];
+    const timerOnly = (L, text) => {
+      assert.equal(L.pendingRafs(), text.startsWith('≤') ? 0 : text === '— fps' ? 1 : 0, `${stored}: ${text}`);
+      assert.equal(L.pendingTimers(), text.startsWith('≤') ? 1 : 0, `${stored}: ${text}`);
+    };
+    let L = loadLoop({ stored, focused: false });
+    L.t.state.playing = true;
+    L.t.requestRender(); L.frame();
+    if (openEnded === '— fps') L.frame();
+    assert.equal(state(L), openEnded, `stored ${stored}, playback in an unfocused window`);
+    timerOnly(L, openEnded);
+    L = loadLoop({ stored, focused: false });
+    L.t.set('camTween', {});
+    L.t.requestRender(); L.frame();
+    if (finite === '— fps') L.frame();
+    assert.equal(state(L), finite, `stored ${stored}, camera travel in an unfocused window`);
+    timerOnly(L, finite);
+    // ... and when it ends, what is left is the idle policy
+    L.t.set('camTween', null);
+    if (L.pendingTimers()) L.timer();
+    L.frame();
+    const idleText = stored === null ? 'idle' : stored === '60' ? '— fps' : `≤${stored} fps`;
+    assert.equal(state(L), idleText, `stored ${stored}, after the camera arrived`);
+    timerOnly(L, idleText);
+  }
+});
+
+test('render loop: the stored ambient frame rate is read back, and the old "low" becomes 12', () => {
+  const L = loadLoop({ stored: 'low' });
+  assert.equal(L.t.loop.ambientFps, 12);
+  assert.equal(L.env.store[AMBIENT_STORE], '12', 'the old value is rewritten once');
+  assert.equal(L.env.rate.value, '2', 'the slider stands on the 12 stop');
+  assert.equal(L.env.els['val-amb-fps'].textContent, '12 fps');
+  L.t.requestRender(); L.frame();
+  assert.equal(L.env.readout.textContent, '≤12 fps · 1.00× · 35%');
+  for (const [stored, fps] of [['off', 0], ['6', 6], ['12', 12], ['24', 24], ['30', 30], ['60', 60],
+    ['garbage', 0], ['7', 0], ['120', 0], ['-12', 0], ['', 0], ['0', 0]]) {
+    assert.equal(loadLoop({ stored }).t.loop.ambientFps, fps, `stored ${JSON.stringify(stored)}`);
+  }
+  assert.equal(loadLoop({ stored: 'garbage' }).env.store[AMBIENT_STORE], 'garbage', 'reading never writes, except the migration');
+  // storage that throws (private mode): Off, normal speed, and the sliders still work for this page load
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /const readAmbientFps = \(\) => \{\s*try \{[\s\S]{0,300}?\} catch \(err\) \{ return 0; \}/);
+  assert.match(m, /const readAmbientSpeed = \(\) => \{\s*try \{[^\n]*\} catch \(err\) \{ return 1; \}/);
+  assert.equal((m.match(/try \{ window\.localStorage\.setItem\(AMBIENT_(?:SPEED_)?KEY, /g) || []).length, 2);
+});
+
+test('ambient speed: default 1×, stored, clamped, and applied to the ambient clock only', () => {
+  const L = loadLoop();
+  assert.equal(L.t.loop.ambientSpeed, 1);
+  assert.equal(L.env.speed.value, '1');
+  assert.equal(L.env.els['val-amb-speed'].textContent, '1×');
+  assert.equal(L.t.ambientStep(0.5), 0.5);
+  assert.ok(L.idle(), 'the speed draws nothing by itself');
+  L.env.slide(L.env.speed, 1.5);
+  assert.equal(L.t.loop.ambientSpeed, 1.5);
+  assert.equal(L.env.store[AMBIENT_SPEED_STORE], '1.5', 'the choice is remembered');
+  assert.equal(L.env.els['val-amb-speed'].textContent, '1.5×');
+  assert.equal(L.env.speed.attrs['aria-valuetext'], '1.5×');
+  assert.equal(L.t.ambientStep(0.5), 0.75);
+  assert.equal(L.pendingRafs(), 1, 'one frame shows the change');
+  L.frame();
+  assert.ok(L.idle(), 'a speed is not a frame rate: with the rate Off nothing keeps drawing');
+  assert.equal(L.t.loop.ambientFps, 0);
+  assert.equal(L.env.store[AMBIENT_STORE], null, 'the two settings are stored separately');
+  L.env.slide(L.env.speed, 0.25);
+  assert.equal(L.env.els['val-amb-speed'].textContent, '0.25×');
+  assert.equal(L.t.ambientStep(1), 0.25);
+  L.env.slide(L.env.speed, 3);
+  assert.equal(L.t.ambientStep(1), 3);
+  // reduced motion still means no motion, at any speed
+  L.t.state.reduceMotion = true;
+  assert.equal(L.t.ambientStep(1), 0);
+  // read back, snapped to the slider's steps and kept inside its range
+  for (const [stored, speed] of [[null, 1], ['2', 2], ['0.25', 0.25], ['3', 3], ['1.6', 1.5], ['0', 0.25], ['-4', 0.25],
+    ['99', 3], ['fast', 1], ['', 1], ['NaN', 1], ['Infinity', 1]]) {
+    const S = loadLoop({ storedSpeed: stored });
+    assert.equal(S.t.loop.ambientSpeed, speed, `stored ${JSON.stringify(stored)}`);
+    assert.equal(S.env.speed.value, String(speed));
+  }
+  assert.deepEqual({ ...L.t.AMBIENT_SPEED }, { min: 0.25, max: 3, step: 0.25 });
+  // the frame: one scaled clock drives the shaders' uTime, the rotations and both photon fields, on top of the
+  // throughput-driven uPulseSpeed, which the slider never writes
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /const adt = ambientStep\(dt\);[^\n]*\n\s*loop\.ambientT \+= adt;\s*const now = loop\.ambientT;\s*shared\.uTime\.value = motion \? now : 0;/);
+  assert.match(m, /corePhotonPhase\[i\] = \(corePhotonPhase\[i\] \+ adt \* corePhotonSpeed\[i\] \* spd\) % 1\.0;/);
+  assert.match(m, /photonPhase\[i\] = \(photonPhase\[i\] \+ adt \* photonSpeed\[i\] \* spd\) % 1\.0;/);
+  assert.equal((m.match(/shared\.uPulseSpeed\.value = /g) || []).length, 1, 'only the live poll sets uPulseSpeed');
+  assert.match(m, /shared\.uPulseSpeed\.value = hs\.speedTok === null \? 1\.0 : /);
+  // playback, the sync wave and the orbit keep real time
+  assert.match(m, /let t = state\.scrubT \+ dt \* 1\.2 \* state\.playRate;/);
+  assert.match(m, /state\.shockY \+= dt \* 34\.0;/);
+  assert.match(m, /controls\.update\(dt\);/);
 });
 
 test('render loop: a hidden tab has nothing scheduled, and draws one frame when shown', () => {
-  const L = loadLoop({ stored: 'low' });
+  const L = loadLoop({ stored: '12' });
   L.t.state.playing = true;
   L.t.requestRender();
   L.frame(); L.frame();
@@ -1186,7 +1394,7 @@ test('render loop: a hidden tab has nothing scheduled, and draws one frame when 
 
 test('render loop: Auto quality reads only display-rate frames, never idle or throttled ones', () => {
   // 3 s of low-rate frames in an unfocused window: ~10 fps, which must not look like a slow GPU
-  let L = loadLoop({ focused: false, stored: 'low' });
+  let L = loadLoop({ focused: false, stored: '12' });
   L.t.requestRender();
   L.frame();
   for (let i = 0; i < 40; i++) { L.timer(); L.frame(16); }
@@ -1238,7 +1446,7 @@ test('render loop: every scene-changing entry point of the page asks for a frame
     assert.fail(`unbalanced braces in ${name}`);
   };
   for (const name of ['applyTimelinePosition', 'applyEmphasis', 'setHover', 'glideTo', 'triggerPulse', 'togglePlay',
-    'flyTo', 'setDpr', 'setDensity', 'applyPhotonBudget', 'setAmbient', 'markLinkLost', 'applyLive']) {
+    'flyTo', 'setDpr', 'setDensity', 'applyPhotonBudget', 'setAmbientFps', 'setAmbientSpeed', 'markLinkLost', 'applyLive']) {
     assert.match(fnBody(m, name), /requestRender\(\)/, `${name}() changes the scene and must call requestRender()`);
   }
   // ... and the ones that are not plain functions
@@ -1294,10 +1502,15 @@ test('render loop: visibility, blur and focus handlers; auto-orbit is opt-in', (
   assert.match(m, /window\.toggleAutoOrbit = \(\) => \{\s*state\.autoOrbit = !state\.autoOrbit;[^\n]*\n[^\n]*\n\s*try \{ window\.localStorage\.setItem\(AUTO_ORBIT_KEY, state\.autoOrbit \? 'on' : 'off'\); \}/);
   assert.equal((m.match(/AUTO_ORBIT_KEY/g) || []).length, 3, 'defined, read once, written once (never by camStop or reduced motion)');
   assert.match(html, /id="btn-orbit"[^>]*aria-pressed="false"[^>]*>⟳ Auto-Orbit: OFF</);
-  assert.match(html, /<button class="amb-btn active" data-ambient="off" aria-pressed="true"/);
-  assert.match(html, /<button class="amb-btn" data-ambient="low" aria-pressed="false"/);
+  // the ambient sliders: Off and normal speed in the markup, six labelled stops, no Off / Low buttons left
+  assert.match(html, /<input type="range" id="rng-amb-fps" min="0" max="5" value="0" step="1" aria-label="[^"]+" aria-valuetext="Off" \/>/);
+  assert.match(html, /<input type="range" id="rng-amb-speed" min="0\.25" max="3" value="1" step="0\.25" aria-label="[^"]+" aria-valuetext="1×" \/>/);
+  assert.deepEqual([...html.slice(html.indexOf('id="amb-fps-ticks"'), html.indexOf('</div>', html.indexOf('id="amb-fps-ticks"'))).matchAll(/<span[^>]*>([^<]+)<\/span>/g)].map((x) => x[1]),
+    ['Off', '6', '12', '24', '30', '60']);
+  assert.doesNotMatch(html, /amb-btn|data-ambient/);
   // ambient time is animation time, and reduced motion pins it to 0
-  assert.match(m, /if \(motion\) loop\.ambientT \+= dt;\s*const now = loop\.ambientT;\s*shared\.uTime\.value = motion \? now : 0;/);
+  assert.match(m, /const ambientStep = \(dt\) => \(state\.reduceMotion \? 0 : dt \* loop\.ambientSpeed\);/);
+  assert.match(m, /loop\.ambientT \+= adt;\s*const now = loop\.ambientT;\s*shared\.uTime\.value = motion \? now : 0;/);
   assert.match(m, /controls\.update\(dt\);\s*if \(controls\.autoRotate\) loop\.again = againBeforeControls;/);
 });
 
@@ -1338,13 +1551,13 @@ test('render readout: never stale after hide and show, or after a quality or den
   assert.ok(L.idle());
   assert.equal(L.env.readout.textContent, 'idle · 2.00× · 60%');
   // ... and at the low rate, where the loop state does not change either
-  L = loadLoop({ stored: 'low' });
+  L = loadLoop({ stored: '24' });
   L.t.requestRender(); L.frame();
-  assert.equal(L.env.readout.textContent, `≤${L.t.AMBIENT_FPS} fps · 1.00× · 35%`);
+  assert.equal(L.env.readout.textContent, '≤24 fps · 1.00× · 35%');
   L.timer(); L.frame();
   L.t.state.density = 0.15;
   L.timer(); L.frame();
-  assert.equal(L.env.readout.textContent, `≤${L.t.AMBIENT_FPS} fps · 1.00× · 15%`);
+  assert.equal(L.env.readout.textContent, '≤24 fps · 1.00× · 15%');
 });
 
 test('render readout: "— fps" until a second is measured, then the last measured fps while the run lasts', () => {
@@ -1383,8 +1596,8 @@ test('render readout: playback or Auto-Orbit paused by an unfocused window says 
     L.fire('window', 'focus');
     L.frame(); L.frame();
     assert.match(L.env.readout.textContent, /^— fps/);
-    // with Low they keep going, so there is nothing to wait for
-    L.t.setAmbient('low');
+    // with a frame rate they keep going, so there is nothing to wait for
+    L.t.setAmbientFps(12);
     L.fire('window', 'blur');
     L.frame();
     assert.match(L.env.readout.textContent, /^≤12 fps/);

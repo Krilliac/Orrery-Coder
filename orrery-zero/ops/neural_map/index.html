@@ -114,7 +114,7 @@
     transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
   }
   .btn:hover { border-color: var(--border-hi); background: rgba(32, 52, 94, 0.85); color: #fff; }
-  .btn:focus-visible, .lens-btn:focus-visible, .q-btn:focus-visible, .amb-btn:focus-visible,
+  .btn:focus-visible, .lens-btn:focus-visible, .q-btn:focus-visible,
   .circuit-item:focus-visible, .gqa-q:focus-visible, .gqa-kv:focus-visible, .arch-body:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
   #arch-overlay:focus { outline: none; }
   .btn.active { background: rgba(79, 216, 255, 0.16); border-color: var(--cyan); color: var(--cyan); }
@@ -243,14 +243,18 @@
   .cam-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
   .cam-grid .btn { justify-content: center; }
   .q-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
-  .q-btn, .amb-btn {
+  .q-btn {
     padding: 5px 2px; border-radius: 7px; border: 1px solid var(--border); cursor: pointer;
     background: rgba(16, 26, 50, 0.6); color: var(--muted); font-size: 10px; font-weight: 700; font-family: var(--sans);
   }
-  .q-btn:hover, .amb-btn:hover { color: #fff; border-color: var(--border-hi); }
-  .q-btn.active, .amb-btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
-  .amb-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; align-items: center; margin-top: 6px; }
-  .amb-row > span { color: var(--muted); font-size: 10px; }
+  .q-btn:hover { color: #fff; border-color: var(--border-hi); }
+  .q-btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
+  /* stop labels under the ambient frame-rate slider: each sits under its thumb position (the thumb is 13px wide) */
+  .amb-ticks { position: relative; height: 11px; margin-top: -4px; font-family: var(--mono); font-size: 8.5px; color: var(--faint); pointer-events: none; }
+  .amb-ticks span { position: absolute; top: 0; left: calc(6.5px + var(--i) * (100% - 13px) / 5); transform: translateX(-50%); }
+  .amb-ticks span:first-child { left: 0; transform: none; }
+  .amb-ticks span:last-child { left: auto; right: 0; transform: none; }
+  .amb-ticks span.on { color: var(--cyan); }
 
   /* Right Inspector Panel */
   #right-dock {
@@ -553,10 +557,14 @@
         <button class="q-btn" data-q="balanced" aria-pressed="false">Balanced</button>
         <button class="q-btn" data-q="high" aria-pressed="false" title="Full resolution, dense neuron field">High</button>
       </div>
-      <div class="amb-row" role="group" aria-label="Ambient motion while idle or unfocused">
-        <span title="The scene is drawn only while something changes. This chooses what happens the rest of the time.">Ambient motion</span>
-        <button class="amb-btn active" data-ambient="off" aria-pressed="true" title="Default. No frames are drawn while nothing changes or the window is unfocused: pulses, photons and the rotating core hold still, and Morph playback and Auto-Orbit wait for the window to be focused again.">Off</button>
-        <button class="amb-btn" data-ambient="low" aria-pressed="false" title="Pulses, photons, Morph playback and Auto-Orbit keep moving at about 12 frames per second while idle or unfocused. Costs GPU time all the time the tab is visible.">Low</button>
+      <div class="slider-row" style="margin-top:8px;" title="The scene is drawn only while something changes. This sets how many frames per second are drawn the rest of the time, while nothing changes or the window is unfocused, so that pulses, photons, the rotating core, Morph playback and Auto-Orbit keep moving. Off (default) draws no such frames: they hold still, and Morph playback and Auto-Orbit wait for the window to be focused again. Every other setting draws frames continuously for as long as the tab is visible, and that GPU time is taken from training: the higher the rate, the more. 60 draws every display frame, which is more than 60 on a faster display.">
+        <div class="sr-head"><span>Ambient frame rate</span><span class="sr-val" id="val-amb-fps">Off</span></div>
+        <input type="range" id="rng-amb-fps" min="0" max="5" value="0" step="1" aria-label="Ambient frame rate while idle or unfocused" aria-valuetext="Off" />
+        <div class="amb-ticks" id="amb-fps-ticks" aria-hidden="true"><span style="--i:0" class="on">Off</span><span style="--i:1">6</span><span style="--i:2">12</span><span style="--i:3">24</span><span style="--i:4">30</span><span style="--i:5">60</span></div>
+      </div>
+      <div class="slider-row" style="margin-top:7px;" title="How fast the ambient motion moves: pulses, photons and the rotating heart and crown. 1× is the normal speed, which also follows the training throughput. It changes the speed only, not how many frames are drawn: with Ambient frame rate Off the motion still advances only on frames drawn for another reason. Reduced motion still means no motion.">
+        <div class="sr-head"><span>Ambient speed</span><span class="sr-val" id="val-amb-speed">1×</span></div>
+        <input type="range" id="rng-amb-speed" min="0.25" max="3" value="1" step="0.25" aria-label="Ambient motion speed" aria-valuetext="1×" />
       </div>
     </div>
   </div>
@@ -1491,33 +1499,64 @@ if (state.reduceMotion) state.autoOrbit = false;
 //                     resize, overlays, prompt mode). It draws one frame; scheduleNext() keeps frames coming for
 //                     as long as something is still moving, then lets the loop stop.
 //   finite motion     camera travel, timeline glide, shock wave, orbit damping, emphasis easing, hover: every
-//                     frame while the window is attended, AMBIENT_FPS while it is not, until they finish.
+//                     frame while the window is attended; while it is not, at the ambient frame rate (FINISH_FPS
+//                     at least) until they finish.
 //   open-ended motion Morph playback and Auto-Orbit (both started by the user): every frame while attended.
 //   ambient motion    shader pulses, photons, the rotating heart and crown. They advance on every frame that is
-//                     drawn for another reason and never ask for one themselves, unless "Ambient motion" is Low.
-//   idle policy       what happens when nothing above applies, or the window is not attended ("Ambient motion"):
-//                     Off (default) = no frames at all; Low = AMBIENT_FPS frames per second.
+//                     drawn for another reason and never ask for one themselves, unless "Ambient frame rate" is
+//                     not Off. "Ambient speed" scales how fast they move (ambientStep), never how often they draw.
+//   idle policy       what happens when nothing above applies, or the window is not attended ("Ambient frame
+//                     rate"): Off (default) = no frames at all; 6 / 12 / 24 / 30 = that many frames per second,
+//                     paced by one timer; 60 = every display frame (requestAnimationFrame, no timer).
 //   hidden tab        nothing is scheduled; becoming visible draws one frame.
 // "Attended" = the window has focus, or the pointer or keyboard was used on the page in the last 1.5 s (a wheel
 // or drag on an unfocused window still gets full-rate frames).
-const AMBIENT_FPS = 12;
+const AMBIENT_RATES = [0, 6, 12, 24, 30, 60];   // the stops of the "Ambient frame rate" slider, frames per second; 0 = Off
+const AMBIENT_DISPLAY_FPS = 60;   // from this rate up the display paces the frames (requestAnimationFrame), not a timer
+const FINISH_FPS = 12;            // motion that ends by itself finishes at this rate at least in an unattended window
+const SLOW_SLACK_MS = 4;          // a timer tick is due this long before its frame, so the frame makes that display refresh
+const AMBIENT_SPEED = { min: 0.25, max: 3, step: 0.25 };   // the "Ambient speed" slider: a multiplier, 1 = normal
 const ATTEND_MS = 1500;
-const AMBIENT_KEY = 'orrery.neuralMap.ambientMotion';
-const readAmbient = () => {
-  try { return window.localStorage.getItem(AMBIENT_KEY) === 'low' ? 'low' : 'off'; } catch (err) { return 'off'; }
+const AMBIENT_KEY = 'orrery.neuralMap.ambientMotion';      // 'off' | '6' | '12' | '24' | '30' | '60' ('low' = the old name for 12)
+const AMBIENT_SPEED_KEY = 'orrery.neuralMap.ambientSpeed';
+const parseAmbientFps = (raw) => {
+  if (raw === 'low') return 12;
+  const n = Number(raw);
+  return raw !== null && AMBIENT_RATES.includes(n) ? n : 0;
 };
+const parseAmbientSpeed = (raw) => {
+  const n = Number(raw);
+  if (raw === null || raw === '' || !Number.isFinite(n)) return 1;
+  const snapped = Math.round(n / AMBIENT_SPEED.step) * AMBIENT_SPEED.step;
+  return Math.max(AMBIENT_SPEED.min, Math.min(AMBIENT_SPEED.max, snapped));
+};
+const readAmbientFps = () => {
+  try {
+    const raw = window.localStorage.getItem(AMBIENT_KEY);
+    if (raw === 'low') window.localStorage.setItem(AMBIENT_KEY, '12');     // stored by the old Off / Low buttons
+    return parseAmbientFps(raw);
+  } catch (err) { return 0; }
+};
+const readAmbientSpeed = () => {
+  try { return parseAmbientSpeed(window.localStorage.getItem(AMBIENT_SPEED_KEY)); } catch (err) { return 1; }
+};
+// How a steady rate is scheduled: '' = not at all, 'slow' = one timer per frame, 'run' = every display frame.
+const rateSched = (fps) => (fps <= 0 ? '' : fps >= AMBIENT_DISPLAY_FPS ? 'run' : 'slow');
 const loop = {
   raf: 0,               // id of the pending animation frame, 0 = none
-  timer: 0,             // id of the pending AMBIENT_FPS tick, 0 = none
+  timer: 0,             // id of the pending low-rate tick, 0 = none
   inFrame: false,       // animate() is running: requestRender() only notes that one more frame is wanted
   again: false,         // requestRender() was called during the frame being drawn
   live: false,          // the previous frame scheduled this one: the time between them is animation time
-  sched: '',            // how the pending frame was scheduled: 'run' (next vsync), 'slow' (AMBIENT_FPS), '' (on demand)
+  sched: '',            // how the pending frame was scheduled: 'run' (next vsync), 'slow' (a timer at slowFps), '' (on demand)
+  slowFps: 0,           // the rate of the pending 'slow' frame (the readout's "≤N fps")
+  slowDue: 0,           // performance.now() at which that frame is due: ticks keep to an even timeline
   lastT: 0,             // performance.now() / 1000 of the previous frame
   ambientT: 0,          // seconds of drawn animation time: the shaders' uTime. Stands still while no frame is drawn.
   focused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
   attendUntil: 0,       // performance.now() until which pointer / keyboard use counts as attention
-  ambient: readAmbient(),   // 'off' | 'low'
+  ambientFps: readAmbientFps(),     // one of AMBIENT_RATES; 0 = Off
+  ambientSpeed: readAmbientSpeed(), // multiplier on the ambient clock, AMBIENT_SPEED.min .. max
   fps: null,            // last measured display-rate second, null while there is none (the readout's "N fps")
 };
 function requestRender() {
@@ -1533,21 +1572,40 @@ function slowTick() {
   loop.raf = requestAnimationFrame(animate);
 }
 const loopAttended = () => loop.focused || performance.now() < loop.attendUntil;
-function setAmbient(v) {
-  loop.ambient = v === 'low' ? 'low' : 'off';
-  try { window.localStorage.setItem(AMBIENT_KEY, loop.ambient); } catch (err) { /* private mode: the choice lasts for this page load */ }
-  renderAmbientBtns();
+// Seconds the ambient clock (the shaders' uTime, the photons' phase) advances on a frame that covers dt seconds.
+// The speed scales the clock and not the shaders' rates, so changing it never makes the motion jump.
+const ambientStep = (dt) => (state.reduceMotion ? 0 : dt * loop.ambientSpeed);
+const ambientFpsText = (fps) => (fps <= 0 ? 'Off' : fps >= AMBIENT_DISPLAY_FPS ? `${fps} fps (display rate)` : `${fps} fps`);
+const ambientSpeedText = (v) => `${Number(v.toFixed(2))}×`;
+function setAmbientFps(v) {
+  loop.ambientFps = parseAmbientFps(String(v));
+  try { window.localStorage.setItem(AMBIENT_KEY, loop.ambientFps ? String(loop.ambientFps) : 'off'); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  renderAmbientControls();
   requestRender();
 }
-function renderAmbientBtns() {
-  document.querySelectorAll('.amb-btn').forEach((b) => {
-    const on = b.dataset.ambient === loop.ambient;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-pressed', String(on));
-  });
+function setAmbientSpeed(v) {
+  loop.ambientSpeed = parseAmbientSpeed(String(v));
+  try { window.localStorage.setItem(AMBIENT_SPEED_KEY, String(loop.ambientSpeed)); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  renderAmbientControls();
+  requestRender();
 }
-document.querySelectorAll('.amb-btn').forEach((b) => { b.onclick = () => setAmbient(b.dataset.ambient); });
-renderAmbientBtns();
+function renderAmbientControls() {
+  const stop = AMBIENT_RATES.indexOf(loop.ambientFps);
+  const fpsText = ambientFpsText(loop.ambientFps);
+  const rateEl = document.getElementById('rng-amb-fps');
+  rateEl.value = String(stop);
+  rateEl.setAttribute('aria-valuetext', fpsText);
+  document.getElementById('val-amb-fps').textContent = fpsText;
+  document.querySelectorAll('#amb-fps-ticks span').forEach((el, i) => { el.classList.toggle('on', i === stop); });
+  const speedText = ambientSpeedText(loop.ambientSpeed);
+  const speedEl = document.getElementById('rng-amb-speed');
+  speedEl.value = String(loop.ambientSpeed);
+  speedEl.setAttribute('aria-valuetext', speedText);
+  document.getElementById('val-amb-speed').textContent = speedText;
+}
+document.getElementById('rng-amb-fps').oninput = (e) => setAmbientFps(AMBIENT_RATES[Number(e.target.value)]);
+document.getElementById('rng-amb-speed').oninput = (e) => setAmbientSpeed(e.target.value);
+renderAmbientControls();
 // Pointer or keyboard use on the page: attention, and one frame. Also the safety net for a control whose handler
 // changes the scene without calling requestRender() itself. Events that cannot change the scene by themselves are
 // left out, so typing in the prompt box or scrolling a dock does not draw the 3-D scene once per key or wheel
@@ -4429,7 +4487,9 @@ function applyLive(d) {
       state.lastDilocoVersion = ver;
     }
   }
-  // uPulseSpeed only scales motion (no frame of its own); the grad-norm wobble changes the picture itself
+  // uPulseSpeed only scales motion (no frame of its own); the grad-norm wobble changes the picture itself.
+  // It follows the training throughput; the "Ambient speed" slider multiplies on top of it through the ambient
+  // clock (ambientStep), so the two never overwrite each other.
   shared.uPulseSpeed.value = hs.speedTok === null ? 1.0 : Math.max(0.5, Math.min(2.6, hs.speedTok / 18000));
   const wobble = gradNormWobble(d, hs.isCloud);
   if (wobble !== shared.uGradNorm.value) { shared.uGradNorm.value = wobble; requestRender(); }
@@ -5045,7 +5105,7 @@ function animate() {
   const t = performance.now() / 1000;
   const rawDt = loop.live ? t - loop.lastT : 0;      // a frame drawn after an idle stretch starts from standstill
   loop.lastT = t;
-  // Auto quality measures only frames that followed each other at the display rate. Idle gaps, AMBIENT_FPS frames
+  // Auto quality measures only frames that followed each other at the display rate. Idle gaps, timer-paced frames
   // and single on-demand frames say nothing about GPU speed and must not lower the resolution.
   const measured = loop.live && loop.sched === 'run';
   const dt = Math.min(measured ? 0.05 : 0.2, rawDt);
@@ -5058,6 +5118,9 @@ function animate() {
       perf.frames++;
       perf.acc += rawDt;
       if (rawDt > 0.25) perf.skip = true;            // the main thread stalled: not a GPU signal
+      // display-rate ambient frames in an unattended window: the browser may throttle them, so the second they
+      // fall in is shown in the readout but never steers the quality
+      if (!loopAttended()) perf.skip = true;
       if (perf.acc >= 1.0) {
         const fps = perf.frames / perf.acc;
         const usable = !perf.skip;
@@ -5083,18 +5146,37 @@ function openEndedMotion() {
 }
 function scheduleNext() {
   let next = '';
+  let fps = 0;                                      // the rate of a 'slow' frame
   if (!document.hidden) {
     const attended = loopAttended();
-    const idleRate = loop.ambient === 'low' ? 'slow' : '';       // the idle policy
-    if (finiteMotion()) next = attended ? 'run' : 'slow';         // bounded: finishes at the low rate when unattended
-    else if (openEndedMotion()) next = attended ? 'run' : idleRate;
-    else if (!state.reduceMotion) next = idleRate;                // ambient motion only; reduced motion = none
+    const idle = rateSched(loop.ambientFps);        // the idle policy
+    if (finiteMotion()) {
+      // bounded: in an unattended window it finishes at the ambient frame rate, FINISH_FPS at least
+      fps = Math.max(FINISH_FPS, loop.ambientFps);
+      next = attended ? 'run' : rateSched(fps);
+    } else if (openEndedMotion() || !state.reduceMotion) {
+      // Morph playback and Auto-Orbit: display rate while attended, else the idle policy.
+      // Nothing but ambient motion: the idle policy; reduced motion = none.
+      fps = loop.ambientFps;
+      next = attended && openEndedMotion() ? 'run' : idle;
+    }
   }
   loop.live = next !== '';
   loop.sched = next;
   if (next !== 'run') loop.fps = null;             // a measured second belongs to the run it was measured in
   if (next === 'run') loop.raf = requestAnimationFrame(animate);
-  else if (next === 'slow') loop.timer = setTimeout(slowTick, 1000 / AMBIENT_FPS);
+  else if (next === 'slow') {
+    // One timer, then one animation frame (slowTick): never two pending. Ticks keep to a timeline of 1000 / fps
+    // steps from the frame just drawn, so a rate that does not divide the display rate (24 on 60 Hz) still
+    // averages out, and no frame comes sooner than its slot.
+    const period = 1000 / fps;
+    const base = loop.lastT * 1000;
+    let due = loop.slowDue + period;
+    if (!(due > base && due <= base + period + SLOW_SLACK_MS)) due = base + period;   // first tick, new rate, or fell behind
+    loop.slowDue = due;
+    loop.slowFps = fps;
+    loop.timer = setTimeout(slowTick, Math.max(0, due - performance.now() - SLOW_SLACK_MS));
+  }
   // written after every frame (setTextIfChanged makes that free): resolution and density change without the
   // loop state changing, and "paused" has to go when the tab is shown again
   try { renderLoopReadout(); } catch (err) { console.warn('[neural-map] the render readout could not be written', err); }
@@ -5102,14 +5184,16 @@ function scheduleNext() {
 // What the loop is doing, then resolution and neuron density. Every state it can show:
 //   "N fps"              the last full second of consecutive display-rate frames
 //   "— fps"              drawing at the display rate, no full second measured yet
-//   "≤12 fps"            the low rate (Ambient motion Low, or motion finishing in an unfocused window)
-//   "waiting for focus"  Morph playback or Auto-Orbit is on, the window is not attended and Ambient motion is Off
+//   "N fps" / "— fps"    also Ambient frame rate 60 while idle or unfocused: it is drawn at the display rate
+//   "≤N fps"             a timer-paced rate: Ambient frame rate 6, 12, 24 or 30 (N = that rate), or motion finishing
+//                        in an unattended window (N = that rate, 12 at least)
+//   "waiting for focus"  Morph playback or Auto-Orbit is on, the window is not attended and Ambient frame rate is Off
 //   "idle"               nothing is moving: no frames
 //   "paused"             the tab is hidden
 function loopStateText() {
   if (document.hidden) return 'paused';
   if (loop.sched === 'run') return loop.fps === null ? '— fps' : `${loop.fps.toFixed(0)} fps`;
-  if (loop.sched === 'slow') return `≤${AMBIENT_FPS} fps`;
+  if (loop.sched === 'slow') return `≤${loop.slowFps} fps`;
   return openEndedMotion() && !loopAttended() ? 'waiting for focus' : 'idle';
 }
 function renderLoopReadout() {
@@ -5118,7 +5202,8 @@ function renderLoopReadout() {
 
 function drawFrame(dt) {
   const motion = !state.reduceMotion;
-  if (motion) loop.ambientT += dt;
+  const adt = ambientStep(dt);                     // ambient time: dt at the "Ambient speed", 0 with reduced motion
+  loop.ambientT += adt;
   const now = loop.ambientT;
   shared.uTime.value = motion ? now : 0;
 
@@ -5190,7 +5275,7 @@ function drawFrame(dt) {
       const cp = corePhotonGeo.attributes.position.array;
       const cc = corePhotonGeo.attributes.color.array;
       for (let i = 0; i < n; i++) {
-        corePhotonPhase[i] = (corePhotonPhase[i] + dt * corePhotonSpeed[i] * spd) % 1.0;
+        corePhotonPhase[i] = (corePhotonPhase[i] + adt * corePhotonSpeed[i] * spd) % 1.0;
         const t = corePhotonPhase[i];
         const r = SPINE_R * 0.55;
         cp[i * 3] = Math.cos(corePhotonAng[i]) * r;
@@ -5227,7 +5312,7 @@ function drawFrame(dt) {
     const cArr = photonGeo.attributes.color.array;
     for (let i = 0; i < n; i++) {
       const spec = state.circCurves[i % nC];
-      photonPhase[i] = (photonPhase[i] + dt * photonSpeed[i] * spd) % 1.0;
+      photonPhase[i] = (photonPhase[i] + adt * photonSpeed[i] * spd) % 1.0;
       spec.curve.getPoint(photonPhase[i], _pt);
       pArr[i * 3] = _pt.x;
       pArr[i * 3 + 1] = _pt.y;

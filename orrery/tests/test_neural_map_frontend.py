@@ -122,6 +122,45 @@ def test_inline_handlers_are_defined() -> None:
         assert re.search(rf"\bwindow\.{fn}\s*=", module), f"onclick handler {fn}() is not defined on window by the module"
 
 
+def test_ambient_sliders_are_wired() -> None:
+    """Render Quality has two ambient sliders: frame rate (labelled stops, Off first) and speed (0.25x to 3x)."""
+    html = _html()
+    module = _module(html)
+    quality = html[html.index('id="fps-readout"'):html.index("<!-- Right Inspector Dock -->")]
+    rows = re.findall(r'<div class="slider-row"[^>]*title="([^"]+)">\s*<div class="sr-head"><span>([^<]+)</span>'
+                      r'<span class="sr-val" id="([^"]+)">([^<]+)</span></div>\s*<input type="range" id="([^"]+)"([^>]*)/>', quality)
+    assert [(label, val_id, val, rng_id) for _tip, label, val_id, val, rng_id, _attrs in rows] == [
+        ("Ambient frame rate", "val-amb-fps", "Off", "rng-amb-fps"),
+        ("Ambient speed", "val-amb-speed", "1×", "rng-amb-speed"),
+    ], rows
+    rate_tip, speed_tip = rows[0][0], rows[1][0]
+    rate_attrs, speed_attrs = rows[0][5], rows[1][5]
+    # the frame-rate slider moves over the stops, the page maps a stop to a rate
+    assert 'min="0" max="5" value="0" step="1"' in rate_attrs, rate_attrs
+    stops = [int(x) for x in re.search(r"const AMBIENT_RATES = \[([^\]]+)\];", module).group(1).split(",")]
+    assert stops == [0, 6, 12, 24, 30, 60]
+    ticks = re.findall(r'<span style="--i:(\d)"[^>]*>([^<]+)</span>', quality[quality.index('id="amb-fps-ticks"'):])
+    assert ticks == [(str(i), "Off" if fps == 0 else str(fps)) for i, fps in enumerate(stops)], ticks
+    assert 'min="0.25" max="3" value="1" step="0.25"' in speed_attrs, speed_attrs
+    assert re.search(r"const AMBIENT_SPEED = \{ min: 0\.25, max: 3, step: 0\.25 \};", module)
+    # the tooltips state the cost: anything but Off draws continuously while the tab is visible
+    assert "Off (default) draws no such frames" in rate_tip
+    assert "draws frames continuously for as long as the tab is visible" in rate_tip and "GPU time" in rate_tip
+    assert "every display frame" in rate_tip
+    assert "not how many frames are drawn" in speed_tip and "Reduced motion still means no motion" in speed_tip
+    # wiring: both sliders, both localStorage keys, the old buttons are gone
+    assert "document.getElementById('rng-amb-fps').oninput = (e) => setAmbientFps(AMBIENT_RATES[Number(e.target.value)]);" in module
+    assert "document.getElementById('rng-amb-speed').oninput = (e) => setAmbientSpeed(e.target.value);" in module
+    assert "const AMBIENT_KEY = 'orrery.neuralMap.ambientMotion';" in module
+    assert "const AMBIENT_SPEED_KEY = 'orrery.neuralMap.ambientSpeed';" in module
+    assert "if (raw === 'low') return 12;" in module, "the value stored by the old Low button must still mean 12 fps"
+    assert "amb-btn" not in html and "data-ambient" not in html and "AMBIENT_FPS" not in module
+    # one timer at the chosen rate, the display itself for 60, and a readout that names the rate
+    assert "const rateSched = (fps) => (fps <= 0 ? '' : fps >= AMBIENT_DISPLAY_FPS ? 'run' : 'slow');" in module
+    assert len(re.findall(r"\bsetTimeout\(slowTick,", module)) == 1
+    assert "if (loop.sched === 'slow') return `≤${loop.slowFps} fps`;" in module
+
+
 def test_automation_hook_is_exposed() -> None:
     module = _module(_html())
     assert "window.__orreryCam = {" in module
