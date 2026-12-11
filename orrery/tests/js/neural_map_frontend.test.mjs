@@ -2374,7 +2374,7 @@ test('render loop: every scene-changing entry point of the page asks for a frame
   const hostAt = m.indexOf('window.__orreryPromptHost = {');
   assert.match(m.slice(hostAt, hostAt + 1200), /\n {2}requestRender,[^\n]*\n {2}onFrame: null,/);
   assert.match(m.slice(m.indexOf('Object.assign(overlayHost, {')), /\n {2}requestRender,\n/);
-  assert.match(fnBody(m, 'drawFrame'), /const promptFrame = window\.__orreryPromptHost\.onFrame;[^\n]*\n\s*if \(promptFrame\) promptFrame\(\);\s*renderer\.render\(scene, camera\);/);
+  assert.match(fnBody(m, 'drawFrame'), /const promptFrame = window\.__orreryPromptHost\.onFrame;[^\n]*\n\s*if \(promptFrame\) promptFrame\(\);\s*settleLabels\(\);[^\n]*\n\s*renderer\.render\(scene, camera\);/);
   const dir = path.dirname(INDEX);
   const ov = fs.readFileSync(path.join(dir, 'overlays.mjs'), 'utf8').replace(/\r\n/g, '\n');
   assert.doesNotMatch(ov, /requestAnimationFrame/);
@@ -2577,4 +2577,555 @@ test('safety net: typing in a text field or scrolling a panel does not draw the 
   const dir = path.dirname(INDEX);
   const pm = fs.readFileSync(path.join(dir, 'prompt_mode.js'), 'utf8');
   assert.match(pm, /const requestRender = \(\) => \{ if \(host\.requestRender\) host\.requestRender\(\); \};/);
+});
+
+// =========================================================================
+// Top bar fit: the states (pure), and fitTopbar() with the More menu and the stats pop-up, cut out of the inline
+// module and run against stub elements whose widths follow the page's fit classes. The stub context has no
+// requestAnimationFrame, no timers and no requestRender: a header change that asked for one would throw.
+// =========================================================================
+test('top bar fit states: every level keeps what the levels before it did', () => {
+  assert.equal(P.TOPBAR_FIT_MAX, 10);
+  assert.deepEqual(plain(P.topbarFitState(0)), { level: 0, tight: false, more: false, icons: false, short: false, brief: false, drop: 0, squeeze: false });
+  const order = ['tight', 'more', 'icons', 'short', 'brief'];
+  let prev = P.topbarFitState(0);
+  for (let n = 1; n <= P.TOPBAR_FIT_MAX; n++) {
+    const st = P.topbarFitState(n);
+    assert.equal(st.level, n);
+    for (const k of [...order, 'squeeze']) assert.ok(st[k] || !prev[k], `level ${n} dropped ${k}`);
+    assert.ok(st.drop >= prev.drop && st.drop <= 4);
+    order.forEach((k, i) => assert.equal(st[k], n >= i + 1, `level ${n}: ${k}`));
+    assert.notDeepEqual(plain(st), plain(prev), `level ${n} changes nothing`);
+    prev = st;
+  }
+  // buttons give way before any stat does: values are shortened at 4, the first pill leaves the bar at 6
+  assert.deepEqual([4, 5, 6, 9, 10].map((n) => P.topbarFitState(n).drop), [0, 0, 1, 4, 4]);
+  assert.equal(P.topbarFitState(9).squeeze, false);
+  assert.equal(P.topbarFitState(10).squeeze, true);
+  // the "Compact header" toggle: tight, More menu and icons, with every stat still in full
+  assert.deepEqual(plain(P.topbarFitState(P.TOPBAR_COMPACT_LEVEL)), { level: 3, tight: true, more: true, icons: true, short: false, brief: false, drop: 0, squeeze: false });
+  for (const bad of [undefined, null, NaN, 'x', -3]) assert.equal(P.topbarFitState(bad).level, 0);
+  assert.equal(P.topbarFitState(99).level, P.TOPBAR_FIT_MAX);
+});
+
+test('splitBtnLabel: icon and label of a button text, and the text is unchanged when they are put together', () => {
+  for (const [text, icon] of [['▶ Prompt', '▶'], ['✕ Exit prompt', '✕'], ['◔ Training signals', '◔'], ['◈ Architecture', '◈'],
+    ['🧠 Brain ↔ Model', '🧠'], ['⚡ Sync Wave', '⚡'], ['↻ Rescan', '↻'], ['⋯ More', '⋯']]) {
+    const s = P.splitBtnLabel(text);
+    assert.ok(s, text);
+    assert.equal(s.icon, icon);
+    assert.equal(s.icon + s.label, text);
+    assert.match(s.label, /^\s\S/);
+  }
+  for (const text of ['HUD', 'Scanning...', 'Show HUD (H)', 'Exit prompt', '', '▶', '▶ ', 'A b', '12 items', null, undefined, 3]) {
+    assert.equal(P.splitBtnLabel(text), null, String(text));
+  }
+});
+
+test('HUD strings: the compact form of the last pill drops its secondary part, and only that', () => {
+  const l = P.hudStrings(LOCAL), c = P.hudStrings(CLOUD);
+  assert.equal(l.b.text, '4% · 35°C · 2.6G');
+  assert.equal(l.b.compact, '4% · 2.6G');
+  assert.ok(l.b.title.includes('35°C'), 'the temperature stays in the long form');
+  assert.equal(c.b.text, 'B2 +0.358B · s1174');
+  assert.equal(c.b.compact, 'B2 · s1174');
+  assert.ok(c.b.title.includes('+0.358B cloud tokens'));
+  for (const h of [l, c]) {
+    assert.ok(h.b.compact.length < h.b.text.length);
+    for (const part of [h.tokens, h.speed, h.loss, h.a]) assert.equal(part.compact, undefined, 'the stats that come first are never shortened');
+  }
+  for (const d of [{}, { mode: 'hf_cloud', cloud_relay: { active: true } }]) assert.equal(P.hudStrings(d).b.compact, P.DASH);
+  // one missing reading stays a dash in the compact form too
+  assert.equal(P.hudStrings({ main_gpu: { temp_c: 61 } }).b.compact, `${P.DASH} · ${P.DASH}`);
+});
+
+// fitTopbar(), the More menu and the stats pop-up of the page, on stub elements. The stub bar is as wide as
+// opts.width; what it needs follows the fit classes the code sets, the way the page's CSS does.
+function loadTopbar(opts = {}) {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const a = m.indexOf('function setPill(valId, part, lblId) {'), b = m.indexOf('function renderPulseButton() {');
+  assert.ok(a >= 0 && b > a, 'the module no longer has setPill ... renderPulseButton');
+  const env = { width: opts.width ?? 2560, els: {}, docListeners: {}, winListeners: {}, observers: [], store: { 'orrery.neuralMap.compactHeader': opts.stored ?? null }, measured: 0 };
+  let ctx = null;
+  const stubEl = (tagName = 'DIV', id = '') => {
+    const el = { tagName, id, textContent: '', className: '', title: '', hidden: false, attrs: {}, dataset: {}, classes: new Set(), kids: [], listeners: {}, onclick: null, onchange: null, checked: false, parent: null };
+    el.classList = { toggle(c, on) { if (on === undefined) on = !el.classes.has(c); if (on) el.classes.add(c); else el.classes.delete(c); return on; },
+      add: (c) => el.classes.add(c), contains: (c) => el.classes.has(c) };
+    el.setAttribute = (k, v) => { el.attrs[k] = String(v); };
+    el.getAttribute = (k) => (k in el.attrs ? el.attrs[k] : null);
+    el.removeAttribute = (k) => { delete el.attrs[k]; if (k === 'tabindex') delete el.tabIndex; };
+    el.addEventListener = (type, fn) => { (el.listeners[type] ||= []).push(fn); };
+    el.fire = (type, ev = {}) => { for (const fn of el.listeners[type] || []) fn({ target: el, ...ev }); };
+    el.focus = () => { const was = ctx.document.activeElement; if (was === el) return; ctx.document.activeElement = el; if (was && was.fire) was.fire('blur'); el.fire('focus'); };
+    el.contains = (o) => { for (let p = o; p; p = p.parent) if (p === el) return true; return false; };
+    el.closest = (sel) => (sel === 'button' && el.tagName === 'BUTTON' ? el : null);
+    el.replaceChildren = (...kids) => { el.kids = kids; for (const k of kids) k.parent = el; };
+    Object.defineProperty(el, 'children', { get: () => el.kids });
+    Object.defineProperty(el, 'firstElementChild', { get: () => el.kids[0] || null });
+    return el;
+  };
+  const byId = (id) => (env.els[id] ||= stubEl(id.startsWith('btn-') || id === 'pm-open' ? 'BUTTON' : 'DIV', id));
+  const add = (parent, ...kids) => { for (const k of kids) { parent.kids.push(k); k.parent = parent; } return parent; };
+  const topbar = byId('topbar'), strip = byId('metrics-strip'), actions = stubEl('DIV'), wrap = byId('more-wrap'), menu = byId('more-menu');
+  const more = byId('btn-more');
+  add(more, Object.assign(stubEl('SPAN'), { textContent: '⋯' }), Object.assign(stubEl('SPAN'), { textContent: ' More' }));
+  // the buttons the page has at this point: two added by prompt_mode.js / overlays.mjs, two of its own, the menu
+  const mains = [['pm-open', '▶ Prompt'], ['btn-signals', '◔ Training signals'], ['btn-arch', '◈ Architecture'], ['btn-brain', '🧠 Brain ↔ Model']].map(([id, text]) => Object.assign(byId(id), { textContent: text }));
+  const items = [['btn-sync-wave', '⚡ Sync Wave'], ['btn-rescan', '↻ Rescan'], ['btn-hud', 'HUD']].map(([id, text]) => Object.assign(byId(id), { textContent: text }));
+  add(menu, ...items); add(wrap, more, menu); add(actions, ...mains, wrap); add(topbar, strip, actions, byId('stat-pop'));
+  byId('stat-pop').hidden = true;
+  add(byId('stat-pop'), byId('stat-pop-box'));
+  const mainText = (bt) => (bt.kids.length ? bt.kids.map((k) => k.textContent).join('') : bt.textContent);
+  Object.defineProperty(actions, 'textContent', { get: () => [...mains.map(mainText), '⋯ More', ...items.map((i) => i.textContent)].join(' ') });
+  const PRIO = { 'm-tokens': 3, 'm-speed': 1, 'm-loss': 2, 'm-diloco': 4, 'm-gpu': 5 };
+  const shown = (id) => PRIO[id] <= 5 - Number(topbar.dataset.drop || 0);
+  for (const id of Object.keys(PRIO)) {
+    const v = byId(id); v.className = 'm-val'; v.textContent = '—';
+    v.previousElementSibling = Object.assign(stubEl('SPAN'), { textContent: `label of ${id}` });
+    Object.defineProperty(v, 'offsetParent', { get: () => (shown(id) ? strip : null) });
+    add(strip, v);
+  }
+  add(strip, Object.assign(byId('btn-stats'), { textContent: '▾' }));       // as in the page's markup
+  // what the bar needs, from the classes fitTopbar() set (the same dependencies as the page's CSS)
+  const has = (c) => topbar.classes.has(c);
+  env.need = () => {
+    const brand = has('fit-brief') ? 110 : (has('fit-tight') ? 260 : 420);
+    let pills = has('fit-short') ? 36 : 0;
+    for (const id of Object.keys(PRIO)) if (shown(id)) pills += byId(id).textContent.length * 7.5 + (has('fit-tight') ? 13 : 17) + 40;
+    let acts = has('fit-more') ? (has('fit-icons') ? 34 : 62) : 250;
+    for (const bt of mains) acts += has('fit-icons') && bt.classes.has('b-split') && bt.kids.length ? 34 : mainText(bt).length * 6.4 + 22;
+    return Math.round(brand + pills + acts + 60);
+  };
+  Object.defineProperty(topbar, 'clientWidth', { get: () => env.width });
+  // the last resort always "fits": there the title gives way
+  Object.defineProperty(topbar, 'scrollWidth', { get: () => { env.measured++; return has('fit-squeeze') ? env.width : Math.max(env.width, env.need()); } });
+  strip.clientWidth = 100; strip.scrollWidth = 100;
+  topbar.querySelector = (sel) => (sel === '.top-actions' ? actions : null);
+  ctx = {
+    env, TOPBAR_FIT_MAX: P.TOPBAR_FIT_MAX, TOPBAR_COMPACT_LEVEL: P.TOPBAR_COMPACT_LEVEL, topbarFitState: P.topbarFitState, splitBtnLabel: P.splitBtnLabel,
+    document: { activeElement: null, getElementById: byId, createElement: (tag) => stubEl(tag.toUpperCase()),
+      addEventListener: (type, fn) => { (env.docListeners[type] ||= []).push(fn); } },
+    window: { localStorage: { getItem: (k) => env.store[k] ?? null, setItem: (k, v) => { env.store[k] = String(v); } },
+      addEventListener: (type, fn, cap) => { (env.winListeners[type] ||= []).push({ fn, cap }); } },
+    ResizeObserver: opts.noObserver ? undefined : function ResizeObserver(fn) { const o = { fn, targets: [], observe(t) { o.targets.push(t); } }; env.observers.push(o); return o; },
+  };
+  vm.runInNewContext(`const topbarEl = document.getElementById('topbar');\n${m.slice(a, b)}\n;globalThis.__t = { fit, fitTopbar, setPill, setMoreOpen, moreIsOpen, setStatPop, statPopIsOpen, renderStatPop, pillParts };`, ctx, { filename: 'orrery-map-topbar.js' });
+  const api = {
+    t: ctx.__t, env, doc: ctx.document, topbar, strip, actions, wrap, menu, more, mains, items, byId,
+    resize(w) { env.width = w; for (const o of env.observers) o.fn([]); },
+    live(d) {            // what applyLive() does with one poll
+      const hs = P.hudStrings(d);
+      ctx.__t.setPill('m-tokens', hs.tokens); ctx.__t.setPill('m-speed', hs.speed); ctx.__t.setPill('m-loss', hs.loss);
+      ctx.__t.setPill('m-diloco', hs.a); ctx.__t.setPill('m-gpu', hs.b);
+      ctx.__t.fitTopbar();
+      if (ctx.__t.statPopIsOpen()) ctx.__t.renderStatPop();
+      return hs;
+    },
+    // a key press: the window's capture listeners first, then the listeners of the More wrap
+    key(target, k, extra = {}) {
+      const ev = { key: k, target, prevented: false, stopped: false, preventDefault() { ev.prevented = true; }, stopPropagation() { ev.stopped = true; }, stopImmediatePropagation() { ev.stopped = true; }, ...extra };
+      for (const l of env.winListeners.keydown || []) if (l.cap === true && !ev.stopped) l.fn(ev);
+      if (!ev.stopped && wrap.contains(target)) for (const fn of wrap.listeners.keydown || []) fn(ev);
+      return ev;
+    },
+    // a click: the button's own handler, then the listeners of its ancestors
+    click(bt) { if (bt.onclick) bt.onclick({ target: bt }); for (let p = bt.parent; p; p = p.parent) for (const fn of p.listeners.click || []) fn({ target: bt }); },
+    press(target) { for (const fn of env.docListeners.pointerdown || []) fn({ target }); },
+    level: () => ctx.__t.fit.state.level,
+    fits: () => env.need() <= env.width,
+  };
+  return api;
+}
+
+test('top bar fit: a wide bar is untouched, a narrower one steps down until it fits, and it comes back', () => {
+  const T = loadTopbar({ width: 2560 });
+  assert.equal(T.env.observers.length, 1, 'one ResizeObserver');
+  assert.deepEqual(T.env.observers[0].targets, [T.topbar, T.actions], 'it watches the bar and its button row');
+  T.resize(2560);
+  const hs = T.live(LOCAL);
+  assert.equal(T.level(), 0);
+  assert.equal(T.topbar.classes.size, 0, 'no fit class on a wide bar');
+  assert.equal(T.menu.getAttribute('role'), null, 'in the wide bar the three actions are plain buttons');
+  let last = 0;
+  const seen = new Set();
+  for (let w = 2560; w >= 300; w -= 10) {
+    T.resize(w);
+    const st = T.t.fit.state;
+    assert.ok(st.level >= last, `a narrower bar got a milder state at ${w}`);
+    assert.ok(T.fits() || st.level === P.TOPBAR_FIT_MAX, `${w}px: level ${st.level} still overflows by ${T.env.need() - w}`);
+    assert.deepEqual([...T.topbar.classes].sort(), ['tight', 'more', 'icons', 'short', 'brief', 'squeeze'].filter((k) => st[k]).map((k) => `fit-${k}`).sort());
+    assert.equal(T.topbar.dataset.drop, st.drop ? String(st.drop) : undefined);
+    // pills show the compact string exactly while the state says so
+    assert.equal(T.byId('m-gpu').textContent, st.short ? hs.b.compact : hs.b.text, `${w}px`);
+    assert.equal(T.byId('m-tokens').textContent, hs.tokens.text);
+    assert.equal(T.byId('btn-stats').textContent, st.drop ? `+${st.drop} ▾` : '▾');
+    // More menu semantics follow the state
+    assert.equal(T.menu.getAttribute('role'), st.more ? 'menu' : null);
+    for (const it of T.items) { assert.equal(it.getAttribute('role'), st.more ? 'menuitem' : null); assert.equal(it.tabIndex, st.more ? -1 : undefined); }
+    // icon-only: the buttons other scripts added are split too
+    if (st.icons) for (const bt of T.mains) { assert.ok(bt.classes.has('b-split'), bt.id); assert.deepEqual(bt.kids.map((k) => k.className), ['b-ico', 'b-lbl']); }
+    seen.add(st.level);
+    last = st.level;
+  }
+  assert.deepEqual([...seen].sort((x, y) => x - y), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'every state is reachable by width alone');
+  assert.equal(T.actions.textContent, '▶ Prompt ◔ Training signals ◈ Architecture 🧠 Brain ↔ Model ⋯ More ⚡ Sync Wave ↻ Rescan HUD', 'splitting a label leaves its text as it was');
+  T.resize(2560);
+  assert.equal(T.level(), 0, 'the fit is not sticky');
+  assert.equal(T.topbar.classes.size, 0);
+  assert.equal(T.topbar.dataset.drop, undefined);
+  assert.equal(T.byId('m-gpu').textContent, hs.b.text);
+  assert.equal(T.menu.getAttribute('role'), null);
+  assert.ok(T.items.every((it) => it.getAttribute('role') === null && it.tabIndex === undefined));
+});
+
+test('top bar fit: a poll re-fits only when a string changed length, and a button another script rewrites is split again', () => {
+  const T = loadTopbar({ width: 1500 });
+  T.resize(1500);
+  T.live(LOCAL);
+  assert.ok(T.fits());
+  // the same strings again, and a new step of the same length: one measurement each, no class touched
+  const touched = [];
+  const toggle = T.topbar.classList.toggle;
+  T.topbar.classList.toggle = (c, on) => { touched.push(c); return toggle(c, on); };
+  T.env.measured = 0;
+  T.live(LOCAL);
+  T.live({ ...LOCAL, step: LOCAL.step + 1 });
+  assert.equal(touched.length, 0, 'no class was touched');
+  assert.equal(T.env.measured, 2, 'each poll measures the bar once');
+  // a longer string on a bar with no slack: fitted again, one step further, and taken back afterwards
+  let w = 1500;
+  while (T.fits() && T.level() === 0 && w > 400) { w -= 10; T.resize(w); }
+  const base = T.level();
+  assert.ok(base > 0 && base < P.TOPBAR_FIT_MAX);
+  while (T.level() === base) { w -= 2; T.resize(w); }         // the narrowest width of that state
+  w += 2; T.resize(w);
+  assert.equal(T.level(), base);
+  T.live({ ...LOCAL, active_run_peer_lost: 12 });
+  assert.ok(T.fits());
+  assert.ok(T.level() > base, 'ten more characters on a bar with no slack need a further step');
+  T.live(LOCAL);
+  assert.equal(T.level(), base, 'and the step is taken back when the string is short again');
+  // icon-only, then prompt_mode.js writes a new text into its button: the observer fires (the row changed width)
+  while (!T.t.fit.state.icons) { w -= 10; T.resize(w); }
+  const pm = T.byId('pm-open');
+  assert.deepEqual(pm.kids.map((k) => k.textContent), ['▶', ' Prompt']);
+  pm.kids = []; pm.textContent = '✕ Exit prompt';
+  T.resize(w);
+  assert.deepEqual(pm.kids.map((k) => k.textContent), ['✕', ' Exit prompt']);
+  assert.ok(T.fits() || T.level() === P.TOPBAR_FIT_MAX);
+});
+
+test('top bar fit: the Compact header choice starts at the compact state, is stored and read back', () => {
+  const T = loadTopbar({ width: 2560 });
+  const chk = T.byId('chk-compact');
+  assert.equal(chk.checked, false);
+  T.resize(2560);
+  assert.equal(T.level(), 0);
+  chk.checked = true; chk.onchange({ target: chk });
+  assert.equal(T.level(), P.TOPBAR_COMPACT_LEVEL);
+  assert.deepEqual([...T.topbar.classes].sort(), ['fit-icons', 'fit-more', 'fit-tight']);
+  assert.equal(T.env.store['orrery.neuralMap.compactHeader'], 'on');
+  T.resize(700);
+  assert.ok(T.level() > P.TOPBAR_COMPACT_LEVEL, 'a narrow window still goes further');
+  T.resize(2560);
+  assert.equal(T.level(), P.TOPBAR_COMPACT_LEVEL, 'and never comes back below the compact state');
+  chk.checked = false; chk.onchange({ target: chk });
+  assert.equal(T.level(), 0);
+  assert.equal(T.env.store['orrery.neuralMap.compactHeader'], 'off');
+  const again = loadTopbar({ width: 2560, stored: 'on' });
+  assert.equal(again.byId('chk-compact').checked, true);
+  again.resize(2560);
+  assert.equal(again.level(), P.TOPBAR_COMPACT_LEVEL);
+  // without ResizeObserver the page falls back to the window's resize event, and fits once at load
+  const old = loadTopbar({ width: 1200, noObserver: true });
+  assert.equal(old.env.observers.length, 0);
+  assert.equal((old.env.winListeners.resize || []).length, 1);
+  assert.ok(old.level() > 0);
+});
+
+test('More menu: keyboard, Esc, focus and roles', () => {
+  const T = loadTopbar({ width: 1300 });
+  T.resize(1300);
+  T.live(LOCAL);
+  assert.ok(T.t.fit.state.more, 'this width has the menu');
+  const [pulse, rescan, hud] = T.items;
+  const active = () => T.doc.activeElement;
+  const expanded = () => T.more.getAttribute('aria-expanded');
+  // click (Enter and Space are a click on a button): open, first item focused
+  T.more.focus();
+  T.click(T.more);
+  assert.ok(T.t.moreIsOpen()); assert.equal(expanded(), 'true'); assert.equal(active(), pulse);
+  assert.ok(T.menu.classes.has('open') && T.more.classes.has('active'));
+  // arrows wrap, Home and End jump; the keys are consumed
+  let ev = T.key(active(), 'ArrowDown'); assert.equal(active(), rescan); assert.ok(ev.prevented && ev.stopped);
+  T.key(active(), 'ArrowDown'); assert.equal(active(), hud);
+  T.key(active(), 'ArrowDown'); assert.equal(active(), pulse);
+  T.key(active(), 'ArrowUp'); assert.equal(active(), hud);
+  T.key(active(), 'Home'); assert.equal(active(), pulse);
+  T.key(active(), 'End'); assert.equal(active(), hud);
+  // other keys are left alone (the page's shortcuts and the button's own Enter / Space)
+  for (const k of ['Enter', ' ', 'a', 'ArrowLeft']) { ev = T.key(active(), k); assert.ok(!ev.prevented && !ev.stopped, k); assert.ok(T.t.moreIsOpen()); }
+  ev = T.key(active(), 'ArrowDown', { ctrlKey: true }); assert.ok(!ev.prevented); assert.equal(active(), hud);
+  // Esc: closed, focus back on the button, and the page's own Esc handler does not see the key
+  ev = T.key(active(), 'Escape');
+  assert.ok(!T.t.moreIsOpen()); assert.equal(expanded(), 'false'); assert.equal(active(), T.more); assert.ok(ev.prevented && ev.stopped);
+  // with nothing open, Esc is not touched
+  ev = T.key(active(), 'Escape'); assert.ok(!ev.prevented && !ev.stopped);
+  // ArrowDown / ArrowUp on the button open on the first / last item
+  T.key(T.more, 'ArrowDown'); assert.ok(T.t.moreIsOpen()); assert.equal(active(), pulse);
+  T.key(active(), 'Escape');
+  T.key(T.more, 'ArrowUp'); assert.ok(T.t.moreIsOpen()); assert.equal(active(), hud);
+  // Home / End on the closed button are not the menu's
+  T.key(active(), 'Escape');
+  ev = T.key(T.more, 'End'); assert.ok(!ev.prevented && !T.t.moreIsOpen());
+  // Tab closes without moving the focus itself: the browser moves it
+  T.click(T.more);
+  ev = T.key(active(), 'Tab'); assert.ok(!T.t.moreIsOpen() && !ev.prevented); assert.equal(active(), pulse);
+  // activating an item: its own handler runs first, then the menu closes and the button has the focus
+  const ran = [];
+  rescan.onclick = () => { ran.push(T.t.moreIsOpen()); };
+  T.click(T.more); T.key(active(), 'ArrowDown');
+  T.click(rescan);
+  assert.deepEqual(ran, [true]); assert.ok(!T.t.moreIsOpen()); assert.equal(active(), T.more);
+  // focus leaving the wrap, or a pointer press elsewhere, closes it; inside, it stays
+  T.click(T.more);
+  T.wrap.fire('focusout', { relatedTarget: rescan }); assert.ok(T.t.moreIsOpen());
+  T.wrap.fire('focusout', { relatedTarget: T.byId('btn-arch') }); assert.ok(!T.t.moreIsOpen());
+  T.click(T.more);
+  T.press(hud); assert.ok(T.t.moreIsOpen());
+  T.press(T.byId('btn-arch')); assert.ok(!T.t.moreIsOpen());
+  // the bar gets wide while the menu is open: no menu any more, nothing left open
+  T.click(T.more); assert.ok(T.t.moreIsOpen());
+  T.resize(2560);
+  assert.ok(!T.t.moreIsOpen()); assert.equal(expanded(), 'false'); assert.equal(T.menu.getAttribute('role'), null);
+  T.click(T.more); assert.ok(!T.t.moreIsOpen(), 'the wide bar has no menu to open');
+  T.key(T.more, 'ArrowDown'); assert.ok(!T.t.moreIsOpen());
+});
+
+test('stats pop-up: every stat in full, opened by focus, hover or click, closed by Esc, blur or leaving the bar', () => {
+  const T = loadTopbar({ width: 760 });
+  T.resize(760);
+  const hs = T.live({ ...LOCAL, main_gpu: { ...LOCAL.main_gpu, name: '<img src=x onerror=1>' } });
+  const st = T.t.fit.state;
+  assert.ok(st.short && st.drop >= 1, `760px drops a pill (level ${st.level})`);
+  const btn = T.byId('btn-stats'), pop = T.byId('stat-pop'), box = T.byId('stat-pop-box');
+  assert.match(btn.getAttribute('aria-label'), new RegExp(`^Show all telemetry: ${st.drop} stats? (is|are) not in the bar$`));
+  assert.equal(pop.hidden, true);
+  btn.focus();
+  assert.equal(pop.hidden, false); assert.equal(btn.getAttribute('aria-expanded'), 'true');
+  // five stats: label, the unshortened value, the long form
+  const rows = box.kids;
+  assert.equal(rows.length, 15);
+  const parts = [hs.tokens, hs.speed, hs.loss, hs.a, hs.b];
+  ['m-tokens', 'm-speed', 'm-loss', 'm-diloco', 'm-gpu'].forEach((id, i) => {
+    const [lbl, val, full] = rows.slice(i * 3, i * 3 + 3);
+    assert.equal(lbl.textContent, `label of ${id}`);
+    assert.equal(val.textContent, parts[i].text, 'the value in full, never the compact one');
+    assert.equal(full.textContent, parts[i].title);
+    assert.equal(lbl.classes.has('sp-off'), T.byId(id).offsetParent === null, `${id}: marked exactly when it is not in the bar`);
+    assert.equal(val.className, 'm-val sp-val');
+  });
+  assert.equal(rows.filter((r) => r.classes.has('sp-off')).length, st.drop);
+  assert.ok(rows[14].textContent.startsWith('<img src=x onerror=1>'), 'hostile text is written as text');
+  const m = moduleBlock();
+  assert.doesNotMatch(m.slice(m.indexOf('function renderStatPop() {'), m.indexOf('function setStatPop(open) {')), /innerHTML/);
+  // a poll while it is open rewrites it
+  T.live({ ...LOCAL, step: 99 });
+  assert.equal(box.kids[4].textContent, 's99 · 12.7k/s');
+  // Esc closes it and is consumed; blur closes it; the pointer leaving the bar closes it unless the button has the focus
+  const ev = T.key(btn, 'Escape');
+  assert.equal(pop.hidden, true); assert.equal(btn.getAttribute('aria-expanded'), 'false'); assert.ok(ev.stopped);
+  T.click(btn); assert.equal(pop.hidden, false);
+  T.topbar.fire('mouseleave'); assert.equal(pop.hidden, false, 'focused: it stays');
+  T.byId('btn-arch').focus(); assert.equal(pop.hidden, true, 'blur closes it');
+  btn.fire('mouseenter'); assert.equal(pop.hidden, false);
+  T.topbar.fire('mouseleave'); assert.equal(pop.hidden, true);
+  btn.fire('mouseenter');
+  T.press(box); assert.equal(pop.hidden, false, 'a press on the pop-up keeps it');
+  T.press(T.byId('btn-arch')); assert.equal(pop.hidden, true);
+  // a wide bar has no pop-up
+  btn.fire('mouseenter'); assert.equal(pop.hidden, false);
+  T.resize(2560);
+  assert.equal(pop.hidden, true);
+  T.t.setStatPop(true); assert.equal(pop.hidden, true);
+});
+
+test('top bar markup, styles and wiring: nothing clips, nothing polls, nothing draws', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const page = html.replace(/\r\n/g, '\n');
+  const css = page.slice(page.indexOf('<style>'), page.indexOf('</style>')).replace(/\/\*[\s\S]*?\*\//g, '');
+  const bar = page.slice(page.indexOf('<header id="topbar"'), page.indexOf('</header>'));
+  // the less-used actions sit in the menu container, in this order, behind a real menu button
+  assert.match(bar, /<div class="more-wrap" id="more-wrap">\s*<button class="btn b-split" id="btn-more" title="[^"]+" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu"><span class="b-ico">⋯<\/span><span class="b-lbl"> More<\/span><\/button>\s*<div class="more-menu" id="more-menu">\s*<button class="btn gold-btn" id="btn-sync-wave"[^>]*>[^<]+<\/button>\s*<button class="btn" id="btn-rescan"[^>]*>[^<]+<\/button>\s*<button class="btn" id="btn-hud" onclick="toggleHUD\(\)"[^>]*>HUD<\/button>\s*<\/div>\s*<\/div>/);
+  for (const id of ['btn-arch', 'btn-brain', 'btn-more', 'btn-sync-wave', 'btn-rescan', 'btn-hud']) {
+    assert.match(bar, new RegExp(`<button [^>]*id="${id}"[^>]* title="[^"]{8,}"`), `${id} has a tooltip`);
+  }
+  // priorities: step, loss and committed are the last to leave the bar, the GPU the first
+  assert.deepEqual([...bar.matchAll(/<div class="metric-pill" data-prio="(\d)"><span class="m-label"[^>]*>[^<]*<\/span><span class="m-val[^"]*" id="([^"]+)">/g)].map((x) => `${x[2]}:${x[1]}`),
+    ['m-tokens:3', 'm-speed:1', 'm-loss:2', 'm-diloco:4', 'm-gpu:5']);
+  assert.match(bar, /<button class="btn" id="btn-stats" aria-expanded="false" aria-controls="stat-pop" aria-label="[^"]+">▾<\/button>\s*<\/div>\s*<div class="stat-pop" id="stat-pop" role="group" aria-label="[^"]+" hidden><div class="stat-pop-box" id="stat-pop-box"><\/div><\/div>/);
+  assert.match(bar, /<div class="brand-title">ORRERY 1B<span class="brand-tail"> · NEURAL CATHEDRAL<\/span><\/div>/);
+  // every state has its rule, and each hidden thing has somewhere to go
+  for (const rule of [
+    /#topbar\.fit-tight #arch-sub \{ display: none; \}/, /#topbar\.fit-more #btn-more \{ display: inline-flex; \}/,
+    /#topbar\.fit-more \.more-menu \{\s*display: none; position: absolute;/, /#topbar\.fit-more \.more-menu\.open \{ display: flex; \}/,
+    /#topbar\.fit-icons \.b-split \.b-lbl \{\s*position: absolute; width: 1px; height: 1px; overflow: hidden;/,
+    /#topbar\.fit-short #btn-stats \{ display: inline-flex;/, /#topbar\.fit-brief \.brand-tail \{ display: none; \}/,
+    /#topbar\[data-drop\] \.metric-pill\[data-prio="5"\],\s*#topbar:is\(\[data-drop="2"\], \[data-drop="3"\], \[data-drop="4"\]\) \.metric-pill\[data-prio="4"\],\s*#topbar:is\(\[data-drop="3"\], \[data-drop="4"\]\) \.metric-pill\[data-prio="3"\],\s*#topbar\[data-drop="4"\] \.metric-pill\[data-prio="2"\] \{ display: none; \}/,
+    /#btn-more, #btn-stats \{ display: none; \}/, /\.stat-pop\[hidden\] \{ display: none; \}/,
+  ]) assert.match(css, rule);
+  // the icon-only label is hidden from view only: not display:none, so it is still the button's name
+  assert.doesNotMatch(css, /\.b-lbl \{[^}]*display: none/);
+  // pills never shrink, no width breakpoint hides one, and text is cut with an ellipsis in the last state only
+  assert.match(css, /\.metric-pill \{[^}]*flex: 0 0 auto;/);
+  assert.match(css, /\.metric-pill > span \{ white-space: nowrap; \}/);
+  assert.match(css, /\.metrics-strip \{[^}]*justify-content: center; justify-content: safe center;/);
+  assert.equal((css.match(/#topbar[^{}]*\{[^}]*text-overflow: ellipsis/g) || []).length, 1);
+  assert.match(css, /#topbar\.fit-squeeze \.brand-title \{ overflow: hidden; text-overflow: ellipsis; \}/);
+  assert.doesNotMatch(css, /@media \((?:max|min)-width[^{]*\{[^@]*\.metric-pill/);
+  // wiring: one observer on the bar and its button row, a re-fit after a poll, the Compact header choice
+  const fitCode = m.slice(m.indexOf('// ---- Top bar fit'), m.indexOf('function renderPulseButton() {'));
+  assert.ok(fitCode.length > 2000);
+  assert.match(fitCode, /const fitObserver = new ResizeObserver\(\(\) => fitTopbar\(\)\);\n {2}fitObserver\.observe\(topbarEl\);\n {2}fitObserver\.observe\(actionsEl\);/);
+  assert.doesNotMatch(fitCode.replace(/\/\/[^\n]*/g, ''), /requestRender|requestAnimationFrame|setTimeout|setInterval|MutationObserver|innerHTML/, 'header layout is DOM only: no frame, no timer');
+  const live = m.slice(m.indexOf('function applyLive(d) {'), m.indexOf('let pollBusy = false;'));
+  assert.match(live, /renderPulseButton\(\);\n {2}fitTopbar\(\);[^\n]*\n {2}if \(statPopIsOpen\(\)\) renderStatPop\(\);/);
+  assert.match(m, /if \(hidden\) \{ setMoreOpen\(false\); setStatPop\(false\); \}/, 'hiding the HUD leaves no menu or pop-up open');
+  assert.match(page, /<label title="[^"]+"><input type="checkbox" id="chk-compact">Compact header<\/label>/);
+  assert.match(fitCode, /const COMPACT_KEY = 'orrery\.neuralMap\.compactHeader';/);
+  // the pulse button's label is still compared and written as one text (a split button reads the same)
+  assert.match(m, /if \(b\.textContent !== pb\.label\) b\.textContent = pb\.label;/);
+});
+
+// =========================================================================
+// Scene label layout: the labels of the 3-D scene never cover each other (storey labels, captions, the mask
+// plate, prompt mode's logit-lens rows, the under-trained token count on its leader line).
+// =========================================================================
+test('spriteRectNdc and rectsOverlap: the screen box of a fixed-size sprite', () => {
+  const tan = Math.tan((23 * Math.PI) / 180), aspect = 1700 / 960;
+  // a storey label: right edge on its position, centred vertically (sprite.center = (1, 0.5))
+  const r = plain(P.spriteRectNdc(0.1, -0.2, 0.046, 0.023, 1, 0.5, tan, aspect));
+  const h = 0.023 / tan, w = 0.046 / (tan * aspect);
+  assert.ok(Math.abs(r.x1 - 0.1) < 1e-12 && Math.abs(r.x0 - (0.1 - w)) < 1e-12);
+  assert.ok(Math.abs(r.y0 - (-0.2 - h / 2)) < 1e-12 && Math.abs(r.y1 - (-0.2 + h / 2)) < 1e-12);
+  // on a 960 px high view that label is 26 px high (the number placeLabels' gap is built on)
+  assert.ok(Math.abs((h / 2) * 960 - 26.0) < 0.1);
+  // a bottom-centre anchored label (center = (0.5, 0)) stands on its position
+  const f = plain(P.spriteRectNdc(0, 0, 0.3, 0.02, 0.5, 0, tan, aspect));
+  assert.ok(Math.abs(f.x0 + f.x1) < 1e-12 && f.y0 === 0 && f.y1 > 0);
+  const out = {};
+  assert.equal(P.spriteRectNdc(0, 0, 1, 1, 0, 0, 1, 1, out), out);
+  const a = { x0: 0, y0: 0, x1: 1, y1: 1 };
+  assert.equal(P.rectsOverlap(a, { x0: 0.5, y0: 0.5, x1: 2, y1: 2 }), true);
+  assert.equal(P.rectsOverlap(a, { x0: 1, y0: 0, x1: 2, y1: 1 }), false, 'touching edges are not an overlap');
+  assert.equal(P.rectsOverlap(a, { x0: 1.05, y0: 0, x1: 2, y1: 1 }, 0.1, 0), true, 'closer than the padding counts');
+  assert.equal(P.rectsOverlap(a, { x0: 1.05, y0: 0, x1: 2, y1: 1 }, 0, 0.1), false);
+  assert.equal(P.rectsOverlap(a, { x0: 0, y0: 1.05, x1: 1, y1: 2 }, 0, 0.1), true);
+  assert.equal(P.rectsOverlap(a, { x0: 3, y0: 3, x1: 4, y1: 4 }, 0.1, 0.1), false);
+});
+
+test('viewBoundsNdc: the part of the view between the panels', () => {
+  // 1700 x 960 with the top bar (63), the timeline (100 from the bottom), the left dock (284) and the prompt panel (400)
+  const b = plain(P.viewBoundsNdc(1700, 960, 63, 100, 284, 400, 6));
+  const px = [(b.x0 + 1) / 2 * 1700, (1 - b.y1) / 2 * 960, (b.x1 + 1) / 2 * 1700, (1 - b.y0) / 2 * 960].map(Math.round);
+  assert.deepEqual(px, [290, 69, 1294, 854]);
+  // no panels (HUD hidden): the view less the margin
+  assert.deepEqual(plain(P.viewBoundsNdc(1000, 500, 0, 0, 0, 0, 0)), { x0: -1, x1: 1, y0: -1, y1: 1 });
+  // panels that leave next to nothing: the whole view, so a label is still placed somewhere
+  assert.deepEqual(plain(P.viewBoundsNdc(700, 500, 63, 100, 284, 400, 0)), { x0: -1, x1: 1, y0: -1, y1: 1 });
+  assert.deepEqual(plain(P.viewBoundsNdc(0, 0, 1, 1, 1, 1, 0)), { x0: -1, x1: 1, y0: -1, y1: 1 });
+});
+
+test('pickFloatSpot: home when it is free, else the nearest free spot, held while it stays free', () => {
+  const S = P.FLOAT_SPOTS;
+  assert.deepEqual(plain(S[0]), [0, 0], 'the first spot is home');
+  assert.equal(new Set(S.map((s) => s.join(','))).size, S.length, 'no spot twice');
+  const cost = (s) => Math.hypot(s[0] * 12, s[1]);
+  for (let i = 1; i < S.length; i++) assert.ok(cost(S[i]) >= cost(S[i - 1]) - 1e-9, 'nearest first');
+  assert.ok(S.length >= 100 && S.length <= 400, 'enough spots to find a strip, few enough to test every frame');
+  const w = 0.3, h = 0.05, home = { x: 0, y: 0 }, bounds = { x0: -1, y0: -1, x1: 1, y1: 1 };
+  const rectAt = (i) => ({ x0: S[i][0] * w - w / 2, x1: S[i][0] * w + w / 2, y0: S[i][1] * h, y1: S[i][1] * h + h });
+  const pick = (obs, prev, bnd = bounds, out = {}) => [P.pickFloatSpot(home, w, h, obs, obs.length, bnd, prev, 0, 0, out), out];
+  // nothing in the way: home, whatever it had before
+  assert.equal(pick([], 0)[0], 0);
+  assert.equal(pick([], 7)[0], 0, 'home wins as soon as it is free again');
+  // a label on home: the nearest free spot, and the rectangle written is that spot's
+  const onHome = [{ x0: -0.05, x1: 0.05, y0: 0, y1: 0.05 }];
+  const [i1, r1] = pick(onHome, 0);
+  assert.ok(i1 > 0);
+  assert.deepEqual(plain(r1), rectAt(i1));
+  assert.equal(P.rectsOverlap(r1, onHome[0]), false);
+  for (let i = 1; i < i1; i++) assert.equal(P.rectsOverlap(rectAt(i), onHome[0]), true, `spot ${i} is nearer and was free`);
+  // the spot it had is kept while it is free, even when a nearer one is free too
+  const far = S.findIndex((s, i) => i > i1 && !P.rectsOverlap(rectAt(i), onHome[0]));
+  assert.equal(pick(onHome, far)[0], far);
+  // ... and given up when something moves onto it
+  assert.notEqual(pick([...onHome, rectAt(far)], far)[0], far);
+  // only obstacles[0..n) count
+  assert.equal(P.pickFloatSpot(home, w, h, [onHome[0], onHome[0]], 0, bounds, 0, 0, 0, {}), 0);
+  // a spot outside the bounds is never taken: a column of labels on the left, the panel edge on the right
+  const column = [{ x0: -0.2, x1: -0.1, y0: -1, y1: 1 }];
+  const tight = { x0: -1, y0: -1, x1: 0.2, y1: 1 };
+  const [i2, r2] = pick([...onHome, ...column], 0, tight);
+  assert.ok(r2.x0 >= tight.x0 && r2.x1 <= tight.x1 && !P.rectsOverlap(r2, column[0]) && !P.rectsOverlap(r2, onHome[0]), `spot ${i2}`);
+  assert.ok(r2.x1 <= column[0].x0, 'it went to the far side of the column: there is no room between the column and the panel');
+  // padding keeps it clear of a neighbour, not only off it
+  const [, r3] = [P.pickFloatSpot(home, w, h, onHome, 1, bounds, 0, 0.02, 0.02, r1), r1];
+  assert.equal(P.rectsOverlap(r3, onHome[0], 0.02, 0.02), false);
+  // nowhere free: the spot that covers the fewest labels, never a spot outside the bounds
+  const wall = [{ x0: -2, x1: 2, y0: -2, y1: 2 }];
+  assert.equal(pick(wall, 0)[0], 0);
+  const two = [wall[0], { x0: -0.01, x1: 0.01, y0: 0, y1: 0.05 }];
+  const [i4, r4] = pick(two, 0);
+  assert.ok(i4 > 0 && !P.rectsOverlap(r4, two[1]), 'one label covered instead of two');
+  // bad previous spots are ignored
+  for (const prev of [-1, 1.5, NaN, undefined, 99999]) assert.equal(pick(onHome, prev)[0], i1);
+});
+
+test('scene label layout is wired: one owner of a storey label\'s visibility, labels settled inside the frame', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  // a storey label is drawn when the declutter and the layer window agree; neither writes .visible alone
+  assert.match(m, /layerLabels\[l\]\.userData\.lit = e > 0\.01;\n\s*layerLabels\[l\]\.visible = layerLabels\[l\]\.userData\.lit && _labelShow\[l\];/);
+  assert.doesNotMatch(m, /layerLabels\[l\]\.visible = e > 0\.01;/);
+  assert.doesNotMatch(m, /layerLabels\[l\]\.visible = _labelShow\[l\];/);
+  const place = m.slice(m.indexOf('function placeLabels()'), m.indexOf('// Labels of the scene that must not cover each other'));
+  assert.match(place, /layerLabels\[l\]\.visible = _labelShow\[l\] && layerLabels\[l\]\.userData\.lit;/);
+  assert.match(place, /_labelY\[l\] = _cap\.z > -1 && _cap\.z < 1 && layerLabels\[l\]\.userData\.lit \? _cap\.y : NaN;/, 'a storey outside the layer window takes no room');
+  // labels may come as close as their boxes allow: the old 8% margin thinned the default view's lowest storeys
+  assert.match(m, /const LABEL_GAP = 1\.0;/);
+  assert.match(place, /const gap = LABEL_GAP \* LABEL_H \/ Math\.tan\(/);
+  assert.ok(m.indexOf('const _labelShow = new Array(NUM_LAYERS).fill(true);') < m.indexOf('function writeEmphasis() {'), '_labelShow exists before writeEmphasis can run');
+  // settled once per drawn frame, after prompt mode placed its rows and before the scene is rendered; no frame of its own
+  assert.match(m, /if \(promptFrame\) promptFrame\(\);\n\s*settleLabels\(\);[^\n]*\n\s*renderer\.render\(scene, camera\);/);
+  const settle = m.slice(m.indexOf('function settleLabels() {'), m.indexOf('// ====', m.indexOf('function settleLabels() {')));
+  assert.doesNotMatch(settle, /requestRender|requestAnimationFrame|setTimeout|setInterval/);
+  assert.match(settle, /f\.spot = pickFloatSpot\(L\.home, w, h, L\.rects, L\.n, L\.bounds, f\.spot, padX, padY, f\.rect\);/);
+  assert.match(settle, /maskPlate\.position\.copy\(capE\.position\)\.sub\(_lp\);/, 'the plate goes to the caption\'s other side');
+  assert.match(settle, /if \(!L\.floaters\.some\(\(f\) => f\.sprite\.visible\)\) return;\n\s*readLabelBounds\(\);/, 'the panels are measured only when a label is to be placed');
+  // the hooks the other two scripts use, and the read-only report for surveys
+  assert.match(m, /floatLabel: \(sprite, line\) => \{ labelLayout\.floaters\.push\(/);
+  assert.match(m, /unfloatLabel: \(sprite\) => \{/);
+  assert.match(m, /setLabelObstacles: \(fn\) => \{ labelLayout\.obstacles = typeof fn === 'function' \? fn : null; \},/);
+  assert.match(m, /labelCoversCaption: \(sp\) => \{/);
+  assert.match(m, /\n {2}labelRects: \(\) => \{/);
+  const dir = path.dirname(INDEX);
+  const ov = fs.readFileSync(path.join(dir, 'overlays.mjs'), 'utf8');
+  assert.match(ov, /if \(host\.floatLabel\) host\.floatLabel\(full, line\);/);
+  assert.match(ov, /for \(const c of clusters\) if \(host\.unfloatLabel\) host\.unfloatLabel\(c\.full\);/);
+  assert.match(ov, /sp\.userData\.ink = Math\.min\(1, \(width \+ 28\) \/ cv\.width\);/);
+  const pm = fs.readFileSync(path.join(dir, 'prompt_mode.js'), 'utf8');
+  assert.match(pm, /if \(host\.setLabelObstacles\) host\.setLabelObstacles\(\(\) => \(lensGroup\.visible \? lensSprites : NO_SPRITES\)\);/);
+  assert.match(pm, /lensSprites\.forEach\(\(sp, i\) => \{ sp\.visible = show\[i\] && !\(covers && covers\(sp\)\); \}\);/);
+  // the checkpoint select has a line of its own and says its full label in a tooltip
+  assert.match(pm, /#pm-ckpt \{ flex: 1 1 100%; min-width: 0;/);
+  assert.match(pm, /selCkpt\.title = opt \? opt\.textContent : '';/);
+  assert.match(pm, /selCkpt\.addEventListener\('change', syncCkptTitle\);/);
+  assert.match(pm, /selCkpt\.value = keep;\r?\n\s*syncCkptTitle\(\);/);
+  // the left dock: a scrollbar that can be seen, and a fade where more follows (no second scroll control)
+  const css = html.slice(html.indexOf('<style>'), html.indexOf('</style>')).replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '');
+  const thumb = css.match(/\.dock-body::-webkit-scrollbar-thumb \{ background: rgba\(\d+, \d+, \d+, ([\d.]+)\);/);
+  assert.ok(thumb && Number(thumb[1]) >= 0.45, 'the thumb is not a faint line');
+  const fade = css.match(/#left-dock \.dock-body \{\s*padding-bottom: (\d+)px;\s*-webkit-mask-image: linear-gradient\(to bottom, #000 calc\(100% - (\d+)px\), transparent 100%\);\s*mask-image: linear-gradient\(to bottom, #000 calc\(100% - (\d+)px\), transparent 100%\);/);
+  assert.ok(fade, 'the left dock fades out at its bottom edge');
+  assert.ok(Number(fade[1]) >= Number(fade[2]) && fade[2] === fade[3], 'the padding is at least as high as the fade: the last row is whole at the end of the scroll');
 });

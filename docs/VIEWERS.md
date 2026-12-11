@@ -506,6 +506,7 @@ when it moves the camera, and draws one frame before returning.
 | `setLens(name \| index)` | `plasticity`, `energy`, `cos`, `depth` |
 | `snapshots()` | `[{id, label, global_tokens, kind}]` in timeline order |
 | `setSnapshot(id \| index)` | Promise. A string is an id, an integer an index into `snapshots()`. Puts the timeline exactly on that snapshot with no morph, stops playback, and **holds** it: a live poll that finds a newer checkpoint no longer moves the playhead (a user timeline action releases the hold). Resolves to `{index, id, label, global_tokens, kind}` once bound and drawn, or `false` for an unknown reference. The camera is not moved |
+| `labelRects()` | read-only: where the scene's labels are on screen after the last drawn frame, in CSS px (storey labels with `shown` / `lit`, captions, the mask plate and its side, floating labels, prompt mode's rows). See §2.16 |
 | `setChrome(false)` | hides all 2-D panels, toasts, tooltips and the vignette |
 
 ### 2.9 Plain-language summary
@@ -967,6 +968,59 @@ text field (§2.12), and a *Show me* that changes the scene shares that frame. T
 runs its usual bounded burst (§2.13), or a held highlight under reduced motion. When nothing lights, a
 toast gives the reason: *Light Up Changes* is off, *Inter-Layer Circuits* are hidden, the snapshot has no
 earlier one loaded to compare with, or no circuit in the layer window or selection changed enough.
+
+### 2.15 Top bar fit
+
+The top bar never cuts a value off. The page measures the bar and, while something would overflow, steps
+through the states below in order and stops at the first one that fits. A wider window takes the steps
+back in reverse. Which state a window gets depends on what the bar holds (the number of buttons, the
+length of the strings), not on fixed widths; the widths below are for the local 2-GPU strings with the
+*Prompt* and *Training signals* buttons present.
+
+| Step | What changes | Seen at about |
+|---|---|---|
+| 0 | Nothing: the full bar | 1750 px and wider |
+| 1 | Smaller gaps and paddings; the architecture sub-line under the title goes | 1600-1700 px |
+| 2 | *Pulse / Sync Wave*, *Rescan* and *HUD* move under a **⋯ More** menu | 1366-1500 px |
+| 3 | The remaining buttons show their icon only. The label stays as the button's accessible name and the tooltip says what it does | 1100-1300 px |
+| 4 | The last pill loses its secondary part (GPU temperature; cloud tokens of the burst), and a **▾** button appears after the pills | below 1100 px, or with long strings |
+| 5 | The title is *ORRERY 1B* | |
+| 6-9 | Whole pills leave the bar, least important first: main GPU (or HF burst), DiLoCo (or HF cloud spend), committed tokens, loss / BPB. Step and tok/s stay. The button reads **+N ▾** | below about 1000 px |
+| 10 | Last resort: the title may end in an ellipsis | below about 500 px |
+
+- **⋯ More** is a menu button: Enter, Space, a click or ↓ open it on the first item (↑ on the last), ↑ ↓
+  Home End move inside it, Esc closes it and returns the focus to the button, Tab closes it and moves on.
+  Choosing an item runs it and closes the menu. The three buttons do not move in the page; in a wide bar
+  they are ordinary buttons.
+- **▾** opens a pop-up with all five stats, unshortened, each with its long form (the text of the pill's
+  tooltip); stats that are not in the bar are marked. It opens on hover, focus or click and closes on Esc,
+  on blur, or when the pointer leaves the bar. So every value is either in the bar or one hover away.
+- **Compact header** (Render Quality) keeps the bar at step 3 at every width; a narrow window still goes
+  further. The choice is stored in `localStorage` (`orrery.neuralMap.compactHeader`).
+- All of this is DOM work driven by one `ResizeObserver` on the bar and its button row, plus a check after
+  a telemetry poll whose strings changed length. It starts no timer and asks for no 3-D frame (§2.12): a
+  window resize draws the one frame it always drew, and a key press or click draws the page's usual one
+  frame for any input.
+
+### 2.16 Scene labels never cover each other
+
+The labels drawn in the 3-D scene keep one size on screen, so at some camera poses two of them used to
+land on the same pixels. They are now settled once in every drawn frame, after everything that follows
+the camera has its place and before the scene is rendered. It costs no frame of its own (§2.12).
+
+| Label | Rule |
+|---|---|
+| Storey labels `L0`-`L19` | Thinned where two would overprint, as before: the selected and the hovered storey first, then `L0` and `L19`, then the rest from `L0` up wherever one still has room. Two labels may now come as close as their boxes allow (the old rule kept 8% more, which hid `L1` and `L3` in the default view while every storey above them was shown). A storey outside the layer window has no label and takes no room. One place decides: before, the layer-window code and the thinning each set the label's visibility, and whichever ran in the last drawn frame won |
+| Under-trained token count (*65 never seen in training · 6 weak*) | A floating label on a leader line. Its home is above its cluster on the embedding base. When it would cover a storey label, a caption, the mask plate or a logit-lens row there, it takes the nearest spot where it covers none, inside the part of the view no panel covers, and the leader line follows. It keeps a spot while that spot stays free, and returns home as soon as home is free |
+| Attention-mask plate | Stands on the right of the *token embedding* caption. When a logit-lens row of prompt mode would touch it, it goes to the caption's left, and from there below any label it would still touch |
+| Logit-lens rows (prompt mode) | Thinned as before. A row that would run into a caption is not drawn; the panel's table has every row |
+
+`window.__orreryCam.labelRects()` (§2.8) reports the result, which is how the layout is checked in a
+browser.
+
+Two related panel fixes. The prompt panel's **Checkpoint** select has a line of its own, so the label
+`<name> · <tokens> · val <loss>` is not cut off, and its tooltip repeats the label. The left dock's
+scrollbar thumb is wider and brighter, and the dock's last 24 px fade out while there is more below.
 
 ---
 
