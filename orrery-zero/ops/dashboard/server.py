@@ -1279,7 +1279,11 @@ def make_handler(state: CommandCenterState):
             return True
 
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self.close_connection = True  # malformed length: treat as no body, as an empty POST
+                return {}
             if length <= 0:
                 return {}
             if length > 1_000_000:

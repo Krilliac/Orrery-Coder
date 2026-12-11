@@ -5,8 +5,10 @@ WSAECONNABORTED (10053) / WSAECONNRESET (10054) instead of the response.
 """
 from __future__ import annotations
 
+import time
+
 DRAIN_MAX_BODY = 65536  # most request-body bytes read and discarded before a rejection response
-DRAIN_TIMEOUT_S = 3.0  # wall-clock bound on one drain read, so an under-sending client cannot pin a thread
+DRAIN_TIMEOUT_S = 3.0  # total wall-clock bound on one drain, so a slow or under-sending client cannot pin a thread
 
 
 def drain_request_body(handler) -> None:
@@ -27,9 +29,19 @@ def drain_request_body(handler) -> None:
         return
     conn = handler.connection
     prev = conn.gettimeout()
+    deadline = time.monotonic() + DRAIN_TIMEOUT_S
+    remaining = length
     try:
-        conn.settimeout(DRAIN_TIMEOUT_S)
-        handler.rfile.read(length)
+        while remaining > 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                handler.close_connection = True
+                break
+            conn.settimeout(left)  # a socket timeout bounds each recv; the deadline bounds the whole drain
+            chunk = handler.rfile.read1(min(remaining, 8192))
+            if not chunk:
+                break
+            remaining -= len(chunk)
     except OSError:  # includes TimeoutError
         handler.close_connection = True
     finally:
