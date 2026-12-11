@@ -1528,7 +1528,8 @@ class AsymmetricDiLoCoCoordinator:
             if err_box[0] is not None:
                 with self.lock:
                     if self._peer is tx_peer:
-                        self._drop_peer_locked(f"async remote pull send failed: {err_box[0]}")
+                        self._drop_peer_locked(
+                            f"async remote pull send failed: {type(err_box[0]).__name__}: {err_box[0]}")
 
     @property
     def port(self) -> int | None:
