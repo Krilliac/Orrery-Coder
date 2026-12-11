@@ -45,7 +45,7 @@ upper layers. This is a pre-training checkpoint: coding ability has not been mea
 | Capability evaluations | none yet for this model |
 
 Details: [architecture](docs/ARCHITECTURE.md) · [training and results](docs/TRAINING.md) ·
-[viewers](docs/VIEWERS.md) · [glossary](docs/GLOSSARY.md).
+[viewers](docs/VIEWERS.md) · [glossary](docs/GLOSSARY.md) · [brain and model](docs/BRAIN.md).
 
 ## Current status
 
