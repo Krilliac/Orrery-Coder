@@ -26,7 +26,7 @@ only if it measures better.**
 Stage 2 forks from the **12.75 B-token pre-decay checkpoint** of Stage 1 (85 % of the 15 B schedule;
 [TRAINING.md §3.1](TRAINING.md#31-learning-rate-schedule-wsd)). Stage 1's own decay to 15 B is not on this path:
 Stage 2 replaces it. The runbook expects the Stage 1 upload `stage-12.75B/hf/` to contain `config.json` with
-`"intra_doc_mask": true` and the safetensors weights, and checks that before any launch.
+`"intra_doc_mask": true` and the safetensors weights, and says to confirm that before any launch. This is a manual confirm step (runbook step D.1), not an automated check.
 
 Chat, tool, think and repo tokens (ids 4, 5, 14, 16 to 21) never occur in Stage 1 data, so their embedding rows are
 close to untrained. The Stage 2 recipe passes `--reinit-control-rows`, which sets those rows to a mean embedding once, at
@@ -49,7 +49,15 @@ The v3 bundle has five families, built, hash-checked and decontaminated against 
 | **Total of the five** | **1.00** | **3,894,766,804** | **8,968,709** | |
 | `fresh_code` (working name) | **pending gate** | **pending gate** | **pending gate** | Recent permissive code, 2024 or later |
 
-At the runbook's budget of about 5.5 B tokens, the five families are used about 1.4 times over (5.5 / 3.89).
+At the runbook's budget of about 5.5 B tokens and the weights above, each family is read this many times (budget x weight / unique tokens):
+
+| Family | Reads at 5.5 B |
+|---|---:|
+| `pretrain_v4_fim` | 0.73 |
+| `opencode_instruct` | 1.83 |
+| `tool_chat_test` | 2.59 |
+| `repo_4k_fim` | 4.27 |
+| `math_prose_anneal` | 3.95 |
 
 ### 3.2 The fresh code family
 
@@ -64,9 +72,9 @@ What is known so far, and how firm it is:
 | Fact | Value | Status |
 |---|---|---|
 | Kept by the gate on one probe shard | 1,829 files, 3.35 MB, about 0.88 M tokens (at 3.82 bytes per token) | measured, one shard |
-| Same shard through the sharded gate | 1,830 files (explained by a different row id changing which row wins a cap) | measured |
+| Same shard through the sharded gate | 1,830 files (the cause is derived from the code, not measured: the row-id layout differs and changes which row wins a cap) | measured count; cause not measured |
 | Three shards together | 1,563 files, fewer than shard 0 alone, because repository caps are global | measured |
-| Linear scaling of the one-shard number to 8,192 shards | about 7.2 B tokens (0.88 M x 8,192) | **arithmetic only; an upper bound**, since three shards already kept less than one |
+| Linear scaling of the one-shard number to 8,192 shards | about 7.2 B tokens (0.88 M x 8,192) | arithmetic only; probably an overestimate (three shards kept fewer files than shard 0 alone), not a bound |
 | Dominant licence loss | about 94 % of bytes are `no_license` and are dropped | measured on one shard |
 | The date window | selects repositories whose snapshot is 2024 or later, **not** code written in 2024 or later | measured |
 | AI-generated code | not detectable beyond explicit markers; accepted by the owner | owner decision, 2026-12-10 |
@@ -78,8 +86,11 @@ The "about 7 B tokens" figure used in planning is this linear scaling. It is a p
 The owner approved letting the token budget grow to fit all the fresh code. The rule:
 
 1. **Fresh code goes at the highest-quality end of the mix.** It is the cleanest, most recent and most carefully
-   filtered code we have, so it should see the lowest learning rates, which means it should dominate the late part of the
-   decay.
+   filtered code we have, so it gets a large share of the decay run (one fixed mix per run). *Pending:* a mix that
+   shifts toward fresh code late in the decay cannot be done within one run, because `MixedFamilyLoader` uses fixed weights
+   and refuses a changed mix on resume (`orrery/family_mix.py`). The alternative is a second run that resumes weights only
+   (`--resume` with `--resume-global-tokens`, [TRAINING.md §5.4](TRAINING.md#54-cloudlocal-hand-back)), which loses the
+   optimizer and loader state. Which of the two to use is open (section 11).
 2. **Final weights are set once the gate reports its real token count**, not before. Until then the table above has
    no fresh row weights.
 3. **Replay stays between 0.15 and 0.32** (see 3.4). The other families keep their relative proportions and share
@@ -89,9 +100,13 @@ The owner approved letting the token budget grow to fit all the fresh code. The 
    repeat, and their weights are what to cut first if repeats show up as a val-bpb problem.
 5. An optional **phase 2a** at the stable learning rate runs before the anneal if the fresh family turns out large.
 
-Illustration only (not a decision): with replay at 0.20 and fresh code at 0.30, the four other families would share
-0.50 in their existing proportions, giving about `opencode_instruct` 0.19, `tool_chat_test` 0.12, `repo_4k_fim` 0.10,
-`math_prose_anneal` 0.09.
+Illustration only (not a decision), and it shows a conflict. Assume fresh code at 0.30 and about 7 B fresh tokens read
+once, which sets the budget at about 23 B tokens (7 / 0.30). With replay at 0.20, the four other families would share
+0.50 in their existing proportions: `opencode_instruct` 0.19, `tool_chat_test` 0.12, `repo_4k_fim` 0.10,
+`math_prose_anneal` 0.09. At 23 B tokens, `repo_4k_fim` at 0.10 would be read about 13 times (2.3 B / 0.18 B), against rule 4
+("a few times"). Keeping the small families near three reads would mean absolute token counts, not these proportions, and
+a budget about four times the runbook's USD 100 (section 10). Whether to cap the small families, shrink the budget or accept
+repeats is an **open decision** until the gate reports the real fresh token count.
 
 ### 3.4 Why replay is kept in the range 0.15 to 0.32
 
@@ -112,28 +127,25 @@ when a model moves to new data. The ends of the range:
 | Context | 2,048 | **4,096** | `TRAIN_RECIPES` in `orrery_cloud_train.py` |
 | RoPE base theta | 10,000 | **50,000** (ABF, `--rope-theta=50000`) | `orrery/train_lm.py` |
 | Muon / AdamW peak learning rate | 1e-3 / 6e-4 | 6e-4 / 3e-4 | same |
-| Warmup | 500 steps | 100 steps | same |
+| Warmup | 500 steps (local run; the cloud recipe `d1` uses 20) | 100 steps | same; Stage 1 column from [TRAINING.md §3.1](TRAINING.md#31-learning-rate-schedule-wsd) and [ARCHITECTURE.md](ARCHITECTURE.md) (theta 10,000) |
 | Control rows | untouched | re-initialised once (`--reinit-control-rows`) | same |
 | Precision | FP8 linears, bf16 for the last 15 % | FP8 for 80 % of the run, bf16 for the last 20 % (`--fp8-decay-to-bf16-frac=0.20`) | runbook section 1 |
 | Optional tail | none | `d1-stage2-8k-tail`: 8,192 context, theta 150,000, about 500 M tokens | [TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed) |
 
-**What the runs cost, measured on a free benchmark** (runbook section 1, 96 GB Blackwell, batch 8 x accumulation 8,
+**What the runs cost, measured on a free benchmark** (runbook section 1: a ZeroGPU MIG 4g.96gb slice of a 96 GB Blackwell, not the paid `rtx-pro-6000` flavour; batch 8 x accumulation 8,
 4,096 tokens): 46,397 tokens/s in FP8, 39,361 tokens/s in bf16; about 42,000 to 43,000 tokens/s net after compiles,
 evals and checkpoint writes; 5.5 B tokens for USD 100 at USD 2.75 per hour (36.4 h).
 
 **Fill-in-the-middle (FIM).** `pretrain_v4_fim` has FIM applied at load time: the stage-2 builder writes
-`fim_rate 0.50`, `fim_spm_rate 0.50`, AST-aware spans for 90 % of FIM rows (defaults of
-`prepare_stage2_annealing.py`; the values inside the finished bundle were not re-read for this page). `repo_4k_fim`
+`fim_rate 0.50`, `fim_spm_rate 0.50`, `fim_ast_fraction 0.90` (the share of FIM rewrites that try an AST span first; the rest are cut at random). These are the
+values in the built bundle's `stage2_families.json`, and the defaults of `prepare_stage2_annealing.py`. `repo_4k_fim`
 already carries the FIM ids 10 to 12 in its stored tokens, and its runtime `fim_rate` is 0.0. Stage 1 used no FIM, so
 ids 10 to 12 are the tokens the Neural Cathedral flags as never seen
 ([BRAIN.md §4.5](BRAIN.md#45-structure-and-capacity), "Unused capacity"). Stage 2 is where they start to train. The fresh
 family would need FIM too if the model is to complete code in the middle of recent repositories; whether it
 gets a runtime rate is part of setting its weights.
 
-**Decay shape: open.** `LRSchedule` defaults to warmup, flat, then a linear drop to zero over the last 15 % of the run
-(`--decay-frac`). The recipe table above lists peak rates and warmup only, so it does not show whether Stage 2 decays
-over the whole run or only its last 15 %. "Stage 2 is the decay" means the former; setting `decay_frac` for the Stage 2
-run is an item to settle before launch (section 11).
+**Decay shape.** The prepared launch uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
 
 ## 5. Checkpoint weight averaging
 
@@ -157,7 +169,7 @@ better, so the rule is a measurement, not a habit.
 Stage 3 follows Stage 2 and is already built as dry runs. Its reward step is **3C, verified rejection-sampling
 fine-tuning (RFT)**: the model's own attempts are kept only if they pass verification (exit code 0, at least one test executed, 0 failed,
 a non-empty change, no secrets, decontaminated), and the passing ones become new training data
-(`orrery-zero/factory/stage3c_rft_consolidate.py`). So the reward is "the tests pass". The full list is in
+(`orrery-zero/factory/stage3c_rft_consolidate.py`). So the reward is "the tests pass". 3C also emits DPO preference pairs. The full list is in
 [TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed): 3A SFT polish, 3B DPO on 3,083 pairs, 3C RFT, 3D a
 speculative-decoding head, 3E quantisation gate, 3F an experimental sidecar. 3C filters; it does not run a reinforcement-learning
 loop with a reward gradient.
@@ -165,17 +177,17 @@ loop with a reward gradient.
 ## 7. What each choice borrows from the brain
 
 Row names refer to [BRAIN.md](BRAIN.md). The comparison is an analogy used to explain choices. It is not evidence that a
-choice works, and BRAIN.md itself rates most of these rows "loose" or "partial".
+choice works, and BRAIN.md itself rates all of these rows "loose" or "partial".
 
 | Choice | BRAIN.md row | Rating there | The idea borrowed | Honest note |
 |---|---|---|---|---|
 | Decay on the best data, after a long flat phase | [Development (critical periods)](BRAIN.md#44-learning-and-development) | loose | Experience late in development shapes circuits strongly | Engineers chose the order. Nothing in the model closes a window. This is a training-recipe habit (anneal on clean data) with a brain-flavoured name |
 | Learning-rate decay itself | [Neuromodulation](BRAIN.md#42-signalling) | loose | A global signal changes how plastic the system is | The schedule is fixed in advance and does not react to anything |
-| Replay of Stage 1 data | [Lifelong learning vs train-then-freeze](BRAIN.md#44-learning-and-development) and [Sleep and consolidation](BRAIN.md#44-learning-and-development) | partial, loose | Replaying old material guards against forgetting new learning over old | Replay here is plain data mixing, not offline replay of the model's own memories. Forgetting has not been measured for this model |
+| Replay of Stage 1 data | [Lifelong learning vs train-then-freeze](BRAIN.md#44-learning-and-development) and [Sleep and consolidation](BRAIN.md#44-learning-and-development) | partial, loose | Replaying old material guards against forgetting new learning over old | Reused for a different mechanism: in BRAIN.md the Sleep row is about DiLoCo merges, here it is data replay, plain data mixing and not offline replay of the model's own memories. Forgetting has not been measured for this model |
 | FIM on, ids 10 to 12 | [Unused capacity](BRAIN.md#45-structure-and-capacity) | partial | Rows that were never used get recruited | There is no brain counterpart to FIM itself; it is a data format. The only link is that unused embedding rows start to train |
 | 4K context, RoPE base 50,000 | [Working memory](BRAIN.md#43-memory-and-attention) | loose | A longer window holds more at once | The cache is an exact copy, not decaying activity. Doubling it adds length, nothing like biological working memory |
 | Checkpoint weight averaging | none | n/a | none | No brain counterpart is claimed. It is a numerical smoothing method, listed here so the page is complete |
-| Reward from passing tests (3C) | [Learning signal](BRAIN.md#44-learning-and-development) | loose | Behaviour that leads to a good outcome is kept | The model is trained on kept samples with a normal loss. It is filtering, not a reward signal reaching each weight |
+| Reward from passing tests (3C) | [Learning signal](BRAIN.md#44-learning-and-development) | loose | Behaviour that leads to a good outcome is kept | Reused for a different mechanism: in BRAIN.md the Learning signal row is backpropagation, here it is a reward from tests. The model is trained on kept samples with a normal loss. It is filtering, not a reward signal reaching each weight |
 
 ## 8. Acceptance gates
 
@@ -208,24 +220,27 @@ be asked without touching the 1B run. Launch commands and what to compare are in
 
 | Resource | State |
 |---|---|
-| Hugging Face Jobs (96 GB card, USD 2.75 per hour) | The runbook plans USD 100 (about 5.5 B tokens). **The spend cap needs a raise from the owner**; USD 0 spent so far |
+| Hugging Face Jobs (96 GB card, USD 2.75 per hour) | The runbook plans USD 100 (about 5.5 B tokens). **The spend cap needs a raise from the owner** (owner record, not in the repo); USD 0 spent so far |
 | Local GPUs | **Busy** until Stage 1 reaches 12.75 B tokens |
-| Google Cloud | **GPU quota is 0.** Cloud is used for CPU-side data gating only |
+| Google Cloud | **GPU quota is 0** (owner record, not in the repo). Cloud is used for CPU-side data gating only |
 
 If the token budget grows to fit about 7 B tokens of fresh code on top of the 5.5 B planned, the cost grows with it. At
 the net rate above (about 42,500 tokens/s), 7 B tokens is about 46 hours or USD 126, and 12.5 B tokens is about 82 hours or
-USD 225. That is arithmetic from the measured benchmark rate, not a quote; it also assumes the fresh code is trained
+USD 225 (the 7 B figure is a linear projection from one shard, probably high). A 23 B budget (section 3.3) is about 150 hours or USD 413. That is arithmetic from the measured benchmark rate, not a quote; it also assumes the fresh code is trained
 once.
 
 ## 11. What is not done yet
 
 * **The fresh family does not exist.** The full gate on Google Cloud has not run, so its token count, per-language
-  yield and weight are unknown. The 7 B figure is a ceiling from one shard.
+  yield and weight are unknown. The 7 B figure is a linear projection from one shard, probably high.
 * **No canonical eval freeze.** One required evaluation file (`mbpp_sanitized_test.jsonl`) was missing on the machine used for
   the probe; a stand-in was used and the gate refuses to publish quietly with it.
 * **Official docs source** (`official_docs_fresh`) refuses to run until its pins are set.
 * **The averaging tool** is on a branch and not merged.
-* **Decay length** for Stage 2 (`decay_frac`) and whether the fresh family gets a runtime FIM rate are not settled.
+* **Decay length.** The prepared launch uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
+* **Fresh code late in the decay.** One run has one fixed mix (`family_mix.py` refuses a changed mix on resume). Either give fresh code a large fixed share of the decay run, or run a second, weights-only resume (`--resume` + `--resume-global-tokens`, which loses optimizer and loader state). Open.
+* **Small-family repeats** versus budget (section 3.3 illustration). Open.
+* Whether the fresh family gets a runtime FIM rate is not settled.
 * **Margins** for the val-bpb, anchor and qb gates are not set; they come from replay runs on the evaluation hardware.
 * **Spend cap raise** and GPU availability (section 10).
 * **Ablation runs** in section 9 have not been run.

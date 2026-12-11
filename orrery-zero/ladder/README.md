@@ -5,7 +5,10 @@ KEEP / DROP / TIE summary. The proxy model is `zero-core-62m-gqa` (61,884,928 pa
 tokens, sequence 2,048, batch 8 x accumulation 2 (32,768 tokens per step), seeds 1337 and 2027. Full rules are in the
 `notes` of `rungs.json` and the header of `run_ladder.py`.
 
-Paths below are relative to the data root (`WORK_ROOT`, or `ORRERY_WORK_ROOT`). These runs are **prepared, not run**.
+Commands are run from the repository root (`--rungs` is a path relative to it). Data and output directories default to
+folders under `<WORK_ROOT>` (the data root, or `ORRERY_WORK_ROOT`); substitute your own. These runs are **prepared, not run**.
+Baseline receipts (`Q0`, `Q0L`) may already exist under the output directory, and the runner reuses a MEASURED receipt
+whose spec hash matches instead of re-running it (`--force` re-runs).
 They support the research items in [docs/STAGE2_PLAN.md](../../docs/STAGE2_PLAN.md#9-later-research-not-part-of-stage-2),
 and neither is part of Stage 2 itself.
 
@@ -13,7 +16,7 @@ and neither is part of Stage 2 itself.
 
 * **What:** `num_recursions = 2`, `max_recursions = 2`, `use_loop_cond = true`. The whole trunk is run twice with shared
   weights. Parameters: 61,886,976 against 61,884,928 for the baseline (+2,048, the loop conditioning). Same 50 M tokens.
-  Not exportable to GGUF (`export_gguf.py` refuses `num_recursions > 1`).
+  Not exportable to GGUF (`export_gguf.py` refuses `num_recursions > 1`); the rung is marked `export_cost: true`.
 * **Baseline:** `Q0` (code-only shards, tokenizer `tok32k_code_v2`).
 * **Launch (the default data and tokenizer paths are the code-only ones):**
 
@@ -29,7 +32,8 @@ and neither is part of Stage 2 itself.
   minutes or less per seed. **This is an estimate, not a measurement**; the first receipt records the real
   `warm_tok_s`.
 * **Compare:** `val_bpb` at the trained window (`--metric val`) and held-out bpb (`--metric heldout`), paired by seed,
-  `Q0 - Q11`, against the summary's bar. Also read warm tokens/s: the cost is about 2x FLOPs per token. Equal tokens is not
+  `Q0 - Q11`. Because `Q11` is `export_cost`, KEEP needs a mean gain above max(mult(n) x spread, 0.006) (twice the 0.003
+  floor) and every paired seed must gain. Also read warm tokens/s: the cost is about 2x FLOPs per token. Equal tokens is not
   equal compute, so a win here must be re-run against `Q0` at double the tokens before it counts (see the `Q11` note in
   `rungs.json`).
 
@@ -52,7 +56,7 @@ and neither is part of Stage 2 itself.
 
 * **Expected wall time:** about the same as the baseline per token (same parameter count, one fewer matrix per MLP).
   Using the same rough estimate as above, around 16 minutes or less per seed; unmeasured.
-* **Compare:** `lang_macro` held-out bpb, paired by seed, `Q0L - B1_relu2`. `B1_relu2` is marked `export_cost`, so it
-  needs a mean gain of at least twice the floor (0.006) plus the spread rule to be a KEEP.
+* **Compare:** `lang_macro` held-out bpb, paired by seed, `Q0L - B1_relu2`. `B1_relu2` is marked `export_cost`, so KEEP
+  needs a mean gain above max(mult(n) x spread, 0.006) and every paired seed must gain.
 
 The decision rule, floors and the meaning of KEEP, DROP and TIE are defined in the `notes` of `rungs.json`.
