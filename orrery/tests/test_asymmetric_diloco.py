@@ -1014,8 +1014,14 @@ def test_total_tokens_diloco_shortfall_scaling_clean_worker_shutdown_and_final_m
     final_ms = list((out_c / "runs").glob("*/milestone-final.pt"))
     pre_decay_ms = list((out_c / "runs").glob("*/milestone-pre-decay.pt"))
     assert len(final_ms) == 1, "Expected milestone-final.pt when stopping on hit_diloco_target"
-    assert load_state_file(final_ms[0])["extra"]["save_reason"] == "final"
     assert len(pre_decay_ms) == 1, "Expected milestone-pre-decay.pt even when final sync jumps into decay"
+    final_state = load_state_file(final_ms[0])
+    # When the pre-decay save lands on the final step, _save_state("final") does not save again: it marks the
+    # already-saved state of that step as milestone "final" (rotator.mark_milestone links the same step file),
+    # so the file keeps save_reason "pre-decay". Same step, same weights; anything else is a real bug.
+    if final_state["extra"]["save_reason"] != "final":
+        assert final_state["extra"]["save_reason"] == "pre-decay"
+        assert final_state["step"] == load_state_file(pre_decay_ms[0])["step"]
 
 
 def test_v21_upgrades_dense_int4_default_fednova_rda_lead_time_async_pull_and_fp16_patch():
