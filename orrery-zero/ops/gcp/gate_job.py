@@ -315,6 +315,20 @@ def cmd_shard_list(a: argparse.Namespace) -> int:
     missing = sorted(set(sizes) - set(tasks))
     if missing:
         raise JobError(f"{len(missing)} input file(s) without any finished task, first {missing[:3]}: Phase A is not done")
+    if getattr(a, "planned_tasks", None):
+        # The planned task names (one per line; the names ``plan_tasks`` + ``task_name`` give, e.g. from the
+        # workers' ``worker W/N`` plan) must all have a DONE marker: a file with 2 of its 3 tasks done fails here.
+        planned = {ln.strip() for ln in Path(a.planned_tasks).read_text(encoding="utf-8").splitlines() if ln.strip()}
+        if not planned:
+            raise JobError(f"{a.planned_tasks}: no planned tasks listed")
+        done = {t for ts in tasks.values() for t in ts}
+        unplanned = sorted(done - planned)
+        if unplanned:
+            raise JobError(f"{len(unplanned)} finished task(s) not in the planned list, first {unplanned[:3]}")
+        absent = sorted(planned - done)
+        if absent:
+            raise JobError(f"{len(absent)} of {len(planned)} planned task(s) have no DONE marker, first {absent[:5]}: "
+                           f"Phase A is not done")
     names = sorted(f"{t}/out" for ts in tasks.values() for t in ts)
     Path(a.out).write_text("".join(n + "\n" for n in names), encoding="utf-8", newline="\n")
     print(f"{len(names)} tasks over {len(tasks)} input files -> {a.out}")
@@ -362,6 +376,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("shard-list")
     p.add_argument("--stats", required=True)
     p.add_argument("--done-listing", required=True, help="output of: gcloud storage ls 'gs://B/RUN/phase_a/*/out/DONE'")
+    p.add_argument("--planned-tasks", help="file with one planned task name per line (shard.uAAAAA-BBBBB); when given, "
+                                           "every one of them must have finished, not just one task per input file")
     p.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     try:

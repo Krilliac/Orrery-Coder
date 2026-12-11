@@ -487,6 +487,12 @@ _R12_RESERVED_STEMS = _r13_mod.R12_RESERVED_STEMS
 _R12_RESERVED_QA_KEYWORDS = _r13_mod.R12_RESERVED_QA_KEYWORDS
 
 
+# Decontamination AST analysis that cannot finish on pathologically nested source (RecursionError from ast.parse /
+# ast.dump / deepcopy, MemoryError "Parser stack overflowed"). MemoryError is caught only around AST calls.
+_AST_TOO_COMPLEX = (RecursionError, MemoryError)
+DECONTAM_UNANALYZABLE = "decontam_unanalyzable"
+
+
 _SAFE_AST_BUILTINS = frozenset({
     "True", "False", "None", "Ellipsis", "NotImplemented",
     "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
@@ -1012,7 +1018,11 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
         return False
 
     def _check_test_io(self, test_inputs: str | list[str]) -> str | None:
-        med, rich = extract_test_io_signatures(test_inputs)
+        try:
+            med, rich = extract_test_io_signatures(test_inputs)
+        except _AST_TOO_COMPLEX:
+            # Too deeply nested for the parser / the literal walk: the gate cannot vouch for it, so reject it.
+            return DECONTAM_UNANALYZABLE
         if rich & self.blocked_test_io_rich:
             return "blocked_test_io_signature:rich"
         if len(med & self.blocked_test_io_medium) >= 2:
@@ -1062,6 +1072,10 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                     _, large_h = strict_ast_family_hashes(text, large_only=True)
                     if large_h & self.blocked_strict_ast_large:
                         return "blocked_strict_ast_family"
+            except _AST_TOO_COMPLEX:
+                # Parses (or fails to parse) only by blowing the recursion/parser stack: not analysable, so reject
+                # deterministically instead of letting the exception kill the caller. Plain SyntaxError stays a skip.
+                return DECONTAM_UNANALYZABLE
             except (SyntaxError, ValueError, TypeError):
                 pass
         if "assert " in text:

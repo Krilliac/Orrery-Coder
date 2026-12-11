@@ -268,7 +268,9 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
         d, units, _rows = tasks[name]
         try:
             gate_shard(setup, factory, a.inputs_root / d, a.work / name, units=units, log=log)
-        except (ShardError, SchemaError, StateError, OSError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - ShardError/SchemaError/StateError/OSError/ValueError and anything
+            # unexpected (RecursionError, MemoryError...): the task stays without DONE and the worker goes on. Not
+            # BaseException: KeyboardInterrupt / SystemExit still stop the worker.
             failed.append(name)
             print(f"error: {name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     if failed:

@@ -491,3 +491,70 @@ def test_gate_job_verify_shards_lists_only_intact_tasks(tmp_path, capsys):
     cap = capsys.readouterr()
     assert cap.out.split() == ["s0_0", "s1_1"]
     assert "not verified: s2_0" in cap.err and "not verified: s1_0" in cap.err and "not verified: never_ran" in cap.err
+
+
+# ------------------------------------------------------------------ one task's unexpected exception never kills the worker
+
+
+def test_gate_shards_worker_survives_an_unexpected_exception_in_one_task(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    from import_external import cli, sharded
+
+    spec = make_spec()
+    rows = _shard_rows()
+    for f in ("s0", "s1", "s2"):
+        (tmp_path / "in" / f).mkdir(parents=True)
+    real = sharded.gate_shard
+    seen = []
+
+    def flaky(setup, factory, shard_input, work, **kw):
+        seen.append(Path(work).name)
+        if Path(work).name.startswith("s1."):
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(setup, factory, shard_input, work, **kw)
+
+    monkeypatch.setattr(sharded, "gate_shard", flaky)
+    monkeypatch.setattr(cli, "make_adapter", lambda _spec, d, _layout: _factory(rows)(d))
+    a = argparse.Namespace(cmd="gate-shards", inputs_root=tmp_path / "in", shards_root=None, input_layout="repo",
+                           task_rows=1000, worker=0, workers=1, work=tmp_path / "work", code_commit="c0ffee")
+    rc = cli._cmd_sharded(a, spec, CFG, RunOptions(**OPTS), tmp_path / "out")
+    err = capsys.readouterr().err
+    assert rc == cli.EXIT_USAGE  # non-zero: a task failed
+    assert len(seen) == 3  # every task was tried, in order, after the failing one too
+    assert "RecursionError" in err and "s1.u00000-00001" in err and "1 task(s) failed" in err
+    assert (tmp_path / "work" / "s0.u00000-00000" / "out" / DONE).exists()
+    assert (tmp_path / "work" / "s2.u00000-00000" / "out" / DONE).exists()
+    assert not (tmp_path / "work" / "s1.u00000-00001" / "out" / DONE).exists()
+
+
+def test_gate_job_shard_list_requires_every_planned_task(tmp_path, capsys):
+    gj = _gate_job()
+    stats = tmp_path / "stats.jsonl"
+    stats.write_text("".join(json.dumps({"shard": n, "kept_files": 3, "files": 3}) + "\n" for n in ("a", "b")))
+    planned_names = ["a.u00000-00003", "a.u00004-00007", "a.u00008-00009", "b.u00000-00003"]
+    planned = tmp_path / "planned.txt"
+    planned.write_text("\n".join(planned_names) + "\n")
+    listing = tmp_path / "done.txt"
+    out = tmp_path / "list.txt"
+
+    def run():
+        return gj.main(["shard-list", "--stats", str(stats), "--done-listing", str(listing), "--planned-tasks", str(planned),
+                        "--out", str(out)])
+
+    def write(names):
+        listing.write_text("".join(f"gs://b/run/phase_a/{n}/out/DONE\n" for n in names))
+
+    write(planned_names[:1] + planned_names[2:])  # the middle task of file a is missing, yet every file has a task
+    assert run() == 2
+    err = capsys.readouterr().err
+    assert "1 of 4 planned" in err and "a.u00004-00007" in err
+    write(planned_names)
+    assert run() == 0
+    assert out.read_text().split() == sorted(f"{n}/out" for n in planned_names)
+    write(planned_names + ["a.u00010-00011"])  # a finished task nobody planned
+    assert run() == 2
+    assert "not in the planned list" in capsys.readouterr().err
+    # without --planned-tasks the old per-file check is all there is
+    write(planned_names[:1] + planned_names[2:])
+    assert gj.main(["shard-list", "--stats", str(stats), "--done-listing", str(listing), "--out", str(out)]) == 0
