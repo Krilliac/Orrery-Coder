@@ -3991,7 +3991,7 @@ test('Live control: the L key, the markup and the wiring', () => {
   assert.equal(P.keyAction(key('h', body)), 'hud'); assert.equal(P.keyAction(key('a', body)), 'arch'); assert.equal(P.keyAction(key('t', body)), 'signals');
   assert.equal(P.keyAction(key(' ', body)), 'play');
   const m = moduleBlock().replace(/\r\n/g, '\n');
-  assert.match(m, /case 'live': goLive\(\); break;/);
+  assert.match(m, /case 'live': if \(!archIsOpen\(\) && !brainIsOpen\(\)\) goLive\(\); break;/);   // not under an open dialog
   // markup: in the timeline's controls, under ▶ Morph, drawn live before the script runs
   const page = html.replace(/\r\n/g, '\n');
   const bar = page.slice(page.indexOf('<footer id="timeline-bar"'), page.indexOf('</footer>'));
@@ -4009,7 +4009,7 @@ test('Live control: the L key, the markup and the wiring', () => {
   // it fits: the second row of the controls is the select and the chip, and the select gives way
   const css = page.slice(page.indexOf('<style>'), page.indexOf('</style>'));
   assert.match(css, /#tl-speed \{[^}]*flex: 1 1 0; width: 0; min-width: 0;\s*\}/, 'the select takes what the chip leaves: the controls are no wider than the row above');
-  assert.match(css, /\.tl-controls #btn-live \{ flex: none; min-width: 58px;[^}]*white-space: nowrap; \}/);
+  assert.match(css, /\.tl-controls #btn-live \{ flex: none; min-width: 62px;[^}]*white-space: nowrap; \}/);
 });
 
 test('pickFloatSpot: a label whose home is out of view is not pulled in on top of another label', () => {

@@ -293,7 +293,7 @@ def test_live_control_label_polish_and_survey_tools() -> None:
         assert fn in pure, fn
     assert "if (k === 'l' || k === 'L') return e.repeat ? null : 'live';" in pure
     assert "your position is kept · ↩ Live (L) goes to it" in pure
-    assert "liveBtnEl.onclick = goLive;" in module and "case 'live': goLive(); break;" in module
+    assert "liveBtnEl.onclick = goLive;" in module and "case 'live': if (!archIsOpen() && !brainIsOpen()) goLive(); break;" in module
     go = module[module.index("function goLive() {"):module.index("liveBtnEl.onclick = goLive;")]
     assert "if (liveState() !== 'away') return false;" in go and "glideTo(state.index.length - 1);" in go
     assert not re.search(r"setTimeout|setInterval|requestAnimationFrame", go)
