@@ -223,6 +223,58 @@ def test_scene_label_layout_is_wired_and_documented() -> None:
     assert "### 2.16 Scene labels never cover each other" in doc and "`labelRects()`" in doc
 
 
+def test_rank_links_control_and_honesty() -> None:
+    """"Rank links": the circuit top-% is taken per storey by default, whole model on request. The choice is stored,
+    is part of the circuit rebuild key, and brightness stays on one score scale (docs/VIEWERS.md §2.5, §2.13)."""
+    html = _html()
+    module = _module(html)
+    pure = _script(html, '<script id="orrery-map-pure">')
+    filters = html[html.index("Density &amp; Filters"):html.index("Render Quality")]
+    row = re.search(r'id="rng-circ"[^\n]*\n\s*</div>\s*<div class="slider-row"[^>]* title="([^"]+)">\s*'
+                    r'<div class="sr-head"><label for="sel-circ-rank">Rank links</label>'
+                    r'<select id="sel-circ-rank" class="sr-select" aria-describedby="circ-rank-note">'
+                    r'<option value="storey" selected>per storey</option><option value="model">whole model</option></select></div>\s*'
+                    r'<div class="circ-note" id="circ-rank-note">([^<]+)</div>', filters)
+    assert row, "the Rank links control must follow the Circuit Top-% Cutoff slider, per storey first"
+    tip, note = row.group(1), row.group(2)
+    for phrase in ("Per storey: every storey keeps the top-% of the links that arrive in it (at least one)",
+                   "Whole model: one ranking over all storeys", "can leave the weaker upper storeys empty",
+                   "real score on one scale for the whole model, never rescaled per storey",
+                   "a minimum so it stays visible", "step and sync lights of Light Up Changes run along the links drawn here"):
+        assert phrase in tip, f"the Rank links tooltip no longer says: {phrase}"
+    assert note == "per storey: each storey's strongest links; brightness is the real score, so a storey with weaker links is dimmer"
+    assert f'storey: "{note}",' in module, "the note in the markup is the text the code writes for the default"
+    assert "model: 'whole model: the strongest links anywhere; storeys with weaker links may show none'," in module
+    # the selection and the light spreading are pure helpers, tested in node
+    for fn in ("function parseCircuitRank(", "function selectCircuits(", "function spreadByStorey("):
+        assert fn in pure, fn
+    assert "function selectCircuits(" not in module and "function spreadByStorey(" not in module
+    assert "const CIRC_RANK_KEY = 'orrery.neuralMap.circuitRank';" in module
+    assert "window.localStorage.setItem(CIRC_RANK_KEY, rank);" in module
+    assert "parseCircuitRank(window.localStorage.getItem(CIRC_RANK_KEY))" in module
+    assert "document.getElementById('sel-circ-rank').onchange = (e) => setCircuitRank(e.target.value);" in module
+    assert "|${state.circPct}|${state.circRank}|" in module, "the mode is part of the circuit rebuild key"
+    assert "filtered = selectCircuits(filtered, state.circPct, state.circRank);" in module
+    assert "const CIRC_MIN_BOOST = { storey: 0.26, model: 0.16 };" in module
+    # lights: the places of a light and the caps of a flash are shared out over the storeys
+    assert "return lightUp(kind, state.selected ? items : spreadByStorey(items, MAX_LIGHT_EDGES, (it) => it.c.dl));" in module
+    assert "spreadByStorey(list, cap, (x) => x.c.dl).slice(0, cap)" in pure
+    # one rebuild and one frame: the setter goes through applyTimelinePosition and returns early when nothing changed
+    setter = module[module.index("function setCircuitRank(v) {"):module.index("document.getElementById('sel-circ-rank').onchange")]
+    assert "if (rank === state.circRank) { renderCircuitRank(); return; }" in setter
+    assert setter.count("applyTimelinePosition(state.scrubT, false);") == 1 and "requestAnimationFrame" not in setter
+    # the Architecture legend and the doc say the same
+    arch = html[html.index('<div class="nm">Inter-layer circuits'):]
+    arch = arch[:arch.index("</div>", arch.index('<div class="ds">'))]
+    for phrase in ("on one scale for the whole model", "<b>Rank links</b>", "<i>per storey</i> (default)", "<i>whole model</i>"):
+        assert phrase in arch, phrase
+    doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
+    for phrase in ("**Which circuits are drawn** (`selectCircuits`)", "`orrery.neuralMap.circuitRank`", "| **per storey** (default) |",
+                   "| **whole model** |", "**Brightness is never rescaled per storey.**",
+                   "the places are shared out over the destination storeys", "each of these caps is shared out over the"):
+        assert phrase in doc, f"docs/VIEWERS.md no longer says: {phrase}"
+
+
 def test_light_up_changes_controls_and_honesty() -> None:
     """"Light Up Changes": a toggle that is on by default, an intensity slider, and a legend that says where each
     light is measured from. The lights are finite: buffers allocated once, one uniform moves them."""

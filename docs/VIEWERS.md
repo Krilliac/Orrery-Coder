@@ -330,7 +330,7 @@ Each element is either **measured** (driven by numbers read from the snapshot's 
 | Value-residual rails and taps (magenta) | measured | four rails carry layer 0's values (one per KV group) up the stack; each tap's width and brightness ∝ $\lvert 1-\lambda\rvert$; gold taps mark $1 - \lambda > 1$ ($\lambda < 0$) |
 | SwiGLU neuron field (outer disc) | measured, with fixed jitter | all 5,632 neurons per storey. Radius: 5 % + 75 % × normalised energy + 20 % × a fixed per-neuron random value, of the span from the inner to the outer field radius. Angle: the `angle` channel ± 0.15 rad of per-neuron jitter, plus a twist of 0.045 rad per storey. Height: gate/up cosine clamped to ±0.8, × 0.95, plus a small hash offset. Colour by lens; a density slider subsamples, the top tail of the active lens is always drawn (neuron vertex shader in `index.html`) |
 | Gate/up/down ribs | structural | two feeds (gate, up) leave the pre-MLP ring, one line (down) returns to the spine; brightness follows per-stage mean norms when the snapshot has them |
-| Inter-layer circuits (curves between storeys) | measured | composition scores (§2.5): cyan Q, gold K, magenta V between adjacent layers; mint "Q2" across one skipped layer; brightness ∝ score; only the top-% set by a slider is drawn |
+| Inter-layer circuits (curves between storeys) | measured | composition scores (§2.5): cyan Q, gold K, magenta V between adjacent layers; mint "Q2" across one skipped layer; brightness ∝ score on one scale for the whole model; only the top-% set by a slider is drawn, ranked per storey by default (*Rank links*, §2.5) |
 | Embedding base (point cloud under L0) | measured | up to 960 token embeddings projected on a fixed 3-D PCA basis; colour = token category (special, keyword/operator, syntax, identifier, general text) |
 | Under-trained token rings (on the embedding base) | measured | a solid pink ring for every id **never seen in training data** (zero count in the shard token histogram) and a dashed amber ring for every **weak** id (seen in training, but among the 50 rows most aligned with the mean of the never-seen rows), at the row's own PCA position, 19 px at any distance, each with a dark outer stroke. The two flags differ in shape as well as colour. Rows that land on one point get one count label on a leader line (a small count badge when a storey is selected or the view is steep) and one tooltip listing them; a single ring's tooltip gives the token text, its score, rank, shard count and row norm (§2.11) |
 | Tied-embedding ribbons (two helices, cyan to gold) | structural | the input embedding and the LM head are one matrix; photons run both ways to say "shared", not "flow" |
@@ -429,6 +429,31 @@ exact `ds`. `global_stats` states which case applied:
 | `circuit_selection_new`, `circuit_selection_dropped` | edges that entered and left the retained set since the previous snapshot |
 
 The inspector shows these next to the Δ baseline ("Δ vs 2.381B · 60 measured · 12 new").
+
+**Which circuits are drawn** (`selectCircuits`). The scene draws the *Circuit Top-% Cutoff* of the
+retained circuits inside the *Layer Window*. *Density & Filters → Rank links* says how that top-% is
+taken, and the choice is stored in `localStorage` (`orrery.neuralMap.circuitRank`: `storey` or `model`):
+
+| Rank links | Kept | Use it for |
+|---|---|---|
+| **per storey** (default) | for each destination storey, the top-% of the circuits that arrive in it: `max(1, round(count × % / 100))`, ranked inside that storey | seeing every storey's strongest links |
+| **whole model** | the `max(16, floor(count × % / 100))` strongest circuits of all storeys together | comparing storeys: where the strongest links of the model are |
+
+In a window that holds few circuits, *per storey* also shows at least 16 in all, filled up with the
+strongest of the rest, as *whole model* always did. With a selection both show the selection's own circuits.
+*Growing Circuits Only* uses the same rule on the rise `ds` in place of the score.
+
+The reason for the default: scores are not equally high in every storey. On `pt_step_0025379` each storey
+from L2 to L19 has 76 retained circuits (L1 has 72), the mean score is 0.025 to 0.030 for L1–L13 and 0.023
+to 0.024 for L14–L19, and at 5 % the whole-model ranking draws 72 circuits of which one arrives in L14 and
+none in L15–L19: the links stop two thirds of the way up. Ranked per storey, the same setting draws four
+circuits into every storey (76 in all).
+
+**Brightness is never rescaled per storey.** In both modes it is the circuit's score on one scale: from the
+lowest to the highest score among the circuits drawn, whatever their storey. A storey whose links are weaker
+is therefore dimmer, which is what the scores say; only the selection is per storey. The dimmest circuit is
+drawn at 26 % of its colour in *per storey* mode and at 16 % in *whole model* mode (the floor is higher per
+storey because many more of the circuits drawn sit near the bottom of the scale, and they must stay visible).
 
 **Embeddings** (`select_embedding_tokens`, `extract_snapshot`): 960 tokens: the 24 special ids 0-23,
 then code keywords until the list reaches 240 entries (so at most 216 keywords), then a stratified
@@ -867,12 +892,21 @@ Which circuits can light:
   that belongs to the selection. It does **not** follow the *Circuit Top-% Cutoff*: a circuit that
   entered, rose or fell is lit whether or not the cutoff draws it.
 - A **step pulse** and a **sync pulse** run along the circuits that are on screen, so the cutoff,
-  the window, the selection and *Growing Circuits Only* all limit them. The extra circuits a sync
+  *Rank links* (§2.5), the window, the selection and *Growing Circuits Only* all limit them. With
+  *Rank links* on *per storey* (the default) there are circuits in every storey, so the pulse runs to
+  the top; on *whole model* it stops where the drawn circuits stop. The extra circuits a sync
   picks out follow the flash rule.
 - With *Inter-Layer Circuits* off there are no lights.
 
 One light runs at a time: a flash replaces a pulse, a sync pulse replaces a step pulse, and a step
-pulse never starts while any light is running. At most 128 circuits are lit, the brightest first.
+pulse never starts while any light is running. At most 128 circuits are lit. When more could be,
+the places are shared out over the destination storeys, round by round (every storey's strongest,
+then every storey's second, and so on), and not given to the 128 brightest of the whole model,
+which on a checkpoint with weaker upper storeys would all lie in the lower ones. With a selection
+the light is the selection's own circuits, brightest first. A flash keeps at most 48 circuits that
+entered, 32 that rose, 16 that fell and 16 that left; each of these caps is shared out over the
+storeys in the same way. Brightness is not rescaled: within its kind it is still measured against
+the largest change in the whole model.
 A score that **rose** is always the same orange-red, whatever the kind of circuit, so it cannot be
 confused with the warm white of a circuit that entered. The *⚡ Pulse* button replays the wave only.
 

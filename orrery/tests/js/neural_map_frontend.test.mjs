@@ -944,7 +944,7 @@ function loadLoop(opts = {}) {
   const setup = cut('const AMBIENT_RATES = ', '\nconst QUALITY = {');
   const frame = cut('function animate() {', 'function drawFrame(dt) {');
   // "Light Up Changes": what picks the circuits to light and starts the light (the buffers it fills are stubbed)
-  const lightGlue = cut('const LIGHT_HEX = {', 'const lightsU = {')
+  const lightGlue = cut('const MAX_LIGHT_EDGES = ', 'const lightsU = {')
     + cut('function lightable(c) {', '// Embedding cloud (created on first snapshot)')
     + cut('function prevSnapshotOf(snap) {', 'function updateCircuits(jA, jB, frac) {')
     + cut('function markLinkLost(why) {', 'function setPill(valId, part, lblId) {')
@@ -955,7 +955,8 @@ function loadLoop(opts = {}) {
     adapt: [], draws: [], onDraw: null, els: {}, fills: [], lit: [], calls: [],
     // localStorage: opts.stored is the ambient frame rate key, opts.storedSpeed the ambient speed key
     store: { 'orrery.neuralMap.ambientMotion': opts.stored ?? null, 'orrery.neuralMap.ambientSpeed': opts.storedSpeed ?? null,
-      'orrery.neuralMap.lightChanges': opts.storedLights ?? null, 'orrery.neuralMap.lightIntensity': opts.storedLightGain ?? null },
+      'orrery.neuralMap.lightChanges': opts.storedLights ?? null, 'orrery.neuralMap.lightIntensity': opts.storedLightGain ?? null,
+      'orrery.neuralMap.circuitRank': opts.storedRank ?? null },
   };
   const stubEl = () => {
     const el = { textContent: '', value: '', attrs: {}, classes: new Set(), oninput: null, setAttribute(k, val) { el.attrs[k] = val; } };
@@ -977,6 +978,7 @@ function loadLoop(opts = {}) {
   const ctx = {
     env,
     circuitChangeEvents: P.circuitChangeEvents, brainLiveValues: P.brainLiveValues, deltaBaselineText: P.deltaBaselineText,
+    parseCircuitRank: P.parseCircuitRank, selectCircuits: P.selectCircuits, spreadByStorey: P.spreadByStorey,
     performance: { now: () => env.nowMs },
     requestAnimationFrame: (fn) => { const id = env.nextId++; env.rafs.set(id, fn); return id; },
     cancelAnimationFrame: (id) => { env.rafs.delete(id); },
@@ -996,7 +998,9 @@ function loadLoop(opts = {}) {
   };
   const prelude = `
     const state = { reduceMotion: false, playing: false, index: [1, 2, 3], shockStrength: 0, quality: 'auto', density: 0.35,
-      selected: null, lMin: 0, lMax: 19, circCurves: [], cacheJson: new Map() };
+      selected: null, lMin: 0, lMax: 19, circCurves: [], cacheJson: new Map(), scrubT: 0, circPct: 5, circRank: 'storey' };
+    // the page's applyTimelinePosition starts with requestRender() and rebuilds the circuits when their key changed
+    function applyTimelinePosition(tVal, forceRebuild = false) { env.calls.push('apply:' + state.circRank); requestRender(); }
     const perf = { frames: 0, acc: 0, skip: false, good: 0, maxDpr: 2 };
     const controls = { autoRotate: false };
     const emph = { dirty: false };
@@ -1035,6 +1039,7 @@ function loadLoop(opts = {}) {
       AMBIENT_RATES, AMBIENT_DISPLAY_FPS, FINISH_FPS, AMBIENT_SPEED, sceneInputEvent,
       lights, LIGHTS, lightsStart, lightsStop, lightUp, setLightsOn, setLightsGain, lightsMoving,
       noteTimelineRef, flashSnapshotChanges, lightUpLive, markLinkLost, circuitGroup, link, LIGHT_HEX, LIGHT_COL,
+      setCircuitRank, renderCircuitRank, CIRC_RANK_KEY, CIRC_RANK_NOTE, CIRC_MIN_BOOST, MAX_LIGHT_EDGES,
       lightsMode, pulseAlone, toggleBrain, brainIsOpen, renderBrain, brainShow, BRAIN_SHOW, brainContext,
       setDpr: (d) => { currentDpr = d; requestRender(); },
       set: (k, v) => { if (k === 'camTween') camTween = v; else if (k === 'glide') glide = v; else pendingHover = v; } };
@@ -3128,4 +3133,297 @@ test('scene label layout is wired: one owner of a storey label\'s visibility, la
   const fade = css.match(/#left-dock \.dock-body \{\s*padding-bottom: (\d+)px;\s*-webkit-mask-image: linear-gradient\(to bottom, #000 calc\(100% - (\d+)px\), transparent 100%\);\s*mask-image: linear-gradient\(to bottom, #000 calc\(100% - (\d+)px\), transparent 100%\);/);
   assert.ok(fade, 'the left dock fades out at its bottom edge');
   assert.ok(Number(fade[1]) >= Number(fade[2]) && fade[2] === fade[3], 'the padding is at least as high as the fade: the last row is whole at the end of the scroll');
+});
+
+// =========================================================================
+// "Rank links": the top-% of the circuits is taken per destination storey (default) or over the whole model.
+// The fixture has the shape measured on pt_step_0025379: 76 links into every storey (72 into L1), and scores
+// in the storeys from L14 up that stay under the whole-model cutoff, so that ranking leaves them without a link.
+// =========================================================================
+function storeySnapshot(id = 'storeys', seed = 7) {
+  let x = seed >>> 0;
+  const rnd = () => { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; return x / 4294967296; };
+  const circuits = [];
+  for (let dl = 1; dl <= 19; dl++) {
+    const n = dl === 1 ? 72 : 76;
+    for (let i = 0; i < n; i++) {
+      const dk = i < 72 ? ['Q', 'K', 'V'][i % 3] : 'Q2';
+      const sl = dk === 'Q2' ? dl - 2 : dl - 1;
+      const s = dl >= 14 ? 0.020 + 0.010 * rnd() : 0.024 + 0.044 * rnd() * rnd();
+      circuits.push(cEdge(sl, i % 16, dl, dk, i % (dk === 'K' || dk === 'V' ? 4 : 16), Number(s.toFixed(5))));
+    }
+  }
+  return { id, circuits };
+}
+const perStorey = (list, of = (c) => c.dl) => {
+  const n = {};
+  for (const c of list) n[of(c)] = (n[of(c)] || 0) + 1;
+  return n;
+};
+// what the page did before the control existed
+const legacyTop = (list, pct) => list.slice().sort((a, b) => b.s - a.s).slice(0, Math.max(16, Math.floor((list.length * pct) / 100)));
+const STOREYS_1_19 = Array.from({ length: 19 }, (_, i) => String(i + 1));
+
+test('rank links: per storey gives every storey in the window its own strongest links', () => {
+  const all = storeySnapshot().circuits;
+  assert.equal(all.length, 1440);
+  const sorted = all.slice().sort((a, b) => b.s - a.s);
+  const before = JSON.stringify(sorted);
+  // the fixture reproduces the fault: the whole-model top 5 % has nothing from L14 up
+  const model = plain(P.selectCircuits(sorted, 5, 'model'));
+  assert.equal(model.length, 72);
+  assert.equal(model.filter((c) => c.dl >= 14).length, 0);
+  const storey = plain(P.selectCircuits(sorted, 5, 'storey'));
+  assert.deepEqual(Object.keys(perStorey(storey)), STOREYS_1_19);
+  assert.ok(Object.values(perStorey(storey)).every((n) => n === 4), `round(76 * 5 %) = 4 per storey: ${JSON.stringify(perStorey(storey))}`);
+  // ... each storey's own strongest, in the order they came in (strongest first overall)
+  for (let dl = 1; dl <= 19; dl++) {
+    assert.deepEqual(storey.filter((c) => c.dl === dl), sorted.filter((c) => c.dl === dl).slice(0, 4), `L${dl}`);
+  }
+  assert.ok(storey.every((c, i) => i === 0 || c.s <= storey[i - 1].s));
+  assert.equal(JSON.stringify(sorted), before, 'the input is not modified');
+  // the percentage is per storey at every setting; 100 % is everything
+  for (const pct of [5, 10, 25, 50, 100]) {
+    const got = perStorey(plain(P.selectCircuits(sorted, pct, 'storey')));
+    for (let dl = 1; dl <= 19; dl++) assert.equal(got[dl], Math.max(1, Math.round(((dl === 1 ? 72 : 76) * pct) / 100)), `${pct} % of L${dl}`);
+  }
+  assert.equal(P.selectCircuits(sorted, 100, 'storey').length, 1440);
+  // a layer window: the storeys inside it, and no others
+  const win = sorted.filter((c) => c.sl >= 12 && c.dl <= 17);
+  assert.deepEqual(Object.keys(perStorey(plain(P.selectCircuits(win, 5, 'storey')))), ['13', '14', '15', '16', '17']);
+  // a storey with few links keeps at least one; a small set is filled up to the 16 the whole-model ranking shows
+  const few = [cEdge(0, 0, 1, 'Q', 0, 0.9), cEdge(0, 1, 1, 'Q', 1, 0.8), cEdge(17, 0, 18, 'Q', 0, 0.01)];
+  assert.deepEqual(plain(P.selectCircuits(few, 5, 'storey')), few);
+  const two = sorted.filter((c) => c.dl === 18 || c.dl === 19);
+  const filled = plain(P.selectCircuits(two, 5, 'storey'));
+  assert.equal(filled.length, 16);
+  assert.ok(perStorey(filled)[18] >= 4 && perStorey(filled)[19] >= 4);
+  assert.deepEqual(plain(P.selectCircuits([], 5, 'storey')), []);
+  assert.deepEqual(plain(P.selectCircuits(null, 5, 'storey')), []);
+  // the growing view hands in its own order (largest rise first): the same rule, on that order
+  const growing = P.growingCircuits(all.map((c, i) => ({ ...c, ds: c.dl >= 14 ? 0.001 + 0.00001 * (i % 50) : 0.01 + 0.0001 * (i % 50) })));
+  assert.equal(plain(P.selectCircuits(growing, 5, 'model')).filter((c) => c.dl >= 14).length, 0);
+  const grown = plain(P.selectCircuits(growing, 5, 'storey'));
+  assert.deepEqual(Object.keys(perStorey(grown)), STOREYS_1_19);
+  assert.ok(grown.every((c, i) => i === 0 || c.ds <= grown[i - 1].ds));
+});
+
+test('rank links: whole model is exactly the selection the page made before', () => {
+  for (const seed of [7, 11, 2025]) {
+    const all = storeySnapshot('s', seed).circuits;
+    for (const pct of [5, 10, 35, 100]) {
+      for (const [lMin, lMax] of [[0, 19], [3, 9], [17, 19], [18, 19]]) {
+        const filtered = all.filter((c) => c.sl >= lMin && c.dl <= lMax);
+        const sorted = filtered.slice().sort((a, b) => b.s - a.s);
+        assert.deepEqual(plain(P.selectCircuits(sorted, pct, 'model')), legacyTop(filtered, pct), `seed ${seed}, ${pct} %, L${lMin}-L${lMax}`);
+      }
+    }
+  }
+  assert.equal(P.selectCircuits(storeySnapshot().circuits, 0, 'model').length, 16);
+  // the stored value: 'model' only when it says so, per storey otherwise (also for a first visit)
+  assert.deepEqual(plain(P.CIRCUIT_RANKS), ['storey', 'model']);
+  for (const [raw, want] of [['model', 'model'], ['storey', 'storey'], [null, 'storey'], [undefined, 'storey'], ['', 'storey'], ['MODEL', 'storey'], [1, 'storey']]) {
+    assert.equal(P.parseCircuitRank(raw), want, String(raw));
+  }
+  assert.equal(P.selectCircuits(storeySnapshot().circuits, 5, 'nonsense').length, P.selectCircuits(storeySnapshot().circuits, 5, 'storey').length);
+});
+
+test('rank links: the choice is stored, read back, and costs one rebuild and one frame', () => {
+  const KEY = 'orrery.neuralMap.circuitRank';
+  const L = loadLoop();
+  const sel = L.env.els['sel-circ-rank'], note = L.env.els['circ-rank-note'];
+  assert.equal(L.t.CIRC_RANK_KEY, KEY);
+  assert.equal(L.t.state.circRank, 'storey', 'per storey is the default');
+  assert.equal(sel.value, 'storey');
+  assert.match(note.textContent, /^per storey: each storey's strongest links; brightness is the real score/);
+  assert.equal(L.env.store[KEY], null, 'nothing is written until the user chooses');
+  assert.ok(L.idle(), 'reading the stored choice draws nothing');
+  // the user picks "whole model": the browser sets the value, then fires change
+  sel.value = 'model';
+  sel.onchange({ target: sel });
+  assert.equal(L.t.state.circRank, 'model');
+  assert.equal(L.env.store[KEY], 'model');
+  assert.match(note.textContent, /^whole model: /);
+  assert.deepEqual(L.env.calls.filter((c) => c.startsWith('apply')), ['apply:model'], 'one re-apply, with the new rank already set');
+  assert.equal(L.pendingRafs(), 1);
+  L.frame();
+  assert.equal(L.env.draws.length, 1, 'one frame for the change');
+  assert.ok(L.idle(), 'and nothing is scheduled after it');
+  // the same choice again: nothing to rebuild, nothing drawn
+  L.t.setCircuitRank('model');
+  assert.equal(L.env.calls.filter((c) => c.startsWith('apply')).length, 1);
+  assert.ok(L.idle());
+  L.t.setCircuitRank('storey');
+  assert.equal(L.env.store[KEY], 'storey');
+  assert.deepEqual(L.env.calls.filter((c) => c.startsWith('apply')), ['apply:model', 'apply:storey']);
+  L.frame();
+  assert.ok(L.idle());
+  // read back on the next load; an unknown stored value is the default
+  const M = loadLoop({ storedRank: 'model' });
+  assert.equal(M.t.state.circRank, 'model');
+  assert.equal(M.env.els['sel-circ-rank'].value, 'model');
+  assert.match(M.env.els['circ-rank-note'].textContent, /^whole model: /);
+  assert.equal(loadLoop({ storedRank: 'global' }).t.state.circRank, 'storey');
+  // a browser that refuses storage: the choice still applies, for this page load
+  const N = loadLoop();
+  N.win.localStorage.setItem = () => { throw new Error('denied'); };
+  N.t.setCircuitRank('model');
+  assert.equal(N.t.state.circRank, 'model');
+});
+
+test('rank links: the rebuild key, the selection and the brightness floor are wired to the mode', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const at = m.indexOf('function updateCircuits(jA, jB, frac) {');
+  const body = m.slice(at, m.indexOf('// Emphasis: hover / selection focus', at));
+  const keyLine = body.match(/const key = `([^`]*)`;/);
+  assert.ok(keyLine, 'updateCircuits builds its cache key from a template');
+  assert.match(keyLine[1], /\|\$\{state\.circPct\}\|\$\{state\.circRank\}\|/, 'the cache key changes with the mode');
+  // the same template, evaluated for both modes, gives two keys
+  const keyFor = (circRank) => vm.runInNewContext(`\`${keyLine[1]}\``, {
+    ref: { id: 'snap' }, sel: null, prevSnapshotOf: () => ({ json: null }),
+    state: { formingOnly: false, lMin: 0, lMax: 19, circPct: 5, circRank },
+  });
+  assert.notEqual(keyFor('storey'), keyFor('model'));
+  assert.equal(keyFor('storey'), keyFor('storey'));
+  // one selection rule for the plain and the growing view, after the window filter; a selection is not ranked
+  assert.match(body, /if \(state\.formingOnly\) filtered = growingCircuits\([^\n]*\n\s*else filtered\.sort\(\(a, b\) => b\.s - a\.s\);\n[^\n]*\n\s*filtered = selectCircuits\(filtered, state\.circPct, state\.circRank\);/);
+  assert.equal((body.match(/selectCircuits\(/g) || []).length, 1);
+  assert.doesNotMatch(body, /filtered\.slice\(0, Math\.max\(16/);
+  // brightness: one score scale over everything drawn, and a floor that is higher per storey
+  assert.match(body, /for \(const c of filtered\) \{ maxS = Math\.max\(maxS, c\.s\); minS = Math\.min\(minS, c\.s\); \}/);
+  assert.match(body, /const floorB = CIRC_MIN_BOOST\[state\.circRank\];/);
+  assert.match(body, /const boost = sel \? \(0\.22 \+ 0\.6 \* str\) : \(floorB \+ \(1 - floorB\) \* str \* str\);/);
+  const L = loadLoop();
+  assert.equal(L.t.CIRC_MIN_BOOST.model, 0.16, 'whole model draws as it did');
+  assert.ok(L.t.CIRC_MIN_BOOST.storey > 0.16 && L.t.CIRC_MIN_BOOST.storey <= 0.3, 'per storey: visible, still clearly the dim end');
+  // the control: next to the cutoff slider, per storey first; the note under it is the text the code writes
+  const row = html.match(/id="rng-circ"[^\n]*\n\s*<\/div>\s*<div class="slider-row"[^>]* title="([^"]+)">\s*<div class="sr-head"><label for="sel-circ-rank">Rank links<\/label><select id="sel-circ-rank"[^>]*><option value="storey" selected>per storey<\/option><option value="model">whole model<\/option><\/select><\/div>\s*<div class="circ-note" id="circ-rank-note">([^<]+)<\/div>/);
+  assert.ok(row, 'the Rank links control follows the Circuit Top-% Cutoff slider');
+  assert.equal(row[2], L.t.CIRC_RANK_NOTE.storey);
+  for (const phrase of ['Per storey', 'Whole model', 'real score on one scale for the whole model', 'never rescaled per storey', 'a minimum so it stays visible']) {
+    assert.ok(row[1].includes(phrase), `the tooltip no longer says: ${phrase}`);
+  }
+  assert.match(m, /document\.getElementById\('sel-circ-rank'\)\.onchange = \(e\) => setCircuitRank\(e\.target\.value\);/);
+});
+
+test('change lights: more circuits than the light can hold are shared out over the storeys', () => {
+  const all = storeySnapshot().circuits;
+  const lo = Math.min(...all.map((c) => c.s)), hi = Math.max(...all.map((c) => c.s));
+  const curves = all.map((c) => ({ c, strength: (c.s - lo) / (hi - lo) }));
+  const L = loadLoop();
+  const CAP = L.t.MAX_LIGHT_EDGES;
+  assert.equal(CAP, 128);
+  L.t.state.index = [{ id: 'storeys' }];
+  L.t.state.circCurves = curves;                    // Circuit Top-% Cutoff at 100 %
+  assert.equal(L.t.lightUpLive('pulse', 1), true);
+  const items = L.env.fills.at(-1);
+  assert.equal(items.length, 1440, 'nothing is dropped before the buffers: the first 128 that can be drawn are lit');
+  const lit = items.slice(0, CAP);
+  const n = perStorey(lit, (it) => it.c.dl);
+  assert.deepEqual(Object.keys(n), STOREYS_1_19, 'the light reaches every storey');
+  assert.ok(Object.values(n).every((v) => v === 6 || v === 7), `128 places over 19 storeys: ${JSON.stringify(n)}`);
+  assert.ok(lit.every((it, i) => i === 0 || it.amp <= lit[i - 1].amp), 'strongest first');
+  for (let dl = 1; dl <= 19; dl++) {                // each storey's own strongest
+    const own = items.filter((it) => it.c.dl === dl).map((it) => it.amp).sort((a, b) => b - a);
+    assert.deepEqual(lit.filter((it) => it.c.dl === dl).map((it) => it.amp), own.slice(0, n[dl]), `L${dl}`);
+  }
+  // the brightest 128 alone, which is what was lit before, stop under L14
+  const brightest = [...items].sort((a, b) => b.amp - a.amp).slice(0, CAP);
+  assert.equal(brightest.filter((it) => it.c.dl >= 14).length, 0);
+  runToIdle(L);
+  // with a selection the light is the selection's own circuits, brightest first, as before
+  L.t.state.selected = { kind: 'LAYER', layer: 3 };
+  L.t.lightUpLive('pulse', 1);
+  const sel = L.env.fills.at(-1);
+  assert.ok(sel.every((it, i) => i === 0 || it.amp <= sel[i - 1].amp));
+  assert.equal(sel.slice(0, CAP).filter((it) => it.c.dl >= 14).length, 0);
+  L.t.state.selected = null;
+  runToIdle(L);
+  // no more circuits than places: every one is lit, in the old order
+  L.t.state.circCurves = curves.slice(0, 100);
+  L.t.lightUpLive('pulse', 1);
+  const small = L.env.fills.at(-1);
+  assert.equal(small.length, 100);
+  assert.ok(small.every((it, i) => i === 0 || it.amp <= small[i - 1].amp));
+  runToIdle(L);
+  // per storey at the default 5 %: 76 circuits on screen, all lit, four in every storey
+  L.t.state.circCurves = curves.filter((cv) => plain(P.selectCircuits(all.slice().sort((a, b) => b.s - a.s), 5, 'storey')).some((c) => c.sl === cv.c.sl && c.sh === cv.c.sh && c.dl === cv.c.dl && c.dk === cv.c.dk && c.dh === cv.c.dh));
+  L.t.lightUpLive('pulse', 1);
+  assert.ok(Object.values(perStorey(L.env.fills.at(-1), (it) => it.c.dl)).every((v) => v >= 4));
+  assert.deepEqual(Object.keys(perStorey(L.env.fills.at(-1), (it) => it.c.dl)), STOREYS_1_19);
+  runToIdle(L);
+});
+
+test('spreadByStorey: round by round over the storeys, strongest first, nothing lost', () => {
+  const it = (dl, amp) => ({ dl, amp });
+  const items = [it(1, 9), it(1, 8), it(1, 7), it(2, 6), it(1, 5), it(3, 4), it(2, 3), it(3, 2)];
+  assert.deepEqual(plain(P.spreadByStorey(items, 8)), items);
+  assert.deepEqual(plain(P.spreadByStorey(items, 99)), items);
+  assert.notEqual(P.spreadByStorey(items, 99), items, 'a copy');
+  // 3 places, 3 storeys: one each
+  assert.deepEqual(plain(P.spreadByStorey(items, 3)).slice(0, 3), [it(1, 9), it(2, 6), it(3, 4)]);
+  // 5 places: one each, then the round that does not fit gives its two places to its strongest
+  assert.deepEqual(plain(P.spreadByStorey(items, 5)).slice(0, 5), [it(1, 9), it(1, 8), it(2, 6), it(3, 4), it(2, 3)]);
+  // the rest follow, in their old order, and every item is still there once
+  const out = plain(P.spreadByStorey(items, 5));
+  assert.deepEqual(out.slice(5), [it(1, 7), it(1, 5), it(3, 2)]);
+  assert.equal(out.length, items.length);
+  // a storey that runs out gives its places to the others
+  assert.deepEqual(plain(P.spreadByStorey([it(1, 9), it(1, 8), it(1, 7), it(2, 1)], 3)).slice(0, 3), [it(1, 9), it(1, 8), it(2, 1)]);
+  assert.deepEqual(plain(P.spreadByStorey(items, 0)).length, items.length);
+  assert.deepEqual(plain(P.spreadByStorey(null, 4)), []);
+  // another key
+  assert.deepEqual(plain(P.spreadByStorey(items, 2, (x) => (x.amp > 5 ? 'hi' : 'lo'))).slice(0, 2), [it(1, 9), it(1, 5)]);
+});
+
+test('change lights: the caps of a flash are shared out over the storeys, on one brightness scale', () => {
+  const prev = storeySnapshot('prev');
+  // every edge moved to another source head (all 1,440 are new, all 1,440 old ones left)
+  const moved = { id: 'now', circuits: prev.circuits.map((c) => ({ ...c, sh: c.sh + 16 })) };
+  const ev = P.circuitChangeEvents(moved, prev);
+  assert.deepEqual(plain(ev.counts), { new: 1440, up: 0, down: 0, dropped: 1440 });
+  for (const [kind, cap] of [['new', 48], ['dropped', 16]]) {
+    const got = plain(ev.events.filter((e) => e.kind === kind));
+    assert.equal(got.length, cap);
+    const n = perStorey(got);
+    if (cap >= 19) {
+      assert.deepEqual(Object.keys(n), STOREYS_1_19, `${kind}: every storey has events`);
+      assert.ok(Object.values(n).every((v) => v === 2 || v === 3), `${kind}: ${JSON.stringify(n)}`);
+    } else {
+      assert.ok(Object.values(n).every((v) => v === 1) && Object.keys(n).length === cap, `${kind}: one storey each, ${JSON.stringify(n)}`);
+    }
+    assert.ok(got.every((e, i) => i === 0 || e.amount <= got[i - 1].amount), `${kind}: strongest first`);
+  }
+  // the amount is still measured against the largest of the whole model: the upper storeys are dimmer, not rescaled
+  const fresh = plain(ev.events.filter((e) => e.kind === 'new'));
+  assert.equal(fresh[0].amount, 1);
+  assert.ok(Math.max(...fresh.filter((e) => e.dl >= 14).map((e) => e.amount)) < 0.8);
+  // before: the 48 largest of the whole model, none of them above L13
+  const top48 = prev.circuits.slice().sort((a, b) => b.s - a.s).slice(0, 48);
+  assert.equal(top48.filter((c) => c.dl >= 14).length, 0);
+  // rises and falls (a stated basis, ds as sent): larger below L14, and still found above it
+  const stated = (sign) => ({ id: 'd', global_stats: { circuit_delta_basis: 'full_table' },
+    circuits: prev.circuits.map((c, i) => ({ ...c, ds: sign * (c.dl >= 14 ? 0.001 : 0.004) * (1 + (i % 7) / 7) })) });
+  for (const [kind, sign, cap] of [['up', 1, 32], ['down', -1, 16]]) {
+    const got = plain(P.circuitChangeEvents(stated(sign), null).events);
+    assert.ok(got.every((e) => e.kind === kind));
+    assert.equal(got.length, cap);
+    assert.ok(got.some((e) => e.dl >= 14) && got.some((e) => e.dl === 19) === (cap >= 19), `${kind}: ${JSON.stringify(perStorey(got))}`);
+    assert.ok(Object.values(perStorey(got)).every((v) => v <= 2));
+  }
+  // caps that are not exceeded change nothing (the small pair above keeps its order), and opts.caps still applies
+  const sync = plain(P.circuitChangeEvents(moved, prev, { caps: { new: 16, up: 16, down: 0, dropped: 0 } }).events);
+  assert.equal(sync.length, 16);
+  assert.ok(sync.every((e) => e.kind === 'new') && Object.values(perStorey(sync)).every((v) => v === 1));
+  // and the page's flash lights them: nothing of the window is lost on the way
+  const L = loadLoop();
+  L.t.state.index = [{ id: 'prev' }, { id: 'now' }];
+  L.t.state.cacheJson.set('prev', prev);
+  L.t.state.cacheJson.set('now', moved);
+  L.t.noteTimelineRef(prev);
+  L.t.noteTimelineRef(moved);
+  const flash = L.env.fills.at(-1);
+  assert.ok(flash.length <= L.t.MAX_LIGHT_EDGES);
+  assert.deepEqual(Object.keys(perStorey(flash.filter((x) => x.c.kind === 'new'), (x) => x.c.dl)), STOREYS_1_19);
+  runToIdle(L);
 });
