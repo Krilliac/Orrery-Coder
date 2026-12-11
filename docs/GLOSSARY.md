@@ -5,6 +5,8 @@ Plain-language meanings of the technical terms used in [README.md](../README.md)
 gives a one-sentence meaning and, where it helps, an everyday analogy. Analogies are aids to intuition,
 not exact descriptions.
 
+[BRAIN.md](BRAIN.md) compares the model with biological brains and says where each point can be seen in Orrery.
+
 ## How the concepts relate
 
 ```mermaid
