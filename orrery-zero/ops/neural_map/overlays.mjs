@@ -858,7 +858,7 @@ function start(host) {
     if (dashed) g.setLineDash([11, 5.5]);
     ring('rgba(4,8,18,0.95)', 13);     // the outer stroke, about 1 px on screen
     ring('#ffffff', 6.5);
-    const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
+    const t = host.canvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
   };
   const texNever = ringTex(false), texWeak = ringTex(true);
   let markerObjs = [], markerData = [], markerPos = new Float32Array(0), clusters = [];
@@ -873,7 +873,7 @@ function start(host) {
     g.beginPath(); g.roundRect(x - 14, 4, width + 28, cv.height - 8, 12); g.fill(); g.stroke();
     g.textBaseline = 'middle';
     for (const [t, color] of parts) { g.fillStyle = color; g.fillText(t, x, cv.height / 2 + 1); x += g.measureText(t).width; }
-    const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+    const tex = host.canvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
     // drawn over everything (depthTest off): a label that names a cluster must not be cut by the base's own points
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false, sizeAttenuation: false }));
     sp.scale.set(wPx * pxUnit(), hPx * pxUnit(), 1);
@@ -1243,6 +1243,7 @@ function start(host) {
   setInterval(loadRun, 60000);
   loadRun();
   window.addEventListener('resize', () => { renderPanel(); avoidOtherPanels(); });
+  host.repaint = renderPanel;        // after a lost graphics context: the open panel's charts are drawn again
 
   // Automation (screenshots): unused by the page itself.
   window.__orreryOverlays = {
