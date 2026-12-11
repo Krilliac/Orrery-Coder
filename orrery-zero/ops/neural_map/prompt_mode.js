@@ -267,7 +267,180 @@ export function lensLabelCount(windowWidth) {
 /** The gold line shown when the prompt was cut at the token cap; '' when it was not. */
 export function truncationText(meta) {
   if (!meta || !meta.truncated) return '';
-  return `TRUNCATED: the prompt is ${meta.n_tokens_full} tokens; only the first ${meta.n_tokens} ran. Everything shown is for those ${meta.n_tokens}.`;
+  const n = promptLen(meta);
+  return `TRUNCATED: the prompt is ${meta.n_tokens_full} tokens; only the first ${n} ran. Everything shown is for those ${n}.`;
+}
+
+// ---- generated output ---------------------------------------------------------------------------------
+// A run may continue the prompt: meta.tokens then holds prompt_len prompt tokens followed by output_len output
+// tokens, all traced in one forward pass. A server without generation sends neither field: everything is prompt.
+
+/** Number of prompt tokens of a run (all of them when the server sent no prompt_len). */
+export function promptLen(meta) {
+  return meta && Number.isInteger(meta.prompt_len) ? meta.prompt_len : (meta ? meta.n_tokens : 0);
+}
+export function outputLen(meta) {
+  return meta ? meta.n_tokens - promptLen(meta) : 0;
+}
+export function isOutput(meta, i) {
+  return !!meta && i >= promptLen(meta) && i < meta.n_tokens;
+}
+
+export const GEN_LIMITS = { maxNew: 256, maxTemperature: 5, maxSeed: 4294967295, rates: [1, 2, 4, 8] };
+export const GEN_DEFAULTS = { max_new_tokens: 48, temperature: 0, top_p: 1, seed: null, rate: 2 };
+export const GEN_STORE_KEY = 'orrery.prompt.generation.v1';
+export const OUT_OPEN_KEY = 'orrery.prompt.output.open.v1';
+
+/** Whether the Output box is open: as the user left it, open when nothing (readable) is stored. */
+export function loadOutOpen(storage) {
+  try {
+    return storage.getItem(OUT_OPEN_KEY) !== '0';
+  } catch (_) {
+    return true;
+  }
+}
+export function saveOutOpen(storage, open) {
+  try {
+    storage.setItem(OUT_OPEN_KEY, open ? '1' : '0');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** A raw probability for a tooltip or an accessible name. A positive value too small to print is not shown as 0. */
+export function fmtProb(p) {
+  if (!Number.isFinite(p)) return '?';
+  if (p > 0 && p < 5e-7) return '<1e-6';
+  return String(p);
+}
+
+/** '' for a run that used the KV cache; else the visible note that generation took the slow path, and why. */
+export function slowPathText(meta) {
+  const g = meta && meta.generation;
+  if (!g || g.decode !== 'recompute' || !(outputLen(meta) > 0)) return '';
+  return `slow path: no KV cache (${g.decode_reason || 'the server gave no reason'})`;
+}
+
+/** Accessible name of one alternative of a generation step: the token, its id, its probability, whether chosen. */
+export function altLabel(alt) {
+  const samp = alt.p_sampling != null ? `, sampling probability ${alt.p_sampling === 0 ? '0, outside the top-p nucleus' : fmtProb(alt.p_sampling)}` : '';
+  return `${chipText(alt.text)}, token id ${alt.id}, probability ${fmtP(alt.p)}${samp}${alt.chosen ? ', chosen' : ''}`;
+}
+
+/** Generation settings from anything (a control's strings, stored JSON): every field in range, or its default. */
+export function normalizeGen(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const num = (v) => (typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN));
+  const out = { ...GEN_DEFAULTS };
+  const n = num(r.max_new_tokens);
+  if (Number.isFinite(n)) out.max_new_tokens = Math.max(0, Math.min(GEN_LIMITS.maxNew, Math.round(n)));
+  const t = num(r.temperature);
+  if (Number.isFinite(t)) out.temperature = Math.max(0, Math.min(GEN_LIMITS.maxTemperature, Math.round(t * 100) / 100));
+  const p = num(r.top_p);
+  if (Number.isFinite(p)) out.top_p = Math.max(0.01, Math.min(1, Math.round(p * 100) / 100));
+  const s = num(r.seed);
+  if (Number.isFinite(s)) out.seed = Math.max(0, Math.min(GEN_LIMITS.maxSeed, Math.round(s)));
+  const rate = num(r.rate);
+  if (GEN_LIMITS.rates.includes(rate)) out.rate = rate;
+  return out;
+}
+
+/** Stored settings, or the defaults when there is no storage, nothing stored or something unreadable. */
+export function loadGen(storage) {
+  try {
+    return normalizeGen(JSON.parse(storage.getItem(GEN_STORE_KEY) || 'null'));
+  } catch (_) {
+    return { ...GEN_DEFAULTS };
+  }
+}
+export function saveGen(storage, gen) {
+  try {
+    storage.setItem(GEN_STORE_KEY, JSON.stringify(normalizeGen(gen)));
+    return true;
+  } catch (_) {
+    return false;       // private mode, a full quota or no storage: the settings still apply to this page
+  }
+}
+
+/** The generation fields of a run request. A greedy run sends no top-p or seed: the server would not use them. */
+export function genRequest(gen) {
+  const g = normalizeGen(gen);
+  const body = { max_new_tokens: g.max_new_tokens, temperature: g.temperature };
+  if (g.temperature > 0) {
+    body.top_p = g.top_p;
+    if (g.seed != null) body.seed = g.seed;
+  }
+  return body;
+}
+
+/** One line for the sampling disclosure. */
+export function samplingText(gen) {
+  const g = normalizeGen(gen);
+  if (!(g.temperature > 0)) return 'Sampling: greedy (temperature 0)';
+  return `Sampling: T=${g.temperature} · top-p=${g.top_p} · seed ${g.seed == null ? 'random' : g.seed}`;
+}
+
+/** Who produced the output and how: the label every output display carries. */
+export function outputLabel(meta) {
+  const g = (meta && meta.generation) || {};
+  const name = (meta && meta.checkpoint && meta.checkpoint.name) || 'the checkpoint';
+  if (g.mode === 'sampled') return `generated by ${name}, sampled, T=${g.temperature}, top-p=${g.top_p}, seed=${g.seed}`;
+  return `generated by ${name}, greedy`;
+}
+
+/** Why generation ended, or '' when the run generated nothing because nothing was asked for. */
+export function stopText(meta) {
+  if (!meta) return '';
+  const g = meta.generation || {};
+  switch (meta.stop_reason) {
+    case 'eos': return 'stopped at the end-of-sequence token';
+    case 'file_sep': return `stopped at ${(meta.mask && meta.mask.doc_start_token) || '<|file_sep|>'} (document boundary)`;
+    case 'max_new_tokens': return `stopped at the cap of ${g.max_new_tokens} output tokens`;
+    case 'window': return outputLen(meta) > 0
+      ? `stopped at the token window (${meta.n_tokens} tokens: prompt + output)`
+      : 'the prompt already fills the token window';
+    default: return '';
+  }
+}
+
+/** The sentence shown for a selected output token: how it was chosen and from which position's output. */
+export function chosenText(tok, generation) {
+  const g = tok && tok.gen;
+  if (!g) return '';
+  const head = `Output token ${tok.i} “${clip(chipText(tok.shown), 20)}” (id ${tok.id}): chosen with p = ${fmtP(g.p)}`;
+  const from = ` from the model's output at token ${g.from_pos}.`;
+  if (g.mode !== 'sampled') return `${head} (greedy: the most likely token)${from}`;
+  const s = generation || {};
+  return `${head} in the model's distribution (rank ${g.rank + 1}), ${fmtP(g.p_sampling)} in the one sampled from (T=${s.temperature}, top-p=${s.top_p}, seed=${s.seed})${from}`;
+}
+
+/**
+ * The positions "Play output" visits, in order: from the token after the selected one when the selection is inside
+ * the output and not at its end, else from the first output token; always up to the last output token. Finite.
+ */
+export function playSteps(meta, pos) {
+  const P = promptLen(meta), T = meta ? meta.n_tokens : 0;
+  if (!(T > P)) return [];
+  const from = pos >= P && pos < T - 1 ? pos + 1 : P;
+  const out = [];
+  for (let i = from; i < T; i++) out.push(i);
+  return out;
+}
+
+/** Milliseconds between two Play steps at `rate` tokens per second. */
+export function playDelayMs(rate) {
+  const r = Number(rate);
+  return Math.round(1000 / (Number.isFinite(r) && r > 0 ? Math.min(100, r) : GEN_DEFAULTS.rate));
+}
+
+/** What the server says a run in flight is doing (/api/prompt/status "progress"), for the status line. */
+export function progressText(progress) {
+  if (!progress || typeof progress !== 'object') return '';
+  if (progress.phase === 'load') return ' · loading the model';
+  if (progress.phase === 'generate') return ` · generating: ${progress.generated} of ${progress.max_new_tokens} tokens`;
+  if (progress.phase === 'trace') return progress.generated > 0 ? ` · ${progress.generated} tokens generated, tracing prompt + output` : ' · tracing the prompt';
+  return '';
 }
 
 // Attention-matrix colours that are not weights. "future" is a neutral grey, clearly apart from the weight ramp's
@@ -304,6 +477,12 @@ export const SAMPLE_PROMPTS = {
 export function timingText(meta) {
   const t = meta.timing;
   const load = t.load_s > 0 ? `, model load ${t.load_s.toFixed(1)} s` : ', model already in memory';
+  const O = outputLen(meta);
+  if (O > 0) {
+    const rate = Number.isFinite(t.tokens_per_s) ? ` (${t.tokens_per_s >= 10 ? t.tokens_per_s.toFixed(0) : t.tokens_per_s.toFixed(1)} tokens/s)` : '';
+    const slow = slowPathText(meta);
+    return `${promptLen(meta)} prompt + ${O} output tokens · generate ${t.generate_s.toFixed(2)} s${rate}${slow ? ` · ${slow}` : ''} · forward ${t.forward_s.toFixed(2)} s · lens ${t.lens_s.toFixed(2)} s · total ${t.total_s.toFixed(1)} s${load} · ${t.device}, ${t.threads} threads, ${t.precision}`;
+  }
   return `${meta.n_tokens} tokens · forward ${t.forward_s.toFixed(2)} s · lens ${t.lens_s.toFixed(2)} s · total ${t.total_s.toFixed(1)} s${load} · ${t.device}, ${t.threads} threads, ${t.precision}`;
 }
 
@@ -311,6 +490,14 @@ export function timingText(meta) {
 export function validateRun(meta, arch) {
   if (!meta || typeof meta !== 'object' || typeof meta.run_id !== 'string') return 'no run id';
   if (!Array.isArray(meta.tokens) || meta.tokens.length !== meta.n_tokens || meta.n_tokens < 1) return 'token list does not match n_tokens';
+  if (meta.prompt_len !== undefined || meta.output_len !== undefined) {
+    const P = meta.prompt_len, O = meta.output_len;
+    if (!Number.isInteger(P) || !Number.isInteger(O) || P < 1 || O < 0 || P + O !== meta.n_tokens) return 'prompt and output lengths do not add up to n_tokens';
+    for (let i = P; i < meta.n_tokens; i++) {
+      const g = meta.tokens[i].gen;
+      if (!g || g.from_pos !== i - 1 || !Array.isArray(g.top)) return `output token ${i} does not say which step chose it`;
+    }
+  }
   const s = meta.shapes || {};
   if (s.layers !== arch.layers || s.intermediate !== arch.intermediate || s.q_heads !== arch.qHeads) {
     return `this checkpoint is ${s.layers} layers × ${s.q_heads} heads × ${s.intermediate} neurons; the tower draws ${arch.layers} × ${arch.qHeads} × ${arch.intermediate}`;
@@ -369,6 +556,31 @@ const CSS = `
   .pm-doc .pm-warn { font-weight: 700; }
   .pm-tok { font-family: var(--mono); font-size: 10.5px; line-height: 1.5; padding: 0 4px; min-width: 14px; border-radius: 8px; border: 1px solid rgba(120, 170, 255, 0.22); background: rgba(22, 32, 60, 0.9); color: var(--text); cursor: pointer; white-space: pre; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-variant-ligatures: none; }
   .pm-tok.sep { border-color: rgba(240, 107, 255, 0.7); color: var(--magenta); }
+  .pm-tok.out { border: 1px dashed rgba(255, 198, 107, 0.75); background: rgba(58, 42, 14, 0.92); }      /* generated, not typed */
+  .pm-out-div { flex-basis: 100%; font-family: var(--mono); font-size: 9.5px; color: var(--gold); letter-spacing: 0.04em; border-top: 1px dashed rgba(255, 198, 107, 0.6); margin-top: 3px; padding: 4px 1px 0; }
+  .pm-stop { font-family: var(--mono); font-size: 9.5px; color: var(--gold); align-self: center; padding: 0 4px; white-space: nowrap; }
+  .pm-gen input[type="number"] { width: 62px; background: rgba(14, 22, 44, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 3px 5px; font-family: var(--mono); font-size: 10.5px; }
+  .pm-gen input[type="number"][disabled] { opacity: 0.45; }
+  .pm-gen input[type="range"] { flex: 1; min-width: 80px; accent-color: var(--gold); }
+  .pm-gen input:focus-visible, #pm-play-rate:focus-visible, #pm-out-text:focus-visible, #pm-chosen button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
+  #pm-gen-seed { width: 96px !important; }
+  #pm-sampling .pm-row { margin: 5px 0 4px; }
+  #pm-output, #pm-chosen { border: 1px dashed rgba(255, 198, 107, 0.45); border-radius: 8px; padding: 5px 8px; }
+  #pm-chosen { display: flex; flex-direction: column; gap: 4px; }
+  #pm-output > :not(summary) { margin-top: 5px; }
+  #pm-output > summary { color: var(--gold); font-weight: 700; letter-spacing: 0.04em; }
+  #pm-tokens .pm-seg { margin-top: 6px; }
+  #pm-tokens > .pm-row { margin-bottom: 4px; min-height: 24px; }
+  #pm-play-row { flex-wrap: nowrap; }      /* the lens tabs ride with the strip: both stay in view while the panel scrolls */
+  .pm-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  #pm-out-text { margin: 0; max-height: 104px; overflow: auto; background: rgba(4, 8, 20, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 7px; font-family: var(--mono); font-size: 11px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; tab-size: 4; font-variant-ligatures: none; }
+  #pm-play-rate { background: rgba(14, 22, 44, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 3px 4px; font-size: 10px; }
+  #pm-play[aria-pressed="true"] { border-color: var(--gold); color: var(--gold); }
+  #pm-play[disabled], #pm-out-copy[disabled] { opacity: 0.5; cursor: not-allowed; }
+  #pm-chosen .alts { display: flex; flex-wrap: wrap; gap: 2px 3px; font-family: var(--mono); font-size: 10px; }
+  #pm-chosen .chip { white-space: pre; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: rgba(120, 170, 255, 0.10); border-radius: 8px; padding: 0 5px; }
+  #pm-chosen .chip.ans { color: var(--gold); font-weight: 700; box-shadow: inset 0 0 0 1px rgba(255, 198, 107, 0.7); }
+  #pm-chosen .chip small { font-size: 9.5px; }
   .pm-tok[aria-pressed="true"] { outline: 2px solid var(--gold); outline-offset: 0; color: #fff; }
   .pm-tok.blocked, .pm-hatch-doc { background: repeating-linear-gradient(135deg, rgba(240, 107, 255, 0.24) 0 3px, rgba(8, 12, 26, 0.9) 3px 6px); }
   .pm-tok.future, .pm-hatch-future { background: repeating-linear-gradient(135deg, rgba(150, 160, 185, 0.26) 0 3px, rgba(8, 12, 26, 0.9) 3px 6px); }
@@ -403,7 +615,7 @@ const CSS = `
   #pm-share .bar i { display: block; height: 100%; background: var(--gold); }
   @media (max-width: 1180px) { #pm-panel { width: 320px; } }
   /* a short window (1366 x 768 and the like): tighter rows and a 3-row strip, so the detail pane starts above the fold */
-  @media (max-height: 800px) { #pm-panel .dock-body { gap: 6px; } #pm-strip { max-height: 70px; } }
+  @media (max-height: 800px) { #pm-panel .dock-body { gap: 6px; } #pm-strip { max-height: 70px; } #pm-out-text { max-height: 72px; } }
 `;
 
 function el(tag, props = {}, ...kids) {
@@ -454,7 +666,12 @@ export function boot(host) {
     peakScale: 1,            // colour scale of the "Max over prompt" scope: 99.9th percentile of the per-neuron peaks
     labelCount: lensLabelCount(window.innerWidth),
     statusTimer: 0,
+    gen: null,               // generation settings of the next run (output length, sampling, play rate); set below
+    play: null,              // "Play output" in progress: { timer, i, done }; null when idle
   };
+  // Settings survive a reload. No storage (private mode, a sandboxed frame) means defaults and nothing kept.
+  const storage = (() => { try { return window.localStorage || null; } catch (_) { return null; } })();
+  pm.gen = loadGen(storage);
 
   document.head.append(el('style', { text: CSS }));
 
@@ -748,7 +965,44 @@ export function boot(host) {
   const statusEl = el('div', { id: 'pm-status', role: 'status', 'aria-live': 'polite' });
   const truncEl = el('div', { id: 'pm-trunc', class: 'pm-note pm-warn', role: 'status' });
   const limitsEl = el('div', { class: 'pm-note' });
-  const stripEl = el('div', { id: 'pm-strip', role: 'group', 'aria-label': 'Prompt tokens. Arrow keys move between tokens.' });
+  const stripEl = el('div', { id: 'pm-strip', role: 'group', 'aria-label': 'Prompt and output tokens. Arrow keys move between tokens.' });
+  // Generation settings of the next run: output length, and (folded) how tokens are picked.
+  const genN = el('input', { id: 'pm-gen-n', type: 'range', min: '0', max: String(GEN_LIMITS.maxNew), step: '1', 'aria-label': `Output tokens to generate, 0 to ${GEN_LIMITS.maxNew}; 0 generates nothing` });
+  const genNum = el('input', { id: 'pm-gen-n-num', type: 'number', min: '0', max: String(GEN_LIMITS.maxNew), step: '1', 'aria-label': 'Output tokens to generate' });
+  const genT = el('input', { id: 'pm-gen-t', type: 'number', min: '0', max: String(GEN_LIMITS.maxTemperature), step: '0.05', title: '0 = greedy: always the most likely token' });
+  const genP = el('input', { id: 'pm-gen-p', type: 'number', min: '0.01', max: '1', step: '0.01', title: 'Nucleus sampling: draw only from the most likely tokens whose probabilities add up to this' });
+  const genSeed = el('input', { id: 'pm-gen-seed', type: 'number', min: '0', max: String(GEN_LIMITS.maxSeed), step: '1', placeholder: 'random', title: 'The same seed gives the same output. Empty: the server draws one and the run reports it' });
+  const samplingSum = el('summary', {});
+  const samplingNote = el('div', { class: 'pm-note' });
+  const samplingFold = el('details', { id: 'pm-sampling', class: 'pm-gen' }, samplingSum,
+    el('div', { class: 'pm-row' },
+      el('label', { for: 'pm-gen-t', text: 'Temperature' }), genT,
+      el('label', { for: 'pm-gen-p', text: 'Top-p' }), genP,
+      el('label', { for: 'pm-gen-seed', text: 'Seed' }), genSeed),
+    samplingNote);
+  const genRow = el('div', { class: 'pm-row pm-gen' }, el('label', { for: 'pm-gen-n', text: 'Output tokens' }), genN, genNum);
+  // The output of the run on show: its text, who produced it and how, and the finite Play.
+  const outText = el('pre', { id: 'pm-out-text', tabindex: '0', 'aria-label': 'Generated output, as plain text' });
+  const btnPlay = el('button', { class: 'btn', id: 'pm-play', style: 'padding:3px 10px;font-size:10px;', 'aria-pressed': 'false', text: '▶ Play output', title: 'Step through the output tokens once, then stop', onclick: () => { if (pm.play) stopPlay(); else playOutput(); } });
+  const selRate = el('select', { id: 'pm-play-rate', 'aria-label': 'Play rate' });
+  for (const r of GEN_LIMITS.rates) selRate.append(el('option', { value: String(r), text: `${r} token${r === 1 ? '' : 's'}/s` }));
+  const btnCopy = el('button', { class: 'btn', id: 'pm-out-copy', style: 'padding:3px 10px;font-size:10px;', text: 'Copy', title: 'Copy the output text', onclick: () => copyOutput() });
+  // What "output" means here is read once: it folds to its summary line; a failed check or the slow path opens it.
+  const outNote = el('div', { id: 'pm-out-note', class: 'pm-note' });
+  const outSum = el('summary', {});
+  const outFold = el('details', { id: 'pm-out-about' }, outSum, outNote);
+  // The box itself folds too, and stays as the user left it (localStorage). Who generated the text and why it
+  // stopped is said once, on the strip's "output" line and at its end, not again here.
+  const outHead = el('summary', { id: 'pm-out-head', text: 'Output' });
+  const outBlock = el('details', { id: 'pm-output', style: 'display:none;' }, outHead, outText,
+    el('div', { class: 'pm-row' }, btnCopy), outFold);
+  outBlock.open = loadOutOpen(storage);
+  outBlock.addEventListener('toggle', () => saveOutOpen(storage, !!outBlock.open));
+  const playRow = el('div', { id: 'pm-play-row', class: 'pm-row', style: 'display:none;' }, btnPlay, selRate);      // lives in the sticky tokens head
+  // Screen readers: the "chosen" box is rebuilt at every step, so it is not a live region. This one is, and it is
+  // written only for a selection the user made and once when a play ends.
+  const liveEl = el('div', { id: 'pm-live', class: 'pm-sr', role: 'status', 'aria-live': 'polite' });
+  const chosenEl = el('div', { id: 'pm-chosen', style: 'display:none;' });
   const stripCap = el('div', { class: 'pm-note' });
   const hatchKey = el('div', { class: 'pm-key', style: 'display:none;' },
     el('span', {}, el('i', { class: 'pm-hatch-doc' }), 'masked: other document'),
@@ -757,9 +1011,9 @@ export function boot(host) {
   // Two paragraphs that are read once: after a run they fold to their summary line, so the detail pane fits a
   // 1366 x 768 window. A warning always opens its paragraph.
   const limitsSum = el('summary', { text: 'Server and limits' });
-  const limitsFold = el('details', { open: true }, limitsSum, limitsEl);
+  const limitsFold = el('details', { id: 'pm-limits-fold', open: true }, limitsSum, limitsEl);
   const maskSum = el('summary', {});
-  const maskFold = el('details', { style: 'display:none;' }, maskSum, maskEl);
+  const maskFold = el('details', { id: 'pm-mask-fold', style: 'display:none;' }, maskSum, maskEl);
   const geoEl = el('div', { class: 'pm-note' });
   const detailEl = el('div', { id: 'pm-detail', style: 'display:flex;flex-direction:column;gap:8px;' });
   const scopeSeg = el('div', { class: 'pm-seg', role: 'group', 'aria-label': 'Activation scope' });
@@ -789,11 +1043,15 @@ export function boot(host) {
     el('div', { class: 'dock-body' },
       el('div', { class: 'pm-row' }, el('label', { for: 'pm-ckpt', text: 'Checkpoint' }), selCkpt),
       txt, hintEl,
+      genRow, samplingFold,
       el('div', { class: 'pm-row', style: 'justify-content:space-between;' }, sampleRow, btnRun),
       statusEl, truncEl, limitsFold,
-      el('div', { id: 'pm-tokens' }, el('div', { class: 'sec-title' }, el('span', { text: 'Tokens' })), stripEl),
+      // Sticky: the strip, Play and the lens tabs stay in view while the rest of the panel scrolls under them.
+      el('div', { id: 'pm-tokens' },
+        el('div', { class: 'pm-row', style: 'justify-content:space-between;flex-wrap:nowrap;' }, el('div', { class: 'sec-title', style: 'margin:0;' }, el('span', { text: 'Tokens' })), playRow),
+        stripEl, tabSeg),
       el('div', {}, stripCap, hatchKey, maskFold),
-      tabSeg,
+      chosenEl, outBlock, liveEl,
       scopeBlock,
       detailEl,
       geoEl));
@@ -832,6 +1090,41 @@ export function boot(host) {
   });
   txt.addEventListener('input', () => { tabReleases = false; });
   txt.addEventListener('blur', () => { tabReleases = false; });
+
+  // Generation controls. A change is normalised, stored and shown at once; it applies to the next run only.
+  function syncGenControls() {
+    const g = pm.gen;
+    genN.value = String(g.max_new_tokens);
+    genNum.value = String(g.max_new_tokens);
+    genT.value = String(g.temperature);
+    genP.value = String(g.top_p);
+    genSeed.value = g.seed == null ? '' : String(g.seed);
+    selRate.value = String(g.rate);
+    samplingSum.textContent = samplingText(g);
+    const greedy = !(g.temperature > 0);
+    genP.disabled = greedy;
+    genSeed.disabled = greedy;
+    samplingNote.textContent = greedy
+      ? 'Temperature 0 is greedy: each step takes the most likely token, so the same prompt always gives the same output. Top-p and seed apply only above 0.'
+      : 'Each step draws from the model\'s distribution at this temperature, cut to the top-p nucleus. The same seed reproduces the output; with no seed the server draws one and the run reports it.';
+  }
+  function setGen(patch) {
+    pm.gen = normalizeGen({ ...pm.gen, ...patch });
+    saveGen(storage, pm.gen);
+    syncGenControls();
+  }
+  genN.addEventListener('input', () => setGen({ max_new_tokens: genN.value }));
+  genNum.addEventListener('change', () => setGen({ max_new_tokens: genNum.value }));
+  genT.addEventListener('change', () => setGen({ temperature: genT.value }));
+  genP.addEventListener('change', () => setGen({ top_p: genP.value }));
+  genSeed.addEventListener('change', () => setGen({ seed: genSeed.value === '' ? null : genSeed.value }));
+  selRate.addEventListener('change', () => setGen({ rate: selRate.value }));
+  // keys typed into these controls are theirs: they must not reach the page's shortcuts
+  [genN, genNum, genT, genP, genSeed, selRate].forEach((c) => c.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }
+    e.stopPropagation();
+  }));
+  syncGenControls();
 
   // 1 / 2 / 3 switch the lens from anywhere except a text field or a select
   window.addEventListener('keydown', (e) => {
@@ -951,16 +1244,28 @@ export function boot(host) {
     const text = txt.value;
     if (!text) { setStatus('Type a prompt first.', true); txt.focus(); return; }
     if (!selCkpt.value) { setStatus('No checkpoint to run.', true); return; }
+    stopPlay();
     pm.busy = true;
     syncRunButton();
+    syncPlay();
     const t0 = performance.now();
     const loaded = pm.status && pm.status.loaded && pm.status.loaded.name === selCkpt.value;
     const expect = loaded ? 'usually 0.2–4 s' : 'loading the model first, about 7–10 s, then 0.2–4 s';
-    const tick = () => setStatus(`Running on the CPU (${expect})… ${((performance.now() - t0) / 1000).toFixed(0)} s`);
+    const gen = genRequest(pm.gen);
+    const plus = gen.max_new_tokens > 0 ? ` + up to ${gen.max_new_tokens} output tokens` : '';
+    // Generation runs on the server; the page only reports it. While the run is in flight the status route says
+    // how far it is (one small read per second, never more than one at a time). Nothing here touches the scene.
+    let progress = null, polling = false;
+    const poll = () => {
+      if (polling) return;
+      polling = true;
+      getJson('/api/prompt/status').then((st) => { progress = st ? st.progress : null; }, () => {}).then(() => { polling = false; });
+    };
+    const tick = () => setStatus(`Running on the CPU (${expect})${plus}… ${((performance.now() - t0) / 1000).toFixed(0)} s${progressText(progress)}`);
     tick();
-    const timer = setInterval(tick, 1000);
+    const timer = setInterval(() => { poll(); tick(); }, 1000);
     try {
-      const meta = await postRun({ checkpoint: selCkpt.value, text });
+      const meta = await postRun({ checkpoint: selCkpt.value, text, ...gen });
       const bad = validateRun(meta, ARCH);
       if (bad) throw new Error(`the run cannot be drawn: ${bad}`);
       pm.meta = meta;
@@ -973,6 +1278,7 @@ export function boot(host) {
       txt.classList.add('collapsed');
       renderStrip();
       renderMask();
+      renderOutput();
       updateGeometryNote();
       limitsFold.open = false;
       await selectToken(pm.pos, pm.on);          // focus goes to the selected chip: the arrows step from there
@@ -984,6 +1290,7 @@ export function boot(host) {
       clearInterval(timer);
       pm.busy = false;
       syncRunButton();
+      syncPlay();
       loadStatus();
     }
   }
@@ -1010,6 +1317,7 @@ export function boot(host) {
 
   // The server keeps one run. When another tab replaced it nothing shown here is current any more: drop it all.
   function staleRun() {
+    stopPlay();
     pm.seq++;
     pm.meta = null; pm.info = null; pm.attn = null; pm.acts = null; pm.actsKey = ''; pm.headMatrix = null; pm.pos = 0;
     pm.pending = null;
@@ -1020,14 +1328,18 @@ export function boot(host) {
     truncEl.textContent = '';
     renderStrip();
     renderMask();
+    renderOutput();
     updateGeometryNote();
     refresh();
     setStatus('This run was replaced on the server. Run again.', true, 'stale');
     btnRun.focus();
   }
 
-  async function selectToken(pos, focus = true) {
-    if (!pm.meta) return;
+  // fromPlay: the call is a step of "Play output". Any other selection (a click, a key, the matrix) ends the play.
+  // Resolves true when the token's data arrived and is on screen, false when the read failed or was superseded.
+  async function selectToken(pos, focus = true, fromPlay = false) {
+    if (!fromPlay) stopPlay();
+    if (!pm.meta) return false;
     const T = pm.meta.n_tokens, at = Math.max(0, Math.min(T - 1, pos));
     const seq = ++pm.seq, run = pm.meta.run_id, scope = pm.scope;
     pm.pending = at;                                    // the highlight moves now; pm.pos only with the data
@@ -1037,9 +1349,9 @@ export function boot(host) {
         getJson(`/api/prompt/token?run=${run}&pos=${at}`),
         getHalf(`/api/prompt/attn?run=${run}&pos=${at}`, L * H * T),
       ]);
-      if (seq !== pm.seq) return;                       // a newer selection superseded this one
+      if (seq !== pm.seq) return false;                 // a newer selection superseded this one
       const acts = await fetchActs(scope, at);
-      if (seq !== pm.seq) return;
+      if (seq !== pm.seq) return false;
       pm.pos = at;                                      // committed together: the panel never mixes two tokens
       pm.pending = null;
       pm.info = info;
@@ -1048,16 +1360,23 @@ export function boot(host) {
       clearError('read');
       rebuildLensSprites();
       refresh();
+      if (!fromPlay) announceChosen();
+      return true;
     } catch (err) {
-      if (seq !== pm.seq) return;
+      if (seq !== pm.seq) return false;
       const d = describeError(err);
-      if (d.status === 410) { staleRun(); return; }
+      if (d.status === 410) { staleRun(); return false; }
       pm.pending = null;                                 // pm.pos never moved: the screen still belongs to it
       markStrip(focus);
       refresh();
       setStatus(`Could not read token ${at}: ${d.text}. `
         + (pm.info ? `Still showing token ${pm.pos}.` : 'No token is shown yet: pick one to try again.'), true, 'read');
+      return false;
     }
+  }
+  function announceChosen(prefix = '') {
+    const tok = pm.meta ? pm.meta.tokens[pm.pos] : null;
+    liveEl.textContent = tok && tok.gen ? prefix + chosenText(tok, pm.meta.generation) : prefix;
   }
 
   const PEAK_SIZE = 0.8, PEAK_ALPHA = 0.6;
@@ -1095,20 +1414,145 @@ export function boot(host) {
     const meta = pm.meta;
     if (!meta) { stripCap.textContent = 'No run yet: the token strip appears after Run.'; hatchKey.style.display = 'none'; return; }
     let doc = -1;
+    const P = promptLen(meta), O = outputLen(meta);
     for (const t of meta.tokens) {
+      // the prompt ends here: everything after this line was generated, and is drawn differently
+      if (t.i === P && O > 0) stripEl.append(el('div', { class: 'pm-out-div', text: `output ▸ ${O} token${O === 1 ? '' : 's'} ${outputLabel(meta)}` }));
       if (t.doc !== doc) {
         doc = t.doc;
         const d = meta.docs.find((x) => x.doc === doc);
         const head = el('div', { class: 'pm-doc' });
-        if (meta.truncated && d.start === 0) head.append(el('span', { class: 'pm-warn', text: `TRUNCATED to ${meta.n_tokens} of ${meta.n_tokens_full} tokens · ` }));
+        if (meta.truncated && d.start === 0) head.append(el('span', { class: 'pm-warn', text: `TRUNCATED to ${P} of ${meta.n_tokens_full} tokens · ` }));
         head.append(`document ${doc} · tokens ${d.start}–${d.end} · RoPE positions ${d.pos_first}–${d.pos_last}`);
         stripEl.append(head);
       }
       stripEl.append(el('button', {
-        class: `pm-tok${t.doc_start ? ' sep' : ''}`, 'data-i': t.i, tabindex: '-1', 'aria-pressed': 'false',
+        class: `pm-tok${t.doc_start ? ' sep' : ''}${t.i >= P ? ' out' : ''}`, 'data-i': t.i, tabindex: '-1', 'aria-pressed': 'false',
         text: chipText(t.shown), onclick: () => selectToken(t.i),
       }));
     }
+    const stop = stopText(meta);
+    if (stop) stripEl.append(el('span', { class: 'pm-stop', text: `■ ${O > 0 ? stop : `no output: ${stop}`}` }));
+  }
+
+  // The Output box: the continuation as plain text, labelled with the checkpoint and how tokens were picked.
+  function renderOutput() {
+    const meta = pm.meta;
+    const O = outputLen(meta);
+    outBlock.style.display = O > 0 ? '' : 'none';
+    playRow.style.display = O > 0 ? '' : 'none';
+    if (!(O > 0)) { outText.textContent = ''; outNote.textContent = ''; outHead.textContent = 'Output'; liveEl.textContent = ''; syncPlay(); return; }
+    outHead.textContent = `Output as text · ${O} token${O === 1 ? '' : 's'}`;
+    outText.textContent = meta.output ? String(meta.output.text) : '';
+    const g = meta.generation || {};
+    const check = g.trace_check || null;
+    const warn = !!(check && !check.top1_match);
+    const slow = slowPathText(meta);
+    outNote.className = warn ? 'pm-note pm-warn' : 'pm-note';
+    outSum.className = warn || slow ? 'pm-warn' : '';
+    outSum.textContent = warn ? 'WARNING: generation and the measured pass disagree'
+      : slow ? `Generated on the ${slow}`
+        : `Generated, then measured in one pass${check ? ' · checked' : ''}`;
+    outFold.open = warn || !!slow;
+    outNote.textContent = 'Output tokens are generated, not typed. Each one was chosen from the model\'s output at the token before it. '
+      + 'Activations, attention and logit lens at output tokens are measured like the prompt\'s: one forward pass over prompt + output, run after generation. '
+      + (meta.output && meta.output.stop_token_included ? 'The text leaves out the stop token; the strip shows it. ' : '')
+      + (slow ? `This run took the ${slow}: every step recomputed the whole forward pass instead of one token. The output is the same; it only took longer. ` : '')
+      + (check ? (check.top1_match
+        ? `Checked: at every step that pass gives the same top token as generation did (largest probability difference ${check.max_abs_dp.toFixed(6)}).`
+        : `WARNING: at some step that pass and generation disagree on the top token (largest probability difference ${check.max_abs_dp.toFixed(6)}); the logit lens at the token before an output token may not show the distribution it was chosen from.`) : '');
+    syncPlay();
+  }
+
+  function syncPlay() {
+    const can = !!pm.meta && outputLen(pm.meta) > 0;
+    btnPlay.disabled = !can || pm.busy;
+    btnPlay.textContent = pm.play ? '■ Stop' : '▶ Play output';
+    btnPlay.setAttribute('aria-pressed', pm.play ? 'true' : 'false');
+  }
+
+  // "Play output": one pass over the output tokens, a step every 1 / rate seconds, then nothing. Each step is an
+  // ordinary token selection, which asks the page for the frames it needs; between steps and after the last one
+  // no frame is pending, and after the last one no timer either. Returns a promise that settles when the play
+  // ends (true = it reached the last output token).
+  function stopPlay(finished = false) {
+    const play = pm.play;
+    if (!play) return;
+    clearTimeout(play.timer);
+    pm.play = null;
+    syncPlay();
+    announceChosen(finished ? 'Play finished. ' : 'Play stopped. ');      // one announcement for the whole play
+    play.done(finished);
+  }
+  function playOutput(rate) {
+    stopPlay();
+    if (!pm.meta || pm.busy) return Promise.resolve(false);
+    const steps = playSteps(pm.meta, pm.pending ?? pm.pos);
+    if (!steps.length) return Promise.resolve(false);
+    const delay = playDelayMs(rate ?? pm.gen.rate);
+    return new Promise((resolve) => {
+      const play = { timer: 0, i: 0, done: resolve };
+      pm.play = play;
+      syncPlay();
+      const step = async () => {
+        play.timer = 0;
+        if (pm.play !== play) return;
+        const at = steps[play.i++];
+        const shown = await selectToken(at, false, true);
+        if (pm.play !== play) return;                     // stopped while the token was being read
+        // The read failed: the status line says why. (Not "pm.pos !== at": when the token to play is the one
+        // already selected, a failed read leaves pm.pos equal to it.)
+        if (!shown) { stopPlay(false); return; }
+        if (play.i >= steps.length) { stopPlay(true); return; }
+        play.timer = setTimeout(step, delay);
+      };
+      step();
+    });
+  }
+
+  async function copyOutput() {
+    const text = pm.meta && pm.meta.output ? String(pm.meta.output.text) : '';
+    const board = typeof navigator !== 'undefined' && navigator ? navigator.clipboard : null;
+    try {
+      if (!board || !board.writeText) throw new Error('no clipboard access');
+      await board.writeText(text);
+      btnCopy.textContent = 'Copied';
+    } catch (_) {
+      btnCopy.textContent = 'Copy failed: select the text';
+      outText.focus();
+    }
+    const t = setTimeout(() => { btnCopy.textContent = 'Copy'; }, 1500);
+    if (t && t.unref) t.unref();
+  }
+
+  // The selected token, when it is an output token: how it was chosen, and the top alternatives of that step.
+  function renderChosen() {
+    const meta = pm.meta;
+    const tok = meta ? meta.tokens[pm.pos] : null;
+    chosenEl.replaceChildren();
+    if (!tok || !tok.gen || !isOutput(meta, pm.pos)) { chosenEl.style.display = 'none'; return; }
+    chosenEl.style.display = '';
+    const g = tok.gen;
+    // a list, so that each chip has an accessible name: the token, its id and its probability (not only a tooltip)
+    const alts = el('div', { class: 'alts', role: 'list', 'aria-label': `Top ${g.top.length} tokens of the step that produced this token` });
+    const sampTitle = (v) => (v != null ? ` · sampling p = ${fmtProb(v)}${v === 0 ? ' (outside the top-p nucleus)' : ''}` : '');
+    for (const a of g.top) {
+      alts.append(el('span', { class: `chip${a.chosen ? ' ans' : ''}`, role: 'listitem', 'aria-label': altLabel(a),
+        title: `token id ${a.id} · p = ${fmtProb(a.p)}${sampTitle(a.p_sampling)}${a.chosen ? ' · chosen' : ''}` },
+      chipText(clip(a.text, 14)), ' ', el('small', { text: fmtP(a.p) })));
+    }
+    if (!g.top.some((a) => a.chosen)) {
+      alts.append(el('span', { class: 'chip ans', role: 'listitem',
+        'aria-label': `${altLabel({ id: tok.id, text: tok.shown, p: g.p, p_sampling: g.p_sampling, chosen: true })}, rank ${g.rank + 1}, outside the top ${g.top.length}`,
+        title: `token id ${tok.id} · p = ${fmtProb(g.p)}${sampTitle(g.p_sampling)} · chosen, outside the top ${g.top.length}` },
+      `… rank ${g.rank + 1}: `, chipText(clip(tok.shown, 14)), ' ', el('small', { text: fmtP(g.p) })));
+    }
+    chosenEl.append(
+      el('div', { class: 'pm-note' }, el('b', { text: chosenText(tok, meta.generation) })),
+      el('div', { class: 'pm-row', style: 'gap:3px 6px;' }, el('span', { class: 'pm-note', text: `Top ${g.top.length} of that step (gold = chosen):` }), alts),
+      el('div', { class: 'pm-row' },
+        el('button', { class: 'btn', style: 'padding:2px 8px;font-size:10px;', text: `Show token ${g.from_pos} in the logit lens`, title: 'The step that produced this token: the logit lens of the token before it', onclick: () => { setLens('lens'); selectToken(g.from_pos); } }),
+        el('span', { class: 'pm-note', text: `Lenses below: token ${pm.pos} itself.` })));
   }
   stripEl.addEventListener('keydown', (e) => {
     if (!pm.meta) return;
@@ -1155,6 +1599,7 @@ export function boot(host) {
       b.style.background = '';
       b.style.color = '';
       let title = `token ${j} · id ${t.id} · document ${t.doc} · RoPE position ${t.pos}${t.doc_start ? ' · document start' : ''}`;
+      if (t.gen) title += `\noutput · ${outputLabel(meta)} · chosen with p = ${fmtP(t.gen.p)} from the output at token ${t.gen.from_pos}`;
       if (showAttn) {
         const why = blockReason(meta.tokens, q, j);
         if (why === 'other document') { b.classList.add('blocked'); title += `\nmasked for token ${q}: other document`; }
@@ -1169,7 +1614,7 @@ export function boot(host) {
       }
       b.title = title;
     });
-    const base = `Selected: token ${q} “${clip(chipText(tq.shown), 24)}” · document ${tq.doc} · RoPE position ${tq.pos}.`;
+    const base = `Selected: token ${q} “${clip(chipText(tq.shown), 24)}” · document ${tq.doc} · RoPE position ${tq.pos}${isOutput(meta, q) ? ' · output (generated)' : ''}.`;
     stripCap.textContent = showAttn
       ? `${base} Fill = where it attends (${cover.label}).`
       : `${base} ←/→ steps, Home/End jump. ␣ is a single space.`;
@@ -1197,6 +1642,14 @@ export function boot(host) {
         ? 'Checked: the mask the model applied equals causal ∧ same document, with documents split at that token.'
         : el('span', { class: 'pm-warn', text: 'WARNING: the mask or the positions the model applied do not match causal ∧ same document split at that token; the hatching shown here is not reliable for this run.' }));
     if (n === 1) maskEl.append(` Put ${m.doc_start_token} between two files to see it.`);
+    // The model splits documents at its config's document-start id. The server compares that with the tokenizer's
+    // <|file_sep|> when it loads a checkpoint; a mismatch is said here, where the split is explained.
+    const arch = meta.checkpoint ? meta.checkpoint.arch : null;
+    if (arch && arch.doc_start_is_file_sep === false) {
+      maskSum.className = 'pm-warn';
+      maskFold.open = true;
+      maskEl.append(el('span', { class: 'pm-warn', text: ` WARNING: this checkpoint starts a document at token id ${arch.doc_start_id} (${m.doc_start_token || 'no name'}), which is not the tokenizer's <|file_sep|> (id ${arch.file_sep_id}).` }));
+    }
   }
 
   function legendBar(stops, ticks, reverse = false) {
@@ -1208,8 +1661,10 @@ export function boot(host) {
   const tagMeas = () => el('span', { class: 'tag meas', text: 'measured' });
   const tagStruct = () => el('span', { class: 'tag struct', text: 'structural' });
 
+  // What the two whole-run scopes cover: the prompt, or prompt + output when the run generated some.
+  const spanText = () => (pm.meta && outputLen(pm.meta) > 0 ? 'prompt + output' : 'prompt');
   function dimNote() {
-    const what = pm.scope === 'token' ? `token ${pm.pos}` : pm.scope === 'peak' ? 'the max over the prompt' : 'the mean over the prompt';
+    const what = pm.scope === 'token' ? `token ${pm.pos}` : pm.scope === 'peak' ? `the max over the ${spanText()}` : `the mean over the ${spanText()}`;
     return `The dimmed neuron field still shows activations (${what}).`;
   }
   function entropyLegend() {
@@ -1241,7 +1696,7 @@ export function boot(host) {
         : `over all ${s.of.toLocaleString('en-US')} activations of the run`;
       if (pm.scope === 'mean') {
         legBody.append(...legendBar(RAMPS.mag, ticks),
-          el('div', { class: 'legend-desc' }, tagMeas(), `Mean |activation| of each neuron over the ${meta.n_tokens} prompt tokens. Colour and size ∝ √(value / ${fmtAct(sc)}); ${fmtAct(sc)} is the 99.9th percentile of the per-neuron means.`));
+          el('div', { class: 'legend-desc' }, tagMeas(), `Mean |activation| of each neuron over the ${meta.n_tokens} ${spanText()} tokens. Colour and size ∝ √(value / ${fmtAct(sc)}); ${fmtAct(sc)} is the 99.9th percentile of the per-neuron means.`));
       } else {
         legBody.append(
           el('div', { class: 'legend-desc', text: 'positive' }), ...legendBar(RAMPS.pos, ticks),
@@ -1277,7 +1732,10 @@ export function boot(host) {
     const keep = act && act.classList && act.classList.contains('pm-hd') ? { l: act.dataset.l, h: act.dataset.h } : null;
     detailEl.replaceChildren();
     const meta = pm.meta;
-    scopeBtns.forEach((b, i) => b.setAttribute('aria-pressed', SCOPES[i][0] === pm.scope ? 'true' : 'false'));
+    scopeBtns.forEach((b, i) => {
+      b.setAttribute('aria-pressed', SCOPES[i][0] === pm.scope ? 'true' : 'false');
+      b.textContent = SCOPES[i][1].replace('prompt', spanText());        // the whole-run scopes include output tokens
+    });
     if (!meta) {
       detailEl.append(el('div', { class: 'pm-note', text: 'Pick a checkpoint, type or load a prompt, then Run. Until then the tower shows no prompt data.' }));
       return;
@@ -1298,7 +1756,7 @@ export function boot(host) {
   function renderActsDetail() {
     if (!pm.acts) return;
     const sc = actScale();
-    const what = pm.scope === 'token' ? `at token ${pm.pos}` : pm.scope === 'peak' ? 'peak over the prompt' : 'mean |a| over the prompt';
+    const what = pm.scope === 'token' ? `at token ${pm.pos}` : pm.scope === 'peak' ? `peak over the ${spanText()}` : `mean |a| over the ${spanText()}`;
     const grid = el('div', { id: 'pm-top-neurons' });
     for (const n of topNeurons(pm.acts, I, 8)) {
       grid.append(
@@ -1460,6 +1918,7 @@ export function boot(host) {
     scopeBlock.style.display = pm.lens === 'acts' ? '' : 'none';
     renderLegend();
     paintStrip();
+    renderChosen();
     renderDetail();
     host.redraw();                 // re-runs updateAttentionHeads, which calls headColorHook
   }
@@ -1528,6 +1987,7 @@ export function boot(host) {
       refresh();
       txt.focus();
     } else {
+      stopPlay();
       clearInterval(pm.statusTimer);
       lensGroup.visible = false;
       requestRender();
@@ -1546,10 +2006,16 @@ export function boot(host) {
   window.__orreryPrompt = {
     open: () => setOn(true), close: () => setOn(false),
     setText: (s) => { txt.value = String(s); }, run, selectToken: (i) => selectToken(i, false),
-    setLens, setScope, state: () => ({ on: pm.on, lens: pm.lens, scope: pm.scope, pos: pm.pos, busy: pm.busy, run_id: pm.meta ? pm.meta.run_id : null, status: statusEl.textContent }),
+    setLens, setScope, setGen, playOutput: (rate) => playOutput(rate), stopPlay: () => stopPlay(),
+    setOutputOpen: (open) => { outBlock.open = !!open; saveOutOpen(storage, !!open); },
+    state: () => ({
+      on: pm.on, lens: pm.lens, scope: pm.scope, pos: pm.pos, busy: pm.busy, run_id: pm.meta ? pm.meta.run_id : null, status: statusEl.textContent,
+      playing: !!pm.play, prompt_len: pm.meta ? promptLen(pm.meta) : 0, output_len: outputLen(pm.meta), gen: { ...pm.gen },
+    }),
   };
 
   syncRunButton();
+  syncPlay();
   renderLegend();
   renderDetail();
   host.onFrame = frame;

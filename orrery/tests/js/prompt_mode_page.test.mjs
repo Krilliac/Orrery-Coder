@@ -141,6 +141,8 @@ const THREE = {
 };
 
 const L = 2, H = 4, KV = 2, I = 8, T = 3;
+let curT = T;                            // tokens of the run the stub server holds (prompt + output)
+let outMode = null;                      // null: a run without output; else { n, mode, stop } for makeMeta
 const u = () => ({ value: 0 });
 const log = { redraw: 0, restored: [], paused: 0, selected: [], renders: 0 };
 const qBase = new Float32Array(L * H * 3), kvBase = new Float32Array(L * KV * 3);
@@ -169,11 +171,39 @@ let holdRun = null;                      // when set, the POST waits for this pr
 let runSeq = 0;
 const calls = [];
 const urls = [];
+const bodies = [];                       // parsed JSON bodies of the POSTs
+let statusProgress = null;               // what /api/prompt/status reports for a run in flight
 const gate = {};                         // route name -> promise the answer waits for (a slow server)
 let snapDelay = 0, snapCalls = 0;        // the page's setSnapshot really awaits when snapDelay > 0
 const resp = (status, bodyValue) => ({ ok: status >= 200 && status < 300, status, json: async () => bodyValue, arrayBuffer: async () => bodyValue, text: async () => '' });
 const half = (n) => new ArrayBuffer(n * 2);
-function makeMeta() {
+function makeOutMeta(o) {
+  const base = makeMeta(null);
+  const P0 = base.n_tokens, n = o.n;
+  const sampled = o.mode === 'sampled';
+  for (let k = 0; k < n; k++) {
+    const i = P0 + k;
+    const top = [0, 1, 2, 3, 4].map((j) => ({ id: 60 + j, text: `o${j}`, p: 0.4 / (j + 1), p_sampling: sampled ? 0.5 / (j + 1) : null, chosen: !sampled && j === 0 }));
+    base.tokens.push({
+      i, id: sampled ? 99 : 60, text: `o${k}`, shown: `o${k}`, doc: 0, pos: i, doc_start: false, output: true,
+      gen: { from_pos: i - 1, p: sampled ? 0.02 : 0.4, rank: sampled ? 7 : 0, mode: sampled ? 'sampled' : 'greedy', p_sampling: sampled ? 0.03 : null, top },
+    });
+  }
+  Object.assign(base, {
+    n_tokens: P0 + n, prompt_len: P0, output_len: n, stop_reason: o.stop || 'max_new_tokens',
+    docs: [{ doc: 0, start: 0, end: P0 + n - 1, pos_first: 0, pos_last: P0 + n - 1 }],
+    generation: {
+      max_new_tokens: o.asked ?? n, budget: n, temperature: sampled ? 0.8 : 0, top_p: sampled ? 0.95 : 1, seed: sampled ? 1234 : null,
+      mode: sampled ? 'sampled' : 'greedy', decode: 'kv_cache', context_start: 0, trace_check: n ? { top1_match: true, max_abs_dp: 0.000001 } : null,
+    },
+    output: { start: P0, text: Array.from({ length: n }, (_, k) => `o${k}`).join(' '), ids: [], stop_token_included: false },
+  });
+  base.timing = { ...base.timing, generate_s: 0.5, trace_s: 0.2, tokens_per_s: n / 0.5 };
+  return base;
+}
+function makeMeta(o = outMode) {
+  if (o) { const m = makeOutMeta(o); curT = m.n_tokens; return m; }
+  curT = T;
   return {
     schema: 'orrery-prompt-run-v1', run_id: `run${++runSeq}`, n_tokens: T, n_tokens_full: T, truncated: false,
     checkpoint: { name: 'ck', snapshot_id: 'export_ck' },
@@ -203,22 +233,28 @@ globalThis.fetch = async (url, opts = {}) => {
   const name = url.split('?')[0].replace('/api/prompt/', '');
   calls.push(`${method} ${name}`);
   urls.push(url);
+  if (method === 'POST') bodies.push(JSON.parse(opts.body));
   if (gate[name]) await gate[name];
   if (fail[name] === 'network') throw new TypeError('fetch failed');
   if (fail[name]) return resp(fail[name], { error: `stub ${fail[name]}` });
-  if (name === 'status') return resp(200, { available: true, checkpoints: [{ name: 'ck', global_tokens: 1e9, val_loss: 1.2 }], limits: { threads: 4, precision: 'bf16', max_prompt_tokens: 512, idle_unload_s: 300 }, loaded: null });
+  if (name === 'status') return resp(200, { available: true, checkpoints: [{ name: 'ck', global_tokens: 1e9, val_loss: 1.2 }], limits: { threads: 4, precision: 'bf16', max_prompt_tokens: 512, idle_unload_s: 300 }, loaded: null, busy: !!statusProgress, progress: statusProgress });
   if (name === 'run') { assert.equal(method, 'POST'); if (holdRun) await holdRun; return resp(200, makeMeta()); }
   if (name === 'token') return resp(200, makeInfo(Number(new URL(url, 'http://x').searchParams.get('pos'))));
-  if (name === 'attn') return resp(200, half(L * H * T));
+  if (name === 'attn') return resp(200, half(L * H * curT));
   if (name === 'acts') return resp(200, half(L * I));
-  if (name === 'attn_head') return resp(200, half(T * T));
+  if (name === 'attn_head') return resp(200, half(curT * curT));
   return resp(404, { error: 'unknown' });
 };
 
 const winListeners = {};
+// Settings stored by an earlier visit: boot must read them (the "controls persist" test below).
+const GEN_KEY = 'orrery.prompt.generation.v1';
+const OUT_KEY = 'orrery.prompt.output.open.v1';
+const stored = { [GEN_KEY]: JSON.stringify({ max_new_tokens: 12, temperature: 0, top_p: 1, seed: null, rate: 4 }), [OUT_KEY]: '0' };
+const localStorage = { getItem: (k) => (k in stored ? stored[k] : null), setItem: (k, v) => { stored[k] = String(v); } };
 globalThis.document = document;
 globalThis.window = {
-  innerWidth: 1600, __ORRERY_CSRF__: 'tok',
+  innerWidth: 1600, __ORRERY_CSRF__: 'tok', localStorage,
   addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn); },
   __orreryCam: {
     snapshots: () => state.index,
@@ -235,6 +271,7 @@ globalThis.requestAnimationFrame = (fn) => { frames.push(fn); };
 const realSetInterval = globalThis.setInterval;
 globalThis.setInterval = (fn, ms) => { const t = realSetInterval(fn, ms); t.unref(); return t; };     // never keeps the test alive
 
+const source = () => fs.readFileSync(SRC, 'utf8');
 const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
 const GREY_Q = 0.30;
 const near = (a, b) => Math.abs(a - b) < 1e-5;
@@ -614,8 +651,8 @@ test('B1 race: a scope change and a token read in flight never leave one labelle
 test('after a run the two read-once paragraphs fold to a summary line; a warning opens them', async () => {
   pp.open();
   await flush();
-  const folds = body.querySelectorAll('details');
-  assert.equal(folds.length, 2);
+  const folds = [byId('pm-limits-fold'), byId('pm-mask-fold')];
+  assert.deepEqual(body.querySelectorAll('details').map((d) => d.id), ['pm-sampling', 'pm-limits-fold', 'pm-mask-fold', 'pm-output', 'pm-out-about']);
   assert.equal(folds[0].open, false, 'server limits are folded once a run is shown');
   assert.equal(folds[1].open, false);
   assert.match(folds[1].textContent, /^Mask: intra-document, 1 document · checked/);
@@ -623,7 +660,511 @@ test('after a run the two read-once paragraphs fold to a summary line; a warning
   pp.close();
   pp.open();
   await flush();
-  assert.equal(body.querySelectorAll('details')[0].open, true, 'a warning is never folded away');
+  assert.equal(byId('pm-limits-fold').open, true, 'a warning is never folded away');
   delete fail.status;
+  pp.close();
+});
+
+// ---- generated output ---------------------------------------------------------------------------------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const chipsOf = () => byId('pm-strip').querySelectorAll('.pm-tok');
+const posOfLast = (route) => Number(new URL(urls.filter((u) => u.includes(`/api/prompt/${route}?`)).pop(), 'http://x').searchParams.get('pos'));
+
+test('the generation controls persist: boot reads the stored settings, a change is stored, and Run sends them', async () => {
+  // boot ran with { max_new_tokens: 12, rate: 4 } in localStorage (see the window stub)
+  assert.equal(byId('pm-gen-n').value, '12');
+  assert.equal(byId('pm-gen-n-num').value, '12');
+  assert.equal(byId('pm-play-rate').value, '4');
+  assert.equal(byId('pm-gen-n').getAttribute('max'), '256');
+  assert.equal(byId('pm-gen-n').getAttribute('min'), '0');
+  assert.equal(byId('pm-sampling').tagName, 'DETAILS');
+  assert.equal(byId('pm-sampling').querySelector('summary').textContent, 'Sampling: greedy (temperature 0)');
+  assert.equal(byId('pm-gen-p').disabled, true, 'top-p and seed do nothing in a greedy run');
+  assert.equal(byId('pm-gen-seed').disabled, true);
+  // every run so far carried the stored output length, and no sampling fields (greedy)
+  assert.ok(bodies.length > 0);
+  assert.deepEqual(bodies[0], { checkpoint: 'ck', text: 'def f', max_new_tokens: 12, temperature: 0 });
+  // the slider
+  const slider = byId('pm-gen-n');
+  slider.value = '20';
+  slider.fire('input');
+  assert.equal(byId('pm-gen-n-num').value, '20');
+  assert.equal(JSON.parse(stored[GEN_KEY]).max_new_tokens, 20);
+  // the number box, out of range: clamped to the server's cap, in the control and in storage
+  const num = byId('pm-gen-n-num');
+  num.value = '999';
+  num.fire('change');
+  assert.equal(num.value, '256');
+  assert.equal(slider.value, '256');
+  assert.equal(JSON.parse(stored[GEN_KEY]).max_new_tokens, 256);
+  // sampling
+  byId('pm-gen-t').value = '0.8'; byId('pm-gen-t').fire('change');
+  assert.equal(byId('pm-gen-p').disabled, false);
+  byId('pm-gen-p').value = '0.95'; byId('pm-gen-p').fire('change');
+  byId('pm-gen-seed').value = '1234'; byId('pm-gen-seed').fire('change');
+  byId('pm-play-rate').value = '8'; byId('pm-play-rate').fire('change');
+  assert.equal(byId('pm-sampling').querySelector('summary').textContent, 'Sampling: T=0.8 · top-p=0.95 · seed 1234');
+  assert.deepEqual(JSON.parse(stored[GEN_KEY]), { max_new_tokens: 256, temperature: 0.8, top_p: 0.95, seed: 1234, rate: 8 });
+  assert.deepEqual(pp.state().gen, { max_new_tokens: 256, temperature: 0.8, top_p: 0.95, seed: 1234, rate: 8 });
+  // a key typed into a control does not reach the page's shortcuts
+  let leaked = 0;
+  num.fire('keydown', { key: '1', stopPropagation() { leaked--; } });
+  assert.equal(leaked, -1, 'the control stops the key');
+  pp.open();
+  pp.setText('def f');
+  await pp.run();
+  await flush();
+  assert.deepEqual(bodies[bodies.length - 1], { checkpoint: 'ck', text: 'def f', max_new_tokens: 256, temperature: 0.8, top_p: 0.95, seed: 1234 });
+  // an empty seed means "server's choice": stored as null and not sent
+  byId('pm-gen-seed').value = ''; byId('pm-gen-seed').fire('change');
+  assert.equal(JSON.parse(stored[GEN_KEY]).seed, null);
+  await pp.run();
+  await flush();
+  assert.equal('seed' in bodies[bodies.length - 1], false);
+  // back to a short greedy run for the tests below
+  pp.setGen({ max_new_tokens: 3, temperature: 0, rate: 2 });
+  assert.equal(byId('pm-gen-n').value, '3');
+  assert.equal(JSON.parse(stored[GEN_KEY]).temperature, 0);
+  pp.close();
+});
+
+test('a run without output shows no Output box, no divider and no Play', async () => {
+  pp.open();
+  await pp.run();
+  await flush();
+  assert.equal(pp.state().output_len, 0);
+  assert.equal(byId('pm-output').style.display, 'none');
+  assert.equal(byId('pm-play-row').style.display, 'none');
+  assert.equal(byId('pm-chosen').style.display, 'none');
+  assert.equal(byId('pm-strip').querySelectorAll('.pm-out-div').length, 0);
+  assert.equal(byId('pm-strip').querySelectorAll('.pm-tok.out').length, 0);
+  assert.equal(byId('pm-strip').querySelectorAll('.pm-stop').length, 0);
+  assert.equal(byId('pm-play').disabled, true);
+  assert.equal(await pp.playOutput(50), false, 'nothing to play');
+  assert.equal(pp.state().playing, false);
+  pp.close();
+});
+
+test('the token strip shows output tokens after the prompt, drawn differently, with the divider, the stop reason and the Output box', async () => {
+  outMode = { n: 3, mode: 'greedy', stop: 'max_new_tokens' };
+  pp.open();
+  await pp.run();
+  await flush();
+  assert.equal(pp.state().prompt_len, 3);
+  assert.equal(pp.state().output_len, 3);
+  const chips = chipsOf();
+  assert.deepEqual(chips.map((c) => c.textContent), ['def', '␣', '·f', 'o0', 'o1', 'o2']);
+  assert.deepEqual(chips.map((c) => c.classList.contains('out')), [false, false, false, true, true, true], 'only the generated tokens carry the output style');
+  // order inside the strip: prompt chips, the divider, output chips, the stop reason
+  const kids = byId('pm-strip').children.filter((c) => typeof c !== 'string');
+  const kinds = kids.map((c) => (c.classList.contains('pm-out-div') ? 'div' : c.classList.contains('pm-stop') ? 'stop' : c.classList.contains('pm-doc') ? 'doc' : c.classList.contains('out') ? 'out' : 'tok'));
+  assert.deepEqual(kinds, ['doc', 'tok', 'tok', 'tok', 'div', 'out', 'out', 'out', 'stop']);
+  assert.equal(byId('pm-strip').querySelector('.pm-out-div').textContent, 'output ▸ 3 tokens generated by ck, greedy');
+  assert.equal(byId('pm-strip').querySelector('.pm-stop').textContent, '■ stopped at the cap of 3 output tokens');
+  assert.match(source(), /\.pm-tok\.out \{ border: 1px dashed/, 'the output style is a visible one');
+  // the Output box: plain text, the honest note, Copy. Who generated it and why it stopped is said once, on the strip.
+  assert.equal(byId('pm-output').style.display, '');
+  assert.equal(byId('pm-output').tagName, 'DETAILS');
+  assert.equal(byId('pm-out-head').textContent, 'Output as text · 3 tokens');
+  assert.equal(byId('pm-out-text').textContent, 'o0 o1 o2');
+  const count = (needle) => textOf().split(needle).length - 1;
+  assert.equal(count('generated by ck, greedy'), 1, 'the label is shown once (the strip divider)');
+  assert.equal(count('stopped at the cap of 3 output tokens'), 1, 'the stop reason is shown once (the end of the strip)');
+  assert.match(source(), /#pm-out-text \{ margin: 0; max-height: 104px; overflow: auto;/, 'about six lines, then it scrolls');
+  // it folds, and stays as it was left: boot found "closed" in localStorage (see the window stub)
+  assert.equal(byId('pm-output').open, false);
+  byId('pm-output').open = true;
+  byId('pm-output').fire('toggle');
+  assert.equal(stored[OUT_KEY], '1');
+  byId('pm-output').open = false;
+  byId('pm-output').fire('toggle');
+  assert.equal(stored[OUT_KEY], '0');
+  pp.setOutputOpen(true);
+  assert.equal(byId('pm-output').open, true);
+  assert.equal(stored[OUT_KEY], '1');
+  // Play is outside the box, so folding the text never hides it; the lens tabs ride with the sticky strip
+  assert.equal(byId('pm-play').closest('#pm-output'), null);
+  assert.ok(byId('pm-play').closest('#pm-tokens'), 'Play sits in the sticky tokens head, next to the strip it steps');
+  assert.equal(byId('pm-play-row').style.display, '');
+  assert.equal(byId('pm-tokens').querySelectorAll('.pm-seg').length, 1, 'the lens tabs are in the sticky tokens block');
+  assert.deepEqual(byId('pm-tokens').querySelector('.pm-seg').querySelectorAll('button').map((b) => b.textContent), ['1Activations', '2Attention', '3Logit lens']);
+  assert.match(byId('pm-out-note').textContent, /Output tokens are generated, not typed\. Each one was chosen from the model's output at the token before it\./);
+  assert.match(byId('pm-out-note').textContent, /measured like the prompt's: one forward pass over prompt \+ output, run after generation/);
+  assert.match(byId('pm-out-note').textContent, /Checked: at every step that pass gives the same top token as generation did/);
+  assert.equal(byId('pm-out-about').querySelector('summary').textContent, 'Generated, then measured in one pass · checked');
+  assert.equal(byId('pm-out-about').open, false, 'read once: folded unless the check failed');
+  assert.match(pp.state().status, /^3 prompt \+ 3 output tokens · generate 0\.50 s \(6\.0 tokens\/s\) · forward/);
+  let copied = null;
+  Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async (t) => { copied = t; } } }, configurable: true });
+  byId('pm-out-copy').click();
+  await flush();
+  assert.equal(copied, 'o0 o1 o2');
+  assert.equal(byId('pm-out-copy').textContent, 'Copied');
+  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });       // no clipboard: say so, keep the text selectable
+  byId('pm-out-copy').click();
+  await flush();
+  assert.equal(byId('pm-out-copy').textContent, 'Copy failed: select the text');
+  assert.equal(document.activeElement, byId('pm-out-text'));
+  // the whole-run scopes say that they include the output
+  assert.deepEqual(body.querySelectorAll('button').filter((b) => /over /.test(b.textContent)).map((b) => b.textContent), ['Max over prompt + output', 'Mean over prompt + output']);
+  pp.close();
+});
+
+test('stepping crosses the prompt/output boundary with the same keys, and an output token says how it was chosen', async () => {
+  pp.open();
+  await flush();
+  const strip = byId('pm-strip');
+  await pp.selectToken(2);                                  // the last prompt token
+  assert.equal(pp.state().pos, 2);
+  assert.equal(byId('pm-chosen').style.display, 'none', 'a prompt token was typed, not chosen');
+  assert.doesNotMatch(textOf(), /Selected: token 2 [^.]*output \(generated\)/);
+  let e = strip.fire('keydown', { key: 'ArrowRight' });      // → : onto the first output token
+  assert.equal(e.prevented, true);
+  await flush();
+  assert.equal(pp.state().pos, 3);
+  assert.deepEqual(pressedChips(), ['3']);
+  assert.equal(posOfLast('token'), 3);
+  assert.equal(posOfLast('attn'), 3);
+  assert.equal(posOfLast('acts'), 3, 'activations, attention and lens are read for the output position like any other');
+  assert.match(textOf(), /Selected: token 3 “o0” · document 0 · RoPE position 3 · output \(generated\)\./);
+  const chosen = byId('pm-chosen');
+  assert.equal(chosen.style.display, '');
+  assert.match(chosen.textContent, /Output token 3 “o0” \(id 60\): chosen with p = 40% \(greedy: the most likely token\) from the model's output at token 2\./);
+  // screen readers: the box is not a live region (it is rebuilt at every step); the selection the user made is announced
+  assert.equal(chosen.getAttribute('role'), null);
+  assert.equal(byId('pm-live').getAttribute('role'), 'status');
+  assert.match(byId('pm-live').textContent, /^Output token 3 “o0” \(id 60\): chosen with p = 40%/);
+  const alts = chosen.querySelectorAll('.chip');
+  assert.equal(alts.length, 5, 'the top-5 alternatives of the step that produced it');
+  assert.deepEqual(alts.map((c) => c.textContent), ['o0 40%', 'o1 20%', 'o2 13%', 'o3 10%', 'o4 8.0%']);
+  assert.deepEqual(alts.map((c) => c.classList.contains('ans')), [true, false, false, false, false]);
+  assert.equal(chosen.querySelector('.alts').getAttribute('role'), 'list');
+  assert.deepEqual(alts.map((c) => c.getAttribute('role')), Array(5).fill('listitem'));
+  assert.equal(alts[0].getAttribute('aria-label'), 'o0, token id 60, probability 40%, chosen', 'the token id is in the accessible name');
+  assert.equal(alts[1].getAttribute('aria-label'), 'o1, token id 61, probability 20%');
+  assert.match(chosen.textContent, /Lenses below: token 3 itself\./);
+  // all three lenses work at an output position
+  for (const lens of ['acts', 'attn', 'lens']) {
+    pp.setLens(lens);
+    assert.equal(pp.state().lens, lens);
+    assert.equal(byId('pm-chosen').style.display, '', `the chosen-token line stays in the ${lens} lens`);
+  }
+  assert.match(textOf(), /After token 3 “o0” the model's output is/);
+  assert.equal(byId('pm-lens-table').querySelectorAll('.row').length, L + 1);
+  pp.setLens('attn');
+  assert.equal(byId('pm-heads').querySelectorAll('.pm-hd').length, L * H);
+  // more keys: End, ←, Home, and back over the boundary
+  strip.fire('keydown', { key: 'End' });
+  await flush();
+  assert.equal(pp.state().pos, 5);
+  strip.fire('keydown', { key: 'ArrowLeft' });
+  await flush();
+  assert.equal(pp.state().pos, 4);
+  strip.fire('keydown', { key: 'Home' });
+  await flush();
+  assert.equal(pp.state().pos, 0);
+  assert.equal(byId('pm-chosen').style.display, 'none');
+  assert.equal(byId('pm-live').textContent, '', 'a prompt token has nothing to announce');
+  await pp.selectToken(3);
+  strip.fire('keydown', { key: 'ArrowLeft' });               // ← : back into the prompt
+  await flush();
+  assert.equal(pp.state().pos, 2);
+  assert.equal(byId('pm-chosen').style.display, 'none');
+  // "Show token t-1 in the logit lens": the step that produced an output token
+  await pp.selectToken(4);
+  pp.setLens('acts');
+  const go = byId('pm-chosen').querySelectorAll('button')[0];
+  assert.equal(go.textContent, 'Show token 3 in the logit lens');
+  go.click();
+  await flush();
+  assert.equal(pp.state().pos, 3);
+  assert.equal(pp.state().lens, 'lens');
+  pp.setLens('acts');
+  pp.close();
+});
+
+test('Play output is finite: it visits each output token once, asks for frames only while stepping, and returns to idle', async () => {
+  pp.open();
+  await flush();
+  await pp.selectToken(0);
+  const tokenCalls = () => urls.filter((u) => u.includes('/api/prompt/token?')).length;
+  const before = tokenCalls(), rendersBefore = log.renders;
+  assert.equal(byId('pm-play').disabled, false);
+  assert.equal(byId('pm-play').textContent, '▶ Play output');
+  const done = pp.playOutput(50);                            // 20 ms a step
+  assert.equal(pp.state().playing, true);
+  assert.equal(byId('pm-play').textContent, '■ Stop');
+  assert.equal(byId('pm-play').getAttribute('aria-pressed'), 'true');
+  assert.equal(await done, true, 'the play reached the last output token');
+  assert.equal(pp.state().playing, false);
+  assert.equal(pp.state().pos, 5);
+  assert.equal(byId('pm-play').textContent, '▶ Play output');
+  assert.equal(byId('pm-play').getAttribute('aria-pressed'), 'false');
+  const visited = urls.filter((u) => u.includes('/api/prompt/token?')).slice(before).map((u) => Number(new URL(u, 'http://x').searchParams.get('pos')));
+  assert.deepEqual(visited, [3, 4, 5], 'each output token once, in order, starting at the first');
+  assert.ok(log.renders > rendersBefore, 'each step asked the page for a frame');
+  // idle afterwards: no timer fires, nothing is fetched, no frame is asked for, and there never was a frame loop
+  const renders = log.renders, fetched = calls.length;
+  await sleep(120);
+  assert.equal(log.renders, renders, 'no frame is requested after the play ended');
+  assert.equal(calls.length, fetched, 'nothing is read after the play ended');
+  assert.equal(pp.state().pos, 5);
+  assert.equal(frames.length, 0, 'no requestAnimationFrame, ever');
+  // the button plays too, at the stored rate, and a second press stops it
+  await pp.selectToken(0);
+  byId('pm-play').click();
+  assert.equal(pp.state().playing, true);
+  await flush();
+  assert.equal(pp.state().pos, 3, 'the first step is taken at once');
+  byId('pm-play').click();
+  assert.equal(pp.state().playing, false);
+  assert.equal(byId('pm-play').textContent, '▶ Play output');
+  pp.close();
+});
+
+test('Play output stops when the user selects a token, when a read fails, on a new run and on Exit; nothing fires later', async () => {
+  pp.open();
+  await flush();
+  // 1. a manual selection ends the play
+  await pp.selectToken(0);
+  let done = pp.playOutput(20);                              // 50 ms a step
+  await flush();
+  assert.equal(pp.state().pos, 3);
+  await pp.selectToken(1);
+  assert.equal(await done, false, 'interrupted, not finished');
+  assert.equal(pp.state().playing, false);
+  let fetched = calls.length;
+  await sleep(130);
+  assert.equal(calls.length, fetched, 'the pending step was cancelled');
+  assert.equal(pp.state().pos, 1);
+  // 2. a failed read ends it and leaves the token on screen selected
+  done = pp.playOutput(50);
+  await flush();
+  fail.token = 500;
+  assert.equal(await done, false);
+  delete fail.token;
+  assert.equal(pp.state().playing, false);
+  assert.equal(pp.state().pos, 3, 'the last token that was read');
+  assert.match(pp.state().status, /Could not read token 4/);
+  // 3. Exit ends it
+  await pp.selectToken(0);
+  done = pp.playOutput(20);
+  await flush();
+  pp.close();
+  assert.equal(await done, false);
+  assert.equal(pp.state().playing, false);
+  fetched = calls.length;
+  const renders = log.renders;
+  await sleep(130);
+  assert.equal(calls.length, fetched);
+  assert.equal(log.renders, renders, 'no frame after Exit');
+  // 4. a new run ends it, and Play is disabled while the run is in flight
+  pp.open();
+  await flush();
+  await pp.selectToken(0);
+  done = pp.playOutput(20);
+  await flush();
+  let release;
+  holdRun = new Promise((r) => { release = r; });
+  const running = pp.run();
+  assert.equal(await done, false);
+  assert.equal(byId('pm-play').disabled, true);
+  assert.match(pp.state().status, /Running on the CPU \([^)]*\) \+ up to 3 output tokens… 0 s/);
+  assert.equal(await pp.playOutput(50), false, 'no play during a run');
+  release();
+  holdRun = null;
+  await running;
+  await flush();
+  assert.equal(byId('pm-play').disabled, false);
+  assert.equal(pp.state().pos, 5, 'after a run the last token is selected');
+  pp.close();
+});
+
+test('a sampled run is labelled with its temperature, top-p and seed, and a chosen token outside the top 5 is still shown', async () => {
+  outMode = { n: 2, mode: 'sampled', stop: 'file_sep' };
+  pp.open();
+  await pp.run();
+  await flush();
+  assert.equal(byId('pm-out-head').textContent, 'Output as text · 2 tokens');
+  assert.equal(byId('pm-strip').querySelector('.pm-out-div').textContent, 'output ▸ 2 tokens generated by ck, sampled, T=0.8, top-p=0.95, seed=1234');
+  assert.equal(byId('pm-strip').querySelector('.pm-stop').textContent, '■ stopped at <|file_sep|> (document boundary)');
+  await pp.selectToken(3);
+  const chosen = byId('pm-chosen');
+  assert.match(chosen.textContent, /Output token 3 “o0” \(id 99\): chosen with p = 2\.0% in the model's distribution \(rank 8\), 3\.0% in the one sampled from \(T=0\.8, top-p=0\.95, seed=1234\) from the model's output at token 2\./);
+  const alts = chosen.querySelectorAll('.chip');
+  assert.equal(alts.length, 6, 'the top 5 plus the chosen token, which is not among them');
+  assert.match(alts[5].textContent, /^… rank 8: o0 2\.0%$/);
+  assert.deepEqual(alts.map((c) => c.classList.contains('ans')), [false, false, false, false, false, true]);
+  assert.equal(alts[0].getAttribute('aria-label'), 'o0, token id 60, probability 40%, sampling probability 0.5');
+  assert.equal(alts[5].getAttribute('aria-label'), 'o0, token id 99, probability 2.0%, sampling probability 0.03, chosen, rank 8, outside the top 5');
+  pp.close();
+});
+
+test('a run that could not generate (the window is full) says so instead of showing an empty output', async () => {
+  outMode = { n: 0, mode: 'greedy', stop: 'window', asked: 48 };
+  pp.open();
+  await pp.run();
+  await flush();
+  assert.equal(pp.state().output_len, 0);
+  assert.equal(byId('pm-output').style.display, 'none', 'no empty box: the strip says why there is no output');
+  assert.equal(byId('pm-play-row').style.display, 'none');
+  assert.equal(byId('pm-play').disabled, true);
+  assert.equal(byId('pm-strip').querySelector('.pm-stop').textContent, '■ no output: the prompt already fills the token window');
+  assert.equal(byId('pm-strip').querySelectorAll('.pm-out-div').length, 0);
+  // a run whose measured pass disagrees with generation opens the note as a warning
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const r = await realFetch(url, opts);
+    if (url.startsWith('/api/prompt/run')) { const m = await r.json(); m.generation.trace_check = { top1_match: false, max_abs_dp: 0.25 }; return resp(200, m); }
+    return r;
+  };
+  outMode = { n: 3, mode: 'greedy', stop: 'max_new_tokens' };
+  await pp.run();
+  await flush();
+  globalThis.fetch = realFetch;
+  assert.equal(byId('pm-out-about').open, true);
+  assert.equal(byId('pm-out-about').querySelector('summary').textContent, 'WARNING: generation and the measured pass disagree');
+  assert.match(byId('pm-out-note').textContent, /WARNING: at some step that pass and generation disagree on the top token \(largest probability difference 0\.250000\)/);
+  assert.equal(byId('pm-out-note').classList.contains('pm-warn'), true);
+  // a replaced run clears the output with everything else
+  await pp.run();
+  await flush();
+  assert.equal(byId('pm-output').style.display, '');
+  assert.equal(byId('pm-out-about').open, false);
+  fail.token = 410;
+  await pp.selectToken(0);
+  delete fail.token;
+  assert.equal(byId('pm-output').style.display, 'none');
+  assert.equal(byId('pm-chosen').style.display, 'none');
+  assert.equal(byId('pm-play').disabled, true);
+  outMode = null;
+  pp.close();
+});
+
+test('while a run generates, the status line shows the server\'s progress, and no frame is requested for it', async () => {
+  outMode = { n: 3, mode: 'greedy', stop: 'max_new_tokens' };
+  pp.open();
+  await flush();
+  let release;
+  holdRun = new Promise((r) => { release = r; });
+  statusProgress = { phase: 'generate', generated: 2, max_new_tokens: 3 };
+  const running = pp.run();
+  await flush();
+  assert.match(pp.state().status, /\+ up to 3 output tokens… 0 s$/, 'before the first poll there is nothing to report');
+  const renders = log.renders, statusCalls = calls.filter((c) => c === 'GET status').length;
+  await sleep(2250);                                         // two one-second ticks: a poll, then the line that shows it
+  assert.match(pp.state().status, /Running on the CPU \([^)]*\) \+ up to 3 output tokens… 2 s · generating: 2 of 3 tokens$/);
+  const polls = calls.filter((c) => c === 'GET status').length - statusCalls;
+  assert.ok(polls >= 1 && polls <= 3, `about one status read a second, got ${polls}`);
+  assert.equal(log.renders, renders, 'waiting for the server draws nothing');
+  statusProgress = null;
+  release();
+  holdRun = null;
+  await running;
+  await flush();
+  assert.match(pp.state().status, /^3 prompt \+ 3 output tokens · generate/);
+  const after = calls.filter((c) => c === 'GET status').length;
+  await sleep(1200);
+  assert.equal(calls.filter((c) => c === 'GET status').length, after, 'the progress poll ends with the run');
+  outMode = null;
+  pp.close();
+});
+
+test('Play stops on a failed read even when the token it plays is the one already selected', async () => {
+  outMode = { n: 1, mode: 'greedy', stop: 'max_new_tokens' };       // one output token: after the run it is selected
+  pp.open();
+  await pp.run();
+  await flush();
+  assert.equal(pp.state().pos, 3);
+  assert.equal(pp.state().output_len, 1);
+  fail.token = 500;
+  const result = await Promise.race([pp.playOutput(50), sleep(1500).then(() => 'never stopped')]);
+  delete fail.token;
+  assert.equal(result, false, 'the play ended, and not as "finished"');
+  assert.equal(pp.state().playing, false);
+  assert.equal(byId('pm-play').textContent, '▶ Play output');
+  assert.match(pp.state().status, /Could not read token 3: stub 500\. Still showing token 3\./);
+  // and with the read working, playing the single (already selected) token finishes
+  assert.equal(await pp.playOutput(50), true);
+  assert.equal(pp.state().playing, false);
+  outMode = null;
+  pp.close();
+});
+
+test('Play does not flood screen readers: nothing is announced per step, one announcement when it ends', async () => {
+  outMode = { n: 3, mode: 'greedy', stop: 'max_new_tokens' };
+  pp.open();
+  await pp.run();
+  await flush();
+  const live = byId('pm-live');
+  // count every write to the live region
+  let writes = 0, text = live.textContent;
+  Object.defineProperty(live, 'textContent', { configurable: true, get: () => text, set: (v) => { writes++; text = String(v); } });
+  await pp.selectToken(0);
+  assert.equal(writes, 1, 'a manual selection writes once');
+  assert.equal(text, '');
+  writes = 0;
+  assert.equal(await pp.playOutput(50), true);
+  assert.equal(pp.state().pos, 5);
+  assert.equal(writes, 1, 'three steps were played; the live region was written once, at the end');
+  assert.match(text, /^Play finished\. Output token 5 “o2” \(id 60\): chosen with p = 40%/);
+  assert.equal(byId('pm-chosen').style.display, '', 'the visible box still followed every step');
+  assert.match(byId('pm-chosen').textContent, /Output token 5/);
+  // stopped by hand: also one announcement
+  await pp.selectToken(0);
+  writes = 0;
+  const done = pp.playOutput(20);
+  await flush();
+  pp.stopPlay();
+  assert.equal(await done, false);
+  assert.equal(writes, 1);
+  assert.match(text, /^Play stopped\. Output token 3 /);
+  delete live.textContent;
+  outMode = null;
+  pp.close();
+});
+
+test('the slow path, a tiny sampling probability and a document start that is not <|file_sep|> are all shown', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const r = await realFetch(url, opts);
+    if (!url.startsWith('/api/prompt/run')) return r;
+    const m = await r.json();
+    m.generation.decode = 'recompute';
+    m.generation.decode_reason = 'the model returned no cache';
+    m.tokens[3].gen.top[1].p_sampling = 3.2e-9;         // kept by the server as a tiny positive number
+    m.tokens[3].gen.top[2].p_sampling = 0;              // outside the nucleus: exactly 0
+    m.checkpoint.arch = { intra_doc_mask: true, doc_start_id: 15, file_sep_id: 16, doc_start_is_file_sep: false };
+    return resp(200, m);
+  };
+  outMode = { n: 2, mode: 'sampled', stop: 'max_new_tokens' };
+  pp.open();
+  await pp.run();
+  await flush();
+  globalThis.fetch = realFetch;
+  // slow path: in the status line, and the Output note opens with it
+  assert.match(pp.state().status, /generate 0\.50 s \(4\.0 tokens\/s\) · slow path: no KV cache \(the model returned no cache\) · forward/);
+  assert.equal(byId('pm-out-about').open, true);
+  assert.equal(byId('pm-out-about').querySelector('summary').textContent, 'Generated on the slow path: no KV cache (the model returned no cache)');
+  assert.equal(byId('pm-out-about').querySelector('summary').classList.contains('pm-warn'), true);
+  assert.match(byId('pm-out-note').textContent, /every step recomputed the whole forward pass instead of one token/);
+  // tiny and zero sampling probabilities
+  await pp.selectToken(3);
+  const alts = byId('pm-chosen').querySelectorAll('.chip');
+  assert.match(alts[1].getAttribute('title'), /sampling p = <1e-6$/);
+  assert.match(alts[1].getAttribute('aria-label'), /sampling probability <1e-6$/);
+  assert.match(alts[2].getAttribute('title'), /sampling p = 0 \(outside the top-p nucleus\)$/);
+  assert.doesNotMatch(alts[1].getAttribute('title'), /sampling p = (0|3\.2e-9)$/);
+  // the mask paragraph opens with the mismatch
+  assert.equal(byId('pm-mask-fold').open, true);
+  assert.match(byId('pm-mask-fold').textContent, /WARNING: this checkpoint starts a document at token id 15 \(<\|file_sep\|>\), which is not the tokenizer's <\|file_sep\|> \(id 16\)\./);
+  // an ordinary run afterwards: cache, no warning
+  outMode = { n: 2, mode: 'greedy', stop: 'max_new_tokens' };
+  await pp.run();
+  await flush();
+  assert.doesNotMatch(pp.state().status, /slow path/);
+  assert.equal(byId('pm-out-about').open, false);
+  assert.equal(byId('pm-mask-fold').open, false);
+  outMode = null;
   pp.close();
 });

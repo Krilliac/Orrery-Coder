@@ -343,3 +343,207 @@ test('quantileAbs: nearest-rank quantile of magnitudes', () => {
   assert.equal(P.quantileAbs(big, 1), 50);
   assert.deepEqual(Array.from(big.slice(6, 9)), [1, -50, 1], 'the input is not reordered');
 });
+
+// ---- generated output -------------------------------------------------------------------------------------
+const tok = (i, extra = {}) => ({ i, id: 40 + i, text: `t${i}`, shown: `t${i}`, doc: 0, pos: i, doc_start: false, ...extra });
+const genOf = (i, extra = {}) => ({
+  from_pos: i - 1, p: 0.5, rank: 0, mode: 'greedy', p_sampling: null,
+  top: [0, 1, 2, 3, 4].map((k) => ({ id: 40 + i + k, text: `t${i + k}`, p: 0.5 / (k + 1), p_sampling: null, chosen: k === 0 })),
+  ...extra,
+});
+const OUT_META = {
+  ...META, n_tokens: 5, prompt_len: 2, output_len: 3, stop_reason: 'max_new_tokens',
+  checkpoint: { name: '1b-stage-4.28B' },
+  mask: { doc_start_token: '<|file_sep|>' },
+  generation: { max_new_tokens: 3, budget: 3, temperature: 0, top_p: 1, seed: null, mode: 'greedy', trace_check: { top1_match: true, max_abs_dp: 0 } },
+  output: { start: 2, text: 't2 t3 t4', ids: [42, 43, 44], stop_token_included: false },
+  tokens: [tok(0), tok(1), tok(2, { output: true, gen: genOf(2) }), tok(3, { output: true, gen: genOf(3) }), tok(4, { output: true, gen: genOf(4) })],
+  timing: { ...META.timing, generate_s: 1.234, trace_s: 0.33, tokens_per_s: 2.43, total_s: 1.9 },
+};
+
+test('promptLen / outputLen / isOutput: a run without the fields is all prompt', () => {
+  assert.equal(P.promptLen(META), 2);
+  assert.equal(P.outputLen(META), 0);
+  assert.equal(P.isOutput(META, 1), false);
+  assert.equal(P.promptLen(OUT_META), 2);
+  assert.equal(P.outputLen(OUT_META), 3);
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map((i) => P.isOutput(OUT_META, i)), [false, false, true, true, true, false]);
+  assert.equal(P.promptLen(null), 0);
+  assert.equal(P.outputLen(null), 0);
+});
+
+test('normalizeGen: defaults, clamping to the server limits, strings from controls, junk ignored', () => {
+  assert.deepEqual(P.GEN_DEFAULTS, { max_new_tokens: 48, temperature: 0, top_p: 1, seed: null, rate: 2 });
+  assert.deepEqual(P.normalizeGen(null), P.GEN_DEFAULTS);
+  assert.deepEqual(P.normalizeGen({}), P.GEN_DEFAULTS);
+  assert.deepEqual(P.normalizeGen({ max_new_tokens: '120', temperature: '0.8', top_p: '0.95', seed: '7', rate: '4' }),
+    { max_new_tokens: 120, temperature: 0.8, top_p: 0.95, seed: 7, rate: 4 });
+  assert.equal(P.normalizeGen({ max_new_tokens: 999 }).max_new_tokens, 256);
+  assert.equal(P.normalizeGen({ max_new_tokens: -5 }).max_new_tokens, 0);
+  assert.equal(P.normalizeGen({ max_new_tokens: 12.6 }).max_new_tokens, 13);
+  assert.equal(P.normalizeGen({ max_new_tokens: 'abc' }).max_new_tokens, 48);
+  assert.equal(P.normalizeGen({ max_new_tokens: 0 }).max_new_tokens, 0, '0 is a value, not "missing"');
+  assert.equal(P.normalizeGen({ temperature: 9 }).temperature, 5);
+  assert.equal(P.normalizeGen({ temperature: -1 }).temperature, 0);
+  assert.equal(P.normalizeGen({ temperature: NaN }).temperature, 0);
+  assert.equal(P.normalizeGen({ top_p: 0 }).top_p, 0.01);
+  assert.equal(P.normalizeGen({ top_p: 3 }).top_p, 1);
+  assert.equal(P.normalizeGen({ seed: '' }).seed, null);
+  assert.equal(P.normalizeGen({ seed: null }).seed, null);
+  assert.equal(P.normalizeGen({ seed: -3 }).seed, 0);
+  assert.equal(P.normalizeGen({ seed: 2 ** 40 }).seed, 4294967295);
+  assert.equal(P.normalizeGen({ rate: 3 }).rate, 2, 'only the offered rates');
+});
+
+test('loadGen / saveGen: settings round-trip through storage; no storage or bad JSON gives the defaults', () => {
+  const data = {};
+  const storage = { getItem: (k) => (k in data ? data[k] : null), setItem: (k, v) => { data[k] = String(v); } };
+  assert.deepEqual(P.loadGen(storage), P.GEN_DEFAULTS);
+  assert.equal(P.saveGen(storage, { max_new_tokens: 96, temperature: 0.7, top_p: 0.9, seed: 11, rate: 8 }), true);
+  assert.deepEqual(JSON.parse(data[P.GEN_STORE_KEY]), { max_new_tokens: 96, temperature: 0.7, top_p: 0.9, seed: 11, rate: 8 });
+  assert.deepEqual(P.loadGen(storage), { max_new_tokens: 96, temperature: 0.7, top_p: 0.9, seed: 11, rate: 8 });
+  data[P.GEN_STORE_KEY] = '{not json';
+  assert.deepEqual(P.loadGen(storage), P.GEN_DEFAULTS);
+  data[P.GEN_STORE_KEY] = '{"max_new_tokens":100000,"temperature":"x"}';
+  assert.deepEqual(P.loadGen(storage), { ...P.GEN_DEFAULTS, max_new_tokens: 256 }, 'a stored value is normalised like any other');
+  assert.deepEqual(P.loadGen(null), P.GEN_DEFAULTS);
+  assert.equal(P.saveGen(null, P.GEN_DEFAULTS), false);
+  assert.equal(P.saveGen({ setItem() { throw new Error('quota'); } }, P.GEN_DEFAULTS), false);
+});
+
+test('genRequest: greedy sends no top-p or seed; a sampled run sends them, and no seed when it is left to the server', () => {
+  assert.deepEqual(P.genRequest(P.GEN_DEFAULTS), { max_new_tokens: 48, temperature: 0 });
+  assert.deepEqual(P.genRequest({ max_new_tokens: 0, temperature: 0, top_p: 0.5, seed: 9 }), { max_new_tokens: 0, temperature: 0 });
+  assert.deepEqual(P.genRequest({ max_new_tokens: 10, temperature: 0.8, top_p: 0.95, seed: 9 }), { max_new_tokens: 10, temperature: 0.8, top_p: 0.95, seed: 9 });
+  assert.deepEqual(P.genRequest({ max_new_tokens: 10, temperature: 0.8 }), { max_new_tokens: 10, temperature: 0.8, top_p: 1 });
+  assert.equal('rate' in P.genRequest({ rate: 8 }), false, 'the play rate is the page\'s business');
+  assert.equal(P.samplingText(P.GEN_DEFAULTS), 'Sampling: greedy (temperature 0)');
+  assert.equal(P.samplingText({ temperature: 0.8, top_p: 0.95, seed: 9 }), 'Sampling: T=0.8 · top-p=0.95 · seed 9');
+  assert.equal(P.samplingText({ temperature: 1 }), 'Sampling: T=1 · top-p=1 · seed random');
+});
+
+test('outputLabel names the checkpoint and says greedy or sampled with its settings', () => {
+  assert.equal(P.outputLabel(OUT_META), 'generated by 1b-stage-4.28B, greedy');
+  const sampled = { ...OUT_META, generation: { ...OUT_META.generation, mode: 'sampled', temperature: 0.8, top_p: 0.95, seed: 1234 } };
+  assert.equal(P.outputLabel(sampled), 'generated by 1b-stage-4.28B, sampled, T=0.8, top-p=0.95, seed=1234');
+  assert.equal(P.outputLabel({}), 'generated by the checkpoint, greedy');
+});
+
+test('stopText: one sentence per stop reason; nothing when no output was asked for', () => {
+  assert.equal(P.stopText({ ...OUT_META, stop_reason: 'eos' }), 'stopped at the end-of-sequence token');
+  assert.equal(P.stopText({ ...OUT_META, stop_reason: 'file_sep' }), 'stopped at <|file_sep|> (document boundary)');
+  assert.equal(P.stopText(OUT_META), 'stopped at the cap of 3 output tokens');
+  assert.equal(P.stopText({ ...OUT_META, stop_reason: 'window' }), 'stopped at the token window (5 tokens: prompt + output)');
+  assert.equal(P.stopText({ ...OUT_META, n_tokens: 2, output_len: 0, stop_reason: 'window' }), 'the prompt already fills the token window');
+  assert.equal(P.stopText({ ...META, stop_reason: null }), '');
+  assert.equal(P.stopText(META), '');
+  assert.equal(P.stopText(null), '');
+});
+
+test('chosenText: the probability, greedy or sampled, and the position whose output chose the token', () => {
+  assert.equal(P.chosenText(OUT_META.tokens[3], OUT_META.generation),
+    'Output token 3 “t3” (id 43): chosen with p = 50% (greedy: the most likely token) from the model\'s output at token 2.');
+  const sampledTok = tok(3, { gen: genOf(3, { mode: 'sampled', p: 0.031, rank: 6, p_sampling: 0.052 }) });
+  assert.equal(P.chosenText(sampledTok, { temperature: 0.8, top_p: 0.95, seed: 7 }),
+    'Output token 3 “t3” (id 43): chosen with p = 3.1% in the model\'s distribution (rank 7), 5.2% in the one sampled from (T=0.8, top-p=0.95, seed=7) from the model\'s output at token 2.');
+  assert.equal(P.chosenText(OUT_META.tokens[0], OUT_META.generation), '', 'a prompt token was not chosen by the model');
+});
+
+test('playSteps is finite: the output tokens once, from the first or from after the selection', () => {
+  assert.deepEqual(P.playSteps(OUT_META, 0), [2, 3, 4], 'from a prompt token: the whole output');
+  assert.deepEqual(P.playSteps(OUT_META, 1), [2, 3, 4]);
+  assert.deepEqual(P.playSteps(OUT_META, 2), [3, 4], 'from inside the output: carry on after the selection');
+  assert.deepEqual(P.playSteps(OUT_META, 3), [4]);
+  assert.deepEqual(P.playSteps(OUT_META, 4), [2, 3, 4], 'from the last token: play again from the start');
+  assert.deepEqual(P.playSteps(META, 0), [], 'no output, nothing to play');
+  assert.deepEqual(P.playSteps(null, 0), []);
+  assert.equal(P.playDelayMs(2), 500);
+  assert.equal(P.playDelayMs(8), 125);
+  assert.equal(P.playDelayMs('4'), 250);
+  assert.equal(P.playDelayMs(0), 500);
+  assert.equal(P.playDelayMs(NaN), 500);
+  assert.equal(P.playDelayMs(1e9), 10, 'never a zero-delay loop');
+});
+
+test('progressText follows the server\'s phases', () => {
+  assert.equal(P.progressText(null), '');
+  assert.equal(P.progressText({ phase: 'load', generated: 0, max_new_tokens: 48 }), ' · loading the model');
+  assert.equal(P.progressText({ phase: 'generate', generated: 17, max_new_tokens: 48 }), ' · generating: 17 of 48 tokens');
+  assert.equal(P.progressText({ phase: 'trace', generated: 48, max_new_tokens: 48 }), ' · 48 tokens generated, tracing prompt + output');
+  assert.equal(P.progressText({ phase: 'trace', generated: 0, max_new_tokens: 0 }), ' · tracing the prompt');
+  assert.equal(P.progressText({ phase: 'other' }), '');
+});
+
+test('timingText with output: prompt and output counts, generation time and rate, then the trace', () => {
+  assert.equal(P.timingText(OUT_META),
+    '2 prompt + 3 output tokens · generate 1.23 s (2.4 tokens/s) · forward 0.15 s · lens 0.18 s · total 1.9 s, model already in memory · cpu, 4 threads, bf16');
+  assert.match(P.timingText({ ...OUT_META, timing: { ...OUT_META.timing, tokens_per_s: 911.8 } }), /\(912 tokens\/s\)/);
+  // a run that generated nothing reads as before, whether or not the server knows about generation
+  const none = { ...META, prompt_len: 2, output_len: 0, timing: { ...META.timing, generate_s: 0, tokens_per_s: null } };
+  assert.equal(P.timingText(none), P.timingText(META));
+});
+
+test('validateRun with output: the lengths must add up and every output token must name the step that chose it', () => {
+  assert.equal(P.validateRun(OUT_META, ARCH), '');
+  assert.equal(P.validateRun({ ...META, prompt_len: 2, output_len: 0 }, ARCH), '');
+  assert.match(P.validateRun({ ...OUT_META, output_len: 2 }, ARCH), /do not add up/);
+  assert.match(P.validateRun({ ...OUT_META, prompt_len: 0, output_len: 5 }, ARCH), /do not add up/);
+  assert.match(P.validateRun({ ...OUT_META, prompt_len: 2, output_len: undefined }, ARCH), /do not add up/);
+  const noGen = { ...OUT_META, tokens: OUT_META.tokens.map((t, i) => (i === 3 ? tok(3) : t)) };
+  assert.match(P.validateRun(noGen, ARCH), /output token 3 does not say which step chose it/);
+  const shifted = { ...OUT_META, tokens: OUT_META.tokens.map((t, i) => (i === 3 ? tok(3, { gen: genOf(3, { from_pos: 3 }) }) : t)) };
+  assert.match(P.validateRun(shifted, ARCH), /output token 3/, 'the token at t must come from position t - 1');
+});
+
+test('truncationText counts the prompt, not prompt + output', () => {
+  const cut = { ...OUT_META, truncated: true, n_tokens_full: 900 };
+  assert.equal(P.truncationText(cut), 'TRUNCATED: the prompt is 900 tokens; only the first 2 ran. Everything shown is for those 2.');
+});
+
+test('Play output is built on a timeout chain, never on a frame loop or an interval', () => {
+  const play = source.slice(source.indexOf('function playOutput('), source.indexOf('async function copyOutput('));
+  assert.ok(play.length > 200, 'the play code was found');
+  assert.match(play, /setTimeout\(step, delay\)/);
+  assert.doesNotMatch(play, /setInterval|requestAnimationFrame|requestRender/, 'frames come only from the token selection each step makes');
+  assert.doesNotMatch(source, /requestAnimationFrame/);
+});
+
+test('the Output box remembers whether it was left open', () => {
+  const data = {};
+  const storage = { getItem: (k) => (k in data ? data[k] : null), setItem: (k, v) => { data[k] = String(v); } };
+  assert.equal(P.loadOutOpen(storage), true, 'open until the user folds it');
+  assert.equal(P.saveOutOpen(storage, false), true);
+  assert.equal(data[P.OUT_OPEN_KEY], '0');
+  assert.equal(P.loadOutOpen(storage), false);
+  P.saveOutOpen(storage, true);
+  assert.equal(P.loadOutOpen(storage), true);
+  assert.equal(P.loadOutOpen(null), true);
+  assert.equal(P.saveOutOpen(null, false), false);
+});
+
+test('fmtProb: a positive probability too small to print is "<1e-6", never 0; an exact 0 stays 0', () => {
+  assert.equal(P.fmtProb(0.25), '0.25');
+  assert.equal(P.fmtProb(0.000001), '0.000001');
+  assert.equal(P.fmtProb(4.9e-7), '<1e-6');
+  assert.equal(P.fmtProb(3.2e-9), '<1e-6');
+  assert.equal(P.fmtProb(0), '0');
+  assert.equal(P.fmtProb(null), '?');
+  assert.equal(P.fmtProb(NaN), '?');
+});
+
+test('altLabel: the accessible name of an alternative carries the token id, not only the tooltip', () => {
+  assert.equal(P.altLabel({ id: 43, text: 't3', p: 0.5, p_sampling: null, chosen: true }), 't3, token id 43, probability 50%, chosen');
+  assert.equal(P.altLabel({ id: 44, text: '·', p: 0.031, p_sampling: 0.052, chosen: false }), '␣, token id 44, probability 3.1%, sampling probability 0.052');
+  assert.equal(P.altLabel({ id: 45, text: 'x', p: 0.001, p_sampling: 3.2e-9, chosen: false }), 'x, token id 45, probability 0.1%, sampling probability <1e-6');
+  assert.equal(P.altLabel({ id: 46, text: 'y', p: 0.001, p_sampling: 0, chosen: false }), 'y, token id 46, probability 0.1%, sampling probability 0, outside the top-p nucleus');
+});
+
+test('the slow path (no KV cache) is said in the status line, with the reason', () => {
+  assert.equal(P.slowPathText(OUT_META), '', 'a run without the field, or with the cache, says nothing');
+  assert.equal(P.slowPathText({ ...OUT_META, generation: { ...OUT_META.generation, decode: 'kv_cache', decode_reason: null } }), '');
+  const slow = { ...OUT_META, generation: { ...OUT_META.generation, decode: 'recompute', decode_reason: 'the model returned no cache' } };
+  assert.equal(P.slowPathText(slow), 'slow path: no KV cache (the model returned no cache)');
+  assert.match(P.timingText(slow), /generate 1\.23 s \(2\.4 tokens\/s\) · slow path: no KV cache \(the model returned no cache\) · forward/);
+  assert.equal(P.slowPathText({ ...slow, generation: { ...slow.generation, decode_reason: null } }), 'slow path: no KV cache (the server gave no reason)');
+  assert.equal(P.slowPathText({ ...META, generation: { decode: 'recompute' } }), '', 'nothing was generated: nothing was slow');
+});
