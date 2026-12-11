@@ -3212,6 +3212,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow the run to read the training data more than once (each new epoch starts at a seeded offset)",
     )
     parser.add_argument("--worker-rank", type=int, default=0)
+    parser.add_argument(
+        "--worker-loader-state",
+        type=Path,
+        default=None,
+        help="DiLoCo worker only: JSON file holding this worker's data cursor. Written atomically after every sync round and "
+        "on exit; restored at start when the worker slice, seq-len, seed and shard digest still match (else a loud "
+        "warning and a fresh start). Without it the worker re-reads its slice from token 0 on every launch.",
+    )
+    parser.add_argument(
+        "--worker-data-start-tokens",
+        type=int,
+        default=0,
+        help="DiLoCo worker only: when no valid --worker-loader-state was restored, start this many tokens into the "
+        "worker's slice (rounded down to a whole --seq-len row; past the slice end it wraps into the next epoch, "
+        "which needs --allow-epochs).",
+    )
     parser.add_argument("--world-size", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--resume", type=Path, default=None, help="Optional HF checkpoint dir to initialize weights from")
@@ -3584,6 +3600,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--eval-batch-size", getattr(args, "eval_batch_size", None), 1)
     at_least("--val-tokens", args.val_tokens, 1)
     at_least("--world-size", args.world_size, 1)
+    at_least("--worker-data-start-tokens", getattr(args, "worker_data_start_tokens", 0), 0)
     if getattr(args, "sync_every", None) is None:
         args.sync_every = 50 if getattr(args, "diloco_role", None) is not None else 100
     at_least("--sync-every", args.sync_every, 1)
@@ -4173,6 +4190,140 @@ def _effective_family_args(args: argparse.Namespace, fam: FamilySpec) -> argpars
         else:
             setattr(eff, k, v)
     return eff
+
+
+# --- DiLoCo worker data-cursor persistence (--worker-loader-state / --worker-data-start-tokens) ---------------------
+_WORKER_LOADER_STATE_FORMAT = 1
+
+
+def _worker_loader_write_state(path: Path, loader: Any, step: int, *, base_seq_len: int, base_batch_size: int) -> bool:
+    """Atomically write ``loader.state_dict()`` as JSON (temp file in the same directory + ``os.replace``).
+
+    Returns False (after a warning) instead of raising: a failed cursor save must never kill the worker.
+    """
+    tmp: Path | None = None
+    try:
+        payload = {
+            "format": _WORKER_LOADER_STATE_FORMAT,
+            "written_at": datetime.now(timezone.utc).isoformat(),
+            "step": int(step),
+            "base_seq_len": int(base_seq_len),
+            "base_batch_size": int(base_batch_size),
+            "loader": loader.state_dict(),
+        }
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except BaseException as exc:  # noqa: BLE001 - includes OSError and a loader that is already closed
+        print(f"WARNING: could not save the worker loader state to {path}: {type(exc).__name__}: {exc}", flush=True)
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return False
+
+
+def _worker_loader_check_state(payload: Any, loader: Any, *, base_seq_len: int, base_batch_size: int) -> dict[str, Any]:
+    """Return the loader state held by a saved worker-cursor file, or raise ValueError naming the first mismatch."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("loader"), dict):
+        raise ValueError("not a worker loader state file (no 'loader' object)")
+    state = dict(payload["loader"])
+    cur = loader.state_dict()
+    for key in ("worker_rank", "world_size", "num_shard_files", "shard_start", "shard_end", "shard_len", "epoch_seed"):
+        if state.get(key) != cur.get(key):
+            raise ValueError(f"{key} mismatch: saved={state.get(key)!r} current={cur.get(key)!r}")
+    if bool(state.get("doc_shuffle", False)) != bool(cur.get("doc_shuffle", False)):
+        raise ValueError(f"doc_shuffle mismatch: saved={state.get('doc_shuffle', False)!r} current={cur.get('doc_shuffle', False)!r}")
+    saved_seq = payload.get("base_seq_len", state.get("seq_len"))
+    if saved_seq != base_seq_len:
+        raise ValueError(f"seq_len mismatch: saved={saved_seq!r} current={base_seq_len!r}")
+    if state.get("shard_sha256") is None:
+        state["shard_sha256"] = cur.get("shard_sha256")  # absent in the file: nothing to compare
+    elif state["shard_sha256"] != cur.get("shard_sha256"):
+        raise ValueError("shard_sha256 mismatch")
+    saved_bsz = payload.get("base_batch_size", state.get("batch_size"))
+    if cur.get("pack_mode") == "best_fit" and saved_bsz != base_batch_size:
+        # Packed rows are laid out per batch, so the cursor is only portable across batch sizes in token-stream mode.
+        raise ValueError(f"batch_size mismatch under pack_mode=best_fit: saved={saved_bsz!r} current={base_batch_size!r}")
+    # The cursor is a token count into the epoch (independent of batch_size) in the default concat mode.
+    return state
+
+
+def _worker_loader_start_tokens_state(loader: Any, start_tokens: int) -> dict[str, Any]:
+    """State that places ``loader`` ``start_tokens`` tokens into its slice (rounded down to a whole row of seq_len).
+
+    Whole epochs are skipped by advancing ``epoch`` (with the loader's own per-epoch offset), so a value past the
+    slice length wraps correctly. Raises ValueError when the loader cannot be positioned this way.
+    """
+    cur = loader.state_dict()
+    if cur.get("pack_mode") == "best_fit":
+        raise ValueError("--worker-data-start-tokens is not supported with --pack-mode best_fit")
+    seq = int(loader.seq_len)
+    skip = (int(start_tokens) // seq) * seq
+    shard_len = int(loader.shard_len)
+    epoch, cursor = divmod(skip, shard_len)
+    if epoch > 0 and not loader.allow_epochs:
+        raise ValueError(
+            f"{skip:,} start tokens is past the worker slice of {shard_len:,} tokens and --allow-epochs is off"
+        )
+    cur["cursor"] = cursor
+    cur["epoch"] = epoch
+    cur["epoch_offset"] = loader._offset_for_epoch(epoch) if epoch > 0 else int(cur["epoch_offset"])
+    cur["tokens_yielded"] = int(cur.get("tokens_yielded", 0)) + skip
+    if "rows_yielded" in cur:
+        cur["rows_yielded"] = int(cur["rows_yielded"]) + skip // seq
+    return cur
+
+
+def _worker_loader_restore_or_skip(
+    path: Path | None, start_tokens: int, loader: Any, *, base_seq_len: int, base_batch_size: int
+) -> str:
+    """Resume the worker's data cursor from ``path`` when it is valid, else apply ``start_tokens``; never raises.
+
+    Prints and returns the ``WORKER_LOADER_RESUMED`` / ``WORKER_LOADER_FRESH`` line.
+    """
+    reason = "no --worker-loader-state"
+    if path is not None:
+        path = Path(path)
+        try:
+            if not path.exists():
+                reason = f"no saved state at {path}"
+            else:
+                with open(path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                state = _worker_loader_check_state(payload, loader, base_seq_len=base_seq_len, base_batch_size=base_batch_size)
+                loader.load_state_dict(state)
+                line = (
+                    f"WORKER_LOADER_RESUMED cursor={loader.cursor} tokens_yielded={loader.tokens_yielded} "
+                    f"epoch={loader.epoch}"
+                )
+                print(line, flush=True)
+                return line
+        except Exception as exc:  # noqa: BLE001 - a bad or stale state file must never crash the worker
+            reason = f"saved state at {path} rejected ({type(exc).__name__}: {exc})"
+            print(f"WARNING: worker loader state not restored: {reason}; starting from the fresh position.", flush=True)
+    if start_tokens > 0:
+        try:
+            loader.load_state_dict(_worker_loader_start_tokens_state(loader, start_tokens))
+            reason += f"; --worker-data-start-tokens={start_tokens} applied"
+        except Exception as exc:  # noqa: BLE001
+            reason += f"; --worker-data-start-tokens={start_tokens} not applied ({type(exc).__name__}: {exc})"
+            print(f"WARNING: {reason}", flush=True)
+    line = (
+        f"WORKER_LOADER_FRESH reason={reason!r} cursor={loader.cursor} tokens_yielded={loader.tokens_yielded} "
+        f"epoch={loader.epoch}"
+    )
+    print(line, flush=True)
+    return line
 
 
 def _build_train_loader(
@@ -5009,6 +5160,12 @@ def _main_body(
     diloco_coord: AsymmetricDiLoCoCoordinator | None = None
     diloco_worker: AsymmetricDiLoCoWorker | None = None
     resumed_extra: dict[str, Any] = {}
+    worker_loader_state_path: Path | None = (
+        Path(args.worker_loader_state)
+        if getattr(args, "diloco_role", None) == "worker" and getattr(args, "worker_loader_state", None) is not None
+        else None
+    )
+    worker_loader_step = 0
 
     shard_loader: PinnedShardLoader | MixedFamilyLoader | None = None
     packer: PackedTokenStream | None = None
@@ -5127,6 +5284,20 @@ def _main_body(
                 f"NOTE: val.bin holds fewer than --val-tokens={args.val_tokens:,}; validating on {val_slice_tokens:,} tokens.",
                 flush=True,
             )
+        if getattr(args, "diloco_role", None) == "worker" and (
+            worker_loader_state_path is not None or int(getattr(args, "worker_data_start_tokens", 0)) > 0
+        ):
+            if isinstance(shard_loader, PinnedShardLoader):
+                _worker_loader_restore_or_skip(
+                    worker_loader_state_path,
+                    int(args.worker_data_start_tokens),
+                    shard_loader,
+                    base_seq_len=int(args.seq_len),
+                    base_batch_size=int(args.batch_size),
+                )
+            else:
+                print("WORKER_LOADER_FRESH reason='worker loader state is not supported with --data-families'", flush=True)
+                worker_loader_state_path = None
         print(
             f"Loaded pretokenized shards from {train_desc}, "
             f"rank={args.worker_rank}/{args.world_size} ({shard_loader.shard_len:,} train tok), "
@@ -6615,6 +6786,7 @@ def _main_body(
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.
                 new_loader_state = shard_loader.state_dict() if shard_loader is not None else None
                 steps_completed = step + 1
+                worker_loader_step = steps_completed
                 boundary_tokens = tokens_seen
                 boundary_non_pad = non_pad_tokens
                 if shard_loader is not None:
@@ -6779,6 +6951,11 @@ def _main_body(
                                 diloco_round_tokens = 0
                                 diloco_round_steps = 0
                                 in_sync_critical = False
+                                if worker_loader_state_path is not None and shard_loader is not None:
+                                    _worker_loader_write_state(
+                                        worker_loader_state_path, shard_loader, steps_completed,
+                                        base_seq_len=int(args.seq_len), base_batch_size=int(args.batch_size),
+                                    )
                                 _log_event("diloco_sync", step=steps_completed, **sync_rec)
                                 print(f"  [DiLoCo-v2 worker] {sync_rec}", flush=True)
                                 if (
@@ -7514,6 +7691,11 @@ def _main_body(
             diloco_coord.stop_transport()
         if diloco_worker is not None:
             diloco_worker.close()
+        if worker_loader_state_path is not None and shard_loader is not None and worker_loader_step > 0:
+            _worker_loader_write_state(
+                worker_loader_state_path, shard_loader, worker_loader_step,
+                base_seq_len=int(args.seq_len), base_batch_size=int(args.batch_size),
+            )
         if shard_loader is not None:
             shard_loader.close()
 
