@@ -253,8 +253,9 @@ python orrery-zero/ops/neural_map/server.py --run-dir "$ORRERY_RUN_DIR" --tok-di
 Options (`main` in `neural_map/server.py`): `--host` (default `127.0.0.1`; any non-loopback host is refused),
 `--port` 8789, `--status-url` (default `http://127.0.0.1:8788/api/status`, the Command Center, used for
 live telemetry), `--watch-interval` 120 s, `--snapshot-dir` (serve snapshots from another directory, read
-only) and `--exports-dir` (the HF exports offered to prompt mode; default `<run-dir>/exports`). The server
-prints `ORRERY_NEURAL_MAP_READY ...`.
+only), `--exports-dir` (the HF exports offered to prompt mode; default `<run-dir>/exports`), and the
+read-only overlay inputs of §2.11: `--baseline-dir`, `--token-histogram`, `--fim-rate`,
+`--train-state [ID=]PATH` (repeatable). The server prints `ORRERY_NEURAL_MAP_READY ...`.
 
 The page needs Three.js r160+ (`three.module.min.js` and `OrbitControls.js`), which are **not in the
 repository**: place them in `$ORRERY_RUN_DIR/neural_map/vendor/` or `orrery-zero/ops/neural_map/vendor/`
@@ -262,8 +263,10 @@ repository**: place them in `$ORRERY_RUN_DIR/neural_map/vendor/` or `orrery-zero
 
 Server routes: `GET /` (page with the CSRF token injected), `/vendor/<name>`, `/api/live` (proxy of the
 Command Center status), `/api/snapshots` (index plus sync state), `/api/snapshot/<id>.json|.bin`
-(path-confined), `/prompt_mode.js` and `/api/prompt/*` (§2.10); `POST /api/rescan` and
-`POST /api/prompt/run` need a loopback Host/Origin and `X-Orrery-Token`. A watcher thread
+(path-confined), `/prompt_mode.js` and `/api/prompt/*` (§2.10), and the overlay routes `/overlays.mjs`,
+`/api/overlays/run`, `/api/overlays/snapshot/<id>` and `/api/overlays/opt/<id>.opt.f16` (GET only,
+§2.11); `POST /api/rescan` and `POST /api/prompt/run` need a loopback Host/Origin and `X-Orrery-Token`.
+A watcher thread
 re-extracts when new checkpoints appear and enough RAM is free (`maybe_sync_checkpoints`, `watcher_loop`).
 
 ### 2.2 Extracting snapshots
@@ -313,12 +316,13 @@ Each element is either **measured** (driven by numbers read from the snapshot's 
 | KV heads, 4 per storey (diamonds) | measured | size ∝ $\sqrt{\lVert W_K\rVert \lVert W_V\rVert}$ (`kn`, `vn`); colour by lens from `kd`/`vd`; ring arc = value-projection effective rank / 128 (`vrk`) |
 | Q heads, 16 per storey in 4 clusters (spheres) | measured | size ∝ output-projection norm $\lVert W_O\rVert$ (`on`); colour by lens; ring arc = effective rank of $W_Q$ / 128 (`rk`); each cluster of 4 shares the KV diamond at its focus |
 | GQA fans | structural | lines from each KV diamond to the 4 Q heads that share it |
-| QK-norm + RoPE band (annulus between KV and Q) | measured edges, structural lanes | inner gold edge ∝ `k_norm_mean`, outer cyan edge ∝ `q_norm_mean`; the five rotating dash lanes illustrate RoPE frequencies |
+| QK-norm + RoPE band (annulus between KV and Q) | measured edges, structural rings | inner gold edge ∝ `k_norm_mean`, outer cyan edge ∝ `q_norm_mean`. Between them a plain gradient, and on the storey that is selected or under the pointer 64 rings, one per RoPE dimension pair (θ = 10,000, head_dim 128), pair 0 (wavelength 6.28 tokens) innermost and pair 63 (54,410 tokens) outermost. A ring with *n* ≥ 1 turns across the 2,048-token training window is drawn as *n* dashes, smoothed over one pixel so that dashes too fine to resolve settle at their mean brightness; a ring with less than one turn is one arc covering that fraction of the circle. Hovering brightens the ring and names the pair, its rad/token, wavelength and turns. A model with more than 64 pairs still gets 64 rings, each standing for a run of pairs and drawn with the first one's turns; the tooltip names the run. Computed from the config, nothing learned (§2.11). Without overlay data the band keeps its five illustrative dash lanes |
 | Value-residual rails and taps (magenta) | measured | four rails carry layer 0's values (one per KV group) up the stack; each tap's width and brightness ∝ $\lvert 1-\lambda\rvert$; gold taps mark $1 - \lambda > 1$ ($\lambda < 0$) |
 | SwiGLU neuron field (outer disc) | measured, with fixed jitter | all 5,632 neurons per storey. Radius: 5 % + 75 % × normalised energy + 20 % × a fixed per-neuron random value, of the span from the inner to the outer field radius. Angle: the `angle` channel ± 0.15 rad of per-neuron jitter, plus a twist of 0.045 rad per storey. Height: gate/up cosine clamped to ±0.8, × 0.95, plus a small hash offset. Colour by lens; a density slider subsamples, the top tail of the active lens is always drawn (neuron vertex shader in `index.html`) |
 | Gate/up/down ribs | structural | two feeds (gate, up) leave the pre-MLP ring, one line (down) returns to the spine; brightness follows per-stage mean norms when the snapshot has them |
 | Inter-layer circuits (curves between storeys) | measured | composition scores (§2.5): cyan Q, gold K, magenta V between adjacent layers; mint "Q2" across one skipped layer; brightness ∝ score; only the top-% set by a slider is drawn |
 | Embedding base (point cloud under L0) | measured | up to 960 token embeddings projected on a fixed 3-D PCA basis; colour = token category (special, keyword/operator, syntax, identifier, general text) |
+| Under-trained token rings (on the embedding base) | measured | a solid pink ring for every id **never seen in training data** (zero count in the shard token histogram) and a dashed amber ring for every **weak** id (seen in training, but among the 50 rows most aligned with the mean of the never-seen rows), at the row's own PCA position, 19 px at any distance, each with a dark outer stroke. The two flags differ in shape as well as colour. Rows that land on one point get one count label on a leader line (a small count badge when a storey is selected or the view is steep) and one tooltip listing them; a single ring's tooltip gives the token text, its score, rank, shard count and row norm (§2.11) |
 | Tied-embedding ribbons (two helices, cyan to gold) | structural | the input embedding and the LM head are one matrix; photons run both ways to say "shared", not "flow" |
 | Crown | measured | gold ring radius and crown size ∝ mean gain of the final RMSNorm |
 | Attention-mask plate (small panel by the base) | structural | causal ∧ same-document mask, drawn for three example documents; not data |
@@ -339,7 +343,8 @@ Each element is either **measured** (driven by numbers read from the snapshot's 
 
 ### 2.4 Lenses
 
-A lens chooses what colour encodes (`setLens`; order `plasticity`, `energy`, `cos`, `depth`):
+A lens chooses what colour encodes (`setLens`; order `plasticity`, `energy`, `cos`, `depth`, then the
+overlay lens `NorMuon row gain`, index 4, which `overlays.mjs` adds):
 
 | Lens | Neurons | Heads | Scale |
 |---|---|---|---|
@@ -347,6 +352,7 @@ A lens chooses what colour encodes (`setLens`; order `plasticity`, `energy`, `co
 | **Energy ‖W‖** | `energy` | Q: $\sqrt{\lVert W_Q\rVert \lVert W_O\rVert}$ | same construction from energy statistics |
 | **Gate·Up cosine** | `cos`, fixed scale −0.45…+0.45 | KV-group tint (no head value) | fixed |
 | **Layer depth** | storey index L0…L19 | storey index | fixed |
+| **NorMuon row gain** | NorMuon's per-row normalisation gain of the neuron, $\sqrt{g_\text{gate}\,g_\text{up}}$ (§2.11). Above 1×: a row whose orthogonalised update has been small, boosted toward the average. Below 1×: a row whose update has been large, damped. It is not the size of the step the row takes | Q: mean gain of the head's 128 Q rows; KV: $\sqrt{\bar g_K\,\bar g_V}$ | one symmetric log scale with 1× at the centre: both ends are the same ratio from 1×, set by the wider of the 5th and 95th percentile over all neurons, and the tick labels are the gains drawn there. Neutral grey, a greyed bar and a "—" tick = no optimizer state for this snapshot |
 
 Because the plasticity and energy scales are re-fitted for every snapshot, colours compare elements
 **within** one snapshot; the same colour in two snapshots does not mean the same value.
@@ -617,6 +623,126 @@ the viewer is unaffected.
 For scripted captures the page exposes `window.__orreryPrompt` (`open`, `close`, `setText`, `run`,
 `selectToken`, `setLens('acts' | 'attn' | 'lens')`, `setScope('token' | 'peak' | 'mean')`, `state`).
 
+### 2.11 Training-signal overlays
+
+`overlays.py` (server side) and `overlays.mjs` (page side) add signals that are not in a snapshot's weight
+statistics. Each is tagged **measured** (read from a checkpoint, a training state, a metrics log or an
+evaluation receipt) or **structural** (computed from the run's configuration). Where the source is absent
+the page says so ("not recorded", "no optimizer state for this snapshot", "no benchmark receipt"); nothing
+is filled in. Everything is read-only on checkpoints, states and logs.
+
+**Extraction.** Run-level data is computed on request from `metrics.jsonl` and
+`cloud_relay/cloud_metrics.jsonl`. Per-snapshot data needs the checkpoint (and, for the optimizer, a
+training state), so it is written once to sidecars under `$ORRERY_RUN_DIR/neural_map/overlays/`:
+
+```console
+CUDA_VISIBLE_DEVICES=-1 python orrery-zero/ops/neural_map/overlays.py --run-dir "$ORRERY_RUN_DIR" \
+    [--out-dir DIR] --tok-dir "$ORRERY_TOK_DIR" --token-histogram "$SHARDS/token_histogram.npy" \
+    [--fim-rate R] [--train-state [ID=]PATH ...] [--only ID ...] [--no-hash] [--force]
+```
+
+`<id>.json` holds the under-trained scan, the optimizer summary, the FP8 facts of the state, the run
+that wrote the state with its schedule config (`state_run`), the SHA-256 of the weight file and the inputs
+the sidecar was built with; `<id>.opt.f16` is a little-endian float16 `[20, 5632, 2]` array (gate-row and
+up-row gain of every neuron); `model_config.json` is the first export's `config.json` subset. A sidecar is
+written when it is missing, with `--force`, or when an input it was built without has arrived (a token
+histogram, a training state, the weight file); a rewrite after the weights have left the disk keeps the
+scan and hash made while they were there. The server's watcher runs the same sync when it was started with
+`--token-histogram` or `--train-state`; when nothing needs writing it loads nothing, and a state given
+without an `ID=` prefix is opened once to find its snapshot and not again while the file and the snapshot
+list are unchanged. `snapshot_dir` and `overlay_dir` are parameters of `sync_overlays` and `handle_get`
+(default `neural_map/snapshots` and the `overlays` directory beside it); the server always passes
+`<run-dir>/neural_map/overlays`, so `--snapshot-dir` stays read only. A logged `lr_mult` is looked up in the
+snapshot's own run log; only an export may borrow the other run's record, the panel says which log it came
+from, and a borrowed multiplier is never multiplied by a base LR. A cloud snapshot without its own state shows
+"peak LR and scheduled multiplier: not recorded for this snapshot", with another relay state's config on a
+separate hint line. A `--train-state` file that does not exist is skipped with a log line, with or without an
+`ID=` prefix. A training state is opened with
+`mmap=True, weights_only=True`, reduced one tensor at a time, and two states are never open together. A
+state without an `ID=` prefix is matched to snapshots by step, or for a cloud state by hand-off tokens +
+`tokens_seen`; before it is used its norm gains and value lambdas are compared with the snapshot's
+(`state_consistency`), and a state that does not match is reported as `state_mismatch`, not shown.
+
+| Signal | Kind | Source | What is shown |
+|---|---|---|---|
+| Under-trained tokens | measured | `eval/undertrained_tokens.py` on the snapshot's `embed_tokens.weight` and the shard `token_histogram.npy` | Rings on the embedding base (§2.3), a legend entry for each kind, a Global Anatomy card with the count of ids never seen in training data, and the full list in the panel (weak ids first, each group under its own header). Score = cosine of the row to the mean of the never-seen rows. "Never seen" is a statement about the training data; the Optimizer tab's "rows the optimizer never updated" is a separate test on `exp_avg_sq` and can be 0 while this count is not |
+| RoPE spectrum | structural | `rope_theta`, `head_dim` of the trainer's `run_config.model_config` (else a checkpoint `config.json`); window = training `seq_len` | The 64 rings of the selected or hovered storey's band (§2.3) and a wavelength chart with the training window marked |
+| Document mask | structural | `intra_doc_mask`, `bos_token_id` of the same config | A note in the band tooltip and the *RoPE & mask* tab: on packed training rows positions restart at each `<\|file_sep\|>` and attention is blocked across files. The live mask demo is not part of this panel |
+| Optimizer state | measured | `optimizer_state_dict` of a training state | *Optimizer state* tab: momentum Frobenius norm of every Muon tensor per layer, the NorMuon row-gain range per layer, AdamW `exp_avg_sq` (mean, max, zero share) for the embedding, norm gains and scalars, and the number of embedding rows whose `exp_avg_sq` is all zero. The *NorMuon row gain* lens (§2.4). Without a state the tab says how to supply one and lists the snapshots that have one as buttons |
+| Schedule | structural curves, measured points | local: last `run_start` of `metrics.jsonl` and `diloco_sync` records. Cloud relay: `extra.run_config` of a supplied relay training state, `cloud_relay/handoff_receipt.json`, cloud `train` records | *Schedule* tab: the **local run_start schedule** (WSD: warmup, stable, decay) with its decay start and FP8 → BF16 switch, both labelled as the local config's; the **cloud relay schedule** as a band starting at the hand-off when a relay state records it, otherwise "not recorded (cloud relay runs its own schedule)"; the recorded `lr_mult` of each run; the hand-off line; a diamond and a chip for the logged LR at every snapshot; "you are here" and a marker for live |
+| FP8 precision | structural or measured, per run | local: `lowprec_opts` of the last `run_start`, and the trainer's `ocp_fp8_decay_to_bf16` record when it has been logged. Cloud: the snapshot's own relay training state. `orrery/lowprec_training.py` | *FP8 precision* tab: the regime of the selected snapshot and of every snapshot, each from the config of the run that trained it; a cloud snapshot without its own state reads "not recorded"; whether the state stores any scale or amax tensor |
+| Benchmark | measured | `<label>.baseline.json` receipts in `--baseline-dir` ([EVALUATION.md §3](EVALUATION.md#3-what-a-receipt-contains)) | *Benchmark* tab: anchor BPB and macro BPB; per suite pass@1 with its 95 % interval and validity flag, repetition rate, output-limit rate, EOS and stop-string rates. A suite that is not `ok` shows its status and no rate |
+
+**What NorMuon stores, and what the lens shows.** For every Muon-handled matrix the optimizer state holds
+`momentum_buffer` (same shape as the weight) and, with NorMuon, `normuon_v` of shape `[rows, 1]`: one
+second moment per output row, `v ← β₂ v + (1 − β₂) · mean over columns of (orthogonalised update)²`
+(`normuon_normalize_` in `orrery/muon.py`). The update of a row is divided by `sqrt(v) + 1e-8`, and each
+matrix block is then rescaled to the Frobenius norm it had before. The lens shows that division as a
+**row gain** relative to the block: `g_j = inv_j / rms(inv)` with `inv = 1 / (sqrt(v) + 1e-8)`
+(`normuon_row_gain`); 1× is the block's RMS gain.
+
+Read it as follows. A gain above 1× marks a row whose orthogonalised update has been *small*; NorMuon
+boosts it toward the block average. A gain below 1× marks a row whose update has been large and is damped.
+The gain is **not** the size of the step the row takes, and not a learning rate: it cancels the row's own
+update norm, so after it the rows' steps are about equal. On a tall block driven through momentum,
+Newton–Schulz and NorMuon with rows of very different gradient scale, the gain's 5th–95th percentile range
+spans a factor of 7.9 while the rows' step norms span 1.37, and the two are uncorrelated (r = −0.09); the
+gain tracks the inverse of the row's orthogonalised-update norm (r = −0.99 in log space).
+`test_row_gain_is_the_factor_normuon_applies` and `test_row_gain_is_not_the_step_size` pin both statements.
+
+Blocks follow the trainer's split of the fused projections: `gate_up_proj` is two blocks of 5,632 rows
+(gate, up), so each neuron has two gains and the lens shows their geometric mean; `qkv_proj` is three
+blocks (Q 2,048 rows, K 512, V 512), summarised per head; the rows of `o_proj` and `down_proj` are
+residual-stream dimensions, not neurons or heads, so they appear in the tab as per-tensor ranges only. A
+row whose `v` is 0 has never been updated and is drawn as "no data".
+
+**Mapping state entries to names.** The state is keyed by parameter index, so names are rebuilt by the
+grouping rules of `HybridMuonAdamW.from_model` (Muon, AdamW with decay, AdamW without decay, in that
+order) and checked: the groups must be exactly those pools with those sizes, and every buffer shape must
+equal its parameter's. Anything else (a separate embedding or head group, an Engram table, frozen
+parameters, int8 momentum) is reported as `mapping_failed`.
+
+**Two runs, two configs.** The cloud relay is a separate `train_lm` run started by
+`ops/stage1_cloud_relay.py` with its own arguments (its own warm-up, total tokens and FP8 flags), so the
+local `run_start` record says nothing about it. Every snapshot is put on one side: *cloud* when its training
+state counts tokens from the hand-off and was not written by a local run id, when it was pulled from the
+relay's checkpoints (`hf_cloud`), or when it is an export from after the hand-off; *local* otherwise (a
+`live_pt` checkpoint is a file of the local run directory, and the export at the hand-off is the local run's
+last state). A local snapshot uses the local `run_start` config. A cloud snapshot uses the schedule and FP8
+config recorded in its own training state; without one its regime, peak LR and scheduled multiplier are
+"not recorded (cloud relay runs its own schedule)". When another relay state has been supplied, its config
+is drawn as the cloud relay schedule and named as a hint on such snapshots ("applies here only if this
+snapshot comes from the same relay run"), never shown as the snapshot's own regime. Whenever the local
+switch point appears (chart, cards, notices) it is labelled as the local config's.
+
+**FP8.** With the `tensorwise` recipe each FP8 matmul computes its scale on the fly, `amax(|x|) / 448` for
+the forward E4M3 operands and `/ 57344` for the backward E5M2 gradient. The cached weight scales are
+module buffers registered with `persistent=False`, so no scale and no amax history reaches a training
+state; the tab says so and shows the regime per snapshot instead. For the local run the switch is where
+the trainer logged `ocp_fp8_decay_to_bf16` (measured) once that record exists, and until then the configured
+point `floor((1 − fp8_decay_to_bf16_frac) × total_tokens)` of the last `run_start` record (structural). For
+a relay state the same formula is applied to its own config, counted from the hand-off. When a local
+snapshot's own training state records another `fp8_decay_to_bf16_frac`, a "Configs disagree" notice sits
+above the cards; on a cloud snapshot the notice reads "Two runs, two configs".
+
+**Receipt matching.** A receipt belongs to a snapshot when one of its `checkpoint.weights_sha256` values
+equals the snapshot's weight hash (`identity.weight_sha256` of a cloud snapshot, or the hash of the
+safetensors file recorded in the overlay sidecar); failing that, when its `checkpoint.label` equals the
+snapshot's `tag` (the export directory name) and the receipt's `training_progress` step and global tokens,
+where both sides record them, equal the snapshot's. A label match with different progress is refused and
+the reason says so. The tab says which rule matched and whether progress was cross-checked; a label match
+is the weaker one. Without receipts the tab reads "No benchmark receipt for this snapshot".
+
+Page controls: the *Training signals* button in the top bar, or `T`, opens the panel and `Esc` closes it
+(both go through the page's `keyAction`, so not while typing, on key repeat or under the Architecture
+dialog); focus moves to the active tab and returns to the button. Its tabs are Schedule, Optimizer state,
+FP8 precision, Benchmark, Under-trained tokens and RoPE & mask; `←`/`→`/`Home`/`End` move along them. The
+two extra Global Anatomy cards are buttons that open the matching tab. Below 1,180 px the panel spans the
+window like the Architecture overlay and its tab row scrolls sideways. If the prompt-mode panel
+(`#pm-panel`) is on screen, the panel pulls its own edge in instead of covering it. `window.__orreryOverlays`
+(`open(tab)`, `close()`, `current()`, `markers()`, `markerScreen(i)`, `optReady()`, `rope`) is an automation
+hook, unused by the page.
+
 ---
 
 ## 3. `relay_watch.py`
@@ -714,7 +840,8 @@ Command Center panel crops. The optional third argument limits either script to 
 python -m pytest -q orrery/tests/test_ops_cloud_viewers.py orrery/tests/test_relay_watch.py \
     orrery/tests/test_dashboard_frontend.py orrery/tests/test_neural_map_frontend.py \
     orrery/tests/test_ops_snapshot_identity.py orrery/tests/test_ops_progress_freshness.py \
-    orrery/tests/test_neural_map_edge_deltas.py orrery/tests/test_neural_map_prompt_mode.py
+    orrery/tests/test_neural_map_edge_deltas.py orrery/tests/test_neural_map_overlays.py \
+    orrery/tests/test_neural_map_prompt_mode.py
 ```
 
 Both `*_frontend` tests run `node --test orrery/tests/js/*.mjs`; a missing `node` is a failure, not a
@@ -722,7 +849,12 @@ skip. The Neural Map test also runs the extractor on small random CPU tensors in
 `test_ops_cloud_viewers.py` covers the viewers, the HF cloud bridge, security and path hygiene.
 `test_ops_snapshot_identity.py` pulls snapshots from an in-memory Hub whose pointer moves between reads,
 `test_ops_progress_freshness.py` drives the bridge with a fake job backend and a test clock, and
-`test_neural_map_edge_deltas.py` runs `sync_all` on a 4-layer toy model.
+`test_neural_map_edge_deltas.py` runs `sync_all` on a 4-layer toy model. `test_neural_map_overlays.py`
+covers §2.11 with synthetic tensors: the schedule against `train_lm.LRSchedule`, the under-trained scan
+against `eval/undertrained_tokens.py`, the optimizer mapping and row gains against a real
+`HybridMuonAdamW` stepped on a tiny module, what the row gain is and is not on a Newton–Schulz tall block,
+the cloud relay's separate config, the logged FP8 switch, the sidecar redo rule, a schema-accurate receipt fixture, the overlay routes, and
+`node --test orrery/tests/js/neural_map_overlays.test.mjs`.
 `test_neural_map_prompt_mode.py` traces a 3-layer random model (shapes, last logit-lens row = the model's
 logits, activations and attention against a manual forward, the document mask), drives the engine's
 limits (token cap, one run at a time, low RAM, idle unload), starts the real HTTP handler on a loopback

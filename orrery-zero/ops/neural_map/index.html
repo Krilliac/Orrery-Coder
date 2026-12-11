@@ -609,7 +609,19 @@
       <div><i class="sw" style="background:linear-gradient(90deg,#ffc66b,#4fd8ff)"></i></div>
       <div class="nm">QK-Norm + RoPE band<small>dashed annulus between KV and Q</small></div>
       <div class="ds"><span class="tag meas">measured</span>Edge lines: inner (gold) brightness ∝ <code>k_norm_mean</code>, outer (cyan) ∝ <code>q_norm_mean</code> — the QK-RMSNorm gains applied before the dot product.
-        <span class="tag struct">structural</span>The five rotating dash lanes stand for rotary position embedding (θ = 10000, 64 frequency pairs per head, geometric spacing): each lane halves in frequency and turn rate. This run's config has <code>intra_doc_mask</code> on: on packed rows (training, and validation scored with <code>packed_doc_mask</code>) the model derives the position ids itself and they restart at 0 at every document-start token (<code>bos_token_id</code> 15). Generation and plain evaluation use ordinary running positions.</div>
+        <span class="tag struct">structural</span>The band stands for rotary position embedding (θ = 10000, 64 frequency pairs per head, geometric spacing). On the storey you select or point at it shows 64 rings, one per pair, pair 0 (fastest) innermost: dashes are that pair's whole turns across the training window, a single arc is the fraction of one turn. Every other storey shows a plain gradient. This run's config has <code>intra_doc_mask</code> on: on packed rows (training, and validation scored with <code>packed_doc_mask</code>) the model derives the position ids itself and they restart at 0 at every document-start token (<code>bos_token_id</code> 15). Generation and plain evaluation use ordinary running positions.</div>
+
+      <div><i class="sw" style="background:linear-gradient(90deg,#294dc7,#ccd6eb,#ff8529)"></i></div>
+      <div class="nm">NorMuon row gain<small>fifth color lens</small></div>
+      <div class="ds"><span class="tag meas">measured</span>Read from the optimizer state of a training state, not from the weights. NorMuon keeps one second moment per output row of each Muon matrix and divides the row's orthogonalised update by its square root; the lens shows that gain relative to the matrix (1× at the centre, log scale, same ratio either side). Orange rows have had small updates and are boosted, blue rows large ones and are damped. It is not how far a row moves. Grey where no training state was supplied.</div>
+
+      <div><i class="sw" style="background:transparent;border:2px solid #ff3b6b;border-radius:50%;width:10px;height:10px"></i></div>
+      <div class="nm">Under-trained token flags<small>rings on the embedding base</small></div>
+      <div class="ds"><span class="tag meas">measured</span>From the snapshot's embedding table and the shard token histogram. Solid ring: a token id with zero count in the training data. Dashed ring (weak): seen in training, but its embedding row sits with the never-seen rows. Tight groups carry a count label.</div>
+
+      <div><i class="sw" style="background:linear-gradient(90deg,#b9a8ff,#4fd8ff,#ff7ac8)"></i></div>
+      <div class="nm">Training signals panel<small>top bar button, or T</small></div>
+      <div class="ds"><span class="tag meas">measured</span><span class="tag struct">structural</span>Tabs for the learning-rate schedule (configured curve per run against the logged multiplier), optimizer state, FP8 precision, benchmark receipts, the under-trained token list and the RoPE spectrum. Each tab says where its numbers come from and says "not recorded" where there is no source.</div>
 
       <div><i class="sw" style="background:linear-gradient(90deg,#f06bff,#ffc66b)"></i></div>
       <div class="nm">Value-residual V₀ path<small>magenta rails + taps</small></div>
@@ -1206,7 +1218,7 @@
   }
   // Global shortcut for a keydown, or null when the key belongs to the focused element.
   //   Escape        always (closes the dialog / clears the selection)
-  //   H, A          anywhere except while typing (letters never activate a button)
+  //   H, A, T       anywhere except while typing (letters never activate a button)
   //   Space, ← , →  only from the page background: on any interactive element they are that element's keys
   function keyAction(e) {
     if (!e || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return null;
@@ -1216,6 +1228,7 @@
     if (cls === 'typing') return null;
     if (k === 'h' || k === 'H') return e.repeat ? null : 'hud';
     if (k === 'a' || k === 'A') return e.repeat ? null : 'arch';
+    if (k === 't' || k === 'T') return e.repeat ? null : 'signals';
     if (cls === 'interactive') return null;
     if (k === ' ' || k === 'Spacebar') return e.repeat ? null : 'play';
     if (k === 'ArrowLeft') return 'prev';
@@ -1372,6 +1385,7 @@ const PALETTES = {
   energy:     [[0.0, [0.11, 0.15, 0.48]], [0.35, [0.22, 0.50, 1.00]], [0.70, [0.26, 0.92, 0.82]], [1.0, [1.00, 0.93, 0.58]]],
   cos:        [[0.0, [1.00, 0.42, 0.36]], [0.50, [0.26, 0.25, 0.62]], [1.0, [0.24, 0.94, 0.76]]],
   depth:      [[0.0, [0.22, 0.86, 1.00]], [0.50, [0.56, 0.48, 1.00]], [1.0, [1.00, 0.62, 0.30]]],
+  rowgain:    [[0.0, [0.16, 0.30, 0.78]], [0.50, [0.80, 0.84, 0.92]], [1.0, [1.00, 0.52, 0.16]]],   // overlays.mjs lens 4
 };
 const GROUP_TINT = [[0.35, 0.82, 1.00], [0.56, 0.61, 1.00], [0.77, 0.55, 1.00], [0.44, 0.94, 0.82]]; // KV group 0..3
 const COL = {
@@ -1724,6 +1738,7 @@ const neuronGeo = new THREE.BufferGeometry();
   neuronGeo.setAttribute('aMeta', new THREE.BufferAttribute(metaAttr, 3));
   neuronGeo.setAttribute('aDataA', new THREE.BufferAttribute(new Float32Array(TOTAL_NEURONS * 4), 4));
   neuronGeo.setAttribute('aDataB', new THREE.BufferAttribute(new Float32Array(TOTAL_NEURONS * 4), 4));
+  neuronGeo.setAttribute('aOverlay', new THREE.BufferAttribute(new Float32Array(TOTAL_NEURONS).fill(-1), 1)); // overlays.mjs lens 4; < 0 = no data
   neuronGeo.boundingSphere = SCENE_SPHERE.clone();
 }
 
@@ -1747,6 +1762,8 @@ const neuronUniforms = {
   uEnergyMax: { value: 3.0 },
   uDeltaMin: { value: 0.05 },
   uDeltaMax: { value: 0.45 },
+  uOvMin: { value: -1.0 },     // overlays.mjs lens 4: log2 of the NorMuon row gain at the two palette ends (symmetric)
+  uOvMax: { value: 1.0 },
 };
 
 const neuronMat = new THREE.ShaderMaterial({
@@ -1758,6 +1775,7 @@ const neuronMat = new THREE.ShaderMaterial({
     attribute vec3 aMeta;   // x=layer, y=index, z=hash jitter
     attribute vec4 aDataA;  // x=energy, y=gate.up cos, z=angle, w=delta
     attribute vec4 aDataB;
+    attribute float aOverlay; // overlay lens value (NorMuon row gain); < 0 = no data
 
     uniform float uTime;
     uniform float uPx;
@@ -1778,6 +1796,8 @@ const neuronMat = new THREE.ShaderMaterial({
     uniform float uEnergyMax;
     uniform float uDeltaMin;
     uniform float uDeltaMax;
+    uniform float uOvMin;
+    uniform float uOvMax;
 
     varying vec3 vColor;
     varying float vAlpha;
@@ -1790,6 +1810,7 @@ const neuronMat = new THREE.ShaderMaterial({
     ${glslPalette('palEnergy', PALETTES.energy)}
     ${glslPalette('palCos', PALETTES.cos)}
     ${glslPalette('palDepth', PALETTES.depth)}
+    ${glslPalette('palRowGain', PALETTES.rowgain)}
 
     void main() {
       float layer = aMeta.x;
@@ -1811,6 +1832,9 @@ const neuronMat = new THREE.ShaderMaterial({
       float intensity = eNorm;
       if (uLens < 0.5) intensity = dNorm;
       else if (uLens > 1.5 && uLens < 2.5) intensity = clamp(abs(gcos) * 2.2, 0.0, 1.0);
+      float oLog = log2(max(aOverlay, 1e-6));   // 1x sits at the palette centre of a symmetric log range (overlays.mjs optLensT)
+      float oNorm = clamp(oLog < 0.0 ? 0.5 - 0.5 * oLog / min(uOvMin, -0.01) : 0.5 + 0.5 * oLog / max(uOvMax, 0.01), 0.0, 1.0);
+      if (uLens > 3.5) intensity = aOverlay < 0.0 ? 0.16 : 0.28 + 0.72 * abs(oNorm - 0.5) * 2.0;
 
       // Density LOD: a low-discrepancy hash decides which neurons are drawn; the top tail of the lens always is.
       float h2 = fract(aMeta.y * 0.61803398875 + layer * 0.137);
@@ -1835,7 +1859,8 @@ const neuronMat = new THREE.ShaderMaterial({
       if (uLens < 0.5) col = palPlasticity(dNorm);
       else if (uLens < 1.5) col = palEnergy(eNorm);
       else if (uLens < 2.5) col = palCos(cNorm);
-      else col = palDepth(layer / 19.0);
+      else if (uLens < 3.5) col = palDepth(layer / 19.0);
+      else col = aOverlay < 0.0 ? vec3(0.30, 0.32, 0.36) : palRowGain(oNorm);   // no optimizer state: neutral grey
 
       vec3 shockCol = mix(vec3(0.30, 1.0, 0.72), vec3(1.0, 0.55, 0.62), 0.5 + 0.5 * sin(aFinal * 2.0));
       col = mix(col, shockCol, clamp(shock * 0.85, 0.0, 0.85));
@@ -2781,6 +2806,7 @@ function updateAttentionHeads(jA, jB, frac) {
       if (state.lens === 0) samplePalette(PALETTES.plasticity, (delta - qdLo) / qdSpan, _rgb);
       else if (state.lens === 1) samplePalette(PALETTES.energy, (en - enLo) / enSpan, _rgb);
       else if (state.lens === 2) { const t = GROUP_TINT[h >> 2]; _rgb[0] = t[0]; _rgb[1] = t[1]; _rgb[2] = t[2]; }
+      else if (state.lens > 3) overlayHost.headColor('Q', l, h, _rgb);
       else samplePalette(PALETTES.depth, l / 19, _rgb);
       if (isSel) { _rgb[0] = 1; _rgb[1] = 1; _rgb[2] = 1; }
       qBase.set(_rgb, i * 3);
@@ -2811,6 +2837,7 @@ function updateAttentionHeads(jA, jB, frac) {
       if (state.lens === 0) samplePalette(PALETTES.plasticity, (delta - kdLo) / kdSpan, _rgb);
       else if (state.lens === 1) samplePalette(PALETTES.energy, (en - kvLo) / kvSpan, _rgb);
       else if (state.lens === 2) { const t = GROUP_TINT[kv]; _rgb[0] = t[0]; _rgb[1] = t[1]; _rgb[2] = t[2]; }
+      else if (state.lens > 3) overlayHost.headColor('KV', l, kv, _rgb);
       else samplePalette(PALETTES.depth, l / 19, _rgb);
       if (isSel) { _rgb[0] = 1; _rgb[1] = 1; _rgb[2] = 1; }
       kvBase.set(_rgb, i * 3);
@@ -3254,6 +3281,15 @@ const pct = (v, d = 1) => `${(v * 100).toFixed(d)}%`;     // internal numbers on
 // =========================================================================
 // Lens legend (same palette stops as the shaders)
 // =========================================================================
+// Host object for overlays.mjs (under-trained tokens, RoPE spectrum, optimizer lens, training-signal panels).
+// The three hooks are no-ops until that module loads; the page works without it.
+const overlayHost = window.__orreryOverlayHost = {
+  headColor: (kind, layer, head, rgb) => { rgb[0] = 0.30; rgb[1] = 0.33; rgb[2] = 0.42; },
+  pick: () => null,
+  bandTooltip: () => false,
+  toggleSignals: () => {},
+  escape: () => false,
+};
 const LENSES = [
   {
     name: 'Plasticity ΔW', pal: 'plasticity', unit: 'relative ‖ΔW‖ / ‖W‖',
@@ -4330,6 +4366,7 @@ const inWindow = (l) => l >= state.lMin && l <= state.lMax;
 // Returns the frontmost interactive thing under the ray: { type, layer?, head?, kv?, ... } or null.
 function pick() {
   let hit;
+  if (embedGroup.visible && (hit = overlayHost.pick(raycaster))) return hit;       // overlays.mjs markers
   // the mask plate is drawn over the scene, so it is also the first thing under the pointer
   if (tieGroup.visible && captionGroup.visible && first(maskPlate)) return { type: 'MASK' };
   if (headGroup.visible) {
@@ -4365,7 +4402,7 @@ function pick() {
   if (Math.abs(_pt.y) > 0.8) return null;
   const discHits = raycaster.intersectObjects(pickDiscs, false);
   const disc = discHits.find((h) => inWindow(h.object.userData.layer));
-  if (ropeGroup.visible && (hit = first(ropeMesh)) && inWindow(hit.instanceId)) return { type: 'BAND', layer: hit.instanceId };
+  if (ropeGroup.visible && (hit = first(ropeMesh)) && inWindow(hit.instanceId)) return { type: 'BAND', layer: hit.instanceId, radius: Math.hypot(hit.point.x, hit.point.z) };
   if (disc) return { type: 'FLOOR', layer: disc.object.userData.layer };
   return null;
 }
@@ -4439,7 +4476,11 @@ function describeHover(pk, x, y) {
         `out = down( silu(gate·x) ⊙ up·x )<br>${measured ? `mean weight norm ${fmtNum(v, 3)} <span class="tt-hint">(brightness)</span>` : 'per-stage norms are not in this snapshot'}`, measured ? 'both' : 'struct');
       break;
     }
+    case 'OVERLAY':
+      showTooltip(x, y, pk.title, pk.html, pk.tag);      // overlays.mjs escapes its own text
+      break;
     case 'BAND':
+      if (overlayHost.bandTooltip(pk, lay, x, y)) break;
       showTooltip(x, y, `L${pk.layer} · QK-RMSNorm + RoPE`,
         `q_norm γ mean ${fmtNum(lay.q_norm_mean, 4)} <span class="tt-hint">(outer edge)</span><br>k_norm γ mean ${fmtNum(lay.k_norm_mean, 4)} <span class="tt-hint">(inner edge)</span><br><span class="tt-hint">dash lanes: rotary position embedding, θ = 10000,<br>64 frequency pairs per head (drawn as 5 octaves)</span>${hint}`, 'both');
       break;
@@ -4474,7 +4515,7 @@ function processHover() {
     setHover(null);
   }
   describeHover(pk, ev.x, ev.y);
-  renderer.domElement.style.cursor = (pk.type === 'TIE' || pk.type === 'MASK' || pk.type === 'APEX' || pk.type === 'EMBED' || pk.type === 'RIB') ? 'help' : 'pointer';
+  renderer.domElement.style.cursor = (pk.type === 'TIE' || pk.type === 'MASK' || pk.type === 'APEX' || pk.type === 'EMBED' || pk.type === 'RIB' || pk.type === 'OVERLAY') ? 'help' : 'pointer';
 }
 
 renderer.domElement.addEventListener('pointerdown', (e) => { ptrDown = { x: e.clientX, y: e.clientY }; });
@@ -4698,12 +4739,13 @@ window.addEventListener('keydown', (e) => {
   switch (keyAction(e)) {
     case 'hud': window.toggleHUD(); break;
     case 'arch': toggleArch(); break;
+    case 'signals': if (!archIsOpen()) overlayHost.toggleSignals(); break;   // overlays.mjs panel; not under the open dialog
     case 'play': e.preventDefault(); togglePlay(); break;
     case 'prev': stepPrev(); break;
     case 'next': stepNext(); break;
     case 'escape':
       if (archIsOpen()) toggleArch(false);
-      else window.clearSelection();
+      else if (!overlayHost.escape()) window.clearSelection();
       break;
     default:
   }
@@ -5240,7 +5282,14 @@ initSnapshots().catch((err) => {
   }
 });
 animate();
+Object.assign(overlayHost, {
+  THREE, scene, camera, renderer, state, LENSES, PALETTES, neuronGeo, neuronUniforms, ropeMesh, ropeGroup, embedGroup,
+  dotTex, SCENE_SPHERE, shared, curSnap, liveTokens, setLens, showTooltip, hideTooltip, escapeHtml, fmtNum, samplePalette,
+  updateLensLegend: () => { legendKey = ''; updateLensLegend(); }, redraw: () => applyTimelinePosition(state.scrubT, true),
+  dims: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, HEAD_DIM, EMBED_Y, BAND_R0, BAND_R1 },
+});
 </script>
+<script type="module" src="/overlays.mjs"></script>
 <script type="module" src="/prompt_mode.js"></script>
 </body>
 </html>

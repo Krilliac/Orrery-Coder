@@ -31,6 +31,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import extractor
+import overlays
 
 try:  # prompt mode is optional: a deployment without inference.py keeps every other route
     import inference
@@ -55,10 +56,18 @@ _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _SYNC_LOCK = threading.Lock()
 _SYNC_STATE: dict[str, Any] = {"running": False, "last_utc": None, "last_error": None, "count": 0}
 CSRF_TOKEN = secrets.token_urlsafe(24)
+# Overlay inputs (all optional, all read only): quality-baseline receipts, the shard token histogram, training states.
+OVERLAY_OPTS: dict[str, Any] = {"baseline_dir": None, "token_histogram": None, "train_states": [], "fim_rate": 0.0}
 EXPORTS_DIR: Path | None = None              # HF exports offered to prompt mode; default <run_dir>/exports
 _PROMPT_ENGINE: Any = None
 _PROMPT_ENGINE_LOCK = threading.Lock()
 PROMPT_MAX_BODY = 262144
+
+
+def overlay_dir() -> Path:
+    """Where overlay sidecars are written and read: always under the run directory, so ``--snapshot-dir`` stays
+    read only."""
+    return RUN_DIR / "neural_map" / "overlays"
 
 
 def prompt_engine() -> Any:
@@ -249,6 +258,12 @@ def maybe_sync_checkpoints(force: bool = False) -> dict[str, Any]:
         idx = extractor.sync_all(RUN_DIR, force=force, tok_dir=TOK_DIR, out_dir=RUN_DIR / "neural_map")
         _SYNC_STATE["last_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         _SYNC_STATE["count"] = idx.get("count", 0)
+        if OVERLAY_OPTS["token_histogram"] is not None or OVERLAY_OPTS["train_states"]:
+            overlays.sync_overlays(
+                RUN_DIR, tok_dir=TOK_DIR, histogram_path=OVERLAY_OPTS["token_histogram"],
+                fim_rate=OVERLAY_OPTS["fim_rate"], train_states=OVERLAY_OPTS["train_states"], snapshot_dir=SNAP_DIR,
+                overlay_dir=overlay_dir(),
+            )
         return {"status": "ok", "count": idx.get("count", 0)}
     except Exception as exc:
         _SYNC_STATE["last_error"] = f"{type(exc).__name__}: {exc}"
@@ -368,6 +383,12 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             self._send_json(fetch_live_status())
             return
 
+        overlay = overlays.handle_get(path, run_dir=RUN_DIR, tok_dir=TOK_DIR, baseline_dir=OVERLAY_OPTS["baseline_dir"],
+                                      snapshot_dir=SNAP_DIR, overlay_dir=overlay_dir())
+        if overlay is not None:
+            self._send_bytes(overlay[2], overlay[1], overlay[0])
+            return
+
         if path == "/api/snapshots":
             idx_path = SNAP_DIR / "index.json"
             if not idx_path.is_file():
@@ -434,6 +455,13 @@ def main() -> int:
     ap.add_argument("--tok-dir", type=Path, default=TOK_DIR)
     ap.add_argument("--status-url", default=STATUS_URL)
     ap.add_argument("--watch-interval", type=int, default=120)
+    ap.add_argument("--baseline-dir", type=Path, default=None,
+                    help="directory of quality-baseline receipts (<label>.baseline.json) for the benchmark panel")
+    ap.add_argument("--token-histogram", type=Path, default=None,
+                    help="token_histogram.npy of the training shards; enables the under-trained token scan")
+    ap.add_argument("--fim-rate", type=float, default=0.0, help="FIM rate of the run (> 0 treats ids 10-12 as trained)")
+    ap.add_argument("--train-state", action="append", default=[], metavar="[ID=]PATH",
+                    help="training_state.pt to read optimizer state from (read only, mmap); repeatable")
     ap.add_argument("--snapshot-dir", type=Path, default=None,
                     help="serve snapshots from this directory instead of <run-dir>/neural_map/snapshots (read only; "
                          "the extractor still writes under --run-dir)")
@@ -445,6 +473,12 @@ def main() -> int:
         raise SystemExit(f"REFUSING non-loopback --host {args.host!r}; allowed: {ALLOWED_LOOPBACK_HOSTS}")
 
     configure_paths(args.run_dir, tok_dir=args.tok_dir, status_url=args.status_url)
+    OVERLAY_OPTS.update(
+        baseline_dir=args.baseline_dir.resolve() if args.baseline_dir else None,
+        token_histogram=args.token_histogram.resolve() if args.token_histogram else None,
+        fim_rate=float(args.fim_rate),
+        train_states=[overlays._parse_state_arg(s) for s in args.train_state],
+    )
     global SNAP_DIR, EXPORTS_DIR
     if args.snapshot_dir is not None:
         SNAP_DIR = Path(args.snapshot_dir).resolve()
