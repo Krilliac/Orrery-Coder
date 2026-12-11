@@ -1240,6 +1240,61 @@ def test_accept_loop_survives_snapshot_send_failure_then_second_worker_joins(mon
         coord.stop_transport()
 
 
+def test_async_pull_staging_memory_error_drops_peer_promptly_and_sync_continues_solo():
+    key = pp_transport.PreSharedKey(secrets.token_bytes(32))
+    cfg = _loopback_cfg()
+    m_main = _TinyTiedModel(d=16, vocab=32, seed=3)
+    m_node = _TinyTiedModel(d=16, vocab=32, seed=5)
+    coord = sl.AsymmetricDiLoCoCoordinator(m_main, async_pull_tx=True)
+    host, port = coord.start_transport("127.0.0.1", 0, key, allowed_peer="127.0.0.1", config=cfg)
+    worker = sl.AsymmetricDiLoCoWorker(host, port, "n1-mem", key, config=cfg)
+    try:
+        worker.connect_and_pull(m_node, timeout=10.0)
+        peer = coord._peer
+        assert peer is not None
+        real_send = peer.channel.send
+
+        def failing_send(tag: str, *args: Any, **kwargs: Any) -> Any:
+            if tag == sl._TAG_PULL:
+                raise MemoryError("injected while staging the pull")
+            return real_send(tag, *args, **kwargs)
+
+        peer.channel.send = failing_send  # type: ignore[method-assign]
+        w_err: list[BaseException] = []
+
+        def _worker_round() -> None:
+            try:
+                worker.push_and_pull(m_node, local_steps=2, local_tokens=200, step_time_s=1.0, timeout=10.0)
+            except BaseException as exc:  # noqa: BLE001 - the dropped peer makes the worker's pull fail
+                w_err.append(exc)
+
+        wt = threading.Thread(target=_worker_round, daemon=True)
+        wt.start()
+        coord.step_round(m_main, main_tokens=400, main_steps=4, remote_wait_s=10.0)
+        t0 = time.monotonic()
+        coord._join_pull_tx()
+        assert time.monotonic() - t0 < 5.0
+        assert coord._peer is None  # dropped, not left waiting out recv_timeout
+        wt.join(timeout=15.0)
+        assert not wt.is_alive()
+        solo = coord.step_round(m_main, main_tokens=400, main_steps=4, remote_wait_s=0.1)
+        assert solo["version"] == coord.version
+    finally:
+        worker.close()
+        coord.stop_transport()
+
+
+def test_start_transport_rejects_bad_peer_config_before_binding():
+    key = pp_transport.PreSharedKey(secrets.token_bytes(32))
+    coord = sl.AsymmetricDiLoCoCoordinator(_TinyTiedModel(d=16, vocab=32, seed=3))
+    with pytest.raises(ValueError):
+        coord.start_transport("127.0.0.1", 0, key, config=_loopback_cfg())
+    with pytest.raises(ValueError):
+        coord.start_transport("127.0.0.1", 0, key, allowed_peer="127.0.0.1", allow_any_peer=True,
+                              config=_loopback_cfg())
+    assert coord._listener is None
+
+
 def test_snapshot_staging_never_requests_more_than_chunk_cap(monkeypatch):
     key = pp_transport.PreSharedKey(secrets.token_bytes(32))
     cfg = _loopback_cfg()

@@ -1517,6 +1517,9 @@ def _server_handshake(lsock: socket.socket, key: PreSharedKey, cfg: ChannelConfi
             last_rejection = str(exc) if isinstance(exc, HandshakeError) else f"socket error: {exc}"
             log.warning("pp listener rejected a control connection from %s: %s", peer, last_rejection)
             _close_all([ctrl])
+        except Exception:  # e.g. MemoryError: never leak the accepted control socket
+            _close_all([ctrl])
+            raise
     opened: list[socket.socket] = [ctrl]
     try:
         auth = _Mac(key.digest(_L_AUTH, transcript))
@@ -1542,6 +1545,9 @@ def _server_handshake(lsock: socket.socket, key: PreSharedKey, cfg: ChannelConfi
                 log.warning("pp listener rejected a data connection from %s: %s", peer, exc)
                 _close_all([conn])
                 continue
+            except Exception:  # e.g. MemoryError: never leak the accepted data socket
+                _close_all([conn])
+                raise
             opened.append(conn)
             if (direction, index) in streams:  # only the authenticated client can produce a valid proof
                 raise HandshakeError(f"duplicate data stream {direction}/{index}")
