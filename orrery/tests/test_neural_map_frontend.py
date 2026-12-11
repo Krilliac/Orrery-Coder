@@ -122,6 +122,220 @@ def test_inline_handlers_are_defined() -> None:
         assert re.search(rf"\bwindow\.{fn}\s*=", module), f"onclick handler {fn}() is not defined on window by the module"
 
 
+def test_ambient_sliders_are_wired() -> None:
+    """Render Quality has two ambient sliders: frame rate (labelled stops, Off first) and speed (0.25x to 3x)."""
+    html = _html()
+    module = _module(html)
+    quality = html[html.index('id="fps-readout"'):html.index("<!-- Right Inspector Dock -->")]
+    rows = re.findall(r'<div class="slider-row"[^>]*title="([^"]+)">\s*<div class="sr-head"><span>([^<]+)</span>'
+                      r'<span class="sr-val" id="([^"]+)">([^<]+)</span></div>\s*<input type="range" id="([^"]+)"([^>]*)/>', quality)
+    assert [(label, val_id, val, rng_id) for _tip, label, val_id, val, rng_id, _attrs in rows] == [
+        ("Ambient frame rate", "val-amb-fps", "Off", "rng-amb-fps"),
+        ("Ambient speed", "val-amb-speed", "1×", "rng-amb-speed"),
+    ], rows
+    rate_tip, speed_tip = rows[0][0], rows[1][0]
+    rate_attrs, speed_attrs = rows[0][5], rows[1][5]
+    # the frame-rate slider moves over the stops, the page maps a stop to a rate
+    assert 'min="0" max="5" value="0" step="1"' in rate_attrs, rate_attrs
+    stops = [int(x) for x in re.search(r"const AMBIENT_RATES = \[([^\]]+)\];", module).group(1).split(",")]
+    assert stops == [0, 6, 12, 24, 30, 60]
+    ticks = re.findall(r'<span style="--i:(\d)"[^>]*>([^<]+)</span>', quality[quality.index('id="amb-fps-ticks"'):])
+    assert ticks == [(str(i), "Off" if fps == 0 else str(fps)) for i, fps in enumerate(stops)], ticks
+    assert 'min="0.25" max="3" value="1" step="0.25"' in speed_attrs, speed_attrs
+    assert re.search(r"const AMBIENT_SPEED = \{ min: 0\.25, max: 3, step: 0\.25 \};", module)
+    # the tooltips state the cost: anything but Off draws continuously while the tab is visible
+    assert "Off (default) draws no such frames" in rate_tip
+    assert "draws frames continuously for as long as the tab is visible" in rate_tip and "GPU time" in rate_tip
+    assert "every display frame" in rate_tip
+    assert "not how many frames are drawn" in speed_tip and "Reduced motion still means no motion" in speed_tip
+    for moved in ("tied embedding strands", "selection halo", "does not change the lights of Light Up Changes"):
+        assert moved in speed_tip, f"the Ambient speed tooltip no longer says: {moved}"
+    # wiring: both sliders, both localStorage keys, the old buttons are gone
+    assert "document.getElementById('rng-amb-fps').oninput = (e) => setAmbientFps(AMBIENT_RATES[Number(e.target.value)]);" in module
+    assert "document.getElementById('rng-amb-speed').oninput = (e) => setAmbientSpeed(e.target.value);" in module
+    assert "const AMBIENT_KEY = 'orrery.neuralMap.ambientMotion';" in module
+    assert "const AMBIENT_SPEED_KEY = 'orrery.neuralMap.ambientSpeed';" in module
+    assert "if (raw === 'low') return 12;" in module, "the value stored by the old Low button must still mean 12 fps"
+    assert "amb-btn" not in html and "data-ambient" not in html and "AMBIENT_FPS" not in module
+    # one timer at the chosen rate, the display itself for 60, and a readout that names the rate
+    assert "const rateSched = (fps) => (fps <= 0 ? '' : fps >= AMBIENT_DISPLAY_FPS ? 'run' : 'slow');" in module
+    # two timers in the page, in branches that exclude each other: a paced rate, and the hold of a still light
+    assert len(re.findall(r"\bsetTimeout\(slowTick,", module)) == 2
+    assert "loop.timer = setTimeout(slowTick, Math.max(0, due - performance.now() - SLOW_SLACK_MS));" in module
+    assert "if (loop.sched === 'slow') return `≤${loop.slowFps} fps`;" in module
+
+
+def test_light_up_changes_controls_and_honesty() -> None:
+    """"Light Up Changes": a toggle that is on by default, an intensity slider, and a legend that says where each
+    light is measured from. The lights are finite: buffers allocated once, one uniform moves them."""
+    html = _html()
+    module = _module(html)
+    row = re.search(r'<div class="toggle-row"><label title="([^"]+)"><input type="checkbox" id="chk-lights" checked>'
+                    r'<span class="dot"[^>]*></span>Light Up Changes<span class="tg-note"[^>]*>([^<]+)</span></label></div>', html)
+    assert row, "the Light Up Changes toggle is missing or not checked by default"
+    tip, note = row.group(1), row.group(2)
+    assert note == "weights · telemetry"
+    for phrase in ("measured from the weights", "live telemetry", "not which circuits were active",
+                   "whatever the Ambient speed", "then the page stops drawing again", "draws for part of every few seconds",
+                   "With reduced motion", "one still highlight", "step pulses are not shown"):
+        assert phrase in tip, f"the toggle's tooltip no longer says: {phrase}"
+    # the toggle sits with the other anatomy toggles, the slider with the other sliders
+    anatomy = html[html.index("Anatomy Visibility"):html.index("Density &amp; Filters")]
+    assert 'id="chk-lights"' in anatomy and 'id="lights-legend"' in anatomy
+    filters = html[html.index("Density &amp; Filters"):html.index("Render Quality")]
+    assert re.search(r'<div class="sr-head"><span>Change Light Intensity</span><span class="sr-val" id="val-lights">1×</span></div>\s*'
+                     r'<input type="range" id="rng-lights" min="0\.25" max="2" value="1" step="0\.25" aria-label="[^"]+" aria-valuetext="1×" />', filters)
+    # the legend: every colour, and for each group where it is measured from; nothing is called an activation
+    legend = html[html.index('<div class="lights-legend" id="lights-legend"'):]
+    legend = legend[:legend.index("</div>")]
+    labels = re.findall(r"<span><i data-light=\"[a-z]+\" style=\"background:#[0-9a-f]{6}\"></i>([^<]+)</span>", legend)
+    assert labels == ["entered top set", "score rose", "fell or left", "step pulse, stronger on a sync"], labels
+    sources = re.findall(r'<span class="ll-src">([^<]+)</span>', legend)
+    assert sources == ["weight change between snapshots · measured from weights", "live telemetry · not activations"], sources
+    assert "None of them is an activation." in legend
+    assert '<span class="ll-note">A sync pulse is brightest on the circuits that changed most in the latest weights.</span>' in legend
+    # the swatches are literal colours, the same table the code lights with (the node suite checks every kind)
+    swatches = dict(re.findall(r'<i data-light="([a-z]+)" style="background:(#[0-9a-f]{6})">', legend))
+    table = dict(re.findall(r"^  (new|up|down|live): '(#[0-9a-f]{6})',", module, re.M))
+    assert swatches == table and len(set(table.values())) == 4, (swatches, table)
+    # wiring and storage
+    assert "document.getElementById('chk-lights').onchange = (e) => setLightsOn(e.target.checked);" in module
+    assert "document.getElementById('rng-lights').oninput = (e) => setLightsGain(e.target.value);" in module
+    assert "const LIGHTS_KEY = 'orrery.neuralMap.lightChanges';" in module
+    assert "const LIGHTS_GAIN_KEY = 'orrery.neuralMap.lightIntensity';" in module
+    assert "getItem(LIGHTS_KEY) !== 'off'" in module, "on unless the user switched it off"
+    # every light has a fixed length, and the lengths are short
+    m = re.search(r"const LIGHTS = \{ flashS: ([\d.]+), syncS: ([\d.]+), pulseS: ([\d.]+), pulseFps: (\d+), holdMs: (\d+),", module)
+    assert m, "the light durations moved"
+    flash_s, sync_s, pulse_s, pulse_fps, hold_ms = float(m.group(1)), float(m.group(2)), float(m.group(3)), int(m.group(4)), int(m.group(5))
+    assert 0.6 <= pulse_s <= sync_s <= flash_s <= 1.5 and 500 <= hold_ms <= 2500 and 24 <= pulse_fps <= 30
+    assert "lights.t += dt;" in module, "a light runs on frame time, not on the Ambient speed"
+    # drawn from what the page already has: the snapshot pair's retained circuits, and the live poll
+    assert "const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json);" in module
+    assert "const stepStrength = livePulseStrength(liveNow, lights.lastLive);" in module
+    # cheap: two preallocated objects with one shared shader function, no per-frame buffer writes
+    assert module.count("new THREE.ShaderMaterial({\n  uniforms: { ...lightsU,") == 2
+    assert "const MAX_LIGHT_EDGES = 128;" in module
+    fill = module[module.index("function lightsFill(items) {"):module.index("function lightable(c) {")]
+    assert "needsUpdate = true" in fill and "new Float32Array" not in fill and "new THREE." not in fill
+    assert module.count("lightsFill(") == 2, "lightsFill is defined once and called once, when a light starts"
+
+
+def test_brain_model_panel_markup_and_wiring() -> None:
+    html = _html().replace("\r\n", "\n")
+    module = _module(html)
+    # the button, and a dialog a screen reader announces with its honesty line
+    assert re.search(r'<button class="btn" id="btn-brain" title="[^"]+" aria-expanded="false" aria-controls="brain-overlay">🧠 Brain ↔ Model</button>', html)
+    assert ('<section id="brain-overlay" class="glass hud-el" role="dialog" aria-modal="true" aria-labelledby="brain-title" '
+            'aria-describedby="brain-lede" tabindex="-1">') in html
+    panel = html[html.index('<section id="brain-overlay"'):]
+    panel = panel[:panel.index("</section>")]
+    assert '<button class="btn" id="btn-brain-close"' in panel and "Close (Esc)" in panel
+    lede = panel[panel.index('<p class="bm-lede" id="brain-lede">'):panel.index("</p>")]
+    for said in ("This compares mechanisms. Nothing here measures thoughts or feelings.", "measured from weights", "telemetry",
+                 "activations for one prompt", "means the page has no value", "docs/BRAIN.md"):
+        assert said in lede, f"the panel header no longer says: {said}"
+    assert len(re.sub(r"<[^>]+>", "", lede).split()) < 110, "the header is short; the long version is docs/BRAIN.md"
+    # a real table: caption, column headers, a row header per comparison
+    assert '<table class="bm-table" id="brain-table">' in panel and '<caption class="sr-only">' in panel
+    assert re.findall(r'<th scope="col">(?:<span class="sr-only">)?([^<]+)', panel) == [
+        "Comparison", "Brain", "This model", "Fit", "Here, now", "Show in the viewer"]
+    rows = re.findall(r'<tr data-brain-row="([a-z]+)"><th scope="row">([^<]+)</th><td>(.+?)</td><td>(.+?)</td>'
+                      r'<td><span class="bm-fit bm-(partial|loose)">([a-z ]+)</span></td><td class="bm-live">(.+?)</td><td class="bm-act">(.*?)</td></tr>', panel)
+    assert [r[0] for r in rows] == ["carrier", "strength", "propagation", "learning", "change", "state", "substrate", "scale", "energy",
+                                    "memory", "balance", "neuromodulation", "development", "unused"]
+    assert panel.count("<tr data-brain-row=") == len(rows) == 14
+    sources = {"measured from weights", "telemetry", "activations for one prompt", "from the model config", "from the run configuration",
+               "measured from weights and the training data"}
+    for rid, topic, brain, model, fit, fit_text, live, act in rows:
+        assert topic.strip() and brain.strip() and model.strip(), rid
+        assert fit_text == f"{fit} fit", f"{rid}: the badge says its fit in words, not by colour alone"
+        if rid == "balance":
+            assert live == '<span class="bm-none">no live value</span>'
+        else:
+            m = re.fullmatch(rf'<span class="bm-val" id="bm-live-{rid}">—</span><small class="bm-src">([^<]+)</small>', live)
+            assert m and m.group(1) in sources, f"{rid}: {live}"
+        if act:
+            assert re.fullmatch(rf'<button class="btn bm-go" data-brain-go="{rid}" title="[^"]+">Show me<span class="sr-only">: [^<]+</span></button>', act), act
+    by_id = {r[0]: r for r in rows}
+    src = lambda rid: re.search(r'<small class="bm-src">([^<]+)</small>', by_id[rid][6]).group(1)
+    assert src("strength") == src("change") == "measured from weights"
+    assert src("learning") == src("substrate") == src("energy") == "telemetry"
+    assert src("state") == "activations for one prompt"
+    assert "86 billion neurons" in by_id["scale"][2] and "10<sup>14</sup> to 10<sup>15</sup> synapses" in by_id["scale"][2]
+    assert "kg" not in by_id["substrate"][2], "docs/BRAIN.md has no source for a brain mass"
+    assert "20 W" in by_id["energy"][2] and "context window" in by_id["memory"][3] and "SwiGLU" in by_id["balance"][3]
+    # no number of this model is typed into the table: its values are written by the page
+    model_side = " ".join(r[3] for r in rows)
+    assert not re.search(r"\d", model_side), "the model column has a hardcoded number"
+    # every "Show me" is wired to an action, and every action has a button
+    wired = [r[0] for r in rows if r[7]]
+    assert wired == ["strength", "propagation", "learning", "change", "state", "unused"]
+    show = module[module.index("const BRAIN_SHOW = {"):module.index("function brainOpenPrompt() {")]
+    assert sorted(re.findall(r"^  ([a-z]+)\(\) \{", show, re.M)) == sorted(wired)
+    assert "document.getElementById('brain-rows').addEventListener('click'" in module
+    assert "if (b) brainShow(b.dataset.brainGo);" in module
+    for call in ("setLens(LENSES.findIndex((l) => l.pal === 'energy'))", "setLens(LENSES.findIndex((l) => l.pal === 'plasticity'))",
+                 "flashSnapshotChanges(snap)", "pm.open()", "ov.open('tokens')", "document.getElementById('metrics-strip').focus()"):
+        assert call in module, f"a Show me no longer calls {call}"
+    # the hooks it reads exist where it expects them
+    overlays = (MAP_DIR / "overlays.mjs").read_text(encoding="utf-8")
+    assert "open: (tab) => setOpen(true, tab), close: () => setOpen(false), state: ui, current: cur," in overlays
+    assert "['tokens', 'Under-trained tokens']" in overlays
+    prompt = (MAP_DIR / "prompt_mode.js").read_text(encoding="utf-8")
+    assert "open: () => setOn(true)," in prompt and "run_id: pm.meta ? pm.meta.run_id : null" in prompt
+    assert '<div class="metrics-strip" id="metrics-strip" tabindex="-1" role="group" aria-label="Live training telemetry">' in html
+    # the live values are computed by the pure function, from the snapshot and the last answered poll
+    assert "live: link.lost ? null : state.live," in module and "arch: snap ? snap.arch : null," in module
+    doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
+    assert "### 2.14 Brain ↔ Model" in doc and "](BRAIN.md)" in doc
+
+
+# The "How close" column of docs/BRAIN.md (sections 3 and 4), row by row. BRAIN.md rates no comparison close.
+# "memory" merges its long-term memory (partial) and working memory (loose) rows.
+BRAIN_RATINGS = {
+    "carrier": "loose", "strength": "partial", "propagation": "partial", "learning": "partial", "change": "partial",
+    "state": "partial", "substrate": "loose", "scale": "partial", "energy": "loose", "memory": "partial",
+    "balance": "partial", "neuromodulation": "loose", "development": "loose", "unused": "partial",
+}
+# panel row -> the "Aspect" cell of the BRAIN.md row it takes its rating from
+BRAIN_DOC_ROWS = {
+    "carrier": "Information carrier", "strength": "Connection strength", "propagation": "Propagation", "learning": "Learning",
+    "change": "Learning", "state": "Internal state", "substrate": "Substrate", "scale": "Scale", "energy": "Energy",
+    "memory": "Long-term memory", "balance": "Excitation and inhibition", "neuromodulation": "Neuromodulation",
+    "development": "Development", "unused": "Unused capacity",
+}
+
+
+def test_brain_model_panel_ratings_match_brain_md() -> None:
+    html = _html().replace("\r\n", "\n")
+    panel = html[html.index('<section id="brain-overlay"'):]
+    panel = panel[:panel.index("</section>")]
+    shown = dict(re.findall(r'<tr data-brain-row="([a-z]+)">.*?<span class="bm-fit bm-([a-z]+)">', panel))
+    assert shown == BRAIN_RATINGS
+    words = dict(re.findall(r'<tr data-brain-row="([a-z]+)">.*?<span class="bm-fit bm-[a-z]+">([a-z ]+)</span>', panel))
+    assert words == {rid: f"{fit} fit" for rid, fit in BRAIN_RATINGS.items()}
+    # nothing is rated close: no badge, no style for one, and the header and the docs say so
+    assert "bm-close" not in html and "close fit</span>" not in html
+    lede = panel[panel.index('<p class="bm-lede" id="brain-lede">'):panel.index("</p>")]
+    assert "No row is a close fit." in lede and "<i>close fit</i>" not in lede
+    doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
+    section = doc[doc.index("### 2.14 Brain ↔ Model"):]
+    assert "| close fit |" not in section and "No row is rated a close fit." in section
+    # when docs/BRAIN.md is in the tree (it is written on another branch), its table has to agree
+    brain_md = ROOT / "docs" / "BRAIN.md"
+    if brain_md.is_file():
+        rated = {}
+        for line in brain_md.read_text(encoding="utf-8").splitlines():
+            cells = [c.strip() for c in line.split("|")]
+            if len(cells) >= 8 and cells[5] in ("close", "partial", "loose", "none"):
+                rated[cells[1]] = cells[5]
+        assert "close" not in rated.values()
+        for rid, aspect in BRAIN_DOC_ROWS.items():
+            assert rated.get(aspect) == BRAIN_RATINGS[rid], f"{rid}: BRAIN.md rates {aspect!r} {rated.get(aspect)!r}"
+        assert rated.get("Working memory") == "loose"
+
+
 def test_automation_hook_is_exposed() -> None:
     module = _module(_html())
     assert "window.__orreryCam = {" in module

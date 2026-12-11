@@ -22,7 +22,7 @@ const noRawMarkup = (html, s) => {
 
 test('importing the module in node starts nothing', () => {
   assert.equal(typeof globalThis.window, 'undefined');
-  for (const name of ['esc', 'fmtTokens', 'fmtSig', 'fmtPct', 'ropeRings', 'ropeRingPairs', 'ropeRingSource', 'interpCurve', 'optLensRange', 'fmtGain', 'retryDelayMs', 'avoidOverlap', 'chipLabel', 'availableHtml',
+  for (const name of ['esc', 'fmtTokens', 'fmtSig', 'fmtPct', 'ropeRings', 'ropeRingPairs', 'ropeRingSource', 'interpCurve', 'optLensRange', 'fmtGain', 'retryDelayMs', 'makeSnapshotLoader', 'avoidOverlap', 'chipLabel', 'availableHtml',
     'optLensT', 'optLensValue', 'clusterTooltip', 'groupNearby', 'nearestWithin', 'snapshotLrStripHtml',
     'combineOptChannels', 'undertrainedTooltip', 'undertrainedSummary', 'benchmarkHtml', 'optimizerHtml', 'fp8Html',
     'tokensHtml', 'scheduleFactsHtml', 'ropeFactsHtml']) assert.equal(typeof O[name], 'function', name);
@@ -106,6 +106,93 @@ test('row-gain lens: one symmetric log range, 1x at the centre, tick labels are 
   const out = new Float32Array(4);
   O.combineOptChannels(new Float32Array([4, 1, NaN, 2, 2, 0, 0.5, 0.5]), out);
   assert.deepEqual(Array.from(out), [2, -1, -1, 0.5]);
+});
+
+// The page's 250 ms tick, against a stub clock: want(id) on every tick, as start() does.
+async function tickFor(loader, id, clock, ms) {
+  for (let t = 0; t < ms; t += 250) {
+    clock.now += 250;
+    loader.want(id);
+    await new Promise((r) => setImmediate(r));       // let the fetch of this tick settle
+  }
+}
+
+test('snapshot overlay loader: a snapshot with no overlay document is not fetched on every tick, and draws nothing', async () => {
+  for (const failure of [async () => null, async () => { throw new Error('network down'); }]) {
+    const clock = { now: 1000 };
+    const fetched = [];
+    let redraws = 0;
+    const loader = O.makeSnapshotLoader({
+      fetchJson: (id) => { fetched.push(clock.now); return failure(id); },
+      now: () => clock.now,
+      onData: () => { redraws += 1; },
+    });
+    await tickFor(loader, 'pt_step_1', clock, 10 * 60 * 1000);      // ten minutes on one snapshot: 2,400 ticks
+    assert.equal(fetched.length, O.SNAPSHOT_RETRY_LIMIT, 'a bounded number of fetches, then it gives up');
+    assert.equal(O.SNAPSHOT_RETRY_LIMIT, 6);
+    const gaps = fetched.slice(1).map((t, i) => t - fetched[i]);
+    assert.deepEqual(gaps, [2000, 4000, 8000, 16000, 30000], 'each wait is retryDelayMs of the failures so far');
+    assert.equal(redraws, 0, 'a failure is not data: nothing is redrawn');
+    assert.equal(loader.failures('pt_step_1'), 6);
+    assert.equal(loader.gaveUp('pt_step_1'), true);
+    assert.equal(loader.cache.size, 0);
+    // another snapshot is not held back by this one
+    await tickFor(loader, 'pt_step_2', clock, 1000);
+    assert.equal(fetched.length, 7);
+    // Rescan / a reloaded index: looked for again, from the first wait
+    loader.reset();
+    assert.equal(loader.gaveUp('pt_step_1'), false);
+    await tickFor(loader, 'pt_step_1', clock, 3000);
+    assert.equal(fetched.length, 9, 'one at once, one after 2 s');
+  }
+});
+
+test('snapshot overlay loader: a document is fetched once, cached, and reported once', async () => {
+  const clock = { now: 0 };
+  let answers = [null, null, { lr: 1 }];
+  let fetches = 0;
+  const seen = [];
+  const loader = O.makeSnapshotLoader({ fetchJson: async () => { fetches += 1; return answers.shift(); }, now: () => clock.now, onData: (id) => seen.push(id) });
+  await tickFor(loader, 'a', clock, 60000);
+  assert.equal(fetches, 3, 'two failures, then the document');
+  assert.deepEqual(seen, ['a'], 'reported when it was cached, once');
+  assert.deepEqual(loader.cache.get('a'), { lr: 1 });
+  assert.equal(loader.failures('a'), 0);
+  await tickFor(loader, 'a', clock, 60000);
+  assert.equal(fetches, 3, 'cached: never fetched again');
+  // one fetch at a time per id, however often the tick asks while it is in flight
+  let release;
+  fetches = 0;
+  const slow = O.makeSnapshotLoader({ fetchJson: () => { fetches += 1; return new Promise((r) => { release = r; }); }, now: () => clock.now, onData: (id) => seen.push(id) });
+  for (let i = 0; i < 50; i++) slow.want('b');
+  assert.equal(fetches, 1);
+  // a reset while it is in flight: that failure does not count against the fresh start
+  slow.reset();
+  release(null);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(slow.failures('b'), 0);
+  assert.equal(await slow.want(''), false, 'no snapshot on screen: nothing to fetch');
+  assert.equal(fetches, 1);
+});
+
+test('snapshot overlay loader: the page asks through it, and a failure leaves the optimizer back-off alone', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(MODULE, 'utf8').replace(/\r\n/g, '\n');
+  const page = src.slice(src.indexOf('function start(host) {'));
+  assert.equal((src.match(/\/api\/overlays\/snapshot\//g) || []).length, 1, 'one place fetches a snapshot overlay');
+  assert.match(page, /const snapLoader = makeSnapshotLoader\(\{\s*fetchJson: async \(id\) => \{\s*const res = await fetch\(`\/api\/overlays\/snapshot\/\$\{encodeURIComponent\(id\)\}`\);\s*return res\.ok \? res\.json\(\) : null;\s*\},\s*now: \(\) => performance\.now\(\),\s*onData: \(id\) => \{ if \(ui\.snapId === id\) onSnapshotData\(\); \},/);
+  assert.doesNotMatch(page, /function loadSnapshot|ui\.pending/);
+  // the tick: a new snapshot on screen is shown once; the load is asked for, never forced
+  const tick = page.slice(page.indexOf('setInterval(() => {'), page.indexOf('}, 250);'));
+  assert.match(tick, /if \(id !== ui\.snapId\) \{\s*ui\.snapId = id;\s*onSnapshotData\(\);\s*\}\s*snapLoader\.want\(id\);/);
+  assert.match(tick, /if \(host\.state\.indexVersion !== seenIndexVersion\) \{ seenIndexVersion = host\.state\.indexVersion; snapLoader\.reset\(\); \}/);
+  assert.equal((page.match(/\bonSnapshotData\(\)/g) || []).length, 3, 'defined, called for a new snapshot, called when its document arrived');
+  // the only code that clears the optimizer back-off runs for a new snapshot or new data, not for a failed load
+  assert.equal((page.match(/ui\.optRetryAt = 0;/g) || []).length, 1);
+  assert.match(page, /host\.resetOverlayRetries = \(\) => snapLoader\.reset\(\);/);
+  const html = fs.readFileSync(path.resolve(path.dirname(MODULE), 'index.html'), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(html, /b\.textContent = 'Scanning\.\.\.';\n\s*overlayHost\.resetOverlayRetries\(\);/);
+  assert.match(html, /escape: \(\) => false,\n\s*resetOverlayRetries: \(\) => \{\},\n\};/);
 });
 
 test('retry delay grows and is capped; overlap avoidance pulls one edge in', () => {

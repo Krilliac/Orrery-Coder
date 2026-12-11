@@ -114,9 +114,9 @@
     transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
   }
   .btn:hover { border-color: var(--border-hi); background: rgba(32, 52, 94, 0.85); color: #fff; }
-  .btn:focus-visible, .lens-btn:focus-visible, .q-btn:focus-visible, .amb-btn:focus-visible,
+  .btn:focus-visible, .lens-btn:focus-visible, .q-btn:focus-visible,
   .circuit-item:focus-visible, .gqa-q:focus-visible, .gqa-kv:focus-visible, .arch-body:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
-  #arch-overlay:focus { outline: none; }
+  #arch-overlay:focus, #brain-overlay:focus, #metrics-strip:focus { outline: none; }
   .btn.active { background: rgba(79, 216, 255, 0.16); border-color: var(--cyan); color: var(--cyan); }
   .btn.gold-btn { border-color: rgba(255, 198, 107, 0.42); color: var(--gold); }
   .btn.gold-btn:hover { background: rgba(255, 198, 107, 0.16); }
@@ -243,14 +243,25 @@
   .cam-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
   .cam-grid .btn { justify-content: center; }
   .q-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
-  .q-btn, .amb-btn {
+  .q-btn {
     padding: 5px 2px; border-radius: 7px; border: 1px solid var(--border); cursor: pointer;
     background: rgba(16, 26, 50, 0.6); color: var(--muted); font-size: 10px; font-weight: 700; font-family: var(--sans);
   }
-  .q-btn:hover, .amb-btn:hover { color: #fff; border-color: var(--border-hi); }
-  .q-btn.active, .amb-btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
-  .amb-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; align-items: center; margin-top: 6px; }
-  .amb-row > span { color: var(--muted); font-size: 10px; }
+  .q-btn:hover { color: #fff; border-color: var(--border-hi); }
+  .q-btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
+  /* stop labels under the ambient frame-rate slider: each sits under its thumb position (the thumb is 13px wide) */
+  .amb-ticks { position: relative; height: 11px; margin-top: -4px; font-family: var(--mono); font-size: 8.5px; color: var(--faint); pointer-events: none; }
+  .amb-ticks span { position: absolute; top: 0; left: calc(6.5px + var(--i) * (100% - 13px) / 5); transform: translateX(-50%); }
+  .amb-ticks span:first-child { left: 0; transform: none; }
+  .amb-ticks span:last-child { left: auto; right: 0; transform: none; }
+  .amb-ticks span.on { color: var(--cyan); }
+
+  /* what the "Light Up Changes" colours mean, and where each one is measured from */
+  .lights-legend { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 2px 9px; font-size: 9.5px; color: var(--muted); line-height: 1.35; }
+  .lights-legend i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; }
+  .lights-legend .ll-src { flex-basis: 100%; font-family: var(--mono); font-size: 8.5px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.04em; }
+  .lights-legend .ll-note { flex-basis: 100%; font-size: 9px; color: var(--faint); }
+  .lights-legend.off { opacity: 0.45; }
 
   /* Right Inspector Panel */
   #right-dock {
@@ -379,12 +390,28 @@
   .hud-hidden #hud-restore { display: inline-flex; }
 
   /* Architecture overlay */
-  #arch-overlay {
+  #arch-overlay, #brain-overlay {
     position: fixed; top: 68px; left: 296px; right: 348px; bottom: 112px; z-index: 18;
     display: none; flex-direction: column; overflow: hidden; background: var(--panel-strong);
     min-width: 420px;
   }
-  #arch-overlay.open { display: flex; }
+  #arch-overlay.open, #brain-overlay.open { display: flex; }
+  #metrics-strip:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; border-radius: 9px; }
+  /* Brain ↔ Model: a real table, so a screen reader reads each row with its headers */
+  .bm-lede { font-size: 11px; line-height: 1.5; color: #c5d2ea; }
+  .bm-lede b { color: #f4f8ff; }
+  .bm-table { width: 100%; border-collapse: collapse; font-size: 11px; line-height: 1.42; }
+  .bm-table th, .bm-table td { padding: 6px 6px; border-top: 1px solid rgba(120, 175, 255, 0.09); text-align: left; vertical-align: top; }
+  .bm-table thead th { font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 700; border-top: none; }
+  .bm-table tbody th { font-weight: 600; color: #f4f8ff; width: 15%; }
+  .bm-table td { color: #c5d2ea; }
+  .bm-fit { display: inline-block; padding: 1px 7px; border-radius: 9px; font-family: var(--mono); font-size: 9px; white-space: nowrap; border: 1px solid; }
+  .bm-partial { color: var(--gold); border-style: dashed; }
+  .bm-loose { color: var(--muted); border-style: dotted; }
+  .bm-live { width: 21%; }
+  .bm-val { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--cyan); overflow-wrap: anywhere; }
+  .bm-src, .bm-none { display: block; font-family: var(--mono); font-size: 8.5px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.04em; }
+  .bm-go { padding: 3px 8px; font-size: 10px; white-space: nowrap; }
   .arch-body { flex: 1; overflow-y: auto; padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 12px; user-select: text; }
   .arch-body::-webkit-scrollbar { width: 5px; }
   .arch-body::-webkit-scrollbar-thumb { background: rgba(120, 175, 255, 0.25); border-radius: 3px; }
@@ -409,7 +436,7 @@
   @media (max-width: 1365px) { .metrics-strip .metric-pill:nth-child(n+5) { display: none; } }
   @media (max-width: 1180px) {
     .metrics-strip .metric-pill:nth-child(n+4) { display: none; }
-    #arch-overlay { left: 12px; right: 12px; z-index: 22; }
+    #arch-overlay, #brain-overlay { left: 12px; right: 12px; z-index: 22; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -441,7 +468,7 @@
       <div class="brand-sub" id="arch-sub">zero-core-1b-gqa · 969M params · 20L · 112,640 SwiGLU · 320Q/80KV</div>
     </div>
   </div>
-  <div class="metrics-strip">
+  <div class="metrics-strip" id="metrics-strip" tabindex="-1" role="group" aria-label="Live training telemetry">
     <div class="metric-pill"><span class="m-label">Committed</span><span class="m-val cyan" id="m-tokens">—</span></div>
     <div class="metric-pill"><span class="m-label">Step · Tok/s</span><span class="m-val green" id="m-speed">—</span></div>
     <div class="metric-pill"><span class="m-label" id="m-loss-lbl">Loss / Val BPB</span><span class="m-val gold" id="m-loss">—</span></div>
@@ -451,6 +478,7 @@
   <div id="link-chip" role="status" aria-live="polite" hidden></div>
   <div class="top-actions">
     <button class="btn" id="btn-arch" title="Architecture legend: what each shape is and which real data drives it (A)" aria-expanded="false" aria-controls="arch-overlay">◈ Architecture</button>
+    <button class="btn" id="btn-brain" title="Brain ↔ Model: how the parts of this model compare with a brain, and where the comparison is loose" aria-expanded="false" aria-controls="brain-overlay">🧠 Brain ↔ Model</button>
     <button class="btn gold-btn" id="btn-sync-wave" title="Replay the pulse animation (visual only).">⚡ Pulse</button>
     <button class="btn" id="btn-rescan" title="Scan disk for newly saved hourly checkpoints">↻ Rescan</button>
     <button class="btn" onclick="toggleHUD()" title="Toggle Cinema Mode (H)">HUD</button>
@@ -503,7 +531,15 @@
         <div class="toggle-row"><label><input type="checkbox" id="chk-embed" checked><span class="dot" style="background:#8ce7ff"></span>Token Embedding Base (PCA)</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-tie" checked><span class="dot" style="background:var(--gold)"></span>Tied Embed↔LM-Head &amp; Mask</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-pulses" checked><span class="dot" style="background:#fff08a"></span>Signal Photons<span class="tg-note" style="white-space:nowrap" title="Circuit photons run only along the circuits of a selected head or storey">on selection</span></label></div>
+        <div class="toggle-row"><label title="Lights up the circuits when training changes the model. A flash when the timeline moves to a newer snapshot shows weight changes between the two snapshots, measured from the weights: circuits that entered the retained top set, circuits whose score rose, and circuits that fell or left. A soft pulse on each new training step, stronger on a sync, is live telemetry (step, grad norm, loss): it shows that training moved, not which circuits were active. Each light lasts about a second, whatever the Ambient speed, and then the page stops drawing again, so while training runs and this window is in use the page draws for part of every few seconds. With reduced motion, or in an unfocused window with Ambient frame rate Off, a weight change is one still highlight and step pulses are not shown."><input type="checkbox" id="chk-lights" checked><span class="dot" style="background:#ffeb9e"></span>Light Up Changes<span class="tg-note" style="white-space:nowrap">weights · telemetry</span></label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-labels" checked><span class="dot" style="background:#c8d6f2"></span>Storey Labels</label></div>
+      </div>
+      <div class="lights-legend" id="lights-legend" title="What the lights of Light Up Changes mean. None of them is an activation.">
+        <span><i data-light="new" style="background:#ffeb9e"></i>entered top set</span><span><i data-light="up" style="background:#ff6b4a"></i>score rose</span><span><i data-light="down" style="background:#4d75ff"></i>fell or left</span>
+        <span class="ll-src">weight change between snapshots · measured from weights</span>
+        <span><i data-light="live" style="background:#e6f0ff"></i>step pulse, stronger on a sync</span>
+        <span class="ll-src">live telemetry · not activations</span>
+        <span class="ll-note">A sync pulse is brightest on the circuits that changed most in the latest weights.</span>
       </div>
     </div>
 
@@ -516,6 +552,10 @@
       <div class="slider-row" style="margin-top:7px;">
         <div class="sr-head"><span>Neuron Brightness</span><span class="sr-val" id="val-n-alpha">1.0×</span></div>
         <input type="range" id="rng-alpha" min="0.2" max="2.4" value="1.0" step="0.1" aria-label="Neuron brightness" />
+      </div>
+      <div class="slider-row" style="margin-top:7px;" title="How bright the lights of Light Up Changes are. It changes brightness only, not how long they last or how many frames are drawn.">
+        <div class="sr-head"><span>Change Light Intensity</span><span class="sr-val" id="val-lights">1×</span></div>
+        <input type="range" id="rng-lights" min="0.25" max="2" value="1" step="0.25" aria-label="Change light intensity" aria-valuetext="1×" />
       </div>
       <div class="slider-row" style="margin-top:7px;">
         <div class="sr-head"><span>Circuit Top-% Cutoff</span><span class="sr-val" id="val-circ-pct">5%</span></div>
@@ -553,10 +593,14 @@
         <button class="q-btn" data-q="balanced" aria-pressed="false">Balanced</button>
         <button class="q-btn" data-q="high" aria-pressed="false" title="Full resolution, dense neuron field">High</button>
       </div>
-      <div class="amb-row" role="group" aria-label="Ambient motion while idle or unfocused">
-        <span title="The scene is drawn only while something changes. This chooses what happens the rest of the time.">Ambient motion</span>
-        <button class="amb-btn active" data-ambient="off" aria-pressed="true" title="Default. No frames are drawn while nothing changes or the window is unfocused: pulses, photons and the rotating core hold still, and Morph playback and Auto-Orbit wait for the window to be focused again.">Off</button>
-        <button class="amb-btn" data-ambient="low" aria-pressed="false" title="Pulses, photons, Morph playback and Auto-Orbit keep moving at about 12 frames per second while idle or unfocused. Costs GPU time all the time the tab is visible.">Low</button>
+      <div class="slider-row" style="margin-top:8px;" title="The scene is drawn only while something changes. This sets how many frames per second are drawn the rest of the time, while nothing changes or the window is unfocused, so that pulses, photons, the rotating core, Morph playback and Auto-Orbit keep moving. Off (default) draws no such frames: they hold still, and Morph playback and Auto-Orbit wait for the window to be focused again. Every other setting draws frames continuously for as long as the tab is visible, and that GPU time is taken from training: the higher the rate, the more. 60 draws every display frame, which is more than 60 on a faster display.">
+        <div class="sr-head"><span>Ambient frame rate</span><span class="sr-val" id="val-amb-fps">Off</span></div>
+        <input type="range" id="rng-amb-fps" min="0" max="5" value="0" step="1" aria-label="Ambient frame rate while idle or unfocused" aria-valuetext="Off" />
+        <div class="amb-ticks" id="amb-fps-ticks" aria-hidden="true"><span style="--i:0" class="on">Off</span><span style="--i:1">6</span><span style="--i:2">12</span><span style="--i:3">24</span><span style="--i:4">30</span><span style="--i:5">60</span></div>
+      </div>
+      <div class="slider-row" style="margin-top:7px;" title="How fast the ambient motion moves: pulses, photons (also the ones on the tied embedding strands), the rotating heart and crown, and the beat of the selection halo. 1× is the normal speed, which also follows the training throughput. It changes the speed only, not how many frames are drawn: with Ambient frame rate Off the motion still advances only on frames drawn for another reason. It does not change the lights of Light Up Changes, which always take the same time. Reduced motion still means no motion.">
+        <div class="sr-head"><span>Ambient speed</span><span class="sr-val" id="val-amb-speed">1×</span></div>
+        <input type="range" id="rng-amb-speed" min="0.25" max="3" value="1" step="0.25" aria-label="Ambient motion speed" aria-valuetext="1×" />
       </div>
     </div>
   </div>
@@ -670,6 +714,39 @@
     <div class="arch-note">
       <b>Not in this model</b> (checked in the run's <code>config.json</code>): no MoE (1 expert), no multi-token-prediction heads (<code>mtp_steps</code> 0), no logit soft-cap (0.0), no prelude/coda layers, no attention output gate. All 20 layers are GQA blocks.
     </div>
+  </div>
+</section>
+
+<!-- Brain ↔ Model: the comparison table. Static text; only the "Here, now" values are written by the page. -->
+<section id="brain-overlay" class="glass hud-el" role="dialog" aria-modal="true" aria-labelledby="brain-title" aria-describedby="brain-lede" tabindex="-1">
+  <div class="dock-head">
+    <span id="brain-title">Brain ↔ Model · what corresponds to what</span>
+    <button class="btn" id="btn-brain-close" style="padding:2px 8px;font-size:10px;">Close (Esc)</button>
+  </div>
+  <div class="arch-body" id="brain-body" tabindex="0" role="document" aria-label="Brain and model comparison (scrollable)">
+    <p class="bm-lede" id="brain-lede"><b>This compares mechanisms. Nothing here measures thoughts or feelings.</b>
+      Each row says how well the comparison holds: a <i>partial fit</i> is the same role with a mechanism that differs in ways that matter, a <i>loose fit</i> is a shared idea and little else. No row is a close fit.
+      The values under <i>Here, now</i> are this model's own: <i>measured from weights</i> comes from the snapshot on the timeline, <i>telemetry</i> from the live training status, and <i>activations for one prompt</i> exist only in prompt mode. “—” means the page has no value. Long version: <code>docs/BRAIN.md</code> in the repository.</p>
+    <table class="bm-table" id="brain-table">
+      <caption class="sr-only">Brain and model, row by row: the brain side, the model side, how well the comparison fits, this model's current value, and a button that shows it in the viewer</caption>
+      <thead><tr><th scope="col">Comparison</th><th scope="col">Brain</th><th scope="col">This model</th><th scope="col">Fit</th><th scope="col">Here, now</th><th scope="col"><span class="sr-only">Show in the viewer</span></th></tr></thead>
+      <tbody id="brain-rows">
+        <tr data-brain-row="carrier"><th scope="row">Information carrier</th><td>Electrical spikes and chemical signals between cells</td><td>Vectors of numbers handed from layer to layer</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-carrier">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="strength"><th scope="row">Connection strength</th><td>Synapse: how strongly one neuron drives another</td><td>Weight: one number in a matrix</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-strength">—</span><small class="bm-src">measured from weights</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="strength" title="Energy lens and strongest circuits">Show me<span class="sr-only">: Energy lens and strongest circuits</span></button></td></tr>
+        <tr data-brain-row="propagation"><th scope="row">Signal propagation</th><td>Neurons fire when their input crosses a threshold, in loops, all the time</td><td>One forward pass per token, layer by layer, with no loops inside a pass</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-propagation">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="propagation" title="Open prompt mode">Show me<span class="sr-only">: Open prompt mode</span></button></td></tr>
+        <tr data-brain-row="learning"><th scope="row">Learning</th><td>Plasticity: a synapse changes with the activity around it</td><td>Optimisation: one global loss moves every weight by gradient steps</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-learning">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="learning" title="Live telemetry readout">Show me<span class="sr-only">: Live telemetry readout</span></button></td></tr>
+        <tr data-brain-row="change"><th scope="row">What learning leaves behind</th><td>Synapses strengthened, weakened, grown or pruned</td><td>ΔW: how far the weights moved between two snapshots</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-change">—</span><small class="bm-src">measured from weights</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="change" title="Plasticity lens and replay the change light">Show me<span class="sr-only">: Plasticity lens and replay the change light</span></button></td></tr>
+        <tr data-brain-row="state"><th scope="row">Internal state</th><td>Ongoing electrical and chemical activity</td><td>Activations: they exist only while a prompt is being processed</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-state">—</span><small class="bm-src">activations for one prompt</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="state" title="Open prompt mode">Show me<span class="sr-only">: Open prompt mode</span></button></td></tr>
+        <tr data-brain-row="substrate"><th scope="row">Physical substrate</th><td>Living tissue: cells that grow and repair</td><td>Arithmetic on a GPU</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-substrate">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="scale"><th scope="row">Scale</th><td>About 86 billion neurons and about 10<sup>14</sup> to 10<sup>15</sup> synapses</td><td>Parameters (weights); a "neuron" here is one MLP unit</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-scale">—</span><small class="bm-src">from the model config</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="energy"><th scope="row">Energy</th><td>About 20 W</td><td>The GPU's power draw while training</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-energy">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="memory"><th scope="row">Memory</th><td>Long-term in synapses; working memory in sustained activity</td><td>Long-term in weights; working memory is the context window</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-memory">—</span><small class="bm-src">from the run configuration</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="balance"><th scope="row">Excitation and inhibition</th><td>A neuron is excitatory or inhibitory, for all its outputs</td><td>The sign of each weight; the SwiGLU gate scales a unit up or down</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-none">no live value</span></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="neuromodulation"><th scope="row">Neuromodulation</th><td>Dopamine and others change how readily circuits learn</td><td>The learning-rate schedule: one multiplier for the whole model</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-neuromodulation">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="development"><th scope="row">Development</th><td>Critical periods: very plastic early, stable later</td><td>Warmup, stable and decay phases of training</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-development">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
+        <tr data-brain-row="unused"><th scope="row">Unused capacity</th><td>Silent synapses: present, not yet in use</td><td>Under-trained tokens: embedding rows training rarely or never touched</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-unused">—</span><small class="bm-src">measured from weights and the training data</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="unused" title="Under-trained tokens list">Show me<span class="sr-only">: Under-trained tokens list</span></button></td></tr>
+      </tbody>
+    </table>
   </div>
 </section>
 
@@ -853,6 +930,129 @@
         ? `${untracked} of ${total} retained circuits have no prior score (not retained in the previous snapshot) and are excluded from Δ and from the growing view`
         : `all ${total} retained circuits have a measured Δ`) + ` · ${src}${churn}`,
     };
+  }
+
+  // ---- change lights ("Light Up Changes") ------------------------------------------
+  // What changed in the retained circuits of `snap` against the snapshot before it, as plain data for the flash:
+  //   new      in this snapshot's retained set and not in the previous one's
+  //   up/down  the score moved by more than `floor` (ds, measured the same way as the growing view)
+  //   dropped  in the previous retained set and not in this one (drawn from the previous snapshot's entry)
+  // amount is 0..1 within its kind (new: 0.5..1 by score). Each kind keeps its `cap` largest. No baseline = no
+  // events. Without `prevSnap`, "new" is known only for a snapshot whose extractor stated the retained_topk basis.
+  const CHANGE_CAPS = { new: 48, up: 32, down: 16, dropped: 16 };
+  function circuitChangeEvents(snap, prevSnap, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const floor = isNum(o.floor) ? o.floor : 0.0005;
+    const caps = { ...CHANGE_CAPS, ...(o.caps && typeof o.caps === 'object' ? o.caps : {}) };
+    const info = circuitDeltaInfo(snap, prevSnap);
+    const found = { new: [], up: [], down: [], dropped: [] };
+    const counts = { new: 0, up: 0, down: 0, dropped: 0 };
+    if (info.basis === 'none') return { events: [], counts, basis: info.basis };
+    const prevCirc = prevSnap && typeof prevSnap === 'object' && Array.isArray(prevSnap.circuits)
+      ? prevSnap.circuits.filter((c) => c && typeof c === 'object') : null;
+    const prevKeys = prevCirc ? new Set(prevCirc.map(circKey)) : null;
+    const keys = new Set();
+    for (const c of info.list) {
+      const k = circKey(c);
+      keys.add(k);
+      const isNew = prevKeys ? !prevKeys.has(k) : (info.basis === 'retained_topk' && c.ds === null && c.dstate !== 'first');
+      if (isNew) found.new.push({ c, mag: isNum(c.s) ? Math.abs(c.s) : 0 });
+      else if (isNum(c.ds) && c.ds > floor) found.up.push({ c, mag: c.ds });
+      else if (isNum(c.ds) && c.ds < -floor) found.down.push({ c, mag: -c.ds });
+    }
+    if (prevCirc) for (const pc of prevCirc) if (!keys.has(circKey(pc))) found.dropped.push({ c: pc, mag: isNum(pc.s) ? Math.abs(pc.s) : 0 });
+    const events = [];
+    for (const kind of ['new', 'up', 'down', 'dropped']) {
+      const list = found[kind].sort((a, b) => b.mag - a.mag);
+      counts[kind] = list.length;
+      const top = list.length ? Math.max(1e-9, list[0].mag) : 1;
+      for (const { c, mag } of list.slice(0, Math.max(0, toNum(caps[kind]) || 0))) {
+        const rel = clamp(mag / top, 0, 1);
+        events.push({ kind, amount: kind === 'new' ? 0.5 + 0.5 * rel : rel, sl: c.sl, sh: c.sh, dl: c.dl, dk: c.dk, dh: c.dh });
+      }
+    }
+    return { events, counts, basis: info.basis };
+  }
+  // How bright the telemetry pulse of one live poll is, 0.3..1; 0 = no new training step since the previous poll
+  // (or no previous poll to compare with). now / prev: { step, loss, gradNorm }; gradNorm is 0..1.5 and already 0
+  // when the reading is stale or not from this trainer (gradNormWobble).
+  function livePulseStrength(now, prev) {
+    const n = now && typeof now === 'object' ? now : {}, p = prev && typeof prev === 'object' ? prev : {};
+    const step = toNum(n.step), was = toNum(p.step);
+    if (step === null || was === null || step <= was) return 0;
+    const grad = isNum(n.gradNorm) ? clamp(n.gradNorm / 1.5, 0, 1) : 0;
+    const loss = toNum(n.loss), lossWas = toNum(p.loss);
+    const moved = loss !== null && lossWas !== null ? clamp(Math.abs(loss - lossWas) / 0.1, 0, 1) : 0;
+    return 0.3 + 0.7 * Math.max(grad, moved);
+  }
+
+  // ---- Brain ↔ Model: the "Here, now" value of each row ------------------------------
+  // Plain text per row id, from what the page already holds. A value the page does not have is DASH: nothing
+  // is estimated or defaulted. ctx: { arch, stats (the snapshot's global_stats), baseline (label of the snapshot
+  // the deltas are measured against), sel ({ kind, layer, head }), layer (the selected storey's record),
+  // live (the last answered /api/live payload, null when the link is lost), prompt (null = prompt mode is not
+  // loaded, else { run_id }), undertrained (null or { never, weak }), windowTokens }.
+  function fmtCount(v) {
+    const n = toNum(v);
+    if (n === null || n < 0) return DASH;
+    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `${Math.round(n / 1e6)}M`;
+    return Math.round(n).toLocaleString('en-US');
+  }
+  function brainLiveValues(ctx) {
+    const obj = (v) => (v && typeof v === 'object' ? v : {});
+    const c = obj(ctx), arch = obj(c.arch), gs = obj(c.stats), live = c.live && typeof c.live === 'object' ? c.live : null;
+    const pos = (v) => { const n = toNum(v); return n !== null && n > 0 ? n : null; };
+    const out = {};
+
+    const hidden = pos(arch.hidden_size), layers = pos(arch.num_layers), params = pos(arch.params), mlp = pos(arch.total_mlp_neurons);
+    out.carrier = hidden === null ? DASH : `${hidden.toLocaleString('en-US')} numbers per token position`;
+    out.propagation = layers === null ? DASH : `${layers} layers per token`;
+    out.scale = params === null ? DASH : `${fmtCount(params)} parameters${mlp === null ? '' : ` · ${mlp.toLocaleString('en-US')} MLP units`}`;
+
+    // connection strength: the weight norms of what is selected
+    const sel = c.sel && typeof c.sel === 'object' ? c.sel : null, lay = obj(c.layer);
+    const heads = (list) => (Array.isArray(list) ? list.filter((h) => h && typeof h === 'object') : []);
+    if (!sel) out.strength = `${DASH} · select a head or a storey`;
+    else if (sel.kind === 'Q') {
+      const h = heads(lay.q_heads).find((x) => x.h === sel.head);
+      out.strength = h && (toNum(h.qn) !== null || toNum(h.on) !== null) ? `L${sel.layer}·Q${sel.head}: ‖W_Q‖ ${fmtNum(h.qn, 2)} · ‖W_O‖ ${fmtNum(h.on, 2)}` : DASH;
+    } else if (sel.kind === 'KV') {
+      const h = heads(lay.kv_heads).find((x) => x.kv === sel.head);
+      out.strength = h && (toNum(h.kn) !== null || toNum(h.vn) !== null) ? `L${sel.layer}·KV${sel.head}: ‖W_K‖ ${fmtNum(h.kn, 2)} · ‖W_V‖ ${fmtNum(h.vn, 2)}` : DASH;
+    } else {
+      const qn = heads(lay.q_heads).map((x) => toNum(x.qn)).filter((v) => v !== null);
+      out.strength = qn.length ? `L${sel.layer}: mean ‖W_Q‖ ${(qn.reduce((a, b) => a + b, 0) / qn.length).toFixed(2)} over ${qn.length} heads` : DASH;
+    }
+
+    const base = typeof c.baseline === 'string' && c.baseline.trim() ? ` vs ${c.baseline.trim().slice(0, 40)}` : '';
+    out.change = toNum(gs.neuron_delta_mean) === null || !base ? DASH : `${fmtPct(gs.neuron_delta_mean)} mean ΔW${base}`;
+
+    // telemetry: only from an answered poll
+    const L = obj(live);
+    const step = toNum(L.step), loss = toNum(L.loss), phase = shortText(L.phase, 24), lr = toNum(L.lr_mult);
+    out.learning = step === null && loss === null && !phase ? DASH
+      : `step ${step === null ? DASH : step} · loss ${fmtNum(loss, 3)} · phase ${phase || DASH}`;
+    out.neuromodulation = lr === null ? DASH : `learning rate × ${lr.toFixed(3)}`;
+    out.development = phase ? `phase: ${phase}` : DASH;
+    const cr = obj(L.cloud_relay), cloud = L.mode === 'hf_cloud' && cr.active === true;
+    const gpu = obj(L.main_gpu), util = toNum(gpu.util_pct), watts = toNum(gpu.power_w);
+    if (cloud) {
+      out.substrate = shortText(cr.gpu_name, 48) || DASH;
+      out.energy = DASH;                 // the cloud GPU's power is not reported; the local card is not the one training
+    } else {
+      const name = shortText(gpu.name, 48);
+      out.substrate = !name && util === null ? DASH : `${name || 'GPU'}${util === null ? '' : ` · ${Math.round(util)}% busy`}`;
+      out.energy = watts === null ? DASH : `${Math.round(watts)} W now`;
+    }
+
+    const win = pos(c.windowTokens);
+    out.memory = win === null ? DASH : `${win.toLocaleString('en-US')} tokens of context in training`;
+    const pm = c.prompt && typeof c.prompt === 'object' ? c.prompt : null;
+    out.state = !pm ? DASH : (pm.run_id !== null && pm.run_id !== undefined ? 'a prompt run is loaded' : 'no prompt run loaded');
+    const ut = c.undertrained && typeof c.undertrained === 'object' ? c.undertrained : null;
+    out.unused = !ut || toNum(ut.never) === null || toNum(ut.weak) === null ? DASH : `${toNum(ut.never)} tokens never seen · ${toNum(ut.weak)} weak`;
+    return out;
   }
 
   // ---- artifact identity ---------------------------------------------------------
@@ -1326,7 +1526,7 @@
     resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
     keepPin, snapshotHeld, declutterLabels,
     DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
-    circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary,
+    circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues, fmtCount,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
     deltaBaselineText, fmtTokB, fmtRate, hudStrings, gradNormWobble, fmtAge, linkStatus,
     pulseButton, toastText, validateSnapshot, sanitizeSnapshot, validIndexEntry, remapScrub,
@@ -1348,7 +1548,7 @@ const {
   validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
   keepPin, snapshotHeld, declutterLabels,
-  circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary,
+  circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues,
 } = window.__orreryMapTest;
 
 // =========================================================================
@@ -1475,7 +1675,7 @@ const state = {
   lastHfCkptStep: null,
   shockY: -999,
   shockStrength: 0,
-  circCurves: [],       // active rendered circuit specs for signal photons
+  circCurves: [],       // active rendered circuit specs for signal photons and change lights
   showLabels: true,
   reduceMotion: !!(reduceMotionQuery && reduceMotionQuery.matches),
   quality: 'auto',
@@ -1490,34 +1690,66 @@ if (state.reduceMotion) state.autoOrbit = false;
 //   requestRender()   one call for every change to what the scene shows (data, selection, lens, toggles, camera,
 //                     resize, overlays, prompt mode). It draws one frame; scheduleNext() keeps frames coming for
 //                     as long as something is still moving, then lets the loop stop.
-//   finite motion     camera travel, timeline glide, shock wave, orbit damping, emphasis easing, hover: every
-//                     frame while the window is attended, AMBIENT_FPS while it is not, until they finish.
+//   finite motion     camera travel, timeline glide, shock wave, orbit damping, emphasis easing, hover, a
+//                     moving change light ("Light Up Changes"): every
+//                     frame while the window is attended; while it is not, at the ambient frame rate (FINISH_FPS
+//                     at least) until they finish.
 //   open-ended motion Morph playback and Auto-Orbit (both started by the user): every frame while attended.
 //   ambient motion    shader pulses, photons, the rotating heart and crown. They advance on every frame that is
-//                     drawn for another reason and never ask for one themselves, unless "Ambient motion" is Low.
-//   idle policy       what happens when nothing above applies, or the window is not attended ("Ambient motion"):
-//                     Off (default) = no frames at all; Low = AMBIENT_FPS frames per second.
+//                     drawn for another reason and never ask for one themselves, unless "Ambient frame rate" is
+//                     not Off. "Ambient speed" scales how fast they move (ambientStep), never how often they draw.
+//   idle policy       what happens when nothing above applies, or the window is not attended ("Ambient frame
+//                     rate"): Off (default) = no frames at all; 6 / 12 / 24 / 30 = that many frames per second,
+//                     paced by one timer; 60 = every display frame (requestAnimationFrame, no timer).
 //   hidden tab        nothing is scheduled; becoming visible draws one frame.
 // "Attended" = the window has focus, or the pointer or keyboard was used on the page in the last 1.5 s (a wheel
 // or drag on an unfocused window still gets full-rate frames).
-const AMBIENT_FPS = 12;
+const AMBIENT_RATES = [0, 6, 12, 24, 30, 60];   // the stops of the "Ambient frame rate" slider, frames per second; 0 = Off
+const AMBIENT_DISPLAY_FPS = 60;   // from this rate up the display paces the frames (requestAnimationFrame), not a timer
+const FINISH_FPS = 12;            // motion that ends by itself finishes at this rate at least in an unattended window
+const SLOW_SLACK_MS = 4;          // a timer tick is due this long before its frame, so the frame makes that display refresh
+const AMBIENT_SPEED = { min: 0.25, max: 3, step: 0.25 };   // the "Ambient speed" slider: a multiplier, 1 = normal
 const ATTEND_MS = 1500;
-const AMBIENT_KEY = 'orrery.neuralMap.ambientMotion';
-const readAmbient = () => {
-  try { return window.localStorage.getItem(AMBIENT_KEY) === 'low' ? 'low' : 'off'; } catch (err) { return 'off'; }
+const AMBIENT_KEY = 'orrery.neuralMap.ambientMotion';      // 'off' | '6' | '12' | '24' | '30' | '60' ('low' = the old name for 12)
+const AMBIENT_SPEED_KEY = 'orrery.neuralMap.ambientSpeed';
+const parseAmbientFps = (raw) => {
+  if (raw === 'low') return 12;
+  const n = Number(raw);
+  return raw !== null && AMBIENT_RATES.includes(n) ? n : 0;
 };
+const parseAmbientSpeed = (raw) => {
+  const n = Number(raw);
+  if (raw === null || raw === '' || !Number.isFinite(n)) return 1;
+  const snapped = Math.round(n / AMBIENT_SPEED.step) * AMBIENT_SPEED.step;
+  return Math.max(AMBIENT_SPEED.min, Math.min(AMBIENT_SPEED.max, snapped));
+};
+const readAmbientFps = () => {
+  try {
+    const raw = window.localStorage.getItem(AMBIENT_KEY);
+    if (raw === 'low') window.localStorage.setItem(AMBIENT_KEY, '12');     // stored by the old Off / Low buttons
+    return parseAmbientFps(raw);
+  } catch (err) { return 0; }
+};
+const readAmbientSpeed = () => {
+  try { return parseAmbientSpeed(window.localStorage.getItem(AMBIENT_SPEED_KEY)); } catch (err) { return 1; }
+};
+// How a steady rate is scheduled: '' = not at all, 'slow' = one timer per frame, 'run' = every display frame.
+const rateSched = (fps) => (fps <= 0 ? '' : fps >= AMBIENT_DISPLAY_FPS ? 'run' : 'slow');
 const loop = {
   raf: 0,               // id of the pending animation frame, 0 = none
-  timer: 0,             // id of the pending AMBIENT_FPS tick, 0 = none
+  timer: 0,             // id of the pending low-rate tick, 0 = none
   inFrame: false,       // animate() is running: requestRender() only notes that one more frame is wanted
   again: false,         // requestRender() was called during the frame being drawn
   live: false,          // the previous frame scheduled this one: the time between them is animation time
-  sched: '',            // how the pending frame was scheduled: 'run' (next vsync), 'slow' (AMBIENT_FPS), '' (on demand)
+  sched: '',            // how the pending frame was scheduled: 'run' (next vsync), 'slow' (a timer at slowFps), '' (on demand)
+  slowFps: 0,           // the rate of the pending 'slow' frame (the readout's "≤N fps")
+  slowDue: 0,           // performance.now() at which that frame is due: ticks keep to an even timeline
   lastT: 0,             // performance.now() / 1000 of the previous frame
   ambientT: 0,          // seconds of drawn animation time: the shaders' uTime. Stands still while no frame is drawn.
   focused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
   attendUntil: 0,       // performance.now() until which pointer / keyboard use counts as attention
-  ambient: readAmbient(),   // 'off' | 'low'
+  ambientFps: readAmbientFps(),     // one of AMBIENT_RATES; 0 = Off
+  ambientSpeed: readAmbientSpeed(), // multiplier on the ambient clock, AMBIENT_SPEED.min .. max
   fps: null,            // last measured display-rate second, null while there is none (the readout's "N fps")
 };
 function requestRender() {
@@ -1533,21 +1765,142 @@ function slowTick() {
   loop.raf = requestAnimationFrame(animate);
 }
 const loopAttended = () => loop.focused || performance.now() < loop.attendUntil;
-function setAmbient(v) {
-  loop.ambient = v === 'low' ? 'low' : 'off';
-  try { window.localStorage.setItem(AMBIENT_KEY, loop.ambient); } catch (err) { /* private mode: the choice lasts for this page load */ }
-  renderAmbientBtns();
+// Seconds the ambient clock (the shaders' uTime, the photons' phase) advances on a frame that covers dt seconds.
+// The speed scales the clock and not the shaders' rates, so changing it never makes the motion jump.
+const ambientStep = (dt) => (state.reduceMotion ? 0 : dt * loop.ambientSpeed);
+const ambientFpsText = (fps) => (fps <= 0 ? 'Off' : fps >= AMBIENT_DISPLAY_FPS ? `${fps} fps (display rate)` : `${fps} fps`);
+const ambientSpeedText = (v) => `${Number(v.toFixed(2))}×`;
+function setAmbientFps(v) {
+  loop.ambientFps = parseAmbientFps(String(v));
+  try { window.localStorage.setItem(AMBIENT_KEY, loop.ambientFps ? String(loop.ambientFps) : 'off'); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  renderAmbientControls();
   requestRender();
 }
-function renderAmbientBtns() {
-  document.querySelectorAll('.amb-btn').forEach((b) => {
-    const on = b.dataset.ambient === loop.ambient;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-pressed', String(on));
-  });
+function setAmbientSpeed(v) {
+  loop.ambientSpeed = parseAmbientSpeed(String(v));
+  try { window.localStorage.setItem(AMBIENT_SPEED_KEY, String(loop.ambientSpeed)); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  renderAmbientControls();
+  requestRender();
 }
-document.querySelectorAll('.amb-btn').forEach((b) => { b.onclick = () => setAmbient(b.dataset.ambient); });
-renderAmbientBtns();
+function renderAmbientControls() {
+  const stop = AMBIENT_RATES.indexOf(loop.ambientFps);
+  const fpsText = ambientFpsText(loop.ambientFps);
+  const rateEl = document.getElementById('rng-amb-fps');
+  rateEl.value = String(stop);
+  rateEl.setAttribute('aria-valuetext', fpsText);
+  document.getElementById('val-amb-fps').textContent = fpsText;
+  document.querySelectorAll('#amb-fps-ticks span').forEach((el, i) => { el.classList.toggle('on', i === stop); });
+  const speedText = ambientSpeedText(loop.ambientSpeed);
+  const speedEl = document.getElementById('rng-amb-speed');
+  speedEl.value = String(loop.ambientSpeed);
+  speedEl.setAttribute('aria-valuetext', speedText);
+  document.getElementById('val-amb-speed').textContent = speedText;
+}
+document.getElementById('rng-amb-fps').oninput = (e) => setAmbientFps(AMBIENT_RATES[Number(e.target.value)]);
+document.getElementById('rng-amb-speed').oninput = (e) => setAmbientSpeed(e.target.value);
+renderAmbientControls();
+
+// ---- "Light Up Changes": when a light runs, and for how long ----------------------------------------------------
+// One light at a time, and every light ends: it is finite motion while it moves, and the loop stops after it.
+// A light takes the same time at every "Ambient speed": that slider is for the ambient motion only, and a light
+// that ran slower would keep the page drawing between one live poll and the next.
+//   'flash'  the timeline moved to a newer snapshot: weight changes between the two (measured from weights)
+//   'pulse'  a live poll reported a new training step (telemetry)
+//   'sync'   a live poll reported a DiLoCo sync or a saved cloud checkpoint (telemetry)
+// A light is still (one highlight, no travel) with reduced motion, and in an unattended window with Ambient frame
+// rate Off: one frame puts it up, one timer takes it down after holdMs, and no frame is drawn in between. A step
+// pulse is not shown still. What is lit, and how, is the business of lightsFill (further down, needs the scene).
+const LIGHTS = { flashS: 1.4, syncS: 1.2, pulseS: 0.6, pulseFps: 30, holdMs: 1600, gainMin: 0.25, gainMax: 2, gainStep: 0.25 };
+const LIGHTS_KEY = 'orrery.neuralMap.lightChanges';       // 'on' | 'off'
+const LIGHTS_GAIN_KEY = 'orrery.neuralMap.lightIntensity';
+const parseLightsGain = (raw) => {
+  const n = Number(raw);
+  if (raw === null || raw === '' || !Number.isFinite(n)) return 1;
+  return Math.max(LIGHTS.gainMin, Math.min(LIGHTS.gainMax, Math.round(n / LIGHTS.gainStep) * LIGHTS.gainStep));
+};
+const lights = {
+  on: (() => { try { return window.localStorage.getItem(LIGHTS_KEY) !== 'off'; } catch (err) { return true; } })(),
+  gain: (() => { try { return parseLightsGain(window.localStorage.getItem(LIGHTS_GAIN_KEY)); } catch (err) { return 1; } })(),
+  kind: '',             // '' = no light | 'flash' | 'pulse' | 'sync'
+  t: 0,                 // seconds the light has run; advances on drawn frames, in frame time (dt)
+  dur: 0,               // seconds it runs for
+  still: false,         // a still highlight instead of a moving light
+  holdUntil: 0,         // performance.now() at which a still highlight is taken down
+  refId: null,          // id of the snapshot the timeline shows (the nearer one of a morphing pair)
+  lastLive: null,       // { step, loss, gradNorm } of the previous answered live poll; null after a lost link
+};
+const lightsMoving = () => lights.kind !== '' && !lights.still;
+// May a light of `kind` start now, and how: 'move', 'still', or '' when it is not shown.
+function lightsMode(kind) {
+  if (!lights.on || document.hidden) return '';
+  if (lights.kind === 'flash' && kind !== 'flash') return '';     // telemetry does not interrupt a weight change
+  if (lights.kind !== '' && kind === 'pulse') return '';           // a step never restarts or replaces a running light
+  const still = state.reduceMotion || (!loopAttended() && loop.ambientFps === 0);
+  if (still && kind === 'pulse') return '';                        // a step every few seconds is not worth a still picture
+  return still ? 'still' : 'move';
+}
+// Starts a light whose circuits are already in the buffers. Returns the mode, as lightsMode does.
+function lightsStart(kind) {
+  const mode = lightsMode(kind);
+  if (!mode) return '';
+  lights.kind = kind;
+  lights.t = 0;
+  lights.dur = kind === 'flash' ? LIGHTS.flashS : kind === 'sync' ? LIGHTS.syncS : LIGHTS.pulseS;
+  lights.still = mode === 'still';
+  lights.holdUntil = lights.still ? performance.now() + LIGHTS.holdMs : 0;
+  requestRender();
+  return mode;
+}
+function lightsStop() {
+  lights.kind = '';
+  lights.t = 0;
+  lights.still = false;
+  lights.holdUntil = 0;
+}
+// Once per drawn frame, before it is drawn: dt seconds of light time, and the end of the light.
+function lightsStep(dt) {
+  if (lights.kind === '') return;
+  if (lights.still) { if (performance.now() >= lights.holdUntil) lightsStop(); return; }
+  if (state.reduceMotion) { lightsStop(); return; }                // motion was switched off while it ran
+  lights.t += dt;                                                  // frame time: the "Ambient speed" is not applied
+  if (lights.t >= lights.dur) lightsStop();
+}
+// Lights `items` (see lightsFill) as a light of `kind`, if there is something to light and the light may run.
+function lightUp(kind, items) {
+  if (!items.length || !lightsMode(kind)) return false;
+  if (lightsFill(items) === 0) {
+    // none of them could be drawn, and the buffers of a light that was running are gone: no light
+    if (lights.kind !== '') { lightsStop(); requestRender(); }
+    return false;
+  }
+  return lightsStart(kind) !== '';
+}
+function setLightsOn(on) {
+  lights.on = !!on;
+  try { window.localStorage.setItem(LIGHTS_KEY, lights.on ? 'on' : 'off'); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  if (!lights.on) lightsStop();
+  renderLightsControls();
+  requestRender();
+}
+function setLightsGain(v) {
+  lights.gain = parseLightsGain(String(v));
+  try { window.localStorage.setItem(LIGHTS_GAIN_KEY, String(lights.gain)); } catch (err) { /* private mode: the choice lasts for this page load */ }
+  renderLightsControls();
+  requestRender();
+}
+function renderLightsControls() {
+  const text = ambientSpeedText(lights.gain);
+  const el = document.getElementById('rng-lights');
+  el.value = String(lights.gain);
+  el.disabled = !lights.on;
+  el.setAttribute('aria-valuetext', text);
+  document.getElementById('val-lights').textContent = text;
+  document.getElementById('chk-lights').checked = lights.on;
+  document.getElementById('lights-legend').classList.toggle('off', !lights.on);
+}
+document.getElementById('chk-lights').onchange = (e) => setLightsOn(e.target.checked);
+document.getElementById('rng-lights').oninput = (e) => setLightsGain(e.target.value);
+renderLightsControls();
 // Pointer or keyboard use on the page: attention, and one frame. Also the safety net for a control whose handler
 // changes the scene without calling requestRender() itself. Events that cannot change the scene by themselves are
 // left out, so typing in the prompt box or scrolling a dock does not draw the 3-D scene once per key or wheel
@@ -2646,6 +2999,211 @@ photonPoints.raycast = () => {};
 photonPoints.visible = !state.reduceMotion;
 scene.add(photonPoints);
 
+// =========================================================================
+// Change lights ("Light Up Changes"): up to MAX_LIGHT_EDGES circuits lit along their length, and their two ends
+// =========================================================================
+// Buffers are allocated once and written only when a light starts (lightsFill). While it runs, one uniform (uP,
+// its progress) moves it: nothing is computed per frame on the CPU. Each lit circuit has
+//   aU     position along the circuit, 0 at the source head, 1 at the target
+//   aCol   colour (linear), aAmp brightness, aT0 the progress at which this circuit starts
+//   aMode  0 = a light travelling from source to target with a fading trail, 1 = the whole circuit glows and fades
+const MAX_LIGHT_EDGES = 128;
+const LIGHT_SEG = 10;
+// The four colours, as the legend's swatches show them (sRGB hex; THREE.Color converts to the linear working space).
+const LIGHT_HEX = {
+  new: '#ffeb9e',      // entered the retained set
+  up: '#ff6b4a',       // score rose: one colour for every kind of circuit, so it cannot be taken for another entry
+  down: '#4d75ff',     // score fell, or left the retained set
+  live: '#e6f0ff',     // telemetry: a training step or a sync
+};
+const LIGHT_COL = Object.fromEntries(Object.entries(LIGHT_HEX).map(([k, hex]) => [k, new THREE.Color(hex)]));
+const lightsU = { uP: { value: 0 }, uStill: { value: 0 }, uGain: { value: 1 } };
+const LIGHT_GLSL = /* glsl */ `
+  attribute float aU;
+  attribute vec3 aCol;
+  attribute float aAmp;
+  attribute float aT0;
+  attribute float aMode;
+  uniform float uP;
+  uniform float uStill;
+  uniform float uGain;
+  uniform float uFogD;
+  varying vec3 vCol;
+  vec3 lightColour(float dist) {
+    float q = clamp((uP - aT0) / 0.6, 0.0, 1.0);
+    float head = q * 1.3 - 0.15;
+    float x = (aU - head) / 0.13;
+    float travel = (exp(-x * x) + 0.3 * step(aU, head) * (1.0 - q)) * smoothstep(0.0, 0.06, q) * (1.0 - smoothstep(0.9, 1.0, q));
+    float glow = smoothstep(0.0, 0.18, q) * (1.0 - smoothstep(0.35, 1.0, q));
+    float level = mix(mix(travel, glow, aMode), 0.7, uStill);
+    return aCol * (aAmp * uGain * level * exp(-uFogD * uFogD * dist * dist));
+  }
+`;
+const lightLineGeo = new THREE.BufferGeometry();
+const lightNodeGeo = new THREE.BufferGeometry();
+for (const [geo, n] of [[lightLineGeo, MAX_LIGHT_EDGES * LIGHT_SEG * 2], [lightNodeGeo, MAX_LIGHT_EDGES * 2]]) {
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  geo.setAttribute('aU', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setAttribute('aCol', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  geo.setAttribute('aAmp', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setAttribute('aT0', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(n), 1));
+  geo.setDrawRange(0, 0);
+}
+const lightLines = new THREE.LineSegments(lightLineGeo, new THREE.ShaderMaterial({
+  uniforms: { ...lightsU, uFogD: shared.uFogD },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: LIGHT_GLSL + /* glsl */ `
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vCol = lightColour(-mv.z);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    varying vec3 vCol;
+    void main() { gl_FragColor = vec4(vCol, 1.0); }
+  `,
+}));
+const lightNodes = new THREE.Points(lightNodeGeo, new THREE.ShaderMaterial({
+  uniforms: { ...lightsU, uFogD: shared.uFogD, uPx: shared.uPx, uViewScale: shared.uViewScale },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: LIGHT_GLSL + /* glsl */ `
+    uniform float uPx;
+    uniform float uViewScale;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      float d = max(6.0, -mv.z);
+      vCol = lightColour(d);
+      gl_PointSize = min(2.2 * uViewScale * uPx / d, 90.0 * uPx);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    varying vec3 vCol;
+    void main() {
+      float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
+      if (d > 1.0) discard;
+      gl_FragColor = vec4(vCol * pow(1.0 - d, 2.0), 1.0);
+    }
+  `,
+}));
+for (const obj of [lightLines, lightNodes]) {
+  obj.frustumCulled = false;
+  obj.raycast = () => {};
+  obj.visible = false;
+  scene.add(obj);
+}
+// The two ends of a circuit, and the bowed middle of its curve written into `mid`. null for an edge whose heads
+// this page does not draw.
+function circuitEnds(c, mid) {
+  const toKV = c.dk === 'K' || c.dk === 'V';
+  const p0 = Q_POS[c.sl * NUM_Q + c.sh];
+  const p1 = toKV ? KV_POS[c.dl * NUM_KV + c.dh] : Q_POS[c.dl * NUM_Q + c.dh];
+  if (!p0 || !p1) return null;
+  mid.copy(p0).lerp(p1, 0.5);
+  const rr = Math.hypot(mid.x, mid.z);
+  if (rr > 0.1) {
+    const push = c.dk === 'Q2' ? 3.4 : (toKV ? -0.6 : 1.5);    // Q/Q2 bow outward, K/V dip inward
+    mid.x += (mid.x / rr) * push;
+    mid.z += (mid.z / rr) * push;
+  }
+  return [p0, p1];
+}
+const _lightMid = new THREE.Vector3();
+// Writes the circuits to light into the buffers. items: [{ c: { sl, sh, dl, dk, dh }, col: THREE.Color (linear),
+// amp, t0: 0..0.4, mode: 0 | 1 }], brightest first; anything past MAX_LIGHT_EDGES is left out.
+function lightsFill(items) {
+  const L = lightLineGeo.attributes, N = lightNodeGeo.attributes;
+  let n = 0;
+  for (const it of items) {
+    if (n >= MAX_LIGHT_EDGES) break;
+    const ends = circuitEnds(it.c, _lightMid);
+    if (!ends) continue;
+    const [p0, p1] = ends;
+    const put = (A, v, x, y, z, u) => {
+      A.position.array[v * 3] = x; A.position.array[v * 3 + 1] = y; A.position.array[v * 3 + 2] = z;
+      A.aU.array[v] = u;
+      A.aCol.array[v * 3] = it.col.r; A.aCol.array[v * 3 + 1] = it.col.g; A.aCol.array[v * 3 + 2] = it.col.b;
+      A.aAmp.array[v] = it.amp; A.aT0.array[v] = it.t0; A.aMode.array[v] = it.mode;
+    };
+    const at = (v, u) => {                      // the same quadratic curve the circuit itself is drawn on
+      const a = (1 - u) * (1 - u), b = 2 * (1 - u) * u, cc = u * u;
+      put(L, v, a * p0.x + b * _lightMid.x + cc * p1.x, a * p0.y + b * _lightMid.y + cc * p1.y, a * p0.z + b * _lightMid.z + cc * p1.z, u);
+    };
+    for (let k = 0; k < LIGHT_SEG; k++) {
+      at((n * LIGHT_SEG + k) * 2, k / LIGHT_SEG);
+      at((n * LIGHT_SEG + k) * 2 + 1, (k + 1) / LIGHT_SEG);
+    }
+    put(N, n * 2, p0.x, p0.y, p0.z, 0);
+    put(N, n * 2 + 1, p1.x, p1.y, p1.z, 1);
+    n++;
+  }
+  for (const A of [L, N]) for (const name of ['position', 'aU', 'aCol', 'aAmp', 'aT0', 'aMode']) A[name].needsUpdate = true;
+  lightLineGeo.setDrawRange(0, n * LIGHT_SEG * 2);
+  lightNodeGeo.setDrawRange(0, n * 2);
+  return n;                                     // how many circuits were written: 0 = nothing to light
+}
+// Which circuits a light may touch: the ones inside the storey window, or of the selection, like the circuits
+// themselves.
+function lightable(c) {
+  return state.selected ? circuitFilter(c, state.selected) : (c.sl >= state.lMin && c.dl <= state.lMax);
+}
+// The timeline moved to the newer snapshot `ref`: light what changed in its circuits against the one before it.
+function flashSnapshotChanges(ref) {
+  if (!lights.on || !circuitGroup.visible) return false;
+  const { events } = circuitChangeEvents(ref, prevSnapshotOf(ref).json);
+  const items = [];
+  const rank = { new: 0, up: 0 };
+  for (const e of events) {
+    if (!lightable(e)) continue;
+    if (e.kind === 'new') items.push({ c: e, col: LIGHT_COL.new, amp: 0.9 + 0.7 * e.amount, t0: Math.min(0.4, 0.012 * rank.new++), mode: 0 });
+    else if (e.kind === 'up') {
+      if (e.amount < 0.1) continue;                                 // "rose sharply": a tenth of the largest rise at least
+      items.push({ c: e, col: LIGHT_COL.up, amp: 0.5 + 0.9 * e.amount, t0: Math.min(0.3, 0.1 + 0.008 * rank.up++), mode: 1 });
+    } else items.push({ c: e, col: LIGHT_COL.down, amp: 0.3 + 0.35 * e.amount, t0: 0, mode: 1 });
+  }
+  return lightUp('flash', items);
+}
+// A live poll reported training progress: a light runs up through the circuits on screen, storey by storey.
+// strength 0..1 is how large the update was (grad norm or loss change). A sync also picks out the circuits that
+// changed most in the latest snapshot, when that is the snapshot on screen. Telemetry, not activations.
+function lightUpLive(kind, strength) {
+  if (link.lost || !lights.on || !circuitGroup.visible || !state.circCurves.length) return false;
+  const span = Math.max(1, NUM_LAYERS - 1);
+  const items = state.circCurves.map((spec) => ({
+    c: spec.c, col: LIGHT_COL.live, amp: strength * (0.35 + 0.55 * spec.strength) * (kind === 'sync' ? 1.5 : 1),
+    t0: 0.4 * (spec.c.sl / span), mode: 0,
+  }));
+  if (kind === 'sync') {
+    const latest = state.index.length ? state.cacheJson.get(state.index[state.index.length - 1].id) : null;
+    if (latest && latest.id === lights.refId) {
+      const key = (c) => `${c.sl}:${c.sh}:${c.dl}:${c.dk}:${c.dh}`;
+      const byKey = new Map(items.map((it) => [key(it.c), it]));
+      for (const e of circuitChangeEvents(latest, prevSnapshotOf(latest).json, { caps: { new: 16, up: 16, down: 0, dropped: 0 } }).events) {
+        if (!lightable(e)) continue;
+        const amp = 1.2 + 0.8 * e.amount;
+        const hit = byKey.get(key(e));
+        if (hit) hit.amp = Math.max(hit.amp, amp);
+        else items.push({ c: e, col: LIGHT_COL.live, amp, t0: 0.4 * (e.sl / span), mode: 0 });
+      }
+    }
+  }
+  items.sort((a, b) => b.amp - a.amp);
+  return lightUp(kind, items);
+}
+// Called with the snapshot the timeline shows, on every timeline update: a move to a newer one is a flash.
+// Any move ends the light that was running: it belongs to the snapshot that was shown (after a move back, the
+// newer snapshot's changes must not glow over the older one).
+function noteTimelineRef(ref) {
+  if (ref.id === lights.refId) return;
+  const was = lights.refId === null ? -1 : state.index.findIndex((e) => e.id === lights.refId);
+  const now = state.index.findIndex((e) => e.id === ref.id);
+  lights.refId = ref.id;
+  if (lights.kind !== '') { lightsStop(); requestRender(); }
+  if (was >= 0 && now > was) flashSnapshotChanges(ref);
+}
+
 // Embedding cloud (created on first snapshot)
 let embedPointsObj = null;
 let embedCurrentData = [];
@@ -2821,6 +3379,7 @@ function applyTimelinePosition(tVal, forceRebuild = false) {
   updateStageRibs(frac < 0.5 ? jA : jB);
   updateEmbeddings(jA, jB, frac);
   updateCircuits(jA, jB, frac);
+  noteTimelineRef(frac < 0.5 ? jA : jB);
   applyEmphasis();
   renderInspector(frac < 0.5 ? jA : jB);
   drawTimeline();
@@ -3203,17 +3762,9 @@ function updateCircuits(jA, jB, frac) {
   const mid = new THREE.Vector3();
 
   for (const c of filtered) {
-    const p0 = Q_POS[c.sl * NUM_Q + c.sh];
-    const toKV = c.dk === 'K' || c.dk === 'V';
-    const p1 = toKV ? KV_POS[c.dl * NUM_KV + c.dh] : Q_POS[c.dl * NUM_Q + c.dh];
-    if (!p0 || !p1) continue;
-    mid.copy(p0).lerp(p1, 0.5);
-    const rr = Math.hypot(mid.x, mid.z);
-    if (rr > 0.1) {
-      const push = c.dk === 'Q2' ? 3.4 : (toKV ? -0.6 : 1.5);    // Q/Q2 bow outward, K/V dip inward
-      mid.x += (mid.x / rr) * push;
-      mid.z += (mid.z / rr) * push;
-    }
+    const ends = circuitEnds(c, mid);
+    if (!ends) continue;
+    const [p0, p1] = ends;
     const curve = new THREE.QuadraticBezierCurve3(p0, mid.clone(), p1);
     const pts = curve.getPoints(10);
     const base = COL[c.dk] || COL.Q2;
@@ -3224,7 +3775,7 @@ function updateCircuits(jA, jB, frac) {
       positions.push(pts[i].x, pts[i].y, pts[i].z, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z);
       colors.push(col.r * boost, col.g * boost, col.b * boost, col.r * boost, col.g * boost, col.b * boost);
     }
-    state.circCurves.push({ curve, col, strength: str });
+    state.circCurves.push({ curve, col, strength: str, c });
   }
 
   const geo = new THREE.BufferGeometry();
@@ -3419,6 +3970,7 @@ const overlayHost = window.__orreryOverlayHost = {
   bandTooltip: () => false,
   toggleSignals: () => {},
   escape: () => false,
+  resetOverlayRetries: () => {},
 };
 const LENSES = [
   {
@@ -4385,7 +4937,12 @@ function markLinkLost(why) {
   link.error = String(why || '');
   if (shared.uGradNorm.value !== 0) requestRender();
   shared.uGradNorm.value = 0;          // nothing live to wobble to
+  // ... and nothing live to light up: a telemetry light that is running goes out, and the next answered poll
+  // is a new baseline, not a step
+  lights.lastLive = null;
+  if (lights.kind === 'pulse' || lights.kind === 'sync') { lightsStop(); requestRender(); }
   renderLink();
+  if (brainIsOpen()) renderBrain();    // Brain ↔ Model: telemetry rows go back to "—"
 }
 function setPill(valId, part, lblId) {
   const el = document.getElementById(valId);
@@ -4414,27 +4971,38 @@ function applyLive(d) {
   liveOrbEl.classList.toggle('cloud', hs.isCloud);
   renderPulseButton();
 
+  let synced = false;                  // this poll reported a DiLoCo sync or a saved cloud checkpoint
   if (hs.isCloud) {
     const step = num(d.cloud_relay.remote_ckpt_step, null);
     if (step !== null) {
       if (state.lastHfCkptStep != null && step > state.lastHfCkptStep) {
         triggerPulse(toastText('hf_ckpt', { count: step, gpu: d.cloud_relay.gpu_name }));
+        synced = true;
       }
       state.lastHfCkptStep = step;
     }
   } else {
     const ver = num(d.diloco_version, null);
     if (ver !== null) {
-      if (state.lastDilocoVersion !== null && ver > state.lastDilocoVersion) triggerPulse(toastText('diloco', { count: ver }));
+      if (state.lastDilocoVersion !== null && ver > state.lastDilocoVersion) { triggerPulse(toastText('diloco', { count: ver })); synced = true; }
       state.lastDilocoVersion = ver;
     }
   }
-  // uPulseSpeed only scales motion (no frame of its own); the grad-norm wobble changes the picture itself
+  // uPulseSpeed only scales motion (no frame of its own); the grad-norm wobble changes the picture itself.
+  // It follows the training throughput; the "Ambient speed" slider multiplies on top of it through the ambient
+  // clock (ambientStep), so the two never overwrite each other.
   shared.uPulseSpeed.value = hs.speedTok === null ? 1.0 : Math.max(0.5, Math.min(2.6, hs.speedTok / 18000));
   const wobble = gradNormWobble(d, hs.isCloud);
   if (wobble !== shared.uGradNorm.value) { shared.uGradNorm.value = wobble; requestRender(); }
+  // "Light Up Changes": a sync, or a new training step since the previous answered poll (telemetry)
+  const liveNow = { step: num(d.step, null), loss: num(d.loss, null), gradNorm: wobble };
+  const stepStrength = livePulseStrength(liveNow, lights.lastLive);
+  lights.lastLive = liveNow;
+  if (synced) lightUpLive('sync', 1);
+  else if (stepStrength > 0) lightUpLive('pulse', stepStrength);
   if (!state.selected) drawLossChart();
   drawTimeline();
+  if (brainIsOpen()) renderBrain();    // Brain ↔ Model: its telemetry rows follow the poll (DOM only)
 }
 
 let pollBusy = false;                  // one poll at a time: a slow response must not stack requests
@@ -4801,6 +5369,7 @@ async function refreshNeuralCsrfToken() {
 document.getElementById('btn-rescan').onclick = async () => {
   const b = document.getElementById('btn-rescan');
   b.textContent = 'Scanning...';
+  overlayHost.resetOverlayRetries();      // overlay documents that were missing are looked for again
   try {
     const tok = window.__ORRERY_CSRF__ || '';
     const hasToken = tok && tok !== '__ORRERY_CSRF_TOKEN__';
@@ -4832,7 +5401,7 @@ window.toggleDock = (id) => {
 };
 window.toggleHUD = () => {
   const hidden = document.body.classList.toggle('hud-hidden');
-  if (hidden) toggleArch(false);       // the dialog is part of the HUD: do not leave an invisible focus trap
+  if (hidden) { toggleArch(false); toggleBrain(false); }       // the dialogs are part of the HUD: do not leave an invisible focus trap
 };
 // Architecture dialog: opening moves focus into it, Tab / Shift+Tab stay inside, Esc (or A, or Close) closes
 // and focus goes back to where it was.
@@ -4843,6 +5412,7 @@ function toggleArch(force) {
   const wasOpen = archIsOpen();
   const open = typeof force === 'boolean' ? force : !wasOpen;
   if (open === wasOpen) return;
+  if (open) toggleBrain(false);          // one dialog at a time
   archEl.classList.toggle('open', open);
   const b = document.getElementById('btn-arch');
   b.classList.toggle('active', open);
@@ -4859,7 +5429,7 @@ function toggleArch(force) {
     if (back && back.isConnected && (!cur || cur === document.body || archEl.contains(cur))) back.focus();
   }
 }
-function archTrapTab(e) {
+function archTrapTab(e, archEl = document.getElementById('arch-overlay')) {      // also the Brain ↔ Model dialog
   const items = [...archEl.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
     .filter((el) => !el.disabled && el.offsetParent !== null);
   if (!items.length) { e.preventDefault(); archEl.focus(); return; }
@@ -4872,19 +5442,131 @@ function archTrapTab(e) {
 document.getElementById('btn-arch').onclick = () => toggleArch();
 document.getElementById('btn-arch-close').onclick = () => toggleArch(false);
 
+// =========================================================================
+// Brain ↔ Model: a dialog with the comparison table. The text is in the markup; the page writes only the "Here, now"
+// values (brainLiveValues, pure), when the dialog opens and after each live poll while it is open. All of it is
+// DOM work: nothing here asks for a frame except a "Show me" that changes the scene, and that asks for one.
+// =========================================================================
+const brainEl = document.getElementById('brain-overlay');
+let brainReturnFocus = null;
+const brainIsOpen = () => brainEl.classList.contains('open');
+function brainContext() {
+  const snap = curSnap() || null;
+  const sel = state.selected || null;
+  const ov = window.__orreryOverlays || null;          // overlays.mjs, when it loaded
+  const ovDoc = ov && typeof ov.current === 'function' ? ov.current() : null;
+  const ut = ovDoc && ovDoc.undertrained && ovDoc.undertrained.status === 'ok' && Array.isArray(ovDoc.undertrained.markers) ? ovDoc.undertrained.markers : null;
+  const run = ov && ov.state ? ov.state.run : null;
+  const pm = window.__orreryPrompt || null;            // prompt_mode.js, when it loaded
+  return {
+    arch: snap ? snap.arch : null,
+    stats: snap ? snap.global_stats : null,
+    baseline: snap ? deltaBaselineText(snap).label : '',
+    sel,
+    layer: snap && sel && Array.isArray(snap.layers) ? snap.layers[sel.layer] : null,
+    live: link.lost ? null : state.live,
+    prompt: pm && typeof pm.state === 'function' ? { run_id: pm.state().run_id } : null,
+    undertrained: ut ? { never: ut.filter((m) => m && m.k === 'never').length, weak: ut.filter((m) => m && m.k !== 'never').length } : null,
+    windowTokens: run && run.rope && run.rope.status === 'ok' ? run.rope.window_tokens : null,
+  };
+}
+function renderBrain() {
+  const values = brainLiveValues(brainContext());
+  for (const id of Object.keys(values)) {
+    const el = document.getElementById(`bm-live-${id}`);
+    if (el) setTextIfChanged(el, values[id]);
+  }
+}
+function toggleBrain(force) {
+  const wasOpen = brainIsOpen();
+  const open = typeof force === 'boolean' ? force : !wasOpen;
+  if (open === wasOpen) return;
+  if (open) toggleArch(false);           // one dialog at a time
+  brainEl.classList.toggle('open', open);
+  const b = document.getElementById('btn-brain');
+  b.classList.toggle('active', open);
+  b.setAttribute('aria-expanded', String(open));
+  if (open) {
+    renderBrain();
+    const cur = document.activeElement;
+    brainReturnFocus = cur && cur !== document.body && typeof cur.focus === 'function' ? cur : b;
+    document.getElementById('btn-brain-close').focus();
+  } else {
+    const back = brainReturnFocus;
+    brainReturnFocus = null;
+    const cur = document.activeElement;
+    if (back && back.isConnected && (!cur || cur === document.body || brainEl.contains(cur))) back.focus();
+  }
+}
+// "Show me": the dialog closes and the viewer goes to the place the row is about, through functions the page
+// already has. A scene change is one frame request, made by setLens or the checkbox handler; the rest is DOM.
+const BRAIN_SHOW = {
+  // the energy lens (weight norms), with the circuits on: by default they are the strongest by score
+  strength() {
+    const chk = document.getElementById('chk-circuits');
+    if (!chk.checked) { chk.checked = true; chk.onchange({ target: chk }); }
+    setLens(LENSES.findIndex((l) => l.pal === 'energy'));
+  },
+  // the plasticity lens, and the change light of the snapshot on screen against the one before it
+  change() {
+    setLens(LENSES.findIndex((l) => l.pal === 'plasticity'));
+    const snap = curSnap();
+    if (!snap || !flashSnapshotChanges(snap)) showToast(`No change light to replay: ${brainReplayWhy(snap)}`);
+  },
+  propagation() { brainOpenPrompt(); },
+  state() { brainOpenPrompt(); },
+  // the live readout in the top bar: bring the HUD back if it is hidden, and put the focus on it
+  learning() {
+    if (document.body.classList.contains('hud-hidden')) window.toggleHUD();
+    document.getElementById('metrics-strip').focus();
+  },
+  unused() {
+    const ov = window.__orreryOverlays;
+    if (ov && typeof ov.open === 'function') ov.open('tokens');
+    else showToast('The training-signals panel is not loaded');
+  },
+};
+// Why the replay lit nothing, in the order flashSnapshotChanges gives up.
+function brainReplayWhy(snap) {
+  if (!snap) return 'no snapshot is loaded';
+  if (!lights.on) return 'Light Up Changes is off';
+  if (!circuitGroup.visible) return 'Inter-Layer Circuits are hidden';
+  if (!prevSnapshotOf(snap).json) return 'this snapshot has no earlier one loaded to compare with';
+  return 'no circuit in the layer window or selection changed enough to light';
+}
+function brainOpenPrompt() {
+  const pm = window.__orreryPrompt;
+  if (pm && typeof pm.open === 'function') pm.open();
+  else showToast('Prompt mode is not loaded');
+}
+function brainShow(id) {
+  if (!Object.prototype.hasOwnProperty.call(BRAIN_SHOW, id)) return false;
+  toggleBrain(false);
+  BRAIN_SHOW[id]();
+  return true;
+}
+document.getElementById('btn-brain').onclick = () => toggleBrain();
+document.getElementById('btn-brain-close').onclick = () => toggleBrain(false);
+document.getElementById('brain-rows').addEventListener('click', (e) => {
+  const b = e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-brain-go]') : null;
+  if (b) brainShow(b.dataset.brainGo);
+});
+
 // Global shortcuts. keyAction() (pure, unit-tested) returns null whenever the key belongs to the focused
 // element: Space on a checkbox, button, select or slider never starts Morph, and nothing fires while typing.
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Tab' && archIsOpen()) { archTrapTab(e); return; }
+  if (e.key === 'Tab' && brainIsOpen()) { archTrapTab(e, brainEl); return; }
   switch (keyAction(e)) {
     case 'hud': window.toggleHUD(); break;
     case 'arch': toggleArch(); break;
-    case 'signals': if (!archIsOpen()) overlayHost.toggleSignals(); break;   // overlays.mjs panel; not under the open dialog
+    case 'signals': if (!archIsOpen() && !brainIsOpen()) overlayHost.toggleSignals(); break;   // overlays.mjs panel; not under an open dialog
     case 'play': e.preventDefault(); togglePlay(); break;
     case 'prev': stepPrev(); break;
     case 'next': stepNext(); break;
     case 'escape':
-      if (archIsOpen()) toggleArch(false);
+      if (brainIsOpen()) toggleBrain(false);
+      else if (archIsOpen()) toggleArch(false);
       else if (!overlayHost.escape()) window.clearSelection();
       break;
     default:
@@ -5045,7 +5727,7 @@ function animate() {
   const t = performance.now() / 1000;
   const rawDt = loop.live ? t - loop.lastT : 0;      // a frame drawn after an idle stretch starts from standstill
   loop.lastT = t;
-  // Auto quality measures only frames that followed each other at the display rate. Idle gaps, AMBIENT_FPS frames
+  // Auto quality measures only frames that followed each other at the display rate. Idle gaps, timer-paced frames
   // and single on-demand frames say nothing about GPU speed and must not lower the resolution.
   const measured = loop.live && loop.sched === 'run';
   const dt = Math.min(measured ? 0.05 : 0.2, rawDt);
@@ -5058,6 +5740,9 @@ function animate() {
       perf.frames++;
       perf.acc += rawDt;
       if (rawDt > 0.25) perf.skip = true;            // the main thread stalled: not a GPU signal
+      // display-rate ambient frames in an unattended window: the browser may throttle them, so the second they
+      // fall in is shown in the readout but never steers the quality
+      if (!loopAttended()) perf.skip = true;
       if (perf.acc >= 1.0) {
         const fps = perf.frames / perf.acc;
         const usable = !perf.skip;
@@ -5068,6 +5753,7 @@ function animate() {
     } else {
       perf.frames = 0; perf.acc = 0; perf.skip = false;
     }
+    lightsStep(dt);
     drawFrame(dt);
   } finally {
     loop.inFrame = false;
@@ -5075,26 +5761,60 @@ function animate() {
   }
 }
 // Motion that ends by itself, and motion the user started that does not.
-function finiteMotion() {
+function sceneMotion() {
   return loop.again || !!camTween || !!glide || state.shockStrength > 0.01 || emph.dirty || !!pendingHover;
+}
+function finiteMotion() {
+  return sceneMotion() || lightsMoving();
+}
+// A step pulse is the only thing moving: it comes with every live poll, so it is drawn at LIGHTS.pulseFps by the
+// timer instead of at the display rate (a quarter of the frames on a 120 Hz display), and is never measured by
+// Auto quality. Flashes and sync pulses are rare and keep the display rate.
+function pulseAlone() {
+  return lights.kind === 'pulse' && lightsMoving() && !sceneMotion() && !openEndedMotion();
 }
 function openEndedMotion() {
   return (state.playing && state.index.length > 1) || controls.autoRotate;
 }
 function scheduleNext() {
   let next = '';
+  let fps = 0;                                      // the rate of a 'slow' frame
   if (!document.hidden) {
     const attended = loopAttended();
-    const idleRate = loop.ambient === 'low' ? 'slow' : '';       // the idle policy
-    if (finiteMotion()) next = attended ? 'run' : 'slow';         // bounded: finishes at the low rate when unattended
-    else if (openEndedMotion()) next = attended ? 'run' : idleRate;
-    else if (!state.reduceMotion) next = idleRate;                // ambient motion only; reduced motion = none
+    const idle = rateSched(loop.ambientFps);        // the idle policy
+    if (finiteMotion()) {
+      // bounded: in an unattended window it finishes at the ambient frame rate, FINISH_FPS at least
+      fps = Math.max(FINISH_FPS, loop.ambientFps);
+      next = attended ? 'run' : rateSched(fps);
+      if (attended && pulseAlone() && rateSched(loop.ambientFps) !== 'run') { fps = LIGHTS.pulseFps; next = 'slow'; }
+    } else if (openEndedMotion() || !state.reduceMotion) {
+      // Morph playback and Auto-Orbit: display rate while attended, else the idle policy.
+      // Nothing but ambient motion: the idle policy; reduced motion = none.
+      fps = loop.ambientFps;
+      next = attended && openEndedMotion() ? 'run' : idle;
+    }
   }
   loop.live = next !== '';
   loop.sched = next;
   if (next !== 'run') loop.fps = null;             // a measured second belongs to the run it was measured in
   if (next === 'run') loop.raf = requestAnimationFrame(animate);
-  else if (next === 'slow') loop.timer = setTimeout(slowTick, 1000 / AMBIENT_FPS);
+  else if (next === 'slow') {
+    // One timer, then one animation frame (slowTick): never two pending. Ticks keep to a timeline of 1000 / fps
+    // steps from the frame just drawn, so a rate that does not divide the display rate (24 on 60 Hz) still
+    // averages out, and no frame comes sooner than its slot.
+    const period = 1000 / fps;
+    const base = loop.lastT * 1000;
+    let due = loop.slowDue + period;
+    if (!(due > base && due <= base + period + SLOW_SLACK_MS)) due = base + period;   // first tick, new rate, or fell behind
+    loop.slowDue = due;
+    loop.slowFps = fps;
+    loop.timer = setTimeout(slowTick, Math.max(0, due - performance.now() - SLOW_SLACK_MS));
+  } else if (next === '' && lights.still && lights.kind !== '' && !document.hidden) {
+    // a still change light is up and nothing else draws: the one timer takes it down, with no frame in between
+    // (loop.live stays false: no animation time passes while it is held)
+    loop.sched = 'hold';
+    loop.timer = setTimeout(slowTick, Math.max(0, lights.holdUntil - performance.now()));
+  }
   // written after every frame (setTextIfChanged makes that free): resolution and density change without the
   // loop state changing, and "paused" has to go when the tab is shown again
   try { renderLoopReadout(); } catch (err) { console.warn('[neural-map] the render readout could not be written', err); }
@@ -5102,14 +5822,17 @@ function scheduleNext() {
 // What the loop is doing, then resolution and neuron density. Every state it can show:
 //   "N fps"              the last full second of consecutive display-rate frames
 //   "— fps"              drawing at the display rate, no full second measured yet
-//   "≤12 fps"            the low rate (Ambient motion Low, or motion finishing in an unfocused window)
-//   "waiting for focus"  Morph playback or Auto-Orbit is on, the window is not attended and Ambient motion is Off
-//   "idle"               nothing is moving: no frames
+//   "N fps" / "— fps"    also Ambient frame rate 60 while idle or unfocused: it is drawn at the display rate
+//   "≤N fps"             a timer-paced rate: Ambient frame rate 6, 12, 24 or 30 (N = that rate), or motion finishing
+//                        in an unattended window (N = that rate, 12 at least), or a step pulse of "Light Up
+//                        Changes" with nothing else moving (N = 30)
+//   "waiting for focus"  Morph playback or Auto-Orbit is on, the window is not attended and Ambient frame rate is Off
+//   "idle"               nothing is moving: no frames (also while a still change light is held)
 //   "paused"             the tab is hidden
 function loopStateText() {
   if (document.hidden) return 'paused';
   if (loop.sched === 'run') return loop.fps === null ? '— fps' : `${loop.fps.toFixed(0)} fps`;
-  if (loop.sched === 'slow') return `≤${AMBIENT_FPS} fps`;
+  if (loop.sched === 'slow') return `≤${loop.slowFps} fps`;
   return openEndedMotion() && !loopAttended() ? 'waiting for focus' : 'idle';
 }
 function renderLoopReadout() {
@@ -5118,7 +5841,8 @@ function renderLoopReadout() {
 
 function drawFrame(dt) {
   const motion = !state.reduceMotion;
-  if (motion) loop.ambientT += dt;
+  const adt = ambientStep(dt);                     // ambient time: dt at the "Ambient speed", 0 with reduced motion
+  loop.ambientT += adt;
   const now = loop.ambientT;
   shared.uTime.value = motion ? now : 0;
 
@@ -5171,6 +5895,16 @@ function drawFrame(dt) {
     shared.uShockStr.value = 0;
   }
 
+  // change lights: lightsStep() already moved the light on; here only its uniforms and whether it is drawn
+  const lit = lights.kind !== '' && circuitGroup.visible;
+  lightLines.visible = lit;
+  lightNodes.visible = lit;
+  if (lit) {
+    lightsU.uP.value = lights.still ? 1 : lights.t / lights.dur;
+    lightsU.uStill.value = lights.still ? 1 : 0;
+    lightsU.uGain.value = lights.gain;
+  }
+
   const spd = shared.uPulseSpeed.value;
   if (coreGroup.visible) {
     const apexS = coreState.finalNormScale;
@@ -5190,7 +5924,7 @@ function drawFrame(dt) {
       const cp = corePhotonGeo.attributes.position.array;
       const cc = corePhotonGeo.attributes.color.array;
       for (let i = 0; i < n; i++) {
-        corePhotonPhase[i] = (corePhotonPhase[i] + dt * corePhotonSpeed[i] * spd) % 1.0;
+        corePhotonPhase[i] = (corePhotonPhase[i] + adt * corePhotonSpeed[i] * spd) % 1.0;
         const t = corePhotonPhase[i];
         const r = SPINE_R * 0.55;
         cp[i * 3] = Math.cos(corePhotonAng[i]) * r;
@@ -5227,7 +5961,7 @@ function drawFrame(dt) {
     const cArr = photonGeo.attributes.color.array;
     for (let i = 0; i < n; i++) {
       const spec = state.circCurves[i % nC];
-      photonPhase[i] = (photonPhase[i] + dt * photonSpeed[i] * spd) % 1.0;
+      photonPhase[i] = (photonPhase[i] + adt * photonSpeed[i] * spd) % 1.0;
       spec.curve.getPoint(photonPhase[i], _pt);
       pArr[i * 3] = _pt.x;
       pArr[i * 3 + 1] = _pt.y;

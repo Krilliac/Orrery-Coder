@@ -941,56 +941,108 @@ function loadLoop(opts = {}) {
     assert.ok(a >= 0 && b > a, `the module no longer contains ${from} ... ${to}`);
     return m.slice(a, b);
   };
-  const setup = cut('const AMBIENT_FPS = ', '\nconst QUALITY = {');
+  const setup = cut('const AMBIENT_RATES = ', '\nconst QUALITY = {');
   const frame = cut('function animate() {', 'function drawFrame(dt) {');
+  // "Light Up Changes": what picks the circuits to light and starts the light (the buffers it fills are stubbed)
+  const lightGlue = cut('const LIGHT_HEX = {', 'const lightsU = {')
+    + cut('function lightable(c) {', '// Embedding cloud (created on first snapshot)')
+    + cut('function prevSnapshotOf(snap) {', 'function updateCircuits(jA, jB, frac) {')
+    + cut('function markLinkLost(why) {', 'function setPill(valId, part, lblId) {')
+    // Brain ↔ Model: the dialog, its live values and "Show me" (the lens, prompt mode and overlays are stubbed)
+    + cut("const brainEl = document.getElementById('brain-overlay');", '// Global shortcuts. keyAction() (pure, unit-tested)');
   const env = {
     nowMs: 1000, rafs: new Map(), nextId: 1, timers: new Map(), docListeners: {}, winListeners: {},
-    readout: { textContent: '' }, adapt: [], draws: [], onDraw: null, stored: opts.stored ?? null,
-    ambientBtns: ['off', 'low'].map((v) => ({
-      dataset: { ambient: v }, attrs: {}, classes: new Set(), onclick: null,
-      classList: { toggle(c, on) { if (on) this.o.classes.add(c); else this.o.classes.delete(c); } },
-      setAttribute(k, val) { this.attrs[k] = val; },
-    })),
+    adapt: [], draws: [], onDraw: null, els: {}, fills: [], lit: [], calls: [],
+    // localStorage: opts.stored is the ambient frame rate key, opts.storedSpeed the ambient speed key
+    store: { 'orrery.neuralMap.ambientMotion': opts.stored ?? null, 'orrery.neuralMap.ambientSpeed': opts.storedSpeed ?? null,
+      'orrery.neuralMap.lightChanges': opts.storedLights ?? null, 'orrery.neuralMap.lightIntensity': opts.storedLightGain ?? null },
   };
-  env.ambientBtns.forEach((b) => { b.classList.o = b; });
+  const stubEl = () => {
+    const el = { textContent: '', value: '', attrs: {}, classes: new Set(), oninput: null, setAttribute(k, val) { el.attrs[k] = val; } };
+    el.classList = { toggle(c, on) { if (on === undefined) on = !el.classes.has(c); if (on) el.classes.add(c); else el.classes.delete(c); return on; },
+      contains: (c) => el.classes.has(c) };
+    el.isConnected = true; el.checked = false; el.listeners = {};
+    el.focus = () => { ctx.document.activeElement = el; };
+    el.contains = (other) => other === el || (el.kids || []).includes(other);
+    el.addEventListener = (type, fn) => { (el.listeners[type] ||= []).push(fn); };
+    return el;
+  };
+  const byId = (id) => (env.els[id] ||= stubEl());
+  env.readout = byId('fps-readout');
+  env.rate = byId('rng-amb-fps');
+  env.speed = byId('rng-amb-speed');
+  env.ticks = [0, 1, 2, 3, 4, 5].map(stubEl);
+  // what the browser does when the user moves a slider: the new value, then the input event
+  env.slide = (el, value) => { el.value = String(value); el.oninput({ target: el }); };
   const ctx = {
     env,
+    circuitChangeEvents: P.circuitChangeEvents, brainLiveValues: P.brainLiveValues, deltaBaselineText: P.deltaBaselineText,
     performance: { now: () => env.nowMs },
     requestAnimationFrame: (fn) => { const id = env.nextId++; env.rafs.set(id, fn); return id; },
     cancelAnimationFrame: (id) => { env.rafs.delete(id); },
     setTimeout: (fn, ms) => { const id = env.nextId++; env.timers.set(id, { fn, ms }); return id; },
     clearTimeout: (id) => { env.timers.delete(id); },
     document: {
-      hidden: false,
+      hidden: false, activeElement: null, body: stubEl(),
       hasFocus: () => opts.focused !== false,
-      querySelectorAll: (sel) => (sel === '.amb-btn' ? env.ambientBtns : []),
-      getElementById: () => env.readout,
+      querySelectorAll: (sel) => (sel === '#amb-fps-ticks span' ? env.ticks : []),
+      getElementById: byId,
       addEventListener: (type, fn) => { (env.docListeners[type] ||= []).push(fn); },
     },
     window: {
-      localStorage: { getItem: () => env.stored, setItem: (_k, v) => { env.stored = String(v); } },
+      localStorage: { getItem: (k) => env.store[k] ?? null, setItem: (k, v) => { env.store[k] = String(v); } },
       addEventListener: (type, fn) => { (env.winListeners[type] ||= []).push(fn); },
     },
   };
   const prelude = `
-    const state = { reduceMotion: false, playing: false, index: [1, 2, 3], shockStrength: 0, quality: 'auto', density: 0.35 };
+    const state = { reduceMotion: false, playing: false, index: [1, 2, 3], shockStrength: 0, quality: 'auto', density: 0.35,
+      selected: null, lMin: 0, lMax: 19, circCurves: [], cacheJson: new Map() };
     const perf = { frames: 0, acc: 0, skip: false, good: 0, maxDpr: 2 };
     const controls = { autoRotate: false };
     const emph = { dirty: false };
     let camTween = null, glide = null, pendingHover = null, currentDpr = 1;
     const setTextIfChanged = (el, s) => { if (el.textContent !== s) el.textContent = s; };
     function adaptQuality(fps) { env.adapt.push(fps); if (env.adaptThrows) throw new Error('adaptQuality failed'); }
-    function drawFrame(dt) { env.draws.push(dt); if (env.onDraw) env.onDraw(); }
+    // the stub frame records what the real one hands to the shaders: is a light drawn, and how far along it is
+    function drawFrame(dt) {
+      env.draws.push(dt);
+      env.lit.push(lights.kind === '' ? null : { kind: lights.kind, still: lights.still, p: lights.still ? 1 : lights.t / lights.dur });
+      if (env.onDraw) env.onDraw();
+    }
+    // stand-ins for the scene the change lights are drawn into
+    const NUM_LAYERS = 20;
+    const circuitGroup = { visible: true };
+    const link = { lost: false, error: '' };
+    const shared = { uGradNorm: { value: 0 } };
+    const renderLink = () => {};
+    const COL = { Q: [0, 0, 1], K: [1, 0, 0], V: [1, 0, 1], Q2: [0, 1, 0] };
+    const lin = (r, g, b) => ({ clone: () => ({ r, g, b }) });
+    const THREE = { Color: function Color(hex) { this.hex = hex; } };      // the page's LIGHT_COL is built from LIGHT_HEX
+    // the stub writes every item, like the page does for circuits whose heads it draws (env.fillWrites overrides)
+    function lightsFill(items) { env.fills.push(items); return env.fillWrites === undefined ? items.length : env.fillWrites; }
+    // stand-ins for what a Brain ↔ Model "Show me" calls. The page's setLens ends in applyTimelinePosition,
+    // whose first statement is requestRender(); its checkbox handler asks for a frame too (both checked below).
+    const LENSES = [{ pal: 'plasticity' }, { pal: 'energy' }, { pal: 'cos' }];
+    const curSnap = () => state.cacheJson.get((state.index[state.index.length - 1] || {}).id);
+    function setLens(i) { env.calls.push('lens:' + (LENSES[i] || {}).pal); requestRender(); return true; }
+    function toggleArch(force) { env.calls.push('arch:' + force); }
+    function showToast(text) { env.calls.push('toast:' + text); }
+    document.getElementById('chk-circuits').onchange = (e) => { circuitGroup.visible = e.target.checked; requestRender(); };
+    window.toggleHUD = () => { env.calls.push('hud'); document.body.classList.toggle('hud-hidden'); };
   `;
   const epilogue = `
-    ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbient, AMBIENT_FPS, sceneInputEvent,
+    ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbientFps, setAmbientSpeed, ambientStep,
+      AMBIENT_RATES, AMBIENT_DISPLAY_FPS, FINISH_FPS, AMBIENT_SPEED, sceneInputEvent,
+      lights, LIGHTS, lightsStart, lightsStop, lightUp, setLightsOn, setLightsGain, lightsMoving,
+      noteTimelineRef, flashSnapshotChanges, lightUpLive, markLinkLost, circuitGroup, link, LIGHT_HEX, LIGHT_COL,
+      lightsMode, pulseAlone, toggleBrain, brainIsOpen, renderBrain, brainShow, BRAIN_SHOW, brainContext,
       setDpr: (d) => { currentDpr = d; requestRender(); },
       set: (k, v) => { if (k === 'camTween') camTween = v; else if (k === 'glide') glide = v; else pendingHover = v; } };
   `;
-  vm.runInNewContext(prelude + setup + frame + epilogue, ctx, { filename: 'orrery-map-loop.js' });
+  vm.runInNewContext(prelude + setup + frame + lightGlue + epilogue, ctx, { filename: 'orrery-map-loop.js' });
   const t = ctx.__t;
   const api = {
-    t, env, doc: ctx.document,
+    t, env, doc: ctx.document, win: ctx.window,
     pendingRafs: () => env.rafs.size,
     pendingTimers: () => env.timers.size,
     // run the one pending animation frame, `ms` later
@@ -1001,7 +1053,7 @@ function loadLoop(opts = {}) {
       env.rafs.delete(id);
       fn(env.nowMs);
     },
-    // let the one pending AMBIENT_FPS timer fire
+    // let the one pending low-rate timer fire
     timer() {
       assert.equal(env.timers.size, 1, `expected exactly one pending timer, found ${env.timers.size}`);
       const [id, tm] = [...env.timers.entries()][0];
@@ -1034,7 +1086,7 @@ test('render loop: animate() never schedules itself unconditionally', () => {
   assert.doesNotMatch(body, /requestAnimationFrame/);
   assert.match(body, /finally \{\s*loop\.inFrame = false;\s*scheduleNext\(\);/);
   assert.match(body, /loop\.inFrame = true;[^\n]*\n\s*loop\.again = false;\n(?:\s*\/\/[^\n]*\n)*\s*try \{/, 'nothing between inFrame = true and the try');
-  // every requestAnimationFrame(animate) in the page: requestRender, the AMBIENT_FPS tick, and scheduleNext's 'run'
+  // every requestAnimationFrame(animate) in the page: requestRender, the low-rate tick, and scheduleNext's 'run'
   assert.equal((m.match(/requestAnimationFrame\(animate\)/g) || []).length, 3);
   assert.match(m, /if \(next === 'run'\) loop\.raf = requestAnimationFrame\(animate\);/);
   assert.doesNotMatch(m, /^animate\(\);/m, 'boot must ask for a frame, not start a loop');
@@ -1090,8 +1142,8 @@ test('render loop: Morph playback and Auto-Orbit run while attended; unfocused t
     assert.equal(L.pendingRafs(), 1, 'focus resumes');
     L.frame(); L.frame();
     assert.equal(L.pendingRafs(), 1);
-    // Low: unfocused motion continues at AMBIENT_FPS, through a timer and never frame-to-frame
-    L.t.setAmbient('low');
+    // 12 fps: unfocused motion continues at that rate, through a timer and never frame-to-frame
+    L.t.setAmbientFps(12);
     L.fire('window', 'blur');
     L.frame();
     assert.equal(L.pendingRafs(), 0);
@@ -1101,7 +1153,7 @@ test('render loop: Morph playback and Auto-Orbit run while attended; unfocused t
     L.frame();
     assert.equal(L.pendingRafs(), 0);
     assert.equal(L.pendingTimers(), 1);
-    assert.match(L.env.readout.textContent, new RegExp(`^≤${L.t.AMBIENT_FPS} fps`));
+    assert.match(L.env.readout.textContent, /^≤12 fps/);
   }
 });
 
@@ -1127,40 +1179,1097 @@ test('render loop: finite motion in an unfocused window finishes at the low rate
   assert.equal(L.pendingTimers(), 1);
 });
 
-test('render loop: ambient motion is off by default, Low is a timer, reduced motion means none', () => {
-  const L = loadLoop();
-  assert.equal(L.t.loop.ambient, 'off');
-  assert.ok(L.t.AMBIENT_FPS <= 15);
-  assert.deepEqual(L.env.ambientBtns.map((b) => b.attrs['aria-pressed']), ['true', 'false']);
-  L.env.ambientBtns[1].onclick();
-  assert.equal(L.t.loop.ambient, 'low');
-  assert.equal(L.env.stored, 'low', 'the choice is remembered');
-  assert.deepEqual(L.env.ambientBtns.map((b) => b.attrs['aria-pressed']), ['false', 'true']);
-  L.frame();
-  assert.equal(L.pendingRafs(), 0, 'ambient motion never runs frame-to-frame');
-  assert.equal(L.pendingTimers(), 1);
-  let frames = 0;
+const AMBIENT_STORE = 'orrery.neuralMap.ambientMotion';
+const AMBIENT_SPEED_STORE = 'orrery.neuralMap.ambientSpeed';
+// Runs a timer-paced loop for `seconds` on a display that refreshes every `vsyncMs`: each timer fires when it is
+// due, and its animation frame is drawn at the next refresh. Returns the number of frames drawn.
+function runSlow(L, seconds, vsyncMs) {
   const t0 = L.env.nowMs;
-  while (L.env.nowMs - t0 < 10000) { L.timer(); L.frame(0); frames++; }
-  assert.ok(frames / 10 <= 15, `ambient rate ${frames / 10} fps`);
-  assert.ok(frames / 10 >= 5, `ambient rate ${frames / 10} fps`);
-  // a real change is drawn at once, not at the next tick, and the tick is not doubled
-  L.t.requestRender();
+  let frames = 0;
+  while (L.env.nowMs - t0 < seconds * 1000) {
+    assert.equal(L.pendingRafs(), 0, 'a timer-paced rate never has a frame pending next to its timer');
+    L.timer();
+    assert.equal(L.pendingTimers(), 0);
+    L.frame(Math.ceil(L.env.nowMs / vsyncMs) * vsyncMs - L.env.nowMs);
+    frames++;
+  }
+  return frames;
+}
+
+test('render loop: ambient frame rate is Off by default, and Off draws no idle frames', () => {
+  const L = loadLoop();
+  assert.equal(L.t.loop.ambientFps, 0);
+  assert.deepEqual([...L.t.AMBIENT_RATES], [0, 6, 12, 24, 30, 60]);
+  assert.equal(L.env.rate.value, '0');
+  assert.equal(L.env.els['val-amb-fps'].textContent, 'Off');
+  assert.equal(L.env.rate.attrs['aria-valuetext'], 'Off');
+  assert.deepEqual(L.env.ticks.map((el) => el.classes.has('on')), [true, false, false, false, false, false]);
+  assert.ok(L.idle(), 'loading the page schedules nothing');
+  L.t.requestRender(); L.frame();
+  assert.ok(L.idle(), 'Off: one frame for the request, then no animation frame and no timer');
+  L.env.nowMs += 60000;
+  assert.ok(L.idle());
+  assert.equal(L.env.draws.length, 1);
+  assert.equal(L.env.store[AMBIENT_STORE], null, 'nothing is stored until the user chooses');
+  // back to Off from a running rate: the loop stops after the frame that was pending
+  L.env.slide(L.env.rate, 5);
+  L.frame(); L.frame();
+  L.env.slide(L.env.rate, 0);
+  assert.equal(L.env.store[AMBIENT_STORE], 'off');
+  L.frame();
+  assert.ok(L.idle());
+  assert.match(L.env.readout.textContent, /^idle/);
+});
+
+test('render loop: each ambient frame rate maps to its schedule, timer interval and readout', () => {
+  for (const [stop, fps] of [[1, 6], [2, 12], [3, 24], [4, 30]]) {
+    const L = loadLoop();
+    L.env.slide(L.env.rate, stop);
+    assert.equal(L.t.loop.ambientFps, fps);
+    assert.equal(L.env.store[AMBIENT_STORE], String(fps), 'the choice is remembered');
+    assert.equal(L.env.els['val-amb-fps'].textContent, `${fps} fps`);
+    assert.equal(L.env.rate.attrs['aria-valuetext'], `${fps} fps`);
+    assert.deepEqual(L.env.ticks.map((el) => el.classes.has('on')), [0, 1, 2, 3, 4, 5].map((i) => i === stop));
+    L.frame();
+    assert.equal(L.t.loop.sched, 'slow');
+    assert.equal(L.pendingRafs(), 0, `${fps} fps never runs frame-to-frame`);
+    assert.equal(L.pendingTimers(), 1);
+    assert.equal(L.env.readout.textContent, `≤${fps} fps · 1.00× · 35%`);
+    const ms = [...L.env.timers.values()][0].ms;
+    assert.ok(ms <= 1000 / fps && ms >= 1000 / fps - 5, `${fps} fps: first tick after ${ms} ms`);
+    // on a 60 Hz and on a 144 Hz display: close to the chosen rate, never above it
+    for (const vsync of [1000 / 60, 1000 / 144]) {
+      const frames = runSlow(L, 10, vsync);
+      assert.ok(frames / 10 <= fps + 0.11, `${fps} fps on ${Math.round(1000 / vsync)} Hz: drew ${frames / 10} fps`);
+      assert.ok(frames / 10 >= fps * 0.9, `${fps} fps on ${Math.round(1000 / vsync)} Hz: drew ${frames / 10} fps`);
+    }
+    assert.equal(L.env.adapt.length, 0, 'timer-paced frames are never read as GPU speed');
+    // a real change is drawn at once, not at the next tick, and the tick is not doubled
+    L.t.requestRender();
+    assert.equal(L.pendingTimers(), 0);
+    assert.equal(L.pendingRafs(), 1);
+    L.frame();
+    assert.equal(L.pendingTimers(), 1);
+    assert.equal(L.pendingRafs(), 0);
+    // a display slower than the chosen rate: every tick still waits for its one frame, nothing stacks up
+    for (let i = 0; i < 20; i++) {
+      L.timer();
+      assert.equal(L.pendingRafs(), 1);
+      assert.equal(L.pendingTimers(), 0, 'no second timer while the frame is pending');
+      L.frame(400);
+    }
+    assert.equal(L.pendingTimers(), 1);
+    // prefers-reduced-motion: no ambient frames at any rate
+    L.t.state.reduceMotion = true;
+    L.timer(); L.frame();
+    assert.ok(L.idle(), `prefers-reduced-motion: no ambient frames at ${fps} fps`);
+  }
+});
+
+test('render loop: ambient frame rate 60 is drawn by requestAnimationFrame, never by a timer', () => {
+  const L = loadLoop();
+  L.env.slide(L.env.rate, 5);
+  assert.equal(L.t.loop.ambientFps, 60);
+  assert.equal(L.env.store[AMBIENT_STORE], '60');
+  assert.equal(L.env.els['val-amb-fps'].textContent, '60 fps (display rate)');
+  L.frame();
+  for (let i = 0; i < 200; i++) {
+    assert.equal(L.t.loop.sched, 'run');
+    assert.equal(L.pendingRafs(), 1);
+    assert.equal(L.pendingTimers(), 0, 'the display paces the frames: no timer');
+    L.frame(1000 / 144);
+  }
+  assert.equal(L.env.readout.textContent, '144 fps · 1.00× · 35%', 'the readout is the measured display rate');
+  assert.ok(L.env.adapt.length >= 1, 'attended display-rate frames are a GPU measurement');
+  // unfocused: still every display frame (the user chose it), shown in the readout, never steering the quality
+  L.fire('window', 'blur');
+  const before = L.env.adapt.length;
+  for (let i = 0; i < 400; i++) { L.frame(1000 / 30); assert.equal(L.pendingRafs(), 1); assert.equal(L.pendingTimers(), 0); }
+  assert.equal(L.env.adapt.length, before, 'frames of an unattended window are never read as GPU speed');
+  assert.equal(L.env.readout.textContent, '30 fps · 1.00× · 35%');
+  // ... including the second in which the window is focused again
+  L.fire('window', 'focus');
+  for (let i = 0; i < 20; i++) L.frame(1000 / 30);
+  assert.equal(L.env.adapt.length, before, 'a second that began unattended is not used');
+  for (let i = 0; i < 70; i++) L.frame(1000 / 60);
+  assert.ok(L.env.adapt.length > before, 'the next full attended second is');
+  // reduced motion: nothing to keep moving
+  L.t.state.reduceMotion = true;
+  L.frame();
+  assert.ok(L.idle(), 'prefers-reduced-motion: no ambient frames at 60 either');
+  // hidden: nothing pending
+  L.t.state.reduceMotion = false;
+  L.t.requestRender(); L.frame(); L.frame();
+  L.doc.hidden = true; L.fire('document', 'visibilitychange');
+  assert.ok(L.idle());
+  assert.match(L.env.readout.textContent, /^paused/);
+});
+
+test('render loop: an unattended window follows the ambient frame rate, for motion that ends and motion that does not', () => {
+  // [stored value, Morph playback or Auto-Orbit unattended, motion that ends by itself unattended]
+  for (const [stored, openEnded, finite] of [
+    [null, 'waiting for focus', '≤12 fps'],
+    ['6', '≤6 fps', '≤12 fps'],
+    ['12', '≤12 fps', '≤12 fps'],
+    ['24', '≤24 fps', '≤24 fps'],
+    ['30', '≤30 fps', '≤30 fps'],
+    ['60', '— fps', '— fps'],
+  ]) {
+    const state = (L) => L.env.readout.textContent.split(' · ')[0];
+    const timerOnly = (L, text) => {
+      assert.equal(L.pendingRafs(), text.startsWith('≤') ? 0 : text === '— fps' ? 1 : 0, `${stored}: ${text}`);
+      assert.equal(L.pendingTimers(), text.startsWith('≤') ? 1 : 0, `${stored}: ${text}`);
+    };
+    let L = loadLoop({ stored, focused: false });
+    L.t.state.playing = true;
+    L.t.requestRender(); L.frame();
+    if (openEnded === '— fps') L.frame();
+    assert.equal(state(L), openEnded, `stored ${stored}, playback in an unfocused window`);
+    timerOnly(L, openEnded);
+    L = loadLoop({ stored, focused: false });
+    L.t.set('camTween', {});
+    L.t.requestRender(); L.frame();
+    if (finite === '— fps') L.frame();
+    assert.equal(state(L), finite, `stored ${stored}, camera travel in an unfocused window`);
+    timerOnly(L, finite);
+    // ... and when it ends, what is left is the idle policy
+    L.t.set('camTween', null);
+    if (L.pendingTimers()) L.timer();
+    L.frame();
+    const idleText = stored === null ? 'idle' : stored === '60' ? '— fps' : `≤${stored} fps`;
+    assert.equal(state(L), idleText, `stored ${stored}, after the camera arrived`);
+    timerOnly(L, idleText);
+  }
+});
+
+test('render loop: the stored ambient frame rate is read back, and the old "low" becomes 12', () => {
+  const L = loadLoop({ stored: 'low' });
+  assert.equal(L.t.loop.ambientFps, 12);
+  assert.equal(L.env.store[AMBIENT_STORE], '12', 'the old value is rewritten once');
+  assert.equal(L.env.rate.value, '2', 'the slider stands on the 12 stop');
+  assert.equal(L.env.els['val-amb-fps'].textContent, '12 fps');
+  L.t.requestRender(); L.frame();
+  assert.equal(L.env.readout.textContent, '≤12 fps · 1.00× · 35%');
+  for (const [stored, fps] of [['off', 0], ['6', 6], ['12', 12], ['24', 24], ['30', 30], ['60', 60],
+    ['garbage', 0], ['7', 0], ['120', 0], ['-12', 0], ['', 0], ['0', 0]]) {
+    assert.equal(loadLoop({ stored }).t.loop.ambientFps, fps, `stored ${JSON.stringify(stored)}`);
+  }
+  assert.equal(loadLoop({ stored: 'garbage' }).env.store[AMBIENT_STORE], 'garbage', 'reading never writes, except the migration');
+  // storage that throws (private mode): Off, normal speed, and the sliders still work for this page load
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /const readAmbientFps = \(\) => \{\s*try \{[\s\S]{0,300}?\} catch \(err\) \{ return 0; \}/);
+  assert.match(m, /const readAmbientSpeed = \(\) => \{\s*try \{[^\n]*\} catch \(err\) \{ return 1; \}/);
+  assert.equal((m.match(/try \{ window\.localStorage\.setItem\(AMBIENT_(?:SPEED_)?KEY, /g) || []).length, 2);
+});
+
+test('ambient speed: default 1×, stored, clamped, and applied to the ambient clock only', () => {
+  const L = loadLoop();
+  assert.equal(L.t.loop.ambientSpeed, 1);
+  assert.equal(L.env.speed.value, '1');
+  assert.equal(L.env.els['val-amb-speed'].textContent, '1×');
+  assert.equal(L.t.ambientStep(0.5), 0.5);
+  assert.ok(L.idle(), 'the speed draws nothing by itself');
+  L.env.slide(L.env.speed, 1.5);
+  assert.equal(L.t.loop.ambientSpeed, 1.5);
+  assert.equal(L.env.store[AMBIENT_SPEED_STORE], '1.5', 'the choice is remembered');
+  assert.equal(L.env.els['val-amb-speed'].textContent, '1.5×');
+  assert.equal(L.env.speed.attrs['aria-valuetext'], '1.5×');
+  assert.equal(L.t.ambientStep(0.5), 0.75);
+  assert.equal(L.pendingRafs(), 1, 'one frame shows the change');
+  L.frame();
+  assert.ok(L.idle(), 'a speed is not a frame rate: with the rate Off nothing keeps drawing');
+  assert.equal(L.t.loop.ambientFps, 0);
+  assert.equal(L.env.store[AMBIENT_STORE], null, 'the two settings are stored separately');
+  L.env.slide(L.env.speed, 0.25);
+  assert.equal(L.env.els['val-amb-speed'].textContent, '0.25×');
+  assert.equal(L.t.ambientStep(1), 0.25);
+  L.env.slide(L.env.speed, 3);
+  assert.equal(L.t.ambientStep(1), 3);
+  // reduced motion still means no motion, at any speed
+  L.t.state.reduceMotion = true;
+  assert.equal(L.t.ambientStep(1), 0);
+  // read back, snapped to the slider's steps and kept inside its range
+  for (const [stored, speed] of [[null, 1], ['2', 2], ['0.25', 0.25], ['3', 3], ['1.6', 1.5], ['0', 0.25], ['-4', 0.25],
+    ['99', 3], ['fast', 1], ['', 1], ['NaN', 1], ['Infinity', 1]]) {
+    const S = loadLoop({ storedSpeed: stored });
+    assert.equal(S.t.loop.ambientSpeed, speed, `stored ${JSON.stringify(stored)}`);
+    assert.equal(S.env.speed.value, String(speed));
+  }
+  assert.deepEqual({ ...L.t.AMBIENT_SPEED }, { min: 0.25, max: 3, step: 0.25 });
+  // the frame: one scaled clock drives the shaders' uTime, the rotations and both photon fields, on top of the
+  // throughput-driven uPulseSpeed, which the slider never writes
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /const adt = ambientStep\(dt\);[^\n]*\n\s*loop\.ambientT \+= adt;\s*const now = loop\.ambientT;\s*shared\.uTime\.value = motion \? now : 0;/);
+  assert.match(m, /corePhotonPhase\[i\] = \(corePhotonPhase\[i\] \+ adt \* corePhotonSpeed\[i\] \* spd\) % 1\.0;/);
+  assert.match(m, /photonPhase\[i\] = \(photonPhase\[i\] \+ adt \* photonSpeed\[i\] \* spd\) % 1\.0;/);
+  assert.equal((m.match(/shared\.uPulseSpeed\.value = /g) || []).length, 1, 'only the live poll sets uPulseSpeed');
+  assert.match(m, /shared\.uPulseSpeed\.value = hs\.speedTok === null \? 1\.0 : /);
+  // playback, the sync wave and the orbit keep real time
+  assert.match(m, /let t = state\.scrubT \+ dt \* 1\.2 \* state\.playRate;/);
+  assert.match(m, /state\.shockY \+= dt \* 34\.0;/);
+  assert.match(m, /controls\.update\(dt\);/);
+});
+
+// =========================================================================
+// "Light Up Changes": what is lit (pure), and how many frames each light costs (the real scheduler)
+// =========================================================================
+const cEdge = (sl, sh, dl, dk, dh, s, ds) => ({ sl, sh, dl, dk, dh, s, ...(ds === undefined ? {} : { ds }) });
+// two snapshots of an older extractor (no stated basis: deltas are matched against the previous retained set)
+const SNAP_A = { id: 'a', circuits: [cEdge(0, 0, 1, 'Q', 0, 0.20), cEdge(0, 1, 1, 'K', 0, 0.30), cEdge(1, 0, 2, 'V', 1, 0.10), cEdge(2, 2, 3, 'Q2', 2, 0.25), cEdge(3, 0, 4, 'Q', 1, 0.15)] };
+const SNAP_B = { id: 'b', circuits: [
+  cEdge(0, 0, 1, 'Q', 0, 0.26),      // rose by 0.06
+  cEdge(0, 1, 1, 'K', 0, 0.303),     // rose by 0.003: under a tenth of the largest rise
+  cEdge(1, 0, 2, 'V', 1, 0.04),      // fell by 0.06
+  cEdge(3, 0, 4, 'Q', 1, 0.15),      // unchanged
+  cEdge(5, 3, 6, 'Q', 2, 0.40),      // new in the retained set
+  cEdge(6, 1, 7, 'K', 3, 0.10),      // new in the retained set, weaker
+] };                                // ... and 2:2 -> 3:Q2:2 left it
+
+test('change lights: circuitChangeEvents sorts a snapshot pair into new, up, down and dropped', () => {
+  const r = P.circuitChangeEvents(SNAP_B, SNAP_A);
+  assert.equal(r.basis, 'retained_topk');
+  assert.deepEqual(plain({ ...r.counts }), { new: 2, up: 2, down: 1, dropped: 1 });
+  const brief = r.events.map((e) => `${e.kind} ${e.sl}:${e.sh}>${e.dl}:${e.dk}:${e.dh} ${e.amount.toFixed(2)}`);
+  assert.deepEqual(plain(brief), [
+    'new 5:3>6:Q:2 1.00', 'new 6:1>7:K:3 0.63',
+    'up 0:0>1:Q:0 1.00', 'up 0:1>1:K:0 0.05',
+    'down 1:0>2:V:1 1.00',
+    'dropped 2:2>3:Q2:2 1.00',
+  ]);
+  // the unchanged edge is not an event, and nothing is invented without a baseline
+  assert.ok(!r.events.some((e) => e.sl === 3));
+  assert.deepEqual(plain(P.circuitChangeEvents(SNAP_B, null).events), []);
+  assert.equal(P.circuitChangeEvents(SNAP_B, null).basis, 'none');
+  assert.deepEqual(plain(P.circuitChangeEvents(SNAP_A, SNAP_A).events), [], 'a snapshot against itself: no change');
+  assert.deepEqual(plain(P.circuitChangeEvents(null, null).events), []);
+  assert.deepEqual(plain(P.circuitChangeEvents({ circuits: 'x' }, { circuits: [null, 3] }).events), []);
+  // caps keep the largest of each kind
+  const capped = P.circuitChangeEvents(SNAP_B, SNAP_A, { caps: { new: 1, up: 1, down: 0, dropped: 0 } });
+  assert.deepEqual(plain(capped.events.map((e) => `${e.kind} ${e.sl}`)), ['new 5', 'up 0']);
+  assert.deepEqual(plain({ ...capped.counts }), { new: 2, up: 2, down: 1, dropped: 1 }, 'counts are what was found, not what was kept');
+  // a floor: a move this small is no event
+  assert.deepEqual(plain(P.circuitChangeEvents(SNAP_B, SNAP_A, { floor: 0.01 }).counts.up), 1);
+  // an extractor that states its basis: ds is used as sent; "new" still means absent from the previous retained set
+  const stated = { id: 'c', global_stats: { circuit_delta_basis: 'full_table' }, circuits: [cEdge(0, 0, 1, 'Q', 0, 0.26, 0.01), cEdge(9, 0, 10, 'Q', 0, 0.5, 0.2)] };
+  assert.deepEqual(plain(P.circuitChangeEvents(stated, SNAP_A, { caps: { dropped: 0 } }).events.map((e) => `${e.kind} ${e.sl}`)), ['new 9', 'up 0']);
+  // ... and without the previous snapshot, a full-table basis cannot say what is new: both are measured rises
+  assert.deepEqual(plain(P.circuitChangeEvents(stated, null).events.map((e) => `${e.kind} ${e.sl}`)), ['up 9', 'up 0']);
+  const topk = { id: 'd', global_stats: { circuit_delta_basis: 'retained_topk' }, circuits: [cEdge(0, 0, 1, 'Q', 0, 0.26, -0.02), { ...edge(9, 0, 10, 'Q', 0, 0.5), ds: null }] };
+  assert.deepEqual(plain(P.circuitChangeEvents(topk, null).events.map((e) => `${e.kind} ${e.sl}`)), ['new 9', 'down 0']);
+  const none = { id: 'e', global_stats: { circuit_delta_basis: 'none' }, circuits: [cEdge(0, 0, 1, 'Q', 0, 0.26)] };
+  assert.deepEqual(plain(P.circuitChangeEvents(none, SNAP_A).events), [], 'the extractor said there is no baseline');
+});
+
+test('change lights: livePulseStrength is 0 without a new step and grows with grad norm or loss change', () => {
+  const f = P.livePulseStrength;
+  assert.equal(f({ step: 10 }, null), 0, 'the first answered poll is a baseline, not a step');
+  assert.equal(f({ step: 10 }, { step: 10 }), 0);
+  assert.equal(f({ step: 9 }, { step: 10 }), 0, 'a restart is not a step');
+  assert.equal(f({}, { step: 10 }), 0);
+  assert.equal(f({ step: 'x' }, { step: 10 }), 0);
+  assert.equal(f(null, null), 0);
+  assert.equal(f({ step: 11 }, { step: 10 }), 0.3, 'a step with no other reading: the quiet pulse');
+  assert.equal(f({ step: 11, gradNorm: 1.5 }, { step: 10 }), 1);
+  assert.equal(f({ step: 11, gradNorm: 9 }, { step: 10 }), 1);
+  assert.ok(Math.abs(f({ step: 11, gradNorm: 0.75 }, { step: 10 }) - 0.65) < 1e-9);
+  assert.ok(Math.abs(f({ step: 11, loss: 2.05 }, { step: 10, loss: 2.0 }) - 0.65) < 1e-9, 'a loss change of 0.05');
+  assert.equal(f({ step: 11, loss: 1.5 }, { step: 10, loss: 2.0 }), 1);
+  assert.ok(f({ step: 11, gradNorm: 1.2, loss: 2.0 }, { step: 10, loss: 2.0 }) > f({ step: 11, gradNorm: 0.2, loss: 2.0 }, { step: 10, loss: 2.0 }),
+    'a big update is brighter than a quiet one');
+  assert.equal(f({ step: 11, gradNorm: NaN, loss: NaN }, { step: 10, loss: 2 }), 0.3);
+});
+
+// Draws until nothing is pending, at `ms` per frame; returns how many frames that took. Fails after `limit`.
+function runToIdle(L, ms = 1000 / 60, limit = 2000) {
+  let n = 0;
+  while (L.pendingRafs() || L.pendingTimers()) {
+    assert.ok(n < limit, `still drawing after ${limit} frames: the light never ended`);
+    // a timer-paced frame is drawn at the display refresh after its timer; a display-rate frame one refresh later
+    if (L.pendingTimers()) { L.timer(); L.frame(Math.ceil(L.env.nowMs / ms - 1e-9) * ms - L.env.nowMs); } else L.frame(ms);
+    n++;
+  }
+  return n;
+}
+// which legend entry an item's colour is: 'new' | 'up' | 'down' | 'live'
+const lightName = (L, it) => Object.keys(L.t.LIGHT_COL).find((k) => L.t.LIGHT_COL[k] === it.col);
+function withTimeline(L) {
+  L.t.state.index = [{ id: 'a' }, { id: 'b' }];
+  L.t.state.cacheJson.set('a', SNAP_A);
+  L.t.state.cacheJson.set('b', SNAP_B);
+  L.t.state.circCurves = SNAP_A.circuits.map((c, i) => ({ c, strength: i / 4 }));
+  L.t.noteTimelineRef(SNAP_A);
+  return L;
+}
+
+test('change lights: a move to a newer snapshot flashes what changed, for a bounded number of frames', () => {
+  const L = withTimeline(loadLoop());
+  assert.ok(L.idle(), 'the first snapshot shown is not a change');
+  assert.equal(L.env.fills.length, 0);
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.env.fills.length, 1);
+  const lit = L.env.fills[0].map((it) => `${it.c.kind} ${it.c.sl} mode${it.mode} ${lightName(L, it)}`);
+  assert.deepEqual(plain(lit), [
+    'new 5 mode0 new', 'new 6 mode0 new',          // travelling flash, source to target
+    'up 0 mode1 up',                                 // glow in the one colour of a rise; the 0.003 rise is left out
+    'down 1 mode1 down', 'dropped 2 mode1 down',     // brief cool dim glow
+  ]);
+  const amp = L.env.fills[0].map((it) => it.amp);
+  assert.ok(amp[0] === Math.max(...amp) && Math.min(amp[0], amp[1], amp[2]) > Math.max(amp[3], amp[4]) * 1.5,
+    `the strongest new circuit is brightest, a fall or a departure clearly dimmer than any gain: ${amp}`);
+  assert.ok(L.env.fills[0].every((it) => it.t0 >= 0 && it.t0 <= 0.4));
+  assert.equal(L.t.lights.kind, 'flash');
+  assert.equal(L.pendingRafs(), 1);
+  const frames = runToIdle(L);
+  // 1.4 s at 60 Hz, plus the first frame (which starts from standstill) and the one that takes the light down
+  assert.ok(frames >= 84 && frames <= 88, `a flash took ${frames} frames`);
+  assert.ok(L.idle());
+  assert.equal(L.t.lights.kind, '');
+  assert.equal(L.env.lit.at(-1), null, 'the last frame is drawn without the light');
+  const p = L.env.lit.filter(Boolean).map((x) => x.p);
+  assert.ok(p[0] === 0 && p.at(-1) > 0.95 && p.at(-1) < 1 && p.every((v, i) => i === 0 || v > p[i - 1]), 'progress runs 0 to 1');
+  assert.match(L.env.readout.textContent, /^idle/);
+  L.env.nowMs += 60000;
+  assert.ok(L.idle(), 'and nothing draws afterwards');
+  // back to the older snapshot: no flash; the same snapshot again: no flash; forward again: a flash
+  L.t.noteTimelineRef(SNAP_A);
+  L.t.noteTimelineRef(SNAP_A);
+  assert.equal(L.env.fills.length, 1);
+  assert.ok(L.idle());
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.env.fills.length, 2);
+  runToIdle(L);
+  // three snapshots: back from the third to the second is a move to an older one, and stays dark
+  const SNAP_C = { id: 'c', circuits: [cEdge(0, 0, 1, 'Q', 0, 0.5), cEdge(8, 0, 9, 'Q', 0, 0.3)] };
+  L.t.state.index = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  L.t.state.cacheJson.set('c', SNAP_C);
+  L.t.noteTimelineRef(SNAP_C);
+  assert.equal(L.env.fills.length, 3);
+  assert.equal(L.env.fills.at(-1)[0].c.sl, 8, 'the edge that is new against the second snapshot');
+  runToIdle(L);
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.env.fills.length, 3, 'older: no flash, though the second snapshot does differ from the first');
+  assert.ok(L.idle());
+  L.t.state.index = [{ id: 'a' }, { id: 'b' }];
+  // only circuits inside the storey window, or of the selection, are lit
+  L.t.noteTimelineRef(SNAP_A);
+  L.t.state.lMin = 5;
+  L.t.noteTimelineRef(SNAP_B);
+  assert.deepEqual(plain(L.env.fills.at(-1).map((it) => it.c.sl)), [5, 6]);
+  runToIdle(L);
+  L.t.noteTimelineRef(SNAP_A);
+  L.t.state.lMin = 0;
+  L.t.state.selected = { kind: 'LAYER', layer: 6 };
+  L.t.noteTimelineRef(SNAP_B);
+  assert.deepEqual(plain(L.env.fills.at(-1).map((it) => it.c.sl)), [5, 6]);
+  runToIdle(L);
+  L.t.state.selected = null;
+  // nothing changed between the two: no light, no frame
+  L.t.state.index = [{ id: 'a' }, { id: 'a2' }];
+  L.t.state.cacheJson.set('a2', { ...SNAP_A, id: 'a2' });
+  L.t.noteTimelineRef(SNAP_A);
+  const fills = L.env.fills.length;
+  L.t.noteTimelineRef(L.t.state.cacheJson.get('a2'));
+  assert.equal(L.env.fills.length, fills);
+  assert.ok(L.idle());
+});
+
+test('change lights: the toggle, the circuits toggle and a hidden tab switch the lights off', () => {
+  let L = withTimeline(loadLoop());
+  assert.equal(L.t.lights.on, true, 'on by default');
+  assert.equal(L.env.els['chk-lights'].checked, true);
+  L.env.els['chk-lights'].checked = false;
+  L.env.els['chk-lights'].onchange({ target: L.env.els['chk-lights'] });
+  assert.equal(L.t.lights.on, false);
+  assert.equal(L.env.store['orrery.neuralMap.lightChanges'], 'off');
+  assert.equal(L.env.els['rng-lights'].disabled, true);
+  assert.ok(L.env.els['lights-legend'].classes.has('off'));
+  L.frame();
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.equal(L.t.lightUpLive('sync', 1), false);
+  assert.equal(L.env.fills.length, 0);
+  assert.ok(L.idle(), 'off: no light, no frame');
+  // switching it off while a light runs ends the light with the next frame
+  L = withTimeline(loadLoop());
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame(); L.frame(); L.frame();
+  L.t.setLightsOn(false);
+  L.frame();
+  assert.ok(L.idle());
+  assert.equal(L.env.lit.at(-1), null);
+  assert.equal(loadLoop({ storedLights: 'off' }).t.lights.on, false);
+  assert.equal(loadLoop({ storedLights: 'on' }).t.lights.on, true);
+  assert.equal(loadLoop({ storedLights: 'junk' }).t.lights.on, true);
+  // circuits hidden: nothing to light
+  L = withTimeline(loadLoop());
+  L.t.circuitGroup.visible = false;
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.ok(L.idle());
+  // hidden tab: nothing starts
+  L = withTimeline(loadLoop());
+  L.doc.hidden = true;
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.t.lightUpLive('sync', 1), false);
+  assert.ok(L.idle());
+  assert.equal(L.t.lights.kind, '');
+  // the intensity slider: stored, clamped, one frame, no light of its own
+  L = loadLoop();
+  assert.equal(L.t.lights.gain, 1);
+  L.env.slide(L.env.els['rng-lights'], 1.75);
+  assert.equal(L.t.lights.gain, 1.75);
+  assert.equal(L.env.store['orrery.neuralMap.lightIntensity'], '1.75');
+  assert.equal(L.env.els['val-lights'].textContent, '1.75×');
+  L.frame();
+  assert.ok(L.idle());
+  for (const [stored, gain] of [[null, 1], ['0.25', 0.25], ['2', 2], ['9', 2], ['0', 0.25], ['x', 1], ['1.3', 1.25]]) {
+    assert.equal(loadLoop({ storedLightGain: stored }).t.lights.gain, gain, `stored ${JSON.stringify(stored)}`);
+  }
+});
+
+test('change lights: a live step is a short pulse, a sync a stronger one, and neither is read as a slow GPU', () => {
+  const L = withTimeline(loadLoop());
+  assert.equal(L.t.lightUpLive('pulse', 0.3), true);
+  assert.equal(L.t.lights.kind, 'pulse');
+  const quiet = L.env.fills.at(-1);
+  assert.equal(quiet.length, 5, 'the circuits on screen');
+  assert.ok(quiet.every((it) => it.mode === 0 && lightName(L, it) === 'live'), 'a travelling light in the telemetry colour');
+  assert.ok(quiet.every((it, i) => i === 0 || it.amp <= quiet[i - 1].amp), 'brightest first');
+  // it runs up the tower: a circuit starting higher starts later
+  const bySl = [...quiet].sort((a, b) => a.c.sl - b.c.sl);
+  assert.ok(bySl.every((it, i) => i === 0 || it.t0 >= bySl[i - 1].t0) && bySl.at(-1).t0 > bySl[0].t0);
+  // nothing else moves: the pulse is paced by the timer at 30 fps, on any display
+  L.frame();
+  assert.equal(L.t.pulseAlone(), true);
+  assert.equal(L.pendingRafs(), 0, 'not frame-to-frame');
+  assert.equal(L.pendingTimers(), 1);
+  assert.equal(L.env.readout.textContent, '≤30 fps · 1.00× · 35%');
+  const frames = 1 + runToIdle(L);
+  assert.ok(frames >= 19 && frames <= 21, `a step pulse took ${frames} frames (0.6 s at 30 fps)`);
+  assert.ok(L.idle());
+  for (const hz of [60, 120, 144, 240]) {
+    L.t.lightUpLive('pulse', 0.3);
+    const t0 = L.env.nowMs;
+    const n = runToIdle(L, 1000 / hz);
+    assert.ok(n >= 19 && n <= 22, `${hz} Hz: a step pulse took ${n} frames`);
+    assert.ok(L.env.nowMs - t0 < 750, `${hz} Hz: and ${L.env.nowMs - t0} ms`);
+  }
+  // with other motion on screen the pulse rides on its display-rate frames
+  L.t.set('camTween', {});
+  L.t.lightUpLive('pulse', 0.3);
+  L.frame(); L.frame();
+  assert.equal(L.t.pulseAlone(), false);
+  assert.equal(L.pendingRafs(), 1);
   assert.equal(L.pendingTimers(), 0);
+  L.t.set('camTween', null);
+  runToIdle(L);
+  // a step during a step pulse does not restart it: the light ends when it was going to
+  L.t.lightUpLive('pulse', 0.3);
+  L.frame(); for (let i = 0; i < 8; i++) { L.timer(); L.frame(0); }
+  const fillsBefore = L.env.fills.length, tBefore = L.t.lights.t;
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.equal(L.env.fills.length, fillsBefore, 'the buffers of the running pulse are left alone');
+  assert.equal(L.t.lights.t, tBefore);
+  assert.ok(runToIdle(L) <= 12);
+  // a bigger update is brighter, not longer
+  L.t.lightUpLive('pulse', 1);
+  const loud = L.env.fills.at(-1);
+  assert.ok(loud[0].amp > quiet[0].amp * 3);
+  { const n = runToIdle(L); assert.ok(n >= 19 && n <= 22, `the loud pulse took ${n} frames`); }
+  // a pulse on every poll (2.5 s) for a minute: each one ends, and no burst is taken for GPU speed
+  for (let i = 0; i < 24; i++) {
+    L.env.nowMs += 2500;
+    assert.equal(L.t.lightUpLive('pulse', 0.5), true);
+    const n = runToIdle(L);
+    assert.ok(n >= 19 && n <= 22);
+  }
+  assert.deepEqual(plain(L.env.adapt), [], 'timer-paced pulses are never measured');
+  assert.equal(L.t.perf.frames, 0);
+  // a sync: longer and stronger, and the circuits that changed most in the latest snapshot stand out
+  L.t.noteTimelineRef(SNAP_B);            // the timeline shows the latest snapshot
+  runToIdle(L);
+  L.t.state.circCurves = SNAP_B.circuits.map((c, i) => ({ c, strength: i / 5 }));
+  L.t.lightUpLive('pulse', 1);
+  const stepB = L.env.fills.at(-1);
+  runToIdle(L);
+  assert.equal(L.t.lightUpLive('sync', 1), true);
+  const sync = L.env.fills.at(-1);
+  assert.deepEqual(plain(sync.slice(0, 3).map((it) => it.c.sl).sort()), [0, 5, 6], 'the new and the risen circuits lead');
+  assert.ok(sync[0].amp >= 1.7 && sync[0].amp > stepB[0].amp * 1.5);
+  assert.ok(sync.every((it) => lightName(L, it) === 'live'), 'still telemetry: one colour');
+  const syncFrames = runToIdle(L);
+  assert.ok(syncFrames >= 72 && syncFrames <= 76, `a sync took ${syncFrames} frames (1.2 s at 60 Hz)`);
+  // with an older snapshot on screen a sync is only the stronger pulse: nothing of the latest one is drawn over it
+  L.t.noteTimelineRef(SNAP_A);
+  L.t.state.circCurves = SNAP_A.circuits.map((c, i) => ({ c, strength: i / 4 }));
+  L.t.lightUpLive('sync', 1);
+  assert.equal(L.env.fills.at(-1).length, 5);
+  assert.ok(L.env.fills.at(-1)[0].amp < 1.5);
+  // a step does not interrupt a sync or a flash; a flash takes over from telemetry
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.equal(L.t.lights.kind, 'sync');
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.t.lights.kind, 'flash');
+  assert.equal(L.t.lightUpLive('sync', 1), false);
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  runToIdle(L);
+  // no circuits on screen: nothing to run through
+  L.t.state.circCurves = [];
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.ok(L.idle());
+});
+
+test('change lights: a lost link lights nothing and puts a running telemetry light out', () => {
+  const L = withTimeline(loadLoop());
+  L.t.lightUpLive('pulse', 1);
+  L.frame(); L.timer(); L.frame(0); L.timer(); L.frame(0);
+  assert.equal(L.t.lights.kind, 'pulse');
+  L.t.lights.lastLive = { step: 10, loss: 2 };
+  L.t.markLinkLost('no answer within 8 s');
+  assert.equal(L.t.lights.kind, '', 'the pulse goes out');
+  assert.equal(L.t.lights.lastLive, null, 'the next answered poll is a baseline, not a step');
+  L.frame();
+  assert.ok(L.idle());
+  assert.equal(L.env.lit.at(-1), null);
+  // while it is lost: nothing
+  const fills = L.env.fills.length;
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.equal(L.t.lightUpLive('sync', 1), false);
+  assert.equal(L.env.fills.length, fills);
+  assert.ok(L.idle());
+  // a weight-change flash is not telemetry: it is measured from the snapshots and keeps running
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame(); L.frame();
+  L.t.markLinkLost('still lost');
+  assert.equal(L.t.lights.kind, 'flash');
+  runToIdle(L);
+  // answered again: lights again
+  L.t.link.lost = false;
+  assert.equal(L.t.lightUpLive('pulse', 1), true);
+  runToIdle(L);
+  // the page: a pulse needs an answered poll with a newer step than the previous answered poll
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const live = m.slice(m.indexOf('function applyLive(d) {'), m.indexOf('let pollBusy = false;'));
+  assert.match(live, /const liveNow = \{ step: num\(d\.step, null\), loss: num\(d\.loss, null\), gradNorm: wobble \};\s*const stepStrength = livePulseStrength\(liveNow, lights\.lastLive\);\s*lights\.lastLive = liveNow;\s*if \(synced\) lightUpLive\('sync', 1\);\s*else if \(stepStrength > 0\) lightUpLive\('pulse', stepStrength\);/);
+  assert.equal((live.match(/synced = true;/g) || []).length, 2, 'a DiLoCo sync and a saved cloud checkpoint');
+  assert.equal((m.match(/\bapplyLive\(d\)/g) || []).length, 2, 'defined once, called once: only for an answered poll');
+  assert.match(m, /link\.lost = false; link\.everOk = true;[^\n]*\n\s*renderLink\(\);\n[^\n]*\n\s*try \{ applyLive\(d\); \}/);
+  // the manual replay button is the wave only: it is not training data
+  assert.match(m, /document\.getElementById\('btn-sync-wave'\)\.onclick = \(\) => triggerPulse\(toastText\('replay', \{ isCloud: state\.isCloud \}\)\);/);
+  assert.doesNotMatch(m.slice(m.indexOf('function triggerPulse(text) {'), m.indexOf('const link = {')), /light/i);
+});
+
+test('change lights: reduced motion shows one still highlight frame, and no step pulses', () => {
+  const L = withTimeline(loadLoop());
+  L.t.state.reduceMotion = true;
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.t.lights.still, true);
   assert.equal(L.pendingRafs(), 1);
   L.frame();
+  assert.deepEqual(plain(L.env.lit.at(-1)), { kind: 'flash', still: true, p: 1 }, 'the highlight, with no travel');
+  assert.equal(L.env.draws.length, 1, 'one frame');
+  assert.equal(L.pendingRafs(), 0, 'no frame follows it');
+  assert.equal(L.pendingTimers(), 1, 'one timer waits to take it down');
+  assert.match(L.env.readout.textContent, /^idle/);
+  const ms = L.timer();
+  assert.ok(Math.abs(ms - L.t.LIGHTS.holdMs + 16) < 1, `held for ${ms} ms`);
+  L.frame(0);
+  assert.equal(L.env.draws.length, 2, 'and one frame to take it down');
+  assert.equal(L.env.lit.at(-1), null);
+  assert.ok(L.idle());
+  assert.equal(L.env.draws[1], 0, 'no animation time passed while it was held');
+  // a step pulse is not shown at all; a sync is one still highlight
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.ok(L.idle());
+  assert.equal(L.t.lightUpLive('sync', 1), true);
+  L.frame();
+  assert.equal(L.env.lit.at(-1).still, true);
+  assert.equal(L.pendingRafs(), 0);
+  // a frame drawn for another reason while it is held keeps it, and keeps the one timer
+  L.env.nowMs += 500;
+  L.t.requestRender();
+  assert.equal(L.pendingTimers(), 0);
+  L.frame();
+  assert.equal(L.env.lit.at(-1).still, true);
   assert.equal(L.pendingTimers(), 1);
+  assert.ok([...L.env.timers.values()][0].ms < L.t.LIGHTS.holdMs - 500, 'only the time that is left');
+  L.timer(); L.frame(0);
+  assert.ok(L.idle());
+  assert.equal(L.env.lit.at(-1), null);
+  // hidden while held: nothing pending; shown again after the hold: the frame that shows the page takes it down
+  L.t.noteTimelineRef(SNAP_A);
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame();
+  L.doc.hidden = true; L.fire('document', 'visibilitychange');
+  assert.ok(L.idle());
+  L.env.nowMs += 5000;
+  L.doc.hidden = false; L.fire('document', 'visibilitychange');
+  L.frame();
+  assert.equal(L.env.lit.at(-1), null);
+  assert.ok(L.idle());
+  // motion switched off while a light is moving: it ends with the next frame instead of running on
+  const M = withTimeline(loadLoop());
+  M.t.noteTimelineRef(SNAP_B);
+  M.frame(); M.frame();
+  M.t.state.reduceMotion = true;
+  M.frame();
+  assert.ok(M.idle());
+  assert.equal(M.t.lights.kind, '');
+});
+
+test('change lights: an unattended window gets one still frame with Ambient Off, the ambient rate otherwise', () => {
+  // Off: a weight change is one highlight frame and one take-down frame; step pulses draw nothing
+  let L = withTimeline(loadLoop({ focused: false }));
+  for (let i = 0; i < 10; i++) { L.env.nowMs += 2500; assert.equal(L.t.lightUpLive('pulse', 1), false); }
+  assert.ok(L.idle());
+  assert.equal(L.env.draws.length, 0, 'ten polls in an unfocused window: no frame');
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.t.lights.still, true);
+  L.frame();
+  assert.equal(L.pendingRafs(), 0);
+  L.timer(); L.frame(0);
+  assert.ok(L.idle());
+  assert.equal(L.env.draws.length, 2);
+  // focus arrives while it is held: the highlight stays until its time is up, and nothing loops
+  L.t.noteTimelineRef(SNAP_A);
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame();
+  L.fire('window', 'focus');
+  L.frame();
+  assert.equal(L.pendingRafs(), 0);
+  assert.equal(L.pendingTimers(), 1);
+  L.timer(); L.frame(0);
+  assert.ok(L.idle());
+  // 24 fps: the light moves, paced by the timer at that rate, and ends
+  L = withTimeline(loadLoop({ focused: false, stored: '24' }));
+  L.t.state.reduceMotion = false;
+  L.t.lightUpLive('pulse', 1);
+  assert.equal(L.t.lights.still, false);
+  L.frame();
+  assert.equal(L.pendingRafs(), 0);
+  assert.equal(L.pendingTimers(), 1);
+  assert.match(L.env.readout.textContent, /^≤24 fps/);
+  let n = 0;
+  while (L.t.lights.kind !== '') { L.timer(); L.frame(0); n++; assert.ok(n < 100); }
+  assert.ok(n >= 13 && n <= 17, `a 0.6 s pulse at 24 fps took ${n} frames`);
+  assert.deepEqual(plain(L.env.adapt), []);
+  // Off, and the window loses focus while a light moves: it finishes at the low rate like any motion that ends
+  L = withTimeline(loadLoop());
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame(); L.frame();
+  L.fire('window', 'blur');
+  L.frame();
+  assert.equal(L.pendingRafs(), 0);
+  assert.equal(L.pendingTimers(), 1);
+  assert.match(L.env.readout.textContent, /^≤12 fps/);
+  n = 0;
+  while (L.pendingTimers()) { L.timer(); L.frame(0); n++; assert.ok(n < 100); }
+  assert.ok(L.idle());
+  assert.equal(L.t.lights.kind, '');
+});
+
+test('change lights: a light takes the same time at every ambient speed', () => {
+  const frames = {}, ms = {};
+  for (const speed of [0.25, 1, 3]) {
+    for (const kind of ['flash', 'pulse', 'sync']) {
+      const L = withTimeline(loadLoop({ storedSpeed: String(speed) }));
+      assert.equal(L.t.loop.ambientSpeed, speed);
+      const t0 = L.env.nowMs;
+      if (kind === 'flash') L.t.noteTimelineRef(SNAP_B); else L.t.lightUpLive(kind, 1);
+      (frames[kind] ||= []).push(runToIdle(L));
+      (ms[kind] ||= []).push(Math.round(L.env.nowMs - t0));
+      assert.ok(L.idle());
+    }
+  }
+  for (const kind of ['flash', 'pulse', 'sync']) {
+    assert.equal(new Set(frames[kind]).size, 1, `${kind}: the same number of frames at 0.25×, 1× and 3×: ${frames[kind]}`);
+    assert.equal(new Set(ms[kind]).size, 1, `${kind}: the same time at 0.25×, 1× and 3×: ${ms[kind]} ms`);
+  }
+  assert.ok(frames.flash[0] >= 84 && frames.flash[0] <= 88, JSON.stringify(frames));
+  assert.ok(frames.sync[0] >= 72 && frames.sync[0] <= 76, JSON.stringify(frames));
+  assert.ok(frames.pulse[0] >= 19 && frames.pulse[0] <= 22, JSON.stringify(frames));
+  // the slowest speed and a poll every 2.5 s: a pulse is long over before the next one, and the page is idle between
+  const L = withTimeline(loadLoop({ storedSpeed: '0.25' }));
+  let drawing = 0;
+  for (let i = 0; i < 20; i++) {
+    const t0 = L.env.nowMs;
+    assert.equal(L.t.lightUpLive('pulse', 1), true, `poll ${i}: the previous pulse has ended`);
+    runToIdle(L);
+    drawing += L.env.nowMs - t0;
+    assert.ok(L.idle());
+    L.env.nowMs = t0 + 2500;
+  }
+  assert.ok(drawing / (20 * 2500) < 0.3, `drawing ${(100 * drawing / (20 * 2500)).toFixed(0)}% of the time at 0.25×`);
+  // the frame: lightsStep before the draw, and the buffers are written only when a light starts
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /lightsStep\(dt\);\s*drawFrame\(dt\);\s*\} finally \{/);
+  assert.match(m, /function finiteMotion\(\) \{\s*return sceneMotion\(\) \|\| lightsMoving\(\);/);
+  assert.match(m, /lights\.t \+= dt;/);
+  assert.doesNotMatch(m.slice(m.indexOf('const LIGHTS = {'), m.indexOf('function setLightsOn(on) {')), /=[^\n]*ambientSpeed/, 'the ambient speed is not applied to lights');
+  const draw = m.slice(m.indexOf('function drawFrame(dt) {'));
+  assert.doesNotMatch(draw.slice(0, draw.indexOf('renderer.render(scene, camera);')), /lightsFill|needsUpdate = true;[^\n]*light/i);
+  assert.match(draw, /const lit = lights\.kind !== '' && circuitGroup\.visible;\s*lightLines\.visible = lit;\s*lightNodes\.visible = lit;/);
+  assert.match(draw, /lightsU\.uP\.value = lights\.still \? 1 : lights\.t \/ lights\.dur;\s*lightsU\.uStill\.value = lights\.still \? 1 : 0;\s*lightsU\.uGain\.value = lights\.gain;/);
+  assert.equal((m.match(/\blightsFill\(items\)/g) || []).length, 2, 'defined once, called once (from lightUp)');
+  assert.equal((m.match(/new THREE\.BufferAttribute\(new Float32Array\(n(?: \* 3)?\)/g) || []).length, 6, 'the light buffers are allocated once, at load');
+  assert.match(m, /noteTimelineRef\(frac < 0\.5 \? jA : jB\);/);
+});
+
+test('change lights: the legend swatches are the colours the code lights with, and no two are alike', () => {
+  const legend = html.slice(html.indexOf('<div class="lights-legend" id="lights-legend"'));
+  const swatch = Object.fromEntries([...legend.slice(0, legend.indexOf('</div>')).matchAll(/<i data-light="([a-z]+)" style="background:(#[0-9a-f]{6})"><\/i>([^<]+)</g)]
+    .map((x) => [x[1], { hex: x[2], label: x[3] }]));
+  assert.deepEqual(Object.keys(swatch), ['new', 'up', 'down', 'live'], 'four entries, each with a literal colour');
+  assert.deepEqual(Object.values(swatch).map((x) => x.label), ['entered top set', 'score rose', 'fell or left', 'step pulse, stronger on a sync']);
+  const L = withTimeline(loadLoop());
+  assert.deepEqual(plain(L.t.LIGHT_HEX), Object.fromEntries(Object.entries(swatch).map(([k, v]) => [k, v.hex])), 'the page\'s colour table');
+  // what each kind of event is actually lit with, for every kind of circuit
+  const prev = { id: 'a', circuits: [] }, next = { id: 'b', circuits: [] };
+  let n = 0;
+  for (const dk of ['Q', 'K', 'V', 'Q2']) {
+    const dh = () => (dk === 'K' || dk === 'V' ? n % 4 : n % 16);
+    n++; prev.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.2)); next.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.3));   // rose
+    n++; prev.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.3)); next.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.2));   // fell
+    n++; next.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.3));                                                               // entered
+    n++; prev.circuits.push(cEdge(n, n % 16, n + 1, dk, dh(), 0.3));                                                               // left
+  }
+  L.t.state.cacheJson.set('a', prev); L.t.state.cacheJson.set('b', next);
+  L.t.lights.refId = 'a';
+  L.t.noteTimelineRef(next);
+  const used = {};
+  for (const it of L.env.fills.at(-1)) (used[`${it.c.kind}`] ||= new Set()).add(`${it.c.dk}:${it.col.hex}`);
+  for (const [kind, key] of [['new', 'new'], ['up', 'up'], ['down', 'down'], ['dropped', 'down']]) {
+    assert.deepEqual([...used[kind]].sort(), ['K', 'Q', 'Q2', 'V'].map((dk) => `${dk}:${swatch[key].hex}`).sort(),
+      `${kind}: every kind of circuit is lit in the legend's "${swatch[key].label}" colour`);
+  }
+  runToIdle(L);
+  L.t.state.circCurves = next.circuits.map((c) => ({ c, strength: 0.5 }));
+  for (const kind of ['pulse', 'sync']) {
+    L.t.lightUpLive(kind, 1);
+    assert.deepEqual([...new Set(L.env.fills.at(-1).map((it) => it.col.hex))], [swatch.live.hex], `${kind}: the telemetry colour only`);
+    runToIdle(L);
+  }
+  // distinct at a glance: every pair of swatches is far apart in RGB
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const keys = Object.keys(swatch);
+  for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) {
+    const a = rgb(swatch[keys[i]].hex), b = rgb(swatch[keys[j]].hex);
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    assert.ok(d > 90, `${keys[i]} ${swatch[keys[i]].hex} and ${keys[j]} ${swatch[keys[j]].hex} are only ${d.toFixed(0)} apart`);
+  }
+  // the colour of a rise is not one of the circuit colours (a K rise would read as "entered")
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.doesNotMatch(m.slice(m.indexOf('function flashSnapshotChanges(ref) {'), m.indexOf('function lightUpLive(kind, strength) {')), /COL\[/);
+  assert.match(m, /const LIGHT_COL = Object\.fromEntries\(Object\.entries\(LIGHT_HEX\)\.map\(\(\[k, hex\]\) => \[k, new THREE\.Color\(hex\)\]\)\);/);
+  assert.match(html, /<span class="ll-note">A sync pulse is brightest on the circuits that changed most in the latest weights\.<\/span>/);
+});
+
+test('change lights: a move to another snapshot ends the running light; nothing written means no light', () => {
+  // back to an older snapshot while the newer one's flash runs: it goes out with the frame of the move
+  let L = withTimeline(loadLoop());
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame(); L.frame(); L.frame();
+  assert.equal(L.t.lights.kind, 'flash');
+  L.t.noteTimelineRef(SNAP_A);
+  assert.equal(L.t.lights.kind, '', 'the flash of the newer snapshot is not shown over the older one');
+  L.frame();
+  assert.equal(L.env.lit.at(-1), null);
+  assert.ok(L.idle());
+  // ... a still one too, and its timer with it
   L.t.state.reduceMotion = true;
-  L.timer(); L.frame();
-  assert.ok(L.idle(), 'prefers-reduced-motion: no ambient frames even with Low');
-  L.env.ambientBtns[0].onclick();
-  assert.equal(L.env.stored, 'off');
-  assert.equal(loadLoop({ stored: 'low' }).t.loop.ambient, 'low');
-  assert.equal(loadLoop({ stored: 'garbage' }).t.loop.ambient, 'off');
+  L.t.noteTimelineRef(SNAP_B);
+  L.frame();
+  assert.equal(L.pendingTimers(), 1);
+  L.t.noteTimelineRef(SNAP_A);
+  L.frame();
+  assert.equal(L.env.lit.at(-1), null);
+  assert.ok(L.idle(), 'no hold timer is left behind');
+  L.t.state.reduceMotion = false;
+  // ... and a pulse that was running along the circuits of the snapshot that was shown
+  L.t.lightUpLive('pulse', 1);
+  L.frame();
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.t.lights.kind, 'flash', 'forward: the flash takes over');
+  runToIdle(L);
+  // lightsFill could draw none of the items: no light starts, and no frame is asked for
+  L = withTimeline(loadLoop());
+  L.env.fillWrites = 0;
+  L.t.noteTimelineRef(SNAP_B);
+  assert.equal(L.env.fills.length, 1, 'it was tried');
+  assert.equal(L.t.lights.kind, '');
+  assert.ok(L.idle());
+  assert.equal(L.t.lightUpLive('sync', 1), false);
+  assert.equal(L.t.lightUpLive('pulse', 1), false);
+  assert.ok(L.idle());
+  // ... and when that happens to the light that replaces a running one, the running one ends (its buffers are gone)
+  L.env.fillWrites = undefined;
+  L.t.lightUpLive('pulse', 1);
+  L.frame();
+  L.env.fillWrites = 0;
+  assert.equal(L.t.lightUpLive('sync', 1), false);
+  assert.equal(L.t.lights.kind, '');
+  L.frame();
+  assert.ok(L.idle());
+});
+
+// =========================================================================
+// Brain ↔ Model
+// =========================================================================
+const BRAIN_IDS = ['carrier', 'strength', 'propagation', 'learning', 'change', 'state', 'substrate', 'scale', 'energy', 'memory',
+  'balance', 'neuromodulation', 'development', 'unused'];
+const BRAIN_LIVE_IDS = BRAIN_IDS.filter((id) => id !== 'balance');
+const BRAIN_CTX = {
+  arch: { params: 968973331, num_layers: 20, hidden_size: 2048, total_mlp_neurons: 112640 },
+  stats: { neuron_delta_mean: 0.2479 },
+  baseline: 'step 24,000',
+  sel: { kind: 'Q', layer: 3, head: 5 },
+  layer: { q_heads: [{ h: 4, qn: 50, on: 30 }, { h: 5, qn: 51.2635, on: 38.4921 }], kv_heads: [{ kv: 1, kn: 56.644, vn: 52.5668 }] },
+  live: { mode: 'local_2gpu', step: 25110, loss: 2.71234, phase: 'stable', lr_mult: 1, main_gpu: { name: 'RTX 5070 Ti', util_pct: 97.6, power_w: 281.4 } },
+  prompt: { run_id: 'r1' },
+  undertrained: { never: 12, weak: 30 },
+  windowTokens: 4096,
+};
+
+test('brain panel: every live value comes from the page\'s data, and a missing one is a dash', () => {
+  const v = plain(P.brainLiveValues(BRAIN_CTX));
+  assert.deepEqual(Object.keys(v).sort(), [...BRAIN_LIVE_IDS].sort());
+  assert.deepEqual(v, {
+    carrier: '2,048 numbers per token position',
+    propagation: '20 layers per token',
+    scale: '969M parameters · 112,640 MLP units',
+    strength: 'L3·Q5: ‖W_Q‖ 51.26 · ‖W_O‖ 38.49',
+    change: '24.8% mean ΔW vs step 24,000',
+    learning: 'step 25110 · loss 2.712 · phase stable',
+    neuromodulation: 'learning rate × 1.000',
+    development: 'phase: stable',
+    substrate: 'RTX 5070 Ti · 98% busy',
+    energy: '281 W now',
+    memory: '4,096 tokens of context in training',
+    state: 'a prompt run is loaded',
+    unused: '12 tokens never seen · 30 weak',
+  });
+  // nothing known: every row is a dash (the strength row says what to do), and no number appears anywhere
+  for (const empty of [undefined, null, {}, { arch: 'x', stats: 7, live: 'no', sel: null, layer: [], prompt: null, undertrained: null },
+    { arch: { params: 'many', num_layers: NaN, hidden_size: null, total_mlp_neurons: -1 }, stats: { neuron_delta_mean: 'x' }, live: {}, windowTokens: 0 }]) {
+    const e = P.brainLiveValues(empty);
+    assert.deepEqual(Object.keys(e).sort(), [...BRAIN_LIVE_IDS].sort());
+    for (const [id, text] of Object.entries(e)) {
+      assert.ok(id === 'strength' ? text.startsWith('—') : text === '—', `${id}: "${text}"`);
+      assert.doesNotMatch(text, /\d|NaN|undefined|null/, `${id}: "${text}"`);
+    }
+  }
+  // the parameter count is the snapshot's, whatever it is
+  assert.equal(P.brainLiveValues({ arch: { params: 1234567890 } }).scale, '1.23B parameters');
+  assert.equal(P.brainLiveValues({ arch: { params: 41000000, total_mlp_neurons: 9216 } }).scale, '41M parameters · 9,216 MLP units');
+  // the selection decides the weight norms: a KV head, a storey, an element the snapshot has no record of
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: { kind: 'KV', layer: 3, head: 1 } }).strength, 'L3·KV1: ‖W_K‖ 56.64 · ‖W_V‖ 52.57');
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: { kind: 'LAYER', layer: 3 } }).strength, 'L3: mean ‖W_Q‖ 50.63 over 2 heads');
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: { kind: 'Q', layer: 3, head: 9 } }).strength, '—');
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: { kind: 'Q', layer: 3, head: 5 }, layer: null }).strength, '—');
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, sel: null }).strength, '— · select a head or a storey');
+  // the first snapshot has nothing to be compared with: no ΔW
+  assert.equal(P.brainLiveValues({ ...BRAIN_CTX, baseline: '' }).change, '—');
+  // a lost link: every telemetry row is a dash, the rows measured from weights stay
+  const lost = P.brainLiveValues({ ...BRAIN_CTX, live: null });
+  for (const id of ['learning', 'neuromodulation', 'development', 'substrate', 'energy']) assert.equal(lost[id], '—', id);
+  assert.equal(lost.scale, v.scale); assert.equal(lost.change, v.change);
+  // a partial payload shows what it has and dashes for the rest
+  assert.equal(P.brainLiveValues({ live: { step: 7 } }).learning, 'step 7 · loss — · phase —');
+  assert.equal(P.brainLiveValues({ live: { main_gpu: { name: 'RTX 5070 Ti' } } }).substrate, 'RTX 5070 Ti');
+  assert.equal(P.brainLiveValues({ live: { main_gpu: { name: 'RTX 5070 Ti' } } }).energy, '—');
+  // cloud training: the GPU is the cloud job's, and its power is not reported (the local card's is not shown instead)
+  const cloud = P.brainLiveValues({ live: { mode: 'hf_cloud', cloud_relay: { active: true, gpu_name: 'Nvidia L40S' }, main_gpu: { name: 'RTX 5070 Ti', util_pct: 3, power_w: 40 } } });
+  assert.equal(cloud.substrate, 'Nvidia L40S');
+  assert.equal(cloud.energy, '—');
+  assert.equal(P.brainLiveValues({ live: { mode: 'hf_cloud', cloud_relay: { active: true } } }).substrate, '—');
+  // prompt mode: not loaded, loaded with no run, loaded with a run
+  assert.equal(P.brainLiveValues({ prompt: null }).state, '—');
+  assert.equal(P.brainLiveValues({ prompt: { run_id: null } }).state, 'no prompt run loaded');
+  assert.equal(P.brainLiveValues({ undertrained: { never: 0, weak: 0 } }).unused, '0 tokens never seen · 0 weak');
+});
+
+function withBrain(L) {
+  withTimeline(L);
+  L.t.state.index = [{ id: 'a' }, { id: 'b' }];
+  L.t.noteTimelineRef(SNAP_B);            // the newest snapshot is on screen (its flash is run to the end)
+  runToIdle(L);
+  L.env.fills.length = 0; L.env.calls.length = 0; L.env.draws.length = 0;
+  L.vals = () => Object.fromEntries(BRAIN_LIVE_IDS.map((id) => [id, L.env.els[`bm-live-${id}`].textContent]));
+  return L;
+}
+
+test('brain panel: opening, closing and live updates draw nothing', () => {
+  const L = withBrain(loadLoop());
+  const btn = L.env.els['btn-brain'], dlg = L.env.els['brain-overlay'], close = L.env.els['btn-brain-close'];
+  dlg.kids = [close];
+  L.doc.activeElement = btn;
+  btn.onclick();
+  assert.equal(L.t.brainIsOpen(), true);
+  assert.equal(btn.attrs['aria-expanded'], 'true');
+  assert.equal(L.doc.activeElement, close, 'focus moves into the dialog');
+  assert.deepEqual(plain(L.env.calls), ['arch:false'], 'the Architecture dialog is closed first: one dialog at a time');
+  // nothing is known yet (no arch in the test snapshots, no poll answered, no prompt mode, no overlays): dashes
+  for (const [id, text] of Object.entries(L.vals())) assert.ok(text.startsWith('—'), `${id}: "${text}"`);
+  // a live poll while it is open
+  L.t.state.live = BRAIN_CTX.live;
+  L.t.state.cacheJson.get('b').arch = BRAIN_CTX.arch;
+  L.t.renderBrain();
+  assert.equal(L.vals().learning, 'step 25110 · loss 2.712 · phase stable');
+  assert.equal(L.vals().energy, '281 W now');
+  assert.equal(L.vals().scale, '969M parameters · 112,640 MLP units');
+  // prompt mode and the overlays, once they are loaded
+  L.win.__orreryPrompt = { state: () => ({ run_id: null }), open() { L.env.calls.push('prompt'); } };
+  L.win.__orreryOverlays = { current: () => ({ undertrained: { status: 'ok', markers: [{ k: 'never' }, { k: 'weak' }, { k: 'weak' }] } }),
+    state: { run: { rope: { status: 'ok', window_tokens: 4096 } } }, open(tab) { L.env.calls.push(`overlay:${tab}`); } };
+  L.t.renderBrain();
+  assert.equal(L.vals().state, 'no prompt run loaded');
+  assert.equal(L.vals().unused, '1 tokens never seen · 2 weak');
+  assert.equal(L.vals().memory, '4,096 tokens of context in training');
+  // the link is lost: telemetry rows go back to dashes, the others stay
+  L.t.markLinkLost('no answer within 8 s');
+  assert.equal(L.vals().learning, '—');
+  assert.equal(L.vals().energy, '—');
+  assert.equal(L.vals().scale, '969M parameters · 112,640 MLP units');
+  // Esc / Close
+  close.onclick();
+  assert.equal(L.t.brainIsOpen(), false);
+  assert.equal(btn.attrs['aria-expanded'], 'false');
+  assert.equal(L.doc.activeElement, btn, 'focus goes back to the button that opened it');
+  // closed: a poll writes nothing
+  L.t.link.lost = false;
+  const before = L.vals();
+  L.t.state.live = { ...BRAIN_CTX.live, step: 99999 };
+  assert.deepEqual(L.vals(), before);
+  assert.equal(L.env.draws.length, 0, 'not one frame for any of it');
+  assert.ok(L.idle(), 'and nothing scheduled');
+  // the page's wiring: the poll and the lost link update an open panel and nothing else; no timer or rAF of its own
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /drawTimeline\(\);\n  if \(brainIsOpen\(\)\) renderBrain\(\);[^\n]*\n\}\n\nlet pollBusy = false;/);
+  assert.match(m, /renderLink\(\);\n  if \(brainIsOpen\(\)\) renderBrain\(\);[^\n]*\n\}\nfunction setPill\(/);
+  const code = m.slice(m.indexOf("const brainEl = document.getElementById('brain-overlay');"), m.indexOf('// Global shortcuts. keyAction() (pure, unit-tested)'));
+  assert.doesNotMatch(code, /setTimeout|setInterval|requestAnimationFrame|requestRender\(/, 'the panel has no timer, no rAF and no frame request of its own');
+  assert.match(m, /if \(e\.key === 'Tab' && brainIsOpen\(\)\) \{ archTrapTab\(e, brainEl\); return; \}/);
+  assert.match(m, /case 'escape':\n\s*if \(brainIsOpen\(\)\) toggleBrain\(false\);/);
+  assert.match(m, /if \(hidden\) \{ toggleArch\(false\); toggleBrain\(false\); \}/);
+});
+
+test('brain panel: "Show me" closes the panel and costs at most one frame, plus the bounded flash replay', () => {
+  const html0 = html.replace(/\r\n/g, '\n');
+  const rows = [...html0.matchAll(/<tr data-brain-row="([a-z]+)">/g)].map((x) => x[1]);
+  assert.deepEqual(rows, BRAIN_IDS);
+  const buttons = [...html0.matchAll(/data-brain-go="([a-z]+)"/g)].map((x) => x[1]);
+  const fresh = () => {
+    const L = withBrain(loadLoop());
+    L.win.__orreryPrompt = { state: () => ({ run_id: null }), open() { L.env.calls.push('prompt'); } };
+    L.win.__orreryOverlays = { current: () => null, state: { run: null }, open(tab) { L.env.calls.push(`overlay:${tab}`); } };
+    L.env.els['btn-brain'].onclick();
+    L.env.calls.length = 0;
+    return L;
+  };
+  assert.deepEqual(Object.keys(fresh().t.BRAIN_SHOW).sort(), [...buttons].sort(), 'every button has an action and every action a button');
+  const click = (L, id) => L.env.els['brain-rows'].listeners.click[0]({ target: { closest: (sel) => (sel === '[data-brain-go]' ? { dataset: { brainGo: id } } : null) } });
+  const frames = {};
+  for (const id of buttons) {
+    const L = fresh();
+    click(L, id);
+    assert.equal(L.t.brainIsOpen(), false, `${id}: the panel is out of the way`);
+    assert.ok(L.pendingRafs() <= 1 && L.pendingTimers() === 0, `${id}: at most one frame asked for`);
+    frames[id] = runToIdle(L);
+    assert.ok(L.idle(), `${id}: and the page is idle again`);
+    L.calls = plain(L.env.calls);
+    frames[`${id}:calls`] = L.calls;
+  }
+  assert.deepEqual(frames['strength:calls'], ['lens:energy']);
+  assert.equal(frames.strength, 1);
+  assert.deepEqual(frames['propagation:calls'], ['prompt']);
+  assert.deepEqual(frames['state:calls'], ['prompt']);
+  assert.equal(frames.propagation, 0, 'prompt mode draws for itself');
+  assert.deepEqual(frames['unused:calls'], ['overlay:tokens']);
+  assert.equal(frames.unused, 0);
+  assert.deepEqual(frames['learning:calls'], []);
+  assert.equal(frames.learning, 0);
+  // plasticity: the lens, and the change light of the snapshot on screen against the one before it, once
+  assert.deepEqual(frames['change:calls'], ['lens:plasticity']);
+  assert.ok(frames.change >= 84 && frames.change <= 88, `the flash replay took ${frames.change} frames (1.4 s at 60 Hz)`);
+  {
+    const L = fresh();
+    click(L, 'change');
+    assert.equal(L.env.fills.length, 1);
+    assert.deepEqual(plain(L.env.fills[0].map((it) => `${it.c.kind} ${it.c.sl}`)), ['new 5', 'new 6', 'up 0', 'down 1', 'dropped 2']);
+    // reduced motion: the lens frame and a held highlight, no motion
+    const R = fresh();
+    R.t.state.reduceMotion = true;
+    click(R, 'change');
+    R.frame();
+    assert.equal(R.env.lit.at(-1).still, true);
+    assert.equal(R.pendingRafs(), 0);
+    R.timer(); R.frame(0);
+    assert.ok(R.idle());
+    assert.equal(R.env.draws.length, 2);
+    // lights off, or nothing to compare with: the lens changes, a toast says why nothing lit, one frame
+    const O = fresh();
+    O.t.setLightsOn(false);
+    click(O, 'change');
+    assert.deepEqual(plain(O.env.calls).filter((c) => c.startsWith('toast:')), ['toast:No change light to replay: Light Up Changes is off']);
+    assert.equal(runToIdle(O), 1);
+    // each of the other reasons the replay can light nothing has its own words
+    const why = (prep) => { const W = fresh(); prep(W); click(W, 'change'); runToIdle(W); return plain(W.env.calls).filter((c) => c.startsWith('toast:')); };
+    assert.deepEqual(why((W) => { W.t.circuitGroup.visible = false; }), ['toast:No change light to replay: Inter-Layer Circuits are hidden']);
+    assert.deepEqual(why((W) => { W.t.state.index = [{ id: 'b' }]; }), ['toast:No change light to replay: this snapshot has no earlier one loaded to compare with']);
+    assert.deepEqual(why((W) => { W.t.state.cacheJson.delete('a'); }), ['toast:No change light to replay: this snapshot has no earlier one loaded to compare with']);
+    assert.deepEqual(why((W) => { W.t.state.cacheJson.set('a', W.t.state.cacheJson.get('b')); }),
+      ['toast:No change light to replay: no circuit in the layer window or selection changed enough to light']);
+    assert.deepEqual(why((W) => { W.t.state.lMin = 18; W.t.state.lMax = 19; }),
+      ['toast:No change light to replay: no circuit in the layer window or selection changed enough to light']);
+    assert.deepEqual(why((W) => { W.t.state.index = []; }), ['toast:No change light to replay: no snapshot is loaded']);
+    assert.deepEqual(why(() => {}), [], 'and when it lights, no toast');
+  }
+  // strength with the circuits switched off: they come back through the page's own checkbox handler, still one frame
+  {
+    const L = fresh();
+    const chk = L.env.els['chk-circuits'];
+    chk.checked = false; L.t.circuitGroup.visible = false;
+    click(L, 'strength');
+    assert.equal(chk.checked, true);
+    assert.equal(L.t.circuitGroup.visible, true);
+    assert.equal(runToIdle(L), 1);
+    chk.checked = true;
+  }
+  // learning: the HUD comes back if it was hidden, and focus lands on the telemetry strip
+  {
+    const L = fresh();
+    L.doc.body.classList.toggle('hud-hidden', true);
+    click(L, 'learning');
+    assert.deepEqual(plain(L.env.calls), ['hud']);
+    assert.equal(L.doc.activeElement, L.env.els['metrics-strip']);
+    assert.ok(L.idle());
+  }
+  // prompt mode or the overlays did not load: a toast, no error, no frame
+  {
+    const L = withBrain(loadLoop());
+    L.env.els['btn-brain'].onclick(); L.env.calls.length = 0;
+    click(L, 'state'); L.env.els['btn-brain'].onclick(); click(L, 'unused');
+    assert.equal(plain(L.env.calls).filter((c) => c.startsWith('toast:')).length, 2);
+    assert.ok(L.idle());
+    // a click that is not on a button, and an id that is not a row, do nothing
+    L.env.els['btn-brain'].onclick();
+    L.env.els['brain-rows'].listeners.click[0]({ target: { closest: () => null } });
+    assert.equal(L.t.brainIsOpen(), true);
+    assert.equal(L.t.brainShow('toString'), false);
+    assert.equal(L.t.brainIsOpen(), true);
+  }
+  // what the stubs stand for: the real lens change and the real checkbox handler each ask for the frame themselves
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /function setLens\(i\) \{[\s\S]{0,500}?applyTimelinePosition\(state\.scrubT, false\);\n  return true;\n\}/);
+  assert.match(m, /function applyTimelinePosition\(tVal, forceRebuild = false\) \{\n  requestRender\(\);/);
+  assert.match(m, /const bindToggle = \(id, fn\) => \{ const el = document\.getElementById\(id\); el\.onchange = \(e\) => \{ fn\(e\.target\.checked\); requestRender\(\); \}; \};/);
+  assert.match(m, /bindToggle\('chk-circuits', \(on\) => \{ circuitGroup\.visible = on; \}\);/);
+  assert.ok(m.includes("LENSES.findIndex((l) => l.pal === 'energy')") && m.includes("LENSES.findIndex((l) => l.pal === 'plasticity')"));
+  assert.match(m, /pal: 'plasticity'/); assert.match(m, /pal: 'energy'/);
 });
 
 test('render loop: a hidden tab has nothing scheduled, and draws one frame when shown', () => {
-  const L = loadLoop({ stored: 'low' });
+  const L = loadLoop({ stored: '12' });
   L.t.state.playing = true;
   L.t.requestRender();
   L.frame(); L.frame();
@@ -1186,7 +2295,7 @@ test('render loop: a hidden tab has nothing scheduled, and draws one frame when 
 
 test('render loop: Auto quality reads only display-rate frames, never idle or throttled ones', () => {
   // 3 s of low-rate frames in an unfocused window: ~10 fps, which must not look like a slow GPU
-  let L = loadLoop({ focused: false, stored: 'low' });
+  let L = loadLoop({ focused: false, stored: '12' });
   L.t.requestRender();
   L.frame();
   for (let i = 0; i < 40; i++) { L.timer(); L.frame(16); }
@@ -1238,7 +2347,7 @@ test('render loop: every scene-changing entry point of the page asks for a frame
     assert.fail(`unbalanced braces in ${name}`);
   };
   for (const name of ['applyTimelinePosition', 'applyEmphasis', 'setHover', 'glideTo', 'triggerPulse', 'togglePlay',
-    'flyTo', 'setDpr', 'setDensity', 'applyPhotonBudget', 'setAmbient', 'markLinkLost', 'applyLive']) {
+    'flyTo', 'setDpr', 'setDensity', 'applyPhotonBudget', 'setAmbientFps', 'setAmbientSpeed', 'setLightsOn', 'setLightsGain', 'lightsStart', 'markLinkLost', 'applyLive']) {
     assert.match(fnBody(m, name), /requestRender\(\)/, `${name}() changes the scene and must call requestRender()`);
   }
   // ... and the ones that are not plain functions
@@ -1294,10 +2403,15 @@ test('render loop: visibility, blur and focus handlers; auto-orbit is opt-in', (
   assert.match(m, /window\.toggleAutoOrbit = \(\) => \{\s*state\.autoOrbit = !state\.autoOrbit;[^\n]*\n[^\n]*\n\s*try \{ window\.localStorage\.setItem\(AUTO_ORBIT_KEY, state\.autoOrbit \? 'on' : 'off'\); \}/);
   assert.equal((m.match(/AUTO_ORBIT_KEY/g) || []).length, 3, 'defined, read once, written once (never by camStop or reduced motion)');
   assert.match(html, /id="btn-orbit"[^>]*aria-pressed="false"[^>]*>⟳ Auto-Orbit: OFF</);
-  assert.match(html, /<button class="amb-btn active" data-ambient="off" aria-pressed="true"/);
-  assert.match(html, /<button class="amb-btn" data-ambient="low" aria-pressed="false"/);
+  // the ambient sliders: Off and normal speed in the markup, six labelled stops, no Off / Low buttons left
+  assert.match(html, /<input type="range" id="rng-amb-fps" min="0" max="5" value="0" step="1" aria-label="[^"]+" aria-valuetext="Off" \/>/);
+  assert.match(html, /<input type="range" id="rng-amb-speed" min="0\.25" max="3" value="1" step="0\.25" aria-label="[^"]+" aria-valuetext="1×" \/>/);
+  assert.deepEqual([...html.slice(html.indexOf('id="amb-fps-ticks"'), html.indexOf('</div>', html.indexOf('id="amb-fps-ticks"'))).matchAll(/<span[^>]*>([^<]+)<\/span>/g)].map((x) => x[1]),
+    ['Off', '6', '12', '24', '30', '60']);
+  assert.doesNotMatch(html, /amb-btn|data-ambient/);
   // ambient time is animation time, and reduced motion pins it to 0
-  assert.match(m, /if \(motion\) loop\.ambientT \+= dt;\s*const now = loop\.ambientT;\s*shared\.uTime\.value = motion \? now : 0;/);
+  assert.match(m, /const ambientStep = \(dt\) => \(state\.reduceMotion \? 0 : dt \* loop\.ambientSpeed\);/);
+  assert.match(m, /loop\.ambientT \+= adt;\s*const now = loop\.ambientT;\s*shared\.uTime\.value = motion \? now : 0;/);
   assert.match(m, /controls\.update\(dt\);\s*if \(controls\.autoRotate\) loop\.again = againBeforeControls;/);
 });
 
@@ -1338,13 +2452,13 @@ test('render readout: never stale after hide and show, or after a quality or den
   assert.ok(L.idle());
   assert.equal(L.env.readout.textContent, 'idle · 2.00× · 60%');
   // ... and at the low rate, where the loop state does not change either
-  L = loadLoop({ stored: 'low' });
+  L = loadLoop({ stored: '24' });
   L.t.requestRender(); L.frame();
-  assert.equal(L.env.readout.textContent, `≤${L.t.AMBIENT_FPS} fps · 1.00× · 35%`);
+  assert.equal(L.env.readout.textContent, '≤24 fps · 1.00× · 35%');
   L.timer(); L.frame();
   L.t.state.density = 0.15;
   L.timer(); L.frame();
-  assert.equal(L.env.readout.textContent, `≤${L.t.AMBIENT_FPS} fps · 1.00× · 15%`);
+  assert.equal(L.env.readout.textContent, '≤24 fps · 1.00× · 15%');
 });
 
 test('render readout: "— fps" until a second is measured, then the last measured fps while the run lasts', () => {
@@ -1383,8 +2497,8 @@ test('render readout: playback or Auto-Orbit paused by an unfocused window says 
     L.fire('window', 'focus');
     L.frame(); L.frame();
     assert.match(L.env.readout.textContent, /^— fps/);
-    // with Low they keep going, so there is nothing to wait for
-    L.t.setAmbient('low');
+    // with a frame rate they keep going, so there is nothing to wait for
+    L.t.setAmbientFps(12);
     L.fire('window', 'blur');
     L.frame();
     assert.match(L.env.readout.textContent, /^≤12 fps/);

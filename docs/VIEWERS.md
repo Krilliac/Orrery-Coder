@@ -753,6 +753,10 @@ window like the Architecture overlay and its tab row scrolls sideways. If the pr
 (`open(tab)`, `close()`, `current()`, `markers()`, `markerScreen(i)`, `optReady()`, `rope`) is an automation
 hook, unused by the page.
 
+A snapshot with no overlay document answers 404 on `/api/overlays/snapshot/<id>`. The page asks again
+after 2 s, 4 s, 8 s, 16 s and 30 s, then stops (six tries); a failed try draws nothing. *Rescan* and a
+reloaded snapshot index start the count again.
+
 ### 2.12 Rendering on demand, idle and ambient motion
 
 The scene is drawn **only while something changes**. The page shares its GPU with the training job
@@ -762,50 +766,207 @@ it draws no frames, and *Render Quality* reads `idle`.
 | Situation | Frames |
 |---|---|
 | New data (a snapshot, a live poll that changes the scene), a selection, lens, toggle, slider, resize, an overlay or prompt-mode change | one frame, plus as many as the motion it starts needs |
-| Motion that ends by itself: camera travel, timeline glide, the sync wave, orbit damping after a drag or wheel, hover and selection emphasis | every display frame until it ends |
+| Motion that ends by itself: camera travel, timeline glide, the sync wave, orbit damping after a drag or wheel, hover and selection emphasis, a change light (§2.13) | every display frame until it ends (in an unfocused window: at the ambient frame rate, 12 frames per second at least) |
 | Motion the user started: *Morph* playback, *Auto-Orbit* | every display frame while the window is focused |
-| Nothing above (idle), or the window is not focused | the **Ambient motion** setting: *Off* (default) = none; *Low* = about 12 frames per second |
+| Nothing above (idle), or the window is not focused | the **Ambient frame rate** setting: *Off* (default) = none; *6*, *12*, *24*, *30* = that many frames per second; *60* = every display frame |
 | Tab hidden | none; one frame when it is shown again |
 
 **Ambient motion** is the shader pulses on the neuron field and spine, the photons, and the rotating
 heart and crown. It advances on every frame that is drawn for another reason and holds still
-otherwise, so a view left alone is a still picture of the current data. *Render Quality → Ambient
-motion → Low* keeps it moving at about 12 frames per second while idle, and keeps *Morph* and
-*Auto-Orbit* going at that rate in an unfocused window. With *Off*, both wait in an unfocused window
-and resume when it is focused. The choice is stored in the browser (`localStorage`,
-`orrery.neuralMap.ambientMotion`). Motion that ends by itself still finishes in an unfocused window,
-at the low rate. Using the pointer or keyboard on the page counts as focus for 1.5 s, so a wheel-zoom
-on an unfocused window is smooth. Typing in a text field (the prompt box) and turning the wheel over a
-panel do not count and draw nothing: neither changes the scene.
+otherwise, so a view left alone is a still picture of the current data. Two sliders under *Render
+Quality* change that:
+
+| Slider | Values | Default | `localStorage` key | Stored as |
+|---|---|---|---|---|
+| **Ambient frame rate** | *Off*, 6, 12, 24, 30, 60 fps | *Off* | `orrery.neuralMap.ambientMotion` | `off`, `6`, `12`, `24`, `30`, `60` |
+| **Ambient speed** | 0.25× to 3× in steps of 0.25 | 1× | `orrery.neuralMap.ambientSpeed` | the number, e.g. `1.5` |
+
+*Ambient frame rate* is how many frames per second are drawn while nothing changes, and in an
+unfocused window. Any value other than *Off* keeps the ambient motion moving while idle, keeps
+*Morph* and *Auto-Orbit* going at that rate in an unfocused window, and **draws frames continuously
+for as long as the tab is visible**: GPU time taken from training, more of it at a higher rate. With
+*Off*, nothing is drawn while idle, and *Morph* and *Auto-Orbit* wait in an unfocused window and
+resume when it is focused.
+
+- *6*, *12*, *24* and *30* are paced by one timer, followed by one animation frame. The ticks keep to
+  an even timeline, so a rate that does not divide the display rate (24 on a 60 Hz display) averages
+  out to the chosen rate and never exceeds it. On a display slower than the chosen rate the display
+  rate is the limit.
+- *60* means the display rate: every animation frame, with no timer. On a 144 Hz display that is 144
+  frames per second. It is the same in an unfocused window; a window the browser throttles or stops
+  (covered, minimised) draws as often as the browser allows.
+- An earlier version of the page stored `low` for its *Low* button. That value is read as 12 fps and
+  rewritten as `12`. Any other unknown value is read as *Off*.
+
+*Ambient speed* is how fast the ambient motion moves, and nothing else: it does not change how many
+frames are drawn, so with *Ambient frame rate* *Off* the motion still advances only on frames drawn
+for another reason. It scales the clock the pulses, photons and rotations run on, so moving the
+slider changes their pace without a jump. The pulse and photon speed also follows the training
+throughput from `/api/live` (0.5× to 2.6×, 1× at 18,000 tokens per second or with no reading); the
+slider multiplies on top of that. It also sets the pace of the photons on the tied embedding strands
+and of the beat of the selection halo, which run on the same clock. *Morph* playback, *Auto-Orbit*,
+camera travel, the sync wave and the lights of *Light Up Changes* (§2.13) keep their own speed.
+
+Motion that ends by itself still finishes in an unfocused window, at the ambient frame rate and at
+12 frames per second at least. Using the pointer or keyboard on the page counts as focus for 1.5 s,
+so a wheel-zoom on an unfocused window is smooth. Typing in a text field (the prompt box) and turning
+the wheel over a panel do not count and draw nothing: neither changes the scene.
 
 *Auto-Orbit* is **off by default**: it draws every frame for as long as it is on. Turning it on or off
 with the button is remembered in the browser (`localStorage`, `orrery.neuralMap.autoOrbit`); reduced
 motion and the automation hook switch it off without changing what is remembered. The live
 orb in the top bar changes size once for each answered `/api/live` poll (every 2.5 s) and holds still
 when the link is lost.
-`prefers-reduced-motion` still means no motion: no ambient motion (also with *Low*), no easing, no
-orbit.
+`prefers-reduced-motion` still means no motion: no ambient motion at any frame rate or speed, no
+easing, no orbit.
 
 *Auto* quality measures the frame rate only over a full second of consecutive display-rate frames
-while the page is in use. Idle gaps, low-rate frames and single frames are not read as a slow GPU and
-do not lower the resolution.
+while the page is in use. Idle gaps, timer-paced frames and single frames are not read as a slow GPU
+and do not lower the resolution. Neither is a second of display-rate frames (*Ambient frame rate*
+*60*) during which the window was unfocused: its rate is shown, and not used.
 
 The *Render Quality* readout is `state · resolution × · neuron density %`, rewritten after every
 frame. The states:
 
 | Readout | Meaning |
 |---|---|
-| `N fps` | the last full second of consecutive display-rate frames, kept until the next one or until drawing stops |
+| `N fps` | the last full second of consecutive display-rate frames, kept until the next one or until drawing stops. With *Ambient frame rate* *60* this is also the idle and unfocused state |
 | `— fps` | drawing at the display rate, no full second measured yet (also the text before the first frame) |
-| `≤12 fps` | the low rate: *Ambient motion* is *Low*, or motion that ends by itself is finishing in an unfocused window |
-| `waiting for focus` | *Morph* playback or *Auto-Orbit* is on, the window is not focused and *Ambient motion* is *Off*: no frames until the window is focused (the *Pause* and *Auto-Orbit: ON* buttons keep their state) |
-| `idle` | nothing is moving: no frames |
+| `≤N fps` | a timer-paced rate, `N` = 6, 12, 24 or 30: the *Ambient frame rate* while idle or unfocused, motion that ends by itself finishing in an unfocused window (`≤12 fps` with *Off* or *6*), or a step pulse of *Light Up Changes* (`≤30 fps`, §2.13) |
+| `waiting for focus` | *Morph* playback or *Auto-Orbit* is on, the window is not focused and *Ambient frame rate* is *Off*: no frames until the window is focused (the *Pause* and *Auto-Orbit: ON* buttons keep their state) |
+| `idle` | nothing is moving: no frames (also while a still change light is held, §2.13) |
 | `paused` | the tab is hidden |
 
 For add-on code: `requestRender()` (also `host.requestRender` for `overlays.mjs` and `prompt_mode.js`)
 must follow every change to what the scene shows; a change without it is not drawn until the next
 frame something else asks for. Prompt mode has no frame loop: the page calls its `host.onFrame` once
 per drawn frame.
+
+### 2.13 Light Up Changes
+
+*Anatomy Visibility → Light Up Changes* (on by default) lights the circuits when training changes the
+model. There are two sources, and the legend under the toggles names the source of each colour.
+**None of the lights is an activation**: nothing here shows which circuits a prompt uses (that is
+prompt mode, §2.10).
+
+| Light | When | What is lit | Measured from |
+|---|---|---|---|
+| **Flash** (1.4 s) | the timeline moves to a newer snapshot: a scrub, a glide, *Morph* playback, or a new snapshot from the watcher that the playhead follows | circuits that **entered** the retained top set: a warm white light travelling from the source head to the target, brightest for the highest score. Circuits whose score **rose**: a glow in one fixed orange-red (`#ff6b4a`), scaled by the rise; a rise under a tenth of the largest one is left out. Circuits that **fell or left** the set: a short, dim, cool blue glow. The heads at both ends light with their circuit | weights: the retained circuits of the snapshot against the snapshot before it on the timeline, the same deltas as the *Growing Circuits* view (§2.5) |
+| **Step pulse** (0.6 s, 30 frames per second) | an answered `/api/live` poll reports a higher `step` than the previous answered poll | a pale light running through the circuits on screen, from the lowest storey up. Brightness 0.3 to 1: the larger of grad norm ÷ 1.5 and the change in train loss ÷ 0.1 since the previous poll | telemetry: `step`, `grad_norm`, `loss` |
+| **Sync pulse** (1.2 s) | a poll reports a DiLoCo sync (`diloco_version` rose) or, in HF-cloud mode, a saved checkpoint: the same events as the wave | the step pulse at 1.5 times the brightness. If the timeline shows the latest snapshot, the 16 circuits that entered its retained set and the 16 that rose most are brighter still | telemetry for the event; weights for which circuits stand out |
+
+A flash compares a snapshot with the one directly before it, also when the playhead jumped over
+several. Moving to an older snapshot, the first snapshot shown, and a snapshot with no earlier one
+(`circuit_delta_basis` `none`) light nothing. Moving the playhead to any other snapshot ends the
+light that was running, so the changes of a newer snapshot never glow over an older one.
+
+Which circuits can light:
+
+- A **flash** uses every retained circuit of the snapshot that lies inside the *Layer Window*, or
+  that belongs to the selection. It does **not** follow the *Circuit Top-% Cutoff*: a circuit that
+  entered, rose or fell is lit whether or not the cutoff draws it.
+- A **step pulse** and a **sync pulse** run along the circuits that are on screen, so the cutoff,
+  the window, the selection and *Growing Circuits Only* all limit them. The extra circuits a sync
+  picks out follow the flash rule.
+- With *Inter-Layer Circuits* off there are no lights.
+
+One light runs at a time: a flash replaces a pulse, a sync pulse replaces a step pulse, and a step
+pulse never starts while any light is running. At most 128 circuits are lit, the brightest first.
+A score that **rose** is always the same orange-red, whatever the kind of circuit, so it cannot be
+confused with the warm white of a circuit that entered. The *⚡ Pulse* button replays the wave only.
+
+If the link is lost, nothing pulses: a pulse needs an answered poll, a running pulse goes out, and
+the first answered poll afterwards is a new baseline and not a step. A flash is measured from
+snapshots and does not depend on the link.
+
+**Cost.** Every light ends by itself, after the same time at every *Ambient speed*. A flash and a
+sync pulse are motion that ends by itself (§2.12): every display frame in a focused window, then the
+page is `idle` again. A step pulse with nothing else moving is drawn by a timer at 30 frames per
+second (readout `≤30 fps`), about 18 frames, so a fast display does not multiply its cost; if
+something else is moving it is drawn on those frames. With training running and the window in use,
+a step pulse on each 2.5 s poll means the page draws for about a quarter of the time instead of not
+at all; switch the toggle off to get that back. *Auto* quality never measures a step pulse
+(timer-paced frames are not measured); a 1.4 s flash can fill a measured second, and that second is
+a real run of display-rate frames. On a renderer below 20 frames per second a light takes longer
+than its nominal time, because one frame advances it by 0.05 s at most; the number of frames stays
+bounded. The buffers are allocated once and written only when a light starts; while it runs, one
+shader uniform moves it.
+
+| Situation | Flash | Step pulse | Sync pulse |
+|---|---|---|---|
+| Focused window, or the pointer or keyboard used in the last 1.5 s | moves, every display frame | moves, 30 frames per second | moves, every display frame |
+| Unfocused window, *Ambient frame rate* 6 to 60 | moves at that rate (12 fps at least) | moves | moves |
+| Unfocused window, *Ambient frame rate* *Off* | still | not shown | still |
+| `prefers-reduced-motion` | still | not shown | still |
+| Tab hidden, or the toggle off | not shown | not shown | not shown |
+
+A **still** light is one highlight with no travel: one frame draws it, a single timer takes it down
+1.6 s later with one more frame, and no frame is drawn in between (the readout says `idle`).
+
+*Ambient speed* (§2.12) does not change the lights. *Density & Filters → Change Light Intensity*
+(0.25× to 2×) scales their brightness only. Both settings are stored in the browser:
+
+| Setting | `localStorage` key | Stored as |
+|---|---|---|
+| *Light Up Changes* | `orrery.neuralMap.lightChanges` | `on`, `off` (anything else: on) |
+| *Change Light Intensity* | `orrery.neuralMap.lightIntensity` | the number, e.g. `1.5` |
+
+### 2.14 Brain ↔ Model
+
+The *🧠 Brain ↔ Model* button in the top bar opens a table that sets parts of a brain beside parts of this
+model. It compares mechanisms. Nothing in it measures thoughts or feelings. The full comparison, with the
+reasons behind each rating, is in [BRAIN.md](BRAIN.md); the panel keeps to one line a side.
+
+Each row has a brain side, a model side, a fit badge and, where the page has one, this model's own value:
+
+| Badge | Meaning |
+|---|---|
+| partial fit | the same role, but the mechanism differs in ways that matter |
+| loose fit | a shared word or a shared idea, little else |
+
+No row is rated a close fit. The ratings are the ones in [BRAIN.md](BRAIN.md), and a test pins them row by
+row: connection strength, signal propagation, learning, what learning leaves behind, internal state, scale,
+memory, excitation and inhibition, and unused capacity are partial; information carrier, physical
+substrate, energy, neuromodulation and development are loose. The memory row merges BRAIN.md's long-term
+memory (partial) and working memory (loose).
+
+| Row | *Here, now* shows | Source | *Show me* |
+|---|---|---|---|
+| Information carrier | hidden size | model config in the snapshot | |
+| Connection strength | weight norms of the selected head or storey | measured from weights | *Energy* lens, circuits on |
+| Signal propagation | number of layers | model config in the snapshot | opens prompt mode (§2.10) |
+| Learning | step, loss and phase | telemetry (`/api/live`) | puts the focus on the top-bar readout |
+| What learning leaves behind | the snapshot's mean ΔW and what it is measured against | measured from weights | *Plasticity* lens, and replays the change light (§2.13) |
+| Internal state | whether prompt mode has a run loaded | activations for one prompt | opens prompt mode |
+| Physical substrate | GPU name and load | telemetry | |
+| Scale | parameter count and MLP units | model config in the snapshot | |
+| Energy | GPU power draw | telemetry | |
+| Memory | training context window | run configuration (§2.11) | |
+| Excitation and inhibition | no live value | | |
+| Neuromodulation | learning-rate multiplier | telemetry | |
+| Development | schedule phase | telemetry | |
+| Unused capacity | never-seen and weak token counts | under-trained scan (§2.11) | opens *Training signals → Under-trained tokens* |
+
+A value the page does not have is shown as “—”: before the first poll, while the link is lost, on the
+first snapshot (no ΔW), with nothing selected, or when prompt mode or the overlays did not load. Nothing is
+estimated. During cloud training the substrate row names the cloud GPU and the energy row stays “—”,
+because the cloud job does not report power and the local card is not the one training.
+
+The brain figures (about 86 billion neurons, about 10<sup>14</sup> to 10<sup>15</sup> synapses, about 20 W) are fixed text;
+their sources are in [BRAIN.md](BRAIN.md). In the page that file is named as a path, not linked: the page
+loads nothing from another origin.
+
+**Keyboard.** The panel is a modal dialog like *Architecture*: focus moves into it, Tab stays inside, Esc or
+*Close* closes it and focus returns to the button. Opening one of the two dialogs closes the other. The
+badges say their fit in words.
+
+**Cost.** The panel's own code is DOM work and asks for no frame. Values update on the existing live poll
+while the panel is open, with no timer of its own, and a poll draws nothing. Opening, closing and
+*Show me* cost at most one frame per click: the page draws one frame for any click or key press outside a
+text field (§2.12), and a *Show me* that changes the scene shares that frame. The change-light replay then
+runs its usual bounded burst (§2.13), or a held highlight under reduced motion. When nothing lights, a
+toast gives the reason: *Light Up Changes* is off, *Inter-Layer Circuits* are hidden, the snapshot has no
+earlier one loaded to compare with, or no circuit in the layer window or selection changed enough.
 
 ---
 
