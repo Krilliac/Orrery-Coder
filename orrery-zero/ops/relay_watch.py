@@ -12,7 +12,9 @@ Cloud events: STAGE change, new EVAL, STALE poller (status not refreshed), STALL
 while RUNNING), LOSS anomaly (NaN/inf or above a ceiling), BUDGET over cap, new CHAIN entries,
 LOG error lines. Local events (prefixed ``LOCAL``): RUN_START, EVAL, milestone SAVE, ABORT, LOSS
 or grad-norm anomaly, STALL (no train event for ``--stall-min`` after the run was seen training),
-LOG error lines. Silence means nothing changed, so ``--heartbeat-min`` can add a status line.
+LOG error lines, WORKER ABSENT / BACK (DiLoCo remote worker missing from consecutive
+``diloco_sync`` rounds, ``--absent-rounds``, default 2; silent for runs with no ``diloco_sync``).
+Silence means nothing changed, so ``--heartbeat-min`` can add a status line.
 
 Usage (e.g. as a Claude Code Monitor command, or in a terminal)::
 
@@ -40,6 +42,8 @@ ERROR_RE = re.compile(
     r"Traceback|\bError\b|error:|out of memory|\bOOM\b|\bnan\b|\binf\b|Killed|FAILED|Exception",
     re.IGNORECASE,
 )
+
+WORKER_ABSENT_ROUNDS = 2  # consecutive diloco_sync rounds without remote tokens before WORKER ABSENT fires
 
 
 @dataclass
@@ -197,6 +201,9 @@ class LocalState:
     last: dict[str, Any] = field(default_factory=dict)
     stall_warned: bool = False
     loss_warned: bool = False
+    main_only_rounds: int = 0  # consecutive diloco_sync rounds with remote_tokens 0/missing
+    absent_since: tuple[Any, Any] | None = None  # (step, time_utc) of the first main-only round of the streak
+    worker_absent: bool = False  # WORKER ABSENT already reported and no return seen yet
 
 
 def local_summary(ls: LocalState) -> str:
@@ -209,7 +216,8 @@ def local_summary(ls: LocalState) -> str:
 
 
 def check_local_events(
-    lines: list[str], ls: LocalState, *, now_s: float, stall_min: float, loss_ceiling: float
+    lines: list[str], ls: LocalState, *, now_s: float, stall_min: float, loss_ceiling: float,
+    absent_rounds: int = WORKER_ABSENT_ROUNDS,
 ) -> list[str]:
     """Turn new metrics.jsonl lines into events; also fire a one-shot STALL when training goes quiet."""
     ev: list[str] = []
@@ -236,6 +244,21 @@ def check_local_events(
             ev.append(f"LOCAL ABORT step={d.get('step')} reason={d.get('reason')} error={str(d.get('error'))[:200]}")
         elif kind == "run_start":
             ev.append(f"LOCAL RUN_START run={d.get('run_id')} resumed_from={d.get('resumed_from')}")
+        elif kind == "diloco_sync":
+            remote = d.get("remote_tokens")
+            if isinstance(remote, (int, float)) and not isinstance(remote, bool) and remote > 0:
+                if ls.worker_absent:
+                    ev.append(f"LOCAL WORKER BACK: step {d.get('step')} remote_tokens {remote}")
+                ls.main_only_rounds, ls.absent_since, ls.worker_absent = 0, None, False
+            else:
+                if ls.main_only_rounds == 0:
+                    ls.absent_since = (d.get("step"), d.get("time_utc"))
+                ls.main_only_rounds += 1
+                if ls.main_only_rounds >= absent_rounds and not ls.worker_absent:
+                    step, when = ls.absent_since or (None, None)
+                    ev.append(f"LOCAL WORKER ABSENT: last {ls.main_only_rounds} sync rounds main-only "
+                              f"(remote_tokens 0) since step {step} / time {when}")
+                    ls.worker_absent = True
     if ls.last_train_s is not None and not ls.stall_warned and now_s - ls.last_train_s >= stall_min * 60:
         ev.append(f"LOCAL STALL no train event for {(now_s - ls.last_train_s) / 60:.0f} min "
                   f"(last step={ls.last.get('step')})")
@@ -243,13 +266,15 @@ def check_local_events(
     return ev
 
 
-def poll_local(run_dir: Path, ls: LocalState, *, now_s: float, stall_min: float, loss_ceiling: float) -> list[str]:
+def poll_local(run_dir: Path, ls: LocalState, *, now_s: float, stall_min: float, loss_ceiling: float,
+               absent_rounds: int = WORKER_ABSENT_ROUNDS) -> list[str]:
     text, ls.metrics_pos = tail_new_text(run_dir / "metrics.jsonl", ls.metrics_pos)
     if text and not text.endswith("\n"):  # writer is mid-line: leave the partial line for the next poll
         partial = text.rsplit("\n", 1)[-1]
         text = text[: len(text) - len(partial)]
         ls.metrics_pos -= len(partial.encode("utf-8"))
-    ev = check_local_events(text.splitlines(), ls, now_s=now_s, stall_min=stall_min, loss_ceiling=loss_ceiling)
+    ev = check_local_events(text.splitlines(), ls, now_s=now_s, stall_min=stall_min, loss_ceiling=loss_ceiling,
+                            absent_rounds=absent_rounds)
     for log in sorted(run_dir.glob("coordinator*_live.log")) + sorted(run_dir.glob("worker*_live.log")):
         new, ls.log_pos[log.name] = tail_new_text(log, ls.log_pos.get(log.name, 0))
         ev += error_lines(new, f"LOCAL LOG {log.name}:")
@@ -286,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--stale-min", type=float, default=15.0, help="warn when status is older than this")
     p.add_argument("--stall-min", type=float, default=25.0, help="warn when tokens are flat this long while RUNNING")
     p.add_argument("--loss-ceiling", type=float, default=3.0)
+    p.add_argument("--absent-rounds", type=int, default=WORKER_ABSENT_ROUNDS,
+                   help="consecutive main-only diloco_sync rounds before LOCAL WORKER ABSENT")
     p.add_argument("--heartbeat-min", type=float, default=0.0, help="also print a status line this often (0 = off)")
     p.add_argument("--mode", choices=("auto", "cloud", "local", "both"), default="auto",
                    help="auto watches whichever of cloud_relay/cloud_status.json and metrics.jsonl exist")
@@ -345,7 +372,8 @@ def main(argv: list[str] | None = None) -> int:
             events += new_chain_lines(relay / "chain_log.jsonl", ws)
             events += new_log_errors(log, ws)
         if local:
-            events += poll_local(a.run_dir, ls, now_s=time.time(), stall_min=a.stall_min, loss_ceiling=a.loss_ceiling)
+            events += poll_local(a.run_dir, ls, now_s=time.time(), stall_min=a.stall_min, loss_ceiling=a.loss_ceiling,
+                                absent_rounds=a.absent_rounds)
         if a.heartbeat_min and time.time() - last_beat >= a.heartbeat_min * 60:
             events += [f"BEAT {line}" for line in status_lines()]
             last_beat = time.time()
