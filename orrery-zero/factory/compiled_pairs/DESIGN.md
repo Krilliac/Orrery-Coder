@@ -75,13 +75,17 @@ A unit is one source file that has to compile alone. Selection is static and run
   limits, float, errno, assert, ctype, string, stdlib, stdio, math, time, inttypes, setjmp, signal, plus `cstdio`-style wrappers).
   Rejected: `"local.h"`, computed includes, any path in an `<...>` include (`/`, `\`, `..`), any directive other than the
   plain preprocessing ones (`#include_next`, `#import`, `#embed`, ...), `__has_include`, `__has_include_next`, `__has_embed`,
-  `_Pragma`, `#pragma GCC dependency` / `include_alias`, inline `asm`, `.incbin`.
+  `_Pragma`, `#pragma GCC dependency` / `include_alias`, inline `asm`, `.incbin`. Strictest-simple rules on top, accepting the yield
+  cost: any C++ raw-string prefix (`R"`, `u8R"`, `uR"`, `UR"`, `LR"`), any backslash-newline inside a directive line (so multi-line
+  `#define` is rejected), and the directive allowlist is also run on the splice-joined unstripped text and on the unstripped text.
 * **Rust**: std/core/alloc only. The identifiers `include_str`, `include_bytes`, `include`, `env`, `option_env`, `asm`,
   `global_asm`, `concat_idents`, `compile_error`, `proc_macro` and `cfg_attr` are banned **anywhere in the text** (so a rename such as
   `use std::include_str as s`, a `macro_rules!` that passes the name through, and `std::env!` all fail; so does `std::env::args`,
   accepted as a yield cost). Attributes containing `feature`, `path`, `link`, `link_name`, `global_allocator` or `panic_handler`,
   every `mod name;` form (`pub`, `pub(crate)`, after an attribute), `extern crate`, `use` of any other crate, non-std `derive`
-  and `crate::` / `super::` paths are rejected.
+  and `crate::` / `super::` paths are rejected. Attributes are an **allowlist** (`derive inline cfg allow warn deny must_use repr test doc ...`;
+  crate-level `#![...]` only `allow warn deny forbid doc`), with `#` + comment before `[`, any `$` inside an attribute and the `:meta` macro
+  fragment rejected.
   The whole filter is applied again to **every mutant** before it is compiled.
 * **Header stubbing.** The prototype compiles with `-nostdinc -isystem stubs/`: declaration-only headers with LP64 types taken
   from the compiler's predefined macros (`__SIZE_TYPE__`, `__INT32_TYPE__`...). It makes the AArch64 cross target work with no
@@ -325,31 +329,31 @@ of 14 h on the VM, a fixed VM count of 1, `poweroff` on completion, the three bu
 batches so a stop loses at most one batch. Nothing here needs a GPU. Input: the C/C++/Rust rows only (read from the prefilter
 output or from the gate's family, then sampled), not the 56 GB prefilter.
 
-## 12. Prototype results (measured, SUPERSEDED: to be re-run)
+## 12. Prototype results (measured)
 
-**These numbers come from the first prototype run, which has since been found to be wrong in three ways: it ran under `unshare -rn`
-(not a filesystem boundary), it read held-out rows, and its documents contained host paths** (`/tmp/farm_...` and the account
-name appeared in `documents.jsonl` and `results.jsonl`). The scratch output was deleted. The code now has the fixes in sections 3, 6
-and 7.5, but **the prototype has not been re-run**: bwrap is not installed in WSL and installing it needs a system package that
-was not installed without approval. Treat the figures below as indicative of the compile matrix, noise stripping and token sizes
-only; the compile rates in particular were measured with the weaker filter and sandbox.
+Scratch only (`prototype.py --scratch <dir>`), never committed. Run under the bwrap sandbox (section 6), 2 workers, **train-side** rows
+(`split_ml_v4/gen-*/train/{c,rust}.jsonl`) with 5,966 held-out repositories excluded, permissive only, 13-gram decon against four
+suites (stand-in for the 24-suite freeze), exact dedup. No C++ unit was run (`--n-cpp 0`); the first, weaker run had C++ at 0 of 8
+because the stub tier has no libstdc++. Tooling: gcc 13.3, clang 18.1, rustc 1.94 nightly, all in WSL2 Ubuntu 24.04 with bubblewrap
+0.9.0 (installed by the owner). Only clang compiled for AArch64; no cross gcc or AArch64 Rust std is installed.
 
-Scratch only (`prototype.py --scratch <dir>`), never committed. First-run input: the held-out raw rows, permissive only,
-13-gram decon, exact dedup. Tooling: gcc 13.3, clang 18.1, rustc 1.94 nightly (2026-01-15), all inside WSL2 Ubuntu 24.04; no system
-package was installed. Locally the Windows host has gcc 16.1 (MinGW, x86-64 only), clang 22.1 and rustc 1.97 (windows-msvc only); none
-of them has an AArch64 sysroot or an AArch64 Rust std, which is why the farm ran in WSL.
-
-* Scanned 278 `.c`, 534 C++, 150 `.rs` rows; statically selected 11 C, 8 C++, 20 Rust (the target was 40 / 10 / 20).
-  Reasons for rejection are in `report.json`; the biggest: size, local `"x.h"` includes, `crate::`/`super::` paths.
-* Units with at least one successful variant: **C 7 of 11, C++ 0 of 8, Rust 12 of 20**. C++ failed entirely: no libstdc++ in the stub
-  tier (`vector`, `string`, `size_t` unqualified), which is the case for real sysroots.
-* Variant compile success: C 63 of 99 (21 of 33 per compiler and target), C++ 0 of 72, Rust 36 of 60; overall 99 of 231 (43 %).
-* Documents: **101**, of which 26 pair (13 source_to_asm, 13 asm_to_source) and 75 fix. 17 candidate pair documents were not emitted because not even
-  their first variant fit 4,096 tokens. Average **1,714 tokens** per document (pair source_to_asm 3,058, asm_to_source 1,360, fix 1,542).
-* Mutations: 14 kinds produced 83 candidates, 75 became fix documents; 7 compiled anyway on every compiler (4 `missing_semicolon`,
-  3 `missing_include`) and 1 produced more than 3 errors.
-* `blocked_hits` on the 101 final documents against the stand-in index: 0.
-* Noise stripping: -27.5 % of assembly lines.
+* Scanned 76,366 `.c` and 132,329 `.rs` rows; selected **40 C and 20 Rust** (the targets). Biggest rejections for Rust: size, sibling-module
+  paths, banned constructs, external crates; for C: local includes, size, unstubbed headers.
+* Units with at least one compiled variant: **C 26 of 40, Rust 16 of 20**.
+* Variant compile success: **276 of 420 (65.7 %)**: C 228 of 360 (gcc x86-64 78/120, clang x86-64 75/120, clang AArch64 75/120), Rust 48 of 60.
+  rustc started and compiled under the 4 GiB address-space cap.
+* Documents: **218** (43 `source_to_asm`, 30 `asm_to_source`, 145 fix). Average **1,548 tokens** per document (`tok32k_ml_v2`, literal
+  special-token counting): `source_to_asm` 2,500, `asm_to_source` 1,629, fix 1,248; none over 4,096 tokens.
+* Drops: 0 documents for a host path or secret, 1 for a 13-gram decon hit (a run of `.zero` assembly lines matched an eval n-gram), 12
+  identical-assembly variants, 14 fix documents over the token budget, 14 mutants with more than 3 errors, 10 mutants that
+  compiled anyway.
+* `blocked_hits` on the final documents: 0 (stand-in index). Case-insensitive counts of `/tmp/farm_`, `/home/`, `/mnt/` and the
+  runtime account name across `documents.jsonl` and `results.jsonl`: 0 in all eight.
+* Noise stripping: 128,988 raw assembly lines became 97,580 (-24 %).
+* Sandbox probes inside bwrap: `/etc/hostname`, `/mnt/c`, `/run/WSL`, `/home` absent; `cmd.exe` by absolute path and by name fail
+  with "No such file"; `/proc/sys/fs/binfmt_misc/WSLInterop` is not visible; writes to `/usr` and `/in` fail read-only; a unit
+  with `include_str!("/etc/hostname")` pushed straight to rustc inside the sandbox cannot read the file.
+* Not re-run since the third filter pass (section 3); that pass only rejects more units.
 
 ## 13. Risks
 
@@ -372,11 +376,9 @@ of them has an AArch64 sysroot or an AArch64 Rust std, which is why the farm ran
 
 ## 14. Not done and unverified
 
-* **bwrap is not installed in WSL (Ubuntu 24.04), so the bwrap sandbox has never run.** `sandbox_prefix` and `check_isolation` are
-  unit-tested with the process layer faked; whether bwrap works under this WSL kernel and AppArmor, whether rustc starts under a 4 GiB
-  address-space cap, and that `/proc/sys/fs/binfmt_misc/WSLInterop` is inert inside, are UNVERIFIED. Install `bubblewrap` (one apt
-  package) to proceed.
-* The prototype has not been re-run since the fixes; section 12 is from the earlier, weaker run.
+* bwrap 0.9.0 works as the unprivileged WSL user on this machine (probes in section 12). On a different host (Ubuntu 24.04 can
+  restrict unprivileged user namespaces through AppArmor) it must be checked again; `check_isolation` fails closed if it does not work.
+* No seccomp profile; the production container is not built.
 
 * No GCP VM was launched; every cost is arithmetic from the docs' $0.78/h price, which the docs mark UNVERIFIED.
 * Actual credit spent so far: not recorded in the repository (section 11).

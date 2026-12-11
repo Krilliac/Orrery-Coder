@@ -279,3 +279,37 @@ def test_rust_attribute_allowlist_rejects_everything_else(snippet):
 def test_rust_attribute_allowlist_accepts_common_attributes():
     ok = "#![allow(dead_code)]\n#[derive(Debug, Clone, PartialEq)]\n#[repr(C)]\nstruct S { a: u8 }\n#[inline]\n#[must_use]\nfn g() -> u8 { 1 }\n#[cfg(test)]\nmod t { #[test] fn x() {} }\n"
     assert U.rust_reject_reason(_rs(ok)) is None
+
+
+# ----------------------------------------------------------------------------- third pass: strictest simple rules
+
+
+@pytest.mark.parametrize("prefix", ["R", "u8R", "uR", "UR", "LR"])
+def test_c_raw_string_prefixes_are_rejected(prefix):
+    assert U.c_reject_reason(_c(f'const char *s = {prefix}"x(hello)x";\n'), "cpp") == "raw_string_literal"
+    assert U.c_reject_reason(_c('const char *s = "R is fine in text, as is FOOR";\n')) is None
+
+
+@pytest.mark.parametrize("snippet", [
+    '#\\\\\ninclude "x.h"', '%:\\\\  \ninclude "x.h"', '#define BIG(a) \\\\\n    ((a) + 1)', '#  \\\\\t\ninclude <stdio.h>',
+    '#if 1 && \\\\\n 1\n#endif',
+])
+def test_c_backslash_newline_in_a_directive_is_rejected(snippet):
+    assert U.c_reject_reason(_c(snippet + "\n")) is not None
+
+
+def test_c_backslash_newline_outside_directives_is_still_fine():
+    assert U.c_reject_reason(_c('const char *s = "ab\\\\\ncd";\nint x = 1 + \\\\\n 2;\n')) is None
+
+
+def test_c_allowlist_also_runs_on_the_splice_joined_text():
+    assert U.c_reject_reason(_c('int x;\n/* \\\\\n*/ # embed "/etc/passwd"\n')) is not None
+
+
+@pytest.mark.parametrize("snippet", [
+    "#/* c */[derive(Debug)]\nstruct S;", "#// c\n[derive(Debug)]\nstruct S;", "#![/* x */allow(dead_code)]", "#!/* x */[allow(dead_code)]",
+    "macro_rules! m { ($a:meta) => { #[$a] struct S; } }", "macro_rules! m { ($a:ident) => { #[$a] struct S; } }",
+    "#[derive(Debug)] #[doc = $x]\nstruct S;",
+])
+def test_rust_attribute_obfuscation_and_macro_indirection_rejected(snippet):
+    assert U.rust_reject_reason(_rs(snippet + "\n")) is not None

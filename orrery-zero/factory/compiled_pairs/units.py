@@ -24,6 +24,11 @@ _ALLOWED_DIRECTIVES = frozenset({"include", "define", "undef", "if", "ifdef", "i
                                  "warning", "line"})
 
 
+# Strictest-simple rules (yield is not a goal here): no C++ raw string literals at all, and no line continuation inside a directive.
+_RAW_STRING = re.compile(r'(?<![A-Za-z0-9_])(?:u8|u|U|L)?R"')
+_DIRECTIVE_SPLICE = re.compile(r"^" + _WS + r"*(?:#|%:)[^\n]*\\[ \t\f\v]*\n", re.M)
+
+
 def normalize_newlines(text: str) -> str:
     """CR and CRLF become LF, so a lone CR cannot hide a directive from one reader and show it to another."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
@@ -99,9 +104,18 @@ def c_reject_reason(text: str, lang: str = "c") -> Optional[str]:
     text = normalize_newlines(text)
     if _C_BANNED.search(text):
         return "asm_or_embed"  # also on the raw text: a ban word hidden by an odd splice still shows here or below
+    if _RAW_STRING.search(text):
+        return "raw_string_literal"
+    if _DIRECTIVE_SPLICE.search(text):
+        return "directive_line_continuation"
     # Defence in depth against a lexing mismatch with the compiler (C++ digit separators 1'000, raw strings R"x(...)x" can
     # desync the comment/string stripper below): every `#` / `%:` line of the UNSTRIPPED text must be an allowlisted directive.
     for m in _INCLUDE.finditer(text):
+        bad = _directive_kind_problem(m.group(1), m.group(2))
+        if bad:
+            return bad
+    spliced = _SPLICE.sub("", text)  # the allowlist again on the splice-joined, still unstripped text
+    for m in _INCLUDE.finditer(spliced):
         bad = _directive_kind_problem(m.group(1), m.group(2))
         if bad:
             return bad
@@ -137,6 +151,9 @@ _RS_BANNED_ATTR = re.compile(r"#\s*!?\s*\[[^\]]*\b(feature|path|link|link_name|g
 # Attribute allowlist: only attributes that cannot load a file, run code or change linking. Everything else is rejected;
 # crate-level `#![...]` is restricted further.
 _RS_ATTR = re.compile(r"#\s*(!?)\s*\[\s*(?:unsafe\s*\(\s*)?([A-Za-z_][\w]*(?:::[A-Za-z_]\w*)*)")
+_RS_ATTR_COMMENT = re.compile(r"#\s*!?\s*(?:\[\s*)?(?://|/\*)")
+_RS_ATTR_DOLLAR = re.compile(r"#\s*!?\s*\[[^\]]*\$", re.S)
+_RS_META_FRAGMENT = re.compile(r":\s*meta\b")
 _RS_ATTRS_OK = frozenset({"derive", "inline", "cfg", "allow", "warn", "deny", "forbid", "expect", "must_use", "repr", "test", "doc",
                           "non_exhaustive", "no_mangle", "cold", "track_caller", "deprecated", "automatically_derived",
                           "rustfmt::skip", "clippy::all", "ignore", "should_panic", "default", "derive_const"})
@@ -162,6 +179,10 @@ def rust_reject_reason(text: str) -> Optional[str]:
         return "binary"
     if _RS_BANNED_IDENT.search(text) or _RS_BANNED_ATTR.search(text) or _RS_MOD_FILE.search(text) or _RS_EXTERN_CRATE.search(text):
         return "banned_construct"
+    if _RS_ATTR_COMMENT.search(text):
+        return "attribute_obfuscation"  # `#` + comment + `[`: a reader that skips comments sees a different attribute
+    if _RS_ATTR_DOLLAR.search(text) or _RS_META_FRAGMENT.search(text):
+        return "attribute_macro_indirection"  # `$x` inside an attribute, or a `:meta` macro fragment, can build any attribute
     for m in _RS_ATTR.finditer(text):
         name = m.group(2)
         if name not in (_RS_CRATE_ATTRS_OK if m.group(1) else _RS_ATTRS_OK):
