@@ -248,7 +248,7 @@ def load_source(src: Path | str | Mapping[str, Any], *, revision: Optional[str] 
         raise SpecError(f"{name}: languages must be a list or 'canonical_minus_markdown'")
     unknown = langset - _ALLOWED_LANGS
     if unknown:
-        raise SpecError(f"{name}: languages outside the 25 canonical languages and the added ones ({", ".join(extra_langs.NEW_LANGS)}): {sorted(unknown)}")
+        raise SpecError(f"{name}: languages outside the 25 canonical languages and the added ones ({', '.join(extra_langs.NEW_LANGS)}): {sorted(unknown)}")
     date_policy = _parse_date_policy(name, raw.get("date_policy") or {})
     licence_allow = _parse_licence_allow(name, raw.get("licence_allow"))
     blocklist = _parse_blocklist(name, raw.get("decon_blocklist"), raw.get("decon_blocklist_file"))

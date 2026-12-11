@@ -471,7 +471,7 @@ def test_pathological_unclosed_quote_line_is_linear(lang):
     t0 = time.perf_counter()
     comment_spans(lang, line + "\n")
     comment_spans(lang, ("'" + "\\'") * 300_000 + "\n")
-    assert time.perf_counter() - t0 < 1.0
+    assert time.perf_counter() - t0 < 3.0  # linear is ~0.25 s per call; generous for a loaded machine (quadratic would take hours)
 
 
 def test_scan_comments_results_unchanged_by_the_memo():
