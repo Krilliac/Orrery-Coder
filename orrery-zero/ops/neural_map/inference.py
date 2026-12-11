@@ -109,7 +109,9 @@ COMPARE_MAX_CHECKPOINTS = 64
 COMPARE_MAX_ACCEPT = 16           # accepted strings of the "contains" rule
 COMPARE_MAX_ANSWER_CHARS = 512    # an expected answer, an accepted string or a typed probe target
 COMPARE_MAX_REGEX_CHARS = 200
-COMPARE_MAX_REGEX_REPEAT = 100    # largest number allowed in a counted repeat {n,m}
+COMPARE_MAX_REGEX_REPEAT = 100    # largest number allowed in one counted repeat {n,m}
+COMPARE_MAX_REGEX_REPEATS = 4     # counted repeats in one pattern
+COMPARE_MAX_REGEX_EXPANSION = 1000  # largest product of the counted repeats of one pattern (as if all were nested)
 COMPARE_REGEX_TIMEOUT_S = 1.0     # wall-clock limit of one regex search over one generated answer
 COMPARE_CACHE_ENTRIES = 256       # finished per-checkpoint results kept in memory (least recently used go first)
 MAX_TOKEN_ID = 2 ** 31 - 1
@@ -582,9 +584,9 @@ def first_top1(final_rank: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 # --------------------------------------------------------------------------------------------------------------
 # Compare checkpoints (pure: request -> spec, text -> verdict, model + ids -> probe)
 # --------------------------------------------------------------------------------------------------------------
-# Counted repeats {n}, {n,}, {,m}, {n,m}, and one applied to a group. Two fixed, linear standard-library patterns.
+# A counted repeat {n}, {n,}, {,m} or {n,m}, wherever it stands and with or without blanks: read from the raw pattern
+# text by one fixed, linear standard-library pattern. Nothing here depends on how the pattern is laid out.
 _COUNTED_REPEAT = re.compile(r"\{\s*(\d*)\s*(?:,\s*(\d*)\s*)?\}")
-_COUNTED_ON_GROUP = re.compile(r"\)\s*\{\s*\d*\s*(?:,\s*\d*\s*)?\}")
 
 
 def check_regex(pattern: Any) -> Any:
@@ -593,10 +595,23 @@ def check_regex(pattern: Any) -> Any:
     Choice made here: the third-party ``regex`` module with its ``timeout`` argument, not the standard library's
     ``re`` (which cannot be interrupted, so one pattern with catastrophic backtracking would hold the run lock for
     good). ``regex`` is a dependency of transformers, so it is present wherever a checkpoint can be loaded; without
-    it the rule is refused (501) and nothing falls back to ``re``. The timeout bounds matching. Compiling is
-    bounded separately, because ``regex`` expands counted repeats when it compiles (nested ``{999}`` runs out of
-    memory): the pattern is at most ``COMPARE_MAX_REGEX_CHARS`` characters, a counted repeat is at most
-    ``COMPARE_MAX_REGEX_REPEAT`` and may not be applied to a group, so the expansions cannot multiply.
+    it the rule is refused (501) and nothing falls back to ``re``. The timeout bounds matching.
+
+    Compiling is bounded separately and before ``regex`` sees the pattern, because ``regex`` expands counted
+    repeats when it compiles and nested ones multiply (three nested ``{999}`` run out of memory), on the HTTP
+    thread. The bound is deliberately cruder than the grammar, so that no layout of the pattern gets around it:
+
+    - at most ``COMPARE_MAX_REGEX_CHARS`` characters;
+    - no ``(?`` other than the plain non-capturing group ``(?:``. That refuses every inline flag (``(?x)`` verbose
+      mode, where a comment or a line break can stand between a group and its repeat; ``(?i)``, ``(?s:...)``),
+      named groups, lookarounds, comments ``(?#...)``, conditionals and recursion. It is a test on the text, so an
+      escaped ``\\(?`` or a ``(?`` inside a character class is refused too;
+    - at most ``COMPARE_MAX_REGEX_REPEATS`` counted repeats, each at most ``COMPARE_MAX_REGEX_REPEAT``, and the
+      product of all of them (the larger number of ``{n,m}``; ``{n,}`` counts as n) at most
+      ``COMPARE_MAX_REGEX_EXPANSION``. The product is taken over the whole pattern as if every repeat were nested
+      in every other, so it is an upper bound on the expansion whatever the nesting really is.
+
+    ``*``, ``+`` and ``?`` are not limited: they are not expanded.
     """
     if not isinstance(pattern, str) or not pattern:
         raise PromptError("pattern must be a non-empty string")
@@ -605,13 +620,27 @@ def check_regex(pattern: Any) -> Any:
     if _regex is None:
         raise PromptError("regex scoring needs the Python 'regex' package on the server (its matcher has a timeout; "
                           "the standard library's has none). Use 'exact' or 'contains'.", 501)
-    if _COUNTED_ON_GROUP.search(pattern):
-        raise PromptError("the regex applies a counted repeat {n} to a group; that is not accepted here "
-                          "(use * + ? on groups, {n} on single characters and classes)")
+    at = pattern.find("(?")
+    while at >= 0:
+        if pattern[at + 2: at + 3] != ":":
+            raise PromptError("the regex uses '(?': inline flags such as (?x) or (?i), named groups, lookarounds and "
+                              "comments are not accepted here; only the plain group (?:...) is")
+        at = pattern.find("(?", at + 2)
+    repeats = 0
+    product = 1
     for m in _COUNTED_REPEAT.finditer(pattern):
-        for num in m.groups():
-            if num and (len(num) > 4 or int(num) > COMPARE_MAX_REGEX_REPEAT):
-                raise PromptError(f"a counted repeat in the regex is larger than {COMPARE_MAX_REGEX_REPEAT}")
+        nums = [g for g in m.groups() if g]
+        if not nums:
+            continue                       # "{}" and "{,}" hold no number
+        if any(len(g) > 4 or int(g) > COMPARE_MAX_REGEX_REPEAT for g in nums):
+            raise PromptError(f"a counted repeat in the regex is larger than {COMPARE_MAX_REGEX_REPEAT}")
+        repeats += 1
+        product *= max(1, max(int(g) for g in nums))
+    if repeats > COMPARE_MAX_REGEX_REPEATS:
+        raise PromptError(f"the regex has {repeats} counted repeats; the limit is {COMPARE_MAX_REGEX_REPEATS}")
+    if product > COMPARE_MAX_REGEX_EXPANSION:
+        raise PromptError(f"the counted repeats of the regex multiply to {product}; the limit is "
+                          f"{COMPARE_MAX_REGEX_EXPANSION} (use * or + where the exact count does not matter)")
     try:
         return _regex.compile(pattern)
     except (_regex.error, MemoryError, RecursionError, OverflowError, ValueError) as exc:
@@ -790,12 +819,14 @@ def probe(model: torch.nn.Module, ids: torch.Tensor, target_id: int, *, top_k: i
     ``target_id`` as the token after it. The model must be in eval mode; it is not modified (hooks are removed).
 
     ``rank`` (0 = no token is more likely; ties share a rank) and ``p`` are read from the model's own output at
-    the last position, ``competitor`` is the most likely token other than the target, ``top`` the ``top_k`` most
-    likely tokens. ``streams`` is the logit lens of the last position for every residual stream (0 = entering
+    the last position, ``ties`` is the number of other tokens with exactly the target's probability, ``competitor``
+    is the most likely token other than the target, ``top`` the ``top_k`` most likely tokens. ``streams`` is the logit lens of the last position for every residual stream (0 = entering
     layer 0, s = after layer s-1), each with the target's rank and probability and that stream's top token.
     ``first_lead_stream`` is the first stream where the target ranks first, ``stable_lead_stream`` the first one
     from which it stays first to the end (None when it does not lead at the end, or never). ``passed`` is
-    ``rank == 0``. Same regime as ``trace`` (``packed_doc_mask=True`` with ``intra_doc_mask``).
+    ``rank == 0``. A stream whose lens is not finite (NaN or inf) has ``finite: False`` and no rank, probability or
+    top token: it never counts as leading (a NaN compares false with everything and would otherwise read as rank
+    0), and its index is listed in ``nonfinite_streams``. Same regime as ``trace`` (``packed_doc_mask=True`` with ``intra_doc_mask``).
 
     Cost: one forward pass plus one [V] softmax per stream; only the last position's residuals are kept.
     """
@@ -830,28 +861,33 @@ def probe(model: torch.nn.Module, ids: torch.Tensor, target_id: int, *, top_k: i
             h.remove()
     t1 = time.perf_counter()
 
-    def read(p: torch.Tensor) -> tuple[int, float, int, float]:
-        """Rank and probability of the target in p ([V] float32), and the most likely other token."""
+    def read(p: torch.Tensor) -> tuple[int, float, int, float, int]:
+        """Rank and probability of the target in p ([V] float32, finite), the most likely other token, and the
+        number of other tokens exactly as likely as the target."""
         pt = p[target_id]
         others = p.clone()
         others[target_id] = -1.0
         comp = int(others.argmax())
-        return int((p > pt).sum()), float(pt), comp, float(p[comp])
+        return int((p > pt).sum()), float(pt), comp, float(p[comp]), int((p == pt).sum()) - 1
 
     p_final = torch.softmax(out.logits[0, -1].float(), dim=-1)
     if not bool(torch.isfinite(p_final).all()):
         raise PromptError("the model produced non-finite logits", 500)
-    rank, p_t, comp, comp_p = read(p_final)
+    rank, p_t, comp, comp_p, ties = read(p_final)
     top = torch.topk(p_final, min(top_k, vocab))
     streams: list[dict[str, Any]] = []
     for s, r in enumerate(resid):
         if r is None:
             raise PromptError(f"residual stream {s} was not captured", 500)
-        p = torch.softmax(logit_lens(model, r.unsqueeze(0))[0], dim=-1)
-        rk, pt, c, cp = read(p)
-        streams.append({"stream": s, "after_layer": s - 1, "rank": rk, "p": pt, "top_id": int(p.argmax()),
-                        "top_p": float(p.max()), "competitor_id": c, "competitor_p": cp})
-    leads = [st["rank"] == 0 for st in streams]
+        p = torch.softmax(logit_lens(model, r.unsqueeze(0))[0].float(), dim=-1)
+        if not bool(torch.isfinite(p).all()):
+            streams.append({"stream": s, "after_layer": s - 1, "finite": False, "rank": None, "p": None, "ties": None,
+                            "top_id": None, "top_p": None, "competitor_id": None, "competitor_p": None})
+            continue
+        rk, pt, c, cp, tie = read(p)
+        streams.append({"stream": s, "after_layer": s - 1, "finite": True, "rank": rk, "p": pt, "ties": tie,
+                        "top_id": int(p.argmax()), "top_p": float(p.max()), "competitor_id": c, "competitor_p": cp})
+    leads = [st["finite"] and st["rank"] == 0 for st in streams]
     first_lead = next((i for i, lead in enumerate(leads) if lead), None)
     stable: int | None = None
     for i in range(len(leads) - 1, -1, -1):
@@ -859,12 +895,14 @@ def probe(model: torch.nn.Module, ids: torch.Tensor, target_id: int, *, top_k: i
             break
         stable = i
     return {
-        "target_id": target_id, "rank": rank, "p": p_t, "passed": rank == 0,
+        "target_id": target_id, "rank": rank, "p": p_t, "ties": ties, "passed": rank == 0,
         "competitor": {"id": comp, "p": comp_p},
         "top": [{"id": int(t), "p": float(v)} for t, v in zip(top.indices.tolist(), top.values.tolist())],
         "streams": streams, "first_lead_stream": first_lead, "stable_lead_stream": stable,
+        "nonfinite_streams": [st["stream"] for st in streams if not st["finite"]],
         # the last stream is the model's own output path; a different rank there means the two rounded differently
-        "lens_matches_output": streams[-1]["rank"] == rank,
+        # (None when that stream's lens is not finite: nothing to compare)
+        "lens_matches_output": streams[-1]["rank"] == rank if streams[-1]["finite"] else None,
         "seconds": {"forward": t1 - t0, "lens": time.perf_counter() - t1},
     }
 
@@ -995,6 +1033,7 @@ class PromptEngine:
                         "default_max_new_tokens": COMPARE_DEFAULT_NEW_TOKENS, "max_new_tokens": COMPARE_MAX_NEW_TOKENS,
                         "max_checkpoints": COMPARE_MAX_CHECKPOINTS, "max_accept": COMPARE_MAX_ACCEPT,
                         "max_answer_chars": COMPARE_MAX_ANSWER_CHARS, "max_regex_chars": COMPARE_MAX_REGEX_CHARS,
+                        "max_regex_repeat": COMPARE_MAX_REGEX_REPEAT, "max_regex_repeats": COMPARE_MAX_REGEX_REPEATS, "max_regex_expansion": COMPARE_MAX_REGEX_EXPANSION,
                         "regex_timeout_s": COMPARE_REGEX_TIMEOUT_S, "code_execution": False,
                     },
                 },
@@ -1465,7 +1504,14 @@ class PromptEngine:
             ids_full = list(tok.encode(spec.text, add_special_tokens=False).ids)
             if not ids_full:
                 raise PromptError("the prompt tokenised to nothing", 422)
-            ids, n_full = ids_full[:MAX_PROMPT_TOKENS], len(ids_full)
+            ids, n_full = ids_full, len(ids_full)
+            if n_full > MAX_PROMPT_TOKENS:
+                # /run cuts a long prompt and says so. Here the cut would remove the END of the prompt, so the probe
+                # would rate the target after a different token and a generated answer would continue different
+                # text: a verdict about another question. No verdict for this checkpoint.
+                raise PromptError(f"the prompt is {n_full} tokens for this checkpoint's tokenizer; the limit is "
+                                  f"{MAX_PROMPT_TOKENS}. It is not cut for a comparison (the cut would remove the end "
+                                  "of the prompt): shorten the prompt", 422)
         tok_s = time.perf_counter() - t_tok
 
         def tok_text(tid: int) -> str:
@@ -1488,13 +1534,17 @@ class PromptEngine:
                 **prompt,
                 # a typed target of several tokens is scored on its first token only, and the result says so
                 "target": {"id": target_id, "text": tok_text(target_id), "n_tokens": n_target, "first_token_only": n_target > 1},
-                "rank": pr["rank"], "p": _p6(pr["p"]),
+                "rank": pr["rank"], "p": _p6(pr["p"]), "ties": pr["ties"],
                 "competitor": {"id": pr["competitor"]["id"], "text": tok_text(pr["competitor"]["id"]), "p": _p6(pr["competitor"]["p"])},
                 "top": [{"id": a["id"], "text": tok_text(a["id"]), "p": _p6(a["p"]), "target": a["id"] == target_id} for a in pr["top"]],
-                "streams": [{"stream": st["stream"], "after_layer": st["after_layer"], "rank": st["rank"], "p": _p6(st["p"]),
-                             "top_id": st["top_id"], "top_text": tok_text(st["top_id"]), "top_p": _p6(st["top_p"])}
+                "streams": [{"stream": st["stream"], "after_layer": st["after_layer"], "finite": True, "rank": st["rank"],
+                             "p": _p6(st["p"]), "top_id": st["top_id"], "top_text": tok_text(st["top_id"]), "top_p": _p6(st["top_p"])}
+                            if st["finite"] else
+                            {"stream": st["stream"], "after_layer": st["after_layer"], "finite": False, "rank": None,
+                             "p": None, "top_id": None, "top_text": None, "top_p": None}
                             for st in pr["streams"]],
                 "first_lead_stream": pr["first_lead_stream"], "stable_lead_stream": pr["stable_lead_stream"],
+                "nonfinite_streams": pr["nonfinite_streams"],
                 "lens_matches_output": pr["lens_matches_output"],
             }
             passed, key = bool(pr["passed"]), "probe"

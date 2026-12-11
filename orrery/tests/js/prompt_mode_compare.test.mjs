@@ -24,7 +24,7 @@ test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 const probeBody = (rank, p) => ({
   prompt_tokens: 3, prompt_tokens_full: 3, truncated: false,
   target: { id: 9, text: '·a', n_tokens: 1, first_token_only: false },
-  rank, p, competitor: { id: 4, text: '·b', p: rank === 0 ? 0.2 : 0.6 },
+  rank, p, ties: 0, nonfinite_streams: [], competitor: { id: 4, text: '·b', p: rank === 0 ? 0.2 : 0.6 },
   top: [{ id: rank === 0 ? 9 : 4, text: rank === 0 ? '·a' : '·b', p: rank === 0 ? p : 0.6, target: rank === 0 }, { id: 7, text: 'x', p: 0.05, target: false }],
   streams: [{ stream: 0, after_layer: -1, rank: 5, p: 0.01, top_id: 1, top_text: 'q', top_p: 0.2 }],
   first_lead_stream: rank === 0 ? 1 : null, stable_lead_stream: rank === 0 ? 2 : null, lens_matches_output: true,
@@ -145,21 +145,48 @@ test('table rows: probe numbers, a greedy answer, an error', () => {
   assert.equal(pass.lead, 'L0, kept from L1');
   assert.equal(pass.word, 'PASS');
   assert.match(pass.timing, /^7\.6 s \(load 7\.1 s, forward 0\.40 s\), from the cache$/);
+  // timings and the cache are text of the row (sub), not a tooltip; a plain result has no notes
+  assert.equal(pass.sub, '7.6 s (load 7.1 s, forward 0.40 s), from the cache');
+  assert.deepEqual([fail.notes, pass.notes, fail.sub], [[], [], '7.6 s (load 7.1 s, forward 0.40 s)']);
   assert.deepEqual([err.verdict, err.word, err.detail, err.lead], ['error', 'no verdict', 'not enough free RAM to load it', '']);
+  // an error is shown whole, however long: it is the only reason the checkpoint has no verdict
+  const long = `the prompt is 600 tokens for this checkpoint's tokenizer; the limit is 512. It is not cut for a comparison (the cut would remove the end of the prompt): shorten the prompt`;
+  const longRow = P.compareRow(result('c', 'error', { error: long }), 2, s);
+  assert.deepEqual([longRow.detail, longRow.full, longRow.notes, longRow.sub], [long, '', [], '']);
   assert.deepEqual([running.word, skipped.word, P.compareRow(result('x', 'pending'), 9, s).word], ['running…', 'not run', 'waiting']);
   // generated answers: clipped in the cell, whole in the tooltip, and labelled greedy
   const g = P.compareRow(result('a', 'pending', { state: 'done', pass: true, generated: genBody('line one\nreturn a + b and more and more and more', 'return a + b'), timing: { ...TIMING, generate_s: 2, forward_s: undefined } }), 0, s);
   assert.equal(g.detail, '“line one⏎return a + b and mor…”');
-  assert.match(g.full, /^greedy, 11 tokens, stop: max_new_tokens; matched “return a \+ b”\nline one\nreturn a \+ b/);
+  assert.equal(g.full, 'line one\nreturn a + b and more and more and more');
+  assert.equal(g.sub, '11 tokens, stopped by max_new_tokens, matched “return a + b” · 7.6 s (load 7.1 s, generate 2.00 s)');
   assert.match(g.timing, /generate 2\.00 s/);
   assert.equal(P.compareRow(result('a', 'pending', { state: 'done', pass: false, generated: genBody('') }), 0, s).detail, '(no output)');
   // a typed target of several tokens, a truncated prefix and a lens that rounds differently are all said
   const odd = result('a', 'fail');
   Object.assign(odd.probe, { truncated: true, lens_matches_output: false, target: { id: 9, text: '·a', n_tokens: 3, first_token_only: true } });
-  const full = P.compareRow(odd, 0, s).full;
-  assert.match(full, /the typed target is 3 tokens and only its first is scored/);
-  assert.match(full, /truncated to the token window/);
-  assert.match(full, /disagree on the rank/);
+  Object.assign(odd.probe, { prompt_tokens: 512, prompt_tokens_full: 600 });
+  const oddRow = P.compareRow(odd, 0, s);
+  // ... as text of the row (notes), not in the tooltip
+  assert.deepEqual(oddRow.notes, [
+    'The typed target is 3 tokens here: only its first, “·a”, is scored.',
+    'The prefix was cut to 512 of 600 tokens.',
+    'The logit lens of the last layer and the model output disagree on the rank (rounding).',
+  ]);
+  assert.doesNotMatch(oddRow.full, /tokens|cut|disagree/);
+  const cutGen = P.compareRow(result('a', 'pending', { state: 'done', pass: false, generated: { ...genBody('x'), truncated: true, prompt_tokens: 512, prompt_tokens_full: 700 } }), 0, s);
+  assert.deepEqual(cutGen.notes, ['The prompt was cut to 512 of 700 tokens.']);
+  // a target that ties the most likely token passes by the rule, and the row says it is a tie
+  const tie = result('b', 'pass');
+  tie.probe.ties = 2;
+  const tieRow = P.compareRow(tie, 1, s);
+  assert.equal(tieRow.detail, 'rank 1 (tied) · p 70% · next “·b” 20%');
+  assert.deepEqual(tieRow.notes, ['Tied for first with 2 other tokens at exactly this probability: a pass by the rule (nothing is more likely), not a clear lead.']);
+  tie.probe.ties = 1;
+  assert.match(P.compareRow(tie, 1, s).notes[0], /^Tied for first with 1 other token at/);
+  // equal probability below first place is not "tied for the lead"
+  const low = result('a', 'fail');
+  low.probe.ties = 4;
+  assert.deepEqual([P.compareRow(low, 0, s).detail, P.compareRow(low, 0, s).notes], ['rank 4 · p 4.0% · top “·b” 60%', []]);
 });
 
 test('where the target takes the lead', () => {
@@ -169,6 +196,11 @@ test('where the target takes the lead', () => {
   assert.equal(P.leadText({ first_lead_stream: 2, stable_lead_stream: 9 }), 'L1, kept from L8');
   assert.equal(P.leadText({ first_lead_stream: 2, stable_lead_stream: null }), 'L1, lost by the output');
   assert.equal(P.leadText(null), '');
+  // streams whose lens was not finite are never a lead, and the cell says where the lens could not be read
+  assert.equal(P.leadText({ first_lead_stream: null, stable_lead_stream: null, nonfinite_streams: [0, 3] }), 'never (lens not finite at emb, L2)');
+  assert.equal(P.leadText({ first_lead_stream: 5, stable_lead_stream: 5, nonfinite_streams: [4] }), 'L4 (lens not finite at L3)');
+  assert.equal(P.leadText({ first_lead_stream: 2, stable_lead_stream: null, nonfinite_streams: [1, 2, 3, 4] }), 'L1, lost by the output (lens not finite at 4 streams)');
+  assert.equal(P.leadText({ first_lead_stream: 2, stable_lead_stream: 9, nonfinite_streams: [] }), 'L1, kept from L8');
 });
 
 test('the request is built from the form, or says what is missing', () => {
@@ -233,17 +265,35 @@ test('opening a result: what is run and which token is selected', () => {
   assert.match(P.compareOpenPlan(null).error, /No comparison/);
 });
 
-test('the progress line says what the server is doing', () => {
+test('the announced line holds only what changes with a checkpoint or the state; the rest is the tick text', () => {
   const job = { state: 'running', finished: 1, total: 5, cached: 0, elapsed_s: 9.4, cancel_requested: false, current: { index: 1, name: 'b', phase: 'load', generated: 0, max_new_tokens: 0 } };
-  assert.equal(P.compareProgressText(job), 'Comparing: 1 of 5 checkpoints done · b: loading the model · 9 s');
-  assert.equal(P.compareProgressText({ ...job, current: { ...job.current, phase: 'generate', generated: 7, max_new_tokens: 32 } }), 'Comparing: 1 of 5 checkpoints done · b: generating 7 of 32 tokens · 9 s');
-  assert.match(P.compareProgressText({ ...job, current: { ...job.current, phase: 'probe' }, cancel_requested: true }), /b: probing · 9 s · cancelling after this step$/);
+  assert.equal(P.compareProgressText(job), 'Comparing: 1 of 5 checkpoints done');
+  assert.equal(P.compareTickText(job), 'b: loading the model · 9 s');
+  // everything that moves between two reads of one checkpoint leaves the announced line alone
+  const moving = [
+    { ...job, elapsed_s: 10.2 }, { ...job, elapsed_s: 55 },
+    { ...job, current: { ...job.current, phase: 'tokenize' } }, { ...job, current: { ...job.current, phase: 'probe' } },
+    { ...job, current: { ...job.current, phase: 'generate', generated: 7, max_new_tokens: 32 } },
+    { ...job, current: { ...job.current, phase: 'generate', generated: 8, max_new_tokens: 32 } },
+    { ...job, current: { ...job.current, phase: 'score', generated: 32, max_new_tokens: 32 } }, { ...job, current: null },
+  ];
+  assert.deepEqual([...new Set(moving.map(P.compareProgressText))], ['Comparing: 1 of 5 checkpoints done']);
+  assert.deepEqual(moving.map(P.compareTickText), ['b: loading the model · 10 s', 'b: loading the model · 55 s', 'b: tokenising · 9 s', 'b: probing · 9 s',
+    'b: generating 7 of 32 tokens · 9 s', 'b: generating 8 of 32 tokens · 9 s', 'b: scoring · 9 s', '9 s']);
+  // a checkpoint finishing and a cancel being asked for do change it
+  assert.equal(P.compareProgressText({ ...job, finished: 2 }), 'Comparing: 2 of 5 checkpoints done');
+  assert.equal(P.compareProgressText({ ...job, cancel_requested: true }), 'Comparing: 1 of 5 checkpoints done · cancelling after this step');
   assert.equal(P.compareProgressText({ ...job, state: 'done', finished: 5, current: null, elapsed_s: 38 }), 'Compared 5 of 5 checkpoints · 38 s.');
   assert.equal(P.compareProgressText({ ...job, state: 'done', finished: 5, cached: 5, current: null, elapsed_s: 0 }), 'Compared 5 of 5 checkpoints, all from the cache · 0 s.');
   assert.equal(P.compareProgressText({ ...job, state: 'done', finished: 5, cached: 2, current: null, elapsed_s: 20 }), 'Compared 5 of 5 checkpoints, 2 from the cache · 20 s.');
   assert.equal(P.compareProgressText({ ...job, state: 'cancelled', finished: 2, current: null }), 'Cancelled: 2 of 5 checkpoints done · 9 s. Finished results are kept.');
   assert.match(P.compareProgressText({ ...job, state: 'error', error: 'internal error (X)', current: null }), /^The comparison failed: internal error \(X\)/);
   assert.equal(P.compareProgressText(null), '');
+  // nothing ticks once the job has ended
+  assert.deepEqual([P.compareTickText({ ...job, state: 'done' }), P.compareTickText({ ...job, state: 'cancelled' }), P.compareTickText(null)], ['', '', '']);
+  // unanswered reads: the next one 2, 4, 8, 16 s later (ticks skipped), then the page gives up
+  assert.deepEqual([1, 2, 3, 4].map(P.comparePollWait), [1, 3, 7, 15]);
+  assert.equal(P.CMP_POLL_GIVE_UP, 5);
 });
 
 // =================================================================================================================
@@ -314,6 +364,8 @@ class FakeEl {
   }
   type(v, event = 'input') { this.value = v; this.fire(event); }
   focus() { document.activeElement = this; }
+  replaceWith(n) { const p = this.parent, i = p.children.indexOf(this); p.children[i] = n; n.parent = p; this.parent = null; }
+  contains(n) { for (let x = n; x; x = x.parent) if (x === this) return true; return false; }
   scrollIntoView() {}
   getContext() { return ctxStub; }
   getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 100 }; }
@@ -501,7 +553,10 @@ const tick = async () => { for (const t of pollTimers()) t.fn(); await flush(); 
 P.boot(host);
 const pp = window.__orreryPrompt;
 const rows = () => byId('pm-cmp-table').querySelectorAll('tbody')[0].children;
-const cells = (tr) => tr.children.map((td) => td.textContent);
+// the text of each cell; for the detail cell its main line (notes and the timing line are read with notesOf / subOf)
+const cells = (tr) => tr.children.map((td) => (td.querySelector('span.pm-cmp-main') || td).textContent);
+const notesOf = (tr) => tr.querySelectorAll('span.pm-cmp-note').map((n) => n.textContent);
+const subOf = (tr) => (tr.querySelector('span.pm-cmp-sub') || { textContent: '' }).textContent;
 const posts = (name) => bodies.filter((b) => b.name === name).map((b) => b.body);
 const lastMarks = () => log.marks[log.marks.length - 1];
 const PROMPT = 'def f:';
@@ -545,7 +600,9 @@ test('what is missing is said in the form and nothing is posted', async () => {
   byId('pm-cmp-start').click();
   await flush();
   assert.match(byId('pm-cmp-progress').textContent, /Type a prompt first/);
-  assert.equal(byId('pm-cmp-progress').attrs.role, 'alert');
+  // an error is red text in the same live region: the role does not flip to "alert" and back
+  assert.equal(byId('pm-cmp-progress').attrs.role, 'status');
+  assert.equal(byId('pm-cmp-progress').classList.contains('err'), true);
   pp.setText(PROMPT);
   byId('pm-cmp-start').click();
   await flush();
@@ -582,7 +639,9 @@ test('a running comparison: rows and grey markers at once, progress as DOM text,
   assert.equal(byId('pm-cmp-table').style.display, '');
   assert.deepEqual(rows().map((tr) => [tr.dataset.name, tr.dataset.verdict]), [['a', 'running'], ['b', 'pending'], ['c', 'pending'], ['d', 'pending']]);
   assert.deepEqual(cells(rows()[0]).slice(0, 3), ['a', '1.0M', '○ running…']);
-  assert.equal(byId('pm-cmp-progress').textContent, 'Comparing: 0 of 4 checkpoints done · a: loading the model · 3 s');
+  assert.equal(byId('pm-cmp-progress').textContent, 'Comparing: 0 of 4 checkpoints done');
+  assert.equal(byId('pm-cmp-tick').textContent, 'a: loading the model · 3 s');
+  assert.equal(byId('pm-cmp-progress').classList.contains('err'), false);
   assert.equal(byId('pm-cmp-summary').textContent, 'No checkpoint tested yet.');
   assert.match(byId('pm-cmp-ruletext').textContent, /^Scoring rule: next-token probe \(teacher-forced\)/);
   assert.match(byId('pm-cmp-ruletext').textContent, /Target: “ a”\. Prompt: “def f:”\./);
@@ -594,7 +653,8 @@ test('a running comparison: rows and grey markers at once, progress as DOM text,
   const spec = server.job.spec;
   server.next.push(makeJob(spec, { a: 'running', b: 'pending', c: 'pending', d: 'pending' }, { elapsed_s: 4, current: { index: 0, name: 'a', phase: 'probe', generated: 0, max_new_tokens: 0 } }));
   await tick();
-  assert.equal(byId('pm-cmp-progress').textContent, 'Comparing: 0 of 4 checkpoints done · a: probing · 4 s');
+  assert.equal(byId('pm-cmp-progress').textContent, 'Comparing: 0 of 4 checkpoints done');
+  assert.equal(byId('pm-cmp-tick').textContent, 'a: probing · 4 s');
   assert.equal(log.marks.length, 1);
   // a checkpoint finishes: its row and its marker change
   server.next.push(makeJob(spec, { a: 'fail', b: 'running', c: 'pending', d: 'pending' }, { elapsed_s: 8 }));
@@ -631,7 +691,9 @@ test('the finished table labels the first observed pass, the fail before it, and
   assert.deepEqual(cells(table[1]), ['bfirst observed pass', '2.0M', '● PASS', 'rank 1 · p 70% · next “·b” 20%', 'L0, kept from L1']);
   assert.deepEqual(table.map((tr) => tr.querySelectorAll('span.pm-v')[0].className), ['pm-v fail', 'pm-v pass', 'pm-v fail', 'pm-v pass']);
   assert.match(table[1].children[3].title, /target “·a” \(id 9\): rank 1/);
-  assert.match(table[1].title, /^7\.6 s \(load 7\.1 s, forward 0\.40 s\)$/, 'the timing of each checkpoint is on its row');
+  assert.equal(subOf(table[1]), '7.6 s (load 7.1 s, forward 0.40 s)', 'the timing of each checkpoint is text of its row');
+  assert.equal(table[1].title, '', 'and not a tooltip of the row');
+  assert.equal(byId('pm-cmp-tick').textContent, '', 'nothing ticks after the job');
   assert.deepEqual(byId('pm-cmp-table').querySelectorAll('th').map((th) => th.textContent), ['Checkpoint', 'Tokens', 'Result', 'Target rank · p', 'Leads from']);
   // the regression stays on the timeline
   assert.deepEqual(lastMarks().map((m) => [m.state, m.first, m.prev, m.regression]),
@@ -844,4 +906,200 @@ test('after a lost graphics context: the attention matrix is drawn again, once; 
   } finally {
     document.createElement = create;
   }
+});
+
+// ---- review items: live region, focus, visible notes, a server that stops answering ---------------------------
+const RICH = () => {
+  const a = result('a', 'fail');
+  Object.assign(a.probe, { target: { id: 9, text: '·a', n_tokens: 3, first_token_only: true } });
+  const b = result('b', 'pass');
+  b.probe.ties = 1;
+  return [a, b, result('c', 'running'), result('d', 'error', { error: 'the prompt is 600 tokens for this checkpoint\'s tokenizer; the limit is 512. It is not cut for a comparison (the cut would remove the end of the prompt): shorten the prompt' })];
+};
+const richJob = (spec, extra = {}) => ({ ...makeJob(spec, { a: 'fail', b: 'pass', c: 'running', d: 'pending' }), results: RICH(), finished: 3, ...extra });
+async function startFresh() {
+  server.job = null; server.reportCompare = false; server.next.length = 0;
+  for (const k of Object.keys(server.fail)) delete server.fail[k];
+  if (!pp.state().on) { pp.open(); await flush(); }
+  pp.compare.setForm({ mode: 'probe', target: ' a' });
+  pp.setText(PROMPT);
+  await pp.compare.start();
+  await flush();
+  assert.equal(pp.compare.state().running, true);
+  return server.job.spec;
+}
+
+test('screen readers: the live region is written only when a checkpoint finishes or the state changes; its role never changes', async () => {
+  const live = byId('pm-cmp-progress'), tickEl = byId('pm-cmp-tick');
+  // every write to the live region and every change of its announcing attributes, from before the job starts
+  const writes = [], attrs = [];
+  Object.defineProperty(live, 'textContent', { configurable: true, get() { return this._text; }, set(v) { writes.push(String(v)); this._text = String(v); this.children = []; } });
+  const setAttribute = live.setAttribute;
+  live.setAttribute = function set(k, v) { attrs.push([k, v]); return setAttribute.call(this, k, v); };
+  try {
+    const spec = await startFresh();
+    assert.deepEqual(writes.slice(-2), ['Starting the comparison…', 'Comparing: 0 of 4 checkpoints done']);
+    const base = writes.length;
+    // ten reads, one a second, during which only the clock, the phase and the token counter move
+    const ticks = [];
+    for (let k = 0; k < 10; k++) {
+      server.next.push(makeJob(spec, { a: 'running', b: 'pending', c: 'pending', d: 'pending' },
+        { elapsed_s: 4 + k, current: { index: 0, name: 'a', phase: k < 2 ? 'load' : 'generate', generated: k, max_new_tokens: 32 } }));
+      await tick();
+      ticks.push(tickEl.textContent);
+    }
+    assert.equal(writes.length, base, `the live region was rewritten while nothing finished: ${JSON.stringify(writes.slice(base))}`);
+    assert.equal(new Set(ticks).size, 10, 'the ticking line did change on every read');
+    assert.equal(ticks[9], 'a: generating 9 of 32 tokens · 13 s');
+    // a checkpoint finishes: one announcement
+    server.next.push(makeJob(spec, { a: 'fail', b: 'running', c: 'pending', d: 'pending' }, { elapsed_s: 14 }));
+    await tick();
+    assert.deepEqual(writes.slice(base), ['Comparing: 1 of 4 checkpoints done']);
+    // the same job read again: nothing
+    server.next.push(makeJob(spec, { a: 'fail', b: 'running', c: 'pending', d: 'pending' }, { elapsed_s: 15 }));
+    await tick();
+    assert.equal(writes.length, base + 1);
+    // cancel asked for: a state change, one announcement; then the end: one more
+    byId('pm-cmp-cancel').click();
+    await flush();
+    server.next.push({ ...makeJob(spec, { a: 'fail', b: 'running', c: 'pending', d: 'pending' }, { elapsed_s: 16 }), cancel_requested: true });
+    await tick();
+    server.next.push(makeJob(spec, { a: 'fail', b: 'pass', c: 'skipped', d: 'skipped' }, { state: 'cancelled', cancel_requested: true, elapsed_s: 17 }));
+    await tick();
+    assert.deepEqual(writes.slice(base + 1), ['Comparing: 1 of 4 checkpoints done · cancelling after this step', 'Cancelled: 2 of 4 checkpoints done · 17 s. Finished results are kept.']);
+    assert.equal(tickEl.textContent, '');
+    // an error message goes to the same region with the same role
+    pp.setText('');
+    byId('pm-cmp-start').click();
+    await flush();
+    assert.match(live.textContent, /Type a prompt first/);
+    assert.equal(live.classList.contains('err'), true);
+    pp.setText(PROMPT);
+    // the region is polite status text from start to end; the ticking line is no live region at all
+    assert.deepEqual(attrs, [], `the live region's attributes were changed: ${JSON.stringify(attrs)}`);
+    assert.deepEqual([live.attrs.role, live.attrs['aria-live']], ['status', 'polite']);
+    assert.deepEqual([tickEl.attrs.role, tickEl.attrs['aria-live']], [undefined, 'off']);
+    assert.equal(tickEl.closest('[role="status"]'), null);
+    assert.equal(tickEl.closest('[aria-live="polite"]'), null);
+  } finally {
+    delete live.textContent;
+    delete live.setAttribute;
+  }
+});
+
+test('a read with nothing new touches no row: keyboard focus and the text pair stay; a changed row keeps the focus it had', async () => {
+  const spec = await startFresh();
+  server.next.push(richJob(spec));
+  await tick();
+  const before = rows().slice();
+  const pres = byId('pm-cmp-pair').querySelectorAll('pre');
+  assert.equal(pres.length, 2);
+  // what qualifies a verdict is text of the row, not a tooltip
+  assert.deepEqual(notesOf(before[0]), ['The typed target is 3 tokens here: only its first, “·a”, is scored.']);
+  assert.match(cells(before[1])[3], /^rank 1 \(tied\) · p 70%/);
+  assert.match(notesOf(before[1])[0], /^Tied for first with 1 other token/);
+  assert.match(cells(before[3])[3], /^the prompt is 600 tokens for this checkpoint's tokenizer; the limit is 512\. .* shorten the prompt$/);
+  assert.equal(before[3].children[3].className, 'err');
+  assert.equal(subOf(before[0]), '7.6 s (load 7.1 s, forward 0.40 s)');
+  // focus on the first-pass row's button, then on a pair column; five reads in which only the clock moves
+  const btnB = before[1].querySelector('button');
+  btnB.focus();
+  for (let k = 0; k < 5; k++) {
+    server.next.push(richJob(spec, { elapsed_s: 5 + k, current: { index: 2, name: 'c', phase: k % 2 ? 'probe' : 'load', generated: 0, max_new_tokens: 0 } }));
+    await tick();
+    assert.equal(document.activeElement, btnB, 'the focused button is still the element in the table');
+    assert.equal(btnB.closest('tbody'), byId('pm-cmp-table').querySelector('tbody'));
+  }
+  rows().forEach((tr, i) => assert.equal(tr, before[i], `row ${i} was rebuilt by a read with nothing new`));
+  byId('pm-cmp-pair').querySelectorAll('pre').forEach((pre, i) => assert.equal(pre, pres[i], 'the text pair was rebuilt'));
+  pres[0].focus();
+  server.next.push(richJob(spec, { elapsed_s: 11 }));
+  await tick();
+  assert.equal(document.activeElement, pres[0]);
+  assert.equal(pres[0].closest('#pm-cmp-pair'), byId('pm-cmp-pair'));
+  // the running row finishes while its button has the focus: only that row is replaced, and its new button is focused
+  const btnC = before[2].querySelector('button');
+  btnC.focus();
+  const done = RICH();
+  done[2] = result('c', 'fail');
+  server.next.push(richJob(spec, { results: done, finished: 4, state: 'done', current: null }));
+  await tick();
+  const after = rows();
+  assert.deepEqual([after[0] === before[0], after[1] === before[1], after[2] === before[2], after[3] === before[3]], [true, true, false, true]);
+  assert.equal(after[2].dataset.verdict, 'fail');
+  assert.equal(document.activeElement, after[2].querySelector('button'));
+  assert.notEqual(document.activeElement, btnC);
+  assert.equal(document.activeElement.closest('tbody'), byId('pm-cmp-table').querySelector('tbody'));
+  byId('pm-cmp-pair').querySelectorAll('pre').forEach((pre, i) => assert.equal(pre, pres[i]));
+});
+
+test('a server that stops answering: longer waits, then the page gives up, says so and gives Run back', async () => {
+  const spec = await startFresh();
+  const reads = () => calls.filter((c) => c === 'GET compare/status').length;
+  const live = byId('pm-cmp-progress'), retry = byId('pm-cmp-retry');
+  assert.equal(retry.style.display, 'none');
+  // one unanswered read, then an answer: back to one read a second, nothing lost
+  server.fail['compare/status'] = 'network';
+  let r0 = reads();
+  await tick();
+  assert.equal(reads(), r0 + 1);
+  assert.match(live.textContent, /^Could not read the comparison \(the viewer server does not answer\)\. Trying again/);
+  assert.deepEqual([pp.compare.state().fails, pp.compare.state().lost, byId('pm-run').disabled], [1, false, true]);
+  delete server.fail['compare/status'];
+  await tick();                                       // the wait after one failure: this tick is skipped
+  assert.equal(reads(), r0 + 1);
+  await tick();
+  assert.equal(reads(), r0 + 2);
+  assert.deepEqual([pp.compare.state().fails, live.textContent, live.classList.contains('err')], [0, 'Comparing: 0 of 4 checkpoints done', false]);
+  await tick();
+  assert.equal(reads(), r0 + 3, 'one read a second again');
+
+  // the server is gone (a 500 counts like no answer): reads at ticks 1, 3, 7, 15 and 31, then no more
+  server.fail['compare/status'] = { status: 500, error: 'internal error (X)' };
+  r0 = reads();
+  const readAt = [];
+  let writes = 0, last = live.textContent;
+  for (let t = 1; t <= 31; t++) {
+    const n = reads();
+    await tick();
+    if (reads() > n) readAt.push(t);
+    if (live.textContent !== last) { writes++; last = live.textContent; }
+    if (t < 31) assert.deepEqual([pp.compare.state().lost, byId('pm-run').disabled, pollTimers().length], [false, true, 1], `tick ${t}`);
+  }
+  assert.deepEqual(readAt, [1, 3, 7, 15, 31], 'the next read comes 2, 4, 8 and 16 s after a failed one');
+  assert.equal(writes, 2, 'said once that it is trying again, once that it stopped');
+  const st = pp.compare.state();
+  assert.deepEqual([st.lost, st.running, st.polling, st.fails], [true, false, false, 5]);
+  assert.equal(pollTimers().length, 0, 'nothing polls any more');
+  assert.match(live.textContent, /^Stopped following the comparison: 5 reads in a row failed \(internal error \(X\)\)\. It may still be running on the server\./);
+  assert.match(live.textContent, /Run is available again/);
+  assert.equal(live.classList.contains('err'), true);
+  assert.equal(byId('pm-cmp-tick').textContent, '');
+  assert.equal(retry.style.display, '');
+  // the page is not stuck: Run and Start work again, and what was read so far is still shown
+  assert.equal(byId('pm-run').disabled, false);
+  assert.equal(byId('pm-cmp-start').disabled, false);
+  assert.equal(byId('pm-cmp-start').textContent, 'Start comparison');
+  assert.equal(rows().length, 4);
+  for (let k = 0; k < 5; k++) await tick();
+  assert.equal(reads(), r0 + 5);
+  // "Check again" while the server is still away: said, still not stuck
+  retry.click();
+  await flush();
+  assert.equal(reads(), r0 + 6);
+  assert.match(live.textContent, /^Could not read the comparison: internal error \(X\)\.$/);
+  assert.deepEqual([pp.compare.state().lost, byId('pm-run').disabled, pollTimers().length], [true, false, 0]);
+  // the server is back and the job is still running: followed again, Run held again
+  delete server.fail['compare/status'];
+  server.next.push(makeJob(spec, { a: 'fail', b: 'running', c: 'pending', d: 'pending' }));
+  retry.click();
+  await flush();
+  assert.deepEqual([pp.compare.state().lost, pp.compare.state().fails, byId('pm-run').disabled, pollTimers().length], [false, 0, true, 1]);
+  assert.equal(retry.style.display, 'none');
+  assert.equal(live.textContent, 'Comparing: 1 of 4 checkpoints done');
+  server.next.push(makeJob(spec, { a: 'fail', b: 'pass', c: 'fail', d: 'pass' }, { state: 'done' }));
+  await tick();
+  assert.equal(pollTimers().length, 0);
+  assert.equal(byId('pm-run').disabled, false);
+  pp.close();
 });

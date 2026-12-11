@@ -445,7 +445,7 @@ def test_prompt_mode_node_unit_tests_pass() -> None:
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # exit 0 with nothing run would also look green: require the real suite, fully passing
-    assert counts.get("tests", 0) >= 92, f"expected the three node suites to run their tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 95, f"expected the three node suites to run their tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 
@@ -1272,6 +1272,7 @@ def test_probe_matches_trace_and_logit_lens(inf: Any, ckpts: dict[str, Any]) -> 
     first, stable = inf.first_top1(tr.final_rank)
     assert pr["first_lead_stream"] == int(first[-1]) and pr["stable_lead_stream"] == int(stable[-1])
     assert pr["lens_matches_output"] is True and pr["streams"][-1]["rank"] == 0
+    assert pr["ties"] == 0 and pr["nonfinite_streams"] == [] and all(st["finite"] for st in pr["streams"])
 
     # a target that is not the top token: rank and probability straight from the model's logits and from logit_lens
     order = torch.argsort(p_out, descending=True)
@@ -1300,6 +1301,67 @@ def test_probe_matches_trace_and_logit_lens(inf: Any, ckpts: dict[str, Any]) -> 
         assert err.value.status == 422
     with pytest.raises(inf.PromptError):
         inf.probe(model, torch.zeros(0, dtype=torch.long), 1)
+
+
+def test_probe_reports_ties_and_never_ranks_a_non_finite_lens_stream(inf: Any, ckpts: dict[str, Any],
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    import copy
+
+    model, ids, target = copy.deepcopy(ckpts["models"]["rig"]).eval(), ckpts["ids"], ckpts["target_id"]
+    base = inf.probe(model, ids, target)
+    assert base["rank"] == 0 and base["ties"] == 0
+    # an exact tie for first place: another token gets the target's logit. Still rank 0 (nothing is MORE likely),
+    # and the tie is reported so the page can say "tied"
+    other = (target + 3) % V
+
+    def tie(_m: Any, _a: Any, out: Any) -> None:
+        out.logits[0, -1, other] = out.logits[0, -1, target]
+
+    handle = model.register_forward_hook(tie)
+    try:
+        tied = inf.probe(model, ids, target)
+    finally:
+        handle.remove()
+    assert tied["rank"] == 0 and tied["passed"] is True and tied["ties"] == 1
+    assert tied["competitor"]["id"] == other and tied["competitor"]["p"] == tied["p"]
+
+    # a lens that is not finite in two streams (one of them a stream where the target would lead): a NaN compares
+    # false with everything, so "tokens more likely than the target" would be 0 = rank 0 = "leads"
+    lead_at = base["first_lead_stream"]
+    assert lead_at is not None
+    bad = {lead_at, 0}
+    real_lens = inf.logit_lens
+    calls = {"n": -1}
+
+    def lens(m: Any, r: Any) -> Any:
+        calls["n"] += 1
+        out = real_lens(m, r)
+        if calls["n"] in bad:
+            out = out.clone()
+            out[..., 0] = float("nan") if calls["n"] == lead_at else float("inf")
+        return out
+
+    monkeypatch.setattr(inf, "logit_lens", lens)
+    pr = inf.probe(model, ids, target)
+    assert calls["n"] == L
+    assert pr["nonfinite_streams"] == sorted(bad)
+    for s_i in bad:
+        st = pr["streams"][s_i]
+        assert st["finite"] is False and st["rank"] is None and st["p"] is None and st["top_id"] is None
+    assert pr["first_lead_stream"] not in bad
+    assert all(pr["streams"][i]["finite"] and pr["streams"][i]["rank"] == base["streams"][i]["rank"] for i in range(L + 1) if i not in bad)
+    if lead_at == L:                       # the last stream itself is not finite: nothing leads and nothing is compared
+        assert pr["first_lead_stream"] is None and pr["stable_lead_stream"] is None and pr["lens_matches_output"] is None
+    else:
+        assert pr["stable_lead_stream"] is None or pr["stable_lead_stream"] > lead_at
+    assert pr["rank"] == 0 and pr["passed"] is True          # the verdict is the model's own output, which is finite
+    # every stream non-finite: the target leads nowhere
+    bad = set(range(L + 1))
+    calls["n"] = -1
+    monkeypatch.setattr(inf, "logit_lens", lambda m, r: real_lens(m, r) * float("nan"))
+    pr = inf.probe(model, ids, target)
+    assert pr["nonfinite_streams"] == list(range(L + 1)) and pr["first_lead_stream"] is None and pr["stable_lead_stream"] is None
+    assert pr["lens_matches_output"] is None and pr["passed"] is True
 
 
 def test_compare_probe_runs_in_token_order_with_one_model_in_memory(inf: Any, ckpts: dict[str, Any],
@@ -1337,6 +1399,7 @@ def test_compare_probe_runs_in_token_order_with_one_model_in_memory(inf: Any, ck
         assert pr["competitor"]["id"] == int(others.argmax()) and pr["competitor"]["text"] == f"t{int(others.argmax())}"
         assert len(pr["streams"]) == L + 1 and pr["streams"][-1]["rank"] == pr["rank"] and pr["lens_matches_output"] is True
         assert pr["prompt_tokens"] == 4 and pr["truncated"] is False
+        assert pr["ties"] == 0 and pr["nonfinite_streams"] == [] and all(st["finite"] for st in pr["streams"])
         assert sum(a["target"] for a in pr["top"]) == (1 if pr["rank"] < 5 else 0)
         t = r["timing"]
         assert t["load_s"] > 0 and t["forward_s"] > 0 and t["lens_s"] >= 0 and t["total_s"] >= t["load_s"] and t["device"] == "cpu"
@@ -1417,7 +1480,7 @@ def test_score_text_and_regex_safety_limits(inf: Any, monkeypatch: pytest.Monkey
     assert inf.score_text(spec(rule="contains", accept=["B"]), "a b c") == (False, None)          # case-sensitive
     assert inf.score_text(spec(rule="regex", pattern=r"\d{2,3}\s*\+"), "x = 12 + 3") == (True, "12 +")
     assert inf.score_text(spec(rule="regex", pattern=r"^\d+$"), "x = 12") == (False, None)
-    assert inf.score_text(spec(rule="regex", pattern=r"(?i)RETURN"), "  return n") == (True, "return")
+    assert inf.score_text(spec(rule="regex", pattern=r"[Rr]eturn\s+(?:n|m)"), "  return n") == (True, "return n")
 
     # a pattern that backtracks without end is stopped by the clock and gives no verdict (not a fail)
     monkeypatch.setattr(inf, "COMPARE_REGEX_TIMEOUT_S", 0.2)
@@ -1428,12 +1491,50 @@ def test_score_text_and_regex_safety_limits(inf: Any, monkeypatch: pytest.Monkey
     assert err.value.status == 422 and "did not finish" in str(err.value)
     assert _time.perf_counter() - t0 < 5.0
 
+    # The bound on compiling does not depend on how the pattern is laid out. In verbose mode a comment or a line
+    # break can stand between a group and its repeat, so a rule that looks for "){n}" is walked around:
+    # (?x)(a{100})#\n{100} is 28 characters and expands to 10^6 items (+274 MB measured); one more level is ~32 GB,
+    # compiled on the HTTP thread. Every case here is refused before regex.compile sees it; none may take time.
+    # (No case is larger than two levels of 100, so this test is safe to run against code without the bound.)
+    compiled: list[str] = []
+    real_compile = inf._regex.compile
+    monkeypatch.setattr(inf._regex, "compile", lambda pat, *a, **k: (compiled.append(pat), real_compile(pat, *a, **k))[1])
+    t0 = _time.perf_counter()
+    for bad, why in (
+        ("(?x)(a{100})#\n{100}", "(?"),               # the reviewed bypass: a comment hides the repeat from the group
+        ("(?x)(a{100})#c\n{100}", "(?"),
+        ("(?x)(a{50}) # c\n {50}", "(?"),
+        ("(?x:(a{100})#\n{100})", "(?"),              # scoped verbose flag
+        ("(a{100})(?#c){100}", "(?"),                 # an inline comment between the group and the repeat
+        ("(a{100})(?x)#\n{100}", "(?"),               # the flag turned on mid-pattern
+        ("(?i)return", "(?"), ("(?s:a.b)", "(?"), ("(?P<n>a)", "(?"), ("(?=a)b", "(?"), ("(?<!a)b", "(?"), ("(?>a+)b", "(?"),
+        ("a(?R)?b", "(?"), (r"\(?x", "(?"),            # a test on the text: an escaped paren before ? is refused too
+        # the product of every counted repeat, nested or not, whatever stands between them
+        ("(a{100}){100}", "multiply to 10000"), ("(?:a{100}){11}", "multiply to 1100"), ("(a{100}) {100}", "multiply to 10000"),
+        ("(a{100}){ 100 }", "multiply to 10000"), ("a{100}b{100}", "multiply to 10000"), ("a{,100}b{,100}", "multiply to 10000"),
+        ("(a{100,}){11,}", "multiply to 1100"), ("((a{2,50})*){1,50}", "multiply to 2500"), ("[ab]{40}(?:c|d{30})", "multiply to 1200"),
+        ("a{2}b{2}c{2}d{2}e{2}", "5 counted repeats"), ("((((a{1}){1}){1}){1}){1}", "5 counted repeats"),
+    ):
+        with pytest.raises(inf.PromptError) as err:
+            spec(rule="regex", pattern=bad)
+        assert err.value.status == 400 and why in str(err.value), (bad, str(err.value))
+    assert compiled == [], f"refused patterns reached regex.compile: {compiled}"
+    assert _time.perf_counter() - t0 < 1.0
+    # at the limits it is accepted, compiles at once and still scores
+    t0 = _time.perf_counter()
+    assert spec(rule="regex", pattern="a{100}[bc]{1,10}" + "d" * 184).pattern.startswith("a{100}")
+    for ok in ("((a{10}){10}){10}", "(?:(?:a{10}){10}){10}", "(((a{5}){5}){5}){8}", "a{4}b{4}c{4}d{4}", "(?:ab){3}", "a{0}b{0,}", "x{}y{,}"):
+        assert spec(rule="regex", pattern=ok).pattern == ok
+    assert _time.perf_counter() - t0 < 2.0
+    assert inf.score_text(spec(rule="regex", pattern="(?:ab){3}"), "xabababx") == (True, "ababab")
+    assert (inf.COMPARE_MAX_REGEX_REPEAT, inf.COMPARE_MAX_REGEX_REPEATS, inf.COMPARE_MAX_REGEX_EXPANSION) == (100, 4, 1000)
+
     # patterns refused before anything is compiled or locked, each quickly
     t0 = _time.perf_counter()
     for bad, why in (
         ("a" * 201, "characters"),                     # too long
-        ("((a{99}){99}){99}", "group"),                # nested counted repeats multiply when compiled
-        ("(?:ab){3}", "group"),
+        ("((a{99}){99}){99}", "multiply to 970299"),   # nested counted repeats multiply when compiled
+        ("((a{10}){10}){11}", "multiply to 1100"),
         ("a{101}", "larger than"), ("a{2,5000}", "larger than"), ("a{99999999999}", "larger than"),
         ("(unclosed", "does not compile"), ("a**", "does not compile"), ("[z-a]", "does not compile"),
         ("", "non-empty"),
@@ -1446,8 +1547,7 @@ def test_score_text_and_regex_safety_limits(inf: Any, monkeypatch: pytest.Monkey
             spec(rule="regex", pattern=not_str)
         assert err.value.status == 400
     assert _time.perf_counter() - t0 < 2.0
-    # at the limits it is accepted
-    assert spec(rule="regex", pattern="a{100}[bc]{1,100}" + "d" * 183).pattern.startswith("a{100}")
+
     # without the 'regex' package the rule is refused, never run on the standard library's matcher
     monkeypatch.setattr(inf, "_regex", None)
     with pytest.raises(inf.PromptError) as err:
@@ -1491,7 +1591,8 @@ CMP_BAD = [
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": "a"}, 400, "accept"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": ["a", ""]}, 400, "accept"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": ["a"] * 17}, 400, "accept"),
-    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "(a{50}){50}"}, 400, "group"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "(a{50}){50}"}, 400, "multiply to 2500"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "(?x)(a{100})#\n{100}"}, 400, "(?"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "x" * 201}, 400, "limit"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "max_new_tokens": 0}, 400, "max_new_tokens"),
     ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "max_new_tokens": 65}, 400, "max_new_tokens"),
@@ -1568,6 +1669,18 @@ def test_compare_checkpoint_errors_are_per_checkpoint(inf: Any, ckpts: dict[str,
     eng.compare_start({"mode": "probe", "text": CMP_PREFIX, "target_id": ckpts["target_id"], "checkpoints": ["s1", "rig"]})
     job = _wait_compare(eng)
     assert [(r["state"], r["cached"]) for r in job["results"]] == [("done", False), ("done", True)]
+    # a prompt longer than the token window is not cut (the cut would remove its end: a verdict about a different
+    # position); the checkpoint gets no verdict and the reason is in the row. Both modes.
+    monkeypatch.setattr(inf, "probe", real_probe)
+    monkeypatch.setattr(inf, "MAX_PROMPT_TOKENS", len(CMP_PREFIX.split()) - 1)
+    for body in ({"mode": "probe", "text": CMP_PREFIX, "target_id": 1}, {"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "x"}):
+        eng.compare_start({**body, "checkpoints": ["s1", "rig"]})
+        job = _wait_compare(eng)
+        assert job["state"] == "done"
+        for r in job["results"]:
+            assert r["state"] == "error" and r["pass"] is None and "probe" not in r and "generated" not in r
+            assert f"is {len(CMP_PREFIX.split())} tokens" in r["error"] and "not cut" in r["error"], r["error"]
+    monkeypatch.undo()
     # a checkpoint that cannot be loaded for lack of RAM is an error of that checkpoint, with the reason
     low = _engine(inf, ckpts["root"], free_ram_gb=lambda: 0.5)
     low.compare_start({"mode": "probe", "text": CMP_PREFIX, "target_id": 1, "checkpoints": ["rig"]})

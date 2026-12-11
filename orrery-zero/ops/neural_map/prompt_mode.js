@@ -604,63 +604,96 @@ export function marksKey(marks) {
   return (marks || []).map((m) => `${m.id}:${m.tokens}:${m.state}:${+m.first}${+m.prev}${+m.regression}`).join('|');
 }
 
-/** Where the probe target first leads in the logit lens, and whether it keeps the lead to the output. */
+/**
+ * Where the probe target first leads in the logit lens, and whether it keeps the lead to the output. A stream whose
+ * lens was not finite is never a lead (the server gives it no rank); when there are any, the text says so, because
+ * "never" or a late lead may then only mean that the lens could not be read there.
+ */
 export function leadText(probe) {
   if (!probe) return '';
   const first = probe.first_lead_stream, stable = probe.stable_lead_stream;
-  if (first == null) return 'never';
-  if (stable == null) return `${streamLabel(first)}, lost by the output`;
-  return stable === first ? streamLabel(first) : `${streamLabel(first)}, kept from ${streamLabel(stable)}`;
+  const bad = Array.isArray(probe.nonfinite_streams) ? probe.nonfinite_streams : [];
+  const unread = bad.length ? ` (lens not finite at ${bad.length > 3 ? `${bad.length} streams` : bad.map(streamLabel).join(', ')})` : '';
+  if (first == null) return `never${unread}`;
+  if (stable == null) return `${streamLabel(first)}, lost by the output${unread}`;
+  return (stable === first ? streamLabel(first) : `${streamLabel(first)}, kept from ${streamLabel(stable)}`) + unread;
 }
 
 const cmpShown = (text) => String(text ?? '').replace(/\r/g, '␍').replace(/\n/g, '⏎').replace(/\t/g, '⇥');
 
-/** One row of the results table, as text: nothing here is HTML. `summary` is compareSummary of all results. */
+/**
+ * One row of the results table, as text: nothing here is HTML. `summary` is compareSummary of all results.
+ * Everything a reader needs is in fields that are shown as text: `detail` (the numbers, the answer, or the whole
+ * error), `notes` (what qualifies the verdict: a tie, a target scored on its first token only, a cut prompt, a lens
+ * that could not be read) and `sub` (how the answer ended, timings, cache). `full` is extra precision for a
+ * tooltip (ids, unrounded probabilities) and repeats nothing that is needed to read the row.
+ */
 export function compareRow(r, i, summary) {
   const verdict = cmpVerdict(r);
   const word = { pass: 'PASS', fail: 'FAIL', error: 'no verdict', running: 'running…', skipped: 'not run', pending: 'waiting' }[verdict];
   let detail = '', full = '', lead = '';
+  const notes = [], sub = [];
   if (r.probe) {
     const p = r.probe, c = p.competitor || {};
-    detail = `rank ${p.rank + 1} · p ${fmtP(p.p)} · ${p.rank === 0 ? 'next' : 'top'} “${clip(chipText(c.text), 10)}” ${fmtP(c.p)}`;
-    full = `target “${chipText(p.target.text)}” (id ${p.target.id}): rank ${p.rank + 1}, probability ${fmtProb(p.p)}; strongest competitor “${chipText(c.text)}” (id ${c.id}) at ${fmtProb(c.p)}`
-      + (p.target.first_token_only ? `; the typed target is ${p.target.n_tokens} tokens and only its first is scored` : '')
-      + (p.truncated ? '; the prefix was truncated to the token window' : '')
-      + (p.lens_matches_output === false ? '; the logit lens of the last layer and the model output disagree on the rank (rounding)' : '');
+    const tied = p.rank === 0 && p.ties > 0;
+    detail = `rank ${p.rank + 1}${tied ? ' (tied)' : ''} · p ${fmtP(p.p)} · ${p.rank === 0 ? 'next' : 'top'} “${clip(chipText(c.text), 10)}” ${fmtP(c.p)}`;
+    full = `target “${chipText(p.target.text)}” (id ${p.target.id}): rank ${p.rank + 1}, probability ${fmtProb(p.p)}; strongest competitor “${chipText(c.text)}” (id ${c.id}) at ${fmtProb(c.p)}`;
+    if (tied) notes.push(`Tied for first with ${p.ties} other token${p.ties === 1 ? '' : 's'} at exactly this probability: a pass by the rule (nothing is more likely), not a clear lead.`);
+    if (p.target.first_token_only) notes.push(`The typed target is ${p.target.n_tokens} tokens here: only its first, “${chipText(p.target.text)}”, is scored.`);
+    if (p.truncated) notes.push(`The prefix was cut to ${p.prompt_tokens} of ${p.prompt_tokens_full} tokens.`);
+    if (p.lens_matches_output === false) notes.push('The logit lens of the last layer and the model output disagree on the rank (rounding).');
     lead = leadText(p);
   } else if (r.generated) {
     const g = r.generated;
     detail = g.n_tokens ? `“${clip(cmpShown(g.text), 30)}”` : '(no output)';
-    full = `greedy, ${g.n_tokens} token${g.n_tokens === 1 ? '' : 's'}, stop: ${g.stop_reason || 'none'}${g.matched != null ? `; matched “${cmpShown(g.matched)}”` : ''}${g.truncated ? '; the prompt was truncated to the token window' : ''}\n${g.text}`;
+    full = g.text;
+    if (g.truncated) notes.push(`The prompt was cut to ${g.prompt_tokens} of ${g.prompt_tokens_full} tokens.`);
+    sub.push(`${g.n_tokens} token${g.n_tokens === 1 ? '' : 's'}, stopped by ${g.stop_reason || 'nothing'}${g.matched != null ? `, matched “${clip(cmpShown(g.matched), 24)}”` : ''}`);
     lead = '—';
   } else if (r.error) {
-    detail = clip(r.error, 60);
-    full = r.error;
+    detail = r.error;                      // whole: the reason a checkpoint has no verdict is not left to a tooltip
   }
   const tag = i === summary.first ? 'first observed pass' : i === summary.prev ? 'last fail before it' : summary.regressions.includes(i) ? 'regression' : '';
   const t = r.timing;
   const timing = t ? `${t.total_s.toFixed(1)} s (load ${t.load_s.toFixed(1)} s${Number.isFinite(t.generate_s) ? `, generate ${t.generate_s.toFixed(2)} s` : ''}${Number.isFinite(t.forward_s) ? `, forward ${t.forward_s.toFixed(2)} s` : ''})${r.cached ? ', from the cache' : ''}` : '';
-  return { name: r.name, tokens: fmtTokens(r.global_tokens), verdict, word, detail, full, lead, tag, timing, cached: !!r.cached };
+  if (timing) sub.push(timing);
+  return { name: r.name, tokens: fmtTokens(r.global_tokens), verdict, word, detail, full, lead, tag, timing, notes, sub: sub.join(' · '), cached: !!r.cached };
 }
 
-/** The progress line of a comparison (DOM text only; nothing is drawn for it). */
+/**
+ * The announced line of a comparison: it changes only when a checkpoint finishes or the state changes (started,
+ * cancel asked for, done, cancelled, failed), because it sits in a live region that a screen reader reads out on
+ * every change. Whatever ticks (the phase, the token counter, the seconds) is compareTickText, which is not.
+ */
 export function compareProgressText(job) {
   if (!job) return '';
   const n = `${job.finished} of ${job.total} checkpoints`;
+  if (job.state === 'running') return `Comparing: ${n} done${job.cancel_requested ? ' · cancelling after this step' : ''}`;
   const secs = Number.isFinite(job.elapsed_s) ? ` · ${job.elapsed_s.toFixed(0)} s` : '';
-  if (job.state === 'running') {
-    const c = job.current;
-    let doing = '';
-    if (c) {
-      const what = c.phase === 'load' ? 'loading the model' : c.phase === 'generate' ? `generating ${c.generated} of ${c.max_new_tokens} tokens` : c.phase === 'probe' ? 'probing' : c.phase === 'score' ? 'scoring' : 'tokenising';
-      doing = ` · ${c.name}: ${what}`;
-    }
-    return `Comparing: ${n} done${doing}${secs}${job.cancel_requested ? ' · cancelling after this step' : ''}`;
-  }
   const cached = job.cached ? `, ${job.cached === job.total ? 'all' : job.cached} from the cache` : '';
   if (job.state === 'cancelled') return `Cancelled: ${n} done${secs}. Finished results are kept.`;
   if (job.state === 'error') return `The comparison failed: ${job.error || 'unknown error'} (${n} done).`;
   return `Compared ${n}${cached}${secs}.`;
+}
+
+/** What a running comparison is doing right now and for how long. Rewritten on every read; never announced. */
+export function compareTickText(job) {
+  if (!job || job.state !== 'running') return '';
+  const parts = [];
+  const c = job.current;
+  if (c) {
+    const what = c.phase === 'load' ? 'loading the model' : c.phase === 'generate' ? `generating ${c.generated} of ${c.max_new_tokens} tokens` : c.phase === 'probe' ? 'probing' : c.phase === 'score' ? 'scoring' : 'tokenising';
+    parts.push(`${c.name}: ${what}`);
+  }
+  if (Number.isFinite(job.elapsed_s)) parts.push(`${job.elapsed_s.toFixed(0)} s`);
+  return parts.join(' · ');
+}
+
+/** Reads of a running comparison that may go unanswered in a row before the page stops following it. */
+export const CMP_POLL_GIVE_UP = 5;
+/** Poll ticks (1 s each) to let pass after the n-th failed read in a row: the next read comes 2, 4, 8, 16 s later. */
+export function comparePollWait(fails) {
+  return 2 ** Math.max(1, Math.min(6, fails)) - 1;
 }
 
 /** Form values from anything: every field in range or its default. */
@@ -878,6 +911,9 @@ const CSS = `
   #pm-cmp-start { border-color: var(--cyan); color: var(--cyan); font-weight: 700; }
   #pm-cmp-progress { font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.45; min-height: 14px; user-select: text; }
   #pm-cmp-progress.err { color: var(--red); }
+  #pm-cmp-tick:empty { display: none; }
+  #pm-cmp-tick { font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.45; user-select: text; }
+  #pm-cmp-retry { align-self: flex-start; }
   #pm-cmp-summary { font-size: 10.5px; color: var(--text); line-height: 1.45; user-select: text; }
   #pm-cmp-summary:empty, #pm-cmp-ruletext:empty { display: none; }
   #pm-cmp-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 10px; }
@@ -890,6 +926,9 @@ const CSS = `
   .pm-v.fail { color: var(--red); }
   .pm-v.none { color: var(--muted); font-weight: 500; }
   .pm-cmp-tag { display: block; font-size: 9.5px; color: var(--gold); }
+  .pm-cmp-note { display: block; color: var(--gold); line-height: 1.35; margin-top: 1px; }
+  .pm-cmp-sub { display: block; color: var(--muted); font-size: 9.5px; line-height: 1.35; margin-top: 1px; }
+  #pm-cmp-table td.err .pm-cmp-main { color: var(--red); }
   #pm-cmp-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   #pm-cmp-pair .cap { font-size: 9.5px; color: var(--muted); margin-bottom: 2px; line-height: 1.35; }
   #pm-cmp-pair pre { margin: 0; max-height: 124px; overflow: auto; background: rgba(4, 8, 20, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; font-family: var(--mono); font-size: 10.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; font-variant-ligatures: none; }
@@ -952,8 +991,13 @@ export function boot(host) {
   };
   // Compare checkpoints: the form, the token chosen as a probe target (null = the typed target), the checkpoint
   // subset (null = all), and the job as the server last reported it. The timer exists only while a job runs.
-  const cmp = { form: normalizeCompare(null), sel: null, subset: null, job: null, timer: 0, polling: false, starting: false, marks: '' };
-  const cmpRunning = () => cmp.starting || !!(cmp.job && cmp.job.state === 'running');
+  // fails: reads of the job that went unanswered in a row; wait: poll ticks still to skip (back-off); lost: the page
+  // gave up following a job the server stopped answering for. rows / pairKey: what the table shows, so that a read
+  // with nothing new touches no element.
+  const cmp = { form: normalizeCompare(null), sel: null, subset: null, job: null, timer: 0, polling: false, starting: false, marks: '',
+    fails: 0, wait: 0, lost: false, rows: [], rowsJob: '', pairKey: '' };
+  // A job the page no longer follows does not hold Run: the server refuses a run itself while a comparison is on.
+  const cmpRunning = () => cmp.starting || (!cmp.lost && !!(cmp.job && cmp.job.state === 'running'));
   // Settings survive a reload. No storage (private mode, a sandboxed frame) means defaults and nothing kept.
   const storage = (() => { try { return window.localStorage || null; } catch (_) { return null; } })();
   pm.gen = loadGen(storage);
@@ -1355,7 +1399,12 @@ export function boot(host) {
   const cmpCkFold = el('details', { id: 'pm-cmp-ckfold' }, cmpCkSum, cmpCkList);
   const btnCmpStart = el('button', { class: 'btn', id: 'pm-cmp-start', text: 'Start comparison', onclick: () => startCompare() });
   const btnCmpCancel = el('button', { class: 'btn', id: 'pm-cmp-cancel', style: 'display:none;', text: 'Cancel', title: 'Stop before the next checkpoint; finished results are kept', onclick: () => cancelCompare() });
+  // Two lines. cmpProgress is the live region (role and politeness never change): it is written only when its text
+  // changes, which is when a checkpoint finishes, the state changes or something has to be said. cmpTick is the
+  // part that moves every second (phase, token counter, seconds): plain text outside any live region.
   const cmpProgress = el('div', { id: 'pm-cmp-progress', role: 'status', 'aria-live': 'polite' });
+  const cmpTick = el('div', { id: 'pm-cmp-tick', 'aria-live': 'off' });
+  const btnCmpRetry = el('button', { class: 'btn', id: 'pm-cmp-retry', style: 'display:none;', text: 'Check again', title: 'Read the comparison from the server once more', onclick: () => pollCompare() });
   const cmpRuleText = el('div', { id: 'pm-cmp-ruletext', class: 'pm-note' });
   const cmpSummary = el('div', { id: 'pm-cmp-summary' });
   const cmpHeadDetail = el('th', { scope: 'col' }), cmpHeadLead = el('th', { scope: 'col' });
@@ -1371,7 +1420,7 @@ export function boot(host) {
     el('div', { class: 'pm-note', text: 'The same prompt on every saved checkpoint, oldest first, with one rule for what counts as correct. One model is in memory at a time, so each checkpoint costs a model load.' }),
     cmpModeSeg, cmpProbe, cmpGen, cmpCkFold,
     el('div', { class: 'pm-row' }, btnCmpStart, btnCmpCancel),
-    cmpProgress, cmpRuleText, cmpSummary, cmpTable, cmpKey, cmpPair);
+    cmpProgress, cmpTick, btnCmpRetry, cmpRuleText, cmpSummary, cmpTable, cmpKey, cmpPair);
   cmpFold.addEventListener('toggle', () => btnCompare.setAttribute('aria-expanded', cmpFold.open ? 'true' : 'false'));
 
   const panel = el('aside', { id: 'pm-panel', class: 'glass hud-el', 'aria-label': 'Prompt mode' },
@@ -1604,7 +1653,7 @@ export function boot(host) {
     const loaded = pm.status && pm.status.loaded && pm.status.loaded.name === selCkpt.value;
     const expect = loaded ? 'usually 0.2–4 s' : 'loading the model first, about 7–10 s, then 0.2–4 s';
     const gen = over && over.gen ? over.gen : genRequest(pm.gen);
-    const plus =gen.max_new_tokens > 0 ? ` + up to ${gen.max_new_tokens} output tokens` : '';
+    const plus = gen.max_new_tokens > 0 ? ` + up to ${gen.max_new_tokens} output tokens` : '';
     // Generation runs on the server; the page only reports it. While the run is in flight the status route says
     // how far it is (one small read per second, never more than one at a time). Nothing here touches the scene.
     let progress = null, polling = false;
@@ -1758,10 +1807,12 @@ export function boot(host) {
     btnCompare.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (open) { cmpFold.scrollIntoView({ block: 'nearest' }); cmpModeBtns[cmp.form.mode === 'generate' ? 1 : 0].focus(); }
   }
+  const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+  // The announced line. Unchanged text is not written again (a rewrite can be read out again); an error changes the
+  // colour only, never the role.
   function setCmpProgress(text, isErr = false) {
-    cmpProgress.textContent = text;
+    setText(cmpProgress, text);
     cmpProgress.classList.toggle('err', isErr);
-    cmpProgress.setAttribute('role', isErr ? 'alert' : 'status');
   }
   // The token selected in the strip becomes the probe target; the tokens before it are the prefix, as ids.
   function useSelected() {
@@ -1793,54 +1844,111 @@ export function boot(host) {
     }
     return el('div', {}, el('div', { class: 'cap', text: cap }), el('pre', { tabindex: '0', 'aria-label': cap, text }));
   }
+  function compareRowEl(r, row, isFirst, probe) {
+    const cls = row.verdict === 'pass' ? 'pass' : row.verdict === 'fail' ? 'fail' : 'none';
+    const glyph = row.verdict === 'pass' ? '● ' : row.verdict === 'fail' ? '✕ ' : '○ ';
+    return el('tr', { class: isFirst ? 'first' : '', 'data-name': r.name, 'data-verdict': row.verdict },
+      el('td', {},
+        el('button', { title: `Run this prompt on ${r.name} and show it on the tower`, 'aria-label': `${r.name}: ${row.word}${row.tag ? `, ${row.tag}` : ''}. Run the prompt on this checkpoint`, text: r.name, onclick: () => openResult(r.name) }),
+        row.tag ? el('span', { class: 'pm-cmp-tag', text: row.tag }) : null),
+      el('td', { text: row.tokens }),
+      el('td', {}, el('span', { class: `pm-v ${cls}`, text: glyph + row.word })),
+      el('td', { class: r.error && !r.probe && !r.generated ? 'err' : '', title: row.full },
+        el('span', { class: 'pm-cmp-main', text: row.detail }),
+        ...row.notes.map((n) => el('span', { class: 'pm-cmp-note', text: n })),
+        row.sub ? el('span', { class: 'pm-cmp-sub', text: row.sub }) : null),
+      el('td', { text: probe ? row.lead : '' }));
+  }
+  // Draws the job. Called on every read, so it changes only what differs from what is shown: a row whose content
+  // changed is replaced (and keeps the keyboard focus if it had it), every other row, the text pair and their
+  // scroll positions are left alone.
   function renderCompare() {
     const job = cmp.job;
     cmpTable.style.display = job ? '' : 'none';
     cmpKey.style.display = job ? '' : 'none';
     if (!job) {
-      cmpRuleText.textContent = ''; cmpSummary.textContent = '';
+      setText(cmpRuleText, ''); setText(cmpSummary, ''); setText(cmpTick, '');
       cmpBody.replaceChildren();
+      cmp.rows = []; cmp.rowsJob = ''; cmp.pairKey = '';
+      cmpPair.replaceChildren();
       cmpPair.style.display = 'none';
       return;
     }
     const spec = job.spec, probe = spec.mode === 'probe';
     setCmpProgress(compareProgressText(job), job.state === 'error');
+    setText(cmpTick, compareTickText(job));
     const pinned = spec.text != null ? spec.text : spec.source_text;
     const what = probe
       ? (spec.target != null ? `Target: “${cmpShown(spec.target)}”.` : `Target: token id ${spec.target_id}, after a prefix of ${spec.prefix_ids.length} token ids.`)
       : spec.rule === 'exact' ? `Expected: “${cmpShown(spec.expected)}”.`
         : spec.rule === 'contains' ? `Accepted: ${spec.accept.map((a) => `“${cmpShown(a)}”`).join(', ')}.`
           : `Regex: ${spec.pattern}`;
-    cmpRuleText.textContent = `Scoring rule: ${job.rule_text}. ${what}${pinned != null ? ` Prompt: “${clip(cmpShown(pinned), 80)}”.` : ''}`;
-    cmpHeadDetail.textContent = probe ? 'Target rank · p' : 'Answer (greedy)';
-    cmpHeadLead.textContent = probe ? 'Leads from' : '';
+    setText(cmpRuleText, `Scoring rule: ${job.rule_text}. ${what}${pinned != null ? ` Prompt: “${clip(cmpShown(pinned), 80)}”.` : ''}`);
+    setText(cmpHeadDetail, probe ? 'Target rank · p' : 'Answer (greedy)');
+    setText(cmpHeadLead, probe ? 'Leads from' : '');
     const s = compareSummary(job.results);
-    cmpSummary.textContent = compareSummaryText(job.results, job.state === 'running');
-    cmpBody.replaceChildren(...job.results.map((r, i) => {
+    setText(cmpSummary, compareSummaryText(job.results, job.state === 'running'));
+    const sameRows = cmp.rowsJob === job.job_id && cmp.rows.length === job.results.length && job.results.every((r, i) => cmp.rows[i].name === r.name);
+    if (!sameRows) { cmpBody.replaceChildren(); cmp.rows = []; cmp.rowsJob = job.job_id; }
+    job.results.forEach((r, i) => {
       const row = compareRow(r, i, s);
-      const cls = row.verdict === 'pass' ? 'pass' : row.verdict === 'fail' ? 'fail' : 'none';
-      const glyph = row.verdict === 'pass' ? '● ' : row.verdict === 'fail' ? '✕ ' : '○ ';
-      return el('tr', { class: i === s.first ? 'first' : '', 'data-name': r.name, 'data-verdict': row.verdict, title: row.timing },
-        el('td', {},
-          el('button', { title: `Run this prompt on ${r.name} and show it on the tower`, 'aria-label': `${r.name}: ${row.word}${row.tag ? `, ${row.tag}` : ''}. Run the prompt on this checkpoint`, text: r.name, onclick: () => openResult(r.name) }),
-          row.tag ? el('span', { class: 'pm-cmp-tag', text: row.tag }) : null),
-        el('td', { text: row.tokens }),
-        el('td', {}, el('span', { class: `pm-v ${cls}`, text: glyph + row.word })),
-        el('td', { title: row.full, text: row.detail }),
-        el('td', { text: probe ? row.lead : '' }));
-    }));
+      const key = JSON.stringify([row, i === s.first, probe]);
+      const old = cmp.rows[i];
+      if (old && old.key === key) return;
+      const tr = compareRowEl(r, row, i === s.first, probe);
+      if (old) {
+        const hadFocus = old.tr.contains(document.activeElement);
+        old.tr.replaceWith(tr);
+        if (hadFocus) tr.querySelector('button').focus();
+      } else cmpBody.append(tr);
+      cmp.rows[i] = { name: r.name, key, tr };
+    });
     // The fail before the first observed pass and that pass, side by side as text.
-    const pair = s.first >= 0 && s.prev >= 0 ? [job.results[s.prev], job.results[s.first]] : null;
-    cmpPair.style.display = pair ? '' : 'none';
-    cmpPair.replaceChildren(...(pair ? [pairColumn(pair[0], 'FAIL, the last before'), pairColumn(pair[1], 'PASS, the first observed')] : []));
+    const pair = s.first >= 0 && s.prev >= 0 ? [[job.results[s.prev], 'FAIL, the last before'], [job.results[s.first], 'PASS, the first observed']] : null;
+    const pairKey = pair ? JSON.stringify(pair.map(([r, v]) => [r.name, v, r.generated || r.probe])) : '';
+    if (pairKey !== cmp.pairKey) {
+      cmp.pairKey = pairKey;
+      cmpPair.style.display = pair ? '' : 'none';
+      cmpPair.replaceChildren(...(pair ? pair.map(([r, v]) => pairColumn(r, v)) : []));
+    }
   }
+  // A job the server answered with. Whatever went wrong with earlier reads is over.
   function applyJob(job) {
     cmp.job = job || null;
+    cmp.fails = 0; cmp.wait = 0; cmp.lost = false;
+    btnCmpRetry.style.display = 'none';
     renderCompare();
     syncMarks();
     const running = !!cmp.job && cmp.job.state === 'running';
-    if (running && !cmp.timer && pm.on) cmp.timer = setInterval(() => { pollCompare(); }, 1000);
+    if (running && !cmp.timer && pm.on) cmp.timer = setInterval(() => { if (cmp.wait > 0) cmp.wait -= 1; else pollCompare(); }, 1000);
     if (!running && cmp.timer) { clearInterval(cmp.timer); cmp.timer = 0; }
+    syncRunButton();
+  }
+  // A read of the job that was not answered. While a job is being followed: wait longer before each next read
+  // (2, 4, 8, 16 s), and after CMP_POLL_GIVE_UP in a row stop following it, say so, and give Run back. The job may
+  // well still be running; the server refuses a run while it is, so nothing is lost by freeing the button.
+  function pollFailed(err) {
+    const d = describeError(err);
+    const why = d.kind === 'network' ? 'the viewer server does not answer' : d.text;
+    cmp.fails += 1;
+    const following = !cmp.lost && !!cmp.job && cmp.job.state === 'running';
+    if (!following) {
+      setCmpProgress(`Could not read the comparison: ${why}.`, true);
+      btnCmpRetry.style.display = '';
+      return;
+    }
+    if (cmp.fails < CMP_POLL_GIVE_UP) {
+      cmp.wait = comparePollWait(cmp.fails);
+      setCmpProgress(`Could not read the comparison (${why}). Trying again, at longer intervals.`, true);
+      return;
+    }
+    if (cmp.timer) { clearInterval(cmp.timer); cmp.timer = 0; }
+    cmp.lost = true;
+    cmp.wait = 0;
+    setText(cmpTick, '');
+    setCmpProgress(`Stopped following the comparison: ${cmp.fails} reads in a row failed (${why}). It may still be running on the server. `
+      + `The results so far are kept below; “Check again” reads it once more. Run is available again (the server refuses a run while a comparison is on).`, true);
+    btnCmpRetry.style.display = '';
     syncRunButton();
   }
   // One read of the job at a time. While it runs this is the only thing the page does for it: text, table rows
@@ -1854,8 +1962,7 @@ export function boot(host) {
       applyJob(st.job);
       if (was && !cmpRunning()) loadStatus();           // the model in memory changed: the limits line says which
     } catch (err) {
-      const d = describeError(err);
-      setCmpProgress(d.kind === 'network' ? 'Cannot reach the viewer server (network error); trying again.' : `Could not read the comparison: ${d.text}`, true);
+      pollFailed(err);
     } finally {
       cmp.polling = false;
     }
@@ -2584,7 +2691,7 @@ export function boot(host) {
       open: (open = true) => openCompare(open), setForm: setCompareForm, useSelected, start: startCompare, cancel: cancelCompare,
       poll: pollCompare, openResult,
       setSubset: (names) => { cmp.subset = Array.isArray(names) ? names.map(String) : null; renderCompareCkpts(); },
-      state: () => ({ form: { ...cmp.form }, sel: cmp.sel ? { pos: cmp.sel.pos, id: cmp.sel.id } : null, subset: cmp.subset ? [...cmp.subset] : null, job: cmp.job, running: cmpRunning(), polling: !!cmp.timer, progress: cmpProgress.textContent }),
+      state: () => ({ form: { ...cmp.form }, sel: cmp.sel ? { pos: cmp.sel.pos, id: cmp.sel.id } : null, subset: cmp.subset ? [...cmp.subset] : null, job: cmp.job, running: cmpRunning(), polling: !!cmp.timer, progress: cmpProgress.textContent, tick: cmpTick.textContent, lost: cmp.lost, fails: cmp.fails }),
     },
     state: () => ({
       on: pm.on, lens: pm.lens, scope: pm.scope, pos: pm.pos, busy: pm.busy, run_id: pm.meta ? pm.meta.run_id : null, status: statusEl.textContent,
