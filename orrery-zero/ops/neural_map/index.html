@@ -5036,7 +5036,54 @@ function liveTokens() {
   const d = state.live;
   return d ? (d.global_tokens_est || d.global_tokens_committed || 0) : 0;
 }
-const tl = { hover: -1, dragging: false, moved: false, downX: 0, geom: null };
+const tl = { hover: -1, dragging: false, moved: false, downX: 0, geom: null, marks: null };
+// Prompt mode's "Compare checkpoints" results on the timeline (set through __orreryPromptHost.setTimelineMarks):
+// one marker per compared checkpoint at its training-token position. Shape and colour both carry the state, so it
+// reads without colour: filled green disc = pass, red cross = fail, hollow grey ring = not tested. `first` rings the
+// first observed pass and joins it to the fail before it (`prev`); a fail after the first pass (`regression`) is ringed.
+function drawTimelineMarks(ctx, w, S) {
+  const m = tl.marks;
+  if (!m) return;
+  const y = 9, xOf = (k) => {
+    let x = Number.isFinite(k.tokens) ? S.geom.X(k.tokens) : NaN;
+    if (!Number.isFinite(x)) { const i = state.index.findIndex((e) => e.id === k.id); x = i >= 0 ? S.xs[i] : NaN; }
+    return Number.isFinite(x) && x >= S.geom.padL - 1 && x <= w - S.geom.padR + 1 ? Math.round(x) + 0.5 : NaN;
+  };
+  let xFirst = NaN, xPrev = NaN;
+  for (const k of m) {
+    const x = xOf(k);
+    if (k.first) xFirst = x;
+    if (k.prev) xPrev = x;
+    if (!Number.isFinite(x)) continue;
+    ctx.lineWidth = 1.8;
+    if (k.state === 'pass') {
+      ctx.fillStyle = '#5ff0b4';
+      ctx.beginPath(); ctx.arc(x, y, 3.6, 0, TAU); ctx.fill();
+    } else if (k.state === 'fail') {
+      ctx.strokeStyle = '#ff6b7f';
+      ctx.beginPath(); ctx.moveTo(x - 3.2, y - 3.2); ctx.lineTo(x + 3.2, y + 3.2); ctx.moveTo(x + 3.2, y - 3.2); ctx.lineTo(x - 3.2, y + 3.2); ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#8496b8'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(x, y, 3, 0, TAU); ctx.stroke();
+    }
+    if (k.first || k.regression) {
+      ctx.strokeStyle = k.first ? '#f3f1e6' : '#ff6b7f'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(x, y, 6.2, 0, TAU); ctx.stroke();
+    }
+  }
+  if (Number.isFinite(xFirst)) {
+    if (Number.isFinite(xPrev) && xFirst - xPrev > 16) {
+      ctx.strokeStyle = 'rgba(95, 240, 180, 0.7)'; ctx.lineWidth = 1.2;
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath(); ctx.moveTo(xPrev + 8, y); ctx.lineTo(xFirst - 8, y); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    const right = xFirst + 10 + ctx.measureText('first observed pass').width <= w;
+    ctx.fillStyle = '#5ff0b4';
+    ctx.textAlign = right ? 'left' : 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText('first observed pass', xFirst + (right ? 10 : -10), y + 12);
+  }
+}
 // Timeline layout that only changes with the canvas size, the token range or the index: tick x positions, axis
 // ticks and the val-loss series. drawTimeline runs every frame while morphing and reuses it.
 const tlStatic = { w: -1, h: -1, lo: NaN, hi: NaN, ver: -1, xs: [], ticks: [], vp: [], vlo: 0, vhi: 1, geom: { X: null, lo: 0, hi: 1, padL: 12, padR: 34, w: 0, xs: [] } };
@@ -5133,6 +5180,8 @@ function drawTimeline() {
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     ctx.fillText('live', x + 6, baseY - 9);
   }
+
+  drawTimelineMarks(ctx, w, S);
 
   // playhead
   const px = Math.round(X(scrubToTok(state.scrubT))) + 0.5;
@@ -6997,6 +7046,9 @@ window.__orreryPromptHost = {
     },
     pause: () => { glide = null; state.playing = false; updatePlayBtn(); requestRender(); },
   },
+  // "Compare checkpoints" markers on the timeline: [{ id, tokens, state: 'pass' | 'fail' | 'untested', first, prev,
+  // regression }] or null to remove them. Redraws the 2-D timeline canvas only; no 3-D frame is asked for.
+  setTimelineMarks: (marks) => { tl.marks = Array.isArray(marks) && marks.length ? marks : null; drawTimeline(); },
 };
 
 // =========================================================================

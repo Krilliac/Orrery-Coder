@@ -36,14 +36,26 @@ Ownership and threads: ``PromptEngine`` owns the loaded model, the tokenizer and
 may be called from any HTTP worker thread; ``run`` is serialised by a non-blocking lock, readers take a short
 state lock and get immutable ``bytes``/JSON-ready values. ``trace`` is a pure function of (model, ids) and is what
 the tests call with a small random model.
+
+Compare checkpoints (``/api/prompt/compare``): the same prompt and one scoring rule are applied to several
+checkpoints in training order (``global_tokens``), one after the other, so the page can show at which saved
+checkpoint the model first gets the prompt right. Two scoring modes: a teacher-forced next-token ``probe`` (rank and
+probability of a target token after the prefix, at the final layer and in the logit lens of every stream) and a
+greedy ``generate`` scored by exact match, "contains any of" or a regex. Generated text is only ever compared as
+text; it is never executed. The job runs on one worker thread that holds the run lock from start to finish, so a
+comparison and a normal run never overlap, and it loads one model at a time: ``_ensure_loaded`` drops the model in
+memory before it reads the next. Results are cached in memory per (checkpoint file, precision, scoring spec).
 """
 from __future__ import annotations
 
+import collections
+import copy
 import gc
 import inspect
 import json
 import math
 import os
+import re
 import secrets
 import sys
 import threading
@@ -61,6 +73,11 @@ os.environ["HIP_VISIBLE_DEVICES"] = "-1"
 
 import numpy as np
 import torch
+
+try:  # third-party, a dependency of transformers. Its matcher takes a timeout; the standard library's re has none.
+    import regex as _regex
+except Exception:  # pragma: no cover - regex scoring is then refused (501); every other rule works
+    _regex = None  # type: ignore[assignment]
 
 MAX_PROMPT_TOKENS = 512
 MAX_PROMPT_CHARS = 32768
@@ -81,6 +98,21 @@ PRECISIONS = ("bf16", "fp32")
 # also the lighter choice: about 4.0 GB peak working set (4.9 GB peak commit) over 512-token runs, against 5.5 GB
 # peak working set for fp32, and no slower.
 DEFAULT_PRECISION = "bf16"
+
+# Compare checkpoints
+COMPARE_SCHEMA = "orrery-prompt-compare-v1"
+COMPARE_MODES = ("probe", "generate")
+COMPARE_RULES = ("exact", "contains", "regex")
+COMPARE_DEFAULT_NEW_TOKENS = 32   # output tokens per checkpoint when a generated-answer request does not say
+COMPARE_MAX_NEW_TOKENS = 64       # hard cap per checkpoint (a comparison repeats the generation for every checkpoint)
+COMPARE_MAX_CHECKPOINTS = 64
+COMPARE_MAX_ACCEPT = 16           # accepted strings of the "contains" rule
+COMPARE_MAX_ANSWER_CHARS = 512    # an expected answer, an accepted string or a typed probe target
+COMPARE_MAX_REGEX_CHARS = 200
+COMPARE_MAX_REGEX_REPEAT = 100    # largest number allowed in a counted repeat {n,m}
+COMPARE_REGEX_TIMEOUT_S = 1.0     # wall-clock limit of one regex search over one generated answer
+COMPARE_CACHE_ENTRIES = 256       # finished per-checkpoint results kept in memory (least recently used go first)
+MAX_TOKEN_ID = 2 ** 31 - 1
 
 
 class PromptError(Exception):
@@ -548,6 +580,305 @@ def first_top1(final_rank: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 # --------------------------------------------------------------------------------------------------------------
+# Compare checkpoints (pure: request -> spec, text -> verdict, model + ids -> probe)
+# --------------------------------------------------------------------------------------------------------------
+# Counted repeats {n}, {n,}, {,m}, {n,m}, and one applied to a group. Two fixed, linear standard-library patterns.
+_COUNTED_REPEAT = re.compile(r"\{\s*(\d*)\s*(?:,\s*(\d*)\s*)?\}")
+_COUNTED_ON_GROUP = re.compile(r"\)\s*\{\s*\d*\s*(?:,\s*\d*\s*)?\}")
+
+
+def check_regex(pattern: Any) -> Any:
+    """Validate and compile the pattern of the "regex" scoring rule. Returns the compiled ``regex`` pattern.
+
+    Choice made here: the third-party ``regex`` module with its ``timeout`` argument, not the standard library's
+    ``re`` (which cannot be interrupted, so one pattern with catastrophic backtracking would hold the run lock for
+    good). ``regex`` is a dependency of transformers, so it is present wherever a checkpoint can be loaded; without
+    it the rule is refused (501) and nothing falls back to ``re``. The timeout bounds matching. Compiling is
+    bounded separately, because ``regex`` expands counted repeats when it compiles (nested ``{999}`` runs out of
+    memory): the pattern is at most ``COMPARE_MAX_REGEX_CHARS`` characters, a counted repeat is at most
+    ``COMPARE_MAX_REGEX_REPEAT`` and may not be applied to a group, so the expansions cannot multiply.
+    """
+    if not isinstance(pattern, str) or not pattern:
+        raise PromptError("pattern must be a non-empty string")
+    if len(pattern) > COMPARE_MAX_REGEX_CHARS:
+        raise PromptError(f"the regex is {len(pattern)} characters; the limit is {COMPARE_MAX_REGEX_CHARS}")
+    if _regex is None:
+        raise PromptError("regex scoring needs the Python 'regex' package on the server (its matcher has a timeout; "
+                          "the standard library's has none). Use 'exact' or 'contains'.", 501)
+    if _COUNTED_ON_GROUP.search(pattern):
+        raise PromptError("the regex applies a counted repeat {n} to a group; that is not accepted here "
+                          "(use * + ? on groups, {n} on single characters and classes)")
+    for m in _COUNTED_REPEAT.finditer(pattern):
+        for num in m.groups():
+            if num and (len(num) > 4 or int(num) > COMPARE_MAX_REGEX_REPEAT):
+                raise PromptError(f"a counted repeat in the regex is larger than {COMPARE_MAX_REGEX_REPEAT}")
+    try:
+        return _regex.compile(pattern)
+    except (_regex.error, MemoryError, RecursionError, OverflowError, ValueError) as exc:
+        raise PromptError(f"the regex does not compile: {str(exc)[:200] or type(exc).__name__}") from None
+
+
+@dataclass(frozen=True)
+class CompareSpec:
+    """One validated comparison: the pinned prompt and what counts as correct. Immutable; ``compiled`` is the
+    compiled pattern of the regex rule (shared, read only) and is not part of the identity."""
+
+    mode: str                              # "probe" | "generate"
+    text: str | None = None                # the prompt (probe: the prefix), tokenised by each checkpoint's tokenizer
+    prefix_ids: tuple[int, ...] | None = None   # probe only: the prefix as token ids instead of text
+    target: str | None = None              # probe: the continuation as text (its first token is the target)
+    target_id: int | None = None           # probe: the target token id
+    rule: str | None = None                # generate: "exact" | "contains" | "regex"
+    expected: str | None = None            # exact
+    accept: tuple[str, ...] = ()           # contains
+    pattern: str | None = None             # regex
+    max_new_tokens: int | None = None      # generate
+    source_text: str | None = None         # not used for scoring: the prompt text a prefix_ids probe came from
+    source_pos: int | None = None          # not used for scoring: the position of the probed token in that run
+    compiled: Any = None
+
+    def key(self) -> str:
+        """Identity of what is scored (the cache key together with the checkpoint): everything except the notes."""
+        return json.dumps([self.mode, self.text, self.prefix_ids, self.target, self.target_id, self.rule,
+                           self.expected, self.accept, self.pattern, self.max_new_tokens], ensure_ascii=False)
+
+    def public(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"mode": self.mode}
+        for name in ("text", "target", "target_id", "rule", "expected", "pattern", "max_new_tokens",
+                     "source_text", "source_pos"):
+            if getattr(self, name) is not None:
+                out[name] = getattr(self, name)
+        if self.prefix_ids is not None:
+            out["prefix_ids"] = list(self.prefix_ids)
+        if self.rule == "contains":
+            out["accept"] = list(self.accept)
+        if self.mode == "generate":
+            out["decoding"] = "greedy"
+        return out
+
+    def rule_text(self) -> str:
+        """The scoring rule in one sentence, shown with every result."""
+        if self.mode == "probe":
+            return ("next-token probe (teacher-forced): pass when no token is more likely than the target right "
+                    "after the prefix, in the model's final output")
+        head = f"generated answer (greedy, at most {self.max_new_tokens} tokens, compared as text, never executed): pass when it "
+        if self.rule == "exact":
+            return head + "equals the expected text after trimming whitespace at both ends"
+        if self.rule == "contains":
+            n = len(self.accept)
+            return head + (f"contains any of the {n} accepted strings" if n > 1 else "contains the accepted string") + " (case-sensitive)"
+        return head + f"matches the regex anywhere in it ('regex' module, {COMPARE_REGEX_TIMEOUT_S:g} s limit per answer)"
+
+
+_COMPARE_FIELDS = {
+    "probe": ("text", "prefix_ids", "target", "target_id"),
+    "generate": ("text", "rule", "expected", "accept", "pattern", "max_new_tokens"),
+}
+_COMPARE_ALL_FIELDS = ("text", "prefix_ids", "target", "target_id", "rule", "expected", "accept", "pattern",
+                       "max_new_tokens", "temperature", "top_p", "seed")
+
+
+def _answer(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PromptError(f"{name} must be a non-empty string")
+    if len(value) > COMPARE_MAX_ANSWER_CHARS:
+        raise PromptError(f"{name} is {len(value)} characters; the limit is {COMPARE_MAX_ANSWER_CHARS}")
+    return value
+
+
+def _prompt_text(value: Any, name: str = "text") -> str:
+    if not isinstance(value, str):
+        raise PromptError(f"{name} must be a string")
+    if not value:
+        raise PromptError("the prompt is empty" if name == "text" else f"{name} is empty")
+    if len(value) > MAX_PROMPT_CHARS:
+        raise PromptError(f"{name} is {len(value)} characters; the limit is {MAX_PROMPT_CHARS}", 413)
+    return value
+
+
+def parse_compare(req: Any) -> CompareSpec:
+    """Validate the body of ``POST /api/prompt/compare`` (without its ``checkpoints`` list, which needs the disk).
+    Pure and lock-free: every malformed request is refused here (HTTP 400; 413 for an oversized prompt; 501 for the
+    regex rule without the ``regex`` package). Nothing is clamped silently, and a field that does not apply to the
+    chosen mode is an error (sampling settings included: comparisons are greedy)."""
+    if not isinstance(req, dict):
+        raise PromptError("body must be a JSON object")
+    mode = req.get("mode")
+    if not isinstance(mode, str) or mode not in COMPARE_MODES:
+        raise PromptError(f"mode must be one of {', '.join(COMPARE_MODES)}")
+    allowed = _COMPARE_FIELDS[mode]
+    for name in _COMPARE_ALL_FIELDS:
+        if name not in allowed and req.get(name) is not None:
+            why = " (comparisons are greedy)" if name in ("temperature", "top_p", "seed") else ""
+            raise PromptError(f"{name} does not apply to mode {mode!r}{why}")
+    source_text = None if req.get("source_text") is None else _prompt_text(req.get("source_text"), "source_text")
+    source_pos = None if req.get("source_pos") is None else _integer(req.get("source_pos"), "source_pos")
+    if source_pos is not None and not 0 <= source_pos <= MAX_PROMPT_TOKENS:
+        raise PromptError(f"source_pos must be in 0..{MAX_PROMPT_TOKENS}")
+    if mode == "probe":
+        has_text, has_ids = req.get("text") is not None, req.get("prefix_ids") is not None
+        if has_text == has_ids:
+            raise PromptError("a probe needs exactly one of text (the prefix) and prefix_ids")
+        text, prefix = None, None
+        if has_text:
+            text = _prompt_text(req.get("text"))
+        else:
+            raw = req.get("prefix_ids")
+            if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_PROMPT_TOKENS:
+                raise PromptError(f"prefix_ids must be a list of 1..{MAX_PROMPT_TOKENS} token ids")
+            prefix = tuple(_integer(t, "prefix_ids[]") for t in raw)
+            if any(not 0 <= t <= MAX_TOKEN_ID for t in prefix):
+                raise PromptError("prefix_ids must be non-negative token ids")
+        has_target, has_tid = req.get("target") is not None, req.get("target_id") is not None
+        if has_target == has_tid:
+            raise PromptError("a probe needs exactly one of target (text) and target_id")
+        target = _answer(req.get("target"), "target") if has_target else None
+        target_id = _integer(req.get("target_id"), "target_id") if has_tid else None
+        if target_id is not None and not 0 <= target_id <= MAX_TOKEN_ID:
+            raise PromptError("target_id must be a non-negative token id")
+        return CompareSpec(mode="probe", text=text, prefix_ids=prefix, target=target, target_id=target_id,
+                           source_text=source_text, source_pos=source_pos)
+    text = _prompt_text(req.get("text"))
+    rule = req.get("rule")
+    if not isinstance(rule, str) or rule not in COMPARE_RULES:
+        raise PromptError(f"rule must be one of {', '.join(COMPARE_RULES)}")
+    for name, owner in (("expected", "exact"), ("accept", "contains"), ("pattern", "regex")):
+        if owner != rule and req.get(name) is not None:
+            raise PromptError(f"{name} does not apply to rule {rule!r}")
+    n = COMPARE_DEFAULT_NEW_TOKENS if req.get("max_new_tokens") is None else _integer(req.get("max_new_tokens"), "max_new_tokens")
+    if not 1 <= n <= COMPARE_MAX_NEW_TOKENS:
+        raise PromptError(f"max_new_tokens must be in 1..{COMPARE_MAX_NEW_TOKENS} for a comparison")
+    expected: str | None = None
+    accept: tuple[str, ...] = ()
+    pattern: str | None = None
+    compiled: Any = None
+    if rule == "exact":
+        expected = _answer(req.get("expected"), "expected")
+    elif rule == "contains":
+        raw = req.get("accept")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= COMPARE_MAX_ACCEPT:
+            raise PromptError(f"accept must be a list of 1..{COMPARE_MAX_ACCEPT} strings")
+        accept = tuple(_answer(a, "accept[]") for a in raw)
+    else:
+        compiled = check_regex(req.get("pattern"))
+        pattern = req.get("pattern")
+    return CompareSpec(mode="generate", text=text, rule=rule, expected=expected, accept=accept, pattern=pattern,
+                       max_new_tokens=n, compiled=compiled, source_text=source_text, source_pos=source_pos)
+
+
+def score_text(spec: CompareSpec, text: str) -> tuple[bool, str | None]:
+    """Whether a generated answer passes the spec's rule, and what matched (the accepted string or the regex match;
+    None for the exact rule and for a fail). The answer is compared as text and nothing else is done with it.
+    A regex search that exceeds ``COMPARE_REGEX_TIMEOUT_S`` raises ``PromptError`` (422): no verdict, not a fail."""
+    if spec.rule == "exact":
+        return text.strip() == (spec.expected or "").strip(), None
+    if spec.rule == "contains":
+        hit = next((a for a in spec.accept if a in text), None)
+        return hit is not None, hit
+    if spec.rule == "regex":
+        try:
+            m = spec.compiled.search(text, timeout=COMPARE_REGEX_TIMEOUT_S)
+        except TimeoutError:
+            raise PromptError(f"the regex did not finish within {COMPARE_REGEX_TIMEOUT_S:g} s on this answer: no verdict", 422) from None
+        return m is not None, (m.group(0)[:COMPARE_MAX_ANSWER_CHARS] if m is not None else None)
+    raise PromptError(f"unknown rule {spec.rule!r}", 500)
+
+
+@torch.no_grad()
+def probe(model: torch.nn.Module, ids: torch.Tensor, target_id: int, *, top_k: int = TOP_K) -> dict[str, Any]:
+    """Teacher-forced next-token probe: feed the prefix ``ids`` ([T] long, CPU) once and report how the model rates
+    ``target_id`` as the token after it. The model must be in eval mode; it is not modified (hooks are removed).
+
+    ``rank`` (0 = no token is more likely; ties share a rank) and ``p`` are read from the model's own output at
+    the last position, ``competitor`` is the most likely token other than the target, ``top`` the ``top_k`` most
+    likely tokens. ``streams`` is the logit lens of the last position for every residual stream (0 = entering
+    layer 0, s = after layer s-1), each with the target's rank and probability and that stream's top token.
+    ``first_lead_stream`` is the first stream where the target ranks first, ``stable_lead_stream`` the first one
+    from which it stays first to the end (None when it does not lead at the end, or never). ``passed`` is
+    ``rank == 0``. Same regime as ``trace`` (``packed_doc_mask=True`` with ``intra_doc_mask``).
+
+    Cost: one forward pass plus one [V] softmax per stream; only the last position's residuals are kept.
+    """
+    if ids.dim() != 1 or ids.numel() < 1:
+        raise PromptError("ids must be a non-empty 1-D tensor")
+    if model.training:
+        raise PromptError("probe needs model.eval()", 500)
+    blocks = _trunk(model)
+    cfg = model.config
+    vocab = int(cfg.vocab_size)
+    target_id = int(target_id)
+    if not 0 <= target_id < vocab:
+        raise PromptError(f"target token id {target_id} is outside this checkpoint's vocabulary (0..{vocab - 1})", 422)
+    resid: list[torch.Tensor | None] = [None] * (len(blocks) + 1)
+    handles: list[Any] = []
+
+    def resid_hook(layer: int) -> Callable[..., None]:
+        def hook(_mod: torch.nn.Module, args: tuple[Any, ...], out: Any) -> None:
+            if layer == 0:
+                resid[0] = args[0][0, -1].detach().clone()
+            resid[layer + 1] = (out[0] if isinstance(out, tuple) else out)[0, -1].detach().clone()
+        return hook
+
+    t0 = time.perf_counter()
+    try:
+        for i, block in enumerate(blocks):
+            handles.append(block.register_forward_hook(resid_hook(i)))
+        kwargs: dict[str, Any] = {"packed_doc_mask": True} if bool(getattr(cfg, "intra_doc_mask", False)) else {}
+        out = model(input_ids=ids.unsqueeze(0), **kwargs)
+    finally:
+        for h in handles:
+            h.remove()
+    t1 = time.perf_counter()
+
+    def read(p: torch.Tensor) -> tuple[int, float, int, float]:
+        """Rank and probability of the target in p ([V] float32), and the most likely other token."""
+        pt = p[target_id]
+        others = p.clone()
+        others[target_id] = -1.0
+        comp = int(others.argmax())
+        return int((p > pt).sum()), float(pt), comp, float(p[comp])
+
+    p_final = torch.softmax(out.logits[0, -1].float(), dim=-1)
+    if not bool(torch.isfinite(p_final).all()):
+        raise PromptError("the model produced non-finite logits", 500)
+    rank, p_t, comp, comp_p = read(p_final)
+    top = torch.topk(p_final, min(top_k, vocab))
+    streams: list[dict[str, Any]] = []
+    for s, r in enumerate(resid):
+        if r is None:
+            raise PromptError(f"residual stream {s} was not captured", 500)
+        p = torch.softmax(logit_lens(model, r.unsqueeze(0))[0], dim=-1)
+        rk, pt, c, cp = read(p)
+        streams.append({"stream": s, "after_layer": s - 1, "rank": rk, "p": pt, "top_id": int(p.argmax()),
+                        "top_p": float(p.max()), "competitor_id": c, "competitor_p": cp})
+    leads = [st["rank"] == 0 for st in streams]
+    first_lead = next((i for i, lead in enumerate(leads) if lead), None)
+    stable: int | None = None
+    for i in range(len(leads) - 1, -1, -1):
+        if not leads[i]:
+            break
+        stable = i
+    return {
+        "target_id": target_id, "rank": rank, "p": p_t, "passed": rank == 0,
+        "competitor": {"id": comp, "p": comp_p},
+        "top": [{"id": int(t), "p": float(v)} for t, v in zip(top.indices.tolist(), top.values.tolist())],
+        "streams": streams, "first_lead_stream": first_lead, "stable_lead_stream": stable,
+        # the last stream is the model's own output path; a different rank there means the two rounded differently
+        "lens_matches_output": streams[-1]["rank"] == rank,
+        "seconds": {"forward": t1 - t0, "lens": time.perf_counter() - t1},
+    }
+
+
+def compare_order(checkpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Checkpoints in training order: by ``global_tokens`` ascending; those without a token count last, by name."""
+    return sorted(checkpoints, key=lambda c: (c.get("global_tokens") is None, c.get("global_tokens") or 0, c["name"]))
+
+
+class _CompareCancelled(Exception):
+    """Raised inside the worker when a cancel arrives during a generation."""
+
+
+# --------------------------------------------------------------------------------------------------------------
 # Checkpoints
 # --------------------------------------------------------------------------------------------------------------
 def discover_checkpoints(exports_dir: Path | None) -> list[dict[str, Any]]:
@@ -639,6 +970,11 @@ class PromptEngine:
         self._busy_since: float | None = None
         self._progress: dict[str, Any] | None = None   # what the run in progress is doing (None when idle)
         self._reaper: threading.Thread | None = None
+        # Compare checkpoints. The job dict is JSON-ready and guarded by _state; the worker thread is its only
+        # writer once it runs. The cache maps (checkpoint file identity, precision, spec key) to a finished result.
+        self._compare: dict[str, Any] | None = None
+        self._compare_cancel = threading.Event()
+        self._compare_cache: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
 
     # ---- status -------------------------------------------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -654,12 +990,20 @@ class PromptEngine:
                     "max_temperature": MAX_TEMPERATURE, "min_temperature": MIN_TEMPERATURE,
                     "threads": min(MAX_THREADS, torch.get_num_threads()), "device": "cpu",
                     "precision": self.precision, "idle_unload_s": self.idle_unload_s, "concurrent_runs": 1,
+                    "compare": {
+                        "modes": list(COMPARE_MODES), "rules": list(COMPARE_RULES), "regex_available": _regex is not None,
+                        "default_max_new_tokens": COMPARE_DEFAULT_NEW_TOKENS, "max_new_tokens": COMPARE_MAX_NEW_TOKENS,
+                        "max_checkpoints": COMPARE_MAX_CHECKPOINTS, "max_accept": COMPARE_MAX_ACCEPT,
+                        "max_answer_chars": COMPARE_MAX_ANSWER_CHARS, "max_regex_chars": COMPARE_MAX_REGEX_CHARS,
+                        "regex_timeout_s": COMPARE_REGEX_TIMEOUT_S, "code_execution": False,
+                    },
                 },
                 "loaded": dict(self._loaded) if self._loaded else None,
                 "busy": busy is not None,
                 "busy_seconds": round(time.time() - busy, 1) if busy is not None else None,
                 "progress": dict(self._progress) if busy is not None and self._progress else None,
                 "run_id": self._run["meta"]["run_id"] if self._run else None,
+                "compare": {"job_id": self._compare["job_id"], "state": self._compare["state"]} if self._compare else None,
             }
 
     # ---- model lifetime -------------------------------------------------------------------------------------
@@ -942,6 +1286,253 @@ class PromptEngine:
                 self._progress = None
             self._run_lock.release()
 
+    # ---- compare checkpoints ----------------------------------------------------------------------------------
+    def _cache_key(self, ck: dict[str, Any], spec_key: str) -> tuple[Any, ...]:
+        # the weight file's size and mtime are part of the identity: a re-export under the same name is not a hit
+        return ck["name"], ck["weights_bytes"], ck["weights_mtime_utc"], self.precision, spec_key
+
+    def compare_status(self) -> dict[str, Any]:
+        """The current or last comparison (JSON-ready copy), or ``{"job": None}``. Any thread; short state lock."""
+        with self._state:
+            job = copy.deepcopy(self._compare)
+        if job is not None:
+            started = job.pop("_started")
+            if job["state"] == "running":
+                job["elapsed_s"] = round(time.time() - started, 1)
+        return {"schema": COMPARE_SCHEMA, "job": job}
+
+    def compare_cancel(self) -> dict[str, Any]:
+        """Ask the running comparison to stop. It stops before the next checkpoint (and between two generated
+        tokens); a model load or a forward pass in progress finishes first. Finished results are kept. Idempotent."""
+        with self._state:
+            if self._compare is not None and self._compare["state"] == "running":
+                self._compare["cancel_requested"] = True
+                self._compare_cancel.set()
+        return self.compare_status()
+
+    def compare_start(self, req: Any) -> dict[str, Any]:
+        """Start a comparison and return its status at once (the work runs on a worker thread; poll
+        ``compare_status``). Everything that can be refused from the request alone is refused before any lock is
+        taken. Raises ``Busy`` (409) while a normal run or another comparison is in progress, except when every
+        requested result is already cached: that needs no model, so it is answered without the run lock.
+
+        Thread affinity: called from an HTTP worker thread. The run lock is acquired here, so that the 409 is
+        immediate, and released by the worker thread when the job ends (``threading.Lock`` allows that)."""
+        spec = parse_compare(req)
+        names = req.get("checkpoints")
+        if names is not None:
+            if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+                raise PromptError("checkpoints must be a non-empty list of checkpoint names (leave it out for all)")
+            if len(set(names)) != len(names):
+                raise PromptError("checkpoints lists a name twice")
+            if len(names) > COMPARE_MAX_CHECKPOINTS:
+                raise PromptError(f"at most {COMPARE_MAX_CHECKPOINTS} checkpoints per comparison")
+        found = compare_order(discover_checkpoints(self.exports_dir))
+        if not found:
+            raise PromptError("no HF export found on the server: nothing to compare", 404)
+        if names is None:
+            chosen = found
+        else:
+            known = {c["name"] for c in found}
+            missing = [n for n in names if n not in known]
+            if missing:
+                raise PromptError(f"unknown checkpoint {missing[0]!r}", 404)
+            wanted = set(names)
+            chosen = [c for c in found if c["name"] in wanted]
+        if len(chosen) > COMPARE_MAX_CHECKPOINTS:
+            raise PromptError(f"{len(chosen)} checkpoints found; at most {COMPARE_MAX_CHECKPOINTS} per comparison: choose a subset")
+        spec_key = spec.key()
+        results: list[dict[str, Any]] = []
+        with self._state:
+            for ck in chosen:
+                res: dict[str, Any] = {
+                    "name": ck["name"], "snapshot_id": ck["snapshot_id"], "global_tokens": ck["global_tokens"],
+                    "step": ck["step"], "val_loss": ck["val_loss"], "state": "pending", "cached": False,
+                    "pass": None, "error": None,
+                }
+                key = self._cache_key(ck, spec_key)
+                hit = self._compare_cache.get(key)
+                if hit is not None:
+                    self._compare_cache.move_to_end(key)
+                    res.update(copy.deepcopy(hit))
+                    res["cached"] = True
+                results.append(res)
+        n_cached = sum(1 for r in results if r["cached"])
+        job: dict[str, Any] = {
+            "job_id": secrets.token_hex(8), "state": "running", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "spec": spec.public(), "rule_text": spec.rule_text(), "precision": self.precision,
+            "total": len(results), "finished": n_cached, "cached": n_cached, "cancel_requested": False,
+            "current": None, "error": None, "elapsed_s": 0.0, "results": results, "_started": time.time(),
+        }
+        if n_cached == len(results):
+            job["state"] = "done"
+            with self._state:
+                if self._compare is not None and self._compare["state"] == "running":
+                    raise Busy("a comparison is already in progress; one at a time")
+                self._compare = job
+            return self.compare_status()
+        if not self._run_lock.acquire(blocking=False):
+            raise Busy("a prompt run or a comparison is already in progress; one at a time")
+        try:
+            self._compare_cancel.clear()
+            with self._state:
+                self._compare = job
+                self._busy_since = time.time()
+                self._progress = {"phase": "compare", "generated": 0, "max_new_tokens": 0}
+            threading.Thread(target=self._compare_worker, args=(job, spec, chosen), name="prompt-compare", daemon=True).start()
+        except BaseException:
+            with self._state:
+                job["state"] = "error"
+                job["error"] = "the comparison could not be started"
+                self._busy_since = None
+                self._progress = None
+            self._run_lock.release()
+            raise
+        return self.compare_status()
+
+    def _compare_worker(self, job: dict[str, Any], spec: CompareSpec, chosen: list[dict[str, Any]]) -> None:
+        """The comparison itself: every checkpoint in order, one model in memory at a time. Runs on its own thread
+        and owns the run lock (acquired by ``compare_start``) until it returns; it always releases it."""
+        t0 = time.perf_counter()
+        state, error = "done", None
+        spec_key = spec.key()
+        try:
+            for i, ck in enumerate(chosen):
+                res = job["results"][i]
+                if res["state"] == "done":
+                    continue                                   # served from the cache
+                if self._compare_cancel.is_set():
+                    state = "cancelled"
+                    break
+                with self._state:
+                    res["state"] = "running"
+                    job["current"] = {"index": i, "name": ck["name"], "phase": "load", "generated": 0, "max_new_tokens": 0}
+                try:
+                    out = self._compare_one(job, ck["name"], spec)
+                except _CompareCancelled:
+                    with self._state:
+                        res["state"] = "pending"
+                    state = "cancelled"
+                    break
+                except PromptError as exc:
+                    out = {"state": "error", "pass": None, "error": str(exc)}
+                except Exception as exc:                       # one bad checkpoint must not end the comparison
+                    print(f"[prompt mode] compare: {ck['name']}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                    traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+                    out = {"state": "error", "pass": None,
+                           "error": f"internal error ({type(exc).__name__}); the details are in the server log"}
+                with self._state:
+                    res.update(out)
+                    job["finished"] += 1
+                    self._last_used = time.time()
+                    if out["state"] == "done":
+                        self._compare_cache[self._cache_key(ck, spec_key)] = copy.deepcopy(out)
+                        while len(self._compare_cache) > COMPARE_CACHE_ENTRIES:
+                            self._compare_cache.popitem(last=False)
+        except BaseException as exc:                           # never leave the run lock held
+            state, error = "error", f"internal error ({type(exc).__name__}); the details are in the server log"
+            print(f"[prompt mode] compare failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        finally:
+            with self._state:
+                for res in job["results"]:
+                    if res["state"] in ("pending", "running"):
+                        res["state"] = "skipped"
+                job["state"], job["error"], job["current"] = state, error, None
+                job["elapsed_s"] = round(time.perf_counter() - t0, 2)
+                self._busy_since = None
+                self._progress = None
+            self._run_lock.release()
+
+    def _compare_phase(self, job: dict[str, Any], phase: str, generated: int = 0, of: int = 0) -> None:
+        with self._state:
+            if job["current"] is not None:
+                job["current"].update(phase=phase, generated=int(generated), max_new_tokens=int(of))
+
+    def _compare_one(self, job: dict[str, Any], name: str, spec: CompareSpec) -> dict[str, Any]:
+        """Score one checkpoint. Caller holds the run lock. The model is referenced only by this frame's locals, so
+        it can be freed as soon as the next ``_ensure_loaded`` drops the engine's reference."""
+        t_start = time.perf_counter()
+        load_s = self._ensure_loaded(name)       # drops the model in memory before it reads this one
+        model, tok = self._model, self._tok
+        self._compare_phase(job, "tokenize")
+        t_tok = time.perf_counter()
+        vocab = int(model.config.vocab_size)
+        if spec.prefix_ids is not None:
+            ids, n_full = list(spec.prefix_ids), len(spec.prefix_ids)
+            if max(ids) >= vocab:
+                raise PromptError(f"the prefix has token id {max(ids)}, outside this checkpoint's vocabulary (0..{vocab - 1})", 422)
+        else:
+            ids_full = list(tok.encode(spec.text, add_special_tokens=False).ids)
+            if not ids_full:
+                raise PromptError("the prompt tokenised to nothing", 422)
+            ids, n_full = ids_full[:MAX_PROMPT_TOKENS], len(ids_full)
+        tok_s = time.perf_counter() - t_tok
+
+        def tok_text(tid: int) -> str:
+            return _visible(tok.decode([tid], skip_special_tokens=False) or (tok.id_to_token(tid) or ""))
+
+        prompt = {"prompt_tokens": len(ids), "prompt_tokens_full": n_full, "truncated": n_full > len(ids)}
+        timing: dict[str, Any] = {"load_s": round(load_s, 2), "tokenize_s": round(tok_s, 4)}
+        if spec.mode == "probe":
+            if spec.target_id is not None:
+                target_id, n_target = spec.target_id, 1
+            else:
+                t_ids = list(tok.encode(spec.target, add_special_tokens=False).ids)
+                if not t_ids:
+                    raise PromptError("the target tokenised to nothing", 422)
+                target_id, n_target = int(t_ids[0]), len(t_ids)
+            self._compare_phase(job, "probe")
+            pr = probe(model, torch.tensor(ids, dtype=torch.long), target_id)
+            timing.update(forward_s=round(pr["seconds"]["forward"], 3), lens_s=round(pr["seconds"]["lens"], 3))
+            body: dict[str, Any] = {
+                **prompt,
+                # a typed target of several tokens is scored on its first token only, and the result says so
+                "target": {"id": target_id, "text": tok_text(target_id), "n_tokens": n_target, "first_token_only": n_target > 1},
+                "rank": pr["rank"], "p": _p6(pr["p"]),
+                "competitor": {"id": pr["competitor"]["id"], "text": tok_text(pr["competitor"]["id"]), "p": _p6(pr["competitor"]["p"])},
+                "top": [{"id": a["id"], "text": tok_text(a["id"]), "p": _p6(a["p"]), "target": a["id"] == target_id} for a in pr["top"]],
+                "streams": [{"stream": st["stream"], "after_layer": st["after_layer"], "rank": st["rank"], "p": _p6(st["p"]),
+                             "top_id": st["top_id"], "top_text": tok_text(st["top_id"]), "top_p": _p6(st["top_p"])}
+                            for st in pr["streams"]],
+                "first_lead_stream": pr["first_lead_stream"], "stable_lead_stream": pr["stable_lead_stream"],
+                "lens_matches_output": pr["lens_matches_output"],
+            }
+            passed, key = bool(pr["passed"]), "probe"
+        else:
+            eos_id = getattr(model.config, "eos_token_id", None)
+            doc_start = getattr(model.config, "bos_token_id", None)
+            use_doc = bool(getattr(model.config, "intra_doc_mask", False))
+            file_sep = tok.token_to_id(FILE_SEP_TOKEN)
+            file_sep_ids = tuple(sorted({int(t) for t in (file_sep, doc_start if use_doc else None) if t is not None}))
+            want = int(spec.max_new_tokens or COMPARE_DEFAULT_NEW_TOKENS)
+            budget = min(want, MAX_PROMPT_TOKENS - len(ids))
+            if budget <= 0:
+                raise PromptError("the prompt already fills the token window: nothing can be generated", 422)
+
+            def on_step(n: int) -> None:
+                if self._compare_cancel.is_set():
+                    raise _CompareCancelled()
+                self._compare_phase(job, "generate", n, budget)
+
+            self._compare_phase(job, "generate", 0, budget)
+            gen = generate(model, torch.tensor(ids, dtype=torch.long), max_new_tokens=budget, eos_id=eos_id,
+                           file_sep_ids=file_sep_ids, on_step=on_step)                      # temperature 0: greedy
+            stop_reason = "window" if gen.stop_reason == "max_new_tokens" and budget < want else gen.stop_reason
+            stop_included = bool(gen.ids) and stop_reason in ("eos", "file_sep")
+            text = tok.decode(gen.ids[:-1] if stop_included else gen.ids, skip_special_tokens=False) if gen.ids else ""
+            self._compare_phase(job, "score", len(gen.ids), budget)
+            t_score = time.perf_counter()
+            passed, matched = score_text(spec, text)
+            timing.update(generate_s=round(gen.seconds, 3), score_s=round(time.perf_counter() - t_score, 4),
+                          tokens_per_s=round(len(gen.ids) / gen.seconds, 2) if gen.seconds > 0 and gen.ids else None)
+            body = {**prompt, "text": text, "n_tokens": len(gen.ids), "stop_reason": stop_reason,
+                    "stop_token_included": stop_included, "decoding": "greedy", "decode": gen.decode,
+                    "decode_reason": gen.decode_reason, "matched": matched}
+            key = "generated"
+        timing.update(total_s=round(time.perf_counter() - t_start, 2), threads=torch.get_num_threads(), device="cpu",
+                      precision=self.precision)
+        return {"state": "done", "pass": passed, "error": None, key: body, "timing": timing}
+
     # ---- readers (immutable results) -------------------------------------------------------------------------
     def _get_run(self, run_id: str) -> dict[str, Any]:
         with self._state:
@@ -1038,6 +1629,8 @@ def handle_get(engine: PromptEngine, path: str, query: str) -> Response:
     try:
         if path == "/api/prompt/status":
             return _json(engine.status())
+        if path == "/api/prompt/compare/status":
+            return _json(engine.compare_status())
         run_id = q.get("run", "")
         if path == "/api/prompt/token":
             return _json(engine.token_info(run_id, q.get("pos")))
@@ -1056,7 +1649,9 @@ def handle_get(engine: PromptEngine, path: str, query: str) -> Response:
 
 def handle_post(engine: PromptEngine, path: str, body: bytes) -> Response:
     try:
-        if path != "/api/prompt/run":
+        if path == "/api/prompt/compare/cancel":      # no body to read: the request itself is the instruction
+            return _json(engine.compare_cancel())
+        if path not in ("/api/prompt/run", "/api/prompt/compare"):
             return _json({"error": f"unknown route {path}"}, 404)
         try:
             req = json.loads(body.decode("utf-8"))
@@ -1064,6 +1659,8 @@ def handle_post(engine: PromptEngine, path: str, body: bytes) -> Response:
             raise PromptError("body must be UTF-8 JSON") from None
         if not isinstance(req, dict):
             raise PromptError("body must be a JSON object")
+        if path == "/api/prompt/compare":
+            return _json(engine.compare_start(req), 202)
         return _json(engine.run(
             req.get("checkpoint"), req.get("text"), max_new_tokens=req.get("max_new_tokens"),
             temperature=req.get("temperature"), top_p=req.get("top_p"), seed=req.get("seed"),

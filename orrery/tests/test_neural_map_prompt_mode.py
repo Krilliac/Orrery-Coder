@@ -423,6 +423,7 @@ PROMPT_JS = MAP_DIR / "prompt_mode.js"
 INDEX_HTML = MAP_DIR / "index.html"
 PROMPT_JS_TEST = Path(__file__).resolve().parent / "js" / "prompt_mode.test.mjs"
 PROMPT_PAGE_JS_TEST = Path(__file__).resolve().parent / "js" / "prompt_mode_page.test.mjs"
+PROMPT_COMPARE_JS_TEST = Path(__file__).resolve().parent / "js" / "prompt_mode_compare.test.mjs"
 
 
 def test_prompt_mode_node_unit_tests_pass() -> None:
@@ -435,15 +436,16 @@ def test_prompt_mode_node_unit_tests_pass() -> None:
         pytest.fail("node is not on PATH: the prompt-mode front-end tests cannot run (this is a failure, not a skip)")
     assert PROMPT_JS_TEST.is_file(), PROMPT_JS_TEST
     assert PROMPT_PAGE_JS_TEST.is_file(), PROMPT_PAGE_JS_TEST
+    assert PROMPT_COMPARE_JS_TEST.is_file(), PROMPT_COMPARE_JS_TEST
     proc = subprocess.run(
-        [node, "--test", "--test-reporter=tap", str(PROMPT_JS_TEST), str(PROMPT_PAGE_JS_TEST)],
+        [node, "--test", "--test-reporter=tap", str(PROMPT_JS_TEST), str(PROMPT_PAGE_JS_TEST), str(PROMPT_COMPARE_JS_TEST)],
         capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(REPO_ROOT), timeout=180,
     )
     out = proc.stdout + "\n" + proc.stderr
     counts = {k: int(v) for k, v in re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", out, re.M)}
     assert proc.returncode == 0, f"node --test failed (exit {proc.returncode}):\n{out[-6000:]}"
     # exit 0 with nothing run would also look green: require the real suite, fully passing
-    assert counts.get("tests", 0) >= 71, f"expected both node suites to run their tests, got {counts}:\n{out[-2000:]}"
+    assert counts.get("tests", 0) >= 90, f"expected the three node suites to run their tests, got {counts}:\n{out[-2000:]}"
     assert counts.get("pass") == counts.get("tests"), counts
     assert counts.get("fail") == 0 and counts.get("cancelled") == 0 and counts.get("skipped") == 0, counts
 
@@ -1160,3 +1162,609 @@ def test_one_run_at_a_time_during_generation_and_no_reap_mid_run(inf: Any, expor
     meta = result["meta"]
     assert meta["output_len"] == 7 and eng.status()["busy"] is False and eng.status()["progress"] is None
     assert len(eng.token_info(meta["run_id"], meta["n_tokens"] - 1)["lens"]) == L + 1
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Compare checkpoints: the same prompt and scoring rule on every checkpoint, in training order
+# --------------------------------------------------------------------------------------------------------------
+CMP_PREFIX = "t7 t8 t9 t10"                     # one document, no document start
+CMP_TOKENS = {"s3": 1_000_000, "s1": 2_000_000, "rig": 3_000_000, "s2": 4_000_000, "zz-no-receipt": None}
+CMP_ORDER = ["s3", "s1", "rig", "s2", "zz-no-receipt"]          # by global_tokens; no token count sorts last
+
+
+def _seeded_model(seed: int) -> torch.nn.Module:
+    """The tiny test model with different weights per seed (a different "checkpoint" of the same architecture)."""
+    model = _model()
+    gen = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.25 * torch.randn(p.shape, generator=gen))
+    return model
+
+
+def _write_export(root: Path, name: str, model: torch.nn.Module, tokens: int | None) -> None:
+    import tokenizers
+
+    hf = root / name / "hf"
+    hf.mkdir(parents=True)
+    model.save_pretrained(str(hf))
+    vocab = {f"t{i}": i for i in range(V)}
+    vocab["<|file_sep|>"] = BOS
+    del vocab[f"t{BOS}"]
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="t3"))
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tok.add_special_tokens(["<|file_sep|>"])
+    tok.save(str(hf / "tokenizer.json"))
+    if tokens is not None:
+        (root / name / "stage_receipt.json").write_text(json.dumps({"global_tokens": tokens, "step": tokens // 1000}), encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def ckpts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Five tiny checkpoints of one architecture with different weights. "rig" is the one the comparisons are
+    rigged for: the probe target is its own top next token and the expected answer is its own greedy output, so
+    it passes by construction; whether another one passes is computed independently in each test."""
+    pytest.importorskip("tokenizers")
+    root = tmp_path_factory.mktemp("compare-exports")
+    models = {"s3": _seeded_model(3), "s1": _seeded_model(1), "rig": _seeded_model(77), "s2": _seeded_model(2),
+              "zz-no-receipt": _seeded_model(9)}
+    for name, model in models.items():
+        _write_export(root, name, model, CMP_TOKENS[name])
+    ids = torch.tensor([7, 8, 9, 10], dtype=torch.long)
+    with torch.no_grad():
+        last = {name: torch.softmax(m(input_ids=ids.unsqueeze(0), packed_doc_mask=True).logits[0, -1].float(), dim=-1)
+                for name, m in models.items()}
+    return {"root": root, "models": models, "ids": ids, "last": last, "target_id": int(last["rig"].argmax())}
+
+
+def _wait_compare(eng: Any, timeout: float = 120.0) -> dict[str, Any]:
+    tick = threading.Event()
+    for _ in range(int(timeout / 0.02)):
+        job = eng.compare_status()["job"]
+        if job is not None and job["state"] != "running":
+            return job
+        tick.wait(0.02)
+    raise AssertionError(f"the comparison did not finish in {timeout} s: {eng.compare_status()}")
+
+
+def _count_loads(inf: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Wraps the model class so that every load is counted and checks, just before each one, how many models loaded
+    earlier are still alive (after a garbage collection). ``alive_before`` must be all zeros: one model at a time."""
+    import gc
+    import weakref
+
+    real_cls = inf._import_model_class()
+    seen: dict[str, Any] = {"loads": [], "alive_before": [], "refs": []}
+
+    class Counting:
+        @staticmethod
+        def from_pretrained(path: str, **kw: Any) -> Any:
+            gc.collect()
+            seen["alive_before"].append(sum(1 for r in seen["refs"] if r() is not None))
+            model = real_cls.from_pretrained(path, **kw)
+            seen["refs"].append(weakref.ref(model))
+            seen["loads"].append(Path(path).parent.name)
+            return model
+
+    monkeypatch.setattr(inf, "_import_model_class", lambda: Counting)
+    return seen
+
+
+def test_probe_matches_trace_and_logit_lens(inf: Any, ckpts: dict[str, Any]) -> None:
+    model, ids = ckpts["models"]["rig"], ckpts["ids"]
+    tr = inf.trace(model, ids, keep_logits=True)
+    p_out = torch.softmax(torch.from_numpy(tr.logits[-1]), dim=-1)
+    top1 = int(p_out.argmax())
+    # the model's own top token as the target: every number has a counterpart in the trace
+    pr = inf.probe(model, ids, top1)
+    assert pr["passed"] is True and pr["rank"] == 0 and pr["target_id"] == top1 == ckpts["target_id"]
+    assert pr["p"] == pytest.approx(float(p_out[top1]), rel=1e-5)
+    assert pr["top"][0]["id"] == top1 and [a["id"] for a in pr["top"]] == torch.topk(p_out, 5).indices.tolist()
+    runner_up = int(torch.topk(p_out, 2).indices[1])
+    assert pr["competitor"]["id"] == runner_up and pr["competitor"]["p"] == pytest.approx(float(p_out[runner_up]), rel=1e-5)
+    assert len(pr["streams"]) == L + 1
+    for s, st in enumerate(pr["streams"]):
+        assert st["stream"] == s and st["after_layer"] == s - 1
+        assert st["rank"] == int(tr.final_rank[s, -1])
+        assert st["p"] == pytest.approx(float(tr.final_p[s, -1]), rel=1e-4, abs=1e-7)
+        assert st["top_id"] == int(tr.lens_ids[s, -1, 0])
+        assert st["top_p"] == pytest.approx(float(tr.lens_p[s, -1, 0]), rel=1e-4)
+    first, stable = inf.first_top1(tr.final_rank)
+    assert pr["first_lead_stream"] == int(first[-1]) and pr["stable_lead_stream"] == int(stable[-1])
+    assert pr["lens_matches_output"] is True and pr["streams"][-1]["rank"] == 0
+
+    # a target that is not the top token: rank and probability straight from the model's logits and from logit_lens
+    order = torch.argsort(p_out, descending=True)
+    for want_rank in (1, 7, V - 1):
+        tid = int(order[want_rank])
+        pr = inf.probe(model, ids, tid)
+        assert pr["passed"] is False and pr["rank"] == int((p_out > p_out[tid]).sum()) == want_rank
+        assert pr["p"] == pytest.approx(float(p_out[tid]), rel=1e-5)
+        assert pr["competitor"]["id"] == top1                    # the strongest competitor of a loser is the winner
+        assert pr["stable_lead_stream"] is None
+        leads = [st["rank"] == 0 for st in pr["streams"]]
+        assert pr["first_lead_stream"] == (leads.index(True) if any(leads) else None)
+    # the lens of an early stream, computed here from the hidden state the model itself produced
+    tid = int(order[3])
+    pr = inf.probe(model, ids, tid)
+    with torch.no_grad():
+        hs = model.model.embed_tokens(ids.unsqueeze(0))[0, -1]
+        p0 = torch.softmax(inf.logit_lens(model, hs.unsqueeze(0))[0], dim=-1)
+    assert pr["streams"][0]["p"] == pytest.approx(float(p0[tid]), rel=1e-4)
+    assert pr["streams"][0]["rank"] == int((p0 > p0[tid]).sum())
+    # nothing is left on the model, and bad input is refused
+    assert all(len(b._forward_hooks) == 0 for b in model.model.trunk)
+    for bad in (-1, V):
+        with pytest.raises(inf.PromptError) as err:
+            inf.probe(model, ids, bad)
+        assert err.value.status == 422
+    with pytest.raises(inf.PromptError):
+        inf.probe(model, torch.zeros(0, dtype=torch.long), 1)
+
+
+def test_compare_probe_runs_in_token_order_with_one_model_in_memory(inf: Any, ckpts: dict[str, Any],
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _count_loads(inf, monkeypatch)
+    eng = _engine(inf, ckpts["root"])
+    target = ckpts["target_id"]
+    started = eng.compare_start({"mode": "probe", "text": CMP_PREFIX, "target": f"t{target}"})
+    assert started["schema"] == "orrery-prompt-compare-v1" and started["job"]["total"] == 5
+    assert [r["name"] for r in started["job"]["results"]] == CMP_ORDER          # training order, known before any load
+    job = _wait_compare(eng)
+    assert job["state"] == "done" and job["finished"] == 5 and job["error"] is None and job["current"] is None
+    assert job["spec"] == {"mode": "probe", "text": CMP_PREFIX, "target": f"t{target}"}
+    assert "teacher-forced" in job["rule_text"] and job["precision"] == "fp32"
+    assert [r["name"] for r in job["results"]] == CMP_ORDER
+    assert [r["global_tokens"] for r in job["results"]] == [CMP_TOKENS[n] for n in CMP_ORDER]
+    # sequential, in that order, and never two models alive: checked before every load
+    assert seen["loads"] == CMP_ORDER
+    assert seen["alive_before"] == [0, 0, 0, 0, 0], seen["alive_before"]
+    import gc
+    gc.collect()
+    assert sum(1 for r in seen["refs"] if r() is not None) == 1            # the last one stays for the next request
+    assert eng.status()["loaded"]["name"] == "zz-no-receipt" and eng.status()["busy"] is False
+    verdicts = {}
+    for r in job["results"]:
+        p_out = ckpts["last"][r["name"]]
+        pr = r["probe"]
+        assert r["state"] == "done" and r["cached"] is False and r["error"] is None
+        assert pr["target"] == {"id": target, "text": f"t{target}", "n_tokens": 1, "first_token_only": False}
+        assert pr["rank"] == int((p_out > p_out[target]).sum())
+        assert pr["p"] == pytest.approx(float(p_out[target]), rel=1e-4, abs=1e-6)
+        assert r["pass"] is (pr["rank"] == 0)
+        others = p_out.clone()
+        others[target] = -1
+        assert pr["competitor"]["id"] == int(others.argmax()) and pr["competitor"]["text"] == f"t{int(others.argmax())}"
+        assert len(pr["streams"]) == L + 1 and pr["streams"][-1]["rank"] == pr["rank"] and pr["lens_matches_output"] is True
+        assert pr["prompt_tokens"] == 4 and pr["truncated"] is False
+        assert sum(a["target"] for a in pr["top"]) == (1 if pr["rank"] < 5 else 0)
+        t = r["timing"]
+        assert t["load_s"] > 0 and t["forward_s"] > 0 and t["lens_s"] >= 0 and t["total_s"] >= t["load_s"] and t["device"] == "cpu"
+        verdicts[r["name"]] = r["pass"]
+    assert verdicts["rig"] is True                                   # rigged: the target is its own top token
+    assert not all(verdicts.values()), "the fixture needs at least one checkpoint that fails"
+    # a typed target of several tokens is scored on its first token, and says so
+    eng.compare_start({"mode": "probe", "text": CMP_PREFIX, "target": f"t{target} t9 t9", "checkpoints": ["rig"]})
+    one = _wait_compare(eng)["results"]
+    assert len(one) == 1 and one[0]["pass"] is True
+    assert one[0]["probe"]["target"] == {"id": target, "text": f"t{target}", "n_tokens": 3, "first_token_only": True}
+    # the same probe by ids (a token selected in a run) is the same measurement
+    eng.compare_start({"mode": "probe", "prefix_ids": [7, 8, 9, 10], "target_id": target, "source_text": CMP_PREFIX,
+                       "source_pos": 4, "checkpoints": ["s1", "rig"]})
+    by_id = _wait_compare(eng)
+    assert by_id["spec"]["prefix_ids"] == [7, 8, 9, 10] and by_id["spec"]["source_pos"] == 4
+    assert [r["name"] for r in by_id["results"]] == ["s1", "rig"]
+    for r in by_id["results"]:
+        ref = next(x for x in job["results"] if x["name"] == r["name"])
+        assert r["pass"] is ref["pass"] and r["probe"]["rank"] == ref["probe"]["rank"] and r["probe"]["p"] == ref["probe"]["p"]
+
+
+def test_compare_generated_answer_scoring_rules(inf: Any, ckpts: dict[str, Any]) -> None:
+    eng = _engine(inf, ckpts["root"])
+    n = 6
+    # what each checkpoint generates greedily, from the normal run route: the independent reference
+    texts = {name: eng.run(name, CMP_PREFIX, max_new_tokens=n)["output"]["text"] for name in CMP_ORDER}
+    want = texts["rig"]
+    words = want.split()
+    assert len(words) >= 2
+    base = {"mode": "generate", "text": CMP_PREFIX, "max_new_tokens": n}
+
+    def run(extra: dict[str, Any]) -> dict[str, Any]:
+        eng.compare_start({**base, **extra})
+        job = _wait_compare(eng)
+        assert job["state"] == "done" and [r["name"] for r in job["results"]] == CMP_ORDER
+        for r in job["results"]:
+            g = r["generated"]
+            assert r["state"] == "done" and g["text"] == texts[r["name"]] and g["decoding"] == "greedy"
+            assert g["n_tokens"] <= n and g["stop_reason"] in inf.STOP_REASONS and g["prompt_tokens"] == 4
+            assert r["timing"]["generate_s"] > 0 and r["timing"]["score_s"] >= 0
+        return job
+
+    # exact match after trimming
+    job = run({"rule": "exact", "expected": f"  {want}\n"})
+    assert job["spec"]["decoding"] == "greedy" and "greedy" in job["rule_text"] and "never executed" in job["rule_text"]
+    assert {r["name"]: r["pass"] for r in job["results"]} == {k: v.strip() == want.strip() for k, v in texts.items()}
+    assert next(r for r in job["results"] if r["name"] == "rig")["pass"] is True
+    assert not all(r["pass"] for r in job["results"]), "the fixture needs a checkpoint whose answer differs"
+    # contains any of
+    accept = ["no such text", " ".join(words[:2])]
+    job = run({"rule": "contains", "accept": accept})
+    for r in job["results"]:
+        hit = next((a for a in accept if a in texts[r["name"]]), None)
+        assert r["pass"] is (hit is not None) and r["generated"]["matched"] == hit
+    assert next(r for r in job["results"] if r["name"] == "rig")["generated"]["matched"] == accept[1]
+    # regex, searched anywhere in the answer
+    import re
+
+    pattern = rf"^{re.escape(words[0])}\s+{re.escape(words[1])}\b"
+    job = run({"rule": "regex", "pattern": pattern})
+    for r in job["results"]:
+        m = re.search(pattern, texts[r["name"]])
+        assert r["pass"] is (m is not None) and r["generated"]["matched"] == (m.group(0) if m else None)
+    assert next(r for r in job["results"] if r["name"] == "rig")["pass"] is True
+
+
+def test_score_text_and_regex_safety_limits(inf: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as _time
+
+    def spec(**kw: Any) -> Any:
+        return inf.parse_compare({"mode": "generate", "text": "x", **kw})
+
+    assert inf.score_text(spec(rule="exact", expected="a b"), " a b \n") == (True, None)
+    assert inf.score_text(spec(rule="exact", expected="a b"), "a  b") == (False, None)
+    assert inf.score_text(spec(rule="exact", expected="a b"), "a b c") == (False, None)
+    assert inf.score_text(spec(rule="contains", accept=["zz", "b c"]), "a b c") == (True, "b c")
+    assert inf.score_text(spec(rule="contains", accept=["B"]), "a b c") == (False, None)          # case-sensitive
+    assert inf.score_text(spec(rule="regex", pattern=r"\d{2,3}\s*\+"), "x = 12 + 3") == (True, "12 +")
+    assert inf.score_text(spec(rule="regex", pattern=r"^\d+$"), "x = 12") == (False, None)
+    assert inf.score_text(spec(rule="regex", pattern=r"(?i)RETURN"), "  return n") == (True, "return")
+
+    # a pattern that backtracks without end is stopped by the clock and gives no verdict (not a fail)
+    monkeypatch.setattr(inf, "COMPARE_REGEX_TIMEOUT_S", 0.2)
+    evil = spec(rule="regex", pattern=r"(a|aa)+$")
+    t0 = _time.perf_counter()
+    with pytest.raises(inf.PromptError) as err:
+        inf.score_text(evil, "a" * 64 + "b")
+    assert err.value.status == 422 and "did not finish" in str(err.value)
+    assert _time.perf_counter() - t0 < 5.0
+
+    # patterns refused before anything is compiled or locked, each quickly
+    t0 = _time.perf_counter()
+    for bad, why in (
+        ("a" * 201, "characters"),                     # too long
+        ("((a{99}){99}){99}", "group"),                # nested counted repeats multiply when compiled
+        ("(?:ab){3}", "group"),
+        ("a{101}", "larger than"), ("a{2,5000}", "larger than"), ("a{99999999999}", "larger than"),
+        ("(unclosed", "does not compile"), ("a**", "does not compile"), ("[z-a]", "does not compile"),
+        ("", "non-empty"),
+    ):
+        with pytest.raises(inf.PromptError) as err:
+            spec(rule="regex", pattern=bad)
+        assert err.value.status == 400 and why in str(err.value), (bad, str(err.value))
+    for not_str in (5, ["a"], {"a": 1}, True):
+        with pytest.raises(inf.PromptError) as err:
+            spec(rule="regex", pattern=not_str)
+        assert err.value.status == 400
+    assert _time.perf_counter() - t0 < 2.0
+    # at the limits it is accepted
+    assert spec(rule="regex", pattern="a{100}[bc]{1,100}" + "d" * 183).pattern.startswith("a{100}")
+    # without the 'regex' package the rule is refused, never run on the standard library's matcher
+    monkeypatch.setattr(inf, "_regex", None)
+    with pytest.raises(inf.PromptError) as err:
+        spec(rule="regex", pattern="abc")
+    assert err.value.status == 501 and "regex" in str(err.value)
+    assert spec(rule="exact", expected="abc").rule == "exact"            # the other rules do not need it
+
+
+CMP_BAD = [
+    ({}, 400, "mode"),
+    ({"mode": "code"}, 400, "mode"),
+    ({"mode": ["probe"]}, 400, "mode"),
+    ({"mode": "probe", "text": CMP_PREFIX}, 400, "target"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "target_id": 1}, 400, "exactly one"),
+    ({"mode": "probe", "target": "t1"}, 400, "exactly one"),
+    ({"mode": "probe", "text": CMP_PREFIX, "prefix_ids": [1], "target": "t1"}, 400, "exactly one"),
+    ({"mode": "probe", "text": "", "target": "t1"}, 400, "empty"),
+    ({"mode": "probe", "text": 7, "target": "t1"}, 400, "string"),
+    ({"mode": "probe", "text": "x" * 32769, "target": "t1"}, 413, "limit"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "   "}, 400, "non-empty"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "x" * 513}, 400, "limit"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target_id": -1}, 400, "target_id"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target_id": 1.5}, 400, "integer"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target_id": True}, 400, "integer"),
+    ({"mode": "probe", "prefix_ids": [], "target_id": 1}, 400, "prefix_ids"),
+    ({"mode": "probe", "prefix_ids": [1, "2"], "target_id": 1}, 400, "integer"),
+    ({"mode": "probe", "prefix_ids": [1, -2], "target_id": 1}, 400, "non-negative"),
+    ({"mode": "probe", "prefix_ids": [1] * 513, "target_id": 1}, 400, "prefix_ids"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "rule": "exact"}, 400, "does not apply"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "max_new_tokens": 4}, 400, "does not apply"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "source_pos": -1}, 400, "source_pos"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "source_text": 5}, 400, "source_text"),
+    ({"mode": "generate", "text": CMP_PREFIX}, 400, "rule"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "python"}, 400, "rule"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exec", "expected": "1"}, 400, "rule"),
+    ({"mode": "generate", "rule": "exact", "expected": "a"}, 400, "string"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact"}, 400, "expected"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": ""}, 400, "expected"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "accept": ["a"]}, 400, "does not apply"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": []}, 400, "accept"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": "a"}, 400, "accept"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": ["a", ""]}, 400, "accept"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": ["a"] * 17}, 400, "accept"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "(a{50}){50}"}, 400, "group"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "regex", "pattern": "x" * 201}, 400, "limit"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "max_new_tokens": 0}, 400, "max_new_tokens"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "max_new_tokens": 65}, 400, "max_new_tokens"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "max_new_tokens": "8"}, 400, "integer"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "temperature": 0.8}, 400, "greedy"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "seed": 3}, 400, "greedy"),
+    ({"mode": "generate", "text": CMP_PREFIX, "rule": "exact", "expected": "a", "target": "t1"}, 400, "does not apply"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "checkpoints": []}, 400, "checkpoints"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "checkpoints": "rig"}, 400, "checkpoints"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "checkpoints": ["rig", 3]}, 400, "checkpoints"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "checkpoints": ["rig", "rig"]}, 400, "twice"),
+    ({"mode": "probe", "text": CMP_PREFIX, "target": "t1", "checkpoints": ["rig", "nope"]}, 404, "unknown checkpoint"),
+]
+
+
+def test_compare_requests_are_validated_before_any_lock(inf: Any, ckpts: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every malformed request is refused with its own status while the run lock is HELD by someone else: a 409
+    here would mean validation came after the lock. No model is loaded for any of them."""
+    seen = _count_loads(inf, monkeypatch)
+    eng = _engine(inf, ckpts["root"])
+    post = lambda body: inf.handle_post(eng, "/api/prompt/compare", body)      # noqa: E731
+    assert eng._run_lock.acquire(blocking=False)
+    try:
+        for raw in (b"\xff", b"[]", b"7", b"not json"):
+            assert post(raw)[0] == 400
+        for body, want, why in CMP_BAD:
+            status, ctype, out = post(json.dumps(body).encode())
+            assert status == want and why in json.loads(out)["error"], (body, status, out)
+            assert ctype.startswith("application/json")
+        # a valid request is the only thing the lock refuses
+        status, _, out = post(json.dumps({"mode": "probe", "text": CMP_PREFIX, "target": "t1"}).encode())
+        assert status == 409 and "one at a time" in json.loads(out)["error"]
+        assert eng.compare_status() == {"schema": "orrery-prompt-compare-v1", "job": None}
+    finally:
+        eng._run_lock.release()
+    assert seen["loads"] == []
+    empty = inf.PromptEngine(ckpts["root"] / "rig" / "hf", precision="fp32", idle_unload_s=0)      # a directory with no export
+    status, _, out = inf.handle_post(empty, "/api/prompt/compare", json.dumps({"mode": "probe", "text": "a", "target": "b"}).encode())
+    assert status == 404 and "nothing to compare" in json.loads(out)["error"]
+    # the limits the page reads
+    lim = eng.status()["limits"]["compare"]
+    assert lim["max_new_tokens"] == 64 and lim["default_max_new_tokens"] == 32 and lim["max_regex_chars"] == 200
+    assert lim["rules"] == ["exact", "contains", "regex"] and lim["code_execution"] is False and lim["regex_available"] is True
+
+
+def test_compare_checkpoint_errors_are_per_checkpoint(inf: Any, ckpts: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+                                                     capsys: pytest.CaptureFixture[str]) -> None:
+    eng = _engine(inf, ckpts["root"])
+    # a token id no checkpoint has: every checkpoint reports it, none passes or fails, and the job still ends
+    eng.compare_start({"mode": "probe", "prefix_ids": [7, V + 5], "target_id": 1, "checkpoints": ["s1", "rig"]})
+    job = _wait_compare(eng)
+    assert job["state"] == "done" and job["finished"] == 2
+    for r in job["results"]:
+        assert r["state"] == "error" and r["pass"] is None and "vocabulary" in r["error"] and "probe" not in r
+    # an unexpected failure in one checkpoint: the others are still scored, and no local path reaches the page
+    real_probe = inf.probe
+    calls = {"n": 0}
+
+    def flaky(*a: Any, **k: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError(r"boom at C:\secret\path")
+        return real_probe(*a, **k)
+
+    monkeypatch.setattr(inf, "probe", flaky)
+    eng.compare_start({"mode": "probe", "text": CMP_PREFIX, "target_id": ckpts["target_id"], "checkpoints": ["s1", "rig"]})
+    job = _wait_compare(eng)
+    first, second = job["results"]
+    assert first["state"] == "error" and first["pass"] is None and "RuntimeError" in first["error"] and "secret" not in first["error"]
+    assert second["state"] == "done" and second["pass"] is True
+    assert "secret" in capsys.readouterr().err
+    assert eng.status()["busy"] is False
+    # errors are not cached: the next comparison measures that checkpoint again
+    eng.compare_start({"mode": "probe", "text": CMP_PREFIX, "target_id": ckpts["target_id"], "checkpoints": ["s1", "rig"]})
+    job = _wait_compare(eng)
+    assert [(r["state"], r["cached"]) for r in job["results"]] == [("done", False), ("done", True)]
+    # a checkpoint that cannot be loaded for lack of RAM is an error of that checkpoint, with the reason
+    low = _engine(inf, ckpts["root"], free_ram_gb=lambda: 0.5)
+    low.compare_start({"mode": "probe", "text": CMP_PREFIX, "target_id": 1, "checkpoints": ["rig"]})
+    job = _wait_compare(low)
+    assert job["results"][0]["state"] == "error" and "free RAM" in job["results"][0]["error"] and low.status()["loaded"] is None
+
+
+def test_compare_cancel_keeps_finished_results_and_frees_the_lock(inf: Any, ckpts: dict[str, Any],
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _engine(inf, ckpts["root"])
+    assert eng.compare_cancel() == {"schema": "orrery-prompt-compare-v1", "job": None}       # nothing to cancel: no error
+    entered, release = threading.Event(), threading.Event()
+    real_probe = inf.probe
+    calls: list[int] = []
+
+    def gated(*a: Any, **k: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 2:                              # hold the second checkpoint until the test has cancelled
+            entered.set()
+            assert release.wait(30)
+        return real_probe(*a, **k)
+
+    monkeypatch.setattr(inf, "probe", gated)
+    body = {"mode": "probe", "text": CMP_PREFIX, "target_id": ckpts["target_id"]}
+    eng.compare_start(body)
+    try:
+        assert entered.wait(60)
+        mid = eng.compare_status()["job"]
+        assert mid["state"] == "running" and mid["finished"] == 1 and mid["current"]["name"] == "s1" and mid["current"]["phase"] == "probe"
+        assert [r["state"] for r in mid["results"]] == ["done", "running", "pending", "pending", "pending"]
+        assert mid["elapsed_s"] >= 0 and mid["cancel_requested"] is False
+        status, _, out = inf.handle_post(eng, "/api/prompt/compare/cancel", b"")
+        assert status == 200 and json.loads(out)["job"]["cancel_requested"] is True
+        assert json.loads(out)["job"]["state"] == "running"          # the checkpoint in flight finishes first
+    finally:
+        release.set()
+    job = _wait_compare(eng)
+    assert job["state"] == "cancelled" and job["finished"] == 2 and job["current"] is None
+    assert [r["state"] for r in job["results"]] == ["done", "done", "skipped", "skipped", "skipped"]
+    assert all(r["pass"] is None for r in job["results"][2:]) and len(calls) == 2
+    assert eng.status()["busy"] is False
+    monkeypatch.setattr(inf, "probe", real_probe)
+    # the lock is free again, and what was finished is not measured twice
+    assert eng.run("rig", CMP_PREFIX, max_new_tokens=0)["n_tokens"] == 4
+    eng.compare_start(body)
+    job = _wait_compare(eng)
+    assert job["state"] == "done" and job["cancel_requested"] is False
+    assert [r["cached"] for r in job["results"]] == [True, True, False, False, False]
+
+    # a cancel that arrives while a checkpoint is generating stops between two tokens
+    real_generate = inf.generate
+
+    def cancel_mid_generation(*a: Any, **k: Any) -> Any:
+        if Path(eng.status()["loaded"]["name"]).name == "s1":
+            eng.compare_cancel()
+        return real_generate(*a, **k)
+
+    monkeypatch.setattr(inf, "generate", cancel_mid_generation)
+    eng.compare_start({"mode": "generate", "text": CMP_PREFIX, "rule": "contains", "accept": ["t1"], "max_new_tokens": 8})
+    job = _wait_compare(eng)
+    assert job["state"] == "cancelled" and job["finished"] == 1
+    assert [r["state"] for r in job["results"]] == ["done", "skipped", "skipped", "skipped", "skipped"]
+    assert "generated" not in job["results"][1] and eng.status()["busy"] is False
+
+
+def test_compare_cache_answers_without_a_model(inf: Any, ckpts: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    seen = _count_loads(inf, monkeypatch)
+    eng = _engine(inf, ckpts["root"])
+    body = {"mode": "probe", "text": CMP_PREFIX, "target_id": ckpts["target_id"], "checkpoints": ["s3", "s1", "rig"]}
+    eng.compare_start(body)
+    first = _wait_compare(eng)
+    assert seen["loads"] == ["s3", "s1", "rig"] and first["cached"] == 0
+    # the same comparison again: finished in the answer to the POST itself, even while a normal run holds the lock
+    assert eng._run_lock.acquire(blocking=False)
+    try:
+        status, _, out = inf.handle_post(eng, "/api/prompt/compare", json.dumps(body).encode())
+        again = json.loads(out)["job"]
+        assert status == 202 and again["state"] == "done" and again["cached"] == 3 and again["finished"] == 3
+        assert again["job_id"] != first["job_id"]
+        for a, b in zip(first["results"], again["results"]):
+            assert b["cached"] is True and b["pass"] is a["pass"] and b["probe"] == a["probe"] and b["timing"] == a["timing"]
+        # one checkpoint more is not fully cached: that needs the lock
+        more = {**body, "checkpoints": ["s3", "s1", "rig", "s2"]}
+        assert inf.handle_post(eng, "/api/prompt/compare", json.dumps(more).encode())[0] == 409
+    finally:
+        eng._run_lock.release()
+    assert seen["loads"] == ["s3", "s1", "rig"]
+    eng.compare_start(more)
+    job = _wait_compare(eng)
+    assert [r["cached"] for r in job["results"]] == [True, True, True, False] and seen["loads"][3:] == ["s2"]
+    # another scoring spec is another measurement
+    eng.compare_start({**body, "target_id": (ckpts["target_id"] + 1) % V, "checkpoints": ["rig"]})
+    job = _wait_compare(eng)
+    assert job["results"][0]["cached"] is False and job["results"][0]["pass"] is False
+    # and so is a weight file that changed under the same name
+    weights = ckpts["root"] / "s3" / "hf" / "model.safetensors"
+    st = weights.stat()
+    os.utime(weights, (st.st_atime, st.st_mtime + 120))
+    try:
+        eng.compare_start(body)
+        job = _wait_compare(eng)
+        assert [r["cached"] for r in job["results"]] == [False, True, True]
+    finally:
+        os.utime(weights, (st.st_atime, st.st_mtime))
+    # the cache is bounded
+    monkeypatch.setattr(inf, "COMPARE_CACHE_ENTRIES", 2)
+    eng.compare_start({**body, "target_id": (ckpts["target_id"] + 2) % V})
+    _wait_compare(eng)
+    assert len(eng._compare_cache) == 2
+
+
+def test_a_comparison_and_a_normal_run_never_overlap(inf: Any, ckpts: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _engine(inf, ckpts["root"], idle_unload_s=0.1)
+    entered, release = threading.Event(), threading.Event()
+    real_probe = inf.probe
+
+    def slow_probe(*a: Any, **k: Any) -> Any:
+        entered.set()
+        assert release.wait(30)
+        return real_probe(*a, **k)
+
+    monkeypatch.setattr(inf, "probe", slow_probe)
+    body = {"mode": "probe", "text": CMP_PREFIX, "target_id": ckpts["target_id"], "checkpoints": ["rig", "s2"]}
+    eng.compare_start(body)
+    try:
+        assert entered.wait(60)
+        st = eng.status()
+        assert st["busy"] is True and st["progress"]["phase"] == "compare" and st["compare"]["state"] == "running"
+        with pytest.raises(inf.Busy) as busy:
+            eng.run("rig", CMP_PREFIX)
+        assert busy.value.status == 409
+        status, _, out = inf.handle_post(eng, "/api/prompt/run", json.dumps({"checkpoint": "rig", "text": CMP_PREFIX}).encode())
+        assert status == 409
+        with pytest.raises(inf.Busy):
+            eng.compare_start({**body, "checkpoints": ["s1"]})
+        assert eng.unload() is False
+        threading.Event().wait(0.5)                      # several idle-reaper periods: the model stays under the job
+        assert eng.status()["loaded"] is not None
+    finally:
+        release.set()
+    job = _wait_compare(eng)
+    assert job["state"] == "done" and [r["state"] for r in job["results"]] == ["done", "done"]
+    monkeypatch.setattr(inf, "probe", real_probe)
+
+    # the other way round: a normal run in flight refuses a comparison, and nothing of it starts
+    entered.clear()
+    release.clear()
+    real_trace = inf.trace
+
+    def slow_trace(*a: Any, **k: Any) -> Any:
+        entered.set()
+        assert release.wait(30)
+        return real_trace(*a, **k)
+
+    monkeypatch.setattr(inf, "trace", slow_trace)
+    result: dict[str, Any] = {}
+    th = threading.Thread(target=lambda: result.setdefault("meta", eng.run("rig", CMP_PREFIX, max_new_tokens=0)))
+    th.start()
+    try:
+        assert entered.wait(60)
+        fresh = {"mode": "probe", "text": CMP_PREFIX, "target": "t9"}
+        status, _, out = inf.handle_post(eng, "/api/prompt/compare", json.dumps(fresh).encode())
+        assert status == 409 and "one at a time" in json.loads(out)["error"]
+        assert eng.compare_status()["job"]["job_id"] == job["job_id"]          # the earlier job is still the one on show
+    finally:
+        release.set()
+        th.join(30)
+    assert result["meta"]["n_tokens"] == 4 and eng.status()["busy"] is False
+
+
+def test_compare_routes_on_the_real_server(live_server: tuple[Any, str]) -> None:
+    srv_mod, base = live_server
+    good = {"Content-Type": "application/json", "X-Orrery-Token": srv_mod.CSRF_TOKEN}
+    assert json.loads(_http(base + "/api/prompt/compare/status")[2]) == {"schema": "orrery-prompt-compare-v1", "job": None}
+    payload = json.dumps({"mode": "generate", "text": PROMPT, "rule": "regex", "pattern": r"t\d+", "max_new_tokens": 3}).encode()
+    # starting and cancelling are POSTs behind the page's CSRF token
+    assert _http(base + "/api/prompt/compare", data=payload, headers={"Content-Type": "application/json"})[0] == 403
+    assert _http(base + "/api/prompt/compare/cancel", data=b"", headers={"X-Orrery-Token": "wrong"})[0] == 403
+    assert _http(base + "/api/prompt/compare")[0] == 404
+    assert json.loads(_http(base + "/api/prompt/compare/status")[2])["job"] is None
+    assert _http(base + "/api/prompt/compare", data=b'{"mode":"generate"}', headers=good)[0] == 400
+    status, _, body = _http(base + "/api/prompt/compare", data=payload, headers=good)
+    assert status == 202, body
+    job_id = json.loads(body)["job"]["job_id"]
+    tick = threading.Event()
+    for _ in range(3000):
+        job = json.loads(_http(base + "/api/prompt/compare/status")[2])["job"]
+        if job["state"] != "running":
+            break
+        tick.wait(0.02)
+    assert job["job_id"] == job_id and job["state"] == "done" and job["total"] == 1
+    res = job["results"][0]
+    assert res["name"] == "tiny-0.01B" and res["state"] == "done" and res["pass"] is True
+    assert res["generated"]["decoding"] == "greedy" and res["generated"]["matched"].startswith("t")
+    status, _, body = _http(base + "/api/prompt/compare/cancel", data=b"", headers=good)
+    assert status == 200 and json.loads(body)["job"]["state"] == "done"            # nothing running: unchanged
+    st = json.loads(_http(base + "/api/prompt/status")[2])
+    assert st["busy"] is False and st["compare"] == {"job_id": job_id, "state": "done"}

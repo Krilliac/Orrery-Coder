@@ -652,7 +652,7 @@ test('after a run the two read-once paragraphs fold to a summary line; a warning
   pp.open();
   await flush();
   const folds = [byId('pm-limits-fold'), byId('pm-mask-fold')];
-  assert.deepEqual(body.querySelectorAll('details').map((d) => d.id), ['pm-sampling', 'pm-limits-fold', 'pm-mask-fold', 'pm-output', 'pm-out-about']);
+  assert.deepEqual(body.querySelectorAll('details').map((d) => d.id), ['pm-sampling', 'pm-limits-fold', 'pm-cmp', 'pm-cmp-ckfold', 'pm-mask-fold', 'pm-output', 'pm-out-about']);
   assert.equal(folds[0].open, false, 'server limits are folded once a run is shown');
   assert.equal(folds[1].open, false);
   assert.match(folds[1].textContent, /^Mask: intra-document, 1 document · checked/);
