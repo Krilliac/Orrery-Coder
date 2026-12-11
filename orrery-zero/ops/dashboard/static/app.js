@@ -241,6 +241,76 @@ function fmtAge(sec) {
   return (sec / 3600).toFixed(1) + "h ago";
 }
 
+/* Node1 card. Two independent sources describe Node1: the SSH probe (`data.node1`, needs
+   ORRERY_NODE1_SSH_HOST on the dashboard server) and the DiLoCo sync rows of metrics.jsonl
+   (`metrics.sync_series`, the same rows the tok/s chart draws). Without an SSH host nothing is probed, so
+   the card says the status is not configured and never "unreachable" or "stopped"; a configured host that
+   does not answer stays UNREACHABLE. Both helpers are pure and return plain text (never HTML). */
+const NODE1_EVIDENCE_ROUNDS = 5;
+const NODE1_UNCONFIGURED_NOTE = "Node1 status not configured: set ORRERY_NODE1_SSH_HOST (see start_dashboard.ps1).";
+const NODE1_CONTROLS_OFF = "Disabled: the dashboard has no SSH host for Node1 (ORRERY_NODE1_SSH_HOST is not set).";
+
+function node1SyncEvidence(syncSeries, nowMs) {
+  const rounds = (Array.isArray(syncSeries) ? syncSeries : [])
+    .filter((r) => r && typeof r === "object")
+    .slice(-NODE1_EVIDENCE_ROUNDS);
+  if (!rounds.length) return null;
+  const contributing = rounds.filter((r) => Number(r.remote_tokens) > 0);
+  const last = contributing.length ? contributing[contributing.length - 1] : null;
+  const at = last && last.time_utc ? Date.parse(last.time_utc) : NaN;
+  return {
+    rounds: rounds.length,
+    contributing: contributing.length,
+    version: last && last.version !== undefined && last.version !== null ? last.version : null,
+    ageSec: Number.isFinite(at) && Number.isFinite(nowMs) ? Math.max(0, (nowMs - at) / 1000) : null,
+  };
+}
+
+function node1EvidenceText(ev) {
+  if (!ev) return "";
+  const span = ev.rounds === 1 ? "the last DiLoCo sync" : `the last ${ev.rounds} DiLoCo syncs`;
+  if (!ev.contributing) return `From metrics: no Node1 tokens in ${span}.`;
+  const latest = [ev.version !== null ? "v" + ev.version : "", ev.ageSec !== null ? fmtAge(ev.ageSec) : ""].filter(Boolean);
+  const share = ev.rounds === 1 ? span : `${ev.contributing} of ${span}`;
+  return `From metrics: Node1 contributed tokens in ${share}${latest.length ? ` (latest ${latest.join(", ")})` : ""}.`;
+}
+
+function node1CardView(n1, syncSeries, isCloud, nowMs) {
+  const n = n1 && typeof n1 === "object" ? n1 : {};
+  const evidence = node1EvidenceText(node1SyncEvidence(syncSeries, nowMs));
+  const view = { pill: "", cls: "pill", pillTitle: "", note: "", noteTitle: "", evidence: "", controlsOff: false, controlsTitle: "" };
+  if (n.status === "unconfigured") {
+    view.pill = "STATUS NOT CONFIGURED";
+    view.pillTitle = "No SSH host is set, so Node1 is not probed. This says nothing about whether the worker is running.";
+    view.note = (n.status_detail ? String(n.status_detail) : NODE1_UNCONFIGURED_NOTE) + " Controls are off until then.";
+    view.evidence = evidence;
+    view.controlsOff = true;
+    view.controlsTitle = NODE1_CONTROLS_OFF;
+  } else if (!n.reachable) {
+    if (n.status === "initializing") {
+      view.pill = "PROBING…";
+      view.cls = "pill warn";
+    } else {
+      view.pill = "UNREACHABLE";
+      view.cls = "pill warn";
+      view.note = "SSH probe of Node1 failed: the configured host did not answer.";
+      view.noteTitle = n.ssh_err ? String(n.ssh_err) : "";
+      view.evidence = evidence;
+    }
+  } else if (n.worker_running) {
+    view.pill = "CONNECTED";
+    view.cls = "pill ok";
+  } else if (isCloud) {
+    view.pill = "PAUSED · RELAY";
+    view.cls = "pill info";
+    view.pillTitle = "Paused while the HF cloud relay trains";
+  } else {
+    view.pill = "STOPPED";
+    view.cls = "pill bad";
+  }
+  return view;
+}
+
 /* Freshness of the HF relay. The bridge reports five separate clocks: the last poll attempt, the last backend
    answer, the last observed step advance, the last checkpoint upload and the last eval. A poll is not
    progress, so the line under "Last Update" is built from the step advance and the backend answer, and the
@@ -2027,20 +2097,26 @@ function applyStatus(data) {
   }
 
   const np = document.getElementById("node1StatusPill");
-  np.title = n1.reachable && !n1.worker_running && isCloud ? "Paused while the HF cloud relay trains" : "";
-  if (!n1.reachable) {
-    np.textContent = n1.status === "initializing" ? "PROBING…" : "UNREACHABLE";
-    np.className = "pill warn";
-  } else if (n1.worker_running) {
-    np.textContent = "CONNECTED";
-    np.className = "pill ok";
-  } else if (isCloud) {
-    np.textContent = "PAUSED · RELAY";
-    np.className = "pill info";
-  } else {
-    np.textContent = "STOPPED";
-    np.className = "pill bad";
+  const nv = node1CardView(n1, m.sync_series, isCloud, Date.now());
+  np.textContent = nv.pill;
+  np.className = nv.cls;
+  np.title = nv.pillTitle;
+  const nNote = $("node1Note"), nEvidence = $("node1Evidence");
+  if (nNote) {
+    nNote.textContent = nv.note;
+    nNote.title = nv.noteTitle;
+    nNote.hidden = !nv.note;
   }
+  if (nEvidence) {
+    nEvidence.textContent = nv.evidence;
+    nEvidence.hidden = !nv.evidence;
+  }
+  ["node1StartBtn", "node1RestartBtn", "node1StopBtn", "node1HealthBtn"].forEach((id) => {
+    const b = $(id);
+    if (!b) return;
+    b.disabled = nv.controlsOff;
+    b.title = nv.controlsTitle;
+  });
   document.getElementById("node1Share").textContent = m.steady_node1_tok_s ? `${fmtNum(m.steady_node1_tok_s, 0)} tok/s (${fmtNum(m.node1_share_pct, 1)}%)` : "—";
   document.getElementById("node1Ram").textContent = n1.free_ram_gb != null ? `${n1.free_ram_gb} / ${orDash(n1.total_ram_gb)} GB` : "—";
   document.getElementById("node1Whea").textContent = n1.display_whea_4h != null ? `${n1.display_whea_4h} events` : "—";
@@ -2323,12 +2399,17 @@ async function controlCoord(action) {
 }
 
 async function controlNode1(action) {
+  if (lastStatus && lastStatus.node1 && lastStatus.node1.status === "unconfigured") {
+    toast(NODE1_UNCONFIGURED_NOTE, "bad");
+    return;
+  }
   if ((action === "stop" || action === "restart") && !confirm(`Really ${action.toUpperCase()} the live Node1 RX 9060 XT Worker?`)) {
     return;
   }
   const r = await apiPost("/api/control/node1", { action });
   if (action === "health") {
-    toast(r.ok ? `Node1 healthy · Free RAM ${r.node1.free_ram_gb} GB · WHEA 4h=${r.node1.display_whea_4h}` : "Node1 unreachable", r.ok ? "ok" : "bad");
+    const failed = r.status === "unconfigured" ? (r.error || NODE1_UNCONFIGURED_NOTE) : "Node1 unreachable";
+    toast(r.ok ? `Node1 healthy · Free RAM ${r.node1.free_ram_gb} GB · WHEA 4h=${r.node1.display_whea_4h}` : failed, r.ok ? "ok" : "bad");
   } else {
     toast(r.ok ? r.message : (r.error || "Node1 action failed"), r.ok ? "ok" : "bad");
   }

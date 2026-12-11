@@ -230,11 +230,13 @@
               <div><span title="Node1 free RAM">Free RAM</span><b id="node1Ram">—</b></div>
               <div><span title="Display / WHEA events in the last 4 hours">WHEA 4h</span><b id="node1Whea">—</b></div>
             </div>
+            <div class="hw-note" id="node1Note" role="status" hidden></div>
+            <div class="hw-note hw-note-evidence" id="node1Evidence" hidden></div>
             <div class="btn-row hw-actions">
-              <button class="good" onclick="controlNode1('start')">Start / Join</button>
-              <button class="primary" onclick="controlNode1('restart')">Restart</button>
-              <button class="danger" onclick="controlNode1('stop')">Stop</button>
-              <button class="ghost" onclick="controlNode1('health')">Probe Health</button>
+              <button class="good" id="node1StartBtn" onclick="controlNode1('start')">Start / Join</button>
+              <button class="primary" id="node1RestartBtn" onclick="controlNode1('restart')">Restart</button>
+              <button class="danger" id="node1StopBtn" onclick="controlNode1('stop')">Stop</button>
+              <button class="ghost" id="node1HealthBtn" onclick="controlNode1('health')">Probe Health</button>
             </div>
           </div>
         </div>

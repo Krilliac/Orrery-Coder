@@ -818,6 +818,9 @@ button.toggle[aria-pressed="true"]::before { background: var(--accent); box-shad
 }
 .hw-connect input { min-width: 0; font-family: var(--font-mono); font-size: var(--fs-sm); padding: 5px 9px; }
 .hw-actions { padding-top: 10px; border-top: 1px solid var(--border); }
+.hw-note { margin: 0 0 8px; font-size: var(--fs-xs); line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
+.hw-note-evidence { color: var(--muted); }
+.hw-note[hidden] { display: none; }
 .hw-actions button, .hw-connect button { font-size: var(--fs-sm); padding: 5px 10px; }
 
 .btn-link {

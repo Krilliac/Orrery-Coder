@@ -67,7 +67,7 @@ def test_dashboard_frontend_node_suite() -> None:
     # An exit code of 0 with nothing run would be a check that stopped checking.
     total, passed, failed = (_summary_count(output, k) for k in ("tests", "pass", "fail"))
     skipped, cancelled = _summary_count(output, "skipped"), _summary_count(output, "cancelled")
-    assert total >= 23, f"expected at least 23 JavaScript tests, the runner reported {total}"
+    assert total >= 26, f"expected at least 26 JavaScript tests, the runner reported {total}"
     assert failed == 0 and cancelled == 0 and skipped == 0, output[-8000:]
     assert passed == total, f"{passed} of {total} JavaScript tests passed"
 

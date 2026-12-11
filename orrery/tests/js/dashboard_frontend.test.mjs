@@ -26,7 +26,7 @@ const EXPORTED = [
   "lossSummary", "tpsSummary", "paintLoss", "renderLossChart", "savePrefs", "syncRounds",
   "brandModeText", "fmtParamsShort", "applyStatus", "refreshAll", "pollTick",
   "playgroundGuard", "syncPlaygroundGuard", "playgroundStats", "runPlayground",
-  "relayFreshness",
+  "relayFreshness", "node1SyncEvidence", "node1EvidenceText", "node1CardView", "controlNode1",
   "MODEL_SPEC_FALLBACK", "prefs",
 ];
 const EPILOGUE = `
@@ -789,4 +789,118 @@ test("ETA chips are suspended while progress is stale, and say why", () => {
   t.applyStatus({ mode: "hf_cloud", metrics: { next_stage_b: 3 }, cloud_relay: relayAt({}) });
   assert.deepEqual(chips().map((c) => c.slice(-1)), ["—", "—", "—"]);
   assert.equal(el("progEta").title, "");
+});
+
+const NODE1_BUTTONS = ["node1StartBtn", "node1RestartBtn", "node1StopBtn", "node1HealthBtn"];
+// Five DiLoCo sync rows as /api/status reports them; `remote_tokens` is Node1's part of each round.
+const syncRows = (remote, lastAgoSec) => remote.map((rt, i) => ({
+  version: 100 + i, step: 1000 + i * 10, main_tokens: 1_310_720, remote_tokens: rt,
+  committed_tok_s: 12000, main_tok_s: 9000, node1_tok_s: rt ? 3000 : 0,
+  time_utc: new Date(Date.now() - (lastAgoSec + (remote.length - 1 - i) * 120) * 1000).toISOString(),
+}));
+
+test("Node1 without an SSH host reads as not configured, never as unreachable or stopped", async () => {
+  const app = load();
+  const { t, el, errors } = app;
+  t.applyStatus({
+    metrics: { steady_node1_tok_s: 3000, node1_share_pct: 25, sync_series: syncRows([655360, 655360, 0, 655360, 655360], 180) },
+    node1: { reachable: false, worker_running: false, status: "unconfigured" },
+  });
+  assert.deepEqual(renderErrors({ errors }), []);
+  const pill = el("node1StatusPill");
+  assert.equal(pill.textContent, "STATUS NOT CONFIGURED");
+  assert.equal(pill.className, "pill");
+  assert.equal(el("node1Note").hidden, false);
+  assert.match(el("node1Note").textContent, /^Node1 status not configured: set ORRERY_NODE1_SSH_HOST \(see start_dashboard\.ps1\)\./);
+  assert.match(el("node1Note").textContent, /Controls are off until then\.$/);
+  for (const id of ["node1StatusPill", "node1Note", "node1Evidence"]) {
+    assert.ok(!/unreachable|not connected|offline|stopped|disconnected/i.test(el(id).textContent), `${id}: ${el(id).textContent}`);
+  }
+  // The card repeats what the token view shows from the same sync rows.
+  assert.equal(el("node1Evidence").hidden, false);
+  assert.equal(el("node1Evidence").textContent,
+    "From metrics: Node1 contributed tokens in 4 of the last 5 DiLoCo syncs (latest v104, 3m ago).");
+  assert.match(el("node1Share").textContent, /tok\/s \(25[.,]0%\)$/);
+  for (const id of NODE1_BUTTONS) {
+    assert.equal(el(id).disabled, true, id);
+    assert.match(el(id).title, /ORRERY_NODE1_SSH_HOST is not set/, id);
+  }
+  // A click that still gets through sends nothing and explains itself.
+  for (const action of ["start", "stop", "restart", "health"]) await t.controlNode1(action);
+  assert.equal(app.fetchCalls.filter((c) => c.url === "/api/control/node1").length, 0);
+  const toasts = el("toastBar").children.map((c) => c.textContent);
+  assert.equal(toasts.length, 4);
+  assert.ok(toasts.every((x) => /^Node1 status not configured: set ORRERY_NODE1_SSH_HOST/.test(x)), toasts.join(" | "));
+
+  // The server's own wording (an invalid host name, say) is shown when it sends one.
+  t.applyStatus({ node1: { reachable: false, status: "unconfigured", status_detail: "Node1 status not configured: bad host." } });
+  assert.equal(el("node1Note").textContent, "Node1 status not configured: bad host. Controls are off until then.");
+  assert.equal(el("node1Evidence").hidden, true);
+  assert.equal(el("node1Evidence").textContent, "");
+});
+
+test("a configured Node1 that does not answer stays UNREACHABLE and keeps its controls", () => {
+  const { t, el, errors } = load();
+  t.applyStatus({ node1: { reachable: false, status: "unconfigured" } });
+  t.applyStatus({
+    metrics: { sync_series: syncRows([0, 0, 0], 600) },
+    node1: { reachable: false, worker_running: false, status: "unreachable", ssh_err: "ssh: connect to host node1 port 22: Connection timed out" },
+  });
+  assert.deepEqual(renderErrors({ errors }), []);
+  assert.equal(el("node1StatusPill").textContent, "UNREACHABLE");
+  assert.equal(el("node1StatusPill").className, "pill warn");
+  assert.equal(el("node1Note").hidden, false);
+  assert.equal(el("node1Note").textContent, "SSH probe of Node1 failed: the configured host did not answer.");
+  assert.match(el("node1Note").title, /Connection timed out/);
+  assert.ok(!/not configured|ORRERY_NODE1_SSH_HOST/.test(el("node1Note").textContent + el("node1StatusPill").textContent));
+  assert.equal(el("node1Evidence").textContent, "From metrics: no Node1 tokens in the last 3 DiLoCo syncs.");
+  for (const id of NODE1_BUTTONS) {
+    assert.equal(el(id).disabled, false, id);
+    assert.equal(el(id).title, "", id);
+  }
+  // An older server that sends no status field for a failed probe reads the same way.
+  t.applyStatus({ node1: { reachable: false, ssh_err: "boom" } });
+  assert.equal(el("node1StatusPill").textContent, "UNREACHABLE");
+  assert.equal(el("node1Evidence").hidden, true);
+
+  // The other states are unchanged and carry no note.
+  const states = [
+    [{ node1: { status: "initializing" } }, "PROBING…", "pill warn"],
+    [{ node1: { reachable: true, worker_running: true, status: "ok" } }, "CONNECTED", "pill ok"],
+    [{ node1: { reachable: true, worker_running: false, status: "ok" } }, "STOPPED", "pill bad"],
+    [{ mode: "hf_cloud", node1: { reachable: true, worker_running: false, status: "ok" } }, "PAUSED · RELAY", "pill info"],
+  ];
+  for (const [payload, text, cls] of states) {
+    t.applyStatus(payload);
+    assert.equal(el("node1StatusPill").textContent, text);
+    assert.equal(el("node1StatusPill").className, cls);
+    assert.equal(el("node1Note").hidden, true, text);
+    assert.equal(el("node1Evidence").hidden, true, text);
+    for (const id of NODE1_BUTTONS) assert.equal(el(id).disabled, false, `${text} ${id}`);
+  }
+  assert.equal(el("node1StatusPill").title, "Paused while the HF cloud relay trains");
+});
+
+test("node1SyncEvidence counts Node1 tokens in the last sync rows and invents nothing", () => {
+  const { t } = load();
+  const T0 = Date.parse("2026-12-10T12:00:00Z");
+  const row = (version, remote, time_utc) => ({ version, remote_tokens: remote, time_utc });
+  assert.equal(t.node1SyncEvidence(undefined, T0), null);
+  assert.equal(t.node1SyncEvidence([], T0), null);
+  assert.equal(t.node1EvidenceText(null), "");
+  // Only the last five rows count; the latest contributing one gives the version and the age.
+  const rows = [row(1, 9, "2026-12-10T11:00:00Z"), row(2, 9, "2026-12-10T11:10:00Z"), row(3, 0, "2026-12-10T11:20:00Z"),
+    row(4, 9, "2026-12-10T11:30:00+00:00"), row(5, null, "2026-12-10T11:40:00Z"), row(6, 0, "2026-12-10T11:50:00Z"), null];
+  assert.deepEqual(plain(t.node1SyncEvidence(rows, T0)), { rounds: 5, contributing: 2, version: 4, ageSec: 1800 });
+  assert.equal(t.node1EvidenceText(t.node1SyncEvidence(rows, T0)),
+    "From metrics: Node1 contributed tokens in 2 of the last 5 DiLoCo syncs (latest v4, 30m ago).");
+  // No timestamp or version: the sentence drops them rather than guessing.
+  assert.deepEqual(plain(t.node1SyncEvidence([{ remote_tokens: 5 }], T0)), { rounds: 1, contributing: 1, version: null, ageSec: null });
+  assert.equal(t.node1EvidenceText(t.node1SyncEvidence([{ remote_tokens: 5 }], T0)),
+    "From metrics: Node1 contributed tokens in the last DiLoCo sync.");
+  assert.equal(t.node1EvidenceText(t.node1SyncEvidence([row(7, 0, "2026-12-10T11:50:00Z")], T0)),
+    "From metrics: no Node1 tokens in the last DiLoCo sync.");
+  // An old run is reported with its age, not as live.
+  assert.match(t.node1EvidenceText(t.node1SyncEvidence([row(8, 3, "2026-12-07T12:00:00Z"), row(9, 3, "2026-12-07T12:10:00Z")], T0)),
+    /in 2 of the last 2 DiLoCo syncs \(latest v9, 71\.8h ago\)\.$/);
 });
