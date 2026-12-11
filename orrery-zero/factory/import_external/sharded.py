@@ -250,6 +250,17 @@ def task_name(shard: str, units: list[str]) -> str:
     return f"{shard}.u{first:05d}-{last:05d}"
 
 
+def planned_tasks(adapter_factory: Callable[[Path], Any], inputs_root: Path, task_rows: int
+                  ) -> dict[str, tuple[str, list[str], int]]:
+    """Every task of the input directories under ``inputs_root`` -> {task name: (input dir name, units, rows)}. The one
+    place the plan is computed: ``gate-shards`` workers assign from it and Phase A records it (``plan-tasks``) for the merge."""
+    tasks: dict[str, tuple[str, list[str], int]] = {}
+    for d in sorted(p for p in Path(inputs_root).iterdir() if p.is_dir()):
+        for units, rows in plan_tasks(adapter_factory(d), task_rows):
+            tasks[task_name(d.name, units)] = (d.name, units, rows)
+    return tasks
+
+
 def assign(tasks: dict[str, int], worker: int, workers: int) -> list[str]:
     """Static, disjoint, size-balanced partition of ``{task name: size}``: tasks in descending size (then name) go to the
     worker with the smallest total so far (ties: lowest index). Every worker computes the same plan from the same input."""

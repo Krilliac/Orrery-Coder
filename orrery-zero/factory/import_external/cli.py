@@ -231,7 +231,7 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
     from .canary import CanaryUnavailable, run_canaries
     from .pipeline import build_chain
     from .runner import build_canaries, make_context
-    from .sharded import GateSetup, ShardError, assign, gate_shard, merge_shards, plan_tasks, task_name
+    from .sharded import GateSetup, ShardError, assign, gate_shard, merge_shards, planned_tasks
     layout_adapter = make_adapter(spec, Path(a.shards_root if a.cmd == "merge-shards" else a.inputs_root) / "_none_",
                                   a.input_layout)
     chain = build_chain(cfg, path_blocklist=getattr(layout_adapter, "path_blocklist", ()))
@@ -257,10 +257,7 @@ def _cmd_sharded(a: argparse.Namespace, spec: Any, cfg: GateConfig, opts: RunOpt
     def factory(d: Path) -> Any:
         return make_adapter(spec, d, a.input_layout)
 
-    tasks: dict[str, tuple[str, list[str], int]] = {}  # task name -> (input dir name, units, rows)
-    for d in sorted(p for p in a.inputs_root.iterdir() if p.is_dir()):
-        for units, rows in plan_tasks(factory(d), a.task_rows):
-            tasks[task_name(d.name, units)] = (d.name, units, rows)
+    tasks = planned_tasks(factory, a.inputs_root, a.task_rows)  # task name -> (input dir name, units, rows)
     mine = assign({n: t[2] for n, t in tasks.items()}, a.worker, a.workers)
     log(f"worker {a.worker}/{a.workers}: {len(mine)} of {len(tasks)} tasks, {sum(tasks[n][2] for n in mine)} rows")
     failed = []

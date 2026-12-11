@@ -9,8 +9,9 @@ No gcloud calls and no network here: gate_vm_startup.sh moves the files; this sc
   env         (VM) shell exports that point the gate's data roots at the unpacked bundle
   vm-files    (VM) this VM's prefiltered input files: size-balanced over the VMs by the prefilter's kept-file counts
   verify-shards (VM) which of a list of task directories hold a complete, intact Phase A output (restored from the bucket)
+  plan-tasks  (Phase A VM) this VM's planned task names (the workers' own plan), uploaded to <run>/plan/<vm>.txt
   shard-list  (merge VM) the merge's shard list from the listing of Phase A DONE markers; refuses an input file without a
-              single finished task (the merge itself refuses a file whose row groups are not all covered)
+              single finished task and, with --planned-tasks, any planned task without a DONE marker
 """
 from __future__ import annotations
 
@@ -297,6 +298,23 @@ def cmd_vm_files(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_plan_tasks(a: argparse.Namespace) -> int:
+    """(Phase A VM, before any worker starts) this VM's planned task names, sorted, one per line: the same ``planned_tasks``
+    call, ``--task-rows`` and inputs as the ``gate-shards`` workers. Byte-identical on every rerun."""
+    if str(FACTORY) not in sys.path:
+        sys.path.insert(0, str(FACTORY))
+    from import_external.cli import SOURCES_DIR, make_adapter
+    from import_external.sharded import planned_tasks
+    from import_external.spec import load_source
+    spec = load_source(SOURCES_DIR / f"{a.source}.json", revision=a.revision)
+    names = sorted(planned_tasks(lambda d: make_adapter(spec, d, a.input_layout), Path(a.inputs_root), a.task_rows))
+    if not names:
+        raise JobError(f"{a.inputs_root}: no tasks planned")
+    Path(a.out).write_text("".join(n + "\n" for n in names), encoding="utf-8", newline="\n")
+    print(f"{len(names)} planned tasks -> {a.out}")
+    return 0
+
+
 def cmd_shard_list(a: argparse.Namespace) -> int:
     sizes = _prefilter_sizes(Path(a.stats))
     tasks: dict[str, list[str]] = {}
@@ -321,6 +339,10 @@ def cmd_shard_list(a: argparse.Namespace) -> int:
         planned = {ln.strip() for ln in Path(a.planned_tasks).read_text(encoding="utf-8").splitlines() if ln.strip()}
         if not planned:
             raise JobError(f"{a.planned_tasks}: no planned tasks listed")
+        unplanned_files = sorted(set(sizes) - {t.rsplit(".u", 1)[0] for t in planned})
+        if unplanned_files:  # a Phase A VM's plan file is missing
+            raise JobError(f"{len(unplanned_files)} input file(s) have no planned task, first {unplanned_files[:3]}: "
+                           f"a Phase A plan is missing")
         done = {t for ts in tasks.values() for t in ts}
         unplanned = sorted(done - planned)
         if unplanned:
@@ -373,6 +395,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("verify-shards")
     p.add_argument("--root", required=True, help="directory of task directories <name>/out")
     p.add_argument("--tasks", required=True, help="file with one task name per line")
+    p = sub.add_parser("plan-tasks")
+    p.add_argument("--inputs-root", required=True)
+    p.add_argument("--task-rows", type=int, required=True)
+    p.add_argument("--source", required=True)
+    p.add_argument("--revision", required=True)
+    p.add_argument("--input-layout", required=True)
+    p.add_argument("--out", required=True)
     p = sub.add_parser("shard-list")
     p.add_argument("--stats", required=True)
     p.add_argument("--done-listing", required=True, help="output of: gcloud storage ls 'gs://B/RUN/phase_a/*/out/DONE'")
@@ -382,7 +411,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     a = ap.parse_args(argv)
     try:
         return {"pack": cmd_pack, "verify": cmd_verify, "env": cmd_env, "vm-files": cmd_vm_files,
-                "shard-list": cmd_shard_list, "verify-shards": cmd_verify_shards}[a.cmd](a)
+                "shard-list": cmd_shard_list, "plan-tasks": cmd_plan_tasks, "verify-shards": cmd_verify_shards}[a.cmd](a)
     except JobError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

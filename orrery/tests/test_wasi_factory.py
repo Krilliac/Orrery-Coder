@@ -732,3 +732,13 @@ def test_extract_test_io_signatures_and_check_test_io_on_deep_source():
     assert d._check_test_io([deep]) == "decontam_unanalyzable"
     assert d.check_document({"text": deep}) == "decontam_unanalyzable"
     assert d._check_test_io("assert fresh_total(1) == 2\n") is None
+
+
+@pytest.mark.parametrize("src", [_DEEP_PLUS, _DEEP_LAMBDA, _DEEP_PLUS_PARSE])
+def test_check_coding_item_fails_closed_on_unanalyzable_code(src):
+    d = _empty_decontaminator()
+    for name in ("blocked_norm_prompts", "blocked_mbpp_ids", "_slices_other", "blocked_strict_ast_all"):
+        setattr(d, name, set())
+    d._slices_72 = set()
+    assert d.check_coding_item(prompt="", code=src) == "decontam_unanalyzable"
+    assert d.check_coding_item(prompt="", code="def broken(:\n    pass\n") is None  # SyntaxError still a skip

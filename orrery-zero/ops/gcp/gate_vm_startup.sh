@@ -3,7 +3,7 @@
 # Design, costs and launch commands: orrery-zero/factory/import_external/docs/gcp_full_gate.md.
 #
 # One script, two roles (instance metadata "role"):
-#   phase_a  this VM's share of the prefiltered files (size-balanced over vm-count VMs), split into row-group tasks run
+#   phase_a  (writes gs://BUCKET/RUN/plan/<index>.txt, its planned task names, before any worker starts) this VM's share of the prefiltered files (size-balanced over vm-count VMs), split into row-group tasks run
 #            by "parallel" gate-shards processes; finished tasks are uploaded in batches to
 #            gs://BUCKET/RUN/phase_a/<task>/out/ (every pass: all outputs in one call, then all DONE markers in one call).
 #            Then gs://BUCKET/RUN/vm/<index>.DONE (or .FAILED) and power off.
@@ -13,7 +13,7 @@
 # already in the bucket are restored (and verified) instead of recomputed; a merge already published is not redone.
 # Every line of output goes to /data/logs/startup.out, which is uploaded to gs://BUCKET/RUN/logs/<role>/ with the other logs.
 #
-# Metadata (required): role, bucket, run, revision. phase_a also: vm-index, vm-count.
+# Metadata (required): role, bucket, run, revision. phase_a also: vm-index, vm-count. merge also: vm-count.
 # Metadata (optional): parallel (default: min(vCPUs, RAM GB / mem-per-worker-gb)), mem-per-worker-gb (default 5),
 #   task-rows (20000), gate-args (extra gate flags, e.g. the --ack-anomaly pairs), expect-shards (8192),
 #   v4 (gs:// dir of the v4 index; default gs://BUCKET/import_state/import_state_v4_rebuilt_2026-12-10/v4idx),
@@ -147,6 +147,11 @@ if [ "$ROLE" = phase_a ]; then
   rm -f $W/fetch_failed.txt
   xargs -a $W/files.txt -P 16 -I{} bash -c 'fetch "$@" || echo "{}" >> '"$W"'/fetch_failed.txt' _ {}
   if [ -s $W/fetch_failed.txt ]; then fail "download failed: $(head -3 $W/fetch_failed.txt | tr '\n' ' ')"; fi
+  # the plan every worker below computes, recorded before any of them runs: sorted, so byte-identical on a rerun (the merge
+  # refuses a Phase A whose planned tasks are not all finished)
+  $PY -I $C/orrery-zero/ops/gcp/gate_job.py plan-tasks --inputs-root $W/in --task-rows "$TROWS" --source stack_v3_train_fresh \
+      --revision "$REV" --input-layout file_rows --out $W/planned_tasks.txt >> $W/logs/run.log 2>&1 || fail "plan-tasks failed (see run.log)"
+  gcloud storage cp -q $W/planned_tasks.txt "$G/plan/$I.txt" >/dev/null || fail "cannot upload the task plan to $G/plan/$I.txt"
   upload_done() {
     # every finished task not yet in the bucket, in two gcloud calls: all outputs (DONE excluded), then the DONE markers.
     # A DONE goes up only after the outputs call succeeded; a failed pass is retried by the next one.
@@ -191,8 +196,14 @@ fi
 if [ "$ROLE" = merge ]; then
   if gcloud storage ls "$G/merge.DONE" >/dev/null 2>&1; then finish "$G/merge.rerun" "already merged: nothing to do"; fi
   gcloud storage ls "$G/phase_a/*/out/DONE" > $W/done_listing.txt || fail "cannot list Phase A outputs"
+  # one plan per Phase A VM (vm-count metadata, required here); a missing one fails the merge, there is no weaker fallback
+  NVM=$("${MDCURL[@]}" "$MD/vm-count") && [ -n "$NVM" ] || fail "merge needs the vm-count metadata (to check every Phase A plan)"
+  rm -rf $W/plan; mkdir -p $W/plan
+  gcloud storage cp -q "$G/plan/*.txt" $W/plan/ >/dev/null 2>&1 || fail "cannot download the Phase A task plans from $G/plan/"
+  [ "$(ls $W/plan | wc -l)" = "$NVM" ] || fail "expected $NVM Phase A task plans in $G/plan/, found $(ls $W/plan | wc -l)"
+  cat $W/plan/*.txt | LC_ALL=C sort > $W/planned_tasks.txt
   $PY -I $C/orrery-zero/ops/gcp/gate_job.py shard-list --stats $W/stats.jsonl --done-listing $W/done_listing.txt \
-      --out $W/shard_list.txt >> $W/logs/run.log 2>&1 || fail "Phase A incomplete (see run.log)"
+      --planned-tasks $W/planned_tasks.txt --out $W/shard_list.txt >> $W/logs/run.log 2>&1 || fail "Phase A incomplete (see run.log)"
   mkdir -p $W/shards
   gcloud storage rsync -r "$G/phase_a" $W/shards >/dev/null || fail "cannot download Phase A outputs"
   log "merge: $(wc -l < $W/shard_list.txt) tasks"

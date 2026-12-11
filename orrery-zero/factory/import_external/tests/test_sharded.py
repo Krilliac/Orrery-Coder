@@ -555,6 +555,37 @@ def test_gate_job_shard_list_requires_every_planned_task(tmp_path, capsys):
     write(planned_names + ["a.u00010-00011"])  # a finished task nobody planned
     assert run() == 2
     assert "not in the planned list" in capsys.readouterr().err
+    planned.write_text("\n".join(planned_names[:3]) + "\n")  # the plan of the VM that owned file b is missing
+    write(planned_names)
+    assert run() == 2
+    assert "no planned task" in capsys.readouterr().err
+    planned.write_text("\n".join(planned_names) + "\n")
     # without --planned-tasks the old per-file check is all there is
     write(planned_names[:1] + planned_names[2:])
     assert gj.main(["shard-list", "--stats", str(stats), "--done-listing", str(listing), "--out", str(out)]) == 0
+
+
+def test_planned_tasks_file_equals_the_union_of_what_the_workers_are_assigned(tmp_path, capsys):
+    from import_external.sharded import planned_tasks
+
+    root = tmp_path / "in"
+    for i, groups in enumerate((7, 3, 5)):  # 3 input dirs, each <name>/<name>.parquet with several row groups
+        d = root / f"part-{i:05d}-x"
+        d.mkdir(parents=True)
+        pq.write_table(pa.table({"repo_path": ["o/r"] * groups * 2, "file_path": [f"{j}.py" for j in range(groups * 2)]}),
+                       d / f"{d.name}.parquet", row_group_size=2)
+    spec = load_source(CONFIG_DIR / "sources" / "stack_v3_train_fresh.json", revision=REV)
+    out = tmp_path / "planned_tasks.txt"
+    argv = ["plan-tasks", "--inputs-root", str(root), "--task-rows", "5", "--source", "stack_v3_train_fresh",
+            "--revision", REV, "--input-layout", "file_rows", "--out", str(out)]
+    gj = _gate_job()
+    assert gj.main(argv) == 0
+    first = out.read_bytes()
+    assert gj.main(argv) == 0 and out.read_bytes() == first  # a rerun writes the same bytes
+    names = first.decode().split()
+    assert names == sorted(names) and len(names) > 3
+    tasks = planned_tasks(lambda d: make_adapter(spec, d, "file_rows"), root, 5)
+    assert sorted(tasks) == names
+    for workers in (1, 2, 4):
+        mine = sum((assign({n: t[2] for n, t in tasks.items()}, w, workers) for w in range(workers)), [])
+        assert sorted(mine) == names and len(mine) == len(set(mine))  # the workers' union is the plan, no overlap

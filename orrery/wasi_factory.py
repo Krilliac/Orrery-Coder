@@ -1166,7 +1166,10 @@ class OrreryZeroDecontaminator(_R13Decontaminator):
                     all_h, _ = strict_ast_family_hashes(code)
                     if all_h & self.blocked_strict_ast_all:
                         return "blocked_strict_ast_family"
-            except (SyntaxError, ValueError, TypeError, RecursionError):
+            except _AST_TOO_COMPLEX:
+                # Not analysable (RecursionError / parser MemoryError): fail closed, as check_document does.
+                return DECONTAM_UNANALYZABLE
+            except (SyntaxError, ValueError, TypeError):
                 pass
         return None
 
