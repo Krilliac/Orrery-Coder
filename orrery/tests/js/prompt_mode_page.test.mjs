@@ -142,7 +142,7 @@ const THREE = {
 
 const L = 2, H = 4, KV = 2, I = 8, T = 3;
 const u = () => ({ value: 0 });
-const log = { redraw: 0, restored: [], paused: 0, selected: [] };
+const log = { redraw: 0, restored: [], paused: 0, selected: [], renders: 0 };
 const qBase = new Float32Array(L * H * 3), kvBase = new Float32Array(L * KV * 3);
 const state = { selected: null, index: [{ id: 'export_ck' }, { id: 'hf_new' }], scrubT: 1, playing: true };
 const host = {
@@ -154,6 +154,8 @@ const host = {
   consts: { NUM_LAYERS: L, INTERMEDIATE: I, NUM_Q: H, NUM_KV: KV, MLP_R_MIN: 14.5, MLP_R_MAX: 27, LAYER_Y0: -20, LAYER_DY: 2.85, TWIST: 0.045, Q_RADIUS: 10.4 },
   redraw: () => { log.redraw++; qBase.fill(-1); if (host.headColorHook) host.headColorHook(qBase, kvBase); },
   headColorHook: null,
+  requestRender: () => { log.renders++; },      // the page draws on demand: prompt mode asks for each frame
+  onFrame: null,
   timeline: {
     save: () => ({ scrubT: state.scrubT, atEnd: state.scrubT >= state.index.length - 1, playing: state.playing, pin: null }),
     restore: (s) => { log.restored.push(s); state.scrubT = s.scrubT; state.playing = s.playing; },
@@ -240,6 +242,24 @@ const near = (a, b) => Math.abs(a - b) < 1e-5;
 P.boot(host);
 const pp = window.__orreryPrompt;
 
+test('prompt mode has no frame loop of its own: it hooks the page\'s frame and asks for renders', async () => {
+  assert.equal(frames.length, 0, 'boot must not call requestAnimationFrame');
+  assert.equal(typeof host.onFrame, 'function');
+  assert.ok(log.renders >= 1, 'boot asks the page for a frame');
+  host.onFrame(); host.onFrame();
+  assert.equal(frames.length, 0, 'the frame hook does not schedule itself');
+  const src = fs.readFileSync(SRC, 'utf8');
+  assert.doesNotMatch(src, /requestAnimationFrame|setInterval\([^)]*frame/);
+  const before = log.renders;
+  pp.open();
+  await flush();
+  assert.ok(log.renders > before, 'entering prompt mode changes the scene, so it asks for a frame');
+  const mid = log.renders;
+  pp.close();
+  assert.ok(log.renders > mid, 'so does leaving it');
+  assert.equal(frames.length, 0);
+});
+
 test('boot adds the entry button and leaves the page as it was', () => {
   assert.equal(byId('pm-open').textContent, '▶ Prompt');
   assert.equal(host.headColorHook, null);
@@ -294,10 +314,10 @@ test('a run moves the timeline to its checkpoint; Exit puts the timeline and the
   assert.equal(byId('pm-hint').textContent, 'Ctrl+Enter runs · Tab indents · Esc then Tab leaves the box');
   // the note follows the timeline: stepping away from the checkpoint is reported on the next frame
   state.scrubT = 1;
-  frames[frames.length - 1]();
+  host.onFrame();
   assert.match(textOf(), /come from the timeline's weight snapshot \(hf_new\), not from the checkpoint that ran \(export_ck\)/);
   state.scrubT = 0.5;
-  frames[frames.length - 1]();
+  host.onFrame();
   assert.match(textOf(), /being morphed between two weight snapshots/);
   state.scrubT = 0;
   state.selected = { kind: 'Q', layer: 1, head: 2 };       // a head picked while in prompt mode

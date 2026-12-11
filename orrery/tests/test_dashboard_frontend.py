@@ -67,7 +67,7 @@ def test_dashboard_frontend_node_suite() -> None:
     # An exit code of 0 with nothing run would be a check that stopped checking.
     total, passed, failed = (_summary_count(output, k) for k in ("tests", "pass", "fail"))
     skipped, cancelled = _summary_count(output, "skipped"), _summary_count(output, "cancelled")
-    assert total >= 19, f"expected at least 19 JavaScript tests, the runner reported {total}"
+    assert total >= 23, f"expected at least 23 JavaScript tests, the runner reported {total}"
     assert failed == 0 and cancelled == 0 and skipped == 0, output[-8000:]
     assert passed == total, f"{passed} of {total} JavaScript tests passed"
 
@@ -134,3 +134,68 @@ def test_dim_text_colour_meets_wcag_aa_on_dark_surfaces() -> None:
         assert ratio >= 4.5, f"--dim {dim} on --{surface} {var(surface)} is {ratio:.2f}:1 (< 4.5:1)"
     # The canvas captions fall back to this literal when the CSS variable cannot be read.
     assert f'cssVar("--dim", ""), "{dim}"' in _read(APP_JS), "app.js fallback for --dim differs from styles.css"
+
+
+# Properties a browser can animate without repainting: the compositor moves or fades an existing layer.
+_COMPOSITOR_ONLY = {"transform", "opacity"}
+
+
+def _keyframes(css: str) -> dict[str, set[str]]:
+    """name -> the properties its keyframes set."""
+    out: dict[str, set[str]] = {}
+    for m in re.finditer(r"@keyframes\s+([\w-]+)\s*\{((?:[^{}]*\{[^{}]*\})*)\s*\}", css):
+        out[m.group(1)] = set(re.findall(r"([a-z-]+)\s*:", re.sub(r"[^{}]*\{", "{", m.group(2))))
+    return out
+
+
+def test_no_endless_animation_repaints_the_dashboard() -> None:
+    """The page shares its GPU with the training job: nothing may make the browser draw a frame at every vsync.
+
+    An ``infinite`` animation of anything but transform / opacity repaints every frame (stroke-dashoffset cannot run
+    on the compositor). The decorative ones are finite or driven by the poll; see the comments in styles.css.
+    """
+    css = re.sub(r"/\*.*?\*/", "", _read(STYLES_CSS), flags=re.S)
+    frames = _keyframes(css)
+    assert "md-flow" in frames and frames["md-flow"] == {"stroke-dashoffset"}, frames
+    decls = re.findall(r"animation(?:-name|-iteration-count)?\s*:\s*([^;}]+)", css)
+    assert len(decls) >= 3, f"the animation declarations were not found: {decls}"
+    endless = [d.strip() for d in decls if "infinite" in d]
+    for decl in endless:
+        names = [n for n in frames if re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", decl)]
+        assert names, f"cannot tell what '{decl}' animates"
+        for n in names:
+            assert frames[n] <= _COMPOSITOR_ONLY, f"endless animation '{decl}' repaints: {n} sets {sorted(frames[n])}"
+    # the two decorations that used to run for ever
+    assert not endless, f"the dashboard has no endless animation at all: {endless}"
+    assert "orbit-spin" not in css
+    flow = re.findall(r"([^{}]*)\{[^{}]*animation\s*:\s*md-flow([^;}]*)", css)
+    assert flow, "md-flow is not used"
+    for selector, rest in flow:
+        assert re.search(r":hover|:focus", selector), f"md-flow must run only on interaction, not on '{selector.strip()}'"
+        assert re.search(r"\s\d+\s*$", rest) and "infinite" not in rest, f"md-flow needs a finite iteration count: '{rest}'"
+    assert not re.search(r"(?:^|\})\s*\.md-flow\s*\{[^}]*animation", css), "the resting .md-flow rule must not animate"
+
+
+def test_live_mark_steps_with_the_poll_and_respects_reduced_motion() -> None:
+    css = re.sub(r"/\*.*?\*/", "", _read(STYLES_CSS), flags=re.S)
+    app = _read(APP_JS)
+    html = _read(INDEX_HTML)
+    assert 'id="orbitA"' in html and 'id="orbitB"' in html
+    # the step is a transform transition (compositor-only) and nothing else on the rings animates
+    orbit_rules = re.findall(r"\.orbit(?:-a|-b)?\s*\{([^}]*)\}", css)
+    assert any(re.search(r"transition\s*:\s*transform\b", r) for r in orbit_rules), orbit_rules
+    assert not any("animation" in r for r in orbit_rules), orbit_rules
+    # driven by an answered poll, and not while the tab is hidden
+    tick = app[app.index("function tickLiveMark()"):]
+    tick = tick[:tick.index("\n}\n") + 3]
+    assert "if (document.hidden) return;" in tick and "style.transform" in tick, tick
+    poll = app[app.index("async function pollOnce()"):]
+    poll = poll[:poll.index("\n}\n")]
+    ok_branch = poll[:poll.index("} catch (e) {")]
+    assert "tickLiveMark();" in ok_branch and "tickLiveMark" not in poll[len(ok_branch):], "the mark steps only for an answered poll"
+    # reduced motion: no animation, no transition, and the rings do not step
+    m = re.search(r"@media \(prefers-reduced-motion: reduce\)\s*\{(.*)\}\s*$", css, re.S)
+    assert m, "the reduced-motion block is missing"
+    reduced = m.group(1)
+    assert "animation: none !important" in reduced and "transition: none !important" in reduced
+    assert re.search(r"\.orbit\s*\{\s*transform:\s*none\s*!important", reduced), reduced

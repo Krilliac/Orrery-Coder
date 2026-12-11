@@ -515,6 +515,8 @@ function start(host) {
   const D = host.dims;
   const ui = { tab: 'schedule', open: false, run: null, snapId: '', cache: new Map(), pending: new Set(), optBound: '', optFailures: 0, optRetryAt: 0, optBusy: false, lensIndex: -1 };
   const cur = () => ui.cache.get(ui.snapId) || null;
+  // The page draws on demand: every change to something in the 3-D scene has to ask for a frame.
+  const requestRender = () => { if (host.requestRender) host.requestRender(); };
 
   document.head.appendChild(Object.assign(document.createElement('style'), { textContent: CSS }));
 
@@ -846,6 +848,7 @@ function start(host) {
     const ov = cur();
     const ms = ov && ov.undertrained && ov.undertrained.status === 'ok' ? ov.undertrained.markers.filter((m) => isNum(m.x)) : [];
     disposeMarkers();
+    requestRender();
     markerData = ms;
     markerPos = new Float32Array(ms.length * 3);
     if (!ms.length) return;
@@ -942,6 +945,7 @@ function start(host) {
   const hasField = (ov) => !!(ov && ov.optimizer && ov.optimizer.status === 'ok' && ov.optimizer.neuron_field && ov.optimizer.neuron_field.available);
   function refreshLens() {
     ovAttr.needsUpdate = true;
+    requestRender();
     if (host.state.lens === ui.lensIndex) { host.updateLensLegend(); host.redraw(); }
   }
   // Binds the selected snapshot's row gains to the lens. `optBound` is set only once the snapshot is settled: its
@@ -1088,6 +1092,7 @@ function start(host) {
       `,
     });
     old.dispose();
+    requestRender();
     const note = document.querySelector('#chk-rope');
     const row = note && note.closest('.toggle-row');
     const tg = row && row.querySelector('.tg-note');
@@ -1139,7 +1144,7 @@ function start(host) {
     updateMarkers();
     injectAnatomy();
     ui.optBound = ''; ui.optFailures = 0; ui.optRetryAt = 0; ui.optError = '';
-    if (host.state.lens === ui.lensIndex) bindOptimizer(); else { ovAttr.array.fill(-1); ovAttr.needsUpdate = true; }
+    if (host.state.lens === ui.lensIndex) bindOptimizer(); else { ovAttr.array.fill(-1); ovAttr.needsUpdate = true; requestRender(); }
     renderPanel();
   }
   let lastLive = -1;
@@ -1161,6 +1166,9 @@ function start(host) {
     // RoPE rings: on the selected storey, else on the one under the pointer (the hover lapses when the pointer leaves)
     const sel = host.state.selected;
     const hovering = performance.now() - hoverAt < 400;
+    // this tick runs whether or not frames are being drawn: ask for one only when it changed what is drawn
+    const ropeBefore = `${ropeFocus.value}|${ropeHover.value}`;
+    let sceneChanged = false;
     if (!hovering) ropeHover.value = -1;
     const selLayer = sel && Number.isInteger(sel.layer) ? sel.layer : -1;
     ropeFocus.value = hovering ? hoverLayer : selLayer;
@@ -1168,8 +1176,12 @@ function start(host) {
     if (clusters.length) {
       host.camera.getWorldDirection(_mv);
       const showFull = !host.state.selected && Math.abs(_mv.y) <= 0.8;
-      for (const c of clusters) { c.full.visible = showFull; c.line.visible = showFull; c.badge.visible = !showFull; }
+      for (const c of clusters) {
+        if (c.full.visible !== showFull || c.badge.visible === showFull) sceneChanged = true;
+        c.full.visible = showFull; c.line.visible = showFull; c.badge.visible = !showFull;
+      }
     }
+    if (sceneChanged || ropeBefore !== `${ropeFocus.value}|${ropeHover.value}`) requestRender();
     if (ui.open) avoidOtherPanels();
     const lt = host.liveTokens();
     if (ui.open && ui.tab === 'schedule' && Math.abs(lt - lastLive) > 2e6) { lastLive = lt; renderPanel(); }

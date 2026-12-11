@@ -569,6 +569,36 @@ test("status polls never overlap", async () => {
   assert.equal(pending.length, 1);
 });
 
+test("the live mark steps once per answered poll and stands still otherwise", async () => {
+  const pending = [];
+  const app = load({
+    fetch: (url) => (url === "/api/status"
+      ? new Promise((resolve, reject) => pending.push({ resolve, reject }))
+      : Promise.reject(new Error("no network in tests"))),
+  });
+  const a = app.el("orbitA"), b = app.el("orbitB");
+  assert.equal(a.style.transform, undefined, "no step before the first answer");
+  pending.shift().resolve({ json: async () => ({}) });
+  await settle();
+  assert.equal(a.style.transform, "rotate(12deg)");
+  assert.equal(b.style.transform, "rotate(-20deg)");
+  // no answer, no step: a ring that stopped stepping means the page is not receiving data
+  app.intervalFns[0]();
+  await settle();
+  pending.shift().reject(new Error("link lost"));
+  await settle();
+  assert.equal(a.style.transform, "rotate(12deg)");
+  app.intervalFns[0]();
+  await settle();
+  pending.shift().resolve({ json: async () => ({}) });
+  await settle();
+  assert.equal(a.style.transform, "rotate(24deg)");
+  assert.equal(b.style.transform, "rotate(-40deg)");
+  // nothing in app.js draws on a timer or a self-scheduling animation frame: the one interval is the poll
+  assert.equal(app.intervalFns.length, 1);
+  assert.equal((SOURCE.match(/requestAnimationFrame\(/g) || []).length, 1, "only the coalesced chart redraw");
+});
+
 // Shape of /api/checkpoints "exports" on the live server (newest first).
 const EXPORTS = [
   { id: "1b-stage-2.25B-relay", has_hf: true, hf_rel: "exports/1b-stage-2.25B-relay/hf", gguf_name: null, gguf_rel: null },

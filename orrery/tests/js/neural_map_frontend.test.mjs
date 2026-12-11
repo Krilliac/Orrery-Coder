@@ -928,3 +928,388 @@ test('hudStrings: a stale, stopped or unreachable cloud job is named in words', 
 test('the circuit rebuild key notices when the previous snapshot finishes loading', () => {
   assert.match(moduleBlock(), /const key = `\$\{ref\.id\}\|[^`]*prevSnapshotOf\(ref\)\.json \? 1 : 0/);
 });
+
+// =========================================================================
+// Render on demand: the page's own scheduler (requestRender / animate / scheduleNext), cut out of the inline
+// module and run against a stub clock, stub animation frames and a stub drawFrame. What is tested is the code the
+// browser runs; only what it calls is replaced.
+// =========================================================================
+function loadLoop(opts = {}) {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const cut = (from, to) => {
+    const a = m.indexOf(from), b = m.indexOf(to, a);
+    assert.ok(a >= 0 && b > a, `the module no longer contains ${from} ... ${to}`);
+    return m.slice(a, b);
+  };
+  const setup = cut('const AMBIENT_FPS = ', '\nconst QUALITY = {');
+  const frame = cut('function animate() {', 'function drawFrame(dt) {');
+  const env = {
+    nowMs: 1000, rafs: new Map(), nextId: 1, timers: new Map(), docListeners: {}, winListeners: {},
+    readout: { textContent: '' }, adapt: [], draws: [], onDraw: null, stored: opts.stored ?? null,
+    ambientBtns: ['off', 'low'].map((v) => ({
+      dataset: { ambient: v }, attrs: {}, classes: new Set(), onclick: null,
+      classList: { toggle(c, on) { if (on) this.o.classes.add(c); else this.o.classes.delete(c); } },
+      setAttribute(k, val) { this.attrs[k] = val; },
+    })),
+  };
+  env.ambientBtns.forEach((b) => { b.classList.o = b; });
+  const ctx = {
+    env,
+    performance: { now: () => env.nowMs },
+    requestAnimationFrame: (fn) => { const id = env.nextId++; env.rafs.set(id, fn); return id; },
+    cancelAnimationFrame: (id) => { env.rafs.delete(id); },
+    setTimeout: (fn, ms) => { const id = env.nextId++; env.timers.set(id, { fn, ms }); return id; },
+    clearTimeout: (id) => { env.timers.delete(id); },
+    document: {
+      hidden: false,
+      hasFocus: () => opts.focused !== false,
+      querySelectorAll: (sel) => (sel === '.amb-btn' ? env.ambientBtns : []),
+      getElementById: () => env.readout,
+      addEventListener: (type, fn) => { (env.docListeners[type] ||= []).push(fn); },
+    },
+    window: {
+      localStorage: { getItem: () => env.stored, setItem: (_k, v) => { env.stored = String(v); } },
+      addEventListener: (type, fn) => { (env.winListeners[type] ||= []).push(fn); },
+    },
+  };
+  const prelude = `
+    const state = { reduceMotion: false, playing: false, index: [1, 2, 3], shockStrength: 0, quality: 'auto', density: 0.35 };
+    const perf = { frames: 0, acc: 0, skip: false, good: 0, maxDpr: 2 };
+    const controls = { autoRotate: false };
+    const emph = { dirty: false };
+    let camTween = null, glide = null, pendingHover = null, currentDpr = 1;
+    const setTextIfChanged = (el, s) => { if (el.textContent !== s) el.textContent = s; };
+    function adaptQuality(fps) { env.adapt.push(fps); }
+    function drawFrame(dt) { env.draws.push(dt); if (env.onDraw) env.onDraw(); }
+  `;
+  const epilogue = `
+    ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbient, AMBIENT_FPS,
+      set: (k, v) => { if (k === 'camTween') camTween = v; else if (k === 'glide') glide = v; else pendingHover = v; } };
+  `;
+  vm.runInNewContext(prelude + setup + frame + epilogue, ctx, { filename: 'orrery-map-loop.js' });
+  const t = ctx.__t;
+  const api = {
+    t, env, doc: ctx.document,
+    pendingRafs: () => env.rafs.size,
+    pendingTimers: () => env.timers.size,
+    // run the one pending animation frame, `ms` later
+    frame(ms = 16) {
+      assert.equal(env.rafs.size, 1, `expected exactly one pending animation frame, found ${env.rafs.size}`);
+      env.nowMs += ms;
+      const [id, fn] = [...env.rafs.entries()][0];
+      env.rafs.delete(id);
+      fn(env.nowMs);
+    },
+    // let the one pending AMBIENT_FPS timer fire
+    timer() {
+      assert.equal(env.timers.size, 1, `expected exactly one pending timer, found ${env.timers.size}`);
+      const [id, tm] = [...env.timers.entries()][0];
+      env.timers.delete(id);
+      env.nowMs += tm.ms;
+      tm.fn();
+      return tm.ms;
+    },
+    fire(target, type) { for (const fn of (target === 'window' ? env.winListeners : env.docListeners)[type] || []) fn({}); },
+    idle: () => env.rafs.size === 0 && env.timers.size === 0,
+  };
+  return api;
+}
+
+test('render loop: one frame per request, then nothing is scheduled', () => {
+  const L = loadLoop();
+  assert.ok(L.idle(), 'loading the page schedules nothing by itself');
+  L.t.requestRender(); L.t.requestRender(); L.t.requestRender();
+  assert.equal(L.pendingRafs(), 1, 'several requests before a frame are one frame');
+  L.frame();
+  assert.equal(L.env.draws.length, 1);
+  assert.equal(L.env.draws[0], 0, 'a frame after an idle stretch starts from standstill (dt 0)');
+  assert.ok(L.idle(), 'nothing moves: no animation frame and no timer is pending');
+  assert.match(L.env.readout.textContent, /^idle · 1\.00× · 35%$/);
+});
+
+test('render loop: animate() never schedules itself unconditionally', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const body = m.slice(m.indexOf('function animate() {'), m.indexOf('\n}\n', m.indexOf('function animate() {')));
+  assert.doesNotMatch(body, /requestAnimationFrame/);
+  assert.match(body, /finally \{\s*loop\.inFrame = false;\s*scheduleNext\(\);/);
+  // every requestAnimationFrame(animate) in the page: requestRender, the AMBIENT_FPS tick, and scheduleNext's 'run'
+  assert.equal((m.match(/requestAnimationFrame\(animate\)/g) || []).length, 3);
+  assert.match(m, /if \(next === 'run'\) loop\.raf = requestAnimationFrame\(animate\);/);
+  assert.doesNotMatch(m, /^animate\(\);/m, 'boot must ask for a frame, not start a loop');
+  assert.match(m, /\}\);\nrequestRender\(\);\nObject\.assign\(overlayHost,/);
+  assert.doesNotMatch(m, /THREE\.Clock/, 'wall-clock time would make the shaders jump after an idle stretch');
+});
+
+test('render loop: finite motion runs every frame while attended and stops when it ends', () => {
+  const L = loadLoop();
+  for (const [name, on, off] of [
+    ['camera tween', () => L.t.set('camTween', {}), () => L.t.set('camTween', null)],
+    ['timeline glide', () => L.t.set('glide', {}), () => L.t.set('glide', null)],
+    ['shock wave', () => { L.t.state.shockStrength = 1; }, () => { L.t.state.shockStrength = 0; }],
+    ['emphasis easing', () => { L.t.emph.dirty = true; }, () => { L.t.emph.dirty = false; }],
+    ['pending hover', () => L.t.set('pendingHover', { x: 1, y: 1 }), () => L.t.set('pendingHover', null)],
+  ]) {
+    on();
+    L.t.requestRender();
+    for (let i = 0; i < 5; i++) { L.frame(); assert.equal(L.pendingRafs(), 1, `${name}: frame ${i} schedules the next`); }
+    assert.equal(L.pendingTimers(), 0);
+    off();
+    L.frame();
+    assert.ok(L.idle(), `${name}: the loop stops with the motion`);
+  }
+  // a change made while a frame is drawn (orbit damping reports 'change' from controls.update) gets one more frame
+  let left = 3;
+  L.env.onDraw = () => { if (left-- > 0) L.t.requestRender(); };
+  L.t.requestRender();
+  L.frame(); L.frame(); L.frame();
+  assert.equal(L.pendingRafs(), 1);
+  L.frame();
+  assert.ok(L.idle(), 'damping at rest: stop');
+  L.env.onDraw = null;
+});
+
+test('render loop: Morph playback and Auto-Orbit run while attended; unfocused they follow the idle policy', () => {
+  for (const start of [(L) => { L.t.state.playing = true; }, (L) => { L.t.controls.autoRotate = true; }]) {
+    const L = loadLoop();
+    start(L);
+    L.t.requestRender();
+    for (let i = 0; i < 4; i++) L.frame();
+    assert.equal(L.pendingRafs(), 1, 'runs at the display rate while the window is focused');
+    L.fire('window', 'blur');
+    L.frame();
+    assert.ok(L.idle(), 'Ambient motion Off: an unfocused window draws nothing, even with playback running');
+    assert.match(L.env.readout.textContent, /^idle/);
+    // new data still draws its one frame, and does not restart the motion
+    L.t.requestRender();
+    L.frame();
+    assert.equal(L.env.draws.at(-1), 0, 'no animation time passes on that frame');
+    assert.ok(L.idle());
+    L.fire('window', 'focus');
+    assert.equal(L.pendingRafs(), 1, 'focus resumes');
+    L.frame(); L.frame();
+    assert.equal(L.pendingRafs(), 1);
+    // Low: unfocused motion continues at AMBIENT_FPS, through a timer and never frame-to-frame
+    L.t.setAmbient('low');
+    L.fire('window', 'blur');
+    L.frame();
+    assert.equal(L.pendingRafs(), 0);
+    const ms = L.timer();
+    assert.ok(ms >= 1000 / 15, `the idle rate is at most 15 fps (timer ${ms} ms)`);
+    assert.equal(L.pendingRafs(), 1);
+    L.frame();
+    assert.equal(L.pendingRafs(), 0);
+    assert.equal(L.pendingTimers(), 1);
+    assert.match(L.env.readout.textContent, new RegExp(`^≤${L.t.AMBIENT_FPS} fps`));
+  }
+});
+
+test('render loop: finite motion in an unfocused window finishes at the low rate, then stops', () => {
+  const L = loadLoop({ focused: false });
+  L.t.set('camTween', {});
+  L.t.requestRender();
+  L.frame();
+  assert.equal(L.pendingRafs(), 0, 'not frame-to-frame');
+  assert.equal(L.pendingTimers(), 1);
+  L.timer(); L.frame();
+  assert.equal(L.pendingTimers(), 1);
+  L.t.set('camTween', null);
+  L.timer(); L.frame();
+  assert.ok(L.idle());
+  // pointer or keyboard use on the page counts as attention for a moment, focused or not
+  L.t.set('glide', {});
+  L.fire('document', 'wheel');
+  L.frame(); L.frame();
+  assert.equal(L.pendingRafs(), 1, 'attended: display rate');
+  L.frame(5000);
+  assert.equal(L.pendingRafs(), 0, 'attention lapsed: back to the low rate');
+  assert.equal(L.pendingTimers(), 1);
+});
+
+test('render loop: ambient motion is off by default, Low is a timer, reduced motion means none', () => {
+  const L = loadLoop();
+  assert.equal(L.t.loop.ambient, 'off');
+  assert.ok(L.t.AMBIENT_FPS <= 15);
+  assert.deepEqual(L.env.ambientBtns.map((b) => b.attrs['aria-pressed']), ['true', 'false']);
+  L.env.ambientBtns[1].onclick();
+  assert.equal(L.t.loop.ambient, 'low');
+  assert.equal(L.env.stored, 'low', 'the choice is remembered');
+  assert.deepEqual(L.env.ambientBtns.map((b) => b.attrs['aria-pressed']), ['false', 'true']);
+  L.frame();
+  assert.equal(L.pendingRafs(), 0, 'ambient motion never runs frame-to-frame');
+  assert.equal(L.pendingTimers(), 1);
+  let frames = 0;
+  const t0 = L.env.nowMs;
+  while (L.env.nowMs - t0 < 10000) { L.timer(); L.frame(0); frames++; }
+  assert.ok(frames / 10 <= 15, `ambient rate ${frames / 10} fps`);
+  assert.ok(frames / 10 >= 5, `ambient rate ${frames / 10} fps`);
+  // a real change is drawn at once, not at the next tick, and the tick is not doubled
+  L.t.requestRender();
+  assert.equal(L.pendingTimers(), 0);
+  assert.equal(L.pendingRafs(), 1);
+  L.frame();
+  assert.equal(L.pendingTimers(), 1);
+  L.t.state.reduceMotion = true;
+  L.timer(); L.frame();
+  assert.ok(L.idle(), 'prefers-reduced-motion: no ambient frames even with Low');
+  L.env.ambientBtns[0].onclick();
+  assert.equal(L.env.stored, 'off');
+  assert.equal(loadLoop({ stored: 'low' }).t.loop.ambient, 'low');
+  assert.equal(loadLoop({ stored: 'garbage' }).t.loop.ambient, 'off');
+});
+
+test('render loop: a hidden tab has nothing scheduled, and draws one frame when shown', () => {
+  const L = loadLoop({ stored: 'low' });
+  L.t.state.playing = true;
+  L.t.requestRender();
+  L.frame(); L.frame();
+  assert.equal(L.pendingRafs(), 1);
+  L.doc.hidden = true;
+  L.fire('document', 'visibilitychange');
+  assert.ok(L.idle(), 'the pending frame is cancelled');
+  L.t.requestRender();
+  assert.ok(L.idle(), 'a request while hidden schedules nothing');
+  L.doc.hidden = false;
+  L.fire('document', 'visibilitychange');
+  assert.equal(L.pendingRafs(), 1);
+  L.frame();
+  assert.equal(L.env.draws.at(-1), 0, 'the hidden time is not animation time');
+  // hidden while the low-rate timer is pending
+  L.fire('window', 'blur');
+  L.frame();
+  assert.equal(L.pendingTimers(), 1);
+  L.doc.hidden = true;
+  L.fire('document', 'visibilitychange');
+  assert.ok(L.idle());
+});
+
+test('render loop: Auto quality reads only display-rate frames, never idle or throttled ones', () => {
+  // 3 s of low-rate frames in an unfocused window: ~10 fps, which must not look like a slow GPU
+  let L = loadLoop({ focused: false, stored: 'low' });
+  L.t.requestRender();
+  L.frame();
+  for (let i = 0; i < 40; i++) { L.timer(); L.frame(16); }
+  assert.deepEqual(L.env.adapt, []);
+  assert.equal(L.t.perf.frames, 0);
+  // single frames a few seconds apart (live polls): no reading
+  L = loadLoop();
+  for (let i = 0; i < 5; i++) { L.t.requestRender(); L.frame(2500); }
+  assert.deepEqual(L.env.adapt, []);
+  // a real 30 fps second while the user is at the page: that is a reading
+  L.t.state.playing = true;
+  L.t.requestRender();
+  for (let i = 0; i < 40; i++) L.frame(33.3);
+  assert.equal(L.env.adapt.length, 1);
+  assert.ok(Math.abs(L.env.adapt[0] - 30) < 1.5, `measured ${L.env.adapt[0]}`);
+  assert.match(L.env.readout.textContent, /^30 fps · /);
+  // the measuring window does not survive a stop: 0.5 s at 60, idle, then 0.6 s at 60 is not "1.1 s"
+  L = loadLoop();
+  L.t.set('camTween', {});
+  L.t.requestRender();
+  for (let i = 0; i < 30; i++) L.frame(16.7);
+  L.t.set('camTween', null);
+  L.frame(16.7);
+  assert.ok(L.idle());
+  L.t.set('camTween', {});
+  L.t.requestRender();
+  for (let i = 0; i < 36; i++) L.frame(16.7);
+  assert.deepEqual(L.env.adapt, []);
+  // and frames drawn at the display rate without attention (attention lapsing mid-window) are not used either
+  L = loadLoop({ focused: false });
+  L.t.set('glide', {});
+  L.fire('document', 'pointerdown');
+  for (let i = 0; i < 50; i++) L.frame(25);
+  for (let i = 0; i < 30; i++) { if (L.pendingRafs()) L.frame(25); else { L.timer(); L.frame(0); } }
+  assert.deepEqual(L.env.adapt.filter((f) => f < 20), []);
+});
+
+test('render loop: every scene-changing entry point of the page asks for a frame', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const fnBody = (src, name) => {
+    const at = src.search(new RegExp(`(?:^|\\n)\\s*(?:async )?function ${name}\\(`));
+    assert.ok(at >= 0, `function ${name} not found`);
+    const open = src.indexOf('{', src.indexOf(')', at));
+    let depth = 0;
+    for (let i = open; i < src.length; i++) {
+      if (src[i] === '{') depth++;
+      else if (src[i] === '}' && --depth === 0) return src.slice(open, i + 1);
+    }
+    assert.fail(`unbalanced braces in ${name}`);
+  };
+  for (const name of ['applyTimelinePosition', 'applyEmphasis', 'setHover', 'glideTo', 'triggerPulse', 'togglePlay',
+    'flyTo', 'setDpr', 'setDensity', 'applyPhotonBudget', 'setAmbient', 'markLinkLost', 'applyLive']) {
+    assert.match(fnBody(m, name), /requestRender\(\)/, `${name}() changes the scene and must call requestRender()`);
+  }
+  // ... and the ones that are not plain functions
+  assert.match(fnBody(m, 'applyTimelinePosition'), /^\{\s*requestRender\(\);/, 'before the early return for an empty index');
+  assert.equal((fnBody(m, 'flyTo').match(/requestRender\(\)/g) || []).length, 2, 'both the eased and the reduced-motion path');
+  assert.match(m, /const bindToggle = \(id, fn\) => \{[^\n]*fn\(e\.target\.checked\); requestRender\(\);/);
+  assert.match(m, /controls\.addEventListener\('start', \(\) => \{[^}]*\}\s*requestRender\(\);\s*\}\);/);
+  assert.match(m, /controls\.addEventListener\('change', requestRender\);/);
+  assert.match(m, /controls\.addEventListener\('end', requestRender\);/);
+  assert.match(m, /window\.toggleAutoOrbit = \(\) => \{[\s\S]{0,200}?requestRender\(\);\n\};/);
+  assert.match(m, /getElementById\('rng-alpha'\)\.oninput = \(e\) => \{[\s\S]{0,300}?requestRender\(\);\n\};/);
+  assert.match(m, /window\.addEventListener\('resize', \(\) => \{[\s\S]{0,300}?requestRender\(\);/);
+  assert.match(m, /const onRM = \(e\) => \{[\s\S]{0,400}?requestRender\(\);/);
+  assert.match(m, /addEventListener\('webglcontextrestored', requestRender\)/);
+  assert.match(m, /addEventListener\('pointermove', \(e\) => \{\s*pointerInside = true;\s*noteAttention\(\);/);
+  assert.match(m, /for \(const type of \['pointerdown', 'pointerup', 'wheel', 'keydown', 'input', 'change', 'click'\]\) \{\s*document\.addEventListener\(type, noteAttention,/);
+  assert.match(m, /const noteAttention = \(\) => \{[^\n]*requestRender\(\); \};/);
+  // the setters that go through applyTimelinePosition
+  for (const name of ['setScrub', 'setLens', 'refreshStateDependent', 'syncLayerRange']) {
+    assert.match(fnBody(m, name), /applyTimelinePosition\(/, name);
+  }
+  assert.match(fnBody(m, 'selectTarget'), /refreshStateDependent\(\)/);
+  // both add-on modules get the call, and use it
+  const hostAt = m.indexOf('window.__orreryPromptHost = {');
+  assert.match(m.slice(hostAt, hostAt + 1200), /\n {2}requestRender,[^\n]*\n {2}onFrame: null,/);
+  assert.match(m.slice(m.indexOf('Object.assign(overlayHost, {')), /\n {2}requestRender,\n/);
+  assert.match(fnBody(m, 'drawFrame'), /const promptFrame = window\.__orreryPromptHost\.onFrame;[^\n]*\n\s*if \(promptFrame\) promptFrame\(\);\s*renderer\.render\(scene, camera\);/);
+  const dir = path.dirname(INDEX);
+  const ov = fs.readFileSync(path.join(dir, 'overlays.mjs'), 'utf8').replace(/\r\n/g, '\n');
+  assert.doesNotMatch(ov, /requestAnimationFrame/);
+  assert.match(ov, /old\.dispose\(\);\s*requestRender\(\);/, 'overlays.mjs installRopeBand(): the new band material');
+  for (const name of ['updateMarkers', 'refreshLens', 'onSnapshotData']) {
+    assert.match(fnBody(ov, name), /requestRender\(\)/, `overlays.mjs ${name}()`);
+  }
+  assert.match(ov, /if \(sceneChanged \|\| ropeBefore !== `\$\{ropeFocus\.value\}\|\$\{ropeHover\.value\}`\) requestRender\(\);/);
+  const pm = fs.readFileSync(path.join(dir, 'prompt_mode.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.doesNotMatch(pm, /requestAnimationFrame/);
+  assert.match(pm, /host\.onFrame = frame;/);
+  for (const name of ['syncNeuronVisibility', 'clearLensSprites', 'rebuildLensSprites', 'staleRun', 'applyActs', 'refresh']) {
+    assert.match(fnBody(pm, name), /requestRender\(\)/, `prompt_mode.js ${name}()`);
+  }
+});
+
+test('render loop: visibility, blur and focus handlers; auto-orbit is opt-in', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  assert.match(m, /document\.addEventListener\('visibilitychange', \(\) => \{\s*if \(document\.hidden\) \{[\s\S]{0,300}?cancelAnimationFrame\(loop\.raf\)[\s\S]{0,200}?clearTimeout\(loop\.timer\)[\s\S]{0,300}?\} else \{\s*requestRender\(\);/);
+  assert.match(m, /window\.addEventListener\('blur', \(\) => \{[\s\S]{0,200}?loop\.focused = false;/);
+  assert.match(m, /window\.addEventListener\('focus', \(\) => \{ loop\.focused = true; requestRender\(\); \}\);/);
+  assert.match(m, /\n {2}autoOrbit: false,/);
+  assert.match(html, /id="btn-orbit"[^>]*aria-pressed="false"[^>]*>⟳ Auto-Orbit: OFF</);
+  assert.match(html, /<button class="amb-btn active" data-ambient="off" aria-pressed="true"/);
+  assert.match(html, /<button class="amb-btn" data-ambient="low" aria-pressed="false"/);
+  // ambient time is animation time, and reduced motion pins it to 0
+  assert.match(m, /if \(motion\) loop\.ambientT \+= dt;\s*const now = loop\.ambientT;\s*shared\.uTime\.value = motion \? now : 0;/);
+  assert.match(m, /controls\.update\(dt\);\s*if \(controls\.autoRotate\) loop\.again = againBeforeControls;/);
+});
+
+test('idle page: no endless CSS animation keeps the compositor drawing', () => {
+  const css = html.slice(html.indexOf('<style>'), html.indexOf('</style>')).replace(/\/\*[\s\S]*?\*\//g, '');
+  const endless = [...css.matchAll(/([^{}]+)\{[^{}]*animation:[^;}]*infinite[^;}]*[;}]/g)].map((x) => x[1].trim());
+  // the loading spinner is the only one, and it is switched off with the loader
+  assert.deepEqual(endless, ['.spinner']);
+  assert.match(css, /#loader\.done \.spinner \{ animation: none; \}/);
+  // the live orb beats once per answered poll instead of pulsing for ever
+  assert.doesNotMatch(css, /pulse-orb/);
+  assert.match(css, /\.brand-orb \{[^}]*transition: transform 0\.5s steps\(5, end\), opacity 0\.5s steps\(5, end\);/);
+  assert.match(css, /\.brand-orb\.beat \{ transform: scale\(1\.25\); opacity: 1; \}/);
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  const ok = m.slice(m.indexOf("link.lost = false; link.everOk = true;"), m.indexOf('try { applyLive(d); }'));
+  assert.match(ok, /if \(!document\.hidden\) liveOrbEl\.classList\.toggle\('beat'\);/);
+  assert.equal((m.match(/classList\.toggle\('beat'\)/g) || []).length, 1, 'only an answered poll beats');
+  // reduced motion: no animation, no transition, no beat
+  const reduced = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'));
+  assert.match(reduced, /animation: none !important; transition: none !important;/);
+  assert.match(reduced, /\.brand-orb \{ transform: none !important; opacity: 1 !important; \}/);
+});

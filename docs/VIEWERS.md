@@ -68,6 +68,16 @@ When the cloud relay is active and the local coordinator is not running, `/api/s
 `mode = "hf_cloud"` and merges cloud tokens, loss, evaluations and series into the same fields
 (`merge_cloud_into_metrics` in `server.py`).
 
+#### Idle cost
+
+The page usually sits open next to the training job on the same GPU, so nothing on it animates
+without end. The charts redraw only when their data or size changes. The two rings around the
+status dot stand still and **step once for each answered `/api/status` poll** (every 3 s): rings that
+keep stepping mean the page is receiving data, rings that stopped mean it is not (the *link lost*
+badge says the same). The dashes on the model diagram's data-flow line are still, and travel for two
+passes when the diagram is pointed at. With `prefers-reduced-motion` the rings do not step and the
+dashes do not travel.
+
 #### Freshness: a poll is not progress
 
 The bridge keeps five clocks apart. All are UTC ISO-8601 strings in `cloud_relay` of `/api/status`
@@ -742,6 +752,46 @@ window like the Architecture overlay and its tab row scrolls sideways. If the pr
 (`#pm-panel`) is on screen, the panel pulls its own edge in instead of covering it. `window.__orreryOverlays`
 (`open(tab)`, `close()`, `current()`, `markers()`, `markerScreen(i)`, `optReady()`, `rope`) is an automation
 hook, unused by the page.
+
+### 2.12 Rendering on demand, idle and ambient motion
+
+The scene is drawn **only while something changes**. The page shares its GPU with the training job
+it shows, and every frame it draws competes with training. With nothing moving and the pointer away,
+it draws no frames, and *Render Quality* reads `idle`.
+
+| Situation | Frames |
+|---|---|
+| New data (a snapshot, a live poll that changes the scene), a selection, lens, toggle, slider, resize, an overlay or prompt-mode change | one frame, plus as many as the motion it starts needs |
+| Motion that ends by itself: camera travel, timeline glide, the sync wave, orbit damping after a drag or wheel, hover and selection emphasis | every display frame until it ends |
+| Motion the user started: *Morph* playback, *Auto-Orbit* | every display frame while the window is focused |
+| Nothing above (idle), or the window is not focused | the **Ambient motion** setting: *Off* (default) = none; *Low* = about 12 frames per second |
+| Tab hidden | none; one frame when it is shown again |
+
+**Ambient motion** is the shader pulses on the neuron field and spine, the photons, and the rotating
+heart and crown. It advances on every frame that is drawn for another reason and holds still
+otherwise, so a view left alone is a still picture of the current data. *Render Quality → Ambient
+motion → Low* keeps it moving at about 12 frames per second while idle, and keeps *Morph* and
+*Auto-Orbit* going at that rate in an unfocused window. With *Off*, both wait in an unfocused window
+and resume when it is focused. The choice is stored in the browser (`localStorage`,
+`orrery.neuralMap.ambientMotion`). Motion that ends by itself still finishes in an unfocused window,
+at the low rate. Using the pointer or keyboard on the page counts as focus for 1.5 s, so a wheel-zoom
+on an unfocused window is smooth.
+
+*Auto-Orbit* is **off when the page opens**: it draws every frame for as long as it is on. The live
+orb in the top bar changes size once for each answered `/api/live` poll (every 2.5 s) and holds still
+when the link is lost.
+`prefers-reduced-motion` still means no motion: no ambient motion (also with *Low*), no easing, no
+orbit.
+
+*Auto* quality measures the frame rate only over a full second of consecutive display-rate frames
+while the page is in use. Idle gaps, low-rate frames and single frames are not read as a slow GPU and
+do not lower the resolution. The readout shows `N fps` for such a second, `≤12 fps` at the low rate,
+and `idle` otherwise.
+
+For add-on code: `requestRender()` (also `host.requestRender` for `overlays.mjs` and `prompt_mode.js`)
+must follow every change to what the scene shows; a change without it is not drawn until the next
+frame something else asks for. Prompt mode has no frame loop: the page calls its `host.onFrame` once
+per drawn frame.
 
 ---
 

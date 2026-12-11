@@ -2468,6 +2468,19 @@ function setLinkState(ok) {
   if (badge) badge.hidden = ok;
 }
 
+// The "live" mark: the two orbit rings step once for every answered /api/status poll and stand still otherwise
+// (styles.css gives the step a short transform transition). They used to spin for ever, which made the browser
+// draw a frame at every vsync on the GPU the training job is using. A hidden tab does not step.
+let liveTicks = 0;
+function tickLiveMark() {
+  if (document.hidden) return;
+  liveTicks += 1;
+  const a = $("orbitA");
+  const b = $("orbitB");
+  if (a) a.style.transform = `rotate(${liveTicks * 12}deg)`;
+  if (b) b.style.transform = `rotate(${liveTicks * -20}deg)`;
+}
+
 // One poll at a time. A second call while a poll is in flight (the "Refresh Now" button, the
 // follow-up after a control action) does not start an overlapping request; it asks for one
 // more poll after the current one. Timer ticks go through pollTick, which simply skips.
@@ -2502,6 +2515,7 @@ async function pollOnce() {
     if (pollHistory.length > 40) pollHistory.shift();
     setText("kpiPollMs", Math.round(ms) + " ms");
     setLinkState(true);
+    tickLiveMark();
   } catch (e) {
     // Only a failed fetch/parse of /api/status counts as a lost link; a render error does not.
     setLinkState(false);
