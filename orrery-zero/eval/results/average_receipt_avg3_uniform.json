@@ -1,0 +1,33 @@
+{
+  "schema": "orrery-checkpoint-average-v1",
+  "mode": "uniform",
+  "ema_decay": null,
+  "inputs": [
+    {
+      "path": "C:\\orrery-avg\\ckpt\\2.90B\\model.safetensors",
+      "sha256": "1dc34c2a1709e3c8020727aa88b05349065a931521979c381087c4c8208c9adc",
+      "weight": 0.3333333333333333,
+      "order": 0
+    },
+    {
+      "path": "C:\\orrery-avg\\ckpt\\4.28B\\model.safetensors",
+      "sha256": "47450ffd243fe9c8e058f7721806a1b47efbe208e39db88935a04d4a8c9ba227",
+      "weight": 0.3333333333333333,
+      "order": 1
+    },
+    {
+      "path": "C:\\orrery-avg\\ckpt\\5.33B\\model.safetensors",
+      "sha256": "1f631f45aebd1104760ea10d2d47277e26e9b73734746f21a509e8a66781f7a4",
+      "weight": 0.3333333333333333,
+      "order": 2
+    }
+  ],
+  "config_sha256": "b84e0814db70ab2d5ff59b996358c223c2e5e09c64996cfb4f236200ddd9b086",
+  "tensor_count": 241,
+  "output": {
+    "path": "C:\\orrery-avg\\avg\\avg3_uniform\\model.safetensors",
+    "sha256": "cd6902b48326ab791b1e1ff67631dca3337c5e9e71dec933af48bc0d6982469a",
+    "bytes": 1938150324
+  },
+  "accumulate_dtype": "float64"
+}

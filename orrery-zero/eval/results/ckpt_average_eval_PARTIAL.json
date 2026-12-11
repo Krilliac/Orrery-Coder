@@ -1,0 +1,7 @@
+{
+  "status": "INCOMPLETE: the Node1 run was still scoring when this was committed; only the baseline pooled bpb had finished",
+  "heldout": "heldout_overlap_v4/heldout_clean.jsonl, 64 mixed-language sequences, first <=192 tokens, float32 CPU",
+  "finished": {"newest_5.33B": {"pooled_bpb": 0.72401, "score_seconds": 2554.2}},
+  "pending": ["avg3_uniform (2.90B,4.28B,5.33B)", "avg3_ema05 (decay 0.5)"],
+  "full_output_when_done": "node1:C:\\orrery-avg\\out\\ckpt_average_eval.json"
+}
