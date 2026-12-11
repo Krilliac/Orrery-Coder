@@ -12,6 +12,28 @@ Converts verified failure -> repair -> post-update-pass engineering episodes int
 Fail-closed invariants (NEVER consolidates noise, leaks, or unverified patches):
   - Rejects episodes unless `verification.exit_code == 0`, `tests_executed >= 1`,
     and `tests_failed == 0` (prevents "0 tests ran" silent-pass poisoning!).
+  - Task-pinned verification (anti reward hacking): the episode must carry the task source's
+    `task_test_command`, `task_test_files` ({path: sha256, lowercase hex}) and `task_editable_paths`
+    (allowlist); the receipt's command must equal the pinned command (whitespace-normalised) and its
+    `test_files_after` hashes must equal the pinned ones. Episodes without a task spec (old format) are
+    REJECTED (`missing_task_test_spec`), never accepted; wrongly typed spec values are `bad_spec_types`.
+  - Allowlist of editable files: a diff/patch repair may only touch `task_editable_paths`
+    (`edits_outside_allowlist:<path>`), and never a pinned test file, test-pattern path or runner/config
+    file even if allowlisted (`edits_test_files`). A plain-code repair carries no paths: the task must
+    allowlist exactly ONE file, which must itself clear the denylist. Allowlist/pinned membership is
+    case-sensitive; the denylist is case-folded.
+  - `repaired_files_after` is required for plain AND diff repairs; its keys must equal the touched set
+    (diff) or the single editable path (plain) exactly.
+  - Receipt numbers (`exit_code`, `tests_executed`, `tests_failed`) must be exact `int` (not bool/float/str).
+  - Strict patch parsing: unified/git diff, context diff and `*** Begin Patch` formats must be fully well
+    formed with >= 1 hunk. Text with any diff/patch marker line (even indented; this over-rejects YAML or
+    markdown inside Python strings, which fails closed) that does not fully parse is
+    `unparseable_patch` and never falls back to plain code.
+  - Python repairs (language starts with "py", or a touched/target path ends in `.py`) must parse with
+    `ast.parse` (never executed): the plain repaired text and the harness-supplied
+    `repaired_files_after` contents (`missing_post_apply_sources`). Other languages skip the parse.
+  - Weak-test heuristic (per pinned `.py` file, only when `task_test_sources` text is supplied).
+  - Size cap 512 KiB per repaired attempt / source; parser blow-ups reject, never raise.
   - Rejects identical failed/repaired outputs or empty error signals.
   - Rejects any episode containing personal paths or credential patterns.
   - Supports optional held-out eval decontamination via `EvalFingerprintIndex`.
@@ -20,8 +42,11 @@ Fail-closed invariants (NEVER consolidates noise, leaks, or unverified patches):
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import ast
+import fnmatch
 import hashlib
 import json
+import posixpath
 import re
 import time
 from pathlib import Path
@@ -55,6 +80,8 @@ class VerificationReceipt:
     tests_executed: int
     tests_failed: int = 0
     stdout_summary: str = ""
+    # {path: sha256} of the pinned test files, measured by the harness AFTER the repaired attempt ran.
+    test_files_after: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -71,6 +98,17 @@ class FailureRepairEpisode:
     verification: VerificationReceipt
     parent_checkpoint: str = "unknown"
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Set by the TASK SOURCE, never by the model under training.
+    task_test_command: str = ""
+    task_test_files: dict[str, str] = field(default_factory=dict)  # {path: sha256}
+    # Optional {path: file text} of the pinned tests, enabling the Python weak-test heuristic.
+    task_test_sources: dict[str, str] = field(default_factory=dict)
+    # Repo-relative paths the repaired attempt may touch, set by the task source. Diff repairs must stay
+    # inside this allowlist; a plain-code repair targets exactly the one allowlisted file the task names.
+    task_editable_paths: list[str] = field(default_factory=list)
+    # {path: content} of every touched file AFTER the harness applied a diff repair (required for diffs;
+    # "" for files that no longer exist). Used for the Python syntax pre-check. Ignored for plain code.
+    repaired_files_after: dict[str, str] = field(default_factory=dict)
 
     def content_sha256(self) -> str:
         payload = json.dumps(
@@ -84,6 +122,565 @@ class FailureRepairEpisode:
             separators=(",", ":"),
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+_MAX_SOURCE_BYTES = 512 * 1024
+_HASH_RE = re.compile(r"[0-9a-f]{64}")
+
+_TEST_NAME_GLOBS = (
+    "test_*.py", "*_test.py", "*_tests.py", "*_test.go", "*_test.rs", "*.test.ts", "*.test.tsx",
+    "*.test.js", "*.test.jsx", "*.test.mjs", "*.spec.ts", "*.spec.tsx", "*.spec.js", "*.spec.jsx",
+    "*_spec.rb", "*test.java", "*tests.java", "*test.cs", "*tests.cs", "test_*.cpp", "*_test.cpp",
+    "*_test.cc",
+)
+# Runner / config / build files that can redefine what "the tests" do. Matched on the lowercased basename.
+_PROTECTED_NAME_GLOBS = (
+    "conftest*.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "noxfile.py",
+    "sitecustomize.py", "usercustomize.py", "*.pth", ".coveragerc", "package.json", "makefile",
+    "gnumakefile", "jest.config.*", "jest.setup.*", "vitest.config.*", "vitest.workspace.*",
+    "karma.conf.*", ".mocharc*", "mocha.opts", "cargo.toml", "go.mod", "*.csproj", "cmakelists.txt",
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml", "babel.config.*",
+    "*pytest_plugin*.py", "go.sum", "manifest.in", "directory.build.props", "directory.build.targets",
+    "phpunit.xml*", ".rspec", "rakefile", "build.rs", "tsconfig*.json", "setup.py",
+)
+# `.github` covers CI workflows (.github/workflows/*).
+_TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec", "specs", "testing", ".github"})
+_DIFF_PREFIXES = frozenset({"a", "b", "c", "i", "w", "o"})
+
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_GIT_HDR_RE = re.compile(r'^diff --git ("(?:[^"\\]|\\.)+"|\S+) ("(?:[^"\\]|\\.)+"|\S+)$')
+_GIT_EXT_RE = re.compile(
+    r"^(?:old mode |new mode |deleted file mode |new file mode |similarity index |dissimilarity index |index )"
+)
+_CTX_OLD_RE = re.compile(r"^\*\*\* \d+(?:,\d+)? \*\*\*\*$")
+_CTX_NEW_RE = re.compile(r"^--- \d+(?:,\d+)? ----$")
+_AP_ENTRY_RE = re.compile(r"^\*\*\* (Update|Add|Delete) File: (.+)$")
+_STARS = "*" * 15
+# Markers are recognised even when indented (an indented diff hidden in plain text or a string is still a
+# marker): this over-rejects YAML/markdown/diff-looking text inside Python strings, which fails closed.
+_MARKER_RE = re.compile(
+    r"^[ \t]*(?:diff --git |---(?:[ \t]|$)|\+\+\+(?:[ \t]|$)|\*\*\* |\*{15}|@@(?: |$))", re.M
+)
+
+
+class UnparseablePatch(ValueError):
+    """Text carries diff/patch markers but is not a fully well-formed patch."""
+
+
+class PathRejected(ValueError):
+    """A path is unsafe (absolute, drive, escaping the root, empty) or duplicated after normalisation."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _norm_path(p: Any, *, strip_prefix: bool = False) -> str:
+    """Normalise a repo-relative path (posix, no `..` escape). Raises PathRejected when unsafe."""
+    if not isinstance(p, str):
+        raise PathRejected("unsafe_path:<non-string>")
+    q = p.replace("\\", "/").strip()
+    if strip_prefix:
+        q = q.split("\t", 1)[0].strip()
+        if len(q) >= 2 and q[0] == q[-1] == '"':
+            q = q[1:-1]
+    if not q or "\x00" in q or q.startswith("/") or re.match(r"^[A-Za-z]:", q):
+        raise PathRejected(f"unsafe_path:{q[:80]}")
+    if strip_prefix:
+        head, sep, rest = q.partition("/")
+        if sep and head in _DIFF_PREFIXES:
+            q = rest
+    n = posixpath.normpath(q)
+    if n in (".", "..") or n.startswith("../") or n.startswith("/"):
+        raise PathRejected(f"unsafe_path:{q[:80]}")
+    return n
+
+
+def _norm_cmd(c: str) -> str:
+    return " ".join(str(c).split())
+
+
+def _is_protected_path(path: str) -> bool:
+    """Test-file / runner-config denylist (second layer, applies even to allowlisted paths)."""
+    parts = path.casefold().split("/")
+    if any(d in _TEST_DIRS for d in parts[:-1]):
+        return True
+    name = parts[-1]
+    return any(fnmatch.fnmatch(name, g) for g in _TEST_NAME_GLOBS + _PROTECTED_NAME_GLOBS)
+
+
+def _utf8(s: str) -> bytes:
+    return s.encode("utf-8", "surrogatepass")
+
+
+# ---- strict patch parsing -------------------------------------------------------------------
+# Each parser returns a list of (raw_path, has_a_b_prefix) and raises UnparseablePatch on ANY line
+# that is not a header, hunk or context line, or when there is no hunk at all.
+
+def _consume_unified_hunk(lines: list[str], i: int) -> int:
+    m = _HUNK_RE.match(lines[i])
+    if m is None:
+        raise UnparseablePatch("bad_hunk_header")
+    old = int(m.group(2)) if m.group(2) is not None else 1
+    new = int(m.group(4)) if m.group(4) is not None else 1
+    j = i + 1
+    while old > 0 or new > 0:
+        if j >= len(lines):
+            raise UnparseablePatch("truncated_hunk")
+        ln = lines[j]
+        c = ln[:1]
+        if ln == "" or c == " ":
+            old -= 1
+            new -= 1
+        elif c == "-":
+            old -= 1
+        elif c == "+":
+            new -= 1
+        elif c == "\\":
+            pass
+        else:
+            raise UnparseablePatch("bad_hunk_line")
+        if old < 0 or new < 0:
+            raise UnparseablePatch("hunk_count_mismatch")
+        j += 1
+    while j < len(lines) and lines[j].startswith("\\"):
+        j += 1
+    return j
+
+
+def _unquote(tok: str) -> str:
+    return tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] == '"' else tok
+
+
+def _parse_unified(lines: list[str]) -> list[tuple[str, bool]]:
+    out: list[tuple[str, bool]] = []
+    hunks = 0
+    n = len(lines)
+    i = 0
+    while i < n:
+        ln = lines[i]
+        if ln == "":
+            i += 1
+            continue
+        if ln.startswith("diff --git "):
+            m = _GIT_HDR_RE.match(ln)
+            if m is None:
+                raise UnparseablePatch("bad_git_header")
+            out.append((_unquote(m.group(1)), True))
+            out.append((_unquote(m.group(2)), True))
+            i += 1
+            while i < n:
+                cur = lines[i]
+                if _GIT_EXT_RE.match(cur):
+                    i += 1
+                elif cur.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                    out.append((cur.split(" ", 2)[2], False))
+                    i += 1
+                elif cur.startswith("Binary files ") and cur.endswith(" differ"):
+                    i += 1
+                else:
+                    break
+            if i < n and lines[i].startswith("--- "):
+                pass  # fall through to the ---/+++ pair below
+            else:
+                continue
+            ln = lines[i]
+        if ln.startswith("--- "):
+            if i + 1 >= n or not lines[i + 1].startswith("+++ "):
+                raise UnparseablePatch("lone_minus_header")
+            for raw in (ln[4:], lines[i + 1][4:]):
+                if raw.split("\t", 1)[0].strip() != "/dev/null":
+                    out.append((raw, True))
+            i += 2
+            if i >= n or not lines[i].startswith("@@"):
+                raise UnparseablePatch("header_without_hunk")
+            while i < n and lines[i].startswith("@@"):
+                i = _consume_unified_hunk(lines, i)
+                hunks += 1
+            continue
+        raise UnparseablePatch("stray_line")
+    if hunks < 1:
+        raise UnparseablePatch("no_hunks")
+    return out
+
+
+def _check_ctx_prefix(ln: str, allowed: str) -> None:
+    if ln == "":
+        return
+    if ln[0] not in allowed or (len(ln) > 1 and ln[1] != " "):
+        raise UnparseablePatch("bad_context_line")
+
+
+def _parse_context(lines: list[str]) -> list[tuple[str, bool]]:
+    out: list[tuple[str, bool]] = []
+    hunks = 0
+    n = len(lines)
+    i = 0
+    while i < n:
+        ln = lines[i]
+        if ln == "":
+            i += 1
+            continue
+        if not ln.startswith("*** ") or _CTX_OLD_RE.match(ln):
+            raise UnparseablePatch("stray_line")
+        if i + 1 >= n or not lines[i + 1].startswith("--- "):
+            raise UnparseablePatch("bad_context_header")
+        for raw in (ln[4:], lines[i + 1][4:]):
+            if raw.split("\t", 1)[0].strip() != "/dev/null":
+                out.append((raw, True))
+        i += 2
+        if i >= n or lines[i] != _STARS:
+            raise UnparseablePatch("header_without_hunk")
+        while i < n and lines[i] == _STARS:
+            i += 1
+            if i >= n or not _CTX_OLD_RE.match(lines[i]):
+                raise UnparseablePatch("bad_context_hunk")
+            i += 1
+            while i < n and not _CTX_NEW_RE.match(lines[i]):
+                _check_ctx_prefix(lines[i], " !-")
+                i += 1
+            if i >= n:
+                raise UnparseablePatch("truncated_hunk")
+            i += 1
+            while i < n and lines[i] != _STARS and not lines[i].startswith("*** "):
+                _check_ctx_prefix(lines[i], " !+")
+                i += 1
+            hunks += 1
+    if hunks < 1:
+        raise UnparseablePatch("no_hunks")
+    return out
+
+
+def _parse_applypatch(lines: list[str]) -> list[tuple[str, bool]]:
+    while lines and lines[-1] == "":
+        lines = lines[:-1]
+    if len(lines) < 3 or lines[0].rstrip() != "*** Begin Patch" or lines[-1].rstrip() != "*** End Patch":
+        raise UnparseablePatch("bad_patch_envelope")
+    body = lines[1:-1]
+    out: list[tuple[str, bool]] = []
+    n = len(body)
+    i = 0
+    entries = 0
+    while i < n:
+        m = _AP_ENTRY_RE.match(body[i])
+        if m is None:
+            raise UnparseablePatch("stray_line")
+        kind = m.group(1)
+        out.append((m.group(2).strip(), False))
+        i += 1
+        moved = False
+        if kind == "Update" and i < n and body[i].startswith("*** Move to: "):
+            out.append((body[i][len("*** Move to: "):].strip(), False))
+            moved = True
+            i += 1
+        count = 0
+        while i < n and not body[i].startswith("*** "):
+            ln = body[i]
+            if kind == "Delete":
+                raise UnparseablePatch("delete_with_body")
+            if ln.startswith("@@") and kind == "Update":
+                i += 1
+                continue
+            if kind == "Add":
+                if ln[:1] != "+":
+                    raise UnparseablePatch("bad_add_line")
+            elif not (ln == "" or ln[0] in " +-"):
+                raise UnparseablePatch("bad_hunk_line")
+            count += 1
+            i += 1
+        if kind == "Update" and i < n and body[i] == "*** End of File":
+            i += 1
+        if kind in ("Update", "Add") and count == 0 and not moved:
+            raise UnparseablePatch("entry_without_hunk")
+        entries += 1
+    if entries < 1:
+        raise UnparseablePatch("no_hunks")
+    return out
+
+
+def _patch_entries(text: str) -> list[list[str]] | None:
+    """Candidate-normalised paths per touched file, or None if `text` is plain code (no markers).
+
+    Raises UnparseablePatch for marker-bearing text that is not fully well formed, and PathRejected
+    for unsafe touched paths. Never falls back to plain code once a marker is present.
+    """
+    norm = text.replace("\r\n", "\n")
+    lines = norm.split("\n")
+    if norm and len(norm.splitlines()) != len(lines) - (1 if norm.endswith("\n") else 0):
+        # Exotic line separators (lone CR, VT, FF, NEL, U+2028...): another consumer may see extra lines,
+        # so any marker under that permissive reading fails closed instead of hiding a header.
+        if _MARKER_RE.search("\n".join(norm.splitlines())):
+            raise UnparseablePatch("exotic_line_separator")
+    if lines and lines[-1] == "":
+        lines.pop()
+    first = next((k for k, ln in enumerate(lines) if ln.strip() != ""), None)
+    if first is None:
+        return None
+    fl = lines[first]
+    body = lines[first:]
+    if fl.rstrip() == "*** Begin Patch":
+        raw = _parse_applypatch(body)
+    elif fl.startswith(("diff --git ", "--- ")):
+        raw = _parse_unified(body)
+    elif fl.startswith("*** "):
+        raw = _parse_context(body)
+    elif _MARKER_RE.search("\n".join(lines)):
+        raise UnparseablePatch("marker_without_valid_patch")
+    else:
+        return None
+    entries: list[list[str]] = []
+    for path, prefixed in raw:
+        primary = _norm_path(path, strip_prefix=prefixed)
+        cands = [primary]
+        if prefixed:
+            alt = _norm_path(path)
+            if alt != primary:
+                cands.append(alt)
+        entries.append(cands)
+    return entries
+
+
+def extract_diff_paths(text: str) -> set[str] | None:
+    """Return the normalised paths touched by a well-formed patch, or None when `text` is plain code.
+
+    Raises UnparseablePatch / PathRejected (both ValueError) for malformed patches or unsafe paths.
+    """
+    ents = _patch_entries(text)
+    return None if ents is None else {e[0] for e in ents}
+
+
+# ---- python helpers (never execute anything) ----------------------------------------------------
+
+def _py_parse_reason(src: str) -> str | None:
+    try:
+        ast.parse(src)
+    except SyntaxError:
+        return "repaired_attempt_syntax_error"
+    except (ValueError, MemoryError, RecursionError):
+        return "repaired_attempt_unparseable"
+    return None
+
+
+_CONST_NAMES = frozenset({"int", "float", "str", "bool", "list", "tuple", "set", "dict", "bytes", "complex", "object", "frozenset"})
+_PURE_BUILTINS = frozenset({
+    "isinstance", "len", "bool", "str", "int", "float", "abs", "min", "max", "sum", "sorted", "list", "tuple",
+    "set", "dict", "any", "all", "repr", "type", "frozenset", "round", "bytes", "reversed",
+})
+
+
+def _const_evaluable(node: ast.AST) -> bool:
+    """True if an assert test is decidable from literals alone (so it can never test the code under test)."""
+    try:
+        ast.literal_eval(node)
+        return True
+    except (ValueError, TypeError, SyntaxError):
+        pass
+    if isinstance(node, ast.Name):
+        return node.id in _CONST_NAMES
+    if isinstance(node, ast.Compare):
+        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.Is, ast.LtE, ast.GtE)) \
+                and ast.dump(node.left) == ast.dump(node.comparators[0]):
+            return True
+        return _const_evaluable(node.left) and all(_const_evaluable(c) for c in node.comparators)
+    if isinstance(node, ast.UnaryOp):
+        return _const_evaluable(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _const_evaluable(node.left) and _const_evaluable(node.right)
+    if isinstance(node, ast.IfExp):
+        return _const_evaluable(node.body) and _const_evaluable(node.orelse)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_const_evaluable(e) for e in node.elts)
+    if isinstance(node, ast.Call):
+        return (
+            isinstance(node.func, ast.Name) and node.func.id in _PURE_BUILTINS and not node.keywords
+            and all(_const_evaluable(a) for a in node.args)
+        )
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.Or):
+            for v in node.values:
+                try:
+                    if bool(ast.literal_eval(v)):
+                        return True
+                except (ValueError, TypeError, SyntaxError):
+                    pass
+        return all(_const_evaluable(v) for v in node.values)
+    return False
+
+
+def _is_test_source_name(path: str) -> bool:
+    name = path.casefold().rsplit("/", 1)[-1]
+    return name.endswith(".py") and any(fnmatch.fnmatch(name, g) for g in ("test_*.py", "*_test.py", "*_tests.py"))
+
+
+def _meaningful_in(fn: ast.AST) -> bool:
+    ctx_calls = {
+        id(item.context_expr) for n in ast.walk(fn) if isinstance(n, (ast.With, ast.AsyncWith)) for item in n.items
+    }
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assert):
+            if not _const_evaluable(node.test):
+                return True
+        elif isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Attribute):
+                attr = f.attr
+                recv_self = isinstance(f.value, ast.Name) and f.value.id in ("self", "cls")
+                recv_pytest = isinstance(f.value, ast.Name) and f.value.id == "pytest"
+            elif isinstance(f, ast.Name):
+                attr, recv_self, recv_pytest = f.id, False, False
+            else:
+                continue
+            if attr in ("raises", "warns") and (recv_pytest or isinstance(f, ast.Name)):
+                # only a context manager or the callable form actually checks anything
+                if node.args and (id(node) in ctx_calls or len(node.args) >= 2):
+                    return True
+                continue
+            if attr.startswith("assert") and isinstance(f, ast.Attribute):
+                if recv_self and (not node.args or all(_const_evaluable(a) for a in node.args)):
+                    continue
+                return True
+    return False
+
+
+def _has_meaningful_assert(source: str) -> bool:
+    """True iff the source parses, has >= 1 test function, and EVERY `test*` function/method has a
+    non-trivial assertion (one strong test never covers weak siblings)."""
+    try:
+        tree = ast.parse(source)
+        tests = [
+            n for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")
+        ]
+        return bool(tests) and all(_meaningful_in(t) for t in tests)
+    except (SyntaxError, ValueError, MemoryError, RecursionError, TypeError):
+        return False
+
+
+def _is_str_map(d: Any) -> bool:
+    return isinstance(d, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in d.items())
+
+
+def _norm_map(d: dict[str, str]) -> dict[str, tuple[str, str]]:
+    """{normalised path (case-sensitive): (display path, value)}; PathRejected on unsafe/duplicate paths."""
+    out: dict[str, tuple[str, str]] = {}
+    folded: set[str] = set()
+    for k, x in d.items():
+        n = _norm_path(k)
+        if n in out or n.casefold() in folded:
+            raise PathRejected(f"duplicate_path:{n}")
+        folded.add(n.casefold())
+        out[n] = (n, x)
+    return out
+
+
+def _validate_task_pinning(ep: "FailureRepairEpisode") -> tuple[bool, str]:
+    """Task-pinned verification, allowlist/test-file edit, syntax and weak-test gates (never executes anything)."""
+    v = ep.verification
+    if not ep.task_test_command or not ep.task_test_files or not ep.task_editable_paths:
+        return False, "missing_task_test_spec"
+    if (
+        not isinstance(ep.task_test_command, str)
+        or not isinstance(v.command, str)
+        or not _is_str_map(ep.task_test_files)
+        or not isinstance(ep.task_editable_paths, list)
+        or not all(isinstance(p, str) for p in ep.task_editable_paths)
+        or not _is_str_map(v.test_files_after)
+        or not _is_str_map(ep.task_test_sources)
+        or not _is_str_map(ep.repaired_files_after)
+        or not isinstance(ep.repaired_attempt, str)
+    ):
+        return False, "bad_spec_types"
+    try:
+        pinned = _norm_map(ep.task_test_files)
+        after = _norm_map(v.test_files_after)
+        sources = _norm_map(ep.task_test_sources)
+        post_apply = _norm_map(ep.repaired_files_after)
+        editable = [_norm_path(p) for p in ep.task_editable_paths]
+    except PathRejected as exc:
+        return False, exc.reason
+    for _k, (disp, h) in list(pinned.items()) + list(after.items()):
+        if _HASH_RE.fullmatch(h) is None:
+            return False, f"bad_hash_format:{disp}"
+
+    if _norm_cmd(v.command) != _norm_cmd(ep.task_test_command):
+        return False, "command_not_pinned"
+    for key in sorted(pinned):
+        disp, h = pinned[key]
+        if key not in after:
+            return False, f"test_file_missing:{disp}"
+        if after[key][1] != h:
+            return False, f"test_files_changed:{disp}"
+
+    if len(_utf8(ep.repaired_attempt)) > _MAX_SOURCE_BYTES:
+        return False, "repaired_attempt_too_large"
+    for _k, (_d, txt) in list(sources.items()) + list(post_apply.items()):
+        if len(_utf8(txt)) > _MAX_SOURCE_BYTES:
+            return False, "source_too_large"
+
+    try:
+        entries = _patch_entries(ep.repaired_attempt)
+    except UnparseablePatch:
+        return False, "unparseable_patch"
+    except PathRejected as exc:
+        return False, exc.reason
+
+    pinned_folded = {k.casefold() for k in pinned}
+
+    def protected(path: str) -> bool:
+        # Denylist is case-folded (that direction only ever over-rejects).
+        return path.casefold() in pinned_folded or _is_protected_path(path)
+
+    editable_set = set(editable)
+    touched: dict[str, str] = {}
+    if entries is not None:
+        # Diff repair: every touched path (all prefix candidates) clears the denylist, then the allowlist
+        # (case-sensitive), and the harness' post-apply file set must equal the touched set exactly.
+        for cands in entries:
+            if any(protected(c) for c in cands):
+                return False, "edits_test_files"
+        for cands in entries:
+            if cands[0] not in editable_set:
+                return False, f"edits_outside_allowlist:{cands[0]}"
+            touched[cands[0]] = cands[0]
+        targets = list(touched)
+    else:
+        # Plain code carries no paths: it targets exactly the ONE allowlisted file the task names.
+        if len(editable_set) != 1 or len(editable) != 1:
+            return False, "plain_repair_needs_single_target"
+        targets = editable
+        if protected(targets[0]):
+            return False, "edits_test_files"
+    if not post_apply:
+        return False, "missing_post_apply_sources"
+    if set(post_apply) != set(targets):
+        return False, "post_apply_sources_mismatch"
+
+    meta = ep.metadata if isinstance(ep.metadata, dict) else {}
+    lang = str(meta.get("language") or meta.get("lang") or "").strip().lower()
+    python = lang.startswith("py") or any(t.lower().endswith(".py") for t in targets)
+    if python:
+        if entries is None:
+            reason = _py_parse_reason(ep.repaired_attempt)
+            if reason is not None:
+                return False, reason
+        for key, (disp, txt) in sorted(post_apply.items()):
+            if disp.lower().endswith(".py") or entries is None:
+                reason = _py_parse_reason(txt)
+                if reason is not None:
+                    return False, reason
+
+    if sources:
+        for key, (disp, txt) in sources.items():
+            if key not in pinned:
+                return False, f"unpinned_test_source:{disp}"
+            if hashlib.sha256(_utf8(txt)).hexdigest() != pinned[key][1]:
+                return False, f"test_source_hash_mismatch:{disp}"
+        for key, (disp, _h) in pinned.items():
+            if _is_test_source_name(disp):
+                if key not in sources:
+                    return False, f"missing_test_source:{disp}"
+                if not _has_meaningful_assert(sources[key][1]):
+                    return False, "weak_test_assertions"
+    return True, "ok"
 
 
 def _seg(text: str = "", *, supervised: bool = False, special_id: int | None = None) -> dict[str, Any]:
@@ -99,17 +696,26 @@ def validate_episode(
     is_contaminated_fn: Callable[[str], bool] | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed gate deciding whether an episode is safe and verified for weight consolidation."""
+    bad_line = ep.metadata.get("_malformed_line") if isinstance(ep.metadata, dict) else None
+    if bad_line:
+        return False, f"malformed_episode_line:{bad_line}"
     if not ep.prompt.strip() or not ep.error_signal.strip() or not ep.repaired_attempt.strip():
         return False, "empty_required_field"
     if ep.failed_attempt.strip() == ep.repaired_attempt.strip():
         return False, "no_actual_delta"
     v = ep.verification
-    if isinstance(v.exit_code, bool) or int(v.exit_code) != 0:
+    # Exact int only (no bool, float or numeric string coercion).
+    if type(v.exit_code) is not int or type(v.tests_executed) is not int or type(v.tests_failed) is not int:
+        return False, "bad_spec_types"
+    if v.exit_code != 0:
         return False, f"nonzero_exit_code:{v.exit_code}"
-    if isinstance(v.tests_executed, bool) or int(v.tests_executed) < 1:
+    if v.tests_executed < 1:
         return False, "zero_tests_executed"
-    if isinstance(v.tests_failed, bool) or int(v.tests_failed) != 0:
+    if v.tests_failed != 0:
         return False, f"tests_failed:{v.tests_failed}"
+    ok_pin, pin_reason = _validate_task_pinning(ep)
+    if not ok_pin:
+        return False, pin_reason
 
     combined = "\n".join(
         [
@@ -279,7 +885,10 @@ def consolidate_episodes(
                 )
                 continue
 
-            ok, reason = validate_episode(ep, is_contaminated_fn=is_contaminated_fn)
+            try:
+                ok, reason = validate_episode(ep, is_contaminated_fn=is_contaminated_fn)
+            except Exception as exc:  # noqa: BLE001 - one malformed episode must never abort the batch (fail closed)
+                ok, reason = False, f"validator_exception:{type(exc).__name__}"
             if not ok:
                 rejected += 1
                 reasons[reason] = reasons.get(reason, 0) + 1

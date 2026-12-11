@@ -345,6 +345,15 @@ def test_extra_families_repo4k_toolace_exec_stage3_dpo_rft_imatrix(tmp_path: Pat
                 "prompt": "Fix off by one in sum_range.", "failed_attempt": "return sum(range(n))",
                 "error_signal": "AssertionError: expected 15 got 10", "delta_diagnosis": "Use range(n + 1).",
                 "repaired_attempt": "return sum(range(n + 1))",
+                "task_test_command": "pytest -q", "task_test_files": {"tests/test_r.py": "ab" * 32}, "task_editable_paths": ["src/r.py"], "repaired_files_after": {"src/r.py": "x = 1\n"},
+                "verification": {"command": "pytest -q", "exit_code": 0, "tests_executed": 3, "tests_failed": 0, "stdout_summary": "3 passed",
+                                 "test_files_after": {"tests/test_r.py": "ab" * 32}},
+            }),
+            # Old-format episode (no task test spec, otherwise "perfect") must be rejected, not accepted.
+            json.dumps({
+                "episode_id": "old_format", "failure_class": "test_failure",
+                "prompt": "Fix y.", "failed_attempt": "return 1", "error_signal": "err",
+                "delta_diagnosis": "fix", "repaired_attempt": "return 2",
                 "verification": {"command": "pytest -q", "exit_code": 0, "tests_executed": 3, "tests_failed": 0, "stdout_summary": "3 passed"},
             }),
             json.dumps({
@@ -357,7 +366,10 @@ def test_extra_families_repo4k_toolace_exec_stage3_dpo_rft_imatrix(tmp_path: Pat
         encoding="utf-8",
     )
     rft_res = rft_mod.run_stage3c_consolidation(ep_in, rft_dir, [eval_file], dry_run=False)
-    assert rft_res["accepted"] == 1 and rft_res["rejected"] == 1 and rft_res["dpo_pairs_written"] == 1
+    assert rft_res["accepted"] == 1 and rft_res["rejected"] == 2 and rft_res["dpo_pairs_written"] == 1
+    assert rft_res["rejection_reasons"].get("missing_task_test_spec") == 1
+    assert "ab" * 32 not in (rft_dir / "consolidated_sft_v1.jsonl").read_text(encoding="utf-8")
+    assert "ab" * 32 not in (rft_dir / "consolidated_dpo_pairs.jsonl").read_text(encoding="utf-8")
 
     # Run 2 with colliding episode_id="ep_00001" that is rejected (contaminated + exit_code=1) MUST NOT leak into DPO or overwrite Run 1!
     ep_in2 = tmp_path / "episodes2.jsonl"
@@ -420,3 +432,88 @@ def test_extra_families_repo4k_toolace_exec_stage3_dpo_rft_imatrix(tmp_path: Pat
     for fam in ("opencode_instruct", "tool_chat_test", "repo_4k_fim"):
         fm = json.loads((s2_out / fam / "manifest.json").read_text(encoding="utf-8"))
         assert not (set(fm["allowed_special_ids"]) & {6, 7, 8, 9}), f"Legacy IDs in {fam}: {fm['allowed_special_ids']}"
+
+
+def test_stage3c_loader_bad_types_and_batch_survives_pathological_episode(tmp_path: Path) -> None:
+    rft_mod = _load("rft_t2", FACTORY_DIR / "stage3c_rft_consolidate.py")
+    eval_file = tmp_path / "eval.jsonl"
+    eval_file.write_text(json.dumps({"prompt": "unique_eval_sentinel_marker_xyz_987654321"}) + "\n", encoding="utf-8")
+    h = "cd" * 32
+
+    def row(eid: str, prompt: str, repaired: str, *, test_hash=h, after_hash=h) -> str:  # type: ignore[no-untyped-def]
+        return json.dumps({
+            "episode_id": eid, "failure_class": "test_failure", "prompt": prompt, "failed_attempt": "a = 1",
+            "error_signal": "err", "delta_diagnosis": "fix", "repaired_attempt": repaired,
+            "task_test_command": "pytest -q", "task_test_files": {"tests/test_r.py": test_hash},
+            "task_editable_paths": ["src/r.py"], "repaired_files_after": {"src/r.py": "x = 1\n"}, "metadata": {"language": "python"},
+            "verification": {"command": "pytest -q", "exit_code": 0, "tests_executed": 2, "tests_failed": 0,
+                             "test_files_after": {"tests/test_r.py": after_hash}},
+        })
+
+    ep_in = tmp_path / "eps.jsonl"
+    ep_in.write_text("\n".join([
+        row("good1", "Fix alpha.", "a = 2"),
+        row("deep", "Fix beta.", "a = " + "-" * 300000 + "1"),
+        row("nullhash", "Fix gamma.", "a = 3", test_hash=None, after_hash=None),
+        row("boolhash", "Fix delta.", "a = 4", test_hash=True, after_hash=True),
+        row("shorthash", "Fix epsilon.", "a = 5", test_hash="x", after_hash="x"),
+        row("good2", "Fix zeta.", "a = 6"),
+    ]) + "\n", encoding="utf-8")
+    eps = rft_mod._load_episodes(ep_in)
+    assert eps[2].task_test_files == {"tests/test_r.py": None}  # no str() coercion in the loader
+    out = tmp_path / "out"
+    res = rft_mod.run_stage3c_consolidation(ep_in, out, [eval_file], dry_run=False)
+    assert res["accepted"] == 2 and res["rejected"] == 4
+    assert res["rejection_reasons"]["repaired_attempt_unparseable"] == 1
+    assert res["rejection_reasons"]["bad_spec_types"] == 2
+    assert res["rejection_reasons"]["bad_hash_format:tests/test_r.py"] == 1
+    assert res["dpo_pairs_written"] == 2  # the DPO step ran for the surviving episodes
+
+
+def test_stage3c_loader_malformed_lines_and_receipt_numbers_do_not_abort_batch(tmp_path: Path) -> None:
+    rft_mod = _load("rft_t3", FACTORY_DIR / "stage3c_rft_consolidate.py")
+    eval_file = tmp_path / "eval.jsonl"
+    eval_file.write_text(json.dumps({"prompt": "unique_eval_sentinel_marker_xyz_987654321"}) + "\n", encoding="utf-8")
+    h = "ef" * 32
+    base = {
+        "episode_id": "g", "failure_class": "test_failure", "prompt": "Fix.", "failed_attempt": "a = 1", "error_signal": "err",
+        "delta_diagnosis": "fix", "repaired_attempt": "a = 2", "task_test_command": "pytest -q",
+        "task_test_files": {"tests/test_r.py": h}, "task_editable_paths": ["src/r.py"],
+        "repaired_files_after": {"src/r.py": "a = 2\n"}, "metadata": {"language": "python"},
+        "verification": {"command": "pytest -q", "exit_code": 0, "tests_executed": 1, "tests_failed": 0,
+                         "test_files_after": {"tests/test_r.py": h}},
+    }
+
+    def with_ver(**kw):  # type: ignore[no-untyped-def]
+        o = json.loads(json.dumps(base))
+        o["verification"].update(kw)
+        o["prompt"] = f"Fix {sorted(kw.items())}."
+        return json.dumps(o)
+
+    lines = [
+        json.dumps({**base, "prompt": "Fix good one."}),
+        "{not json",
+        "[1, 2]",
+        json.dumps({**base, "prompt": "Fix verif list.", "verification": [1]}),
+        json.dumps({**base, "prompt": "Fix meta list.", "metadata": [1]}),
+        with_ver(exit_code="abc"),
+        with_ver(exit_code="0"),
+        with_ver(exit_code=0.9),
+        with_ver(tests_failed=0.9),
+        with_ver(tests_executed=1.0),
+        json.dumps({**base, "prompt": "Fix files list.", "task_test_files": ["x"]}),
+        json.dumps({**base, "prompt": "Fix good two."}),
+    ]
+    ep_in = tmp_path / "eps.jsonl"
+    ep_in.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out = tmp_path / "out"
+    res = rft_mod.run_stage3c_consolidation(ep_in, out, [eval_file], dry_run=False)
+    # the two good lines share content apart from the prompt, so both are accepted independently
+    assert res["accepted"] == 2 and res["rejected"] == 10
+    r = res["rejection_reasons"]
+    assert r["malformed_episode_line:2"] == 1 and r["malformed_episode_line:3"] == 1
+    assert r["malformed_episode_line:4"] == 1 and r["malformed_episode_line:5"] == 1
+    assert sum(1 for k in r if k.startswith("malformed_episode_line:")) == 4
+    assert r["bad_spec_types"] == 6  # abc, "0", 0.9, tests_failed 0.9, tests_executed 1.0, task_test_files list
+    ledger = [json.loads(x) for x in (out / "update_ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert sum(1 for x in ledger if x["status"] == "rejected") == 10
