@@ -9,7 +9,7 @@ u8 jf, u32 k), native endian (little endian on x86-64 and AArch64). Policy: ALLO
   (``open_tree``, ``move_mount``, ``fsopen``, ``fsconfig``, ``fsmount``, ``fspick``, ``mount_setattr``);
 * ``clone`` with any ``CLONE_NEW*`` flag (plain fork/vfork/thread clones stay allowed), and ``clone3`` entirely (its flags are in a
   struct the filter cannot read, so it returns ENOSYS and libc falls back to ``clone``).
-Denied calls fail with EPERM (ENOSYS for ``clone3``). A foreign architecture is killed.
+Denied calls fail with EPERM (ENOSYS for ``clone3``). A foreign architecture, and on x86_64 any number with the x32 bit (0x40000000) set, is killed.
 
 ``simulate`` is a small BPF interpreter used by the tests to check decisions without a kernel.
 """
@@ -39,7 +39,8 @@ SYSCALLS: dict[str, dict[str, int]] = {
                 "fsconfig": 431, "fsmount": 432, "fspick": 433, "mount_setattr": 442, "clone": 220, "clone3": 435},
 }
 
-LD_W_ABS, JEQ_K, JSET_K, RET_K = 0x20, 0x15, 0x45, 0x06
+LD_W_ABS, JEQ_K, JGE_K, JSET_K, RET_K = 0x20, 0x15, 0x35, 0x45, 0x06
+X32_SYSCALL_BIT = 0x40000000  # x86_64 only: numbers with this bit set select the x32 ABI table and would skip every comparison below
 OFF_NR, OFF_ARCH, OFF_ARG0 = 0, 4, 16
 
 
@@ -63,6 +64,8 @@ def build_filter(arch: Optional[str] = None) -> bytes:
     ops.append((JEQ_K, 1, 0, AUDIT_ARCH[arch]))
     ops.append((RET_K, 0, 0, RET_KILL))
     ops.append((LD_W_ABS, 0, 0, OFF_NR))
+    if arch == "x86_64":
+        ops.append((JGE_K, "kill", 0, X32_SYSCALL_BIT))
     for n in plain:
         ops.append((JEQ_K, "deny", 0, n))
     ops.append((JEQ_K, "nosys", 0, nums["clone3"]))
@@ -75,6 +78,8 @@ def build_filter(arch: Optional[str] = None) -> bytes:
     ops.append((RET_K, 0, 0, RET_ALLOW))
     L("deny")
     ops.append((RET_K, 0, 0, RET_ERRNO | EPERM))
+    L("kill")
+    ops.append((RET_K, 0, 0, RET_KILL))
     L("nosys")
     ops.append((RET_K, 0, 0, RET_ERRNO | ENOSYS))
     out = bytearray()
@@ -104,6 +109,8 @@ def simulate(program: bytes, arch: str, nr: int, args: tuple[int, ...] = ()) -> 
             acc = data.get(k, 0)
         elif code == JEQ_K:
             pc += jt if acc == k else jf
+        elif code == JGE_K:
+            pc += jt if acc >= k else jf
         elif code == JSET_K:
             pc += jt if acc & k else jf
         elif code == RET_K:

@@ -124,6 +124,16 @@ def test_bpf_filter_denies_namespace_and_attack_surface_syscalls_and_allows_ordi
         assert B.simulate(prog, arch, 0) == B.RET_ALLOW and B.simulate(prog, arch, 1) == B.RET_ALLOW
 
 
+def test_bpf_filter_kills_x32_abi_numbers_on_x86_64():
+    from compiled_pairs import bpf_filter as B
+    prog = B.build_filter("x86_64")
+    n = B.SYSCALLS["x86_64"]
+    for name in ("unshare", "clone", "mount", "bpf", "clone3"):
+        assert B.simulate(prog, "x86_64", B.X32_SYSCALL_BIT | n[name], (0x10000000,)) == B.RET_KILL, name
+    assert B.simulate(prog, "x86_64", B.X32_SYSCALL_BIT | 39) == B.RET_KILL  # any x32 number, not just listed ones
+    assert B.simulate(prog, "x86_64", 39) == B.RET_ALLOW
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="farm runs on Linux (selectors on pipes)")
 def test_spawn_caps_captured_stderr_and_kills_an_output_bomb():
     py = sys.executable
