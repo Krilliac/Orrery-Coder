@@ -218,6 +218,14 @@ def test_worker_cursor_survives_relaunch_through_main(tmp_path: Path, monkeypatc
     key_file.write_bytes(secrets.token_bytes(32))
     state = tmp_path / "wstate.json"
     coord_state = tmp_path / "cstate.json"
+    calls: list[tuple[int, int]] = []  # (step, cursor) of every cursor save, in order
+    real_write = T._worker_loader_write_state
+
+    def recording_write(path, loader, step, **kw):
+        calls.append((int(step), int(loader.cursor)))
+        return real_write(path, loader, step, **kw)
+
+    monkeypatch.setattr(T, "_worker_loader_write_state", recording_write)
 
     _launch_pair(tmp_path, "1", data_coord, data_worker, tok_dir, key_file, state, coord_state)
     out1 = capsys.readouterr().out
@@ -227,6 +235,10 @@ def test_worker_cursor_survives_relaunch_through_main(tmp_path: Path, monkeypatc
     assert "only apply to --diloco-role worker" in out1  # the coordinator was told the flag is ignored
     s1 = json.loads(state.read_text(encoding="utf-8"))
     assert s1["loader"]["cursor"] == 2 * 2 * 16
+    # The post-sync save (the only record that survives a hard kill) must run in addition to the exit save.
+    assert len(calls) >= 2, f"expected a post-sync save and an exit save, got {calls}"
+    assert calls[0] == (2, 64), calls
+    calls.clear()
 
     _launch_pair(tmp_path, "2", data_coord, data_worker, tok_dir, key_file, state, coord_state)
     out2 = capsys.readouterr().out
