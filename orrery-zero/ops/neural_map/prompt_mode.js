@@ -337,7 +337,7 @@ const CSS = `
   #pm-open.active { border-color: var(--gold); color: var(--gold); background: rgba(255, 198, 107, 0.14); }
   .pm-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .pm-row label { font-size: 10px; color: var(--muted); }
-  #pm-ckpt { flex: 1; min-width: 0; background: rgba(14, 22, 44, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; font-family: var(--mono); font-size: 10.5px; }
+  #pm-ckpt { flex: 1 1 100%; min-width: 0; background: rgba(14, 22, 44, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; font-family: var(--mono); font-size: 10.5px; }
   #pm-text { width: 100%; height: 118px; resize: vertical; background: rgba(4, 8, 20, 0.9); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 8px; font-family: var(--mono); font-size: 11px; line-height: 1.4; user-select: text; tab-size: 4; white-space: pre; font-variant-ligatures: none; }
   #pm-text.collapsed:not(:focus) { height: 24px !important; padding-bottom: 0; overflow: hidden; resize: none; }      /* one line after a run; focus reopens it */
   #pm-hint { margin-top: -6px; }
@@ -669,6 +669,7 @@ export function boot(host) {
   }
 
   const _right = new THREE.Vector3(), _proj = new THREE.Vector3();
+  const NO_SPRITES = [];
   function placeLensSprites() {
     if (!lensGroup.visible || !lensSprites.length) return;
     _right.setFromMatrixColumn(camera.matrixWorld, 0);
@@ -688,8 +689,12 @@ export function boot(host) {
     const sel = host.state.selected;
     if (sel && Number.isInteger(sel.layer)) prio.push(sel.layer + 1);
     const show = declutter(ys, gap, prio);
-    lensSprites.forEach((sp, i) => { sp.visible = show[i]; });
+    // a row that would run into a caption of the scene (the embedding caption under the base, in flat or close
+    // views) is put away: the panel's table has every row. The mask plate moves out of the rows' way by itself.
+    const covers = host.labelCoversCaption;
+    lensSprites.forEach((sp, i) => { sp.visible = show[i] && !(covers && covers(sp)); });
   }
+  if (host.setLabelObstacles) host.setLabelObstacles(() => (lensGroup.visible ? lensSprites : NO_SPRITES));
 
   // Which weight snapshot the neuron positions come from right now, compared with the checkpoint that ran.
   function geometryKey() {
@@ -900,6 +905,12 @@ export function boot(host) {
   }
 
   // Availability goes to its own line (limitsEl): it never overwrites the status line, which may hold a run's error.
+  // The select has a line of its own, so its label fits; the tooltip repeats it for a name that still does not.
+  function syncCkptTitle() {
+    const opt = selCkpt.options ? selCkpt.options[selCkpt.selectedIndex] : null;
+    selCkpt.title = opt ? opt.textContent : '';
+  }
+  selCkpt.addEventListener('change', syncCkptTitle);
   async function loadStatus() {
     let st;
     try {
@@ -922,6 +933,7 @@ export function boot(host) {
       selCkpt.append(el('option', { value: c.name, text: `${c.name} · ${tok}${loss}` }));
     }
     if (keep && st.checkpoints.some((c) => c.name === keep)) selCkpt.value = keep;
+    syncCkptTitle();
     const lim = st.limits;
     if (!st.checkpoints.length) {
       setLimits('No HF export found on the server (exports/<name>/hf): nothing to run.', true);

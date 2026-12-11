@@ -205,6 +205,24 @@ def test_top_bar_fit_states_menu_and_popup_are_wired() -> None:
     assert "### 2.15 Top bar fit" in doc and "Compact header" in doc and "⋯ More" in doc
 
 
+def test_scene_label_layout_is_wired_and_documented() -> None:
+    """Scene labels are settled inside the drawn frame, by tested pure helpers (docs/VIEWERS.md §2.16)."""
+    html = _html()
+    module = _module(html)
+    pure = _script(html, '<script id="orrery-map-pure">')
+    for fn in ("function spriteRectNdc(", "function rectsOverlap(", "function viewBoundsNdc(", "function pickFloatSpot("):
+        assert fn in pure, fn
+    assert re.search(r"if \(promptFrame\) promptFrame\(\);\s*settleLabels\(\);[^\n]*\n\s*renderer\.render\(scene, camera\);", module)
+    assert "layerLabels[l].visible = e > 0.01;" not in module, "two writers of a storey label's visibility again"
+    overlays = (MAP_DIR / "overlays.mjs").read_text(encoding="utf-8")
+    prompt = (MAP_DIR / "prompt_mode.js").read_text(encoding="utf-8")
+    assert "host.floatLabel(full, line)" in overlays and "host.setLabelObstacles(" in prompt and "host.labelCoversCaption" in prompt
+    assert "#pm-ckpt { flex: 1 1 100%;" in prompt
+    assert "labelRects: () => {" in module
+    doc = (ROOT / "docs" / "VIEWERS.md").read_text(encoding="utf-8")
+    assert "### 2.16 Scene labels never cover each other" in doc and "`labelRects()`" in doc
+
+
 def test_light_up_changes_controls_and_honesty() -> None:
     """"Light Up Changes": a toggle that is on by default, an intensity slider, and a legend that says where each
     light is measured from. The lights are finite: buffers allocated once, one uniform moves them."""

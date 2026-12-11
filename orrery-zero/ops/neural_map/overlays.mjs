@@ -878,11 +878,13 @@ function start(host) {
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false, sizeAttenuation: false }));
     sp.scale.set(wPx * pxUnit(), hPx * pxUnit(), 1);
     sp.center.set(0.5, 0);
+    sp.userData.ink = Math.min(1, (width + 28) / cv.width);      // the plate's share of the sprite's width (label layout)
     sp.renderOrder = 12;      // above the storey labels (10)
     return sp;
   }
   function disposeMarkers() {
     for (const o of markerObjs) { host.embedGroup.remove(o); o.geometry.dispose(); o.material.dispose(); }
+    for (const c of clusters) if (host.unfloatLabel) host.unfloatLabel(c.full);
     for (const c of clusters) for (const o of [c.full, c.badge, c.line]) { host.embedGroup.remove(o); if (o.material.map) o.material.map.dispose(); o.material.dispose(); if (o.geometry && o.isLine) o.geometry.dispose(); }
     markerObjs = []; clusters = [];
   }
@@ -924,6 +926,9 @@ function start(host) {
         new THREE.LineBasicMaterial({ color: 0xff9db3, transparent: true, opacity: 0.85, depthTest: false, depthWrite: false }));
       line.renderOrder = 8; line.frustumCulled = false;
       host.embedGroup.add(line, full, badge);
+      // the page moves the label (and the end of its line) aside when it would cover a storey label, a caption,
+      // the mask plate or a logit-lens row; where it stands here is its home
+      if (host.floatLabel) host.floatLabel(full, line);
       clusters.push({ full, badge, line });
     }
   }

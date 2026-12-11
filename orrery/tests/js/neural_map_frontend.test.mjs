@@ -2374,7 +2374,7 @@ test('render loop: every scene-changing entry point of the page asks for a frame
   const hostAt = m.indexOf('window.__orreryPromptHost = {');
   assert.match(m.slice(hostAt, hostAt + 1200), /\n {2}requestRender,[^\n]*\n {2}onFrame: null,/);
   assert.match(m.slice(m.indexOf('Object.assign(overlayHost, {')), /\n {2}requestRender,\n/);
-  assert.match(fnBody(m, 'drawFrame'), /const promptFrame = window\.__orreryPromptHost\.onFrame;[^\n]*\n\s*if \(promptFrame\) promptFrame\(\);\s*renderer\.render\(scene, camera\);/);
+  assert.match(fnBody(m, 'drawFrame'), /const promptFrame = window\.__orreryPromptHost\.onFrame;[^\n]*\n\s*if \(promptFrame\) promptFrame\(\);\s*settleLabels\(\);[^\n]*\n\s*renderer\.render\(scene, camera\);/);
   const dir = path.dirname(INDEX);
   const ov = fs.readFileSync(path.join(dir, 'overlays.mjs'), 'utf8').replace(/\r\n/g, '\n');
   assert.doesNotMatch(ov, /requestAnimationFrame/);
@@ -2995,4 +2995,137 @@ test('top bar markup, styles and wiring: nothing clips, nothing polls, nothing d
   assert.match(fitCode, /const COMPACT_KEY = 'orrery\.neuralMap\.compactHeader';/);
   // the pulse button's label is still compared and written as one text (a split button reads the same)
   assert.match(m, /if \(b\.textContent !== pb\.label\) b\.textContent = pb\.label;/);
+});
+
+// =========================================================================
+// Scene label layout: the labels of the 3-D scene never cover each other (storey labels, captions, the mask
+// plate, prompt mode's logit-lens rows, the under-trained token count on its leader line).
+// =========================================================================
+test('spriteRectNdc and rectsOverlap: the screen box of a fixed-size sprite', () => {
+  const tan = Math.tan((23 * Math.PI) / 180), aspect = 1700 / 960;
+  // a storey label: right edge on its position, centred vertically (sprite.center = (1, 0.5))
+  const r = plain(P.spriteRectNdc(0.1, -0.2, 0.046, 0.023, 1, 0.5, tan, aspect));
+  const h = 0.023 / tan, w = 0.046 / (tan * aspect);
+  assert.ok(Math.abs(r.x1 - 0.1) < 1e-12 && Math.abs(r.x0 - (0.1 - w)) < 1e-12);
+  assert.ok(Math.abs(r.y0 - (-0.2 - h / 2)) < 1e-12 && Math.abs(r.y1 - (-0.2 + h / 2)) < 1e-12);
+  // on a 960 px high view that label is 26 px high (the number placeLabels' gap is built on)
+  assert.ok(Math.abs((h / 2) * 960 - 26.0) < 0.1);
+  // a bottom-centre anchored label (center = (0.5, 0)) stands on its position
+  const f = plain(P.spriteRectNdc(0, 0, 0.3, 0.02, 0.5, 0, tan, aspect));
+  assert.ok(Math.abs(f.x0 + f.x1) < 1e-12 && f.y0 === 0 && f.y1 > 0);
+  const out = {};
+  assert.equal(P.spriteRectNdc(0, 0, 1, 1, 0, 0, 1, 1, out), out);
+  const a = { x0: 0, y0: 0, x1: 1, y1: 1 };
+  assert.equal(P.rectsOverlap(a, { x0: 0.5, y0: 0.5, x1: 2, y1: 2 }), true);
+  assert.equal(P.rectsOverlap(a, { x0: 1, y0: 0, x1: 2, y1: 1 }), false, 'touching edges are not an overlap');
+  assert.equal(P.rectsOverlap(a, { x0: 1.05, y0: 0, x1: 2, y1: 1 }, 0.1, 0), true, 'closer than the padding counts');
+  assert.equal(P.rectsOverlap(a, { x0: 1.05, y0: 0, x1: 2, y1: 1 }, 0, 0.1), false);
+  assert.equal(P.rectsOverlap(a, { x0: 0, y0: 1.05, x1: 1, y1: 2 }, 0, 0.1), true);
+  assert.equal(P.rectsOverlap(a, { x0: 3, y0: 3, x1: 4, y1: 4 }, 0.1, 0.1), false);
+});
+
+test('viewBoundsNdc: the part of the view between the panels', () => {
+  // 1700 x 960 with the top bar (63), the timeline (100 from the bottom), the left dock (284) and the prompt panel (400)
+  const b = plain(P.viewBoundsNdc(1700, 960, 63, 100, 284, 400, 6));
+  const px = [(b.x0 + 1) / 2 * 1700, (1 - b.y1) / 2 * 960, (b.x1 + 1) / 2 * 1700, (1 - b.y0) / 2 * 960].map(Math.round);
+  assert.deepEqual(px, [290, 69, 1294, 854]);
+  // no panels (HUD hidden): the view less the margin
+  assert.deepEqual(plain(P.viewBoundsNdc(1000, 500, 0, 0, 0, 0, 0)), { x0: -1, x1: 1, y0: -1, y1: 1 });
+  // panels that leave next to nothing: the whole view, so a label is still placed somewhere
+  assert.deepEqual(plain(P.viewBoundsNdc(700, 500, 63, 100, 284, 400, 0)), { x0: -1, x1: 1, y0: -1, y1: 1 });
+  assert.deepEqual(plain(P.viewBoundsNdc(0, 0, 1, 1, 1, 1, 0)), { x0: -1, x1: 1, y0: -1, y1: 1 });
+});
+
+test('pickFloatSpot: home when it is free, else the nearest free spot, held while it stays free', () => {
+  const S = P.FLOAT_SPOTS;
+  assert.deepEqual(plain(S[0]), [0, 0], 'the first spot is home');
+  assert.equal(new Set(S.map((s) => s.join(','))).size, S.length, 'no spot twice');
+  const cost = (s) => Math.hypot(s[0] * 12, s[1]);
+  for (let i = 1; i < S.length; i++) assert.ok(cost(S[i]) >= cost(S[i - 1]) - 1e-9, 'nearest first');
+  assert.ok(S.length >= 100 && S.length <= 400, 'enough spots to find a strip, few enough to test every frame');
+  const w = 0.3, h = 0.05, home = { x: 0, y: 0 }, bounds = { x0: -1, y0: -1, x1: 1, y1: 1 };
+  const rectAt = (i) => ({ x0: S[i][0] * w - w / 2, x1: S[i][0] * w + w / 2, y0: S[i][1] * h, y1: S[i][1] * h + h });
+  const pick = (obs, prev, bnd = bounds, out = {}) => [P.pickFloatSpot(home, w, h, obs, obs.length, bnd, prev, 0, 0, out), out];
+  // nothing in the way: home, whatever it had before
+  assert.equal(pick([], 0)[0], 0);
+  assert.equal(pick([], 7)[0], 0, 'home wins as soon as it is free again');
+  // a label on home: the nearest free spot, and the rectangle written is that spot's
+  const onHome = [{ x0: -0.05, x1: 0.05, y0: 0, y1: 0.05 }];
+  const [i1, r1] = pick(onHome, 0);
+  assert.ok(i1 > 0);
+  assert.deepEqual(plain(r1), rectAt(i1));
+  assert.equal(P.rectsOverlap(r1, onHome[0]), false);
+  for (let i = 1; i < i1; i++) assert.equal(P.rectsOverlap(rectAt(i), onHome[0]), true, `spot ${i} is nearer and was free`);
+  // the spot it had is kept while it is free, even when a nearer one is free too
+  const far = S.findIndex((s, i) => i > i1 && !P.rectsOverlap(rectAt(i), onHome[0]));
+  assert.equal(pick(onHome, far)[0], far);
+  // ... and given up when something moves onto it
+  assert.notEqual(pick([...onHome, rectAt(far)], far)[0], far);
+  // only obstacles[0..n) count
+  assert.equal(P.pickFloatSpot(home, w, h, [onHome[0], onHome[0]], 0, bounds, 0, 0, 0, {}), 0);
+  // a spot outside the bounds is never taken: a column of labels on the left, the panel edge on the right
+  const column = [{ x0: -0.2, x1: -0.1, y0: -1, y1: 1 }];
+  const tight = { x0: -1, y0: -1, x1: 0.2, y1: 1 };
+  const [i2, r2] = pick([...onHome, ...column], 0, tight);
+  assert.ok(r2.x0 >= tight.x0 && r2.x1 <= tight.x1 && !P.rectsOverlap(r2, column[0]) && !P.rectsOverlap(r2, onHome[0]), `spot ${i2}`);
+  assert.ok(r2.x1 <= column[0].x0, 'it went to the far side of the column: there is no room between the column and the panel');
+  // padding keeps it clear of a neighbour, not only off it
+  const [, r3] = [P.pickFloatSpot(home, w, h, onHome, 1, bounds, 0, 0.02, 0.02, r1), r1];
+  assert.equal(P.rectsOverlap(r3, onHome[0], 0.02, 0.02), false);
+  // nowhere free: the spot that covers the fewest labels, never a spot outside the bounds
+  const wall = [{ x0: -2, x1: 2, y0: -2, y1: 2 }];
+  assert.equal(pick(wall, 0)[0], 0);
+  const two = [wall[0], { x0: -0.01, x1: 0.01, y0: 0, y1: 0.05 }];
+  const [i4, r4] = pick(two, 0);
+  assert.ok(i4 > 0 && !P.rectsOverlap(r4, two[1]), 'one label covered instead of two');
+  // bad previous spots are ignored
+  for (const prev of [-1, 1.5, NaN, undefined, 99999]) assert.equal(pick(onHome, prev)[0], i1);
+});
+
+test('scene label layout is wired: one owner of a storey label\'s visibility, labels settled inside the frame', () => {
+  const m = moduleBlock().replace(/\r\n/g, '\n');
+  // a storey label is drawn when the declutter and the layer window agree; neither writes .visible alone
+  assert.match(m, /layerLabels\[l\]\.userData\.lit = e > 0\.01;\n\s*layerLabels\[l\]\.visible = layerLabels\[l\]\.userData\.lit && _labelShow\[l\];/);
+  assert.doesNotMatch(m, /layerLabels\[l\]\.visible = e > 0\.01;/);
+  assert.doesNotMatch(m, /layerLabels\[l\]\.visible = _labelShow\[l\];/);
+  const place = m.slice(m.indexOf('function placeLabels()'), m.indexOf('// Labels of the scene that must not cover each other'));
+  assert.match(place, /layerLabels\[l\]\.visible = _labelShow\[l\] && layerLabels\[l\]\.userData\.lit;/);
+  assert.match(place, /_labelY\[l\] = _cap\.z > -1 && _cap\.z < 1 && layerLabels\[l\]\.userData\.lit \? _cap\.y : NaN;/, 'a storey outside the layer window takes no room');
+  // labels may come as close as their boxes allow: the old 8% margin thinned the default view's lowest storeys
+  assert.match(m, /const LABEL_GAP = 1\.0;/);
+  assert.match(place, /const gap = LABEL_GAP \* LABEL_H \/ Math\.tan\(/);
+  assert.ok(m.indexOf('const _labelShow = new Array(NUM_LAYERS).fill(true);') < m.indexOf('function writeEmphasis() {'), '_labelShow exists before writeEmphasis can run');
+  // settled once per drawn frame, after prompt mode placed its rows and before the scene is rendered; no frame of its own
+  assert.match(m, /if \(promptFrame\) promptFrame\(\);\n\s*settleLabels\(\);[^\n]*\n\s*renderer\.render\(scene, camera\);/);
+  const settle = m.slice(m.indexOf('function settleLabels() {'), m.indexOf('// ====', m.indexOf('function settleLabels() {')));
+  assert.doesNotMatch(settle, /requestRender|requestAnimationFrame|setTimeout|setInterval/);
+  assert.match(settle, /f\.spot = pickFloatSpot\(L\.home, w, h, L\.rects, L\.n, L\.bounds, f\.spot, padX, padY, f\.rect\);/);
+  assert.match(settle, /maskPlate\.position\.copy\(capE\.position\)\.sub\(_lp\);/, 'the plate goes to the caption\'s other side');
+  assert.match(settle, /if \(!L\.floaters\.some\(\(f\) => f\.sprite\.visible\)\) return;\n\s*readLabelBounds\(\);/, 'the panels are measured only when a label is to be placed');
+  // the hooks the other two scripts use, and the read-only report for surveys
+  assert.match(m, /floatLabel: \(sprite, line\) => \{ labelLayout\.floaters\.push\(/);
+  assert.match(m, /unfloatLabel: \(sprite\) => \{/);
+  assert.match(m, /setLabelObstacles: \(fn\) => \{ labelLayout\.obstacles = typeof fn === 'function' \? fn : null; \},/);
+  assert.match(m, /labelCoversCaption: \(sp\) => \{/);
+  assert.match(m, /\n {2}labelRects: \(\) => \{/);
+  const dir = path.dirname(INDEX);
+  const ov = fs.readFileSync(path.join(dir, 'overlays.mjs'), 'utf8');
+  assert.match(ov, /if \(host\.floatLabel\) host\.floatLabel\(full, line\);/);
+  assert.match(ov, /for \(const c of clusters\) if \(host\.unfloatLabel\) host\.unfloatLabel\(c\.full\);/);
+  assert.match(ov, /sp\.userData\.ink = Math\.min\(1, \(width \+ 28\) \/ cv\.width\);/);
+  const pm = fs.readFileSync(path.join(dir, 'prompt_mode.js'), 'utf8');
+  assert.match(pm, /if \(host\.setLabelObstacles\) host\.setLabelObstacles\(\(\) => \(lensGroup\.visible \? lensSprites : NO_SPRITES\)\);/);
+  assert.match(pm, /lensSprites\.forEach\(\(sp, i\) => \{ sp\.visible = show\[i\] && !\(covers && covers\(sp\)\); \}\);/);
+  // the checkpoint select has a line of its own and says its full label in a tooltip
+  assert.match(pm, /#pm-ckpt \{ flex: 1 1 100%; min-width: 0;/);
+  assert.match(pm, /selCkpt\.title = opt \? opt\.textContent : '';/);
+  assert.match(pm, /selCkpt\.addEventListener\('change', syncCkptTitle\);/);
+  assert.match(pm, /selCkpt\.value = keep;\r?\n\s*syncCkptTitle\(\);/);
+  // the left dock: a scrollbar that can be seen, and a fade where more follows (no second scroll control)
+  const css = html.slice(html.indexOf('<style>'), html.indexOf('</style>')).replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '');
+  const thumb = css.match(/\.dock-body::-webkit-scrollbar-thumb \{ background: rgba\(\d+, \d+, \d+, ([\d.]+)\);/);
+  assert.ok(thumb && Number(thumb[1]) >= 0.45, 'the thumb is not a faint line');
+  const fade = css.match(/#left-dock \.dock-body \{\s*padding-bottom: (\d+)px;\s*-webkit-mask-image: linear-gradient\(to bottom, #000 calc\(100% - (\d+)px\), transparent 100%\);\s*mask-image: linear-gradient\(to bottom, #000 calc\(100% - (\d+)px\), transparent 100%\);/);
+  assert.ok(fade, 'the left dock fades out at its bottom edge');
+  assert.ok(Number(fade[1]) >= Number(fade[2]) && fade[2] === fade[3], 'the padding is at least as high as the fade: the last row is whole at the end of the scroll');
 });

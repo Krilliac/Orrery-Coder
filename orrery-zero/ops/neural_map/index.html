@@ -185,8 +185,16 @@
     font-weight: 700; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--cyan);
   }
   .dock-body { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 13px; }
-  .dock-body::-webkit-scrollbar { width: 5px; }
-  .dock-body::-webkit-scrollbar-thumb { background: rgba(120, 175, 255, 0.25); border-radius: 3px; }
+  .dock-body::-webkit-scrollbar { width: 6px; }
+  .dock-body::-webkit-scrollbar-thumb { background: rgba(140, 190, 255, 0.5); border-radius: 3px; }
+  .dock-body::-webkit-scrollbar-thumb:hover { background: rgba(160, 205, 255, 0.8); }
+  /* More below: the last 24 px fade out. The padding is as high as the fade, so at the end of the scroll the
+     fade lies over empty space and the last row is whole. */
+  #left-dock .dock-body {
+    padding-bottom: 26px;
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
+  }
 
   .sec-title {
     font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em;
@@ -1498,6 +1506,70 @@
     return show;
   }
 
+  // ---- screen-space label layout -----------------------------------------------------
+  // Screen rectangle, in NDC (x and y from -1 to 1, y up), of a sprite drawn with sizeAttenuation off. (px, py):
+  // its projected position; (sx, sy): sprite.scale; (cx, cy): sprite.center, the fraction of the sprite that lies
+  // left of / below its position. Such a sprite is scale.y / tan(fov / 2) NDC units high at any depth.
+  function spriteRectNdc(px, py, sx, sy, cx, cy, tanHalfFov, aspect, out) {
+    const r = out || {};
+    const w = sx / (tanHalfFov * aspect), h = sy / tanHalfFov;
+    r.x0 = px - cx * w; r.x1 = r.x0 + w;
+    r.y0 = py - cy * h; r.y1 = r.y0 + h;
+    return r;
+  }
+  // Do two rectangles come closer than (padX, padY)? Touching edges with no padding is not an overlap.
+  function rectsOverlap(a, b, padX, padY) {
+    const px = padX || 0, py = padY || 0;
+    return a.x0 < b.x1 + px && b.x0 < a.x1 + px && a.y0 < b.y1 + py && b.y0 < a.y1 + py;
+  }
+  // Where a floating label (one on a leader line, like the under-trained token count) may sit: offsets from its
+  // home as [label widths, label heights], nearest first for a label about twelve times as wide as it is high.
+  // [0, 0] is home.
+  const FLOAT_SPOTS = (() => {
+    const spots = [];
+    // sideways in steps of 0.2 widths: fine enough to find the strip between a panel and the storey labels
+    for (let i = -11; i <= 11; i++) for (const dy of [0, 1.4, -1.4, 2.8, -2.8, 4.2, -4.2, 5.6, -5.6, 7, -7]) spots.push([i * 0.2, dy]);
+    const cost = (s) => Math.hypot(s[0] * 12, s[1]);
+    return spots.sort((a, b) => cost(a) - cost(b) || a[0] - b[0] || b[1] - a[1]);
+  })();
+  // The part of a W x H px view that no panel covers, as an NDC rectangle a little smaller than it. top / bottom /
+  // left / right: how far the panels reach in from that edge, in px. A view with next to nothing left between the
+  // panels gives the whole view back (better a label under a panel than no label).
+  function viewBoundsNdc(W, H, top, bottom, left, right, margin, out) {
+    const r = out || {};
+    const m = Number.isFinite(margin) ? margin : 0;
+    const ok = W > 0 && H > 0 && W - left - right - 2 * m >= 0.2 * W && H - top - bottom - 2 * m >= 0.2 * H;
+    const l = ok ? left + m : m, rt = ok ? right + m : m, t = ok ? top + m : m, b = ok ? bottom + m : m;
+    r.x0 = W > 0 ? (2 * l) / W - 1 : -1; r.x1 = W > 0 ? 1 - (2 * rt) / W : 1;
+    r.y0 = H > 0 ? (2 * b) / H - 1 : -1; r.y1 = H > 0 ? 1 - (2 * t) / H : 1;
+    return r;
+  }
+  // The spot a floating label takes. home: { x, y } NDC of its bottom centre at home; w, h: its NDC size;
+  // obstacles[0..n): rectangles it must not cover; bounds: the rectangle it must stay inside; prev: the spot it
+  // had in the last frame. Home wins when it is free; otherwise the previous spot is kept while it is still free
+  // (a label that jumps between two equally good spots at every camera step is worse than either), then the
+  // nearest free one. With no free spot it takes the one that covers the fewest labels. Returns the index into
+  // FLOAT_SPOTS and writes the rectangle into out.
+  function pickFloatSpot(home, w, h, obstacles, n, bounds, prev, padX, padY, out) {
+    const r = out || {};
+    const at = (i) => {
+      r.x0 = home.x + FLOAT_SPOTS[i][0] * w - 0.5 * w; r.x1 = r.x0 + w;
+      r.y0 = home.y + FLOAT_SPOTS[i][1] * h; r.y1 = r.y0 + h;
+      if (bounds && (r.x0 < bounds.x0 || r.x1 > bounds.x1 || r.y0 < bounds.y0 || r.y1 > bounds.y1)) return Infinity;
+      let hits = 0;
+      for (let k = 0; k < n; k++) if (rectsOverlap(r, obstacles[k], padX, padY)) hits++;
+      return hits;
+    };
+    let best = 0, bestHits = at(0);
+    if (bestHits > 0 && Number.isInteger(prev) && prev > 0 && prev < FLOAT_SPOTS.length && at(prev) === 0) { best = prev; bestHits = 0; }
+    for (let i = 1; i < FLOAT_SPOTS.length && bestHits > 0; i++) {
+      const hits = at(i);
+      if (hits < bestHits) { best = i; bestHits = hits; }
+    }
+    at(best);
+    return best;
+  }
+
   // ---- keyboard guard --------------------------------------------------------------
   const INTERACTIVE_ROLES = ['button', 'link', 'checkbox', 'radio', 'switch', 'slider', 'spinbutton', 'tab', 'menuitem', 'option', 'combobox', 'listbox', 'textbox', 'searchbox'];
   const attrOf = (el, name) => (el && typeof el.getAttribute === 'function' ? el.getAttribute(name) : null);
@@ -1614,7 +1686,7 @@
 
   root.__orreryMapTest = {
     resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
-    keepPin, snapshotHeld, declutterLabels,
+    keepPin, snapshotHeld, declutterLabels, spriteRectNdc, rectsOverlap, viewBoundsNdc, FLOAT_SPOTS, pickFloatSpot,
     DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
     circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues, fmtCount,
     EMBED_CATS, EMBED_CAT_OTHER_HEX, embedCatHex, embedLegendHtml, visibleToken, embedTooltip,
@@ -1639,7 +1711,7 @@ const {
   TOPBAR_FIT_MAX, TOPBAR_COMPACT_LEVEL, topbarFitState, splitBtnLabel,
   validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
-  keepPin, snapshotHeld, declutterLabels,
+  keepPin, snapshotHeld, declutterLabels, spriteRectNdc, rectsOverlap, viewBoundsNdc, FLOAT_SPOTS, pickFloatSpot,
   circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues,
 } = window.__orreryMapTest;
 
@@ -3058,6 +3130,11 @@ maskPlate.position.copy(capE.position);
 // thins them wherever two would overprint (close or elevated views foreshorten the storey spacing).
 const LABEL_R = Q_RADIUS + 2.6;
 const LABEL_H = 0.023;         // makeLabel height of a storey label (fraction-of-view units)
+// A storey label is drawn when both agree: placeLabels() found room for it in the column (_labelShow), and its
+// storey is inside the layer window (userData.lit, written by writeEmphasis()). Each of the two sets .visible
+// from both, so the frame that is drawn last never decides alone.
+const LABEL_GAP = 1.0;         // closest two labels may come, in label heights: boxes touch, the plates inside keep 6% clear
+const _labelShow = new Array(NUM_LAYERS).fill(true);
 const layerLabels = [];
 for (let l = 0; l < NUM_LAYERS; l++) {
   const sp = makeLabel(`L${l}`, { color: '#e6eefc', height: LABEL_H, weight: 700, plate: true });
@@ -3065,6 +3142,7 @@ for (let l = 0; l < NUM_LAYERS; l++) {
   sp.material.depthTest = false;
   sp.renderOrder = 10;
   sp.position.set(-LABEL_R, layerY(l), 0);
+  sp.userData.lit = true;
   labelGroup.add(sp);
   layerLabels.push(sp);
 }
@@ -3970,7 +4048,8 @@ function writeEmphasis() {
     const e = emph.curL[l], foc = emph.curF[l];
     floorMeshes[l].material.opacity = Math.min(1, 0.42 * e + 0.25 * foc);
     ropeGeo.attributes.aEmph.array[l] = e;
-    layerLabels[l].visible = e > 0.01;
+    layerLabels[l].userData.lit = e > 0.01;
+    layerLabels[l].visible = layerLabels[l].userData.lit && _labelShow[l];
     layerLabels[l].material.opacity = emph.hasFocus ? 0.3 + 0.7 * foc : 0.9;
 
     const aB = 0.30 + 0.55 * Math.min(1.6, attnGain[l]) / 1.6;
@@ -6279,6 +6358,7 @@ function drawFrame(dt) {
   stepEmphasis(dt);
   const promptFrame = window.__orreryPromptHost.onFrame;      // lens labels follow the camera
   if (promptFrame) promptFrame();
+  settleLabels();                                             // after every label has its place: none covers another
   renderer.render(scene, camera);
 }
 
@@ -6286,7 +6366,7 @@ function drawFrame(dt) {
 // storey, the mask plate beside the base caption, and the tied-weight ribbons' fade in plan views.
 const _anchor = { x: 0, z: 0 };
 const _labelY = new Array(NUM_LAYERS).fill(0);
-const _labelShow = new Array(NUM_LAYERS).fill(true);
+const _up = new THREE.Vector3();
 const _labelPrio = [-1, -1, 0, NUM_LAYERS - 1];      // selected, hovered, then the two ends
 function placeLabels() {
   camera.getWorldDirection(_pt);
@@ -6302,7 +6382,7 @@ function placeLabels() {
     // the gap and half the plate at the caption's own depth, so the two never overlap at any zoom or fov
     const depth = Math.max(0, _pt.dot(_cap.copy(capE.position).sub(camera.position)));
     const step = depth * (0.5 * capE.scale.x + MASK_PLATE_GAP + 0.5 * maskPlate.scale.x);
-    maskPlate.position.copy(capE.position).addScaledVector(_right, step);
+    maskPlate.position.copy(capE.position).addScaledVector(_right, step);       // settleLabels() may move it to the other side
   }
   if (labelGroup.visible) {
     ringSilhouetteXZ(camera.position.x, camera.position.z, _right.x, _right.z, LABEL_R, _anchor);
@@ -6312,14 +6392,148 @@ function placeLabels() {
     for (let l = 0; l < NUM_LAYERS; l++) {
       layerLabels[l].position.set(_anchor.x, layerY(l), _anchor.z);
       _cap.copy(layerLabels[l].position).project(camera);
-      _labelY[l] = _cap.z > -1 && _cap.z < 1 ? _cap.y : NaN;           // behind the camera / outside the depth range
+      // behind the camera / outside the depth range, or a storey outside the layer window: takes no room
+      _labelY[l] = _cap.z > -1 && _cap.z < 1 && layerLabels[l].userData.lit ? _cap.y : NaN;
     }
     const sel = state.selected ? state.selected.layer : -1, hov = state.hover ? state.hover.layer : -1;
     _labelPrio[0] = Number.isInteger(sel) ? sel : -1;
     _labelPrio[1] = Number.isInteger(hov) ? hov : -1;
-    const gap = 1.08 * LABEL_H / Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+    const gap = LABEL_GAP * LABEL_H / Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
     declutterLabels(_labelY, gap, _labelPrio, _labelShow);
-    for (let l = 0; l < NUM_LAYERS; l++) layerLabels[l].visible = _labelShow[l];
+    for (let l = 0; l < NUM_LAYERS; l++) layerLabels[l].visible = _labelShow[l] && layerLabels[l].userData.lit;
+  }
+}
+
+// Labels of the scene that must not cover each other, settled once per drawn frame after everything that follows
+// the camera has been placed (placeLabels() above, then prompt mode's logit-lens rows). All of them are sprites
+// with sizeAttenuation off, so spriteRectNdc() gives their screen rectangle. Two things give way:
+//   * the mask plate goes to the other side of its caption when a logit-lens row would touch it;
+//   * a floating label (overlays.mjs: the under-trained token count on its leader line) takes the nearest spot
+//     where it covers no storey label, caption, plate or lens row (pickFloatSpot, pure and unit-tested).
+// It runs inside the frame that is being drawn anyway and asks for none.
+const labelLayout = {
+  floaters: [],                 // { sprite, line, home: Vector3 (parent space), spot, rect }
+  obstacles: null,              // set by prompt mode: () => its label sprites
+  rects: [],                    // pooled rectangles of this frame's obstacles
+  n: 0,
+  home: { x: 0, y: 0 },
+  bounds: { x0: -1, y0: -1, x1: 1, y1: 1 },      // the part of the view no panel covers (readLabelBounds)
+  plateSide: 1,                 // 1: the mask plate is on the caption's right (its place), -1: moved to the left
+  plateDrop: 0,                 // NDC the plate was lowered by in the last frame (labelRects() reports both)
+};
+const _lr = { x0: 0, y0: 0, x1: 0, y1: 0 }, _lr2 = { x0: 0, y0: 0, x1: 0, y1: 0 };
+const _lp = new THREE.Vector3();
+const EMPTY_LIST = [];
+// NDC rectangle of a sprite (sizeAttenuation off) where it stands now; null when it is not on screen
+function labelRectOf(sp, out) {
+  _lp.copy(sp.position);
+  if (sp.parent) sp.parent.localToWorld(_lp);
+  _lp.project(camera);
+  if (!(_lp.z > -1 && _lp.z < 1)) return null;
+  return spriteRectNdc(_lp.x, _lp.y, sp.scale.x, sp.scale.y, sp.center.x, sp.center.y, Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)), camera.aspect, out);
+}
+// A floating label must stay where it can be seen: inside the window and clear of the page's panels. Read in the
+// frame, and only when there is a floating label to place; the panels are position:fixed, so this is four box
+// reads with no layout to redo.
+const LABEL_CHROME = [['topbar', 'top'], ['timeline-bar', 'bottom'], ['left-dock', 'left'], ['right-dock', 'right'], ['pm-panel', 'right']];
+function readLabelBounds() {
+  const W = window.innerWidth, H = window.innerHeight;
+  const reach = { top: 0, bottom: 0, left: 0, right: 0 };
+  const cl = document.body.classList;
+  if (!cl.contains('hud-hidden') && !cl.contains('chrome-off')) {
+    for (const [id, side] of LABEL_CHROME) {
+      const el = document.getElementById(id);              // prompt mode adds its panel later
+      if (!el) continue;
+      const q = el.getBoundingClientRect();
+      if (!(q.width > 0 && q.height > 0)) continue;        // display: none
+      const d = side === 'top' ? q.bottom : side === 'bottom' ? H - q.top : side === 'left' ? q.right : W - q.left;
+      if (d > reach[side]) reach[side] = d;
+    }
+  }
+  return viewBoundsNdc(W, H, reach.top, reach.bottom, reach.left, reach.right, 6, labelLayout.bounds);
+}
+const shownInScene = (o) => { for (let p = o; p; p = p.parent) if (!p.visible) return false; return true; };
+function settleLabels() {
+  const L = labelLayout;
+  const others = L.obstacles ? L.obstacles() : EMPTY_LIST;
+  const captions = shownInScene(captionGroup);
+  L.plateDrop = 0;
+  L.plateSide = 1;
+  if (!captions && !L.floaters.length) return;
+  camera.updateMatrixWorld();
+  const tanH = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+  const padY = 0.25 * LABEL_H / tanH, padX = padY / camera.aspect;        // a quarter of a storey label, both ways
+  // 1. the mask plate gives way to the rows beside the stack (prompt mode's logit lens stands on the camera's
+  //    right, and its lowest row reaches the plate): it goes to the caption's other side, and from there below any
+  //    storey label or row it would still touch
+  if (captions && others.length) {
+    const scratch = L.rects[0] || (L.rects[0] = { x0: 0, y0: 0, x1: 0, y1: 0 });
+    const hits = (list, plate) => {
+      let drop = 0;
+      for (const sp of list) {
+        if (!sp.visible) continue;
+        const r = labelRectOf(sp, scratch);
+        if (r && rectsOverlap(plate, r, padX, padY)) drop = Math.max(drop, plate.y1 - r.y0 + padY);
+      }
+      return drop;
+    };
+    let plate = labelRectOf(maskPlate, _lr);
+    if (plate && hits(others, plate) > 0) {
+      _right.setFromMatrixColumn(camera.matrixWorld, 0);
+      _lp.copy(maskPlate.position).sub(capE.position);
+      maskPlate.position.copy(capE.position).sub(_lp);          // mirrored through the caption: the same gap, on its left
+      L.plateSide = -1;
+      plate = labelRectOf(maskPlate, _lr);
+      const drop = plate ? Math.max(hits(others, plate), shownInScene(labelGroup) ? hits(layerLabels, plate) : 0) : 0;
+      if (drop > 0) {
+        const depth = Math.max(0, camera.getWorldDirection(_pt).dot(_cap.copy(maskPlate.position).sub(camera.position)));
+        _up.setFromMatrixColumn(camera.matrixWorld, 1);
+        maskPlate.position.addScaledVector(_up, -drop * tanH * depth);
+        L.plateDrop = drop;
+      }
+    }
+  }
+  if (!L.floaters.length) return;
+  // 2. everything a floating label must not cover
+  if (!L.floaters.some((f) => f.sprite.visible)) return;
+  readLabelBounds();
+  L.n = 0;
+  const take = (sp) => {
+    if (!sp.visible) return;
+    const slot = L.rects[L.n] || (L.rects[L.n] = { x0: 0, y0: 0, x1: 0, y1: 0 });
+    if (labelRectOf(sp, slot)) L.n++;
+  };
+  if (shownInScene(labelGroup)) for (let l = 0; l < NUM_LAYERS; l++) take(layerLabels[l]);
+  if (captions) for (const sp of captionGroup.children) take(sp);
+  for (const sp of others) take(sp);
+  _right.setFromMatrixColumn(camera.matrixWorld, 0);
+  _up.setFromMatrixColumn(camera.matrixWorld, 1);
+  camera.getWorldDirection(_pt);
+  for (const f of L.floaters) {
+    const sp = f.sprite;
+    if (!sp.visible || !sp.parent || !shownInScene(sp.parent)) continue;
+    _lp.copy(f.home);
+    sp.parent.localToWorld(_lp);
+    const depth = _pt.dot(_cap.copy(_lp).sub(camera.position));
+    _cap.copy(_lp).project(camera);
+    if (!(_cap.z > -1 && _cap.z < 1) || depth <= 0) continue;
+    // userData.ink: the fraction of the sprite's width its plate fills (the rest is transparent)
+    const ink = sp.userData.ink > 0 && sp.userData.ink <= 1 ? sp.userData.ink : 1;
+    const w = ink * sp.scale.x / (tanH * camera.aspect), h = sp.scale.y / tanH;
+    L.home.x = _cap.x; L.home.y = _cap.y;
+    f.spot = pickFloatSpot(L.home, w, h, L.rects, L.n, L.bounds, f.spot, padX, padY, f.rect);
+    // the offset is across the view at the label's own depth, so its size on screen does not change
+    const dx = FLOAT_SPOTS[f.spot][0] * w * tanH * camera.aspect * depth, dy = FLOAT_SPOTS[f.spot][1] * h * tanH * depth;
+    _lp.addScaledVector(_right, dx).addScaledVector(_up, dy);
+    sp.parent.worldToLocal(_lp);
+    if (!sp.position.equals(_lp)) {
+      sp.position.copy(_lp);
+      if (f.line) {              // the leader line ends at the label's bottom centre
+        const pos = f.line.geometry.attributes.position;
+        pos.setXYZ(1, _lp.x, _lp.y, _lp.z);
+        pos.needsUpdate = true;
+      }
+    }
   }
 }
 
@@ -6479,6 +6693,28 @@ window.__orreryCam = {
     renderOnce(false);
     return { index: at, ...snapInfo(state.index[at]) };
   },
+  // Where the scene's labels are on screen after the last drawn frame, in CSS px from the top left:
+  // { viewport, gap (px two storey labels must be apart), storeys: [{ layer, shown, lit, y, rect }],
+  //   captions: [rect], mask: rect, plateSide (1 right, -1 left), plateDrop (px), floaters: [{ spot, shown, rect }], others: [{ shown, rect }] }.
+  // rect is [left, top, right, bottom], or null for a label that is not on screen. Read-only.
+  labelRects: () => {
+    const W = window.innerWidth, H = window.innerHeight;
+    const px = (r) => (r ? [(r.x0 + 1) * 0.5 * W, (1 - r.y1) * 0.5 * H, (r.x1 + 1) * 0.5 * W, (1 - r.y0) * 0.5 * H].map((v) => Math.round(v * 10) / 10) : null);
+    const of = (sp) => px(labelRectOf(sp, {}));
+    const tanH = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+    const labelsOn = shownInScene(labelGroup), captionsOn = shownInScene(captionGroup);
+    return {
+      viewport: [W, H],
+      gap: Math.round(LABEL_GAP * LABEL_H / tanH * 0.5 * H * 10) / 10,
+      storeys: layerLabels.map((sp, l) => ({ layer: l, shown: labelsOn && sp.visible, lit: sp.userData.lit, y: Number.isFinite(_labelY[l]) ? Math.round((1 - _labelY[l]) * 0.5 * H * 10) / 10 : null, rect: of(sp) })),
+      captions: captionsOn ? captionGroup.children.filter((sp) => sp !== maskPlate && sp.visible).map(of) : [],
+      mask: captionsOn ? of(maskPlate) : null,
+      plateSide: labelLayout.plateSide,
+      plateDrop: Math.round(labelLayout.plateDrop * 0.5 * H * 10) / 10,
+      floaters: labelLayout.floaters.map((f) => ({ spot: f.spot, shown: f.sprite.visible && shownInScene(f.sprite.parent), rect: px(f.rect) })),
+      others: (labelLayout.obstacles ? labelLayout.obstacles() : []).map((sp) => ({ shown: sp.visible && shownInScene(sp.parent), rect: of(sp) })),
+    };
+  },
   setChrome: (on) => {
     document.body.classList.toggle('chrome-off', !on);
     if (!on) { toggleArch(false); hideTooltip(); }
@@ -6494,6 +6730,21 @@ window.__orreryPromptHost = {
   redraw: () => applyTimelinePosition(state.scrubT, false),
   requestRender,          // prompt mode calls this after every change to what it draws
   onFrame: null,          // set by prompt mode: called once per drawn frame, before the scene is rendered
+  // Label layout shared with the page (settleLabels): prompt mode hands over its label sprites, and asks whether
+  // one of them would cover a caption of the scene.
+  setLabelObstacles: (fn) => { labelLayout.obstacles = typeof fn === 'function' ? fn : null; },
+  labelCoversCaption: (sp) => {
+    if (!shownInScene(captionGroup)) return false;
+    const r = labelRectOf(sp, _lr);
+    if (!r) return false;
+    const padY = 0.25 * LABEL_H / Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)), padX = padY / camera.aspect;
+    for (const cap of captionGroup.children) {
+      if (cap === maskPlate || !cap.visible) continue;       // the plate gives way itself (settleLabels)
+      const c = labelRectOf(cap, _lr2);
+      if (c && rectsOverlap(r, c, padX, padY)) return true;
+    }
+    return false;
+  },
   headColorHook: null,
   // The timeline as prompt mode found it: saved before it moves the playhead to the checkpoint that ran, put back
   // on Exit. restore() also restores the hold (null = released, so a live poll follows new checkpoints again).
@@ -6536,6 +6787,11 @@ Object.assign(overlayHost, {
   dotTex, SCENE_SPHERE, shared, curSnap, liveTokens, setLens, showTooltip, hideTooltip, escapeHtml, fmtNum, samplePalette,
   updateLensLegend: () => { legendKey = ''; updateLensLegend(); }, redraw: () => applyTimelinePosition(state.scrubT, true),
   requestRender,
+  // A label on a leader line that steps aside instead of covering another label (settleLabels). sprite.position is
+  // its home (the sprite's bottom centre: center (0.5, 0)); line (optional) is a two-point THREE.Line whose second
+  // point follows the label; sprite.userData.ink (optional) is the fraction of its width that is not transparent.
+  floatLabel: (sprite, line) => { labelLayout.floaters.push({ sprite, line: line || null, home: sprite.position.clone(), spot: 0, rect: { x0: 0, y0: 0, x1: 0, y1: 0 } }); },
+  unfloatLabel: (sprite) => { labelLayout.floaters = labelLayout.floaters.filter((f) => f.sprite !== sprite); },
   dims: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, HEAD_DIM, EMBED_Y, BAND_R0, BAND_R1 },
 });
 </script>

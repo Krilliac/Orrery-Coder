@@ -506,6 +506,7 @@ when it moves the camera, and draws one frame before returning.
 | `setLens(name \| index)` | `plasticity`, `energy`, `cos`, `depth` |
 | `snapshots()` | `[{id, label, global_tokens, kind}]` in timeline order |
 | `setSnapshot(id \| index)` | Promise. A string is an id, an integer an index into `snapshots()`. Puts the timeline exactly on that snapshot with no morph, stops playback, and **holds** it: a live poll that finds a newer checkpoint no longer moves the playhead (a user timeline action releases the hold). Resolves to `{index, id, label, global_tokens, kind}` once bound and drawn, or `false` for an unknown reference. The camera is not moved |
+| `labelRects()` | read-only: where the scene's labels are on screen after the last drawn frame, in CSS px (storey labels with `shown` / `lit`, captions, the mask plate and its side, floating labels, prompt mode's rows). See §2.16 |
 | `setChrome(false)` | hides all 2-D panels, toasts, tooltips and the vignette |
 
 ### 2.9 Plain-language summary
@@ -1000,6 +1001,26 @@ length of the strings), not on fixed widths; the widths below are for the local 
   a telemetry poll whose strings changed length. It starts no timer and asks for no 3-D frame (§2.12): a
   window resize draws the one frame it always drew, and a key press or click draws the page's usual one
   frame for any input.
+
+### 2.16 Scene labels never cover each other
+
+The labels drawn in the 3-D scene keep one size on screen, so at some camera poses two of them used to
+land on the same pixels. They are now settled once in every drawn frame, after everything that follows
+the camera has its place and before the scene is rendered. It costs no frame of its own (§2.12).
+
+| Label | Rule |
+|---|---|
+| Storey labels `L0`-`L19` | Thinned where two would overprint, as before: the selected and the hovered storey first, then `L0` and `L19`, then the rest from `L0` up wherever one still has room. Two labels may now come as close as their boxes allow (the old rule kept 8% more, which hid `L1` and `L3` in the default view while every storey above them was shown). A storey outside the layer window has no label and takes no room. One place decides: before, the layer-window code and the thinning each set the label's visibility, and whichever ran in the last drawn frame won |
+| Under-trained token count (*65 never seen in training · 6 weak*) | A floating label on a leader line. Its home is above its cluster on the embedding base. When it would cover a storey label, a caption, the mask plate or a logit-lens row there, it takes the nearest spot where it covers none, inside the part of the view no panel covers, and the leader line follows. It keeps a spot while that spot stays free, and returns home as soon as home is free |
+| Attention-mask plate | Stands on the right of the *token embedding* caption. When a logit-lens row of prompt mode would touch it, it goes to the caption's left, and from there below any label it would still touch |
+| Logit-lens rows (prompt mode) | Thinned as before. A row that would run into a caption is not drawn; the panel's table has every row |
+
+`window.__orreryCam.labelRects()` (§2.8) reports the result, which is how the layout is checked in a
+browser.
+
+Two related panel fixes. The prompt panel's **Checkpoint** select has a line of its own, so the label
+`<name> · <tokens> · val <loss>` is not cut off, and its tooltip repeats the label. The left dock's
+scrollbar thumb is wider and brighter, and the dock's last 24 px fade out while there is more below.
 
 ---
 
