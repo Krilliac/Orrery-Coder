@@ -1,0 +1,229 @@
+"""Average N Hugging Face format checkpoints (``model.safetensors`` + ``config.json``) into one.
+
+Weight averaging of checkpoints from the stable phase of a WSD run (the same trajectory, a few hundred steps
+apart) is a free-gain candidate before the decay; this is the tool that builds the averaged weights.
+
+* ``--mode uniform``: every input weighs ``1/N``.
+* ``--mode ema --ema-decay d``: the inputs are given oldest first and weigh ``d ** (N - 1 - i)``, normalised to sum
+  to 1 (the newest one weighs most). ``--weights`` gives explicit weights instead (normalised).
+* The average is built one tensor at a time in float64 from memory mapped inputs. The whole averaged model (in the
+  input dtype) is held in RAM until ``save_file`` writes it, plus the temporaries of the tensor being averaged (about
+  two float64 copies of the largest tensor). The output keeps each tensor's input
+  dtype; non floating tensors must be identical in every input and are copied.
+* It refuses inputs whose ``config.json``, ``tokenizer.json`` (and ``tokenizer_config.json``), tensor names, shapes
+  or dtypes differ, and non finite results.
+* It writes ``model.safetensors`` and ``config.json`` (and the tokenizer files, ``generation_config.json`` when the
+  first input has them) plus ``average_receipt.json``: inputs, their sha256, the weights, the output sha256.
+
+Usage::
+
+    python -m orrery.average_checkpoints --inputs A B C --out OUT_DIR [--mode uniform | --mode ema --ema-decay 0.7]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+WEIGHTS_NAME = "model.safetensors"
+RECEIPT_NAME = "average_receipt.json"
+SIDE_FILES = ("tokenizer.json", "tokenizer_config.json", "generation_config.json")
+MATCHED_FILES = ("tokenizer.json", "tokenizer_config.json")
+
+
+class AverageError(ValueError):
+    """The inputs cannot be averaged (mismatch, bad weights, non finite result)."""
+
+
+def sha256_file(path: Path, chunk: int = 1 << 24) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            block = fh.read(chunk)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def resolve_weights_file(spec: str | Path) -> tuple[Path, Path]:
+    """``(directory, safetensors file)`` for a checkpoint directory or a ``*.safetensors`` path."""
+    p = Path(spec)
+    if p.is_dir():
+        f = p / WEIGHTS_NAME
+    else:
+        f, p = p, p.parent
+    if not f.is_file():
+        raise AverageError(f"no safetensors weights at {f}")
+    return p, f
+
+
+def make_weights(n: int, mode: str, ema_decay: float | None, explicit: Sequence[float] | None) -> list[float]:
+    """Normalised weights for ``n`` inputs listed oldest first."""
+    if n < 2:
+        raise AverageError(f"averaging needs at least 2 checkpoints, got {n}")
+    if explicit is not None:
+        raw = [float(w) for w in explicit]
+        if len(raw) != n:
+            raise AverageError(f"--weights has {len(raw)} values for {n} inputs")
+    elif mode == "uniform":
+        raw = [1.0] * n
+    elif mode == "ema":
+        if ema_decay is None or not (0.0 < ema_decay <= 1.0):
+            raise AverageError("--mode ema needs --ema-decay in (0, 1]")
+        raw = [ema_decay ** (n - 1 - i) for i in range(n)]
+    else:
+        raise AverageError(f"unknown mode {mode!r}")
+    if any((not math.isfinite(w)) or w < 0 for w in raw) or sum(raw) <= 0:
+        raise AverageError(f"weights must be finite, non negative and not all zero: {raw}")
+    total = math.fsum(raw)
+    return [w / total for w in raw]
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _tensor_table(path: Path) -> dict[str, tuple[tuple[int, ...], str]]:
+    table: dict[str, tuple[tuple[int, ...], str]] = {}
+    with safe_open(str(path), framework="pt", device="cpu") as fh:
+        for key in fh.keys():
+            sl = fh.get_slice(key)
+            table[key] = (tuple(int(d) for d in sl.get_shape()), str(sl.get_dtype()))
+    return table
+
+
+def validate_inputs(dirs: Sequence[Path], files: Sequence[Path]) -> dict[str, tuple[tuple[int, ...], str]]:
+    """Raise ``AverageError`` unless config, tokenizer and every tensor name/shape/dtype agree. Returns the table."""
+    base_dir = dirs[0]
+    cfg0 = base_dir / "config.json"
+    if not cfg0.is_file():
+        raise AverageError(f"no config.json next to {files[0]}")
+    base_cfg = _read_json(cfg0)
+    for d in dirs[1:]:
+        c = d / "config.json"
+        if not c.is_file():
+            raise AverageError(f"no config.json next to the weights in {d}")
+        if _read_json(c) != base_cfg:
+            raise AverageError(f"config.json differs: {cfg0} vs {c}")
+    for name in MATCHED_FILES:
+        digests = {str(d / name): sha256_file(d / name) if (d / name).is_file() else None for d in dirs}
+        if len(set(digests.values())) != 1:
+            raise AverageError(f"{name} differs or is missing in some inputs: {digests}")
+    base_table = _tensor_table(files[0])
+    for f in files[1:]:
+        table = _tensor_table(f)
+        if table.keys() != base_table.keys():
+            only_a = sorted(set(base_table) - set(table))[:5]
+            only_b = sorted(set(table) - set(base_table))[:5]
+            raise AverageError(f"tensor names differ between {files[0]} and {f}: only first {only_a}, only second {only_b}")
+        for key, spec in base_table.items():
+            if table[key] != spec:
+                raise AverageError(f"tensor {key!r} differs: {spec} in {files[0]} vs {table[key]} in {f}")
+    return base_table
+
+
+def average_checkpoints(
+    inputs: Sequence[str | Path],
+    out_dir: str | Path,
+    *,
+    mode: str = "uniform",
+    ema_decay: float | None = None,
+    weights: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Average ``inputs`` (oldest first) into ``out_dir``. Returns the receipt (also written to the directory)."""
+    resolved = [resolve_weights_file(s) for s in inputs]
+    dirs = [d for d, _ in resolved]
+    files = [f for _, f in resolved]
+    w = make_weights(len(files), mode, ema_decay, weights)
+    table = validate_inputs(dirs, files)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    averaged: dict[str, torch.Tensor] = {}
+    handles = [safe_open(str(f), framework="pt", device="cpu") for f in files]
+    try:
+        for key in sorted(table):
+            first = handles[0].get_tensor(key)
+            if not first.dtype.is_floating_point:
+                for h, f in zip(handles[1:], files[1:]):
+                    if not torch.equal(first, h.get_tensor(key)):
+                        raise AverageError(f"non floating tensor {key!r} differs in {f}; it cannot be averaged")
+                averaged[key] = first.clone()
+                continue
+            acc = first.to(torch.float64).mul_(w[0])
+            for h, wi in zip(handles[1:], w[1:]):
+                acc.add_(h.get_tensor(key).to(torch.float64), alpha=wi)
+            if not bool(torch.isfinite(acc).all()):
+                raise AverageError(f"tensor {key!r} has non finite values in the average")
+            averaged[key] = acc.to(first.dtype).contiguous()
+            del acc
+    finally:
+        for h in handles:
+            h.__exit__(None, None, None)
+
+    weights_out = out / WEIGHTS_NAME
+    save_file(averaged, str(weights_out), metadata={"format": "pt"})
+    n_tensors = len(averaged)
+    del averaged
+    shutil.copyfile(dirs[0] / "config.json", out / "config.json")
+    for name in SIDE_FILES:
+        if (dirs[0] / name).is_file():
+            shutil.copyfile(dirs[0] / name, out / name)
+
+    receipt = {
+        "schema": "orrery-checkpoint-average-v1",
+        "mode": "explicit" if weights is not None else mode,
+        "ema_decay": ema_decay if (weights is None and mode == "ema") else None,
+        "inputs": [
+            {"path": str(f), "sha256": sha256_file(f), "weight": wi, "order": i}
+            for i, (f, wi) in enumerate(zip(files, w))
+        ],
+        "config_sha256": sha256_file(out / "config.json"),
+        "tensor_count": n_tensors,
+        "output": {"path": str(weights_out), "sha256": sha256_file(weights_out), "bytes": weights_out.stat().st_size},
+        "accumulate_dtype": "float64",
+    }
+    (out / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return receipt
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--inputs", nargs="+", required=True, help="checkpoint dirs (or .safetensors files), oldest first")
+    ap.add_argument("--out", required=True, help="output directory")
+    ap.add_argument("--mode", choices=("uniform", "ema"), default="uniform")
+    ap.add_argument("--ema-decay", type=float, default=None)
+    ap.add_argument("--weights", type=float, nargs="+", default=None, help="explicit weights (normalised)")
+    ns = ap.parse_args(argv)
+    if ns.weights is not None and ns.mode == "ema" and ns.ema_decay is not None:
+        print("REFUSED: --weights cannot be combined with --mode ema --ema-decay; give one or the other", file=sys.stderr)
+        return 2
+    out_resolved = Path(ns.out).resolve()
+    for spec in ns.inputs:
+        src = Path(spec)
+        src_dir = src if src.is_dir() else src.parent
+        if src_dir.resolve() == out_resolved:
+            print(f"REFUSED: --out {ns.out} is the same folder as input {spec}; choose a new output folder", file=sys.stderr)
+            return 2
+    try:
+        receipt = average_checkpoints(ns.inputs, ns.out, mode=ns.mode, ema_decay=ns.ema_decay, weights=ns.weights)
+    except AverageError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({k: receipt[k] for k in ("mode", "tensor_count", "output")}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

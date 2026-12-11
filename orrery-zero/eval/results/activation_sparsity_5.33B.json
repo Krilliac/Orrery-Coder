@@ -1,0 +1,402 @@
+{
+  "schema": "orrery-activation-sparsity-v1",
+  "model_dir": "ckpt/5.33B",
+  "heldout": "data/heldout_clean.jsonl",
+  "path_note": "Paths are relative to Node1's scratch dir (the run dir, formerly C:\\orrery-avg).",
+  "precision": "float32 (CPU)",
+  "n_sequences": 24,
+  "max_tokens": 512,
+  "tokens": 10000,
+  "languages": [
+    "batch",
+    "c",
+    "cmake",
+    "cpp",
+    "csharp",
+    "css",
+    "dockerfile",
+    "go",
+    "html",
+    "java",
+    "javascript",
+    "json",
+    "kotlin",
+    "lua",
+    "makefile",
+    "markdown",
+    "php",
+    "powershell",
+    "python",
+    "ruby",
+    "rust",
+    "shell",
+    "sql",
+    "typescript"
+  ],
+  "sequences": [
+    {
+      "lang": "batch",
+      "repo": "albertakhmetov/LiteRepository",
+      "path": "scripts/build.nuget.cmd",
+      "sha1": "8345183a631265c168745b0b9de86e607d17bae4",
+      "n_tokens": 95
+    },
+    {
+      "lang": "c",
+      "repo": "hyunjoy/scripts",
+      "path": "qemu/tests/tcg/mips/user/ase/msa/bit-count/test_msa_nloc_b.c",
+      "sha1": "37c46e13baa0f4aa58ec4790a9358c95ee709070",
+      "n_tokens": 512
+    },
+    {
+      "lang": "cmake",
+      "repo": "imerr/SFMLEngine",
+      "path": "compiler.cmake",
+      "sha1": "731be6e68827ce046852b734338e9fb547732416",
+      "n_tokens": 512
+    },
+    {
+      "lang": "cpp",
+      "repo": "CakeA/AdvancedVehicleSirens",
+      "path": "PluginConfig.cpp",
+      "sha1": "8f6f16a7eb31ea205ee3876ad3d41e47db25dd5b",
+      "n_tokens": 512
+    },
+    {
+      "lang": "csharp",
+      "repo": "uQr/Platformus",
+      "path": "src/Platformus.Menus.Data.EntityFramework.Sqlite/ModelRegistrar.cs",
+      "sha1": "093d968399563c9f2370ff48e9420cdadf5a21cb",
+      "n_tokens": 320
+    },
+    {
+      "lang": "css",
+      "repo": "panrack/hayspear.com",
+      "path": "app-quickstart.css",
+      "sha1": "23e2a5e71321ea9fbeb33f749fbeef21f2d8b704",
+      "n_tokens": 512
+    },
+    {
+      "lang": "dockerfile",
+      "repo": "makeyin/docker",
+      "path": "php-cs-md/Dockerfile",
+      "sha1": "40509cb98d7be07b8d2fa996d8aad8be64705209",
+      "n_tokens": 75
+    },
+    {
+      "lang": "go",
+      "repo": "iamdanielyin/db",
+      "path": "adapter/mongo/cond_test.go",
+      "sha1": "e7b02018b529e4ad0b91eb82c767abd2836e065f",
+      "n_tokens": 512
+    },
+    {
+      "lang": "html",
+      "repo": "theCreedo/bbc-food-recipe-pages",
+      "path": "BBC_Food_Repo/spicy_lamb_albondigas_04757.html",
+      "sha1": "b541f77c95ea766143778c388a90db3beb9aac33",
+      "n_tokens": 512
+    },
+    {
+      "lang": "java",
+      "repo": "ncellar/caxap",
+      "path": "src/compiler/util/MatchCreator.java",
+      "sha1": "d7ed0566ada6fd5ea7116fe5b6b98af60542273f",
+      "n_tokens": 486
+    },
+    {
+      "lang": "javascript",
+      "repo": "Miruken-ES5/demo",
+      "path": "demo/sampleCode/src/logging.js",
+      "sha1": "72768cd48373d5fc2d68b2b524f32ae6412993f6",
+      "n_tokens": 163
+    },
+    {
+      "lang": "json",
+      "repo": "ebt-site/ebt-data",
+      "path": "translation/en/sujato/sutta/an/an3/an3.27_translation-en-sujato.json",
+      "sha1": "31ca005d5cb7ca51600b0a3e8e7255f9239328de",
+      "n_tokens": 512
+    },
+    {
+      "lang": "kotlin",
+      "repo": "YAPP-19th/Web-Team-1-Backend",
+      "path": "src/test/kotlin/com/yapp/giljob/domain/user/application/AchieveCalculatorTest.kt",
+      "sha1": "e262660db6179602bef2c8887ce0d4723f930031",
+      "n_tokens": 512
+    },
+    {
+      "lang": "lua",
+      "repo": "nicolas-lang/Factorio.LongTrainWarehouses",
+      "path": "data/prototypes/warehouse_entity.lua",
+      "sha1": "cca339dfde838b090ad0ddd389e6a53e74961344",
+      "n_tokens": 512
+    },
+    {
+      "lang": "makefile",
+      "repo": "ssast/openmaptiles",
+      "path": "Makefile",
+      "sha1": "8b305cc7130a672d6e4c6e47a15692718d55b726",
+      "n_tokens": 512
+    },
+    {
+      "lang": "markdown",
+      "repo": "adamsitnik/docs.cs-cz",
+      "path": "docs/framework/wcf/feature-details/how-to-test-the-discovery-proxy.md",
+      "sha1": "d23883481090b5fe6672799d039f44b71fe3b6f8",
+      "n_tokens": 512
+    },
+    {
+      "lang": "php",
+      "repo": "bhill77/Backend",
+      "path": "src/Performance/AppraisalAwareTrait.php",
+      "sha1": "e680a23df20060ad4e55d23189d6155666d07c3d",
+      "n_tokens": 512
+    },
+    {
+      "lang": "powershell",
+      "repo": "sqlsizer/ps-sqlsizer",
+      "path": "Examples/AdventureWorks2019_example_04.ps1",
+      "sha1": "cf0b3c7fa89508c22b5746244a07d97567efbeb9",
+      "n_tokens": 383
+    },
+    {
+      "lang": "python",
+      "repo": "sistemadevsys/desafio_tecnico",
+      "path": "encurtador/util.py",
+      "sha1": "e077fa2f945cebcc6d58069cb68928298cd47ff7",
+      "n_tokens": 202
+    },
+    {
+      "lang": "ruby",
+      "repo": "railslove/iban_calculator",
+      "path": "spec/iban_validator_response_spec.rb",
+      "sha1": "55a3fc7f0fe57803f9be937245c48c866417ebf4",
+      "n_tokens": 512
+    },
+    {
+      "lang": "rust",
+      "repo": "Sauro98/appr_dbscan_rust",
+      "path": "src/utils/mod.rs",
+      "sha1": "9af808ce0f5bce657a9e6dda11a07ed048346134",
+      "n_tokens": 512
+    },
+    {
+      "lang": "shell",
+      "repo": "darkfiberiru/poudriere",
+      "path": "test/prefix_output.sh",
+      "sha1": "1cfbae5fe3f6f8e91dcf4ebb85b350c090dad674",
+      "n_tokens": 512
+    },
+    {
+      "lang": "sql",
+      "repo": "kant/cas-ggircs",
+      "path": "deploy/swrs/transform/materialized_view/parent_organisation.sql",
+      "sha1": "d6c278ed9edc1a3a44b20852023a0fb9ab642de7",
+      "n_tokens": 512
+    },
+    {
+      "lang": "typescript",
+      "repo": "luke-h1/storify",
+      "path": "src/api/src/utils/unslugify.ts",
+      "sha1": "55ca0ff032ec81d151b63ad57accc87da87676dd",
+      "n_tokens": 84
+    }
+  ],
+  "doc_start": [
+    15,
+    "file_sep"
+  ],
+  "thresholds": "fraction of neurons with |a| < p * (that token's max |a|)",
+  "layers": [
+    {
+      "layer": 0,
+      "tokens": 10000,
+      "below_1pct": 0.24333284801136362,
+      "below_5pct": 0.6549425958806818,
+      "below_10pct": 0.8398687677556819,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.3355823755264282
+    },
+    {
+      "layer": 1,
+      "tokens": 10000,
+      "below_1pct": 0.6140607244318181,
+      "below_5pct": 0.9451629794034091,
+      "below_10pct": 0.9859400390625,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.11683238297700882
+    },
+    {
+      "layer": 2,
+      "tokens": 10000,
+      "below_1pct": 0.5880642400568182,
+      "below_5pct": 0.9605702592329546,
+      "below_10pct": 0.9882569247159091,
+      "exact_zero": 0.0,
+      "neurons_for_90pct_energy": 0.09676846861839294
+    },
+    {
+      "layer": 3,
+      "tokens": 10000,
+      "below_1pct": 0.5946803977272728,
+      "below_5pct": 0.9610099431818182,
+      "below_10pct": 0.9867093217329546,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.07386363297700882
+    },
+    {
+      "layer": 4,
+      "tokens": 10000,
+      "below_1pct": 0.5986850142045455,
+      "below_5pct": 0.9582939453125,
+      "below_10pct": 0.9853180397727272,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.06640625
+    },
+    {
+      "layer": 5,
+      "tokens": 10000,
+      "below_1pct": 0.5781814453125,
+      "below_5pct": 0.9470186257102273,
+      "below_10pct": 0.9827158558238637,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.06906960159540176
+    },
+    {
+      "layer": 6,
+      "tokens": 10000,
+      "below_1pct": 0.6093824573863637,
+      "below_5pct": 0.9515036044034091,
+      "below_10pct": 0.9808777521306818,
+      "exact_zero": 3.551136363636364e-08,
+      "neurons_for_90pct_energy": 0.05433238670229912
+    },
+    {
+      "layer": 7,
+      "tokens": 10000,
+      "below_1pct": 0.6632197798295455,
+      "below_5pct": 0.9532741477272727,
+      "below_10pct": 0.9785916725852273,
+      "exact_zero": 0.0,
+      "neurons_for_90pct_energy": 0.04119318351149559
+    },
+    {
+      "layer": 8,
+      "tokens": 10000,
+      "below_1pct": 0.6761941228693182,
+      "below_5pct": 0.9488045454545454,
+      "below_10pct": 0.9758906605113636,
+      "exact_zero": 0.0,
+      "neurons_for_90pct_energy": 0.03888494148850441
+    },
+    {
+      "layer": 9,
+      "tokens": 10000,
+      "below_1pct": 0.6829563387784091,
+      "below_5pct": 0.9403213600852273,
+      "below_10pct": 0.9711516512784091,
+      "exact_zero": 0.0,
+      "neurons_for_90pct_energy": 0.04048295319080353
+    },
+    {
+      "layer": 10,
+      "tokens": 10000,
+      "below_1pct": 0.69746640625,
+      "below_5pct": 0.935523046875,
+      "below_10pct": 0.9685609730113637,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.042080964893102646
+    },
+    {
+      "layer": 11,
+      "tokens": 10000,
+      "below_1pct": 0.7350718039772727,
+      "below_5pct": 0.9348531960227273,
+      "below_10pct": 0.9679051491477273,
+      "exact_zero": 3.551136363636364e-08,
+      "neurons_for_90pct_energy": 0.039772726595401764
+    },
+    {
+      "layer": 12,
+      "tokens": 10000,
+      "below_1pct": 0.7704153053977273,
+      "below_5pct": 0.9383777521306819,
+      "below_10pct": 0.9695718394886363,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.036399148404598236
+    },
+    {
+      "layer": 13,
+      "tokens": 10000,
+      "below_1pct": 0.8018253728693182,
+      "below_5pct": 0.9438503196022727,
+      "below_10pct": 0.9721117720170455,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.03178267180919647
+    },
+    {
+      "layer": 14,
+      "tokens": 10000,
+      "below_1pct": 0.8247327237215909,
+      "below_5pct": 0.9465151455965909,
+      "below_10pct": 0.9735149680397728,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.029829544946551323
+    },
+    {
+      "layer": 15,
+      "tokens": 10000,
+      "below_1pct": 0.8287360617897728,
+      "below_5pct": 0.9458618607954545,
+      "below_10pct": 0.9726159801136364,
+      "exact_zero": 0.0,
+      "neurons_for_90pct_energy": 0.028764205053448677
+    },
+    {
+      "layer": 16,
+      "tokens": 10000,
+      "below_1pct": 0.8316384765625,
+      "below_5pct": 0.9417889914772727,
+      "below_10pct": 0.9705324573863636,
+      "exact_zero": 0.0,
+      "neurons_for_90pct_energy": 0.030717330053448677
+    },
+    {
+      "layer": 17,
+      "tokens": 10000,
+      "below_1pct": 0.8363670632102272,
+      "below_5pct": 0.9391251065340909,
+      "below_10pct": 0.9702077947443182,
+      "exact_zero": 0.0,
+      "neurons_for_90pct_energy": 0.03284801170229912
+    },
+    {
+      "layer": 18,
+      "tokens": 10000,
+      "below_1pct": 0.8411065340909091,
+      "below_5pct": 0.9444808948863637,
+      "below_10pct": 0.9752173650568182,
+      "exact_zero": 0.0,
+      "neurons_for_90pct_energy": 0.032137785106897354
+    },
+    {
+      "layer": 19,
+      "tokens": 10000,
+      "below_1pct": 0.7776747514204545,
+      "below_5pct": 0.9255550603693182,
+      "below_10pct": 0.9683577059659091,
+      "exact_zero": 1.775568181818182e-08,
+      "neurons_for_90pct_energy": 0.043856535106897354
+    }
+  ],
+  "overall": {
+    "below_1pct": 0.6896895933948863,
+    "below_5pct": 0.9308416690340909,
+    "below_10pct": 0.9691958345170455,
+    "exact_zero": 1.2428977272727274e-08,
+    "neurons_for_90pct_energy": 0.06408025501295925
+  },
+  "load_seconds": 3.3,
+  "measure_seconds": 2377.3
+}
