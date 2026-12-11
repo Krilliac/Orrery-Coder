@@ -168,9 +168,16 @@ def run_logged(cmd: list[str], *, env: dict[str, str], log_path: Path, timeout: 
         return subprocess.run(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT, timeout=timeout, check=False).returncode
 
 
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
+# Never DETACHED_PROCESS (0x8) here: a console host such as powershell.exe started with no console at all exits
+# immediately with rc 0 without running its script. CREATE_NO_WINDOW gives it a hidden console instead.
+DETACHED_CREATIONFLAGS = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+
+
 def launch_detached(cmd: list[str], *, cwd: Path, log_path: Path) -> Any:
     """Start ``cmd`` detached (Windows: own process group, no console), output appended to ``log_path``."""
-    flags = (0x00000200 | 0x00000008) if sys.platform == "win32" else 0  # CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+    flags = DETACHED_CREATIONFLAGS if sys.platform == "win32" else 0
     with log_path.open("a", encoding="utf-8", errors="replace") as fh:
         return subprocess.Popen(cmd, cwd=str(cwd), creationflags=flags, stdout=fh, stderr=subprocess.STDOUT)
 

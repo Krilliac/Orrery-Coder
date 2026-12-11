@@ -500,3 +500,27 @@ def test_the_trainer_check_retries_a_failed_process_query(world, fakes, monkeypa
 
     monkeypatch.setattr(har, "list_processes", procs)
     assert har.main(["--run-dir", str(run), "--dry-run", "--dry-run-out-root", str(run / "dry")]) == har.EXIT_OK
+
+
+def test_detached_creationflags_use_no_window_not_detached_process():
+    assert har.DETACHED_CREATIONFLAGS == har.CREATE_NEW_PROCESS_GROUP | har.CREATE_NO_WINDOW
+    assert har.DETACHED_CREATIONFLAGS & 0x08000000
+    assert not har.DETACHED_CREATIONFLAGS & 0x00000008  # DETACHED_PROCESS makes powershell.exe exit rc 0 unrun
+
+
+def test_launch_detached_passes_the_flags_on_win32(monkeypatch, tmp_path):
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(har.sys, "platform", "win32")
+    monkeypatch.setattr(har.subprocess, "Popen", lambda cmd, **kw: seen.update(kw) or "proc")
+    assert har.launch_detached(["x"], cwd=tmp_path, log_path=tmp_path / "l.log") == "proc"
+    assert seen["creationflags"] & 0x08000000 and not seen["creationflags"] & 0x00000008
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console-host launch behaviour")
+def test_launch_detached_really_runs_a_powershell_script(tmp_path):
+    ps1 = tmp_path / "marker.ps1"
+    ps1.write_text("Write-Output 'MARKER_LINE_OK'\n", encoding="utf-8")
+    log = tmp_path / "out.log"
+    proc = har.launch_detached(["powershell.exe", "-NoProfile", "-File", str(ps1)], cwd=tmp_path, log_path=log)
+    assert proc.wait(timeout=60) == 0
+    assert "MARKER_LINE_OK" in log.read_text(encoding="utf-8", errors="replace")
