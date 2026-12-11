@@ -775,9 +775,12 @@ motion → Low* keeps it moving at about 12 frames per second while idle, and ke
 and resume when it is focused. The choice is stored in the browser (`localStorage`,
 `orrery.neuralMap.ambientMotion`). Motion that ends by itself still finishes in an unfocused window,
 at the low rate. Using the pointer or keyboard on the page counts as focus for 1.5 s, so a wheel-zoom
-on an unfocused window is smooth.
+on an unfocused window is smooth. Typing in a text field (the prompt box) and turning the wheel over a
+panel do not count and draw nothing: neither changes the scene.
 
-*Auto-Orbit* is **off when the page opens**: it draws every frame for as long as it is on. The live
+*Auto-Orbit* is **off by default**: it draws every frame for as long as it is on. Turning it on or off
+with the button is remembered in the browser (`localStorage`, `orrery.neuralMap.autoOrbit`); reduced
+motion and the automation hook switch it off without changing what is remembered. The live
 orb in the top bar changes size once for each answered `/api/live` poll (every 2.5 s) and holds still
 when the link is lost.
 `prefers-reduced-motion` still means no motion: no ambient motion (also with *Low*), no easing, no
@@ -785,8 +788,19 @@ orbit.
 
 *Auto* quality measures the frame rate only over a full second of consecutive display-rate frames
 while the page is in use. Idle gaps, low-rate frames and single frames are not read as a slow GPU and
-do not lower the resolution. The readout shows `N fps` for such a second, `≤12 fps` at the low rate,
-and `idle` otherwise.
+do not lower the resolution.
+
+The *Render Quality* readout is `state · resolution × · neuron density %`, rewritten after every
+frame. The states:
+
+| Readout | Meaning |
+|---|---|
+| `N fps` | the last full second of consecutive display-rate frames, kept until the next one or until drawing stops |
+| `— fps` | drawing at the display rate, no full second measured yet (also the text before the first frame) |
+| `≤12 fps` | the low rate: *Ambient motion* is *Low*, or motion that ends by itself is finishing in an unfocused window |
+| `waiting for focus` | *Morph* playback or *Auto-Orbit* is on, the window is not focused and *Ambient motion* is *Off*: no frames until the window is focused (the *Pause* and *Auto-Orbit: ON* buttons keep their state) |
+| `idle` | nothing is moving: no frames |
+| `paused` | the tab is hidden |
 
 For add-on code: `requestRender()` (also `host.requestRender` for `overlays.mjs` and `prompt_mode.js`)
 must follow every change to what the scene shows; a change without it is not drawn until the next

@@ -979,11 +979,12 @@ function loadLoop(opts = {}) {
     const emph = { dirty: false };
     let camTween = null, glide = null, pendingHover = null, currentDpr = 1;
     const setTextIfChanged = (el, s) => { if (el.textContent !== s) el.textContent = s; };
-    function adaptQuality(fps) { env.adapt.push(fps); }
+    function adaptQuality(fps) { env.adapt.push(fps); if (env.adaptThrows) throw new Error('adaptQuality failed'); }
     function drawFrame(dt) { env.draws.push(dt); if (env.onDraw) env.onDraw(); }
   `;
   const epilogue = `
-    ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbient, AMBIENT_FPS,
+    ;globalThis.__t = { loop, state, controls, emph, perf, requestRender, setAmbient, AMBIENT_FPS, sceneInputEvent,
+      setDpr: (d) => { currentDpr = d; requestRender(); },
       set: (k, v) => { if (k === 'camTween') camTween = v; else if (k === 'glide') glide = v; else pendingHover = v; } };
   `;
   vm.runInNewContext(prelude + setup + frame + epilogue, ctx, { filename: 'orrery-map-loop.js' });
@@ -1009,7 +1010,7 @@ function loadLoop(opts = {}) {
       tm.fn();
       return tm.ms;
     },
-    fire(target, type) { for (const fn of (target === 'window' ? env.winListeners : env.docListeners)[type] || []) fn({}); },
+    fire(target, type, ev = {}) { for (const fn of (target === 'window' ? env.winListeners : env.docListeners)[type] || []) fn(ev); },
     idle: () => env.rafs.size === 0 && env.timers.size === 0,
   };
   return api;
@@ -1032,6 +1033,7 @@ test('render loop: animate() never schedules itself unconditionally', () => {
   const body = m.slice(m.indexOf('function animate() {'), m.indexOf('\n}\n', m.indexOf('function animate() {')));
   assert.doesNotMatch(body, /requestAnimationFrame/);
   assert.match(body, /finally \{\s*loop\.inFrame = false;\s*scheduleNext\(\);/);
+  assert.match(body, /loop\.inFrame = true;[^\n]*\n\s*loop\.again = false;\n(?:\s*\/\/[^\n]*\n)*\s*try \{/, 'nothing between inFrame = true and the try');
   // every requestAnimationFrame(animate) in the page: requestRender, the AMBIENT_FPS tick, and scheduleNext's 'run'
   assert.equal((m.match(/requestAnimationFrame\(animate\)/g) || []).length, 3);
   assert.match(m, /if \(next === 'run'\) loop\.raf = requestAnimationFrame\(animate\);/);
@@ -1078,7 +1080,7 @@ test('render loop: Morph playback and Auto-Orbit run while attended; unfocused t
     L.fire('window', 'blur');
     L.frame();
     assert.ok(L.idle(), 'Ambient motion Off: an unfocused window draws nothing, even with playback running');
-    assert.match(L.env.readout.textContent, /^idle/);
+    assert.match(L.env.readout.textContent, /^waiting for focus/);
     // new data still draws its one frame, and does not restart the motion
     L.t.requestRender();
     L.frame();
@@ -1246,14 +1248,14 @@ test('render loop: every scene-changing entry point of the page asks for a frame
   assert.match(m, /controls\.addEventListener\('start', \(\) => \{[^}]*\}\s*requestRender\(\);\s*\}\);/);
   assert.match(m, /controls\.addEventListener\('change', requestRender\);/);
   assert.match(m, /controls\.addEventListener\('end', requestRender\);/);
-  assert.match(m, /window\.toggleAutoOrbit = \(\) => \{[\s\S]{0,200}?requestRender\(\);\n\};/);
+  assert.match(m, /window\.toggleAutoOrbit = \(\) => \{[\s\S]{0,600}?requestRender\(\);\n\};/);
   assert.match(m, /getElementById\('rng-alpha'\)\.oninput = \(e\) => \{[\s\S]{0,300}?requestRender\(\);\n\};/);
   assert.match(m, /window\.addEventListener\('resize', \(\) => \{[\s\S]{0,300}?requestRender\(\);/);
   assert.match(m, /const onRM = \(e\) => \{[\s\S]{0,400}?requestRender\(\);/);
   assert.match(m, /addEventListener\('webglcontextrestored', requestRender\)/);
   assert.match(m, /addEventListener\('pointermove', \(e\) => \{\s*pointerInside = true;\s*noteAttention\(\);/);
   assert.match(m, /for \(const type of \['pointerdown', 'pointerup', 'wheel', 'keydown', 'input', 'change', 'click'\]\) \{\s*document\.addEventListener\(type, noteAttention,/);
-  assert.match(m, /const noteAttention = \(\) => \{[^\n]*requestRender\(\); \};/);
+  assert.match(m, /const noteAttention = \(e\) => \{\s*if \(!sceneInputEvent\(e\)\) return;\s*loop\.attendUntil = performance\.now\(\) \+ ATTEND_MS;\s*requestRender\(\);\s*\};/);
   // the setters that go through applyTimelinePosition
   for (const name of ['setScrub', 'setLens', 'refreshStateDependent', 'syncLayerRange']) {
     assert.match(fnBody(m, name), /applyTimelinePosition\(/, name);
@@ -1285,7 +1287,12 @@ test('render loop: visibility, blur and focus handlers; auto-orbit is opt-in', (
   assert.match(m, /document\.addEventListener\('visibilitychange', \(\) => \{\s*if \(document\.hidden\) \{[\s\S]{0,300}?cancelAnimationFrame\(loop\.raf\)[\s\S]{0,200}?clearTimeout\(loop\.timer\)[\s\S]{0,300}?\} else \{\s*requestRender\(\);/);
   assert.match(m, /window\.addEventListener\('blur', \(\) => \{[\s\S]{0,200}?loop\.focused = false;/);
   assert.match(m, /window\.addEventListener\('focus', \(\) => \{ loop\.focused = true; requestRender\(\); \}\);/);
-  assert.match(m, /\n {2}autoOrbit: false,/);
+  // Auto-Orbit: off unless this browser's user turned it on; only the user's toggle is stored
+  assert.match(m, /const readAutoOrbit = \(\) => \{\s*try \{ return window\.localStorage\.getItem\(AUTO_ORBIT_KEY\) === 'on'; \} catch \(err\) \{ return false; \}/);
+  assert.match(m, /\n {2}autoOrbit: readAutoOrbit\(\),/);
+  assert.match(m, /if \(state\.reduceMotion\) state\.autoOrbit = false;/);
+  assert.match(m, /window\.toggleAutoOrbit = \(\) => \{\s*state\.autoOrbit = !state\.autoOrbit;[^\n]*\n[^\n]*\n\s*try \{ window\.localStorage\.setItem\(AUTO_ORBIT_KEY, state\.autoOrbit \? 'on' : 'off'\); \}/);
+  assert.equal((m.match(/AUTO_ORBIT_KEY/g) || []).length, 3, 'defined, read once, written once (never by camStop or reduced motion)');
   assert.match(html, /id="btn-orbit"[^>]*aria-pressed="false"[^>]*>⟳ Auto-Orbit: OFF</);
   assert.match(html, /<button class="amb-btn active" data-ambient="off" aria-pressed="true"/);
   assert.match(html, /<button class="amb-btn" data-ambient="low" aria-pressed="false"/);
@@ -1312,4 +1319,148 @@ test('idle page: no endless CSS animation keeps the compositor drawing', () => {
   const reduced = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'));
   assert.match(reduced, /animation: none !important; transition: none !important;/);
   assert.match(reduced, /\.brand-orb \{ transform: none !important; opacity: 1 !important; \}/);
+});
+
+test('render readout: never stale after hide and show, or after a quality or density change', () => {
+  // A: hide, then show, with nothing moving
+  let L = loadLoop();
+  L.t.requestRender(); L.frame();
+  assert.equal(L.env.readout.textContent, 'idle · 1.00× · 35%');
+  L.doc.hidden = true; L.fire('document', 'visibilitychange');
+  assert.equal(L.env.readout.textContent, 'paused · 1.00× · 35%');
+  L.doc.hidden = false; L.fire('document', 'visibilitychange');
+  L.frame();
+  assert.ok(L.idle());
+  assert.equal(L.env.readout.textContent, 'idle · 1.00× · 35%', 'a visible idle page must not keep saying paused');
+  // B: resolution and density change while idle
+  L.t.setDpr(2); L.t.state.density = 0.6;
+  L.frame();
+  assert.ok(L.idle());
+  assert.equal(L.env.readout.textContent, 'idle · 2.00× · 60%');
+  // ... and at the low rate, where the loop state does not change either
+  L = loadLoop({ stored: 'low' });
+  L.t.requestRender(); L.frame();
+  assert.equal(L.env.readout.textContent, `≤${L.t.AMBIENT_FPS} fps · 1.00× · 35%`);
+  L.timer(); L.frame();
+  L.t.state.density = 0.15;
+  L.timer(); L.frame();
+  assert.equal(L.env.readout.textContent, `≤${L.t.AMBIENT_FPS} fps · 1.00× · 15%`);
+});
+
+test('render readout: "— fps" until a second is measured, then the last measured fps while the run lasts', () => {
+  const L = loadLoop();
+  L.t.state.playing = true;
+  L.t.requestRender();
+  L.frame(); L.frame(20);
+  assert.equal(L.env.readout.textContent, '— fps · 1.00× · 35%');
+  for (let i = 0; i < 55; i++) L.frame(20);
+  assert.equal(L.env.readout.textContent, '50 fps · 1.00× · 35%');
+  // frames inside the next second keep the number (and pick up a resolution change at once)
+  L.t.setDpr(0.75);
+  for (let i = 0; i < 10; i++) { L.frame(20); assert.equal(L.env.readout.textContent, '50 fps · 0.75× · 35%'); }
+  for (let i = 0; i < 250; i++) L.frame(10);
+  assert.equal(L.env.readout.textContent, '100 fps · 0.75× · 35%');
+  // the number does not outlive the run
+  L.t.state.playing = false;
+  L.frame(10);
+  assert.equal(L.env.readout.textContent, 'idle · 0.75× · 35%');
+  L.t.state.playing = true;
+  L.t.requestRender(); L.frame(); L.frame(10);
+  assert.equal(L.env.readout.textContent, '— fps · 0.75× · 35%');
+});
+
+test('render readout: playback or Auto-Orbit paused by an unfocused window says "waiting for focus"', () => {
+  for (const start of [(L) => { L.t.state.playing = true; }, (L) => { L.t.controls.autoRotate = true; }]) {
+    const L = loadLoop();
+    start(L);
+    L.t.requestRender(); L.frame(); L.frame();
+    L.fire('window', 'blur');
+    L.frame();
+    assert.ok(L.idle());
+    assert.equal(L.env.readout.textContent, 'waiting for focus · 1.00× · 35%');
+    L.t.requestRender(); L.frame();                   // a data frame meanwhile does not change that
+    assert.equal(L.env.readout.textContent, 'waiting for focus · 1.00× · 35%');
+    L.fire('window', 'focus');
+    L.frame(); L.frame();
+    assert.match(L.env.readout.textContent, /^— fps/);
+    // with Low they keep going, so there is nothing to wait for
+    L.t.setAmbient('low');
+    L.fire('window', 'blur');
+    L.frame();
+    assert.match(L.env.readout.textContent, /^≤12 fps/);
+  }
+  // nothing running: an unfocused idle page is just idle, and a blur with no frame pending still updates the text
+  const L = loadLoop();
+  L.t.requestRender(); L.frame();
+  L.fire('window', 'blur');
+  assert.equal(L.env.readout.textContent, 'idle · 1.00× · 35%');
+  // a page opened in a background window with Auto-Orbit remembered as on
+  const B = loadLoop({ focused: false });
+  B.t.controls.autoRotate = true;
+  B.t.requestRender(); B.frame();
+  assert.ok(B.idle());
+  assert.equal(B.env.readout.textContent, 'waiting for focus · 1.00× · 35%');
+});
+
+test('render loop: a throw inside a frame does not freeze the page', () => {
+  // the quality step throws in the frame that completes a measured second
+  let L = loadLoop();
+  L.t.state.playing = true;
+  L.t.requestRender();
+  L.env.adaptThrows = true;
+  let threw = 0;
+  for (let i = 0; i < 80; i++) { try { L.frame(16.7); } catch (err) { threw++; assert.match(String(err), /adaptQuality failed/); } }
+  assert.equal(threw, 1);
+  assert.equal(L.t.loop.inFrame, false);
+  assert.equal(L.pendingRafs(), 1, 'the loop went on after the throw');
+  L.env.adaptThrows = false;
+  // a draw that throws while idle: the next request still gets its frame
+  L = loadLoop();
+  L.env.onDraw = () => { throw new Error('draw failed'); };
+  L.t.requestRender();
+  assert.throws(() => L.frame(), /draw failed/);
+  assert.equal(L.t.loop.inFrame, false);
+  L.env.onDraw = null;
+  L.t.requestRender();
+  assert.equal(L.pendingRafs(), 1);
+  L.frame();
+  assert.equal(L.env.draws.length, 2);
+  assert.ok(L.idle());
+});
+
+test('safety net: typing in a text field or scrolling a panel does not draw the 3-D scene', () => {
+  const L = loadLoop();
+  const el = (tagName, extra = {}) => ({ tagName, isContentEditable: false, closest: () => null, ...extra });
+  const canvas = el('CANVAS', { closest: (sel) => (sel === '#canvas-wrap' ? {} : null) });
+  const quiet = [
+    ['keydown', el('TEXTAREA')], ['input', el('TEXTAREA')], ['click', el('TEXTAREA')],
+    ['keydown', el('INPUT', { type: 'text' })], ['input', el('INPUT', { type: 'search' })], ['keydown', el('INPUT', {})],
+    ['keydown', el('DIV', { isContentEditable: true })],
+    ['wheel', el('DIV')], ['wheel', el('ASIDE', { closest: (sel) => (sel === '.dock-body' ? {} : null) })],
+  ];
+  for (const [type, target] of quiet) {
+    assert.equal(L.t.sceneInputEvent({ type, target }), false, `${type} on ${target.tagName}`);
+    L.fire('document', type, { type, target });
+    assert.ok(L.idle(), `${type} on ${target.tagName} must not ask for a frame`);
+    assert.equal(L.t.loop.attendUntil, 0);
+  }
+  const loud = [
+    ['wheel', canvas], ['pointerdown', canvas], ['click', el('BUTTON')], ['keydown', el('BODY')], ['keydown', el('BUTTON')],
+    ['input', el('INPUT', { type: 'range' })], ['change', el('INPUT', { type: 'checkbox' })], ['change', el('SELECT')],
+    ['pointerdown', el('DIV')],
+  ];
+  for (const [type, target] of loud) {
+    assert.equal(L.t.sceneInputEvent({ type, target }), true, `${type} on ${target.tagName}`);
+    L.fire('document', type, { type, target });
+    assert.equal(L.pendingRafs(), 1, `${type} on ${target.tagName} asks for a frame`);
+    L.frame();
+    assert.ok(L.idle());
+  }
+  // the canvas's own pointermove calls it with no event; an event without a usable target counts
+  assert.equal(L.t.sceneInputEvent(undefined), true);
+  assert.equal(L.t.sceneInputEvent({ type: 'click', target: null }), true);
+  // the prompt box asks for its own frames when it changes the scene (its handlers go through these)
+  const dir = path.dirname(INDEX);
+  const pm = fs.readFileSync(path.join(dir, 'prompt_mode.js'), 'utf8');
+  assert.match(pm, /const requestRender = \(\) => \{ if \(host\.requestRender\) host\.requestRender\(\); \};/);
 });

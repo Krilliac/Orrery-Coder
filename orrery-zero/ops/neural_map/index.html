@@ -1441,6 +1441,11 @@ const lin = (r, g, b) => _lin.setRGB(Math.min(1, r), Math.min(1, g), Math.min(1,
 // Application state
 // =========================================================================
 const reduceMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+// Auto-Orbit is off unless this browser's user turned it on (toggleAutoOrbit stores the choice).
+const AUTO_ORBIT_KEY = 'orrery.neuralMap.autoOrbit';
+const readAutoOrbit = () => {
+  try { return window.localStorage.getItem(AUTO_ORBIT_KEY) === 'on'; } catch (err) { return false; }
+};
 const state = {
   index: [],            // snapshot index metadata
   cacheJson: new Map(), // id -> full json
@@ -1462,7 +1467,7 @@ const state = {
   lMax: 19,
   neuronAlpha: 1.0,
   density: 0.35,
-  autoOrbit: false,     // off until the user turns it on: while on, every frame is drawn (see "Render on demand")
+  autoOrbit: readAutoOrbit(),   // off until the user turns it on: while on, every frame is drawn (see "Render on demand")
   selected: null,      // null | { kind: 'Q'|'KV'|'LAYER', layer, head? }
   hover: null,          // null | { layer, kv? }  (transient focus from pointer / charts)
   live: null,
@@ -1513,7 +1518,7 @@ const loop = {
   focused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
   attendUntil: 0,       // performance.now() until which pointer / keyboard use counts as attention
   ambient: readAmbient(),   // 'off' | 'low'
-  shown: null,          // loop state last written to the fps readout
+  fps: null,            // last measured display-rate second, null while there is none (the readout's "N fps")
 };
 function requestRender() {
   if (loop.inFrame) { loop.again = true; return; }
@@ -1543,9 +1548,25 @@ function renderAmbientBtns() {
 }
 document.querySelectorAll('.amb-btn').forEach((b) => { b.onclick = () => setAmbient(b.dataset.ambient); });
 renderAmbientBtns();
-// Pointer or keyboard use anywhere on the page: attention, and one frame. Also the safety net for a control whose
-// handler changes the scene without calling requestRender() itself.
-const noteAttention = () => { loop.attendUntil = performance.now() + ATTEND_MS; requestRender(); };
+// Pointer or keyboard use on the page: attention, and one frame. Also the safety net for a control whose handler
+// changes the scene without calling requestRender() itself. Events that cannot change the scene by themselves are
+// left out, so typing in the prompt box or scrolling a dock does not draw the 3-D scene once per key or wheel
+// notch: anything in a text field (a handler there that does change the scene asks for its own frame), and a
+// wheel anywhere but over the canvas.
+const TEXT_ENTRY_INPUT = /^(?:text|search|url|tel|email|password|number|date|datetime-local|month|week|time)$/i;
+function sceneInputEvent(e) {
+  const t = e && e.target;
+  if (!t || typeof t.tagName !== 'string') return true;
+  const tag = t.tagName.toUpperCase();
+  if (tag === 'TEXTAREA' || t.isContentEditable === true || (tag === 'INPUT' && TEXT_ENTRY_INPUT.test(t.type || 'text'))) return false;
+  if (e.type === 'wheel') return typeof t.closest === 'function' && !!t.closest('#canvas-wrap');
+  return true;
+}
+const noteAttention = (e) => {
+  if (!sceneInputEvent(e)) return;
+  loop.attendUntil = performance.now() + ATTEND_MS;
+  requestRender();
+};
 for (const type of ['pointerdown', 'pointerup', 'wheel', 'keydown', 'input', 'change', 'click']) {
   document.addEventListener(type, noteAttention, { capture: true, passive: true });
 }
@@ -1556,7 +1577,8 @@ document.addEventListener('visibilitychange', () => {
     if (loop.timer) { clearTimeout(loop.timer); loop.timer = 0; }
     loop.live = false;
     loop.sched = '';
-    renderLoopReadout(null);
+    loop.fps = null;
+    renderLoopReadout();
   } else {
     requestRender();
   }
@@ -1565,6 +1587,7 @@ window.addEventListener('blur', () => {
   // the frame that is pending (if any) is drawn; scheduleNext() then applies the idle policy
   loop.focused = false;
   loop.attendUntil = 0;
+  if (!loop.raf) renderLoopReadout();        // nothing pending: say now that playback / orbit wait for focus
 });
 window.addEventListener('focus', () => { loop.focused = true; requestRender(); });
 window.addEventListener('pageshow', requestRender);
@@ -4912,6 +4935,8 @@ window.setCamPreset = (name) => {
 };
 window.toggleAutoOrbit = () => {
   state.autoOrbit = !state.autoOrbit;
+  // only the user's own toggle is remembered: reduced motion and the automation hook switch it off without storing
+  try { window.localStorage.setItem(AUTO_ORBIT_KEY, state.autoOrbit ? 'on' : 'off'); } catch (err) { /* private mode: lasts for this page load */ }
   if (!camTween) controls.autoRotate = state.autoOrbit;
   renderOrbitBtn();
   requestRender();
@@ -5026,20 +5051,23 @@ function animate() {
   const dt = Math.min(measured ? 0.05 : 0.2, rawDt);
   loop.inFrame = true;                             // from here on requestRender() only sets loop.again
   loop.again = false;
-  if (measured) {
-    perf.frames++;
-    perf.acc += rawDt;
-    if (rawDt > 0.25) perf.skip = true;            // the main thread stalled: not a GPU signal
-    if (perf.acc >= 1.0) {
-      const fps = perf.frames / perf.acc;
-      renderLoopReadout(fps);
-      if (!perf.skip && state.quality === 'auto' && loopAttended() && state.index.length) adaptQuality(fps);
+  // Everything after inFrame = true is inside the try: a throw anywhere in a frame (the readout, the quality
+  // step, a draw) must not leave inFrame set, which would turn every later requestRender() into a no-op.
+  try {
+    if (measured) {
+      perf.frames++;
+      perf.acc += rawDt;
+      if (rawDt > 0.25) perf.skip = true;            // the main thread stalled: not a GPU signal
+      if (perf.acc >= 1.0) {
+        const fps = perf.frames / perf.acc;
+        const usable = !perf.skip;
+        perf.frames = 0; perf.acc = 0; perf.skip = false;
+        loop.fps = fps;
+        if (usable && state.quality === 'auto' && loopAttended() && state.index.length) adaptQuality(fps);
+      }
+    } else {
       perf.frames = 0; perf.acc = 0; perf.skip = false;
     }
-  } else {
-    perf.frames = 0; perf.acc = 0; perf.skip = false;
-  }
-  try {
     drawFrame(dt);
   } finally {
     loop.inFrame = false;
@@ -5064,17 +5092,28 @@ function scheduleNext() {
   }
   loop.live = next !== '';
   loop.sched = next;
+  if (next !== 'run') loop.fps = null;             // a measured second belongs to the run it was measured in
   if (next === 'run') loop.raf = requestAnimationFrame(animate);
   else if (next === 'slow') loop.timer = setTimeout(slowTick, 1000 / AMBIENT_FPS);
-  if (loop.shown !== next) renderLoopReadout(null);
+  // written after every frame (setTextIfChanged makes that free): resolution and density change without the
+  // loop state changing, and "paused" has to go when the tab is shown again
+  try { renderLoopReadout(); } catch (err) { console.warn('[neural-map] the render readout could not be written', err); }
 }
-// "58 fps" only for a measured second at the display rate; otherwise what the loop is doing.
-function renderLoopReadout(fps) {
-  const head = document.hidden ? 'paused'
-    : loop.sched === 'run' ? (fps === null ? '— fps' : `${fps.toFixed(0)} fps`)
-    : loop.sched === 'slow' ? `≤${AMBIENT_FPS} fps` : 'idle';
-  loop.shown = loop.sched;
-  setTextIfChanged(document.getElementById('fps-readout'), `${head} · ${currentDpr.toFixed(2)}× · ${Math.round(state.density * 100)}%`);
+// What the loop is doing, then resolution and neuron density. Every state it can show:
+//   "N fps"              the last full second of consecutive display-rate frames
+//   "— fps"              drawing at the display rate, no full second measured yet
+//   "≤12 fps"            the low rate (Ambient motion Low, or motion finishing in an unfocused window)
+//   "waiting for focus"  Morph playback or Auto-Orbit is on, the window is not attended and Ambient motion is Off
+//   "idle"               nothing is moving: no frames
+//   "paused"             the tab is hidden
+function loopStateText() {
+  if (document.hidden) return 'paused';
+  if (loop.sched === 'run') return loop.fps === null ? '— fps' : `${loop.fps.toFixed(0)} fps`;
+  if (loop.sched === 'slow') return `≤${AMBIENT_FPS} fps`;
+  return openEndedMotion() && !loopAttended() ? 'waiting for focus' : 'idle';
+}
+function renderLoopReadout() {
+  setTextIfChanged(document.getElementById('fps-readout'), `${loopStateText()} · ${currentDpr.toFixed(2)}× · ${Math.round(state.density * 100)}%`);
 }
 
 function drawFrame(dt) {
