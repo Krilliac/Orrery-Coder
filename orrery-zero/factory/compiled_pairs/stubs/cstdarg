@@ -1,0 +1,5 @@
+#ifndef _STUB_Cstdarg
+#define _STUB_Cstdarg
+#include <stdarg.h>
+namespace std {}
+#endif

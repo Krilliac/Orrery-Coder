@@ -1,0 +1,5 @@
+#ifndef _STUB_Climits
+#define _STUB_Climits
+#include <limits.h>
+namespace std {}
+#endif

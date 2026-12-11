@@ -543,6 +543,9 @@ def normalize_segments_to_chatml_v1(segs: Sequence[Segment]) -> list[Segment]:
 
 def row_to_segments(row: Mapping[str, Any]) -> list[Segment]:
     """Convert an instruct / chat / tool-dialogue JSONL row into canonical Orrery v1 ``Segment`` items."""
+    meta = row.get("meta")
+    if isinstance(meta, Mapping) and meta.get("source") == "compiled_pairs" and meta.get("split") != "train":
+        raise ValueError(f"compiled_pairs document with meta.split={meta.get('split')!r} refused (only 'train' may be sharded)")
     if "segments" in row and isinstance(row["segments"], list):
         segs_raw = [
             Segment(str(s.get("text", "")), s.get("special_id"), bool(s.get("supervised", True)))

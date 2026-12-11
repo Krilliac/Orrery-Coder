@@ -1,0 +1,5 @@
+#ifndef _STUB_Ctime
+#define _STUB_Ctime
+#include <time.h>
+namespace std {}
+#endif

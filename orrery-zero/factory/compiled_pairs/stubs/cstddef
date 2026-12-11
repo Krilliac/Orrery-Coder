@@ -1,0 +1,5 @@
+#ifndef _STUB_Cstddef
+#define _STUB_Cstddef
+#include <stddef.h>
+namespace std {}
+#endif

@@ -1,0 +1,5 @@
+#ifndef _STUB_Cassert
+#define _STUB_Cassert
+#include <assert.h>
+namespace std {}
+#endif

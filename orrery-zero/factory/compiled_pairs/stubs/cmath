@@ -1,0 +1,5 @@
+#ifndef _STUB_Cmath
+#define _STUB_Cmath
+#include <math.h>
+namespace std {}
+#endif

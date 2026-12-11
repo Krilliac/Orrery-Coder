@@ -1,0 +1,5 @@
+#ifndef _STUB_Cerrno
+#define _STUB_Cerrno
+#include <errno.h>
+namespace std {}
+#endif

@@ -1,0 +1,5 @@
+#ifndef _STUB_Cfloat
+#define _STUB_Cfloat
+#include <float.h>
+namespace std {}
+#endif
