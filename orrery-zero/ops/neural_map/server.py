@@ -62,6 +62,7 @@ EXPORTS_DIR: Path | None = None              # HF exports offered to prompt mode
 _PROMPT_ENGINE: Any = None
 _PROMPT_ENGINE_LOCK = threading.Lock()
 PROMPT_MAX_BODY = 262144
+DRAIN_MAX_BODY = 65536  # most request-body bytes read and discarded before a rejection response
 
 
 def overlay_dir() -> Path:
@@ -309,6 +310,28 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             return False
         return (parsed.hostname or "").lower() in ALLOWED_LOOPBACK_HOSTS
 
+    def _drain_body(self) -> None:
+        """Read and discard the request body (bounded) before answering without using it.
+
+        Closing a socket that still holds unread received data makes Windows send an RST, so the client sees
+        WSAECONNABORTED instead of the response. Past DRAIN_MAX_BODY (or with a bad Content-Length) the
+        connection is closed without reading more.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > DRAIN_MAX_BODY:
+            self.close_connection = True
+            length = DRAIN_MAX_BODY
+        try:
+            self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
+
     def _check_csrf(self) -> bool:
         if not self._check_loopback_host():
             return False
@@ -373,6 +396,7 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/prompt/"):
             engine = prompt_engine()
             if engine is None:
+                self._drain_body()
                 self._send_json({"available": False, "error": f"prompt mode is not available: {_PROMPT_IMPORT_ERROR}"}, 503)
                 return
             status, ctype, body = inference.handle_get(engine, path, self.path.partition("?")[2])
@@ -422,9 +446,12 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._check_csrf():
+            self._drain_body()
             self._send_json({"error": "forbidden (invalid host/origin/CSRF token)"}, 403)
             return
         path = self.path.split("?", 1)[0]
+        if not path.startswith("/api/prompt/"):
+            self._drain_body()
         if path == "/api/rescan":
             threading.Thread(target=maybe_sync_checkpoints, kwargs={"force": False}, daemon=True).start()
             self._send_json({"queued": True, "sync_state": dict(_SYNC_STATE)})
@@ -439,6 +466,7 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             except ValueError:
                 length = -1
             if length < 0 or length > PROMPT_MAX_BODY:
+                self._drain_body()
                 self._send_json({"error": f"body must be 0..{PROMPT_MAX_BODY} bytes with a Content-Length"}, 413)
                 return
             status, ctype, body = inference.handle_post(engine, path, self.rfile.read(length))
