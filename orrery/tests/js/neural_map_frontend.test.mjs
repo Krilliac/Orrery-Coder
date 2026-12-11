@@ -2370,6 +2370,11 @@ test('lost graphics context: scene textures are held as pixels, not as canvases'
   const ov = fs.readFileSync(path.join(path.dirname(INDEX), 'overlays.mjs'), 'utf8');
   assert.doesNotMatch(ov, /new THREE\.CanvasTexture\(/);
   assert.equal((ov.match(/host\.canvasTexture\(cv\)/g) || []).length, 2);
+  // prompt mode paints its logit-lens labels the same way, through the helper its host publishes
+  assert.match(m, /window\.__orreryPromptHost = \{[\s\S]{0,300}?\bcanvasTexture,/);
+  const pmSrc = fs.readFileSync(path.join(path.dirname(INDEX), 'prompt_mode.js'), 'utf8');
+  assert.doesNotMatch(pmSrc, /new THREE\.CanvasTexture\(/);
+  assert.equal((pmSrc.match(/host\.canvasTexture\(cv\)/g) || []).length, 1);
 });
 
 test('lost graphics context: the 2-D panels are drawn again, once per recovery', () => {
@@ -2388,6 +2393,7 @@ test('lost graphics context: the 2-D panels are drawn again, once per recovery',
     renderInspector: (snap) => log.push(`inspector:${snap}:${JSON.stringify(env.key())}`),
     curSnap: () => 'snap',
     overlayHost: { repaint: () => log.push('overlays') },
+    window: { __orreryPromptHost: { repaint: () => log.push('prompt') } },
     setTimeout: (fn, ms) => { timers.push({ fn, ms, live: true }); return timers.length; },
     clearTimeout: (id) => { if (id) timers[id - 1].live = false; },
   };
@@ -2402,16 +2408,24 @@ test('lost graphics context: the 2-D panels are drawn again, once per recovery',
   assert.equal(live.length, 1, 'one pending panel redraw');
   live[0].fn();
   // the inspector is rebuilt (its key is cleared first), so its charts are drawn on fresh canvases
-  assert.deepEqual(log.slice(5), ['timeline', 'inspector:snap:""', 'overlays']);
+  assert.deepEqual(log.slice(5), ['timeline', 'inspector:snap:""', 'overlays', 'prompt']);
   // no loop: the redraw schedules nothing
   assert.equal(timers.length, 5);
   // a tab shown again: the panels only (the render loop's own handler asks for the frame)
   made.queuePanelRepaint();
-  assert.equal(log.length, 8);
+  assert.equal(log.length, 9);
   assert.equal(timers.length, 6);
   assert.equal(timers[5].live, true);
   timers[5].fn();
-  assert.deepEqual(log.slice(8), ['timeline', 'inspector:snap:""', 'overlays']);
+  assert.deepEqual(log.slice(9), ['timeline', 'inspector:snap:""', 'overlays', 'prompt']);
+  // prompt mode hands over its redraw the same way; until it boots the hook is null and is not called
+  env.window.__orreryPromptHost.repaint = null;
+  made.queuePanelRepaint();
+  timers[6].fn();
+  assert.deepEqual(log.slice(13), ['timeline', 'inspector:snap:""', 'overlays']);
+  assert.match(m, /window\.__orreryPromptHost = \{[\s\S]{0,500}?\brepaint: null,/);
+  const pmSrc = fs.readFileSync(path.join(path.dirname(INDEX), 'prompt_mode.js'), 'utf8');
+  assert.match(pmSrc, /host\.repaint = \(\) => \{ if \(pm\.on && pm\.meta && pm\.lens === 'attn'\) renderDetail\(\); \};/);
   // overlays.mjs hands over its panel redraw; until it loads the hook is a no-op
   assert.match(m, /const overlayHost = window\.__orreryOverlayHost = \{[\s\S]{0,600}?\brepaint: \(\) => \{\},/);
   const ov = fs.readFileSync(path.join(path.dirname(INDEX), 'overlays.mjs'), 'utf8');

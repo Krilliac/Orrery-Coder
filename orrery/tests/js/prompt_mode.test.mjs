@@ -36,6 +36,13 @@ function halfBuffer(values) {
   return buf;
 }
 
+// A lost graphics context empties a canvas that a texture uses as its source, and three.js would upload it again
+// blank. The page's canvasTexture() (published on the host) holds the painted pixels instead.
+test('no texture of prompt mode keeps a canvas as its source', () => {
+  assert.doesNotMatch(source, /new THREE\.CanvasTexture\(/);
+  assert.match(source, /const tex = host\.canvasTexture\(cv\);/);
+});
+
 test('importing the module outside the page does nothing (no window, no boot)', () => {
   assert.equal(typeof globalThis.window, 'undefined');
   assert.equal(typeof P.decodeHalf, 'function');

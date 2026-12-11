@@ -156,6 +156,8 @@ const host = {
   consts: { NUM_LAYERS: L, INTERMEDIATE: I, NUM_Q: H, NUM_KV: KV, MLP_R_MIN: 14.5, MLP_R_MAX: 27, LAYER_Y0: -20, LAYER_DY: 2.85, TWIST: 0.045, Q_RADIUS: 10.4 },
   redraw: () => { log.redraw++; qBase.fill(-1); if (host.headColorHook) host.headColorHook(qBase, kvBase); },
   headColorHook: null,
+  canvasTexture: (cv) => { log.textures = (log.textures || 0) + 1; return { image: cv, dispose() {} }; },      // the page's pixel-held texture
+  repaint: null,
   requestRender: () => { log.renders++; },      // the page draws on demand: prompt mode asks for each frame
   onFrame: null,
   timeline: {
@@ -652,7 +654,7 @@ test('after a run the two read-once paragraphs fold to a summary line; a warning
   pp.open();
   await flush();
   const folds = [byId('pm-limits-fold'), byId('pm-mask-fold')];
-  assert.deepEqual(body.querySelectorAll('details').map((d) => d.id), ['pm-sampling', 'pm-limits-fold', 'pm-mask-fold', 'pm-output', 'pm-out-about']);
+  assert.deepEqual(body.querySelectorAll('details').map((d) => d.id), ['pm-sampling', 'pm-limits-fold', 'pm-cmp', 'pm-cmp-ckfold', 'pm-mask-fold', 'pm-output', 'pm-out-about']);
   assert.equal(folds[0].open, false, 'server limits are folded once a run is shown');
   assert.equal(folds[1].open, false);
   assert.match(folds[1].textContent, /^Mask: intra-document, 1 document · checked/);

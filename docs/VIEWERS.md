@@ -778,6 +778,155 @@ For scripted captures the page exposes `window.__orreryPrompt` (`open`, `close`,
 `setGen({max_new_tokens, temperature, top_p, seed, rate})`, `setOutputOpen(bool)`, `playOutput(rate)` (a promise: true when it
 reached the last output token), `stopPlay`, `state`).
 
+#### Compare checkpoints
+
+**Compare checkpoints** (the button beside **Run**) answers one question: with the prompt pinned and
+"correct" defined, at which saved checkpoint does the model first get it right? It runs the same prompt
+on every HF export, oldest first (`global_tokens`; an export without a token count goes last), and
+shows pass or fail per checkpoint in a table and on the training timeline. All of it lives in the panel
+fold of the same name; the weights of the comparison are never drawn in 3-D until you click a result.
+
+Two scoring modes:
+
+- **Next-token probe** (teacher-forced; nothing is generated). The prefix is the prompt box and the
+  target is the text that should come next, typed into *Target*; when the target is more than one
+  token, its **first** token is scored and the row says so in a visible note. Or select a token of a run in the strip and
+  press **Use selected token**: the tokens before it are the prefix, sent as the same token ids to every
+  checkpoint, and that token is the target (this also works for a generated token). Per checkpoint the
+  server records the target's rank and probability in the model's final output, the strongest competitor
+  (the most likely other token), the five most likely tokens, and the target's rank and probability in
+  the logit lens of every residual stream. **Pass: no token is more likely than the target in the final
+  output** (rank 1). An exact tie for first place passes by that rule and is shown as such: the row reads
+  "rank 1 (tied)" with a note giving the number of tokens at exactly the same probability (`ties`).
+  *Leads from* is the first stream where the target ranks first, and "kept from L*n*" the stream from
+  which it stays first to the output. A stream whose lens is not finite (NaN or inf) gets no rank and is
+  never a lead (a NaN compares false with everything and would otherwise read as rank 1); the cell says
+  where the lens could not be read ("lens not finite at L3").
+
+A prompt longer than the 512-token window is **not cut** for a comparison, in either mode. `/run` cuts a
+long prompt and says so; here the cut would remove the *end* of the prompt, so the probe would rate the
+target after a different token and a generated answer would continue different text. The checkpoint gets
+no verdict and its row shows the reason (the count depends on each checkpoint's tokenizer).
+- **Generated answer.** Every checkpoint continues the prompt **greedy** (temperature 0, no sampling,
+  the same `generate` as a run) for at most the chosen number of tokens (default 32, cap 64), and the
+  answer is scored as text by one rule: *exact match* after trimming whitespace at both ends; *contains
+  any of* a list of accepted strings (one per line, case-sensitive, at most 16); or a *wildcard
+  pattern* found anywhere in the answer (below).
+
+**Generated code is never executed.** Scoring by running the answer against tests is not supported:
+there is no sandbox on this machine, and running model output as Python without one is unsafe. The form
+says so, the status route reports `limits.compare.code_execution: false`, and no rule name exists for it.
+
+**The wildcard rule.** A pattern of at most 200 characters in which `*` matches any run of characters
+(including none, and including line breaks), `?` matches exactly one character, and every other
+character matches itself, case-sensitively. There is nothing else: no escapes, classes, groups, anchors
+or repeats, so `( ) + [ ] \\ . ^ $` are ordinary characters, and a literal `*` or `?` cannot be asked
+for (`?` matches one, as it matches any character). The pattern passes when it matches **anywhere in the
+answer**: it is not anchored to the start or the end, as if it were written `*pattern*`, and the form
+says so. `return a ? b` passes on `  return a + b⏎`; `def *(*):` passes on any answer with such a line;
+`*` alone passes on every answer, the empty one included. The result's `matched` is the stretch that
+matched: the match that ends first, and of those the shortest.
+
+It is matched by a loop in `inference.py` (`wildcard_search`) that tracks which pattern positions are
+reachable after each character: at most two passes over the answer, O(answer length × pattern length)
+in the worst case, no backtracking and nothing compiled. 100 stars against 2,000 characters take about
+a millisecond. An answer over 65,536 characters (64 tokens never come near it) gets no verdict.
+
+**Regular expressions are not offered.** Compiling a pattern from a request can take unbounded time and
+memory before any matching timeout applies (nested groups with `+` cost gigabytes in the compiler), and
+this server shares a PC with a training run; two rounds of rules on the pattern text did not close that.
+`inference.py` imports no regular-expression module, a test checks it, and `rule: "regex"` is a 400 that
+names the wildcard rule.
+
+**One model at a time.** The comparison runs on one worker thread that holds the same lock as a normal
+run for its whole length, so the two never overlap: a run during a comparison, or a comparison during a
+run, is answered 409, and **Run** is disabled while a comparison is in flight. The server drops the
+model in memory before it reads the next checkpoint, so two are never held (a test counts live models
+before every load). The last checkpoint stays in memory under the usual 5-minute idle rule. A
+checkpoint that cannot be loaded (not enough free RAM, an unsupported architecture) or scored gets an
+error row with the reason and the comparison goes on. **Cancel** stops before the next checkpoint, and
+between two generated tokens; a model load or forward pass in progress finishes first, and finished
+results are kept.
+
+**Cache.** Finished results are kept in memory per (checkpoint weight file: name, size and mtime;
+precision; scoring spec), 256 entries. The same comparison again is answered in the reply to the
+request itself, with no model loaded and even while a normal run holds the lock; a comparison that
+adds a checkpoint measures only the new one. Errors and cancelled checkpoints are not cached, and the
+cache does not survive a server restart.
+
+**Reading the result.**
+
+- The table has one row per checkpoint: name, training tokens, ● PASS / ✕ FAIL / ○ no verdict, the
+  target's rank and probability with the strongest competitor (or the generated text, under a column
+  headed *Answer (greedy)*), and where the target takes the lead. Everything needed to read a row is
+  text in the row: a note when the target ties for first place, when a typed target is scored on its
+  first token only, or when the lens and the output disagree on the rank; the whole error text of a
+  checkpoint without a verdict; and a small line with how a generated answer ended (token count, stop
+  reason, the matched text) and the timings (total, load, forward or generate, "from the cache"). The
+  tooltip of the detail cell only adds precision (token ids, unrounded probabilities, the uncut answer).
+- The timeline gets one marker per compared checkpoint at its training-token position: a green disc for
+  a pass, a red cross for a fail, a hollow grey ring for a checkpoint without a verdict (waiting,
+  cancelled, error). Shape and colour both carry the state.
+- The summary names the **first observed pass** and the fail before it: "First observed pass between
+  2.22B and 2.90B tokens (fails at …, passes at …)". On the timeline the first observed pass is ringed
+  and joined to that fail by a dotted line. It is never called "learned at": a comparison sees the
+  saved checkpoints and nothing between them, and the summary ends with "Resolution is limited to the
+  saved checkpoints". A checkpoint without a verdict inside the bracket is named: the first pass may
+  be earlier.
+- **Later regressions stay visible**: a fail after the first observed pass is tagged *regression* in
+  the table, ringed in red on the timeline and listed in the summary.
+- Under the table the fail before the first observed pass and that pass are set side by side as text:
+  the two greedy answers, or the two top-5 lists with the target marked.
+- **Clicking a checkpoint name** runs that checkpoint in normal prompt mode with the pinned prompt: a
+  probe runs the prefix alone, selects the token whose output predicts the target and switches to the
+  logit lens; a generated answer is generated again greedy with the same cap and its first output token
+  is selected. When the probed token was itself generated by another checkpoint, the run shows the
+  prompt only and the status line says so.
+
+Following a comparison draws no 3-D frame: the page reads the status route once a second and changes
+text and table rows, and the markers are handed to the 2-D timeline canvas only when a checkpoint
+finishes. A read with nothing new touches no table row and not the text pair, so keyboard focus and
+scroll positions stay where they are; a row that did change is replaced alone and keeps the focus if it
+had it.
+
+The progress is two lines. `#pm-cmp-progress` is a polite live region (`role="status"`, never changed,
+errors included): it is written only when a checkpoint finishes or the state changes (started, cancel
+asked for, done, cancelled, failed, an error message), so a screen reader announces those and nothing
+else. `#pm-cmp-tick` below it holds what moves every second (the current checkpoint and phase, the
+generated-token counter, the elapsed seconds) and is not a live region.
+
+When the server stops answering in the middle of a job, the page waits longer before each next read
+(2, 4, 8, 16 s), and after 5 unanswered reads in a row (about 30 s) it stops following the job, says so,
+keeps the results it has, and enables **Run** and **Start comparison** again; **Check again** reads the
+job once more and resumes following it if it is still running. The job itself is not touched: the server
+still refuses a run with 409 while it is on. Exit takes the markers off the timeline and stops the reads (the job goes on on the server);
+opening prompt mode again reads the job the server holds, also after a page reload.
+
+**Cost.** Each checkpoint that is not cached costs a model load. From the numbers measured on the live
+1B server (load 7.1 s, generation 16 tokens/s, a traced pass 0.4 s, 4 threads, bf16), a five-checkpoint
+comparison is **estimated, not measured**, at about 38 s for a probe (5 × (7.1 + 0.4) s; the probe's
+forward pass is lighter than the traced pass used here), about 46 s for a generated answer at the
+default 32 tokens (5 × (7.1 + 2.0) s) and about 56 s at the cap of 64 (5 × (7.1 + 4.0) s). The first
+checkpoint costs no load when it is the one already in memory.
+
+| Route | Returns |
+|---|---|
+| `POST /api/prompt/compare` | Starts a comparison; with `X-Orrery-Token`. Body: `mode` (`"probe"` or `"generate"`), optional `checkpoints` (a list of export names; left out: all), and for a probe exactly one of `text` (the prefix) and `prefix_ids` (1 to 512 token ids) plus exactly one of `target` (text, at most 512 characters) and `target_id`; for a generated answer `text`, `rule` (`"exact"`, `"contains"`, `"wildcard"`) with `expected`, `accept` (1 to 16 strings) or `pattern` (a wildcard pattern of at most 200 characters; `"regex"` is refused with 400), and optional `max_new_tokens` (1 to 64, default 32). `source_text` and `source_pos` are optional notes for a `prefix_ids` probe (the prompt text and position it came from); they are echoed and not scored. A field of the other mode, or `temperature` / `top_p` / `seed`, is a 400: comparisons are greedy. Everything is validated before any lock is taken. Answers **202** with the job (below). 400 bad body or field, 403 no token, 404 unknown checkpoint or no export, 409 a run or comparison in progress, 413 prompt too large |
+| `GET /api/prompt/compare/status` | `{schema: "orrery-prompt-compare-v1", job}`; `job` is null before the first comparison, else `{job_id, state: "running" \| "done" \| "cancelled" \| "error", utc, spec, rule_text, precision, total, finished, cached, cancel_requested, current: {index, name, phase: "load" \| "tokenize" \| "probe" \| "generate" \| "score", generated, max_new_tokens} \| null, error, elapsed_s, results}`. `results` is in training order, one per checkpoint: `{name, snapshot_id, global_tokens, step, val_loss, state: "pending" \| "running" \| "done" \| "error" \| "skipped", cached, pass: true \| false \| null, error, timing: {load_s, tokenize_s, forward_s, lens_s \| generate_s, tokens_per_s, score_s; total_s, threads, device, precision}}` plus `probe: {prompt_tokens, prompt_tokens_full, truncated, target: {id, text, n_tokens, first_token_only}, rank (0 = first), p, ties (other tokens at exactly the target's probability), competitor: {id, text, p}, top: [{id, text, p, target}] × 5, streams: [{stream, after_layer, finite, rank, p, top_id, top_text, top_p}] × 21 (rank, p and top are null when `finite` is false), first_lead_stream, stable_lead_stream, nonfinite_streams, lens_matches_output (null when the last stream is not finite)}` or `generated: {prompt_tokens, prompt_tokens_full, truncated, text, n_tokens, stop_reason, stop_token_included, decoding: "greedy", decode, decode_reason, matched}`. `truncated` is always false (a prompt over the window is an error of that checkpoint). Results appear as each checkpoint finishes |
+| `POST /api/prompt/compare/cancel` | Asks the running comparison to stop (with `X-Orrery-Token`; no body). Returns the job; a no-op when none is running |
+
+`GET /api/prompt/status` also carries `compare: {job_id, state}` (null before the first comparison) and
+`limits.compare` (the caps above, `max_wildcard_chars`, `regex: false`, `code_execution: false`); while a comparison runs,
+`busy` is true and `progress.phase` is `"compare"`. For scripted captures `window.__orreryPrompt.compare`
+has `open`, `setForm({mode, target, rule, answer, max_new_tokens})`, `setSubset(names | null)`,
+`useSelected`, `start`, `cancel`, `poll`, `openResult(name)` and `state`.
+
+**Lost graphics context.** The logit-lens labels are textures made with the page's `canvasTexture`
+(pixels, not a live canvas), so they come back intact when the browser's GPU process restarts. The one
+2-D canvas of prompt mode, the attention matrix, is drawn again once per recovery through
+`__orreryPromptHost.repaint`, which the page calls from the same `repaintPanels` as its own panels; the
+comparison markers return with the timeline. The rest of the panel is DOM text.
+
 ### 2.11 Training-signal overlays
 
 `overlays.py` (server side) and `overlays.mjs` (page side) add signals that are not in a snapshot's weight
@@ -1320,4 +1469,9 @@ the cloud relay's separate config, the logged FP8 switch, the sidecar redo rule,
 `test_neural_map_prompt_mode.py` traces a 3-layer random model (shapes, last logit-lens row = the model's
 logits, activations and attention against a manual forward, the document mask), drives the engine's
 limits (token cap, one run at a time, low RAM, idle unload), starts the real HTTP handler on a loopback
-port, and runs `node --test orrery/tests/js/prompt_mode.test.mjs`. None of them uses the network.
+port, and runs `node --test` on `prompt_mode.test.mjs`, `prompt_mode_page.test.mjs` and
+`prompt_mode_compare.test.mjs`. For Compare checkpoints it writes five tiny random checkpoints (three
+seeds, one rigged to pass, one without a receipt) and checks the probe against `trace` and the logit
+lens, ties and non-finite lens streams, the training order, that no model is alive when the next is
+loaded, each scoring rule, the wildcard matcher (its semantics, an independent oracle on random cases, worst-case time, and that no regular-expression module is imported or called), the 400s with the run lock held, per-checkpoint errors, cancel, the cache, and the
+lock against a normal run. No test loads a real checkpoint. None of them uses the network.
