@@ -24,6 +24,8 @@ Match ratings used below:
 | loose | a shared word or a shared idea, little else |
 | none | no counterpart in Orrery |
 
+No comparison in this document is rated close; the rating is listed so the scale is complete.
+
 Related documents: [GLOSSARY.md](GLOSSARY.md) (terms) · [VIEWERS.md](VIEWERS.md) (the tools named below) ·
 [EVALUATION.md](EVALUATION.md) (benchmarks).
 
@@ -34,7 +36,7 @@ Related documents: [GLOSSARY.md](GLOSSARY.md) (terms) · [VIEWERS.md](VIEWERS.md
 The Neural Cathedral draws the 5,632 hidden units ("neurons") of every layer, 112,640 in all. A hidden unit
 is defined by row *j* of the gate matrix, row *j* of the up matrix and column *j* of the down matrix
 ([ARCHITECTURE.md §3.7](ARCHITECTURE.md#37-swiglu-mlp-intermediate-size-5632)). The picture below pairs its
-parts with the parts of a neuron. Ratings, from the first pairing down: synapses to weights partial (a neuron's dendrites add nonlinear processing of their own), cell body to dot product partial, axon to down column partial, and threshold to SiLU loose.
+parts with the parts of a neuron. Ratings, from the first pairing down: synapses to weights partial (a synapse's sign is fixed by its cell and its strength also changes over milliseconds; a weight has neither property), cell body to dot product partial (dendrites add nonlinear processing of their own), axon to down column partial, and threshold to SiLU loose.
 
 ```mermaid
 flowchart LR
