@@ -33,6 +33,9 @@ from typing import Any
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import http_drain  # noqa: E402
 from hf_cloud_bridge import HFCloudBridge, scrub_secrets  # noqa: E402
 
 OPS_ROOT = Path(__file__).resolve().parent.parent
@@ -1252,26 +1255,39 @@ def make_handler(state: CommandCenterState):
             self.end_headers()
             self.wfile.write(body)
 
+        def _drain_body(self) -> None:
+            http_drain.drain_request_body(self)
+
         def _check_post_security(self) -> bool:
             host = (self.headers.get("Host") or "").split(":")[0].lower()
             if host not in ("127.0.0.1", "localhost"):
+                self._drain_body()
                 self._send_json({"ok": False, "error": "Forbidden host"}, HTTPStatus.FORBIDDEN)
                 return False
             origin = self.headers.get("Origin")
             if origin:
                 parsed = urllib.parse.urlparse(origin)
                 if parsed.hostname not in ("127.0.0.1", "localhost"):
+                    self._drain_body()
                     self._send_json({"ok": False, "error": "Forbidden origin"}, HTTPStatus.FORBIDDEN)
                     return False
             tok = self.headers.get("X-Orrery-Token") or ""
             if not secrets.compare_digest(tok, state.csrf_token):
+                self._drain_body()
                 self._send_json({"ok": False, "error": "Invalid CSRF token"}, HTTPStatus.FORBIDDEN)
                 return False
             return True
 
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > 1_000_000:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self.close_connection = True  # malformed length: treat as no body, as an empty POST
+                return {}
+            if length <= 0:
+                return {}
+            if length > 1_000_000:
+                self.close_connection = True  # oversize: reject without waiting on the body
                 return {}
             raw = self.rfile.read(length)
             try:

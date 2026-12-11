@@ -183,7 +183,6 @@ def test_neural_map_server_csrf_and_loopback_guards(tmp_path: Path, monkeypatch:
     th.start()
     try:
         # GET /api/rescan must be rejected with 405
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)  # fresh socket: server may close after a rejection
         conn.request("GET", "/api/rescan")
         r = conn.getresponse()
@@ -231,6 +230,70 @@ def test_neural_map_server_csrf_and_loopback_guards(tmp_path: Path, monkeypatch:
         assert r.status == 200
         assert body["queued"] is True
         conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_neural_map_rejection_drains_unread_post_body_without_reset(tmp_path: Path) -> None:
+    """A rejected POST carrying an unread body must get a clean 403, never a Windows RST (WSAECONNABORTED)."""
+    nm_dir = str(OPS_ROOT / "neural_map")
+    if nm_dir not in sys.path:
+        sys.path.insert(0, nm_dir)
+    nm_srv = _load_module("ops_neural_map_server_drain", OPS_ROOT / "neural_map" / "server.py")
+    nm_srv.configure_paths(tmp_path)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), nm_srv.NeuralMapHandler)
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        payload = b"x" * (32 * 1024)
+        for _ in range(50):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("POST", "/api/rescan", body=payload)
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 403
+            finally:
+                conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_neural_map_rejections_never_wait_for_a_declared_but_unsent_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client that declares a Content-Length and sends nothing must still get the 403 / 404 / 413 promptly."""
+    import socket
+    import time
+
+    nm_dir = str(OPS_ROOT / "neural_map")
+    if nm_dir not in sys.path:
+        sys.path.insert(0, nm_dir)
+    nm_srv = _load_module("ops_neural_map_server_nobody", OPS_ROOT / "neural_map" / "server.py")
+    nm_srv.configure_paths(tmp_path)
+    monkeypatch.setattr(nm_srv, "prompt_engine", lambda: object())
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), nm_srv.NeuralMapHandler)
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    tok = nm_srv.CSRF_TOKEN
+    cases = (
+        ("/api/rescan", "", 100, 403),  # no token
+        ("/api/nope", f"X-Orrery-Token: {tok}\r\n", 100, 404),
+        ("/api/prompt/generate", f"X-Orrery-Token: {tok}\r\n", nm_srv.PROMPT_MAX_BODY + 1, 413),
+    )
+    try:
+        for route, extra, declared, want in cases:
+            req = f"POST {route} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}Content-Length: {declared}\r\n\r\n".encode("ascii")
+            with socket.create_connection(("127.0.0.1", port), timeout=8) as s:
+                s.sendall(req)
+                t0 = time.monotonic()
+                first = s.recv(4096)
+                assert time.monotonic() - t0 < 6.0, route
+                assert f" {want} ".encode("ascii") in first.split(b"\r\n", 1)[0], (route, first[:80])
     finally:
         httpd.shutdown()
         httpd.server_close()

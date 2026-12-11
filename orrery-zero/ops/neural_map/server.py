@@ -30,7 +30,11 @@ APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+_OPS_DIR = Path(__file__).resolve().parent.parent
+if str(_OPS_DIR) not in sys.path:
+    sys.path.insert(0, str(_OPS_DIR))
 import extractor
+import http_drain
 import overlays
 
 try:  # prompt mode is optional: a deployment without inference.py keeps every other route
@@ -309,6 +313,9 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             return False
         return (parsed.hostname or "").lower() in ALLOWED_LOOPBACK_HOSTS
 
+    def _drain_body(self) -> None:
+        http_drain.drain_request_body(self)
+
     def _check_csrf(self) -> bool:
         if not self._check_loopback_host():
             return False
@@ -422,9 +429,12 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._check_csrf():
+            self._drain_body()
             self._send_json({"error": "forbidden (invalid host/origin/CSRF token)"}, 403)
             return
         path = self.path.split("?", 1)[0]
+        if not path.startswith("/api/prompt/"):
+            self._drain_body()
         if path == "/api/rescan":
             threading.Thread(target=maybe_sync_checkpoints, kwargs={"force": False}, daemon=True).start()
             self._send_json({"queued": True, "sync_state": dict(_SYNC_STATE)})
@@ -432,6 +442,7 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/prompt/"):
             engine = prompt_engine()
             if engine is None:
+                self._drain_body()
                 self._send_json({"available": False, "error": f"prompt mode is not available: {_PROMPT_IMPORT_ERROR}"}, 503)
                 return
             try:
@@ -439,6 +450,7 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             except ValueError:
                 length = -1
             if length < 0 or length > PROMPT_MAX_BODY:
+                self.close_connection = True  # refuse from Content-Length alone, never wait on the body
                 self._send_json({"error": f"body must be 0..{PROMPT_MAX_BODY} bytes with a Content-Length"}, 413)
                 return
             status, ctype, body = inference.handle_post(engine, path, self.rfile.read(length))
