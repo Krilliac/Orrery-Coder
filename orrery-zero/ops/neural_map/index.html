@@ -2255,7 +2255,41 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.12;
 wrap.appendChild(renderer.domElement);
-renderer.domElement.addEventListener('webglcontextrestored', requestRender);
+// A lost graphics context (the browser's GPU process restarting, a driver reset, a GPU under heavy load) comes back
+// empty. three.js uploads the scene again from the arrays it holds; the page has to redraw what three.js does not
+// hold: the 2-D panel canvases, which the browser clears and nothing else would repaint on an on-demand page.
+// One scene frame and one panel redraw per recovery, however many canvases report it.
+let panelRepaintTimer = 0;
+function repaintPanels() {
+  drawTimeline();
+  inspectorKey = '';
+  renderInspector(curSnap());
+  overlayHost.repaint();
+}
+function queuePanelRepaint() {
+  clearTimeout(panelRepaintTimer);
+  panelRepaintTimer = setTimeout(repaintPanels, 120);
+}
+function repaintAfterContextLoss() {
+  requestRender();
+  queuePanelRepaint();
+}
+renderer.domElement.addEventListener('webglcontextrestored', repaintAfterContextLoss);
+// a 2-D canvas reports its own recovery; the event does not bubble, so it is caught on the way down
+document.addEventListener('contextrestored', repaintAfterContextLoss, true);
+// a tab that is shown again: the panels once more, for whatever the browser dropped while it was hidden (the scene
+// frame is the render loop's own visibilitychange handler)
+document.addEventListener('visibilitychange', () => { if (!document.hidden) queuePanelRepaint(); });
+
+// A texture painted with the 2-D canvas API, held as pixels (ImageData) and not as the canvas. A canvas that is
+// only ever drawn to lives on the GPU and is emptied with a lost context, and three.js would then upload it again
+// blank: transparent labels and glow dots, and a see-through background (see below). Pixels survive, so the
+// texture three.js restores is the one that was painted. Paint the canvas first; a later change needs a new texture.
+function canvasTexture(cv) {
+  const tex = new THREE.Texture(cv.getContext('2d').getImageData(0, 0, cv.width, cv.height));
+  tex.needsUpdate = true;
+  return tex;
+}
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0x03060f, FOG_DENSITY);
@@ -2271,7 +2305,7 @@ scene.fog = new THREE.FogExp2(0x03060f, FOG_DENSITY);
   grad.addColorStop(1.0, '#02030a');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 512, 512);
-  const bgTex = new THREE.CanvasTexture(cv);
+  const bgTex = canvasTexture(cv);
   bgTex.colorSpace = THREE.SRGBColorSpace;
   scene.background = bgTex;
 }
@@ -2325,9 +2359,7 @@ function makeGlowTexture(inner) {
   grad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 128, 128);
-  const tex = new THREE.CanvasTexture(cv);
-  tex.needsUpdate = true;
-  return tex;
+  return canvasTexture(cv);
 }
 const dotTex = makeGlowTexture(0.32);
 const bloomTex = makeGlowTexture(0.12);
@@ -2367,7 +2399,7 @@ function makeLabel(text, opts = {}) {
   ctx.shadowBlur = plate ? 0 : 10;
   ctx.fillStyle = color;
   ctx.fillText(text, padX, cv.height / 2 + 2);
-  const tex = new THREE.CanvasTexture(cv);
+  const tex = canvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
   const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, sizeAttenuation: false }));
   sp.scale.set(height * cv.width / cv.height, height, 1);
@@ -3219,7 +3251,7 @@ function makeMaskPlateTexture() {
   ctx.fillStyle = '#8496b8';
   ctx.font = "15px 'Cascadia Code', Consolas, monospace";
   ctx.fillText('attention mask · structural', 160, 342);
-  const tex = new THREE.CanvasTexture(cv);
+  const tex = canvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
@@ -4296,12 +4328,13 @@ const pct = (v, d = 1) => `${(v * 100).toFixed(d)}%`;     // internal numbers on
 // Lens legend (same palette stops as the shaders)
 // =========================================================================
 // Host object for overlays.mjs (under-trained tokens, RoPE spectrum, optimizer lens, training-signal panels).
-// The three hooks are no-ops until that module loads; the page works without it.
+// The hooks are no-ops until that module loads; the page works without it.
 const overlayHost = window.__orreryOverlayHost = {
   headColor: (kind, layer, head, rgb) => { rgb[0] = 0.30; rgb[1] = 0.33; rgb[2] = 0.42; },
   pick: () => null,
   bandTooltip: () => false,
   toggleSignals: () => {},
+  repaint: () => {},      // set by overlays.mjs: draws its open panel again (repaintPanels)
   escape: () => false,
   resetOverlayRetries: () => {},
 };
@@ -7022,7 +7055,7 @@ initSnapshots().catch((err) => {
 requestRender();
 Object.assign(overlayHost, {
   THREE, scene, camera, renderer, state, LENSES, PALETTES, neuronGeo, neuronUniforms, ropeMesh, ropeGroup, embedGroup,
-  dotTex, SCENE_SPHERE, shared, curSnap, liveTokens, setLens, showTooltip, hideTooltip, escapeHtml, fmtNum, samplePalette,
+  dotTex, canvasTexture, SCENE_SPHERE, shared, curSnap, liveTokens, setLens, showTooltip, hideTooltip, escapeHtml, fmtNum, samplePalette,
   updateLensLegend: () => { legendKey = ''; updateLensLegend(); }, redraw: () => applyTimelinePosition(state.scrubT, true),
   requestRender,
   // A label on a leader line that steps aside instead of covering another label (settleLabels). sprite.position is
