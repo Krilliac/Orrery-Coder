@@ -104,8 +104,8 @@ Illustration only (not a decision), and it shows a conflict. Assume fresh code a
 once, which sets the budget at about 23 B tokens (7 / 0.30). With replay at 0.20, the four other families would share
 0.50 in their existing proportions: `opencode_instruct` 0.19, `tool_chat_test` 0.12, `repo_4k_fim` 0.10,
 `math_prose_anneal` 0.09. At 23 B tokens, `repo_4k_fim` at 0.10 would be read about 13 times (2.3 B / 0.18 B), against rule 4
-("a few times"). Keeping the small families near three reads would mean absolute token counts, not these proportions, and
-a budget about four times the runbook's USD 100 (section 10). Whether to cap the small families, shrink the budget or accept
+("a few times"). The about 23 B budget this implies is about four times the runbook's USD 100 (section 10). Keeping the
+small families near three reads would mean capping them in absolute tokens rather than keeping these proportions. Whether to cap the small families, shrink the budget or accept
 repeats is an **open decision** until the gate reports the real fresh token count.
 
 ### 3.4 Why replay is kept in the range 0.15 to 0.32
@@ -145,7 +145,7 @@ ids 10 to 12 are the tokens the Neural Cathedral flags as never seen
 family would need FIM too if the model is to complete code in the middle of recent repositories; whether it
 gets a runtime rate is part of setting its weights.
 
-**Decay shape.** The prepared launch uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
+**Decay shape.** The prepared launch (the runbook step D dry-run script, kept in the run directory, not in this repository) uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
 
 ## 5. Checkpoint weight averaging
 
@@ -237,7 +237,7 @@ once.
   the probe; a stand-in was used and the gate refuses to publish quietly with it.
 * **Official docs source** (`official_docs_fresh`) refuses to run until its pins are set.
 * **The averaging tool** is on a branch and not merged.
-* **Decay length.** The prepared launch uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
+* **Decay length.** The prepared launch (the runbook step D dry-run script, kept in the run directory, not in this repository) uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
 * **Fresh code late in the decay.** One run has one fixed mix (`family_mix.py` refuses a changed mix on resume). Either give fresh code a large fixed share of the decay run, or run a second, weights-only resume (`--resume` + `--resume-global-tokens`, which loses optimizer and loader state). Open.
 * **Small-family repeats** versus budget (section 3.3 illustration). Open.
 * Whether the fresh family gets a runtime FIM rate is not settled.
