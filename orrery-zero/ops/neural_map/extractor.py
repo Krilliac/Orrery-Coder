@@ -1,7 +1,7 @@
 """CPU-only real-weight neural anatomy & circuit telemetry extractor for Orrery 1B.
 
 Reads Orrery 1B checkpoints (both unfused HF `model.safetensors` exports and fused
-live `state.step*.pt` checkpoints via low-RAM `mmap`) with ZERO GPU VRAM usage
+live `state.step*.pt` checkpoints via `checkpoint_io.open_state`) with ZERO GPU VRAM usage
 (`CUDA_VISIBLE_DEVICES=-1`) and extracts:
   - All 112,640 real SwiGLU MLP neurons (20 layers x 5,632): composite L2 energy,
     gate/up cosine specialization, shared semantic angle, and exact inter-checkpoint
@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,11 @@ os.environ.setdefault("MKL_NUM_THREADS", "4")
 import numpy as np
 import torch
 from safetensors import safe_open
+
+APP_DIR = Path(__file__).resolve().parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+from checkpoint_io import open_state
 
 torch.set_num_threads(4)
 
@@ -74,13 +80,19 @@ CODE_KEYWORDS = {
 
 
 class CheckpointReader:
-    """Unified low-RAM reader for unfused safetensors and fused mmap .pt states."""
+    """CPU reader owned by its calling thread and context.
+
+    Bounded reads return independent data after the context closes. Windows training states read one
+    tensor at a time without mapping the whole optimizer archive.
+    """
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.kind = "safetensors" if path.suffix == ".safetensors" else "pt"
         self._sf = None
         self._ckpt = None
+        self._state_ctx = None
+        self._materialize = None
         self._msd: dict[str, torch.Tensor] | None = None
         self.meta: dict[str, Any] = {}
 
@@ -88,24 +100,36 @@ class CheckpointReader:
         if self.kind == "safetensors":
             self._sf = safe_open(str(self.path), framework="pt", device="cpu")
         else:
-            self._ckpt = torch.load(str(self.path), map_location="cpu", mmap=True, weights_only=True)
-            raw_sd = self._ckpt.get("model_state_dict") or self._ckpt.get("model") or {}
-            self._msd = {
-                k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
-                for k, v in raw_sd.items()
-            }
-            self.meta = {
-                "step": self._ckpt.get("step"),
-                "tokens_seen": self._ckpt.get("tokens_seen"),
-                "extra": self._ckpt.get("extra") or {},
-            }
+            self._state_ctx = open_state(self.path)
+            try:
+                self._ckpt, self._materialize = self._state_ctx.__enter__()
+                raw_sd = self._ckpt.get("model_state_dict") or self._ckpt.get("model") or {}
+                self._msd = {
+                    k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                    for k, v in raw_sd.items()
+                }
+                self.meta = {
+                    "step": self._ckpt.get("step"),
+                    "tokens_seen": self._ckpt.get("tokens_seen"),
+                    "extra": self._ckpt.get("extra") or {},
+                }
+            except BaseException:
+                self.__exit__(*sys.exc_info())
+                raise
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        state_ctx, self._state_ctx = self._state_ctx, None
         self._sf = None
         self._msd = None
         self._ckpt = None
-        gc.collect()
+        self.meta = {}
+        self._materialize = None
+        try:
+            if state_ctx is not None:
+                state_ctx.__exit__(exc_type, exc, tb)
+        finally:
+            gc.collect()
 
     def keys(self) -> set[str]:
         if self.kind == "safetensors":
@@ -118,8 +142,8 @@ class CheckpointReader:
         if self.kind == "safetensors":
             assert self._sf is not None
             return self._sf.get_tensor(key).float()
-        assert self._msd is not None
-        return self._msd[key].detach().float()
+        assert self._msd is not None and self._materialize is not None
+        return self._materialize(self._msd[key]).detach().float()
 
     def get_layer_qkv(self, layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ks = self.keys()

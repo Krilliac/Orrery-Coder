@@ -13,6 +13,7 @@ checkpoint, a real run directory or the live viewer. CPU only.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import json
@@ -618,7 +619,7 @@ def test_sync_overlays_and_routes(ov, tmp_path: Path, stepped, monkeypatch):
     run, tok, hist_path = _tiny_run(ov, tmp_path, stepped)
     state_path = tmp_path / "training_state.pt"
     before = hashlib.sha256(state_path.read_bytes()).hexdigest()
-    monkeypatch.setattr(ov, "optimizer_overlay", (lambda real: lambda ck, arch=None: real(ck, ARCH))(ov.optimizer_overlay))
+    monkeypatch.setattr(ov, "optimizer_overlay", functools.partial(ov.optimizer_overlay, arch=ARCH))
     logs: list[str] = []
     res = ov.sync_overlays(run, tok_dir=tok, histogram_path=hist_path, log=logs.append,
                            train_states=[("pt_step_0000003", state_path)])
@@ -706,7 +707,7 @@ def test_sync_overlays_refuses_a_state_that_does_not_match(ov, tmp_path: Path, s
     doc = json.loads(snap_json.read_text(encoding="utf-8"))
     doc["layers"][0]["value_lam"] += 0.25
     snap_json.write_text(json.dumps(doc), encoding="utf-8")
-    monkeypatch.setattr(ov, "optimizer_overlay", (lambda real: lambda ck, arch=None: real(ck, ARCH))(ov.optimizer_overlay))
+    monkeypatch.setattr(ov, "optimizer_overlay", functools.partial(ov.optimizer_overlay, arch=ARCH))
     ov.sync_overlays(run, tok_dir=tok, histogram_path=hist_path, log=lambda *_: None,
                      train_states=[("pt_step_0000003", tmp_path / "training_state.pt")])
     out = json.loads((run / "neural_map" / "overlays" / "pt_step_0000003.json").read_text(encoding="utf-8"))
@@ -933,10 +934,16 @@ def test_sync_redoes_a_sidecar_when_an_input_arrives_and_loads_nothing_otherwise
     monkeypatch.setattr(extractor, "discover_sources", lambda _run: [{"id": "pt_step_0000003", "path": str(weights), "tag": "state.step3"}])
     # the base's token selection is built for the 1B vocabulary; this table has 96 rows
     monkeypatch.setattr(extractor, "select_embedding_tokens", lambda _tok: [{"id": i} for i in range(24, 96)])
-    monkeypatch.setattr(ov, "optimizer_overlay", (lambda real: lambda ck, arch=None: real(ck, ARCH))(ov.optimizer_overlay))
+    monkeypatch.setattr(ov, "optimizer_overlay", functools.partial(ov.optimizer_overlay, arch=ARCH))
     loads: list[str] = []
     real_load = torch.load
-    monkeypatch.setattr(torch, "load", lambda path, *a, **k: (loads.append(str(path)), real_load(path, *a, **k))[1])
+
+    def track_load(path, *args, **kwargs):
+        # The Windows reader passes the same open file object for metadata and tensor reads.
+        loads.append(str(path if isinstance(path, (str, Path)) else path.name))
+        return real_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", track_load)
     state_path = tmp_path / "training_state.pt"
     side = run / "neural_map" / "overlays" / "pt_step_0000003.json"
     quiet = dict(tok_dir=tok, log=lambda *_: None)

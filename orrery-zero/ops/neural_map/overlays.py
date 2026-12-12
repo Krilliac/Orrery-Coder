@@ -16,8 +16,8 @@ Run-level data (schedule, RoPE spectrum, FP8 scaling facts, benchmark receipts) 
 
 Ownership / threading: every function is a pure function of its arguments except ``sync_overlays`` (writes the
 sidecars, atomically, one file at a time) and the small mtime-keyed cache used by ``handle_get`` (guarded by a
-lock; the HTTP server is threaded). A training state is opened with ``mmap=True, weights_only=True`` and its
-tensors are reduced one at a time; two states are never open together.
+lock; the HTTP server is threaded). A training state uses the bounded reader on Windows and memory mapping
+elsewhere. Each requested tensor is reduced before the next is read; two states are never open together.
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 os.environ.setdefault("HIP_VISIBLE_DEVICES", "-1")
@@ -42,6 +42,22 @@ import numpy as np
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
+from checkpoint_io import open_state
+
+
+def _identity(value: Any) -> Any:
+    return value
+
+
+def _plain_value(value: Any, materialize: Callable[[Any], Any]) -> Any:
+    """Own scalar metadata values before the read context closes; no shared or retained state."""
+    if hasattr(value, "shape") and hasattr(value, "numel"):
+        value = materialize(value)
+        return value.item() if value.numel() == 1 else value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_plain_value(v, materialize) for v in value]
+    return value
+
 
 OVERLAY_SCHEMA = "orrery-neural-map-overlay-v1"
 RUN_OVERLAY_SCHEMA = "orrery-neural-map-run-overlay-v1"
@@ -430,7 +446,8 @@ def _stats(arr: np.ndarray) -> dict[str, Any]:
     return {"min": _sig(a.min()), "p05": _sig(q[0]), "median": _sig(q[1]), "p95": _sig(q[2]), "max": _sig(a.max())}
 
 
-def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) -> tuple[dict[str, Any], np.ndarray | None]:
+def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None, *,
+                      materialize: Callable[[Any], Any] = _identity) -> tuple[dict[str, Any], np.ndarray | None]:
     """Summarise the optimizer state of one training state: ``(summary, per-neuron float16 array or None)``.
 
     Muon-handled tensors store ``momentum_buffer`` (same shape as the weight) and, with NorMuon, ``normuon_v``
@@ -473,14 +490,14 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
         rec: dict[str, Any] = {"name": item["name"], "layer": layer, "role": role, "kind": item["kind"],
                                "shape": item["shape"]}
         if item["kind"] == "muon":
-            mom = entry["momentum_buffer"].detach().to(torch.float32)
+            mom = materialize(entry["momentum_buffer"]).detach().to(torch.float32)
             norm = float(torch.linalg.vector_norm(mom))
             rec["momentum_norm"] = _sig(norm)
             rec["momentum_rms"] = _sig(norm / math.sqrt(max(1, mom.numel())))
             del mom
             v_t = entry.get("normuon_v")
             if v_t is not None:
-                v = v_t.detach().to(torch.float32).reshape(-1).numpy().astype(np.float64)
+                v = materialize(v_t).detach().to(torch.float32).reshape(-1).numpy().astype(np.float64)
                 sizes = _split_sizes(role, v.shape[0], arch)
                 mult = normuon_row_gain(v, sizes)
                 rec["normuon_v"] = _stats(v)
@@ -502,10 +519,10 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
                         lay["k_gain"] = [_r(x, 4) for x in np.nanmean(mult[sizes[0]:sizes[0] + sizes[1]].reshape(nkv, hd), axis=1)]
                         lay["v_gain"] = [_r(x, 4) for x in np.nanmean(mult[sizes[0] + sizes[1]:].reshape(nkv, hd), axis=1)]
         else:
-            m1 = entry["exp_avg"].detach().to(torch.float32)
+            m1 = materialize(entry["exp_avg"]).detach().to(torch.float32)
             rec["exp_avg_norm"] = _sig(float(torch.linalg.vector_norm(m1)))
             del m1
-            v2 = entry["exp_avg_sq"].detach().to(torch.float32)
+            v2 = materialize(entry["exp_avg_sq"]).detach().to(torch.float32)
             rec["exp_avg_sq"] = {
                 "mean": _sig(float(v2.mean())), "max": _sig(float(v2.max())),
                 "rms_grad": _sig(math.sqrt(max(0.0, float(v2.mean())))),
@@ -513,7 +530,7 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
             }
             step = entry.get("step")
             if step is not None:
-                rec["adam_step"] = int(step)
+                rec["adam_step"] = int(_plain_value(step, materialize))
             if role == "embed_tokens" and v2.ndim == 2:
                 zero_rows = torch.nonzero(v2.sum(dim=1) == 0).reshape(-1)
                 embed_zero_count = int(zero_rows.numel())
@@ -535,14 +552,15 @@ def optimizer_overlay(ckpt: dict[str, Any], arch: dict[str, int] | None = None) 
     all_geo = np.sqrt(neuron[:, :, 0].astype(np.float64) * neuron[:, :, 1].astype(np.float64)) if have_neuron else None
     groups = []
     for g in opt_sd.get("param_groups") or []:
-        groups.append({k: (list(v) if isinstance(v, tuple) else v) for k, v in g.items()
+        groups.append({k: _plain_value(v, materialize) for k, v in g.items()
                        if k in ("use_muon", "lr", "muon_lr", "weight_decay", "momentum", "nesterov", "ns_steps", "betas", "eps")}
                       | {"params": len(g.get("params") or [])})
     summary: dict[str, Any] = {
         "status": "ok",
         "kind": "measured",
-        "optimizer_options": {k: (v if isinstance(v, (bool, int, float, str)) or v is None else str(v)) for k, v in options.items()},
-        "normuon": bool(options.get("normuon")),
+        "optimizer_options": {k: (_plain_value(v, materialize) if isinstance(v, (bool, int, float, str)) or v is None
+                                 or hasattr(v, "shape") else str(v)) for k, v in options.items()},
+        "normuon": bool(_plain_value(options.get("normuon"), materialize)),
         "param_groups": groups,
         "state_step": ckpt.get("step"),
         "state_tokens_seen": ckpt.get("tokens_seen"),
@@ -1079,20 +1097,21 @@ def _atomic_write(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def state_consistency(ckpt: dict[str, Any], snap_doc: dict[str, Any]) -> dict[str, Any]:
+def state_consistency(ckpt: dict[str, Any], snap_doc: dict[str, Any], *,
+                      materialize: Callable[[Any], Any] = _identity) -> dict[str, Any]:
     """Largest gap between a training state's norm gains / value lambdas and the snapshot's recorded ones."""
     model_sd = {_clean_key(k): v for k, v in (ckpt.get("model_state_dict") or {}).items()}
     diffs: list[float] = []
     gs = snap_doc.get("global_stats") or {}
     if "model.norm.weight" in model_sd and gs.get("final_norm_mean") is not None:
-        diffs.append(abs(float(model_sd["model.norm.weight"].float().mean()) - float(gs["final_norm_mean"])))
+        diffs.append(abs(float(materialize(model_sd["model.norm.weight"]).float().mean()) - float(gs["final_norm_mean"])))
     for lay in snap_doc.get("layers") or []:
         l = lay.get("layer")
         for key, field in ((f"model.trunk.{l}.attn_norm.weight", "attn_norm_mean"),
                            (f"model.trunk.{l}.ffn_norm.weight", "ffn_norm_mean"),
                            (f"model.trunk.{l}.mixer.value_lam", "value_lam")):
             if key in model_sd and lay.get(field) is not None:
-                diffs.append(abs(float(model_sd[key].float().mean()) - float(lay[field])))
+                diffs.append(abs(float(materialize(model_sd[key]).float().mean()) - float(lay[field])))
     if not diffs:
         return {"compared": 0, "max_abs_diff": None, "consistent": None}
     worst = max(diffs)
@@ -1210,9 +1229,9 @@ def sync_overlays(
             continue
         key = (str(path), st.st_mtime_ns, st.st_size, index_key, json.dumps(handoff, sort_keys=True))
         if key not in _STATE_MATCH:
-            ck = torch.load(str(path), map_location="cpu", mmap=True, weights_only=True)
-            _STATE_MATCH[key] = find_snapshots_for_state(ck, entries, handoff)
-            del ck
+            with open_state(path) as (ck, _materialize):
+                _STATE_MATCH[key] = find_snapshots_for_state(ck, entries, handoff)
+            del ck, _materialize
             gc.collect()
             if not _STATE_MATCH[key][0]:
                 log(f"[overlays] {path.name}: no snapshot matches this training state; skipped")
@@ -1334,16 +1353,15 @@ def sync_overlays(
             doc["fp8_state"] = _not_recorded("no training state for this snapshot")
             doc["state_run"] = _not_recorded("no training state for this snapshot")
         else:
-            ck = torch.load(str(state_path), map_location="cpu", mmap=True, weights_only=True)
-            try:
-                check = state_consistency(ck, snap_doc)
+            with open_state(state_path) as (ck, materialize):
+                check = state_consistency(ck, snap_doc, materialize=materialize)
                 if check["consistent"] is False:
                     doc["optimizer"] = {"status": "state_mismatch", "check": check,
                                         "reason": "the supplied training state's weights do not match this snapshot"}
                     doc["fp8_state"] = _not_recorded("the supplied training state does not match this snapshot")
                     doc["state_run"] = _not_recorded("the supplied training state does not match this snapshot")
                 else:
-                    summary, neuron = optimizer_overlay(ck)
+                    summary, neuron = optimizer_overlay(ck, materialize=materialize)
                     summary["state_file"] = Path(state_path).name
                     summary["matched_by"] = state_how
                     summary["weights_check"] = check
@@ -1357,9 +1375,8 @@ def sync_overlays(
                     facts["kind"] = "measured"
                     doc["fp8_state"] = facts
                     doc["state_run"] = state_run_facts(ck)
-            finally:
-                del ck
-                gc.collect()
+            del ck, materialize
+            gc.collect()
         doc["extract_wall_s"] = round(time.perf_counter() - t0, 2)
         _atomic_write(ov_dir / f"{sid}.json", json.dumps(doc, separators=(",", ":")).encode("utf-8"))
         written.append(sid)
