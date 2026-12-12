@@ -28,7 +28,7 @@ Stage 2 forks from the **pre-decay region of Stage 1 at about 12.75 B tokens** (
 Stage 2 replaces it.
 
 **The fork checkpoint is chosen by measurement (approved 2026-12-12).** Val bpb swings about 0.04 between evals with
-no settings change (for example 0.661 at step 28,750 and 0.703 at step 29,000 under the same conditions), so Stage 2
+no settings change (measured 2026-12-12 to come mostly from hex-escape resource files in the data, see [TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12); for example 0.661 at step 28,750 and 0.703 at step 29,000 under the same conditions), so Stage 2
 does not take whichever checkpoint happens to land at 12.75 B. Instead:
 
 1. Evaluate the last 3 to 4 saved checkpoints before 12.75 B on the quick benchmark suite and on per-language val, using
@@ -77,6 +77,18 @@ compiled-pairs farm is **waiting on Google Cloud CPU quota** (section 10). Weigh
 with the fresh code weights in 3.3, after their gates report real token counts. The five weights above are a
 **pre-gate draft**, and [TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed) points here for the
 working copy. Because assembly is language 26, the "25 languages" of `repo_4k_fim` count is the existing family only.
+
+### 3.1.1 Hex-escape resource blobs and the val set (planned)
+
+Measured 2026-12-12 ([TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12)): resource files
+that store binary data as `\xNN` escapes (pyrcc `*_rc.py` and similar, 100 k to 490 k tokens each) cause the Stage 1 val
+spikes. The gate run already in progress does not filter them, so the following is **planned** and applied when the
+Stage 2 mix is built:
+
+- **Filter:** drop or cap hex-escape resource blobs, measured by the `\x` token fraction of a document.
+- **Splitting:** consider splitting documents larger than one step across steps, so one file cannot fill a step.
+- **Stage 2 val set:** built so no single document exceeds a small share (for example 2 %) of val tokens, and with hex
+  blobs excluded.
 
 ### 3.2 The fresh code family
 
@@ -218,6 +230,10 @@ language's val bpb worse than the previous stage's gate by more than a tolerance
 Tolerances are to be fixed at the first gate. Prerequisite: the C# benchmark scores 0 on every checkpoint because of a
 toolchain fault, not the model; it is being fixed on branch `fix/csharp-bench-toolchain`. Summary:
 [TRAINING.md §11.1](TRAINING.md#111-stage-gates-approved-2026-12-12).
+
+**Clean val.** Fork selection and the gates use val bpb on a **clean** val (documents with more than 30 % `\x`-escape
+tokens excluded) as the regression measure, and still report the raw figure; `eval_val_by_lang.py` gains this
+(planned). Reason: [TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12).
 
 **Per-language val (approved 2026-12-12).** Val bpb is reported per language as well as overall, by
 `orrery/eval_val_by_lang.py`, an offline tool on the same branch. It is used for fork selection (section 2), for the

@@ -492,6 +492,27 @@ Each spike was followed by a lower value at the next evaluation. Trends should b
 over several evaluations, not from one point. Training
 loss is logged per step on different data in the two phases and is noisier still.
 
+#### 6.4.1 Why Stage 1 val swings (measured 2026-12-12)
+
+Most of the swing is explained by the data, not by merges or settings.
+
+- The Stage 1 val set (`val.bin`, about 2.0 M tokens, an unshuffled slice) is dominated by one PyQt resource file,
+  `icons_rc.py`, which stores PNG bytes as `\xNN` hex escapes. It is **21 % of val tokens and about 37 % of val bits**.
+- Val spikes come from similar hex-escape resource files (pyrcc `*_rc.py`, 100 k to 490 k tokens each) passing through
+  the training stream. One such file can fill most of a 262 k-token step.
+- Evals with such a document in the preceding 250 steps averaged **+0.082 bpb above trend**, against **-0.005**
+  otherwise (n = 7 against 31, permutation p = 0.0017).
+- The 29,000 jump (0.661 at step 28,750 to 0.703 at step 29,000) is one of these, caused by a blob at steps
+  28,811 to 28,812. It is not a merge effect.
+- Data order is globally shuffled and the eval is deterministic, so this is not an ordering or sampling accident.
+
+> **In plain words.** A few files that are mostly long strings of escaped bytes (embedded icons) are very hard to
+> predict. When one passes through training, the next eval looks worse; and one such file is a large part of the val
+> set itself. The model did not get worse.
+
+Consequence: regressions are measured on a **clean val**, which excludes documents with more than 30 % `\x`-escape
+tokens, and the raw figure is still reported next to it (`orrery/eval_val_by_lang.py`, section 11.1).
+
 The Neural Map snapshots are not evaluations of their checkpoint. Local snapshots copy
 `val_loss`/`val_bpb` from the nearest evaluation at or before the snapshot step (+10 steps tolerance;
 `lookup_step_telemetry` in `orrery-zero/ops/neural_map/extractor.py`), so neighbouring snapshots often
@@ -738,7 +759,7 @@ unchanged; only the **order** of 3B and 3C changed, and 3A-2 is new. Run order: 
 | Stage | Plan | Gate |
 |---|---|---|
 | 1 (current) | 15.0 B tokens (12.75 B pre-decay), sequence 2,048, local 2-GPU DiLoCo + cloud relay | Stage 1 gate baseline (per-language val bpb, quick suite), set at the first gate |
-| 2: 4K anneal | **Fork point chosen by measurement (approved 2026-12-12):** not whichever checkpoint lands at 12.75 B. Val bpb moves about 0.04 between evals with no settings change (0.661 at step 28,750, 0.703 at step 29,000), so the last 3 to 4 saved checkpoints before 12.75 B are scored on the quick suite and on per-language val, and Stage 2 forks from the best one or from their weight average ([STAGE2_PLAN.md §5](STAGE2_PLAN.md#5-checkpoint-weight-averaging)), whichever scores better. The planned total is then about 12.75 B + ~5.5 B ≈ 18.25 B tokens; the Stage 1 decay to 15 B is not on this path. HF Jobs `rtx-pro-6000`, USD 100 cap (~36.4 h, ~5.5 B tokens est.); recipe `d1-stage2-4k` (`TRAIN_RECIPES` in `orrery_cloud_train.py`): sequence 4,096, RoPE $\theta$ 50,000, re-initialised control rows, Muon lr $6 \times 10^{-4}$, AdamW lr $3 \times 10^{-4}$, warmup 100. **Mix (pre-gate draft, not settled):** `pretrain_v4_fim` 0.32, `opencode_instruct` 0.26, `tool_chat_test` 0.16, `repo_4k_fim` 0.14, `math_prose_anneal` 0.12 (3.89 B unique tokens; 24 decontamination suites), which are the weights of the five built families only. Weights are **pending** for the `fresh_code` family and for the assembly and compiled source-to-assembly families, and the final weights are set after the gates report real token counts; see [STAGE2_PLAN.md §3](STAGE2_PLAN.md#3-data-mix) | Stage 2 gate (new, approved 2026-12-12) |
+| 2: 4K anneal | **Fork point chosen by measurement (approved 2026-12-12):** not whichever checkpoint lands at 12.75 B. Val bpb moves about 0.04 between evals with no settings change (0.661 at step 28,750, 0.703 at step 29,000; the jump is caused by a hex-escape resource blob in the training stream, [§6.4.1](#641-why-stage-1-val-swings-measured-2026-12-12)), so the last 3 to 4 saved checkpoints before 12.75 B are scored on the quick suite and on per-language val, and Stage 2 forks from the best one or from their weight average ([STAGE2_PLAN.md §5](STAGE2_PLAN.md#5-checkpoint-weight-averaging)), whichever scores better. The planned total is then about 12.75 B + ~5.5 B ≈ 18.25 B tokens; the Stage 1 decay to 15 B is not on this path. HF Jobs `rtx-pro-6000`, USD 100 cap (~36.4 h, ~5.5 B tokens est.); recipe `d1-stage2-4k` (`TRAIN_RECIPES` in `orrery_cloud_train.py`): sequence 4,096, RoPE $\theta$ 50,000, re-initialised control rows, Muon lr $6 \times 10^{-4}$, AdamW lr $3 \times 10^{-4}$, warmup 100. **Mix (pre-gate draft, not settled):** `pretrain_v4_fim` 0.32, `opencode_instruct` 0.26, `tool_chat_test` 0.16, `repo_4k_fim` 0.14, `math_prose_anneal` 0.12 (3.89 B unique tokens; 24 decontamination suites), which are the weights of the five built families only. Weights are **pending** for the `fresh_code` family and for the assembly and compiled source-to-assembly families, and the final weights are set after the gates report real token counts; see [STAGE2_PLAN.md §3](STAGE2_PLAN.md#3-data-mix) | Stage 2 gate (new, approved 2026-12-12) |
 | 2.5: 8K tail (standard) | **Standard, no longer optional (approved 2026-12-12)**; runs after Stage 2 passes its gate, at about 0.5 B tokens, because repo-level code needs long context. `d1-stage2-8k-tail`: sequence 8,192, RoPE $\theta$ 150,000, gradient checkpointing, Muon lr $2 \times 10^{-4}$, AdamW lr $10^{-4}$, warmup 50, ~500 M tokens, cosine (`TRAIN_RECIPES` in `orrery_cloud_train.py`) | Stage 2.5 gate |
 | 3A: SFT polish | local, sequence 4,096, ~120 M tokens | Stage 3A gate |
 | 3A-2: multi-agent and tool use (planned, approved 2026-12-12) | New. Trains after 3A SFT. Teaches a delegate (sub-agent) tool call, parallel tool calls and batched workers. Data and size are to be decided | Stage 3A-2 gate |
@@ -759,6 +780,9 @@ only after a pass.**
   language.
 - **Pass rule:** no language's val bpb is worse than the previous stage's gate by more than a tolerance, and the suite
   total is not lower. The tolerances are **to be fixed at the first gate**.
+- **Clean val (measured need 2026-12-12):** the regression measure is val bpb on a **clean** val that excludes
+  documents with more than 30 % `\x`-escape tokens ([§6.4.1](#641-why-stage-1-val-swings-measured-2026-12-12)); the raw figure is still
+  reported. `eval_val_by_lang.py` gains this option (planned).
 - **Per-language val:** `orrery/eval_val_by_lang.py` (offline, same branch) reports val bpb per language as well as
   overall. It is used for fork-checkpoint selection, for the gates and for Stage 2 against Stage 1 comparisons.
 - **Prerequisite:** the C# benchmark scores 0 on every checkpoint because of a toolchain fault, not the model. It is
