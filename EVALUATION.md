@@ -96,3 +96,22 @@ Only aggregate results and source/method hashes are reproduced here. No evaluati
 | wide-best mbpp/development score | `9a9c3bf0e014a6e54d7b0e5fc8c863383dd93b642b5bcc4d675840b5260a908c` |
 | wide-best mbpp/final score | `ff108823d943599433cd1ee01dbd83ed065f5b9fff2b8c0d9cb5817a51c01953` |
 | wide-best workspace development score | `c5e932b285c74392bd55a98e1d49cde1e72f18aeb09d2c555084965a6849f1d3` |
+
+## Locating validation changes by batch
+
+Add `--val-batch-trace` to a training launch to include `val_batch_trace` in periodic `eval` events in the metrics JSONL. It is off by default. This reuses the existing forward losses. It does add CPU hashing, a transfer of the scalar losses per validation slice and more bytes in the event log. The initial and final summaries, printed metrics and checkpoint history omit this field.
+
+Each trace has a `sha256` digest and a `batches` array in evaluation order. With `--data-families`, the field maps each family name to its own trace. Each array entry contains four values in order.
+
+| Field | Meaning |
+|---|---|
+| Rows | Number of sequences in this forward pass |
+| Width | Tokens in each input row, including its first position |
+| Bytes | Byte count of targets after shifting, or null without the byte table |
+| NLL | Sum of next-token negative log likelihoods in nats, from the batch mean times the number of targets |
+
+For each batch in order, SHA-256 consumes two unsigned little-endian 64-bit dimensions (rows, width), then the input IDs in row-major order as signed little-endian 64-bit integers. The input digest includes the first column. Only columns after the first contribute targets. Before comparing batches, check the digest, byte counts, tokenizer, mask and evaluation settings. The digest identifies inputs and grouping only. The trace contains no input IDs or decoded text.
+
+For a group of whole batches, divide summed NLL by summed positive byte counts and by ln(2) to get bits per byte. Include the NLL of zero-byte batches in the numerator. Without complete byte counts or a positive total, use nats per target instead. The target count is the sum of rows × (width − 1). Small floating-point differences from the trainer's aggregate are possible. Across data families, the overall loss uses configured family weights while overall bits per byte uses the combined byte denominator.
+
+One batch mean cannot assign loss to individual documents within it. If every scored position belongs to one category, the batch can contribute to that category. Report batches crossing categories separately. Use `orrery.eval_val_by_lang` on saved weights for per-target attribution.
