@@ -207,6 +207,7 @@ def lookup_step_telemetry(
     evals: list[dict[str, Any]],
     *,
     run_id: str | None = None,
+    include_steps: bool = False,
 ) -> dict[str, Any]:
     """Use only recorded, preceding measurements from the checkpoint's own run.
 
@@ -245,9 +246,16 @@ def lookup_step_telemetry(
     if best_sync is not None:
         out["global_tokens"] = best_sync["global_tokens_seen"]
         out["diloco_version"] = best_sync.get("version")
+        if include_steps:
+            out["sync_step"] = best_sync["step"]
     best_eval = latest(evals, "val_loss")
     if best_eval is not None:
         out["val_loss"] = round(float(best_eval["val_loss"]), 4)
+        if include_steps:
+            out["eval_step"] = best_eval["step"]
+            targets = best_eval.get("val_tokens")
+            if type(targets) is int and targets > 0:
+                out["eval_targets"] = targets
         bpb = best_eval.get("val_bpb")
         if isinstance(bpb, (int, float)) and not isinstance(bpb, bool) and math.isfinite(bpb) and bpb >= 0:
             out["val_bpb"] = round(float(bpb), 4)
@@ -548,7 +556,7 @@ def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
             # Avoid duplicating a step already represented by an export
             if any(x["step"] == step and x["kind"] == "export" for x in found):
                 continue
-            tel = lookup_step_telemetry(step, syncs, evals, run_id=pt.parent.name)
+            tel = lookup_step_telemetry(step, syncs, evals, run_id=pt.parent.name, include_steps=True)
             gtok = tel["global_tokens"]
             # Keep the original ID for the first save. A resumed run can repeat a step
             # after the original file rotates out while its cached geometry still exists.
@@ -567,6 +575,9 @@ def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
                 "val_loss": tel["val_loss"],
                 "val_bpb": tel["val_bpb"],
                 "diloco_version": tel["diloco_version"],
+                "eval_step": tel.get("eval_step"),
+                "eval_targets": tel.get("eval_targets"),
+                "sync_step": tel.get("sync_step"),
                 "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime)),
                 "mtime": st.st_mtime,
             })
@@ -995,6 +1006,9 @@ def extract_snapshot(
         "global_tokens": src["global_tokens"],
         "val_loss": src["val_loss"],
         "val_bpb": src["val_bpb"],
+        "eval_step": src.get("eval_step"),
+        "eval_targets": src.get("eval_targets"),
+        "sync_step": src.get("sync_step"),
         "timestamp_utc": src["timestamp_utc"],
         "prev_id": prev_src["id"] if prev_src else None,
         # Which artifact these numbers were read from (HF cloud checkpoints only; see snapshot_identity).
@@ -1146,10 +1160,12 @@ def sync_all(
             cur_table = load_edge_table(snap_dir, cur_json)  # None for a snapshot extracted before the table existed
         on_disk = json.dumps([cur_json.get("label"), cur_json.get("circuits"), cur_json.get("global_stats"),
                               cur_json.get("global_tokens"), cur_json.get("val_loss"), cur_json.get("val_bpb"),
-                              cur_json.get("diloco_version"), cur_json.get("run_id")], sort_keys=True)
+                              cur_json.get("diloco_version"), cur_json.get("run_id"), cur_json.get("eval_step"),
+                              cur_json.get("eval_targets"), cur_json.get("sync_step")], sort_keys=True)
         if has_live_file and src.get("kind") == "live_pt":
             # Historical measurements can be corrected without re-reading the checkpoint weights.
-            for key in ("global_tokens", "val_loss", "val_bpb", "diloco_version", "run_id"):
+            for key in ("global_tokens", "val_loss", "val_bpb", "diloco_version", "run_id",
+                        "eval_step", "eval_targets", "sync_step"):
                 cur_json[key] = src.get(key)
 
         # Normalize label, recompute exact circuit deltas against visible preceding snapshot,
@@ -1179,7 +1195,8 @@ def sync_all(
         # Rewrite the snapshot only when its label, circuit deltas or aggregates actually changed.
         if on_disk != json.dumps([cur_json.get("label"), cur_json.get("circuits"), cur_json.get("global_stats"),
                                   cur_json.get("global_tokens"), cur_json.get("val_loss"), cur_json.get("val_bpb"),
-                                  cur_json.get("diloco_version"), cur_json.get("run_id")], sort_keys=True):
+                                  cur_json.get("diloco_version"), cur_json.get("run_id"), cur_json.get("eval_step"),
+                              cur_json.get("eval_targets"), cur_json.get("sync_step")], sort_keys=True):
             tmp_j = jpath.with_suffix(".json.tmp")
             tmp_j.write_text(json.dumps(cur_json, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp_j, jpath)

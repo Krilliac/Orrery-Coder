@@ -137,3 +137,14 @@ def test_legacy_cache_must_match_the_checkpoint_before_upgrade(ext):
     assert not ext._matches_saved_run(first, repeat)
     assert not ext._matches_saved_run({**repeat, "run_id": "previous"}, repeat)
     assert ext._matches_saved_run({k: v for k, v in repeat.items() if k != "run_id"}, repeat)
+
+
+def test_measurement_steps_match_the_selected_records(ext):
+    rows = [sync(50, 500), sync(89, 890, "b"), sync(100, 1000)]
+    evals = [dict(evaluation(35, 1.5), val_tokens=999), evaluation(79, float("nan")), evaluation(92, 0.7)]
+    got = ext.lookup_step_telemetry(90, rows, evals, run_id="a", include_steps=True)
+    assert got["sync_step"] == 50 and got["eval_step"] == 35 and got["eval_targets"] == 999
+    assert got["val_bpb"] == 0.75 and got["global_tokens"] == 500
+    for invalid in (False, -1, 0, "5"):
+        got = ext.lookup_step_telemetry(35, rows, [dict(evals[0], val_tokens=invalid)], run_id="a", include_steps=True)
+        assert got["eval_step"] == 35 and "eval_targets" not in got and "sync_step" not in got

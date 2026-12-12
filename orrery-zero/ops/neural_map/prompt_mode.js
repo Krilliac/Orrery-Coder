@@ -1400,7 +1400,11 @@ export function boot(host) {
   // ---- DOM ------------------------------------------------------------------------------------------------
   const btnOpen = el('button', { class: 'btn', id: 'pm-open', 'aria-pressed': 'false', title: 'Prompt mode: run code through a checkpoint and see activations, attention and the logit lens', text: '▶ Prompt', onclick: () => setOn(!pm.on) });
   const actions = document.querySelector('#topbar .top-actions');
-  if (actions) actions.prepend(btnOpen);
+  if (actions) {
+    const architecture = document.getElementById('btn-arch');
+    if (architecture && architecture.parentNode === actions) actions.insertBefore(btnOpen, architecture.nextSibling);
+    else actions.prepend(btnOpen);
+  }
 
   const selCkpt = el('select', { id: 'pm-ckpt', 'aria-label': 'Checkpoint' });
   const txt = el('textarea', {
@@ -1573,7 +1577,7 @@ export function boot(host) {
     el('div', { class: 'lens-grid', style: 'grid-template-columns:1fr 1fr 1fr;', role: 'group', 'aria-label': 'Prompt lens' }, ...lensBtns),
     el('div', { class: 'legend-card' }, el('div', { class: 'legend-head' }, legTitle, legUnit), legBody),
     el('button', { class: 'btn', id: 'pm-exit2', style: 'width:100%;margin-top:8px;', text: '✕ Exit prompt mode · back to weight lenses', onclick: () => setOn(false) }));
-  const leftBody = document.querySelector('#left-dock .dock-body');
+  const leftBody = document.getElementById('weight-lenses')?.parentElement || document.querySelector('#left-dock .dock-body');
   if (leftBody) {
     if (leftBody.firstElementChild) leftBody.firstElementChild.classList.add('pm-weights-only');
     leftBody.prepend(lensBlock);
