@@ -120,6 +120,13 @@ jobs:
           sudo apt-get install -y -qq strace
           sudo install -d -m 755 /var/lib/orrery-diag
           sudo /usr/bin/python3 orrery-zero/ops/diag_launcher_unit.py orrerysample "$DOTNET_BIN" /var/lib/orrery-diag
+          # DIAG (print-only): does node's wasm type stripper fail under a 2 GiB RLIMIT_AS, and does --disable-wasm-trap-handler fix it?
+          node --version
+          echo 'const x: number = 1; console.log(x)' > /tmp/x.ts
+          for fl in "" "--disable-wasm-trap-handler"; do
+            o=$(prlimit --as=2147483648 node $fl --experimental-strip-types --no-warnings /tmp/x.ts 2>&1); r=$?
+            echo "DIAG node flag='$fl' rc=$r first_line: $(printf '%s\n' "$o" | head -n1)"
+          done
           rc=0
           # root-only tests: the launcher's chown/copy paths against a mock root-owned tree (TOCTOU, symlink swaps, mutation check)
           sudo -E env "PATH=$PATH" python -m pytest -q -rA -p no:cacheprovider \

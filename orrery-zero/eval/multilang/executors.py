@@ -299,6 +299,13 @@ class Toolchain(NamedTuple):
 
 
 _PROBE_FAILED = "probe failed"
+_WASM_FLAG = "--disable-wasm-trap-handler"
+
+
+def _node_flags(tc_entry) -> list:
+    """Extra node argv. ``--disable-wasm-trap-handler`` only switches wasm bounds checks from guard-region reservations
+    to explicit checks so wasm still starts under the RLIMIT_AS cap; it widens no limit and no sandbox boundary."""
+    return [_WASM_FLAG] if tc_entry.extra.get("wasm_flag") else []
 # luarocks installs are found through these; the scrubbed HOME hides the per-user tree, so a user-level luaunit is only
 # reachable when the trusted host environment names it here.
 _LUA_ENV_ALLOW = ("LUA_PATH", "LUA_CPATH", "LUA_PATH_5_4", "LUA_CPATH_5_4", "LUA_PATH_5_3", "LUA_CPATH_5_3")
@@ -434,6 +441,12 @@ def detect_toolchains(refresh: bool = False) -> dict:
                 if same_dir:
                     tc["rs"] = Toolchain(False, f"rustup could not resolve rustc: {reason}", None, {})
         simple("js", ("node",), ["--version"])
+        # V8 reserves ~8-10 GiB of virtual address space per wasm memory for trap-handler bounds checks, which the POSIX
+        # RLIMIT_AS cap refuses (amaro, node's type stripper, is wasm).  Probe once whether this node takes the flag.
+        if tc["js"].available:
+            wasm_ok, _ = _probe_checked([tc["js"].exe, _WASM_FLAG, "-e", "0"])
+            if wasm_ok:
+                tc["js"] = Toolchain(True, tc["js"].version + f" ({_WASM_FLAG})", tc["js"].exe, {"wasm_flag": True})
         simple("py", (), [])  # replaced below
         tc["py"] = Toolchain(True, "Python " + sys.version.split()[0], sys.executable, {})
         simple("lua", ("lua", "lua5.4", "lua54", "lua5.3", "luajit"), ["-v"])
@@ -471,7 +484,7 @@ def detect_toolchains(refresh: bool = False) -> dict:
         # typescript through node's built-in type stripping
         node = tc["js"]
         if node.available and _node_version_tuple(node.version) >= (22, 6, 0):
-            tc["ts"] = Toolchain(True, f"node {node.version} (--experimental-strip-types)", node.exe, {})
+            tc["ts"] = Toolchain(True, f"node {node.version} (--experimental-strip-types)", node.exe, dict(node.extra))
         elif node.available:
             tc["ts"] = Toolchain(False, f"node {node.version} < 22.6: no type stripping", None, {})
         else:
@@ -819,12 +832,12 @@ def _exec_rs(src, work, tc, rt, ct, tail):
 
 def _exec_js(src, work, tc, rt, ct, tail):
     f = Path(work, "main.js"); _write(f, src)
-    return _run_only([tc["js"].exe, str(f)], work, scrub_env(tmp_dir=work), rt, tail)
+    return _run_only([tc["js"].exe, *_node_flags(tc["js"]), str(f)], work, scrub_env(tmp_dir=work), rt, tail)
 
 
 def _exec_ts(src, work, tc, rt, ct, tail):
     f = Path(work, "main.ts"); _write(f, src)
-    return _run_only([tc["ts"].exe, "--experimental-strip-types", "--no-warnings", str(f)], work,
+    return _run_only([tc["ts"].exe, *_node_flags(tc["ts"]), "--experimental-strip-types", "--no-warnings", str(f)], work,
                      scrub_env(tmp_dir=work), rt, tail)
 
 

@@ -7,6 +7,7 @@ at start-up, so every C# restore and every PowerShell script died with ``GC heap
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -764,7 +765,7 @@ def test_launcher_command_puts_dashdash_before_argv():
 def test_an_argv0_starting_with_a_dash_is_not_parsed_by_env():
     out = ex.run_process(["--version"], cwd=pc.sample_scratch("orrery-t-"), env=dict(os.environ), timeout=60, managed_runtime=True)
     # env must try to EXECUTE "--version" (126 EACCES from a PATH entry or 127 ENOENT, CI 48932803052), never parse it as its option
-    assert out.returncode in (126, 127) and "env: '--version':" in out.stderr and "GNU coreutils" not in out.stdout, out
+    assert out.returncode in (126, 127) and re.search(r"env: [\u2018'\"]?--version[\u2019'\"]?:", out.stderr) and "GNU coreutils" not in out.stdout, out
 
 
 @needs_launcher
@@ -814,3 +815,22 @@ def test_posix_bootstrap_sets_no_new_privs():
         pytest.skip("Linux /proc")
     out = ex.run_process([sys.executable, "-c", "print(open('/proc/self/status').read())"], cwd=".", env=dict(os.environ), timeout=30)
     assert "NoNewPrivs:\t1" in out.stdout, out
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_node_wasm_trap_handler_flag_follows_the_probe(monkeypatch, supported):
+    calls = []
+
+    def fake_run_only(argv, work, env, rt, tail):
+        calls.append(list(argv))
+        return "ok"
+
+    monkeypatch.setattr(ex, "_run_only", fake_run_only)
+    extra = {"wasm_flag": True} if supported else {}
+    tc = {"js": ex.Toolchain(True, "v22", "node", dict(extra)), "ts": ex.Toolchain(True, "v22", "node", dict(extra))}
+    with tempfile.TemporaryDirectory() as d:
+        ex._exec_js("0", d, tc, 5, 5, 100)
+        ex._exec_ts("0", d, tc, 5, 5, 100)
+    for argv in calls:
+        assert (ex._WASM_FLAG in argv) is supported, argv
+    assert calls[1][-3:-1] == ["--experimental-strip-types", "--no-warnings"]
