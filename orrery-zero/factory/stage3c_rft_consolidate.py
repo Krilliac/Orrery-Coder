@@ -12,6 +12,7 @@ decontamination; episodes without a task test spec are rejected), and emits:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import sys
@@ -52,23 +53,26 @@ def _load_episodes(path: Path) -> list[FailureRepairEpisode]:
     for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
-        try:
-            eps.append(_parse_episode(line, idx))
-        except Exception:  # noqa: BLE001 - a bad line becomes a rejected placeholder, never aborts the batch
-            eps.append(
-                FailureRepairEpisode(
-                    episode_id=f"malformed_line_{idx:05d}",
-                    failure_class="malformed",
-                    prompt="",
-                    failed_attempt="",
-                    error_signal="",
-                    delta_diagnosis="",
-                    repaired_attempt="",
-                    verification=VerificationReceipt(command="", exit_code=1, tests_executed=0, tests_failed=1),
-                    metadata={"_malformed_line": idx},
-                )
-            )
+        eps.append(parse_episode_or_placeholder(line, idx))
     return eps
+
+
+def parse_episode_or_placeholder(line: str, idx: int) -> FailureRepairEpisode:
+    """Parse one JSONL line; a bad line becomes a placeholder episode the gate rejects, never an exception."""
+    try:
+        return _parse_episode(line, idx)
+    except Exception:  # noqa: BLE001 - a bad line becomes a rejected placeholder, never aborts the batch
+        return FailureRepairEpisode(
+            episode_id=f"malformed_line_{idx:05d}",
+            failure_class="malformed",
+            prompt="",
+            failed_attempt="",
+            error_signal="",
+            delta_diagnosis="",
+            repaired_attempt="",
+            verification=VerificationReceipt(command="", exit_code=1, tests_executed=0, tests_failed=1),
+            metadata={"_malformed_line": idx},
+        )
 
 
 def _parse_episode(line: str, idx: int) -> FailureRepairEpisode:
@@ -83,6 +87,9 @@ def _parse_episode(line: str, idx: int) -> FailureRepairEpisode:
         meta = {}
     if not isinstance(ver, dict) or not isinstance(meta, dict):
         raise ValueError("verification/metadata must be objects")
+    meta = dict(meta)
+    if isinstance(raw.get("task_id"), str) and raw["task_id"].strip() and "task_id" not in meta:
+        meta["task_id"] = raw["task_id"]  # grouping key for the Stage 3B pair builder; the gate ignores it
     # Receipt numbers pass through untouched: the gate requires exact ints (no coercion here).
     return FailureRepairEpisode(
         episode_id=str(raw.get("episode_id") or f"ep_{idx:05d}"),
@@ -101,7 +108,7 @@ def _parse_episode(line: str, idx: int) -> FailureRepairEpisode:
             test_files_after=ver.get("test_files_after") or {},
         ),
         parent_checkpoint=str(raw.get("parent_checkpoint") or "stage3a"),
-        metadata=dict(meta),
+        metadata=meta,
         task_test_command=raw.get("task_test_command") or "",
         task_test_files=raw.get("task_test_files") or {},
         task_test_sources=raw.get("task_test_sources") or {},
@@ -110,12 +117,56 @@ def _parse_episode(line: str, idx: int) -> FailureRepairEpisode:
     )
 
 
+def make_contamination_fn(eval_index: Any) -> Any:
+    """The decontamination predicate 3C gates on; shared with the Stage 3B pair builder."""
+    return lambda txt: s2.is_contaminated_text(txt, eval_index)
+
+
+def forbidden_markers() -> tuple[str, ...]:
+    """Chat/special markers that must never appear inside training text."""
+    return tuple(formats.SPECIAL_TOKENS) + tuple(formats.EXTRA_RESERVED_NAMES)
+
+
+def _write_gate_records(
+    path: Path, episodes: list[FailureRepairEpisode], ledger_out: Path, ledger_offset: int
+) -> int:
+    """Append one record per episode (full episode + this run's gate status/reason) to `path`.
+
+    The statuses come from the ledger lines `consolidate_episodes` appended in THIS run (one per episode,
+    in order), so the side file can never disagree with the ledger.
+    """
+    with ledger_out.open("rb") as fh:
+        fh.seek(ledger_offset)
+        new_lines = [ln for ln in fh.read().decode("utf-8").splitlines() if ln.strip()]
+    if len(new_lines) != len(episodes):
+        raise RuntimeError(f"ledger grew by {len(new_lines)} entries for {len(episodes)} episodes")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        for ep, raw in zip(episodes, new_lines):
+            led = json.loads(raw)
+            fh.write(
+                json.dumps(
+                    {
+                        "episode": dataclasses.asdict(ep),
+                        "status": led.get("status"),
+                        "reason": led.get("reason"),
+                        "content_sha256": led.get("content_sha256"),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+    return len(episodes)
+
+
 def run_stage3c_consolidation(
     episodes_jsonl: Path,
     out_dir: Path,
     eval_paths: list[Path],
     *,
     dry_run: bool = True,
+    gate_records_out: Path | None = None,
 ) -> dict[str, Any]:
     if not episodes_jsonl.is_file():
         raise FileNotFoundError(f"Missing candidate episodes JSONL: {episodes_jsonl}")
@@ -150,12 +201,16 @@ def run_stage3c_consolidation(
             if rec.get("status") == "accepted" and rec.get("content_sha256"):
                 prior_hashes.add(str(rec["content_sha256"]))
 
+    ledger_offset = ledger_out.stat().st_size if ledger_out.is_file() else 0
     summary = consolidate_episodes(
         episodes,
         out_jsonl=sft_out,
         ledger_path=ledger_out,
-        is_contaminated_fn=lambda txt: s2.is_contaminated_text(txt, eval_index),
+        is_contaminated_fn=make_contamination_fn(eval_index),
     )
+    gate_records_written = 0
+    if gate_records_out is not None:
+        gate_records_written = _write_gate_records(gate_records_out, episodes, ledger_out, ledger_offset)
 
     newly_accepted_hashes: set[str] = set()
     if ledger_out.is_file():
@@ -170,7 +225,7 @@ def run_stage3c_consolidation(
             if rec.get("status") == "accepted" and h and h not in prior_hashes:
                 newly_accepted_hashes.add(h)
 
-    forbidden = tuple(formats.SPECIAL_TOKENS) + tuple(formats.EXTRA_RESERVED_NAMES)
+    forbidden = forbidden_markers()
     existing_dpo_prompts: set[str] = set()
     if dpo_out.is_file():
         for line in dpo_out.read_text(encoding="utf-8").splitlines():
@@ -225,6 +280,7 @@ def run_stage3c_consolidation(
         "dpo_out": str(dpo_out),
         "ledger_out": str(ledger_out),
         "dpo_pairs_written": dpo_written,
+        **({"gate_records_out": str(gate_records_out), "gate_records_written": gate_records_written} if gate_records_out is not None else {}),
         **summary,
     }
 
@@ -235,8 +291,17 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--eval-path", type=Path, action="append", required=True)
     ap.add_argument("--execute", action="store_true")
+    ap.add_argument(
+        "--gate-records-out",
+        type=Path,
+        default=None,
+        help="Opt-in: also append every episode (passing AND failing) with its gate status/reason to this "
+        "JSONL, the input of stage3c_to_dpo_pairs.py. Default outputs are unchanged.",
+    )
     args = ap.parse_args()
-    res = run_stage3c_consolidation(args.episodes, args.out_dir, args.eval_path, dry_run=not args.execute)
+    res = run_stage3c_consolidation(
+        args.episodes, args.out_dir, args.eval_path, dry_run=not args.execute, gate_records_out=args.gate_records_out
+    )
     print(json.dumps(res, indent=2), flush=True)
     return 0
 
