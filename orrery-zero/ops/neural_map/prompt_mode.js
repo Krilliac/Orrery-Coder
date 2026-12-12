@@ -12,6 +12,15 @@
 // Pure helpers
 // =====================================================================================================
 
+/** Pure prompt cue; derives a fresh string from the original editor value on each call. */
+export function contextualPrompt(text, mode = 'raw') {
+  const s = String(text ?? '');
+  if (!s.trim()) return s;
+  if (mode === 'chat') return `User: ${s}\nAssistant:`;
+  if (mode === 'code') return `// C#\n${s.split(/\r\n|\r|\n/).map((line) => '// ' + line).join('\n')}\n`;
+  return s;
+}
+
 /** IEEE 754 binary16 -> float32 lookup. Non-finite values decode to 0 (they cannot be drawn). */
 export function makeHalfTable() {
   const t = new Float32Array(65536);
@@ -921,6 +930,11 @@ const CSS = `
   .pm-seg button { background: rgba(14, 22, 44, 0.8); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 4px 4px; font-size: 10px; cursor: pointer; }
   .pm-seg button[aria-pressed="true"] { border-color: var(--cyan); color: var(--cyan); background: rgba(79, 216, 255, 0.14); }
   .pm-seg button kbd { font-family: var(--mono); font-size: 9.5px; border: 1px solid var(--border); border-radius: 3px; padding: 0 3px; margin-right: 4px; }
+  #pm-context { grid-template-columns: repeat(3, 1fr); margin: 4px 0; }
+  #pm-effective { margin: 5px 0 7px; }
+  #pm-effective summary { cursor: pointer; color: var(--muted); font-size: 10px; padding: 4px 0; }
+  #pm-effective-text { margin: 4px 0; padding: 7px; max-height: 128px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: rgba(4, 8, 20, .7); border: 1px solid var(--border); border-radius: 6px; font: 10px var(--mono); user-select: text; }
+  #pm-context button:focus-visible, #pm-effective summary:focus-visible, #pm-effective-text:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
   #pm-tokens { position: sticky; top: -10px; z-index: 3; background: var(--panel-strong); padding: 6px 0 4px; margin: -6px 0 -4px; }
   #pm-strip { display: flex; flex-wrap: wrap; gap: 2px; row-gap: 3px; max-height: 112px; overflow-y: auto; padding: 5px; background: rgba(4, 8, 20, 0.7); border: 1px solid var(--border); border-radius: 8px; align-content: flex-start; scroll-snap-type: y mandatory; scroll-padding: 5px; }
   #pm-strip > * { scroll-snap-align: start; }      /* the strip always rests on a whole row: no half-clipped heading */
@@ -1105,6 +1119,7 @@ export function boot(host) {
     statusTimer: 0,
     gen: null,               // generation settings of the next run (output length, sampling, play rate); set below
     play: null,              // "Play output" in progress: { timer, i, done }; null when idle
+    context: 'raw', runContext: '',
     runText: '',             // the prompt text of the run in pm.meta (the box may have been edited since)
   };
   // Compare checkpoints: the form, the token chosen as a probe target (null = the typed target), the checkpoint
@@ -1417,9 +1432,32 @@ export function boot(host) {
 
   const selCkpt = el('select', { id: 'pm-ckpt', 'aria-label': 'Checkpoint' });
   const txt = el('textarea', {
-    id: 'pm-text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Prompt (code). Tab indents; press Escape and then Tab to leave the box.',
-    placeholder: 'Type code here, then Run (Ctrl+Enter). Tab indents; Esc then Tab leaves the box.',
+    id: 'pm-text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Prompt. Tab indents. Press Escape then Tab to leave the box.',
+    placeholder: 'Type a prompt here, then Run (Ctrl+Enter). Esc then Tab leaves the box.',
   });
+  const contextNames = { raw: 'Raw', chat: 'Chat', code: 'Code' };
+  const contextNote = el('div', { id: 'pm-context-note', class: 'pm-note' });
+  const contextButtons = Object.entries(contextNames).map(([mode, label]) => el('button', {
+    type: 'button', text: label, 'aria-pressed': mode === 'raw' ? 'true' : 'false',
+    'aria-describedby': 'pm-context-note', onclick: () => setContext(mode),
+  }));
+  const contextRow = el('div', { id: 'pm-context', class: 'pm-seg', role: 'group', 'aria-label': 'Input context for next run or comparison' }, ...contextButtons);
+  const effectiveText = el('pre', { id: 'pm-effective-text', tabindex: '0', 'aria-label': 'Exact effective input for next run or typed-prompt comparison' });
+  const effectiveFold = el('details', { id: 'pm-effective' }, el('summary', { text: 'Preview model input' }), effectiveText);
+  const runContext = el('div', { id: 'pm-run-context', class: 'pm-note' });
+  function syncContext() {
+    contextButtons.forEach((button, i) => button.setAttribute('aria-pressed', Object.keys(contextNames)[i] === pm.context ? 'true' : 'false'));
+    contextNote.textContent = pm.context === 'raw'
+      ? 'Raw sends your text unchanged. Chat and Code add cues.'
+      : pm.context === 'chat'
+        ? 'Adds User and Assistant labels. The base model may still write code.'
+        : 'Turns your task into C# comments. The base model may still write prose.';
+    effectiveText.textContent = contextualPrompt(txt.value, pm.context);
+  }
+  function setContext(mode) {
+    pm.context = Object.hasOwn(contextNames, mode) ? mode : 'raw';
+    syncContext();
+  }
   const btnRun = el('button', { class: 'btn', id: 'pm-run', text: 'Run', title: 'Run the prompt on the CPU (Ctrl+Enter)', onclick: () => run() });
   const hintEl = el('div', { id: 'pm-hint', class: 'pm-note', text: 'Ctrl+Enter runs · Tab indents · Esc then Tab leaves the box' });
   const statusEl = el('div', { id: 'pm-status', role: 'status', 'aria-live': 'polite' });
@@ -1493,8 +1531,8 @@ export function boot(host) {
   });
   const sampleRow = el('div', { class: 'pm-row' },
     el('label', { text: 'Examples:' }),
-    el('button', { class: 'btn', style: 'padding:2px 8px;font-size:10px;', text: 'Python function', onclick: () => { txt.value = SAMPLE_PROMPTS.function; txt.focus(); } }),
-    el('button', { class: 'btn', style: 'padding:2px 8px;font-size:10px;', text: 'Two files', title: 'Two documents separated by the document-start token, to see the intra-document mask', onclick: () => { txt.value = SAMPLE_PROMPTS.twoFiles(sepToken()); txt.focus(); } }),
+    el('button', { class: 'btn', style: 'padding:2px 8px;font-size:10px;', text: 'Python function', onclick: () => { txt.value = SAMPLE_PROMPTS.function; syncContext(); txt.focus(); } }),
+    el('button', { class: 'btn', style: 'padding:2px 8px;font-size:10px;', text: 'Two files', title: 'Two documents separated by the document-start token, to see the intra-document mask', onclick: () => { txt.value = SAMPLE_PROMPTS.twoFiles(sepToken()); syncContext(); txt.focus(); } }),
   );
   // Compare checkpoints: a fold with the scoring form, the progress line and the results. All of it is DOM; the
   // only thing it draws elsewhere is the row of markers on the page's 2-D timeline (host.setTimelineMarks).
@@ -1560,7 +1598,7 @@ export function boot(host) {
       el('button', { class: 'btn', id: 'pm-exit', style: 'padding:3px 10px;font-size:10px;', text: '✕ Exit prompt mode', onclick: () => setOn(false) })),
     el('div', { class: 'dock-body' },
       el('div', { class: 'pm-row' }, el('label', { for: 'pm-ckpt', text: 'Checkpoint' }), selCkpt),
-      txt, hintEl,
+      contextRow, contextNote, txt, hintEl, effectiveFold,
       genRow, samplingFold,
       el('div', { class: 'pm-row', style: 'justify-content:space-between;' }, sampleRow,
         el('div', { class: 'pm-row', style: 'flex-wrap:nowrap;margin-left:auto;' }, btnCompare, btnRun)),
@@ -1568,7 +1606,7 @@ export function boot(host) {
       // Sticky: the strip, Play and the lens tabs stay in view while the rest of the panel scrolls under them.
       el('div', { id: 'pm-tokens' },
         el('div', { class: 'pm-row', style: 'justify-content:space-between;flex-wrap:nowrap;' }, el('div', { class: 'sec-title', style: 'margin:0;' }, el('span', { text: 'Tokens' })), playRow),
-        stripEl, tabSeg),
+        runContext, stripEl, tabSeg),
       el('div', {}, stripCap, hatchKey, maskFold),
       chosenEl, outBlock, liveEl,
       scopeBlock,
@@ -1603,11 +1641,12 @@ export function boot(host) {
       else {
         e.preventDefault();
         txt.setRangeText('    ', txt.selectionStart, txt.selectionEnd, 'end');
+        syncContext();
       }
     }
     e.stopPropagation();
   });
-  txt.addEventListener('input', () => { tabReleases = false; });
+  txt.addEventListener('input', () => { tabReleases = false; syncContext(); });
   txt.addEventListener('blur', () => { tabReleases = false; });
 
   // Generation controls. A change is normalised, stored and shown at once; it applies to the next run only.
@@ -1773,7 +1812,8 @@ export function boot(host) {
   async function run(over = null) {
     if (pm.busy) return;
     if (cmpRunning()) { setStatus('A comparison is running on the server: wait for it to finish, or cancel it.', true); return; }
-    const text = txt.value;
+    const text = over && typeof over.text === 'string' ? over.text : contextualPrompt(txt.value, pm.context);
+    const contextLabel = over && typeof over.text === 'string' ? 'Saved comparison input' : `${contextNames[pm.context]}${pm.context === 'raw' ? ' completion' : ' cue'}`;
     if (!text) { setStatus('Type a prompt first.', true); txt.focus(); return; }
     if (!selCkpt.value) { setStatus('No checkpoint to run.', true); return; }
     stopPlay();
@@ -1802,6 +1842,8 @@ export function boot(host) {
       if (bad) throw new Error(`the run cannot be drawn: ${bad}`);
       pm.meta = meta;
       pm.runText = text;
+      pm.runContext = contextLabel;
+      runContext.textContent = `Shown run: ${contextLabel}`;
       pm.info = null; pm.attn = null; pm.acts = null; pm.actsKey = ''; pm.headMatrix = null;
       pm.pos = over && over.pick ? Math.max(0, Math.min(meta.n_tokens - 1, over.pick(meta))) : meta.n_tokens - 1;
       pm.pending = null;
@@ -1908,7 +1950,7 @@ export function boot(host) {
     btnClearSel.style.display = cmp.sel ? '' : 'none';
     cmpProbeNote.textContent = cmp.sel
       ? `Probing token ${cmp.sel.pos} “${chipText(cmp.sel.shown)}” (id ${cmp.sel.id}) of the run on ${cmp.sel.ckpt}${cmp.sel.output ? ', a generated token' : ''}. Prefix: the ${cmp.sel.pos} token${cmp.sel.pos === 1 ? '' : 's'} before it, fed to every checkpoint as the same token ids (teacher-forced). Pass: no token is more likely than the target in the model's final output.`
-      : 'Prefix: the prompt box, tokenised by each checkpoint (teacher-forced: nothing is generated). Target: the text that should come next; when it is more than one token, its first token is scored. Pass: no token is more likely than the target in the model\'s final output.';
+      : 'Each checkpoint tokenises the text in Preview model input. The teacher-forced probe scores the first token of your target without generating text. It passes when no other token is more likely.';
     cmpRule.value = f.rule;
     cmpN.value = String(f.max_new_tokens);
     cmpAnswer.value = f.answer;
@@ -2101,7 +2143,7 @@ export function boot(host) {
   async function startCompare() {
     if (cmpRunning()) return;
     if (pm.busy) { setCmpProgress('A run is in progress: start the comparison when it has finished.', true); return; }
-    const req = compareRequest(cmp.form, { text: txt.value, sel: cmp.sel, subset: cmp.subset, all: cmpCheckpoints().map((c) => c.name) });
+    const req = compareRequest(cmp.form, { text: contextualPrompt(txt.value, pm.context), sel: cmp.sel, subset: cmp.subset, all: cmpCheckpoints().map((c) => c.name) });
     if (req.error) { setCmpProgress(req.error, true); return; }
     stopPlay();
     cmp.starting = true;
@@ -2136,7 +2178,8 @@ export function boot(host) {
     if (!pm.status || !pm.status.checkpoints.some((c) => c.name === name)) { setStatus(`Checkpoint ${name} is not on the server any more.`, true); return false; }
     selCkpt.value = name;
     syncCkptTitle();
-    txt.value = plan.text;
+    // Preserve the established raw comparison workflow; cue modes retain the original task.
+    if (pm.context === 'raw') { txt.value = plan.text; syncContext(); }
     await run(plan);
     return !!pm.meta && pm.meta.checkpoint.name === name;
   }
@@ -2831,7 +2874,7 @@ export function boot(host) {
   // Scripted access for screenshots and tests of the page (the page itself does not use it).
   window.__orreryPrompt = {
     open: () => setOn(true), close: () => setOn(false),
-    setText: (s) => { txt.value = String(s); }, run, selectToken: (i) => selectToken(i, false),
+    setText: (s) => { txt.value = String(s); syncContext(); }, setContext, run, selectToken: (i) => selectToken(i, false),
     setLens, setScope, setGen, playOutput: (rate) => playOutput(rate), stopPlay: () => stopPlay(),
     setOutputOpen: (open) => { outBlock.open = !!open; saveOutOpen(storage, !!open); },
     compare: {
@@ -2842,10 +2885,12 @@ export function boot(host) {
     },
     state: () => ({
       on: pm.on, lens: pm.lens, scope: pm.scope, pos: pm.pos, busy: pm.busy, run_id: pm.meta ? pm.meta.run_id : null, status: statusEl.textContent,
+      context: pm.context, effectiveText: contextualPrompt(txt.value, pm.context), runContext: pm.runContext,
       playing: !!pm.play, prompt_len: pm.meta ? promptLen(pm.meta) : 0, output_len: outputLen(pm.meta), gen: { ...pm.gen },
     }),
   };
 
+  syncContext();
   syncRunButton();
   syncCompareForm();
   renderCompareCkpts();

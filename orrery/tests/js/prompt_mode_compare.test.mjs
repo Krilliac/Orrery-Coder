@@ -772,6 +772,16 @@ test('a generated-answer comparison: the answers are labelled greedy and a click
   assert.equal(await pp.compare.openResult('c'), true);
   assert.deepEqual(posts('run').pop(), { checkpoint: 'c', text: PROMPT, max_new_tokens: 2, temperature: 0 });
   assert.deepEqual([pp.state().pos, pp.state().output_len, byId('pm-ckpt').value], [T, 2, 'c']);
+  // A saved input is already formatted. Replaying it must leave the next task intact.
+  pp.setText('Say hello');
+  pp.setContext('chat');
+  assert.equal(await pp.compare.openResult('c'), true);
+  assert.deepEqual(posts('run').pop(), { checkpoint: 'c', text: PROMPT, max_new_tokens: 2, temperature: 0 });
+  assert.equal(byId('pm-text').value, 'Say hello');
+  assert.equal(byId('pm-effective-text').textContent, 'User: Say hello\nAssistant:');
+  assert.equal(pp.state().runContext, 'Saved comparison input');
+  pp.setContext('raw');
+  pp.setText(PROMPT);
   pp.compare.setSubset(null);
 });
 
