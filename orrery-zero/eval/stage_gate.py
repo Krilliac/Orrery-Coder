@@ -8,8 +8,10 @@ Inputs (all JSON, standard library only):
                     ``orrery-quality-baseline-v1``: ``pass_at_1.suites.<suite>``). A suite named in two files is refused,
                     and so are receipts of different checkpoints.
 * ``--val-json``    the output of ``orrery.eval_val_by_lang`` (``--val-checkpoint LABEL`` picks one when it holds several).
-                    It must be the same checkpoint as the receipts (weights sha256 when both have one, else the label;
-                    ``--checkpoint-alias RECEIPT_LABEL=VAL_LABEL`` states an equivalence explicitly and is recorded).
+                    It must be the same checkpoint as the receipts: weights sha256 when both have one; receipts that pin a
+                    sha256 against a val result without one are refused; with no sha256 on either side the receipt label
+                    must equal the val label or the name of the directory above the checkpoint (never a generic ``hf``).
+                    ``--checkpoint-alias RECEIPT_LABEL=VAL_LABEL`` states an equivalence explicitly and is recorded.
 * ``--baseline``    the previous gate: a result written by this tool, or an ``eval_val_by_lang`` JSON.
 
 Output: ``--out-json`` (verdict, every check with its reason, the numbers and the measurement identity) and ``--out-md``
@@ -26,8 +28,9 @@ Rules that keep a broken measurement from reading as a result:
 * A configured tolerance needs a baseline (``require_baseline`` defaults to true when a tolerance is set), a language
   whose baseline number is missing FAILs, and a tolerance that compared nothing FAILs.
 * The measurement must be the same one as the baseline's: val file sha256, ``seq_len``, ``val_tokens``, ``max_batches``,
-  and the clean filter (hex token and threshold). A difference is refused (exit 2) unless the config says
-  ``"allow_val_change": "<reason>"``, which is recorded in the output (a new val set on purpose).
+  and the clean filter (hex token and threshold). A different val file is refused (exit 2) unless the config says
+  ``"allow_val_change": "<reason>"``; a different slice or clean filter needs ``"allow_measurement_change": "<reason>"``.
+  Both reasons are recorded in the output (a new val set on purpose).
 * The overall regression check and the per-language checks use the ``clean`` figures (documents that are mostly hex-escape
   blobs left out, see ``eval_val_by_lang``) unless the config says ``"overall_basis": "raw"``; the raw overall figure is
   always reported (an ``info`` check and ``measured.val_bpb.overall_raw``).
@@ -49,13 +52,13 @@ VAL_SCHEMA = "orrery-val-by-lang-v1"
 RECEIPT_SCHEMA = "orrery-quality-baseline-v1"
 EPS = 1e-12  # float slack for "exactly at the tolerance"
 
-CONFIG_KEYS = {"schema", "name", "val_bpb", "required_suites", "min_suite_total", "suite_minimums", "allow_val_change"}
+CONFIG_KEYS = {"schema", "name", "val_bpb", "required_suites", "min_suite_total", "suite_minimums", "allow_val_change", "allow_measurement_change"}
 VAL_KEYS = {
     "per_language_tolerance", "language_tolerance", "overall_tolerance", "relative", "required_languages",
     "min_language_tokens", "overall_basis", "max_overall_bpb", "max_language_bpb", "require_baseline",
 }
 ERROR_STATUSES = ("infra_error", "skipped_toolchain")
-RUN_FIELDS = ("val_sha256", "val_path", "seq_len", "val_tokens", "max_batches", "batch_size", "clean_hex_token", "clean_threshold")
+RUN_FIELDS = ("val_sha256", "val_path", "seq_len", "val_tokens", "max_batches", "clean_hex_token", "clean_threshold")
 # Caught around the whole run: a malformed field (a string where a count is expected, a list where an object is) is an
 # unusable input, not a crash.
 MALFORMED = (TypeError, ValueError, AttributeError, KeyError, OverflowError, IndexError)
@@ -108,10 +111,11 @@ def validate_config(cfg: Any) -> dict[str, Any]:
     if cfg.get("schema", CONFIG_SCHEMA) != CONFIG_SCHEMA:
         raise GateInputError(f"config schema must be {CONFIG_SCHEMA!r}, got {cfg.get('schema')!r}")
     out: dict[str, Any] = {"name": str(cfg.get("name", "stage-gate"))}
-    allow = cfg.get("allow_val_change")
-    if allow is not None and (not isinstance(allow, str) or not allow.strip()):
-        raise GateInputError("config allow_val_change must be a non-empty string giving the reason")
-    out["allow_val_change"] = allow
+    for key in ("allow_val_change", "allow_measurement_change"):
+        allow = cfg.get(key)
+        if allow is not None and (not isinstance(allow, str) or not allow.strip()):
+            raise GateInputError(f"config {key} must be a non-empty string giving the reason")
+        out[key] = allow
     val = cfg.get("val_bpb")
     if val is not None:
         if not isinstance(val, dict):
@@ -260,7 +264,7 @@ def val_run_identity(doc: dict[str, Any]) -> dict[str, Any]:
     cf = doc.get("clean_filter") if isinstance(doc.get("clean_filter"), dict) else {}
     run = {
         "val_sha256": v.get("sha256"), "val_path": v.get("path"), "seq_len": v.get("seq_len"), "val_tokens": v.get("val_tokens"),
-        "max_batches": v.get("max_batches"), "batch_size": v.get("batch_size"),
+        "max_batches": v.get("max_batches"),
         "clean_hex_token": cf.get("hex_token"), "clean_threshold": cf.get("threshold"),
     }
     return {k: x for k, x in run.items() if x is not None}
@@ -316,41 +320,59 @@ def baseline_val(doc: Any, name: str) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------------- identity
-def _tail_names(s: str | None) -> set[str]:
-    if not s:
-        return set()
-    p = PurePosixPath(str(s).replace("\\", "/"))
-    return {p.name, p.parent.name} - {""}
+# Folder names that say nothing about WHICH checkpoint: never a match key on their own.
+GENERIC_NAMES = frozenset({"hf", "model", "models", "ckpt", "checkpoint", "checkpoints", "export", "exports", "final", "latest", "best", "out", "output"})
+
+
+def _parent_name(path: str | None) -> str | None:
+    """Name of the directory that holds the checkpoint's last path component (the export name in ``<name>/hf``)."""
+    if not path:
+        return None
+    p = PurePosixPath(str(path).replace("\\", "/"))
+    return p.parent.name or None
 
 
 def check_checkpoint_identity(receipt_id: dict[str, Any], val: dict[str, Any], aliases: dict[str, str]) -> dict[str, Any]:
-    """Refuse a val result that is not the receipts' checkpoint. Weights sha256 decides when both sides have one;
-    otherwise a label has to match (``aliases`` maps a receipt label to the val label it is declared equal to)."""
+    """Refuse a val result that is not the receipts' checkpoint.
+
+    * Both sides carry a weights sha256: it decides.
+    * The receipts carry one and the val result does not: refused unless ``aliases`` declares the equivalence.
+    * Neither carries one: the receipt label must equal the val label or the name of the directory above the val
+      checkpoint (never its last path component, and never a generic name such as ``hf``)."""
     rsha = set((receipt_id.get("weights_sha256") or {}).values())
     vsha = val.get("weights_sha256")
-    info: dict[str, Any] = {"receipt_label": receipt_id.get("label"), "val_label": val.get("label"),
-                            "val_checkpoint_path": val.get("checkpoint_path")}
+    rlabel = str(receipt_id.get("label"))
+    info: dict[str, Any] = {"receipt_label": rlabel, "val_label": val.get("label"), "val_checkpoint_path": val.get("checkpoint_path")}
+    vnames = {n for n in (val.get("label"), _parent_name(val.get("checkpoint_path"))) if n and n not in GENERIC_NAMES}
+    target = aliases.get(rlabel)
     if rsha and vsha:
         if vsha not in rsha:
-            raise GateInputError(f"the val result's weights sha256 {vsha[:16]}... is not the receipts' checkpoint {receipt_id.get('label')!r} "
+            raise GateInputError(f"the val result's weights sha256 {vsha[:16]}... is not the receipts' checkpoint {rlabel!r} "
                                  f"({sorted(s[:16] + '...' for s in rsha)}): results of different checkpoints")
         return {**info, "match": "weights_sha256"}
-    rnames = {receipt_id.get("label")} | _tail_names(receipt_id.get("name_hint")) | {(receipt_id.get("name_hint") or "").split("/")[0]}
-    vnames = {val.get("label")} | _tail_names(val.get("checkpoint_path"))
-    rnames -= {"", None}
-    vnames -= {"", None}
-    if rnames & vnames:
+    if target is not None and (target in vnames or target == val.get("label")):
+        return {**info, "match": "alias", "alias": f"{rlabel}={target}"}
+    if rsha:
+        raise GateInputError(
+            f"the receipts pin checkpoint {rlabel!r} by weights sha256 but the val result has none (val label "
+            f"{val.get('label')!r}): a name is not enough to know it is the same weights. Re-run eval_val_by_lang on the "
+            f"export directory (it records the sha256), or declare the equivalence with --checkpoint-alias {rlabel}=<val label>")
+    if rlabel in vnames:
         return {**info, "match": "label"}
-    target = aliases.get(str(receipt_id.get("label")))
-    if target is not None and target in vnames:
-        return {**info, "match": "alias", "alias": f"{receipt_id.get('label')}={target}"}
     raise GateInputError(
-        f"the val result ({sorted(vnames)}) is not the receipts' checkpoint ({sorted(rnames)}); no weights sha256 on both "
-        f"sides to settle it. If they are the same checkpoint, say so with --checkpoint-alias {receipt_id.get('label')}=<val label>")
+        f"the val result (label {val.get('label')!r}, checkpoint {val.get('checkpoint_path')!r}) is not the receipts' checkpoint "
+        f"{rlabel!r}, and neither side has a weights sha256 to settle it. If they are the same checkpoint, say so with "
+        f"--checkpoint-alias {rlabel}=<val label>")
 
 
-def check_measurement_identity(cur: dict[str, Any], base: dict[str, Any], allow: str | None) -> dict[str, Any]:
-    """The baseline is only comparable when it measured the same thing. Returns what was compared and what changed."""
+FILE_FIELDS = ("val_sha256", "val_path")
+
+
+def check_measurement_identity(cur: dict[str, Any], base: dict[str, Any], allow_val: str | None, allow_measurement: str | None = None) -> dict[str, Any]:
+    """The baseline is only comparable when it measured the same thing. Returns what was compared and what changed.
+
+    A different val FILE (sha256, else path) needs ``allow_val_change``; a different slice or clean filter (``seq_len``,
+    ``val_tokens``, ``max_batches``, hex token, threshold) needs the separate ``allow_measurement_change``."""
     def key(run: dict[str, Any]) -> dict[str, Any]:
         r = {k: run.get(k) for k in RUN_FIELDS}
         if r["val_sha256"] is not None:
@@ -359,14 +381,23 @@ def check_measurement_identity(cur: dict[str, Any], base: dict[str, Any], allow:
 
     c, b = key(cur), key(base)
     changed = sorted(k for k in set(c) | set(b) if c.get(k) != b.get(k))
+    file_changed = [k for k in changed if k in FILE_FIELDS]
+    meas_changed = [k for k in changed if k not in FILE_FIELDS]
     info: dict[str, Any] = {"compared": sorted(set(c) | set(b)), "changed": {k: {"current": c.get(k), "baseline": b.get(k)} for k in changed}}
-    if changed and not allow:
-        raise GateInputError(
-            "the baseline measured something different: " + "; ".join(f"{k}: {b.get(k)!r} -> {c.get(k)!r}" for k in changed)
-            + ". Comparing them would be meaningless; if the change is deliberate (a new val set) set "
-              "\"allow_val_change\": \"<reason>\" in the config")
-    if changed:
-        info["allow_val_change"] = allow
+    def describe(ks: list[str]) -> str:
+        return "; ".join(f"{k}: {b.get(k)!r} -> {c.get(k)!r}" for k in ks)
+
+    if file_changed and not allow_val:
+        raise GateInputError("the baseline measured a different val file: " + describe(file_changed)
+                             + ". If that is deliberate (a new val set) set \"allow_val_change\": \"<reason>\" in the config")
+    if meas_changed and not allow_measurement:
+        raise GateInputError("the baseline measured a different slice or clean filter: " + describe(meas_changed)
+                             + ". Comparing them would be meaningless; if that is deliberate set "
+                               "\"allow_measurement_change\": \"<reason>\" in the config")
+    if file_changed:
+        info["allow_val_change"] = allow_val
+    if meas_changed:
+        info["allow_measurement_change"] = allow_measurement
     return info
 
 
@@ -452,7 +483,7 @@ def run_gate(
             }
             if baseline is not None and vcfg["wants_baseline"]:
                 _require_usable_baseline(vcfg, baseline)
-                identity["val"] = check_measurement_identity(val.get("run") or {}, baseline.get("run") or {}, cfg.get("allow_val_change"))
+                identity["val"] = check_measurement_identity(val.get("run") or {}, baseline.get("run") or {}, cfg.get("allow_val_change"), cfg.get("allow_measurement_change"))
             checks.extend(_val_checks(vcfg, val, baseline))
     result_checks = list(checks)
     ran = [c for c in result_checks if c["status"] not in ("skip", "info")]
@@ -573,7 +604,9 @@ def render_markdown(result: dict[str, Any]) -> str:
     notes = []
     val_id = (result.get("identity") or {}).get("val") or {}
     if val_id.get("allow_val_change"):
-        notes.append(f"val measurement changed on purpose: {val_id['allow_val_change']} ({', '.join(sorted(val_id['changed']))})")
+        notes.append(f"val file changed on purpose: {val_id['allow_val_change']}")
+    if val_id.get("allow_measurement_change"):
+        notes.append(f"measurement changed on purpose: {val_id['allow_measurement_change']}")
     ck = (result.get("identity") or {}).get("checkpoint") or {}
     if ck.get("match") == "alias":
         notes.append(f"checkpoint identity by explicit alias {ck['alias']}")

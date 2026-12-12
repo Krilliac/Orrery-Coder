@@ -549,10 +549,11 @@ def test_extension_table_matches_the_upstream_corpus_table():
     assert evl._UPSTREAM_EXT == expect
     for ext, lang in expect.items():
         assert evl.language_of_path("x/f" + ext) == lang, ext
-    for suffix, lang in {"Dockerfile": "dockerfile", "Makefile": "makefile"}.items():
-        assert evl._UPSTREAM_SUFFIX == {"Dockerfile": "dockerfile", "Makefile": "makefile"}
+    # upstream's non-dotted suffix rules (its _GITHUB_SUFFIX_RULES minus the dotted extensions)
+    upstream_suffixes = {ext: up.GITHUB_LANG_MAP[lang] for ext, lang in up._GITHUB_SUFFIX_RULES if not ext.startswith(".")}
+    assert evl._UPSTREAM_SUFFIX == upstream_suffixes == {"Dockerfile": "dockerfile", "Makefile": "makefile"}
+    for suffix, lang in evl._UPSTREAM_SUFFIX.items():
         assert evl.language_of_path("a/prod." + suffix) == lang
-    assert {up.GITHUB_LANG_MAP[l] for l in up.GITHUB_LANG_MAP if False} == set()
     for lang in set(evl._EXTRA_EXT.values()):
         assert lang in up.CANONICAL_LANGS
 
@@ -633,3 +634,17 @@ def test_averaged_dir_is_deleted_and_a_failed_cleanup_is_loud(tok, tmp_path, cap
     monkeypatch.undo()
     evl._remove_tree(tmp2)
     assert not Path(tmp2).exists()
+
+
+def test_checkpoint_label_uses_the_export_name_for_a_generic_hf_leaf():
+    assert evl.checkpoint_label("/runs/exports/1b-stage-5.33B-cloud/hf") == "1b-stage-5.33B-cloud"
+    assert evl.checkpoint_label("/runs/exports/ckpt_a") == "ckpt_a"
+    assert evl.checkpoint_label("hf") == "hf"
+
+
+def test_cli_labels_an_hf_export_by_its_parent_folder(tok, tmp_path):
+    val, _ = _row_doc_slice(tok, tmp_path)
+    exp = _export(tmp_path, "stage-1.00B/hf", 61)
+    out = tmp_path / "r.json"
+    assert evl.main(["--checkpoint", str(exp), "--val", str(val), "--seq-len", str(SEQ), "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["checkpoints"][0]["label"] == "stage-1.00B"

@@ -546,6 +546,13 @@ def evaluate_checkpoints(
     return results
 
 
+def checkpoint_label(path: str) -> str:
+    """Label of a checkpoint directory: its name, or the name of the folder above it when the leaf is the generic ``hf``
+    (an export ``<name>/hf`` is called ``<name>``)."""
+    p = Path(path)
+    return (p.parent.name if p.name == "hf" and p.parent.name else p.name) or str(path)
+
+
 def _unique_labels(names: Sequence[str]) -> list[str]:
     seen: dict[str, int] = {}
     out = []
@@ -714,7 +721,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not ns.composition_only:
         specs: list[tuple[str, dict[str, Any], Callable[[], Any], list[str] | None]] = []
         labels = _unique_labels(
-            [Path(c).name or c for c in ns.checkpoint] + [f"avg({'+'.join(Path(a).name for a in grp)})" for grp in ns.average]
+            [checkpoint_label(c) for c in ns.checkpoint] + [f"avg({'+'.join(checkpoint_label(a) for a in grp)})" for grp in ns.average]
         )
         for i, c in enumerate(ns.checkpoint):
             specs.append((labels[i], {"checkpoint": c, "weights_sha256": _weights_sha256(c)}, (lambda c=c: _load_hf(c)), None))

@@ -462,18 +462,57 @@ def test_val_of_another_checkpoint_is_refused_by_sha_even_with_the_same_label():
         sg.check_checkpoint_identity(rid, val, {})
 
 
-def test_val_identity_by_sha_label_path_and_alias():
-    _, rid = sg.collect_suites([("a.json", receipt(humaneval_plus=suite_entry()))])
-    assert sg.check_checkpoint_identity(rid, nv({"python": 0.5}, 0.5), {})["match"] == "weights_sha256"
-    no_sha = nv({"python": 0.5}, 0.5, sha=None)
-    assert sg.check_checkpoint_identity(rid, no_sha, {})["match"] == "label"
-    by_path = nv({"python": 0.5}, 0.5, sha=None, label="hf", path="/runs/ckptA/hf")  # export dir "hf" under the checkpoint's folder
-    assert sg.check_checkpoint_identity(rid, by_path, {})["match"] == "label"
+def _ident(sha=WSHA, label="ckptA"):
+    return sg.collect_suites([("a.json", receipt(sha=sha, label=label, humaneval_plus=suite_entry()))])[1]
+
+
+def test_val_identity_by_sha_and_by_exact_label_or_parent_folder():
+    assert sg.check_checkpoint_identity(_ident(), nv({"python": 0.5}, 0.5), {})["match"] == "weights_sha256"
+    rid = _ident(sha=None)
+    assert sg.check_checkpoint_identity(rid, nv({"python": 0.5}, 0.5, sha=None), {})["match"] == "label"
+    by_parent = nv({"python": 0.5}, 0.5, sha=None, label="whatever", path="/runs/ckptA/hf")  # <export name>/hf
+    assert sg.check_checkpoint_identity(rid, by_parent, {})["match"] == "label"
+
+
+def test_receipts_pinning_a_sha_refuse_a_val_result_without_one_unless_aliased():
+    other = nv({"python": 0.5}, 0.5, sha=None, label="ckptA", path="/runs/ckptA/hf")  # even with a matching name
+    with pytest.raises(sg.GateInputError, match="weights sha256 but the val result has none"):
+        sg.check_checkpoint_identity(_ident(), other, {})
+    got = sg.check_checkpoint_identity(_ident(), other, {"ckptA": "ckptA"})
+    assert got["match"] == "alias" and got["alias"] == "ckptA=ckptA"
+
+
+def test_checkpoints_that_differ_only_above_the_hf_folder_are_refused():
+    rid = _ident(sha=None, label="1b-stage-5.33B-cloud")
+    for path in ("D:/runs/1b-stage-1.00B/hf", "E:/anything/hf/ckpt", "/x/y/hf", "/x/exports/model", "/x/final"):
+        val = nv({"python": 0.5}, 0.5, sha=None, label=sg.PurePosixPath(path).name, path=path)
+        with pytest.raises(sg.GateInputError, match="not the receipts' checkpoint"):
+            sg.check_checkpoint_identity(rid, val, {})
+    same = nv({"python": 0.5}, 0.5, sha=None, label="hf", path="D:/runs/1b-stage-5.33B-cloud/hf")
+    assert sg.check_checkpoint_identity(rid, same, {})["match"] == "label"
+
+
+def test_a_generic_label_is_never_a_match_even_when_the_receipt_uses_it():
+    rid = _ident(sha=None, label="hf")
+    with pytest.raises(sg.GateInputError):
+        sg.check_checkpoint_identity(rid, nv({"python": 0.5}, 0.5, sha=None, label="hf", path="/a/b/hf"), {})
+
+
+def test_the_name_hint_is_not_a_match_key():
+    r = receipt(sha=None, humaneval_plus=suite_entry())
+    r["checkpoint"]["name_hint"] = "1b-stage-1.00B/hf"
+    _, rid = sg.collect_suites([("a.json", r)])
+    val = nv({"python": 0.5}, 0.5, sha=None, label="1b-stage-1.00B", path="/p/1b-stage-1.00B/hf")
+    with pytest.raises(sg.GateInputError):
+        sg.check_checkpoint_identity(rid, val, {})
+
+
+def test_the_alias_is_recorded_in_the_markdown():
+    rid = _ident(sha=None)
     other = nv({"python": 0.5}, 0.5, sha=None, label="zzz", path="/runs/zzz")
-    with pytest.raises(sg.GateInputError, match="checkpoint-alias"):
-        sg.check_checkpoint_identity(rid, other, {})
-    got = sg.check_checkpoint_identity(rid, other, {"ckptA": "zzz"})
-    assert got["match"] == "alias" and got["alias"] == "ckptA=zzz"
+    ck = sg.check_checkpoint_identity(rid, other, {"ckptA": "zzz"})
+    res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"required_languages": ["python"]}), {}, other, None, checkpoint_identity=ck)
+    assert "checkpoint identity by explicit alias ckptA=zzz" in sg.render_markdown(res)
 
 
 def test_cli_refuses_a_val_of_another_checkpoint_and_records_an_alias(tmp_path):
@@ -488,13 +527,14 @@ def test_cli_refuses_a_val_of_another_checkpoint_and_records_an_alias(tmp_path):
 
 
 # ---- measurement identity
-@pytest.mark.parametrize("change", [
-    {"sha": "other-val"}, {"seq_len": 1024}, {"val_tokens": 1000}, {"threshold": 0.5},
+@pytest.mark.parametrize("change,match", [
+    ({"sha": "other-val"}, "different val file"), ({"seq_len": 1024}, "different slice"),
+    ({"val_tokens": 1000}, "different slice"), ({"threshold": 0.5}, "different slice"),
 ])
-def test_a_baseline_measured_on_something_else_is_refused(change):
+def test_a_baseline_measured_on_something_else_is_refused(change, match):
     base = nv({"python": 0.5, "rust": 0.6}, 0.55)
     cur = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw=change)
-    with pytest.raises(sg.GateInputError, match="measured something different"):
+    with pytest.raises(sg.GateInputError, match=match):
         sg.run_gate(clean_cfg(), {}, cur, base)
 
 
@@ -518,10 +558,43 @@ def test_allow_val_change_records_the_reason_and_lets_it_through():
     assert "stage 2" in sg.render_markdown(res)
 
 
-def test_allow_val_change_must_be_a_reason():
-    for bad in ("", "  ", True, 3):
-        with pytest.raises(sg.GateInputError):
-            sg.validate_config({"allow_val_change": bad})
+def test_allow_val_change_covers_the_val_file_only():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    cur = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw={"sha": "new", "seq_len": 1024})
+    conf = cfg(required_suites=[], min_suite_total=None, allow_val_change="new val set", val_bpb={"per_language_tolerance": 0.02})
+    with pytest.raises(sg.GateInputError, match="different slice"):
+        sg.run_gate(conf, {}, cur, base)
+    both = cfg(required_suites=[], min_suite_total=None, allow_val_change="new val set",
+               allow_measurement_change="longer rows on purpose", val_bpb={"per_language_tolerance": 0.02})
+    res = sg.run_gate(both, {}, cur, base)
+    rec = res["identity"]["val"]
+    assert res["verdict"] == "PASS" and rec["allow_val_change"] == "new val set" and rec["allow_measurement_change"] == "longer rows on purpose"
+    md = sg.render_markdown(res)
+    assert "val file changed on purpose: new val set" in md and "measurement changed on purpose: longer rows on purpose" in md
+
+
+def test_allow_measurement_change_alone_does_not_cover_a_new_val_file():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    cur = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw={"sha": "new"})
+    conf = cfg(required_suites=[], min_suite_total=None, allow_measurement_change="x", val_bpb={"per_language_tolerance": 0.02})
+    with pytest.raises(sg.GateInputError, match="different val file"):
+        sg.run_gate(conf, {}, cur, base)
+
+
+def test_batch_size_is_not_part_of_the_identity():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    cur_doc = val_doc(val_ck({"python": 0.5, "rust": 0.6}, 0.55))
+    cur_doc["val"]["batch_size"] = 7
+    cur = sg.normalise_val(cur_doc["checkpoints"][0], cur_doc)
+    assert "batch_size" not in cur["run"]
+    assert sg.run_gate(clean_cfg(), {}, cur, base)["verdict"] == "PASS"
+
+
+def test_allow_reasons_must_be_strings():
+    for key in ("allow_val_change", "allow_measurement_change"):
+        for bad in ("", "  ", True, 3):
+            with pytest.raises(sg.GateInputError):
+                sg.validate_config({key: bad})
 
 
 def test_the_measured_block_carries_the_run_identity_for_the_next_gate():
@@ -533,7 +606,7 @@ def test_the_measured_block_carries_the_run_identity_for_the_next_gate():
 def test_baseline_without_any_identity_is_refused_against_an_identified_run():
     base = nv({"python": 0.5, "rust": 0.6}, 0.55)
     base["run"] = {}
-    with pytest.raises(sg.GateInputError, match="measured something different"):
+    with pytest.raises(sg.GateInputError, match="different val file"):
         sg.run_gate(clean_cfg(), {}, nv({"python": 0.5, "rust": 0.6}, 0.55), base)
 
 
@@ -665,3 +738,17 @@ def test_real_quality_baseline_receipt_shape_is_understood():
     assert ident["label"] == "ckptA"
     assert not sg.assess_suite(suites["multipl_e_cs"])["valid"]
     assert sg.assess_suite(suites["humaneval_plus"]) == {"valid": True, "reason": "ok", "passed": 1, "n": 20}
+
+
+def test_cli_a_val_run_without_a_sha_is_refused_against_receipts_that_pin_one(tmp_path):
+    """The reviewer's g5/g5b: 5.33B receipts (sha pinned) and a val run of another export folder named only ``hf``."""
+    config = _w(tmp_path / "cfg.json", {"required_suites": ["humaneval_plus"], "val_bpb": {"required_languages": ["python"]}})
+    rec = _w(tmp_path / "rec.json", receipt(label="1b-stage-5.33B-cloud", humaneval_plus=suite_entry(4, 20)))
+    for name, path in (("g5", "D:/OrreryRuns/x/exports/1b-stage-1.00B/hf"), ("g5b", "E:/anything/hf/ckpt")):
+        v = _w(tmp_path / f"{name}.json", val_doc(val_ck({"python": 0.5}, 0.5, label=sg.PurePosixPath(path).name, sha=None, path=path)))
+        assert sg.main(["--config", config, "--suites", rec, "--val-json", v]) == 2, name
+    nosha = receipt(label="1b-stage-5.33B-cloud", sha=None, humaneval_plus=suite_entry(4, 20))
+    rec2 = _w(tmp_path / "rec2.json", nosha)
+    for name, path in (("n1", "D:/OrreryRuns/x/exports/1b-stage-1.00B/hf"), ("n2", "E:/anything/hf/ckpt")):
+        v = _w(tmp_path / f"{name}.json", val_doc(val_ck({"python": 0.5}, 0.5, label=sg.PurePosixPath(path).name, sha=None, path=path)))
+        assert sg.main(["--config", config, "--suites", rec2, "--val-json", v]) == 2, name
