@@ -516,13 +516,13 @@ if [ -n "$PREFIX" ]; then
             <<< "$SIG" > "$WORK/probe.sandbox.$c.json" 2>>"$VMLOG" || fail "isolation: the sandbox probe for $c did not run"
         stop_unit "qb-probe-$c.service" "$c" || fail "isolation: probe unit for $c would not stop"
         python3 "$PROBE_PY" judge "$WORK/probe.root.json" "$WORK/probe.runuser.$c.json" "$WORK/probe.sandbox.$c.json" \
-            --canary "$SECRETS/canary" --expect-rw "$(outdir "$MODE" "$c")" "$(homedir "$MODE" "$c")" \
+            --canary "$SECRETS/canary" --expect-rw "$(outdir "$MODE" "$c")" "$(homedir "$MODE" "$c")" "$(scratchdir "$MODE" "$c")" \
             /tmp /var/tmp /dev/shm /dev/mqueue 2>&1 | clean >> "$VMLOG"
         [ "${PIPESTATUS[0]}" -eq 0 ] || fail "isolation: probes for $c failed (see vm.log)"
         # the probe wrote into the label's directories: start the real run from empty ones
         # (as the label's user: root never walks a directory that user controls)
         for p in $PHASES; do read_as_label "$c" find "$(outdir "$p" "$c")" "$(homedir "$p" "$c")" "$(tmpdir "$p" "$c")" \
-            "$(vartmpdir "$p" "$c")" -mindepth 1 -delete 2>/dev/null; done
+            "$(vartmpdir "$p" "$c")" "$(scratchdir "$p" "$c")" -mindepth 1 -delete 2>/dev/null; done
         pkill -KILL -u "$u" 2>/dev/null
     done
     rm -f "$SECRETS/canary"
