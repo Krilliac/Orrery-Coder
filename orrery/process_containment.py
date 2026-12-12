@@ -12,6 +12,8 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+from typing import NamedTuple, Optional
 
 IS_WINDOWS = os.name == "nt"
 JOB_MEMORY_BYTES = 2 << 30
@@ -35,6 +37,134 @@ class SandboxError(OSError):
     pass
 
 
+# --- cgroup v2 bound for managed runtimes (POSIX) ---------------------------------------------------------------------
+# Owner decision 2026-12-12: RLIMIT_DATA does not count shared / shmem mappings, so every managed-runtime launch also runs
+# in its own cgroup with memory.max = JOB_MEMORY_BYTES (private + shared + page cache charged to it), memory.swap.max = 0
+# and pids.max = JOB_ACTIVE_PROCESSES: a bound on the whole process tree.  RLIMIT_DATA / RLIMIT_AS stay as defence in
+# depth.  The cgroup is created under a subtree this process owns (a systemd unit with Delegate=yes, or a delegated slice);
+# no systemd-run --user path: the QB VM sandbox has no user manager (empty /run, no D-Bus).  If that is unavailable the
+# launch FAILS CLOSED: the raised RLIMIT_AS is not granted, so dotnet / pwsh cannot start (an infra_error, suite invalid).
+_CGROUP_MEMORY_BYTES = JOB_MEMORY_BYTES
+_CGROUP_FS = "/sys/fs/cgroup"
+
+
+class CgroupSupport(NamedTuple):
+    available: bool
+    reason: str
+    base: Optional[str] = None
+
+
+_CGROUP_LOCK = threading.Lock()
+_CGROUP_SUPPORT: Optional[CgroupSupport] = None
+_CGROUP_WARNED = False
+
+
+def _write(path: str, text: str) -> None:
+    with open(path, "w") as fh:
+        fh.write(text)
+
+
+def _detect_cgroup(fs: str = _CGROUP_FS, self_cgroup: str = "/proc/self/cgroup") -> CgroupSupport:
+    """cgroup v2 with a delegated, writable subtree for this process, memory controller usable.  Moves this process
+    (all threads) into a leaf ``orrery-evaluator`` child so the parent may enable controllers for per-launch children."""
+    try:
+        if not os.path.isfile(os.path.join(fs, "cgroup.controllers")):
+            return CgroupSupport(False, "cgroup v2 is not mounted")
+        rel = next((ln.split(":", 2)[2].strip() for ln in open(self_cgroup).read().splitlines() if ln.startswith("0::")), None)
+        if rel is None:
+            return CgroupSupport(False, "no cgroup v2 entry in /proc/self/cgroup")
+        base = os.path.normpath(fs + rel)
+        for name in ("cgroup.procs", "cgroup.subtree_control"):
+            if not os.access(os.path.join(base, name), os.W_OK):
+                return CgroupSupport(False, f"{base} is not delegated to this user ({name} not writable)")
+        have = open(os.path.join(base, "cgroup.controllers")).read().split()
+        if "memory" not in have:
+            return CgroupSupport(False, f"memory controller not delegated at {base} (have: {' '.join(have) or 'none'})")
+        leaf = os.path.join(base, "orrery-evaluator")
+        os.makedirs(leaf, exist_ok=True)
+        # no-internal-process rule: a cgroup with controllers enabled for its children may hold no processes itself, so this
+        # process and every other member of the delegated cgroup (e.g. the shell that started us) move into the leaf first
+        members = [ln for ln in open(os.path.join(base, "cgroup.procs")).read().split() if ln.isdigit()]
+        for pid in dict.fromkeys(members + [str(os.getpid())]):
+            try:
+                _write(os.path.join(leaf, "cgroup.procs"), pid)
+            except OSError:
+                if pid == str(os.getpid()):
+                    raise
+        enable = "+memory" + (" +pids" if "pids" in have else "")
+        _write(os.path.join(base, "cgroup.subtree_control"), enable)
+        return CgroupSupport(True, "cgroup v2 delegated" + ("" if "pids" in have else " (no pids controller)"), base)
+    except OSError as exc:
+        return CgroupSupport(False, f"cgroup setup failed: {exc}")
+
+
+def cgroup_support() -> CgroupSupport:
+    """Detected once per process and cached."""
+    global _CGROUP_SUPPORT
+    with _CGROUP_LOCK:
+        if _CGROUP_SUPPORT is None:
+            _CGROUP_SUPPORT = _detect_cgroup()
+        return _CGROUP_SUPPORT
+
+
+def _remove_cgroup(path: str) -> None:  # separate so tests can substitute a plain directory
+    os.rmdir(path)
+
+
+class _JobCgroup:
+    """One cgroup per launch: limits are written before the child is attached."""
+
+    def __init__(self, base: str, memory_bytes: int, pids: int):
+        self.path = os.path.join(base, "orrery-job-" + uuid.uuid4().hex[:12])
+        os.mkdir(self.path)
+        try:
+            _write(os.path.join(self.path, "memory.max"), str(memory_bytes))
+            # swap.max / pids.max files are absent when swap accounting / the pids controller is off (open() then fails ENOENT
+            # on a real cgroup); memory.max, the bound that matters here, is mandatory.
+            for name, value in (("memory.swap.max", "0"), ("pids.max", str(pids))):
+                try:
+                    _write(os.path.join(self.path, name), value)
+                except FileNotFoundError:
+                    pass
+            try:
+                _write(os.path.join(self.path, "memory.oom.group"), "1")  # one OOM kill takes the whole tree
+            except OSError:
+                pass
+        except OSError:
+            self.remove()
+            raise
+
+    @property
+    def procs(self) -> str:
+        return os.path.join(self.path, "cgroup.procs")
+
+    def oom_kills(self) -> int:
+        try:
+            for line in open(os.path.join(self.path, "memory.events")).read().splitlines():
+                if line.startswith("oom_kill "):
+                    return int(line.split()[1])
+        except (OSError, ValueError):
+            pass
+        return 0
+
+    def kill_all(self) -> None:
+        try:
+            _write(os.path.join(self.path, "cgroup.kill"), "1")
+        except OSError:
+            pass
+
+    def remove(self) -> None:
+        for _ in range(40):
+            try:
+                _remove_cgroup(self.path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                self.kill_all()
+                time.sleep(0.05)
+
+
 class _ProcessGroup:
     """Own a Windows job or signal the original POSIX process group.
 
@@ -46,6 +176,8 @@ class _ProcessGroup:
         self.proc = proc
         self.job = None
         self.job_error = ""
+        self.cgroup: Optional["_JobCgroup"] = None
+        self.oom_killed = False
         if IS_WINDOWS:
             self.job, self.job_error = _assign_job(proc)
 
@@ -74,6 +206,11 @@ class _ProcessGroup:
     def close(self) -> None:
         """Kill stragglers (a script that left a background process behind) and release the job handle."""
         self.kill()
+        cg, self.cgroup = self.cgroup, None
+        if cg is not None:
+            cg.kill_all()
+            self.oom_killed = cg.oom_kills() > 0
+            cg.remove()
         job = self.job
         self.job = None
         if job is not None:
@@ -213,11 +350,34 @@ def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) 
         # The fresh trusted interpreter sets limits before exec. Avoid preexec_fn,
         # which can deadlock after fork when evaluator worker threads hold locks.
         bootstrap = str(Path(__file__).with_name("_posix_exec_limits.py"))
+        cgroup = None
+        if memory_bytes != JOB_MEMORY_BYTES:
+            # Raised address space is only granted together with the cgroup memory bound; otherwise fail closed.
+            support = cgroup_support()
+            try:
+                if not support.available:
+                    raise OSError(support.reason)
+                cgroup = _JobCgroup(support.base, _CGROUP_MEMORY_BYTES, JOB_ACTIVE_PROCESSES)
+            except OSError as exc:
+                global _CGROUP_WARNED
+                if not _CGROUP_WARNED:
+                    _CGROUP_WARNED = True
+                    print(f"orrery: no cgroup memory bound ({exc}); managed runtimes keep the 2 GiB RLIMIT_AS and will "
+                          "not start", file=sys.stderr)
+                memory_bytes = JOB_MEMORY_BYTES
         limited_argv = [sys.executable, "-I", "-S", "-B", bootstrap, str(memory_bytes),
                         str(JOB_ACTIVE_PROCESSES), str(JOB_CPU_SECONDS),
+                        *(["--cgroup-procs", cgroup.procs] if cgroup is not None else []),
                         *(["--data-bytes", str(JOB_MEMORY_BYTES)] if memory_bytes != JOB_MEMORY_BYTES else []), *argv]
-        proc = subprocess.Popen(limited_argv, **kwargs)
-        return proc, _ProcessGroup(proc)
+        try:
+            proc = subprocess.Popen(limited_argv, **kwargs)
+        except BaseException:
+            if cgroup is not None:
+                cgroup.remove()
+            raise
+        group = _ProcessGroup(proc)
+        group.cgroup = cgroup
+        return proc, group
     kwargs = dict(kwargs)
     kwargs["creationflags"] = kwargs.get("creationflags", 0) | _CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW
     proc = subprocess.Popen(argv, **kwargs)

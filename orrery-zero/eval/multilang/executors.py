@@ -72,6 +72,7 @@ STATUS_COMPILE_ERROR = "compile_error"
 STATUS_TIMEOUT = "timeout"
 STATUS_SKIPPED = "skipped_toolchain"
 STATUS_INFRA_ERROR = "infra_error"
+MEMORY_LIMIT_REASON = "[memory_limit] the cgroup memory bound (2 GiB) killed the process tree\n"
 
 # Allowance for VM start/exchange/parse overhead around an isolation-backend call, on top of timeout + compile_timeout.
 _BACKEND_OVERHEAD_S = 5.0
@@ -223,6 +224,7 @@ class ProcOutcome(NamedTuple):
     seconds: float
     launch_error: Optional[str]
     truncated: bool = False
+    oom_killed: bool = False  # the cgroup memory bound killed the tree (POSIX managed runtimes)
 
 
 def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL,
@@ -269,7 +271,8 @@ def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = 
             except Exception:
                 pass
     return ProcOutcome(proc.returncode if not timed_out else None, out_r.text(), err_r.text(), timed_out,
-                       time.monotonic() - t0, None, bool(getattr(out_r, "truncated", False)))
+                       time.monotonic() - t0, None, bool(getattr(out_r, "truncated", False)),
+                       bool(getattr(group, "oom_killed", False)))
 
 
 # --------------------------------------------------------------------------------------------------
@@ -513,7 +516,7 @@ _MANAGED_GC_ENV = {"DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent"
 _RUNTIME_BOOTSTRAP_MARKERS = (
     "GC heap initialization failed", "Failed to create CoreCLR", "Failed to load the dll from",
     "Microsoft.PowerShell.UnmanagedPSEntry.Start", "Microsoft.PowerShell.ManagedPSEntry.Main",
-    "Microsoft.PowerShell.ConsoleHost.ParseCommandLine", "Cannot create a thread pool",
+    "Microsoft.PowerShell.ConsoleHost.ParseCommandLine", "Cannot create a thread pool", "cgroup attach failed",
 )
 
 
@@ -716,12 +719,16 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
             return _launch_failure(compile_out, secs)
         if compile_out.timed_out:
             return ExecResult(False, STATUS_TIMEOUT, compile_out.stdout, "[compile timeout] " + compile_out.stderr, secs)
+        if compile_out.oom_killed:  # the sample's build exceeded its memory allowance: its failure, not the harness's
+            return ExecResult(False, STATUS_FAIL, compile_out.stdout, MEMORY_LIMIT_REASON + compile_out.stderr, secs)
         if compile_out.returncode != 0:
             return ExecResult(False, STATUS_COMPILE_ERROR, compile_out.stdout, compile_out.stderr, secs)
     if run_out is None:
         raise ValueError("missing execution outcome")
     if run_out.launch_error:
         return _launch_failure(run_out, secs)
+    if run_out.oom_killed:
+        return ExecResult(False, STATUS_FAIL, run_out.stdout, MEMORY_LIMIT_REASON + run_out.stderr, secs)
     if run_out.timed_out:
         return ExecResult(False, STATUS_TIMEOUT, run_out.stdout, run_out.stderr, secs)
     if run_out.truncated:

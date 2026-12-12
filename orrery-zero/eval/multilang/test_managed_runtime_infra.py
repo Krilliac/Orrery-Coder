@@ -7,6 +7,7 @@ at start-up, so every C# restore and every PowerShell script died with ``GC heap
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import types
@@ -19,6 +20,20 @@ from orrery import process_containment as pc
 
 REPO = Path(__file__).resolve().parents[3]
 TC = ex.detect_toolchains()
+CG_OK = os.name == "posix" and pc.cgroup_support().available
+needs_cgroup = pytest.mark.skipif(not CG_OK, reason="needs a delegated cgroup v2 subtree with the memory controller")
+
+
+@pytest.fixture
+def fake_cgroup(monkeypatch, tmp_path):
+    """A plain directory standing in for a delegated cgroup subtree; Popen is captured, not run."""
+    monkeypatch.setattr(pc, "IS_WINDOWS", False)
+    monkeypatch.setattr(pc, "_CGROUP_SUPPORT", pc.CgroupSupport(True, "fake", str(tmp_path)))
+    monkeypatch.setattr(pc, "_remove_cgroup", shutil.rmtree)
+    captured = {}
+    monkeypatch.setattr(pc.subprocess, "Popen", lambda argv, **kw: captured.update(argv=argv) or types.SimpleNamespace(pid=1))
+    captured["base"] = tmp_path
+    return captured
 
 
 def _res(status, err):
@@ -173,7 +188,7 @@ def _popen_argv(monkeypatch, **limits):
     return captured["argv"]
 
 
-def test_managed_launch_passes_raised_as_and_a_2gib_data_limit(monkeypatch):
+def test_managed_launch_passes_raised_as_and_a_2gib_data_limit(monkeypatch, fake_cgroup):
     argv = _popen_argv(monkeypatch, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES)
     assert argv[5] == str(pc.MANAGED_RUNTIME_MEMORY_BYTES)
     i = argv.index("--data-bytes")
@@ -210,7 +225,7 @@ def _bootstrap_rlimits(managed):
     return tuple(int(x) for x in out.stdout.split())
 
 
-@pytest.mark.skipif(os.name != "posix", reason="RLIMIT_AS / RLIMIT_DATA are POSIX only")
+@needs_cgroup
 def test_posix_managed_launch_sets_as_and_data_limits():
     import resource
     as_cap, data_cap = _bootstrap_rlimits(True)
@@ -219,7 +234,7 @@ def test_posix_managed_launch_sets_as_and_data_limits():
     assert as_cap == pc.JOB_MEMORY_BYTES and data_cap == resource.getrlimit(resource.RLIMIT_DATA)[0]
 
 
-@pytest.mark.skipif(os.name != "posix", reason="RLIMIT_AS is POSIX only")
+@needs_cgroup
 def test_posix_managed_launch_allows_reservation_but_bounds_real_memory():
     """Stand-ins for CoreCLR: a 4 GiB PROT_NONE reservation (refused under the plain 2 GiB cap) and 3 GiB of writable
     private memory (refused by RLIMIT_DATA although it fits under the raised RLIMIT_AS)."""
@@ -284,22 +299,79 @@ def test_gold_csharp_items_pass_and_wrong_ones_fail(name, src):
     assert bad.status == "fail" and not bad.passed, bad
 
 
-@pytest.mark.skipif(os.name != "posix", reason="RLIMIT_AS / RLIMIT_DATA are POSIX only")
-def test_posix_shared_mappings_are_not_counted_by_rlimit_data():
-    """Documents the residual: 3 GiB of MAP_SHARED|MAP_ANONYMOUS memory, written to, is NOT stopped by RLIMIT_DATA (2 GiB);
-    only RLIMIT_AS bounds it.  If this test starts failing the bound changed: update the wording in process_containment.py,
-    executors.py and ops/README.md."""
+@needs_cgroup
+def test_posix_shared_mappings_are_killed_by_the_cgroup_bound():
+    """RLIMIT_DATA does not count MAP_SHARED mappings (3 GiB written passes under DATA=2 GiB / AS=12 GiB); the cgroup
+    memory.max = 2 GiB does.  The run is OOM-killed and reported as such."""
     shared = ("import mmap;m=mmap.mmap(-1,%s,flags=mmap.MAP_SHARED|mmap.MAP_ANONYMOUS,prot=mmap.PROT_READ|mmap.PROT_WRITE)\n"
               "for o in range(0,len(m),4096): m[o]=1\n")
     env = dict(os.environ)
+    run = lambda code: ex.run_process([sys.executable, "-c", code], cwd=".", env=env, timeout=60, managed_runtime=True)
+    assert run(shared % "1<<30").returncode == 0                  # under the bound: fine
+    big = run(shared % "3<<30")
+    assert big.returncode != 0 and big.oom_killed, big          # over it: killed by the cgroup, and classified as such
+    assert run("import mmap;mmap.mmap(-1,13<<30,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS,prot=0)").returncode != 0  # AS 12 GiB
 
-    def run(code, managed):
-        return ex.run_process([sys.executable, "-c", code], cwd=".", env=env, timeout=60, managed_runtime=managed)
 
-    assert run(shared % "3<<30", True).returncode == 0           # shared 3 GiB passes under DATA=2 GiB / AS=12 GiB
-    assert run(shared % "1<<30", False).returncode == 0
-    assert run(shared % "3<<30", False).returncode != 0          # the plain 2 GiB RLIMIT_AS does stop it
-    assert run(shared % "13<<30", True).returncode != 0          # and the raised 12 GiB RLIMIT_AS stops 13 GiB
+def test_cgroup_detection_on_a_delegated_subtree(tmp_path):
+    fs = tmp_path / "fs"; base = fs / "u" / "unit.service"; base.mkdir(parents=True)
+    (fs / "cgroup.controllers").write_text("cpu memory pids")
+    (base / "cgroup.controllers").write_text("cpu memory pids"); (base / "cgroup.procs").write_text("")
+    (base / "cgroup.subtree_control").write_text("")
+    selfcg = tmp_path / "self"; selfcg.write_text("0::/u/unit.service\n")
+    sup = pc._detect_cgroup(str(fs), str(selfcg))
+    assert sup.available and sup.base == os.path.normpath(str(base))
+    assert (base / "cgroup.subtree_control").read_text() == "+memory +pids"
+    assert (base / "orrery-evaluator" / "cgroup.procs").read_text() == str(os.getpid())
+
+
+@pytest.mark.parametrize("case", ["no-v2", "no-entry", "read-only", "no-memory"])
+def test_cgroup_detection_reports_why_it_is_unavailable(tmp_path, case):
+    fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
+    selfcg = tmp_path / "self"; selfcg.write_text("0::/u\n" if case != "no-entry" else "1:name=x:/\n")
+    if case != "no-v2":
+        (fs / "cgroup.controllers").write_text("memory")
+    for n, v in (("cgroup.procs", ""), ("cgroup.subtree_control", ""),
+                 ("cgroup.controllers", "cpu" if case == "no-memory" else "memory")):
+        (base / n).write_text(v)
+    if case == "read-only":
+        for n in ("cgroup.procs", "cgroup.subtree_control"):
+            os.chmod(base / n, 0o444)
+        if os.access(base / "cgroup.procs", os.W_OK):
+            pytest.skip("running as a user that ignores file modes")
+    sup = pc._detect_cgroup(str(fs), str(selfcg))
+    assert not sup.available and sup.reason
+
+
+def test_unavailable_cgroup_fails_closed_without_the_raised_address_space(monkeypatch):
+    monkeypatch.setattr(pc, "_CGROUP_SUPPORT", pc.CgroupSupport(False, "no cgroup in this test"))
+    argv = _popen_argv(monkeypatch, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES)
+    assert argv[5] == str(pc.JOB_MEMORY_BYTES) and "--data-bytes" not in argv and "--cgroup-procs" not in argv
+
+
+def test_cgroup_limits_are_written_before_the_child_is_attached(fake_cgroup, monkeypatch):
+    proc, group = pc.spawn_contained(["tool"], {"cwd": ".", "env": {}}, timeout=1, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES)
+    argv = fake_cgroup["argv"]
+    procs = Path(argv[argv.index("--cgroup-procs") + 1])
+    cg = procs.parent
+    assert (cg / "memory.max").read_text() == str(pc.JOB_MEMORY_BYTES) == str(2 << 30)
+    assert (cg / "memory.swap.max").read_text() == "0"
+    assert (cg / "pids.max").read_text() == str(pc.JOB_ACTIVE_PROCESSES) == "32"
+    assert (cg / "memory.oom.group").read_text() == "1"
+    assert argv[5] == str(pc.MANAGED_RUNTIME_MEMORY_BYTES) and argv[argv.index("--data-bytes") + 1] == str(2 << 30)
+    (cg / "memory.events").write_text("low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n")
+    group.kill = lambda: None
+    group.close()
+    assert group.oom_killed and not cg.exists()
+
+
+def test_a_cgroup_oom_kill_is_a_sample_failure_with_reason_memory_limit_not_infra():
+    for compile_phase in (False, True):
+        oom = ex.ProcOutcome(137, "", "Killed", False, 1.0, None, False, True)
+        res = ex._finish(oom, None, 0.0) if compile_phase else ex._finish(None, oom, 0.0)
+        assert res.status == ex.STATUS_FAIL and "[memory_limit]" in res.stderr_tail and not res.passed
+    # and an OOM does not look like a runtime start-up crash that would trigger the probe
+    assert not ex._runtime_crash_trigger(ex._finish(None, oom, 0.0))
 
 
 def test_probe_failure_expires_after_the_cooldown_but_success_stays_cached(monkeypatch):

@@ -373,13 +373,18 @@ SANDBOX_PROPS=(
     -p PrivateNetwork=yes -p PrivateDevices=yes -p PrivateIPC=yes -p ProtectProc=invisible
     -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes
     -p "TemporaryFileSystem=/run /dev/shm:rw,nosuid,nodev,mode=1777,size=1G"
-    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
+    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
     -p ProtectClock=yes -p ProtectHostname=yes -p RestrictNamespaces=yes -p LockPersonality=yes -p RestrictRealtime=yes
     -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native -p SystemCallFilter=@system-service
     -p "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register"
     -p SystemCallErrorNumber=EPERM -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
     -p CapabilityBoundingSet= -p AmbientCapabilities= -p UMask=0077 -p KillMode=control-group -p TimeoutStopSec=10
     -p TasksMax=4096
+    # Delegate=yes hands the unit's own cgroup subtree to the label's user, so the evaluator can give every dotnet / pwsh
+    # launch its own cgroup (memory.max 2 GiB incl. shared memory, swap 0, pids 32; orrery/process_containment.py).
+    # ProtectControlGroups=yes would make /sys/fs/cgroup read-only and the delegation unusable (private mode needs systemd
+    # 257, the image has 255); everything outside the delegated subtree is root-owned and stays unwritable for the label.
+    -p Delegate=yes -p ProtectControlGroups=no
     -p "InaccessiblePaths=-/var/lib/cloud -/var/log -$SECRETS -$WORK/up -$WORK/logs -$WORK/parts -$WORK/img -$VMLOG -$BOOT_MARKER"
 )
 sandbox() {  # sandbox <unit> <phase> <label> <par> -- <command...>: as the label's user; stdio is the caller's

@@ -17,7 +17,19 @@ import sys
 def main() -> None:
     memory_bytes, _active_processes, cpu_seconds = map(int, sys.argv[1:4])
     argv = sys.argv[4:]
+    cgroup_procs = None
     limits = [("RLIMIT_AS", memory_bytes), ("RLIMIT_CPU", cpu_seconds), ("RLIMIT_FSIZE", 64 << 20)]
+    if argv[:1] == ["--cgroup-procs"]:
+        # Attach to the job's cgroup (memory.max, memory.swap.max, pids.max already written by the parent) BEFORE exec, so
+        # nothing the program starts can exist outside it.  Failing closed: never exec unbounded.
+        cgroup_procs = argv[1]
+        argv = argv[2:]
+        try:
+            with open(cgroup_procs, "w") as fh:
+                fh.write(str(os.getpid()))
+        except OSError as exc:
+            sys.stderr.write(f"orrery-bootstrap: cgroup attach failed: {exc}\n")
+            sys.exit(126)
     if argv[:1] == ["--data-bytes"]:
         # Optional RLIMIT_DATA (brk + private writable mappings, kernel-enforced, inherited by children). Used with a
         # raised RLIMIT_AS so a managed runtime's virtual reservation is allowed but its real memory stays bounded.
