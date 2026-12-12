@@ -17,7 +17,7 @@ export function contextualPrompt(text, mode = 'raw') {
   const s = String(text ?? '');
   if (!s.trim()) return s;
   if (mode === 'chat') return `User: ${s}\nAssistant:`;
-  if (mode === 'code') return `// C#\n${s.split(/\r\n|\r|\n/).map((line) => '// ' + line).join('\n')}\n`;
+  if (mode === 'code') return s + '\n\n```csharp\n';
   return s;
 }
 
@@ -1451,7 +1451,7 @@ export function boot(host) {
       ? 'Raw sends your text unchanged. Chat and Code add cues.'
       : pm.context === 'chat'
         ? 'Adds User and Assistant labels. The base model may still write code.'
-        : 'Turns your task into C# comments. The base model may still write prose.';
+        : 'Opens a C# code block after your task. Use Raw to continue existing code.';
     effectiveText.textContent = contextualPrompt(txt.value, pm.context);
   }
   function setContext(mode) {

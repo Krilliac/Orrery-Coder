@@ -33,23 +33,23 @@ test('chat context preserves source line endings and literal role text', () => {
   assert.equal(P.contextualPrompt(text, 'chat'), 'User: User: a\r\nAssistant: b\rfinal\nAssistant:');
 });
 
-test('code context comments the task and opens a fresh line for C# continuation', () => {
-  assert.equal(P.contextualPrompt('Write an async C# method.', 'code'), '// C#\n// Write an async C# method.\n');
+test('code context opens a C# fence after the unchanged task', () => {
+  assert.equal(P.contextualPrompt('Write an async C# method.', 'code'), 'Write an async C# method.\n\n```csharp\n');
 });
 
-test('code context comments every line across LF, CRLF and CR boundaries', () => {
+test('code context preserves LF, CRLF and CR boundaries before the fence', () => {
   const text = 'first\r\nsecond\rthird\nfourth';
-  assert.equal(P.contextualPrompt(text, 'code'), '// C#\n// first\n// second\n// third\n// fourth\n');
+  assert.equal(P.contextualPrompt(text, 'code'), 'first\r\nsecond\rthird\nfourth\n\n```csharp\n');
 });
 
 test('code context preserves blank lines, indentation, and a trailing empty task line', () => {
   const text = '  first\n\n\tsecond\n';
-  assert.equal(P.contextualPrompt(text, 'code'), '// C#\n//   first\n// \n// \tsecond\n// \n');
+  assert.equal(P.contextualPrompt(text, 'code'), '  first\n\n\tsecond\n\n\n```csharp\n');
 });
 
-test('comment delimiters inside a task remain inside line comments', () => {
+test('literal comment delimiters and Unicode survive fence framing', () => {
   const text = 'Use */ or /* literally.\nConsole.WriteLine("\u{1f600}");';
-  assert.equal(P.contextualPrompt(text, 'code'), '// C#\n// Use */ or /* literally.\n// Console.WriteLine("\u{1f600}");\n');
+  assert.equal(P.contextualPrompt(text, 'code'), 'Use */ or /* literally.\nConsole.WriteLine("\u{1f600}");\n\n```csharp\n');
 });
 
 test('blank and absent input cannot become a nonblank request through a context wrapper', () => {

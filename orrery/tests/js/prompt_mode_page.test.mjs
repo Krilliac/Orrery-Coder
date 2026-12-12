@@ -1188,7 +1188,7 @@ test('context preview, generation and typed comparison agree and earlier results
   assert.equal(byId('pm-text').value, 'Hello');
   pp.setContext('code');
   assert.match(byId('pm-run-context').textContent, /Chat/);
-  const code = '// C#\n// Hello\n';
+  const code = 'Hello\n\n```csharp\n';
   assert.equal(preview.textContent, code);
   pp.compare.setForm({ mode: 'probe', target: ' world' });
   await pp.compare.start();
