@@ -168,4 +168,8 @@ jobs:
         if: always() && matrix.leg == 'ubuntu-apt'
         run: |
           command -v iptables
-          sudo bash orrery-zero/ops/gcp/test_qb_vm_startup.sh
+          set -o pipefail
+          sudo bash orrery-zero/ops/gcp/test_qb_vm_startup.sh 2>&1 | tee "$RUNNER_TEMP/qbvm.out"
+          # a skipped root/systemd block would let the isolation judge go untested and still read "ALL OK": refuse that
+          if grep -q "^skip " "$RUNNER_TEMP/qbvm.out"; then echo "::error::test_qb_vm_startup.sh skipped cases"; exit 1; fi
+          for n in 8 9 10 11 12 13 14 15; do grep -q "^ok $n:" "$RUNNER_TEMP/qbvm.out" || { echo "::error::case $n did not report ok"; exit 1; }; done
