@@ -62,6 +62,7 @@ from orrery.artifact_paths import redacted_tail
 from orrery.process_containment import (IS_WINDOWS as _PC_WINDOWS, LauncherUnavailable, MANAGED_RUNTIME_MEMORY_BYTES, launcher_run,
                                         sample_scratch,
                                         spawn_contained)
+_SUITE_FAIL_MARKER = "FAIL: expected"
 _COMPLETION_TOKEN = contextvars.ContextVar("orrery_completion_token", default=None)
 
 DEFAULT_RUN_TIMEOUT = 15.0
@@ -702,8 +703,10 @@ def ensure_cs_template() -> tuple:
             # redacted before it is cut, so a cut cannot start inside a path (artifact_paths.redacted_tail)
             detail = (redacted_tail(out.stderr, 300, REPO_ROOT) or redacted_tail(out.stdout, 300, REPO_ROOT)
                       or redacted_tail(out.launch_error, 300, REPO_ROOT))
-            if os.environ.get("ORRERY_CI_RAW_DIAG") == "1":  # CI only (set by the workflow): the redaction hides the cause
-                detail = f"{detail} | RAW rc={out.returncode} stderr={out.stderr[-1500:]!r} stdout={out.stdout[-500:]!r}"
+            if os.environ.get("ORRERY_CI_RAW_DIAG") == "1" and os.environ.get("GITHUB_ACTIONS") == "true":
+                # CI only (set by the workflow): the redaction hides the cause; the raw part is still redacted before it is cut
+                detail = (f"{detail} | RAW rc={out.returncode} stderr={redacted_tail(out.stderr, 1500, REPO_ROOT)!r} "
+                          f"stdout={redacted_tail(out.stdout, 500, REPO_ROOT)!r}")
             err = f"dotnet restore failed: {detail}"
         _CS_TEMPLATE_ERR = err
         _CS_ERR_RETRY_AT = time.monotonic() + _CS_ERROR_COOLDOWN_S
@@ -755,6 +758,10 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
     token = _COMPLETION_TOKEN.get()
     lines = run_out.stdout.splitlines()
     ok = run_out.returncode == 0 and token is not None and bool(lines) and lines[-1] == token
+    # the PowerShell suite's Assert-Equal writes this marker before it exits; if the exit ever did not end the script the
+    # appended completion token would still print, so the marker alone fails the run (a sample can only use it to fail itself)
+    if ok and _SUITE_FAIL_MARKER in run_out.stderr:
+        ok = False
     return ExecResult(ok, STATUS_PASS if ok else STATUS_FAIL, run_out.stdout, run_out.stderr, secs)
 
 

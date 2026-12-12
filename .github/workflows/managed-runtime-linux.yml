@@ -86,6 +86,8 @@ jobs:
             orrery-zero/eval/multilang/test_audit_evalml.py \
             orrery-zero/tooluse/test_containment_round2.py \
             orrery-zero/tooluse/test_security_execution.py || rc=1
+          # the empty-body PowerShell items must fail every time, so a flake cannot hide (CI run 48930270568)
+          for i in $(seq 20); do python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_suites_canonical.py -k "empty_body and powershell" || { rc=1; break; }; done
           python orrery-zero/ops/check_managed_runtime_samples.py || rc=1
           python orrery-zero/ops/measure_managed_runtime_limits.py || rc=1
           # mutations of the launcher: each must be caught by the sample tests

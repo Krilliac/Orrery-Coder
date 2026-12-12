@@ -237,6 +237,12 @@ class Ring(threading.Thread):
             return b"".join(self.chunks)[-self.limit:]
 
 
+def unit_command(args, unit: str, work: str, timeout: float, env: dict, argv: list) -> list:
+    """The systemd-run command line.  `--` after the env options so an argv[0] that starts with `-` is never parsed by env."""
+    return ["systemd-run", "--quiet", "--wait", "--pipe", f"--unit={unit}", *fixed_properties(args, work, timeout),
+            *[f"--setenv={k}={v}" for k, v in env.items()], "--", "/usr/bin/env", "--ignore-signal=XFSZ", "--", *argv]
+
+
 def handle(conn: socket.socket, args, sem: threading.Semaphore, parents: dict) -> None:
     with conn:
         conn.settimeout(30)
@@ -279,16 +285,16 @@ def handle(conn: socket.socket, args, sem: threading.Semaphore, parents: dict) -
                 # Python ignores SIGXFSZ at start-up and the evaluator's children inherit that, so a write past LimitFSIZE (e.g.
                 # .NET's W^X memfd ftruncate) just fails with EFBIG and the runtime falls back.  A systemd unit starts with
                 # the default disposition, which dumps core with SIGXFSZ (CI run 48923430286): ignore it the same way.
-                # XDG_RUNTIME_DIR=/tmp matters: the sample users have no home (-M -d /nonexistent), and without XDG_RUNTIME_DIR
-                # .NET 8 on Linux keeps its named-mutex state (NuGet-Migrations, generated C# Mutex) in a per-user location tied
-                # to the passwd home, which fails with IOException.  TMPDIR alone does NOT fix it; XDG_RUNTIME_DIR does (CI runs
-                # 48926685649, 48929313358, 48930073682).  /tmp is this unit's private tmpfs, so nothing is shared between units.
-                defaults = {"HOME": "/tmp", "DOTNET_CLI_HOME": "/tmp", "TMPDIR": "/tmp", "XDG_RUNTIME_DIR": "/tmp", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1",
+                # XDG_RUNTIME_DIR=/tmp is what fixes named mutexes: the sample users have no home (-M -d /nonexistent), and
+                # without it .NET 8 on Linux keeps its named-mutex state (NuGet-Migrations, generated C# Mutex) in a per-user
+                # location tied to the passwd home, which fails with IOException (CI runs 48926685649, 48929313358, 48930073682;
+                # TMPDIR alone does not help).  /tmp is this unit's private tmpfs, so nothing is shared between units.  The
+                # evaluator's scrub_env sends HOME and TMPDIR itself (the request dir, i.e. the launch's work dir), which
+                # overrides these defaults; HOME/DOTNET_CLI_HOME below only matter for a request that sends none.
+                defaults = {"HOME": "/tmp", "DOTNET_CLI_HOME": "/tmp", "XDG_RUNTIME_DIR": "/tmp", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1",
                             "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false"}
                 merged = {**defaults, **{k: sub(v) for k, v in env.items()}}
-                cmd = ["systemd-run", "--quiet", "--wait", "--pipe", f"--unit={unit}",
-                       *fixed_properties(args, work, timeout), *[f"--setenv={k}={v}" for k, v in merged.items()],
-                       "--", "/usr/bin/env", "--ignore-signal=XFSZ", *[sub(a) for a in argv]]
+                cmd = unit_command(args, unit, work, timeout, merged, [sub(a) for a in argv])
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 rings = (Ring(proc.stdout, tail), Ring(proc.stderr, tail))
                 for r in rings:

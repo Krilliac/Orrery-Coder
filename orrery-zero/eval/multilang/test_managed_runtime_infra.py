@@ -662,13 +662,23 @@ def test_the_unit_has_its_own_dev_shm_while_it_runs():
 
 @needs_launcher
 def test_unit_hardening_run_and_sockets_are_hidden_and_only_the_launch_dir_is_writable():
-    code = ("import os\nbad=[]\nfor base in ('/run','/etc','/usr','/var','/opt','/srv','/boot','/root','/'):\n"
+    code = ("import os,stat\nbad=[]\nfor base in ('/run','/etc','/usr','/var','/opt','/srv','/boot','/root','/'):\n"
             "    try: open(os.path.join(base,'planted'),'w'); bad.append(base)\n    except OSError: pass\n"
-            "socks=[f for f in os.listdir('/run')] if os.path.isdir('/run') else []\n"
-            "print('WRITABLE',bad); print('RUNENTRIES',socks)\n"
+            "socks=[]\nfor d,ds,fs in os.walk('/run'):\n"
+            "    for n in ds+fs:\n"
+            "        try:\n"
+            "            if stat.S_ISSOCK(os.lstat(os.path.join(d,n)).st_mode): socks.append(os.path.join(d,n))\n"
+            "        except OSError: pass\n"
+            "print('WRITABLE',bad); print('RUNTOP',sorted(os.listdir('/run'))); print('SYSTEMD',sorted(os.listdir('/run/systemd')) if os.path.isdir('/run/systemd') else [])\n"
+            "print('SOCKETS',socks)\n"
             "print('SECCOMP',[l.split()[1] for l in open('/proc/self/status') if l.startswith('Seccomp:')])")
     out = _as_sample(code)
-    assert "WRITABLE []" in out.stdout and "RUNENTRIES []" in out.stdout.replace("['systemd']", "[]") and "SECCOMP ['2']" in out.stdout, out.stdout + out.stderr
+    # /run is a tmpfs; systemd 255 leaves /run/systemd/incoming in it.  Nothing else may be there and no socket anywhere under
+    # /run, so a systemd upgrade cannot quietly expose the journal or a manager socket.
+    assert "WRITABLE []" in out.stdout and "SECCOMP ['2']" in out.stdout, out.stdout + out.stderr
+    assert "RUNTOP []" in out.stdout or "RUNTOP ['systemd']" in out.stdout, out.stdout
+    assert "SYSTEMD []" in out.stdout or "SYSTEMD ['incoming']" in out.stdout, out.stdout
+    assert "SOCKETS []" in out.stdout, out.stdout
 
 
 @needs_launcher
@@ -680,6 +690,50 @@ def test_a_named_mutex_works_in_the_sample_unit():
            'm.WaitOne(); m.ReleaseMutex(); System.Console.WriteLine("MUTEX_OK"); } }\n')
     r = ex.run_program("cs", src, allow_unsandboxed_exec=True, timeout=180)
     assert r.passed and "MUTEX_OK" in r.stdout_tail, (r.status, r.stdout_tail, r.stderr_tail)
+
+
+def test_launcher_command_puts_dashdash_before_argv():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("launcher", REPO / "orrery-zero" / "ops" / "gcp" / "orrery_sample_launcher.py")
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except ImportError:
+        pytest.skip("launcher needs POSIX modules")
+    args = types.SimpleNamespace(sample_user="qb1s", cpu_quota="100%", inaccessible=[])
+    cmd = mod.unit_command(args, "u", "/w", 30, {"A": "b"}, ["--version", "x"])
+    i = cmd.index("/usr/bin/env")
+    assert cmd[i:i + 4] == ["/usr/bin/env", "--ignore-signal=XFSZ", "--", "--version"] and cmd[-2:] == ["--version", "x"]
+
+
+@needs_launcher
+def test_an_argv0_starting_with_a_dash_is_not_parsed_by_env():
+    out = ex.run_process(["--version"], cwd=pc.sample_scratch("orrery-t-"), env=dict(os.environ), timeout=60, managed_runtime=True)
+    assert out.returncode == 127 and "No such file" in out.stderr and "env (GNU coreutils)" not in out.stdout, out
+
+
+@needs_launcher
+@pytest.mark.skipif(not TC["ps1"].available, reason="no pwsh")
+def test_powershell_suite_items_fail_with_an_empty_body_and_pass_with_the_canonical_through_the_launcher():
+    import json
+    rows = [json.loads(ln) for ln in (Path(__file__).parent / "powershell_suite.jsonl").read_text(encoding="utf-8").splitlines()]
+    for row in [r for r in rows if r["name"].split("_")[2] in ("00", "31", "32")]:
+        empty = ex.run_program("ps1", row["prompt"] + "    return $null\n" + row["tests"], allow_unsandboxed_exec=True, timeout=120)
+        assert not empty.passed and empty.status == "fail", (row["name"], empty.status, empty.stdout_tail, empty.stderr_tail)
+        good = ex.run_program("ps1", row["prompt"] + row["canonical"] + "\n" + row["tests"], allow_unsandboxed_exec=True, timeout=120)
+        assert good.passed, (row["name"], good.status, good.stdout_tail, good.stderr_tail)
+
+
+def test_a_suite_failure_marker_on_stderr_fails_even_with_the_completion_token():
+    tok = "ORRERY_COMPLETE_x"
+    ctx = ex._COMPLETION_TOKEN.set(tok)
+    try:
+        def out(err):
+            return ex.ProcOutcome(0, "noise\n" + tok + "\n", err, False, 0.1, None)
+        assert ex._finish(None, out("FAIL: expected [1] got [2]\n"), 0.0).passed is False
+        assert ex._finish(None, out(""), 0.0).passed is True
+    finally:
+        ex._COMPLETION_TOKEN.reset(ctx)
 
 
 @needs_launcher
