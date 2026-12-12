@@ -654,7 +654,7 @@ test('after a run the two read-once paragraphs fold to a summary line; a warning
   pp.open();
   await flush();
   const folds = [byId('pm-limits-fold'), byId('pm-mask-fold')];
-  assert.deepEqual(body.querySelectorAll('details').map((d) => d.id), ['pm-sampling', 'pm-limits-fold', 'pm-cmp', 'pm-cmp-ckfold', 'pm-mask-fold', 'pm-output', 'pm-out-about']);
+  assert.deepEqual(body.querySelectorAll('details').map((d) => d.id), ['pm-effective', 'pm-sampling', 'pm-limits-fold', 'pm-cmp', 'pm-cmp-ckfold', 'pm-mask-fold', 'pm-output', 'pm-out-about']);
   assert.equal(folds[0].open, false, 'server limits are folded once a run is shown');
   assert.equal(folds[1].open, false);
   assert.match(folds[1].textContent, /^Mask: intra-document, 1 document · checked/);
@@ -1168,5 +1168,35 @@ test('the slow path, a tiny sampling probability and a document start that is no
   assert.equal(byId('pm-out-about').open, false);
   assert.equal(byId('pm-mask-fold').open, false);
   outMode = null;
+  pp.close();
+});
+
+test('context preview, generation and typed comparison agree and earlier results keep their labels', async () => {
+  pp.open();
+  await flush();
+  pp.setText('Hello');
+  pp.setGen({ temperature: 0.6, top_p: 1, max_new_tokens: 70, seed: 1337 });
+  const preview = byId('pm-effective-text');
+  assert.equal(preview.textContent, 'Hello');
+  pp.setContext('chat');
+  const chat = 'User: Hello\nAssistant:';
+  assert.equal(preview.textContent, chat);
+  await pp.run();
+  await flush();
+  assert.equal(bodies.at(-1).text, chat);
+  assert.equal(bodies.at(-1).seed, 1337);
+  assert.equal(byId('pm-text').value, 'Hello');
+  pp.setContext('code');
+  assert.match(byId('pm-run-context').textContent, /Chat/);
+  const code = '// C#\n// Hello\n';
+  assert.equal(preview.textContent, code);
+  pp.compare.setForm({ mode: 'probe', target: ' world' });
+  await pp.compare.start();
+  await flush();
+  assert.equal(bodies.at(-1).text, code);
+  assert.equal(bodies.at(-1).target, ' world');
+  pp.setContext('raw');
+  assert.equal(preview.textContent, 'Hello');
+  assert.equal(byId('pm-text').value, 'Hello');
   pp.close();
 });
