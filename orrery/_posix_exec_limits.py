@@ -24,6 +24,13 @@ def main() -> None:
             value = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
             resource.setrlimit(kind, (value, value))
     argv = sys.argv[4:]
+    try:  # no setuid / file-capability binary can raise privileges in anything a sample starts
+        import ctypes
+        if ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+            raise OSError(ctypes.get_errno(), "prctl failed")
+    except (OSError, AttributeError) as exc:
+        sys.stderr.write(f"orrery-bootstrap: cannot set no_new_privs: {exc}\n")
+        sys.exit(126)
     os.execvpe(argv[0], argv, os.environ)
 
 

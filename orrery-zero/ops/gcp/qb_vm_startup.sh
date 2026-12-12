@@ -38,10 +38,14 @@
 # unix socket that only that label's evaluator uid can open (bound into the run unit as /run/orrery-sample.sock; SO_PEERCRED is
 # checked again) and starts every managed-runtime launch as its own transient unit of the SYSTEM manager, as the label's
 # sample user "<label user>s" (own uid and group, owns nothing): MemoryMax 2 GiB incl. shared memory, swap 0, TasksMax, LimitAS,
-# no network, read-only system, no capabilities, NoNewPrivileges; only the launch's scratch directory is writable.  The unit's
-# cgroup and limits belong to root, so the sample cannot touch them.  The run units themselves keep NoNewPrivileges, an empty
-# capability set and no setuid/file-capability helper; the evaluator's home, tmp and var/tmp stay 0700.  The per-launch scratch
-# directories live under <label>/scratch/<phase> (0700, label-owned; the sample user can traverse, not list, via one ACL entry).
+# no network, read-only system, own /dev/shm (2 GiB tmpfs) and /run, RemoveIPC, seccomp @system-service, no capabilities,
+# NoNewPrivileges; only the launch's own directory is writable.  The unit's
+# cgroup and limits belong to root, so the sample cannot touch them.  The launcher never chowns or walks by path anything the
+# evaluator controls: it makes the launch directory itself (<label>/launch/<random>, root 0711, sample-owned work and tmp), copies
+# the evaluator's request directory in and the results back with fd-relative, no-follow copies, and removes it; one launch at a
+# time per label (one sample uid).  The run units themselves keep NoNewPrivileges, an empty
+# capability set and no setuid/file-capability helper; the evaluator's home, tmp and var/tmp stay 0700.  The evaluator's request
+# directories live under <label>/scratch/<phase> (0700, label-owned).
 # Without the launcher nothing managed runs and the suite is invalid (infra_error).
 # Run once: a second boot uploads FAILED if it can, cancels the remaining sessions and powers off; it never rebuilds users
 # or directories.
@@ -254,7 +258,6 @@ fetch() {  # fetch <part name> <dest file>: signed GET, then sha256 check
 
 # 1. the repository (a git bundle, so receipts record the exact commit)
 command -v git >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq git; } || fail "could not install git"
-command -v setfacl >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq acl; } || fail "could not install acl (setfacl)"
 fetch repo.bundle "$WORK/repo.bundle" || fail "repo.bundle"
 REPO="$WORK/repo"
 rm -rf "$REPO"
@@ -305,6 +308,10 @@ if [ -n "$PREFIX" ]; then
         || fail "isolation: systemd-run is not usable"
     # io_uring off for the whole VM (the units also deny its syscalls)
     { echo 2 > "$IO_URING_SYSCTL" && [ "$(cat "$IO_URING_SYSCTL")" = 2 ]; } || fail "isolation: cannot set kernel.io_uring_disabled=2"
+    # a sample must not be able to plant hard links or symlinks that a more privileged process follows
+    for k in protected_hardlinks protected_symlinks; do
+        { echo 1 > "/proc/sys/fs/$k" && [ "$(cat "/proc/sys/fs/$k")" = 1 ]; } || fail "isolation: cannot set fs.$k=1"
+    done
     for c in $CKPTS; do
         u="${USER_OF[$c]}"
         # a user that already exists means this is not the fresh first boot this script was written for
@@ -397,10 +404,13 @@ if [ -n "$PREFIX" ]; then
             case "$p" in full) case " $FULL_CKPTS " in *" $c "*) ;; *) continue ;; esac ;; esac
             parents+=(--scratch-parent "$(scratchdir "$p" "$c")")
         done
-        systemd-run --quiet --collect --unit="orrery-launcher-$u" -p Restart=on-failure \
+        systemd-run --quiet --collect --unit="orrery-launcher-$u" -p Restart=on-failure -p MemoryMax=512M -p TasksMax=64 \
             /usr/bin/python3 -I /usr/local/libexec/orrery/orrery_sample_launcher.py --label "$u" \
             --socket "$SAMPLE_SOCK_DIR/$u.sock" --eval-uid "$(id -u "$u")" --eval-gid "$(id -g "$u")" --sample-user "${u}s" \
-            "${parents[@]}" --parallel 2 || fail "starting the sample launcher for $u"
+            --launch-root "$LBL/$c/launch" --cpu-quota "$(( $(nproc) * 100 / 2 ))%" \
+            --inaccessible /var/lib/cloud --inaccessible /var/log --inaccessible "$SECRETS" --inaccessible "$WORK/up" \
+            --inaccessible "$WORK/logs" --inaccessible "$WORK/parts" --inaccessible "$WORK/img" --inaccessible "$VMLOG" \
+            "${parents[@]}" --parallel 1 || fail "starting the sample launcher for $u"
         for i in $(seq 1 50); do [ -S "$SAMPLE_SOCK_DIR/$u.sock" ] && break; sleep 0.2; done
         [ -S "$SAMPLE_SOCK_DIR/$u.sock" ] || fail "the sample launcher for $u did not come up"
     done

@@ -56,7 +56,6 @@ jobs:
         run: |
           # The evaluator (this user) holds no capability and no privileged helper; the launcher is a root service that starts
           # each managed-runtime sample as its own transient unit as the unprivileged user orrerysample.
-          sudo apt-get install -y -qq acl
           sudo useradd -M -U -s /usr/sbin/nologin orrerysample
           sudo install -d -o "$(id -u)" -g "$(id -g)" -m 700 /var/lib/orrery-scratch
           SOCK=/run/orrery-sample-ci.sock; export ORRERY_SAMPLE_SOCKET=$SOCK ORRERY_SAMPLE_SCRATCH=/var/lib/orrery-scratch
@@ -65,14 +64,17 @@ jobs:
             sudo rm -f "$SOCK"
             sudo bash -c 'echo $$ > "$1"; shift; exec /usr/bin/python3 -I "$@"' _ "$RUNNER_TEMP/launcher.pid" "$1" \
               --label ci --socket "$SOCK" --eval-uid "$(id -u)" --eval-gid "$(id -g)" --sample-user orrerysample \
-              --scratch-parent /var/lib/orrery-scratch --parallel 2 > "$RUNNER_TEMP/launcher.log" 2>&1 &
+              --scratch-parent /var/lib/orrery-scratch --launch-root /var/lib/orrery/ci/launch --parallel 1 > "$RUNNER_TEMP/launcher.log" 2>&1 &
             for i in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.2; done
             [ -S "$SOCK" ] || { cat "$RUNNER_TEMP/launcher.log"; return 1; }
           }
           start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
           ls -l "$SOCK"; id; grep -E "^Cap" /proc/self/status
           rc=0
-          python -m pytest -q -rA -p no:cacheprovider \
+          # root-only tests: the launcher's chown/copy paths against a mock root-owned tree (TOCTOU, symlink swaps, mutation check)
+          sudo -E env "PATH=$PATH" python -m pytest -q -rA -p no:cacheprovider \
+            orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "swapping or old_path" || rc=1
+          python -m pytest -q -rA -p no:cacheprovider -p no:cacheprovider \
             orrery-zero/eval/multilang/test_managed_runtime_infra.py \
             orrery-zero/eval/multilang/test_multilang_eval.py \
             orrery-zero/eval/multilang/test_suites_canonical.py \
@@ -90,9 +92,10 @@ jobs:
             if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "$3" >/dev/null 2>&1; then
               echo "MUTATION SURVIVED: $1"; rc=1; else echo "MUTATION KILLED: $1"; fi
           }
-          mutate "sample runs as root (no User/Group)" '/"User": args.sample_user, "Group"/d' "capabilities or limits or evaluators_home"
+          mutate "sample runs as root (no User/Group)" '/"User": args.sample_user, "Group"/d' "capabilities or limits or evaluators_home or dev_shm"
           mutate "no MemoryMax" '/"MemoryMax": "2G"/s/"2G"/"infinity"/' "shared_mappings"
           mutate "OOM not reported" 's/"OOMPolicy": "kill"/"OOMPolicy": "continue"/' "shared_mappings"
+          mutate "no private /dev/shm" 's/"TemporaryFileSystem": "\/run \/dev\/shm[^"]*"/"TemporaryFileSystem": "\/run"/' "dev_shm"
           mutate "NoNewPrivileges off" 's/"NoNewPrivileges": "yes"/"NoNewPrivileges": "no"/' "capabilities"
           start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
           sudo kill "$(cat "$RUNNER_TEMP/launcher.pid")" 2>/dev/null || true

@@ -270,8 +270,8 @@ def test_managed_launches_go_through_the_launcher_with_a_fixed_request(monkeypat
     out = ex.run_process(["dotnet", "x.dll"], cwd=w, env={"A": "b"}, timeout=7, tail=99, managed_runtime=True)
     srv.close()
     assert out.returncode == 0 and out.stdout == "hi" and not out.oom_killed
-    assert set(seen[0]) == {"argv", "cwd", "env", "timeout", "tail"} and seen[0]["argv"] == ["dotnet", "x.dll"]
-    assert seen[0]["timeout"] == 7 and seen[0]["cwd"] == os.path.abspath(w)
+    assert set(seen[0]) == {"argv", "src", "env", "timeout", "tail"} and seen[0]["argv"] == ["dotnet", "x.dll"]
+    assert seen[0]["timeout"] == 7 and seen[0]["src"] == os.path.abspath(w)
 
 
 def test_no_launcher_fails_closed_and_runs_nothing(monkeypatch):
@@ -311,9 +311,12 @@ def test_launcher_fixes_every_unit_property_itself():
     except ImportError:
         pytest.skip("launcher needs POSIX modules")
     args = types.SimpleNamespace(sample_user="qb1s")
-    props = mod.fixed_properties(args, "/scratch/x", 30)
-    want = {"User=qb1s", "Group=qb1s", "MemoryMax=2G", "MemorySwapMax=0", "NoNewPrivileges=yes", "PrivateTmp=yes",
-            "ProtectSystem=strict", "ProtectHome=yes", "ReadWritePaths=/scratch/x", "CapabilityBoundingSet=",
+    args.cpu_quota = "100%"
+    props = mod.fixed_properties(args, "/launch/work", "/launch/tmp", 30)
+    want = {"User=qb1s", "Group=qb1s", "MemoryMax=2G", "MemorySwapMax=0", "NoNewPrivileges=yes",
+            "ProtectSystem=strict", "ProtectHome=yes", "ReadWritePaths=/launch/work /launch/tmp", "RemoveIPC=yes",
+            "TemporaryFileSystem=/run /dev/shm:rw,nosuid,nodev,mode=1777,size=2G", "SystemCallFilter=@system-service",
+            "SystemCallArchitectures=native", "BindPaths=/launch/tmp:/tmp", "CapabilityBoundingSet=",
             "OOMPolicy=kill", "PrivateNetwork=yes", f"LimitAS={pc.MANAGED_RUNTIME_MEMORY_BYTES}", "LimitCPU=120", "LimitFSIZE=64M"}
     got = {p[len("--property="):] for p in props}
     assert want <= got and not any(g.startswith(("NoNewPrivileges=no", "AmbientCapabilities=C")) for g in got)
@@ -390,3 +393,201 @@ def test_shared_mappings_beyond_2gib_are_killed_by_the_unit_memory_bound():
 def test_launcher_refuses_a_cwd_outside_its_scratch_parent_and_other_peers(tmp_path):
     out = ex.run_process([sys.executable, "-c", "print(1)"], cwd=str(tmp_path), env={}, timeout=10, managed_runtime=True)
     assert out.returncode == 126 and "launcher refused" in out.stderr and out.stdout == ""
+
+
+# --- launcher internals: fd-relative copies, request validation (POSIX; the root-only ones run in CI) ---------------------
+def _launcher_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("launcher", REPO / "orrery-zero" / "ops" / "gcp" / "orrery_sample_launcher.py")
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except ImportError:
+        pytest.skip("launcher needs POSIX modules")
+    return mod
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX fd operations")
+needs_root = pytest.mark.skipif(os.name != "posix" or os.geteuid() != 0, reason="root-only (CI): chown across uids")
+
+
+@posix_only
+def test_copy_tree_copies_regular_files_and_dirs_only_and_never_follows_links(tmp_path):
+    mod = _launcher_module()
+    src, dst, secret = tmp_path / "src", tmp_path / "dst", tmp_path / "secret"
+    for d in (src, dst, secret):
+        d.mkdir()
+    (secret / "root-file").write_text("TOPSECRET")
+    (src / "a").mkdir(); (src / "a" / "f.txt").write_text("ok")
+    (src / "run.sh").write_text("#!/bin/sh"); os.chmod(src / "run.sh", 0o755)
+    os.symlink(secret, src / "link-to-dir"); os.symlink(secret / "root-file", src / "link-to-file")
+    os.link(secret / "root-file", src / "hardlink"); os.mkfifo(src / "fifo")
+    fds = [os.open(d, mod.OPEN_DIR) for d in (src, dst)]
+    mod.copy_tree(fds[0], fds[1], os.getuid(), os.getgid(), mod.Budget())
+    names = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*"))
+    assert names == ["a", "a/f.txt", "run.sh"], names
+    assert (dst / "run.sh").stat().st_mode & 0o100 and not (dst / "a" / "f.txt").stat().st_mode & 0o100
+    assert not any("TOPSECRET" in p.read_text() for p in dst.rglob("*") if p.is_file())
+
+
+@posix_only
+def test_copy_tree_respects_the_file_and_byte_caps(tmp_path):
+    mod = _launcher_module()
+    src, dst = tmp_path / "s", tmp_path / "d"; src.mkdir(); dst.mkdir()
+    for i in range(5):
+        (src / f"f{i}").write_text("x" * 100)
+    fds = [os.open(d, mod.OPEN_DIR) for d in (src, dst)]
+    with pytest.raises(ValueError):
+        mod.copy_tree(fds[0], fds[1], os.getuid(), os.getgid(), mod.Budget(nfiles=3))
+    with pytest.raises(ValueError):
+        mod.copy_tree(fds[0], os.open(dst, mod.OPEN_DIR), os.getuid(), os.getgid(), mod.Budget(nbytes=150))
+
+
+@posix_only
+@pytest.mark.parametrize("bad", ["relative/x", "/p/a b", "/p/-x", "/p/+x", "/p/a/../b", "/p//b", "/p/a;b", "/p/a\nb", "/other/x", "/p"])
+def test_resolve_src_rejects_hostile_paths(tmp_path, bad):
+    mod = _launcher_module()
+    parent = tmp_path / "p"; parent.mkdir()
+    fd = os.open(parent, mod.OPEN_DIR)
+    with pytest.raises(ValueError):
+        mod.resolve_src({"/p": fd}, bad, os.getuid())
+
+
+@posix_only
+def test_resolve_src_refuses_a_symlink_at_any_component(tmp_path):
+    mod = _launcher_module()
+    parent = tmp_path / "scratch"; (parent / "real").mkdir(parents=True); (tmp_path / "victim").mkdir()
+    os.symlink(tmp_path / "victim", parent / "swapped")
+    pfd = os.open(parent, mod.OPEN_DIR)
+    # PATH_OK forbids the tmp_path characters in some environments, so resolve against a plain parent label
+    key = str(parent)
+    if not mod.PATH_OK.fullmatch(key):
+        pytest.skip("tmp path has characters outside the launcher charset")
+    assert os.fstat(mod.resolve_src({key: pfd}, key + "/real", os.getuid())).st_mode
+    with pytest.raises(ValueError):
+        mod.resolve_src({key: pfd}, key + "/swapped", os.getuid())
+
+
+@posix_only
+def test_env_names_use_fullmatch_and_the_ring_buffer_keeps_only_the_tail():
+    import io
+    mod = _launcher_module()
+    assert not mod.ENV_NAME.fullmatch("A\n") and not mod.ENV_NAME.fullmatch("A B") and mod.ENV_NAME.fullmatch("DOTNET_X1")
+    ring = mod.Ring(io.BytesIO(b"abcdefghij" * 100000), 10)
+    ring.run()
+    assert ring.tail() == b"abcdefghij" and ring.size < 200000
+
+
+def _legacy_path_chown(src_path, launch_path, uid, gid):
+    """The vulnerable design this review replaced: path-based chown of a tree the evaluator controls."""
+    os.makedirs(launch_path, exist_ok=True)
+    for base, dirs, files in os.walk(src_path):
+        for n in dirs + files + [""]:
+            try:
+                os.lchown(os.path.join(base, n), uid, gid)
+            except OSError:
+                pass
+
+
+def _toctou_setup(tmp_path):
+    victim = tmp_path / "victim"; victim.mkdir(); (victim / "root-file").write_text("TOPSECRET")
+    os.chown(victim, 0, 0); os.chown(victim / "root-file", 0, 0)
+    req = tmp_path / "req"; (req / "sub").mkdir(parents=True); (req / "sub" / "f").write_text("x")
+    return victim, req
+
+
+def _ownership(path):
+    return sorted((str(p), p.lstat().st_uid, p.lstat().st_gid) for p in [path, *path.rglob("*")])
+
+
+@needs_root
+def test_swapping_the_request_dir_for_a_symlink_changes_nothing_outside_the_launch_dir(tmp_path):
+    import threading
+    mod = _launcher_module()
+    victim, req = _toctou_setup(tmp_path)
+    before = _ownership(victim)
+    # swapped BEFORE the launch: the request dir itself is a symlink to the root-owned tree
+    swapped = tmp_path / "swapped"; os.symlink(victim, swapped)
+    with pytest.raises(OSError):
+        os.open(swapped, mod.OPEN_DIR)
+    # swapped DURING the launch: a racer flips req/sub between a real directory and a symlink to the victim
+    stop = threading.Event()
+
+    def racer():
+        while not stop.is_set():
+            try:
+                os.rename(req / "sub", req / "sub.real"); os.symlink(victim, req / "sub")
+                os.unlink(req / "sub"); os.rename(req / "sub.real", req / "sub")
+            except OSError:
+                pass
+    t = threading.Thread(target=racer, daemon=True); t.start()
+    try:
+        for i in range(200):
+            fd = os.open(req, mod.OPEN_DIR)
+            launch = tmp_path / f"launch{i}"
+            work = mod.stage_in(fd, str(launch), 65534, 65534)
+            os.close(fd)
+            assert not any("TOPSECRET" in p.read_text() for p in Path(work).rglob("*") if p.is_file())
+            shutil.rmtree(launch)
+    finally:
+        stop.set(); t.join()
+    assert _ownership(victim) == before
+
+
+@needs_root
+def test_the_toctou_test_detects_the_old_path_based_chown(tmp_path):
+    """Mutation check: with the legacy path-based chown the same swap DOES change ownership outside the launch dir."""
+    victim, req = _toctou_setup(tmp_path)
+    before = _ownership(victim)
+    os.rename(req / "sub", req / "sub.real"); os.symlink(victim, req / "sub")  # swapped before the (legacy) chown walk
+    os.rename(req / "sub", req / "sub.link")
+    os.symlink(victim, req / "sub2")
+    _legacy_path_chown(req, tmp_path / "launch", 65534, 65534)
+    # os.walk reports the symlink as a file-like entry and lchown on it is harmless; the escape is a chown by PATH once the
+    # request dir itself is the symlink (root chowns the target tree)
+    shutil.rmtree(req); os.symlink(victim, req)
+    _legacy_path_chown(req, tmp_path / "launch2", 65534, 65534)
+    assert _ownership(victim) != before
+
+
+@needs_launcher
+def test_dev_shm_is_private_to_the_unit_and_leaves_nothing_on_the_host():
+    marker = "orrery-shm-test-%d" % os.getpid()
+    code = ("import sys\nwith open('/dev/shm/'+sys.argv[1],'wb') as f:\n    for i in range(1536): f.write(b'\\0'*(1<<20))\n"
+            "print('WROTE')")
+    out = _as_sample(code, marker)
+    assert "WROTE" in out.stdout, (out.stdout, out.stderr)
+    assert not os.path.exists("/dev/shm/" + marker)
+    big = _as_sample("open('/dev/shm/big','wb').write(b'0'*(3<<30))")
+    assert big.returncode != 0  # the unit's own 2 GiB /dev/shm is full
+
+
+@needs_launcher
+def test_unit_hardening_run_and_sockets_are_hidden_and_only_the_launch_dir_is_writable():
+    code = ("import os\nbad=[]\nfor base in ('/run','/etc','/usr','/var','/opt','/srv','/boot','/root','/'):\n"
+            "    try: open(os.path.join(base,'planted'),'w'); bad.append(base)\n    except OSError: pass\n"
+            "socks=[f for f in os.listdir('/run')] if os.path.isdir('/run') else []\n"
+            "print('WRITABLE',bad); print('RUNENTRIES',socks)\n"
+            "print('SECCOMP',[l for l in open('/proc/self/status') if l.startswith('Seccomp:')])")
+    out = _as_sample(code)
+    assert "WRITABLE []" in out.stdout and "RUNENTRIES []" in out.stdout and "Seccomp:\t2" in out.stdout, out.stdout + out.stderr
+
+
+@needs_launcher
+def test_a_second_launch_never_overlaps_the_first():
+    import threading, time
+    res = []
+    def run():
+        t = time.monotonic(); _as_sample("import time;time.sleep(2)"); res.append((t, time.monotonic()))
+    ts = [threading.Thread(target=run) for _ in range(2)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    res.sort()
+    assert res[1][1] - res[0][0] >= 3.5  # serialised: --parallel 1
+
+
+@posix_only
+def test_posix_bootstrap_sets_no_new_privs():
+    if sys.platform != "linux":
+        pytest.skip("Linux /proc")
+    out = ex.run_process([sys.executable, "-c", "print(open('/proc/self/status').read())"], cwd=".", env=dict(os.environ), timeout=30)
+    assert "NoNewPrivs:\t1" in out.stdout, out

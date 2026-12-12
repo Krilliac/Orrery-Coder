@@ -332,7 +332,7 @@ def spawn_contained(argv, kwargs, *, timeout, memory_bytes=JOB_MEMORY_BYTES,
 
 # --- sample launcher client (POSIX) ---------------------------------------------------------------------------------------
 # One root service per label listens on a unix socket that only that label's evaluator uid can open (SO_PEERCRED is checked
-# server-side).  A request is a fixed schema: argv, a scratch directory under the label's scratch parent, an environment
+# server-side).  A request is a fixed schema: argv, ``src`` (a scratch directory under the label's scratch parent, an environment
 # and a timeout.  The launcher chooses the user, the limits and every unit property; the caller cannot.
 LAUNCHER_ENV = "ORRERY_SAMPLE_SOCKET"
 SCRATCH_ENV = "ORRERY_SAMPLE_SCRATCH"
@@ -366,13 +366,13 @@ def sample_scratch(prefix: str) -> Optional[str]:
 
 def launcher_run(argv, cwd, env, timeout, tail):
     """Run ``argv`` as the label's sample user in its own root-owned transient unit.  Returns the launcher's JSON reply
-    (returncode, stdout, stderr, timed_out, oom_killed, error).  Raises LauncherUnavailable (fail closed)."""
+    (returncode, stdout, stderr, timed_out, oom_killed, error); ``cwd`` is copied into the unit and the results copied back.  Raises LauncherUnavailable (fail closed)."""
     import json
     import socket
     reason = launcher_unavailable_reason()
     if reason:
         raise LauncherUnavailable(reason)
-    request = json.dumps({"argv": list(argv), "cwd": os.path.abspath(cwd), "env": dict(env), "timeout": float(timeout),
+    request = json.dumps({"argv": list(argv), "src": os.path.abspath(cwd), "env": dict(env), "timeout": float(timeout),
                           "tail": int(tail)}).encode() + b"\n"
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
