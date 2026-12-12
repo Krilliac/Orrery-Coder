@@ -77,7 +77,7 @@ jobs:
           printf '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>' > $D/app.csproj
           sudo chmod -R a+rwX $D
           for variant in plain ignore-xfsz ignore-xfsz-w^x-off; do
-            pre=""; envs=""
+            pre=""; envs=""; drc=0   # the step runs under bash -e: a crashing variant must not end the step
             [ "$variant" != plain ] && pre="/usr/bin/env --ignore-signal=XFSZ"
             [ "$variant" = ignore-xfsz-w^x-off ] && envs="--setenv=DOTNET_EnableWriteXorExecute=0"
             echo "DIAG variant $variant"
@@ -87,7 +87,7 @@ jobs:
               --setenv=HOME=$D --setenv=DOTNET_CLI_HOME=$D --setenv=DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 --setenv=DOTNET_NOLOGO=1 \
               --setenv=DOTNET_CLI_TELEMETRY_OPTOUT=1 --setenv=DOTNET_GENERATE_ASPNET_CERTIFICATE=false \
               --setenv=DOTNET_GCHeapHardLimit=0x40000000 --setenv=DOTNET_gcConcurrent=0 \
-              $pre /opt/orrery-dotnet8/dotnet restore app.csproj -nologo > $RUNNER_TEMP/diag.out 2>&1; echo "DIAG   exit=$?"
+              $pre /opt/orrery-dotnet8/dotnet restore app.csproj -nologo > $RUNNER_TEMP/diag.out 2>&1 && drc=0 || drc=$?; echo "DIAG   exit=$drc"
             grep -E "Exception|error|Restored|Unhandled" $RUNNER_TEMP/diag.out | head -4 | cut -c1-240 | sed 's/^/DIAG   /'
             ls -la $D/obj 2>&1 | head -4 | sed 's/^/DIAG   /'
           done
