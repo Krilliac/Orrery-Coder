@@ -313,7 +313,7 @@ def test_live_control_label_polish_and_survey_tools() -> None:
     driver = (tools / "label_survey.mjs").read_text(encoding="utf-8")
     server = (tools / "label_survey_server.py").read_text(encoding="utf-8")
     for text in (driver, server):
-        assert not re.search(r"\b[A-Za-z]:[\\/]|/Users/|8788|8789", text), "no drive letters, user paths or live ports in the tools"
+        assert not re.search(r"\b[A-Za-z]:[\\/]|/" + "Users" + r"/|8788|8789", text), "no drive letters, user paths or live ports in the tools"
     assert "labelRects()" in driver and "process.exit(failed ? 1 : 0);" in driver
     assert '("127.0.0.1", args.port)' in server and "ap.add_argument(\"--run-dir\", type=Path, required=True" in server
     assert not list(tools.glob("*.test.mjs")) and not list(tools.glob("test_*.py"))
