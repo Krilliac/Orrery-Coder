@@ -40,6 +40,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
+import hashlib
 import importlib.metadata
 import inspect
 import json
@@ -52,6 +54,7 @@ import random
 import secrets
 import shutil
 import signal
+import struct
 import sys
 import threading
 import time
@@ -1758,6 +1761,23 @@ def regroup_val_batches(batches: list[torch.Tensor], rows_per_batch: int) -> lis
     return [c.contiguous() for c in rows.split(rows_per_batch, dim=0)]
 
 
+def _batch_trace(
+    batches: list[torch.Tensor], nll_sums: list[torch.Tensor], byte_counts: list[int | None],
+) -> dict[str, Any]:
+    """Identify the exact ordered batches, including the unscored first column, without logging token IDs."""
+    digest = hashlib.sha256()
+    # Copy all detached device scalars together after evaluation. Only CPU input rows are hashed.
+    totals = torch.stack(nll_sums).cpu().tolist()
+    records = []
+    for x, nll, size in zip(batches, totals, byte_counts, strict=True):
+        rows, width = x.shape
+        digest.update(struct.pack("<QQ", rows, width))
+        ids = x.detach().cpu().long().contiguous().numpy()
+        digest.update(ids.astype("<i8", copy=False).tobytes())
+        records.append([rows, width, size, nll])
+    return {"sha256": digest.hexdigest(), "batches": records}
+
+
 @torch.no_grad()
 def evaluate_val(
     model: OrreryForCausalLM,
@@ -1766,8 +1786,12 @@ def evaluate_val(
     *,
     with_raw: bool = False,
     byte_table: torch.Tensor | None = None,
+    batch_trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate pure next-token cross-entropy (`out.ce_loss`, fallback `out.loss`) with zero aux/MTP pollution.
+
+    Passing an empty ``batch_trace`` also collects one detached NLL sum per forward into that dictionary.
+    Its entries describe the same groups used for the loss, including a possibly smaller final batch.
 
     ``with_raw`` adds the unrounded mean as ``_raw_val_loss`` (for weighted totals); the default result is unchanged.
 
@@ -1787,6 +1811,8 @@ def evaluate_val(
     loss_sum_t = torch.zeros((), device=device, dtype=torch.float32)
     val_tokens = 0
     bytes_t = torch.zeros((), dtype=torch.int64) if byte_table is not None else None
+    trace_nll: list[torch.Tensor] = []
+    trace_bytes: list[int | None] = []
     supports_pure_ce = True
     saved_mtp = None
     mtp_disabled = False
@@ -1797,8 +1823,10 @@ def evaluate_val(
             # exactly these, so they are both the count reported and the weight of this batch's mean.
             scored = int(x.shape[0]) * max(0, int(x.shape[-1]) - 1)
             val_tokens += scored
+            batch_bytes = None
             if bytes_t is not None and scored > 0:
-                bytes_t += byte_table[x[:, 1:].cpu().long()].sum()
+                batch_bytes = byte_table[x[:, 1:].cpu().long()].sum()
+                bytes_t += batch_bytes
             xb = x.to(device, non_blocking=(device.type == "cuda"))
             with training_autocast(device, cpu_bf16=use_cpu_bf16):
                 if supports_pure_ce:
@@ -1815,7 +1843,11 @@ def evaluate_val(
             ce = getattr(out, "ce_loss", None)
             loss_t = ce if ce is not None else out.loss
             # Weight by tokens so a smaller last batch (fixed token slice) does not skew the mean.
-            loss_sum_t = loss_sum_t + loss_t.detach().float() * float(scored)
+            batch_nll = loss_t.detach().float() * float(scored)
+            loss_sum_t = loss_sum_t + batch_nll
+            if batch_trace is not None:
+                trace_nll.append(batch_nll.reshape(()))
+                trace_bytes.append(int(batch_bytes) if batch_bytes is not None else None)
     finally:
         if mtp_disabled:
             raw_model.mtp_heads = saved_mtp
@@ -1840,6 +1872,8 @@ def evaluate_val(
         n_bytes = int(bytes_t.item())
         result["val_bpb"] = _bits_per_byte(mean_loss * val_tokens, n_bytes)
         result["val_bytes"] = n_bytes
+    if batch_trace is not None:
+        batch_trace.update(_batch_trace(val_batches, trace_nll, trace_bytes))
     if with_raw:
         result["_raw_val_loss"] = mean_loss
         if bytes_t is not None:
@@ -1902,6 +1936,8 @@ def evaluate_val_families(
     groups: list[tuple[str, float, list[torch.Tensor]]],
     device: torch.device,
     byte_table: torch.Tensor | None = None,
+    *,
+    batch_trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validation over several families: the headline ``val_loss`` is the weight-averaged family loss.
 
@@ -1913,7 +1949,11 @@ def evaluate_val_families(
     summed nll over summed bytes of all families (not the weighted mean: bytes, not the mix weights, are the unit).
     """
     per_family = {
-        name: evaluate_val(model, batches, device, with_raw=True, byte_table=byte_table) for name, _w, batches in groups
+        name: evaluate_val(
+            model, batches, device, with_raw=True, byte_table=byte_table,
+            batch_trace=batch_trace.setdefault(name, {}) if batch_trace is not None else None,
+        )
+        for name, _w, batches in groups
     }
     wsum = math.fsum(w for _n, w, _b in groups)
     total = math.fsum(w * per_family[n]["_raw_val_loss"] for n, w, _b in groups) / wsum
@@ -3188,6 +3228,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Rows per validation batch (default: --batch-size). The validation slice is unchanged (same tokens); "
         "only how its rows are grouped changes, and val_loss stays the token-weighted mean. Refused below 1.",
+    )
+    parser.add_argument(
+        "--val-batch-trace", action="store_true",
+        help="Include ordered batch NLL sums, shapes, byte counts and a token digest in periodic eval events. "
+        "No extra forwards. Off by default.",
     )
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument(
@@ -5204,10 +5249,12 @@ def _main_body(
         tokenizer, int(cfg.vocab_size) if getattr(cfg, "vocab_size", None) else None
     )
 
-    def _evaluate(m: OrreryForCausalLM, vb: list[torch.Tensor], dev: torch.device) -> dict[str, Any]:
+    def _evaluate(
+        m: OrreryForCausalLM, vb: list[torch.Tensor], dev: torch.device, *, batch_trace: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if val_groups:
-            return evaluate_val_families(m, val_groups, dev, byte_table=val_byte_table)
-        return evaluate_val(m, vb, dev, byte_table=val_byte_table)
+            return evaluate_val_families(m, val_groups, dev, byte_table=val_byte_table, batch_trace=batch_trace)
+        return evaluate_val(m, vb, dev, byte_table=val_byte_table, batch_trace=batch_trace)
     if _uses_shards(args):
         assert manifest_info is not None and manifest_path is not None
         if args.randomize_data_order and args.doc_shuffle:
@@ -7162,7 +7209,13 @@ def _main_body(
                     _step_boundary_save(is_last)
 
                 if need_eval:
-                    val_res, ev_seconds = _timed_eval(model, val_batches, device, evaluate=_evaluate)
+                    # The trace belongs only to the main process's periodic event, never checkpoint history.
+                    trace_fields = {}
+                    evaluate = _evaluate
+                    if is_main_process and args.val_batch_trace:
+                        trace_fields["val_batch_trace"] = {}
+                        evaluate = functools.partial(_evaluate, batch_trace=trace_fields["val_batch_trace"])
+                    val_res, ev_seconds = _timed_eval(model, val_batches, device, evaluate=evaluate)
                     eval_seconds_total += ev_seconds
                     last_eval_train_s = train_now
                     last_eval_step = steps_completed
@@ -7182,7 +7235,10 @@ def _main_body(
                     )
                     if is_main_process:
                         print(f"  EVAL step {steps_completed} (wall={total_wall_after_ev:.1f}s): {val_res}", flush=True)
-                        _log_event("eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2), **val_res, **cuda_memory_fields(device))
+                        _log_event(
+                            "eval", step=steps_completed, tokens=tokens_seen, train_seconds=round(train_now, 2),
+                            **val_res, **trace_fields, **cuda_memory_fields(device),
+                        )
 
                 if not hit_clock_cap:
                     _step_boundary_save(is_last, reached_target=hit_diloco_target)
