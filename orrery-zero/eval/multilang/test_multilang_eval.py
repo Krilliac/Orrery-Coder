@@ -25,6 +25,14 @@ def run_fixture_program(*args, **kwargs):
 TC = ex.detect_toolchains()
 
 
+def managed_blocked(lang: str) -> bool:
+    """POSIX dotnet / pwsh only run through the sample launcher; without it the (correct) result is a fail-closed infra_error."""
+    if lang not in ("cs", "ps1") or os.name != "posix":
+        return False
+    from orrery import process_containment as pc
+    return bool(pc.launcher_unavailable_reason())
+
+
 def needs(lang: str):
     return pytest.mark.skipif(not TC[lang].available, reason=f"{lang}: {TC[lang].version}")
 
@@ -113,6 +121,8 @@ GOOD_BAD = {
 def test_good_and_bad_program(lang, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
+    if managed_blocked(lang):
+        pytest.skip(f"{lang}: needs the sample launcher on POSIX")
     good, bad = GOOD_BAD[lang]
     r = run_fixture_program(lang, good)
     assert (r.passed, r.status) == (True, "pass"), r
@@ -129,6 +139,8 @@ def test_good_and_bad_program(lang, request):
 def test_compile_error(lang, src, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
+    if managed_blocked(lang):
+        pytest.skip(f"{lang}: needs the sample launcher on POSIX")
     r = run_fixture_program(lang, src)
     assert r.status == "compile_error" and not r.passed, r
 
@@ -304,6 +316,8 @@ def test_suite_shape(key):
 def test_suite_canonicals_pass_and_empty_fails(key, lang, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
+    if managed_blocked(lang):
+        pytest.skip(f"{lang}: needs the sample launcher on POSIX")
     rows = rme.load_problems(rme.SUITES[key][1])
     from concurrent.futures import ThreadPoolExecutor
 

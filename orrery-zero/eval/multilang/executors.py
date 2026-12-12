@@ -851,13 +851,28 @@ def _ps1_env(work: str) -> dict:
                                              "POWERSHELL_UPDATECHECK": "Off", **_MANAGED_GC_ENV})
 
 
+_PWSH_CRASH_BANNER = "An error has occurred that was not properly handled"
+_PWSH_CRASH_ATTEMPTS = 3  # a crashed run (banner, no completion token) is re-run before it is judged
+
+
 def _exec_ps1(src, work, tc, rt, ct, tail):
     f = Path(work, "main.ps1")
     with open(f, "w", encoding="utf-8-sig", newline="\r\n") as fh:  # BOM so non-ASCII literals parse as UTF-8
         fh.write(src)
-    return _as_infra_if_runtime_crash(
-        _run_only([tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)], work, _ps1_env(work), rt, tail,
-                  managed_runtime=True), "pwsh", tc["ps1"])
+    argv = [tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)]
+    res = None
+    for _ in range(_PWSH_CRASH_ATTEMPTS):
+        res = _run_only(argv, work, _ps1_env(work), rt, tail, managed_runtime=True)
+        if res.passed or _PWSH_CRASH_BANNER not in (res.stdout_tail or "") + (res.stderr_tail or ""):
+            break
+    if not res.passed and _PWSH_CRASH_BANNER in (res.stdout_tail or "") + (res.stderr_tail or ""):
+        # pwsh itself sometimes dies with this banner and exits 0 (CI run 150506440985).  No completion token was printed, so
+        # it can never pass; a sample can print the banner too, so the text alone is no evidence of an infrastructure fault:
+        # the harness-written probe decides, as for the other runtime-crash markers.
+        ok, probe_err = _runtime_probe("pwsh", tc["ps1"])
+        if not ok:
+            return ExecResult(False, STATUS_INFRA_ERROR, "", f"[pwsh runtime failed; probe stderr] {probe_err}", res.seconds)
+    return _as_infra_if_runtime_crash(res, "pwsh", tc["ps1"])
 
 
 def _exec_php(src, work, tc, rt, ct, tail):

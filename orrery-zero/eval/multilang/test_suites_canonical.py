@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -72,7 +73,25 @@ def _build_env(lang: str, exe: str) -> dict[str, str]:
     return env
 
 
+PWSH_CRASH_BANNER = "An error has occurred that was not properly handled"
+PWSH_CRASH_ATTEMPTS = 3
+
+
 def run_script(lang: str, exe: str, source: str, timeout: int = TIMEOUT_SECONDS) -> tuple[Optional[int], str, str, bool]:
+    """Run an assembled script.  pwsh sometimes crashes with its unhandled-error banner and exits 0 (CI run 150506440985); such a
+    run is never a pass: it is retried up to PWSH_CRASH_ATTEMPTS times and, if it crashes every time, the test fails with the full
+    output."""
+    seen = []
+    for _ in range(PWSH_CRASH_ATTEMPTS if lang == "ps1" else 1):
+        res = _run_script_once(lang, exe, source, timeout)
+        if lang != "ps1" or PWSH_CRASH_BANNER not in res[1] + res[2]:
+            return res
+        seen.append(res)
+    raise AssertionError("pwsh crashed on every attempt (unhandled-error banner): "
+                         + " || ".join(f"rc={rc} stdout={out!r} stderr={err!r}" for rc, out, err, _t in seen))
+
+
+def _run_script_once(lang: str, exe: str, source: str, timeout: int = TIMEOUT_SECONDS) -> tuple[Optional[int], str, str, bool]:
     """Run an assembled shell script in a fresh temporary directory."""
     env = _build_env(lang, exe)
     with tempfile.TemporaryDirectory(prefix=f"orrery_canon_{lang}_") as tmpdir:
@@ -152,7 +171,7 @@ def test_suite_empty_body_fails(filename: str, lang: str) -> None:
     def check_row(row: dict) -> tuple[str, Optional[int], bool, str]:
         program = row["prompt"] + empty + "\n" + row["tests"]
         rc, out, err, timed_out = run_script(lang, exe, program)
-        return row["name"], rc, timed_out, f"rc={rc} stdout={out.strip()[:200]!r} stderr={err.strip()[:200]!r}"
+        return row["name"], rc, timed_out, f"rc={rc} stdout={out.strip()[:2000]!r} stderr={err.strip()[:2000]!r}"
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(check_row, rows))
@@ -164,3 +183,20 @@ def test_suite_empty_body_fails(filename: str, lang: str) -> None:
                                  + "; ".join(d for name, _rc, _to, d in results if name in unexpected_pass))
     assert not timed_out, f"{filename}: empty body timed out for {timed_out}"
     assert len(rows) == EXPECTED_SUITE_SIZE, f"{filename}: expected {EXPECTED_SUITE_SIZE} rejected tasks, got {len(rows)}"
+
+
+def test_pwsh_crash_banner_is_retried_and_never_a_pass(monkeypatch):
+    banner = PWSH_CRASH_BANNER + ". Additional information is shown below."
+    calls = []
+
+    def once(lang, exe, source, timeout=0):
+        calls.append(1)
+        return (0, banner, "", False) if len(calls) < 3 else (0, "ok", "", False)
+    monkeypatch.setattr(sys.modules[__name__], "_run_script_once", once)
+    assert run_script("ps1", "pwsh", "x") == (0, "ok", "", False) and len(calls) == 3  # two crashes, then a real result
+    calls.clear()
+    monkeypatch.setattr(sys.modules[__name__], "_run_script_once", lambda *a, **k: (0, banner, "", False))
+    with pytest.raises(AssertionError, match="crashed on every attempt"):
+        run_script("ps1", "pwsh", "x")
+    monkeypatch.setattr(sys.modules[__name__], "_run_script_once", lambda *a, **k: (0, banner, "", False))
+    assert run_script("sh", "sh", "x") == (0, banner, "", False)  # only pwsh is retried

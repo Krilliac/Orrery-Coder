@@ -22,6 +22,9 @@ from orrery import process_containment as pc
 REPO = Path(__file__).resolve().parents[3]
 TC = ex.detect_toolchains()
 LAUNCHER = os.name == "posix" and not pc.launcher_unavailable_reason()
+# on POSIX a managed runtime (dotnet / pwsh) only runs through the launcher, otherwise the result is a fail-closed infra_error
+needs_managed = pytest.mark.skipif(os.name == "posix" and not LAUNCHER,
+                                   reason="POSIX managed runtimes need the sample launcher (ORRERY_SAMPLE_SOCKET / ORRERY_SAMPLE_SCRATCH)")
 needs_launcher = pytest.mark.skipif(not LAUNCHER, reason="needs the sample launcher (ORRERY_SAMPLE_SOCKET / ORRERY_SAMPLE_SCRATCH)")
 
 
@@ -36,6 +39,7 @@ MARKERS = [
     "   at Microsoft.PowerShell.UnmanagedPSEntry.Start(System.String[], Int32)",
 ]
 TCX = ex.Toolchain(True, "x", "dotnet", {})
+TCX_PS = {"ps1": ex.Toolchain(True, "7", "pwsh", {})}
 
 
 @pytest.fixture
@@ -121,6 +125,7 @@ _PS_MARKER_PROGRAMS = [
 ]
 
 
+@needs_managed
 @pytest.mark.skipif(not TC["cs"].available, reason=f"cs: {TC['cs'].version}")
 @pytest.mark.parametrize("src", _CS_MARKER_PROGRAMS)
 def test_generated_csharp_printing_markers_stays_fail(src):
@@ -128,6 +133,7 @@ def test_generated_csharp_printing_markers_stays_fail(src):
     assert r.status == "fail" and not r.passed, r
 
 
+@needs_managed
 @pytest.mark.skipif(not TC["ps1"].available, reason=f"ps1: {TC['ps1'].version}")
 @pytest.mark.parametrize("src", _PS_MARKER_PROGRAMS)
 def test_generated_powershell_printing_markers_stays_fail(src):
@@ -135,12 +141,14 @@ def test_generated_powershell_printing_markers_stays_fail(src):
     assert r.status == "fail" and not r.passed, r
 
 
+@needs_managed
 @pytest.mark.skipif(not TC["ps1"].available, reason="no pwsh")
 def test_real_pwsh_probe_succeeds():
     ok, err = ex._probe_ps1(TC["ps1"], 4096)
     assert ok, err
 
 
+@needs_managed
 @pytest.mark.skipif(not TC["cs"].available, reason="no dotnet")
 def test_real_dotnet_probe_succeeds():
     ok, err = ex._probe_cs(TC["cs"], 4096)
@@ -205,6 +213,7 @@ class Problem {
 ]
 
 
+@needs_managed
 @pytest.mark.skipif(not TC["cs"].available, reason=f"cs: {TC['cs'].version}")
 @pytest.mark.parametrize("name,src", _CS_GOLD, ids=[g[0] for g in _CS_GOLD])
 def test_gold_csharp_items_pass_and_wrong_ones_fail(name, src):
@@ -690,6 +699,49 @@ def test_a_named_mutex_works_in_the_sample_unit():
            'm.WaitOne(); m.ReleaseMutex(); System.Console.WriteLine("MUTEX_OK"); } }\n')
     r = ex.run_program("cs", src, allow_unsandboxed_exec=True, timeout=180)
     assert r.passed and "MUTEX_OK" in r.stdout_tail, (r.status, r.stdout_tail, r.stderr_tail)
+
+
+@pytest.mark.skipif(os.name != "posix" or LAUNCHER, reason="only without a sample launcher on POSIX")
+@pytest.mark.parametrize("lang,src", [("cs", 'class P { static void Main() { System.Console.WriteLine("hi"); } }\n'),
+                                     ("ps1", 'Write-Output "hi"\n')])
+def test_without_a_launcher_managed_runtimes_fail_closed(lang, src):
+    if not TC[lang].available:
+        pytest.skip(f"{lang}: {TC[lang].version}")
+    r = ex.run_program(lang, src, allow_unsandboxed_exec=True, timeout=60)
+    assert r.status == "infra_error" and not r.passed, r
+    assert "launcher" in r.stderr_tail, r
+
+
+def _ps_work(tmp_path):
+    (tmp_path / "w").mkdir()
+    return str(tmp_path / "w")
+
+
+def _pwsh_crash_result(passed=False):
+    banner = "An error has occurred that was not properly handled. Additional information is shown below. The PowerShell process will exit."
+    return ex.ExecResult(passed, ex.STATUS_PASS if passed else ex.STATUS_FAIL, "ok\n" if passed else banner, "", 0.1)
+
+
+def test_a_pwsh_crash_banner_is_retried(monkeypatch, tmp_path):
+    seq = [_pwsh_crash_result(), _pwsh_crash_result(), _pwsh_crash_result(True)]
+    monkeypatch.setattr(ex, "_run_only", lambda *a, **k: seq.pop(0))
+    r = ex._exec_ps1("x", _ps_work(tmp_path), TCX_PS, 5, 5, 1000)
+    assert r.passed and not seq
+
+
+def test_a_pwsh_crash_banner_with_a_broken_runtime_is_infra_error(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ex, "_run_only", lambda *a, **k: calls.append(1) or _pwsh_crash_result())
+    monkeypatch.setattr(ex, "_runtime_probe", lambda rt, tc: (False, "pwsh is dead"))
+    r = ex._exec_ps1("x", _ps_work(tmp_path), TCX_PS, 5, 5, 1000)
+    assert r.status == ex.STATUS_INFRA_ERROR and not r.passed and "pwsh is dead" in r.stderr_tail and len(calls) == 3
+
+
+def test_a_sample_printing_the_banner_with_a_healthy_runtime_stays_a_fail(monkeypatch, tmp_path):
+    monkeypatch.setattr(ex, "_run_only", lambda *a, **k: _pwsh_crash_result())
+    monkeypatch.setattr(ex, "_runtime_probe", lambda rt, tc: (True, ""))
+    r = ex._exec_ps1("x", _ps_work(tmp_path), TCX_PS, 5, 5, 1000)
+    assert r.status == ex.STATUS_FAIL and not r.passed  # sample text cannot buy an infra_error or a pass
 
 
 def test_launcher_command_puts_dashdash_before_argv():
