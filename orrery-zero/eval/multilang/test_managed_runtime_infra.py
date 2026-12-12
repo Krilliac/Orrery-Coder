@@ -282,3 +282,37 @@ def test_gold_csharp_items_pass_and_wrong_ones_fail(name, src):
         if "BelowZero" in src or "HasClose" in src else src.replace("0.5f", "0.75f")
     bad = ex.run_program("cs", wrong, allow_unsandboxed_exec=True)
     assert bad.status == "fail" and not bad.passed, bad
+
+
+@pytest.mark.skipif(os.name != "posix", reason="RLIMIT_AS / RLIMIT_DATA are POSIX only")
+def test_posix_shared_mappings_are_not_counted_by_rlimit_data():
+    """Documents the residual: 3 GiB of MAP_SHARED|MAP_ANONYMOUS memory, written to, is NOT stopped by RLIMIT_DATA (2 GiB);
+    only RLIMIT_AS bounds it.  If this test starts failing the bound changed: update the wording in process_containment.py,
+    executors.py and ops/README.md."""
+    shared = ("import mmap;m=mmap.mmap(-1,%s,flags=mmap.MAP_SHARED|mmap.MAP_ANONYMOUS,prot=mmap.PROT_READ|mmap.PROT_WRITE)\n"
+              "for o in range(0,len(m),4096): m[o]=1\n")
+    env = dict(os.environ)
+
+    def run(code, managed):
+        return ex.run_process([sys.executable, "-c", code], cwd=".", env=env, timeout=60, managed_runtime=managed)
+
+    assert run(shared % "3<<30", True).returncode == 0           # shared 3 GiB passes under DATA=2 GiB / AS=12 GiB
+    assert run(shared % "1<<30", False).returncode == 0
+    assert run(shared % "3<<30", False).returncode != 0          # the plain 2 GiB RLIMIT_AS does stop it
+    assert run(shared % "13<<30", True).returncode != 0          # and the raised 12 GiB RLIMIT_AS stops 13 GiB
+
+
+def test_probe_failure_expires_after_the_cooldown_but_success_stays_cached(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(ex.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ex, "_PROBE_CACHE", {})
+    results = [(False, "transient"), (True, ""), (True, "never")]
+    calls = []
+    monkeypatch.setattr(ex, "_probe_cs", lambda tc, tail: calls.append(1) or results[len(calls) - 1])
+    assert ex._runtime_probe("dotnet", TCX) == (False, "transient")
+    now[0] += ex._CS_ERROR_COOLDOWN_S - 1
+    assert ex._runtime_probe("dotnet", TCX) == (False, "transient") and len(calls) == 1   # still cached
+    now[0] += 2
+    assert ex._runtime_probe("dotnet", TCX) == (True, "") and len(calls) == 2             # expired: re-probed
+    now[0] += 10 * ex._CS_ERROR_COOLDOWN_S
+    assert ex._runtime_probe("dotnet", TCX) == (True, "") and len(calls) == 2             # success never expires

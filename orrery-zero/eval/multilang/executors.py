@@ -232,8 +232,9 @@ def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = 
     POSIX descendants that leave the group escape its cleanup.
 
     ``managed_runtime`` (dotnet, pwsh) raises the POSIX RLIMIT_AS cap from 2 GiB to MANAGED_RUNTIME_MEMORY_BYTES (CoreCLR
-    reserves more virtual memory than 2 GiB at start-up) and sets RLIMIT_DATA to 2 GiB, so real per-process memory (and
-    that of children, which inherit rlimits) stays bounded; it is not an aggregate cap.  No filesystem or network isolation.
+    reserves more virtual memory than 2 GiB at start-up) and sets RLIMIT_DATA to 2 GiB.  Private memory is then bounded at
+    2 GiB per process (children inherit); shared / shmem mappings are bounded only by RLIMIT_AS (12 GiB per process).
+    Limits are per process, not aggregated: with N workers the total can be a multiple.  No filesystem or network isolation.
     """
     t0 = time.monotonic()
     limits = {"memory_bytes": MANAGED_RUNTIME_MEMORY_BYTES} if managed_runtime else {}
@@ -500,8 +501,9 @@ _CSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
 # off so no background GC thread is created.  The values are hex, as the DOTNET_ GC settings require.  The variables are
 # not POSIX-specific: they also apply to dotnet / pwsh on Windows, where the 2 GiB job limit is the memory bound.
 # (DOTNET_GCgen0size was dropped: it is not a documented .NET 8 setting and is ignored by the regions GC.)
-# Real memory per process is bounded by RLIMIT_DATA (2 GiB, set next to the raised RLIMIT_AS in
-# process_containment.MANAGED_RUNTIME_MEMORY_BYTES), not by this heap limit; the heap limit can be raised by managed code.
+# Private memory per process is bounded by RLIMIT_DATA (2 GiB, set next to the raised RLIMIT_AS in
+# process_containment.MANAGED_RUNTIME_MEMORY_BYTES), not by this heap limit (managed code can raise it).  RLIMIT_DATA does not
+# count shared mappings: those are bounded only by RLIMIT_AS (12 GiB per process).  Per process, not aggregated.
 _MANAGED_GC_ENV = {"DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent": "0"}
 
 # Text a dotnet / pwsh start-up crash writes to stderr.  The sample's own stderr can contain the same text, so a match is
@@ -568,9 +570,13 @@ def _runtime_probe(runtime: str, tc: Toolchain, tail: int = DEFAULT_OUTPUT_TAIL)
     """``(ok, stderr)`` of a trivial harness-written program of this runtime; cached per runtime and limit set."""
     key = (runtime, tc.exe, MANAGED_RUNTIME_MEMORY_BYTES, tuple(sorted(_MANAGED_GC_ENV.items())))
     with _PROBE_LOCK:
-        if key not in _PROBE_CACHE:
-            _PROBE_CACHE[key] = (_probe_cs if runtime == "dotnet" else _probe_ps1)(tc, tail)
-        return _PROBE_CACHE[key]
+        hit = _PROBE_CACHE.get(key)
+        # A success stays cached for the process; a failure is retried after the cooldown, so one transient failure
+        # (memory pressure, a slow disk) cannot mark every later marker-bearing sample an infra_error for the whole eval.
+        if hit is None or (not hit[0] and time.monotonic() >= hit[2]):
+            ok, err = (_probe_cs if runtime == "dotnet" else _probe_ps1)(tc, tail)
+            hit = _PROBE_CACHE[key] = (ok, err, time.monotonic() + _CS_ERROR_COOLDOWN_S)
+        return hit[0], hit[1]
 
 
 def _as_infra_if_runtime_crash(res: ExecResult, runtime: str, tc: Toolchain) -> ExecResult:

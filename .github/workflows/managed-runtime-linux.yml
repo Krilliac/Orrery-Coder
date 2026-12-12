@@ -56,6 +56,8 @@ jobs:
           orrery-zero/eval/multilang/test_audit_evalml.py
           orrery-zero/tooluse/test_containment_round2.py
           orrery-zero/tooluse/test_security_execution.py
+      - name: C# GC.RefreshMemoryLimit sample must fail; shared-mmap sample is reported
+        run: python orrery-zero/ops/check_managed_runtime_samples.py
       - name: Measure the smallest working limits
         if: always()
         run: python orrery-zero/ops/measure_managed_runtime_limits.py

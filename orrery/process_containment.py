@@ -17,11 +17,12 @@ IS_WINDOWS = os.name == "nt"
 JOB_MEMORY_BYTES = 2 << 30
 # POSIX only: RLIMIT_AS ceiling for managed runtimes (.NET CoreCLR, PowerShell).  Their GC reserves a large virtual
 # range up front, which a 2 GiB address-space cap refuses (``GC heap initialization failed with error 0x8007000E``).
-# RLIMIT_AS is therefore raised to this value, and RLIMIT_DATA is set to JOB_MEMORY_BYTES next to it: RLIMIT_DATA counts
-# brk and private writable mappings (committed heap, stacks), is enforced by the kernel and is inherited by children, so
-# per-process real memory stays at 2 GiB.  The raised AS value only allows reserved (PROT_NONE) address space.  Neither
-# limit is an aggregate cap across the process tree, and there is no filesystem or network isolation.  Windows keeps the
-# 2 GiB job limit and ignores this value.
+# RLIMIT_AS is therefore raised to this value, and RLIMIT_DATA is set to JOB_MEMORY_BYTES next to it.  What is bounded:
+# PRIVATE memory (brk and private writable mappings: heap, stacks) is bounded at 2 GiB per process by RLIMIT_DATA, which
+# the kernel enforces and children inherit.  SHARED mappings (MAP_SHARED anonymous, memfd, shmem) are NOT counted by
+# RLIMIT_DATA: they are bounded only by RLIMIT_AS, i.e. 12 GiB per process.  Both limits are per process, not an
+# aggregate across the process tree, so with several workers the total can be a multiple of these values.  There is no
+# filesystem or network isolation.  Windows keeps the 2 GiB job limit and ignores this value.
 # Measured on Linux with dotnet 8.0.428 / pwsh 7.6.10 (managed-runtime-linux workflow): the smallest RLIMIT_AS that works is
 # 4.0 GiB (pwsh), 7.5 GiB (dotnet run) and 8.3 GiB (dotnet build); 12 GiB leaves about 1.45x headroom over the largest.
 MANAGED_RUNTIME_MEMORY_BYTES = 12 << 30
