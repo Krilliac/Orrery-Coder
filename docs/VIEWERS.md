@@ -129,7 +129,12 @@ Cathedral HUD appends "· stale", "· stopped" or "· no backend" to its step / 
 <img alt="Loss and held-out val_bpb chart in Relay range: a short blue local-loss segment before a dashed hand-off line at 2.224 B tokens and step 12,600, eleven green cloud val_bpb points on the right axis between about 0.70 and 0.94, and the gold cloud training loss with its EMA around 1.25 to 1.35 at the right." src="media/command_center_loss_chart.jpg" width="880">
 
 The step axis of this chart is the dashboard's step label ($12{,}600 + \text{cloud step}$ after the
-hand-off); a cloud step holds 262,144 tokens, a local step 131,072 ([TRAINING.md §3.2](TRAINING.md#32-batch-size)).
+hand-off). A cloud step holds 262,144 tokens. The initial local run used 131,072 per main step, and
+the later local continuation uses 262,144 ([TRAINING.md §3.2](TRAINING.md#32-batch-size)).
+The local estimate adds main steps since the last sync at that sync’s measured tokens per main step.
+The committed counter includes only accepted work at completed syncs. After a restart the readouts
+show a dash until a count is available. A dash in the peer-loss readout means the log cannot
+establish a count for this run.
 Local and cloud val_bpb use different validation slices and are not comparable.
 
 <img alt="HF cloud GPU speed chart: warm tokens per second over about 2,290 burst steps, flat near 50 k with six brief dips marked in red, a dashed median at 50.9 k and a dashed local 2-GPU baseline at 15 k labelled cloud times 3.4." src="media/command_center_throughput.jpg" width="880">
@@ -479,8 +484,11 @@ necessarily the neighbouring snapshot on the timeline: `hf_step_0013426` is meas
 (+933 M tokens). Circuit `ds` is the exception and uses the preceding timeline snapshot (`sync_all`).
 
 **Snapshot validation numbers.** `val_loss`/`val_bpb` in a snapshot are not evaluated on that
-checkpoint. Local snapshots copy the nearest evaluation at or before the snapshot step (+10 steps
-tolerance; `lookup_step_telemetry`). Cloud snapshots pulled before the 2026-12-10 fix carry the
+checkpoint. For a local snapshot, `lookup_step_telemetry` uses the latest recorded sync and evaluation
+at or before the saved step in the same run. The label reports committed tokens. A snapshot with
+unknown progress remains in the API with a null count, outside the token timeline. A rescan can
+correct measurements for an available local checkpoint. Cached snapshots whose source has rotated
+out keep their historical measurements. Cloud snapshots pulled before the 2026-12-10 fix carry the
 evaluation that was current at pull time (for `hf_step_0013426` the cloud-step-1,000 evaluation,
 val_loss 1.6145, val_bpb 0.7585); later pulls use the evaluation at or before the checkpoint's own step
 (`eval_at_or_before` in `hf_cloud_bridge.py`).

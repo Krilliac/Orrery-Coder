@@ -254,6 +254,49 @@ def list_windows_processes(timeout: float = 8.0) -> list[dict[str, Any]] | None:
     return [p for p in parsed if isinstance(p, dict) and p.get("ProcessId") is not None]
 
 
+def _counter(value: Any) -> int | None:
+    """Accept recorded nonnegative integer counters without coercing booleans, strings or floats."""
+    return value if type(value) is int and value >= 0 else None
+
+
+def _active_peer_losses(run_dir: Path, active_rid: str, run_ids: list[str]) -> tuple[int | None, str | None]:
+    """Use one explicitly run-scoped coordinator log. Unmarked stderr cannot establish ownership.
+
+    Logs may mirror each other, so select the largest observed count from a single source instead of
+    summing them. Read-only and local to the caller, with no shared state or background work.
+    """
+    best: tuple[int, str] | None = None
+    unattributed = False
+    known = set(run_ids)
+    names = {p.name for p in run_dir.glob("coordinator*_live*.log") if p.is_file()}
+    for name in sorted(names):
+        try:
+            text = read_text_auto(run_dir / name, max_bytes=512_000)
+        except OSError:
+            # Rotation during polling cannot establish a zero-error observation.
+            unattributed = True
+            continue
+        # Tokenize once per line regardless of the number of previous restarts.
+        scope = None
+        seen = False
+        count = 0
+        if active_rid not in text and "PeerLost:" not in text and "remote peer disconnected" not in text:
+            continue
+        for line in text.splitlines():
+            mentioned = known.intersection(re.findall(r"[A-Za-z0-9_-]+", line))
+            if mentioned:
+                scope = next(iter(mentioned)) if len(mentioned) == 1 else None
+                seen = seen or scope == active_rid
+            drops = line.count("PeerLost:") or int("remote peer disconnected" in line)
+            if drops and scope is None:
+                unattributed = True
+            elif scope == active_rid:
+                count += drops
+        if seen and (best is None or count > best[0]):
+            best = count, name
+    return best if best is not None and not unattributed else (None, None)
+
+
 class CommandCenterState:
     """Thread-safe telemetry cache, process controller, and CPU-only job manager."""
 
@@ -292,6 +335,8 @@ class CommandCenterState:
                 rec = json.loads(raw)
             except Exception:
                 continue
+            if not isinstance(rec, dict):
+                continue
             rid = str(rec.get("run_id") or "unknown")
             if rid not in runs:
                 runs[rid] = []
@@ -319,7 +364,7 @@ class CommandCenterState:
         by_step: dict[int, dict[str, Any]] = {}
         for rid in run_order:
             for r in runs[rid]:
-                if r.get("event") == "train" and r.get("step") is not None:
+                if r.get("event") == "train" and _counter(r.get("step")) is not None:
                     st = int(r["step"])
                     by_step[st] = {
                         "step": st,
@@ -343,7 +388,7 @@ class CommandCenterState:
         # Deduplicate eval points by step (keep latest run)
         eval_by_step: dict[int, dict[str, Any]] = {}
         for e in all_evals:
-            if e.get("step") is not None:
+            if _counter(e.get("step")) is not None:
                 eval_by_step[int(e["step"])] = e
         eval_series = [eval_by_step[k] for k in sorted(eval_by_step.keys())]
 
@@ -352,7 +397,9 @@ class CommandCenterState:
         for rid in run_order:
             rs = [r for r in runs[rid] if r.get("event") == "diloco_sync"]
             for idx, s in enumerate(rs):
-                ver = int(s.get("version") or 0)
+                ver = _counter(s.get("version"))
+                if ver is None:
+                    continue
                 committed_tps = None
                 main_tps = None
                 node1_tps = None
@@ -408,39 +455,42 @@ class CommandCenterState:
             except Exception:
                 pass
         if steady_committed_tps is None:
-            valid_rounds = [x for x in sync_series if x.get("committed_tok_s")]
+            valid_rounds = [x for x in sync_series if x.get("run_id") == active_rid and x.get("committed_tok_s")]
             if valid_rounds:
                 recent = valid_rounds[-5:]
                 steady_committed_tps = round(sum(x["committed_tok_s"] for x in recent) / len(recent), 1)
                 steady_main_tps = round(sum(x["main_tok_s"] or 0 for x in recent) / len(recent), 1)
                 steady_node1_tps = round(sum(x["node1_tok_s"] or 0 for x in recent) / len(recent), 1)
 
-        last_train = trains[-1] if trains else (train_series[-1] if train_series else {})
-        last_sync = syncs[-1] if syncs else (sync_series[-1] if sync_series else {})
-        last_eval = eval_series[-1] if eval_series else {}
+        # Current cards use only the active run. Historical series remain available for charts.
+        last_train = trains[-1] if trains else {}
+        valid_syncs = [row for row in syncs if _counter(row.get("global_tokens_seen")) is not None
+                       and _counter(row.get("step")) is not None]
+        last_sync = valid_syncs[-1] if valid_syncs else {}
+        last_eval = next((e for e in reversed(all_evals) if e["run_id"] == active_rid), {})
+        diloco = any(row.get("event") == "diloco_sync" for rows in runs.values() for row in rows)
+        gtok_available = bool(last_sync) or (not diloco and _counter(last_train.get("tokens")) is not None)
+        gtok = _counter(last_sync.get("global_tokens_seen")) if last_sync else None
+        if gtok is None:
+            gtok = (_counter(last_train.get("tokens")) or 0) if not diloco else 0
+        gtok_est = gtok
+        main_tokens_per_step = None
+        if last_sync:
+            main_tokens = _counter(last_sync.get("main_tokens"))
+            main_steps = _counter(last_sync.get("main_steps"))
+            if main_tokens is not None and main_tokens > 0 and main_steps and main_tokens % main_steps == 0:
+                main_tokens_per_step = main_tokens // main_steps
+            train_step = _counter(last_train.get("step"))
+            if main_tokens_per_step is not None and train_step is not None:
+                gtok_est += max(0, train_step - last_sync["step"]) * main_tokens_per_step
 
-        # Estimate current global tokens (last sync + main steps since last sync * 131072)
-        gtok = int(last_sync.get("global_tokens_seen") or last_train.get("tokens") or 0)
-        if last_train and last_sync and last_train.get("step") and last_sync.get("step"):
-            extra_main_steps = max(0, int(last_train["step"]) - int(last_sync["step"]))
-            gtok_est = gtok + extra_main_steps * 131072
-        else:
-            gtok_est = gtok
-
-        # Count PeerLost disconnects in active run from coordinator_live.log
-        active_drops = 0
-        clog = self.run_dir / "coordinator_live.log"
-        if clog.is_file():
-            txt = read_text_auto(clog, max_bytes=512_000)
-            idx = txt.rfind(active_rid)
-            if idx >= 0:
-                active_drops = txt[idx:].count("PeerLost:")
+        active_drops, peer_loss_source = _active_peer_losses(self.run_dir, active_rid, run_order)
 
         rate_for_eta = steady_committed_tps or float(last_train.get("tokens_per_sec") or 0) or 0.0
         next_stage_b = next((m for m in STAGE_MILESTONES_B if m * 1e9 > gtok_est), STAGE_MILESTONES_B[-1])
-        eta_next_stage_h = round((next_stage_b * 1e9 - gtok_est) / (rate_for_eta * 3600.0), 2) if rate_for_eta > 100 else None
-        eta_pre_decay_h = round(max(0.0, 12.75e9 - gtok_est) / (rate_for_eta * 3600.0), 1) if rate_for_eta > 100 else None
-        eta_15b_h = round(max(0.0, DEFAULT_TOTAL_TOKENS - gtok_est) / (rate_for_eta * 3600.0), 1) if rate_for_eta > 100 else None
+        eta_next_stage_h = round((next_stage_b * 1e9 - gtok_est) / (rate_for_eta * 3600.0), 2) if gtok_available and rate_for_eta > 100 else None
+        eta_pre_decay_h = round(max(0.0, 12.75e9 - gtok_est) / (rate_for_eta * 3600.0), 1) if gtok_available and rate_for_eta > 100 else None
+        eta_15b_h = round(max(0.0, DEFAULT_TOTAL_TOKENS - gtok_est) / (rate_for_eta * 3600.0), 1) if gtok_available and rate_for_eta > 100 else None
 
         return {
             "exists": True,
@@ -448,11 +498,13 @@ class CommandCenterState:
             "run_count": len(run_order),
             "step": last_train.get("step", 0),
             "main_tokens": last_train.get("tokens", 0),
-            "global_tokens_committed": gtok,
-            "global_tokens_est": gtok_est,
+            "global_tokens_committed": gtok if gtok_available else None,
+            "global_tokens_est": gtok_est if gtok_available else None,
+            "global_tokens_available": gtok_available,
+            "main_tokens_per_step": main_tokens_per_step,
             "total_tokens_budget": DEFAULT_TOTAL_TOKENS,
-            "progress_pct": round((gtok_est / DEFAULT_TOTAL_TOKENS) * 100.0, 3),
-            "next_stage_b": next_stage_b,
+            "progress_pct": round((gtok_est / DEFAULT_TOTAL_TOKENS) * 100.0, 3) if gtok_available else None,
+            "next_stage_b": next_stage_b if gtok_available else None,
             "eta_next_stage_h": eta_next_stage_h,
             "eta_pre_decay_h": eta_pre_decay_h,
             "eta_15b_h": eta_15b_h,
@@ -472,6 +524,8 @@ class CommandCenterState:
             "fp8_decay_active": bool(last_sync.get("fp8_decay_active", False)),
             "phase": last_sync.get("phase"),
             "active_run_peer_lost": active_drops,
+            "active_run_peer_lost_available": active_drops is not None,
+            "active_run_peer_lost_source": peer_loss_source,
             "last_train_utc": last_train.get("time_utc"),
             "last_sync_utc": last_sync.get("time_utc"),
             "last_eval": last_eval,
@@ -1224,10 +1278,14 @@ def merge_cloud_into_metrics(
     metrics["progress_status_reason"] = cloud.get("progress_status_reason")
     metrics["eta_suspended"] = not progress_fresh
     metrics["eta_suspended_reason"] = None if progress_fresh else cloud.get("progress_status_reason")
-    metrics["global_tokens_committed"] = max(int(metrics.get("global_tokens_committed") or 0), c_gtok)
-    metrics["global_tokens_est"] = eff_gtok
-    metrics["progress_pct"] = round((eff_gtok / DEFAULT_TOTAL_TOKENS) * 100.0, 3)
-    metrics["next_stage_b"] = next_stage_b
+    available = _counter(cloud.get("global_tokens")) is not None or _counter(metrics.get("global_tokens_est")) is not None
+    metrics["global_tokens_available"] = available
+    if not available:
+        rate_for_eta = 0.0
+    metrics["global_tokens_committed"] = max(int(metrics.get("global_tokens_committed") or 0), c_gtok) if available else None
+    metrics["global_tokens_est"] = eff_gtok if available else None
+    metrics["progress_pct"] = round((eff_gtok / DEFAULT_TOTAL_TOKENS) * 100.0, 3) if available else None
+    metrics["next_stage_b"] = next_stage_b if available else None
     metrics["eta_next_stage_h"] = round((next_stage_b * 1e9 - eff_gtok) / (rate_for_eta * 3600.0), 2) if rate_for_eta > 100 else None
     metrics["eta_pre_decay_h"] = round(max(0.0, 12.75e9 - eff_gtok) / (rate_for_eta * 3600.0), 1) if rate_for_eta > 100 else None
     metrics["eta_15b_h"] = round(max(0.0, DEFAULT_TOTAL_TOKENS - eff_gtok) / (rate_for_eta * 3600.0), 1) if rate_for_eta > 100 else None
