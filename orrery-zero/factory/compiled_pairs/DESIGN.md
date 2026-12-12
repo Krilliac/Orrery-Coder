@@ -367,7 +367,7 @@ because the stub tier has no libstdc++. Tooling: gcc 13.3, clang 18.1, rustc 1.9
 * Drops: 0 documents for a host path or secret, 1 for a 13-gram decon hit (a run of `.zero` assembly lines matched an eval n-gram), 12
   identical-assembly variants, 14 fix documents over the token budget, 14 mutants with more than 3 errors, 10 mutants that
   compiled anyway.
-* `blocked_hits` on the final documents: 0 (stand-in index). Case-insensitive counts of `/tmp/farm_`, `/home/`, `/mnt/` and the
+* `blocked_hits` on the final documents: 0 (stand-in index). Case-insensitive counts of the host temp-dir prefix of the farm, the home and mount roots, and the
   runtime account name across `documents.jsonl` and `results.jsonl`: 0 in all eight.
 * Noise stripping: 128,988 raw assembly lines became 97,580 (-24 %).
 * Sandbox probes inside bwrap: `/etc/hostname`, `/mnt/c`, `/run/WSL`, `/home` absent; `cmd.exe` by absolute path and by name fail

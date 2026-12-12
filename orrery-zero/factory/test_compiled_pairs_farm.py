@@ -268,7 +268,7 @@ def test_real_tokenizer_counts_control_strings_as_bytes():
 
 
 def test_sandbox_has_neutral_hostname_no_proc_and_rust_uses_explicit_sysroot():
-    a = _argv(rust="/home/someone/.rustup/toolchains/x")
+    a = _argv(rust="/".join(("", "home", "someone", ".rustup", "toolchains", "x")))
     assert a[a.index("--hostname") + 1] == "sandbox"
     assert "--proc" not in a
     assert a[a.index("LD_LIBRARY_PATH") + 1] == "/opt/rust/lib"

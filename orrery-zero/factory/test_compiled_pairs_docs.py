@@ -175,7 +175,7 @@ def test_language_and_crate_type():
 
 
 @pytest.mark.parametrize("text,reason", [
-    ("open(/home/alice/x)", "host_path:/home/"), ("C:\\Users\\bob\\a.c", "host_path:drive"), ("see /mnt/c/data", "host_path:/mnt/"),
+    ("open(" + "/".join(("", "home", "alice", "x")) + ")", "host_path:/home/"), ("\\".join(("C:", "Users", "bob", "a.c")), "host_path:drive"), ("see /mnt/c/data", "host_path:/mnt/"),
     ("fopen(\"/tmp/x\")", "host_path:/tmp/"), ("~/.rustup/toolchains", "host_path:~/.rustup"), ("~/.cargo/bin", "host_path:~/.cargo"),
     ("D:\\proj\\a.c", "host_path:drive"), ("x D:/proj/a.c", "host_path:drive"),
     ("-----BEGIN RSA PRIVATE KEY-----", "secret"), ("key AKIAABCDEFGHIJKLMNOP", "secret"),

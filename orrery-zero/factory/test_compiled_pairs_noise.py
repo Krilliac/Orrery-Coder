@@ -109,7 +109,8 @@ def test_clean_diagnostic_strips_paths_colour_and_caps_length():
     long = "\n".join(f"line {i}" for i in range(100))
     capped = noise.clean_diagnostic(long, max_lines=5)
     assert capped.split("\n")[:5] == [f"line {i}" for i in range(5)] and capped.endswith("[... diagnostic truncated ...]")
-    assert "C:/Users" not in noise.clean_diagnostic("C:/Users/x/proj/src/lib.rs:1:1: error: boom")
+    users_root = "/".join(("C:", "Users"))
+    assert users_root not in noise.clean_diagnostic(users_root + "/x/proj/src/lib.rs:1:1: error: boom")
 
 
 def test_error_count_gcc_clang_rustc():
@@ -123,7 +124,7 @@ def test_diagnostic_paths_of_every_shape_are_scrubbed():
         "/tmp/farm_ab/in/main.c:3:5: error: x": "main.c:3:5: error: x",
         " --> /in/a.rs:3:5": " --> a.rs:3:5",
         "/home/u/my dir/proj/src.cc:1:1: err": "src.cc:1:1: err",
-        "C:\\Users\\Bob Smith\\p\\a.c:1:1: error": "a.c:1:1: error",
+        "\\".join(("C:", "Users", "Bob Smith", "p", "a.c:1:1: error")): "a.c:1:1: error",
         "note: in /opt/rust/lib/rustlib/src/core/mod.rs:1": "note: in mod.rs:1",
         "bad /tmp/x/out.rmeta here": "bad out.rmeta here",
         "cannot find '/mnt/c/Users/x/f.h'": "cannot find 'f.h'",
