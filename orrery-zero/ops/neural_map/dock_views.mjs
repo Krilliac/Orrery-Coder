@@ -227,3 +227,82 @@ export function installDocks() {
     },
   };
 }
+
+
+export function activeView(prompt, comparing, training) {
+  if (training) return 'training';
+  if (prompt) return comparing ? 'compare' : 'prompt';
+  return 'explore';
+}
+
+export function installModes(closeDialogs) {
+  const nav = document.getElementById('nc-modes');
+  const explore = document.getElementById('nc-explore');
+  const compare = document.getElementById('nc-compare');
+  const compact = window.matchMedia('(max-width: 960px)');
+  const chooser = node('div', 'nc-switch hud-el');
+  chooser.setAttribute('role', 'group');
+  chooser.setAttribute('aria-label', 'Side panels');
+  const openDock = id => {
+    document.body.dataset.openDock = id;
+    for (const b of chooser.children) b.setAttribute('aria-expanded', String(b.getAttribute('aria-controls') === id));
+    if (id) {
+      document.getElementById(id).classList.remove('dock-collapsed');
+      // Recalculate chart backing pixels at the now-visible width.
+      window.dispatchEvent(new Event('resize'));
+    }
+  };
+  for (const [id, name] of [['left-dock','Scene'], ['right-dock','Inspector']]) {
+    const b = node('button','btn',name);
+    b.type = 'button';
+    b.setAttribute('aria-controls',id);
+    b.setAttribute('aria-expanded','false');
+    b.addEventListener('click', () => openDock(document.body.dataset.openDock === id ? '' : id));
+    chooser.append(b);
+  }
+  document.getElementById('topbar').after(chooser);
+  compact.addEventListener('change', () => openDock(''));
+  // A mode is a view of the existing controls. Selecting one never submits a
+  // prompt, starts comparison work or changes a checkpoint by itself.
+  const mount = () => {
+    const prompt = window.__orreryPrompt;
+    const signals = window.__orreryOverlays;
+    const fold = document.getElementById('pm-cmp');
+    const training = document.getElementById('btn-signals');
+    const modeButtons = { explore, prompt: document.getElementById('pm-open'), compare, training };
+    compare.disabled = !(prompt?.compare?.open && fold);
+    if (fold) compare.setAttribute('aria-controls', fold.id);
+    const refresh = () => {
+      const mode = activeView(document.body.classList.contains('pm-on'), fold?.open,
+        training?.getAttribute('aria-expanded') === 'true');
+      for (const [name, btn] of Object.entries(modeButtons)) {
+        if (!btn) continue;
+        if (name === mode) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute('aria-current');
+      }
+      compare.setAttribute('aria-expanded', String(mode === 'compare'));
+    };
+    const watch = new MutationObserver(refresh);
+    watch.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    if (training) watch.observe(training, { attributes: true, attributeFilter: ['aria-expanded'] });
+    if (fold) fold.addEventListener('toggle', refresh);
+    nav.addEventListener('click', e => {
+      const tab = e.target.closest('button');
+      if (!tab || tab.disabled) return;
+      if (compact.matches) openDock('');
+      closeDialogs();
+      if (tab !== training && signals?.state?.open) signals.close();
+      if (tab === training || tab === explore) {
+        if (document.body.classList.contains('pm-on')) prompt?.close();
+        tab.focus({preventScroll:true});
+      } else if (tab === compare) {
+        prompt.open();
+        prompt.compare.open(true);
+      }
+    }, true);
+    refresh();
+  };
+  // The two optional panels are ES modules that finish before DOMContentLoaded.
+  if (document.readyState === 'complete') mount();
+  else window.addEventListener('DOMContentLoaded', mount, {once:true});
+}

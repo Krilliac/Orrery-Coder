@@ -532,13 +532,22 @@
 <!-- Top Bar -->
 <header id="topbar" class="glass hud-el">
   <div class="brand">
-    <div class="brand-orb" id="live-orb"></div>
+    <svg class="nc-logo" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="1.55" aria-hidden="true">
+      <ellipse cx="20" cy="20" rx="18" ry="8" transform="rotate(-38 20 20)"/>
+      <ellipse cx="20" cy="20" rx="18" ry="8" transform="rotate(38 20 20)"/>
+      <circle cx="20" cy="20" r="4" fill="currentColor"/><circle cx="31" cy="9" r="2.7" fill="currentColor"/>
+    </svg>
     <div>
-      <div class="brand-title">ORRERY 1B<span class="brand-tail"> · NEURAL CATHEDRAL</span></div>
+      <div class="brand-title">Neural<span class="brand-tail"> Cathedral</span></div>
       <div class="brand-sub" id="arch-sub">zero-core-1b-gqa · 969M params · 20L · 112,640 SwiGLU · 320Q/80KV</div>
     </div>
   </div>
+  <nav id="nc-modes" aria-label="Viewer modes">
+    <button type="button" id="nc-explore" aria-current="page" title="Explore checkpoint weights">Explore</button>
+    <button type="button" id="nc-compare" aria-expanded="false" title="Compare a prompt across checkpoints" disabled>Compare</button>
+  </nav>
   <div class="metrics-strip" id="metrics-strip" tabindex="-1" role="group" aria-label="Live training telemetry">
+    <div class="brand-orb" id="live-orb" aria-hidden="true"></div>
     <div class="metric-pill" data-prio="3"><span class="m-label">Committed</span><span class="m-val cyan" id="m-tokens">—</span></div>
     <div class="metric-pill" data-prio="1"><span class="m-label">Step · Tok/s</span><span class="m-val green" id="m-speed">—</span></div>
     <div class="metric-pill" data-prio="2"><span class="m-label" id="m-loss-lbl">Loss / Val BPB</span><span class="m-val gold" id="m-loss">—</span></div>
@@ -549,8 +558,8 @@
   <div class="stat-pop" id="stat-pop" role="group" aria-label="All live telemetry, unshortened" hidden><div class="stat-pop-box" id="stat-pop-box"></div></div>
   <div id="link-chip" role="status" aria-live="polite" hidden></div>
   <div class="top-actions">
-    <button class="btn" id="btn-arch" title="Explore the scene, head map, parameter counts and KV cache (A)" aria-expanded="false" aria-controls="arch-overlay">◈ Architecture</button>
-    <button class="btn" id="btn-brain" title="Brain ↔ Model: how the parts of this model compare with a brain, and where the comparison is loose" aria-expanded="false" aria-controls="brain-overlay">🧠 Brain ↔ Model</button>
+    <button class="btn b-split" id="btn-arch" aria-label="Orrery 1B architecture" title="Explore the scene, head map, parameter counts and KV cache (A)" aria-expanded="false" aria-controls="arch-overlay"><svg class="b-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.7" aria-hidden="true"><path d="m2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg><span class="b-lbl">Orrery 1B</span></button>
+    <button class="btn b-split" id="btn-brain" aria-label="Brain and model comparison" title="Brain ↔ Model: how the parts of this model compare with a brain, and where the comparison is loose" aria-expanded="false" aria-controls="brain-overlay"><svg class="b-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="12" r="3"/><circle cx="17" cy="5" r="3"/><circle cx="17" cy="19" r="3"/><path d="m9 11 5-4m-5 6 5 4"/></svg><span class="b-lbl">Brain ↔ Model</span></button>
     <div class="more-wrap" id="more-wrap">
       <button class="btn b-split" id="btn-more" title="More actions: replay the pulse, rescan, hide the HUD" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu"><span class="b-ico">⋯</span><span class="b-lbl"> More</span></button>
       <div class="more-menu" id="more-menu">
@@ -1321,12 +1330,23 @@
       };
     } else {
       const ver = toNum(d.diloco_version), share = toNum(d.node1_share_pct), lost = toNum(d.active_run_peer_lost);
+      // A rolling share can stay positive long after a peer stops contributing.
+      // Match the version and counter together to avoid stale or cross-run signals.
+      const lastRound = Array.isArray(d.recent_syncs) ? d.recent_syncs.at(-1) : null;
+      const mainOnly = Number.isSafeInteger(ver) && lastRound?.version === ver
+        && Number.isSafeInteger(d.global_tokens_committed) && lastRound.global_tokens_seen === d.global_tokens_committed
+        && lastRound.remote_tokens === 0 && lastRound.main_tokens > 0;
+
       a = {
         label: 'DiLoCo 2-GPU',
         text: ver === null && share === null ? DASH
           : `v${ver === null ? DASH : ver} · N1 ${share === null ? DASH : share.toFixed(1) + '%'}${lost !== null && lost > 0 ? ` · lost ${lost}` : ''}`,
         title: `DiLoCo outer version ${ver === null ? DASH : ver} · node1 share ${share === null ? DASH : share.toFixed(1) + '%'} · peers lost this run ${lost === null ? DASH : lost}`,
       };
+      if (mainOnly) {
+        a = { label: 'Last sync', text: `v${ver} · Main only`,
+          title: `DiLoCo v${ver} committed no Node1 tokens. Historical Node1 share ${share === null ? DASH : share.toFixed(1) + '%'}.` };
+      }
       const gpu = d.main_gpu && typeof d.main_gpu === 'object' ? d.main_gpu : {};
       const util = toNum(gpu.util_pct), temp = toNum(gpu.temp_c), mem = toNum(gpu.mem_used_mib), memT = toNum(gpu.mem_total_mib);
       b = {
@@ -1829,7 +1849,7 @@
 
 <script type="module">
 import * as THREE from '/vendor/three.module.min.js';
-import { installDocks } from '/dock_views.mjs';
+import { installDocks, installModes } from '/dock_views.mjs';
 import { OrbitControls } from '/vendor/OrbitControls.js';
 
 // Pure helpers (formatting, escaping, validation, keyboard guard) live in the classic script above so they can
@@ -4820,6 +4840,7 @@ function circuitRow(c, maxS, withDelta, target) {
 }
 
 const docks = installDocks();
+installModes(() => { toggleArch(false); toggleBrain(false); });
 
 function renderInspector(snap) {
   if (!snap) return;

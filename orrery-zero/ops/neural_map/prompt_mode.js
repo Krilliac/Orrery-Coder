@@ -1399,8 +1399,17 @@ export function boot(host) {
 
   // ---- DOM ------------------------------------------------------------------------------------------------
   const btnOpen = el('button', { class: 'btn', id: 'pm-open', 'aria-pressed': 'false', title: 'Prompt mode: run code through a checkpoint and see activations, attention and the logit lens', text: '▶ Prompt', onclick: () => setOn(!pm.on) });
+  const modes = document.getElementById('nc-modes');
   const actions = document.querySelector('#topbar .top-actions');
-  if (actions) {
+  if (modes) {
+    btnOpen.textContent = 'Prompt';
+    btnOpen.onclick = () => {
+      if (!pm.on) setOn(true);
+      openCompare(false);
+      txt.focus();
+    };
+    modes.insertBefore(btnOpen, document.getElementById('nc-compare'));
+  } else if (actions) {
     const architecture = document.getElementById('btn-arch');
     if (architecture && architecture.parentNode === actions) actions.insertBefore(btnOpen, architecture.nextSibling);
     else actions.prepend(btnOpen);
@@ -2780,7 +2789,7 @@ export function boot(host) {
     lensBlock.style.display = on ? '' : 'none';
     btnOpen.classList.toggle('active', on);
     btnOpen.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btnOpen.textContent = on ? '✕ Exit prompt' : '▶ Prompt';
+    if (!modes) btnOpen.textContent = on ? '✕ Exit prompt' : '▶ Prompt';
     host.headColorHook = on ? headColorHook : null;
     syncNeuronVisibility();
     quietWeightLayers(on);

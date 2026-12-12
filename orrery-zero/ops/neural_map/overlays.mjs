@@ -602,7 +602,11 @@ function start(host) {
   openBtn.title = 'Schedule, optimizer state, FP8 precision, benchmark receipts, under-trained tokens, RoPE (T)';
   openBtn.setAttribute('aria-expanded', 'false'); openBtn.setAttribute('aria-controls', 'ov-panel');
   const actions = document.querySelector('.top-actions');
-  if (actions) actions.insertBefore(openBtn, document.getElementById('btn-brain'));
+  const modes = document.getElementById('nc-modes');
+  if (modes) {
+    openBtn.textContent = 'Training';
+    modes.append(openBtn);
+  } else if (actions) actions.insertBefore(openBtn, document.getElementById('btn-brain'));
   const setOpen = (on, tab, focus = false, openerTab = null) => {
     const had = panel.contains(document.activeElement);
     const tabChanged = !!tab && tab !== ui.tab;
