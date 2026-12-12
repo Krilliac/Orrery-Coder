@@ -55,6 +55,7 @@ class CgroupSupport(NamedTuple):
     available: bool
     reason: str
     base: Optional[str] = None
+    run_as: Optional[tuple] = None  # (uid, gid) of the separate sample identity
 
 
 _CGROUP_LOCK = threading.Lock()
@@ -67,7 +68,26 @@ def _write(path: str, text: str) -> None:
         fh.write(text)
 
 
-def _detect_cgroup(fs: str = _CGROUP_FS, self_cgroup: str = "/proc/self/cgroup") -> CgroupSupport:
+def _sample_identity(status_file: str = "/proc/self/status") -> tuple:
+    """``((uid, gid) or None, reason)``: the separate sample identity from ORRERY_SAMPLE_UID / ORRERY_SAMPLE_GID, usable only
+    if this process holds CAP_SETUID and CAP_SETGID (the unit grants them; they are dropped again in the bootstrap)."""
+    try:
+        uid, gid = int(os.environ["ORRERY_SAMPLE_UID"]), int(os.environ["ORRERY_SAMPLE_GID"])
+    except (KeyError, ValueError):
+        return None, "no separate sample uid (ORRERY_SAMPLE_UID / ORRERY_SAMPLE_GID)"
+    if uid in (0, getattr(os, "getuid", lambda: -1)()) or gid == 0:
+        return None, "the sample uid must be unprivileged and differ from the evaluator's"
+    try:
+        eff = next(int(ln.split()[1], 16) for ln in open(status_file) if ln.startswith("CapEff:"))
+    except (OSError, StopIteration, ValueError):
+        return None, "cannot read this process's capabilities"
+    if not (eff >> 7) & 1 or not (eff >> 6) & 1:
+        return None, "this process lacks CAP_SETUID/CAP_SETGID (AmbientCapabilities of the unit)"
+    return (uid, gid), ""
+
+
+def _detect_cgroup(fs: str = _CGROUP_FS, self_cgroup: str = "/proc/self/cgroup",
+                   status_file: str = "/proc/self/status") -> CgroupSupport:
     """cgroup v2 with a delegated, writable subtree for this process, memory controller usable.  Moves this process
     (all threads) into a leaf ``orrery-evaluator`` child so the parent may enable controllers for per-launch children."""
     try:
@@ -83,6 +103,9 @@ def _detect_cgroup(fs: str = _CGROUP_FS, self_cgroup: str = "/proc/self/cgroup")
         have = open(os.path.join(base, "cgroup.controllers")).read().split()
         if "memory" not in have:
             return CgroupSupport(False, f"memory controller not delegated at {base} (have: {' '.join(have) or 'none'})")
+        ident, why = _sample_identity(status_file)
+        if ident is None:  # same-uid samples could rewrite their own limits (or clone3 into another cgroup): no grant
+            return CgroupSupport(False, "cgroup bound not trustworthy: " + why)
         from orrery import _posix_exec_limits as _px
         if _px.landlock_abi() < 1:  # without it the sample (same uid) could rewrite its own limits: no cgroup grant
             return CgroupSupport(False, "Landlock is unavailable, so the job cgroup's limit files could not be protected from the sample")
@@ -99,7 +122,7 @@ def _detect_cgroup(fs: str = _CGROUP_FS, self_cgroup: str = "/proc/self/cgroup")
                     raise
         enable = "+memory" + (" +pids" if "pids" in have else "")
         _write(os.path.join(base, "cgroup.subtree_control"), enable)
-        return CgroupSupport(True, "cgroup v2 delegated" + ("" if "pids" in have else " (no pids controller)"), base)
+        return CgroupSupport(True, "cgroup v2 delegated" + ("" if "pids" in have else " (no pids controller)"), base, ident)
     except OSError as exc:
         return CgroupSupport(False, f"cgroup setup failed: {exc}")
 
@@ -111,6 +134,36 @@ def cgroup_support() -> CgroupSupport:
         if _CGROUP_SUPPORT is None:
             _CGROUP_SUPPORT = _detect_cgroup()
         return _CGROUP_SUPPORT
+
+
+def share_with_sample(path, *, write: bool) -> None:
+    """Give the separate sample uid (same group as the evaluator) access to ``path``: group read (and write) on the tree, and
+    group traverse on every parent directory the evaluator owns.  No-op without a cgroup grant; best effort per entry."""
+    support = cgroup_support()
+    if not support.available or support.run_as is None or not hasattr(os, "getuid"):
+        return
+    path = os.path.abspath(path)
+    add_dir, add_file = (0o070, 0o060) if write else (0o050, 0o040)
+
+    def bump(p, bits):
+        try:
+            os.chmod(p, (os.stat(p).st_mode & 0o7777) | bits)
+        except OSError:
+            pass
+    for root, dirs, files in os.walk(path):
+        bump(root, add_dir)
+        for f in files:
+            if not os.path.islink(os.path.join(root, f)):
+                bump(os.path.join(root, f), add_file | (0o010 if os.stat(os.path.join(root, f)).st_mode & 0o100 else 0))
+    parent = os.path.dirname(path)
+    while parent and parent != os.path.dirname(parent):
+        try:
+            if os.stat(parent).st_uid != os.getuid():
+                break
+        except OSError:
+            break
+        bump(parent, 0o010)
+        parent = os.path.dirname(parent)
 
 
 def _remove_cgroup(path: str) -> None:  # separate so tests can substitute a plain directory
@@ -196,6 +249,8 @@ class _ProcessGroup:
         return (not IS_WINDOWS) or self.job is not None
 
     def kill(self) -> None:
+        if self.cgroup is not None:  # the sample runs as another uid: signals from here would be EPERM, cgroup.kill is not
+            self.cgroup.kill_all()
         try:
             if IS_WINDOWS:
                 if self.job is not None:
@@ -367,6 +422,8 @@ def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) 
                 if not support.available:
                     raise OSError(support.reason)
                 cgroup = _JobCgroup(support.base, _CGROUP_MEMORY_BYTES, _CGROUP_PIDS)
+                if kwargs.get("cwd"):
+                    share_with_sample(kwargs["cwd"], write=True)  # the sample runs as another uid in this directory
             except OSError as exc:
                 global _CGROUP_WARNED
                 if not _CGROUP_WARNED:
@@ -376,7 +433,7 @@ def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) 
                 memory_bytes = JOB_MEMORY_BYTES
         limited_argv = [sys.executable, "-I", "-S", "-B", bootstrap, str(memory_bytes),
                         str(JOB_ACTIVE_PROCESSES), str(JOB_CPU_SECONDS),
-                        *(["--cgroup-procs", cgroup.procs] if cgroup is not None else []),
+                        *(["--cgroup-procs", cgroup.procs, "--run-as", "%d:%d" % support.run_as] if cgroup is not None else []),
                         *(["--data-bytes", str(JOB_MEMORY_BYTES)] if memory_bytes != JOB_MEMORY_BYTES else []), *argv]
         try:
             proc = subprocess.Popen(limited_argv, **kwargs)

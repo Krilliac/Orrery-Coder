@@ -32,6 +32,44 @@ _LANDLOCK_RULE_PATH_BENEATH = 1
 _LL_WRITE_V1 = (1 << 1) | sum(1 << b for b in range(4, 13))
 
 
+def drop_to_sample_user(uid: int, gid: int) -> None:
+    """setgroups/setresgid/setresuid to the sample identity, then remove every capability and set no_new_privs.  Verifies
+    the result (uids, CapEff/CapPrm/CapAmb all zero) and raises if anything is left."""
+    import ctypes
+    import struct
+    if uid == 0 or gid == 0:
+        raise OSError("refusing to run a sample as root")
+    libc = ctypes.CDLL(None, use_errno=True)
+    os.setgroups([])
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+    os.umask(0o002)  # group-writable results: the evaluator (same group) must be able to delete them
+    drop_capabilities(no_new_privs=True)
+    if (os.getresuid(), os.getresgid()) != ((uid, uid, uid), (gid, gid, gid)):
+        raise OSError("uid/gid switch incomplete")
+
+
+def drop_capabilities(no_new_privs: bool) -> None:
+    """Clear ambient, bounding, inheritable, permitted and effective capabilities (the evaluator's unit grants CAP_SETUID /
+    CAP_SETGID; nothing a sample runs may keep them) and verify through /proc/self/status."""
+    import ctypes
+    import struct
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL
+    for cap in range(0, 64):
+        if libc.prctl(24, cap, 0, 0, 0) != 0 and ctypes.get_errno() == 22:  # PR_CAPBSET_DROP; EINVAL = past the last cap
+            break
+    hdr = ctypes.create_string_buffer(struct.pack("<Ii", 0x20080522, 0))  # _LINUX_CAPABILITY_VERSION_3, this process
+    data = ctypes.create_string_buffer(24)  # two zeroed cap_user_data_t
+    if libc.syscall(184, hdr, data) != 0:  # capset
+        raise OSError(ctypes.get_errno(), "capset failed")
+    if no_new_privs and libc.prctl(38, 1, 0, 0, 0) != 0:
+        raise OSError("PR_SET_NO_NEW_PRIVS failed")
+    for line in open("/proc/self/status"):
+        if line.split(":")[0] in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb") and int(line.split()[1], 16) != 0:
+            raise OSError("capabilities remain: " + line.strip())
+
+
 def landlock_abi() -> int:
     """Landlock ABI version of this kernel (0 = unavailable)."""
     try:
@@ -118,6 +156,14 @@ def main() -> None:
             sys.stderr.write(f"orrery-bootstrap: cgroup attach failed: {exc}\n")
             sys.exit(126)
         landlock = True
+    run_as = None
+    if argv[:1] == ["--run-as"]:
+        # PRIMARY control: run the program as a separate unprivileged uid that has no write permission anywhere in the
+        # delegated cgroup subtree (those files belong to the evaluator's uid).  Requires CAP_SETUID/CAP_SETGID, which
+        # exist only in this bootstrap and are dropped (capset, ambient, NNP) before exec.
+        uid_s, gid_s = argv[1].split(":")
+        run_as = (int(uid_s), int(gid_s))
+        argv = argv[2:]
     if argv[:1] == ["--data-bytes"]:
         # Optional RLIMIT_DATA (brk + private writable mappings, kernel-enforced, inherited by children). Used with a
         # raised RLIMIT_AS so a managed runtime's virtual reservation is allowed but its real memory stays bounded.
@@ -129,6 +175,18 @@ def main() -> None:
             _, hard = resource.getrlimit(kind)
             value = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
             resource.setrlimit(kind, (value, value))
+    if run_as is not None:
+        try:
+            drop_to_sample_user(*run_as)
+        except OSError as exc:
+            sys.stderr.write(f"orrery-bootstrap: cgroup attach failed: cannot switch to the sample uid: {exc}\n")
+            sys.exit(126)
+    if run_as is None:
+        try:
+            drop_capabilities(no_new_privs=False)  # ambient CAP_SETUID/SETGID of the evaluator's unit must not reach any sample
+        except OSError as exc:
+            sys.stderr.write(f"orrery-bootstrap: cgroup attach failed: cannot drop capabilities: {exc}\n")
+            sys.exit(126)
     if landlock:
         try:
             apply_landlock_deny_sys_writes()

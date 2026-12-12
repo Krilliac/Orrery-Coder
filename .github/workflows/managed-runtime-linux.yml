@@ -51,10 +51,13 @@ jobs:
         run: python orrery-zero/ops/check_managed_runtime_samples.py --expect-fallback
       - name: Tests, sample checks and measurements inside a delegated cgroup (as the QB VM unit does)
         run: |
-          # The evaluator runs as a non-root user in a systemd unit with Delegate=yes (orrery-zero/ops/gcp/qb_vm_startup.sh).
+          # The evaluator (this user) runs in a systemd unit with Delegate=yes and ambient CAP_SETUID/CAP_SETGID, as the QB VM
+          # unit does (orrery-zero/ops/gcp/qb_vm_startup.sh); samples run as a separate unprivileged uid in the same group.
+          sudo useradd -M -N -g "$(id -g)" -s /usr/sbin/nologin orrerysample
+          chmod g+x "$HOME" "$HOME/work" "$RUNNER_TEMP" "$RUNNER_TEMP/dotnet8"   # the sample uid reaches the dotnet 8 root
           cat > "$RUNNER_TEMP/in_unit.sh" <<'EOS'
           set -u
-          cat /proc/self/cgroup; cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cgroup.controllers
+          cat /proc/self/cgroup; grep -E "^Cap(Eff|Amb|Bnd)" /proc/self/status; echo "sample uid=$ORRERY_SAMPLE_UID gid=$ORRERY_SAMPLE_GID"
           rc=0
           python -m pytest -q -rA -p no:cacheprovider \
             orrery-zero/eval/multilang/test_managed_runtime_infra.py \
@@ -65,14 +68,20 @@ jobs:
             orrery-zero/tooluse/test_security_execution.py || rc=1
           python orrery-zero/ops/check_managed_runtime_samples.py || rc=1
           python orrery-zero/ops/measure_managed_runtime_limits.py || rc=1
-          # mutation: without the Landlock rule (same uid) the limit-protection test must fail
+          # mutations: the limit-protection test must fail without the separate uid, and without uid AND Landlock
           cp orrery/_posix_exec_limits.py "$RUNNER_TEMP/bootstrap.bak"
+          sed -i 's/        run_as = (int(uid_s), int(gid_s))/        run_as = None/' orrery/_posix_exec_limits.py
+          if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k sample_cannot_write; then
+            echo "MUTATION SURVIVED: same uid (Landlock only)"; rc=1; else echo "MUTATION KILLED: same uid (Landlock only)"; fi
           sed -i 's/        landlock = True/        landlock = False/' orrery/_posix_exec_limits.py
           if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k sample_cannot_write; then
-            echo "MUTATION SURVIVED: no-landlock"; rc=1; else echo "MUTATION KILLED: no-landlock"; fi
+            echo "MUTATION SURVIVED: same uid, no Landlock"; rc=1; else echo "MUTATION KILLED: same uid, no Landlock"; fi
           cp "$RUNNER_TEMP/bootstrap.bak" orrery/_posix_exec_limits.py
           exit $rc
           EOS
-          sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" -p Delegate=yes --pipe --wait --collect --quiet \
+          sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" -p Delegate=yes \
+            -p AmbientCapabilities="CAP_SETUID CAP_SETGID" -p CapabilityBoundingSet="CAP_SETUID CAP_SETGID" \
+            --pipe --wait --collect --quiet \
             --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=DOTNET_ROOT="$DOTNET_ROOT" --setenv=HOME="$HOME" \
-            --setenv=PYTHONUTF8=1 --setenv=CUDA_VISIBLE_DEVICES=-1 bash "$RUNNER_TEMP/in_unit.sh"
+            --setenv=PYTHONUTF8=1 --setenv=CUDA_VISIBLE_DEVICES=-1 \
+            --setenv=ORRERY_SAMPLE_UID="$(id -u orrerysample)" --setenv=ORRERY_SAMPLE_GID="$(id -g)" bash "$RUNNER_TEMP/in_unit.sh"

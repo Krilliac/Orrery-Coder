@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import types
 from pathlib import Path
 
@@ -28,8 +29,9 @@ needs_cgroup = pytest.mark.skipif(not CG_OK, reason="needs a delegated cgroup v2
 def fake_cgroup(monkeypatch, tmp_path):
     """A plain directory standing in for a delegated cgroup subtree; Popen is captured, not run."""
     monkeypatch.setattr(pc, "IS_WINDOWS", False)
-    monkeypatch.setattr(pc, "_CGROUP_SUPPORT", pc.CgroupSupport(True, "fake", str(tmp_path)))
+    monkeypatch.setattr(pc, "_CGROUP_SUPPORT", pc.CgroupSupport(True, "fake", str(tmp_path), (1001, 1001)))
     monkeypatch.setattr(pc, "_remove_cgroup", shutil.rmtree)
+    monkeypatch.setattr(pc, "share_with_sample", lambda *a, **k: None)  # would chmod the cwd tree
     captured = {}
     monkeypatch.setattr(pc.subprocess, "Popen", lambda argv, **kw: captured.update(argv=argv) or types.SimpleNamespace(pid=1))
     captured["base"] = tmp_path
@@ -313,16 +315,23 @@ def test_posix_shared_mappings_are_killed_by_the_cgroup_bound():
     assert run("import mmap;mmap.mmap(-1,13<<30,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS,prot=0)").returncode != 0  # AS 12 GiB
 
 
+def _identity(monkeypatch, tmp_path, caps="00000000000000c0"):
+    status = tmp_path / "status"; status.write_text(f"Name: x\nCapEff:\t{caps}\n")
+    monkeypatch.setenv("ORRERY_SAMPLE_UID", "4242"); monkeypatch.setenv("ORRERY_SAMPLE_GID", "4243")
+    return str(status)
+
+
 def test_cgroup_detection_on_a_delegated_subtree(tmp_path, monkeypatch):
     from orrery import _posix_exec_limits as px
     monkeypatch.setattr(px, "landlock_abi", lambda: 3)
+    status = _identity(monkeypatch, tmp_path)
     fs = tmp_path / "fs"; base = fs / "u" / "unit.service"; base.mkdir(parents=True)
     (fs / "cgroup.controllers").write_text("cpu memory pids")
     (base / "cgroup.controllers").write_text("cpu memory pids"); (base / "cgroup.procs").write_text("")
     (base / "cgroup.subtree_control").write_text("")
     selfcg = tmp_path / "self"; selfcg.write_text("0::/u/unit.service\n")
-    sup = pc._detect_cgroup(str(fs), str(selfcg))
-    assert sup.available and sup.base == os.path.normpath(str(base))
+    sup = pc._detect_cgroup(str(fs), str(selfcg), status)
+    assert sup.available and sup.base == os.path.normpath(str(base)) and sup.run_as == (4242, 4243)
     assert (base / "cgroup.subtree_control").read_text() == "+memory +pids"
     assert (base / "orrery-evaluator" / "cgroup.procs").read_text() == str(os.getpid())
 
@@ -331,19 +340,43 @@ def test_no_landlock_means_no_cgroup_grant(tmp_path, monkeypatch):
     """Without Landlock the sample (same uid) could rewrite its own limit files, so the cgroup must not count as support."""
     from orrery import _posix_exec_limits as px
     monkeypatch.setattr(px, "landlock_abi", lambda: 0)
+    status = _identity(monkeypatch, tmp_path)
     fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
     (fs / "cgroup.controllers").write_text("memory")
     for n, v in (("cgroup.procs", ""), ("cgroup.subtree_control", ""), ("cgroup.controllers", "memory pids")):
         (base / n).write_text(v)
     (tmp_path / "self").write_text("0::/u\n")
-    sup = pc._detect_cgroup(str(fs), str(tmp_path / "self"))
+    sup = pc._detect_cgroup(str(fs), str(tmp_path / "self"), status)
     assert not sup.available and "Landlock" in sup.reason
+
+
+@pytest.mark.parametrize("case", ["no-env", "same-uid", "root", "no-caps"])
+def test_same_uid_or_missing_capabilities_mean_no_cgroup_grant(tmp_path, monkeypatch, case):
+    """The sample must run as another uid (else it can rewrite its limits or clone3 into another cgroup): without a separate
+    unprivileged uid that this process can switch to, the cgroup does not count and the launch fails closed."""
+    from orrery import _posix_exec_limits as px
+    monkeypatch.setattr(px, "landlock_abi", lambda: 3)
+    status = _identity(monkeypatch, tmp_path, "0000000000000000" if case == "no-caps" else "00000000000000c0")
+    if case == "no-env":
+        monkeypatch.delenv("ORRERY_SAMPLE_UID")
+    if case == "same-uid":
+        monkeypatch.setenv("ORRERY_SAMPLE_UID", str(getattr(os, "getuid", lambda: -1)()))
+    if case == "root":
+        monkeypatch.setenv("ORRERY_SAMPLE_UID", "0")
+    fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
+    (fs / "cgroup.controllers").write_text("memory")
+    for n, v in (("cgroup.procs", ""), ("cgroup.subtree_control", ""), ("cgroup.controllers", "memory")):
+        (base / n).write_text(v)
+    (tmp_path / "self").write_text("0::/u\n")
+    sup = pc._detect_cgroup(str(fs), str(tmp_path / "self"), status)
+    assert not sup.available and "not trustworthy" in sup.reason
 
 
 @pytest.mark.parametrize("case", ["no-v2", "no-entry", "read-only", "no-memory"])
 def test_cgroup_detection_reports_why_it_is_unavailable(tmp_path, case, monkeypatch):
     from orrery import _posix_exec_limits as px
     monkeypatch.setattr(px, "landlock_abi", lambda: 3)
+    status = _identity(monkeypatch, tmp_path)
     fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
     selfcg = tmp_path / "self"; selfcg.write_text("0::/u\n" if case != "no-entry" else "1:name=x:/\n")
     if case != "no-v2":
@@ -356,7 +389,7 @@ def test_cgroup_detection_reports_why_it_is_unavailable(tmp_path, case, monkeypa
             os.chmod(base / n, 0o444)
         if os.access(base / "cgroup.procs", os.W_OK):
             pytest.skip("running as a user that ignores file modes")
-    sup = pc._detect_cgroup(str(fs), str(selfcg))
+    sup = pc._detect_cgroup(str(fs), str(selfcg), status)
     assert not sup.available and sup.reason
 
 
@@ -376,6 +409,7 @@ def test_cgroup_limits_are_written_before_the_child_is_attached(fake_cgroup, mon
     assert (cg / "pids.max").read_text() == str(pc._CGROUP_PIDS)
     assert (cg / "memory.oom.group").read_text() == "1"
     assert argv[5] == str(pc.MANAGED_RUNTIME_MEMORY_BYTES) and argv[argv.index("--data-bytes") + 1] == str(2 << 30)
+    assert argv[argv.index("--run-as") + 1] == "1001:1001"  # the sample never runs as the evaluator's uid
     (cg / "memory.events").write_text("low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n")
     group.kill = lambda: None
     group.close()
@@ -408,26 +442,35 @@ def test_probe_failure_expires_after_the_cooldown_but_success_stays_cached(monke
 
 
 @needs_cgroup
-def test_sample_cannot_write_its_own_cgroup_limits_or_move_itself():
-    """The job cgroup belongs to the evaluator's uid, which is the sample's uid, so permissions alone do not protect the limit
-    files.  The bootstrap's Landlock ruleset must: every write beneath /sys fails with EACCES/EPERM.  The control shows the same
-    uid CAN write them without it (so a passing test is Landlock's doing)."""
+def test_sample_cannot_write_its_limits_move_itself_or_clone3_into_another_cgroup():
+    """PRIMARY control = a separate sample uid (the cgroup files belong to the evaluator's uid); Landlock is defence in depth.
+    The sample tries to write its own limit files, to move itself through cgroup.procs, and to use clone3(CLONE_INTO_CGROUP)
+    on a sibling cgroup.  All must fail with EACCES/EPERM.  The control shows the evaluator (same files) CAN write them."""
     sup = pc.cgroup_support()
+    assert sup.run_as is not None
     cg = pc._JobCgroup(sup.base, pc.JOB_MEMORY_BYTES, 512)
     try:
         for name, value in (("memory.max", "max"), ("pids.max", "max"), ("memory.swap.max", "max")):
-            with open(os.path.join(cg.path, name), "w") as fh:  # control: this uid has write permission
+            with open(os.path.join(cg.path, name), "w") as fh:  # control: the evaluator's uid has write permission
                 fh.write(value)
     finally:
         cg.remove()
     code = (
-        "import errno,os\n"
-        "rel=open('/proc/self/cgroup').read().split('::')[1].strip(); cg='/sys/fs/cgroup'+rel\n"
+        "import ctypes,errno,os,struct\n"
+        "print('UID', os.getuid())\n"
+        "rel=open('/proc/self/cgroup').read().split('::')[1].strip(); cg='/sys/fs/cgroup'+rel; par=os.path.dirname(cg)\n"
         "for path,val in ((cg+'/memory.max','max'),(cg+'/pids.max','max'),(cg+'/memory.swap.max','max'),(cg+'/memory.oom.group','0'),\n"
-        "   (os.path.dirname(cg)+'/orrery-evaluator/cgroup.procs',str(os.getpid())),(os.path.dirname(cg)+'/cgroup.subtree_control','-memory')):\n"
+        "   (par+'/orrery-evaluator/cgroup.procs',str(os.getpid())),(par+'/cgroup.subtree_control','-memory')):\n"
         "    try:\n"
         "        open(path,'w').write(val); print('WROTE',path)\n"
-        "    except OSError as e: print('DENIED' if e.errno in (errno.EACCES,errno.EPERM) else 'OTHER%d'%e.errno, path)\n")
-    out = ex.run_process([sys.executable, "-c", code], cwd=".", env=dict(os.environ), timeout=60, managed_runtime=True)
+        "    except OSError as e: print('DENIED' if e.errno in (errno.EACCES,errno.EPERM) else 'OTHER%d'%e.errno, path)\n"
+        "fd=os.open(par+'/orrery-evaluator', os.O_RDONLY|os.O_DIRECTORY)\n"
+        "args=ctypes.create_string_buffer(struct.pack('<11Q', 0x200000000,0,0,0,17,0,0,0,0,0,fd), 88)\n"
+        "libc=ctypes.CDLL(None,use_errno=True); r=libc.syscall(435,args,88)\n"
+        "if r==0: os._exit(0)\n"
+        "e=ctypes.get_errno()\n"
+        "print(('ESCAPED pid %d'%r) if r>0 else ('DENIED' if e in (errno.EACCES,errno.EPERM) else 'OTHER%d'%e), 'clone3')\n")
+    out = ex.run_process([sys.executable, "-c", code], cwd=tempfile.mkdtemp(), env=dict(os.environ), timeout=60, managed_runtime=True)
     lines = out.stdout.strip().splitlines()
-    assert len(lines) == 6 and all(l.startswith("DENIED") for l in lines), (out.stdout, out.stderr)
+    assert lines and int(lines[0].split()[1]) == sup.run_as[0], out
+    assert len(lines) == 8 and all(l.startswith("DENIED") for l in lines[1:]), (out.stdout, out.stderr)

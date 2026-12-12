@@ -59,7 +59,7 @@ if str(REPO_ROOT) not in sys.path:
 from orrery.execution_guard import (ExecutionRefused, require_execution_permission, selected_execution_backend,
                                     backend_capabilities, bounded_backend_text)
 from orrery.artifact_paths import redacted_tail
-from orrery.process_containment import MANAGED_RUNTIME_MEMORY_BYTES, spawn_contained
+from orrery.process_containment import MANAGED_RUNTIME_MEMORY_BYTES, share_with_sample, spawn_contained
 _COMPLETION_TOKEN = contextvars.ContextVar("orrery_completion_token", default=None)
 
 DEFAULT_RUN_TIMEOUT = 15.0
@@ -680,6 +680,7 @@ def ensure_cs_template() -> tuple:
                               timeout=300, managed_runtime=True)
             if out.returncode == 0 and (d / "obj" / "project.assets.json").is_file():
                 (d / "Program.cs").unlink()
+                share_with_sample(d, write=False)  # the build (a separate sample uid on POSIX) reads the restored packages
                 _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = d, None, None
                 return d, None
             # redacted before it is cut, so a cut cannot start inside a path (artifact_paths.redacted_tail)
