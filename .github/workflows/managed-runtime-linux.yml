@@ -24,8 +24,24 @@ env:
 
 jobs:
   linux-dotnet-pwsh:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+    name: linux-dotnet-pwsh (${{ matrix.leg }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the Microsoft tarball SDK in a private root (what CI always used)
+          - leg: ms-tarball
+            os: ubuntu-latest
+            dotnet_bin: /opt/orrery-dotnet8/dotnet
+          # what the QB VM installs (orrery-zero/ops/quality_baseline_vm.sh cmd_setup): Ubuntu 24.04's source-built apt
+          # dotnet-sdk-8.0 under /usr/lib/dotnet, PowerShell from the Microsoft repository (qb1212b: C# restore failed there)
+          - leg: ubuntu-apt
+            os: ubuntu-24.04
+            dotnet_bin: /usr/bin/dotnet
+    env:
+      DOTNET_BIN: ${{ matrix.dotnet_bin }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,13 +50,42 @@ jobs:
         with:
           python-version: "3.12"
       - name: Private dotnet install root outside the runner's home (samples run as another user with no access to it)
+        if: matrix.leg == 'ms-tarball'
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" -m 755 /opt/orrery-dotnet8
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: matrix.leg == 'ms-tarball'
         with:
           dotnet-version: "8.0.x"
         env:
           # A private install root: the runner image also has newer SDKs, and `dotnet` must be the 8.0 one.
           DOTNET_INSTALL_DIR: /opt/orrery-dotnet8
+      - name: Mirror the QB VM toolchain (Ubuntu archive dotnet-sdk-8.0 + Microsoft powershell, no preinstalled dotnet or pwsh)
+        if: matrix.leg == 'ubuntu-apt'
+        run: |
+          set -eux
+          . /etc/os-release
+          # hide the runner image's own dotnet / pwsh so only what the VM installs is used
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y --purge 'dotnet*' 'aspnetcore*' 'netstandard*' powershell || true
+          sudo rm -f /usr/bin/dotnet /usr/local/bin/dotnet /usr/bin/pwsh /usr/local/bin/pwsh
+          sudo rm -rf /usr/share/dotnet /usr/lib/dotnet /usr/local/share/powershell /opt/microsoft/powershell "$HOME/.dotnet"
+          # the same package set and order as quality_baseline_vm.sh cmd_setup; the Microsoft repo is pinned below the archive for
+          # dotnet packages BEFORE dotnet is installed (the runner image already carries that repo)
+          printf 'Package: dotnet* aspnet* netstandard*\nPin: origin "packages.microsoft.com"\nPin-Priority: -10\n' \
+            | sudo tee /etc/apt/preferences.d/orrery-no-microsoft-dotnet >/dev/null
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip git g++ bash coreutils \
+            util-linux bsdextrautils wget ca-certificates iptables procps curl
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y dotnet-sdk-8.0
+          deb="$(mktemp --suffix=.deb)"
+          wget -q -O "$deb" "https://packages.microsoft.com/config/ubuntu/${VERSION_ID}/packages-microsoft-prod.deb"
+          sudo dpkg -i "$deb"; rm -f "$deb"
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y powershell
+          dpkg -s dotnet-sdk-8.0 | grep -E '^(Package|Version):'
+          readlink -f /usr/bin/dotnet; ls -la /usr/lib/dotnet | head -20
+          test "$(readlink -f /usr/bin/dotnet)" = /usr/lib/dotnet/dotnet
+          ls -ld /usr/lib/dotnet /usr/lib/dotnet/sdk /usr/lib/dotnet/packs /usr/lib/dotnet/library-packs 2>&1 || true
       - name: Toolchains
         run: |
           which dotnet; dotnet --version; dotnet --list-sdks
@@ -74,7 +119,7 @@ jobs:
           # evidence for the NuGet-Migrations mutex failure: the launcher's own unit, then minus one property at a time, then strace
           sudo apt-get install -y -qq strace
           sudo install -d -m 755 /var/lib/orrery-diag
-          sudo /usr/bin/python3 orrery-zero/ops/diag_launcher_unit.py orrerysample /opt/orrery-dotnet8/dotnet /var/lib/orrery-diag
+          sudo /usr/bin/python3 orrery-zero/ops/diag_launcher_unit.py orrerysample "$DOTNET_BIN" /var/lib/orrery-diag
           rc=0
           # root-only tests: the launcher's chown/copy paths against a mock root-owned tree (TOCTOU, symlink swaps, mutation check)
           sudo -E env "PATH=$PATH" python -m pytest -q -rA -p no:cacheprovider \
@@ -119,3 +164,8 @@ jobs:
           cat "$RUNNER_TEMP/launcher.log" | tail -20
           sudo journalctl --no-pager -n 80 -o cat -u 'orrery-sample-*' 2>&1 | tail -80 || true
           exit $rc
+      - name: Isolation judge and VM startup script (cases 8-12 need root, iptables and systemd)
+        if: always() && matrix.leg == 'ubuntu-apt'
+        run: |
+          command -v iptables
+          sudo bash orrery-zero/ops/gcp/test_qb_vm_startup.sh
