@@ -56,7 +56,7 @@ jobs:
         run: |
           # The evaluator (this user) holds no capability and no privileged helper; the launcher is a root service that starts
           # each managed-runtime sample as its own transient unit as the unprivileged user orrerysample.
-          sudo useradd -M -U -s /usr/sbin/nologin orrerysample
+          sudo useradd -M -d /nonexistent -s /usr/sbin/nologin -U orrerysample   # as qb_vm_startup.sh creates the sample users
           sudo install -d -o "$(id -u)" -g "$(id -g)" -m 700 /var/lib/orrery-scratch
           SOCK=/run/orrery-sample-ci.sock; export ORRERY_SAMPLE_SOCKET=$SOCK ORRERY_SAMPLE_SCRATCH=/var/lib/orrery-scratch
           start_launcher() {   # start_launcher <launcher script>
