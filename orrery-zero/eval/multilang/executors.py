@@ -59,7 +59,7 @@ if str(REPO_ROOT) not in sys.path:
 from orrery.execution_guard import (ExecutionRefused, require_execution_permission, selected_execution_backend,
                                     backend_capabilities, bounded_backend_text)
 from orrery.artifact_paths import redacted_tail
-from orrery.process_containment import spawn_contained
+from orrery.process_containment import MANAGED_RUNTIME_MEMORY_BYTES, spawn_contained
 _COMPLETION_TOKEN = contextvars.ContextVar("orrery_completion_token", default=None)
 
 DEFAULT_RUN_TIMEOUT = 15.0
@@ -225,15 +225,20 @@ class ProcOutcome(NamedTuple):
     truncated: bool = False
 
 
-def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL) -> ProcOutcome:
+def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL,
+                managed_runtime: bool = False) -> ProcOutcome:
     """Run with a wall timeout, then close the Windows job or original POSIX group.
 
     POSIX descendants that leave the group escape its cleanup.
+
+    ``managed_runtime`` (dotnet, pwsh) raises the POSIX address-space cap: CoreCLR reserves far more virtual memory than
+    2 GiB at start-up and dies before running anything otherwise.  Real memory stays bounded by ``_dotnet_env``.
     """
     t0 = time.monotonic()
+    limits = {"memory_bytes": MANAGED_RUNTIME_MEMORY_BYTES} if managed_runtime else {}
     try:
         proc, group = spawn_contained(argv, dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE), timeout=timeout)
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE), timeout=timeout, **limits)
     except (OSError, ValueError) as exc:
         return ProcOutcome(None, "", "", False, time.monotonic() - t0, type(exc).__name__ + ": process launch refused")
     readers = []
@@ -488,11 +493,40 @@ _CSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
 """
 
 
+# CoreCLR's default GC reserves a 256 GiB virtual range at start-up; under the RLIMIT_AS cap that is refused
+# ("GC heap initialization failed with error 0x8007000E") and every dotnet / pwsh process dies before running a line.
+# A hard heap limit shrinks the reservation to a few times the limit and also bounds real memory; concurrent GC is
+# off so no background GC thread is created.  Values are hex, as the DOTNET_ GC settings require.
+_MANAGED_GC_ENV = {"DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent": "0", "DOTNET_GCgen0size": "0x1000000"}
+
+# Start-up crashes of the .NET runtime / PowerShell host itself: the sample never ran, so these are harness faults.
+_RUNTIME_BOOTSTRAP_MARKERS = (
+    "GC heap initialization failed", "Failed to create CoreCLR", "Failed to load the dll from",
+    "Microsoft.PowerShell.UnmanagedPSEntry.Start", "Microsoft.PowerShell.ManagedPSEntry.Main",
+    "Microsoft.PowerShell.ConsoleHost.ParseCommandLine", "Cannot create a thread pool",
+)
+
+
+def _runtime_bootstrap_failure(res: ExecResult) -> bool:
+    if res.status not in (STATUS_FAIL, STATUS_COMPILE_ERROR) or res.passed:
+        return False
+    err = res.stderr_tail or ""
+    return any(m in err for m in _RUNTIME_BOOTSTRAP_MARKERS) or err.strip() == "Out of memory."
+
+
+def _as_infra_if_runtime_crash(res: ExecResult, runtime: str) -> ExecResult:
+    """A dotnet / pwsh start-up crash is an infrastructure error, never a model failure or a "missing toolchain"."""
+    if not _runtime_bootstrap_failure(res):
+        return res
+    return ExecResult(False, STATUS_INFRA_ERROR, res.stdout_tail, f"[{runtime} runtime failed to start] " + res.stderr_tail, res.seconds)
+
+
 def _dotnet_env(tmp_dir: Optional[str]) -> dict:
     return scrub_env(tmp_dir=tmp_dir, extra_set={
         "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
         "DOTNET_CLI_USE_MSBUILD_SERVER": "0", "MSBUILDDISABLENODEREUSE": "1", "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
         "DOTNET_MULTILEVEL_LOOKUP": "0",
+        **_MANAGED_GC_ENV,
     })
 
 
@@ -568,7 +602,7 @@ def ensure_cs_template() -> tuple:
                 err = f"cannot prepare template dir {d}: {exc}"
                 continue
             out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(d), env=_dotnet_env(str(d)),
-                              timeout=300)
+                              timeout=300, managed_runtime=True)
             if out.returncode == 0 and (d / "obj" / "project.assets.json").is_file():
                 (d / "Program.cs").unlink()
                 _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = d, None, None
@@ -627,18 +661,18 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
 
 
 def _compile_then_run(compile_argv: list, run_argv: list, work: str, env: dict, run_timeout: float,
-                      compile_timeout: float, tail: int) -> ExecResult:
+                      compile_timeout: float, tail: int, managed_runtime: bool = False) -> ExecResult:
     t0 = time.monotonic()
-    c = run_process(compile_argv, cwd=work, env=env, timeout=compile_timeout, tail=tail)
+    c = run_process(compile_argv, cwd=work, env=env, timeout=compile_timeout, tail=tail, managed_runtime=managed_runtime)
     if c.launch_error or c.timed_out or c.returncode != 0:
         return _finish(c, None, t0)
-    r = run_process(run_argv, cwd=work, env=env, timeout=run_timeout, tail=tail)
+    r = run_process(run_argv, cwd=work, env=env, timeout=run_timeout, tail=tail, managed_runtime=managed_runtime)
     return _finish(c, r, t0)
 
 
-def _run_only(argv: list, work: str, env: dict, run_timeout: float, tail: int) -> ExecResult:
+def _run_only(argv: list, work: str, env: dict, run_timeout: float, tail: int, managed_runtime: bool = False) -> ExecResult:
     t0 = time.monotonic()
-    r = run_process(argv, cwd=work, env=env, timeout=run_timeout, tail=tail)
+    r = run_process(argv, cwd=work, env=env, timeout=run_timeout, tail=tail, managed_runtime=managed_runtime)
     return _finish(None, r, t0)
 
 
@@ -712,8 +746,10 @@ def _exec_ps1(src, work, tc, rt, ct, tail):
     with open(f, "w", encoding="utf-8-sig", newline="\r\n") as fh:  # BOM so non-ASCII literals parse as UTF-8
         fh.write(src)
     env = scrub_env(tmp_dir=work, extra_set={"POWERSHELL_TELEMETRY_OPTOUT": "1", "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
-                                             "POWERSHELL_UPDATECHECK": "Off"})
-    return _run_only([tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)], work, env, rt, tail)
+                                             "POWERSHELL_UPDATECHECK": "Off", **_MANAGED_GC_ENV})
+    return _as_infra_if_runtime_crash(
+        _run_only([tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)], work, env, rt, tail,
+                  managed_runtime=True), "pwsh")
 
 
 def _exec_php(src, work, tc, rt, ct, tail):
@@ -750,7 +786,12 @@ def _exec_go(src, work, tc, rt, ct, tail):
 def _exec_cs(src, work, tc, rt, ct, tail):
     template, err = ensure_cs_template()
     if template is None:
-        return ExecResult(False, STATUS_SKIPPED, "", err or "dotnet template unavailable", 0.0)
+        reason = err or "dotnet template unavailable"
+        # Only an absent toolchain is "skipped".  A present dotnet whose restore failed (e.g. the runtime cannot start
+        # under the address-space cap) is a harness fault, reported as such.
+        if reason.startswith(("dotnet restore failed", "cannot prepare template dir")):
+            return ExecResult(False, STATUS_INFRA_ERROR, "", reason, 0.0)
+        return ExecResult(False, STATUS_SKIPPED, "", reason, 0.0)
     shutil.copy2(template / "app.csproj", Path(work, "app.csproj"))
     shutil.copytree(template / "obj", Path(work, "obj"))
     _write(Path(work, "Directory.Build.props"), _EMPTY_PROJECT)
@@ -760,7 +801,9 @@ def _exec_cs(src, work, tc, rt, ct, tail):
     dn = tc["cs"].exe
     build = [dn, "build", "app.csproj", "--no-restore", "-c", "Debug", "-nologo", "-v", "q", "-nodeReuse:false",
              "-p:UseSharedCompilation=false", "-o", os.path.join(work, "out")]
-    return _compile_then_run(build, [dn, os.path.join(work, "out", "app.dll")], work, env, rt, ct, tail)
+    return _as_infra_if_runtime_crash(
+        _compile_then_run(build, [dn, os.path.join(work, "out", "app.dll")], work, env, rt, ct, tail,
+                          managed_runtime=True), "dotnet")
 
 
 _EXECUTORS: dict = {

@@ -15,6 +15,12 @@ import time
 
 IS_WINDOWS = os.name == "nt"
 JOB_MEMORY_BYTES = 2 << 30
+# POSIX only: RLIMIT_AS ceiling for managed runtimes (.NET CoreCLR, PowerShell).  Their GC reserves a large virtual
+# range up front, which a 2 GiB address-space cap refuses (``GC heap initialization failed with error 0x8007000E``),
+# so every dotnet / pwsh run died before executing a line of the sample.  The caller must bound real memory itself
+# (DOTNET_GCHeapHardLimit, see eval/multilang/executors.py).  Windows keeps the 2 GiB job limit.
+MANAGED_RUNTIME_MEMORY_BYTES = 16 << 30
+_ALLOWED_MEMORY_BYTES = (JOB_MEMORY_BYTES, MANAGED_RUNTIME_MEMORY_BYTES)
 JOB_ACTIVE_PROCESSES = 32
 JOB_CPU_SECONDS = 120
 
@@ -190,7 +196,7 @@ def _resume_process(pid: int, handle: int | None = None) -> None:
         raise OSError(f"could not resume process {pid}")
 
 
-def _spawn(argv: list[str], kwargs: dict) -> tuple[subprocess.Popen, "_ProcessGroup"]:
+def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) -> tuple[subprocess.Popen, "_ProcessGroup"]:
     """Start ``argv`` already inside its kill group. Windows: created suspended, put in a job object, then resumed, so
     no descendant can exist outside the job. POSIX starts a new process group;
     descendants that leave it escape group cleanup.
@@ -201,7 +207,7 @@ def _spawn(argv: list[str], kwargs: dict) -> tuple[subprocess.Popen, "_ProcessGr
         # The fresh trusted interpreter sets limits before exec. Avoid preexec_fn,
         # which can deadlock after fork when evaluator worker threads hold locks.
         bootstrap = str(Path(__file__).with_name("_posix_exec_limits.py"))
-        limited_argv = [sys.executable, "-I", "-S", "-B", bootstrap, str(JOB_MEMORY_BYTES),
+        limited_argv = [sys.executable, "-I", "-S", "-B", bootstrap, str(memory_bytes),
                         str(JOB_ACTIVE_PROCESSES), str(JOB_CPU_SECONDS), *argv]
         proc = subprocess.Popen(limited_argv, **kwargs)
         return proc, _ProcessGroup(proc)
@@ -315,10 +321,10 @@ def spawn_contained(argv, kwargs, *, timeout, memory_bytes=JOB_MEMORY_BYTES,
     Windows jobs enforce aggregate memory, CPU and process ceilings. POSIX uses
     per-process AS/CPU/file-size limits plus original-process-group cleanup, and preserves
     the real user's inherited NPROC limit (see _posix_exec_limits.py).
-    Caller-supplied limits currently must equal these ceilings.
+    Caller-supplied limits must be one of the fixed ceilings (``MANAGED_RUNTIME_MEMORY_BYTES`` is POSIX-only).
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
-    if memory_bytes != JOB_MEMORY_BYTES or active_processes != JOB_ACTIVE_PROCESSES:
+    if memory_bytes not in _ALLOWED_MEMORY_BYTES or active_processes != JOB_ACTIVE_PROCESSES:
         raise ValueError("custom process limits are not supported")
-    return _spawn(argv, kwargs)
+    return _spawn(argv, kwargs, memory_bytes)

@@ -109,23 +109,10 @@ GOOD_BAD = {
 }
 
 
-def _dotnet_hosted_under_posix_limits(lang):
-    """cs and ps1 run on .NET, which reserves far more address space than the memory budget the POSIX limits bootstrap
-    (orrery/_posix_exec_limits.py) sets with RLIMIT_AS, so the runtime cannot start (GC heap initialization failed 0x8007000E,
-    pwsh 'Out of memory')."""
-    return lang in ("cs", "ps1") and os.name == "posix"
-
-
-_NET_XFAIL = dict(strict=True, raises=AssertionError,
-                  reason="Known issue: .NET (cs, ps1) cannot start under the RLIMIT_AS memory budget of the POSIX limits bootstrap")
-
-
 @pytest.mark.parametrize("lang", sorted(GOOD_BAD))
 def test_good_and_bad_program(lang, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
-    if _dotnet_hosted_under_posix_limits(lang):
-        request.applymarker(pytest.mark.xfail(**_NET_XFAIL))
     good, bad = GOOD_BAD[lang]
     r = run_fixture_program(lang, good)
     assert (r.passed, r.status) == (True, "pass"), r
@@ -142,8 +129,6 @@ def test_good_and_bad_program(lang, request):
 def test_compile_error(lang, src, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
-    if _dotnet_hosted_under_posix_limits(lang):
-        request.applymarker(pytest.mark.xfail(**_NET_XFAIL))
     r = run_fixture_program(lang, src)
     assert r.status == "compile_error" and not r.passed, r
 
@@ -319,8 +304,6 @@ def test_suite_shape(key):
 def test_suite_canonicals_pass_and_empty_fails(key, lang, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
-    if _dotnet_hosted_under_posix_limits(lang):
-        request.applymarker(pytest.mark.xfail(**_NET_XFAIL))
     rows = rme.load_problems(rme.SUITES[key][1])
     from concurrent.futures import ThreadPoolExecutor
 
