@@ -71,26 +71,10 @@ jobs:
           start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
           ls -l "$SOCK"; id; grep -E "^Cap" /proc/self/status
           export ORRERY_CI_RAW_DIAG=1
-          # evidence: dotnet restore as the sample user in a unit like the launcher's (64M FSIZE, no network, own HOME), with and
-          # without SIGXFSZ ignored (the evaluator's Python ignores it; a bare unit does not, and dumps core)
-          D=/var/lib/orrery-diag; sudo install -d -m 777 $D
-          printf '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>' > $D/app.csproj
-          sudo chmod -R a+rwX $D
-          for variant in plain ignore-xfsz ignore-xfsz-w^x-off; do
-            pre=""; envs=""; drc=0   # the step runs under bash -e: a crashing variant must not end the step
-            [ "$variant" != plain ] && pre="/usr/bin/env --ignore-signal=XFSZ"
-            [ "$variant" = ignore-xfsz-w^x-off ] && envs="--setenv=DOTNET_EnableWriteXorExecute=0"
-            echo "DIAG variant $variant"
-            sudo rm -rf $D/obj
-            sudo systemd-run --quiet --wait --pipe --collect -p User=orrerysample -p LimitFSIZE=64M -p MemoryMax=2G -p LimitAS=12G \
-              -p PrivateNetwork=yes -p NoNewPrivileges=yes -p SystemCallFilter=@system-service -p ReadWritePaths=$D -p WorkingDirectory=$D $envs \
-              --setenv=HOME=$D --setenv=DOTNET_CLI_HOME=$D --setenv=DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 --setenv=DOTNET_NOLOGO=1 \
-              --setenv=DOTNET_CLI_TELEMETRY_OPTOUT=1 --setenv=DOTNET_GENERATE_ASPNET_CERTIFICATE=false \
-              --setenv=DOTNET_GCHeapHardLimit=0x40000000 --setenv=DOTNET_gcConcurrent=0 \
-              $pre /opt/orrery-dotnet8/dotnet restore app.csproj -nologo > $RUNNER_TEMP/diag.out 2>&1 && drc=0 || drc=$?; echo "DIAG   exit=$drc"
-            grep -E "Exception|error|Restored|Unhandled" $RUNNER_TEMP/diag.out | head -4 | cut -c1-240 | sed 's/^/DIAG   /'
-            ls -la $D/obj 2>&1 | head -4 | sed 's/^/DIAG   /'
-          done
+          # evidence for the NuGet-Migrations mutex failure: the launcher's own unit, then minus one property at a time, then strace
+          sudo apt-get install -y -qq strace
+          sudo install -d -m 755 /var/lib/orrery-diag
+          sudo /usr/bin/python3 orrery-zero/ops/diag_launcher_unit.py orrerysample /opt/orrery-dotnet8/dotnet /var/lib/orrery-diag || true
           rc=0
           # root-only tests: the launcher's chown/copy paths against a mock root-owned tree (TOCTOU, symlink swaps, mutation check)
           sudo -E env "PATH=$PATH" python -m pytest -q -rA -p no:cacheprovider \

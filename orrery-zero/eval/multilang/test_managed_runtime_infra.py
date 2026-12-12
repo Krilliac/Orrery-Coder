@@ -635,6 +635,33 @@ def test_dev_shm_is_private_to_the_unit_and_leaves_nothing_on_the_host():
 
 
 @needs_launcher
+def test_the_unit_has_its_own_dev_shm_while_it_runs():
+    """Isolation checked WHILE the unit is alive (RemoveIPC deletes the user's host files afterwards, which would hide a shared
+    /dev/shm): a host marker must be invisible to the sample, and the sample's marker invisible on the host."""
+    import threading, time
+    host_marker = "/dev/shm/orrery-host-%d" % os.getpid()
+    inner = "orrery-inner-%d" % os.getpid()
+    open(host_marker, "w").write("host")
+    os.chmod(host_marker, 0o644)
+    code = ("import os,sys,time\nprint('SEES_HOST', os.path.exists(sys.argv[1]))\n"
+            "open('/dev/shm/'+sys.argv[2],'w').write('x'); print('WROTE_INNER', flush=True); time.sleep(4)")
+    res = []
+    t = threading.Thread(target=lambda: res.append(_as_sample(code, host_marker, inner)))
+    t.start()
+    leaked = False
+    try:
+        end = time.time() + 6
+        while t.is_alive() and time.time() < end:
+            leaked = leaked or os.path.exists("/dev/shm/" + inner)
+            time.sleep(0.05)
+        t.join()
+    finally:
+        os.unlink(host_marker)
+    assert "SEES_HOST False" in res[0].stdout and "WROTE_INNER" in res[0].stdout, res[0]
+    assert not leaked, "the sample's /dev/shm file appeared on the host while the unit ran"
+
+
+@needs_launcher
 def test_unit_hardening_run_and_sockets_are_hidden_and_only_the_launch_dir_is_writable():
     code = ("import os\nbad=[]\nfor base in ('/run','/etc','/usr','/var','/opt','/srv','/boot','/root','/'):\n"
             "    try: open(os.path.join(base,'planted'),'w'); bad.append(base)\n    except OSError: pass\n"
