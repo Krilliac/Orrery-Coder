@@ -224,20 +224,22 @@ choice works, and BRAIN.md itself rates all of these rows "loose" or "partial".
 ## 8. Acceptance gates
 
 **Stage gates (approved 2026-12-12).** Every stage, not only Stage 2, ends with a fixed benchmark set and a pass bar,
-checked by `orrery-zero/eval/stage_gate.py` (in progress on branch `feat/val-by-language-and-stage-gate`, not on
-`main` yet). The next stage, and any cloud spend on it, starts only after a pass. Inputs: the quick suite
+checked by `orrery-zero/eval/stage_gate.py` (merged to `main`). The next stage, and any cloud spend on it, starts only after a pass. Inputs: the quick suite
 (HumanEval+, MBPP+, MultiPL-E C++, bash, PowerShell, C#), gold-answer bpb and per-language val bpb. Pass rule: no
 language's val bpb worse than the previous stage's gate by more than a tolerance, and the suite total not lower.
-Tolerances are to be fixed at the first gate. Prerequisite: the C# benchmark scores 0 on every checkpoint because of a
-toolchain fault, not the model; it is being fixed on branch `fix/csharp-bench-toolchain`. Summary:
+Tolerances are to be fixed at the first gate. PR #2 (4188a30) fixed the C# execution path.
+The `qb1212c` quick smoke at the 1.00B-labelled checkpoint ran C# samples with zero infrastructure errors or
+toolchain skips. Its controls remain `partial` and its suite `valid: false` because MultiPL-E has no reference
+solutions. A gate still needs fresh comparable baseline receipts and a policy for partial controls.
+Earlier infrastructure-invalid scores cannot serve as that baseline. Summary:
 [TRAINING.md §11.1](TRAINING.md#111-stage-gates-approved-2026-12-12).
 
 **Clean val.** Fork selection and the gates use val bpb on a **clean** val (documents with more than 30 % `\x`-escape
-tokens excluded) as the regression measure, and still report the raw figure; `eval_val_by_lang.py` gains this
-(planned). Reason: [TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12-utc).
+tokens excluded) as the regression measure, and still report the raw figure; `eval_val_by_lang.py` implements
+this filter with `--hex-threshold` (default 0.30). Reason: [TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12-utc).
 
 **Per-language val (approved 2026-12-12).** Val bpb is reported per language as well as overall, by
-`orrery/eval_val_by_lang.py`, an offline tool in progress on the same branch, not on `main` yet. It is used for fork selection (section 2), for the
+`orrery/eval_val_by_lang.py`, an offline tool merged to `main`. It is used for fork selection (section 2), for the
 gates and for Stage 2 against Stage 1 comparisons.
 
 Stage 2 is accepted only if every gate below passes. Thresholds that would need an invented number are left as a
@@ -286,9 +288,9 @@ once.
 * **No canonical eval freeze.** One required evaluation file (`mbpp_sanitized_test.jsonl`) was missing on the machine used for
   the probe; a stand-in was used and the gate refuses to publish quietly with it.
 * **Official docs source** (`official_docs_fresh`) refuses to run until its pins are set.
-* **Unmerged tools.** `orrery/eval_val_by_lang.py` and `orrery-zero/eval/stage_gate.py` are in progress on branch `feat/val-by-language-and-stage-gate`, not on `main` yet. The fork-checkpoint selection (section 2) and the gates need them. The averaging tool is already on `main`.
+* **Gate baseline.** The per-language evaluator, stage gate and averaging tool are on `main`. Fork selection and stage acceptance still need measured baseline receipts and declared margins.
 * **Assembly and compiled-pairs families** have no token counts or weights; the compiled-pairs farm waits on Google Cloud CPU quota. Shader, XML and TOML are provisional.
-* **C# benchmark toolchain** fault (branch `fix/csharp-bench-toolchain`) must be fixed before the first gate is meaningful.
+* **C# benchmark baseline.** The toolchain fix is merged and `qb1212c` verified the quick C#/PowerShell path on the benchmark VM. Re-run the chosen fork's baseline with the fixed harness. The 10-item smoke does not establish full-suite coverage or a stage-gate pass; C# partial controls still leave its suite invalid. See [evaluation evidence](EVALUATION.md#verified-managed-runtime-smoke).
 * **Decay length.** The prepared launch (the runbook step D dry-run script, kept in the run directory, not in this repository) uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
 * **Fresh code late in the decay.** One run has one fixed mix (`family_mix.py` refuses a changed mix on resume). Either give fresh code a large fixed share of the decay run, or run a second, weights-only resume (`--resume` + `--resume-global-tokens`, which loses optimizer and loader state). Open.
 * **Small-family repeats** versus budget (section 3.3 illustration). Open.

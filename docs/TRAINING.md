@@ -768,7 +768,7 @@ unchanged; only the **order** of 3B and 3C changed, and 3A-2 is new. Run order: 
 | 3A: SFT polish | local, sequence 4,096, ~120 M tokens | Stage 3A gate |
 | 3A-2: multi-agent and tool use (planned, approved 2026-12-12) | New. Trains after 3A SFT. Teaches a delegate (sub-agent) tool call, parallel tool calls and batched workers. Data and size are to be decided | Stage 3A-2 gate |
 | 3C: RFT consolidation (now before 3B, approved 2026-12-12) | `orrery-zero/factory/stage3c_rft_consolidate.py`; only samples that pass execution gates (exit 0, ≥ 1 test executed, 0 failed, non-empty change, no secrets, decontaminated) and the task-pinned anti-reward-hacking gates (harness contract below). Its samples feed 3B | Stage 3C gate |
-| 3B: preference tuning (DPO, now after 3C, approved 2026-12-12) | `orrery/posttrain_preferences.py`, 400 steps, lr $5 \times 10^{-6}$, $\beta = 0.1$. Pairs are mined from 3C's samples (a passing fix against a failing fix for the same task) by `orrery-zero/factory/stage3c_to_dpo_pairs.py` (branch `feat/stage3c-dpo-pairs`, not on `main` yet). The existing 3,083 train / 162 validation static pairs become a fallback or supplement | Stage 3B gate |
+| 3B: preference tuning (DPO, now after 3C, approved 2026-12-12) | `orrery/posttrain_preferences.py`, 400 steps, lr $5 \times 10^{-6}$, $\beta = 0.1$. Pairs are mined from 3C's samples (a passing fix against a failing fix for the same task) by `orrery-zero/factory/stage3c_to_dpo_pairs.py`. The existing 3,083 train / 162 validation static pairs become a fallback or supplement | Stage 3B gate |
 | 3D: MTP draft head | `orrery-zero/ladder/train_mtp_head_posthoc.py`, frozen trunk (SHA-256-verified), 25 M tokens | Stage 3D gate |
 | 3E: quantisation gate | llama-imatrix calibration, Q8_0 / Q6_K / Q4_K_M, `orrery-zero/eval/quant_release_gate.py` | its own release gate |
 | 3F: experimental | `UpdateAwareDeltaCell` CPU verification ([UPDATE-AWARE-REASONING.md](UPDATE-AWARE-REASONING.md)) | none (experiment) |
@@ -776,8 +776,8 @@ unchanged; only the **order** of 3B and 3C changed, and 3A-2 is new. Run order: 
 
 ### 11.1 Stage gates (approved 2026-12-12)
 
-Each stage ends with a fixed benchmark set and a pass bar, checked by `orrery-zero/eval/stage_gate.py` (in progress on
-branch `feat/val-by-language-and-stage-gate`, not on `main` yet). **The next stage, and any cloud spend on it, starts
+Each stage ends with a fixed benchmark set and a pass bar, checked by `orrery-zero/eval/stage_gate.py` (merged to
+`main`). **The next stage, and any cloud spend on it, starts
 only after a pass.**
 
 - **Inputs:** the quick suite (HumanEval+, MBPP+, MultiPL-E C++, bash, PowerShell, C#), gold-answer bpb, and val bpb per
@@ -786,12 +786,15 @@ only after a pass.**
   total is not lower. The tolerances are **to be fixed at the first gate**.
 - **Clean val (measured need 2026-12-12):** the regression measure is val bpb on a **clean** val that excludes
   documents with more than 30 % `\x`-escape tokens ([§6.4.1](#641-why-stage-1-val-swings-measured-2026-12-12-utc)); the raw figure is still
-  reported. `eval_val_by_lang.py` gains this option (planned).
-- **Per-language val:** `orrery/eval_val_by_lang.py` (offline, in progress on the same branch, not on `main` yet) reports val bpb per language as well as
+  reported. `eval_val_by_lang.py` implements this filter with `--hex-threshold` (default 0.30).
+- **Per-language val:** `orrery/eval_val_by_lang.py` (offline, merged to `main`) reports val bpb per language as well as
   overall. It is used for fork-checkpoint selection, for the gates and for Stage 2 against Stage 1 comparisons.
-- **Prerequisite:** the C# benchmark scores 0 on every checkpoint because of a toolchain fault, not the model. It is
-  being fixed on branch `fix/csharp-bench-toolchain`. Until it is merged, a C# score of 0 is not a result and the suite
-  total is not comparable.
+- **Benchmark baseline.** PR #2 (4188a30) fixed the C#/PowerShell toolchain path. The `qb1212c` smoke at the
+  1.00B-labelled checkpoint ran 10 C# and 10 PowerShell model samples with zero infrastructure errors or toolchain
+  skips. Both scored 0/10. PowerShell's reference and negative controls passed; C# has negative controls only, so its
+  controls remain `partial` and its suite remains `valid: false`. The gate still needs a fresh comparable baseline
+  and a policy for partial controls. Earlier infrastructure-invalid scores remain unusable.
+  See [evaluation evidence](EVALUATION.md#verified-managed-runtime-smoke).
 
 > **In plain words.** A gate is a test the model must pass before we move on and spend money on the next stage. It
 > compares the new model with the previous stage, language by language, so a gain in one language cannot hide a loss in

@@ -306,6 +306,8 @@ def _node_flags(tc_entry) -> list:
     """Extra node argv. ``--disable-wasm-trap-handler`` only switches wasm bounds checks from guard-region reservations
     to explicit checks so wasm still starts under the RLIMIT_AS cap; it widens no limit and no sandbox boundary."""
     return [_WASM_FLAG] if tc_entry.extra.get("wasm_flag") else []
+
+
 # luarocks installs are found through these; the scrubbed HOME hides the per-user tree, so a user-level luaunit is only
 # reachable when the trusted host environment names it here.
 _LUA_ENV_ALLOW = ("LUA_PATH", "LUA_CPATH", "LUA_PATH_5_4", "LUA_CPATH_5_4", "LUA_PATH_5_3", "LUA_CPATH_5_3")
@@ -645,26 +647,43 @@ def cs_template_dir(tfm: str) -> Path:
     return Path(base) / "orrery" / "multilang" / f"cs_template_{tfm}"
 
 
-def prepare_template_dir(d: Path, tfm: str) -> None:
-    """Make ``d`` contain exactly the files this module writes.
+def _is_junction(p: Path) -> bool:
+    """Directory junctions are distinct from symlinks on Windows, including on Python before 3.12."""
+    if os.name != "nt":
+        return False
+    import stat
+    try:
+        return bool(p.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) and not p.is_symlink()
+    except FileNotFoundError:
+        return False
 
-    If the directory exists and holds anything we did not create, the whole tree is removed first.  obj/
-    and bin/ are always rebuilt (restore regenerates them), and the csproj plus empty Directory.Build.*
-    files are always rewritten so pre-seeded MSBuild imports cannot survive.
+
+def _remove_without_following(p: Path) -> None:
+    if p.is_symlink():
+        p.unlink()
+    elif _is_junction(p):
+        p.rmdir()
+    elif p.is_dir():
+        shutil.rmtree(p)
+    elif p.exists():
+        p.unlink()
+
+
+def prepare_template_dir(d: Path, tfm: str) -> None:
+    """Restore starts with fresh project files and an empty local package source.
+
+    Replace linked roots and foreign trees. Unlink even recognized files before writing them so another
+    name for an old file cannot observe an in-place rewrite. Preserve an existing scratch directory's mode.
     """
-    if d.exists():
-        foreign = d.is_symlink() or not d.is_dir() or any(e.name not in _TEMPLATE_OWN_NAMES for e in d.iterdir())
-        if foreign:
-            if d.is_symlink() or d.is_file():
-                d.unlink()
-            else:
-                shutil.rmtree(d)
+    if d.is_symlink() or _is_junction(d) or (d.exists() and (
+            not d.is_dir() or any(e.name not in _TEMPLATE_OWN_NAMES for e in d.iterdir()))):
+        _remove_without_following(d)
     d.mkdir(parents=True, exist_ok=True)
-    for sub in ("obj", "bin"):
-        shutil.rmtree(d / sub, ignore_errors=True)
+    for child in list(d.iterdir()):
+        _remove_without_following(child)
     (d / "app.csproj").write_text(_CSPROJ.format(tfm=tfm), encoding="utf-8")
     (d / "Program.cs").write_text("class P { static void Main() {} }\n", encoding="utf-8")
-    (d / "nuget-empty").mkdir(exist_ok=True)  # the empty local restore source named by the csproj
+    (d / "nuget-empty").mkdir()  # the empty local restore source named by the csproj
     (d / "Directory.Build.props").write_text(_EMPTY_PROJECT, encoding="utf-8")
     (d / "Directory.Build.targets").write_text(_EMPTY_PROJECT, encoding="utf-8")
 
@@ -871,6 +890,11 @@ def _ps1_env(work: str) -> dict:
 
 
 _PWSH_CRASH_BANNER = "An error has occurred that was not properly handled"
+
+
+def is_pwsh_crash_banner_fail(res: "ExecResult") -> bool:
+    """A scored fail whose stderr carried pwsh's crash banner: informational only (it is still the sample's fail)."""
+    return res.status == STATUS_FAIL and _PWSH_CRASH_BANNER in (res.stderr_tail or "")
 
 
 def _exec_ps1(src, work, tc, rt, ct, tail):

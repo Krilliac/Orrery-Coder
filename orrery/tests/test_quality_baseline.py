@@ -822,3 +822,77 @@ def test_stderr_is_redacted_before_it_is_cut(monkeypatch):
     assert QB.redacted_tail(tb, 5) == QB.REDACTED_DIAGNOSTIC
     assert QB.redacted_tail("AssertionError: assert f(1) == 2", 14) == "assert f(1) == 2"[-14:]
     assert QB.redacted_tail(None, 10) == ""
+
+
+@pytest.mark.parametrize("lang", ["ps1", "py"])
+def test_pwsh_crash_banner_baseline_count_preserves_grading_and_sample_records(monkeypatch, lang):
+    from dataclasses import replace
+
+    ex = QB.RM.ex
+    banner = ex._PWSH_CRASH_BANNER
+    template = QB.humaneval_plus_problems(HE_ROWS[:1])[0]
+    problems = [replace(template, pid=str(i), exec_lang=lang, parse_mode="none") for i in range(6)]
+    monkeypatch.setattr(QB, "toolchain", lambda *_: ex.Toolchain(True, "stub", None, {}))
+    monkeypatch.setattr(QB, "encode_document_prompt", lambda *_a, **_kw: [15, 8])
+    generation = dict(status="generated", ended_by="length", new_ids=[8], text="x", raw_text="x",
+                      seconds=0.1, prompt_len=2, budget=1, remaining=4, requested=1)
+    def run(results):
+        generated = iter([dict(generation) for _ in range(5)] +
+                         [{**generation, "status": QB.RM.STATUS_OVER_WINDOW, "ended_by": "over_window"}])
+        monkeypatch.setattr(QB, "greedy_complete", lambda *_a, **_kw: next(generated))
+        calls = []
+        def execute(items, settings, *, trusted):
+            assert trusted is False
+            calls.append(items)
+            return results
+        monkeypatch.setattr(QB, "_run_programs", execute)
+        samples = []
+        entry = QB.evaluate_suite(None, None, problems, device=None, doc_start=(15, "file_sep"), window=6,
+                                  max_new_tokens=1, settings=QB.ExecSettings(True, None, 1, 1, 1),
+                                  sink=samples, progress=lambda _: None)
+        assert len(calls) == 1 and len(calls[0]) == 5 and len(samples) == 6
+        return entry, samples
+
+    results = [ex.ExecResult(False, ex.STATUS_FAIL, "", banner, 0.1),
+               ex.ExecResult(False, ex.STATUS_FAIL, banner, "", 0.1),
+               ex.ExecResult(False, ex.STATUS_FAIL, "", "ordinary failure", 0.1),
+               ex.ExecResult(False, ex.STATUS_INFRA_ERROR, "", banner, 0.1),
+               ex.ExecResult(True, ex.STATUS_PASS, "", banner, 0.1)]
+    entry, samples = run(results)
+    plain, _ = run([res._replace(stderr_tail="ordinary failure") for res in results])
+    if lang == "ps1":
+        assert entry["pwsh_crash_banner_fails"] == 1 and plain["pwsh_crash_banner_fails"] == 0
+    else:
+        assert "pwsh_crash_banner_fails" not in entry
+    for field in ("status", "counts", "passed", "pass_at_1", "problems_scored", "infra_errors",
+                  "toolchain_skipped", "over_window", "problems_generated"):
+        assert entry[field] == plain[field]
+    assert entry["passed"] == 1 and entry["problems_scored"] == 6 and entry["infra_errors"] == 1
+    assert all("pwsh_crash_banner_fails" not in row for row in samples)
+    receipt = {"pass_at_1": {"suites": {"fixture": entry}}}
+    baseline = {"pass_at_1": {"suites": {"fixture": plain}}}
+    assert QB.pass1_comparability_key(receipt, "fixture") == QB.pass1_comparability_key(baseline, "fixture")
+
+
+def test_pwsh_crash_banner_markdown_is_optional_and_contains_only_the_count():
+    r = dict(schema=QB.SCHEMA, created_utc="fixture", mode="quick", evaluated_window=128,
+             config_max_position_embeddings=512, peak_rss_bytes=0, timings={},
+             checkpoint=dict(label="fixture", weights_sha256={}, config_sha256="hash", tokenizer_sha256={},
+                             training_progress=dict(step=1, global_tokens=2, source="fixture")),
+             environment=dict(torch="fixture", transformers="fixture", device="cpu", dtype="float32"),
+             numeric_mode=dict(autocast="none", torch_threads=1, intra_doc_backend={}),
+             settings=dict(execution_backend="fixture", execution_environment="fixture"),
+             pass_at_1=dict(suites={}, max_new_tokens=8, window=128, framing="fixture"))
+    suite = dict(status="UNMEASURED", reason="fixture", problems_selected=1, exec_language="ps1")
+    r["pass_at_1"]["suites"]["powershell_suite"] = suite
+    old = QB.render_markdown(r)
+    assert "crash-banner failures" not in old
+    suite["pwsh_crash_banner_fails"] = 0
+    assert "PowerShell crash-banner failures (powershell_suite): 0" in QB.render_markdown(r)
+    suite["pwsh_crash_banner_fails"] = 2
+    shown = QB.render_markdown(r)
+    assert "PowerShell crash-banner failures (powershell_suite): 2" in shown
+    assert "informational; counted in the sample failures" in shown
+    assert QB.RM.ex._PWSH_CRASH_BANNER not in shown
+    suite["exec_language"] = "py"
+    assert QB.render_markdown(r) == old

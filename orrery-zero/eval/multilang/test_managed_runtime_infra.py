@@ -818,7 +818,7 @@ def test_posix_bootstrap_sets_no_new_privs():
 
 
 @pytest.mark.parametrize("supported", [True, False])
-def test_node_wasm_trap_handler_flag_follows_the_probe(monkeypatch, supported):
+def test_node_wasm_trap_handler_flag_argv_plumbing(monkeypatch, supported):
     calls = []
 
     def fake_run_only(argv, work, env, rt, tail):
@@ -834,3 +834,92 @@ def test_node_wasm_trap_handler_flag_follows_the_probe(monkeypatch, supported):
     for argv in calls:
         assert (ex._WASM_FLAG in argv) is supported, argv
     assert calls[1][-3:-1] == ["--experimental-strip-types", "--no-warnings"]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_detect_toolchains_sets_wasm_flag_only_when_the_probe_accepts_it(monkeypatch, accepted):
+    probed = []
+
+    def fake_which(name, *a, **kw):
+        return "/fake/node" if name == "node" else None
+
+    def fake_probe_checked(argv, timeout=30.0):
+        probed.append(list(argv))
+        if ex._WASM_FLAG in argv:
+            return accepted, ("" if accepted else "probe failed: bad option")
+        return True, "v22.7.0"
+
+    monkeypatch.setattr(ex, "_TOOLCHAIN_CACHE", None)  # restored by monkeypatch, so the real cache is untouched
+    monkeypatch.setattr(ex.shutil, "which", fake_which)
+    monkeypatch.setattr(ex, "_probe_checked", fake_probe_checked)
+    monkeypatch.setattr(ex, "find_git_bash", lambda: None)
+    tc = ex.detect_toolchains(refresh=True)
+    assert ["/fake/node", ex._WASM_FLAG, "-e", "0"] in probed
+    for lang in ("js", "ts"):
+        assert tc[lang].available, tc[lang]
+        assert bool(tc[lang].extra.get("wasm_flag")) is accepted
+        assert (ex._WASM_FLAG in tc[lang].version) is accepted
+    if not accepted:
+        assert "wasm_flag" not in tc["js"].extra and "wasm_flag" not in tc["ts"].extra
+
+
+def test_csproj_is_offline_by_construction():
+    text = ex._CSPROJ.format(tfm="net10.0")
+    assert "<NuGetAudit>false</NuGetAudit>" in text
+    assert re.search(r"<RestoreSources>[^<]*nuget-empty</RestoreSources>", text)
+    assert "<RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>" in text
+
+
+def test_prepare_template_dir_discards_stale_offline_packages(tmp_path):
+    d = tmp_path / "cs_template_net10.0"
+    ex.prepare_template_dir(d, "net10.0")
+    assert (d / "nuget-empty").is_dir() and list((d / "nuget-empty").iterdir()) == []
+    (d / "nuget-empty" / "evil.1.0.0.nupkg").write_text("x")
+    ex.prepare_template_dir(d, "net10.0")
+    assert list((d / "nuget-empty").iterdir()) == []
+
+
+def test_prepare_template_dir_replaces_linked_project_file(tmp_path):
+    d = tmp_path / "cs_template_net10.0"
+    d.mkdir()
+    prior = tmp_path / "prior.csproj"
+    prior.write_text("previous")
+    os.link(prior, d / "app.csproj")
+    ex.prepare_template_dir(d, "net10.0")
+    assert prior.read_text() == "previous"
+    assert (d / "app.csproj").read_text() == ex._CSPROJ.format(tfm="net10.0")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junctions")
+@pytest.mark.parametrize("child", ["", "nuget-empty"])
+def test_prepare_template_dir_preserves_junction_target(tmp_path, child):
+    import _winapi
+
+    target = tmp_path / "existing"
+    target.mkdir()
+    (target / "Program.cs").write_text("preserved")
+    d = tmp_path / "template"
+    if child:
+        d.mkdir()
+    _winapi.CreateJunction(str(target), str(d / child))
+    ex.prepare_template_dir(d, "net10.0")
+    assert not (d / child).samefile(target)
+    assert (target / "Program.cs").read_text() == "preserved"
+    assert not list((d / "nuget-empty").iterdir())
+
+
+def test_prepare_template_dir_replaces_a_nuget_empty_link_without_following_it(tmp_path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "keep.txt").write_text("k")
+    d = tmp_path / "cs_template_net10.0"
+    ex.prepare_template_dir(d, "net10.0")
+    shutil.rmtree(d / "nuget-empty")
+    try:
+        os.symlink(target, d / "nuget-empty", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a directory symlink here")
+    ex.prepare_template_dir(d, "net10.0")
+    assert not (d / "nuget-empty").is_symlink() and (d / "nuget-empty").is_dir()
+    assert list((d / "nuget-empty").iterdir()) == []
+    assert (target / "keep.txt").read_text() == "k"  # the link target was not emptied
