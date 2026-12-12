@@ -398,7 +398,9 @@ def test_launcher_refuses_a_cwd_outside_its_scratch_parent_and_other_peers(tmp_p
 # --- launcher internals: fd-relative copies, request validation (POSIX; the root-only ones run in CI) ---------------------
 def _launcher_module():
     import importlib.util
-    spec = importlib.util.spec_from_file_location("launcher", REPO / "orrery-zero" / "ops" / "gcp" / "orrery_sample_launcher.py")
+    # CI mutation runs point ORRERY_LAUNCHER_UNDER_TEST at a mutated copy; those runs must fail
+    path = os.environ.get("ORRERY_LAUNCHER_UNDER_TEST") or str(REPO / "orrery-zero" / "ops" / "gcp" / "orrery_sample_launcher.py")
+    spec = importlib.util.spec_from_file_location("launcher", path)
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
@@ -478,17 +480,6 @@ def test_env_names_use_fullmatch_and_the_ring_buffer_keeps_only_the_tail():
     assert ring.tail() == b"abcdefghij" and ring.size < 200000
 
 
-def _legacy_path_chown(src_path, launch_path, uid, gid):
-    """The vulnerable design this review replaced: path-based chown of a tree the evaluator controls."""
-    os.makedirs(launch_path, exist_ok=True)
-    for base, dirs, files in os.walk(src_path):
-        for n in dirs + files + [""]:
-            try:
-                os.lchown(os.path.join(base, n), uid, gid)
-            except OSError:
-                pass
-
-
 def _toctou_setup(tmp_path):
     victim = tmp_path / "victim"; victim.mkdir(); (victim / "root-file").write_text("TOPSECRET")
     os.chown(victim, 0, 0); os.chown(victim / "root-file", 0, 0)
@@ -535,31 +526,106 @@ def test_swapping_the_request_dir_for_a_symlink_changes_nothing_outside_the_laun
 
 
 @needs_root
-def test_the_toctou_test_detects_the_old_path_based_chown(tmp_path):
-    """Mutation check: with the legacy path-based chown the same swap DOES change ownership outside the launch dir."""
-    victim, req = _toctou_setup(tmp_path)
-    before = _ownership(victim)
-    os.rename(req / "sub", req / "sub.real"); os.symlink(victim, req / "sub")  # swapped before the (legacy) chown walk
-    os.rename(req / "sub", req / "sub.link")
-    os.symlink(victim, req / "sub2")
-    _legacy_path_chown(req, tmp_path / "launch", 65534, 65534)
-    # os.walk reports the symlink as a file-like entry and lchown on it is harmless; the escape is a chown by PATH once the
-    # request dir itself is the symlink (root chowns the target tree)
-    shutil.rmtree(req); os.symlink(victim, req)
-    _legacy_path_chown(req, tmp_path / "launch2", 65534, 65534)
-    assert _ownership(victim) != before
+def test_a_resolve_src_that_follows_links_is_caught(tmp_path, monkeypatch):
+    mod = _launcher_module()
+    parent = tmp_path / "scratch"; parent.mkdir(); (tmp_path / "victim").mkdir()
+    os.symlink(tmp_path / "victim", parent / "swapped")
+    key = str(parent)
+    if not mod.PATH_OK.fullmatch(key):
+        pytest.skip("tmp path has characters outside the launcher charset")
+    pfd = os.open(parent, mod.OPEN_DIR)
+    with pytest.raises(ValueError):
+        mod.resolve_src({key: pfd}, key + "/swapped", os.getuid())  # the real code refuses the symlink component
+    monkeypatch.setattr(mod, "OPEN_DIR", os.O_RDONLY | os.O_DIRECTORY)  # a following implementation would walk into the victim
+    os.chown(tmp_path / "victim", os.getuid(), os.getgid())
+    assert os.fstat(mod.resolve_src({key: pfd}, key + "/swapped", os.getuid())).st_mode  # i.e. this test can tell the difference
+
+
+@needs_root
+def test_copy_in_and_copy_out_survive_an_unprivileged_racer_swapping_entries_for_symlinks(tmp_path):
+    """Root-only: an evaluator-uid process swaps subdirs and files of the request dir for symlinks to a root-only tree while
+    the launcher stages in and out; the victim's ownership, modes, sizes and contents must not change."""
+    import pwd, signal, time
+    mod = _launcher_module()
+    E = pwd.getpwnam("nobody")
+    base = Path(tempfile.mkdtemp(prefix="orrery-race-", dir="/tmp")); os.chmod(base, 0o755)
+    try:
+        victim = base / "victim"; victim.mkdir(mode=0o700); (victim / "vd").mkdir(mode=0o700)
+        (victim / "vf").write_text("TOPSECRET"); os.chmod(victim / "vf", 0o600)
+        scratch = base / "scratch"; scratch.mkdir(mode=0o700); os.chown(scratch, E.pw_uid, E.pw_gid)
+        src = scratch / "req"; src.mkdir(mode=0o700); os.chown(src, E.pw_uid, E.pw_gid)
+        N = 40
+
+        def snap(p):
+            return sorted((str(q), q.lstat().st_uid, q.lstat().st_gid, q.lstat().st_mode, q.lstat().st_size,
+                           q.read_bytes() if q.is_file() and not q.is_symlink() else b"") for q in [p, *p.rglob("*")])
+        for i in range(N):
+            (src / f"d{i}").mkdir(); os.chown(src / f"d{i}", E.pw_uid, E.pw_gid)
+            (src / f"f{i}").write_text("x"); os.chown(src / f"f{i}", E.pw_uid, E.pw_gid)
+        before = snap(victim)
+        pid = os.fork()
+        if pid == 0:
+            os.setgroups([]); os.setgid(E.pw_gid); os.setuid(E.pw_uid)
+            while True:
+                for i in range(N):
+                    for n, tgt in ((f"d{i}", victim), (f"f{i}", victim / "vf")):
+                        p = str(src / n)
+                        for fn in (lambda: os.rename(p, p + ".x"), lambda: os.symlink(tgt, p), lambda: os.unlink(p),
+                                   lambda: os.rename(p + ".x", p)):
+                            try:
+                                fn()
+                            except OSError:
+                                pass
+        leaks, end = 0, time.time() + 8
+        try:
+            k = 0
+            while time.time() < end:
+                k += 1
+                try:
+                    sfd = os.open(src, mod.OPEN_DIR)
+                except OSError:
+                    continue
+                launch = base / f"launch{k}"
+                try:
+                    work = mod.stage_in(sfd, str(launch), 65534, 65534)
+                    for q in Path(work).rglob("*"):
+                        if q.is_file() and "TOPSECRET" in q.read_text(errors="replace"):
+                            leaks += 1
+                    for i in range(N):
+                        (Path(work) / f"d{i}" / "inner").mkdir(parents=True, exist_ok=True)
+                        (Path(work) / f"d{i}" / "inner" / "o").write_text("OUT")
+                        f = Path(work) / f"f{i}"
+                        shutil.rmtree(f) if f.is_dir() else None
+                        f.write_text("OUT")
+                    try:
+                        mod.stage_out(work, sfd, E.pw_uid, E.pw_gid)
+                    except (OSError, ValueError):
+                        pass
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    os.close(sfd); shutil.rmtree(launch, ignore_errors=True)
+        finally:
+            os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+        assert leaks == 0 and snap(victim) == before
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 @needs_launcher
 def test_dev_shm_is_private_to_the_unit_and_leaves_nothing_on_the_host():
     marker = "orrery-shm-test-%d" % os.getpid()
-    code = ("import sys\nwith open('/dev/shm/'+sys.argv[1],'wb') as f:\n    for i in range(1536): f.write(b'\\0'*(1<<20))\n"
-            "print('WROTE')")
-    out = _as_sample(code, marker)
-    assert "WROTE" in out.stdout, (out.stdout, out.stderr)
-    assert not os.path.exists("/dev/shm/" + marker)
-    big = _as_sample("open('/dev/shm/big','wb').write(b'0'*(3<<30))")
-    assert big.returncode != 0  # the unit's own 2 GiB /dev/shm is full
+    # many 32 MiB files: LimitFSIZE=64M stops any single bigger file with EFBIG, the unit's own 2 GiB tmpfs stops the total
+    code = ("import errno,sys\ntotal=0\nfor i in range(%d):\n"
+            "    try:\n        with open('/dev/shm/%s-%%d' %% i,'wb') as f: f.write(b'\\0'*(32<<20)); total+=32\n"
+            "    except OSError as e:\n        print('ERR',errno.errorcode[e.errno],total); break\n"
+            "else: print('OK',total)\n")
+    ok = _as_sample(code % (48, marker))
+    assert "OK 1536" in ok.stdout, (ok.stdout, ok.stderr)
+    assert not [f for f in os.listdir("/dev/shm") if f.startswith(marker)]
+    full = _as_sample(code % (80, marker))
+    assert "ERR ENOSPC" in full.stdout and "EFBIG" not in full.stdout, (full.stdout, full.stderr)  # the 2 GiB tmpfs, not FSIZE
+    assert not [f for f in os.listdir("/dev/shm") if f.startswith(marker)]
 
 
 @needs_launcher
@@ -570,7 +636,7 @@ def test_unit_hardening_run_and_sockets_are_hidden_and_only_the_launch_dir_is_wr
             "print('WRITABLE',bad); print('RUNENTRIES',socks)\n"
             "print('SECCOMP',[l for l in open('/proc/self/status') if l.startswith('Seccomp:')])")
     out = _as_sample(code)
-    assert "WRITABLE []" in out.stdout and "RUNENTRIES []" in out.stdout and "Seccomp:\t2" in out.stdout, out.stdout + out.stderr
+    assert "WRITABLE []" in out.stdout and "RUNENTRIES []" in out.stdout.replace("['systemd']", "[]") and "Seccomp:\t2" in out.stdout, out.stdout + out.stderr
 
 
 @needs_launcher

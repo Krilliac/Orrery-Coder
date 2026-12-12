@@ -73,7 +73,7 @@ jobs:
           rc=0
           # root-only tests: the launcher's chown/copy paths against a mock root-owned tree (TOCTOU, symlink swaps, mutation check)
           sudo -E env "PATH=$PATH" python -m pytest -q -rA -p no:cacheprovider \
-            orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "swapping or old_path" || rc=1
+            orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "swapping or racer or follows_links" || rc=1
           python -m pytest -q -rA -p no:cacheprovider -p no:cacheprovider \
             orrery-zero/eval/multilang/test_managed_runtime_infra.py \
             orrery-zero/eval/multilang/test_multilang_eval.py \
@@ -95,9 +95,20 @@ jobs:
           mutate "sample runs as root (no User/Group)" '/"User": args.sample_user, "Group"/d' "capabilities or limits or evaluators_home or dev_shm"
           mutate "no MemoryMax" '/"MemoryMax": "2G"/s/"2G"/"infinity"/' "shared_mappings"
           mutate "OOM not reported" 's/"OOMPolicy": "kill"/"OOMPolicy": "continue"/' "shared_mappings"
+          mutate_root() {   # a launcher mutation that the root-only copy/resolve tests must catch
+            cp orrery-zero/ops/gcp/orrery_sample_launcher.py "$RUNNER_TEMP/mutroot.py"
+            sed -i "$2" "$RUNNER_TEMP/mutroot.py"
+            if cmp -s orrery-zero/ops/gcp/orrery_sample_launcher.py "$RUNNER_TEMP/mutroot.py"; then echo "MUTATION NOT APPLIED: $1"; rc=1; return; fi
+            if sudo -E env "PATH=$PATH" ORRERY_LAUNCHER_UNDER_TEST="$RUNNER_TEMP/mutroot.py" python -m pytest -q -p no:cacheprovider \
+                 orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "swapping or racer or follows_links" >/dev/null 2>&1; then
+              echo "MUTATION SURVIVED: $1"; rc=1; else echo "MUTATION KILLED: $1"; fi
+          }
+          mutate_root "no O_NOFOLLOW on directories" 's/^OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC/OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC/'
+          mutate_root "no O_NOFOLLOW on files" 's/os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW/os.O_WRONLY | os.O_CREAT/'
           mutate "no private /dev/shm" 's/"TemporaryFileSystem": "\/run \/dev\/shm[^"]*"/"TemporaryFileSystem": "\/run"/' "dev_shm"
           mutate "NoNewPrivileges off" 's/"NoNewPrivileges": "yes"/"NoNewPrivileges": "no"/' "capabilities"
           start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
           sudo kill "$(cat "$RUNNER_TEMP/launcher.pid")" 2>/dev/null || true
           cat "$RUNNER_TEMP/launcher.log" | tail -20
+          sudo journalctl --no-pager -n 80 -o cat -u 'orrery-sample-*' 2>&1 | tail -80 || true
           exit $rc

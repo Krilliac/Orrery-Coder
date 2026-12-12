@@ -409,7 +409,7 @@ if [ -n "$PREFIX" ]; then
             --socket "$SAMPLE_SOCK_DIR/$u.sock" --eval-uid "$(id -u "$u")" --eval-gid "$(id -g "$u")" --sample-user "${u}s" \
             --launch-root "$LBL/$c/launch" --cpu-quota "$(( $(nproc) * 100 / 2 ))%" \
             --inaccessible /var/lib/cloud --inaccessible /var/log --inaccessible "$SECRETS" --inaccessible "$WORK/up" \
-            --inaccessible "$WORK/logs" --inaccessible "$WORK/parts" --inaccessible "$WORK/img" --inaccessible "$VMLOG" \
+            --inaccessible "$WORK/logs" --inaccessible "$WORK/parts" --inaccessible "$WORK/img" --inaccessible "$VMLOG" --inaccessible "$BOOT_MARKER" \
             "${parents[@]}" --parallel 1 || fail "starting the sample launcher for $u"
         for i in $(seq 1 50); do [ -S "$SAMPLE_SOCK_DIR/$u.sock" ] && break; sleep 0.2; done
         [ -S "$SAMPLE_SOCK_DIR/$u.sock" ] || fail "the sample launcher for $u did not come up"

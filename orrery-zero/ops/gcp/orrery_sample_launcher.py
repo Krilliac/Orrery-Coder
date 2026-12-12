@@ -80,7 +80,9 @@ def fixed_properties(args, work: str, tmp: str, timeout: float) -> list:
     }
     if getattr(args, "inaccessible", None):
         props["InaccessiblePaths"] = " ".join("-" + p for p in args.inaccessible)
-    return [f"--property={k}={v}" for k, v in props.items()]
+    out = [f"--property={k}={v}" for k, v in props.items()]
+    out.append("--property=SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register")  # a second, deny-list entry
+    return out
 
 
 # --- fd-relative, no-follow copying ----------------------------------------------------------------------------------
@@ -217,19 +219,22 @@ class Ring(threading.Thread):
     def __init__(self, stream, limit: int):
         super().__init__(daemon=True)
         self.stream, self.limit, self.chunks, self.size = stream, limit, collections.deque(), 0
+        self.lock = threading.Lock()
 
     def run(self) -> None:
         while True:
             data = self.stream.read1(1 << 16) if hasattr(self.stream, "read1") else self.stream.read(1 << 16)
             if not data:
                 return
-            self.chunks.append(data)
-            self.size += len(data)
-            while self.size - len(self.chunks[0]) >= self.limit:
-                self.size -= len(self.chunks.popleft())
+            with self.lock:
+                self.chunks.append(data)
+                self.size += len(data)
+                while self.size - len(self.chunks[0]) >= self.limit:
+                    self.size -= len(self.chunks.popleft())
 
     def tail(self) -> bytes:
-        return b"".join(self.chunks)[-self.limit:]
+        with self.lock:
+            return b"".join(self.chunks)[-self.limit:]
 
 
 def handle(conn: socket.socket, args, sem: threading.Semaphore, parents: dict) -> None:
@@ -301,6 +306,12 @@ def handle(conn: socket.socket, args, sem: threading.Semaphore, parents: dict) -
                 reply["timed_out"] = reply["timed_out"] or result == "timeout"
                 back = lambda b: b.decode("utf-8", "replace").replace(work, src)
                 reply["stdout"], reply["stderr"] = back(rings[0].tail()), back(rings[1].tail())
+                if reply["returncode"] != 0 and not reply["stderr"].strip() and not reply["stdout"].strip():
+                    # the unit produced no output at all: systemd's own messages (e.g. a failed exec step) say why
+                    jr = subprocess.run(["journalctl", "-u", unit + ".service", "--no-pager", "-n", "20", "-o", "cat"],
+                                        capture_output=True, text=True, timeout=30).stdout
+                    reply["stderr"] = ("[launcher] unit gave no output; result=%s status=%s code=%s; systemd: %s"
+                                       % (info.get("Result"), status, code, jr.replace(work, src)))[-tail:]
                 subprocess.run(["systemctl", "kill", "-s", "KILL", unit + ".service"], capture_output=True)
                 subprocess.run(["systemctl", "reset-failed", unit + ".service"], capture_output=True)
                 stage_out(work, src_fd, args.eval_uid, args.eval_gid)
