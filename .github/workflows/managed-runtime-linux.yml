@@ -65,6 +65,12 @@ jobs:
             orrery-zero/tooluse/test_security_execution.py || rc=1
           python orrery-zero/ops/check_managed_runtime_samples.py || rc=1
           python orrery-zero/ops/measure_managed_runtime_limits.py || rc=1
+          # mutation: without the Landlock rule (same uid) the limit-protection test must fail
+          cp orrery/_posix_exec_limits.py "$RUNNER_TEMP/bootstrap.bak"
+          sed -i 's/        landlock = True/        landlock = False/' orrery/_posix_exec_limits.py
+          if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k sample_cannot_write; then
+            echo "MUTATION SURVIVED: no-landlock"; rc=1; else echo "MUTATION KILLED: no-landlock"; fi
+          cp "$RUNNER_TEMP/bootstrap.bak" orrery/_posix_exec_limits.py
           exit $rc
           EOS
           sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" -p Delegate=yes --pipe --wait --collect --quiet \

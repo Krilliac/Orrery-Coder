@@ -376,6 +376,7 @@ SANDBOX_PROPS=(
     -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
     -p ProtectClock=yes -p ProtectHostname=yes -p RestrictNamespaces=yes -p LockPersonality=yes -p RestrictRealtime=yes
     -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native -p SystemCallFilter=@system-service
+    -p "SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self"
     -p "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register"
     -p SystemCallErrorNumber=EPERM -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
     -p CapabilityBoundingSet= -p AmbientCapabilities= -p UMask=0077 -p KillMode=control-group -p TimeoutStopSec=10

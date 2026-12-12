@@ -58,9 +58,14 @@ def main() -> None:
         assert r.returncode == 0, r.stdout[-300:] + r.stderr[-300:]
         env_ps = ex._ps1_env(work)
 
-        def at(mib, argv, env, cleanup=False):
+        counter = [0]
+
+        def at(mib, argv, env, cleanup=False, pids=512):
             pc._CGROUP_MEMORY_BYTES = mib * MIB
-            if cleanup:
+            pc._CGROUP_PIDS = pids
+            if cleanup:  # a changed Program.cs forces a real Roslyn compile (an up-to-date build would skip it)
+                counter[0] += 1
+                Path(work, "Program.cs").write_text(ex._PROBE_HELLO_CS + f"// {counter[0]}\n")
                 shutil.rmtree(os.path.join(work, "out"), ignore_errors=True); shutil.rmtree(os.path.join(work, "bin"), ignore_errors=True)
             o = ex.run_process(argv, cwd=work, env=env, timeout=300, managed_runtime=True)
             return o.returncode == 0 and not o.launch_error
@@ -68,8 +73,10 @@ def main() -> None:
                  ("pwsh", [ps.exe, "-NoProfile", "-NonInteractive", "-Command", "exit 0"], env_ps, False),
                  ("dotnet-build", build_cmd, env_cs, True))
         for name, argv, env, cl in cases:
-            print("RESULT", name, "works at memory.max=2048MiB:", at(2048, argv, env, cl))
+            print("RESULT", name, "works at memory.max=2048MiB pids.max=512:", at(2048, argv, env, cl))
             print("RESULT", name, "smallest memory.max MiB:", bisect(lambda m: at(m, argv, env, cl), 64, 8192))
+            print("RESULT", name, "smallest pids.max (tasks, threads included) at 2048MiB:",
+                  bisect(lambda n: at(2048, argv, env, cl, n), 8, 1024))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

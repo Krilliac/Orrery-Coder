@@ -313,7 +313,9 @@ def test_posix_shared_mappings_are_killed_by_the_cgroup_bound():
     assert run("import mmap;mmap.mmap(-1,13<<30,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS,prot=0)").returncode != 0  # AS 12 GiB
 
 
-def test_cgroup_detection_on_a_delegated_subtree(tmp_path):
+def test_cgroup_detection_on_a_delegated_subtree(tmp_path, monkeypatch):
+    from orrery import _posix_exec_limits as px
+    monkeypatch.setattr(px, "landlock_abi", lambda: 3)
     fs = tmp_path / "fs"; base = fs / "u" / "unit.service"; base.mkdir(parents=True)
     (fs / "cgroup.controllers").write_text("cpu memory pids")
     (base / "cgroup.controllers").write_text("cpu memory pids"); (base / "cgroup.procs").write_text("")
@@ -325,8 +327,23 @@ def test_cgroup_detection_on_a_delegated_subtree(tmp_path):
     assert (base / "orrery-evaluator" / "cgroup.procs").read_text() == str(os.getpid())
 
 
+def test_no_landlock_means_no_cgroup_grant(tmp_path, monkeypatch):
+    """Without Landlock the sample (same uid) could rewrite its own limit files, so the cgroup must not count as support."""
+    from orrery import _posix_exec_limits as px
+    monkeypatch.setattr(px, "landlock_abi", lambda: 0)
+    fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
+    (fs / "cgroup.controllers").write_text("memory")
+    for n, v in (("cgroup.procs", ""), ("cgroup.subtree_control", ""), ("cgroup.controllers", "memory pids")):
+        (base / n).write_text(v)
+    (tmp_path / "self").write_text("0::/u\n")
+    sup = pc._detect_cgroup(str(fs), str(tmp_path / "self"))
+    assert not sup.available and "Landlock" in sup.reason
+
+
 @pytest.mark.parametrize("case", ["no-v2", "no-entry", "read-only", "no-memory"])
-def test_cgroup_detection_reports_why_it_is_unavailable(tmp_path, case):
+def test_cgroup_detection_reports_why_it_is_unavailable(tmp_path, case, monkeypatch):
+    from orrery import _posix_exec_limits as px
+    monkeypatch.setattr(px, "landlock_abi", lambda: 3)
     fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
     selfcg = tmp_path / "self"; selfcg.write_text("0::/u\n" if case != "no-entry" else "1:name=x:/\n")
     if case != "no-v2":
@@ -356,7 +373,7 @@ def test_cgroup_limits_are_written_before_the_child_is_attached(fake_cgroup, mon
     cg = procs.parent
     assert (cg / "memory.max").read_text() == str(pc.JOB_MEMORY_BYTES) == str(2 << 30)
     assert (cg / "memory.swap.max").read_text() == "0"
-    assert (cg / "pids.max").read_text() == str(pc.JOB_ACTIVE_PROCESSES) == "32"
+    assert (cg / "pids.max").read_text() == str(pc._CGROUP_PIDS)
     assert (cg / "memory.oom.group").read_text() == "1"
     assert argv[5] == str(pc.MANAGED_RUNTIME_MEMORY_BYTES) and argv[argv.index("--data-bytes") + 1] == str(2 << 30)
     (cg / "memory.events").write_text("low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n")
@@ -388,3 +405,29 @@ def test_probe_failure_expires_after_the_cooldown_but_success_stays_cached(monke
     assert ex._runtime_probe("dotnet", TCX) == (True, "") and len(calls) == 2             # expired: re-probed
     now[0] += 10 * ex._CS_ERROR_COOLDOWN_S
     assert ex._runtime_probe("dotnet", TCX) == (True, "") and len(calls) == 2             # success never expires
+
+
+@needs_cgroup
+def test_sample_cannot_write_its_own_cgroup_limits_or_move_itself():
+    """The job cgroup belongs to the evaluator's uid, which is the sample's uid, so permissions alone do not protect the limit
+    files.  The bootstrap's Landlock ruleset must: every write beneath /sys fails with EACCES/EPERM.  The control shows the same
+    uid CAN write them without it (so a passing test is Landlock's doing)."""
+    sup = pc.cgroup_support()
+    cg = pc._JobCgroup(sup.base, pc.JOB_MEMORY_BYTES, 512)
+    try:
+        for name, value in (("memory.max", "max"), ("pids.max", "max"), ("memory.swap.max", "max")):
+            with open(os.path.join(cg.path, name), "w") as fh:  # control: this uid has write permission
+                fh.write(value)
+    finally:
+        cg.remove()
+    code = (
+        "import errno,os\n"
+        "rel=open('/proc/self/cgroup').read().split('::')[1].strip(); cg='/sys/fs/cgroup'+rel\n"
+        "for path,val in ((cg+'/memory.max','max'),(cg+'/pids.max','max'),(cg+'/memory.swap.max','max'),(cg+'/memory.oom.group','0'),\n"
+        "   (os.path.dirname(cg)+'/orrery-evaluator/cgroup.procs',str(os.getpid())),(os.path.dirname(cg)+'/cgroup.subtree_control','-memory')):\n"
+        "    try:\n"
+        "        open(path,'w').write(val); print('WROTE',path)\n"
+        "    except OSError as e: print('DENIED' if e.errno in (errno.EACCES,errno.EPERM) else 'OTHER%d'%e.errno, path)\n")
+    out = ex.run_process([sys.executable, "-c", code], cwd=".", env=dict(os.environ), timeout=60, managed_runtime=True)
+    lines = out.stdout.strip().splitlines()
+    assert len(lines) == 6 and all(l.startswith("DENIED") for l in lines), (out.stdout, out.stderr)

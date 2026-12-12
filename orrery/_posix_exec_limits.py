@@ -10,14 +10,101 @@ cleanup. Per-job namespace isolation belongs to the WSL backend.
 from __future__ import annotations
 
 import os
-import resource
 import sys
+
+try:
+    import resource
+except ImportError:  # Windows: only the Landlock helpers are imported there (for tests); main() is POSIX-only
+    resource = None  # type: ignore[assignment]
+
+# --- Landlock: keep the sample from writing its own cgroup limits -----------------------------------------------------
+# The job cgroup lives in a subtree delegated to the evaluator's uid, which is also the sample's uid, so file permissions
+# alone would let the sample raise its own memory.max / pids.max or move itself out.  Landlock (unprivileged, irrevocable,
+# inherited by every child, needs no capability and no setuid helper) is applied just before exec and denies every
+# write-type filesystem access beneath /sys, where cgroupfs is mounted.  It is allow-list based, so write access is granted
+# on each top-level directory of / except sys (and cgroup2 mounted anywhere else is refused).  Failing closed: any error
+# here ends the launch with exit 126 and the program never runs.
+_SYS_landlock_create_ruleset, _SYS_landlock_add_rule, _SYS_landlock_restrict_self = 444, 445, 446
+_LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+_LANDLOCK_RULE_PATH_BENEATH = 1
+# ABI 1 write-type rights: WRITE_FILE, REMOVE_DIR, REMOVE_FILE, MAKE_CHAR, MAKE_DIR, MAKE_REG, MAKE_SOCK, MAKE_FIFO,
+# MAKE_BLOCK, MAKE_SYM; ABI 2 adds REFER (1<<13), ABI 3 adds TRUNCATE (1<<14).
+_LL_WRITE_V1 = (1 << 1) | sum(1 << b for b in range(4, 13))
+
+
+def landlock_abi() -> int:
+    """Landlock ABI version of this kernel (0 = unavailable)."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        v = libc.syscall(_SYS_landlock_create_ruleset, None, ctypes.c_size_t(0), ctypes.c_uint32(_LANDLOCK_CREATE_RULESET_VERSION))
+        return int(v) if v > 0 else 0
+    except (OSError, AttributeError):
+        return 0
+
+
+def _cgroup2_mounts_outside_sys() -> list:
+    bad = []
+    with open("/proc/self/mountinfo") as fh:
+        for line in fh:
+            left, _, right = line.partition(" - ")
+            if right.split(" ", 1)[0] == "cgroup2":
+                mp = left.split(" ")[4]
+                if mp != "/sys" and not mp.startswith("/sys/"):
+                    bad.append(mp)
+    return bad
+
+
+def apply_landlock_deny_sys_writes() -> None:
+    import ctypes
+    import struct
+    abi = landlock_abi()
+    if abi < 1:
+        raise OSError("Landlock is not available on this kernel")
+    handled = _LL_WRITE_V1 | ((1 << 13) if abi >= 2 else 0) | ((1 << 14) if abi >= 3 else 0)
+    bad = _cgroup2_mounts_outside_sys()
+    if bad:
+        raise OSError(f"cgroup2 is mounted outside /sys: {bad}")
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def call(*args):
+        r = libc.syscall(*args)
+        if r < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+        return r
+    attr = ctypes.create_string_buffer(struct.pack("<Q", handled))
+    rfd = call(_SYS_landlock_create_ruleset, attr, ctypes.c_size_t(8), ctypes.c_uint32(0))
+    try:
+        granted = 0
+        for name in sorted(os.listdir("/")):
+            path = "/" + name
+            if name == "sys" or os.path.realpath(path).startswith("/sys") or not os.path.isdir(path):  # dir-only rights
+                continue
+            try:
+                fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                rule = ctypes.create_string_buffer(struct.pack("<Qi", handled, fd))
+                call(_SYS_landlock_add_rule, ctypes.c_int(rfd), ctypes.c_int(_LANDLOCK_RULE_PATH_BENEATH), rule, ctypes.c_uint32(0))
+                granted += 1
+            finally:
+                os.close(fd)
+        if not granted:
+            raise OSError("no writable top-level directory could be granted")
+        if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+            raise OSError("PR_SET_NO_NEW_PRIVS failed")
+        call(_SYS_landlock_restrict_self, ctypes.c_int(rfd), ctypes.c_uint32(0))
+    finally:
+        os.close(rfd)
 
 
 def main() -> None:
     memory_bytes, _active_processes, cpu_seconds = map(int, sys.argv[1:4])
     argv = sys.argv[4:]
     cgroup_procs = None
+    landlock = False
     limits = [("RLIMIT_AS", memory_bytes), ("RLIMIT_CPU", cpu_seconds), ("RLIMIT_FSIZE", 64 << 20)]
     if argv[:1] == ["--cgroup-procs"]:
         # Attach to the job's cgroup (memory.max, memory.swap.max, pids.max already written by the parent) BEFORE exec, so
@@ -30,6 +117,7 @@ def main() -> None:
         except OSError as exc:
             sys.stderr.write(f"orrery-bootstrap: cgroup attach failed: {exc}\n")
             sys.exit(126)
+        landlock = True
     if argv[:1] == ["--data-bytes"]:
         # Optional RLIMIT_DATA (brk + private writable mappings, kernel-enforced, inherited by children). Used with a
         # raised RLIMIT_AS so a managed runtime's virtual reservation is allowed but its real memory stays bounded.
@@ -41,6 +129,12 @@ def main() -> None:
             _, hard = resource.getrlimit(kind)
             value = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
             resource.setrlimit(kind, (value, value))
+    if landlock:
+        try:
+            apply_landlock_deny_sys_writes()
+        except OSError as exc:
+            sys.stderr.write(f"orrery-bootstrap: cgroup attach failed: cannot protect the cgroup limits (Landlock): {exc}\n")
+            sys.exit(126)
     os.execvpe(argv[0], argv, os.environ)
 
 

@@ -40,11 +40,14 @@ class SandboxError(OSError):
 # --- cgroup v2 bound for managed runtimes (POSIX) ---------------------------------------------------------------------
 # Owner decision 2026-12-12: RLIMIT_DATA does not count shared / shmem mappings, so every managed-runtime launch also runs
 # in its own cgroup with memory.max = JOB_MEMORY_BYTES (private + shared + page cache charged to it), memory.swap.max = 0
-# and pids.max = JOB_ACTIVE_PROCESSES: a bound on the whole process tree.  RLIMIT_DATA / RLIMIT_AS stay as defence in
+# and pids.max = _CGROUP_PIDS (tasks, threads included): a bound on the whole process tree.  RLIMIT_DATA / RLIMIT_AS stay as defence in
 # depth.  The cgroup is created under a subtree this process owns (a systemd unit with Delegate=yes, or a delegated slice);
-# no systemd-run --user path: the QB VM sandbox has no user manager (empty /run, no D-Bus).  If that is unavailable the
+# The sample runs as the same uid and could rewrite its own limit files, so the bootstrap applies a Landlock ruleset that
+# denies all writes beneath /sys (see _posix_exec_limits.py); no Landlock -> no cgroup grant.  No systemd-run --user path: the QB VM sandbox has no user manager (empty /run, no D-Bus).  If that is unavailable the
 # launch FAILS CLOSED: the raised RLIMIT_AS is not granted, so dotnet / pwsh cannot start (an infra_error, suite invalid).
 _CGROUP_MEMORY_BYTES = JOB_MEMORY_BYTES
+# pids.max counts tasks (threads included), not processes: dotnet build runs dozens of threads, so this is a fork-bomb bound
+_CGROUP_PIDS = 512
 _CGROUP_FS = "/sys/fs/cgroup"
 
 
@@ -80,6 +83,9 @@ def _detect_cgroup(fs: str = _CGROUP_FS, self_cgroup: str = "/proc/self/cgroup")
         have = open(os.path.join(base, "cgroup.controllers")).read().split()
         if "memory" not in have:
             return CgroupSupport(False, f"memory controller not delegated at {base} (have: {' '.join(have) or 'none'})")
+        from orrery import _posix_exec_limits as _px
+        if _px.landlock_abi() < 1:  # without it the sample (same uid) could rewrite its own limits: no cgroup grant
+            return CgroupSupport(False, "Landlock is unavailable, so the job cgroup's limit files could not be protected from the sample")
         leaf = os.path.join(base, "orrery-evaluator")
         os.makedirs(leaf, exist_ok=True)
         # no-internal-process rule: a cgroup with controllers enabled for its children may hold no processes itself, so this
@@ -171,6 +177,9 @@ class _ProcessGroup:
     Windows assignment happens while the child is suspended. Failure prevents resume.
     POSIX descendants can leave the original group and escape its cleanup.
     """
+
+    cgroup: Optional["_JobCgroup"] = None  # class defaults: tests build instances without __init__
+    oom_killed = False
 
     def __init__(self, proc: subprocess.Popen):
         self.proc = proc
@@ -357,7 +366,7 @@ def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) 
             try:
                 if not support.available:
                     raise OSError(support.reason)
-                cgroup = _JobCgroup(support.base, _CGROUP_MEMORY_BYTES, JOB_ACTIVE_PROCESSES)
+                cgroup = _JobCgroup(support.base, _CGROUP_MEMORY_BYTES, _CGROUP_PIDS)
             except OSError as exc:
                 global _CGROUP_WARNED
                 if not _CGROUP_WARNED:
