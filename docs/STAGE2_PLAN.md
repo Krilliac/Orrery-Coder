@@ -1,6 +1,6 @@
 # Stage 2 plan: the decay on the best data
 
-Status: **plan, not executed.** No Stage 2 training has run and no money has been spent on it. Numbers below are
+Status: **plan, not executed.** Dates marked 2026-12-xx are UTC. No Stage 2 training has run and no money has been spent on it. Numbers below are
 copied from the run records and repository docs named next to them. Where a number could not be checked, it is
 marked **unverified**. The Stage 2/3 runbook itself stays in the run directory (it holds machine paths and launch
 scripts); this page is the part that belongs with the code.
@@ -27,16 +27,17 @@ Stage 2 forks from the **pre-decay region of Stage 1 at about 12.75 B tokens** (
 [TRAINING.md §3.1](TRAINING.md#31-learning-rate-schedule-wsd)). Stage 1's own decay to 15 B is not on this path:
 Stage 2 replaces it.
 
-**The fork checkpoint is chosen by measurement (approved 2026-12-12).** Val bpb swings about 0.04 between evals with
-no settings change (measured 2026-12-12 to come mostly from hex-escape resource files in the data, see [TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12); for example 0.661 at step 28,750 and 0.703 at step 29,000 under the same conditions), so Stage 2
+**The fork checkpoint is chosen by measurement (approved 2026-12-12).** Val bpb swings about 0.04 on the
+28,750 → 29,000 pair (0.661 to 0.703 under the same conditions; both are eval steps of the live local run's 250-step cadence, `--eval-every 250`); larger spikes (up to about 0.29) occur elsewhere, see [TRAINING.md §6.4](TRAINING.md#64-noise). The swing is associated with hex-escape resource files in the data, measured 2026-12-12 (UTC) ([TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12-utc)), so Stage 2
 does not take whichever checkpoint happens to land at 12.75 B. Instead:
 
-1. Evaluate the last 3 to 4 saved checkpoints before 12.75 B on the quick benchmark suite and on per-language val, using
+1. **Keep the candidates.** The run keeps only 2 rolling saves (`--save-every-minutes 60`, `--keep-last 2`, `--milestone-every 10000`), so 3 to 4 candidates do not exist on their own. During the final hours before 12.75 B, preserve each hourly save by hard-linking it into a keep folder; this costs no extra disk while both names exist.
+2. Evaluate the last 3 to 4 saved checkpoints before 12.75 B on the quick benchmark suite and on per-language val, using
    `orrery/eval_val_by_lang.py` (section 8, "Per-language val").
-2. Fork from the best one, or from their weight average made with the tool in section 5, whichever scores better.
-3. Record which checkpoint (or average) was chosen, with its hash and scores, next to the Stage 2 receipts.
+3. Fork from the best one, or from their weight average made with the tool in section 5, whichever scores better.
+4. Record which checkpoint (or average) was chosen, with its hash and scores, next to the Stage 2 receipts.
 
-The rest of this paragraph and the gates below say "the 12.75 B checkpoint" for the chosen fork point. The runbook expects the Stage 1 upload `stage-12.75B/hf/` to contain `config.json` with
+The runbook expects the Stage 1 upload `stage-12.75B/hf/` to contain `config.json` with
 `"intra_doc_mask": true` and the safetensors weights, and says to confirm that before any launch. This is a manual confirm step (runbook step D.1), not an automated check.
 
 Chat, tool, think and repo tokens (ids 4, 5, 14, 16 to 21) never occur in Stage 1 data, so their embedding rows are
@@ -80,7 +81,7 @@ working copy. Because assembly is language 26, the "25 languages" of `repo_4k_fi
 
 ### 3.1.1 Hex-escape resource blobs and the val set (planned)
 
-Measured 2026-12-12 ([TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12)): resource files
+Measured 2026-12-12 ([TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12-utc)): resource files
 that store binary data as `\xNN` escapes (pyrcc `*_rc.py` and similar, 100 k to 490 k tokens each) cause the Stage 1 val
 spikes. The gate run already in progress does not filter them, so the following is **planned** and applied when the
 Stage 2 mix is built:
@@ -184,8 +185,8 @@ Idea: keep several checkpoints from the end of the anneal and average their weig
 flatter, slightly better spot than the last checkpoint. It is cheap, since it needs no training. It is not always
 better, so the rule is a measurement, not a habit.
 
-* **Tool:** `orrery/average_checkpoints.py`, being built on branch `feat/ckpt-average-sparsity`. It is **not on
-  `main` yet**, so this page does not describe its command line.
+* **Tool:** `orrery/average_checkpoints.py`, with its tests, is on `main`. This page does not describe its command
+  line; see the tool's own help.
 * **Candidates:** the average of the last N anneal checkpoints, for a few values of N, plus the single final checkpoint as
   the control. The checkpoints must come from the same run and share one tokenizer and config.
 * **Acceptance rule:** keep an average only if its **validation bpb is lower than the final checkpoint's** by more than the
@@ -197,7 +198,7 @@ better, so the rule is a measurement, not a habit.
 
 ## 6. Post-training after Stage 2
 
-Stage 3 follows Stage 2 (and the standard 8K tail, 2.5) and is already built as dry runs. Each stage ends at a gate (section 8). Order, amended on 2026-12-12: 3A SFT, then 3A-2 (multi-agent and tool use: a delegate or sub-agent tool call, parallel tool calls, batched workers; planned, data and size to be decided), then 3C RFT, then 3B DPO, then 3D, 3E, 3F. The stage ids are unchanged; only the order is. Its reward step is **3C, verified rejection-sampling
+Stage 3 follows Stage 2 (and the standard 8K tail, 2.5) and is already built as dry runs. Each stage ends at a gate (section 8). Order, amended on 2026-12-12: 3A SFT, then 3A-2 (multi-agent and tool use: a delegate or sub-agent tool call, parallel tool calls, batched workers; planned, data and size to be decided), then 3C RFT, then 3B DPO, then 3D, 3E, 3F. The stage ids are unchanged; only the order is. The reward step is **3C, verified rejection-sampling
 fine-tuning (RFT)**: the model's own attempts are kept only if they pass verification (exit code 0, at least one test executed, 0 failed,
 a non-empty change, no secrets, decontaminated), and the passing ones become new training data
 (`orrery-zero/factory/stage3c_rft_consolidate.py`). So the reward is "the tests pass". 3C now runs **before** preference tuning, and 3B DPO uses pairs mined from 3C's samples (a passing fix against a failing fix for the same task, built by `orrery-zero/factory/stage3c_to_dpo_pairs.py`, branch `feat/stage3c-dpo-pairs`). The existing 3,083 train / 162 validation static pairs are a fallback or supplement. The full list is in
@@ -223,7 +224,7 @@ choice works, and BRAIN.md itself rates all of these rows "loose" or "partial".
 ## 8. Acceptance gates
 
 **Stage gates (approved 2026-12-12).** Every stage, not only Stage 2, ends with a fixed benchmark set and a pass bar,
-checked by `orrery-zero/eval/stage_gate.py` (being built on branch `feat/val-by-language-and-stage-gate`, not on
+checked by `orrery-zero/eval/stage_gate.py` (in progress on branch `feat/val-by-language-and-stage-gate`, not on
 `main` yet). The next stage, and any cloud spend on it, starts only after a pass. Inputs: the quick suite
 (HumanEval+, MBPP+, MultiPL-E C++, bash, PowerShell, C#), gold-answer bpb and per-language val bpb. Pass rule: no
 language's val bpb worse than the previous stage's gate by more than a tolerance, and the suite total not lower.
@@ -233,10 +234,10 @@ toolchain fault, not the model; it is being fixed on branch `fix/csharp-bench-to
 
 **Clean val.** Fork selection and the gates use val bpb on a **clean** val (documents with more than 30 % `\x`-escape
 tokens excluded) as the regression measure, and still report the raw figure; `eval_val_by_lang.py` gains this
-(planned). Reason: [TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12).
+(planned). Reason: [TRAINING.md §6.4.1](TRAINING.md#641-why-stage-1-val-swings-measured-2026-12-12-utc).
 
 **Per-language val (approved 2026-12-12).** Val bpb is reported per language as well as overall, by
-`orrery/eval_val_by_lang.py`, an offline tool on the same branch. It is used for fork selection (section 2), for the
+`orrery/eval_val_by_lang.py`, an offline tool in progress on the same branch, not on `main` yet. It is used for fork selection (section 2), for the
 gates and for Stage 2 against Stage 1 comparisons.
 
 Stage 2 is accepted only if every gate below passes. Thresholds that would need an invented number are left as a
@@ -245,9 +246,9 @@ procedure to be fixed before the run, and are listed in section 11.
 | Gate | What is measured | Pass condition |
 |---|---|---|
 | Stage gate | `orrery-zero/eval/stage_gate.py` on the quick suite, gold-answer bpb and per-language val bpb | Pass rule above; the 8K tail (2.5) starts only after this passes |
-| Validation bpb | The trainer's `val_bpb` on the per-family validation slices (8,968,709 tokens over the five existing families, plus the fresh, assembly and compiled-pairs families' own), and on a **Stage 1 held-out slice** to expose forgetting | Falls over the anneal and ends below the 12.75 B checkpoint on every family. A single evaluation is never decisive ([TRAINING.md §6.4](TRAINING.md#64-noise)) |
-| Frozen anchor bpb | `python -m orrery.quality_baseline run` scores the checkpoint on the frozen anchor ([EVALUATION.md](EVALUATION.md)) | Not worse than the 12.75 B checkpoint, compared only when the comparability key matches |
-| qb benchmark suite | `orrery.quality_baseline` suites: pass@1 and gold-span bpb, on the same suite, window, toolchain and numeric mode as the 12.75 B baseline receipt | No suite regresses beyond the declared margin; suites with `infra_error` or `skipped_toolchain` do not count as passes. Pass counts on small subsets have wide intervals, so gold-span and anchor bpb carry the decision while pass rates are near zero |
+| Validation bpb | The trainer's `val_bpb` on the per-family validation slices (8,968,709 tokens over the five existing families, plus the fresh, assembly and compiled-pairs families' own), and on a **Stage 1 held-out slice** to expose forgetting | Falls over the anneal and ends below the chosen fork checkpoint on every family. A single evaluation is never decisive ([TRAINING.md §6.4](TRAINING.md#64-noise)) |
+| Frozen anchor bpb | `python -m orrery.quality_baseline run` scores the checkpoint on the frozen anchor ([EVALUATION.md](EVALUATION.md)) | Not worse than the chosen fork checkpoint, compared only when the comparability key matches |
+| qb benchmark suite | `orrery.quality_baseline` suites: pass@1 and gold-span bpb, on the same suite, window, toolchain and numeric mode as the chosen fork checkpoint's baseline receipt | No suite regresses beyond the declared margin; suites with `infra_error` or `skipped_toolchain` do not count as passes. Pass counts on small subsets have wide intervals, so gold-span and anchor bpb carry the decision while pass rates are near zero |
 | Decontamination | Every family has a `blocked_hits = 0` proof against the 24 evaluation suites; the five existing families have it today | The **fresh family must have the same proof against a canonical eval freeze.** The probe run used a stand-in for `mbpp_sanitized_test.jsonl`, which the gate marks `NON-CANONICAL`; training on the fresh family waits for the real file |
 | Averaging (if used) | Section 5 rule | Average beats final checkpoint on val bpb by more than the noise margin, and the other gates do not regress |
 | Format checks | Chat, tool and think tokens and FIM are well-formed in sampled outputs | No stray ids 6 to 9; control rows no longer at the mean-embedding init |
@@ -285,7 +286,7 @@ once.
 * **No canonical eval freeze.** One required evaluation file (`mbpp_sanitized_test.jsonl`) was missing on the machine used for
   the probe; a stand-in was used and the gate refuses to publish quietly with it.
 * **Official docs source** (`official_docs_fresh`) refuses to run until its pins are set.
-* **The averaging tool** is on a branch and not merged. The fork-checkpoint selection (section 2) needs it, `orrery/eval_val_by_lang.py` and the gate tool, all unmerged.
+* **Unmerged tools.** `orrery/eval_val_by_lang.py` and `orrery-zero/eval/stage_gate.py` are in progress on branch `feat/val-by-language-and-stage-gate`, not on `main` yet. The fork-checkpoint selection (section 2) and the gates need them. The averaging tool is already on `main`.
 * **Assembly and compiled-pairs families** have no token counts or weights; the compiled-pairs farm waits on Google Cloud CPU quota. Shader, XML and TOML are provisional.
 * **C# benchmark toolchain** fault (branch `fix/csharp-bench-toolchain`) must be fixed before the first gate is meaningful.
 * **Decay length.** The prepared launch (the runbook step D dry-run script, kept in the run directory, not in this repository) uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
