@@ -369,7 +369,8 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             self._send_bytes(fp.read_bytes(), ctype or "application/octet-stream", cache_control="public, max-age=86400")
             return
 
-        if path in ("/anatomy_explorer.mjs", "/model_census.mjs", "/anatomy.css"):
+        if path in ("/anatomy_explorer.mjs", "/model_census.mjs", "/anatomy.css",
+                    "/dock_views.mjs", "/dock_views.css", "/layer_profile.mjs", "/layer_profile.css"):
             file = APP_DIR / path[1:]
             if not file.is_file():
                 self._send_json({"error": "architecture module missing"}, 404)

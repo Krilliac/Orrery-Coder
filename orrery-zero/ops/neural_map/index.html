@@ -511,6 +511,8 @@
   }
 </style>
 <link rel="stylesheet" href="/anatomy.css" />
+<link rel="stylesheet" href="/dock_views.css" />
+<link rel="stylesheet" href="/layer_profile.css" />
 </head>
 <body>
 
@@ -567,8 +569,8 @@
     <button class="btn" style="padding:2px 6px;font-size:10px;" onclick="toggleDock('left-dock')" aria-label="Collapse panel">—</button>
   </div>
   <div class="dock-body">
-    <div>
-      <div class="sec-title"><span>Color Lens (Real Weights)</span></div>
+    <div id="weight-lenses">
+      <div class="sec-title"><span>Weight lens</span></div>
       <div class="lens-grid">
         <button class="lens-btn active" data-lens="0" aria-pressed="true"><span class="lt">Plasticity ΔW</span><span class="ls">Weight velocity</span></button>
         <button class="lens-btn" data-lens="1" aria-pressed="false"><span class="lt">Energy ‖W‖</span><span class="ls">Weight norm</span></button>
@@ -1827,6 +1829,7 @@
 
 <script type="module">
 import * as THREE from '/vendor/three.module.min.js';
+import { installDocks } from '/dock_views.mjs';
 import { OrbitControls } from '/vendor/OrbitControls.js';
 
 // Pure helpers (formatting, escaping, validation, keyboard guard) live in the classic script above so they can
@@ -4816,6 +4819,8 @@ function circuitRow(c, maxS, withDelta, target) {
     </div>`;
 }
 
+const docks = installDocks();
+
 function renderInspector(snap) {
   if (!snap) return;
   const sel = state.selected;
@@ -4832,6 +4837,7 @@ function renderInspector(snap) {
 
   if (!sel) {
     headEl.textContent = `Global Anatomy · ${snap.label}`;
+    const layerFocus = docks.layerFocus();
     const gs = snap.global_stats;
     const base = deltaBaselineText(snap);
     const dGapM = num(gs.delta_tokens, 0) / 1e6;
@@ -4844,7 +4850,7 @@ function renderInspector(snap) {
     const prevVis = prevSnapshotOf(snap);
     const dInfo = circuitDeltaInfo(snap, prevVis.json);
     const dSum = circuitDeltaSummary(dInfo);
-    const topCirc = (state.formingOnly ? growingCircuits(dInfo.list) : dInfo.list.slice().sort((a, b) => b.s - a.s)).slice(0, 8);
+    const topCirc = (state.formingOnly ? growingCircuits(dInfo.list) : dInfo.list.slice().sort((a, b) => b.s - a.s)).slice(0, 24);
     const maxS = Math.max(1e-6, ...topCirc.map((c) => c.s));
     const dHead = dInfo.basis === 'none'
       ? (prevVis.entry ? 'Δ baseline not loaded' : 'first snapshot')
@@ -4854,7 +4860,7 @@ function renderInspector(snap) {
       <div class="kv-grid">
         <div class="kv-card"><div class="k">MLP Energy Mean</div><div class="v" style="color:var(--cyan)">${fmtNum(gs.neuron_energy_mean, 3)}</div><div class="s">p95 ${fmtNum(gs.neuron_energy_p95, 2)} · p99 ${fmtNum(gs.neuron_energy_p99, 2)}</div></div>
         <div class="kv-card" title="${base.has ? `Mean neuron weight change ${escapeHtml(base.long)}${dGapM > 0 ? ` · ${dRate} tokens` : ''}` : 'First snapshot: no earlier checkpoint, so this is the mean deviation of neuron energy from the layer median'}"><div class="k">Plasticity ΔW</div><div class="v" style="color:var(--gold)">${fmtPct(gs.neuron_delta_mean)}</div><div class="s">${dSub}</div></div>
-        <div class="kv-card"><div class="k">Circuit Coupling</div><div class="v" style="color:var(--green)">${fmtNum(gs.circuit_mean, 4)}</div><div class="s" title="mean and strongest weight-only composition score">mean score · peak ${fmtNum(gs.circuit_max, 3)}</div></div>
+        <div class="kv-card"><div class="k">Circuit Coupling</div><div class="v" style="color:var(--green)">${fmtNum(gs.circuit_mean, 4)}</div><div class="s" title="mean and strongest weight-only composition score">peak ${fmtNum(gs.circuit_max, 5)}</div></div>
         <div class="kv-card"><div class="k">Final RMSNorm gain</div><div class="v" style="color:var(--gold)">${fmtNum(gs.final_norm_mean, 3)}</div><div class="s">std ${fmtNum(gs.final_norm_std, 3)}</div></div>
       </div>
 
@@ -4890,15 +4896,31 @@ function renderInspector(snap) {
       </div>
     `;
     bindInspectorHandlers();
-    bindChart(document.getElementById('vres-canvas'), vresChart(snap));
-    bindChart(document.getElementById('norm-canvas'), normChart(snap));
+    const residuals = vresChart(snap);
+    const gains = normChart(snap);
+    bindChart(document.getElementById('vres-canvas'), residuals);
+    bindChart(document.getElementById('norm-canvas'), gains);
     valChartObj = valChart();
     bindChart(document.getElementById('val-canvas'), valChartObj);
     lossHover = -1;
     bindChart(document.getElementById('loss-canvas'), lossChartObj);
+    docks.global({
+      snap, index: state.index, info: dInfo, layerFocus,
+      inspect: layer => {
+        selectTarget({ kind: 'LAYER', layer });
+        bodyEl.scrollTop = 0;
+        document.getElementById('btn-clear-sel').focus({ preventScroll: true });
+      },
+      jump: index => glideTo(index),
+      redraw: tab => {
+        if (tab === 0) { residuals.draw(-1); gains.draw(-1); }
+        if (tab === 3) { valChartObj.draw(-1); lossChartObj.draw(-1); }
+      },
+    });
     return;
   }
 
+  docks.selection();
   // Layer or head inspector
   const lay = snap.layers[sel.layer];
   const isQ = sel.kind === 'Q';
@@ -5044,8 +5066,10 @@ function selectTarget(sel, fly = true) {
 }
 window.clearSelection = () => {
   if (!state.selected) return;
+  const fromReset = document.activeElement === document.getElementById('btn-clear-sel');
   state.selected = null;
   refreshStateDependent();
+  if (fromReset) document.querySelector('#right-dock .nc-tabs [aria-selected="true"]')?.focus({ preventScroll: true });
   const tgt = new THREE.Vector3(0, 5, 0);
   flyTo(camera.position.clone().add(tgt.clone().sub(controls.target)), tgt, 0.8);
 };

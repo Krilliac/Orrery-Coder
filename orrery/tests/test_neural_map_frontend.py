@@ -88,7 +88,11 @@ def test_pure_block_comes_before_the_module_and_uses_no_cdn() -> None:
     # no CDN: every script / import / stylesheet is same-origin
     assert not re.search(r"""(?:src|href)\s*=\s*["'](?:https?:)?//""", html)
     imports = re.findall(r"""^\s*import\s[^;]*?from\s+['"]([^'"]+)['"]""", _module(html), re.M)
-    assert imports and all(spec.startswith("/vendor/") for spec in imports), imports
+    # Only the two bundled Three.js modules and the first-party dock controller are static dependencies.
+    assert sorted(imports) == ["/dock_views.mjs", "/vendor/OrbitControls.js", "/vendor/three.module.min.js"]
+    for asset in ("dock_views.mjs", "layer_profile.mjs", "dock_views.css", "layer_profile.css"):
+        assert (MAP_DIR / asset).is_file()
+        assert f'"/{asset}"' in (MAP_DIR / "server.py").read_text(encoding="utf-8")
 
 
 def test_every_queried_id_exists() -> None:
