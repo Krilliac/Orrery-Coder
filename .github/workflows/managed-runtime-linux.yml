@@ -74,7 +74,7 @@ jobs:
           # evidence for the NuGet-Migrations mutex failure: the launcher's own unit, then minus one property at a time, then strace
           sudo apt-get install -y -qq strace
           sudo install -d -m 755 /var/lib/orrery-diag
-          sudo /usr/bin/python3 orrery-zero/ops/diag_launcher_unit.py orrerysample /opt/orrery-dotnet8/dotnet /var/lib/orrery-diag || true
+          sudo /usr/bin/python3 orrery-zero/ops/diag_launcher_unit.py orrerysample /opt/orrery-dotnet8/dotnet /var/lib/orrery-diag
           rc=0
           # root-only tests: the launcher's chown/copy paths against a mock root-owned tree (TOCTOU, symlink swaps, mutation check)
           sudo -E env "PATH=$PATH" python -m pytest -q -rA -p no:cacheprovider \

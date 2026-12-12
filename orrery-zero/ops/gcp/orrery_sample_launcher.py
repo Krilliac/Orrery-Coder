@@ -279,7 +279,10 @@ def handle(conn: socket.socket, args, sem: threading.Semaphore, parents: dict) -
                 # Python ignores SIGXFSZ at start-up and the evaluator's children inherit that, so a write past LimitFSIZE (e.g.
                 # .NET's W^X memfd ftruncate) just fails with EFBIG and the runtime falls back.  A systemd unit starts with
                 # the default disposition, which dumps core with SIGXFSZ (CI run 48923430286): ignore it the same way.
-                defaults = {"HOME": "/tmp", "DOTNET_CLI_HOME": "/tmp", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1",
+                # TMPDIR=/tmp matters: the sample users have no home (-M -d /nonexistent), and without TMPDIR .NET 8 on Linux
+                # keeps its named-mutex state (NuGet-Migrations, generated C# Mutex) in a per-user location tied to the passwd
+                # home, which fails with IOException (CI runs 48926685649, 48929313358).  /tmp is this unit's private tmpfs.
+                defaults = {"HOME": "/tmp", "DOTNET_CLI_HOME": "/tmp", "TMPDIR": "/tmp", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1",
                             "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false"}
                 merged = {**defaults, **{k: sub(v) for k, v in env.items()}}
                 cmd = ["systemd-run", "--quiet", "--wait", "--pipe", f"--unit={unit}",
