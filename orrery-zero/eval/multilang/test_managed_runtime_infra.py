@@ -709,7 +709,8 @@ def test_launcher_command_puts_dashdash_before_argv():
 @needs_launcher
 def test_an_argv0_starting_with_a_dash_is_not_parsed_by_env():
     out = ex.run_process(["--version"], cwd=pc.sample_scratch("orrery-t-"), env=dict(os.environ), timeout=60, managed_runtime=True)
-    assert out.returncode == 127 and "No such file" in out.stderr and "env (GNU coreutils)" not in out.stdout, out
+    # env must try to EXECUTE "--version" (126 EACCES from a PATH entry or 127 ENOENT, CI 48932803052), never parse it as its option
+    assert out.returncode in (126, 127) and "env: '--version':" in out.stderr and "GNU coreutils" not in out.stdout, out
 
 
 @needs_launcher
