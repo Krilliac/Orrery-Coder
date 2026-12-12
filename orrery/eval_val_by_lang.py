@@ -13,8 +13,10 @@ How a document gets a language (``method: "path-extension"``): the multi-languag
 ``<|file_sep|>{path}\\n{code}<eos>`` (manifest ``document_format``). val.bin carries no per-document metadata and no
 sidecar, but the ``{path}`` is in the token stream: the tool finds each document start token, decodes the tokens up to the
 first newline, and maps the file name / extension to one of the corpus languages (``language_of_path``). A document whose
-path has an unknown extension is ``other``; tokens before the first document start (a row that begins mid-document and
-no earlier start in the slice) are ``_unattributed``. The coverage of the named languages is reported in the output.
+path has an unknown extension is ``other``. ``_unattributed`` is (a) the tokens before the first document start in the
+slice (the slice begins mid-document) and (b) a document whose path header is not complete within ``MAX_PATH_TOKENS``
+tokens (no newline found): it is never guessed. The coverage of the named languages is reported in the output, and the
+tool refuses (exit 2) when no scored token maps to a named language.
 
     python -m orrery.eval_val_by_lang --checkpoint A --checkpoint B --val DATA_DIR_OR_val.bin \\
         --tokenizer-dir TOK --out result.json
@@ -23,7 +25,9 @@ no earlier start in the slice) are ``_unattributed``. The coverage of the named 
 
 Checkpoints are Hugging Face export directories (``OrreryForCausalLM.from_pretrained``), loaded in float32 and freed one
 at a time. ``--average`` writes the uniform average (``orrery.average_checkpoints``) to a temporary directory, scores it
-and deletes it. CPU is the default and the only device the tool was tested on.
+and deletes it (a failed deletion is reported loudly on stderr). CPU is the default and the only device the tool was
+tested on; the tool does not hide GPUs itself, so the CALLER sets ``CUDA_VISIBLE_DEVICES=-1`` for a CPU-only run.
+``--verify-trainer`` exits 3 when the trainer's own ``evaluate_val`` disagrees beyond ``VERIFY_REL_TOL``.
 """
 from __future__ import annotations
 
@@ -32,7 +36,6 @@ import contextlib
 import gc
 import json
 import math
-import os
 import shutil
 import sys
 import tempfile
@@ -45,43 +48,51 @@ UNATTRIBUTED = "_unattributed"
 OTHER = "other"
 UNNAMED = frozenset({UNATTRIBUTED, OTHER})
 MAX_PATH_TOKENS = 96
+VERIFY_REL_TOL = 1e-4
 
-# The 25 corpus languages of orrery-multilang-code-v1 (manifest "languages").
-_EXT_TO_LANG: dict[str, str] = {
-    ".bat": "batch", ".cmd": "batch",
-    ".c": "c", ".h": "c",
-    ".cmake": "cmake",
-    ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".c++": "cpp", ".hpp": "cpp", ".hh": "cpp", ".hxx": "cpp", ".h++": "cpp",
-    ".cs": "csharp",
-    ".css": "css",
-    ".dockerfile": "dockerfile",
-    ".go": "go",
-    ".html": "html", ".htm": "html",
-    ".java": "java",
-    ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
-    ".json": "json",
-    ".kt": "kotlin", ".kts": "kotlin",
-    ".lua": "lua",
-    ".mk": "makefile",
-    ".md": "markdown", ".markdown": "markdown",
-    ".php": "php",
-    ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
-    ".py": "python",
-    ".rb": "ruby",
-    ".rs": "rust",
-    ".sh": "shell", ".bash": "shell", ".zsh": "shell",
-    ".sql": "sql",
+# Language of a document path. Copy of the entries of ``GITHUB_EXT_TO_LANG`` in
+# orrery-zero/factory/fetch_multilang_corpus.py (codeparrot/github-code-clean ``lang_from_name``) that map to a corpus
+# language: matched CASE-SENSITIVELY by suffix, so ``.C`` / ``.H`` are C++ and ``.c`` / ``.h`` are C. A test imports the
+# upstream module and asserts this table equals it, so the two cannot drift apart.
+_UPSTREAM_EXT: dict[str, str] = {
+    ".bat": "batch", ".cmd": "batch", ".c": "c", ".h": "c", ".cs": "csharp", ".cpp": "cpp", ".hpp": "cpp", ".c++": "cpp",
+    ".h++": "cpp", ".cc": "cpp", ".hh": "cpp", ".C": "cpp", ".H": "cpp", ".cmake": "cmake", ".css": "css",
+    ".dockerfile": "dockerfile", ".go": "go", ".html": "html", ".java": "java", ".js": "javascript", ".lua": "lua",
+    ".md": "markdown", ".markdown": "markdown", ".php": "php", ".php3": "php", ".php4": "php", ".php5": "php",
+    ".phps": "php", ".phpt": "php", ".ps1": "powershell", ".psd1": "powershell", ".psm1": "powershell", ".py": "python",
+    ".rb": "ruby", ".rs": "rust", ".sql": "sql", ".sh": "shell", ".bash": "shell", ".command": "shell", ".zsh": "shell",
     ".ts": "typescript", ".tsx": "typescript",
-    ".yml": "yaml", ".yaml": "yaml",
+}
+# Upstream also lists "Dockerfile" and "Makefile" as non-dotted suffixes (``prod.Dockerfile``, ``OMakefile``).
+_UPSTREAM_SUFFIX: dict[str, str] = {"Dockerfile": "dockerfile", "Makefile": "makefile"}
+# Beyond upstream (its list has no JSON, YAML or Kotlin; the corpus does): matched case-insensitively, after upstream.
+# ``.cshtml`` and ``.gemspec`` are not in upstream's list and stay ``other``.
+_EXTRA_EXT: dict[str, str] = {
+    ".json": "json", ".yml": "yaml", ".yaml": "yaml", ".kt": "kotlin", ".kts": "kotlin", ".jsx": "javascript",
+    ".mjs": "javascript", ".cjs": "javascript", ".htm": "html", ".cxx": "cpp", ".hxx": "cpp", ".mk": "makefile",
 }
 _NAME_TO_LANG: dict[str, str] = {
     "dockerfile": "dockerfile", "makefile": "makefile", "gnumakefile": "makefile", "cmakelists.txt": "cmake",
 }
 
 
+_LOWER_UPSTREAM: dict[str, str] = {}
+for _k, _v in _UPSTREAM_EXT.items():
+    _LOWER_UPSTREAM.setdefault(_k.lower(), _v)  # ".C" lower-cases to ".c": the first (C) wins; exact ".C" is handled above
+
+
 def language_of_path(path: str) -> str:
-    """The corpus language of a document path (case-insensitive file name / extension), ``other`` when unknown."""
-    name = PurePosixPath(path.strip().replace("\\", "/")).name.lower()
+    """The corpus language of a document path: upstream's case-sensitive rules first, then a case-insensitive
+    fallback (known file names, ``Dockerfile.*``, the extra extensions, upstream extensions in any case); ``other``
+    when nothing matches."""
+    path = path.strip().replace("\\", "/")
+    for ext, lang in _UPSTREAM_EXT.items():
+        if path.endswith(ext):
+            return lang
+    for suffix, lang in _UPSTREAM_SUFFIX.items():
+        if path.endswith(suffix):
+            return lang
+    name = PurePosixPath(path).name.lower()
     if not name:
         return OTHER
     if name in _NAME_TO_LANG:
@@ -90,7 +101,8 @@ def language_of_path(path: str) -> str:
         return "dockerfile"
     dot = name.rfind(".")
     if dot >= 0:
-        return _EXT_TO_LANG.get(name[dot:], OTHER)
+        ext = name[dot:]
+        return _EXTRA_EXT.get(ext) or _LOWER_UPSTREAM.get(ext, OTHER)
     return OTHER
 
 
@@ -381,26 +393,38 @@ def result_for(
     label: str, source: dict[str, Any], attr: Attribution, score: ModelScore, *, top_docs: int = 10
 ) -> dict[str, Any]:
     """The per checkpoint JSON block: overall and per language bpb, tokens, bytes and document counts."""
+    slots = range(len(attr.doc_tokens))
+    excluded = set(attr.excluded_slots())
     per_language: dict[str, Any] = {}
     for lang in attr.languages:
         n = score.nll[lang]
+        ks = [k for k in slots if attr.doc_lang[k] == lang and attr.doc_tokens[k] > 0]
+        kept = [k for k in ks if k not in excluded]
+        big = max(ks, key=lambda k: (attr.doc_tokens[k], -k))  # the largest document of this language
         per_language[lang] = {
             "bpb": _bpb(n, attr.bytes[lang]),
             "nll_nats": n,
             "tokens": attr.tokens[lang],
             "bytes": attr.bytes[lang],
             "docs": attr.docs[lang],
+            # The same language without the documents the clean filter drops (hex blobs).
+            "clean": _block(math.fsum(score.doc_nll[k] for k in kept), sum(attr.doc_tokens[k] for k in kept),
+                            sum(attr.doc_bytes[k] for k in kept), len(kept)),
+            # How much of the language one document is: a swing in this language may be that one file.
+            "largest_doc": {
+                "path": attr.doc_paths[big], "index": big - 1, "tokens": attr.doc_tokens[big],
+                "token_share": attr.doc_tokens[big] / attr.tokens[lang] if attr.tokens[lang] else None,
+                "nll_share": score.doc_nll[big] / n if n > 0 else None,
+            },
         }
     total_nll = math.fsum(score.nll.values())
     total_tokens = attr.total_tokens
-    slots = range(len(attr.doc_tokens))
     per_family: dict[str, Any] = {}
     for fam in FAMILY_NAMES:
         ks = [k for k in slots if attr.doc_family[k] == fam and attr.doc_tokens[k] > 0]
         if ks:
             per_family[fam] = _block(math.fsum(score.doc_nll[k] for k in ks), sum(attr.doc_tokens[k] for k in ks),
                                      sum(attr.doc_bytes[k] for k in ks), len(ks))
-    excluded = set(attr.excluded_slots())
     kept = [k for k in slots if k not in excluded and attr.doc_tokens[k] > 0]
     clean = _block(math.fsum(score.doc_nll[k] for k in kept), sum(attr.doc_tokens[k] for k in kept),
                    sum(attr.doc_bytes[k] for k in kept), len(kept))
@@ -549,7 +573,39 @@ def _averaged_dir(inputs: Sequence[str]):
         average_checkpoints(list(inputs), tmp, mode="uniform")
         yield tmp
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        _remove_tree(tmp)
+
+
+def _file_sha256(path: Path) -> str:
+    from orrery.average_checkpoints import sha256_file
+
+    return sha256_file(Path(path))
+
+
+def _weights_sha256(ckpt_dir: str) -> str | None:
+    """sha256 of the checkpoint's ``model.safetensors`` (what the quality-baseline receipts pin), None when absent."""
+    f = Path(ckpt_dir) / "model.safetensors"
+    return _file_sha256(f) if f.is_file() else None
+
+
+def _remove_tree(path: str) -> bool:
+    """Delete ``path``; when that fails say so on stderr (the averaged weights are a full checkpoint copy)."""
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        print(f"WARNING: could not delete the temporary averaged checkpoint {path}: {exc}. "
+              f"It holds a full copy of the weights; remove it by hand.", file=sys.stderr, flush=True)
+    return not Path(path).exists()
+
+
+def verify_failures(results: Sequence[dict[str, Any]], tol: float = VERIFY_REL_TOL) -> list[str]:
+    """Labels whose ``--verify-trainer`` block disagrees with the trainer (token/byte counts or bpb beyond ``tol``)."""
+    bad = []
+    for r in results:
+        chk = r.get("trainer_check")
+        if chk is not None and not (chk["tokens_match"] and chk["bytes_match"] and chk["rel_diff"] <= tol):
+            bad.append(str(r["label"]))
+    return bad
 
 
 def _family_composition(attr: Attribution) -> dict[str, Any]:
@@ -591,8 +647,6 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     ns = _build_parser().parse_args(argv)
-    if ns.device == "cpu":
-        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
     if not ns.composition_only and not (ns.checkpoint or ns.average):
         print("give at least one --checkpoint / --average (or --composition-only)", file=sys.stderr)
         return 2
@@ -638,7 +692,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out: dict[str, Any] = {
         "schema": SCHEMA,
         "val": {
-            "path": str(val_bin), "seq_len": ns.seq_len, "val_tokens": ns.val_tokens, "max_batches": ns.max_batches,
+            "path": str(val_bin), "sha256": _file_sha256(val_bin), "seq_len": ns.seq_len, "val_tokens": ns.val_tokens, "max_batches": ns.max_batches,
             "batch_size": ns.batch_size, "eval_batch_size": ns.eval_batch_size, "batches": len(batches),
             "scored_tokens": attr.total_tokens, "scored_bytes": attr.total_bytes,
         },
@@ -663,7 +717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             [Path(c).name or c for c in ns.checkpoint] + [f"avg({'+'.join(Path(a).name for a in grp)})" for grp in ns.average]
         )
         for i, c in enumerate(ns.checkpoint):
-            specs.append((labels[i], {"checkpoint": c}, (lambda c=c: _load_hf(c)), None))
+            specs.append((labels[i], {"checkpoint": c, "weights_sha256": _weights_sha256(c)}, (lambda c=c: _load_hf(c)), None))
         for j, grp in enumerate(ns.average):
             specs.append((labels[len(ns.checkpoint) + j], {"average": list(grp)}, None, list(grp)))  # type: ignore[arg-type]
         results: list[dict[str, Any]] = []
@@ -685,6 +739,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         Path(ns.out).write_text(text, encoding="utf-8")
     else:
         print(text)
+    bad = verify_failures(out["checkpoints"])
+    if bad:
+        print(f"--verify-trainer: {bad} disagree with the trainer's evaluate_val beyond {VERIFY_REL_TOL}", file=sys.stderr)
+        return 3
     return 0
 
 

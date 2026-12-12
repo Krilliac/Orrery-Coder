@@ -26,21 +26,39 @@ def suite_entry(passed=5, n=10, **over):
     return e
 
 
-def receipt(**suites):
-    return {"schema": sg.RECEIPT_SCHEMA, "pass_at_1": {"suites": suites}}
+WSHA = "ab" * 32
 
 
-def val_ck(per, overall, clean=None, label="c"):
+def receipt(label="ckptA", sha=WSHA, **suites):
+    ck = {"label": label, "name_hint": f"{label}/hf"}
+    if sha is not None:
+        ck["weights_sha256"] = {"model.safetensors": sha}
+    return {"schema": sg.RECEIPT_SCHEMA, "checkpoint": ck, "pass_at_1": {"suites": suites}}
+
+
+def val_ck(per, overall, clean=None, label="ckptA", clean_per=None, sha=WSHA, path="/runs/ckptA/hf"):
+    clean_per = per if clean_per is None else clean_per
     return {
         "label": label,
+        "source": {"checkpoint": path, "weights_sha256": sha},
         "overall": {"bpb": overall},
         "overall_clean": {"bpb": overall if clean is None else clean},
-        "per_language": {k: {"bpb": v, "tokens": 1000} for k, v in per.items()},
+        "per_language": {k: {"bpb": v, "tokens": 1000, "clean": {"bpb": clean_per.get(k), "tokens": 900}} for k, v in per.items()},
     }
 
 
-def val_doc(*cks):
-    return {"schema": sg.VAL_SCHEMA, "checkpoints": list(cks)}
+def val_doc(*cks, sha="vv", seq_len=2048, val_tokens=2000896, threshold=0.3):
+    return {
+        "schema": sg.VAL_SCHEMA, "checkpoints": list(cks),
+        "val": {"path": "/data/val.bin", "sha256": sha, "seq_len": seq_len, "val_tokens": val_tokens, "max_batches": None, "batch_size": 1},
+        "clean_filter": {"hex_token": "\\x", "threshold": threshold},
+    }
+
+
+def nv(per, overall, doc_kw=None, **kw):
+    """normalise_val of a synthetic result, with its run identity."""
+    ck = val_ck(per, overall, **kw)
+    return sg.normalise_val(ck, val_doc(ck, **(doc_kw or {})))
 
 
 def cfg(**over):
@@ -54,11 +72,11 @@ def cfg(**over):
 
 
 GOOD_SUITES = {"humaneval_plus": suite_entry(4, 20), "mbpp_plus": suite_entry(3, 20)}
-BASE = sg.normalise_val(val_ck({"python": 0.50, "rust": 0.60}, 0.55))
+BASE = nv({"python": 0.50, "rust": 0.60}, 0.55)
 
 
 def gate(config=None, suites=GOOD_SUITES, val=None, baseline=BASE):
-    v = sg.normalise_val(val if val is not None else val_ck({"python": 0.50, "rust": 0.60}, 0.55))
+    v = val if val is not None else nv({"python": 0.50, "rust": 0.60}, 0.55)
     return sg.run_gate(config or cfg(), suites, v, baseline)
 
 
@@ -161,8 +179,8 @@ def test_non_receipt_input_is_refused():
 # ----------------------------------------------------------------------------- baseline tolerance edges
 def _lang_gate(cur_python, tol=0.02, base_python=0.50, relative=False, **vover):
     v = {"per_language_tolerance": tol, "relative": relative, **vover}
-    base = sg.normalise_val(val_ck({"python": base_python}, 0.55))
-    return sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb=v), {}, sg.normalise_val(val_ck({"python": cur_python}, 0.55)), base)
+    base = nv({"python": base_python, "rust": 0.60}, 0.55)
+    return sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb=v), {}, nv({"python": cur_python, "rust": 0.60}, 0.55), base)
 
 
 def test_language_exactly_at_the_tolerance_passes():
@@ -196,16 +214,16 @@ def test_per_language_override_beats_the_default():
 
 
 def test_language_in_the_baseline_but_not_scored_now_fails():
-    base = sg.normalise_val(val_ck({"python": 0.5, "rust": 0.6}, 0.55))
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
     res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.05}), {},
-                      sg.normalise_val(val_ck({"python": 0.5}, 0.55)), base)
+                      nv({"python": 0.5}, 0.55), base)
     assert check(res, "val_bpb:rust")["status"] == "fail" and "missing" in check(res, "val_bpb:rust")["reason"]
 
 
 def test_new_language_not_in_the_baseline_is_skipped_not_failed():
-    base = sg.normalise_val(val_ck({"python": 0.5}, 0.55))
+    base = nv({"python": 0.5}, 0.55)
     res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.05}), {},
-                      sg.normalise_val(val_ck({"python": 0.5, "go": 9.9}, 0.55)), base)
+                      nv({"python": 0.5, "go": 9.9}, 0.55), base)
     assert check(res, "val_bpb:go")["status"] == "skip" and res["verdict"] == "PASS"
 
 
@@ -213,35 +231,36 @@ def test_non_finite_current_bpb_fails_rather_than_passes():
     for bad in (float("nan"), float("inf"), None):
         res = _lang_gate(bad)
         assert check(res, "val_bpb:python")["status"] == "fail", bad
+    assert check(_lang_gate(float("-inf")), "val_bpb:python")["status"] == "fail"  # -inf is below every limit, but not a number
 
 
 def test_language_with_too_few_tokens_fails():
     cur = val_ck({"python": 0.5}, 0.55)
-    cur["per_language"]["python"]["tokens"] = 10
+    cur["per_language"]["python"]["clean"]["tokens"] = 10
     res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.05, "min_language_tokens": 100}),
-                      {}, sg.normalise_val(cur), sg.normalise_val(val_ck({"python": 0.5}, 0.55)))
+                      {}, sg.normalise_val(cur, val_doc(cur)), nv({"python": 0.5}, 0.55))
     assert check(res, "val_bpb:python")["status"] == "fail"
 
 
 def test_required_language_must_be_scored():
     res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"required_languages": ["rust"]}), {},
-                      sg.normalise_val(val_ck({"python": 0.5}, 0.55)), None)
+                      nv({"python": 0.5}, 0.55), None)
     assert check(res, "val_bpb:rust:required")["status"] == "fail"
 
 
 def test_absolute_ceilings_work_without_a_baseline():
     config = cfg(required_suites=[], min_suite_total=None, val_bpb={"max_overall_bpb": 0.55, "max_language_bpb": {"python": 0.50}})
-    ok = sg.run_gate(config, {}, sg.normalise_val(val_ck({"python": 0.50}, 0.55)), None)
+    ok = sg.run_gate(config, {}, nv({"python": 0.50}, 0.55), None)
     assert ok["verdict"] == "PASS"
-    bad = sg.run_gate(config, {}, sg.normalise_val(val_ck({"python": 0.5001}, 0.5501)), None)
+    bad = sg.run_gate(config, {}, nv({"python": 0.5001}, 0.5501), None)
     assert check(bad, "val_bpb:python:ceiling")["status"] == "fail" and check(bad, "val_bpb:overall:ceiling")["status"] == "fail"
 
 
 # ----------------------------------------------------------------------------- clean vs raw overall
 def test_overall_check_uses_the_clean_figure_by_default_and_reports_raw():
-    base = sg.normalise_val(val_ck({"python": 0.5}, 0.60, clean=0.55))
+    base = nv({"python": 0.5}, 0.60, clean=0.55)
     cur = val_ck({"python": 0.5}, 0.90, clean=0.55)      # raw regressed badly (a hex blob), clean did not
-    res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01}), {}, sg.normalise_val(cur), base)
+    res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01}), {}, sg.normalise_val(cur, val_doc(cur)), base)
     assert check(res, "val_bpb:overall:clean")["status"] == "pass" and res["verdict"] == "PASS"
     info = check(res, "val_bpb:overall:raw")
     assert info["status"] == "info" and "0.90000" in info["reason"] and "0.60000" in info["reason"]
@@ -249,17 +268,17 @@ def test_overall_check_uses_the_clean_figure_by_default_and_reports_raw():
 
 
 def test_a_clean_regression_fails_even_when_raw_is_flat():
-    base = sg.normalise_val(val_ck({"python": 0.5}, 0.60, clean=0.55))
+    base = nv({"python": 0.5}, 0.60, clean=0.55)
     cur = val_ck({"python": 0.5}, 0.60, clean=0.57)
-    res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01}), {}, sg.normalise_val(cur), base)
+    res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01}), {}, sg.normalise_val(cur, val_doc(cur)), base)
     assert check(res, "val_bpb:overall:clean")["status"] == "fail" and res["verdict"] == "FAIL"
 
 
 def test_overall_basis_raw_can_be_selected():
-    base = sg.normalise_val(val_ck({"python": 0.5}, 0.60, clean=0.55))
+    base = nv({"python": 0.5}, 0.60, clean=0.55)
     cur = val_ck({"python": 0.5}, 0.90, clean=0.55)
     res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01, "overall_basis": "raw"}), {},
-                      sg.normalise_val(cur), base)
+                      sg.normalise_val(cur, val_doc(cur)), base)
     assert check(res, "val_bpb:overall:raw")["status"] == "fail"
 
 
@@ -268,34 +287,38 @@ def test_overall_basis_must_be_known():
         cfg(val_bpb={"overall_basis": "dirty"})
 
 
-def test_a_val_file_without_a_clean_figure_fails_the_clean_check():
+def test_a_val_file_without_a_clean_figure_is_refused_when_clean_is_the_basis():
     cur = val_ck({"python": 0.5}, 0.55)
     del cur["overall_clean"]
-    res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01}), {}, sg.normalise_val(cur),
-                      sg.normalise_val(val_ck({"python": 0.5}, 0.55)))
-    assert check(res, "val_bpb:overall:clean")["status"] == "fail"
+    conf = cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01})
+    with pytest.raises(sg.GateInputError, match="no clean figure"):
+        sg.run_gate(conf, {}, sg.normalise_val(cur, val_doc(cur)), nv({"python": 0.5}, 0.55))
+    raw = cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01, "overall_basis": "raw"})
+    assert sg.run_gate(raw, {}, sg.normalise_val(cur, val_doc(cur)), nv({"python": 0.5}, 0.55))["verdict"] == "PASS"
 
 
 def test_overall_tolerance_edge():
-    base = sg.normalise_val(val_ck({"python": 0.5}, 0.60, clean=0.55))
+    base = nv({"python": 0.5}, 0.60, clean=0.55)
     conf = cfg(required_suites=[], min_suite_total=None, val_bpb={"overall_tolerance": 0.01})
-    at = sg.run_gate(conf, {}, sg.normalise_val(val_ck({"python": 0.5}, 0.60, clean=0.56)), base)
-    over = sg.run_gate(conf, {}, sg.normalise_val(val_ck({"python": 0.5}, 0.60, clean=0.560001)), base)
+    at = sg.run_gate(conf, {}, nv({"python": 0.5}, 0.60, clean=0.56), base)
+    over = sg.run_gate(conf, {}, nv({"python": 0.5}, 0.60, clean=0.560001), base)
     assert check(at, "val_bpb:overall:clean")["status"] == "pass" and check(over, "val_bpb:overall:clean")["status"] == "fail"
 
 
 # ----------------------------------------------------------------------------- guards of the gate itself
-def test_no_baseline_skips_tolerance_checks_unless_required():
+def test_a_tolerance_without_a_baseline_fails_by_default_and_skips_only_when_allowed():
     config = cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.02, "required_languages": ["python"]})
-    res = sg.run_gate(config, {}, sg.normalise_val(val_ck({"python": 0.5}, 0.55)), None)
+    res = sg.run_gate(config, {}, nv({"python": 0.5}, 0.55), None)
+    assert check(res, "val_bpb:baseline")["status"] == "fail" and res["verdict"] == "FAIL"
+    lax = cfg(required_suites=[], min_suite_total=None,
+              val_bpb={"per_language_tolerance": 0.02, "required_languages": ["python"], "require_baseline": False})
+    res = sg.run_gate(lax, {}, nv({"python": 0.5}, 0.55), None)
     assert check(res, "val_bpb:baseline")["status"] == "skip" and res["verdict"] == "PASS"
-    strict = cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.02, "require_baseline": True})
-    assert sg.run_gate(strict, {}, sg.normalise_val(val_ck({"python": 0.5}, 0.55)), None)["verdict"] == "FAIL"
 
 
 def test_a_gate_in_which_nothing_ran_fails():
-    res = sg.run_gate(cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.02}), {},
-                      sg.normalise_val(val_ck({"python": 0.5}, 0.55)), None)
+    lax = cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.02, "require_baseline": False})
+    res = sg.run_gate(lax, {}, nv({"python": 0.5}, 0.55), None)
     assert res["verdict"] == "FAIL" and check(res, "gate")["reason"].startswith("no check ran")
     assert sg.run_gate(sg.validate_config({}), {}, None, None)["verdict"] == "FAIL"
 
@@ -323,6 +346,267 @@ def test_pick_val_checkpoint_needs_a_label_when_several():
         sg.pick_val_checkpoint(doc, "zzz", "v.json")
 
 
+# ----------------------------------------------------------------------------- new guards (review cycle 1)
+def clean_cfg(**vover):
+    return cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.02, "overall_tolerance": 0.01, **vover})
+
+
+def test_suites_only_previous_gate_as_baseline_is_refused_not_passed():
+    """The reviewer's repro: the baseline carries no val numbers, python is at 9.9 bpb."""
+    prev = sg.run_gate(cfg(val_bpb=None), GOOD_SUITES, None, None)
+    base = sg.baseline_val(prev, "prev_gate.json")
+    assert base["per_language"] == {}
+    with pytest.raises(sg.GateInputError, match="no usable per-language"):
+        sg.run_gate(clean_cfg(), {}, nv({"python": 9.9, "rust": 0.6}, 0.55), base)
+
+
+def test_baseline_with_only_null_languages_is_refused():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    for v in base["per_language"].values():
+        v["clean_bpb"] = None
+    with pytest.raises(sg.GateInputError):
+        sg.run_gate(clean_cfg(), {}, nv({"python": 9.9, "rust": 0.6}, 0.55), base)
+
+
+def test_baseline_without_an_overall_figure_is_refused_when_an_overall_tolerance_is_set():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    base["overall_clean"] = None
+    with pytest.raises(sg.GateInputError, match="overall"):
+        sg.run_gate(clean_cfg(), {}, nv({"python": 0.5, "rust": 0.6}, 0.55), base)
+
+
+def test_a_null_baseline_language_fails_instead_of_skipping():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    base["per_language"]["rust"]["clean_bpb"] = None
+    res = sg.run_gate(clean_cfg(), {}, nv({"python": 0.5, "rust": 9.9}, 0.55), base)
+    assert check(res, "val_bpb:rust")["status"] == "fail" and res["verdict"] == "FAIL"
+
+
+def test_a_tolerance_that_compared_nothing_fails():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    cur = nv({"go": 0.5, "lua": 0.6}, 0.55)   # no language in common, and no overall tolerance
+    conf = cfg(required_suites=[], min_suite_total=None, val_bpb={"per_language_tolerance": 0.02})
+    res = sg.run_gate(conf, {}, cur, base)
+    assert check(res, "val_bpb:tolerance")["status"] == "fail" and res["verdict"] == "FAIL"
+
+
+@pytest.mark.parametrize("ck", [
+    {"label": "c", "overall": {"bpb": None}, "overall_clean": {"bpb": 0.5}, "per_language": {"python": {"bpb": 0.5, "tokens": 5}}},
+    {"label": "c", "overall": {}, "overall_clean": {}, "per_language": {}},
+    {"label": "c", "overall": {"bpb": 0.5}, "overall_clean": {"bpb": 0.5}, "per_language": {}},
+    {"label": "c", "overall": {"bpb": 0.5}, "overall_clean": {"bpb": 0.5}, "per_language": {"python": {"bpb": None, "tokens": 0}}},
+    {"label": "c", "overall": {"bpb": float("nan")}, "overall_clean": {"bpb": 0.5}, "per_language": {"python": {"bpb": 0.5, "tokens": 5}}},
+])
+def test_an_empty_val_result_is_refused(ck):
+    with pytest.raises(sg.GateInputError):
+        sg.normalise_val(ck)
+
+
+def test_a_val_result_without_the_clean_overall_is_refused_by_the_cli(tmp_path):
+    config = _w(tmp_path / "cfg.json", {"val_bpb": {"max_overall_bpb": 2.0}})
+    ck = val_ck({"python": 0.5}, 0.5)
+    del ck["overall_clean"]
+    assert sg.main(["--config", config, "--val-json", _w(tmp_path / "v.json", val_doc(ck))]) == 2
+
+
+def test_cli_the_reviewers_two_repros_exit_2(tmp_path):
+    config = _w(tmp_path / "cfg.json", {"required_suites": ["humaneval_plus"],
+                                        "val_bpb": {"per_language_tolerance": 0.02, "overall_tolerance": 0.01}})
+    rec = _w(tmp_path / "rec.json", receipt(humaneval_plus=suite_entry(4, 20)))
+    # 1. a suites-only previous gate as baseline, python at 9.9
+    prev = tmp_path / "prev_gate.json"
+    assert sg.main(["--config", _w(tmp_path / "c0.json", {"required_suites": ["humaneval_plus"]}), "--suites", rec, "--out-json", str(prev)]) == 0
+    v = _w(tmp_path / "v99.json", val_doc(val_ck({"python": 9.9, "rust": 0.6}, 0.6)))
+    assert sg.main(["--config", config, "--suites", rec, "--val-json", v, "--baseline", str(prev)]) == 2
+    # 2. an empty val json
+    empty = _w(tmp_path / "empty.json", val_doc({"label": "ckptA", "overall": {}, "per_language": {}}))
+    assert sg.main(["--config", config, "--suites", rec, "--val-json", empty, "--baseline", str(prev)]) == 2
+
+
+def test_val_json_without_a_val_bpb_section_is_refused(tmp_path, capsys):
+    config = _w(tmp_path / "cfg.json", {"required_suites": ["humaneval_plus"]})
+    rec = _w(tmp_path / "rec.json", receipt(humaneval_plus=suite_entry(4, 20)))
+    v = _w(tmp_path / "v.json", val_doc(val_ck({"python": 0.5}, 0.5)))
+    assert sg.main(["--config", config, "--suites", rec, "--val-json", v]) == 2
+    assert "val_bpb" in capsys.readouterr().err
+    with pytest.raises(sg.GateInputError):
+        sg.run_gate(cfg(val_bpb=None), GOOD_SUITES, nv({"python": 0.5}, 0.5), None)
+
+
+# ---- checkpoint identity
+def test_receipts_of_different_checkpoints_are_refused():
+    a = receipt(humaneval_plus=suite_entry())
+    b = receipt(label="ckptB", mbpp_plus=suite_entry())
+    with pytest.raises(sg.GateInputError, match="different checkpoints"):
+        sg.collect_suites([("a.json", a), ("b.json", b)])
+
+
+def test_receipts_with_different_weights_sha_are_refused():
+    a = receipt(humaneval_plus=suite_entry())
+    b = receipt(sha="cd" * 32, mbpp_plus=suite_entry())
+    with pytest.raises(sg.GateInputError, match="different weights sha256"):
+        sg.collect_suites([("a.json", a), ("b.json", b)])
+
+
+def test_a_receipt_that_does_not_name_its_checkpoint_is_refused():
+    r = receipt(humaneval_plus=suite_entry())
+    del r["checkpoint"]
+    with pytest.raises(sg.GateInputError, match="checkpoint"):
+        sg.collect_suites([("a.json", r)])
+
+
+def test_val_of_another_checkpoint_is_refused_by_sha_even_with_the_same_label():
+    _, rid = sg.collect_suites([("a.json", receipt(humaneval_plus=suite_entry()))])
+    val = nv({"python": 0.5}, 0.5, sha="cd" * 32)
+    with pytest.raises(sg.GateInputError, match="different checkpoints"):
+        sg.check_checkpoint_identity(rid, val, {})
+
+
+def test_val_identity_by_sha_label_path_and_alias():
+    _, rid = sg.collect_suites([("a.json", receipt(humaneval_plus=suite_entry()))])
+    assert sg.check_checkpoint_identity(rid, nv({"python": 0.5}, 0.5), {})["match"] == "weights_sha256"
+    no_sha = nv({"python": 0.5}, 0.5, sha=None)
+    assert sg.check_checkpoint_identity(rid, no_sha, {})["match"] == "label"
+    by_path = nv({"python": 0.5}, 0.5, sha=None, label="hf", path="/runs/ckptA/hf")  # export dir "hf" under the checkpoint's folder
+    assert sg.check_checkpoint_identity(rid, by_path, {})["match"] == "label"
+    other = nv({"python": 0.5}, 0.5, sha=None, label="zzz", path="/runs/zzz")
+    with pytest.raises(sg.GateInputError, match="checkpoint-alias"):
+        sg.check_checkpoint_identity(rid, other, {})
+    got = sg.check_checkpoint_identity(rid, other, {"ckptA": "zzz"})
+    assert got["match"] == "alias" and got["alias"] == "ckptA=zzz"
+
+
+def test_cli_refuses_a_val_of_another_checkpoint_and_records_an_alias(tmp_path):
+    config = _w(tmp_path / "cfg.json", {"required_suites": ["humaneval_plus"], "val_bpb": {"required_languages": ["python"]}})
+    rec = _w(tmp_path / "rec.json", receipt(sha=None, humaneval_plus=suite_entry(4, 20)))
+    other = _w(tmp_path / "other.json", val_doc(val_ck({"python": 0.5}, 0.5, label="zzz", sha=None, path="/runs/zzz")))
+    assert sg.main(["--config", config, "--suites", rec, "--val-json", other]) == 2
+    out = tmp_path / "o.json"
+    assert sg.main(["--config", config, "--suites", rec, "--val-json", other, "--checkpoint-alias", "ckptA=zzz", "--out-json", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["identity"]["checkpoint"]["alias"] == "ckptA=zzz"
+    assert sg.main(["--config", config, "--suites", rec, "--val-json", other, "--checkpoint-alias", "broken"]) == 2
+
+
+# ---- measurement identity
+@pytest.mark.parametrize("change", [
+    {"sha": "other-val"}, {"seq_len": 1024}, {"val_tokens": 1000}, {"threshold": 0.5},
+])
+def test_a_baseline_measured_on_something_else_is_refused(change):
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    cur = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw=change)
+    with pytest.raises(sg.GateInputError, match="measured something different"):
+        sg.run_gate(clean_cfg(), {}, cur, base)
+
+
+def test_a_different_hex_token_is_refused():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    cur = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    cur["run"]["clean_hex_token"] = "\\u"
+    with pytest.raises(sg.GateInputError, match="clean_hex_token"):
+        sg.run_gate(clean_cfg(), {}, cur, base)
+
+
+def test_allow_val_change_records_the_reason_and_lets_it_through():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    cur = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw={"sha": "new-val-set"})
+    conf = cfg(required_suites=[], min_suite_total=None, allow_val_change="stage 2 has a new val set on purpose",
+               val_bpb={"per_language_tolerance": 0.02})
+    res = sg.run_gate(conf, {}, cur, base)
+    assert res["verdict"] == "PASS"
+    rec = res["identity"]["val"]
+    assert rec["allow_val_change"].startswith("stage 2") and "val_sha256" in rec["changed"]
+    assert "stage 2" in sg.render_markdown(res)
+
+
+def test_allow_val_change_must_be_a_reason():
+    for bad in ("", "  ", True, 3):
+        with pytest.raises(sg.GateInputError):
+            sg.validate_config({"allow_val_change": bad})
+
+
+def test_the_measured_block_carries_the_run_identity_for_the_next_gate():
+    res = gate(config=clean_cfg())
+    run = res["measured"]["val_bpb"]["run"]
+    assert run["val_sha256"] == "vv" and run["seq_len"] == 2048 and run["clean_hex_token"] == "\\x" and run["clean_threshold"] == 0.3
+
+
+def test_baseline_without_any_identity_is_refused_against_an_identified_run():
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55)
+    base["run"] = {}
+    with pytest.raises(sg.GateInputError, match="measured something different"):
+        sg.run_gate(clean_cfg(), {}, nv({"python": 0.5, "rust": 0.6}, 0.55), base)
+
+
+# ---- per-language clean figures
+def test_per_language_checks_use_the_clean_figure_when_clean_is_the_basis():
+    base = nv({"python": 0.50, "rust": 0.60}, 0.55)
+    cur = nv({"python": 0.90, "rust": 0.60}, 0.55, clean_per={"python": 0.50, "rust": 0.60})  # raw python blew up on a hex blob
+    assert sg.run_gate(clean_cfg(), {}, cur, base)["verdict"] == "PASS"
+    raw = sg.run_gate(clean_cfg(overall_basis="raw"), {}, cur, base)
+    assert check(raw, "val_bpb:python")["status"] == "fail"
+
+
+def test_a_clean_per_language_regression_fails_even_when_raw_is_flat():
+    base = nv({"python": 0.50, "rust": 0.60}, 0.55)
+    cur = nv({"python": 0.50, "rust": 0.60}, 0.55, clean_per={"python": 0.60, "rust": 0.60})
+    res = sg.run_gate(clean_cfg(), {}, cur, base)
+    assert check(res, "val_bpb:python")["status"] == "fail"
+
+
+def test_a_language_without_a_clean_figure_fails_when_clean_is_the_basis():
+    base = nv({"python": 0.50, "rust": 0.60}, 0.55)
+    cur = nv({"python": 0.50, "rust": 0.60}, 0.55, clean_per={"rust": 0.60})  # python clean bpb is None (all hex)
+    res = sg.run_gate(clean_cfg(), {}, cur, base)
+    assert check(res, "val_bpb:python")["status"] == "fail"
+
+
+# ---- malformed inputs and strictness
+def test_a_missing_valid_flag_is_not_valid():
+    e = suite_entry(5, 10)
+    del e["valid"]
+    a = sg.assess_suite(e)
+    assert not a["valid"] and "no valid flag" in a["reason"]
+    assert not sg.assess_suite(suite_entry(5, 10, valid="yes"))["valid"]
+
+
+def test_required_languages_must_be_a_list_of_names():
+    for bad in ("python", [1], [""], {"python": 1}):
+        with pytest.raises(sg.GateInputError):
+            cfg(val_bpb={"required_languages": bad})
+    with pytest.raises(sg.GateInputError):
+        sg.validate_config({"required_suites": "humaneval_plus"})
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: r["pass_at_1"]["suites"]["mbpp_plus"].update(infra_errors="many"),
+    lambda r: r["pass_at_1"]["suites"]["mbpp_plus"].update(counts=["fail"]),
+    lambda r: r["pass_at_1"]["suites"]["mbpp_plus"].update(counts={"fail": "x"}),
+    lambda r: r["pass_at_1"].update(suites=[]),
+])
+def test_malformed_receipt_fields_exit_2_not_a_traceback(tmp_path, mutate):
+    config = _w(tmp_path / "cfg.json", {"required_suites": ["mbpp_plus"]})
+    r = receipt(mbpp_plus=suite_entry(4, 20))
+    mutate(r)
+    assert sg.main(["--config", config, "--suites", _w(tmp_path / "r.json", r)]) == 2
+
+
+def test_malformed_counts_say_so(tmp_path, capsys):
+    config = _w(tmp_path / "cfg.json", {"required_suites": ["mbpp_plus"]})
+    r = receipt(mbpp_plus=suite_entry(4, 20, counts=["fail"]))
+    assert sg.main(["--config", config, "--suites", _w(tmp_path / "r.json", r)]) == 2
+    assert "counts must be an object" in capsys.readouterr().err
+
+
+def test_malformed_val_fields_exit_2_not_a_traceback(tmp_path):
+    config = _w(tmp_path / "cfg.json", {"val_bpb": {"max_overall_bpb": 2.0}})
+    ck = val_ck({"python": 0.5}, 0.5)
+    ck["per_language"]["python"]["tokens"] = "lots"
+    assert sg.main(["--config", config, "--val-json", _w(tmp_path / "v.json", val_doc(ck))]) == 2
+    ck2 = val_ck({"python": 0.5}, 0.5)
+    ck2["per_language"] = ["python"]
+    assert sg.main(["--config", config, "--val-json", _w(tmp_path / "v2.json", val_doc(ck2))]) == 2
+
+
 # ----------------------------------------------------------------------------- CLI
 def _w(p: Path, obj) -> str:
     p.write_text(json.dumps(obj), encoding="utf-8")
@@ -331,21 +615,26 @@ def _w(p: Path, obj) -> str:
 
 def test_cli_exit_codes_outputs_and_baseline_chaining(tmp_path):
     config = _w(tmp_path / "cfg.json", {"required_suites": ["humaneval_plus", "mbpp_plus"], "min_suite_total": 6,
-                                        "val_bpb": {"per_language_tolerance": 0.02, "overall_tolerance": 0.01}})
+                                        "val_bpb": {"per_language_tolerance": 0.02, "overall_tolerance": 0.01, "require_baseline": False}})
     rec = _w(tmp_path / "rec.json", receipt(humaneval_plus=suite_entry(4, 20), mbpp_plus=suite_entry(3, 20)))
     val1 = _w(tmp_path / "v1.json", val_doc(val_ck({"python": 0.50, "rust": 0.60}, 0.55)))
     out1, md1 = tmp_path / "g1.json", tmp_path / "g1.md"
     assert sg.main(["--config", config, "--suites", rec, "--val-json", val1, "--out-json", str(out1), "--out-md", str(md1)]) == 0
     first = json.loads(out1.read_text(encoding="utf-8"))
     assert first["verdict"] == "PASS" and "| check | status | reason |" in md1.read_text(encoding="utf-8")
+    assert first["identity"]["checkpoint"]["match"] == "weights_sha256"
     # the next stage: its baseline is the previous gate's result
-    val2 = _w(tmp_path / "v2.json", val_doc(val_ck({"python": 0.50, "rust": 0.60}, 0.55)))
-    assert sg.main(["--config", config, "--suites", rec, "--val-json", val2, "--baseline", str(out1)]) == 0
+    strict = _w(tmp_path / "cfg2.json", {"required_suites": ["humaneval_plus", "mbpp_plus"], "min_suite_total": 6,
+                                         "val_bpb": {"per_language_tolerance": 0.02, "overall_tolerance": 0.01}})
+    assert sg.main(["--config", strict, "--suites", rec, "--val-json", val1, "--baseline", str(out1)]) == 0
+    assert sg.main(["--config", strict, "--suites", rec, "--val-json", val1]) == 1  # a tolerance needs its baseline
     worse = _w(tmp_path / "v3.json", val_doc(val_ck({"python": 0.60, "rust": 0.60}, 0.55)))
     out3 = tmp_path / "g3.json"
-    assert sg.main(["--config", config, "--suites", rec, "--val-json", worse, "--baseline", str(out1), "--out-json", str(out3)]) == 1
+    assert sg.main(["--config", strict, "--suites", rec, "--val-json", worse, "--baseline", str(out1), "--out-json", str(out3)]) == 1
     third = json.loads(out3.read_text(encoding="utf-8"))
     assert third["verdict"] == "FAIL" and [c["name"] for c in third["checks"] if c["status"] == "fail"] == ["val_bpb:python"]
+    newval = _w(tmp_path / "v4.json", val_doc(val_ck({"python": 0.50, "rust": 0.60}, 0.55), sha="new"))
+    assert sg.main(["--config", strict, "--suites", rec, "--val-json", newval, "--baseline", str(out1)]) == 2
 
 
 def test_cli_returns_2_for_unusable_inputs(tmp_path):
@@ -372,6 +661,7 @@ def test_real_quality_baseline_receipt_shape_is_understood():
         "counts": {"skipped_toolchain": 10}, "infra_errors": 0, "toolchain_skipped": 10, "incomplete": True,
         "valid": False, "validity_reason": "10 sample(s) skipped for a missing toolchain",
     }, humaneval_plus=suite_entry(1, 20, counts={"fail": 19, "pass": 1}))
-    suites = sg.collect_suites([("r.json", copy.deepcopy(r))])
+    suites, ident = sg.collect_suites([("r.json", copy.deepcopy(r))])
+    assert ident["label"] == "ckptA"
     assert not sg.assess_suite(suites["multipl_e_cs"])["valid"]
     assert sg.assess_suite(suites["humaneval_plus"]) == {"valid": True, "reason": "ok", "passed": 1, "n": 20}

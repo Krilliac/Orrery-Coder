@@ -523,3 +523,113 @@ def test_cli_output_has_clean_family_and_largest_doc_sections(tok, tmp_path):
     assert len(c["largest_docs"]) == 3 and set(c["per_family"]) <= set(evl.FAMILY_NAMES)
     assert c["overall_clean"]["excluded_docs"] == len(d["clean_filter"]["excluded"])
     assert d["composition_family"]
+
+
+# --------------------------------------------------------------------------------------
+# review cycle 1: language table, per-language clean figure and dominance, verify exit, cleanup
+# --------------------------------------------------------------------------------------
+def _upstream():
+    import importlib.util
+
+    factory = ROOT / "orrery-zero" / "factory"
+    sys.path.insert(0, str(factory))
+    try:
+        spec = importlib.util.spec_from_file_location("fetch_multilang_corpus_under_test", factory / "fetch_multilang_corpus.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.remove(str(factory))
+    return mod
+
+
+def test_extension_table_matches_the_upstream_corpus_table():
+    up = _upstream()
+    expect = {e: up.GITHUB_LANG_MAP[l] for e, l in up.GITHUB_EXT_TO_LANG.items() if l in up.GITHUB_LANG_MAP}
+    assert evl._UPSTREAM_EXT == expect
+    for ext, lang in expect.items():
+        assert evl.language_of_path("x/f" + ext) == lang, ext
+    for suffix, lang in {"Dockerfile": "dockerfile", "Makefile": "makefile"}.items():
+        assert evl._UPSTREAM_SUFFIX == {"Dockerfile": "dockerfile", "Makefile": "makefile"}
+        assert evl.language_of_path("a/prod." + suffix) == lang
+    assert {up.GITHUB_LANG_MAP[l] for l in up.GITHUB_LANG_MAP if False} == set()
+    for lang in set(evl._EXTRA_EXT.values()):
+        assert lang in up.CANONICAL_LANGS
+
+
+@pytest.mark.parametrize("path,lang", [
+    ("a/x.C", "cpp"), ("a/x.H", "cpp"), ("a/x.c", "c"), ("a/x.h", "c"), ("a/x.phpt", "php"), ("a/x.php3", "php"),
+    ("a/x.php5", "php"), ("a/x.phps", "php"), ("a/run.command", "shell"), ("dypgen/OMakefile", "makefile"),
+    ("a/prod.Dockerfile", "dockerfile"), ("a/V.cshtml", "other"), ("a/x.gemspec", "other"), ("a/x.PHP", "php"),
+])
+def test_language_of_path_review_cases(path, lang):
+    assert evl.language_of_path(path) == lang
+
+
+def test_per_language_clean_figure_and_largest_document_share(tok, table, tmp_path):
+    docs = [_doc_with(tok, "a.py", 1, 0, HEX_ID), _doc_with(tok, "icons_rc.py", 2, 20, HEX_ID), _doc_with(tok, "b.rs", 3, 0, HEX_ID)]
+    batches, attr = _attr_for(tok, table, tmp_path, docs)
+    model = _model(4)
+    res = evl.result_for("m", {}, attr, evl.score_model(model, attr, CPU))
+    py = res["per_language"]["python"]
+    assert py["tokens"] == 2 * (SEQ - 1) and py["clean"]["tokens"] == SEQ - 1 and py["clean"]["docs"] == 1
+    tr = train_lm.evaluate_val(model, [torch.tensor([docs[0]])], CPU, with_raw=True, byte_table=table)
+    assert py["clean"]["bpb"] == pytest.approx(tr["val_bpb"], rel=1e-5)
+    assert py["bpb"] != pytest.approx(py["clean"]["bpb"], rel=1e-6)
+    big = py["largest_doc"]
+    assert big["tokens"] == SEQ - 1 and big["token_share"] == pytest.approx(0.5)
+    assert 0.0 < big["nll_share"] < 1.0
+    rs = res["per_language"]["rust"]
+    assert rs["largest_doc"]["path"] == "b.rs" and rs["largest_doc"]["token_share"] == 1.0
+    assert rs["clean"]["bpb"] == pytest.approx(rs["bpb"], rel=1e-12)
+
+
+def test_verify_failures_flags_a_trainer_mismatch():
+    ok = {"label": "ok", "trainer_check": {"tokens_match": True, "bytes_match": True, "rel_diff": 1e-7}}
+    off = {"label": "off", "trainer_check": {"tokens_match": True, "bytes_match": True, "rel_diff": 1e-2}}
+    cnt = {"label": "cnt", "trainer_check": {"tokens_match": True, "bytes_match": False, "rel_diff": 0.0}}
+    assert evl.verify_failures([ok, off, cnt, {"label": "none"}]) == ["off", "cnt"]
+
+
+def test_cli_exits_3_when_the_trainer_check_disagrees(tok, tmp_path, monkeypatch):
+    val, _ = _row_doc_slice(tok, tmp_path)
+    a = _export(tmp_path, "ckpt_a", 41)
+    real = train_lm.evaluate_val
+
+    def skewed(*args, **kwargs):
+        r = real(*args, **kwargs)
+        r["val_bpb"] = r["val_bpb"] * 1.01
+        return r
+
+    monkeypatch.setattr(train_lm, "evaluate_val", skewed)
+    out = tmp_path / "r.json"
+    rc = evl.main(["--checkpoint", str(a), "--val", str(val), "--seq-len", str(SEQ), "--verify-trainer", "--out", str(out)])
+    assert rc == 3 and out.is_file()
+
+
+def test_main_does_not_touch_cuda_visible_devices(tok, tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    val, _ = _row_doc_slice(tok, tmp_path)
+    evl.main(["--composition-only", "--val", str(val), "--tokenizer-dir", str(tiny_tokenizer_dir()), "--seq-len", str(SEQ),
+              "--out", str(tmp_path / "c.json")])
+    import os
+    assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+
+def test_averaged_dir_is_deleted_and_a_failed_cleanup_is_loud(tok, tmp_path, capsys, monkeypatch):
+    a = _export(tmp_path, "ckpt_a", 51)
+    with evl._averaged_dir([str(a), str(a)]) as tmp:
+        assert (Path(tmp) / "model.safetensors").is_file()
+    assert not Path(tmp).exists()
+
+    def boom(path, *args, **kwargs):
+        raise PermissionError("locked by another process")
+
+    monkeypatch.setattr(evl.shutil, "rmtree", boom)
+    with evl._averaged_dir([str(a), str(a)]) as tmp2:
+        pass
+    err = capsys.readouterr().err
+    assert "WARNING" in err and tmp2 in err and "locked by another process" in err
+    monkeypatch.undo()
+    evl._remove_tree(tmp2)
+    assert not Path(tmp2).exists()
