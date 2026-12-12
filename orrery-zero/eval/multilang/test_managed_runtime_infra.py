@@ -692,9 +692,11 @@ def test_a_second_launch_never_overlaps_the_first():
         t = time.monotonic(); outs.append(_as_sample("import time;time.sleep(2)")); res.append((t, time.monotonic()))
     ts = [threading.Thread(target=run) for _ in range(2)]
     [t.start() for t in ts]; [t.join() for t in ts]
-    res.sort()
     assert all(o.returncode == 0 and o.seconds >= 2 for o in outs), outs  # both really ran their 2 s
-    assert res[1][1] - res[0][0] >= 3.5  # serialised: --parallel 1
+    # serialised (--parallel 1): the later finisher ends about 2 s after the earlier one and the whole span is ~4 s.  (Sorting by
+    # START and comparing res[1] end would pick the launch that ran first, since both threads start together.)
+    ends = sorted(e for _, e in res)
+    assert ends[1] - ends[0] >= 1.8 and max(e for _, e in res) - min(t for t, _ in res) >= 3.5, res
 
 
 @posix_only

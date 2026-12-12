@@ -51,4 +51,22 @@ for label, extra in (("(0) neither", {}), ("(1) TMPDIR only", {"TMPDIR": "/tmp"}
                      ("(3) both", {"TMPDIR": "/tmp", "XDG_RUNTIME_DIR": "/tmp"})):
     res[label] = case(label, extra)
 print("DIAG summary:", res)
-sys.exit(0 if res["(3) both"] else 1)
+EXIT = 0 if res["(3) both"] else 1
+
+# the empty-body PowerShell items that unexpectedly passed on Linux (CI run 48930270568): rc/stdout/stderr, three times each
+pwsh = shutil.which("pwsh")
+if pwsh:
+    import json, tempfile
+    suite = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "eval", "multilang", "powershell_suite.jsonl")
+    for line in open(suite, encoding="utf-8"):
+        row = json.loads(line)
+        if row["name"].split("_")[2] not in ("31", "32"):
+            continue
+        for how, body in (("empty", "    return $null"), ("canonical", row["canonical"])):
+            for i in range(3):
+                with tempfile.TemporaryDirectory() as td:
+                    f = os.path.join(td, "task.ps1")
+                    open(f, "w", encoding="utf-8-sig", newline="\r\n").write(row["prompt"] + body + "\n" + row["tests"])
+                    r = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-File", f], capture_output=True, text=True, timeout=120, cwd=td)
+                    print(f"DIAG ps1 {row['name']} {how} #{i}: rc={r.returncode} out={r.stdout.strip()[:100]!r} err={r.stderr.strip()[:160]!r}", flush=True)
+sys.exit(EXIT)

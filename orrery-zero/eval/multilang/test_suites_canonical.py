@@ -149,16 +149,18 @@ def test_suite_empty_body_fails(filename: str, lang: str) -> None:
     empty = EMPTY_BODY[lang]
     workers = 4 if lang == "sh" else 2
 
-    def check_row(row: dict) -> tuple[str, Optional[int], bool]:
+    def check_row(row: dict) -> tuple[str, Optional[int], bool, str]:
         program = row["prompt"] + empty + "\n" + row["tests"]
-        rc, _out, _err, timed_out = run_script(lang, exe, program)
-        return row["name"], rc, timed_out
+        rc, out, err, timed_out = run_script(lang, exe, program)
+        return row["name"], rc, timed_out, f"rc={rc} stdout={out.strip()[:200]!r} stderr={err.strip()[:200]!r}"
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(check_row, rows))
 
-    unexpected_pass = [name for name, rc, to in results if not to and rc == 0]
-    timed_out = [name for name, _rc, to in results if to]
-    assert not unexpected_pass, f"{filename}: empty body unexpectedly passed for {unexpected_pass}"
+    unexpected_pass = [name for name, rc, to, _d in results if not to and rc == 0]
+    timed_out = [name for name, _rc, to, _d in results if to]
+    # the detail (rc/stdout/stderr) is what a Linux-only pass of an empty body needs to be diagnosed (CI run 48930270568)
+    assert not unexpected_pass, (f"{filename}: empty body unexpectedly passed for {unexpected_pass}: "
+                                 + "; ".join(d for name, _rc, _to, d in results if name in unexpected_pass))
     assert not timed_out, f"{filename}: empty body timed out for {timed_out}"
     assert len(rows) == EXPECTED_SUITE_SIZE, f"{filename}: expected {EXPECTED_SUITE_SIZE} rejected tasks, got {len(rows)}"
