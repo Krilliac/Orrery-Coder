@@ -121,6 +121,8 @@ def main() -> None:
             return run(build_cmd, as_mib * MIB, data, build_env, str(bw), 300)[0] == 0
 
         print("RESULT dotnet-build starts with AS=%dGiB DATA=%dGiB:" % (a.as_gib, a.data_gib), build_ok(as_b // MIB, data_b))
+        print("RESULT dotnet-build smallest RLIMIT_AS MiB (DATA=%dGiB):" % a.data_gib,
+              bisect(lambda m: build_ok(m, data_b), 128, 65536))
         print("RESULT dotnet-build smallest RLIMIT_DATA MiB (AS=%dGiB):" % a.as_gib,
               bisect(lambda m: build_ok(as_b // MIB, m * MIB), 64, 8192))
         # can GC.RefreshMemoryLimit / AppContext.SetData lift the bound?  (RLIMIT_DATA is kernel-enforced, so it must not)
