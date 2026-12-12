@@ -7,9 +7,11 @@ from __future__ import annotations
 import functools
 import math
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -42,8 +44,12 @@ class SandboxError(OSError):
 # in its own cgroup with memory.max = JOB_MEMORY_BYTES (private + shared + page cache charged to it), memory.swap.max = 0
 # and pids.max = _CGROUP_PIDS (tasks, threads included): a bound on the whole process tree.  RLIMIT_DATA / RLIMIT_AS stay as defence in
 # depth.  The cgroup is created under a subtree this process owns (a systemd unit with Delegate=yes, or a delegated slice);
-# The sample runs as the same uid and could rewrite its own limit files, so the bootstrap applies a Landlock ruleset that
-# denies all writes beneath /sys (see _posix_exec_limits.py); no Landlock -> no cgroup grant.  No systemd-run --user path: the QB VM sandbox has no user manager (empty /run, no D-Bus).  If that is unavailable the
+# The sample must not be able to rewrite its own limits or clone3(CLONE_INTO_CGROUP) elsewhere, so it runs as a SEPARATE
+# unprivileged uid that has no write permission anywhere on the delegated subtree.  The switch is made by one root-owned,
+# file-capability helper (orrery-zero/ops/gcp/orrery_sample_exec.c, the only holder of CAP_SETUID/CAP_SETGID, identity compiled
+# in, refuses everything else); this process holds no capability.  Without the helper and the separate uid there is no
+# cgroup grant.  No systemd-run --user path: the QB VM sandbox has no user manager (empty /run, no D-Bus).  If the bound is
+# unavailable the
 # launch FAILS CLOSED: the raised RLIMIT_AS is not granted, so dotnet / pwsh cannot start (an infra_error, suite invalid).
 _CGROUP_MEMORY_BYTES = JOB_MEMORY_BYTES
 # pids.max counts tasks (threads included), not processes: dotnet build runs dozens of threads, so this is a fork-bomb bound
@@ -55,7 +61,7 @@ class CgroupSupport(NamedTuple):
     available: bool
     reason: str
     base: Optional[str] = None
-    run_as: Optional[tuple] = None  # (uid, gid) of the separate sample identity
+    run_as: Optional[tuple] = None  # (uid, gid, helper path, scratch parent) of the separate sample identity
 
 
 _CGROUP_LOCK = threading.Lock()
@@ -68,22 +74,60 @@ def _write(path: str, text: str) -> None:
         fh.write(text)
 
 
+def _trusted_helper(path: str) -> str:
+    """Empty string if ``path`` is a root-owned regular file with file capabilities, in a chain of root-owned directories
+    that nobody but root can write; otherwise the reason."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or not st.st_mode & 0o001:
+            return "the sample-exec helper must be a root-owned, not group/other-writable executable file"
+        parent = os.path.dirname(os.path.abspath(path))
+        while True:
+            ps = os.stat(parent)
+            if ps.st_uid != 0 or ps.st_mode & 0o022:
+                return f"{parent} is not a root-owned directory that only root can write"
+            if parent == os.path.dirname(parent):
+                break
+            parent = os.path.dirname(parent)
+        os.getxattr(path, "security.capability")
+    except (OSError, AttributeError) as exc:
+        return f"the sample-exec helper has no file capabilities / cannot be checked: {exc}"
+    return ""
+
+
+def _scratch_problem(scratch: str, gid: int) -> str:
+    try:
+        st = os.stat(scratch)
+        if st.st_uid != os.getuid() or st.st_gid != gid or st.st_mode & 0o7777 != 0o710:
+            return "the sample scratch parent must be owned by the evaluator, group = sample group, mode 0710"
+    except (OSError, AttributeError) as exc:
+        return f"sample scratch parent unusable: {exc}"
+    return ""
+
+
 def _sample_identity(status_file: str = "/proc/self/status") -> tuple:
-    """``((uid, gid) or None, reason)``: the separate sample identity from ORRERY_SAMPLE_UID / ORRERY_SAMPLE_GID, usable only
-    if this process holds CAP_SETUID and CAP_SETGID (the unit grants them; they are dropped again in the bootstrap)."""
+    """``((uid, gid, helper, scratch) or None, reason)``: the separate sample identity (ORRERY_SAMPLE_UID / _GID / _EXEC /
+    _SCRATCH), usable only if this process holds NO capability, the helper is trusted, and the scratch parent is ours."""
     try:
         uid, gid = int(os.environ["ORRERY_SAMPLE_UID"]), int(os.environ["ORRERY_SAMPLE_GID"])
+        helper, scratch = os.environ["ORRERY_SAMPLE_EXEC"], os.environ["ORRERY_SAMPLE_SCRATCH"]
     except (KeyError, ValueError):
-        return None, "no separate sample uid (ORRERY_SAMPLE_UID / ORRERY_SAMPLE_GID)"
+        return None, "no separate sample uid / helper / scratch (ORRERY_SAMPLE_UID, _GID, _EXEC, _SCRATCH)"
     if uid in (0, getattr(os, "getuid", lambda: -1)()) or gid == 0:
         return None, "the sample uid must be unprivileged and differ from the evaluator's"
     try:
-        eff = next(int(ln.split()[1], 16) for ln in open(status_file) if ln.startswith("CapEff:"))
-    except (OSError, StopIteration, ValueError):
+        for ln in open(status_file):
+            if ln.split(":")[0] in ("CapInh", "CapPrm", "CapEff", "CapAmb") and int(ln.split()[1], 16) != 0:
+                return None, "this process holds capabilities; only the sample-exec helper may"
+    except (OSError, ValueError):
         return None, "cannot read this process's capabilities"
-    if not (eff >> 7) & 1 or not (eff >> 6) & 1:
-        return None, "this process lacks CAP_SETUID/CAP_SETGID (AmbientCapabilities of the unit)"
-    return (uid, gid), ""
+    why = _trusted_helper(helper)
+    if why:
+        return None, why
+    why = _scratch_problem(scratch, gid)
+    if why:
+        return None, why
+    return (uid, gid, helper, scratch), ""
 
 
 def _detect_cgroup(fs: str = _CGROUP_FS, self_cgroup: str = "/proc/self/cgroup",
@@ -104,11 +148,8 @@ def _detect_cgroup(fs: str = _CGROUP_FS, self_cgroup: str = "/proc/self/cgroup",
         if "memory" not in have:
             return CgroupSupport(False, f"memory controller not delegated at {base} (have: {' '.join(have) or 'none'})")
         ident, why = _sample_identity(status_file)
-        if ident is None:  # same-uid samples could rewrite their own limits (or clone3 into another cgroup): no grant
+        if ident is None:  # a same-uid sample could rewrite its own limits (or clone3 into another cgroup): no grant
             return CgroupSupport(False, "cgroup bound not trustworthy: " + why)
-        from orrery import _posix_exec_limits as _px
-        if _px.landlock_abi() < 1:  # without it the sample (same uid) could rewrite its own limits: no cgroup grant
-            return CgroupSupport(False, "Landlock is unavailable, so the job cgroup's limit files could not be protected from the sample")
         leaf = os.path.join(base, "orrery-evaluator")
         os.makedirs(leaf, exist_ok=True)
         # no-internal-process rule: a cgroup with controllers enabled for its children may hold no processes itself, so this
@@ -136,34 +177,29 @@ def cgroup_support() -> CgroupSupport:
         return _CGROUP_SUPPORT
 
 
-def share_with_sample(path, *, write: bool) -> None:
-    """Give the separate sample uid (same group as the evaluator) access to ``path``: group read (and write) on the tree, and
-    group traverse on every parent directory the evaluator owns.  No-op without a cgroup grant; best effort per entry."""
+def sample_scratch(prefix: str) -> Optional[str]:
+    """A fresh per-launch directory for a sample that runs as the separate uid: created by this process inside the 0710
+    evaluator-owned scratch parent (the sample can traverse it, not list it), mode 0770, group = the sample's group.  ``None``
+    when there is no separate sample identity (callers then use an ordinary private temporary directory)."""
     support = cgroup_support()
-    if not support.available or support.run_as is None or not hasattr(os, "getuid"):
-        return
-    path = os.path.abspath(path)
-    add_dir, add_file = (0o070, 0o060) if write else (0o050, 0o040)
+    if not support.available or support.run_as is None:
+        return None
+    path = tempfile.mkdtemp(prefix=prefix, dir=support.run_as[3])
+    os.chmod(path, 0o770)
+    return path
 
-    def bump(p, bits):
-        try:
-            os.chmod(p, (os.stat(p).st_mode & 0o7777) | bits)
-        except OSError:
-            pass
+
+def share_scratch_contents(path) -> None:
+    """Make the harness-written files inside a per-launch scratch directory usable by the sample's group (read/write/
+    traverse); only ever called on a directory made by sample_scratch."""
+    if not hasattr(os, "getuid") or cgroup_support().run_as is None:
+        return
     for root, dirs, files in os.walk(path):
-        bump(root, add_dir)
-        for f in files:
-            if not os.path.islink(os.path.join(root, f)):
-                bump(os.path.join(root, f), add_file | (0o010 if os.stat(os.path.join(root, f)).st_mode & 0o100 else 0))
-    parent = os.path.dirname(path)
-    while parent and parent != os.path.dirname(parent):
-        try:
-            if os.stat(parent).st_uid != os.getuid():
-                break
-        except OSError:
-            break
-        bump(parent, 0o010)
-        parent = os.path.dirname(parent)
+        for n in dirs + files:
+            full = os.path.join(root, n)
+            if not os.path.islink(full):
+                m = os.stat(full).st_mode
+                os.chmod(full, m | 0o060 | (0o010 if m & 0o100 or os.path.isdir(full) else 0))
 
 
 def _remove_cgroup(path: str) -> None:  # separate so tests can substitute a plain directory
@@ -423,7 +459,7 @@ def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) 
                     raise OSError(support.reason)
                 cgroup = _JobCgroup(support.base, _CGROUP_MEMORY_BYTES, _CGROUP_PIDS)
                 if kwargs.get("cwd"):
-                    share_with_sample(kwargs["cwd"], write=True)  # the sample runs as another uid in this directory
+                    share_scratch_contents(kwargs["cwd"])  # harness-written files in the launch's own scratch directory
             except OSError as exc:
                 global _CGROUP_WARNED
                 if not _CGROUP_WARNED:
@@ -433,7 +469,7 @@ def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) 
                 memory_bytes = JOB_MEMORY_BYTES
         limited_argv = [sys.executable, "-I", "-S", "-B", bootstrap, str(memory_bytes),
                         str(JOB_ACTIVE_PROCESSES), str(JOB_CPU_SECONDS),
-                        *(["--cgroup-procs", cgroup.procs, "--run-as", "%d:%d" % support.run_as] if cgroup is not None else []),
+                        *(["--cgroup-procs", cgroup.procs, "--sample-exec", support.run_as[2]] if cgroup is not None else []),
                         *(["--data-bytes", str(JOB_MEMORY_BYTES)] if memory_bytes != JOB_MEMORY_BYTES else []), *argv]
         try:
             proc = subprocess.Popen(limited_argv, **kwargs)

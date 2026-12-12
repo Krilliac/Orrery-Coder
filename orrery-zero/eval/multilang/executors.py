@@ -59,7 +59,7 @@ if str(REPO_ROOT) not in sys.path:
 from orrery.execution_guard import (ExecutionRefused, require_execution_permission, selected_execution_backend,
                                     backend_capabilities, bounded_backend_text)
 from orrery.artifact_paths import redacted_tail
-from orrery.process_containment import MANAGED_RUNTIME_MEMORY_BYTES, share_with_sample, spawn_contained
+from orrery.process_containment import MANAGED_RUNTIME_MEMORY_BYTES, sample_scratch, spawn_contained
 _COMPLETION_TOKEN = contextvars.ContextVar("orrery_completion_token", default=None)
 
 DEFAULT_RUN_TIMEOUT = 15.0
@@ -537,7 +537,7 @@ def _probe_cs(tc: Toolchain, tail: int) -> tuple:
     template, err = ensure_cs_template()
     if template is None:
         return False, err or "dotnet template unavailable"
-    work = tempfile.mkdtemp(prefix="orrery-probe-cs-")
+    work = sample_scratch("orrery-probe-cs-") or tempfile.mkdtemp(prefix="orrery-probe-cs-")
     try:
         shutil.copy2(template / "app.csproj", Path(work, "app.csproj"))
         shutil.copytree(template / "obj", Path(work, "obj"))
@@ -559,7 +559,7 @@ def _probe_cs(tc: Toolchain, tail: int) -> tuple:
 
 
 def _probe_ps1(tc: Toolchain, tail: int) -> tuple:
-    work = tempfile.mkdtemp(prefix="orrery-probe-ps1-")
+    work = sample_scratch("orrery-probe-ps1-") or tempfile.mkdtemp(prefix="orrery-probe-ps1-")
     try:
         r = run_process([tc.exe, "-NoProfile", "-NonInteractive", "-Command", "exit 0"], cwd=work, env=_ps1_env(work),
                         timeout=60, tail=tail, managed_runtime=True)
@@ -680,7 +680,6 @@ def ensure_cs_template() -> tuple:
                               timeout=300, managed_runtime=True)
             if out.returncode == 0 and (d / "obj" / "project.assets.json").is_file():
                 (d / "Program.cs").unlink()
-                share_with_sample(d, write=False)  # the build (a separate sample uid on POSIX) reads the restored packages
                 _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = d, None, None
                 return d, None
             # redacted before it is cut, so a cut cannot start inside a path (artifact_paths.redacted_tail)
@@ -1058,7 +1057,7 @@ def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
     # Retain a preceding byte even with CRLF so truncation cannot synthesize a line boundary.
     output_tail = max(output_tail, len(token) + 3)
     source = append_completion_token(lang, source, token)
-    work = tempfile.mkdtemp(prefix=f"orrery_ml_{lang}_")
+    work = (sample_scratch(f"orrery_ml_{lang}_") if lang in ("cs", "ps1") else None) or tempfile.mkdtemp(prefix=f"orrery_ml_{lang}_")
     context_token = _COMPLETION_TOKEN.set(token)
     try:
         if execution_backend is not None:

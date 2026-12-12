@@ -29,9 +29,9 @@ needs_cgroup = pytest.mark.skipif(not CG_OK, reason="needs a delegated cgroup v2
 def fake_cgroup(monkeypatch, tmp_path):
     """A plain directory standing in for a delegated cgroup subtree; Popen is captured, not run."""
     monkeypatch.setattr(pc, "IS_WINDOWS", False)
-    monkeypatch.setattr(pc, "_CGROUP_SUPPORT", pc.CgroupSupport(True, "fake", str(tmp_path), (1001, 1001)))
+    monkeypatch.setattr(pc, "_CGROUP_SUPPORT", pc.CgroupSupport(True, "fake", str(tmp_path), (1001, 1001, "/opt/orrery-sample-exec", str(tmp_path))))
     monkeypatch.setattr(pc, "_remove_cgroup", shutil.rmtree)
-    monkeypatch.setattr(pc, "share_with_sample", lambda *a, **k: None)  # would chmod the cwd tree
+    monkeypatch.setattr(pc, "share_scratch_contents", lambda *a, **k: None)  # would chmod the cwd tree
     captured = {}
     monkeypatch.setattr(pc.subprocess, "Popen", lambda argv, **kw: captured.update(argv=argv) or types.SimpleNamespace(pid=1))
     captured["base"] = tmp_path
@@ -315,15 +315,16 @@ def test_posix_shared_mappings_are_killed_by_the_cgroup_bound():
     assert run("import mmap;mmap.mmap(-1,13<<30,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS,prot=0)").returncode != 0  # AS 12 GiB
 
 
-def _identity(monkeypatch, tmp_path, caps="00000000000000c0"):
-    status = tmp_path / "status"; status.write_text(f"Name: x\nCapEff:\t{caps}\n")
+def _identity(monkeypatch, tmp_path, caps="0000000000000000", helper_ok=True, scratch_ok=True):
+    status = tmp_path / "status"; status.write_text(f"Name: x\nCapInh:\t0\nCapPrm:\t{caps}\nCapEff:\t{caps}\nCapBnd:\tffff\nCapAmb:\t0\n")
     monkeypatch.setenv("ORRERY_SAMPLE_UID", "4242"); monkeypatch.setenv("ORRERY_SAMPLE_GID", "4243")
+    monkeypatch.setenv("ORRERY_SAMPLE_EXEC", "/opt/orrery-sample-exec"); monkeypatch.setenv("ORRERY_SAMPLE_SCRATCH", "/scratch")
+    monkeypatch.setattr(pc, "_trusted_helper", lambda p: "" if helper_ok else "untrusted helper")
+    monkeypatch.setattr(pc, "_scratch_problem", lambda p, g: "" if scratch_ok else "bad scratch")
     return str(status)
 
 
 def test_cgroup_detection_on_a_delegated_subtree(tmp_path, monkeypatch):
-    from orrery import _posix_exec_limits as px
-    monkeypatch.setattr(px, "landlock_abi", lambda: 3)
     status = _identity(monkeypatch, tmp_path)
     fs = tmp_path / "fs"; base = fs / "u" / "unit.service"; base.mkdir(parents=True)
     (fs / "cgroup.controllers").write_text("cpu memory pids")
@@ -331,32 +332,17 @@ def test_cgroup_detection_on_a_delegated_subtree(tmp_path, monkeypatch):
     (base / "cgroup.subtree_control").write_text("")
     selfcg = tmp_path / "self"; selfcg.write_text("0::/u/unit.service\n")
     sup = pc._detect_cgroup(str(fs), str(selfcg), status)
-    assert sup.available and sup.base == os.path.normpath(str(base)) and sup.run_as == (4242, 4243)
+    assert sup.available and sup.base == os.path.normpath(str(base)) and sup.run_as == (4242, 4243, "/opt/orrery-sample-exec", "/scratch")
     assert (base / "cgroup.subtree_control").read_text() == "+memory +pids"
     assert (base / "orrery-evaluator" / "cgroup.procs").read_text() == str(os.getpid())
 
 
-def test_no_landlock_means_no_cgroup_grant(tmp_path, monkeypatch):
-    """Without Landlock the sample (same uid) could rewrite its own limit files, so the cgroup must not count as support."""
-    from orrery import _posix_exec_limits as px
-    monkeypatch.setattr(px, "landlock_abi", lambda: 0)
-    status = _identity(monkeypatch, tmp_path)
-    fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
-    (fs / "cgroup.controllers").write_text("memory")
-    for n, v in (("cgroup.procs", ""), ("cgroup.subtree_control", ""), ("cgroup.controllers", "memory pids")):
-        (base / n).write_text(v)
-    (tmp_path / "self").write_text("0::/u\n")
-    sup = pc._detect_cgroup(str(fs), str(tmp_path / "self"), status)
-    assert not sup.available and "Landlock" in sup.reason
-
-
-@pytest.mark.parametrize("case", ["no-env", "same-uid", "root", "no-caps"])
+@pytest.mark.parametrize("case", ["no-env", "same-uid", "root", "evaluator-has-caps", "untrusted-helper", "bad-scratch"])
 def test_same_uid_or_missing_capabilities_mean_no_cgroup_grant(tmp_path, monkeypatch, case):
     """The sample must run as another uid (else it can rewrite its limits or clone3 into another cgroup): without a separate
     unprivileged uid that this process can switch to, the cgroup does not count and the launch fails closed."""
-    from orrery import _posix_exec_limits as px
-    monkeypatch.setattr(px, "landlock_abi", lambda: 3)
-    status = _identity(monkeypatch, tmp_path, "0000000000000000" if case == "no-caps" else "00000000000000c0")
+    status = _identity(monkeypatch, tmp_path, "00000000000000c0" if case == "evaluator-has-caps" else "0",
+                       helper_ok=case != "untrusted-helper", scratch_ok=case != "bad-scratch")
     if case == "no-env":
         monkeypatch.delenv("ORRERY_SAMPLE_UID")
     if case == "same-uid":
@@ -374,8 +360,6 @@ def test_same_uid_or_missing_capabilities_mean_no_cgroup_grant(tmp_path, monkeyp
 
 @pytest.mark.parametrize("case", ["no-v2", "no-entry", "read-only", "no-memory"])
 def test_cgroup_detection_reports_why_it_is_unavailable(tmp_path, case, monkeypatch):
-    from orrery import _posix_exec_limits as px
-    monkeypatch.setattr(px, "landlock_abi", lambda: 3)
     status = _identity(monkeypatch, tmp_path)
     fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
     selfcg = tmp_path / "self"; selfcg.write_text("0::/u\n" if case != "no-entry" else "1:name=x:/\n")
@@ -409,7 +393,7 @@ def test_cgroup_limits_are_written_before_the_child_is_attached(fake_cgroup, mon
     assert (cg / "pids.max").read_text() == str(pc._CGROUP_PIDS)
     assert (cg / "memory.oom.group").read_text() == "1"
     assert argv[5] == str(pc.MANAGED_RUNTIME_MEMORY_BYTES) and argv[argv.index("--data-bytes") + 1] == str(2 << 30)
-    assert argv[argv.index("--run-as") + 1] == "1001:1001"  # the sample never runs as the evaluator's uid
+    assert argv[argv.index("--sample-exec") + 1] == "/opt/orrery-sample-exec"  # through the helper, never as the evaluator
     (cg / "memory.events").write_text("low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n")
     group.kill = lambda: None
     group.close()
@@ -474,3 +458,48 @@ def test_sample_cannot_write_its_limits_move_itself_or_clone3_into_another_cgrou
     lines = out.stdout.strip().splitlines()
     assert lines and int(lines[0].split()[1]) == sup.run_as[0], out
     assert len(lines) == 8 and all(l.startswith("DENIED") for l in lines[1:]), (out.stdout, out.stderr)
+
+
+def _as_sample(code: str):
+    return ex.run_process([sys.executable, "-c", code], cwd=pc.sample_scratch("orrery-t-"), env=dict(os.environ), timeout=60,
+                          managed_runtime=True)
+
+
+@needs_cgroup
+def test_sample_runs_with_an_empty_capability_set():
+    out = _as_sample("print(open('/proc/self/status').read())")
+    caps = {ln.split(':')[0]: int(ln.split()[1], 16) for ln in out.stdout.splitlines() if ln.startswith("Cap")}
+    assert caps and all(caps[k] == 0 for k in ("CapInh", "CapPrm", "CapEff", "CapAmb")), out
+    assert "NoNewPrivs:\t1" in out.stdout
+
+
+@needs_cgroup
+def test_sample_cannot_write_the_evaluators_home_tmp_cache_or_template(tmp_path):
+    """The evaluator's own writable state stays private: the sample has no way to plant files the evaluator trusts."""
+    ex.ensure_cs_template()
+    targets = [os.path.expanduser("~"), tempfile.gettempdir(), os.path.dirname(str(ex.cs_template_dir("net8.0"))),
+               str(ex.cs_template_dir("net8.0")), os.environ.get("ORRERY_SAMPLE_SCRATCH", ""), str(tmp_path)]
+    code = ("import os,sys\nfor d in sys.argv[1:]:\n    if not d: continue\n"
+            "    try:\n        open(os.path.join(d,'planted'),'w').write('x'); print('WROTE',d)\n"
+            "    except OSError as e: print('DENIED',d)\n"
+            "    print('LIST' if os.access(d, os.R_OK) and d.endswith(('.cache','multilang')) else 'nolist', d)\n")
+    out = ex.run_process([sys.executable, "-c", code, *targets], cwd=pc.sample_scratch("orrery-t-"), env=dict(os.environ),
+                         timeout=60, managed_runtime=True)
+    assert "WROTE" not in out.stdout and out.stdout.count("DENIED") == len([t for t in targets if t]), out.stdout + out.stderr
+    for t in targets:
+        assert not os.path.exists(os.path.join(t, "planted")) if t else True
+
+
+@needs_cgroup
+def test_the_helper_refuses_any_uid_option_and_runs_nothing():
+    helper = pc.cgroup_support().run_as[2]
+    for args in (["--uid", "0", "--", "id"], ["0", "--", "id"], ["--uid=0", "--", "id"], []):
+        r = subprocess.run([helper, *args], capture_output=True, text=True, timeout=30)
+        assert r.returncode == 126 and r.stdout == "", (args, r)
+    ok = subprocess.run([helper, "--", "id", "-u"], capture_output=True, text=True, timeout=30)
+    assert ok.returncode == 0 and ok.stdout.strip() == str(pc.cgroup_support().run_as[0])
+
+
+def test_the_helper_source_takes_its_identity_only_from_the_build():
+    src = (__import__("pathlib").Path(__file__).resolve().parents[3] / "orrery-zero" / "ops" / "gcp" / "orrery_sample_exec.c").read_text()
+    assert "#error" in src and "SAMPLE_UID" in src and "getenv" not in src and "atoi" not in src and "strtol(" not in src

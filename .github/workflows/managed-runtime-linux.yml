@@ -51,25 +51,22 @@ jobs:
         run: python orrery-zero/ops/check_managed_runtime_samples.py --expect-fallback
       - name: Tests, sample checks and measurements inside a delegated cgroup (as the QB VM unit does)
         run: |
-          # The evaluator (this user) runs in a systemd unit with Delegate=yes and ambient CAP_SETUID/CAP_SETGID, as the QB VM
-          # unit does (orrery-zero/ops/gcp/qb_vm_startup.sh); samples run as a separate unprivileged uid in the same group.
+          # The evaluator (this user) runs in a systemd unit with Delegate=yes and NO capability; samples run as a separate
+          # unprivileged uid through a root-owned file-capability helper (orrery-zero/ops/gcp/orrery_sample_exec.c), as the QB
+          # VM does (orrery-zero/ops/gcp/qb_vm_startup.sh).
           sudo useradd -M -N -g "$(id -g)" -s /usr/sbin/nologin orrerysample
+          SUID="$(id -u orrerysample)"; SGID="$(id -g)"
+          gcc -Wall -Wextra -O2 -DSAMPLE_UID="$SUID" -DSAMPLE_GID="$SGID" -o "$RUNNER_TEMP/sample-exec" orrery-zero/ops/gcp/orrery_sample_exec.c
+          sudo install -d -o root -g root -m 755 /usr/local/libexec/orrery
+          sudo install -o root -g root -m 755 "$RUNNER_TEMP/sample-exec" /usr/local/libexec/orrery/sample-exec
+          sudo setcap cap_setuid,cap_setgid+ep /usr/local/libexec/orrery/sample-exec
+          getcap /usr/local/libexec/orrery/sample-exec
+          sudo install -d -o "$(id -u)" -g "$SGID" -m 710 /var/lib/orrery-scratch
           chmod g+x "$HOME" "$HOME/work" "$RUNNER_TEMP" "$RUNNER_TEMP/dotnet8"   # the sample uid reaches the dotnet 8 root
           cat > "$RUNNER_TEMP/in_unit.sh" <<'EOS'
           set -u
-          cat /proc/self/cgroup; grep -E "^Cap(Eff|Amb|Bnd)" /proc/self/status; echo "sample uid=$ORRERY_SAMPLE_UID gid=$ORRERY_SAMPLE_GID"
+          cat /proc/self/cgroup; grep -E "^Cap" /proc/self/status; echo "sample uid=$ORRERY_SAMPLE_UID gid=$ORRERY_SAMPLE_GID"
           rc=0
-          python - <<'EOPY' || true
-          import sys, os, tempfile
-          sys.path[:0] = [".", "orrery-zero/eval/multilang"]
-          import executors as ex
-          tc = ex.detect_toolchains()["cs"]
-          print("DIAG toolchain", tc.version, tc.exe)
-          w = tempfile.mkdtemp()
-          o = ex.run_process([tc.exe, "--version"], cwd=w, env=ex._dotnet_env(w), timeout=60, tail=8000, managed_runtime=True)
-          print("DIAG dotnet --version rc", o.returncode, "\nSTDOUT", o.stdout[:300], "\nSTDERR HEAD", o.stderr[:1500])
-          EOPY
-          ls -ld "$HOME" "$HOME/work" "$RUNNER_TEMP" "$RUNNER_TEMP/dotnet8" "$HOME/.cache" 2>&1 | sed 's/^/DIAG /'
           python -m pytest -q -rA -p no:cacheprovider \
             orrery-zero/eval/multilang/test_managed_runtime_infra.py \
             orrery-zero/eval/multilang/test_multilang_eval.py \
@@ -79,20 +76,19 @@ jobs:
             orrery-zero/tooluse/test_security_execution.py || rc=1
           python orrery-zero/ops/check_managed_runtime_samples.py || rc=1
           python orrery-zero/ops/measure_managed_runtime_limits.py || rc=1
-          # mutations: the limit-protection test must fail without the separate uid, and without uid AND Landlock
+          # mutation: if samples ran as the evaluator's own uid (no helper), the limit-protection test must fail
           cp orrery/_posix_exec_limits.py "$RUNNER_TEMP/bootstrap.bak"
-          sed -i 's/        run_as = (int(uid_s), int(gid_s))/        run_as = None/' orrery/_posix_exec_limits.py
-          if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k sample_cannot_write; then
-            echo "MUTATION SURVIVED: same uid (Landlock only)"; rc=1; else echo "MUTATION KILLED: same uid (Landlock only)"; fi
-          sed -i 's/        landlock = True/        landlock = False/' orrery/_posix_exec_limits.py
-          if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k sample_cannot_write; then
-            echo "MUTATION SURVIVED: same uid, no Landlock"; rc=1; else echo "MUTATION KILLED: same uid, no Landlock"; fi
+          sed -i 's/        argv = \[helper, "--"\] + argv/        pass/' orrery/_posix_exec_limits.py
+          if cmp -s orrery/_posix_exec_limits.py "$RUNNER_TEMP/bootstrap.bak"; then echo "MUTATION NOT APPLIED"; rc=1; fi
+          if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "sample_cannot_write_its_limits or empty_capability"; then
+            echo "MUTATION SURVIVED: same uid"; rc=1; else echo "MUTATION KILLED: same uid"; fi
           cp "$RUNNER_TEMP/bootstrap.bak" orrery/_posix_exec_limits.py
           exit $rc
           EOS
-          sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" -p Delegate=yes \
-            -p AmbientCapabilities="CAP_SETUID CAP_SETGID" -p CapabilityBoundingSet="CAP_SETUID CAP_SETGID" \
+          sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" -p Delegate=yes -p CapabilityBoundingSet="CAP_SETUID CAP_SETGID" \
             --pipe --wait --collect --quiet \
             --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=DOTNET_ROOT="$DOTNET_ROOT" --setenv=HOME="$HOME" \
-            --setenv=PYTHONUTF8=1 --setenv=CUDA_VISIBLE_DEVICES=-1 \
-            --setenv=ORRERY_SAMPLE_UID="$(id -u orrerysample)" --setenv=ORRERY_SAMPLE_GID="$(id -g)" bash "$RUNNER_TEMP/in_unit.sh"
+            --setenv=RUNNER_TEMP="$RUNNER_TEMP" --setenv=PYTHONUTF8=1 --setenv=PYTHONNOUSERSITE=1 --setenv=CUDA_VISIBLE_DEVICES=-1 \
+            --setenv=ORRERY_SAMPLE_UID="$SUID" --setenv=ORRERY_SAMPLE_GID="$SGID" \
+            --setenv=ORRERY_SAMPLE_EXEC=/usr/local/libexec/orrery/sample-exec --setenv=ORRERY_SAMPLE_SCRATCH=/var/lib/orrery-scratch \
+            bash "$RUNNER_TEMP/in_unit.sh"
