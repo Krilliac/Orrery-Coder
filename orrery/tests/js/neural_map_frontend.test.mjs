@@ -3103,7 +3103,12 @@ test('top bar markup, styles and wiring: nothing clips, nothing polls, nothing d
   assert.deepEqual([...bar.matchAll(/<div class="metric-pill" data-prio="(\d)"><span class="m-label"[^>]*>[^<]*<\/span><span class="m-val[^"]*" id="([^"]+)">/g)].map((x) => `${x[2]}:${x[1]}`),
     ['m-tokens:3', 'm-speed:1', 'm-loss:2', 'm-diloco:4', 'm-gpu:5']);
   assert.match(bar, /<button class="btn" id="btn-stats" aria-expanded="false" aria-controls="stat-pop" aria-label="[^"]+">▾<\/button>\s*<\/div>\s*<div class="stat-pop" id="stat-pop" role="group" aria-label="[^"]+" hidden><div class="stat-pop-box" id="stat-pop-box"><\/div><\/div>/);
-  assert.match(bar, /<div class="brand-title">ORRERY 1B<span class="brand-tail"> · NEURAL CATHEDRAL<\/span><\/div>/);
+  assert.match(bar, /<div class="brand-title">Neural<span class="brand-tail"> Cathedral<\/span><\/div>/);
+  assert.match(bar, /<svg class="nc-logo"[^>]+aria-hidden="true">/);
+  assert.match(bar, /<nav id="nc-modes" aria-label="Viewer modes">/);
+  assert.match(bar, /id="nc-explore" aria-current="page"/);
+  assert.match(bar, /id="nc-compare" aria-expanded="false" title="[^"]+" disabled/);
+  assert.match(bar, /id="btn-arch" aria-label="Orrery 1B architecture"/);
   // every state has its rule, and each hidden thing has somewhere to go
   for (const rule of [
     /#topbar\.fit-tight #arch-sub \{ display: none; \}/, /#topbar\.fit-more #btn-more \{ display: inline-flex; \}/,
@@ -4126,4 +4131,14 @@ test('pickFloatSpot: a label whose home is out of view is not pulled in on top o
   const wall = [{ x0: -1, y0: -1, x1: 1, y1: 1 }];
   const inView = P.pickFloatSpot({ x: 0, y: 0 }, w, h, wall, 1, bounds, 0, 0.005, 0.005, out);
   assert.equal(inView, 0);
+});
+
+test('A positive rolling share cannot conceal a current solo sync or override a missing counter', () => {
+  const data = { ...LOCAL, global_tokens_committed: 700, recent_syncs: [
+    { version: 254, global_tokens_seen: 700, main_tokens: 10, remote_tokens: 0 },
+  ] };
+  assert.equal(P.hudStrings(data).a.text, 'v254 · Main only');
+  for (const changes of [{version:253}, {global_tokens_seen:600}, {remote_tokens:null}, {remote_tokens:5}]) {
+    assert.doesNotMatch(P.hudStrings({...data, recent_syncs:[{...data.recent_syncs[0],...changes}]}).a.text, /Main only/);
+  }
 });

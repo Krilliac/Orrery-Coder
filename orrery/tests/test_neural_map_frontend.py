@@ -389,7 +389,7 @@ def test_brain_model_panel_markup_and_wiring() -> None:
     html = _html().replace("\r\n", "\n")
     module = _module(html)
     # the button, and a dialog a screen reader announces with its honesty line
-    assert re.search(r'<button class="btn" id="btn-brain" title="[^"]+" aria-expanded="false" aria-controls="brain-overlay">🧠 Brain ↔ Model</button>', html)
+    assert re.search(r'<button class="btn b-split" id="btn-brain" aria-label="Brain and model comparison" title="[^"]+" aria-expanded="false" aria-controls="brain-overlay"><svg [^>]+aria-hidden="true">.*?</svg><span class="b-lbl">Brain ↔ Model</span></button>', html)
     assert ('<section id="brain-overlay" class="glass hud-el" role="dialog" aria-modal="true" aria-labelledby="brain-title" '
             'aria-describedby="brain-lede" tabindex="-1">') in html
     panel = html[html.index('<section id="brain-overlay"'):]
