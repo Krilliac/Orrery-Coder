@@ -105,6 +105,11 @@ jobs:
         shell: bash
         run: python -m pytest -q -m "fast and not load_sensitive" ${{ matrix.args }}
 
+      - name: Check bounded viewer reads with small CPU fixtures
+        if: matrix.shard == 'orrery-tests'
+        shell: bash
+        run: python -m pytest -q orrery/tests/test_neural_map_checkpoint_io.py
+
   viewers:
     name: viewer tests (node --test)
     runs-on: ubuntu-latest

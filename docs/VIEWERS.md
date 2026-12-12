@@ -294,7 +294,14 @@ python orrery-zero/ops/neural_map/extractor.py --run-dir "$ORRERY_RUN_DIR" [--to
 ```
 
 The extractor runs on the CPU (4 threads). `CheckpointReader` (`extractor.py`) reads unfused HF
-safetensors and fused live `.pt` states (memory-mapped, `weights_only`). Sources (`discover_sources`): live states `pt_step_*`, milestone exports `export_*`, and cloud checkpoints pulled
+safetensors and fused live `.pt` states. On Windows, `checkpoint_io.open_state` uses
+[PyTorch metadata inspection](https://docs.pytorch.org/docs/stable/notes/serialization.html#layout-control)
+with `weights_only=True` and reads requested tensors into owned CPU buffers. This avoids the
+[Windows commit charge for a full copy-on-write view](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile)
+of each state during comparisons. Unsupported storage layouts raise an error. Other systems retain
+the memory-mapped loader with `weights_only=True`.
+
+Sources (`discover_sources`) include live states `pt_step_*`, milestone exports `export_*`, and cloud checkpoints pulled
 by the Command Center `hf_step_*`. Snapshots are archived, so they survive checkpoint rotation. They live
 under `$ORRERY_RUN_DIR/neural_map/snapshots/` and are never committed. As of 2026-12-10 the run has 29
 snapshots. The latest, `hf_step_0013426`, is labelled 2,457,731,072 tokens ("2.458B" in the page), but its
@@ -969,8 +976,8 @@ snapshot's own run log; only an export may borrow the other run's record, the pa
 from, and a borrowed multiplier is never multiplied by a base LR. A cloud snapshot without its own state shows
 "peak LR and scheduled multiplier: not recorded for this snapshot", with another relay state's config on a
 separate hint line. A `--train-state` file that does not exist is skipped with a log line, with or without an
-`ID=` prefix. A training state is opened with
-`mmap=True, weights_only=True`, reduced one tensor at a time, and two states are never open together. A
+`ID=` prefix. The optimizer overlay uses the same checkpoint reader as the extractor. It reduces
+one tensor at a time and closes the state before opening the next. A
 state without an `ID=` prefix is matched to snapshots by step, or for a cloud state by hand-off tokens +
 `tokens_seen`; before it is used its norm gains and value lambdas are compared with the snapshot's
 (`state_consistency`), and a state that does not match is reported as `state_mismatch`, not shown.
