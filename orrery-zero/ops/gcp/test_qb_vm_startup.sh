@@ -35,8 +35,19 @@ drop_rules() {
         "$ipt" -S OUTPUT 2>/dev/null | grep qb-isolation | sed 's/^-A/-D/' | while read -r r; do eval "$ipt $r" || true; done || true
     done
 }
+stop_units() {  # the run units, the per-label sample launchers (Restart=on-failure) and any sample units still alive
+    local unit
+    for unit in $(systemctl list-units --plain --no-legend --all 'qb-*.service' 'orrery-launcher-*.service' 'orrery-sample-*.service' 2>/dev/null | awk '{print $1}'); do
+        systemctl stop "$unit" 2>/dev/null || true
+        systemctl kill -s KILL "$unit" 2>/dev/null || true
+        systemctl reset-failed "$unit" 2>/dev/null || true
+    done
+    rm -rf /run/orrery-sample /usr/local/libexec/orrery
+    return 0
+}
 drop_users() {
-    for u in $TEST_USERS; do
+    # the label users and the sample users the script creates for them (<label user>s)
+    for u in $TEST_USERS $(for x in $TEST_USERS; do echo "${x}s"; done); do
         pkill -KILL -u "$u" 2>/dev/null || true
         id "$u" >/dev/null 2>&1 && { userdel "$u" >/dev/null 2>&1 || true; }
         getent group "$u" >/dev/null 2>&1 && { groupdel "$u" >/dev/null 2>&1 || true; }
@@ -53,10 +64,7 @@ cleanup() {
     set +e
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null || true
     if [ "$(id -u)" = 0 ]; then
-        for unit in $(systemctl list-units --plain --no-legend --all 'qb-*.service' 2>/dev/null | awk '{print $1}'); do
-            systemctl kill -s KILL "$unit" 2>/dev/null || true; systemctl stop "$unit" 2>/dev/null || true
-            systemctl reset-failed "$unit" 2>/dev/null || true
-        done
+        stop_units
         drop_rules
         drop_users
         drop_mounts
@@ -167,12 +175,12 @@ run_vm() {  # run_vm <QB_RUN_AS value>
 }
 reset() {
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null || true
-    if [ "$(id -u)" = 0 ]; then drop_mounts; fi
+    if [ "$(id -u)" = 0 ]; then stop_units; drop_mounts; fi
     rm -rf "$T/out" "$T/work" "$T/secrets" "$T/starts.log" "$T/deletes.log" "$T/delete_status" "$T/md" "$T/booted" "$T/leak.txt" "$T"/ci-*
     echo 0 > "$T/io_uring_disabled"
     # the stand-in metadata server is root-only, like the real one (the scans would rightly flag a readable copy)
     mkdir -p "$T/out" "$T/ci-run" "$T/ci-lib" "$MD"; chmod 755 "$T/ci-run" "$T/ci-lib"; chmod 700 "$T/md"
-    if [ "$(id -u)" = 0 ]; then drop_rules; drop_users; fi
+    if [ "$(id -u)" = 0 ]; then stop_units; drop_rules; drop_users; fi
     start_srv; make_meta
     # what cloud-init leaves on a GCE VM: the attributes, signed URLs included, in a world-readable file
     cp "$MD/qb-put-urls" "$T/ci-run/instance-data.json"; chmod 644 "$T/ci-run/instance-data.json"

@@ -506,6 +506,11 @@ _CSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
     <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CS0168;CS0219;CS8981;CS1998;CS0162;CS0105</NoWarn>
+    <!-- no restore may ever reach for the network (samples have none): NuGet's vulnerability audit does, and fails the restore on
+         the Ubuntu source-built SDK (qb1212b); an explicit empty local source covers any other lookup on any SDK version -->
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources>$(MSBuildThisFileDirectory)nuget-empty</RestoreSources>
+    <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
   </PropertyGroup>
 </Project>
 """
@@ -617,7 +622,7 @@ def _dotnet_env(tmp_dir: Optional[str]) -> dict:
 
 
 _EMPTY_PROJECT = "<Project />\n"
-_TEMPLATE_OWN_NAMES = frozenset({"app.csproj", "Program.cs", "obj", "bin", "Directory.Build.props",
+_TEMPLATE_OWN_NAMES = frozenset({"app.csproj", "Program.cs", "obj", "bin", "nuget-empty", "Directory.Build.props",
                                  "Directory.Build.targets"})
 
 
@@ -646,6 +651,7 @@ def prepare_template_dir(d: Path, tfm: str) -> None:
         shutil.rmtree(d / sub, ignore_errors=True)
     (d / "app.csproj").write_text(_CSPROJ.format(tfm=tfm), encoding="utf-8")
     (d / "Program.cs").write_text("class P { static void Main() {} }\n", encoding="utf-8")
+    (d / "nuget-empty").mkdir(exist_ok=True)  # the empty local restore source named by the csproj
     (d / "Directory.Build.props").write_text(_EMPTY_PROJECT, encoding="utf-8")
     (d / "Directory.Build.targets").write_text(_EMPTY_PROJECT, encoding="utf-8")
 

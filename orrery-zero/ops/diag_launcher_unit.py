@@ -74,6 +74,7 @@ def restore_variant(label, extra_args, csproj=None, show=False):
     launch = os.path.join(root, "d" + secrets.token_hex(5)); os.makedirs(launch, mode=0o711)
     work = os.path.join(launch, "work"); os.mkdir(work, 0o700); os.chown(work, pw.pw_uid, pw.pw_gid)
     open(os.path.join(work, "app.csproj"), "w").write(csproj or TEMPLATE_CSPROJ); os.chown(os.path.join(work, "app.csproj"), pw.pw_uid, pw.pw_gid)
+    os.mkdir(os.path.join(work, "nuget-empty"), 0o755); os.chown(os.path.join(work, "nuget-empty"), pw.pw_uid, pw.pw_gid)
     props = L.fixed_properties(types.SimpleNamespace(sample_user=user, cpu_quota="100%", inaccessible=[]), work, 120)
     env = {**BASE, "TMPDIR": work, "HOME": work, "DOTNET_CLI_HOME": work, "XDG_RUNTIME_DIR": "/tmp"}
     full = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", f"--unit=orrery-diag-{secrets.token_hex(4)}", *props,
@@ -91,7 +92,10 @@ def restore_variant(label, extra_args, csproj=None, show=False):
     return r.returncode == 0
 
 
-restore_variant("template csproj, plain", [])
+TEMPLATE_OK = restore_variant("shipped template csproj (executors._CSPROJ), plain", [])
+print("DIAG shipped template restore in the unit:", "PASS" if TEMPLATE_OK else "FAIL", flush=True)
+if not TEMPLATE_OK:
+    EXIT = 1
 restore_variant("template csproj, -v:detailed", ["-v:detailed"], show=True)
 restore_variant("tiny csproj, -v:detailed", ["-v:detailed"], csproj=CSPROJ, show=True)
 restore_variant("--source emptyfeed", ["--source", EMPTY_FEED])
