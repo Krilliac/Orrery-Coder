@@ -71,17 +71,25 @@ jobs:
           start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
           ls -l "$SOCK"; id; grep -E "^Cap" /proc/self/status
           export ORRERY_CI_RAW_DIAG=1
-          # evidence for the XFSZ crashes: dotnet restore as the sample user under varied limits (64M FSIZE, unlimited, W^X off)
+          # evidence: dotnet restore as the sample user in a unit like the launcher's (64M FSIZE, no network, own HOME), with and
+          # without SIGXFSZ ignored (the evaluator's Python ignores it; a bare unit does not, and dumps core)
           D=/var/lib/orrery-diag; sudo install -d -m 777 $D
           printf '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>' > $D/app.csproj
           sudo chmod -R a+rwX $D
-          for variant in "LimitFSIZE=64M" "LimitFSIZE=infinity" "LimitFSIZE=64M;DOTNET_EnableWriteXorExecute=0" "LimitFSIZE=4G"; do
-            fs="${variant%%;*}"; envs=""; [ "$variant" != "$fs" ] && envs="--setenv=${variant#*;}"
+          for variant in plain ignore-xfsz ignore-xfsz-w^x-off; do
+            pre=""; envs=""
+            [ "$variant" != plain ] && pre="/usr/bin/env --ignore-signal=XFSZ"
+            [ "$variant" = ignore-xfsz-w^x-off ] && envs="--setenv=DOTNET_EnableWriteXorExecute=0"
             echo "DIAG variant $variant"
-            sudo systemd-run --quiet --wait --pipe --collect -p User=orrerysample -p "$fs" -p MemoryMax=2G -p LimitAS=12G -p NoNewPrivileges=yes \
-              -p SystemCallFilter=@system-service -p ReadWritePaths=$D -p WorkingDirectory=$D $envs \
-              --setenv=HOME=$D --setenv=DOTNET_CLI_TELEMETRY_OPTOUT=1 --setenv=DOTNET_GCHeapHardLimit=0x40000000 --setenv=DOTNET_gcConcurrent=0 \
-              /opt/orrery-dotnet8/dotnet restore app.csproj -nologo 2>&1 | tail -3 | sed 's/^/DIAG   /'; echo "DIAG   exit=${PIPESTATUS[0]}"
+            sudo rm -rf $D/obj
+            sudo systemd-run --quiet --wait --pipe --collect -p User=orrerysample -p LimitFSIZE=64M -p MemoryMax=2G -p LimitAS=12G \
+              -p PrivateNetwork=yes -p NoNewPrivileges=yes -p SystemCallFilter=@system-service -p ReadWritePaths=$D -p WorkingDirectory=$D $envs \
+              --setenv=HOME=$D --setenv=DOTNET_CLI_HOME=$D --setenv=DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 --setenv=DOTNET_NOLOGO=1 \
+              --setenv=DOTNET_CLI_TELEMETRY_OPTOUT=1 --setenv=DOTNET_GENERATE_ASPNET_CERTIFICATE=false \
+              --setenv=DOTNET_GCHeapHardLimit=0x40000000 --setenv=DOTNET_gcConcurrent=0 \
+              $pre /opt/orrery-dotnet8/dotnet restore app.csproj -nologo > $RUNNER_TEMP/diag.out 2>&1; echo "DIAG   exit=$?"
+            grep -E "Exception|error|Restored|Unhandled" $RUNNER_TEMP/diag.out | head -4 | cut -c1-240 | sed 's/^/DIAG   /'
+            ls -la $D/obj 2>&1 | head -4 | sed 's/^/DIAG   /'
           done
           rc=0
           # root-only tests: the launcher's chown/copy paths against a mock root-owned tree (TOCTOU, symlink swaps, mutation check)

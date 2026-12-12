@@ -74,7 +74,7 @@ def fixed_properties(args, work: str, tmp: str, timeout: float) -> list:
         "RestrictSUIDSGID": "yes", "RestrictAddressFamilies": "AF_UNIX",
         "SystemCallArchitectures": "native", "SystemCallFilter": "@system-service", "SystemCallErrorNumber": "EPERM",
         "ReadWritePaths": f"{work} {tmp}", "WorkingDirectory": work, "UMask": "0077",
-        "RuntimeMaxSec": str(int(timeout) + 1), "LimitCPU": "120", "LimitFSIZE": "4G",
+        "RuntimeMaxSec": str(int(timeout) + 1), "LimitCPU": "120", "LimitFSIZE": "64M",
         "LimitAS": str(12 << 30), "LimitDATA": str(2 << 30), "LimitCORE": "0",
         "KillMode": "control-group", "TimeoutStopSec": "10",
     }
@@ -277,9 +277,15 @@ def handle(conn: socket.socket, args, sem: threading.Semaphore, parents: dict) -
                 work = stage_in(src_fd, launch, sample.pw_uid, sample.pw_gid)
                 tmp = os.path.join(launch, "tmp")
                 sub = lambda text: text.replace(src, work)
+                # Python ignores SIGXFSZ at start-up and the evaluator's children inherit that, so a write past LimitFSIZE (e.g.
+                # .NET's W^X memfd ftruncate) just fails with EFBIG and the runtime falls back.  A systemd unit starts with
+                # the default disposition, which dumps core with SIGXFSZ (CI run 48923430286): ignore it the same way.
+                defaults = {"HOME": tmp, "DOTNET_CLI_HOME": tmp, "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1",
+                            "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false"}
+                merged = {**defaults, **{k: sub(v) for k, v in env.items()}}
                 cmd = ["systemd-run", "--quiet", "--wait", "--pipe", f"--unit={unit}",
-                       *fixed_properties(args, work, tmp, timeout), *[f"--setenv={k}={sub(v)}" for k, v in env.items()],
-                       "--", *[sub(a) for a in argv]]
+                       *fixed_properties(args, work, tmp, timeout), *[f"--setenv={k}={v}" for k, v in merged.items()],
+                       "--", "/usr/bin/env", "--ignore-signal=XFSZ", *[sub(a) for a in argv]]
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 rings = (Ring(proc.stdout, tail), Ring(proc.stderr, tail))
                 for r in rings:

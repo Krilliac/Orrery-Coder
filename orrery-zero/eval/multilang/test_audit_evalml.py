@@ -530,6 +530,7 @@ def test_persistent_restore_failure_is_retried_after_the_cooldown(monkeypatch, c
 
 
 def test_restore_stderr_is_redacted_before_it_is_cut(monkeypatch, cs_state):
+    monkeypatch.delenv("ORRERY_CI_RAW_DIAG", raising=False)  # CI sets it to see raw diagnostics; this test is about redaction
     """Review: the 300-character tail of a failed restore must not start inside a local path (it would keep the user
     name cut to 'athanq/...', past what the detector sees): the whole stderr is redacted first."""
     sep = chr(92)
