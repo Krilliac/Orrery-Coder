@@ -33,6 +33,20 @@
 # must be exactly out, home, /tmp, /var/tmp, /dev/shm, /dev/mqueue), and a scan of the readable files for a signed-URL
 # signature (as runuser and inside the unit). The metadata server must list no service account. Any failed or inconclusive
 # check ends the run with FAILED. Defence in depth: iptables/ip6tables owner rules per uid and /proc hidepid=invisible.
+# Managed runtimes (dotnet, pwsh): they need far more address space than the 2 GiB RLIMIT_AS, so the run units never start
+# them.  Per label a root service (orrery_sample_launcher.py, installed root-owned under /usr/local/libexec/orrery) listens on a
+# unix socket that only that label's evaluator uid can open (bound into the run unit as /run/orrery-sample.sock; SO_PEERCRED is
+# checked again) and starts every managed-runtime launch as its own transient unit of the SYSTEM manager, as the label's
+# sample user "<label user>s" (own uid and group, owns nothing): MemoryMax 2 GiB incl. shared memory, swap 0, TasksMax, LimitAS,
+# no network, read-only system, own /dev/shm (2 GiB tmpfs), /run and /tmp (512M 1777 tmpfs, charged to the unit's memory bound; .NET named mutexes need it), RemoveIPC, seccomp @system-service, no capabilities,
+# NoNewPrivileges; only the launch's own directory is writable.  The unit's
+# cgroup and limits belong to root, so the sample cannot touch them.  The launcher never chowns or walks by path anything the
+# evaluator controls: it makes the launch directory itself (<label>/launch/<random>, root 0711, sample-owned work), copies
+# the evaluator's request directory in and the results back with fd-relative, no-follow copies, and removes it; one launch at a
+# time per label (one sample uid).  The run units themselves keep NoNewPrivileges, an empty
+# capability set and no setuid/file-capability helper; the evaluator's home, tmp and var/tmp stay 0700.  The evaluator's request
+# directories live under <label>/scratch/<phase> (0700, label-owned).
+# Without the launcher nothing managed runs and the suite is invalid (infra_error).
 # Run once: a second boot uploads FAILED if it can, cancels the remaining sessions and powers off; it never rebuilds users
 # or directories.
 # No URL is ever put in an argument vector: curl gets it on stdin (-K -), JSON travels in environment variables, the
@@ -283,6 +297,8 @@ outdir() { echo "$LBL/$2/out/$1/$2"; }    # outdir <phase> <label>: the archive 
 homedir() { echo "$LBL/$2/home/$1"; }     # homedir <phase> <label>: a fresh home per phase
 tmpdir() { echo "$LBL/$2/tmp/$1"; }       # tmpdir <phase> <label>: the phase's /tmp (bound there in the unit)
 vartmpdir() { echo "$LBL/$2/vartmp/$1"; } # vartmpdir <phase> <label>: the phase's /var/tmp
+scratchdir() { echo "$LBL/$2/scratch/$1"; } # scratchdir <phase> <label>: parent of the per-launch sample directories (0710)
+SAMPLE_SOCK_DIR=/run/orrery-sample
 PROBE_PY="$WORK/qb_probe.py"
 mkdir -p "$LBL"; chmod 755 "$LBL"
 
@@ -292,11 +308,20 @@ if [ -n "$PREFIX" ]; then
         || fail "isolation: systemd-run is not usable"
     # io_uring off for the whole VM (the units also deny its syscalls)
     { echo 2 > "$IO_URING_SYSCTL" && [ "$(cat "$IO_URING_SYSCTL")" = 2 ]; } || fail "isolation: cannot set kernel.io_uring_disabled=2"
+    # a sample must not be able to plant hard links or symlinks that a more privileged process follows
+    for k in protected_hardlinks protected_symlinks; do
+        { echo 1 > "/proc/sys/fs/$k" && [ "$(cat "/proc/sys/fs/$k")" = 1 ]; } || fail "isolation: cannot set fs.$k=1"
+    done
     for c in $CKPTS; do
         u="${USER_OF[$c]}"
         # a user that already exists means this is not the fresh first boot this script was written for
         if id "$u" >/dev/null 2>&1; then fail "isolation: user $u already exists"; fi
         useradd -M -d "$(homedir "$MODE" "$c")" -s /usr/sbin/nologin -U "$u" || fail "useradd $u"
+        # the label's sample identity: model-generated dotnet / pwsh programs run as ${u}s (own uid and group, owns nothing),
+        # started by the root launcher below, never by the evaluator
+        id "${u}s" >/dev/null 2>&1 && fail "isolation: user ${u}s already exists"
+        useradd -M -d /nonexistent -s /usr/sbin/nologin -U "${u}s" || fail "useradd ${u}s"
+        echo "${u}s" >> /etc/cron.deny; echo "${u}s" >> /etc/at.deny
         for f in /etc/cron.deny /etc/at.deny; do echo "$u" >> "$f"; chmod 644 "$f"; done  # no jobs outside the units
     done
     # one fixed-size ext4 per label (nosuid,nodev): its out, homes and temp directories cannot fill the VM's disk
@@ -363,8 +388,33 @@ for c in $CKPTS; do
         case "$p" in full) case " $FULL_CKPTS " in *" $c "*) ;; *) continue ;; esac ;; esac
         install -d -m 755 "$LBL/$c/out/$p"; mkuser "$(outdir "$p" "$c")" "$c"; mkuser "$(homedir "$p" "$c")" "$c"
         mkuser "$(tmpdir "$p" "$c")" "$c"; mkuser "$(vartmpdir "$p" "$c")" "$c"
+        install -d -m 755 "$LBL/$c/scratch"; mkuser "$(scratchdir "$p" "$c")" "$c"
     done
 done
+
+# the sample launchers: one root service per label (see the header comment); installed root-owned, never run from a directory
+# any label can write
+if [ -n "$PREFIX" ]; then
+    install -d -o root -g root -m 755 /usr/local/libexec/orrery "$SAMPLE_SOCK_DIR"
+    [ -f "$REPO/orrery-zero/ops/gcp/orrery_sample_launcher.py" ] || fail "the sample launcher is missing from the bundle"
+    install -o root -g root -m 644 "$REPO/orrery-zero/ops/gcp/orrery_sample_launcher.py" /usr/local/libexec/orrery/orrery_sample_launcher.py
+    for c in $CKPTS; do
+        u="${USER_OF[$c]}"; parents=()
+        for p in $PHASES; do
+            case "$p" in full) case " $FULL_CKPTS " in *" $c "*) ;; *) continue ;; esac ;; esac
+            parents+=(--scratch-parent "$(scratchdir "$p" "$c")")
+        done
+        systemd-run --quiet --collect --unit="orrery-launcher-$u" -p Restart=on-failure -p MemoryMax=512M -p TasksMax=64 \
+            /usr/bin/python3 -I /usr/local/libexec/orrery/orrery_sample_launcher.py --label "$u" \
+            --socket "$SAMPLE_SOCK_DIR/$u.sock" --eval-uid "$(id -u "$u")" --eval-gid "$(id -g "$u")" --sample-user "${u}s" \
+            --launch-root "$LBL/$c/launch" --cpu-quota "$(( $(nproc) * 100 / 2 ))%" \
+            --inaccessible /var/lib/cloud --inaccessible /var/log --inaccessible "$SECRETS" --inaccessible "$WORK/up" \
+            --inaccessible "$WORK/logs" --inaccessible "$WORK/parts" --inaccessible "$WORK/img" --inaccessible "$VMLOG" --inaccessible "$BOOT_MARKER" \
+            "${parents[@]}" --parallel 1 || fail "starting the sample launcher for $u"
+        for i in $(seq 1 50); do [ -S "$SAMPLE_SOCK_DIR/$u.sock" ] && break; sleep 0.2; done
+        [ -S "$SAMPLE_SOCK_DIR/$u.sock" ] || fail "the sample launcher for $u did not come up"
+    done
+fi
 
 # the sandbox: one transient unit per (phase, label); the properties are the isolation, the probes below test them
 MEM_KB="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
@@ -373,21 +423,26 @@ SANDBOX_PROPS=(
     -p PrivateNetwork=yes -p PrivateDevices=yes -p PrivateIPC=yes -p ProtectProc=invisible
     -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes
     -p "TemporaryFileSystem=/run /dev/shm:rw,nosuid,nodev,mode=1777,size=1G"
-    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
+    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
     -p ProtectClock=yes -p ProtectHostname=yes -p RestrictNamespaces=yes -p LockPersonality=yes -p RestrictRealtime=yes
     -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native -p SystemCallFilter=@system-service
     -p "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register"
     -p SystemCallErrorNumber=EPERM -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
     -p CapabilityBoundingSet= -p AmbientCapabilities= -p UMask=0077 -p KillMode=control-group -p TimeoutStopSec=10
     -p TasksMax=4096
+    -p ProtectControlGroups=yes
     -p "InaccessiblePaths=-/var/lib/cloud -/var/log -$SECRETS -$WORK/up -$WORK/logs -$WORK/parts -$WORK/img -$VMLOG -$BOOT_MARKER"
 )
 sandbox() {  # sandbox <unit> <phase> <label> <par> -- <command...>: as the label's user; stdio is the caller's
     local unit="$1" phase="$2" label="$3" par="$4"; shift 5
-    local u="${USER_OF[$label]}" out home
+    local u="${USER_OF[$label]}" out home extra=()
     out="$(outdir "$phase" "$label")"; home="$(homedir "$phase" "$label")"
-    systemd-run --wait --pipe --collect --quiet --unit="$unit" -p User="$u" -p Group="$u" "${SANDBOX_PROPS[@]}" \
-        -p "BindPaths=$(tmpdir "$phase" "$label"):/tmp $(vartmpdir "$phase" "$label"):/var/tmp" -p "ReadWritePaths=$out $home" \
+    case "$unit" in
+        # only the run units get the label's launcher socket (the probes must see no socket at all)
+        qb-quick-*|qb-full-*) extra=(-p "BindPaths=$SAMPLE_SOCK_DIR/$u.sock:/run/orrery-sample.sock") ;;
+    esac
+    systemd-run --wait --pipe --collect --quiet --unit="$unit" -p User="$u" -p Group="$u" "${SANDBOX_PROPS[@]}" "${extra[@]}" \
+        -p "BindPaths=$(tmpdir "$phase" "$label"):/tmp $(vartmpdir "$phase" "$label"):/var/tmp" -p "ReadWritePaths=$out $home $(scratchdir "$phase" "$label")" \
         -p "NoExecPaths=$out" -p "MemoryMax=$(( MEM_KB * 85 / 100 / par ))K" -p "CPUQuota=$(( NCPU * 100 / par ))%" \
         -p "WorkingDirectory=$REPO" \
         -- /usr/bin/env -i PATH="$SAFE_PATH" LANG=C.UTF-8 TMPDIR=/tmp HOME="$home" "$@"
@@ -397,8 +452,8 @@ stop_unit() {  # stop_unit <unit> <label>: kill the unit's cgroup and verify tha
     local unit="$1" u="${USER_OF[$2]}" k
     systemctl kill -s KILL "$unit" >/dev/null 2>&1; systemctl stop "$unit" >/dev/null 2>&1
     for k in $(seq 1 40); do
-        if ! systemctl is-active -q "$unit" 2>/dev/null && ! pgrep -u "$u" >/dev/null 2>&1; then return 0; fi
-        systemctl kill -s KILL "$unit" >/dev/null 2>&1; pkill -KILL -u "$u" 2>/dev/null; sleep 0.5
+        if ! systemctl is-active -q "$unit" 2>/dev/null && ! pgrep -u "$u" >/dev/null 2>&1 && ! pgrep -u "${u}s" >/dev/null 2>&1; then return 0; fi
+        systemctl kill -s KILL "$unit" >/dev/null 2>&1; pkill -KILL -u "$u" 2>/dev/null; pkill -KILL -u "${u}s" 2>/dev/null; sleep 0.5
     done
     log "unit $unit / user $u still has processes"; return 1
 }
@@ -422,7 +477,7 @@ fetch_out() {  # fetch_out <dest> <label> <command...>: the label's user produce
     local dest="$1" label="$2"; shift 2
     read_as_label "$label" "$@" | head -c $(( MAX_OBJ + 1 )) > "$dest"
     local rcs=("${PIPESTATUS[@]}") size
-    if [ -n "$PREFIX" ]; then pkill -KILL -u "${USER_OF[$label]}" 2>/dev/null; fi
+    if [ -n "$PREFIX" ]; then pkill -KILL -u "${USER_OF[$label]}" 2>/dev/null; pkill -KILL -u "${USER_OF[$label]}s" 2>/dev/null; fi
     size="$(stat -c %s "$dest")"
     if [ "$size" -gt "$MAX_OBJ" ]; then
         log "$(basename "$dest"): more than the cap of $MAX_OBJ bytes, not uploaded"; rm -f "$dest"; return 1
@@ -461,13 +516,13 @@ if [ -n "$PREFIX" ]; then
             <<< "$SIG" > "$WORK/probe.sandbox.$c.json" 2>>"$VMLOG" || fail "isolation: the sandbox probe for $c did not run"
         stop_unit "qb-probe-$c.service" "$c" || fail "isolation: probe unit for $c would not stop"
         python3 "$PROBE_PY" judge "$WORK/probe.root.json" "$WORK/probe.runuser.$c.json" "$WORK/probe.sandbox.$c.json" \
-            --canary "$SECRETS/canary" --expect-rw "$(outdir "$MODE" "$c")" "$(homedir "$MODE" "$c")" \
+            --canary "$SECRETS/canary" --expect-rw "$(outdir "$MODE" "$c")" "$(homedir "$MODE" "$c")" "$(scratchdir "$MODE" "$c")" \
             /tmp /var/tmp /dev/shm /dev/mqueue 2>&1 | clean >> "$VMLOG"
         [ "${PIPESTATUS[0]}" -eq 0 ] || fail "isolation: probes for $c failed (see vm.log)"
         # the probe wrote into the label's directories: start the real run from empty ones
         # (as the label's user: root never walks a directory that user controls)
         for p in $PHASES; do read_as_label "$c" find "$(outdir "$p" "$c")" "$(homedir "$p" "$c")" "$(tmpdir "$p" "$c")" \
-            "$(vartmpdir "$p" "$c")" -mindepth 1 -delete 2>/dev/null; done
+            "$(vartmpdir "$p" "$c")" "$(scratchdir "$p" "$c")" -mindepth 1 -delete 2>/dev/null; done
         pkill -KILL -u "$u" 2>/dev/null
     done
     rm -f "$SECRETS/canary"
@@ -537,6 +592,7 @@ run_phase() {  # run_phase <mode> <labels...>
                     "$BUNDLE" "$out" "--$mode" "${EXTRA_ARGS[@]}" > "$WORK/logs/$mode.$label.log" 2>&1 &
             else
                 as_user "$unit" "$mode" "$label" "$par" ORRERY_QB_DISPOSABLE_VM=1 QB_VENV="$VENV" QB_ONLY="$label" \
+                    ${PREFIX:+ORRERY_SAMPLE_SOCKET=/run/orrery-sample.sock ORRERY_SAMPLE_SCRATCH="$(scratchdir "$mode" "$label")"} \
                     QB_THREADS="$threads" CUDA_VISIBLE_DEVICES=-1 \
                     ORRERY_MULTILANG_CACHE_DIR="$home/cache/$mode-$label" \
                     QB_EXECUTION_ENVIRONMENT=disposable-gcp-vm \

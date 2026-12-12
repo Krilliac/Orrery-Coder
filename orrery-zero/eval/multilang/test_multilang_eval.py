@@ -25,6 +25,14 @@ def run_fixture_program(*args, **kwargs):
 TC = ex.detect_toolchains()
 
 
+def managed_blocked(lang: str) -> bool:
+    """POSIX dotnet / pwsh only run through the sample launcher; without it the (correct) result is a fail-closed infra_error."""
+    if lang not in ("cs", "ps1") or os.name != "posix":
+        return False
+    from orrery import process_containment as pc
+    return bool(pc.launcher_unavailable_reason())
+
+
 def needs(lang: str):
     return pytest.mark.skipif(not TC[lang].available, reason=f"{lang}: {TC[lang].version}")
 
@@ -109,23 +117,12 @@ GOOD_BAD = {
 }
 
 
-def _dotnet_hosted_under_posix_limits(lang):
-    """cs and ps1 run on .NET, which reserves far more address space than the memory budget the POSIX limits bootstrap
-    (orrery/_posix_exec_limits.py) sets with RLIMIT_AS, so the runtime cannot start (GC heap initialization failed 0x8007000E,
-    pwsh 'Out of memory')."""
-    return lang in ("cs", "ps1") and os.name == "posix"
-
-
-_NET_XFAIL = dict(strict=True, raises=AssertionError,
-                  reason="Known issue: .NET (cs, ps1) cannot start under the RLIMIT_AS memory budget of the POSIX limits bootstrap")
-
-
 @pytest.mark.parametrize("lang", sorted(GOOD_BAD))
 def test_good_and_bad_program(lang, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
-    if _dotnet_hosted_under_posix_limits(lang):
-        request.applymarker(pytest.mark.xfail(**_NET_XFAIL))
+    if managed_blocked(lang):
+        pytest.skip(f"{lang}: needs the sample launcher on POSIX")
     good, bad = GOOD_BAD[lang]
     r = run_fixture_program(lang, good)
     assert (r.passed, r.status) == (True, "pass"), r
@@ -142,8 +139,8 @@ def test_good_and_bad_program(lang, request):
 def test_compile_error(lang, src, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
-    if _dotnet_hosted_under_posix_limits(lang):
-        request.applymarker(pytest.mark.xfail(**_NET_XFAIL))
+    if managed_blocked(lang):
+        pytest.skip(f"{lang}: needs the sample launcher on POSIX")
     r = run_fixture_program(lang, src)
     assert r.status == "compile_error" and not r.passed, r
 
@@ -319,8 +316,8 @@ def test_suite_shape(key):
 def test_suite_canonicals_pass_and_empty_fails(key, lang, request):
     if not TC[lang].available:
         pytest.skip(f"{lang}: {TC[lang].version}")
-    if _dotnet_hosted_under_posix_limits(lang):
-        request.applymarker(pytest.mark.xfail(**_NET_XFAIL))
+    if managed_blocked(lang):
+        pytest.skip(f"{lang}: needs the sample launcher on POSIX")
     rows = rme.load_problems(rme.SUITES[key][1])
     from concurrent.futures import ThreadPoolExecutor
 

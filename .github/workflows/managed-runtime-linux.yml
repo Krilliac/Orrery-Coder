@@ -1,0 +1,182 @@
+name: managed-runtime-linux
+
+# Narrow job: dotnet 8 and PowerShell as root-owned transient systemd units started by the sample launcher
+# (orrery-zero/ops/gcp/orrery_sample_launcher.py), which no Windows job and no job without those runtimes can exercise. Review B3 of fix/csharp-bench-toolchain.
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/csharp-bench-toolchain]
+  pull_request:
+    paths:
+      - orrery/process_containment.py
+      - orrery/_posix_exec_limits.py
+      - orrery-zero/ops/gcp/orrery_sample_launcher.py
+      - orrery-zero/eval/multilang/**
+      - orrery-zero/ops/measure_managed_runtime_limits.py
+      - .github/workflows/managed-runtime-linux.yml
+
+permissions:
+  contents: read
+
+env:
+  CUDA_VISIBLE_DEVICES: "-1"
+  PYTHONUTF8: "1"
+
+jobs:
+  linux-dotnet-pwsh:
+    name: linux-dotnet-pwsh (${{ matrix.leg }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the Microsoft tarball SDK in a private root (what CI always used)
+          - leg: ms-tarball
+            os: ubuntu-latest
+            dotnet_bin: /opt/orrery-dotnet8/dotnet
+          # what the QB VM installs (orrery-zero/ops/quality_baseline_vm.sh cmd_setup): Ubuntu 24.04's source-built apt
+          # dotnet-sdk-8.0 under /usr/lib/dotnet, PowerShell from the Microsoft repository (qb1212b: C# restore failed there)
+          - leg: ubuntu-apt
+            os: ubuntu-24.04
+            dotnet_bin: /usr/bin/dotnet
+    env:
+      DOTNET_BIN: ${{ matrix.dotnet_bin }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Private dotnet install root outside the runner's home (samples run as another user with no access to it)
+        if: matrix.leg == 'ms-tarball'
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" -m 755 /opt/orrery-dotnet8
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: matrix.leg == 'ms-tarball'
+        with:
+          dotnet-version: "8.0.x"
+        env:
+          # A private install root: the runner image also has newer SDKs, and `dotnet` must be the 8.0 one.
+          DOTNET_INSTALL_DIR: /opt/orrery-dotnet8
+      - name: Mirror the QB VM toolchain (Ubuntu archive dotnet-sdk-8.0 + Microsoft powershell, no preinstalled dotnet or pwsh)
+        if: matrix.leg == 'ubuntu-apt'
+        run: |
+          set -eux
+          . /etc/os-release
+          # hide the runner image's own dotnet / pwsh so only what the VM installs is used
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y --purge 'dotnet*' 'aspnetcore*' 'netstandard*' powershell || true
+          sudo rm -f /usr/bin/dotnet /usr/local/bin/dotnet /usr/bin/pwsh /usr/local/bin/pwsh
+          sudo rm -rf /usr/share/dotnet /usr/lib/dotnet /usr/local/share/powershell /opt/microsoft/powershell "$HOME/.dotnet"
+          # the same package set and order as quality_baseline_vm.sh cmd_setup; the Microsoft repo is pinned below the archive for
+          # dotnet packages BEFORE dotnet is installed (the runner image already carries that repo)
+          printf 'Package: dotnet* aspnet* netstandard*\nPin: origin "packages.microsoft.com"\nPin-Priority: -10\n' \
+            | sudo tee /etc/apt/preferences.d/orrery-no-microsoft-dotnet >/dev/null
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip git g++ bash coreutils \
+            util-linux bsdextrautils wget ca-certificates iptables procps curl
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y dotnet-sdk-8.0
+          deb="$(mktemp --suffix=.deb)"
+          wget -q -O "$deb" "https://packages.microsoft.com/config/ubuntu/${VERSION_ID}/packages-microsoft-prod.deb"
+          sudo dpkg -i "$deb"; rm -f "$deb"
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y powershell
+          dpkg -s dotnet-sdk-8.0 | grep -E '^(Package|Version):'
+          readlink -f /usr/bin/dotnet; ls -la /usr/lib/dotnet | head -20
+          test "$(readlink -f /usr/bin/dotnet)" = /usr/lib/dotnet/dotnet
+          ls -ld /usr/lib/dotnet /usr/lib/dotnet/sdk /usr/lib/dotnet/packs /usr/lib/dotnet/library-packs 2>&1 || true
+      - name: Toolchains
+        run: |
+          which dotnet; dotnet --version; dotnet --list-sdks
+          pwsh --version
+          ulimit -a
+      - name: Install test dependencies
+        run: |
+          python -m pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install pytest==9.2.0 numpy==2.5.5 tokenizers==0.23.3 safetensors==0.8.0 transformers==5.24.1
+      - name: Fail closed without a launcher (plain runner)
+        run: python orrery-zero/ops/check_managed_runtime_samples.py --expect-fallback
+      - name: Tests, sample checks and measurements through the root sample launcher (as the QB VM does)
+        run: |
+          # The evaluator (this user) holds no capability and no privileged helper; the launcher is a root service that starts
+          # each managed-runtime sample as its own transient unit as the unprivileged user orrerysample.
+          sudo useradd -M -d /nonexistent -s /usr/sbin/nologin -U orrerysample   # as qb_vm_startup.sh creates the sample users
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 700 /var/lib/orrery-scratch
+          SOCK=/run/orrery-sample-ci.sock; export ORRERY_SAMPLE_SOCKET=$SOCK ORRERY_SAMPLE_SCRATCH=/var/lib/orrery-scratch
+          start_launcher() {   # start_launcher <launcher script>
+            if [ -f "$RUNNER_TEMP/launcher.pid" ]; then sudo kill "$(cat "$RUNNER_TEMP/launcher.pid")" 2>/dev/null || true; fi
+            sudo rm -f "$SOCK"
+            sudo bash -c 'echo $$ > "$1"; shift; exec /usr/bin/python3 -I "$@"' _ "$RUNNER_TEMP/launcher.pid" "$1" \
+              --label ci --socket "$SOCK" --eval-uid "$(id -u)" --eval-gid "$(id -g)" --sample-user orrerysample \
+              --scratch-parent /var/lib/orrery-scratch --launch-root /var/lib/orrery/ci/launch --parallel 1 > "$RUNNER_TEMP/launcher.log" 2>&1 &
+            for i in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.2; done
+            [ -S "$SOCK" ] || { cat "$RUNNER_TEMP/launcher.log"; return 1; }
+          }
+          start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
+          ls -l "$SOCK"; id; grep -E "^Cap" /proc/self/status
+          export ORRERY_CI_RAW_DIAG=1
+          # evidence for the NuGet-Migrations mutex failure: the launcher's own unit, then minus one property at a time, then strace
+          sudo apt-get install -y -qq strace
+          sudo install -d -m 755 /var/lib/orrery-diag
+          sudo /usr/bin/python3 orrery-zero/ops/diag_launcher_unit.py orrerysample "$DOTNET_BIN" /var/lib/orrery-diag
+          # DIAG (print-only): does node's wasm type stripper fail under a 2 GiB RLIMIT_AS, and does --disable-wasm-trap-handler fix it?
+          node --version
+          echo 'const x: number = 1; console.log(x)' > /tmp/x.ts
+          for fl in "" "--disable-wasm-trap-handler"; do
+            o=$(prlimit --as=2147483648 node $fl --experimental-strip-types --no-warnings /tmp/x.ts 2>&1) && r=0 || r=$?   # the step runs under bash -e: a failing run must not end it
+            echo "DIAG node flag='$fl' rc=$r first_line: $(printf '%s\n' "$o" | head -n1)"
+          done
+          rc=0
+          # root-only tests: the launcher's chown/copy paths against a mock root-owned tree (TOCTOU, symlink swaps, mutation check)
+          sudo -E env "PATH=$PATH" python -m pytest -q -rA -p no:cacheprovider \
+            orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "swapping or racer or follows_links" || rc=1
+          python -m pytest -q -rA -p no:cacheprovider -p no:cacheprovider \
+            orrery-zero/eval/multilang/test_managed_runtime_infra.py \
+            orrery-zero/eval/multilang/test_multilang_eval.py \
+            orrery-zero/eval/multilang/test_suites_canonical.py \
+            orrery-zero/eval/multilang/test_audit_evalml.py \
+            orrery-zero/tooluse/test_containment_round2.py \
+            orrery-zero/tooluse/test_security_execution.py || rc=1
+          # the empty-body PowerShell items must fail every time, so a flake cannot hide (CI run 48930270568)
+          for i in $(seq 20); do python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_suites_canonical.py -k "empty_body and powershell" || { rc=1; break; }; done
+          python orrery-zero/ops/check_managed_runtime_samples.py || rc=1
+          python orrery-zero/ops/measure_managed_runtime_limits.py || rc=1
+          # mutations of the launcher: each must be caught by the sample tests
+          mutate() {   # mutate <name> <sed expression> <pytest -k>
+            cp orrery-zero/ops/gcp/orrery_sample_launcher.py "$RUNNER_TEMP/mut.py"
+            sed -i "$2" "$RUNNER_TEMP/mut.py"
+            if cmp -s orrery-zero/ops/gcp/orrery_sample_launcher.py "$RUNNER_TEMP/mut.py"; then echo "MUTATION NOT APPLIED: $1"; rc=1; return; fi
+            start_launcher "$RUNNER_TEMP/mut.py"
+            if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "$3" >/dev/null 2>&1; then
+              echo "MUTATION SURVIVED: $1"; rc=1; else echo "MUTATION KILLED: $1"; fi
+          }
+          mutate "sample runs as root (no User/Group)" '/"User": args.sample_user, "Group"/d' "capabilities or limits or evaluators_home or dev_shm"
+          mutate "no MemoryMax" '/"MemoryMax": "2G"/s/"2G"/"infinity"/' "shared_mappings"
+          mutate "OOM not reported" 's/"OOMPolicy": "kill"/"OOMPolicy": "continue"/' "shared_mappings"
+          mutate_root() {   # a launcher mutation that the root-only copy/resolve tests must catch
+            cp orrery-zero/ops/gcp/orrery_sample_launcher.py "$RUNNER_TEMP/mutroot.py"
+            sed -i "$2" "$RUNNER_TEMP/mutroot.py"
+            if cmp -s orrery-zero/ops/gcp/orrery_sample_launcher.py "$RUNNER_TEMP/mutroot.py"; then echo "MUTATION NOT APPLIED: $1"; rc=1; return; fi
+            if sudo -E env "PATH=$PATH" ORRERY_LAUNCHER_UNDER_TEST="$RUNNER_TEMP/mutroot.py" python -m pytest -q -p no:cacheprovider \
+                 orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "swapping or racer or follows_links" >/dev/null 2>&1; then
+              echo "MUTATION SURVIVED: $1"; rc=1; else echo "MUTATION KILLED: $1"; fi
+          }
+          mutate_root "no O_NOFOLLOW on directories" 's/^OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC/OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC/'
+          mutate_root "no O_NOFOLLOW on files" 's/os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW/os.O_WRONLY | os.O_CREAT/'
+          mutate "no private /dev/shm" 's/"TemporaryFileSystem": "\/run \/dev\/shm[^"]*"/"TemporaryFileSystem": "\/run"/' "dev_shm"
+          mutate "NoNewPrivileges off" 's/"NoNewPrivileges": "yes"/"NoNewPrivileges": "no"/' "capabilities"
+          start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
+          sudo kill "$(cat "$RUNNER_TEMP/launcher.pid")" 2>/dev/null || true
+          cat "$RUNNER_TEMP/launcher.log" | tail -20
+          sudo journalctl --no-pager -n 80 -o cat -u 'orrery-sample-*' 2>&1 | tail -80 || true
+          exit $rc
+      - name: Isolation judge and VM startup script (cases 8-12 need root, iptables and systemd)
+        if: always() && matrix.leg == 'ubuntu-apt'
+        run: |
+          command -v iptables
+          set -o pipefail
+          sudo bash orrery-zero/ops/gcp/test_qb_vm_startup.sh 2>&1 | tee "$RUNNER_TEMP/qbvm.out"
+          # a skipped root/systemd block would let the isolation judge go untested and still read "ALL OK": refuse that
+          if grep -q "^skip " "$RUNNER_TEMP/qbvm.out"; then echo "::error::test_qb_vm_startup.sh skipped cases"; exit 1; fi
+          for n in 8 9 10 11 12 13 14 15; do grep -q "^ok $n:" "$RUNNER_TEMP/qbvm.out" || { echo "::error::case $n did not report ok"; exit 1; }; done

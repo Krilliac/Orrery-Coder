@@ -15,6 +15,12 @@ import time
 
 IS_WINDOWS = os.name == "nt"
 JOB_MEMORY_BYTES = 2 << 30
+# POSIX managed runtimes (.NET CoreCLR, PowerShell) reserve far more virtual memory than 2 GiB at start-up, so a 2 GiB
+# RLIMIT_AS kills them before the sample runs.  They are therefore never started by this module: they run only in a
+# root-owned transient systemd unit started by the sample launcher (orrery-zero/ops/gcp/orrery_sample_launcher.py), whose
+# limits (MemoryMax 2 GiB incl. shared memory, MemorySwapMax 0, TasksMax, LimitAS 12 GiB, LimitDATA 2 GiB, ...) the sample
+# cannot touch.  Measured smallest RLIMIT_AS on Linux CI: pwsh 3.6-4.0 GiB, dotnet run 7.5 GiB, dotnet build 8.3 GiB.
+MANAGED_RUNTIME_MEMORY_BYTES = 12 << 30
 JOB_ACTIVE_PROCESSES = 32
 JOB_CPU_SECONDS = 120
 
@@ -322,3 +328,66 @@ def spawn_contained(argv, kwargs, *, timeout, memory_bytes=JOB_MEMORY_BYTES,
     if memory_bytes != JOB_MEMORY_BYTES or active_processes != JOB_ACTIVE_PROCESSES:
         raise ValueError("custom process limits are not supported")
     return _spawn(argv, kwargs)
+
+
+# --- sample launcher client (POSIX) ---------------------------------------------------------------------------------------
+# One root service per label listens on a unix socket that only that label's evaluator uid can open (SO_PEERCRED is checked
+# server-side).  A request is a fixed schema: argv, ``src`` (a scratch directory under the label's scratch parent, an environment
+# and a timeout.  The launcher chooses the user, the limits and every unit property; the caller cannot.
+LAUNCHER_ENV = "ORRERY_SAMPLE_SOCKET"
+SCRATCH_ENV = "ORRERY_SAMPLE_SCRATCH"
+
+
+class LauncherUnavailable(OSError):
+    pass
+
+
+def launcher_unavailable_reason() -> str:
+    """Empty when a launcher socket and a scratch parent are configured and present; otherwise why not."""
+    if IS_WINDOWS:
+        return "managed runtimes use the Windows job limit, not the launcher"
+    sock, scratch = os.environ.get(LAUNCHER_ENV), os.environ.get(SCRATCH_ENV)
+    if not sock or not scratch:
+        return f"{LAUNCHER_ENV} / {SCRATCH_ENV} are not set"
+    if not os.path.exists(sock):
+        return f"launcher socket {sock} does not exist"
+    if not os.path.isdir(scratch):
+        return f"scratch parent {scratch} does not exist"
+    return ""
+
+
+def sample_scratch(prefix: str) -> Optional[str]:
+    """A fresh 0700 per-launch directory inside the label's scratch parent, or ``None`` when no launcher is configured."""
+    if launcher_unavailable_reason():
+        return None
+    import tempfile
+    return tempfile.mkdtemp(prefix=prefix, dir=os.environ[SCRATCH_ENV])
+
+
+def launcher_run(argv, cwd, env, timeout, tail):
+    """Run ``argv`` as the label's sample user in its own root-owned transient unit.  Returns the launcher's JSON reply
+    (returncode, stdout, stderr, timed_out, oom_killed, error); ``cwd`` is copied into the unit and the results copied back.  Raises LauncherUnavailable (fail closed)."""
+    import json
+    import socket
+    reason = launcher_unavailable_reason()
+    if reason:
+        raise LauncherUnavailable(reason)
+    request = json.dumps({"argv": list(argv), "src": os.path.abspath(cwd), "env": dict(env), "timeout": float(timeout),
+                          "tail": int(tail)}).encode() + b"\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout + 60)
+            conn.connect(os.environ[LAUNCHER_ENV])
+            conn.sendall(request)
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = conn.recv(1 << 16)
+                if not chunk:
+                    break
+                buf += chunk
+        reply = json.loads(buf)
+    except (OSError, ValueError) as exc:
+        raise LauncherUnavailable(f"launcher request failed: {exc}") from exc
+    if reply.get("error"):
+        raise LauncherUnavailable(f"launcher refused: {reply['error']}")
+    return reply

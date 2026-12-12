@@ -108,7 +108,7 @@ REGISTRY_PATH = _FACTORY_DIR / "import_external" / "config" / "eval_registry.jso
 # with CRLF line endings (Windows autocrlf) and an LF checkout (the Linux VM) verify against the same value.
 REPO_SUITE_SHA256_LF = {
     "bash_suite": "3428b59cb9b4666cb3e6ac300303178416b9c3a4db7955b0e805f3eeb292cd05",
-    "powershell_suite": "c03ebc02371bc03db02f50ab89ebe734efebc96b286258c903c2cc75e8138f0e",
+    "powershell_suite": "a6be42bd2447e568ec102ba78803b167bc8f46e87b774d67d21b4cb5a6d0de34",  # 0ae8258: Assert-Equal hard exit
 }
 
 # Repetition: share of repeated token 4-grams in the raw generated ids; a sample is "repetitive" from REP_FLAG on, once

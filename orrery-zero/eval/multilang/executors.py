@@ -59,7 +59,10 @@ if str(REPO_ROOT) not in sys.path:
 from orrery.execution_guard import (ExecutionRefused, require_execution_permission, selected_execution_backend,
                                     backend_capabilities, bounded_backend_text)
 from orrery.artifact_paths import redacted_tail
-from orrery.process_containment import spawn_contained
+from orrery.process_containment import (IS_WINDOWS as _PC_WINDOWS, LauncherUnavailable, MANAGED_RUNTIME_MEMORY_BYTES, launcher_run,
+                                        sample_scratch,
+                                        spawn_contained)
+_SUITE_FAIL_MARKER = "FAIL: expected"
 _COMPLETION_TOKEN = contextvars.ContextVar("orrery_completion_token", default=None)
 
 DEFAULT_RUN_TIMEOUT = 15.0
@@ -72,6 +75,7 @@ STATUS_COMPILE_ERROR = "compile_error"
 STATUS_TIMEOUT = "timeout"
 STATUS_SKIPPED = "skipped_toolchain"
 STATUS_INFRA_ERROR = "infra_error"
+MEMORY_LIMIT_REASON = "[memory_limit] the sample unit's memory bound (2 GiB, incl. shared memory) killed the process tree\n"
 
 # Allowance for VM start/exchange/parse overhead around an isolation-backend call, on top of timeout + compile_timeout.
 _BACKEND_OVERHEAD_S = 5.0
@@ -223,14 +227,32 @@ class ProcOutcome(NamedTuple):
     seconds: float
     launch_error: Optional[str]
     truncated: bool = False
+    oom_killed: bool = False  # the cgroup memory bound killed the tree (POSIX managed runtimes)
 
 
-def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL) -> ProcOutcome:
+def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL,
+                managed_runtime: bool = False) -> ProcOutcome:
     """Run with a wall timeout, then close the Windows job or original POSIX group.
 
     POSIX descendants that leave the group escape its cleanup.
+
+    ``managed_runtime`` (dotnet, pwsh): on POSIX the program runs ONLY through the sample launcher, in its own root-owned
+    transient systemd unit as the label's unprivileged sample user (MemoryMax 2 GiB incl. shared memory, swap 0, TasksMax,
+    LimitAS 12 GiB because CoreCLR reserves more than 2 GiB of address space, LimitDATA 2 GiB, no network, read-only system,
+    only ``cwd`` writable); without a launcher nothing is run and the result is an infrastructure error.  Windows keeps the
+    2 GiB job limit.  Limits are per launch, not aggregated across workers.
     """
     t0 = time.monotonic()
+    if managed_runtime and not _PC_WINDOWS:
+        # POSIX managed runtimes only ever run in a root-owned transient unit made by the sample launcher (own cgroup, own
+        # unprivileged uid, limits the sample cannot write).  No launcher: fail closed, nothing runs.
+        try:
+            reply = launcher_run(argv, cwd, env, timeout, tail)
+        except LauncherUnavailable as exc:
+            return ProcOutcome(126, "", f"orrery: sample launcher unavailable, not running the program (fail closed): {exc}\n",
+                               False, time.monotonic() - t0, None, False, False)
+        return ProcOutcome(None if reply["timed_out"] else reply["returncode"], reply["stdout"], reply["stderr"],
+                           bool(reply["timed_out"]), time.monotonic() - t0, None, False, bool(reply["oom_killed"]))
     try:
         proc, group = spawn_contained(argv, dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE), timeout=timeout)
@@ -262,7 +284,8 @@ def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = 
             except Exception:
                 pass
     return ProcOutcome(proc.returncode if not timed_out else None, out_r.text(), err_r.text(), timed_out,
-                       time.monotonic() - t0, None, bool(getattr(out_r, "truncated", False)))
+                       time.monotonic() - t0, None, bool(getattr(out_r, "truncated", False)),
+                       bool(getattr(group, "oom_killed", False)))
 
 
 # --------------------------------------------------------------------------------------------------
@@ -276,6 +299,13 @@ class Toolchain(NamedTuple):
 
 
 _PROBE_FAILED = "probe failed"
+_WASM_FLAG = "--disable-wasm-trap-handler"
+
+
+def _node_flags(tc_entry) -> list:
+    """Extra node argv. ``--disable-wasm-trap-handler`` only switches wasm bounds checks from guard-region reservations
+    to explicit checks so wasm still starts under the RLIMIT_AS cap; it widens no limit and no sandbox boundary."""
+    return [_WASM_FLAG] if tc_entry.extra.get("wasm_flag") else []
 # luarocks installs are found through these; the scrubbed HOME hides the per-user tree, so a user-level luaunit is only
 # reachable when the trusted host environment names it here.
 _LUA_ENV_ALLOW = ("LUA_PATH", "LUA_CPATH", "LUA_PATH_5_4", "LUA_CPATH_5_4", "LUA_PATH_5_3", "LUA_CPATH_5_3")
@@ -411,6 +441,12 @@ def detect_toolchains(refresh: bool = False) -> dict:
                 if same_dir:
                     tc["rs"] = Toolchain(False, f"rustup could not resolve rustc: {reason}", None, {})
         simple("js", ("node",), ["--version"])
+        # V8 reserves ~8-10 GiB of virtual address space per wasm memory for trap-handler bounds checks, which the POSIX
+        # RLIMIT_AS cap refuses (amaro, node's type stripper, is wasm).  Probe once whether this node takes the flag.
+        if tc["js"].available:
+            wasm_ok, _ = _probe_checked([tc["js"].exe, _WASM_FLAG, "-e", "0"])
+            if wasm_ok:
+                tc["js"] = Toolchain(True, tc["js"].version + f" ({_WASM_FLAG})", tc["js"].exe, {"wasm_flag": True})
         simple("py", (), [])  # replaced below
         tc["py"] = Toolchain(True, "Python " + sys.version.split()[0], sys.executable, {})
         simple("lua", ("lua", "lua5.4", "lua54", "lua5.3", "luajit"), ["-v"])
@@ -448,7 +484,7 @@ def detect_toolchains(refresh: bool = False) -> dict:
         # typescript through node's built-in type stripping
         node = tc["js"]
         if node.available and _node_version_tuple(node.version) >= (22, 6, 0):
-            tc["ts"] = Toolchain(True, f"node {node.version} (--experimental-strip-types)", node.exe, {})
+            tc["ts"] = Toolchain(True, f"node {node.version} (--experimental-strip-types)", node.exe, dict(node.extra))
         elif node.available:
             tc["ts"] = Toolchain(False, f"node {node.version} < 22.6: no type stripping", None, {})
         else:
@@ -483,9 +519,110 @@ _CSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
     <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CS0168;CS0219;CS8981;CS1998;CS0162;CS0105</NoWarn>
+    <!-- no restore may ever reach for the network (samples have none): NuGet's vulnerability audit does, and fails the restore on
+         the Ubuntu source-built SDK (qb1212b); an explicit empty local source covers any other lookup on any SDK version -->
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources>$(MSBuildThisFileDirectory)nuget-empty</RestoreSources>
+    <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
   </PropertyGroup>
 </Project>
 """
+
+
+# CoreCLR's default GC reserves a 256 GiB virtual range at start-up; under the POSIX RLIMIT_AS cap that is refused
+# ("GC heap initialization failed with error 0x8007000E") and every dotnet / pwsh process dies before running a line.
+# A hard heap limit of 1 GiB shrinks the reservation to a few times the limit and bounds the GC heap; concurrent GC is
+# off so no background GC thread is created.  The values are hex, as the DOTNET_ GC settings require.  The variables are
+# not POSIX-specific: they also apply to dotnet / pwsh on Windows, where the 2 GiB job limit is the memory bound.
+# (DOTNET_GCgen0size was dropped: it is not a documented .NET 8 setting and is ignored by the regions GC.)
+# The memory bound is the sample unit's MemoryMax (2 GiB, shared memory included), not this heap limit (managed code can raise it).
+_MANAGED_GC_ENV = {"DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent": "0"}
+
+# Text a dotnet / pwsh start-up crash writes to stderr.  The sample's own stderr can contain the same text, so a match is
+# only a TRIGGER: it never decides the outcome.  The decision is a probe of the same runtime running harness-written code
+# (``_runtime_probe``); only when the probe fails too is the sample's result an infrastructure error.  stdout is never
+# scanned.
+_RUNTIME_BOOTSTRAP_MARKERS = (
+    "GC heap initialization failed", "Failed to create CoreCLR", "Failed to load the dll from",
+    "Microsoft.PowerShell.UnmanagedPSEntry.Start", "Microsoft.PowerShell.ManagedPSEntry.Main",
+    "Microsoft.PowerShell.ConsoleHost.ParseCommandLine", "Cannot create a thread pool", "sample launcher unavailable",
+)
+
+
+def _runtime_crash_trigger(res: ExecResult) -> bool:
+    if res.status not in (STATUS_FAIL, STATUS_COMPILE_ERROR) or res.passed:
+        return False
+    err = res.stderr_tail or ""
+    return any(m in err for m in _RUNTIME_BOOTSTRAP_MARKERS) or err.strip() == "Out of memory."
+
+
+_PROBE_LOCK = threading.Lock()
+_PROBE_CACHE: dict = {}
+_PROBE_HELLO_CS = 'class P { static void Main() { System.Console.WriteLine("probe-ok"); } }\n'
+
+
+def _probe_cs(tc: Toolchain, tail: int) -> tuple:
+    """Build and run a harness-written hello-world app with the same runtime, limits and environment as a sample."""
+    template, err = ensure_cs_template()
+    if template is None:
+        return False, err or "dotnet template unavailable"
+    work = sample_scratch("orrery-probe-cs-") or tempfile.mkdtemp(prefix="orrery-probe-cs-")
+    try:
+        shutil.copy2(template / "app.csproj", Path(work, "app.csproj"))
+        shutil.copytree(template / "obj", Path(work, "obj"))
+        _write(Path(work, "Directory.Build.props"), _EMPTY_PROJECT)
+        _write(Path(work, "Directory.Build.targets"), _EMPTY_PROJECT)
+        _write(Path(work, "Program.cs"), _PROBE_HELLO_CS)
+        env, dn = _dotnet_env(work), tc.exe
+        b = run_process([dn, "build", "app.csproj", "--no-restore", "-c", "Debug", "-nologo", "-v", "q", "-nodeReuse:false",
+                         "-p:UseSharedCompilation=false", "-o", os.path.join(work, "out")], cwd=work, env=env,
+                        timeout=120, tail=tail, managed_runtime=True)
+        if b.launch_error or b.timed_out or b.returncode != 0:
+            return False, b.launch_error or ("probe build timed out" if b.timed_out else (b.stderr or b.stdout))
+        r = run_process([dn, os.path.join(work, "out", "app.dll")], cwd=work, env=env, timeout=60, tail=tail,
+                        managed_runtime=True)
+        ok = not r.launch_error and not r.timed_out and r.returncode == 0
+        return ok, "" if ok else (r.launch_error or ("probe run timed out" if r.timed_out else r.stderr))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _probe_ps1(tc: Toolchain, tail: int) -> tuple:
+    work = sample_scratch("orrery-probe-ps1-") or tempfile.mkdtemp(prefix="orrery-probe-ps1-")
+    try:
+        r = run_process([tc.exe, "-NoProfile", "-NonInteractive", "-Command", "exit 0"], cwd=work, env=_ps1_env(work),
+                        timeout=60, tail=tail, managed_runtime=True)
+        ok = not r.launch_error and not r.timed_out and r.returncode == 0
+        return ok, "" if ok else (r.launch_error or ("probe timed out" if r.timed_out else r.stderr))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _runtime_probe(runtime: str, tc: Toolchain, tail: int = DEFAULT_OUTPUT_TAIL) -> tuple:
+    """``(ok, stderr)`` of a trivial harness-written program of this runtime; cached per runtime and limit set."""
+    key = (runtime, tc.exe, MANAGED_RUNTIME_MEMORY_BYTES, tuple(sorted(_MANAGED_GC_ENV.items())))
+    with _PROBE_LOCK:
+        hit = _PROBE_CACHE.get(key)
+        # A success stays cached for the process; a failure is retried after the cooldown, so one transient failure
+        # (memory pressure, a slow disk) cannot mark every later marker-bearing sample an infra_error for the whole eval.
+        if hit is None or (not hit[0] and time.monotonic() >= hit[2]):
+            ok, err = (_probe_cs if runtime == "dotnet" else _probe_ps1)(tc, tail)
+            hit = _PROBE_CACHE[key] = (ok, err, time.monotonic() + _CS_ERROR_COOLDOWN_S)
+        return hit[0], hit[1]
+
+
+def _as_infra_if_runtime_crash(res: ExecResult, runtime: str, tc: Toolchain) -> ExecResult:
+    """A dotnet / pwsh start-up crash is an infrastructure error, never a model failure or a "missing toolchain".
+
+    A marker in the sample's stderr only triggers a probe; the sample's text is not evidence.  Probe fine -> the sample's
+    own result stands.  Probe failed -> infra_error carrying the PROBE's stderr.
+    """
+    if not _runtime_crash_trigger(res):
+        return res
+    ok, probe_err = _runtime_probe(runtime, tc)
+    if ok:
+        return res
+    return ExecResult(False, STATUS_INFRA_ERROR, "", f"[{runtime} runtime failed to start; probe stderr] {probe_err}", res.seconds)
 
 
 def _dotnet_env(tmp_dir: Optional[str]) -> dict:
@@ -493,11 +630,12 @@ def _dotnet_env(tmp_dir: Optional[str]) -> dict:
         "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
         "DOTNET_CLI_USE_MSBUILD_SERVER": "0", "MSBUILDDISABLENODEREUSE": "1", "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
         "DOTNET_MULTILEVEL_LOOKUP": "0",
+        **_MANAGED_GC_ENV,
     })
 
 
 _EMPTY_PROJECT = "<Project />\n"
-_TEMPLATE_OWN_NAMES = frozenset({"app.csproj", "Program.cs", "obj", "bin", "Directory.Build.props",
+_TEMPLATE_OWN_NAMES = frozenset({"app.csproj", "Program.cs", "obj", "bin", "nuget-empty", "Directory.Build.props",
                                  "Directory.Build.targets"})
 
 
@@ -526,6 +664,7 @@ def prepare_template_dir(d: Path, tfm: str) -> None:
         shutil.rmtree(d / sub, ignore_errors=True)
     (d / "app.csproj").write_text(_CSPROJ.format(tfm=tfm), encoding="utf-8")
     (d / "Program.cs").write_text("class P { static void Main() {} }\n", encoding="utf-8")
+    (d / "nuget-empty").mkdir(exist_ok=True)  # the empty local restore source named by the csproj
     (d / "Directory.Build.props").write_text(_EMPTY_PROJECT, encoding="utf-8")
     (d / "Directory.Build.targets").write_text(_EMPTY_PROJECT, encoding="utf-8")
 
@@ -562,20 +701,31 @@ def ensure_cs_template() -> tuple:
         for attempt in range(max(1, _CS_RESTORE_ATTEMPTS)):
             if attempt:
                 time.sleep(_CS_RESTORE_BACKOFF_S * attempt)
+            # POSIX: the restore too runs through the launcher, so it works in a fresh scratch directory and the result is
+            # copied into the evaluator-private template afterwards; elsewhere it works in the template directory itself
+            w = Path(sample_scratch("orrery-restore-") or d)
             try:
-                prepare_template_dir(d, tc.extra["tfm"])
+                prepare_template_dir(w, tc.extra["tfm"])
             except OSError as exc:
-                err = f"cannot prepare template dir {d}: {exc}"
+                err = f"cannot prepare template dir {w}: {exc}"
                 continue
-            out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(d), env=_dotnet_env(str(d)),
-                              timeout=300)
-            if out.returncode == 0 and (d / "obj" / "project.assets.json").is_file():
-                (d / "Program.cs").unlink()
+            out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(w), env=_dotnet_env(str(w)),
+                              timeout=300, managed_runtime=True)
+            if out.returncode == 0 and (w / "obj" / "project.assets.json").is_file():
+                (w / "Program.cs").unlink()
+                if w != d:
+                    shutil.rmtree(d, ignore_errors=True)
+                    shutil.copytree(w, d)
+                    shutil.rmtree(w, ignore_errors=True)
                 _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = d, None, None
                 return d, None
             # redacted before it is cut, so a cut cannot start inside a path (artifact_paths.redacted_tail)
             detail = (redacted_tail(out.stderr, 300, REPO_ROOT) or redacted_tail(out.stdout, 300, REPO_ROOT)
                       or redacted_tail(out.launch_error, 300, REPO_ROOT))
+            if os.environ.get("ORRERY_CI_RAW_DIAG") == "1" and os.environ.get("GITHUB_ACTIONS") == "true":
+                # CI only (set by the workflow): the redaction hides the cause; the raw part is still redacted before it is cut
+                detail = (f"{detail} | RAW rc={out.returncode} stderr={redacted_tail(out.stderr, 1500, REPO_ROOT)!r} "
+                          f"stdout={redacted_tail(out.stdout, 500, REPO_ROOT)!r}")
             err = f"dotnet restore failed: {detail}"
         _CS_TEMPLATE_ERR = err
         _CS_ERR_RETRY_AT = time.monotonic() + _CS_ERROR_COOLDOWN_S
@@ -610,12 +760,16 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
             return _launch_failure(compile_out, secs)
         if compile_out.timed_out:
             return ExecResult(False, STATUS_TIMEOUT, compile_out.stdout, "[compile timeout] " + compile_out.stderr, secs)
+        if compile_out.oom_killed:  # the sample's build exceeded its memory allowance: its failure, not the harness's
+            return ExecResult(False, STATUS_FAIL, compile_out.stdout, MEMORY_LIMIT_REASON + compile_out.stderr, secs)
         if compile_out.returncode != 0:
             return ExecResult(False, STATUS_COMPILE_ERROR, compile_out.stdout, compile_out.stderr, secs)
     if run_out is None:
         raise ValueError("missing execution outcome")
     if run_out.launch_error:
         return _launch_failure(run_out, secs)
+    if run_out.oom_killed:
+        return ExecResult(False, STATUS_FAIL, run_out.stdout, MEMORY_LIMIT_REASON + run_out.stderr, secs)
     if run_out.timed_out:
         return ExecResult(False, STATUS_TIMEOUT, run_out.stdout, run_out.stderr, secs)
     if run_out.truncated:
@@ -623,22 +777,26 @@ def _finish(compile_out: Optional[ProcOutcome], run_out: Optional[ProcOutcome], 
     token = _COMPLETION_TOKEN.get()
     lines = run_out.stdout.splitlines()
     ok = run_out.returncode == 0 and token is not None and bool(lines) and lines[-1] == token
+    # the PowerShell suite's Assert-Equal writes this marker before it exits; if the exit ever did not end the script the
+    # appended completion token would still print, so the marker alone fails the run (a sample can only use it to fail itself)
+    if ok and _SUITE_FAIL_MARKER in run_out.stderr:
+        ok = False
     return ExecResult(ok, STATUS_PASS if ok else STATUS_FAIL, run_out.stdout, run_out.stderr, secs)
 
 
 def _compile_then_run(compile_argv: list, run_argv: list, work: str, env: dict, run_timeout: float,
-                      compile_timeout: float, tail: int) -> ExecResult:
+                      compile_timeout: float, tail: int, managed_runtime: bool = False) -> ExecResult:
     t0 = time.monotonic()
-    c = run_process(compile_argv, cwd=work, env=env, timeout=compile_timeout, tail=tail)
+    c = run_process(compile_argv, cwd=work, env=env, timeout=compile_timeout, tail=tail, managed_runtime=managed_runtime)
     if c.launch_error or c.timed_out or c.returncode != 0:
         return _finish(c, None, t0)
-    r = run_process(run_argv, cwd=work, env=env, timeout=run_timeout, tail=tail)
+    r = run_process(run_argv, cwd=work, env=env, timeout=run_timeout, tail=tail, managed_runtime=managed_runtime)
     return _finish(c, r, t0)
 
 
-def _run_only(argv: list, work: str, env: dict, run_timeout: float, tail: int) -> ExecResult:
+def _run_only(argv: list, work: str, env: dict, run_timeout: float, tail: int, managed_runtime: bool = False) -> ExecResult:
     t0 = time.monotonic()
-    r = run_process(argv, cwd=work, env=env, timeout=run_timeout, tail=tail)
+    r = run_process(argv, cwd=work, env=env, timeout=run_timeout, tail=tail, managed_runtime=managed_runtime)
     return _finish(None, r, t0)
 
 
@@ -674,12 +832,12 @@ def _exec_rs(src, work, tc, rt, ct, tail):
 
 def _exec_js(src, work, tc, rt, ct, tail):
     f = Path(work, "main.js"); _write(f, src)
-    return _run_only([tc["js"].exe, str(f)], work, scrub_env(tmp_dir=work), rt, tail)
+    return _run_only([tc["js"].exe, *_node_flags(tc["js"]), str(f)], work, scrub_env(tmp_dir=work), rt, tail)
 
 
 def _exec_ts(src, work, tc, rt, ct, tail):
     f = Path(work, "main.ts"); _write(f, src)
-    return _run_only([tc["ts"].exe, "--experimental-strip-types", "--no-warnings", str(f)], work,
+    return _run_only([tc["ts"].exe, *_node_flags(tc["ts"]), "--experimental-strip-types", "--no-warnings", str(f)], work,
                      scrub_env(tmp_dir=work), rt, tail)
 
 
@@ -707,13 +865,31 @@ def _exec_sh(src, work, tc, rt, ct, tail):
     return _run_only([bash, "main.sh"], work, env, rt, tail)
 
 
+def _ps1_env(work: str) -> dict:
+    return scrub_env(tmp_dir=work, extra_set={"POWERSHELL_TELEMETRY_OPTOUT": "1", "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+                                             "POWERSHELL_UPDATECHECK": "Off", **_MANAGED_GC_ENV})
+
+
+_PWSH_CRASH_BANNER = "An error has occurred that was not properly handled"
+
+
 def _exec_ps1(src, work, tc, rt, ct, tail):
     f = Path(work, "main.ps1")
     with open(f, "w", encoding="utf-8-sig", newline="\r\n") as fh:  # BOM so non-ASCII literals parse as UTF-8
         fh.write(src)
-    env = scrub_env(tmp_dir=work, extra_set={"POWERSHELL_TELEMETRY_OPTOUT": "1", "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
-                                             "POWERSHELL_UPDATECHECK": "Off"})
-    return _run_only([tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)], work, env, rt, tail)
+    argv = [tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)]
+    # ONE attempt only: a sample can print the crash banner itself, so re-running on the banner would hand a nondeterministic
+    # sample extra tries (pass@k amplification) and extra wall-clock budget.  A real pwsh crash prints no completion token, so
+    # it is judged a fail unless the harness-written probe shows the runtime itself is broken (then infra_error).
+    res = _run_only(argv, work, _ps1_env(work), rt, tail, managed_runtime=True)
+    if not res.passed and _PWSH_CRASH_BANNER in (res.stdout_tail or "") + (res.stderr_tail or ""):
+        # pwsh itself sometimes dies with this banner and exits 0 (CI run 150506440985).  No completion token was printed, so
+        # it can never pass; a sample can print the banner too, so the text alone is no evidence of an infrastructure fault:
+        # the harness-written probe decides, as for the other runtime-crash markers.
+        ok, probe_err = _runtime_probe("pwsh", tc["ps1"])
+        if not ok:
+            return ExecResult(False, STATUS_INFRA_ERROR, "", f"[pwsh runtime failed; probe stderr] {probe_err}", res.seconds)
+    return _as_infra_if_runtime_crash(res, "pwsh", tc["ps1"])
 
 
 def _exec_php(src, work, tc, rt, ct, tail):
@@ -750,7 +926,12 @@ def _exec_go(src, work, tc, rt, ct, tail):
 def _exec_cs(src, work, tc, rt, ct, tail):
     template, err = ensure_cs_template()
     if template is None:
-        return ExecResult(False, STATUS_SKIPPED, "", err or "dotnet template unavailable", 0.0)
+        reason = err or "dotnet template unavailable"
+        # Only an absent toolchain is "skipped".  A present dotnet whose restore failed (e.g. the runtime cannot start
+        # under the address-space cap) is a harness fault, reported as such.
+        if reason.startswith(("dotnet restore failed", "cannot prepare template dir")):
+            return ExecResult(False, STATUS_INFRA_ERROR, "", reason, 0.0)
+        return ExecResult(False, STATUS_SKIPPED, "", reason, 0.0)
     shutil.copy2(template / "app.csproj", Path(work, "app.csproj"))
     shutil.copytree(template / "obj", Path(work, "obj"))
     _write(Path(work, "Directory.Build.props"), _EMPTY_PROJECT)
@@ -760,7 +941,9 @@ def _exec_cs(src, work, tc, rt, ct, tail):
     dn = tc["cs"].exe
     build = [dn, "build", "app.csproj", "--no-restore", "-c", "Debug", "-nologo", "-v", "q", "-nodeReuse:false",
              "-p:UseSharedCompilation=false", "-o", os.path.join(work, "out")]
-    return _compile_then_run(build, [dn, os.path.join(work, "out", "app.dll")], work, env, rt, ct, tail)
+    return _as_infra_if_runtime_crash(
+        _compile_then_run(build, [dn, os.path.join(work, "out", "app.dll")], work, env, rt, ct, tail,
+                          managed_runtime=True), "dotnet", tc["cs"])
 
 
 _EXECUTORS: dict = {
@@ -932,7 +1115,7 @@ def run_program(lang: str, source: str, *, timeout: float = DEFAULT_RUN_TIMEOUT,
     # Retain a preceding byte even with CRLF so truncation cannot synthesize a line boundary.
     output_tail = max(output_tail, len(token) + 3)
     source = append_completion_token(lang, source, token)
-    work = tempfile.mkdtemp(prefix=f"orrery_ml_{lang}_")
+    work = (sample_scratch(f"orrery_ml_{lang}_") if lang in ("cs", "ps1") else None) or tempfile.mkdtemp(prefix=f"orrery_ml_{lang}_")
     context_token = _COMPLETION_TOKEN.set(token)
     try:
         if execution_backend is not None:
