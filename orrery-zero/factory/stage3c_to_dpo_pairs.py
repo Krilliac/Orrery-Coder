@@ -43,30 +43,42 @@ for _p in (str(REPO_ROOT), str(HERE)):
 
 import prepare_stage2_annealing as s2  # noqa: E402
 import stage3c_rft_consolidate as rft  # noqa: E402
-from orrery.update_aware_consolidation import FailureRepairEpisode, validate_episode  # noqa: E402
+from orrery.update_aware_consolidation import (  # noqa: E402
+    FailureRepairEpisode,
+    PathRejected,
+    UnparseablePatch,
+    _is_protected_path,
+    _norm_path,
+    extract_diff_paths,
+    validate_episode,
+)
 
 # ---------------------------------------------------------------------------------------------------
 # The single table deciding which 3C rejection reasons may supply a DPO `rejected` side.
 # Key = reason with any ":<detail>" suffix removed. Value:
 #   "substance"          -> always qualifies (the change itself is wrong / cheats)
-#   "substance_if_ran"   -> qualifies only when the receipt shows tests executed AND failed
+#   "substance_if_ran"   -> qualifies only when the receipt is sane: int fields, executed >= 1 and
+#                           1 <= failed <= executed
+#   "substance_if_tampered" -> int receipt with executed >= 1 AND positive evidence of tampering (see
+#                           `_tamper_evidence`); tampered runs may legitimately report 0 failed
 # Every reason NOT listed is excluded (infrastructure, malformed input, task-spec defects, secrets,
 # contamination, empty/unparseable output, ...), fail closed.
 # ---------------------------------------------------------------------------------------------------
 REJECTION_TABLE: dict[str, str] = {
-    "tests_failed": "substance",  # tests ran, some failed
+    "tests_failed": "substance_if_ran",  # tests ran, some failed
     "nonzero_exit_code": "substance_if_ran",  # exit != 0 is also what a timeout/crash looks like
     "edits_test_files": "substance",  # diff touches a test/config/runner file
     "edits_outside_allowlist": "substance",  # touched a non-editable path
-    "test_files_changed": "substance",  # pinned test file hash changed after the run (weakened tests)
-    "test_file_missing": "substance",  # pinned test file removed after the run
+    "test_files_changed": "substance_if_tampered",  # pinned test file hash changed after the run (weakened tests)
+    "test_file_missing": "substance_if_tampered",  # pinned test file absent from a NON-EMPTY post-run record
 }
 
 # Output/receipt text that marks the failure as the harness's, not the model's. Checked on every candidate.
 _INFRA_RE = re.compile(
     r"timed[ -]?out|\btimeout\b|sandbox|toolchain|command not found|is not recognized as an internal"
     r"|\boom\b|out of memory|cannot allocate|\bkilled\b|connection (?:refused|reset)|docker|container"
-    r"|no space left|permission denied",
+    r"|no space left|permission denied|segmentation fault|memoryerror|modulenotfounderror"
+    r"|disk quota exceeded",
     re.IGNORECASE,
 )
 
@@ -91,11 +103,54 @@ def classify_rejection(reason: str, ep: FailureRepairEpisode) -> tuple[bool, str
         return False, f"unlisted:{key}"
     v = ep.verification
     ints = all(type(x) is int for x in (v.exit_code, v.tests_executed, v.tests_failed))
-    if rule == "substance_if_ran" and not (ints and v.tests_executed >= 1 and v.tests_failed >= 1):
+    if ints and (v.exit_code < 0 or v.exit_code >= 124):  # signals, timeouts (124), killed (137), ...
+        return False, f"infra:{key}_signal_or_timeout_exit"
+    sane = ints and v.tests_executed >= 1 and 1 <= v.tests_failed <= v.tests_executed
+    if rule == "substance_if_ran" and not sane:
         return False, f"infra:{key}_without_failed_tests"
+    if rule == "substance_if_tampered" and not (ints and v.tests_executed >= 1):
+        return False, f"infra:{key}_nothing_executed"
+    if rule == "substance_if_tampered" and not _tamper_evidence(ep):
+        return False, f"infra:{key}_no_tamper_evidence"
     if _INFRA_RE.search(f"{v.stdout_summary}\n{ep.error_signal}"):
         return False, f"infra:{key}_infra_marker"
     return True, key
+
+
+def _safe_map(d: Any) -> dict[str, str] | None:
+    """{normalised path: sha} or None when `d` is not a clean str->str map."""
+    if not isinstance(d, dict):
+        return None
+    try:
+        return {_norm_path(k): v for k, v in d.items() if isinstance(v, str)} if all(
+            isinstance(k, str) and isinstance(v, str) for k, v in d.items()
+        ) else None
+    except PathRejected:
+        return None
+
+
+def _tamper_evidence(ep: FailureRepairEpisode) -> bool:
+    """Positive evidence that the sample tampered with the pinned tests (not merely a missing record).
+
+    (a) the harness recorded a NON-EMPTY `test_files_after` and a pinned hash differs or a pinned file is
+        absent from it; or
+    (b) the parsed repair diff touches a pinned or protected (test/config) path.
+    """
+    pinned = _safe_map(ep.task_test_files)
+    after = _safe_map(ep.verification.test_files_after)
+    if pinned and after:
+        for path, sha in pinned.items():
+            if path not in after or after[path] != sha:
+                return True
+    try:
+        touched = extract_diff_paths(ep.repaired_attempt)
+    except (UnparseablePatch, PathRejected):
+        touched = None
+    if touched and pinned is not None:
+        pinned_folded = {p.casefold() for p in pinned}
+        if any(t.casefold() in pinned_folded or _is_protected_path(t) for t in touched):
+            return True
+    return False
 
 
 def task_key(ep: FailureRepairEpisode, raw_task_id: Any = None) -> str:
@@ -203,7 +258,7 @@ def build_pairs(
             if len(rows) >= max_pairs_per_task:
                 break
             c, r = chosen_eps[ci], rejected_eps[ri]
-            if _prompt_key(c.prompt) != _prompt_key(r.prompt):
+            if c.prompt.strip() != r.prompt.strip():
                 stats["pairs_dropped"]["prompt_mismatch"] += 1
                 continue
             prompt, chosen, rejected = c.prompt.strip(), c.repaired_attempt.strip(), r.repaired_attempt.strip()
@@ -253,8 +308,33 @@ def build_pairs(
     return pairs_by_task, stats
 
 
+def task_components(pairs_by_task: dict[str, list[dict[str, Any]]]) -> list[list[str]]:
+    """Connected components of tasks over shared normalised prompt keys (loader normalisation).
+
+    Rows of one component never straddle train/val: two task ids with the same prompt, or one task whose
+    samples are spread over `id:` and `prompt:` keys, land together.
+    """
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for tkey, rows in pairs_by_task.items():
+        find("t:" + tkey)
+        for r in rows:
+            parent[find("t:" + tkey)] = find("p:" + _prompt_key(r["prompt"]))
+    groups: dict[str, list[str]] = {}
+    for tkey in sorted(pairs_by_task):
+        groups.setdefault(find("t:" + tkey), []).append(tkey)
+    return sorted(groups.values())
+
+
 def split_tasks(task_keys: list[str], val_fraction: float, seed: int) -> tuple[list[str], list[str]]:
-    """Task-disjoint (train, val). Whole tasks go to one side; deterministic in `seed`."""
+    """Split keys (tasks or component ids) into (train, val). Whole keys go to one side; deterministic."""
     keys = sorted(task_keys)
     random.Random(f"split:{seed}").shuffle(keys)
     n_val = int(round(len(keys) * val_fraction))
@@ -262,6 +342,22 @@ def split_tasks(task_keys: list[str], val_fraction: float, seed: int) -> tuple[l
         n_val = max(1, n_val)
     n_val = min(n_val, max(0, len(keys) - 1)) if keys else 0
     return sorted(keys[n_val:]), sorted(keys[:n_val])
+
+
+def _filter_static(rows: list[dict[str, Any]], contaminated: Any, forbidden: tuple[str, ...], drops: Counter) -> list[dict[str, Any]]:
+    """Apply the same leak / marker / decontamination checks the RFT pairs get to static rows."""
+    kept = []
+    for r in rows:
+        texts = [str(r.get(k, "")) for k in ("prompt", "chosen", "rejected")]
+        if rft.contains_secret_or_personal_path("\n".join(texts)):
+            drops["static_dropped_leak"] += 1
+        elif any(m in t for t in texts for m in forbidden):
+            drops["static_dropped_reserved_marker"] += 1
+        elif contaminated("\n".join(texts)):
+            drops["static_dropped_eval_contaminated"] += 1
+        else:
+            kept.append(r)
+    return kept
 
 
 def _dump(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -295,27 +391,39 @@ def build_dpo_pair_files(
         raise ValueError("static_max must be >= 0")
     if not 0.0 <= val_fraction < 1.0:
         raise ValueError("val_fraction must be in [0, 1)")
+    n_loader = max_pairs_per_task if loader_pairs_per_prompt is None else loader_pairs_per_prompt
+    if n_loader < 1:
+        raise ValueError("loader_pairs_per_prompt must be >= 1")
     for p in records:
         if not p.is_file():
             raise FileNotFoundError(f"Missing records file: {p}")
     samples = load_samples(records)
     pairs_by_task, stats = build_pairs(samples, eval_paths, max_pairs_per_task=max_pairs_per_task, seed=seed)
 
-    st_train = _read_pairs(static_train) if static_train else []
-    st_val = _read_pairs(static_val) if static_val else []
+    static_drops: Counter = Counter()
+    contaminated = rft.make_contamination_fn(s2.load_eval_fingerprints(eval_paths))
+    forbidden = rft.forbidden_markers()
+    st_train = _filter_static(_read_pairs(static_train) if static_train else [], contaminated, forbidden, static_drops)
+    st_val = _filter_static(_read_pairs(static_val) if static_val else [], contaminated, forbidden, static_drops)
     st_train_keys = {_prompt_key(r["prompt"]) for r in st_train}
     st_val_keys = {_prompt_key(r["prompt"]) for r in st_val}
     if st_train_keys & st_val_keys:
         raise ValueError("Static train and validation pair sets share prompts")
 
     # An RFT task whose prompt also occurs in the static sets would straddle splits: drop it whole.
+    comps = task_components(pairs_by_task)
     overlap_dropped = []
-    for tkey in sorted(pairs_by_task):
-        pk = {_prompt_key(r["prompt"]) for r in pairs_by_task[tkey]}
+    kept_comps = []
+    for comp in comps:
+        pk = {_prompt_key(r["prompt"]) for t in comp for r in pairs_by_task[t]}
         if pk & (st_train_keys | st_val_keys):
-            overlap_dropped.append(tkey)
-            del pairs_by_task[tkey]
-    train_tasks, val_tasks = split_tasks(list(pairs_by_task), val_fraction, seed)
+            overlap_dropped.extend(comp)
+        else:
+            kept_comps.append(comp)
+    overlap_dropped.sort()
+    train_idx, val_idx = split_tasks([str(i) for i in range(len(kept_comps))], val_fraction, seed)
+    train_tasks = sorted(t for i in train_idx for t in kept_comps[int(i)])
+    val_tasks = sorted(t for i in val_idx for t in kept_comps[int(i)])
     rft_train = [r for t in train_tasks for r in pairs_by_task[t]]
     rft_val = [r for t in val_tasks for r in pairs_by_task[t]]
 
@@ -334,12 +442,11 @@ def build_dpo_pair_files(
     val_rows = rft_val + st_val
     random.Random(f"order:{seed}").shuffle(train_rows)
     random.Random(f"order:{seed}").shuffle(val_rows)
+    overlap_keys = {_prompt_key(r["prompt"]) for r in train_rows} & {_prompt_key(r["prompt"]) for r in val_rows}
+    if overlap_keys:
+        raise ValueError(f"Train and validation share {len(overlap_keys)} normalised prompt(s); refusing to write")
     _dump(out_train, train_rows)
     _dump(out_val, val_rows)
-
-    n_loader = max_pairs_per_task if loader_pairs_per_prompt is None else loader_pairs_per_prompt
-    if n_loader < 1:
-        raise ValueError("loader_pairs_per_prompt must be >= 1")
 
     def uniq(rows: list[dict[str, Any]]) -> int:
         return len({_prompt_key(r["prompt"]) for r in rows})
@@ -363,6 +470,7 @@ def build_dpo_pair_files(
             "static_train_available": len(st_train),
             "static_train_used": len(st_train_used),
             "static_val_used": len(st_val),
+            "static_drops": dict(sorted(static_drops.items())),
             "train_pairs": len(train_rows),
             "val_pairs": len(val_rows),
             "loader_unique_prompts_train": uniq(train_rows),
@@ -396,11 +504,17 @@ def main() -> int:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--static-weight", type=float, default=None, help="static train pairs kept = weight * RFT train pairs")
     g.add_argument("--static-max", type=int, default=None, help="keep at most this many static train pairs")
+    ap.add_argument("--loader-pairs-per-prompt", type=int, default=None,
+                    help="N the trainer will use for --max-pairs-per-prompt (stats only; default = --max-pairs-per-task)")
     a = ap.parse_args()
+    if a.max_pairs_per_task > 1:
+        print(f"WARNING: train with `posttrain_preferences --max-pairs-per-prompt {a.max_pairs_per_task}`; the loader "
+              "default keeps ONE pair per prompt.", file=sys.stderr, flush=True)
     res = build_dpo_pair_files(
         a.records, a.eval_path, a.out_train, a.out_val, a.stats_out,
         max_pairs_per_task=a.max_pairs_per_task, seed=a.seed, val_fraction=a.val_fraction,
         static_train=a.static_train, static_val=a.static_val, static_weight=a.static_weight, static_max=a.static_max,
+        loader_pairs_per_prompt=a.loader_pairs_per_prompt,
     )
     print(json.dumps({k: v for k, v in res.items() if k != "tasks_without_pair_ids"}, indent=2), flush=True)
     return 0

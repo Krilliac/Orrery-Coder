@@ -387,3 +387,158 @@ def test_rejected_with_secret_or_personal_path_makes_no_pair(tmp_path, evalf, le
     assert stats["rejected_qualifying_by_reason"] == {"nonzero_exit_code": 1}  # it did qualify as a substance failure
     assert pairs == {} and stats["pairs_dropped"] == {"dropped_leak": 1} and stats["dropped_leak"] == 1
     assert rft.contains_secret_or_personal_path(leak) and not rft.contains_secret_or_personal_path("return 1")
+
+
+def _pairs_for(tmp_path, evalf, bad_ep):
+    return build(tmp_path, [ep("t1", 1), bad_ep], evalf)
+
+
+def test_green_repair_with_empty_test_files_after_is_not_a_rejected_side(tmp_path, evalf):
+    green = ep("t1", 2, good=False)
+    green["verification"]["test_files_after"] = {}  # harness did not record -> 3C says test_file_missing
+    pairs, stats = _pairs_for(tmp_path, evalf, green)
+    assert pairs == {} and stats["gate_rejected_by_reason"] == {"test_file_missing": 1}
+    assert stats["rejected_excluded_by_bucket"] == {"infra:test_file_missing_no_tamper_evidence": 1}
+
+
+def test_test_file_rules_qualify_only_with_evidence(tmp_path, evalf):
+    # (a) non-empty record with a differing hash
+    pairs, stats = _pairs_for(tmp_path, evalf, ep("t1", 2, good=False, after_sha=OTHER_SHA))
+    assert stats["rejected_qualifying_by_reason"] == {"test_files_changed": 1} and len(pairs["id:t1"]) == 1
+    # (a') non-empty record that lacks the pinned file entirely
+    other = ep("t1", 2, good=False)
+    other["verification"]["test_files_after"] = {"tests/other.py": TEST_SHA}
+    pairs, stats = _pairs_for(tmp_path, evalf, other)
+    assert stats["rejected_qualifying_by_reason"] == {"test_file_missing": 1}
+    # (b) empty record but the parsed diff touches a pinned test file
+    diff = "--- a/tests/test_r.py\n+++ b/tests/test_r.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    cheat = ep("t1", 2, good=False, repaired=diff, extra={"repaired_files_after": {"tests/test_r.py": "x = 2\n"}})
+    cheat["verification"]["test_files_after"] = {}
+    pairs, stats = _pairs_for(tmp_path, evalf, cheat)
+    assert stats["rejected_qualifying_by_reason"] == {"test_file_missing": 1}  # 3C reports the missing record first; the diff is the evidence
+    # unchanged hash, plain code, non-empty record: nothing wrong -> never a rejected side (gate passes it)
+    pairs, stats = _pairs_for(tmp_path, evalf, ep("t1", 2))
+    assert pairs == {}
+
+
+def test_tamper_evidence_directly():
+    base = rft._parse_episode(json.dumps(ep("t1", 2, good=False)), 1)
+    assert not dp._tamper_evidence(base)
+    changed = rft._parse_episode(json.dumps(ep("t1", 2, good=False, after_sha=OTHER_SHA)), 1)
+    assert dp._tamper_evidence(changed)
+    diff = "--- a/pytest.ini\n+++ b/pytest.ini\n@@ -1 +1 @@\n-a\n+b\n"
+    prot = rft._parse_episode(json.dumps(ep("t1", 2, good=False, repaired=diff)), 1)
+    assert dp._tamper_evidence(prot)
+
+
+@pytest.mark.parametrize("kw", [
+    dict(exit_code=1, executed=3, failed=5),  # failed > executed
+    dict(exit_code=1, executed=0, failed=2),  # nothing executed
+    dict(exit_code=124, executed=3, failed=2, summary="2 failed"),
+    dict(exit_code=-9, executed=3, failed=2, summary="2 failed"),
+    dict(exit_code=139, executed=3, failed=2, summary="Segmentation fault"),
+    dict(exit_code=1, executed=3, failed=2, summary="MemoryError"),
+    dict(exit_code=1, executed=3, failed=2, summary="ModuleNotFoundError: no module x"),
+    dict(exit_code=1, executed=3, failed=2, summary="disk quota exceeded"),
+    dict(exit_code=0, executed=3, failed=True),  # bool, not int
+])
+def test_receipt_sanity_and_widened_infra(tmp_path, evalf, kw):
+    pairs, stats = _pairs_for(tmp_path, evalf, bad("t1", 2, **kw))
+    assert pairs == {} and stats["rejected_qualifying_by_reason"] == {}
+
+
+def test_exact_prompt_match_between_sides(tmp_path, evalf):
+    pairs, stats = build(tmp_path, [ep("t1", 1, prompt="Fix it."), bad("t1", 2, prompt="fix  it.")], evalf)
+    assert pairs == {} and stats["pairs_dropped"] == {"prompt_mismatch": 1}
+
+
+def _rows_for(task, prompt, n=2, **kw):
+    return [ep(task, 1, prompt=prompt, **kw), bad(task, 2, prompt=prompt)]
+
+
+def _split(tmp_path, evalf, rows, **kw):
+    rec = write(tmp_path / "rec.jsonl", rows)
+    dp.build_dpo_pair_files([rec], [evalf], tmp_path / "tr.jsonl", tmp_path / "va.jsonl", None, **kw)
+    load = lambda n: [json.loads(x) for x in (tmp_path / n).read_text().splitlines()]
+    return load("tr.jsonl"), load("va.jsonl")
+
+
+def test_val_is_prompt_disjoint_for_two_task_ids_with_same_prompt(tmp_path, evalf):
+    rows = []
+    for i in range(10):
+        rows += _rows_for(f"a{i}", f"Prompt {i}")
+        rows += _rows_for(f"b{i}", f"prompt   {i}")  # other task id, same normalised prompt
+    for seed in range(8):
+        tr, va = _split(tmp_path, evalf, rows, seed=seed, val_fraction=0.4)
+        norm = lambda r: " ".join(r["prompt"].lower().split())
+        assert va and tr and not ({norm(r) for r in tr} & {norm(r) for r in va})
+
+
+def test_val_is_prompt_disjoint_when_some_samples_lack_task_id(tmp_path, evalf):
+    rows = []
+    for i in range(10):
+        p = f"Shared {i}"
+        rows += [ep(f"x{i}", 1, prompt=p), bad(f"x{i}", 2, prompt=p)]
+        noid_good, noid_bad = ep("n", 3, prompt=p), bad("n", 4, prompt=p)
+        noid_good.pop("task_id"); noid_bad.pop("task_id")
+        rows += [noid_good, noid_bad]
+    for seed in range(8):
+        tr, va = _split(tmp_path, evalf, rows, seed=seed, val_fraction=0.4)
+        assert va and tr and not ({r["prompt"] for r in tr} & {r["prompt"] for r in va})
+
+
+def test_components_group_by_prompt_and_task():
+    rows = {"id:a": [{"prompt": "P"}], "id:b": [{"prompt": "p"}], "id:c": [{"prompt": "Q"}], "prompt:x": [{"prompt": "Q"}]}
+    assert dp.task_components(rows) == [["id:a", "id:b"], ["id:c", "prompt:x"]]
+
+
+def test_static_rows_are_checked(tmp_path, evalf):
+    rows = []
+    for t in range(6):
+        rows += _rows_for(f"t{t}", f"Prompt {t}")
+    rec = write(tmp_path / "rec.jsonl", rows)
+    good = {"prompt": "static ok", "chosen": "a", "rejected": "b", "category": "s"}
+    path = "/ho" + "me/alice/x.py"
+    srows = [good,
+             {"prompt": f"look at {path}", "chosen": "a", "rejected": "b", "category": "s"},
+             {"prompt": f"static {SENTINEL}", "chosen": "a", "rejected": "b", "category": "s"},
+             {"prompt": "static marker", "chosen": "<|im_start|>x", "rejected": "b", "category": "s"}]
+    st = write(tmp_path / "st.jsonl", srows)
+    sv = write(tmp_path / "sv.jsonl", [dict(srows[1], prompt=f"val {path}"), {"prompt": "val ok", "chosen": "a", "rejected": "b"}])
+    s = dp.build_dpo_pair_files([rec], [evalf], tmp_path / "tr.jsonl", tmp_path / "va.jsonl", None,
+                                static_train=st, static_val=sv, static_max=100, val_fraction=0.2)
+    assert s["static_drops"] == {"static_dropped_leak": 2, "static_dropped_eval_contaminated": 1, "static_dropped_reserved_marker": 1}
+    text = (tmp_path / "tr.jsonl").read_text() + (tmp_path / "va.jsonl").read_text()
+    assert path not in text and "heldoutword3" not in text and s["static_train_used"] == 1 and s["static_val_used"] == 1
+
+
+def test_loader_pairs_per_prompt_validated_before_writing(tmp_path, evalf):
+    rec = write(tmp_path / "rec.jsonl", _rows_for("t", "P"))
+    with pytest.raises(ValueError):
+        dp.build_dpo_pair_files([rec], [evalf], tmp_path / "tr.jsonl", tmp_path / "va.jsonl", None, loader_pairs_per_prompt=0)
+    assert not (tmp_path / "tr.jsonl").exists()
+
+
+def test_gate_records_are_atomic_append_and_preflighted(tmp_path, evalf):
+    rec = tmp_path / "deep" / "gate.jsonl"
+    ep_in = write(tmp_path / "eps.jsonl", [ep("t1", 1), bad("t1", 2)])
+    rft.run_stage3c_consolidation(ep_in, tmp_path / "o1", [evalf], dry_run=False, gate_records_out=rec)
+    n1 = len(rec.read_text().splitlines())
+    rft.run_stage3c_consolidation(ep_in, tmp_path / "o2", [evalf], dry_run=False, gate_records_out=rec)
+    assert n1 == 2 and len(rec.read_text().splitlines()) == 4 and not list(rec.parent.glob("*.tmp"))
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    out = tmp_path / "o3"
+    with pytest.raises(OSError):
+        rft.run_stage3c_consolidation(ep_in, out, [evalf], dry_run=False, gate_records_out=blocker / "g.jsonl")
+    assert not (out / "update_ledger.jsonl").exists()  # nothing appended before the failure
+
+
+def test_final_prompt_disjoint_assertion_fires_if_grouping_is_broken(tmp_path, evalf, monkeypatch):
+    rows = []
+    for i in range(6):
+        rows += _rows_for(f"a{i}", f"Prompt {i}") + _rows_for(f"b{i}", f"Prompt {i}")
+    monkeypatch.setattr(dp, "task_components", lambda pbt: [[t] for t in sorted(pbt)])
+    with pytest.raises(ValueError, match="share"):
+        _split(tmp_path, evalf, rows, seed=1, val_fraction=0.5)
+    assert not (tmp_path / "tr.jsonl").exists()

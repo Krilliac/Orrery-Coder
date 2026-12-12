@@ -146,23 +146,28 @@ def _write_gate_records(
         new_lines = [ln for ln in fh.read().decode("utf-8").splitlines() if ln.strip()]
     if len(new_lines) != len(episodes):
         raise RuntimeError(f"ledger grew by {len(new_lines)} entries for {len(episodes)} episodes")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as fh:
-        for ep, raw in zip(episodes, new_lines):
-            led = json.loads(raw)
-            fh.write(
-                json.dumps(
-                    {
-                        "episode": dataclasses.asdict(ep),
-                        "status": led.get("status"),
-                        "reason": led.get("reason"),
-                        "content_sha256": led.get("content_sha256"),
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-                + "\n"
+    out_lines = []
+    for ep, raw in zip(episodes, new_lines):
+        led = json.loads(raw)
+        out_lines.append(
+            json.dumps(
+                {
+                    "episode": dataclasses.asdict(ep),
+                    "status": led.get("status"),
+                    "reason": led.get("reason"),
+                    "content_sha256": led.get("content_sha256"),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
             )
+            + "\n"
+        )
+    # Atomic append: existing records + this run's, written to a temp file then renamed over the target,
+    # so a failure never leaves a half-written side file.
+    existing = path.read_bytes() if path.is_file() else b""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(existing + "".join(out_lines).encode("utf-8"))
+    os.replace(tmp, path)
     return len(episodes)
 
 
@@ -207,6 +212,10 @@ def run_stage3c_consolidation(
             if rec.get("status") == "accepted" and rec.get("content_sha256"):
                 prior_hashes.add(str(rec["content_sha256"]))
 
+    if gate_records_out is not None:  # fail before anything is appended if the side file cannot be written
+        gate_records_out.parent.mkdir(parents=True, exist_ok=True)
+        with gate_records_out.open("ab"):
+            pass
     ledger_offset = ledger_out.stat().st_size if ledger_out.is_file() else 0
     summary = consolidate_episodes(
         episodes,
