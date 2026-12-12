@@ -439,7 +439,7 @@ def _resume_process(pid: int, handle: int | None = None) -> None:
         raise OSError(f"could not resume process {pid}")
 
 
-def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) -> tuple[subprocess.Popen, "_ProcessGroup"]:
+def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES, sample: bool = True) -> tuple[subprocess.Popen, "_ProcessGroup"]:
     """Start ``argv`` already inside its kill group. Windows: created suspended, put in a job object, then resumed, so
     no descendant can exist outside the job. POSIX starts a new process group;
     descendants that leave it escape group cleanup.
@@ -469,7 +469,8 @@ def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) 
                 memory_bytes = JOB_MEMORY_BYTES
         limited_argv = [sys.executable, "-I", "-S", "-B", bootstrap, str(memory_bytes),
                         str(JOB_ACTIVE_PROCESSES), str(JOB_CPU_SECONDS),
-                        *(["--cgroup-procs", cgroup.procs, "--sample-exec", support.run_as[2]] if cgroup is not None else []),
+                        *(["--cgroup-procs", cgroup.procs] if cgroup is not None else []),
+                        *(["--sample-exec", support.run_as[2]] if cgroup is not None and sample else []),
                         *(["--data-bytes", str(JOB_MEMORY_BYTES)] if memory_bytes != JOB_MEMORY_BYTES else []), *argv]
         try:
             proc = subprocess.Popen(limited_argv, **kwargs)
@@ -584,16 +585,18 @@ def capture_bounded(proc, group, *, timeout: float, limit: int = 64 << 10) -> tu
 
 
 def spawn_contained(argv, kwargs, *, timeout, memory_bytes=JOB_MEMORY_BYTES,
-                    active_processes=JOB_ACTIVE_PROCESSES):
+                    active_processes=JOB_ACTIVE_PROCESSES, sample=True):
     """Create a contained child before it can execute. Caller enforces wall timeout.
 
     Windows jobs enforce aggregate memory, CPU and process ceilings. POSIX uses
     per-process AS/CPU/file-size limits plus original-process-group cleanup, and preserves
     the real user's inherited NPROC limit (see _posix_exec_limits.py).
+    ``sample=False`` is for harness-written code only (the template restore): it still gets the cgroup and limits but stays
+    the evaluator's uid; never pass it for anything a model produced.
     Caller-supplied limits must be one of the fixed ceilings (``MANAGED_RUNTIME_MEMORY_BYTES`` is POSIX-only).
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
     if memory_bytes not in _ALLOWED_MEMORY_BYTES or active_processes != JOB_ACTIVE_PROCESSES:
         raise ValueError("custom process limits are not supported")
-    return _spawn(argv, kwargs, memory_bytes)
+    return _spawn(argv, kwargs, memory_bytes, sample)

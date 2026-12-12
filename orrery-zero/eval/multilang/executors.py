@@ -228,7 +228,7 @@ class ProcOutcome(NamedTuple):
 
 
 def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL,
-                managed_runtime: bool = False) -> ProcOutcome:
+                managed_runtime: bool = False, harness_code: bool = False) -> ProcOutcome:
     """Run with a wall timeout, then close the Windows job or original POSIX group.
 
     POSIX descendants that leave the group escape its cleanup.
@@ -239,7 +239,7 @@ def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = 
     Limits are per process, not aggregated: with N workers the total can be a multiple.  No filesystem or network isolation.
     """
     t0 = time.monotonic()
-    limits = {"memory_bytes": MANAGED_RUNTIME_MEMORY_BYTES} if managed_runtime else {}
+    limits = {"memory_bytes": MANAGED_RUNTIME_MEMORY_BYTES, "sample": not harness_code} if managed_runtime else {}
     try:
         proc, group = spawn_contained(argv, dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE), timeout=timeout, **limits)
@@ -677,7 +677,7 @@ def ensure_cs_template() -> tuple:
                 err = f"cannot prepare template dir {d}: {exc}"
                 continue
             out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(d), env=_dotnet_env(str(d)),
-                              timeout=300, managed_runtime=True)
+                              timeout=300, managed_runtime=True, harness_code=True)  # harness-written project: no model code
             if out.returncode == 0 and (d / "obj" / "project.assets.json").is_file():
                 (d / "Program.cs").unlink()
                 _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = d, None, None
