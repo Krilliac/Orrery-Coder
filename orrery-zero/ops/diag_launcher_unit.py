@@ -53,6 +53,55 @@ for label, extra in (("(0) neither", {}), ("(1) TMPDIR only", {"TMPDIR": "/tmp"}
 print("DIAG summary:", res)
 EXIT = 0 if res["(3) both"] else 1
 
+# What does `dotnet restore` want from nuget.org on this SDK (the Ubuntu source-built 8.0.134 fails with NU "Unable to load the
+# service index" inside the unit, which has no network)?  Layout, then a detailed restore in the full unit, then offline variants.
+dn_dir = os.path.dirname(os.path.realpath(dotnet))
+for cmd in (["sh", "-c", f"ls -la {dn_dir}/packs {dn_dir}/library-packs {dn_dir}/shared/* 2>&1 | head -40"],
+            ["sh", "-c", f"ls {dn_dir}/sdk/*/ | head -30; ls {dn_dir}/sdk/*/Microsoft.NETCoreSdk.BundledVersions.props"],
+            ["sh", "-c", f"grep -E 'TargetingPackVersion|LatestRuntimeFrameworkVersion|KnownILLinkPack|KnownAppHostPack' -m12 {dn_dir}/sdk/*/Microsoft.NETCoreSdk.BundledVersions.props | cut -c1-200"],
+            [dotnet, "--info"]):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    print("DIAG layout $", " ".join(cmd[-1:])[:90], flush=True)
+    for ln in (r.stdout + r.stderr).splitlines()[:45]:
+        print("DIAG   .", ln[:200], flush=True)
+EMPTY_FEED = os.path.join(root, "emptyfeed"); os.makedirs(EMPTY_FEED, exist_ok=True); os.chmod(EMPTY_FEED, 0o755)
+CSPROJ_FULL = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "eval", "multilang", "executors.py"), encoding="utf-8").read()
+m = re.search(r'_CSPROJ = """(.*?)"""', CSPROJ_FULL, re.S)
+TEMPLATE_CSPROJ = m.group(1).format(tfm="net8.0") if m else CSPROJ
+
+
+def restore_variant(label, extra_args, csproj=None, show=False):
+    launch = os.path.join(root, "d" + secrets.token_hex(5)); os.makedirs(launch, mode=0o711)
+    work = os.path.join(launch, "work"); os.mkdir(work, 0o700); os.chown(work, pw.pw_uid, pw.pw_gid)
+    open(os.path.join(work, "app.csproj"), "w").write(csproj or TEMPLATE_CSPROJ); os.chown(os.path.join(work, "app.csproj"), pw.pw_uid, pw.pw_gid)
+    props = L.fixed_properties(types.SimpleNamespace(sample_user=user, cpu_quota="100%", inaccessible=[]), work, 120)
+    env = {**BASE, "TMPDIR": work, "HOME": work, "DOTNET_CLI_HOME": work, "XDG_RUNTIME_DIR": "/tmp"}
+    full = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", f"--unit=orrery-diag-{secrets.token_hex(4)}", *props,
+            *[f"--setenv={k}={v}" for k, v in env.items()], "--", "/usr/bin/env", "--ignore-signal=XFSZ", "--", dotnet, "restore", "app.csproj", "-nologo", *extra_args]
+    r = subprocess.run(full, capture_output=True, text=True, timeout=300)
+    print(f"DIAG restore[{label}]: exit={r.returncode} | {first_line(r)}", flush=True)
+    if show:
+        out = (r.stdout + r.stderr).splitlines()
+        pat = re.compile(r"[Pp]ack|KnownFramework|ILLink|apphost|AppHost|Downloading|GET |Resolv|NU1\d\d\d|Package|nuget\.org|FallbackFolder|Sources", re.I)
+        hits = [ln for ln in out if pat.search(ln)]
+        print(f"DIAG   detailed lines={len(out)} matching={len(hits)}", flush=True)
+        for ln in hits[:70]:
+            print("DIAG   d", ln.strip()[:240], flush=True)
+    shutil.rmtree(launch, ignore_errors=True)
+    return r.returncode == 0
+
+
+restore_variant("template csproj, plain", [])
+restore_variant("template csproj, -v:detailed", ["-v:detailed"], show=True)
+restore_variant("tiny csproj, -v:detailed", ["-v:detailed"], csproj=CSPROJ, show=True)
+restore_variant("--source emptyfeed", ["--source", EMPTY_FEED])
+restore_variant("--source emptyfeed + RestoreIgnoreFailedSources", ["--source", EMPTY_FEED, "-p:RestoreIgnoreFailedSources=true"])
+restore_variant("NuGetAudit=false", ["-p:NuGetAudit=false"])
+restore_variant("TargetLatestRuntimePatch=false", ["-p:TargetLatestRuntimePatch=false"])
+restore_variant("no analyzers/trim/aot packs", ["-p:EnableTrimAnalyzer=false", "-p:EnableAotAnalyzer=false", "-p:EnableSingleFileAnalyzer=false", "-p:PublishTrimmed=false"])
+restore_variant("all offline knobs", ["--source", EMPTY_FEED, "-p:RestoreIgnoreFailedSources=true", "-p:TargetLatestRuntimePatch=false",
+                                     "-p:DisableImplicitNuGetFallbackFolder=true"])
+
 # the empty-body PowerShell items that unexpectedly passed on Linux (CI run 48930270568): rc/stdout/stderr, three times each
 pwsh = shutil.which("pwsh")
 if pwsh:

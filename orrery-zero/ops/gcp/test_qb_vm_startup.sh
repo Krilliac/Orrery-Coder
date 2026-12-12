@@ -80,7 +80,10 @@ chmod 755 "$T"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@invalid
 git init -q "$T/mini"
 printf 'x\n' > "$T/mini/file.txt"
-(cd "$T/mini" && git add file.txt && git commit -q -m init && git bundle create "$T/parts/repo.bundle" HEAD >/dev/null 2>&1)
+# the startup script installs the sample launcher from the repository bundle and fails closed without it
+mkdir -p "$T/mini/orrery-zero/ops/gcp"
+cp "$HERE/orrery_sample_launcher.py" "$T/mini/orrery-zero/ops/gcp/orrery_sample_launcher.py"
+(cd "$T/mini" && git add file.txt orrery-zero/ops/gcp/orrery_sample_launcher.py && git commit -q -m init && git bundle create "$T/parts/repo.bundle" HEAD >/dev/null 2>&1)
 
 cat > "$T/mock_gcs.py" <<'PY'
 import http.server, json, os, sys
