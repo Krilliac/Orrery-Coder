@@ -221,7 +221,7 @@ outer optimiser applies the averaged change. Orrery's implementation ("Asymmetri
 | Shard split | `--worker-weights 0.70,0.30`: disjoint shard split | |
 | Token share per sync round (observed) | ≈ 75 % (merge weight 0.746) | ≈ 25 % |
 | Newton-Schulz mode | `turbo4` | `standard` |
-| Evaluation | every 500 steps | none (`--eval-every 0`) |
+| Evaluation | every 500 steps (the current local DiLoCo run uses `--eval-every 250`) | none (`--eval-every 0`) |
 
 - Synchronisation every 50 coordinator inner steps (`--sync-every 50`), asynchronous pull
   (`--diloco-async-pull`, `--diloco-lead-mult 0.75`, wait for the worker up to 300 s).
@@ -500,6 +500,31 @@ pull time (e.g. `hf_step_0013426`, cloud step 826, carries the cloud-step-1,000 
 the fix use the evaluation at or before the checkpoint's own step (ledger: "Known issues" in
 [orrery-zero/ops/README.md](../orrery-zero/ops/README.md)).
 
+#### 6.4.1 Why Stage 1 val swings (measured 2026-12-12 UTC)
+
+The swings are consistent with the data rather than with the DiLoCo combine step between the two GPUs or with any
+settings change. Measured outside the repository from the run's metrics and a step-exact reconstruction of the
+coordinator's training stream (zlib-compressibility against logged loss, r = 0.67).
+
+- The Stage 1 val set (`val.bin`, about 2.0 M tokens, an unshuffled slice) is dominated by one PyQt resource file,
+  `icons_rc.py`, which stores PNG bytes as `\xNN` hex escapes. It is **21 % of val tokens and about 37 % of val bits**.
+- Val spikes are associated with similar hex-escape resource files (pyrcc `*_rc.py`, 100 k to 490 k tokens each) passing
+  through the training stream. One such file can fill most of a 262 k-token step.
+- Evals with such a document in the preceding 250 steps averaged **+0.082 bpb above trend**, against **-0.005**
+  otherwise (n = 7 against 31, permutation p = 0.0017).
+- The jump from 0.661 at step 28,750 to 0.703 at step 29,000 (about 0.04) is consistent with one of these, a blob at
+  steps 28,811 to 28,812. Larger spikes (up to about 0.29) occur elsewhere, see the table above. The live local DiLoCo
+  run evaluates every 250 steps (`--eval-every 250`, `--val-tokens 2000896`), which is why 28,750 and 29,000 are eval
+  steps.
+- Training data order is globally shuffled, so the spikes are not a run of one language. The eval is deterministic.
+
+> **In plain words.** A few files that are mostly long strings of escaped bytes (embedded icons) are very hard to
+> predict. When one passes through training, the next eval looks worse; and one such file is a large part of the val
+> set itself. The model did not necessarily get worse.
+
+Consequence: regressions are measured on a **clean val**, which excludes documents with more than 30 % `\x`-escape
+tokens, and the raw figure is still reported next to it (`orrery/eval_val_by_lang.py`, section 11.1).
+
 > **In plain words.** Bits per byte asks: "if the model were used to compress this held-out code, how
 > many bits would each character cost?" Fewer bits means better prediction. The home run and the cloud
 > run are scored on two different held-out samples, like two different exams, so their scores cannot
@@ -730,25 +755,56 @@ coding results in [EVALUATION.md](../EVALUATION.md) apply to it.
 Everything in this section is **planned**. The scripts are dry runs kept in the run directory (not in
 the repository); USD 0 has been spent on them.
 
-| Stage | Plan |
-|---|---|
-| 1 (current) | 15.0 B tokens (12.75 B pre-decay), sequence 2,048, local 2-GPU DiLoCo + cloud relay |
-| 2: 4K anneal | Forks from the 12.75 B pre-decay Stage 1 checkpoint (so the planned total is 12.75 B + ~5.5 B ≈ 18.25 B tokens; the Stage 1 decay to 15 B is not on this path). HF Jobs `rtx-pro-6000`, USD 100 cap (~36.4 h, ~5.5 B tokens est.); recipe `d1-stage2-4k` (`TRAIN_RECIPES` in `orrery_cloud_train.py`): sequence 4,096, RoPE $\theta$ 50,000, re-initialised control rows, Muon lr $6 \times 10^{-4}$, AdamW lr $3 \times 10^{-4}$, warmup 100. Mix: `pretrain_v4_fim` 0.32, `opencode_instruct` 0.26, `tool_chat_test` 0.16, `repo_4k_fim` 0.14, `math_prose_anneal` 0.12 (3.89 B unique tokens; 24 decontamination suites) |
-| 2.5: 8K tail (optional) | `d1-stage2-8k-tail`: sequence 8,192, RoPE $\theta$ 150,000, gradient checkpointing, Muon lr $2 \times 10^{-4}$, AdamW lr $10^{-4}$, warmup 50, ~500 M tokens, cosine (`TRAIN_RECIPES` in `orrery_cloud_train.py`) |
-| 3A: SFT polish | local, sequence 4,096, ~120 M tokens |
-| 3B: preference tuning (DPO) | `orrery/posttrain_preferences.py`, 400 steps, lr $5 \times 10^{-6}$, $\beta = 0.1$, 3,083 train / 162 validation pairs |
-| 3C: RFT consolidation | `orrery-zero/factory/stage3c_rft_consolidate.py`; only samples that pass execution gates (exit 0, ≥ 1 test executed, 0 failed, non-empty change, no secrets, decontaminated) and the task-pinned anti-reward-hacking gates (harness contract below) |
-| 3D: MTP draft head | `orrery-zero/ladder/train_mtp_head_posthoc.py`, frozen trunk (SHA-256-verified), 25 M tokens |
-| 3E: quantisation gate | llama-imatrix calibration, Q8_0 / Q6_K / Q4_K_M, `orrery-zero/eval/quant_release_gate.py` |
-| 3F: experimental | `UpdateAwareDeltaCell` CPU verification ([UPDATE-AWARE-REASONING.md](UPDATE-AWARE-REASONING.md)) |
+Amendments approved by the owner on 2026-12-12 (UTC) are marked **(approved 2026-12-12)**. The stage ids (3A to 3F) are
+unchanged; only the **order** of 3B and 3C changed, and 3A-2 is new. Run order: 1, 2, gate, 2.5, 3A, 3A-2, 3C, 3B,
+3D, 3E, 3F. The Stage 2 row is the **pre-gate draft**: the mix is not settled and the working copy is
+[STAGE2_PLAN.md §3](STAGE2_PLAN.md#3-data-mix).
+
+| Stage | Plan | Gate |
+|---|---|---|
+| 1 (current) | 15.0 B tokens (12.75 B pre-decay), sequence 2,048, local 2-GPU DiLoCo + cloud relay | Stage 1 gate baseline (per-language val bpb, quick suite), set at the first gate |
+| 2: 4K anneal | **Fork point chosen by measurement (approved 2026-12-12):** not whichever checkpoint lands at 12.75 B. Val bpb moves about 0.04 on the 28,750 → 29,000 pair (0.661 to 0.703, both eval steps of the 250-step cadence) with no settings change; larger spikes (up to about 0.29) occur elsewhere, see [§6.4](#64-noise). The jump is associated with a hex-escape resource blob in the training stream ([§6.4.1](#641-why-stage-1-val-swings-measured-2026-12-12-utc)), so the last 3 to 4 saved checkpoints before 12.75 B are scored on the quick suite and on per-language val, and Stage 2 forks from the best one or from their weight average ([STAGE2_PLAN.md §5](STAGE2_PLAN.md#5-checkpoint-weight-averaging)), whichever scores better. The planned total is then about 12.75 B + ~5.5 B ≈ 18.25 B tokens; the Stage 1 decay to 15 B is not on this path. HF Jobs `rtx-pro-6000`, USD 100 cap (~36.4 h, ~5.5 B tokens est.); recipe `d1-stage2-4k` (`TRAIN_RECIPES` in `orrery_cloud_train.py`): sequence 4,096, RoPE $\theta$ 50,000, re-initialised control rows, Muon lr $6 \times 10^{-4}$, AdamW lr $3 \times 10^{-4}$, warmup 100. **Mix (pre-gate draft, not settled):** `pretrain_v4_fim` 0.32, `opencode_instruct` 0.26, `tool_chat_test` 0.16, `repo_4k_fim` 0.14, `math_prose_anneal` 0.12 (3.89 B unique tokens; 24 decontamination suites), which are the weights of the five built families only. Weights are **pending** for the `fresh_code` family and for the assembly and compiled source-to-assembly families, and the final weights are set after the gates report real token counts; see [STAGE2_PLAN.md §3](STAGE2_PLAN.md#3-data-mix) | Stage 2 gate (new, approved 2026-12-12) |
+| 2.5: 8K tail (standard) | **Standard, no longer optional (approved 2026-12-12)**; runs after Stage 2 passes its gate, at about 0.5 B tokens, because repo-level code needs long context. `d1-stage2-8k-tail`: sequence 8,192, RoPE $\theta$ 150,000, gradient checkpointing, Muon lr $2 \times 10^{-4}$, AdamW lr $10^{-4}$, warmup 50, ~500 M tokens, cosine (`TRAIN_RECIPES` in `orrery_cloud_train.py`) | Stage 2.5 gate |
+| 3A: SFT polish | local, sequence 4,096, ~120 M tokens | Stage 3A gate |
+| 3A-2: multi-agent and tool use (planned, approved 2026-12-12) | New. Trains after 3A SFT. Teaches a delegate (sub-agent) tool call, parallel tool calls and batched workers. Data and size are to be decided | Stage 3A-2 gate |
+| 3C: RFT consolidation (now before 3B, approved 2026-12-12) | `orrery-zero/factory/stage3c_rft_consolidate.py`; only samples that pass execution gates (exit 0, ≥ 1 test executed, 0 failed, non-empty change, no secrets, decontaminated) and the task-pinned anti-reward-hacking gates (harness contract below). Its samples feed 3B | Stage 3C gate |
+| 3B: preference tuning (DPO, now after 3C, approved 2026-12-12) | `orrery/posttrain_preferences.py`, 400 steps, lr $5 \times 10^{-6}$, $\beta = 0.1$. Pairs are mined from 3C's samples (a passing fix against a failing fix for the same task) by `orrery-zero/factory/stage3c_to_dpo_pairs.py` (branch `feat/stage3c-dpo-pairs`, not on `main` yet). The existing 3,083 train / 162 validation static pairs become a fallback or supplement | Stage 3B gate |
+| 3D: MTP draft head | `orrery-zero/ladder/train_mtp_head_posthoc.py`, frozen trunk (SHA-256-verified), 25 M tokens | Stage 3D gate |
+| 3E: quantisation gate | llama-imatrix calibration, Q8_0 / Q6_K / Q4_K_M, `orrery-zero/eval/quant_release_gate.py` | its own release gate |
+| 3F: experimental | `UpdateAwareDeltaCell` CPU verification ([UPDATE-AWARE-REASONING.md](UPDATE-AWARE-REASONING.md)) | none (experiment) |
+| Experiment after Stage 2: KV-card memory (planned, approved 2026-12-12) | KV-cache document cards against retrieval-augmented generation (RAG) on the 1B model. Listed next to 3F; not a stage and not on the critical path | none (experiment) |
+
+### 11.1 Stage gates (approved 2026-12-12)
+
+Each stage ends with a fixed benchmark set and a pass bar, checked by `orrery-zero/eval/stage_gate.py` (in progress on
+branch `feat/val-by-language-and-stage-gate`, not on `main` yet). **The next stage, and any cloud spend on it, starts
+only after a pass.**
+
+- **Inputs:** the quick suite (HumanEval+, MBPP+, MultiPL-E C++, bash, PowerShell, C#), gold-answer bpb, and val bpb per
+  language.
+- **Pass rule:** no language's val bpb is worse than the previous stage's gate by more than a tolerance, and the suite
+  total is not lower. The tolerances are **to be fixed at the first gate**.
+- **Clean val (measured need 2026-12-12):** the regression measure is val bpb on a **clean** val that excludes
+  documents with more than 30 % `\x`-escape tokens ([§6.4.1](#641-why-stage-1-val-swings-measured-2026-12-12-utc)); the raw figure is still
+  reported. `eval_val_by_lang.py` gains this option (planned).
+- **Per-language val:** `orrery/eval_val_by_lang.py` (offline, in progress on the same branch, not on `main` yet) reports val bpb per language as well as
+  overall. It is used for fork-checkpoint selection, for the gates and for Stage 2 against Stage 1 comparisons.
+- **Prerequisite:** the C# benchmark scores 0 on every checkpoint because of a toolchain fault, not the model. It is
+  being fixed on branch `fix/csharp-bench-toolchain`. Until it is merged, a C# score of 0 is not a result and the suite
+  total is not comparable.
+
+> **In plain words.** A gate is a test the model must pass before we move on and spend money on the next stage. It
+> compares the new model with the previous stage, language by language, so a gain in one language cannot hide a loss in
+> another.
 
 **Stage 3C harness contract (anti reward hacking).** The Stage 3A harness, never the model, supplies `task_test_command`, `task_test_files` ({path: sha256}), `task_editable_paths` (the allowlist of files a repair may touch), optionally `task_test_sources` ({path: text} of the pinned tests, enabling the per-file weak-assertion check), and `repaired_files_after` ({path: content} of every file the repair changed after the test run, `""` for files that no longer exist). It is required for plain-code repairs too, where its keys must be exactly the one allowlisted path; for diffs its keys must equal the parsed touched set exactly (case-sensitive, after normalisation), so any mismatch, including a prefix ambiguity such as `o/src/f.py`, is `post_apply_sources_mismatch`. The harness must build `repaired_files_after` from a whole-tree snapshot diff taken before applying the repair and again after the test run, and must never derive it from its own parse of the model's text. A plain-code repair needs `task_editable_paths` to hold exactly one file, which must itself clear the test/config denylist. `exit_code`, `tests_executed` and `tests_failed` must be exact JSON integers (strings, floats and booleans are `bad_spec_types`); a malformed JSONL line is rejected as `malformed_episode_line:<n>` without aborting the batch. Allowlist and pinned membership are case-sensitive; the denylist is case-folded. Diff-like text with indented markers is `unparseable_patch`, which also over-rejects YAML or markdown inside Python strings (fails closed). The harness also measures `verification.test_files_after` after the repaired attempt ran. Files are hashed as raw bytes on disk (lowercase hex SHA-256; anything else is rejected). The gate re-runs nothing. A repair is either plain code, which targets exactly the one allowlisted file the task names, or a fully well-formed unified/git, context or `*** Begin Patch` diff; text with diff markers that does not fully parse is `unparseable_patch`. Diffs may touch only allowlisted paths, and never test files or runner/config files (`pytest.ini`, `pyproject.toml`, `conftest*.py`, `package.json`, `Makefile`, ...) even if allowlisted. Episodes without the spec are rejected as `missing_task_test_spec`. The ledger stores the hashes and receipts for audit and is never training input; training rows and DPO pairs carry none of these fields.
 
 The Stage 2/3 runbook is kept in the run directory, not in the repository. The repository copy of the Stage 2 plan (mix, schedule, gates, open items) is [STAGE2_PLAN.md](STAGE2_PLAN.md).
 
 > **In plain words.** After this first, longest phase, the plan is a shorter phase on longer files and
-> on instruction-style data, then several small "finishing" phases that teach conversation, prefer
-> better answers, and package the model in smaller file formats. None of these has been run yet.
+> on instruction-style data, then several small "finishing" phases that teach conversation and tool use,
+> keep only the answers that pass tests, prefer better answers, and package the model in smaller file formats.
+> Each phase must pass a gate before the next one starts. None of these has been run yet.
 
 ---
 
