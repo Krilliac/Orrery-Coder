@@ -38,10 +38,10 @@
 # unix socket that only that label's evaluator uid can open (bound into the run unit as /run/orrery-sample.sock; SO_PEERCRED is
 # checked again) and starts every managed-runtime launch as its own transient unit of the SYSTEM manager, as the label's
 # sample user "<label user>s" (own uid and group, owns nothing): MemoryMax 2 GiB incl. shared memory, swap 0, TasksMax, LimitAS,
-# no network, read-only system, own /dev/shm (2 GiB tmpfs) and /run, RemoveIPC, seccomp @system-service, no capabilities,
+# no network, read-only system, own /dev/shm (2 GiB tmpfs), /run and /tmp (512M 1777 tmpfs, charged to the unit's memory bound; .NET named mutexes need it), RemoveIPC, seccomp @system-service, no capabilities,
 # NoNewPrivileges; only the launch's own directory is writable.  The unit's
 # cgroup and limits belong to root, so the sample cannot touch them.  The launcher never chowns or walks by path anything the
-# evaluator controls: it makes the launch directory itself (<label>/launch/<random>, root 0711, sample-owned work and tmp), copies
+# evaluator controls: it makes the launch directory itself (<label>/launch/<random>, root 0711, sample-owned work), copies
 # the evaluator's request directory in and the results back with fd-relative, no-follow copies, and removes it; one launch at a
 # time per label (one sample uid).  The run units themselves keep NoNewPrivileges, an empty
 # capability set and no setuid/file-capability helper; the evaluator's home, tmp and var/tmp stay 0700.  The evaluator's request

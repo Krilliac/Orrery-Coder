@@ -312,14 +312,14 @@ def test_launcher_fixes_every_unit_property_itself():
         pytest.skip("launcher needs POSIX modules")
     args = types.SimpleNamespace(sample_user="qb1s")
     args.cpu_quota = "100%"
-    props = mod.fixed_properties(args, "/launch/work", "/launch/tmp", 30)
+    props = mod.fixed_properties(args, "/launch/work", 30)
     want = {"User=qb1s", "Group=qb1s", "MemoryMax=2G", "MemorySwapMax=0", "NoNewPrivileges=yes",
-            "ProtectSystem=strict", "ProtectHome=yes", "ReadWritePaths=/launch/work /launch/tmp", "RemoveIPC=yes",
-            "TemporaryFileSystem=/run /dev/shm:rw,nosuid,nodev,mode=1777,size=2G", "SystemCallFilter=@system-service",
-            "SystemCallArchitectures=native", "BindPaths=/launch/tmp:/tmp", "CapabilityBoundingSet=",
+            "ProtectSystem=strict", "ProtectHome=yes", "ReadWritePaths=/launch/work", "RemoveIPC=yes",
+            "TemporaryFileSystem=/run /dev/shm:rw,nosuid,nodev,mode=1777,size=2G /tmp:rw,nosuid,nodev,mode=1777,size=512M", "SystemCallFilter=@system-service",
+            "SystemCallArchitectures=native", "CapabilityBoundingSet=",
             "OOMPolicy=kill", "PrivateNetwork=yes", f"LimitAS={pc.MANAGED_RUNTIME_MEMORY_BYTES}", "LimitCPU=120", "LimitFSIZE=64M"}
     got = {p[len("--property="):] for p in props}
-    assert want <= got and not any(g.startswith(("NoNewPrivileges=no", "AmbientCapabilities=C")) for g in got)
+    assert want <= got and not any(g.startswith(("NoNewPrivileges=no", "AmbientCapabilities=C", "BindPaths=")) for g in got)
     assert pc.MANAGED_RUNTIME_MEMORY_BYTES == 12 << 30
 
 
@@ -375,8 +375,7 @@ def test_sample_cannot_read_or_write_the_evaluators_home_tmp_cache_template_or_o
             "try: open(sys.argv[-1]).read(); print('READ-SECRET')\n"
             "except OSError: print('DENIED-SECRET')\n")
     out = _as_sample(code, *targets, str(secret))
-    # /tmp inside the unit is the launch's own private tmp (a bind of the launch dir), so writing it is expected; the HOST /tmp
-    # is checked below
+    # /tmp inside the unit is the unit's own private tmpfs, so writing it is expected; the HOST /tmp is checked below
     host_tmp = tempfile.gettempdir()
     wrote = [ln for ln in out.stdout.splitlines() if ln.startswith(("WROTE", "LISTED")) and ln.split()[1] != host_tmp]
     assert not wrote and "READ-SECRET" not in out.stdout, out.stdout + out.stderr
@@ -670,6 +669,17 @@ def test_unit_hardening_run_and_sockets_are_hidden_and_only_the_launch_dir_is_wr
             "print('SECCOMP',[l.split()[1] for l in open('/proc/self/status') if l.startswith('Seccomp:')])")
     out = _as_sample(code)
     assert "WRITABLE []" in out.stdout and "RUNENTRIES []" in out.stdout.replace("['systemd']", "[]") and "SECCOMP ['2']" in out.stdout, out.stdout + out.stderr
+
+
+@needs_launcher
+@pytest.mark.skipif(not TC["cs"].available, reason="no dotnet")
+def test_a_named_mutex_works_in_the_sample_unit():
+    # .NET keeps named-mutex state under /tmp/.dotnet; it refuses a temp root the sample uid cannot own (CI run 48926685649:
+    # NuGet-Migrations and orrery-probe-mutex IOException), which also broke `dotnet restore`
+    src = ('class P { static void Main() { var m = new System.Threading.Mutex(false, "orrery-probe-mutex"); '
+           'm.WaitOne(); m.ReleaseMutex(); System.Console.WriteLine("MUTEX_OK"); } }\n')
+    r = ex.run_program("cs", src, allow_unsandboxed_exec=True, timeout=180)
+    assert r.passed and "MUTEX_OK" in r.stdout_tail, (r.status, r.stdout_tail, r.stderr_tail)
 
 
 @needs_launcher

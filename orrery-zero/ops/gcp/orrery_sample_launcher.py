@@ -12,7 +12,7 @@ What this process permits, exactly:
   * a request is JSON {argv, src, env, timeout, tail}.  ``src`` is a directory the evaluator owns under one of the launcher's
     scratch parents.  It is only ever opened relative to a directory fd the launcher holds, one component at a time with
     O_NOFOLLOW|O_DIRECTORY; the launcher never chowns, chmods or walks by path anything the evaluator controls;
-  * the launcher creates the launch directory itself (<launch-root>/<random>/{work,tmp}, root 0711, work/tmp owned by the
+  * the launcher creates the launch directory itself (<launch-root>/<random>/work, root 0711, work owned by the
     sample user, 0700), copies the request directory into it (regular files and directories only, no-follow, byte and file
     caps), runs the unit with the launch ``work`` as its only writable directory, copies the results back into ``src`` with the
     same rules (files chowned to the evaluator via the new fd) and removes the launch directory;
@@ -59,21 +59,22 @@ class Budget:
             raise ValueError("too many files")
 
 
-def fixed_properties(args, work: str, tmp: str, timeout: float) -> list:
+def fixed_properties(args, work: str, timeout: float) -> list:
     """Every property of the sample's unit.  Nothing here comes from the request except the timeout."""
     props = {
         "User": args.sample_user, "Group": args.sample_user,
         "MemoryMax": "2G", "MemorySwapMax": "0", "TasksMax": "512", "OOMPolicy": "kill", "CPUQuota": args.cpu_quota,
         "NoNewPrivileges": "yes", "CapabilityBoundingSet": "", "AmbientCapabilities": "", "RemoveIPC": "yes",
         "PrivateNetwork": "yes", "PrivateDevices": "yes", "PrivateIPC": "yes",
-        "TemporaryFileSystem": "/run /dev/shm:rw,nosuid,nodev,mode=1777,size=2G",
-        "BindPaths": f"{tmp}:/tmp",
+        # /tmp is the unit's own 1777 tmpfs (charged to its 2 GiB memory cgroup, capped at 512M): .NET's named mutexes and
+        # NuGet's migration mutex keep state under /tmp/.dotnet and need a world-writable sticky temp root they own
+        "TemporaryFileSystem": "/run /dev/shm:rw,nosuid,nodev,mode=1777,size=2G /tmp:rw,nosuid,nodev,mode=1777,size=512M",
         "ProtectSystem": "strict", "ProtectHome": "yes", "ProtectProc": "invisible", "ProtectControlGroups": "yes",
         "ProtectKernelTunables": "yes", "ProtectKernelModules": "yes", "ProtectKernelLogs": "yes", "ProtectClock": "yes",
         "ProtectHostname": "yes", "RestrictNamespaces": "yes", "LockPersonality": "yes", "RestrictRealtime": "yes",
         "RestrictSUIDSGID": "yes", "RestrictAddressFamilies": "AF_UNIX",
         "SystemCallArchitectures": "native", "SystemCallFilter": "@system-service", "SystemCallErrorNumber": "EPERM",
-        "ReadWritePaths": f"{work} {tmp}", "WorkingDirectory": work, "UMask": "0077",
+        "ReadWritePaths": work, "WorkingDirectory": work, "UMask": "0077",
         "RuntimeMaxSec": str(int(timeout) + 1), "LimitCPU": "120", "LimitFSIZE": "64M",
         "LimitAS": str(12 << 30), "LimitDATA": str(2 << 30), "LimitCORE": "0",
         "KillMode": "control-group", "TimeoutStopSec": "10",
@@ -191,12 +192,11 @@ def resolve_src(parents: dict, src: str, eval_uid: int) -> int:
 
 
 def stage_in(src_fd: int, launch: str, sample_uid: int, sample_gid: int) -> str:
-    """Create <launch>/{work,tmp} (launcher-generated names) and copy the request directory into work.  Returns work."""
+    """Create <launch>/work (launcher-generated name) and copy the request directory into it.  Returns work."""
     os.mkdir(launch, 0o711)
-    work, tmp = os.path.join(launch, "work"), os.path.join(launch, "tmp")
-    for d in (work, tmp):
-        os.mkdir(d, 0o700)
-        os.chown(d, sample_uid, sample_gid)
+    work = os.path.join(launch, "work")
+    os.mkdir(work, 0o700)
+    os.chown(work, sample_uid, sample_gid)
     wfd = os.open(work, OPEN_DIR)
     try:
         copy_tree(src_fd, wfd, sample_uid, sample_gid, Budget())
@@ -275,16 +275,15 @@ def handle(conn: socket.socket, args, sem: threading.Semaphore, parents: dict) -
         try:
             with sem:
                 work = stage_in(src_fd, launch, sample.pw_uid, sample.pw_gid)
-                tmp = os.path.join(launch, "tmp")
                 sub = lambda text: text.replace(src, work)
                 # Python ignores SIGXFSZ at start-up and the evaluator's children inherit that, so a write past LimitFSIZE (e.g.
                 # .NET's W^X memfd ftruncate) just fails with EFBIG and the runtime falls back.  A systemd unit starts with
                 # the default disposition, which dumps core with SIGXFSZ (CI run 48923430286): ignore it the same way.
-                defaults = {"HOME": tmp, "DOTNET_CLI_HOME": tmp, "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1",
+                defaults = {"HOME": "/tmp", "DOTNET_CLI_HOME": "/tmp", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1",
                             "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false"}
                 merged = {**defaults, **{k: sub(v) for k, v in env.items()}}
                 cmd = ["systemd-run", "--quiet", "--wait", "--pipe", f"--unit={unit}",
-                       *fixed_properties(args, work, tmp, timeout), *[f"--setenv={k}={v}" for k, v in merged.items()],
+                       *fixed_properties(args, work, timeout), *[f"--setenv={k}={v}" for k, v in merged.items()],
                        "--", "/usr/bin/env", "--ignore-signal=XFSZ", *[sub(a) for a in argv]]
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 rings = (Ring(proc.stdout, tail), Ring(proc.stderr, tail))

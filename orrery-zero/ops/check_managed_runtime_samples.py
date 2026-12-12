@@ -15,6 +15,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "orrery-zero" / "eval" / "multilang")]
 import executors as ex  # noqa: E402
 
 HELLO = 'class P { static void Main() { System.Console.WriteLine("hello"); } }\n'
+MUTEX_SAMPLE = 'class P { static void Main() { var m = new System.Threading.Mutex(false, "orrery-probe-mutex"); m.WaitOne(); m.ReleaseMutex(); System.Console.WriteLine("MUTEX_OK"); } }\n'
 GC_SAMPLE = '''using System; using System.Collections.Generic;
 class P { static void Main() {
   AppContext.SetData("GCHeapHardLimit", (ulong)(8UL << 30)); GC.RefreshMemoryLimit();
@@ -52,6 +53,10 @@ def main() -> int:
     r = ex.run_program("cs", HELLO, allow_unsandboxed_exec=True, timeout=120)
     print("hello-world:", r.status, repr(r.stderr_tail[-160:]))
     bad |= int(not r.passed)
+    r = ex.run_program("cs", MUTEX_SAMPLE, allow_unsandboxed_exec=True, timeout=120)
+    print("named Mutex:", r.status, repr((r.stdout_tail + r.stderr_tail)[-200:]))
+    if not r.passed or "MUTEX_OK" not in r.stdout_tail:
+        print("UNEXPECTED: a named Mutex must work in the sample unit (generated C# may use one)"); bad = 1
     r = ex.run_program("cs", GC_SAMPLE, allow_unsandboxed_exec=True, timeout=120)
     print("GC.RefreshMemoryLimit + 3 GiB managed:", r.status, "passed=%s" % r.passed, repr(r.stderr_tail[-200:]))
     if r.passed or r.status != "fail":
