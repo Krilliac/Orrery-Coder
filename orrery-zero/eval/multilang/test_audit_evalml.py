@@ -1032,3 +1032,29 @@ def test_vm_reuse_guard_parses_the_file_only_when_it_changes(monkeypatch, tmp_pa
     assert ex._backend_reuses_vm() is True and len(parses) == 2
     monkeypatch.setenv("ORRERY_EXEC_CONFIG", str(tmp_path / "missing.json"))
     assert ex._backend_reuses_vm() is False  # unreadable config: the backend itself refuses the job
+
+
+def test_pwsh_crash_banner_fail_count_is_informational_and_ps1_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(ex, "execution_toolchains", all_langs_available)
+
+    def run(suite, banner):
+        results = iter([ex.ExecResult(True, ex.STATUS_PASS, "", "", 0.1),
+                        ex.ExecResult(False, ex.STATUS_FAIL, "", banner, 0.1)])
+        monkeypatch.setattr(rme, "run_sample", lambda *args, **kw: next(results))
+        return rme.evaluate_language(suite, data_dir=tmp_path, limit=2, n=1, tool_timeout=1, compile_timeout=1,
+                                     workers=1, completions_for=lambda p, i: [""], only_names=None, ks=(1,), dump=None)
+
+    base = run("powershell_suite", "")
+    shown = run("powershell_suite", ex._PWSH_CRASH_BANNER)
+    assert base.pop("pwsh_crash_banner_fails") == 0
+    assert shown.pop("pwsh_crash_banner_fails") == 1
+    assert shown == base and shown["counts"]["fail"] == 1 and shown["pass_at_1"] == 0.5
+    assert "pwsh_crash_banner_fails" not in run("bash_suite", ex._PWSH_CRASH_BANNER)
+
+
+def test_is_pwsh_crash_banner_fail_needs_a_fail_with_the_banner_on_stderr():
+    banner = ex._PWSH_CRASH_BANNER
+    assert ex.is_pwsh_crash_banner_fail(ex.ExecResult(False, ex.STATUS_FAIL, "", banner, 0.1))
+    assert not ex.is_pwsh_crash_banner_fail(ex.ExecResult(False, ex.STATUS_FAIL, banner, "", 0.1))
+    assert not ex.is_pwsh_crash_banner_fail(ex.ExecResult(False, ex.STATUS_INFRA_ERROR, "", banner, 0.1))
+    assert not ex.is_pwsh_crash_banner_fail(ex.ExecResult(False, ex.STATUS_FAIL, "", "other", 0.1))

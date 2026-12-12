@@ -499,7 +499,8 @@ def empty_counts() -> dict:
 
 def summarize_language(report_key: str, exec_lang: str, problems: list, per_problem: list, n: int,
                        note: Optional[str], tool: ex.Toolchain, ks: Sequence[int], *, skip_reasons: Sequence[str] = (),
-                       infra_reasons: Sequence[str] = (), dataset: Optional[dict] = None) -> dict:
+                       infra_reasons: Sequence[str] = (), dataset: Optional[dict] = None,
+                       pwsh_crash_banner_fails: int = 0) -> dict:
     counts = empty_counts()
     for rec in per_problem:
         for s in rec["statuses"]:
@@ -516,6 +517,10 @@ def summarize_language(report_key: str, exec_lang: str, problems: list, per_prob
                    "problems_loaded": len(problems), "problems_executed": len(executed_problems), "counts": counts}
     if dataset is not None:
         entry["dataset"] = dataset
+    if exec_lang == "ps1":
+        # Informational only: fails whose stderr carried pwsh's crash banner (a real intermittent pwsh crash is scored as the
+        # sample's fail).  It never feeds counts, pass@k or any infra decision.
+        entry["pwsh_crash_banner_fails"] = pwsh_crash_banner_fails
     over_names = [r["name"] for r in per_problem if STATUS_OVER_WINDOW in r["statuses"]]
     if over_names:
         entry["over_window"] = {"problems": len(over_names), "names": over_names, "denominator": OVER_WINDOW_DENOMINATOR}
@@ -642,6 +647,7 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
     statuses: list = [[] for _ in problems]
     skip_reasons: list = []
     infra_reasons: list = []
+    banner_fails = 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for job, res in pool.map(run, jobs):
             pi, si, name, completion, _ = job
@@ -650,13 +656,16 @@ def evaluate_language(target: str, *, data_dir: Path, limit: Optional[int], n: i
                 skip_reasons.append(res.stderr_tail)
             if res.status == ex.STATUS_INFRA_ERROR:
                 infra_reasons.append(res.stderr_tail)
+            if exec_lang == "ps1" and ex.is_pwsh_crash_banner_fail(res):
+                banner_fails += 1
             if dump is not None:
                 dump.append({"language": report_key, "name": name, "sample": si, "status": res.status,
                              "seconds": round(res.seconds, 3), "completion": completion,
                              "stderr_tail": res.stderr_tail[-500:]})
     per = [{"name": p["name"], "statuses": statuses[i] or [ex.STATUS_SKIPPED]} for i, p in enumerate(problems)]
     return summarize_language(report_key, exec_lang, problems, per, n, note, tool, ks, skip_reasons=skip_reasons,
-                              infra_reasons=infra_reasons, dataset=dataset)
+                              infra_reasons=infra_reasons, dataset=dataset,
+                              pwsh_crash_banner_fails=banner_fails)
 
 
 def run_self_check(workers: int, run_timeout: float, compile_timeout: float, *, allow_unsandboxed_exec: bool = False) -> dict:

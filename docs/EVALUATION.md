@@ -148,14 +148,35 @@ On Linux the existing executors find each toolchain on `PATH`: `g++ --version` (
 target framework is taken from the major version, and the restored project template is cached under
 `$ORRERY_MULTILANG_CACHE_DIR`, which `run` sets to `~/.cache/orrery/multilang` unless it is set), `pwsh --version`
 (PowerShell), and `bash` from `PATH`. Python samples run with the evaluating interpreter (`sys.executable -I`). This
-was checked by reading `executors.detect_toolchains`; the script has been syntax-checked and its `pack` step run on
-Windows (Git Bash), but `setup` and `run` have not been run on a Linux machine yet.
+is exercised by the Linux managed-runtime CI and by the `qb1212c` benchmark-VM smoke described below.
 
 Before the full run, check that `ORRERY_QB_DISPOSABLE_VM=1 orrery-zero/ops/quality_baseline_vm.sh run <bundle> <out> --parts controls` reports
 `result: passed` for every suite (and `partial` for MultiPL-E). A toolchain that is missing shows up there as
 `UNMEASURED` with the probe's reason, and the run exits 4. The first C# control runs `dotnet restore` once for the
-cached template. The template has no package references, but whether that restore needs network access on a fresh VM
-has not been checked.
+cached template. The C# project disables NuGet audit and uses a freshly recreated empty local package source.
+The shipped template restored successfully inside the no-network unit with Ubuntu's apt .NET SDK in CI.
+
+### Verified managed-runtime smoke
+
+PR #2 (4188a30) merged the C#/PowerShell execution fix. Run `qb1212c` completed on 2026-12-12 and checked the
+1.00B-labelled checkpoint at step 6,196 and 1,045,823,488 committed tokens. It selected 10 model problems and
+10 negative controls from each of `multipl_e_cs` and `powershell_suite`, plus 10 PowerShell reference solutions.
+Its `orrery-quality-baseline-v1` receipt identifies the weights by SHA-256
+`4418fb5bc749a5a9a0bbef7b8c11278ca2c7b86d977a2d8a5d81857fcc6c4b24`.
+
+| Check | MultiPL-E C# | PowerShell |
+|---|---:|---:|
+| Negative controls caught | 10/10 | 10/10 |
+| Reference controls passed | No reference solutions supplied | 10/10 |
+| Model samples passed | 0/10 | 0/10 |
+| Model infrastructure errors / skipped toolchain | 0 / 0 | 0 / 0 |
+| Controls result / suite validity | `partial` / `false` | `passed` / `true` |
+
+C# negative controls compiled and ran before failing. Its 0/10 model count is therefore a measured execution
+outcome, but the missing reference solutions still prevent a valid suite. This smoke does not establish full-suite
+performance or a stage-gate pass. Earlier runs with C# infrastructure errors or skipped toolchains remain invalid.
+The receipt's source commit `86b15cecde249aa18cc8da5d8f51ed01f7d4c9e1` has the same Git tree as the bundled
+`d71b318` source. Preserve the checkpoint hash and recorded execution context when reusing a result.
 
 ## 3. What a receipt contains
 
@@ -327,6 +348,15 @@ has not been checked.
   `--compile-timeout`, `--workers` (parallel programs share the machine, so the worker count can turn a pass into a
   timeout) and the numeric mode are equal, and only when the suite is valid in both receipts with no `infra_error` or
   `skipped_toolchain` sample (checked again by `compare`, so an older receipt that still says `valid` is refused too).
+- The Node probe appends `--disable-wasm-trap-handler` to the recorded JS toolchain version when Node accepts
+  the flag. TS uses the same Node settings. Both executors pass the flag so WebAssembly type stripping can start
+  under the existing address-space cap. Receipts with different JS/TS toolchain strings across this change are
+  incomparable under the version rule above. Re-run both candidates with the same harness instead of relabelling
+  old receipts. A completion cache contains generated text; reused completions still need execution under the
+  current toolchain before they produce a new execution receipt.
+- The multilang report and quality-baseline PowerShell suite entry include `pwsh_crash_banner_fails`. It counts
+  scored `fail` samples whose captured stderr contains PowerShell's crash banner. It is informational and does not
+  alter pass rates, status counts or infrastructure classification.
 - `compare` applies these rules to receipts from any invocations:
 
   ```

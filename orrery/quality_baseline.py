@@ -1203,6 +1203,9 @@ def evaluate_suite(model: Any, tok: Any, problems: Sequence[Problem], *, device:
         gen_seconds=gen_seconds, exec_seconds=exec_seconds,
         new_tokens_total=sum(len(g["new_ids"]) for g in gens),
     )
+    if lang == "ps1":
+        # Informational only. The executor verdict and denominator retain every actual attempt.
+        entry["pwsh_crash_banner_fails"] = sum(RM.ex.is_pwsh_crash_banner_fail(res) for res in results)
     entry["decode_tokens_per_second"] = entry["new_tokens_total"] / gen_seconds if gen_seconds > 0 else None
     if entry["infra_errors"] or entry["toolchain_skipped"]:
         entry["incomplete"] = True
@@ -1640,6 +1643,10 @@ def render_markdown(r: dict[str, Any]) -> str:
                          f"| {s['passed']}/{s['problems_scored']} | {s['over_window']['problems']} | {parse} | {_fmt(sb['eos_rate'], 2)} "
                          f"| {_fmt(sb['output_limit_rate'], 2)} | {_fmt(s['repetition']['rate'], 2)} |")
         lines.append("")
+        for name, s in p["suites"].items():
+            if s.get("exec_language") == "ps1" and "pwsh_crash_banner_fails" in s:
+                lines += [f"PowerShell crash-banner failures ({name}): {s['pwsh_crash_banner_fails']} "
+                          "(informational; counted in the sample failures).", ""]
     g = r.get("gold_span_bpb") or {}
     if g.get("suites"):
         lines += ["## Gold-span BPB", "", "| suite | items | over window | gold bytes | BPB |", "|---|---:|---:|---:|---:|"]

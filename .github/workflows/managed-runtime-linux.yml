@@ -11,6 +11,9 @@ on:
       - orrery/process_containment.py
       - orrery/_posix_exec_limits.py
       - orrery-zero/ops/gcp/orrery_sample_launcher.py
+      - orrery-zero/ops/gcp/qb_vm_startup.sh
+      - orrery-zero/ops/gcp/test_qb_vm_startup.sh
+      - orrery-zero/ops/gcp/test_qb_vm_startup_scope.py
       - orrery-zero/eval/multilang/**
       - orrery-zero/ops/measure_managed_runtime_limits.py
       - .github/workflows/managed-runtime-linux.yml
@@ -171,7 +174,10 @@ jobs:
           cat "$RUNNER_TEMP/launcher.log" | tail -20
           sudo journalctl --no-pager -n 80 -o cat -u 'orrery-sample-*' 2>&1 | tail -80 || true
           exit $rc
-      - name: Isolation judge and VM startup script (cases 8-12 need root, iptables and systemd)
+      - name: Check QB test cleanup scope without root
+        if: always() && matrix.leg == 'ubuntu-apt'
+        run: python -m pytest -q -ra -p no:cacheprovider orrery-zero/ops/gcp/test_qb_vm_startup_scope.py
+      - name: Isolation judge and VM startup script (cases 8-15 need root, iptables and systemd)
         if: always() && matrix.leg == 'ubuntu-apt'
         run: |
           command -v iptables

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline test of qb_vm_startup.sh. GET urls are file:// URLs; the output "bucket" is a small local HTTP server that speaks
 # the resumable-upload protocol (POST start with the signed headers -> Location, PUT to the session). Setup is skipped and the
-# quality_baseline run is a stub. Needs bash, curl, python3, git, tar. Cases 1-7 need no privileges. Cases 8-12 (one user per
+# quality_baseline run is a stub. Needs bash, curl, python3, git, tar. Cases 1-7 need no privileges. Cases 8-15 (one user per
 # checkpoint inside systemd-run sandbox units on its own loop ext4, the probes with their root controls, iptables, hidepid,
 # io_uring, socket files, writable directories, the secret scans) need root, a running systemd and outbound network, e.g.
 #   wsl -d Ubuntu-24.04 -u root -- bash orrery-zero/ops/gcp/test_qb_vm_startup.sh
@@ -11,6 +11,48 @@
 # groups, mounts, iptables rules, cron/at deny entries and units it creates are removed on exit, also on INT/TERM/HUP.
 # kernel.io_uring_disabled is not touched: the script writes a stand-in file, so the units' seccomp filter is what is tested.
 set -euo pipefail
+# Test-owned resources must be absent before namespace setup or cleanup traps are installed.
+TEST_USERS="qbt1 qbt2"
+TEST_RUN_UNITS=(qb-quick-ckA.service qb-quick-ckB.service qb-full-ckA.service
+                qb-undertrained-ckA.service qb-undertrained-ckB.service)
+TEST_UNIT_PATTERNS=("${TEST_RUN_UNITS[@]}" orrery-launcher-qbt1.service orrery-launcher-qbt2.service
+                    'orrery-sample-qbt1-*.service' 'orrery-sample-qbt2-*.service')
+qb_test_units() {
+    local unit
+    while read -r unit _; do
+        case "$unit" in
+            qb-quick-ckA.service|qb-quick-ckB.service|qb-full-ckA.service|qb-undertrained-ckA.service|qb-undertrained-ckB.service|orrery-launcher-qbt1.service|orrery-launcher-qbt2.service|orrery-sample-qbt1-*.service|orrery-sample-qbt2-*.service)
+                printf '%s\n' "$unit" ;;
+        esac
+    done < <(systemctl list-units --plain --no-legend --all "${TEST_UNIT_PATTERNS[@]}" 2>/dev/null || true)
+}
+qb_test_require_absent_paths() {
+    local path
+    for path in "$@"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            echo "refusing to run as root: $path already exists; this test creates and removes it" >&2
+            return 1
+        fi
+    done
+}
+qb_test_preflight() {
+    [ "$(id -u)" = 0 ] || return 0
+    qb_test_require_absent_paths /usr/local/libexec/orrery /run/orrery-sample || return 1
+    local user units
+    for user in $TEST_USERS $(for user in $TEST_USERS; do echo "${user}s"; done); do
+        if id "$user" >/dev/null 2>&1 || getent group "$user" >/dev/null 2>&1; then
+            echo "refusing to run as root: test account or group $user already exists" >&2
+            return 1
+        fi
+    done
+    units="$(qb_test_units)"
+    if [ -n "$units" ]; then
+        echo "refusing to run as root: test units already exist: $units" >&2
+        return 1
+    fi
+}
+# Resolve paths only after preflight has accepted ownership.
+qb_test_preflight || exit 1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ME="$HERE/$(basename "${BASH_SOURCE[0]}")"
 if [ "$(id -u)" = 0 ] && [ -z "${QB_TEST_IN_NS:-}" ] && command -v unshare >/dev/null 2>&1; then
@@ -26,7 +68,6 @@ if [ "$(id -u)" = 0 ] && [ -z "${QB_TEST_IN_NS:-}" ] && command -v unshare >/dev
 fi
 if [ -n "${QB_TEST_T:-}" ]; then T="$QB_TEST_T"; elif [ "$(id -u)" = 0 ]; then T="$(mktemp -d -p /var/lib qb-test.XXXXXX)"; else T="$(mktemp -d)"; fi
 SRV=""
-TEST_USERS="qbt1 qbt2"
 GITCONFIG_BEFORE="$( [ -e /etc/gitconfig ] && echo yes; true)"
 DENY_BEFORE="$(for f in /etc/cron.deny /etc/at.deny; do [ -e "$f" ] && printf '%s ' "$f"; done; true)"
 drop_rules() {
@@ -35,13 +76,14 @@ drop_rules() {
         "$ipt" -S OUTPUT 2>/dev/null | grep qb-isolation | sed 's/^-A/-D/' | while read -r r; do eval "$ipt $r" || true; done || true
     done
 }
-stop_units() {  # the run units, the per-label sample launchers (Restart=on-failure) and any sample units still alive
+stop_units() {  # only units whose absence was confirmed before this test took ownership
     local unit
-    for unit in $(systemctl list-units --plain --no-legend --all 'qb-*.service' 'orrery-launcher-*.service' 'orrery-sample-*.service' 2>/dev/null | awk '{print $1}'); do
+    for unit in $(qb_test_units); do
         systemctl stop "$unit" 2>/dev/null || true
         systemctl kill -s KILL "$unit" 2>/dev/null || true
         systemctl reset-failed "$unit" 2>/dev/null || true
     done
+    # both paths were absent at start (checked above), so whatever is there now was created by this test
     rm -rf /run/orrery-sample /usr/local/libexec/orrery
     return 0
 }
@@ -265,7 +307,7 @@ if STUB_TAIL='head -c 5000 /dev/urandom > "$2/blob"; ' run_vm ""; then echo "FAI
     || { cat "$T/work/vm.log"; echo "FAIL: run 7 size cap"; exit 1; }
 echo "ok 7: an over-cap output is not uploaded"
 
-# 8-12. as root: sandbox units, probes with controls, users, ownership, iptables, hidepid, secret scans
+# 8-15. as root: sandbox units, probes with controls, users, ownership, iptables, hidepid, secret scans
 if [ "$(id -u)" = 0 ] && command -v iptables >/dev/null 2>&1 && command -v systemd-run >/dev/null 2>&1 \
         && [ "$(systemctl is-system-running 2>/dev/null)" != offline ]; then
     reset
@@ -301,7 +343,7 @@ if [ "$(id -u)" = 0 ] && command -v iptables >/dev/null 2>&1 && command -v syste
     done; done
     if runuser -u qbt1 -- cat /proc/1/cmdline >/dev/null 2>&1; then echo "FAIL: hidepid"; exit 1; fi
     [ "$(stat -c %a "$T/secrets")" = 700 ] || { echo "FAIL: secrets dir mode"; exit 1; }
-    [ -z "$(systemctl list-units --plain --no-legend --all 'qb-*.service' 2>/dev/null)" ] || { echo "FAIL: units left behind"; exit 1; }
+    [ -z "$(systemctl list-units --plain --no-legend --all "${TEST_RUN_UNITS[@]}" 2>/dev/null)" ] || { echo "FAIL: units left behind"; exit 1; }
     pgrep -u qbt1 >/dev/null 2>&1 && { echo "FAIL: qbt1 processes outlived the run"; exit 1; }
     echo "ok 8: sandbox units per label (runs and histogram scan), judge passed with root controls, ownership, rules, hidepid"
 
@@ -362,6 +404,6 @@ s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1], 0o
     expect_failed "run 15" "isolation control: no X-Goog-Signature"
     echo "ok 15: no signature in qb-put-urls stops the run"
 else
-    echo "skip 8-12: needs root, iptables and a running systemd (try: wsl -d Ubuntu-24.04 -u root)"
+    echo "skip 8-15: needs root, iptables and a running systemd (try: wsl -d Ubuntu-24.04 -u root)"
 fi
 echo "ALL OK"
