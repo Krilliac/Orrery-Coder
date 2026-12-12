@@ -210,6 +210,101 @@ export function lensRows(info) {
   })).reverse();
 }
 
+
+/** Per-token residual measurements. Missing and invalid scalars stay unavailable, including on partial traces. */
+export function residualFlowModel(info, { layers, pos, runId } = {}) {
+  const count = Number.isInteger(layers) && layers > 0 && layers <= 512 ? layers : 0;
+  const empty = (status, message) => ({ status, message, rows: [], scale: null, entropy: null, margin: null });
+  if (!info || !count) return empty('unavailable', 'Run a prompt to measure its residual stream.');
+  if ((pos !== undefined && info.pos !== pos) || (runId !== undefined && info.run_id !== runId)) {
+    return empty('stale', 'Residual measurements belong to another token or run. Select the token again.');
+  }
+  const flow = info.residual_flow;
+  if (!flow || !Array.isArray(flow.layers)) return empty('unavailable', 'Residual flow was not recorded for this trace. Run the prompt again with a compatible checkpoint.');
+  if (flow.layers.length > count) return empty('unavailable', 'Residual layer count differs from this model. Run the prompt again.');
+  const number = (n, signed = false) => typeof n === 'number' && Number.isFinite(n)
+    && (signed ? n >= -1 && n <= 1 : n >= 0) ? n : null;
+  let scale = null, complete = 0;
+  const rows = Array.from({ length: count }, (_, layer) => {
+    const item = flow.layers[layer] || {};
+    const row = { layer, input: number(item.input_rms), postAttn: number(item.post_attn_rms), output: number(item.output_rms),
+      attn: number(item.attn_update_rms), mlp: number(item.mlp_update_rms), cosine: number(item.update_cosine, true) };
+    // The angle has no direction when either update is zero. Do not imply cancellation or alignment there.
+    if (row.attn === 0 || row.mlp === 0) row.cosine = null;
+    if ([row.input, row.postAttn, row.output, row.attn, row.mlp].every((n) => n !== null)) complete++;
+    for (const value of [row.attn, row.mlp]) if (value !== null) scale = scale === null ? value : Math.max(scale, value);
+    return row;
+  });
+  const entropy = number(flow.output_entropy_bits), rawMargin = number(flow.top1_margin);
+  return { status: complete === count ? 'ok' : 'partial', rows, scale, entropy,
+    margin: rawMargin !== null && rawMargin <= 1 ? rawMargin : null,
+    message: complete === count ? '' : `${complete} of ${count} layers have all five RMS measurements. Missing values are shown as —.` };
+}
+
+export function fmtResidual(value, signed = false) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  const abs = Math.abs(value), sign = value < 0 ? '−' : signed && value > 0 ? '+' : '';
+  return sign + (abs > 0 && (abs < 0.001 || abs >= 10000) ? abs.toExponential(2) : abs.toFixed(3));
+}
+
+/** DOM text and CSS only. Both write bars use one linear scale starting at zero for this token. */
+export function residualFlowElement(model, { selectedLayer = null, onLayer, open = true, onToggle } = {}) {
+  const root = el('details', { class: 'pm-rf', open });
+  const badge = model.status === 'ok' ? 'measured · selected token' : model.status === 'partial' ? 'partial trace' : 'not recorded';
+  root.append(el('summary', {}, 'Residual flow ', el('span', { class: 'pm-rf-badge', text: badge })));
+  if (onToggle) root.addEventListener('toggle', () => onToggle(root.open));
+  if (!model.rows.length) { root.append(el('p', { class: 'pm-note', text: model.message })); return root; }
+  const metric = (label, value, explanation) => el('div', { class: 'pm-rf-metric' },
+    el('span', { text: label }), el('strong', { text: value, title: explanation }));
+  root.append(el('div', { class: 'pm-rf-output' },
+    metric('Output uncertainty', model.entropy === null ? '—' : `${fmtResidual(model.entropy)} bits`, 'Shannon entropy over the full next-token vocabulary.'),
+    metric('Top-two gap', model.margin === null ? '—' : `${(model.margin * 100).toFixed(2)} pp`, 'Probability of the most likely next token minus the second most likely token, in percentage points.')),
+  el('p', { class: 'pm-note', text: 'Output uncertainty concerns the next-token distribution. Attention entropy in the Attention lens concerns positions in the input.' }));
+  if (model.message) root.append(el('p', { class: 'pm-note pm-warn', text: model.message }));
+  root.append(el('div', { class: 'pm-rf-columns', 'aria-hidden': 'true' },
+    el('span', { text: 'Layer' }), el('span', { class: 'pm-rf-attn-key', text: 'Attention write' }),
+    el('span', { class: 'pm-rf-mlp-key', text: 'MLP write' }), el('span', { text: 'cos' })));
+  const list = el('div', { class: 'pm-rf-rows', role: 'group', 'aria-label': 'Residual measurements by layer' });
+  const width = (value) => value === null || model.scale === null ? null : model.scale === 0 ? 0 : value / model.scale * 100;
+  const bar = (value, kind) => {
+    const pct = width(value);
+    return el('span', { class: `pm-rf-write ${kind}` }, el('span', { class: 'pm-rf-value', text: fmtResidual(value) }),
+      el('span', { class: `pm-rf-track${pct === null ? ' missing' : ''}`, 'aria-hidden': 'true' },
+        ...(pct === null ? [] : [el('i', { style: `width:${pct.toFixed(4)}%` })])));
+  };
+  const buttons = [];
+  const focusRow = Number.isInteger(selectedLayer) && selectedLayer >= 0 && selectedLayer < model.rows.length ? selectedLayer : 0;
+  for (const row of model.rows) {
+    const label = `Layer ${row.layer}. Attention write RMS ${fmtResidual(row.attn)}. MLP write RMS ${fmtResidual(row.mlp)}. `
+      + `Stream RMS input ${fmtResidual(row.input)}, after attention ${fmtResidual(row.postAttn)}, output ${fmtResidual(row.output)}. `
+      + `Update cosine ${row.cosine === null ? 'undefined or not recorded' : fmtResidual(row.cosine, true)}. Select this storey.`;
+    const button = el('button', { type: 'button', class: 'pm-rf-layer', 'data-layer': row.layer,
+      tabindex: row.layer === focusRow ? 0 : -1, 'aria-label': label, 'aria-pressed': row.layer === selectedLayer ? 'true' : 'false',
+      onclick: () => onLayer?.(row.layer) },
+      el('span', { class: 'pm-rf-layer-id', text: `L${row.layer}` }), bar(row.attn, 'attn'), bar(row.mlp, 'mlp'),
+      el('span', { class: 'pm-rf-cos', text: fmtResidual(row.cosine, true), title: 'Cosine between the attention update and MLP update; positive aligns, negative opposes, zero is orthogonal.' }),
+      el('span', { class: 'pm-rf-norm', text: `Stream RMS  ${fmtResidual(row.input)} → ${fmtResidual(row.postAttn)} → ${fmtResidual(row.output)}` }));
+    button.addEventListener('keydown', (event) => {
+      let next;
+      if (event.key === 'ArrowDown') next = Math.min(buttons.length - 1, row.layer + 1);
+      else if (event.key === 'ArrowUp') next = Math.max(0, row.layer - 1);
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = buttons.length - 1;
+      else return;
+      event.preventDefault();
+      buttons.forEach((b, index) => { b.tabIndex = index === next ? 0 : -1; });
+      buttons[next].focus();
+    });
+    buttons.push(button); list.append(button);
+  }
+  root.append(list,
+    el('p', { class: 'pm-note', text: model.scale === null ? 'No write magnitudes were recorded.'
+      : model.scale === 0 ? 'All measured writes are zero. Both bar scales start at zero.'
+        : `Both bars use a linear scale from 0 to ${fmtResidual(model.scale)} RMS for this token.` }),
+    el('p', { class: 'pm-note', text: 'Each write is the RMS of the realised change to the residual stream. Stream RMS follows input → after attention → output. Cosine compares the two write directions. Large writes alone do not establish causal importance. Click a row to select its storey; use ↑/↓, Home or End to move between rows.' }));
+  return root;
+}
+
 /**
  * Greedy label thinning on projected heights. ys[i] is NaN for an off-screen label. Labels in `prio` are placed
  * first, then the rest in index order; a label is shown only if it is at least `gap` away from every shown one.
@@ -877,6 +972,31 @@ const CSS = `
   .pm-key { display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: 9.5px; color: var(--muted); align-items: center; }
   .pm-key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
   .pm-key i.wide { width: 60px; }
+
+  .pm-rf { border-top: 1px solid var(--border); padding-top: 9px; }
+  .pm-rf summary { cursor: pointer; font-size: 12px; color: var(--text); font-weight: 600; padding: 5px 0 8px; }
+  .pm-rf-badge { font: 9px var(--mono); color: var(--muted); font-weight: 400; margin-left: 5px; }
+  .pm-rf-output { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 5px; }
+  .pm-rf-metric { display: grid; gap: 4px; padding: 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 9px; color: var(--muted); }
+  .pm-rf-metric strong { font: 13px var(--mono); color: var(--text); }
+  .pm-rf-columns, .pm-rf-layer { display: grid; grid-template-columns: 28px minmax(0, 1fr) minmax(0, 1fr) 48px; column-gap: 8px; align-items: center; }
+  .pm-rf-columns { padding: 7px 5px 4px; font: 8px var(--mono); color: var(--muted); }
+  .pm-rf-columns > :last-child { text-align: right; }
+  .pm-rf-attn-key { color: var(--cyan); } .pm-rf-mlp-key { color: var(--gold); }
+  .pm-rf-layer { width: 100%; border: 0; border-bottom: 1px solid rgba(120,175,255,.10); border-radius: 3px; padding: 5px; background: transparent; color: var(--text); cursor: pointer; text-align: left; font: 9px var(--mono); }
+  .pm-rf-layer:hover, .pm-rf-layer[aria-pressed="true"] { background: rgba(79,216,255,.07); }
+  .pm-rf-layer[aria-pressed="true"] .pm-rf-layer-id { color: var(--cyan); }
+  .pm-rf summary:focus-visible, .pm-rf-layer:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .pm-rf-write { display: grid; gap: 3px; min-width: 0; }
+  .pm-rf-value { font-variant-numeric: tabular-nums; }
+  .pm-rf-track { height: 4px; width: 100%; background: rgba(120,175,255,.12); overflow: hidden; border-radius: 1px; }
+  .pm-rf-track i { display: block; height: 100%; background: var(--cyan); }
+  .pm-rf-track.missing { background: transparent; border-bottom: 1px dashed var(--faint); }
+  .pm-rf-write.mlp .pm-rf-track i { background: var(--gold); }
+  .pm-rf-cos { color: var(--muted); text-align: right; font-size: 8px; }
+  .pm-rf-norm { grid-column: 2 / -1; font-size: 8px; color: var(--muted); padding-top: 4px; overflow-wrap: anywhere; }
+  .pm-rf p { margin: 6px 0; }
+  @media (max-width: 420px) { .pm-rf-badge { display: block; margin: 4px 0 0; } .pm-rf-columns, .pm-rf-layer { column-gap: 5px; grid-template-columns: 24px minmax(0,1fr) minmax(0,1fr) 44px; } }
   #pm-lens-table { display: grid; grid-template-columns: 30px 1fr; gap: 2px 6px; font-family: var(--mono); font-size: 10px; }
   #pm-lens-table .lab { color: var(--muted); text-align: right; padding-top: 2px; }
   #pm-lens-table .row { display: flex; flex-wrap: wrap; gap: 2px 3px; padding: 1px 3px; border-radius: 4px; border: 1px solid transparent; min-width: 0; }
@@ -2403,6 +2523,7 @@ export function boot(host) {
   function renderDetail() {
     const act = document.activeElement;
     const keep = act && act.classList && act.classList.contains('pm-hd') ? { l: act.dataset.l, h: act.dataset.h } : null;
+    const keepFlow = act && act.classList && act.classList.contains('pm-rf-layer') ? act.dataset.layer : null;
     detailEl.replaceChildren();
     const meta = pm.meta;
     scopeBtns.forEach((b, i) => {
@@ -2416,6 +2537,13 @@ export function boot(host) {
     if (pm.lens === 'acts') renderActsDetail();
     else if (pm.lens === 'attn') renderAttnDetail();
     else renderLensDetail();
+    if (keepFlow !== null && /^\d+$/.test(keepFlow)) {
+      const again = detailEl.querySelector(`.pm-rf-layer[data-layer="${keepFlow}"]`);
+      if (again) {
+        detailEl.querySelectorAll('.pm-rf-layer').forEach((b) => { b.tabIndex = -1; });
+        again.tabIndex = 0; again.focus({ preventScroll: true });
+      }
+    }
     if (keep) {                                          // the grid was rebuilt: keep the keyboard where it was
       const again = detailEl.querySelector(`.pm-hd[data-l="${keep.l}"][data-h="${keep.h}"]`);
       if (again) {
@@ -2560,11 +2688,17 @@ export function boot(host) {
       + 'The gold tick marks the selected token\'s row. Click a row to select that token.';
   }
 
+  let residualOpen = true;
   function renderLensDetail() {
     const info = pm.info;
     if (!info) return;
     const tq = pm.meta.tokens[pm.pos];
     const f = info.final;
+    const flow = residualFlowModel(info, { layers: L, pos: pm.pos, runId: pm.meta.run_id });
+    const flowPanel = residualFlowElement(flow, { open: residualOpen,
+      selectedLayer: Number.isInteger(host.state.selected?.layer) ? host.state.selected.layer : null,
+      onLayer: (layer) => host.selectTarget({ kind: 'LAYER', layer }, false),
+      onToggle: (open) => { residualOpen = open; } });
     const table = el('div', { id: 'pm-lens-table' });
     for (const row of lensRows(info)) {
       const cells = el('div', { class: `row${row.firstTop1 ? ' first' : ''}` });
@@ -2580,6 +2714,7 @@ export function boot(host) {
       el('div', { class: 'pm-note' }, `After token ${pm.pos} “${clip(chipText(tq.shown), 20)}” the model's output is `, el('b', { text: `“${chipText(clip(f.text, 24))}” (${fmtP(f.p)})` }),
         `. It first becomes top-1 at ${streamLabel(f.first_top1_stream)}`
         + (f.stable_top1_stream === f.first_top1_stream ? ' and stays there.' : `, drops out again, and stays top-1 from ${streamLabel(f.stable_top1_stream)}.`)),
+      flowPanel,
       el('div', {}, el('div', { class: 'sec-title' }, el('span', { text: 'Top-5 after each layer (output at the top)' })), table,
         el('div', { class: 'pm-note', text: 'emb = the token embedding before layer 0. Gold = the final answer wherever it appears. ⏎ newline, · space inside a token, ␣ a single space, ⇥ tab.' })));
   }
@@ -2598,6 +2733,7 @@ export function boot(host) {
 
   function onSelectionChanged() {
     if (pm.lens === 'attn') { paintStrip(); renderDetail(); }
+    else if (pm.lens === 'lens') renderDetail();
   }
 
   function setLens(id) {
