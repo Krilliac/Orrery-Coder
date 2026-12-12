@@ -375,7 +375,11 @@ def test_sample_cannot_read_or_write_the_evaluators_home_tmp_cache_template_or_o
             "try: open(sys.argv[-1]).read(); print('READ-SECRET')\n"
             "except OSError: print('DENIED-SECRET')\n")
     out = _as_sample(code, *targets, str(secret))
-    assert "WROTE" not in out.stdout and "LISTED" not in out.stdout and "READ-SECRET" not in out.stdout, out.stdout + out.stderr
+    # /tmp inside the unit is the launch's own private tmp (a bind of the launch dir), so writing it is expected; the HOST /tmp
+    # is checked below
+    host_tmp = tempfile.gettempdir()
+    wrote = [ln for ln in out.stdout.splitlines() if ln.startswith(("WROTE", "LISTED")) and ln.split()[1] != host_tmp]
+    assert not wrote and "READ-SECRET" not in out.stdout, out.stdout + out.stderr
     for t in targets:
         assert not os.path.exists(os.path.join(t, "planted"))
 
@@ -624,7 +628,9 @@ def test_dev_shm_is_private_to_the_unit_and_leaves_nothing_on_the_host():
     assert "OK 1536" in ok.stdout, (ok.stdout, ok.stderr)
     assert not [f for f in os.listdir("/dev/shm") if f.startswith(marker)]
     full = _as_sample(code % (80, marker))
-    assert "ERR ENOSPC" in full.stdout and "EFBIG" not in full.stdout, (full.stdout, full.stderr)  # the 2 GiB tmpfs, not FSIZE
+    # the tmpfs is charged to the unit's 2 GiB memory cgroup, so either its own 2 GiB limit (ENOSPC) or the memory bound
+    # (OOM kill) stops the writes; never EFBIG (that would be the file size limit) and never 2.5 GiB written
+    assert "EFBIG" not in full.stdout and ("ERR ENOSPC" in full.stdout or full.oom_killed), (full.stdout, full.stderr)
     assert not [f for f in os.listdir("/dev/shm") if f.startswith(marker)]
 
 
@@ -634,20 +640,23 @@ def test_unit_hardening_run_and_sockets_are_hidden_and_only_the_launch_dir_is_wr
             "    try: open(os.path.join(base,'planted'),'w'); bad.append(base)\n    except OSError: pass\n"
             "socks=[f for f in os.listdir('/run')] if os.path.isdir('/run') else []\n"
             "print('WRITABLE',bad); print('RUNENTRIES',socks)\n"
-            "print('SECCOMP',[l for l in open('/proc/self/status') if l.startswith('Seccomp:')])")
+            "print('SECCOMP',[l.split()[1] for l in open('/proc/self/status') if l.startswith('Seccomp:')])")
     out = _as_sample(code)
-    assert "WRITABLE []" in out.stdout and "RUNENTRIES []" in out.stdout.replace("['systemd']", "[]") and "Seccomp:\t2" in out.stdout, out.stdout + out.stderr
+    assert "WRITABLE []" in out.stdout and "RUNENTRIES []" in out.stdout.replace("['systemd']", "[]") and "SECCOMP ['2']" in out.stdout, out.stdout + out.stderr
 
 
 @needs_launcher
 def test_a_second_launch_never_overlaps_the_first():
     import threading, time
     res = []
+    outs = []
+
     def run():
-        t = time.monotonic(); _as_sample("import time;time.sleep(2)"); res.append((t, time.monotonic()))
+        t = time.monotonic(); outs.append(_as_sample("import time;time.sleep(2)")); res.append((t, time.monotonic()))
     ts = [threading.Thread(target=run) for _ in range(2)]
     [t.start() for t in ts]; [t.join() for t in ts]
     res.sort()
+    assert all(o.returncode == 0 and o.seconds >= 2 for o in outs), outs  # both really ran their 2 s
     assert res[1][1] - res[0][0] >= 3.5  # serialised: --parallel 1
 
 

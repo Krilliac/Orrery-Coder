@@ -74,7 +74,7 @@ def fixed_properties(args, work: str, tmp: str, timeout: float) -> list:
         "RestrictSUIDSGID": "yes", "RestrictAddressFamilies": "AF_UNIX",
         "SystemCallArchitectures": "native", "SystemCallFilter": "@system-service", "SystemCallErrorNumber": "EPERM",
         "ReadWritePaths": f"{work} {tmp}", "WorkingDirectory": work, "UMask": "0077",
-        "RuntimeMaxSec": str(int(timeout) + 1), "LimitCPU": "120", "LimitFSIZE": "64M",
+        "RuntimeMaxSec": str(int(timeout) + 1), "LimitCPU": "120", "LimitFSIZE": "4G",
         "LimitAS": str(12 << 30), "LimitDATA": str(2 << 30), "LimitCORE": "0",
         "KillMode": "control-group", "TimeoutStopSec": "10",
     }

@@ -702,6 +702,8 @@ def ensure_cs_template() -> tuple:
             # redacted before it is cut, so a cut cannot start inside a path (artifact_paths.redacted_tail)
             detail = (redacted_tail(out.stderr, 300, REPO_ROOT) or redacted_tail(out.stdout, 300, REPO_ROOT)
                       or redacted_tail(out.launch_error, 300, REPO_ROOT))
+            if os.environ.get("ORRERY_CI_RAW_DIAG") == "1":  # CI only (set by the workflow): the redaction hides the cause
+                detail = f"{detail} | RAW rc={out.returncode} stderr={out.stderr[-1500:]!r} stdout={out.stdout[-500:]!r}"
             err = f"dotnet restore failed: {detail}"
         _CS_TEMPLATE_ERR = err
         _CS_ERR_RETRY_AT = time.monotonic() + _CS_ERROR_COOLDOWN_S

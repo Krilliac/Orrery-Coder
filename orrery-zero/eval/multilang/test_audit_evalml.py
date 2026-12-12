@@ -501,8 +501,9 @@ def test_transient_restore_failure_is_retried(monkeypatch, cs_state):
         runs.append(1)
         if len(runs) < 3:
             return ex.ProcOutcome(1, "", "NuGet 503", False, 0.1, None)
-        (cs_state / "obj").mkdir(exist_ok=True)
-        (cs_state / "obj" / "project.assets.json").write_text("{}")
+        cwd = Path(kw["cwd"])  # the restore works in the directory it is given (a scratch copy under the launcher)
+        (cwd / "obj").mkdir(exist_ok=True)
+        (cwd / "obj" / "project.assets.json").write_text("{}")
         return ex.ProcOutcome(0, "", "", False, 0.1, None)
 
     monkeypatch.setattr(ex, "run_process", restore)
@@ -518,8 +519,9 @@ def test_persistent_restore_failure_is_retried_after_the_cooldown(monkeypatch, c
     assert ex.ensure_cs_template() == (None, err) and len(runs) == ex._CS_RESTORE_ATTEMPTS  # cached inside the cooldown
 
     def recover(argv, **kw):
-        (cs_state / "obj").mkdir(exist_ok=True)
-        (cs_state / "obj" / "project.assets.json").write_text("{}")
+        cwd = Path(kw["cwd"])
+        (cwd / "obj").mkdir(exist_ok=True)
+        (cwd / "obj" / "project.assets.json").write_text("{}")
         return ex.ProcOutcome(0, "", "", False, 0.1, None)
 
     monkeypatch.setattr(ex, "run_process", recover)
