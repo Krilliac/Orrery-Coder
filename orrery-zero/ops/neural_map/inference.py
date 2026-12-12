@@ -6,6 +6,8 @@ one prompt of at most ``MAX_PROMPT_TOKENS`` tokens it records, in a single forwa
 
 * ``acts``   SwiGLU activations ``silu(gate(x)) * up(x)``, the tensor that feeds ``down_proj``: [layers, T, intermediate]
 * ``attn``   attention weights of every query head: [layers, heads, T, T] (query row, key column)
+* ``flow``   RMS of each block input, post-attention and output residual, both realized update RMS values and
+             their cosine per position; full-vocabulary output entropy and top-1 probability margin
 * ``lens``   logit lens: final RMSNorm then the tied LM head applied to the residual stream entering layer 0 and
              leaving every layer: top-k ids and probabilities per stream and position
 
@@ -144,6 +146,38 @@ class Trace:
     doc_mask_active: bool      # the intra-document path ran (packed_doc_mask=True)
     mask_matches_doc_ids: bool # mask_self_check(): mask, document partition and positions all match the rule
     seconds: dict[str, float]
+    residual_flow: np.ndarray | None = None  # [L, T, 6] float32; NaN denotes an unmeasured/undefined scalar
+    output_entropy_bits: np.ndarray | None = None  # [T] float32, actual final vocabulary distribution
+    top1_margin: np.ndarray | None = None  # [T] float32, top-1 minus top-2 probability
+
+
+RESIDUAL_FLOW_FIELDS = ("input_rms", "post_attn_rms", "output_rms", "attn_update_rms", "mlp_update_rms", "update_cosine")
+
+
+def residual_scalars(before: torch.Tensor, after_attn: torch.Tensor, after: torch.Tensor) -> np.ndarray:
+    """Owned float32 [T, 6] scalars from realized residuals [T, D]. Caller owns its hooks and runs serially.
+
+    Detached float64 temporaries keep norm reductions finite for large finite float32 residuals. Only scalar
+    vectors survive this call. A zero update has no direction, so its cosine is NaN internally and null in JSON.
+    """
+    if before.ndim != 2 or before.shape != after_attn.shape or before.shape != after.shape:
+        raise PromptError("residual measurements require matching [tokens, hidden] tensors", 500)
+    x, y, z = (v.detach().double() for v in (before, after_attn, after))
+    da, dm = y - x, z - y
+    rms = lambda v: v.square().mean(dim=-1).sqrt()
+    na, nm = torch.linalg.vector_norm(da, dim=-1), torch.linalg.vector_norm(dm, dim=-1)
+    cosine = torch.full_like(na, float("nan"))
+    valid = (na > 0) & (nm > 0)
+    cosine[valid] = ((da[valid] / na[valid, None]) * (dm[valid] / nm[valid, None])).sum(-1).clamp(-1, 1)
+    return torch.stack((rms(x), rms(y), rms(z), rms(da), rms(dm), cosine), dim=-1).float().cpu().numpy().copy()
+
+
+def _finite_scalar(value: Any) -> float | None:
+    """Convert an optional measurement to JSON without serialising NaN or infinity."""
+    if value is None:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
 
 def _trunk(model: torch.nn.Module) -> list[torch.nn.Module]:
@@ -215,7 +249,9 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
     the logit lens. The model must be in eval mode; it is not modified (hooks are removed before returning).
 
     Allocations: float16 copies of [L, T, I] and [L, H, T, T]; one [T, V] float32 logits buffer per residual stream
-    while the lens runs. Not a hot path: one call per user request.
+    while the lens runs. Residual-flow hooks retain two [T, D] native-dtype copies for the active block and
+    use temporary float64 reductions, then keep only six float32 scalars per layer and position. Output uncertainty
+    keeps two float32 scalars per position. Not a hot path: one call per user request.
     """
     if ids.dim() != 1 or ids.numel() < 1:
         raise PromptError("ids must be a non-empty 1-D tensor")
@@ -232,6 +268,9 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
     attn: list[np.ndarray | None] = [None] * n_layers
     entropy: list[np.ndarray | None] = [None] * n_layers
     resid: list[torch.Tensor | None] = [None] * (n_layers + 1)
+    flow = np.full((n_layers, seq, len(RESIDUAL_FLOW_FIELDS)), np.nan, dtype=np.float32)
+    # At most the currently executing block owns hidden-width copies. Trace retains scalar arrays only.
+    pending_flow: dict[int, dict[str, torch.Tensor]] = {}
     seen: dict[str, Any] = {"allowed": None, "positions": None}
     handles: list[Any] = []
     patched: list[Any] = []
@@ -241,11 +280,25 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
             acts[layer] = args[0][0].float().numpy().astype(np.float16)
         return hook
 
+    def flow_input_hook(layer: int) -> Callable[..., None]:
+        def hook(_mod: torch.nn.Module, args: tuple[Any, ...]) -> None:
+            pending_flow[layer] = {"input": args[0][0].detach().clone()}
+        return hook
+
+    def flow_attn_hook(layer: int) -> Callable[..., None]:
+        def hook(_mod: torch.nn.Module, args: tuple[Any, ...]) -> None:
+            if layer in pending_flow:
+                pending_flow[layer]["post_attn"] = args[0][0].detach().clone()
+        return hook
+
     def resid_hook(layer: int) -> Callable[..., None]:
         def hook(_mod: torch.nn.Module, args: tuple[Any, ...], out: Any) -> None:
             if layer == 0:
                 resid[0] = args[0][0].detach().clone()
             resid[layer + 1] = (out[0] if isinstance(out, tuple) else out)[0].detach().clone()
+            captured = pending_flow.pop(layer, {})
+            if "input" in captured and "post_attn" in captured:
+                flow[layer] = residual_scalars(captured["input"], captured["post_attn"], resid[layer + 1])
         return hook
 
     def rope_hook(_mod: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
@@ -284,6 +337,10 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
     t0 = time.perf_counter()
     try:
         for i, block in enumerate(blocks):
+            handles.append(block.register_forward_pre_hook(flow_input_hook(i)))
+            if isinstance(getattr(block, "ffn_norm", None), torch.nn.Module):
+                # OrreryBlock calls this after the attention residual addition on the ordinary CPU path.
+                handles.append(block.ffn_norm.register_forward_pre_hook(flow_attn_hook(i)))
             handles.append(block.ffn.ffn.down_proj.register_forward_pre_hook(act_hook(i)))
             handles.append(block.register_forward_hook(resid_hook(i)))
             wrap_sdpa(i, block.mixer)
@@ -291,6 +348,7 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
         kwargs: dict[str, Any] = {"packed_doc_mask": True} if use_doc else {}
         out = model(input_ids=ids.unsqueeze(0), **kwargs)
     finally:
+        pending_flow.clear()
         for h in handles:
             h.remove()
         for mixer in patched:
@@ -299,6 +357,12 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
 
     logits = out.logits[0].float()
     final_ids = logits.argmax(dim=-1)                                      # [T]
+    output_p = torch.softmax(logits, dim=-1)
+    output_entropy = -(output_p * torch.log2(output_p.clamp_min(1e-30))).sum(dim=-1).numpy().copy()
+    output_top = torch.topk(output_p, min(2, output_p.shape[-1]), dim=-1).values
+    margin = ((output_top[:, 0] - output_top[:, 1]).numpy().copy() if output_top.shape[-1] == 2
+              else np.full(seq, np.nan, dtype=np.float32))
+    del output_p, output_top
     lens_ids = np.zeros((n_layers + 1, seq, top_k), dtype=np.int32)
     lens_p = np.zeros((n_layers + 1, seq, top_k), dtype=np.float32)
     final_p = np.zeros((n_layers + 1, seq), dtype=np.float32)
@@ -333,6 +397,7 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
         logits=logits.numpy().copy() if keep_logits else None,
         doc_mask_active=use_doc, mask_matches_doc_ids=mask_ok,
         seconds={"forward": t1 - t0, "lens": t2 - t1},
+        residual_flow=flow, output_entropy_bits=output_entropy, top1_margin=margin,
     )
 
 
@@ -1629,7 +1694,9 @@ class PromptEngine:
         return np.ascontiguousarray(tr.attn[l, h], dtype="<f2").tobytes()
 
     def token_info(self, run_id: str, pos: Any) -> dict[str, Any]:
-        """Per-position JSON: attention entropy of every query head and the logit lens of every residual stream."""
+        """Owned per-position JSON for attention, logit lens and measured residual flow. Caller may read on any
+        HTTP worker thread; completed Trace arrays are immutable and retained by the local run reference.
+        """
         run = self._get_run(run_id)
         tr: Trace = run["trace"]
         i = self._index(pos, tr.ids.shape[0], "pos")
@@ -1649,6 +1716,16 @@ class PromptEngine:
             "allowed_sources": n_allowed, "entropy_max_bits": round(max_bits, 4),
             "entropy_bits": [[round(float(v), 4) for v in row] for row in tr.entropy[:, :, i]],
             "lens": streams,
+            "residual_flow": {
+                "layers": [
+                    {name: _finite_scalar(tr.residual_flow[layer, i, column])
+                     for column, name in enumerate(RESIDUAL_FLOW_FIELDS)}
+                    if tr.residual_flow is not None else None
+                    for layer in range(tr.acts.shape[0])
+                ],
+                "output_entropy_bits": _finite_scalar(tr.output_entropy_bits[i]) if tr.output_entropy_bits is not None else None,
+                "top1_margin": _finite_scalar(tr.top1_margin[i]) if tr.top1_margin is not None else None,
+            },
             "final": {"id": last["id"], "text": last["text"], "p": last["p"],
                       "first_top1_stream": int(run["first"][i]), "stable_top1_stream": int(run["stable"][i])},
         }

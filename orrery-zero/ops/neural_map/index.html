@@ -510,6 +510,7 @@
     .brand-orb { transform: none !important; opacity: 1 !important; }      /* no beat: the colour carries the state */
   }
 </style>
+<link rel="stylesheet" href="/anatomy.css" />
 </head>
 <body>
 
@@ -546,7 +547,7 @@
   <div class="stat-pop" id="stat-pop" role="group" aria-label="All live telemetry, unshortened" hidden><div class="stat-pop-box" id="stat-pop-box"></div></div>
   <div id="link-chip" role="status" aria-live="polite" hidden></div>
   <div class="top-actions">
-    <button class="btn" id="btn-arch" title="Architecture legend: what each shape is and which real data drives it (A)" aria-expanded="false" aria-controls="arch-overlay">◈ Architecture</button>
+    <button class="btn" id="btn-arch" title="Explore the scene, head map, parameter counts and KV cache (A)" aria-expanded="false" aria-controls="arch-overlay">◈ Architecture</button>
     <button class="btn" id="btn-brain" title="Brain ↔ Model: how the parts of this model compare with a brain, and where the comparison is loose" aria-expanded="false" aria-controls="brain-overlay">🧠 Brain ↔ Model</button>
     <div class="more-wrap" id="more-wrap">
       <button class="btn b-split" id="btn-more" title="More actions: replay the pulse, rescan, hide the HUD" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu"><span class="b-ico">⋯</span><span class="b-lbl"> More</span></button>
@@ -702,7 +703,7 @@
 <!-- Architecture legend overlay -->
 <section id="arch-overlay" class="glass hud-el" role="dialog" aria-modal="true" aria-labelledby="arch-title" tabindex="-1">
   <div class="dock-head">
-    <span id="arch-title">Architecture · what you are looking at</span>
+    <span id="arch-title">Architecture · model anatomy</span>
     <button class="btn" id="btn-arch-close" style="padding:2px 8px;font-size:10px;">Close (Esc)</button>
   </div>
   <div class="arch-body" id="arch-body" tabindex="0" role="document" aria-label="Architecture legend text (scrollable)">
@@ -823,7 +824,7 @@
         <tr data-brain-row="balance"><th scope="row">Excitation and inhibition</th><td>A neuron is excitatory or inhibitory, for all its outputs</td><td>The sign of each weight; the SwiGLU gate scales a unit up or down</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-none">no live value</span></td><td class="bm-act"></td></tr>
         <tr data-brain-row="neuromodulation"><th scope="row">Neuromodulation</th><td>Dopamine and others change how readily circuits learn</td><td>The learning-rate schedule: one multiplier for the whole model</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-neuromodulation">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
         <tr data-brain-row="development"><th scope="row">Development</th><td>Critical periods: very plastic early, stable later</td><td>Warmup, stable and decay phases of training</td><td><span class="bm-fit bm-loose">loose fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-development">—</span><small class="bm-src">telemetry</small></td><td class="bm-act"></td></tr>
-        <tr data-brain-row="unused"><th scope="row">Unused capacity</th><td>Silent synapses: present, not yet in use</td><td>Under-trained tokens: embedding rows training rarely or never touched</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-unused">—</span><small class="bm-src">measured from weights and the training data</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="unused" title="Under-trained tokens list">Show me<span class="sr-only">: Under-trained tokens list</span></button></td></tr>
+        <tr data-brain-row="unused"><th scope="row">Unused capacity</th><td>Silent synapses: present, not yet in use</td><td>Token exposure in the shard histogram. Tied output weights can receive gradients even for absent IDs.</td><td><span class="bm-fit bm-partial">partial fit</span></td><td class="bm-live"><span class="bm-val" id="bm-live-unused">—</span><small class="bm-src">measured from weights and the training data</small></td><td class="bm-act"><button class="btn bm-go" data-brain-go="unused" title="Under-trained tokens list">Show me<span class="sr-only">: Under-trained tokens list</span></button></td></tr>
       </tbody>
     </table>
   </div>
@@ -3659,6 +3660,7 @@ let circuitKey = '';
 const _dummyObj = new THREE.Object3D();
 const _rgb = [0, 0, 0];
 
+let refreshAnatomy = () => {};
 const curSnap = () => state.cacheJson.get((state.index[state.morph < 0.5 ? state.idxA : state.idxB] || {}).id);
 
 function applyTimelinePosition(tVal, forceRebuild = false) {
@@ -3721,6 +3723,7 @@ function applyTimelinePosition(tVal, forceRebuild = false) {
   updateEmbeddings(jA, jB, frac);
   updateCircuits(jA, jB, frac);
   noteTimelineRef(frac < 0.5 ? jA : jB);
+  refreshAnatomy();
   applyEmphasis();
   renderInspector(frac < 0.5 ? jA : jB);
   drawTimeline();
@@ -6090,6 +6093,7 @@ function toggleArch(force) {
   if (open) {
     const cur = document.activeElement;
     archReturnFocus = cur && cur !== document.body && typeof cur.focus === 'function' ? cur : b;
+    refreshAnatomy();
     document.getElementById('btn-arch-close').focus();
   } else {
     const back = archReturnFocus;
@@ -6111,6 +6115,15 @@ function archTrapTab(e, archEl = document.getElementById('arch-overlay')) {     
 }
 document.getElementById('btn-arch').onclick = () => toggleArch();
 document.getElementById('btn-arch-close').onclick = () => toggleArch(false);
+// Keep the scene key usable if an optional inspection module is unavailable.
+import('/anatomy_explorer.mjs').then(({attachAnatomy}) => {
+  refreshAnatomy = attachAnatomy(archEl, curSnap, (target) => {
+    toggleArch(false);
+    selectTarget(target, true);
+  });
+  refreshAnatomy();
+}).catch(() => console.warn('Architecture measurements unavailable. The scene key is still available.'));
+
 
 // =========================================================================
 // Brain ↔ Model: a dialog with the comparison table. The text is in the markup; the page writes only the "Here, now"

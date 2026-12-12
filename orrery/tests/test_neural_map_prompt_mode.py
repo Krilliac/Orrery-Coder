@@ -11,6 +11,7 @@ import json
 import math
 import sys
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,7 @@ def test_trace_leaves_the_model_untouched(inf: Any) -> None:
     for block in model.model.trunk:
         assert "_sdpa" not in vars(block.mixer)
         assert not block._forward_hooks and not block.ffn.ffn.down_proj._forward_pre_hooks
+        assert not block._forward_pre_hooks and not block.ffn_norm._forward_pre_hooks
     assert not model.model.rotary_emb._forward_pre_hooks
 
 
@@ -1954,3 +1956,104 @@ def test_compare_routes_on_the_real_server(live_server: tuple[Any, str]) -> None
     assert status == 200 and json.loads(body)["job"]["state"] == "done"            # nothing running: unchanged
     st = json.loads(_http(base + "/api/prompt/status")[2])
     assert st["busy"] is False and st["compare"] == {"job_id": job_id, "state": "done"}
+
+
+def test_residual_flow_matches_real_block_boundaries(inf: Any) -> None:
+    model = _model()
+    captured: dict[int, dict[str, np.ndarray]] = {i: {} for i in range(L)}
+    handles = []
+    for i, block in enumerate(model.model.trunk):
+        handles.append(block.register_forward_pre_hook(
+            lambda _m, args, i=i: captured[i].__setitem__("input", args[0][0].detach().double().numpy().copy())))
+        handles.append(block.ffn_norm.register_forward_pre_hook(
+            lambda _m, args, i=i: captured[i].__setitem__("post", args[0][0].detach().double().numpy().copy())))
+        handles.append(block.register_forward_hook(
+            lambda _m, _args, out, i=i: captured[i].__setitem__("output", out[0][0].detach().double().numpy().copy())))
+    try:
+        tr = inf.trace(model, torch.tensor(IDS))
+    finally:
+        for h in handles:
+            h.remove()
+    assert tr.residual_flow.shape == (L, len(IDS), 6)
+    for layer, point in captured.items():
+        x, y, z = (point[k] for k in ("input", "post", "output"))
+        attn, mlp = y - x, z - y
+        rms = lambda a: np.sqrt(np.mean(a * a, axis=-1))
+        cosine = (attn * mlp).sum(-1) / (np.linalg.norm(attn, axis=-1) * np.linalg.norm(mlp, axis=-1))
+        want = np.stack((rms(x), rms(y), rms(z), rms(attn), rms(mlp), cosine), axis=-1)
+        np.testing.assert_allclose(tr.residual_flow[layer], want, rtol=2e-6, atol=1e-7)
+        assert np.isfinite(want).all() and np.max(rms(attn)) > .001 and np.max(rms(mlp)) > .001
+    # These are owned scalar arrays. No [layer, token, hidden] residual data stays in Trace.
+    assert tr.residual_flow.dtype == np.float32 and tr.residual_flow.flags.owndata
+    assert tr.residual_flow.nbytes == L * len(IDS) * 6 * 4
+    assert tr.output_entropy_bits.nbytes + tr.top1_margin.nbytes == len(IDS) * 8
+    old = tr.residual_flow.copy()
+    for point in captured.values():
+        for a in point.values():
+            a.fill(100)
+    np.testing.assert_array_equal(tr.residual_flow, old)
+
+
+def test_residual_scalars_known_values_and_zero_directions(inf: Any) -> None:
+    before = torch.tensor([[3., 4.], [0., 0.], [2., -2.], [1.e30, -1.e30]])
+    post = before + torch.tensor([[1., 0.], [0., 0.], [1., 0.], [1.e30, 0.]])
+    after = post + torch.tensor([[-2., 0.], [0., 0.], [0., 0.], [0., 1.e30]])
+    data = inf.residual_scalars(before, post, after)
+    np.testing.assert_allclose(data[0], [math.sqrt(12.5), 4., math.sqrt(10.), math.sqrt(.5), math.sqrt(2.), -1.], rtol=1e-6)
+    assert np.isnan(data[1, 5]) and np.isnan(data[2, 5])
+    assert np.isfinite(data[:, :5]).all() and data[3, 5] == pytest.approx(0.)
+    with pytest.raises(inf.PromptError, match="matching"):
+        inf.residual_scalars(before, post[:1], after)
+
+
+def test_output_entropy_and_margin_use_entire_vocabulary(inf: Any) -> None:
+    tr = inf.trace(_model(), torch.tensor(IDS), top_k=1, keep_logits=True)
+    p = torch.softmax(torch.from_numpy(tr.logits).double(), dim=-1)
+    entropy = -(p * torch.log2(p)).sum(-1).numpy()
+    top = torch.topk(p, 2, dim=-1).values
+    np.testing.assert_allclose(tr.output_entropy_bits, entropy, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(tr.top1_margin, (top[:, 0] - top[:, 1]).numpy(), rtol=2e-5, atol=1e-7)
+    assert np.all(tr.output_entropy_bits > -np.log2(tr.lens_p[-1, :, 0]))
+    assert np.isfinite(tr.output_entropy_bits).all() and (tr.top1_margin >= 0).all()
+    assert tr.lens_p.shape[-1] == 1
+
+
+def test_token_info_residual_flow_missing_and_nonfinite_are_null(inf: Any, traced: tuple[Any, Any, Any]) -> None:
+    tr, _, _ = traced
+    first, stable = inf.first_top1(tr.final_rank)
+    run = dict(trace=tr, first=first, stable=stable,
+               lens_text=[[[str(t) for t in row] for row in stream] for stream in tr.lens_ids])
+    eng = object.__new__(inf.PromptEngine)
+    eng._get_run = lambda _rid: run
+    flow = eng.token_info("fixture", 6)["residual_flow"]
+    assert len(flow["layers"]) == L
+    assert set(flow["layers"][0]) == set(inf.RESIDUAL_FLOW_FIELDS)
+    assert all(isinstance(v, float) for row in flow["layers"] for v in row.values())
+    assert flow["output_entropy_bits"] == float(tr.output_entropy_bits[6])
+    assert flow["top1_margin"] == float(tr.top1_margin[6])
+    bad = tr.residual_flow.copy()
+    bad[0, 6, 0] = np.inf
+    bad[0, 6, 5] = np.nan
+    run["trace"] = replace(tr, residual_flow=bad)
+    info = eng.token_info("fixture", 6)
+    assert info["residual_flow"]["layers"][0]["input_rms"] is None
+    assert info["residual_flow"]["layers"][0]["update_cosine"] is None
+    json.dumps(info, allow_nan=False)
+    run["trace"] = replace(tr, residual_flow=None, output_entropy_bits=None, top1_margin=None)
+    info = eng.token_info("fixture", 6)
+    assert info["residual_flow"] == dict(layers=[None] * L, output_entropy_bits=None, top1_margin=None)
+    json.dumps(info, allow_nan=False)
+
+
+def test_residual_hooks_removed_when_forward_fails(inf: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _model()
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("fixture forward failure")
+    monkeypatch.setattr(model.model.trunk[1].ffn, "forward", fail)
+    with pytest.raises(RuntimeError, match="fixture forward failure"):
+        inf.trace(model, torch.tensor(IDS))
+    for block in model.model.trunk:
+        assert not block._forward_pre_hooks and not block._forward_hooks
+        assert not block.ffn_norm._forward_pre_hooks and not block.ffn.ffn.down_proj._forward_pre_hooks
+        assert "_sdpa" not in vars(block.mixer)
+    assert not model.model.rotary_emb._forward_pre_hooks
