@@ -52,7 +52,7 @@ def pick(props, keys):
     return [p for p in props if any(p.startswith(f"--property={k}=") for k in keys)]
 
 
-def unit(work, tmp, props, argv, as_user=True, wrapper=False, env=None, strace=None, home=None):
+def unit(work, tmp, props, argv, as_user=True, wrapper=False, env=None, strace=None, home=None, uname=None):
     h = home or tmp
     e = {**ENVBASE, "HOME": h, "DOTNET_CLI_HOME": h, **(env or {})}
     cmd = (["/usr/bin/env", "--ignore-signal=XFSZ"] if wrapper else [])
@@ -60,7 +60,7 @@ def unit(work, tmp, props, argv, as_user=True, wrapper=False, env=None, strace=N
         cmd += ["strace", "-f", "-s", "200", "-tt", "-o", strace, "-e", "trace=all"]
     cmd += argv
     pre = [f"--property=WorkingDirectory={work}", f"--property=ReadWritePaths={work} {tmp}"] if not any("WorkingDirectory" in p for p in props) else []
-    ident = [f"--property=User={user}", f"--property=Group={user}"] if as_user and not pick(props, ("User",)) else []
+    ident = [f"--property=User={uname or user}", f"--property=Group={uname or user}"] if as_user and not pick(props, ("User",)) else []
     full = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", f"--unit=orrery-diag-{secrets.token_hex(4)}",
             *props, *ident, *pre, *[f"--setenv={k}={v}" for k, v in e.items()], "--", *cmd]
     return subprocess.run(full, capture_output=True, text=True, timeout=300)
@@ -130,57 +130,113 @@ for gname, keys in GROUPS.items():
     print(f"DIAG +{gname}: exit={r.returncode} | {first_line(r)}", flush=True)
     clean(launch)
 
-# 3. /tmp variants.  Each prints the temp root's ownership/mode as the unit sees it, then restore + build + a named-Mutex program.
+# 3. the shipped unit (tmpfs /tmp), for the record
 STAT = ["/bin/sh", "-c", "echo TMPDIR=$TMPDIR; stat -c '%a %U %n' /tmp /tmp/.dotnet /tmp/.dotnet/shm /tmp/.dotnet/lockfiles 2>&1"]
+launch, work, tmp = mk()
+props = all_props(work, tmp)
+open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pw.pw_uid, pw.pw_gid)
+r = unit(work, tmp, props, STAT, wrapper=True, home="/tmp")
+print("DIAG shipped unit stat: " + " ; ".join((r.stdout + r.stderr).strip().splitlines()), flush=True)
+r = unit(work, tmp, props, [dotnet, "restore", "app.csproj", "-nologo"], wrapper=True, home="/tmp")
+print(f"DIAG shipped unit: restore exit={r.returncode} | {first_line(r)}", flush=True)
+clean(launch)
 
 
-def variant(label, build_props, tmp_mode=None, home_in_tmp=True, prep=None):
-    launch, work, tmp = mk()
-    props = build_props(work, tmp)
-    if tmp_mode is not None:
-        os.chmod(tmp, tmp_mode)
-    if prep:
-        prep(tmp)
-    home = "/tmp" if home_in_tmp else tmp
-    open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pw.pw_uid, pw.pw_gid)
-    r = unit(work, tmp, props, STAT, wrapper=True, home=home)
-    print(f"DIAG {label}: stat before: " + " ; ".join((r.stdout + r.stderr).strip().splitlines()), flush=True)
-    r = unit(work, tmp, props, [dotnet, "restore", "app.csproj", "-nologo"], wrapper=True, home=home)
-    print(f"DIAG {label}: restore exit={r.returncode} | {first_line(r)}", flush=True)
-    if r.returncode == 0:
-        open(os.path.join(work, "Program.cs"), "w").write(MUTEX_CS); os.chown(os.path.join(work, "Program.cs"), pw.pw_uid, pw.pw_gid)
-        for step, argv in (("build", [dotnet, "build", "app.csproj", "--no-restore", "-nologo", "-v", "q", "-nodeReuse:false",
-                                      "-p:UseSharedCompilation=false", "-o", os.path.join(work, "out")]),
-                           ("run named Mutex", [dotnet, os.path.join(work, "out", "app.dll")])):
-            r = unit(work, tmp, props, argv, wrapper=True, home=home)
-            print(f"DIAG {label}:   {step}: exit={r.returncode} | {first_line(r)}", flush=True)
-            if r.returncode:
-                break
+def sh(label, cmd, limit=60):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    out = (r.stdout + r.stderr).strip().splitlines()
+    print(f"DIAG [{label}] exit={r.returncode}", flush=True)
+    for ln in out[:limit]:
+        print("DIAG    ", ln[:220], flush=True)
+    return r
+
+
+def owned_dir(uid, gid, prefix="w"):
+    launch, work, tmp = mk(prefix)
+    for d in (launch, work, tmp):
+        os.chown(d, uid, gid)
+    return launch, work, tmp
+
+
+# 4. what is special about the sample uid?  identity, and permissions on the SDK
+runner = os.environ.get("SUDO_USER") or "runner"
+sh("id sample", ["id", user]); sh("passwd sample", ["getent", "passwd", user]); sh("group sample", ["getent", "group", user])
+sh("id runner", ["id", runner]); sh("passwd runner", ["getent", "passwd", runner])
+sh("ls dotnet", ["ls", "-la", dotnet, os.path.dirname(dotnet)], 30)
+sh("namei dotnet", ["namei", "-l", dotnet])
+sh("ls runtime", ["sh", "-c", f"ls -la {os.path.dirname(dotnet)}/shared/Microsoft.NETCore.App/*/ | head -15"])
+sh("not other-readable", ["sh", "-c", f"find {os.path.dirname(dotnet)} ! -perm -o+r | head -20"])
+sh("not other-executable dirs", ["sh", "-c", f"find {os.path.dirname(dotnet)} -type d ! -perm -o+x | head -20"])
+sh("not other-executable dotnet/host files", ["sh", "-c", f"find {os.path.dirname(dotnet)} -maxdepth 1 -type f ! -perm -o+x | head -10"])
+
+
+def sudo_restore(label, uname, extra_env=None):
+    pwu = pwd.getpwnam(uname)
+    launch, work, tmp = owned_dir(pwu.pw_uid, pwu.pw_gid)
+    open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pwu.pw_uid, pwu.pw_gid)
+    env = ["env", "-i", f"HOME={tmp}", f"DOTNET_CLI_HOME={tmp}", "PATH=/usr/bin:/bin", *[f"{k}={v}" for k, v in ENVBASE.items()]]
+    r = subprocess.run(["runuser", "-u", uname, "--", *env, "sh", "-c", f"cd {work} && {dotnet} restore app.csproj -nologo"],
+                       capture_output=True, text=True, timeout=300)
+    print(f"DIAG {label}: exit={r.returncode} | {first_line(r)}", flush=True)
     clean(launch)
 
 
-variant("launcher unit, old (bind /tmp, mode 0700)", lambda w, t: old_style(all_props(w, t), w, t), home_in_tmp=False)
-variant("(i) launcher unit, bind /tmp mode 1777", lambda w, t: old_style(all_props(w, t), w, t), tmp_mode=0o1777, home_in_tmp=False)
-variant("(ii) launcher unit, TemporaryFileSystem /tmp 1777 (the shipped unit)", all_props)
-variant("(iii) bare sample unit, PrivateTmp=yes", lambda w, t: ["--property=PrivateTmp=yes"], home_in_tmp=True)
+# 5. no systemd at all
+sudo_restore("(5a) no systemd, runuser as sample user", user)
+sudo_restore("(5b) no systemd, runuser as runner user", runner)
 
-# 4. strace (no seccomp, so ptrace works) of the full launcher unit: everything before the first .pdb lookup
+# 6. a second, normal user (home dir, login shell)
+if subprocess.run(["id", "orrerynormal"], capture_output=True).returncode:
+    sh("useradd normal", ["useradd", "-m", "-s", "/bin/bash", "orrerynormal"])
+sudo_restore("(6a) no systemd, normal user", "orrerynormal")
+pn = pwd.getpwnam("orrerynormal")
+launch, work, tmp = owned_dir(pn.pw_uid, pn.pw_gid)
+open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pn.pw_uid, pn.pw_gid)
+r = unit(work, tmp, [], [dotnet, "restore", "app.csproj", "-nologo"], uname="orrerynormal")
+print(f"DIAG (6b) bare unit, normal user: exit={r.returncode} | {first_line(r)}", flush=True)
+clean(launch)
+
+# 7. a named mutex alone: build as the runner user, run the built dll as the sample user
+rp = pwd.getpwnam(runner) if os.environ.get("SUDO_USER") else None
+if rp:
+    launch, work, tmp = owned_dir(rp.pw_uid, rp.pw_gid)
+    for n, c in (("app.csproj", CSPROJ), ("Program.cs", MUTEX_CS)):
+        open(os.path.join(work, n), "w").write(c); os.chown(os.path.join(work, n), rp.pw_uid, rp.pw_gid)
+    env = ["env", "-i", f"HOME={tmp}", f"DOTNET_CLI_HOME={tmp}", "PATH=/usr/bin:/bin", *[f"{k}={v}" for k, v in ENVBASE.items()]]
+    b = subprocess.run(["runuser", "-u", runner, "--", *env, "sh", "-c",
+                        f"cd {work} && {dotnet} build app.csproj -nologo -v q -nodeReuse:false -p:UseSharedCompilation=false -o {work}/out"],
+                       capture_output=True, text=True, timeout=300)
+    print(f"DIAG (7) build as runner: exit={b.returncode} | {first_line(b)}", flush=True)
+    dll = os.path.join(work, "out", "app.dll")
+    subprocess.run(["chmod", "-R", "a+rX", launch])
+    if os.path.exists(dll):
+        sdir = owned_dir(pw.pw_uid, pw.pw_gid, "m")
+        for who, argv in (("runner", ["runuser", "-u", runner, "--", *env, dotnet, dll]),
+                          ("sample, runuser", ["runuser", "-u", user, "--", "env", "-i", f"HOME={sdir[2]}", f"DOTNET_CLI_HOME={sdir[2]}",
+                                               "PATH=/usr/bin:/bin", *[f"{k}={v}" for k, v in ENVBASE.items()], dotnet, dll])):
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+            print(f"DIAG (7) run built dll as {who}: exit={r.returncode} | {first_line(r)}", flush=True)
+        r = unit(sdir[1], sdir[2], [], [dotnet, dll], home=sdir[2])
+        print(f"DIAG (7) run built dll as sample, bare unit: exit={r.returncode} | {first_line(r)}", flush=True)
+        clean(sdir[0])
+    clean(launch)
+
+# 8. full strace of the bare sample unit, written into the unit's writable work dir
 launch, work, tmp = mk()
-props = [p for p in all_props(work, tmp) if not p.startswith("--property=SystemCallFilter=")]
 open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pw.pw_uid, pw.pw_gid)
-st = os.path.join(tmp, "st.txt")
-r = unit(work, tmp, props, [dotnet, "restore", "app.csproj", "-nologo"], wrapper=True, strace=st)
-print(f"DIAG strace run: exit={r.returncode} | {first_line(r)}")
+st = os.path.join(work, "st.txt")
+r = unit(work, tmp, [], [dotnet, "restore", "app.csproj", "-nologo"], strace=st)
+print(f"DIAG (8) strace bare sample unit: exit={r.returncode} | {first_line(r)}", flush=True)
 try:
     lines = open(st, errors="replace").read().splitlines()
 except OSError as exc:
     lines = []; print("DIAG   no strace output:", exc)
 print(f"DIAG   strace lines={len(lines)}")
-idx = next((i for i, ln in enumerate(lines) if "NuGet/Migrations" in ln), None)
+idx = next((i for i, ln in enumerate(lines) if re.search(r"\.pdb|Exception", ln)), None)
 if idx is None:
-    idx = next((i for i, ln in enumerate(lines) if ".pdb" in ln), len(lines))
-for ln in lines[max(0, idx - 60):idx + 25]:
+    idx = next((i for i, ln in enumerate(lines) if "NuGet" in ln and "Migrations" in ln), len(lines))
+for ln in lines[max(0, idx - 80):idx + 5]:
     print("DIAG   |", ln[:250])
-for ln in [x for x in lines if re.search(r"shm|lockfiles|NuGet-Migrations|futex.*EPERM|= -1 E(PERM|ACCES|NXIO|NOSYS)", x)][-40:]:
+for ln in [x for x in lines if re.search(r"shm|lockfiles|NuGet-Migrations|\.dotnet|= -1 E(PERM|ACCES|NXIO|NOSYS|ROFS)", x)][-40:]:
     print("DIAG   ~", ln[:250])
 clean(launch)
