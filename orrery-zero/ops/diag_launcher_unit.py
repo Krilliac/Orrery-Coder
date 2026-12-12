@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """CI regression check (run as root): `dotnet restore`, build and a named-Mutex program must work in the launcher's full sample
 unit, for a user with no home (-M -d /nonexistent).  .NET 8 on Linux keeps named-mutex state in a per-user location tied to the
-passwd home unless TMPDIR is set (CI runs 48926685649, 48929313358), so the launcher sets TMPDIR=/tmp.  Each case runs in a fresh
-unit (its own tmpfs /tmp) and prints a DIAG line; exits 1 when the TMPDIR case fails.
+passwd home unless XDG_RUNTIME_DIR is set; TMPDIR alone does not help (CI runs 48926685649, 48929313358, 48930073682), so the
+launcher sets XDG_RUNTIME_DIR=/tmp (and TMPDIR=/tmp).  Each case runs in a fresh unit (its own tmpfs /tmp) and prints a DIAG line;
+exits 1 when the case the launcher ships, (3) both, fails.
 usage: diag_launcher_unit.py <sample-user> <dotnet> <scratch-root>"""
 import importlib.util, os, pwd, re, secrets, shutil, subprocess, sys, types
 
@@ -50,4 +51,4 @@ for label, extra in (("(0) neither", {}), ("(1) TMPDIR only", {"TMPDIR": "/tmp"}
                      ("(3) both", {"TMPDIR": "/tmp", "XDG_RUNTIME_DIR": "/tmp"})):
     res[label] = case(label, extra)
 print("DIAG summary:", res)
-sys.exit(0 if res["(1) TMPDIR only"] else 1)
+sys.exit(0 if res["(3) both"] else 1)
