@@ -1,7 +1,7 @@
 name: managed-runtime-linux
 
-# Narrow job: dotnet 8 and PowerShell under the harness's real POSIX limits (RLIMIT_AS + RLIMIT_DATA), which no
-# Windows job and no job without those runtimes can exercise. Review B3 of fix/csharp-bench-toolchain.
+# Narrow job: dotnet 8 and PowerShell as root-owned transient systemd units started by the sample launcher
+# (orrery-zero/ops/gcp/orrery_sample_launcher.py), which no Windows job and no job without those runtimes can exercise. Review B3 of fix/csharp-bench-toolchain.
 on:
   workflow_dispatch:
   push:
@@ -10,6 +10,7 @@ on:
     paths:
       - orrery/process_containment.py
       - orrery/_posix_exec_limits.py
+      - orrery-zero/ops/gcp/orrery_sample_launcher.py
       - orrery-zero/eval/multilang/**
       - orrery-zero/ops/measure_managed_runtime_limits.py
       - .github/workflows/managed-runtime-linux.yml
@@ -32,12 +33,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Private dotnet install root outside the runner's home (samples run as another user with no access to it)
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" -m 755 /opt/orrery-dotnet8
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "8.0.x"
         env:
           # A private install root: the runner image also has newer SDKs, and `dotnet` must be the 8.0 one.
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet8
+          DOTNET_INSTALL_DIR: /opt/orrery-dotnet8
       - name: Toolchains
         run: |
           which dotnet; dotnet --version; dotnet --list-sdks
@@ -47,25 +50,27 @@ jobs:
         run: |
           python -m pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cpu
           python -m pip install pytest==9.2.0 numpy==2.5.5 tokenizers==0.23.3 safetensors==0.8.0 transformers==5.24.1
-      - name: Fail closed without a delegated cgroup (plain runner)
+      - name: Fail closed without a launcher (plain runner)
         run: python orrery-zero/ops/check_managed_runtime_samples.py --expect-fallback
-      - name: Tests, sample checks and measurements inside a delegated cgroup (as the QB VM unit does)
+      - name: Tests, sample checks and measurements through the root sample launcher (as the QB VM does)
         run: |
-          # The evaluator (this user) runs in a systemd unit with Delegate=yes and NO capability; samples run as a separate
-          # unprivileged uid through a root-owned file-capability helper (orrery-zero/ops/gcp/orrery_sample_exec.c), as the QB
-          # VM does (orrery-zero/ops/gcp/qb_vm_startup.sh).
-          sudo useradd -M -N -g "$(id -g)" -s /usr/sbin/nologin orrerysample
-          SUID="$(id -u orrerysample)"; SGID="$(id -g)"
-          gcc -Wall -Wextra -O2 -DSAMPLE_UID="$SUID" -DSAMPLE_GID="$SGID" -o "$RUNNER_TEMP/sample-exec" orrery-zero/ops/gcp/orrery_sample_exec.c
-          sudo install -d -o root -g root -m 755 /usr/local/libexec/orrery
-          sudo install -o root -g root -m 755 "$RUNNER_TEMP/sample-exec" /usr/local/libexec/orrery/sample-exec
-          sudo setcap cap_setuid,cap_setgid+ep /usr/local/libexec/orrery/sample-exec
-          getcap /usr/local/libexec/orrery/sample-exec
-          sudo install -d -o "$(id -u)" -g "$SGID" -m 710 /var/lib/orrery-scratch
-          chmod g+x "$HOME" "$HOME/work" "$RUNNER_TEMP" "$RUNNER_TEMP/dotnet8"   # the sample uid reaches the dotnet 8 root
-          cat > "$RUNNER_TEMP/in_unit.sh" <<'EOS'
-          set -u
-          cat /proc/self/cgroup; grep -E "^Cap" /proc/self/status; echo "sample uid=$ORRERY_SAMPLE_UID gid=$ORRERY_SAMPLE_GID"
+          # The evaluator (this user) holds no capability and no privileged helper; the launcher is a root service that starts
+          # each managed-runtime sample as its own transient unit as the unprivileged user orrerysample.
+          sudo apt-get install -y -qq acl
+          sudo useradd -M -U -s /usr/sbin/nologin orrerysample
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 700 /var/lib/orrery-scratch
+          SOCK=/run/orrery-sample-ci.sock; export ORRERY_SAMPLE_SOCKET=$SOCK ORRERY_SAMPLE_SCRATCH=/var/lib/orrery-scratch
+          start_launcher() {   # start_launcher <launcher script>
+            if [ -f "$RUNNER_TEMP/launcher.pid" ]; then sudo kill "$(cat "$RUNNER_TEMP/launcher.pid")" 2>/dev/null || true; fi
+            sudo rm -f "$SOCK"
+            sudo bash -c 'echo $$ > "$1"; shift; exec /usr/bin/python3 -I "$@"' _ "$RUNNER_TEMP/launcher.pid" "$1" \
+              --label ci --socket "$SOCK" --eval-uid "$(id -u)" --eval-gid "$(id -g)" --sample-user orrerysample \
+              --scratch-parent /var/lib/orrery-scratch --parallel 2 > "$RUNNER_TEMP/launcher.log" 2>&1 &
+            for i in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.2; done
+            [ -S "$SOCK" ] || { cat "$RUNNER_TEMP/launcher.log"; return 1; }
+          }
+          start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
+          ls -l "$SOCK"; id; grep -E "^Cap" /proc/self/status
           rc=0
           python -m pytest -q -rA -p no:cacheprovider \
             orrery-zero/eval/multilang/test_managed_runtime_infra.py \
@@ -76,19 +81,20 @@ jobs:
             orrery-zero/tooluse/test_security_execution.py || rc=1
           python orrery-zero/ops/check_managed_runtime_samples.py || rc=1
           python orrery-zero/ops/measure_managed_runtime_limits.py || rc=1
-          # mutation: if samples ran as the evaluator's own uid (no helper), the limit-protection test must fail
-          cp orrery/_posix_exec_limits.py "$RUNNER_TEMP/bootstrap.bak"
-          sed -i 's/        argv = \[helper, "--"\] + argv/        pass/' orrery/_posix_exec_limits.py
-          if cmp -s orrery/_posix_exec_limits.py "$RUNNER_TEMP/bootstrap.bak"; then echo "MUTATION NOT APPLIED"; rc=1; fi
-          if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "sample_cannot_write_its_limits or empty_capability"; then
-            echo "MUTATION SURVIVED: same uid"; rc=1; else echo "MUTATION KILLED: same uid"; fi
-          cp "$RUNNER_TEMP/bootstrap.bak" orrery/_posix_exec_limits.py
+          # mutations of the launcher: each must be caught by the sample tests
+          mutate() {   # mutate <name> <sed expression> <pytest -k>
+            cp orrery-zero/ops/gcp/orrery_sample_launcher.py "$RUNNER_TEMP/mut.py"
+            sed -i "$2" "$RUNNER_TEMP/mut.py"
+            if cmp -s orrery-zero/ops/gcp/orrery_sample_launcher.py "$RUNNER_TEMP/mut.py"; then echo "MUTATION NOT APPLIED: $1"; rc=1; return; fi
+            start_launcher "$RUNNER_TEMP/mut.py"
+            if python -m pytest -q -p no:cacheprovider orrery-zero/eval/multilang/test_managed_runtime_infra.py -k "$3" >/dev/null 2>&1; then
+              echo "MUTATION SURVIVED: $1"; rc=1; else echo "MUTATION KILLED: $1"; fi
+          }
+          mutate "sample runs as root (no User/Group)" '/"User": args.sample_user, "Group"/d' "capabilities or limits or evaluators_home"
+          mutate "no MemoryMax" '/"MemoryMax": "2G"/s/"2G"/"infinity"/' "shared_mappings"
+          mutate "OOM not reported" 's/"OOMPolicy": "kill"/"OOMPolicy": "continue"/' "shared_mappings"
+          mutate "NoNewPrivileges off" 's/"NoNewPrivileges": "yes"/"NoNewPrivileges": "no"/' "capabilities"
+          start_launcher orrery-zero/ops/gcp/orrery_sample_launcher.py
+          sudo kill "$(cat "$RUNNER_TEMP/launcher.pid")" 2>/dev/null || true
+          cat "$RUNNER_TEMP/launcher.log" | tail -20
           exit $rc
-          EOS
-          sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" -p Delegate=yes -p CapabilityBoundingSet="CAP_SETUID CAP_SETGID" \
-            --pipe --wait --collect --quiet \
-            --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=DOTNET_ROOT="$DOTNET_ROOT" --setenv=HOME="$HOME" \
-            --setenv=RUNNER_TEMP="$RUNNER_TEMP" --setenv=PYTHONUTF8=1 --setenv=PYTHONNOUSERSITE=1 --setenv=CUDA_VISIBLE_DEVICES=-1 \
-            --setenv=ORRERY_SAMPLE_UID="$SUID" --setenv=ORRERY_SAMPLE_GID="$SGID" \
-            --setenv=ORRERY_SAMPLE_EXEC=/usr/local/libexec/orrery/sample-exec --setenv=ORRERY_SAMPLE_SCRATCH=/var/lib/orrery-scratch \
-            bash "$RUNNER_TEMP/in_unit.sh"

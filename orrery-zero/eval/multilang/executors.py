@@ -59,7 +59,9 @@ if str(REPO_ROOT) not in sys.path:
 from orrery.execution_guard import (ExecutionRefused, require_execution_permission, selected_execution_backend,
                                     backend_capabilities, bounded_backend_text)
 from orrery.artifact_paths import redacted_tail
-from orrery.process_containment import MANAGED_RUNTIME_MEMORY_BYTES, sample_scratch, spawn_contained
+from orrery.process_containment import (IS_WINDOWS as _PC_WINDOWS, LauncherUnavailable, MANAGED_RUNTIME_MEMORY_BYTES, launcher_run,
+                                        sample_scratch,
+                                        spawn_contained)
 _COMPLETION_TOKEN = contextvars.ContextVar("orrery_completion_token", default=None)
 
 DEFAULT_RUN_TIMEOUT = 15.0
@@ -72,7 +74,7 @@ STATUS_COMPILE_ERROR = "compile_error"
 STATUS_TIMEOUT = "timeout"
 STATUS_SKIPPED = "skipped_toolchain"
 STATUS_INFRA_ERROR = "infra_error"
-MEMORY_LIMIT_REASON = "[memory_limit] the cgroup memory bound (2 GiB) killed the process tree\n"
+MEMORY_LIMIT_REASON = "[memory_limit] the sample unit's memory bound (2 GiB, incl. shared memory) killed the process tree\n"
 
 # Allowance for VM start/exchange/parse overhead around an isolation-backend call, on top of timeout + compile_timeout.
 _BACKEND_OVERHEAD_S = 5.0
@@ -228,21 +230,31 @@ class ProcOutcome(NamedTuple):
 
 
 def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = DEFAULT_OUTPUT_TAIL,
-                managed_runtime: bool = False, harness_code: bool = False) -> ProcOutcome:
+                managed_runtime: bool = False) -> ProcOutcome:
     """Run with a wall timeout, then close the Windows job or original POSIX group.
 
     POSIX descendants that leave the group escape its cleanup.
 
-    ``managed_runtime`` (dotnet, pwsh) raises the POSIX RLIMIT_AS cap from 2 GiB to MANAGED_RUNTIME_MEMORY_BYTES (CoreCLR
-    reserves more virtual memory than 2 GiB at start-up) and sets RLIMIT_DATA to 2 GiB.  Private memory is then bounded at
-    2 GiB per process (children inherit); shared / shmem mappings are bounded only by RLIMIT_AS (12 GiB per process).
-    Limits are per process, not aggregated: with N workers the total can be a multiple.  No filesystem or network isolation.
+    ``managed_runtime`` (dotnet, pwsh): on POSIX the program runs ONLY through the sample launcher, in its own root-owned
+    transient systemd unit as the label's unprivileged sample user (MemoryMax 2 GiB incl. shared memory, swap 0, TasksMax,
+    LimitAS 12 GiB because CoreCLR reserves more than 2 GiB of address space, LimitDATA 2 GiB, no network, read-only system,
+    only ``cwd`` writable); without a launcher nothing is run and the result is an infrastructure error.  Windows keeps the
+    2 GiB job limit.  Limits are per launch, not aggregated across workers.
     """
     t0 = time.monotonic()
-    limits = {"memory_bytes": MANAGED_RUNTIME_MEMORY_BYTES, "sample": not harness_code} if managed_runtime else {}
+    if managed_runtime and not _PC_WINDOWS:
+        # POSIX managed runtimes only ever run in a root-owned transient unit made by the sample launcher (own cgroup, own
+        # unprivileged uid, limits the sample cannot write).  No launcher: fail closed, nothing runs.
+        try:
+            reply = launcher_run(argv, cwd, env, timeout, tail)
+        except LauncherUnavailable as exc:
+            return ProcOutcome(126, "", f"orrery: sample launcher unavailable, not running the program (fail closed): {exc}\n",
+                               False, time.monotonic() - t0, None, False, False)
+        return ProcOutcome(None if reply["timed_out"] else reply["returncode"], reply["stdout"], reply["stderr"],
+                           bool(reply["timed_out"]), time.monotonic() - t0, None, False, bool(reply["oom_killed"]))
     try:
         proc, group = spawn_contained(argv, dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE), timeout=timeout, **limits)
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE), timeout=timeout)
     except (OSError, ValueError) as exc:
         return ProcOutcome(None, "", "", False, time.monotonic() - t0, type(exc).__name__ + ": process launch refused")
     readers = []
@@ -504,9 +516,7 @@ _CSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
 # off so no background GC thread is created.  The values are hex, as the DOTNET_ GC settings require.  The variables are
 # not POSIX-specific: they also apply to dotnet / pwsh on Windows, where the 2 GiB job limit is the memory bound.
 # (DOTNET_GCgen0size was dropped: it is not a documented .NET 8 setting and is ignored by the regions GC.)
-# Private memory per process is bounded by RLIMIT_DATA (2 GiB, set next to the raised RLIMIT_AS in
-# process_containment.MANAGED_RUNTIME_MEMORY_BYTES), not by this heap limit (managed code can raise it).  RLIMIT_DATA does not
-# count shared mappings: those are bounded only by RLIMIT_AS (12 GiB per process).  Per process, not aggregated.
+# The memory bound is the sample unit's MemoryMax (2 GiB, shared memory included), not this heap limit (managed code can raise it).
 _MANAGED_GC_ENV = {"DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent": "0"}
 
 # Text a dotnet / pwsh start-up crash writes to stderr.  The sample's own stderr can contain the same text, so a match is
@@ -516,7 +526,7 @@ _MANAGED_GC_ENV = {"DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent"
 _RUNTIME_BOOTSTRAP_MARKERS = (
     "GC heap initialization failed", "Failed to create CoreCLR", "Failed to load the dll from",
     "Microsoft.PowerShell.UnmanagedPSEntry.Start", "Microsoft.PowerShell.ManagedPSEntry.Main",
-    "Microsoft.PowerShell.ConsoleHost.ParseCommandLine", "Cannot create a thread pool", "cgroup attach failed",
+    "Microsoft.PowerShell.ConsoleHost.ParseCommandLine", "Cannot create a thread pool", "sample launcher unavailable",
 )
 
 
@@ -671,15 +681,22 @@ def ensure_cs_template() -> tuple:
         for attempt in range(max(1, _CS_RESTORE_ATTEMPTS)):
             if attempt:
                 time.sleep(_CS_RESTORE_BACKOFF_S * attempt)
+            # POSIX: the restore too runs through the launcher, so it works in a fresh scratch directory and the result is
+            # copied into the evaluator-private template afterwards; elsewhere it works in the template directory itself
+            w = Path(sample_scratch("orrery-restore-") or d)
             try:
-                prepare_template_dir(d, tc.extra["tfm"])
+                prepare_template_dir(w, tc.extra["tfm"])
             except OSError as exc:
-                err = f"cannot prepare template dir {d}: {exc}"
+                err = f"cannot prepare template dir {w}: {exc}"
                 continue
-            out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(d), env=_dotnet_env(str(d)),
-                              timeout=300, managed_runtime=True, harness_code=True)  # harness-written project: no model code
-            if out.returncode == 0 and (d / "obj" / "project.assets.json").is_file():
-                (d / "Program.cs").unlink()
+            out = run_process([tc.exe, "restore", "app.csproj", "-nologo"], cwd=str(w), env=_dotnet_env(str(w)),
+                              timeout=300, managed_runtime=True)
+            if out.returncode == 0 and (w / "obj" / "project.assets.json").is_file():
+                (w / "Program.cs").unlink()
+                if w != d:
+                    shutil.rmtree(d, ignore_errors=True)
+                    shutil.copytree(w, d)
+                    shutil.rmtree(w, ignore_errors=True)
                 _CS_TEMPLATE, _CS_TEMPLATE_ERR, _CS_ERR_RETRY_AT = d, None, None
                 return d, None
             # redacted before it is cut, so a cut cannot start inside a path (artifact_paths.redacted_tail)

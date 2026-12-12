@@ -21,21 +21,8 @@ from orrery import process_containment as pc
 
 REPO = Path(__file__).resolve().parents[3]
 TC = ex.detect_toolchains()
-CG_OK = os.name == "posix" and pc.cgroup_support().available
-needs_cgroup = pytest.mark.skipif(not CG_OK, reason="needs a delegated cgroup v2 subtree with the memory controller")
-
-
-@pytest.fixture
-def fake_cgroup(monkeypatch, tmp_path):
-    """A plain directory standing in for a delegated cgroup subtree; Popen is captured, not run."""
-    monkeypatch.setattr(pc, "IS_WINDOWS", False)
-    monkeypatch.setattr(pc, "_CGROUP_SUPPORT", pc.CgroupSupport(True, "fake", str(tmp_path), (1001, 1001, "/opt/orrery-sample-exec", str(tmp_path))))
-    monkeypatch.setattr(pc, "_remove_cgroup", shutil.rmtree)
-    monkeypatch.setattr(pc, "share_scratch_contents", lambda *a, **k: None)  # would chmod the cwd tree
-    captured = {}
-    monkeypatch.setattr(pc.subprocess, "Popen", lambda argv, **kw: captured.update(argv=argv) or types.SimpleNamespace(pid=1))
-    captured["base"] = tmp_path
-    return captured
+LAUNCHER = os.name == "posix" and not pc.launcher_unavailable_reason()
+needs_launcher = pytest.mark.skipif(not LAUNCHER, reason="needs the sample launcher (ORRERY_SAMPLE_SOCKET / ORRERY_SAMPLE_SCRATCH)")
 
 
 def _res(status, err):
@@ -182,78 +169,6 @@ def test_managed_cap_is_larger_than_the_default_and_data_limit_equals_it():
     assert pc.MANAGED_RUNTIME_MEMORY_BYTES > pc.JOB_MEMORY_BYTES
 
 
-def _popen_argv(monkeypatch, **limits):
-    captured = {}
-    monkeypatch.setattr(pc, "IS_WINDOWS", False)
-    monkeypatch.setattr(pc.subprocess, "Popen", lambda argv, **kw: captured.setdefault("argv", argv) and types.SimpleNamespace(pid=1))
-    pc.spawn_contained(["tool"], {"cwd": ".", "env": {}}, timeout=1, **limits)
-    return captured["argv"]
-
-
-def test_managed_launch_passes_raised_as_and_a_2gib_data_limit(monkeypatch, fake_cgroup):
-    argv = _popen_argv(monkeypatch, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES)
-    assert argv[5] == str(pc.MANAGED_RUNTIME_MEMORY_BYTES)
-    i = argv.index("--data-bytes")
-    assert argv[i + 1] == str(pc.JOB_MEMORY_BYTES) == str(2 << 30) and argv[-1] == "tool"
-
-
-def test_default_launch_has_no_data_flag_and_keeps_the_2gib_as_cap(monkeypatch):
-    argv = _popen_argv(monkeypatch)
-    assert "--data-bytes" not in argv and argv[5] == str(pc.JOB_MEMORY_BYTES)
-
-
-def test_unlisted_memory_limits_are_refused():
-    with pytest.raises(ValueError):
-        pc.spawn_contained(["x"], {}, timeout=1, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES * 2)
-
-
-def test_managed_runtimes_get_the_raised_address_space_cap(monkeypatch):
-    seen = []
-
-    def fake_spawn(argv, kw, *, timeout, **limits):
-        seen.append(limits)
-        raise OSError("stop")
-
-    monkeypatch.setattr(ex, "spawn_contained", fake_spawn)
-    ex.run_process(["x"], cwd=".", env={}, timeout=1, managed_runtime=True)
-    ex.run_process(["x"], cwd=".", env={}, timeout=1)
-    assert seen == [{"memory_bytes": ex.MANAGED_RUNTIME_MEMORY_BYTES}, {}]
-
-
-def _bootstrap_rlimits(managed):
-    code = "import resource as r;print(r.getrlimit(r.RLIMIT_AS)[0], r.getrlimit(r.RLIMIT_DATA)[0])"
-    out = ex.run_process([sys.executable, "-c", code], cwd=".", env=dict(os.environ), timeout=30, managed_runtime=managed)
-    assert out.returncode == 0, out.stderr
-    return tuple(int(x) for x in out.stdout.split())
-
-
-@needs_cgroup
-def test_posix_managed_launch_sets_as_and_data_limits():
-    import resource
-    as_cap, data_cap = _bootstrap_rlimits(True)
-    assert as_cap == pc.MANAGED_RUNTIME_MEMORY_BYTES and data_cap == pc.JOB_MEMORY_BYTES
-    as_cap, data_cap = _bootstrap_rlimits(False)
-    assert as_cap == pc.JOB_MEMORY_BYTES and data_cap == resource.getrlimit(resource.RLIMIT_DATA)[0]
-
-
-@needs_cgroup
-def test_posix_managed_launch_allows_reservation_but_bounds_real_memory():
-    """Stand-ins for CoreCLR: a 4 GiB PROT_NONE reservation (refused under the plain 2 GiB cap) and 3 GiB of writable
-    private memory (refused by RLIMIT_DATA although it fits under the raised RLIMIT_AS)."""
-    mm = "import mmap;mmap.mmap(-1,%s,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS,prot=%s)"
-    env = dict(os.environ)
-
-    def run(code, managed):
-        return ex.run_process([sys.executable, "-c", code], cwd=".", env=env, timeout=30, managed_runtime=managed)
-
-    reserve = mm % ("4<<30", "0")
-    assert run(reserve, False).returncode != 0
-    assert run(reserve, True).returncode == 0
-    writable = mm % ("3<<30", "mmap.PROT_READ|mmap.PROT_WRITE")
-    assert run(writable, True).returncode != 0
-    assert run(mm % ("1<<30", "mmap.PROT_READ|mmap.PROT_WRITE"), True).returncode == 0
-
-
 # --- gold C# items in the MultiPL-E shape (the suite has no references of its own) -------------------------------
 _CS_GOLD = [
     ("has_close_elements", """using System; using System.Diagnostics; using System.Collections.Generic;
@@ -301,114 +216,6 @@ def test_gold_csharp_items_pass_and_wrong_ones_fail(name, src):
     assert bad.status == "fail" and not bad.passed, bad
 
 
-@needs_cgroup
-def test_posix_shared_mappings_are_killed_by_the_cgroup_bound():
-    """RLIMIT_DATA does not count MAP_SHARED mappings (3 GiB written passes under DATA=2 GiB / AS=12 GiB); the cgroup
-    memory.max = 2 GiB does.  The run is OOM-killed and reported as such."""
-    shared = ("import mmap;m=mmap.mmap(-1,%s,flags=mmap.MAP_SHARED|mmap.MAP_ANONYMOUS,prot=mmap.PROT_READ|mmap.PROT_WRITE)\n"
-              "for o in range(0,len(m),4096): m[o]=1\n")
-    env = dict(os.environ)
-    run = lambda code: ex.run_process([sys.executable, "-c", code], cwd=".", env=env, timeout=60, managed_runtime=True)
-    assert run(shared % "1<<30").returncode == 0                  # under the bound: fine
-    big = run(shared % "3<<30")
-    assert big.returncode != 0 and big.oom_killed, big          # over it: killed by the cgroup, and classified as such
-    assert run("import mmap;mmap.mmap(-1,13<<30,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS,prot=0)").returncode != 0  # AS 12 GiB
-
-
-def _identity(monkeypatch, tmp_path, caps="0000000000000000", helper_ok=True, scratch_ok=True):
-    status = tmp_path / "status"; status.write_text(f"Name: x\nCapInh:\t0\nCapPrm:\t{caps}\nCapEff:\t{caps}\nCapBnd:\tffff\nCapAmb:\t0\n")
-    monkeypatch.setenv("ORRERY_SAMPLE_UID", "4242"); monkeypatch.setenv("ORRERY_SAMPLE_GID", "4243")
-    monkeypatch.setenv("ORRERY_SAMPLE_EXEC", "/opt/orrery-sample-exec"); monkeypatch.setenv("ORRERY_SAMPLE_SCRATCH", "/scratch")
-    monkeypatch.setattr(pc, "_trusted_helper", lambda p: "" if helper_ok else "untrusted helper")
-    monkeypatch.setattr(pc, "_scratch_problem", lambda p, g: "" if scratch_ok else "bad scratch")
-    return str(status)
-
-
-def test_cgroup_detection_on_a_delegated_subtree(tmp_path, monkeypatch):
-    status = _identity(monkeypatch, tmp_path)
-    fs = tmp_path / "fs"; base = fs / "u" / "unit.service"; base.mkdir(parents=True)
-    (fs / "cgroup.controllers").write_text("cpu memory pids")
-    (base / "cgroup.controllers").write_text("cpu memory pids"); (base / "cgroup.procs").write_text("")
-    (base / "cgroup.subtree_control").write_text("")
-    selfcg = tmp_path / "self"; selfcg.write_text("0::/u/unit.service\n")
-    sup = pc._detect_cgroup(str(fs), str(selfcg), status)
-    assert sup.available and sup.base == os.path.normpath(str(base)) and sup.run_as == (4242, 4243, "/opt/orrery-sample-exec", "/scratch")
-    assert (base / "cgroup.subtree_control").read_text() == "+memory +pids"
-    assert (base / "orrery-evaluator" / "cgroup.procs").read_text() == str(os.getpid())
-
-
-@pytest.mark.parametrize("case", ["no-env", "same-uid", "root", "evaluator-has-caps", "untrusted-helper", "bad-scratch"])
-def test_same_uid_or_missing_capabilities_mean_no_cgroup_grant(tmp_path, monkeypatch, case):
-    """The sample must run as another uid (else it can rewrite its limits or clone3 into another cgroup): without a separate
-    unprivileged uid that this process can switch to, the cgroup does not count and the launch fails closed."""
-    status = _identity(monkeypatch, tmp_path, "00000000000000c0" if case == "evaluator-has-caps" else "0",
-                       helper_ok=case != "untrusted-helper", scratch_ok=case != "bad-scratch")
-    if case == "no-env":
-        monkeypatch.delenv("ORRERY_SAMPLE_UID")
-    if case == "same-uid":
-        monkeypatch.setenv("ORRERY_SAMPLE_UID", str(getattr(os, "getuid", lambda: -1)()))
-    if case == "root":
-        monkeypatch.setenv("ORRERY_SAMPLE_UID", "0")
-    fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
-    (fs / "cgroup.controllers").write_text("memory")
-    for n, v in (("cgroup.procs", ""), ("cgroup.subtree_control", ""), ("cgroup.controllers", "memory")):
-        (base / n).write_text(v)
-    (tmp_path / "self").write_text("0::/u\n")
-    sup = pc._detect_cgroup(str(fs), str(tmp_path / "self"), status)
-    assert not sup.available and "not trustworthy" in sup.reason
-
-
-@pytest.mark.parametrize("case", ["no-v2", "no-entry", "read-only", "no-memory"])
-def test_cgroup_detection_reports_why_it_is_unavailable(tmp_path, case, monkeypatch):
-    status = _identity(monkeypatch, tmp_path)
-    fs = tmp_path / "fs"; base = fs / "u"; base.mkdir(parents=True)
-    selfcg = tmp_path / "self"; selfcg.write_text("0::/u\n" if case != "no-entry" else "1:name=x:/\n")
-    if case != "no-v2":
-        (fs / "cgroup.controllers").write_text("memory")
-    for n, v in (("cgroup.procs", ""), ("cgroup.subtree_control", ""),
-                 ("cgroup.controllers", "cpu" if case == "no-memory" else "memory")):
-        (base / n).write_text(v)
-    if case == "read-only":
-        for n in ("cgroup.procs", "cgroup.subtree_control"):
-            os.chmod(base / n, 0o444)
-        if os.access(base / "cgroup.procs", os.W_OK):
-            pytest.skip("running as a user that ignores file modes")
-    sup = pc._detect_cgroup(str(fs), str(selfcg), status)
-    assert not sup.available and sup.reason
-
-
-def test_unavailable_cgroup_fails_closed_without_the_raised_address_space(monkeypatch):
-    monkeypatch.setattr(pc, "_CGROUP_SUPPORT", pc.CgroupSupport(False, "no cgroup in this test"))
-    argv = _popen_argv(monkeypatch, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES)
-    assert argv[5] == str(pc.JOB_MEMORY_BYTES) and "--data-bytes" not in argv and "--cgroup-procs" not in argv
-
-
-def test_cgroup_limits_are_written_before_the_child_is_attached(fake_cgroup, monkeypatch):
-    proc, group = pc.spawn_contained(["tool"], {"cwd": ".", "env": {}}, timeout=1, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES)
-    argv = fake_cgroup["argv"]
-    procs = Path(argv[argv.index("--cgroup-procs") + 1])
-    cg = procs.parent
-    assert (cg / "memory.max").read_text() == str(pc.JOB_MEMORY_BYTES) == str(2 << 30)
-    assert (cg / "memory.swap.max").read_text() == "0"
-    assert (cg / "pids.max").read_text() == str(pc._CGROUP_PIDS)
-    assert (cg / "memory.oom.group").read_text() == "1"
-    assert argv[5] == str(pc.MANAGED_RUNTIME_MEMORY_BYTES) and argv[argv.index("--data-bytes") + 1] == str(2 << 30)
-    assert argv[argv.index("--sample-exec") + 1] == "/opt/orrery-sample-exec"  # through the helper, never as the evaluator
-    (cg / "memory.events").write_text("low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n")
-    group.kill = lambda: None
-    group.close()
-    assert group.oom_killed and not cg.exists()
-
-
-def test_a_cgroup_oom_kill_is_a_sample_failure_with_reason_memory_limit_not_infra():
-    for compile_phase in (False, True):
-        oom = ex.ProcOutcome(137, "", "Killed", False, 1.0, None, False, True)
-        res = ex._finish(oom, None, 0.0) if compile_phase else ex._finish(None, oom, 0.0)
-        assert res.status == ex.STATUS_FAIL and "[memory_limit]" in res.stderr_tail and not res.passed
-    # and an OOM does not look like a runtime start-up crash that would trigger the probe
-    assert not ex._runtime_crash_trigger(ex._finish(None, oom, 0.0))
-
-
 def test_probe_failure_expires_after_the_cooldown_but_success_stays_cached(monkeypatch):
     now = [1000.0]
     monkeypatch.setattr(ex.time, "monotonic", lambda: now[0])
@@ -425,81 +232,161 @@ def test_probe_failure_expires_after_the_cooldown_but_success_stays_cached(monke
     assert ex._runtime_probe("dotnet", TCX) == (True, "") and len(calls) == 2             # success never expires
 
 
-@needs_cgroup
-def test_sample_cannot_write_its_limits_move_itself_or_clone3_into_another_cgroup():
-    """PRIMARY control = a separate sample uid (the cgroup files belong to the evaluator's uid); Landlock is defence in depth.
-    The sample tries to write its own limit files, to move itself through cgroup.procs, and to use clone3(CLONE_INTO_CGROUP)
-    on a sibling cgroup.  All must fail with EACCES/EPERM.  The control shows the evaluator (same files) CAN write them."""
-    sup = pc.cgroup_support()
-    assert sup.run_as is not None
-    cg = pc._JobCgroup(sup.base, pc.JOB_MEMORY_BYTES, 512)
+# --- the sample launcher path ----------------------------------------------------------------------------------------
+def _fake_launcher(monkeypatch, tmp_path, handler):
+    """An in-process unix-socket server standing in for the root launcher; returns the requests it saw."""
+    import json, socket, threading
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("no AF_UNIX")
+    sock = tmp_path / "l.sock"
+    scratch = tmp_path / "scratch"; scratch.mkdir()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind(str(sock)); srv.listen(4)
+    seen = []
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    buf += conn.recv(65536)
+                seen.append(json.loads(buf))
+                conn.sendall(json.dumps(handler(seen[-1])).encode() + b"\n")
+    threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setattr(pc, "IS_WINDOWS", False); monkeypatch.setattr(ex, "_PC_WINDOWS", False)
+    monkeypatch.setenv(pc.LAUNCHER_ENV, str(sock)); monkeypatch.setenv(pc.SCRATCH_ENV, str(scratch))
+    return seen, scratch, srv
+
+
+def test_managed_launches_go_through_the_launcher_with_a_fixed_request(monkeypatch, tmp_path):
+    ok = {"returncode": 0, "stdout": "hi", "stderr": "", "timed_out": False, "oom_killed": False, "error": ""}
+    seen, scratch, srv = _fake_launcher(monkeypatch, tmp_path, lambda r: ok)
+    monkeypatch.setattr(ex, "spawn_contained", lambda *a, **k: pytest.fail("a managed runtime must never be spawned directly"))
+    w = pc.sample_scratch("t-")
+    assert os.path.dirname(w) == str(scratch)
+    out = ex.run_process(["dotnet", "x.dll"], cwd=w, env={"A": "b"}, timeout=7, tail=99, managed_runtime=True)
+    srv.close()
+    assert out.returncode == 0 and out.stdout == "hi" and not out.oom_killed
+    assert set(seen[0]) == {"argv", "cwd", "env", "timeout", "tail"} and seen[0]["argv"] == ["dotnet", "x.dll"]
+    assert seen[0]["timeout"] == 7 and seen[0]["cwd"] == os.path.abspath(w)
+
+
+def test_no_launcher_fails_closed_and_runs_nothing(monkeypatch):
+    monkeypatch.setattr(pc, "IS_WINDOWS", False); monkeypatch.setattr(ex, "_PC_WINDOWS", False)
+    monkeypatch.delenv(pc.LAUNCHER_ENV, raising=False)
+    monkeypatch.setattr(ex, "spawn_contained", lambda *a, **k: pytest.fail("must not run"))
+    out = ex.run_process([sys.executable, "-c", "print(1)"], cwd=".", env={}, timeout=5, managed_runtime=True)
+    assert out.returncode == 126 and "sample launcher unavailable" in out.stderr and out.stdout == ""
+    r = ex._as_infra_if_runtime_crash(ex.ExecResult(False, ex.STATUS_COMPILE_ERROR, "", out.stderr, 0.0), "dotnet",
+                                      ex.Toolchain(True, "8", "dotnet", {}))
+    assert r.status in (ex.STATUS_INFRA_ERROR, ex.STATUS_COMPILE_ERROR)  # probe decides; the probe itself cannot start
+
+
+def test_a_launcher_oom_kill_is_a_sample_failure_with_reason_memory_limit_not_infra(monkeypatch, tmp_path):
+    oom = {"returncode": -9, "stdout": "", "stderr": "", "timed_out": False, "oom_killed": True, "error": ""}
+    seen, scratch, srv = _fake_launcher(monkeypatch, tmp_path, lambda r: oom)
+    w = pc.sample_scratch("t-")
+    r = ex._compile_then_run(["x"], ["y"], w, {}, 5, 5, 1000, managed_runtime=True)
+    srv.close()
+    assert r.status == ex.STATUS_FAIL and r.stderr_tail.startswith(ex.MEMORY_LIMIT_REASON)
+
+
+def test_launcher_refusal_is_unavailable_not_a_result(monkeypatch, tmp_path):
+    seen, scratch, srv = _fake_launcher(monkeypatch, tmp_path, lambda r: {"error": "cwd is not a plain path"})
+    out = ex.run_process(["x"], cwd=str(tmp_path), env={}, timeout=5, managed_runtime=True)
+    srv.close()
+    assert out.returncode == 126 and "launcher refused" in out.stderr
+
+
+def test_launcher_fixes_every_unit_property_itself():
+    """The launcher source: user, limits and unit properties never come from the request."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("launcher", REPO / "orrery-zero" / "ops" / "gcp" / "orrery_sample_launcher.py")
+    mod = importlib.util.module_from_spec(spec)
     try:
-        for name, value in (("memory.max", "max"), ("pids.max", "max"), ("memory.swap.max", "max")):
-            with open(os.path.join(cg.path, name), "w") as fh:  # control: the evaluator's uid has write permission
-                fh.write(value)
-    finally:
-        cg.remove()
-    code = (
-        "import ctypes,errno,os,struct\n"
-        "print('UID', os.getuid())\n"
-        "rel=open('/proc/self/cgroup').read().split('::')[1].strip(); cg='/sys/fs/cgroup'+rel; par=os.path.dirname(cg)\n"
-        "for path,val in ((cg+'/memory.max','max'),(cg+'/pids.max','max'),(cg+'/memory.swap.max','max'),(cg+'/memory.oom.group','0'),\n"
-        "   (par+'/orrery-evaluator/cgroup.procs',str(os.getpid())),(par+'/cgroup.subtree_control','-memory')):\n"
-        "    try:\n"
-        "        open(path,'w').write(val); print('WROTE',path)\n"
-        "    except OSError as e: print('DENIED' if e.errno in (errno.EACCES,errno.EPERM) else 'OTHER%d'%e.errno, path)\n"
-        "fd=os.open(par+'/orrery-evaluator', os.O_RDONLY|os.O_DIRECTORY)\n"
-        "args=ctypes.create_string_buffer(struct.pack('<11Q', 0x200000000,0,0,0,17,0,0,0,0,0,fd), 88)\n"
-        "libc=ctypes.CDLL(None,use_errno=True); r=libc.syscall(435,args,88)\n"
-        "if r==0: os._exit(0)\n"
-        "e=ctypes.get_errno()\n"
-        "print(('ESCAPED pid %d'%r) if r>0 else ('DENIED' if e in (errno.EACCES,errno.EPERM) else 'OTHER%d'%e), 'clone3')\n")
-    out = ex.run_process([sys.executable, "-c", code], cwd=tempfile.mkdtemp(), env=dict(os.environ), timeout=60, managed_runtime=True)
-    lines = out.stdout.strip().splitlines()
-    assert lines and int(lines[0].split()[1]) == sup.run_as[0], out
-    assert len(lines) == 8 and all(l.startswith("DENIED") for l in lines[1:]), (out.stdout, out.stderr)
+        spec.loader.exec_module(mod)
+    except ImportError:
+        pytest.skip("launcher needs POSIX modules")
+    args = types.SimpleNamespace(sample_user="qb1s")
+    props = mod.fixed_properties(args, "/scratch/x", 30)
+    want = {"User=qb1s", "Group=qb1s", "MemoryMax=2G", "MemorySwapMax=0", "NoNewPrivileges=yes", "PrivateTmp=yes",
+            "ProtectSystem=strict", "ProtectHome=yes", "ReadWritePaths=/scratch/x", "CapabilityBoundingSet=",
+            "OOMPolicy=kill", "PrivateNetwork=yes", f"LimitAS={pc.MANAGED_RUNTIME_MEMORY_BYTES}", "LimitCPU=120", "LimitFSIZE=64M"}
+    got = {p[len("--property="):] for p in props}
+    assert want <= got and not any(g.startswith(("NoNewPrivileges=no", "AmbientCapabilities=C")) for g in got)
+    assert pc.MANAGED_RUNTIME_MEMORY_BYTES == 12 << 30
 
 
-def _as_sample(code: str):
-    return ex.run_process([sys.executable, "-c", code], cwd=pc.sample_scratch("orrery-t-"), env=dict(os.environ), timeout=60,
-                          managed_runtime=True)
+# CI only: the real root launcher, started by .github/workflows/managed-runtime-linux.yml
+def _as_sample(code: str, *args: str):
+    return ex.run_process([sys.executable, "-c", code, *args], cwd=pc.sample_scratch("orrery-t-"), env=dict(os.environ),
+                          timeout=60, managed_runtime=True)
 
 
-@needs_cgroup
-def test_sample_runs_with_an_empty_capability_set():
-    out = _as_sample("print(open('/proc/self/status').read())")
+@needs_launcher
+def test_sample_has_no_capabilities_and_no_new_privs_and_is_not_the_evaluator():
+    out = _as_sample("import os;print('UID',os.getuid());print(open('/proc/self/status').read())")
     caps = {ln.split(':')[0]: int(ln.split()[1], 16) for ln in out.stdout.splitlines() if ln.startswith("Cap")}
     assert caps and all(caps[k] == 0 for k in ("CapInh", "CapPrm", "CapEff", "CapAmb")), out
     assert "NoNewPrivs:\t1" in out.stdout
+    assert f"UID {os.getuid()}\n" not in out.stdout and "UID 0\n" not in out.stdout
 
 
-@needs_cgroup
-def test_sample_cannot_write_the_evaluators_home_tmp_cache_or_template(tmp_path):
-    """The evaluator's own writable state stays private: the sample has no way to plant files the evaluator trusts."""
+@needs_launcher
+def test_sample_cannot_write_its_limits_move_itself_or_clone3_into_another_cgroup():
+    code = (
+        "import ctypes,errno,os,struct\n"
+        "rel=open('/proc/self/cgroup').read().split('::')[1].strip(); cg='/sys/fs/cgroup'+rel; par=os.path.dirname(cg)\n"
+        "res=[]\n"
+        "for path,val in ((cg+'/memory.max','max'),(cg+'/pids.max','max'),(cg+'/memory.swap.max','max'),(cg+'/memory.oom.group','0'),\n"
+        "   (par+'/cgroup.procs',str(os.getpid())),(par+'/cgroup.subtree_control','-memory'),('/sys/fs/cgroup/cgroup.procs',str(os.getpid()))):\n"
+        "    try:\n"
+        "        open(path,'w').write(val); res.append('WROTE '+path)\n"
+        "    except OSError as e: res.append('DENIED' if e.errno in (errno.EACCES,errno.EPERM,errno.EROFS,errno.ENOENT) else 'OTHER%d'%e.errno)\n"
+        "try: fd=os.open(par, os.O_RDONLY|os.O_DIRECTORY)\n"
+        "except OSError: fd=-1\n"
+        "args=ctypes.create_string_buffer(struct.pack('<11Q', 0x200000000,0,0,0,17,0,0,0,0,0,max(fd,0)), 88)\n"
+        "libc=ctypes.CDLL(None,use_errno=True); r=libc.syscall(435,args,88)\n"
+        "if r==0: os._exit(0)\n"
+        "e=ctypes.get_errno(); res.append(('ESCAPED' if r>0 else ('DENIED' if e in (errno.EACCES,errno.EPERM,errno.EBADF,errno.ENOSYS,errno.EINVAL) else 'OTHER%d'%e)))\n"
+        "print('\\n'.join(res))\n")
+    out = _as_sample(code)
+    lines = out.stdout.strip().splitlines()
+    assert len(lines) == 8 and all(l == "DENIED" for l in lines), (out.stdout, out.stderr)
+
+
+@needs_launcher
+def test_sample_cannot_read_or_write_the_evaluators_home_tmp_cache_template_or_other_directories(tmp_path):
     ex.ensure_cs_template()
+    secret = tmp_path / "evaluator-secret"; secret.write_text("x")
     targets = [os.path.expanduser("~"), tempfile.gettempdir(), os.path.dirname(str(ex.cs_template_dir("net8.0"))),
-               str(ex.cs_template_dir("net8.0")), os.environ.get("ORRERY_SAMPLE_SCRATCH", ""), str(tmp_path)]
-    code = ("import os,sys\nfor d in sys.argv[1:]:\n    if not d: continue\n"
-            "    try:\n        open(os.path.join(d,'planted'),'w').write('x'); print('WROTE',d)\n"
-            "    except OSError as e: print('DENIED',d)\n"
-            "    print('LIST' if os.access(d, os.R_OK) and d.endswith(('.cache','multilang')) else 'nolist', d)\n")
-    out = ex.run_process([sys.executable, "-c", code, *targets], cwd=pc.sample_scratch("orrery-t-"), env=dict(os.environ),
-                         timeout=60, managed_runtime=True)
-    assert "WROTE" not in out.stdout and out.stdout.count("DENIED") == len([t for t in targets if t]), out.stdout + out.stderr
+               str(ex.cs_template_dir("net8.0")), os.environ[pc.SCRATCH_ENV], str(tmp_path)]
+    code = ("import os,sys\nfor d in sys.argv[1:-1]:\n"
+            "    try: open(os.path.join(d,'planted'),'w').write('x'); print('WROTE',d)\n"
+            "    except OSError: print('DENIED-W')\n"
+            "    try: os.listdir(d); print('LISTED',d)\n"
+            "    except OSError: print('DENIED-R')\n"
+            "try: open(sys.argv[-1]).read(); print('READ-SECRET')\n"
+            "except OSError: print('DENIED-SECRET')\n")
+    out = _as_sample(code, *targets, str(secret))
+    assert "WROTE" not in out.stdout and "LISTED" not in out.stdout and "READ-SECRET" not in out.stdout, out.stdout + out.stderr
     for t in targets:
-        assert not os.path.exists(os.path.join(t, "planted")) if t else True
+        assert not os.path.exists(os.path.join(t, "planted"))
 
 
-@needs_cgroup
-def test_the_helper_refuses_any_uid_option_and_runs_nothing():
-    helper = pc.cgroup_support().run_as[2]
-    for args in (["--uid", "0", "--", "id"], ["0", "--", "id"], ["--uid=0", "--", "id"], []):
-        r = subprocess.run([helper, *args], capture_output=True, text=True, timeout=30)
-        assert r.returncode == 126 and r.stdout == "", (args, r)
-    ok = subprocess.run([helper, "--", "id", "-u"], capture_output=True, text=True, timeout=30)
-    assert ok.returncode == 0 and ok.stdout.strip() == str(pc.cgroup_support().run_as[0])
+@needs_launcher
+def test_shared_mappings_beyond_2gib_are_killed_by_the_unit_memory_bound():
+    shared = ("import mmap;m=mmap.mmap(-1,%s,flags=mmap.MAP_SHARED|mmap.MAP_ANONYMOUS,prot=mmap.PROT_READ|mmap.PROT_WRITE)\n"
+              "for i in range(0,%s,4096): m[i]=1\n")
+    assert _as_sample(shared % ("1<<30", "1<<30")).returncode == 0
+    big = _as_sample(shared % ("3<<30", "3<<30"))
+    assert big.returncode != 0 and big.oom_killed, big
 
 
-def test_the_helper_source_takes_its_identity_only_from_the_build():
-    src = (__import__("pathlib").Path(__file__).resolve().parents[3] / "orrery-zero" / "ops" / "gcp" / "orrery_sample_exec.c").read_text()
-    assert "#error" in src and "SAMPLE_UID" in src and "getenv" not in src and "atoi" not in src and "strtol(" not in src
+@needs_launcher
+def test_launcher_refuses_a_cwd_outside_its_scratch_parent_and_other_peers(tmp_path):
+    out = ex.run_process([sys.executable, "-c", "print(1)"], cwd=str(tmp_path), env={}, timeout=10, managed_runtime=True)
+    assert out.returncode == 126 and "launcher refused" in out.stderr and out.stdout == ""

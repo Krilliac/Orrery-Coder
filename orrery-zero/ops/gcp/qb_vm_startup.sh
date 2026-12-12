@@ -33,17 +33,16 @@
 # must be exactly out, home, /tmp, /var/tmp, /dev/shm, /dev/mqueue), and a scan of the readable files for a signed-URL
 # signature (as runuser and inside the unit). The metadata server must list no service account. Any failed or inconclusive
 # check ends the run with FAILED. Defence in depth: iptables/ip6tables owner rules per uid and /proc hidepid=invisible.
-# Managed runtimes (dotnet, pwsh) in the run units: the unit has Delegate=yes (the evaluator owns its cgroup subtree and gives
-# every launch its own cgroup: memory.max 2 GiB incl. shared memory, swap 0, pids) but holds NO capability.  Each label has a
-# sample user "<label user>s" (primary group = the label's group; it owns nothing and has no write permission anywhere on the
-# cgroup tree) and a root-owned helper /usr/local/libexec/orrery/sample-exec-<label user> with the file capabilities
-# cap_setuid,cap_setgid (orrery-zero/ops/gcp/orrery_sample_exec.c; the identity is compiled in, it accepts no uid, gid or
-# option).  The evaluator's bootstrap attaches the launch to its cgroup and execs the helper, which switches to the sample user,
-# clears every capability set, sets no_new_privs and execs the program: the sample cannot raise its limits, move itself or
-# clone3 into another cgroup.  Only the run units get NoNewPrivileges=no (needed for the file capabilities) with a bounding set
-# of CAP_SETUID/CAP_SETGID; probe units keep NoNewPrivileges and an empty bounding set.  The sample works in a per-launch directory
-# under <label>/scratch/<phase> (0710, owned by the label user, group = the label's group); home, tmp and var/tmp stay 0700.
-# Without the helper and the separate uid the raised address space is not granted.
+# Managed runtimes (dotnet, pwsh): they need far more address space than the 2 GiB RLIMIT_AS, so the run units never start
+# them.  Per label a root service (orrery_sample_launcher.py, installed root-owned under /usr/local/libexec/orrery) listens on a
+# unix socket that only that label's evaluator uid can open (bound into the run unit as /run/orrery-sample.sock; SO_PEERCRED is
+# checked again) and starts every managed-runtime launch as its own transient unit of the SYSTEM manager, as the label's
+# sample user "<label user>s" (own uid and group, owns nothing): MemoryMax 2 GiB incl. shared memory, swap 0, TasksMax, LimitAS,
+# no network, read-only system, no capabilities, NoNewPrivileges; only the launch's scratch directory is writable.  The unit's
+# cgroup and limits belong to root, so the sample cannot touch them.  The run units themselves keep NoNewPrivileges, an empty
+# capability set and no setuid/file-capability helper; the evaluator's home, tmp and var/tmp stay 0700.  The per-launch scratch
+# directories live under <label>/scratch/<phase> (0700, label-owned; the sample user can traverse, not list, via one ACL entry).
+# Without the launcher nothing managed runs and the suite is invalid (infra_error).
 # Run once: a second boot uploads FAILED if it can, cancels the remaining sessions and powers off; it never rebuilds users
 # or directories.
 # No URL is ever put in an argument vector: curl gets it on stdin (-K -), JSON travels in environment variables, the
@@ -255,8 +254,7 @@ fetch() {  # fetch <part name> <dest file>: signed GET, then sha256 check
 
 # 1. the repository (a git bundle, so receipts record the exact commit)
 command -v git >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq git; } || fail "could not install git"
-command -v gcc >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq gcc libc6-dev libcap2-bin; } \
-    || fail "could not install gcc / setcap (the sample-exec helper)"
+command -v setfacl >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq acl; } || fail "could not install acl (setfacl)"
 fetch repo.bundle "$WORK/repo.bundle" || fail "repo.bundle"
 REPO="$WORK/repo"
 rm -rf "$REPO"
@@ -297,7 +295,7 @@ homedir() { echo "$LBL/$2/home/$1"; }     # homedir <phase> <label>: a fresh hom
 tmpdir() { echo "$LBL/$2/tmp/$1"; }       # tmpdir <phase> <label>: the phase's /tmp (bound there in the unit)
 vartmpdir() { echo "$LBL/$2/vartmp/$1"; } # vartmpdir <phase> <label>: the phase's /var/tmp
 scratchdir() { echo "$LBL/$2/scratch/$1"; } # scratchdir <phase> <label>: parent of the per-launch sample directories (0710)
-helperpath() { echo "/usr/local/libexec/orrery/sample-exec-${USER_OF[$1]}"; }
+SAMPLE_SOCK_DIR=/run/orrery-sample
 PROBE_PY="$WORK/qb_probe.py"
 mkdir -p "$LBL"; chmod 755 "$LBL"
 
@@ -312,19 +310,11 @@ if [ -n "$PREFIX" ]; then
         # a user that already exists means this is not the fresh first boot this script was written for
         if id "$u" >/dev/null 2>&1; then fail "isolation: user $u already exists"; fi
         useradd -M -d "$(homedir "$MODE" "$c")" -s /usr/sbin/nologin -U "$u" || fail "useradd $u"
-        # the label's sample identity: model-generated dotnet / pwsh programs run as ${u}s (primary group = the label's own
-        # group, so the evaluator can delete what they create); it owns nothing and has no write access to the cgroup files
+        # the label's sample identity: model-generated dotnet / pwsh programs run as ${u}s (own uid and group, owns nothing),
+        # started by the root launcher below, never by the evaluator
         id "${u}s" >/dev/null 2>&1 && fail "isolation: user ${u}s already exists"
-        useradd -M -d /nonexistent -s /usr/sbin/nologin -N -g "$u" "${u}s" || fail "useradd ${u}s"
+        useradd -M -d /nonexistent -s /usr/sbin/nologin -U "${u}s" || fail "useradd ${u}s"
         echo "${u}s" >> /etc/cron.deny; echo "${u}s" >> /etc/at.deny
-        # the helper: compiled with this label's sample identity, installed root-owned in a root-only directory, with exactly
-        # the two file capabilities it needs
-        [ -f "$REPO/orrery-zero/ops/gcp/orrery_sample_exec.c" ] || fail "the sample-exec helper source is missing from the bundle"
-        install -d -o root -g root -m 755 /usr/local/libexec/orrery
-        gcc -Wall -Werror -O2 -DSAMPLE_UID="$(id -u "${u}s")" -DSAMPLE_GID="$(id -g "$u")" \
-            -o "$WORK/sample-exec-$u" "$REPO/orrery-zero/ops/gcp/orrery_sample_exec.c" || fail "compiling the sample-exec helper for $u"
-        install -o root -g root -m 755 "$WORK/sample-exec-$u" "$(helperpath "$c")"
-        setcap cap_setuid,cap_setgid+ep "$(helperpath "$c")" || fail "setcap on the sample-exec helper for $u"
         for f in /etc/cron.deny /etc/at.deny; do echo "$u" >> "$f"; chmod 644 "$f"; done  # no jobs outside the units
     done
     # one fixed-size ext4 per label (nosuid,nodev): its out, homes and temp directories cannot fill the VM's disk
@@ -381,10 +371,8 @@ esac
 log "metadata service-accounts/: none"
 
 # the label's directories, created by root in a file system nobody else has touched yet (no planted links possible)
-mkuser() {  # mkuser <dir> <label> [mode]: a directory only that label's user can use (mode 710: its group may traverse
-            # but not list or write; root-owned in the no-users test mode)
-    local mode="${3:-700}"
-    if [ -n "$PREFIX" ]; then install -d -o "${USER_OF[$2]}" -g "${USER_OF[$2]}" -m "$mode" "$1"; else install -d -m 700 "$1"; fi
+mkuser() {  # mkuser <dir> <label>: a directory only that label's user can use (root-owned in the no-users test mode)
+    if [ -n "$PREFIX" ]; then install -d -o "${USER_OF[$2]}" -g "${USER_OF[$2]}" -m 700 "$1"; else install -d -m 700 "$1"; fi
 }
 for c in $CKPTS; do
     install -d -m 755 "$LBL/$c" "$LBL/$c/out" "$LBL/$c/home"
@@ -393,9 +381,30 @@ for c in $CKPTS; do
         case "$p" in full) case " $FULL_CKPTS " in *" $c "*) ;; *) continue ;; esac ;; esac
         install -d -m 755 "$LBL/$c/out/$p"; mkuser "$(outdir "$p" "$c")" "$c"; mkuser "$(homedir "$p" "$c")" "$c"
         mkuser "$(tmpdir "$p" "$c")" "$c"; mkuser "$(vartmpdir "$p" "$c")" "$c"
-        install -d -m 755 "$LBL/$c/scratch"; mkuser "$(scratchdir "$p" "$c")" "$c" 710
+        install -d -m 755 "$LBL/$c/scratch"; mkuser "$(scratchdir "$p" "$c")" "$c"
     done
 done
+
+# the sample launchers: one root service per label (see the header comment); installed root-owned, never run from a directory
+# any label can write
+if [ -n "$PREFIX" ]; then
+    install -d -o root -g root -m 755 /usr/local/libexec/orrery "$SAMPLE_SOCK_DIR"
+    [ -f "$REPO/orrery-zero/ops/gcp/orrery_sample_launcher.py" ] || fail "the sample launcher is missing from the bundle"
+    install -o root -g root -m 644 "$REPO/orrery-zero/ops/gcp/orrery_sample_launcher.py" /usr/local/libexec/orrery/orrery_sample_launcher.py
+    for c in $CKPTS; do
+        u="${USER_OF[$c]}"; parents=()
+        for p in $PHASES; do
+            case "$p" in full) case " $FULL_CKPTS " in *" $c "*) ;; *) continue ;; esac ;; esac
+            parents+=(--scratch-parent "$(scratchdir "$p" "$c")")
+        done
+        systemd-run --quiet --collect --unit="orrery-launcher-$u" -p Restart=on-failure \
+            /usr/bin/python3 -I /usr/local/libexec/orrery/orrery_sample_launcher.py --label "$u" \
+            --socket "$SAMPLE_SOCK_DIR/$u.sock" --eval-uid "$(id -u "$u")" --eval-gid "$(id -g "$u")" --sample-user "${u}s" \
+            "${parents[@]}" --parallel 2 || fail "starting the sample launcher for $u"
+        for i in $(seq 1 50); do [ -S "$SAMPLE_SOCK_DIR/$u.sock" ] && break; sleep 0.2; done
+        [ -S "$SAMPLE_SOCK_DIR/$u.sock" ] || fail "the sample launcher for $u did not come up"
+    done
+fi
 
 # the sandbox: one transient unit per (phase, label); the properties are the isolation, the probes below test them
 MEM_KB="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
@@ -407,16 +416,11 @@ SANDBOX_PROPS=(
     -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
     -p ProtectClock=yes -p ProtectHostname=yes -p RestrictNamespaces=yes -p LockPersonality=yes -p RestrictRealtime=yes
     -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native -p SystemCallFilter=@system-service
-    -p "SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self"
     -p "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register"
     -p SystemCallErrorNumber=EPERM -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
     -p CapabilityBoundingSet= -p AmbientCapabilities= -p UMask=0077 -p KillMode=control-group -p TimeoutStopSec=10
     -p TasksMax=4096
-    # Delegate=yes hands the unit's own cgroup subtree to the label's user, so the evaluator can give every dotnet / pwsh
-    # launch its own cgroup (memory.max 2 GiB incl. shared memory, swap 0, pids 512; orrery/process_containment.py).
-    # ProtectControlGroups=yes would make /sys/fs/cgroup read-only and the delegation unusable (private mode needs systemd
-    # 257, the image has 255); everything outside the delegated subtree is root-owned and stays unwritable for the label.
-    -p Delegate=yes -p ProtectControlGroups=no
+    -p ProtectControlGroups=yes
     -p "InaccessiblePaths=-/var/lib/cloud -/var/log -$SECRETS -$WORK/up -$WORK/logs -$WORK/parts -$WORK/img -$VMLOG -$BOOT_MARKER"
 )
 sandbox() {  # sandbox <unit> <phase> <label> <par> -- <command...>: as the label's user; stdio is the caller's
@@ -424,11 +428,8 @@ sandbox() {  # sandbox <unit> <phase> <label> <par> -- <command...>: as the labe
     local u="${USER_OF[$label]}" out home extra=()
     out="$(outdir "$phase" "$label")"; home="$(homedir "$phase" "$label")"
     case "$unit" in
-        # only the run units (the probes check "no capabilities" and keep NoNewPrivileges) can run the sample-exec helper:
-        # file capabilities need NoNewPrivileges=no, and the bounding set limits any binary to CAP_SETUID/CAP_SETGID; no
-        # ambient capability, so the evaluator and the toolchains it starts hold nothing
-        qb-quick-*|qb-full-*) extra=(-p NoNewPrivileges=no -p "CapabilityBoundingSet=CAP_SETUID CAP_SETGID"
-                                     -p "SystemCallFilter=capset setgroups setresuid setresgid setuid setgid") ;;
+        # only the run units get the label's launcher socket (the probes must see no socket at all)
+        qb-quick-*|qb-full-*) extra=(-p "BindPaths=$SAMPLE_SOCK_DIR/$u.sock:/run/orrery-sample.sock") ;;
     esac
     systemd-run --wait --pipe --collect --quiet --unit="$unit" -p User="$u" -p Group="$u" "${SANDBOX_PROPS[@]}" "${extra[@]}" \
         -p "BindPaths=$(tmpdir "$phase" "$label"):/tmp $(vartmpdir "$phase" "$label"):/var/tmp" -p "ReadWritePaths=$out $home $(scratchdir "$phase" "$label")" \
@@ -581,7 +582,7 @@ run_phase() {  # run_phase <mode> <labels...>
                     "$BUNDLE" "$out" "--$mode" "${EXTRA_ARGS[@]}" > "$WORK/logs/$mode.$label.log" 2>&1 &
             else
                 as_user "$unit" "$mode" "$label" "$par" ORRERY_QB_DISPOSABLE_VM=1 QB_VENV="$VENV" QB_ONLY="$label" \
-                    ${PREFIX:+ORRERY_SAMPLE_UID="$(id -u "${USER_OF[$label]}s")" ORRERY_SAMPLE_GID="$(id -g "${USER_OF[$label]}")" ORRERY_SAMPLE_EXEC="$(helperpath "$label")" ORRERY_SAMPLE_SCRATCH="$(scratchdir "$mode" "$label")"} \
+                    ${PREFIX:+ORRERY_SAMPLE_SOCKET=/run/orrery-sample.sock ORRERY_SAMPLE_SCRATCH="$(scratchdir "$mode" "$label")"} \
                     QB_THREADS="$threads" CUDA_VISIBLE_DEVICES=-1 \
                     ORRERY_MULTILANG_CACHE_DIR="$home/cache/$mode-$label" \
                     QB_EXECUTION_ENVIRONMENT=disposable-gcp-vm \
