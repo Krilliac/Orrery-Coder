@@ -27,6 +27,7 @@ authenticates; it does not encrypt, so still only expose the port on a trusted l
 """
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import hmac
@@ -41,6 +42,7 @@ import time
 import urllib.request
 import zipfile
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -1454,6 +1456,8 @@ class AsymmetricDiLoCoCoordinator:
             raise ValueError(f"outer_warmup_rounds must be >= 0, got {outer_warmup_rounds}")
         if not (math.isfinite(float(fp8_decay_to_bf16_frac)) and 0.0 <= float(fp8_decay_to_bf16_frac) <= 1.0):
             raise ValueError(f"fp8_decay_to_bf16_frac must be in [0, 1], got {fp8_decay_to_bf16_frac}")
+        # Always acquire this gate before self.lock in checkpoint-state writers.
+        self._checkpoint_writer_gate = threading.Lock()
         self.lock = threading.Lock()
         self.merge_weights = str(merge_weights)
         self.min_remote_steps = int(min_remote_steps)
@@ -1605,7 +1609,7 @@ class AsymmetricDiLoCoCoordinator:
         new_pos = int(global_tokens_seen)
         if new_pos < 0:
             raise ValueError(f"global_tokens_seen must be >= 0, got {global_tokens_seen}")
-        with self.lock:
+        with self._checkpoint_writer_gate, self.lock:
             previous = self.global_tokens_seen
             self.global_tokens_seen = new_pos
             self.fp8_decay_active = self._compute_fp8_decay_active(new_pos)
@@ -1618,11 +1622,15 @@ class AsymmetricDiLoCoCoordinator:
 
     def sync_weights_from_model(self, model: torch.nn.Module) -> None:
         """Refresh canonical fp32 CPU anchor weights from ``model`` (e.g. immediately after resume)."""
-        with self.lock:
-            cur = canonical_state_dict(model)
-            for k in self.weights:
-                v = cur[k]
-                self.weights[k].copy_(v.detach().float().cpu() if v.is_floating_point() else v.detach().cpu())
+        with self._checkpoint_writer_gate, self.lock:
+            self._sync_weights_from_model_locked(model)
+
+    def _sync_weights_from_model_locked(self, model: torch.nn.Module) -> None:
+        """Copy model values into owned CPU weights; caller holds the writer gate and self.lock."""
+        cur = canonical_state_dict(model)
+        for k in self.weights:
+            v = cur[k]
+            self.weights[k].copy_(v.detach().float().cpu() if v.is_floating_point() else v.detach().cpu())
 
     def start_transport(
         self,
@@ -1835,7 +1843,7 @@ class AsymmetricDiLoCoCoordinator:
 
         self._join_pull_tx()
 
-        with self.lock:
+        with self._checkpoint_writer_gate, self.lock:
             if self._peer is None and self._pending_peer is not None:
                 self._peer = self._pending_peer
                 self._pending_peer = None
@@ -2190,38 +2198,76 @@ class AsymmetricDiLoCoCoordinator:
             return rec
 
     def state_dict(self, *, include_round_anchor: bool = False) -> dict[str, Any]:
-        """Serializable coordinator state (excludes duplicate ``weights`` at sync boundaries; includes ``round_anchor`` only when mid-round)."""
+        """Clone the training tensors. History retains its existing shallow record references.
+
+        Only mid-round restores need a copy of the round anchor.
+        """
         with self.lock:
-            out: dict[str, Any] = {
-                "format_version": _DILOCO_V2_FORMAT_VERSION,
-                "version": self.version,
-                "global_tokens_seen": self.global_tokens_seen,
-                "total_inner_steps": self.total_inner_steps,
-                "sync_rounds": self.sync_rounds,
-                "remote_sync_rounds": self.remote_sync_rounds,
-                "training_complete": bool(self.training_complete),
-                "fp8_decay_active": bool(self.fp8_decay_active),
-                "r_ema": float(self.r_ema),
-                "t_n1_ema": float(self.t_n1_ema),
-                "t_prep_ema": float(self.t_prep_ema),
-                "outer_lr": self.outer_lr,
-                "outer_momentum": self.outer_momentum,
-                "auto_outer_lr": bool(self.auto_outer_lr),
-                "outer_warmup_rounds": int(self.outer_warmup_rounds),
-                "use_rda": bool(self.use_rda),
-                "momentum_dtype": str(self.momentum_dtype),
-                "pull_codec": self.pull_codec,
-                "pull_group_size": self.pull_group_size,
-                "ef_dtype": str(self.ef_dtype),
-                "momentum": {k: v.detach().cpu().clone() for k, v in self.momentum.items()},
-                "outer_ef": {k: v.detach().cpu().clone() for k, v in self.outer_ef.items()},
-                "sr_generator_state": self._sr_gen.get_state().cpu().clone(),
-                "worker_stats": json.loads(json.dumps(self.worker_stats)),
-                "history": list(self.history[-200:]),
-            }
-            if include_round_anchor:
-                out["round_anchor"] = {k: v.detach().cpu().clone() for k, v in self.weights.items()}
-            return out
+            return self._state_dict_locked(include_round_anchor=include_round_anchor, clone_tensors=True)
+
+    @contextmanager
+    def checkpoint_state(self, *, include_round_anchor: bool = False) -> Iterator[dict[str, Any]]:
+        """Borrow detached CPU tensors for a private, synchronous checkpoint save only.
+
+        The caller must treat tensors as read-only, discard the state before leaving
+        this context, and never invoke a coordinator mutator inside it. The writer
+        gate is held through serialization; self.lock is released before yielding
+        so transport and peer handshakes can proceed. Metadata and RNG state are owned.
+        """
+        with self._checkpoint_writer_gate:
+            with self.lock:
+                state = self._state_dict_locked(include_round_anchor=include_round_anchor, clone_tensors=False)
+            yield state
+
+    def _state_dict_locked(self, *, include_round_anchor: bool, clone_tensors: bool) -> dict[str, Any]:
+        """Build state under self.lock; borrowed tensor callers also hold the writer gate."""
+        def snapshot_tensor(tensor: torch.Tensor) -> torch.Tensor:
+            detached = tensor.detach().cpu()
+            return detached.clone() if clone_tensors else detached
+
+        history = list(self.history[-200:])
+        if not clone_tensors:
+            # Records contain scalar schedule/round data, plus an optional direct-
+            # caller pull bundle. Own its metadata without cloning payload tensors.
+            history = [dict(record) for record in history]
+            for record in history:
+                if "_pull_bundle" in record:
+                    tensors, metadata = record["_pull_bundle"]
+                    record["_pull_bundle"] = (
+                        {key: tensor.detach().cpu() for key, tensor in tensors.items()},
+                        copy.deepcopy(metadata),
+                    )
+
+        out: dict[str, Any] = {
+            "format_version": _DILOCO_V2_FORMAT_VERSION,
+            "version": self.version,
+            "global_tokens_seen": self.global_tokens_seen,
+            "total_inner_steps": self.total_inner_steps,
+            "sync_rounds": self.sync_rounds,
+            "remote_sync_rounds": self.remote_sync_rounds,
+            "training_complete": bool(self.training_complete),
+            "fp8_decay_active": bool(self.fp8_decay_active),
+            "r_ema": float(self.r_ema),
+            "t_n1_ema": float(self.t_n1_ema),
+            "t_prep_ema": float(self.t_prep_ema),
+            "outer_lr": self.outer_lr,
+            "outer_momentum": self.outer_momentum,
+            "auto_outer_lr": bool(self.auto_outer_lr),
+            "outer_warmup_rounds": int(self.outer_warmup_rounds),
+            "use_rda": bool(self.use_rda),
+            "momentum_dtype": str(self.momentum_dtype),
+            "pull_codec": self.pull_codec,
+            "pull_group_size": self.pull_group_size,
+            "ef_dtype": str(self.ef_dtype),
+            "momentum": {k: snapshot_tensor(v) for k, v in self.momentum.items()},
+            "outer_ef": {k: snapshot_tensor(v) for k, v in self.outer_ef.items()},
+            "sr_generator_state": self._sr_gen.get_state().cpu().clone(),
+            "worker_stats": json.loads(json.dumps(self.worker_stats)),
+            "history": history,
+        }
+        if include_round_anchor:
+            out["round_anchor"] = {k: snapshot_tensor(v) for k, v in self.weights.items()}
+        return out
 
     def load_state_dict(self, state: Mapping[str, Any], model: torch.nn.Module | None = None) -> None:
         if not isinstance(state, Mapping):
@@ -2229,7 +2275,7 @@ class AsymmetricDiLoCoCoordinator:
         if int(state.get("format_version", -1)) != _DILOCO_V2_FORMAT_VERSION:
             raise ValueError(f"Unsupported DiLoCo coordinator state format_version={state.get('format_version')!r}")
         restored_anchor = False
-        with self.lock:
+        with self._checkpoint_writer_gate, self.lock:
             self.version = int(state["version"])
             self.global_tokens_seen = int(state["global_tokens_seen"])
             self.total_inner_steps = int(state["total_inner_steps"])
@@ -2273,8 +2319,8 @@ class AsymmetricDiLoCoCoordinator:
                 self._sr_gen.set_state(sr_state.cpu())
             self.worker_stats = dict(state.get("worker_stats") or {})
             self.history = list(state.get("history") or [])
-        if model is not None and not restored_anchor:
-            self.sync_weights_from_model(model)
+            if model is not None and not restored_anchor:
+                self._sync_weights_from_model_locked(model)
 
 
 class AsymmetricDiLoCoWorker:
