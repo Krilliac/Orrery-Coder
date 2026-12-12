@@ -852,7 +852,6 @@ def _ps1_env(work: str) -> dict:
 
 
 _PWSH_CRASH_BANNER = "An error has occurred that was not properly handled"
-_PWSH_CRASH_ATTEMPTS = 3  # a crashed run (banner, no completion token) is re-run before it is judged
 
 
 def _exec_ps1(src, work, tc, rt, ct, tail):
@@ -860,11 +859,10 @@ def _exec_ps1(src, work, tc, rt, ct, tail):
     with open(f, "w", encoding="utf-8-sig", newline="\r\n") as fh:  # BOM so non-ASCII literals parse as UTF-8
         fh.write(src)
     argv = [tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)]
-    res = None
-    for _ in range(_PWSH_CRASH_ATTEMPTS):
-        res = _run_only(argv, work, _ps1_env(work), rt, tail, managed_runtime=True)
-        if res.passed or _PWSH_CRASH_BANNER not in (res.stdout_tail or "") + (res.stderr_tail or ""):
-            break
+    # ONE attempt only: a sample can print the crash banner itself, so re-running on the banner would hand a nondeterministic
+    # sample extra tries (pass@k amplification) and extra wall-clock budget.  A real pwsh crash prints no completion token, so
+    # it is judged a fail unless the harness-written probe shows the runtime itself is broken (then infra_error).
+    res = _run_only(argv, work, _ps1_env(work), rt, tail, managed_runtime=True)
     if not res.passed and _PWSH_CRASH_BANNER in (res.stdout_tail or "") + (res.stderr_tail or ""):
         # pwsh itself sometimes dies with this banner and exits 0 (CI run 150506440985).  No completion token was printed, so
         # it can never pass; a sample can print the banner too, so the text alone is no evidence of an infrastructure fault:

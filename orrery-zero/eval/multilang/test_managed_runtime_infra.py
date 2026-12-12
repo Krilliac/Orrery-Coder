@@ -722,11 +722,13 @@ def _pwsh_crash_result(passed=False):
     return ex.ExecResult(passed, ex.STATUS_PASS if passed else ex.STATUS_FAIL, "ok\n" if passed else banner, "", 0.1)
 
 
-def test_a_pwsh_crash_banner_is_retried(monkeypatch, tmp_path):
-    seq = [_pwsh_crash_result(), _pwsh_crash_result(), _pwsh_crash_result(True)]
+def test_a_pwsh_crash_banner_is_never_retried(monkeypatch, tmp_path):
+    # a sample can print the banner, so a retry would give a nondeterministic sample extra tries (pass@k amplification)
+    seq = [_pwsh_crash_result(), _pwsh_crash_result(True)]
     monkeypatch.setattr(ex, "_run_only", lambda *a, **k: seq.pop(0))
+    monkeypatch.setattr(ex, "_runtime_probe", lambda rt, tc: (True, ""))
     r = ex._exec_ps1("x", _ps_work(tmp_path), TCX_PS, 5, 5, 1000)
-    assert r.passed and not seq
+    assert not r.passed and r.status == ex.STATUS_FAIL and len(seq) == 1
 
 
 def test_a_pwsh_crash_banner_with_a_broken_runtime_is_infra_error(monkeypatch, tmp_path):
@@ -734,7 +736,7 @@ def test_a_pwsh_crash_banner_with_a_broken_runtime_is_infra_error(monkeypatch, t
     monkeypatch.setattr(ex, "_run_only", lambda *a, **k: calls.append(1) or _pwsh_crash_result())
     monkeypatch.setattr(ex, "_runtime_probe", lambda rt, tc: (False, "pwsh is dead"))
     r = ex._exec_ps1("x", _ps_work(tmp_path), TCX_PS, 5, 5, 1000)
-    assert r.status == ex.STATUS_INFRA_ERROR and not r.passed and "pwsh is dead" in r.stderr_tail and len(calls) == 3
+    assert r.status == ex.STATUS_INFRA_ERROR and not r.passed and "pwsh is dead" in r.stderr_tail and len(calls) == 1
 
 
 def test_a_sample_printing_the_banner_with_a_healthy_runtime_stays_a_fail(monkeypatch, tmp_path):
