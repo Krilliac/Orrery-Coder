@@ -158,6 +158,8 @@ know how it is doing* (right).
 | **Budget cap** | The hard cumulative spending limit (USD 49.80) checked before each burst. | |
 | **Hand-off** | The point (step 12,600, 2.224 B tokens) where training moved from the local GPUs to the cloud relay. | |
 | **SFT / DPO / RFT** | Later post-training stages: supervised fine-tuning on examples, preference optimisation between better and worse answers, and fine-tuning on samples that passed execution checks. All planned, none executed. | Lessons with worked examples; being told which of two answers is better; practising only on exercises you got right. |
+| **Stage gate** | A fixed set of benchmarks and a pass bar that a stage must meet before the next stage, and any cloud spend on it, starts (planned, approved 2026-12-12). It compares per-language val bpb and the benchmark total with the previous stage's gate. | An exam you must pass before the next course. |
+| **Per-language val bpb** | Validation bits per byte reported for each programming language separately as well as overall, so a loss in one language is not hidden by a gain in another. | Marks per subject instead of one average. |
 
 ## Measurement
 

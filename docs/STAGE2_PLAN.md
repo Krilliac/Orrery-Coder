@@ -23,9 +23,20 @@ only if it measures better.**
 
 ## 2. Starting checkpoint
 
-Stage 2 forks from the **12.75 B-token pre-decay checkpoint** of Stage 1 (85 % of the 15 B schedule;
+Stage 2 forks from the **pre-decay region of Stage 1 at about 12.75 B tokens** (85 % of the 15 B schedule;
 [TRAINING.md §3.1](TRAINING.md#31-learning-rate-schedule-wsd)). Stage 1's own decay to 15 B is not on this path:
-Stage 2 replaces it. The runbook expects the Stage 1 upload `stage-12.75B/hf/` to contain `config.json` with
+Stage 2 replaces it.
+
+**The fork checkpoint is chosen by measurement (approved 2026-12-12).** Val bpb swings about 0.04 between evals with
+no settings change (for example 0.661 at step 28,750 and 0.703 at step 29,000 under the same conditions), so Stage 2
+does not take whichever checkpoint happens to land at 12.75 B. Instead:
+
+1. Evaluate the last 3 to 4 saved checkpoints before 12.75 B on the quick benchmark suite and on per-language val, using
+   `orrery/eval_val_by_lang.py` (section 8, "Per-language val").
+2. Fork from the best one, or from their weight average made with the tool in section 5, whichever scores better.
+3. Record which checkpoint (or average) was chosen, with its hash and scores, next to the Stage 2 receipts.
+
+The rest of this paragraph and the gates below say "the 12.75 B checkpoint" for the chosen fork point. The runbook expects the Stage 1 upload `stage-12.75B/hf/` to contain `config.json` with
 `"intra_doc_mask": true` and the safetensors weights, and says to confirm that before any launch. This is a manual confirm step (runbook step D.1), not an automated check.
 
 Chat, tool, think and repo tokens (ids 4, 5, 14, 16 to 21) never occur in Stage 1 data, so their embedding rows are
@@ -48,6 +59,8 @@ The v3 bundle has five families, built, hash-checked and decontaminated against 
 | `math_prose_anneal` | 0.12 | 167,088,506 | 844,708 | Maths and prose |
 | **Total of the five** | **1.00** | **3,894,766,804** | **8,968,709** | |
 | `fresh_code` (working name) | **pending gate** | **pending gate** | **pending gate** | Recent permissive code, 2024 or later |
+| `assembly` (working name) | **pending** | **pending** | **pending** | Assembly as training language 26 (owner decision 2026-12-11) |
+| `compiled_pairs` (working name) | **pending** | **pending** | **pending** | Compiled source-to-assembly pairs (owner decision 2026-12-11). Compile-only: the output is never executed |
 
 At the runbook's budget of about 5.5 B tokens and the weights above, each family is read this many times (budget x weight / unique tokens):
 
@@ -58,6 +71,12 @@ At the runbook's budget of about 5.5 B tokens and the weights above, each family
 | `tool_chat_test` | 2.59 |
 | `repo_4k_fim` | 4.27 |
 | `math_prose_anneal` | 3.95 |
+
+Shader, XML and TOML sources are **provisional**: they are not admitted yet and have no family or weight. The
+compiled-pairs farm is **waiting on Google Cloud CPU quota** (section 10). Weights for the three pending rows are set
+with the fresh code weights in 3.3, after their gates report real token counts. The five weights above are a
+**pre-gate draft**, and [TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed) points here for the
+working copy. Because assembly is language 26, the "25 languages" of `repo_4k_fim` count is the existing family only.
 
 ### 3.2 The fresh code family
 
@@ -130,7 +149,7 @@ when a model moves to new data. The ends of the range:
 | Warmup | 500 steps (local run; the cloud recipe `d1` uses 20) | 100 steps | same; Stage 1 column from [TRAINING.md §3.1](TRAINING.md#31-learning-rate-schedule-wsd) and [ARCHITECTURE.md](ARCHITECTURE.md) (theta 10,000) |
 | Control rows | untouched | re-initialised once (`--reinit-control-rows`) | same |
 | Precision | FP8 linears, bf16 for the last 15 % | FP8 for 80 % of the run, bf16 for the last 20 % (`--fp8-decay-to-bf16-frac=0.20`) | runbook section 1 |
-| Optional tail | none | `d1-stage2-8k-tail`: 8,192 context, theta 150,000, about 500 M tokens | [TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed) |
+| 8K tail (standard, approved 2026-12-12) | none | `d1-stage2-8k-tail` after Stage 2 passes its gate: 8,192 context, theta 150,000, about 0.5 B tokens, because repo-level code needs long context | [TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed) |
 
 **What the runs cost, measured on a free benchmark** (runbook section 1: a ZeroGPU MIG 4g.96gb slice of a 96 GB Blackwell, not the paid `rtx-pro-6000` flavour; batch 8 x accumulation 8,
 4,096 tokens): 46,397 tokens/s in FP8, 39,361 tokens/s in bf16; about 42,000 to 43,000 tokens/s net after compiles,
@@ -166,12 +185,12 @@ better, so the rule is a measurement, not a habit.
 
 ## 6. Post-training after Stage 2
 
-Stage 3 follows Stage 2 and is already built as dry runs. Its reward step is **3C, verified rejection-sampling
+Stage 3 follows Stage 2 (and the standard 8K tail, 2.5) and is already built as dry runs. Each stage ends at a gate (section 8). Order, amended on 2026-12-12: 3A SFT, then 3A-2 (multi-agent and tool use: a delegate or sub-agent tool call, parallel tool calls, batched workers; planned, data and size to be decided), then 3C RFT, then 3B DPO, then 3D, 3E, 3F. The stage ids are unchanged; only the order is. Its reward step is **3C, verified rejection-sampling
 fine-tuning (RFT)**: the model's own attempts are kept only if they pass verification (exit code 0, at least one test executed, 0 failed,
 a non-empty change, no secrets, decontaminated), and the passing ones become new training data
-(`orrery-zero/factory/stage3c_rft_consolidate.py`). So the reward is "the tests pass". 3C also emits DPO preference pairs. The full list is in
-[TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed): 3A SFT polish, 3B DPO on 3,083 pairs, 3C RFT, 3D a
-speculative-decoding head, 3E quantisation gate, 3F an experimental sidecar. 3C filters; it does not run a reinforcement-learning
+(`orrery-zero/factory/stage3c_rft_consolidate.py`). So the reward is "the tests pass". 3C now runs **before** preference tuning, and 3B DPO uses pairs mined from 3C's samples (a passing fix against a failing fix for the same task, built by `orrery-zero/factory/stage3c_to_dpo_pairs.py`, branch `feat/stage3c-dpo-pairs`). The existing 3,083 train / 162 validation static pairs are a fallback or supplement. The full list is in
+[TRAINING.md §11](TRAINING.md#11-after-stage-1-planned-not-executed): 3A SFT polish, 3A-2 multi-agent and tool use, 3C RFT, 3B DPO, 3D a
+speculative-decoding head, 3E quantisation gate, 3F an experimental sidecar. An experiment after Stage 2, listed next to 3F, compares KV-cache document cards with RAG on the 1B model (approved 2026-12-12; planned, not part of any stage). 3C filters; it does not run a reinforcement-learning
 loop with a reward gradient.
 
 ## 7. What each choice borrows from the brain
@@ -191,12 +210,26 @@ choice works, and BRAIN.md itself rates all of these rows "loose" or "partial".
 
 ## 8. Acceptance gates
 
+**Stage gates (approved 2026-12-12).** Every stage, not only Stage 2, ends with a fixed benchmark set and a pass bar,
+checked by `orrery-zero/eval/stage_gate.py` (being built on branch `feat/val-by-language-and-stage-gate`, not on
+`main` yet). The next stage, and any cloud spend on it, starts only after a pass. Inputs: the quick suite
+(HumanEval+, MBPP+, MultiPL-E C++, bash, PowerShell, C#), gold-answer bpb and per-language val bpb. Pass rule: no
+language's val bpb worse than the previous stage's gate by more than a tolerance, and the suite total not lower.
+Tolerances are to be fixed at the first gate. Prerequisite: the C# benchmark scores 0 on every checkpoint because of a
+toolchain fault, not the model; it is being fixed on branch `fix/csharp-bench-toolchain`. Summary:
+[TRAINING.md §11.1](TRAINING.md#111-stage-gates-approved-2026-12-12).
+
+**Per-language val (approved 2026-12-12).** Val bpb is reported per language as well as overall, by
+`orrery/eval_val_by_lang.py`, an offline tool on the same branch. It is used for fork selection (section 2), for the
+gates and for Stage 2 against Stage 1 comparisons.
+
 Stage 2 is accepted only if every gate below passes. Thresholds that would need an invented number are left as a
 procedure to be fixed before the run, and are listed in section 11.
 
 | Gate | What is measured | Pass condition |
 |---|---|---|
-| Validation bpb | The trainer's `val_bpb` on the per-family validation slices (8,968,709 tokens over the five existing families, plus the fresh family's own), and on a **Stage 1 held-out slice** to expose forgetting | Falls over the anneal and ends below the 12.75 B checkpoint on every family. A single evaluation is never decisive ([TRAINING.md §6.4](TRAINING.md#64-noise)) |
+| Stage gate | `orrery-zero/eval/stage_gate.py` on the quick suite, gold-answer bpb and per-language val bpb | Pass rule above; the 8K tail (2.5) starts only after this passes |
+| Validation bpb | The trainer's `val_bpb` on the per-family validation slices (8,968,709 tokens over the five existing families, plus the fresh, assembly and compiled-pairs families' own), and on a **Stage 1 held-out slice** to expose forgetting | Falls over the anneal and ends below the 12.75 B checkpoint on every family. A single evaluation is never decisive ([TRAINING.md §6.4](TRAINING.md#64-noise)) |
 | Frozen anchor bpb | `python -m orrery.quality_baseline run` scores the checkpoint on the frozen anchor ([EVALUATION.md](EVALUATION.md)) | Not worse than the 12.75 B checkpoint, compared only when the comparability key matches |
 | qb benchmark suite | `orrery.quality_baseline` suites: pass@1 and gold-span bpb, on the same suite, window, toolchain and numeric mode as the 12.75 B baseline receipt | No suite regresses beyond the declared margin; suites with `infra_error` or `skipped_toolchain` do not count as passes. Pass counts on small subsets have wide intervals, so gold-span and anchor bpb carry the decision while pass rates are near zero |
 | Decontamination | Every family has a `blocked_hits = 0` proof against the 24 evaluation suites; the five existing families have it today | The **fresh family must have the same proof against a canonical eval freeze.** The probe run used a stand-in for `mbpp_sanitized_test.jsonl`, which the gate marks `NON-CANONICAL`; training on the fresh family waits for the real file |
@@ -222,7 +255,7 @@ be asked without touching the 1B run. Launch commands and what to compare are in
 |---|---|
 | Hugging Face Jobs (96 GB card, USD 2.75 per hour) | The runbook plans USD 100 (about 5.5 B tokens). **The spend cap needs a raise from the owner** (owner record, not in the repo); USD 0 spent so far |
 | Local GPUs | **Busy** until Stage 1 reaches 12.75 B tokens |
-| Google Cloud | **GPU quota is 0** (owner record, not in the repo). Cloud is used for CPU-side data gating only |
+| Google Cloud | **GPU quota is 0** (owner record, not in the repo). Cloud is used for CPU-side data gating only. The compiled source-to-assembly farm is waiting on CPU quota |
 
 If the token budget grows to fit about 7 B tokens of fresh code on top of the 5.5 B planned, the cost grows with it. At
 the net rate above (about 42,500 tokens/s), 7 B tokens is about 46 hours or USD 126, and 12.5 B tokens is about 82 hours or
@@ -236,7 +269,9 @@ once.
 * **No canonical eval freeze.** One required evaluation file (`mbpp_sanitized_test.jsonl`) was missing on the machine used for
   the probe; a stand-in was used and the gate refuses to publish quietly with it.
 * **Official docs source** (`official_docs_fresh`) refuses to run until its pins are set.
-* **The averaging tool** is on a branch and not merged.
+* **The averaging tool** is on a branch and not merged. The fork-checkpoint selection (section 2) needs it, `orrery/eval_val_by_lang.py` and the gate tool, all unmerged.
+* **Assembly and compiled-pairs families** have no token counts or weights; the compiled-pairs farm waits on Google Cloud CPU quota. Shader, XML and TOML are provisional.
+* **C# benchmark toolchain** fault (branch `fix/csharp-bench-toolchain`) must be fixed before the first gate is meaningful.
 * **Decay length.** The prepared launch (the runbook step D dry-run script, kept in the run directory, not in this repository) uses `--schedule wsd --decay-frac 0.20` (flat for 80 % of the run, then a linear fall to zero over the last 20 %, matching the BF16 phase). Open: keep 0.20 or lengthen the decay. The cloud launcher accepts `decay_frac` only in [0, 1) (`orrery_cloud_train.py`), so a decay over the whole run needs a value below 1.0 or a launcher change.
 * **Fresh code late in the decay.** One run has one fixed mix (`family_mix.py` refuses a changed mix on resume). Either give fresh code a large fixed share of the decay run, or run a second, weights-only resume (`--resume` + `--resume-global-tokens`, which loses optimizer and loader state). Open.
 * **Small-family repeats** versus budget (section 3.3 illustration). Open.
