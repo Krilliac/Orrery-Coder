@@ -22,7 +22,9 @@ JOB_MEMORY_BYTES = 2 << 30
 # per-process real memory stays at 2 GiB.  The raised AS value only allows reserved (PROT_NONE) address space.  Neither
 # limit is an aggregate cap across the process tree, and there is no filesystem or network isolation.  Windows keeps the
 # 2 GiB job limit and ignores this value.
-MANAGED_RUNTIME_MEMORY_BYTES = 16 << 30
+# Measured on Linux with dotnet 8.0.428 / pwsh 7.6.10 (managed-runtime-linux workflow): the smallest RLIMIT_AS that works is
+# 4.0 GiB (pwsh), 7.5 GiB (dotnet run) and 8.3 GiB (dotnet build); 12 GiB leaves about 1.45x headroom over the largest.
+MANAGED_RUNTIME_MEMORY_BYTES = 12 << 30
 _ALLOWED_MEMORY_BYTES = (JOB_MEMORY_BYTES, MANAGED_RUNTIME_MEMORY_BYTES)
 JOB_ACTIVE_PROCESSES = 32
 JOB_CPU_SECONDS = 120
