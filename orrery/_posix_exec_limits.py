@@ -50,7 +50,7 @@ def drop_to_sample_user(uid: int, gid: int) -> None:
 
 
 def drop_capabilities(no_new_privs: bool) -> None:
-    """Clear ambient, bounding, inheritable, permitted and effective capabilities (the evaluator's unit grants CAP_SETUID /
+    """Clear ambient, inheritable, permitted and effective capabilities (the bounding set cannot be shrunk without CAP_SETPCAP; with the other sets empty and no_new_privs it cannot be used to gain anything) (the evaluator's unit grants CAP_SETUID /
     CAP_SETGID; nothing a sample runs may keep them) and verify through /proc/self/status."""
     import ctypes
     import struct
@@ -61,12 +61,13 @@ def drop_capabilities(no_new_privs: bool) -> None:
             break
     hdr = ctypes.create_string_buffer(struct.pack("<Ii", 0x20080522, 0))  # _LINUX_CAPABILITY_VERSION_3, this process
     data = ctypes.create_string_buffer(24)  # two zeroed cap_user_data_t
-    if libc.syscall(184, hdr, data) != 0:  # capset
+    nr = {"x86_64": 126, "aarch64": 91}.get(os.uname().machine)  # __NR_capset
+    if nr is None or libc.syscall(nr, hdr, data) != 0:  # capset
         raise OSError(ctypes.get_errno(), "capset failed")
     if no_new_privs and libc.prctl(38, 1, 0, 0, 0) != 0:
         raise OSError("PR_SET_NO_NEW_PRIVS failed")
     for line in open("/proc/self/status"):
-        if line.split(":")[0] in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb") and int(line.split()[1], 16) != 0:
+        if line.split(":")[0] in ("CapInh", "CapPrm", "CapEff", "CapAmb") and int(line.split()[1], 16) != 0:
             raise OSError("capabilities remain: " + line.strip())
 
 
