@@ -33,6 +33,11 @@
 # must be exactly out, home, /tmp, /var/tmp, /dev/shm, /dev/mqueue), and a scan of the readable files for a signed-URL
 # signature (as runuser and inside the unit). The metadata server must list no service account. Any failed or inconclusive
 # check ends the run with FAILED. Defence in depth: iptables/ip6tables owner rules per uid and /proc hidepid=invisible.
+# Managed runtimes (dotnet, pwsh) in the run units: the unit has Delegate=yes (the evaluator owns its cgroup subtree and gives
+# every launch its own cgroup: memory.max 2 GiB incl. shared memory, swap 0, pids), AmbientCapabilities CAP_SETUID/CAP_SETGID and
+# a per-label sample user ${label user}s in the label's group.  The evaluator's bootstrap attaches the launch to its cgroup, switches
+# to the sample user and drops every capability before exec; that user has no write permission on any cgroup file, so it cannot
+# raise its limits, move itself or clone3 into another cgroup.  Without a separate uid the raised address space is not granted.
 # Run once: a second boot uploads FAILED if it can, cancels the remaining sessions and powers off; it never rebuilds users
 # or directories.
 # No URL is ever put in an argument vector: curl gets it on stdin (-K -), JSON travels in environment variables, the
@@ -297,6 +302,11 @@ if [ -n "$PREFIX" ]; then
         # a user that already exists means this is not the fresh first boot this script was written for
         if id "$u" >/dev/null 2>&1; then fail "isolation: user $u already exists"; fi
         useradd -M -d "$(homedir "$MODE" "$c")" -s /usr/sbin/nologin -U "$u" || fail "useradd $u"
+        # the label's sample identity: model-generated dotnet / pwsh programs run as ${u}s (primary group = the label's own
+        # group, so the evaluator can delete what they create); it owns nothing and has no write access to the cgroup files
+        id "${u}s" >/dev/null 2>&1 && fail "isolation: user ${u}s already exists"
+        useradd -M -d /nonexistent -s /usr/sbin/nologin -N -g "$u" "${u}s" || fail "useradd ${u}s"
+        echo "${u}s" >> /etc/cron.deny; echo "${u}s" >> /etc/at.deny
         for f in /etc/cron.deny /etc/at.deny; do echo "$u" >> "$f"; chmod 644 "$f"; done  # no jobs outside the units
     done
     # one fixed-size ext4 per label (nosuid,nodev): its out, homes and temp directories cannot fill the VM's disk
@@ -353,16 +363,18 @@ esac
 log "metadata service-accounts/: none"
 
 # the label's directories, created by root in a file system nobody else has touched yet (no planted links possible)
-mkuser() {  # mkuser <dir> <label>: a directory only that label's user can use (root-owned in the no-users test mode)
-    if [ -n "$PREFIX" ]; then install -d -o "${USER_OF[$2]}" -g "${USER_OF[$2]}" -m 700 "$1"; else install -d -m 700 "$1"; fi
+mkuser() {  # mkuser <dir> <label> [mode]: a directory only that label's user (and, for mode 770, its sample identity,
+            # which shares the label's group) can use (root-owned in the no-users test mode)
+    local mode="${3:-700}"
+    if [ -n "$PREFIX" ]; then install -d -o "${USER_OF[$2]}" -g "${USER_OF[$2]}" -m "$mode" "$1"; else install -d -m 700 "$1"; fi
 }
 for c in $CKPTS; do
     install -d -m 755 "$LBL/$c" "$LBL/$c/out" "$LBL/$c/home"
     install -d -m 755 "$LBL/$c/tmp" "$LBL/$c/vartmp"
     for p in $PHASES; do
         case "$p" in full) case " $FULL_CKPTS " in *" $c "*) ;; *) continue ;; esac ;; esac
-        install -d -m 755 "$LBL/$c/out/$p"; mkuser "$(outdir "$p" "$c")" "$c"; mkuser "$(homedir "$p" "$c")" "$c"
-        mkuser "$(tmpdir "$p" "$c")" "$c"; mkuser "$(vartmpdir "$p" "$c")" "$c"
+        install -d -m 755 "$LBL/$c/out/$p"; mkuser "$(outdir "$p" "$c")" "$c"; mkuser "$(homedir "$p" "$c")" "$c" 770
+        mkuser "$(tmpdir "$p" "$c")" "$c" 770; mkuser "$(vartmpdir "$p" "$c")" "$c" 770
     done
 done
 
@@ -390,9 +402,15 @@ SANDBOX_PROPS=(
 )
 sandbox() {  # sandbox <unit> <phase> <label> <par> -- <command...>: as the label's user; stdio is the caller's
     local unit="$1" phase="$2" label="$3" par="$4"; shift 5
-    local u="${USER_OF[$label]}" out home
+    local u="${USER_OF[$label]}" out home extra=()
     out="$(outdir "$phase" "$label")"; home="$(homedir "$phase" "$label")"
-    systemd-run --wait --pipe --collect --quiet --unit="$unit" -p User="$u" -p Group="$u" "${SANDBOX_PROPS[@]}" \
+    case "$unit" in
+        # the run units (not the probes, which check "no capabilities") get CAP_SETUID/CAP_SETGID so the evaluator's
+        # bootstrap can switch a dotnet / pwsh launch to the sample identity and then drops every capability before exec
+        qb-quick-*|qb-full-*) extra=(-p "AmbientCapabilities=CAP_SETUID CAP_SETGID" -p "CapabilityBoundingSet=CAP_SETUID CAP_SETGID"
+                                     -p "SystemCallFilter=capset") ;;
+    esac
+    systemd-run --wait --pipe --collect --quiet --unit="$unit" -p User="$u" -p Group="$u" "${SANDBOX_PROPS[@]}" "${extra[@]}" \
         -p "BindPaths=$(tmpdir "$phase" "$label"):/tmp $(vartmpdir "$phase" "$label"):/var/tmp" -p "ReadWritePaths=$out $home" \
         -p "NoExecPaths=$out" -p "MemoryMax=$(( MEM_KB * 85 / 100 / par ))K" -p "CPUQuota=$(( NCPU * 100 / par ))%" \
         -p "WorkingDirectory=$REPO" \
@@ -403,8 +421,8 @@ stop_unit() {  # stop_unit <unit> <label>: kill the unit's cgroup and verify tha
     local unit="$1" u="${USER_OF[$2]}" k
     systemctl kill -s KILL "$unit" >/dev/null 2>&1; systemctl stop "$unit" >/dev/null 2>&1
     for k in $(seq 1 40); do
-        if ! systemctl is-active -q "$unit" 2>/dev/null && ! pgrep -u "$u" >/dev/null 2>&1; then return 0; fi
-        systemctl kill -s KILL "$unit" >/dev/null 2>&1; pkill -KILL -u "$u" 2>/dev/null; sleep 0.5
+        if ! systemctl is-active -q "$unit" 2>/dev/null && ! pgrep -u "$u" >/dev/null 2>&1 && ! pgrep -u "${u}s" >/dev/null 2>&1; then return 0; fi
+        systemctl kill -s KILL "$unit" >/dev/null 2>&1; pkill -KILL -u "$u" 2>/dev/null; pkill -KILL -u "${u}s" 2>/dev/null; sleep 0.5
     done
     log "unit $unit / user $u still has processes"; return 1
 }
@@ -428,7 +446,7 @@ fetch_out() {  # fetch_out <dest> <label> <command...>: the label's user produce
     local dest="$1" label="$2"; shift 2
     read_as_label "$label" "$@" | head -c $(( MAX_OBJ + 1 )) > "$dest"
     local rcs=("${PIPESTATUS[@]}") size
-    if [ -n "$PREFIX" ]; then pkill -KILL -u "${USER_OF[$label]}" 2>/dev/null; fi
+    if [ -n "$PREFIX" ]; then pkill -KILL -u "${USER_OF[$label]}" 2>/dev/null; pkill -KILL -u "${USER_OF[$label]}s" 2>/dev/null; fi
     size="$(stat -c %s "$dest")"
     if [ "$size" -gt "$MAX_OBJ" ]; then
         log "$(basename "$dest"): more than the cap of $MAX_OBJ bytes, not uploaded"; rm -f "$dest"; return 1
@@ -543,6 +561,7 @@ run_phase() {  # run_phase <mode> <labels...>
                     "$BUNDLE" "$out" "--$mode" "${EXTRA_ARGS[@]}" > "$WORK/logs/$mode.$label.log" 2>&1 &
             else
                 as_user "$unit" "$mode" "$label" "$par" ORRERY_QB_DISPOSABLE_VM=1 QB_VENV="$VENV" QB_ONLY="$label" \
+                    ${PREFIX:+ORRERY_SAMPLE_UID="$(id -u "${USER_OF[$label]}s")" ORRERY_SAMPLE_GID="$(id -g "${USER_OF[$label]}")"} \
                     QB_THREADS="$threads" CUDA_VISIBLE_DEVICES=-1 \
                     ORRERY_MULTILANG_CACHE_DIR="$home/cache/$mode-$label" \
                     QB_EXECUTION_ENVIRONMENT=disposable-gcp-vm \

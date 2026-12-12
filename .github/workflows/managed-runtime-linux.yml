@@ -59,6 +59,17 @@ jobs:
           set -u
           cat /proc/self/cgroup; grep -E "^Cap(Eff|Amb|Bnd)" /proc/self/status; echo "sample uid=$ORRERY_SAMPLE_UID gid=$ORRERY_SAMPLE_GID"
           rc=0
+          python - <<'EOPY' || true
+          import sys, os, tempfile
+          sys.path[:0] = [".", "orrery-zero/eval/multilang"]
+          import executors as ex
+          tc = ex.detect_toolchains()["cs"]
+          print("DIAG toolchain", tc.version, tc.exe)
+          w = tempfile.mkdtemp()
+          o = ex.run_process([tc.exe, "--version"], cwd=w, env=ex._dotnet_env(w), timeout=60, tail=8000, managed_runtime=True)
+          print("DIAG dotnet --version rc", o.returncode, "\nSTDOUT", o.stdout[:300], "\nSTDERR HEAD", o.stderr[:1500])
+          EOPY
+          ls -ld "$HOME" "$HOME/work" "$RUNNER_TEMP" "$RUNNER_TEMP/dotnet8" "$HOME/.cache" 2>&1 | sed 's/^/DIAG /'
           python -m pytest -q -rA -p no:cacheprovider \
             orrery-zero/eval/multilang/test_managed_runtime_infra.py \
             orrery-zero/eval/multilang/test_multilang_eval.py \
