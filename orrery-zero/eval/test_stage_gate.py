@@ -47,10 +47,10 @@ def val_ck(per, overall, clean=None, label="ckptA", clean_per=None, sha=WSHA, pa
     }
 
 
-def val_doc(*cks, sha="vv", seq_len=2048, val_tokens=2000896, threshold=0.3):
+def val_doc(*cks, sha="vv", seq_len=2048, val_tokens=2000896, threshold=0.3, scored_tokens=2000000, max_batches=None, batch_size=1):
     return {
         "schema": sg.VAL_SCHEMA, "checkpoints": list(cks),
-        "val": {"path": "/data/val.bin", "sha256": sha, "seq_len": seq_len, "val_tokens": val_tokens, "max_batches": None, "batch_size": 1},
+        "val": {"path": "/data/val.bin", "sha256": sha, "seq_len": seq_len, "val_tokens": val_tokens, "max_batches": max_batches, "batch_size": batch_size, "scored_tokens": scored_tokens},
         "clean_filter": {"hex_token": "\\x", "threshold": threshold},
     }
 
@@ -492,6 +492,16 @@ def test_checkpoints_that_differ_only_above_the_hf_folder_are_refused():
     assert sg.check_checkpoint_identity(rid, same, {})["match"] == "label"
 
 
+def test_generic_names_are_generic_in_any_case():
+    rid = _ident(sha=None, label="HF")
+    for lab, path in (("HF", "/a/b/HF"), ("Hf", "/a/b/Hf"), ("hf", "/a/HF/hf")):
+        with pytest.raises(sg.GateInputError):
+            sg.check_checkpoint_identity(rid, nv({"python": 0.5}, 0.5, sha=None, label=lab, path=path), {})
+    rid2 = _ident(sha=None, label="1b-stage-5.33B-cloud")
+    with pytest.raises(sg.GateInputError):
+        sg.check_checkpoint_identity(rid2, nv({"python": 0.5}, 0.5, sha=None, label="Model", path="/x/1b-stage-1.00B/Model"), {})
+
+
 def test_a_generic_label_is_never_a_match_even_when_the_receipt_uses_it():
     rid = _ident(sha=None, label="hf")
     with pytest.raises(sg.GateInputError):
@@ -530,6 +540,7 @@ def test_cli_refuses_a_val_of_another_checkpoint_and_records_an_alias(tmp_path):
 @pytest.mark.parametrize("change,match", [
     ({"sha": "other-val"}, "different val file"), ({"seq_len": 1024}, "different slice"),
     ({"val_tokens": 1000}, "different slice"), ({"threshold": 0.5}, "different slice"),
+    ({"scored_tokens": 1999000}, "different slice"),
 ])
 def test_a_baseline_measured_on_something_else_is_refused(change, match):
     base = nv({"python": 0.5, "rust": 0.6}, 0.55)
@@ -752,3 +763,25 @@ def test_cli_a_val_run_without_a_sha_is_refused_against_receipts_that_pin_one(tm
     for name, path in (("n1", "D:/OrreryRuns/x/exports/1b-stage-1.00B/hf"), ("n2", "E:/anything/hf/ckpt")):
         v = _w(tmp_path / f"{name}.json", val_doc(val_ck({"python": 0.5}, 0.5, label=sg.PurePosixPath(path).name, sha=None, path=path)))
         assert sg.main(["--config", config, "--suites", rec2, "--val-json", v]) == 2, name
+
+
+def test_max_batches_with_a_different_batch_size_is_a_different_slice():
+    """The reviewer's repro: --max-batches 100 selects 100 x batch_size rows, so batch_size 1 vs 4 is a different slice."""
+    base = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw={"max_batches": 100, "batch_size": 1, "scored_tokens": 204700})
+    cur = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw={"max_batches": 100, "batch_size": 4, "scored_tokens": 204700})
+    assert cur["run"]["batch_size"] == 4 and base["run"]["batch_size"] == 1
+    with pytest.raises(sg.GateInputError, match="batch_size"):
+        sg.run_gate(clean_cfg(), {}, cur, base)
+    # the same batch_size difference is still irrelevant without --max-batches
+    ok_b = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw={"batch_size": 1})
+    ok_c = nv({"python": 0.5, "rust": 0.6}, 0.55, doc_kw={"batch_size": 4})
+    assert sg.run_gate(clean_cfg(), {}, ok_c, ok_b)["verdict"] == "PASS"
+
+
+def test_cli_max_batches_batch_size_repro_exits_2(tmp_path):
+    config = _w(tmp_path / "cfg.json", {"val_bpb": {"per_language_tolerance": 0.02}})
+    b = _w(tmp_path / "base.json", val_doc(val_ck({"python": 0.5}, 0.5), max_batches=100, batch_size=1, scored_tokens=204700))
+    c = _w(tmp_path / "cur.json", val_doc(val_ck({"python": 0.5}, 0.5), max_batches=100, batch_size=4, scored_tokens=818800))
+    assert sg.main(["--config", config, "--val-json", c, "--baseline", b]) == 2
+    allow = _w(tmp_path / "cfg2.json", {"allow_measurement_change": "bigger rows", "val_bpb": {"per_language_tolerance": 0.02}})
+    assert sg.main(["--config", allow, "--val-json", c, "--baseline", b]) == 0

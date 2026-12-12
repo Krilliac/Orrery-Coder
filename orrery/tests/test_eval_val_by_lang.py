@@ -640,6 +640,8 @@ def test_checkpoint_label_uses_the_export_name_for_a_generic_hf_leaf():
     assert evl.checkpoint_label("/runs/exports/1b-stage-5.33B-cloud/hf") == "1b-stage-5.33B-cloud"
     assert evl.checkpoint_label("/runs/exports/ckpt_a") == "ckpt_a"
     assert evl.checkpoint_label("hf") == "hf"
+    assert evl.checkpoint_label("/runs/exports/stage-2/HF") == "stage-2"  # case does not make it a name
+    assert evl.checkpoint_label("/runs/exports/stage-2/Hf") == "stage-2"
 
 
 def test_cli_labels_an_hf_export_by_its_parent_folder(tok, tmp_path):

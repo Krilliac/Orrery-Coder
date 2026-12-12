@@ -27,7 +27,7 @@ Rules that keep a broken measurement from reading as a result:
   suites-only previous gate.
 * A configured tolerance needs a baseline (``require_baseline`` defaults to true when a tolerance is set), a language
   whose baseline number is missing FAILs, and a tolerance that compared nothing FAILs.
-* The measurement must be the same one as the baseline's: val file sha256, ``seq_len``, ``val_tokens``, ``max_batches``,
+* The measurement must be the same one as the baseline's: val file sha256, ``seq_len``, ``val_tokens``, ``max_batches``, ``batch_size`` (with ``max_batches``), ``scored_tokens``,
   and the clean filter (hex token and threshold). A different val file is refused (exit 2) unless the config says
   ``"allow_val_change": "<reason>"``; a different slice or clean filter needs ``"allow_measurement_change": "<reason>"``.
   Both reasons are recorded in the output (a new val set on purpose).
@@ -58,7 +58,7 @@ VAL_KEYS = {
     "min_language_tokens", "overall_basis", "max_overall_bpb", "max_language_bpb", "require_baseline",
 }
 ERROR_STATUSES = ("infra_error", "skipped_toolchain")
-RUN_FIELDS = ("val_sha256", "val_path", "seq_len", "val_tokens", "max_batches", "clean_hex_token", "clean_threshold")
+RUN_FIELDS = ("val_sha256", "val_path", "seq_len", "val_tokens", "max_batches", "batch_size", "scored_tokens", "clean_hex_token", "clean_threshold")
 # Caught around the whole run: a malformed field (a string where a count is expected, a list where an object is) is an
 # unusable input, not a crash.
 MALFORMED = (TypeError, ValueError, AttributeError, KeyError, OverflowError, IndexError)
@@ -264,7 +264,9 @@ def val_run_identity(doc: dict[str, Any]) -> dict[str, Any]:
     cf = doc.get("clean_filter") if isinstance(doc.get("clean_filter"), dict) else {}
     run = {
         "val_sha256": v.get("sha256"), "val_path": v.get("path"), "seq_len": v.get("seq_len"), "val_tokens": v.get("val_tokens"),
-        "max_batches": v.get("max_batches"),
+        "max_batches": v.get("max_batches"), "scored_tokens": v.get("scored_tokens"),
+        # --max-batches selects N x batch_size rows, so there batch_size decides the slice; otherwise it does not.
+        "batch_size": v.get("batch_size") if v.get("max_batches") is not None else None,
         "clean_hex_token": cf.get("hex_token"), "clean_threshold": cf.get("threshold"),
     }
     return {k: x for k, x in run.items() if x is not None}
@@ -343,7 +345,7 @@ def check_checkpoint_identity(receipt_id: dict[str, Any], val: dict[str, Any], a
     vsha = val.get("weights_sha256")
     rlabel = str(receipt_id.get("label"))
     info: dict[str, Any] = {"receipt_label": rlabel, "val_label": val.get("label"), "val_checkpoint_path": val.get("checkpoint_path")}
-    vnames = {n for n in (val.get("label"), _parent_name(val.get("checkpoint_path"))) if n and n not in GENERIC_NAMES}
+    vnames = {n for n in (val.get("label"), _parent_name(val.get("checkpoint_path"))) if n and n.lower() not in GENERIC_NAMES}
     target = aliases.get(rlabel)
     if rsha and vsha:
         if vsha not in rsha:

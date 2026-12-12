@@ -550,7 +550,7 @@ def checkpoint_label(path: str) -> str:
     """Label of a checkpoint directory: its name, or the name of the folder above it when the leaf is the generic ``hf``
     (an export ``<name>/hf`` is called ``<name>``)."""
     p = Path(path)
-    return (p.parent.name if p.name == "hf" and p.parent.name else p.name) or str(path)
+    return (p.parent.name if p.name.lower() == "hf" and p.parent.name else p.name) or str(path)
 
 
 def _unique_labels(names: Sequence[str]) -> list[str]:
