@@ -38,8 +38,25 @@ def checkpoint_fingerprint(directory: Path) -> str:
     return digest.hexdigest()
 
 
-def read_preferences(path, tokenizer, max_length, limit):
+def check_prompt_disjoint(train_keys, val_keys):
+    """Train and validation must not share a prompt; fail loudly instead of silently keeping the overlap."""
+    if train_keys & val_keys:
+        raise ValueError("Preference train and validation prompts overlap")
+
+
+def _pair_key(record):
+    norm = lambda text: " ".join(text.split())
+    return hashlib.sha256(json.dumps([norm(record[k]) for k in ("prompt", "chosen", "rejected")]).encode("utf8")).hexdigest()
+
+
+def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1):
+    """Read preference pairs. Up to `max_pairs_per_prompt` distinct (chosen, rejected) pairs are kept per prompt
+    (file order); exact duplicate pairs and pairs beyond that count are dropped as duplicates. Default 1 keeps
+    the original one-pair-per-prompt behaviour."""
+    if max_pairs_per_prompt < 1:
+        raise ValueError("max_pairs_per_prompt must be positive")
     rows, keys = [], set()
+    per_prompt, seen_pairs = {}, set()
     counts = dict(read=0, duplicate=0, too_long=0, beyond_limit=0)
     digest = hashlib.sha256()
     reserved = _forbidden_markers(tokenizer, False)
@@ -57,9 +74,12 @@ def read_preferences(path, tokenizer, max_length, limit):
             if any(token in record[k] for k in ("prompt", "chosen", "rejected") for token in reserved):
                 raise ValueError(f"{path}:{line_number} contains a reserved chat marker")
             key = _prompt_key(record["prompt"])
-            if key in keys:
+            pair = _pair_key(record)
+            if pair in seen_pairs or per_prompt.get(key, 0) >= max_pairs_per_prompt:
                 counts["duplicate"] += 1
                 continue
+            seen_pairs.add(pair)
+            per_prompt[key] = per_prompt.get(key, 0) + 1
             keys.add(key)
             if len(rows) >= limit:
                 counts["beyond_limit"] += 1
@@ -157,6 +177,8 @@ def build_parser():
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--max-length", type=int, default=512)
     p.add_argument("--max-records", type=int, default=10000)
+    p.add_argument("--max-pairs-per-prompt", type=int, default=1,
+                   help="Distinct pairs kept per prompt (default 1). Use the builder's --max-pairs-per-task for stage3c_to_dpo_pairs output.")
     p.add_argument("--max-validation-examples", type=int, default=128)
     p.add_argument("--head-chunk-size", type=int, default=128)
     p.add_argument("--lr", type=float, default=5e-7)
@@ -176,7 +198,7 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    for key in ("steps", "batch_size", "grad_accum", "max_length", "max_records", "max_validation_examples", "head_chunk_size", "eval_every", "save_every", "log_every"):
+    for key in ("steps", "batch_size", "grad_accum", "max_length", "max_records", "max_pairs_per_prompt", "max_validation_examples", "head_chunk_size", "eval_every", "save_every", "log_every"):
         if getattr(args, key) < 1:
             raise ValueError(f"--{key.replace('_', '-')} must be positive")
     if args.max_length % 8 or args.warmup < 0 or not math.isfinite(args.lr) or args.lr <= 0 or not math.isfinite(args.beta) or args.beta <= 0:
@@ -195,13 +217,14 @@ def main(argv=None):
     tokenizer_state = tokenizer.backend_tokenizer.to_str()
     if reference_tokenizer.backend_tokenizer.to_str() != tokenizer_state:
         raise ValueError("Policy and reference tokenizers must have identical vocabularies and tokenization rules")
-    train, train_keys, train_sha, train_counts = read_preferences(args.train, tokenizer, args.max_length, args.max_records)
+    train, train_keys, train_sha, train_counts = read_preferences(args.train, tokenizer, args.max_length, args.max_records, args.max_pairs_per_prompt)
     validation, val_keys, val_sha, val_counts = read_preferences(
-        args.validation, tokenizer, args.max_length, min(args.max_records, args.max_validation_examples)
+        args.validation, tokenizer, args.max_length, min(args.max_records, args.max_validation_examples), args.max_pairs_per_prompt
     )
-    if train_keys & val_keys:
-        raise ValueError("Preference train and validation prompts overlap")
-    config = {key: value for key, value in vars(args).items() if key not in ("model", "reference", "train", "validation", "out", "resume", "stop_after_step")}
+    check_prompt_disjoint(train_keys, val_keys)
+    config = {key: value for key, value in vars(args).items() if key not in ("model", "reference", "train", "validation", "out", "resume", "stop_after_step", "max_pairs_per_prompt")}
+    if args.max_pairs_per_prompt != 1:  # absent at the default so older checkpoints still resume
+        config["max_pairs_per_prompt"] = args.max_pairs_per_prompt
     source_sha = checkpoint_fingerprint(args.model)
     reference_sha = source_sha if reference_path.resolve() == args.model.resolve() else checkpoint_fingerprint(reference_path)
     config.update(model_sha256=source_sha, reference_sha256=reference_sha,

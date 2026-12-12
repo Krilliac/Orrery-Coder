@@ -14,9 +14,9 @@ Infrastructure failures (timeouts, sandbox errors, missing toolchain, nothing ex
 samples. Pairs never cross tasks and always share the exact prompt text. Output rows are
 `{"prompt","chosen","rejected", ...}`, the format `orrery.posttrain_preferences.read_preferences` reads.
 
-NOTE on `read_preferences`: it de-duplicates by PROMPT, so of several pairs from one task only the first
-in file order survives training. `--max-pairs-per-task` still bounds the file, and the stats report
-`loader_unique_prompts` (what the trainer will really use). Use `--max-pairs-per-task 1` for a loader-exact set.
+NOTE on `read_preferences`: by default it keeps ONE pair per prompt. Train this output with
+`posttrain_preferences --max-pairs-per-prompt N` where N equals this builder's `--max-pairs-per-task`; the
+stats report `loader_unique_prompts_*` and `loader_effective_pairs_*` (what the trainer keeps for N).
 """
 from __future__ import annotations
 
@@ -213,6 +213,9 @@ def build_pairs(
             if any(m in text for text in (prompt, chosen, rejected) for m in forbidden):
                 stats["pairs_dropped"]["reserved_marker"] += 1
                 continue
+            if rft.contains_secret_or_personal_path("\n".join((prompt, chosen, rejected, tkey))):
+                stats["pairs_dropped"]["dropped_leak"] += 1
+                continue
             if contaminated("\n".join((prompt, chosen, rejected))):
                 stats["pairs_dropped"]["eval_contaminated"] += 1
                 continue
@@ -243,6 +246,7 @@ def build_pairs(
     stats["tasks_without_pair"] = len(no_pair)
     stats["tasks_without_pair_by_reason"] = dict(Counter(no_pair.values()))
     stats["tasks_without_pair_ids"] = sorted(no_pair)
+    stats["dropped_leak"] = stats["pairs_dropped"].get("dropped_leak", 0)
     stats["pairs_built"] = sum(len(v) for v in pairs_by_task.values())
     for k in ("gate_rejected_by_reason", "rejected_qualifying_by_reason", "rejected_excluded_by_bucket", "pairs_dropped"):
         stats[k] = dict(sorted(stats[k].items()))
@@ -281,6 +285,7 @@ def build_dpo_pair_files(
     static_val: Path | None = None,
     static_weight: float | None = None,
     static_max: int | None = None,
+    loader_pairs_per_prompt: int | None = None,
 ) -> dict[str, Any]:
     if static_weight is not None and static_max is not None:
         raise ValueError("Use only one of static_weight / static_max")
@@ -332,8 +337,19 @@ def build_dpo_pair_files(
     _dump(out_train, train_rows)
     _dump(out_val, val_rows)
 
+    n_loader = max_pairs_per_task if loader_pairs_per_prompt is None else loader_pairs_per_prompt
+    if n_loader < 1:
+        raise ValueError("loader_pairs_per_prompt must be >= 1")
+
     def uniq(rows: list[dict[str, Any]]) -> int:
         return len({_prompt_key(r["prompt"]) for r in rows})
+
+    def effective(rows: list[dict[str, Any]]) -> int:
+        """Pairs `read_preferences(max_pairs_per_prompt=n_loader)` keeps: distinct pairs, <= n_loader per prompt."""
+        per: dict[str, set[tuple[str, str]]] = {}
+        for r in rows:
+            per.setdefault(_prompt_key(r["prompt"]), set()).add((_text_key(r["chosen"]), _text_key(r["rejected"])))
+        return sum(min(len(v), n_loader) for v in per.values())
 
     stats.update(
         {
@@ -351,6 +367,9 @@ def build_dpo_pair_files(
             "val_pairs": len(val_rows),
             "loader_unique_prompts_train": uniq(train_rows),
             "loader_unique_prompts_val": uniq(val_rows),
+            "loader_max_pairs_per_prompt": n_loader,
+            "loader_effective_pairs_train": effective(train_rows),
+            "loader_effective_pairs_val": effective(val_rows),
             "out_train": str(out_train),
             "out_val": str(out_val),
             "rejection_table": dict(REJECTION_TABLE),

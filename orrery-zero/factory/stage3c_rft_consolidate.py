@@ -31,6 +31,7 @@ for _p in (str(REPO_ROOT), str(HERE)):
 import prepare_stage2_annealing as s2  # noqa: E402
 from orrery import formats  # noqa: E402
 from orrery.update_aware_consolidation import (  # noqa: E402
+    _LEAK_RE,
     FailureRepairEpisode,
     VerificationReceipt,
     consolidate_episodes,
@@ -120,6 +121,11 @@ def _parse_episode(line: str, idx: int) -> FailureRepairEpisode:
 def make_contamination_fn(eval_index: Any) -> Any:
     """The decontamination predicate 3C gates on; shared with the Stage 3B pair builder."""
     return lambda txt: s2.is_contaminated_text(txt, eval_index)
+
+
+def contains_secret_or_personal_path(text: str) -> bool:
+    """3C's own secret / personal-path check (`_LEAK_RE`), exposed for the Stage 3B pair builder."""
+    return _LEAK_RE.search(text) is not None
 
 
 def forbidden_markers() -> tuple[str, ...]:

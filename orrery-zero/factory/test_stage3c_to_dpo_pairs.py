@@ -218,6 +218,10 @@ def test_loader_dedups_by_prompt_and_stats_say_so(tmp_path, evalf):
     st = dp.build_dpo_pair_files([rec], [evalf], tmp_path / "tr.jsonl", tmp_path / "va.jsonl", None,
                                  max_pairs_per_task=4, val_fraction=0.0)
     assert st["train_pairs"] == 4 and st["loader_unique_prompts_train"] == 1
+    assert st["loader_max_pairs_per_prompt"] == 4 and st["loader_effective_pairs_train"] == 4
+    st1 = dp.build_dpo_pair_files([rec], [evalf], tmp_path / "tr1.jsonl", tmp_path / "va1.jsonl", None,
+                                  max_pairs_per_task=4, val_fraction=0.0, loader_pairs_per_prompt=1)
+    assert st1["loader_effective_pairs_train"] == 1
 
 
 def test_task_disjoint_split_with_static_merge(tmp_path, evalf):
@@ -311,3 +315,75 @@ def test_identical_pair_in_two_tasks_is_deduplicated(tmp_path, evalf):
             ep("Y", 1, prompt=same, repaired=g), bad("Y", 2, prompt=same, repaired=b)]
     pairs, stats = build(tmp_path, rows, evalf)
     assert stats["pairs_built"] == 1 and stats["pairs_dropped"] == {"duplicate_pair": 1}
+
+
+def _prefs(tmp_path, rows):
+    p = tmp_path / "prefs.jsonl"
+    write(p, rows)
+    return p
+
+
+def _tok(tmp_path):
+    from orrery import posttrain_preferences
+    from orrery.tests.test_stage2_prep_seams import _make_bytelevel_tok
+
+    tok, _ = _make_bytelevel_tok(tmp_path / "tok")
+    posttrain_preferences.configure_chat_tokenizer(tok, False)
+    return posttrain_preferences, tok
+
+
+def _row(prompt, i):
+    return {"prompt": prompt, "chosen": f"good {i}", "rejected": f"bad {i}"}
+
+
+def test_loader_default_matches_legacy_behaviour(tmp_path):
+    pp, tok = _tok(tmp_path)
+    rows = [_row("p1", 1), _row("p1", 2), _row("p2", 1), _row("p2", 1), _row("p3", 1)]
+    p = _prefs(tmp_path, rows)
+    default = pp.read_preferences(p, tok, 512, 100)
+    explicit = pp.read_preferences(p, tok, 512, 100, max_pairs_per_prompt=1)
+    assert default[0] == explicit[0] and default[1] == explicit[1] and default[2:] == explicit[2:]
+    # legacy semantics: first pair per prompt only, everything else a duplicate
+    assert default[3] == {"read": 5, "duplicate": 2, "too_long": 0, "beyond_limit": 0, "used": 3}
+    assert [r["chosen"]["input_ids"].tolist() for r in default[0]] == \
+        [r["chosen"]["input_ids"].tolist() for r in pp.read_preferences(_prefs(tmp_path, [_row("p1", 1), _row("p2", 1), _row("p3", 1)]), tok, 512, 100)[0]]
+
+
+def test_loader_keeps_n_pairs_per_prompt_and_drops_exact_duplicates(tmp_path):
+    pp, tok = _tok(tmp_path)
+    rows = [_row("p1", i) for i in range(1, 7)] + [_row("p1", 2), _row("p2", 1), _row("p2", 1)]
+    rows_, keys, _, counts = pp.read_preferences(_prefs(tmp_path, rows), tok, 512, 100, max_pairs_per_prompt=4)
+    assert counts["used"] == 5 and len(keys) == 2  # 4 for p1, 1 for p2
+    assert counts["duplicate"] == 4  # 2 beyond N for p1, the repeated p1 pair, the repeated p2 pair
+    rows_, _, _, counts = pp.read_preferences(_prefs(tmp_path, [_row("p1", 1), _row("p1", 1)]), tok, 512, 100, max_pairs_per_prompt=4)
+    assert counts["used"] == 1 and counts["duplicate"] == 1
+    with pytest.raises(ValueError, match="must be positive"):
+        pp.read_preferences(_prefs(tmp_path, rows), tok, 512, 100, max_pairs_per_prompt=0)
+
+
+def test_train_val_prompt_overlap_raises(tmp_path):
+    pp, tok = _tok(tmp_path)
+    _, tk, _, _ = pp.read_preferences(_prefs(tmp_path, [_row("shared", 1), _row("a", 1)]), tok, 512, 100, max_pairs_per_prompt=2)
+    _, vk, _, _ = pp.read_preferences(_prefs(tmp_path, [_row("Shared ", 2)]), tok, 512, 100, max_pairs_per_prompt=2)
+    with pytest.raises(ValueError, match="overlap"):
+        pp.check_prompt_disjoint(tk, vk)
+    pp.check_prompt_disjoint(tk, {"other"})
+
+
+def test_builder_output_trained_with_n_equals_cap_keeps_all(tmp_path, evalf):
+    pp, tok = _tok(tmp_path)
+    rows = [ep("t1", i) for i in (1, 2)] + [bad("t1", i) for i in (3, 4)]
+    rec = write(tmp_path / "rec.jsonl", rows)
+    st = dp.build_dpo_pair_files([rec], [evalf], tmp_path / "tr.jsonl", tmp_path / "va.jsonl", None, max_pairs_per_task=4, val_fraction=0.0)
+    kept = pp.read_preferences(tmp_path / "tr.jsonl", tok, 2048, 100, max_pairs_per_prompt=4)[3]["used"]
+    assert kept == st["loader_effective_pairs_train"] == 4
+    assert pp.read_preferences(tmp_path / "tr.jsonl", tok, 2048, 100)[3]["used"] == 1
+
+
+@pytest.mark.parametrize("leak", ["token = 'AKIA" + "ABCDEFGHIJKLMNOP'", "path = '/ho" + "me/alice/secret.py'", "key = 'ghp_" + "a" * 36 + "'"])
+def test_rejected_with_secret_or_personal_path_makes_no_pair(tmp_path, evalf, leak):
+    rows = [ep("t1", 1), bad("t1", 2, repaired=f"{leak}\nreturn 2", exit_code=1, failed=2)]
+    pairs, stats = build(tmp_path, rows, evalf)
+    assert stats["rejected_qualifying_by_reason"] == {"nonzero_exit_code": 1}  # it did qualify as a substance failure
+    assert pairs == {} and stats["pairs_dropped"] == {"dropped_leak": 1} and stats["dropped_leak"] == 1
+    assert rft.contains_secret_or_personal_path(leak) and not rft.contains_secret_or_personal_path("return 1")
