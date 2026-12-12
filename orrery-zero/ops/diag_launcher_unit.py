@@ -99,49 +99,6 @@ def precreate(tmp):
     os.chown(tmp, pw.pw_uid, pw.pw_gid)
 
 
-# 1. bare units
-for name, kw in (("(a) bare, User=sample", dict(as_user=True)), ("(b) bare, root", dict(as_user=False)),):
-    launch, *_ = restore(name, **kw); clean(launch)
-# (c) the runner user, no User= : run this script's own sudo caller (SUDO_UID) via a unit with User=<that uid>
-if os.environ.get("SUDO_USER"):
-    launch, work, tmp = mk()
-    open(os.path.join(work, "app.csproj"), "w").write(CSPROJ)
-    for d in (launch, work, tmp):
-        os.chown(d, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
-    os.chown(os.path.join(work, "app.csproj"), int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
-    r = subprocess.run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", f"--property=User={os.environ['SUDO_USER']}",
-                        f"--property=WorkingDirectory={work}", f"--setenv=HOME={tmp}", f"--setenv=DOTNET_CLI_HOME={tmp}",
-                        *[f"--setenv={k}={v}" for k, v in ENVBASE.items()], "--", dotnet, "restore", "app.csproj", "-nologo"],
-                       capture_output=True, text=True)
-    print(f"DIAG (c) bare, runner user: exit={r.returncode} | {first_line(r)}", flush=True)
-    clean(launch)
-
-# 2. add-one groups on top of (a)
-for gname, keys in GROUPS.items():
-    launch, work, tmp = mk()
-    props = pick(all_props(work, tmp), keys)
-    if gname == "paths":  # ReadWritePaths etc. refer to this launch's own dirs
-        pass
-    shutil.rmtree(launch)
-    launch, work, tmp = mk()
-    props = pick(all_props(work, tmp), keys)
-    open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pw.pw_uid, pw.pw_gid)
-    r = unit(work, tmp, props, [dotnet, "restore", "app.csproj", "-nologo"], wrapper=(gname.startswith("rlimits")))
-    print(f"DIAG +{gname}: exit={r.returncode} | {first_line(r)}", flush=True)
-    clean(launch)
-
-# 3. the shipped unit (tmpfs /tmp), for the record
-STAT = ["/bin/sh", "-c", "echo TMPDIR=$TMPDIR; stat -c '%a %U %n' /tmp /tmp/.dotnet /tmp/.dotnet/shm /tmp/.dotnet/lockfiles 2>&1"]
-launch, work, tmp = mk()
-props = all_props(work, tmp)
-open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pw.pw_uid, pw.pw_gid)
-r = unit(work, tmp, props, STAT, wrapper=True, home="/tmp")
-print("DIAG shipped unit stat: " + " ; ".join((r.stdout + r.stderr).strip().splitlines()), flush=True)
-r = unit(work, tmp, props, [dotnet, "restore", "app.csproj", "-nologo"], wrapper=True, home="/tmp")
-print(f"DIAG shipped unit: restore exit={r.returncode} | {first_line(r)}", flush=True)
-clean(launch)
-
-
 def sh(label, cmd, limit=60):
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     out = (r.stdout + r.stderr).strip().splitlines()
@@ -158,85 +115,58 @@ def owned_dir(uid, gid, prefix="w"):
     return launch, work, tmp
 
 
-# 4. what is special about the sample uid?  identity, and permissions on the SDK
+# 4. build the named-Mutex probe once as the runner user, then run the built dll as accounts that differ by one useradd attribute
 runner = os.environ.get("SUDO_USER") or "runner"
-sh("id sample", ["id", user]); sh("passwd sample", ["getent", "passwd", user]); sh("group sample", ["getent", "group", user])
-sh("id runner", ["id", runner]); sh("passwd runner", ["getent", "passwd", runner])
-sh("ls dotnet", ["ls", "-la", dotnet, os.path.dirname(dotnet)], 30)
-sh("namei dotnet", ["namei", "-l", dotnet])
-sh("ls runtime", ["sh", "-c", f"ls -la {os.path.dirname(dotnet)}/shared/Microsoft.NETCore.App/*/ | head -15"])
-sh("not other-readable", ["sh", "-c", f"find {os.path.dirname(dotnet)} ! -perm -o+r | head -20"])
-sh("not other-executable dirs", ["sh", "-c", f"find {os.path.dirname(dotnet)} -type d ! -perm -o+x | head -20"])
-sh("not other-executable dotnet/host files", ["sh", "-c", f"find {os.path.dirname(dotnet)} -maxdepth 1 -type f ! -perm -o+x | head -10"])
+rp = pwd.getpwnam(runner)
+launch, work, tmp = owned_dir(rp.pw_uid, rp.pw_gid)
+for n, c_ in (("app.csproj", CSPROJ), ("Program.cs", MUTEX_CS)):
+    open(os.path.join(work, n), "w").write(c_); os.chown(os.path.join(work, n), rp.pw_uid, rp.pw_gid)
+BASEENV = ["env", "-i", "PATH=/usr/bin:/bin", *[f"{k}={v}" for k, v in ENVBASE.items()]]
+b_ = subprocess.run(["runuser", "-u", runner, "--", *BASEENV, f"HOME={tmp}", f"DOTNET_CLI_HOME={tmp}", "sh", "-c",
+                     f"cd {work} && {dotnet} build app.csproj -nologo -v q -nodeReuse:false -p:UseSharedCompilation=false -o {work}/out"],
+                    capture_output=True, text=True, timeout=300)
+print(f"DIAG build as runner: exit={b_.returncode} | {first_line(b_)}", flush=True)
+subprocess.run(["chmod", "-R", "a+rX", launch])
+DLL = os.path.join(work, "out", "app.dll")
 
 
-def sudo_restore(label, uname, extra_env=None):
-    pwu = pwd.getpwnam(uname)
-    launch, work, tmp = owned_dir(pwu.pw_uid, pwu.pw_gid)
-    open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pwu.pw_uid, pwu.pw_gid)
-    env = ["env", "-i", f"HOME={tmp}", f"DOTNET_CLI_HOME={tmp}", "PATH=/usr/bin:/bin", *[f"{k}={v}" for k, v in ENVBASE.items()]]
-    r = subprocess.run(["runuser", "-u", uname, "--", *env, "sh", "-c", f"cd {work} && {dotnet} restore app.csproj -nologo"],
-                       capture_output=True, text=True, timeout=300)
-    print(f"DIAG {label}: exit={r.returncode} | {first_line(r)}", flush=True)
-    clean(launch)
+def run_dll(label, uname, extra=(), show_env=False):
+    pu = pwd.getpwnam(uname)
+    d = owned_dir(pu.pw_uid, pu.pw_gid, "m")
+    env = ["env", "-i", "PATH=/usr/bin:/bin", *[f"{k}={v}" for k, v in ENVBASE.items()], f"HOME={d[2]}", f"DOTNET_CLI_HOME={d[2]}", *extra]
+    r = subprocess.run(["runuser", "-u", uname, "--", *env, dotnet, DLL], capture_output=True, text=True, timeout=120)
+    print(f"DIAG {label}: uid={pu.pw_uid} home={pu.pw_dir} shell={pu.pw_shell} -> exit={r.returncode} | {first_line(r)}", flush=True)
+    if show_env:
+        e = subprocess.run(["runuser", "-u", uname, "--", *env, "env"], capture_output=True, text=True)
+        print(f"DIAG    env[{label}]: " + " ".join(sorted(e.stdout.split())), flush=True)
+    clean(d[0])
+    return r.returncode
 
 
-# 5. no systemd at all
-sudo_restore("(5a) no systemd, runuser as sample user", user)
-sudo_restore("(5b) no systemd, runuser as runner user", runner)
+os.makedirs("/var/lib/orrery-samplehome/oq_f", mode=0o755, exist_ok=True)
+MATRIX = (("oq_base", ["-m", "-s", "/bin/bash"]),
+          ("oq_a", ["-M", "-s", "/bin/bash"]),
+          ("oq_b", ["-M", "-d", "/nonexistent", "-s", "/bin/bash"]),
+          ("oq_c", ["-m", "-s", "/usr/sbin/nologin"]),
+          ("oq_d", ["-m", "-s", "/bin/bash", "-U"]),
+          ("oq_e", ["-M", "-d", "/nonexistent", "-s", "/usr/sbin/nologin", "-U"]),
+          ("oq_f", ["-M", "-d", "/var/lib/orrery-samplehome/oq_f", "-s", "/usr/sbin/nologin", "-U"]))
+for name, flags in MATRIX:
+    if subprocess.run(["id", name], capture_output=True).returncode == 0:
+        subprocess.run(["userdel", "-r", name], capture_output=True)
+    u = subprocess.run(["useradd", *flags, name], capture_output=True, text=True)
+    if u.returncode:
+        print(f"DIAG useradd {name} {flags}: FAILED {u.stderr.strip()}", flush=True); continue
+    print(f"DIAG useradd {' '.join(flags)} {name}", flush=True)
+    run_dll(f"mutex as {name}", name)
+run_dll("mutex as the real sample user", user)
 
-# 6. a second, normal user (home dir, login shell)
+# 5. environment: the same dll as the sample user and as the normal user, with and without the login variables
 if subprocess.run(["id", "orrerynormal"], capture_output=True).returncode:
     sh("useradd normal", ["useradd", "-m", "-s", "/bin/bash", "orrerynormal"])
-sudo_restore("(6a) no systemd, normal user", "orrerynormal")
-pn = pwd.getpwnam("orrerynormal")
-launch, work, tmp = owned_dir(pn.pw_uid, pn.pw_gid)
-open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pn.pw_uid, pn.pw_gid)
-r = unit(work, tmp, [], [dotnet, "restore", "app.csproj", "-nologo"], uname="orrerynormal")
-print(f"DIAG (6b) bare unit, normal user: exit={r.returncode} | {first_line(r)}", flush=True)
-clean(launch)
-
-# 7. a named mutex alone: build as the runner user, run the built dll as the sample user
-rp = pwd.getpwnam(runner) if os.environ.get("SUDO_USER") else None
-if rp:
-    launch, work, tmp = owned_dir(rp.pw_uid, rp.pw_gid)
-    for n, c in (("app.csproj", CSPROJ), ("Program.cs", MUTEX_CS)):
-        open(os.path.join(work, n), "w").write(c); os.chown(os.path.join(work, n), rp.pw_uid, rp.pw_gid)
-    env = ["env", "-i", f"HOME={tmp}", f"DOTNET_CLI_HOME={tmp}", "PATH=/usr/bin:/bin", *[f"{k}={v}" for k, v in ENVBASE.items()]]
-    b = subprocess.run(["runuser", "-u", runner, "--", *env, "sh", "-c",
-                        f"cd {work} && {dotnet} build app.csproj -nologo -v q -nodeReuse:false -p:UseSharedCompilation=false -o {work}/out"],
-                       capture_output=True, text=True, timeout=300)
-    print(f"DIAG (7) build as runner: exit={b.returncode} | {first_line(b)}", flush=True)
-    dll = os.path.join(work, "out", "app.dll")
-    subprocess.run(["chmod", "-R", "a+rX", launch])
-    if os.path.exists(dll):
-        sdir = owned_dir(pw.pw_uid, pw.pw_gid, "m")
-        for who, argv in (("runner", ["runuser", "-u", runner, "--", *env, dotnet, dll]),
-                          ("sample, runuser", ["runuser", "-u", user, "--", "env", "-i", f"HOME={sdir[2]}", f"DOTNET_CLI_HOME={sdir[2]}",
-                                               "PATH=/usr/bin:/bin", *[f"{k}={v}" for k, v in ENVBASE.items()], dotnet, dll])):
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
-            print(f"DIAG (7) run built dll as {who}: exit={r.returncode} | {first_line(r)}", flush=True)
-        r = unit(sdir[1], sdir[2], [], [dotnet, dll], home=sdir[2])
-        print(f"DIAG (7) run built dll as sample, bare unit: exit={r.returncode} | {first_line(r)}", flush=True)
-        clean(sdir[0])
-    clean(launch)
-
-# 8. full strace of the bare sample unit, written into the unit's writable work dir
-launch, work, tmp = mk()
-open(os.path.join(work, "app.csproj"), "w").write(CSPROJ); os.chown(os.path.join(work, "app.csproj"), pw.pw_uid, pw.pw_gid)
-st = os.path.join(work, "st.txt")
-r = unit(work, tmp, [], [dotnet, "restore", "app.csproj", "-nologo"], strace=st)
-print(f"DIAG (8) strace bare sample unit: exit={r.returncode} | {first_line(r)}", flush=True)
-try:
-    lines = open(st, errors="replace").read().splitlines()
-except OSError as exc:
-    lines = []; print("DIAG   no strace output:", exc)
-print(f"DIAG   strace lines={len(lines)}")
-idx = next((i for i, ln in enumerate(lines) if re.search(r"\.pdb|Exception", ln)), None)
-if idx is None:
-    idx = next((i for i, ln in enumerate(lines) if "NuGet" in ln and "Migrations" in ln), len(lines))
-for ln in lines[max(0, idx - 80):idx + 5]:
-    print("DIAG   |", ln[:250])
-for ln in [x for x in lines if re.search(r"shm|lockfiles|NuGet-Migrations|\.dotnet|= -1 E(PERM|ACCES|NXIO|NOSYS|ROFS)", x)][-40:]:
-    print("DIAG   ~", ln[:250])
+for who in (user, "orrerynormal"):
+    run_dll(f"{who}: HOME only", who, show_env=True)
+    run_dll(f"{who}: HOME+USER+LOGNAME+SHELL", who, extra=(f"USER={who}", f"LOGNAME={who}", "SHELL=/bin/bash"), show_env=True)
+    run_dll(f"{who}: HOME+USER+LOGNAME+SHELL+TMPDIR=/tmp+XDG", who,
+            extra=(f"USER={who}", f"LOGNAME={who}", "SHELL=/bin/bash", "TMPDIR=/tmp", "XDG_RUNTIME_DIR=/tmp"))
 clean(launch)
