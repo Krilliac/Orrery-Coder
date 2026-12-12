@@ -15,6 +15,7 @@ Covers:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import secrets
 import threading
@@ -928,8 +929,38 @@ def test_mid_round_checkpoint_resume_preserves_tokens_and_weights_bitwise(
             *extra,
         )
 
+    # A real trainer run must serialize the borrowed state before its context exits.
+    checkpoint = sl.AsymmetricDiLoCoCoordinator.checkpoint_state
+    serialize = torch.save
+    active = []
+    serialized = []
+
+    @contextlib.contextmanager
+    def observe_checkpoint(self, **kwargs):
+        with checkpoint(self, **kwargs) as state:
+            active.append(state)
+            try:
+                yield state
+            finally:
+                active.pop()
+
+    def observe_save(obj, *args, **kwargs):
+        if isinstance(obj, dict) and "diloco_coordinator_state" in (obj.get("extra") or {}):
+            assert len(active) == 1
+            assert obj["extra"]["diloco_coordinator_state"] is active[0]
+            serialized.append(obj["step"])
+        return serialize(obj, *args, **kwargs)
+
     out_full = tmp_path / "full4"
-    m_full = train_lm.main(_argv(out_full, "--steps", "4"))
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sl.AsymmetricDiLoCoCoordinator, "checkpoint_state", observe_checkpoint)
+        scoped.setattr(torch, "save", observe_save)
+        m_full = train_lm.main(_argv(out_full, "--steps", "4"))
+    assert serialized == [1, 2, 3, 4]
+    assert not active
+    events = [json.loads(line) for line in (out_full / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    timings = [event["duration_s"] for event in events if event["event"] == "save"]
+    assert len(timings) == len(serialized) and all(seconds >= 0 for seconds in timings)
     st_full = load_state_file(out_full / "training_state.pt")
 
     step1 = list((out_full / "runs").glob("*/state.step000000001.pt"))

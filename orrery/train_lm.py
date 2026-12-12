@@ -6332,51 +6332,57 @@ def _main_body(
                             f"WARNING: could not mark the saved state of step {steps_completed} as milestone "
                             f"{milestone!r} ({type(ms_exc).__name__}: {ms_exc}); saving the state again."
                         )
+                safe_print(f"  Saving training state at step {steps_completed} ({reason})...")
+                save_started = time.perf_counter()
                 try:
-                    info = rotator.save(
-                        step=steps_completed,
-                        milestone=milestone,
-                        model=model,
-                        optimizer=optimizer,
-                        tokens_seen=tokens_seen,
-                        loader=shard_loader,
-                        tokenizer_dir=tok_dir,
-                        manifest_path=manifest_path,
-                        rng_state=rng_state,
-                        extra={
-                            "non_pad_tokens": non_pad_tokens,
-                            "base_lrs": base_lrs,
-                            "history": history,
-                            "preset": args.preset,
-                            "optimizer": args.optimizer,
-                            "engram_mode": engram_mode,
-                            "run_config": run_config,
-                            "document_start": cfg.document_start,
-                            "save_reason": reason,
-                            "ns_bucket_bytes": ns_cap["bytes"],
-                            "nonfinite_skipped_total": nonfinite_skipped_total,
-                            **({"resume_global_tokens": resume_gt_record} if resume_gt_record is not None else {}),
-                            **({"resume_rewarmup": rewarm_record} if rewarm_record is not None else {}),
-                            **({"snoo_state": snoo.state_dict()} if snoo is not None else {}),
-                            **(
-                                {
-                                    "diloco_coordinator_state": diloco_coord.state_dict(
-                                        include_round_anchor=(diloco_round_steps > 0)
-                                    ),
-                                    "diloco_round_tokens": int(diloco_round_tokens),
-                                    "diloco_round_steps": int(diloco_round_steps),
-                                    "diloco_pre_decay_saved": bool(diloco_pre_decay_saved),
-                                }
-                                if diloco_coord is not None
-                                else {}
-                            ),
-                            **(
-                                {"diloco_worker_state": diloco_worker.state_dict()}
-                                if diloco_worker is not None
-                                else {}
-                            ),
-                        },
+                    checkpoint_context = (
+                        diloco_coord.checkpoint_state(include_round_anchor=(diloco_round_steps > 0))
+                        if diloco_coord is not None
+                        else contextlib.nullcontext(None)
                     )
+                    with checkpoint_context as coordinator_state:
+                        info = rotator.save(
+                            step=steps_completed,
+                            milestone=milestone,
+                            model=model,
+                            optimizer=optimizer,
+                            tokens_seen=tokens_seen,
+                            loader=shard_loader,
+                            tokenizer_dir=tok_dir,
+                            manifest_path=manifest_path,
+                            rng_state=rng_state,
+                            extra={
+                                "non_pad_tokens": non_pad_tokens,
+                                "base_lrs": base_lrs,
+                                "history": history,
+                                "preset": args.preset,
+                                "optimizer": args.optimizer,
+                                "engram_mode": engram_mode,
+                                "run_config": run_config,
+                                "document_start": cfg.document_start,
+                                "save_reason": reason,
+                                "ns_bucket_bytes": ns_cap["bytes"],
+                                "nonfinite_skipped_total": nonfinite_skipped_total,
+                                **({"resume_global_tokens": resume_gt_record} if resume_gt_record is not None else {}),
+                                **({"resume_rewarmup": rewarm_record} if rewarm_record is not None else {}),
+                                **({"snoo_state": snoo.state_dict()} if snoo is not None else {}),
+                                **(
+                                    {
+                                        "diloco_coordinator_state": coordinator_state,
+                                        "diloco_round_tokens": int(diloco_round_tokens),
+                                        "diloco_round_steps": int(diloco_round_steps),
+                                        "diloco_pre_decay_saved": bool(diloco_pre_decay_saved),
+                                    }
+                                    if diloco_coord is not None
+                                    else {}
+                                ),
+                                **(
+                                    {"diloco_worker_state": diloco_worker.state_dict()}
+                                    if diloco_worker is not None
+                                    else {}
+                                ),
+                            },
+                        )
                 except OSError as save_exc:
                     save_failures["consecutive"] += 1
                     if not tolerate_errors or save_failures["consecutive"] > MAX_TOLERATED_SAVE_FAILURES:
@@ -6414,6 +6420,7 @@ def _main_body(
                     reason=reason,
                     milestone=milestone,
                     path=info["path"],
+                    duration_s=time.perf_counter() - save_started,
                     **save_fields,
                 )
             finally:
