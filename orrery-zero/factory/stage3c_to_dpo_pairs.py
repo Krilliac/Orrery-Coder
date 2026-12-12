@@ -49,7 +49,7 @@ from orrery.update_aware_consolidation import (  # noqa: E402
     UnparseablePatch,
     _is_protected_path,
     _norm_path,
-    extract_diff_paths,
+    _patch_entries,
     validate_episode,
 )
 
@@ -138,18 +138,24 @@ def _tamper_evidence(ep: FailureRepairEpisode) -> bool:
     """
     pinned = _safe_map(ep.task_test_files)
     after = _safe_map(ep.verification.test_files_after)
-    if pinned and after:
-        for path, sha in pinned.items():
-            if path not in after or after[path] != sha:
+    # Folded keys: `./` and `\\` are already normalised by `_norm_path`; case differences must not matter.
+    pinned_f = {p.casefold(): sha for p, sha in pinned.items()} if pinned else {}
+    after_f = {p.casefold(): sha for p, sha in after.items()} if after else {}
+    # (a) only when the record is about the pinned files: every recorded key is a pinned key. A record that
+    # lists unrelated files (or only case-shifted spellings that still match) is not evidence of tampering.
+    if pinned_f and after_f and set(after_f) <= set(pinned_f):
+        for path, sha in pinned_f.items():
+            if path not in after_f or after_f[path] != sha:
                 return True
+    # (b) the parsed diff touches a pinned or protected path (every prefix candidate, like 3C's own check)
     try:
-        touched = extract_diff_paths(ep.repaired_attempt)
+        entries = _patch_entries(ep.repaired_attempt)
     except (UnparseablePatch, PathRejected):
-        touched = None
-    if touched and pinned is not None:
-        pinned_folded = {p.casefold() for p in pinned}
-        if any(t.casefold() in pinned_folded or _is_protected_path(t) for t in touched):
-            return True
+        entries = None
+    if entries and pinned is not None:
+        for cands in entries:
+            if any(c.casefold() in pinned_f or _is_protected_path(c) for c in cands):
+                return True
     return False
 
 

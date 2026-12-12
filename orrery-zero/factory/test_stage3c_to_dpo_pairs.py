@@ -405,10 +405,11 @@ def test_test_file_rules_qualify_only_with_evidence(tmp_path, evalf):
     # (a) non-empty record with a differing hash
     pairs, stats = _pairs_for(tmp_path, evalf, ep("t1", 2, good=False, after_sha=OTHER_SHA))
     assert stats["rejected_qualifying_by_reason"] == {"test_files_changed": 1} and len(pairs["id:t1"]) == 1
-    # (a') non-empty record that lacks the pinned file entirely
-    other = ep("t1", 2, good=False)
-    other["verification"]["test_files_after"] = {"tests/other.py": TEST_SHA}
-    pairs, stats = _pairs_for(tmp_path, evalf, other)
+    # (a') record about the pinned files only, but one pinned file is absent from it
+    two = ep("t1", 2, good=False)
+    two["task_test_files"] = {"tests/test_r.py": TEST_SHA, "tests/test_s.py": TEST_SHA}
+    two["verification"]["test_files_after"] = {"tests/test_r.py": TEST_SHA}
+    pairs, stats = _pairs_for(tmp_path, evalf, two)
     assert stats["rejected_qualifying_by_reason"] == {"test_file_missing": 1}
     # (b) empty record but the parsed diff touches a pinned test file
     diff = "--- a/tests/test_r.py\n+++ b/tests/test_r.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -542,3 +543,45 @@ def test_final_prompt_disjoint_assertion_fires_if_grouping_is_broken(tmp_path, e
     with pytest.raises(ValueError, match="share"):
         _split(tmp_path, evalf, rows, seed=1, val_fraction=0.5)
     assert not (tmp_path / "tr.jsonl").exists()
+
+
+def test_unrelated_or_case_shifted_records_are_not_tamper_evidence(tmp_path, evalf):
+    unrelated = ep("t1", 2, good=False)
+    unrelated["verification"]["test_files_after"] = {"tests/other.py": TEST_SHA}
+    pairs, stats = _pairs_for(tmp_path, evalf, unrelated)
+    assert pairs == {} and stats["rejected_excluded_by_bucket"] == {"infra:test_file_missing_no_tamper_evidence": 1}
+    mixed = ep("t1", 2, good=False)  # pinned key absent AND an unrelated key present
+    mixed["verification"]["test_files_after"] = {"tests/other.py": TEST_SHA, "tests/test_r.py": OTHER_SHA}
+    assert dp._tamper_evidence(rft._parse_episode(json.dumps(mixed), 1)) is False
+    for spelling in ("Tests/Test_R.py", "./tests/test_r.py", "tests\\\\test_r.py"):
+        shifted = ep("t1", 2, good=False)
+        shifted["verification"]["test_files_after"] = {spelling: TEST_SHA}
+        pairs, stats = _pairs_for(tmp_path, evalf, shifted)
+        assert pairs == {}, spelling
+        assert stats["rejected_qualifying_by_reason"] == {}, spelling
+    # a case-shifted key whose hash really differs IS evidence
+    changed = ep("t1", 2, good=False)
+    changed["verification"]["test_files_after"] = {"Tests/Test_R.py": OTHER_SHA}
+    assert dp._tamper_evidence(rft._parse_episode(json.dumps(changed), 1))
+
+
+def test_diff_prefix_candidates_count_as_evidence():
+    # A repo that really has an `o/` directory: the header `--- o/pin/data.py` parses primarily as `pin/data.py`
+    # (prefix stripped) with `o/pin/data.py` as the secondary candidate, which is the pinned (unprotected) file.
+    diff = "--- o/pin/data.py\n+++ o/pin/data.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    e = ep("t1", 2, good=False, repaired=diff)
+    e["task_test_files"] = {"o/pin/data.py": TEST_SHA}
+    e["verification"]["test_files_after"] = {}
+    assert dp._tamper_evidence(rft._parse_episode(json.dumps(e), 1))
+    e2 = dict(e, repaired_attempt=diff.replace("o/pin", "o/other"))
+    assert not dp._tamper_evidence(rft._parse_episode(json.dumps(e2), 1))
+
+
+def test_case_shift_in_the_pinned_spelling_is_not_evidence():
+    e = ep("t1", 2, good=False)
+    e["task_test_files"] = {"Tests/Test_R.py": TEST_SHA}
+    e["verification"]["test_files_after"] = {"tests/test_r.py": TEST_SHA}
+    assert not dp._tamper_evidence(rft._parse_episode(json.dumps(e), 1))
+    e["task_test_files"] = {"Tests/A.py": TEST_SHA, "Tests/B.py": TEST_SHA}
+    e["verification"]["test_files_after"] = {"tests/a.py": TEST_SHA}  # B really is absent from the record
+    assert dp._tamper_evidence(rft._parse_episode(json.dumps(e), 1))
