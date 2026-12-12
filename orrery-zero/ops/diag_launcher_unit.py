@@ -11,7 +11,12 @@ LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gcp", "orre
 spec = importlib.util.spec_from_file_location("launcher", LAUNCHER); L = importlib.util.module_from_spec(spec); spec.loader.exec_module(L)
 user, dotnet, root = sys.argv[1], sys.argv[2], sys.argv[3]
 pw = pwd.getpwnam(user)
-CSPROJ = '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>'
+# RAW_CSPROJ has no offline restore settings (print-only variant below: on the Ubuntu SDK its NuGet audit reaches for nuget.org).
+# The bisection cases use CSPROJ, restored offline exactly as executors._CSPROJ is, so they test only the mutex/home question.
+RAW_CSPROJ = '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>'
+CSPROJ = ('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>'
+          '<NuGetAudit>false</NuGetAudit><RestoreSources>$(MSBuildThisFileDirectory)nuget-empty</RestoreSources>'
+          '<RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources></PropertyGroup></Project>')
 MUTEX_CS = 'class P { static void Main() { var m = new System.Threading.Mutex(false, "orrery-probe-mutex"); m.WaitOne(); m.ReleaseMutex(); System.Console.WriteLine("MUTEX_OK"); } }\n'
 BASE = {"DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1", "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
         "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false", "DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent": "0",
@@ -28,6 +33,7 @@ def case(label, extra):
     work = os.path.join(launch, "work"); os.mkdir(work, 0o700); os.chown(work, pw.pw_uid, pw.pw_gid)
     for n, c in (("app.csproj", CSPROJ), ("Program.cs", MUTEX_CS)):
         open(os.path.join(work, n), "w").write(c); os.chown(os.path.join(work, n), pw.pw_uid, pw.pw_gid)
+    os.mkdir(os.path.join(work, "nuget-empty"), 0o755); os.chown(os.path.join(work, "nuget-empty"), pw.pw_uid, pw.pw_gid)
     props = L.fixed_properties(types.SimpleNamespace(sample_user=user, cpu_quota="100%", inaccessible=[]), work, 120)
     env = {**BASE, **extra}
     ok = True
@@ -67,7 +73,9 @@ for cmd in (["sh", "-c", f"ls -la {dn_dir}/packs {dn_dir}/library-packs {dn_dir}
 EMPTY_FEED = os.path.join(root, "emptyfeed"); os.makedirs(EMPTY_FEED, exist_ok=True); os.chmod(EMPTY_FEED, 0o755)
 CSPROJ_FULL = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "eval", "multilang", "executors.py"), encoding="utf-8").read()
 m = re.search(r'_CSPROJ = """(.*?)"""', CSPROJ_FULL, re.S)
-TEMPLATE_CSPROJ = m.group(1).format(tfm="net8.0") if m else CSPROJ
+if not m:  # never fall back to the diag's own csproj: the shipped-template check must test the shipped template
+    sys.exit("DIAG: could not find _CSPROJ in executors.py")
+TEMPLATE_CSPROJ = m.group(1).format(tfm="net8.0")
 
 
 def restore_variant(label, extra_args, csproj=None, show=False):
@@ -97,7 +105,7 @@ print("DIAG shipped template restore in the unit:", "PASS" if TEMPLATE_OK else "
 if not TEMPLATE_OK:
     EXIT = 1
 restore_variant("template csproj, -v:detailed", ["-v:detailed"], show=True)
-restore_variant("tiny csproj, -v:detailed", ["-v:detailed"], csproj=CSPROJ, show=True)
+restore_variant("tiny csproj without offline settings, -v:detailed", ["-v:detailed"], csproj=RAW_CSPROJ, show=True)
 restore_variant("--source emptyfeed", ["--source", EMPTY_FEED])
 restore_variant("--source emptyfeed + RestoreIgnoreFailedSources", ["--source", EMPTY_FEED, "-p:RestoreIgnoreFailedSources=true"])
 restore_variant("NuGetAudit=false", ["-p:NuGetAudit=false"])
