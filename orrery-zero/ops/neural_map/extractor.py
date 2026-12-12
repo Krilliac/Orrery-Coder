@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import math
 import os
@@ -150,25 +151,29 @@ class CheckpointReader:
         return gate, up, down
 
 
-def load_metrics_index(run_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def load_metrics_index(run_dir: Path, first_save: dict[int, str] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read DiLoCo sync and eval series from metrics.jsonl to map step -> global tokens & eval."""
     syncs: list[dict[str, Any]] = []
     evals: list[dict[str, Any]] = []
     mpath = run_dir / "metrics.jsonl"
     if not mpath.is_file():
         return syncs, evals
-    for line in mpath.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
-        ev = rec.get("event")
-        if ev == "diloco_sync" and rec.get("global_tokens_seen"):
-            syncs.append(rec)
-        elif ev == "eval" and rec.get("val_loss") is not None:
-            evals.append(rec)
-    syncs.sort(key=lambda r: int(r.get("step") or 0))
-    evals.sort(key=lambda r: int(r.get("step") or 0))
+    with mpath.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            ev = rec.get("event")
+            if ev == "diloco_sync":
+                syncs.append(rec)
+            elif ev == "eval":
+                evals.append(rec)
+            elif ev == "save" and first_save is not None:
+                if type(rec.get("step")) is int and isinstance(rec.get("run_id"), str) and rec["run_id"]:
+                    first_save.setdefault(rec["step"], rec["run_id"])
     return syncs, evals
 
 
@@ -176,40 +181,58 @@ def lookup_step_telemetry(
     step: int | None,
     syncs: list[dict[str, Any]],
     evals: list[dict[str, Any]],
+    *,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
+    """Use only recorded, preceding measurements from the checkpoint's own run.
+
+    This pure CPU helper borrows its input records and returns a new small dictionary. It reads no
+    model state. An unidentified series is usable only when it is unambiguous. A prior sync supplies
+    committed tokens, without extrapolating the checkpoint's unsynced optimizer steps.
+    """
     out: dict[str, Any] = {"global_tokens": None, "val_loss": None, "val_bpb": None, "diloco_version": None}
-    if step is None:
+    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
         return out
-    best_sync = None
-    for s in syncs:
-        if int(s.get("step") or 0) <= step + 50:
-            best_sync = s
-        else:
-            break
+    ids = {r.get("run_id") for r in (*syncs, *evals) if r.get("run_id")}
+    if run_id is None and len(ids) > 1:
+        return out
+    selected_id = run_id if run_id is not None else next(iter(ids), None)
+
+    def latest(rows: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
+        best = None
+        best_step = -1
+        for row in rows:
+            measured_step = row.get("step")
+            value = row.get(key)
+            if row.get("run_id") != selected_id:
+                continue
+            if (not isinstance(measured_step, int) or isinstance(measured_step, bool)
+                    or not 0 <= measured_step <= step or isinstance(value, bool)):
+                continue
+            if key == "global_tokens_seen":
+                valid = isinstance(value, int) and value >= 0
+            else:
+                valid = isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+            if valid and measured_step >= best_step:
+                best, best_step = row, measured_step
+        return best
+
+    best_sync = latest(syncs, "global_tokens_seen")
     if best_sync is not None:
-        st_s = int(best_sync.get("step") or 0)
-        gtok = int(best_sync.get("global_tokens_seen") or 0)
-        # Extrapolate tiny gap (<50 steps) with main batch 131,072 tok/step
-        if step > st_s and (step - st_s) < 60:
-            gtok += (step - st_s) * 131072
-        out["global_tokens"] = gtok
+        out["global_tokens"] = best_sync["global_tokens_seen"]
         out["diloco_version"] = best_sync.get("version")
-    best_eval = None
-    for e in evals:
-        if int(e.get("step") or 0) <= step + 10:
-            best_eval = e
-        else:
-            break
+    best_eval = latest(evals, "val_loss")
     if best_eval is not None:
         out["val_loss"] = round(float(best_eval["val_loss"]), 4)
-        if best_eval.get("val_bpb") is not None:
-            out["val_bpb"] = round(float(best_eval["val_bpb"]), 4)
+        bpb = best_eval.get("val_bpb")
+        if isinstance(bpb, (int, float)) and not isinstance(bpb, bool) and math.isfinite(bpb) and bpb >= 0:
+            out["val_bpb"] = round(float(bpb), 4)
     return out
 
 
-def format_snapshot_label(global_tokens: int, step: int | None, *, kind: str | None = None) -> str:
+def format_snapshot_label(global_tokens: int | None, step: int | None, *, kind: str | None = None) -> str:
     """Uniform 3-decimal token label + step number whenever available (e.g. `1.046B (s6196)` or `2.512B · HF (s12710)`)."""
-    tok_s = f"{float(global_tokens) / 1e9:.3f}B"
+    tok_s = f"{float(global_tokens) / 1e9:.3f}B" if global_tokens is not None else "tokens unknown"
     if kind == "hf_cloud":
         tok_s = f"{tok_s} · HF"
     return f"{tok_s} (s{int(step)})" if step is not None else tok_s
@@ -417,10 +440,10 @@ def _annotate_gap_metrics(
     """Attach exact token-gap and rate-normalized plasticity (`%/100M tok`) metadata."""
     gs = cur_json.setdefault("global_stats", {})
     base_tok = delta_baseline_tokens if delta_baseline_tokens is not None else (
-        int(prev_json.get("global_tokens") or 0) if prev_json is not None else None
+        prev_json.get("global_tokens") if prev_json is not None else None
     )
-    cur_tok = int(cur_json.get("global_tokens") or 0)
-    gap = (cur_tok - base_tok) if (base_tok is not None and cur_tok > base_tok) else 0
+    cur_tok = cur_json.get("global_tokens")
+    gap = (cur_tok - base_tok) if (cur_tok is not None and base_tok is not None and cur_tok > base_tok) else 0
     cur_json["delta_baseline_id"] = delta_baseline_id or (prev_json.get("id") if prev_json else None)
     cur_json["delta_baseline_label"] = delta_baseline_label or (prev_json.get("label") if prev_json else None)
     cur_json["delta_tokens"] = int(gap)
@@ -429,9 +452,18 @@ def _annotate_gap_metrics(
     gs["neuron_delta_per_100m"] = round(nd_mean / (gap / 1e8), 4) if gap > 0 else 0.0
 
 
+def _matches_saved_run(cached: dict[str, Any], src: dict[str, Any]) -> bool:
+    if cached.get("step") != src.get("step"):
+        return False
+    if cached.get("run_id") is not None:
+        return cached["run_id"] == src.get("run_id")
+    return bool(src.get("timestamp_utc")) and cached.get("timestamp_utc") == src["timestamp_utc"]
+
+
 def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
     """Discover all valid export safetensors + live hourly .pt checkpoints, sorted by tokens."""
-    syncs, evals = load_metrics_index(run_dir)
+    first_save: dict[int, str] = {}
+    syncs, evals = load_metrics_index(run_dir, first_save)
     found: list[dict[str, Any]] = []
 
     exports_dir = run_dir / "exports"
@@ -479,7 +511,8 @@ def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
     runs_dir = run_dir / "runs"
     if runs_dir.is_dir():
         now = time.time()
-        for pt in sorted(runs_dir.rglob("state.step*.pt"), key=lambda p: p.stat().st_mtime):
+        checkpoints = sorted(runs_dir.rglob("state.step*.pt"), key=lambda p: p.stat().st_mtime)
+        for pt in checkpoints:
             st = pt.stat()
             # Skip tiny/incomplete or actively-being-written files (<15s old)
             if st.st_size < 1_000_000_000 or (now - st.st_mtime) < 15.0:
@@ -489,18 +522,24 @@ def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
             if step is None:
                 continue
             # Avoid duplicating a step already represented by an export
-            if any(x["step"] == step for x in found):
+            if any(x["step"] == step and x["kind"] == "export" for x in found):
                 continue
-            tel = lookup_step_telemetry(step, syncs, evals)
-            gtok = tel["global_tokens"] or (step * 170000)
+            tel = lookup_step_telemetry(step, syncs, evals, run_id=pt.parent.name)
+            gtok = tel["global_tokens"]
+            # Keep the original ID for the first save. A resumed run can repeat a step
+            # after the original file rotates out while its cached geometry still exists.
+            snap_id = f"pt_step_{step:07d}"
+            if first_save.setdefault(step, pt.parent.name) != pt.parent.name:
+                snap_id += "_" + hashlib.sha256(pt.parent.name.encode()).hexdigest()[:16]
             found.append({
-                "id": f"pt_step_{step:07d}",
-                "label": format_snapshot_label(int(gtok), step),
+                "id": snap_id,
+                "label": format_snapshot_label(gtok, step),
                 "tag": f"step-{step}",
                 "kind": "live_pt",
+                "run_id": pt.parent.name,
                 "path": pt,
                 "step": step,
-                "global_tokens": int(gtok),
+                "global_tokens": gtok,
                 "val_loss": tel["val_loss"],
                 "val_bpb": tel["val_bpb"],
                 "diloco_version": tel["diloco_version"],
@@ -544,7 +583,7 @@ def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
                 "identity": snapshot_identity(meta),
             })
 
-    found.sort(key=lambda r: (r["global_tokens"], r["step"] or 0, r["mtime"]))
+    found.sort(key=lambda r: (r["global_tokens"] if r["global_tokens"] is not None else -1, r["step"] or 0, r["mtime"]))
     return found
 
 
@@ -924,6 +963,7 @@ def extract_snapshot(
     meta_json = {
         "schema": "orrery-neural-map-v1",
         "id": src["id"],
+        **({"run_id": src["run_id"]} if src.get("run_id") else {}),
         "label": src["label"],
         "tag": src["tag"],
         "kind": src["kind"],
@@ -1009,12 +1049,12 @@ def sync_all(
                 kind = doc.get("kind") or "archived_pt"
                 archived_by_id[sid] = {
                     "id": sid,
-                    "label": format_snapshot_label(int(doc.get("global_tokens") or 0), doc.get("step"), kind=kind),
+                    "label": format_snapshot_label(doc.get("global_tokens"), doc.get("step"), kind=kind),
                     "tag": doc.get("tag") or sid,
                     "kind": kind,
                     "path": None,
                     "step": doc.get("step"),
-                    "global_tokens": int(doc.get("global_tokens") or 0),
+                    "global_tokens": doc.get("global_tokens"),
                     "val_loss": doc.get("val_loss"),
                     "val_bpb": doc.get("val_bpb"),
                     "timestamp_utc": doc.get("timestamp_utc") or "",
@@ -1024,7 +1064,7 @@ def sync_all(
             continue
 
     all_items = list(live_sources) + list(archived_by_id.values())
-    all_items.sort(key=lambda r: (r["global_tokens"], r["step"] or 0, r.get("mtime") or 0))
+    all_items.sort(key=lambda r: (r["global_tokens"] if r["global_tokens"] is not None else -1, r["step"] or 0, r.get("mtime") or 0))
     if not all_items:
         return {"snapshots": [], "error": "no checkpoints found"}
 
@@ -1049,6 +1089,12 @@ def sync_all(
         has_live_file = src.get("path") is not None and Path(src["path"]).is_file()
         need = (force and has_live_file) or (not jpath.is_file()) or (not bpath.is_file())
 
+        cached = None
+        if not need and has_live_file and src.get("kind") == "live_pt" and src.get("run_id"):
+            cached = json.loads(jpath.read_text(encoding="utf-8"))
+            # Legacy snapshots had no run id. Only upgrade them in place when the
+            # original step and recorded checkpoint timestamp still match.
+            need = not _matches_saved_run(cached, src)
         if need and has_live_file:
             print(f"[neural-map] Extracting {src['id']} ({src['label']}) from {src['path'].name}...", flush=True)
             tables: list[np.ndarray] = []
@@ -1072,14 +1118,20 @@ def sync_all(
                 flush=True,
             )
         else:
-            cur_json = json.loads(jpath.read_text(encoding="utf-8"))
+            cur_json = cached or json.loads(jpath.read_text(encoding="utf-8"))
             cur_table = load_edge_table(snap_dir, cur_json)  # None for a snapshot extracted before the table existed
-        on_disk = json.dumps([cur_json.get("label"), cur_json.get("circuits"), cur_json.get("global_stats")], sort_keys=True)
+        on_disk = json.dumps([cur_json.get("label"), cur_json.get("circuits"), cur_json.get("global_stats"),
+                              cur_json.get("global_tokens"), cur_json.get("val_loss"), cur_json.get("val_bpb"),
+                              cur_json.get("diloco_version"), cur_json.get("run_id")], sort_keys=True)
+        if has_live_file and src.get("kind") == "live_pt":
+            # Historical measurements can be corrected without re-reading the checkpoint weights.
+            for key in ("global_tokens", "val_loss", "val_bpb", "diloco_version", "run_id"):
+                cur_json[key] = src.get(key)
 
         # Normalize label, recompute exact circuit deltas against visible preceding snapshot,
         # and annotate exact weight-delta baseline & token-rate normalized plasticity.
         norm_label = format_snapshot_label(
-            int(cur_json.get("global_tokens") or 0),
+            cur_json.get("global_tokens"),
             cur_json.get("step"),
             kind=cur_json.get("kind"),
         )
@@ -1096,12 +1148,14 @@ def sync_all(
             cur_json,
             prev_json,
             delta_baseline_id=base_doc.get("id") if base_doc else None,
-            delta_baseline_tokens=int(base_doc.get("global_tokens") or 0) if base_doc else None,
+            delta_baseline_tokens=base_doc.get("global_tokens") if base_doc else None,
             delta_baseline_label=base_doc.get("label") if base_doc else None,
         )
         cur_json["timeline_prev_id"] = prev_json.get("id") if prev_json else None
         # Rewrite the snapshot only when its label, circuit deltas or aggregates actually changed.
-        if on_disk != json.dumps([cur_json.get("label"), cur_json.get("circuits"), cur_json.get("global_stats")], sort_keys=True):
+        if on_disk != json.dumps([cur_json.get("label"), cur_json.get("circuits"), cur_json.get("global_stats"),
+                                  cur_json.get("global_tokens"), cur_json.get("val_loss"), cur_json.get("val_bpb"),
+                                  cur_json.get("diloco_version"), cur_json.get("run_id")], sort_keys=True):
             tmp_j = jpath.with_suffix(".json.tmp")
             tmp_j.write_text(json.dumps(cur_json, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp_j, jpath)

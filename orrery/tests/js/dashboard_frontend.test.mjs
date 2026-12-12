@@ -904,3 +904,18 @@ test("node1SyncEvidence counts Node1 tokens in the last sync rows and invents no
   assert.match(t.node1EvidenceText(t.node1SyncEvidence([row(8, 3, "2026-12-07T12:00:00Z"), row(9, 3, "2026-12-07T12:10:00Z")], T0)),
     /in 2 of the last 2 DiLoCo syncs \(latest v9, 71\.8h ago\)\.$/);
 });
+
+
+test("a restart without a sync clears token readouts until a real count arrives", () => {
+  const { t, el } = load();
+  const live = key => el("modelRecipe").querySelector('[data-live="' + key + '"]').textContent;
+  t.applyStatus({ metrics: { global_tokens_est: 2500000000, progress_pct: 16.67 } });
+  assert.equal(el("progTokens").textContent, "2.500B");
+  t.applyStatus({ metrics: { global_tokens_est: null, global_tokens_committed: null, progress_pct: null } });
+  assert.equal(el("progTokens").textContent, "—");
+  assert.equal(el("progPct").textContent, "—");
+  assert.equal(live("tokens"), "—");
+  assert.equal(live("tokPerParam"), "—");
+  t.applyStatus({ metrics: { global_tokens_est: 0, progress_pct: 0 } });
+  assert.equal(el("progTokens").textContent, "0");
+});
