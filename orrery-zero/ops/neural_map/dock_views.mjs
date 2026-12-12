@@ -258,6 +258,14 @@ export function installModes(closeDialogs) {
     b.setAttribute('aria-controls',id);
     b.setAttribute('aria-expanded','false');
     b.addEventListener('click', () => openDock(document.body.dataset.openDock === id ? '' : id));
+    // In the single-dock layout, both close controls return to the same chooser.
+    const dock = document.getElementById(id);
+    dock.querySelector('.dock-head button[aria-label="Collapse panel"]').addEventListener('click', () => {
+      if (!compact.matches) return;
+      dock.classList.remove('dock-collapsed');
+      openDock('');
+      b.focus({preventScroll:true});
+    });
     chooser.append(b);
   }
   document.getElementById('topbar').after(chooser);

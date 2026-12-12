@@ -130,6 +130,12 @@
 #topbar.fit-brief .nc-logo { width: 29px; height: 29px; }
 #topbar .more-menu { border-radius: 7px; background: #0c1628; }
 #topbar .more-menu .btn { border-radius: 4px; font-size: 12px; }
+#topbar:not(.fit-more) .more-menu { gap: 7px; background: transparent; }
+#topbar:not(.fit-more) .more-menu .btn {
+  height: 34px; padding: 0 10px; border-radius: 6px; background: transparent;
+  color: #deebfa; font: 500 13px var(--sans); border-color: #2b3a51;
+}
+#topbar:not(.fit-more) .more-menu .btn:hover { background: #12243a; border-color: #506985; color: #c5f9f0; }
 #left-dock.glass, #right-dock.glass, #arch-overlay, #brain-overlay, body #ov-panel, body #pm-panel { top: 78px; }
 #left-dock.glass, #right-dock.glass, #timeline-bar.glass, #arch-overlay, #brain-overlay, body #ov-panel, body #pm-panel {
   border-radius: 9px; border-color: #26364d; box-shadow: 0 5px 24px #0002;
