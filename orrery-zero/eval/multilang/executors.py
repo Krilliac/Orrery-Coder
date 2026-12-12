@@ -231,8 +231,9 @@ def run_process(argv: list, *, cwd: str, env: dict, timeout: float, tail: int = 
 
     POSIX descendants that leave the group escape its cleanup.
 
-    ``managed_runtime`` (dotnet, pwsh) raises the POSIX address-space cap: CoreCLR reserves far more virtual memory than
-    2 GiB at start-up and dies before running anything otherwise.  Real memory stays bounded by ``_dotnet_env``.
+    ``managed_runtime`` (dotnet, pwsh) raises the POSIX RLIMIT_AS cap from 2 GiB to MANAGED_RUNTIME_MEMORY_BYTES (CoreCLR
+    reserves more virtual memory than 2 GiB at start-up) and sets RLIMIT_DATA to 2 GiB, so real per-process memory (and
+    that of children, which inherit rlimits) stays bounded; it is not an aggregate cap.  No filesystem or network isolation.
     """
     t0 = time.monotonic()
     limits = {"memory_bytes": MANAGED_RUNTIME_MEMORY_BYTES} if managed_runtime else {}
@@ -493,13 +494,20 @@ _CSPROJ = """<Project Sdk="Microsoft.NET.Sdk">
 """
 
 
-# CoreCLR's default GC reserves a 256 GiB virtual range at start-up; under the RLIMIT_AS cap that is refused
+# CoreCLR's default GC reserves a 256 GiB virtual range at start-up; under the POSIX RLIMIT_AS cap that is refused
 # ("GC heap initialization failed with error 0x8007000E") and every dotnet / pwsh process dies before running a line.
-# A hard heap limit shrinks the reservation to a few times the limit and also bounds real memory; concurrent GC is
-# off so no background GC thread is created.  Values are hex, as the DOTNET_ GC settings require.
-_MANAGED_GC_ENV = {"DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent": "0", "DOTNET_GCgen0size": "0x1000000"}
+# A hard heap limit of 1 GiB shrinks the reservation to a few times the limit and bounds the GC heap; concurrent GC is
+# off so no background GC thread is created.  The values are hex, as the DOTNET_ GC settings require.  The variables are
+# not POSIX-specific: they also apply to dotnet / pwsh on Windows, where the 2 GiB job limit is the memory bound.
+# (DOTNET_GCgen0size was dropped: it is not a documented .NET 8 setting and is ignored by the regions GC.)
+# Real memory per process is bounded by RLIMIT_DATA (2 GiB, set next to the raised RLIMIT_AS in
+# process_containment.MANAGED_RUNTIME_MEMORY_BYTES), not by this heap limit; the heap limit can be raised by managed code.
+_MANAGED_GC_ENV = {"DOTNET_GCHeapHardLimit": "0x40000000", "DOTNET_gcConcurrent": "0"}
 
-# Start-up crashes of the .NET runtime / PowerShell host itself: the sample never ran, so these are harness faults.
+# Text a dotnet / pwsh start-up crash writes to stderr.  The sample's own stderr can contain the same text, so a match is
+# only a TRIGGER: it never decides the outcome.  The decision is a probe of the same runtime running harness-written code
+# (``_runtime_probe``); only when the probe fails too is the sample's result an infrastructure error.  stdout is never
+# scanned.
 _RUNTIME_BOOTSTRAP_MARKERS = (
     "GC heap initialization failed", "Failed to create CoreCLR", "Failed to load the dll from",
     "Microsoft.PowerShell.UnmanagedPSEntry.Start", "Microsoft.PowerShell.ManagedPSEntry.Main",
@@ -507,18 +515,76 @@ _RUNTIME_BOOTSTRAP_MARKERS = (
 )
 
 
-def _runtime_bootstrap_failure(res: ExecResult) -> bool:
+def _runtime_crash_trigger(res: ExecResult) -> bool:
     if res.status not in (STATUS_FAIL, STATUS_COMPILE_ERROR) or res.passed:
         return False
     err = res.stderr_tail or ""
     return any(m in err for m in _RUNTIME_BOOTSTRAP_MARKERS) or err.strip() == "Out of memory."
 
 
-def _as_infra_if_runtime_crash(res: ExecResult, runtime: str) -> ExecResult:
-    """A dotnet / pwsh start-up crash is an infrastructure error, never a model failure or a "missing toolchain"."""
-    if not _runtime_bootstrap_failure(res):
+_PROBE_LOCK = threading.Lock()
+_PROBE_CACHE: dict = {}
+_PROBE_HELLO_CS = 'class P { static void Main() { System.Console.WriteLine("probe-ok"); } }\n'
+
+
+def _probe_cs(tc: Toolchain, tail: int) -> tuple:
+    """Build and run a harness-written hello-world app with the same runtime, limits and environment as a sample."""
+    template, err = ensure_cs_template()
+    if template is None:
+        return False, err or "dotnet template unavailable"
+    work = tempfile.mkdtemp(prefix="orrery-probe-cs-")
+    try:
+        shutil.copy2(template / "app.csproj", Path(work, "app.csproj"))
+        shutil.copytree(template / "obj", Path(work, "obj"))
+        _write(Path(work, "Directory.Build.props"), _EMPTY_PROJECT)
+        _write(Path(work, "Directory.Build.targets"), _EMPTY_PROJECT)
+        _write(Path(work, "Program.cs"), _PROBE_HELLO_CS)
+        env, dn = _dotnet_env(work), tc.exe
+        b = run_process([dn, "build", "app.csproj", "--no-restore", "-c", "Debug", "-nologo", "-v", "q", "-nodeReuse:false",
+                         "-p:UseSharedCompilation=false", "-o", os.path.join(work, "out")], cwd=work, env=env,
+                        timeout=120, tail=tail, managed_runtime=True)
+        if b.launch_error or b.timed_out or b.returncode != 0:
+            return False, b.launch_error or ("probe build timed out" if b.timed_out else (b.stderr or b.stdout))
+        r = run_process([dn, os.path.join(work, "out", "app.dll")], cwd=work, env=env, timeout=60, tail=tail,
+                        managed_runtime=True)
+        ok = not r.launch_error and not r.timed_out and r.returncode == 0
+        return ok, "" if ok else (r.launch_error or ("probe run timed out" if r.timed_out else r.stderr))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _probe_ps1(tc: Toolchain, tail: int) -> tuple:
+    work = tempfile.mkdtemp(prefix="orrery-probe-ps1-")
+    try:
+        r = run_process([tc.exe, "-NoProfile", "-NonInteractive", "-Command", "exit 0"], cwd=work, env=_ps1_env(work),
+                        timeout=60, tail=tail, managed_runtime=True)
+        ok = not r.launch_error and not r.timed_out and r.returncode == 0
+        return ok, "" if ok else (r.launch_error or ("probe timed out" if r.timed_out else r.stderr))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _runtime_probe(runtime: str, tc: Toolchain, tail: int = DEFAULT_OUTPUT_TAIL) -> tuple:
+    """``(ok, stderr)`` of a trivial harness-written program of this runtime; cached per runtime and limit set."""
+    key = (runtime, tc.exe, MANAGED_RUNTIME_MEMORY_BYTES, tuple(sorted(_MANAGED_GC_ENV.items())))
+    with _PROBE_LOCK:
+        if key not in _PROBE_CACHE:
+            _PROBE_CACHE[key] = (_probe_cs if runtime == "dotnet" else _probe_ps1)(tc, tail)
+        return _PROBE_CACHE[key]
+
+
+def _as_infra_if_runtime_crash(res: ExecResult, runtime: str, tc: Toolchain) -> ExecResult:
+    """A dotnet / pwsh start-up crash is an infrastructure error, never a model failure or a "missing toolchain".
+
+    A marker in the sample's stderr only triggers a probe; the sample's text is not evidence.  Probe fine -> the sample's
+    own result stands.  Probe failed -> infra_error carrying the PROBE's stderr.
+    """
+    if not _runtime_crash_trigger(res):
         return res
-    return ExecResult(False, STATUS_INFRA_ERROR, res.stdout_tail, f"[{runtime} runtime failed to start] " + res.stderr_tail, res.seconds)
+    ok, probe_err = _runtime_probe(runtime, tc)
+    if ok:
+        return res
+    return ExecResult(False, STATUS_INFRA_ERROR, "", f"[{runtime} runtime failed to start; probe stderr] {probe_err}", res.seconds)
 
 
 def _dotnet_env(tmp_dir: Optional[str]) -> dict:
@@ -741,15 +807,18 @@ def _exec_sh(src, work, tc, rt, ct, tail):
     return _run_only([bash, "main.sh"], work, env, rt, tail)
 
 
+def _ps1_env(work: str) -> dict:
+    return scrub_env(tmp_dir=work, extra_set={"POWERSHELL_TELEMETRY_OPTOUT": "1", "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+                                             "POWERSHELL_UPDATECHECK": "Off", **_MANAGED_GC_ENV})
+
+
 def _exec_ps1(src, work, tc, rt, ct, tail):
     f = Path(work, "main.ps1")
     with open(f, "w", encoding="utf-8-sig", newline="\r\n") as fh:  # BOM so non-ASCII literals parse as UTF-8
         fh.write(src)
-    env = scrub_env(tmp_dir=work, extra_set={"POWERSHELL_TELEMETRY_OPTOUT": "1", "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
-                                             "POWERSHELL_UPDATECHECK": "Off", **_MANAGED_GC_ENV})
     return _as_infra_if_runtime_crash(
-        _run_only([tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)], work, env, rt, tail,
-                  managed_runtime=True), "pwsh")
+        _run_only([tc["ps1"].exe, "-NoProfile", "-NonInteractive", "-File", str(f)], work, _ps1_env(work), rt, tail,
+                  managed_runtime=True), "pwsh", tc["ps1"])
 
 
 def _exec_php(src, work, tc, rt, ct, tail):
@@ -803,7 +872,7 @@ def _exec_cs(src, work, tc, rt, ct, tail):
              "-p:UseSharedCompilation=false", "-o", os.path.join(work, "out")]
     return _as_infra_if_runtime_crash(
         _compile_then_run(build, [dn, os.path.join(work, "out", "app.dll")], work, env, rt, ct, tail,
-                          managed_runtime=True), "dotnet")
+                          managed_runtime=True), "dotnet", tc["cs"])
 
 
 _EXECUTORS: dict = {

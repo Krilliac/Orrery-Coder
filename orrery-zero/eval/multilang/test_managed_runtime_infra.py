@@ -9,12 +9,13 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import textwrap
+import types
 from pathlib import Path
 
 import pytest
 
 import executors as ex
+from orrery import process_containment as pc
 
 REPO = Path(__file__).resolve().parents[3]
 TC = ex.detect_toolchains()
@@ -24,16 +25,53 @@ def _res(status, err):
     return ex.ExecResult(False, status, "", err, 0.1)
 
 
-@pytest.mark.parametrize("err", [
-    "GC heap initialization failed with error 0x8007000E\nFailed to create CoreCLR, HRESULT: 0x8007000E\n",
-    "Out of memory.\n",
-    "   at Microsoft.PowerShell.UnmanagedPSEntry.Start(System.String[], Int32)\n",
-])
+MARKERS = [
+    "GC heap initialization failed with error 0x8007000E",
+    "Failed to create CoreCLR, HRESULT: 0x8007000E",
+    "Out of memory.",
+    "   at Microsoft.PowerShell.UnmanagedPSEntry.Start(System.String[], Int32)",
+]
+TCX = ex.Toolchain(True, "x", "dotnet", {})
+
+
+@pytest.fixture
+def probe(monkeypatch):
+    """Replace the probe; ``probe.result`` is what the harness-written program 'returned', ``probe.calls`` its call count."""
+    state = types.SimpleNamespace(result=(True, ""), calls=0)
+
+    def fake(runtime, tc, tail=0):
+        state.calls += 1
+        return state.result
+
+    monkeypatch.setattr(ex, "_runtime_probe", fake)
+    return state
+
+
+@pytest.mark.parametrize("err", MARKERS)
 @pytest.mark.parametrize("status", [ex.STATUS_FAIL, ex.STATUS_COMPILE_ERROR])
-def test_runtime_bootstrap_crash_is_infra_error(err, status):
-    out = ex._as_infra_if_runtime_crash(_res(status, err), "dotnet")
+def test_marker_in_sample_stderr_is_only_a_trigger_when_probe_succeeds(err, status, probe):
+    res = _res(status, err + "\n")
+    assert ex._as_infra_if_runtime_crash(res, "dotnet", TCX) == res  # unchanged: still the sample's own failure
+    assert probe.calls == 1
+
+
+@pytest.mark.parametrize("err", MARKERS)
+def test_forced_probe_failure_gives_infra_error_with_the_probe_stderr(err, probe):
+    probe.result = (False, "PROBE: GC heap initialization failed")
+    out = ex._as_infra_if_runtime_crash(_res(ex.STATUS_FAIL, err), "dotnet", TCX)
     assert out.status == ex.STATUS_INFRA_ERROR and not out.passed
-    assert err.strip().splitlines()[0] in out.stderr_tail
+    assert "PROBE: GC heap initialization failed" in out.stderr_tail and err not in out.stderr_tail
+
+
+def test_stdout_is_never_scanned(probe):
+    probe.result = (False, "would be infra if consulted")
+    for marker in MARKERS:
+        res = ex.ExecResult(False, ex.STATUS_FAIL, marker + "\n", "", 0.1)
+        assert ex._as_infra_if_runtime_crash(res, "pwsh", TCX) == res
+        res = ex.ExecResult(False, ex.STATUS_COMPILE_ERROR, marker + "\n", "error CS1002", 0.1)
+        assert ex._as_infra_if_runtime_crash(res, "dotnet", TCX) == res
+    assert probe.calls == 0
+    assert not ex._runtime_crash_trigger(ex.ExecResult(False, ex.STATUS_FAIL, "Out of memory.\n", "", 0.1))
 
 
 @pytest.mark.parametrize("err", [
@@ -42,9 +80,67 @@ def test_runtime_bootstrap_crash_is_infra_error(err, status):
     "Unhandled exception. System.Exception: boom\n   at Problem.Main()\n",
     "",
 ])
-def test_real_sample_failures_stay_model_failures(err):
+def test_ordinary_sample_failures_never_probe(err, probe):
+    probe.result = (False, "x")
     for status in (ex.STATUS_FAIL, ex.STATUS_COMPILE_ERROR):
-        assert ex._as_infra_if_runtime_crash(_res(status, err), "dotnet").status == status
+        assert ex._as_infra_if_runtime_crash(_res(status, err), "dotnet", TCX).status == status
+    assert probe.calls == 0
+
+
+def test_probe_result_is_cached_per_runtime_and_limits(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ex, "_PROBE_CACHE", {})
+    monkeypatch.setattr(ex, "_probe_cs", lambda tc, tail: calls.append("cs") or (True, ""))
+    monkeypatch.setattr(ex, "_probe_ps1", lambda tc, tail: calls.append("ps1") or (True, ""))
+    for _ in range(3):
+        ex._runtime_probe("dotnet", TCX)
+        ex._runtime_probe("pwsh", ex.Toolchain(True, "x", "pwsh", {}))
+    assert calls == ["cs", "ps1"]
+    monkeypatch.setattr(ex, "MANAGED_RUNTIME_MEMORY_BYTES", ex.MANAGED_RUNTIME_MEMORY_BYTES // 2)
+    ex._runtime_probe("dotnet", TCX)
+    assert calls == ["cs", "ps1", "cs"]  # a different limit set is a different key
+
+
+# Real runtimes (skipped when absent): generated code that prints / throws the markers is a model failure while the
+# runtime itself starts.
+_CS_MARKER_PROGRAMS = [
+    'class P { static void Main() { System.Console.Error.WriteLine("GC heap initialization failed with error 0x8007000E"); System.Environment.Exit(1); } }\n',
+    'class P { static void Main() { throw new System.Exception("Failed to create CoreCLR, HRESULT: 0x8007000E"); } }\n',
+    'class P { static void Main() { System.Console.Error.WriteLine("Out of memory."); System.Environment.Exit(1); } }\n',
+    'class P { static void Main() { System.Console.WriteLine("Out of memory."); System.Environment.Exit(1); } }\n',
+]
+_PS_MARKER_PROGRAMS = [
+    '[Console]::Error.WriteLine("GC heap initialization failed with error 0x8007000E"); exit 1\n',
+    '[Console]::Error.WriteLine("Out of memory."); exit 1\n',
+    '[Console]::Error.WriteLine("at Microsoft.PowerShell.UnmanagedPSEntry.Start(System.String[], Int32)"); exit 1\n',
+    'Write-Output "Failed to create CoreCLR"; exit 1\n',
+]
+
+
+@pytest.mark.skipif(not TC["cs"].available, reason=f"cs: {TC['cs'].version}")
+@pytest.mark.parametrize("src", _CS_MARKER_PROGRAMS)
+def test_generated_csharp_printing_markers_stays_fail(src):
+    r = ex.run_program("cs", src, allow_unsandboxed_exec=True)
+    assert r.status == "fail" and not r.passed, r
+
+
+@pytest.mark.skipif(not TC["ps1"].available, reason=f"ps1: {TC['ps1'].version}")
+@pytest.mark.parametrize("src", _PS_MARKER_PROGRAMS)
+def test_generated_powershell_printing_markers_stays_fail(src):
+    r = ex.run_program("ps1", src, allow_unsandboxed_exec=True)
+    assert r.status == "fail" and not r.passed, r
+
+
+@pytest.mark.skipif(not TC["ps1"].available, reason="no pwsh")
+def test_real_pwsh_probe_succeeds():
+    ok, err = ex._probe_ps1(TC["ps1"], 4096)
+    assert ok, err
+
+
+@pytest.mark.skipif(not TC["cs"].available, reason="no dotnet")
+def test_real_dotnet_probe_succeeds():
+    ok, err = ex._probe_cs(TC["cs"], 4096)
+    assert ok, err
 
 
 def test_failed_restore_with_toolchain_present_is_infra_not_skipped(monkeypatch):
@@ -62,6 +158,36 @@ def test_missing_toolchain_is_still_skipped(monkeypatch):
 def test_dotnet_env_bounds_the_gc_reservation():
     env = ex._dotnet_env(None)
     assert env["DOTNET_GCHeapHardLimit"] == "0x40000000" and env["DOTNET_gcConcurrent"] == "0"
+    assert "DOTNET_GCgen0size" not in env
+
+
+def test_managed_cap_is_larger_than_the_default_and_data_limit_equals_it():
+    assert pc.MANAGED_RUNTIME_MEMORY_BYTES > pc.JOB_MEMORY_BYTES
+
+
+def _popen_argv(monkeypatch, **limits):
+    captured = {}
+    monkeypatch.setattr(pc, "IS_WINDOWS", False)
+    monkeypatch.setattr(pc.subprocess, "Popen", lambda argv, **kw: captured.setdefault("argv", argv) and types.SimpleNamespace(pid=1))
+    pc.spawn_contained(["tool"], {"cwd": ".", "env": {}}, timeout=1, **limits)
+    return captured["argv"]
+
+
+def test_managed_launch_passes_raised_as_and_a_2gib_data_limit(monkeypatch):
+    argv = _popen_argv(monkeypatch, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES)
+    assert argv[5] == str(pc.MANAGED_RUNTIME_MEMORY_BYTES)
+    i = argv.index("--data-bytes")
+    assert argv[i + 1] == str(pc.JOB_MEMORY_BYTES) == str(2 << 30) and argv[-1] == "tool"
+
+
+def test_default_launch_has_no_data_flag_and_keeps_the_2gib_as_cap(monkeypatch):
+    argv = _popen_argv(monkeypatch)
+    assert "--data-bytes" not in argv and argv[5] == str(pc.JOB_MEMORY_BYTES)
+
+
+def test_unlisted_memory_limits_are_refused():
+    with pytest.raises(ValueError):
+        pc.spawn_contained(["x"], {}, timeout=1, memory_bytes=pc.MANAGED_RUNTIME_MEMORY_BYTES * 2)
 
 
 def test_managed_runtimes_get_the_raised_address_space_cap(monkeypatch):
@@ -77,15 +203,38 @@ def test_managed_runtimes_get_the_raised_address_space_cap(monkeypatch):
     assert seen == [{"memory_bytes": ex.MANAGED_RUNTIME_MEMORY_BYTES}, {}]
 
 
+def _bootstrap_rlimits(managed):
+    code = "import resource as r;print(r.getrlimit(r.RLIMIT_AS)[0], r.getrlimit(r.RLIMIT_DATA)[0])"
+    out = ex.run_process([sys.executable, "-c", code], cwd=".", env=dict(os.environ), timeout=30, managed_runtime=managed)
+    assert out.returncode == 0, out.stderr
+    return tuple(int(x) for x in out.stdout.split())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="RLIMIT_AS / RLIMIT_DATA are POSIX only")
+def test_posix_managed_launch_sets_as_and_data_limits():
+    import resource
+    as_cap, data_cap = _bootstrap_rlimits(True)
+    assert as_cap == pc.MANAGED_RUNTIME_MEMORY_BYTES and data_cap == pc.JOB_MEMORY_BYTES
+    as_cap, data_cap = _bootstrap_rlimits(False)
+    assert as_cap == pc.JOB_MEMORY_BYTES and data_cap == resource.getrlimit(resource.RLIMIT_DATA)[0]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="RLIMIT_AS is POSIX only")
-def test_posix_cap_blocks_a_coreclr_sized_reservation_unless_managed():
-    """Stand-in for CoreCLR's start-up: reserve (PROT_NONE) a few GiB of address space."""
-    prog = "import mmap;mmap.mmap(-1, 4<<30, flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS, prot=0)"
-    pyargv = [sys.executable, "-c", prog]
-    plain = ex.run_process(pyargv, cwd=".", env=dict(os.environ), timeout=30)
-    managed = ex.run_process(pyargv, cwd=".", env=dict(os.environ), timeout=30, managed_runtime=True)
-    assert plain.returncode != 0
-    assert managed.returncode == 0, managed.stderr
+def test_posix_managed_launch_allows_reservation_but_bounds_real_memory():
+    """Stand-ins for CoreCLR: a 4 GiB PROT_NONE reservation (refused under the plain 2 GiB cap) and 3 GiB of writable
+    private memory (refused by RLIMIT_DATA although it fits under the raised RLIMIT_AS)."""
+    mm = "import mmap;mmap.mmap(-1,%s,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS,prot=%s)"
+    env = dict(os.environ)
+
+    def run(code, managed):
+        return ex.run_process([sys.executable, "-c", code], cwd=".", env=env, timeout=30, managed_runtime=managed)
+
+    reserve = mm % ("4<<30", "0")
+    assert run(reserve, False).returncode != 0
+    assert run(reserve, True).returncode == 0
+    writable = mm % ("3<<30", "mmap.PROT_READ|mmap.PROT_WRITE")
+    assert run(writable, True).returncode != 0
+    assert run(mm % ("1<<30", "mmap.PROT_READ|mmap.PROT_WRITE"), True).returncode == 0
 
 
 # --- gold C# items in the MultiPL-E shape (the suite has no references of its own) -------------------------------

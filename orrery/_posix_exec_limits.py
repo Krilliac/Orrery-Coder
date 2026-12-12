@@ -16,14 +16,19 @@ import sys
 
 def main() -> None:
     memory_bytes, _active_processes, cpu_seconds = map(int, sys.argv[1:4])
-    for name, limit in (("RLIMIT_AS", memory_bytes), ("RLIMIT_CPU", cpu_seconds),
-                        ("RLIMIT_FSIZE", 64 << 20)):
+    argv = sys.argv[4:]
+    limits = [("RLIMIT_AS", memory_bytes), ("RLIMIT_CPU", cpu_seconds), ("RLIMIT_FSIZE", 64 << 20)]
+    if argv[:1] == ["--data-bytes"]:
+        # Optional RLIMIT_DATA (brk + private writable mappings, kernel-enforced, inherited by children). Used with a
+        # raised RLIMIT_AS so a managed runtime's virtual reservation is allowed but its real memory stays bounded.
+        limits.append(("RLIMIT_DATA", int(argv[1])))
+        argv = argv[2:]
+    for name, limit in limits:
         kind = getattr(resource, name, None)
         if kind is not None:
             _, hard = resource.getrlimit(kind)
             value = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
             resource.setrlimit(kind, (value, value))
-    argv = sys.argv[4:]
     os.execvpe(argv[0], argv, os.environ)
 
 

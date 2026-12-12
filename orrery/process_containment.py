@@ -16,9 +16,12 @@ import time
 IS_WINDOWS = os.name == "nt"
 JOB_MEMORY_BYTES = 2 << 30
 # POSIX only: RLIMIT_AS ceiling for managed runtimes (.NET CoreCLR, PowerShell).  Their GC reserves a large virtual
-# range up front, which a 2 GiB address-space cap refuses (``GC heap initialization failed with error 0x8007000E``),
-# so every dotnet / pwsh run died before executing a line of the sample.  The caller must bound real memory itself
-# (DOTNET_GCHeapHardLimit, see eval/multilang/executors.py).  Windows keeps the 2 GiB job limit.
+# range up front, which a 2 GiB address-space cap refuses (``GC heap initialization failed with error 0x8007000E``).
+# RLIMIT_AS is therefore raised to this value, and RLIMIT_DATA is set to JOB_MEMORY_BYTES next to it: RLIMIT_DATA counts
+# brk and private writable mappings (committed heap, stacks), is enforced by the kernel and is inherited by children, so
+# per-process real memory stays at 2 GiB.  The raised AS value only allows reserved (PROT_NONE) address space.  Neither
+# limit is an aggregate cap across the process tree, and there is no filesystem or network isolation.  Windows keeps the
+# 2 GiB job limit and ignores this value.
 MANAGED_RUNTIME_MEMORY_BYTES = 16 << 30
 _ALLOWED_MEMORY_BYTES = (JOB_MEMORY_BYTES, MANAGED_RUNTIME_MEMORY_BYTES)
 JOB_ACTIVE_PROCESSES = 32
@@ -208,7 +211,8 @@ def _spawn(argv: list[str], kwargs: dict, memory_bytes: int = JOB_MEMORY_BYTES) 
         # which can deadlock after fork when evaluator worker threads hold locks.
         bootstrap = str(Path(__file__).with_name("_posix_exec_limits.py"))
         limited_argv = [sys.executable, "-I", "-S", "-B", bootstrap, str(memory_bytes),
-                        str(JOB_ACTIVE_PROCESSES), str(JOB_CPU_SECONDS), *argv]
+                        str(JOB_ACTIVE_PROCESSES), str(JOB_CPU_SECONDS),
+                        *(["--data-bytes", str(JOB_MEMORY_BYTES)] if memory_bytes != JOB_MEMORY_BYTES else []), *argv]
         proc = subprocess.Popen(limited_argv, **kwargs)
         return proc, _ProcessGroup(proc)
     kwargs = dict(kwargs)
