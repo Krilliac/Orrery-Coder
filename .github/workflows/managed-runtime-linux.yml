@@ -124,7 +124,7 @@ jobs:
           node --version
           echo 'const x: number = 1; console.log(x)' > /tmp/x.ts
           for fl in "" "--disable-wasm-trap-handler"; do
-            o=$(prlimit --as=2147483648 node $fl --experimental-strip-types --no-warnings /tmp/x.ts 2>&1); r=$?
+            o=$(prlimit --as=2147483648 node $fl --experimental-strip-types --no-warnings /tmp/x.ts 2>&1) && r=0 || r=$?   # the step runs under bash -e: a failing run must not end it
             echo "DIAG node flag='$fl' rc=$r first_line: $(printf '%s\n' "$o" | head -n1)"
           done
           rc=0
