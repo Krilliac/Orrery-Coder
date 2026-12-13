@@ -223,3 +223,118 @@ def test_no_worker_alert_without_diloco_events():
     ev = rw.check_local_events([_sync(1), _sync(2), _sync(3)], ls2, now_s=0, stall_min=25,
                                loss_ceiling=3.0, absent_rounds=3)
     assert len(ev) == 1 and "last 3 sync rounds" in ev[0]
+
+
+# Values below reproduce the observed local/synchronized counts at step 32,750.
+def _counted(kind, run="r1", **fields):
+    return json.dumps({"event": kind, "run_id": run, **fields})
+
+
+def _counted_train(run="r1", **fields):
+    return _counted("train", run, step=32750, tokens=6_651_641_856,
+                    loss=1.242872, grad_norm=0.064425,
+                    time_utc=T0.isoformat(), **fields)
+
+
+def _counted_sync(run="r1", **fields):
+    return _counted("diloco_sync", run, step=32731,
+                    global_tokens_seen=7_642_808_320, **fields)
+
+
+def _counted_eval(run="r1"):
+    return _counted("eval", run, step=32750, tokens=6_651_641_856,
+                    val_loss=1.5918, val_bpb=0.7262391665599225)
+
+
+def test_named_local_and_committed_counts_are_distinct_exact_integers():
+    ls = rw.LocalState()
+    events = _loc([_counted("run_start"), _counted_sync(), _counted_train(),
+                   _counted_eval()], ls)
+    evaluation, = [event for event in events if event.startswith("LOCAL EVAL")]
+    for output in (evaluation, rw.local_summary(ls)):
+        assert "local_tokens=6651641856 committed_tokens=7642808320 sync_step=32731" in output
+        assert "tok=6.652B" not in output
+
+
+def test_named_missing_and_invalid_sync_counts_are_unknown():
+    for bad in (None, True, -1, 7_642_808_320.0, "7642808320"):
+        ls = rw.LocalState()
+        fields = {"step": 32731}
+        if bad is not None:
+            fields["global_tokens_seen"] = bad
+        events = _loc([_counted("run_start"), _counted_sync(), _counted_train(),
+                       _counted("diloco_sync", **fields), _counted_eval()], ls)
+        evaluation, = [event for event in events if event.startswith("LOCAL EVAL")]
+        for output in (evaluation, rw.local_summary(ls)):
+            assert "local_tokens=6651641856 committed_tokens=unknown" in output
+            assert "committed_tokens=7642808320" not in output
+    ls = rw.LocalState()
+    _loc([_counted_train()], ls)
+    assert "committed_tokens=unknown" in rw.local_summary(ls)
+
+
+def test_named_zero_sync_count_is_valid():
+    ls = rw.LocalState()
+    _loc([_counted("run_start"),
+          _counted("diloco_sync", step=0, global_tokens_seen=0),
+          _counted_train()], ls)
+    assert "committed_tokens=0 sync_step=0" in rw.local_summary(ls)
+
+
+def test_named_counts_reset_on_new_run_and_ignore_foreign_sync():
+    for explicit_start in (False, True):
+        ls = rw.LocalState()
+        _loc([_counted("run_start"), _counted_sync(), _counted_train()], ls)
+        lines = [_counted("run_start", "r2")] if explicit_start else []
+        events = _loc(lines + [_counted_train("r2"), _counted_sync("r1"),
+                              _counted_eval("r2")], ls)
+        evaluation, = [event for event in events if event.startswith("LOCAL EVAL")]
+        for output in (evaluation, rw.local_summary(ls)):
+            assert "committed_tokens=unknown" in output
+            assert "7642808320" not in output
+
+
+def test_arm_seeds_only_current_run_and_all_complete_sync_records(tmp_path: Path):
+    metrics = tmp_path / "metrics.jsonl"
+    for newer_sync in (False, True):
+        current = [_counted("run_start", "r2")]
+        if not newer_sync:
+            current.append(_counted_sync("r2"))
+        current.append(_counted_train("r2"))
+        if newer_sync:
+            current.append(_counted("diloco_sync", "r2", step=32756,
+                                    global_tokens_seen=7_649_361_920))
+        metrics.write_text("\n".join([_counted("run_start"), _counted_sync(),
+                                      _counted_train(), *current]) + "\n", encoding="utf-8")
+        ls = rw.LocalState()
+        rw.arm_local(tmp_path, ls, now_s=0, stall_min=25)
+        expected = ("committed_tokens=7649361920 sync_step=32756" if newer_sync
+                    else "committed_tokens=7642808320 sync_step=32731")
+        summary = rw.local_summary(ls)
+        assert "LOCAL run=r2 step=32750" in summary and expected in summary
+
+
+def test_arm_keeps_partial_sync_record_for_next_poll(tmp_path: Path):
+    metrics = tmp_path / "metrics.jsonl"
+    partial = _counted_sync()
+    split = len(partial) // 2
+    metrics.write_text(_counted("run_start") + "\n" + _counted_train() + "\n"
+                       + partial[:split], encoding="utf-8")
+    ls = rw.LocalState()
+    rw.arm_local(tmp_path, ls, now_s=0, stall_min=25)
+    assert "committed_tokens=unknown" in rw.local_summary(ls)
+    with metrics.open("a", encoding="utf-8") as stream:
+        stream.write(partial[split:] + "\n" + _counted_eval() + "\n")
+    events = rw.poll_local(tmp_path, ls, now_s=1, stall_min=25, loss_ceiling=3.0)
+    evaluation, = [event for event in events if event.startswith("LOCAL EVAL")]
+    assert "local_tokens=6651641856 committed_tokens=7642808320 sync_step=32731" in evaluation
+    assert rw.poll_local(tmp_path, ls, now_s=2, stall_min=25, loss_ceiling=3.0) == []
+
+
+def test_arm_new_run_without_train_does_not_reuse_prior_count(tmp_path: Path):
+    (tmp_path / "metrics.jsonl").write_text(
+        "\n".join([_counted("run_start"), _counted_sync(), _counted_train(),
+                   _counted("run_start", "r2")]) + "\n", encoding="utf-8")
+    ls = rw.LocalState()
+    rw.arm_local(tmp_path, ls, now_s=0, stall_min=25)
+    assert rw.local_summary(ls) == "LOCAL no train events seen yet"

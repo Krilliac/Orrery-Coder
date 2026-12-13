@@ -14,6 +14,8 @@ LOG error lines. Local events (prefixed ``LOCAL``): RUN_START, EVAL, milestone S
 or grad-norm anomaly, STALL (no train event for ``--stall-min`` after the run was seen training),
 LOG error lines, WORKER ABSENT / BACK (DiLoCo remote worker missing from consecutive
 ``diloco_sync`` rounds, ``--absent-rounds``, default 2; silent for runs with no ``diloco_sync``).
+Named local runs report exact local tokens and the latest observed same-run committed tokens,
+with their synchronization step. Missing or invalid counters remain unknown.
 Silence means nothing changed, so ``--heartbeat-min`` can add a status line.
 
 Usage (e.g. as a Claude Code Monitor command, or in a terminal)::
@@ -196,6 +198,8 @@ def new_log_errors(path: Path, ws: WatchState, limit: int = 5) -> list[str]:
 @dataclass
 class LocalState:
     metrics_pos: int = 0
+    run_id: str | None = None
+    sync: dict[str, Any] = field(default_factory=dict)
     log_pos: dict[str, int] = field(default_factory=dict)
     last_train_s: float | None = None  # wall time we last saw a train event (None: run not seen training)
     last: dict[str, Any] = field(default_factory=dict)
@@ -206,12 +210,34 @@ class LocalState:
     worker_absent: bool = False  # WORKER ABSENT already reported and no return seen yet
 
 
+def _reset_local_run(ls: LocalState, run_id: str | None) -> None:
+    """Reset caller-owned local state on its polling thread."""
+    ls.run_id = run_id
+    ls.sync = {}
+    ls.last = {}
+    ls.last_train_s = None
+    ls.stall_warned = ls.loss_warned = ls.worker_absent = False
+    ls.main_only_rounds = 0
+    ls.absent_since = None
+
+
+def _local_tokens(d: dict[str, Any], ls: LocalState) -> str:
+    """Format borrowed records without inferring any token counts."""
+    if "run_id" not in d:
+        return f"tok={(d.get('tokens') or 0) / 1e9:.3f}B"
+    local = d.get("tokens")
+    if type(local) is not int or local < 0:
+        local = "unknown"
+    sync = ls.sync if d.get("run_id") == ls.run_id else {}
+    return (f"local_tokens={local} committed_tokens={sync.get('global_tokens_seen', 'unknown')} "
+            f"sync_step={sync.get('step', 'unknown')}")
+
+
 def local_summary(ls: LocalState) -> str:
     d = ls.last
     if not d:
         return "LOCAL no train events seen yet"
-    tok = d.get("tokens") or 0
-    return (f"LOCAL run={d.get('run_id')} step={d.get('step')} tok={tok / 1e9:.3f}B loss={d.get('loss')} "
+    return (f"LOCAL run={d.get('run_id')} step={d.get('step')} {_local_tokens(d, ls)} loss={d.get('loss')} "
             f"grad_norm={d.get('grad_norm')} tok/s={d.get('tokens_per_sec')} at={d.get('time_utc')}")
 
 
@@ -226,7 +252,15 @@ def check_local_events(
             d = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(d, dict):
+            continue
         kind = d.get("event")
+        rid = d.get("run_id")
+        named = isinstance(rid, str) and bool(rid)
+        if kind == "run_start":
+            _reset_local_run(ls, rid if named else None)
+        elif named and (ls.run_id is None or (kind == "train" and rid != ls.run_id)):
+            _reset_local_run(ls, rid)
         if kind == "train":
             ls.last, ls.last_train_s, ls.stall_warned = d, now_s, False
             vals = [d.get("loss"), d.get("grad_norm")]
@@ -237,7 +271,7 @@ def check_local_events(
             ls.loss_warned = bad
         elif kind == "eval":
             ev.append(f"LOCAL EVAL step={d.get('step')} val_loss={d.get('val_loss')} val_bpb={d.get('val_bpb')} "
-                      f"tok={(d.get('tokens') or 0) / 1e9:.3f}B")
+                      f"{_local_tokens(d, ls)}")
         elif kind == "save" and d.get("milestone"):
             ev.append(f"LOCAL SAVE milestone step={d.get('step')} reason={d.get('reason')} path={d.get('path')}")
         elif kind == "abort":
@@ -245,6 +279,12 @@ def check_local_events(
         elif kind == "run_start":
             ev.append(f"LOCAL RUN_START run={d.get('run_id')} resumed_from={d.get('resumed_from')}")
         elif kind == "diloco_sync":
+            if named:
+                if rid != ls.run_id:
+                    continue
+                ls.sync = {}
+                if all(type(d.get(k)) is int and d[k] >= 0 for k in ("step", "global_tokens_seen")):
+                    ls.sync = d
             remote = d.get("remote_tokens")
             if isinstance(remote, (int, float)) and not isinstance(remote, bool) and remote > 0:
                 if ls.worker_absent:
@@ -283,23 +323,35 @@ def poll_local(run_dir: Path, ls: LocalState, *, now_s: float, stall_min: float,
 
 def arm_local(run_dir: Path, ls: LocalState, *, now_s: float, stall_min: float) -> None:
     """Start at the current ends; count the run as training only if its last train event is recent."""
+    _reset_local_run(ls, None)
     metrics = run_dir / "metrics.jsonl"
     if metrics.exists():
-        ls.metrics_pos = metrics.stat().st_size
-        for line in reversed(metrics.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]):
+        # Read a bounded snapshot and leave the final incomplete record for poll_local.
+        with metrics.open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            start = max(0, end - 256 * 1024)
+            stream.seek(start)
+            raw = stream.read(end - start)
+        if start:
+            raw = raw.partition(b"\n")[2]
+        complete, separator, partial = raw.rpartition(b"\n")
+        ls.metrics_pos = end - len(partial)
+        if not separator:
+            complete = b""
+            ls.metrics_pos = end - len(raw)
+        check_local_events(complete.decode("utf-8", "replace").splitlines()[-400:], ls,
+                           now_s=now_s, stall_min=stall_min, loss_ceiling=float("inf"))
+        # Startup suppresses historical alerts; warnings still arm on newly polled records.
+        ls.stall_warned = ls.loss_warned = ls.worker_absent = False
+        ls.main_only_rounds, ls.absent_since = 0, None
+        ls.last_train_s = None
+        if ls.last:
             try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            if d.get("event") == "train":
-                ls.last = d
-                try:
-                    age = (_utcnow() - dt.datetime.fromisoformat(d["time_utc"])).total_seconds()
-                except (KeyError, ValueError):
-                    age = float("inf")
-                if age < stall_min * 60:
-                    ls.last_train_s = now_s - age
-                break
+                age = (_utcnow() - dt.datetime.fromisoformat(ls.last["time_utc"])).total_seconds()
+            except (KeyError, TypeError, ValueError):
+                age = float("inf")
+            if 0 <= age < stall_min * 60:
+                ls.last_train_s = now_s - age
     for log in list(run_dir.glob("coordinator*_live.log")) + list(run_dir.glob("worker*_live.log")):
         ls.log_pos[log.name] = log.stat().st_size
 
