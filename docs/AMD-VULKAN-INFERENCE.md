@@ -17,8 +17,8 @@ git apply --check value-residual.patch
 git apply value-residual.patch
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
   -DGGML_VULKAN=ON -DGGML_OPENMP=OFF -DGGML_RPC=OFF -DLLAMA_CURL=OFF \
-  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=ON
-cmake --build build --parallel --target llama-bench llama-completion
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TOOLS=ON
+cmake --build build --parallel --target llama-bench llama-completion llama-server
 ```
 
 From the Orrery root, use an explicit, previously verified GGUF and its checksum:
@@ -41,3 +41,33 @@ Five runs per setting on Linux with RADV 26.2.4, Orrery OptB Stage 1 FP16 (1.046
 | 4,096-token prompt + 128 generated tokens | 1.725 s | 1.404 s (18.6% less time) |
 
 Patched CPU and Vulkan inference agreed on all 27 top-token comparisons across three prompts and cached decoding. The worst relative L2 difference in logits was 0.316%. This was an FP16 Stage 1 export; Stage 2, quantized exports and training throughput were not tested by this comparison.
+
+## Keep the FP16 model loaded
+
+Start a single-slot HTTP server bound to `127.0.0.1`:
+
+```bash
+bash orrery-zero/ops/run_orrery_vulkan.sh --serve /path/to/llama.cpp/build/bin \
+  /path/to/orrery-f16.gguf '<expected SHA-256>' 19426
+```
+
+Send requests from the same host. Stop the server with Ctrl+C; this does not install a service or expose a network listener beyond loopback.
+
+```bash
+curl --fail --silent http://127.0.0.1:19426/completion \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"def parse_record(data):\n","n_predict":128,"temperature":0,"cache_prompt":false}'
+```
+
+The server keeps the weights loaded and uses FP16 K/V. By default it proposes drafts from repeated token patterns (`ngram-simple`, six-token lookup, draft cap 12) and verifies them against Orrery, without a draft model. Use `ORRERY_SPECULATION=off` to disable this separately from FlashAttention. If you enable `cache_prompt` in requests, the server can reuse the previous prompt's matching prefix; keep it off when comparing outputs across settings.
+
+On the same RX 9060 XT and FP16 export, six baseline requests and three requests with the selected draft setting per prompt gave these median warm wall times; 128 tokens generated each time:
+
+| Prompt | No draft | Six-token lookup |
+| --- | ---: | ---: |
+| Schema edit | 1.031 s | 0.341 s |
+| Validator edit | 1.306 s | 0.783 s |
+| Fresh code | 1.127 s | 0.600 s |
+| Fresh prose | 0.982 s | 0.474 s |
+
+All four prompts had identical greedy text and token IDs. These are small, synthetic tests; gains depend on how often Orrery accepts the drafts. A resident server avoids the ~3 s model startup on subsequent requests. No trainer flags or checkpoints change.
