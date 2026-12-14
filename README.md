@@ -227,6 +227,7 @@ Viewer tests: `for f in orrery/tests/js/*.test.mjs; do node --test "$f"; done` (
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | `zero-core-1b-gqa`: diagrams, equations, parameter count, what is absent |
 | [docs/TRAINING.md](docs/TRAINING.md) | Stage 1 recipe, DiLoCo, HF Cloud Relay, evaluation method, results, weight-space findings, plan |
+| [docs/AMD-VULKAN-INFERENCE.md](docs/AMD-VULKAN-INFERENCE.md) | Opt-in Linux RX 9060 XT generation with a value-residual-aware Vulkan runtime |
 | [docs/VIEWERS.md](docs/VIEWERS.md) | Command Center, Neural Cathedral, relay_watch, regenerating the media |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | Plain-language word map of all terms |
 | [docs/SPEEDUP-AND-HF-PLAYBOOK.md](docs/SPEEDUP-AND-HF-PLAYBOOK.md) | Measured throughput ladder and copy-paste recipes (single GPU, AMD, DiLoCo, ZeroGPU, HF Jobs) |
