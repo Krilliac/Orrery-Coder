@@ -1405,6 +1405,35 @@ class _PeerSession:
 DILOCO_MERGE_WEIGHT_MODES: tuple[str, ...] = ("convex", "fednova")
 
 
+def _validate_main_finiteness(
+    current: Mapping[str, torch.Tensor], weights: Mapping[str, torch.Tensor],
+) -> None:
+    # Reduce each tensor on its own device, then read one scalar per CUDA/ROCm
+    # device. Do not flatten or copy parameters into another full-size buffer.
+    device_flags: dict[torch.device, list[torch.Tensor]] = {}
+    for name, ref in weights.items():
+        if not ref.is_floating_point():
+            continue
+        tensor = current[name]
+        finite = torch.isfinite(tensor).all()
+        if tensor.device.type == "cuda":
+            device_flags.setdefault(tensor.device, []).append(finite)
+        elif not bool(finite):
+            if not device_flags:
+                raise ValueError(f"Non-finite local parameter {name!r} on Main before DiLoCo sync")
+            break
+    else:
+        if all(bool(torch.stack(flags).all()) for flags in device_flags.values()):
+            return
+
+    # Only on failure, rescan in canonical order to report the first bad
+    # parameter, even in a model spanning multiple devices. No state has changed.
+    for name, ref in weights.items():
+        if ref.is_floating_point() and not torch.isfinite(current[name]).all():
+            raise ValueError(f"Non-finite local parameter {name!r} on Main before DiLoCo sync")
+    raise ValueError("Local parameters changed during DiLoCo finiteness validation")
+
+
 class AsymmetricDiLoCoCoordinator:
     """In-process Asymmetric DiLoCo / SparseLoCo v2 coordinator on Main.
 
@@ -1836,12 +1865,12 @@ class AsymmetricDiLoCoCoordinator:
             raise ValueError(f"main_tokens and main_steps must be >= 1, got {(main_tokens, main_steps)}")
 
         cur_main = canonical_state_dict(main_model)
-        # Pre-check Main model finiteness before touching any coordinator or transport state (0 extra RAM).
-        for k, ref in self.weights.items():
-            if ref.is_floating_point() and not torch.isfinite(cur_main[k]).all():
-                raise ValueError(f"Non-finite local parameter {k!r} on Main before DiLoCo sync")
+        # Fail before touching any coordinator or transport state.
+        _validate_main_finiteness(cur_main, self.weights)
+        validated_at = time.perf_counter()
 
         self._join_pull_tx()
+        pull_joined_at = time.perf_counter()
 
         with self._checkpoint_writer_gate, self.lock:
             if self._peer is None and self._pending_peer is not None:
@@ -1859,6 +1888,7 @@ class AsymmetricDiLoCoCoordinator:
             r_tokens = int(remote_tokens)
             r_steps = int(remote_steps)
             r_wid = remote_worker_id
+            peer_receive_s = 0.0
 
             if remote_push is not None:
                 push_tensors, push_meta = remote_push
@@ -1876,9 +1906,13 @@ class AsymmetricDiLoCoCoordinator:
                         peer = None
                 if peer is not None:
                     try:
-                        got_tensors, got_meta = peer.channel.recv(
-                            _TAG_PUSH, step=peer.session_round, microbatch=0, timeout=float(remote_wait_s)
-                        )
+                        receive_started_at = time.perf_counter()
+                        try:
+                            got_tensors, got_meta = peer.channel.recv(
+                                _TAG_PUSH, step=peer.session_round, microbatch=0, timeout=float(remote_wait_s)
+                            )
+                        finally:
+                            peer_receive_s = time.perf_counter() - receive_started_at
                         base_v = int(got_meta.get("base_version", -1))
                         got_tok = int(got_meta.get("local_tokens", 0))
                         got_steps = int(got_meta.get("local_steps", 0))
@@ -2003,11 +2037,17 @@ class AsymmetricDiLoCoCoordinator:
                 def _next_remote(target_key: str) -> torch.Tensor:  # pragma: no cover - unused when solo
                     raise KeyError(target_key)
 
+            merge_started_at = time.perf_counter()
+            readback_s = writeback_s = 0.0
             for k, ref in self.weights.items():
                 if not ref.is_floating_point():
                     continue
                 dst_param = cur_main[k]
-                d0 = ref - dst_param.detach().float().cpu()
+                transfer_start = time.perf_counter()
+                main_value = dst_param.detach().float().cpu()
+                readback_s += time.perf_counter() - transfer_start
+                d0 = ref - main_value
+                del main_value
                 if remote_participated:
                     d1 = _next_remote(k)
                     d_comb = d0 * w_main + d1 * w_remote
@@ -2059,11 +2099,15 @@ class AsymmetricDiLoCoCoordinator:
 
                 # Apply in fp32 to coordinator master weights AND back to Main model (zero bf16 truncation).
                 ref.add_(applied)
+                transfer_start = time.perf_counter()
                 dst_param.copy_(ref.to(device=dst_param.device, dtype=dst_param.dtype))
+                writeback_s += time.perf_counter() - transfer_start
 
+            aliases_started_at = time.perf_counter()
             for alias, primary in self.aliases.items():
                 if alias in cur_main and primary in cur_main and cur_main[alias].data_ptr() != cur_main[primary].data_ptr():
                     cur_main[alias].copy_(cur_main[primary])
+            finalized_started_at = time.perf_counter()
 
             self.version += 1
             self.sync_rounds += 1
@@ -2161,6 +2205,20 @@ class AsymmetricDiLoCoCoordinator:
             else:
                 r_ema_rec = float(self.r_ema)
 
+            ended_at = time.perf_counter()
+            # Host-observed durations. Do not insert extra device barriers:
+            # queued writebacks can be charged to a subsequent blocking read.
+            breakdown_s = {
+                "local_validate": validated_at - t0,
+                "prior_pull_wait": pull_joined_at - validated_at,
+                "peer_receive": peer_receive_s,
+                "round_prepare": max(0.0, merge_started_at - pull_joined_at - peer_receive_s),
+                "main_readback_host": readback_s,
+                "outer_math_and_codec": max(0.0, aliases_started_at - merge_started_at - readback_s - writeback_s),
+                "main_writeback_host": writeback_s,
+                "aliases": finalized_started_at - aliases_started_at,
+                "finalize": ended_at - finalized_started_at,
+            }
             rec: dict[str, Any] = {
                 "version": self.version,
                 "sync_rounds": self.sync_rounds,
@@ -2181,7 +2239,8 @@ class AsymmetricDiLoCoCoordinator:
                 "fp8_decay_active": bool(self.fp8_decay_active),
                 "push_wire_bytes": push_wire_bytes,
                 "pull_wire_bytes": pull_wire_bytes,
-                "apply_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "apply_ms": round((ended_at - t0) * 1000.0, 2),
+                "apply_breakdown_ms": {key: round(seconds * 1000.0, 2) for key, seconds in breakdown_s.items()},
                 **sched,
             }
             if remote_rejected_reason is not None:
