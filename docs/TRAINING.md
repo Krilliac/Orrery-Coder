@@ -249,6 +249,22 @@ local DiLoCo after the relay, toward 12.75 B and 15.0 B tokens.
 
 ---
 
+### Diagnosing a slow DiLoCo round
+
+The trainer's `diloco_sync` metric includes the total `apply_ms` and a disjoint
+`apply_breakdown_ms`: local finiteness validation, the prior asynchronous
+pull join, the live peer receive, other round preparation, Main readback,
+outer math and codec, Main writeback, alias copies, and finalization. Readback
+and writeback are host-observed times, not GPU-event or link-only timings:
+a blocking readback can also wait for previously enqueued device work. An
+asynchronous pull's eventual wait appears in the next round's prior pull
+join. Use these fields to distinguish a slow worker from a slow solo merge.
+
+The local validation batches the final boolean reduction per CUDA or ROCm
+device. It still names the first non-finite parameter and refuses before
+changing coordinator or transport state. The checkpoint, wire formats,
+precision, outer math, and worker acceptance thresholds are unchanged.
+
 ## 5. HF Cloud Relay
 
 ### 5.1 What it is

@@ -229,3 +229,71 @@ def test_gated_live_remote_still_receives_pull_and_stays_in_sync():
     finally:
         worker.close()
         coord.stop_transport()
+
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires a CUDA or ROCm device"))])
+def test_round_nonfinite_precheck_preserves_model_and_coordinator(device, monkeypatch):
+    model = _TinyTiedModel(seed=919).to(device)
+    coord = _coord(model)
+    actual = sl.canonical_state_dict(model)
+    keys = [k for k, ref in coord.weights.items() if ref.is_floating_point()]
+    assert len(keys) >= 2
+    first, second = keys[:2]
+    with torch.no_grad():
+        actual[first].fill_(float("nan"))
+        actual[second].fill_(float("inf"))
+    snapshot = {k: x.clone() for k, x in actual.items()}
+    weights = {k: x.clone() for k, x in coord.weights.items()}
+    momentum = {k: x.clone() for k, x in coord.momentum.items()}
+
+    def fail_if_touched():
+        pytest.fail("transport was touched before local finiteness validation")
+
+    monkeypatch.setattr(coord, "_join_pull_tx", fail_if_touched)
+    with pytest.raises(ValueError) as error:
+        coord.step_round(model, main_tokens=25, main_steps=1)
+    assert repr(first) in str(error.value)
+    assert coord.version == coord.sync_rounds == coord.global_tokens_seen == 0
+    assert not coord.history
+    for k in snapshot:
+        torch.testing.assert_close(actual[k], snapshot[k], rtol=0, atol=0, equal_nan=True)
+    for k in weights:
+        assert torch.equal(coord.weights[k], weights[k])
+    for k in momentum:
+        assert torch.equal(coord.momentum[k], momentum[k])
+
+
+def test_round_timing_separates_host_wait_and_local_apply():
+    model = _TinyTiedModel(seed=920)
+    coord = _coord(model)
+    _displace(model, coord, 0.02)
+    rec = coord.step_round(model, main_tokens=25, main_steps=1)
+    timers = rec["apply_breakdown_ms"]
+    assert timers.keys() == {
+        "local_validate", "prior_pull_wait", "peer_receive", "round_prepare", "main_readback_host",
+        "outer_math_and_codec", "main_writeback_host", "aliases", "finalize",
+    }
+    assert timers["peer_receive"] == 0.0  # Solo round never reads a worker socket.
+    assert all(ms >= 0 for ms in timers.values())
+    assert abs(sum(timers.values()) - rec["apply_ms"]) <= 0.05
+    assert rec["global_tokens_seen"] == 25
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA or ROCm device")
+def test_cuda_validation_reads_one_scalar_for_the_whole_device(monkeypatch):
+    tensors = {str(i): torch.ones(32, device="cuda") for i in range(16)}
+    reads = []
+    original = torch.Tensor.__bool__
+
+    def record_bool(tensor):
+        if tensor.device.type == "cuda":
+            reads.append(tensor.numel())
+        return original(tensor)
+
+    with monkeypatch.context() as m:
+        m.setattr(torch.Tensor, "__bool__", record_bool)
+        sl._validate_main_finiteness(tensors, tensors)
+    assert reads == [1]
