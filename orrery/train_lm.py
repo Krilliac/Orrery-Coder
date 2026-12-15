@@ -3401,6 +3401,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Save training state every N minutes of wall time (needs --data-dir; 0 disables). With 0 and no "
         "--save-state-every / --milestone-every, no state is written on any stop path (end, clock cap, signal, error).",
     )
+    parser.add_argument(
+        "--diloco-periodic-time-save-at-sync", action="store_true",
+        help="Defer wall-time periodic coordinator checkpoints to the next completed DiLoCo merge. "
+        "Explicit step, milestone, final, signal and deadline saves are unchanged.",
+    )
     parser.add_argument("--keep-last", type=_keep_last_arg, default=2, help="Rotating training states to keep (milestones are kept as well)")
     parser.add_argument("--milestone-every", type=int, default=0, help="Keep a permanent milestone state every N steps (0 disables)")
     parser.add_argument(
@@ -6468,6 +6473,7 @@ def _main_body(
                     milestone=milestone,
                     path=info["path"],
                     duration_s=time.perf_counter() - save_started,
+                    diloco_round_steps=int(diloco_round_steps) if diloco_coord is not None else None,
                     **save_fields,
                 )
             finally:
@@ -6489,6 +6495,16 @@ def _main_body(
             elif due_milestone:
                 _save_state("milestone", milestone=f"step{steps_completed:09d}", tolerate_errors=not is_last_step)
             elif due_by_steps or due_by_time or is_last_step:
+                if (
+                    due_by_time
+                    and not due_by_steps
+                    and not is_last_step
+                    and getattr(args, "diloco_periodic_time_save_at_sync", False)
+                    and diloco_coord is not None
+                    and diloco_round_steps > 0
+                ):
+                    # Keep the timer due so the checkpoint is written at the next merge.
+                    return
                 _save_state(
                     "steps" if due_by_steps else ("time" if due_by_time else "clock-cap"),
                     tolerate_errors=not is_last_step,
