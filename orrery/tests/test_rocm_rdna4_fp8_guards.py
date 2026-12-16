@@ -101,3 +101,27 @@ def test_flex_operands_normalizes_strided_v_on_hip_only(monkeypatch):
     assert hq.is_contiguous() and hk.is_contiguous() and hv.is_contiguous()
     assert hv.stride() == v_strided.contiguous().stride()
     assert torch.equal(hv, v_strided)
+
+
+def test_build_varlen_cu_seqlens_respects_batch_and_doc_boundaries():
+    doc_ids = torch.tensor([[0, 0, 1, 1, 1, 2], [2, 2, 2, 3, 3, 4]], dtype=torch.long)
+    cu, max_len = modeling._build_varlen_cu_seqlens(doc_ids)
+    # Row 0: [0,0], [1,1,1], [2] -> lengths 2, 3, 1
+    # Row 1: starts new doc even though id 2 matches end of row 0 -> [2,2,2], [3,3], [4] -> lengths 3, 2, 1
+    assert cu.dtype == torch.int32
+    assert cu.tolist() == [0, 2, 5, 6, 9, 11, 12]
+    assert max_len == 3
+
+
+def test_rocm_varlen_attn_available_respects_env_disable(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    assert modeling._rocm_varlen_attn_available() is False
+
+    monkeypatch.setattr(torch.version, "hip", "7.16.26385", raising=False)
+    monkeypatch.setattr(modeling, "_ROCM_VARLEN_ATTN_IMPORTABLE", True)
+    monkeypatch.delenv("ORRERY_DISABLE_ROCM_VARLEN_ATTN", raising=False)
+    assert modeling._rocm_varlen_attn_available() is True
+
+    monkeypatch.setenv("ORRERY_DISABLE_ROCM_VARLEN_ATTN", "1")
+    assert modeling._rocm_varlen_attn_available() is False
+
