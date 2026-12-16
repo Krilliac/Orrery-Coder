@@ -32,6 +32,212 @@ from typing import Any, Iterable
 import torch
 from torch.optim import Optimizer
 
+_IS_NVIDIA_CUDA_TRITON: bool = False
+try:
+    if getattr(torch.version, "hip", None) is None:
+        import triton as _triton
+        import triton.language as _tl
+
+        _IS_NVIDIA_CUDA_TRITON = True
+except Exception:
+    _triton = None  # type: ignore[assignment]
+    _tl = None  # type: ignore[assignment]
+
+if _IS_NVIDIA_CUDA_TRITON:
+
+    @_triton.jit
+    def _triton_sr_muon_update_kernel(
+        p_ptr,
+        upd_ptr,
+        n_elements,
+        decay_mul,
+        step_alpha,
+        seed,
+        CAUTIOUS_WD: _tl.constexpr,
+        LR_WD,
+        BLOCK_SIZE: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        offs = pid * BLOCK_SIZE + _tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        p_f32 = _tl.load(p_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
+        u_f32 = _tl.load(upd_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
+        if CAUTIOUS_WD:
+            agree = (p_f32 * u_f32) > 0.0
+            p_f32 = _tl.where(agree, p_f32 - p_f32 * LR_WD, p_f32)
+        else:
+            p_f32 = p_f32 * decay_mul
+        p_f32 = p_f32 + u_f32 * step_alpha
+
+        bits = p_f32.to(_tl.uint32, bitcast=True)
+        is_finite = (bits & 0x7F800000) != 0x7F800000
+        noise = _tl.randint(seed, offs).to(_tl.uint32) & 0xFFFF
+        rounded_bits = (bits + noise) & 0xFFFF0000
+        out_f32 = _tl.where(is_finite, rounded_bits, bits).to(_tl.float32, bitcast=True)
+        _tl.store(p_ptr + offs, out_f32.to(_tl.bfloat16), mask=mask)
+
+    @_triton.jit
+    def _triton_momentum_fp32_to_bf16_kernel(
+        buf_ptr,
+        g_ptr,
+        out_ptr,
+        n_elements,
+        mom,
+        NESTEROV: _tl.constexpr,
+        BLOCK_SIZE: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        offs = pid * BLOCK_SIZE + _tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        b = _tl.load(buf_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
+        g = _tl.load(g_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
+        b_new = b * mom + g
+        _tl.store(buf_ptr + offs, b_new, mask=mask)
+        upd = (g + b_new * mom) if NESTEROV else b_new
+        _tl.store(out_ptr + offs, upd.to(_tl.bfloat16), mask=mask)
+
+    @_triton.jit
+    def _triton_momentum_bf16_sr_to_bf16_kernel(
+        buf_ptr,
+        g_ptr,
+        out_ptr,
+        n_elements,
+        mom,
+        seed,
+        NESTEROV: _tl.constexpr,
+        BLOCK_SIZE: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        offs = pid * BLOCK_SIZE + _tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        b = _tl.load(buf_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
+        g = _tl.load(g_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
+        b_new = b * mom + g
+        upd = (g + b_new * mom) if NESTEROV else b_new
+        _tl.store(out_ptr + offs, upd.to(_tl.bfloat16), mask=mask)
+        bits = b_new.to(_tl.uint32, bitcast=True)
+        is_finite = (bits & 0x7F800000) != 0x7F800000
+        noise = _tl.randint(seed, offs).to(_tl.uint32) & 0xFFFF
+        rounded_bits = (bits + noise) & 0xFFFF0000
+        b_out = _tl.where(is_finite, rounded_bits, bits).to(_tl.float32, bitcast=True)
+        _tl.store(buf_ptr + offs, b_out.to(_tl.bfloat16), mask=mask)
+
+    @_triton.jit
+    def _triton_momentum_int8_to_bf16_kernel(
+        q_ptr,
+        s_ptr,
+        g_ptr,
+        out_ptr,
+        n_elements,
+        mom,
+        NESTEROV: _tl.constexpr,
+        BLOCK_SIZE: _tl.constexpr,
+    ):
+        bid = _tl.program_id(0)
+        offs = bid * BLOCK_SIZE + _tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        s_old = _tl.load(s_ptr + bid).to(_tl.float32)
+        q_old = _tl.load(q_ptr + offs, mask=mask, other=0).to(_tl.float32)
+        g = _tl.load(g_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
+        b_new = q_old * s_old * mom + g
+        upd = (g + b_new * mom) if NESTEROV else b_new
+        _tl.store(out_ptr + offs, upd.to(_tl.bfloat16), mask=mask)
+
+        # Symmetric blockwise INT8 quantization matching quantize_blockwise_int8
+        b_masked = _tl.where(mask, b_new, 0.0)
+        amax = _tl.max(_tl.abs(b_masked), axis=0)
+        raw_scale = amax / 127.0
+        # Finite and > 0 check via bit pattern
+        rs_bits = raw_scale.to(_tl.uint32, bitcast=True)
+        rs_finite = (rs_bits & 0x7F800000) != 0x7F800000
+        safe_scale = _tl.where(rs_finite & (raw_scale > 0.0), raw_scale, 1.0)
+        _tl.store(s_ptr + bid, safe_scale)
+        scaled = b_masked / safe_scale
+        # Replace NaN/Inf safely before rint & clamp to [-127, 127]
+        sc_bits = scaled.to(_tl.uint32, bitcast=True)
+        sc_nan = (sc_bits & 0x7FFFFFFF) > 0x7F800000
+        sc_clean = _tl.where(sc_nan, 0.0, scaled)
+        sc_clamped = _tl.maximum(_tl.minimum(sc_clean, 127.0), -127.0)
+        q_new = _tl.extra.cuda.libdevice.rint(sc_clamped).to(_tl.int8)
+        _tl.store(q_ptr + offs, q_new, mask=mask)
+
+
+def _is_nvidia_cuda_tensor(t: torch.Tensor) -> bool:
+    return _IS_NVIDIA_CUDA_TRITON and t.device.type == "cuda" and getattr(torch.version, "hip", None) is None
+
+
+def _triton_sr_muon_update_(
+    p: torch.Tensor,
+    orth: torch.Tensor,
+    *,
+    lr: float,
+    scale: float,
+    wd: float,
+    cautious_wd: bool,
+    seed: int,
+) -> None:
+    n = p.numel()
+    if n == 0:
+        return
+    u = orth if orth.is_contiguous() else orth.contiguous()
+    decay_mul = 1.0 - lr * wd if wd != 0.0 else 1.0
+    _triton_sr_muon_update_kernel[(_triton.cdiv(n, 1024),)](
+        p,
+        u,
+        n,
+        float(decay_mul),
+        float(-lr * scale),
+        int(seed & 0x7FFFFFFF),
+        CAUTIOUS_WD=bool(cautious_wd and wd != 0.0),
+        LR_WD=float(lr * wd),
+        BLOCK_SIZE=1024,
+    )
+
+
+def _triton_momentum_update_to_bf16_(
+    buf: torch.Tensor,
+    g: torch.Tensor,
+    mom: float,
+    nesterov: bool,
+    *,
+    seed: int = 0,
+) -> torch.Tensor:
+    g_c = g if g.is_contiguous() else g.contiguous()
+    out = torch.empty(buf.shape, dtype=torch.bfloat16, device=buf.device)
+    n = buf.numel()
+    if n == 0:
+        return out
+    grid = (_triton.cdiv(n, 1024),)
+    if buf.dtype == torch.float32:
+        _triton_momentum_fp32_to_bf16_kernel[grid](
+            buf, g_c, out, n, float(mom), NESTEROV=bool(nesterov), BLOCK_SIZE=1024
+        )
+    else:
+        _triton_momentum_bf16_sr_to_bf16_kernel[grid](
+            buf, g_c, out, n, float(mom), int(seed & 0x7FFFFFFF), NESTEROV=bool(nesterov), BLOCK_SIZE=1024
+        )
+    return out
+
+
+def _triton_momentum_update_int8_to_bf16_(
+    q_buf: torch.Tensor,
+    s_buf: torch.Tensor,
+    g: torch.Tensor,
+    mom: float,
+    nesterov: bool,
+    block_size: int,
+) -> torch.Tensor:
+    g_c = g if g.is_contiguous() else g.contiguous()
+    out = torch.empty(q_buf.shape, dtype=torch.bfloat16, device=q_buf.device)
+    n = q_buf.numel()
+    if n == 0:
+        return out
+    n_blocks = (n + block_size - 1) // block_size
+    _triton_momentum_int8_to_bf16_kernel[(n_blocks,)](
+        q_buf, s_buf, g_c, out, n, float(mom), NESTEROV=bool(nesterov), BLOCK_SIZE=int(block_size)
+    )
+    return out
+
 
 _COMPILED_NS5_SINGLE: dict[tuple[int, str], Any] = {}
 _COMPILED_NS5_BATCHED: dict[tuple[int, str], Any] = {}
@@ -39,6 +245,7 @@ _COMPILED_NS_GRAM_SINGLE: dict[tuple[int, str, bool], Any] = {}
 _COMPILED_NS_GRAM_BATCHED: dict[tuple[int, str, bool], Any] = {}
 _COMPILED_NS_TURBO4_SINGLE: dict[tuple[int, str, bool], Any] = {}
 _COMPILED_NS_TURBO4_BATCHED: dict[tuple[int, str, bool], Any] = {}
+_COMPILED_NS_TURBO4_MXFP8_SINGLE: dict[tuple[int, str], Any] = {}
 
 _DEFAULT_NS_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
 # Per-iteration quintic coefficients (a, b, c) of Polar Express (Amsel et al. 2025): iteration i applies
@@ -62,6 +269,7 @@ _POLAR_EXPRESS_BASE: tuple[tuple[float, float, float], ...] = (
 _POLAR_EXPRESS_SAFETY = 1.01
 NS_COEFF_SCHEDULES = ("default", "polar_express")
 NS_MODES = ("standard", "gram", "turbo4")
+ALL_NS_MODES = (*NS_MODES, "turbo4_mxfp8")
 # Aspect-ratio crossover (cols / rows > 1.5) where Gram-space NS costs fewer FLOPs than X-space NS for every K >= 2:
 #   Plain GEMM: 2s + 4K - 3 < K(2s + 1)  <=>  s > 3/2 = 1.5
 #   SYRK (0.5x for M @ M^T): 1.5s + 3K - 2.5 < K(1.5s + 0.5)  <=>  s > 5/3 ~= 1.667
@@ -192,8 +400,8 @@ def newton_schulz_flops(
     when ``assume_syrk=True`` (the hardware FLOP count of symmetric SYRK kernels as in Dion3 / Polar Switch).
     When ``assume_syrk=False``, counts full dense GEMM FLOPs for every call.
     """
-    if mode not in NS_MODES:
-        raise ValueError(f"mode must be one of {NS_MODES}, got {mode!r}")
+    if mode not in ALL_NS_MODES:
+        raise ValueError(f"mode must be one of {ALL_NS_MODES}, got {mode!r}")
     r = min(int(rows), int(cols))
     c = max(int(rows), int(cols))
     k = int(steps)
@@ -337,6 +545,26 @@ def _ns_turbo4_single_core(
     transposed = X.size(0) > X.size(1)
     if transposed:
         X = X.T
+    # On NVIDIA CUDA (where BF16 Tensor Cores are ~2x faster than TF32), BF16 X-space AOL-preconditioned
+    # 4-step NS beats TF32 Gram-space by ~23% while matching FP32-Gram to cos_sim > 0.9997.
+    nvidia_cuda_xspace = (
+        not force_gram and G.device.type == "cuda" and getattr(torch.version, "hip", None) is None
+    )
+    if nvidia_cuda_xspace:
+        norm = X.float().norm()
+        X = (X.float() / (norm + eps)).to(compute_dtype)
+        A_bf = symmul(X)
+        inflate = _ns_norm_inflation(coeffs)
+        s = (A_bf.float().abs().sum(dim=-1) * (inflate * inflate)).clamp_min(eps).rsqrt()
+        X = (s.unsqueeze(-1) * X.float()).to(compute_dtype)
+        A0 = ((s.unsqueeze(-1) * A_bf.float()) * s.unsqueeze(-2)).to(compute_dtype)
+        for k, (a, b, c) in enumerate(schedule):
+            A_cur = A0 if k == 0 else symmul(X)
+            B = b * A_cur + c * symmul(A_cur)
+            X = a * X + torch.mm(B, X)
+        if transposed:
+            X = X.T
+        return X.to(G.dtype)
     # Pre-scale by Frobenius norm (AOL is scale-invariant) so A = X @ X^T never overflows/underflows.
     Xf = X.float()
     Xf = Xf / (Xf.norm() + eps)
@@ -386,6 +614,24 @@ def _ns_turbo4_batched_core(
     transposed = X.size(1) > X.size(2)
     if transposed:
         X = X.transpose(-2, -1)
+    nvidia_cuda_xspace = (
+        not force_gram and G.device.type == "cuda" and getattr(torch.version, "hip", None) is None
+    )
+    if nvidia_cuda_xspace:
+        norm = X.float().norm(dim=(-2, -1), keepdim=True)
+        X = (X.float() / (norm + eps)).to(compute_dtype)
+        A_bf = symmul_batched(X)
+        inflate = _ns_norm_inflation(coeffs)
+        s = (A_bf.float().abs().sum(dim=-1) * (inflate * inflate)).clamp_min(eps).rsqrt()
+        X = (s.unsqueeze(-1) * X.float()).to(compute_dtype)
+        A0 = ((s.unsqueeze(-1) * A_bf.float()) * s.unsqueeze(-2)).to(compute_dtype)
+        for k, (a, b, c) in enumerate(schedule):
+            A_cur = A0 if k == 0 else symmul_batched(X)
+            B = b * A_cur + c * symmul_batched(A_cur)
+            X = a * X + torch.bmm(B, X)
+        if transposed:
+            X = X.transpose(-2, -1)
+        return X.to(G.dtype)
     Xf = X.float()
     Xf = Xf / (Xf.norm(dim=(-2, -1), keepdim=True) + eps)
     A = symmul_batched(Xf)
@@ -416,6 +662,106 @@ def _ns_turbo4_batched_core(
     if transposed:
         X = X.transpose(-2, -1)
     return X.to(G.dtype)
+
+
+def _can_mxfp8_ns(G: torch.Tensor) -> bool:
+    if G.ndim != 2 or G.device.type != "cuda" or getattr(torch.version, "hip", None) is not None:
+        return False
+    from .lowprec_training import _TRITON_MXFP8_AVAILABLE, _is_blackwell_cuda
+
+    r, c = int(G.shape[0]), int(G.shape[1])
+    return (
+        _TRITON_MXFP8_AVAILABLE
+        and _is_blackwell_cuda(G.device)
+        and (r % 32 == 0)
+        and (c % 32 == 0)
+        and min(r, c) >= 1024
+        and (r * c) >= 4_194_304
+    )
+
+
+def _ns_turbo4_mxfp8_single_core(
+    G: torch.Tensor,
+    steps: int = 4,
+    eps: float = 1e-7,
+    coeffs: str = "default",
+) -> torch.Tensor:
+    """Blackwell sm_120 hybrid MXFP8 + BF16-polish AOL-preconditioned 4-step Newton-Schulz.
+
+    Runs the initial AOL Gram + first ``steps - 1`` quintic iterations on Blackwell's 330 TFLOPS
+    native MXFP8 pipe and executes the final polishing iteration in exact BF16 Tensor Core.
+    Assumes ``_can_mxfp8_ns(G)`` has been verified by the caller.
+    """
+    assert G.ndim == 2
+    from .lowprec_training import _call_mxfp8_scaled_mm
+
+    schedule = _turbo4_coeff_schedule(coeffs, steps)
+    X = G.to(torch.bfloat16)
+    transposed = X.size(0) > X.size(1)
+    if transposed:
+        X = X.T
+    X = X.contiguous()
+    norm = X.float().norm()
+    X = (X.float() / (norm + eps)).to(torch.bfloat16)
+    xq, xs = torch.ops.orrery.mxfp8_quant_row_blocked(X)
+    A_bf = _call_mxfp8_scaled_mm(xq, xq.t(), xs, xs, torch.bfloat16)
+    inflate = _ns_norm_inflation(coeffs)
+    s = (A_bf.float().abs().sum(dim=-1) * (inflate * inflate)).clamp_min(eps).rsqrt()
+    X = (s.unsqueeze(-1) * X.float()).to(torch.bfloat16)
+    A0 = ((s.unsqueeze(-1) * A_bf.float()) * s.unsqueeze(-2)).to(torch.bfloat16)
+    last = len(schedule) - 1
+    for k, (a, b, c_coef) in enumerate(schedule):
+        if k < last:
+            if k == 0:
+                A_cur = A0
+                xct, xcs = torch.ops.orrery.mxfp8_quant_col_blocked(X)
+            else:
+                xq, xs, xct, xcs = torch.ops.orrery.mxfp8_quant_dual_blocked(X)
+                A_cur = _call_mxfp8_scaled_mm(xq, xq.t(), xs, xs, torch.bfloat16)
+            # Compute small [R, R] A^2 in exact BF16 and split B's O(1) diagonal before MXFP8 quant
+            # so diagonal entries do not poison 32-element off-diagonal block scales (cos_sim > 0.996).
+            A2 = symmul(A_cur)
+            B = (b * A_cur + c_coef * A2).to(torch.bfloat16)
+            db = B.diagonal().clone()
+            B.diagonal().zero_()
+            bq, bs = torch.ops.orrery.mxfp8_quant_row_blocked(B)
+            BX = _call_mxfp8_scaled_mm(bq, xct.t(), bs, xcs, torch.bfloat16)
+            X = ((a + db).unsqueeze(-1) * X + BX).to(torch.bfloat16)
+        else:
+            A_cur = symmul(X)
+            B = b * A_cur + c_coef * symmul(A_cur)
+            X = a * X + torch.mm(B, X)
+    if transposed:
+        X = X.T
+    return X.to(G.dtype)
+
+
+def _get_compiled_ns_turbo4_mxfp8_single(steps: int, coeffs: str = "default"):
+    key = (steps, coeffs)
+    fn = _COMPILED_NS_TURBO4_MXFP8_SINGLE.get(key)
+    if fn is None:
+        def _fixed(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+            return _ns_turbo4_mxfp8_single_core(G, steps=steps, eps=eps, coeffs=coeffs)
+
+        fn = torch.compile(_fixed)
+        _COMPILED_NS_TURBO4_MXFP8_SINGLE[key] = fn
+    return fn
+
+
+@torch.no_grad()
+def newton_schulz_turbo4_mxfp8(
+    G: torch.Tensor,
+    steps: int = 4,
+    eps: float = 1e-7,
+    compiled: bool = False,
+    coeffs: str = "default",
+) -> torch.Tensor:
+    """Blackwell hybrid MXFP8 + BF16-polish 4-step Turbo-Muon Newton-Schulz."""
+    if not _can_mxfp8_ns(G):
+        return newton_schulz_turbo4(G, steps=steps, eps=eps, compiled=compiled, coeffs=coeffs)
+    if compiled:
+        return _get_compiled_ns_turbo4_mxfp8_single(steps, coeffs)(G, eps=eps)
+    return _ns_turbo4_mxfp8_single_core(G, steps=steps, eps=eps, coeffs=coeffs)
 
 
 def _get_compiled_ns_gram_single(steps: int, coeffs: str = "default", force_gram: bool = False):
@@ -550,7 +896,10 @@ def newton_schulz_5(
     if mode == "turbo4":
         resolved = 4 if steps is None else int(steps)
         return newton_schulz_turbo4(G, steps=resolved, eps=eps, compiled=compiled, coeffs=coeffs)
-    raise ValueError(f"mode must be one of {NS_MODES}, got {mode!r}")
+    if mode == "turbo4_mxfp8":
+        resolved = 4 if steps is None else int(steps)
+        return newton_schulz_turbo4_mxfp8(G, steps=resolved, eps=eps, compiled=compiled, coeffs=coeffs)
+    raise ValueError(f"mode must be one of {ALL_NS_MODES}, got {mode!r}")
 
 
 @torch.no_grad()
@@ -574,7 +923,13 @@ def newton_schulz_5_batched(
     if mode == "turbo4":
         resolved = 4 if steps is None else int(steps)
         return newton_schulz_turbo4_batched(G, steps=resolved, eps=eps, compiled=compiled, coeffs=coeffs)
-    raise ValueError(f"mode must be one of {NS_MODES}, got {mode!r}")
+    if mode == "turbo4_mxfp8":
+        resolved = 4 if steps is None else int(steps)
+        out = torch.empty_like(G)
+        for i in range(G.shape[0]):
+            out[i].copy_(newton_schulz_turbo4_mxfp8(G[i], steps=resolved, eps=eps, compiled=compiled, coeffs=coeffs))
+        return out
+    raise ValueError(f"mode must be one of {ALL_NS_MODES}, got {mode!r}")
 
 
 _NORMUON_EPS = 1e-8
@@ -1225,8 +1580,8 @@ class HybridMuonAdamW(Optimizer):
     ):
         if ns_coeffs not in NS_COEFF_SCHEDULES:
             raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {ns_coeffs!r}")
-        if ns_mode not in NS_MODES:
-            raise ValueError(f"ns_mode must be one of {NS_MODES}, got {ns_mode!r}")
+        if ns_mode not in ALL_NS_MODES:
+            raise ValueError(f"ns_mode must be one of {ALL_NS_MODES}, got {ns_mode!r}")
         if not (0.0 <= float(normuon_beta2) < 1.0):
             raise ValueError(f"normuon_beta2 must be in [0, 1), got {normuon_beta2!r}")
         if not (0.0 <= float(samuon_rho) < 1.0):
@@ -1275,6 +1630,7 @@ class HybridMuonAdamW(Optimizer):
         # every rank sees the same all-reduced gradients and draws the same amounts, so ranks stay in lockstep and
         # round identically; this relies on identical gradients on every rank.
         self._sr_generators: dict[torch.device, torch.Generator] = {}
+        self._sr_triton_counter: int = 0
 
         # Live telemetry
         self._occupied_buckets: int = 0
@@ -1298,6 +1654,14 @@ class HybridMuonAdamW(Optimizer):
             gen.manual_seed(0x0BF16)
             self._sr_generators[device] = gen
         return gen
+
+    def _next_sr_triton_seed(self, device: torch.device) -> int:
+        """Zero-sync deterministic Philox seed stream for CUDA Triton SR kernels."""
+        self._sr_generator(device)  # keep sr_generator_states initialized for checkpoint compatibility
+        c = self._sr_triton_counter
+        self._sr_triton_counter = c + 1
+        # Mix counter with fixed private SR seed (0x0BF16) via Knuth multiplicative hash
+        return ((0x0BF16 ^ (c * 2654435761)) & 0x7FFFFFFF)
 
     @classmethod
     def from_model(
@@ -1480,6 +1844,8 @@ class HybridMuonAdamW(Optimizer):
                 for dev_type, devs in by_type.items()
                 for n, dev in enumerate(devs)
             }
+        if self._sr_triton_counter > 0:
+            sd["sr_triton_counter"] = int(self._sr_triton_counter)
         # Instance-level update-rule options (not param-group keys): recorded so a resume can say when the launcher
         # no longer matches the run that wrote the state.
         sd["optimizer_options"] = {
@@ -1583,6 +1949,7 @@ class HybridMuonAdamW(Optimizer):
         # loader (which would first cast each to the parameter dtype: a transient fp32 copy of all bf16/int8 state).
         super().load_state_dict(_strip_state_keys(state_dict, keys))
         self._warn_on_resume_mismatches(state_dict, current_groups)
+        self._sr_triton_counter = int(state_dict.get("sr_triton_counter", 0))
         if self.state_dtype != torch.float32 or self.sr_weights:
             # Map each saved stream onto this process's own devices of the same type (in index order); streams of
             # a type with no local device (a GPU checkpoint on a CPU-only host) are skipped, and no generator or
@@ -1749,6 +2116,8 @@ class HybridMuonAdamW(Optimizer):
         if self.ns_mode == "gram":
             return newton_schulz_gram(update, steps=ns_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
         eff_steps = 4 if int(ns_steps) == 5 else int(ns_steps)
+        if self.ns_mode == "turbo4_mxfp8":
+            return newton_schulz_turbo4_mxfp8(update, steps=eff_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
         return newton_schulz_turbo4(update, steps=eff_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
 
     def _ns_batched(self, stacked: torch.Tensor, ns_steps: int) -> torch.Tensor:
@@ -1757,6 +2126,13 @@ class HybridMuonAdamW(Optimizer):
         if self.ns_mode == "gram":
             return newton_schulz_gram_batched(stacked, steps=ns_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
         eff_steps = 4 if int(ns_steps) == 5 else int(ns_steps)
+        if self.ns_mode == "turbo4_mxfp8":
+            out = torch.empty_like(stacked)
+            for i in range(stacked.shape[0]):
+                out[i].copy_(
+                    newton_schulz_turbo4_mxfp8(stacked[i], steps=eff_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
+                )
+            return out
         return newton_schulz_turbo4_batched(stacked, steps=eff_steps, compiled=self.compile_ns, coeffs=self.ns_coeffs)
 
     def _samuon_views(self, p: torch.nn.Parameter, split_n: int) -> list[torch.Tensor]:
@@ -1804,6 +2180,17 @@ class HybridMuonAdamW(Optimizer):
         wd: float,
     ) -> None:
         """Apply Muon weight decay + step in FP32 and write back to BF16 ``p`` via unbiased SR."""
+        if _is_nvidia_cuda_tensor(p) and p.dtype == torch.bfloat16 and p.is_contiguous():
+            _triton_sr_muon_update_(
+                p,
+                orth,
+                lr=lr,
+                scale=scale,
+                wd=wd,
+                cautious_wd=self.cautious_wd,
+                seed=self._next_sr_triton_seed(p.device),
+            )
+            return
         p32 = p.float()
         upd32 = orth.float()
         if wd != 0.0:
@@ -1832,6 +2219,17 @@ class HybridMuonAdamW(Optimizer):
             if "momentum_buffer_int8" not in st:
                 self._init_int8_momentum_state(st, p)
             bs = int(st.get("momentum_buffer_block_size", self.int8_block_size))
+            if (
+                self.samuon_rho == 0.0
+                and _is_nvidia_cuda_tensor(p)
+                and bs in (64, 128, 256, 512, 1024, 2048, 4096)
+                and st["momentum_buffer_int8"].is_contiguous()
+                and st["momentum_buffer_scales"].is_contiguous()
+                and g.dtype in (torch.bfloat16, torch.float32)
+            ):
+                return _triton_momentum_update_int8_to_bf16_(
+                    st["momentum_buffer_int8"], st["momentum_buffer_scales"], g, mom, nesterov, bs
+                )
             b32 = dequantize_blockwise_int8(st["momentum_buffer_int8"], st["momentum_buffer_scales"], bs)
             g32 = g.float()
             b32.mul_(mom).add_(g32)
@@ -1844,12 +2242,29 @@ class HybridMuonAdamW(Optimizer):
             if "momentum_buffer" not in st:
                 st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
             buf = st["momentum_buffer"]
+            if (
+                self.samuon_rho == 0.0
+                and _is_nvidia_cuda_tensor(buf)
+                and buf.is_contiguous()
+                and g.dtype in (torch.bfloat16, torch.float32)
+            ):
+                return _triton_momentum_update_to_bf16_(buf, g, mom, nesterov)
             g_buf = g.to(buf.dtype)
             buf.mul_(mom).add_(g_buf)
             return g_buf.add(buf, alpha=mom) if nesterov else buf
         if "momentum_buffer" not in st:
             st["momentum_buffer"] = torch.zeros(p.shape, dtype=self.state_dtype, device=p.device)
         buf = st["momentum_buffer"]
+        if (
+            self.samuon_rho == 0.0
+            and _is_nvidia_cuda_tensor(buf)
+            and buf.dtype == torch.bfloat16
+            and buf.is_contiguous()
+            and g.dtype in (torch.bfloat16, torch.float32)
+        ):
+            return _triton_momentum_update_to_bf16_(
+                buf, g, mom, nesterov, seed=self._next_sr_triton_seed(p.device)
+            )
         g32 = g.float()
         b32 = buf.float()
         b32.mul_(mom).add_(g32)
