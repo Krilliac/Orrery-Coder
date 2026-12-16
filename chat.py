@@ -133,7 +133,7 @@ def main(argv=None):
         if device.type == 'cuda':
             from orrery.low_precision import configure_cuda_inference
             from orrery.modeling_orrery import set_attention_backend
-            set_attention_backend(model, 'cudnn')
+            set_attention_backend(model, 'auto' if getattr(torch.version, 'hip', None) is not None else 'cudnn')
             configure_cuda_inference(
                 model,
                 device,

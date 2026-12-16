@@ -45,7 +45,8 @@ def main(argv=None):
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True, **load_kw)
     place_model_on_device(model, device, "cpu" if model.config.use_engram else "off")
     model.tie_weights()
-    set_attention_backend(model, "cudnn" if device.type == "cuda" else "auto")
+    _cuda_attn = "auto" if getattr(torch.version, "hip", None) is not None else "cudnn"
+    set_attention_backend(model, _cuda_attn if device.type == "cuda" else "auto")
     if device.type == "cuda":
         from orrery.low_precision import configure_cuda_inference
 
