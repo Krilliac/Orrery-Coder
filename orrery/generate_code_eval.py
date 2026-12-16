@@ -9,7 +9,7 @@ from transformers import PreTrainedTokenizerFast
 
 from orrery.coder_chat import generate_responses
 from orrery.coder_retrieval import ExampleIndex
-from orrery.modeling_orrery import OrreryForCausalLM
+from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend
 from orrery.posttrain_code import configure_chat_tokenizer
 from orrery.train_lm import place_model_on_device
 
@@ -22,6 +22,9 @@ def main():
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--dtype", choices=("native", "bf16", "fp8", "mxfp8", "int4", "nvfp4"), default="bf16")
+    parser.add_argument("--quantize-lm-head", action="store_true")
+    parser.add_argument("--no-fast-inference", action="store_true")
     parser.add_argument("--retrieval-index", type=Path)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=1)
@@ -33,10 +36,18 @@ def main():
     if not rows or len({r["id"] for r in rows}) != len(rows):
         raise ValueError("Expect a nonempty set of uniquely named prompts")
     tokenizer = configure_chat_tokenizer(PreTrainedTokenizerFast.from_pretrained(args.model, local_files_only=True))
-    model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True)
     device = torch.device(args.device)
+    load_kw = {"dtype": torch.bfloat16} if (device.type == "cuda" and args.dtype != "native") else {}
+    model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True, **load_kw)
     place_model_on_device(model, device, "cpu" if model.config.use_engram else "off")
     model.tie_weights()
+    set_attention_backend(model, "cudnn" if device.type == "cuda" else "auto")
+    if device.type == "cuda" and not args.no_fast_inference:
+        quant_mode = {"fp8": "fp8_tw", "mxfp8": "mxfp8", "int4": "int4", "nvfp4": "nvfp4"}.get(args.dtype)
+        try:
+            model.enable_fast_inference(dtype=quant_mode, quantize_lm_head=args.quantize_lm_head)
+        except (ValueError, RuntimeError):
+            pass
     torch.manual_seed(args.seed)
     index = ExampleIndex(args.retrieval_index) if args.retrieval_index else None
     start = time.monotonic()

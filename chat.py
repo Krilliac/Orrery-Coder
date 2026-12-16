@@ -60,8 +60,12 @@ def respond(model, tokenizer, messages, device, max_new_tokens):
         raise ValueError(f'Context limit: {width} prompt tokens + {max_new_tokens} output tokens '
             f'exceeds {limit}. Shorten the prompt, lower --max-new-tokens, or use /reset.')
     inputs = {key: value.to(device) for key, value in tokens.items()}
+    # Single unpadded prompt: omit all-ones attention_mask so GQA uses the fast causal SDPA kernel.
+    am = inputs.get('attention_mask')
+    if am is not None and am.shape[0] == 1 and bool(am.all().item()):
+        inputs.pop('attention_mask')
     options = dict(max_new_tokens=max_new_tokens, do_sample=False, use_cache=True,
-        eos_token_id=end_token_ids(model, tokenizer))
+        logits_to_keep=1, eos_token_id=end_token_ids(model, tokenizer))
     if tokenizer.pad_token_id is not None:
         options['pad_token_id'] = tokenizer.pad_token_id
     model.eval()
@@ -93,8 +97,10 @@ def main(argv=None):
     parser.add_argument('checkpoint', help='Packaged checkpoint name, e.g. dense-214m or moe-1b')
     parser.add_argument('--prompt', help='One prompt; omit for interactive chat')
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
-    parser.add_argument('--dtype', choices=('native', 'bf16', 'int4'), default='native',
-                        help='Inference weight format. int4 requires CUDA and TorchAO.')
+    parser.add_argument('--dtype', choices=('native', 'bf16', 'fp8', 'mxfp8', 'int4', 'nvfp4'), default='native',
+                        help='Inference weight format. Low-precision modes require CUDA.')
+    parser.add_argument('--no-fast-inference', action='store_true',
+                        help='Disable fused Triton + CUDA-Graph fast decode path on eligible CUDA models.')
     parser.add_argument('--max-new-tokens', type=int, default=192)
     parser.add_argument('--trust-remote-code', action='store_true',
                         help='Run Python files bundled in the checkpoint (auto_map). Off by default; '
@@ -107,8 +113,8 @@ def main(argv=None):
         parser.error('--max-new-tokens must be 1..1024 and --threads must be 1..32')
     if args.prompt is not None and not args.prompt.strip():
         parser.error('--prompt must not be empty')
-    if args.dtype == 'int4' and args.device != 'cuda':
-        parser.error('--dtype int4 requires --device cuda')
+    if args.dtype in ('fp8', 'mxfp8', 'int4', 'nvfp4') and args.device != 'cuda':
+        parser.error(f'--dtype {args.dtype} requires --device cuda')
     local = Path(__file__).resolve().parent / 'checkpoints' / args.checkpoint
     if not local.is_dir():
         parser.error('unknown checkpoint: local checkpoint directory is missing')
@@ -119,18 +125,33 @@ def main(argv=None):
         if device.type == 'cuda' and not torch.cuda.is_available():
             raise ValueError('CUDA is unavailable; use the default --device cpu.')
         # These calls never resolve a Hub identifier or fetch remote model/code files.
-        if args.dtype == 'int4':
-            from low_precision import pack_large_linears
-            try:
-                import torchao.quantization
-            except ImportError as exc:
-                raise ValueError('For INT4, install torchao==0.18.0 in the Torch environment.') from exc
-        precision = {'dtype': torch.bfloat16} if args.dtype in ('bf16', 'int4') else {}
+        precision = {'dtype': torch.bfloat16} if args.dtype in ('bf16', 'fp8', 'mxfp8', 'int4', 'nvfp4') else {}
         tokenizer, model = load_checkpoint(local, trust_remote_code=args.trust_remote_code, **precision)
         place_model(model, device)
         model.tie_weights()
-        if args.dtype == 'int4':
-            pack_large_linears(model.eval(), device)
+        model.eval()
+        if device.type == 'cuda':
+            from orrery.modeling_orrery import set_attention_backend
+            set_attention_backend(model, 'cudnn')
+            quant_mode = {'fp8': 'fp8_tw', 'mxfp8': 'mxfp8', 'int4': 'int4', 'nvfp4': 'nvfp4'}.get(args.dtype)
+            use_fast = (not args.no_fast_inference) and hasattr(model, 'enable_fast_inference')
+            fast_ok = False
+            if use_fast:
+                try:
+                    model.enable_fast_inference(dtype=quant_mode or ('bf16' if args.dtype == 'bf16' else None))
+                    fast_ok = True
+                except (ValueError, RuntimeError):
+                    fast_ok = False
+            if not fast_ok and args.dtype == 'int4':
+                from low_precision import pack_large_linears
+                try:
+                    import torchao.quantization  # noqa: F401
+                except ImportError as exc:
+                    raise ValueError('For INT4, install torchao==0.18.0 in the Torch environment.') from exc
+                pack_large_linears(model, device)
+            elif not fast_ok and quant_mode is not None:
+                from orrery.low_precision import quantize_model_for_inference
+                quantize_model_for_inference(model, quant_mode)
     except ImportError:
         print('Install Torch and Transformers in this Python environment first.', file=sys.stderr)
         return 1
