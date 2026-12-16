@@ -72,13 +72,18 @@ def generate_responses(model, tokenizer, prompts: list, device, max_new_tokens=2
     options = dict(
         max_new_tokens=max_new_tokens, do_sample=temperature > 0,
         eos_token_id=[tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")],
-        pad_token_id=tokenizer.pad_token_id, use_cache=True,
+        pad_token_id=tokenizer.pad_token_id, use_cache=True, logits_to_keep=1,
     )
     if temperature > 0:
         options.update(temperature=temperature, top_p=0.95)
     model.eval()
-    with torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.no_grad():
-        generated = model.generate(input_ids=ids, attention_mask=mask, **options)
+    has_fast = getattr(model, "_fast_inference_engine", None) is not None
+    with torch.no_grad():
+        if device.type == "cuda" and not has_fast:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                generated = model.generate(input_ids=ids, attention_mask=mask, **options)
+        else:
+            generated = model.generate(input_ids=ids, attention_mask=mask, **options)
     tails = decode_tails(tokenizer, generated[:, width:].tolist(), tool_mode)
     return [prefix + tail.rstrip() if prefix else tail.strip()
             for prefix, tail in zip(prefixes, tails, strict=True)]
@@ -138,22 +143,38 @@ def main(argv=None):
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    p.add_argument("--dtype", choices=("native", "bf16", "fp8", "mxfp8", "int4", "nvfp4"), default="bf16")
+    p.add_argument("--quantize-lm-head", action="store_true")
+    p.add_argument("--no-fast-inference", action="store_true")
     args = p.parse_args(argv)
     if args.system is not None and (not args.interactive or not args.system.strip()):
         p.error("--system needs nonempty text and --interactive")
     if args.interactive and args.assistant_prefix is not None:
         p.error("--assistant-prefix applies to one answer; use --prompt or --messages-file")
     device = torch.device(args.device)
+    if args.dtype in ("fp8", "mxfp8", "int4", "nvfp4") and device.type != "cuda":
+        p.error(f"--dtype {args.dtype} requires --device cuda")
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA is unavailable")
     tokenizer = configure_chat_tokenizer(
         PreTrainedTokenizerFast.from_pretrained(args.model, local_files_only=True), args.tool_mode
     )
-    model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True)
+    load_kw = {"dtype": torch.bfloat16} if (device.type == "cuda" and args.dtype != "native") else {}
+    model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True, **load_kw)
     from orrery.train_lm import place_model_on_device
     place_model_on_device(model,device,"cpu" if model.config.use_engram else "off")
     model.tie_weights()
     set_attention_backend(model, "cudnn" if device.type == "cuda" else "auto")
+    if device.type == "cuda":
+        from orrery.low_precision import configure_cuda_inference
+
+        configure_cuda_inference(
+            model,
+            device,
+            args.dtype,
+            quantize_lm_head=args.quantize_lm_head,
+            use_fast_inference=(not args.no_fast_inference),
+        )
     if args.interactive:
         if args.retrieval_index:
             from orrery.coder_retrieval import ExampleIndex

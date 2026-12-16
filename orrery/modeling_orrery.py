@@ -191,6 +191,8 @@ class RotaryEmbedding(nn.Module):
         self._sin_cache: torch.Tensor | None = None
         self._cached_len: int = 0
         self._cached_device: torch.device | None = None
+        # Inference-only pre-cast tables keyed by (dtype, device); _cos_cache/_sin_cache stay strictly FP32.
+        self._typed_cache: dict[tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor, int]] = {}
 
     def set_theta(self, theta: float) -> None:
         """Update the RoPE base frequency (e.g. ABF context extension on resume) and invalidate cached tables."""
@@ -202,6 +204,7 @@ class RotaryEmbedding(nn.Module):
         self._sin_cache = None
         self._cached_len = 0
         self._cached_device = None
+        self._typed_cache.clear()
 
     def _inv_freq(self, device: torch.device) -> torch.Tensor:
         return 1.0 / (
@@ -217,6 +220,7 @@ class RotaryEmbedding(nn.Module):
         self._sin_cache = emb.sin()
         self._cached_len = seq_len
         self._cached_device = device
+        self._typed_cache.clear()
 
     def _ensure_cache(self, need: int, device: torch.device):
         if (
@@ -248,6 +252,20 @@ class RotaryEmbedding(nn.Module):
             length = int(seq_len)
             need = max(1, start + length)
             self._ensure_cache(need, device=dev)
+            if (
+                dtype != torch.float32
+                and not torch.is_grad_enabled()
+                and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+            ):
+                key = (dtype, dev)
+                tc = self._typed_cache.get(key)
+                if tc is None or tc[2] != self._cached_len:
+                    c_cast = self._cos_cache.to(dtype)
+                    s_cast = self._sin_cache.to(dtype)
+                    self._typed_cache[key] = (c_cast, s_cast, self._cached_len)
+                else:
+                    c_cast, s_cast, _ = tc
+                return c_cast[start : start + length].unsqueeze(0), s_cast[start : start + length].unsqueeze(0)
             cos = self._cos_cache[start : start + length].to(dtype).unsqueeze(0)
             sin = self._sin_cache[start : start + length].to(dtype).unsqueeze(0)
             return cos, sin
@@ -1921,17 +1939,31 @@ class GroupedQueryAttention(nn.Module):
             attn_out = self._doc_attention(q, k, v, attn_ctx)
         elif attention_mask is not None:
             # attention_mask: [B, kv_len] (1=real token, 0=pad)
-            past_len = kv_len - seq_len
-            q_idx = torch.arange(seq_len, device=q.device).unsqueeze(1) + past_len
-            k_idx = torch.arange(kv_len, device=q.device).unsqueeze(0)
-            causal = (k_idx <= q_idx).unsqueeze(0).unsqueeze(0)  # [1, 1, T, KV]
-            key_valid = attention_mask.bool().unsqueeze(1).unsqueeze(2)  # [B, 1, 1, KV]
-            mask = causal & key_valid
-            # Guard against all-False rows (e.g., left-padded query positions) which yield NaN in SDPA
-            has_any = mask.any(dim=-1, keepdim=True)
-            diag = (k_idx == q_idx).unsqueeze(0).unsqueeze(0)
-            mask = mask | (~has_any & diag)
-            attn_out = self._sdpa(q, k, v, attn_mask=mask, is_causal=False)
+            if seq_len == 1 and not self.training:
+                # Single-token decode: every cached key satisfies k_idx <= q_idx = kv_len - 1.
+                mask = attention_mask.bool().unsqueeze(1).unsqueeze(2)  # [B, 1, 1, KV]
+                has_any = mask.any(dim=-1, keepdim=True)
+                if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+                    # Preserve NaN guard on all-False rows without allocating full arange/causal grids
+                    mask = mask.clone()
+                    mask[..., -1:] = mask[..., -1:] | (~has_any)
+                else:
+                    diag = torch.zeros((1, 1, 1, kv_len), dtype=torch.bool, device=q.device)
+                    diag[..., -1] = True
+                    mask = mask | (~has_any & diag)
+                attn_out = self._sdpa(q, k, v, attn_mask=mask, is_causal=False)
+            else:
+                past_len = kv_len - seq_len
+                q_idx = torch.arange(seq_len, device=q.device).unsqueeze(1) + past_len
+                k_idx = torch.arange(kv_len, device=q.device).unsqueeze(0)
+                causal = (k_idx <= q_idx).unsqueeze(0).unsqueeze(0)  # [1, 1, T, KV]
+                key_valid = attention_mask.bool().unsqueeze(1).unsqueeze(2)  # [B, 1, 1, KV]
+                mask = causal & key_valid
+                # Guard against all-False rows (e.g., left-padded query positions) which yield NaN in SDPA
+                has_any = mask.any(dim=-1, keepdim=True)
+                diag = (k_idx == q_idx).unsqueeze(0).unsqueeze(0)
+                mask = mask | (~has_any & diag)
+                attn_out = self._sdpa(q, k, v, attn_mask=mask, is_causal=False)
         elif seq_len == kv_len:
             attn_out = self._sdpa(q, k, v, is_causal=True)
         elif seq_len == 1:
@@ -5046,6 +5078,119 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         else:
             out["past_key_values"] = past_key_values
         return out
+
+    def enable_fast_inference(
+        self,
+        *,
+        dtype: str | None = None,
+        max_seq_len: int | None = None,
+        use_cuda_graph: bool = True,
+        quantize_lm_head: bool = False,
+    ) -> dict[str, Any]:
+        """Attach `OrreryFastInferenceEngine` (fused Triton + static KV cache + CUDA-Graph decode) for CUDA `generate()`.
+
+        Optionally converts linear weights to Blackwell low-precision (`fp8_tw`, `mxfp8`, `int4`, `nvfp4`).
+        Returns status metadata; leaves non-eligible or CPU models untouched when called safely via try/except.
+        """
+        from orrery.low_precision import (
+            OrreryFastInferenceEngine,
+            is_fast_engine_eligible,
+            quantize_model_for_inference,
+        )
+
+        if self.model.embed_tokens.weight.device.type != "cuda":
+            raise ValueError("enable_fast_inference requires the model to be placed on a CUDA device.")
+        if not is_fast_engine_eligible(self):
+            raise ValueError("This Orrery architecture is not eligible for OrreryFastInferenceEngine.")
+        self.eval()
+        quant_info = None
+        if dtype is not None and dtype != "bf16":
+            quant_info = quantize_model_for_inference(
+                self, dtype, quantize_lm_head=quantize_lm_head
+            )
+        cap = int(max_seq_len) if max_seq_len is not None else min(int(self.config.max_position_embeddings), 4096)
+        self._fast_inference_engine = OrreryFastInferenceEngine(
+            self,
+            max_seq_len=cap,
+            use_cuda_graph=use_cuda_graph,
+        )
+        return {"enabled": True, "max_seq_len": cap, "cuda_graph": bool(use_cuda_graph), "quant": quant_info}
+
+    def disable_fast_inference(self) -> None:
+        """Detach any active `OrreryFastInferenceEngine` so `generate()` uses standard HF generation."""
+        self._fast_inference_engine = None
+
+    def generate(self, *args, **kwargs):
+        engine = getattr(self, "_fast_inference_engine", None)
+        if engine is not None and not self.training:
+            input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
+            unsupported_keys = (
+                "inputs_embeds",
+                "past_key_values",
+                "cache",
+                "logits_processor",
+                "stopping_criteria",
+                "prefix_allowed_tokens_fn",
+                "synced_gpus",
+                "streamer",
+                "generation_config",
+                "assistant_model",
+                "prompt_lookup_num_tokens",
+            )
+            num_beams = int(kwargs.get("num_beams", 1) or 1)
+            num_return = int(kwargs.get("num_return_sequences", 1) or 1)
+            rep_pen = kwargs.get("repetition_penalty")
+            top_k = kwargs.get("top_k")
+            use_cache = kwargs.get("use_cache", True)
+            max_new = kwargs.get("max_new_tokens")
+            min_new = int(kwargs.get("min_new_tokens", 0) or 0)
+            eos_raw = kwargs.get("eos_token_id", getattr(self.generation_config, "eos_token_id", None))
+            can_fast = (
+                isinstance(input_ids, torch.Tensor)
+                and input_ids.ndim == 2
+                and input_ids.device.type == "cuda"
+                and use_cache is not False
+                and num_beams == 1
+                and num_return == 1
+                and (rep_pen is None or float(rep_pen) == 1.0)
+                and (top_k is None or int(top_k) == 0)
+                and max_new is not None
+                and int(max_new) >= 1
+                and int(input_ids.shape[1]) + int(max_new) <= engine.max_seq_len
+                and not kwargs.get("return_dict_in_generate", False)
+                and not kwargs.get("output_scores", False)
+                and not kwargs.get("output_logits", False)
+                and not any(kwargs.get(k) is not None for k in unsupported_keys)
+                and not (min_new > 0 and eos_raw is not None)
+            )
+            if can_fast:
+                do_sample = bool(kwargs.get("do_sample", False))
+                temperature = float(kwargs.get("temperature", 1.0)) if do_sample else 0.0
+                top_p = float(kwargs.get("top_p", 1.0)) if do_sample else 1.0
+                if isinstance(eos_raw, int):
+                    eos_ids: list[int] | None = [eos_raw]
+                elif isinstance(eos_raw, (list, tuple)):
+                    eos_ids = [int(v) for v in eos_raw if isinstance(v, int)]
+                else:
+                    eos_ids = None
+                pad_id = kwargs.get("pad_token_id", getattr(self.config, "pad_token_id", 0))
+                pad_id = 0 if pad_id is None else int(pad_id)
+                attn_mask = kwargs.get("attention_mask")
+                if attn_mask is not None and attn_mask.shape[0] == 1:
+                    # Single sequence: if unpadded (all ones), drop mask for fast CUDNN causal SDPA
+                    if bool(attn_mask.all().item()):
+                        attn_mask = None
+                full_ids, _, _ = engine.generate_tokens(
+                    input_ids,
+                    attention_mask=attn_mask,
+                    max_new_tokens=int(max_new),
+                    temperature=temperature,
+                    top_p=top_p,
+                    eos_token_ids=eos_ids,
+                    pad_token_id=pad_id,
+                )
+                return full_ids
+        return super().generate(*args, **kwargs)
 
 
 OrreryModel.register_for_auto_class("AutoModel")
