@@ -138,6 +138,7 @@ from orrery.modeling_orrery import (  # noqa: E402
 )
 from orrery.release_hygiene import copy_remote_code, scrub_release_files  # noqa: E402
 from orrery.muon import (  # noqa: E402
+    ALL_NS_MODES,
     NS_MODES,
     HybridMuonAdamW,
     SNOOOuterOptimizer,
@@ -2912,7 +2913,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--muon-ns-mode",
-        choices=list(NS_MODES),
+        choices=list(ALL_NS_MODES),
         default="standard",
         help="Newton-Schulz execution mode for Muon: 'standard' (exact baseline), 'gram' (Dion3/Polar-Switch Gram-NS "
         "with symmetric A = X @ X^T + fused NorMuon, exact math), or 'turbo4' (Turbo-Muon AOL-preconditioned 4-step "
@@ -2999,9 +3000,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ocp-fp8-recipe",
-        choices=["rowwise", "tensorwise"],
+        choices=["rowwise", "tensorwise", "mxfp8"],
         default="rowwise",
-        help="Scaling recipe for --ocp-fp8-linear (default: rowwise)",
+        help="Scaling recipe for --ocp-fp8-linear ('rowwise', 'tensorwise', or Blackwell native block-32 'mxfp8'; default: rowwise)",
     )
     parser.add_argument(
         "--ocp-fp8-cache-weight-scales",
@@ -3009,6 +3010,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Tier-B (COAT App. G.5): cache unchanged FP8 weight scales across gradient-accumulation microbatches "
         "keyed by explicit weight generation (invalidated on optimizer.step, DiLoCo/SNOO updates, resume, and "
         "precision transitions; ~0 VRAM overhead; requires --ocp-fp8-linear; default off)",
+    )
+    parser.add_argument(
+        "--ocp-fp8-cache-weights",
+        action="store_true",
+        help="Tier-B (Blackwell MXFP8): cache pre-quantized row+col MXFP8 weight payloads and blocked scales across "
+        "gradient-accumulation microbatches, refreshed once per optimizer step (requires --ocp-fp8-linear; default off)",
+    )
+    parser.add_argument(
+        "--ocp-fp8-cache-weights-mib",
+        type=int,
+        default=0,
+        metavar="MIB",
+        help="Optional VRAM cap in MiB for --ocp-fp8-cache-weights (0 = cache all eligible layers; >0 greedily "
+        "caches the largest linear weights within budget)",
     )
     parser.add_argument(
         "--fp8-decay-to-bf16-frac",
@@ -3803,8 +3818,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     opts = optim_opts_from_args(args)
     snoo_opts = snoo_opts_from_args(args)
     ns_mode = str(getattr(args, "muon_ns_mode", "standard"))
-    if ns_mode not in NS_MODES:
-        problems.append(f"--muon-ns-mode must be one of {NS_MODES}, got {ns_mode!r}")
+    if ns_mode not in ALL_NS_MODES:
+        problems.append(f"--muon-ns-mode must be one of {ALL_NS_MODES}, got {ns_mode!r}")
     if snoo_opts["snoo_every"] < 0:
         problems.append(f"--snoo-every must be >= 0, got {snoo_opts['snoo_every']}")
     if not (math.isfinite(snoo_opts["snoo_lr"]) and snoo_opts["snoo_lr"] > 0.0):
@@ -3827,10 +3842,24 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         problems.append("--sr-bf16-include-embeddings requires --sr-bf16-weights")
     if lp_opts["ocp_fp8_linear"] and getattr(args, "fp8", False):
         problems.append("--ocp-fp8-linear and --fp8 (TorchAO) are mutually exclusive")
-    if lp_opts["ocp_fp8_recipe"] not in ("rowwise", "tensorwise"):
-        problems.append(f"--ocp-fp8-recipe must be 'rowwise' or 'tensorwise', got {lp_opts['ocp_fp8_recipe']!r}")
+    if lp_opts["ocp_fp8_recipe"] not in ("rowwise", "tensorwise", "mxfp8"):
+        problems.append(
+            f"--ocp-fp8-recipe must be 'rowwise', 'tensorwise', or 'mxfp8', got {lp_opts['ocp_fp8_recipe']!r}"
+        )
     if bool(getattr(args, "ocp_fp8_cache_weight_scales", False)) and not lp_opts["ocp_fp8_linear"]:
         problems.append("--ocp-fp8-cache-weight-scales requires --ocp-fp8-linear")
+    if bool(getattr(args, "ocp_fp8_cache_weights", False)):
+        if not lp_opts["ocp_fp8_linear"]:
+            problems.append("--ocp-fp8-cache-weights requires --ocp-fp8-linear")
+        elif lp_opts["ocp_fp8_recipe"] != "mxfp8":
+            problems.append(
+                f"--ocp-fp8-cache-weights requires --ocp-fp8-recipe mxfp8 (got {lp_opts['ocp_fp8_recipe']!r})"
+            )
+    cache_w_mib = int(getattr(args, "ocp_fp8_cache_weights_mib", 0) or 0)
+    if cache_w_mib < 0:
+        problems.append(f"--ocp-fp8-cache-weights-mib must be >= 0, got {cache_w_mib}")
+    elif cache_w_mib > 0 and not bool(getattr(args, "ocp_fp8_cache_weights", False)):
+        problems.append("--ocp-fp8-cache-weights-mib > 0 requires --ocp-fp8-cache-weights")
     if int(getattr(args, "muon_int8_block_size", 2048)) < 1:
         problems.append(f"--muon-int8-block-size must be >= 1, got {getattr(args, 'muon_int8_block_size', 2048)}")
     if not (math.isfinite(lp_opts["fp8_decay_to_bf16_frac"]) and 0.0 <= lp_opts["fp8_decay_to_bf16_frac"] <= 1.0):
@@ -5051,17 +5080,25 @@ def _main_body(
         )
 
         cache_w_scales = bool(getattr(args, "ocp_fp8_cache_weight_scales", False))
+        cache_fp8_w = bool(getattr(args, "ocp_fp8_cache_weights", False))
+        cache_fp8_w_mib = int(getattr(args, "ocp_fp8_cache_weights_mib", 0) or 0)
+        cache_fp8_w_bytes = (cache_fp8_w_mib * 1024 * 1024) if cache_fp8_w_mib > 0 else None
         ocp_fp8_converted = convert_to_ocp_fp8_linear(
             model,
             recipe=lowprec_opts["ocp_fp8_recipe"],
             cache_weight_scales=cache_w_scales,
+            cache_fp8_weights=cache_fp8_w,
+            cache_fp8_weights_max_bytes=cache_fp8_w_bytes,
             strict=True,
         )
         ocp_fp8_currently_enabled = ocp_fp8_converted > 0
+        cached_w_count = sum(
+            1 for m in model.modules() if getattr(m, "_is_orrery_ocp_fp8_linear", False) and getattr(m, "cache_fp8_weights", False)
+        )
         print(
             f"OCP FP8 linear active: {ocp_fp8_currently_enabled} "
             f"({ocp_fp8_converted} modules converted, recipe={lowprec_opts['ocp_fp8_recipe']}, "
-            f"cache_weight_scales={cache_w_scales}, "
+            f"cache_weight_scales={cache_w_scales}, cache_fp8_weights={cache_fp8_w} ({cached_w_count} cached, cap_mib={cache_fp8_w_mib}), "
             f"decay_to_bf16_frac={lowprec_opts['fp8_decay_to_bf16_frac']})",
             flush=True,
         )
@@ -5096,12 +5133,15 @@ def _main_body(
             f"fp32_guards_ok={sr_bf16_report['fp32_guards_ok']})",
             flush=True,
         )
+    cache_w_scales_active = bool(getattr(args, "ocp_fp8_cache_weight_scales", False))
+    cache_fp8_w_active = bool(getattr(args, "ocp_fp8_cache_weights", False))
+
     def _sync_ocp_fp8_weight_scales(*, bump: bool = True) -> None:
         if ocp_fp8_converted <= 0:
             return
         if bump and bump_ocp_fp8_weight_generation is not None:
             bump_ocp_fp8_weight_generation(model)
-        if refresh_ocp_fp8_weight_scales is not None and cache_w_scales and ocp_fp8_currently_enabled:
+        if refresh_ocp_fp8_weight_scales is not None and (cache_w_scales_active or cache_fp8_w_active) and ocp_fp8_currently_enabled:
             refresh_ocp_fp8_weight_scales(model)
 
     _sync_ocp_fp8_weight_scales(bump=False)
