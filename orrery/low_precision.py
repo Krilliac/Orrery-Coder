@@ -39,6 +39,56 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 
+def _is_rocm() -> bool:
+    """True when running on PyTorch ROCm/HIP."""
+    return getattr(torch.version, "hip", None) is not None
+
+
+def _is_rdna4(device: torch.device | None = None) -> bool:
+    """True when running on AMD RDNA4 (gfx1200/gfx1201) under ROCm."""
+    if not _is_rocm() or not torch.cuda.is_available():
+        return False
+    try:
+        idx = 0 if device is None or device.index is None else int(device.index)
+        arch = str(getattr(torch.cuda.get_device_properties(idx), "gcnArchName", ""))
+        return arch.startswith("gfx120")
+    except Exception:
+        return False
+
+
+def load_rocm_tunableop_csv(csv_path: str | Any) -> int:
+    """Explicitly load a pre-tuned ROCm TunableOp CSV via `torch.cuda.tunable.read_file`.
+
+    Avoids PyTorch ROCm's `PYTORCH_TUNABLEOP_FILENAME` ordinal-suffix (`0.csv`) silent-miss trap
+    and defensively filters out mixed `e5m2`/`e4m3fn` `ScaledGemmTunableOp` entries (affected by
+    an upstream PyTorch 2.14 ROCm dtype-swap bug). Returns the number of loaded TunableOp entries.
+    """
+    if not _is_rocm() or not hasattr(torch.cuda, "tunable"):
+        return 0
+    import tempfile
+    from pathlib import Path
+
+    src = Path(csv_path)
+    lines = src.read_text(encoding="utf-8").splitlines()
+    safe_lines = [
+        ln for ln in lines
+        if not ("ScaledGemmTunableOp" in ln and "e5m2" in ln and "e4m3fn" in ln)
+    ]
+    torch.cuda.tunable.enable(True)
+    torch.cuda.tunable.tuning_enable(False)
+    if len(safe_lines) == len(lines):
+        torch.cuda.tunable.read_file(str(src))
+    else:
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8") as tf:
+            tf.write("\n".join(safe_lines) + "\n")
+            tmp_path = tf.name
+        try:
+            torch.cuda.tunable.read_file(tmp_path)
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+    return len(torch.cuda.tunable.get_results())
+
+
 # ======================================================================================
 # 1. Fused Triton Inference Kernels (exact BF16 rounding parity)
 # ======================================================================================
@@ -117,6 +167,88 @@ if _HAS_TRITON:
         silu_g = (gf * tl.sigmoid(gf)).to(g.dtype)
         out = (silu_g.to(tl.float32) * u.to(tl.float32)).to(OUT_ptr.dtype.element_ty)
         tl.store(OUT_ptr + row * stride_out + offs, out, mask=mask)
+
+    @triton.jit
+    def _rmsnorm_fp8_fwd_kernel(
+        X_ptr,
+        W_ptr,
+        YQ_ptr,
+        SCALE_ptr,
+        D: tl.constexpr,
+        eps,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused 1-row RMSNorm + tensorwise FP8 (e4m3fn) quantization (exact BF16 rounding point)."""
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(X_ptr + offs, mask=mask, other=0.0)
+        xf = x.to(tl.float32)
+        mean_sq = tl.sum(xf * xf, axis=0) / D
+        rstd = tl.rsqrt(mean_sq + eps)
+        normed = (xf * rstd).to(x.dtype)
+        w = tl.load(W_ptr + offs, mask=mask, other=0.0)
+        y = (normed.to(tl.float32) * w.to(tl.float32)).to(x.dtype)
+        yf = tl.where(mask, y.to(tl.float32), 0.0)
+        amax = tl.max(tl.abs(yf), axis=0)
+        scale = tl.maximum(amax / 448.0, 1e-12)
+        tl.store(SCALE_ptr, scale)
+        yq = tl.clamp(yf * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(YQ_ptr + offs, yq, mask=mask)
+
+    @triton.jit
+    def _residual_rmsnorm_fp8_fwd_kernel(
+        H_ptr,
+        R_ptr,
+        W_ptr,
+        H_out_ptr,
+        YQ_ptr,
+        SCALE_ptr,
+        D: tl.constexpr,
+        eps,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused 1-row ResidualAdd + RMSNorm + tensorwise FP8 (e4m3fn) quantization."""
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        h = tl.load(H_ptr + offs, mask=mask, other=0.0)
+        r = tl.load(R_ptr + offs, mask=mask, other=0.0)
+        h_new = (h.to(tl.float32) + r.to(tl.float32)).to(H_out_ptr.dtype.element_ty)
+        tl.store(H_out_ptr + offs, h_new, mask=mask)
+        hf = h_new.to(tl.float32)
+        mean_sq = tl.sum(hf * hf, axis=0) / D
+        rstd = tl.rsqrt(mean_sq + eps)
+        normed = (hf * rstd).to(h_new.dtype)
+        w = tl.load(W_ptr + offs, mask=mask, other=0.0)
+        y = (normed.to(tl.float32) * w.to(tl.float32)).to(h_new.dtype)
+        yf = tl.where(mask, y.to(tl.float32), 0.0)
+        amax = tl.max(tl.abs(yf), axis=0)
+        scale = tl.maximum(amax / 448.0, 1e-12)
+        tl.store(SCALE_ptr, scale)
+        yq = tl.clamp(yf * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(YQ_ptr + offs, yq, mask=mask)
+
+    @triton.jit
+    def _swiglu_fp8_fwd_kernel(
+        GU_ptr,
+        YQ_ptr,
+        SCALE_ptr,
+        I: tl.constexpr,
+        BLOCK_I: tl.constexpr,
+    ):
+        """Fused 1-row SwiGLU + tensorwise FP8 (e4m3fn) quantization in 1 register pass."""
+        offs = tl.arange(0, BLOCK_I)
+        mask = offs < I
+        g = tl.load(GU_ptr + offs, mask=mask, other=0.0)
+        u = tl.load(GU_ptr + I + offs, mask=mask, other=0.0)
+        gf = g.to(tl.float32)
+        silu_g = (gf * tl.sigmoid(gf)).to(g.dtype)
+        out = (silu_g.to(tl.float32) * u.to(tl.float32)).to(g.dtype)
+        outf = tl.where(mask, out.to(tl.float32), 0.0)
+        amax = tl.max(tl.abs(outf), axis=0)
+        scale = tl.maximum(amax / 448.0, 1e-12)
+        tl.store(SCALE_ptr, scale)
+        yq = tl.clamp(outf * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(YQ_ptr + offs, yq, mask=mask)
 
     @triton.jit
     def _qknorm_rope_vres_kv_kernel(
@@ -315,8 +447,9 @@ if _HAS_TRITON:
             qk = tl.where(mask_n[None, :], qk, -float("inf"))
 
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.math.exp2(qk - m_ij[:, None])
-            alpha = tl.math.exp2(m_i - m_ij)
+            m_ij_safe = tl.where(m_ij > -1e30, m_ij, 0.0)
+            p = tl.where(mask_n[None, :], tl.math.exp2(qk - m_ij_safe[:, None]), 0.0)
+            alpha = tl.where(m_i > -1e30, tl.math.exp2(m_i - m_ij_safe), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None]
 
@@ -399,8 +532,9 @@ if _HAS_TRITON:
             qk = tl.where(mask_n[None, :], qk, -float("inf"))
 
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.math.exp2(qk - m_ij[:, None])
-            alpha = tl.math.exp2(m_i - m_ij)
+            m_ij_safe = tl.where(m_ij > -1e30, m_ij, 0.0)
+            p = tl.where(mask_n[None, :], tl.math.exp2(qk - m_ij_safe[:, None]), 0.0)
+            alpha = tl.where(m_i > -1e30, tl.math.exp2(m_i - m_ij_safe), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None]
 
@@ -447,20 +581,97 @@ if _HAS_TRITON:
         offs_d = tl.arange(0, HEAD_DIM)
         ml_base = MID_LSE_ptr + b * stride_ml_b + h * stride_ml_h
         lses = tl.load(ml_base + offs_s)
-        m_max = tl.max(lses, axis=0)
-        w = tl.math.exp2(lses - m_max)
-        w = tl.where(lses > -1e30, w, 0.0)
+        valid = lses > -1e30
+        m_max = tl.max(tl.where(valid, lses, -float("inf")), axis=0)
+        m_max_safe = tl.where(m_max > -1e30, m_max, 0.0)
+        w = tl.where(valid, tl.math.exp2(lses - m_max_safe), 0.0)
         w_sum = tl.sum(w, axis=0)
         w_norm = tl.where(w_sum > 0.0, w / w_sum, 0.0)
 
         mo_base = MID_O_ptr + b * stride_mo_b + h * stride_mo_h
         partials = tl.load(mo_base + offs_s[:, None] * stride_mo_s + offs_d[None, :])
+        # Mask empty splits BEFORE multiply so uninitialized VRAM NaN * 0.0 never propagates!
+        partials = tl.where(valid[:, None], partials, 0.0)
         out = tl.sum(partials * w_norm[:, None], axis=0)
         tl.store(OUT_ptr + b * stride_out_b + h * stride_out_h + offs_d, out.to(OUT_ptr.dtype.element_ty))
+
+    @triton.jit
+    def _gqa_flash_decode_stage2_fp8_kernel(
+        MID_O_ptr,
+        MID_LSE_ptr,
+        YQ_ptr,
+        SCALE_ptr,
+        stride_mo_h,
+        stride_mo_s,
+        stride_ml_h,
+        H_Q: tl.constexpr,
+        H_Q_PAD: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+    ):
+        """Fused B=1 GQA FlashDecode Stage-2 reduction + tensorwise FP8 (e4m3fn) quantization for o_proj.
+
+        Eliminates all 20 standalone o_proj FP8 activation quant launches and BF16 attn_out round-trips.
+        """
+        offs_h = tl.arange(0, H_Q_PAD)
+        mask_h = offs_h < H_Q
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_s = tl.arange(0, NUM_SPLITS)
+
+        lses = tl.load(
+            MID_LSE_ptr + offs_h[:, None] * stride_ml_h + offs_s[None, :],
+            mask=mask_h[:, None],
+            other=-float("inf"),
+        )
+        valid = (lses > -1e30) & mask_h[:, None]
+        m_max = tl.max(tl.where(valid, lses, -float("inf")), axis=1)
+        m_max_safe = tl.where(m_max > -1e30, m_max, 0.0)
+        w = tl.where(valid, tl.math.exp2(lses - m_max_safe[:, None]), 0.0)
+        w_sum = tl.sum(w, axis=1)
+        inv_w_sum = tl.where(w_sum > 0.0, 1.0 / w_sum, 0.0)
+
+        out = tl.zeros((H_Q_PAD, HEAD_DIM), dtype=tl.float32)
+        for s in tl.static_range(NUM_SPLITS):
+            lse_s = tl.load(MID_LSE_ptr + offs_h * stride_ml_h + s, mask=mask_h, other=-float("inf"))
+            v_s = (lse_s > -1e30) & mask_h
+            w_s = tl.where(v_s, tl.math.exp2(lse_s - m_max_safe) * inv_w_sum, 0.0)
+            p_s = tl.load(
+                MID_O_ptr + offs_h[:, None] * stride_mo_h + s * stride_mo_s + offs_d[None, :],
+                mask=mask_h[:, None],
+                other=0.0,
+            )
+            p_s = tl.where(v_s[:, None], p_s, 0.0)
+            out += p_s * w_s[:, None]
+
+        out_bf16 = out.to(tl.bfloat16)
+        out_f = tl.where(mask_h[:, None], out_bf16.to(tl.float32), 0.0)
+        amax = tl.max(tl.abs(out_f))
+        scale = tl.maximum(amax / 448.0, 1e-12)
+        tl.store(SCALE_ptr, scale)
+        yq = tl.clamp(out_f * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(YQ_ptr + offs_h[:, None] * HEAD_DIM + offs_d[None, :], yq, mask=mask_h[:, None])
 
     # ----------------------------------------------------------------------------------
     # Blackwell Low-Precision Quantization & Split-K W8A16/W4A16 GEMV Kernels
     # ----------------------------------------------------------------------------------
+    @triton.jit
+    def _fp8_tw_quant_onepass_kernel(
+        X_ptr,
+        XQ_ptr,
+        SCALE_ptr,
+        NUMEL: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Single-load fused amax + FP8 e4m3fn tensorwise quant for small decode activations (NUMEL <= 8192)."""
+        idx = tl.arange(0, BLOCK)
+        mask = idx < NUMEL
+        v = tl.load(X_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(v), axis=0)
+        scale = tl.maximum(amax / 448.0, 1e-12)
+        tl.store(SCALE_ptr, scale)
+        q = tl.clamp(v * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(XQ_ptr + idx, q, mask=mask)
+
     @triton.jit
     def _fp8_tw_quant_small_kernel(
         X_ptr,
@@ -955,7 +1166,10 @@ if _HAS_TRITON:
                     other=0.0,
                 ).to(tl.float32)
                 acc += tl.sum(w * a[None, :], axis=1)
-            tl.store(PART_ptr + pid_s * stride_ps + offs_n, acc, mask=mask_n)
+            if SPLIT_K == 1:
+                tl.store(PART_ptr + offs_n, acc.to(PART_ptr.dtype.element_ty), mask=mask_n)
+            else:
+                tl.store(PART_ptr + pid_s * stride_ps + offs_n, acc, mask=mask_n)
         else:
             offs_m = tl.arange(0, 16)
             mask_m = offs_m < M
@@ -974,11 +1188,363 @@ if _HAS_TRITON:
                     other=0.0,
                 )
                 acc += tl.dot(a, tl.trans(w), out_dtype=tl.float32)
+            if SPLIT_K == 1:
+                tl.store(
+                    PART_ptr + offs_m[:, None] * stride_pm + offs_n[None, :],
+                    acc.to(PART_ptr.dtype.element_ty),
+                    mask=mask_m[:, None] & mask_n[None, :],
+                )
+            else:
+                tl.store(
+                    PART_ptr + pid_s * stride_ps + offs_m[:, None] * stride_pm + offs_n[None, :],
+                    acc,
+                    mask=mask_m[:, None] & mask_n[None, :],
+                )
+
+    # ----------------------------------------------------------------------------------
+    # RDNA4 / ROCm Native Bit-Exact FP8 W8A16 & N-Contiguous [K//8, N] int32 W4A16 INT4
+    # ----------------------------------------------------------------------------------
+    @triton.jit
+    def _fp8_nk_i32_bitcast_m1_kernel(
+        A_ptr,       # [1, K] bf16
+        W_I32_ptr,   # [N, K // 4] int32 view of contiguous float8_e4m3fn w_q (ZERO extra VRAM!)
+        WS_ptr,      # scalar fp32 weight scale
+        OUT_ptr,     # [1, N] bf16
+        stride_wn,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K4: tl.constexpr,
+    ):
+        """Bit-exact 2-op IEEE E4M3FN->FP32 bitcast W8A16 GEMV (M=1) on RDNA4.
+
+        Reads existing `[N, K]` `w_q` as `[N, K//4]` `int32` (256B sequential cache-line bursts,
+        ZERO extra weight copy, ZERO activation quantization error) and unpacks all 254 finite
+        E4M3FN values (normals, subnormals, and +/-0) exactly via `2^60` split scaling.
+        """
+        pid_n = tl.program_id(0)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_k4 = tl.arange(0, BLOCK_K4)
+        SCALE_60: tl.constexpr = 1152921504606846976.0  # 2**60
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for k4 in range(0, K // 4, BLOCK_K4):
+            w4 = tl.load(
+                W_I32_ptr + offs_n[:, None] * stride_wn + (k4 + offs_k4[None, :]),
+                mask=mask_n[:, None],
+                other=0,
+            )
+            k_base = (k4 + offs_k4) * 4
+            a0 = tl.load(A_ptr + k_base + 0).to(tl.float32) * SCALE_60
+            a1 = tl.load(A_ptr + k_base + 1).to(tl.float32) * SCALE_60
+            a2 = tl.load(A_ptr + k_base + 2).to(tl.float32) * SCALE_60
+            a3 = tl.load(A_ptr + k_base + 3).to(tl.float32) * SCALE_60
+            b0 = w4 & 0xFF
+            f0 = tl.cast(((b0 & 0x80) << 24) | ((b0 & 0x7F) << 20), tl.float32, bitcast=True)
+            b1 = (w4 >> 8) & 0xFF
+            f1 = tl.cast(((b1 & 0x80) << 24) | ((b1 & 0x7F) << 20), tl.float32, bitcast=True)
+            b2 = (w4 >> 16) & 0xFF
+            f2 = tl.cast(((b2 & 0x80) << 24) | ((b2 & 0x7F) << 20), tl.float32, bitcast=True)
+            b3 = (w4 >> 24) & 0xFF
+            f3 = tl.cast(((b3 & 0x80) << 24) | ((b3 & 0x7F) << 20), tl.float32, bitcast=True)
+            acc += tl.sum(f0 * a0[None, :] + f1 * a1[None, :] + f2 * a2[None, :] + f3 * a3[None, :], axis=1)
+        ws = tl.load(WS_ptr).to(tl.float32) * SCALE_60
+        tl.store(OUT_ptr + offs_n, (acc * ws).to(OUT_ptr.dtype.element_ty), mask=mask_n)
+
+    @triton.jit
+    def _bf16_swiglu_down_m1_kernel(
+        GU_ptr,      # [1, 2*K] bf16 (gate = [0:K], up = [K:2*K])
+        W_ptr,       # [N, K] bf16
+        OUT_ptr,     # [1, N] bf16
+        stride_wn,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused M=1 SwiGLU + direct-store BF16 GEMV for down_proj (exact BF16 rounding, 0 SwiGLU launch)."""
+        pid_n = tl.program_id(0)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_k = tl.arange(0, BLOCK_K)
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            g = tl.load(GU_ptr + k0 + offs_k)
+            u = tl.load(GU_ptr + K + k0 + offs_k)
+            gf = g.to(tl.float32)
+            silu_g = (gf * tl.sigmoid(gf)).to(g.dtype)
+            a = (silu_g.to(tl.float32) * u.to(tl.float32)).to(g.dtype).to(tl.float32)
+            w = tl.load(
+                W_ptr + offs_n[:, None] * stride_wn + (k0 + offs_k[None, :]),
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(w * a[None, :], axis=1)
+        tl.store(OUT_ptr + offs_n, acc.to(OUT_ptr.dtype.element_ty), mask=mask_n)
+
+    @triton.jit
+    def _int4_kn_w4a16_m1_kernel(
+        A_ptr,       # [1, K] bf16
+        WQ_ptr,      # [K // 8, N] int32 (8 unsigned 4-bit nibbles packed along K per int32)
+        WS_ptr,      # [K // G, N] bf16 scale
+        WZ_ptr,      # [K // G, N] bf16 z_eff = zero - 8 * scale
+        OUT_ptr,     # [SPLIT_K, 1, N] fp32 when SPLIT_K > 1, else [1, N] bf16
+        stride_wk,
+        stride_sk,
+        stride_ps,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        G: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+    ):
+        """RDNA4-optimized N-contiguous uint32 W4A16 GEMV (M=1).
+
+        Each Wave32 lane owns output column(s) `n` with 100% unit-stride 128B coalesced global loads,
+        uniform scalar SGPR broadcast of `A`, zero cross-lane wave reductions, and fused algebraic
+        group dequantization `s * sum(q * a) + z_eff * sum(a)` (up to 299.9 GB/s = 98% GDDR6 roof!).
+        """
+        pid_n = tl.program_id(0)
+        pid_s = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        n_groups = K // G
+        grps_per_split = (n_groups + SPLIT_K - 1) // SPLIT_K
+        g_start = pid_s * grps_per_split
+        g_end = tl.minimum(g_start + grps_per_split, n_groups)
+
+        U32_PER_G: tl.constexpr = G // 8
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for g in range(g_start, g_end):
+            s = tl.load(WS_ptr + g * stride_sk + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            ze = tl.load(WZ_ptr + g * stride_sk + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            g_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            a_sum = 0.0
+            k_u32_base = g * U32_PER_G
+            for u in tl.static_range(U32_PER_G):
+                w_pk = tl.load(WQ_ptr + (k_u32_base + u) * stride_wk + offs_n, mask=mask_n, other=0)
+                k0 = (k_u32_base + u) * 8
+                a0 = tl.load(A_ptr + k0 + 0).to(tl.float32)
+                a1 = tl.load(A_ptr + k0 + 1).to(tl.float32)
+                a2 = tl.load(A_ptr + k0 + 2).to(tl.float32)
+                a3 = tl.load(A_ptr + k0 + 3).to(tl.float32)
+                a4 = tl.load(A_ptr + k0 + 4).to(tl.float32)
+                a5 = tl.load(A_ptr + k0 + 5).to(tl.float32)
+                a6 = tl.load(A_ptr + k0 + 6).to(tl.float32)
+                a7 = tl.load(A_ptr + k0 + 7).to(tl.float32)
+                a_sum += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+                g_acc += (w_pk & 0xF).to(tl.float32) * a0
+                g_acc += ((w_pk >> 4) & 0xF).to(tl.float32) * a1
+                g_acc += ((w_pk >> 8) & 0xF).to(tl.float32) * a2
+                g_acc += ((w_pk >> 12) & 0xF).to(tl.float32) * a3
+                g_acc += ((w_pk >> 16) & 0xF).to(tl.float32) * a4
+                g_acc += ((w_pk >> 20) & 0xF).to(tl.float32) * a5
+                g_acc += ((w_pk >> 24) & 0xF).to(tl.float32) * a6
+                g_acc += ((w_pk >> 28) & 0xF).to(tl.float32) * a7
+            acc += g_acc * s + ze * a_sum
+        if SPLIT_K == 1:
+            tl.store(OUT_ptr + offs_n, acc.to(OUT_ptr.dtype.element_ty), mask=mask_n)
+        else:
+            tl.store(OUT_ptr + pid_s * stride_ps + offs_n, acc, mask=mask_n)
+
+    @triton.jit
+    def _int4_kn_w4a16_smallm_k64_kernel(
+        A_ptr,       # [M, K] bf16 (M in 2..16, G == 128)
+        WQ_ptr,      # [K // 8, N] int32
+        WS_ptr,      # [K // 128, N] bf16
+        WZ_ptr,      # [K // 128, N] bf16 z_eff = zero - 8 * scale
+        OUT_ptr,     # [SPLIT_K, M, N] fp32 when SPLIT_K > 1, else [M, N] bf16
+        stride_am,
+        stride_wk,
+        stride_sk,
+        stride_ps,
+        stride_pm,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+    ):
+        """Batched small-M (2..16) N-contiguous uint32 W4A16 kernel using K=64 WMMA (2 dots/group vs 8!)."""
+        pid_n = tl.program_id(0)
+        pid_s = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_m = tl.arange(0, 16)
+        mask_m = offs_m < M
+
+        n_groups = K // 128
+        grps_per_split = (n_groups + SPLIT_K - 1) // SPLIT_K
+        g_start = pid_s * grps_per_split
+        g_end = tl.minimum(g_start + grps_per_split, n_groups)
+
+        offs_8 = tl.arange(0, 8)
+        offs_64 = tl.arange(0, 64)
+
+        acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
+        for g in range(g_start, g_end):
+            s = tl.load(WS_ptr + g * stride_sk + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            ze = tl.load(WZ_ptr + g * stride_sk + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            g_acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
+            a_sum = tl.zeros((16,), dtype=tl.float32)
+            for h in tl.static_range(2):
+                k_u32 = g * 16 + h * 8
+                k0 = g * 128 + h * 64
+                a64 = tl.load(
+                    A_ptr + offs_m[:, None] * stride_am + (k0 + offs_64[None, :]),
+                    mask=mask_m[:, None],
+                    other=0.0,
+                )
+                a_sum += tl.sum(a64.to(tl.float32), axis=1)
+                w8 = tl.load(
+                    WQ_ptr + (k_u32 + offs_8[:, None]) * stride_wk + offs_n[None, :],
+                    mask=mask_n[None, :],
+                    other=0,
+                )
+                q64 = ((w8[:, None, :] >> (offs_8[None, :, None] * 4)) & 0xF).reshape(64, BLOCK_N).to(tl.bfloat16)
+                g_acc += tl.dot(a64, q64, out_dtype=tl.float32)
+            acc += g_acc * s[None, :] + a_sum[:, None] * ze[None, :]
+
+        if SPLIT_K == 1:
             tl.store(
-                PART_ptr + pid_s * stride_ps + offs_m[:, None] * stride_pm + offs_n[None, :],
+                OUT_ptr + offs_m[:, None] * stride_pm + offs_n[None, :],
+                acc.to(OUT_ptr.dtype.element_ty),
+                mask=mask_m[:, None] & mask_n[None, :],
+            )
+        else:
+            tl.store(
+                OUT_ptr + pid_s * stride_ps + offs_m[:, None] * stride_pm + offs_n[None, :],
                 acc,
                 mask=mask_m[:, None] & mask_n[None, :],
             )
+
+    @triton.jit
+    def _int4_kn_dequant_to_bf16_kernel(
+        WQ_ptr,      # [K // 8, N] int32
+        WS_ptr,      # [K // G, N] bf16
+        WZ_ptr,      # [K // G, N] bf16 z_eff = zero - 8 * scale
+        OUT_ptr,     # [K, N] bf16 (ready for torch.mm(x2d, w_kn) with zero transpose!)
+        stride_wk,
+        stride_sk,
+        stride_ok,
+        N: tl.constexpr,
+        G: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        g = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        s = tl.load(WS_ptr + g * stride_sk + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        ze = tl.load(WZ_ptr + g * stride_sk + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        U32_PER_G: tl.constexpr = G // 8
+        k_u32_base = g * U32_PER_G
+        for u in tl.static_range(U32_PER_G):
+            w_pk = tl.load(WQ_ptr + (k_u32_base + u) * stride_wk + offs_n, mask=mask_n, other=0)
+            k0 = (k_u32_base + u) * 8
+            for i in tl.static_range(8):
+                q = ((w_pk >> (4 * i)) & 0xF).to(tl.float32)
+                v = (q * s + ze).to(tl.bfloat16)
+                tl.store(OUT_ptr + (k0 + i) * stride_ok + offs_n, v, mask=mask_n)
+
+    @triton.jit
+    def _mxfp8_dequant_to_bf16_kernel(
+        WQ_ptr,      # [N, K] float8_e4m3fn
+        WS_ptr,      # [N, K // 32] uint8 (e8m0)
+        OUT_ptr,     # [N, K] bf16
+        stride_wn,
+        stride_wsn,
+        stride_on,
+        N: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        cb = tl.program_id(1)  # block of 128 along K (= 4 groups of 32)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_128 = tl.arange(0, 128)
+        offs_4 = tl.arange(0, 4)
+        wq = tl.load(
+            WQ_ptr + offs_n[:, None] * stride_wn + (cb * 128 + offs_128[None, :]),
+            mask=mask_n[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        ws_u8 = tl.load(
+            WS_ptr + offs_n[:, None] * stride_wsn + (cb * 4 + offs_4[None, :]),
+            mask=mask_n[:, None],
+            other=127,
+        )
+        ws = tl.cast(ws_u8.to(tl.int32) << 23, tl.float32, bitcast=True)
+        w_deq = tl.reshape(tl.reshape(wq, (BLOCK_N, 4, 32)) * ws[:, :, None], (BLOCK_N, 128)).to(tl.bfloat16)
+        tl.store(
+            OUT_ptr + offs_n[:, None] * stride_on + (cb * 128 + offs_128[None, :]),
+            w_deq,
+            mask=mask_n[:, None],
+        )
+
+    @triton.jit
+    def _nvfp4_dequant_to_bf16_kernel(
+        WQ_ptr,      # [N, K // 2] uint8 (lo nibble = even col, hi nibble = odd col)
+        WS_ptr,      # [N, K // 16] float8_e4m3fn
+        GSCALE_ptr,  # scalar fp32
+        OUT_ptr,     # [N, K] bf16
+        stride_wn,
+        stride_wsn,
+        stride_on,
+        N: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        cb = tl.program_id(1)  # block of 128 along K (= 64 packed bytes, 8 scales of 16)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_64 = tl.arange(0, 64)
+        offs_8 = tl.arange(0, 8)
+        offs_128 = tl.arange(0, 128)
+        g_scale = tl.load(GSCALE_ptr).to(tl.float32)
+
+        wb = tl.load(
+            WQ_ptr + offs_n[:, None] * stride_wn + (cb * 64 + offs_64[None, :]),
+            mask=mask_n[:, None],
+            other=0,
+        ).to(tl.int32)
+        ws = tl.load(
+            WS_ptr + offs_n[:, None] * stride_wsn + (cb * 8 + offs_8[None, :]),
+            mask=mask_n[:, None],
+            other=0.0,
+        ).to(tl.float32) * g_scale
+
+        le = wb & 0xF
+        em_e = le & 7
+        exp_e = em_e >> 1
+        man_e = (em_e & 1).to(tl.float32)
+        ve = tl.where(
+            exp_e == 0,
+            man_e * 0.5,
+            (1.0 + 0.5 * man_e) * tl.cast((exp_e + 126) << 23, tl.float32, bitcast=True),
+        )
+        ve = tl.where((le & 8) != 0, -ve, ve)
+
+        hi = (wb >> 4) & 0xF
+        em_o = hi & 7
+        exp_o = em_o >> 1
+        man_o = (em_o & 1).to(tl.float32)
+        vo = tl.where(
+            exp_o == 0,
+            man_o * 0.5,
+            (1.0 + 0.5 * man_o) * tl.cast((exp_o + 126) << 23, tl.float32, bitcast=True),
+        )
+        vo = tl.where((hi & 8) != 0, -vo, vo)
+
+        ve = tl.reshape(tl.reshape(ve, (BLOCK_N, 8, 8)) * ws[:, :, None], (BLOCK_N, 64)).to(tl.bfloat16)
+        vo = tl.reshape(tl.reshape(vo, (BLOCK_N, 8, 8)) * ws[:, :, None], (BLOCK_N, 64)).to(tl.bfloat16)
+        out_tile = tl.interleave(ve, vo)
+        tl.store(
+            OUT_ptr + offs_n[:, None] * stride_on + (cb * 128 + offs_128[None, :]),
+            out_tile,
+            mask=mask_n[:, None],
+        )
 
     @triton.jit
     def _splitk_reduce_kernel(
@@ -1000,6 +1566,43 @@ if _HAS_TRITON:
         for s in tl.static_range(SPLIT_K):
             acc += tl.load(base + s * stride_ps, mask=mask_n, other=0.0)
         tl.store(OUT_ptr + pid_m * stride_om + offs_n, acc.to(OUT_ptr.dtype.element_ty), mask=mask_n)
+
+    @triton.jit
+    def _splitk_reduce_residual_rmsnorm_kernel(
+        PART_ptr,    # [SPLIT_K, B, D] fp32
+        H_ptr,       # [B, D] bf16
+        W_ptr,       # [D] bf16
+        H_out_ptr,   # [B, D] bf16 (may alias H_ptr)
+        Y_out_ptr,   # [B, D] bf16
+        stride_ps,
+        stride_pm,
+        stride_h,
+        stride_ho,
+        stride_yo,
+        D: tl.constexpr,
+        eps,
+        SPLIT_K: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused Split-K FP32 partial reduction + ResidualAdd + RMSNorm (eliminates 40 reduce launches/tok!)."""
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        p_base = PART_ptr + row * stride_pm + offs
+        for s in tl.static_range(SPLIT_K):
+            acc += tl.load(p_base + s * stride_ps, mask=mask, other=0.0)
+        r = acc.to(H_out_ptr.dtype.element_ty)
+        h = tl.load(H_ptr + row * stride_h + offs, mask=mask, other=0.0)
+        h_new = (h.to(tl.float32) + r.to(tl.float32)).to(H_out_ptr.dtype.element_ty)
+        tl.store(H_out_ptr + row * stride_ho + offs, h_new, mask=mask)
+        hf = h_new.to(tl.float32)
+        mean_sq = tl.sum(hf * hf, axis=0) / D
+        rstd = tl.rsqrt(mean_sq + eps)
+        normed = (hf * rstd).to(h_new.dtype)
+        w = tl.load(W_ptr + offs, mask=mask, other=0.0)
+        y = (normed.to(tl.float32) * w.to(tl.float32)).to(Y_out_ptr.dtype.element_ty)
+        tl.store(Y_out_ptr + row * stride_yo + offs, y, mask=mask)
 
 
 # ======================================================================================
@@ -1065,18 +1668,132 @@ def triton_swiglu(gate_up: torch.Tensor, out: torch.Tensor | None = None) -> tor
     if out is None:
         out = torch.empty((*orig_shape[:-1], I), device=gate_up.device, dtype=gate_up.dtype)
     out2d = out.reshape(N, I)
-    BLOCK_I = 1024 if I >= 1024 else triton.next_power_of_2(I)
+    if N == 1 and _is_rocm() and I >= 1024:
+        BLOCK_I = 256
+        nw = 2
+    else:
+        BLOCK_I = 1024 if I >= 1024 else triton.next_power_of_2(I)
+        nw = 4
     grid = (N, triton.cdiv(I, BLOCK_I))
     _swiglu_from_gate_up_kernel[grid](
-        gu2d, out2d, gu2d.stride(0), out2d.stride(0), I=I, BLOCK_I=BLOCK_I, num_warps=4
+        gu2d, out2d, gu2d.stride(0), out2d.stride(0), I=I, BLOCK_I=BLOCK_I, num_warps=nw
     )
     return out
+
+
+def triton_rmsnorm_fp8(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    yq_out: torch.Tensor | None = None,
+    scale_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused 1-row RMSNorm + FP8 e4m3fn tensorwise quantization (zero intermediate BF16 store)."""
+    D = x.shape[-1]
+    x1 = x.reshape(-1)
+    assert x1.numel() == D, f"triton_rmsnorm_fp8 expects 1 row of length {D}, got {x.shape}"
+    if yq_out is None:
+        yq_out = torch.empty((1, D), dtype=torch.float8_e4m3fn, device=x.device)
+    if scale_out is None:
+        scale_out = torch.empty((), dtype=torch.float32, device=x.device)
+    BLOCK_D = triton.next_power_of_2(D)
+    _rmsnorm_fp8_fwd_kernel[(1,)](
+        x1, weight, yq_out.reshape(-1), scale_out, D=D, eps=eps, BLOCK_D=BLOCK_D, num_warps=4 if D <= 2048 else 8
+    )
+    return yq_out, scale_out
+
+
+def triton_residual_rmsnorm_fp8(
+    h: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    h_out: torch.Tensor | None = None,
+    yq_out: torch.Tensor | None = None,
+    scale_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused 1-row ResidualAdd + RMSNorm + FP8 e4m3fn tensorwise quantization."""
+    D = h.shape[-1]
+    h1 = h.reshape(-1)
+    r1 = residual.reshape(-1)
+    assert h1.numel() == D and r1.numel() == D
+    if h_out is None:
+        h_out = torch.empty_like(h)
+    if yq_out is None:
+        yq_out = torch.empty((1, D), dtype=torch.float8_e4m3fn, device=h.device)
+    if scale_out is None:
+        scale_out = torch.empty((), dtype=torch.float32, device=h.device)
+    BLOCK_D = triton.next_power_of_2(D)
+    _residual_rmsnorm_fp8_fwd_kernel[(1,)](
+        h1, r1, weight, h_out.reshape(-1), yq_out.reshape(-1), scale_out, D=D, eps=eps, BLOCK_D=BLOCK_D, num_warps=4 if D <= 2048 else 8
+    )
+    return h_out, yq_out, scale_out
+
+
+def triton_swiglu_fp8(
+    gate_up: torch.Tensor,
+    yq_out: torch.Tensor | None = None,
+    scale_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused 1-row SwiGLU + FP8 e4m3fn tensorwise quantization in a single register pass."""
+    I = gate_up.shape[-1] // 2
+    gu1 = gate_up.reshape(-1)
+    assert gu1.numel() == 2 * I, f"triton_swiglu_fp8 expects 1 row of {2 * I}, got {gate_up.shape}"
+    if yq_out is None:
+        yq_out = torch.empty((1, I), dtype=torch.float8_e4m3fn, device=gate_up.device)
+    if scale_out is None:
+        scale_out = torch.empty((), dtype=torch.float32, device=gate_up.device)
+    BLOCK_I = triton.next_power_of_2(I)
+    _swiglu_fp8_fwd_kernel[(1,)](
+        gu1, yq_out.reshape(-1), scale_out, I=I, BLOCK_I=BLOCK_I, num_warps=4 if BLOCK_I <= 2048 else 8
+    )
+    return yq_out, scale_out
+
+
+def triton_splitk_reduce_residual_rmsnorm(
+    part: torch.Tensor,
+    h: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    h_out: torch.Tensor | None = None,
+    y_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Split-K FP32 partial reduction + ResidualAdd + RMSNorm (bit-exact BF16 rounding)."""
+    split_k = int(part.shape[0])
+    D = int(h.shape[-1])
+    h2d = h.reshape(-1, D)
+    N = int(h2d.shape[0])
+    if h_out is None:
+        h_out = torch.empty_like(h)
+    if y_out is None:
+        y_out = torch.empty_like(h)
+    ho2d = h_out.reshape(N, D)
+    yo2d = y_out.reshape(N, D)
+    BLOCK_D = triton.next_power_of_2(D)
+    _splitk_reduce_residual_rmsnorm_kernel[(N,)](
+        part,
+        h2d,
+        weight,
+        ho2d,
+        yo2d,
+        part.stride(0),
+        part.stride(1),
+        h2d.stride(0),
+        ho2d.stride(0),
+        yo2d.stride(0),
+        D=D,
+        eps=eps,
+        SPLIT_K=split_k,
+        BLOCK_D=BLOCK_D,
+        num_warps=4 if D <= 2048 else 8,
+    )
+    return h_out, y_out
 
 
 def triton_bf16_splitk_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
-    part_buf: torch.Tensor,
+    part_buf: torch.Tensor | None,
     out_buf: torch.Tensor,
     *,
     block_n: int,
@@ -1084,13 +1801,32 @@ def triton_bf16_splitk_linear(
     split_k: int,
     num_warps: int,
 ) -> torch.Tensor:
-    """Fast Split-K BF16 linear for M <= 16 (beats cuBLAS by 1.21x-1.56x on sm_120!)."""
+    """Fast Split-K BF16 linear for M <= 16 (supports direct BF16 store when split_k == 1)."""
     orig_shape = x.shape
     K = weight.shape[1]
     N = weight.shape[0]
     x2d = x.reshape(-1, K)
     M = x2d.shape[0]
     out2d = out_buf.reshape(M, N)
+    if split_k == 1:
+        _bf16_gemv_splitk_kernel[(triton.cdiv(N, block_n), 1)](
+            x2d,
+            weight,
+            out2d,
+            x2d.stride(0),
+            weight.stride(0),
+            0,
+            out2d.stride(0),
+            M=M,
+            N=N,
+            K=K,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            SPLIT_K=1,
+            num_warps=num_warps,
+        )
+        return out_buf.reshape(*orig_shape[:-1], N)
+    assert part_buf is not None
     _bf16_gemv_splitk_kernel[(triton.cdiv(N, block_n), split_k)](
         x2d,
         weight,
@@ -1127,7 +1863,10 @@ def triton_bf16_to_fp8_tw(x2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     numel = x_c.numel()
     xq = torch.empty(x_c.shape, dtype=torch.float8_e4m3fn, device=x_c.device)
     scale = torch.empty((), dtype=torch.float32, device=x_c.device)
-    if numel <= 131072:
+    if numel <= 8192:
+        blk = triton.next_power_of_2(max(16, numel))
+        _fp8_tw_quant_onepass_kernel[(1,)](x_c, xq, scale, NUMEL=numel, BLOCK=blk, num_warps=4 if blk <= 2048 else 8)
+    elif numel <= 131072:
         _fp8_tw_quant_small_kernel[(1,)](x_c, xq, scale, NUMEL=numel, BLOCK=2048, num_warps=8)
     else:
         amax = x_c.abs().amax()
@@ -1224,16 +1963,132 @@ def triton_dequant_int4_to_bf16(
     return out
 
 
+def triton_dequant_int4_kn_to_bf16(
+    w_q_kn: torch.Tensor, w_scale_kn: torch.Tensor, w_z_eff_kn: torch.Tensor, group_size: int = 128
+) -> torch.Tensor:
+    """Fused 1-kernel N-contiguous uint32 INT4 `[K//8, N]` -> `[K, N]` BF16 dequantization for ROCm prefill."""
+    K = w_q_kn.shape[0] * 8
+    N = w_q_kn.shape[1]
+    out = torch.empty((K, N), dtype=torch.bfloat16, device=w_q_kn.device)
+    bn = 128
+    _int4_kn_dequant_to_bf16_kernel[(triton.cdiv(N, bn), K // group_size)](
+        w_q_kn,
+        w_scale_kn,
+        w_z_eff_kn,
+        out,
+        w_q_kn.stride(0),
+        w_scale_kn.stride(0),
+        out.stride(0),
+        N=N,
+        G=group_size,
+        BLOCK_N=bn,
+        num_warps=4,
+    )
+    return out
+
+
+def triton_dequant_mxfp8_to_bf16(w_q: torch.Tensor, w_s_lin: torch.Tensor) -> torch.Tensor:
+    N, K = w_q.shape
+    out = torch.empty((N, K), dtype=torch.bfloat16, device=w_q.device)
+    bn = 32
+    _mxfp8_dequant_to_bf16_kernel[(triton.cdiv(N, bn), K // 128)](
+        w_q, w_s_lin, out, w_q.stride(0), w_s_lin.stride(0), out.stride(0), N=N, BLOCK_N=bn, num_warps=4
+    )
+    return out
+
+
+def triton_dequant_nvfp4_to_bf16(
+    w_q_u8: torch.Tensor, w_s_lin: torch.Tensor, w_global_scale: torch.Tensor
+) -> torch.Tensor:
+    N = w_q_u8.shape[0]
+    K = w_q_u8.shape[1] * 2
+    out = torch.empty((N, K), dtype=torch.bfloat16, device=w_q_u8.device)
+    bn = 32
+    _nvfp4_dequant_to_bf16_kernel[(triton.cdiv(N, bn), K // 128)](
+        w_q_u8,
+        w_s_lin,
+        w_global_scale,
+        out,
+        w_q_u8.stride(0),
+        w_s_lin.stride(0),
+        out.stride(0),
+        N=N,
+        BLOCK_N=bn,
+        num_warps=4,
+    )
+    return out
+
+
+@torch.no_grad()
+def _quantize_int4_affine_pure(w_bf16: torch.Tensor, group_size: int = 128) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch asymmetric affine groupwise INT4 quantization matching tinygemm's exact formula.
+
+    Returns `(q_int32 [N, K] in 0..15, scale [N, K//G] bf16, zero [N, K//G] bf16)` such that
+    `w_hat = (q - 8) * scale + zero`.
+    """
+    N, K = w_bf16.shape
+    wg = w_bf16.float().view(N, K // group_size, group_size)
+    wmin = wg.amin(dim=-1)
+    wmax = wg.amax(dim=-1)
+    scale = ((wmax - wmin) / 15.0).clamp(min=1e-7).to(torch.bfloat16)
+    zero = (wmin + 8.0 * scale.float()).to(torch.bfloat16)
+    q = torch.round((wg - zero.float().unsqueeze(-1)) / scale.float().unsqueeze(-1) + 8.0).clamp(0, 15).to(torch.int32)
+    return q.view(N, K).contiguous(), scale.contiguous(), zero.contiguous()
+
+
+@torch.no_grad()
+def _quantize_nvfp4_pure(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch NVFP4 (block-16 E2M1 + e4m3fn scale + fp32 global scale) without torchao."""
+    N, K = w_bf16.shape
+    wf = w_bf16.float()
+    g_amax = wf.abs().amax().clamp(min=1e-12)
+    g_scale = (g_amax / (448.0 * 6.0)).to(torch.float32).reshape(())
+    wg = wf.view(N, K // 16, 16)
+    b_amax = wg.abs().amax(dim=-1)
+    b_scale = (b_amax / (6.0 * g_scale)).clamp(min=0.001953125, max=448.0).to(torch.float8_e4m3fn)
+    eff = (g_scale * b_scale.float()).clamp(min=1e-12).unsqueeze(-1)
+    v = (wg / eff).clamp(-6.0, 6.0)
+    a = v.abs()
+    mag = (
+        (a > 0.25).to(torch.int32)
+        + (a >= 0.75).to(torch.int32)
+        + (a > 1.25).to(torch.int32)
+        + (a >= 1.75).to(torch.int32)
+        + (a > 2.5).to(torch.int32)
+        + (a >= 3.5).to(torch.int32)
+        + (a > 5.0).to(torch.int32)
+    )
+    nib = (mag | torch.where(v < 0.0, 8, 0)).view(N, K)
+    w_u8 = (nib[:, ::2] | (nib[:, 1::2] << 4)).to(torch.uint8).contiguous()
+    return w_u8, b_scale.contiguous(), g_scale
+
+
 # ======================================================================================
 # 3. Blackwell sm_120 Low-Precision Inference Linear Modules
 # ======================================================================================
 class OrreryFP8Linear(nn.Module):
-    """OCP FP8 (float8_e4m3fn) tensorwise inference linear using Blackwell torch._scaled_mm."""
+    """OCP FP8 (float8_e4m3fn) tensorwise inference linear.
+
+    - NVIDIA CUDA: fused Triton activation quant + `torch._scaled_mm(..., use_fast_accum=True)`.
+    - AMD ROCm (`gfx1200`): hybrid best-of-both RDNA4 path:
+      * `M == 1` on `down` (`K >= 4096`) and `lm_head` (`N >= 16384`): bit-exact 2-op IEEE E4M3FN
+        `int32` bitcast W8A16 Triton GEMV (`291–296 GB/s`, 95–97% GDDR6 roof, zero extra VRAM,
+        zero activation quantization error!).
+      * `M == 1` on `qkv`/`o_proj`/`gate_up` + all `M >= 2` batched decode & prefill: hardware FP8
+        `torch._scaled_mm(..., use_fast_accum=False)` with TunableOp + fused norm/stage2->FP8 quant.
+    """
 
     def __init__(self, in_features: int, out_features: int, *, bias: bool = False):
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
+        self._is_rocm = _is_rocm()
+        self._prefers_rocm_w8a16_m1 = (
+            self._is_rocm
+            and _HAS_TRITON
+            and (self.in_features % 256 == 0)
+            and (self.out_features >= 16384 or self.in_features >= 4096)
+        )
         self.register_buffer("w_q", torch.empty((out_features, in_features), dtype=torch.float8_e4m3fn))
         self.register_buffer("w_scale", torch.ones((), dtype=torch.float32))
         if bias:
@@ -1255,34 +2110,76 @@ class OrreryFP8Linear(nn.Module):
             mod.bias = linear.bias.detach().to(torch.bfloat16).contiguous()
         return mod
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        orig_shape = x.shape
-        x2d = x.reshape(-1, self.in_features)
-        xq, sx = triton_bf16_to_fp8_tw(x2d)
+    def forward_prequant(self, xq: torch.Tensor, sx: torch.Tensor) -> torch.Tensor:
+        """Hardware FP8 `_scaled_mm` directly from pre-quantized `(xq [M, K] e4m3fn, sx scalar fp32)`."""
         y = torch._scaled_mm(
-            xq, self.w_q.t(), scale_a=sx, scale_b=self.w_scale, out_dtype=torch.bfloat16, use_fast_accum=True
+            xq,
+            self.w_q.t(),
+            scale_a=sx,
+            scale_b=self.w_scale,
+            out_dtype=torch.bfloat16,
+            use_fast_accum=(not self._is_rocm),
         )
         if isinstance(y, tuple):
             y = y[0]
         if self.bias is not None:
             y = y + self.bias
+        return y
+
+    def forward_w8a16_into(self, x: torch.Tensor, out_buf: torch.Tensor) -> torch.Tensor:
+        """Zero-allocation bit-exact int32 E4M3FN W8A16 M=1 GEMV writing directly into `out_buf`."""
+        x_c = x.reshape(1, self.in_features).contiguous()
+        w_i32 = self.w_q.view(torch.int32)
+        out2d = out_buf.reshape(1, self.out_features)
+        _fp8_nk_i32_bitcast_m1_kernel[(triton.cdiv(self.out_features, 32),)](
+            x_c,
+            w_i32,
+            self.w_scale,
+            out2d,
+            w_i32.stride(0),
+            N=self.out_features,
+            K=self.in_features,
+            BLOCK_N=32,
+            BLOCK_K4=64,
+            num_warps=8,
+        )
+        if self.bias is not None:
+            out2d.add_(self.bias)
+        return out_buf
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        x2d = x.reshape(-1, self.in_features)
+        if x2d.shape[0] == 1 and self._prefers_rocm_w8a16_m1:
+            out = torch.empty((1, self.out_features), dtype=torch.bfloat16, device=x2d.device)
+            y = self.forward_w8a16_into(x2d, out)
+        else:
+            xq, sx = triton_bf16_to_fp8_tw(x2d)
+            y = self.forward_prequant(xq, sx)
         return y.reshape(*orig_shape[:-1], self.out_features)
 
 
 class OrreryMXFP8Linear(nn.Module):
-    """Blackwell native MXFP8 (e4m3fn + e8m0fnu block-32) inference linear.
+    """MXFP8 (e4m3fn + e8m0fnu block-32) inference linear.
 
-    - Prefill (M >= 32): fused Triton quant+swizzle + `torch._scaled_mm` (~315-332 TFLOPS!)
-    - Decode (M <= 16): custom Triton Split-K W8A16-MXFP8 GEMV (full BF16 activations, ~700 GB/s!)
+    - NVIDIA Blackwell (sm_120): fused Triton quant+swizzle + `torch._scaled_mm` (~315-332 TFLOPS) for
+      prefill, custom Triton Split-K W8A16-MXFP8 GEMV for decode (`M <= 16`).
+    - AMD ROCm (`gfx1200`, where blockwise e8m0fnu `_scaled_mm` is unsupported): pure-PyTorch quantization
+      (no `torchao`), Triton Split-K W8A16-MXFP8 GEMV for decode (`M <= 16`), and fused Triton
+      MXFP8 -> BF16 dequant + hipBLASLt GEMM for prefill (`M > 16`).
     """
 
     def __init__(self, in_features: int, out_features: int, *, bias: bool = False):
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
+        self._rocm_fallback = _is_rocm()
         self.register_buffer("w_q", torch.empty((out_features, in_features), dtype=torch.float8_e4m3fn))
         self.register_buffer("w_s_lin", torch.empty((out_features, in_features // 32), dtype=torch.uint8))
-        self.register_buffer("w_s_blk", torch.empty((1,), dtype=torch.float8_e8m0fnu))
+        if not self._rocm_fallback:
+            self.register_buffer("w_s_blk", torch.empty((1,), dtype=torch.float8_e8m0fnu))
+        else:
+            self.register_buffer("w_s_blk", torch.empty((0,), dtype=torch.uint8))
         if bias:
             self.register_buffer("bias", torch.zeros(out_features, dtype=torch.bfloat16))
         else:
@@ -1304,8 +2201,6 @@ class OrreryMXFP8Linear(nn.Module):
     @classmethod
     @torch.no_grad()
     def from_linear(cls, linear: nn.Linear) -> "OrreryMXFP8Linear":
-        from torchao.prototype.mx_formats.utils import to_blocked
-
         w = linear.weight.detach().to(torch.bfloat16).contiguous()
         N, K = w.shape
         mod = cls(K, N, bias=(linear.bias is not None)).to(w.device)
@@ -1321,10 +2216,12 @@ class OrreryMXFP8Linear(nn.Module):
         rcp = torch.exp2(127.0 - exp.float()).unsqueeze(-1)
         wq = (wf * rcp).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(N, K).contiguous()
         ws_u8 = exp.to(torch.uint8).contiguous()
-        ws_blk = to_blocked(ws_u8.view(torch.float8_e8m0fnu)).contiguous()
         mod.w_q = wq
         mod.w_s_lin = ws_u8
-        mod.w_s_blk = ws_blk
+        if not mod._rocm_fallback:
+            from torchao.prototype.mx_formats.utils import to_blocked
+
+            mod.w_s_blk = to_blocked(ws_u8.view(torch.float8_e8m0fnu)).contiguous()
         if linear.bias is not None:
             mod.bias = linear.bias.detach().to(torch.bfloat16).contiguous()
         return mod
@@ -1386,6 +2283,9 @@ class OrreryMXFP8Linear(nn.Module):
                     part, out, part.stride(0), part.stride(1), out.stride(0), N=self.out_features, SPLIT_K=sk, BLOCK_N=256, num_warps=4
                 )
             y = out
+        elif self._rocm_fallback:
+            w_bf16 = triton_dequant_mxfp8_to_bf16(self.w_q, self.w_s_lin)
+            y = F.linear(x2d, w_bf16)
         else:
             xq, sa_blk = triton_bf16_to_mxfp8_blocked(x2d)
             y = torch._scaled_mm(xq, self.w_q.t(), scale_a=sa_blk, scale_b=self.w_s_blk, out_dtype=torch.bfloat16)
@@ -1397,11 +2297,15 @@ class OrreryMXFP8Linear(nn.Module):
 
 
 class OrreryInt4Linear(nn.Module):
-    """Direct groupwise INT4 (W4A16, g=128) inference linear bypassing TorchAO dispatch overhead.
+    """Direct groupwise INT4 (W4A16, g=128) inference linear.
 
-    - Decode (M <= 16): direct `torch.ops.aten._weight_int4pack_mm` (`inner_k_tiles=2`, 12-22 us!)
-    - Prefill (M > 16): fast chunked dequantized BF16 GEMM (avoids tinygemm's 5x prefill cliff!)
-      using compact uint4 storage when `keep_prefill_raw=True` or direct `_weight_int4pack_mm` fallback.
+    - NVIDIA CUDA: direct `torch.ops.aten._weight_int4pack_mm` (`inner_k_tiles=2`) for decode + fused
+      Triton dequantized BF16 GEMM for prefill.
+    - AMD ROCm (`gfx1200`, where `_weight_int4pack_mm` is unsupported): pure-PyTorch quantization (zero
+      `torchao` dependency), single compact N-contiguous uint32 `[K//8, N]` weight layout (~0.54 GB for 1B,
+      no duplicate prefill buffer!), RDNA4 graphed-tuned Triton W4A16 GEMV (`M=1`, direct-store `SPLIT_K=1`
+      on `lm_head`/`gate_up` hitting 288-300 GB/s = 94-98% GDDR6 roof!), K=64 2-dot WMMA Small-M (`M=2..16`),
+      and fused Triton `[K, N]` BF16 dequant + hipBLASLt `torch.mm` for prefill (`M > 16`).
     """
 
     def __init__(self, in_features: int, out_features: int, group_size: int = 128, *, bias: bool = False):
@@ -1409,15 +2313,58 @@ class OrreryInt4Linear(nn.Module):
         self.in_features = int(in_features)
         self.out_features = int(out_features)
         self.group_size = int(group_size)
-        self.register_buffer("w_packed", torch.empty((1,), dtype=torch.int32))
-        self.register_buffer("scale_and_zero", torch.empty((1,), dtype=torch.bfloat16))
-        self.register_buffer("w_raw_u8", torch.empty((0,), dtype=torch.uint8))
-        self.register_buffer("w_scale", torch.empty((0,), dtype=torch.bfloat16))
-        self.register_buffer("w_zero", torch.empty((0,), dtype=torch.bfloat16))
+        self._rocm_triton = _is_rocm()
+        if self._rocm_triton:
+            self.register_buffer("w_q_kn", torch.empty((in_features // 8, out_features), dtype=torch.int32))
+            self.register_buffer("w_scale_kn", torch.empty((in_features // group_size, out_features), dtype=torch.bfloat16))
+            self.register_buffer("w_z_eff_kn", torch.empty((in_features // group_size, out_features), dtype=torch.bfloat16))
+            # RDNA4 graphed cold-L3 tuned tile schedules:
+            # - Large N (lm_head/gate_up): SPLIT_K=1 direct BF16 store -> 288-300 GB/s, zero reduce launches!
+            # - Narrow N (qkv/o_proj/down): Split-K=2/4 fills all 32 CUs on gfx1200.
+            if out_features >= 16384:
+                self._m1_bn, self._m1_sk, self._m1_nw = 128, 1, 4
+                self._sm_bn, self._sm_sk, self._sm_nw = 64, 1, 4
+            elif out_features >= 8192:
+                self._m1_bn, self._m1_sk, self._m1_nw = 64, 1, 2
+                self._sm_bn, self._sm_sk, self._sm_nw = 64, 1, 4
+            elif in_features >= 4096:
+                self._m1_bn, self._m1_sk, self._m1_nw = 64, 4, 2
+                self._sm_bn, self._sm_sk, self._sm_nw = 64, 2, 4
+            elif out_features >= 3072:
+                # qkv (N=3072): BLOCK_N=32, SPLIT_K=1 -> 96 blocks (3/CU) with ZERO standalone reduce launch!
+                self._m1_bn, self._m1_sk, self._m1_nw = 32, 1, 2
+                self._sm_bn, self._sm_sk, self._sm_nw = 64, 2, 4
+            else:
+                # o_proj (N <= 2048): SPLIT_K=4 saturates all 32 CUs; reduce is fused for free into ResidualRMSNorm!
+                self._m1_bn, self._m1_sk, self._m1_nw = 64, 4, 2
+                self._sm_bn, self._sm_sk, self._sm_nw = 64, 2, 4
+            self._part_cache: dict[tuple[int, int], torch.Tensor] = {}
+        else:
+            self.register_buffer("w_packed", torch.empty((1,), dtype=torch.int32))
+            self.register_buffer("scale_and_zero", torch.empty((1,), dtype=torch.bfloat16))
+            self.register_buffer("w_raw_u8", torch.empty((0,), dtype=torch.uint8))
+            self.register_buffer("w_scale", torch.empty((0,), dtype=torch.bfloat16))
+            self.register_buffer("w_zero", torch.empty((0,), dtype=torch.bfloat16))
         if bias:
             self.register_buffer("bias", torch.zeros(out_features, dtype=torch.bfloat16))
         else:
             self.bias = None
+
+    def __getattr__(self, name: str) -> Any:
+        # On ROCm we store only one compact [K//8, N] int32 layout in VRAM. Expose legacy
+        # tinygemm-compatible views lazily if a unit test inspects `w_raw_u8`/`w_scale`/`w_zero`.
+        if name in ("w_raw_u8", "w_scale", "w_zero") and self.__dict__.get("_rocm_triton", False):
+            if name == "w_scale":
+                return self.w_scale_kn.t().contiguous()
+            if name == "w_zero":
+                return (self.w_z_eff_kn.float() + 8.0 * self.w_scale_kn.float()).to(torch.bfloat16).t().contiguous()
+            # Reconstruct [N, K//2] uint8 (hi nibble = even col, lo nibble = odd col)
+            w_pk = self.w_q_kn  # [K//8, N]
+            shifts = torch.arange(0, 32, 4, device=w_pk.device, dtype=torch.int32).view(1, 8, 1)
+            q_kn = ((w_pk.unsqueeze(1) >> shifts) & 0xF).reshape(self.in_features, self.out_features)
+            q_nk = q_kn.t().contiguous()
+            return ((q_nk[:, ::2] << 4) | q_nk[:, 1::2]).to(torch.uint8).contiguous()
+        return super().__getattr__(name)
 
     @classmethod
     @torch.no_grad()
@@ -1429,17 +2376,32 @@ class OrreryInt4Linear(nn.Module):
         inner_k_tiles: int = 2,
         keep_prefill_dequant: bool = True,
     ) -> "OrreryInt4Linear":
+        w = linear.weight.detach().to(torch.bfloat16).contiguous()
+        N, K = w.shape
+        assert K % group_size == 0 and N % 8 == 0, f"INT4 requires K%{group_size}==0 and N%8==0, got {(N, K)}"
+        mod = cls(K, N, group_size=group_size, bias=(linear.bias is not None)).to(w.device)
+
+        if mod._rocm_triton:
+            q_nk, scale_2d, zp_2d = _quantize_int4_affine_pure(w, group_size=group_size)
+            z_eff_2d = (zp_2d.float() - 8.0 * scale_2d.float()).to(torch.bfloat16)
+            # Pack into N-contiguous [K//8, N] int32 (bits [4*i:4*i+4] = q[k_base+i, n])
+            q_kn = q_nk.t().contiguous().view(K // 8, 8, N)
+            w_kn_u32 = torch.zeros((K // 8, N), dtype=torch.int32, device=w.device)
+            for i in range(8):
+                w_kn_u32 |= (q_kn[:, i, :] & 0xF) << (4 * i)
+            mod.w_q_kn = w_kn_u32.contiguous()
+            mod.w_scale_kn = scale_2d.t().contiguous()
+            mod.w_z_eff_kn = z_eff_2d.t().contiguous()
+            if linear.bias is not None:
+                mod.bias = linear.bias.detach().to(torch.bfloat16).contiguous()
+            return mod
+
         from torchao.quantization.quant_primitives import (
             MappingType,
             _choose_qparams_affine_tinygemm,
             _quantize_affine_tinygemm,
         )
         from torchao.quantization.utils import pack_tinygemm_scales_and_zeros
-
-        w = linear.weight.detach().to(torch.bfloat16).contiguous()
-        N, K = w.shape
-        assert K % group_size == 0 and N % 8 == 0, f"INT4 requires K%{group_size}==0 and N%8==0, got {(N, K)}"
-        mod = cls(K, N, group_size=group_size, bias=(linear.bias is not None)).to(w.device)
 
         scale, zero_point = _choose_qparams_affine_tinygemm(
             w,
@@ -1475,14 +2437,165 @@ class OrreryInt4Linear(nn.Module):
             mod.bias = linear.bias.detach().to(torch.bfloat16).contiguous()
         return mod
 
+    def _get_part(self, M: int, split_k: int, device: torch.device) -> torch.Tensor:
+        key = (M, split_k)
+        p = self._part_cache.get(key)
+        if p is None or p.device != device:
+            p = torch.empty((split_k, M, self.out_features), dtype=torch.float32, device=device)
+            self._part_cache[key] = p
+        return p
+
     def _dequant_bf16(self) -> torch.Tensor:
+        if self._rocm_triton:
+            return triton_dequant_int4_kn_to_bf16(
+                self.w_q_kn, self.w_scale_kn, self.w_z_eff_kn, group_size=self.group_size
+            ).t().contiguous()
         return triton_dequant_int4_to_bf16(self.w_raw_u8, self.w_scale, self.w_zero, group_size=self.group_size)
+
+    def _rocm_launch_splitk_part(self, x2d: torch.Tensor, part_buf: torch.Tensor) -> int:
+        """Launch ROCm INT4 Split-K kernel writing FP32 partials into `part_buf[:sk, :M, :N]`. Returns `sk`."""
+        M = int(x2d.shape[0])
+        if M == 1:
+            bn, sk, nw = self._m1_bn, min(self._m1_sk, self.in_features // self.group_size), self._m1_nw
+            _int4_kn_w4a16_m1_kernel[(triton.cdiv(self.out_features, bn), sk)](
+                x2d,
+                self.w_q_kn,
+                self.w_scale_kn,
+                self.w_z_eff_kn,
+                part_buf,
+                self.w_q_kn.stride(0),
+                self.w_scale_kn.stride(0),
+                part_buf.stride(0),
+                N=self.out_features,
+                K=self.in_features,
+                G=self.group_size,
+                BLOCK_N=bn,
+                SPLIT_K=sk,
+                num_warps=nw,
+            )
+            return sk
+        bn, sk, nw = self._sm_bn, min(self._sm_sk, self.in_features // 128), self._sm_nw
+        _int4_kn_w4a16_smallm_k64_kernel[(triton.cdiv(self.out_features, bn), sk)](
+            x2d,
+            self.w_q_kn,
+            self.w_scale_kn,
+            self.w_z_eff_kn,
+            part_buf,
+            x2d.stride(0),
+            self.w_q_kn.stride(0),
+            self.w_scale_kn.stride(0),
+            part_buf.stride(0),
+            part_buf.stride(1),
+            M=M,
+            N=self.out_features,
+            K=self.in_features,
+            BLOCK_N=bn,
+            SPLIT_K=sk,
+            num_warps=nw,
+        )
+        return sk
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         x2d = x.reshape(-1, self.in_features).to(torch.bfloat16).contiguous()
         M = x2d.shape[0]
-        if M <= 16 or self.w_raw_u8.numel() == 0:
+        if self._rocm_triton:
+            if M == 1:
+                bn, sk, nw = self._m1_bn, self._m1_sk, self._m1_nw
+                sk = min(sk, self.in_features // self.group_size)
+                out = torch.empty((1, self.out_features), dtype=torch.bfloat16, device=x2d.device)
+                if sk == 1:
+                    _int4_kn_w4a16_m1_kernel[(triton.cdiv(self.out_features, bn), 1)](
+                        x2d,
+                        self.w_q_kn,
+                        self.w_scale_kn,
+                        self.w_z_eff_kn,
+                        out,
+                        self.w_q_kn.stride(0),
+                        self.w_scale_kn.stride(0),
+                        0,
+                        N=self.out_features,
+                        K=self.in_features,
+                        G=self.group_size,
+                        BLOCK_N=bn,
+                        SPLIT_K=1,
+                        num_warps=nw,
+                    )
+                else:
+                    part = self._get_part(1, sk, x2d.device)
+                    _int4_kn_w4a16_m1_kernel[(triton.cdiv(self.out_features, bn), sk)](
+                        x2d,
+                        self.w_q_kn,
+                        self.w_scale_kn,
+                        self.w_z_eff_kn,
+                        part,
+                        self.w_q_kn.stride(0),
+                        self.w_scale_kn.stride(0),
+                        part.stride(0),
+                        N=self.out_features,
+                        K=self.in_features,
+                        G=self.group_size,
+                        BLOCK_N=bn,
+                        SPLIT_K=sk,
+                        num_warps=nw,
+                    )
+                    _splitk_reduce_kernel[(triton.cdiv(self.out_features, 256), 1)](
+                        part, out, part.stride(0), part.stride(1), out.stride(0), N=self.out_features, SPLIT_K=sk, BLOCK_N=256, num_warps=4
+                    )
+                y = out
+            elif M <= 16 and self.group_size == 128:
+                bn, sk, nw = self._sm_bn, self._sm_sk, self._sm_nw
+                sk = min(sk, self.in_features // 128)
+                out = torch.empty((M, self.out_features), dtype=torch.bfloat16, device=x2d.device)
+                if sk == 1:
+                    _int4_kn_w4a16_smallm_k64_kernel[(triton.cdiv(self.out_features, bn), 1)](
+                        x2d,
+                        self.w_q_kn,
+                        self.w_scale_kn,
+                        self.w_z_eff_kn,
+                        out,
+                        x2d.stride(0),
+                        self.w_q_kn.stride(0),
+                        self.w_scale_kn.stride(0),
+                        0,
+                        out.stride(0),
+                        M=M,
+                        N=self.out_features,
+                        K=self.in_features,
+                        BLOCK_N=bn,
+                        SPLIT_K=1,
+                        num_warps=nw,
+                    )
+                else:
+                    part = self._get_part(M, sk, x2d.device)
+                    _int4_kn_w4a16_smallm_k64_kernel[(triton.cdiv(self.out_features, bn), sk)](
+                        x2d,
+                        self.w_q_kn,
+                        self.w_scale_kn,
+                        self.w_z_eff_kn,
+                        part,
+                        x2d.stride(0),
+                        self.w_q_kn.stride(0),
+                        self.w_scale_kn.stride(0),
+                        part.stride(0),
+                        part.stride(1),
+                        M=M,
+                        N=self.out_features,
+                        K=self.in_features,
+                        BLOCK_N=bn,
+                        SPLIT_K=sk,
+                        num_warps=nw,
+                    )
+                    _splitk_reduce_kernel[(triton.cdiv(self.out_features, 256), M)](
+                        part, out, part.stride(0), part.stride(1), out.stride(0), N=self.out_features, SPLIT_K=sk, BLOCK_N=256, num_warps=4
+                    )
+                y = out
+            else:
+                w_kn_bf16 = triton_dequant_int4_kn_to_bf16(
+                    self.w_q_kn, self.w_scale_kn, self.w_z_eff_kn, group_size=self.group_size
+                )
+                y = torch.mm(x2d, w_kn_bf16)
+        elif M <= 16 or self.w_raw_u8.numel() == 0:
             y = torch.ops.aten._weight_int4pack_mm(x2d, self.w_packed, self.group_size, self.scale_and_zero)
         else:
             # Fast dequant + cuBLAS BF16 GEMM avoids tinygemm's 5x prefill slowdown
@@ -1494,22 +2607,27 @@ class OrreryInt4Linear(nn.Module):
 
 
 class OrreryNVFP4Linear(nn.Module):
-    """Blackwell native NVFP4 (float4_e2m1fn_x2 + e4m3fn block-16) inference linear.
+    """NVFP4 (float4_e2m1fn_x2 + e4m3fn block-16) inference linear.
 
-    Uses ONE single 0.5625 B/param weight layout:
-      - Prefill (M >= 32) & batched M >= 16: fused Triton quant+swizzle + `torch._scaled_mm` (~640 TFLOPS!)
-      - Decode (M <= 16): choice of Triton Split-K W4A16-NVFP4 GEMV (BF16 activations, higher quality!)
-        or direct `torch._scaled_mm` NVFP4 W4A4 (`13-28 us`, fastest batched M=8/16!).
+    - NVIDIA Blackwell (sm_120): fused Triton quant+swizzle + `torch._scaled_mm` (~640 TFLOPS) for
+      prefill/batched, Triton Split-K W4A16-NVFP4 GEMV (or W4A4 `_scaled_mm`) for decode.
+    - AMD ROCm (`gfx1200`, where FP4 `_scaled_mm` is unsupported): pure-PyTorch quantization (zero
+      `torchao`), Triton Split-K W4A16-NVFP4 GEMV for `M == 1`, and fused Triton NVFP4 -> BF16 dequant +
+      hipBLASLt GEMM for `M >= 2`.
     """
 
     def __init__(self, in_features: int, out_features: int, *, bias: bool = False, decode_w4a16: bool = True):
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
+        self._rocm_fallback = _is_rocm()
         self.decode_w4a16 = bool(decode_w4a16)
         self.register_buffer("w_q_u8", torch.empty((out_features, in_features // 2), dtype=torch.uint8))
         self.register_buffer("w_s_lin", torch.empty((out_features, in_features // 16), dtype=torch.float8_e4m3fn))
-        self.register_buffer("w_s_blk", torch.empty((1,), dtype=torch.float8_e4m3fn))
+        if not self._rocm_fallback:
+            self.register_buffer("w_s_blk", torch.empty((1,), dtype=torch.float8_e4m3fn))
+        else:
+            self.register_buffer("w_s_blk", torch.empty((0,), dtype=torch.float8_e4m3fn))
         self.register_buffer("w_global_scale", torch.ones((), dtype=torch.float32))
         self.register_buffer("_amax_i32", torch.zeros((1,), dtype=torch.int32), persistent=False)
         if bias:
@@ -1533,13 +2651,22 @@ class OrreryNVFP4Linear(nn.Module):
     @classmethod
     @torch.no_grad()
     def from_linear(cls, linear: nn.Linear, *, decode_w4a16: bool = True) -> "OrreryNVFP4Linear":
-        from torchao.prototype.mx_formats.nvfp4_tensor import nvfp4_quantize, per_tensor_amax_to_scale
-        from torchao.prototype.mx_formats.utils import to_blocked
-
         w = linear.weight.detach().to(torch.bfloat16).contiguous()
         N, K = w.shape
         assert K % 64 == 0 and N % 16 == 0, f"NVFP4 requires K%64==0 and N%16==0, got {(N, K)}"
         mod = cls(K, N, bias=(linear.bias is not None), decode_w4a16=decode_w4a16).to(w.device)
+
+        if mod._rocm_fallback:
+            wq_u8, ws_lin, g_scale = _quantize_nvfp4_pure(w)
+            mod.w_q_u8 = wq_u8
+            mod.w_s_lin = ws_lin
+            mod.w_global_scale = g_scale
+            if linear.bias is not None:
+                mod.bias = linear.bias.detach().to(torch.bfloat16).contiguous()
+            return mod
+
+        from torchao.prototype.mx_formats.nvfp4_tensor import nvfp4_quantize, per_tensor_amax_to_scale
+        from torchao.prototype.mx_formats.utils import to_blocked
 
         g_amax = w.float().abs().amax().clamp(min=1e-12)
         g_scale = per_tensor_amax_to_scale(g_amax).reshape(())
@@ -1565,7 +2692,7 @@ class OrreryNVFP4Linear(nn.Module):
         orig_shape = x.shape
         x2d = x.reshape(-1, self.in_features).to(torch.bfloat16).contiguous()
         M = x2d.shape[0]
-        if M == 1 and self.decode_w4a16 and self.in_features % 128 == 0:
+        if M == 1 and (self.decode_w4a16 or self._rocm_fallback) and self.in_features % 128 == 0:
             sk = self._split_k
             bn = self._bn_m1
             nw = self._nw_m1
@@ -1607,6 +2734,12 @@ class OrreryNVFP4Linear(nn.Module):
                     part, out, part.stride(0), part.stride(1), out.stride(0), N=self.out_features, SPLIT_K=sk, BLOCK_N=256, num_warps=4
                 )
             y = out
+            if self.bias is not None:
+                y = y + self.bias
+            return y.reshape(*orig_shape[:-1], self.out_features)
+        elif self._rocm_fallback:
+            w_bf16 = triton_dequant_nvfp4_to_bf16(self.w_q_u8, self.w_s_lin, self.w_global_scale)
+            y = F.linear(x2d, w_bf16)
             if self.bias is not None:
                 y = y + self.bias
             return y.reshape(*orig_shape[:-1], self.out_features)
@@ -1793,9 +2926,9 @@ class StaticOrreryCache:
         self.head_dim = int(head_dim)
         self.dtype = dtype
         self.device = device
-        # Adaptive split-K: fill ~64+ blocks across 70 SMs without over-splitting at large batch sizes!
+        # Adaptive split-K: fill GPU CUs/SMs without over-splitting at large batch sizes!
         if num_splits is None:
-            target_blocks = 64
+            target_blocks = 32 if _is_rocm() else 64
             raw_splits = max(1, target_blocks // max(1, batch_size * num_kv_heads))
             # Round down to power of 2 in {1, 2, 4, 8, 16}
             p = 1
@@ -1819,8 +2952,8 @@ class StaticOrreryCache:
         self.has_left_pad: bool = False
 
         if self.num_splits > 1:
-            self.mid_o = torch.empty((batch_size, num_heads, self.num_splits, head_dim), dtype=torch.float32, device=device)
-            self.mid_lse = torch.empty((batch_size, num_heads, self.num_splits), dtype=torch.float32, device=device)
+            self.mid_o = torch.zeros((batch_size, num_heads, self.num_splits, head_dim), dtype=torch.float32, device=device)
+            self.mid_lse = torch.full((batch_size, num_heads, self.num_splits), -float("inf"), dtype=torch.float32, device=device)
         else:
             self.mid_o = None
             self.mid_lse = None
@@ -1911,7 +3044,10 @@ class OrreryFastInferenceEngine:
         self.max_seq_len = int(max_seq_len)
         self.use_cuda_graph = bool(use_cuda_graph)
         self.num_splits = num_splits
+        self._is_rocm = _is_rocm()
         self.use_triton_bf16_gemv = True
+        self._graph_pool = torch.cuda.graph_pool_handle() if self.use_cuda_graph else None
+        self._capture_stream = torch.cuda.Stream(device=self.device) if self.use_cuda_graph else None
 
         if hasattr(model, "fuse_projections"):
             model.fuse_projections()
@@ -1995,10 +3131,29 @@ class OrreryFastInferenceEngine:
         gu_out_buf = buffers["gu_out"]
         down_out_buf = buffers["down_out"]
         part_max = buffers["part_max"]
-        use_tgemv = self.use_triton_bf16_gemv and self.dtype == torch.bfloat16 and B <= 16
+        normed_fp8 = buffers["normed_fp8"]
+        normed_scale = buffers["normed_scale"]
+        swiglu_fp8 = buffers["swiglu_fp8"]
+        swiglu_scale = buffers["swiglu_scale"]
+        # On RDNA4 ROCm, hipBLASLt beats sm_120 Triton Split-K by 1.6x-2.5x for B>=2; use direct-store
+        # SPLIT_K=1 BLOCK_K=256 Triton GEMV selectively at B=1 (qkv, o_proj, down -> 255-289 GB/s!).
+        use_tgemv = self.use_triton_bf16_gemv and self.dtype == torch.bfloat16 and (B == 1 if self._is_rocm else B <= 16)
+        use_fused_fp8 = (
+            self._is_rocm
+            and B == 1
+            and self.dtype == torch.bfloat16
+            and self.hidden_size <= 8192
+            and self.intermediate_size <= 8192
+        )
 
-        h.copy_(self.inner.embed_tokens(token_ids))
-        triton_rmsnorm(h, self._attn_norm_w[0], self.rms_eps, out=normed)
+        def _use_fp8_prequant(mod: nn.Module) -> bool:
+            return use_fused_fp8 and isinstance(mod, OrreryFP8Linear) and (not mod._prefers_rocm_w8a16_m1)
+
+        torch.index_select(self.inner.embed_tokens.weight, 0, token_ids.reshape(-1), out=h.view(B, self.hidden_size))
+        if _use_fp8_prequant(self._qkv_proj[0]):
+            triton_rmsnorm_fp8(h, self._attn_norm_w[0], self.rms_eps, yq_out=normed_fp8, scale_out=normed_scale)
+        else:
+            triton_rmsnorm(h, self._attn_norm_w[0], self.rms_eps, out=normed)
         cache.kv_end.add_(1)
 
         grid_qk = (B, H_Q + 2 * H_KV)
@@ -2008,10 +3163,17 @@ class OrreryFastInferenceEngine:
 
         for i in range(self.num_layers):
             qkv_mod = self._qkv_proj[i]
-            if use_tgemv and type(qkv_mod) is nn.Linear and qkv_mod.bias is None:
-                bn, bk, sk, nw = (64, 128, 4, 8) if B == 1 else (64 if B <= 8 else 32, 64, 4, 4)
-                part_v = part_max[:sk, :, : qkv_mod.out_features]
-                qkv = triton_bf16_splitk_linear(normed, qkv_mod.weight, part_v, qkv_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+            if _use_fp8_prequant(qkv_mod):
+                qkv = qkv_mod.forward_prequant(normed_fp8, normed_scale).view(B, 1, -1)
+            elif use_tgemv and type(qkv_mod) is nn.Linear and qkv_mod.bias is None:
+                if self._is_rocm:
+                    bk = 256 if qkv_mod.in_features % 256 == 0 else 128
+                    bn, sk, nw = 16, 1, 4
+                    qkv = triton_bf16_splitk_linear(normed, qkv_mod.weight, None, qkv_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+                else:
+                    bn, bk, sk, nw = (64, 128, 4, 8) if B == 1 else (64 if B <= 8 else 32, 64, 4, 4)
+                    part_v = part_max[:sk, :, : qkv_mod.out_features]
+                    qkv = triton_bf16_splitk_linear(normed, qkv_mod.weight, part_v, qkv_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
             else:
                 qkv = qkv_mod(normed)
 
@@ -2062,6 +3224,9 @@ class OrreryFastInferenceEngine:
                 num_warps=4,
             )
 
+            o_mod = self._o_proj[i]
+            fuse_o_fp8 = _use_fp8_prequant(o_mod) and use_split and (H_Q * D <= 4096)
+
             if use_split:
                 _gqa_flash_decode_stage1_kernel[grid_s1](
                     q_buf,
@@ -2091,22 +3256,38 @@ class OrreryFastInferenceEngine:
                     HAS_START=has_left_pad,
                     num_warps=4,
                 )
-                _gqa_flash_decode_stage2_kernel[grid_s2](
-                    cache.mid_o,
-                    cache.mid_lse,
-                    attn_out_4d,
-                    cache.mid_o.stride(0),
-                    cache.mid_o.stride(1),
-                    cache.mid_o.stride(2),
-                    cache.mid_lse.stride(0),
-                    cache.mid_lse.stride(1),
-                    attn_out_4d.stride(0),
-                    attn_out_4d.stride(1),
-                    H_Q=H_Q,
-                    HEAD_DIM=D,
-                    NUM_SPLITS=cache.num_splits,
-                    num_warps=4,
-                )
+                if fuse_o_fp8:
+                    _gqa_flash_decode_stage2_fp8_kernel[(1,)](
+                        cache.mid_o,
+                        cache.mid_lse,
+                        normed_fp8,
+                        normed_scale,
+                        cache.mid_o.stride(1),
+                        cache.mid_o.stride(2),
+                        cache.mid_lse.stride(1),
+                        H_Q=H_Q,
+                        H_Q_PAD=triton.next_power_of_2(H_Q),
+                        HEAD_DIM=D,
+                        NUM_SPLITS=cache.num_splits,
+                        num_warps=8,
+                    )
+                else:
+                    _gqa_flash_decode_stage2_kernel[grid_s2](
+                        cache.mid_o,
+                        cache.mid_lse,
+                        attn_out_4d,
+                        cache.mid_o.stride(0),
+                        cache.mid_o.stride(1),
+                        cache.mid_o.stride(2),
+                        cache.mid_lse.stride(0),
+                        cache.mid_lse.stride(1),
+                        attn_out_4d.stride(0),
+                        attn_out_4d.stride(1),
+                        H_Q=H_Q,
+                        HEAD_DIM=D,
+                        NUM_SPLITS=cache.num_splits,
+                        num_warps=4,
+                    )
             else:
                 _gqa_flash_decode_single_kernel[grid_s1](
                     q_buf,
@@ -2132,39 +3313,135 @@ class OrreryFastInferenceEngine:
                     num_warps=4,
                 )
 
-            o_mod = self._o_proj[i]
-            attn_in = attn_out_4d.view(B, 1, H_Q * D)
-            if use_tgemv and type(o_mod) is nn.Linear and o_mod.bias is None:
-                bn, bk, sk, nw = (16, 128, 4, 4) if B == 1 else (32, 64, 4, 4)
-                part_v = part_max[:sk, :, : o_mod.out_features]
-                o_out = triton_bf16_splitk_linear(attn_in, o_mod.weight, part_v, o_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+            o_fused_norm = False
+            if fuse_o_fp8:
+                o_out = o_mod.forward_prequant(normed_fp8, normed_scale).view(B, 1, -1)
+            elif (
+                self._is_rocm
+                and isinstance(o_mod, OrreryInt4Linear)
+                and o_mod._rocm_triton
+                and o_mod.bias is None
+                and self.hidden_size <= 4096
+                and (B == 1 or (B <= 16 and o_mod.group_size == 128))
+                and min(o_mod._m1_sk if B == 1 else o_mod._sm_sk, o_mod.in_features // o_mod.group_size) > 1
+            ):
+                attn_2d = attn_out_4d.view(B, H_Q * D)
+                sk_o = min(o_mod._m1_sk if B == 1 else o_mod._sm_sk, o_mod.in_features // o_mod.group_size)
+                part_v = part_max[:sk_o, :, : o_mod.out_features]
+                o_mod._rocm_launch_splitk_part(attn_2d, part_v)
+                triton_splitk_reduce_residual_rmsnorm(part_v, h, self._ffn_norm_w[i], self.rms_eps, h_out=h, y_out=normed)
+                o_fused_norm = True
             else:
-                o_out = o_mod(attn_in)
-            triton_residual_rmsnorm(h, o_out, self._ffn_norm_w[i], self.rms_eps, h_out=h, y_out=normed)
+                attn_in = attn_out_4d.view(B, 1, H_Q * D)
+                if use_tgemv and type(o_mod) is nn.Linear and o_mod.bias is None:
+                    if self._is_rocm:
+                        bk = 256 if o_mod.in_features % 256 == 0 else 128
+                        bn, sk, nw = 16, 1, 4
+                        o_out = triton_bf16_splitk_linear(attn_in, o_mod.weight, None, o_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+                    else:
+                        bn, bk, sk, nw = (16, 128, 4, 4) if B == 1 else (32, 64, 4, 4)
+                        part_v = part_max[:sk, :, : o_mod.out_features]
+                        o_out = triton_bf16_splitk_linear(attn_in, o_mod.weight, part_v, o_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+                else:
+                    o_out = o_mod(attn_in)
 
             gu_mod = self._gate_up_proj[i]
-            if use_tgemv and type(gu_mod) is nn.Linear and gu_mod.bias is None:
-                bn, bk, sk, nw = (64, 128, 4, 8) if B == 1 else (64 if B <= 8 else 32, 64, 4, 4)
-                part_v = part_max[:sk, :, : gu_mod.out_features]
-                gu = triton_bf16_splitk_linear(normed, gu_mod.weight, part_v, gu_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+            if _use_fp8_prequant(gu_mod):
+                assert not o_fused_norm
+                triton_residual_rmsnorm_fp8(
+                    h, o_out, self._ffn_norm_w[i], self.rms_eps, h_out=h, yq_out=normed_fp8, scale_out=normed_scale
+                )
+                gu = gu_mod.forward_prequant(normed_fp8, normed_scale).view(B, 1, -1)
             else:
-                gu = gu_mod(normed)
-            triton_swiglu(gu, out=swiglu_buf)
+                if not o_fused_norm:
+                    triton_residual_rmsnorm(h, o_out, self._ffn_norm_w[i], self.rms_eps, h_out=h, y_out=normed)
+                if use_tgemv and (not self._is_rocm) and type(gu_mod) is nn.Linear and gu_mod.bias is None:
+                    bn, bk, sk, nw = (64, 128, 4, 8) if B == 1 else (64 if B <= 8 else 32, 64, 4, 4)
+                    part_v = part_max[:sk, :, : gu_mod.out_features]
+                    gu = triton_bf16_splitk_linear(normed, gu_mod.weight, part_v, gu_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+                else:
+                    gu = gu_mod(normed)
 
             down_mod = self._down_proj[i]
-            if use_tgemv and type(down_mod) is nn.Linear and down_mod.bias is None:
-                bn, bk, sk, nw = (32, 128, 4, 4) if B == 1 else (64, 64, 4, 4)
-                part_v = part_max[:sk, :, : down_mod.out_features]
-                ffn_out = triton_bf16_splitk_linear(swiglu_buf, down_mod.weight, part_v, down_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
-            else:
-                ffn_out = down_mod(swiglu_buf)
-
             next_norm_w = self._attn_norm_w[i + 1] if (i + 1) < self.num_layers else self._final_norm_w
-            triton_residual_rmsnorm(h, ffn_out, next_norm_w, self.rms_eps, h_out=h, y_out=normed)
+            next_mod = self._qkv_proj[i + 1] if (i + 1) < self.num_layers else self.model.lm_head
+            down_fused_norm = False
+            if _use_fp8_prequant(down_mod):
+                triton_swiglu_fp8(gu, yq_out=swiglu_fp8, scale_out=swiglu_scale)
+                ffn_out = down_mod.forward_prequant(swiglu_fp8, swiglu_scale).view(B, 1, -1)
+            elif (
+                self._is_rocm
+                and B == 1
+                and isinstance(down_mod, OrreryFP8Linear)
+                and down_mod._prefers_rocm_w8a16_m1
+                and down_mod.bias is None
+            ):
+                triton_swiglu(gu, out=swiglu_buf)
+                ffn_out = down_mod.forward_w8a16_into(swiglu_buf, down_out_buf)
+            elif (
+                self._is_rocm
+                and isinstance(down_mod, OrreryInt4Linear)
+                and down_mod._rocm_triton
+                and down_mod.bias is None
+                and self.hidden_size <= 4096
+                and (B == 1 or (B <= 16 and down_mod.group_size == 128))
+                and min(down_mod._m1_sk if B == 1 else down_mod._sm_sk, down_mod.in_features // down_mod.group_size) > 1
+                and (not _use_fp8_prequant(next_mod))
+            ):
+                triton_swiglu(gu, out=swiglu_buf)
+                sk_d = min(down_mod._m1_sk if B == 1 else down_mod._sm_sk, down_mod.in_features // down_mod.group_size)
+                part_v = part_max[:sk_d, :, : down_mod.out_features]
+                down_mod._rocm_launch_splitk_part(swiglu_buf.view(B, down_mod.in_features), part_v)
+                triton_splitk_reduce_residual_rmsnorm(part_v, h, next_norm_w, self.rms_eps, h_out=h, y_out=normed)
+                down_fused_norm = True
+            elif (
+                use_tgemv
+                and self._is_rocm
+                and B == 1
+                and type(down_mod) is nn.Linear
+                and down_mod.bias is None
+                and down_mod.in_features % 256 == 0
+            ):
+                _bf16_swiglu_down_m1_kernel[(triton.cdiv(down_mod.out_features, 32),)](
+                    gu.reshape(-1),
+                    down_mod.weight,
+                    down_out_buf.reshape(-1),
+                    down_mod.weight.stride(0),
+                    N=down_mod.out_features,
+                    K=down_mod.in_features,
+                    BLOCK_N=32,
+                    BLOCK_K=256,
+                    num_warps=8,
+                )
+                ffn_out = down_out_buf
+            else:
+                triton_swiglu(gu, out=swiglu_buf)
+                if use_tgemv and type(down_mod) is nn.Linear and down_mod.bias is None:
+                    if self._is_rocm:
+                        bk = 256 if down_mod.in_features % 256 == 0 else 128
+                        bn, sk, nw = 32, 1, 8
+                        ffn_out = triton_bf16_splitk_linear(swiglu_buf, down_mod.weight, None, down_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+                    else:
+                        bn, bk, sk, nw = (32, 128, 4, 4) if B == 1 else (64, 64, 4, 4)
+                        part_v = part_max[:sk, :, : down_mod.out_features]
+                        ffn_out = triton_bf16_splitk_linear(swiglu_buf, down_mod.weight, part_v, down_out_buf, block_n=bn, block_k=bk, split_k=sk, num_warps=nw)
+                else:
+                    ffn_out = down_mod(swiglu_buf)
+
+            if not down_fused_norm:
+                if _use_fp8_prequant(next_mod):
+                    triton_residual_rmsnorm_fp8(
+                        h, ffn_out, next_norm_w, self.rms_eps, h_out=h, yq_out=normed_fp8, scale_out=normed_scale
+                    )
+                else:
+                    triton_residual_rmsnorm(h, ffn_out, next_norm_w, self.rms_eps, h_out=h, y_out=normed)
 
         cache.decode_pos.add_(1)
 
-        logits = self.model.lm_head(normed)
+        if _use_fp8_prequant(self.model.lm_head):
+            logits = self.model.lm_head.forward_prequant(normed_fp8, normed_scale).view(B, 1, -1)
+        else:
+            logits = self.model.lm_head(normed)
         if self.softcap > 0.0:
             logits = self.softcap * torch.tanh(logits / self.softcap)
         return logits
@@ -2182,10 +3459,14 @@ class OrreryFastInferenceEngine:
         buffers = {
             "h": torch.empty((batch_size, 1, self.hidden_size), dtype=self.dtype, device=self.device),
             "normed": torch.empty((batch_size, 1, self.hidden_size), dtype=self.dtype, device=self.device),
+            "normed_fp8": torch.empty((batch_size, self.hidden_size), dtype=torch.float8_e4m3fn, device=self.device),
+            "normed_scale": torch.empty((), dtype=torch.float32, device=self.device),
             "q": torch.empty((batch_size, self.num_heads, 1, self.head_dim), dtype=self.dtype, device=self.device),
             "attn_out": torch.empty((batch_size, self.num_heads, self.head_dim), dtype=self.dtype, device=self.device),
             "v_first": torch.empty((batch_size, self.num_kv_heads, 1, self.head_dim), dtype=self.dtype, device=self.device),
             "swiglu": torch.empty((batch_size, 1, self.intermediate_size), dtype=self.dtype, device=self.device),
+            "swiglu_fp8": torch.empty((batch_size, self.intermediate_size), dtype=torch.float8_e4m3fn, device=self.device),
+            "swiglu_scale": torch.empty((), dtype=torch.float32, device=self.device),
             "qkv_out": torch.empty((batch_size, 1, qkv_dim), dtype=self.dtype, device=self.device),
             "o_out": torch.empty((batch_size, 1, self.hidden_size), dtype=self.dtype, device=self.device),
             "gu_out": torch.empty((batch_size, 1, gu_dim), dtype=self.dtype, device=self.device),
@@ -2210,7 +3491,8 @@ class OrreryFastInferenceEngine:
             cache.decode_pos[batch_size:].fill_(cap_pos)
 
             if self.use_cuda_graph:
-                s = torch.cuda.Stream(device=self.device)
+                s = self._capture_stream
+                assert s is not None
                 s.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(s):
                     for _ in range(3):
@@ -2228,7 +3510,7 @@ class OrreryFastInferenceEngine:
                 cache.decode_pos[batch_size:].fill_(cap_pos)
 
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
+                with torch.cuda.graph(g, pool=self._graph_pool, stream=s):
                     logits = self._decode_step_impl(static_in_tok, cache, buffers, has_left_pad)
                     static_out_logits.copy_(logits)
                     torch.argmax(static_out_logits, dim=-1, out=static_next_tok)
@@ -2296,8 +3578,16 @@ class OrreryFastInferenceEngine:
             sdpa_mask = sdpa_mask | (~has_any & diag)
 
         grid_qk = (B * T, H_Q + 2 * H_KV)
-        backends = [SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
         enable_gqa = self.gqa_group > 1
+        if self._is_rocm:
+            if sdpa_mask is None:
+                # ROCm AOTriton FLASH_ATTENTION supports native GQA and is 14x-19x faster than MATH!
+                backends = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+            else:
+                # AOTriton FLASH rejects arbitrary attn_mask; EFFICIENT requires expanded KV heads for GQA.
+                backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+        else:
+            backends = [SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
         # Hoist sdpa_kernel context manager OUTSIDE the 20-layer loop!
         with sdpa_kernel(backends, set_priority=True):
@@ -2353,9 +3643,18 @@ class OrreryFastInferenceEngine:
                 k_view = kc[:, :, :T, :]
                 v_view = vc[:, :, :T, :]
                 if sdpa_mask is not None:
-                    attn_out = F.scaled_dot_product_attention(
-                        q_buf, k_view, v_view, attn_mask=sdpa_mask, is_causal=False, enable_gqa=enable_gqa
-                    )
+                    if self._is_rocm and enable_gqa:
+                        attn_out = F.scaled_dot_product_attention(
+                            q_buf,
+                            k_view.repeat_interleave(self.gqa_group, dim=1),
+                            v_view.repeat_interleave(self.gqa_group, dim=1),
+                            attn_mask=sdpa_mask,
+                            is_causal=False,
+                        )
+                    else:
+                        attn_out = F.scaled_dot_product_attention(
+                            q_buf, k_view, v_view, attn_mask=sdpa_mask, is_causal=False, enable_gqa=enable_gqa
+                        )
                 else:
                     attn_out = F.scaled_dot_product_attention(
                         q_buf, k_view, v_view, is_causal=True, enable_gqa=enable_gqa
