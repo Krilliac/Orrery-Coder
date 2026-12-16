@@ -5027,7 +5027,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         Optionally converts linear weights to Blackwell low-precision (`fp8_tw`, `mxfp8`, `int4`, `nvfp4`).
         Returns status metadata; leaves non-eligible or CPU models untouched when called safely via try/except.
         """
-        from .low_precision import (
+        from orrery.low_precision import (
             OrreryFastInferenceEngine,
             is_fast_engine_eligible,
             quantize_model_for_inference,
