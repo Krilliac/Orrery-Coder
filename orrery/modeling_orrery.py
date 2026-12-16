@@ -1319,6 +1319,45 @@ def _is_hip() -> bool:
     return getattr(torch.version, "hip", None) is not None
 
 
+_FLEX_BLACKWELL_CACHE: dict[int, bool] = {}
+_FLEX_SM120_OPTS_B1: dict[str, int] = {
+    "BLOCK_M": 128,
+    "BLOCK_N": 64,
+    "BLOCK_M1": 64,
+    "BLOCK_N1": 64,
+    "BLOCK_M2": 64,
+    "BLOCK_N2": 64,
+    "num_warps": 8,
+}
+_FLEX_SM120_OPTS_B2: dict[str, int] = {
+    "BLOCK_M": 128,
+    "BLOCK_N": 64,
+    "BLOCK_M1": 64,
+    "BLOCK_N1": 64,
+    "BLOCK_M2": 64,
+    "BLOCK_N2": 64,
+    "num_warps": 8,
+    "num_stages": 3,
+}
+
+
+def _sm120_flex_kernel_options(q: torch.Tensor) -> dict[str, int] | None:
+    """Blackwell (sm >= 100) tuned Triton flex_attention tiling for head_dim=128 training (0 ULP vs default)."""
+    if q.device.type != "cuda" or _is_hip() or not torch.is_grad_enabled():
+        return None
+    if int(q.shape[-1]) != 128 or int(q.shape[-2]) < 256:
+        return None
+    idx = 0 if q.device.index is None else int(q.device.index)
+    is_bw = _FLEX_BLACKWELL_CACHE.get(idx)
+    if is_bw is None:
+        major, _ = torch.cuda.get_device_capability(idx)
+        is_bw = major >= 10
+        _FLEX_BLACKWELL_CACHE[idx] = is_bw
+    if not is_bw:
+        return None
+    return _FLEX_SM120_OPTS_B1 if int(q.shape[0]) == 1 else _FLEX_SM120_OPTS_B2
+
+
 def _flex_operands(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1770,6 +1809,9 @@ class GroupedQueryAttention(nn.Module):
             flex = _get_flex_attention(q.device.type)
             # ROCm: q/k follow v's dtype (eager flex rejects mixed dtypes; see _flex_operands); NVIDIA: untouched.
             q, k, v = _flex_operands(q, k, v)
+            kopts = _sm120_flex_kernel_options(q)
+            if kopts is not None:
+                return flex(q, k, v, block_mask=ctx.block_mask(), enable_gqa=self.num_kv_groups > 1, kernel_options=kopts)
             return flex(q, k, v, block_mask=ctx.block_mask(), enable_gqa=self.num_kv_groups > 1)
         return self._sdpa(q, k, v, attn_mask=ctx.dense_mask(), is_causal=False)
 
@@ -3936,14 +3978,37 @@ def _chunked_lm_loss(
         and flat_h.size(0) >= 64
     ):
         cap = float(softcap) if softcap > 0.0 else 0.0
-        fn = _FLCE_CACHE.get(cap)
+        n_rows = int(flat_h.size(0))
+        num_chunks = 2 if n_rows <= 2048 else (4 if n_rows <= 4096 else 8)
+        bf16_autocast = bool(
+            torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        )
+        cache_key = (cap, num_chunks, bf16_autocast)
+        fn = _FLCE_CACHE.get(cache_key)
         if fn is None:
-            fn = _FLA_FLCE(
-                ignore_index=-100,
-                logit_softcapping=(cap if cap > 0.0 else None),
-                num_chunks=8,
-            )
-            _FLCE_CACHE[cap] = fn
+            if bf16_autocast:
+                try:
+                    fn = _FLA_FLCE(
+                        ignore_index=-100,
+                        logit_softcapping=(cap if cap > 0.0 else None),
+                        num_chunks=num_chunks,
+                        accumulate_grad_in_fp32=False,
+                    )
+                except TypeError:
+                    fn = _FLA_FLCE(
+                        ignore_index=-100,
+                        logit_softcapping=(cap if cap > 0.0 else None),
+                        num_chunks=num_chunks,
+                    )
+            else:
+                fn = _FLA_FLCE(
+                    ignore_index=-100,
+                    logit_softcapping=(cap if cap > 0.0 else None),
+                    num_chunks=num_chunks,
+                )
+            _FLCE_CACHE[cache_key] = fn
+        if bf16_autocast:
+            return fn(flat_h.to(torch.bfloat16), flat_y, lm_head_weight.to(torch.bfloat16))
         return fn(flat_h, flat_y, lm_head_weight.to(flat_h.dtype))
 
     # ROCm/HIP: avoid the nested torch.utils.checkpoint.checkpoint loop below (which doubles LM-head forward matmuls
