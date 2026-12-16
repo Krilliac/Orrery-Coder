@@ -3133,6 +3133,7 @@ class OrreryFastInferenceEngine:
         part_max = buffers["part_max"]
         normed_fp8 = buffers["normed_fp8"]
         normed_scale = buffers["normed_scale"]
+        attn_out_fp8 = buffers["attn_out_fp8"]
         swiglu_fp8 = buffers["swiglu_fp8"]
         swiglu_scale = buffers["swiglu_scale"]
         # On RDNA4 ROCm, hipBLASLt beats sm_120 Triton Split-K by 1.6x-2.5x for B>=2; use direct-store
@@ -3225,7 +3226,8 @@ class OrreryFastInferenceEngine:
             )
 
             o_mod = self._o_proj[i]
-            fuse_o_fp8 = _use_fp8_prequant(o_mod) and use_split and (H_Q * D <= 4096)
+            gu_mod = self._gate_up_proj[i]
+            fuse_o_fp8 = _use_fp8_prequant(o_mod) and use_split and (H_Q * D <= 4096) and (o_mod.in_features == H_Q * D)
 
             if use_split:
                 _gqa_flash_decode_stage1_kernel[grid_s1](
@@ -3260,7 +3262,7 @@ class OrreryFastInferenceEngine:
                     _gqa_flash_decode_stage2_fp8_kernel[(1,)](
                         cache.mid_o,
                         cache.mid_lse,
-                        normed_fp8,
+                        attn_out_fp8,
                         normed_scale,
                         cache.mid_o.stride(1),
                         cache.mid_o.stride(2),
@@ -3315,7 +3317,7 @@ class OrreryFastInferenceEngine:
 
             o_fused_norm = False
             if fuse_o_fp8:
-                o_out = o_mod.forward_prequant(normed_fp8, normed_scale).view(B, 1, -1)
+                o_out = o_mod.forward_prequant(attn_out_fp8, normed_scale).view(B, 1, -1)
             elif (
                 self._is_rocm
                 and isinstance(o_mod, OrreryInt4Linear)
@@ -3324,6 +3326,7 @@ class OrreryFastInferenceEngine:
                 and self.hidden_size <= 4096
                 and (B == 1 or (B <= 16 and o_mod.group_size == 128))
                 and min(o_mod._m1_sk if B == 1 else o_mod._sm_sk, o_mod.in_features // o_mod.group_size) > 1
+                and (not _use_fp8_prequant(gu_mod))
             ):
                 attn_2d = attn_out_4d.view(B, H_Q * D)
                 sk_o = min(o_mod._m1_sk if B == 1 else o_mod._sm_sk, o_mod.in_features // o_mod.group_size)
@@ -3345,7 +3348,6 @@ class OrreryFastInferenceEngine:
                 else:
                     o_out = o_mod(attn_in)
 
-            gu_mod = self._gate_up_proj[i]
             if _use_fp8_prequant(gu_mod):
                 assert not o_fused_norm
                 triton_residual_rmsnorm_fp8(
@@ -3463,6 +3465,7 @@ class OrreryFastInferenceEngine:
             "normed_scale": torch.empty((), dtype=torch.float32, device=self.device),
             "q": torch.empty((batch_size, self.num_heads, 1, self.head_dim), dtype=self.dtype, device=self.device),
             "attn_out": torch.empty((batch_size, self.num_heads, self.head_dim), dtype=self.dtype, device=self.device),
+            "attn_out_fp8": torch.empty((batch_size, self.num_heads * self.head_dim), dtype=torch.float8_e4m3fn, device=self.device),
             "v_first": torch.empty((batch_size, self.num_kv_heads, 1, self.head_dim), dtype=self.dtype, device=self.device),
             "swiglu": torch.empty((batch_size, 1, self.intermediate_size), dtype=self.dtype, device=self.device),
             "swiglu_fp8": torch.empty((batch_size, self.intermediate_size), dtype=torch.float8_e4m3fn, device=self.device),

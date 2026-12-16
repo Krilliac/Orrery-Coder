@@ -438,7 +438,67 @@ def test_rocm_quantized_fast_engine_e2e_fp8_and_int4():
             model.disable_fast_inference()
 
 
+@needs_rocm
+def test_rocm_fp8_wide_head_dim_and_mixed_o_proj_parity():
+    """Regression test (#61): wide head_dim (`H_Q * D != hidden_size`) FP8 fast engine must not
+    write out-of-bounds into `normed_fp8`, and mixed INT4 `o_proj` + FP8 `gate_up_proj` must not trip."""
+    from orrery.low_precision import OrreryFP8Linear, OrreryInt4Linear
+
+    dev = torch.device("cuda")
+    # Valid config where H_Q * D = 8 * 128 = 1024 != hidden_size = 512!
+    cfg = _small_gqa_cfg(hidden_size=512, num_attention_heads=8, num_key_value_heads=2, head_dim=128)
+    ids = torch.randint(3, 250, (1, 24), device=dev, dtype=torch.long)
+
+    torch.manual_seed(61)
+    model_ref = OrreryForCausalLM(cfg).to(dev, torch.bfloat16).eval()
+    with torch.inference_mode():
+        ref_logits = model_ref(input_ids=ids, use_cache=False).logits[:, -1, :].float()
+
+    for mode in ("fp8_tw", "int4"):
+        torch.manual_seed(61)
+        model = OrreryForCausalLM(cfg).to(dev, torch.bfloat16).eval()
+        res = model.enable_fast_inference(dtype=mode, max_seq_len=128, use_cuda_graph=True, quantize_lm_head=True)
+        assert res["enabled"] is True
+        with torch.inference_mode():
+            eng = model._fast_inference_engine
+            l0, cache = eng.prefill(ids, logits_to_keep=1)
+            assert torch.isfinite(l0).all()
+            rel = float((l0[:, -1, :].float() - ref_logits).norm() / ref_logits.norm().clamp_min(1e-6))
+            assert rel < (0.20 if mode == "fp8_tw" else 0.35), f"wide head_dim {mode} prefill rel={rel}"
+            tok0 = l0[:, -1:, :].argmax(dim=-1)
+            tok, dec_l1 = eng.decode_step(tok0, cache, return_logits=True)
+            dec_l1 = dec_l1.clone()
+            assert torch.isfinite(dec_l1).all(), f"wide head_dim {mode} decode step 1 non-finite"
+            for _ in range(7):
+                tok, dec_l = eng.decode_step(tok, cache, return_logits=True)
+                assert torch.isfinite(dec_l).all(), f"wide head_dim {mode} decode non-finite"
+            # Verify fused HIP-Graph decode step 1 matches quantized prefill on [ids, tok0] (proves zero OOB in attn_out_fp8!)
+            l1_ref, _ = eng.prefill(torch.cat([ids, tok0], dim=1), logits_to_keep=1)
+            rel_dp = float((dec_l1[:, -1, :].float() - l1_ref[:, -1, :].float()).norm() / l1_ref[:, -1, :].float().norm().clamp_min(1e-6))
+            assert rel_dp < (0.12 if mode == "fp8_tw" else 0.12), f"wide head_dim {mode} decode vs prefill rel={rel_dp}"
+        model.disable_fast_inference()
+
+    # Mixed layer test: INT4 o_proj followed by FP8 gate_up_proj must cleanly disable o_fused_norm
+    torch.manual_seed(62)
+    model_mix = OrreryForCausalLM(cfg).to(dev, torch.bfloat16).eval()
+    model_mix.enable_fast_inference(dtype="fp8_tw", max_seq_len=128, use_cuda_graph=False, quantize_lm_head=False)
+    # Replace layer 0 o_proj with OrreryInt4Linear while gate_up_proj remains OrreryFP8Linear
+    blk0 = model_mix.model.trunk[0]
+    w_o = blk0.mixer.o_proj.w_q.float() * blk0.mixer.o_proj.w_scale
+    lin_o = nn.Linear(w_o.shape[1], w_o.shape[0], bias=False, device=dev, dtype=torch.bfloat16)
+    lin_o.weight.data.copy_(w_o.to(torch.bfloat16))
+    blk0.mixer.o_proj = OrreryInt4Linear.from_linear(lin_o, group_size=128)
+    assert isinstance(blk0.ffn.ffn.gate_up_proj, OrreryFP8Linear)
+    model_mix._fast_inference_engine._refresh_layer_refs()
+    with torch.inference_mode():
+        out_mix = model_mix.generate(input_ids=ids, max_new_tokens=6, do_sample=False, use_cache=True, eos_token_id=None)
+    assert out_mix.shape == (1, 30)
+    model_mix.disable_fast_inference()
+
+
 if __name__ == "__main__":
+    if hasattr(pytest, "main"):
+        raise SystemExit(pytest.main(["-v", __file__, str(Path(__file__).resolve().parent / "nv_gen_tests.py")]))
     import inspect, itertools, tempfile
 
     def _run_module_tests(mod_globals: dict, label: str) -> tuple[int, int]:
