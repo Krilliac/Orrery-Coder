@@ -163,13 +163,19 @@ def cleanup_cuda() -> None:
 
 
 def resident_weight_bytes(model: torch.nn.Module) -> int:
-    """Actual GPU bytes stored for parameters + active quantized decode weight buffers (deduplicated)."""
+    """Actual GPU bytes read per decode step for parameters + active quantized decode weight buffers (deduplicated).
+
+    Excludes `embed_tokens.weight` (decode reads only 1 token row, ~4 KB/step, not the full table) while
+    always counting `lm_head` (which IS read every decode step — including when tied in BF16 via
+    `remove_duplicate=False`), and excludes auxiliary prefill-only shadow buffers.
+    """
     seen: set[int] = set()
     total = 0
-    # Exclude auxiliary prefill-only shadow buffers from decode weight byte accounting
-    skip_suffixes = ("w_raw_u8", "w_scale", "w_zero", "w_s_blk")
-    for name, tensor in list(model.named_parameters()) + list(model.named_buffers()):
+    skip_suffixes = ("w_raw_u8", "w_scale", "w_zero", "w_s_blk", "_amax_i32")
+    for name, tensor in list(model.named_parameters(remove_duplicate=False)) + list(model.named_buffers()):
         if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cuda":
+            continue
+        if name.endswith("embed_tokens.weight"):
             continue
         leaf = name.rsplit(".", 1)[-1]
         if leaf in skip_suffixes:

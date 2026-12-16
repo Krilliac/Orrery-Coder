@@ -14,7 +14,7 @@ from orrery.posttrain_code import configure_chat_tokenizer
 from orrery.train_lm import place_model_on_device
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--prompts", type=Path, required=True)
@@ -29,25 +29,33 @@ def main():
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--attempt-prefix", help="Unique run prefix for training-only sampled attempts")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.batch_size < 1:
         parser.error("Batch size must be positive")
+    device = torch.device(args.device)
+    if args.dtype in ("fp8", "mxfp8", "int4", "nvfp4") and device.type != "cuda":
+        parser.error(f"--dtype {args.dtype} requires --device cuda")
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA is unavailable")
     rows = [json.loads(line) for line in args.prompts.read_text(encoding="utf8").splitlines() if line.strip()]
     if not rows or len({r["id"] for r in rows}) != len(rows):
         raise ValueError("Expect a nonempty set of uniquely named prompts")
     tokenizer = configure_chat_tokenizer(PreTrainedTokenizerFast.from_pretrained(args.model, local_files_only=True))
-    device = torch.device(args.device)
     load_kw = {"dtype": torch.bfloat16} if (device.type == "cuda" and args.dtype != "native") else {}
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True, **load_kw)
     place_model_on_device(model, device, "cpu" if model.config.use_engram else "off")
     model.tie_weights()
     set_attention_backend(model, "cudnn" if device.type == "cuda" else "auto")
-    if device.type == "cuda" and not args.no_fast_inference:
-        quant_mode = {"fp8": "fp8_tw", "mxfp8": "mxfp8", "int4": "int4", "nvfp4": "nvfp4"}.get(args.dtype)
-        try:
-            model.enable_fast_inference(dtype=quant_mode, quantize_lm_head=args.quantize_lm_head)
-        except (ValueError, RuntimeError):
-            pass
+    if device.type == "cuda":
+        from orrery.low_precision import configure_cuda_inference
+
+        configure_cuda_inference(
+            model,
+            device,
+            args.dtype,
+            quantize_lm_head=args.quantize_lm_head,
+            use_fast_inference=(not args.no_fast_inference),
+        )
     torch.manual_seed(args.seed)
     index = ExampleIndex(args.retrieval_index) if args.retrieval_index else None
     start = time.monotonic()

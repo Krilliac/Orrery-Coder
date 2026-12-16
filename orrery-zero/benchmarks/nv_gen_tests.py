@@ -304,3 +304,119 @@ def test_fast_engine_eos_stopping_trims_cleanly():
         model.disable_fast_inference()
 
     assert torch.equal(fast_eos, ref_eos)
+
+
+@needs_cuda
+def test_decode_step_after_prefill_preserves_kv_slot16_and_small_max_seq_len():
+    from orrery.low_precision import OrreryFastInferenceEngine
+
+    torch.manual_seed(303)
+    dev = torch.device("cuda")
+    cfg = _small_gqa_cfg(hidden_size=512, intermediate_size=1024, num_attention_heads=8, num_key_value_heads=2, head_dim=64)
+    model = OrreryForCausalLM(cfg).to(dev, torch.bfloat16).eval()
+    set_attention_backend(model, "cudnn")
+
+    # 1. Exact repro of prefill(T=32) -> decode_step() triggering graph capture over live KV cache
+    ids = torch.randint(3, 250, (1, 32), device=dev, dtype=torch.long)
+    eng_graph = OrreryFastInferenceEngine(model, max_seq_len=64, use_cuda_graph=True)
+    eng_eager = OrreryFastInferenceEngine(model, max_seq_len=64, use_cuda_graph=False)
+
+    with torch.inference_mode():
+        l0_g, cache_g = eng_graph.prefill(ids, logits_to_keep=1)
+        l0_e, cache_e = eng_eager.prefill(ids, logits_to_keep=1)
+        snap_k = [kc[:, :, :32, :].clone() for kc in cache_g.k_cache]
+        snap_v = [vc[:, :, :32, :].clone() for vc in cache_g.v_cache]
+        tok0 = l0_g[:, -1:, :].argmax(dim=-1)
+        tok1_g, lg1_g = eng_graph.decode_step(tok0, cache_g, return_logits=True)
+        tok1_e, lg1_e = eng_eager.decode_step(tok0, cache_e, return_logits=True)
+
+    for layer_idx, (kc, sk, vc, sv) in enumerate(zip(cache_g.k_cache, snap_k, cache_g.v_cache, snap_v)):
+        assert torch.equal(kc[:, :, :32, :], sk), f"Layer {layer_idx} k_cache corrupted during graph capture!"
+        assert torch.equal(vc[:, :, :32, :], sv), f"Layer {layer_idx} v_cache corrupted during graph capture!"
+    assert torch.equal(tok1_g, tok1_e)
+    assert torch.equal(lg1_g, lg1_e), f"Graph vs ungraphed logit diff={(lg1_g - lg1_e).abs().max().item()}"
+
+    # 2. Small max_seq_len <= 16 (must clamp capture slot without OOB write!)
+    ids_small = torch.randint(3, 250, (1, 6), device=dev, dtype=torch.long)
+    with torch.inference_mode():
+        ref_small = model.generate(
+            input_ids=ids_small, max_new_tokens=4, do_sample=False, use_cache=True, eos_token_id=None, logits_to_keep=1
+        )
+    eng_small = OrreryFastInferenceEngine(model, max_seq_len=12, use_cuda_graph=True)
+    with torch.inference_mode():
+        l_s, cache_s = eng_small.prefill(ids_small, logits_to_keep=1)
+        t_cur = l_s[:, -1:, :].argmax(dim=-1)
+        gen = [t_cur]
+        for _ in range(3):
+            t_cur, _ = eng_small.decode_step(t_cur, cache_s)
+            gen.append(t_cur.clone())
+        got_small = torch.cat([ids_small, *gen], dim=1)
+    assert torch.equal(got_small, ref_small)
+
+
+def test_cli_rejects_low_precision_dtype_on_cpu(tmp_path):
+    from orrery import coder_chat, generate_code_eval
+    from orrery.low_precision import configure_cuda_inference
+
+    dummy_model = tmp_path / "m"
+    dummy_prompts = tmp_path / "p.jsonl"
+    dummy_out = tmp_path / "o.jsonl"
+    for dt in ("fp8", "mxfp8", "int4", "nvfp4"):
+        with pytest.raises(SystemExit) as e1:
+            coder_chat.main(["--model", str(dummy_model), "--prompt", "hi", "--device", "cpu", "--dtype", dt])
+        assert e1.value.code == 2
+        with pytest.raises(SystemExit) as e2:
+            generate_code_eval.main([
+                "--model", str(dummy_model), "--prompts", str(dummy_prompts),
+                "--out", str(dummy_out), "--device", "cpu", "--dtype", dt,
+            ])
+        assert e2.value.code == 2
+        with pytest.raises(ValueError, match="requires --device cuda"):
+            configure_cuda_inference(nn.Linear(128, 128), torch.device("cpu"), dt)
+
+
+@needs_cuda
+def test_configure_cuda_inference_no_silent_fallback():
+    from orrery.low_precision import (
+        OrreryInt4Linear,
+        OrreryMXFP8Linear,
+        configure_cuda_inference,
+        is_fast_engine_eligible,
+    )
+
+    torch.manual_seed(404)
+    dev = torch.device("cuda")
+    cfg = _small_gqa_cfg(hidden_size=256, intermediate_size=512, num_attention_heads=4, num_key_value_heads=2, head_dim=64)
+
+    # Case A: --no-fast-inference with --dtype mxfp8 + --quantize-lm-head MUST still quantize!
+    m1 = OrreryForCausalLM(cfg).to(dev, torch.bfloat16).eval()
+    res1 = configure_cuda_inference(m1, dev, "mxfp8", quantize_lm_head=True, use_fast_inference=False)
+    assert res1["fast_inference"] is False
+    assert getattr(m1, "_fast_inference_engine", None) is None
+    assert res1["quant"]["converted_layers"] > 0
+    assert isinstance(m1.lm_head, OrreryMXFP8Linear)
+    ids = torch.randint(3, 250, (1, 12), device=dev, dtype=torch.long)
+    with torch.inference_mode():
+        out1 = m1.generate(input_ids=ids, max_new_tokens=4, do_sample=False, use_cache=True, eos_token_id=None)
+    assert out1.shape == (1, 16)
+
+    # Case B: Ineligible architecture (num_recursions=2) with --dtype int4 MUST still quantize!
+    cfg_inelig = _small_gqa_cfg(
+        hidden_size=256, intermediate_size=512, num_attention_heads=4, num_key_value_heads=2, head_dim=64, num_recursions=2
+    )
+    m2 = OrreryForCausalLM(cfg_inelig).to(dev, torch.bfloat16).eval()
+    assert not is_fast_engine_eligible(m2)
+    res2 = configure_cuda_inference(m2, dev, "int4", quantize_lm_head=False, use_fast_inference=True)
+    assert res2["fast_inference"] is False
+    assert getattr(m2, "_fast_inference_engine", None) is None
+    assert res2["quant"]["converted_layers"] > 0
+    assert any(isinstance(mod, OrreryInt4Linear) for mod in m2.modules())
+    with torch.inference_mode():
+        out2 = m2.generate(input_ids=ids, max_new_tokens=4, do_sample=False, use_cache=True, eos_token_id=None)
+    assert out2.shape == (1, 16)
+
+    # Case C: Unquantizable dims (hidden_size=64, intermediate_size=64 — none % 128 == 0) MUST raise rather than silently drop!
+    cfg_tiny = _small_gqa_cfg(hidden_size=64, intermediate_size=64, num_attention_heads=2, num_key_value_heads=2, head_dim=32)
+    m3 = OrreryForCausalLM(cfg_tiny).to(dev, torch.bfloat16).eval()
+    with pytest.raises(RuntimeError, match="quantized 0 layers"):
+        configure_cuda_inference(m3, dev, "mxfp8", use_fast_inference=False)

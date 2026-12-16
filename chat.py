@@ -131,27 +131,16 @@ def main(argv=None):
         model.tie_weights()
         model.eval()
         if device.type == 'cuda':
+            from orrery.low_precision import configure_cuda_inference
             from orrery.modeling_orrery import set_attention_backend
             set_attention_backend(model, 'cudnn')
-            quant_mode = {'fp8': 'fp8_tw', 'mxfp8': 'mxfp8', 'int4': 'int4', 'nvfp4': 'nvfp4'}.get(args.dtype)
-            use_fast = (not args.no_fast_inference) and hasattr(model, 'enable_fast_inference')
-            fast_ok = False
-            if use_fast:
-                try:
-                    model.enable_fast_inference(dtype=quant_mode or ('bf16' if args.dtype == 'bf16' else None))
-                    fast_ok = True
-                except (ValueError, RuntimeError):
-                    fast_ok = False
-            if not fast_ok and args.dtype == 'int4':
-                from low_precision import pack_large_linears
-                try:
-                    import torchao.quantization  # noqa: F401
-                except ImportError as exc:
-                    raise ValueError('For INT4, install torchao==0.18.0 in the Torch environment.') from exc
-                pack_large_linears(model, device)
-            elif not fast_ok and quant_mode is not None:
-                from orrery.low_precision import quantize_model_for_inference
-                quantize_model_for_inference(model, quant_mode)
+            configure_cuda_inference(
+                model,
+                device,
+                args.dtype,
+                quantize_lm_head=False,
+                use_fast_inference=(not args.no_fast_inference),
+            )
     except ImportError:
         print('Install Torch and Transformers in this Python environment first.', file=sys.stderr)
         return 1

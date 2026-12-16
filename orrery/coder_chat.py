@@ -152,6 +152,8 @@ def main(argv=None):
     if args.interactive and args.assistant_prefix is not None:
         p.error("--assistant-prefix applies to one answer; use --prompt or --messages-file")
     device = torch.device(args.device)
+    if args.dtype in ("fp8", "mxfp8", "int4", "nvfp4") and device.type != "cuda":
+        p.error(f"--dtype {args.dtype} requires --device cuda")
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA is unavailable")
     tokenizer = configure_chat_tokenizer(
@@ -163,12 +165,16 @@ def main(argv=None):
     place_model_on_device(model,device,"cpu" if model.config.use_engram else "off")
     model.tie_weights()
     set_attention_backend(model, "cudnn" if device.type == "cuda" else "auto")
-    if device.type == "cuda" and not args.no_fast_inference:
-        quant_mode = {"fp8": "fp8_tw", "mxfp8": "mxfp8", "int4": "int4", "nvfp4": "nvfp4"}.get(args.dtype)
-        try:
-            model.enable_fast_inference(dtype=quant_mode, quantize_lm_head=args.quantize_lm_head)
-        except (ValueError, RuntimeError):
-            pass
+    if device.type == "cuda":
+        from orrery.low_precision import configure_cuda_inference
+
+        configure_cuda_inference(
+            model,
+            device,
+            args.dtype,
+            quantize_lm_head=args.quantize_lm_head,
+            use_fast_inference=(not args.no_fast_inference),
+        )
     if args.interactive:
         if args.retrieval_index:
             from orrery.coder_retrieval import ExampleIndex

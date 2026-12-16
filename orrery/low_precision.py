@@ -1637,6 +1637,14 @@ class OrreryNVFP4Linear(nn.Module):
 
 
 QUANT_MODES = ("bf16", "fp8_tw", "mxfp8", "int4", "nvfp4", "nvfp4_w4a4")
+CLI_LOW_PRECISION_DTYPES = ("fp8", "mxfp8", "int4", "nvfp4")
+CLI_DTYPE_TO_QUANT_MODE = {
+    "fp8": "fp8_tw",
+    "mxfp8": "mxfp8",
+    "int4": "int4",
+    "nvfp4": "nvfp4",
+}
+_QUANTIZED_MODULE_TYPES = (OrreryFP8Linear, OrreryMXFP8Linear, OrreryInt4Linear, OrreryNVFP4Linear)
 
 
 @torch.no_grad()
@@ -1677,12 +1685,13 @@ def quantize_model_for_inference(
             return OrreryNVFP4Linear.from_linear(lin, decode_w4a16=False)
         raise ValueError(mode)
 
+    has_delta_head = getattr(model, "delta_head", None) is not None
     for parent_name, parent in list(model.named_modules()):
         for child_name, child in list(parent._modules.items()):
             if not isinstance(child, nn.Linear):
                 continue
             is_head = (parent_name == "" and child_name == "lm_head")
-            if is_head and not quantize_lm_head:
+            if is_head and (not quantize_lm_head or has_delta_head):
                 continue
             if not is_head and child_name not in eligible_leaf_names:
                 continue
@@ -1693,7 +1702,68 @@ def quantize_model_for_inference(
 
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
-    return {"mode": mode, "converted_layers": converted, "quantize_lm_head": bool(quantize_lm_head)}
+    return {"mode": mode, "converted_layers": converted, "quantize_lm_head": bool(quantize_lm_head and not has_delta_head)}
+
+
+def configure_cuda_inference(
+    model: nn.Module,
+    device: torch.device,
+    dtype: str,
+    *,
+    quantize_lm_head: bool = False,
+    use_fast_inference: bool = True,
+) -> dict[str, Any]:
+    """Apply CUDA fast inference and/or low-precision quantization without silent fallbacks.
+
+    - Rejects low-precision `dtype` (`fp8`, `mxfp8`, `int4`, `nvfp4`) on non-CUDA devices.
+    - When `use_fast_inference=True` and the model is eligible, enables `OrreryFastInferenceEngine`
+      (and applies requested quantization).
+    - When `use_fast_inference=False` OR the model architecture is ineligible for the fast engine
+      (e.g. MoE / DeltaNet / Engram), ALWAYS applies requested low-precision quantization via
+      `quantize_model_for_inference()` (with `low_precision.pack_large_linears` fallback for MoE INT4).
+    - Raises `RuntimeError` if an explicitly requested low-precision `dtype` quantizes zero layers.
+    """
+    dev = torch.device(device)
+    quant_mode = CLI_DTYPE_TO_QUANT_MODE.get(dtype)
+    if quant_mode is not None and dev.type != "cuda":
+        raise ValueError(f"--dtype {dtype} requires --device cuda")
+    if dev.type != "cuda":
+        return {"fast_inference": False, "quant": None}
+
+    if use_fast_inference and hasattr(model, "enable_fast_inference") and is_fast_engine_eligible(model):
+        try:
+            res = model.enable_fast_inference(dtype=quant_mode, quantize_lm_head=quantize_lm_head)
+            qinfo = res.get("quant")
+            if quant_mode is not None and (not qinfo or int(qinfo.get("converted_layers", 0)) <= 0):
+                raise RuntimeError(f"Requested --dtype {dtype} quantized 0 layers on this model.")
+            return {"fast_inference": True, "quant": qinfo}
+        except RuntimeError as exc:
+            # Allow graceful fallback to eager + quantization only if Triton itself is unavailable.
+            if "requires Triton" not in str(exc):
+                raise
+
+    if quant_mode is not None:
+        try:
+            qinfo = quantize_model_for_inference(model, quant_mode, quantize_lm_head=quantize_lm_head)
+        except ImportError as exc:
+            if dtype == "int4":
+                raise ValueError("For INT4, install torchao==0.18.0 in the Torch environment.") from exc
+            raise
+        if int(qinfo.get("converted_layers", 0)) == 0:
+            if dtype == "int4":
+                try:
+                    import torchao.quantization  # noqa: F401
+                except ImportError as exc:
+                    raise ValueError("For INT4, install torchao==0.18.0 in the Torch environment.") from exc
+                from low_precision import pack_large_linears
+
+                packed = pack_large_linears(model, dev)
+                qinfo = {"mode": "int4", "converted_layers": int(packed) if isinstance(packed, int) else -1, "fallback": "pack_large_linears"}
+            else:
+                raise RuntimeError(f"Requested --dtype {dtype} quantized 0 layers on this model.")
+        return {"fast_inference": False, "quant": qinfo}
+
+    return {"fast_inference": False, "quant": None}
 
 
 # ======================================================================================
@@ -2126,43 +2196,52 @@ class OrreryFastInferenceEngine:
         static_out_logits = torch.empty((batch_size, 1, int(self.cfg.vocab_size)), dtype=self.dtype, device=self.device)
         static_next_tok = torch.empty((batch_size, 1), dtype=torch.long, device=self.device)
 
+        cap_pos = min(16, max(0, cache.max_seq_len - 1))
         saved_pos = cache.decode_pos.clone()
         saved_start = cache.kv_start.clone()
         saved_end = cache.kv_end.clone()
-        cache.kv_start.zero_()
-        cache.kv_end.fill_(16)
-        cache.decode_pos[:batch_size].fill_(16)
-        cache.decode_pos[batch_size:].fill_(16)
+        saved_k = [kc[:, :, cap_pos : cap_pos + 1, :].clone() for kc in cache.k_cache]
+        saved_v = [vc[:, :, cap_pos : cap_pos + 1, :].clone() for vc in cache.v_cache]
 
-        if self.use_cuda_graph:
-            s = torch.cuda.Stream(device=self.device)
-            s.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    cache.kv_end.fill_(16)
-                    cache.decode_pos[:batch_size].fill_(16)
-                    cache.decode_pos[batch_size:].fill_(16)
+        try:
+            cache.kv_start.zero_()
+            cache.kv_end.fill_(cap_pos)
+            cache.decode_pos[:batch_size].fill_(cap_pos)
+            cache.decode_pos[batch_size:].fill_(cap_pos)
+
+            if self.use_cuda_graph:
+                s = torch.cuda.Stream(device=self.device)
+                s.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(s):
+                    for _ in range(3):
+                        cache.kv_end.fill_(cap_pos)
+                        cache.decode_pos[:batch_size].fill_(cap_pos)
+                        cache.decode_pos[batch_size:].fill_(cap_pos)
+                        logits = self._decode_step_impl(static_in_tok, cache, buffers, has_left_pad)
+                        static_out_logits.copy_(logits)
+                        torch.argmax(static_out_logits, dim=-1, out=static_next_tok)
+                torch.cuda.current_stream(self.device).wait_stream(s)
+                torch.cuda.synchronize(self.device)
+
+                cache.kv_end.fill_(cap_pos)
+                cache.decode_pos[:batch_size].fill_(cap_pos)
+                cache.decode_pos[batch_size:].fill_(cap_pos)
+
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
                     logits = self._decode_step_impl(static_in_tok, cache, buffers, has_left_pad)
                     static_out_logits.copy_(logits)
                     torch.argmax(static_out_logits, dim=-1, out=static_next_tok)
-            torch.cuda.current_stream(self.device).wait_stream(s)
-            torch.cuda.synchronize(self.device)
-
-            cache.kv_end.fill_(16)
-            cache.decode_pos[:batch_size].fill_(16)
-            cache.decode_pos[batch_size:].fill_(16)
-
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                logits = self._decode_step_impl(static_in_tok, cache, buffers, has_left_pad)
-                static_out_logits.copy_(logits)
-                torch.argmax(static_out_logits, dim=-1, out=static_next_tok)
-        else:
-            g = None
-
-        cache.decode_pos.copy_(saved_pos)
-        cache.kv_start.copy_(saved_start)
-        cache.kv_end.copy_(saved_end)
+            else:
+                g = None
+        finally:
+            for kc, sk in zip(cache.k_cache, saved_k):
+                kc[:, :, cap_pos : cap_pos + 1, :].copy_(sk)
+            for vc, sv in zip(cache.v_cache, saved_v):
+                vc[:, :, cap_pos : cap_pos + 1, :].copy_(sv)
+            cache.decode_pos.copy_(saved_pos)
+            cache.kv_start.copy_(saved_start)
+            cache.kv_end.copy_(saved_end)
 
         entry = {
             "graph": g,
