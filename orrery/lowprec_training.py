@@ -38,7 +38,7 @@ OCP_FP8_BWD_DTYPE: torch.dtype = torch.float8_e5m2
 OCP_E4M3_MAX: float = float(torch.finfo(OCP_FP8_FWD_DTYPE).max)
 OCP_E5M2_MAX: float = float(torch.finfo(OCP_FP8_BWD_DTYPE).max)
 OCP_FP8_RECIPES: tuple[str, ...] = ("rowwise", "tensorwise")
-OCP_FP8_WEIGHT_CACHE_MODES: tuple[str, ...] = ("both", "bwd")
+OCP_FP8_WEIGHT_CACHE_MODES: tuple[str, ...] = ("both", "bwd", "fwd")
 DEFAULT_OCP_FP8_MIN_DIM: int = 256
 
 _FORBIDDEN_FNUZ_DTYPES: tuple[torch.dtype, ...] = tuple(
@@ -411,6 +411,44 @@ def is_rocm_rdna4_device(device: torch.device | str | None) -> bool:
 
 
 _ROCM_RDNA4_BWD_FAST_ACCUM: bool | None = None
+_ROCM_RDNA4_FP8_HIP_KERNELS: bool | None = None
+
+
+def configure_rocm_rdna4_fp8_hip_kernels(device: torch.device | str | None) -> bool:
+    """Resolve and cache whether native RDNA 4 ``hipcc --genco`` FP8 kernels should run.
+
+    On AMD RDNA 4 (``gfx12*``), TorchInductor/Triton lacks hardware FP8 conversion codegen and emits
+    software bit-twiddling emulation; native HIP kernels using ``v_cvt_pk_fp8_f32`` / ``v_cvt_pk_bf8_f32``
+    and 64x64 LDS-tiled transposes eliminate that overhead while preserving OCP FP8 semantics.
+    Set ``ORRERY_DISABLE_ROCM_FP8_HIP_KERNELS=1`` to disable.
+    """
+    global _ROCM_RDNA4_FP8_HIP_KERNELS
+    if os.environ.get("ORRERY_DISABLE_ROCM_FP8_HIP_KERNELS") == "1":
+        _ROCM_RDNA4_FP8_HIP_KERNELS = False
+        return False
+    if not is_rocm_rdna4_device(device):
+        _ROCM_RDNA4_FP8_HIP_KERNELS = False
+        return False
+    try:
+        from . import fused_rocm_ops as _rocm_ops
+
+        enabled = bool(_rocm_ops.rocm_fused_ops_available() and hasattr(getattr(torch.ops, "orrery", None), "rocm_fp8_quantize_e4m3"))
+    except Exception:
+        enabled = False
+    _ROCM_RDNA4_FP8_HIP_KERNELS = enabled
+    return enabled
+
+
+def _use_rocm_rdna4_fp8_hip_kernels(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    if os.environ.get("ORRERY_DISABLE_ROCM_FP8_HIP_KERNELS") == "1":
+        return False
+    if torch.compiler.is_compiling():
+        return bool(_ROCM_RDNA4_FP8_HIP_KERNELS)
+    if _ROCM_RDNA4_FP8_HIP_KERNELS is not None:
+        return bool(_ROCM_RDNA4_FP8_HIP_KERNELS)
+    return configure_rocm_rdna4_fp8_hip_kernels(device)
 
 
 def configure_rocm_rdna4_bwd_fast_accum(device: torch.device | str | None) -> bool:
@@ -456,6 +494,7 @@ def resolve_ocp_fp8_recipe(
     if recipe not in OCP_FP8_RECIPES:
         raise ValueError(f"ocp_fp8_recipe must be one of {OCP_FP8_RECIPES}, got {recipe!r}")
     configure_rocm_rdna4_bwd_fast_accum(device)
+    configure_rocm_rdna4_fp8_hip_kernels(device)
     if (
         recipe == "rowwise"
         and not allow_rocm_rowwise
@@ -530,6 +569,11 @@ class _OcpFP8LinearFn(torch.autograd.Function):
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
         rowwise = recipe == "rowwise"
+        use_hip = (
+            not rowwise
+            and _use_rocm_rdna4_fp8_hip_kernels(x.device)
+            and x_2d.dtype in (torch.bfloat16, torch.float32)
+        )
 
         if rowwise:
             w_2d = weight.contiguous()
@@ -542,10 +586,34 @@ class _OcpFP8LinearFn(torch.autograd.Function):
                 wq, sw = _quantize_fp8_rowwise(w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
             sb = sw.t()
             n_out = int(w_2d.shape[0])
+        elif use_hip:
+            xq, sx = torch.ops.orrery.rocm_fp8_quantize_e4m3(x_2d)
+            if cached_wq is not None and cached_sw is not None:
+                wq, sw = cached_wq, cached_sw
+                n_out = int(wq.shape[0])
+            elif cached_wtq is not None and cached_sw is not None:
+                # 1-byte LDS-tiled transpose of cached wtq avoids BF16 weight reads and FP32/FP8 re-quantization.
+                wq = torch.ops.orrery.rocm_fp8_transpose_u8(cached_wtq)
+                sw = cached_sw
+                n_out = int(wq.shape[0])
+            else:
+                w_2d = weight.contiguous()
+                if cached_sw is not None:
+                    inv_sw = (1.0 / cached_sw) if cached_inv_sw is None else cached_inv_sw
+                    wq = torch.ops.orrery.rocm_fp8_quantize_e4m3_with_scale(w_2d, inv_sw)
+                    sw = cached_sw
+                else:
+                    wq, sw = torch.ops.orrery.rocm_fp8_quantize_e4m3(w_2d)
+                n_out = int(w_2d.shape[0])
+            sb = sw
         else:
             xq, sx = _quantize_fp8_tensorwise(x_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
             if cached_wq is not None and cached_sw is not None:
                 wq, sw = cached_wq, cached_sw
+                n_out = int(wq.shape[0])
+            elif cached_wtq is not None and cached_sw is not None and os.environ.get("ORRERY_DISABLE_FP8_UINT8_TRANSPOSE") != "1":
+                wq = cached_wtq.view(torch.uint8).t().contiguous().view(OCP_FP8_FWD_DTYPE)
+                sw = cached_sw
                 n_out = int(wq.shape[0])
             else:
                 w_2d = weight.contiguous()
@@ -565,22 +633,27 @@ class _OcpFP8LinearFn(torch.autograd.Function):
 
         if rowwise:
             ctx.save_for_backward(x, weight)
-            ctx.has_cached_wtq = False
+            ctx.cached_w_kind = "none"
         elif cached_wtq is not None:
             # Tensorwise cached-weight fast-path: save 1-byte xq + pre-transposed FP8 wtq (0 weight cast/transpose in bwd).
             ctx.save_for_backward(xq, sx, cached_wtq, sw)
-            ctx.has_cached_wtq = True
+            ctx.cached_w_kind = "wtq"
+        elif cached_wq is not None:
+            # Tensorwise fwd-only cached weight: save 1-byte xq + FP8 wq (1-byte transpose in bwd, 0 BF16 re-quantize).
+            ctx.save_for_backward(xq, sx, cached_wq, sw)
+            ctx.cached_w_kind = "wq"
         else:
             # Tensorwise fast-path: save 1-byte FP8 activation xq + scalar scales (halves saved activation VRAM
             # and eliminates backward amax/re-quantize passes on x_t, w_t, and dy_t).
             ctx.save_for_backward(xq, sx, weight, sw)
-            ctx.has_cached_wtq = False
+            ctx.cached_w_kind = "none"
         ctx.x_shape = orig_shape
         ctx.x_dtype = x.dtype
         ctx.weight_dtype = weight.dtype
         ctx.has_bias = bias is not None
         ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.recipe = recipe
+        ctx.use_hip = use_hip
         return y
 
     @staticmethod
@@ -606,19 +679,45 @@ class _OcpFP8LinearFn(torch.autograd.Function):
                 xtq, s_xt = _quantize_fp8_rowwise(x_t, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
                 dw_raw = _call_scaled_mm(dytq, xtq.t(), scale_a=s_dyt, scale_b=s_xt.t(), out_dtype=torch.bfloat16)
                 dw = dw_raw.to(ctx.weight_dtype)
+        elif ctx.use_hip and dy_2d.dtype in (torch.bfloat16, torch.float32):
+            xq, sx, w_or_cached, sw = ctx.saved_tensors
+            dyq = dytq = s_dy = None
+            if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+                dyq, dytq, s_dy = torch.ops.orrery.rocm_fp8_quantize_e5m2_dual(dy_2d)
+            dx = None
+            if ctx.needs_input_grad[0]:
+                assert dyq is not None and s_dy is not None
+                if ctx.cached_w_kind == "wtq":
+                    wtq = w_or_cached
+                elif ctx.cached_w_kind == "wq":
+                    wtq = torch.ops.orrery.rocm_fp8_transpose_u8(w_or_cached)
+                else:
+                    _, wtq = torch.ops.orrery.rocm_fp8_quantize_e4m3_with_scale_dual(
+                        w_or_cached.contiguous(), (1.0 / sw)
+                    )
+                dx_2d = _call_scaled_mm(dyq, wtq.t(), scale_a=s_dy, scale_b=sw, out_dtype=torch.bfloat16)
+                dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
+            dw = None
+            if ctx.needs_input_grad[1]:
+                assert dytq is not None and s_dy is not None
+                xtq = torch.ops.orrery.rocm_fp8_transpose_u8(xq)
+                dw_raw = _call_scaled_mm(dytq, xtq.t(), scale_a=s_dy, scale_b=sx, out_dtype=torch.bfloat16)
+                dw = dw_raw.to(ctx.weight_dtype)
         else:
-            xq, sx, w_or_wtq, sw = ctx.saved_tensors
+            xq, sx, w_or_cached, sw = ctx.saved_tensors
             dyq = s_dy = None
             if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
                 dyq, s_dy = _quantize_fp8_tensorwise(dy_2d, OCP_FP8_BWD_DTYPE, OCP_E5M2_MAX)
             dx = None
             if ctx.needs_input_grad[0]:
                 assert dyq is not None and s_dy is not None
-                if ctx.has_cached_wtq:
-                    wtq = w_or_wtq
+                if ctx.cached_w_kind == "wtq":
+                    wtq = w_or_cached
+                elif ctx.cached_w_kind == "wq":
+                    wtq = w_or_cached.view(torch.uint8).t().contiguous().view(OCP_FP8_FWD_DTYPE)
                 else:
                     inv_sw = (1.0 / sw)
-                    wtq = (w_or_wtq.t().contiguous().float() * inv_sw).clamp(-OCP_E4M3_MAX, OCP_E4M3_MAX).to(OCP_FP8_FWD_DTYPE)
+                    wtq = (w_or_cached.t().contiguous().float() * inv_sw).clamp(-OCP_E4M3_MAX, OCP_E4M3_MAX).to(OCP_FP8_FWD_DTYPE)
                 dx_2d = _call_scaled_mm(dyq, wtq.t(), scale_a=s_dy, scale_b=sw, out_dtype=torch.bfloat16)
                 dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
             dw = None
@@ -641,6 +740,197 @@ class _OcpFP8LinearFn(torch.autograd.Function):
             db = dy_2d.float().sum(dim=0).to(ctx.bias_dtype)
 
         return dx, dw, db, None, None, None, None, None
+
+
+class _OcpFP8FusedSwiGLUFFNFn(torch.autograd.Function):
+    """Fused OCP FP8 tensorwise SwiGLU FFN (``gate_up_proj -> silu(gate)*up -> down_proj``) for RDNA 4.
+
+    Eliminates intermediate BF16 SwiGLU activation buffers, Inductor's branching ``cat`` backward double-read,
+    the 92 MiB BF16 ``d_gate_up`` temporary, and Triton's software FP8 conversion emulation while preserving
+    exact OCP FP8 ``e4m3fn``/``e5m2`` GEMM semantics and zero extra activation VRAM.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        gu_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        gu_sw: torch.Tensor | None,
+        gu_inv_sw: torch.Tensor | None,
+        gu_wq: torch.Tensor | None,
+        gu_wtq: torch.Tensor | None,
+        down_sw: torch.Tensor | None,
+        down_inv_sw: torch.Tensor | None,
+        down_wq: torch.Tensor | None,
+        down_wtq: torch.Tensor | None,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+
+        xq_in, sx_in = torch.ops.orrery.rocm_fp8_quantize_e4m3(x_2d)
+        if gu_wq is not None and gu_sw is not None:
+            gu_wq_use, gu_sw_use = gu_wq, gu_sw
+        elif gu_wtq is not None and gu_sw is not None:
+            gu_wq_use = torch.ops.orrery.rocm_fp8_transpose_u8(gu_wtq)
+            gu_sw_use = gu_sw
+        else:
+            w_2d = gu_weight.contiguous()
+            if gu_sw is not None:
+                inv = (1.0 / gu_sw) if gu_inv_sw is None else gu_inv_sw
+                gu_wq_use = torch.ops.orrery.rocm_fp8_quantize_e4m3_with_scale(w_2d, inv)
+                gu_sw_use = gu_sw
+            else:
+                gu_wq_use, gu_sw_use = torch.ops.orrery.rocm_fp8_quantize_e4m3(w_2d)
+
+        gate_up = _call_scaled_mm(xq_in, gu_wq_use.t(), scale_a=sx_in, scale_b=gu_sw_use, out_dtype=torch.bfloat16)
+        act_q, s_act = torch.ops.orrery.rocm_swiglu_fwd_fp8_e4m3(gate_up)
+
+        if down_wq is not None and down_sw is not None:
+            down_wq_use, down_sw_use = down_wq, down_sw
+            n_out = int(down_wq_use.shape[0])
+        elif down_wtq is not None and down_sw is not None:
+            down_wq_use = torch.ops.orrery.rocm_fp8_transpose_u8(down_wtq)
+            down_sw_use = down_sw
+            n_out = int(down_wq_use.shape[0])
+        else:
+            dw_2d = down_weight.contiguous()
+            if down_sw is not None:
+                inv = (1.0 / down_sw) if down_inv_sw is None else down_inv_sw
+                down_wq_use = torch.ops.orrery.rocm_fp8_quantize_e4m3_with_scale(dw_2d, inv)
+                down_sw_use = down_sw
+            else:
+                down_wq_use, down_sw_use = torch.ops.orrery.rocm_fp8_quantize_e4m3(dw_2d)
+            n_out = int(dw_2d.shape[0])
+
+        out_2d = _call_scaled_mm(act_q, down_wq_use.t(), scale_a=s_act, scale_b=down_sw_use, out_dtype=torch.bfloat16)
+
+        if gu_wtq is not None:
+            gu_saved, gu_kind = gu_wtq, "wtq"
+        elif gu_wq is not None:
+            gu_saved, gu_kind = gu_wq, "wq"
+        else:
+            gu_saved, gu_kind = gu_weight, "none"
+
+        if down_wtq is not None:
+            down_saved, down_kind = down_wtq, "wtq"
+        elif down_wq is not None:
+            down_saved, down_kind = down_wq, "wq"
+        else:
+            down_saved, down_kind = down_weight, "none"
+
+        ctx.save_for_backward(xq_in, sx_in, gate_up, s_act, gu_saved, gu_sw_use, down_saved, down_sw_use)
+        ctx.gu_kind = gu_kind
+        ctx.down_kind = down_kind
+        ctx.x_shape = orig_shape
+        ctx.x_dtype = x.dtype
+        ctx.gu_w_dtype = gu_weight.dtype
+        ctx.down_w_dtype = down_weight.dtype
+        return out_2d.reshape(*orig_shape[:-1], n_out)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor):
+        xq_in, sx_in, gate_up, s_act, gu_saved, gu_sw, down_saved, down_sw = ctx.saved_tensors
+        dy_2d = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
+        need_x = ctx.needs_input_grad[0]
+        need_gu = ctx.needs_input_grad[1]
+        need_down = ctx.needs_input_grad[2]
+
+        dyq, dytq, s_dy = torch.ops.orrery.rocm_fp8_quantize_e5m2_dual(dy_2d)
+
+        dx = None
+        dw_gu = None
+        dw_down = None
+        if need_x or need_gu:
+            if ctx.down_kind == "wtq":
+                down_wtq = down_saved
+            elif ctx.down_kind == "wq":
+                down_wtq = torch.ops.orrery.rocm_fp8_transpose_u8(down_saved)
+            else:
+                _, down_wtq = torch.ops.orrery.rocm_fp8_quantize_e4m3_with_scale_dual(
+                    down_saved.contiguous(), (1.0 / down_sw)
+                )
+            d_swiglu = _call_scaled_mm(dyq, down_wtq.t(), scale_a=s_dy, scale_b=down_sw, out_dtype=torch.bfloat16)
+            if need_down:
+                act_tq, dgu_q, dgu_tq, s_dgu = torch.ops.orrery.rocm_swiglu_bwd_xtq_and_e5m2_dual(
+                    d_swiglu, gate_up, s_act
+                )
+                dw_down_raw = _call_scaled_mm(dytq, act_tq.t(), scale_a=s_dy, scale_b=s_act, out_dtype=torch.bfloat16)
+                dw_down = dw_down_raw.to(ctx.down_w_dtype)
+            else:
+                dgu_q, dgu_tq, s_dgu = torch.ops.orrery.rocm_swiglu_bwd_fp8_e5m2_dual(d_swiglu, gate_up)
+
+            if need_x:
+                if ctx.gu_kind == "wtq":
+                    gu_wtq = gu_saved
+                elif ctx.gu_kind == "wq":
+                    gu_wtq = torch.ops.orrery.rocm_fp8_transpose_u8(gu_saved)
+                else:
+                    _, gu_wtq = torch.ops.orrery.rocm_fp8_quantize_e4m3_with_scale_dual(
+                        gu_saved.contiguous(), (1.0 / gu_sw)
+                    )
+                dx_2d = _call_scaled_mm(dgu_q, gu_wtq.t(), scale_a=s_dgu, scale_b=gu_sw, out_dtype=torch.bfloat16)
+                dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
+            if need_gu:
+                xq_in_t = torch.ops.orrery.rocm_fp8_transpose_u8(xq_in)
+                dw_gu_raw = _call_scaled_mm(dgu_tq, xq_in_t.t(), scale_a=s_dgu, scale_b=sx_in, out_dtype=torch.bfloat16)
+                dw_gu = dw_gu_raw.to(ctx.gu_w_dtype)
+        elif need_down:
+            act_tq = torch.ops.orrery.rocm_swiglu_fwd_fp8_e4m3_t(gate_up, s_act)
+            dw_down_raw = _call_scaled_mm(dytq, act_tq.t(), scale_a=s_dy, scale_b=s_act, out_dtype=torch.bfloat16)
+            dw_down = dw_down_raw.to(ctx.down_w_dtype)
+
+        return dx, dw_gu, dw_down, None, None, None, None, None, None, None, None
+
+
+def can_use_rocm_fp8_fused_swiglu(
+    x: torch.Tensor, gate_up_mod: nn.Module, down_mod: nn.Module
+) -> bool:
+    """True when RDNA 4 fused OCP FP8 SwiGLU FFN can run without changing semantics."""
+    if os.environ.get("ORRERY_DISABLE_ROCM_FP8_SWIGLU") == "1":
+        return False
+    if not (
+        getattr(gate_up_mod, "_is_orrery_ocp_fp8_linear", False)
+        and getattr(down_mod, "_is_orrery_ocp_fp8_linear", False)
+    ):
+        return False
+    if not (
+        gate_up_mod.fp8_enabled
+        and down_mod.fp8_enabled
+        and gate_up_mod.fp8_recipe == "tensorwise"
+        and down_mod.fp8_recipe == "tensorwise"
+        and gate_up_mod.bias is None
+        and down_mod.bias is None
+    ):
+        return False
+    if x.dtype not in (torch.bfloat16, torch.float32):
+        return False
+    if not _use_rocm_rdna4_fp8_hip_kernels(x.device):
+        return False
+    if not (_can_use_hardware_fp8(x, gate_up_mod.weight) and gate_up_mod.out_features == 2 * down_mod.in_features):
+        return False
+    return (down_mod.in_features % 16 == 0) and (down_mod.out_features % 16 == 0)
+
+
+def ocp_fp8_fused_swiglu_ffn(
+    x: torch.Tensor, gate_up_mod: "OrreryFP8Linear", down_mod: "OrreryFP8Linear"
+) -> torch.Tensor:
+    """Execute fused ``gate_up_proj -> SwiGLU -> down_proj`` in OCP FP8 on RDNA 4."""
+    gu_sw, gu_inv_sw, gu_wq, gu_wtq = gate_up_mod._get_cached_fp8_args(x, skip_shape_check=True)
+    down_sw, down_inv_sw, down_wq, down_wtq = down_mod._get_cached_fp8_args(x, skip_shape_check=True)
+    return _OcpFP8FusedSwiGLUFFNFn.apply(
+        x,
+        gate_up_mod.weight,
+        down_mod.weight,
+        gu_sw,
+        gu_inv_sw,
+        gu_wq,
+        gu_wtq,
+        down_sw,
+        down_inv_sw,
+        down_wq,
+        down_wtq,
+    )
 
 
 def ocp_fp8_linear(
@@ -780,12 +1070,15 @@ class OrreryFP8Linear(nn.Linear):
         self._buffers["_fp8_wtq_buf"] = None
 
     def _cache_fwd_weight(self) -> bool:
-        return self.cache_weights and self.cache_weights_mode == "both"
+        return self.cache_weights and self.cache_weights_mode in ("both", "fwd")
+
+    def _cache_bwd_weight(self) -> bool:
+        return self.cache_weights and self.cache_weights_mode in ("both", "bwd")
 
     def _weight_buffers_missing(self) -> bool:
         if not self.cache_weights or self._fp8_recipe != "tensorwise" or not self.fp8_enabled:
             return False
-        if self._buffers.get("_fp8_wtq_buf") is None:
+        if self._cache_bwd_weight() and self._buffers.get("_fp8_wtq_buf") is None:
             return True
         if self._cache_fwd_weight() and self._buffers.get("_fp8_wq_buf") is None:
             return True
@@ -802,6 +1095,7 @@ class OrreryFP8Linear(nn.Linear):
             self._clear_weight_buffers()
             return
         cache_fwd = self._cache_fwd_weight()
+        cache_bwd = self._cache_bwd_weight()
         w = self.weight
         w_shape = (int(w.shape[0]), int(w.shape[1])) if w.ndim == 2 else (int(w.numel() // max(1, w.shape[-1])), int(w.shape[-1]))
         wt_shape = (w_shape[1], w_shape[0])
@@ -810,14 +1104,31 @@ class OrreryFP8Linear(nn.Linear):
                 self.register_buffer("_fp8_wq_buf", torch.empty(w_shape, dtype=OCP_FP8_FWD_DTYPE, device="meta"), persistent=False)
             else:
                 self._buffers["_fp8_wq_buf"] = None
-            self.register_buffer("_fp8_wtq_buf", torch.empty(wt_shape, dtype=OCP_FP8_FWD_DTYPE, device="meta"), persistent=False)
+            if cache_bwd:
+                self.register_buffer("_fp8_wtq_buf", torch.empty(wt_shape, dtype=OCP_FP8_FWD_DTYPE, device="meta"), persistent=False)
+            else:
+                self._buffers["_fp8_wtq_buf"] = None
             return
         w_2d = (w.detach() if w.ndim == 2 else w.detach().reshape(-1, w.shape[-1])).contiguous()
         sw_dev = sw.detach().to(device=w_2d.device, dtype=torch.float32)
         inv_dev = inv_sw.detach().to(device=w_2d.device, dtype=torch.float32)
-        wq, _ = _quantize_fp8_tensorwise_with_scale(w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX, sw_dev, inv_dev)
-        wtq = wq.view(torch.uint8).t().contiguous().view(OCP_FP8_FWD_DTYPE)
-        if cache_fwd:
+        use_hip = _use_rocm_rdna4_fp8_hip_kernels(w_2d.device) and w_2d.dtype in (torch.bfloat16, torch.float32)
+        wq: torch.Tensor | None = None
+        wtq: torch.Tensor | None = None
+        if use_hip:
+            if cache_bwd:
+                wq_tmp, wtq = torch.ops.orrery.rocm_fp8_quantize_e4m3_with_scale_dual(w_2d, inv_dev)
+                if cache_fwd:
+                    wq = wq_tmp
+            elif cache_fwd:
+                wq = torch.ops.orrery.rocm_fp8_quantize_e4m3_with_scale(w_2d, inv_dev)
+        else:
+            wq_tmp, _ = _quantize_fp8_tensorwise_with_scale(w_2d, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX, sw_dev, inv_dev)
+            if cache_fwd:
+                wq = wq_tmp
+            if cache_bwd:
+                wtq = wq_tmp.view(torch.uint8).t().contiguous().view(OCP_FP8_FWD_DTYPE)
+        if cache_fwd and wq is not None:
             cur_wq = self._buffers.get("_fp8_wq_buf")
             if (
                 cur_wq is None
@@ -830,16 +1141,19 @@ class OrreryFP8Linear(nn.Linear):
                 cur_wq.copy_(wq)
         else:
             self._buffers["_fp8_wq_buf"] = None
-        cur_wtq = self._buffers.get("_fp8_wtq_buf")
-        if (
-            cur_wtq is None
-            or cur_wtq.device != wtq.device
-            or cur_wtq.shape != wtq.shape
-            or cur_wtq.dtype != OCP_FP8_FWD_DTYPE
-        ):
-            self.register_buffer("_fp8_wtq_buf", wtq.clone(), persistent=False)
+        if cache_bwd and wtq is not None:
+            cur_wtq = self._buffers.get("_fp8_wtq_buf")
+            if (
+                cur_wtq is None
+                or cur_wtq.device != wtq.device
+                or cur_wtq.shape != wtq.shape
+                or cur_wtq.dtype != OCP_FP8_FWD_DTYPE
+            ):
+                self.register_buffer("_fp8_wtq_buf", wtq.clone(), persistent=False)
+            else:
+                cur_wtq.copy_(wtq)
         else:
-            cur_wtq.copy_(wtq)
+            self._buffers["_fp8_wtq_buf"] = None
 
     @torch.no_grad()
     def _init_scale_buffers_from_weight(self) -> None:
@@ -995,17 +1309,19 @@ class OrreryFP8Linear(nn.Linear):
             sw, inv_sw = _compute_fp8_weight_scale(w_2d, self._fp8_recipe, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
         return (sw, inv_sw) if return_inv else sw
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if not self.fp8_enabled:
-            if not torch.is_autocast_enabled() and input.dtype != self.weight.dtype:
-                b = self.bias.to(self.weight.dtype) if self.bias is not None else None
-                return F.linear(input.to(self.weight.dtype), self.weight, b).to(input.dtype)
-            return F.linear(input, self.weight, self.bias)
+    def _get_cached_fp8_args(
+        self, input: torch.Tensor, *, skip_shape_check: bool = False
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         cached_sw: torch.Tensor | None = None
         cached_inv_sw: torch.Tensor | None = None
         cached_wq: torch.Tensor | None = None
         cached_wtq: torch.Tensor | None = None
-        if self.cache_weight_scales and _can_use_hardware_fp8(input, self.weight):
+        hw_ok = (
+            (input.device.type == "cuda" and self.weight.device.type == "cuda" and hasattr(torch, "_scaled_mm"))
+            if skip_shape_check
+            else _can_use_hardware_fp8(input, self.weight)
+        )
+        if self.cache_weight_scales and hw_ok:
             if torch.compiler.is_compiling():
                 cached_sw = self._buffers.get("_fp8_sw_buf")
                 cached_inv_sw = self._buffers.get("_fp8_inv_sw_buf")
@@ -1021,6 +1337,15 @@ class OrreryFP8Linear(nn.Linear):
                         self._sync_weight_buffers(cached_sw, cached_inv_sw)
                     cached_wq = self._buffers.get("_fp8_wq_buf")
                     cached_wtq = self._buffers.get("_fp8_wtq_buf")
+        return cached_sw, cached_inv_sw, cached_wq, cached_wtq
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if not self.fp8_enabled:
+            if not torch.is_autocast_enabled() and input.dtype != self.weight.dtype:
+                b = self.bias.to(self.weight.dtype) if self.bias is not None else None
+                return F.linear(input.to(self.weight.dtype), self.weight, b).to(input.dtype)
+            return F.linear(input, self.weight, self.bias)
+        cached_sw, cached_inv_sw, cached_wq, cached_wtq = self._get_cached_fp8_args(input)
         return ocp_fp8_linear(
             input,
             self.weight,
@@ -1091,6 +1416,21 @@ def convert_to_ocp_fp8_linear(
                 "refusing silent no-op."
             )
         return 0
+    # Pre-warm modeling_orrery's lazy cache so torch.compile(--compile-mode blocks) never traces _load_sibling().
+    import sys as _sys
+
+    _modeling_mod = _sys.modules.get("orrery.modeling_orrery")
+    _lp_cache = getattr(_modeling_mod, "_LOWPREC_TRAINING_CACHE", None)
+    if isinstance(_lp_cache, dict):
+        _lp_cache["mod"] = _sys.modules[__name__]
+    _rocm_cache = getattr(_modeling_mod, "_FUSED_ROCM_OPS_CACHE", None)
+    if isinstance(_rocm_cache, dict) and "mod" not in _rocm_cache:
+        try:
+            from . import fused_rocm_ops as _fro
+
+            _rocm_cache["mod"] = _fro
+        except Exception:
+            pass
     for fqn, mod in targets:
         parent_name, _, child_name = fqn.rpartition(".")
         parent = model.get_submodule(parent_name) if parent_name else model

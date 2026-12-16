@@ -24,6 +24,7 @@ Features:
 from __future__ import annotations
 
 import math
+import os
 import time
 import warnings
 from collections import defaultdict
@@ -1739,7 +1740,7 @@ class HybridMuonAdamW(Optimizer):
         return [buf.narrow(0, start, length) for start, length in slices]
 
     def _normuon(self, orth: torch.Tensor, v_views: list[torch.Tensor]) -> torch.Tensor:
-        if self.ns_mode == "standard":
+        if self.ns_mode == "standard" and orth.device.type != "cuda":
             return normuon_normalize_(orth, v_views, self.normuon_beta2, generator=self._sr_generator(orth.device))
         return normuon_normalize_fused_(orth, v_views, self.normuon_beta2, generator=self._sr_generator(orth.device))
 
@@ -1804,6 +1805,27 @@ class HybridMuonAdamW(Optimizer):
         wd: float,
     ) -> None:
         """Apply Muon weight decay + step in FP32 and write back to BF16 ``p`` via unbiased SR."""
+        if (
+            p.device.type == "cuda"
+            and p.dtype == torch.bfloat16
+            and p.is_contiguous()
+            and os.environ.get("ORRERY_DISABLE_ROCM_SR_MUON") != "1"
+        ):
+            try:
+                from . import fused_rocm_ops as _rocm_ops
+                from . import lowprec_training as _lp
+
+                if _lp._use_rocm_rdna4_fp8_hip_kernels(p.device) and _rocm_ops.rocm_sr_bf16_muon_update_(
+                    p,
+                    orth,
+                    lr_wd=lr * wd,
+                    neg_lr_scale=-lr * scale,
+                    cautious_wd=self.cautious_wd,
+                    generator=self._sr_generator(p.device),
+                ):
+                    return
+            except Exception:
+                pass
         p32 = p.float()
         upd32 = orth.float()
         if wd != 0.0:

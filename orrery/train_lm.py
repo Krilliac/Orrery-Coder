@@ -2890,6 +2890,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--no-batched-ns", action="store_true", help="Disable shape-batched Newton-Schulz in Muon")
     parser.add_argument(
+        "--batched-ns",
+        action="store_false",
+        dest="no_batched_ns",
+        help="Enable shape-batched Newton-Schulz in Muon (default; explicit counterpart to --no-batched-ns)",
+    )
+    parser.add_argument(
         "--ns-bucket-mib", type=int, default=None, metavar="MIB",
         help="Cap the fp32 bytes of matrices stacked per batched Newton-Schulz call. Per matrix the math is the "
              "same, but batched matmul results can differ at ULP level with the batch size (about 2e-7 on CPU fp32), "
@@ -3020,10 +3026,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ocp-fp8-cache-weights-mode",
-        choices=["both", "bwd"],
+        choices=["both", "bwd", "fwd"],
         default="both",
-        help="With --ocp-fp8-cache-weights, cache both forward wq + backward transposed wtq ('both', ~2 B/param) "
-        "or only backward transposed wtq ('bwd', ~1 B/param, saves VRAM for bs=2; default: both)",
+        help="With --ocp-fp8-cache-weights, cache both forward wq + backward transposed wtq ('both', ~2 B/param), "
+        "only backward transposed wtq ('bwd', ~1 B/param), or only forward wq ('fwd', ~1 B/param; default: both)",
     )
     parser.add_argument(
         "--fp8-decay-to-bf16-frac",
