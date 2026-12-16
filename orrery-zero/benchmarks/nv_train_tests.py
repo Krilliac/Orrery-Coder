@@ -79,7 +79,7 @@ def test_cli_flags_and_validation() -> None:
         _validate_run_args(bad_no_fp8)
 
     bad_wrong_recipe = parser.parse_args(
-        ["--ocp-fp8-linear", "--ocp-fp8-recipe", "tensorwise", "--ocp-fp8-cache-weights"]
+        ["--ocp-fp8-linear", "--ocp-fp8-recipe", "rowwise", "--ocp-fp8-cache-weights"]
     )
     with pytest.raises(ValueError, match="ocp-fp8-recipe mxfp8"):
         _validate_run_args(bad_wrong_recipe)

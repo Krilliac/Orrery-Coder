@@ -2891,6 +2891,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--no-batched-ns", action="store_true", help="Disable shape-batched Newton-Schulz in Muon")
     parser.add_argument(
+        "--batched-ns",
+        action="store_false",
+        dest="no_batched_ns",
+        help="Enable shape-batched Newton-Schulz in Muon (default; explicit counterpart to --no-batched-ns)",
+    )
+    parser.add_argument(
         "--ns-bucket-mib", type=int, default=None, metavar="MIB",
         help="Cap the fp32 bytes of matrices stacked per batched Newton-Schulz call. Per matrix the math is the "
              "same, but batched matmul results can differ at ULP level with the batch size (about 2e-7 on CPU fp32), "
@@ -3014,8 +3020,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ocp-fp8-cache-weights",
         action="store_true",
-        help="Tier-B (Blackwell MXFP8): cache pre-quantized row+col MXFP8 weight payloads and blocked scales across "
-        "gradient-accumulation microbatches, refreshed once per optimizer step (requires --ocp-fp8-linear; default off)",
+        help="Tier-B: cache pre-quantized FP8 weight payloads across gradient-accumulation microbatches for "
+        "'mxfp8' (Blackwell row+col + blocked scales) or 'tensorwise' (RDNA4/CUDA wq/wtq; implies "
+        "--ocp-fp8-cache-weight-scales), refreshed once per optimizer step (requires --ocp-fp8-linear; default off)",
+    )
+    parser.add_argument(
+        "--ocp-fp8-cache-weights-mode",
+        choices=["both", "bwd", "fwd"],
+        default="both",
+        help="With --ocp-fp8-cache-weights and --ocp-fp8-recipe tensorwise, cache both forward wq + backward "
+        "transposed wtq ('both', ~2 B/param), only backward transposed wtq ('bwd', ~1 B/param), or only forward "
+        "wq ('fwd', ~1 B/param; default: both)",
     )
     parser.add_argument(
         "--ocp-fp8-cache-weights-mib",
@@ -3851,9 +3866,9 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     if bool(getattr(args, "ocp_fp8_cache_weights", False)):
         if not lp_opts["ocp_fp8_linear"]:
             problems.append("--ocp-fp8-cache-weights requires --ocp-fp8-linear")
-        elif lp_opts["ocp_fp8_recipe"] != "mxfp8":
+        elif lp_opts["ocp_fp8_recipe"] not in ("mxfp8", "tensorwise"):
             problems.append(
-                f"--ocp-fp8-cache-weights requires --ocp-fp8-recipe mxfp8 (got {lp_opts['ocp_fp8_recipe']!r})"
+                f"--ocp-fp8-cache-weights requires --ocp-fp8-recipe mxfp8 or tensorwise (got {lp_opts['ocp_fp8_recipe']!r})"
             )
     cache_w_mib = int(getattr(args, "ocp_fp8_cache_weights_mib", 0) or 0)
     if cache_w_mib < 0:
@@ -5073,14 +5088,24 @@ def _main_body(
         from orrery.lowprec_training import (
             bump_ocp_fp8_weight_generation,
             convert_to_ocp_fp8_linear,
+            is_rocm_rdna4_device,
             ocp_fp8_should_decay,
             ocp_fp8_should_decay_tokens,
             refresh_ocp_fp8_weight_scales,
+            resolve_ocp_fp8_recipe,
             set_ocp_fp8_enabled,
         )
 
-        cache_w_scales = bool(getattr(args, "ocp_fp8_cache_weight_scales", False))
+        resolved_recipe, recipe_note = resolve_ocp_fp8_recipe(lowprec_opts["ocp_fp8_recipe"], device)
+        if recipe_note is not None:
+            print(f"WARNING: {recipe_note}", flush=True)
+            lowprec_opts["ocp_fp8_recipe"] = resolved_recipe
+
         cache_fp8_w = bool(getattr(args, "ocp_fp8_cache_weights", False))
+        cache_w_mode = str(getattr(args, "ocp_fp8_cache_weights_mode", "both"))
+        cache_w_scales = bool(getattr(args, "ocp_fp8_cache_weight_scales", False)) or (
+            cache_fp8_w and lowprec_opts["ocp_fp8_recipe"] == "tensorwise"
+        )
         cache_fp8_w_mib = int(getattr(args, "ocp_fp8_cache_weights_mib", 0) or 0)
         cache_fp8_w_bytes = (cache_fp8_w_mib * 1024 * 1024) if cache_fp8_w_mib > 0 else None
         ocp_fp8_converted = convert_to_ocp_fp8_linear(
@@ -5088,6 +5113,7 @@ def _main_body(
             recipe=lowprec_opts["ocp_fp8_recipe"],
             cache_weight_scales=cache_w_scales,
             cache_fp8_weights=cache_fp8_w,
+            cache_weights_mode=cache_w_mode,
             cache_fp8_weights_max_bytes=cache_fp8_w_bytes,
             strict=True,
         )
@@ -5095,13 +5121,26 @@ def _main_body(
         cached_w_count = sum(
             1 for m in model.modules() if getattr(m, "_is_orrery_ocp_fp8_linear", False) and getattr(m, "cache_fp8_weights", False)
         )
+        mode_tag = f", mode={cache_w_mode}" if (cache_fp8_w and lowprec_opts["ocp_fp8_recipe"] == "tensorwise") else ""
         print(
             f"OCP FP8 linear active: {ocp_fp8_currently_enabled} "
             f"({ocp_fp8_converted} modules converted, recipe={lowprec_opts['ocp_fp8_recipe']}, "
-            f"cache_weight_scales={cache_w_scales}, cache_fp8_weights={cache_fp8_w} ({cached_w_count} cached, cap_mib={cache_fp8_w_mib}), "
+            f"cache_weight_scales={cache_w_scales}, cache_fp8_weights={cache_fp8_w} "
+            f"({cached_w_count} cached{mode_tag}, cap_mib={cache_fp8_w_mib}), "
             f"decay_to_bf16_frac={lowprec_opts['fp8_decay_to_bf16_frac']})",
             flush=True,
         )
+        if (
+            ocp_fp8_currently_enabled
+            and not cache_w_scales
+            and int(args.grad_accum) >= 8
+            and is_rocm_rdna4_device(device)
+        ):
+            print(
+                f"TIP: On ROCm RDNA 4 with --grad-accum={args.grad_accum}, pass --ocp-fp8-cache-weight-scales "
+                "(or --ocp-fp8-cache-weights) to avoid recomputing FP8 weight scales every microstep.",
+                flush=True,
+            )
         if (
             ocp_fp8_currently_enabled
             and lowprec_opts["fp8_decay_to_bf16_frac"] > 0.0
@@ -5174,6 +5213,13 @@ def _main_body(
 
     rocm_fused_info: dict[str, Any] | None = None
     if getattr(args, "rocm_fused_ops", False):
+        if ocp_fp8_currently_enabled and _compile_requested(args, device):
+            print(
+                "WARNING: combining --rocm-fused-ops with --ocp-fp8-linear and --compile can break Inductor "
+                "FP8 cast fusion (measured -5.4% throughput / +578 MiB VRAM on RX 9060 XT); benchmark without "
+                "--rocm-fused-ops.",
+                flush=True,
+            )
         from orrery.fused_rocm_ops import enable_rocm_fused_ops
 
         rocm_fused_info = enable_rocm_fused_ops(model)
@@ -6698,6 +6744,8 @@ def _main_body(
 
                 if shard_loader is not None:
                     shard_loader.set_shape(cur_bsz, cur_seq)
+                    if getattr(cfg, "intra_doc_mask", False) and getattr(cfg, "bos_token_id", None) is not None:
+                        shard_loader._rocm_varlen_bos_id = int(cfg.bos_token_id)
 
                 optimizer.zero_grad(set_to_none=True)
                 _sync_ocp_fp8_weight_scales(bump=False)

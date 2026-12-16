@@ -3023,6 +3023,23 @@ class PinnedShardLoader:
                     slot_event = torch.cuda.Event()
                     self._ring_events[slot] = slot_event
                 slot_event.record(torch.cuda.current_stream(dev))
+            if getattr(torch.version, "hip", None) is not None:
+                varlen_bos = getattr(self, "_rocm_varlen_bos_id", None)
+                if varlen_bos is None:
+                    varlen_bos = self.bos_id
+                if varlen_bos is not None and real is None:
+                    flags = host_np.reshape(self.batch_size, self.seq_len) == int(varlen_bos)
+                    if self.seq_len > 0:
+                        flags[:, 0] = True
+                    starts = np.flatnonzero(flags.reshape(-1))
+                    bounds = np.empty(starts.size + 1, dtype=np.int32)
+                    bounds[:-1] = starts
+                    bounds[-1] = self.batch_size * self.seq_len
+                    max_len = int(np.diff(bounds).max()) if bounds.size > 1 else 0
+                    cu_dev = torch.from_numpy(bounds).to(dev, non_blocking=True)
+                    from orrery.modeling_orrery import set_precomputed_rocm_varlen_meta
+
+                    set_precomputed_rocm_varlen_meta(x, cu_dev, max_len)
         side: dict[str, torch.Tensor] = {}
         for name, buf in self._side_bufs.items():
             t = torch.from_numpy(buf.reshape(self.batch_size, self.seq_len).copy())
