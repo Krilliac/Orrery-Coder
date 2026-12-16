@@ -1401,9 +1401,19 @@ def intra_doc_selfcheck(
             return float((a - b).abs().max() / b.abs().max().clamp_min(1e-12))
 
         ctx_mgr = torch.enable_grad() if backward else torch.no_grad()
-        with ctx_mgr:
-            out_f, grads_f = run(True)
-            out_r, grads_r = run(False)
+        disable_hip_tf32 = _is_hip() and device.type == "cuda"
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if disable_hip_tf32 else None
+        try:
+            if disable_hip_tf32:
+                # ROCm hipBLASLt rejects TF32 strided batched GEMM in dense FP32 reference SDPA (6 UserWarnings);
+                # exact FP32 reference math should not use TF32 anyway.
+                torch.backends.cuda.matmul.allow_tf32 = False
+            with ctx_mgr:
+                out_f, grads_f = run(True)
+                out_r, grads_r = run(False)
+        finally:
+            if disable_hip_tf32 and prev_tf32 is not None:
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
         errs = [rel(out_f, out_r)] + [rel(a, b) for a, b in zip(grads_f, grads_r)]
         worst = max(errs)
         if worst == float("inf"):
@@ -1537,6 +1547,15 @@ def _build_varlen_cu_seqlens(doc_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
     return cu, int(max_len)
 
 
+def _pack_rocm_varlen_tensor(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Fuse dtype cast and ``[B, H, T, D] -> [B*T, H, D]`` contiguous layout into a single copy."""
+    b, h, t, d = x.shape
+    xt = x.transpose(1, 2)
+    if xt.dtype != dtype:
+        xt = xt.to(dtype=dtype, memory_format=torch.contiguous_format)
+    return xt.contiguous().reshape(b * t, h, d)
+
+
 @torch.compiler.disable
 def _rocm_varlen_attention(
     q: torch.Tensor,
@@ -1549,16 +1568,12 @@ def _rocm_varlen_attention(
     """Packed causal intra-document FlashAttention via ROCm AOTriton ``varlen_attn``."""
     from torch.nn.attention.varlen import varlen_attn
 
-    q, k, v = _flex_operands(q, k, v)
     b, h, t, d = q.shape
-
-    def _pack(x: torch.Tensor) -> torch.Tensor:
-        return x.transpose(1, 2).reshape(b * t, x.shape[1], d).contiguous()
-
+    dtype = v.dtype
     output = varlen_attn(
-        _pack(q),
-        _pack(k),
-        _pack(v),
+        _pack_rocm_varlen_tensor(q, dtype),
+        _pack_rocm_varlen_tensor(k, dtype),
+        _pack_rocm_varlen_tensor(v, dtype),
         cu,
         cu,
         max_len,
@@ -1567,6 +1582,19 @@ def _rocm_varlen_attention(
         enable_gqa=grouped,
     )
     return output.reshape(b, t, h, d).transpose(1, 2)
+
+
+@torch.compiler.disable
+def _rocm_varlen_attention_from_ctx(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    ctx: "_AttnForwardCtx",
+    grouped: bool,
+) -> torch.Tensor:
+    """Read dynamic ``(cu_seqlens, max_len)`` outside Dynamo so compiled blocks never recompile per batch."""
+    cu, max_len = ctx.varlen_meta()
+    return _rocm_varlen_attention(q, k, v, cu, max_len, grouped)
 
 
 class _AttnForwardCtx:
@@ -1578,7 +1606,16 @@ class _AttnForwardCtx:
     lazily on first use. Thread affinity: created and consumed by one forward call.
     """
 
-    __slots__ = ("doc_ids", "kv_valid", "value_residual", "v_first", "_dense", "_block_mask", "_rocm_varlen_meta")
+    __slots__ = (
+        "doc_ids",
+        "kv_valid",
+        "value_residual",
+        "v_first",
+        "_dense",
+        "_block_mask",
+        "_rocm_varlen_meta",
+        "_use_rocm_varlen",
+    )
 
     def __init__(
         self,
@@ -1593,10 +1630,12 @@ class _AttnForwardCtx:
         self._dense: torch.Tensor | None = None
         self._block_mask: Any = None
         self._rocm_varlen_meta: tuple[torch.Tensor, int] | None = None
+        self._use_rocm_varlen: bool = False
 
     def varlen_meta(self) -> tuple[torch.Tensor, int]:
         if self._rocm_varlen_meta is None:
             self._rocm_varlen_meta = _build_varlen_cu_seqlens(self.doc_ids)
+        self._use_rocm_varlen = True
         return self._rocm_varlen_meta
 
     def dense_mask(self) -> torch.Tensor:
@@ -1821,9 +1860,8 @@ class GroupedQueryAttention(nn.Module):
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, ctx: _AttnForwardCtx
     ) -> torch.Tensor:
         backend = self.intra_doc_backend
-        if ctx._rocm_varlen_meta is not None and _intra_doc_uses_flex(backend, q.device.type):
-            cu, max_len = ctx._rocm_varlen_meta
-            return _rocm_varlen_attention(q, k, v, cu, max_len, self.num_kv_groups > 1)
+        if ctx._use_rocm_varlen and _intra_doc_uses_flex(backend, q.device.type):
+            return _rocm_varlen_attention_from_ctx(q, k, v, ctx, self.num_kv_groups > 1)
         if backend not in INTRA_DOC_BACKENDS:
             raise ValueError(f"Unknown intra-doc backend {backend!r}; expected one of {INTRA_DOC_BACKENDS}")
         if _intra_doc_uses_flex(backend, q.device.type):

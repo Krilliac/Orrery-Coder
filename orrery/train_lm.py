@@ -3011,6 +3011,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "precision transitions; ~0 VRAM overhead; requires --ocp-fp8-linear; default off)",
     )
     parser.add_argument(
+        "--ocp-fp8-cache-weights",
+        action="store_true",
+        help="Tier-B: cache quantized FP8 weights and their transposes (wq/wtq) across gradient-accumulation "
+        "microbatches for tensorwise --ocp-fp8-linear (eliminates per-microstep weight cast/transpose overhead; "
+        "implies --ocp-fp8-cache-weight-scales; uses ~2 bytes/param for mode=both or ~1 byte/param for mode=bwd "
+        "non-persistent VRAM; freed during BF16 decay; requires --ocp-fp8-linear; default off)",
+    )
+    parser.add_argument(
+        "--ocp-fp8-cache-weights-mode",
+        choices=["both", "bwd"],
+        default="both",
+        help="With --ocp-fp8-cache-weights, cache both forward wq + backward transposed wtq ('both', ~2 B/param) "
+        "or only backward transposed wtq ('bwd', ~1 B/param, saves VRAM for bs=2; default: both)",
+    )
+    parser.add_argument(
         "--fp8-decay-to-bf16-frac",
         type=float,
         default=0.0,
@@ -3831,6 +3846,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         problems.append(f"--ocp-fp8-recipe must be 'rowwise' or 'tensorwise', got {lp_opts['ocp_fp8_recipe']!r}")
     if bool(getattr(args, "ocp_fp8_cache_weight_scales", False)) and not lp_opts["ocp_fp8_linear"]:
         problems.append("--ocp-fp8-cache-weight-scales requires --ocp-fp8-linear")
+    if bool(getattr(args, "ocp_fp8_cache_weights", False)) and not lp_opts["ocp_fp8_linear"]:
+        problems.append("--ocp-fp8-cache-weights requires --ocp-fp8-linear")
     if int(getattr(args, "muon_int8_block_size", 2048)) < 1:
         problems.append(f"--muon-int8-block-size must be >= 1, got {getattr(args, 'muon_int8_block_size', 2048)}")
     if not (math.isfinite(lp_opts["fp8_decay_to_bf16_frac"]) and 0.0 <= lp_opts["fp8_decay_to_bf16_frac"] <= 1.0):
@@ -5057,18 +5074,23 @@ def _main_body(
             print(f"WARNING: {recipe_note}", flush=True)
             lowprec_opts["ocp_fp8_recipe"] = resolved_recipe
 
-        cache_w_scales = bool(getattr(args, "ocp_fp8_cache_weight_scales", False))
+        cache_w_fp8 = bool(getattr(args, "ocp_fp8_cache_weights", False))
+        cache_w_mode = str(getattr(args, "ocp_fp8_cache_weights_mode", "both"))
+        cache_w_scales = bool(getattr(args, "ocp_fp8_cache_weight_scales", False)) or cache_w_fp8
         ocp_fp8_converted = convert_to_ocp_fp8_linear(
             model,
             recipe=lowprec_opts["ocp_fp8_recipe"],
             cache_weight_scales=cache_w_scales,
+            cache_weights=cache_w_fp8,
+            cache_weights_mode=cache_w_mode,
             strict=True,
         )
         ocp_fp8_currently_enabled = ocp_fp8_converted > 0
         print(
             f"OCP FP8 linear active: {ocp_fp8_currently_enabled} "
             f"({ocp_fp8_converted} modules converted, recipe={lowprec_opts['ocp_fp8_recipe']}, "
-            f"cache_weight_scales={cache_w_scales}, "
+            f"cache_weight_scales={cache_w_scales}, cache_weights={cache_w_fp8}"
+            f"{f'({cache_w_mode})' if cache_w_fp8 else ''}, "
             f"decay_to_bf16_frac={lowprec_opts['fp8_decay_to_bf16_frac']})",
             flush=True,
         )

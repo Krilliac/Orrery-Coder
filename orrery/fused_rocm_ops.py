@@ -1836,6 +1836,28 @@ def _accum_dw_chunk(
         grad_w_acc.add_(dw_buf)
 
 
+def _pad_ce_tail_chunk(
+    h_mm: torch.Tensor, y_c: torch.Tensor, chunk_size: int
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Pad an unaligned CUDA tail chunk (e.g. 511 -> 512) to a multiple of 16 so hipBLASLt/rocBLAS hits fast tiles.
+
+    Padded rows carry zero hidden states and ``ignore_index=-100`` targets, so CE loss, z-loss, ``dlogits``,
+    and ``grad_w`` accumulation remain mathematically exact.
+    """
+    cur_c = int(h_mm.shape[0])
+    if h_mm.device.type != "cuda" or chunk_size < 16 or (cur_c % 16) == 0:
+        return h_mm, y_c, cur_c
+    padded_c = min(chunk_size, ((cur_c + 15) // 16) * 16)
+    if padded_c <= cur_c:
+        return h_mm, y_c, cur_c
+    pad = padded_c - cur_c
+    h_pad = torch.zeros((padded_c, int(h_mm.shape[1])), device=h_mm.device, dtype=h_mm.dtype)
+    h_pad[:cur_c].copy_(h_mm)
+    y_pad = torch.full((padded_c,), -100, device=y_c.device, dtype=y_c.dtype)
+    y_pad[:cur_c].copy_(y_c)
+    return h_pad, y_pad, padded_c
+
+
 def _chunked_ce_fwd_impl(
     flat_h: torch.Tensor,
     weight: torch.Tensor,
@@ -1846,16 +1868,17 @@ def _chunked_ce_fwd_impl(
     mm_bf16: bool,
     need_h: bool,
     need_w: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Single-pass chunked linear CE computing loss + optional ``(grad_h, grad_w)`` with zero checkpointing."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass chunked linear CE computing loss + optional ``(grad_h, grad_w_raw, inv_denom)``."""
     n = int(flat_h.shape[0])
     need_grad = need_h or need_w
 
     if n == 0:
         zero = flat_h.new_zeros((), dtype=torch.float32)
+        one = flat_h.new_ones((), dtype=torch.float32)
         gh = torch.zeros_like(flat_h) if need_h else flat_h.new_empty(0)
         gw = torch.zeros_like(weight) if need_w else weight.new_empty(0)
-        return zero, gh, gw
+        return zero, gh, gw, one
 
     denom = (flat_y != -100).sum().clamp(min=1).to(torch.float32)
     inv_denom = 1.0 / denom
@@ -1865,7 +1888,8 @@ def _chunked_ce_fwd_impl(
     n_chunks = (n + chunk_size - 1) // chunk_size
     grad_h = torch.empty_like(flat_h) if need_h else None
     grad_w_acc, dw_buf = _alloc_dw_accum(weight, mm_dtype, n_chunks) if need_w else (None, None)
-    logits_buf = torch.empty((min(chunk_size, n), int(weight.shape[0])), device=flat_h.device, dtype=mm_dtype)
+    max_chunk = min(chunk_size, ((n + 15) // 16) * 16) if (flat_h.device.type == "cuda" and chunk_size >= 16) else min(chunk_size, n)
+    logits_buf = torch.empty((max_chunk, int(weight.shape[0])), device=flat_h.device, dtype=mm_dtype)
     ce_total = flat_h.new_zeros((), dtype=torch.float32)
 
     with torch.no_grad():
@@ -1874,11 +1898,12 @@ def _chunked_ce_fwd_impl(
             cur_c = end - start
             h_mm = flat_h.detach()[start:end].to(mm_dtype)
             y_c = flat_y[start:end]
-            logits_raw = logits_buf[:cur_c]
-            torch.mm(h_mm, w_mm_t, out=logits_raw)
+            h_run, y_run, run_c = _pad_ce_tail_chunk(h_mm, y_c, chunk_size)
+            logits_raw = logits_buf[:run_c]
+            torch.mm(h_run, w_mm_t, out=logits_raw)
             ce_c, _, dlogits = _ce_chunk_eval_and_grad(
                 logits_raw,
-                y_c,
+                y_run,
                 softcap=softcap,
                 scale_ce=1.0,
                 scale_z=0.0,
@@ -1888,27 +1913,23 @@ def _chunked_ce_fwd_impl(
             ce_total = ce_total + ce_c
             if dlogits is not None:
                 if grad_h is not None:
-                    if grad_h.dtype == mm_dtype:
+                    if run_c == cur_c and grad_h.dtype == mm_dtype:
                         torch.mm(dlogits, w_mm, out=grad_h[start:end])
                     else:
-                        grad_h[start:end] = torch.matmul(dlogits, w_mm).to(flat_h.dtype)
+                        dh_chunk = torch.mm(dlogits, w_mm)
+                        grad_h[start:end].copy_(dh_chunk[:cur_c])
                 if grad_w_acc is not None:
-                    _accum_dw_chunk(grad_w_acc, dw_buf, dlogits, h_mm)
+                    _accum_dw_chunk(grad_w_acc, dw_buf, dlogits, h_run)
 
         if grad_h is not None:
             grad_h.mul_(inv_denom.to(grad_h.dtype))
-        if grad_w_acc is not None:
-            if grad_w_acc.dtype != weight.dtype and weight.dtype == torch.float32:
-                gw_out = grad_w_acc.to(weight.dtype).mul_(inv_denom)
-            else:
-                grad_w_acc.mul_(inv_denom.to(grad_w_acc.dtype))
-                gw_out = grad_w_acc.to(weight.dtype)
-        else:
-            gw_out = weight.new_empty(0)
+        # Defer grad_w_acc FP32 cast and inv_denom * grad_ce scaling to backward: saves 134 MiB saved-tensor
+        # VRAM (keeps BF16 accumulator) and avoids two full [V, D] FP32 sweeps per microstep.
+        gw_out = grad_w_acc if grad_w_acc is not None else weight.new_empty(0)
 
     ce_loss = ce_total * inv_denom
     gh_out = grad_h if grad_h is not None else flat_h.new_empty(0)
-    return ce_loss, gh_out, gw_out
+    return ce_loss, gh_out, gw_out, inv_denom
 
 
 def _chunked_ce_zloss_fwd_impl(
@@ -2019,7 +2040,7 @@ if _HAS_CUSTOM_OP:
             mutates_args=(),
             schema=(
                 "(Tensor flat_h, Tensor weight, Tensor flat_y, int chunk_size, float softcap, "
-                "bool use_hip_kernel, bool mm_bf16, bool need_h, bool need_w) -> (Tensor, Tensor, Tensor)"
+                "bool use_hip_kernel, bool mm_bf16, bool need_h, bool need_w) -> (Tensor, Tensor, Tensor, Tensor)"
             ),
         )
         def _chunked_linear_ce_fwd_op(
@@ -2032,7 +2053,7 @@ if _HAS_CUSTOM_OP:
             mm_bf16: bool,
             need_h: bool,
             need_w: bool,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             return _chunked_ce_fwd_impl(
                 flat_h, weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16, need_h, need_w
             )
@@ -2048,24 +2069,41 @@ if _HAS_CUSTOM_OP:
             mm_bf16: bool,
             need_h: bool,
             need_w: bool,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            n = int(flat_h.shape[0])
+            mm_dtype = torch.bfloat16 if mm_bf16 else torch.promote_types(flat_h.dtype, weight.dtype)
+            n_chunks = (n + chunk_size - 1) // chunk_size if n > 0 else 0
+            gw_dtype = (
+                mm_dtype
+                if (n > 0 and (mm_dtype == torch.float32 or weight.dtype == mm_dtype or n_chunks <= 8))
+                else weight.dtype
+            )
             return (
                 flat_h.new_empty((), dtype=torch.float32),
                 torch.empty_like(flat_h) if need_h else flat_h.new_empty(0),
-                torch.empty_like(weight) if need_w else weight.new_empty(0),
+                weight.new_empty(weight.shape, dtype=gw_dtype) if need_w else weight.new_empty(0),
+                flat_h.new_empty((), dtype=torch.float32),
             )
 
         def _chunked_linear_ce_setup_context(ctx, inputs, output):
-            _flat_h, _weight, _flat_y, _cs, _sc, _hip, _bf16, need_h, need_w = inputs
-            _ce_loss, grad_h, grad_w = output
-            ctx.save_for_backward(grad_h, grad_w)
+            _flat_h, weight, _flat_y, _cs, _sc, _hip, _bf16, need_h, need_w = inputs
+            _ce_loss, grad_h, grad_w, inv_denom = output
+            ctx.save_for_backward(grad_h, grad_w, inv_denom)
             ctx.has_gh = bool(need_h)
             ctx.has_gw = bool(need_w)
+            ctx.weight_dtype = weight.dtype
 
-        def _chunked_linear_ce_autograd_bwd(ctx, grad_ce, _dgh, _dgw):
-            gh, gw = ctx.saved_tensors
+        def _chunked_linear_ce_autograd_bwd(ctx, grad_ce, _dgh, _dgw, _dinv):
+            gh, gw, inv_denom = ctx.saved_tensors
             g_h = (gh * grad_ce.to(gh.dtype)) if (ctx.has_gh and ctx.needs_input_grad[0]) else None
-            g_w = (gw * grad_ce.to(gw.dtype)) if (ctx.has_gw and ctx.needs_input_grad[1]) else None
+            if ctx.has_gw and ctx.needs_input_grad[1]:
+                scale_w = grad_ce.float() * inv_denom
+                if gw.dtype == ctx.weight_dtype:
+                    g_w = gw * scale_w.to(gw.dtype)
+                else:
+                    g_w = gw.to(ctx.weight_dtype).mul_(scale_w.to(ctx.weight_dtype))
+            else:
+                g_w = None
             return g_h, g_w, None, None, None, None, None, None, None
 
         _chunked_linear_ce_fwd_op.register_autograd(
@@ -2253,7 +2291,7 @@ def chunked_linear_cross_entropy(
         )
         return ce_val, z_val
 
-    ce_val, _, _ = torch.ops.orrery.chunked_linear_ce_fwd(
+    ce_val, _, _, _ = torch.ops.orrery.chunked_linear_ce_fwd(
         flat_h, lm_head_weight, flat_y, chunk_size, softcap, use_hip_kernel, mm_bf16, need_h, need_w
     )
     return ce_val
