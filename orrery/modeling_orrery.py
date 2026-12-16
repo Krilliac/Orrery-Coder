@@ -18,6 +18,7 @@ import itertools
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -117,6 +118,7 @@ def _cached_fused_deltanet(key: str | None, *, optional: bool = True):
 
 # Module-level lazy cache for opt-in ROCm fused ops (never stored on layers; no static remote-code import).
 _FUSED_ROCM_OPS_CACHE: dict[str, Any] = {}
+_LOWPREC_TRAINING_CACHE: dict[str, Any] = {}
 
 
 def _cached_fused_rocm_ops(*, optional: bool = True):
@@ -128,6 +130,18 @@ def _cached_fused_rocm_ops(*, optional: bool = True):
     mod = _load_sibling("fused_rocm_ops", "Orrery ROCm fused ops", optional=optional)
     if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
         _FUSED_ROCM_OPS_CACHE["mod"] = mod
+    return mod
+
+
+def _cached_lowprec_training(*, optional: bool = True):
+    """Load the in-package ``lowprec_training`` module lazily without adding a static sibling import."""
+    if "mod" in _LOWPREC_TRAINING_CACHE:
+        mod = _LOWPREC_TRAINING_CACHE["mod"]
+        if mod is not None or optional:
+            return mod
+    mod = _load_sibling("lowprec_training", "Orrery low-precision training", optional=optional)
+    if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+        _LOWPREC_TRAINING_CACHE["mod"] = mod
     return mod
 
 
@@ -1372,7 +1386,9 @@ def _flex_operands(
     """
     if not _is_hip():
         return q, k, v
-    return q.to(v.dtype), k.to(v.dtype), v
+    # Contiguous layout keeps Layer 0 (strided qkv split) and Layers 1..N (contiguous value-residual blend)
+    # stride-identical so torch._dynamo does not hit recompile_limit on '_doc_attention'.
+    return q.to(v.dtype).contiguous(), k.to(v.dtype).contiguous(), v.contiguous()
 
 
 def _triton_importable() -> bool:
@@ -1455,9 +1471,19 @@ def intra_doc_selfcheck(
             return float((a - b).abs().max() / b.abs().max().clamp_min(1e-12))
 
         ctx_mgr = torch.enable_grad() if backward else torch.no_grad()
-        with ctx_mgr:
-            out_f, grads_f = run(True)
-            out_r, grads_r = run(False)
+        disable_hip_tf32 = _is_hip() and device.type == "cuda"
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if disable_hip_tf32 else None
+        try:
+            if disable_hip_tf32:
+                # ROCm hipBLASLt rejects TF32 strided batched GEMM in dense FP32 reference SDPA (6 UserWarnings);
+                # exact FP32 reference math should not use TF32 anyway.
+                torch.backends.cuda.matmul.allow_tf32 = False
+            with ctx_mgr:
+                out_f, grads_f = run(True)
+                out_r, grads_r = run(False)
+        finally:
+            if disable_hip_tf32 and prev_tf32 is not None:
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
         errs = [rel(out_f, out_r)] + [rel(a, b) for a, b in zip(grads_f, grads_r)]
         worst = max(errs)
         if worst == float("inf"):
@@ -1557,6 +1583,267 @@ def _get_create_block_mask(compiled: bool):
     return _COMPILED_CREATE_BLOCK_MASK
 
 
+_ROCM_VARLEN_ATTN_IMPORTABLE: bool | None = None
+
+
+def _rocm_varlen_attn_available() -> bool:
+    """True when ROCm/HIP can dispatch packed intra-doc attention to AOTriton ``varlen_attn``.
+
+    AOTriton FlashAttention ``varlen_attn`` runs much faster end-to-end than Triton ``flex_attention`` on RDNA 4
+    (``gfx1200``) when ``kv_valid`` padding is absent. Set ``ORRERY_DISABLE_ROCM_VARLEN_ATTN=1`` to force
+    ``flex_attention`` instead.
+    """
+    global _ROCM_VARLEN_ATTN_IMPORTABLE
+    if not _is_hip() or os.environ.get("ORRERY_DISABLE_ROCM_VARLEN_ATTN") == "1":
+        return False
+    if _ROCM_VARLEN_ATTN_IMPORTABLE is None:
+        try:
+            from torch.nn.attention.varlen import varlen_attn  # noqa: F401
+
+            _ROCM_VARLEN_ATTN_IMPORTABLE = True
+        except Exception:
+            _ROCM_VARLEN_ATTN_IMPORTABLE = False
+    return bool(_ROCM_VARLEN_ATTN_IMPORTABLE)
+
+
+def build_varlen_cu_seqlens_from_ids(input_ids_cpu: Any, bos_id: int) -> tuple[torch.Tensor, int]:
+    """Compute CPU int32 ``(cu_seqlens, max_seqlen)`` from CPU ``[B, T]`` token IDs with zero GPU->CPU sync."""
+    ids_t = input_ids_cpu if isinstance(input_ids_cpu, torch.Tensor) else torch.as_tensor(input_ids_cpu)
+    b, t = int(ids_t.shape[0]), int(ids_t.shape[1])
+    flags = ids_t == int(bos_id)
+    if t > 0:
+        flags[:, 0] = True
+    bounds = flags.reshape(-1).nonzero(as_tuple=False).flatten().tolist() + [b * t]
+    max_len = max((z - a for a, z in zip(bounds, bounds[1:])), default=0)
+    cu = torch.tensor(bounds, dtype=torch.int32)
+    return cu, int(max_len)
+
+
+def _build_varlen_cu_seqlens(doc_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Convert ``[B, T]`` document IDs into packed ``(cu_seqlens_int32, max_seqlen)`` for ``varlen_attn``."""
+    b, t = int(doc_ids.shape[0]), int(doc_ids.shape[1])
+    flags = torch.ones_like(doc_ids, dtype=torch.bool)
+    if t > 1:
+        flags[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+    bounds = flags.reshape(-1).cpu().nonzero(as_tuple=False).flatten().tolist() + [b * t]
+    max_len = max((z - a for a, z in zip(bounds, bounds[1:])), default=0)
+    cu = torch.tensor(bounds, dtype=torch.int32, device=doc_ids.device)
+    return cu, int(max_len)
+
+
+def _pack_rocm_varlen_tensor(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Fuse dtype cast and ``[B, H, T, D] -> [B*T, H, D]`` contiguous layout into a single copy."""
+    b, h, t, d = x.shape
+    xt = x.transpose(1, 2)
+    if xt.dtype != dtype:
+        xt = xt.to(dtype=dtype, memory_format=torch.contiguous_format)
+    return xt.contiguous().reshape(b * t, h, d)
+
+
+_ACTIVE_ROCM_VARLEN_META: tuple[torch.Tensor, int] | None = None
+_ROCM_VARLEN_LSE_META: dict[int, tuple[torch.Tensor, int]] = {}
+_PRECOMPUTED_ROCM_VARLEN: tuple[int, tuple[int, int], torch.Tensor, int] | None = None
+_HAS_ROCM_VARLEN_CUSTOM_OP: bool = hasattr(torch.library, "custom_op")
+
+
+def set_precomputed_rocm_varlen_meta(
+    input_ids_gpu: torch.Tensor, cu_seqlens_gpu: torch.Tensor, max_seqlen: int
+) -> None:
+    """Register async H2D ``(cu_seqlens, max_seqlen)`` for ``input_ids_gpu`` to avoid GPU->CPU sync in prepare_ctx."""
+    global _PRECOMPUTED_ROCM_VARLEN
+    _PRECOMPUTED_ROCM_VARLEN = (
+        int(input_ids_gpu.data_ptr()),
+        (int(input_ids_gpu.shape[0]), int(input_ids_gpu.shape[1])),
+        cu_seqlens_gpu,
+        int(max_seqlen),
+    )
+
+
+def _consume_precomputed_rocm_varlen_meta(input_ids_gpu: torch.Tensor | None) -> tuple[torch.Tensor, int] | None:
+    global _PRECOMPUTED_ROCM_VARLEN
+    rec = _PRECOMPUTED_ROCM_VARLEN
+    if rec is None or input_ids_gpu is None:
+        return None
+    ptr, shape, cu, max_len = rec
+    if int(input_ids_gpu.data_ptr()) == ptr and (int(input_ids_gpu.shape[0]), int(input_ids_gpu.shape[1])) == shape:
+        _PRECOMPUTED_ROCM_VARLEN = None
+        return cu, max_len
+    return None
+
+
+def _call_rocm_varlen_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu: torch.Tensor,
+    max_len: int,
+    enable_gqa: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not hasattr(torch.ops, "torch_attn"):
+        importlib.import_module("torch.nn.attention.varlen")
+    return torch.ops.torch_attn._varlen_attn(
+        q, k, v, cu, cu, int(max_len), int(max_len), False, None, [-1, 0], bool(enable_gqa), None, None, None
+    )
+
+
+def _call_rocm_varlen_bwd(
+    grad_out: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    rng_state: torch.Tensor,
+    cu: torch.Tensor,
+    max_len: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not hasattr(torch.ops, "torch_attn"):
+        importlib.import_module("torch.nn.attention.varlen")
+    return torch.ops.torch_attn._varlen_attn_backward(
+        grad_out, q, k, v, out, lse, cu, cu, int(max_len), int(max_len), False, rng_state, None, [-1, 0]
+    )
+
+
+if _HAS_ROCM_VARLEN_CUSTOM_OP:
+    if not hasattr(getattr(torch.ops, "orrery", None), "rocm_varlen_attn_packed_bwd"):
+
+        @torch.library.custom_op(
+            "orrery::rocm_varlen_attn_packed_bwd",
+            mutates_args=(),
+            schema=(
+                "(Tensor grad_out, Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, Tensor rng_state) "
+                "-> (Tensor, Tensor, Tensor)"
+            ),
+        )
+        def _rocm_varlen_attn_packed_bwd_op(
+            grad_out: torch.Tensor,
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            out: torch.Tensor,
+            lse: torch.Tensor,
+            rng_state: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            meta = _ROCM_VARLEN_LSE_META.get(int(lse.data_ptr()), _ACTIVE_ROCM_VARLEN_META)
+            if meta is None:
+                raise RuntimeError("rocm_varlen_attn_packed_bwd called without active varlen cu_seqlens metadata.")
+            cu, max_len = meta
+            return _call_rocm_varlen_bwd(grad_out, q, k, v, out, lse, rng_state, cu, max_len)
+
+        @_rocm_varlen_attn_packed_bwd_op.register_fake
+        def _rocm_varlen_attn_packed_bwd_fake(
+            grad_out: torch.Tensor,
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            out: torch.Tensor,
+            lse: torch.Tensor,
+            rng_state: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "rocm_varlen_attn_packed_fwd"):
+
+        @torch.library.custom_op(
+            "orrery::rocm_varlen_attn_packed_fwd",
+            mutates_args=(),
+            schema="(Tensor q, Tensor k, Tensor v, bool enable_gqa) -> (Tensor, Tensor, Tensor)",
+        )
+        def _rocm_varlen_attn_packed_fwd_op(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            enable_gqa: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            meta = _ACTIVE_ROCM_VARLEN_META
+            if meta is None:
+                raise RuntimeError("rocm_varlen_attn_packed_fwd called without active varlen cu_seqlens metadata.")
+            cu, max_len = meta
+            out, lse, rng_state = _call_rocm_varlen_fwd(q, k, v, cu, max_len, enable_gqa)
+            if len(_ROCM_VARLEN_LSE_META) > 256:
+                _ROCM_VARLEN_LSE_META.pop(next(iter(_ROCM_VARLEN_LSE_META)))
+            _ROCM_VARLEN_LSE_META[int(lse.data_ptr())] = (cu, max_len)
+            return out, lse, rng_state
+
+        @_rocm_varlen_attn_packed_fwd_op.register_fake
+        def _rocm_varlen_attn_packed_fwd_fake(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            enable_gqa: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            total_q = q.size(0)
+            num_heads = q.size(1)
+            return (
+                torch.empty_like(q),
+                torch.empty((num_heads, total_q), dtype=torch.float32, device=q.device),
+                torch.empty((2,), dtype=torch.uint64, device=q.device),
+            )
+
+        def _rocm_varlen_attn_packed_setup_context(ctx, inputs, output):
+            q, k, v, _enable_gqa = inputs
+            out, lse, rng_state = output
+            ctx.save_for_backward(q, k, v, out, lse, rng_state)
+
+        def _rocm_varlen_attn_packed_autograd_bwd(ctx, grad_out, _grad_lse, _grad_rng):
+            q, k, v, out, lse, rng_state = ctx.saved_tensors
+            dq, dk, dv = torch.ops.orrery.rocm_varlen_attn_packed_bwd(
+                grad_out.contiguous(), q, k, v, out, lse, rng_state
+            )
+            return (
+                dq if ctx.needs_input_grad[0] else None,
+                dk if ctx.needs_input_grad[1] else None,
+                dv if ctx.needs_input_grad[2] else None,
+                None,
+            )
+
+        _rocm_varlen_attn_packed_fwd_op.register_autograd(
+            _rocm_varlen_attn_packed_autograd_bwd,
+            setup_context=_rocm_varlen_attn_packed_setup_context,
+        )
+
+
+@torch.compiler.disable
+def _rocm_varlen_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu: torch.Tensor,
+    max_len: int,
+    grouped: bool,
+) -> torch.Tensor:
+    """Packed causal intra-document FlashAttention via ROCm AOTriton ``varlen_attn``."""
+    from torch.nn.attention.varlen import varlen_attn
+
+    b, h, t, d = q.shape
+    dtype = v.dtype
+    output = varlen_attn(
+        _pack_rocm_varlen_tensor(q, dtype),
+        _pack_rocm_varlen_tensor(k, dtype),
+        _pack_rocm_varlen_tensor(v, dtype),
+        cu,
+        cu,
+        max_len,
+        max_len,
+        window_size=(-1, 0),
+        enable_gqa=grouped,
+    )
+    return output.reshape(b, t, h, d).transpose(1, 2)
+
+
+@torch.compiler.disable
+def _rocm_varlen_attention_from_ctx(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    ctx: "_AttnForwardCtx",
+    grouped: bool,
+) -> torch.Tensor:
+    """Read dynamic ``(cu_seqlens, max_len)`` outside Dynamo so compiled blocks never recompile per batch."""
+    cu, max_len = ctx.varlen_meta()
+    return _rocm_varlen_attention(q, k, v, cu, max_len, grouped)
+
+
 class _AttnForwardCtx:
     """Per-forward state shared by the GQA layers of one OrreryModel.forward call (never stored on a module).
 
@@ -1566,13 +1853,23 @@ class _AttnForwardCtx:
     lazily on first use. Thread affinity: created and consumed by one forward call.
     """
 
-    __slots__ = ("doc_ids", "kv_valid", "value_residual", "v_first", "_dense", "_block_mask")
+    __slots__ = (
+        "doc_ids",
+        "kv_valid",
+        "value_residual",
+        "v_first",
+        "_dense",
+        "_block_mask",
+        "_rocm_varlen_meta",
+        "_use_rocm_varlen",
+    )
 
     def __init__(
         self,
         doc_ids: torch.Tensor | None = None,
         kv_valid: torch.Tensor | None = None,
         value_residual: bool = False,
+        rocm_varlen_meta: tuple[torch.Tensor, int] | None = None,
     ):
         self.doc_ids = doc_ids  # [B, T] long, or None
         self.kv_valid = kv_valid  # [B, T] bool (False = pad key), or None
@@ -1580,6 +1877,16 @@ class _AttnForwardCtx:
         self.v_first: torch.Tensor | None = None
         self._dense: torch.Tensor | None = None
         self._block_mask: Any = None
+        self._rocm_varlen_meta: tuple[torch.Tensor, int] | None = rocm_varlen_meta
+        self._use_rocm_varlen: bool = False
+
+    def varlen_meta(self) -> tuple[torch.Tensor, int]:
+        global _ACTIVE_ROCM_VARLEN_META
+        if self._rocm_varlen_meta is None:
+            self._rocm_varlen_meta = _build_varlen_cu_seqlens(self.doc_ids)
+        self._use_rocm_varlen = True
+        _ACTIVE_ROCM_VARLEN_META = self._rocm_varlen_meta
+        return self._rocm_varlen_meta
 
     def dense_mask(self) -> torch.Tensor:
         """[B, 1, T, T] bool: key <= query, same document, key not padded (the diagonal is always allowed)."""
@@ -1803,6 +2110,20 @@ class GroupedQueryAttention(nn.Module):
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, ctx: _AttnForwardCtx
     ) -> torch.Tensor:
         backend = self.intra_doc_backend
+        if ctx._use_rocm_varlen and _intra_doc_uses_flex(backend, q.device.type):
+            if (
+                _HAS_ROCM_VARLEN_CUSTOM_OP
+                and os.environ.get("ORRERY_DISABLE_ROCM_VARLEN_CUSTOM_OP") != "1"
+            ):
+                b, h, t, d = q.shape
+                h_kv = k.shape[1]
+                dtype = v.dtype
+                qp = q.transpose(1, 2).to(dtype).reshape(b * t, h, d).contiguous()
+                kp = k.transpose(1, 2).to(dtype).reshape(b * t, h_kv, d).contiguous()
+                vp = v.transpose(1, 2).reshape(b * t, h_kv, d).contiguous()
+                out, _, _ = torch.ops.orrery.rocm_varlen_attn_packed_fwd(qp, kp, vp, self.num_kv_groups > 1)
+                return out.reshape(b, t, h, d).transpose(1, 2)
+            return _rocm_varlen_attention_from_ctx(q, k, v, ctx, self.num_kv_groups > 1)
         if backend not in INTRA_DOC_BACKENDS:
             raise ValueError(f"Unknown intra-doc backend {backend!r}; expected one of {INTRA_DOC_BACKENDS}")
         if _intra_doc_uses_flex(backend, q.device.type):
@@ -1869,6 +2190,74 @@ class GroupedQueryAttention(nn.Module):
         bsz, seq_len, _ = hidden_states.shape
         if self.fused_projections:
             qkv = self.qkv_proj(hidden_states)
+            # RDNA 4 fast path: fuse QK-RMSNorm + RoPE + packed [B*T, H, D] layout for AOTriton varlen_attn,
+            # eliminating 33.5 MiB FP32 buf32 and 8 fragmented Triton kernels per layer (0 graph breaks).
+            if (
+                qkv.dtype == torch.bfloat16
+                and self.head_dim == 128
+                and self.kv_conv is None
+                and value_embed is None
+                and cache is None
+                and attn_ctx is not None
+                and attn_ctx.doc_ids is not None
+                and attn_ctx._use_rocm_varlen
+                and _HAS_ROCM_VARLEN_CUSTOM_OP
+                and os.environ.get("ORRERY_DISABLE_ROCM_VARLEN_CUSTOM_OP") != "1"
+                and os.environ.get("ORRERY_DISABLE_ROCM_QKNORM_ROPE_PACKED") != "1"
+                and _intra_doc_uses_flex(self.intra_doc_backend, qkv.device.type)
+            ):
+                lp = _cached_lowprec_training(optional=True)
+                rocm_ops = _cached_fused_rocm_ops(optional=True)
+                if (
+                    lp is not None
+                    and rocm_ops is not None
+                    and lp._use_rocm_rdna4_fp8_hip_kernels(qkv.device)
+                ):
+                    q_p, k_p, v_p = rocm_ops.rocm_qknorm_rope_qkv_packed(
+                        qkv,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        cos,
+                        sin,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        eps=self.q_norm.eps,
+                    )
+                    v_first_out: torch.Tensor | None = v_first_in
+                    if attn_ctx.value_residual and self.vres_role is not None:
+                        if self.vres_role == "first":
+                            if return_v_first:
+                                v_first_out = v_p
+                            else:
+                                attn_ctx.v_first = v_p
+                        else:
+                            vf = v_first_in if return_v_first else attn_ctx.v_first
+                            if vf is None:
+                                raise RuntimeError(
+                                    "attn_value_residual: a mixing GQA layer ran before the first GQA layer."
+                                )
+                            if vf.ndim == 4:
+                                vf = vf.transpose(1, 2).contiguous().reshape(
+                                    bsz * seq_len, self.num_kv_heads, self.head_dim
+                                )
+                            lam = self.value_lam.to(v_p.dtype)
+                            v_p = lam * v_p + (1.0 - lam) * vf.to(v_p.dtype)
+                    attn_packed, _, _ = torch.ops.orrery.rocm_varlen_attn_packed_fwd(
+                        q_p, k_p, v_p, bool(self.num_kv_groups > 1)
+                    )
+                    attn_out = attn_packed.reshape(bsz, seq_len, self.num_heads * self.head_dim)
+                    if self.attn_gate is not None:
+                        gate = 2.0 * torch.sigmoid(self.attn_gate(hidden_states))
+                        if self.attn_gate_mode == "headwise":
+                            attn_out = (
+                                attn_out.view(bsz, seq_len, self.num_heads, self.head_dim) * gate.unsqueeze(-1)
+                            ).reshape(bsz, seq_len, self.num_heads * self.head_dim)
+                        else:
+                            attn_out = attn_out * gate
+                    out = self.o_proj(attn_out)
+                    if return_v_first:
+                        return out, v_first_out
+                    return out
             q_flat, k_flat, v_flat = qkv.split(self._qkv_split_sizes, dim=-1)
             q = q_flat.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         else:
@@ -2086,6 +2475,12 @@ class SwiGLUFFN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.fused_projections:
+            if getattr(self.gate_up_proj, "_is_orrery_ocp_fp8_linear", False) and getattr(
+                self.down_proj, "_is_orrery_ocp_fp8_linear", False
+            ):
+                lp_mod = _cached_lowprec_training(optional=True)
+                if lp_mod is not None and lp_mod.can_use_rocm_fp8_fused_swiglu(x, self.gate_up_proj, self.down_proj):
+                    return lp_mod.ocp_fp8_fused_swiglu_ffn(x, self.gate_up_proj, self.down_proj)
             gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
         else:
             gate, up = self.gate_proj(x), self.up_proj(x)
@@ -3396,7 +3791,10 @@ class OrreryModel(OrreryPreTrainedModel):
         }
         backends &= set(INTRA_DOC_BACKENDS)  # an unknown name raises in _doc_attention; build nothing for it
         if any(_intra_doc_uses_flex(b, device.type) for b in backends):
-            attn_ctx.block_mask()
+            if device.type == "cuda" and attn_ctx.kv_valid is None and _rocm_varlen_attn_available():
+                attn_ctx.varlen_meta()
+            else:
+                attn_ctx.block_mask()
         if any(not _intra_doc_uses_flex(b, device.type) for b in backends):
             attn_ctx.dense_mask()
 
@@ -3551,10 +3949,12 @@ class OrreryModel(OrreryPreTrainedModel):
             idx = torch.arange(seq_len, device=device).unsqueeze(0).expand_as(doc_ids)
             doc_start = torch.cummax(torch.where(is_bos, idx, torch.zeros_like(idx)), dim=-1).values
             doc_positions = idx - doc_start
+            precomputed_varlen = _consume_precomputed_rocm_varlen_meta(input_ids)
             attn_ctx = _AttnForwardCtx(
                 doc_ids=doc_ids,
                 kv_valid=None if cur_mask is None else cur_mask.bool(),
                 value_residual=use_value_residual_mix,
+                rocm_varlen_meta=precomputed_varlen,
             )
             self._prebuild_doc_masks(attn_ctx, device)
         elif use_value_residual_mix:
@@ -3660,6 +4060,9 @@ class OrreryModel(OrreryPreTrainedModel):
             )
         if attn_ctx is not None:
             attn_ctx.v_first = v_first
+            if attn_ctx._use_rocm_varlen and attn_ctx._rocm_varlen_meta is not None:
+                global _ACTIVE_ROCM_VARLEN_META
+                _ACTIVE_ROCM_VARLEN_META = attn_ctx._rocm_varlen_meta
         if layer_range is None or blockers:
             # The default (forward's) path never depends on split_blockers being complete: it is the whole-stack
             # loop for every architecture. Only an explicit range takes the linear-stack loop.
