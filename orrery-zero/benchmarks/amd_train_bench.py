@@ -1,26 +1,28 @@
-"""Node1 AMD Radeon RX 9060 XT (gfx1200, ROCm 10.1) training benchmark, GPU lock, telemetry, and step micro-profiler.
+"""AMD Radeon RX 9060 XT (gfx1200, ROCm 10.1) training benchmark, GPU lock, telemetry, and step micro-profiler.
 
-Usage (on Node1 Linux):
-  # End-to-end train_lm benchmark (acquires /tmp/rx9060xt_bench.lock + wraps with node1-with-egpu-guard):
+Usage (on a Linux ROCm host):
+  # End-to-end train_lm benchmark (acquires /tmp/rx9060xt_bench.lock + wraps with node1-with-egpu-guard if present):
   python orrery-zero/benchmarks/amd_train_bench.py train \\
     --label base_main_b2 \\
-    --data-dir ~/orrery-node1-ubuntu-20261213/inputs/data \\
-    --tokenizer-dir ~/orrery-node1-ubuntu-20261213/inputs/tokenizer \\
-    --batch-size 2 --grad-accum 32 --steps 5 --out ~/ag-amd-perf/train-opt/runs
+    --data-dir <data_dir> \\
+    --tokenizer-dir <tokenizer_dir> \\
+    --batch-size 2 --grad-accum 32 --steps 5 --out <out_dir>
 
   # Detailed HIP-event + torch.profiler step breakdown:
   python orrery-zero/benchmarks/amd_train_bench.py microprof \\
-    --label prof_base_b2 --batch-size 2 --grad-accum 4 --out ~/ag-amd-perf/train-opt/runs
+    --label prof_base_b2 --batch-size 2 --grad-accum 4 --out <out_dir>
 """
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import site
 import statistics
 import subprocess
 import sys
@@ -33,9 +35,40 @@ STALE_LOCK_SECONDS = 1200.0
 EGPU_WRAP = "/usr/local/bin/node1-with-egpu-guard"
 EGPU_STATUS_CMD = ["sudo", "-n", "/usr/local/sbin/node1-egpu-guard", "status"]
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_DATA_DIR = Path.home() / "orrery-node1-ubuntu-20261213/inputs/data"
-DEFAULT_TOKENIZER_DIR = Path.home() / "orrery-node1-ubuntu-20261213/inputs/tokenizer"
-DEFAULT_ROCM_CORE = Path.home() / "orrery-node1-ubuntu-20261213/.venv/lib/python3.12/site-packages/_rocm_sdk_core"
+
+
+def _discover_rocm_core() -> Path | None:
+    """Locate ``_rocm_sdk_core`` dynamically from env, installed package spec, or active Python prefix."""
+    env_rocm = os.environ.get("ROCM_PATH")
+    if env_rocm:
+        p = Path(env_rocm)
+        if p.is_dir():
+            return p
+    spec = importlib.util.find_spec("_rocm_sdk_core")
+    if spec is not None:
+        if spec.submodule_search_locations:
+            for loc in spec.submodule_search_locations:
+                p = Path(loc)
+                if p.is_dir():
+                    return p
+        if spec.origin:
+            p = Path(spec.origin).resolve().parent
+            if p.is_dir():
+                return p
+    candidates: list[Path] = []
+    try:
+        for sp in site.getsitepackages():
+            candidates.append(Path(sp) / "_rocm_sdk_core")
+    except Exception:
+        pass
+    prefix_lib = Path(sys.prefix) / "lib"
+    if prefix_lib.is_dir():
+        for py_dir in sorted(prefix_lib.glob("python*"), reverse=True):
+            candidates.append(py_dir / "site-packages" / "_rocm_sdk_core")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
 
 
 def _pid_alive_posix(pid: int) -> bool:
@@ -257,12 +290,13 @@ def _rocm_env(repo_root: Path, alloc_conf: str) -> dict[str, str]:
         env.pop("PYTORCH_HIP_ALLOC_CONF", None)
         env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
         env.pop("PYTORCH_ALLOC_CONF", None)
-    if DEFAULT_ROCM_CORE.is_dir():
-        env.setdefault("ROCM_PATH", str(DEFAULT_ROCM_CORE))
-        bitcode = DEFAULT_ROCM_CORE / "lib/llvm/amdgcn/bitcode"
+    rocm_core = _discover_rocm_core()
+    if rocm_core is not None and rocm_core.is_dir():
+        env.setdefault("ROCM_PATH", str(rocm_core))
+        bitcode = rocm_core / "lib/llvm/amdgcn/bitcode"
         if bitcode.is_dir():
             env.setdefault("HIPCC_COMPILE_FLAGS_APPEND", f"--rocm-device-lib-path={bitcode}")
-    cache_root = Path.home() / "ag-amd-perf/train-opt/.cache"
+    cache_root = Path(os.environ.get("ORRERY_BENCH_CACHE_DIR") or (Path.home() / ".cache/orrery_amd_bench"))
     env.setdefault("TRITON_CACHE_DIR", str(cache_root / "triton"))
     env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(cache_root / "inductor"))
     venv_bin = Path(sys.executable).resolve().parent
@@ -413,6 +447,10 @@ def _run_with_egpu_retry(
 
 
 def cmd_train(args: argparse.Namespace) -> int:
+    if args.data_dir is None:
+        raise ValueError("Pass --data-dir or set ORRERY_DATA_DIR to the pretokenized shard directory.")
+    if args.tokenizer_dir is None:
+        raise ValueError("Pass --tokenizer-dir or set ORRERY_TOKENIZER_DIR to the tokenizer directory.")
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     run_out = out_dir / args.label
@@ -856,8 +894,10 @@ def main() -> int:
     p_tr = sub.add_parser("train")
     p_tr.add_argument("--label", required=True)
     p_tr.add_argument("--preset", default="zero-core-1b-gqa")
-    p_tr.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    p_tr.add_argument("--tokenizer-dir", type=Path, default=DEFAULT_TOKENIZER_DIR)
+    env_data_dir = os.environ.get("ORRERY_DATA_DIR")
+    env_tok_dir = os.environ.get("ORRERY_TOKENIZER_DIR")
+    p_tr.add_argument("--data-dir", type=Path, default=(Path(env_data_dir) if env_data_dir else None))
+    p_tr.add_argument("--tokenizer-dir", type=Path, default=(Path(env_tok_dir) if env_tok_dir else None))
     p_tr.add_argument("--lock-dir", type=Path, default=None)
     p_tr.add_argument("--out", type=Path, required=True)
     p_tr.add_argument("--seq-len", type=int, default=2048)
