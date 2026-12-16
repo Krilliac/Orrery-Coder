@@ -25,6 +25,7 @@ default FP32/BF16-autocast training path stays 0 ULP byte-identical when no Tier
 from __future__ import annotations
 
 import math
+import os
 from typing import Any
 
 import torch
@@ -391,6 +392,52 @@ class OcpFP8WeightScaleCache:
             self.cached_inv_sw = inv_sw
             self.cached_key = key
         return sw, inv_sw
+
+
+def is_rocm_rdna4_device(device: torch.device | str | None) -> bool:
+    """True when ``device`` is a ROCm/HIP RDNA 4 (``gfx12*``) GPU."""
+    if device is None or getattr(torch.version, "hip", None) is None:
+        return False
+    dev = torch.device(device) if isinstance(device, str) else device
+    if dev.type != "cuda":
+        return False
+    try:
+        props = torch.cuda.get_device_properties(dev)
+    except Exception:
+        return False
+    arch = str(getattr(props, "gcnArchName", "") or "").split(":", 1)[0].strip().lower()
+    return arch.startswith("gfx12")
+
+
+def resolve_ocp_fp8_recipe(
+    recipe: str,
+    device: torch.device | str | None,
+    *,
+    allow_rocm_rowwise: bool = False,
+) -> tuple[str, str | None]:
+    """Validate and resolve the OCP FP8 scaling recipe for ``device``.
+
+    On ROCm RDNA 4 (``gfx12*``), ``hipBLASLt`` lacks a compiled backward solution for ``rowwise``
+    ``torch._scaled_mm(..., use_fast_accum=False)`` and raises ``RuntimeError: could not find valid hipblaslt
+    solution``, while ``tensorwise`` runs natively at ~109-140 TFLOPS and saves activation VRAM. Unless
+    ``allow_rocm_rowwise=True`` or ``ORRERY_ALLOW_ROCM_ROWWISE_FP8=1`` is set, switch ``rowwise`` -> ``tensorwise``
+    and return a human-readable warning reason.
+    """
+    if recipe not in OCP_FP8_RECIPES:
+        raise ValueError(f"ocp_fp8_recipe must be one of {OCP_FP8_RECIPES}, got {recipe!r}")
+    if (
+        recipe == "rowwise"
+        and not allow_rocm_rowwise
+        and os.environ.get("ORRERY_ALLOW_ROCM_ROWWISE_FP8") != "1"
+        and is_rocm_rdna4_device(device)
+    ):
+        return (
+            "tensorwise",
+            "ROCm RDNA 4 (gfx12*) hipBLASLt lacks a compiled backward rowwise _scaled_mm kernel "
+            "(and tensorwise is faster + lower VRAM); switching --ocp-fp8-recipe rowwise -> tensorwise "
+            "(set ORRERY_ALLOW_ROCM_ROWWISE_FP8=1 to override).",
+        )
+    return recipe, None
 
 
 def _can_use_hardware_fp8(x: torch.Tensor, weight: torch.Tensor) -> bool:

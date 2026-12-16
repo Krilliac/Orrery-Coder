@@ -5044,11 +5044,18 @@ def _main_body(
         from orrery.lowprec_training import (
             bump_ocp_fp8_weight_generation,
             convert_to_ocp_fp8_linear,
+            is_rocm_rdna4_device,
             ocp_fp8_should_decay,
             ocp_fp8_should_decay_tokens,
             refresh_ocp_fp8_weight_scales,
+            resolve_ocp_fp8_recipe,
             set_ocp_fp8_enabled,
         )
+
+        resolved_recipe, recipe_note = resolve_ocp_fp8_recipe(lowprec_opts["ocp_fp8_recipe"], device)
+        if recipe_note is not None:
+            print(f"WARNING: {recipe_note}", flush=True)
+            lowprec_opts["ocp_fp8_recipe"] = resolved_recipe
 
         cache_w_scales = bool(getattr(args, "ocp_fp8_cache_weight_scales", False))
         ocp_fp8_converted = convert_to_ocp_fp8_linear(
@@ -5065,6 +5072,17 @@ def _main_body(
             f"decay_to_bf16_frac={lowprec_opts['fp8_decay_to_bf16_frac']})",
             flush=True,
         )
+        if (
+            ocp_fp8_currently_enabled
+            and not cache_w_scales
+            and int(args.grad_accum) >= 8
+            and is_rocm_rdna4_device(device)
+        ):
+            print(
+                f"TIP: On ROCm RDNA 4 with --grad-accum={args.grad_accum}, pass --ocp-fp8-cache-weight-scales "
+                "to avoid recomputing FP8 weight scales every microstep.",
+                flush=True,
+            )
         if (
             ocp_fp8_currently_enabled
             and lowprec_opts["fp8_decay_to_bf16_frac"] > 0.0
@@ -5134,6 +5152,13 @@ def _main_body(
 
     rocm_fused_info: dict[str, Any] | None = None
     if getattr(args, "rocm_fused_ops", False):
+        if ocp_fp8_currently_enabled and _compile_requested(args, device):
+            print(
+                "WARNING: combining --rocm-fused-ops with --ocp-fp8-linear and --compile can break Inductor "
+                "FP8 cast fusion (measured -5.4% throughput / +578 MiB VRAM on RX 9060 XT); benchmark without "
+                "--rocm-fused-ops.",
+                flush=True,
+            )
         from orrery.fused_rocm_ops import enable_rocm_fused_ops
 
         rocm_fused_info = enable_rocm_fused_ops(model)

@@ -1315,7 +1315,9 @@ def _flex_operands(
     """
     if not _is_hip():
         return q, k, v
-    return q.to(v.dtype), k.to(v.dtype), v
+    # Contiguous layout keeps Layer 0 (strided qkv split) and Layers 1..N (contiguous value-residual blend)
+    # stride-identical so torch._dynamo does not hit recompile_limit on '_doc_attention'.
+    return q.to(v.dtype).contiguous(), k.to(v.dtype).contiguous(), v.contiguous()
 
 
 def _triton_importable() -> bool:
