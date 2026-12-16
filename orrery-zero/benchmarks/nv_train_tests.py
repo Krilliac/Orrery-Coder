@@ -20,7 +20,9 @@ from orrery.lowprec_training import (
     OrreryFP8Linear,
     _TRITON_MXFP8_AVAILABLE,
     _is_blackwell_cuda,
+    bump_ocp_fp8_weight_generation,
     convert_to_ocp_fp8_linear,
+    invalidate_ocp_fp8_weight_scale_cache,
     ocp_fp8_linear,
     refresh_ocp_fp8_weight_scales,
     set_ocp_fp8_enabled,
@@ -231,14 +233,38 @@ def test_mxfp8_linear_compile_cache_and_invalidation() -> None:
     assert rel_dx < 0.05
     assert rel_dw < 0.05
 
-    # Weight mutation + refresh updates cache cleanly (not stale)
+    # Eager auto-refresh: in-place weight mutation WITHOUT manual refresh_ocp_fp8_weight_scales() must not be stale
+    y_c_before = mod_cached(x1.detach())
     with torch.no_grad():
         mod_cached.weight.mul_(2.0)
         mod_uncached.weight.mul_(2.0)
-    refresh_ocp_fp8_weight_scales(mod_cached, force=True)
     y_u2 = mod_uncached(x1.detach())
     y_c2 = mod_cached(x1.detach())
     assert torch.equal(y_u2, y_c2)
+    ratio = (y_c2.float().norm() / y_c_before.float().norm()).item()
+    assert abs(ratio - 2.0) < 1e-2, f"stale eager cache ratio={ratio}"
+
+    # Eager invalidation via bump_ocp_fp8_weight_generation / invalidate_ocp_fp8_weight_scale_cache
+    # after .data mutation (which does not bump Tensor._version) must also auto-refresh on eager forward
+    with torch.no_grad():
+        mod_cached.weight.data.mul_(0.5)
+        mod_uncached.weight.data.mul_(0.5)
+    bump_ocp_fp8_weight_generation(mod_cached)
+    y_u3 = mod_uncached(x1.detach())
+    y_c3 = mod_cached(x1.detach())
+    assert torch.equal(y_u3, y_c3)
+    ratio2 = (y_c3.float().norm() / y_c2.float().norm()).item()
+    assert abs(ratio2 - 0.5) < 1e-2, f"stale eager cache after bump ratio={ratio2}"
+
+    with torch.no_grad():
+        mod_cached.weight.data.mul_(2.0)
+        mod_uncached.weight.data.mul_(2.0)
+    invalidate_ocp_fp8_weight_scale_cache(mod_cached)
+    assert torch.equal(mod_uncached(x1.detach()), mod_cached(x1.detach()))
+
+    # Compiled forward after explicit refresh must also stay bit-exact with uncached
+    refresh_ocp_fp8_weight_scales(mod_cached, force=True)
+    assert torch.equal(mod_uncached(x1.detach()), compiled_cached(x1.detach()))
 
     # Disabling FP8 clears cached weight buffers; re-enabling restores them
     set_ocp_fp8_enabled(mod_cached, False)
@@ -247,6 +273,7 @@ def test_mxfp8_linear_compile_cache_and_invalidation() -> None:
     set_ocp_fp8_enabled(mod_cached, True)
     assert mod_cached._buffers.get("_fp8_wq_row_buf") is not None
     assert mod_cached._buffers.get("_fp8_wq_col_buf") is not None
+    assert "cache_fp8_weights=True" in repr(mod_cached)
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="Requires NVIDIA CUDA")

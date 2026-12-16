@@ -1189,6 +1189,8 @@ class OrreryFP8Linear(nn.Linear):
         if self._fp8_recipe == "mxfp8":
             wq_r = ws_r = wq_c = ws_c = None
             if self.cache_fp8_weights:
+                if not torch.compiler.is_compiling():
+                    self.refresh_fp8_weight_cache()
                 wq_r = self._buffers.get("_fp8_wq_row_buf")
                 ws_r = self._buffers.get("_fp8_ws_row_buf")
                 wq_c = self._buffers.get("_fp8_wq_col_buf")
@@ -1224,7 +1226,8 @@ class OrreryFP8Linear(nn.Linear):
     def extra_repr(self) -> str:
         return (
             f"{super().extra_repr()}, ocp_fp8_recipe={self.fp8_recipe!r}, "
-            f"fp8_enabled={self.fp8_enabled}, cache_weight_scales={self.cache_weight_scales}"
+            f"fp8_enabled={self.fp8_enabled}, cache_weight_scales={self.cache_weight_scales}, "
+            f"cache_fp8_weights={self.cache_fp8_weights}"
         )
 
 
