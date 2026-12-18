@@ -27,6 +27,9 @@ TRAIN_FAMILIES = ("stock", "deadline", "labels", "paging", "shipping", "active",
 DEV_FAMILIES = ("fallback", "delimiter", "rename", "exclude", "unknown_format")
 
 
+REFERENCE_TOOL_TIMEOUT_SECONDS = 60.0
+
+
 def canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -337,7 +340,11 @@ def execute_scenario(scenario: Scenario, root: Path, system: str):
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8", newline="\n")
-    tools = WorkspaceTools(root, allowed_files=files, test_runner=lambda path: run_cases(path, scenario))
+    # The trusted reference generator runs fixed, known-good actions; a timeout here is never a property of the
+    # action, only of a slow host (a cold Windows PowerShell start on a busy CI runner exceeded the 10 s default).
+    # Give it the workspace's maximum so a slow start cannot fail the generator; model-facing runs keep the default.
+    tools = WorkspaceTools(root, allowed_files=files, test_runner=lambda path: run_cases(path, scenario),
+                           timeout_seconds=REFERENCE_TOOL_TIMEOUT_SECONDS)
     fixture_hash = digest(files)
     location = ("Find the relevant source file under src/." if scenario.number % 4 == 0
                 else f"Relevant source file: {scenario.path}.")
