@@ -5379,6 +5379,10 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             **cache_kwarg,
         )
         out.ce_loss = ce_loss
+        # The normed final hidden state the LM head read (a reference, no copy): lets an evaluation derive per-token
+        # losses from the same forward without a second trunk pass. Only set without grad, so a training step does not
+        # keep it alive past its own forward (it is not otherwise saved for backward).
+        out.final_hidden = None if torch.is_grad_enabled() else h
         out.z_loss = z_loss_val
         out.aux_loss = aux_loss
         out.mtp_loss = mtp_loss
