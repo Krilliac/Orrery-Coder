@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import gc
 import hashlib
 import importlib.metadata
 import inspect
@@ -1112,6 +1113,7 @@ RESUME_FREE_POLICY_KEYS = (
     # Evaluation-only settings: neither touches a training step, so a resume may change them.
     "skip_init_eval",
     "eval_batch_size",
+    "val_split_blob",
 )
 # Process exit code of a run stopped by --toks-collapse-exit (distinct from 1, an error, and 0, a finished run).
 TOKS_COLLAPSE_EXIT_CODE = 87
@@ -1779,6 +1781,130 @@ def _batch_trace(
     return {"sha256": digest.hexdigest(), "batches": records}
 
 
+_BLOB_TRAIL = 8  # a token is in a blob only if an opener sits within this many tokens up to and including it...
+_BLOB_BEFORE = 31  # ...and at least _BLOB_MIN_OPENERS openers sit in the window [i - 31, i + 32]
+_BLOB_AFTER = 33
+_BLOB_MIN_OPENERS = 8
+_BLOB_CE_CHUNK_TOKENS = 4096  # tokens per fp32 cross-entropy chunk (4096 x 32k vocab x 4 B = 0.5 GB)
+
+
+def build_blob_opener_table_with_reason(
+    tokenizer: Any, vocab_size: int | None = None
+) -> tuple[torch.Tensor | None, str | None]:
+    """``(bool[vocab], None)``, true where the token's decoded text starts with a ``\\x`` escape; else ``(None, reason)``.
+
+    Never raises (the split is a report, not a reason to stop training). Padded with False up to ``vocab_size``.
+    """
+    try:
+        size = max(len(tokenizer), max(tokenizer.get_vocab().values()) + 1)
+        table = torch.zeros(max(size, int(vocab_size or 0)), dtype=torch.bool)
+        for i in range(size):
+            if tokenizer.decode([i]).startswith("\\x"):
+                table[i] = True
+        return table, None
+    except Exception as exc:  # noqa: BLE001 - any failure means "no split", never "no training"
+        print(f"val blob split disabled: opener table unavailable ({type(exc).__name__}: {exc})", flush=True)
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def blob_token_mask(x: torch.Tensor, is_opener: torch.Tensor) -> torch.Tensor:
+    """Bool mask ``[rows, L]``: token ``i`` is in a hex-escape blob ("rule B").
+
+    ``trail8``: an opener among tokens ``i-7..i``; ``dense``: at least 8 openers among tokens ``i-31..i+32``. Windows are
+    clipped at the row edges (a row never sees its neighbours). ``is_opener`` is ``bool[vocab]`` on ``x``'s device.
+    Ids outside ``[0, vocab)`` (such as the -100 ignore label) are never openers.
+    """
+    rows, length = x.shape
+    opener = is_opener[x.clamp(0, is_opener.numel() - 1)] & (x >= 0) & (x < is_opener.numel())
+    c = torch.zeros(rows, length + 1, dtype=torch.int32, device=x.device)
+    c[:, 1:] = torch.cumsum(opener.to(torch.int32), dim=1)
+    idx = torch.arange(length, device=x.device)
+    trail = c[:, 1:] - c[:, (idx - (_BLOB_TRAIL - 1)).clamp(min=0)] > 0
+    dense = c[:, (idx + _BLOB_AFTER).clamp(max=length)] - c[:, (idx - _BLOB_BEFORE).clamp(min=0)] >= _BLOB_MIN_OPENERS
+    return trail & dense
+
+
+def blob_nll_sums(
+    hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    x: torch.Tensor,
+    blob: torch.Tensor,
+    *,
+    softcap: float = 0.0,
+    fp32_softcap: bool = True,
+    chunk_tokens: int = _BLOB_CE_CHUNK_TOKENS,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """fp32 per-token NLL of ``x[:, 1:]`` from the normed final hidden state, summed over code and blob targets.
+
+    ``hidden`` is ``[rows, L, D]`` (position ``i`` predicts ``x[:, i + 1]``). Chunked over flattened tokens, so at most
+    ``chunk_tokens x vocab`` logits exist at once, never ``[rows, L, vocab]``. ``fp32_softcap=True`` upcasts the logits
+    before the softcap, as the chunked-CE ``val_loss`` path does; False applies it in the head's dtype, as the
+    non-chunked path does. Returns device scalars ``(nll_code, nll_blob, n_code, n_blob)`` without a host sync.
+    ``blob`` is aligned with ``x``; targets equal to -100 are excluded from both subsets.
+    """
+    dim = hidden.size(-1)
+    flat_h = hidden[:, :-1].reshape(-1, dim)
+    flat_y = x[:, 1:].reshape(-1)
+    flat_b = blob[:, 1:].reshape(-1)
+    nll_code = torch.zeros((), dtype=torch.float32, device=x.device)
+    nll_blob = nll_code.clone()
+    n_code = torch.zeros((), dtype=torch.int64, device=x.device)
+    n_blob = n_code.clone()
+    step = max(1, int(chunk_tokens))
+    for start in range(0, flat_h.size(0), step):
+        end = min(start + step, flat_h.size(0))
+        logits = torch.nn.functional.linear(flat_h[start:end], lm_head_weight)
+        if fp32_softcap:
+            logits = logits.float()
+        if softcap > 0.0:
+            logits = softcap * torch.tanh(logits / softcap)
+        tgt = flat_y[start:end]
+        per_tok = torch.nn.functional.cross_entropy(logits.float(), tgt, ignore_index=-100, reduction="none")
+        valid = tgt != -100
+        bm = flat_b[start:end] & valid
+        cm = valid & ~bm
+        zero = torch.zeros_like(per_tok)
+        nll_blob = nll_blob + torch.where(bm, per_tok, zero).sum()
+        nll_code = nll_code + torch.where(cm, per_tok, zero).sum()
+        n_blob = n_blob + bm.sum()
+        n_code = n_code + cm.sum()
+    return nll_code, nll_blob, n_code, n_blob
+
+
+class ValBlobSplit:
+    """State of the code/blob validation split across evaluations: the opener table and why it went off.
+
+    Thread affinity: one training thread. ``opener`` is ``bool[vocab]`` (moved to a device once per device, cached).
+    ``unavailable`` is None while the split runs; after an out-of-memory in the split, or a model that cannot supply
+    its final hidden state, it holds the reason and every later evaluation skips the split.
+    """
+
+    def __init__(self, opener: torch.Tensor) -> None:
+        self.opener = opener
+        self.unavailable: str | None = None
+        self._on: dict[torch.device, torch.Tensor] = {}
+
+    def on(self, device: torch.device) -> torch.Tensor:
+        table = self._on.get(device)
+        if table is None:
+            table = self.opener if self.opener.device == device else self.opener.to(device)
+            self._on[device] = table
+        return table
+
+
+def _blob_split_fields(nll_code: float, nll_blob: float, n_code: float, n_blob: float) -> dict[str, Any]:
+    """The reported split keys from summed NLLs and token counts; an empty subset reports ``None`` for its loss."""
+    n_code, n_blob = int(n_code), int(n_blob)
+    total = n_code + n_blob
+    return {
+        "val_loss_code": round(nll_code / n_code, 4) if n_code else None,
+        "val_loss_blob": round(nll_blob / n_blob, 4) if n_blob else None,
+        "val_tokens_code": n_code,
+        "val_tokens_blob": n_blob,
+        "val_blob_frac": round(n_blob / total, 4) if total else None,
+    }
+
+
 @torch.no_grad()
 def evaluate_val(
     model: OrreryForCausalLM,
@@ -1788,6 +1914,7 @@ def evaluate_val(
     with_raw: bool = False,
     byte_table: torch.Tensor | None = None,
     batch_trace: dict[str, Any] | None = None,
+    blob_opener: torch.Tensor | ValBlobSplit | None = None,
 ) -> dict[str, Any]:
     """Evaluate pure next-token cross-entropy (`out.ce_loss`, fallback `out.loss`) with zero aux/MTP pollution.
 
@@ -1803,6 +1930,15 @@ def evaluate_val(
     ``val_batches`` are packed rows (several documents each). A model configured with ``intra_doc_mask`` trains with
     per-document attention, so it is scored the same way (``packed_doc_mask=True`` into the forward); otherwise val
     would run outside the training regime (O07-10). The result carries ``val_packed_doc_mask`` (bool) for the receipt.
+
+    ``blob_opener`` (a ``bool[vocab]`` table from ``build_blob_opener_table_with_reason``, or a ``ValBlobSplit``
+    that remembers across calls whether the split was switched off) adds the code/blob split of the same targets:
+    ``val_loss_code`` / ``val_loss_blob`` (mean fp32 NLL, None for an empty subset), ``val_tokens_code`` /
+    ``val_tokens_blob`` and ``val_blob_frac``. ``val_loss`` itself is computed exactly as without it. The per-token
+    NLL is computed from the normed final hidden state of the SAME forward (``out.final_hidden``), token-chunked, with
+    the softcap placed as the model's own CE path places it: no second forward and no ``[B, L, vocab]`` logits. On an
+    out-of-memory in the split it is switched off for the rest of the run (``ValBlobSplit.unavailable``) and the
+    result carries ``val_split_blob_unavailable``. Without ``blob_opener`` nothing changes and nothing extra runs.
     """
     was_training = model.training
     model.eval()
@@ -1818,6 +1954,19 @@ def evaluate_val(
     saved_mtp = None
     mtp_disabled = False
     use_cpu_bf16 = device.type == "cpu" and any(p.dtype == torch.bfloat16 for p in raw_model.parameters())
+    split_state = ValBlobSplit(blob_opener) if isinstance(blob_opener, torch.Tensor) else blob_opener
+    if split_state is not None and split_state.unavailable is None and getattr(raw_model, "delta_head", None) is not None:
+        split_state.unavailable = "the model has a delta/span head, whose logits are not the plain LM-head logits"
+    split_sums: list[torch.Tensor] | None = None
+    split_opener: torch.Tensor | None = None
+    split_softcap = float(getattr(getattr(raw_model, "config", None), "logit_softcap", 0.0))
+    split_fp32_softcap = bool(getattr(getattr(raw_model, "config", None), "use_chunked_ce", False))
+    if split_state is not None and split_state.unavailable is None:
+        split_opener = split_state.on(device)
+        split_sums = [
+            torch.zeros((), dtype=torch.float32, device=device), torch.zeros((), dtype=torch.float32, device=device),
+            torch.zeros((), dtype=torch.int64, device=device), torch.zeros((), dtype=torch.int64, device=device),
+        ]
     try:
         for x in val_batches:
             # Next-token targets: every position but the first of each row. The model's CE is the mean over
@@ -1841,6 +1990,31 @@ def evaluate_val(
                         out = model(input_ids=xb, labels=xb, **doc_kw)
                 else:
                     out = model(input_ids=xb, labels=xb, **doc_kw)
+                if split_sums is not None and scored > 0:
+                    split_h = getattr(out, "final_hidden", None)
+                    if split_h is None or tuple(split_h.shape[:2]) != tuple(xb.shape):
+                        split_state.unavailable = "the forward did not return its final hidden state"
+                        split_sums = None
+                    else:
+                        try:
+                            parts = blob_nll_sums(
+                                split_h, raw_model.lm_head.weight, xb, blob_token_mask(xb, split_opener),
+                                softcap=split_softcap, fp32_softcap=split_fp32_softcap,
+                            )
+                            for acc, part in zip(split_sums, parts, strict=True):
+                                acc += part
+                        except torch.OutOfMemoryError as exc:
+                            split_state.unavailable = f"out of memory in the blob split ({str(exc).splitlines()[0]})"
+                            split_sums = None
+                            parts = None
+                        del split_h
+                        if split_sums is None:
+                            # Outside the except block, so the traceback's frames (and their logits chunks) are gone
+                            # before the cache is emptied.
+                            gc.collect()
+                            if device.type == "cuda":
+                                torch.cuda.empty_cache()
+                            print(f"WARNING: val blob split switched off for the rest of the run: {split_state.unavailable}", flush=True)
             ce = getattr(out, "ce_loss", None)
             loss_t = ce if ce is not None else out.loss
             # Weight by tokens so a smaller last batch (fixed token slice) does not skew the mean.
@@ -1873,12 +2047,18 @@ def evaluate_val(
         n_bytes = int(bytes_t.item())
         result["val_bpb"] = _bits_per_byte(mean_loss * val_tokens, n_bytes)
         result["val_bytes"] = n_bytes
+    if split_sums is not None:
+        result.update(_blob_split_fields(*(float(s.item()) for s in split_sums)))
+    elif split_state is not None and split_state.unavailable is not None:
+        result["val_split_blob_unavailable"] = split_state.unavailable
     if batch_trace is not None:
         batch_trace.update(_batch_trace(val_batches, trace_nll, trace_bytes))
     if with_raw:
         result["_raw_val_loss"] = mean_loss
         if bytes_t is not None:
             result["_raw_val_nll"] = mean_loss * val_tokens
+        if split_sums is not None:
+            result["_raw_val_split"] = tuple(float(s.item()) for s in split_sums)
     return result
 
 
@@ -1939,6 +2119,7 @@ def evaluate_val_families(
     byte_table: torch.Tensor | None = None,
     *,
     batch_trace: dict[str, Any] | None = None,
+    blob_opener: torch.Tensor | ValBlobSplit | None = None,
 ) -> dict[str, Any]:
     """Validation over several families: the headline ``val_loss`` is the weight-averaged family loss.
 
@@ -1951,7 +2132,7 @@ def evaluate_val_families(
     """
     per_family = {
         name: evaluate_val(
-            model, batches, device, with_raw=True, byte_table=byte_table,
+            model, batches, device, with_raw=True, byte_table=byte_table, blob_opener=blob_opener,
             batch_trace=batch_trace.setdefault(name, {}) if batch_trace is not None else None,
         )
         for name, _w, batches in groups
@@ -1966,6 +2147,13 @@ def evaluate_val_families(
         "val_packed_doc_mask": all(r["val_packed_doc_mask"] for r in per_family.values()),
         "family_val_loss": {n: {"val_loss": r["val_loss"], "val_ppl": r["val_ppl"], "val_tokens": r["val_tokens"]} for n, r in per_family.items()},
     }
+    if blob_opener is not None and all("_raw_val_split" in r for r in per_family.values()):
+        # Token-pooled over families (the code/blob subsets are token sets, not mix-weighted losses).
+        result.update(_blob_split_fields(*(math.fsum(r["_raw_val_split"][k] for r in per_family.values()) for k in range(4))))
+    elif blob_opener is not None:
+        reasons = [r["val_split_blob_unavailable"] for r in per_family.values() if "val_split_blob_unavailable" in r]
+        if reasons:
+            result["val_split_blob_unavailable"] = reasons[0]
     if byte_table is not None:
         total_bytes = sum(r["val_bytes"] for r in per_family.values())
         result["val_bpb"] = _bits_per_byte(math.fsum(r["_raw_val_nll"] for r in per_family.values()), total_bytes)
@@ -3263,6 +3451,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--val-batch-trace", action="store_true",
         help="Include ordered batch NLL sums, shapes, byte counts and a token digest in periodic eval events. "
         "No extra forwards. Off by default.",
+    )
+    parser.add_argument(
+        "--val-split-blob", action=argparse.BooleanOptionalAction, default=True,
+        help="Report val_loss_code / val_loss_blob (mean NLL over targets outside / inside hex-escape blobs), "
+        "val_tokens_code / val_tokens_blob and val_blob_frac next to val_loss, which is unchanged. Reuses the "
+        "validation forward's final hidden state (no extra forward); the per-token CE runs in token chunks and the "
+        "split switches itself off on out-of-memory. --no-val-split-blob turns it off.",
     )
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument(
@@ -5366,12 +5561,23 @@ def _main_body(
         tokenizer, int(cfg.vocab_size) if getattr(cfg, "vocab_size", None) else None
     )
 
+    val_blob_split: ValBlobSplit | None = None
+    _blob_reason: str | None = None
+    if getattr(args, "val_split_blob", True):
+        _opener, _blob_reason = build_blob_opener_table_with_reason(
+            tokenizer, int(cfg.vocab_size) if getattr(cfg, "vocab_size", None) else None
+        )
+        if _opener is not None:
+            val_blob_split = ValBlobSplit(_opener.to(device))  # on the evaluation device once, not per batch
+
     def _evaluate(
         m: OrreryForCausalLM, vb: list[torch.Tensor], dev: torch.device, *, batch_trace: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if val_groups:
-            return evaluate_val_families(m, val_groups, dev, byte_table=val_byte_table, batch_trace=batch_trace)
-        return evaluate_val(m, vb, dev, byte_table=val_byte_table, batch_trace=batch_trace)
+            return evaluate_val_families(
+                m, val_groups, dev, byte_table=val_byte_table, batch_trace=batch_trace, blob_opener=val_blob_split
+            )
+        return evaluate_val(m, vb, dev, byte_table=val_byte_table, batch_trace=batch_trace, blob_opener=val_blob_split)
     if _uses_shards(args):
         assert manifest_info is not None and manifest_path is not None
         if args.randomize_data_order and args.doc_shuffle:
@@ -5601,6 +5807,7 @@ def _main_body(
         "batch_size": args.batch_size,
         "eval_batch_size": args.eval_batch_size,
         "skip_init_eval": bool(args.skip_init_eval),
+        "val_split_blob": bool(getattr(args, "val_split_blob", True)),
         "grad_accum": args.grad_accum,
         "seq_warmup_frac": args.seq_warmup_frac,
         "grad_clip": args.grad_clip,
@@ -7930,6 +8137,8 @@ def _main_body(
             "peak_vram_allocated_mb": peak_alloc_mb,
             "peak_vram_reserved_mb": peak_res_mb,
             "val_bpb_unavailable": val_bpb_unavailable,
+            "val_split_blob": bool(getattr(args, "val_split_blob", True)),
+            "val_split_blob_unavailable": (val_blob_split.unavailable if val_blob_split is not None else _blob_reason),
             "optimizer_state_mb": round(optimizer.optimizer_state_bytes() / (1024 ** 2), 2),
             "gpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes(device.type) / (1024 ** 2), 2) if device.type != "cpu" else 0.0,
             "cpu_optimizer_state_mb": round(optimizer.optimizer_state_bytes("cpu") / (1024 ** 2), 2),
@@ -7957,6 +8166,8 @@ def _main_body(
             "engram_step_ms": engram_telemetry.get("engram_step_ms"),
             "core_step_ms": engram_telemetry.get("core_step_ms"),
             "val_bpb_unavailable": val_bpb_unavailable,
+            "val_split_blob": bool(getattr(args, "val_split_blob", True)),
+            "val_split_blob_unavailable": (val_blob_split.unavailable if val_blob_split is not None else _blob_reason),
             **_fit_receipt(args, ns_cap["bytes"]),
         }
         if is_main_process:
