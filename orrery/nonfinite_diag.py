@@ -49,12 +49,25 @@ class MicroLossTracker:
         self.batches = []
         self.losses = None
 
-    def record(self, micro_idx: int, loss: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> None:
-        """Store the unscaled loss of micro-batch ``micro_idx`` (a device write, no host sync) and its inputs."""
-        self._buf[micro_idx] = loss.detach().float().reshape(())
+    def record(
+        self, micro_idx: int, loss: torch.Tensor, x: torch.Tensor, y: torch.Tensor, ce: torch.Tensor | None = None
+    ) -> None:
+        """Store the unscaled loss of micro-batch ``micro_idx`` (a device write, no host sync) and its inputs.
+
+        With ``ce`` (the model's pure CE term) that is the value kept, so ``--micro-loss-guard`` bounds CE alone; a
+        non-finite full ``loss`` still wins, so a fault in an auxiliary term marks the micro-batch as bad too.
+        """
+        full = loss.detach().float().reshape(())
+        if ce is not None:
+            full = torch.where(torch.isfinite(full), ce.detach().float().reshape(()).to(full.device), full)
+        self._buf[micro_idx] = full
         if self.keep_batches:
             # Cloned: a loader may hand out the same device buffer again for the next micro-batch.
             self.batches.append((x.detach().clone(), y.detach().clone()))
+
+    def release(self) -> None:
+        """Drop the step's micro-batches (kept only until the step is accepted or diagnosed)."""
+        self.batches = []
 
     def fetch(self) -> list[float]:
         """The step's micro-batch losses on the host (one small transfer)."""
@@ -125,40 +138,67 @@ def _json_float(v: float) -> float | str:
     return round(v, 6) if math.isfinite(v) else str(v)
 
 
-def grad_norm_breakdown(model: torch.nn.Module, top: int = 6) -> dict[str, Any]:
-    """Which parameters carry the gradient: non-finite counts and the largest per-parameter norms (one transfer)."""
-    names: list[str] = []
-    norms: list[torch.Tensor] = []
-    bad: list[torch.Tensor] = []
-    for name, prm in model.named_parameters():
-        g = prm.grad
-        if g is None:
-            continue
-        gf = g.detach().float()
-        names.append(name)
-        norms.append(torch.linalg.vector_norm(gf).to("cpu" if g.device.type == "cpu" else g.device))
-        bad.append((~torch.isfinite(gf)).sum().to(norms[-1].device))
-    if not names:
-        return {"grad_params": 0}
-    dev = norms[0].device
-    vals = torch.stack([n.to(dev) for n in norms]).cpu().tolist()
-    bads = torch.stack([b.to(dev) for b in bad]).cpu().tolist()
+def capture_grad_norms(model: torch.nn.Module) -> tuple[list[str], torch.Tensor] | None:
+    """Per-parameter gradient norms as one device tensor, with no host sync. Call it BEFORE gradient clipping.
+
+    ``clip_grad_norm_`` multiplies every gradient by ``max_norm / total_norm``: with a NaN total norm that turns
+    every gradient into NaN, and with an Inf total norm it zeroes the finite ones. Anything read after the clip
+    therefore blames all parameters, or none. A norm is non-finite exactly when its gradient holds a non-finite
+    element (or overflows fp32), so the norm alone names the bad parameters.
+    """
+    try:
+        names: list[str] = []
+        norms: list[torch.Tensor] = []
+        dev: torch.device | None = None
+        for name, prm in model.named_parameters():
+            g = prm.grad
+            if g is None:
+                continue
+            n = torch.linalg.vector_norm(g.detach().float()).reshape(())
+            dev = dev if dev is not None else n.device
+            names.append(name)
+            norms.append(n.to(dev))
+        if not names:
+            return None
+        return names, torch.stack(norms)
+    except Exception:  # noqa: BLE001 - runs every step under --nonfinite-diagnose; a report must not end the run
+        return None
+
+
+def grad_norm_breakdown(
+    model: torch.nn.Module | None, top: int = 6, *, captured: tuple[list[str], torch.Tensor] | None = None
+) -> dict[str, Any]:
+    """Which parameters carry the gradient: the non-finite ones by name and the largest per-parameter norms.
+
+    ``captured`` is ``capture_grad_norms``' result from before the clip (``grad_stats`` = "pre_clip"). Without it the
+    current gradients are read (``grad_stats`` = "post_clip"): after a clip with a non-finite total norm those say
+    nothing about where the fault was, so the per-parameter fields are then left out.
+    """
+    stage = "pre_clip"
+    if captured is None:
+        stage = "post_clip"
+        captured = capture_grad_norms(model) if model is not None else None
+    if captured is None:
+        return {"grad_params": 0, "grad_stats": stage}
+    names, norms_t = captured
+    vals = [float(v) for v in norms_t.cpu().tolist()]
+    nonfinite = [names[i] for i in range(len(names)) if not math.isfinite(vals[i])]
+    rec: dict[str, Any] = {"grad_params": len(names), "grad_stats": stage, "grad_nonfinite_params": len(nonfinite)}
+    if stage == "post_clip" and len(nonfinite) == len(names):
+        rec["grad_note"] = "every gradient is non-finite after the clip: the clip spread a non-finite total norm"
+        return rec
     finite_sq = sum(v * v for v in vals if math.isfinite(v))
     order = sorted(range(len(names)), key=lambda i: (math.isfinite(vals[i]), -vals[i] if math.isfinite(vals[i]) else 0.0))
-    nonfinite = [(names[i], int(bads[i])) for i in range(len(names)) if bads[i]]
-    return {
-        "grad_params": len(names),
-        "grad_nonfinite_params": len(nonfinite),
-        "grad_nonfinite_first": [{"name": n, "elements": c} for n, c in nonfinite[:6]],
-        "grad_top": [
-            {
-                "name": names[i],
-                "norm": _json_float(vals[i]),
-                "share": round(vals[i] * vals[i] / finite_sq, 4) if math.isfinite(vals[i]) and finite_sq > 0 else None,
-            }
-            for i in order[:top]
-        ],
-    }
+    rec["grad_nonfinite_first"] = nonfinite[:8]
+    rec["grad_top"] = [
+        {
+            "name": names[i],
+            "norm": _json_float(vals[i]),
+            "share": round(vals[i] * vals[i] / finite_sq, 4) if math.isfinite(vals[i]) and finite_sq > 0 else None,
+        }
+        for i in order[:top]
+    ]
+    return rec
 
 
 def param_health(model: torch.nn.Module) -> dict[str, Any]:
@@ -232,7 +272,10 @@ def _tensor_stat(t: torch.Tensor) -> torch.Tensor:
 
 
 def reference_ce(hidden: torch.Tensor, lm_weight: torch.Tensor, labels: torch.Tensor, chunk: int = 512) -> dict[str, Any]:
-    """Plain fp32 next-token CE from the final hidden state ``[B, T, D]`` (no softcap), plus the logit extremes.
+    """Plain fp32 next-token CE from the final hidden state ``[B, T, D]``, plus the logit extremes.
+
+    It applies no logit softcap and no auxiliary term (z-loss, MTP, MoE), so on a model that uses those it is a
+    reference for the CE term only, not for the composite training loss.
 
     ``labels`` follow the training convention: position ``t`` is supervised by ``labels[:, t + 1]`` and ``-100`` is
     ignored. Used only to tell a fault in the training loss path (the result here is finite and ordinary) from one
@@ -269,6 +312,7 @@ def replay_micro_batch(
     y: torch.Tensor,
     *,
     plain_replays: int = 2,
+    hooked: bool = True,
 ) -> dict[str, Any]:
     """Run one micro-batch again with the current weights: ``plain_replays`` times as training does, then once with
     block-level hooks that record where a non-finite or huge value first appears and an fp32 reference loss."""
@@ -277,6 +321,9 @@ def replay_micro_batch(
     for _ in range(max(0, int(plain_replays))):
         losses.append(_json_float(float(forward_loss(x, y).detach().float().cpu())))
     rec["replay_loss"] = losses
+    if not hooked:
+        # Whole-model compile puts the blocks inside the compiled graph, where a hook would force a recompile.
+        return rec
 
     stats: list[tuple[str, torch.Tensor]] = []
     last_hidden: list[torch.Tensor] = []  # the final norm's output when the backbone has a child named "norm"
@@ -300,6 +347,7 @@ def replay_micro_batch(
             handles.append(mod.register_forward_hook(_make_hook(label)))
         hooked = forward_loss(x, y)
         rec["hooked_loss"] = _json_float(float(hooked.detach().float().cpu()))
+        del hooked  # frees the replay's autograd graph before the fp32 reference below allocates
     finally:
         for hnd in handles:
             hnd.remove()
@@ -334,6 +382,8 @@ def diagnose_step(
     out_dir: Path | None,
     micro_loss_limit: float = 0.0,
     max_replays: int = 2,
+    grad_norms: tuple[list[str], torch.Tensor] | None = None,
+    hooked_replay: bool = True,
 ) -> dict[str, Any]:
     """Everything worth knowing about a step that is about to be skipped, as JSON-ready fields. Never raises."""
     t0 = time.perf_counter()
@@ -348,7 +398,10 @@ def diagnose_step(
                 bad_idx += [i for i, v in enumerate(losses) if math.isfinite(v) and v > micro_loss_limit]
     except Exception as exc:  # noqa: BLE001 - diagnostics must not end the run
         rec["micro_error"] = f"{type(exc).__name__}: {exc}"
-    for label, fn in (("grad", grad_norm_breakdown), ("param", param_health)):
+    for label, fn in (
+        ("grad", lambda m: grad_norm_breakdown(m, captured=grad_norms)),
+        ("param", param_health),
+    ):
         try:
             rec.update(fn(model))
         except Exception as exc:  # noqa: BLE001
@@ -361,13 +414,16 @@ def diagnose_step(
             if idx >= len(batches):
                 continue
             entry: dict[str, Any] = {"micro_idx": idx, "train_loss": _json_float(losses[idx]) if losses else None}
+            failed = False
             try:
                 x, y = batches[idx]
-                entry.update(replay_micro_batch(model, forward_loss, x, y))
+                entry.update(replay_micro_batch(model, forward_loss, x, y, hooked=hooked_replay))
             except Exception as exc:  # noqa: BLE001
                 entry["replay_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                failed = True
+            if failed and torch.cuda.is_available():
+                # Outside the except block: inside it the traceback still pins the tensors of the failed replay.
+                torch.cuda.empty_cache()
             replays.append(entry)
     rec["replays"] = replays
     if replays:

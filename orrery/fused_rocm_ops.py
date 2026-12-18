@@ -128,7 +128,11 @@ __device__ __forceinline__ float block_reduce_sum_256(float val, float* smem) {
         }
     }
     __syncthreads();
-    return smem[0];
+    // Read the result, then hold every thread at a barrier. A caller that reuses ``smem`` for a second reduction
+    // (the CE kernel: max, then sum) would otherwise let a fast wave overwrite smem[0] before a slow wave read it.
+    const auto reduced = smem[0];
+    __syncthreads();
+    return reduced;
 }
 
 __device__ __forceinline__ float block_reduce_max_256(float val, float* smem) {
@@ -160,7 +164,11 @@ __device__ __forceinline__ float block_reduce_max_256(float val, float* smem) {
         }
     }
     __syncthreads();
-    return smem[0];
+    // Read the result, then hold every thread at a barrier. A caller that reuses ``smem`` for a second reduction
+    // (the CE kernel: max, then sum) would otherwise let a fast wave overwrite smem[0] before a slow wave read it.
+    const auto reduced = smem[0];
+    __syncthreads();
+    return reduced;
 }
 
 __device__ __forceinline__ uint32_t block_reduce_max_u32(uint32_t val, uint32_t* smem) {
@@ -192,7 +200,11 @@ __device__ __forceinline__ uint32_t block_reduce_max_u32(uint32_t val, uint32_t*
         }
     }
     __syncthreads();
-    return smem[0];
+    // Read the result, then hold every thread at a barrier. A caller that reuses ``smem`` for a second reduction
+    // (the CE kernel: max, then sum) would otherwise let a fast wave overwrite smem[0] before a slow wave read it.
+    const auto reduced = smem[0];
+    __syncthreads();
+    return reduced;
 }
 
 __device__ __forceinline__ void bf16x2_to_f32(uint32_t packed, float& a, float& b) {

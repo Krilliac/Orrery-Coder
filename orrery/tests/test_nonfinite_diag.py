@@ -13,7 +13,7 @@ from torch import nn
 import orrery.nonfinite_diag as nfd
 import orrery.train_lm as train_lm
 from orrery.tests.test_run_survivability import NO_PERIODIC_SAVE, _count_optimizer_steps, _events
-from orrery.tests.test_training_fixes import _patch_training_forward, _read_jsonl, run_env  # noqa: F401 - fixture
+from orrery.tests.test_training_fixes import _load_state, _patch_training_forward, _read_jsonl, run_env  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.cpu_model
 
@@ -77,6 +77,8 @@ def test_tracker_keeps_losses_and_cloned_batches():
     stats = nfd.micro_loss_stats(tr.losses)
     assert stats["micro_nonfinite_idx"] == [1] and stats["micro_loss_max"] == 1.5 and stats["micro_worst_idx"][0] == 1
     assert nfd.micro_loss_fields(tr.losses) == {"micro_loss_min": 0.25, "micro_loss_max": 1.5}
+    tr.release()
+    assert tr.batches == [] and tr.losses is not None, "release drops the inputs, not the fetched losses"
     tr.start_step()
     assert tr.batches == [] and tr.losses is None
 
@@ -98,16 +100,29 @@ def test_grad_norm_history_needs_history_before_calling_a_spike():
     assert hist.spike_ratio(float("inf")) is None
 
 
-def test_grad_and_param_reports_name_the_bad_tensor():
+def test_grad_report_names_only_the_bad_tensor_when_captured_before_the_clip():
     model = _ToyLM()
     x, y = _toy_batch()
     model.loss(x, y).backward()
     ok = nfd.grad_norm_breakdown(model)
-    assert ok["grad_nonfinite_params"] == 0 and len(ok["grad_top"]) == 6
+    assert ok["grad_nonfinite_params"] == 0 and len(ok["grad_top"]) == 6 and ok["grad_stats"] == "post_clip"
     assert sum(e["share"] for e in nfd.grad_norm_breakdown(model, top=100)["grad_top"]) == pytest.approx(1.0, abs=1e-2)
+
     model.model.trunk[1].lin.weight.grad[0, 0] = float("nan")
-    bad = nfd.grad_norm_breakdown(model)
-    assert bad["grad_nonfinite_first"] == [{"name": "model.trunk.1.lin.weight", "elements": 1}]
+    captured = nfd.capture_grad_norms(model)  # what train_lm takes before clip_grad_norm_
+    total = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    assert not math.isfinite(float(total))
+    assert all(not torch.isfinite(p.grad).all() for p in model.parameters()), "the clip spread the NaN to every gradient"
+    pre = nfd.grad_norm_breakdown(None, captured=captured)
+    assert pre["grad_stats"] == "pre_clip" and pre["grad_nonfinite_first"] == ["model.trunk.1.lin.weight"]
+    assert pre["grad_nonfinite_params"] == 1 and all(e["norm"] != "nan" for e in pre["grad_top"][1:])
+    post = nfd.grad_norm_breakdown(model)
+    assert post["grad_stats"] == "post_clip" and post["grad_nonfinite_params"] == post["grad_params"]
+    assert "grad_top" not in post and "clip" in post["grad_note"], "post-clip NaN everywhere is reported as such, not as a finding"
+
+
+def test_param_health_names_the_bad_tensor():
+    model = _ToyLM()
     assert nfd.param_health(model)["param_nonfinite_params"] == 0
     with torch.no_grad():
         model.lm_head.weight[2, 3] = float("inf")
@@ -199,11 +214,24 @@ def test_diagnose_names_the_bad_micro_batch_and_replays_it(run_env, monkeypatch)
     assert trains and all(r["micro_loss_min"] <= r["micro_loss_max"] for r in trains)
 
 
+def _poison_ce(call: int, add: float):
+    def hook(n, out):
+        if n == call:
+            out.loss = out.loss + add
+            if getattr(out, "ce_loss", None) is not None:
+                out.ce_loss = out.ce_loss + add
+        return out
+
+    return hook
+
+
 def test_micro_loss_guard_skips_finite_garbage(run_env, monkeypatch):
-    _patch_training_forward(monkeypatch, _poison(3, lambda loss: loss + 500.0))
+    # The tiny model's CE is ~6, so the poisoned micro-batch is ~36: above the limit of 25 as a micro-batch loss, but
+    # below it (~18) after the division by --grad-accum 2. The guard must compare the undivided value.
+    _patch_training_forward(monkeypatch, _poison_ce(3, 30.0))
     steps = _count_optimizer_steps(monkeypatch)
     metrics = train_lm.main(
-        run_env["argv"]("--steps", "5", "--grad-accum", "2", "--nonfinite-policy", "skip", "--micro-loss-guard", "100", *NO_PERIODIC_SAVE)
+        run_env["argv"]("--steps", "5", "--grad-accum", "2", "--nonfinite-policy", "skip", "--micro-loss-guard", "25", *NO_PERIODIC_SAVE)
     )
     assert metrics["nonfinite_skipped_steps"] == 1 and steps["n"] == 4, "the garbage step never reaches optimizer.step"
     skips = _events(run_env, "nonfinite_skip")
@@ -225,3 +253,57 @@ def test_tracking_does_not_change_training(run_env, tmp_path):
     tracked_events = [r for r in _read_jsonl(other / "metrics.jsonl") if r.get("event") == "train"]
     assert base_losses and base_losses == [r["loss"] for r in tracked_events], "tracking must not change a single loss"
     assert all("micro_loss_max" in r for r in tracked_events)
+
+
+def test_micro_loss_guard_can_end_the_run_through_max_consecutive(run_env, monkeypatch):
+    def hook(n, out):
+        if n >= 3:
+            out.ce_loss = out.ce_loss + 30.0 if getattr(out, "ce_loss", None) is not None else None
+            out.loss = out.loss + 30.0
+        return out
+
+    _patch_training_forward(monkeypatch, hook)
+    with pytest.raises(train_lm.NonFiniteStepAbort, match="Implausible micro-batch loss"):
+        train_lm.main(
+            run_env["argv"](
+                "--steps", "9", "--nonfinite-policy", "skip", "--nonfinite-max-consecutive", "2", "--micro-loss-guard", "25",
+                *NO_PERIODIC_SAVE,
+            )
+        )
+    assert [e["step"] for e in _events(run_env, "nonfinite_skip")] == [3, 4]
+
+
+def test_a_diagnosed_skip_leaves_the_rest_of_the_run_unchanged(run_env, monkeypatch, tmp_path):
+    """Same poisoned step with and without --nonfinite-diagnose: the replays must not move any later loss or weight."""
+    common = ("--steps", "6", "--grad-accum", "2", "--nonfinite-policy", "skip", "--save-state-every", "6")
+
+    def run(out_dir, *extra):
+        with monkeypatch.context() as mp:
+            _patch_training_forward(mp, _poison(6, lambda loss: loss * float("inf")))
+            args = run_env["argv"](*common, *extra) if out_dir is None else run_env["argv"](*common, "--out", str(out_dir), *extra)
+            return train_lm.main(args)
+
+    plain = run(None)
+    plain_losses = [r["loss"] for r in _events(run_env, "train")]
+    plain_state = _load_state(run_env["out"] / "training_state.pt")
+    other = tmp_path / "diagnosed"
+    diagnosed = run(other, "--nonfinite-diagnose")
+    rows = _read_jsonl(other / "metrics.jsonl")
+    assert plain["nonfinite_skipped_steps"] == diagnosed["nonfinite_skipped_steps"] == 1
+    assert diagnosed["nonfinite_diagnose"] is True and plain["nonfinite_diagnose"] is False
+    assert len([r for r in rows if r.get("event") == "nonfinite_diag"]) == 1
+    assert plain_losses and plain_losses == [r["loss"] for r in rows if r.get("event") == "train"]
+    got = _load_state(other / "training_state.pt")
+    for name, value in plain_state["model_state_dict"].items():
+        assert torch.equal(got["model_state_dict"][name], value), name
+
+
+def test_block_reductions_hold_a_barrier_before_shared_memory_is_reused():
+    """Source-level regression for the gfx1200 CE race: a reduction helper that returns ``smem[0]`` directly lets the
+    next reduction on the same shared array (CE: max, then sum) overwrite it before every wave has read it."""
+    import orrery.fused_rocm_ops as fo
+
+    src = fo._HIP_KERNEL_SOURCE
+    assert src.count("block_reduce_") >= 3
+    assert "return smem[0];" not in src
+    assert src.count("const auto reduced = smem[0];\n    __syncthreads();\n    return reduced;") == 3
