@@ -52,7 +52,7 @@ def test_default_is_convex_and_weights_sum_to_one_and_equal_token_shares():
 def test_fednova_reproduces_old_weights(r_steps: int, expected: float):
     model = _TinyTiedModel(seed=2)
     # min_remote_steps=1 / frac=0 so the 1-step round is not gated and the legacy formula is observable.
-    coord = _coord(model, merge_weights="fednova", min_remote_steps=1, min_remote_steps_frac=0.0)
+    coord = _coord(model, merge_weights="fednova", min_remote_steps=1, min_remote_steps_frac=0.0, delta_norm_gate=0)
     _displace(model, coord, 0.02)
     rec = _round(coord, model, 2500, 25, 100 * r_steps, r_steps)
     assert rec["merge_weights"] == "fednova"
@@ -96,7 +96,7 @@ def test_gate_threshold_boundary_is_merged_at_or_above():
     # main_steps=40 -> required = max(4, ceil(0.25*40)=10) = 10.
     for r_steps, merged in ((9, False), (10, True), (11, True)):
         model = _TinyTiedModel(seed=4)
-        coord = _coord(model)
+        coord = _coord(model, delta_norm_gate=0)
         _displace(model, coord, 0.02)
         rec = _round(coord, model, 4000, 40, 100 * r_steps, r_steps)
         assert rec["remote_participated"] is merged
