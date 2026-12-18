@@ -23,6 +23,7 @@ Features:
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import time
@@ -47,126 +48,31 @@ except Exception:
     _tl = None  # type: ignore[assignment]
 
 if _GPU_TRITON_AVAILABLE:
+    from ._muon_triton import (
+        _triton_momentum_bf16_sr_to_bf16_kernel,
+        _triton_momentum_fp32_to_bf16_kernel,
+        _triton_momentum_int8_to_bf16_kernel,
+        _triton_sr_muon_update_kernel,
+    )
 
-    @_triton.jit
-    def _triton_sr_muon_update_kernel(
-        p_ptr,
-        upd_ptr,
-        n_elements,
-        decay_mul,
-        step_alpha,
-        seed,
-        CAUTIOUS_WD: _tl.constexpr,
-        LR_WD,
-        BLOCK_SIZE: _tl.constexpr,
-    ):
-        pid = _tl.program_id(0)
-        offs = pid * BLOCK_SIZE + _tl.arange(0, BLOCK_SIZE)
-        mask = offs < n_elements
-        p_f32 = _tl.load(p_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
-        u_f32 = _tl.load(upd_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
-        if CAUTIOUS_WD:
-            agree = (p_f32 * u_f32) > 0.0
-            p_f32 = _tl.where(agree, p_f32 - p_f32 * LR_WD, p_f32)
-        else:
-            p_f32 = p_f32 * decay_mul
-        p_f32 = p_f32 + u_f32 * step_alpha
 
-        bits = p_f32.to(_tl.uint32, bitcast=True)
-        is_finite = (bits & 0x7F800000) != 0x7F800000
-        noise = _tl.randint(seed, offs).to(_tl.uint32) & 0xFFFF
-        rounded_bits = (bits + noise) & 0xFFFF0000
-        out_f32 = _tl.where(is_finite, rounded_bits, bits).to(_tl.float32, bitcast=True)
-        _tl.store(p_ptr + offs, out_f32.to(_tl.bfloat16), mask=mask)
+# When True, the turbo4 Newton-Schulz cores skip the BF16 X-space fast path and use the legacy preconditioning (the
+# turbo4 path before that fast path existed): FP32 Frobenius normalisation and AOL scaling, then Gram-space for
+# rectangular matrices (aspect > 1.5). On CUDA/ROCm (device type "cuda") the iteration itself still runs in BF16,
+# for square matrices and for the final X-space products. Default False = current behaviour. Process-wide, set once
+# before training.
+_NS_TURBO4_LEGACY: bool = False
 
-    @_triton.jit
-    def _triton_momentum_fp32_to_bf16_kernel(
-        buf_ptr,
-        g_ptr,
-        out_ptr,
-        n_elements,
-        mom,
-        NESTEROV: _tl.constexpr,
-        BLOCK_SIZE: _tl.constexpr,
-    ):
-        pid = _tl.program_id(0)
-        offs = pid * BLOCK_SIZE + _tl.arange(0, BLOCK_SIZE)
-        mask = offs < n_elements
-        b = _tl.load(buf_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
-        g = _tl.load(g_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
-        b_new = b * mom + g
-        _tl.store(buf_ptr + offs, b_new, mask=mask)
-        upd = (g + b_new * mom) if NESTEROV else b_new
-        _tl.store(out_ptr + offs, upd.to(_tl.bfloat16), mask=mask)
 
-    @_triton.jit
-    def _triton_momentum_bf16_sr_to_bf16_kernel(
-        buf_ptr,
-        g_ptr,
-        out_ptr,
-        n_elements,
-        mom,
-        seed,
-        NESTEROV: _tl.constexpr,
-        BLOCK_SIZE: _tl.constexpr,
-    ):
-        pid = _tl.program_id(0)
-        offs = pid * BLOCK_SIZE + _tl.arange(0, BLOCK_SIZE)
-        mask = offs < n_elements
-        b = _tl.load(buf_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
-        g = _tl.load(g_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
-        b_new = b * mom + g
-        upd = (g + b_new * mom) if NESTEROV else b_new
-        _tl.store(out_ptr + offs, upd.to(_tl.bfloat16), mask=mask)
-        bits = b_new.to(_tl.uint32, bitcast=True)
-        is_finite = (bits & 0x7F800000) != 0x7F800000
-        noise = _tl.randint(seed, offs).to(_tl.uint32) & 0xFFFF
-        rounded_bits = (bits + noise) & 0xFFFF0000
-        b_out = _tl.where(is_finite, rounded_bits, bits).to(_tl.float32, bitcast=True)
-        _tl.store(buf_ptr + offs, b_out.to(_tl.bfloat16), mask=mask)
+def set_ns_turbo4_legacy(enabled: bool) -> None:
+    """Select the legacy turbo4 NS path (--muon-ns-turbo4-legacy) instead of the BF16 X-space fast path."""
+    global _NS_TURBO4_LEGACY
+    _NS_TURBO4_LEGACY = bool(enabled)
 
-    @_triton.jit
-    def _triton_momentum_int8_to_bf16_kernel(
-        q_ptr,
-        s_ptr,
-        g_ptr,
-        out_ptr,
-        n_elements,
-        mom,
-        NESTEROV: _tl.constexpr,
-        BLOCK_SIZE: _tl.constexpr,
-        IS_HIP: _tl.constexpr,
-    ):
-        bid = _tl.program_id(0)
-        offs = bid * BLOCK_SIZE + _tl.arange(0, BLOCK_SIZE)
-        mask = offs < n_elements
-        s_old = _tl.load(s_ptr + bid).to(_tl.float32)
-        q_old = _tl.load(q_ptr + offs, mask=mask, other=0).to(_tl.float32)
-        g = _tl.load(g_ptr + offs, mask=mask, other=0.0).to(_tl.float32)
-        b_new = q_old * s_old * mom + g
-        upd = (g + b_new * mom) if NESTEROV else b_new
-        _tl.store(out_ptr + offs, upd.to(_tl.bfloat16), mask=mask)
 
-        # Symmetric blockwise INT8 quantization matching quantize_blockwise_int8
-        b_masked = _tl.where(mask, b_new, 0.0)
-        amax = _tl.max(_tl.abs(b_masked), axis=0)
-        raw_scale = amax / 127.0
-        # Finite and > 0 check via bit pattern
-        rs_bits = raw_scale.to(_tl.uint32, bitcast=True)
-        rs_finite = (rs_bits & 0x7F800000) != 0x7F800000
-        safe_scale = _tl.where(rs_finite & (raw_scale > 0.0), raw_scale, 1.0)
-        _tl.store(s_ptr + bid, safe_scale)
-        scaled = b_masked / safe_scale
-        # Replace NaN/Inf safely before rint & clamp to [-127, 127]
-        sc_bits = scaled.to(_tl.uint32, bitcast=True)
-        sc_nan = (sc_bits & 0x7FFFFFFF) > 0x7F800000
-        sc_clean = _tl.where(sc_nan, 0.0, scaled)
-        sc_clamped = _tl.maximum(_tl.minimum(sc_clean, 127.0), -127.0)
-        if IS_HIP:
-            q_new = _tl.extra.hip.libdevice.rint(sc_clamped).to(_tl.int8)
-        else:
-            q_new = _tl.extra.cuda.libdevice.rint(sc_clamped).to(_tl.int8)
-        _tl.store(q_ptr + offs, q_new, mask=mask)
+def _turbo4_bf16_xspace(force_gram: bool, device_type: str) -> bool:
+    """True when the turbo4 NS cores take the CUDA BF16 X-space fast path (the default on CUDA)."""
+    return not force_gram and not _NS_TURBO4_LEGACY and device_type == "cuda"
 
 
 def _is_nvidia_cuda_tensor(t: torch.Tensor) -> bool:
@@ -566,8 +472,11 @@ def _ns_turbo4_single_core(
     if transposed:
         X = X.T
     # On GPU (CUDA/ROCm where BF16 matrix cores are ~2-2.5x faster than FP32/TF32), BF16 X-space AOL-preconditioned
-    # 4-step NS beats FP32 Gram-space while matching FP32-Gram to cos_sim > 0.9997.
-    gpu_bf16_xspace = not force_gram and G.device.type == "cuda"
+    # 4-step NS is faster than FP32 Gram-space. It is NOT numerically equivalent: a CPU emulation measured cosine
+    # similarity of only ~0.995 against the FP32 Gram path for 5632x2048 and 512x2048 gradient-like matrices (not
+    # > 0.9997 as an earlier comment claimed). ``set_ns_turbo4_legacy(True)`` (--muon-ns-turbo4-legacy) selects the
+    # legacy turbo4 preconditioning (Gram-space for aspect > 1.5) in both cores; it applies on CUDA and ROCm alike.
+    gpu_bf16_xspace = _turbo4_bf16_xspace(force_gram, G.device.type)
     if gpu_bf16_xspace:
         norm = X.float().norm()
         X = (X.float() / (norm + eps)).to(compute_dtype)
@@ -632,7 +541,7 @@ def _ns_turbo4_batched_core(
     transposed = X.size(1) > X.size(2)
     if transposed:
         X = X.transpose(-2, -1)
-    gpu_bf16_xspace = not force_gram and G.device.type == "cuda"
+    gpu_bf16_xspace = _turbo4_bf16_xspace(force_gram, G.device.type)
     if gpu_bf16_xspace:
         norm = X.float().norm(dim=(-2, -1), keepdim=True)
         X = (X.float() / (norm + eps)).to(compute_dtype)
@@ -1691,6 +1600,7 @@ class HybridMuonAdamW(Optimizer):
         sr_weights: bool = False,
         samuon_rho: float = 0.0,
         int8_block_size: int = DEFAULT_MUON_INT8_BLOCK_SIZE,
+        sr_seed_salt: int = 0,
     ):
         if ns_coeffs not in NS_COEFF_SCHEDULES:
             raise ValueError(f"ns_coeffs must be one of {NS_COEFF_SCHEDULES}, got {ns_coeffs!r}")
@@ -1702,6 +1612,8 @@ class HybridMuonAdamW(Optimizer):
             raise ValueError(f"samuon_rho must be in [0, 1), got {samuon_rho!r}")
         if int(int8_block_size) < 1:
             raise ValueError(f"int8_block_size must be >= 1, got {int8_block_size!r}")
+        if not (0 <= int(sr_seed_salt) <= 0x7FFFFFFF):
+            raise ValueError(f"sr_seed_salt must be in [0, 2**31), got {sr_seed_salt!r}")
         defaults = dict(
             lr=lr,
             muon_lr=muon_lr,
@@ -1745,6 +1657,13 @@ class HybridMuonAdamW(Optimizer):
         # round identically; this relies on identical gradients on every rank.
         self._sr_generators: dict[torch.device, torch.Generator] = {}
         self._sr_triton_counter: int = 0
+        # Base of the SR seed streams: the fixed private 0x0BF16 XOR an optional salt. Salt 0 (the default) is exactly
+        # the original stream. Not checkpointed (a resume takes the salt from the command line). The Triton stream is
+        # a function of (base, counter), so it changes at once. The torch.Generator streams are restored from the
+        # checkpoint on resume, so load_state_dict re-salts each restored generator when the salt is non-zero (see
+        # _resalt_generator): from the resume point on the stream differs from the unsalted one, reproducibly.
+        self._sr_seed_salt: int = int(sr_seed_salt)
+        self._sr_seed_base: int = 0x0BF16 ^ self._sr_seed_salt
 
         # Live telemetry
         self._occupied_buckets: int = 0
@@ -1765,17 +1684,25 @@ class HybridMuonAdamW(Optimizer):
         gen = self._sr_generators.get(device)
         if gen is None:
             gen = torch.Generator(device=device)
-            gen.manual_seed(0x0BF16)
+            gen.manual_seed(self._sr_seed_base)
             self._sr_generators[device] = gen
         return gen
+
+    def _resalt_generator(self, gen: torch.Generator, restored_state: torch.Tensor) -> None:
+        """Reseed a generator restored from a checkpoint with a value derived from its restored state XOR the salt:
+        deterministic for the same checkpoint and salt, different from the unsalted continuation. No-op for salt 0."""
+        if self._sr_seed_salt == 0:
+            return
+        digest = hashlib.sha256(restored_state.cpu().contiguous().numpy().tobytes()).digest()
+        gen.manual_seed((int.from_bytes(digest[:8], "little") ^ self._sr_seed_salt) & 0x7FFFFFFFFFFFFFFF)
 
     def _next_sr_triton_seed(self, device: torch.device) -> int:
         """Zero-sync deterministic Philox seed stream for CUDA Triton SR kernels."""
         self._sr_generator(device)  # keep sr_generator_states initialized for checkpoint compatibility
         c = self._sr_triton_counter
         self._sr_triton_counter = c + 1
-        # Mix counter with fixed private SR seed (0x0BF16) via Knuth multiplicative hash
-        return ((0x0BF16 ^ (c * 2654435761)) & 0x7FFFFFFF)
+        # Mix counter with the private SR seed base (0x0BF16 ^ salt) via Knuth multiplicative hash
+        return ((self._sr_seed_base ^ (c * 2654435761)) & 0x7FFFFFFF)
 
     @classmethod
     def from_model(
@@ -1801,6 +1728,7 @@ class HybridMuonAdamW(Optimizer):
         sr_weights: bool = False,
         samuon_rho: float = 0.0,
         int8_block_size: int = DEFAULT_MUON_INT8_BLOCK_SIZE,
+        sr_seed_salt: int = 0,
     ) -> "HybridMuonAdamW":
         """Automatically partition parameters into Muon (2D hidden), AdamW (rest), and Sparse Engram.
 
@@ -1943,6 +1871,7 @@ class HybridMuonAdamW(Optimizer):
             sr_weights=sr_weights,
             samuon_rho=samuon_rho,
             int8_block_size=int8_block_size,
+            sr_seed_salt=sr_seed_salt,
         )
 
     def state_dict(self) -> dict[str, Any]:
@@ -2083,6 +2012,7 @@ class HybridMuonAdamW(Optimizer):
                     gen = self._sr_generator(dev)
                     if gen is not None:
                         gen.set_state(gen_state.cpu())
+                        self._resalt_generator(gen, gen_state)
         occupied = 0
         has_sparse = False
         aux_dtype = self._aux_state_dtype()

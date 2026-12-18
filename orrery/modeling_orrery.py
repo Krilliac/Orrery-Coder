@@ -4339,7 +4339,18 @@ def _ce_chunk_sum(
     return torch.stack([ce_sum, z_sum])
 
 
-_FLCE_CACHE: dict[float, Any] = {}
+_FLCE_CACHE: dict[Any, Any] = {}
+
+# When True, the FLA fused linear cross-entropy path keeps h and the tied lm_head weight in their own dtype (no BF16
+# cast) and uses FLA's default weight-grad accumulation with 8 chunks: the behaviour before the BF16/accumulate_grad_in_fp32
+# =False path was added. Default False = current behaviour. Process-wide, set once before training.
+_FLCE_FP32_ACCUM: bool = False
+
+
+def set_flce_fp32_accum(enabled: bool) -> None:
+    """Select the pre-BF16 fused linear cross-entropy precision (--flce-fp32-accum)."""
+    global _FLCE_FP32_ACCUM
+    _FLCE_FP32_ACCUM = bool(enabled)
 
 
 def _fused_ce_device(flat_h: torch.Tensor) -> bool:
@@ -4386,6 +4397,10 @@ def _chunked_lm_loss(
         bf16_autocast = bool(
             torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
         )
+        if _FLCE_FP32_ACCUM:
+            # Same construction as the original (pre-BF16) path: 8 chunks, no BF16 casts, FLA's default accumulation.
+            num_chunks = 8
+            bf16_autocast = False
         cache_key = (cap, num_chunks, bf16_autocast)
         fn = _FLCE_CACHE.get(cache_key)
         if fn is None:
