@@ -1385,3 +1385,47 @@ def test_snapshot_staging_never_requests_more_than_chunk_cap(monkeypatch):
         listener.close()
     assert out["sent"] == 40 * 1024
     assert requested and max(requested) <= cap
+
+
+def test_time_checkpoint_defers_to_merge_and_reloads_exactly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """--diloco-periodic-time-save-at-sync: a wall-time save that comes due mid-round waits for the next merge.
+
+    With a time interval that is always due and --sync-every 2, the control run saves after every step, while the
+    deferring run saves only at round boundaries (step 2), and that state has no pending round anchor. Resuming it
+    reproduces the control run's final weights bitwise, so the deferral changes when states are written, not training."""
+    monkeypatch.setitem(train_lm.PRESETS, "tiny", dict(_MICRO_PRESET))
+    data_dir, tok_dir = _make_mini_env(tmp_path, "boundary-only", n_tokens=4096)
+    key_file = tmp_path / "pp.key"
+    key_file.write_bytes(secrets.token_bytes(32))
+
+    def argv(out: Path, *extra: str) -> list[str]:
+        return _tiny_train_argv(
+            data_dir, tok_dir, out,
+            "--world-size", "2", "--worker-rank", "0", "--worker-weights", "1.0,0.25",
+            "--diloco-role", "coordinator", "--diloco-host", "127.0.0.1", "--diloco-port", "0",
+            "--diloco-allowed-peer", "127.0.0.1", "--diloco-secret-file", str(key_file),
+            "--diloco-streams", "2", "--diloco-sync-timeout", "0.2", "--sync-every", "2",
+            "--keep-last", "5", "--steps", "4", "--save-state-every", "0", "--save-every-minutes", "0.000001",
+            *extra,
+        )
+
+    control = tmp_path / "control"
+    changed = tmp_path / "changed"
+    train_lm.main(argv(control))
+    train_lm.main(argv(changed, "--diloco-periodic-time-save-at-sync"))
+
+    assert len(list((control / "runs").glob("*/state.step000000001.pt"))) == 1
+    assert not list((changed / "runs").glob("*/state.step000000001.pt"))
+    assert not list((changed / "runs").glob("*/state.step000000003.pt"))
+    (boundary,) = list((changed / "runs").glob("*/state.step000000002.pt"))
+    saved = load_state_file(boundary)
+    assert saved["extra"]["diloco_round_steps"] == 0
+    assert "round_anchor" not in saved["extra"]["diloco_coordinator_state"]
+
+    resumed = tmp_path / "resumed"
+    train_lm.main(argv(resumed, "--diloco-periodic-time-save-at-sync", "--resume-state", str(boundary)))
+    finals = [load_state_file(x / "training_state.pt") for x in (control, changed, resumed)]
+    assert all(x["extra"]["diloco_coordinator_state"]["global_tokens_seen"] == 128 for x in finals)
+    for k, v in finals[0]["model_state_dict"].items():
+        assert torch.equal(v, finals[1]["model_state_dict"][k])
+        assert torch.equal(v, finals[2]["model_state_dict"][k])

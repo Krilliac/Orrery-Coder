@@ -3431,6 +3431,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Save training state every N minutes of wall time (needs --data-dir; 0 disables). With 0 and no "
         "--save-state-every / --milestone-every, no state is written on any stop path (end, clock cap, signal, error).",
     )
+    parser.add_argument(
+        "--diloco-periodic-time-save-at-sync",
+        action="store_true",
+        help="DiLoCo coordinator: defer a wall-time periodic checkpoint (--save-every-minutes) that comes due mid-round "
+        "to the next completed DiLoCo merge, so timed states are round-boundary states (no pending round anchor). The "
+        "deferral is at most one round, so a round longer than the interval stretches the timed cadence. Step, milestone, "
+        "final, clock-cap, signal and deadline saves are unchanged. No effect on a worker or without DiLoCo.",
+    )
     parser.add_argument("--keep-last", type=_keep_last_arg, default=2, help="Rotating training states to keep (milestones are kept as well)")
     parser.add_argument("--milestone-every", type=int, default=0, help="Keep a permanent milestone state every N steps (0 disables)")
     parser.add_argument(
@@ -6575,6 +6583,16 @@ def _main_body(
             elif due_milestone:
                 _save_state("milestone", milestone=f"step{steps_completed:09d}", tolerate_errors=not is_last_step)
             elif due_by_steps or due_by_time or is_last_step:
+                if (
+                    due_by_time
+                    and not due_by_steps
+                    and not is_last_step
+                    and getattr(args, "diloco_periodic_time_save_at_sync", False)
+                    and diloco_coord is not None
+                    and diloco_round_steps > 0
+                ):
+                    # Mid-round: leave last_save_wall unchanged so the timed save stays due and lands at the next merge.
+                    return
                 _save_state(
                     "steps" if due_by_steps else ("time" if due_by_time else "clock-cap"),
                     tolerate_errors=not is_last_step,
