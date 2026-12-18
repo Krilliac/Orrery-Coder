@@ -138,13 +138,19 @@ def _json_float(v: float) -> float | str:
     return round(v, 6) if math.isfinite(v) else str(v)
 
 
-def capture_grad_norms(model: torch.nn.Module) -> tuple[list[str], torch.Tensor] | None:
+def capture_grad_norms(
+    model: torch.nn.Module, *, only_ids: set[int] | frozenset[int] | None = None
+) -> tuple[list[str], torch.Tensor] | None:
     """Per-parameter gradient norms as one device tensor, with no host sync. Call it BEFORE gradient clipping.
 
     ``clip_grad_norm_`` multiplies every gradient by ``max_norm / total_norm``: with a NaN total norm that turns
     every gradient into NaN, and with an Inf total norm it zeroes the finite ones. Anything read after the clip
     therefore blames all parameters, or none. A norm is non-finite exactly when its gradient holds a non-finite
     element (or overflows fp32), so the norm alone names the bad parameters.
+
+    ``only_ids`` restricts the walk to those parameters (``id(param)``): the training loop passes its clip set, which
+    leaves out a CPU-resident Engram table whose full-table norm would otherwise run on the host every step. The norm
+    is taken in fp32 without an fp32 copy of the gradient.
     """
     try:
         names: list[str] = []
@@ -152,9 +158,14 @@ def capture_grad_norms(model: torch.nn.Module) -> tuple[list[str], torch.Tensor]
         dev: torch.device | None = None
         for name, prm in model.named_parameters():
             g = prm.grad
-            if g is None:
+            if g is None or (only_ids is not None and id(prm) not in only_ids):
                 continue
-            n = torch.linalg.vector_norm(g.detach().float()).reshape(())
+            gd = g.detach()
+            try:
+                n = torch.linalg.vector_norm(gd, dtype=torch.float32 if gd.dtype != torch.float64 else None)
+            except (RuntimeError, TypeError):  # a backend without the widened-accumulator path
+                n = torch.linalg.vector_norm(gd.float())
+            n = n.float().reshape(())
             dev = dev if dev is not None else n.device
             names.append(name)
             norms.append(n.to(dev))
@@ -312,7 +323,7 @@ def replay_micro_batch(
     y: torch.Tensor,
     *,
     plain_replays: int = 2,
-    hooked: bool = True,
+    with_hooks: bool = True,
 ) -> dict[str, Any]:
     """Run one micro-batch again with the current weights: ``plain_replays`` times as training does, then once with
     block-level hooks that record where a non-finite or huge value first appears and an fp32 reference loss."""
@@ -321,7 +332,7 @@ def replay_micro_batch(
     for _ in range(max(0, int(plain_replays))):
         losses.append(_json_float(float(forward_loss(x, y).detach().float().cpu())))
     rec["replay_loss"] = losses
-    if not hooked:
+    if not with_hooks:
         # Whole-model compile puts the blocks inside the compiled graph, where a hook would force a recompile.
         return rec
 
@@ -345,9 +356,9 @@ def replay_micro_batch(
     try:
         for label, mod in block_level_modules(model):
             handles.append(mod.register_forward_hook(_make_hook(label)))
-        hooked = forward_loss(x, y)
-        rec["hooked_loss"] = _json_float(float(hooked.detach().float().cpu()))
-        del hooked  # frees the replay's autograd graph before the fp32 reference below allocates
+        hooked_loss = forward_loss(x, y)
+        rec["hooked_loss"] = _json_float(float(hooked_loss.detach().float().cpu()))
+        del hooked_loss  # frees the replay's autograd graph before the fp32 reference below allocates
     finally:
         for hnd in handles:
             hnd.remove()
@@ -417,7 +428,7 @@ def diagnose_step(
             failed = False
             try:
                 x, y = batches[idx]
-                entry.update(replay_micro_batch(model, forward_loss, x, y, hooked=hooked_replay))
+                entry.update(replay_micro_batch(model, forward_loss, x, y, with_hooks=hooked_replay))
             except Exception as exc:  # noqa: BLE001
                 entry["replay_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
                 failed = True

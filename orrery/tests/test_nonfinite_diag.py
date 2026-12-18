@@ -307,3 +307,116 @@ def test_block_reductions_hold_a_barrier_before_shared_memory_is_reused():
     assert src.count("block_reduce_") >= 3
     assert "return smem[0];" not in src
     assert src.count("const auto reduced = smem[0];\n    __syncthreads();\n    return reduced;") == 3
+
+
+# ---------------------------------------------------------------- review round 2: what the guard and the diagnosis read
+def test_tracker_keeps_ce_for_the_guard_but_a_nonfinite_full_loss_wins():
+    tr = nfd.MicroLossTracker(3, torch.device("cpu"), keep_batches=False)
+    tr.start_step()
+    x, y = _toy_batch()
+    tr.record(0, torch.tensor(40.0), x, y, ce=torch.tensor(1.5))  # a large auxiliary term: the guard sees CE only
+    tr.record(1, torch.tensor(float("inf")), x, y, ce=torch.tensor(1.25))  # aux term blew up: still a bad micro-batch
+    tr.record(2, torch.tensor(2.0), x, y)  # a model that reports no ce_loss
+    assert tr.fetch() == [1.5, math.inf, 2.0]
+    assert tr.batches == []
+
+
+def test_capture_grad_norms_walks_only_the_given_parameters():
+    model = _ToyLM()
+    x, y = _toy_batch()
+    model.loss(x, y).backward()
+    keep = {id(model.lm_head.weight), id(model.model.norm.weight)}
+    names, norms = nfd.capture_grad_norms(model, only_ids=keep)
+    assert names == ["model.norm.weight", "lm_head.weight"] and norms.dtype == torch.float32 and norms.shape == (2,)
+    assert float(norms[1]) == pytest.approx(float(model.lm_head.weight.grad.norm()), rel=1e-5)
+    assert nfd.capture_grad_norms(model, only_ids=set()) is None
+
+
+def test_micro_loss_guard_reads_ce_and_ignores_an_auxiliary_term(run_env, monkeypatch):
+    """+30 on ``out.loss`` alone (an auxiliary term) is not a CE fault: the guard must stay quiet. A guard that read
+    ``out.loss`` would see ~36 > 25 and skip the step."""
+    seen = {"ce": 0}
+
+    def hook(n, out):
+        if getattr(out, "ce_loss", None) is not None:
+            seen["ce"] += 1
+        if n == 3:
+            out.loss = out.loss + 30.0
+        return out
+
+    _patch_training_forward(monkeypatch, hook)
+    metrics = train_lm.main(
+        run_env["argv"]("--steps", "4", "--grad-accum", "2", "--nonfinite-policy", "skip", "--micro-loss-guard", "25", *NO_PERIODIC_SAVE)
+    )
+    assert seen["ce"] > 0, "this test needs a model that reports ce_loss"
+    assert metrics["nonfinite_skipped_steps"] == 0 and _events(run_env, "nonfinite_skip") == []
+
+
+def test_an_infinite_full_loss_with_a_finite_ce_still_marks_the_micro_batch(run_env, monkeypatch):
+    def hook(n, out):
+        if n == 4:  # step 2, micro-batch 1
+            assert out.ce_loss is not None and bool(torch.isfinite(out.ce_loss))
+            out.loss = out.loss * float("inf")
+        return out
+
+    _patch_training_forward(monkeypatch, hook)
+    train_lm.main(
+        run_env["argv"]("--steps", "3", "--grad-accum", "2", "--nonfinite-policy", "skip", "--nonfinite-diagnose", *NO_PERIODIC_SAVE)
+    )
+    diag = _events(run_env, "nonfinite_diag")
+    assert len(diag) == 1 and diag[0]["step"] == 2 and diag[0]["micro_nonfinite_idx"] == [1]
+
+
+def _patch_forward_with_model(monkeypatch, hook):
+    """Like ``_patch_training_forward`` but the hook also gets the model: ``hook(call_index, model, out)``."""
+    orig = train_lm.OrreryForCausalLM.forward
+    counter = {"n": 0}
+
+    def wrapped(self, *args, **kwargs):
+        out = orig(self, *args, **kwargs)
+        if self.training:
+            counter["n"] += 1
+            hook(counter["n"], self, out)
+        return out
+
+    monkeypatch.setattr(train_lm.OrreryForCausalLM, "forward", wrapped)
+    return counter
+
+
+def test_diag_event_names_the_one_poisoned_gradient_from_before_the_clip(run_env, monkeypatch):
+    """One parameter gets a NaN gradient; the clip then turns every gradient into NaN. The event must still name
+    that one parameter only, which it can only do from the norms captured before the clip."""
+    target = {}
+
+    def hook(n, model, out):
+        if n == 3:
+            name, prm = next((k, v) for k, v in model.named_parameters() if v.requires_grad and v.ndim == 1)
+            target["name"] = name
+            out.loss = out.loss + prm.sum() * float("nan")
+
+    _patch_forward_with_model(monkeypatch, hook)
+    train_lm.main(
+        run_env["argv"]("--steps", "4", "--nonfinite-policy", "skip", "--nonfinite-diagnose", *NO_PERIODIC_SAVE)
+    )
+    diag = _events(run_env, "nonfinite_diag")
+    assert len(diag) == 1 and diag[0]["step"] == 3
+    assert diag[0]["grad_stats"] == "pre_clip"
+    assert diag[0]["grad_nonfinite_params"] == 1 < diag[0]["grad_params"]
+    assert diag[0]["grad_nonfinite_first"] == [target["name"]]
+    assert all(e["norm"] != "nan" for e in diag[0]["grad_top"][1:]), "the other gradients were finite before the clip"
+
+
+def test_grad_spike_event_reports_pre_clip_norms(run_env, monkeypatch):
+    def hook(n, out):
+        if n == 11:  # after the 8 steps of history a spike needs
+            out.loss = out.loss * 200.0
+        return out
+
+    _patch_training_forward(monkeypatch, hook)
+    train_lm.main(run_env["argv"]("--steps", "12", "--nonfinite-diagnose", *NO_PERIODIC_SAVE))
+    spikes = _events(run_env, "grad_spike_diag")
+    assert len(spikes) == 1 and spikes[0]["step"] == 11 and spikes[0]["ratio"] >= nfd.GRAD_SPIKE_REPORT_FACTOR
+    assert spikes[0]["grad_stats"] == "pre_clip" and spikes[0]["grad_nonfinite_params"] == 0
+    top_sq = sum(e["norm"] ** 2 for e in spikes[0]["grad_top"])
+    assert top_sq > 1.0, "norms from before the clip: after it the whole gradient has norm <= --grad-clip (1.0)"
+    assert _events(run_env, "nonfinite_skip") == []

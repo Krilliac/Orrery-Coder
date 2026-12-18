@@ -104,7 +104,7 @@ __device__ __forceinline__ float round_trip_f32<uint16_t>(float x) {
     return bf16_to_f32(f32_to_bf16(x));
 }
 
-// Wave32/Wave64-agnostic warp-shuffle block reductions (2 barriers instead of 9).
+// Wave32/Wave64-agnostic warp-shuffle block reductions (3 barriers instead of 9; the last one makes reusing ``smem`` safe).
 __device__ __forceinline__ float block_reduce_sum_256(float val, float* smem) {
     const int tid = threadIdx.y * blockDim.x + threadIdx.x;
     const int nthreads = blockDim.x * blockDim.y;

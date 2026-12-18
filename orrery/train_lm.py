@@ -6916,7 +6916,9 @@ def _main_body(
                 # Per-parameter gradient norms BEFORE the clip (device tensor, no host sync): the clip spreads a
                 # non-finite total norm to every gradient, so nothing read after it can name the bad parameter.
                 _pre_clip_grads = (
-                    _nfd.capture_grad_norms(unwrap_model(model)) if (_nfd is not None and args.nonfinite_diagnose) else None
+                    _nfd.capture_grad_norms(unwrap_model(model), only_ids=clip_param_ids)
+                    if (_nfd is not None and args.nonfinite_diagnose)
+                    else None
                 )
                 if clip_params:
                     grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, args.grad_clip).detach().float().reshape(())
