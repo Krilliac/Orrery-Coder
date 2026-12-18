@@ -3387,6 +3387,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="With --nonfinite-policy skip: consecutive skipped steps that end the run (default 8)",
     )
     parser.add_argument(
+        "--nonfinite-diagnose",
+        action="store_true",
+        help="Track every micro-batch loss of a step (kept on the device, one extra small host transfer per step) and "
+        "keep the step's micro-batches, so a step that is skipped or aborted for a non-finite or implausible loss is "
+        "diagnosed on the spot: a nonfinite_diag event names the bad micro-batches, replays them with the unchanged "
+        "weights, reports where a non-finite value first appears and an fp32 reference loss, and their inputs are "
+        "dumped next to the metrics. Train events gain micro_loss_min/max and a gradient-norm spike gets a "
+        "grad_spike_diag event (report only). Single-process runs only.",
+    )
+    parser.add_argument(
+        "--micro-loss-guard",
+        type=float,
+        default=0.0,
+        help="Treat a step as bad (handled per --nonfinite-policy) when any one micro-batch has a finite loss above "
+        "this value. Set it above ln(vocab size), the loss of a uniform guess (10.4 at 32768): a higher micro-batch "
+        "mean is corrupted arithmetic, not hard data, and the non-finite check alone lets it through. 0 (default) = "
+        "off. Single-process runs only.",
+    )
+    parser.add_argument(
         "--grad-clip",
         type=float,
         default=1.0,
@@ -6380,6 +6399,19 @@ def _main_body(
         stopped_by_collapse = False
         # Non-finite step handling (see --nonfinite-policy): the run of consecutive skipped steps, the total, and
         # whether the run is ending because of one (so the error handler saves the last finite boundary).
+        # --nonfinite-diagnose / --micro-loss-guard: per-micro-batch losses (and inputs) of the current step.
+        micro_tracker = None
+        grad_norm_hist = None
+        _nfd = None
+        micro_losses: list[float] | None = None
+        if args.nonfinite_diagnose or args.micro_loss_guard > 0.0:
+            if ddp_active:
+                print("WARNING: --nonfinite-diagnose / --micro-loss-guard are single-process only; ignored under DDP.", flush=True)
+            else:
+                from orrery import nonfinite_diag as _nfd
+
+                micro_tracker = _nfd.MicroLossTracker(args.grad_accum, device, keep_batches=bool(args.nonfinite_diagnose))
+                grad_norm_hist = _nfd.GradNormHistory()
         nonfinite_consecutive = 0
         nonfinite_skipped_total = resumed_nonfinite_skipped
         nonfinite_abort = False
@@ -6776,6 +6808,8 @@ def _main_body(
                 token_weighted = bool(family_specs)
                 pending_grads: list[torch.Tensor] = []  # gradients off the training device (CPU Engram table), scaled after the host transfer
                 step_weight_t = torch.zeros((), device=device, dtype=torch.float32)
+                if micro_tracker is not None:
+                    micro_tracker.start_step()
                 for micro_idx in range(args.grad_accum):
                     if shard_loader is not None:
                         x, y = shard_loader.next_batch(device)[:2]  # a loader with sidecars returns (x, y, side); the loss mask is already in y
@@ -6814,6 +6848,8 @@ def _main_body(
                                 loss = loss + (mu_term * micro_weight if token_weighted else mu_term / args.grad_accum)
                         loss.backward()
                     step_loss_t = step_loss_t + loss.detach().float()
+                    if micro_tracker is not None:
+                        micro_tracker.record(micro_idx, out.loss, x, y)
                     # Pure next-token CE, apart from any auxiliary terms folded into ``loss``.
                     ce = getattr(out, "ce_loss", None)
                     ce_t = ce if ce is not None else out.loss
@@ -6919,6 +6955,10 @@ def _main_body(
                 elif engram_mode == "cpu" and not engram_cpu_grads_finite(model):
                     # The CPU-resident Engram table is outside ``clip_params``, so the norm above misses it.
                     nonfinite_msg = f"Non-finite Engram table gradient (CPU) at step {step + 1}"
+                micro_losses = micro_tracker.fetch() if micro_tracker is not None else None
+                if nonfinite_msg is None and micro_losses is not None and args.micro_loss_guard > 0.0:
+                    # Finite garbage: one micro-batch worse than a uniform guess. Skipped (or aborted) like a NaN.
+                    nonfinite_msg = _nfd.micro_loss_guard_reason(micro_losses, float(args.micro_loss_guard), step + 1)
                 step_skipped = nonfinite_msg is not None
 
                 def _abort_save_note() -> str:
@@ -6937,6 +6977,32 @@ def _main_body(
                 if step_skipped:
                     nonfinite_consecutive += 1
                     nonfinite_skipped_total += 1
+                    if args.nonfinite_diagnose and _nfd is not None and is_main_process:
+                        # Before anything changes: the weights and the accumulated gradients are still this step's.
+                        def _diag_forward(dx: torch.Tensor, dy: torch.Tensor) -> torch.Tensor:
+                            with training_autocast(
+                                device,
+                                cache_enabled=not args.grad_checkpoint,
+                                cpu_bf16=bool(lowprec_opts["sr_bf16_weights"] and device.type == "cpu"),
+                            ):
+                                return train_model(input_ids=dx, labels=dy).loss
+
+                        _diag_rec = _nfd.diagnose_step(
+                            model=unwrap_model(model),
+                            forward_loss=_diag_forward,
+                            tracker=micro_tracker,
+                            step_label=step + 1,
+                            reason=str(nonfinite_msg),
+                            grad_norm=grad_norm,
+                            out_dir=Path(args.out) if getattr(args, "out", None) else None,
+                            micro_loss_limit=float(args.micro_loss_guard),
+                        )
+                        _log_event("nonfinite_diag", step=step + 1, **_diag_rec)
+                        safe_print(
+                            f"NONFINITE_DIAG step={step + 1} bad_micro={_diag_rec.get('micro_nonfinite_idx')} "
+                            f"replays={_diag_rec.get('replays')} grad_nonfinite_params={_diag_rec.get('grad_nonfinite_params')} "
+                            f"param_nonfinite_params={_diag_rec.get('param_nonfinite_params')}"
+                        )
                     if args.nonfinite_policy == "raise":
                         nonfinite_abort = True
                         raise NonFiniteStepAbort(
@@ -6974,6 +7040,28 @@ def _main_body(
                 else:
                     nonfinite_consecutive = 0
                     last_finite_loss = last_train_loss
+                    if grad_norm_hist is not None:
+                        _spike = grad_norm_hist.spike_ratio(grad_norm)
+                        if (
+                            args.nonfinite_diagnose
+                            and _spike is not None
+                            and _spike >= _nfd.GRAD_SPIKE_REPORT_FACTOR
+                            and is_main_process
+                        ):
+                            # Report only: which parameters carry the spike (the step is applied as usual).
+                            try:
+                                _log_event(
+                                    "grad_spike_diag",
+                                    step=step + 1,
+                                    grad_norm=round(grad_norm, 6),
+                                    ratio=round(_spike, 2),
+                                    loss=round(last_train_loss, 6),
+                                    **(_nfd.micro_loss_stats(micro_losses) if micro_losses else {}),
+                                    **_nfd.grad_norm_breakdown(unwrap_model(model)),
+                                )
+                            except Exception as _spike_exc:  # noqa: BLE001 - a report must not end the run
+                                safe_print(f"WARNING: grad_spike_diag failed: {type(_spike_exc).__name__}: {_spike_exc}")
+                        grad_norm_hist.accept(grad_norm)
                     clip_window["steps"] += 1
                     if grad_norm > args.grad_clip:
                         clip_window["clipped"] += 1
@@ -7283,6 +7371,7 @@ def _main_body(
                         epoch=epoch_now,
                         seq_len=cur_seq,
                         grad_norm=round(grad_norm, 6),
+                        **(_nfd.micro_loss_fields(micro_losses) if (_nfd is not None and micro_losses) else {}),
                         clip_frac=round(clip_window["clipped"] / clip_window["steps"], 4) if clip_window["steps"] else None,
                         **({"nonfinite_skipped_total": nonfinite_skipped_total} if nonfinite_skipped_total else {}),
                         **cuda_memory_fields(device),
