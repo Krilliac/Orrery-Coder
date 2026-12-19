@@ -117,6 +117,7 @@ from orrery.data_pipeline import (  # noqa: E402
     sidecar_specs_from_manifest,
     verify_manifest,
 )
+from orrery.doc_views import check_doc_views  # noqa: E402
 from orrery.family_mix import (  # noqa: E402
     EXHAUSTION_POLICIES,
     FamilyMember,
@@ -3512,6 +3513,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow the run to read the training data more than once (each new epoch starts at a seeded offset)",
     )
+    parser.add_argument(
+        "--max-doc-views",
+        type=float,
+        default=4.0,
+        help="Refuse to launch when a document would be shown more than this many times over the whole run (the shard "
+        "set's per-language repeat from the manifest times the passes the run makes over the set). Stage 1 trained "
+        "15e9 tokens on a 5.05e9-token set, so languages capped at 4 copies were seen ~12 times. 0 disables the "
+        "check; it does not apply to --data-families or manifests without mix.per_language",
+    )
     parser.add_argument("--worker-rank", type=int, default=0)
     parser.add_argument(
         "--worker-loader-state",
@@ -3982,6 +3992,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--grad-accum", args.grad_accum, 1)
     at_least("--steps", args.steps, 1)
     at_least("--total-tokens", args.total_tokens, 1)
+    at_least("--max-doc-views", getattr(args, "max_doc_views", 0.0), 0)
     at_least("--num-recursions", args.num_recursions, 1)
     at_least("--val-batches", args.val_batches, 1)
     at_least("--eval-batch-size", getattr(args, "eval_batch_size", None), 1)
@@ -6576,6 +6587,24 @@ def _main_body(
                     raise ValueError(
                         shortfall + "Prepare more shards, shorten the run, or pass --allow-epochs to train over the data again."
                     )
+
+        # Repeat guard: a document must not be shown more than --max-doc-views times over the whole run. Run-global
+        # tokens (the global --total-tokens across DiLoCo/DDP workers) over the whole shard set's train tokens, not a
+        # worker slice. The --data-families path has its own repeat semantics and is not covered.
+        if shard_loader is not None and not family_specs and manifest_info is not None:
+            tokens_per_step_global = args.batch_size * args.seq_len * args.grad_accum * max(1, int(args.world_size))
+            run_tokens = (
+                min(int(args.total_tokens), int(args.steps) * tokens_per_step_global)
+                if token_keyed
+                else int(args.steps) * tokens_per_step_global
+            )
+            top_views = check_doc_views(manifest_info, run_tokens, args.max_doc_views)
+            if top_views is not None:
+                print(
+                    f"Doc views: at most {top_views[1]:.2f}x per document ({top_views[0]}) over {run_tokens:,} run "
+                    f"tokens (cap {args.max_doc_views:g}).",
+                    flush=True,
+                )
 
         # Every start-up check has passed (tokenizer, manifest, resume settings, token budget): only now
         # does this trajectory get its identity and write anything next to the states.

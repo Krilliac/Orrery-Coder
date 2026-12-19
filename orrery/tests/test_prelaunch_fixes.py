@@ -1258,3 +1258,35 @@ def test_state_pickled_under_numpy1_module_path_loads(tmp_path, monkeypatch):
 
     assert b"numpy.core.multiarray" in zipfile.ZipFile(path).read([n for n in zipfile.ZipFile(path).namelist() if n.endswith("data.pkl")][0])
     assert checkpointing.load_state_file(path)["rng_state"]["numpy"][0] == "MT19937"
+
+
+def _add_mix_to_manifest(data_dir, effective_repeat: float) -> None:
+    path = data_dir / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    train = int(manifest["token_counts"]["train"])
+    manifest["mix"] = {
+        "max_repeat": 4,
+        "per_language": {"cmake": {"actual_train_tokens": train, "effective_repeat": effective_repeat, "tokens_available": train}},
+    }
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_launch_refuses_a_run_that_shows_documents_too_often(run_env):
+    _add_mix_to_manifest(run_env["data"], 4.0)
+    train_tokens = int(json.loads((run_env["data"] / "manifest.json").read_text(encoding="utf-8"))["token_counts"]["train"])
+    total = train_tokens * 3  # three passes over a repeat-4 set: 12 views
+    with pytest.raises(ValueError, match=r"--max-doc-views 4.*cmake 12\.0x"):
+        train_lm.main(run_env["argv"]("--allow-epochs", "--total-tokens", str(total)))
+    assert not (run_env["out"] / "runs").exists()  # refused before anything was written
+
+
+def test_launch_with_the_cap_disabled_trains(run_env, capsys):
+    _add_mix_to_manifest(run_env["data"], 4.0)
+    train_lm.main(run_env["argv"]("--allow-epochs", "--steps", "2", "--max-doc-views", "0"))
+    assert "Doc views:" not in capsys.readouterr().out
+
+
+def test_launch_prints_the_doc_views_line_when_the_check_passes(run_env, capsys):
+    _add_mix_to_manifest(run_env["data"], 1.0)
+    train_lm.main(run_env["argv"]("--steps", "2"))
+    assert "Doc views: at most" in capsys.readouterr().out
