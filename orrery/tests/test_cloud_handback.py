@@ -329,6 +329,8 @@ def test_convert_cloud_state_and_resume_the_coordinator(world, tmp_path):
     assert set(coord["momentum"]) == set(p_coord["momentum"])
     assert all(float(t.abs().max()) == 0.0 and t.shape == p_coord["momentum"][k].shape for k, t in coord["momentum"].items())
     assert coord["outer_ef"] == {} and "round_anchor" not in coord and coord["training_complete"] is False
+    assert not {"main_ps_last", "main_ps_tensor_last", "delta_gate_reject_streak"} & set(coord)
+    assert receipt["reset"]["diloco_delta_gate_reference"].startswith("cleared")
     assert coord["sync_rounds"] == p_coord["sync_rounds"]
     # Step / token mapping, local data position, the local run's identity checks.
     assert new["step"] == 4 + cloud_step and new["tokens_seen"] == 4 * TPS + cloud_tokens
