@@ -21,6 +21,7 @@ of a binary.  Only skips whose reason matches ``_STRUCTURAL_SKIP`` are exempt: t
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -70,7 +71,23 @@ KNOWN_FAILURES = {
 LOAD_SENSITIVE = frozenset({
     "orrery/tests/test_zerogpu_bench.py::test_charge_if_under_cap_is_atomic_across_threads",
     "orrery/tests/test_zerogpu_bench.py::test_two_processes_charging_concurrently_lose_nothing_and_respect_the_cap",
+    # Wall clock: an 18 s budget measured from launch covers staging, model build, the steps and the final flush through
+    # the fake hub's 1.8 s commits. The margin only grows to 3x the measured upload after the first background upload, so
+    # on a loaded host step 1 plus the final flush ends past the budget (measured 26.8 s with 1 step done). The stop
+    # logic itself has unit coverage in test_hf_cloud_calibration.py and test_audit_cloud.py.
+    "orrery/tests/test_hf_pro_stream.py::test_b5_wall_deadline_with_slow_upload_and_sigterm_flush",
 })
+
+
+@pytest.fixture(autouse=True)
+def _restore_sys_path():
+    """Undo ``sys.path`` edits a test leaves behind.  ``run_remote_worker`` prepends its staged copy of ``orrery/`` (no
+    ``tests`` package), and a later test that spawns a child then imports that copy: the child fails with
+    ``No module named 'orrery.tests'`` (test_zerogpu_bench kill simulation, 2026-12-19)."""
+    saved = list(sys.path)
+    yield
+    sys.path[:] = saved
+
 
 _torch_cache: dict[Path, bool] = {}
 

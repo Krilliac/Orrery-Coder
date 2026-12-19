@@ -199,7 +199,7 @@ assigns every test one tier marker, so no test file carries it by hand:
 | Tier | Marker | Contents | Run when | Command |
 |---|---|---|---|---|
 | Fast | `fast` | Pure-Python manifests, flags, metrics, data tooling; builds no model, but needs CPU torch installed (many modules import it through transformers) | Every pull request (CI) | `python -m pytest -m "fast and not load_sensitive"` |
-| CPU model | `cpu_model` | Tiny model, masking, cache, export schema and round-trip, resume (modules that import torch) | Model or export changes | `python -m pytest -m cpu_model` |
+| CPU model | `cpu_model` | Tiny model, masking, cache, export schema and round-trip, resume (modules that import torch) | Every pull request (CI) | `python -m pytest -m "cpu_model and not load_sensitive"` |
 | Backend | `backend` | CUDA, ROCm and DirectML kernels and precision paths; skips on CPU with the reason | Changes that touch supported devices, on a GPU host | `python -m pytest -m backend` |
 | Release | `release` | llama.cpp native parity, real quantize/server runs, isolation VMs, real tokenizers, real data and eval files, populated data caches | Certified model releases | `python -m pytest -m release --require-release-no-skips` |
 
@@ -213,10 +213,10 @@ Viewer tests: `for f in orrery/tests/js/*.test.mjs; do node --test "$f"; done` (
   cannot pass on skips alone. The only exempt skips are either/or branches of one test that always skip on one side
   (`_STRUCTURAL_SKIP` in `conftest.py`).
 * Known failures are `xfail(strict=False)` with a reason in `conftest.py` (`KNOWN_FAILURES`) and show in the `-rx` summary.
-  `load_sensitive` marks two concurrency tests in `test_zerogpu_bench.py` that flake under host load; run them with
-  `-m load_sensitive`.
-* CI (`.github/workflows/tests.yml`) first collects the whole suite, then runs the fast tier in five path shards on
-  Ubuntu and Windows, plus the viewer tests, with CPU torch and `requirements-ci.txt`, a subset that omits Triton,
+  `load_sensitive` marks tests whose result depends on host load (two concurrency tests in `test_zerogpu_bench.py`, the
+  wall-clock deadline test in `test_hf_pro_stream.py`, and commit-heavy tests); run them with `-m load_sensitive`.
+* CI (`.github/workflows/tests.yml`) first collects the whole suite, then runs the fast tier in five path shards and the
+  cpu_model tier in three on Ubuntu and Windows, plus the viewer tests, with CPU torch and `requirements-ci.txt`, a subset that omits Triton,
   Flash Linear Attention and TorchAO. Commit-heavy tests are `load_sensitive` and stay out of the fast tier.
 * `orrery-round11/12/13`, `checkpoints/`, `docs/` and `notices/` hold no active tests and are excluded from
   collection (`norecursedirs` in `pytest.ini`).
