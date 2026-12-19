@@ -22,6 +22,7 @@ import executors as ex  # noqa: E402
 import fetch_multipl_e as fetch  # noqa: E402
 import run_multilang_eval as rme  # noqa: E402
 from orrery import execution_guard as guard  # noqa: E402
+from orrery import process_containment as pc  # noqa: E402
 
 TOKEN = "ORRERY_COMPLETE_" + "ab" * 24
 
@@ -53,6 +54,10 @@ def test_powershell_helper_compares_case_sensitively():
 
 
 @pytest.mark.skipif(not ex.detect_toolchains()["ps1"].available, reason="pwsh missing")
+# on POSIX a managed runtime (pwsh) only runs through the sample launcher; without it the result is a fail-closed
+# infra_error (executors.run_process), the same rule as test_managed_runtime_infra.needs_managed
+@pytest.mark.skipif(sys.platform != "win32" and bool(pc.launcher_unavailable_reason()),
+                    reason="POSIX managed runtimes need the sample launcher (ORRERY_SAMPLE_SOCKET / ORRERY_SAMPLE_SCRATCH)")
 def test_powershell_identity_completion_no_longer_passes_case_sensitive_task():
     rows = {r["name"]: r for r in rme.load_problems(rme.SUITES["powershell_suite"][1])}
     row = next(r for n, r in rows.items() if n.endswith("ConvertTo-TitleWords"))

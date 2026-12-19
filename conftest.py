@@ -20,7 +20,9 @@ of a binary.  Only skips whose reason matches ``_STRUCTURAL_SKIP`` are exempt: t
 """
 from __future__ import annotations
 
+import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -67,10 +69,37 @@ KNOWN_FAILURES = {
     "orrery-zero/ladder/test_recall_ladder.py::"
     "test_probe_and_restamp_modules_stay_out_of_the_hashed_import_closure": _RECALL,
 }
+# Failures seen only on GitHub's hosted Windows runner, never on a developer host: xfail there and nowhere else, so
+# the tests keep their full force on every machine where they pass.
+_HIDE_WINDOWS_RUNNER = ("Pre-existing on the windows-latest GitHub runner only (first cpu_model CI run, PR #29): inside "
+                        "Sandbox(hide=['awk']) awk is hidden correctly, but sed and pipelines then exit 127 with empty "
+                        "stdout and stderr. Passes on the Windows developer host, also with the sandbox on a different "
+                        "volume from Git (copied rather than hard-linked mirror). Cause on the runner not found yet.")
+KNOWN_CI_RUNNER_FAILURES = {
+    "orrery-zero/tooluse/test_tooluse.py::test_hide_makes_a_tool_really_missing_and_leaves_the_rest": _HIDE_WINDOWS_RUNNER,
+    "orrery-zero/tooluse/test_tooluse.py::test_pipelines_and_background_jobs_work_while_a_tool_is_hidden": _HIDE_WINDOWS_RUNNER,
+}
+_ON_WINDOWS_CI_RUNNER = sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true"
 LOAD_SENSITIVE = frozenset({
     "orrery/tests/test_zerogpu_bench.py::test_charge_if_under_cap_is_atomic_across_threads",
     "orrery/tests/test_zerogpu_bench.py::test_two_processes_charging_concurrently_lose_nothing_and_respect_the_cap",
+    # Wall clock: an 18 s budget measured from launch covers staging, model build, the steps and the final flush through
+    # the fake hub's 1.8 s commits. The margin only grows to 3x the measured upload after the first background upload, so
+    # on a loaded host step 1 plus the final flush ends past the budget (measured 26.8 s with 1 step done). The stop
+    # logic itself has unit coverage in test_hf_cloud_calibration.py and test_audit_cloud.py.
+    "orrery/tests/test_hf_pro_stream.py::test_b5_wall_deadline_with_slow_upload_and_sigterm_flush",
 })
+
+
+@pytest.fixture(autouse=True)
+def _restore_sys_path():
+    """Undo ``sys.path`` edits a test leaves behind.  ``run_remote_worker`` prepends its staged copy of ``orrery/`` (no
+    ``tests`` package), and a later test that spawns a child then imports that copy: the child fails with
+    ``No module named 'orrery.tests'`` (test_zerogpu_bench kill simulation, 2026-12-19)."""
+    saved = list(sys.path)
+    yield
+    sys.path[:] = saved
+
 
 _torch_cache: dict[Path, bool] = {}
 
@@ -118,6 +147,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         base = nodeid.split("[", 1)[0]
         if base in KNOWN_FAILURES:
             item.add_marker(pytest.mark.xfail(reason=KNOWN_FAILURES[base], strict=False, raises=AssertionError))
+        if _ON_WINDOWS_CI_RUNNER and base in KNOWN_CI_RUNNER_FAILURES:
+            item.add_marker(pytest.mark.xfail(reason=KNOWN_CI_RUNNER_FAILURES[base], strict=False, raises=AssertionError))
         if base in LOAD_SENSITIVE:
             item.add_marker(pytest.mark.load_sensitive)
 
