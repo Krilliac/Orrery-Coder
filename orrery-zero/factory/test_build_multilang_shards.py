@@ -853,7 +853,11 @@ def test_pinned_manifest_records_provenance(tmp_path):
     man2, _ = _run_pinned(tmp_path, raw, pin)
     rec = man2["heldout_pin"]
     assert rec["source_sha256"] == hashlib.sha256(pin.read_bytes()).hexdigest()
-    assert rec["source"].endswith(M.SPLIT_MANIFEST_NAME) and rec["source"].startswith("<WORK>/")
+    # The pin lives outside the split dir, so it gets an external label. That label keeps the basename unless the
+    # path may name a user (any "users"/"home" component, e.g. a temp dir under C:\Users), when it says "input".
+    from orrery.artifact_paths import _may_name_a_user
+    want_name = "input" if _may_name_a_user(pin.resolve()) else M.SPLIT_MANIFEST_NAME
+    assert rec["source"].startswith("<WORK>/") and rec["source"].endswith("/" + want_name)
     assert rec["source_heldout_repo_list_sha256"] == man1["heldout_repo_list_sha256"]
     assert rec["source_generation_dir"] == man1["generation_dir"]
     assert rec["languages"]["python"]["pinned"] == len(man1["languages"]["python"]["heldout_repos_list"])
