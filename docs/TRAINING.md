@@ -58,7 +58,9 @@ language's `effective_repeat` from the manifest by the passes the run makes over
 train tokens) and stops before anything is written when the product exceeds the cap. Build the shards to the run's
 token target (`--total-tokens` in the shard builder), lower the run's tokens, or pass a higher `--max-doc-views`.
 It does not apply to `--data-families`. Runs started before this change have no `max_doc_views` in their saved run_config and resume
-without the check (a line is printed). On new runs set the cap with `--max-doc-views N` (default 4.0; 0 disables).
+without the check (a line is printed); their later states record `max_doc_views: null`, so every later resume of that
+lineage stays exempt. A weights-only `--resume <HF dir>` starts a new lineage and is checked: pass `--max-doc-views 0`
+there if an older run is continued that way. On new runs set the cap with `--max-doc-views N` (default 4.0; 0 disables).
 
 A decontamination proof file exists for this shard set; its contents were not re-checked for this
 document. Older manifests in the repository describe earlier corpora and must not be used for this run:

@@ -1302,6 +1302,14 @@ def test_resume_of_a_run_that_predates_the_cap_is_not_refused(run_env, capsys):
     capsys.readouterr()
     assert _resume(run_env, legacy)["steps_completed"] == 4
     assert "started before --max-doc-views existed" in capsys.readouterr().out
+    # A resumed session saves states of the same lineage; resuming one of those must stay exempt too (the relay
+    # chains bursts this way). They record None, not the current cap.
+    _resume(run_env, legacy, "--steps", "6", "--allow-resume-mismatch")
+    newest = sorted(run_env["out"].glob("runs/*/*.pt"), key=lambda p: p.stat().st_mtime)[-1]
+    assert torch.load(newest, map_location="cpu", weights_only=False)["extra"]["run_config"]["max_doc_views"] is None
+    capsys.readouterr()
+    _resume(run_env, newest, "--steps", "8", "--allow-resume-mismatch")
+    assert "started before --max-doc-views existed" in capsys.readouterr().out
 
 
 def _first_run_with(run_env, *extra):

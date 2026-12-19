@@ -6005,7 +6005,11 @@ def _main_body(
 
             def _check_resume(extra: dict[str, Any]) -> None:
                 # A state written before --max-doc-views existed carries no such key: that run predates the cap.
-                resume_doc_cap["recorded"] = "max_doc_views" in dict(extra.get("run_config") or {})
+                # Its later states record None (not the current cap), so every later resume of the same lineage
+                # stays exempt, not just the first one.
+                resume_doc_cap["recorded"] = dict(extra.get("run_config") or {}).get("max_doc_views") is not None
+                if not resume_doc_cap["recorded"]:
+                    run_config["max_doc_views"] = None
                 if args.optimizer == "muon" and getattr(args, "ns_bucket_mib", None) is None:
                     # No explicit --ns-bucket-mib: continue with the cap the state was written under. A state that
                     # recorded none predates the cap (uncapped), and the auto cap would change its rounding.
