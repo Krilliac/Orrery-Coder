@@ -25,8 +25,8 @@ tool refuses (exit 2) when no scored token maps to a named language.
 
 Checkpoints are Hugging Face export directories (``OrreryForCausalLM.from_pretrained``), loaded in float32 and freed one
 at a time. ``--average`` writes the uniform average (``orrery.average_checkpoints``) to a temporary directory, scores it
-and deletes it (a failed deletion is reported loudly on stderr). CPU is the default and the only device the tool was
-tested on; the tool does not hide GPUs itself, so the CALLER sets ``CUDA_VISIBLE_DEVICES=-1`` for a CPU-only run.
+and deletes it (a failed deletion is reported loudly on stderr). CPU is the default; each model is moved to ``--device``.
+The tool does not hide GPUs itself, so the CALLER sets ``CUDA_VISIBLE_DEVICES=-1`` for a CPU-only run.
 ``--verify-trainer`` exits 3 when the trainer's own ``evaluate_val`` disagrees beyond ``VERIFY_REL_TOL``.
 """
 from __future__ import annotations
@@ -520,7 +520,8 @@ def evaluate_checkpoints(
     results: list[dict[str, Any]] = []
     for label, source, loader in entries:
         progress(f"loading {label}")
-        model = loader()
+        # score_model moves only the batches, so the model must be on ``device`` (else --device cuda fails in forward).
+        model = loader().to(device)
         try:
             score = score_model(model, attr, device)
             res = result_for(label, source, attr, score, top_docs=top_docs)

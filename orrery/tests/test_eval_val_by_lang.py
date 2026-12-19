@@ -154,6 +154,36 @@ def test_verify_trainer_block_reports_agreement(tok, table, tmp_path):
     assert chk["tokens_match"] and chk["bytes_match"] and chk["rel_diff"] < 1e-5
 
 
+def test_each_model_is_moved_to_the_scoring_device(tok, table, tmp_path, monkeypatch):
+    # score_model moves only the batches; a model left on the CPU fails in forward under --device cuda.
+    val, _ = _row_doc_slice(tok, tmp_path)
+    batches = evl.load_val_slice(val, seq_len=SEQ, batch_size=1, eval_batch_size=2, val_tokens=10**6, max_batches=None)
+    attr = evl.build_attribution(batches, table, BOS, _decode(tok))
+    seen: list[torch.device] = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_score(model, attr_, device):
+        seen.append(next(model.parameters()).device)
+        raise _Stop
+
+    monkeypatch.setattr(evl, "score_model", fake_score)
+    with pytest.raises(_Stop):
+        evl.evaluate_checkpoints([("m", {}, lambda: _model(2))], attr, torch.device("meta"))
+    assert seen == [torch.device("meta")]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_cuda_scoring_matches_cpu(tok, table, tmp_path):
+    val, _ = _row_doc_slice(tok, tmp_path)
+    batches = evl.load_val_slice(val, seq_len=SEQ, batch_size=1, eval_batch_size=2, val_tokens=10**6, max_batches=None)
+    attr = evl.build_attribution(batches, table, BOS, _decode(tok))
+    (cpu,) = evl.evaluate_checkpoints([("m", {}, lambda: _model(2))], attr, CPU)
+    (gpu,) = evl.evaluate_checkpoints([("m", {}, lambda: _model(2))], attr, torch.device("cuda"))
+    assert gpu["overall"]["bpb"] == pytest.approx(cpu["overall"]["bpb"], rel=1e-3)
+
+
 # --------------------------------------------------------------------------------------
 # per-language attribution
 # --------------------------------------------------------------------------------------
