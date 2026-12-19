@@ -250,8 +250,9 @@ def test_token_weighted_outer_aggregation_boundary_cases(
     base = _TinyTiedModel(d=64, vocab=128, seed=5)
     w0_init = {k: v.clone() for k, v in sl.canonical_state_dict(base).items() if k not in sl.tied_state_aliases(base)}
 
+    # delta_norm_gate=0: these synthetic per-step norms differ by 12x, which the default delta-norm gate would skip.
     coord = sl.AsymmetricDiLoCoCoordinator(
-        base, outer_lr=1.0, outer_momentum=0.0, momentum_dtype="fp32", pull_codec="fp32_exact"
+        base, outer_lr=1.0, outer_momentum=0.0, momentum_dtype="fp32", pull_codec="fp32_exact", delta_norm_gate=0
     )
     # Construct known local displacements d0 (Main) and d1 (Remote).
     d0_map = {k: torch.full_like(v, 0.02) for k, v in w0_init.items()}

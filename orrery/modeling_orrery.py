@@ -5514,11 +5514,20 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         Optionally converts linear weights to Blackwell low-precision (`fp8_tw`, `mxfp8`, `int4`, `nvfp4`).
         Returns status metadata; leaves non-eligible or CPU models untouched when called safely via try/except.
         """
-        from orrery.low_precision import (
-            OrreryFastInferenceEngine,
-            is_fast_engine_eligible,
-            quantize_model_for_inference,
-        )
+        # Inside try/except on purpose: transformers' trust_remote_code loader (check_imports) rejects any import of
+        # a package it cannot find unless the import sits in a try block, and a saved checkpoint's copy of this file
+        # must load standalone, without the orrery package installed. The fast engine itself does need the package.
+        try:
+            from orrery.low_precision import (
+                OrreryFastInferenceEngine,
+                is_fast_engine_eligible,
+                quantize_model_for_inference,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "enable_fast_inference needs the orrery package (orrery.low_precision); it is not available when "
+                "the model was loaded standalone via trust_remote_code."
+            ) from exc
 
         if self.model.embed_tokens.weight.device.type != "cuda":
             raise ValueError("enable_fast_inference requires the model to be placed on a CUDA device.")

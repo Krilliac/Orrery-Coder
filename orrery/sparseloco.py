@@ -1203,6 +1203,14 @@ def iter_unpack_int4_delta(
     return _gen()
 
 
+_DELTA_NORM_TENSOR_MIN_NUMEL = 4096
+
+
+def _finite_or_none(x: float | None) -> float | None:
+    """JSON-safe float for round records: None for missing or non-finite values."""
+    return float(x) if x is not None and math.isfinite(x) else None
+
+
 def iter_unpack_v2_delta(
     tensors: Mapping[str, torch.Tensor],
     meta: Mapping[str, Any],
@@ -1468,6 +1476,8 @@ class AsymmetricDiLoCoCoordinator:
         merge_weights: str = "convex",
         min_remote_steps: int = 4,
         min_remote_steps_frac: float = 0.25,
+        delta_norm_gate: float = 8.0,
+        delta_norm_tensor_gate: float = 0.0,
     ) -> None:
         if pull_codec not in ("int4_g64", "fp32_exact"):
             raise ValueError(f"pull_codec must be 'int4_g64' or 'fp32_exact', got {pull_codec!r}")
@@ -1477,6 +1487,9 @@ class AsymmetricDiLoCoCoordinator:
             raise ValueError(f"min_remote_steps must be >= 1, got {min_remote_steps}")
         if not (math.isfinite(float(min_remote_steps_frac)) and 0.0 <= float(min_remote_steps_frac) <= 1.0):
             raise ValueError(f"min_remote_steps_frac must be in [0, 1], got {min_remote_steps_frac}")
+        for _gate_name, _gate_val in (("delta_norm_gate", delta_norm_gate), ("delta_norm_tensor_gate", delta_norm_tensor_gate)):
+            if not (math.isfinite(float(_gate_val)) and (float(_gate_val) == 0.0 or float(_gate_val) >= 1.0)):
+                raise ValueError(f"{_gate_name} must be 0 (disabled) or finite >= 1, got {_gate_val}")
         if not (math.isfinite(float(outer_lr)) and float(outer_lr) > 0.0):
             raise ValueError(f"outer_lr must be finite > 0, got {outer_lr}")
         if not (0.0 <= float(outer_momentum) < 1.0):
@@ -1491,6 +1504,16 @@ class AsymmetricDiLoCoCoordinator:
         self.merge_weights = str(merge_weights)
         self.min_remote_steps = int(min_remote_steps)
         self.min_remote_steps_frac = float(min_remote_steps_frac)
+        self.delta_norm_gate = float(delta_norm_gate)
+        self.delta_norm_tensor_gate = float(delta_norm_tensor_gate)
+        # Main's per-step delta norms of the previous round (global, per tensor); checkpointed in the coordinator
+        # state (main_ps_last / main_ps_tensor_last / delta_gate_reject_streak). "current_main" (measure Main's current delta
+        # instead) is used only after a fresh start, after loading an older checkpoint without these keys, or after a reset
+        # (reset_global_position, cloud hand-back).
+        self._main_ps_last: float | None = None
+        self._main_ps_tensor_last: dict[str, float] = {}
+        # Consecutive remote pushes skipped by the delta-norm/non-finite gate (logged so a persistently bad worker is visible).
+        self._delta_gate_reject_streak = 0
         self.outer_lr = float(outer_lr)
         self.outer_momentum = float(outer_momentum)
         self.auto_outer_lr = bool(auto_outer_lr)
@@ -1644,6 +1667,10 @@ class AsymmetricDiLoCoCoordinator:
             self.fp8_decay_active = self._compute_fp8_decay_active(new_pos)
             total = self._effective_total_tokens()
             self.training_complete = bool(total > 0 and new_pos >= total)
+            # The schedule position moved, so the previous-round delta-gate reference is stale.
+            self._main_ps_last = None
+            self._main_ps_tensor_last = {}
+            self._delta_gate_reject_streak = 0
         return previous
 
     def schedule_state(self, global_tokens: int | None = None) -> dict[str, Any]:
@@ -1977,6 +2004,113 @@ class AsymmetricDiLoCoCoordinator:
                         "Skipping remote delta from %s: %d steps < required %d (main_steps=%d); merging Main solo",
                         r_wid, r_steps, remote_min_steps_required, int(main_steps),
                     )
+            # Delta-size gate: a finite but wrong remote delta (hung or garbled eGPU computation) passes the format and
+            # finiteness checks, so compare its per-step L2 norm with Main's per-step norm from the previous round (or,
+            # when no reference exists: a fresh start, an older checkpoint without it, or a reset, Main's current delta). Non-finite norms always reject. Runs
+            # on a FRESH decode iterator (the merge iterator stays unconsumed), one tensor alive at a time, before any
+            # state is mutated. A rejection is handled exactly like too_few_steps (solo merge, weight 0, live peer still
+            # gets the pull). Per-tensor ratios are always computed and logged; they only gate when the tensor gate > 0.
+            norm_ran = False
+            norm_global = norm_global_ps = 0.0
+            norm_ratio: float | None = None
+            norm_ref_source: str | None = None
+            norm_worst_key: str | None = None
+            norm_worst_rel: float | None = None
+            norm_nonfinite_key: str | None = None
+            norm_prepass_s = 0.0
+            if remote_participated and push_tensors is not None and push_meta is not None:
+                norm_ran = True
+                norm_started_at = time.perf_counter()
+                r_norms: dict[str, tuple[float, int]] = {}
+                r_sum_sq = 0.0
+                for nk, nv in iter_unpack_v2_delta(push_tensors, push_meta, self.weights):
+                    if not self.weights[nk].is_floating_point():
+                        continue
+                    n_k = float(torch.linalg.vector_norm(nv).item())
+                    if not math.isfinite(n_k):
+                        norm_nonfinite_key = nk
+                        break
+                    r_norms[nk] = (n_k, int(nv.numel()))
+                    r_sum_sq += n_k * n_k
+                    del nv
+                if norm_nonfinite_key is None:
+                    norm_global = math.sqrt(r_sum_sq)
+                    if not math.isfinite(norm_global):
+                        norm_nonfinite_key = "<global>"
+                    norm_global_ps = norm_global / float(r_steps)
+                main_ref_ps: float | None = self._main_ps_last
+                main_ref_tensor_ps: dict[str, float] = self._main_ps_tensor_last
+                if norm_nonfinite_key is None:
+                    if main_ref_ps is not None:
+                        norm_ref_source = "previous_round"
+                    else:
+                        norm_ref_source = "current_main"
+                        main_ref_tensor_ps = {}
+                        m_sq = 0.0
+                        for mk, mref in self.weights.items():
+                            if not mref.is_floating_point():
+                                continue
+                            m_n = float(
+                                torch.linalg.vector_norm(
+                                    mref - cur_main[mk].detach().float().cpu()
+                                ).item()
+                            )
+                            m_sq += m_n * m_n
+                            main_ref_tensor_ps[mk] = m_n / float(main_steps)
+                        main_ref_ps = math.sqrt(m_sq) / float(main_steps)
+                        if not math.isfinite(main_ref_ps):
+                            main_ref_ps = None
+                    if main_ref_ps is not None and main_ref_ps > 0.0:
+                        norm_ratio = norm_global_ps / main_ref_ps
+                    if norm_ratio is not None and norm_ratio > 0.0:
+                        worst_factor = 0.0
+                        for tk, (t_n, t_numel) in r_norms.items():
+                            t_ref = main_ref_tensor_ps.get(tk, 0.0)
+                            if t_numel < _DELTA_NORM_TENSOR_MIN_NUMEL or not (t_ref > 0.0):
+                                continue
+                            t_rel = (t_n / float(r_steps) / t_ref) / norm_ratio
+                            t_factor = max(t_rel, 1.0 / t_rel) if t_rel > 0.0 else float("inf")
+                            if t_factor > worst_factor:
+                                worst_factor = t_factor
+                                norm_worst_key = tk
+                                norm_worst_rel = t_rel
+                    del r_norms
+                norm_prepass_s = time.perf_counter() - norm_started_at
+                norm_reason: str | None = None
+                if norm_nonfinite_key is not None:
+                    norm_reason = "delta_nonfinite"
+                    # The pre-pass stopped before a global norm existed: report it as unknown, not 0.
+                    norm_global = float("nan")
+                    norm_global_ps = float("nan")
+                elif (
+                    self.delta_norm_gate > 0.0
+                    and norm_ratio is not None
+                    and (norm_ratio > self.delta_norm_gate or norm_ratio < 1.0 / self.delta_norm_gate)
+                ):
+                    norm_reason = "delta_norm_outlier"
+                elif (
+                    self.delta_norm_tensor_gate > 0.0
+                    and norm_worst_rel is not None
+                    and (
+                        norm_worst_rel > self.delta_norm_tensor_gate
+                        or norm_worst_rel < 1.0 / self.delta_norm_tensor_gate
+                    )
+                ):
+                    norm_reason = "delta_norm_tensor_outlier"
+                if norm_reason is not None:
+                    remote_skipped_reason = norm_reason
+                    skipped_r_tokens = r_tokens
+                    skipped_r_steps = r_steps
+                    remote_participated = False
+                    _LOGGER.warning(
+                        "Skipping remote delta from %s: %s (nonfinite tensor %s, remote norm/step %s, ratio to Main %s "
+                        "(%s); worst tensor %s rel ratio %s; gates %.3g/%.3g); merging Main solo",
+                        r_wid, norm_reason, norm_nonfinite_key,
+                        "unknown" if not math.isfinite(norm_global_ps) else f"{norm_global_ps:.6g}",
+                        "n/a" if norm_ratio is None else f"{norm_ratio:.3f}", norm_ref_source,
+                        norm_worst_key, "n/a" if norm_worst_rel is None else f"{norm_worst_rel:.3f}",
+                        self.delta_norm_gate, self.delta_norm_tensor_gate,
+                    )
             if remote_participated:
                 if self.merge_weights == "fednova":
                     b0 = float(main_tokens) / float(main_steps)
@@ -2039,6 +2173,8 @@ class AsymmetricDiLoCoCoordinator:
 
             merge_started_at = time.perf_counter()
             readback_s = writeback_s = 0.0
+            main_sq_sum = 0.0
+            main_tensor_ps: dict[str, float] = {}
             for k, ref in self.weights.items():
                 if not ref.is_floating_point():
                     continue
@@ -2048,6 +2184,9 @@ class AsymmetricDiLoCoCoordinator:
                 readback_s += time.perf_counter() - transfer_start
                 d0 = ref - main_value
                 del main_value
+                d0_norm = float(torch.linalg.vector_norm(d0).item())
+                main_sq_sum += d0_norm * d0_norm
+                main_tensor_ps[k] = d0_norm / float(main_steps)
                 if remote_participated:
                     d1 = _next_remote(k)
                     d_comb = d0 * w_main + d1 * w_remote
@@ -2114,6 +2253,11 @@ class AsymmetricDiLoCoCoordinator:
             if remote_participated:
                 self.remote_sync_rounds += 1
                 self.r_ema = r_ema_next
+            main_norm = math.sqrt(main_sq_sum)
+            main_norm_ps = main_norm / float(main_steps)
+            if math.isfinite(main_norm_ps):
+                self._main_ps_last = main_norm_ps
+                self._main_ps_tensor_last = main_tensor_ps
             self.global_tokens_seen += int(main_tokens) + (r_tokens if remote_participated else 0)
             self.total_inner_steps += int(main_steps) + (r_steps if remote_participated else 0)
             sched = self.schedule_state()
@@ -2249,7 +2393,23 @@ class AsymmetricDiLoCoCoordinator:
                 rec["remote_skipped_reason"] = remote_skipped_reason
                 rec["remote_skipped_tokens"] = int(skipped_r_tokens)
                 rec["remote_skipped_steps"] = int(skipped_r_steps)
-                rec["remote_min_steps_required"] = int(remote_min_steps_required)
+                if remote_skipped_reason == "too_few_steps":
+                    rec["remote_min_steps_required"] = int(remote_min_steps_required)
+            rec["main_delta_norm"] = _finite_or_none(main_norm)
+            rec["main_delta_norm_per_step"] = _finite_or_none(main_norm_ps)
+            if norm_ran:
+                gate_rejected = remote_skipped_reason in ("delta_nonfinite", "delta_norm_outlier", "delta_norm_tensor_outlier")
+                self._delta_gate_reject_streak = self._delta_gate_reject_streak + 1 if gate_rejected else 0
+                rec["remote_delta_gate_reject_streak"] = self._delta_gate_reject_streak
+                rec["remote_delta_norm"] = _finite_or_none(norm_global)
+                rec["remote_delta_norm_per_step"] = _finite_or_none(norm_global_ps)
+                rec["remote_delta_norm_ratio"] = _finite_or_none(norm_ratio)
+                rec["remote_delta_ref_source"] = norm_ref_source
+                rec["remote_delta_worst_tensor"] = norm_worst_key
+                rec["remote_delta_worst_tensor_rel_ratio"] = _finite_or_none(norm_worst_rel)
+                rec["remote_delta_norm_s"] = norm_prepass_s
+                if norm_nonfinite_key is not None:
+                    rec["remote_delta_nonfinite_tensor"] = norm_nonfinite_key
             self.history.append(rec)
             # Attach pull payload only for direct in-process callers (not over network).
             if remote_push is not None and pull_tensors is not None and pull_meta is not None:
@@ -2322,6 +2482,9 @@ class AsymmetricDiLoCoCoordinator:
             "outer_ef": {k: snapshot_tensor(v) for k, v in self.outer_ef.items()},
             "sr_generator_state": self._sr_gen.get_state().cpu().clone(),
             "worker_stats": json.loads(json.dumps(self.worker_stats)),
+            "main_ps_last": None if self._main_ps_last is None else float(self._main_ps_last),
+            "main_ps_tensor_last": {str(k): float(v) for k, v in self._main_ps_tensor_last.items()},
+            "delta_gate_reject_streak": int(self._delta_gate_reject_streak),
             "history": history,
         }
         if include_round_anchor:
@@ -2378,6 +2541,18 @@ class AsymmetricDiLoCoCoordinator:
                 self._sr_gen.set_state(sr_state.cpu())
             self.worker_stats = dict(state.get("worker_stats") or {})
             self.history = list(state.get("history") or [])
+            # Finite and >= 0 round-trips exactly (the live code stores 0.0 for a tensor or round that did not move);
+            # NaN, inf and negatives are corrupt and fall back to the "current_main" reference.
+            saved_main_ps = state.get("main_ps_last")
+            self._main_ps_last = (
+                float(saved_main_ps) if saved_main_ps is not None and 0.0 <= float(saved_main_ps) < math.inf else None
+            )
+            self._main_ps_tensor_last = {
+                str(k): float(v)
+                for k, v in (state.get("main_ps_tensor_last") or {}).items()
+                if 0.0 <= float(v) < math.inf
+            }
+            self._delta_gate_reject_streak = max(0, int(state.get("delta_gate_reject_streak", 0)))
             if model is not None and not restored_anchor:
                 self._sync_weights_from_model_locked(model)
 

@@ -3781,6 +3781,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.25,
         help="Fraction of Main's round steps a remote push needs to be merged (see --diloco-min-remote-steps); in [0, 1]",
     )
+    parser.add_argument(
+        "--diloco-delta-norm-gate",
+        type=float,
+        default=8.0,
+        help="Skip (merge Main solo) a remote push whose per-step delta L2 norm is more than this factor above or below "
+        "Main's per-step delta norm from the previous round; 0 disables, otherwise finite >= 1. Non-finite remote "
+        "norms are always skipped. The norms are computed (one extra decode of the push, a few seconds per round at "
+        "1B parameters) and logged on every remote round even when both gates are 0",
+    )
+    parser.add_argument(
+        "--diloco-delta-norm-tensor-gate",
+        type=float,
+        default=0.0,
+        help="Skip (merge Main solo) a remote push when any tensor (>= 4096 elements) has a remote/Main per-step norm "
+        "ratio more than this factor away from the global ratio; 0 (default) only logs the ratios, otherwise finite >= 1",
+    )
     parser.add_argument("--diloco-sync-timeout", type=float, default=120.0, help="Seconds coordinator waits for remote worker push before continuing solo")
     parser.add_argument(
         "--diloco-heartbeat-timeout",
@@ -4068,6 +4084,10 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"--diloco-min-remote-steps must be >= 1, got {args.diloco_min_remote_steps}")
         if not (math.isfinite(float(getattr(args, "diloco_min_remote_steps_frac", 0.25))) and 0.0 <= float(args.diloco_min_remote_steps_frac) <= 1.0):
             problems.append(f"--diloco-min-remote-steps-frac must be in [0, 1], got {args.diloco_min_remote_steps_frac}")
+        for _dn_flag, _dn_default in (("diloco_delta_norm_gate", 8.0), ("diloco_delta_norm_tensor_gate", 0.0)):
+            _dn_val = float(getattr(args, _dn_flag, _dn_default))
+            if not (math.isfinite(_dn_val) and (_dn_val == 0.0 or _dn_val >= 1.0)):
+                problems.append(f"--{_dn_flag.replace('_', '-')} must be 0 (disabled) or finite >= 1, got {_dn_val}")
         if not (math.isfinite(float(getattr(args, "diloco_sync_timeout", 120.0))) and float(args.diloco_sync_timeout) > 0.0):
             problems.append(f"--diloco-sync-timeout must be finite > 0, got {args.diloco_sync_timeout}")
         hb_to = float(getattr(args, "diloco_heartbeat_timeout", DEFAULT_DILOCO_HEARTBEAT_TIMEOUT_S))
@@ -6297,6 +6317,8 @@ def _main_body(
                     merge_weights=str(getattr(args, "diloco_merge_weights", "convex")),
                     min_remote_steps=int(getattr(args, "diloco_min_remote_steps", 4)),
                     min_remote_steps_frac=float(getattr(args, "diloco_min_remote_steps_frac", 0.25)),
+                    delta_norm_gate=float(getattr(args, "diloco_delta_norm_gate", 8.0)),
+                    delta_norm_tensor_gate=float(getattr(args, "diloco_delta_norm_tensor_gate", 0.0)),
                     fp8_decay_to_bf16_frac=float(lowprec_opts["fp8_decay_to_bf16_frac"]),
                     total_tokens=args.total_tokens if token_keyed else None,
                 )
@@ -6352,7 +6374,9 @@ def _main_body(
                     f"mom_dtype={args.diloco_momentum_dtype}, pull_codec={args.diloco_pull_codec}, "
                     f"merge_weights={getattr(args, 'diloco_merge_weights', 'convex')}, "
                     f"min_remote_steps={getattr(args, 'diloco_min_remote_steps', 4)}/"
-                    f"{getattr(args, 'diloco_min_remote_steps_frac', 0.25)})",
+                    f"{getattr(args, 'diloco_min_remote_steps_frac', 0.25)}, "
+                    f"delta_norm_gate={getattr(args, 'diloco_delta_norm_gate', 8.0)}/"
+                    f"{getattr(args, 'diloco_delta_norm_tensor_gate', 0.0)})",
                     flush=True,
                 )
                 wait_s = float(getattr(args, "diloco_wait_for_worker", 0.0))

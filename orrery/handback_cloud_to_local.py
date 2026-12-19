@@ -79,6 +79,12 @@ _DTYPE_BYTES = {
 }
 
 
+# Coordinator state keys not carried through a hand-back (trajectory state of the pre-cloud leg).
+_HANDBACK_DROPPED_COORD_KEYS = frozenset(
+    {"momentum", "outer_ef", "round_anchor", "main_ps_last", "main_ps_tensor_last", "delta_gate_reject_streak"}
+)
+
+
 class StorageStub:
     """One storage record of a pickled state: its torch storage type name, element count and record key."""
 
@@ -1247,7 +1253,7 @@ def convert(
             raise HandbackError(f"coordinator momentum has mixed dtypes {mom_dtype}")
         zero = torch.zeros(max(1, max_numel), dtype=getattr(torch, next(iter(mom_dtype), "bfloat16")))
         momentum = OrderedDict((k, zero[: t.numel].view(t.shape)) for k, t in mom_stubs.items())
-        coord_out = {k: _wrap_source(v, parent_src) for k, v in p_coord.items() if k not in ("momentum", "outer_ef", "round_anchor")}
+        coord_out = {k: _wrap_source(v, parent_src) for k, v in p_coord.items() if k not in _HANDBACK_DROPPED_COORD_KEYS}
         coord_out.update(
             {
                 "version": int(p_coord["version"]) + 1,
@@ -1264,6 +1270,10 @@ def convert(
         )
         reset["diloco_outer_ef"] = "cleared: the INT4 pull residual belongs to a worker replica of the old weights"
         reset["diloco_round_anchor"] = "none saved: the coordinator re-anchors on the loaded (cloud) weights"
+        reset["diloco_delta_gate_reference"] = (
+            "cleared: the previous-round Main delta norms belong to the pre-cloud trajectory; the first gated round "
+            "measures Main's current delta"
+        )
         reset["diloco_version"] = (
             f"{int(p_coord['version'])} -> {int(p_coord['version']) + 1}: no delta computed against the pre-hand-back "
             "weights can be applied; workers cold-join with a full snapshot"

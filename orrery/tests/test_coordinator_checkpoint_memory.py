@@ -63,11 +63,14 @@ def _assert_equal(actual: Any, expected: Any) -> None:
         assert actual == expected
 
 
+_WALL_CLOCK_ROW_KEYS = frozenset({"apply_ms", "apply_breakdown_ms", "remote_delta_norm_s"})
+
+
 def _without_round_timing(state: dict[str, Any]) -> dict[str, Any]:
-    # apply_ms is a wall-clock measurement, not resumable training state.
+    # Wall-clock measurements, not resumable training state.
     return {
         **state,
-        "history": [{key: value for key, value in row.items() if key != "apply_ms"}
+        "history": [{key: value for key, value in row.items() if key not in _WALL_CLOCK_ROW_KEYS}
                     for row in state["history"]],
     }
 
