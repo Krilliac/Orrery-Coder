@@ -1506,8 +1506,10 @@ class AsymmetricDiLoCoCoordinator:
         self.min_remote_steps_frac = float(min_remote_steps_frac)
         self.delta_norm_gate = float(delta_norm_gate)
         self.delta_norm_tensor_gate = float(delta_norm_tensor_gate)
-        # Main's per-step delta norms of the previous round (global, per tensor); in-memory only (not checkpointed):
-        # None after a coordinator start, then the first gated round measures Main's current delta instead.
+        # Main's per-step delta norms of the previous round (global, per tensor); checkpointed in the coordinator
+        # state (main_ps_last / main_ps_tensor_last / delta_gate_reject_streak). "current_main" (measure Main's current delta
+        # instead) is used only after a fresh start, after loading an older checkpoint without these keys, or after a reset
+        # (reset_global_position, cloud hand-back).
         self._main_ps_last: float | None = None
         self._main_ps_tensor_last: dict[str, float] = {}
         # Consecutive remote pushes skipped by the delta-norm/non-finite gate (logged so a persistently bad worker is visible).
@@ -1665,6 +1667,10 @@ class AsymmetricDiLoCoCoordinator:
             self.fp8_decay_active = self._compute_fp8_decay_active(new_pos)
             total = self._effective_total_tokens()
             self.training_complete = bool(total > 0 and new_pos >= total)
+            # The schedule position moved, so the previous-round delta-gate reference is stale.
+            self._main_ps_last = None
+            self._main_ps_tensor_last = {}
+            self._delta_gate_reject_streak = 0
         return previous
 
     def schedule_state(self, global_tokens: int | None = None) -> dict[str, Any]:
@@ -2000,7 +2006,7 @@ class AsymmetricDiLoCoCoordinator:
                     )
             # Delta-size gate: a finite but wrong remote delta (hung or garbled eGPU computation) passes the format and
             # finiteness checks, so compare its per-step L2 norm with Main's per-step norm from the previous round (or,
-            # on the first round after a coordinator start, Main's current delta). Non-finite norms always reject. Runs
+            # when no reference exists: a fresh start, an older checkpoint without it, or a reset, Main's current delta). Non-finite norms always reject. Runs
             # on a FRESH decode iterator (the merge iterator stays unconsumed), one tensor alive at a time, before any
             # state is mutated. A rejection is handled exactly like too_few_steps (solo merge, weight 0, live peer still
             # gets the pull). Per-tensor ratios are always computed and logged; they only gate when the tensor gate > 0.
@@ -2476,6 +2482,9 @@ class AsymmetricDiLoCoCoordinator:
             "outer_ef": {k: snapshot_tensor(v) for k, v in self.outer_ef.items()},
             "sr_generator_state": self._sr_gen.get_state().cpu().clone(),
             "worker_stats": json.loads(json.dumps(self.worker_stats)),
+            "main_ps_last": None if self._main_ps_last is None else float(self._main_ps_last),
+            "main_ps_tensor_last": {str(k): float(v) for k, v in self._main_ps_tensor_last.items()},
+            "delta_gate_reject_streak": int(self._delta_gate_reject_streak),
             "history": history,
         }
         if include_round_anchor:
@@ -2532,6 +2541,18 @@ class AsymmetricDiLoCoCoordinator:
                 self._sr_gen.set_state(sr_state.cpu())
             self.worker_stats = dict(state.get("worker_stats") or {})
             self.history = list(state.get("history") or [])
+            # Finite and >= 0 round-trips exactly (the live code stores 0.0 for a tensor or round that did not move);
+            # NaN, inf and negatives are corrupt and fall back to the "current_main" reference.
+            saved_main_ps = state.get("main_ps_last")
+            self._main_ps_last = (
+                float(saved_main_ps) if saved_main_ps is not None and 0.0 <= float(saved_main_ps) < math.inf else None
+            )
+            self._main_ps_tensor_last = {
+                str(k): float(v)
+                for k, v in (state.get("main_ps_tensor_last") or {}).items()
+                if 0.0 <= float(v) < math.inf
+            }
+            self._delta_gate_reject_streak = max(0, int(state.get("delta_gate_reject_streak", 0)))
             if model is not None and not restored_anchor:
                 self._sync_weights_from_model_locked(model)
 

@@ -444,3 +444,71 @@ def test_cli_rejects_bad_values(tmp_path, flag, value):
 )
 def test_cli_accepts_boundary_values(tmp_path, flag, value):
     _validate(tmp_path, f"{flag}={value}")
+
+
+def _resumed_remote_round_source(state: dict[str, Any]) -> str:
+    model = _model()
+    coord = _coord(model)
+    coord.load_state_dict(state, model)
+    return _round(coord, model, 0.02, _fp32_push(coord, 0.02))["remote_delta_ref_source"]
+
+
+def test_gate_reference_survives_state_dict_and_old_format_falls_back():
+    model = _model()
+    coord = _coord(model)
+    _round(coord, model, 0.02, _fp32_push(coord, 0.02))
+    _round(coord, model, 0.02, _fp32_push(coord, 0.02))
+    assert coord._main_ps_last is not None and coord._main_ps_tensor_last
+    state = coord.state_dict(include_round_anchor=True)
+    with coord.checkpoint_state(include_round_anchor=True) as borrowed:
+        assert borrowed["main_ps_last"] == state["main_ps_last"]
+        assert borrowed["main_ps_tensor_last"] == state["main_ps_tensor_last"]
+        assert borrowed["delta_gate_reject_streak"] == state["delta_gate_reject_streak"]
+    assert isinstance(state["main_ps_last"], float)
+    assert all(isinstance(v, float) for v in state["main_ps_tensor_last"].values())
+
+    restored = _coord(_model())
+    restored.load_state_dict(state)
+    assert restored._main_ps_last == coord._main_ps_last
+    assert restored._main_ps_tensor_last == coord._main_ps_tensor_last
+    assert restored._delta_gate_reject_streak == coord._delta_gate_reject_streak
+    assert _resumed_remote_round_source(state) == "previous_round"
+
+    old = {k: v for k, v in state.items()
+           if k not in ("main_ps_last", "main_ps_tensor_last", "delta_gate_reject_streak")}
+    legacy = _coord(_model())
+    legacy.load_state_dict(old)
+    assert legacy._main_ps_last is None and legacy._main_ps_tensor_last == {}
+    assert legacy._delta_gate_reject_streak == 0
+    assert _resumed_remote_round_source(old) == "current_main"
+
+
+def test_reset_global_position_clears_gate_reference():
+    model = _model()
+    coord = _coord(model)
+    _round(coord, model, 0.02, _fp32_push(coord, 0.02))
+    assert coord._main_ps_last is not None
+    coord.reset_global_position(0)
+    assert coord._main_ps_last is None and coord._main_ps_tensor_last == {}
+    assert coord._delta_gate_reject_streak == 0
+    assert _round(coord, model, 0.02, _fp32_push(coord, 0.02))["remote_delta_ref_source"] == "current_main"
+
+
+def test_load_state_dict_sanitizes_invalid_gate_reference():
+    model = _model()
+    coord = _coord(model)
+    _round(coord, model, 0.02, _fp32_push(coord, 0.02))
+    state = coord.state_dict(include_round_anchor=True)
+    good = next(iter(state["main_ps_tensor_last"]))
+    for bad in (float("nan"), float("inf"), -1.0):
+        s = {**state, "main_ps_last": bad, "delta_gate_reject_streak": -3,
+             "main_ps_tensor_last": {good: 0.5, "nan": float("nan"), "inf": float("inf"), "zero": 0.0, "neg": -2.0}}
+        fresh = _coord(_model())
+        fresh.load_state_dict(s)
+        assert fresh._main_ps_last is None
+        assert fresh._main_ps_tensor_last == {good: 0.5, "zero": 0.0}
+        assert fresh._delta_gate_reject_streak == 0
+    # 0.0 is a legitimate live value (Main did not move): it must round-trip unchanged so resume stays exact.
+    fresh = _coord(_model())
+    fresh.load_state_dict({**state, "main_ps_last": 0.0})
+    assert fresh._main_ps_last == 0.0
