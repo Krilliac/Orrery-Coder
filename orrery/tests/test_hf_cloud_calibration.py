@@ -121,6 +121,30 @@ def test_h200_catalog_matches_installed_enum(burst):
             burst.build_burst_job_spec(flavor=name, max_minutes=1)
 
 
+def test_max_doc_views_flag_is_allowlisted_with_a_non_negative_range(ct):
+    assert ct.normalize_train_flags(["--max-doc-views=0"]) == ["--max-doc-views=0"]
+    assert ct.normalize_train_flags(["--max-doc-views=6.5"]) == ["--max-doc-views=6.5"]
+    for bad in ("--max-doc-views=-1", "--max-doc-views", "--max-doc-views=nan", "--max-doc-views=inf"):
+        with pytest.raises(ValueError):
+            ct.normalize_train_flags([bad])
+
+
+def test_subset_manifest_doc_views_use_the_kept_shards_as_denominator(ct):
+    from orrery.doc_views import planned_doc_views
+
+    shards = [{"filename": f"train_{i:03d}.bin", "num_tokens": 1000, "doc_range": [i * 10, i * 10 + 10],
+               "raw_docs": 10, "nonempty_docs": 10} for i in range(4)]
+    full = {
+        "shards": {"train_shards": shards}, "token_counts": {"val": 5, "train": 4000}, "target_train_tokens": 4000,
+        "doc_ranges": {}, "mix": {"per_language": {"cmake": {"actual_train_tokens": 4000, "effective_repeat": 2.0}}},
+    }
+    assert planned_doc_views(full, 4000)["cmake"] == pytest.approx(2.0)
+    derived, _dropped = ct._derive_subset_manifest(full, 2, "0" * 64)
+    assert derived["token_counts"]["train"] == 2000 and "subset" in derived
+    # the kept shards are 2000 tokens, so a 4000-token run is two passes over them
+    assert planned_doc_views(derived, 4000)["cmake"] == pytest.approx(4.0)
+
+
 def test_train_flag_allowlist_refuses_unlisted_and_out_of_range(ct):
     assert ct.normalize_train_flags(["--grad-checkpoint", "--grad-checkpoint"]) == ["--grad-checkpoint"]
     for bad in (

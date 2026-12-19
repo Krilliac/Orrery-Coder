@@ -1122,6 +1122,8 @@ RESUME_FREE_POLICY_KEYS = (
     # Precision-path switches (--muon-ns-turbo4-legacy, --flce-fp32-accum, --sr-seed-salt): recorded for provenance;
     # a resume may change them (logged, applies from the resume point).
     "precision_path_opts",
+    # --max-doc-views is a launch guard, not a training setting: a resume may change it (logged).
+    "max_doc_views",
 )
 # Process exit code of a run stopped by --toks-collapse-exit (distinct from 1, an error, and 0, a finished run).
 TOKS_COLLAPSE_EXIT_CODE = 87
@@ -5873,6 +5875,7 @@ def _main_body(
         "snoo_opts": snoo_opts,
         "lowprec_opts": lowprec_opts,
         "precision_path_opts": precision_path_opts_from_args(args),
+        "max_doc_views": float(args.max_doc_views),
         "train_expert": args.train_expert,
         "seed": args.seed,
         "architecture": {
@@ -5969,6 +5972,7 @@ def _main_body(
 
     resume_lr_changes: list[str] = []
     saved_warmup: dict[str, Any] = {}
+    resume_doc_cap: dict[str, bool] = {"recorded": True}
     # --resume-global-tokens: the record saved with every state of this lineage once applied (None: never applied),
     # and the position to move to on this resume (None: keep the recorded one). See _resume_override_pending.
     resume_gt_record: dict[str, Any] | None = None
@@ -5997,8 +6001,11 @@ def _main_body(
     try:
         if resume_file is not None:
             assert manifest_path is not None
+            resume_doc_cap["recorded"] = True  # set from the saved run_config by _check_resume
 
             def _check_resume(extra: dict[str, Any]) -> None:
+                # A state written before --max-doc-views existed carries no such key: that run predates the cap.
+                resume_doc_cap["recorded"] = "max_doc_views" in dict(extra.get("run_config") or {})
                 if args.optimizer == "muon" and getattr(args, "ns_bucket_mib", None) is None:
                     # No explicit --ns-bucket-mib: continue with the cap the state was written under. A state that
                     # recorded none predates the cap (uncapped), and the auto cap would change its rounding.
@@ -6591,7 +6598,14 @@ def _main_body(
         # Repeat guard: a document must not be shown more than --max-doc-views times over the whole run. Run-global
         # tokens (the global --total-tokens across DiLoCo/DDP workers) over the whole shard set's train tokens, not a
         # worker slice. The --data-families path has its own repeat semantics and is not covered.
-        if shard_loader is not None and not family_specs and manifest_info is not None:
+        # Time-capped runs count the full planned horizon on purpose: the views over the plan are what the data budget is.
+        if shard_loader is not None and not family_specs and manifest_info is not None and not resume_doc_cap["recorded"]:
+            print(
+                "Doc views: not checked, the resumed run was started before --max-doc-views existed (its saved "
+                "run_config has no max_doc_views).",
+                flush=True,
+            )
+        elif shard_loader is not None and not family_specs and manifest_info is not None:
             tokens_per_step_global = args.batch_size * args.seq_len * args.grad_accum * max(1, int(args.world_size))
             run_tokens = (
                 min(int(args.total_tokens), int(args.steps) * tokens_per_step_global)

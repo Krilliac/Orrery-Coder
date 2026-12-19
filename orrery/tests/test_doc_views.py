@@ -62,6 +62,22 @@ def test_equal_to_the_cap_is_allowed_and_one_past_is_not():
         check_doc_views(_manifest(), SET_TOKENS + SET_TOKENS // 100, 4.0)
 
 
+def test_a_set_built_exactly_to_the_cap_at_document_granularity_passes_one_pass():
+    # effective_repeat 4.0012 (one document past 4.0) in a one-pass run: within the 1e-3 tolerance
+    assert check_doc_views(_manifest(small_repeat=4.0012), SET_TOKENS, 4.0)[0] == "cmake"
+    with pytest.raises(ValueError):
+        check_doc_views(_manifest(small_repeat=4.02), SET_TOKENS, 4.0)
+
+
+def test_subset_manifest_uses_token_counts_train_as_the_denominator():
+    m = _manifest()
+    m["token_counts"]["train"] = SET_TOKENS // 2
+    m["subset"] = {"kind": "first-n-train-shards"}
+    assert planned_doc_views(m, SET_TOKENS)["cmake"] == pytest.approx(8.0)
+    del m["subset"]  # without the record the per-language sum is the denominator
+    assert planned_doc_views(m, SET_TOKENS)["cmake"] == pytest.approx(4.0)
+
+
 def test_a_set_built_with_a_higher_max_repeat_fails_even_in_one_pass():
     with pytest.raises(ValueError, match="cmake 8.0x"):
         check_doc_views(_manifest(small_repeat=8.0), SET_TOKENS, 4.0)

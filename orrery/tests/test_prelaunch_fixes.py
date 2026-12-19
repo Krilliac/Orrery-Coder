@@ -1282,8 +1282,31 @@ def test_launch_refuses_a_run_that_shows_documents_too_often(run_env):
 
 def test_launch_with_the_cap_disabled_trains(run_env, capsys):
     _add_mix_to_manifest(run_env["data"], 4.0)
-    train_lm.main(run_env["argv"]("--allow-epochs", "--steps", "2", "--max-doc-views", "0"))
+    train_tokens = int(json.loads((run_env["data"] / "manifest.json").read_text(encoding="utf-8"))["token_counts"]["train"])
+    total = train_tokens * 3  # the geometry the refusal test proves is refused at the default
+    result = train_lm.main(run_env["argv"]("--allow-epochs", "--total-tokens", str(total), "--max-doc-views", "0"))
+    assert result["steps_completed"] > 0
     assert "Doc views:" not in capsys.readouterr().out
+
+
+def test_resume_of_a_run_that_predates_the_cap_is_not_refused(run_env, capsys):
+    _add_mix_to_manifest(run_env["data"], 400.0)  # even this 4-step run (128 of ~6000 tokens) exceeds the default cap
+    state = _first_run_with(run_env, "--max-doc-views", "0")
+    # a state that recorded the cap applies it on resume
+    with pytest.raises(ValueError, match="--max-doc-views"):
+        _resume(run_env, state)
+    blob = torch.load(state, map_location="cpu", weights_only=False)
+    assert blob["extra"]["run_config"].pop("max_doc_views") == 0.0
+    legacy = state.with_name("legacy_no_cap_state.pt")
+    torch.save(blob, legacy)
+    capsys.readouterr()
+    assert _resume(run_env, legacy)["steps_completed"] == 4
+    assert "started before --max-doc-views existed" in capsys.readouterr().out
+
+
+def _first_run_with(run_env, *extra):
+    train_lm.main(run_env["argv"]("--steps", "4", "--save-state-every", "0", "--milestone-every", "4", *extra))
+    return run_env["out"] / "training_state.pt"
 
 
 def test_launch_prints_the_doc_views_line_when_the_check_passes(run_env, capsys):

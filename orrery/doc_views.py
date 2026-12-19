@@ -11,15 +11,24 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 
+DOC_VIEWS_TOLERANCE = 1e-3
+
+
 def _set_train_tokens(manifest: Mapping[str, Any], per_language: Mapping[str, Any]) -> int:
-    """Train tokens of the whole shard set: the per-language actual counts, else ``token_counts.train``."""
+    """Train tokens of the whole shard set: the per-language actual counts, else ``token_counts.train``.
+
+    A staged subset manifest (``subset`` record, written by the cloud stage) keeps the full set's mix but rewrites
+    ``token_counts.train`` to the kept shards, so that count is the denominator there.
+    """
+    counts = manifest.get("token_counts")
+    if isinstance(manifest.get("subset"), Mapping) and isinstance(counts, Mapping):
+        return int(counts.get("train") or 0)
     total = 0
     for rec in per_language.values():
         if isinstance(rec, Mapping):
             total += int(rec.get("actual_train_tokens") or 0)
     if total > 0:
         return total
-    counts = manifest.get("token_counts")
     if isinstance(counts, Mapping):
         return int(counts.get("train") or 0)
     return 0
@@ -53,14 +62,15 @@ def check_doc_views(
     """Raise ValueError when any language would be shown more than ``max_doc_views`` times; 0 disables.
 
     Returns ``(language, views)`` for the most-repeated language when the check ran and passed, else None.
-    A view count equal to the cap is allowed.
+    A view count equal to the cap is allowed, and so is a count within ``DOC_VIEWS_TOLERANCE`` above it: a set
+    built exactly to the repeat cap at document granularity records an effective repeat like 4.0012.
     """
     if not max_doc_views or max_doc_views <= 0:
         return None
     views = planned_doc_views(manifest, run_train_tokens)
     if not views:
         return None
-    over = sorted(((v, lang) for lang, v in views.items() if v > max_doc_views), reverse=True)
+    over = sorted(((v, lang) for lang, v in views.items() if v > max_doc_views * (1.0 + DOC_VIEWS_TOLERANCE)), reverse=True)
     if over:
         worst = ", ".join(f"{lang} {v:.1f}x" for v, lang in over[:5])
         raise ValueError(
