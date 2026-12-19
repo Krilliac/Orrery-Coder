@@ -1258,3 +1258,66 @@ def test_state_pickled_under_numpy1_module_path_loads(tmp_path, monkeypatch):
 
     assert b"numpy.core.multiarray" in zipfile.ZipFile(path).read([n for n in zipfile.ZipFile(path).namelist() if n.endswith("data.pkl")][0])
     assert checkpointing.load_state_file(path)["rng_state"]["numpy"][0] == "MT19937"
+
+
+def _add_mix_to_manifest(data_dir, effective_repeat: float) -> None:
+    path = data_dir / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    train = int(manifest["token_counts"]["train"])
+    manifest["mix"] = {
+        "max_repeat": 4,
+        "per_language": {"cmake": {"actual_train_tokens": train, "effective_repeat": effective_repeat, "tokens_available": train}},
+    }
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_launch_refuses_a_run_that_shows_documents_too_often(run_env):
+    _add_mix_to_manifest(run_env["data"], 4.0)
+    train_tokens = int(json.loads((run_env["data"] / "manifest.json").read_text(encoding="utf-8"))["token_counts"]["train"])
+    total = train_tokens * 3  # three passes over a repeat-4 set: 12 views
+    with pytest.raises(ValueError, match=r"--max-doc-views 4.*cmake 12\.0x"):
+        train_lm.main(run_env["argv"]("--allow-epochs", "--total-tokens", str(total)))
+    assert not (run_env["out"] / "runs").exists()  # refused before anything was written
+
+
+def test_launch_with_the_cap_disabled_trains(run_env, capsys):
+    _add_mix_to_manifest(run_env["data"], 4.0)
+    train_tokens = int(json.loads((run_env["data"] / "manifest.json").read_text(encoding="utf-8"))["token_counts"]["train"])
+    total = train_tokens * 3  # the geometry the refusal test proves is refused at the default
+    result = train_lm.main(run_env["argv"]("--allow-epochs", "--total-tokens", str(total), "--max-doc-views", "0"))
+    assert result["steps_completed"] > 0
+    assert "Doc views:" not in capsys.readouterr().out
+
+
+def test_resume_of_a_run_that_predates_the_cap_is_not_refused(run_env, capsys):
+    _add_mix_to_manifest(run_env["data"], 400.0)  # even this 4-step run (128 of ~6000 tokens) exceeds the default cap
+    state = _first_run_with(run_env, "--max-doc-views", "0")
+    # a state that recorded the cap applies it on resume
+    with pytest.raises(ValueError, match="--max-doc-views"):
+        _resume(run_env, state)
+    blob = torch.load(state, map_location="cpu", weights_only=False)
+    assert blob["extra"]["run_config"].pop("max_doc_views") == 0.0
+    legacy = state.with_name("legacy_no_cap_state.pt")
+    torch.save(blob, legacy)
+    capsys.readouterr()
+    assert _resume(run_env, legacy)["steps_completed"] == 4
+    assert "started before --max-doc-views existed" in capsys.readouterr().out
+    # A resumed session saves states of the same lineage; resuming one of those must stay exempt too (the relay
+    # chains bursts this way). They record None, not the current cap.
+    _resume(run_env, legacy, "--steps", "6", "--allow-resume-mismatch")
+    newest = sorted(run_env["out"].glob("runs/*/*.pt"), key=lambda p: p.stat().st_mtime)[-1]
+    assert torch.load(newest, map_location="cpu", weights_only=False)["extra"]["run_config"]["max_doc_views"] is None
+    capsys.readouterr()
+    _resume(run_env, newest, "--steps", "8", "--allow-resume-mismatch")
+    assert "started before --max-doc-views existed" in capsys.readouterr().out
+
+
+def _first_run_with(run_env, *extra):
+    train_lm.main(run_env["argv"]("--steps", "4", "--save-state-every", "0", "--milestone-every", "4", *extra))
+    return run_env["out"] / "training_state.pt"
+
+
+def test_launch_prints_the_doc_views_line_when_the_check_passes(run_env, capsys):
+    _add_mix_to_manifest(run_env["data"], 1.0)
+    train_lm.main(run_env["argv"]("--steps", "2"))
+    assert "Doc views: at most" in capsys.readouterr().out

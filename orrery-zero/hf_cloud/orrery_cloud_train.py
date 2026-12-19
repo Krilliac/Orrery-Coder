@@ -131,6 +131,7 @@ TRAIN_FLAG_ALLOWLIST: dict[str, str | None] = {
     "--loss-mask-sidecar": "choice",
     "--family-exhaustion": "choice",
     "--rope-theta": "float",
+    "--max-doc-views": "float",
     "--reinit-control-rows": None,
     "--attn-backend": "choice",
     "--intra-doc-backend": "choice",
@@ -153,6 +154,7 @@ TRAIN_FLAG_RANGES: dict[str, tuple[float, float]] = {
     "--fim-spm-rate": (0.0, 1.0),
     "--fim-ast-fraction": (0.0, 1.0),
     "--rope-theta": (100.0, 10_000_000.0),
+    "--max-doc-views": (0.0, math.inf),
 }
 TRAIN_FLAG_CLOSED_UPPER: frozenset[str] = frozenset(
     {"--fim-rate", "--fim-spm-rate", "--fim-ast-fraction", "--rope-theta"}

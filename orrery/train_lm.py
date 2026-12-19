@@ -117,6 +117,7 @@ from orrery.data_pipeline import (  # noqa: E402
     sidecar_specs_from_manifest,
     verify_manifest,
 )
+from orrery.doc_views import check_doc_views  # noqa: E402
 from orrery.family_mix import (  # noqa: E402
     EXHAUSTION_POLICIES,
     FamilyMember,
@@ -1121,6 +1122,8 @@ RESUME_FREE_POLICY_KEYS = (
     # Precision-path switches (--muon-ns-turbo4-legacy, --flce-fp32-accum, --sr-seed-salt): recorded for provenance;
     # a resume may change them (logged, applies from the resume point).
     "precision_path_opts",
+    # --max-doc-views is a launch guard, not a training setting: a resume may change it (logged).
+    "max_doc_views",
 )
 # Process exit code of a run stopped by --toks-collapse-exit (distinct from 1, an error, and 0, a finished run).
 TOKS_COLLAPSE_EXIT_CODE = 87
@@ -3512,6 +3515,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow the run to read the training data more than once (each new epoch starts at a seeded offset)",
     )
+    parser.add_argument(
+        "--max-doc-views",
+        type=float,
+        default=4.0,
+        help="Refuse to launch when a document would be shown more than this many times over the whole run (the shard "
+        "set's per-language repeat from the manifest times the passes the run makes over the set). Stage 1 trained "
+        "15e9 tokens on a 5.05e9-token set, so languages capped at 4 copies were seen ~12 times. 0 disables the "
+        "check; it does not apply to --data-families or manifests without mix.per_language",
+    )
     parser.add_argument("--worker-rank", type=int, default=0)
     parser.add_argument(
         "--worker-loader-state",
@@ -3982,6 +3994,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     at_least("--grad-accum", args.grad_accum, 1)
     at_least("--steps", args.steps, 1)
     at_least("--total-tokens", args.total_tokens, 1)
+    at_least("--max-doc-views", getattr(args, "max_doc_views", 0.0), 0)
     at_least("--num-recursions", args.num_recursions, 1)
     at_least("--val-batches", args.val_batches, 1)
     at_least("--eval-batch-size", getattr(args, "eval_batch_size", None), 1)
@@ -5862,6 +5875,7 @@ def _main_body(
         "snoo_opts": snoo_opts,
         "lowprec_opts": lowprec_opts,
         "precision_path_opts": precision_path_opts_from_args(args),
+        "max_doc_views": float(args.max_doc_views),
         "train_expert": args.train_expert,
         "seed": args.seed,
         "architecture": {
@@ -5958,6 +5972,7 @@ def _main_body(
 
     resume_lr_changes: list[str] = []
     saved_warmup: dict[str, Any] = {}
+    resume_doc_cap: dict[str, bool] = {"recorded": True}
     # --resume-global-tokens: the record saved with every state of this lineage once applied (None: never applied),
     # and the position to move to on this resume (None: keep the recorded one). See _resume_override_pending.
     resume_gt_record: dict[str, Any] | None = None
@@ -5986,8 +6001,15 @@ def _main_body(
     try:
         if resume_file is not None:
             assert manifest_path is not None
+            resume_doc_cap["recorded"] = True  # set from the saved run_config by _check_resume
 
             def _check_resume(extra: dict[str, Any]) -> None:
+                # A state written before --max-doc-views existed carries no such key: that run predates the cap.
+                # Its later states record None (not the current cap), so every later resume of the same lineage
+                # stays exempt, not just the first one.
+                resume_doc_cap["recorded"] = dict(extra.get("run_config") or {}).get("max_doc_views") is not None
+                if not resume_doc_cap["recorded"]:
+                    run_config["max_doc_views"] = None
                 if args.optimizer == "muon" and getattr(args, "ns_bucket_mib", None) is None:
                     # No explicit --ns-bucket-mib: continue with the cap the state was written under. A state that
                     # recorded none predates the cap (uncapped), and the auto cap would change its rounding.
@@ -6576,6 +6598,31 @@ def _main_body(
                     raise ValueError(
                         shortfall + "Prepare more shards, shorten the run, or pass --allow-epochs to train over the data again."
                     )
+
+        # Repeat guard: a document must not be shown more than --max-doc-views times over the whole run. Run-global
+        # tokens (the global --total-tokens across DiLoCo/DDP workers) over the whole shard set's train tokens, not a
+        # worker slice. The --data-families path has its own repeat semantics and is not covered.
+        # Time-capped runs count the full planned horizon on purpose: the views over the plan are what the data budget is.
+        if shard_loader is not None and not family_specs and manifest_info is not None and not resume_doc_cap["recorded"]:
+            print(
+                "Doc views: not checked, the resumed run was started before --max-doc-views existed (its saved "
+                "run_config has no max_doc_views).",
+                flush=True,
+            )
+        elif shard_loader is not None and not family_specs and manifest_info is not None:
+            tokens_per_step_global = args.batch_size * args.seq_len * args.grad_accum * max(1, int(args.world_size))
+            run_tokens = (
+                min(int(args.total_tokens), int(args.steps) * tokens_per_step_global)
+                if token_keyed
+                else int(args.steps) * tokens_per_step_global
+            )
+            top_views = check_doc_views(manifest_info, run_tokens, args.max_doc_views)
+            if top_views is not None:
+                print(
+                    f"Doc views: at most {top_views[1]:.2f}x per document ({top_views[0]}) over {run_tokens:,} run "
+                    f"tokens (cap {args.max_doc_views:g}).",
+                    flush=True,
+                )
 
         # Every start-up check has passed (tokenizer, manifest, resume settings, token budget): only now
         # does this trajectory get its identity and write anything next to the states.
