@@ -77,7 +77,7 @@ ZEROGPU_HARDWARE = "zero-a10g"  # HF's hardware flavor name for ZeroGPU (free on
 
 # orrery/ modules train_lm imports (directly or lazily on the bench path), plus the siblings modeling_orrery loads.
 ORRERY_MODULES = (
-    "__init__.py", "artifact_paths.py", "bpb.py", "checkpointing.py", "configuration_orrery.py", "data_pipeline.py",
+    "__init__.py", "_muon_triton.py", "artifact_paths.py", "bpb.py", "checkpointing.py", "configuration_orrery.py", "data_pipeline.py",
     "delta_core.py", "document_prompts.py", "export_gguf.py", "family_mix.py", "formats.py", "fused_deltanet.py",
     "fused_rocm_ops.py", "hf_pro_stream.py", "lowprec_training.py", "modeling_orrery.py", "muon.py", "optim_extras.py",
     "pp_transport.py", "push_to_hf.py", "release_hygiene.py", "release_notice.py", "safe_upload.py", "sparseloco.py",
