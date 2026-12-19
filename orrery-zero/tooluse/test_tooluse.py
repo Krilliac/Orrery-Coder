@@ -133,6 +133,8 @@ def test_file_helpers_are_jailed_to_the_workdir():
 
 
 @needs_pwsh
+@pytest.mark.skipif(os.name != "nt", reason="POSIX sandbox runs children under a 2 GiB RLIMIT_AS (process_containment): "
+                    "CoreCLR/pwsh needs 3.6-4.0 GiB of address space and aborts before running")
 def test_pwsh_runs_with_native_exit_codes_and_real_errors():
     with sb.Sandbox(files={"n.txt": "one\ntwo\n"}) as box:
         ok = box.run("pwsh", "(Get-Content n.txt | Measure-Object).Count", timeout_s=60)

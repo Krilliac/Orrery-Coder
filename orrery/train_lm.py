@@ -4159,8 +4159,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         problems.append(f"--worker-rank must satisfy 0 <= rank < --world-size, got {args.worker_rank} of {args.world_size}")
     if args.release_name:
         name_path = Path(args.release_name)
-        # Judge the name by Windows rules too: a drive ('C:/x') or UNC name is a relative folder on POSIX but escapes --out
-        # wherever the run directory is later used on Windows.
+        # Judge the name by Windows rules too, so a name is valid on every OS: on POSIX 'C:/x', 'c:x', a UNC name or a
+        # backslash '..' would be a harmless folder under --out, but the same run directory on Windows would not be.
         win_path = PureWindowsPath(args.release_name)
         if (name_path.is_absolute() or name_path.anchor or name_path.drive or ".." in name_path.parts
                 or win_path.anchor or ".." in win_path.parts):

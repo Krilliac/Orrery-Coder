@@ -796,7 +796,8 @@ def test_explicit_release_name_is_not_overwritten_by_another_run(run_env):
     assert (run_env["out"] / "shared" / "training_metrics.json").read_bytes() == first
 
 
-@pytest.mark.parametrize("bad", ["ABS", "../escape", "a/../../escape", "..", "C:/Windows/x"])
+@pytest.mark.parametrize("bad", ["ABS", "../escape", "a/../../escape", "..", "C:/Windows/x", "c:x",
+                                 "\\\\srv\\share\\x", "a\\..\\..\\escape"])
 def test_release_name_must_stay_under_out(run_env, bad):
     name = str(run_env["tmp"] / "elsewhere") if bad == "ABS" else bad
     with pytest.raises(ValueError, match="--release-name"):

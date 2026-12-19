@@ -213,6 +213,7 @@ Viewer tests: `for f in orrery/tests/js/*.test.mjs; do node --test "$f"; done` (
   cannot pass on skips alone. The only exempt skips are either/or branches of one test that always skip on one side
   (`_STRUCTURAL_SKIP` in `conftest.py`).
 * Known failures are `xfail(strict=False)` with a reason in `conftest.py` (`KNOWN_FAILURES`) and show in the `-rx` summary.
+  `KNOWN_CI_RUNNER_FAILURES` does the same only on GitHub's hosted Windows runner, for failures no developer host shows.
   `load_sensitive` marks tests whose result depends on host load (two concurrency tests in `test_zerogpu_bench.py`, the
   wall-clock deadline test in `test_hf_pro_stream.py`, and commit-heavy tests); run them with `-m load_sensitive`.
 * CI (`.github/workflows/tests.yml`) first collects the whole suite, then runs the fast tier in five path shards and the
