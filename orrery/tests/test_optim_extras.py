@@ -134,6 +134,7 @@ def test_train_lm_top_level_orrery_imports_are_staged_by_the_zerogpu_bench():
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ORRERY_MODULES" for t in node.targets):
             staged = set(ast.literal_eval(node.value))
     assert "train_lm.py" in staged
+    assert "_muon_triton.py" in staged, "orrery.muon imports ._muon_triton when triton is importable; stage it"
     needed: set[str] = set()
     for node in ast.parse(Path(train_lm.__file__).read_text(encoding="utf-8")).body:
         # top level only, including try/if blocks that run at import time

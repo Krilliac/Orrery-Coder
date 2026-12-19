@@ -135,6 +135,7 @@ from orrery.modeling_orrery import (  # noqa: E402
     resolved_deltanet_backends,
     set_attention_backend,
     set_deltanet_backend,
+    set_flce_fp32_accum,
     unfuse_projection_state_dict,
 )
 from orrery.release_hygiene import copy_remote_code, scrub_release_files  # noqa: E402
@@ -146,6 +147,7 @@ from orrery.muon import (  # noqa: E402
     build_fused_adamw_with_sparse_engram,
     core_parameters,
     engram_cpu_grads_finite,
+    set_ns_turbo4_legacy,
 )
 from orrery import pp_transport  # noqa: E402
 from orrery.data_pipeline import normalize_worker_weights  # noqa: E402
@@ -776,6 +778,7 @@ def collect_source_hashes(pkg_dir: Path | None = None, *, data_families: bool = 
         "configuration_orrery.py",
         "modeling_orrery.py",
         "muon.py",
+        "_muon_triton.py",
         "train_lm.py",
         "data_pipeline.py",
         "document_prompts.py",
@@ -1103,7 +1106,8 @@ def unwrap_compiled_blocks(model: OrreryForCausalLM) -> OrreryForCausalLM:
 DEFAULT_VOCAB_SIZE = 32768
 # Settings recorded in a state's run_config that may change on resume: the new value applies and is logged.
 RESUME_LR_KEYS = ("adam_lr", "muon_lr", "engram_lr")
-# run_config keys that govern what happens on a bad step, not the training numerics: a resume may change them
+# run_config keys a resume may change (bad-step policy, plus the opt-in precision-path switches, which do
+# change numerics): a resume may change them
 # (the new value applies and is logged), and a state written before they existed simply lacks them.
 RESUME_FREE_POLICY_KEYS = (
     "nonfinite_policy",
@@ -1114,6 +1118,9 @@ RESUME_FREE_POLICY_KEYS = (
     "skip_init_eval",
     "eval_batch_size",
     "val_split_blob",
+    # Precision-path switches (--muon-ns-turbo4-legacy, --flce-fp32-accum, --sr-seed-salt): recorded for provenance;
+    # a resume may change them (logged, applies from the resume point).
+    "precision_path_opts",
 )
 # Process exit code of a run stopped by --toks-collapse-exit (distinct from 1, an error, and 0, a finished run).
 TOKS_COLLAPSE_EXIT_CODE = 87
@@ -3114,6 +3121,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "NS, opt-in Tier B ladder gate)",
     )
     parser.add_argument(
+        "--muon-ns-turbo4-legacy",
+        action="store_true",
+        help="With --muon-ns-mode turbo4 (--optimizer muon): skip the BF16 X-space Newton-Schulz fast path and restore "
+        "the legacy turbo4 preconditioning for all shapes (FP32 normalisation/AOL scaling, Gram-space for rectangular "
+        "matrices). Applies on CUDA and ROCm; on those devices square matrices still iterate in BF16. The BF16 path "
+        "measured cosine ~0.995 against the FP32 Gram path on CPU. Default off = BF16 X-space on CUDA/ROCm",
+    )
+    parser.add_argument(
+        "--flce-fp32-accum",
+        action="store_true",
+        help="Fused linear cross-entropy (FLA): keep hidden states and the tied lm_head weight un-cast and use FLA's "
+        "default weight-grad accumulation with 8 chunks (the behaviour before the BF16 / accumulate_grad_in_fp32=False "
+        "path). Default off = BF16 inputs with BF16 weight-grad accumulation under BF16 autocast",
+    )
+    parser.add_argument(
+        "--sr-seed-salt",
+        type=int,
+        default=0,
+        help="XOR salt (0 <= salt < 2**31) for the stochastic-rounding seed streams of --optimizer muon; needs "
+        "--sr-bf16-weights or a non-fp32 --optim-state-dtype. 0 (default) is the original stream. Not stored in "
+        "checkpoints: on resume the Triton stream follows the salt at once and each restored torch generator is "
+        "re-seeded from its restored state XOR the salt (reproducible for the same checkpoint and salt)",
+    )
+    parser.add_argument(
         "--snoo-every",
         type=int,
         default=0,
@@ -3828,6 +3859,25 @@ def optim_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
 _OPTIM_OPT_DEFAULTS: dict[str, Any] = optim_opts_from_args(argparse.Namespace())
 
 
+def precision_path_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """The precision-path switches (all default to the current behaviour). Kept out of
+    ``optim_opts_from_args``/``lowprec_opts_from_args`` (the resume contract); recorded in
+    ``run_config["precision_path_opts"]``, a resume-free key, so a change on resume is logged, not refused."""
+    return {
+        "muon_ns_turbo4_legacy": bool(getattr(args, "muon_ns_turbo4_legacy", False)),
+        "flce_fp32_accum": bool(getattr(args, "flce_fp32_accum", False)),
+        "sr_seed_salt": int(getattr(args, "sr_seed_salt", 0)),
+    }
+
+
+def apply_precision_path_opts(args: argparse.Namespace) -> dict[str, Any]:
+    """Set the process-wide precision-path switches from ``args`` (before any forward/optimizer step)."""
+    opts = precision_path_opts_from_args(args)
+    set_ns_turbo4_legacy(opts["muon_ns_turbo4_legacy"])
+    set_flce_fp32_accum(opts["flce_fp32_accum"])
+    return opts
+
+
 def mu_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
     """The C5-MU options (default off), recorded in the run config next to ``optim_opts``."""
     return {
@@ -4081,6 +4131,11 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     ns_mode = str(getattr(args, "muon_ns_mode", "standard"))
     if ns_mode not in ALL_NS_MODES:
         problems.append(f"--muon-ns-mode must be one of {ALL_NS_MODES}, got {ns_mode!r}")
+    pp_opts = precision_path_opts_from_args(args)
+    if not 0 <= pp_opts["sr_seed_salt"] <= 0x7FFFFFFF:
+        problems.append(f"--sr-seed-salt must be in [0, 2**31), got {pp_opts['sr_seed_salt']}")
+    if pp_opts["muon_ns_turbo4_legacy"] and ns_mode != "turbo4":
+        problems.append("--muon-ns-turbo4-legacy only affects --muon-ns-mode turbo4")
     if snoo_opts["snoo_every"] < 0:
         problems.append(f"--snoo-every must be >= 0, got {snoo_opts['snoo_every']}")
     if not (math.isfinite(snoo_opts["snoo_lr"]) and snoo_opts["snoo_lr"] > 0.0):
@@ -4137,6 +4192,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 ("--normuon-beta2", opts["normuon_beta2"] != 0.95),
                 ("--ns-coeffs", opts["ns_coeffs"] != "default"),
                 ("--muon-ns-mode", ns_mode != "standard"),
+                ("--muon-ns-turbo4-legacy", pp_opts["muon_ns_turbo4_legacy"]),
+                ("--sr-seed-salt", pp_opts["sr_seed_salt"] != 0),
                 ("--cautious-wd", opts["cautious_wd"]),
                 ("--optim-state-dtype", opts["optim_state_dtype"] != "fp32"),
                 ("--embed-lr-mult", opts["embed_lr_mult"] != 1.0),
@@ -4149,6 +4206,10 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         ]
         if muon_only:
             problems.append(f"{', '.join(muon_only)} are options of --optimizer muon (got --optimizer {args.optimizer})")
+    elif pp_opts["sr_seed_salt"] != 0 and not (lp_opts["sr_bf16_weights"] or opts["optim_state_dtype"] != "fp32"):
+        # Mirrors HybridMuonAdamW._sr_generator: stochastic rounding is only in effect for SR bf16 weights or a
+        # non-fp32 optimizer state.
+        problems.append("--sr-seed-salt needs stochastic rounding in effect: pass --sr-bf16-weights or --optim-state-dtype bf16/int8")
     if args.max_seconds is not None and not args.max_seconds > 0:
         problems.append(f"--max-seconds must be > 0, got {args.max_seconds}")
     if args.no_final_save and args.max_seconds is None:
@@ -5488,6 +5549,9 @@ def _main_body(
         _compile_blocks(model)  # also raises the dynamo recompile limit
         print("torch.compile enabled on GPU blocks (dynamic=False)", flush=True)
 
+    pp_active = apply_precision_path_opts(args)
+    if pp_active != precision_path_opts_from_args(argparse.Namespace()):
+        print(f"Precision-path switches active: {json.dumps(pp_active, sort_keys=True)}", flush=True)
     p_summary = model.parameter_summary()
     print(f"Device: {device} ({training_device_name(device)}) | rank={worker_rank}/{world_size} ddp={ddp_active}")
     print(f"Orrery ({args.preset}) | opt={args.optimizer} | engram={engram_mode} | params: {json.dumps(p_summary)}", flush=True)
@@ -5524,6 +5588,7 @@ def _main_body(
             sr_weights=lowprec_opts["sr_bf16_weights"],
             samuon_rho=lowprec_opts["samuon_rho"],
             int8_block_size=int(getattr(args, "muon_int8_block_size", 2048)),
+            sr_seed_salt=precision_path_opts_from_args(args)["sr_seed_salt"],
             **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
     else:
@@ -5796,6 +5861,7 @@ def _main_body(
         "muon_ns_mode": str(getattr(args, "muon_ns_mode", "standard")),
         "snoo_opts": snoo_opts,
         "lowprec_opts": lowprec_opts,
+        "precision_path_opts": precision_path_opts_from_args(args),
         "train_expert": args.train_expert,
         "seed": args.seed,
         "architecture": {
