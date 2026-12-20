@@ -88,13 +88,22 @@ jobs:
           python -m pip install "pip==${PIP_VERSION}"
           python -m pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements-ci.txt
-      - name: Use a long-named temp folder on Windows
+      - name: Use a long-named temp folder and pin oneDNN ISA on Windows
         if: runner.os == 'Windows'
         shell: bash
         # The default TEMP is an 8.3 name (RUNNER~1) that differs from the resolved spelling pytest and the code use.
+        # Cap oneDNN at AVX2 to avoid intermittent 0xc000001d (STATUS_ILLEGAL_INSTRUCTION) crashes in CPU bfloat16
+        # F.linear (orrery/lowprec_training.py:1281, seen on windows-2025-vs2026 / torch 2.14.1+cpu in run 50679212402).
         run: |
           echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "ONEDNN_MAX_CPU_ISA=AVX2" >> "$GITHUB_ENV"
+      - name: Log Windows CPU and torch runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          powershell -NoProfile -Command '(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name) -join "; "'
+          python -c "import os, torch; print('ONEDNN_MAX_CPU_ISA=', os.environ.get('ONEDNN_MAX_CPU_ISA')); print('torch=', torch.__version__, 'mkldnn=', torch.backends.mkldnn.enabled)"
       - name: Show shard
         shell: bash
         run: |
@@ -127,7 +136,7 @@ jobs:
           - orrery-zero
         # orrery/tests holds ~80% of this tier, so it is split by file name (about 1,300 tests each).
         include:
-          - {shard: orrery-tests-a-m, args: "orrery/tests --ignore-glob=orrery/tests/test_[n-z]*"}
+          - {shard: orrery-tests-a-m, args: "orrery/tests tests --ignore-glob=orrery/tests/test_[n-z]*"}
           - {shard: orrery-tests-n-z, args: "orrery/tests --ignore-glob=orrery/tests/test_[a-m]*"}
           - {shard: orrery-zero, args: "orrery-zero"}
     steps:
@@ -146,12 +155,20 @@ jobs:
           python -m pip install "pip==${PIP_VERSION}"
           python -m pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements-ci.txt
-      - name: Use a long-named temp folder on Windows
+      - name: Use a long-named temp folder and pin oneDNN ISA on Windows
         if: runner.os == 'Windows'
         shell: bash
+        # Cap oneDNN at AVX2 to avoid intermittent 0xc000001d crashes in CPU bfloat16 F.linear on Azure windows-latest.
         run: |
           echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "ONEDNN_MAX_CPU_ISA=AVX2" >> "$GITHUB_ENV"
+      - name: Log Windows CPU and torch runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          powershell -NoProfile -Command '(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name) -join "; "'
+          python -c "import os, torch; print('ONEDNN_MAX_CPU_ISA=', os.environ.get('ONEDNN_MAX_CPU_ISA')); print('torch=', torch.__version__, 'mkldnn=', torch.backends.mkldnn.enabled)"
       - name: cpu_model tier (${{ matrix.shard }})
         shell: bash
         run: python -m pytest -q --durations=15 -m "cpu_model and not load_sensitive" ${{ matrix.args }}
