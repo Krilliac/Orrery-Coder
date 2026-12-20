@@ -150,3 +150,56 @@ def test_block_pre_hook_moves_attn_ctx_v_first_and_kwargs():
     assert new_kwargs["sin"].device == "cuda:0"
     assert attn_ctx.v_first.device == "cuda:0"
 
+
+def test_read_multiline_block_preserves_blank_lines():
+    # Double blank line (PEP 8) must stay inside the pasted block until '.' or '/go'.
+    inputs = iter(["", "", "class LRUCache:", "    pass", "/go"])
+    lines = console.read_multiline_block("class Node:", lambda _prompt: next(inputs))
+    assert lines == ["class Node:", "", "", "class LRUCache:", "    pass"]
+
+    inputs_dot = iter(["    return 1", "", "."])
+    assert console.read_multiline_block("def f():", lambda _prompt: next(inputs_dot)) == ["def f():", "    return 1", ""]
+
+    inputs_clear = iter(["line2", "/clear"])
+    assert console.read_multiline_block("line1", lambda _prompt: next(inputs_clear)) is None
+
+
+def test_repetition_penalty_cli_and_forwarding():
+    parser = console.build_parser()
+    assert parser.parse_args([]).repetition_penalty == 1.0
+    assert parser.parse_args(["--repetition-penalty", "1.15"]).repetition_penalty == 1.15
+
+    with pytest.raises(SystemExit, match=">= 1.0"):
+        console.main(["--device", "cpu", "--repetition-penalty", "0.9"])
+
+    captured: dict = {}
+
+    class FakeTokenizer:
+        eos_token_id = 2
+        pad_token_id = 0
+
+        def __call__(self, _prompt, **_kw):
+            return {"input_ids": torch.tensor([[15, 4]], dtype=torch.long)}
+
+        def decode(self, _ids, **_kw):
+            return "ok"
+
+    class FakeModel:
+        def get_input_embeddings(self):
+            return types.SimpleNamespace(weight=torch.zeros(4, 4))
+
+        def generate(self, **kwargs):
+            captured.update(kwargs)
+            return torch.tensor([[15, 4, 7]], dtype=torch.long)
+
+    console.run_completion(
+        torch, FakeTokenizer(), FakeModel(), "x", max_new_tokens=4, temperature=0.0, repetition_penalty=1.0, stream=False
+    )
+    assert "repetition_penalty" not in captured
+
+    console.run_completion(
+        torch, FakeTokenizer(), FakeModel(), "x", max_new_tokens=4, temperature=0.0, repetition_penalty=1.15, stream=False
+    )
+    assert captured["repetition_penalty"] == 1.15
+
+

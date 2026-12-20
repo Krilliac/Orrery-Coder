@@ -360,6 +360,24 @@ def load_model_and_tokenizer(
     return tokenizer, model
 
 
+def read_multiline_block(first_line: str, read_fn) -> list[str] | None:
+    """Collect a multi-line code block, preserving blank lines until '.' or '/go'."""
+    lines = [first_line]
+    while True:
+        try:
+            nxt = read_fn("... ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        marker = nxt.strip()
+        if marker in (".", "/go"):
+            break
+        if marker == "/clear":
+            return None
+        lines.append(nxt)
+    return lines
+
+
 def run_completion(
     torch_mod: Any,
     tokenizer: Any,
@@ -368,6 +386,7 @@ def run_completion(
     *,
     max_new_tokens: int,
     temperature: float,
+    repetition_penalty: float = 1.0,
     stream: bool,
 ) -> tuple[str, int, float]:
     from transformers import TextStreamer
@@ -382,6 +401,8 @@ def run_completion(
         "eos_token_id": tokenizer.eos_token_id,
         "pad_token_id": tokenizer.pad_token_id,
     }
+    if repetition_penalty > 1.0:
+        gen_kwargs["repetition_penalty"] = repetition_penalty
     if temperature > 0.0:
         gen_kwargs["do_sample"] = True
         gen_kwargs["temperature"] = temperature
@@ -400,7 +421,15 @@ def run_completion(
     return tokenizer.decode(new_ids, skip_special_tokens=False), n_new, elapsed
 
 
-def print_banner(model_dir: Path, placement_desc: str, cur_file: str, max_tokens: int, temp: float, raw_mode: bool) -> None:
+def print_banner(
+    model_dir: Path,
+    placement_desc: str,
+    cur_file: str,
+    max_tokens: int,
+    temp: float,
+    rep_penalty: float,
+    raw_mode: bool,
+) -> None:
     print()
     print("=" * 74)
     print("Orrery Zero 1B (GQA) — Interactive Code-Completion Console")
@@ -409,9 +438,9 @@ def print_banner(model_dir: Path, placement_desc: str, cur_file: str, max_tokens
     print(f"Placement: {placement_desc}")
     print("=" * 74)
     hdr = "OFF (raw prompt)" if raw_mode else f"<|file_sep|>{cur_file}\\n"
-    print(f"Header: {hdr} | max_tokens={max_tokens} | temp={temp}")
-    print("Commands: /file <path> | /tokens <n> | /temp <float> | /raw | /help | /quit")
-    print("Enter one or more lines of code, then submit with a blank line.")
+    print(f"Header: {hdr} | max_tokens={max_tokens} | temp={temp} | rep={rep_penalty}")
+    print("Commands: /file <path> | /tokens <n> | /temp <float> | /rep <float> | /raw | /help | /quit")
+    print("Paste/type code (blank lines kept); submit with /go or . on its own line (/clear cancels).")
     print()
 
 
@@ -429,6 +458,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--threads", type=int, default=default_threads, help=f"CPU threads (default: {default_threads})")
     ap.add_argument("--max-new-tokens", type=int, default=96, help="Maximum new tokens per completion")
     ap.add_argument("--temperature", type=float, default=0.0, help="0.0 = greedy; >0 = sampling")
+    ap.add_argument("--repetition-penalty", type=float, default=1.0, help="Repetition penalty >= 1.0 (default: 1.0 = off)")
     ap.add_argument("--file", default="main.py", dest="file_header", help="Default <|file_sep|> filename header")
     ap.add_argument("--raw", action="store_true", help="Disable automatic <|file_sep|>{file}\\n prefix")
     ap.add_argument("--prompt", default=None, help="Run a single completion and exit")
@@ -448,6 +478,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--max-new-tokens must be >= 1")
     if args.temperature < 0.0:
         raise SystemExit("--temperature must be >= 0")
+    if args.repetition_penalty < 1.0:
+        raise SystemExit("--repetition-penalty must be >= 1.0")
 
     import torch
 
@@ -514,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
             prompt,
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
+            repetition_penalty=args.repetition_penalty,
             stream=True,
         )
         print(f"\n[{n_new} tok in {dt:.2f}s = {n_new / max(dt, 1e-6):.2f} tok/s]", flush=True)
@@ -530,8 +563,9 @@ def main(argv: list[str] | None = None) -> int:
     cur_file = args.file_header
     max_tokens = args.max_new_tokens
     temp = args.temperature
+    rep_penalty = args.repetition_penalty
     raw_mode = args.raw
-    print_banner(model_dir, placement_desc, cur_file, max_tokens, temp, raw_mode)
+    print_banner(model_dir, placement_desc, cur_file, max_tokens, temp, rep_penalty, raw_mode)
 
     while True:
         try:
@@ -564,32 +598,43 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError:
                 print("Usage: /temp <float >= 0>")
             continue
+        if cmd.startswith("/rep "):
+            try:
+                val = float(cmd[5:].strip())
+                if val < 1.0:
+                    raise ValueError
+                rep_penalty = val
+                print(f"repetition_penalty = {rep_penalty} ({'off' if rep_penalty == 1.0 else 'on'})")
+            except ValueError:
+                print("Usage: /rep <float >= 1.0>")
+            continue
         if cmd == "/raw":
             raw_mode = not raw_mode
             print(f"raw_mode = {raw_mode}")
             continue
         if cmd == "/help":
-            print_banner(model_dir, placement_desc, cur_file, max_tokens, temp, raw_mode)
+            print_banner(model_dir, placement_desc, cur_file, max_tokens, temp, rep_penalty, raw_mode)
             continue
         if not first:
             continue
 
-        lines = [first]
-        while True:
-            try:
-                nxt = input("... ")
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
-            if nxt == "":
-                break
-            lines.append(nxt)
+        lines = read_multiline_block(first, input)
+        if lines is None:
+            print("Draft cleared.")
+            continue
 
         body = "\n".join(lines) + "\n"
         prompt = format_prompt(body, cur_file, raw_mode)
         print("\n--- Completion ---", flush=True)
         _, n_new, dt = run_completion(
-            torch, tokenizer, model, prompt, max_new_tokens=max_tokens, temperature=temp, stream=True
+            torch,
+            tokenizer,
+            model,
+            prompt,
+            max_new_tokens=max_tokens,
+            temperature=temp,
+            repetition_penalty=rep_penalty,
+            stream=True,
         )
         print(f"\n[{n_new} tok in {dt:.2f}s = {n_new / max(dt, 1e-6):.2f} tok/s]\n", flush=True)
 
