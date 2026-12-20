@@ -48,7 +48,10 @@ def _restore_precision_switches():
 # --------------------------------------------------------------------------------------------------------------
 @pytest.mark.skipif(not _HAS_TRITON, reason="triton is not importable here, so the TRITON_INTERPRET=1 kernel run is skipped")
 def test_sr_bf16_kernel_under_triton_interpreter() -> None:
-    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1")
+    # Hide every GPU from the worker. ROCm aborts on "-1" in either variable (agent.cpp: "Sequence '-1' ... not
+    # recognized") but treats an empty value as no devices; Windows drops empty values, so CUDA keeps "-1".
+    hide = "" if getattr(torch.version, "hip", None) else "-1"
+    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=hide, HIP_VISIBLE_DEVICES=hide)
     worker = Path(__file__).with_name("_sr_interp_worker.py")
     proc = subprocess.run(
         [sys.executable, "-I", str(worker), str(REPO_ROOT)],
