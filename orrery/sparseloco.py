@@ -873,6 +873,13 @@ def dequantize_int4_tensor(
     return (q_signed * scales).reshape(-1)[:numel].view(shape).contiguous()
 
 
+def _cuda_safe_scratch_bytes(dev: torch.device, os_reserve_bytes: int = 768 * 1024 * 1024) -> int:
+    """Bytes safely reusable on ``dev`` from PyTorch's idle cached pool plus OS headroom beyond WDDM reserve."""
+    free_b, _ = torch.cuda.mem_get_info(dev)
+    cached_free_b = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+    return cached_free_b + max(0, int(free_b) - int(os_reserve_bytes))
+
+
 def _dequant_int4_entry(
     entry: Mapping[str, Any],
     packed_u8: torch.Tensor,
@@ -914,11 +921,13 @@ def _int4_bundle_norms(
     tensors: Mapping[str, torch.Tensor],
     meta: Mapping[str, Any],
     template: Mapping[str, torch.Tensor],
+    *,
+    prevalidated: bool = False,
 ) -> tuple[dict[str, tuple[float, int]], str | None]:
     """Compute exact per-tensor L2 norms directly from packed INT4 nibbles + scales (no full FP32 unpack).
 
     Returns ``(norms_by_key, nonfinite_key)`` matching ``iter_unpack_int4_delta`` + ``torch.linalg.vector_norm``.
-    Validates layout, dtypes, slice bounds, nibbles (<= 14), finiteness, and FP32 decode overflow (fail-closed).
+    Validates layout, dtypes, slice bounds, nibbles (<= 14 unless ``prevalidated``), finiteness, and FP32 decode overflow (fail-closed).
     """
     layout = _validate_packed_bundle_layout(meta, template, "int4_g64")
     packed = tensors.get("int4_packed")
@@ -928,9 +937,8 @@ def _int4_bundle_norms(
         raise ValueError("INT4 delta bundle missing required tensors (int4_packed, int4_scales, small_fp32)")
     if packed.dtype != torch.uint8 or scales.dtype != torch.bfloat16 or small.dtype != torch.float32:
         raise ValueError(f"Unexpected INT4 bundle dtypes: {(packed.dtype, scales.dtype, small.dtype)}")
-    if packed.numel():
-        raw_chk = packed.to(torch.int32)
-        if int((raw_chk & 0xF).max().item()) > _INT4_MAX_BIASED or int(((raw_chk >> 4) & 0xF).max().item()) > _INT4_MAX_BIASED:
+    if not prevalidated and packed.numel():
+        if int((packed & 0x0F).max().item()) > _INT4_MAX_BIASED or int((packed >> 4).max().item()) > _INT4_MAX_BIASED:
             raise ValueError("Corrupted INT4 nibble > 14")
     norms: dict[str, tuple[float, int]] = {}
     for entry in layout:
@@ -1276,8 +1284,7 @@ def validate_int4_delta_bundle(
     if small.numel() and not torch.isfinite(small).all():
         raise ValueError("Non-finite value in small_fp32 delta bundle")
     if packed.numel():
-        raw = packed.to(torch.int32)
-        if int((raw & 0xF).max().item()) > _INT4_MAX_BIASED or int(((raw >> 4) & 0xF).max().item()) > _INT4_MAX_BIASED:
+        if int((packed & 0x0F).max().item()) > _INT4_MAX_BIASED or int((packed >> 4).max().item()) > _INT4_MAX_BIASED:
             raise ValueError("Corrupted INT4 nibble > 14")
     for entry in layout:
         name = entry["name"]
@@ -2157,32 +2164,50 @@ class AsymmetricDiLoCoCoordinator:
             norm_worst_rel: float | None = None
             norm_nonfinite_key: str | None = None
             norm_prepass_s = 0.0
+            norm_device = "cpu"
+            gpu_push_tensors: dict[str, torch.Tensor] | None = None
+            gpu_merge_tensors = 0
+            cpu_merge_tensors = 0
             if remote_participated and push_tensors is not None and push_meta is not None:
                 norm_ran = True
                 norm_started_at = time.perf_counter()
                 r_norms: dict[str, tuple[float, int]] = {}
                 r_sum_sq = 0.0
                 if push_meta.get("codec") == "int4_g64":
-                    norm_tensors = push_tensors
-                    # Compute packed INT4 L2 norms on GPU when headroom allows (~0.06s vs ~2.7s CPU unpack).
+                    norm_tensors: Mapping[str, torch.Tensor] = push_tensors
+                    # Compute packed INT4 L2 norms on GPU when idle allocator pool + OS headroom allows, and keep
+                    # ``gpu_push_tensors`` resident for the outer merge loop so slices avoid re-uploading over PCIe.
                     gpu_dev = next((v.device for v in cur_main.values() if v.device.type == "cuda"), None)
                     if gpu_dev is not None:
                         bundle_bytes = sum(t.numel() * t.element_size() for t in push_tensors.values())
                         try:
-                            free_b, _ = torch.cuda.mem_get_info(gpu_dev)
-                            if free_b >= max(768 * 1024 * 1024, bundle_bytes * 2):
-                                norm_tensors = {nk: tv.to(device=gpu_dev) for nk, tv in push_tensors.items()}
+                            avail_b = _cuda_safe_scratch_bytes(gpu_dev)
+                            if avail_b >= max(768 * 1024 * 1024, bundle_bytes * 2):
+                                gpu_push_tensors = {nk: tv.to(device=gpu_dev) for nk, tv in push_tensors.items()}
+                                norm_tensors = gpu_push_tensors
+                                norm_device = str(gpu_dev)
                         except torch.cuda.OutOfMemoryError:
+                            gpu_push_tensors = None
+                            norm_device = "cpu"
                             torch.cuda.empty_cache()
                             norm_tensors = push_tensors
                     try:
-                        r_norms, norm_nonfinite_key = _int4_bundle_norms(norm_tensors, push_meta, self.weights)
+                        r_norms, norm_nonfinite_key = _int4_bundle_norms(
+                            norm_tensors,
+                            push_meta,
+                            self.weights,
+                            prevalidated=(remote_int4_entries is not None),
+                        )
                     except torch.cuda.OutOfMemoryError:
+                        gpu_push_tensors = None
+                        norm_device = "cpu"
                         torch.cuda.empty_cache()
-                        r_norms, norm_nonfinite_key = _int4_bundle_norms(push_tensors, push_meta, self.weights)
-                    finally:
-                        if norm_tensors is not push_tensors:
-                            del norm_tensors
+                        r_norms, norm_nonfinite_key = _int4_bundle_norms(
+                            push_tensors,
+                            push_meta,
+                            self.weights,
+                            prevalidated=(remote_int4_entries is not None),
+                        )
                     if norm_nonfinite_key is None:
                         r_sum_sq = sum(n_k * n_k for n_k, _ in r_norms.values())
                 else:
@@ -2295,6 +2320,7 @@ class AsymmetricDiLoCoCoordinator:
                     if isinstance(wp_s, (int, float)) and math.isfinite(float(wp_s)) and float(wp_s) >= 0.0:
                         self.t_prep_ema = float(wp_s) if self.t_prep_ema <= 0.0 else (0.7 * self.t_prep_ema + 0.3 * float(wp_s))
             else:
+                gpu_push_tensors = None
                 w_main = 1.0
                 w_remote = 0.0
                 r_round = 0.0
@@ -2338,184 +2364,190 @@ class AsymmetricDiLoCoCoordinator:
             readback_s = writeback_s = 0.0
             main_sq_sum = 0.0
             main_tensor_ps: dict[str, float] = {}
-            for k, ref in self.weights.items():
-                if not ref.is_floating_point():
-                    continue
-                dst_param = cur_main[k]
-                m_buf = self.momentum[k]
-                can_gpu = (
-                    dst_param.device.type == "cuda"
-                    and ref.ndim >= 2
-                    and ref.numel() > self.small_threshold
-                    and (not remote_participated or (remote_int4_entries is not None and k in remote_int4_entries))
-                )
-                gpu_done = False
-                if can_gpu:
-                    dev = dst_param.device
-                    try:
-                        free_b, _ = torch.cuda.mem_get_info(dev)
-                        need_b = max(512 * 1024 * 1024, ref.numel() * 20)
-                        if free_b >= need_b:
-                            sr_gen_g = self._sr_gen_for_device(dev)
-                            ref_g = ref.to(device=dev)
-                            d0_g = ref_g - dst_param.detach().float()
-                            d0_norm_g = float(torch.linalg.vector_norm(d0_g).item())
-                            if remote_participated and remote_int4_entries is not None and push_tensors is not None:
-                                d1_g = _dequant_int4_entry(
-                                    remote_int4_entries[k],
-                                    push_tensors["int4_packed"],
-                                    push_tensors["int4_scales"],
-                                    push_tensors["small_fp32"],
-                                    tuple(int(s) for s in ref.shape),
-                                    device=dev,
-                                )
-                                d_comb_g = d0_g.mul(w_main).add_(d1_g, alpha=w_remote)
-                                if self.use_rda and "embed" not in k.lower() and "lm_head" not in k.lower():
-                                    comb_norm = float(d_comb_g.norm().item())
-                                    if comb_norm > 1e-12:
-                                        target_norm = w_main * d0_norm_g + w_remote * float(d1_g.norm().item())
-                                        d_comb_g.mul_(target_norm / comb_norm)
-                                del d1_g, d0_g
-                            else:
-                                d_comb_g = d0_g
-                            m_buf_g = m_buf.to(device=dev)
-                            m32_g = m_buf_g.float().mul_(eff_outer_mom).add_(d_comb_g)
-                            store_state_(m_buf_g, m32_g, sr_gen_g)
-                            u_exact_g = d_comb_g.add_(m32_g, alpha=eff_outer_mom).mul_(-eff_outer_lr)
-                            del m32_g
-                            ef_buf = None
-                            ef_buf_g = None
-                            if use_coupled_int4:
-                                ef_buf = self._ensure_outer_ef_locked(k, ref)
-                                ef_buf_g = ef_buf.to(device=dev)
-                                u_eff_g = u_exact_g.add_(ef_buf_g.float())
-                                del u_exact_g
-                                entry_g, packed_g, scales_g, small_g, u_hat_g = quantize_int4_tensor(
-                                    u_eff_g, group_size=self.pull_group_size, small_threshold=self.small_threshold
-                                )
-                                store_state_(ef_buf_g, u_eff_g.sub_(u_hat_g), sr_gen_g)
-                                del u_eff_g
-                                packed_c = packed_g.cpu() if packed_g is not None else None
-                                scales_c = scales_g.cpu() if scales_g is not None else None
-                                small_c = small_g.cpu() if small_g is not None else None
-                                del packed_g, scales_g, small_g
-                                applied_g = u_hat_g
-                            else:
-                                applied_g = u_exact_g
-                                entry_g = packed_c = scales_c = small_c = None
-                            ref_g.add_(applied_g)
-                            dst_param.copy_(ref_g.to(dtype=dst_param.dtype))
-                            ref_c = ref_g.cpu()
-                            m_buf_c = m_buf_g.cpu()
-                            ef_buf_c = ef_buf_g.cpu() if ef_buf_g is not None else None
-                            applied_c = applied_g.cpu() if (not use_coupled_int4 and (live_peer_used or remote_push is not None)) else None
-                            del ref_g, m_buf_g, ef_buf_g, applied_g
-                            ref.copy_(ref_c)
-                            m_buf.copy_(m_buf_c)
-                            if ef_buf is not None and ef_buf_c is not None:
-                                ef_buf.copy_(ef_buf_c)
-                            main_sq_sum += d0_norm_g * d0_norm_g
-                            main_tensor_ps[k] = d0_norm_g / float(main_steps)
-                            if use_coupled_int4:
-                                assert entry_g is not None
-                                entry_g["name"] = k
-                                if entry_g["kind"] == "int4":
-                                    assert packed_c is not None and scales_c is not None
-                                    entry_g["p_off"] = p_off
-                                    entry_g["p_len"] = int(packed_c.numel())
-                                    entry_g["s_off"] = s_off
-                                    entry_g["s_len"] = int(scales_c.numel())
-                                    p_off += entry_g["p_len"]
-                                    s_off += entry_g["s_len"]
-                                    pull_packed_parts.append(packed_c)
-                                    pull_scale_parts.append(scales_c)
-                                else:
-                                    assert small_c is not None
-                                    entry_g["off"] = f_off
-                                    entry_g["len"] = int(small_c.numel())
-                                    f_off += entry_g["len"]
-                                    pull_small_parts.append(small_c)
-                                pull_layout.append(entry_g)
-                            elif applied_c is not None:
-                                pull_fp32_map[k] = applied_c
-                            gpu_done = True
-                    except torch.cuda.OutOfMemoryError:
-                        torch.cuda.empty_cache()
-                        gpu_done = False
-                if gpu_done:
-                    continue
-
-                transfer_start = time.perf_counter()
-                main_value = dst_param.detach().float().cpu()
-                readback_s += time.perf_counter() - transfer_start
-                d0 = ref - main_value
-                del main_value
-                d0_norm = float(torch.linalg.vector_norm(d0).item())
-                main_sq_sum += d0_norm * d0_norm
-                main_tensor_ps[k] = d0_norm / float(main_steps)
-                if remote_participated:
-                    if remote_int4_entries is not None and push_tensors is not None:
-                        d1 = _dequant_int4_entry(
-                            remote_int4_entries[k],
-                            push_tensors["int4_packed"],
-                            push_tensors["int4_scales"],
-                            push_tensors["small_fp32"],
-                            tuple(int(s) for s in ref.shape),
-                            device=torch.device("cpu"),
-                        )
-                    else:
-                        d1 = _next_remote(k)
-                    d_comb = d0 * w_main + d1 * w_remote
-                    if self.use_rda and ref.ndim >= 2 and "embed" not in k.lower() and "lm_head" not in k.lower():
-                        comb_norm = float(d_comb.norm().item())
-                        if comb_norm > 1e-12:
-                            target_norm = w_main * float(d0.norm().item()) + w_remote * float(d1.norm().item())
-                            d_comb = d_comb * (target_norm / comb_norm)
-                else:
-                    d_comb = d0
-
-                m32 = m_buf.float()
-                m32.mul_(eff_outer_mom).add_(d_comb)
-                store_state_(m_buf, m32, self._sr_gen)
-                # Nesterov outer update: u_exact = -outer_lr * (d + mu * m)
-                u_exact = (d_comb + eff_outer_mom * m32).mul_(-eff_outer_lr)
-
-                if use_coupled_int4:
-                    ef_buf = self._ensure_outer_ef_locked(k, ref)
-                    u_eff = u_exact + ef_buf.float()
-                    entry, packed, scales, small, u_hat = quantize_int4_tensor(
-                        u_eff, group_size=self.pull_group_size, small_threshold=self.small_threshold
+            try:
+                for k, ref in self.weights.items():
+                    if not ref.is_floating_point():
+                        continue
+                    dst_param = cur_main[k]
+                    m_buf = self.momentum[k]
+                    can_gpu = (
+                        dst_param.device.type == "cuda"
+                        and ref.ndim >= 2
+                        and ref.numel() > self.small_threshold
+                        and (not remote_participated or (remote_int4_entries is not None and k in remote_int4_entries))
                     )
-                    store_state_(ef_buf, u_eff - u_hat, self._sr_gen)
-                    entry["name"] = k
-                    if entry["kind"] == "int4":
-                        assert packed is not None and scales is not None
-                        entry["p_off"] = p_off
-                        entry["p_len"] = int(packed.numel())
-                        entry["s_off"] = s_off
-                        entry["s_len"] = int(scales.numel())
-                        p_off += entry["p_len"]
-                        s_off += entry["s_len"]
-                        pull_packed_parts.append(packed)
-                        pull_scale_parts.append(scales)
-                    else:
-                        assert small is not None
-                        entry["off"] = f_off
-                        entry["len"] = int(small.numel())
-                        f_off += entry["len"]
-                        pull_small_parts.append(small)
-                    pull_layout.append(entry)
-                    applied = u_hat
-                else:
-                    applied = u_exact
-                    if live_peer_used or remote_push is not None:
-                        pull_fp32_map[k] = applied.clone()
+                    gpu_done = False
+                    if can_gpu:
+                        dev = dst_param.device
+                        try:
+                            avail_b = _cuda_safe_scratch_bytes(dev)
+                            need_b = max(512 * 1024 * 1024, ref.numel() * 20)
+                            if avail_b >= need_b:
+                                sr_gen_g = self._sr_gen_for_device(dev)
+                                ref_g = ref.to(device=dev)
+                                d0_g = ref_g - dst_param.detach().float()
+                                d0_norm_g = float(torch.linalg.vector_norm(d0_g).item())
+                                if remote_participated and remote_int4_entries is not None and push_tensors is not None:
+                                    src_push = gpu_push_tensors if gpu_push_tensors is not None else push_tensors
+                                    d1_g = _dequant_int4_entry(
+                                        remote_int4_entries[k],
+                                        src_push["int4_packed"],
+                                        src_push["int4_scales"],
+                                        src_push["small_fp32"],
+                                        tuple(int(s) for s in ref.shape),
+                                        device=dev,
+                                    )
+                                    d_comb_g = d0_g.mul(w_main).add_(d1_g, alpha=w_remote)
+                                    if self.use_rda and "embed" not in k.lower() and "lm_head" not in k.lower():
+                                        comb_norm = float(d_comb_g.norm().item())
+                                        if comb_norm > 1e-12:
+                                            target_norm = w_main * d0_norm_g + w_remote * float(d1_g.norm().item())
+                                            d_comb_g.mul_(target_norm / comb_norm)
+                                    del d1_g, d0_g
+                                else:
+                                    d_comb_g = d0_g
+                                m_buf_g = m_buf.to(device=dev)
+                                m32_g = m_buf_g.float().mul_(eff_outer_mom).add_(d_comb_g)
+                                store_state_(m_buf_g, m32_g, sr_gen_g)
+                                u_exact_g = d_comb_g.add_(m32_g, alpha=eff_outer_mom).mul_(-eff_outer_lr)
+                                del m32_g
+                                ef_buf = None
+                                ef_buf_g = None
+                                if use_coupled_int4:
+                                    ef_buf = self._ensure_outer_ef_locked(k, ref)
+                                    ef_buf_g = ef_buf.to(device=dev)
+                                    u_eff_g = u_exact_g.add_(ef_buf_g.float())
+                                    del u_exact_g
+                                    entry_g, packed_g, scales_g, small_g, u_hat_g = quantize_int4_tensor(
+                                        u_eff_g, group_size=self.pull_group_size, small_threshold=self.small_threshold
+                                    )
+                                    store_state_(ef_buf_g, u_eff_g.sub_(u_hat_g), sr_gen_g)
+                                    del u_eff_g
+                                    packed_c = packed_g.cpu() if packed_g is not None else None
+                                    scales_c = scales_g.cpu() if scales_g is not None else None
+                                    small_c = small_g.cpu() if small_g is not None else None
+                                    del packed_g, scales_g, small_g
+                                    applied_g = u_hat_g
+                                else:
+                                    applied_g = u_exact_g
+                                    entry_g = packed_c = scales_c = small_c = None
+                                ref_g.add_(applied_g)
+                                dst_param.copy_(ref_g.to(dtype=dst_param.dtype))
+                                ref_c = ref_g.cpu()
+                                m_buf_c = m_buf_g.cpu()
+                                ef_buf_c = ef_buf_g.cpu() if ef_buf_g is not None else None
+                                applied_c = applied_g.cpu() if (not use_coupled_int4 and (live_peer_used or remote_push is not None)) else None
+                                del ref_g, m_buf_g, ef_buf_g, applied_g
+                                ref.copy_(ref_c)
+                                m_buf.copy_(m_buf_c)
+                                if ef_buf is not None and ef_buf_c is not None:
+                                    ef_buf.copy_(ef_buf_c)
+                                main_sq_sum += d0_norm_g * d0_norm_g
+                                main_tensor_ps[k] = d0_norm_g / float(main_steps)
+                                if use_coupled_int4:
+                                    assert entry_g is not None
+                                    entry_g["name"] = k
+                                    if entry_g["kind"] == "int4":
+                                        assert packed_c is not None and scales_c is not None
+                                        entry_g["p_off"] = p_off
+                                        entry_g["p_len"] = int(packed_c.numel())
+                                        entry_g["s_off"] = s_off
+                                        entry_g["s_len"] = int(scales_c.numel())
+                                        p_off += entry_g["p_len"]
+                                        s_off += entry_g["s_len"]
+                                        pull_packed_parts.append(packed_c)
+                                        pull_scale_parts.append(scales_c)
+                                    else:
+                                        assert small_c is not None
+                                        entry_g["off"] = f_off
+                                        entry_g["len"] = int(small_c.numel())
+                                        f_off += entry_g["len"]
+                                        pull_small_parts.append(small_c)
+                                    pull_layout.append(entry_g)
+                                elif applied_c is not None:
+                                    pull_fp32_map[k] = applied_c
+                                gpu_done = True
+                        except torch.cuda.OutOfMemoryError:
+                            torch.cuda.empty_cache()
+                            gpu_done = False
+                    if gpu_done:
+                        gpu_merge_tensors += 1
+                        continue
+                    cpu_merge_tensors += 1
 
-                # Apply in fp32 to coordinator master weights AND back to Main model (zero bf16 truncation).
-                ref.add_(applied)
-                transfer_start = time.perf_counter()
-                dst_param.copy_(ref.to(device=dst_param.device, dtype=dst_param.dtype))
-                writeback_s += time.perf_counter() - transfer_start
+                    transfer_start = time.perf_counter()
+                    main_value = dst_param.detach().float().cpu()
+                    readback_s += time.perf_counter() - transfer_start
+                    d0 = ref - main_value
+                    del main_value
+                    d0_norm = float(torch.linalg.vector_norm(d0).item())
+                    main_sq_sum += d0_norm * d0_norm
+                    main_tensor_ps[k] = d0_norm / float(main_steps)
+                    if remote_participated:
+                        if remote_int4_entries is not None and push_tensors is not None:
+                            d1 = _dequant_int4_entry(
+                                remote_int4_entries[k],
+                                push_tensors["int4_packed"],
+                                push_tensors["int4_scales"],
+                                push_tensors["small_fp32"],
+                                tuple(int(s) for s in ref.shape),
+                                device=torch.device("cpu"),
+                            )
+                        else:
+                            d1 = _next_remote(k)
+                        d_comb = d0 * w_main + d1 * w_remote
+                        if self.use_rda and ref.ndim >= 2 and "embed" not in k.lower() and "lm_head" not in k.lower():
+                            comb_norm = float(d_comb.norm().item())
+                            if comb_norm > 1e-12:
+                                target_norm = w_main * float(d0.norm().item()) + w_remote * float(d1.norm().item())
+                                d_comb = d_comb * (target_norm / comb_norm)
+                    else:
+                        d_comb = d0
+
+                    m32 = m_buf.float()
+                    m32.mul_(eff_outer_mom).add_(d_comb)
+                    store_state_(m_buf, m32, self._sr_gen)
+                    # Nesterov outer update: u_exact = -outer_lr * (d + mu * m)
+                    u_exact = (d_comb + eff_outer_mom * m32).mul_(-eff_outer_lr)
+
+                    if use_coupled_int4:
+                        ef_buf = self._ensure_outer_ef_locked(k, ref)
+                        u_eff = u_exact + ef_buf.float()
+                        entry, packed, scales, small, u_hat = quantize_int4_tensor(
+                            u_eff, group_size=self.pull_group_size, small_threshold=self.small_threshold
+                        )
+                        store_state_(ef_buf, u_eff - u_hat, self._sr_gen)
+                        entry["name"] = k
+                        if entry["kind"] == "int4":
+                            assert packed is not None and scales is not None
+                            entry["p_off"] = p_off
+                            entry["p_len"] = int(packed.numel())
+                            entry["s_off"] = s_off
+                            entry["s_len"] = int(scales.numel())
+                            p_off += entry["p_len"]
+                            s_off += entry["s_len"]
+                            pull_packed_parts.append(packed)
+                            pull_scale_parts.append(scales)
+                        else:
+                            assert small is not None
+                            entry["off"] = f_off
+                            entry["len"] = int(small.numel())
+                            f_off += entry["len"]
+                            pull_small_parts.append(small)
+                        pull_layout.append(entry)
+                        applied = u_hat
+                    else:
+                        applied = u_exact
+                        if live_peer_used or remote_push is not None:
+                            pull_fp32_map[k] = applied.clone()
+
+                    # Apply in fp32 to coordinator master weights AND back to Main model (zero bf16 truncation).
+                    ref.add_(applied)
+                    transfer_start = time.perf_counter()
+                    dst_param.copy_(ref.to(device=dst_param.device, dtype=dst_param.dtype))
+                    writeback_s += time.perf_counter() - transfer_start
+            finally:
+                gpu_push_tensors = None
 
             aliases_started_at = time.perf_counter()
             for alias, primary in self.aliases.items():
@@ -2660,6 +2692,8 @@ class AsymmetricDiLoCoCoordinator:
                 "pull_wire_bytes": pull_wire_bytes,
                 "apply_ms": round((ended_at - t0) * 1000.0, 2),
                 "apply_breakdown_ms": {key: round(seconds * 1000.0, 2) for key, seconds in breakdown_s.items()},
+                "gpu_merge_tensors": gpu_merge_tensors,
+                "cpu_merge_tensors": cpu_merge_tensors,
                 **sched,
             }
             if remote_rejected_reason is not None:
@@ -2683,6 +2717,7 @@ class AsymmetricDiLoCoCoordinator:
                 rec["remote_delta_worst_tensor"] = norm_worst_key
                 rec["remote_delta_worst_tensor_rel_ratio"] = _finite_or_none(norm_worst_rel)
                 rec["remote_delta_norm_s"] = norm_prepass_s
+                rec["remote_delta_norm_device"] = norm_device
                 if norm_nonfinite_key is not None:
                     rec["remote_delta_nonfinite_tensor"] = norm_nonfinite_key
             self.history.append(rec)
