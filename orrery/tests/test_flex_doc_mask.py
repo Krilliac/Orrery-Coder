@@ -238,6 +238,28 @@ def test_selfcheck_nonfinite_reports_none_not_infinity(monkeypatch):
     json.dumps(info, allow_nan=False)
 
 
+def test_selfcheck_chunked_reference_matches_dense_fp32(monkeypatch):
+    """Chunked q_chunk=512 reference (seq_len=768) must match dense FP32 SDPA on fwd and dq/dk/dv (< 1e-5)."""
+    from torch.nn import functional as F
+
+    def _dense_ref_as_flex(q, k, v, block_mask=None, enable_gqa=False):
+        # Recreate the exact same 4-doc mask used inside intra_doc_selfcheck(batch=2, seq_len=768).
+        b, _, t, _ = q.shape
+        doc_ids = torch.zeros(b, t, dtype=torch.long, device=q.device)
+        for bi in range(b):
+            for c in (t // 8 + 7 * bi, t // 2 + 3 * bi, (3 * t) // 4 + 11 * bi):
+                doc_ids[bi, c:] += 1
+        mask = modeling._AttnForwardCtx(doc_ids=doc_ids).dense_mask()
+        return F.scaled_dot_product_attention(
+            q.float(), k.float(), v.float(), attn_mask=mask, is_causal=False, enable_gqa=enable_gqa
+        )
+
+    monkeypatch.setattr(modeling, "_get_flex_attention", lambda device_type: _dense_ref_as_flex)
+    info = intra_doc_selfcheck(4, 2, 32, "cpu", dtype=torch.float32, batch=2, seq_len=768, rel_tol=1e-5, backward=True)
+    assert info["ok"], info
+    assert info["max_rel_err"] < 1e-5, info
+
+
 # --- GPU-only parity --------------------------------------------------------------------------------------------------
 
 
