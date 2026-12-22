@@ -5276,6 +5276,9 @@ def _main_body(
             _ctrl_names = (
                 _orrery_formats.IM_START,
                 _orrery_formats.IM_END,
+                _orrery_formats.FIM_PREFIX,
+                _orrery_formats.FIM_SUFFIX,
+                _orrery_formats.FIM_MIDDLE,
                 _orrery_formats.REPO_NAME,
                 *_orrery_formats.TEXT_VISIBLE_MARKERS,
             )

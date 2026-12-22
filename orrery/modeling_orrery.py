@@ -1455,10 +1455,40 @@ def intra_doc_selfcheck(
                     *_flex_operands(q, k, v), block_mask=ctx.block_mask(), enable_gqa=group > 1
                 )
             else:
-                qf, kf, vf = q.float(), k.float(), v.float()
-                out = F.scaled_dot_product_attention(
-                    qf, kf, vf, attn_mask=ctx.dense_mask(), is_causal=False, enable_gqa=group > 1
-                )
+                q_chunk = 512
+                if seq_len <= q_chunk:
+                    qf, kf, vf = q.float(), k.float(), v.float()
+                    out = F.scaled_dot_product_attention(
+                        qf, kf, vf, attn_mask=ctx.dense_mask(), is_causal=False, enable_gqa=group > 1
+                    )
+                    grads = []
+                    if backward:
+                        out.float().backward(grad_out)
+                        grads = [q.grad, k.grad, v.grad]
+                    return out.detach().float(), [g.detach().float() for g in grads]
+                # Chunk dense FP32 reference along query rows with FP32 leaf tensors so 8K+ self-checks stay well
+                # within 16 GB VRAM (avoiding a 4+ GiB [B, H, T, T] allocation on ROCm) without bf16 grad-accum drift.
+                qf = q0.detach().float().requires_grad_(backward)
+                kf = k0.detach().float().requires_grad_(backward)
+                vf = v0.detach().float().requires_grad_(backward)
+                full_mask = ctx.dense_mask()
+                out_chunks: list[torch.Tensor] = []
+                for qs in range(0, seq_len, q_chunk):
+                    qe = min(seq_len, qs + q_chunk)
+                    out_c = F.scaled_dot_product_attention(
+                        qf[:, :, qs:qe, :],
+                        kf,
+                        vf,
+                        attn_mask=full_mask[:, :, qs:qe, :],
+                        is_causal=False,
+                        enable_gqa=group > 1,
+                    )
+                    out_chunks.append(out_c.detach().float())
+                    if backward:
+                        out_c.backward(grad_out[:, :, qs:qe, :])
+                out = torch.cat(out_chunks, dim=2)
+                grads = [qf.grad.detach(), kf.grad.detach(), vf.grad.detach()] if backward else []
+                return out, grads
             grads: list[torch.Tensor] = []
             if backward:
                 out.float().backward(grad_out)
@@ -1484,6 +1514,8 @@ def intra_doc_selfcheck(
         finally:
             if disable_hip_tf32 and prev_tf32 is not None:
                 torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
         errs = [rel(out_f, out_r)] + [rel(a, b) for a, b in zip(grads_f, grads_r)]
         worst = max(errs)
         if worst == float("inf"):

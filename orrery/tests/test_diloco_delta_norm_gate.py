@@ -512,3 +512,56 @@ def test_load_state_dict_sanitizes_invalid_gate_reference():
     fresh = _coord(_model())
     fresh.load_state_dict({**state, "main_ps_last": 0.0})
     assert fresh._main_ps_last == 0.0
+
+
+def test_int4_bundle_norms_matches_unpack_and_masks_tail():
+    from orrery.sparseloco import _int4_bundle_norms, iter_unpack_int4_delta, pack_int4_delta
+
+    gen = torch.Generator().manual_seed(7)
+    template = {
+        "exact": torch.zeros(16, 64, dtype=torch.float32),
+        "tail": torch.zeros(7, 19, dtype=torch.float32),  # 133 elems -> non-multiple of 64
+        "small": torch.zeros(32, dtype=torch.float32),
+    }
+    delta = {k: torch.randn(v.shape, generator=gen, dtype=torch.float32) * 0.1 for k, v in template.items()}
+    tensors, meta = pack_int4_delta(delta, group_size=64, small_threshold=64)
+
+    # Compare fused norms against full unpack + vector_norm.
+    got, bad = _int4_bundle_norms(tensors, meta, template)
+    assert bad is None
+    for k, nv in iter_unpack_int4_delta(tensors, meta, template):
+        ref = float(torch.linalg.vector_norm(nv).item())
+        assert got[k][1] == nv.numel()
+        assert got[k][0] == pytest.approx(ref, rel=1e-5, abs=1e-7)
+
+    # Inject non-zero tail padding nibbles beyond numel=133 (last group has 133..191).
+    tail_entry = next(e for e in meta["layout"] if e["name"] == "tail")
+    p_end = tail_entry["p_off"] + tail_entry["p_len"]
+    corrupted = {**tensors, "int4_packed": tensors["int4_packed"].clone()}
+    corrupted["int4_packed"][p_end - 1] = 0xEE  # max valid biased nibble 14 in both halves
+    got_tail, bad_tail = _int4_bundle_norms(corrupted, meta, template)
+    assert bad_tail is None
+    assert got_tail["tail"][0] == pytest.approx(got["tail"][0], rel=1e-6, abs=1e-8)
+
+
+def test_int4_bundle_norms_fails_closed_on_bad_values():
+    from orrery.sparseloco import _int4_bundle_norms, pack_int4_delta
+
+    template = {"w": torch.zeros(8, 64), "s": torch.zeros(8)}
+    delta = {"w": torch.randn(8, 64) * 0.1, "s": torch.randn(8) * 0.1}
+    tensors, meta = pack_int4_delta(delta, group_size=64, small_threshold=16)
+
+    for bad_val in (float("nan"), float("inf")):
+        bad_scales = tensors["int4_scales"].clone()
+        bad_scales[0] = bad_val
+        _, nk = _int4_bundle_norms({**tensors, "int4_scales": bad_scales}, meta, template)
+        assert nk == "w"
+        bad_small = tensors["small_fp32"].clone()
+        bad_small[0] = bad_val
+        _, nk2 = _int4_bundle_norms({**tensors, "small_fp32": bad_small}, meta, template)
+        assert nk2 == "s"
+
+    bad_packed = tensors["int4_packed"].clone()
+    bad_packed[0] = 0xFF  # nibble 15 > 14
+    with pytest.raises(ValueError, match="nibble"):
+        _int4_bundle_norms({**tensors, "int4_packed": bad_packed}, meta, template)

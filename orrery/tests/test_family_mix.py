@@ -602,9 +602,12 @@ def test_loader_state_records_and_checks_every_familys_manifest_digest(tmp_path)
         with pytest.raises(ValueError, match="manifest_sha256 mismatch.*fam1"):
             b.load_state_dict(state)
         assert b.call_index == 0
-    with _members_with_sha(tmp_path, ["a" * 64, "c" * 64], allow=True) as c:  # --allow-resume-mismatch waives only the digests
+    with _members_with_sha(tmp_path, ["a" * 64, "c" * 64], allow=True) as c:  # --allow-resume-mismatch waives only changed digests and resets only changed families
         c.load_state_dict(state)
         assert c.call_index == 3
+        c_state = c.state_dict()
+        assert c_state["families"]["fam0"]["cursor"] == state["families"]["fam0"]["cursor"]
+        assert c_state["families"]["fam1"]["cursor"] == 0
     with _members_with_sha(tmp_path, ["a" * 64, "b" * 64]) as d:
         d.load_state_dict(state)
         assert d.call_index == 3

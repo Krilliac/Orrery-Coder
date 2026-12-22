@@ -549,10 +549,19 @@ class MixedFamilyLoader:
             raise ValueError(f"mixed-family state lists families {sorted(subs) if isinstance(subs, dict) else subs!r}")
         if not all(isinstance(subs[name], dict) for name in self.names):
             raise ValueError("mixed-family state has a family state that is not a dict")
+        saved_manifests = state.get("manifest_sha256")
         previous = [ld.state_dict() for ld in self._loaders]
         restored = 0
         try:
-            for name, ld in zip(self.names, self._loaders):
+            for idx, (name, ld) in enumerate(zip(self.names, self._loaders)):
+                if (
+                    self.allow_manifest_mismatch
+                    and isinstance(saved_manifests, list)
+                    and idx < len(saved_manifests)
+                    and saved_manifests[idx] != self.manifest_sha256[idx]
+                ):
+                    restored += 1
+                    continue
                 ld.load_state_dict(subs[name])
                 restored += 1
         except BaseException:
