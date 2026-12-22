@@ -1,4 +1,4 @@
-"""Unit tests for the four Christmas 2026 research upgrades:
+"""Unit tests for release quality & training/export upgrades:
   1. ResFormer value-residual quantization protection (9.31x layer-0 noise guard) + --imatrix in export_gguf.py
   2. Single-document cap (--max-doc-tokens) + overall_capped_clean + overall_macro_clean + --rank-by in eval_val_by_lang.py
   3. WSM (wsm-1sqrt, wsm-linear, wsm-sqrt) irregular-grid averaging + benign HF metadata canonicalization in average_checkpoints.py
