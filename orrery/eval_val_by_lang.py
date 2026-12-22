@@ -201,6 +201,10 @@ class Attribution:
     doc_family: list[str] = field(default_factory=list)
     params: FamilyParams = field(default_factory=FamilyParams)
     hex_token_id: int | None = None
+    max_doc_tokens: int = 2048
+    batch_capped_mask: list[Any] = field(default_factory=list)  # per batch: bool [rows, width-1] within per-doc cap
+    doc_capped_tokens: list[int] = field(default_factory=list)
+    doc_capped_bytes: list[int] = field(default_factory=list)
 
     def doc_hex_fraction(self, slot: int) -> float:
         return self.doc_hex[slot] / self.doc_tokens[slot] if self.doc_tokens[slot] else 0.0
@@ -208,6 +212,14 @@ class Attribution:
     def excluded_slots(self) -> list[int]:
         """Slots the ``clean`` figure leaves out: documents with more than ``hex_threshold`` of backslash-x tokens."""
         return [k for k in range(len(self.doc_tokens)) if self.doc_tokens[k] and self.doc_hex_fraction(k) > self.params.hex_threshold]
+
+    def capped_excluded_slots(self) -> list[int]:
+        """Slots ``overall_capped_clean`` leaves out: ``hex_blob`` and ``data_table/numeric``."""
+        return [
+            k
+            for k in range(len(self.doc_tokens))
+            if self.doc_tokens[k] and (self.doc_family[k] in ("hex_blob", "data_table/numeric") or self.doc_hex_fraction(k) > self.params.hex_threshold)
+        ]
 
     def describe_doc(self, slot: int) -> dict[str, Any]:
         return {
@@ -244,6 +256,7 @@ class Attribution:
 def build_attribution(
     batches: Sequence[Any], byte_table: Any, doc_start_id: int, decode: Callable[[list[int]], str],
     *, hex_token_id: int | None = None, digit_table: Any = None, params: FamilyParams | None = None,
+    max_doc_tokens: int = 2048,
 ) -> Attribution:
     """Charge every scored target (``x[:, 1:]`` of each row, the trainer's scored set) to a language and count bytes."""
     import torch
@@ -258,6 +271,11 @@ def build_attribution(
     slots = len(doc_langs) + 1
     slot_tokens = torch.zeros(slots, dtype=torch.int64)
     slot_bytes = torch.zeros(slots, dtype=torch.int64)
+    slot_capped_tokens = torch.zeros(slots, dtype=torch.int64)
+    slot_capped_bytes = torch.zeros(slots, dtype=torch.int64)
+    slot_seen_so_far = [0] * slots
+    cap_limit = max(1, int(max_doc_tokens)) if max_doc_tokens is not None and int(max_doc_tokens) > 0 else 0
+    batch_capped_mask: list[Any] = []
     slot_hex = torch.zeros(slots, dtype=torch.int64)
     slot_num = torch.zeros(slots, dtype=torch.int64)
     distinct: set[int] = set()  # unique (slot, token id) among scored targets
@@ -286,14 +304,34 @@ def build_attribution(
             tgt = x[:, 1:].flatten()
             slot_tokens += torch.bincount(slot_b, minlength=slots)
             slot_bytes.index_add_(0, slot_b, by.flatten())
+            if cap_limit > 0:
+                slot_list = slot_b.tolist()
+                keep_flags: list[bool] = []
+                for sk in slot_list:
+                    c = slot_seen_so_far[sk]
+                    if c < cap_limit:
+                        slot_seen_so_far[sk] = c + 1
+                        keep_flags.append(True)
+                    else:
+                        keep_flags.append(False)
+                cap_m = torch.tensor(keep_flags, dtype=torch.bool).view_as(doc_b)
+            else:
+                cap_m = torch.ones_like(doc_b, dtype=torch.bool)
+            cap_flat = cap_m.flatten()
+            if bool(cap_flat.any()):
+                slot_capped_tokens += torch.bincount(slot_b[cap_flat], minlength=slots)
+                slot_capped_bytes.index_add_(0, slot_b[cap_flat], by.flatten()[cap_flat])
             if hex_token_id is not None:
                 slot_hex += torch.bincount(slot_b[tgt == hex_token_id], minlength=slots)
             if digit_table is not None:
                 slot_num += torch.bincount(slot_b[digit_table[tgt]], minlength=slots)
             distinct.update(torch.unique(slot_b * int(byte_table.numel()) + tgt).tolist())
             pairs.update(torch.unique(lang_b.flatten() * stride + doc_b.flatten() + 1).tolist())
+        else:
+            cap_m = torch.zeros_like(doc_b, dtype=torch.bool)
         batch_lang.append(lang_b)
         batch_doc.append((doc_b + 1).contiguous())
+        batch_capped_mask.append(cap_m.contiguous())
         off += n
     doc_count = torch.zeros(len(names), dtype=torch.int64)
     for v in pairs:
@@ -317,6 +355,10 @@ def build_attribution(
         batch_doc=batch_doc, doc_paths=[None] + headers, doc_lang=[UNATTRIBUTED] + doc_langs, doc_tokens=d_tokens,
         doc_bytes=slot_bytes.tolist(), doc_hex=d_hex, doc_digit=d_num, doc_distinct=d_distinct, doc_family=d_family, params=params,
         hex_token_id=hex_token_id,
+        max_doc_tokens=cap_limit,
+        batch_capped_mask=batch_capped_mask,
+        doc_capped_tokens=slot_capped_tokens.tolist(),
+        doc_capped_bytes=slot_capped_bytes.tolist(),
         batches=list(batches),
         languages=present_names,
         batch_lang=batch_lang,
@@ -339,6 +381,7 @@ class ModelScore:
     nll: dict[str, float]
     packed_doc_mask: bool
     doc_nll: list[float] = field(default_factory=list)  # per document slot, see Attribution
+    doc_capped_nll: list[float] = field(default_factory=list)  # per document slot capped at attr.max_doc_tokens
 
 
 def score_model(model: Any, attr: Attribution, device: Any) -> ModelScore:
@@ -356,9 +399,11 @@ def score_model(model: Any, attr: Attribution, device: Any) -> ModelScore:
     use_cpu_bf16 = device.type == "cpu" and any(p.dtype == torch.bfloat16 for p in raw.parameters())
     nll_t = torch.zeros(len(attr.languages), dtype=torch.float64)
     doc_nll_t = torch.zeros(len(attr.doc_tokens), dtype=torch.float64)
+    doc_capped_nll_t = torch.zeros(len(attr.doc_tokens), dtype=torch.float64)
+    cap_masks = attr.batch_capped_mask if len(attr.batch_capped_mask) == len(attr.batches) else [None] * len(attr.batches)
     try:
         with torch.no_grad():
-            for x, lang_b, doc_b in zip(attr.batches, attr.batch_lang, attr.batch_doc):
+            for x, lang_b, doc_b, cap_m in zip(attr.batches, attr.batch_lang, attr.batch_doc, cap_masks):
                 if lang_b.numel() == 0:
                     continue
                 xb = x.to(device, non_blocking=(device.type == "cuda"))
@@ -373,8 +418,15 @@ def score_model(model: Any, attr: Attribution, device: Any) -> ModelScore:
                     reduction="none",
                 )
                 per_tok_cpu = per_tok.detach().cpu().double()
+                flat_doc = doc_b.flatten()
                 nll_t.index_add_(0, lang_b.flatten(), per_tok_cpu)
-                doc_nll_t.index_add_(0, doc_b.flatten(), per_tok_cpu)
+                doc_nll_t.index_add_(0, flat_doc, per_tok_cpu)
+                if cap_m is not None:
+                    cm = cap_m.flatten()
+                    if bool(cm.any()):
+                        doc_capped_nll_t.index_add_(0, flat_doc[cm], per_tok_cpu[cm])
+                else:
+                    doc_capped_nll_t.index_add_(0, flat_doc, per_tok_cpu)
                 del out, logits, per_tok
     finally:
         if was_training:
@@ -382,6 +434,7 @@ def score_model(model: Any, attr: Attribution, device: Any) -> ModelScore:
     return ModelScore(
         nll={lang: float(nll_t[i]) for i, lang in enumerate(attr.languages)}, packed_doc_mask=doc_mask,
         doc_nll=doc_nll_t.tolist(),
+        doc_capped_nll=doc_capped_nll_t.tolist(),
     )
 
 
@@ -430,6 +483,49 @@ def result_for(
                    sum(attr.doc_bytes[k] for k in kept), len(kept))
     clean["val_loss"] = (clean["nll_nats"] / clean["tokens"]) if clean["tokens"] else None
     clean["excluded_docs"] = len(excluded)
+
+    # Capped-clean (excludes hex_blob + data_table/numeric and caps each doc at attr.max_doc_tokens)
+    cap_excluded = set(attr.capped_excluded_slots())
+    cap_toks = attr.doc_capped_tokens if len(attr.doc_capped_tokens) == len(attr.doc_tokens) else attr.doc_tokens
+    cap_bytes = attr.doc_capped_bytes if len(attr.doc_capped_bytes) == len(attr.doc_tokens) else attr.doc_bytes
+    cap_nll = score.doc_capped_nll if len(score.doc_capped_nll) == len(attr.doc_tokens) else score.doc_nll
+    cap_kept = [k for k in slots if k not in cap_excluded and cap_toks[k] > 0]
+    cap_total_toks = sum(cap_toks[k] for k in cap_kept)
+    capped_clean = _block(
+        math.fsum(cap_nll[k] for k in cap_kept),
+        cap_total_toks,
+        sum(cap_bytes[k] for k in cap_kept),
+        len(cap_kept),
+    )
+    capped_clean["val_loss"] = (capped_clean["nll_nats"] / capped_clean["tokens"]) if capped_clean["tokens"] else None
+    capped_clean["max_doc_tokens"] = attr.max_doc_tokens
+    capped_clean["excluded_docs"] = len(cap_excluded)
+    if cap_total_toks > 0:
+        shares = [cap_toks[k] / cap_total_toks for k in cap_kept]
+        capped_clean["max_doc_token_share"] = max(shares)
+        hhi = math.fsum(p * p for p in shares)
+        capped_clean["effective_docs_neff"] = (1.0 / hhi) if hhi > 0 else 0.0
+    else:
+        capped_clean["max_doc_token_share"] = None
+        capped_clean["effective_docs_neff"] = 0.0
+
+    # Equal-weight macro-average BPB across named languages (using capped-clean per-language scores)
+    macro_lang_bpbs: dict[str, float] = {}
+    for lang in attr.languages:
+        if lang in UNNAMED:
+            continue
+        lks = [k for k in cap_kept if attr.doc_lang[k] == lang]
+        lb = sum(cap_bytes[k] for k in lks)
+        if lb > 0:
+            val_b = _bpb(math.fsum(cap_nll[k] for k in lks), lb)
+            if val_b is not None and math.isfinite(val_b):
+                macro_lang_bpbs[lang] = val_b
+    macro_clean = {
+        "bpb": (math.fsum(macro_lang_bpbs.values()) / len(macro_lang_bpbs)) if macro_lang_bpbs else None,
+        "languages_included": len(macro_lang_bpbs),
+        "per_language_bpb": macro_lang_bpbs,
+    }
+
     largest = sorted((k for k in slots if attr.doc_tokens[k] > 0), key=lambda k: (-attr.doc_tokens[k], k))[: max(0, top_docs)]
     largest_docs = [
         {**attr.describe_doc(k), "bpb": _bpb(score.doc_nll[k], attr.doc_bytes[k]), "nll_nats": score.doc_nll[k]} for k in largest
@@ -447,17 +543,32 @@ def result_for(
             "docs": sum(attr.docs.values()),
         },
         "overall_clean": clean,
+        "overall_capped_clean": capped_clean,
+        "overall_macro_clean": macro_clean,
         "per_language": per_language,
         "per_family": per_family,
         "largest_docs": largest_docs,
     }
 
 
-def rank_labels(results: Sequence[dict[str, Any]]) -> list[str]:
-    """Labels ordered best (lowest overall bpb) first; a missing or non-finite bpb sorts last; ties keep input order."""
+_RANK_BY_FIELD = {
+    "overall": "overall",
+    "clean": "overall_clean",
+    "capped_clean": "overall_capped_clean",
+    "macro_clean": "overall_macro_clean",
+}
+
+
+def rank_labels(results: Sequence[dict[str, Any]], *, rank_by: str = "overall") -> list[str]:
+    """Labels ordered best (lowest bpb under ``rank_by``) first; missing/non-finite sorts last; ties keep input order."""
+    if rank_by not in _RANK_BY_FIELD:
+        raise ValueError(f"rank_by must be one of {sorted(_RANK_BY_FIELD)}, got {rank_by!r}")
+    field_name = _RANK_BY_FIELD[rank_by]
+
     def key(item: tuple[int, dict[str, Any]]) -> tuple[int, float, int]:
         i, r = item
-        v = r["overall"]["bpb"]
+        blk = r.get(field_name) or {}
+        v = blk.get("bpb")
         ok = v is not None and math.isfinite(v)
         return (0 if ok else 1, float(v) if ok else 0.0, i)
 
@@ -573,12 +684,12 @@ def _load_hf(path: str) -> Any:
 
 
 @contextlib.contextmanager
-def _averaged_dir(inputs: Sequence[str]):
+def _averaged_dir(inputs: Sequence[str], *, mode: str = "uniform"):
     from orrery.average_checkpoints import average_checkpoints
 
     tmp = tempfile.mkdtemp(prefix="orrery_val_avg_")
     try:
-        average_checkpoints(list(inputs), tmp, mode="uniform")
+        average_checkpoints(list(inputs), tmp, mode=mode)
         yield tmp
     finally:
         _remove_tree(tmp)
@@ -629,7 +740,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--checkpoint", action="append", default=[], help="HF export dir; repeat to compare several")
     ap.add_argument("--average", action="append", nargs="+", default=[], metavar="DIR",
-                    help="evaluate the uniform average of these checkpoint dirs (repeatable)")
+                    help="evaluate the average of these checkpoint dirs (repeatable)")
+    ap.add_argument("--average-mode", choices=("uniform", "wsm-linear", "wsm-1sqrt", "wsm-sqrt"), default="uniform",
+                    help="averaging weight scheme for --average")
+    ap.add_argument("--max-doc-tokens", type=int, default=2048,
+                    help="per-document scored target cap for overall_capped_clean / overall_macro_clean (0 disables)")
+    ap.add_argument("--rank-by", choices=tuple(_RANK_BY_FIELD), default="overall",
+                    help="metric used to order ranking[] (overall, clean, capped_clean, macro_clean)")
     ap.add_argument("--val", required=True, help="val .bin, or the shard directory holding manifest.json")
     ap.add_argument("--tokenizer-dir", default=None, help="tokenizer dir (default: the first checkpoint dir)")
     ap.add_argument("--device", default="cpu")
@@ -691,6 +808,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         hex_token_id=None if hex_id is None else int(hex_id),
         digit_table=digit_token_table(tokenizer, int(byte_table.numel())),
         params=FamilyParams(hex_threshold=ns.hex_threshold, digit_threshold=ns.digit_threshold, distinct_ratio=ns.distinct_ratio, giant_tokens=ns.giant_tokens),
+        max_doc_tokens=ns.max_doc_tokens,
     )
     cov = attr.coverage()
     if cov["named_language_token_fraction"] == 0.0:
@@ -735,12 +853,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                                                     verify_trainer=ns.verify_trainer, byte_table=byte_table, top_docs=ns.top_docs,
                                                     progress=lambda s: print(s, flush=True)))
             else:
-                with _averaged_dir(avg) as tmp:
+                with _averaged_dir(avg, mode=ns.average_mode) as tmp:
                     results.extend(evaluate_checkpoints([(label, source, lambda t=tmp: _load_hf(t))], attr, device,
                                                         verify_trainer=ns.verify_trainer, byte_table=byte_table, top_docs=ns.top_docs,
                                                         progress=lambda s: print(s, flush=True)))
         out["checkpoints"] = results
-        out["ranking"] = rank_labels(results)
+        out["ranking_metric"] = ns.rank_by
+        out["ranking"] = rank_labels(results, rank_by=ns.rank_by)
     text = json.dumps(out, indent=2) + "\n"
     if ns.out:
         Path(ns.out).parent.mkdir(parents=True, exist_ok=True)

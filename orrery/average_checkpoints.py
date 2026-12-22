@@ -38,7 +38,8 @@ from safetensors.torch import save_file
 WEIGHTS_NAME = "model.safetensors"
 RECEIPT_NAME = "average_receipt.json"
 SIDE_FILES = ("tokenizer.json", "tokenizer_config.json", "generation_config.json")
-MATCHED_FILES = ("tokenizer.json", "tokenizer_config.json")
+MATCHED_FILES = ("tokenizer.json",)
+_BENIGN_CONFIG_KEYS = frozenset({"transformers_version"})
 
 
 class AverageError(ValueError):
@@ -68,7 +69,88 @@ def resolve_weights_file(spec: str | Path) -> tuple[Path, Path]:
     return p, f
 
 
-def make_weights(n: int, mode: str, ema_decay: float | None, explicit: Sequence[float] | None) -> list[float]:
+def _canonicalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Normalize benign HF transformers version metadata differences while keeping every architectural key strict."""
+    out = {k: v for k, v in cfg.items() if k not in _BENIGN_CONFIG_KEYS}
+    if "torch_dtype" in out and "dtype" not in out:
+        out["dtype"] = out.pop("torch_dtype")
+    else:
+        out.pop("torch_dtype", None)
+    out.setdefault("tie_word_embeddings", True)
+    return out
+
+
+def _read_milestone_tokens(dirs: Sequence[Path]) -> list[float] | None:
+    vals: list[float] = []
+    for d in dirs:
+        mp = d / "milestone.json"
+        if not mp.is_file():
+            return None
+        try:
+            data = _read_json(mp)
+        except Exception:
+            return None
+        tok = data.get("committed_tokens") or data.get("global_tokens_seen") or data.get("tokens_seen")
+        if tok is None or not math.isfinite(float(tok)):
+            return None
+        vals.append(float(tok))
+    if len(vals) == len(dirs) and all(vals[i] < vals[i + 1] for i in range(len(vals) - 1)):
+        return vals
+    return None
+
+
+def _wsm_weights(n: int, mode: str, tokens: Sequence[float] | None = None) -> list[float]:
+    """Theorem 3.1 WSM (arXiv:2507.17634) weights over uniform or irregular token spacing.
+
+    For schedule s(u) on u in [0, 1] with s(0) = 1, s(1) = 0:
+      - ``wsm-linear``: s(u) = 1 - u (exact 1/n on uniform spacing; interval-proportional on irregular spacing)
+      - ``wsm-1sqrt``:  s(u) = 1 - sqrt(u) (convex cooldown matching WSD 1-sqrt decay)
+      - ``wsm-sqrt``:   s(u) = sqrt(1 - u) (concave decay favouring newer checkpoints)
+    Uses right-shifted normalized grid u_i in [0, (n-1)/n] so the final checkpoint always carries positive weight s(u_{n-1}).
+    """
+    if tokens is not None:
+        if len(tokens) != n:
+            raise AverageError(f"--tokens has {len(tokens)} values for {n} inputs")
+        ts = [float(t) for t in tokens]
+        if any(not math.isfinite(t) for t in ts) or any(ts[i] >= ts[i + 1] for i in range(n - 1)):
+            raise AverageError(f"--tokens must be strictly increasing finite numbers: {ts}")
+        span = ts[-1] - ts[0]
+        # Scale so u_0 = 0 and u_{n-1} = (n - 1) / n (final slot keeps 1/n tail mass)
+        scale = (span * n) / (n - 1)
+        u = [(t - ts[0]) / scale for t in ts]
+    else:
+        u = [i / n for i in range(n)]
+
+    if mode == "wsm-linear":
+        sched = lambda x: 1.0 - x
+    elif mode == "wsm-1sqrt":
+        sched = lambda x: 1.0 - math.sqrt(max(0.0, min(1.0, x)))
+    elif mode == "wsm-sqrt":
+        sched = lambda x: math.sqrt(max(0.0, min(1.0, 1.0 - x)))
+    else:
+        raise AverageError(f"unknown WSM mode {mode!r}")
+
+    s = [sched(ui) for ui in u]
+    # Theorem 3.1: c_0 = 1 - s(u_1), c_j = s(u_j) - s(u_{j+1}), c_{n-1} = s(u_{n-1})
+    raw: list[float] = []
+    for i in range(n):
+        if i == 0:
+            raw.append(max(0.0, 1.0 - s[1]))
+        elif i < n - 1:
+            raw.append(max(0.0, s[i] - s[i + 1]))
+        else:
+            raw.append(max(0.0, s[i]))
+    return raw
+
+
+def make_weights(
+    n: int,
+    mode: str,
+    ema_decay: float | None,
+    explicit: Sequence[float] | None,
+    *,
+    tokens: Sequence[float] | None = None,
+) -> list[float]:
     """Normalised weights for ``n`` inputs listed oldest first."""
     if n < 2:
         raise AverageError(f"averaging needs at least 2 checkpoints, got {n}")
@@ -82,6 +164,8 @@ def make_weights(n: int, mode: str, ema_decay: float | None, explicit: Sequence[
         if ema_decay is None or not (0.0 < ema_decay <= 1.0):
             raise AverageError("--mode ema needs --ema-decay in (0, 1]")
         raw = [ema_decay ** (n - 1 - i) for i in range(n)]
+    elif mode in ("wsm-linear", "wsm-1sqrt", "wsm-sqrt"):
+        raw = _wsm_weights(n, mode, tokens=tokens)
     else:
         raise AverageError(f"unknown mode {mode!r}")
     if any((not math.isfinite(w)) or w < 0 for w in raw) or sum(raw) <= 0:
@@ -109,12 +193,12 @@ def validate_inputs(dirs: Sequence[Path], files: Sequence[Path]) -> dict[str, tu
     cfg0 = base_dir / "config.json"
     if not cfg0.is_file():
         raise AverageError(f"no config.json next to {files[0]}")
-    base_cfg = _read_json(cfg0)
+    base_cfg = _canonicalize_config(_read_json(cfg0))
     for d in dirs[1:]:
         c = d / "config.json"
         if not c.is_file():
             raise AverageError(f"no config.json next to the weights in {d}")
-        if _read_json(c) != base_cfg:
+        if _canonicalize_config(_read_json(c)) != base_cfg:
             raise AverageError(f"config.json differs: {cfg0} vs {c}")
     for name in MATCHED_FILES:
         digests = {str(d / name): sha256_file(d / name) if (d / name).is_file() else None for d in dirs}
@@ -140,12 +224,14 @@ def average_checkpoints(
     mode: str = "uniform",
     ema_decay: float | None = None,
     weights: Sequence[float] | None = None,
+    tokens: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Average ``inputs`` (oldest first) into ``out_dir``. Returns the receipt (also written to the directory)."""
     resolved = [resolve_weights_file(s) for s in inputs]
     dirs = [d for d, _ in resolved]
     files = [f for _, f in resolved]
-    w = make_weights(len(files), mode, ema_decay, weights)
+    eff_tokens = list(tokens) if tokens is not None else (_read_milestone_tokens(dirs) if mode.startswith("wsm-") else None)
+    w = make_weights(len(files), mode, ema_decay, weights, tokens=eff_tokens)
     table = validate_inputs(dirs, files)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -176,10 +262,11 @@ def average_checkpoints(
     save_file(averaged, str(weights_out), metadata={"format": "pt"})
     n_tensors = len(averaged)
     del averaged
-    shutil.copyfile(dirs[0] / "config.json", out / "config.json")
+    src_meta_dir = dirs[-1]
+    shutil.copyfile(src_meta_dir / "config.json", out / "config.json")
     for name in SIDE_FILES:
-        if (dirs[0] / name).is_file():
-            shutil.copyfile(dirs[0] / name, out / name)
+        if (src_meta_dir / name).is_file():
+            shutil.copyfile(src_meta_dir / name, out / name)
 
     receipt = {
         "schema": "orrery-checkpoint-average-v1",
@@ -202,9 +289,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--inputs", nargs="+", required=True, help="checkpoint dirs (or .safetensors files), oldest first")
     ap.add_argument("--out", required=True, help="output directory")
-    ap.add_argument("--mode", choices=("uniform", "ema"), default="uniform")
+    ap.add_argument("--mode", choices=("uniform", "ema", "wsm-linear", "wsm-1sqrt", "wsm-sqrt"), default="uniform")
     ap.add_argument("--ema-decay", type=float, default=None)
     ap.add_argument("--weights", type=float, nargs="+", default=None, help="explicit weights (normalised)")
+    ap.add_argument("--tokens", type=float, nargs="+", default=None, help="optional committed_tokens per input for WSM modes")
     ns = ap.parse_args(argv)
     if ns.weights is not None and ns.mode == "ema" and ns.ema_decay is not None:
         print("REFUSED: --weights cannot be combined with --mode ema --ema-decay; give one or the other", file=sys.stderr)
@@ -217,7 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"REFUSED: --out {ns.out} is the same folder as input {spec}; choose a new output folder", file=sys.stderr)
             return 2
     try:
-        receipt = average_checkpoints(ns.inputs, ns.out, mode=ns.mode, ema_decay=ns.ema_decay, weights=ns.weights)
+        receipt = average_checkpoints(ns.inputs, ns.out, mode=ns.mode, ema_decay=ns.ema_decay, weights=ns.weights, tokens=ns.tokens)
     except AverageError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2

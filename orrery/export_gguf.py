@@ -858,6 +858,39 @@ def fold_loop_cond(
     return embed_w, lm_head_w, loop_cond_folded
 
 
+_HIGH_PRECISION_QUANTS = frozenset({"F32", "F16", "BF16", "Q8_0"})
+
+
+def resformer_quantize_tensor_types(
+    value_lambdas: Mapping[int, float],
+    *,
+    quantize: str | None = None,
+    amp_threshold: float = 1.5,
+    v0_type: str = "f16",
+    upper_v_type: str = "q8_0",
+) -> list[tuple[str, str]]:
+    """Build ``llama-quantize --tensor-type`` overrides protecting ResFormer value-residual amplification.
+
+    Because layer ``l`` mixes ``v_l <- lam_l * v_l + (1 - lam_l) * v_0``, negative upper-layer ``lam_l``
+    (e.g. ``-2.05``) amplifies ``blk.0.attn_v.weight`` quantization variance by ``(1 - lam_l)^2`` (~9.31x).
+    Pin ``blk.0.attn_v.weight`` to F16 (+1 MB) and high-amplification upper-layer ``attn_v`` tensors to Q8_0.
+    """
+    if not value_lambdas:
+        return []
+    q_upper = (quantize or "").strip().upper()
+    if q_upper in {"F32", "F16", "BF16"}:
+        return []
+    overrides: list[tuple[str, str]] = [("blk.0.attn_v.weight", v0_type)]
+    if q_upper not in _HIGH_PRECISION_QUANTS:
+        for il in sorted(value_lambdas):
+            if il <= 0:
+                continue
+            lam = float(value_lambdas[il])
+            if abs(1.0 - lam) >= amp_threshold or abs(lam) >= 1.0:
+                overrides.append((f"blk.{il}.attn_v.weight", upper_v_type))
+    return overrides
+
+
 def export_orrery_to_gguf(
     ckpt_dir: Path,
     out_path: Path,
@@ -867,6 +900,8 @@ def export_orrery_to_gguf(
     allow_softcap_drop: bool = False,
     quantize: str | None = None,
     quantize_bin: Path | None = None,
+    imatrix: Path | None = None,
+    protect_value_residual: bool = True,
     keep_unquantized: bool = False,
     role: str = "auto",
     write_modelfile: bool = True,
@@ -1072,6 +1107,7 @@ def export_orrery_to_gguf(
         if lm_head_w is not None:
             writer.add_tensor("output.weight", lm_head_w, weight_ggml_type)
 
+        value_lambdas: dict[int, float] = {}
         for il, (prefix, _) in enumerate(layers):
             _add_store_tensor(f"blk.{il}.attn_norm.weight", f"{prefix}.attn_norm.weight", GGML_TYPE_F32)
             q_key = f"{prefix}.mixer.q_proj.weight"
@@ -1099,6 +1135,7 @@ def export_orrery_to_gguf(
                 _add_store_tensor(f"blk.{il}.attn_v.weight", v_key, weight_ggml_type)
             if attn_value_residual and il > 0:
                 coefficient = _read_value_lam(store, f"{prefix}.mixer.value_lam")
+                value_lambdas[il] = float(coefficient.item())
                 writer.add_tensor(f"blk.{il}.attn_v_residual.weight", coefficient, GGML_TYPE_F32)
             _add_store_tensor(f"blk.{il}.attn_output.weight", f"{prefix}.mixer.o_proj.weight", weight_ggml_type)
             _add_store_tensor(f"blk.{il}.attn_q_norm.weight", f"{prefix}.mixer.q_norm.weight", GGML_TYPE_F32)
@@ -1242,8 +1279,19 @@ def export_orrery_to_gguf(
                 if not keep_unquantized and base_gguf.exists():
                     base_gguf.unlink()
                 raise
+            vr_overrides = (
+                resformer_quantize_tensor_types(value_lambdas, quantize=quantize)
+                if protect_value_residual
+                else []
+            )
+            q_cmd = [str(qbin)]
+            if imatrix is not None:
+                q_cmd.extend(["--imatrix", str(imatrix)])
+            for pat, qtype in vr_overrides:
+                q_cmd.extend(["--tensor-type", f"{pat}={qtype}"])
+            q_cmd.extend([str(base_gguf), str(out_path), quantize])
             proc = subprocess.run(
-                [str(qbin), str(base_gguf), str(out_path), quantize],
+                q_cmd,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1257,6 +1305,8 @@ def export_orrery_to_gguf(
             q_bytes = out_path.stat().st_size
             result["quantize"] = quantize
             result["quantize_bin"] = str(qbin)
+            result["imatrix"] = str(imatrix) if imatrix is not None else None
+            result["value_residual_protected_tensors"] = [[p, t] for p, t in vr_overrides]
             result["unquantized_size_bytes"] = base_bytes
             result["file_size_bytes"] = q_bytes
             result["file_size_mb"] = round(q_bytes / (1024 ** 2), 2)
@@ -1356,6 +1406,12 @@ def main():
         help="Optional llama-quantize target (e.g. Q8_0, Q4_K_M, TQ1_0, TQ2_0, NVFP4)",
     )
     parser.add_argument("--quantize-bin", type=Path, default=None, help="Explicit path to llama-quantize executable")
+    parser.add_argument("--imatrix", type=Path, default=None, help="Optional llama-imatrix .dat path for --quantize")
+    parser.add_argument(
+        "--no-protect-value-residual",
+        action="store_true",
+        help="Disable automatic --tensor-type F16/Q8_0 protection on blk.0.attn_v and amplified upper-layer attn_v",
+    )
     parser.add_argument("--keep-unquantized", action="store_true", help="Keep intermediate unquantized GGUF")
     parser.add_argument(
         "--role",
@@ -1375,6 +1431,8 @@ def main():
         allow_softcap_drop=args.allow_softcap_drop,
         quantize=args.quantize,
         quantize_bin=args.quantize_bin,
+        imatrix=args.imatrix,
+        protect_value_residual=not args.no_protect_value_residual,
         keep_unquantized=args.keep_unquantized,
         role=args.role,
         write_modelfile=not args.no_modelfile,

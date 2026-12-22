@@ -3263,6 +3263,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "caches the largest linear weights within budget)",
     )
     parser.add_argument(
+        "--ocp-fp8-skip-narrow-kv",
+        action="store_true",
+        help="Keep narrow GQA k_proj/v_proj (<1024 dim, below FP8 roofline ridge point) in BF16 under --ocp-fp8-linear",
+    )
+    parser.add_argument(
         "--fp8-decay-to-bf16-frac",
         type=float,
         default=0.0,
@@ -5435,6 +5440,7 @@ def _main_body(
         ocp_fp8_converted = convert_to_ocp_fp8_linear(
             model,
             recipe=lowprec_opts["ocp_fp8_recipe"],
+            skip_narrow_kv=bool(getattr(args, "ocp_fp8_skip_narrow_kv", False)),
             cache_weight_scales=cache_w_scales,
             cache_fp8_weights=cache_fp8_w,
             cache_weights_mode=cache_w_mode,

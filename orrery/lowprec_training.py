@@ -1815,11 +1815,17 @@ class OrreryFP8Linear(nn.Linear):
         )
 
 
+_NARROW_KV_SUBSTRINGS: tuple[str, ...] = ("k_proj", "v_proj")
+DEFAULT_NARROW_KV_MIN_DIM: int = 1024
+
+
 def is_ocp_fp8_eligible_linear(
     mod: nn.Module,
     fqn: str,
     *,
     min_dim: int | None = None,
+    skip_narrow_kv: bool = False,
+    narrow_kv_threshold: int = DEFAULT_NARROW_KV_MIN_DIM,
 ) -> bool:
     """True for large 2D hidden Linear layers eligible for OCP FP8 conversion."""
     if not isinstance(mod, nn.Linear) or isinstance(mod, OrreryFP8Linear):
@@ -1829,6 +1835,9 @@ def is_ocp_fp8_eligible_linear(
             return False
     if "embed" in fqn:
         return False
+    if skip_narrow_kv and any(tag in fqn for tag in _NARROW_KV_SUBSTRINGS):
+        if min(mod.in_features, mod.out_features) < int(narrow_kv_threshold):
+            return False
     floor = DEFAULT_OCP_FP8_MIN_DIM if min_dim is None else int(min_dim)
     return (
         mod.in_features % 16 == 0
@@ -1842,6 +1851,7 @@ def convert_to_ocp_fp8_linear(
     *,
     recipe: str = "rowwise",
     min_dim: int | None = None,
+    skip_narrow_kv: bool = False,
     strict: bool = True,
     cache_weight_scales: bool = False,
     cache_fp8_weights: bool = False,
@@ -1859,7 +1869,7 @@ def convert_to_ocp_fp8_linear(
     targets: list[tuple[str, nn.Linear]] = [
         (fqn, mod)
         for fqn, mod in model.named_modules()
-        if is_ocp_fp8_eligible_linear(mod, fqn, min_dim=min_dim)
+        if is_ocp_fp8_eligible_linear(mod, fqn, min_dim=min_dim, skip_narrow_kv=skip_narrow_kv)
     ]
     if not targets:
         if strict:
