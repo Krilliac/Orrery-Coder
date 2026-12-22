@@ -23,7 +23,10 @@ from typing import Any
 DEFAULT_REPO = "krill156/orrery-zero-1b-gqa"
 DEFAULT_REVISION = "6a7f0b5e93ddd54d1a29ab8b39879f5463c58bcb"
 DEFAULT_SUBFOLDER = "checkpoints/stage1-12b-step-49256"
+DEFAULT_SYSTEM_PROMPT = "You are Orrery, a helpful local coding assistant."
 SMOKE_PROMPT = "<|file_sep|>math_utils.py\ndef square(n: int) -> int:\n    "
+_IM_END_TOKEN = "<|im_end|>"
+_EXACT_RAW_SUFFIXES = ("<|fim_middle|>",)
 
 _DEVICE_CHOICES = ("auto", "cpu", "gpu", "cuda", "mps", "both", "hybrid")
 _HYBRID_TENSOR_KWARGS = ("hidden_states", "cos", "sin", "cur_mask", "kv_mask", "value_embed", "v_first_in")
@@ -50,11 +53,97 @@ def hide_gpus_in_env(env: dict[str, str] | None = None) -> None:
     target["ROCR_VISIBLE_DEVICES"] = ""
 
 
-def format_prompt(body: str, cur_file: str, raw_mode: bool) -> str:
-    """Format a prompt using Orrery's training prefix unless raw mode is enabled."""
+def format_prompt(
+    body: str,
+    cur_file: str,
+    raw_mode: bool,
+    *,
+    chat_mode: bool = False,
+    system_prompt: str | None = None,
+    history: list[tuple[str, str]] | None = None,
+) -> str:
+    """Format a prompt for base code completion, raw mode, or multi-turn ChatML."""
+    if chat_mode:
+        parts: list[str] = []
+        if system_prompt:
+            parts.append(f"<|im_start|>system\n{system_prompt}<|im_end|>\n")
+        for user_msg, assistant_msg in history or ():
+            parts.append(f"<|im_start|>user\n{user_msg}<|im_end|>\n")
+            parts.append(f"<|im_start|>assistant\n{assistant_msg}<|im_end|>\n")
+        parts.append(f"<|im_start|>user\n{body.strip()}<|im_end|>\n<|im_start|>assistant\n")
+        return "".join(parts)
     if raw_mode:
         return body
     return f"<|file_sep|>{cur_file}\n{body}"
+
+
+def join_interactive_lines(lines: list[str], *, raw_mode: bool) -> str:
+    """Join interactive REPL lines, avoiding a forced trailing newline after FIM sentinels."""
+    joined = "\n".join(lines)
+    if raw_mode and any(joined.endswith(sfx) for sfx in _EXACT_RAW_SUFFIXES):
+        return joined
+    return joined + "\n"
+
+
+def resolve_eos_token_ids(tokenizer: Any, model: Any | None = None) -> int | list[int] | None:
+    """Collect all valid stop token IDs (tokenizer EOS, generation_config EOS, and <|im_end|>)."""
+    ids: list[int] = []
+
+    def _add(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                _add(item)
+            return
+        try:
+            ival = int(val)
+        except (TypeError, ValueError):
+            return
+        if ival >= 0 and ival not in ids:
+            ids.append(ival)
+
+    _add(getattr(tokenizer, "eos_token_id", None))
+    gen_cfg = getattr(model, "generation_config", None) if model is not None else None
+    _add(getattr(gen_cfg, "eos_token_id", None))
+
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    conv = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(conv):
+        try:
+            im_end_id = conv(_IM_END_TOKEN)
+            if isinstance(im_end_id, int) and im_end_id >= 0 and im_end_id != unk_id:
+                _add(im_end_id)
+        except Exception:
+            pass
+    else:
+        enc = getattr(tokenizer, "encode", None)
+        if callable(enc):
+            try:
+                toks = enc(_IM_END_TOKEN, add_special_tokens=False)
+                if isinstance(toks, list) and len(toks) == 1 and toks[0] != unk_id:
+                    _add(toks[0])
+            except Exception:
+                pass
+
+    if not ids:
+        return None
+    return ids[0] if len(ids) == 1 else ids
+
+
+def strip_stop_suffix(text: str) -> str:
+    """Remove trailing <|im_end|> / <eos> markers when recording assistant chat turns."""
+    out = text
+    while True:
+        trimmed = out.rstrip()
+        changed = False
+        for marker in (_IM_END_TOKEN, "<eos>"):
+            if trimmed.endswith(marker):
+                out = trimmed[: -len(marker)]
+                changed = True
+                break
+        if not changed:
+            return out.strip()
 
 
 def _looks_like_checkpoint_dir(path: Path) -> bool:
@@ -388,6 +477,7 @@ def run_completion(
     temperature: float,
     repetition_penalty: float = 1.0,
     stream: bool,
+    skip_special_tokens: bool = False,
 ) -> tuple[str, int, float]:
     from transformers import TextStreamer
 
@@ -398,7 +488,7 @@ def run_completion(
 
     gen_kwargs: dict[str, Any] = {
         "max_new_tokens": max_new_tokens,
-        "eos_token_id": tokenizer.eos_token_id,
+        "eos_token_id": resolve_eos_token_ids(tokenizer, model),
         "pad_token_id": tokenizer.pad_token_id,
     }
     if repetition_penalty > 1.0:
@@ -410,7 +500,7 @@ def run_completion(
     else:
         gen_kwargs["do_sample"] = False
     if stream:
-        gen_kwargs["streamer"] = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=False)
+        gen_kwargs["streamer"] = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=skip_special_tokens)
 
     t0 = time.perf_counter()
     with torch_mod.inference_mode():
@@ -418,7 +508,7 @@ def run_completion(
     elapsed = time.perf_counter() - t0
     new_ids = out[0, prompt_len:].cpu()
     n_new = int(new_ids.shape[0])
-    return tokenizer.decode(new_ids, skip_special_tokens=False), n_new, elapsed
+    return tokenizer.decode(new_ids, skip_special_tokens=skip_special_tokens), n_new, elapsed
 
 
 def print_banner(
@@ -429,18 +519,23 @@ def print_banner(
     temp: float,
     rep_penalty: float,
     raw_mode: bool,
+    chat_mode: bool = False,
 ) -> None:
     print()
     print("=" * 74)
-    print("Orrery Zero 1B (GQA) — Interactive Code-Completion Console")
-    print("BASE CODE-COMPLETION MODEL (not chat/instruct)")
+    print("Orrery Zero 1B (GQA) — Interactive Code & Chat Console")
     print(f"Model:     {model_dir}")
     print(f"Placement: {placement_desc}")
     print("=" * 74)
-    hdr = "OFF (raw prompt)" if raw_mode else f"<|file_sep|>{cur_file}\\n"
-    print(f"Header: {hdr} | max_tokens={max_tokens} | temp={temp} | rep={rep_penalty}")
-    print("Commands: /file <path> | /tokens <n> | /temp <float> | /rep <float> | /raw | /help | /quit")
-    print("Paste/type code (blank lines kept); submit with /go or . on its own line (/clear cancels).")
+    if chat_mode:
+        hdr = "CHAT (ChatML multi-turn, stops on <|im_end|> / <eos>)"
+    elif raw_mode:
+        hdr = "OFF (raw prompt, stops on <|im_end|> / <eos>)"
+    else:
+        hdr = f"<|file_sep|>{cur_file}\\n"
+    print(f"Mode: {hdr} | max_tokens={max_tokens} | temp={temp} | rep={rep_penalty}")
+    print("Commands: /chat | /code | /reset | /system <msg> | /file <path> | /tokens <n> | /temp <f> | /rep <f> | /raw | /help | /quit")
+    print("Paste/type input (blank lines kept); submit with /go or . on its own line (/clear cancels).")
     print()
 
 
@@ -461,6 +556,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--repetition-penalty", type=float, default=1.0, help="Repetition penalty >= 1.0 (default: 1.0 = off)")
     ap.add_argument("--file", default="main.py", dest="file_header", help="Default <|file_sep|> filename header")
     ap.add_argument("--raw", action="store_true", help="Disable automatic <|file_sep|>{file}\\n prefix")
+    ap.add_argument("--chat", action="store_true", help="Start in interactive ChatML mode (multi-turn, stops on <|im_end|>)")
+    ap.add_argument("--system", default=DEFAULT_SYSTEM_PROMPT, help="System prompt for --chat / /chat mode")
     ap.add_argument("--prompt", default=None, help="Run a single completion and exit")
     ap.add_argument("--smoke", action="store_true", help="Run the math_utils.py def square smoke check and exit")
     ap.add_argument("--no-startup-smoke", action="store_true", help="Skip startup smoke completion in interactive mode")
@@ -538,7 +635,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.prompt is not None:
-        prompt = format_prompt(args.prompt, args.file_header, args.raw)
+        prompt = format_prompt(
+            args.prompt,
+            args.file_header,
+            args.raw,
+            chat_mode=args.chat,
+            system_prompt=args.system,
+        )
         _, n_new, dt = run_completion(
             torch,
             tokenizer,
@@ -548,6 +651,7 @@ def main(argv: list[str] | None = None) -> int:
             temperature=args.temperature,
             repetition_penalty=args.repetition_penalty,
             stream=True,
+            skip_special_tokens=args.chat,
         )
         print(f"\n[{n_new} tok in {dt:.2f}s = {n_new / max(dt, 1e-6):.2f} tok/s]", flush=True)
         return 0
@@ -565,11 +669,15 @@ def main(argv: list[str] | None = None) -> int:
     temp = args.temperature
     rep_penalty = args.repetition_penalty
     raw_mode = args.raw
-    print_banner(model_dir, placement_desc, cur_file, max_tokens, temp, rep_penalty, raw_mode)
+    chat_mode = args.chat
+    system_prompt = args.system
+    chat_history: list[tuple[str, str]] = []
+    print_banner(model_dir, placement_desc, cur_file, max_tokens, temp, rep_penalty, raw_mode, chat_mode=chat_mode)
 
     while True:
+        prompt_label = "chat" if chat_mode else ("raw" if raw_mode else cur_file)
         try:
-            first = input(f"[{cur_file}]> ")
+            first = input(f"[{prompt_label}]> ")
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")
             return 0
@@ -577,11 +685,33 @@ def main(argv: list[str] | None = None) -> int:
         cmd = first.strip()
         if cmd in ("/quit", "/exit"):
             return 0
+        if cmd == "/chat":
+            chat_mode = True
+            raw_mode = False
+            print(
+                f"Chat mode ON (multi-turn ChatML, stops on <|im_end|>). "
+                f"Submit with . or /go (/reset clears history, /code returns to {cur_file})."
+            )
+            continue
+        if cmd == "/code":
+            chat_mode = False
+            raw_mode = False
+            print(f"Code mode ON (header: <|file_sep|>{cur_file}\\n).")
+            continue
+        if cmd == "/reset":
+            chat_history.clear()
+            print("Chat history cleared.")
+            continue
+        if cmd.startswith("/system "):
+            system_prompt = cmd[8:].strip()
+            print(f"system_prompt = {system_prompt!r}")
+            continue
         if cmd.startswith("/file "):
             val = cmd[6:].strip()
             if val:
                 cur_file = val
                 raw_mode = False
+                chat_mode = False
                 print(f"File header set to: <|file_sep|>{cur_file}\\n")
             continue
         if cmd.startswith("/tokens "):
@@ -610,10 +740,12 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if cmd == "/raw":
             raw_mode = not raw_mode
+            if raw_mode:
+                chat_mode = False
             print(f"raw_mode = {raw_mode}")
             continue
         if cmd == "/help":
-            print_banner(model_dir, placement_desc, cur_file, max_tokens, temp, rep_penalty, raw_mode)
+            print_banner(model_dir, placement_desc, cur_file, max_tokens, temp, rep_penalty, raw_mode, chat_mode=chat_mode)
             continue
         if not first:
             continue
@@ -623,10 +755,17 @@ def main(argv: list[str] | None = None) -> int:
             print("Draft cleared.")
             continue
 
-        body = "\n".join(lines) + "\n"
-        prompt = format_prompt(body, cur_file, raw_mode)
+        body = join_interactive_lines(lines, raw_mode=raw_mode)
+        prompt = format_prompt(
+            body,
+            cur_file,
+            raw_mode,
+            chat_mode=chat_mode,
+            system_prompt=system_prompt,
+            history=chat_history,
+        )
         print("\n--- Completion ---", flush=True)
-        _, n_new, dt = run_completion(
+        text, n_new, dt = run_completion(
             torch,
             tokenizer,
             model,
@@ -635,7 +774,10 @@ def main(argv: list[str] | None = None) -> int:
             temperature=temp,
             repetition_penalty=rep_penalty,
             stream=True,
+            skip_special_tokens=chat_mode,
         )
+        if chat_mode:
+            chat_history.append((body.strip(), strip_stop_suffix(text)))
         print(f"\n[{n_new} tok in {dt:.2f}s = {n_new / max(dt, 1e-6):.2f} tok/s]\n", flush=True)
 
 

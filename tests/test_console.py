@@ -203,3 +203,49 @@ def test_repetition_penalty_cli_and_forwarding():
     assert captured["repetition_penalty"] == 1.15
 
 
+def test_resolve_eos_token_ids_includes_im_end_and_gen_config():
+    class TokWithImEnd:
+        eos_token_id = 2
+        unk_token_id = 3
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return 5 if tok == "<|im_end|>" else 3
+
+    model = types.SimpleNamespace(generation_config=types.SimpleNamespace(eos_token_id=[5, 2]))
+    assert console.resolve_eos_token_ids(TokWithImEnd(), model) == [2, 5]
+    assert console.resolve_eos_token_ids(TokWithImEnd(), None) == [2, 5]
+
+    class TokNoImEnd:
+        eos_token_id = 2
+        unk_token_id = 3
+
+        def convert_tokens_to_ids(self, _tok: str) -> int:
+            return 3
+
+    assert console.resolve_eos_token_ids(TokNoImEnd(), None) == 2
+
+
+def test_format_prompt_chat_mode_and_fim_raw_join():
+    prompt = console.format_prompt(
+        "Write add(a, b)\n",
+        "main.py",
+        False,
+        chat_mode=True,
+        system_prompt="Be concise.",
+        history=[("hi", "hello")],
+    )
+    assert prompt == (
+        "<|im_start|>system\nBe concise.<|im_end|>\n"
+        "<|im_start|>user\nhi<|im_end|>\n"
+        "<|im_start|>assistant\nhello<|im_end|>\n"
+        "<|im_start|>user\nWrite add(a, b)<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+    assert console.join_interactive_lines(["<|fim_prefix|>a<|fim_suffix|>b<|fim_middle|>"], raw_mode=True) == (
+        "<|fim_prefix|>a<|fim_suffix|>b<|fim_middle|>"
+    )
+    assert console.join_interactive_lines(["def f():"], raw_mode=False) == "def f():\n"
+    assert console.strip_stop_suffix("hello world<|im_end|><|im_end|>") == "hello world"
+
+
+
