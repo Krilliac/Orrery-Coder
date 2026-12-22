@@ -133,3 +133,88 @@ def test_cli_end_to_end_writes_loadable_checkpoint_and_receipt_then_bench_runs_o
     g = torch.Generator().manual_seed(2)
     report = B.run_bench(reloaded, [torch.randint(3, 120, (1, 8), generator=g)], 8, repeats=1)
     assert report["lossless"] is True
+
+
+def _mean_kl_to_trunk(model, ids: torch.Tensor) -> float:
+    import torch.nn.functional as F
+
+    with torch.no_grad():
+        h = model.model(input_ids=ids, use_cache=False, return_dict=True).last_hidden_state
+        cur_h = h[:, :-2, :]
+        teacher_h = h[:, 1:-1, :]
+        next_emb = model.model.embed_tokens(ids[:, 1:-1])
+        mtp_h = model.mtp_heads[0](cur_h, next_emb)
+        t_logits = F.linear(teacher_h, model.lm_head.weight).float()
+        s_logits = F.linear(mtp_h, model.lm_head.weight).float()
+        kl = F.kl_div(F.log_softmax(s_logits, dim=-1), F.softmax(t_logits, dim=-1), reduction="batchmean")
+        return float(kl)
+
+
+def test_self_distill_kl_reduces_kl_to_frozen_trunk_and_keeps_trunk_bit_identical():
+    model = _trunk()
+    ids = torch.randint(3, 120, (2, 24), generator=torch.Generator().manual_seed(7))
+    digest_before, state_before = P.trunk_digest(model), _trunk_state(model)
+
+    P.attach_fresh_head(model, seed=11)
+    kl_before = _mean_kl_to_trunk(model, ids)
+    losses = P.train_head(
+        model,
+        _batcher(),
+        steps=35,
+        lr=1e-2,
+        self_distill_alpha=0.5,
+        self_distill_temp=1.0,
+    )
+    kl_after = _mean_kl_to_trunk(model, ids)
+
+    assert P.trunk_digest(model) == digest_before
+    after = _trunk_state(model)
+    assert after.keys() == state_before.keys() and all(torch.equal(state_before[k], after[k]) for k in after)
+    assert all(np.isfinite(losses))
+    assert np.mean(losses[-5:]) < 0.85 * np.mean(losses[:5]), losses
+    assert kl_after < kl_before, (kl_before, kl_after)
+
+
+def test_self_distill_pure_kl_and_validation_guards():
+    model = _trunk()
+    P.attach_fresh_head(model, seed=2)
+    with pytest.raises(ValueError, match="self_distill_alpha"):
+        P.train_head(model, _batcher(), steps=1, lr=1e-3, self_distill_alpha=-0.1)
+    with pytest.raises(ValueError, match="self_distill_alpha"):
+        P.train_head(model, _batcher(), steps=1, lr=1e-3, self_distill_alpha=1.2)
+    with pytest.raises(ValueError, match="self_distill_temp"):
+        P.train_head(model, _batcher(), steps=1, lr=1e-3, self_distill_alpha=0.5, self_distill_temp=0.0)
+    losses = P.train_head(model, _batcher(), steps=10, lr=1e-2, self_distill_alpha=1.0, self_distill_temp=1.5)
+    assert len(losses) == 10 and all(np.isfinite(losses))
+
+
+def test_self_distill_cli_records_receipt_and_passes_speculative_bench(tmp_path):
+    from orrery.modeling_orrery import OrreryForCausalLM
+    import mtp_speculative_bench as B
+
+    model = _trunk()
+    model.save_pretrained(tmp_path / "trunk", safe_serialization=True)
+    shard = tmp_path / "train.bin"
+    shard.write_bytes(_periodic(2048).tobytes())
+    rec = P.main(
+        [
+            "--trunk-checkpoint", str(tmp_path / "trunk"),
+            "--out", str(tmp_path / "out"),
+            "--shard", str(shard),
+            "--tokens", "1920",
+            "--seq-len", "24",
+            "--batch-size", "4",
+            "--lr", "1e-2",
+            "--device", "cpu",
+            "--seed", "4",
+            "--self-distill-alpha", "0.5",
+            "--self-distill-temp", "1.2",
+        ]
+    )
+    assert rec["trunk_unchanged"] is True
+    assert rec["self_distill_alpha"] == pytest.approx(0.5)
+    assert rec["self_distill_temp"] == pytest.approx(1.2)
+    assert rec["mtp_loss_last"] < rec["mtp_loss_first"]
+    reloaded = OrreryForCausalLM.from_pretrained(tmp_path / "out", dtype=torch.float32).eval()
+    report = B.run_bench(reloaded, [torch.randint(3, 120, (1, 8), generator=torch.Generator().manual_seed(3))], 8, repeats=1)
+    assert report["lossless"] is True

@@ -27,6 +27,7 @@ from typing import Any, Callable, Sequence
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -101,16 +102,30 @@ def train_head(
     grad_accum: int = 1,
     grad_clip: float = 1.0,
     amp_bf16: bool = False,
+    self_distill_alpha: float = 0.0,
+    self_distill_temp: float = 1.0,
 ) -> list[float]:
     """Train only the MTP head for ``steps`` optimiser steps; returns the per-step MTP loss (mean over micro-batches).
 
     ``next_batch()`` returns a ``[B, T]`` long tensor on the model's device; labels equal inputs (the model shifts).
-    The model is kept in eval mode so the frozen trunk is deterministic.
+    The model is kept in eval mode so the frozen trunk is deterministic. When ``self_distill_alpha > 0``, blends
+    ground-truth CE with MTP-D KL self-distillation against the frozen trunk's own shifted next-token distribution
+    (arXiv:2603.23911), computed chunkwise without materialising ``[B, T, V]`` logits.
     """
+    alpha = float(self_distill_alpha)
+    temp = float(self_distill_temp)
+    if not (math.isfinite(alpha) and 0.0 <= alpha <= 1.0):
+        raise ValueError(f"self_distill_alpha must be in [0, 1], got {self_distill_alpha!r}")
+    if not (math.isfinite(temp) and temp > 0.0):
+        raise ValueError(f"self_distill_temp must be positive, got {self_distill_temp!r}")
     params = freeze_all_but_head(model)
     model.eval()
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.95))
     device_type = next(model.parameters()).device.type
+    chunk_size = max(1, int(getattr(model.config, "chunked_ce_size", 1024)))
+    softcap = float(getattr(model.config, "logit_softcap", 0.0))
+    inv_t = 1.0 / temp
+    t2 = temp * temp
     losses: list[float] = []
     for step in range(steps):
         for g in opt.param_groups:
@@ -120,13 +135,51 @@ def train_head(
         for _ in range(grad_accum):
             x = next_batch()
             ctx = torch.autocast(device_type, dtype=torch.bfloat16) if amp_bf16 else contextlib.nullcontext()
-            with ctx:
-                out = model(input_ids=x, labels=x, use_cache=False)
-            if out.mtp_loss is None:
-                raise RuntimeError("model returned no mtp_loss (sequence too short for an MTP head?)")
-            loss = out.mtp_loss.float() / grad_accum
-            loss.backward()
-            acc += float(loss.detach())
+            if alpha == 0.0:
+                with ctx:
+                    out = model(input_ids=x, labels=x, use_cache=False)
+                if out.mtp_loss is None:
+                    raise RuntimeError("model returned no mtp_loss (sequence too short for an MTP head?)")
+                loss = out.mtp_loss.float() / grad_accum
+                loss.backward()
+                acc += float(loss.detach())
+            else:
+                if x.size(1) <= 2:
+                    raise RuntimeError("sequence too short for an MTP head (need seq_len > 2)")
+                if len(model.mtp_heads) != 1:
+                    raise ValueError(f"self-distillation expects 1 MTP head, got {len(model.mtp_heads)}")
+                head = model.mtp_heads[0]
+                lm_w = model.lm_head.weight
+                with torch.no_grad(), ctx:
+                    h = model.model(input_ids=x, use_cache=False, return_dict=True).last_hidden_state
+                    dim = h.size(-1)
+                    cur_h = h[:, :-2, :].reshape(-1, dim).contiguous()
+                    teacher_h = h[:, 1:-1, :].reshape(-1, dim).contiguous()
+                    next_emb = model.model.embed_tokens(x[:, 1:-1]).reshape(-1, dim).contiguous()
+                    tgt = x[:, 2:].reshape(-1).contiguous()
+                n_tok = int(tgt.numel())
+                denom = float(n_tok * grad_accum)
+                for start in range(0, n_tok, chunk_size):
+                    end = min(start + chunk_size, n_tok)
+                    with ctx:
+                        mtp_c = head(cur_h[start:end], next_emb[start:end])
+                        s_logits = F.linear(mtp_c, lm_w).float()
+                    if softcap > 0.0:
+                        s_logits = softcap * torch.tanh(s_logits / softcap)
+                    with torch.no_grad():
+                        with ctx:
+                            t_logits = F.linear(teacher_h[start:end], lm_w).float()
+                        if softcap > 0.0:
+                            t_logits = softcap * torch.tanh(t_logits / softcap)
+                        p_t = F.softmax(t_logits * inv_t, dim=-1)
+                    kl_sum = F.kl_div(F.log_softmax(s_logits * inv_t, dim=-1), p_t, reduction="sum") * t2
+                    if alpha < 1.0:
+                        ce_sum = F.cross_entropy(s_logits, tgt[start:end], reduction="sum")
+                        chunk_loss = ((1.0 - alpha) * ce_sum + alpha * kl_sum) / denom
+                    else:
+                        chunk_loss = kl_sum / denom
+                    chunk_loss.backward()
+                    acc += float(chunk_loss.detach())
         if not math.isfinite(acc):
             raise FloatingPointError(f"non-finite MTP loss at step {step}")
         torch.nn.utils.clip_grad_norm_(params, grad_clip)
@@ -178,6 +231,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"], help="trunk load dtype")
     ap.add_argument("--amp", default="none", choices=["none", "bf16"])
+    ap.add_argument("--self-distill-alpha", type=float, default=0.0, help="MTP-D KL self-distillation weight in [0, 1]")
+    ap.add_argument("--self-distill-temp", type=float, default=1.0, help="MTP-D KL self-distillation temperature (>0)")
     return ap.parse_args(argv)
 
 
@@ -217,6 +272,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             warmup_frac=args.warmup_frac,
             grad_accum=args.grad_accum,
             amp_bf16=args.amp == "bf16",
+            self_distill_alpha=args.self_distill_alpha,
+            self_distill_temp=args.self_distill_temp,
         )
         shard_sha = list(loader.shard_sha256s)
     finally:
@@ -248,6 +305,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "grad_accum": args.grad_accum,
         "lr": args.lr,
         "seed": args.seed,
+        "self_distill_alpha": float(args.self_distill_alpha),
+        "self_distill_temp": float(args.self_distill_temp),
         "shards": [Path(s).name for s in shards],
         "shard_sha256": shard_sha,
         "mtp_loss_first": sum(losses[:k]) / k,
