@@ -23,6 +23,9 @@ This roadmap records the verified research upgrades incorporated into **Orrery Z
    - `orrery-zero/factory/stage3_teacher_merge_and_decon.py`: cross-model critic `FAIL` pruning, meta-prompt leak dropping, inline `# BUG:`/`// BUG:` answer-hint stripping, exact deduplication, prompt-disjoint DPO splitting, and 24-suite canonical 13-gram decontamination.
 7. **Opt-In Narrow-GQA FP8 Filter (`--ocp-fp8-skip-narrow-kv`):**
    - Keeps narrow GQA `k_proj` / `v_proj` (`min(in, out) < 1024`, below FP8 roofline ridge point; TorchTitan `#1207`) in BF16 under `--ocp-fp8-linear` while retaining large `q_proj`/`o_proj`/SwiGLU projections in OCP FP8.
+8. **Alignment, Anti-Cheat Mining & Serving Hygiene (Anthropic / Google DeepMind / OpenAI 2025–2026):**
+   - **Anti-Cheat Hardened Sandboxes & Outcome-Only Rewards:** Stage 3C on-policy mining validates completions against hidden/randomized tests + AST anti-cheat checks under pinned CPU/RAM/timeout budgets (eliminating evaluation infrastructure noise and reward-hacking generalization). Rewards apply strictly to verifiable outcomes and final responses — never penalizing `<think>` directly (preserving CoT monitorability) while favoring correct concise traces over flat length penalties.
+   - **Cross-Backend Glitch & Short-Context Checks:** Stage 3E/3F verifies no short-context (`<=2K`) regression after `8K` RoPE extension, scans for unexpected-script/token-corruption glitches across CUDA, ROCm, and Vulkan GGUFs, and runs multi-turn post-error recovery replays (testing behavior immediately after a failed tool call or syntax error) with an evaluator independent of the training teacher family.
 
 ---
 
@@ -41,14 +44,19 @@ This roadmap records the verified research upgrades incorporated into **Orrery Z
 - **Why FlexOlmo over cross-host VRAM pooling:** Across two 16 GB heterogeneous consumer GPUs (CUDA + ROCm over 1 GbE), ZeRO-3/FSDP stalls (`11.4×` slowdown over non-P2P consumer PCIe) and pipeline pooling incurs `40–60%` bubble + speed-mismatch loss. By contrast, `--train-expert` with `offload_inactive_experts=True` fits comfortably in 16 GB VRAM on each GPU and lets two machines train two distinct specialist experts in parallel with **`0%` sync overhead**:
   1. **Expert 0 (`2.0B` tok):** Systems / Rust / C++ / C# / Shell (`AST-FIM` + Mellum boundary healing + `best_fit` packing).
   2. **Expert 1 (`2.0B` tok):** Python / TypeScript / Web / Data (`AST-FIM` + multi-file repo context).
-  3. **Expert 2 (`2.0B` tok):** Agents / Tool-Use / Math / Reasoning (`Rho-1` excess-loss token selection `arXiv:2404.07965` + closed-`<think>` + Hermes multi-turn).
+  3. **Expert 2 (`2.0B` tok):** Agents / Tool-Use / Math / Reasoning (`Rho-1` excess-loss token selection `arXiv:2404.07965` + closed-`<think>` + context-lean tool discovery, programmatic code filtering, concrete tool-use examples, and deliberative `<think>` boundary checks).
   4. **Joint Router & Output Calibration (`0.5B` tok):** `--tune sparse-expert-outputs` (`orrery/sparse_adapters.py`, `692M` trainable `down_proj` + routers; fits in 16 GB VRAM).
-  5. **Post-Training (`Stage 3`):** Stage 3A SFT (`<= 2.2×` epoch cap + `15%` replay) → Stage 3B/3C DPO & RLVR (**`ZPPO`** in-prompt `BCQ`/`NCQ` candidate pairs + **`Dr.GRPO`** + **`VeRPO`** dense compiler/test rewards + **`VIGOR`** 2-rollout variance pruning) → Stage 3D MTP-D self-distillation.
+  5. **Post-Training (`Stage 3` Two-Phase RLVR + QAT):**
+     - Stage 3A SFT (`<= 2.2×` epoch cap + `15%` replay).
+     - **Phase 1 Capability RLVR:** `ZPPO` in-prompt `BCQ`/`NCQ` candidate pairs + `Dr.GRPO` + `VeRPO` dense compiler/test rewards + `VIGOR` 2-rollout variance pruning on hardened anti-cheat sandboxes (outcome-only rewards; never penalize `<think>` tokens directly; favor correct concise reasoning traces).
+     - **Phase 2 Behavioral Shaping:** short DPO pass for honesty, boundary respect, concise stopping, and zero sycophancy/overcaution.
+     - **4-Bit QAT Polish (Gemma 3/4 pattern):** short quantization-aware polish pass prior to GGUF export to recover `95%+` of full-precision accuracy in `Q4_K_M` (`~1.9 GB`, ideal for 6 GB consumer laptops).
+     - **Stage 3D MTP-D Draft Head:** empirically benchmark `batch_size=1` MoE expert-bandwidth overhead vs. draft acceptance rate before enabling speculative decoding by default (Gemma 4 MoE bandwidth caveat).
 - **Memory & Throughput Stack:** `BF16-SR` + `NorMuon` (`6.04–7.72 GiB` static VRAM), `--ocp-fp8-skip-narrow-kv`, and optional async pinned-DDR5 activation checkpointing (`+1.9%` overhead) for 16K context on 16 GB cards.
 
 ### Pre-Launch Seams & Inference/Eval Follow-Ups
 1. **GGUF Export Seam:** Verify and wire `orrery/export_gguf.py` + Sonder-Inference GGUF loader mapping for `FlexOlmoMoEFFN` (`shared_expert` + routed `experts`) + `value_residual`, preserving automatic `blk.0.attn_v=f16` + amplified upper-layer `q8_0` quant protection.
-2. **Inference Runtime Upgrades:** Value-norm `LaProx` KV eviction ($\|\lambda_\ell v_\ell + (1-\lambda_\ell)v_0\|_2$) + `<|file_sep|>` sink pinning, plus zero-VRAM CPU `REST` / `Session-Local Drafting` / `Token Recycling` overlapped with GPU tree verification.
-3. **Evaluation Suite Refresh:** Sync the evaluation Space to current `orrery/` (unlocking `seq_len=16384`, `mxfp8`, `polar_express`, `best_fit`) and add `CrossCodeEval`, `CRUXEval-X`, and `SpaghettiCodeBench` alongside `overall_capped_clean` and `overall_macro_clean`.
+2. **Inference Runtime Upgrades:** Value-norm `LaProx` KV eviction ($\|\lambda_\ell v_\ell + (1-\lambda_\ell)v_0\|_2$) + `<|file_sep|>` sink pinning + `TurboQuant` (~3-bit unbiased PolarQuant+QJL KV compression for `16K–32K` on 6–16 GB cards), plus zero-VRAM CPU `REST` / `Session-Local Drafting` / `Token Recycling` overlapped with GPU tree verification, and cross-backend token-glitch checks.
+3. **Evaluation Suite Refresh:** Sync the evaluation Space to current `orrery/` (unlocking `seq_len=16384`, `mxfp8`, `polar_express`, `best_fit`), pin container CPU/RAM/timeout ceilings consistently, and add `CrossCodeEval`, `CRUXEval-X`, `SpaghettiCodeBench`, and multi-turn post-error tool-replay probes alongside `overall_capped_clean` and `overall_macro_clean`.
 
 *(Cloud-only alternative for future reference: **Option B — Dense 1B → Dense 3.0B** via `orrery/grow_dense_core.py` extended for `attn_value_residual=True`, `15B` 4K + `1.5B` 8K + Stage 3 on 96 GB cloud hardware.)*
