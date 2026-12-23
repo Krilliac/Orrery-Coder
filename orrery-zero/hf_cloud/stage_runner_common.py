@@ -215,6 +215,22 @@ def run_checked(
     return subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
+def _pip_install_cmd() -> list[str]:
+    """Build a PEP 668-safe pip install command for ephemeral cloud containers."""
+    import sysconfig
+
+    cmd = [sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir"]
+    in_venv = sys.prefix != sys.base_prefix
+    if not in_venv:
+        for key in ("stdlib", "platstdlib"):
+            p = sysconfig.get_path(key)
+            if p and (Path(p) / "EXTERNALLY-MANAGED").is_file():
+                cmd.append("--break-system-packages")
+                break
+    cmd.extend(RUNNER_PIP_PACKAGES)
+    return cmd
+
+
 def bootstrap_runtime(code_tar: Path, code_dir: Path, *, install_deps: bool = True) -> dict[str, str]:
     """Extract `code_tar` safely into `code_dir`, install pinned deps, and return subprocess env."""
     if code_dir.exists() and any(code_dir.iterdir()):
@@ -222,7 +238,7 @@ def bootstrap_runtime(code_tar: Path, code_dir: Path, *, install_deps: bool = Tr
         shutil.rmtree(code_dir)
     safe_extract_code_tar(code_tar, code_dir)
     if install_deps:
-        run_checked([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", *RUNNER_PIP_PACKAGES])
+        run_checked(_pip_install_cmd())
     env = os.environ.copy()
     env["PYTHONPATH"] = str(code_dir)
     env["PYTHONUNBUFFERED"] = "1"

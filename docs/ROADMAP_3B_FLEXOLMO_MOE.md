@@ -78,4 +78,28 @@ This roadmap records the verified research upgrades incorporated into **Orrery Z
 3. **Hybrid SMAT Local Worker Pools (`arXiv:2612.34628`):**
    - Editable/prunable shared-context boards + worker-level `spawn`/`pause`/`resume`/`retire` primitives guarded by hard RAM/concurrency semaphores, pairing batched `$0` local Orrery 1B/3B workers (sharing KV prefix of the curated board across isolated git worktrees + `<5ms` calibrated act-or-escalate routing) with stronger planner/reviewer tiers.
 
+---
+
+## 4. 2026-12-23 Research Sweep, Bio-Inspired Upgrades & Measured Stage 2 Audits
+
+### Measured `stage2-winner` (`s17050`, `6.305B` tok) Audits
+- **ResFormer `value_lam` amplification increased `9.31×` → `17.58×`:** Upper layers reached `-2.3966` (L15), `-2.1182` (L16), `-3.1478` (L17), **`-3.1933` (L18)**, `-2.9883` (L19). Keep `blk.0.attn_v.weight=f16` and verify `blk.17–19` `f16` vs `q8_0` at Stage 3E `Q4_K_M`.
+- **Residual / norm outliers (`HadaSmooth` risk check, `arXiv:2612.31016`):** `model.trunk.0.attn_norm.weight` `max=6.002` (`mean=1.323`), `model.norm.weight` `max=3.312` (`mean=0.405`), `model.trunk.0.mixer.o_proj.weight` row norm `max=7.863` vs `med=2.764` (`2.85×`), `embed_tokens` `max=14.805` vs `med=7.080` (`2.09×`). Mixing Muon (trunk) + AdamW (embeddings/`lm_head`) can create incoherent feedback driving residual outliers — test zero-overhead Kronecker Hadamard folding on `62M ladder` -> `3B MoE`.
+- **Small-block Muon audit (`arXiv:2612.08388`):** `40` non-embed matrices (`k_proj`/`v_proj`, `(512, 2048)`, `frob=99.5–127.0`) have `min_dim < 1024`; audit per-expert/per-head Newton-Schulz precision (`fp32` vs `bf16`) before launching `3.05B` FlexOlmo MoE so QK-norm cannot mask silent small-block divergence.
+
+### Queued Post-1B Upgrades (`3.05B` FlexOlmo MoE, `62M` Ladder, & Phase 2 CLS)
+- **CLS Episodic Buffer + `FOREVER` Replay (`McClelland et al. 1995`, `arXiv:2601.03938`):** Fast retrieval/episodic store (verified `RED -> GREEN` repairs, `CoSD` user corrections, new repo APIs) consolidated overnight into `Expert 2` / appended `Expert 3` with `shared_expert` + core Experts `0–1` frozen, scheduled by cumulative L2 weight movement mapped to Ebbinghaus intervals (plus sharp-wave-ripple failure oversampling and AST bug-injection "REM" self-play).
+- **Zero-Arch-Change Bio-Inspired Priorities:** Predictive coding (`Rho-1` excess-loss token selection), entropy/margin-driven `SAND` `<think>` + basal-ganglia Go/No-Go `act-or-escalate` routing (`Consistency Is Not Correction`, `arXiv:2611.21651`), causal tool-call suppression probing (`arXiv:2610.09624`), and cerebellar fast compile/AST pre-check before edits. Skip SNNs and unbounded per-token online SGD.
+- **Looped / Attention / Optimizer Ablations (`62M` multi-seed ladder):**
+  - **Recurloop Transformer (`arXiv:2612.03907`, `zgcagi/Recurloop`):** Gated RMS-rescaled two-stream feedback + parallel per-pass KV cache (`2.39×` FLOP eff vs plain looped baseline; caveats: per-pass KV memory, `87–93%` decode speed, custom GGUF patch) — ablate against `GLM-5.4` gated middle-loop.
+  - **`SATFormer` (verify arXiv ID before citing) & `QK-MAP` (`arXiv:2611.10560`):** Context-dependent gated early value residuals (replacing runaway static `value_lam`) and magnitude-preserving phase QK-norm for long-context contrast.
+  - **`MuonGS` (`arXiv:2610.37647`), delayed WD (`arXiv:2611.17876`), `LinMix` (`arXiv:2610.37390`, +46% rel MBPP), `ZIP-SR` (`arXiv:2610.12444`, `a2o-labs/zipsr-adamw` — AdamW states only; skip SR inside Muon orthogonalization).**
+- **3B MoE Serving, Quantization & RLVR Tooling:**
+  - **`FEED` (`arXiv:2612.29854`) + `RTAQ` (`arXiv:2611.37751`):** Router-normal MoE calibration tokens + pinning ~2% termination-aware experts (`</think>`) to prevent unclosed traces in low-bit MoE quants; **`RFS` (`arXiv:2612.00568`) + Compute-Optimal QAT (`arXiv:2509.22935`)** for 4-bit QAT cooldown sizing.
+  - **`TheTom/llama-cpp-turboquant` (MIT, `turbo2/3/4` KV cache) + `EfficientMoE/MoE-Infinity` (async expert prefetch) + `llama.cpp` `--spec-draft-p-min` + `ngram-mod` stacking** (benchmark `ngram-mod` immediately at Stage 3E!).
+  - **`lasgroup/SDPO` (Apache-2.0) + `OG-OPSD` (`arXiv:2610.05070`) + `SteerDistill` (`arXiv:2611.13410`)** for dense token-level RLVR/self-distillation without Unsloth/vLLM hard deps.
+  - **`SWE-bench/SWE-smith` + `Bill1235813/PDB` + `EnvAudit` guard:** Always gate repo repair tasks with hidden assertions + line coverage + AST anti-cheat (`EnvAudit` flags ~1 in 14 SWE-smith "solves" as false positives).
+  - **Stage 3F `Q4_K_M` silent-failure validation:** Explicitly probe Hermes metadata/line-prefix confusion and dropped required args while reporting success.
+
+
 *(Cloud-only alternative for future reference: **Option B — Dense 1B → Dense 3.0B** via `orrery/grow_dense_core.py` extended for `attn_value_residual=True`, `15B` 4K + `1.5B` 8K + Stage 3 on 96 GB cloud hardware.)*
