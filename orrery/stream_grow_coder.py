@@ -109,10 +109,20 @@ def _slabs(shape, max_elements):
             yield (*prefix, slice(start, stop), *(slice(None) for _ in shape[axis+1:])), (stop-start, *shape[axis+1:])
 
 
-def _plan(old, new, shapes, source):
+def _expert_row_offset(src_rows: int, dst_rows: int, expert_idx: int, num_experts: int) -> int:
+    if dst_rows == src_rows:
+        return 0
+    if src_rows % dst_rows == 0:
+        n_chunks = src_rows // dst_rows
+        return (expert_idx % n_chunks) * dst_rows
+    span = src_rows - dst_rows
+    return (expert_idx * span) // max(1, num_experts - 1) if num_experts > 1 else 0
+
+
+def _plan(old, new, shapes, source, *, enable_engram: bool = True):
     result, used = [], set()
     for name, shape in shapes.items():
-        origin, mode = None, None
+        origin, mode, row_offset = None, None, 0
         if name in source and source[name][1] == shape:
             origin, mode = name, "copy"
         elif name == "lm_head.weight" and old.tie_word_embeddings:
@@ -121,12 +131,18 @@ def _plan(old, new, shapes, source):
             origin, mode = name.replace(".ffn.shared_expert.", ".ffn.ffn."), "copy"
         elif ".ffn.experts." in name:
             left, right = name.split(".ffn.experts.")
-            suffix = right.split(".", 1)[1]
+            exp_idx_s, suffix = right.split(".", 1)
+            exp_idx = int(exp_idx_s)
             origin = f"{left}.ffn.ffn.{suffix}"
-            mode = "zero" if suffix.startswith("down_proj.") else "copy_noise"
+            if suffix.startswith("down_proj."):
+                mode = "zero"
+            else:
+                mode = "copy_noise"
+                if origin in source and len(shape) == 2 and len(source[origin][1]) == 2 and shape[0] < source[origin][1][0]:
+                    row_offset = _expert_row_offset(source[origin][1][0], shape[0], exp_idx, new.num_experts)
         elif name.endswith(".ffn.router.weight"):
             mode = "normal"
-        elif name.startswith("model.engram.") and not old.use_engram and new.use_engram:
+        elif enable_engram and name.startswith("model.engram.") and not old.use_engram and new.use_engram:
             if name in ("model.engram.val_proj.weight", "model.engram.short_conv.conv.bias"):
                 mode = "zero"
             elif name.endswith("_norm.weight"):
@@ -140,10 +156,19 @@ def _plan(old, new, shapes, source):
         if mode is None:
             raise ValueError(f"No supported growth rule accounts for {name}: {shape}")
         if origin is not None:
-            if origin not in source or source[origin][1] != shape:
+            if origin not in source:
+                raise ValueError(f"Source tensor missing for {name}: {origin}")
+            src_shape = source[origin][1]
+            if mode == "zero" and ".ffn.experts." in name:
+                if not (len(shape) == 2 and len(src_shape) == 2 and shape[0] == src_shape[0] and shape[1] <= src_shape[1]):
+                    raise ValueError(f"Source tensor shape does not support {name}: {origin}")
+            elif mode == "copy_noise" and ".ffn.experts." in name:
+                if not (len(shape) == 2 and len(src_shape) == 2 and shape[1] == src_shape[1] and shape[0] <= src_shape[0]):
+                    raise ValueError(f"Source tensor shape does not support {name}: {origin}")
+            elif src_shape != shape:
                 raise ValueError(f"Source tensor shape does not support {name}: {origin}")
             used.add(origin)
-        result.append({"name": name, "shape": shape, "mode": mode, "source": origin})
+        result.append({"name": name, "shape": shape, "mode": mode, "source": origin, "row_offset": row_offset})
     unused = set(source) - used
     if old.tie_word_embeddings:
         unused.discard("lm_head.weight")
@@ -152,18 +177,97 @@ def _plan(old, new, shapes, source):
     return result
 
 
+def _plan_append(old, new, shapes, source):
+    result, used = [], set()
+    for name, shape in shapes.items():
+        origin, mode, row_offset = None, None, 0
+        if name in source and source[name][1] == shape:
+            origin, mode = name, "copy"
+        elif name == "lm_head.weight" and old.tie_word_embeddings:
+            origin, mode = "model.embed_tokens.weight", "copy"
+        elif name.endswith(".ffn.router.weight") and name in source:
+            src_shape = source[name][1]
+            if (
+                len(src_shape) == 2
+                and len(shape) == 2
+                and src_shape[0] == old.num_experts
+                and shape[0] == new.num_experts
+                and src_shape[1] == shape[1]
+            ):
+                origin, mode = name, "router_append"
+        elif ".ffn.experts." in name:
+            left, right = name.split(".ffn.experts.")
+            exp_idx_s, suffix = right.split(".", 1)
+            exp_idx = int(exp_idx_s)
+            if exp_idx >= old.num_experts:
+                origin = f"{left}.ffn.shared_expert.{suffix}"
+                if origin in source:
+                    src_shape = source[origin][1]
+                    if suffix.startswith("down_proj."):
+                        if len(shape) == 2 and len(src_shape) == 2 and shape[0] == src_shape[0] and shape[1] <= src_shape[1]:
+                            mode = "zero"
+                    elif len(shape) == 2 and len(src_shape) == 2 and shape[1] == src_shape[1] and shape[0] <= src_shape[0]:
+                        mode = "copy_noise"
+                        row_offset = _expert_row_offset(src_shape[0], shape[0], exp_idx, new.num_experts)
+        if mode is None:
+            raise ValueError(f"No supported append rule accounts for {name}: {shape}")
+        if origin is not None:
+            used.add(origin)
+        result.append({"name": name, "shape": shape, "mode": mode, "source": origin, "row_offset": row_offset})
+    unused = set(source) - used
+    if old.tie_word_embeddings:
+        unused.discard("lm_head.weight")
+    if unused:
+        raise ValueError(f"Expert append would drop source tensors: {sorted(unused)[:8]}")
+    return result
+
+
+def _shift_row_selection(selection, row_offset: int):
+    if row_offset == 0 or not selection:
+        return selection
+    first = selection[0]
+    if isinstance(first, int):
+        return (first + row_offset, *selection[1:])
+    start = (first.start or 0) + row_offset
+    stop = None if first.stop is None else first.stop + row_offset
+    return (slice(start, stop, first.step), *selection[1:])
+
+
 def _tensor_chunks(item, source, dtype_name, chunk_bytes, seed, noise, initializer_range, stats):
     shape, mode, origin = item["shape"], item["mode"], item["source"]
+    item_dtype_name = item.get("dtype") or dtype_name
+    row_offset = int(item.get("row_offset", 0))
     generator = torch.Generator(device="cpu")
     digest = hashlib.sha256(f"{seed}:{item['name']}".encode("utf8")).digest()
     generator.manual_seed(int.from_bytes(digest[:8], "little") % (2**63))
-    dtype, size = DTYPES[dtype_name], SIZES[dtype_name]
+    dtype, size = DTYPES[item_dtype_name], SIZES[item_dtype_name]
     for selection, slab_shape in _slabs(shape, chunk_bytes // size):
         if mode in ("copy", "copy_noise"):
-            part = source[origin][0][selection].contiguous()
+            src_sel = _shift_row_selection(selection, row_offset) if mode == "copy_noise" else selection
+            part = source[origin][0][src_sel].contiguous()
             if mode == "copy_noise" and noise:
                 part = part.clone()
                 part.add_(torch.randn(slab_shape, dtype=dtype, generator=generator) * noise)
+        elif mode == "router_append":
+            old_rows = source[origin][1][0]
+            first = selection[0]
+            if isinstance(first, int):
+                if first < old_rows:
+                    part = source[origin][0][selection].contiguous()
+                else:
+                    part = torch.randn(slab_shape, dtype=dtype, generator=generator) * noise
+            else:
+                r_start = first.start or 0
+                r_stop = shape[0] if first.stop is None else first.stop
+                if r_stop <= old_rows:
+                    part = source[origin][0][selection].contiguous()
+                elif r_start >= old_rows:
+                    part = torch.randn(slab_shape, dtype=dtype, generator=generator) * noise
+                else:
+                    tail = selection[1:]
+                    head = source[origin][0][(slice(r_start, old_rows), *tail)].contiguous()
+                    new_part = torch.randn((r_stop - old_rows, *slab_shape[1:]), dtype=dtype, generator=generator) * noise
+                    part = torch.cat([head, new_part], dim=0).contiguous()
         elif mode == "normal":
             part = torch.randn(slab_shape, dtype=dtype, generator=generator) * initializer_range
         elif mode == "conv_uniform":
@@ -184,8 +288,9 @@ def _tensor_chunks(item, source, dtype_name, chunk_bytes, seed, noise, initializ
 def _write_shard(path, items, source, dtype_name, chunk_bytes, seed, noise, config, stats):
     offset, header = 0, {"__metadata__": {"format": "pt"}}
     for item in items:
-        length = math.prod(item["shape"]) * SIZES[dtype_name]
-        header[item["name"]] = {"dtype": dtype_name, "shape": list(item["shape"]), "data_offsets": [offset, offset+length]}
+        item_dt = item.get("dtype") or dtype_name
+        length = math.prod(item["shape"]) * SIZES[item_dt]
+        header[item["name"]] = {"dtype": item_dt, "shape": list(item["shape"]), "data_offsets": [offset, offset+length]}
         offset += length
     encoded = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf8")
     encoded += b" " * (-len(encoded) % 8)
@@ -206,31 +311,21 @@ def _write_shard(path, items, source, dtype_name, chunk_bytes, seed, noise, conf
     return offset
 
 
-def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=1835008,
-                engram_dim=512, engram_heads=4, chunk_bytes=8*1024**2, shard_bytes=256*1024**2,
-                seed=17, expert_init_noise=1e-3):
-    src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
-    if dst.exists() or src == dst.resolve():
-        raise ValueError("Choose a fresh destination distinct from the source")
-    if isinstance(num_experts, bool) or num_experts < 2 or not 1 <= top_k <= num_experts:
-        raise ValueError("Expected at least two experts and a valid top-k")
-    if engram_buckets < 1 or engram_dim < 1 or engram_heads < 1 or engram_dim % engram_heads:
-        raise ValueError("Invalid Engram bucket, dimension or head configuration")
-    if chunk_bytes < 4 or shard_bytes < 4 or not math.isfinite(expert_init_noise) or expert_init_noise < 0:
-        raise ValueError("Chunk/shard sizes and initialization noise must be valid")
-    if sys.byteorder != "little":
-        raise ValueError("This streaming writer requires a little-endian host")
-    old = OrreryConfig.from_pretrained(src, local_files_only=True)
-    if old.num_experts != 1 or old.use_engram:
-        raise ValueError("Streaming growth supports a dense core without an existing expert bank or Engram")
+def _execute_stream_write(
+    src: Path,
+    dst: Path,
+    old: OrreryConfig,
+    new: OrreryConfig,
+    *,
+    plan_fn,
+    chunk_bytes: int,
+    shard_bytes: int,
+    seed: int,
+    expert_init_noise: float,
+    card_how: str,
+    extra_receipt: dict | None = None,
+):
     old_shapes, old_counts = _schema(old)
-    config = old.to_dict()
-    for key in ("num_hidden_layers", "transformers_version", "_name_or_path"):
-        config.pop(key, None)
-    config.update(num_experts=num_experts, num_experts_per_tok=top_k, use_engram=True,
-                  engram_num_buckets=engram_buckets, engram_dim=engram_dim,
-                  engram_num_heads=engram_heads, engram_device="cpu")
-    new = OrreryConfig(**config)
     shapes, counts = _schema(new)
     stats = {"max_chunk_bytes": 0, "chunks_written": 0}
     with ExitStack() as stack:
@@ -239,15 +334,20 @@ def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=
         if old.tie_word_embeddings and "lm_head.weight" not in source:
             expected.discard("lm_head.weight")
         if set(source) != expected:
-            raise ValueError("Source tensor names differ from the declared dense Orrery architecture")
+            raise ValueError("Source tensor names differ from the declared Orrery architecture")
         for name, (_, shape, dtype) in source.items():
             if shape != old_shapes[name] or dtype not in DTYPES:
                 raise ValueError(f"Unsupported source tensor shape or dtype: {name}")
-        types = {value[2] for value in source.values()}
-        if len(types) != 1:
-            raise ValueError("Streaming growth requires one uniform FP32, FP16 or BF16 weight dtype")
-        dtype_name = types.pop()
-        items = _plan(old, new, shapes, source)
+        # Preserve per-tensor dtypes (e.g. FP32 ResFormer value_lam inside a BF16 checkpoint);
+        # new tensors use the dominant weight dtype by element count (tie-broken deterministically).
+        bytes_by_dtype: dict[str, int] = {}
+        for _, shape, dt in source.values():
+            bytes_by_dtype[dt] = bytes_by_dtype.get(dt, 0) + math.prod(shape) * SIZES[dt]
+        dtype_name = max(sorted(bytes_by_dtype), key=lambda k: bytes_by_dtype[k])
+        items = plan_fn(old, new, shapes, source)
+        for item in items:
+            origin = item["source"]
+            item["dtype"] = source[origin][2] if (origin is not None and item["mode"] in ("copy", "copy_noise", "router_append")) else dtype_name
         tied_aliases = {}
         if new.tie_word_embeddings:
             # HF restores this shared Parameter after loading. Match its standard
@@ -255,14 +355,18 @@ def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=
             tied_aliases["lm_head.weight"] = "model.embed_tokens.weight"
             if "lm_head.weight" in source:
                 head, embed = source["lm_head.weight"][0], source["model.embed_tokens.weight"][0]
-                for selection, _ in _slabs(shapes["lm_head.weight"], chunk_bytes // SIZES[dtype_name]):
+                head_dt = source["lm_head.weight"][2]
+                embed_dt = source["model.embed_tokens.weight"][2]
+                if head_dt != embed_dt:
+                    raise ValueError("Source declares tied embeddings with mismatched head/embed dtypes")
+                for selection, _ in _slabs(shapes["lm_head.weight"], chunk_bytes // SIZES[embed_dt]):
                     if not torch.equal(head[selection], embed[selection]):
                         raise ValueError("Source declares tied embeddings but contains different head weights")
             items = [item for item in items if item["name"] not in tied_aliases]
         hashes, signatures = _source_identity(src, files, chunk_bytes)
         shards, current, size = [], [], 0
         for item in items:
-            length = math.prod(item["shape"]) * SIZES[dtype_name]
+            length = math.prod(item["shape"]) * SIZES[item["dtype"]]
             if current and size + length > shard_bytes:
                 shards.append(current)
                 current, size = [], 0
@@ -295,24 +399,114 @@ def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=
             for file in ("tokenizer.json", "chat_template.jinja"):
                 if (src/file).is_file():
                     shutil.copyfile(src/file, pending/file)
-            write_derived_card(pending/"README.md", how="Stream-grown from a dense coding checkpoint; new experts require training.",
-                               config=cfg)
+            write_derived_card(pending/"README.md", how=card_how, config=cfg)
             receipt = {"source": str(src), "source_shards": files, "src_params": old_counts,
                        "dst_params": counts, "dtype": dtype_name, "chunk_limit_bytes": chunk_bytes,
                        "shard_target_bytes": shard_bytes, "seed": seed, "expert_init_noise": expert_init_noise,
                        "source_sha256": hashes, "tied_aliases": tied_aliases,
                        "tensor_accounting": [{k: v for k, v in item.items() if k != "shape"} for item in items],
+                       **(extra_receipt or {}),
                        **stats}
             (pending/"growth.json").write_text(json.dumps(receipt, indent=2)+"\n", encoding="utf8")
             problems = audit_release_json(pending)
             if problems:
                 raise ValueError(problems)
-            for name, expected in signatures.items():
-                current = (src/name).stat()
-                if expected != (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns):
+            for name, expected_sig in signatures.items():
+                current_stat = (src/name).stat()
+                if expected_sig != (current_stat.st_dev, current_stat.st_ino, current_stat.st_size,
+                                    current_stat.st_mtime_ns, current_stat.st_ctime_ns):
                     raise ValueError(f"Source changed while growth was running: {name}")
             pending.rename(dst)
     return receipt
+
+
+def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=1835008,
+                engram_dim=512, engram_heads=4, enable_engram=True,
+                expert_intermediate_size: int | None = None,
+                chunk_bytes=8*1024**2, shard_bytes=256*1024**2,
+                seed=17, expert_init_noise=1e-3):
+    src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
+    if dst.exists() or src == dst.resolve():
+        raise ValueError("Choose a fresh destination distinct from the source")
+    if isinstance(num_experts, bool) or num_experts < 2 or not 1 <= top_k <= num_experts:
+        raise ValueError("Expected at least two experts and a valid top-k")
+    if enable_engram and (engram_buckets < 1 or engram_dim < 1 or engram_heads < 1 or engram_dim % engram_heads):
+        raise ValueError("Invalid Engram bucket, dimension or head configuration")
+    if chunk_bytes < 4 or shard_bytes < 4 or not math.isfinite(expert_init_noise) or expert_init_noise < 0:
+        raise ValueError("Chunk/shard sizes and initialization noise must be valid")
+    if sys.byteorder != "little":
+        raise ValueError("This streaming writer requires a little-endian host")
+    old = OrreryConfig.from_pretrained(src, local_files_only=True)
+    if old.num_experts != 1 or old.use_engram:
+        raise ValueError("Streaming growth supports a dense core without an existing expert bank or Engram")
+    if expert_intermediate_size is not None and not (1 <= expert_intermediate_size <= old.intermediate_size):
+        raise ValueError(
+            f"expert_intermediate_size ({expert_intermediate_size}) must be in [1, {old.intermediate_size}]"
+        )
+    config = old.to_dict()
+    for key in ("num_hidden_layers", "transformers_version", "_name_or_path"):
+        config.pop(key, None)
+    config.update(num_experts=num_experts, num_experts_per_tok=top_k)
+    if expert_intermediate_size is not None:
+        config["shared_expert_intermediate_size"] = old.intermediate_size
+        config["intermediate_size"] = expert_intermediate_size
+    if enable_engram:
+        config.update(use_engram=True, engram_num_buckets=engram_buckets, engram_dim=engram_dim,
+                      engram_num_heads=engram_heads, engram_device="cpu")
+    new = OrreryConfig(**config)
+    return _execute_stream_write(
+        src, dst, old, new,
+        plan_fn=lambda o, n, sh, so: _plan(o, n, sh, so, enable_engram=enable_engram),
+        chunk_bytes=chunk_bytes, shard_bytes=shard_bytes, seed=seed,
+        expert_init_noise=expert_init_noise,
+        card_how="Stream-grown from a dense coding checkpoint; new experts require training.",
+        extra_receipt={
+            "mode": "upcycle",
+            "enable_engram": bool(enable_engram),
+            "expert_intermediate_size": int(new.intermediate_size),
+            "shared_expert_intermediate_size": int(new.shared_expert_intermediate_size),
+        },
+    )
+
+
+def stream_append_experts(src: Path, dst: Path, *, num_experts: int,
+                          chunk_bytes=8*1024**2, shard_bytes=256*1024**2,
+                          seed=17, expert_init_noise=1e-3):
+    """Stream-append zero-down-proj experts onto an existing MoE (N -> M, M > N) in bounded RAM."""
+    src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
+    if dst.exists() or src == dst.resolve():
+        raise ValueError("Choose a fresh destination distinct from the source")
+    if chunk_bytes < 4 or shard_bytes < 4 or not math.isfinite(expert_init_noise) or expert_init_noise < 0:
+        raise ValueError("Chunk/shard sizes and initialization noise must be valid")
+    if sys.byteorder != "little":
+        raise ValueError("This streaming writer requires a little-endian host")
+    old = OrreryConfig.from_pretrained(src, local_files_only=True)
+    if old.num_experts <= 1:
+        raise ValueError("stream_append_experts requires an existing MoE source (num_experts > 1)")
+    if isinstance(num_experts, bool) or num_experts <= old.num_experts:
+        raise ValueError(f"num_experts ({num_experts}) must exceed source num_experts ({old.num_experts})")
+    config = old.to_dict()
+    for key in ("num_hidden_layers", "transformers_version", "_name_or_path"):
+        config.pop(key, None)
+    config["num_experts"] = num_experts
+    new = OrreryConfig(**config)
+    return _execute_stream_write(
+        src, dst, old, new,
+        plan_fn=_plan_append,
+        chunk_bytes=chunk_bytes, shard_bytes=shard_bytes, seed=seed,
+        expert_init_noise=expert_init_noise,
+        card_how=(
+            "Stream-appended new zero-down-proj experts onto an existing MoE; prior experts, shared_expert, "
+            "and router[:N] preserved verbatim. Train appended experts (--train-expert-force-route) and "
+            "calibrate the router before serving."
+        ),
+        extra_receipt={
+            "mode": "append_experts",
+            "appended_expert_indices": list(range(old.num_experts, new.num_experts)),
+            "expert_intermediate_size": int(new.intermediate_size),
+            "shared_expert_intermediate_size": int(new.shared_expert_intermediate_size),
+        },
+    )
 
 
 def main():
@@ -321,6 +515,12 @@ def main():
     parser.add_argument("--dst", type=Path, required=True)
     parser.add_argument("--num-experts", type=int, default=5)
     parser.add_argument("--top-k", type=int, default=2)
+    parser.add_argument("--append-experts", action="store_true",
+                        help="Stream-append zero-down-proj experts onto an existing MoE (N -> M, M > N)")
+    parser.add_argument("--no-engram", action="store_true",
+                        help="Upcycle dense -> MoE without attaching Engram (clean glm4moe GGUF export)")
+    parser.add_argument("--expert-intermediate-size", type=int, default=None,
+                        help="Optional narrower routed expert FFN width when upcycling dense -> MoE")
     parser.add_argument("--engram-buckets", type=int, default=1835008)
     parser.add_argument("--engram-dim", type=int, default=512)
     parser.add_argument("--engram-heads", type=int, default=4)
@@ -329,10 +529,23 @@ def main():
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--expert-init-noise", type=float, default=1e-3)
     args = parser.parse_args()
-    result = stream_grow(args.src, args.dst, num_experts=args.num_experts, top_k=args.top_k,
-                         engram_buckets=args.engram_buckets, engram_dim=args.engram_dim,
-                         engram_heads=args.engram_heads, chunk_bytes=args.chunk_mib*1024**2,
-                         shard_bytes=args.shard_mib*1024**2, seed=args.seed, expert_init_noise=args.expert_init_noise)
+    if args.append_experts:
+        if args.expert_intermediate_size is not None:
+            parser.error("--expert-intermediate-size cannot be used with --append-experts")
+        result = stream_append_experts(
+            args.src, args.dst, num_experts=args.num_experts,
+            chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
+            seed=args.seed, expert_init_noise=args.expert_init_noise,
+        )
+    else:
+        result = stream_grow(
+            args.src, args.dst, num_experts=args.num_experts, top_k=args.top_k,
+            engram_buckets=args.engram_buckets, engram_dim=args.engram_dim,
+            engram_heads=args.engram_heads, enable_engram=not args.no_engram,
+            expert_intermediate_size=args.expert_intermediate_size,
+            chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
+            seed=args.seed, expert_init_noise=args.expert_init_noise,
+        )
     print(json.dumps({key: result[key] for key in ("src_params", "dst_params", "max_chunk_bytes", "chunks_written")}))
 
 

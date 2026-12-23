@@ -3471,6 +3471,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "multi-GB save.",
     )
     parser.add_argument("--train-expert", type=int, default=None, help="FlexOlmo mode: freeze all except expert IDX")
+    parser.add_argument(
+        "--train-expert-force-route",
+        action="store_true",
+        help="With --train-expert, feed every token through the target expert at fixed 1/top_k weight "
+        "so newly appended experts never starve behind trained router rows (calibrate router afterwards).",
+    )
 
     # Eval, sharding, logging & resume options
     parser.add_argument("--eval-every", type=int, default=200)
@@ -4021,6 +4027,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         rt = float(args.rope_theta)
         if not (math.isfinite(rt) and rt >= 100.0):
             problems.append(f"--rope-theta must be a finite value >= 100, got {args.rope_theta}")
+    if getattr(args, "train_expert_force_route", False) and args.train_expert is None:
+        problems.append("--train-expert-force-route requires --train-expert")
     if getattr(args, "reinit_control_rows", False) and args.resume is None:
         problems.append("--reinit-control-rows requires --resume (fresh Stage 1 -> Stage 2 checkpoint handoff)")
     rgt = getattr(args, "resume_global_tokens", None)
@@ -5367,10 +5375,17 @@ def _main_body(
 
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     if args.train_expert is not None:
-        model.freeze_for_expert(args.train_expert, train_router=False, offload_inactive_experts=True)
+        force_route = bool(getattr(args, "train_expert_force_route", False))
+        model.freeze_for_expert(
+            args.train_expert,
+            train_router=False,
+            offload_inactive_experts=True,
+            force_active=force_route,
+        )
+        route_note = " | forced 1/top_k route active" if force_route else ""
         print(
             f"FlexOlmo mode active: training ONLY expert {args.train_expert} "
-            f"(inactive sibling experts parked on CPU RAM)",
+            f"(inactive sibling experts parked on CPU RAM{route_note})",
             flush=True,
         )
 
@@ -5889,6 +5904,7 @@ def _main_body(
         "precision_path_opts": precision_path_opts_from_args(args),
         "max_doc_views": float(args.max_doc_views),
         "train_expert": args.train_expert,
+        **({"train_expert_force_route": True} if getattr(args, "train_expert_force_route", False) else {}),
         "seed": args.seed,
         "architecture": {
             "vocab_size": cfg.vocab_size,

@@ -2564,6 +2564,9 @@ class FlexOlmoMoEFFN(nn.Module):
         # When set by `freeze_for_expert(..., offload_inactive_experts=True)`, only this
         # branch expert resides on GPU and runs via a static-shape, compile-friendly path.
         self._active_branch_expert: int | None = None
+        # Optional fixed scalar weight (e.g. 1 / top_k) used during single-expert branch
+        # specialization of newly appended experts so router=0 rows never starve them of grads.
+        self._force_active_branch_weight: float | None = None
 
     def forward(
         self, x: torch.Tensor, attention_mask: torch.Tensor | None = None
@@ -2586,9 +2589,12 @@ class FlexOlmoMoEFFN(nn.Module):
             # FlexOlmo single-expert branch fast path: inactive sibling experts stay parked
             # in CPU RAM (zero VRAM, zero .nonzero() syncs, zero torch.compile graph breaks).
             e_idx = self._active_branch_expert
-            mask = (topk_idx == e_idx).to(topk_vals.dtype)  # [N, top_k]
-            weight_e = (topk_vals * mask).sum(dim=-1).view(bsz, seq_len, 1)
-            routed_3d = self.experts[e_idx](x) * weight_e
+            if self._force_active_branch_weight is not None:
+                routed_3d = self.experts[e_idx](x) * self._force_active_branch_weight
+            else:
+                mask = (topk_idx == e_idx).to(topk_vals.dtype)  # [N, top_k]
+                weight_e = (topk_vals * mask).sum(dim=-1).view(bsz, seq_len, 1)
+                routed_3d = self.experts[e_idx](x) * weight_e
         else:
             routed = torch.zeros_like(flat)
             for e_idx, expert in enumerate(self.experts):
@@ -4790,17 +4796,25 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         expert_idx: int,
         train_router: bool = False,
         offload_inactive_experts: bool = True,
+        force_active: bool = False,
     ):
         """FlexOlmo / Branch-Train-Mix helper: freeze everything except expert `expert_idx`.
 
         When `offload_inactive_experts=True` (default), parks all sibling experts `j != expert_idx`
-        in host CPU RAM and routes only `experts[expert_idx]` on GPU so 1B/3B/9B expert branching
+        in host CPU RAM and routes only `experts[expert_idx]` on GPU so 1B/3B/9B/12B expert branching
         fits inside a single 16 GB consumer GPU with zero WDDM VRAM spill and zero compile graph breaks.
+        When `force_active=True` (requires `train_router=False` and `offload_inactive_experts=True`),
+        applies a fixed `1 / top_k` branch weight to every token so newly appended experts never suffer
+        zero-gradient starvation behind already-trained router rows.
         """
         if self.config.num_experts <= 1:
             raise ValueError("freeze_for_expert requires config.num_experts > 1")
         if not (0 <= expert_idx < self.config.num_experts):
             raise ValueError(f"expert_idx={expert_idx} out of range [0, {self.config.num_experts})")
+        if force_active and (train_router or not offload_inactive_experts):
+            raise ValueError(
+                "force_active=True requires train_router=False and offload_inactive_experts=True"
+            )
         for p in self.parameters():
             p.requires_grad = False
         for m in self.modules():
@@ -4812,6 +4826,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         p.requires_grad = True
                 if offload_inactive_experts:
                     m._active_branch_expert = expert_idx
+                    m._force_active_branch_weight = (1.0 / m.top_k) if force_active else None
                     for j, exp in enumerate(m.experts):
                         if j != expert_idx:
                             first_p = next(exp.parameters(), None)
@@ -4819,6 +4834,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                                 exp.to("cpu")
                 else:
                     m._active_branch_expert = None
+                    m._force_active_branch_weight = None
 
     def parameter_summary(self) -> dict[str, int]:
         total = sum(p.numel() for p in self.parameters())

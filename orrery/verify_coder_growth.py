@@ -205,6 +205,175 @@ def verify_updates(grown: Path, trained: Path, *, chunk_bytes=8 * 1024 * 1024):
                       and coverage and all(row["passed"] for row in records)}
 
 
+def _is_zero_and_finite(view, shape, dtype, chunk_bytes):
+    if dtype not in _DTYPE_BYTES:
+        return False, False
+    finite, nonzero = True, 0
+    for index, _ in _slabs(shape, max(1, chunk_bytes // _DTYPE_BYTES[dtype])):
+        a = view[index]
+        finite = finite and bool(torch.isfinite(a).all())
+        nonzero += int(torch.count_nonzero(a))
+        del a
+    return finite, nonzero == 0
+
+
+def _compare_router_prefix(left, right, old_experts, chunk_bytes):
+    lview, lshape, ldtype = left
+    rview, rshape, rdtype = right
+    if ldtype != rdtype or len(lshape) != 2 or len(rshape) != 2:
+        return {"error": "shape_or_dtype_mismatch", "passed": False}
+    if lshape[0] != old_experts or rshape[0] <= old_experts or lshape[1] != rshape[1]:
+        return {"error": "unexpected_router_shapes", "passed": False}
+    if ldtype not in _DTYPE_BYTES:
+        return {"error": "unsupported_dtype", "passed": False}
+    prefix_equal, finite = True, True
+    row_elems = max(1, chunk_bytes // _DTYPE_BYTES[ldtype])
+    for index, _ in _slabs((old_experts, lshape[1]), row_elems):
+        a, b = lview[index], rview[index]
+        finite = finite and bool(torch.isfinite(a).all() and torch.isfinite(b).all())
+        if not torch.equal(a, b):
+            prefix_equal = False
+        del a, b
+    new_finite = True
+    for index, _ in _slabs((rshape[0] - old_experts, rshape[1]), row_elems):
+        shifted = (index[0] + old_experts if isinstance(index[0], int)
+                   else slice((index[0].start or 0) + old_experts, (index[0].stop or (rshape[0] - old_experts)) + old_experts),
+                   *index[1:])
+        b = rview[shifted]
+        new_finite = new_finite and bool(torch.isfinite(b).all())
+        del b
+    return {"prefix_equal": prefix_equal, "finite": finite and new_finite,
+            "passed": prefix_equal and finite and new_finite}
+
+
+def verify_append_base(prev: Path, grown: Path, *, chunk_bytes=8 * 1024 * 1024):
+    """Streaming check for N -> M expert append: old core/experts/router[:N] bit-identical, new down_proj zero."""
+    if chunk_bytes < 8:
+        raise ValueError("Chunk byte budget must be at least eight")
+    prev, grown = Path(prev).resolve(strict=True), Path(grown).resolve(strict=True)
+    old_cfg, new_cfg = _configuration(prev), _configuration(grown)
+    if old_cfg.num_experts <= 1 or new_cfg.num_experts <= old_cfg.num_experts:
+        raise ValueError("Expected an MoE expansion N -> M with 1 < N < M")
+    ignored = {"_name_or_path", "transformers_version", "torch_dtype", "dtype", "architectures", "auto_map", "num_experts"}
+    old_d, new_d = old_cfg.to_dict(), new_cfg.to_dict()
+    config_differences = sorted(k for k in old_d.keys() | new_d.keys() if k not in ignored and old_d.get(k) != new_d.get(k))
+    old_expected, _ = _schema(old_cfg)
+    new_expected, _ = _schema(new_cfg)
+    checked_preserved, checked_router, checked_new_zero, failures = 0, 0, 0, []
+    with ExitStack() as stack:
+        old_t, _ = _source_tensors(prev, stack)
+        new_t, _ = _source_tensors(grown, stack)
+        old_t, _ = _logical_tensors(old_t, old_cfg)
+        new_t, _ = _logical_tensors(new_t, new_cfg)
+        if set(old_t) != set(old_expected) or set(new_t) != set(new_expected):
+            failures.append({"error": "tensor_key_mismatch"})
+        for name in sorted(set(new_expected) & new_t.keys()):
+            if name.endswith(".ffn.router.weight"):
+                if name not in old_t:
+                    failures.append({"name": name, "error": "missing_prev_router"})
+                    continue
+                res = _compare_router_prefix(old_t[name], new_t[name], old_cfg.num_experts, chunk_bytes)
+                checked_router += 1
+                if not res["passed"]:
+                    failures.append({"name": name, **res})
+            elif ".ffn.experts." in name:
+                exp_idx = int(name.split(".ffn.experts.")[1].split(".", 1)[0])
+                if exp_idx < old_cfg.num_experts:
+                    res = _compare_tensor(old_t[name], new_t[name], chunk_bytes)
+                    checked_preserved += 1
+                    if res.get("error") or not res["finite"] or res["changed"]:
+                        failures.append({"name": name, **res})
+                elif ".down_proj." in name:
+                    fin, is_zero = _is_zero_and_finite(*new_t[name], chunk_bytes)
+                    checked_new_zero += 1
+                    if not (fin and is_zero):
+                        failures.append({"name": name, "finite": fin, "is_zero": is_zero})
+            else:
+                if name not in old_t:
+                    failures.append({"name": name, "error": "missing_prev_tensor"})
+                    continue
+                res = _compare_tensor(old_t[name], new_t[name], chunk_bytes)
+                checked_preserved += 1
+                if res.get("error") or not res["finite"] or res["changed"]:
+                    failures.append({"name": name, **res})
+    return {
+        "check": "moe-append-base-parity",
+        "prev": str(prev), "grown": str(grown),
+        "prev_num_experts": old_cfg.num_experts, "grown_num_experts": new_cfg.num_experts,
+        "config_differences": config_differences,
+        "preserved_tensors_checked": checked_preserved,
+        "routers_checked": checked_router,
+        "new_down_proj_zero_checked": checked_new_zero,
+        "failures": failures,
+        "passed": not config_differences and not failures and checked_router > 0 and checked_new_zero > 0,
+    }
+
+
+def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[int],
+                          router_trained: bool = False, chunk_bytes=8 * 1024 * 1024):
+    """Streaming check that only target appended experts (and optionally routers) changed."""
+    if chunk_bytes < 8:
+        raise ValueError("Chunk byte budget must be at least eight")
+    if not expert_indices:
+        raise ValueError("Provide at least one target expert index")
+    grown, trained = Path(grown).resolve(strict=True), Path(trained).resolve(strict=True)
+    cfg, tr_cfg = _configuration(grown), _configuration(trained)
+    targets = set(expert_indices)
+    if any(i < 0 or i >= cfg.num_experts for i in targets):
+        raise ValueError(f"expert_indices {sorted(targets)} out of range [0, {cfg.num_experts})")
+    expected, _ = _schema(cfg)
+    tr_expected, _ = _schema(tr_cfg)
+    changed_by_expert = {i: 0 for i in targets}
+    routers_changed, frozen_equal, failures = 0, 0, []
+    with ExitStack() as stack:
+        left, _ = _source_tensors(grown, stack)
+        right, _ = _source_tensors(trained, stack)
+        left, _ = _logical_tensors(left, cfg)
+        right, _ = _logical_tensors(right, tr_cfg)
+        if expected != tr_expected or set(left) != set(expected) or set(right) != set(tr_expected):
+            failures.append({"error": "schema_or_key_mismatch"})
+        for name in sorted(set(expected) & left.keys() & right.keys()):
+            res = _compare_tensor(left[name], right[name], chunk_bytes)
+            if res.get("error") or not res["finite"]:
+                failures.append({"name": name, **res})
+                continue
+            if ".ffn.experts." in name:
+                idx = int(name.split(".ffn.experts.")[1].split(".", 1)[0])
+                if idx in targets:
+                    if res["changed"]:
+                        changed_by_expert[idx] += 1
+                elif res["changed"]:
+                    failures.append({"name": name, "error": "non_target_expert_changed"})
+                else:
+                    frozen_equal += 1
+            elif name.endswith(".ffn.router.weight"):
+                if router_trained:
+                    if res["changed"]:
+                        routers_changed += 1
+                elif res["changed"]:
+                    failures.append({"name": name, "error": "router_changed_unexpectedly"})
+                else:
+                    frozen_equal += 1
+            else:
+                if res["changed"]:
+                    failures.append({"name": name, "error": "frozen_core_changed"})
+                else:
+                    frozen_equal += 1
+    all_targets_moved = all(count > 0 for count in changed_by_expert.values())
+    routers_ok = (not router_trained) or routers_changed > 0
+    return {
+        "check": "moe-append-updates",
+        "grown": str(grown), "trained": str(trained),
+        "target_experts": sorted(targets),
+        "router_trained": router_trained,
+        "changed_tensors_by_expert": changed_by_expert,
+        "routers_changed": routers_changed,
+        "frozen_equal": frozen_equal,
+        "failures": failures,
+        "passed": not failures and all_targets_moved and routers_ok,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -221,13 +390,33 @@ def main(argv=None):
     updates.add_argument("--trained", required=True, type=Path)
     updates.add_argument("--out", required=True, type=Path)
     updates.add_argument("--chunk-mib", type=int, default=8)
+    app_base = commands.add_parser("append-base")
+    app_base.add_argument("--prev", required=True, type=Path)
+    app_base.add_argument("--grown", required=True, type=Path)
+    app_base.add_argument("--out", required=True, type=Path)
+    app_base.add_argument("--chunk-mib", type=int, default=8)
+    app_upd = commands.add_parser("append-updates")
+    app_upd.add_argument("--grown", required=True, type=Path)
+    app_upd.add_argument("--trained", required=True, type=Path)
+    app_upd.add_argument("--experts", required=True, help="Comma-separated target expert indices, e.g. 3,4,5")
+    app_upd.add_argument("--router-trained", action="store_true")
+    app_upd.add_argument("--out", required=True, type=Path)
+    app_upd.add_argument("--chunk-mib", type=int, default=8)
     args = parser.parse_args(argv)
     if args.out.exists():
         parser.error("Choose a fresh receipt path")
     if args.command == "parity":
         report = verify_parity(args.dense, args.grown, device=args.device, dtype=args.dtype, atol=args.atol, rtol=args.rtol)
-    else:
+    elif args.command == "updates":
         report = verify_updates(args.grown, args.trained, chunk_bytes=args.chunk_mib * 1024 * 1024)
+    elif args.command == "append-base":
+        report = verify_append_base(args.prev, args.grown, chunk_bytes=args.chunk_mib * 1024 * 1024)
+    else:
+        exp_indices = [int(tok.strip()) for tok in args.experts.split(",") if tok.strip()]
+        report = verify_append_updates(
+            args.grown, args.trained, expert_indices=exp_indices,
+            router_trained=args.router_trained, chunk_bytes=args.chunk_mib * 1024 * 1024,
+        )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, allow_nan=False)
