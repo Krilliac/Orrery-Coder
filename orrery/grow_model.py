@@ -6,19 +6,25 @@ smaller goalpost rolls directly into the next milestone instead of starting from
      - Increases `num_recursions` with zero-initialized FiLM/LoRA adapters on new loops so
        initial behavior stays smooth. (Duplicating trunk blocks, G-Stack style, is not
        implemented.)
-  2. FlexOlmo Expert Upcycling (`--num-experts N --top-k K`):
+  2. FlexOlmo Expert Upcycling (`--num-experts N --top-k K [--expert-intermediate-size F]`):
      - Converts a trained single-FFN core (`num_experts=1`) into a FlexOlmo MoE core
        (`num_experts=N`) by copying the trained FFN into `shared_expert` and initializing
-       routed `experts[i]` as tiny-noise / zero-down-proj branches so initial loss at
-       step 0 is IDENTICAL to the pre-growth checkpoint!
-  3. Engram Table Expansion (`--engram-buckets M`):
+       routed `experts[i]` (full-width or fine-grained narrower width `F <= shared_ff`) as
+       tiny-noise / zero-down-proj branches so initial loss at step 0 is IDENTICAL to the
+       pre-growth checkpoint!
+  3. FlexOlmo Expert Appending (`--num-experts M --append-experts`, `1 < N < M`):
+     - Appends `M - N` new zero-down-proj experts onto an existing trained MoE while
+       preserving `shared_expert`, existing `experts[0..N-1]`, and trained router rows
+       `router.weight[:N]` bit-identically (no retraining of existing experts; run
+       `--train-expert` on the new indices followed by router calibration).
+  4. Engram Table Expansion (`--engram-buckets M`):
      - Expands Host-RAM Engram capacity by a modular tiled copy. M must be an integer multiple of
        the old bucket count (then every old lookup is reproduced exactly); anything else is refused.
 
 Fail-closed: every tensor of the grown model must be a copy of a source tensor, derived from one,
 deliberately zero-initialised, or a listed new-module tensor that zero weights gate at step 0. Any
-other tensor (e.g. growing an existing MoE to more experts, changing `engram_dim`) raises instead of
-silently keeping random init. The returned dict lists each class under `accounting`.
+other tensor (e.g. growing an existing MoE without `--append-experts`, changing `engram_dim`) raises
+instead of silently keeping random init. The returned dict lists each class under `accounting`.
 """
 from __future__ import annotations
 
@@ -38,12 +44,43 @@ from orrery.modeling_orrery import OrreryForCausalLM
 from orrery.release_hygiene import copy_remote_code, scrub_release_files, write_clean_json, write_derived_card
 
 
+def _init_expert_proj_from_source(
+    dst_t: torch.Tensor,
+    src_w: torch.Tensor,
+    expert_idx: int,
+    num_experts: int,
+    noise: float,
+) -> bool:
+    """Copy full-width or contiguous fine-grained neuron slice from `src_w` into `dst_t`.
+
+    Returns False if shapes are incompatible so the caller fails closed.
+    """
+    if dst_t.shape == src_w.shape:
+        dst_t.copy_(src_w)
+    elif dst_t.ndim == 2 and src_w.ndim == 2 and dst_t.shape[1] == src_w.shape[1] and dst_t.shape[0] < src_w.shape[0]:
+        src_rows, dst_rows = src_w.shape[0], dst_t.shape[0]
+        if src_rows % dst_rows == 0:
+            n_chunks = src_rows // dst_rows
+            start = (expert_idx % n_chunks) * dst_rows
+        else:
+            span = src_rows - dst_rows
+            start = (expert_idx * span) // max(1, num_experts - 1) if num_experts > 1 else 0
+        dst_t.copy_(src_w[start : start + dst_rows])
+    else:
+        return False
+    if noise > 0:
+        dst_t.add_(torch.randn_like(dst_t) * noise)
+    return True
+
+
 def grow_orrery(
     src_dir: Path,
     dst_dir: Path,
     num_recursions: int | None = None,
     num_experts: int | None = None,
     num_experts_per_tok: int | None = None,
+    expert_intermediate_size: int | None = None,
+    append_experts: bool = False,
     enable_engram: bool = False,
     engram_num_buckets: int | None = None,
     engram_dim: int | None = None,
@@ -53,9 +90,14 @@ def grow_orrery(
 ) -> dict:
     """Grow a trained Orrery checkpoint without discarding learned weights.
 
-    Supports function-preserving (identical step-0 logits):
-      - FlexOlmo expert upcycling (`num_experts=1 -> N` with zero-init `down_proj`).
-      - Host-RAM Engram attachment (`use_engram=False -> True` with zero-init `val_proj`).
+    Supports:
+      - Function-preserving FlexOlmo expert upcycling (`num_experts=1 -> N` with zero-init
+        `down_proj`, full-width or fine-grained narrower `expert_intermediate_size <= dense FF`,
+        preserving the dense FFN verbatim in `shared_expert` -> identical step-0 logits).
+      - Opt-in FlexOlmo expert appending (`append_experts=True`, `1 < N -> M`, preserving
+        `shared_expert`, existing `experts[0..N-1]`, and `router.weight[:N]` bit-identically,
+        with zero-init `down_proj` on new experts `N..M-1`).
+      - Function-preserving Host-RAM Engram attachment (`use_engram=False -> True` with zero-init `val_proj`).
       - Engram bucket expansion (modular tiled copy, integer multiples only) and
         recursion-adapter expansion.
 
@@ -72,6 +114,42 @@ def grow_orrery(
     old_cfg = src.config
     new_cfg_dict = old_cfg.to_dict()
 
+    if append_experts:
+        if old_cfg.num_experts <= 1:
+            raise ValueError(
+                "append_experts=True requires an existing MoE source checkpoint (num_experts > 1); "
+                "omit append_experts when upcycling a dense (num_experts=1) checkpoint."
+            )
+        if num_experts is None or num_experts <= old_cfg.num_experts:
+            raise ValueError(
+                f"append_experts=True requires num_experts > source num_experts ({old_cfg.num_experts}), "
+                f"got {num_experts}."
+            )
+        if expert_intermediate_size is not None and expert_intermediate_size != old_cfg.intermediate_size:
+            raise ValueError(
+                f"Cannot change expert intermediate_size while appending experts "
+                f"({old_cfg.intermediate_size} -> {expert_intermediate_size})."
+            )
+
+    if expert_intermediate_size is not None:
+        if expert_intermediate_size <= 0:
+            raise ValueError(f"expert_intermediate_size must be positive, got {expert_intermediate_size}.")
+        if old_cfg.num_experts == 1:
+            if num_experts is None or num_experts <= 1:
+                raise ValueError(
+                    "expert_intermediate_size requires growing a dense model to num_experts > 1."
+                )
+            if expert_intermediate_size > old_cfg.intermediate_size:
+                raise ValueError(
+                    f"expert_intermediate_size ({expert_intermediate_size}) cannot exceed source dense "
+                    f"intermediate_size ({old_cfg.intermediate_size})."
+                )
+        elif expert_intermediate_size != old_cfg.intermediate_size:
+            raise ValueError(
+                f"Cannot change expert intermediate_size of an existing MoE checkpoint "
+                f"({old_cfg.intermediate_size} -> {expert_intermediate_size})."
+            )
+
     if num_recursions is not None:
         new_cfg_dict["num_recursions"] = num_recursions
         new_cfg_dict["max_recursions"] = max(old_cfg.max_recursions, num_recursions)
@@ -81,8 +159,11 @@ def grow_orrery(
         new_cfg_dict["num_experts"] = num_experts
         if num_experts_per_tok is not None:
             new_cfg_dict["num_experts_per_tok"] = num_experts_per_tok
-        elif num_experts > 1:
+        elif old_cfg.num_experts == 1 and num_experts > 1:
             new_cfg_dict["num_experts_per_tok"] = min(2, num_experts)
+    if expert_intermediate_size is not None and old_cfg.num_experts == 1 and (num_experts or 1) > 1:
+        new_cfg_dict["shared_expert_intermediate_size"] = old_cfg.intermediate_size
+        new_cfg_dict["intermediate_size"] = expert_intermediate_size
     if enable_engram:
         new_cfg_dict["use_engram"] = True
     if engram_num_buckets is not None:
@@ -130,6 +211,9 @@ def grow_orrery(
     src_sd = src.state_dict()
     dst_sd = dst.state_dict()
     upcycling_experts = old_cfg.num_experts == 1 and new_cfg.num_experts > 1
+    appending_experts = (
+        append_experts and old_cfg.num_experts > 1 and new_cfg.num_experts > old_cfg.num_experts
+    )
     attaching_engram = (not old_cfg.use_engram) and new_cfg.use_engram
     adding_loop_cond = src.model.loop_cond is None and dst.model.loop_cond is not None
 
@@ -166,26 +250,69 @@ def grow_orrery(
                         upcycled.append(name)
                         continue
                 if ".ffn.experts." in name:
-                    # Copy gate/up from base FFN with tiny symmetry-breaking noise,
-                    # and zero-init down_proj so step-0 forward output is IDENTICAL!
+                    # Copy full or fine-grained neuron slice of gate/up from base FFN with tiny
+                    # symmetry-breaking noise, and zero-init down_proj so step-0 logits are IDENTICAL!
                     parts = name.split(".ffn.experts.")
-                    suffix = parts[1].split(".", 1)[1]  # e.g. gate_proj.weight
+                    exp_idx_str, suffix = parts[1].split(".", 1)  # e.g. "0", "gate_proj.weight"
+                    exp_idx = int(exp_idx_str)
                     old_name = f"{parts[0]}.ffn.ffn.{suffix}"
-                    if old_name in src_sd and src_sd[old_name].shape == dst_t.shape:
+                    if old_name in src_sd:
+                        src_w = src_sd[old_name]
                         if suffix.startswith("down_proj"):
-                            dst_t.zero_()
-                            zero_init.append(name)
-                        else:
-                            dst_t.copy_(src_sd[old_name])
-                            if expert_init_noise > 0:
-                                dst_t.add_(torch.randn_like(dst_t) * expert_init_noise)
+                            if dst_t.ndim == 2 and src_w.ndim == 2 and dst_t.shape[0] == src_w.shape[0] and dst_t.shape[1] <= src_w.shape[1]:
+                                dst_t.zero_()
+                                zero_init.append(name)
+                                used_src.add(old_name)
+                                continue
+                        elif _init_expert_proj_from_source(
+                            dst_t, src_w, exp_idx, new_cfg.num_experts, expert_init_noise
+                        ):
                             upcycled.append(name)
-                        used_src.add(old_name)
-                        continue
+                            used_src.add(old_name)
+                            continue
                 if name.endswith(".ffn.router.weight") and name not in src_sd:
                     # Random router: at step 0 it only weights experts whose down_proj is zero
                     fresh_init.append(name)
                     continue
+
+            # 2b. Opt-in FlexOlmo expert appending (1 < N -> M, preserving experts[0..N-1] and router[:N])
+            if appending_experts:
+                if ".ffn.experts." in name:
+                    parts = name.split(".ffn.experts.")
+                    exp_idx_str, suffix = parts[1].split(".", 1)
+                    exp_idx = int(exp_idx_str)
+                    if exp_idx >= old_cfg.num_experts:
+                        template_name = f"{parts[0]}.ffn.shared_expert.{suffix}"
+                        if template_name in src_sd:
+                            src_w = src_sd[template_name]
+                            if suffix.startswith("down_proj"):
+                                if dst_t.ndim == 2 and src_w.ndim == 2 and dst_t.shape[0] == src_w.shape[0] and dst_t.shape[1] <= src_w.shape[1]:
+                                    dst_t.zero_()
+                                    zero_init.append(name)
+                                    used_src.add(template_name)
+                                    continue
+                            elif _init_expert_proj_from_source(
+                                dst_t, src_w, exp_idx, new_cfg.num_experts, expert_init_noise
+                            ):
+                                upcycled.append(name)
+                                used_src.add(template_name)
+                                continue
+                if name.endswith(".ffn.router.weight") and name in src_sd:
+                    src_r = src_sd[name]
+                    if (
+                        src_r.ndim == 2
+                        and dst_t.ndim == 2
+                        and src_r.shape[0] == old_cfg.num_experts
+                        and dst_t.shape[0] == new_cfg.num_experts
+                        and src_r.shape[1] == dst_t.shape[1]
+                    ):
+                        dst_t[: old_cfg.num_experts].copy_(src_r)
+                        dst_t[old_cfg.num_experts :].zero_()
+                        if expert_init_noise > 0:
+                            dst_t[old_cfg.num_experts :].normal_(mean=0.0, std=expert_init_noise)
+                        used_src.add(name)
+                        upcycled.append(name)
+                        continue
 
             # 3. Function-preserving Engram attachment from use_engram=False -> True
             if attaching_engram and name.startswith("model.engram."):
@@ -277,6 +404,9 @@ def grow_orrery(
         "dst_params": dst.parameter_summary(),
         "transferred_tensors": transferred,
         "upcycled_expert_tensors": upcycled_experts,
+        "appended_expert_indices": list(range(old_cfg.num_experts, new_cfg.num_experts)) if appending_experts else [],
+        "expert_intermediate_size": int(new_cfg.intermediate_size),
+        "shared_expert_intermediate_size": int(new_cfg.shared_expert_intermediate_size),
         "attached_engram": attached_engram,
         "zero_init_tensors": sorted(zero_init),
         "accounting": {
@@ -295,6 +425,17 @@ def main():
     parser.add_argument("--num-recursions", type=int, default=None)
     parser.add_argument("--num-experts", type=int, default=None)
     parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument(
+        "--expert-intermediate-size",
+        type=int,
+        default=None,
+        help="Routed expert FFN intermediate size when upcycling dense -> MoE (preserves dense width in shared_expert)",
+    )
+    parser.add_argument(
+        "--append-experts",
+        action="store_true",
+        help="Append new zero-down-proj experts onto an existing MoE (N -> M, M > N) without altering experts[0..N-1]",
+    )
     parser.add_argument("--enable-engram", action="store_true", help="Losslessly attach Host-RAM Engram (val_proj=0)")
     parser.add_argument("--engram-buckets", type=int, default=None)
     parser.add_argument("--engram-dim", type=int, default=None)
@@ -308,6 +449,8 @@ def main():
         num_recursions=args.num_recursions,
         num_experts=args.num_experts,
         num_experts_per_tok=args.top_k,
+        expert_intermediate_size=args.expert_intermediate_size,
+        append_experts=args.append_experts,
         enable_engram=args.enable_engram,
         engram_num_buckets=args.engram_buckets,
         engram_dim=args.engram_dim,
