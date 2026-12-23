@@ -136,4 +136,4 @@ python -m orrery.export_gguf --ckpt moe_6x1_final --out moe_6x1_f16.gguf --outty
   - **Stage 3F `Q4_K_M` silent-failure validation:** Explicitly probe Hermes metadata/line-prefix confusion and dropped required args while reporting success.
 
 
-*(Cloud-only alternative for future reference: **Option B — Dense 1B → Dense 3.0B** via `orrery/grow_dense_core.py` extended for `attn_value_residual=True`, `15B` 4K + `1.5B` 8K + Stage 3 on 96 GB cloud hardware.)*
+*(Cloud-only alternative for future reference: **Option B — Dense 1B → Dense 3.0B** via `orrery/grow_dense_core.py`, which now supports `attn_value_residual=True` / `mixer.value_lam` widening and identity-depth insertion; `15B` 4K + `1.5B` 8K + Stage 3 on 96 GB cloud hardware. Multi-GPU FSDP2/ZeRO-3 remains intentionally unimplemented until tested on a multi-GPU cluster; `16x1` `12.04B` BF16 fits on a single `80–96 GB` GPU with existing single-GPU/DDP paths.)*
