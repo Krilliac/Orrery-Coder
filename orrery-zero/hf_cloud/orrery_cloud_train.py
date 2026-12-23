@@ -785,7 +785,7 @@ WORKER_DEPENDENCIES: tuple[str, ...] = (
     'triton==3.8.0; sys_platform == "linux"',
     "torchao==0.18.0",
     "flash-linear-attention==0.6.0",
-    "transformers==5.24.1",
+    "transformers==5.25.0",
     "safetensors==0.8.0",
     "tokenizers==0.23.3",
     "huggingface_hub==2.5.0",

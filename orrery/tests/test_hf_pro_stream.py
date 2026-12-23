@@ -740,7 +740,7 @@ def test_space_zerogpu_frontmatter_and_requirements():
         if line.strip() and not line.strip().startswith("#")
     ]
     req_joined = "\n".join(reqs)
-    for pkg in ("transformers>=5.24", "torch", "gradio", "spaces", "safetensors"):
+    for pkg in ("transformers>=5.25.0", "torch>=2.13.0", "gradio", "spaces", "safetensors"):
         assert pkg in req_joined
 
 
@@ -1913,7 +1913,7 @@ def test_t4_t6_t7_t8_b6_fp8_calibration_pins_and_smoke(tmp_path, monkeypatch):
 
     # T7: Verify exact pinned versions in requirements.txt & WORKER_DEPENDENCIES
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    for pin in ("torch==2.14.1", "torchao==0.18.0", "flash-linear-attention==0.6.0", "transformers==5.24.1"):
+    for pin in ("torch==2.14.1", "torchao==0.18.0", "flash-linear-attention==0.6.0", "transformers==5.25.0"):
         assert pin in req_text
         assert pin in ct.WORKER_DEPENDENCIES
         assert pin in burst.WORKER_DEPENDENCIES
