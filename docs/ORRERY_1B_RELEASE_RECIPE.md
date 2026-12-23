@@ -8,18 +8,17 @@ Every stage assumes strict **24-suite canonical 13-gram decontamination (`blocke
 
 ## 0. Standing Pre-Stage Preflight Audit (Mandatory Before Every Transition)
 
-Before launching any stage (locally or on cloud GPUs), run `orrery-zero/hf_cloud/stage_preflight_audit.py` on CPU (`CUDA_VISIBLE_DEVICES=-1`):
-1. **CLI Parser Verification:** Dry-parse the exact cloud runner flags against the real `orrery.train_lm`, `orrery.posttrain_preferences`, and `train_mtp_head_posthoc` argparsers.
-2. **Real Loader & Tokenizer Dry-Run:** Load `>=20` real batches via `MixedFamilyLoader` / `PinnedShardLoader` at the exact target `seq_len` (`8192` / `4096` / `2048`), checking `verify_manifest`, sidecar alignment (`lossmask`, `ast`), and tokenizer SHA-256 identity.
-3. **Document-Length & Epoch-Cap Check:** Confirm long-context stages supply `>=45%` genuine `>=4K` documents (under `--intra-doc-mask`, short packed docs do not exercise long RoPE distances), cumulative pretraining family views stay `<4.0x`, and repeated offline SFT teacher slices stay `<=2.2x`.
-4. **DPO Marker & Disjointness Check:** Run `read_preferences(..., allow_agent_markers=True)` + `check_prompt_disjoint` against the full train/val JSONLs using case-insensitive whitespace-normalized prompt keys (`" ".join(s.lower().split())`), verifying `too_long == 0` and zero overlaps before GPU allocation.
+Before launching any stage (locally or on cloud GPUs), run the automated auditor `orrery-zero/hf_cloud/stage_preflight_audit.py` on CPU (`CUDA_VISIBLE_DEVICES=-1`) plus the data-prep loader checks:
+1. **Automated CLI Parser & Validator Check (`stage_preflight_audit.py`):** Dry-parses AND validates the exact Stage 2.5 / 3A / 3B / 3D cloud runner flags against the real `orrery.train_lm` (`build_arg_parser` + `_validate_run_args` + `_refuse_overrides_with_resume`), `orrery.posttrain_preferences.build_parser`, and `train_mtp_head_posthoc.parse_args`.
+2. **Automated Mix, Tarball, Shard & DPO Checks (`stage_preflight_audit.py`):** Validates family JSON schema/weights (`sum == 1.0`, unique names, finite positive weights), enforces the `<=2.2x` megapack epoch cap, verifies the code tarball (member safety + required modules including `orrery/export_training_core.py`), verifies MTP uint16 shard alignment/length, and runs `read_preferences(..., allow_agent_markers=True)` + case-insensitive `check_prompt_disjoint` (`" ".join(s.lower().split())`) with `too_long == 0`.
+3. **Data-Prep Loader & Doc-Length Smoke (run whenever building/updating shards):** Load `>=20` real batches via `MixedFamilyLoader` / `PinnedShardLoader` at the exact target `seq_len` (`8192` / `4096` / `2048`), checking `verify_manifest(use_cache=False)`, sidecar alignment (`lossmask`, `ast`), tokenizer SHA-256 identity, `>=45%` genuine `>=4K` doc share for long-context stages (under `--intra-doc-mask`, short packed docs do not exercise long RoPE distances), and `<4.0x` cumulative pretraining family views.
 
 ---
 
 ## 1. Stage 2 — 4K Continued Pretraining & Pure-BF16 Decay (`6.30B` Tokens)
 
 - **Fork point:** `avg3-predecay` (uniform soup of final 3 pre-decay Stage 1 checkpoints; beats every individual checkpoint on 25/25 Anchor languages and 4/4 Gold-Span suites).
-- **Context & RoPE:** `seq_len=4096`, `--rope-theta 50000`, `--intra-doc-mask --intra-doc-backend flex`, `--doc-shuffle`, `--reinit-control-rows` (one-time on fresh Stage 1 -> Stage 2 fork only; NEVER pass on resume or later stages).
+- **Context & RoPE:** `seq_len=4096`, `--rope-theta 50000`, `--intra-doc-backend flex` (`intra_doc_mask=True` is set on the base model config and inherited automatically on `--resume`; NEVER pass `--intra-doc-mask` alongside `--resume`), `--doc-shuffle`, `--reinit-control-rows` (one-time on fresh Stage 1 -> Stage 2 fork only; NEVER pass on resume or later stages).
 - **Schedule & Precision:**
   - `--total-tokens 6300000000`, `--schedule wsd --warmup 100 --decay-frac 0.20 --fp8-decay-to-bf16-frac 0.20` (switches cleanly from OCP MXFP8 to pure BF16 at `5.04B` tokens).
   - Optimizer: `--optimizer muon --normuon --normuon-beta2 0.95 --muon-lr 6e-4 --adam-lr 3e-4 --weight-decay 0.05 --grad-clip 1.0 --mu-centering`.
@@ -30,13 +29,13 @@ Before launching any stage (locally or on cloud GPUs), run `orrery-zero/hf_cloud
 - **Stage 2 Gate & Checkpoint Souping:**
   - Export final + trailing checkpoints via `orrery/export_training_core.py`.
   - Compare `final` vs `uniform` vs `wsm-1sqrt` vs `wsm-sqrt` (`orrery/average_checkpoints.py`) using `orrery/eval_val_by_lang.py --max-doc-tokens 2048 --rank-by capped_clean --verify-trainer` + special-token norm audit `[0..25]`.
-  - **Hard Archive Invariant:** Permanently archive `stage2-winner` BF16 weights (`~1.9 GB` safetensors).
+  - **Hard Archive Invariant:** Permanently archive `stage2-winner` pre-SFT base (`~3.88 GB` FP32 safetensors from `export_training_core.py`).
 
 ---
 
 ## 2. Stage 2.5 — 8K Long-Context Extension (`1.50B` Tokens, `rope_theta=150,000`)
 
-- **Runner:** `orrery-zero/hf_cloud/run_stage25_8k.py` (96 GB Blackwell class GPU: `seq_len=8192`, `batch_size=4`, `grad_accum=8` = `262,144 tok/step`, no grad-checkpoint, FP32 optimizer states, MXFP8 + `25%` pure-BF16 decay tail, `--muon-lr 3e-4 --adam-lr 1.5e-4`, built-in 12-step `--ocp-fp8-skip-narrow-kv` throughput A/B probe).
+- **Runner:** `orrery-zero/hf_cloud/run_stage25_8k.py` (96 GB Blackwell class GPU: `seq_len=8192`, `batch_size=4`, `grad_accum=8` = `262,144 tok/step`, no grad-checkpoint, FP32 optimizer states, `--fused-projections` + MXFP8 + `25%` pure-BF16 decay tail, `--muon-lr 3e-4 --adam-lr 1.5e-4`, periodic bucket checkpoint mirroring + atomic winner publish).
 - **Textbook 50/50 Long-Context Mix (`~50.6%` genuine `>=4K` RoPE attention, all families `<3.5x` cumulative views):**
   - `long_code_8k_v1` (**`0.42`**, `680M` 100% unseen `4K–32K` docs extracted from unused `fresh_code` + `pretrain_v4_fim` shards: `47.6% >=8K`, `18.0% 6K–8K`, `34.4% 4K–6K`; `<1.0x` epoch; `fim_rate=0.0` for unbroken 8K left-to-right context)
   - `fresh_code` (`0.18`, unseen shards, random FIM `0.5` — protects `<=2K` short context)
@@ -45,14 +44,14 @@ Before launching any stage (locally or on cloud GPUs), run `orrery-zero/hf_cloud
   - `tool_chat_test` (`0.08`, `lossmask`)
   - `repo_4k_fim` (`0.05`, `lossmask`, `3.21x` cumulative `<4.0x`)
   - `math_prose_anneal` (`0.04`, `lossmask`, `3.42x` cumulative `<4.0x`)
-- **Gate & Hard Archive Invariant:** Verify 4K + 8K needle-in-a-haystack + short-context (`<=2K`) non-regression. **Permanently archive `stage25-8k-winner` BF16 pre-SFT base** — required as the clean fork point for post-release Option A `3.05B` FlexOlmo MoE expansion.
+- **Gate & Hard Archive Invariant:** Verify 4K + 8K needle-in-a-haystack + short-context (`<=2K`) non-regression. **Permanently archive `stage25-8k-winner` pre-SFT base (`~3.88 GB` FP32 safetensors)** — required as the clean fork point for post-release Option A `3.05B` FlexOlmo MoE expansion.
 
 ---
 
 ## 3. Stage 3A — Pure-BF16 Coding & Agentic SFT (`250M` Tokens)
 
 - **Runner:** `orrery-zero/hf_cloud/run_stage3a_sft.py` (pure BF16 with `--sr-bf16-weights --sr-bf16-include-embeddings`, NO FP8; `seq_len=4096`, `batch_size=8`, `grad_accum=4` = `131,072 tok/step`; `--optim-state-dtype fp32`, `--muon-lr 1.5e-4 --adam-lr 6e-5`, `--weight-decay 0.02`, `--schedule wsd --warmup 60 --decay-frac 0.80`).
-- **7-Family Coding-First SFT Mix (15% anti-forgetting replay + `<=2.2x` offline teacher cap):**
+- **7-Family Coding-First SFT Mix (15% anti-forgetting replay; `<=2.2x` megapack cap, `<=2.4x` overall small-slice cap):**
   - `opencode_instruct` (`0.380`, `lossmask`)
   - `tool_chat_test` (`0.265`, JSON-fixed Hermes, `lossmask`)
   - `openmath_clean` (`0.100`, `lossmask`)

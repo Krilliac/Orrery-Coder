@@ -1,8 +1,10 @@
 """Unit tests for portable HF cloud Stage 2.5 / 3A / 3B / 3D runners and pre-stage preflight auditor."""
 from __future__ import annotations
 
+import io
 import json
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -17,27 +19,200 @@ import run_stage25_8k
 import run_stage3a_sft
 import run_stage3b_and_3d
 import stage_preflight_audit
+import stage_runner_common
 
 
-def test_stage25_and_stage3a_runner_arg_invariants() -> None:
-    s25 = run_stage25_8k.build_stage25_train_args(Path("/tmp/s25"), skip_narrow_kv=True)
+def _make_tarball(path: Path, entries: dict[str, bytes], *, extra_infos: list[tarfile.TarInfo] | None = None) -> Path:
+    with tarfile.open(path, "w:gz") as tf:
+        for name, data in entries.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        for info in extra_infos or []:
+            tf.addfile(info)
+    return path
+
+
+def test_stage_runner_arg_invariants(tmp_path: Path) -> None:
+    s25 = run_stage25_8k.build_stage25_train_args(tmp_path / "s25", resume_state="latest")
     assert "--rope-theta" in s25 and s25[s25.index("--rope-theta") + 1] == "150000"
     assert "--seq-len" in s25 and s25[s25.index("--seq-len") + 1] == "8192"
-    assert "--ocp-fp8-skip-narrow-kv" in s25
+    assert "--intra-doc-mask" not in s25  # inherited from --resume checkpoint config
+    assert "--intra-doc-backend" in s25 and s25[s25.index("--intra-doc-backend") + 1] == "flex"
+    assert "--fused-projections" in s25
+    assert "--ocp-fp8-skip-narrow-kv" not in s25
     assert "--reinit-control-rows" not in s25
+    assert "--resume-state" in s25 and s25[s25.index("--resume-state") + 1] == "latest"
 
-    s3a = run_stage3a_sft.build_stage3a_train_args(Path("/tmp/s3a"))
+    s3a = run_stage3a_sft.build_stage3a_train_args(tmp_path / "s3a")
     assert "--ocp-fp8-linear" not in s3a  # Stage 3A SFT must run pure BF16
     assert "--sr-bf16-weights" in s3a
+    assert "--intra-doc-mask" not in s3a
+    assert "--intra-doc-backend" in s3a and s3a[s3a.index("--intra-doc-backend") + 1] == "flex"
     assert "--reinit-control-rows" not in s3a
 
+    s3b = run_stage3b_and_3d.build_stage3b_dpo_args(
+        model=tmp_path / "m", train=tmp_path / "tr.jsonl", validation=tmp_path / "va.jsonl", out=tmp_path / "dpo"
+    )
+    assert "--allow-agent-markers" in s3b
+    assert "--lr-schedule" in s3b and s3b[s3b.index("--lr-schedule") + 1] == "cosine"
 
-def test_runner_parsers_match_real_cli_contracts() -> None:
+    s3d = run_stage3b_and_3d.build_stage3d_mtp_args(
+        trunk_checkpoint=tmp_path / "best", out=tmp_path / "mtp", shard=tmp_path / "mtp.bin"
+    )
+    assert "--self-distill-alpha" in s3d and s3d[s3d.index("--self-distill-alpha") + 1] == "0.5"
+
+
+def test_runner_parsers_match_real_cli_contracts(tmp_path: Path) -> None:
     res = stage_preflight_audit.audit_runner_parsers()
-    assert res == {"dpo_parser_ok": True, "mtp_parser_ok": True}
+    assert res == {
+        "stage25_parser_ok": True,
+        "stage25_resume_parser_ok": True,
+        "stage3a_parser_ok": True,
+        "stage3a_resume_parser_ok": True,
+        "dpo_parser_ok": True,
+        "mtp_parser_ok": True,
+    }
+
+    # Negative check: prove train_lm._validate_run_args genuinely rejects --resume + --intra-doc-mask.
+    from orrery import train_lm
+
+    fam = tmp_path / "fam.json"
+    fam.write_text(json.dumps([{"name": "code", "manifest": str(tmp_path / "m.json"), "weight": 1.0}]), encoding="utf-8")
+    bad_argv = run_stage25_8k.build_stage25_train_args(
+        tmp_path / "out", stage2_winner=tmp_path / "m", families_json=fam, tok_dir=tmp_path / "tok"
+    ) + ["--intra-doc-mask"]
+    ns = train_lm.build_arg_parser().parse_args(bad_argv)
+    with pytest.raises(ValueError, match="intra-doc-mask"):
+        train_lm._validate_run_args(ns)
 
 
-def test_preflight_family_epoch_cap_fails_closed(tmp_path: Path) -> None:
+def test_bucket_checkpoint_roundtrip_and_path_injection_blocked(tmp_path: Path) -> None:
+    from orrery.checkpointing import resolve_resume_target
+
+    local_run = tmp_path / "local_run"
+    bucket_run = tmp_path / "bucket_run"
+    rel = "runs/20261223T190000-abcd/state.step000000500.pt"
+    ckpt = local_run / rel
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    ckpt.write_bytes(b"fake-checkpoint-payload")
+    (ckpt.parent / "metrics.jsonl").write_text('{"step": 500}\n', encoding="utf-8")
+    (local_run / "latest.json").write_text(
+        json.dumps({"run_id": "20261223T190000-abcd", "step": 500, "path": rel}),
+        encoding="utf-8",
+    )
+
+    meta, final_pt = stage_runner_common.backup_latest_checkpoint(local_run, bucket_run)
+    assert meta["step"] == 500
+    assert final_pt == ckpt.resolve()
+    assert (bucket_run / rel).is_file()
+    assert (bucket_run / "latest.json").is_file()
+    assert (bucket_run / "metrics.jsonl").is_file()
+
+    # Restore into a fresh local directory and confirm real CheckpointRotator resolver finds it.
+    restored_local = tmp_path / "restored_local"
+    restored_local.mkdir()
+    assert stage_runner_common.restore_latest_checkpoint(bucket_run, restored_local) == "latest"
+    resolved = resolve_resume_target("latest", restored_local / "training_state.pt")
+    assert resolved.resolve() == (restored_local / rel).resolve()
+
+    # CheckpointSyncThread mirrors a new step once and deduplicates repeat ticks.
+    sync_bucket = tmp_path / "sync_bucket"
+    sync_bucket.mkdir()
+    syncer = stage_runner_common.CheckpointSyncThread(local_run, sync_bucket, interval_s=60.0)
+    assert syncer.sync_once() is True
+    assert syncer.sync_once() is False
+    assert (sync_bucket / rel).is_file()
+
+    # path=null must return None gracefully (no TypeError).
+    null_bucket = tmp_path / "null_bucket"
+    null_bucket.mkdir()
+    (null_bucket / "latest.json").write_text(json.dumps({"step": 10, "path": None}), encoding="utf-8")
+    assert stage_runner_common.restore_latest_checkpoint(null_bucket, tmp_path / "fresh") is None
+
+    # Path traversal / injection payloads must raise ValueError.
+    for evil in ("../escape.pt", "/etc/passwd", "runs/../../evil.pt", r"runs\..\evil.pt", "Z:/evil.pt", ""):
+        evil_bucket = tmp_path / f"evil_{abs(hash(evil))}"
+        evil_bucket.mkdir(exist_ok=True)
+        (evil_bucket / "latest.json").write_text(json.dumps({"step": 1, "path": evil}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            stage_runner_common.restore_latest_checkpoint(evil_bucket, tmp_path / "fresh2")
+
+
+def test_safe_extract_and_audit_code_tar(tmp_path: Path) -> None:
+    required_files = {
+        "orrery/train_lm.py": b"# train_lm\n",
+        "orrery/export_training_core.py": b"# export_training_core\n",
+        "orrery/posttrain_preferences.py": b"# --allow-agent-markers --lr-schedule\n",
+        "orrery/posttrain_code.py": b"# posttrain_code\n",
+        "orrery/stage3c_red_green_miner.py": b"# miner\n",
+        "orrery/eval_stage3f_pentest.py": b"# pentest\n",
+        "orrery/average_checkpoints.py": b"# avg\n",
+        "orrery/eval_val_by_lang.py": b"# eval\n",
+        "orrery/export_gguf.py": b"# gguf\n",
+        "orrery-zero/ladder/train_mtp_head_posthoc.py": b"# mtp\n",
+    }
+    good_tar = _make_tarball(tmp_path / "good.tar.gz", {f"./{k}": v for k, v in required_files.items()})
+    res = stage_preflight_audit.audit_code_tar(good_tar)
+    assert res["entries"] == len(required_files)
+    extracted = stage_runner_common.safe_extract_code_tar(good_tar, tmp_path / "out_code")
+    assert (extracted / "orrery" / "export_training_core.py").is_file()
+
+    # Missing export_training_core.py must fail closed.
+    incomplete = dict(required_files)
+    incomplete.pop("orrery/export_training_core.py")
+    missing_tar = _make_tarball(tmp_path / "missing.tar.gz", incomplete)
+    with pytest.raises(ValueError, match="export_training_core.py"):
+        stage_preflight_audit.audit_code_tar(missing_tar)
+
+    # Path traversal and symlink tar entries must fail closed.
+    evil_tar = _make_tarball(tmp_path / "evil.tar.gz", {"../escape.py": b"bad"})
+    with pytest.raises(ValueError, match="Unsafe"):
+        stage_runner_common.safe_extract_code_tar(evil_tar, tmp_path / "out_evil")
+
+    sym = tarfile.TarInfo(name="orrery/link.py")
+    sym.type = tarfile.SYMTYPE
+    sym.linkname = "/etc/passwd"
+    sym_tar = _make_tarball(tmp_path / "sym.tar.gz", required_files, extra_infos=[sym])
+    with pytest.raises(ValueError, match="non-regular"):
+        stage_preflight_audit.audit_code_tar(sym_tar)
+
+
+def test_publish_dir_atomic_and_env_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bucket = tmp_path / "bucket"
+    bucket.mkdir()
+    src1 = tmp_path / "src1"
+    src1.mkdir()
+    (src1 / "model.txt").write_text("v1", encoding="utf-8")
+    dst = bucket / "stage25-8k-winner"
+    stage_runner_common.publish_dir_atomic(src1, dst, bucket_root=bucket)
+    assert (dst / "model.txt").read_text(encoding="utf-8") == "v1"
+
+    src2 = tmp_path / "src2"
+    src2.mkdir()
+    (src2 / "model.txt").write_text("v2", encoding="utf-8")
+    stage_runner_common.publish_dir_atomic(src2, dst, bucket_root=bucket)
+    assert (dst / "model.txt").read_text(encoding="utf-8") == "v2"
+
+    # Publishing outside bucket_root must be refused.
+    with pytest.raises(ValueError, match="outside bucket root"):
+        stage_runner_common.publish_dir_atomic(src2, tmp_path / "escape", bucket_root=bucket)
+
+    # Empty env vars and escaping bucket overrides must fail closed.
+    monkeypatch.setenv("ORRERY_TEST_PATH", "")
+    with pytest.raises(ValueError, match="must not be empty"):
+        stage_runner_common.resolve_env_path("ORRERY_TEST_PATH", bucket / "ok")
+
+    monkeypatch.setenv("ORRERY_TEST_PATH", str(tmp_path / "outside"))
+    with pytest.raises(ValueError, match="strictly inside"):
+        stage_runner_common.resolve_env_path("ORRERY_TEST_PATH", bucket / "ok", must_be_under=bucket)
+
+    monkeypatch.setenv("ORRERY_TEST_FLOAT", "nan")
+    with pytest.raises(ValueError, match="finite float"):
+        stage_runner_common.resolve_positive_float_env("ORRERY_TEST_FLOAT", "0.1")
+
+
+def test_preflight_family_and_cli_fail_closed(tmp_path: Path) -> None:
     good = tmp_path / "good.json"
     good.write_text(
         json.dumps([
@@ -58,16 +233,30 @@ def test_preflight_family_epoch_cap_fails_closed(tmp_path: Path) -> None:
             good, max_epoch_checks={"stage3_teacher_megapack_v1": (250_000_000, 5_000_000, 2.2)}
         )
 
-    bad_sum = tmp_path / "bad_sum.json"
-    bad_sum.write_text(json.dumps([{"name": "only", "manifest": "/m", "weight": 0.5}]), encoding="utf-8")
-    with pytest.raises(ValueError, match="sum to"):
-        stage_preflight_audit.audit_family_json(bad_sum)
+    # NaN, negative weights summing to 1.0, duplicate names, and missing manifests must fail closed.
+    for label, payload in (
+        ("bad_sum", [{"name": "only", "manifest": "/m", "weight": 0.5}]),
+        ("neg_weight", [{"name": "a", "manifest": "/m1", "weight": 1.5}, {"name": "b", "manifest": "/m2", "weight": -0.5}]),
+        ("dup_name", [{"name": "a", "manifest": "/m1", "weight": 0.5}, {"name": "a", "manifest": "/m2", "weight": 0.5}]),
+        ("no_manifest", [{"name": "a", "weight": 1.0}]),
+    ):
+        p = tmp_path / f"{label}.json"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError):
+            stage_preflight_audit.audit_family_json(p)
 
+    nan_p = tmp_path / "nan.json"
+    nan_p.write_text('[{"name": "a", "manifest": "/m", "weight": NaN}]', encoding="utf-8")
+    with pytest.raises(ValueError, match="finite"):
+        stage_preflight_audit.audit_family_json(nan_p)
 
-def test_preflight_audit_cli_smoke(tmp_path: Path) -> None:
+    # CLI partial-arg fail-closed checks + MTP smoke.
     mtp = tmp_path / "mtp.bin"
     mtp.write_bytes(b"\x01\x00" * 16)
-    rc = stage_preflight_audit.main(["--mtp-bin", str(mtp), "--min-mtp-tokens", "16"])
-    assert rc == 0
+    assert stage_preflight_audit.main(["--mtp-bin", str(mtp), "--min-mtp-tokens", "16"]) == 0
     with pytest.raises(ValueError, match="invalid uint16"):
         stage_preflight_audit.main(["--mtp-bin", str(mtp), "--min-mtp-tokens", "32"])
+    with pytest.raises(ValueError, match="must be passed together"):
+        stage_preflight_audit.main(["--dpo-train", str(tmp_path / "tr.jsonl")])
+    with pytest.raises(ValueError, match="requires --stage3a-families"):
+        stage_preflight_audit.main(["--stage3a-megapack-tokens", "1000"])

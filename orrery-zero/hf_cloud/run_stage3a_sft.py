@@ -1,34 +1,46 @@
 """Portable HF Jobs Cloud Runner — Stage 3A Pure-BF16 SFT (250M tokens).
 
 Trains assistant-only loss-masked SFT + 15% anti-forgetting pretraining replay from
-`ORRERY_STAGE25_WINNER` using `ORRERY_STAGE3A_FAMILIES`, exporting `ORRERY_BUCKET_WINNER`.
+`ORRERY_STAGE25_WINNER` using `ORRERY_STAGE3A_FAMILIES`, mirroring rolling checkpoints to
+`ORRERY_BUCKET_RUN` (preserving `runs/<run_id>/state.step*.pt`) and atomically publishing the
+exported model (`orrery.export_training_core`, FP32 safetensors) to `ORRERY_BUCKET_WINNER`.
 """
 from __future__ import annotations
 
 import json
-import os
-import shutil
-import subprocess
 import sys
-import tarfile
+import tempfile
 import time
 from pathlib import Path
 
-BUCKET = Path(os.environ.get("ORRERY_BUCKET_ROOT", "/bucket"))
-CODE_TAR = Path(os.environ.get("ORRERY_CODE_TAR", str(BUCKET / "stage3-mega-v1" / "orrery_code_v1.tar.gz")))
-CODE_DIR = Path(os.environ.get("ORRERY_CODE_DIR", "/tmp/orrery_code"))
-STAGE25_WINNER = Path(os.environ.get("ORRERY_STAGE25_WINNER", str(BUCKET / "stage25-8k-winner")))
-FAMILIES_JSON = Path(os.environ.get("ORRERY_STAGE3A_FAMILIES", str(BUCKET / "stage3-mega-v1" / "stage3a_families_bucket.json")))
-TOK_DIR = Path(os.environ.get("ORRERY_TOK_DIR", str(BUCKET / "stage3-data-v1" / "tok32k_ml_v2")))
-LOCAL_RUN = Path(os.environ.get("ORRERY_LOCAL_RUN", "/tmp/stage3a_sft_run"))
-BUCKET_RUN = Path(os.environ.get("ORRERY_BUCKET_RUN", str(BUCKET / "stage3a-sft-run")))
-BUCKET_WINNER = Path(os.environ.get("ORRERY_BUCKET_WINNER", str(BUCKET / "stage3a-winner")))
-TOTAL_TOKENS = int(os.environ.get("ORRERY_STAGE3A_TOKENS", "250000000"))
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
 
+from stage_runner_common import (
+    CheckpointSyncThread,
+    backup_latest_checkpoint,
+    bootstrap_runtime,
+    publish_dir_atomic,
+    resolve_env_path,
+    resolve_optional_env_dir,
+    resolve_positive_float_env,
+    resolve_positive_int_env,
+    restore_latest_checkpoint,
+    run_checked,
+)
 
-def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
-    print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, env=env, check=True)
+BUCKET = resolve_env_path("ORRERY_BUCKET_ROOT", Path("/bucket"))
+CODE_TAR = resolve_env_path("ORRERY_CODE_TAR", BUCKET / "stage3-mega-v1" / "orrery_code_v1.tar.gz")
+STAGE25_WINNER = resolve_env_path("ORRERY_STAGE25_WINNER", BUCKET / "stage25-8k-winner")
+FAMILIES_JSON = resolve_env_path(
+    "ORRERY_STAGE3A_FAMILIES", BUCKET / "stage3-mega-v1" / "stage3a_families_bucket.json"
+)
+TOK_DIR = resolve_env_path("ORRERY_TOK_DIR", BUCKET / "stage3-data-v1" / "tok32k_ml_v2")
+BUCKET_RUN = resolve_env_path("ORRERY_BUCKET_RUN", BUCKET / "stage3a-sft-run", must_be_under=BUCKET)
+BUCKET_WINNER = resolve_env_path("ORRERY_BUCKET_WINNER", BUCKET / "stage3a-winner", must_be_under=BUCKET)
+TOTAL_TOKENS = resolve_positive_int_env("ORRERY_STAGE3A_TOKENS", "250000000")
+SYNC_INTERVAL_S = float(resolve_positive_float_env("ORRERY_CKPT_SYNC_SECONDS", "120"))
 
 
 def build_stage3a_train_args(
@@ -38,8 +50,14 @@ def build_stage3a_train_args(
     families_json: Path = FAMILIES_JSON,
     tok_dir: Path = TOK_DIR,
     total_tokens: int = TOTAL_TOKENS,
+    resume_state: str | None = None,
 ) -> list[str]:
-    return [
+    """Build verified `orrery.train_lm` CLI flags for Stage 3A pure-BF16 SFT.
+
+    Note: `--resume` inherits `intra_doc_mask=True` from `stage25_winner/config.json`; only
+    `--intra-doc-backend flex` is passed here.
+    """
+    args = [
         "--device", "cuda",
         "--resume", str(stage25_winner),
         "--data-families", str(families_json),
@@ -62,7 +80,6 @@ def build_stage3a_train_args(
         "--weight-decay", "0.02",
         "--grad-clip", "1.0",
         "--mu-centering",
-        "--intra-doc-mask",
         "--intra-doc-backend", "flex",
         "--doc-shuffle",
         "--attn-backend", "cudnn",
@@ -87,6 +104,9 @@ def build_stage3a_train_args(
         "--skip-samples",
         "--skip-init-eval",
     ]
+    if resume_state:
+        args.extend(["--resume-state", resume_state])
+    return args
 
 
 def main() -> None:
@@ -94,57 +114,55 @@ def main() -> None:
         if not req.exists():
             raise FileNotFoundError(f"Missing required Stage 3A input: {req}")
 
-    if CODE_DIR.exists():
-        shutil.rmtree(CODE_DIR)
-    CODE_DIR.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(CODE_TAR, "r:gz") as tf:
-        tf.extractall(CODE_DIR, filter="data")
+    with tempfile.TemporaryDirectory(prefix="orrery_stage3a_") as tmp_root_str:
+        scratch = Path(tmp_root_str)
+        code_dir = resolve_optional_env_dir("ORRERY_CODE_DIR", scratch, "code")
+        local_run = resolve_optional_env_dir("ORRERY_LOCAL_RUN", scratch, "run")
+        local_export = scratch / "export"
 
-    run([
-        sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
-        "transformers==5.25.0", "kernels>=0.19.1,<0.20", "safetensors>=0.4.5", "tokenizers>=0.21.0",
-    ])
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(CODE_DIR)
-    env["PYTHONUNBUFFERED"] = "1"
-    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        env = bootstrap_runtime(CODE_TAR, code_dir)
+        local_run.mkdir(parents=True, exist_ok=True)
+        BUCKET_RUN.mkdir(parents=True, exist_ok=True)
 
-    LOCAL_RUN.mkdir(parents=True, exist_ok=True)
-    BUCKET_RUN.mkdir(parents=True, exist_ok=True)
+        resume_state = restore_latest_checkpoint(BUCKET_RUN, local_run)
+        if resume_state is None and (local_run / "latest.json").is_file():
+            resume_state = "latest"
 
-    cmd = [sys.executable, "-u", "-m", "orrery.train_lm"] + build_stage3a_train_args(
-        LOCAL_RUN, total_tokens=TOTAL_TOKENS
-    )
-    t0 = time.time()
-    run(cmd, cwd=CODE_DIR, env=env)
-    elapsed_s = round(time.time() - t0, 1)
+        cmd = [sys.executable, "-u", "-m", "orrery.train_lm"] + build_stage3a_train_args(
+            local_run, total_tokens=TOTAL_TOKENS, resume_state=resume_state
+        )
 
-    latest_meta = json.loads((LOCAL_RUN / "latest.json").read_text(encoding="utf-8"))
-    final_pt = LOCAL_RUN / latest_meta["path"]
-    local_export = Path("/tmp/stage3a_export")
-    if local_export.exists():
-        shutil.rmtree(local_export)
-    run([
-        sys.executable, "-u", "-m", "orrery.export_training_core",
-        "--state", str(final_pt),
-        "--tokenizer", str(TOK_DIR),
-        "--out", str(local_export),
-    ], cwd=CODE_DIR, env=env)
+        syncer = CheckpointSyncThread(local_run, BUCKET_RUN, interval_s=SYNC_INTERVAL_S)
+        syncer.start()
+        t0 = time.time()
+        try:
+            run_checked(cmd, cwd=code_dir, env=env)
+        finally:
+            syncer.stop()
+        elapsed_s = round(time.time() - t0, 1)
 
-    if BUCKET_WINNER.exists():
-        shutil.rmtree(BUCKET_WINNER)
-    shutil.copytree(local_export, BUCKET_WINNER)
-    for mfile in LOCAL_RUN.rglob("metrics.jsonl"):
-        shutil.copy2(mfile, BUCKET_RUN / "metrics.jsonl")
-    receipt = {
-        "stage": "stage3a_sft",
-        "total_tokens": TOTAL_TOKENS,
-        "final_step": latest_meta.get("step"),
-        "elapsed_s": elapsed_s,
-        "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    (BUCKET_WINNER / "STAGE3A_RECEIPT.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    print("STAGE3A_SFT_COMPLETE:", json.dumps(receipt), flush=True)
+        latest_meta, final_pt = backup_latest_checkpoint(local_run, BUCKET_RUN)
+        run_checked(
+            [
+                sys.executable, "-u", "-m", "orrery.export_training_core",
+                "--state", str(final_pt),
+                "--tokenizer", str(TOK_DIR),
+                "--out", str(local_export),
+            ],
+            cwd=code_dir,
+            env=env,
+        )
+
+        receipt = {
+            "stage": "stage3a_sft",
+            "total_tokens": TOTAL_TOKENS,
+            "final_step": latest_meta.get("step"),
+            "elapsed_s": elapsed_s,
+            "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        (local_export / "STAGE3A_RECEIPT.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        publish_dir_atomic(local_export, BUCKET_WINNER, bucket_root=BUCKET)
+        print("STAGE3A_SFT_COMPLETE:", json.dumps(receipt), flush=True)
 
 
 if __name__ == "__main__":
