@@ -201,6 +201,37 @@ def audit_dpo_files(
     return {"train": tr_cnt, "val": va_cnt, "disjoint": True}
 
 
+def audit_family_doc_starts(path: Path, tokenizer_dir: Path) -> dict[str, object]:
+    """Verify every locally accessible family manifest shares one document-start token."""
+    from transformers import PreTrainedTokenizerFast
+    from orrery.document_prompts import resolve_doc_start
+
+    tok = PreTrainedTokenizerFast.from_pretrained(tokenizer_dir, local_files_only=True)
+    fams = json.loads(path.read_text(encoding="utf-8"))
+    resolved: dict[str, list[object]] = {}
+    missing: list[str] = []
+    for entry in fams:
+        name = str(entry["name"]).strip()
+        raw_manifest = Path(str(entry["manifest"]))
+        cand = raw_manifest if raw_manifest.is_absolute() else (path.parent / raw_manifest)
+        if not cand.is_file():
+            missing.append(name)
+            continue
+        manifest = json.loads(cand.read_text(encoding="utf-8"))
+        doc_id, kind = resolve_doc_start(manifest, tok)
+        resolved[name] = [doc_id, kind]
+
+    if not resolved:
+        raise ValueError(f"No readable family manifests found for doc-start audit: {path} (missing={missing})")
+    unique = {tuple(v) for v in resolved.values()}
+    if len(unique) != 1:
+        raise ValueError(f"Family manifests in {path} disagree on document_start: {resolved}")
+    only_id, only_kind = next(iter(unique))
+    if only_id is None:
+        raise ValueError(f"Family manifests in {path} resolved empty document_start id: {resolved}")
+    return {"document_start": [only_id, only_kind], "checked": resolved, "missing_local": missing}
+
+
 def audit_code_tar(tar_path: Path) -> dict[str, int]:
     required = (
         "orrery/train_lm.py",
@@ -247,6 +278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--stage25-families", type=Path, default=None)
     ap.add_argument("--stage3a-families", type=Path, default=None)
     ap.add_argument("--stage3a-megapack-tokens", type=int, default=0)
+    ap.add_argument("--check-doc-starts", action="store_true")
     ap.add_argument("--dpo-train", type=Path, default=None)
     ap.add_argument("--dpo-val", type=Path, default=None)
     ap.add_argument("--tokenizer-dir", type=Path, default=None)
@@ -266,11 +298,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     report: dict[str, object] = {"parsers": audit_runner_parsers()}
     if ns.stage25_families:
         report["stage25_families"] = audit_family_json(ns.stage25_families)
+        if ns.check_doc_starts:
+            if not ns.tokenizer_dir:
+                raise ValueError("--tokenizer-dir is required with --check-doc-starts")
+            report["stage25_doc_starts"] = audit_family_doc_starts(ns.stage25_families, ns.tokenizer_dir)
     if ns.stage3a_families:
         checks = None
         if ns.stage3a_megapack_tokens > 0:
             checks = {"stage3_teacher_megapack_v1": (250_000_000, ns.stage3a_megapack_tokens, 2.2)}
         report["stage3a_families"] = audit_family_json(ns.stage3a_families, max_epoch_checks=checks)
+        if ns.check_doc_starts:
+            if not ns.tokenizer_dir:
+                raise ValueError("--tokenizer-dir is required with --check-doc-starts")
+            report["stage3a_doc_starts"] = audit_family_doc_starts(ns.stage3a_families, ns.tokenizer_dir)
+    if ns.check_doc_starts and not (ns.stage25_families or ns.stage3a_families):
+        raise ValueError("--check-doc-starts requires --stage25-families or --stage3a-families")
     if ns.dpo_train and ns.dpo_val:
         if not ns.tokenizer_dir:
             raise ValueError("--tokenizer-dir is required with --dpo-train/--dpo-val")

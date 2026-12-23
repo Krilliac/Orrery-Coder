@@ -316,3 +316,70 @@ def test_preflight_family_and_cli_fail_closed(tmp_path: Path) -> None:
         stage_preflight_audit.main(["--dpo-train", str(tmp_path / "tr.jsonl")])
     with pytest.raises(ValueError, match="requires --stage3a-families"):
         stage_preflight_audit.main(["--stage3a-megapack-tokens", "1000"])
+    with pytest.raises(ValueError, match="requires --stage25-families"):
+        stage_preflight_audit.main(["--check-doc-starts"])
+
+
+def test_pep668_pip_install_cmd_and_doc_start_mismatch_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sysconfig
+
+    fake_stdlib = tmp_path / "stdlib"
+    fake_stdlib.mkdir()
+    (fake_stdlib / "EXTERNALLY-MANAGED").write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "sys"))
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "sys"))
+    monkeypatch.setattr(sysconfig, "get_path", lambda k: str(fake_stdlib) if k == "stdlib" else "")
+    cmd_ext = stage_runner_common._pip_install_cmd()
+    assert "--break-system-packages" in cmd_ext
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
+    cmd_venv = stage_runner_common._pip_install_cmd()
+    assert "--break-system-packages" not in cmd_venv
+
+    # Doc-start consistency guard must catch (15, 'file_sep') vs (1, 'bos') locally.
+    class _FakeTok:
+        bos_token_id = 1
+
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.PreTrainedTokenizerFast,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **kw: _FakeTok()),
+    )
+    m_sep = tmp_path / "m_sep.json"
+    m_sep.write_text(
+        json.dumps({"document_format": "<|file_sep|>{path}\\n{code}<eos>", "file_sep_token_id": 15}),
+        encoding="utf-8",
+    )
+    m_bos = tmp_path / "m_bos.json"
+    m_bos.write_text(json.dumps({"bos_token_id": 1}), encoding="utf-8")
+    fam_bad = tmp_path / "fam_bad.json"
+    fam_bad.write_text(
+        json.dumps([
+            {"name": "fresh_code", "manifest": str(m_sep), "weight": 0.5},
+            {"name": "long_code_8k_v1", "manifest": str(m_bos), "weight": 0.5},
+        ]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="disagree on document_start"):
+        stage_preflight_audit.audit_family_doc_starts(fam_bad, tmp_path)
+
+    m_sep2 = tmp_path / "m_sep2.json"
+    m_sep2.write_text(
+        json.dumps({"document_format": "<|file_sep|>{path}\\n{code}<eos>", "file_sep_token_id": 15}),
+        encoding="utf-8",
+    )
+    fam_good = tmp_path / "fam_good.json"
+    fam_good.write_text(
+        json.dumps([
+            {"name": "fresh_code", "manifest": str(m_sep), "weight": 0.5},
+            {"name": "long_code_8k_v1", "manifest": str(m_sep2), "weight": 0.5},
+        ]),
+        encoding="utf-8",
+    )
+    res = stage_preflight_audit.audit_family_doc_starts(fam_good, tmp_path)
+    assert res["document_start"] == [15, "file_sep"]
+    assert res["missing_local"] == []
