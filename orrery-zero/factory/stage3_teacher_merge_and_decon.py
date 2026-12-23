@@ -34,6 +34,11 @@ def norm_key(s: str) -> str:
     return re.sub(r"\s+", " ", s.strip())
 
 
+def prompt_disjoint_key(s: str) -> str:
+    """Case-insensitive whitespace-normalized prompt key matching orrery.posttrain_code._prompt_key."""
+    return " ".join(s.lower().split())
+
+
 def has_meta_leak(text: str) -> bool:
     return any(m in text for m in META_LEAK_SUBSTRS)
 
@@ -189,14 +194,14 @@ def merge_and_clean(
         seen_dpo_pairs.add(pair_hash)
 
         clean_row = {"prompt": prompt, "chosen": chosen, "rejected": rejected, "category": cat}
-        if force_split == "val" or pk in static_val_prompts:
+        if force_split == "val" or prompt_disjoint_key(prompt) in static_val_prompts:
             dpo_val.append(clean_row)
             dpo_by_cat[f"val:{cat}"] += 1
         elif force_split == "train":
             dpo_train.append(clean_row)
             dpo_by_cat[f"train:{cat}"] += 1
         else:
-            hv = int(hashlib.sha256(pk.encode("utf-8")).hexdigest()[:8], 16) % 100
+            hv = int(hashlib.sha256(prompt_disjoint_key(prompt).encode("utf-8")).hexdigest()[:8], 16) % 100
             if hv < 5:
                 dpo_val.append(clean_row)
                 dpo_by_cat[f"val:{cat}"] += 1
@@ -209,7 +214,7 @@ def merge_and_clean(
             for line in f:
                 if line.strip():
                     r = json.loads(line)
-                    static_val_prompts.add(norm_key(str(r.get("prompt") or "")))
+                    static_val_prompts.add(prompt_disjoint_key(str(r.get("prompt") or "")))
                     add_dpo(r, force_split="val", is_teacher=False)
 
     if static_dpo_train and static_dpo_train.is_file():
@@ -226,9 +231,9 @@ def merge_and_clean(
                 if line.strip():
                     add_dpo(json.loads(line), force_split=None, is_teacher=True)
 
-    # Enforce strict prompt-level disjointness between train and val
-    val_pks = {norm_key(r["prompt"]) for r in dpo_val}
-    final_train = [r for r in dpo_train if norm_key(r["prompt"]) not in val_pks]
+    # Enforce strict case-insensitive prompt-level disjointness matching orrery.posttrain_code._prompt_key
+    val_pks = {prompt_disjoint_key(r["prompt"]) for r in dpo_val}
+    final_train = [r for r in dpo_train if prompt_disjoint_key(r["prompt"]) not in val_pks]
     moved_leak = len(dpo_train) - len(final_train)
     dpo_train = final_train
     if moved_leak:

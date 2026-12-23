@@ -55,6 +55,7 @@ def test_merge_and_clean_prunes_judge_fails_meta_leaks_and_bug_hints(tmp_path: P
     static_train.write_text(
         "\n".join([
             json.dumps({"prompt": "locked val prompt", "chosen": "alt good", "rejected": "bad", "category": "static"}),
+            json.dumps({"prompt": "LOCKED   VAL\nPROMPT", "chosen": "case-only dup", "rejected": "bad", "category": "static"}),
             json.dumps({"prompt": "clean train prompt", "chosen": "good", "rejected": "bad", "category": "static"}),
         ]) + "\n",
         encoding="utf-8",
@@ -87,8 +88,8 @@ def test_merge_and_clean_prunes_judge_fails_meta_leaks_and_bug_hints(tmp_path: P
     # Verify strict prompt-level disjointness and judge-fail removal in DPO
     dpo_tr = [json.loads(ln) for ln in (out_dir / "stage3b_dpo_merged_train.jsonl").read_text(encoding="utf-8").splitlines()]
     dpo_va = [json.loads(ln) for ln in (out_dir / "stage3b_dpo_merged_val.jsonl").read_text(encoding="utf-8").splitlines()]
-    tr_prompts = {r["prompt"] for r in dpo_tr}
-    va_prompts = {r["prompt"] for r in dpo_va}
+    tr_prompts = {" ".join(r["prompt"].lower().split()) for r in dpo_tr}
+    va_prompts = {" ".join(r["prompt"].lower().split()) for r in dpo_va}
     assert tr_prompts.isdisjoint(va_prompts)
     assert "bad review prompt" not in tr_prompts and "bad review prompt" not in va_prompts
     assert all("// BUG:" not in r["prompt"] for r in dpo_tr + dpo_va)

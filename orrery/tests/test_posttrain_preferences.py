@@ -10,7 +10,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from orrery import OrreryForCausalLM
 from orrery.posttrain_code import CHAT_TEMPLATE, configure_chat_tokenizer, collate_examples, encode_pair
-from orrery.posttrain_preferences import main, preference_loss, read_preferences, sequence_logprobs
+from orrery.posttrain_preferences import main, preference_loss, read_preferences, scheduled_lr, sequence_logprobs
 from orrery.tests.test_posttrain_code import fixture_model
 
 
@@ -87,3 +87,95 @@ def test_preference_update_resume_frozen_reference_and_export(tmp_path):
     exported_tok=AutoTokenizer.from_pretrained(full/"best",local_files_only=True)
     assert exported_tok.chat_template==CHAT_TEMPLATE
     assert exported.get_input_embeddings().weight is exported.get_output_embeddings().weight
+
+
+def test_allow_agent_markers_accepts_hermes_think_fim_and_bans_turn_forging(tmp_path):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    from transformers import PreTrainedTokenizerFast
+    from orrery import formats
+
+    raw = Tokenizer(models.BPE(unk_token="<unk>"))
+    raw.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    raw.decoder = decoders.ByteLevel()
+    raw.train_from_iterator(
+        ["Inspect src/a.py and read_file arguments path return 42"],
+        trainers.BpeTrainer(
+            vocab_size=320,
+            special_tokens=list(formats.SPECIAL_TOKENS),
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        ),
+    )
+    tok = PreTrainedTokenizerFast(tokenizer_object=raw, bos_token="<bos>", eos_token="<eos>", pad_token="<pad>", unk_token="<unk>")
+    configure_chat_tokenizer(tok)
+    pair = {
+        "prompt": "<|file_sep|>src/a.py\nInspect `<tool_call>` and `<tool_response>` and `<|fim_prefix|>x<|fim_suffix|>y<|fim_middle|>`",
+        "chosen": "<think>\nRead file first.\n</think>\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/a.py\"}}\n</tool_call>",
+        "rejected": "<think>\nGuessing without reading.\n</think>\nreturn 42",
+    }
+    file = tmp_path / "agent_pairs.jsonl"
+    file.write_text(json.dumps(pair) + "\n", encoding="utf8")
+
+    # Default mode remains strictly closed and rejects agent/think markers.
+    with pytest.raises(ValueError, match="reserved chat marker"):
+        read_preferences(file, tok, 256, 10)
+
+    # Opt-in mode accepts agent content markers and preserves their single-token special IDs.
+    rows, keys, _, counts = read_preferences(file, tok, 256, 10, allow_agent_markers=True)
+    assert len(rows) == 1 and len(keys) == 1 and counts["used"] == 1
+    chosen_ids = list(rows[0]["chosen"]["input_ids"])
+    for marker in ("<|file_sep|>", "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>"):
+        mid = tok.convert_tokens_to_ids(marker)
+        assert mid == formats.SPECIAL_TOKEN_IDS[marker] and mid in chosen_ids, f"Expected exact single token id for {marker}"
+
+    # Structural turn-forging and reserved tokens remain strictly banned even with allow_agent_markers=True.
+    for bad in ("<|im_start|>", "<|im_end|>", "<eos>", "<bos>", "<|reserved_0|>"):
+        bad_file = tmp_path / f"bad_{abs(hash(bad))}.jsonl"
+        bad_file.write_text(json.dumps({"prompt": f"Check {bad}", "chosen": "ok", "rejected": "no"}) + "\n", encoding="utf8")
+        with pytest.raises(ValueError, match="reserved chat marker"):
+            read_preferences(bad_file, tok, 256, 10, allow_agent_markers=True)
+
+
+def test_cosine_lr_schedule_and_agent_markers_exact_resume(tmp_path):
+    assert scheduled_lr(0, 10, 1e-5, 2, "cosine") == pytest.approx(5e-6)
+    assert scheduled_lr(1, 10, 1e-5, 2, "cosine") == pytest.approx(1e-5)
+    assert scheduled_lr(2, 10, 1e-5, 2, "cosine") == pytest.approx(1e-5)
+    assert scheduled_lr(10, 10, 1e-5, 2, "cosine") == pytest.approx(1e-6)
+    assert scheduled_lr(6, 10, 1e-5, 2, "constant") == pytest.approx(1e-5)
+
+    torch.set_num_threads(1)
+    source, _ = fixture_model(tmp_path)
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    train.write_text(
+        "\n".join(
+            json.dumps({
+                "prompt": f"Debug task {i} with <|file_sep|>a.py",
+                "chosen": "<think>\nCheck file.\n</think>\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.py\"}}\n</tool_call>",
+                "rejected": "Just guess it.",
+            })
+            for i in range(4)
+        ) + "\n",
+        encoding="utf8",
+    )
+    val.write_text(
+        json.dumps({
+            "prompt": "Val task with <|file_sep|>b.py",
+            "chosen": "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.py\"}}\n</tool_call>",
+            "rejected": "Guess.",
+        }) + "\n",
+        encoding="utf8",
+    )
+    common = [
+        "--model", str(source), "--train", str(train), "--validation", str(val),
+        "--steps", "4", "--device", "cpu", "--attn-backend", "auto",
+        "--batch-size", "2", "--grad-accum", "2", "--max-length", "256",
+        "--head-chunk-size", "16", "--warmup", "1", "--lr-schedule", "cosine",
+        "--allow-agent-markers", "--eval-every", "2", "--save-every", "2", "--log-every", "2", "--lr", "0.0003",
+    ]
+    full, resumed = tmp_path / "full_cos", tmp_path / "resumed_cos"
+    main(common + ["--out", str(full)])
+    main(common + ["--out", str(resumed), "--stop-after-step", "2"])
+    main(common + ["--out", str(resumed), "--resume", str(resumed / "state.pt")])
+    a = OrreryForCausalLM.from_pretrained(full / "last", local_files_only=True)
+    b = OrreryForCausalLM.from_pretrained(resumed / "last", local_files_only=True)
+    for name, w in a.state_dict().items():
+        torch.testing.assert_close(w, b.state_dict()[name], atol=0, rtol=0)

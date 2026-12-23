@@ -39,6 +39,13 @@ CHAT_MARKERS = (formats.IM_START, formats.IM_END)
 TOOL_CHAT_MARKERS = (
     *CHAT_MARKERS, formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE, formats.TOOL_RESPONSE_OPEN, formats.TOOL_RESPONSE_CLOSE,
 )
+AGENT_CONTENT_MARKERS = (
+    formats.FIM_PREFIX, formats.FIM_SUFFIX, formats.FIM_MIDDLE,
+    formats.REPO_NAME, formats.FILE_SEP,
+    formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE,
+    formats.TOOL_RESPONSE_OPEN, formats.TOOL_RESPONSE_CLOSE,
+    formats.THINK_OPEN, formats.THINK_CLOSE,
+)
 
 # The pre-v1 format (``<|im_start|><|user|>`` role tokens, BOS and EOS inside the template). Old checkpoints were
 # trained with it; keep using it with ``--legacy-chat-format`` (it is also inferred from a saved tokenizer).
@@ -99,24 +106,32 @@ def configure_chat_tokenizer(tokenizer, tool_mode=None, legacy=None):
     return tokenizer
 
 
-def _forbidden_markers(tokenizer, tool_mode, role=None) -> tuple[str, ...]:
+def _forbidden_markers(tokenizer, tool_mode, role=None, allow_agent_markers=False) -> tuple[str, ...]:
     """Markers a message's own text may not contain (they would forge conversation structure)."""
     if is_legacy_tokenizer(tokenizer):
         # The tokenizer's own template decides: a tool-template tokenizer renders <|tool|> turns, so that marker stays
         # forbidden in response text even for a chat-format row of a tool-mode file (and vice versa for prompts).
         tool_markers = tool_mode or is_tool_tokenizer(tokenizer)
         return (*(LEGACY_TOOL_CHAT_MARKERS if tool_markers else LEGACY_CHAT_MARKERS), "<bos>", "<eos>")
-    # Every control token is forbidden in message text. An assistant tool-call turn legitimately contains
-    # <tool_call> blocks (checked structurally by parse_action); no reasoning data is allowed, so <think> stays forbidden.
-    allowed = (formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE) if tool_mode and role == "assistant" else ()
+    # Every control token is forbidden in message text by default. An assistant tool-call turn legitimately contains
+    # <tool_call> blocks (checked structurally by parse_action); when ``allow_agent_markers`` is opted in (e.g., Stage
+    # 3B DPO over Hermes tool, <think>, multi-file <|file_sep|>, and FIM preference pairs), those 11 content markers
+    # are permitted while turn-forging markers (<|im_start|>, <|im_end|>, <bos>, <eos>, legacy roles, reserved) stay
+    # strictly banned.
+    if allow_agent_markers:
+        allowed = AGENT_CONTENT_MARKERS
+    elif tool_mode and role == "assistant":
+        allowed = (formats.TOOL_CALL_OPEN, formats.TOOL_CALL_CLOSE)
+    else:
+        allowed = ()
     return tuple(token for token in (*formats.SPECIAL_TOKENS, *formats.EXTRA_RESERVED_NAMES) if token not in allowed)
 
 
-def _assistant_text_forbidden(tokenizer, tool_mode, text) -> bool:
-    """True when assistant text carries a control token that is not a single well-formed v1 ``<tool_call>`` block."""
-    if any(marker in text for marker in _forbidden_markers(tokenizer, tool_mode, "assistant")):
+def _assistant_text_forbidden(tokenizer, tool_mode, text, allow_agent_markers=False) -> bool:
+    """True when assistant text carries a control token that is not allowed in the current mode."""
+    if any(marker in text for marker in _forbidden_markers(tokenizer, tool_mode, "assistant", allow_agent_markers=allow_agent_markers)):
         return True
-    if tool_mode and not is_legacy_tokenizer(tokenizer) and (
+    if tool_mode and not allow_agent_markers and not is_legacy_tokenizer(tokenizer) and (
             formats.TOOL_CALL_OPEN in text or formats.TOOL_CALL_CLOSE in text):
         try:
             tool_protocol.parse_action(text)
@@ -133,7 +148,7 @@ def _tool_kwargs(tokenizer, tool_mode) -> dict:
     return {}
 
 
-def validate_messages(messages, tool_mode=False, tokenizer=None) -> list[dict[str, str]]:
+def validate_messages(messages, tool_mode=False, tokenizer=None, allow_agent_markers=False) -> list[dict[str, str]]:
     """Validate a conversation prefix ending in the user turn to be answered.
 
     ``tokenizer`` selects the marker set (pre-v1 tokenizers keep their old reserved markers); without it the
@@ -180,9 +195,9 @@ def validate_messages(messages, tool_mode=False, tokenizer=None) -> list[dict[st
             expected = "assistant" if role == "user" else "user"
         checked = tokenizer if tokenizer is not None else _CURRENT_FORMAT
         if role == "assistant":
-            reserved = _assistant_text_forbidden(checked, tool_mode, content)
+            reserved = _assistant_text_forbidden(checked, tool_mode, content, allow_agent_markers=allow_agent_markers)
         else:
-            reserved = any(marker in content for marker in _forbidden_markers(checked, tool_mode, role))
+            reserved = any(marker in content for marker in _forbidden_markers(checked, tool_mode, role, allow_agent_markers=allow_agent_markers))
         if reserved:
             raise ValueError("Message content contains a reserved chat marker")
         cleaned.append({"role": role, "content": content})
@@ -199,9 +214,9 @@ class _CurrentFormat:
 _CURRENT_FORMAT = _CurrentFormat()
 
 
-def conversation_token_ids(tokenizer, messages, tool_mode=False) -> list[int]:
+def conversation_token_ids(tokenizer, messages, tool_mode=False, allow_agent_markers=False) -> list[int]:
     return tokenizer.apply_chat_template(
-        validate_messages(messages, tool_mode, tokenizer), tokenize=True, add_generation_prompt=True, return_dict=False,
+        validate_messages(messages, tool_mode, tokenizer, allow_agent_markers=allow_agent_markers), tokenize=True, add_generation_prompt=True, return_dict=False,
         **_tool_kwargs(tokenizer, tool_mode),
     )
 
@@ -210,28 +225,29 @@ def prompt_token_ids(tokenizer, prompt: str) -> list[int]:
     return conversation_token_ids(tokenizer, [{"role": "user", "content": prompt}])
 
 
-def encode_pair(tokenizer, prompt: str, response: str, max_length: int, truncate_response: bool = False, tool_mode=False):
+def encode_pair(tokenizer, prompt: str, response: str, max_length: int, truncate_response: bool = False, tool_mode=False, allow_agent_markers=False):
     return encode_conversation(
-        tokenizer, [{"role": "user", "content": prompt}], response, max_length, truncate_response, tool_mode
+        tokenizer, [{"role": "user", "content": prompt}], response, max_length, truncate_response, tool_mode,
+        allow_agent_markers=allow_agent_markers,
     )
 
 
-def encode_conversation(tokenizer, messages, response: str, max_length: int, truncate_response: bool = False, tool_mode=False):
+def encode_conversation(tokenizer, messages, response: str, max_length: int, truncate_response: bool = False, tool_mode=False, allow_agent_markers=False):
     """Mask the full prompt, retain complete answers by default, and supervise the turn-ending tokens.
 
     Only the final assistant response is a target (``<tool_call>`` blocks included); every earlier turn, the system
     turn, the declared tools and all ``<tool_response>`` content sit in the masked prefix. v1 supervises
     ``<|im_end|>``; the pre-v1 format also supervised ``<eos>``.
     """
-    messages = validate_messages(messages, tool_mode, tokenizer)
+    messages = validate_messages(messages, tool_mode, tokenizer, allow_agent_markers=allow_agent_markers)
     legacy = is_legacy_tokenizer(tokenizer)
     if tool_mode:
         if not legacy:
             response = tool_protocol.to_hermes(response)
         tool_protocol.parse_action(response)
-    if not legacy and _assistant_text_forbidden(tokenizer, tool_mode, response):
+    if not legacy and _assistant_text_forbidden(tokenizer, tool_mode, response, allow_agent_markers=allow_agent_markers):
         raise ValueError("Response contains a reserved control token")
-    prefix = conversation_token_ids(tokenizer, messages, tool_mode)
+    prefix = conversation_token_ids(tokenizer, messages, tool_mode, allow_agent_markers=allow_agent_markers)
     answer = tokenizer.encode(response, add_special_tokens=False)
     tail = [tokenizer.convert_tokens_to_ids("<|im_end|>")]
     if legacy:

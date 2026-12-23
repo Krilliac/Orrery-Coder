@@ -49,7 +49,7 @@ def _pair_key(record):
     return hashlib.sha256(json.dumps([norm(record[k]) for k in ("prompt", "chosen", "rejected")]).encode("utf8")).hexdigest()
 
 
-def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1):
+def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1, allow_agent_markers=False):
     """Read preference pairs. Up to `max_pairs_per_prompt` distinct (chosen, rejected) pairs are kept per prompt
     (file order); exact duplicate pairs and pairs beyond that count are dropped as duplicates. Default 1 keeps
     the original one-pair-per-prompt behaviour."""
@@ -59,7 +59,7 @@ def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1)
     per_prompt, seen_pairs = {}, set()
     counts = dict(read=0, duplicate=0, too_long=0, beyond_limit=0)
     digest = hashlib.sha256()
-    reserved = _forbidden_markers(tokenizer, False)
+    reserved = _forbidden_markers(tokenizer, False, allow_agent_markers=allow_agent_markers)
     with Path(path).open("rb") as handle:
         for line_number, line in enumerate(handle, 1):
             digest.update(line)
@@ -84,7 +84,10 @@ def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1)
             if len(rows) >= limit:
                 counts["beyond_limit"] += 1
                 continue
-            answers = [encode_pair(tokenizer, record["prompt"], record[k], max_length) for k in ("chosen", "rejected")]
+            answers = [
+                encode_pair(tokenizer, record["prompt"], record[k], max_length, allow_agent_markers=allow_agent_markers)
+                for k in ("chosen", "rejected")
+            ]
             if any(answer is None for answer in answers):
                 counts["too_long"] += 1
                 continue
@@ -167,6 +170,17 @@ def evaluate_preferences(model, tokenizer, rows, device, batch_size, beta, chunk
     return dict(loss=result[0], accuracy=result[1], reward_margin=result[2], policy_logprob_margin=result[3], pairs=len(rows))
 
 
+def scheduled_lr(step: int, steps: int, base_lr: float, warmup: int, schedule: str = "constant", min_ratio: float = 0.1) -> float:
+    """Compute optimizer LR for zero-indexed ``step`` under ``constant`` (warmup-only) or ``cosine`` decay."""
+    if warmup > 0 and step < warmup:
+        return base_lr * ((step + 1) / warmup)
+    if schedule == "cosine":
+        decay_steps = max(1, steps - warmup)
+        progress = min(1.0, max(0.0, (step - warmup) / decay_steps))
+        return base_lr * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
+    return base_lr
+
+
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "train", "validation", "out"):
@@ -182,6 +196,10 @@ def build_parser():
     p.add_argument("--max-validation-examples", type=int, default=128)
     p.add_argument("--head-chunk-size", type=int, default=128)
     p.add_argument("--lr", type=float, default=5e-7)
+    p.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant",
+                   help="LR schedule after linear warmup (default constant; cosine decays to 10%% of --lr).")
+    p.add_argument("--allow-agent-markers", action="store_true",
+                   help="Allow Orrery agent/coding content markers (<tool_call>, <tool_response>, <think>, <|file_sep|>, FIM) in DPO pairs while still banning turn-forging/reserved tokens.")
     p.add_argument("--beta", type=float, default=0.1)
     p.add_argument("--warmup", type=int, default=20)
     p.add_argument("--eval-every", type=int, default=50)
@@ -217,14 +235,22 @@ def main(argv=None):
     tokenizer_state = tokenizer.backend_tokenizer.to_str()
     if reference_tokenizer.backend_tokenizer.to_str() != tokenizer_state:
         raise ValueError("Policy and reference tokenizers must have identical vocabularies and tokenization rules")
-    train, train_keys, train_sha, train_counts = read_preferences(args.train, tokenizer, args.max_length, args.max_records, args.max_pairs_per_prompt)
+    train, train_keys, train_sha, train_counts = read_preferences(
+        args.train, tokenizer, args.max_length, args.max_records, args.max_pairs_per_prompt,
+        allow_agent_markers=args.allow_agent_markers,
+    )
     validation, val_keys, val_sha, val_counts = read_preferences(
-        args.validation, tokenizer, args.max_length, min(args.max_records, args.max_validation_examples), args.max_pairs_per_prompt
+        args.validation, tokenizer, args.max_length, min(args.max_records, args.max_validation_examples), args.max_pairs_per_prompt,
+        allow_agent_markers=args.allow_agent_markers,
     )
     check_prompt_disjoint(train_keys, val_keys)
-    config = {key: value for key, value in vars(args).items() if key not in ("model", "reference", "train", "validation", "out", "resume", "stop_after_step", "max_pairs_per_prompt")}
+    config = {key: value for key, value in vars(args).items() if key not in ("model", "reference", "train", "validation", "out", "resume", "stop_after_step", "max_pairs_per_prompt", "allow_agent_markers", "lr_schedule")}
     if args.max_pairs_per_prompt != 1:  # absent at the default so older checkpoints still resume
         config["max_pairs_per_prompt"] = args.max_pairs_per_prompt
+    if args.allow_agent_markers:  # absent at the default so older checkpoints still resume
+        config["allow_agent_markers"] = True
+    if args.lr_schedule != "constant":  # absent at the default so older checkpoints still resume
+        config["lr_schedule"] = args.lr_schedule
     source_sha = checkpoint_fingerprint(args.model)
     reference_sha = source_sha if reference_path.resolve() == args.model.resolve() else checkpoint_fingerprint(reference_path)
     config.update(model_sha256=source_sha, reference_sha256=reference_sha,
@@ -349,9 +375,9 @@ def main(argv=None):
         groups = [next_rows() for _ in range(args.grad_accum)]
         count = sum(map(len, groups))
         optimizer.zero_grad(set_to_none=True)
-        warmup = min(1.0, (step + 1) / max(1, args.warmup))
+        lr_now = scheduled_lr(step, args.steps, args.lr, args.warmup, args.lr_schedule)
         for group in optimizer.param_groups:
-            group["lr"] = args.lr * warmup
+            group["lr"] = lr_now
         total_loss = torch.zeros((), device=device)
         total_margin = torch.zeros((), device=device)
         for selected in groups:
