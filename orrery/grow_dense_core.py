@@ -106,6 +106,9 @@ def grow_tensor(name, shape, origin, source, old, new, channels, seed):
             result[:h] = previous / scale
     elif suffix in ("mixer.q_norm.weight", "mixer.k_norm.weight"):
         result = torch.ones(shape, dtype=torch.float32) if previous is None else previous
+    elif suffix == "mixer.value_lam":
+        # Preserve trained ResFormer value-residual lambda verbatim; new identity blocks start neutral (1.0).
+        result = torch.ones(shape, dtype=torch.float32) if previous is None else previous
     elif suffix in ("mixer.o_proj.weight", "ffn.ffn.down_proj.weight"):
         result = torch.zeros(shape, dtype=torch.float32)
         if previous is not None:
