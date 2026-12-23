@@ -29,13 +29,11 @@ import argparse
 import ast
 import hashlib
 import json
-import random
 import re
 from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
 
-TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]*)\n(.*?)```", re.S)
 META_LEAK_SUBSTRS = (
     "Generate ONE",
@@ -144,23 +142,36 @@ def make_dialogue(
 
 
 def _parse_tool_calls(resp: str) -> list[dict[str, Any]] | None:
-    open_cnt = resp.count("<tool_call>")
-    close_cnt = resp.count("</tool_call>")
-    raw = TOOL_CALL_RE.findall(resp)
-    if open_cnt != close_cnt or open_cnt != len(raw):
+    """Linear O(n) balanced `<tool_call>{...}</tool_call>` parser (zero regex backtracking)."""
+    open_tag = "<tool_call>"
+    close_tag = "</tool_call>"
+    open_cnt = resp.count(open_tag)
+    close_cnt = resp.count(close_tag)
+    if open_cnt != close_cnt:
         return None
-    if not raw:
+    if open_cnt == 0:
         return []
     parsed: list[dict[str, Any]] = []
-    for chunk in raw:
+    pos = 0
+    while True:
+        start = resp.find(open_tag, pos)
+        if start == -1:
+            break
+        end = resp.find(close_tag, start + len(open_tag))
+        if end == -1:
+            return None
+        inner = resp[start + len(open_tag) : end].strip()
+        if open_tag in inner or not (inner.startswith("{") and inner.endswith("}")):
+            return None
         try:
-            obj = json.loads(chunk.strip())
+            obj = json.loads(inner)
         except Exception:
             return None
         if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not isinstance(obj.get("arguments"), dict):
             return None
         parsed.append(obj)
-    return parsed
+        pos = end + len(close_tag)
+    return parsed if len(parsed) == open_cnt else None
 
 
 def _check_unified_diff(resp: str) -> bool:
@@ -213,8 +224,11 @@ def _check_devops(vtype: str, resp: str, user_prompt: str) -> tuple[bool, str]:
         return True, "ok"
     if vtype == "devops_git":
         for line in resp.splitlines():
-            if re.search(r"\bgit\s+push\b[^\n]*\s(--force|-f)(?:\s|$)", line) and "--force-with-lease" not in line:
-                return False, "git_bare_force_push"
+            for seg in re.split(r"(?:&&|\|\||;|\|)", line):
+                toks = seg.strip().split()
+                if len(toks) >= 2 and toks[0] == "git" and toks[1] == "push":
+                    if ("--force" in toks or "-f" in toks) and "--force-with-lease" not in toks:
+                        return False, "git_bare_force_push"
         if re.search(r"\bgit\s+stash\b", resp):
             return False, "git_bare_stash"
         if "worktree" in user_prompt.lower() and "git worktree add" not in low:
@@ -237,12 +251,15 @@ def _check_devops(vtype: str, resp: str, user_prompt: str) -> tuple[bool, str]:
         blocks = FENCE_RE.findall(resp)
         body = "\n".join(blocks) if blocks else resp
         stages: list[list[str]] = []
+        has_named_stage = False
         for ln in body.splitlines():
             if re.match(r"^\s*FROM\s+", ln, re.I):
                 stages.append([ln])
+                if re.match(r"^\s*FROM\s+\S+\s+AS\s+\S+", ln, re.I):
+                    has_named_stage = True
             elif stages:
                 stages[-1].append(ln)
-        if len(stages) < 2 or not re.search(r"\bFROM\b.+\bAS\b", body, re.I):
+        if len(stages) < 2 or not has_named_stage:
             return False, "docker_missing_multistage"
         final_users = [
             m.group(1).strip()

@@ -30,7 +30,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-import re
 import secrets
 import subprocess
 import sys
@@ -40,8 +39,6 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
-
-FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.S | re.I)
 
 BANNED_IMPORTS = frozenset(
     {
@@ -113,6 +110,16 @@ BANNED_DUNDER_ATTRS = frozenset(
         "__import__",
         "__loader__",
         "__spec__",
+        "__traceback__",
+        "__context__",
+        "__cause__",
+        "tb_frame",
+        "f_globals",
+        "f_builtins",
+        "f_back",
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
     }
 )
 BANNED_ATTR_ROOTS = frozenset({"os", "sys", "builtins", "pytest", "unittest", "atexit"})
@@ -148,12 +155,34 @@ class AntiCheatReport:
     violations: list[str] = field(default_factory=list)
 
 
+def _extract_fenced_blocks(text: str, *, allowed_langs: frozenset[str] | None = None) -> list[str]:
+    """Linear O(n) fenced code block extractor (zero regex backtracking)."""
+    blocks: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find("```", pos)
+        if start == -1:
+            break
+        nl = text.find("\n", start + 3)
+        if nl == -1:
+            break
+        lang = text[start + 3 : nl].strip().lower()
+        end = text.find("```", nl + 1)
+        if end == -1:
+            break
+        if allowed_langs is None or lang in allowed_langs:
+            blocks.append(text[nl + 1 : end])
+        pos = end + 3
+    return blocks
+
+
 def extract_python_code(response: str) -> str:
     """Extract candidate Python code from a model response (strip `<think>...</think>` first)."""
     text = response
     if "</think>" in text:
         text = text.split("</think>", 1)[1]
-    blocks = FENCE_RE.findall(text)
+    blocks = _extract_fenced_blocks(text, allowed_langs=frozenset({"", "python", "py"}))
     if blocks:
         return textwrap.dedent(blocks[-1]).strip()
     return textwrap.dedent(text).strip()
@@ -306,7 +335,8 @@ def run_sandboxed_python_tests(
         "sys.path.insert(0, sys.argv[1])\n"
         "_RESULT_PATH = sys.argv[2]\n"
         "_NONCE = sys.argv[3]\n"
-        "_TESTS = json.loads(sys.argv[4])\n"
+        "with open(sys.argv[4], 'r', encoding='utf-8') as _tf:\n"
+        "    _TESTS = json.load(_tf)\n"
         "try:\n"
         "    import candidate\n"
         "    ns = dict(vars(candidate))\n"
@@ -340,9 +370,11 @@ def run_sandboxed_python_tests(
             (cand_dir / "candidate.py").write_text(candidate_src, encoding="utf-8", newline="\n")
             harness_path = td_path / "harness.py"
             harness_path.write_text(harness_src, encoding="utf-8", newline="\n")
+            tests_path = td_path / "tests.json"
+            tests_path.write_text(json.dumps(list(tests)), encoding="utf-8", newline="\n")
             result_path = td_path / f"res_{nonce}.json"
             proc = subprocess.run(
-                [py, "-I", "-S", "-X", "utf8", str(harness_path), str(cand_dir), str(result_path), nonce, json.dumps(list(tests))],
+                [py, "-I", "-S", "-X", "utf8", str(harness_path), str(cand_dir), str(result_path), nonce, str(tests_path)],
                 cwd=str(cand_dir),
                 env=env,
                 capture_output=True,
