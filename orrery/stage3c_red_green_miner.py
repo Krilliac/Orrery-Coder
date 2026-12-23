@@ -292,6 +292,9 @@ def run_sandboxed_python_tests(
 
     harness_src = (
         "import json, sys, traceback\n"
+        "for _s in (sys.stdout, sys.stderr):\n"
+        "    if hasattr(_s, 'reconfigure'):\n"
+        "        _s.reconfigure(encoding='utf-8', errors='replace')\n"
         f"_MEM_BYTES = {mem_bytes}\n"
         "_MEM_ENFORCED = False\n"
         "try:\n"
@@ -339,7 +342,7 @@ def run_sandboxed_python_tests(
             harness_path.write_text(harness_src, encoding="utf-8", newline="\n")
             result_path = td_path / f"res_{nonce}.json"
             proc = subprocess.run(
-                [py, "-I", "-S", str(harness_path), str(cand_dir), str(result_path), nonce, json.dumps(list(tests))],
+                [py, "-I", "-S", "-X", "utf8", str(harness_path), str(cand_dir), str(result_path), nonce, json.dumps(list(tests))],
                 cwd=str(cand_dir),
                 env=env,
                 capture_output=True,
