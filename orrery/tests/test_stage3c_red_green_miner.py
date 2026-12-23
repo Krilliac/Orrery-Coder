@@ -1,0 +1,79 @@
+"""Unit tests for Stage 3C RED -> GREEN anti-cheat repair miner (CPU-only)."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from orrery.stage3c_red_green_miner import (
+    MiningTask,
+    audit_candidate_code,
+    mine_dataset,
+    mine_red_green_episode,
+    run_sandboxed_python_tests,
+)
+
+
+def test_anti_cheat_rejects_exit_tampering_and_hardcoded_lookup():
+    assert not audit_candidate_code("import sys\nsys.exit(0)").ok
+    assert not audit_candidate_code("import subprocess\nsubprocess.run(['echo', 'hi'])").ok
+    assert not audit_candidate_code("import sys\nsys.modules['pytest'] = None").ok
+    cheat = (
+        "def square(x):\n"
+        "    if x == 2: return 4\n"
+        "    if x == 3: return 9\n"
+        "    return 0\n"
+    )
+    rep = audit_candidate_code(cheat)
+    assert not rep.ok and any("hardcoded_lookup_cheat" in v for v in rep.violations)
+    assert audit_candidate_code("def square(x):\n    return x * x\n").ok
+
+
+def test_sandbox_separates_pass_model_fail_and_infra_error():
+    ok = run_sandboxed_python_tests("def add(a, b):\n    return a + b", ["assert add(2, 3) == 5"])
+    assert ok.status == "pass" and ok.exit_code == 0
+
+    bad = run_sandboxed_python_tests("def add(a, b):\n    return a - b", ["assert add(2, 3) == 5"])
+    assert bad.status == "model_fail" and bad.exit_code != 0
+
+    infra = run_sandboxed_python_tests("def add(a, b):\n    return a + b", ["assert add(2, 3) == 5"], python_exe="/nonexistent/python_binary_xyz")
+    assert infra.status == "infra_error"
+
+
+def test_red_to_green_3_round_repair_and_hidden_test_gating(tmp_path: Path):
+    task = MiningTask(
+        task_id="clamp_nonneg",
+        prompt="Write `clamp_nonneg(x: int, hi: int) -> int` clamping `x` into `[0, hi]`.",
+        public_tests=("assert clamp_nonneg(5, 10) == 5", "assert clamp_nonneg(15, 10) == 10"),
+        hidden_tests=("assert clamp_nonneg(-3, 10) == 0", "assert clamp_nonneg(0, 0) == 0"),
+    )
+
+    def _model(messages: list[dict[str, str]], rnd: int) -> str:
+        if rnd == 1:
+            # Fails public test (uses max instead of min)
+            return "```python\ndef clamp_nonneg(x, hi):\n    return max(x, hi)\n```"
+        if rnd == 2:
+            # Passes public tests, fails hidden test (negative x)
+            assert "AssertionError" in messages[-1]["content"]
+            return "```python\ndef clamp_nonneg(x, hi):\n    return min(x, hi)\n```"
+        # Round 3: passes both public and hidden without hidden test text being leaked!
+        assert "-3" not in messages[-1]["content"]
+        return "<think>\nHandle negative x and upper bound hi cleanly.\n</think>\n```python\ndef clamp_nonneg(x, hi):\n    return max(0, min(x, hi))\n```"
+
+    ep = mine_red_green_episode(task, _model, max_rounds=3)
+    assert ep["solved"] is True
+    assert ep["pass_at_1"] is False
+    assert ep["red_to_green"] is True
+    assert ep["green_round"] == 3
+    assert ep["dpo_pair"] is not None
+    assert "max(0, min(x, hi))" in ep["dpo_pair"]["chosen"]
+    assert "max(x, hi)" in ep["dpo_pair"]["rejected"]
+
+    receipt = mine_dataset([task], _model, tmp_path, max_rounds=3)
+    assert receipt["tasks_evaluated"] == 1
+    assert receipt["red_to_green_recoveries"] == 1
+    assert receipt["dpo_pairs_written"] == 1
+    assert (tmp_path / "STAGE3C_MINING_RECEIPT.json").is_file()
