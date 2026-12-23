@@ -684,7 +684,7 @@ def _compile_or_load_hsaco(arch: str) -> Path:
             "-o",
             str(tmp_hsaco),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"hipcc failed compiling GatedDeltaNet kernels for {arch} (rc={proc.returncode}):\n"

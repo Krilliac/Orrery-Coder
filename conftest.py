@@ -52,6 +52,14 @@ _STRUCTURAL_SKIP = re.compile(
     r"|is not provisioned in the distro")
 _RELEASE_FIXTURES = frozenset({"binaries",         # test_quant_gate_real_export: llama.cpp binaries
                                "decontaminator"})  # test_wasi_factory: skips when the real eval files are missing
+_RELEASE_COLLECT_MODULES = _RELEASE_MODULES | frozenset({
+    "test_data_resume",
+    "test_tool_protocol_ids",
+    "test_tool_output_ids",
+    "test_wasi_factory",
+    "test_stage2_fresh",
+    "test_quant_gate_real_export",
+})
 _BACKEND_MODULES = frozenset({
     "test_rocm_speedup", "test_fused_deltanet", "test_flex_doc_mask", "test_doc_mask_eager_hip_flex",
     "test_attn_backend", "test_directml_checkpoint", "test_directml_training",
@@ -160,7 +168,7 @@ def _is_release_report(report) -> bool:
     if keywords is not None:
         return "release" in keywords
     nodeid = str(getattr(report, "nodeid", "")).replace("\\", "/")
-    return Path(nodeid.split("::", 1)[0]).stem in _RELEASE_MODULES
+    return Path(nodeid.split("::", 1)[0]).stem in _RELEASE_COLLECT_MODULES
 
 
 def _skip_reason(report) -> str:

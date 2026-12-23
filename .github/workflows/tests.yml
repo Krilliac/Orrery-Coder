@@ -68,7 +68,7 @@ jobs:
         # so it is split three ways.
         include:
           - {shard: orrery-tests, args: "orrery/tests tests"}
-          - {shard: zero-eval-ladder-tooluse, args: "orrery-zero/eval orrery-zero/ladder orrery-zero/sizing orrery-zero/tooluse"}
+          - {shard: zero-eval-ladder-tooluse, args: "orrery-zero/eval orrery-zero/ladder orrery-zero/ops orrery-zero/sizing orrery-zero/tooluse"}
           - {shard: zero-factory-import-external, args: "orrery-zero/factory/import_external"}
           - {shard: zero-factory-v5, args: "orrery-zero/factory/v5"}
           - {shard: zero-factory-rest, args: "orrery-zero/factory --ignore=orrery-zero/factory/import_external --ignore=orrery-zero/factory/v5"}
@@ -174,8 +174,12 @@ jobs:
         run: python -m pytest -q --durations=15 -m "cpu_model and not load_sensitive" ${{ matrix.args }}
 
   viewers:
-    name: viewer tests (node --test)
-    runs-on: ubuntu-latest
+    name: viewer tests (${{ matrix.os }}, node --test)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

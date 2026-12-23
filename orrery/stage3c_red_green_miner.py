@@ -235,6 +235,47 @@ def _is_constant_return_chain(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> boo
     return if_count >= 2
 
 
+def _is_constant_dict_node(node: ast.AST | None) -> bool:
+    return (
+        isinstance(node, ast.Dict)
+        and len(node.keys) >= 2
+        and all(isinstance(k, ast.Constant) for k in node.keys)
+        and all(isinstance(v, ast.Constant) for v in node.values)
+    )
+
+
+def _is_constant_dict_lookup(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Detect trivial hardcoded dict-lookup cheats such as `return {1: 2, 3: 4}[x]` or `tbl = {...}; return tbl.get(x)`."""
+    body = [
+        st
+        for st in fn.body
+        if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str))
+    ]
+    if not body or not isinstance(body[-1], ast.Return):
+        return False
+    const_dicts: set[str] = set()
+    if len(body) == 2 and isinstance(body[0], ast.Assign) and len(body[0].targets) == 1:
+        tgt = body[0].targets[0]
+        if isinstance(tgt, ast.Name) and _is_constant_dict_node(body[0].value):
+            const_dicts.add(tgt.id)
+        else:
+            return False
+    elif len(body) != 1:
+        return False
+
+    val = body[-1].value
+    target_dict: ast.AST | None = None
+    if isinstance(val, ast.Subscript):
+        target_dict = val.value
+    elif isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute) and val.func.attr == "get":
+        target_dict = val.func.value
+    if target_dict is None:
+        return False
+    if _is_constant_dict_node(target_dict):
+        return True
+    return isinstance(target_dict, ast.Name) and target_dict.id in const_dicts
+
+
 def audit_candidate_code(code: str, *, allowed_imports: Sequence[str] = ()) -> AntiCheatReport:
     """Static AST pre-filter rejecting reward-hacking / tampering patterns (not an OS sandbox)."""
     violations: list[str] = []
@@ -288,7 +329,7 @@ def audit_candidate_code(code: str, *, allowed_imports: Sequence[str] = ()) -> A
                 elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in ("builtins", "pytest", "unittest"):
                     violations.append(f"tamper_attr:{tgt.value.id}.{tgt.attr}")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if _is_constant_return_chain(node):
+            if _is_constant_return_chain(node) or _is_constant_dict_lookup(node):
                 violations.append(f"hardcoded_lookup_cheat:{node.name}")
 
     deduped = sorted(set(violations))

@@ -16,6 +16,7 @@ import base64
 import ctypes
 import datetime as dt
 import json
+import math
 import mimetypes
 import os
 import re
@@ -555,16 +556,25 @@ class CommandCenterState:
             if r.returncode == 0 and r.stdout.strip():
                 parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
                 if len(parts) >= 7:
+                    def _opt_float(val: str) -> float | None:
+                        try:
+                            out = float(val)
+                            return out if math.isfinite(out) else None
+                        except ValueError:
+                            return None
+
+                    mem_used = _opt_float(parts[2])
+                    mem_total = _opt_float(parts[3])
                     info = {
                         "ok": True,
                         "name": parts[0],
-                        "util_pct": float(parts[1]),
-                        "mem_used_mib": float(parts[2]),
-                        "mem_total_mib": float(parts[3]),
-                        "mem_free_mib": round(float(parts[3]) - float(parts[2]), 1),
-                        "temp_c": float(parts[4]),
-                        "power_w": float(parts[5]),
-                        "clock_sm_mhz": float(parts[6]),
+                        "util_pct": _opt_float(parts[1]),
+                        "mem_used_mib": mem_used,
+                        "mem_total_mib": mem_total,
+                        "mem_free_mib": round(mem_total - mem_used, 1) if (mem_total is not None and mem_used is not None) else None,
+                        "temp_c": _opt_float(parts[4]),
+                        "power_w": _opt_float(parts[5]),
+                        "clock_sm_mhz": _opt_float(parts[6]),
                     }
         except Exception as exc:
             info["error"] = str(exc)

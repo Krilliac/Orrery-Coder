@@ -112,8 +112,11 @@ def check_status(
     polled = st.get("polled_utc")
     if polled:
         try:
-            age = (now_utc - dt.datetime.fromisoformat(polled)).total_seconds() / 60
-        except ValueError:
+            polled_dt = dt.datetime.fromisoformat(polled)
+            if polled_dt.tzinfo is None:
+                polled_dt = polled_dt.replace(tzinfo=dt.timezone.utc)
+            age = (now_utc - polled_dt).total_seconds() / 60
+        except (ValueError, TypeError):
             age = 0.0
         if age > stale_min and not ws.stale_warned:
             ev.append(f"STALE poller: cloud_status.json last polled {age:.0f} min ago")
@@ -122,7 +125,7 @@ def check_status(
             ws.stale_warned = False
 
     loss = st.get("loss")
-    if isinstance(loss, (int, float)):
+    if isinstance(loss, (int, float)) and not isinstance(loss, bool):
         bad = math.isnan(loss) or math.isinf(loss) or loss > loss_ceiling
         if bad and not ws.loss_warned:
             ev.append(f"LOSS anomaly loss={loss} step={st.get('global_step')}")
@@ -140,7 +143,13 @@ def check_status(
         ws.stall_warned = False
 
     spent, cap = st.get("live_spent_usd"), st.get("budget_cap_usd")
-    over = isinstance(spent, (int, float)) and isinstance(cap, (int, float)) and spent > cap
+    over = (
+        isinstance(spent, (int, float))
+        and not isinstance(spent, bool)
+        and isinstance(cap, (int, float))
+        and not isinstance(cap, bool)
+        and spent > cap
+    )
     if over and not ws.budget_warned:
         ev.append(f"BUDGET over cap: ${spent} > ${cap}")
     ws.budget_warned = over
@@ -186,7 +195,18 @@ def tail_new_text(path: Path, pos: int) -> tuple[str, int]:
 
 
 def error_lines(text: str, prefix: str, limit: int = 5) -> list[str]:
-    hits = [ln.strip() for ln in text.splitlines() if ERROR_RE.search(ln) and "loss=" not in ln]
+    hits = []
+    for ln in text.splitlines():
+        if not ERROR_RE.search(ln):
+            continue
+        # Ignore normal training-step progress lines while still surfacing crashes that mention loss=.
+        if "loss=" in ln and not re.search(
+            r"\b(?:traceback|fatal|abort|oom|out of memory)\b|(?:error|exception)\b|\bloss=(?:nan|inf)(?![a-zA-Z0-9_-])",
+            ln,
+            re.I,
+        ):
+            continue
+        hits.append(ln.strip())
     return [f"{prefix} {ln[:300]}" for ln in hits[:limit]]
 
 
@@ -264,8 +284,13 @@ def check_local_events(
         if kind == "train":
             ls.last, ls.last_train_s, ls.stall_warned = d, now_s, False
             vals = [d.get("loss"), d.get("grad_norm")]
-            bad = any(isinstance(v, (int, float)) and (math.isnan(v) or math.isinf(v)) for v in vals) or (
-                isinstance(d.get("loss"), (int, float)) and d["loss"] > loss_ceiling)
+            loss_val = d.get("loss")
+            bad = any(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and (math.isnan(v) or math.isinf(v))
+                for v in vals
+            ) or (
+                isinstance(loss_val, (int, float)) and not isinstance(loss_val, bool) and loss_val > loss_ceiling
+            )
             if bad and not ls.loss_warned:
                 ev.append(f"LOCAL LOSS anomaly step={d.get('step')} loss={d.get('loss')} grad_norm={d.get('grad_norm')}")
             ls.loss_warned = bad

@@ -179,6 +179,8 @@ if _TRITON_MXFP8_AVAILABLE:
         @torch.library.custom_op("orrery::mxfp8_quant_row_blocked", mutates_args=())
         def _mxfp8_quant_row_blocked_op(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             M, K = int(x.shape[0]), int(x.shape[1])
+            if M % 32 != 0 or K % 32 != 0:
+                raise ValueError(f"mxfp8_quant_row_blocked requires M and K divisible by 32, got ({M}, {K})")
             n_m = (M + 127) // 128
             n_k = (K + 127) // 128
             q = torch.empty((M, K), device=x.device, dtype=OCP_FP8_FWD_DTYPE)
@@ -201,6 +203,8 @@ if _TRITON_MXFP8_AVAILABLE:
         @torch.library.custom_op("orrery::mxfp8_quant_col_blocked", mutates_args=())
         def _mxfp8_quant_col_blocked_op(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             M, K = int(x.shape[0]), int(x.shape[1])
+            if M % 32 != 0 or K % 32 != 0:
+                raise ValueError(f"mxfp8_quant_col_blocked requires M and K divisible by 32, got ({M}, {K})")
             n_m = (M + 127) // 128
             n_k = (K + 127) // 128
             qt = torch.empty((K, M), device=x.device, dtype=OCP_FP8_FWD_DTYPE)
@@ -225,6 +229,8 @@ if _TRITON_MXFP8_AVAILABLE:
             x: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             M, K = int(x.shape[0]), int(x.shape[1])
+            if M % 32 != 0 or K % 32 != 0:
+                raise ValueError(f"mxfp8_quant_dual_blocked requires M and K divisible by 32, got ({M}, {K})")
             n_m = (M + 127) // 128
             n_k = (K + 127) // 128
             qr = torch.empty((M, K), device=x.device, dtype=OCP_FP8_FWD_DTYPE)

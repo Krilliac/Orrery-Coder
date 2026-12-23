@@ -2758,7 +2758,7 @@ def _compile_or_load_hsaco(arch: str) -> Path:
                 hip_env.setdefault("ROCM_PATH", str(rocm_core))
                 cmd.append(f"--rocm-device-lib-path={bitcode_dir}")
         cmd.extend([str(tmp_src), "-o", str(tmp_hsaco)])
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=hip_env)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=hip_env, timeout=300)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"hipcc failed compiling Orrery ROCm fused kernels for {arch} (rc={proc.returncode}):\n"

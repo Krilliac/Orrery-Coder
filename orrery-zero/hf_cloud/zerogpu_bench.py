@@ -108,37 +108,58 @@ def stage(out_dir: Path = DEFAULT_STAGE_DIR, *, data_dir: Path = DEFAULT_DATA_DI
     import orrery_cloud_train as oct_mod
 
     out = _outside_repo(out_dir, "stage dir")
-    if out.exists():
-        shutil.rmtree(out)
-    (out / "orrery").mkdir(parents=True)
-    for name in SPACE_FILES:
-        shutil.copy2(SPACE_SRC / name, out / name)
-    for name in ORRERY_MODULES:
-        shutil.copy2(REPO_ROOT / "orrery" / name, out / "orrery" / name)
-    manifest_path = Path(data_dir) / "manifest.json"
-    raw = manifest_path.read_bytes()
-    manifest = json.loads(raw)
-    derived, _dropped = oct_mod._derive_subset_manifest(manifest, int(n_shards), hashlib.sha256(raw).hexdigest())
-    shards_out = out / "data" / "shards"
-    shards_out.mkdir(parents=True)
-    for info in derived["shards"]["train_shards"]:
-        shutil.copy2(Path(data_dir) / info["filename"], shards_out / info["filename"])
-    shutil.copy2(Path(data_dir) / "val.bin", shards_out / "val.bin")
-    (shards_out / "manifest.json").write_text(json.dumps(derived, indent=2) + "\n", encoding="utf-8")
-    tok_out = out / "data" / "tokenizer"
-    tok_out.mkdir(parents=True)
-    for p in Path(tokenizer_dir).iterdir():
-        if p.is_file() and p.suffix == ".json":
-            shutil.copy2(p, tok_out / p.name)
-    # The manifest's tokenizer_dir field is informational; scan the stage for absolute home paths and tokens anyway.
-    leaks = []
-    for p in out.rglob("*"):
-        if p.is_file() and p.suffix in (".py", ".md", ".txt", ".json") and p.stat().st_size < 50_000_000:
-            text = p.read_text(encoding="utf-8", errors="replace")
-            if _TOKEN_RE.search(text) or re.search(r"[A-Za-z]:[\\/]+Users[\\/]", text) or "/home/" in text and p.suffix == ".json":
-                leaks.append(str(p.relative_to(out)))
-    if leaks:
-        raise RuntimeError(f"stage contains token-like strings or absolute user paths: {leaks}")
+    tmp = out.with_name(f"{out.name}.staging_tmp")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    try:
+        (tmp / "orrery").mkdir(parents=True)
+        for name in SPACE_FILES:
+            shutil.copy2(SPACE_SRC / name, tmp / name)
+        for name in ORRERY_MODULES:
+            shutil.copy2(REPO_ROOT / "orrery" / name, tmp / "orrery" / name)
+        manifest_path = Path(data_dir) / "manifest.json"
+        raw = manifest_path.read_bytes()
+        manifest = json.loads(raw)
+        derived, _dropped = oct_mod._derive_subset_manifest(manifest, int(n_shards), hashlib.sha256(raw).hexdigest())
+        shards_out = tmp / "data" / "shards"
+        shards_out.mkdir(parents=True)
+        for info in derived["shards"]["train_shards"]:
+            shutil.copy2(Path(data_dir) / info["filename"], shards_out / info["filename"])
+        shutil.copy2(Path(data_dir) / "val.bin", shards_out / "val.bin")
+        (shards_out / "manifest.json").write_text(json.dumps(derived, indent=2) + "\n", encoding="utf-8")
+        tok_out = tmp / "data" / "tokenizer"
+        tok_out.mkdir(parents=True)
+        for p in Path(tokenizer_dir).iterdir():
+            if p.is_file() and p.suffix == ".json":
+                shutil.copy2(p, tok_out / p.name)
+        # The manifest's tokenizer_dir field is informational; scan the stage for absolute home paths and tokens anyway.
+        leaks = []
+        for p in tmp.rglob("*"):
+            if p.is_file() and p.suffix in (".py", ".md", ".txt", ".json") and p.stat().st_size < 50_000_000:
+                text = p.read_text(encoding="utf-8", errors="replace")
+                if _TOKEN_RE.search(text) or re.search(r"[A-Za-z]:[\\/]+Users[\\/]", text) or "/home/" in text and p.suffix == ".json":
+                    leaks.append(str(p.relative_to(tmp)))
+        if leaks:
+            raise RuntimeError(f"stage contains token-like strings or absolute user paths: {leaks}")
+        bak = out.with_name(f"{out.name}.staging_bak")
+        if bak.exists():
+            shutil.rmtree(bak)
+        moved_old = False
+        try:
+            if out.exists():
+                out.rename(bak)
+                moved_old = True
+            tmp.rename(out)
+        except Exception:
+            if moved_old and not out.exists() and bak.exists():
+                bak.rename(out)
+            raise
+        if moved_old and bak.exists():
+            shutil.rmtree(bak, ignore_errors=True)
+    except Exception:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
     files = sorted(str(p.relative_to(out)).replace(os.sep, "/") for p in out.rglob("*") if p.is_file())
     size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
     return {"stage_dir": str(out), "files": len(files), "bytes": size,

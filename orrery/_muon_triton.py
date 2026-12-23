@@ -34,8 +34,12 @@ def _triton_sr_muon_update_kernel(
 
     bits = p_f32.to(_tl.uint32, bitcast=True)
     is_finite = (bits & 0x7F800000) != 0x7F800000
+    sign = bits & 0x80000000
+    mag = bits & 0x7FFFFFFF
     noise = _tl.randint(seed, offs).to(_tl.uint32) & 0xFFFF
-    rounded_bits = (bits + noise) & 0xFFFF0000
+    rounded_mag = (mag + noise) & 0x7FFF0000
+    rounded_mag = _tl.where(rounded_mag > 0x7F7F0000, 0x7F7F0000, rounded_mag)
+    rounded_bits = sign | rounded_mag
     out_f32 = _tl.where(is_finite, rounded_bits, bits).to(_tl.float32, bitcast=True)
     _tl.store(p_ptr + offs, out_f32.to(_tl.bfloat16), mask=mask)
 
@@ -80,8 +84,12 @@ def _triton_momentum_bf16_sr_to_bf16_kernel(
     _tl.store(out_ptr + offs, upd.to(_tl.bfloat16), mask=mask)
     bits = b_new.to(_tl.uint32, bitcast=True)
     is_finite = (bits & 0x7F800000) != 0x7F800000
+    sign = bits & 0x80000000
+    mag = bits & 0x7FFFFFFF
     noise = _tl.randint(seed, offs).to(_tl.uint32) & 0xFFFF
-    rounded_bits = (bits + noise) & 0xFFFF0000
+    rounded_mag = (mag + noise) & 0x7FFF0000
+    rounded_mag = _tl.where(rounded_mag > 0x7F7F0000, 0x7F7F0000, rounded_mag)
+    rounded_bits = sign | rounded_mag
     b_out = _tl.where(is_finite, rounded_bits, bits).to(_tl.float32, bitcast=True)
     _tl.store(buf_ptr + offs, b_out.to(_tl.bfloat16), mask=mask)
 
@@ -117,7 +125,7 @@ def _triton_momentum_int8_to_bf16_kernel(
     safe_scale = _tl.where(rs_finite & (raw_scale > 0.0), raw_scale, 1.0)
     _tl.store(s_ptr + bid, safe_scale)
     scaled = b_masked / safe_scale
-    # Replace NaN/Inf safely before rint & clamp to [-127, 127]
+    # Match quantize_blockwise_int8: map NaN -> 0.0 and let ±Inf clamp to [-127, 127]
     sc_bits = scaled.to(_tl.uint32, bitcast=True)
     sc_nan = (sc_bits & 0x7FFFFFFF) > 0x7F800000
     sc_clean = _tl.where(sc_nan, 0.0, scaled)

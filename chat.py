@@ -71,7 +71,7 @@ def respond(model, tokenizer, messages, device, max_new_tokens):
     model.eval()
     with torch.inference_mode():
         output = model.generate(**inputs, **options)
-    return tokenizer.decode(output[0, width:], skip_special_tokens=True).strip()
+    return tokenizer.decode(output[0, width:], skip_special_tokens=True).rstrip()
 
 
 def load_checkpoint(local, *, trust_remote_code=False, **model_kwargs):

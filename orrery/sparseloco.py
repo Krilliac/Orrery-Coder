@@ -266,11 +266,15 @@ class SparseLoCoCoordinator:
         blob: bytes,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+        if isinstance(local_steps, bool) or local_steps <= 0:
+            raise ValueError(f"local_steps must be positive, got {local_steps!r} from worker {worker_id!r}")
         delta = unpack_sparse_delta(blob, self.weights)
         for k, d in delta.items():
             if not torch.isfinite(d).all():
                 raise ValueError(f"Refusing non-finite delta for tensor {k!r} from worker {worker_id!r}")
         with self.lock:
+            if isinstance(base_version, bool) or base_version < 0 or base_version > self.version:
+                raise ValueError(f"Invalid base_version={base_version} (server version={self.version})")
             staleness = max(0, self.version - base_version)
             # HeLoCo directional alignment against outer momentum trajectory
             dot_num, norm_d, norm_m = 0.0, 0.0, 0.0
@@ -296,7 +300,8 @@ class SparseLoCoCoordinator:
                 m = self.momentum[k]
                 m.mul_(self.outer_momentum).add_(d)
                 # Nesterov outer step: theta <- theta - eff_lr * (d + mu * m)
-                self.weights[k].add_(d + self.outer_momentum * m, alpha=-eff_lr)
+                self.weights[k].add_(d, alpha=-eff_lr)
+                self.weights[k].add_(m, alpha=-eff_lr * self.outer_momentum)
 
             self.version += 1
             self._weights_cache = None

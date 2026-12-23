@@ -35,6 +35,14 @@ def test_anti_cheat_rejects_exit_tampering_dunders_and_allows_list_remove():
     rep = audit_candidate_code(cheat)
     assert not rep.ok and any("hardcoded_lookup_cheat" in v for v in rep.violations)
 
+    for dict_cheat in (
+        "def square(x):\n    return {2: 4, 3: 9}[x]\n",
+        "def square(x):\n    return {2: 4, 3: 9}.get(x, 0)\n",
+        "def square(x):\n    tbl = {2: 4, 3: 9}\n    return tbl[x]\n",
+    ):
+        drep = audit_candidate_code(dict_cheat)
+        assert not drep.ok and any("hardcoded_lookup_cheat" in v for v in drep.violations)
+
     # Legitimate list.remove(x) must NOT be false-flagged
     assert audit_candidate_code("def drop_first(xs, val):\n    xs = list(xs)\n    xs.remove(val)\n    return xs\n").ok
     assert audit_candidate_code("def square(x):\n    return x * x\n").ok

@@ -1776,7 +1776,8 @@ def prepare_shards(
             # Train stream: every row group that is neither the tokenizer's nor validation's.
             assert parquet_files is not None
             excluded_groups = tok_groups | set(val_groups)
-            assert not (tok_groups & set(val_groups)), "tokenizer and validation row groups overlap"
+            if tok_groups & set(val_groups):
+                raise RuntimeError("tokenizer and validation row groups overlap")
             train_rows = sum(rows for f, g, rows in all_groups if (f, g) not in excluded_groups)
             if skip_until > train_rows:
                 raise ValueError(

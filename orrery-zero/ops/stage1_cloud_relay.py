@@ -306,18 +306,18 @@ def main(argv: list[str] | None = None) -> int:
         final_stage = _poll_job_terminal(api, job_id, namespace=ns, poll_seconds=args.poll_seconds)
         if final_stage != "COMPLETED":
             raise RuntimeError(f"Burst {b} ({job_id}) stopped with non-COMPLETED stage: {final_stage}")
-        if b > 1:
-            tmp_meta = Path(args.run_dir) / "cloud_relay" / "_chain_meta"
-            lp = hf_hub_download(
-                repo_id=args.checkpoint_repo,
-                repo_type="model",
-                filename="latest.json",
-                local_dir=str(tmp_meta),
-                force_download=True,
-            )
-            new_step = int(json.loads(Path(lp).read_text(encoding="utf-8")).get("step") or 0)
-            if new_step <= prev_step:
-                raise RuntimeError(f"Burst {b} made zero checkpoint progress ({prev_step} -> {new_step})")
+        tmp_meta = Path(args.run_dir) / "cloud_relay" / "_chain_meta"
+        tmp_meta.mkdir(parents=True, exist_ok=True)
+        lp = hf_hub_download(
+            repo_id=args.checkpoint_repo,
+            repo_type="model",
+            filename="latest.json",
+            local_dir=str(tmp_meta),
+            force_download=True,
+        )
+        new_step = int(json.loads(Path(lp).read_text(encoding="utf-8")).get("step") or 0)
+        if new_step <= prev_step:
+            raise RuntimeError(f"Burst {b} made zero checkpoint progress ({prev_step} -> {new_step})")
     return 0
 
 
