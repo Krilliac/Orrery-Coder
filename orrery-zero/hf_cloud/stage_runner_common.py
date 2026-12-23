@@ -30,6 +30,7 @@ RUNNER_PIP_PACKAGES: tuple[str, ...] = (
     "transformers==5.25.0",
     "safetensors==0.8.0",
     "tokenizers==0.23.3",
+    "flash-linear-attention==0.6.0",
 )
 
 MAX_TAR_MEMBERS: int = 10_000
