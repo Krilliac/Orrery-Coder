@@ -242,16 +242,38 @@ def test_value_residual_gguf_rejects_malformed_lambdas(tmp_path: Path, enabled: 
 @pytest.mark.parametrize(
     "overrides,match",
     [
-        (dict(num_experts=2), "dense"),
         (dict(num_recursions=2), "num_recursions"),
         (dict(trunk_layer_types=["gqa", "deltanet"]), "all-GQA"),
     ],
 )
-def test_value_residual_gguf_config_requires_dense_all_gqa_single_recursion(overrides: dict, match: str):
+def test_value_residual_gguf_config_requires_all_gqa_single_recursion(overrides: dict, match: str):
     cfg = dict(attn_value_residual=True, trunk_layer_types=["gqa", "gqa"])
     cfg.update(overrides)
     with pytest.raises(ValueError, match=match):
         check_exportable_config(cfg, allow_attn_value_residual=True)
+
+
+def test_moe_value_residual_gguf_export_glm4moe(tmp_path: Path):
+    """FlexOlmo MoE with attn_value_residual=True exports glm4moe.attention.value_residual + attn_v_residual tensors."""
+    ckpt_dir = tmp_path / "moe_vr"
+    model = _save_small_model(ckpt_dir, num_experts=3, num_experts_per_tok=2, attn_value_residual=True)
+    with torch.no_grad():
+        model.model.trunk[1].mixer.value_lam.fill_(-1.75)
+    model.save_pretrained(ckpt_dir, safe_serialization=True)
+    _copy_tokenizer(ckpt_dir)
+
+    gguf_path = tmp_path / "moe_vr_f32.gguf"
+    info = export_orrery_to_gguf(ckpt_dir, gguf_path, outtype="f32")
+    assert info["architecture"] == "glm4moe"
+    assert info["num_experts"] == 3
+
+    hdr = read_gguf_header(gguf_path)
+    meta = hdr["metadata"]
+    assert meta["general.architecture"] == "glm4moe"
+    assert meta["glm4moe.attention.value_residual"] is True
+    assert "qwen3.attention.value_residual" not in meta
+    lam = _read_f32_tensor(gguf_path, hdr, "blk.1.attn_v_residual.weight")
+    np.testing.assert_allclose(lam, np.array([-1.75], dtype=np.float32), atol=1e-6)
 
 
 def test_value_residual_stock_hf_export_is_refused(tmp_path: Path):

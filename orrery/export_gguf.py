@@ -685,8 +685,8 @@ def check_exportable_config(
         if not allow_attn_value_residual:
             raise ValueError("Cannot export checkpoint with attn_value_residual=True to stock Qwen3.")
         layers = _collect_layer_prefixes(cfg)
-        if int(cfg.get("num_experts", 1)) != 1 or not layers or any(lt != "gqa" for _, lt in layers):
-            raise ValueError("attn_value_residual=True requires a dense, all-GQA checkpoint for GGUF export.")
+        if not layers or any(lt != "gqa" for _, lt in layers):
+            raise ValueError("attn_value_residual=True requires an all-GQA checkpoint for GGUF export.")
     # Residual-pathway options (U-Net skips, token smear, value embeddings) add paths a Qwen3 graph does not have.
     for flag in ("unet_skips", "smear_gate"):
         if cfg.get(flag, False):
@@ -1019,7 +1019,7 @@ def export_orrery_to_gguf(
         writer.add_uint32(f"{arch}.attention.key_length", head_dim)
         writer.add_uint32(f"{arch}.attention.value_length", head_dim)
         if attn_value_residual:
-            writer.add_bool("qwen3.attention.value_residual", True)
+            writer.add_bool(f"{arch}.attention.value_residual", True)
         writer.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", rms_eps)
         writer.add_float32(f"{arch}.rope.freq_base", rope_theta)
         writer.add_uint32(f"{arch}.rope.dimension_count", head_dim)

@@ -276,3 +276,13 @@ def test_resformer_value_residual_upcycle_and_append(tmp_path: Path):
     assert torch.equal(moe4.state_dict()["model.trunk.1.mixer.value_lam"], moe6.state_dict()["model.trunk.1.mixer.value_lam"])
     assert torch.equal(moe4.state_dict()["model.trunk.0.ffn.router.weight"], moe6.state_dict()["model.trunk.0.ffn.router.weight"][:4])
 
+    # Fine-grained + appended ResFormer MoE exports cleanly to glm4moe GGUF with value_residual!
+    gguf_path = tmp_path / "moe6_vr.gguf"
+    g_info = export_orrery_to_gguf(moe6_dir, gguf_path, outtype="bf16")
+    assert g_info["architecture"] == "glm4moe"
+    meta = read_gguf_header(gguf_path)["metadata"]
+    assert meta["glm4moe.attention.value_residual"] is True
+    assert meta["glm4moe.expert_count"] == 6
+    assert meta["glm4moe.expert_shared_count"] == 4
+
+
