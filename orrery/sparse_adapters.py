@@ -24,6 +24,7 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     output_count = router_count = 0
     for module in modules:
         module._active_branch_expert = None
+        module._force_active_branch_weight = None
         module.router.requires_grad_(True)
         router_count += sum(param.numel() for param in module.router.parameters())
         for expert in module.experts:

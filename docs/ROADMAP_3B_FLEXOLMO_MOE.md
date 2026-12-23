@@ -37,13 +37,47 @@ This roadmap records the verified research upgrades incorporated into **Orrery Z
 - Archive the **Stage 2.5 8K pre-SFT base weights** (`~1.9 GB` BF16 safetensors, prior to SFT, DPO, and MTP). All 3B growth starts from this pre-SFT base so post-growth specialization stays clean, followed by re-running the verified Stage 3A → 3B/3C → 3D pipeline on the 3B checkpoint.
 
 ### Architecture & Function-Preserving Expansion
-- Expand `zero-core-1b-gqa` (`969M` total, `692M` SwiGLU FFN across 20 layers) via `orrery/grow_model.py --num-experts 3 --top-k 2`:
-  - **`3.05B` total parameters:** `969M` frozen shared trunk/FFN (`shared_expert`) + `3 × 692M` full-width routed experts (`0.0` step-0 logit difference verified by `orrery/verify_coder_growth.py`).
-  - **Incremental `N → N+k` Expert Appending (`orrery/grow_model.py --append-experts`):** Ship the `3.05B` (`3`-expert) model first, then bolt on additional specialist experts later (`3 → 4/5/8/...`) while preserving `shared_expert`, existing `experts[0..N-1]`, and `router.weight[:N]` bit-identically (train only the new expert(s) with `--train-expert` + `merge_experts` + router calibration; zero retraining of prior experts).
-  - **Fine-Grained Narrower Routed Experts (`orrery/grow_model.py --expert-intermediate-size F`):** Optional Qwen3/DeepSeek-style finer granularity (`F = 3072` half-width `346M`/expert or `F = 1536` quarter-width `173M`/expert, keeping the trained `6144` dense FFN intact in `shared_expert` with `0.0` step-0 logit diff and direct `glm4moe` GGUF export via `expert_shared_count = shared_ff // F`, e.g., `12 × 1536` = `3.05B` total / `1.31B` active at `top-2`, or `16 × 1536` = `3.74B` total / `~2.3 GB` `Q4_K_M` for 6 GB laptops).
+- Expand `zero-core-1b-gqa` (`968.97M` total, `692.06M` SwiGLU FFN across 20 layers, `intermediate_size=5632`) via streaming `orrery/stream_grow_coder.py --no-engram --num-experts 3 --top-k 2` (or `orrery/grow_model.py` for small models):
+  - **`3.05B` total parameters (`3x1`):** `969M` frozen shared trunk/FFN (`shared_expert`) + `3 × 692.06M` full-width routed experts (`0.0` step-0 logit difference verified by `orrery/verify_coder_growth.py`).
+  - **Streaming `N → N+k` Expert Appending (`orrery/stream_grow_coder.py --append-experts`):** Ship `3x1` first, then progressively append specialist experts (`3x1 → [5x1] → 6x1 → 9x1 → 12x1 → 16x1`) in bounded `<= 8 MiB` host RAM (safe on 31 GB workstations; preserves per-tensor dtypes including FP32 `value_lam` inside BF16 checkpoints, `shared_expert`, existing `experts[0..N-1]`, and `router.weight[:N]` bit-identically).
+  - **Dead-Expert Starvation Fix (`--train-expert-force-route`):** When training newly appended experts (`idx >= 3`) behind already-trained router rows at `N >= 6` with `top_k=2`, zero-initialized router rows otherwise lose `top-2` and starve of gradients. Pass `--train-expert <idx> --train-expert-force-route` (fixed `1 / top_k` branch weight during single-expert training, `train_router=False`), then splice via streaming `orrery/merge_experts.py --shard-mib 1024`, verify with `orrery/verify_coder_growth.py append-base` / `append-updates`, and calibrate routing via `--tune sparse-expert-outputs`.
+  - **Fine-Grained Narrower Routed Experts (`--expert-intermediate-size F`):** Optional Qwen3/DeepSeek-style finer granularity (`F = 2816` half-width `346M`/expert or `F = 1408` quarter-width `173M`/expert, keeping the trained `5632` dense FFN intact in `shared_expert` with `0.0` step-0 logit diff and direct `glm4moe` GGUF export via `expert_shared_count = shared_ff // F`, e.g., `12 × 1408` = `3.05B` total / `1.31B` active at `top-2`).
   - **Nested Memory-Tier Sub-Models (`Nested-MoE`, `arXiv:2612.37744`):** Backward expert ordering and verifier-protected joint distillation allow one fine-grained MoE to slice cleanly into strictly nested intact-expert sub-models spanning `6/8/16/24 GB` VRAM tiers.
   - **Post-Hoc Gated Loop Transformer Adaptation (`GLM-5.4` pattern):** Continued-training adaptation splitting a pretrained base into `Prelude -> Shared Middle Loop (2 passes) -> Coda` (`+40%` effective depth at `0` extra weight VRAM) with zero-initialized per-token progressive update gates and Pass-1 KV cache reuse + `128`-token local Pass-2 sliding window — queued as an additive path on archived `stage25-8k-winner` / 3B MoE once `llama.cpp` standardizes native loop GGUF serving.
   - Keep `use_engram=False`, `num_recursions=1` (until loop GGUF serving matures), `logit_softcap=0.0` for clean GGUF exportability.
+
+### Progressive Specialist Release Ladder (`3x1 → 6x1 → 9x1 → 12x1 → 16x1`, Max Local Ceiling)
+All steps keep VRAM **flat** (`~6.0–7.7 GiB` static via `--train-expert` + `offload_inactive_experts=True`). Each full-width expert (`F=5632`) adds **`+692.06M` params** (`+1.384 GB` BF16 / `~+0.40 GB` `Q4_K_M`). Active params at `top-2` stay constant at **`2.35B`** (`1.66B` at `top-1`; **`1.31B`** with quarter-width `F=1408` equivalents):
+
+| Release | Experts (`F=5632`) | Total Params | BF16 Size | Est. `Q4_K_M` | Target GPU Tier | Cum. New Tok (`2.0B`/exp + `0.5B` router/tier) | Est. Incremental Local Time (`$0`) | Recommended Specialists Added |
+|---|---:|---:|---:|---:|---|---:|---|---|
+| **`3x1`** *(Flagship 6 GB)* | `3` | `3.05B` | `6.09 GB` | `~1.9 GB` | `6 GB` laptop / `16 GB` | `6.5B` | `~4–5 days` | `E0` Systems (Rust/C++/C#), `E1` Python/TS/Web, `E2` Agents/Tools/Math |
+| *`5x1` (Optional middle ground)* | *`5`* | *`4.43B`* | *`8.86 GB`* | *`~2.7 GB`* | *`6 GB` laptop (`16–32K` KV)* | *`11.0B`* | *`+~3 days`* | *`E3` Shell/DevOps/SQL/Infra, `E4` Debugging/Diffs/Tests* |
+| **`6x1`** *(Balanced 6–8 GB)* | `6` | `5.12B` | `10.24 GB` | `~3.1 GB` | `6–8 GB` GPU | `13.0B` | `+~4–5 days` from `3x1` | `E3` Shell/DevOps/CI, `E4` SQL/Data/Schemas, `E5` Debugging/Diffs/Tests |
+| **`9x1`** *(Sweet-spot 8 GB)* | `9` | `7.20B` | `14.39 GB` | `~4.3 GB` | `8 GB` GPU (`ctx=16K`) | `19.5B` | `+~4–5 days` from `6x1` | `E6` Go/Java/JVM, `E7` Security/Audit/Static-Analysis, `E8` Docs/Specs/Prose |
+| **`12x1`** *(Workstation 16 GB)* | `12` | `9.27B` | `18.55 GB` | `~5.5 GB` | `12–16 GB` GPU (`--n-cpu-moe` on `6 GB`) | `26.0B` | `+~4–5 days` from `9x1` | `E9` Embedded/Shaders/GPU-Kernels, `E10` Frontend/UI/CSS/A11y, `E11` Formal/Math/Algorithms |
+| **`16x1`** *(Local RAM Max)* | **`16`** | **`12.04B`** | **`24.08 GB`** | **`~7.1 GB`** | **`16 GB` GPU (`--n-cpu-moe` on `6 GB`)** | **`34.5B`** | **`+~5–6 days` from `12x1`** | `E12` Repo-Scale Refactor/Arch, `E13` Perf/Profiling/Sim, `E14` Multilingual/i18n, `E15` Self-Repair Flywheel (`RED→GREEN`) |
+
+- **Hardware ceiling note (`Main: 31 GB / ~36 GB commit` + `Node1: 48 GB DDR5`):** `12x1` (`18.55 GB` BF16) leaves wide RAM margin on both hosts; **`16x1` (`24.08 GB` BF16)** is the hard single-host local RAM ceiling (`Main` needs unused desktop apps closed; `Node1` holds it comfortably; `20x1` = `29.6 GB` BF16 would push `Main` past safe commit headroom). Stage intermediate `9x1–16x1` BF16 checkpoints on a local volume with **`>= 120–200 GB` free** rather than a tight `~66 GB` runs volume, and prune superseded branch snapshots after verified `merge_experts.py --shard-mib 1024` + `verify_append_updates`.
+- **Diminishing-returns caveat:** Adding experts expands domain capacity with zero extra active compute, but reasoning/recall ceilings stay bounded by the shared `20`-layer / `2048`-dim attention trunk (`~277M` non-FFN params). Expect highest quality-per-day through **`6x1–9x1`**, and re-evaluate against growing a wider dense trunk before going past **`16x1`**.
+- **Joint router calibration ceiling:** On `9x1–16x1`, `--tune sparse-expert-outputs` touches all routed experts simultaneously — run it on `rtx-pro-6000` (96 GB) or `Node1` (`48 GB` DDR5 with CPU offloading) if `Main` VRAM/RAM is tight.
+- **Sonder-Inference `glm4moe` seam:** Mirror `0004-qwen3-value-residual.patch` into `glm4moe` (`glm4moe.attention.value_residual` + `blk.{il}.attn_v_residual.weight`) once the `llama.cpp` submodule/patch target is checked out in `Sonder-Inference`.
+
+### Streaming End-to-End Ladder Commands
+```powershell
+# 1. Initial 1B -> 3x1 upcycle (no Engram, bounded RAM, FP32 value_lam preserved)
+python -m orrery.stream_grow_coder --src stage25-8k-winner --dst moe_3x1_base --num-experts 3 --top-k 2 --no-engram --shard-mib 1024
+# 2. Train each specialist branch (Main + Node1 in parallel, 0% sync; add --train-expert-force-route for idx >= 3!)
+python -m orrery.train_lm --resume moe_3x1_base --train-expert 0 ...
+python -m orrery.train_lm --resume moe_6x1_base --train-expert 3 --train-expert-force-route ...
+# 3. Verify append base & merge branches (bounded <= 8 MiB host RAM)
+python -m orrery.verify_coder_growth append-base --prev moe_3x1_trained --grown moe_6x1_base --out append_3to6.json
+python -m orrery.merge_experts --base moe_6x1_base --expert 3=branch3 --expert 4=branch4 --expert 5=branch5 --shard-mib 1024 --out moe_6x1_merged
+python -m orrery.verify_coder_growth append-updates --grown moe_6x1_base --trained moe_6x1_merged --experts 3,4,5 --out upd_3to6.json
+# 4. Joint router + output calibration, Stage 3 SFT/RLVR/DPO/QAT, then glm4moe GGUF export
+python -m orrery.posttrain_code --model moe_6x1_merged --tune sparse-expert-outputs ...
+python -m orrery.export_gguf --ckpt moe_6x1_final --out moe_6x1_f16.gguf --outtype f16 --quantize Q4_K_M --imatrix moe_6x1_imatrix.dat
+```
 - **Optional v2/3B Architectural Upgrade (`MHAR`, `arXiv:2607.27230`):** broadcast `blk.1..19.attn_v_residual.weight` from `[1]` to `[4]` (one scalar per KV head, `+57` floats, step-0 bit-exact, `-0.063` nats at 1B) once `export_gguf.py` and llama.cpp/Sonder-Inference value-residual patch support `[4]`-vector lambdas.
 
 ### Training Recipe — Strong `6.5B`-Token Budget (Dual 16 GB Local GPUs, `$0` Cloud)
