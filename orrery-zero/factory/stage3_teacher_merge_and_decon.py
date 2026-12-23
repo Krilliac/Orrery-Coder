@@ -167,8 +167,9 @@ def merge_and_clean(
             stats["dpo_drop_empty_or_equal"] += 1
             return
         pk = norm_key(prompt)
+        doc_id = str(row.get("doc_id") or "")
         if is_teacher:
-            if pk in failed_prompts:
+            if (doc_id and doc_id in failed_ids) or pk in failed_prompts:
                 stats[f"dpo_drop_judge_fail:{cat}"] += 1
                 return
             if has_meta_leak(prompt):

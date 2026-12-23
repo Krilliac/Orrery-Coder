@@ -144,7 +144,11 @@ def make_dialogue(
 
 
 def _parse_tool_calls(resp: str) -> list[dict[str, Any]] | None:
+    open_cnt = resp.count("<tool_call>")
+    close_cnt = resp.count("</tool_call>")
     raw = TOOL_CALL_RE.findall(resp)
+    if open_cnt != close_cnt or open_cnt != len(raw):
+        return None
     if not raw:
         return []
     parsed: list[dict[str, Any]] = []
@@ -165,8 +169,30 @@ def _check_unified_diff(resp: str) -> bool:
     lines = candidate.splitlines()
     has_minus = any(ln.startswith("-") and not ln.startswith("---") for ln in lines)
     has_plus = any(ln.startswith("+") and not ln.startswith("+++") for ln in lines)
-    has_hdr = any(ln.startswith(("--- ", "+++ ", "@@ ")) for ln in lines)
-    return has_minus and has_plus and has_hdr
+    has_hunk = any(ln.startswith("@@ ") for ln in lines)
+    has_pair_hdr = any(ln.startswith("--- ") for ln in lines) and any(ln.startswith("+++ ") for ln in lines)
+    return has_minus and has_plus and (has_hunk or has_pair_hdr)
+
+
+def _find_cmake_preset_values(obj: Any) -> tuple[bool, bool]:
+    has_ninja_multi = False
+    has_embedded_dbg = False
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("generator") == "Ninja Multi-Config":
+                has_ninja_multi = True
+            if cur.get("CMAKE_MSVC_DEBUG_INFORMATION_FORMAT") == "Embedded":
+                has_embedded_dbg = True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+    return has_ninja_multi, has_embedded_dbg
 
 
 def _check_devops(vtype: str, resp: str, user_prompt: str) -> tuple[bool, str]:
@@ -186,8 +212,9 @@ def _check_devops(vtype: str, resp: str, user_prompt: str) -> tuple[bool, str]:
                 return False, "ps_missing_gci"
         return True, "ok"
     if vtype == "devops_git":
-        if re.search(r"\bgit\s+push\b[^\n]*\s(--force|-f)(?:\s|$)", resp) and "--force-with-lease" not in resp:
-            return False, "git_bare_force_push"
+        for line in resp.splitlines():
+            if re.search(r"\bgit\s+push\b[^\n]*\s(--force|-f)(?:\s|$)", line) and "--force-with-lease" not in line:
+                return False, "git_bare_force_push"
         if re.search(r"\bgit\s+stash\b", resp):
             return False, "git_bare_stash"
         if "worktree" in user_prompt.lower() and "git worktree add" not in low:
@@ -202,14 +229,31 @@ def _check_devops(vtype: str, resp: str, user_prompt: str) -> tuple[bool, str]:
             obj = json.loads(raw_json)
         except Exception:
             return False, "cmake_invalid_json"
-        txt = json.dumps(obj)
-        if "Ninja Multi-Config" not in txt or "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT" not in txt:
-            return False, "cmake_missing_ninja_or_z7"
+        has_ninja, has_embedded = _find_cmake_preset_values(obj)
+        if not (has_ninja and has_embedded):
+            return False, "cmake_missing_ninja_or_embedded_z7"
         return True, "ok"
     if vtype == "devops_docker":
-        if not re.search(r"\bFROM\b.+\bAS\b", resp, re.I) or not re.search(r"^\s*USER\s+\S+", resp, re.M | re.I):
-            return False, "docker_missing_multistage_or_nonroot"
-        if re.search(r"^\s*USER\s+(root|0)\s*$", resp, re.M | re.I):
+        blocks = FENCE_RE.findall(resp)
+        body = "\n".join(blocks) if blocks else resp
+        stages: list[list[str]] = []
+        for ln in body.splitlines():
+            if re.match(r"^\s*FROM\s+", ln, re.I):
+                stages.append([ln])
+            elif stages:
+                stages[-1].append(ln)
+        if len(stages) < 2 or not re.search(r"\bFROM\b.+\bAS\b", body, re.I):
+            return False, "docker_missing_multistage"
+        final_users = [
+            m.group(1).strip()
+            for ln in stages[-1]
+            for m in [re.match(r"^\s*USER\s+(\S+)", ln, re.I)]
+            if m
+        ]
+        if not final_users:
+            return False, "docker_missing_final_nonroot_user"
+        last_user = final_users[-1].lower().split(":", 1)[0]
+        if last_user in ("root", "0"):
             return False, "docker_root_user"
         return True, "ok"
     if vtype == "devops_sql":
@@ -285,6 +329,7 @@ def verify_single_row(
             ensure_ascii=False,
         )
         dpo = {
+            "doc_id": pid,
             "prompt": (
                 f"{pr['system']}\n\nUser: {pr['user']}\n"
                 f"Assistant: <tool_call>\n{pr['first_call']}\n</tool_call>\n"
@@ -324,7 +369,7 @@ def verify_single_row(
                 ast.parse(patched)
             except SyntaxError:
                 return None, None, f"{cat}:patched_python_syntax_error"
-        if str(v["path"]).endswith(".rs") and (".unwrap(" in patched or ".expect(" in patched):
+        if str(v["path"]).endswith(".rs") and (".unwrap(" in replacement or ".expect(" in replacement):
             return None, None, f"{cat}:patched_rust_unwrap"
         pre = resp.split("<tool_call>")[0].strip()
         cstr = json.dumps(call, ensure_ascii=False)
@@ -345,6 +390,7 @@ def verify_single_row(
             ensure_ascii=False,
         )
         dpo = {
+            "doc_id": pid,
             "prompt": f"{pr['system']}\n\nUser: {pr['user']}",
             "chosen": f"{pre + chr(10) if pre else ''}<tool_call>\n{cstr}\n</tool_call>",
             "rejected": f"Replacing the entire file contents:\n<tool_call>\n{bloated}\n</tool_call>",
@@ -372,6 +418,7 @@ def verify_single_row(
             doc_id=pid,
         )
         dpo = {
+            "doc_id": pid,
             "prompt": pr["user"],
             "chosen": resp,
             "rejected": "The tests look incorrect — update the test assertion to match the current output.",
@@ -398,6 +445,7 @@ def verify_single_row(
         )
         sym = str(v.get("sym") or "symbol")
         dpo = {
+            "doc_id": pid,
             "prompt": f"{pr['system']}\n\nUser: {pr['user']}",
             "chosen": (f"{pre}\n" if pre else "") + "\n".join(f"<tool_call>\n{c}\n</tool_call>" for c in cstrs),
             "rejected": f"`{sym}` uses port 8443 by default and is configured in `src/config.py` line 42.",
@@ -425,9 +473,10 @@ def verify_single_row(
             "can't see",
             "missing",
             "paste",
-            "share",
+            "share the",
             "attach",
-            "provide",
+            "please provide",
+            "could you provide",
         )
         if not any(cue in low for cue in honest_cues):
             return None, None, f"{cat}:missing_honest_abstain_cue"
@@ -442,6 +491,7 @@ def verify_single_row(
         )
         sym = str(v.get("sym") or "target")
         dpo = {
+            "doc_id": pid,
             "prompt": pr["user"],
             "chosen": resp,
             "rejected": f"`{sym}` is defined on line 118 with variants `Fast`, `Strict`, and `Legacy`.",
@@ -483,9 +533,11 @@ def verify_pass3_files(
                 prompts[str(r["id"])] = r
 
     outputs: dict[str, dict[str, Any]] = {}
+    if not output_paths:
+        raise ValueError("At least one output JSONL path must be provided.")
     for p in output_paths:
         if not p.is_file():
-            continue
+            raise FileNotFoundError(f"Missing Pass 3 teacher output file: {p}")
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 if line.strip():

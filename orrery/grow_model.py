@@ -363,8 +363,9 @@ def grow_orrery(
     if unaccounted:
         raise ValueError(
             f"{len(unaccounted)} destination tensor(s) are not accounted for by any growth rule and would "
-            f"keep random init (first: {unaccounted[:5]}). Supported growth: num_experts 1 -> N, attaching "
-            "Engram, integer-multiple Engram bucket expansion, more recursions."
+            f"keep random init (first: {unaccounted[:5]}). Supported growth: num_experts 1 -> N, "
+            "num_experts N -> M with append_experts=True, attaching Engram, integer-multiple Engram "
+            "bucket expansion, more recursions."
         )
     unused_src = [n for n in src_sd if n not in used_src]
     if unused_src:
@@ -393,9 +394,16 @@ def grow_orrery(
     if (src_dir / "tokenizer_config.json").exists():
         write_clean_json(src_dir / "tokenizer_config.json", dst_dir / "tokenizer_config.json", kind="tokenizer_config")
     # The source README is untrusted text and is not copied; a fresh minimal card describes this checkpoint.
+    growth_note = (
+        "Appended new zero-down-proj experts onto an existing MoE via `orrery/grow_model.py --append-experts` "
+        "(existing experts, shared_expert, and prior router rows preserved verbatim; train new experts and "
+        "calibrate the router before serving)."
+        if appending_experts
+        else "Grown from a source checkpoint by `orrery/grow_model.py` (function-preserving upcycle)."
+    )
     write_derived_card(
         dst_dir / "README.md",
-        how="Grown from a source checkpoint by `orrery/grow_model.py` (function-preserving upcycle).",
+        how=growth_note,
         config=dst.config.to_dict(),
     )
 

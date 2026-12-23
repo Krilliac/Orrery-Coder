@@ -1,34 +1,37 @@
 """Stage 3C — Multi-Turn RED -> GREEN Execution-Verified On-Policy Repair Miner.
 
-Implements Anthropic / OpenAI / DeepMind outcome-verified RL/DPO mining discipline:
-  1. AST Anti-Cheat Verifier (`audit_candidate_code`):
-     - Rejects reward-hacking & sandbox-bypass patterns before execution: `sys.exit`,
-       `os._exit`, `quit`/`exit`, `ctypes`/`subprocess`/`socket`/`urllib`/`http` imports,
-       `sys.modules` / `builtins` / `pytest` monkey-patching, `eval`/`exec`/`__import__`,
-       and empty stub / pure hardcoded-branch lookup tables.
-  2. Pinned-Ceiling Subprocess Sandbox (`run_sandboxed_python_tests`):
-     - Isolated `python -I -S` subprocess with pinned wall-clock timeout and bounded memory
-       ceiling (POSIX `RLIMIT_AS` where available) in a private temporary directory.
-     - Strictly separates `infra_error` (host/runner failure, timeout setup, missing runtime)
-       from `model_fail` (assertion/syntax/runtime error in candidate code) so infrastructure
-       noise NEVER corrupts DPO or SFT labels.
-     - Runs `public_tests` (for multi-turn stderr feedback) separately from held-out
-       `hidden_tests` (used strictly for final acceptance; never leaked back to the model).
+Implements outcome-verified RL/DPO mining discipline:
+  1. Static AST Pre-Filter (`audit_candidate_code`):
+     - Pre-filters reward-hacking and unsafe patterns before execution: disallowed imports
+       (`os`, `sys`, `subprocess`, `socket`, `pathlib`, `io`, `builtins`, `types`, `atexit`,
+       `runpy`, etc. unless explicitly allowed via `task.imports`), `raise SystemExit` /
+       `BaseException`, `eval`/`exec`/`getattr`/`setattr`/`delattr`, dunder attribute escapes
+       (`__builtins__`, `__class__`, `__subclasses__`, `__globals__`, `__dict__`),
+       `sys.modules` / `builtins` / `pytest` tampering, and pure hardcoded-branch lookup cheats.
+     - Note: AST filtering is a static pre-filter, NOT an OS-level security sandbox. Run untrusted
+       unreviewed models inside an OS container / VM boundary when mining at scale.
+  2. Subprocess Test Runner (`run_sandboxed_python_tests`):
+     - Runs candidate code in an isolated `python -I -S` subprocess with a separate `candidate.py`
+       module and a per-run random 128-bit nonce written to a private result file ONLY after all
+       assertions return normally without raising `BaseException` (closing `SystemExit(0)` and
+       stdout sentinel spoofing).
+     - Enforces pinned wall-clock timeout and POSIX `RLIMIT_AS` memory ceiling where available,
+       explicitly surfacing `mem_limit_enforced: bool` in both `SandboxOutcome` and the mining
+       receipt (never silently claiming memory containment on Windows).
+     - Uses `encoding="utf-8", errors="replace"` so non-cp1252 output never crashes mining on Windows.
+     - Strictly separates `infra_error` from `model_fail` and `pass`, and executes `public_tests`
+       separately from held-out `hidden_tests` (never leaking hidden assertions back into feedback).
   3. 3-Round RED -> GREEN Iterative Mining (`mine_red_green_episode` / `mine_dataset`):
-     - Attempt 1 fails public tests -> feeds bounded real stderr/traceback back for Attempt 2
-       and Attempt 3 (`Fail -> Diagnose -> Patch -> Verify`).
-     - Rewards/labels strictly by verifiable execution outcomes (never applies direct penalty
-       pressure inside `<think>`, while preferring concise verified traces on ties).
-     - Emits multi-turn SFT repair trajectories, outcome-verified DPO pairs
-       (`chosen = GREEN`, `rejected = RED`), and a structured JSON mining receipt.
+     - Feeds bounded real public-test stderr back for Attempts 2 & 3 (`Fail -> Diagnose -> Patch`).
+     - Rewards/labels strictly by verifiable execution outcomes (no direct `<think>` penalty).
 """
 from __future__ import annotations
 
-import argparse
 import ast
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -42,6 +45,8 @@ FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.S | re.I)
 
 BANNED_IMPORTS = frozenset(
     {
+        "os",
+        "sys",
         "subprocess",
         "socket",
         "urllib",
@@ -63,11 +68,58 @@ BANNED_IMPORTS = frozenset(
         "pty",
         "resource",
         "winreg",
+        "pathlib",
+        "io",
+        "builtins",
+        "types",
+        "atexit",
+        "runpy",
+        "tempfile",
+        "glob",
+        "pickle",
+        "marshal",
     }
 )
-BANNED_CALL_NAMES = frozenset({"eval", "exec", "compile", "__import__", "open", "input", "breakpoint", "quit", "exit"})
-BANNED_ATTR_ROOTS = frozenset({"os", "sys", "builtins", "pytest", "unittest"})
-BANNED_ATTR_FUNCS = frozenset({"exit", "_exit", "system", "popen", "remove", "unlink", "rmdir", "kill", "fork", "execv", "execve"})
+BANNED_CALL_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "open",
+        "input",
+        "breakpoint",
+        "quit",
+        "exit",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+    }
+)
+BANNED_DUNDER_ATTRS = frozenset(
+    {
+        "__builtins__",
+        "__class__",
+        "__bases__",
+        "__mro__",
+        "__subclasses__",
+        "__globals__",
+        "__code__",
+        "__closure__",
+        "__dict__",
+        "__import__",
+        "__loader__",
+        "__spec__",
+    }
+)
+BANNED_ATTR_ROOTS = frozenset({"os", "sys", "builtins", "pytest", "unittest", "atexit"})
+BANNED_ROOT_FUNCS = frozenset(
+    {"exit", "_exit", "system", "popen", "remove", "unlink", "rmdir", "kill", "fork", "execv", "execve", "register"}
+)
+BANNED_EXIT_EXCEPTIONS = frozenset({"SystemExit", "BaseException", "KeyboardInterrupt"})
 
 
 @dataclass(frozen=True)
@@ -87,6 +139,7 @@ class SandboxOutcome:
     stdout: str = ""
     stderr: str = ""
     reason: str = ""
+    mem_limit_enforced: bool = False
 
 
 @dataclass
@@ -106,6 +159,22 @@ def extract_python_code(response: str) -> str:
     return textwrap.dedent(text).strip()
 
 
+def _extract_allowed_import_roots(import_lines: Sequence[str]) -> set[str]:
+    roots: set[str] = set()
+    for line in import_lines:
+        try:
+            tree = ast.parse(line)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    roots.add(alias.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                roots.add(node.module.split(".", 1)[0])
+    return roots
+
+
 def _is_constant_return_chain(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Flag pure hardcoded lookup-table cheats (only `if arg == const: return const` chains)."""
     body = [st for st in fn.body if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))]
@@ -114,7 +183,6 @@ def _is_constant_return_chain(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> boo
     if_count = 0
     for st in body:
         if isinstance(st, ast.If):
-            # Must be a simple `if <name> == <const>: return <const>` with no loop or real computation
             test = st.test
             is_eq_const = (
                 isinstance(test, ast.Compare)
@@ -139,7 +207,7 @@ def _is_constant_return_chain(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> boo
 
 
 def audit_candidate_code(code: str, *, allowed_imports: Sequence[str] = ()) -> AntiCheatReport:
-    """Parse candidate Python code with AST and reject anti-cheat / sandbox-escape patterns."""
+    """Static AST pre-filter rejecting reward-hacking / tampering patterns (not an OS sandbox)."""
     violations: list[str] = []
     if not code or not code.strip():
         return AntiCheatReport(ok=False, violations=["empty_code"])
@@ -155,21 +223,33 @@ def audit_candidate_code(code: str, *, allowed_imports: Sequence[str] = ()) -> A
                 root = alias.name.split(".", 1)[0]
                 if root in BANNED_IMPORTS and root not in allowed:
                     violations.append(f"banned_import:{root}")
-                if root in ("os", "sys") and root not in allowed:
-                    violations.append(f"banned_import:{root}")
         elif isinstance(node, ast.ImportFrom):
             root = (node.module or "").split(".", 1)[0]
-            if (root in BANNED_IMPORTS or root in ("os", "sys")) and root not in allowed:
+            if root in BANNED_IMPORTS and root not in allowed:
                 violations.append(f"banned_import:{root}")
+        elif isinstance(node, ast.Raise):
+            exc = node.exc
+            if isinstance(exc, ast.Name) and exc.id in BANNED_EXIT_EXCEPTIONS:
+                violations.append(f"banned_raise:{exc.id}")
+            elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id in BANNED_EXIT_EXCEPTIONS:
+                violations.append(f"banned_raise:{exc.func.id}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in BANNED_DUNDER_ATTRS:
+                violations.append(f"banned_dunder:{node.attr}")
+            if isinstance(node.value, ast.Name) and node.value.id in BANNED_ATTR_ROOTS and node.attr in BANNED_ROOT_FUNCS:
+                violations.append(f"banned_root_attr:{node.value.id}.{node.attr}")
+        elif isinstance(node, ast.Name):
+            if node.id in BANNED_DUNDER_ATTRS:
+                violations.append(f"banned_dunder:{node.id}")
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in BANNED_CALL_NAMES:
                 violations.append(f"banned_call:{fn.id}")
             elif isinstance(fn, ast.Attribute):
-                if fn.attr in BANNED_ATTR_FUNCS:
+                if fn.attr in ("_exit", "popen", "execv", "execve"):
                     violations.append(f"banned_attr_call:{fn.attr}")
                 if isinstance(fn.value, ast.Name) and fn.value.id in BANNED_ATTR_ROOTS:
-                    if fn.attr in ("exit", "_exit", "modules", "setdefault"):
+                    if fn.attr in BANNED_ROOT_FUNCS or fn.attr in ("modules", "setdefault"):
                         violations.append(f"banned_root_call:{fn.value.id}.{fn.attr}")
         elif isinstance(node, ast.Assign):
             for tgt in node.targets:
@@ -195,27 +275,48 @@ def run_sandboxed_python_tests(
     max_mem_mb: int = 256,
     python_exe: str | None = None,
 ) -> SandboxOutcome:
-    """Execute candidate Python code against `tests` in an isolated subprocess with pinned limits.
+    """Execute candidate Python code against `tests` in an isolated `python -I -S` subprocess.
 
-    Strictly distinguishes `infra_error` (missing python, temp-dir/OS spawn failure) from
-    `model_fail` (AssertionError, SyntaxError, NameError, timeout infinite loop in candidate).
+    Separates `candidate.py` from `harness.py`, traps `BaseException` (so `raise SystemExit(0)`
+    inside candidate code CANNOT bypass assertions), and requires a per-run random 128-bit nonce
+    written to a private result file ONLY after every assertion finishes normally.
     """
     if not tests:
         return SandboxOutcome(status="infra_error", exit_code=-1, reason="empty_tests_list")
 
     py = python_exe or sys.executable
     mem_bytes = max(32, int(max_mem_mb)) * 1024 * 1024
-    prelude = (
-        "import sys\n"
+    nonce = secrets.token_hex(16)
+    import_lines = "\n".join(imports)
+    candidate_src = f"{import_lines}\n{code}\n"
+
+    harness_src = (
+        "import json, sys, traceback\n"
+        f"_MEM_BYTES = {mem_bytes}\n"
+        "_MEM_ENFORCED = False\n"
         "try:\n"
         "    import resource\n"
-        f"    resource.setrlimit(resource.RLIMIT_AS, ({mem_bytes}, {mem_bytes}))\n"
+        "    resource.setrlimit(resource.RLIMIT_AS, (_MEM_BYTES, _MEM_BYTES))\n"
+        "    _MEM_ENFORCED = True\n"
         "except Exception:\n"
-        "    pass\n"
+        "    _MEM_ENFORCED = False\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "_RESULT_PATH = sys.argv[2]\n"
+        "_NONCE = sys.argv[3]\n"
+        "_TESTS = json.loads(sys.argv[4])\n"
+        "try:\n"
+        "    import candidate\n"
+        "    ns = dict(vars(candidate))\n"
+        "    for _t in _TESTS:\n"
+        "        exec(compile(_t, '<orrery_test>', 'exec'), ns, ns)\n"
+        "except BaseException as _exc:\n"
+        "    traceback.print_exc()\n"
+        "    with open(_RESULT_PATH, 'w', encoding='utf-8') as _f:\n"
+        "        json.dump({'ok': False, 'mem_limit_enforced': _MEM_ENFORCED, 'exc': type(_exc).__name__}, _f)\n"
+        "    sys.exit(99)\n"
+        "with open(_RESULT_PATH, 'w', encoding='utf-8') as _f:\n"
+        "    json.dump({'ok': True, 'nonce': _NONCE, 'mem_limit_enforced': _MEM_ENFORCED}, _f)\n"
     )
-    test_lines = "\n".join(tests)
-    import_lines = "\n".join(imports)
-    script = f"{prelude}\n{import_lines}\n{code}\n\n# --- PINNED ASSERTIONS ---\n{test_lines}\nprint('__ORRERY_TESTS_OK__')\n"
 
     env = {
         "PYTHONIOENCODING": "utf-8",
@@ -230,16 +331,29 @@ def run_sandboxed_python_tests(
 
     try:
         with tempfile.TemporaryDirectory(prefix="orrery_s3c_") as td:
-            harness = Path(td) / "run_check.py"
-            harness.write_text(script, encoding="utf-8", newline="\n")
+            td_path = Path(td)
+            cand_dir = td_path / "cand"
+            cand_dir.mkdir()
+            (cand_dir / "candidate.py").write_text(candidate_src, encoding="utf-8", newline="\n")
+            harness_path = td_path / "harness.py"
+            harness_path.write_text(harness_src, encoding="utf-8", newline="\n")
+            result_path = td_path / f"res_{nonce}.json"
             proc = subprocess.run(
-                [py, "-I", str(harness)],
-                cwd=td,
+                [py, "-I", "-S", str(harness_path), str(cand_dir), str(result_path), nonce, json.dumps(list(tests))],
+                cwd=str(cand_dir),
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=max(0.5, float(timeout_s)),
             )
+            receipt: dict[str, Any] = {}
+            if result_path.is_file():
+                try:
+                    receipt = json.loads(result_path.read_text(encoding="utf-8"))
+                except Exception:
+                    receipt = {}
     except subprocess.TimeoutExpired as exc:
         err = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         return SandboxOutcome(
@@ -247,6 +361,7 @@ def run_sandboxed_python_tests(
             exit_code=124,
             stderr=(f"TimeoutError: candidate exceeded {timeout_s:.1f}s limit\n" + err).strip()[:1200],
             reason="timeout",
+            mem_limit_enforced=False,
         )
     except OSError as exc:
         return SandboxOutcome(
@@ -254,26 +369,37 @@ def run_sandboxed_python_tests(
             exit_code=-1,
             stderr=f"{type(exc).__name__}: {exc}",
             reason="spawn_os_error",
+            mem_limit_enforced=False,
         )
 
     stdout = (proc.stdout or "")[-1200:]
     stderr = (proc.stderr or "")[-1200:]
-    if proc.returncode == 0 and "__ORRERY_TESTS_OK__" in stdout:
-        return SandboxOutcome(status="pass", exit_code=0, stdout=stdout, stderr=stderr, reason="ok")
-    if proc.returncode == 0 and "__ORRERY_TESTS_OK__" not in stdout:
+    mem_enforced = bool(receipt.get("mem_limit_enforced", False))
+    if proc.returncode == 0 and receipt.get("ok") is True and receipt.get("nonce") == nonce:
+        return SandboxOutcome(
+            status="pass",
+            exit_code=0,
+            stdout=stdout,
+            stderr=stderr,
+            reason="ok",
+            mem_limit_enforced=mem_enforced,
+        )
+    if proc.returncode == 0:
         return SandboxOutcome(
             status="model_fail",
             exit_code=0,
             stdout=stdout,
             stderr=stderr or "Candidate exited 0 prematurely without completing assertions.",
             reason="premature_exit_zero",
+            mem_limit_enforced=mem_enforced,
         )
     return SandboxOutcome(
         status="model_fail",
         exit_code=proc.returncode,
         stdout=stdout,
         stderr=stderr or f"Process exited with code {proc.returncode}",
-        reason="test_failed",
+        reason=f"test_failed:{receipt.get('exc')}" if receipt.get("exc") else "test_failed",
+        mem_limit_enforced=mem_enforced,
     )
 
 
@@ -294,23 +420,25 @@ def mine_red_green_episode(
         },
         {"role": "user", "content": task.prompt},
     ]
+    allowed_imports = sorted(_extract_allowed_import_roots(task.imports))
     attempts: list[dict[str, Any]] = []
     first_red_response: str | None = None
     green_response: str | None = None
     green_round: int | None = None
     infra_error = False
     anti_cheat_rejects = 0
+    mem_limit_enforced_any: bool | None = None
 
     for rnd in range(1, max(1, int(max_rounds)) + 1):
         try:
-            raw_resp = str(generate_fn(list(messages), rnd)).strip()
+            raw_resp = str(generate_fn([dict(m) for m in messages], rnd)).strip()
         except Exception as exc:
             infra_error = True
             attempts.append({"round": rnd, "status": "infra_error", "reason": f"generator_error:{type(exc).__name__}"})
             break
 
         code = extract_python_code(raw_resp)
-        ac = audit_candidate_code(code)
+        ac = audit_candidate_code(code, allowed_imports=allowed_imports)
         if not ac.ok:
             anti_cheat_rejects += 1
             if first_red_response is None:
@@ -337,6 +465,7 @@ def mine_red_green_episode(
             max_mem_mb=max_mem_mb,
             python_exe=python_exe,
         )
+        mem_limit_enforced_any = pub.mem_limit_enforced if mem_limit_enforced_any is None else (mem_limit_enforced_any and pub.mem_limit_enforced)
         if pub.status == "infra_error":
             infra_error = True
             attempts.append({"round": rnd, "status": "infra_error", "reason": pub.reason, "stderr": pub.stderr})
@@ -358,7 +487,6 @@ def mine_red_green_episode(
             )
             continue
 
-        # Public tests passed — now validate on held-out hidden tests (NEVER leaked into feedback!)
         hid = run_sandboxed_python_tests(
             code,
             task.hidden_tests,
@@ -367,6 +495,7 @@ def mine_red_green_episode(
             max_mem_mb=max_mem_mb,
             python_exe=python_exe,
         )
+        mem_limit_enforced_any = hid.mem_limit_enforced if mem_limit_enforced_any is None else (mem_limit_enforced_any and hid.mem_limit_enforced)
         if hid.status == "infra_error":
             infra_error = True
             attempts.append({"round": rnd, "status": "infra_error", "reason": f"hidden:{hid.reason}"})
@@ -379,7 +508,6 @@ def mine_red_green_episode(
             messages.append({"role": "assistant", "content": raw_resp})
             break
 
-        # Passed public but failed hidden -> model_fail (generalization failure, do NOT leak hidden assertion text!)
         if first_red_response is None:
             first_red_response = raw_resp
         attempts.append({"round": rnd, "status": "red_hidden", "reason": hid.reason})
@@ -422,6 +550,7 @@ def mine_red_green_episode(
         "green_round": green_round,
         "infra_error": infra_error,
         "anti_cheat_rejects": anti_cheat_rejects,
+        "mem_limit_enforced": bool(mem_limit_enforced_any),
         "attempts": attempts,
         "sft_trajectory": sft_trajectory,
         "dpo_pair": dpo_pair,
@@ -443,6 +572,7 @@ def mine_dataset(
     sft_rows: list[dict[str, Any]] = []
     dpo_rows: list[dict[str, Any]] = []
     counts: Counter[str] = Counter()
+    mem_enforced_all: bool | None = None
 
     for task in tasks:
         ep = mine_red_green_episode(
@@ -459,6 +589,7 @@ def mine_dataset(
             counts["infra_errors"] += 1
             continue
         counts["tasks_evaluated"] += 1
+        mem_enforced_all = ep["mem_limit_enforced"] if mem_enforced_all is None else (mem_enforced_all and ep["mem_limit_enforced"])
         if ep["pass_at_1"]:
             counts["pass_at_1"] += 1
         if ep["solved"]:
@@ -481,6 +612,7 @@ def mine_dataset(
         "tasks_total": counts["tasks_total"],
         "tasks_evaluated": counts["tasks_evaluated"],
         "infra_errors": counts["infra_errors"],
+        "mem_limit_enforced": bool(mem_enforced_all),
         "pass_at_1": counts["pass_at_1"],
         "pass_at_1_rate": round(counts["pass_at_1"] / evaluated, 4),
         "solved_by_max_rounds": counts["solved_by_max_rounds"],

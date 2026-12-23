@@ -806,7 +806,7 @@ def test_model_card_only_claims_enabled_features(run_env):
     for phrase in ("dylu", "sparseloco", "flexolmo", "deltanet", "newton-schulz"):
         assert phrase not in lowered, f"card prose mentions {phrase!r} which this checkpoint does not use"
     assert "engram.place_table_on_cpu" not in card
-    assert "transformers>=5.24" in card
+    assert "transformers>=5.25.0" in card
     assert "synthetic/unit-test" in card
     assert "revision" in lowered
     assert "fineweb" not in lowered, "the card must name the dataset the shards were built from"

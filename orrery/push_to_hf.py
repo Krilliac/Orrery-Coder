@@ -64,7 +64,7 @@ CONFIG_FEATURE_TAGS = (
 )
 # Feature tags that depend on how the checkpoint was trained (recorded in training_metrics.json).
 TRAINING_FEATURE_TAGS = ("muon", "sparseloco")
-TRANSFORMERS_REQUIREMENT = "transformers>=5.24"
+TRANSFORMERS_REQUIREMENT = "transformers>=5.25.0"
 
 DELTA_PILLAR_KEYS = (
     "use_adaptive_loop",

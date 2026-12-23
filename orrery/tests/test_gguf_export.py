@@ -275,6 +275,13 @@ def test_moe_value_residual_gguf_export_glm4moe(tmp_path: Path):
     lam = _read_f32_tensor(gguf_path, hdr, "blk.1.attn_v_residual.weight")
     np.testing.assert_allclose(lam, np.array([-1.75], dtype=np.float32), atol=1e-6)
 
+    # Verify ResFormer quantization protection also applies to glm4moe value_lambdas
+    from orrery.export_gguf import resformer_quantize_tensor_types
+
+    overrides = resformer_quantize_tensor_types({1: -1.75}, quantize="Q4_K_M")
+    assert ("blk.0.attn_v.weight", "f16") in overrides
+    assert ("blk.1.attn_v.weight", "q8_0") in overrides
+
 
 def test_value_residual_stock_hf_export_is_refused(tmp_path: Path):
     ckpt_dir = tmp_path / "value_residual"
