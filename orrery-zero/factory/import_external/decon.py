@@ -1000,7 +1000,7 @@ class DeconSuite:
                 continue
             seeds["token_ast"] = ren
             break
-        del ast_candidates
+        ast_candidates.clear()
         if require_token_ast:
             silent = sorted(l for l in ast_present if not ast_by_lang.get(l))
             if silent:  # a language with a grammar mapping and records in the freeze that yields nothing is an inert tier

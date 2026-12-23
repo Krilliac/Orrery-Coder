@@ -598,9 +598,13 @@ def build_dual_node_sizing_plan() -> dict[str, Any]:
         export_info = assess_export_and_serving_compatibility(cfg)
         growth_info = assess_growth_compatibility(cfg)
         opt_grp = budgets["optimizer_groups"]
+        cfg_dict = cfg.to_dict()
+        # Drop environment-volatile transformers runtime version so the committed
+        # sizing plan stays deterministic across transformers security updates.
+        cfg_dict.pop("transformers_version", None)
         presets[name] = {
             "description": desc,
-            "config": cfg.to_dict(),
+            "config": cfg_dict,
             "parameter_summary": opt_grp["parameter_summary"],
             "optimizer_groups": {
                 "muon_params": opt_grp["muon_params"],

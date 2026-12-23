@@ -9,7 +9,15 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from orrery.average_checkpoints import AverageError, average_checkpoints, main, make_weights, sha256_file
+from orrery.average_checkpoints import (
+    AverageError,
+    _read_milestone_tokens,
+    average_checkpoints,
+    main,
+    make_weights,
+    sha256_file,
+)
+from orrery.release_hygiene import CANONICAL_AUTO_MAP, REMOTE_CODE_FILES, audit_release_json
 
 CFG = {"model_type": "orrery", "hidden_size": 8, "num_hidden_layers": 2}
 
@@ -42,8 +50,11 @@ def test_identical_models_average_to_themselves(tmp_path: Path) -> None:
     for k in t:
         assert got[k].dtype == t[k].dtype
         assert torch.equal(got[k], t[k]), k
-    assert json.loads((tmp_path / "out" / "config.json").read_text()) == CFG
+    assert json.loads((tmp_path / "out" / "config.json").read_text()) == {**CFG, "auto_map": CANONICAL_AUTO_MAP}
     assert (tmp_path / "out" / "tokenizer.json").read_text() == "TOK"
+    for py_name in REMOTE_CODE_FILES:
+        assert (tmp_path / "out" / py_name).is_file(), f"missing canonical {py_name}"
+    assert audit_release_json(tmp_path / "out") == []
     assert receipt["tensor_count"] == 4
 
 
@@ -150,3 +161,39 @@ def test_cli_refuses_weights_with_ema_and_out_equal_to_an_input(tmp_path: Path, 
     err = capsys.readouterr().err
     assert "REFUSED" in err and "same folder" in err
     assert not (tmp_path / "o").exists()
+
+
+def test_copies_canonical_remote_code_and_scrubs_untrusted_pointers(tmp_path: Path) -> None:
+    t = _tensors(1)
+    dirty_cfg = {
+        **CFG,
+        "auto_map": {"AutoModelForCausalLM": "attacker/evil--payload.EvilModel"},
+        "custom_pipelines": {"text-generation": {"impl": "attacker/evil--pipe.Pipe"}},
+    }
+    a = _write(tmp_path, "a", t, cfg=dirty_cfg)
+    b = _write(tmp_path, "b", t, cfg=dirty_cfg)
+    # Plant a stale/tampered remote code file and dirty tokenizer_config in dirs[-1]
+    (b / "configuration_orrery.py").write_text("# TAMPERED\n", encoding="utf-8")
+    (b / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "EvilTokenizer", "auto_map": {"AutoTokenizer": ["attacker/evil--tok.T", None]}}),
+        encoding="utf-8",
+    )
+    (a / "milestone.json").write_text(json.dumps({"committed_tokens": 0, "tokens_seen": 999}), encoding="utf-8")
+    (b / "milestone.json").write_text(json.dumps({"committed_tokens": 1000}), encoding="utf-8")
+    assert _read_milestone_tokens([a, b]) == [0.0, 1000.0]
+
+    out = tmp_path / "out_clean"
+    receipt = average_checkpoints([a, b], out, mode="wsm-linear")
+    assert receipt["mode"] == "wsm-linear"
+    # Canonical repo files overwrite tampered source files
+    repo_cfg_py = (Path(__file__).resolve().parent.parent / "configuration_orrery.py").read_text(encoding="utf-8")
+    assert (out / "configuration_orrery.py").read_text(encoding="utf-8") == repo_cfg_py
+    for py_name in REMOTE_CODE_FILES:
+        assert (out / py_name).is_file()
+    out_cfg = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert out_cfg["auto_map"] == CANONICAL_AUTO_MAP
+    assert "custom_pipelines" not in out_cfg
+    out_tok = json.loads((out / "tokenizer_config.json").read_text(encoding="utf-8"))
+    assert "auto_map" not in out_tok
+    assert out_tok["tokenizer_class"] == "PreTrainedTokenizerFast"
+    assert audit_release_json(out) == []

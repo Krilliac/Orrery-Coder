@@ -496,7 +496,7 @@ def cmd_microprof(args: argparse.Namespace) -> int:
                 row: dict[str, Any] = {"shape": [m, k, n]}
                 a_bf16 = torch.randn((m, k), device=device, dtype=torch.bfloat16)
                 b_bf16 = torch.randn((n, k), device=device, dtype=torch.bfloat16)
-                ms = bench_fn(lambda: torch.mm(a_bf16, b_bf16.t()))
+                ms = bench_fn(lambda a=a_bf16, b=b_bf16: torch.mm(a, b.t()))
                 row["bf16_ms"] = round(ms, 4)
                 row["bf16_tflops"] = round(flops / (ms * 1e-3) / 1e12, 2)
 
@@ -514,7 +514,7 @@ def cmd_microprof(args: argparse.Namespace) -> int:
                 ]:
                     try:
                         ms_f = bench_fn(
-                            lambda ta=ta, tb=tb, fa=fa: torch._scaled_mm(
+                            lambda ta=ta, tb=tb, fa=fa, sa=sa, sb=sb: torch._scaled_mm(
                                 ta, tb.t(), scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16, use_fast_accum=fa
                             )
                         )
@@ -528,8 +528,8 @@ def cmd_microprof(args: argparse.Namespace) -> int:
                     sa_r = torch.ones((m, 1), device=device, dtype=torch.float32)
                     sb_r = torch.ones((1, n), device=device, dtype=torch.float32)
                     ms_r = bench_fn(
-                        lambda: torch._scaled_mm(
-                            a_e4, b_e4.t(), scale_a=sa_r, scale_b=sb_r, out_dtype=torch.bfloat16, use_fast_accum=False
+                        lambda a=a_e4, b=b_e4, sa_r=sa_r, sb_r=sb_r: torch._scaled_mm(
+                            a, b.t(), scale_a=sa_r, scale_b=sb_r, out_dtype=torch.bfloat16, use_fast_accum=False
                         )
                     )
                     row["e4_e4_rowwise_ms"] = round(ms_r, 4)

@@ -561,6 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--prompt", default=None, help="Run a single completion and exit")
     ap.add_argument("--smoke", action="store_true", help="Run the math_utils.py def square smoke check and exit")
     ap.add_argument("--no-startup-smoke", action="store_true", help="Skip startup smoke completion in interactive mode")
+    ap.add_argument("--show-special-tokens", action="store_true", help="Keep special tokens visible in --chat output (useful for leak audits)")
     ap.add_argument("--no-trust-remote-code", action="store_true", help="Use in-repo orrery.modeling_orrery instead of checkpoint .py files")
     return ap
 
@@ -651,7 +652,7 @@ def main(argv: list[str] | None = None) -> int:
             temperature=args.temperature,
             repetition_penalty=args.repetition_penalty,
             stream=True,
-            skip_special_tokens=args.chat,
+            skip_special_tokens=args.chat and not args.show_special_tokens,
         )
         print(f"\n[{n_new} tok in {dt:.2f}s = {n_new / max(dt, 1e-6):.2f} tok/s]", flush=True)
         return 0

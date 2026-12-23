@@ -1,0 +1,101 @@
+name: lint-security
+
+# Fast static Python lint (ruff), pre-merge CVE scan (pip-audit), and GitHub Actions
+# workflow linter (actionlint) running on every PR and push to main.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  RUFF_VERSION: "0.17.8"
+  PIP_AUDIT_VERSION: "2.10.1"
+  ACTIONLINT_VERSION: "1.7.12"
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+
+jobs:
+  ruff:
+    name: ruff syntax & unused-code check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pinned ruff
+        shell: bash
+        run: python -m pip install "ruff==${RUFF_VERSION}"
+      - name: Repo-wide critical Python checks (syntax/undefined names)
+        shell: bash
+        run: ruff check --target-version py312 --select E9,F63,F7,F82 .
+      - name: Strict unused imports/vars on release pipeline & console modules
+        shell: bash
+        run: |
+          ruff check --target-version py312 --select E9,F63,F7,F82,F401,F841 \
+            console.py \
+            orrery/average_checkpoints.py \
+            orrery/grow_model.py \
+            orrery/stage3c_red_green_miner.py \
+            orrery/eval_stage3f_pentest.py \
+            orrery-zero/factory/verify_pass3_pack.py \
+            orrery-zero/factory/test_verify_pass3_pack.py \
+            orrery/tests/test_grow_experts.py \
+            orrery/tests/test_stage3c_red_green_miner.py \
+            orrery/tests/test_eval_stage3f_pentest.py \
+            orrery/tests/ci_llamacpp_gguf_smoke.py \
+            orrery/tests/ci_real_1b_cpu_smoke.py \
+            tests/test_console.py \
+            tests/test_console_and_pipeline_e2e.py
+
+  pip-audit:
+    name: pip-audit CVE scan (requirements-ci.txt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pinned pip-audit
+        shell: bash
+        run: python -m pip install "pip-audit==${PIP_AUDIT_VERSION}"
+      - name: Audit pinned CI requirements + torch against PyPI/OSV advisories
+        shell: bash
+        run: |
+          set -euo pipefail
+          torch_pin="$(grep -E '^torch==' requirements.txt | head -n 1 | tr -d '\r')"
+          printf '%s\n' "$torch_pin" > "$RUNNER_TEMP/req-torch.txt"
+          pip-audit --no-deps --disable-pip -r "$RUNNER_TEMP/req-torch.txt" -r requirements-ci.txt
+
+  actionlint:
+    name: actionlint workflow validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download, SHA-256 verify, and run pinned actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" .github/workflows/*.yml

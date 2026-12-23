@@ -12,8 +12,9 @@ apart) is a free-gain candidate before the decay; this is the tool that builds t
   dtype; non floating tensors must be identical in every input and are copied.
 * It refuses inputs whose ``config.json``, ``tokenizer.json`` (and ``tokenizer_config.json``), tensor names, shapes
   or dtypes differ, and non finite results.
-* It writes ``model.safetensors`` and ``config.json`` (and the tokenizer files, ``generation_config.json`` when the
-  first input has them) plus ``average_receipt.json``: inputs, their sha256, the weights, the output sha256.
+* It writes ``model.safetensors`` and ``config.json`` (and the tokenizer files / ``generation_config.json`` from the
+  last input directory ``dirs[-1]`` when present, plus canonical repo-owned ``REMOTE_CODE_FILES`` and scrubbed JSON
+  metadata) plus ``average_receipt.json``: inputs, their sha256, the weights, the output sha256.
 
 Usage::
 
@@ -23,9 +24,11 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -35,9 +38,18 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from orrery.release_hygiene import audit_release_json, copy_remote_code, scrub_release_files
+
 WEIGHTS_NAME = "model.safetensors"
 RECEIPT_NAME = "average_receipt.json"
-SIDE_FILES = ("tokenizer.json", "tokenizer_config.json", "generation_config.json")
+SIDE_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "generation_config.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "tokenizer_build.json",
+)
 MATCHED_FILES = ("tokenizer.json",)
 _BENIGN_CONFIG_KEYS = frozenset({"transformers_version"})
 
@@ -90,7 +102,12 @@ def _read_milestone_tokens(dirs: Sequence[Path]) -> list[float] | None:
             data = _read_json(mp)
         except Exception:
             return None
-        tok = data.get("committed_tokens") or data.get("global_tokens_seen") or data.get("tokens_seen")
+        tok = None
+        for key in ("committed_tokens", "global_tokens_seen", "tokens_seen"):
+            val = data.get(key)
+            if val is not None:
+                tok = val
+                break
         if tok is None or not math.isfinite(float(tok)):
             return None
         vals.append(float(tok))
@@ -237,29 +254,28 @@ def average_checkpoints(
     out.mkdir(parents=True, exist_ok=True)
 
     averaged: dict[str, torch.Tensor] = {}
-    handles = [safe_open(str(f), framework="pt", device="cpu") for f in files]
-    try:
+    with contextlib.ExitStack() as stack:
+        handles = [stack.enter_context(safe_open(str(f), framework="pt", device="cpu")) for f in files]
         for key in sorted(table):
             first = handles[0].get_tensor(key)
             if not first.dtype.is_floating_point:
-                for h, f in zip(handles[1:], files[1:]):
+                for h, f in zip(handles[1:], files[1:], strict=True):
                     if not torch.equal(first, h.get_tensor(key)):
                         raise AverageError(f"non floating tensor {key!r} differs in {f}; it cannot be averaged")
                 averaged[key] = first.clone()
                 continue
             acc = first.to(torch.float64).mul_(w[0])
-            for h, wi in zip(handles[1:], w[1:]):
+            for h, wi in zip(handles[1:], w[1:], strict=True):
                 acc.add_(h.get_tensor(key).to(torch.float64), alpha=wi)
             if not bool(torch.isfinite(acc).all()):
                 raise AverageError(f"tensor {key!r} has non finite values in the average")
             averaged[key] = acc.to(first.dtype).contiguous()
             del acc
-    finally:
-        for h in handles:
-            h.__exit__(None, None, None)
 
     weights_out = out / WEIGHTS_NAME
-    save_file(averaged, str(weights_out), metadata={"format": "pt"})
+    weights_tmp = out / f"{WEIGHTS_NAME}.tmp"
+    save_file(averaged, str(weights_tmp), metadata={"format": "pt"})
+    os.replace(weights_tmp, weights_out)
     n_tensors = len(averaged)
     del averaged
     src_meta_dir = dirs[-1]
@@ -267,6 +283,11 @@ def average_checkpoints(
     for name in SIDE_FILES:
         if (src_meta_dir / name).is_file():
             shutil.copyfile(src_meta_dir / name, out / name)
+    copy_remote_code(out)
+    scrub_release_files(out)
+    hygiene_problems = audit_release_json(out)
+    if hygiene_problems:
+        raise AverageError(f"release hygiene audit failed on averaged checkpoint: {hygiene_problems}")
 
     receipt = {
         "schema": "orrery-checkpoint-average-v1",
@@ -274,7 +295,7 @@ def average_checkpoints(
         "ema_decay": ema_decay if (weights is None and mode == "ema") else None,
         "inputs": [
             {"path": str(f), "sha256": sha256_file(f), "weight": wi, "order": i}
-            for i, (f, wi) in enumerate(zip(files, w))
+            for i, (f, wi) in enumerate(zip(files, w, strict=True))
         ],
         "config_sha256": sha256_file(out / "config.json"),
         "tensor_count": n_tensors,

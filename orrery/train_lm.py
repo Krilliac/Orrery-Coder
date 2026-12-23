@@ -62,7 +62,10 @@ import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from orrery.family_mix import FamilySpec
 
 import torch
 import torch.distributed as dist

@@ -1,0 +1,85 @@
+name: gguf-llamacpp-smoke
+
+# Real llama.cpp GGUF load, llama-quantize (--tensor-type ResFormer flag check), and
+# CPU token generation for both Dense (qwen3) and fine-grained FlexOlmo MoE (glm4moe).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - orrery/export_gguf.py
+      - orrery/formats.py
+      - orrery/grow_model.py
+      - orrery/modeling_orrery.py
+      - orrery/configuration_orrery.py
+      - orrery/tests/ci_llamacpp_gguf_smoke.py
+      - .github/workflows/gguf-llamacpp-smoke.yml
+  pull_request:
+    paths:
+      - orrery/export_gguf.py
+      - orrery/formats.py
+      - orrery/grow_model.py
+      - orrery/modeling_orrery.py
+      - orrery/configuration_orrery.py
+      - orrery/tests/ci_llamacpp_gguf_smoke.py
+      - .github/workflows/gguf-llamacpp-smoke.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gguf-llamacpp-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VISIBLE_DEVICES: "-1"
+  HIP_VISIBLE_DEVICES: "-1"
+  PYTHONUTF8: "1"
+  TORCH_VERSION: "2.14.1"
+  PIP_VERSION: "26.3"
+  LLAMA_TAG: "b13638"
+  LLAMA_TARBALL: "llama-b13638-bin-ubuntu-x64.tar.gz"
+  LLAMA_SHA256: "62c807f09f4450e346cbd288115e13950ff49f4ff8ad6bf86650ed4eb7aa09e4"
+
+jobs:
+  llamacpp-gguf-cpu:
+    name: real llama.cpp GGUF quantize + infer (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Install CPU torch and CI subset
+        shell: bash
+        run: |
+          python -m pip install "pip==${PIP_VERSION}"
+          python -m pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-ci.txt
+      - name: Cache pinned llama.cpp Linux x64 CPU binaries
+        id: llama-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/llama-cpp-${{ env.LLAMA_TAG }}
+          key: llama-cpp-ubuntu-x64-${{ env.LLAMA_TAG }}-${{ env.LLAMA_SHA256 }}
+      - name: Download and SHA-256 verify pinned llama.cpp release
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/llama-cpp-${LLAMA_TAG}"
+          mkdir -p "$dest"
+          archive="$RUNNER_TEMP/${LLAMA_TARBALL}"
+          curl -fsSL -o "$archive" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/${LLAMA_TARBALL}"
+          echo "${LLAMA_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$dest"
+          rm -f "$archive"
+      - name: Run Dense (qwen3) + MoE (glm4moe) GGUF export, llama-quantize, and CPU inference
+        shell: bash
+        run: |
+          python orrery/tests/ci_llamacpp_gguf_smoke.py --llama-bin-dir "$RUNNER_TEMP/llama-cpp-${LLAMA_TAG}"

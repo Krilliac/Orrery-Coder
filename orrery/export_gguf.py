@@ -44,7 +44,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from collections.abc import Callable, KeysView
+from collections.abc import Callable, KeysView, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any

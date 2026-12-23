@@ -1,0 +1,109 @@
+name: real-model-cpu-smoke
+
+# Exercises the actual published Orrery 1B Hugging Face weights via console.py on CPU
+# (smoke completion + ChatML + raw FIM + Stage 3F token-glitch check). Runs on manual
+# dispatch, weekly schedule, or published releases so PRs stay offline and fast.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "HF repo id (leave blank for console.py DEFAULT_REPO)"
+        required: false
+        default: ""
+      revision:
+        description: "Pinned HF commit SHA (leave blank for console.py DEFAULT_REVISION)"
+        required: false
+        default: ""
+      subfolder:
+        description: "Checkpoint subfolder (leave blank for console.py DEFAULT_SUBFOLDER)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 9 * * 1"
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-model-cpu-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VISIBLE_DEVICES: "-1"
+  HIP_VISIBLE_DEVICES: "-1"
+  PYTHONUTF8: "1"
+  TORCH_VERSION: "2.14.1"
+  PIP_VERSION: "26.3"
+
+jobs:
+  cpu-console-1b:
+    name: real 1B CPU console smoke (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Install CPU torch and CI subset
+        shell: bash
+        run: |
+          python -m pip install "pip==${PIP_VERSION}"
+          python -m pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-ci.txt
+      - name: Compute Hugging Face cache key
+        id: cache-key
+        shell: bash
+        env:
+          INPUT_MODEL: ${{ github.event.inputs.model || '' }}
+          INPUT_REVISION: ${{ github.event.inputs.revision || '' }}
+          INPUT_SUBFOLDER: ${{ github.event.inputs.subfolder || '' }}
+        run: |
+          key="$(printf '%s\0%s\0%s' "$INPUT_MODEL" "$INPUT_REVISION" "$INPUT_SUBFOLDER" | sha256sum | cut -d' ' -f1)"
+          echo "key=${key:0:24}" >> "$GITHUB_OUTPUT"
+      - name: Cache Hugging Face snapshot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hf-cache
+          key: orrery-hf-1b-${{ steps.cache-key.outputs.key }}-${{ hashFiles('console.py') }}
+      - name: Run real 1B CPU console smoke + token-glitch audit
+        shell: bash
+        env:
+          HF_HOME: ${{ runner.temp }}/hf-cache
+          INPUT_MODEL: ${{ github.event.inputs.model || '' }}
+          INPUT_REVISION: ${{ github.event.inputs.revision || '' }}
+          INPUT_SUBFOLDER: ${{ github.event.inputs.subfolder || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_MODEL" && ! "$INPUT_MODEL" =~ ^krill156/[A-Za-z0-9._-]+$ ]]; then
+            echo "Refusing untrusted model repo outside krill156/*: $INPUT_MODEL" >&2
+            exit 2
+          fi
+          if [[ -n "$INPUT_REVISION" && ! "$INPUT_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Refusing unpinned revision (must be 40-char lowercase hex SHA): $INPUT_REVISION" >&2
+            exit 2
+          fi
+          if [[ -n "$INPUT_SUBFOLDER" && ( "$INPUT_SUBFOLDER" == *".."* || "$INPUT_SUBFOLDER" == -* || "$INPUT_SUBFOLDER" == /* ) ]]; then
+            echo "Refusing unsafe subfolder path: $INPUT_SUBFOLDER" >&2
+            exit 2
+          fi
+          python orrery/tests/ci_real_1b_cpu_smoke.py \
+            --model="$INPUT_MODEL" \
+            --revision="$INPUT_REVISION" \
+            --subfolder="$INPUT_SUBFOLDER" \
+            --threads 4 \
+            --dtype fp32 \
+            --out-json "$RUNNER_TEMP/real_1b_cpu_smoke_receipt.json"
+      - name: Upload real 1B CPU smoke receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: real-1b-cpu-smoke-receipt
+          path: ${{ runner.temp }}/real_1b_cpu_smoke_receipt.json
+          if-no-files-found: ignore

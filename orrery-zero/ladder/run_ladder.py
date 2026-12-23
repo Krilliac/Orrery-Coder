@@ -1839,7 +1839,7 @@ def run_one(
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = prev_tf32
         if train_loader is not None:
             train_loader.close()
-        del model, opt, train_loader
+        model = opt = train_loader = None
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()

@@ -356,7 +356,7 @@ def launcher_unavailable_reason() -> str:
     return ""
 
 
-def sample_scratch(prefix: str) -> Optional[str]:
+def sample_scratch(prefix: str) -> str | None:
     """A fresh 0700 per-launch directory inside the label's scratch parent, or ``None`` when no launcher is configured."""
     if launcher_unavailable_reason():
         return None
