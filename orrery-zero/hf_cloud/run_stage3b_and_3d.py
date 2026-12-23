@@ -21,6 +21,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from stage_runner_common import (
+    copy_file_atomic,
     bootstrap_runtime,
     publish_dir_atomic,
     resolve_env_path,
@@ -143,10 +144,11 @@ def main() -> None:
         dpo_elapsed = round(time.time() - t0, 1)
 
         dpo_best = local_dpo / "best"
+        publish_dir_atomic(dpo_best, BUCKET_DPO, bucket_root=BUCKET)
+        # Keep `dpo_best` untouched (preserves `export_integrity.json` file manifest); store metrics alongside.
         metrics_file = local_dpo / "metrics.jsonl"
         if metrics_file.is_file():
-            shutil.copy2(metrics_file, dpo_best / "dpo_metrics.jsonl")
-        publish_dir_atomic(dpo_best, BUCKET_DPO, bucket_root=BUCKET)
+            copy_file_atomic(metrics_file, BUCKET_DPO.parent / f"{BUCKET_DPO.name}_metrics.jsonl")
         print(f"STAGE3B_DPO_COMPLETE in {dpo_elapsed}s -> {BUCKET_DPO}", flush=True)
 
         if RUN_MTP:

@@ -146,7 +146,9 @@ def main() -> None:
             local_run, total_tokens=TOTAL_TOKENS, resume_state=resume_state
         )
 
-        syncer = CheckpointSyncThread(local_run, BUCKET_RUN, interval_s=SYNC_INTERVAL_S)
+        syncer = CheckpointSyncThread(
+            local_run, BUCKET_RUN, interval_s=SYNC_INTERVAL_S, seed_from_local=(resume_state == "latest")
+        )
         syncer.start()
         t0 = time.time()
         try:

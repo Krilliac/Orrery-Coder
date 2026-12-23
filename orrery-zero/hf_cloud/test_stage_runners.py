@@ -87,16 +87,19 @@ def test_runner_parsers_match_real_cli_contracts(tmp_path: Path) -> None:
         train_lm._validate_run_args(ns)
 
 
-def test_bucket_checkpoint_roundtrip_and_path_injection_blocked(tmp_path: Path) -> None:
+def test_bucket_checkpoint_roundtrip_and_path_injection_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from orrery.checkpointing import resolve_resume_target
 
+    # Real `orrery.train_lm` layout: `local_run/metrics.jsonl` + `local_run/runs/<run_id>/state.step*.pt`.
     local_run = tmp_path / "local_run"
     bucket_run = tmp_path / "bucket_run"
     rel = "runs/20261223T190000-abcd/state.step000000500.pt"
     ckpt = local_run / rel
     ckpt.parent.mkdir(parents=True, exist_ok=True)
     ckpt.write_bytes(b"fake-checkpoint-payload")
-    (ckpt.parent / "metrics.jsonl").write_text('{"step": 500}\n', encoding="utf-8")
+    (local_run / "metrics.jsonl").write_text('{"step": 500, "loss": 1.1}\n', encoding="utf-8")
     (local_run / "latest.json").write_text(
         json.dumps({"run_id": "20261223T190000-abcd", "step": 500, "path": rel}),
         encoding="utf-8",
@@ -104,10 +107,47 @@ def test_bucket_checkpoint_roundtrip_and_path_injection_blocked(tmp_path: Path) 
 
     meta, final_pt = stage_runner_common.backup_latest_checkpoint(local_run, bucket_run)
     assert meta["step"] == 500
-    assert final_pt == ckpt.resolve()
+    assert final_pt.resolve() == ckpt.resolve()
     assert (bucket_run / rel).is_file()
     assert (bucket_run / "latest.json").is_file()
-    assert (bucket_run / "metrics.jsonl").is_file()
+    assert (bucket_run / "metrics.jsonl").read_text(encoding="utf-8").strip() == '{"step": 500, "loss": 1.1}'
+
+    # Flat top-level `path="training_state.pt"` + top-level `metrics.jsonl` must also succeed cleanly.
+    flat_local = tmp_path / "flat_local"
+    flat_bucket = tmp_path / "flat_bucket"
+    flat_local.mkdir()
+    (flat_local / "training_state.pt").write_bytes(b"flat-state")
+    (flat_local / "metrics.jsonl").write_text('{"step": 10}\n', encoding="utf-8")
+    (flat_local / "latest.json").write_text(json.dumps({"step": 10, "path": "training_state.pt"}), encoding="utf-8")
+    flat_meta, _ = stage_runner_common.backup_latest_checkpoint(flat_local, flat_bucket)
+    assert flat_meta["step"] == 10
+    assert (flat_bucket / "training_state.pt").is_file()
+    assert (flat_bucket / "metrics.jsonl").is_file()
+
+    # TOCTOU check: mutating `local_run/latest.json` mid-copy must NOT publish the newer uncopied step.
+    toctou_bucket = tmp_path / "toctou_bucket"
+    real_copy = stage_runner_common.copy_file_atomic
+
+    def mutating_copy(src: Path, dst: Path) -> None:
+        real_copy(src, dst)
+        if src.suffix == ".pt":
+            (local_run / "latest.json").write_text(
+                json.dumps({"run_id": "20261223T190000-abcd", "step": 999, "path": "runs/20261223T190000-abcd/state.step000000999.pt"}),
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(stage_runner_common, "copy_file_atomic", mutating_copy)
+    stage_runner_common.backup_latest_checkpoint(local_run, toctou_bucket)
+    monkeypatch.setattr(stage_runner_common, "copy_file_atomic", real_copy)
+    published_meta = json.loads((toctou_bucket / "latest.json").read_text(encoding="utf-8"))
+    assert published_meta["step"] == 500
+    assert published_meta["path"] == rel
+
+    # Reset `local_run/latest.json` back to step 500 for restore & syncer checks.
+    (local_run / "latest.json").write_text(
+        json.dumps({"run_id": "20261223T190000-abcd", "step": 500, "path": rel}),
+        encoding="utf-8",
+    )
 
     # Restore into a fresh local directory and confirm real CheckpointRotator resolver finds it.
     restored_local = tmp_path / "restored_local"
@@ -116,9 +156,14 @@ def test_bucket_checkpoint_roundtrip_and_path_injection_blocked(tmp_path: Path) 
     resolved = resolve_resume_target("latest", restored_local / "training_state.pt")
     assert resolved.resolve() == (restored_local / rel).resolve()
 
-    # CheckpointSyncThread mirrors a new step once and deduplicates repeat ticks.
+    # CheckpointSyncThread with seed_from_local skips redundant re-upload, then mirrors a new step.
     sync_bucket = tmp_path / "sync_bucket"
     sync_bucket.mkdir()
+    seeded_syncer = stage_runner_common.CheckpointSyncThread(
+        restored_local, sync_bucket, interval_s=60.0, seed_from_local=True
+    )
+    assert seeded_syncer.sync_once() is False  # already mirrored on restore
+
     syncer = stage_runner_common.CheckpointSyncThread(local_run, sync_bucket, interval_s=60.0)
     assert syncer.sync_once() is True
     assert syncer.sync_once() is False
@@ -176,6 +221,17 @@ def test_safe_extract_and_audit_code_tar(tmp_path: Path) -> None:
     sym_tar = _make_tarball(tmp_path / "sym.tar.gz", required_files, extra_infos=[sym])
     with pytest.raises(ValueError, match="non-regular"):
         stage_preflight_audit.audit_code_tar(sym_tar)
+
+    # Duplicate normalized paths inside a tarball must fail closed.
+    dup_tar = tmp_path / "dup.tar.gz"
+    with tarfile.open(dup_tar, "w:gz") as tf:
+        for name in ("orrery/a.py", "./orrery/a.py"):
+            info = tarfile.TarInfo(name=name)
+            data = b"# x\n"
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match="duplicate member path"):
+        stage_preflight_audit.audit_code_tar(dup_tar)
 
 
 def test_publish_dir_atomic_and_env_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

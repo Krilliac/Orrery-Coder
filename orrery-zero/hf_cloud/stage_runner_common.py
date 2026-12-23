@@ -3,9 +3,10 @@
 Centralizes:
 - Pinned runtime dependency list matching `hf_jobs_burst.py` / `orrery_cloud_train.py`.
 - Env-var path/numeric parsing with empty/root rejection and optional directory confinement.
-- Defense-in-depth `tarfile` extraction (member type/path/count/byte pre-validation + `filter="data"`).
+- Defense-in-depth `tarfile` extraction (member type/path/duplicate/count/byte pre-validation + `filter="data"`).
 - Path-confined `latest.json` checkpoint backup/restore preserving `runs/<run_id>/state.step*.pt`,
-  plus background periodic bucket syncing so mid-run preemptions do not lose local checkpoints.
+  snapshot-atomic `latest.json` publishing (no TOCTOU mismatch during multi-GB `.pt` copies),
+  `local_run/metrics.jsonl` mirroring, and lock-safe background periodic bucket syncing.
 - Atomic bucket winner publishing (stage -> swap -> remove old) so interrupted copies never wipe
   an existing published model.
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -164,12 +166,14 @@ def validate_code_tar_members(
         norm = normalize_and_validate_tar_member_name(member.name, is_dir=member.isdir())
         if member.size < 0:
             raise ValueError(f"Code tarball member {member.name!r} has negative size {member.size}")
+        if norm != ".":
+            if norm in normalized_names:
+                raise ValueError(f"Code tarball contains duplicate member path: {norm!r}")
+            normalized_names.add(norm)
         total_bytes += member.size
         if total_bytes > max_bytes:
             raise ValueError(f"Code tarball exceeds max_bytes={max_bytes}")
         members.append(member)
-        if norm != ".":
-            normalized_names.add(norm)
     return members, normalized_names
 
 
@@ -214,7 +218,6 @@ def run_checked(
 def bootstrap_runtime(code_tar: Path, code_dir: Path, *, install_deps: bool = True) -> dict[str, str]:
     """Extract `code_tar` safely into `code_dir`, install pinned deps, and return subprocess env."""
     if code_dir.exists() and any(code_dir.iterdir()):
-        # Only replace contents if caller passed an explicit reusable dir; verify non-root first.
         validate_non_root_path(code_dir, label="ORRERY_CODE_DIR")
         shutil.rmtree(code_dir)
     safe_extract_code_tar(code_tar, code_dir)
@@ -245,17 +248,15 @@ def resolve_confined_checkpoint_relpath(raw_path: object, root: Path) -> tuple[s
     if not parts or any(_is_windows_unsafe_component(part) for part in parts):
         raise ValueError(f"Unsafe component in checkpoint metadata path: {raw_path!r}")
 
-    root_real = os.path.realpath(str(root))
-    candidate = os.path.realpath(os.path.join(root_real, *parts))
-    root_norm = os.path.normcase(root_real)
-    cand_norm = os.path.normcase(candidate)
+    root_norm = _realpath_norm(root)
+    cand_norm = _realpath_norm(os.path.join(root_norm, *parts))
     prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
     if not cand_norm.startswith(prefix):
         raise ValueError(f"Checkpoint path {raw_path!r} escapes root {root}")
-    return "/".join(parts), Path(candidate)
+    return "/".join(parts), Path(cand_norm)
 
 
-def _copy_file_atomic(src: Path, dst: Path) -> None:
+def copy_file_atomic(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
     os.close(fd)
@@ -268,12 +269,26 @@ def _copy_file_atomic(src: Path, dst: Path) -> None:
         raise
 
 
+def _write_bytes_atomic(data: bytes, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def restore_latest_checkpoint(bucket_run: Path, local_run: Path) -> str | None:
-    """Restore `latest.json` + its relative `runs/<run_id>/state.step*.pt` from bucket to local."""
+    """Restore `latest.json` + its relative checkpoint from bucket to local."""
     bucket_latest = bucket_run / "latest.json"
     if not bucket_latest.is_file():
         return None
-    meta = json.loads(bucket_latest.read_text(encoding="utf-8"))
+    raw_latest = bucket_latest.read_bytes()
+    meta = json.loads(raw_latest.decode("utf-8"))
     if not isinstance(meta, dict):
         raise ValueError(f"Invalid latest.json payload in {bucket_latest}")
     raw_path = meta.get("path")
@@ -285,23 +300,25 @@ def restore_latest_checkpoint(bucket_run: Path, local_run: Path) -> str | None:
     if not b_pt.is_file():
         print(f"[RESUME] Bucket checkpoint {rel_posix} missing at {b_pt}; starting fresh", flush=True)
         return None
-    _copy_file_atomic(b_pt, l_pt)
-    _copy_file_atomic(bucket_latest, local_run / "latest.json")
+    copy_file_atomic(b_pt, l_pt)
+    _write_bytes_atomic(raw_latest, local_run / "latest.json")
     print(f"[RESUME] Restored bucket checkpoint step={meta.get('step')} ({rel_posix})", flush=True)
     return "latest"
 
 
 def backup_latest_checkpoint(local_run: Path, bucket_run: Path) -> tuple[dict[str, Any], Path]:
-    """Atomically back up `local_run`'s latest state + `latest.json` + run `metrics.jsonl` to bucket.
+    """Atomically back up `local_run`'s latest state + `latest.json` + `metrics.jsonl` to bucket.
 
-    Preserves the exact relative `runs/<run_id>/state.step*.pt` layout expected by
-    `CheckpointRotator` / `resolve_resume_target("latest", ...)`, copying the `.pt` file BEFORE
-    updating `bucket_run/latest.json` so `latest.json` never points at a missing or partial file.
+    Snapshots `local_run/latest.json` bytes ONCE before copying the `.pt` checkpoint, then writes
+    those exact snapshot bytes to `bucket_run/latest.json` after the `.pt` copy completes so a
+    concurrent checkpoint rotation during a slow FUSE copy can never publish a `latest.json`
+    pointing at an uncopied step.
     """
     local_latest = local_run / "latest.json"
     if not local_latest.is_file():
         raise FileNotFoundError(f"Missing local latest.json at {local_latest}")
-    meta = json.loads(local_latest.read_text(encoding="utf-8"))
+    raw_latest = local_latest.read_bytes()
+    meta = json.loads(raw_latest.decode("utf-8"))
     if not isinstance(meta, dict):
         raise ValueError(f"Invalid latest.json payload in {local_latest}")
     rel_posix, final_pt = resolve_confined_checkpoint_relpath(meta.get("path"), local_run)
@@ -309,64 +326,101 @@ def backup_latest_checkpoint(local_run: Path, bucket_run: Path) -> tuple[dict[st
         raise FileNotFoundError(f"Local latest.json points to missing checkpoint: {final_pt}")
     _, bucket_pt = resolve_confined_checkpoint_relpath(rel_posix, bucket_run)
 
-    _copy_file_atomic(final_pt, bucket_pt)
-    _copy_file_atomic(local_latest, bucket_run / "latest.json")
+    copy_file_atomic(final_pt, bucket_pt)
+    _write_bytes_atomic(raw_latest, bucket_run / "latest.json")
 
-    run_metrics = final_pt.parent / "metrics.jsonl"
-    if run_metrics.is_file():
-        rel_metrics, bucket_run_metrics = resolve_confined_checkpoint_relpath(
-            f"{PurePosixPath(rel_posix).parent.as_posix()}/metrics.jsonl", bucket_run
-        )
-        _copy_file_atomic(run_metrics, bucket_run_metrics)
-        _copy_file_atomic(run_metrics, bucket_run / "metrics.jsonl")
-        _ = rel_metrics
+    # `orrery.train_lm` writes metrics to `args.out / "metrics.jsonl"` (`local_run / "metrics.jsonl"`).
+    top_metrics = local_run / "metrics.jsonl"
+    if top_metrics.is_file():
+        copy_file_atomic(top_metrics, bucket_run / "metrics.jsonl")
+
+    # Also mirror a per-run metrics file if present inside a nested `runs/<run_id>/` directory.
+    rel_parent = PurePosixPath(rel_posix).parent
+    if rel_parent != PurePosixPath("."):
+        run_metrics = final_pt.parent / "metrics.jsonl"
+        if run_metrics.is_file():
+            _, bucket_run_metrics = resolve_confined_checkpoint_relpath(
+                f"{rel_parent.as_posix()}/metrics.jsonl", bucket_run
+            )
+            copy_file_atomic(run_metrics, bucket_run_metrics)
+            if not top_metrics.is_file():
+                copy_file_atomic(run_metrics, bucket_run / "metrics.jsonl")
+
     return meta, final_pt
 
 
 class CheckpointSyncThread:
     """Periodic background checkpoint mirror from `local_run` to `bucket_run` during training."""
 
-    def __init__(self, local_run: Path, bucket_run: Path, *, interval_s: float = 120.0) -> None:
+    def __init__(
+        self,
+        local_run: Path,
+        bucket_run: Path,
+        *,
+        interval_s: float = 120.0,
+        seed_from_local: bool = False,
+    ) -> None:
         self._local_run = local_run
         self._bucket_run = bucket_run
         self._interval_s = max(5.0, float(interval_s))
         self._stop = threading.Event()
-        self._last_synced_rel: str | None = None
+        self._lock = threading.Lock()
+        self._last_synced_rel: str | None = self._read_local_relpath() if seed_from_local else None
         self._thread = threading.Thread(target=self._loop, name="orrery-ckpt-sync", daemon=True)
+
+    def _read_local_relpath(self) -> str | None:
+        local_latest = self._local_run / "latest.json"
+        if not local_latest.is_file():
+            return None
+        try:
+            meta = json.loads(local_latest.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("path"):
+                rel_posix, _ = resolve_confined_checkpoint_relpath(meta["path"], self._local_run)
+                return rel_posix
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        return None
 
     def start(self) -> None:
         self._thread.start()
 
     def stop(self) -> None:
+        """Signal shutdown and wait for any in-flight checkpoint copy to finish cleanly."""
         self._stop.set()
-        self._thread.join(timeout=30.0)
+        if self._thread.is_alive():
+            self._thread.join()
 
     def sync_once(self) -> bool:
-        local_latest = self._local_run / "latest.json"
-        if not local_latest.is_file():
-            return False
-        try:
-            meta = json.loads(local_latest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        if not isinstance(meta, dict) or not meta.get("path"):
-            return False
-        try:
-            rel_posix, _ = resolve_confined_checkpoint_relpath(meta["path"], self._local_run)
-        except ValueError as exc:
-            print(f"[SYNC] Refused invalid checkpoint path in latest.json: {exc}", flush=True)
-            return False
-        if rel_posix == self._last_synced_rel:
-            return False
-        try:
-            backup_latest_checkpoint(self._local_run, self._bucket_run)
-            self._last_synced_rel = rel_posix
-            print(f"[SYNC] Mirrored checkpoint step={meta.get('step')} ({rel_posix}) to bucket", flush=True)
-            return True
-        except (OSError, ValueError) as exc:
-            # Mid-rotation race (file replaced while reading); retry next tick.
-            print(f"[SYNC] Skipped transient checkpoint mirror race: {exc}", flush=True)
-            return False
+        with self._lock:
+            local_latest = self._local_run / "latest.json"
+            if not local_latest.is_file():
+                return False
+            try:
+                meta = json.loads(local_latest.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return False
+            if not isinstance(meta, dict) or not meta.get("path"):
+                return False
+            try:
+                rel_posix, _ = resolve_confined_checkpoint_relpath(meta["path"], self._local_run)
+            except ValueError as exc:
+                print(f"[SYNC] Refused invalid checkpoint path in latest.json: {exc}", flush=True)
+                return False
+            if rel_posix == self._last_synced_rel:
+                return False
+            try:
+                backed_meta, _ = backup_latest_checkpoint(self._local_run, self._bucket_run)
+                backed_rel, _ = resolve_confined_checkpoint_relpath(backed_meta["path"], self._local_run)
+                self._last_synced_rel = backed_rel
+                print(
+                    f"[SYNC] Mirrored checkpoint step={backed_meta.get('step')} ({backed_rel}) to bucket",
+                    flush=True,
+                )
+                return True
+            except (OSError, ValueError) as exc:
+                # Mid-rotation race (file replaced while reading); retry next tick.
+                print(f"[SYNC] Skipped transient checkpoint mirror race: {exc}", flush=True)
+                return False
 
     def _loop(self) -> None:
         while not self._stop.wait(self._interval_s):
@@ -379,7 +433,7 @@ def publish_dir_atomic(src_dir: Path, dst_dir: Path, *, bucket_root: Path) -> No
     if not is_strictly_under(dst_dir, bucket_root):
         raise ValueError(f"Refusing to publish outside bucket root {bucket_root}: {dst_dir}")
     dst_dir.parent.mkdir(parents=True, exist_ok=True)
-    stamp = f"{os.getpid()}-{int(time.time() * 1000)}"
+    stamp = f"{os.getpid()}-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
     staging = dst_dir.parent / f".{dst_dir.name}.staging-{stamp}"
     backup = dst_dir.parent / f".{dst_dir.name}.prev-{stamp}"
     try:
