@@ -478,3 +478,23 @@ def test_llama3_pretokenizer_gguf_declares_llama_bpe(tmp_path: Path):
     assert meta["tokenizer.ggml.model"] == "gpt2"
     assert meta["tokenizer.ggml.pre"] == "llama-bpe"
     assert len(meta["tokenizer.ggml.merges"]) > 0
+
+
+def test_gguf_tensor_names_ignores_mtp_heads():
+    from orrery.export_gguf import gguf_tensor_names
+
+    cfg = OrreryConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_prelude_layers=0,
+        num_trunk_layers=2,
+        num_coda_layers=0,
+        trunk_layer_types=["gqa", "gqa"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        mtp_steps=1,
+    ).to_dict()
+    assert gguf_tensor_names("mtp_heads.0.proj.weight", cfg) == ()
+    assert gguf_tensor_names("mtp_heads.0.ffn.gate_proj.weight", cfg) == ()
+    assert gguf_tensor_names("_orig_mod.mtp_heads.0.e_norm.weight", cfg) == ()

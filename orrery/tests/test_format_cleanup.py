@@ -278,7 +278,7 @@ def _walk(template: str):
         yield node
 
 
-@pytest.mark.parametrize("template", [formats.CHAT_TEMPLATE_JINJA, TOOL_CHAT_TEMPLATE])
+@pytest.mark.parametrize("template", [formats.CHAT_TEMPLATE_JINJA, formats.CHAT_TEMPLATE_JINJA_EMPTY_THINK, TOOL_CHAT_TEMPLATE])
 def test_chat_template_uses_only_the_minja_compatible_subset(template):
     for node in _walk(template):
         kind = type(node).__name__
