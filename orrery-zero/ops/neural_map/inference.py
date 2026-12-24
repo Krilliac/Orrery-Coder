@@ -1150,7 +1150,12 @@ class PromptEngine:
             raise PromptError(f"unknown checkpoint {name!r}", 404)
         with self._state:
             self._unload_locked()                    # one model at a time: drop the old one before reading the new
-        hf = self.exports_dir / name / "hf"          # type: ignore[operator]
+        exp_root = os.path.normpath(str(self.exports_dir.resolve()))  # type: ignore[union-attr]
+        exp_prefix = exp_root if exp_root.endswith(os.sep) else (exp_root + os.sep)
+        hf_str = os.path.normpath(os.path.join(exp_root, str(ck["name"]), "hf"))
+        if not hf_str.startswith(exp_prefix):
+            raise PromptError(f"unknown checkpoint {name!r}", 404)
+        hf = Path(hf_str)
         # bf16 weights on disk: fp32 doubles them in memory; the load itself peaks above the resting size
         need_gb = ck["weights_bytes"] / 1024 ** 3 * (2.6 if self.precision == "fp32" else 1.6) + MIN_FREE_RAM_GB
         if self._free_ram_gb is not None:
