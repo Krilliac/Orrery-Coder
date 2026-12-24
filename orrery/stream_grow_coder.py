@@ -142,6 +142,8 @@ def _plan(old, new, shapes, source, *, enable_engram: bool = True):
                     row_offset = _expert_row_offset(source[origin][1][0], shape[0], exp_idx, new.num_experts)
         elif name.endswith(".ffn.router.weight"):
             mode = "normal"
+        elif name.endswith(".ffn.exp_probs_b"):
+            mode = "zero"
         elif enable_engram and name.startswith("model.engram.") and not old.use_engram and new.use_engram:
             if name in ("model.engram.val_proj.weight", "model.engram.short_conv.conv.bias"):
                 mode = "zero"
@@ -195,6 +197,13 @@ def _plan_append(old, new, shapes, source):
                 and src_shape[1] == shape[1]
             ):
                 origin, mode = name, "router_append"
+        elif name.endswith(".ffn.exp_probs_b"):
+            if name in source:
+                src_shape = source[name][1]
+                if len(src_shape) == 1 and len(shape) == 1 and src_shape[0] == old.num_experts and shape[0] == new.num_experts:
+                    origin, mode = name, "exp_probs_b_append"
+            elif getattr(new, "use_aux_loss_free_router", False):
+                mode = "zero"
         elif ".ffn.experts." in name:
             left, right = name.split(".ffn.experts.")
             exp_idx_s, suffix = right.split(".", 1)
@@ -241,17 +250,38 @@ def _tensor_chunks(item, source, dtype_name, chunk_bytes, seed, noise, initializ
     digest = hashlib.sha256(f"{seed}:{item['name']}".encode("utf8")).digest()
     generator.manual_seed(int.from_bytes(digest[:8], "little") % (2**63))
     dtype, size = DTYPES[item_dtype_name], SIZES[item_dtype_name]
-    for selection, slab_shape in _slabs(shape, chunk_bytes // size):
+    elem_budget_bytes = max(size, SIZES[source[origin][2]]) if origin is not None else size
+    for selection, slab_shape in _slabs(shape, max(1, chunk_bytes // elem_budget_bytes)):
         if mode in ("copy", "copy_noise"):
             src_sel = _shift_row_selection(selection, row_offset) if mode == "copy_noise" else selection
-            part = source[origin][0][src_sel].contiguous()
-            if mode == "copy_noise" and noise:
-                part = part.clone()
-                if part.dtype != dtype:
-                    part = part.to(dtype=dtype)
-                part.add_(torch.randn(slab_shape, dtype=dtype, generator=generator) * noise)
-            elif part.dtype != dtype:
+            part = source[origin][0][src_sel]
+            if part.dtype != dtype:
                 part = part.to(dtype=dtype).contiguous()
+            elif mode == "copy_noise" and noise:
+                part = part.clone().contiguous()
+            else:
+                part = part.contiguous()
+            if mode == "copy_noise" and noise:
+                part.add_(torch.randn(slab_shape, dtype=dtype, generator=generator) * noise)
+        elif mode == "exp_probs_b_append":
+            old_rows = source[origin][1][0]
+            first = selection[0]
+            if isinstance(first, int):
+                if first < old_rows:
+                    part = source[origin][0][selection].to(dtype=dtype).contiguous()
+                else:
+                    part = torch.zeros(slab_shape, dtype=dtype)
+            else:
+                r_start = first.start or 0
+                r_stop = shape[0] if first.stop is None else first.stop
+                if r_stop <= old_rows:
+                    part = source[origin][0][selection].to(dtype=dtype).contiguous()
+                elif r_start >= old_rows:
+                    part = torch.zeros(slab_shape, dtype=dtype)
+                else:
+                    head = source[origin][0][(slice(r_start, old_rows),)].to(dtype=dtype).contiguous()
+                    tail_zeros = torch.zeros((r_stop - old_rows,), dtype=dtype)
+                    part = torch.cat([head, tail_zeros], dim=0).contiguous()
         elif mode == "router_append":
             old_rows = source[origin][1][0]
             first = selection[0]
@@ -321,13 +351,26 @@ _FP32_PRESERVE_SUBSTRINGS = (
     "embed_tokens",
     "lm_head",
     "router",
+    "exp_probs_b",
+    "attn_gate",
+    "alpha_proj",
+    "beta_proj",
+    "mtp_heads",
+    "loop_cond",
+    "smear_gate",
+    "unet_skip",
+    "value_res_gate",
     "ve_gate",
     "A_log",
     "dt_bias",
+    "gate_bias",
+    ".bias",
 )
 
 
-def _should_keep_fp32(name: str) -> bool:
+def _should_keep_fp32(name: str, shape: tuple[int, ...] | None = None) -> bool:
+    if shape is not None and len(shape) != 2:
+        return True
     return any(tok in name for tok in _FP32_PRESERVE_SUBSTRINGS)
 
 
@@ -371,14 +414,19 @@ def _execute_stream_write(
         for item in items:
             origin = item["source"]
             if target_dtype is not None:
-                # Keep precision-sensitive tensors (ResFormer value_lam, norms, embeddings, router) in FP32
-                # when downcasting 2-D transformer projections to BF16/F16.
-                if _should_keep_fp32(item["name"]) and target_dtype != "F32":
+                # Keep precision-sensitive tensors (ResFormer value_lam, norms, embeddings, router, control layers,
+                # and non-2D tensors) in FP32 when downcasting 2-D transformer projections to BF16/F16.
+                if _should_keep_fp32(item["name"], item.get("shape")) and target_dtype != "F32":
                     item["dtype"] = source[origin][2] if origin is not None else "F32"
                 else:
                     item["dtype"] = target_dtype
             else:
-                item["dtype"] = source[origin][2] if (origin is not None and item["mode"] in ("copy", "copy_noise", "router_append")) else dtype_name
+                if origin is not None and item["mode"] in ("copy", "copy_noise", "router_append", "exp_probs_b_append"):
+                    item["dtype"] = source[origin][2]
+                elif _should_keep_fp32(item["name"], item.get("shape")):
+                    item["dtype"] = "F32"
+                else:
+                    item["dtype"] = dtype_name
         tied_aliases = {}
         if new.tie_word_embeddings:
             # HF restores this shared Parameter after loading. Match its standard

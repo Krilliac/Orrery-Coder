@@ -49,16 +49,32 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
             "total": total, "routed_blocks": len(modules)}
 
 
+def _sparse_trainable_buffers(model) -> dict[str, torch.Tensor]:
+    """Return trainable-router aux-loss-free bias buffers (`exp_probs_b`) keyed by native name."""
+    active_ids: set[int] = set()
+    for module in model.modules():
+        if isinstance(module, FlexOlmoMoEFFN) and module.num_experts > 1 and module.exp_probs_b is not None:
+            if module.router.weight.requires_grad:
+                active_ids.add(id(module.exp_probs_b))
+    if not active_ids:
+        return {}
+    return clean_state_dict({name: buf for name, buf in model.named_buffers() if id(buf) in active_ids})
+
+
 def sparse_parameter_state(model) -> dict[str, torch.Tensor]:
-    """Keep native names and copy only the parameters this mode can update."""
-    selected = {name: param.detach().cpu() for name, param in model.named_parameters() if param.requires_grad}
+    """Keep native names and copy only the parameters (and trainable-router exp_probs_b buffers) this mode can update."""
+    selected = {name: param.detach().cpu().clone() for name, param in model.named_parameters() if param.requires_grad}
     if not selected:
         raise ValueError("Sparse tuning has no trainable parameters")
-    return clean_state_dict(selected)
+    out = clean_state_dict(selected)
+    for name, buf in _sparse_trainable_buffers(model).items():
+        out[name] = buf.detach().cpu().clone()
+    return out
 
 
 def load_sparse_parameter_state(model, state) -> None:
     parameters = clean_state_dict({name: param for name, param in model.named_parameters() if param.requires_grad})
+    parameters.update(_sparse_trainable_buffers(model))
     if state.keys() != parameters.keys():
         raise ValueError("Sparse state parameter names differ from the selected tuning mode")
     for name, value in state.items():
@@ -73,7 +89,9 @@ def load_sparse_parameter_state(model, state) -> None:
 
 
 def sparse_parameters_finite(model) -> bool:
-    return all(torch.isfinite(param.detach()).all().item() for param in model.parameters() if param.requires_grad)
+    params_ok = all(torch.isfinite(param.detach()).all().item() for param in model.parameters() if param.requires_grad)
+    bufs_ok = all(torch.isfinite(buf.detach()).all().item() for buf in _sparse_trainable_buffers(model).values())
+    return params_ok and bufs_ok
 
 
 def sparse_gradient_names(model) -> set[str]:

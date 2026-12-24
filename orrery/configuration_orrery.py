@@ -1,6 +1,7 @@
 """Hugging Face PretrainedConfig for Orrery (with opt-in Orrery-Delta pillars)."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from transformers import PretrainedConfig
@@ -503,7 +504,12 @@ class OrreryConfig(PretrainedConfig):
         )
         self.router_aux_loss_coef = router_aux_loss_coef
         self.use_aux_loss_free_router = bool(use_aux_loss_free_router)
-        self.router_bias_update_speed = float(router_bias_update_speed)
+        speed = float(router_bias_update_speed)
+        if not math.isfinite(speed) or speed < 0.0:
+            raise ValueError(
+                f"router_bias_update_speed must be finite and >= 0, got {router_bias_update_speed!r}"
+            )
+        self.router_bias_update_speed = speed
 
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta

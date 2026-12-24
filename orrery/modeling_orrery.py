@@ -2575,7 +2575,6 @@ class FlexOlmoMoEFFN(nn.Module):
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.use_aux_loss_free_router = bool(getattr(config, "use_aux_loss_free_router", False))
         self.router_bias_update_speed = float(getattr(config, "router_bias_update_speed", 0.001))
-        self._last_expert_load: torch.Tensor | None = None
 
         if self.num_experts == 1:
             ffn_cls = ReLU2FFN if getattr(config, "mlp_act", "swiglu") == "relu2" else SwiGLUFFN
@@ -2588,11 +2587,14 @@ class FlexOlmoMoEFFN(nn.Module):
             self.experts = nn.ModuleList(
                 [SwiGLUFFN(config.hidden_size, config.intermediate_size) for _ in range(self.num_experts)]
             )
+            # Non-persistent FP32 microbatch/DDP accumulators for DeepSeek-V3/GLM-4.5 aux-loss-free balancing.
+            self.register_buffer("_expert_load_sum", torch.zeros(self.num_experts, dtype=torch.float32), persistent=False)
+            self.register_buffer("_expert_load_tokens", torch.zeros((), dtype=torch.float32), persistent=False)
             if self.use_aux_loss_free_router:
                 # DeepSeek-V3 / GLM-4.5 aux-loss-free selection bias (`exp_probs_b.bias` in glm4moe GGUF).
                 self.register_buffer("exp_probs_b", torch.zeros(self.num_experts, dtype=torch.float32))
             else:
-                self.exp_probs_b = None
+                self.register_buffer("exp_probs_b", None)
         # When set by `freeze_for_expert(..., offload_inactive_experts=True)`, only this
         # branch expert resides on GPU and runs via a static-shape, compile-friendly path.
         self._active_branch_expert: int | None = None
@@ -2600,12 +2602,40 @@ class FlexOlmoMoEFFN(nn.Module):
         # specialization of newly appended experts so router=0 rows never starve them of grads.
         self._force_active_branch_weight: float | None = None
 
+    def enable_aux_loss_free_router(self, speed: float | None = None) -> None:
+        """Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router balancing in-place."""
+        if self.num_experts <= 1:
+            return
+        if speed is not None:
+            val = float(speed)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"router_bias_update_speed must be finite and >= 0, got {speed!r}")
+            self.router_bias_update_speed = val
+        self.use_aux_loss_free_router = True
+        dev = self.router.weight.device
+        if self.exp_probs_b is None:
+            if "exp_probs_b" in self.__dict__:
+                delattr(self, "exp_probs_b")
+            self.register_buffer("exp_probs_b", torch.zeros(self.num_experts, device=dev, dtype=torch.float32))
+        elif self.exp_probs_b.dtype != torch.float32 or self.exp_probs_b.device != dev:
+            self.exp_probs_b.data = self.exp_probs_b.data.to(device=dev, dtype=torch.float32)
+        self._expert_load_sum = self._expert_load_sum.to(device=dev, dtype=torch.float32)
+        self._expert_load_tokens = self._expert_load_tokens.to(device=dev, dtype=torch.float32)
+        self.reset_expert_load_stats_()
+
     def forward(
-        self, x: torch.Tensor, attention_mask: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        self,
+        x: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        *,
+        record_expert_load: bool = True,
+        return_expert_load: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         # attention_mask: optional [B, T] (1 = real token); only used to keep padded positions out of
         # the load-balancing statistics. Routing itself is per token and unaffected.
         if self.num_experts == 1:
+            if return_expert_load:
+                return self.ffn(x), None, None
             return self.ffn(x), None
 
         bsz, seq_len, dim = x.shape
@@ -2648,33 +2678,74 @@ class FlexOlmoMoEFFN(nn.Module):
         # (summed over the k slots, divided by k so it sums to 1 per token), not only the first choice.
         one_hot = F.one_hot(topk_idx, num_classes=self.num_experts).float().sum(dim=1) / self.top_k
         if attention_mask is None:
-            f_i = one_hot.mean(dim=0)
+            load_sum = one_hot.sum(dim=0)
+            load_tokens = one_hot.new_full((), float(one_hot.shape[0]), dtype=torch.float32)
+            f_i = load_sum / load_tokens.clamp(min=1.0)
             p_i = probs.mean(dim=0)
         else:
             valid = attention_mask.reshape(-1, 1).to(dtype=probs.dtype)
-            denom = valid.sum().clamp(min=1.0)
-            f_i = (one_hot * valid).sum(dim=0) / denom
+            load_sum = (one_hot * valid).sum(dim=0)
+            load_tokens = valid.sum().to(dtype=torch.float32).reshape(())
+            denom = load_tokens.clamp(min=1.0)
+            f_i = load_sum / denom
             p_i = (probs * valid).sum(dim=0) / denom
+
+        load_vec: torch.Tensor | None = None
         if self.use_aux_loss_free_router and self.training and self._active_branch_expert is None:
-            self._last_expert_load = f_i.detach()
+            load_vec = torch.cat([load_sum.detach().to(torch.float32), load_tokens.detach().reshape(1)])
+            if record_expert_load and not return_expert_load:
+                self._accumulate_expert_load_(load_vec)
         if self.router_aux_loss_coef > 0.0:
             aux_loss = self.router_aux_loss_coef * self.num_experts * (f_i * p_i).sum()
         else:
             aux_loss = None
 
         out = self.shared_expert(x) + routed_3d
+        if return_expert_load:
+            return out, aux_loss, load_vec
         return out, aux_loss
 
     @torch.no_grad()
-    def update_router_bias_(self) -> bool:
-        """Apply one aux-loss-free DeepSeek-V3/GLM-4.5 sign-step bias update from the last batch load."""
-        if self.exp_probs_b is None or self._last_expert_load is None:
+    def _accumulate_expert_load_(self, load_vec: torch.Tensor | None) -> None:
+        if load_vec is None or self.exp_probs_b is None:
+            return
+        lv = load_vec.detach().to(device=self._expert_load_sum.device, dtype=torch.float32)
+        self._expert_load_sum.add_(lv[:-1])
+        self._expert_load_tokens.add_(lv[-1])
+
+    @torch.no_grad()
+    def reset_expert_load_stats_(self) -> None:
+        if self.num_experts > 1:
+            self._expert_load_sum.zero_()
+            self._expert_load_tokens.zero_()
+
+    @torch.no_grad()
+    def update_router_bias_(
+        self,
+        load_sum: torch.Tensor | None = None,
+        load_tokens: torch.Tensor | None = None,
+    ) -> bool:
+        """Apply one aux-loss-free DeepSeek-V3/GLM-4.5 sign-step bias update from accumulated token load."""
+        if self.exp_probs_b is None:
+            self.reset_expert_load_stats_()
+            return False
+        if self.exp_probs_b.dtype != torch.float32:
+            self.exp_probs_b.data = self.exp_probs_b.data.to(dtype=torch.float32)
+        l_sum = self._expert_load_sum if load_sum is None else load_sum
+        l_tok = self._expert_load_tokens if load_tokens is None else load_tokens
+        tok_val = float(l_tok.detach().item())
+        if not math.isfinite(tok_val) or tok_val <= 0.0:
+            self.reset_expert_load_stats_()
+            return False
+        f_i = l_sum.detach().to(device=self.exp_probs_b.device, dtype=torch.float32) / tok_val
+        if not torch.isfinite(f_i).all().item():
+            self.reset_expert_load_stats_()
             return False
         target = 1.0 / float(self.num_experts)
-        delta = self.router_bias_update_speed * torch.sign(target - self._last_expert_load.to(self.exp_probs_b.device))
+        delta = self.router_bias_update_speed * torch.sign(target - f_i)
         self.exp_probs_b.add_(delta)
         self.exp_probs_b.sub_(self.exp_probs_b.mean())
-        self._last_expert_load = None
+        self.reset_expert_load_stats_()
         return True
 
 
@@ -2941,7 +3012,8 @@ class OrreryBlock(nn.Module):
         value_embed: torch.Tensor | None = None,
         v_first_in: torch.Tensor | None = None,
         return_v_first: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        return_expert_load: bool = False,
+    ) -> tuple:
         normed = self.attn_norm(hidden_states)
         v_first_out: torch.Tensor | None = v_first_in
         if self.layer_type == "deltanet":
@@ -2988,12 +3060,25 @@ class OrreryBlock(nn.Module):
         else:
             hidden_states = hidden_states + mixed
             ffn_in = self.ffn_norm(hidden_states)
-        ffn_out, aux_loss = self.ffn(ffn_in, attention_mask=cur_mask)
+        if return_expert_load:
+            ffn_out, aux_loss, load_vec = self.ffn(
+                ffn_in,
+                attention_mask=cur_mask,
+                record_expert_load=False,
+                return_expert_load=True,
+            )
+        else:
+            ffn_out, aux_loss = self.ffn(ffn_in, attention_mask=cur_mask)
+            load_vec = None
         if self.resid_dropout > 0.0:
             ffn_out = F.dropout(ffn_out, p=self.resid_dropout, training=self.training)
         hidden_states = hidden_states + ffn_out
+        if return_v_first and return_expert_load:
+            return hidden_states, aux_loss, v_first_out, load_vec
         if return_v_first:
             return hidden_states, aux_loss, v_first_out
+        if return_expert_load:
+            return hidden_states, aux_loss, load_vec
         return hidden_states, aux_loss
 
 
@@ -3802,8 +3887,9 @@ class OrreryModel(OrreryPreTrainedModel):
             and not use_cache
             and (checkpoint if checkpoint is not None else self._wants_checkpoint(block, None, self.checkpoint_layers))
         ):
-            # Functional v_first threading: never read or mutate attn_ctx.v_first inside the checkpointed closure,
-            # so non-reentrant checkpointing + torch.compile see identical forward and recompute graphs.
+            # Functional v_first & aux-loss-free load threading: never mutate attn_ctx.v_first or
+            # _expert_load_sum inside the checkpointed closure, so non-reentrant checkpointing (full/SAC)
+            # and torch.compile never double-count during backward recomputation.
             ckpt_kwargs: dict[str, Any] = {"use_reentrant": False}
             if self.checkpoint_mode == "sac":
                 ckpt_kwargs["context_fn"] = _sac_context_fn
@@ -3811,35 +3897,77 @@ class OrreryModel(OrreryPreTrainedModel):
                 raise ValueError(
                     f"checkpoint_mode must be one of {GRAD_CHECKPOINT_MODES}, got {self.checkpoint_mode!r}"
                 )
+            raw_block = block._orig_mod if hasattr(block, "_orig_mod") else block
+            track_alf = bool(
+                raw_block.ffn.num_experts > 1
+                and raw_block.ffn.use_aux_loss_free_router
+                and raw_block.ffn._active_branch_expert is None
+            )
             if attn_ctx is not None and attn_ctx.value_residual:
-                def fn_vr(h: torch.Tensor, v_first: torch.Tensor | None = None):
-                    out, aux, v_first_next = block(
-                        h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
-                        use_cache=False, force_recurrent=force_recurrent,
-                        cur_mask=cur_mask, kv_mask=kv_mask,
-                        v_first_in=v_first, return_v_first=True,
-                        **ctx_kwargs,
-                    )
-                    if aux is None:
-                        aux = h.new_zeros(())
-                    return out, aux, v_first_next
+                if track_alf:
+                    def fn_vr_alf(h: torch.Tensor, v_first: torch.Tensor | None = None):
+                        out, aux, v_first_next, load_vec = block(
+                            h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
+                            use_cache=False, force_recurrent=force_recurrent,
+                            cur_mask=cur_mask, kv_mask=kv_mask,
+                            v_first_in=v_first, return_v_first=True,
+                            return_expert_load=True,
+                            **ctx_kwargs,
+                        )
+                        if aux is None:
+                            aux = h.new_zeros(())
+                        return out, aux, v_first_next, load_vec
 
-                out, aux, v_first_out = torch.utils.checkpoint.checkpoint(
-                    fn_vr, x, attn_ctx.v_first, **ckpt_kwargs
-                )
-                attn_ctx.v_first = v_first_out
+                    out, aux, v_first_out, load_vec = torch.utils.checkpoint.checkpoint(
+                        fn_vr_alf, x, attn_ctx.v_first, **ckpt_kwargs
+                    )
+                    attn_ctx.v_first = v_first_out
+                    raw_block.ffn._accumulate_expert_load_(load_vec)
+                else:
+                    def fn_vr(h: torch.Tensor, v_first: torch.Tensor | None = None):
+                        out, aux, v_first_next = block(
+                            h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
+                            use_cache=False, force_recurrent=force_recurrent,
+                            cur_mask=cur_mask, kv_mask=kv_mask,
+                            v_first_in=v_first, return_v_first=True,
+                            **ctx_kwargs,
+                        )
+                        if aux is None:
+                            aux = h.new_zeros(())
+                        return out, aux, v_first_next
+
+                    out, aux, v_first_out = torch.utils.checkpoint.checkpoint(
+                        fn_vr, x, attn_ctx.v_first, **ckpt_kwargs
+                    )
+                    attn_ctx.v_first = v_first_out
             else:
-                def fn(h: torch.Tensor):
-                    out, aux = block(
-                        h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
-                        use_cache=False, force_recurrent=force_recurrent,
-                        cur_mask=cur_mask, kv_mask=kv_mask, **ctx_kwargs,
-                    )
-                    if aux is None:
-                        aux = h.new_zeros(())
-                    return out, aux
+                if track_alf:
+                    def fn_alf(h: torch.Tensor):
+                        out, aux, load_vec = block(
+                            h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
+                            use_cache=False, force_recurrent=force_recurrent,
+                            cur_mask=cur_mask, kv_mask=kv_mask,
+                            return_expert_load=True,
+                            **ctx_kwargs,
+                        )
+                        if aux is None:
+                            aux = h.new_zeros(())
+                        return out, aux, load_vec
 
-                out, aux = torch.utils.checkpoint.checkpoint(fn, x, **ckpt_kwargs)
+                    out, aux, load_vec = torch.utils.checkpoint.checkpoint(fn_alf, x, **ckpt_kwargs)
+                    raw_block.ffn._accumulate_expert_load_(load_vec)
+                else:
+                    def fn(h: torch.Tensor):
+                        out, aux = block(
+                            h, cos=cos, sin=sin, cache=None, slot_idx=slot_idx,
+                            use_cache=False, force_recurrent=force_recurrent,
+                            cur_mask=cur_mask, kv_mask=kv_mask, **ctx_kwargs,
+                        )
+                        if aux is None:
+                            aux = h.new_zeros(())
+                        return out, aux
+
+                    out, aux = torch.utils.checkpoint.checkpoint(fn, x, **ckpt_kwargs)
             return out, (aux if self.config.num_experts > 1 else None)
         return block(
             x, cos=cos, sin=sin, cache=cache, slot_idx=slot_idx,
@@ -4900,12 +5028,76 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     m._active_branch_expert = None
                     m._force_active_branch_weight = None
 
+    def enable_aux_loss_free_router(
+        self,
+        *,
+        speed: float | None = None,
+        router_aux_loss_coef: float | None = None,
+    ) -> int:
+        """Enable DeepSeek-V3 / GLM-4.5 aux-loss-free routing on every MoE block and update config."""
+        if speed is not None:
+            val = float(speed)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"router_bias_update_speed must be finite and >= 0, got {speed!r}")
+            self.config.router_bias_update_speed = val
+        if router_aux_loss_coef is not None:
+            coef = float(router_aux_loss_coef)
+            if not math.isfinite(coef) or coef < 0.0:
+                raise ValueError(f"router_aux_loss_coef must be finite and >= 0, got {router_aux_loss_coef!r}")
+            self.config.router_aux_loss_coef = coef
+        self.config.use_aux_loss_free_router = True
+        enabled = 0
+        for m in self.modules():
+            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
+                if router_aux_loss_coef is not None:
+                    m.router_aux_loss_coef = float(router_aux_loss_coef)
+                m.enable_aux_loss_free_router(speed=self.config.router_bias_update_speed)
+                enabled += 1
+        return enabled
+
+    @torch.no_grad()
+    def reset_aux_loss_free_router_accumulators(self) -> None:
+        """Discard accumulated microbatch expert load stats (e.g. on skipped or diagnostic steps)."""
+        for m in self.modules():
+            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
+                m.reset_expert_load_stats_()
+
     @torch.no_grad()
     def update_aux_loss_free_router_biases(self) -> int:
-        """Update all FlexOlmo aux-loss-free `exp_probs_b` buffers after an optimizer step."""
+        """Update all FlexOlmo aux-loss-free `exp_probs_b` buffers after an optimizer step (DDP-safe)."""
+        mods = [
+            m
+            for m in self.modules()
+            if isinstance(m, FlexOlmoMoEFFN)
+            and m.num_experts > 1
+            and m.exp_probs_b is not None
+            and m.router.weight.requires_grad
+        ]
+        if not mods:
+            self.reset_aux_loss_free_router_accumulators()
+            return 0
+        ddp_sync = (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        )
         updated = 0
-        for m in self.modules():
-            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1 and m.router.weight.requires_grad:
+        if ddp_sync:
+            dev = mods[0]._expert_load_sum.device
+            packed = torch.stack(
+                [
+                    torch.cat([m._expert_load_sum.to(device=dev, dtype=torch.float32), m._expert_load_tokens.to(device=dev, dtype=torch.float32).reshape(1)])
+                    for m in mods
+                ],
+                dim=0,
+            )
+            torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+            for idx, m in enumerate(mods):
+                row = packed[idx]
+                if m.update_router_bias_(load_sum=row[:-1], load_tokens=row[-1]):
+                    updated += 1
+        else:
+            for m in mods:
                 if m.update_router_bias_():
                     updated += 1
         return updated

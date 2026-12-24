@@ -93,8 +93,11 @@ def configure_sparse_lowrank(model, rank=8, train_engram_val_proj=False):
         or any(m.num_experts != model.config.num_experts for _, m in modules)
     ):
         raise ValueError("Sparse low-rank requires routed experts in every block")
-    if any(not math.isfinite(m.router_aux_loss_coef) or m.router_aux_loss_coef <= 0 for _, m in modules):
-        raise ValueError("Sparse low-rank requires a positive finite router auxiliary objective")
+    use_alf = bool(getattr(model.config, "use_aux_loss_free_router", False))
+    if not use_alf and any(not math.isfinite(m.router_aux_loss_coef) or m.router_aux_loss_coef <= 0 for _, m in modules):
+        raise ValueError("Sparse low-rank requires a positive finite router auxiliary objective (or use_aux_loss_free_router=True)")
+    if use_alf and any(not math.isfinite(m.router_aux_loss_coef) or m.router_aux_loss_coef < 0 for _, m in modules):
+        raise ValueError("router_aux_loss_coef must be finite and non-negative")
     if train_engram_val_proj and model.model.engram is None:
         raise ValueError("Engram value-projection tuning requires an Engram module")
     native_total = sum(p.numel() for p in model.parameters())
