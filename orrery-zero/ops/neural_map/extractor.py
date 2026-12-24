@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import time
 from pathlib import Path
@@ -79,6 +80,57 @@ CODE_KEYWORDS = {
 }
 
 
+_SAFETENSORS_DTYPES = {
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F64": torch.float64,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+
+
+class _BoundedSafetensors:
+    """Read-only sequential safetensors reader that never mmaps the file (Windows commit-safe)."""
+
+    def __init__(self, path: Path) -> None:
+        self._fp = path.open("rb")
+        try:
+            hdr_len = struct.unpack("<Q", self._fp.read(8))[0]
+            hdr = json.loads(self._fp.read(hdr_len).decode("utf-8"))
+            self._data_offset = 8 + hdr_len
+            self._index: dict[str, tuple[torch.dtype, list[int], int, int]] = {}
+            for k, meta in hdr.items():
+                if k == "__metadata__":
+                    continue
+                dtype = _SAFETENSORS_DTYPES[meta["dtype"]]
+                start, end = meta["data_offsets"]
+                self._index[k] = (dtype, list(meta["shape"]), int(start), int(end))
+        except BaseException:
+            self._fp.close()
+            raise
+
+    def keys(self) -> list[str]:
+        return list(self._index.keys())
+
+    def get_tensor(self, key: str) -> torch.Tensor:
+        dtype, shape, start, end = self._index[key]
+        self._fp.seek(self._data_offset + start)
+        raw = bytearray(self._fp.read(end - start))
+        if not raw:
+            return torch.empty(shape, dtype=dtype)
+        return torch.frombuffer(raw, dtype=dtype).reshape(shape)
+
+    def close(self) -> None:
+        if self._fp is not None:
+            self._fp.close()
+            self._fp = None
+
+
 class CheckpointReader:
     """CPU reader owned by its calling thread and context.
 
@@ -98,7 +150,10 @@ class CheckpointReader:
 
     def __enter__(self) -> "CheckpointReader":
         if self.kind == "safetensors":
-            self._sf = safe_open(str(self.path), framework="pt", device="cpu")
+            if os.name == "nt":
+                self._sf = _BoundedSafetensors(self.path)
+            else:
+                self._sf = safe_open(str(self.path), framework="pt", device="cpu")
         else:
             self._state_ctx = open_state(self.path)
             try:
@@ -120,12 +175,14 @@ class CheckpointReader:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         state_ctx, self._state_ctx = self._state_ctx, None
-        self._sf = None
+        sf, self._sf = self._sf, None
         self._msd = None
         self._ckpt = None
         self.meta = {}
         self._materialize = None
         try:
+            if sf is not None and hasattr(sf, "close"):
+                sf.close()
             if state_ctx is not None:
                 state_ctx.__exit__(exc_type, exc, tb)
         finally:

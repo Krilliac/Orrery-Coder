@@ -586,6 +586,7 @@
         <button class="lens-btn" data-lens="2" aria-pressed="false"><span class="lt">Gate·Up Cos</span><span class="ls">SwiGLU alignment</span></button>
         <button class="lens-btn" data-lens="3" aria-pressed="false"><span class="lt">Layer Depth</span><span class="ls">L0 → L19</span></button>
       </div>
+      <div class="toggle-row" style="margin:6px 0 4px;"><label title="Lock color, orb-size, and V0-tap scales across all loaded checkpoints so brightness and weight growth compare on one fixed scale instead of auto-exposing each checkpoint individually."><input type="checkbox" id="chk-lock-scale"><span class="dot" style="background:var(--gold)"></span>Lock Scale Across Timeline<span class="tg-note" id="scale-mode-note" style="white-space:nowrap">auto</span></label></div>
       <div class="legend-card">
         <div class="legend-head"><span class="legend-title" id="legend-title">Plasticity ΔW</span><span class="legend-unit" id="legend-unit"></span></div>
         <div class="legend-bar" id="legend-bar"></div>
@@ -1831,8 +1832,104 @@
     return 1 - 0.7 * smooth01((a - 0.55) / 0.3);
   }
 
+  // Timeline scale mode: 'auto' auto-exposes each snapshot independently; 'global' locks one shared exposure across
+  // all loaded snapshots so absolute weight growth, decay, and head-norm shifts stay directly comparable.
+  function parseScaleMode(raw) {
+    if (raw === true) return 'global';
+    const s = String(raw ?? '').trim().toLowerCase();
+    return (s === 'global' || s === 'locked' || s === 'lock' || s === 'fixed' || s === '1' || s === 'true') ? 'global' : 'auto';
+  }
+  function _sortedPctl(arr, q) {
+    if (!arr.length) return 0;
+    const idx = Math.min(arr.length - 1, Math.max(0, Math.round(q * (arr.length - 1))));
+    return arr[idx];
+  }
+  function computeTimelineScaleRanges(snaps) {
+    const valid = Array.isArray(snaps) ? snaps.filter((s) => s && s.global_stats && Array.isArray(s.layers)) : [];
+    if (!valid.length) return null;
+
+    let energyMin = Infinity, energyMax = -Infinity;
+    let deltaMin = Infinity, deltaMax = -Infinity;
+    const deltaSnaps = valid.filter((s) => toNum(s.delta_tokens, 0) > 0);
+    const deltaPool = deltaSnaps.length ? deltaSnaps : valid;
+
+    for (const s of valid) {
+      const gs = s.global_stats;
+      const eMean = toNum(gs.neuron_energy_mean, 0);
+      const eP95 = toNum(gs.neuron_energy_p95, eMean);
+      const eP99 = toNum(gs.neuron_energy_p99, eP95);
+      const eSpread = Math.max(0.05, eP95 - eMean);
+      const lo = Math.max(0.0, eMean - 2.5 * eSpread);
+      const hi = Math.max(eMean + eSpread, eP99);
+      if (lo < energyMin) energyMin = lo;
+      if (hi > energyMax) energyMax = hi;
+    }
+    for (const s of deltaPool) {
+      const gs = s.global_stats;
+      const dMean = toNum(gs.neuron_delta_mean, 0);
+      const dP95 = toNum(gs.neuron_delta_p95, dMean);
+      const dSpread = Math.max(0.002, dP95 - dMean);
+      const lo = Math.max(0.0, dMean - 2.2 * dSpread);
+      const hi = dMean + 2.0 * dSpread;
+      if (lo < deltaMin) deltaMin = lo;
+      if (hi > deltaMax) deltaMax = hi;
+    }
+    if (!Number.isFinite(energyMin) || !Number.isFinite(energyMax) || energyMax <= energyMin) { energyMin = 0; energyMax = 1; }
+    if (!Number.isFinite(deltaMin) || !Number.isFinite(deltaMax) || deltaMax <= deltaMin) { deltaMin = 0; deltaMax = 0.1; }
+
+    let onLo = Infinity, onHi = -Infinity;
+    const qEn = [], kEn = [], qDl = [], kDl = [];
+    let tapMaxGain = 2.8;
+    let ribHi = 0;
+    const deltaSet = new Set(deltaPool);
+
+    for (const s of valid) {
+      const useDelta = deltaSet.has(s);
+      for (let l = 0; l < s.layers.length; l++) {
+        const lay = s.layers[l] || {};
+        if (l >= 1) {
+          const g = Math.abs(toNum(lay.value_resid_gain, 0));
+          if (g > tapMaxGain) tapMaxGain = g;
+        }
+        const m = lay.mlp || {};
+        const gn = toNum(m.gate_norm_mean, NaN), un = toNum(m.up_norm_mean, NaN), dn = toNum(m.down_norm_mean, NaN);
+        if (Number.isFinite(gn) && Number.isFinite(un) && Number.isFinite(dn)) {
+          if (gn > ribHi) ribHi = gn;
+          if (un > ribHi) ribHi = un;
+          if (dn > ribHi) ribHi = dn;
+        }
+        for (const qh of (lay.q_heads || [])) {
+          const on = toNum(qh.on, 0), qn = toNum(qh.qn, 0);
+          if (on < onLo) onLo = on;
+          if (on > onHi) onHi = on;
+          qEn.push(Math.sqrt(Math.max(0, qn * on)));
+          if (useDelta) qDl.push(0.5 * (toNum(qh.qd, 0) + toNum(qh.od, 0)));
+        }
+        for (const kh of (lay.kv_heads || [])) {
+          const kn = toNum(kh.kn, 0), vn = toNum(kh.vn, 0);
+          kEn.push(Math.sqrt(Math.max(0, kn * vn)));
+          if (useDelta) kDl.push(0.5 * (toNum(kh.kd, 0) + toNum(kh.vd, 0)));
+        }
+      }
+    }
+    qEn.sort((a, b) => a - b);
+    kEn.sort((a, b) => a - b);
+    qDl.sort((a, b) => a - b);
+    kDl.sort((a, b) => a - b);
+    if (!Number.isFinite(onLo) || !Number.isFinite(onHi)) { onLo = 0; onHi = 1; }
+    const headRange = {
+      onLo, onHi,
+      enLo: _sortedPctl(qEn, 0.05), enHi: _sortedPctl(qEn, 0.95),
+      qdLo: _sortedPctl(qDl, 0.05), qdHi: _sortedPctl(qDl, 0.95),
+      kvLo: _sortedPctl(kEn, 0.05), kvHi: _sortedPctl(kEn, 0.95),
+      kdLo: _sortedPctl(kDl, 0.05), kdHi: _sortedPctl(kDl, 0.95),
+    };
+    return { energyMin, energyMax, deltaMin, deltaMax, headRange, tapMaxGain, ribHi };
+  }
+
   root.__orreryMapTest = {
     resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
+    parseScaleMode, computeTimelineScaleRanges,
     keepPin, snapshotHeld, declutterLabels, spriteRectNdc, rectsOverlap, viewBoundsNdc, FLOAT_SPOTS, pickFloatSpot,
     DASH, escapeHtml, toNum, fmtNum, fmtPct, safeInt, circKind, kindLabel, identityText,
     circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues, fmtCount,
@@ -1860,6 +1957,7 @@ const {
   TOPBAR_FIT_MAX, TOPBAR_COMPACT_LEVEL, topbarFitState, splitBtnLabel,
   validateSnapshot, sanitizeSnapshot, validIndexEntry, keyAction, makeHalfTable, decodeHalfInto,
   resolveFov, ringSilhouetteXZ, tieStrand, tieGlow, tieViewFade, resolveSnapshotRef, remapScrubPinned,
+  parseScaleMode, computeTimelineScaleRanges,
   keepPin, snapshotHeld, declutterLabels, spriteRectNdc, rectsOverlap, viewBoundsNdc, FLOAT_SPOTS, pickFloatSpot,
   circuitDeltaInfo, growingCircuits, circuitDeltaLabel, circuitDeltaSummary, circuitChangeEvents, livePulseStrength, brainLiveValues,
   parseCircuitRank, selectCircuits, spreadByStorey, circuitBoost, labelFitScale, liveFollowState,
@@ -1975,6 +2073,7 @@ const state = {
   playing: false,
   playRate: 1.0,        // multiplier on 1.2 checkpoints / second
   lens: 0,              // 0=delta, 1=energy, 2=cos, 3=depth
+  scaleMode: parseScaleMode(new URLSearchParams(window.location.search).get('scale')),
   circPct: 5,
   circRank: 'storey',   // 'storey' | 'model': how the top-% is ranked (the stored choice is read at "Rank links")
   formingOnly: false,
@@ -3653,6 +3752,7 @@ async function initSnapshots(opts = {}) {
     inspectorKey = '';
     circuitKey = '';
     headRangeKey = '';
+    globalScaleCache.version = -1;
     ribKey = '';
     embedColorKey = '';
     setScrub(pos.t, true);
@@ -3689,6 +3789,17 @@ const _rgb = [0, 0, 0];
 let refreshAnatomy = () => {};
 const curSnap = () => state.cacheJson.get((state.index[state.morph < 0.5 ? state.idxA : state.idxB] || {}).id);
 
+const globalScaleCache = { version: -1, ranges: null };
+function getGlobalScaleRanges() {
+  if (state.scaleMode !== 'global' || state.index.length < 2) return null;
+  if (globalScaleCache.version !== state.indexVersion) {
+    const snaps = state.index.map((e) => state.cacheJson.get(e.id)).filter(Boolean);
+    globalScaleCache.ranges = computeTimelineScaleRanges(snaps);
+    globalScaleCache.version = state.indexVersion;
+  }
+  return globalScaleCache.ranges;
+}
+
 function applyTimelinePosition(tVal, forceRebuild = false) {
   requestRender();
   if (!state.index.length) return;
@@ -3715,20 +3826,28 @@ function applyTimelinePosition(tVal, forceRebuild = false) {
     lastLoadedPair = `${entA.id}|${entB.id}`;
   }
 
-  // Lens ranges from the interpolated real global statistics. The window is centred on the mean and sized by
-  // the mean→p95 spread so the palette covers the bulk of the distribution instead of one flat mid-tone.
-  const gsA = jA.global_stats, gsB = jB.global_stats;
-  const eMean = lerp(gsA.neuron_energy_mean, gsB.neuron_energy_mean, frac);
-  const eP95 = lerp(num(gsA.neuron_energy_p95, gsA.neuron_energy_mean), num(gsB.neuron_energy_p95, gsB.neuron_energy_mean), frac);
-  const eP99 = lerp(gsA.neuron_energy_p99, gsB.neuron_energy_p99, frac);
-  const dMean = lerp(gsA.neuron_delta_mean, gsB.neuron_delta_mean, frac);
-  const dP95 = lerp(gsA.neuron_delta_p95, gsB.neuron_delta_p95, frac);
-  const eSpread = Math.max(0.05, eP95 - eMean);
-  const dSpread = Math.max(0.002, dP95 - dMean);
-  neuronUniforms.uEnergyMin.value = Math.max(0.0, eMean - 2.5 * eSpread);
-  neuronUniforms.uEnergyMax.value = Math.max(eMean + eSpread, eP99);
-  neuronUniforms.uDeltaMin.value = Math.max(0.0, dMean - 2.2 * dSpread);
-  neuronUniforms.uDeltaMax.value = dMean + 2.0 * dSpread;
+  // Lens ranges: either auto-exposed per snapshot (default) or locked globally across the loaded timeline so
+  // absolute energy growth, decay, and delta velocity compare on one shared scale.
+  const gRanges = getGlobalScaleRanges();
+  if (gRanges) {
+    neuronUniforms.uEnergyMin.value = gRanges.energyMin;
+    neuronUniforms.uEnergyMax.value = gRanges.energyMax;
+    neuronUniforms.uDeltaMin.value = gRanges.deltaMin;
+    neuronUniforms.uDeltaMax.value = gRanges.deltaMax;
+  } else {
+    const gsA = jA.global_stats, gsB = jB.global_stats;
+    const eMean = lerp(gsA.neuron_energy_mean, gsB.neuron_energy_mean, frac);
+    const eP95 = lerp(num(gsA.neuron_energy_p95, gsA.neuron_energy_mean), num(gsB.neuron_energy_p95, gsB.neuron_energy_mean), frac);
+    const eP99 = lerp(gsA.neuron_energy_p99, gsB.neuron_energy_p99, frac);
+    const dMean = lerp(gsA.neuron_delta_mean, gsB.neuron_delta_mean, frac);
+    const dP95 = lerp(gsA.neuron_delta_p95, gsB.neuron_delta_p95, frac);
+    const eSpread = Math.max(0.05, eP95 - eMean);
+    const dSpread = Math.max(0.002, dP95 - dMean);
+    neuronUniforms.uEnergyMin.value = Math.max(0.0, eMean - 2.5 * eSpread);
+    neuronUniforms.uEnergyMax.value = Math.max(eMean + eSpread, eP99);
+    neuronUniforms.uDeltaMin.value = Math.max(0.0, dMean - 2.2 * dSpread);
+    neuronUniforms.uDeltaMax.value = dMean + 2.0 * dSpread;
+  }
   updateLensLegend();
 
   // (both labels are written with textContent: plain text, nothing here is parsed as HTML)
@@ -3823,9 +3942,18 @@ function computeHeadRanges(ref) {
 }
 
 function updateAttentionHeads(jA, jB, frac) {
-  // Ranges across the nearer snapshot (min–max) for size (‖W_O‖) and the energy lens (√(‖W_Q‖‖W_O‖)).
-  const ref = frac < 0.5 ? jA : jB;
-  if (ref.id !== headRangeKey) { computeHeadRanges(ref); headRangeKey = ref.id; }
+  // Ranges across the nearer snapshot (auto) or across all loaded snapshots (locked timeline scale).
+  const gRanges = getGlobalScaleRanges();
+  if (gRanges) {
+    const gKey = `global:${state.indexVersion}`;
+    if (headRangeKey !== gKey) {
+      Object.assign(headRange, gRanges.headRange);
+      headRangeKey = gKey;
+    }
+  } else {
+    const ref = frac < 0.5 ? jA : jB;
+    if (ref.id !== headRangeKey) { computeHeadRanges(ref); headRangeKey = ref.id; }
+  }
   const { onLo, enLo, qdLo, kvLo, kdLo } = headRange;
   const onSpan = Math.max(1e-6, headRange.onHi - onLo), enSpan = Math.max(1e-6, headRange.enHi - enLo), kvSpan = Math.max(1e-6, headRange.kvHi - kvLo);
   const qdSpan = Math.max(1e-6, headRange.qdHi - qdLo), kdSpan = Math.max(1e-6, headRange.kdHi - kdLo);
@@ -3922,11 +4050,12 @@ let tapMaxGain = 2.8;
 function updateValueResidual(jA, jB, frac) {
   const P = tapGeo.attributes.position.array;
   const p0 = _vp0, p1 = _vp1;
-  let maxG = 2.8;
+  const gRanges = getGlobalScaleRanges();
+  let maxG = gRanges ? gRanges.tapMaxGain : 2.8;
   for (let l = 1; l < NUM_LAYERS; l++) {
     const g = lerp(num(jA.layers[l].value_resid_gain, 0), num(jB.layers[l].value_resid_gain, 0), frac);
     tapGain[l] = g;
-    maxG = Math.max(maxG, Math.abs(g));
+    if (!gRanges) maxG = Math.max(maxG, Math.abs(g));
   }
   tapMaxGain = maxG;
   let k = 0;
@@ -4012,10 +4141,12 @@ function updateCentralCore(jA, jB, frac) {
 // ---- SwiGLU stage ribs --------------------------------------------------------
 let ribKey = '';
 function updateStageRibs(snap) {
-  if (snap.id === ribKey) return;
-  ribKey = snap.id;
+  const gRanges = getGlobalScaleRanges();
+  const nextRibKey = `${snap.id}|${gRanges ? 'g' + state.indexVersion : 'a'}`;
+  if (nextRibKey === ribKey) return;
+  ribKey = nextRibKey;
   // Optional additive fields (newer extractor): per-layer mean row/column norms of gate, up and down.
-  let hi = 0;
+  let hi = gRanges ? gRanges.ribHi : 0;
   ribStageMeasured = true;
   for (let l = 0; l < NUM_LAYERS; l++) {
     const m = (snap.layers[l] || {}).mlp || {};
@@ -4023,7 +4154,7 @@ function updateStageRibs(snap) {
       ribStageMeasured = false;
       break;
     }
-    hi = Math.max(hi, m.gate_norm_mean, m.up_norm_mean, m.down_norm_mean);
+    if (!gRanges) hi = Math.max(hi, m.gate_norm_mean, m.up_norm_mean, m.down_norm_mean);
   }
   for (let l = 0; l < NUM_LAYERS; l++) {
     if (ribStageMeasured && hi > 0) {
@@ -4387,13 +4518,14 @@ const LENSES = [
         return '<b>Neurons</b>: this is the first snapshot, so there is no earlier checkpoint to diff against; the scale shows each neuron\'s |energy − layer median| / median instead. <b>Heads</b>: no baseline, all 0.';
       }
       const ref = snap ? `relative to <b>${escapeHtml(base.label)}</b>${escapeHtml(base.long.slice(base.short.length))}` : 'relative to the snapshot\'s ΔW baseline checkpoint';
-      return `<b>Neurons</b>: ½(Δgate + Δdown) ${ref}, on the scale above. <b>Heads</b>: ½(ΔW<sub>Q</sub>+ΔW<sub>O</sub>) or ½(ΔW<sub>K</sub>+ΔW<sub>V</sub>) against the same baseline, stretched over the 5th–95th percentile of the snapshot (hover for values).`;
+      const scope = getGlobalScaleRanges() ? 'the full loaded timeline (locked)' : 'the snapshot';
+      return `<b>Neurons</b>: ½(Δgate + Δdown) ${ref}, on the scale above. <b>Heads</b>: ½(ΔW<sub>Q</sub>+ΔW<sub>O</sub>) or ½(ΔW<sub>K</sub>+ΔW<sub>V</sub>) against the same baseline, stretched over the 5th–95th percentile of ${scope} (hover for values).`;
     },
     ticks: () => { const lo = neuronUniforms.uDeltaMin.value, hi = neuronUniforms.uDeltaMax.value; return [0, 0.25, 0.5, 0.75, 1].map((t) => [t, pct(lo + (hi - lo) * t, (hi - lo) < 0.05 ? 1 : 0)]); },
   },
   {
     name: 'Energy ‖W‖', pal: 'energy', unit: 'weight norm',
-    desc: () => '<b>Neurons</b>: (‖gate‖·‖up‖·‖down‖)<sup>⅓</sup> on the scale above. <b>Heads</b>: √(‖W<sub>Q</sub>‖·‖W<sub>O</sub>‖), stretched over the 5th–95th percentile of the snapshot.',
+    desc: () => `<b>Neurons</b>: (‖gate‖·‖up‖·‖down‖)<sup>⅓</sup> on the scale above. <b>Heads</b>: √(‖W<sub>Q</sub>‖·‖W<sub>O</sub>‖), stretched over the 5th–95th percentile of ${getGlobalScaleRanges() ? 'the full loaded timeline (locked)' : 'the snapshot'}.`,
     ticks: () => { const lo = neuronUniforms.uEnergyMin.value, hi = neuronUniforms.uEnergyMax.value; return [0, 0.25, 0.5, 0.75, 1].map((t) => [t, (lo + (hi - lo) * t).toFixed(2)]); },
   },
   {
@@ -4412,11 +4544,12 @@ function updateLensLegend() {
   const L = LENSES[state.lens];
   const ticks = L.ticks();
   const snap = curSnap();
-  const key = `${state.lens}|${ticks.map((t) => t[1]).join(',')}|${snap ? snap.id : ''}`;
+  const locked = !!getGlobalScaleRanges() && (state.lens === 0 || state.lens === 1);
+  const key = `${state.lens}|${locked ? 'L' : 'A'}|${ticks.map((t) => t[1]).join(',')}|${snap ? snap.id : ''}`;
   if (key === legendKey) return;
   legendKey = key;
   document.getElementById('legend-title').textContent = L.name;
-  document.getElementById('legend-unit').textContent = L.unit;
+  document.getElementById('legend-unit').textContent = locked ? `${L.unit} · locked` : L.unit;
   document.getElementById('legend-bar').style.background = cssGradient(PALETTES[L.pal]);
   document.getElementById('legend-desc').innerHTML = L.desc(snap);
   document.getElementById('legend-ticks').innerHTML = ticks.map(([t, s]) => `<span style="left:${(t * 100).toFixed(1)}%">${s}</span>`).join('');
@@ -5982,6 +6115,26 @@ function setLens(i) {
 document.querySelectorAll('.lens-btn').forEach((btn) => { btn.onclick = () => setLens(Number(btn.dataset.lens)); });
 document.getElementById('embed-key').innerHTML = embedLegendHtml();
 
+function setScaleMode(mode) {
+  const next = parseScaleMode(mode);
+  state.scaleMode = next;
+  const chk = document.getElementById('chk-lock-scale');
+  if (chk) chk.checked = next === 'global';
+  const note = document.getElementById('scale-mode-note');
+  if (note) note.textContent = next === 'global' ? 'locked' : 'auto';
+  headRangeKey = '';
+  ribKey = '';
+  legendKey = '';
+  applyTimelinePosition(state.scrubT, false);
+  return next;
+}
+{
+  const chk = document.getElementById('chk-lock-scale');
+  chk.checked = state.scaleMode === 'global';
+  document.getElementById('scale-mode-note').textContent = state.scaleMode === 'global' ? 'locked' : 'auto';
+  chk.onchange = (e) => setScaleMode(e.target.checked ? 'global' : 'auto');
+}
+
 const bindToggle = (id, fn) => { const el = document.getElementById(id); el.onchange = (e) => { fn(e.target.checked); requestRender(); }; };
 bindToggle('chk-neurons', (on) => { neuronPoints.visible = on; });
 bindToggle('chk-heads', (on) => { headGroup.visible = on; selHalo.visible = on && !!state.selected && state.selected.kind !== 'LAYER'; });
@@ -7063,6 +7216,20 @@ window.__orreryCam = {
     if (ok) renderOnce(false);
     return ok;
   },
+  setScaleMode: (mode) => {
+    const out = setScaleMode(mode);
+    renderOnce(false);
+    return out;
+  },
+  getScaleMode: () => state.scaleMode,
+  scaleRanges: () => ({
+    mode: state.scaleMode,
+    locked: !!getGlobalScaleRanges(),
+    energy: [neuronUniforms.uEnergyMin.value, neuronUniforms.uEnergyMax.value],
+    delta: [neuronUniforms.uDeltaMin.value, neuronUniforms.uDeltaMax.value],
+    headRange: { ...headRange },
+    tapMaxGain,
+  }),
   snapshots: () => state.index.map(snapInfo),
   setSnapshot: async (ref) => {
     const i = resolveSnapshotRef(ref, state.index.map((e) => e.id));

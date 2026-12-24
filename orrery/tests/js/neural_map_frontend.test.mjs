@@ -4142,3 +4142,56 @@ test('A positive rolling share cannot conceal a current solo sync or override a 
     assert.doesNotMatch(P.hudStrings({...data, recent_syncs:[{...data.recent_syncs[0],...changes}]}).a.text, /Main only/);
   }
 });
+
+test('parseScaleMode normalises auto vs global locked timeline modes', () => {
+  assert.equal(P.parseScaleMode(undefined), 'auto');
+  assert.equal(P.parseScaleMode(null), 'auto');
+  assert.equal(P.parseScaleMode('auto'), 'auto');
+  assert.equal(P.parseScaleMode(''), 'auto');
+  assert.equal(P.parseScaleMode('global'), 'global');
+  assert.equal(P.parseScaleMode('LOCKED'), 'global');
+  assert.equal(P.parseScaleMode(true), 'global');
+  assert.equal(P.parseScaleMode(false), 'auto');
+});
+
+test('computeTimelineScaleRanges locks energy, delta, head, tap, and rib scales across snapshots', () => {
+  assert.equal(P.computeTimelineScaleRanges([]), null);
+  const mkSnap = (eMean, eP95, eP99, dMean, dP95, deltaTok, qNorm, vGain, ribNorm) => ({
+    delta_tokens: deltaTok,
+    global_stats: {
+      neuron_energy_mean: eMean,
+      neuron_energy_p95: eP95,
+      neuron_energy_p99: eP99,
+      neuron_delta_mean: dMean,
+      neuron_delta_p95: dP95,
+    },
+    layers: [
+      {
+        value_resid_gain: 1.0,
+        mlp: { gate_norm_mean: ribNorm, up_norm_mean: ribNorm, down_norm_mean: ribNorm },
+        q_heads: [{ on: qNorm, qn: qNorm, qd: dMean, od: dMean }],
+        kv_heads: [{ kn: qNorm, vn: qNorm, kd: dMean, vd: dMean }],
+      },
+      {
+        value_resid_gain: vGain,
+        mlp: { gate_norm_mean: ribNorm * 1.2, up_norm_mean: ribNorm, down_norm_mean: ribNorm },
+        q_heads: [{ on: qNorm * 2, qn: qNorm * 2, qd: dP95, od: dP95 }],
+        kv_heads: [{ kn: qNorm * 2, vn: qNorm * 2, kd: dP95, vd: dP95 }],
+      },
+    ],
+  });
+  // Snapshot 0 has delta_tokens=0 (no prior baseline): its tiny proxy delta must not drag down global deltaMin/qdLo.
+  const s0 = mkSnap(4.2, 4.6, 4.8, 0.01, 0.02, 0, 1.0, 1.5, 2.0);
+  const s1 = mkSnap(6.8, 7.6, 8.0, 0.50, 0.70, 500_000_000, 3.0, 4.25, 5.0);
+  const r = P.computeTimelineScaleRanges([s0, s1]);
+  assert.ok(r);
+  assert.ok(Math.abs(r.energyMin - (4.2 - 2.5 * 0.4)) < 1e-9);
+  assert.equal(r.energyMax, 8.0);
+  assert.ok(Math.abs(r.deltaMin - (0.50 - 2.2 * 0.20)) < 1e-9, 'deltaMin excludes baseline-less snapshot 0');
+  assert.ok(Math.abs(r.deltaMax - (0.50 + 2.0 * 0.20)) < 1e-9);
+  assert.equal(r.headRange.onLo, 1.0);
+  assert.equal(r.headRange.onHi, 6.0);
+  assert.equal(r.tapMaxGain, 4.25);
+  assert.ok(Math.abs(r.ribHi - 6.0) < 1e-9);
+  assert.ok(r.headRange.qdLo >= 0.50 - 1e-9, 'head qdLo excludes baseline-less snapshot 0');
+});
