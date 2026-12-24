@@ -5265,9 +5265,9 @@ def _main_body(
                 check_doc_start_present(fam_dir / first_train["filename"], doc_start[0], doc_start[1])
 
     if args.resume is not None:
-        model = OrreryForCausalLM.from_pretrained(args.resume)
-        # HF exports persist BF16 weights; restore FP32 master weights on --resume so RMSNorm, QK-Norm,
-        # embeddings, and value_lam remain FP32 (required by --sr-bf16-weights FP32 guards and FP32 training).
+        # Load straight into FP32 so transformers never silently truncates FP32 norms, routers,
+        # embeddings, or ResFormer value_lam through config.dtype="bfloat16" on mixed checkpoints.
+        model = OrreryForCausalLM.from_pretrained(args.resume, dtype=torch.float32)
         if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
             model = model.to(dtype=torch.float32)
             if getattr(model.config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
