@@ -2452,6 +2452,13 @@ def test_space_zerogpu_local_paths_need_operator_allowlist(tmp_path, monkeypatch
         app.resolve_model_source(str(ckpt))
     monkeypatch.setenv("ORRERY_ALLOWED_LOCAL_PATHS", str(tmp_path))
     assert app.resolve_model_source(str(ckpt)) == (str(ckpt.resolve()), True)
+    # Regular file inside allowlisted root must be rejected as non-directory, and traversal outside denied.
+    non_dir = tmp_path / "not_a_dir.txt"
+    non_dir.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="directory"):
+        app.resolve_model_source(str(non_dir))
+    with pytest.raises(PermissionError):
+        app.resolve_model_source(str(ckpt / ".." / ".." / "outside"))
 
 
 def test_space_zerogpu_model_cache_is_bounded(tmp_path, monkeypatch):
