@@ -2573,6 +2573,9 @@ class FlexOlmoMoEFFN(nn.Module):
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
         self.router_aux_loss_coef = config.router_aux_loss_coef
+        self.use_aux_loss_free_router = bool(getattr(config, "use_aux_loss_free_router", False))
+        self.router_bias_update_speed = float(getattr(config, "router_bias_update_speed", 0.001))
+        self._last_expert_load: torch.Tensor | None = None
 
         if self.num_experts == 1:
             ffn_cls = ReLU2FFN if getattr(config, "mlp_act", "swiglu") == "relu2" else SwiGLUFFN
@@ -2585,6 +2588,11 @@ class FlexOlmoMoEFFN(nn.Module):
             self.experts = nn.ModuleList(
                 [SwiGLUFFN(config.hidden_size, config.intermediate_size) for _ in range(self.num_experts)]
             )
+            if self.use_aux_loss_free_router:
+                # DeepSeek-V3 / GLM-4.5 aux-loss-free selection bias (`exp_probs_b.bias` in glm4moe GGUF).
+                self.register_buffer("exp_probs_b", torch.zeros(self.num_experts, dtype=torch.float32))
+            else:
+                self.exp_probs_b = None
         # When set by `freeze_for_expert(..., offload_inactive_experts=True)`, only this
         # branch expert resides on GPU and runs via a static-shape, compile-friendly path.
         self._active_branch_expert: int | None = None
@@ -2604,7 +2612,13 @@ class FlexOlmoMoEFFN(nn.Module):
         flat = x.reshape(-1, dim)
         logits = self.router(flat)
         probs = F.softmax(logits.float(), dim=-1)
-        topk_vals, topk_idx = torch.topk(probs, self.top_k, dim=-1)
+        if self.exp_probs_b is not None:
+            # Match llama.cpp glm4moe semantics: bias shifts top-k selection only; unbiased probs weight experts.
+            selection_probs = probs + self.exp_probs_b.float()
+            topk_idx = torch.topk(selection_probs, self.top_k, dim=-1).indices
+            topk_vals = torch.gather(probs, dim=-1, index=topk_idx)
+        else:
+            topk_vals, topk_idx = torch.topk(probs, self.top_k, dim=-1)
         if self.top_k > 1:
             topk_vals = topk_vals / topk_vals.sum(dim=-1, keepdim=True).clamp(min=1e-9)
         topk_vals = topk_vals.to(x.dtype)
@@ -2641,10 +2655,27 @@ class FlexOlmoMoEFFN(nn.Module):
             denom = valid.sum().clamp(min=1.0)
             f_i = (one_hot * valid).sum(dim=0) / denom
             p_i = (probs * valid).sum(dim=0) / denom
-        aux_loss = self.router_aux_loss_coef * self.num_experts * (f_i * p_i).sum()
+        if self.use_aux_loss_free_router and self.training and self._active_branch_expert is None:
+            self._last_expert_load = f_i.detach()
+        if self.router_aux_loss_coef > 0.0:
+            aux_loss = self.router_aux_loss_coef * self.num_experts * (f_i * p_i).sum()
+        else:
+            aux_loss = None
 
         out = self.shared_expert(x) + routed_3d
         return out, aux_loss
+
+    @torch.no_grad()
+    def update_router_bias_(self) -> bool:
+        """Apply one aux-loss-free DeepSeek-V3/GLM-4.5 sign-step bias update from the last batch load."""
+        if self.exp_probs_b is None or self._last_expert_load is None:
+            return False
+        target = 1.0 / float(self.num_experts)
+        delta = self.router_bias_update_speed * torch.sign(target - self._last_expert_load.to(self.exp_probs_b.device))
+        self.exp_probs_b.add_(delta)
+        self.exp_probs_b.sub_(self.exp_probs_b.mean())
+        self._last_expert_load = None
+        return True
 
 
 class EngramConditionalMemory(nn.Module):
@@ -4868,6 +4899,16 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 else:
                     m._active_branch_expert = None
                     m._force_active_branch_weight = None
+
+    @torch.no_grad()
+    def update_aux_loss_free_router_biases(self) -> int:
+        """Update all FlexOlmo aux-loss-free `exp_probs_b` buffers after an optimizer step."""
+        updated = 0
+        for m in self.modules():
+            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1 and m.router.weight.requires_grad:
+                if m.update_router_bias_():
+                    updated += 1
+        return updated
 
     def parameter_summary(self) -> dict[str, int]:
         total = sum(p.numel() for p in self.parameters())

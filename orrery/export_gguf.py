@@ -781,6 +781,8 @@ def gguf_tensor_names(param_name: str, cfg: dict[str, Any], *, loop_cond_folded:
     if local is None and is_moe:
         if rest == "ffn.router.weight":
             local = ("ffn_gate_inp.weight",)
+        elif rest == "ffn.exp_probs_b":
+            local = ("exp_probs_b.bias",)
         elif rest.startswith("ffn.shared_expert.") and rest[len("ffn.shared_expert."):] in _MOE_PROJ_GGUF:
             local = tuple(f"{t}_shexp.weight" for t in _MOE_PROJ_GGUF[rest[len("ffn.shared_expert."):]])
         elif rest.startswith("ffn.experts."):
@@ -1166,13 +1168,17 @@ def export_orrery_to_gguf(
             else:
                 _add_store_tensor(f"blk.{il}.post_attention_norm.weight", f"{prefix}.ffn_norm.weight", GGML_TYPE_F32)
                 _add_store_tensor(f"blk.{il}.ffn_gate_inp.weight", f"{prefix}.ffn.router.weight", GGML_TYPE_F32)
-                # glm4moe requires blk.{il}.exp_probs_b.bias; all zeros preserves exact Softmax routing
-                writer.add_lazy_tensor(
-                    f"blk.{il}.exp_probs_b.bias",
-                    (num_experts,),
-                    GGML_TYPE_F32,
-                    lambda n=num_experts: bytes(4 * n),
-                )
+                exp_b_key = f"{prefix}.ffn.exp_probs_b"
+                if exp_b_key in store:
+                    _add_store_tensor(f"blk.{il}.exp_probs_b.bias", exp_b_key, GGML_TYPE_F32)
+                else:
+                    # glm4moe requires blk.{il}.exp_probs_b.bias; all zeros preserves exact Softmax routing
+                    writer.add_lazy_tensor(
+                        f"blk.{il}.exp_probs_b.bias",
+                        (num_experts,),
+                        GGML_TYPE_F32,
+                        lambda n=num_experts: bytes(4 * n),
+                    )
                 exp_g_keys = [f"{prefix}.ffn.experts.{e}.gate_proj.weight" for e in range(num_experts)]
                 exp_u_keys = [f"{prefix}.ffn.experts.{e}.up_proj.weight" for e in range(num_experts)]
                 exp_gu_keys = [f"{prefix}.ffn.experts.{e}.gate_up_proj.weight" for e in range(num_experts)]

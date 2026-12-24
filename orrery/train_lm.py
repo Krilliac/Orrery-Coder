@@ -5264,14 +5264,80 @@ def _main_body(
                 first_train = manifest_train_shards(fam_manifest)[0]
                 check_doc_start_present(fam_dir / first_train["filename"], doc_start[0], doc_start[1])
 
+    def _load_moe_branch_preserve_inactive_dtype(resume_dir: Path, active_expert_idx: int) -> OrreryForCausalLM:
+        """Load an MoE checkpoint from safetensors without upcasting frozen inactive experts to FP32.
+
+        Prevents transient 2x host-RAM spikes on 6x1-16x1 specialist training on 31 GB workstations while
+        keeping the core, norms, routers, ResFormer value_lam, embeddings, and active expert strictly FP32.
+        """
+        from safetensors import safe_open
+        from orrery.configuration_orrery import OrreryConfig
+
+        cfg_local = OrreryConfig.from_pretrained(resume_dir, local_files_only=True)
+        if cfg_local.num_experts <= 1:
+            return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
+        index_path = resume_dir / "model.safetensors.index.json"
+        single_st = resume_dir / "model.safetensors"
+        if index_path.is_file():
+            wm = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+            shards = sorted(set(wm.values()))
+        elif single_st.is_file():
+            wm, shards = None, ["model.safetensors"]
+        else:
+            return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
+
+        active_tag = f".ffn.experts.{active_expert_idx}."
+        with torch.device("meta"):
+            loaded_model = OrreryForCausalLM(cfg_local)
+        params = dict(loaded_model.named_parameters(remove_duplicate=False))
+        buffers = dict(loaded_model.named_buffers(remove_duplicate=False))
+        loaded_keys: set[str] = set()
+        for shard_name in shards:
+            with safe_open(str(resume_dir / shard_name), framework="pt", device="cpu") as f:
+                for raw_key in f.keys():
+                    if wm is not None and wm.get(raw_key) != shard_name:
+                        continue
+                    t = f.get_tensor(raw_key)
+                    is_inactive_exp = (".ffn.experts." in raw_key) and (active_tag not in raw_key)
+                    if not is_inactive_exp and t.is_floating_point() and t.dtype != torch.float32:
+                        t = t.to(dtype=torch.float32)
+                    parent_name, _, leaf = raw_key.rpartition(".")
+                    if raw_key in params:
+                        parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
+                        setattr(parent, leaf, torch.nn.Parameter(t.contiguous(), requires_grad=True))
+                    elif raw_key in buffers:
+                        parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
+                        parent.register_buffer(leaf, t.contiguous())
+                    loaded_keys.add(raw_key)
+        for b_name, buf in list(buffers.items()):
+            if b_name not in loaded_keys and buf.is_meta:
+                parent_name, _, leaf = b_name.rpartition(".")
+                parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
+                if leaf == "exp_probs_b":
+                    parent.register_buffer(leaf, torch.zeros(buf.shape, dtype=torch.float32))
+        if getattr(cfg_local, "tie_word_embeddings", True) and hasattr(loaded_model, "tie_weights"):
+            loaded_model.tie_weights()
+        meta_left = [n for n, p in loaded_model.named_parameters() if p.is_meta]
+        if meta_left:
+            raise ValueError(f"Selective MoE load left meta parameter(s) uninitialized: {meta_left[:5]}")
+        return loaded_model
+
     if args.resume is not None:
-        # Load straight into FP32 so transformers never silently truncates FP32 norms, routers,
-        # embeddings, or ResFormer value_lam through config.dtype="bfloat16" on mixed checkpoints.
-        model = OrreryForCausalLM.from_pretrained(args.resume, dtype=torch.float32)
-        if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
-            model = model.to(dtype=torch.float32)
-            if getattr(model.config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
-                model.tie_weights()
+        if args.train_expert is not None and lowprec_opts["sr_bf16_weights"]:
+            model = _load_moe_branch_preserve_inactive_dtype(Path(args.resume), int(args.train_expert))
+            print(
+                f"Selective MoE resume: kept frozen inactive experts in stored dtype on CPU "
+                f"(active expert {args.train_expert} + core/norms/router/value_lam/embed in FP32)",
+                flush=True,
+            )
+        else:
+            # Load straight into FP32 so transformers never silently truncates FP32 norms, routers,
+            # embeddings, or ResFormer value_lam through config.dtype="bfloat16" on mixed checkpoints.
+            model = OrreryForCausalLM.from_pretrained(args.resume, dtype=torch.float32)
+            if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
+                model = model.to(dtype=torch.float32)
+                if getattr(model.config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
+                    model.tie_weights()
         cfg = model.config
         if getattr(args, "rope_theta", None) is not None:
             old_theta = float(getattr(cfg, "rope_theta", 10000.0))
@@ -7467,6 +7533,9 @@ def _main_body(
                         _emb_w = unwrap_model(model).get_input_embeddings().weight
                         if _emb_w.requires_grad:
                             apply_mu_centering(_emb_w)
+                    _raw_step_model = unwrap_model(model)
+                    if getattr(_raw_step_model.config, "use_aux_loss_free_router", False) and _raw_step_model.model.router_requires_grad():
+                        _raw_step_model.update_aux_loss_free_router_biases()
                     if snoo is not None:
                         snoo_rec = snoo.step(model)
                         if snoo_rec is not None and is_main_process:

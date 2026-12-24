@@ -18,8 +18,18 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     modules = [module for module in model.modules() if isinstance(module, FlexOlmoMoEFFN)]
     if not modules or any(module.num_experts <= 1 for module in modules):
         raise ValueError("Every feed-forward block must contain routed experts")
-    if any(not math.isfinite(module.router_aux_loss_coef) or module.router_aux_loss_coef <= 0 for module in modules):
-        raise ValueError("Sparse router tuning requires a positive finite router auxiliary loss coefficient")
+    use_alf = bool(getattr(model.config, "use_aux_loss_free_router", False))
+    if not use_alf and any(
+        not math.isfinite(module.router_aux_loss_coef) or module.router_aux_loss_coef <= 0 for module in modules
+    ):
+        raise ValueError(
+            "Sparse router tuning requires a positive finite router auxiliary loss coefficient "
+            "(or use_aux_loss_free_router=True)"
+        )
+    if use_alf and any(
+        not math.isfinite(module.router_aux_loss_coef) or module.router_aux_loss_coef < 0 for module in modules
+    ):
+        raise ValueError("router_aux_loss_coef must be finite and non-negative")
     model.requires_grad_(False)
     output_count = router_count = 0
     for module in modules:

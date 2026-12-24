@@ -449,10 +449,22 @@ def apply_sr_bf16_weights(
                 converted_param_ids.add(id(w))
                 converted_params += int(w.numel())
 
+    # Leave frozen CPU-offloaded inactive MoE experts in their stored dtype (e.g. BF16) to avoid
+    # blowing host RAM during 6x1-16x1 specialist training.
+    skip_param_ids: set[int] = set()
+    for mod in model.modules():
+        active_exp = getattr(mod, "_active_branch_expert", None)
+        experts = getattr(mod, "experts", None)
+        if active_exp is not None and experts is not None:
+            for j, exp in enumerate(experts):
+                if j != active_exp:
+                    for p in exp.parameters():
+                        skip_param_ids.add(id(p))
+
     # Restore FP32 master precision on any non-converted floating-point parameter (e.g. RMSNorm/embeddings/value_lam
     # loaded from a BF16 HF export via --resume) before auditing the FP32 guard contract.
     for p in model.parameters():
-        if p.is_floating_point() and id(p) not in converted_param_ids and p.dtype != torch.float32:
+        if p.is_floating_point() and id(p) not in converted_param_ids and id(p) not in skip_param_ids and p.dtype != torch.float32:
             p.data = p.data.to(torch.float32)
 
     guard_info = verify_fp32_guards(model, include_embeddings=include_embeddings)

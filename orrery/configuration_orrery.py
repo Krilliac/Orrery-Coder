@@ -371,6 +371,8 @@ class OrreryConfig(PretrainedConfig):
         num_experts_per_tok: int = 1,
         shared_expert_intermediate_size: int | None = None,
         router_aux_loss_coef: float = 0.01,
+        use_aux_loss_free_router: bool = False,
+        router_bias_update_speed: float = 0.001,
         # Standard transformer & speedup hyperparameters
         max_position_embeddings: int = 2048,
         rope_theta: float = 10000.0,
@@ -500,6 +502,8 @@ class OrreryConfig(PretrainedConfig):
             else intermediate_size
         )
         self.router_aux_loss_coef = router_aux_loss_coef
+        self.use_aux_loss_free_router = bool(use_aux_loss_free_router)
+        self.router_bias_update_speed = float(router_bias_update_speed)
 
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta
