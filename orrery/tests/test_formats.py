@@ -88,6 +88,49 @@ def test_plain_chat_and_generation_prompt(tok):
     assert render(tok, thinking) == "<|im_start|>assistant\n<think>\nhmm\n</think>\n\nanswer<|im_end|>\n"
 
 
+def test_enable_thinking_toggle_and_reasoning_content(tok):
+    messages = [{"role": "user", "content": "2 + 2?"}]
+    base_prompt = "<|im_start|>user\n2 + 2?<|im_end|>\n<|im_start|>assistant\n"
+    # Omitted, None, and True all keep the hybrid generation prompt open for model-chosen thinking.
+    assert render(tok, messages, add_generation_prompt=True) == base_prompt
+    assert render(tok, messages, add_generation_prompt=True, enable_thinking=True) == base_prompt
+    assert render(tok, messages, add_generation_prompt=True, enable_thinking=None) == base_prompt
+    # False prefills an empty closed <think> block to skip straight to the final answer.
+    assert render(tok, messages, add_generation_prompt=True, enable_thinking=False) == base_prompt + "<think>\n\n</think>\n"
+    # Without add_generation_prompt, enable_thinking=False does not emit a dangling assistant turn.
+    assert render(tok, messages, add_generation_prompt=False, enable_thinking=False) == "<|im_start|>user\n2 + 2?<|im_end|>\n"
+    # Works alongside tools system block.
+    with_tools = render(tok, messages, tools=[TOOL], add_generation_prompt=True, enable_thinking=False)
+    assert with_tools.endswith("<|im_start|>assistant\n<think>\n\n</think>\n")
+    assert formats.TOOLS_HEADER in with_tools
+    # Structured reasoning_content in assistant history turns (plain answer and tool calls).
+    history = [
+        {"role": "user", "content": "weather?"},
+        {
+            "role": "assistant",
+            "reasoning_content": "Need to call get_weather.",
+            "content": "",
+            "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}],
+        },
+        {"role": "tool", "content": "sunny"},
+        {"role": "assistant", "reasoning_content": "Got sunny.", "content": "It is sunny."},
+    ]
+    assert render(tok, history) == (
+        "<|im_start|>user\nweather?<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nNeed to call get_weather.\n</think>\n"
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call><|im_end|>\n'
+        "<|im_start|>user\n<tool_response>\nsunny\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nGot sunny.\n</think>\nIt is sunny.<|im_end|>\n"
+    )
+    # V1 template recognition covers both current and pre-toggle templates (+ tool-dialogues variants).
+    assert formats.is_v1_chat_template(formats.CHAT_TEMPLATE_JINJA)
+    assert formats.is_v1_chat_template(formats.CHAT_TEMPLATE_JINJA_V1_PLAIN)
+    assert formats.is_v1_tool_chat_template(formats.CHAT_TEMPLATE_JINJA + formats.TOOL_DIALOGUES_MARKER)
+    assert formats.is_v1_tool_chat_template(formats.CHAT_TEMPLATE_JINJA_V1_PLAIN + formats.TOOL_DIALOGUES_MARKER)
+    assert not formats.is_v1_chat_template("{{ bos_token }}{{ messages[0]['content'] }}")
+    assert not formats.is_v1_tool_chat_template(formats.CHAT_TEMPLATE_JINJA)
+
+
 def test_system_and_tools(tok):
     messages = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "weather?"}]
     assert render(tok, messages, tools=[TOOL], add_generation_prompt=True) == (
@@ -159,7 +202,11 @@ def test_template_renders_identically_without_trim_blocks_and_has_no_bos():
         '<tool_call>\n{"name": "f", "arguments": {"a": 1}}\n</tool_call><|im_end|>\n'
         "<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
     )
-    assert "bos_token" not in formats.CHAT_TEMPLATE_JINJA and "\n\n\n" not in out
+    no_think = env.from_string(formats.CHAT_TEMPLATE_JINJA).render(
+        messages=messages, tools=[TOOL], add_generation_prompt=True, enable_thinking=False
+    )
+    assert no_think == out + "<think>\n\n</think>\n"
+    assert "bos_token" not in formats.CHAT_TEMPLATE_JINJA and "\n\n\n" not in out and "\n\n\n" not in no_think
 
 
 def test_fim_prompt_and_repo_context():

@@ -153,6 +153,11 @@ def test_hf_folder_tokenizer_generation_config_and_template(tmp_path, tok_dir):
     ids = tok.apply_chat_template([{"role": "user", "content": "hi"}], add_generation_prompt=True, tokenize=True,
                                   return_dict=False)
     assert ids[0] == formats.IM_START_ID and tok.decode(ids) == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    no_think_ids = tok.apply_chat_template(
+        [{"role": "user", "content": "hi"}], add_generation_prompt=True, enable_thinking=False, tokenize=True,
+        return_dict=False,
+    )
+    assert tok.decode(no_think_ids) == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
 
     base_out = tmp_path / "hf_base"
     export_orrery_to_hf_qwen3(tmp_path / "orrery", base_out, role="base", dtype="float32")
@@ -239,6 +244,13 @@ def test_gguf_bos_guard_accepts_the_training_chat_templates(tmp_path, tok_dir):
     meta = read_gguf_header(tmp_path / "v1.gguf")["metadata"]
     assert meta["tokenizer.chat_template"] == CHAT_TEMPLATE
     assert meta["tokenizer.ggml.eos_token_id"] == 5 and meta["tokenizer.ggml.add_bos_token"] is False
+
+    # an earlier pre-toggle v1 checkpoint still gets a Modelfile without warning
+    tok.chat_template = formats.CHAT_TEMPLATE_JINJA_V1_PLAIN
+    tok.save_pretrained(model_dir)
+    plain_v1_info = export_orrery_to_gguf(model_dir, tmp_path / "v1_plain.gguf", outtype="f32")
+    assert plain_v1_info["modelfile_path"] is not None and plain_v1_info["modelfile_skipped_reason"] is None
+    assert read_gguf_header(tmp_path / "v1_plain.gguf")["metadata"]["tokenizer.chat_template"] == formats.CHAT_TEMPLATE_JINJA_V1_PLAIN
 
     # a pre-v1 post-trained checkpoint: its template writes <bos> itself. This used to be refused outright.
     legacy = configure_chat_tokenizer(PreTrainedTokenizerFast.from_pretrained(model_dir, local_files_only=True), legacy=True)

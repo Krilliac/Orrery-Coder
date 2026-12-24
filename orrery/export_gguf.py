@@ -1240,8 +1240,7 @@ def export_orrery_to_gguf(
         modelfile_path: Path | None = None
         modelfile_skipped_reason: str | None = None
         if write_modelfile:
-            v1_templates = (formats.CHAT_TEMPLATE_JINJA, formats.CHAT_TEMPLATE_JINJA + "\n{#- orrery:tool-dialogues #}")
-            if tok_payload["role"] == "chat" and str(tok_payload["chat_template"]).strip() not in v1_templates:
+            if tok_payload["role"] == "chat" and not formats.is_v1_chat_template(str(tok_payload["chat_template"])):
                 # The Ollama TEMPLATE is the v1 format; a checkpoint trained on another chat format would silently mismatch.
                 modelfile_skipped_reason = (
                     "Modelfile not written: the checkpoint's chat template is not the Orrery runtime format v1 "

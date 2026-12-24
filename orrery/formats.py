@@ -92,6 +92,9 @@ TOOLS_FOOTER = (
 
 # Every line starts with a ``{%-`` / ``{{-`` tag so all layout whitespace is stripped identically by Jinja
 # (transformers, trim_blocks on or off) and llama.cpp's minja. Do not add comments or a BOS reference.
+# Supports Qwen3-style ``enable_thinking`` (default/true leaves generation open for hybrid thinking;
+# ``enable_thinking=false`` prefills an empty closed ``<think>\n\n</think>\n`` block to skip straight to the answer)
+# and optional ``message['reasoning_content']`` in assistant history turns.
 CHAT_TEMPLATE_JINJA = (
     r"""
 {%- set first_is_system = messages | length > 0 and messages[0]['role'] == 'system' %}
@@ -123,6 +126,9 @@ CHAT_TEMPLATE_JINJA = (
         {{- '<|im_start|>user\n' + message['content'] + '<|im_end|>\n' }}
     {%- elif message['role'] == 'assistant' %}
         {{- '<|im_start|>assistant\n' }}
+        {%- if message['reasoning_content'] is defined and message['reasoning_content'] %}
+            {{- '<think>\n' + message['reasoning_content'] + '\n</think>\n' }}
+        {%- endif %}
         {%- if message['content'] %}
             {{- message['content'] }}
         {%- endif %}
@@ -157,9 +163,51 @@ CHAT_TEMPLATE_JINJA = (
 {%- endfor %}
 {%- if add_generation_prompt %}
     {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking == false %}
+        {{- '<think>\n\n</think>\n' }}
+    {%- endif %}
 {%- endif %}
 """
 ).strip()
+
+# Earlier v1 checkpoints (before the optional ``enable_thinking`` / ``reasoning_content`` extensions) carry this
+# exact template; keep recognizing it so GGUF Modelfile emission and posttrain resume stay backwards compatible.
+CHAT_TEMPLATE_JINJA_V1_PLAIN = (
+    CHAT_TEMPLATE_JINJA.replace(
+        "        {%- if message['reasoning_content'] is defined and message['reasoning_content'] %}\n"
+        "            {{- '<think>\\n' + message['reasoning_content'] + '\\n</think>\\n' }}\n"
+        "        {%- endif %}\n",
+        "",
+    ).replace(
+        "    {%- if enable_thinking is defined and enable_thinking == false %}\n"
+        "        {{- '<think>\\n\\n</think>\\n' }}\n"
+        "    {%- endif %}\n",
+        "",
+    )
+)
+
+TOOL_DIALOGUES_MARKER = "\n{#- orrery:tool-dialogues #}"
+V1_CHAT_TEMPLATES: tuple[str, ...] = (
+    CHAT_TEMPLATE_JINJA,
+    CHAT_TEMPLATE_JINJA + TOOL_DIALOGUES_MARKER,
+    CHAT_TEMPLATE_JINJA_V1_PLAIN,
+    CHAT_TEMPLATE_JINJA_V1_PLAIN + TOOL_DIALOGUES_MARKER,
+)
+V1_TOOL_CHAT_TEMPLATES: tuple[str, ...] = (
+    CHAT_TEMPLATE_JINJA + TOOL_DIALOGUES_MARKER,
+    CHAT_TEMPLATE_JINJA_V1_PLAIN + TOOL_DIALOGUES_MARKER,
+)
+
+
+def is_v1_chat_template(template: str | None) -> bool:
+    """True when ``template`` matches any Orrery runtime format v1 chat template."""
+    return isinstance(template, str) and template.strip() in V1_CHAT_TEMPLATES
+
+
+def is_v1_tool_chat_template(template: str | None) -> bool:
+    """True when ``template`` is an Orrery runtime format v1 tool-dialogues chat template."""
+    return isinstance(template, str) and template.strip() in V1_TOOL_CHAT_TEMPLATES
+
 
 assert "bos_token" not in CHAT_TEMPLATE_JINJA and "eos_token" not in CHAT_TEMPLATE_JINJA
 
