@@ -125,24 +125,52 @@ def load_model_config(run_dir: Path, overlay_dir: Path) -> tuple[dict[str, Any] 
     """The checkpoint config the structural overlays are drawn from, and where it was read.
 
     Order: the copy captured at overlay extraction (``overlays/model_config.json``), else the newest
-    ``exports/*/hf/config.json`` of the run directory. ``(None, None)`` when neither exists.
+    ``exports/*/hf/config.json``, else the newest ``runs/*/run.json`` (``run_config.model_config``).
+    ``(None, None)`` when none exists.
     """
     captured = Path(overlay_dir) / "model_config.json"
-    candidates: list[Path] = [captured] if captured.is_file() else []
+    candidates: list[tuple[Path, str]] = [(captured, "captured")] if captured.is_file() else []
     exports = Path(run_dir) / "exports"
     if exports.is_dir():
         found = [p for p in exports.glob("*/hf/config.json") if p.is_file()]
-        candidates.extend(sorted(found, key=lambda p: p.stat().st_mtime, reverse=True))
-    for path in candidates:
+        candidates.extend((p, "export") for p in sorted(found, key=lambda p: p.stat().st_mtime, reverse=True))
+    runs = Path(run_dir) / "runs"
+    if runs.is_dir():
+        found_runs = [p for p in runs.glob("*/run.json") if p.is_file()]
+        candidates.extend((p, "run_json") for p in sorted(found_runs, key=lambda p: p.stat().st_mtime, reverse=True))
+    for path, kind in candidates:
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if isinstance(doc, dict):
-            if path == captured and isinstance(doc.get("config"), dict):
+            if kind == "captured" and isinstance(doc.get("config"), dict):
                 return doc["config"], str(doc.get("source") or "overlays/model_config.json")
+            if kind == "run_json":
+                rc = doc.get("run_config")
+                mc = rc.get("model_config") if isinstance(rc, dict) else None
+                if isinstance(mc, dict) and mc.get("rope_theta") is not None and mc.get("head_dim") is not None:
+                    return mc, f"runs/{path.parent.name}/run.json run_config.model_config"
+                continue
             return doc, f"exports/{path.parent.parent.name}/hf/config.json"
     return None, None
+
+
+def load_run_seq_len(run_dir: Path) -> int | None:
+    """Fallback training ``seq_len`` from the newest ``runs/*/run.json`` when ``metrics.jsonl`` lacks ``run_start``."""
+    runs = Path(run_dir) / "runs"
+    if not runs.is_dir():
+        return None
+    for path in sorted((p for p in runs.glob("*/run.json") if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        rc = doc.get("run_config") if isinstance(doc, dict) else None
+        seq_len = rc.get("seq_len") if isinstance(rc, dict) else None
+        if isinstance(seq_len, int) and not isinstance(seq_len, bool) and seq_len > 0:
+            return seq_len
+    return None
 
 
 MODEL_CONFIG_KEYS = (
@@ -1548,7 +1576,7 @@ def run_overlay(run_dir: Path, *, tok_dir: Path | None, baseline_dir: Path | Non
         config, source = trained, f"metrics.jsonl run_start {run_facts.get('run_id')} model_config"
     else:
         config, source = ckpt_config, ckpt_source
-    window = run_facts.get("seq_len") if isinstance(run_facts.get("seq_len"), int) else None
+    window = run_facts.get("seq_len") if isinstance(run_facts.get("seq_len"), int) else load_run_seq_len(run_dir)
     doc_text = None
     cfg = sched.get("config") or {}
     if isinstance(config, dict) and isinstance(config.get("bos_token_id"), int):

@@ -608,7 +608,7 @@
         <div class="toggle-row"><label><input type="checkbox" id="chk-core" checked><span class="dot" style="background:var(--ivory)"></span>Residual Spine &amp; RMSNorm Rings</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-heads" checked><span class="dot" style="background:var(--cyan)"></span>400 GQA Heads (320Q+80KV)</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-gqa" checked><span class="dot" style="background:#8f9bff"></span>GQA 4:1 Group Fans</label></div>
-        <div class="toggle-row"><label><input type="checkbox" id="chk-rope" checked><span class="dot" style="background:linear-gradient(90deg,var(--gold),var(--cyan))"></span>QK-Norm + RoPE Bands</label></div>
+        <div class="toggle-row"><label><input type="checkbox" id="chk-rope" checked><span class="dot" style="background:linear-gradient(90deg,var(--gold),var(--cyan))"></span>QK-Norm + RoPE Bands<span class="tg-note" style="white-space:nowrap"></span></label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-vresid" checked><span class="dot" style="background:var(--magenta)"></span>Value-Residual V₀ Path (1−λ)</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-neurons" checked><span class="dot" style="background:#3aa0ff"></span>112,640 SwiGLU Neurons</label></div>
         <div class="toggle-row"><label><input type="checkbox" id="chk-mlp-stages" checked><span class="dot" style="background:#5ff0b4"></span>SwiGLU Gate/Up/Down Ribs</label></div>
@@ -721,7 +721,7 @@
     <div class="arch-flow">
       <span class="dim">tokens →</span> <span class="op">embed</span> <span class="n">32768×2048</span> <span class="dim">(tied) →</span>
       [ <span class="op">RMSNorm</span> → <span class="op">GQA attention</span> <span class="n">16 Q / 4 KV · d<sub>head</sub> 128</span>
-      <span class="dim">(QK-RMSNorm → RoPE θ=10000 → causal ∧ intra-doc mask · V ← λV + (1−λ)V₀)</span> → <span class="op">+</span>
+      <span class="dim">(QK-RMSNorm → <span id="arch-rope-inline">RoPE θ from config</span> → causal ∧ intra-doc mask · V ← λV + (1−λ)V₀)</span> → <span class="op">+</span>
       → <span class="op">RMSNorm</span> → <span class="op">SwiGLU</span> <span class="n">2048→5632→2048</span> <span class="dim">down(silu(gate)·up)</span> → <span class="op">+</span> ] <span class="n">×20</span>
       → <span class="op">final RMSNorm</span> → <span class="op">LM head</span> <span class="dim">(= embed<sup>T</sup>) → logits</span>
     </div>
@@ -756,7 +756,7 @@
       <div><i class="sw" style="background:linear-gradient(90deg,#ffc66b,#4fd8ff)"></i></div>
       <div class="nm">QK-Norm + RoPE band<small>dashed annulus between KV and Q</small></div>
       <div class="ds"><span class="tag meas">measured</span>Edge lines: inner (gold) brightness ∝ <code>k_norm_mean</code>, outer (cyan) ∝ <code>q_norm_mean</code> — the QK-RMSNorm gains applied before the dot product.
-        <span class="tag struct">structural</span>The band stands for rotary position embedding (θ = 10000, 64 frequency pairs per head, geometric spacing). On the storey you select or point at it shows 64 rings, one per pair, pair 0 (fastest) innermost: dashes are that pair's whole turns across the training window, a single arc is the fraction of one turn. Every other storey shows a plain gradient. This run's config has <code>intra_doc_mask</code> on: on packed rows (training, and validation scored with <code>packed_doc_mask</code>) the model derives the position ids itself and they restart at 0 at every document-start token (<code>bos_token_id</code> 15). Generation and plain evaluation use ordinary running positions.</div>
+        <span class="tag struct">structural</span>The band stands for rotary position embedding (<span id="arch-rope-desc">θ from config, 64 frequency pairs per head, geometric spacing</span>). On the storey you select or point at it shows 64 rings, one per pair, pair 0 (fastest) innermost: dashes are that pair's whole turns across the training window, a single arc is the fraction of one turn. Every other storey shows a plain gradient. This run's config has <code>intra_doc_mask</code> on: on packed rows (training, and validation scored with <code>packed_doc_mask</code>) the model derives the position ids itself and they restart at 0 at every document-start token (<code>bos_token_id</code> 15). Generation and plain evaluation use ordinary running positions.</div>
 
       <div><i class="sw" style="background:linear-gradient(90deg,#294dc7,#ccd6eb,#ff8529)"></i></div>
       <div class="nm">NorMuon row gain<small>fifth color lens</small></div>
@@ -2987,8 +2987,8 @@ coreGroup.add(coreColumnMesh);
 // Bright inner filament so the spine reads from far away
 {
   const fil = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.09, 0.09, CORE_HEIGHT, 8, 1, true),
-    new THREE.MeshBasicMaterial({ color: 0xf3f1e6, transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false })
+    new THREE.CylinderGeometry(0.08, 0.08, CORE_HEIGHT, 8, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0xf3f1e6, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false })
   );
   fil.position.y = CORE_MID_Y;
   fil.raycast = () => {};
@@ -3017,16 +3017,16 @@ l0Gyro.raycast = () => {};
 l0HeartGroup.add(l0Gyro);
 l0HeartGroup.add(makeGlowSprite(0xf06bff, 7.5, 0.55));
 
-// Per-layer RMSNorm rings (radius ∝ learned gain mean)
-const attnNormGeo = new THREE.TorusGeometry(ATTN_RING_R, 0.06, 8, 56);
+// Per-layer RMSNorm rings (radius ∝ learned gain mean; softened additive opacity avoids overhead whiteout)
+const attnNormGeo = new THREE.TorusGeometry(ATTN_RING_R, 0.042, 8, 56);
 attnNormGeo.rotateX(Math.PI / 2);
 const attnNormMesh = pinBounds(new THREE.InstancedMesh(attnNormGeo, new THREE.MeshBasicMaterial({
-  color: 0xffffff, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false,
+  color: 0xffffff, transparent: true, opacity: 0.46, blending: THREE.AdditiveBlending, depthWrite: false,
 }), NUM_LAYERS));
-const ffnNormGeo = new THREE.TorusGeometry(FFN_RING_R, 0.045, 8, 64);
+const ffnNormGeo = new THREE.TorusGeometry(FFN_RING_R, 0.032, 8, 64);
 ffnNormGeo.rotateX(Math.PI / 2);
 const ffnNormMesh = pinBounds(new THREE.InstancedMesh(ffnNormGeo, new THREE.MeshBasicMaterial({
-  color: 0xffffff, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false,
+  color: 0xffffff, transparent: true, opacity: 0.40, blending: THREE.AdditiveBlending, depthWrite: false,
 }), NUM_LAYERS));
 {
   const m0 = new THREE.Matrix4();
@@ -3113,29 +3113,25 @@ corePhotonPoints.raycast = () => {};
 coreGroup.add(corePhotonPoints);
 
 // =========================================================================
-// Value residual (ResFormer): four V0 rails + one tap per layer per KV group, width ∝ |1 − λ|
+// Value residual (ResFormer): four V0 tubular rails + one tap per layer per KV group, width ∝ |1 − λ|
 // =========================================================================
 {
-  const P = [], C = [];
-  const c = lin(COL.V[0], COL.V[1], COL.V[2]).clone();
-  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  const railColor = lin(COL.V[0], COL.V[1], COL.V[2]).clone();
+  const railMat = new THREE.MeshBasicMaterial({
+    color: railColor, transparent: true, opacity: 0.62, blending: THREE.AdditiveBlending, depthWrite: false,
+  });
   for (let g = 0; g < NUM_KV; g++) {
-    a.copy(KV_POS[g]);                                   // V0 leaves layer 0's KV head g
+    const pts = [KV_POS[g].clone()];
     for (let l = 0; l < NUM_LAYERS; l++) {
-      polar(VRAIL_R, layerY(l) + (l === 0 ? 0.55 : 0), groupAngle(l, g), b);
-      P.push(a.x, a.y, a.z, b.x, b.y, b.z);
-      C.push(c.r, c.g, c.b, c.r, c.g, c.b);
-      a.copy(b);
+      const p = new THREE.Vector3();
+      polar(VRAIL_R, layerY(l) + (l === 0 ? 0.55 : 0), groupAngle(l, g), p);
+      pts.push(p);
     }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const rail = new THREE.Mesh(new THREE.TubeGeometry(curve, 64, 0.065, 6, false), railMat);
+    rail.raycast = () => {};
+    vresidGroup.add(rail);
   }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(C, 3));
-  const rails = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
-    vertexColors: true, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false,
-  }));
-  rails.raycast = () => {};
-  vresidGroup.add(rails);
 }
 const N_TAPS = (NUM_LAYERS - 1) * NUM_KV;         // layers 1..19 × 4 KV groups
 const tapGeo = new THREE.BufferGeometry();
@@ -3661,6 +3657,13 @@ async function initSnapshots(opts = {}) {
     embedColorKey = '';
     setScrub(pos.t, true);
     if (firstLoad) {
+      // Single-snapshot loads have no ΔW baseline (all 400 heads would draw flat dark navy in Plasticity);
+      // open on Energy ‖W‖ so real head/rank/norm structure reads immediately (user can still pick Plasticity ΔW).
+      if (state.index.length === 1) {
+        const only = state.cacheJson.get(state.index[0].id);
+        const hasBase = only && typeof only.delta_baseline_id === 'string' && only.delta_baseline_id && only.delta_baseline_id !== only.id;
+        if (!hasBase) setLens(1);
+      }
       document.getElementById('loader').classList.add('done');
       document.getElementById('loader').setAttribute('aria-hidden', 'true');
       msgEl.textContent = '';
@@ -3915,15 +3918,23 @@ function updateAttentionHeads(jA, jB, frac) {
 
 // ---- value residual ---------------------------------------------------------
 const _vp0 = new THREE.Vector3(), _vp1 = new THREE.Vector3();
+let tapMaxGain = 2.8;
 function updateValueResidual(jA, jB, frac) {
   const P = tapGeo.attributes.position.array;
   const p0 = _vp0, p1 = _vp1;
+  let maxG = 2.8;
+  for (let l = 1; l < NUM_LAYERS; l++) {
+    const g = lerp(num(jA.layers[l].value_resid_gain, 0), num(jB.layers[l].value_resid_gain, 0), frac);
+    tapGain[l] = g;
+    maxG = Math.max(maxG, Math.abs(g));
+  }
+  tapMaxGain = maxG;
   let k = 0;
   for (let l = 1; l < NUM_LAYERS; l++) {
-    const gain = lerp(num(jA.layers[l].value_resid_gain, 0), num(jB.layers[l].value_resid_gain, 0), frac);
-    tapGain[l] = gain;
+    const gain = tapGain[l];
     const inWin = l >= state.lMin && l <= state.lMax;
-    const w = inWin ? 0.5 * (0.05 + 0.27 * Math.min(3.2, Math.abs(gain))) : 0;
+    const normG = Math.min(1.0, Math.abs(gain) / tapMaxGain);
+    const w = inWin ? 0.5 * (0.06 + 0.90 * normG) : 0;
     const y = layerY(l);
     for (let g = 0; g < NUM_KV; g++) {
       const a = groupAngle(l, g);
@@ -3940,10 +3951,11 @@ function updateValueResidual(jA, jB, frac) {
   tapGeo.attributes.position.needsUpdate = true;
 }
 function tapColor(gain, out) {
-  // ≤ 1: magenta, brightness ∝ gain. > 1 (λ < 0): heats toward gold-white. < 0 (λ > 1): cool blue.
+  // ≤ 1: magenta, brightness ∝ gain. > 1 (λ < 0): scales up to snapshot's peak gain without clipping L15–L19.
   if (gain < 0) { const u = Math.min(1, -gain); out[0] = 0.30; out[1] = 0.45 + 0.2 * u; out[2] = 1.0; return out; }
   if (gain <= 1) { const b = 0.22 + 0.78 * gain; out[0] = COL.V[0] * b; out[1] = COL.V[1] * b; out[2] = COL.V[2] * b; return out; }
-  const u = Math.min(1, (gain - 1) / 1.8);
+  const hiSpan = Math.max(1.8, tapMaxGain - 1.0);
+  const u = Math.min(1, (gain - 1) / hiSpan);
   out[0] = lerp(COL.V[0], 1.0, u); out[1] = lerp(COL.V[1], 0.84, u); out[2] = lerp(COL.V[2], 0.50, u);
   return out;
 }
@@ -6332,7 +6344,7 @@ controls.addEventListener('start', () => {
 controls.addEventListener('change', requestRender);
 controls.addEventListener('end', requestRender);
 const CAM_PRESETS = {
-  overview:  { pos: [67, 22, 84], tgt: [0, 5, 0] },
+  overview:  { pos: [72, 23, 90], tgt: [0, 7.2, 0] },
   core:      { pos: [1.8, -17, 3.4], tgt: [0, 18, 0] },
   top:       { pos: [0.1, 98, 7], tgt: [0, 4, 0] },
   embed:     { pos: [-18.7, -18.5, 31.9], tgt: [0, EMBED_Y, 0] },   // base, its caption and the mask plate beside it
