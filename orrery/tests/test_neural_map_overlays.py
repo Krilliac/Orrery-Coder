@@ -1052,3 +1052,27 @@ def test_server_keeps_overlay_sidecars_under_the_run_dir(tmp_path: Path, monkeyp
     src = (MAP_DIR / "server.py").read_text(encoding="utf-8")
     assert src.count("overlay_dir=overlay_dir()") == 2
     assert len(re.findall(r"overlays\.(?:sync_overlays|handle_get)\(", src)) == 2
+
+
+def test_load_model_config_and_seq_len_fall_back_to_run_json(ov, tmp_path: Path):
+    run = tmp_path / "run_only_json"
+    rj = run / "runs" / "20261223T101532-test" / "run.json"
+    rj.parent.mkdir(parents=True)
+    rj.write_text(json.dumps({
+        "run_config": {
+            "seq_len": 4096,
+            "model_config": {
+                "rope_theta": 50000.0,
+                "head_dim": 128,
+                "intra_doc_mask": True,
+                "bos_token_id": 15,
+            },
+        }
+    }), encoding="utf-8")
+    cfg, src = ov.load_model_config(run, run / "neural_map" / "overlays")
+    assert cfg is not None and cfg["rope_theta"] == 50000.0 and cfg["head_dim"] == 128
+    assert src == "runs/20261223T101532-test/run.json run_config.model_config"
+    assert ov.load_run_seq_len(run) == 4096
+    doc = ov.run_overlay(run, tok_dir=None, baseline_dir=None)
+    assert doc["rope"]["status"] == "ok" and doc["rope"]["theta"] == 50000.0
+    assert doc["rope"]["window_tokens"] == 4096 and doc["rope"]["pairs"] == 64

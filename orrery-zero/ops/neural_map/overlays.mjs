@@ -1152,6 +1152,12 @@ function start(host) {
     const row = note && note.closest('.toggle-row');
     const tg = row && row.querySelector('.tg-note');
     if (tg) tg.textContent = 'edges measured · rings config';
+    const inlineEl = document.getElementById('arch-rope-inline');
+    if (inlineEl && isNum(rope.theta)) inlineEl.textContent = `RoPE θ=${rope.theta.toLocaleString('en-US')}`;
+    const descEl = document.getElementById('arch-rope-desc');
+    if (descEl && isNum(rope.theta) && isNum(rope.pairs) && isNum(rope.window_tokens)) {
+      descEl.textContent = `θ = ${rope.theta.toLocaleString('en-US')}, ${rope.pairs} frequency pairs per head, ${rope.window_tokens.toLocaleString('en-US')}-token window, geometric spacing`;
+    }
   }
   host.bandTooltip = (pk, lay, x, y) => {
     const rope = ui.run && ui.run.rope;

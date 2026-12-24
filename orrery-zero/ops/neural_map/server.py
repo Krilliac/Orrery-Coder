@@ -336,6 +336,10 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
 
+        if path == "/favicon.ico":
+            self._send_bytes(b"", "image/x-icon", status=204)
+            return
+
         if path in ("/", "/index.html"):
             fp = APP_DIR / "index.html"
             if not fp.is_file():
