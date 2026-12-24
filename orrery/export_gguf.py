@@ -781,6 +781,8 @@ def gguf_tensor_names(param_name: str, cfg: dict[str, Any], *, loop_cond_folded:
     if local is None and is_moe:
         if rest == "ffn.router.weight":
             local = ("ffn_gate_inp.weight",)
+        elif rest == "ffn.exp_probs_b":
+            local = ("exp_probs_b.bias",)
         elif rest.startswith("ffn.shared_expert.") and rest[len("ffn.shared_expert."):] in _MOE_PROJ_GGUF:
             local = tuple(f"{t}_shexp.weight" for t in _MOE_PROJ_GGUF[rest[len("ffn.shared_expert."):]])
         elif rest.startswith("ffn.experts."):
@@ -812,6 +814,19 @@ def _read_value_lam(store: _CheckpointTensorStore, key: str) -> torch.Tensor:
     if not torch.isfinite(coefficient).all():
         raise ValueError(f"Checkpoint tensor {key!r} must be finite in F32.")
     return coefficient
+
+
+def _read_exp_probs_b(store: _CheckpointTensorStore, key: str, num_experts: int) -> torch.Tensor:
+    shape = store.shape(key)
+    if shape != (num_experts,):
+        raise ValueError(f"Checkpoint tensor {key!r} must have shape ({num_experts},), got {shape}.")
+    bias = store.get(key)
+    if not bias.is_floating_point():
+        raise ValueError(f"Checkpoint tensor {key!r} must be floating-point, got {bias.dtype}.")
+    bias = bias.to(torch.float32)
+    if not torch.isfinite(bias).all():
+        raise ValueError(f"Checkpoint tensor {key!r} must be finite in F32.")
+    return bias
 
 
 def fold_loop_cond(
@@ -1166,13 +1181,22 @@ def export_orrery_to_gguf(
             else:
                 _add_store_tensor(f"blk.{il}.post_attention_norm.weight", f"{prefix}.ffn_norm.weight", GGML_TYPE_F32)
                 _add_store_tensor(f"blk.{il}.ffn_gate_inp.weight", f"{prefix}.ffn.router.weight", GGML_TYPE_F32)
-                # glm4moe requires blk.{il}.exp_probs_b.bias; all zeros preserves exact Softmax routing
-                writer.add_lazy_tensor(
-                    f"blk.{il}.exp_probs_b.bias",
-                    (num_experts,),
-                    GGML_TYPE_F32,
-                    lambda n=num_experts: bytes(4 * n),
-                )
+                exp_b_key = f"{prefix}.ffn.exp_probs_b"
+                if exp_b_key in store:
+                    bias_f32 = _read_exp_probs_b(store, exp_b_key, num_experts)
+                    writer.add_tensor(f"blk.{il}.exp_probs_b.bias", bias_f32, GGML_TYPE_F32)
+                elif bool(cfg.get("use_aux_loss_free_router", False)):
+                    raise ValueError(
+                        f"Checkpoint with use_aux_loss_free_router=True is missing required tensor {exp_b_key!r}."
+                    )
+                else:
+                    # glm4moe requires blk.{il}.exp_probs_b.bias; all zeros preserves exact Softmax routing
+                    writer.add_lazy_tensor(
+                        f"blk.{il}.exp_probs_b.bias",
+                        (num_experts,),
+                        GGML_TYPE_F32,
+                        lambda n=num_experts: bytes(4 * n),
+                    )
                 exp_g_keys = [f"{prefix}.ffn.experts.{e}.gate_proj.weight" for e in range(num_experts)]
                 exp_u_keys = [f"{prefix}.ffn.experts.{e}.up_proj.weight" for e in range(num_experts)]
                 exp_gu_keys = [f"{prefix}.ffn.experts.{e}.gate_up_proj.weight" for e in range(num_experts)]

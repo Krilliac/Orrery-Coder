@@ -26,7 +26,7 @@ from safetensors import safe_open
 from orrery.checkpointing import clean_state_dict, load_state_file
 from orrery.modeling_orrery import FlexOlmoMoEFFN, unwrap_compiled_model
 from orrery.release_hygiene import audit_release_json, copy_remote_code, scrub_release_files
-from orrery.sparse_adapters import base_model_identity
+from orrery.sparse_adapters import base_model_identity, sparse_parameter_state
 from orrery.stream_grow_coder import _slabs
 
 _DTYPES = {
@@ -93,8 +93,11 @@ def configure_sparse_lowrank(model, rank=8, train_engram_val_proj=False):
         or any(m.num_experts != model.config.num_experts for _, m in modules)
     ):
         raise ValueError("Sparse low-rank requires routed experts in every block")
-    if any(not math.isfinite(m.router_aux_loss_coef) or m.router_aux_loss_coef <= 0 for _, m in modules):
-        raise ValueError("Sparse low-rank requires a positive finite router auxiliary objective")
+    use_alf = bool(getattr(model.config, "use_aux_loss_free_router", False))
+    if not use_alf and any(not math.isfinite(m.router_aux_loss_coef) or m.router_aux_loss_coef <= 0 for _, m in modules):
+        raise ValueError("Sparse low-rank requires a positive finite router auxiliary objective (or use_aux_loss_free_router=True)")
+    if use_alf and any(not math.isfinite(m.router_aux_loss_coef) or m.router_aux_loss_coef < 0 for _, m in modules):
+        raise ValueError("router_aux_loss_coef must be finite and non-negative")
     if train_engram_val_proj and model.model.engram is None:
         raise ValueError("Engram value-projection tuning requires an Engram module")
     native_total = sum(p.numel() for p in model.parameters())
@@ -292,7 +295,7 @@ def export_sparse_lowrank(
         raise ValueError("Invalid low-rank export bounds or role")
     directory = Path(directory)
     raw, tuning, state, entries = _native_state(model)
-    trainable = clean_state_dict({name: p for name, p in raw.named_parameters() if p.requires_grad})
+    trainable = sparse_parameter_state(raw)
     adapter_sha = parameter_fingerprint(trainable)
     stable = {
         key: value for key, value in metadata.items() if key not in ("initial", "initial_validation_loss")
@@ -501,13 +504,16 @@ def verify_lowrank_updates(base, trained, *, adapter_state=None, chunk_bytes=8 *
         row["passed"] = not row.get("error") and row["finite"] is True and row["changed"] is True
         report["expected_trainable_tensors"] += 1
     report["check"] = "native-merged-sparse-low-rank-updates"
+    role_kinds = ("expert_down", "router", "engram_val_proj")
+    if any(row["kind"] == "router_bias" for row in report["tensors"]):
+        role_kinds = (*role_kinds, "router_bias")
     report["changed_roles"] = {
         kind: {
             "expected": sum(row["kind"] == kind for row in report["tensors"]),
             "changed": sum(row["kind"] == kind and row["changed"] is True for row in report["tensors"]),
             "verified": sum(row["kind"] == kind and row["passed"] for row in report["tensors"]),
         }
-        for kind in ("expert_down", "router", "engram_val_proj")
+        for kind in role_kinds
     }
     report["trainable_changed"] = sum(row["passed"] for row in report["tensors"] if row["kind"] != "frozen")
     report["frozen_equal"] = sum(row["passed"] for row in report["tensors"] if row["kind"] == "frozen")
@@ -547,6 +553,7 @@ def verify_lowrank_updates(base, trained, *, adapter_state=None, chunk_bytes=8 *
             weights = load_state_file(state_path.parent / name, map_location="cpu", mmap=True)
         rank = config.get("low_rank_rank")
         expected = {}
+        expected_grad_keys: set[str] = set()
         if rank != exported.get("rank") or bool(config.get("low_rank_engram_val_proj")) != bool(
             exported.get("engram_val_proj_trained")
         ):
@@ -557,7 +564,12 @@ def verify_lowrank_updates(base, trained, *, adapter_state=None, chunk_bytes=8 *
                 prefix = row["name"].removesuffix(".weight")
                 expected[prefix + ".lora_A"] = (rank, in_features)
                 expected[prefix + ".lora_B"] = (out_features, rank)
+                expected_grad_keys.add(prefix + ".lora_A")
+                expected_grad_keys.add(prefix + ".lora_B")
             elif row["kind"] in ("router", "engram_val_proj"):
+                expected[row["name"]] = tuple(row["grown_shape"])
+                expected_grad_keys.add(row["name"])
+            elif row["kind"] == "router_bias":
                 expected[row["name"]] = tuple(row["grown_shape"])
         valid = set(weights) == set(expected) and all(
             isinstance(value, torch.Tensor)
@@ -567,7 +579,7 @@ def verify_lowrank_updates(base, trained, *, adapter_state=None, chunk_bytes=8 *
             for name, value in weights.items()
         )
         coverage = saved.get("sparse_gradient_steps", {})
-        covered = all(coverage.get(name, 0) > 0 for name in expected)
+        covered = all(coverage.get(name, 0) > 0 for name in expected_grad_keys)
         fingerprint = valid and parameter_fingerprint(weights) == exported.get("adapter_sha256")
         report["adapter_checkpoint"] = {
             "tensor_count": len(weights),

@@ -108,6 +108,8 @@ def verify_parity(dense: Path, grown: Path, *, device="cuda", dtype="auto", atol
 def _trainable_kind(name):
     if name.endswith(".ffn.router.weight"):
         return "router", name.removesuffix(".router.weight"), None
+    if name.endswith(".ffn.exp_probs_b"):
+        return "router_bias", name.removesuffix(".exp_probs_b"), None
     match = _EXPERT.fullmatch(name)
     if match:
         return "expert_down", match[1], int(match[2])
@@ -153,8 +155,13 @@ def verify_updates(grown: Path, trained: Path, *, chunk_bytes=8 * 1024 * 1024):
         raise ValueError("Chunk byte budget must be at least eight")
     grown, trained = Path(grown).resolve(strict=True), Path(trained).resolve(strict=True)
     config = _configuration(grown)
-    if config.num_experts <= 1 or not math.isfinite(config.router_aux_loss_coef) or config.router_aux_loss_coef <= 0:
-        raise ValueError("Expected routed experts with a positive router objective")
+    use_alf = bool(getattr(config, "use_aux_loss_free_router", False))
+    if config.num_experts <= 1 or not math.isfinite(config.router_aux_loss_coef):
+        raise ValueError("Expected routed experts with a finite router objective")
+    if not use_alf and config.router_aux_loss_coef <= 0:
+        raise ValueError("Expected routed experts with a positive router objective (or use_aux_loss_free_router=True)")
+    if use_alf and config.router_aux_loss_coef < 0:
+        raise ValueError("Expected non-negative router_aux_loss_coef under use_aux_loss_free_router=True")
     expected, _ = _schema(config)  # Meta tensors only; no model-weight allocation.
     trained_config = _configuration(trained)
     trained_schema, _ = _schema(trained_config)
@@ -178,12 +185,22 @@ def verify_updates(grown: Path, trained: Path, *, chunk_bytes=8 * 1024 * 1024):
             row = dict(name=name, kind=kind, **_compare_tensor(initial[name], final[name], chunk_bytes))
             if tuple(row["grown_shape"]) != expected[name] or tuple(row["trained_shape"]) != expected[name]:
                 row["error"] = "shape_differs_from_architecture"
-            row["passed"] = not row.get("error") and row["finite"] is True and row["changed"] is (kind != "frozen")
+            if kind == "router_bias":
+                expect_bias_move = float(getattr(config, "router_bias_update_speed", 0.0)) > 0.0
+                row["passed"] = (
+                    not row.get("error")
+                    and row["finite"] is True
+                    and (row["changed"] if expect_bias_move else True)
+                )
+            else:
+                row["passed"] = not row.get("error") and row["finite"] is True and row["changed"] is (kind != "frozen")
             records.append(row)
             if layer is not None:
                 entry = layers.setdefault(layer, {"router_changed": False, "experts": {}})
                 if kind == "router":
                     entry["router_changed"] = row["passed"]
+                elif kind == "router_bias":
+                    entry["router_bias_passed"] = row["passed"]
                 else:
                     entry["experts"][str(expert)] = {"changed": row["changed"], "passed": row["passed"]}
     expected_blocks = config.num_prelude_layers + config.num_trunk_layers + config.num_coda_layers
@@ -246,6 +263,27 @@ def _compare_router_prefix(left, right, old_experts, chunk_bytes):
             "passed": prefix_equal and finite and new_finite}
 
 
+def _compare_exp_probs_b_prefix(left, right, old_experts):
+    lview, lshape, ldtype = left
+    rview, rshape, rdtype = right
+    if ldtype != rdtype or len(lshape) != 1 or len(rshape) != 1:
+        return {"error": "shape_or_dtype_mismatch", "passed": False}
+    if lshape[0] != old_experts or rshape[0] <= old_experts:
+        return {"error": "unexpected_exp_probs_b_shapes", "passed": False}
+    a = lview[:]
+    b_pref = rview[:old_experts]
+    b_tail = rview[old_experts:]
+    finite = bool(torch.isfinite(a).all() and torch.isfinite(b_pref).all() and torch.isfinite(b_tail).all())
+    prefix_equal = bool(torch.equal(a, b_pref))
+    tail_zero = int(torch.count_nonzero(b_tail)) == 0
+    return {
+        "prefix_equal": prefix_equal,
+        "tail_zero": tail_zero,
+        "finite": finite,
+        "passed": prefix_equal and tail_zero and finite,
+    }
+
+
 def verify_append_base(prev: Path, grown: Path, *, chunk_bytes=8 * 1024 * 1024):
     """Streaming check for N -> M expert append: old core/experts/router[:N] bit-identical, new down_proj zero."""
     if chunk_bytes < 8:
@@ -276,6 +314,17 @@ def verify_append_base(prev: Path, grown: Path, *, chunk_bytes=8 * 1024 * 1024):
                 checked_router += 1
                 if not res["passed"]:
                     failures.append({"name": name, **res})
+            elif name.endswith(".ffn.exp_probs_b"):
+                if name in old_t:
+                    res = _compare_exp_probs_b_prefix(old_t[name], new_t[name], old_cfg.num_experts)
+                    checked_router += 1
+                    if not res["passed"]:
+                        failures.append({"name": name, **res})
+                else:
+                    fin, is_zero = _is_zero_and_finite(*new_t[name], chunk_bytes)
+                    checked_router += 1
+                    if not (fin and is_zero):
+                        failures.append({"name": name, "finite": fin, "is_zero": is_zero})
             elif ".ffn.experts." in name:
                 exp_idx = int(name.split(".ffn.experts.")[1].split(".", 1)[0])
                 if exp_idx < old_cfg.num_experts:
@@ -324,7 +373,7 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
     expected, _ = _schema(cfg)
     tr_expected, _ = _schema(tr_cfg)
     changed_by_expert = {i: 0 for i in targets}
-    routers_changed, frozen_equal, failures = 0, 0, []
+    routers_changed, router_biases_changed, frozen_equal, failures = 0, 0, 0, []
     with ExitStack() as stack:
         left, _ = _source_tensors(grown, stack)
         right, _ = _source_tensors(trained, stack)
@@ -354,6 +403,14 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
                     failures.append({"name": name, "error": "router_changed_unexpectedly"})
                 else:
                     frozen_equal += 1
+            elif name.endswith(".ffn.exp_probs_b"):
+                if router_trained:
+                    if res["changed"]:
+                        router_biases_changed += 1
+                elif res["changed"]:
+                    failures.append({"name": name, "error": "router_bias_changed_unexpectedly"})
+                else:
+                    frozen_equal += 1
             else:
                 if res["changed"]:
                     failures.append({"name": name, "error": "frozen_core_changed"})
@@ -368,6 +425,7 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
         "router_trained": router_trained,
         "changed_tensors_by_expert": changed_by_expert,
         "routers_changed": routers_changed,
+        "router_biases_changed": router_biases_changed,
         "frozen_equal": frozen_equal,
         "failures": failures,
         "passed": not failures and all_targets_moved and routers_ok,

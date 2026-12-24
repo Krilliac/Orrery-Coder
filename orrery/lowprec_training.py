@@ -380,6 +380,12 @@ def verify_fp32_guards(model: nn.Module, *, include_embeddings: bool = False) ->
             if param.dtype != torch.float32:
                 violations.append(f"{name} is {param.dtype} (expected float32)")
 
+    for name, buf in model.named_buffers():
+        if name == "exp_probs_b" or name.endswith(".exp_probs_b"):
+            checked_params += 1
+            if buf.dtype != torch.float32:
+                violations.append(f"{name} is {buf.dtype} (expected float32)")
+
     if violations:
         raise RuntimeError("FP32 guard violation(s) under SR-BF16 weights: " + "; ".join(violations))
     return {
@@ -431,9 +437,27 @@ def apply_sr_bf16_weights(
     converted_param_ids: set[int] = set()
     converted_params = 0
 
+    # Leave frozen CPU-offloaded inactive MoE experts and frozen CPU Engram tables in their stored dtype
+    # (e.g. BF16) to avoid blowing host RAM during 6x1-16x1 specialist training. Compute BEFORE loop 1 so
+    # skipped modules are neither converted nor counted in converted_modules/converted_params.
+    skip_param_ids: set[int] = set()
+    for mod in model.modules():
+        active_exp = getattr(mod, "_active_branch_expert", None)
+        experts = getattr(mod, "experts", None)
+        if active_exp is not None and experts is not None:
+            for j, exp in enumerate(experts):
+                if j != active_exp:
+                    for p in exp.parameters():
+                        skip_param_ids.add(id(p))
+    for pname, p in model.named_parameters():
+        if pname.endswith("engram.table.weight") and not p.requires_grad:
+            skip_param_ids.add(id(p))
+
     for fqn, mod in model.named_modules():
         if is_sr_bf16_eligible_linear(fqn, mod, include_embeddings=include_embeddings):
             w = mod.weight
+            if id(w) in skip_param_ids:
+                continue
             if w.dtype != torch.bfloat16:
                 w.data = w.data.to(torch.bfloat16)
             converted_modules += 1
@@ -442,6 +466,8 @@ def apply_sr_bf16_weights(
                 converted_params += int(w.numel())
         elif include_embeddings and isinstance(mod, nn.Embedding) and "engram" not in fqn:
             w = mod.weight
+            if id(w) in skip_param_ids:
+                continue
             if w.dtype != torch.bfloat16:
                 w.data = w.data.to(torch.bfloat16)
             converted_modules += 1
@@ -450,10 +476,13 @@ def apply_sr_bf16_weights(
                 converted_params += int(w.numel())
 
     # Restore FP32 master precision on any non-converted floating-point parameter (e.g. RMSNorm/embeddings/value_lam
-    # loaded from a BF16 HF export via --resume) before auditing the FP32 guard contract.
+    # loaded from a BF16 HF export via --resume) and guarded FP32 buffers (exp_probs_b) before auditing guards.
     for p in model.parameters():
-        if p.is_floating_point() and id(p) not in converted_param_ids and p.dtype != torch.float32:
+        if p.is_floating_point() and id(p) not in converted_param_ids and id(p) not in skip_param_ids and p.dtype != torch.float32:
             p.data = p.data.to(torch.float32)
+    for bname, buf in model.named_buffers():
+        if (bname == "exp_probs_b" or bname.endswith(".exp_probs_b")) and buf.is_floating_point() and buf.dtype != torch.float32:
+            buf.data = buf.data.to(torch.float32)
 
     guard_info = verify_fp32_guards(model, include_embeddings=include_embeddings)
     after = sr_bf16_memory_report(model)
@@ -1872,10 +1901,22 @@ def convert_to_ocp_fp8_linear(
         raise ValueError(
             f"cache_weights_mode must be one of {OCP_FP8_WEIGHT_CACHE_MODES}, got {cache_weights_mode!r}"
         )
+    has_accel_params = any(p.device.type not in ("cpu", "meta") for p in model.parameters())
+    inactive_branch_mod_ids: set[int] = set()
+    for mod in model.modules():
+        active_exp = getattr(mod, "_active_branch_expert", None)
+        experts = getattr(mod, "experts", None)
+        if active_exp is not None and experts is not None:
+            for j, exp in enumerate(experts):
+                if j != active_exp:
+                    for sub in exp.modules():
+                        inactive_branch_mod_ids.add(id(sub))
     targets: list[tuple[str, nn.Linear]] = [
         (fqn, mod)
         for fqn, mod in model.named_modules()
-        if is_ocp_fp8_eligible_linear(mod, fqn, min_dim=min_dim, skip_narrow_kv=skip_narrow_kv)
+        if id(mod) not in inactive_branch_mod_ids
+        and is_ocp_fp8_eligible_linear(mod, fqn, min_dim=min_dim, skip_narrow_kv=skip_narrow_kv)
+        and not (has_accel_params and mod.weight.device.type == "cpu")
     ]
     if not targets:
         if strict:

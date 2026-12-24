@@ -977,6 +977,131 @@ def apply_checkpoint_mode(model: torch.nn.Module, mode: str) -> str:
     return mode
 
 
+def _load_moe_branch_preserve_inactive_dtype(resume_dir: Path, active_expert_idx: int) -> OrreryForCausalLM:
+    """Load an MoE checkpoint from safetensors without upcasting frozen inactive experts (or CPU Engram) to FP32.
+
+    Prevents transient 2x host-RAM spikes on 6x1-16x1 specialist training on 31 GB workstations while
+    keeping the core, norms, routers, ResFormer value_lam, embeddings, and active expert strictly FP32.
+    """
+    from safetensors import safe_open
+    from orrery.configuration_orrery import OrreryConfig
+    from orrery.modeling_orrery import (
+        _checkpoint_dir_has_fused_keys,
+        _dir_weights_sha256,
+        _refuse_deltanet_decay_mismatch,
+    )
+
+    cfg_local = OrreryConfig.from_pretrained(resume_dir, local_files_only=True)
+    if cfg_local.num_experts <= 1 or _checkpoint_dir_has_fused_keys(resume_dir):
+        return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
+    if not (0 <= active_expert_idx < cfg_local.num_experts):
+        raise ValueError(
+            f"--train-expert {active_expert_idx} out of range for checkpoint with num_experts={cfg_local.num_experts}"
+        )
+    index_path = resume_dir / "model.safetensors.index.json"
+    single_st = resume_dir / "model.safetensors"
+    if index_path.is_file():
+        wm = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        shards = sorted(set(wm.values()))
+    elif single_st.is_file():
+        wm, shards = None, ["model.safetensors"]
+    else:
+        return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
+
+    active_tag = f".ffn.experts.{active_expert_idx}."
+    with torch.device("meta"):
+        loaded_model = OrreryForCausalLM(cfg_local)
+    params = dict(loaded_model.named_parameters(remove_duplicate=False))
+    buffers = dict(loaded_model.named_buffers(remove_duplicate=False))
+    buffer_persistent: dict[str, bool] = {}
+    for b_name in buffers:
+        parent_name, _, leaf = b_name.rpartition(".")
+        parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
+        buffer_persistent[b_name] = leaf not in getattr(parent, "_non_persistent_buffers_set", set())
+
+    loaded_keys: set[str] = set()
+    for shard_name in shards:
+        with safe_open(str(resume_dir / shard_name), framework="pt", device="cpu") as f:
+            for raw_key in f.keys():
+                if wm is not None:
+                    if raw_key not in wm:
+                        raise ValueError(
+                            f"Unmapped tensor key {raw_key!r} in shard {shard_name!r} (absent from weight_map)"
+                        )
+                    if wm[raw_key] != shard_name:
+                        continue
+                if raw_key in params:
+                    expected_tensor = params[raw_key]
+                    is_param = True
+                elif raw_key in buffers:
+                    expected_tensor = buffers[raw_key]
+                    is_param = False
+                else:
+                    raise ValueError(f"Unexpected checkpoint tensor key during selective MoE load: {raw_key!r}")
+                t = f.get_tensor(raw_key)
+                if tuple(t.shape) != tuple(expected_tensor.shape):
+                    raise ValueError(
+                        f"Shape mismatch for {raw_key!r}: checkpoint {tuple(t.shape)} vs model {tuple(expected_tensor.shape)}"
+                    )
+                is_inactive_exp = (".ffn.experts." in raw_key) and (active_tag not in raw_key)
+                is_cpu_engram_table = raw_key == "model.engram.table.weight"
+                if not (is_inactive_exp or is_cpu_engram_table) and t.is_floating_point() and t.dtype != torch.float32:
+                    t = t.to(dtype=torch.float32)
+                parent_name, _, leaf = raw_key.rpartition(".")
+                parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
+                if is_param:
+                    setattr(parent, leaf, torch.nn.Parameter(t.contiguous(), requires_grad=True))
+                else:
+                    parent.register_buffer(leaf, t.contiguous(), persistent=buffer_persistent[raw_key])
+                loaded_keys.add(raw_key)
+
+    missing_keys: set[str] = set()
+    for b_name, buf in list(buffers.items()):
+        if b_name in loaded_keys:
+            continue
+        parent_name, _, leaf = b_name.rpartition(".")
+        parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
+        is_persistent = buffer_persistent[b_name]
+        if not is_persistent:
+            parent.register_buffer(leaf, torch.zeros(buf.shape, dtype=buf.dtype), persistent=False)
+        elif leaf == "exp_probs_b" and getattr(cfg_local, "use_aux_loss_free_router", False):
+            parent.register_buffer(leaf, torch.zeros(buf.shape, dtype=torch.float32), persistent=True)
+        else:
+            missing_keys.add(b_name)
+    for p_name in params:
+        if p_name not in loaded_keys:
+            missing_keys.add(p_name)
+
+    if getattr(cfg_local, "tie_word_embeddings", True) and hasattr(loaded_model, "tie_weights"):
+        loaded_model.tie_weights()
+        if "lm_head.weight" in missing_keys and "model.embed_tokens.weight" in loaded_keys:
+            missing_keys.discard("lm_head.weight")
+
+    _refuse_deltanet_decay_mismatch(
+        {"missing_keys": missing_keys, "unexpected_keys": set()},
+        getattr(cfg_local, "deltanet_decay_mode", None),
+    )
+    meta_params = [n for n, p in loaded_model.named_parameters() if p.is_meta]
+    meta_bufs = [n for n, b in loaded_model.named_buffers() if b.is_meta]
+    if meta_params or meta_bufs:
+        raise ValueError(
+            f"Selective MoE load left meta tensor(s) uninitialized: params={meta_params[:5]}, buffers={meta_bufs[:5]}"
+        )
+    inner = getattr(loaded_model, "model", loaded_model)
+    pkm = getattr(inner, "pkm", None)
+    if pkm is not None:
+        if getattr(cfg_local, "pkm_device", "cpu") == "cpu":
+            pkm.place_table_on_cpu()
+        vault_path = resume_dir / "episodic_vault.pt"
+        if vault_path.is_file():
+            ckpt_sha = _dir_weights_sha256(resume_dir)
+            pkm.episodic_vault.load_state_dict(
+                torch.load(vault_path, map_location="cpu", weights_only=True),
+                expected_checkpoint_sha256=ckpt_sha,
+            )
+    return loaded_model
+
+
 def validate_device_options(args: argparse.Namespace, device: torch.device) -> None:
     if device.type != "privateuseone":
         return
@@ -3477,6 +3602,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="With --train-expert, feed every token through the target expert at fixed 1/top_k weight "
         "so newly appended experts never starve behind trained router rows (calibrate router afterwards).",
     )
+    parser.add_argument(
+        "--tune",
+        choices=("full", "sparse-expert-outputs"),
+        default="full",
+        help="Parameter subset to train: full (default) or sparse-expert-outputs (routers + routed expert down_proj "
+        "for shard-based FlexOlmo joint router calibration).",
+    )
+    parser.add_argument(
+        "--use-aux-loss-free-router",
+        action="store_true",
+        help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router selection bias (`exp_probs_b`) on MoE blocks.",
+    )
+    parser.add_argument(
+        "--router-bias-update-speed",
+        type=float,
+        default=None,
+        help="Update step size for aux-loss-free router bias balancing (implies --use-aux-loss-free-router).",
+    )
+    parser.add_argument(
+        "--router-aux-loss-coef",
+        type=float,
+        default=None,
+        help="Override router_aux_loss_coef on the loaded/built MoE model (e.g. 0.0 with --use-aux-loss-free-router).",
+    )
 
     # Eval, sharding, logging & resume options
     parser.add_argument("--eval-every", type=int, default=200)
@@ -4029,6 +4178,16 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"--rope-theta must be a finite value >= 100, got {args.rope_theta}")
     if getattr(args, "train_expert_force_route", False) and args.train_expert is None:
         problems.append("--train-expert-force-route requires --train-expert")
+    if getattr(args, "tune", "full") != "full" and args.train_expert is not None:
+        problems.append("--tune sparse-expert-outputs cannot be combined with --train-expert")
+    if getattr(args, "router_bias_update_speed", None) is not None:
+        _rbs = float(args.router_bias_update_speed)
+        if not (math.isfinite(_rbs) and _rbs >= 0.0):
+            problems.append(f"--router-bias-update-speed must be finite and >= 0, got {args.router_bias_update_speed}")
+    if getattr(args, "router_aux_loss_coef", None) is not None:
+        _ral = float(args.router_aux_loss_coef)
+        if not (math.isfinite(_ral) and _ral >= 0.0):
+            problems.append(f"--router-aux-loss-coef must be finite and >= 0, got {args.router_aux_loss_coef}")
     if getattr(args, "reinit_control_rows", False) and args.resume is None:
         problems.append("--reinit-control-rows requires --resume (fresh Stage 1 -> Stage 2 checkpoint handoff)")
     rgt = getattr(args, "resume_global_tokens", None)
@@ -5264,14 +5423,24 @@ def _main_body(
                 first_train = manifest_train_shards(fam_manifest)[0]
                 check_doc_start_present(fam_dir / first_train["filename"], doc_start[0], doc_start[1])
 
+    lowprec_opts = lowprec_opts_from_args(args)
+
     if args.resume is not None:
-        model = OrreryForCausalLM.from_pretrained(args.resume)
-        # HF exports persist BF16 weights; restore FP32 master weights on --resume so RMSNorm, QK-Norm,
-        # embeddings, and value_lam remain FP32 (required by --sr-bf16-weights FP32 guards and FP32 training).
-        if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
-            model = model.to(dtype=torch.float32)
-            if getattr(model.config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
-                model.tie_weights()
+        if args.train_expert is not None and lowprec_opts["sr_bf16_weights"]:
+            model = _load_moe_branch_preserve_inactive_dtype(Path(args.resume), int(args.train_expert))
+            print(
+                f"Selective MoE resume: kept frozen inactive experts in stored dtype on CPU "
+                f"(active expert {args.train_expert} + core/norms/router/value_lam/embed in FP32)",
+                flush=True,
+            )
+        else:
+            # Load straight into FP32 so transformers never silently truncates FP32 norms, routers,
+            # embeddings, or ResFormer value_lam through config.dtype="bfloat16" on mixed checkpoints.
+            model = OrreryForCausalLM.from_pretrained(args.resume, dtype=torch.float32)
+            if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
+                model = model.to(dtype=torch.float32)
+                if getattr(model.config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
+                    model.tie_weights()
         cfg = model.config
         if getattr(args, "rope_theta", None) is not None:
             old_theta = float(getattr(cfg, "rope_theta", 10000.0))
@@ -5373,6 +5542,24 @@ def _main_body(
             flush=True,
         )
 
+    if getattr(args, "use_aux_loss_free_router", False) or getattr(args, "router_bias_update_speed", None) is not None:
+        n_alf = model.enable_aux_loss_free_router(
+            speed=getattr(args, "router_bias_update_speed", None),
+            router_aux_loss_coef=getattr(args, "router_aux_loss_coef", None),
+        )
+        print(
+            f"Aux-loss-free router balancing active on {n_alf} MoE block(s) "
+            f"(speed={cfg.router_bias_update_speed:g}, router_aux_loss_coef={cfg.router_aux_loss_coef:g})",
+            flush=True,
+        )
+    elif getattr(args, "router_aux_loss_coef", None) is not None:
+        coef = float(args.router_aux_loss_coef)
+        cfg.router_aux_loss_coef = coef
+        for mod in model.modules():
+            if hasattr(mod, "router_aux_loss_coef"):
+                mod.router_aux_loss_coef = coef
+        print(f"Router aux loss coef override: {coef:g}", flush=True)
+
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     if args.train_expert is not None:
         force_route = bool(getattr(args, "train_expert_force_route", False))
@@ -5386,6 +5573,19 @@ def _main_body(
         print(
             f"FlexOlmo mode active: training ONLY expert {args.train_expert} "
             f"(inactive sibling experts parked on CPU RAM{route_note})",
+            flush=True,
+        )
+    elif getattr(args, "tune", "full") == "sparse-expert-outputs":
+        from orrery.sparse_adapters import configure_sparse_expert_outputs
+
+        sparse_counts = configure_sparse_expert_outputs(model)
+        if model.model.engram is not None:
+            engram_mode = "cpu"
+        print(
+            f"Sparse expert-output + router calibration mode active: "
+            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}, "
+            f"expert_outputs={sparse_counts['expert_outputs']:,}), frozen={sparse_counts['frozen']:,}, "
+            f"blocks={sparse_counts['routed_blocks']}",
             flush=True,
         )
 
@@ -5419,7 +5619,6 @@ def _main_body(
             kept = apply_selective_checkpoint(model, args.grad_checkpoint_every)
             print(f"Selective checkpointing: {len(kept)} blocks keep activations (every {args.grad_checkpoint_every}th)", flush=True)
 
-    lowprec_opts = lowprec_opts_from_args(args)
     any_lowprec = (
         lowprec_opts["sr_bf16_weights"]
         or lowprec_opts["ocp_fp8_linear"]
@@ -5905,6 +6104,7 @@ def _main_body(
         "max_doc_views": float(args.max_doc_views),
         "train_expert": args.train_expert,
         **({"train_expert_force_route": True} if getattr(args, "train_expert_force_route", False) else {}),
+        **({"tune": args.tune} if getattr(args, "tune", "full") != "full" else {}),
         "seed": args.seed,
         "architecture": {
             "vocab_size": cfg.vocab_size,
@@ -7224,8 +7424,10 @@ def _main_body(
                                 micro_weight = 1.0 / args.grad_accum
                                 loss = out.loss / args.grad_accum
                             if mu_opts["mu_loss_coef"] > 0.0:
-                                mu_term = mu_loss(unwrap_model(model).get_input_embeddings().weight, mu_opts["mu_loss_coef"])
-                                loss = loss + (mu_term * micro_weight if token_weighted else mu_term / args.grad_accum)
+                                _emb_w_mu = unwrap_model(model).get_input_embeddings().weight
+                                if _emb_w_mu.requires_grad:
+                                    mu_term = mu_loss(_emb_w_mu, mu_opts["mu_loss_coef"])
+                                    loss = loss + (mu_term * micro_weight if token_weighted else mu_term / args.grad_accum)
                         loss.backward()
                     step_loss_t = step_loss_t + loss.detach().float()
                     if micro_tracker is not None:
@@ -7426,6 +7628,7 @@ def _main_body(
                             f"them. Last saved state of this session: step {last_saved_txt}. {_abort_save_note()}"
                         )
                     optimizer.zero_grad(set_to_none=True)
+                    unwrap_model(model).reset_aux_loss_free_router_accumulators()
                     _engram_mod = getattr(getattr(unwrap_model(model), "model", None), "engram", None)
                     if _engram_mod is not None and hasattr(_engram_mod, "_touched_bucket_chunks"):
                         _engram_mod._touched_bucket_chunks.clear()  # rows of a step that never updates
@@ -7464,7 +7667,12 @@ def _main_body(
                 if not step_skipped:
                     optimizer.step()
                     if mu_opts["mu_centering"]:
-                        apply_mu_centering(unwrap_model(model).get_input_embeddings().weight)
+                        _emb_w = unwrap_model(model).get_input_embeddings().weight
+                        if _emb_w.requires_grad:
+                            apply_mu_centering(_emb_w)
+                    _raw_step_model = unwrap_model(model)
+                    if getattr(_raw_step_model.config, "use_aux_loss_free_router", False) and _raw_step_model.model.router_requires_grad():
+                        _raw_step_model.update_aux_loss_free_router_biases()
                     if snoo is not None:
                         snoo_rec = snoo.step(model)
                         if snoo_rec is not None and is_main_process:

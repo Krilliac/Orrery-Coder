@@ -142,6 +142,8 @@ def _plan(old, new, shapes, source, *, enable_engram: bool = True):
                     row_offset = _expert_row_offset(source[origin][1][0], shape[0], exp_idx, new.num_experts)
         elif name.endswith(".ffn.router.weight"):
             mode = "normal"
+        elif name.endswith(".ffn.exp_probs_b"):
+            mode = "zero"
         elif enable_engram and name.startswith("model.engram.") and not old.use_engram and new.use_engram:
             if name in ("model.engram.val_proj.weight", "model.engram.short_conv.conv.bias"):
                 mode = "zero"
@@ -195,6 +197,13 @@ def _plan_append(old, new, shapes, source):
                 and src_shape[1] == shape[1]
             ):
                 origin, mode = name, "router_append"
+        elif name.endswith(".ffn.exp_probs_b"):
+            if name in source:
+                src_shape = source[name][1]
+                if len(src_shape) == 1 and len(shape) == 1 and src_shape[0] == old.num_experts and shape[0] == new.num_experts:
+                    origin, mode = name, "exp_probs_b_append"
+            elif getattr(new, "use_aux_loss_free_router", False):
+                mode = "zero"
         elif ".ffn.experts." in name:
             left, right = name.split(".ffn.experts.")
             exp_idx_s, suffix = right.split(".", 1)
@@ -241,31 +250,56 @@ def _tensor_chunks(item, source, dtype_name, chunk_bytes, seed, noise, initializ
     digest = hashlib.sha256(f"{seed}:{item['name']}".encode("utf8")).digest()
     generator.manual_seed(int.from_bytes(digest[:8], "little") % (2**63))
     dtype, size = DTYPES[item_dtype_name], SIZES[item_dtype_name]
-    for selection, slab_shape in _slabs(shape, chunk_bytes // size):
+    elem_budget_bytes = max(size, SIZES[source[origin][2]]) if origin is not None else size
+    for selection, slab_shape in _slabs(shape, max(1, chunk_bytes // elem_budget_bytes)):
         if mode in ("copy", "copy_noise"):
             src_sel = _shift_row_selection(selection, row_offset) if mode == "copy_noise" else selection
-            part = source[origin][0][src_sel].contiguous()
+            part = source[origin][0][src_sel]
+            if part.dtype != dtype:
+                part = part.to(dtype=dtype).contiguous()
+            elif mode == "copy_noise" and noise:
+                part = part.clone().contiguous()
+            else:
+                part = part.contiguous()
             if mode == "copy_noise" and noise:
-                part = part.clone()
                 part.add_(torch.randn(slab_shape, dtype=dtype, generator=generator) * noise)
+        elif mode == "exp_probs_b_append":
+            old_rows = source[origin][1][0]
+            first = selection[0]
+            if isinstance(first, int):
+                if first < old_rows:
+                    part = source[origin][0][selection].to(dtype=dtype).contiguous()
+                else:
+                    part = torch.zeros(slab_shape, dtype=dtype)
+            else:
+                r_start = first.start or 0
+                r_stop = shape[0] if first.stop is None else first.stop
+                if r_stop <= old_rows:
+                    part = source[origin][0][selection].to(dtype=dtype).contiguous()
+                elif r_start >= old_rows:
+                    part = torch.zeros(slab_shape, dtype=dtype)
+                else:
+                    head = source[origin][0][(slice(r_start, old_rows),)].to(dtype=dtype).contiguous()
+                    tail_zeros = torch.zeros((r_stop - old_rows,), dtype=dtype)
+                    part = torch.cat([head, tail_zeros], dim=0).contiguous()
         elif mode == "router_append":
             old_rows = source[origin][1][0]
             first = selection[0]
             if isinstance(first, int):
                 if first < old_rows:
-                    part = source[origin][0][selection].contiguous()
+                    part = source[origin][0][selection].to(dtype=dtype).contiguous()
                 else:
                     part = torch.randn(slab_shape, dtype=dtype, generator=generator) * noise
             else:
                 r_start = first.start or 0
                 r_stop = shape[0] if first.stop is None else first.stop
                 if r_stop <= old_rows:
-                    part = source[origin][0][selection].contiguous()
+                    part = source[origin][0][selection].to(dtype=dtype).contiguous()
                 elif r_start >= old_rows:
                     part = torch.randn(slab_shape, dtype=dtype, generator=generator) * noise
                 else:
                     tail = selection[1:]
-                    head = source[origin][0][(slice(r_start, old_rows), *tail)].contiguous()
+                    head = source[origin][0][(slice(r_start, old_rows), *tail)].to(dtype=dtype).contiguous()
                     new_part = torch.randn((r_stop - old_rows, *slab_shape[1:]), dtype=dtype, generator=generator) * noise
                     part = torch.cat([head, new_part], dim=0).contiguous()
         elif mode == "normal":
@@ -311,6 +345,35 @@ def _write_shard(path, items, source, dtype_name, chunk_bytes, seed, noise, conf
     return offset
 
 
+_FP32_PRESERVE_SUBSTRINGS = (
+    "value_lam",
+    "norm",
+    "embed_tokens",
+    "lm_head",
+    "router",
+    "exp_probs_b",
+    "attn_gate",
+    "alpha_proj",
+    "beta_proj",
+    "mtp_heads",
+    "loop_cond",
+    "smear_gate",
+    "unet_skip",
+    "value_res_gate",
+    "ve_gate",
+    "A_log",
+    "dt_bias",
+    "gate_bias",
+    ".bias",
+)
+
+
+def _should_keep_fp32(name: str, shape: tuple[int, ...] | None = None) -> bool:
+    if shape is not None and len(shape) != 2:
+        return True
+    return any(tok in name for tok in _FP32_PRESERVE_SUBSTRINGS)
+
+
 def _execute_stream_write(
     src: Path,
     dst: Path,
@@ -323,6 +386,7 @@ def _execute_stream_write(
     seed: int,
     expert_init_noise: float,
     card_how: str,
+    target_dtype: str | None = None,
     extra_receipt: dict | None = None,
 ):
     old_shapes, old_counts = _schema(old)
@@ -339,15 +403,30 @@ def _execute_stream_write(
             if shape != old_shapes[name] or dtype not in DTYPES:
                 raise ValueError(f"Unsupported source tensor shape or dtype: {name}")
         # Preserve per-tensor dtypes (e.g. FP32 ResFormer value_lam inside a BF16 checkpoint);
-        # new tensors use the dominant weight dtype by element count (tie-broken deterministically).
+        # new tensors use target_dtype when specified, otherwise dominant weight dtype by element count.
         bytes_by_dtype: dict[str, int] = {}
         for _, shape, dt in source.values():
             bytes_by_dtype[dt] = bytes_by_dtype.get(dt, 0) + math.prod(shape) * SIZES[dt]
-        dtype_name = max(sorted(bytes_by_dtype), key=lambda k: bytes_by_dtype[k])
+        dtype_name = target_dtype if target_dtype is not None else max(sorted(bytes_by_dtype), key=lambda k: bytes_by_dtype[k])
+        if target_dtype is not None and target_dtype not in DTYPES:
+            raise ValueError(f"Unsupported target_dtype={target_dtype!r} (expected one of {sorted(DTYPES)})")
         items = plan_fn(old, new, shapes, source)
         for item in items:
             origin = item["source"]
-            item["dtype"] = source[origin][2] if (origin is not None and item["mode"] in ("copy", "copy_noise", "router_append")) else dtype_name
+            if target_dtype is not None:
+                # Keep precision-sensitive tensors (ResFormer value_lam, norms, embeddings, router, control layers,
+                # and non-2D tensors) in FP32 when downcasting 2-D transformer projections to BF16/F16.
+                if _should_keep_fp32(item["name"], item.get("shape")) and target_dtype != "F32":
+                    item["dtype"] = source[origin][2] if origin is not None else "F32"
+                else:
+                    item["dtype"] = target_dtype
+            else:
+                if origin is not None and item["mode"] in ("copy", "copy_noise", "router_append", "exp_probs_b_append"):
+                    item["dtype"] = source[origin][2]
+                elif _should_keep_fp32(item["name"], item.get("shape")):
+                    item["dtype"] = "F32"
+                else:
+                    item["dtype"] = dtype_name
         tied_aliases = {}
         if new.tie_word_embeddings:
             # HF restores this shared Parameter after loading. Match its standard
@@ -423,6 +502,7 @@ def _execute_stream_write(
 def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=1835008,
                 engram_dim=512, engram_heads=4, enable_engram=True,
                 expert_intermediate_size: int | None = None,
+                target_dtype: str | None = None,
                 chunk_bytes=8*1024**2, shard_bytes=256*1024**2,
                 seed=17, expert_init_noise=1e-3):
     src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
@@ -459,6 +539,7 @@ def stream_grow(src: Path, dst: Path, *, num_experts=5, top_k=2, engram_buckets=
         plan_fn=lambda o, n, sh, so: _plan(o, n, sh, so, enable_engram=enable_engram),
         chunk_bytes=chunk_bytes, shard_bytes=shard_bytes, seed=seed,
         expert_init_noise=expert_init_noise,
+        target_dtype=target_dtype,
         card_how="Stream-grown from a dense coding checkpoint; new experts require training.",
         extra_receipt={
             "mode": "upcycle",
@@ -521,6 +602,8 @@ def main():
                         help="Upcycle dense -> MoE without attaching Engram (clean glm4moe GGUF export)")
     parser.add_argument("--expert-intermediate-size", type=int, default=None,
                         help="Optional narrower routed expert FFN width when upcycling dense -> MoE")
+    parser.add_argument("--dtype", choices=("preserve", "bf16", "f16", "f32"), default="preserve",
+                        help="Optional output dtype for 2-D projections (preserves FP32 value_lam, norms, router, embeddings)")
     parser.add_argument("--engram-buckets", type=int, default=1835008)
     parser.add_argument("--engram-dim", type=int, default=512)
     parser.add_argument("--engram-heads", type=int, default=4)
@@ -532,17 +615,21 @@ def main():
     if args.append_experts:
         if args.expert_intermediate_size is not None:
             parser.error("--expert-intermediate-size cannot be used with --append-experts")
+        if args.dtype != "preserve":
+            parser.error("--dtype cannot be used with --append-experts (preserves source tensor dtypes)")
         result = stream_append_experts(
             args.src, args.dst, num_experts=args.num_experts,
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
             seed=args.seed, expert_init_noise=args.expert_init_noise,
         )
     else:
+        dt_map = {"preserve": None, "bf16": "BF16", "f16": "F16", "f32": "F32"}
         result = stream_grow(
             args.src, args.dst, num_experts=args.num_experts, top_k=args.top_k,
             engram_buckets=args.engram_buckets, engram_dim=args.engram_dim,
             engram_heads=args.engram_heads, enable_engram=not args.no_engram,
             expert_intermediate_size=args.expert_intermediate_size,
+            target_dtype=dt_map[args.dtype],
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
             seed=args.seed, expert_init_noise=args.expert_init_noise,
         )

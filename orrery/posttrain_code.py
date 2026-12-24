@@ -701,6 +701,12 @@ def build_parser():
     p.add_argument("--padding-multiple", type=int, default=8, help="Round physical training widths to this multiple")
     p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank"), default="full",
                    help="Tune the full model, routed output matrices, or routed low-rank factors plus routers")
+    p.add_argument("--use-aux-loss-free-router", action="store_true",
+                   help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
+    p.add_argument("--router-bias-update-speed", type=float, default=None,
+                   help="Step size for aux-loss-free router bias updates (implies --use-aux-loss-free-router)")
+    p.add_argument("--router-aux-loss-coef", type=float, default=None,
+                   help="Override router_aux_loss_coef on the loaded MoE model (e.g. 0.0 with --use-aux-loss-free-router)")
     p.add_argument("--low-rank-rank",type=int,choices=(8,16),default=8,
                    help="Rank of each routed down-projection adapter in sparse-low-rank mode")
     p.add_argument("--low-rank-engram-val-proj",action="store_true",
@@ -772,7 +778,20 @@ def main(argv=None):
         raise ValueError("Training and validation share at least one normalized prompt")
     low_rank_tuning = args.tune == "sparse-low-rank"
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True,
-                                             **({"torch_dtype":"auto"} if low_rank_tuning else {}))
+                                             **({"torch_dtype": "auto"} if low_rank_tuning else {"dtype": torch.float32}))
+    if getattr(args, "use_aux_loss_free_router", False) or getattr(args, "router_bias_update_speed", None) is not None:
+        model.enable_aux_loss_free_router(
+            speed=getattr(args, "router_bias_update_speed", None),
+            router_aux_loss_coef=getattr(args, "router_aux_loss_coef", None),
+        )
+    elif getattr(args, "router_aux_loss_coef", None) is not None:
+        coef = float(args.router_aux_loss_coef)
+        if not math.isfinite(coef) or coef < 0.0:
+            raise ValueError(f"--router-aux-loss-coef must be finite and >= 0, got {args.router_aux_loss_coef!r}")
+        model.config.router_aux_loss_coef = coef
+        for mod in model.modules():
+            if hasattr(mod, "router_aux_loss_coef"):
+                mod.router_aux_loss_coef = coef
     if int(model.config.vocab_size) != len(tokenizer):
         raise ValueError("Model vocabulary and tokenizer length differ")
     if args.max_length > model.config.max_position_embeddings:
@@ -856,6 +875,9 @@ def main(argv=None):
         previous_config.setdefault("reinit_control_rows", "none")
         previous_config.setdefault("tool_schema", tool_protocol.BUILTIN_SCHEMA)
         previous_config.setdefault("legacy_chat_format", True)  # states written before the flag used the pre-v1 format
+        previous_config.setdefault("use_aux_loss_free_router", False)
+        previous_config.setdefault("router_bias_update_speed", None)
+        previous_config.setdefault("router_aux_loss_coef", None)
         if source_identity is not None and "base_model_weights" not in previous_config:
             config.pop("base_model_weights")
             source_provenance = {"verification": "legacy_state_source_unverified", "observed_source_files": source_identity}
@@ -1018,11 +1040,15 @@ def main(argv=None):
         norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         loss_value, norm_value = torch.stack([loss_total, norm.float()]).detach().cpu().tolist()
         if not math.isfinite(loss_value) or not math.isfinite(norm_value):
+            unwrap_compiled_model(model).reset_aux_loss_free_router_accumulators()
             raise ValueError(f"Nonfinite loss or gradient at step {step + 1}; weights were not updated")
         if sparse_tuning:
             for name in sparse_gradient_names(model):
                 gradient_coverage[name] = gradient_coverage.get(name, 0) + 1
         optimizer.step()
+        _raw_step_model = unwrap_compiled_model(model)
+        if getattr(_raw_step_model.config, "use_aux_loss_free_router", False) and _raw_step_model.model.router_requires_grad():
+            _raw_step_model.update_aux_loss_free_router_biases()
         step += 1
         due_eval = step % args.eval_every == 0 or step == args.steps
         stop = args.stop_after_step is not None and step >= args.stop_after_step
