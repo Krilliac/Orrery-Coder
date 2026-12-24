@@ -1872,10 +1872,12 @@ def convert_to_ocp_fp8_linear(
         raise ValueError(
             f"cache_weights_mode must be one of {OCP_FP8_WEIGHT_CACHE_MODES}, got {cache_weights_mode!r}"
         )
+    has_accel_params = any(p.device.type not in ("cpu", "meta") for p in model.parameters())
     targets: list[tuple[str, nn.Linear]] = [
         (fqn, mod)
         for fqn, mod in model.named_modules()
         if is_ocp_fp8_eligible_linear(mod, fqn, min_dim=min_dim, skip_narrow_kv=skip_narrow_kv)
+        and not (has_accel_params and mod.weight.device.type == "cpu")
     ]
     if not targets:
         if strict:
