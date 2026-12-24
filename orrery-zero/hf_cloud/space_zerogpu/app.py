@@ -135,30 +135,63 @@ def gpu_decorator(*, duration: int = ZEROGPU_DURATION_SECONDS) -> Callable[[Call
     return _decorator
 
 
-def _match_allowed_local_path(raw: str) -> str | None:
-    """Validate a candidate local path against ``allowed_local_roots()`` before touching the filesystem."""
+def _resolve_allowlisted_local_dir(raw: str) -> str | None:
+    """Resolve ``raw`` against operator ``allowed_local_roots()`` by walking ``os.scandir`` from the trusted root.
+
+    Returns a canonical directory path built strictly from operator-configured roots and ``os.scandir``
+    entries (never passing untrusted input bytes to filesystem stat or downstream model loaders).
+    Returns ``None`` when ``raw`` does not fall under any allowlisted local root.
+    """
     roots = allowed_local_roots()
     if not roots:
         return None
-    norm_cand = os.path.normpath(os.path.abspath(raw))
-    matched_root = False
+    cand = os.path.normpath(os.path.abspath(raw))
+    cand_cmp = os.path.normcase(cand)
     for root in roots:
-        norm_root = os.path.normpath(str(root))
-        root_prefix = norm_root if norm_root.endswith(os.sep) else (norm_root + os.sep)
-        if norm_cand == norm_root or norm_cand.startswith(root_prefix):
-            matched_root = True
-            break
-    if not matched_root:
-        return None
-    real_cand = os.path.normpath(os.path.realpath(norm_cand))
-    for root in roots:
-        norm_root = os.path.normpath(str(root))
-        root_prefix = norm_root if norm_root.endswith(os.sep) else (norm_root + os.sep)
-        if real_cand == norm_root or real_cand.startswith(root_prefix):
-            return real_cand
-    raise PermissionError(
-        "Local model paths are not allowlisted; set ORRERY_ALLOWED_LOCAL_PATHS on the Space."
-    )
+        root_str = os.path.normpath(str(root))
+        prefix = root_str if root_str.endswith(os.sep) else (root_str + os.sep)
+        root_cmp = os.path.normcase(root_str)
+        prefix_cmp = os.path.normcase(prefix)
+        if cand_cmp != root_cmp and not cand_cmp.startswith(prefix_cmp):
+            continue
+        if cand_cmp == root_cmp:
+            if not os.path.exists(root_str):
+                raise FileNotFoundError(f"Local model directory does not exist: {raw}")
+            if not os.path.isdir(root_str):
+                raise ValueError(f"Local model path must be a directory: {root_str}")
+            return root_str
+        rel = os.path.relpath(cand, root_str)
+        parts = Path(rel).parts
+        if any(p in ("", ".", "..") for p in parts):
+            raise PermissionError(
+                "Local model paths are not allowlisted; set ORRERY_ALLOWED_LOCAL_PATHS on the Space."
+            )
+        cur = root_str
+        for part in parts:
+            part_cmp = os.path.normcase(part)
+            try:
+                with os.scandir(cur) as it:
+                    hit = next((e for e in it if os.path.normcase(e.name) == part_cmp), None)
+            except OSError as exc:
+                raise FileNotFoundError(f"Local model directory does not exist: {raw}") from exc
+            if hit is None:
+                raise FileNotFoundError(f"Local model directory does not exist: {raw}")
+            if hit.is_symlink():
+                target = os.path.normpath(os.path.realpath(hit.path))
+                target_cmp = os.path.normcase(target)
+                if target_cmp != root_cmp and not target_cmp.startswith(prefix_cmp):
+                    raise PermissionError(
+                        "Local model paths are not allowlisted; set ORRERY_ALLOWED_LOCAL_PATHS on the Space."
+                    )
+                if not os.path.isdir(target):
+                    raise ValueError(f"Local model path must be a directory: {target}")
+                cur = target
+                continue
+            if not hit.is_dir(follow_symlinks=False):
+                raise ValueError(f"Local model path must be a directory: {hit.path}")
+            cur = hit.path
+        return cur
+    return None
 
 
 def resolve_model_source(model_source: str | Path | None) -> tuple[str, bool]:
@@ -170,12 +203,8 @@ def resolve_model_source(model_source: str | Path | None) -> tuple[str, bool]:
             "or a local checkpoint directory path."
         )
 
-    matched_local = _match_allowed_local_path(raw)
+    matched_local = _resolve_allowlisted_local_dir(raw)
     if matched_local is not None:
-        if not os.path.exists(matched_local):
-            raise FileNotFoundError(f"Local model directory does not exist: {raw}")
-        if not os.path.isdir(matched_local):
-            raise ValueError(f"Local model path must be a directory: {matched_local}")
         return matched_local, True
 
     candidate = Path(raw)
