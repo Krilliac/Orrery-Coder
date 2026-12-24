@@ -17,7 +17,8 @@ const O = await import(pathToFileURL(MODULE).href);
 const HOSTILE = ['<img src=x onerror=1>', '</code><script>alert(1)</script>', '"q" & \'s\'', '<|file_sep|>'];
 const noRawMarkup = (html, s) => {
   assert.ok(!html.includes(s) || !/[<>"'&]/.test(s), `raw text leaked: ${s}`);
-  assert.ok(!/<script|onerror=1>/.test(html), 'markup from data reached the output');
+  const lowerHtml = html.toLowerCase();
+  assert.ok(!lowerHtml.includes('<script') && !lowerHtml.includes('onerror=1>'), 'markup from data reached the output');
 };
 
 test('importing the module in node starts nothing', () => {

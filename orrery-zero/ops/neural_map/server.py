@@ -12,6 +12,7 @@ import ctypes
 import json
 import mimetypes
 import os
+import re
 import secrets
 import sys
 import threading
@@ -421,18 +422,21 @@ class NeuralMapHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/snapshot/"):
-            name = Path(path[len("/api/snapshot/"):]).name
-            sroot = SNAP_DIR.resolve()
-            fp = (sroot / name).resolve()
-            if not fp.is_file() or not fp.is_relative_to(sroot):
+            raw_rel = path[len("/api/snapshot/"):]
+            if "/" in raw_rel or "\\" in raw_rel or ".." in raw_rel or not re.fullmatch(r"[A-Za-z0-9._-]+", raw_rel):
                 self._send_json({"error": "snapshot not found"}, 404)
                 return
-            if name.endswith(".json"):
-                self._send_bytes(fp.read_bytes(), "application/json; charset=utf-8", cache_control="public, max-age=3600")
-            elif name.endswith(".bin"):
-                self._send_bytes(fp.read_bytes(), "application/octet-stream", cache_control="public, max-age=3600")
-            else:
+            if not (raw_rel.endswith(".json") or raw_rel.endswith(".bin")):
                 self._send_json({"error": "unsupported file"}, 400)
+                return
+            sroot_str = os.path.normpath(str(SNAP_DIR.resolve()))
+            sroot_prefix = sroot_str if sroot_str.endswith(os.sep) else (sroot_str + os.sep)
+            fp_str = os.path.normpath(os.path.join(sroot_str, raw_rel))
+            if not fp_str.startswith(sroot_prefix) or not os.path.isfile(fp_str):
+                self._send_json({"error": "snapshot not found"}, 404)
+                return
+            ctype = "application/json; charset=utf-8" if raw_rel.endswith(".json") else "application/octet-stream"
+            self._send_bytes(Path(fp_str).read_bytes(), ctype, cache_control="public, max-age=3600")
             return
 
         if path == "/api/rescan":

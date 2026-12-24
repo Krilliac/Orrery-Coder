@@ -3163,8 +3163,13 @@ def _load_local_checkpoint_state_dict(ckpt_dir: Path) -> dict[str, torch.Tensor]
         by_shard: dict[str, list[str]] = {}
         for k, shard in weight_map.items():
             by_shard.setdefault(shard, []).append(k)
+        ckpt_root = os.path.normpath(str(ckpt_dir.resolve()))
+        ckpt_prefix = ckpt_root if ckpt_root.endswith(os.sep) else (ckpt_root + os.sep)
         for shard, shard_keys in by_shard.items():
-            with safe_open(str(ckpt_dir / shard), framework="pt", device="cpu") as h:
+            shard_path = os.path.normpath(os.path.join(ckpt_root, shard))
+            if not shard_path.startswith(ckpt_prefix):
+                raise ValueError(f"Shard path escapes checkpoint directory: {shard!r}")
+            with safe_open(shard_path, framework="pt", device="cpu") as h:
                 for k in shard_keys:
                     clean = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
                     raw_sd[clean] = h.get_tensor(k)

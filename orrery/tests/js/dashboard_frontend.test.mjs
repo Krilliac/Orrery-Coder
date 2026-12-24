@@ -164,7 +164,8 @@ test("specRow escapes label, value, class and title", () => {
   // Only the six structural tags remain: div, span, /span, b, /b, /div.
   assert.equal((html.match(/</g) || []).length, 6);
   assert.equal((html.match(/>/g) || []).length, 6);
-  assert.ok(!/<script|<i>|<x/.test(html));
+  const lowerHtml = html.toLowerCase();
+  assert.ok(!lowerHtml.includes("<script") && !lowerHtml.includes("<i>") && !lowerHtml.includes("<x"));
   // The label's title defaults to the label itself, the value's title to the value.
   const row = t.specRow("MTP heads", "off", "off");
   assert.equal(row, '<div class="spec-row"><span title="MTP heads">MTP heads</span><b class="off" title="off">off</b></div>');

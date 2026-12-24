@@ -528,7 +528,7 @@ class HFCloudBridge:
         wait = pull_backoff_seconds(self._pull_failures)
         self._pull_retry_after_ts = now + wait
         self._last_snapshot_pull_msg = (
-            f"{message}; auto-retry in {int(wait // 60)} min (failure {self._pull_failures} in a row)"
+            f"{scrub_secrets(str(message))}; auto-retry in {int(wait // 60)} min (failure {self._pull_failures} in a row)"
         )
         print(f"[hf-cloud-bridge] snapshot pull failed: {self._last_snapshot_pull_msg}", file=sys.stderr, flush=True)
 

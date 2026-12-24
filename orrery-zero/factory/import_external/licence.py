@@ -545,7 +545,7 @@ _LICENSE_KV = re.compile(
     rf"(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE | re.MULTILINE)
 # ``@license X`` anywhere in a line (``/*! foo v1 | @license MIT */``); the value ends at a comment closer.
 _AT_LICENSE = re.compile(rf"(?<![\w@.])@licen[cs]e(?:[ \t]{{0,3}}:)?[ \t]{{1,4}}(?P<val>[^\r\n]{{1,{_KV_VALUE_MAX}}})", re.IGNORECASE)
-_COMMENT_END = re.compile(r"\*/|-->")
+_COMMENT_END = re.compile(r"\*/|--!?>")
 # Mid-line ``License: X`` inside a code comment banner (``/*! foo v1.0, License: Proprietary */``,
 # ``/*! foo v1.0 | License: GPL-3.0 */``); only accepted when preceded by an active comment opener on the same line.
 _BANNER_LICENSE = re.compile(
