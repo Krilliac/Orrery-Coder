@@ -231,6 +231,95 @@ def _plan_append(old, new, shapes, source):
     return result
 
 
+def _plan_grow_depth(old, new, shapes, source):
+    """Interleave zero-output identity blocks into a dense or MoE GQA trunk while preserving exact step-0 logits."""
+    old_n = old.num_trunk_layers
+    new_n = new.num_trunk_layers
+    layer_map = {index * new_n // old_n: index for index in range(old_n)}
+    result, used = [], set()
+    for name, shape in shapes.items():
+        origin, mode = None, None
+        if name.startswith("model.trunk."):
+            _, _, raw_idx, suffix = name.split(".", 3)
+            target_idx = int(raw_idx)
+            mapped = layer_map.get(target_idx)
+            if mapped is not None:
+                origin = f"model.trunk.{mapped}.{suffix}"
+                if origin in source and source[origin][1] == shape:
+                    mode = "copy"
+            else:
+                if suffix in (
+                    "attn_norm.weight",
+                    "ffn_norm.weight",
+                    "mixer.q_norm.weight",
+                    "mixer.k_norm.weight",
+                    "mixer.value_lam",
+                ):
+                    mode = "ones"
+                elif suffix in (
+                    "mixer.o_proj.weight",
+                    "ffn.ffn.down_proj.weight",
+                    "ffn.shared_expert.down_proj.weight",
+                    "ffn.exp_probs_b",
+                ) or (suffix.startswith("ffn.experts.") and suffix.endswith(".down_proj.weight")):
+                    mode = "zero"
+                elif suffix in (
+                    "mixer.q_proj.weight",
+                    "mixer.k_proj.weight",
+                    "mixer.v_proj.weight",
+                    "ffn.ffn.gate_proj.weight",
+                    "ffn.ffn.up_proj.weight",
+                    "ffn.shared_expert.gate_proj.weight",
+                    "ffn.shared_expert.up_proj.weight",
+                    "ffn.router.weight",
+                ) or (
+                    suffix.startswith("ffn.experts.")
+                    and (suffix.endswith(".gate_proj.weight") or suffix.endswith(".up_proj.weight"))
+                ):
+                    mode = "normal"
+        elif name in source and source[name][1] == shape:
+            origin, mode = name, "copy"
+        elif name == "lm_head.weight" and old.tie_word_embeddings:
+            origin, mode = "model.embed_tokens.weight", "copy"
+        if mode is None:
+            raise ValueError(f"No supported depth-growth rule accounts for {name}: {shape}")
+        if origin is not None:
+            used.add(origin)
+        result.append({"name": name, "shape": shape, "mode": mode, "source": origin, "row_offset": 0})
+    unused = set(source) - used
+    if old.tie_word_embeddings:
+        unused.discard("lm_head.weight")
+    if unused:
+        raise ValueError(f"Depth growth would drop source tensors: {sorted(unused)[:8]}")
+    return result
+
+
+def _plan_upgrade_mhar(old, new, shapes, source):
+    """Broadcast scalar (1,) ResFormer value_lam -> (num_kv_heads,) per-head MHAR verbatim with 0.0 logit diff."""
+    result, used = [], set()
+    for name, shape in shapes.items():
+        origin, mode = None, None
+        if name in source and source[name][1] == shape:
+            origin, mode = name, "copy"
+        elif name == "lm_head.weight" and old.tie_word_embeddings:
+            origin, mode = "model.embed_tokens.weight", "copy"
+        elif name.endswith(".mixer.value_lam") and name in source:
+            src_shape = source[name][1]
+            if src_shape == (1,) and shape == (new.num_key_value_heads,):
+                origin, mode = name, "broadcast_value_lam"
+        if mode is None:
+            raise ValueError(f"No supported MHAR upgrade rule accounts for {name}: {shape}")
+        if origin is not None:
+            used.add(origin)
+        result.append({"name": name, "shape": shape, "mode": mode, "source": origin, "row_offset": 0})
+    unused = set(source) - used
+    if old.tie_word_embeddings:
+        unused.discard("lm_head.weight")
+    if unused:
+        raise ValueError(f"MHAR upgrade would drop source tensors: {sorted(unused)[:8]}")
+    return result
+
+
 def _shift_row_selection(selection, row_offset: int):
     if row_offset == 0 or not selection:
         return selection
@@ -302,6 +391,9 @@ def _tensor_chunks(item, source, dtype_name, chunk_bytes, seed, noise, initializ
                     head = source[origin][0][(slice(r_start, old_rows), *tail)].to(dtype=dtype).contiguous()
                     new_part = torch.randn((r_stop - old_rows, *slab_shape[1:]), dtype=dtype, generator=generator) * noise
                     part = torch.cat([head, new_part], dim=0).contiguous()
+        elif mode == "broadcast_value_lam":
+            scalar_val = float(source[origin][0][:].to(dtype=torch.float32).item())
+            part = torch.full(slab_shape, scalar_val, dtype=dtype)
         elif mode == "normal":
             part = torch.randn(slab_shape, dtype=dtype, generator=generator) * initializer_range
         elif mode == "conv_uniform":
@@ -403,11 +495,17 @@ def _execute_stream_write(
             if shape != old_shapes[name] or dtype not in DTYPES:
                 raise ValueError(f"Unsupported source tensor shape or dtype: {name}")
         # Preserve per-tensor dtypes (e.g. FP32 ResFormer value_lam inside a BF16 checkpoint);
-        # new tensors use target_dtype when specified, otherwise dominant weight dtype by element count.
-        bytes_by_dtype: dict[str, int] = {}
-        for _, shape, dt in source.values():
-            bytes_by_dtype[dt] = bytes_by_dtype.get(dt, 0) + math.prod(shape) * SIZES[dt]
-        dtype_name = target_dtype if target_dtype is not None else max(sorted(bytes_by_dtype), key=lambda k: bytes_by_dtype[k])
+        # new 2-D projections default to the dominant non-FP32-guarded 2-D weight dtype by element count
+        # (falling back to all tensors if none exist), preventing FP32 embed_tokens from overpowering BF16 trunks.
+        elems_by_dtype: dict[str, int] = {}
+        fallback_elems_by_dtype: dict[str, int] = {}
+        for name, (_, shape, dt) in source.items():
+            n_el = math.prod(shape)
+            fallback_elems_by_dtype[dt] = fallback_elems_by_dtype.get(dt, 0) + n_el
+            if not _should_keep_fp32(name, shape):
+                elems_by_dtype[dt] = elems_by_dtype.get(dt, 0) + n_el
+        dominant_counts = elems_by_dtype or fallback_elems_by_dtype
+        dtype_name = target_dtype if target_dtype is not None else max(sorted(dominant_counts), key=lambda k: dominant_counts[k])
         if target_dtype is not None and target_dtype not in DTYPES:
             raise ValueError(f"Unsupported target_dtype={target_dtype!r} (expected one of {sorted(DTYPES)})")
         items = plan_fn(old, new, shapes, source)
@@ -421,7 +519,7 @@ def _execute_stream_write(
                 else:
                     item["dtype"] = target_dtype
             else:
-                if origin is not None and item["mode"] in ("copy", "copy_noise", "router_append", "exp_probs_b_append"):
+                if origin is not None and item["mode"] in ("copy", "copy_noise", "router_append", "exp_probs_b_append", "broadcast_value_lam"):
                     item["dtype"] = source[origin][2]
                 elif _should_keep_fp32(item["name"], item.get("shape")):
                     item["dtype"] = "F32"
@@ -590,6 +688,105 @@ def stream_append_experts(src: Path, dst: Path, *, num_experts: int,
     )
 
 
+def stream_grow_depth(src: Path, dst: Path, *, num_layers: int,
+                      chunk_bytes=8*1024**2, shard_bytes=256*1024**2,
+                      seed=17):
+    """Stream-interleave zero-output identity blocks into a dense or MoE GQA trunk (L -> L', L' > L) in bounded RAM."""
+    src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
+    if dst.exists() or src == dst.resolve():
+        raise ValueError("Choose a fresh destination distinct from the source")
+    if chunk_bytes < 4 or shard_bytes < 4:
+        raise ValueError("Chunk/shard sizes must be valid")
+    if sys.byteorder != "little":
+        raise ValueError("This streaming writer requires a little-endian host")
+    old = OrreryConfig.from_pretrained(src, local_files_only=True)
+    if (
+        old.num_prelude_layers
+        or old.num_coda_layers
+        or old.num_recursions != 1
+        or getattr(old, "use_adaptive_loop", False)
+        or getattr(old, "use_boundary_deliberation", False)
+        or getattr(old, "unet_skips", False)
+        or int(getattr(old, "value_embeds", 0) or 0) > 0
+        or getattr(old, "use_value_residual", False)
+        or getattr(old, "use_pkm_memory", False)
+        or getattr(old, "use_key_ridge_vault", False)
+        or getattr(old, "kv_short_conv", 0)
+        or getattr(old, "attn_output_gate", False)
+        or set(old.trunk_layer_types) != {"gqa"}
+    ):
+        raise ValueError(
+            "stream_grow_depth requires an all-GQA trunk without prelude/coda, loops, skips, PKM, vault, or value_embeds"
+        )
+    if isinstance(num_layers, bool) or num_layers <= old.num_trunk_layers:
+        raise ValueError(f"num_layers ({num_layers}) must exceed source num_trunk_layers ({old.num_trunk_layers})")
+    config = old.to_dict()
+    for key in ("num_hidden_layers", "transformers_version", "_name_or_path"):
+        config.pop(key, None)
+    config.update(
+        num_trunk_layers=int(num_layers),
+        trunk_layer_types=["gqa"] * int(num_layers),
+    )
+    new = OrreryConfig(**config)
+    layer_map = {index * int(num_layers) // old.num_trunk_layers: index for index in range(old.num_trunk_layers)}
+    inserted = sorted(set(range(int(num_layers))) - set(layer_map))
+    return _execute_stream_write(
+        src, dst, old, new,
+        plan_fn=_plan_grow_depth,
+        chunk_bytes=chunk_bytes, shard_bytes=shard_bytes, seed=seed,
+        expert_init_noise=0.0,
+        card_how=(
+            "Stream depth-upcycled with zero-output identity blocks (o_proj=0, down_proj=0, value_lam=1.0); "
+            "all existing layers, experts, routers, and ResFormer value_lam preserved bit-identically. "
+            "Warm up inserted_layer_indices via --train-layers growth before unfreezing."
+        ),
+        extra_receipt={
+            "mode": "grow_depth",
+            "source_layers": int(old.num_trunk_layers),
+            "target_layers": int(num_layers),
+            "source_layer_for_target": {str(k): v for k, v in sorted(layer_map.items())},
+            "inserted_layer_indices": inserted,
+        },
+    )
+
+
+def stream_upgrade_mhar(src: Path, dst: Path, *,
+                        chunk_bytes=8*1024**2, shard_bytes=256*1024**2,
+                        seed=17):
+    """Stream-broadcast scalar (1,) ResFormer value_lam -> per-head (num_kv_heads,) MHAR (arXiv:2607.27230)."""
+    src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
+    if dst.exists() or src == dst.resolve():
+        raise ValueError("Choose a fresh destination distinct from the source")
+    if chunk_bytes < 4 or shard_bytes < 4:
+        raise ValueError("Chunk/shard sizes must be valid")
+    if sys.byteorder != "little":
+        raise ValueError("This streaming writer requires a little-endian host")
+    old = OrreryConfig.from_pretrained(src, local_files_only=True)
+    if not getattr(old, "attn_value_residual", False):
+        raise ValueError("stream_upgrade_mhar requires attn_value_residual=True on the source checkpoint")
+    if getattr(old, "attn_value_residual_per_head", False):
+        raise ValueError("Source checkpoint already has attn_value_residual_per_head=True")
+    config = old.to_dict()
+    for key in ("num_hidden_layers", "transformers_version", "_name_or_path"):
+        config.pop(key, None)
+    config["attn_value_residual_per_head"] = True
+    new = OrreryConfig(**config)
+    return _execute_stream_write(
+        src, dst, old, new,
+        plan_fn=_plan_upgrade_mhar,
+        chunk_bytes=chunk_bytes, shard_bytes=shard_bytes, seed=seed,
+        expert_init_noise=0.0,
+        card_how=(
+            "Stream-upgraded ResFormer scalar value_lam (1,) -> per-head MHAR (num_kv_heads,) verbatim "
+            "(0.0 step-0 logit difference)."
+        ),
+        extra_receipt={
+            "mode": "upgrade_mhar",
+            "num_kv_heads": int(new.num_key_value_heads),
+        },
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", type=Path, required=True)
@@ -598,6 +795,10 @@ def main():
     parser.add_argument("--top-k", type=int, default=2)
     parser.add_argument("--append-experts", action="store_true",
                         help="Stream-append zero-down-proj experts onto an existing MoE (N -> M, M > N)")
+    parser.add_argument("--grow-depth", type=int, default=None,
+                        help="Stream-interleave zero-output identity blocks into a dense or MoE GQA trunk (target layer count)")
+    parser.add_argument("--upgrade-mhar", action="store_true",
+                        help="Stream-broadcast scalar (1,) ResFormer value_lam -> per-head (num_kv_heads,) MHAR")
     parser.add_argument("--no-engram", action="store_true",
                         help="Upcycle dense -> MoE without attaching Engram (clean glm4moe GGUF export)")
     parser.add_argument("--expert-intermediate-size", type=int, default=None,
@@ -612,7 +813,26 @@ def main():
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--expert-init-noise", type=float, default=1e-3)
     args = parser.parse_args()
-    if args.append_experts:
+    selected_modes = int(bool(args.append_experts)) + int(args.grow_depth is not None) + int(bool(args.upgrade_mhar))
+    if selected_modes > 1:
+        parser.error("Choose at most one of --append-experts, --grow-depth, or --upgrade-mhar")
+    if args.grow_depth is not None:
+        if args.expert_intermediate_size is not None or args.dtype != "preserve":
+            parser.error("--expert-intermediate-size and --dtype cannot be used with --grow-depth")
+        result = stream_grow_depth(
+            args.src, args.dst, num_layers=args.grow_depth,
+            chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
+            seed=args.seed,
+        )
+    elif args.upgrade_mhar:
+        if args.expert_intermediate_size is not None or args.dtype != "preserve":
+            parser.error("--expert-intermediate-size and --dtype cannot be used with --upgrade-mhar")
+        result = stream_upgrade_mhar(
+            args.src, args.dst,
+            chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
+            seed=args.seed,
+        )
+    elif args.append_experts:
         if args.expert_intermediate_size is not None:
             parser.error("--expert-intermediate-size cannot be used with --append-experts")
         if args.dtype != "preserve":

@@ -3010,6 +3010,8 @@ def is_fast_engine_eligible(model: nn.Module) -> bool:
         return False
     if int(getattr(cfg, "num_experts", 1)) != 1:
         return False
+    if getattr(cfg, "attn_value_residual_per_head", False):
+        return False
     if str(getattr(cfg, "mlp_act", "swiglu")) != "swiglu":
         return False
     for blk in inner.trunk:

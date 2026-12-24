@@ -23,7 +23,7 @@ from pathlib import Path
 import shutil
 import sys
 from dataclasses import dataclass
-from typing import Any, Collection
+from typing import Any, Collection, Sequence
 
 import torch
 import torch.nn as nn
@@ -2050,11 +2050,16 @@ class GroupedQueryAttention(nn.Module):
             with torch.no_grad():
                 self.ve_gate.zero_()
 
-    def enable_value_residual(self, first: bool) -> None:
-        """Turn on ResFormer value mixing for this layer. The first GQA layer owns no parameter; the rest own ``lam``."""
+    def enable_value_residual(self, first: bool, *, per_head: bool = False) -> None:
+        """Turn on ResFormer value mixing for this layer. The first GQA layer owns no parameter; the rest own ``lam``.
+
+        When ``per_head=True`` (MHAR, arXiv:2607.27230), allocates one FP32 scalar per KV head ``(num_kv_heads,)``
+        instead of a single layer-wide scalar ``(1,)``.
+        """
         self.vres_role = "first" if first else "mix"
         if not first:
-            self.value_lam = nn.Parameter(torch.full((1,), 0.5, dtype=torch.float32))
+            shape = (self.num_kv_heads,) if per_head else (1,)
+            self.value_lam = nn.Parameter(torch.full(shape, 0.5, dtype=torch.float32))
             self.value_lam._no_weight_decay = True
 
     def reset_value_residual(self) -> None:
@@ -2289,6 +2294,8 @@ class GroupedQueryAttention(nn.Module):
                                     bsz * seq_len, self.num_kv_heads, self.head_dim
                                 )
                             lam = self.value_lam.to(v_p.dtype)
+                            if lam.numel() > 1:
+                                lam = lam.view(1, self.num_kv_heads, 1)
                             v_p = lam * v_p + (1.0 - lam) * vf.to(v_p.dtype)
                     attn_packed, _, _ = torch.ops.orrery.rocm_varlen_attn_packed_fwd(
                         q_p, k_p, v_p, bool(self.num_kv_groups > 1)
@@ -2366,6 +2373,8 @@ class GroupedQueryAttention(nn.Module):
                 if vf is None:
                     raise RuntimeError("attn_value_residual: a mixing GQA layer ran before the first GQA layer.")
                 lam = self.value_lam.to(v.dtype)
+                if lam.numel() > 1:
+                    lam = lam.view(1, self.num_kv_heads, 1, 1)
                 v = lam * v + (1.0 - lam) * vf.to(v.dtype)
 
         if cache is not None:
@@ -2691,7 +2700,12 @@ class FlexOlmoMoEFFN(nn.Module):
             p_i = (probs * valid).sum(dim=0) / denom
 
         load_vec: torch.Tensor | None = None
-        if self.use_aux_loss_free_router and self.training and self._active_branch_expert is None:
+        if (
+            self.use_aux_loss_free_router
+            and self.training
+            and self._active_branch_expert is None
+            and self.router.weight.requires_grad
+        ):
             load_vec = torch.cat([load_sum.detach().to(torch.float32), load_tokens.detach().reshape(1)])
             if record_expert_load and not return_expert_load:
                 self._accumulate_expert_load_(load_vec)
@@ -3635,10 +3649,11 @@ class OrreryModel(OrreryPreTrainedModel):
         )
         if getattr(config, "attn_value_residual", False):
             # First GQA layer in execution order (prelude, trunk, coda) provides v_first; every later one mixes it.
+            vr_per_head = bool(getattr(config, "attn_value_residual_per_head", False))
             seen_first = False
             for block in (*self.prelude, *self.trunk, *self.coda):
                 if block.layer_type == "gqa":
-                    block.mixer.enable_value_residual(first=not seen_first)
+                    block.mixer.enable_value_residual(first=not seen_first, per_head=vr_per_head)
                     seen_first = True
         self.embed_dropout = float(getattr(config, "embed_dropout", 0.0))
 
@@ -5051,6 +5066,37 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 else:
                     m._active_branch_expert = None
                     m._force_active_branch_weight = None
+
+    def freeze_for_trunk_layers(self, layer_indices: Sequence[int]) -> dict[str, Any]:
+        """Freeze all parameters except the specified ``model.trunk[i]`` blocks (for zero-init depth-upcycle warmup).
+
+        Allows warming up newly interleaved zero-output layers on 16 GB consumer GPUs without allocating
+        gradients or optimizer states for the frozen base layers and without disturbing pretrained weights.
+        """
+        num_trunk = len(self.model.trunk)
+        if not layer_indices:
+            raise ValueError("layer_indices must be non-empty")
+        cleaned: list[int] = []
+        for idx in layer_indices:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                raise ValueError(f"Trunk layer index must be an int, got {idx!r}")
+            if not (0 <= idx < num_trunk):
+                raise ValueError(f"Trunk layer index {idx} out of range [0, {num_trunk})")
+            if idx not in cleaned:
+                cleaned.append(idx)
+        cleaned.sort()
+        for p in self.parameters():
+            p.requires_grad = False
+        for m in self.modules():
+            if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
+                m._active_branch_expert = None
+                m._force_active_branch_weight = None
+        for idx in cleaned:
+            for p in self.model.trunk[idx].parameters():
+                p.requires_grad = True
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        frozen = sum(p.numel() for p in self.parameters() if not p.requires_grad)
+        return {"layers": cleaned, "trainable": trainable, "frozen": frozen}
 
     def enable_aux_loss_free_router(
         self,

@@ -977,11 +977,17 @@ def apply_checkpoint_mode(model: torch.nn.Module, mode: str) -> str:
     return mode
 
 
-def _load_moe_branch_preserve_inactive_dtype(resume_dir: Path, active_expert_idx: int) -> OrreryForCausalLM:
-    """Load an MoE checkpoint from safetensors without upcasting frozen inactive experts (or CPU Engram) to FP32.
+def _load_moe_branch_preserve_inactive_dtype(
+    resume_dir: Path,
+    active_expert_idx: int | None,
+    *,
+    preserve_bf16_2d: bool = False,
+) -> OrreryForCausalLM:
+    """Load a safetensors checkpoint without upcasting inactive experts (or BF16 2-D projections) to FP32.
 
-    Prevents transient 2x host-RAM spikes on 6x1-16x1 specialist training on 31 GB workstations while
-    keeping the core, norms, routers, ResFormer value_lam, embeddings, and active expert strictly FP32.
+    Prevents transient 2x host-RAM spikes on 6x1-16x1 specialist training and 24L-28L depth-upcycle
+    warmups on 31 GB workstations while keeping norms, routers, ResFormer value_lam, embeddings,
+    and active/non-BF16 tensors strictly FP32.
     """
     from safetensors import safe_open
     from orrery.configuration_orrery import OrreryConfig
@@ -990,14 +996,18 @@ def _load_moe_branch_preserve_inactive_dtype(resume_dir: Path, active_expert_idx
         _dir_weights_sha256,
         _refuse_deltanet_decay_mismatch,
     )
+    from orrery.stream_grow_coder import _should_keep_fp32
 
     cfg_local = OrreryConfig.from_pretrained(resume_dir, local_files_only=True)
-    if cfg_local.num_experts <= 1 or _checkpoint_dir_has_fused_keys(resume_dir):
+    if _checkpoint_dir_has_fused_keys(resume_dir):
         return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
-    if not (0 <= active_expert_idx < cfg_local.num_experts):
-        raise ValueError(
-            f"--train-expert {active_expert_idx} out of range for checkpoint with num_experts={cfg_local.num_experts}"
-        )
+    if active_expert_idx is not None:
+        if cfg_local.num_experts <= 1:
+            return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
+        if not (0 <= active_expert_idx < cfg_local.num_experts):
+            raise ValueError(
+                f"--train-expert {active_expert_idx} out of range for checkpoint with num_experts={cfg_local.num_experts}"
+            )
     index_path = resume_dir / "model.safetensors.index.json"
     single_st = resume_dir / "model.safetensors"
     if index_path.is_file():
@@ -1008,7 +1018,7 @@ def _load_moe_branch_preserve_inactive_dtype(resume_dir: Path, active_expert_idx
     else:
         return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
 
-    active_tag = f".ffn.experts.{active_expert_idx}."
+    active_tag = f".ffn.experts.{active_expert_idx}." if active_expert_idx is not None else None
     with torch.device("meta"):
         loaded_model = OrreryForCausalLM(cfg_local)
     params = dict(loaded_model.named_parameters(remove_duplicate=False))
@@ -1043,9 +1053,17 @@ def _load_moe_branch_preserve_inactive_dtype(resume_dir: Path, active_expert_idx
                     raise ValueError(
                         f"Shape mismatch for {raw_key!r}: checkpoint {tuple(t.shape)} vs model {tuple(expected_tensor.shape)}"
                     )
-                is_inactive_exp = (".ffn.experts." in raw_key) and (active_tag not in raw_key)
+                is_inactive_exp = (
+                    active_tag is not None and (".ffn.experts." in raw_key) and (active_tag not in raw_key)
+                )
                 is_cpu_engram_table = raw_key == "model.engram.table.weight"
-                if not (is_inactive_exp or is_cpu_engram_table) and t.is_floating_point() and t.dtype != torch.float32:
+                is_preserved_bf16_2d = (
+                    preserve_bf16_2d
+                    and is_param
+                    and t.dtype == torch.bfloat16
+                    and not _should_keep_fp32(raw_key, tuple(t.shape))
+                )
+                if not (is_inactive_exp or is_cpu_engram_table or is_preserved_bf16_2d) and t.is_floating_point() and t.dtype != torch.float32:
                     t = t.to(dtype=torch.float32)
                 parent_name, _, leaf = raw_key.rpartition(".")
                 parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
@@ -3597,6 +3615,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--train-expert", type=int, default=None, help="FlexOlmo mode: freeze all except expert IDX")
     parser.add_argument(
+        "--train-layers",
+        type=str,
+        default=None,
+        help="Depth-upcycle warmup mode: freeze all except selected model.trunk layers. Pass comma-separated indices "
+        "(e.g. '1,5,9,13') or 'growth' to read inserted_layer_indices from <resume>/growth.json.",
+    )
+    parser.add_argument(
         "--train-expert-force-route",
         action="store_true",
         help="With --train-expert, feed every token through the target expert at fixed 1/top_k weight "
@@ -4180,6 +4205,23 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         problems.append("--train-expert-force-route requires --train-expert")
     if getattr(args, "tune", "full") != "full" and args.train_expert is not None:
         problems.append("--tune sparse-expert-outputs cannot be combined with --train-expert")
+    if getattr(args, "train_layers", None) is not None:
+        if args.train_expert is not None:
+            problems.append("--train-layers cannot be combined with --train-expert")
+        if getattr(args, "tune", "full") != "full":
+            problems.append("--train-layers cannot be combined with --tune sparse-expert-outputs")
+        _tl_spec = str(args.train_layers).strip().lower()
+        if not _tl_spec:
+            problems.append("--train-layers must be 'growth' or a non-empty comma-separated list of trunk indices")
+        elif _tl_spec == "growth":
+            if args.resume is None:
+                problems.append("--train-layers growth requires --resume pointing to a depth-grown checkpoint directory")
+        else:
+            for _part in _tl_spec.split(","):
+                _part = _part.strip()
+                if not _part or not (_part.isascii() and _part.isdigit()):
+                    problems.append(f"--train-layers contains invalid layer index {_part!r}")
+                    break
     if getattr(args, "router_bias_update_speed", None) is not None:
         _rbs = float(args.router_bias_update_speed)
         if not (math.isfinite(_rbs) and _rbs >= 0.0):
@@ -5433,6 +5475,15 @@ def _main_body(
                 f"(active expert {args.train_expert} + core/norms/router/value_lam/embed in FP32)",
                 flush=True,
             )
+        elif getattr(args, "train_layers", None) is not None and lowprec_opts["sr_bf16_weights"]:
+            model = _load_moe_branch_preserve_inactive_dtype(
+                Path(args.resume), None, preserve_bf16_2d=True
+            )
+            print(
+                "Selective SR-BF16 resume: kept stored BF16 2-D projections in BF16 on CPU "
+                "(norms/routers/exp_probs_b/value_lam/embeddings in FP32)",
+                flush=True,
+            )
         else:
             # Load straight into FP32 so transformers never silently truncates FP32 norms, routers,
             # embeddings, or ResFormer value_lam through config.dtype="bfloat16" on mixed checkpoints.
@@ -5561,6 +5612,7 @@ def _main_body(
         print(f"Router aux loss coef override: {coef:g}", flush=True)
 
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
+    resolved_train_layers: list[int] | None = None
     if args.train_expert is not None:
         force_route = bool(getattr(args, "train_expert_force_route", False))
         model.freeze_for_expert(
@@ -5573,6 +5625,41 @@ def _main_body(
         print(
             f"FlexOlmo mode active: training ONLY expert {args.train_expert} "
             f"(inactive sibling experts parked on CPU RAM{route_note})",
+            flush=True,
+        )
+    elif getattr(args, "train_layers", None) is not None:
+        tl_raw = str(args.train_layers).strip()
+        if tl_raw.lower() == "growth":
+            growth_path = Path(args.resume) / "growth.json"
+            if not growth_path.is_file():
+                raise FileNotFoundError(
+                    f"--train-layers growth requires {growth_path} with inserted_layer_indices"
+                )
+            growth_meta = json.loads(growth_path.read_text(encoding="utf-8"))
+            inserted = growth_meta.get("inserted_layer_indices")
+            if not isinstance(inserted, list) or not inserted:
+                raise ValueError(
+                    f"{growth_path} does not declare non-empty inserted_layer_indices (got {inserted!r})"
+                )
+            for _entry in inserted:
+                if isinstance(_entry, bool) or not isinstance(_entry, int):
+                    raise ValueError(
+                        f"{growth_path} inserted_layer_indices must contain integer indices, got {_entry!r}"
+                    )
+            resolved_train_layers = list(inserted)
+        else:
+            resolved_train_layers = [int(p.strip()) for p in tl_raw.split(",") if p.strip()]
+        tl_counts = model.freeze_for_trunk_layers(resolved_train_layers)
+        resolved_train_layers = tl_counts["layers"]
+        if lowprec_opts["sr_bf16_weights"]:
+            # Shrink eligible 2-D projections to BF16 on CPU BEFORE GPU transfer so 24L-28L MoE
+            # depth-upcycle warmups never trigger an FP32 VRAM spike on 16 GB consumer GPUs.
+            from orrery.lowprec_training import apply_sr_bf16_weights
+
+            apply_sr_bf16_weights(model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"])
+        print(
+            f"Depth-upcycle warmup active: training ONLY trunk layers {resolved_train_layers} "
+            f"(trainable={tl_counts['trainable']:,}, frozen={tl_counts['frozen']:,})",
             flush=True,
         )
     elif getattr(args, "tune", "full") == "sparse-expert-outputs":
@@ -6104,6 +6191,7 @@ def _main_body(
         "max_doc_views": float(args.max_doc_views),
         "train_expert": args.train_expert,
         **({"train_expert_force_route": True} if getattr(args, "train_expert_force_route", False) else {}),
+        "train_layers": resolved_train_layers,
         **({"tune": args.tune} if getattr(args, "tune", "full") != "full" else {}),
         "seed": args.seed,
         "architecture": {
@@ -6321,6 +6409,8 @@ def _main_body(
                 saved_cfg.setdefault("grad_clip", 1.0)
                 # States written before --fused-projections existed always used unfused projections.
                 saved_cfg.setdefault("fused_projections", False)
+                # States written before --train-layers existed trained all layers (None).
+                saved_cfg.setdefault("train_layers", None)
                 current_cfg = {k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")}
                 for policy_key in RESUME_FREE_POLICY_KEYS:
                     if policy_key in saved_cfg and saved_cfg[policy_key] != current_cfg.get(policy_key):
@@ -6908,6 +6998,8 @@ def _main_body(
             rel_name = args.release_name
         elif args.train_expert is not None:
             rel_name = f"orrery-{args.preset}-expert{args.train_expert}-{log_context['run_id']}"
+        elif resolved_train_layers is not None:
+            rel_name = f"orrery-{args.preset}-layers{len(resolved_train_layers)}-{log_context['run_id']}"
         else:
             rel_name = f"orrery-{args.preset}-{log_context['run_id']}"
         release_dir = args.out / rel_name

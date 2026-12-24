@@ -44,7 +44,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from collections.abc import Callable, KeysView, Mapping
+from collections.abc import Callable, KeysView, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -652,6 +652,7 @@ def check_exportable_config(
     *,
     allow_softcap_drop: bool = False,
     allow_attn_value_residual: bool = False,
+    allow_per_head_value_residual: bool = False,
 ) -> float:
     """Refuse Orrery config features the target cannot reproduce; return the softcap.
 
@@ -681,9 +682,16 @@ def check_exportable_config(
     for flag in ("attn_output_gate", "embed_norm"):
         if cfg.get(flag, False):
             raise ValueError(f"Cannot export checkpoint with {flag}=True to GGUF: {flag} is not exportable yet.")
+    if cfg.get("attn_value_residual_per_head", False) and not cfg.get("attn_value_residual", False):
+        raise ValueError("Invalid config: attn_value_residual_per_head=True requires attn_value_residual=True.")
     if cfg.get("attn_value_residual", False):
         if not allow_attn_value_residual:
             raise ValueError("Cannot export checkpoint with attn_value_residual=True to stock Qwen3.")
+        if cfg.get("attn_value_residual_per_head", False) and not allow_per_head_value_residual:
+            raise ValueError(
+                "Cannot export checkpoint with attn_value_residual_per_head=True (MHAR) without "
+                "--allow-per-head-value-residual (stock qwen3/glm4moe GGUF loaders expect scalar [1] attn_v_residual.weight)."
+            )
         layers = _collect_layer_prefixes(cfg)
         if not layers or any(lt != "gqa" for _, lt in layers):
             raise ValueError("attn_value_residual=True requires an all-GQA checkpoint for GGUF export.")
@@ -803,10 +811,10 @@ def _check_value_lam_keys(store: _CheckpointTensorStore, layers: list[tuple[str,
         raise ValueError(f"Invalid attn_value_residual checkpoint tensors: missing {missing}, unexpected {unexpected}.")
 
 
-def _read_value_lam(store: _CheckpointTensorStore, key: str) -> torch.Tensor:
+def _read_value_lam(store: _CheckpointTensorStore, key: str, *, expected_len: int = 1) -> torch.Tensor:
     shape = store.shape(key)
-    if shape != (1,):
-        raise ValueError(f"Checkpoint tensor {key!r} must have shape (1,), got {shape}.")
+    if shape != (expected_len,):
+        raise ValueError(f"Checkpoint tensor {key!r} must have shape ({expected_len},), got {shape}.")
     coefficient = store.get(key)
     if not coefficient.is_floating_point():
         raise ValueError(f"Checkpoint tensor {key!r} must be floating-point, got {coefficient.dtype}.")
@@ -877,7 +885,7 @@ _HIGH_PRECISION_QUANTS = frozenset({"F32", "F16", "BF16", "Q8_0"})
 
 
 def resformer_quantize_tensor_types(
-    value_lambdas: Mapping[int, float],
+    value_lambdas: Mapping[int, float | Sequence[float]],
     *,
     quantize: str | None = None,
     amp_threshold: float = 1.5,
@@ -889,6 +897,7 @@ def resformer_quantize_tensor_types(
     Because layer ``l`` mixes ``v_l <- lam_l * v_l + (1 - lam_l) * v_0``, negative upper-layer ``lam_l``
     (e.g. ``-2.05``) amplifies ``blk.0.attn_v.weight`` quantization variance by ``(1 - lam_l)^2`` (~9.31x).
     Pin ``blk.0.attn_v.weight`` to F16 (+1 MB) and high-amplification upper-layer ``attn_v`` tensors to Q8_0.
+    Supports both scalar ``float`` lambdas and per-head MHAR sequences (triggers if ANY head exceeds threshold).
     """
     if not value_lambdas:
         return []
@@ -900,8 +909,12 @@ def resformer_quantize_tensor_types(
         for il in sorted(value_lambdas):
             if il <= 0:
                 continue
-            lam = float(value_lambdas[il])
-            if abs(1.0 - lam) >= amp_threshold or abs(lam) >= 1.0:
+            raw_val = value_lambdas[il]
+            if isinstance(raw_val, Sequence) and not isinstance(raw_val, (str, bytes)):
+                lams = [float(x) for x in raw_val]
+            else:
+                lams = [float(raw_val)]
+            if any(abs(1.0 - lam) >= amp_threshold or abs(lam) >= 1.0 for lam in lams):
                 overrides.append((f"blk.{il}.attn_v.weight", upper_v_type))
     return overrides
 
@@ -913,6 +926,7 @@ def export_orrery_to_gguf(
     outtype: str = "bf16",
     model_name: str | None = None,
     allow_softcap_drop: bool = False,
+    allow_per_head_value_residual: bool = False,
     quantize: str | None = None,
     quantize_bin: Path | None = None,
     imatrix: Path | None = None,
@@ -946,9 +960,13 @@ def export_orrery_to_gguf(
 
     # Fail-closed compatibility validation (shared with export_hf_qwen3)
     softcap = check_exportable_config(
-        cfg, allow_softcap_drop=allow_softcap_drop, allow_attn_value_residual=True
+        cfg,
+        allow_softcap_drop=allow_softcap_drop,
+        allow_attn_value_residual=True,
+        allow_per_head_value_residual=allow_per_head_value_residual,
     )
     attn_value_residual = bool(cfg.get("attn_value_residual", False))
+    attn_value_residual_per_head = bool(cfg.get("attn_value_residual_per_head", False)) and attn_value_residual
 
     layers = _collect_layer_prefixes(cfg)
     if not layers:
@@ -1035,6 +1053,8 @@ def export_orrery_to_gguf(
         writer.add_uint32(f"{arch}.attention.value_length", head_dim)
         if attn_value_residual:
             writer.add_bool(f"{arch}.attention.value_residual", True)
+            if attn_value_residual_per_head:
+                writer.add_bool(f"{arch}.attention.value_residual_per_head", True)
         writer.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", rms_eps)
         writer.add_float32(f"{arch}.rope.freq_base", rope_theta)
         writer.add_uint32(f"{arch}.rope.dimension_count", head_dim)
@@ -1122,7 +1142,7 @@ def export_orrery_to_gguf(
         if lm_head_w is not None:
             writer.add_tensor("output.weight", lm_head_w, weight_ggml_type)
 
-        value_lambdas: dict[int, float] = {}
+        value_lambdas: dict[int, float | list[float]] = {}
         for il, (prefix, _) in enumerate(layers):
             _add_store_tensor(f"blk.{il}.attn_norm.weight", f"{prefix}.attn_norm.weight", GGML_TYPE_F32)
             q_key = f"{prefix}.mixer.q_proj.weight"
@@ -1149,8 +1169,13 @@ def export_orrery_to_gguf(
                 _add_store_tensor(f"blk.{il}.attn_k.weight", k_key, weight_ggml_type)
                 _add_store_tensor(f"blk.{il}.attn_v.weight", v_key, weight_ggml_type)
             if attn_value_residual and il > 0:
-                coefficient = _read_value_lam(store, f"{prefix}.mixer.value_lam")
-                value_lambdas[il] = float(coefficient.item())
+                expected_len = num_kv_heads if attn_value_residual_per_head else 1
+                coefficient = _read_value_lam(store, f"{prefix}.mixer.value_lam", expected_len=expected_len)
+                value_lambdas[il] = (
+                    [float(x) for x in coefficient.tolist()]
+                    if attn_value_residual_per_head
+                    else float(coefficient.item())
+                )
                 writer.add_tensor(f"blk.{il}.attn_v_residual.weight", coefficient, GGML_TYPE_F32)
             _add_store_tensor(f"blk.{il}.attn_output.weight", f"{prefix}.mixer.o_proj.weight", weight_ggml_type)
             _add_store_tensor(f"blk.{il}.attn_q_norm.weight", f"{prefix}.mixer.q_norm.weight", GGML_TYPE_F32)
@@ -1423,6 +1448,11 @@ def main():
         help="Allow exporting checkpoints trained with logit_softcap > 0 (drops softcap in llama.cpp)",
     )
     parser.add_argument(
+        "--allow-per-head-value-residual",
+        action="store_true",
+        help="Allow exporting per-head MHAR value_lam [num_kv_heads] tensors (requires MHAR-capable GGUF runtime)",
+    )
+    parser.add_argument(
         "--quantize",
         type=str,
         default=None,
@@ -1452,6 +1482,7 @@ def main():
         outtype=args.outtype,
         model_name=args.name,
         allow_softcap_drop=args.allow_softcap_drop,
+        allow_per_head_value_residual=args.allow_per_head_value_residual,
         quantize=args.quantize,
         quantize_bin=args.quantize_bin,
         imatrix=args.imatrix,
