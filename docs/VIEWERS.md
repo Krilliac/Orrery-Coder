@@ -384,6 +384,19 @@ Because the plasticity and energy scales are re-fitted for every snapshot, colou
 
 <img alt="The same view in four lenses side by side: plasticity (mostly blue with scattered gold and pink), energy (cyan and pale tones, brighter rings in the upper storeys), cos (blue-violet with cyan accents), and depth (a gradient from blue at the base to warm orange at the top)." src="media/cathedral_lenses.jpg" width="880">
 
+### 2.4.1 Full-lifetime & commit comparisons (`0.12 B → 19.63 B`)
+
+Ten real lineage checkpoints (`0.50 B`, `1.00 B`, `2.25 B`, `9.00 B`, `12.01 B`, `12.73 B` Stage 1 end, `16.34 B` Stage 2 mid, `18.26 B` Stage 2 pre-decay, `19.04 B` Stage 2 winner, and `19.63 B` Stage 2.5 8K `s2278`) extracted against one shared `semantic_basis.npy` and rendered pulse-free (`#chk-lights`/`#chk-pulses` off) with commit `a07b525`, paired with archival `0.12 B*` / `1.49 B*` frames:
+
+- **Full lifetime (`2×6`):** [`media/cathedral_lifetime_energy.jpg`](media/cathedral_lifetime_energy.jpg) · [`media/cathedral_lifetime_plasticity.jpg`](media/cathedral_lifetime_plasticity.jpg)
+- **Six-milestone hero strip:** [`media/cathedral_milestones_hero.jpg`](media/cathedral_milestones_hero.jpg) (current hero: [`media/cathedral_hero.jpg`](media/cathedral_hero.jpg); archival Stage 1 `2.44 B` hero: [`media/cathedral_hero_s1_2.44B.jpg`](media/cathedral_hero_s1_2.44B.jpg))
+- **Plan view & `L13` pivot evolution (`2×5`):** [`media/evolution_phases_top.jpg`](media/evolution_phases_top.jpg) · [`media/evolution_phases_L13.jpg`](media/evolution_phases_L13.jpg)
+- **Renderer commit comparison (`cb6950d` vs `a07b525`):** [`media/cathedral_commit_compare.jpg`](media/cathedral_commit_compare.jpg)
+
+<img alt="Twelve-panel full-lifetime Energy progression of zero-core-1b-gqa from 0.12B through 19.63B." src="media/cathedral_lifetime_energy.jpg" width="880">
+
+<img alt="Side-by-side 2x2 renderer commit comparison between cb6950d and a07b525 on Stage 2 winner s17050." src="media/cathedral_commit_compare.jpg" width="880">
+
 ### 2.5 What the numbers mean
 
 All quantities are computed from weights by `extractor.py`; no data passes through the model.

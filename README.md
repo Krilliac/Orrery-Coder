@@ -6,12 +6,18 @@ transformer being pre-trained from random initialisation (the "Orrery-Zero" trac
 checkpoints released from this repository are documented in
 [Earlier released checkpoints](#earlier-released-checkpoints).
 
-<img alt="Neural Cathedral rendering of zero-core-1b-gqa at the latest extracted snapshot (labelled 2.46 billion training tokens, weights at about 2.44 billion): twenty storeys labelled L0 to L19 stacked around a bright central residual spine, each storey ringed by query-head spheres in four clusters and a faint cloud of MLP neurons, with the token-embedding point cloud at the base and the final RMSNorm and tied LM head as a gold crown at the top." src="docs/media/cathedral_hero.jpg" width="880">
+<img alt="Neural Cathedral rendering of zero-core-1b-gqa at Stage 2.5 8K (19.63B cumulative training tokens, s2278, RoPE theta=150,000): twenty storeys labelled L0 to L19 stacked around a bright central residual spine with glowing magenta V0 value-residual rails, twin bright L12/L14 collars around the L13 pivot, query-head spheres coloured by Energy weight norm, token-embedding cloud at the base, and final RMSNorm + tied LM head crown at the top." src="docs/media/cathedral_hero.jpg" width="880">
 
-<sub>The model's 20 layers rendered from statistics of its weights at the snapshot labelled 2.46 B
-training tokens (weights at ≈2.44 B; see [TRAINING.md §8](docs/TRAINING.md#8-weight-space-findings))
-(Neural Cathedral, [docs/VIEWERS.md](docs/VIEWERS.md)). Shapes and colours are weight statistics, not
-activations.</sub>
+<sub>The model's 20 layers rendered from weight statistics in `Energy ‖W‖` at **19.63 B cumulative tokens**
+(Stage 2.5 8K, `s2278`, `RoPE θ = 150,000`; archival Stage 1 2.44 B hero preserved at
+[cathedral_hero_s1_2.44B.jpg](docs/media/cathedral_hero_s1_2.44B.jpg); Neural Cathedral, [docs/VIEWERS.md](docs/VIEWERS.md)).
+Shapes and colours are weight statistics, not activations.</sub>
+
+<img alt="Six key milestones of zero-core-1b-gqa side by side in the same Neural Cathedral pose from startup (0.12B archival) through 0.50B, 2.25B relay handoff, Stage 1 end (12.73B), Stage 2 4K winner (19.04B), and Stage 2.5 8K (19.63B)." src="docs/media/cathedral_milestones_hero.jpg" width="880">
+
+<sub>Key milestones side by side from startup (`0.12 B*` archival) through Stage 1 (`0.50 B`, `2.25 B`, `12.73 B`),
+Stage 2 4K (`19.04 B`), and Stage 2.5 8K (`19.63 B`). Panels `0.50 B → 19.63 B` share one `semantic_basis.npy`,
+camera pose, and commit `a07b525` renderer (`*` marks archival pre-polish frames).</sub>
 
 **Video tour (4 min):** [LLM Training in 3D | Inside Orrery 1B, Layer by Layer](https://www.youtube.com/watch?v=a34s9X4jV3A),
 the Neural Cathedral stepping through the training checkpoints.
@@ -92,18 +98,36 @@ repetition, and the one English prompt was continued as JavaScript
 ([TRAINING.md §9](docs/TRAINING.md#9-qualitative-sample-behaviour);
 transcript [prompt_suite_2.25B.json](docs/media/prompt_suite_2.25B.json)).
 
-### How the weights evolve
+### How the weights evolve (0.12 B → 19.63 B cumulative tokens)
 
-The same camera pose at six points in training (0.12, 0.51, 0.99, 1.49, 1.98 and 2.46 B tokens, the
-last one labelled 2.46 B with weights at ≈2.44 B), coloured by plasticity: the relative weight change
-since each snapshot's delta-baseline snapshot (the one that was newest when it was extracted, shown in
-the viewer's timeline bar):
+All twelve milestones from initial training through Stage 1 (`0.12 B* → 12.73 B`, 2K ctx, $\theta = 10\text{k}$),
+Stage 2 4K (`16.34 B → 19.04 B`, $\theta = 50\text{k}$), and Stage 2.5 8K (`19.63 B`, $\theta = 150\text{k}$),
+in one fixed camera pose and shared `semantic_basis.npy` (`*` marks archival pre-polish frames from `0.12 B` and `1.49 B`):
 
-<img alt="Six frames of the same Neural Cathedral view in the plasticity lens at 0.12, 0.51, 0.99, 1.49, 1.98 and 2.46 billion tokens: the first frame is uniformly dark blue, the 0.51 B frame is dominated by gold and pink in the middle and upper storeys, and later frames return to mostly blue with scattered warm accents." src="docs/media/evolution_plasticity.jpg" width="880">
+<img alt="Twelve-panel (2x6) Neural Cathedral Energy weight-norm progression of zero-core-1b-gqa from 0.12B startup through 0.50B, 1.00B, 1.49B, 2.25B, 9.00B, 12.01B, 12.73B Stage 1 end, 16.34B Stage 2 mid, 18.26B Stage 2 pre-decay, 19.04B Stage 2 winner, and 19.63B Stage 2.5 8K." src="docs/media/cathedral_lifetime_energy.jpg" width="880">
 
-<sub>Each frame's colour scale is fitted to that frame, so colours compare layers within a frame, not
-across frames, and the gap to the baseline differs between frames. The first frame has no baseline and
-shows a proxy, not a weight change.</sub>
+<sub>**Energy `‖W‖` across the full lifetime (`0.12 B* → 19.63 B`).** Watch the `L12`/`L14` norm collars frame the `L13` pivot and the upper `V₀` value-residual taps (`L13`, `L15–L19`) grow from hairline pink at `0.50 B` (`1 − λ ≈ 1.0–1.57`) to bright gold-white at `19.63 B` (`1 − λ` peaking at `4.24` on `L18`).</sub>
+
+<img alt="Twelve-panel (2x6) Neural Cathedral Plasticity ΔW progression of zero-core-1b-gqa from 0.12B startup through 19.63B Stage 2.5 8K, showing relative weight velocity between consecutive checkpoints." src="docs/media/cathedral_lifetime_plasticity.jpg" width="880">
+
+<sub>**Plasticity `ΔW` across the full lifetime (`0.12 B* → 19.63 B`).** Each frame's colour scale fits that frame; `0.12 B*` and `0.50 B` have no prior baseline and show the energy-deviation proxy. Earlier dense Stage 1 `0.12 B → 2.46 B` strips remain at [evolution_plasticity.jpg](docs/media/evolution_plasticity.jpg) and [evolution_energy.jpg](docs/media/evolution_energy.jpg).</sub>
+
+<details>
+<summary><b>More comparisons:</b> Top-down mandala (<code>0.50 B → 19.63 B</code>), L13 pivot close-ups, and renderer commit diff (<code>cb6950d</code> vs <code>a07b525</code>)</summary>
+
+<img alt="Ten-panel top-down Neural Cathedral mandala view from 0.50B through 19.63B in Energy weight norm." src="docs/media/evolution_phases_top.jpg" width="880">
+
+<sub>Top-down mandala (`Energy ‖W‖`, `0.50 B → 19.63 B`).</sub>
+
+<img alt="Ten-panel L13 pivot storey close-up from 0.50B through 19.63B showing head differentiation, 64-ring RoPE band, and strengthening V0 magenta rails and taps." src="docs/media/evolution_phases_L13.jpg" width="880">
+
+<sub>`L13` pivot close-up (`Energy ‖W‖`, `0.50 B → 19.63 B`).</sub>
+
+<img alt="Side-by-side 2x2 comparison of the Neural Cathedral renderer before (commit cb6950d) and after (commit a07b525) in Overview and L13 close-up views on Stage 2 winner s17050." src="docs/media/cathedral_commit_compare.jpg" width="880">
+
+<sub>Renderer commit comparison on identical `Stage 2 winner (s17050)` weights: commit `cb6950d` (left) vs commit `a07b525` (right — single-snapshot `Energy ‖W‖` default, unobstructed top caption, magenta `TubeGeometry` `V₀` rails, adaptive tap scaling, dynamic `RoPE θ=50,000` labels, and `0` console errors).</sub>
+
+</details>
 
 Two slow trends are visible in the weight statistics
 ([TRAINING.md §8](docs/TRAINING.md#8-weight-space-findings)):
