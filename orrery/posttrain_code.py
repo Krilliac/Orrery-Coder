@@ -25,9 +25,9 @@ from orrery import formats, tool_protocol
 from orrery.checkpointing import capture_rng_state, extract_clean_model_state_dict, find_non_finite_tensors, load_state_file, restore_rng_state
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend, unwrap_compiled_model
 from orrery.release_hygiene import audit_release_json, copy_remote_code, scrub_release_files
-from orrery.sparse_adapters import (base_model_identity, configure_sparse_expert_outputs,
-                                   load_sparse_parameter_state, sparse_gradient_names,
-                                   sparse_parameter_state, sparse_parameters_finite)
+from orrery.sparse_adapters import (base_model_identity, configure_shared_expert, configure_sparse_expert_outputs,
+                                   load_sparse_parameter_state, promote_trainable_to_fp32, restore_param_dtypes,
+                                   sparse_gradient_names, sparse_parameter_state, sparse_parameters_finite)
 from orrery.sparse_lowrank import configure_sparse_lowrank, export_sparse_lowrank, lowrank_base_identity
 
 # Orrery runtime format v1 (see orrery/formats.py): Qwen-style ChatML with text role names, Hermes tool calls.
@@ -269,7 +269,8 @@ def encode_conversation(tokenizer, messages, response: str, max_length: int, tru
     return {"input_ids": ids, "labels": labels, "target_tokens": len(answer) + len(tail)}
 
 
-def encode_dialogue(tokenizer, messages, response: str, supervised, max_length: int, tool_mode=True):
+def encode_dialogue(tokenizer, messages, response: str, supervised, max_length: int, tool_mode=True,
+                    allow_agent_markers=False):
     """Whole-dialogue encoding: one sequence, every listed assistant turn is a target (C4-6).
 
     ``messages`` is the dialogue before the final assistant ``response`` (it ends with a user or tool message);
@@ -282,12 +283,12 @@ def encode_dialogue(tokenizer, messages, response: str, supervised, max_length: 
     """
     if not tool_mode:
         raise ValueError("whole-dialogue encoding is for tool dialogues")
-    messages = validate_messages(messages, tool_mode, tokenizer)
+    messages = validate_messages(messages, tool_mode, tokenizer, allow_agent_markers=allow_agent_markers)
     legacy = is_legacy_tokenizer(tokenizer)
     if not legacy:
         response = tool_protocol.to_hermes(response)
     tool_protocol.parse_action(response)
-    if not legacy and _assistant_text_forbidden(tokenizer, tool_mode, response):
+    if not legacy and _assistant_text_forbidden(tokenizer, tool_mode, response, allow_agent_markers=allow_agent_markers):
         raise ValueError("Response contains a reserved control token")
     indices = sorted(set(int(i) for i in supervised) | {len(messages)})
     for index in indices[:-1]:
@@ -304,7 +305,7 @@ def encode_dialogue(tokenizer, messages, response: str, supervised, max_length: 
         content = dialogue[index]["content"]
         if index < len(messages):
             tool_protocol.parse_action(content)
-        prefix = conversation_token_ids(tokenizer, dialogue[:index], tool_mode)
+        prefix = conversation_token_ids(tokenizer, dialogue[:index], tool_mode, allow_agent_markers=allow_agent_markers)
         expected = prefix + tokenizer.encode(content, add_special_tokens=False) + tail
         if full[:len(prefix)] != prefix or full[len(prefix):len(expected)] != expected[len(prefix):]:
             raise ValueError("Chat template and answer tokenization do not have matching boundaries")
@@ -358,7 +359,7 @@ def _conversation_key(messages) -> str:
 
 
 def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_response: bool, tool_mode=False,
-                  whole_dialogue=False):
+                  whole_dialogue=False, allow_agent_markers=False):
     encoded, keys, seen = [], set(), set()
     counts = {"read": 0, "duplicates": 0, "too_long": 0, "beyond_limit": 0}
     digest = hashlib.sha256()
@@ -384,7 +385,7 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
             try:
                 messages = validate_messages(
                     row["messages"] if "messages" in row else [{"role": "user", "content": row["prompt"]}], row_tool_mode,
-                    tokenizer,
+                    tokenizer, allow_agent_markers=allow_agent_markers,
                 )
             except ValueError as exc:
                 raise ValueError(f"{path}:{line_no}: {exc}") from exc
@@ -393,7 +394,7 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
             response = row["response"]
             if row_tool_mode and not is_legacy_tokenizer(tokenizer):
                 response = tool_protocol.to_hermes(response)
-            if _assistant_text_forbidden(tokenizer, row_tool_mode, response):
+            if _assistant_text_forbidden(tokenizer, row_tool_mode, response, allow_agent_markers=allow_agent_markers):
                 raise ValueError(f"{path}:{line_no} contains a reserved chat marker")
             key = _conversation_key(messages)
             if key in seen:
@@ -409,11 +410,14 @@ def read_examples(path: Path, tokenizer, max_length: int, limit: int, truncate_r
                 counts["beyond_limit"] += 1
                 continue
             if whole_dialogue:
-                item = encode_dialogue(tokenizer, messages, row["response"], row["supervised"], max_length, row_tool_mode)
+                item = encode_dialogue(tokenizer, messages, row["response"], row["supervised"], max_length, row_tool_mode,
+                                       allow_agent_markers=allow_agent_markers)
             elif "prompt" in row:
-                item = encode_pair(tokenizer, row["prompt"], row["response"], max_length, truncate_response, row_tool_mode)
+                item = encode_pair(tokenizer, row["prompt"], row["response"], max_length, truncate_response, row_tool_mode,
+                                   allow_agent_markers=allow_agent_markers)
             else:
-                item = encode_conversation(tokenizer, messages, row["response"], max_length, truncate_response, row_tool_mode)
+                item = encode_conversation(tokenizer, messages, row["response"], max_length, truncate_response, row_tool_mode,
+                                           allow_agent_markers=allow_agent_markers)
             if item is None:
                 counts["too_long"] += 1
                 continue
@@ -699,8 +703,10 @@ def build_parser():
                    help="Use implicit causal attention for dense GQA with masked right-padding targets")
     p.add_argument("--compute-microbatch", type=int, help="Group the same logical dense update into length-sorted chunks of this size")
     p.add_argument("--padding-multiple", type=int, default=8, help="Round physical training widths to this multiple")
-    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank"), default="full",
-                   help="Tune the full model, routed output matrices, or routed low-rank factors plus routers")
+    p.add_argument("--allow-agent-markers", action="store_true",
+                   help="Allow Orrery agent/coding content markers (<think>, <tool_call>, <tool_response>, <|file_sep|>, FIM) in SFT examples while banning turn-forging/reserved tokens (note: --tool-dialogues still validates assistant actions with tool_protocol.parse_action; chat-mode SFT accepts <think>...</think> + <tool_call>).")
+    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs"), default="full",
+                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, or MoE shared_expert (SEAL).")
     p.add_argument("--use-aux-loss-free-router", action="store_true",
                    help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
     p.add_argument("--router-bias-update-speed", type=float, default=None,
@@ -767,18 +773,20 @@ def main(argv=None):
     )
     train, train_keys, train_sha, train_counts = read_examples(
         args.train, tokenizer, args.max_length, args.max_records, args.truncate_response, args.tool_dialogues,
-        args.whole_dialogue
+        args.whole_dialogue, allow_agent_markers=args.allow_agent_markers
     )
     val, val_keys, val_sha, val_counts = read_examples(
         args.validation, tokenizer, args.max_length,
         min(args.max_records, args.max_validation_examples or args.max_records), args.truncate_response, args.tool_dialogues,
-        args.whole_dialogue
+        args.whole_dialogue, allow_agent_markers=args.allow_agent_markers
     )
     if train_keys & val_keys:
         raise ValueError("Training and validation share at least one normalized prompt")
     low_rank_tuning = args.tune == "sparse-low-rank"
+    shared_expert_tuning = args.tune in ("shared-expert", "shared-expert-outputs")
+    use_native_dtype = low_rank_tuning or (shared_expert_tuning and device.type == "cuda")
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True,
-                                             **({"torch_dtype": "auto"} if low_rank_tuning else {"dtype": torch.float32}))
+                                             **({"dtype": "auto"} if use_native_dtype else {"dtype": torch.float32}))
     if getattr(args, "use_aux_loss_free_router", False) or getattr(args, "router_bias_update_speed", None) is not None:
         model.enable_aux_loss_free_router(
             speed=getattr(args, "router_bias_update_speed", None),
@@ -796,7 +804,7 @@ def main(argv=None):
         raise ValueError("Model vocabulary and tokenizer length differ")
     if args.max_length > model.config.max_position_embeddings:
         raise ValueError("--max-length exceeds the model context")
-    sparse_tuning = args.tune in ("sparse-expert-outputs", "sparse-low-rank")
+    sparse_tuning = args.tune in ("sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs")
     if low_rank_tuning and device.type == "cuda" and next(model.parameters()).dtype != torch.bfloat16:
         raise ValueError("Sparse low-rank CUDA training requires a BF16 source export")
     if model.config.use_engram and not sparse_tuning:
@@ -808,16 +816,24 @@ def main(argv=None):
     model.config.mtp_steps = 0
     model.mtp_heads = None
     tuning_counts = None
+    promoted_dtypes: dict[str, torch.dtype] = {}
     if sparse_tuning:
-        tuning_counts = (configure_sparse_lowrank(model,args.low_rank_rank,args.low_rank_engram_val_proj)
-                         if low_rank_tuning else configure_sparse_expert_outputs(model))
+        if low_rank_tuning:
+            tuning_counts = configure_sparse_lowrank(model, args.low_rank_rank, args.low_rank_engram_val_proj)
+        elif shared_expert_tuning:
+            tuning_counts = configure_shared_expert(model, outputs_only=(args.tune == "shared-expert-outputs"))
+        else:
+            tuning_counts = configure_sparse_expert_outputs(model)
         # This transfer temporarily detaches the CPU lookup table so it never
         # allocates a GPU copy. Every routed expert participates in this mode.
         from orrery.train_lm import place_model_on_device
         place_model_on_device(model, device, "cpu" if model.model.engram is not None else "off")
+        if shared_expert_tuning and device.type == "cuda":
+            promoted_dtypes = promote_trainable_to_fp32(model)
     else:
         model.to(device)
     model.tie_weights()
+    model.reset_aux_loss_free_router_accumulators()
     if args.resume is None:
         reinit_control_rows(model, args.reinit_control_rows)
     set_attention_backend(model, args.attn_backend)
@@ -830,8 +846,11 @@ def main(argv=None):
     config = {
         key: value for key, value in vars(args).items()
         if key not in ("model", "tokenizer", "train", "validation", "out", "resume", "stop_after_step",
-                       "compute_microbatch", "padding_multiple", "low_rank_rank", "low_rank_engram_val_proj", "max_train_seconds")
+                       "compute_microbatch", "padding_multiple", "low_rank_rank", "low_rank_engram_val_proj",
+                       "max_train_seconds", "allow_agent_markers")
     }
+    if args.allow_agent_markers:  # absent at default so existing checkpoints still resume cleanly
+        config["allow_agent_markers"] = True
     config["legacy_chat_format"] = is_legacy_tokenizer(tokenizer)  # the resolved format, not the tri-state flag
     config.update(train_sha256=train_sha, validation_sha256=val_sha, chat_template=tokenizer.chat_template,
                   tokenizer_sha256=hashlib.sha256(tokenizer.backend_tokenizer.to_str().encode("utf8")).hexdigest(),
@@ -846,10 +865,15 @@ def main(argv=None):
             json.dumps(code_tasks, sort_keys=True).encode("utf8")
         ).hexdigest()
     if sparse_tuning:
+        objective = (
+            "assistant_token_cross_entropy"
+            if shared_expert_tuning
+            else "assistant_token_cross_entropy_plus_router_load_balance"
+        )
         config.update(base_model=(lowrank_base_identity(args.model) if low_rank_tuning else base_model_identity(args.model)), trainable_parameters=tuning_counts,
                       training_paths={key: str(getattr(args, key).resolve()) for key in ("train", "validation", "tokenizer", "out")
                                       if getattr(args, key) is not None},
-                      objective="assistant_token_cross_entropy_plus_router_load_balance")
+                      objective=objective)
     if low_rank_tuning:
         config.update(low_rank_rank=args.low_rank_rank,low_rank_engram_val_proj=args.low_rank_engram_val_proj,
                       low_rank_scale=1.0,low_rank_trainable_dtype="float32",low_rank_native_dtype=str(next(model.parameters()).dtype))
@@ -878,6 +902,8 @@ def main(argv=None):
         previous_config.setdefault("use_aux_loss_free_router", False)
         previous_config.setdefault("router_bias_update_speed", None)
         previous_config.setdefault("router_aux_loss_coef", None)
+        if args.allow_agent_markers:
+            previous_config.setdefault("allow_agent_markers", False)
         if source_identity is not None and "base_model_weights" not in previous_config:
             config.pop("base_model_weights")
             source_provenance = {"verification": "legacy_state_source_unverified", "observed_source_files": source_identity}
@@ -1033,7 +1059,7 @@ def main(argv=None):
             target_count = sum(row["target_tokens"] for row in selected)
             batch = collate_examples(selected, tokenizer.pad_token_id, device, args.causal_right_padding, args.padding_multiple)
             with _autocast(device):
-                loss = model(**batch, use_cache=False, return_pure_ce=not sparse_tuning).loss
+                loss = model(**batch, use_cache=False, return_pure_ce=(not sparse_tuning) or shared_expert_tuning).loss
                 weighted = loss * (target_count / supervised)
             weighted.backward()
             loss_total.add_(weighted.detach().float())
@@ -1047,8 +1073,11 @@ def main(argv=None):
                 gradient_coverage[name] = gradient_coverage.get(name, 0) + 1
         optimizer.step()
         _raw_step_model = unwrap_compiled_model(model)
-        if getattr(_raw_step_model.config, "use_aux_loss_free_router", False) and _raw_step_model.model.router_requires_grad():
-            _raw_step_model.update_aux_loss_free_router_biases()
+        if getattr(_raw_step_model.config, "use_aux_loss_free_router", False):
+            if _raw_step_model.model.router_requires_grad():
+                _raw_step_model.update_aux_loss_free_router_biases()
+            else:
+                _raw_step_model.reset_aux_loss_free_router_accumulators()
         step += 1
         due_eval = step % args.eval_every == 0 or step == args.steps
         stop = args.stop_after_step is not None and step >= args.stop_after_step
@@ -1084,14 +1113,20 @@ def main(argv=None):
     if low_rank_tuning:
         export_sparse_lowrank(raw,tokenizer,export_root / "last",metadata,role="last")
     else:
+        if promoted_dtypes:
+            restore_param_dtypes(raw, promoted_dtypes)
         export_model(raw, tokenizer, export_root / "last", metadata)
     if sparse_tuning:
+        if promoted_dtypes:
+            promote_trainable_to_fp32(raw)
         load_sparse_parameter_state(raw, load_state_file(best_path, mmap=True))
     else:
         raw.load_state_dict(load_state_file(best_path, mmap=True), strict=True)
     if low_rank_tuning:
         export_sparse_lowrank(raw,tokenizer,export_root / "best",metadata,role="best")
     else:
+        if promoted_dtypes:
+            restore_param_dtypes(raw, promoted_dtypes)
         export_model(raw, tokenizer, export_root / "best", metadata)
     if clock_reporting:
         clock_result = dict(step=step,current_step=step,planned_steps=args.steps,
