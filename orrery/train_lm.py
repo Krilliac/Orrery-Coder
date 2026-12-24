@@ -7464,7 +7464,9 @@ def _main_body(
                 if not step_skipped:
                     optimizer.step()
                     if mu_opts["mu_centering"]:
-                        apply_mu_centering(unwrap_model(model).get_input_embeddings().weight)
+                        _emb_w = unwrap_model(model).get_input_embeddings().weight
+                        if _emb_w.requires_grad:
+                            apply_mu_centering(_emb_w)
                     if snoo is not None:
                         snoo_rec = snoo.step(model)
                         if snoo_rec is not None and is_main_process:
