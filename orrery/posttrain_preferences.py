@@ -19,8 +19,18 @@ from transformers import PreTrainedTokenizerFast
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from orrery.checkpointing import capture_rng_state, extract_clean_model_state_dict, find_non_finite_tensors, load_state_file, restore_rng_state
+from orrery.configuration_orrery import OrreryConfig
 from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend
 from orrery.posttrain_code import _atomic_torch_save, _forbidden_markers, _autocast, _prompt_key, best_blob_path, collate_examples, configure_chat_tokenizer, encode_pair, export_model, write_best_blob
+from orrery.sparse_adapters import (
+    configure_shared_expert,
+    configure_sparse_expert_outputs,
+    load_sparse_parameter_state,
+    promote_trainable_to_fp32,
+    restore_param_dtypes,
+    sparse_parameter_state,
+    sparse_parameters_finite,
+)
 
 
 def checkpoint_fingerprint(directory: Path) -> str:
@@ -110,12 +120,13 @@ def _head_logprob(hidden, weight, targets, softcap):
     return -F.cross_entropy(logits.float(), targets, reduction="sum")
 
 
-def sequence_logprobs(model, batch, chunk_size=128):
+def sequence_logprobs(model, batch, chunk_size=128, *, return_aux_loss: bool = False):
     """Sum shifted assistant-token log probabilities without prompt or padding targets."""
-    hidden = model.model(
+    outputs = model.model(
         input_ids=batch["input_ids"], attention_mask=batch.get("attention_mask"),
         use_cache=False, return_dict=True,
-    ).last_hidden_state
+    )
+    hidden = outputs.last_hidden_state
     targets = batch["labels"][:, 1:]
     hidden = hidden[:, :-1]
     softcap = float(getattr(model.config, "logit_softcap", 0.0))
@@ -134,7 +145,10 @@ def sequence_logprobs(model, batch, chunk_size=128):
                 value = _head_logprob(x, model.lm_head.weight, y, softcap)
             total = total + value
         scores.append(total)
-    return torch.stack(scores)
+    stacked = torch.stack(scores)
+    if return_aux_loss:
+        return stacked, getattr(outputs, "aux_loss", None)
+    return stacked
 
 
 def preference_loss(chosen, rejected, reference_chosen, reference_rejected, beta):
@@ -142,12 +156,22 @@ def preference_loss(chosen, rejected, reference_chosen, reference_rejected, beta
     return -F.logsigmoid(margin), margin
 
 
-def score_pairs(model, tokenizer, rows, device, chunk_size):
+def score_pairs(model, tokenizer, rows, device, chunk_size, *, return_aux_loss: bool = False):
     result = []
+    aux_terms = []
     for side in ("chosen", "rejected"):
         batch = collate_examples([row[side] for row in rows], tokenizer.pad_token_id, device)
         with _autocast(device):
-            result.append(sequence_logprobs(model, batch, chunk_size))
+            if return_aux_loss:
+                score, aux = sequence_logprobs(model, batch, chunk_size, return_aux_loss=True)
+                result.append(score)
+                if aux is not None:
+                    aux_terms.append(aux)
+            else:
+                result.append(sequence_logprobs(model, batch, chunk_size))
+    if return_aux_loss:
+        aux_loss = sum(aux_terms) / len(aux_terms) if aux_terms else None
+        return result[0], result[1], aux_loss
     return result
 
 
@@ -200,6 +224,8 @@ def build_parser():
                    help="LR schedule after linear warmup (default constant; cosine decays to 10%% of --lr).")
     p.add_argument("--allow-agent-markers", action="store_true",
                    help="Allow Orrery agent/coding content markers (<tool_call>, <tool_response>, <think>, <|file_sep|>, FIM) in DPO pairs while still banning turn-forging/reserved tokens.")
+    p.add_argument("--tune", choices=("full", "shared-expert", "shared-expert-outputs", "sparse-expert-outputs"), default="full",
+                   help="Parameter scope to optimize. 'shared-expert-outputs' / 'shared-expert' (SEAL) freeze routed specialist experts and keep frozen weights in native checkpoint dtype (BF16) while optimizing trainable weights in FP32 to fit 3B+ MoE in 16 GB VRAM without BF16 RTN update erasure.")
     p.add_argument("--beta", type=float, default=0.1)
     p.add_argument("--warmup", type=int, default=20)
     p.add_argument("--eval-every", type=int, default=50)
@@ -244,13 +270,35 @@ def main(argv=None):
         allow_agent_markers=args.allow_agent_markers,
     )
     check_prompt_disjoint(train_keys, val_keys)
-    config = {key: value for key, value in vars(args).items() if key not in ("model", "reference", "train", "validation", "out", "resume", "stop_after_step", "max_pairs_per_prompt", "allow_agent_markers", "lr_schedule")}
+    config = {key: value for key, value in vars(args).items() if key not in ("model", "reference", "train", "validation", "out", "resume", "stop_after_step", "max_pairs_per_prompt", "allow_agent_markers", "lr_schedule", "tune")}
     if args.max_pairs_per_prompt != 1:  # absent at the default so older checkpoints still resume
         config["max_pairs_per_prompt"] = args.max_pairs_per_prompt
     if args.allow_agent_markers:  # absent at the default so older checkpoints still resume
         config["allow_agent_markers"] = True
     if args.lr_schedule != "constant":  # absent at the default so older checkpoints still resume
         config["lr_schedule"] = args.lr_schedule
+    if args.tune != "full":  # absent at the default so older checkpoints still resume
+        config["tune"] = args.tune
+    sparse_tuning = args.tune != "full"
+    policy_cfg = OrreryConfig.from_pretrained(args.model, local_files_only=True)
+    if policy_cfg.use_engram or policy_cfg.max_position_embeddings < args.max_length:
+        raise ValueError("Preference training requires a non-Engram policy with sufficient context")
+    if policy_cfg.vocab_size != len(tokenizer):
+        raise ValueError("Policy vocabulary and tokenizer differ")
+    if sparse_tuning:
+        if policy_cfg.num_experts <= 1:
+            raise ValueError(f"--tune {args.tune} requires a model with routed experts")
+        if args.tune == "sparse-expert-outputs":
+            use_alf_cfg = bool(getattr(policy_cfg, "use_aux_loss_free_router", False))
+            coef_cfg = float(getattr(policy_cfg, "router_aux_loss_coef", 0.0))
+            if not use_alf_cfg and (not math.isfinite(coef_cfg) or coef_cfg <= 0.0):
+                raise ValueError(
+                    "Sparse router tuning requires a positive finite router auxiliary loss coefficient "
+                    "(or use_aux_loss_free_router=True)"
+                )
+            if use_alf_cfg and (not math.isfinite(coef_cfg) or coef_cfg < 0.0):
+                raise ValueError("router_aux_loss_coef must be finite and non-negative")
+    load_dtype_kwargs = {"dtype": "auto"} if (sparse_tuning and device.type == "cuda") else {"dtype": torch.float32}
     source_sha = checkpoint_fingerprint(args.model)
     reference_sha = source_sha if reference_path.resolve() == args.model.resolve() else checkpoint_fingerprint(reference_path)
     config.update(model_sha256=source_sha, reference_sha256=reference_sha,
@@ -263,9 +311,9 @@ def main(argv=None):
             raise ValueError("Reference scores do not match the source checkpoints, data or run configuration")
         train_scores, val_scores = cached["train"], cached["validation"]
     else:
-        reference = OrreryForCausalLM.from_pretrained(reference_path, local_files_only=True).to(device).eval()
+        reference = OrreryForCausalLM.from_pretrained(reference_path, local_files_only=True, **load_dtype_kwargs).to(device).eval()
         if reference.config.use_engram or reference.config.max_position_embeddings < args.max_length:
-            raise ValueError("Preference training requires a dense reference with sufficient context")
+            raise ValueError("Preference training requires a non-Engram reference with sufficient context")
         reference.requires_grad_(False)
         set_attention_backend(reference, args.attn_backend)
         def precompute(rows):
@@ -290,16 +338,28 @@ def main(argv=None):
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    policy = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True).to(device)
+    policy = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True, **load_dtype_kwargs).to(device)
     if policy.config.use_engram or policy.config.max_position_embeddings < args.max_length:
-        raise ValueError("Preference training requires a dense policy with sufficient context")
+        raise ValueError("Preference training requires a non-Engram policy with sufficient context")
     if policy.config.vocab_size != len(tokenizer):
         raise ValueError("Policy vocabulary and tokenizer differ")
     policy.tie_weights()
+    policy.reset_aux_loss_free_router_accumulators()
+    tuning_counts = None
+    promoted_dtypes: dict[str, torch.dtype] = {}
+    if args.tune == "shared-expert":
+        tuning_counts = configure_shared_expert(policy, outputs_only=False)
+    elif args.tune == "shared-expert-outputs":
+        tuning_counts = configure_shared_expert(policy, outputs_only=True)
+    elif args.tune == "sparse-expert-outputs":
+        tuning_counts = configure_sparse_expert_outputs(policy)
+    if sparse_tuning and device.type == "cuda":
+        promoted_dtypes = promote_trainable_to_fp32(policy)
     set_attention_backend(policy, args.attn_backend)
     if args.grad_checkpoint:
         policy.gradient_checkpointing_enable()
-    optimizer = torch.optim.AdamW(policy.parameters(), lr=args.lr, weight_decay=0.0, fused=device.type == "cuda", foreach=False)
+    trainable = [param for param in policy.parameters() if param.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0, fused=device.type == "cuda", foreach=False)
     step, epoch, cursor, best_step, best_loss = 0, 0, 0, 0, math.inf
     state_path, best_path = args.out / "state.pt", args.out / "best_weights.pt"
     best_reference = None
@@ -308,7 +368,12 @@ def main(argv=None):
         saved = load_state_file(args.resume, mmap=True)
         if saved["config"] != config:
             raise ValueError("Preference resume configuration or input fingerprints changed")
-        policy.load_state_dict(saved["model"], strict=True)
+        if sparse_tuning:
+            if saved.get("model_state_kind") != args.tune:
+                raise ValueError("Sparse preference tuning requires a checkpoint from the same --tune mode")
+            load_sparse_parameter_state(policy, saved["model"])
+        else:
+            policy.load_state_dict(saved["model"], strict=True)
         optimizer.load_state_dict(saved["optimizer"])
         step, epoch, cursor = saved["step"], saved["epoch"], saved["cursor"]
         best_step, best_loss = saved["best_step"], saved["best_loss"]
@@ -330,31 +395,44 @@ def main(argv=None):
         nonlocal best_loss, best_step, best_reference, best_path
         result = evaluate_preferences(policy, tokenizer, validation, device, args.batch_size, args.beta, args.head_chunk_size)
         if result["loss"] < best_loss:
-            if find_non_finite_tensors(policy):
+            finite = sparse_parameters_finite(policy) if sparse_tuning else not find_non_finite_tensors(policy)
+            if not finite:
                 raise ValueError("Refusing to save nonfinite preference weights")
             best_loss, best_step = result["loss"], step
-            best_reference = write_best_blob(extract_clean_model_state_dict(policy), args.out, step)
+            blob = sparse_parameter_state(policy) if sparse_tuning else extract_clean_model_state_dict(policy)
+            best_reference = write_best_blob(blob, args.out, step)
             best_path = best_blob_path(args.out, best_reference)
         log(dict(event="validation", step=step, **result))
         return result
     def save():
-        if find_non_finite_tensors(policy):
+        finite = sparse_parameters_finite(policy) if sparse_tuning else not find_non_finite_tensors(policy)
+        if not finite:
             raise ValueError("Refusing to checkpoint nonfinite policy weights")
-        _atomic_torch_save(dict(config=config, model=extract_clean_model_state_dict(policy),
-                               optimizer=optimizer.state_dict(), step=step, epoch=epoch, cursor=cursor,
-                               best_step=best_step, best_loss=best_loss, best_reference=best_reference,
-                               rng=capture_rng_state()), state_path)
+        weights = sparse_parameter_state(policy) if sparse_tuning else extract_clean_model_state_dict(policy)
+        payload = dict(config=config, model=weights,
+                       optimizer=optimizer.state_dict(), step=step, epoch=epoch, cursor=cursor,
+                       best_step=best_step, best_loss=best_loss, best_reference=best_reference,
+                       rng=capture_rng_state())
+        if sparse_tuning:
+            payload["model_state_kind"] = args.tune
+        _atomic_torch_save(payload, state_path)
     if legacy_weights is not None:
         rng = capture_rng_state()
         try:
-            policy.load_state_dict(legacy_weights, strict=True)
+            if sparse_tuning:
+                load_sparse_parameter_state(policy, legacy_weights)
+            else:
+                policy.load_state_dict(legacy_weights, strict=True)
             checked = evaluate_preferences(policy, tokenizer, validation, device, args.batch_size, args.beta, args.head_chunk_size)
             if not math.isclose(checked["loss"], best_loss, rel_tol=1e-5, abs_tol=1e-4):
                 raise ValueError("Legacy preference weights do not reproduce the checkpoint's best loss")
             best_reference = write_best_blob(legacy_weights, args.out, best_step)
             best_path = best_blob_path(args.out, best_reference)
         finally:
-            policy.load_state_dict(resume_weights, strict=True)
+            if sparse_tuning:
+                load_sparse_parameter_state(policy, resume_weights)
+            else:
+                policy.load_state_dict(resume_weights, strict=True)
             restore_rng_state(rng)
         del legacy_weights, resume_weights
         save()
@@ -371,6 +449,11 @@ def main(argv=None):
         selected = [train[i] for i in order[cursor:cursor + args.batch_size]]
         cursor += len(selected)
         return selected
+    use_router_aux_loss = (
+        policy.model.router_requires_grad()
+        and float(getattr(policy.config, "router_aux_loss_coef", 0.0)) > 0.0
+    )
+    policy.reset_aux_loss_free_router_accumulators()
     while step < args.steps:
         groups = [next_rows() for _ in range(args.grad_accum)]
         count = sum(map(len, groups))
@@ -379,20 +462,41 @@ def main(argv=None):
         for group in optimizer.param_groups:
             group["lr"] = lr_now
         total_loss = torch.zeros((), device=device)
+        total_aux = torch.zeros((), device=device)
         total_margin = torch.zeros((), device=device)
         for selected in groups:
-            chosen, rejected = score_pairs(policy, tokenizer, selected, device, args.head_chunk_size)
+            if use_router_aux_loss:
+                chosen, rejected, aux_loss = score_pairs(
+                    policy, tokenizer, selected, device, args.head_chunk_size, return_aux_loss=True
+                )
+            else:
+                chosen, rejected = score_pairs(policy, tokenizer, selected, device, args.head_chunk_size)
+                aux_loss = None
             refs = torch.tensor([row["reference"] for row in selected], device=device)
             losses, margin = preference_loss(chosen, rejected, refs[:, 0], refs[:, 1], args.beta)
-            loss = losses.sum() / count
+            dpo_loss = losses.sum() / count
+            if aux_loss is not None:
+                aux_weighted = aux_loss.float() * (len(selected) / count)
+                loss = dpo_loss + aux_weighted
+                total_aux += aux_weighted.detach()
+            else:
+                loss = dpo_loss
             loss.backward()
-            total_loss += loss.detach()
+            total_loss += dpo_loss.detach()
             total_margin += margin.detach().sum() / count
-        norm = torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
-        loss_value, margin_value, norm_value = torch.stack([total_loss, total_margin, norm.float()]).cpu().tolist()
-        if not all(math.isfinite(value) for value in (loss_value, margin_value, norm_value)):
+        norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        loss_value, aux_value, margin_value, norm_value = torch.stack(
+            [total_loss, total_aux, total_margin, norm.float()]
+        ).cpu().tolist()
+        if not all(math.isfinite(value) for value in (loss_value, aux_value, margin_value, norm_value)):
+            policy.reset_aux_loss_free_router_accumulators()
             raise ValueError(f"Nonfinite preference loss or gradient at step {step + 1}; weights were not updated")
         optimizer.step()
+        if getattr(policy.config, "use_aux_loss_free_router", False):
+            if policy.model.router_requires_grad():
+                policy.update_aux_loss_free_router_biases()
+            else:
+                policy.reset_aux_loss_free_router_accumulators()
         step += 1
         stop = args.stop_after_step is not None and step >= args.stop_after_step
         if step % args.log_every == 0 or step == args.steps or stop:
@@ -406,8 +510,19 @@ def main(argv=None):
     metadata = dict(method="DPO", step=step, best_step=best_step, best_preference_loss=best_loss,
                     initial=initial, config=config, train_counts=train_counts, validation_counts=val_counts,
                     evaluation="Preference metrics require separate downstream coding evaluation")
+    if sparse_tuning:
+        metadata.update(tune=args.tune, trainable_parameters=tuning_counts)
+    if promoted_dtypes:
+        restore_param_dtypes(policy, promoted_dtypes)
     export_model(policy, tokenizer, args.out / "last", metadata)
-    policy.load_state_dict(load_state_file(best_path, mmap=True), strict=True)
+    if sparse_tuning:
+        if promoted_dtypes:
+            promote_trainable_to_fp32(policy)
+        load_sparse_parameter_state(policy, load_state_file(best_path, mmap=True))
+        if promoted_dtypes:
+            restore_param_dtypes(policy, promoted_dtypes)
+    else:
+        policy.load_state_dict(load_state_file(best_path, mmap=True), strict=True)
     export_model(policy, tokenizer, args.out / "best", metadata)
     log(dict(event="complete", step=step, best_step=best_step, export=str(args.out / "best")))
     return metadata

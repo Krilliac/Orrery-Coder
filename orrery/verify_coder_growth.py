@@ -19,6 +19,23 @@ from orrery.stream_grow_coder import _schema, _slabs, _source_tensors
 _DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8,
                 "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
 _EXPERT = re.compile(r"^(.*\.ffn)\.experts\.(\d+)\.down_proj\.weight$")
+_LAYER_ORDER = re.compile(r"^model\.(prelude|trunk|coda)\.(\d+)\.")
+_GROUP_RANK = {"prelude": 0, "trunk": 1, "coda": 2}
+
+
+def _layer_sort_key(name: str) -> tuple[int, int, str]:
+    m = _LAYER_ORDER.match(name)
+    if not m:
+        return (99, 0, name)
+    return (_GROUP_RANK[m.group(1)], int(m.group(2)), name)
+
+
+def _fmt_norm(value: float) -> float:
+    if value == 0.0:
+        return 0.0
+    return round(value, 6) if abs(value) >= 1e-4 else float(f"{value:.6g}")
+
+
 _TOKENS = ((1, 3, 5, 7), (1, 4, 6, 8, 10, 12, 14, 16, 18),
            (1, 3, 9, 4, 8, 5, 7, 6, 11, 13, 15, 17, 19, 21, 23, 25))
 
@@ -125,7 +142,7 @@ def _logical_tensors(tensors, config):
     return tensors, aliases
 
 
-def _compare_tensor(left, right, chunk_bytes):
+def _compare_tensor(left, right, chunk_bytes, *, compute_norms: bool = False):
     lview, lshape, ldtype = left
     rview, rshape, rdtype = right
     result = {"grown_shape": list(lshape), "trained_shape": list(rshape),
@@ -138,14 +155,28 @@ def _compare_tensor(left, right, chunk_bytes):
         result["error"] = "unsupported_dtype"
         return result
     changed, finite, count = False, True, 0
+    grown_norm = trained_norm = delta_norm = 0.0
     for index, _ in _slabs(lshape, max(1, chunk_bytes // _DTYPE_BYTES[ldtype])):
         a, b = lview[index], rview[index]
         finite = finite and bool(torch.isfinite(a).all() and torch.isfinite(b).all())
         differences = int(torch.count_nonzero(a != b))
         count += differences
         changed = changed or differences > 0
+        if compute_norms and finite:
+            af, bf = a.to(dtype=torch.float64), b.to(dtype=torch.float64)
+            grown_norm = math.hypot(grown_norm, float(torch.linalg.vector_norm(af).item()))
+            trained_norm = math.hypot(trained_norm, float(torch.linalg.vector_norm(bf).item()))
+            delta_norm = math.hypot(delta_norm, float(torch.linalg.vector_norm(bf - af).item()))
+            del af, bf
         del a, b
     result.update(changed=changed, finite=finite, differing_elements=count)
+    if compute_norms and finite:
+        if not all(math.isfinite(v) for v in (grown_norm, trained_norm, delta_norm)):
+            result["error"] = "nonfinite_norm"
+            return result
+        result["grown_frob"] = grown_norm
+        result["trained_frob"] = trained_norm
+        result["delta_frob"] = delta_norm
     return result
 
 
@@ -373,6 +404,7 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
     expected, _ = _schema(cfg)
     tr_expected, _ = _schema(tr_cfg)
     changed_by_expert = {i: 0 for i in targets}
+    down_proj_norms_by_expert: dict[int, list[dict[str, object]]] = {i: [] for i in targets}
     routers_changed, router_biases_changed, frozen_equal, failures = 0, 0, 0, []
     with ExitStack() as stack:
         left, _ = _source_tensors(grown, stack)
@@ -382,7 +414,9 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
         if expected != tr_expected or set(left) != set(expected) or set(right) != set(tr_expected):
             failures.append({"error": "schema_or_key_mismatch"})
         for name in sorted(set(expected) & left.keys() & right.keys()):
-            res = _compare_tensor(left[name], right[name], chunk_bytes)
+            m_down = _EXPERT.fullmatch(name)
+            want_norms = bool(m_down and int(m_down[2]) in targets)
+            res = _compare_tensor(left[name], right[name], chunk_bytes, compute_norms=want_norms)
             if res.get("error") or not res["finite"]:
                 failures.append({"name": name, **res})
                 continue
@@ -391,6 +425,15 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
                 if idx in targets:
                     if res["changed"]:
                         changed_by_expert[idx] += 1
+                    if want_norms:
+                        down_proj_norms_by_expert[idx].append({
+                            "name": name,
+                            "grown_frob": _fmt_norm(res["grown_frob"]),
+                            "trained_frob": _fmt_norm(res["trained_frob"]),
+                            "delta_frob": _fmt_norm(res["delta_frob"]),
+                            "_raw_delta_frob": float(res["delta_frob"]),
+                            "_changed": bool(res["changed"]),
+                        })
                 elif res["changed"]:
                     failures.append({"name": name, "error": "non_target_expert_changed"})
                 else:
@@ -416,6 +459,25 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
                     failures.append({"name": name, "error": "frozen_core_changed"})
                 else:
                     frozen_equal += 1
+    silent_death_audit: dict[str, dict[str, object]] = {}
+    for idx in sorted(targets):
+        rows = sorted(down_proj_norms_by_expert[idx], key=lambda r: _layer_sort_key(str(r["name"])))
+        raw_deltas = [float(r.pop("_raw_delta_frob")) for r in rows]
+        raw_changed = [bool(r.pop("_changed")) for r in rows]
+        down_proj_norms_by_expert[idx] = rows
+        if raw_deltas:
+            n_early = max(1, len(raw_deltas) // 4)
+            early_mean = sum(raw_deltas[:n_early]) / n_early
+            late_mean = sum(raw_deltas[-n_early:]) / n_early
+            silent_death_audit[str(idx)] = {
+                "layers": len(raw_deltas),
+                "min_delta_frob": _fmt_norm(min(raw_deltas)),
+                "max_delta_frob": _fmt_norm(max(raw_deltas)),
+                "early_layers_mean_delta_frob": _fmt_norm(early_mean),
+                "late_layers_mean_delta_frob": _fmt_norm(late_mean),
+                "early_to_late_ratio": round(early_mean / late_mean, 4) if late_mean > 0 else None,
+                "zero_delta_layers": sum(1 for d, ch in zip(raw_deltas, raw_changed, strict=True) if (not ch) or d == 0.0),
+            }
     all_targets_moved = all(count > 0 for count in changed_by_expert.values())
     routers_ok = (not router_trained) or routers_changed > 0
     return {
@@ -427,6 +489,8 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
         "routers_changed": routers_changed,
         "router_biases_changed": router_biases_changed,
         "frozen_equal": frozen_equal,
+        "expert_down_proj_norms_by_expert": {str(k): down_proj_norms_by_expert[k] for k in sorted(targets)},
+        "silent_expert_death_audit": silent_death_audit,
         "failures": failures,
         "passed": not failures and all_targets_moved and routers_ok,
     }

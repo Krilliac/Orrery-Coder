@@ -2709,15 +2709,29 @@ class FlexOlmoMoEFFN(nn.Module):
     def _accumulate_expert_load_(self, load_vec: torch.Tensor | None) -> None:
         if load_vec is None or self.exp_probs_b is None:
             return
+        if self._expert_load_sum.dtype != torch.float32:
+            self._expert_load_sum = self._expert_load_sum.to(dtype=torch.float32)
+        if self._expert_load_tokens.dtype != torch.float32:
+            self._expert_load_tokens = self._expert_load_tokens.to(dtype=torch.float32)
         lv = load_vec.detach().to(device=self._expert_load_sum.device, dtype=torch.float32)
         self._expert_load_sum.add_(lv[:-1])
         self._expert_load_tokens.add_(lv[-1])
 
     @torch.no_grad()
     def reset_expert_load_stats_(self) -> None:
-        if self.num_experts > 1:
-            self._expert_load_sum.zero_()
-            self._expert_load_tokens.zero_()
+        if self.num_experts > 1 and not self._expert_load_sum.is_meta:
+            if self._expert_load_sum.dtype != torch.float32:
+                self._expert_load_sum = torch.zeros(
+                    self.num_experts, device=self._expert_load_sum.device, dtype=torch.float32
+                )
+            else:
+                self._expert_load_sum.zero_()
+            if self._expert_load_tokens.dtype != torch.float32:
+                self._expert_load_tokens = torch.zeros(
+                    (), device=self._expert_load_tokens.device, dtype=torch.float32
+                )
+            else:
+                self._expert_load_tokens.zero_()
 
     @torch.no_grad()
     def update_router_bias_(
@@ -3416,6 +3430,9 @@ class OrreryPreTrainedModel(PreTrainedModel):
                     if "lm_head.weight" in missing and "model.embed_tokens.weight" in unfused_sd:
                         missing.discard("lm_head.weight")
                 model.eval()
+                for mod in model.modules():
+                    if isinstance(mod, FlexOlmoMoEFFN):
+                        mod.reset_expert_load_stats_()
                 loading_info = {
                     "missing_keys": missing,
                     "unexpected_keys": unexpected,
@@ -3423,7 +3440,14 @@ class OrreryPreTrainedModel(PreTrainedModel):
                     "error_msgs": [],
                 }
                 return (model, loading_info) if want_info else model
-        return super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
+        result = super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
+        # transformers 5.x initializes on meta and materializes non-persistent buffers via to_empty()
+        # without zeroing them, leaving uninitialized memory (including NaN/Inf) in _expert_load_*.
+        loaded = result[0] if isinstance(result, tuple) else result
+        for mod in loaded.modules():
+            if isinstance(mod, FlexOlmoMoEFFN):
+                mod.reset_expert_load_stats_()
+        return result
 
     def save_pretrained(self, save_directory, *args, **kwargs):
         # Ensure compiled submodules (`_orig_mod.`) and fused training projections (`qkv_proj`/`gate_up_proj`)

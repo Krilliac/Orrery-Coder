@@ -35,6 +35,7 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     for module in modules:
         module._active_branch_expert = None
         module._force_active_branch_weight = None
+        module.reset_expert_load_stats_()
         module.router.requires_grad_(True)
         router_count += sum(param.numel() for param in module.router.parameters())
         for expert in module.experts:
@@ -47,6 +48,65 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     return {"expert_outputs": output_count, "routers": router_count,
             "trainable": output_count + router_count, "frozen": total - output_count - router_count,
             "total": total, "routed_blocks": len(modules)}
+
+
+def configure_shared_expert(model, *, outputs_only: bool = False) -> dict[str, int]:
+    """Freeze routed experts, routers and attention; train only the MoE shared_expert (SEAL / Shared Expert Tuning)."""
+    flag = "--tune shared-expert-outputs" if outputs_only else "--tune shared-expert"
+    if model.config.num_experts <= 1:
+        raise ValueError(f"{flag} requires a model with routed experts")
+    modules = [module for module in model.modules() if isinstance(module, FlexOlmoMoEFFN)]
+    if not modules or any(module.num_experts <= 1 for module in modules):
+        raise ValueError("Every feed-forward block must contain routed experts")
+    if any(getattr(module, "shared_expert", None) is None for module in modules):
+        raise ValueError(f"{flag} requires a shared_expert on every MoE block")
+    model.requires_grad_(False)
+    shared_count = 0
+    for module in modules:
+        module._active_branch_expert = None
+        module._force_active_branch_weight = None
+        module.reset_expert_load_stats_()
+        target = module.shared_expert.down_proj if outputs_only else module.shared_expert
+        target.requires_grad_(True)
+        shared_count += sum(param.numel() for param in target.parameters())
+    if model.model.engram is not None:
+        model.model.engram.place_table_on_cpu()
+        model.config.engram_device = "cpu"
+    total = sum(param.numel() for param in model.parameters())
+    return {
+        "shared_expert": shared_count,
+        "outputs_only": int(outputs_only),
+        "trainable": shared_count,
+        "frozen": total - shared_count,
+        "total": total,
+        "routed_blocks": len(modules),
+    }
+
+
+def promote_trainable_to_fp32(model) -> dict[str, torch.dtype]:
+    """Cast requires_grad parameters to FP32 (preventing BF16 RTN update erasure) and return original dtypes."""
+    original: dict[str, torch.dtype] = {}
+    for name, param in clean_state_dict(dict(model.named_parameters())).items():
+        if param.requires_grad:
+            original[name] = param.dtype
+            if param.dtype != torch.float32:
+                param.data = param.data.to(dtype=torch.float32)
+    return original
+
+
+def restore_param_dtypes(model, original_dtypes: dict[str, torch.dtype]) -> None:
+    """Restore parameters previously promoted to FP32 back to their checkpoint dtypes."""
+    if not original_dtypes:
+        return
+    named = clean_state_dict(dict(model.named_parameters()))
+    missing = [name for name in original_dtypes if name not in named]
+    if missing:
+        raise KeyError(f"restore_param_dtypes: parameter(s) not found on model: {missing[:5]}")
+    with torch.no_grad():
+        for name, dtype in original_dtypes.items():
+            param = named[name]
+            if param.dtype != dtype:
+                param.data = param.data.to(dtype=dtype)
 
 
 def _sparse_trainable_buffers(model) -> dict[str, torch.Tensor]:
