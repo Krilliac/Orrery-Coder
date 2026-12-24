@@ -669,3 +669,110 @@ def test_train_lm_end_to_end_resume_train_expert_and_sparse_calibration(tmp_path
         orig_model.model.trunk[0].ffn.router.weight,
         cal_model.model.trunk[0].ffn.router.weight,
     )
+
+
+def test_sparse_lowrank_export_and_verify_with_aux_loss_free_router(tmp_path: Path):
+    """End-to-end posttrain_code --tune sparse-low-rank + --use-aux-loss-free-router + verify_lowrank_updates."""
+    from orrery.grow_model import grow_orrery
+    from orrery.posttrain_code import main as posttrain_main
+    from orrery.sparse_lowrank import verify_lowrank_updates
+    from orrery.tests.test_posttrain_code import fixture_model
+
+    torch.manual_seed(41)
+    dense_dir, _ = fixture_model(tmp_path)
+    base_dir = tmp_path / "base_alf"
+    grow_orrery(
+        dense_dir,
+        base_dir,
+        num_experts=3,
+        num_experts_per_tok=2,
+        enable_engram=False,
+    )
+    alf_model = OrreryForCausalLM.from_pretrained(base_dir, dtype=torch.float32)
+    alf_model.enable_aux_loss_free_router(speed=0.005, router_aux_loss_coef=0.0)
+    alf_model.save_pretrained(base_dir, safe_serialization=True)
+
+    train_jsonl = tmp_path / "train.jsonl"
+    val_jsonl = tmp_path / "val.jsonl"
+    rows = [{"prompt": f"p{i}", "response": f"a{i}"} for i in range(12)]
+    train_jsonl.write_text("\n".join(json.dumps(r) for r in rows[:8]) + "\n", encoding="utf-8")
+    val_jsonl.write_text("\n".join(json.dumps(r) for r in rows[8:]) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out_lowrank_alf"
+    posttrain_main([
+        "--model", str(base_dir),
+        "--train", str(train_jsonl),
+        "--validation", str(val_jsonl),
+        "--out", str(out_dir),
+        "--tune", "sparse-low-rank",
+        "--low-rank-rank", "8",
+        "--steps", "3",
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--max-length", "64",
+        "--eval-every", "3",
+        "--save-every", "3",
+        "--log-every", "3",
+        "--lr", "1e-2",
+        "--warmup", "1",
+        "--device", "cpu",
+        "--attn-backend", "math",
+    ])
+    for role in ("last", "best"):
+        report = verify_lowrank_updates(
+            base_dir,
+            out_dir / role,
+            adapter_state=out_dir / "state.pt",
+        )
+        assert report["passed"], f"verify_lowrank_updates({role}) failed: {report}"
+        assert report["adapter_checkpoint"]["fp32_shapes_and_roles_valid"] is True
+        assert report["adapter_checkpoint"]["run_gradient_coverage_complete"] is True
+        assert report["adapter_checkpoint"]["selected_adapter_fingerprint_matches_export"] is True
+        assert report["adapter_merge_comparison"]["passed"] is True
+        assert report["changed_roles"]["router_bias"]["verified"] >= 1
+
+
+def test_posttrain_code_legacy_resume_compat_without_alf_keys(tmp_path: Path):
+    """Resuming a pre-ALF state.pt whose run_config omits the 3 new ALF keys succeeds cleanly."""
+    from orrery.posttrain_code import main as posttrain_main
+    from orrery.tests.test_posttrain_code import fixture_model
+
+    torch.manual_seed(43)
+    base_dir, _ = fixture_model(tmp_path)
+
+    train_jsonl = tmp_path / "train.jsonl"
+    val_jsonl = tmp_path / "val.jsonl"
+    rows = [{"prompt": f"q{i}", "response": f"r{i}"} for i in range(10)]
+    train_jsonl.write_text("\n".join(json.dumps(r) for r in rows[:6]) + "\n", encoding="utf-8")
+    val_jsonl.write_text("\n".join(json.dumps(r) for r in rows[6:]) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out_legacy_resume"
+    common = [
+        "--model", str(base_dir),
+        "--train", str(train_jsonl),
+        "--validation", str(val_jsonl),
+        "--out", str(out_dir),
+        "--steps", "2",
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--max-length", "64",
+        "--eval-every", "1",
+        "--save-every", "1",
+        "--log-every", "1",
+        "--lr", "1e-3",
+        "--warmup", "1",
+        "--device", "cpu",
+        "--attn-backend", "math",
+    ]
+    posttrain_main([*common, "--stop-after-step", "1"])
+
+    # Strip the 3 new ALF keys from saved state.pt to simulate a pre-87d791e legacy checkpoint
+    state_path = out_dir / "state.pt"
+    saved = torch.load(state_path, map_location="cpu", weights_only=True)
+    for k in ("use_aux_loss_free_router", "router_bias_update_speed", "router_aux_loss_coef"):
+        saved["run_config"].pop(k, None)
+    torch.save(saved, state_path)
+
+    res = posttrain_main([*common, "--resume", str(state_path)])
+    assert res["step"] == 2
+

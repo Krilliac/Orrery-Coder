@@ -875,6 +875,9 @@ def main(argv=None):
         previous_config.setdefault("reinit_control_rows", "none")
         previous_config.setdefault("tool_schema", tool_protocol.BUILTIN_SCHEMA)
         previous_config.setdefault("legacy_chat_format", True)  # states written before the flag used the pre-v1 format
+        previous_config.setdefault("use_aux_loss_free_router", False)
+        previous_config.setdefault("router_bias_update_speed", None)
+        previous_config.setdefault("router_aux_loss_coef", None)
         if source_identity is not None and "base_model_weights" not in previous_config:
             config.pop("base_model_weights")
             source_provenance = {"verification": "legacy_state_source_unverified", "observed_source_files": source_identity}

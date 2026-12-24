@@ -373,7 +373,7 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
     expected, _ = _schema(cfg)
     tr_expected, _ = _schema(tr_cfg)
     changed_by_expert = {i: 0 for i in targets}
-    routers_changed, frozen_equal, failures = 0, 0, []
+    routers_changed, router_biases_changed, frozen_equal, failures = 0, 0, 0, []
     with ExitStack() as stack:
         left, _ = _source_tensors(grown, stack)
         right, _ = _source_tensors(trained, stack)
@@ -395,12 +395,20 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
                     failures.append({"name": name, "error": "non_target_expert_changed"})
                 else:
                     frozen_equal += 1
-            elif name.endswith(".ffn.router.weight") or name.endswith(".ffn.exp_probs_b"):
+            elif name.endswith(".ffn.router.weight"):
                 if router_trained:
                     if res["changed"]:
                         routers_changed += 1
                 elif res["changed"]:
                     failures.append({"name": name, "error": "router_changed_unexpectedly"})
+                else:
+                    frozen_equal += 1
+            elif name.endswith(".ffn.exp_probs_b"):
+                if router_trained:
+                    if res["changed"]:
+                        router_biases_changed += 1
+                elif res["changed"]:
+                    failures.append({"name": name, "error": "router_bias_changed_unexpectedly"})
                 else:
                     frozen_equal += 1
             else:
@@ -417,6 +425,7 @@ def verify_append_updates(grown: Path, trained: Path, *, expert_indices: list[in
         "router_trained": router_trained,
         "changed_tensors_by_expert": changed_by_expert,
         "routers_changed": routers_changed,
+        "router_biases_changed": router_biases_changed,
         "frozen_equal": frozen_equal,
         "failures": failures,
         "passed": not failures and all_targets_moved and routers_ok,

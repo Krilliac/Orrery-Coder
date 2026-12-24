@@ -1023,8 +1023,13 @@ def _load_moe_branch_preserve_inactive_dtype(resume_dir: Path, active_expert_idx
     for shard_name in shards:
         with safe_open(str(resume_dir / shard_name), framework="pt", device="cpu") as f:
             for raw_key in f.keys():
-                if wm is not None and wm.get(raw_key) != shard_name:
-                    continue
+                if wm is not None:
+                    if raw_key not in wm:
+                        raise ValueError(
+                            f"Unmapped tensor key {raw_key!r} in shard {shard_name!r} (absent from weight_map)"
+                        )
+                    if wm[raw_key] != shard_name:
+                        continue
                 if raw_key in params:
                     expected_tensor = params[raw_key]
                     is_param = True
@@ -5574,6 +5579,8 @@ def _main_body(
         from orrery.sparse_adapters import configure_sparse_expert_outputs
 
         sparse_counts = configure_sparse_expert_outputs(model)
+        if model.model.engram is not None:
+            engram_mode = "cpu"
         print(
             f"Sparse expert-output + router calibration mode active: "
             f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}, "
