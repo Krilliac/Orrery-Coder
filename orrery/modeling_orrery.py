@@ -2698,7 +2698,7 @@ class FlexOlmoMoEFFN(nn.Module):
         if self.router_aux_loss_coef > 0.0:
             aux_loss = self.router_aux_loss_coef * self.num_experts * (f_i * p_i).sum()
         else:
-            aux_loss = None
+            aux_loss = probs.new_zeros(())
 
         out = self.shared_expert(x) + routed_3d
         if return_expert_load:

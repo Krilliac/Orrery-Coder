@@ -339,7 +339,7 @@ def test_aux_loss_free_router_bias_semantics_and_gguf_export(tmp_path: Path):
         ffn.exp_probs_b.copy_(torch.tensor([-0.5, -0.4, 2.0], dtype=torch.float32))
     x = torch.randn(1, 4, cfg.hidden_size)
     out, aux = ffn(x)
-    assert aux is None
+    assert aux is not None and float(aux.item()) == 0.0 and not aux.requires_grad
     assert float(ffn._expert_load_tokens.item()) == pytest.approx(4.0)
     assert float((ffn._expert_load_sum / ffn._expert_load_tokens)[2]) == pytest.approx(0.5)
 
