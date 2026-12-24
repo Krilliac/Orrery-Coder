@@ -256,6 +256,9 @@ class RotaryEmbedding(nn.Module):
         device: torch.device | None = None,
         max_pos: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Keep RoPE cos/sin tables in at least FP32 (arXiv:2411.13476) so BF16/FP16 models never
+        # truncate trigonometric tables prior to FP32 rotary multiply-add in `apply_rope`.
+        out_dtype = torch.float32 if dtype in (torch.bfloat16, torch.float16) else dtype
         if position_ids is None:
             if past_len is None or seq_len is None:
                 raise ValueError(
@@ -266,22 +269,26 @@ class RotaryEmbedding(nn.Module):
             length = int(seq_len)
             need = max(1, start + length)
             self._ensure_cache(need, device=dev)
+            if out_dtype == torch.float32:
+                return (
+                    self._cos_cache[start : start + length].unsqueeze(0),
+                    self._sin_cache[start : start + length].unsqueeze(0),
+                )
             if (
-                dtype != torch.float32
-                and not torch.is_grad_enabled()
+                not torch.is_grad_enabled()
                 and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
             ):
-                key = (dtype, dev)
+                key = (out_dtype, dev)
                 tc = self._typed_cache.get(key)
                 if tc is None or tc[2] != self._cached_len:
-                    c_cast = self._cos_cache.to(dtype)
-                    s_cast = self._sin_cache.to(dtype)
+                    c_cast = self._cos_cache.to(out_dtype)
+                    s_cast = self._sin_cache.to(out_dtype)
                     self._typed_cache[key] = (c_cast, s_cast, self._cached_len)
                 else:
                     c_cast, s_cast, _ = tc
                 return c_cast[start : start + length].unsqueeze(0), s_cast[start : start + length].unsqueeze(0)
-            cos = self._cos_cache[start : start + length].to(dtype).unsqueeze(0)
-            sin = self._sin_cache[start : start + length].to(dtype).unsqueeze(0)
+            cos = self._cos_cache[start : start + length].to(out_dtype).unsqueeze(0)
+            sin = self._sin_cache[start : start + length].to(out_dtype).unsqueeze(0)
             return cos, sin
 
         if max_pos is None:
@@ -291,22 +298,31 @@ class RotaryEmbedding(nn.Module):
             inv_freq = self._inv_freq(position_ids.device)
             freqs = position_ids.to(torch.float32).unsqueeze(-1) * inv_freq
             emb = torch.cat([freqs, freqs], dim=-1)
-            return emb.cos().to(dtype), emb.sin().to(dtype)
+            if out_dtype == torch.float32:
+                return emb.cos(), emb.sin()
+            return emb.cos().to(out_dtype), emb.sin().to(out_dtype)
         need = max(1, int(max_pos) + 1)
         self._ensure_cache(need, device=position_ids.device)
-        cos = self._cos_cache[position_ids].to(dtype)
-        sin = self._sin_cache[position_ids].to(dtype)
+        if out_dtype == torch.float32:
+            return self._cos_cache[position_ids], self._sin_cache[position_ids]
+        cos = self._cos_cache[position_ids].to(out_dtype)
+        sin = self._sin_cache[position_ids].to(out_dtype)
         return cos, sin
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply rotary position embeddings with FP32 multiply-add for BF16/FP16 inputs (arXiv:2411.13476)."""
     # x: [B, H, T, D], cos/sin: [B, T, D] -> [B, 1, T, D]
-    cos = cos.unsqueeze(1)
-    sin = sin.unsqueeze(1)
-    half = x.shape[-1] // 2
-    x1, x2 = x[..., :half], x[..., half:]
+    orig_dtype = x.dtype
+    compute_dtype = torch.float32 if orig_dtype in (torch.bfloat16, torch.float16) else orig_dtype
+    xf = x if orig_dtype == compute_dtype else x.to(compute_dtype)
+    c = (cos if cos.dtype == compute_dtype else cos.to(compute_dtype)).unsqueeze(1)
+    s = (sin if sin.dtype == compute_dtype else sin.to(compute_dtype)).unsqueeze(1)
+    half = xf.shape[-1] // 2
+    x1, x2 = xf[..., :half], xf[..., half:]
     rotated = torch.cat((-x2, x1), dim=-1)
-    return x * cos + rotated * sin
+    out = xf * c + rotated * s
+    return out if orig_dtype == compute_dtype else out.to(orig_dtype)
 
 
 class OrreryCache(Cache):
@@ -2317,9 +2333,17 @@ class GroupedQueryAttention(nn.Module):
         if self._rocm_fused_ops:
             rocm_ops = _cached_fused_rocm_ops(optional=True)
             if rocm_ops is not None:
+                # fused_qknorm_rope computes in FP32 internally, but promotes output dtype with cos.dtype;
+                # cast back to match `apply_rope(q_norm(q), ...)` so BF16 models keep q/k/v dtypes aligned.
+                q_target_dtype = torch.promote_types(q.dtype, self.q_norm.weight.dtype)
+                k_target_dtype = torch.promote_types(k.dtype, self.k_norm.weight.dtype)
                 q, k = rocm_ops.fused_qknorm_rope(
                     q, k, self.q_norm.weight, self.k_norm.weight, cos, sin, eps=self.q_norm.eps
                 )
+                if q.dtype != q_target_dtype:
+                    q = q.to(q_target_dtype)
+                if k.dtype != k_target_dtype:
+                    k = k.to(k_target_dtype)
             else:
                 q = apply_rope(self.q_norm(q), cos, sin)
                 k = apply_rope(self.k_norm(k), cos, sin)
@@ -3806,21 +3830,23 @@ class OrreryModel(OrreryPreTrainedModel):
         return dtype
 
     def _rope_tables(self, ctx: OrreryForwardCtx, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        # Keep RoPE cos/sin tables in at least FP32 (arXiv:2411.13476); `apply_rope` casts output back to x.dtype.
+        table_dtype = torch.float32 if dtype in (torch.bfloat16, torch.float16) else dtype
         if ctx.position_ids is None and ctx.doc_positions is not None:
-            return self.rotary_emb(ctx.doc_positions, dtype=dtype, max_pos=ctx.seq_len - 1)
+            return self.rotary_emb(ctx.doc_positions, dtype=table_dtype, max_pos=ctx.seq_len - 1)
         if ctx.position_ids is None:
             if ctx.kv_mask is not None:
                 pos_from_mask = (ctx.kv_mask.long().cumsum(dim=-1) - 1).clamp(min=0)[:, -ctx.seq_len:]
-                return self.rotary_emb(pos_from_mask, dtype=dtype, max_pos=ctx.kv_mask.shape[1] - 1)
+                return self.rotary_emb(pos_from_mask, dtype=table_dtype, max_pos=ctx.kv_mask.shape[1] - 1)
             return self.rotary_emb(
                 position_ids=None,
-                dtype=dtype,
+                dtype=table_dtype,
                 past_len=ctx.past_len,
                 seq_len=ctx.seq_len,
                 device=ctx.device,
             )
         pos = ctx.position_ids.unsqueeze(0) if ctx.position_ids.ndim == 1 else ctx.position_ids
-        return self.rotary_emb(pos, dtype=dtype)
+        return self.rotary_emb(pos, dtype=table_dtype)
 
     def _prebuild_doc_masks(self, attn_ctx: _AttnForwardCtx, device: torch.device) -> None:
         """Build the intra-document masks the GQA layers of this model will read, now, outside every block.
@@ -4057,10 +4083,12 @@ class OrreryModel(OrreryPreTrainedModel):
                 cache.smear_prev = smear_last
 
         if x.dtype != ctx.rope_dtype:
-            # The RoPE tables follow the embedding output dtype; prepare_ctx predicted it, this keeps forward exact if
-            # the prediction ever misses (e.g. an unusual embed_norm weight dtype).
+            # The RoPE tables stay in at least FP32; only rebuild when the effective table dtype changes (e.g. FP64).
+            prev_table_dtype = torch.float32 if ctx.rope_dtype in (torch.bfloat16, torch.float16) else ctx.rope_dtype
+            next_table_dtype = torch.float32 if x.dtype in (torch.bfloat16, torch.float16) else x.dtype
             ctx.rope_dtype = x.dtype
-            ctx.cos, ctx.sin = self._rope_tables(ctx, x.dtype)
+            if next_table_dtype != prev_table_dtype:
+                ctx.cos, ctx.sin = self._rope_tables(ctx, x.dtype)
 
         if self.engram is not None and input_ids is not None:
             x = self.engram(input_ids, x, cache=cache, use_cache=ctx.use_cache, attention_mask=ctx.cur_mask)
