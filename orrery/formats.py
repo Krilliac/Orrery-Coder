@@ -92,9 +92,11 @@ TOOLS_FOOTER = (
 
 # Every line starts with a ``{%-`` / ``{{-`` tag so all layout whitespace is stripped identically by Jinja
 # (transformers, trim_blocks on or off) and llama.cpp's minja. Do not add comments or a BOS reference.
-# Supports Qwen3-style ``enable_thinking`` (default/true leaves generation open for hybrid thinking;
-# ``enable_thinking=false`` prefills an empty closed ``<think>\n\n</think>\n`` block to skip straight to the answer)
-# and optional ``message['reasoning_content']`` in assistant history turns.
+# Supports optional ``message['reasoning_content']`` in assistant history turns (which llama.cpp's differential
+# autoparser uses via ``compare_reasoning_presence`` to auto-detect ``<think>``/``</think>`` and split
+# ``reasoning_content``). Leaves ``add_generation_prompt`` as clean ``<|im_start|>assistant\n`` so models not
+# explicitly SFT'd on empty ``<think>\n\n</think>\n`` prefills stay in-distribution when ``enable_thinking=false``
+# is passed (see ``CHAT_TEMPLATE_JINJA_EMPTY_THINK`` for future checkpoints trained on empty-think prefills).
 CHAT_TEMPLATE_JINJA = (
     r"""
 {%- set first_is_system = messages | length > 0 and messages[0]['role'] == 'system' %}
@@ -163,38 +165,41 @@ CHAT_TEMPLATE_JINJA = (
 {%- endfor %}
 {%- if add_generation_prompt %}
     {{- '<|im_start|>assistant\n' }}
-    {%- if enable_thinking is defined and enable_thinking == false %}
-        {{- '<think>\n\n</think>\n' }}
-    {%- endif %}
 {%- endif %}
 """
 ).strip()
 
-# Earlier v1 checkpoints (before the optional ``enable_thinking`` / ``reasoning_content`` extensions) carry this
+# Opt-in Qwen3-style empty-think prefill variant for checkpoints explicitly SFT'd on empty ``<think>\n\n</think>\n``
+# turns when ``enable_thinking=false`` (e.g., future Option A FlexOlmo MoE SFT).
+CHAT_TEMPLATE_JINJA_EMPTY_THINK = CHAT_TEMPLATE_JINJA.replace(
+    "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n{%- endif %}",
+    "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n"
+    "    {%- if enable_thinking is defined and enable_thinking == false %}\n"
+    "        {{- '<think>\\n\\n</think>\\n' }}\n"
+    "    {%- endif %}\n{%- endif %}",
+)
+
+# Earlier v1 checkpoints (before the optional ``reasoning_content`` / ``enable_thinking`` extensions) carry this
 # exact template; keep recognizing it so GGUF Modelfile emission and posttrain resume stay backwards compatible.
-CHAT_TEMPLATE_JINJA_V1_PLAIN = (
-    CHAT_TEMPLATE_JINJA.replace(
-        "        {%- if message['reasoning_content'] is defined and message['reasoning_content'] %}\n"
-        "            {{- '<think>\\n' + message['reasoning_content'] + '\\n</think>\\n' }}\n"
-        "        {%- endif %}\n",
-        "",
-    ).replace(
-        "    {%- if enable_thinking is defined and enable_thinking == false %}\n"
-        "        {{- '<think>\\n\\n</think>\\n' }}\n"
-        "    {%- endif %}\n",
-        "",
-    )
+CHAT_TEMPLATE_JINJA_V1_PLAIN = CHAT_TEMPLATE_JINJA.replace(
+    "        {%- if message['reasoning_content'] is defined and message['reasoning_content'] %}\n"
+    "            {{- '<think>\\n' + message['reasoning_content'] + '\\n</think>\\n' }}\n"
+    "        {%- endif %}\n",
+    "",
 )
 
 TOOL_DIALOGUES_MARKER = "\n{#- orrery:tool-dialogues #}"
 V1_CHAT_TEMPLATES: tuple[str, ...] = (
     CHAT_TEMPLATE_JINJA,
     CHAT_TEMPLATE_JINJA + TOOL_DIALOGUES_MARKER,
+    CHAT_TEMPLATE_JINJA_EMPTY_THINK,
+    CHAT_TEMPLATE_JINJA_EMPTY_THINK + TOOL_DIALOGUES_MARKER,
     CHAT_TEMPLATE_JINJA_V1_PLAIN,
     CHAT_TEMPLATE_JINJA_V1_PLAIN + TOOL_DIALOGUES_MARKER,
 )
 V1_TOOL_CHAT_TEMPLATES: tuple[str, ...] = (
     CHAT_TEMPLATE_JINJA + TOOL_DIALOGUES_MARKER,
+    CHAT_TEMPLATE_JINJA_EMPTY_THINK + TOOL_DIALOGUES_MARKER,
     CHAT_TEMPLATE_JINJA_V1_PLAIN + TOOL_DIALOGUES_MARKER,
 )
 

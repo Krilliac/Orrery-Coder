@@ -91,18 +91,24 @@ def test_plain_chat_and_generation_prompt(tok):
 def test_enable_thinking_toggle_and_reasoning_content(tok):
     messages = [{"role": "user", "content": "2 + 2?"}]
     base_prompt = "<|im_start|>user\n2 + 2?<|im_end|>\n<|im_start|>assistant\n"
-    # Omitted, None, and True all keep the hybrid generation prompt open for model-chosen thinking.
+    # Default template keeps add_generation_prompt in-distribution regardless of enable_thinking
+    # (prevents untrained empty <think>\n\n</think>\n prefills on checkpoints not SFT'd for them).
     assert render(tok, messages, add_generation_prompt=True) == base_prompt
     assert render(tok, messages, add_generation_prompt=True, enable_thinking=True) == base_prompt
     assert render(tok, messages, add_generation_prompt=True, enable_thinking=None) == base_prompt
-    # False prefills an empty closed <think> block to skip straight to the final answer.
-    assert render(tok, messages, add_generation_prompt=True, enable_thinking=False) == base_prompt + "<think>\n\n</think>\n"
-    # Without add_generation_prompt, enable_thinking=False does not emit a dangling assistant turn.
+    assert render(tok, messages, add_generation_prompt=True, enable_thinking=False) == base_prompt
     assert render(tok, messages, add_generation_prompt=False, enable_thinking=False) == "<|im_start|>user\n2 + 2?<|im_end|>\n"
-    # Works alongside tools system block.
-    with_tools = render(tok, messages, tools=[TOOL], add_generation_prompt=True, enable_thinking=False)
-    assert with_tools.endswith("<|im_start|>assistant\n<think>\n\n</think>\n")
-    assert formats.TOOLS_HEADER in with_tools
+    # Opt-in empty-think variant prefills closed <think>\n\n</think>\n when enable_thinking=False.
+    prev_tpl = tok.chat_template
+    try:
+        tok.chat_template = formats.CHAT_TEMPLATE_JINJA_EMPTY_THINK
+        assert render(tok, messages, add_generation_prompt=True, enable_thinking=False) == base_prompt + "<think>\n\n</think>\n"
+        assert render(tok, messages, add_generation_prompt=False, enable_thinking=False) == "<|im_start|>user\n2 + 2?<|im_end|>\n"
+        with_tools = render(tok, messages, tools=[TOOL], add_generation_prompt=True, enable_thinking=False)
+        assert with_tools.endswith("<|im_start|>assistant\n<think>\n\n</think>\n")
+        assert formats.TOOLS_HEADER in with_tools
+    finally:
+        tok.chat_template = prev_tpl
     # Structured reasoning_content in assistant history turns (plain answer and tool calls).
     history = [
         {"role": "user", "content": "weather?"},
@@ -122,10 +128,12 @@ def test_enable_thinking_toggle_and_reasoning_content(tok):
         "<|im_start|>user\n<tool_response>\nsunny\n</tool_response><|im_end|>\n"
         "<|im_start|>assistant\n<think>\nGot sunny.\n</think>\nIt is sunny.<|im_end|>\n"
     )
-    # V1 template recognition covers both current and pre-toggle templates (+ tool-dialogues variants).
+    # V1 template recognition covers current, empty-think opt-in, and pre-toggle templates (+ tool-dialogues variants).
     assert formats.is_v1_chat_template(formats.CHAT_TEMPLATE_JINJA)
+    assert formats.is_v1_chat_template(formats.CHAT_TEMPLATE_JINJA_EMPTY_THINK)
     assert formats.is_v1_chat_template(formats.CHAT_TEMPLATE_JINJA_V1_PLAIN)
     assert formats.is_v1_tool_chat_template(formats.CHAT_TEMPLATE_JINJA + formats.TOOL_DIALOGUES_MARKER)
+    assert formats.is_v1_tool_chat_template(formats.CHAT_TEMPLATE_JINJA_EMPTY_THINK + formats.TOOL_DIALOGUES_MARKER)
     assert formats.is_v1_tool_chat_template(formats.CHAT_TEMPLATE_JINJA_V1_PLAIN + formats.TOOL_DIALOGUES_MARKER)
     assert not formats.is_v1_chat_template("{{ bos_token }}{{ messages[0]['content'] }}")
     assert not formats.is_v1_tool_chat_template(formats.CHAT_TEMPLATE_JINJA)
@@ -205,7 +213,11 @@ def test_template_renders_identically_without_trim_blocks_and_has_no_bos():
     no_think = env.from_string(formats.CHAT_TEMPLATE_JINJA).render(
         messages=messages, tools=[TOOL], add_generation_prompt=True, enable_thinking=False
     )
-    assert no_think == out + "<think>\n\n</think>\n"
+    assert no_think == out
+    no_think_empty = env.from_string(formats.CHAT_TEMPLATE_JINJA_EMPTY_THINK).render(
+        messages=messages, tools=[TOOL], add_generation_prompt=True, enable_thinking=False
+    )
+    assert no_think_empty == out + "<think>\n\n</think>\n"
     assert "bos_token" not in formats.CHAT_TEMPLATE_JINJA and "\n\n\n" not in out and "\n\n\n" not in no_think
 
 

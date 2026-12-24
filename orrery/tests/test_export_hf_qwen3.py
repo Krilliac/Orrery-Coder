@@ -157,7 +157,7 @@ def test_hf_folder_tokenizer_generation_config_and_template(tmp_path, tok_dir):
         [{"role": "user", "content": "hi"}], add_generation_prompt=True, enable_thinking=False, tokenize=True,
         return_dict=False,
     )
-    assert tok.decode(no_think_ids) == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+    assert tok.decode(no_think_ids) == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
 
     base_out = tmp_path / "hf_base"
     export_orrery_to_hf_qwen3(tmp_path / "orrery", base_out, role="base", dtype="float32")

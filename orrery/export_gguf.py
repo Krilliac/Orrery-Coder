@@ -752,7 +752,7 @@ def gguf_tensor_names(param_name: str, cfg: dict[str, Any], *, loop_cond_folded:
         return ("output.weight",)
     if name == "model.norm.weight":
         return ("output_norm.weight",)
-    if name.startswith("model.loop_cond."):
+    if name.startswith("model.loop_cond.") or name.startswith("mtp_heads."):
         return ()
     layers = _collect_layer_prefixes(cfg)
     for il, (prefix, _) in enumerate(layers):
