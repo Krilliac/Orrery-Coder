@@ -306,11 +306,14 @@ def _collect_record_fields(record: Mapping[str, Any]) -> tuple[list[str], Option
             if isinstance(item, str) and item.strip():
                 urls.append(item.strip())
 
-    # If a caller encoded a github.com URL inside doc_id/id, accept it only when it has an explicit github.com/ prefix.
+    # If a caller encoded a github.com URL inside doc_id/id, accept it only when its host is github.com.
     for key in ("doc_id", "id"):
         val = record.get(key)
-        if isinstance(val, str) and "github.com/" in val.lower():
-            urls.append(val.strip())
+        if isinstance(val, str):
+            s = val.strip()
+            parsed = urlsplit(s if "://" in s else f"https://{s}")
+            if (parsed.hostname or "").lower() in ("github.com", "www.github.com") and parsed.path.strip("/"):
+                urls.append(s)
 
     return urls, repo, qid, site
 

@@ -135,6 +135,32 @@ def gpu_decorator(*, duration: int = ZEROGPU_DURATION_SECONDS) -> Callable[[Call
     return _decorator
 
 
+def _match_allowed_local_path(raw: str) -> str | None:
+    """Validate a candidate local path against ``allowed_local_roots()`` before touching the filesystem."""
+    roots = allowed_local_roots()
+    if not roots:
+        return None
+    norm_cand = os.path.normpath(os.path.abspath(raw))
+    matched_root = False
+    for root in roots:
+        norm_root = os.path.normpath(str(root))
+        root_prefix = norm_root if norm_root.endswith(os.sep) else (norm_root + os.sep)
+        if norm_cand == norm_root or norm_cand.startswith(root_prefix):
+            matched_root = True
+            break
+    if not matched_root:
+        return None
+    real_cand = os.path.normpath(os.path.realpath(norm_cand))
+    for root in roots:
+        norm_root = os.path.normpath(str(root))
+        root_prefix = norm_root if norm_root.endswith(os.sep) else (norm_root + os.sep)
+        if real_cand == norm_root or real_cand.startswith(root_prefix):
+            return real_cand
+    raise PermissionError(
+        "Local model paths are not allowlisted; set ORRERY_ALLOWED_LOCAL_PATHS on the Space."
+    )
+
+
 def resolve_model_source(model_source: str | Path | None) -> tuple[str, bool]:
     """Validate and classify a Hub repo ID or local release directory path."""
     raw = str(model_source or DEFAULT_MODEL_ID).strip()
@@ -144,17 +170,15 @@ def resolve_model_source(model_source: str | Path | None) -> tuple[str, bool]:
             "or a local checkpoint directory path."
         )
 
-    candidate = Path(raw)
-    if candidate.exists():
-        if not candidate.is_dir():
-            raise ValueError(f"Local model path must be a directory: {candidate}")
-        resolved_local = candidate.resolve()
-        if not any(resolved_local == root or root in resolved_local.parents for root in allowed_local_roots()):
-            raise PermissionError(
-                "Local model paths are not allowlisted; set ORRERY_ALLOWED_LOCAL_PATHS on the Space."
-            )
-        return str(resolved_local), True
+    matched_local = _match_allowed_local_path(raw)
+    if matched_local is not None:
+        if not os.path.exists(matched_local):
+            raise FileNotFoundError(f"Local model directory does not exist: {raw}")
+        if not os.path.isdir(matched_local):
+            raise ValueError(f"Local model path must be a directory: {matched_local}")
+        return matched_local, True
 
+    candidate = Path(raw)
     looks_local = (
         candidate.is_absolute()
         or raw.startswith((".", "~"))
@@ -162,15 +186,18 @@ def resolve_model_source(model_source: str | Path | None) -> tuple[str, bool]:
         or raw.count("/") > 1
     )
     if looks_local:
-        raise FileNotFoundError(f"Local model directory does not exist: {raw}")
+        raise PermissionError(
+            "Local model paths are not allowlisted; set ORRERY_ALLOWED_LOCAL_PATHS on the Space."
+        )
 
     if "/" not in raw or any(ch.isspace() for ch in raw):
         raise ValueError(f"Invalid Hugging Face repo_id {raw!r}; expected 'owner/model-name' or local path.")
-    if raw not in allowed_repo_ids():
+    matched_repo = next((r for r in allowed_repo_ids() if r == raw), None)
+    if matched_repo is None:
         raise PermissionError(
             f"Hub repo {raw!r} is not allowlisted; set ORRERY_MODEL_ID or ORRERY_ALLOWED_REPO_IDS on the Space."
         )
-    return raw, False
+    return matched_repo, False
 
 
 def load_model_and_tokenizer(

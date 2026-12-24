@@ -1620,13 +1620,17 @@ def snapshot_overlay(run_dir: Path, snap_id: str, *, baseline_dir: Path | None,
     entry = next((e for e in entries if e.get("id") == snap_id), None)
     if entry is None:
         return None
+    matched_id = str(entry.get("id") or "")
     sidecar: dict[str, Any] | None = None
-    spath = ov_dir / f"{snap_id}.json"
-    if spath.is_file():
-        try:
-            sidecar = json.loads(spath.read_text(encoding="utf-8"))
-        except ValueError:
-            sidecar = None
+    if matched_id and _SAFE_ID_RE.fullmatch(matched_id) and ".." not in matched_id:
+        ov_root = os.path.normpath(str(ov_dir.resolve()))
+        ov_prefix = ov_root if ov_root.endswith(os.sep) else (ov_root + os.sep)
+        spath_str = os.path.normpath(os.path.join(ov_root, f"{matched_id}.json"))
+        if spath_str.startswith(ov_prefix) and os.path.isfile(spath_str):
+            try:
+                sidecar = json.loads(Path(spath_str).read_text(encoding="utf-8"))
+            except ValueError:
+                sidecar = None
     none_yet = "no overlay has been extracted for this snapshot (its checkpoint was not on disk, or overlays.py has not run)"
     out: dict[str, Any] = {
         "schema": OVERLAY_SCHEMA,
@@ -1716,11 +1720,14 @@ def handle_get(path: str, *, run_dir: Path, tok_dir: Path | None = None, baselin
     if rest.startswith("opt/"):
         name = rest[len("opt/"):]
         sid = name[: -len(OPT_BIN_SUFFIX)] if name.endswith(OPT_BIN_SUFFIX) else ""
-        root = nm_dirs(run_dir, snapshot_dir, overlay_dir)[1].resolve()
-        fp = (root / f"{sid}{OPT_BIN_SUFFIX}").resolve()
-        if not sid or not _SAFE_ID_RE.fullmatch(sid) or ".." in sid or not fp.is_file() or not fp.is_relative_to(root):
+        if not sid or not _SAFE_ID_RE.fullmatch(sid) or ".." in sid:
             return _json({"error": "no optimizer field for this snapshot"}, 404)
-        return 200, "application/octet-stream", fp.read_bytes()
+        root_str = os.path.normpath(str(nm_dirs(run_dir, snapshot_dir, overlay_dir)[1].resolve()))
+        root_prefix = root_str if root_str.endswith(os.sep) else (root_str + os.sep)
+        fp_str = os.path.normpath(os.path.join(root_str, f"{sid}{OPT_BIN_SUFFIX}"))
+        if not fp_str.startswith(root_prefix) or not os.path.isfile(fp_str):
+            return _json({"error": "no optimizer field for this snapshot"}, 404)
+        return 200, "application/octet-stream", Path(fp_str).read_bytes()
     return _json({"error": f"unknown overlay route {path}"}, 404)
 
 

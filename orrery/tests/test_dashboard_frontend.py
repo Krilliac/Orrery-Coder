@@ -31,7 +31,7 @@ _ID_CALL = re.compile(
 # "#id" at the start of a querySelector / querySelectorAll selector.
 _ID_SELECTOR = re.compile(r"""querySelector(?:All)?\(\s*["'`]#([A-Za-z][\w-]*)""")
 # Arrays of ids that are passed to $(id) in a loop.
-_ID_ARRAY = re.compile(r"""\[((?:\s*"[A-Za-z][\w-]*"\s*,?)+)\]\.forEach\(\(id\)""")
+_ID_ARRAY = re.compile(r"""\[(\s*"[A-Za-z][\w-]*"(?:\s*,\s*"[A-Za-z][\w-]*")*\s*,?\s*)\]\.forEach\(\(id\)""")
 
 
 def _read(path: Path) -> str:

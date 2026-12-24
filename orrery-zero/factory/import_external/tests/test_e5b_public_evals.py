@@ -8,6 +8,7 @@ import os
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 
@@ -749,7 +750,7 @@ def test_shipped_archive_specs_are_official_pinned_and_registered():
         if name != "apps":
             assert spec["revision"] in spec["url"]
         assert spec["repo_url"].startswith("https://github.com/")
-    assert X.SPECS["apps"]["archive_sha256"] and "people.eecs.berkeley.edu" in X.SPECS["apps"]["url"]
+    assert X.SPECS["apps"]["archive_sha256"] and urlparse(X.SPECS["apps"]["url"]).hostname == "people.eecs.berkeley.edu"
     assert X.SPECS["apps"]["dir_regex"].startswith("^APPS/test/")  # test split only
     assert X.SPECS["shio"]["repo"] == "jragsdale1/ShIO-bash-26.1" and "eval" in X.SPECS["shio"]["files"][0]
     assert not X.SKIPPED
