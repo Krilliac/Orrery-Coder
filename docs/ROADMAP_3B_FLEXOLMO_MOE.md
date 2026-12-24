@@ -138,5 +138,25 @@ python -m orrery.export_gguf --ckpt moe_6x1_final --out moe_6x1_f16.gguf --outty
   - *Skip for Orrery 1B & text/code-only `3x1 → 16x1` MoE:* On pure text (`340M` / `3k`-step ablation), LeT's `K=32,000` directional-mixture NLL trails standard CE slightly (`3.41` vs `3.38` nats), breaks tied `embed_tokens`/`lm_head`, and embedding-table readout drifts `+0.07 → +0.12` nats behind mixture prototypes.
   - *Retain for future v2 experiments:* (1) If adding any continuous/latent next-embedding auxiliary head, do **not** use MSE or cosine regression (plateaus at `5.73–6.92` nats vs `3.41` mixture likelihood by averaging valid futures); predict a **directional mixture** instead. (2) For a from-scratch multimodal Orrery v2 (e.g., code + rendered UI/game screenshots), LeT aligns image hidden states straight into word space (`64%` vs `0.8%` Transfusion) with one loss — and its control warns that auxiliary text-denoising blocks hurt LM CE more (`+0.38..+0.62` nats) than adding images (`+0.22..+0.27` nats).
 
+### Applicable Representation, Interpretability & Geometry Spaces (Post-1B Toolbox)
+- **J-Space — Global Workspace / Jacobian Lens (`arXiv:2607.15495`, Anthropic July 2026):**
+  - Low-dimensional verbalizable workspace (`<10%` of activation variance, `~25` active concepts) in middle-to-late layers, isolated via the averaged Jacobian $\mathbb{E}[\partial h_{\text{final}} / \partial h_\ell]$.
+  - *Orrery use:* (1) Live **J-Lens overlay in Neural Cathedral** (`neural_map/`) across `0.50B → 19.63B → Stage 3D` (testing whether the `L12–L14` ring/bottleneck band is Orrery's global workspace); (2) J-space-guided quant protection alongside ResFormer `attn_v` / `RTAQ`; (3) targeting FlexOlmo MoE capacity and future middle-loop passes onto the workspace band; (4) pairing J-space concept competition with `SAND` adaptive `<think>` and Stage 3F silent bug/prompt-injection probing. (Diagnostic/targeting tool only — do not bolt full Jacobian losses onto pretraining.)
+- **SAE / Cross-Layer Transcoder (CLT) Feature Space (Monosemantic Dictionary Space):**
+  - Overcomplete sparse dictionary disentangling polysemantic neurons into labeled coding concepts (bounds checks, mutable defaults, Hermes tool calls, refusal triggers); fast to train at `d=2048` on `L12–L14` on a single 16 GB GPU.
+  - *Orrery use:* Semantic concept labels in **Neural Cathedral**, auditing real specialization vs. duplication across `3x1 → 16x1` FlexOlmo experts, and diagnostic steering on Stage 3F edge cases.
+- **Weight / Task-Vector & Null-Space Projection (`Task Arithmetic` / `TIES` / `DARE` / `AlphaEdit`):**
+  - Treats fine-tunes, repairs, and specialist experts as deltas $\Delta W = W_{\text{ft}} - W_{\text{base}}$; null-space projection (`AlphaEdit`) restricts surgical fixes to directions orthogonal to preserved base activations ($K_0$) to prevent catastrophic forgetting.
+  - *Orrery use:* Checkpoint souping (`Stage 3A + 3B`, `WSM`), zero-forgetting post-Stage 3F surgical patches, and conflict-free expert merging/pruning across `3x1 → 16x1`.
+- **Orthogonal / Hadamard Rotation Space (`QuaRot` / `SpinQuant` / `HadaSmooth` `arXiv:2612.31016`):**
+  - Output-preserving orthogonal rotation $(x Q)(Q^\top W) = xW$ spreading outlier channels (`attn_norm max=6.002`, `embed_tokens max=14.805`) uniformly across coordinates prior to 4-bit quantization.
+  - *Orrery use:* Higher-fidelity `Q4_K_M`/`FP4` quants on 6 GB laptops and compact `9x1 → 16x1` MoE expert packing.
+- **Tensor-Network / Low-Rank Factor Space (MPO / Tensor-Train / SVD Core Space):**
+  - Quantum-many-body-derived factorization of large weight matrices into chained low-rank tensor cores.
+  - *Orrery use:* Compressing the tied `67M` embedding/head table or dormant `9x1 → 16x1` MoE experts to reduce RAM footprint and speed up CPU-offloaded expert swaps (`--n-cpu-moe`).
+- **Continuous Latent Reasoning Space (`COCONUT` / `Recurloop` / `GLM-5.4`):**
+  - Multi-pass hidden-state reasoning directly inside the residual stream (superposing candidate branches before emitting discrete `<think>` tokens), naturally concentrated on the **J-space layer band** in `62M` ladder → v2 ablations.
+- **Explicitly Skipped:** Hyperbolic / Lorentzian / Poincaré spaces (breaks FlashAttention/cuDNN/`qwen3` GGUF parity) and full complex-valued / Krein weight spaces (doubles Tensor Core arithmetic vs. real BF16/FP8; RoPE already captures complex phase geometry).
+
 
 *(Cloud-only alternative for future reference: **Option B — Dense 1B → Dense 3.0B** via `orrery/grow_dense_core.py`, which now supports `attn_value_residual=True` / `mixer.value_lam` widening and identity-depth insertion; `15B` 4K + `1.5B` 8K + Stage 3 on 96 GB cloud hardware. Multi-GPU FSDP2/ZeRO-3 remains intentionally unimplemented until tested on a multi-GPU cluster; `16x1` `12.04B` BF16 fits on a single `80–96 GB` GPU with existing single-GPU/DDP paths.)*
