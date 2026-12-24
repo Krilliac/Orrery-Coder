@@ -73,7 +73,7 @@ def is_legacy_tokenizer(tokenizer) -> bool:
 
 
 def is_tool_tokenizer(tokenizer) -> bool:
-    return tokenizer.chat_template in (TOOL_CHAT_TEMPLATE, LEGACY_TOOL_CHAT_TEMPLATE)
+    return formats.is_v1_tool_chat_template(tokenizer.chat_template) or tokenizer.chat_template == LEGACY_TOOL_CHAT_TEMPLATE
 
 
 def configure_chat_tokenizer(tokenizer, tool_mode=None, legacy=None):

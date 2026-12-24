@@ -81,7 +81,7 @@ Before launching any stage (locally or on cloud GPUs), run the automated auditor
 
 ## 5. Stage 3E (Export & Quants) -> Stage 3F (Pentest) -> Stage 3G (Release Bundle)
 
-- **Tokenizer Swap:** Package HF release with `tok32k_ml_v2r2_release` (`post_processor=None`, `add_bos_token=False`, `special=false` on IDs `16–21`, `chat_template.jinja`, `generation_config.json` with `eos_token_id: [5, 2]`).
+- **Tokenizer Swap:** Package HF release with `tok32k_ml_v2r2_release` (`post_processor=None`, `add_bos_token=False`, `special=false` on IDs `16–21`, `generation_config.json` with `eos_token_id: [5, 2]`) and stamp the current `orrery.formats.CHAT_TEMPLATE_JINJA` (with Qwen3-style `enable_thinking=True/False` toggle and `reasoning_content` support) into the staged release `chat_template.jinja` and `tokenizer_config.json` (never mutating the source `tok32k_ml_v2r2_release` directory).
 - **GGUF Export & ResFormer Protection (`orrery/export_gguf.py`):**
   - Calibrate `llama-imatrix` using augmented 8K calibration (`orrery_imatrix_calib_v2_8k.txt`, covering multi-file `<|file_sep|>`, multi-turn Hermes `<tool_call>`/`<tool_response>`, closed `<think>`, FIM, and Pass 3 investigative repair).
   - Export F16 and quantize `Q8_0`, `Q6_K`, and `Q4_K_M` with automatic ResFormer `--tensor-type` protection (`blk.0.attn_v.weight=f16` + high-$|\lambda_\ell|$ upper `attn_v=q8_0`) and gate via `quant_release_gate.py`.

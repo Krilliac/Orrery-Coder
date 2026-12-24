@@ -266,7 +266,9 @@ ALLOWED_FILTERS = {"length", "tojson"}
 ALLOWED_TESTS = {"string", "defined"}
 ALLOWED_CALLS = {"raise_exception"}
 ALLOWED_OPS = {"eq", "ne", "lt", "gt"}
-ALLOWED_GLOBAL_NAMES = {"messages", "tools", "add_generation_prompt", "raise_exception", "loop", "system_content"}  # system_content: template-local {% set %} that find_undeclared_variables reports
+ALLOWED_GLOBAL_NAMES = {
+    "messages", "tools", "add_generation_prompt", "enable_thinking", "raise_exception", "loop", "system_content",
+}  # system_content: template-local {% set %} that find_undeclared_variables reports
 
 
 def _walk(template: str):
@@ -307,10 +309,13 @@ def _hf_env(trim: bool, lstrip: bool) -> jinja2.Environment:
 
 CONVERSATIONS = [
     dict(messages=[{"role": "user", "content": "hi"}], add_generation_prompt=True),
+    dict(messages=[{"role": "user", "content": "hi"}], add_generation_prompt=True, enable_thinking=True),
+    dict(messages=[{"role": "user", "content": "hi"}], add_generation_prompt=True, enable_thinking=False),
     dict(messages=[{"role": "system", "content": "S"}, {"role": "user", "content": "u"},
-                   {"role": "assistant", "content": "a"}, {"role": "user", "content": "v"}], add_generation_prompt=True),
+                   {"role": "assistant", "reasoning_content": "plan", "content": "a"}, {"role": "user", "content": "v"}],
+         add_generation_prompt=True),
     dict(messages=[{"role": "user", "content": "go"},
-                   {"role": "assistant", "content": "", "tool_calls": [
+                   {"role": "assistant", "reasoning_content": "read first", "content": "", "tool_calls": [
                        {"function": {"name": "read", "arguments": {"path": "a<b.py"}}},
                        {"function": {"name": "tests", "arguments": {}}}]},
                    {"role": "tool", "content": "{\"ok\": true}"}, {"role": "tool", "content": "{\"ok\": false}"},

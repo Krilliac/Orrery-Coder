@@ -45,8 +45,11 @@ tool-call parsing keep them in the output text. Everything else is `CONTROL`.
 
 Roles are plain text (`system`, `user`, `assistant`); generation prompt `<|im_start|>assistant\n`. A turn ends with
 `<|im_end|>` (id 5), which is the stop token of a chat model; base-model documents are separated by `<eos>` (id 2).
-No BOS is written (Qwen convention) and there is no default system prompt. `<think>...</think>` before the answer
-is passed through unchanged.
+No BOS is written (Qwen convention) and there is no default system prompt.
+
+Thinking (`<think>...</think>`):
+- Inline `<think>...</think>` inside `message["content"]` passes through unchanged; structured `message["reasoning_content"]` in assistant history turns is rendered as `<think>\n{reasoning_content}\n</think>\n` before content or `<tool_call>` blocks.
+- Qwen3-style `enable_thinking` toggle on `add_generation_prompt=True`: omitted or `enable_thinking=True` leaves generation open at `<|im_start|>assistant\n` (hybrid thinking — the model emits `<think>\n...\n</think>\n` when helpful and answers directly otherwise); `enable_thinking=False` prefills `<think>\n\n</think>\n` so fast IDE / direct chat completions skip reasoning. Works natively in `transformers`, `llama-server --jinja` (`chat_template_kwargs` / `--reasoning-budget 0`), `sonder-infer`, vLLM, and LM Studio.
 
 ## 3. Tools (Hermes / Qwen2.5)
 
