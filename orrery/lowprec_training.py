@@ -913,17 +913,20 @@ class _OcpFP8LinearFn(torch.autograd.Function):
             y_2d = y_2d + bias.to(y_2d.dtype)
         y = y_2d.reshape(*orig_shape[:-1], n_out)
 
+        save_xq = bool(ctx.needs_input_grad[1])
+        xq_save = xq if save_xq else None
+        sx_save = sx if save_xq else None
         if rowwise:
-            ctx.save_for_backward(x, weight)
+            ctx.save_for_backward(x if save_xq else None, weight)
             ctx.cached_w_kind = "none"
         elif cached_wtq is not None:
-            ctx.save_for_backward(xq, sx, cached_wtq, sw)
+            ctx.save_for_backward(xq_save, sx_save, cached_wtq, sw)
             ctx.cached_w_kind = "wtq"
         elif cached_wq is not None:
-            ctx.save_for_backward(xq, sx, cached_wq, sw)
+            ctx.save_for_backward(xq_save, sx_save, cached_wq, sw)
             ctx.cached_w_kind = "wq"
         else:
-            ctx.save_for_backward(xq, sx, weight, sw)
+            ctx.save_for_backward(xq_save, sx_save, weight, sw)
             ctx.cached_w_kind = "none"
         ctx.x_shape = orig_shape
         ctx.x_dtype = x.dtype
@@ -941,7 +944,6 @@ class _OcpFP8LinearFn(torch.autograd.Function):
 
         if rowwise:
             x, weight = ctx.saved_tensors
-            x_2d = x.reshape(-1, x.shape[-1]).contiguous()
             dx = None
             if ctx.needs_input_grad[0]:
                 w_t = weight.t().contiguous()
@@ -951,6 +953,8 @@ class _OcpFP8LinearFn(torch.autograd.Function):
                 dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
             dw = None
             if ctx.needs_input_grad[1]:
+                assert x is not None
+                x_2d = x.reshape(-1, x.shape[-1]).contiguous()
                 dy_t = dy_2d.t().contiguous()
                 x_t = x_2d.t().contiguous()
                 dytq, s_dyt = _quantize_fp8_rowwise(dy_t, OCP_FP8_BWD_DTYPE, OCP_E5M2_MAX)
@@ -959,11 +963,17 @@ class _OcpFP8LinearFn(torch.autograd.Function):
                 dw = dw_raw.to(ctx.weight_dtype)
         elif ctx.use_hip and dy_2d.dtype in (torch.bfloat16, torch.float32):
             xq, sx, w_or_cached, sw = ctx.saved_tensors
+            need_dx = bool(ctx.needs_input_grad[0])
+            need_dw = bool(ctx.needs_input_grad[1])
             dyq = dytq = s_dy = None
-            if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            if need_dx and need_dw:
                 dyq, dytq, s_dy = torch.ops.orrery.rocm_fp8_quantize_e5m2_dual(dy_2d)
+            elif need_dx:
+                dyq, s_dy = torch.ops.orrery.rocm_fp8_quantize_e5m2(dy_2d)
+            elif need_dw:
+                _, dytq, s_dy = torch.ops.orrery.rocm_fp8_quantize_e5m2_dual(dy_2d)
             dx = None
-            if ctx.needs_input_grad[0]:
+            if need_dx:
                 assert dyq is not None and s_dy is not None
                 if ctx.cached_w_kind == "wtq":
                     wtq = w_or_cached
@@ -976,8 +986,8 @@ class _OcpFP8LinearFn(torch.autograd.Function):
                 dx_2d = _call_scaled_mm(dyq, wtq.t(), scale_a=s_dy, scale_b=sw, out_dtype=torch.bfloat16)
                 dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
             dw = None
-            if ctx.needs_input_grad[1]:
-                assert dytq is not None and s_dy is not None
+            if need_dw:
+                assert dytq is not None and s_dy is not None and xq is not None and sx is not None
                 xtq = torch.ops.orrery.rocm_fp8_transpose_u8(xq)
                 dw_raw = _call_scaled_mm(dytq, xtq.t(), scale_a=s_dy, scale_b=sx, out_dtype=torch.bfloat16)
                 dw = dw_raw.to(ctx.weight_dtype)
@@ -1000,7 +1010,7 @@ class _OcpFP8LinearFn(torch.autograd.Function):
                 dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
             dw = None
             if ctx.needs_input_grad[1]:
-                assert s_dy is not None
+                assert s_dy is not None and xq is not None and sx is not None
                 if os.environ.get("ORRERY_DISABLE_FP8_UINT8_TRANSPOSE") == "1" or dyq is None:
                     dytq = (
                         dy_2d.t().contiguous().float() * (1.0 / s_dy)
@@ -1090,7 +1100,17 @@ class _OcpFP8FusedSwiGLUFFNFn(torch.autograd.Function):
         else:
             down_saved, down_kind = down_weight, "none"
 
-        ctx.save_for_backward(xq_in, sx_in, gate_up, s_act, gu_saved, gu_sw_use, down_saved, down_sw_use)
+        save_xq_in = bool(ctx.needs_input_grad[1])
+        ctx.save_for_backward(
+            xq_in if save_xq_in else None,
+            sx_in if save_xq_in else None,
+            gate_up,
+            s_act,
+            gu_saved,
+            gu_sw_use,
+            down_saved,
+            down_sw_use,
+        )
         ctx.gu_kind = gu_kind
         ctx.down_kind = down_kind
         ctx.x_shape = orig_shape
@@ -1103,16 +1123,21 @@ class _OcpFP8FusedSwiGLUFFNFn(torch.autograd.Function):
     def backward(ctx: Any, grad_output: torch.Tensor):
         xq_in, sx_in, gate_up, s_act, gu_saved, gu_sw, down_saved, down_sw = ctx.saved_tensors
         dy_2d = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
-        need_x = ctx.needs_input_grad[0]
-        need_gu = ctx.needs_input_grad[1]
-        need_down = ctx.needs_input_grad[2]
+        need_x = bool(ctx.needs_input_grad[0])
+        need_gu = bool(ctx.needs_input_grad[1])
+        need_down = bool(ctx.needs_input_grad[2])
 
-        dyq, dytq, s_dy = torch.ops.orrery.rocm_fp8_quantize_e5m2_dual(dy_2d)
+        dyq = dytq = s_dy = None
+        if (need_x or need_gu) and not need_down:
+            dyq, s_dy = torch.ops.orrery.rocm_fp8_quantize_e5m2(dy_2d)
+        elif need_x or need_gu or need_down:
+            dyq, dytq, s_dy = torch.ops.orrery.rocm_fp8_quantize_e5m2_dual(dy_2d)
 
         dx = None
         dw_gu = None
         dw_down = None
         if need_x or need_gu:
+            assert dyq is not None and s_dy is not None
             if ctx.down_kind == "wtq":
                 down_wtq = down_saved
             elif ctx.down_kind == "wq":
@@ -1123,13 +1148,17 @@ class _OcpFP8FusedSwiGLUFFNFn(torch.autograd.Function):
                 )
             d_swiglu = _call_scaled_mm(dyq, down_wtq.t(), scale_a=s_dy, scale_b=down_sw, out_dtype=torch.bfloat16)
             if need_down:
+                assert dytq is not None
                 act_tq, dgu_q, dgu_tq, s_dgu = torch.ops.orrery.rocm_swiglu_bwd_xtq_and_e5m2_dual(
                     d_swiglu, gate_up, s_act
                 )
                 dw_down_raw = _call_scaled_mm(dytq, act_tq.t(), scale_a=s_dy, scale_b=s_act, out_dtype=torch.bfloat16)
                 dw_down = dw_down_raw.to(ctx.down_w_dtype)
-            else:
+            elif need_gu:
                 dgu_q, dgu_tq, s_dgu = torch.ops.orrery.rocm_swiglu_bwd_fp8_e5m2_dual(d_swiglu, gate_up)
+            else:
+                dgu_q, s_dgu = torch.ops.orrery.rocm_swiglu_bwd_fp8_e5m2(d_swiglu, gate_up)
+                dgu_tq = None
 
             if need_x:
                 if ctx.gu_kind == "wtq":
@@ -1143,10 +1172,12 @@ class _OcpFP8FusedSwiGLUFFNFn(torch.autograd.Function):
                 dx_2d = _call_scaled_mm(dgu_q, gu_wtq.t(), scale_a=s_dgu, scale_b=gu_sw, out_dtype=torch.bfloat16)
                 dx = dx_2d.to(ctx.x_dtype).reshape(ctx.x_shape)
             if need_gu:
+                assert dgu_tq is not None and xq_in is not None and sx_in is not None
                 xq_in_t = torch.ops.orrery.rocm_fp8_transpose_u8(xq_in)
                 dw_gu_raw = _call_scaled_mm(dgu_tq, xq_in_t.t(), scale_a=s_dgu, scale_b=sx_in, out_dtype=torch.bfloat16)
                 dw_gu = dw_gu_raw.to(ctx.gu_w_dtype)
         elif need_down:
+            assert dytq is not None and s_dy is not None
             act_tq = torch.ops.orrery.rocm_swiglu_fwd_fp8_e4m3_t(gate_up, s_act)
             dw_down_raw = _call_scaled_mm(dytq, act_tq.t(), scale_a=s_dy, scale_b=s_act, out_dtype=torch.bfloat16)
             dw_down = dw_down_raw.to(ctx.down_w_dtype)
