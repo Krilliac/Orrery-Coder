@@ -2,18 +2,18 @@
 from __future__ import annotations
 
 import argparse
-from array import array
 import contextlib
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import random
 import secrets
 import shutil
 import sys
 import time
+from array import array
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -22,13 +22,39 @@ from transformers import PreTrainedTokenizerFast
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from orrery import formats, tool_protocol
-from orrery.checkpointing import capture_rng_state, extract_clean_model_state_dict, find_non_finite_tensors, load_state_file, restore_rng_state
-from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend, unwrap_compiled_model
-from orrery.release_hygiene import audit_release_json, copy_remote_code, scrub_release_files
-from orrery.sparse_adapters import (base_model_identity, configure_shared_expert, configure_sparse_expert_outputs,
-                                   load_sparse_parameter_state, promote_trainable_to_fp32, restore_param_dtypes,
-                                   sparse_gradient_names, sparse_parameter_state, sparse_parameters_finite)
-from orrery.sparse_lowrank import configure_sparse_lowrank, export_sparse_lowrank, lowrank_base_identity
+from orrery.checkpointing import (
+    capture_rng_state,
+    extract_clean_model_state_dict,
+    find_non_finite_tensors,
+    load_state_file,
+    restore_rng_state,
+)
+from orrery.modeling_orrery import (
+    OrreryForCausalLM,
+    set_attention_backend,
+    unwrap_compiled_model,
+)
+from orrery.release_hygiene import (
+    audit_release_json,
+    copy_remote_code,
+    scrub_release_files,
+)
+from orrery.sparse_adapters import (
+    base_model_identity,
+    configure_shared_expert,
+    configure_sparse_expert_outputs,
+    load_sparse_parameter_state,
+    promote_trainable_to_fp32,
+    restore_param_dtypes,
+    sparse_gradient_names,
+    sparse_parameter_state,
+    sparse_parameters_finite,
+)
+from orrery.sparse_lowrank import (
+    configure_sparse_lowrank,
+    export_sparse_lowrank,
+    lowrank_base_identity,
+)
 
 # Orrery runtime format v1 (see orrery/formats.py): Qwen-style ChatML with text role names, Hermes tool calls.
 # ``TOOL_CHAT_TEMPLATE`` renders exactly like ``CHAT_TEMPLATE``; its trailing Jinja comment only records that the
@@ -290,7 +316,7 @@ def encode_dialogue(tokenizer, messages, response: str, supervised, max_length: 
     tool_protocol.parse_action(response)
     if not legacy and _assistant_text_forbidden(tokenizer, tool_mode, response, allow_agent_markers=allow_agent_markers):
         raise ValueError("Response contains a reserved control token")
-    indices = sorted(set(int(i) for i in supervised) | {len(messages)})
+    indices = sorted({int(i) for i in supervised} | {len(messages)})
     for index in indices[:-1]:
         if not 0 < index < len(messages) or messages[index]["role"] != "assistant":
             raise ValueError("Supervised index does not name an assistant turn")
@@ -476,6 +502,55 @@ def _autocast(device):
     return torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()
 
 
+def run_sft_microbatches(
+    model,
+    microbatches,
+    pad_id: int,
+    device: torch.device,
+    *,
+    causal_right_padding: bool = False,
+    padding_multiple: int = 8,
+) -> tuple[torch.Tensor, int, int]:
+    """Run forward+backward across length-grouped sub-batches with exact token-weighted CE and MoE aux scaling.
+
+    Returns ``(loss_total_detached_fp32, step_input_tokens, step_supervised_tokens)``.
+    """
+    raw_model = unwrap_compiled_model(model)
+    use_router_aux_loss = (
+        raw_model.model.router_requires_grad()
+        and float(getattr(raw_model.config, "router_aux_loss_coef", 0.0)) > 0.0
+    )
+    step_input_tokens = sum(len(row["input_ids"]) for rows in microbatches for row in rows)
+    supervised = sum(row["target_tokens"] for rows in microbatches for row in rows)
+    loss_total = torch.zeros((), device=device)
+    for selected in microbatches:
+        chunk_input_tokens = sum(len(row["input_ids"]) for row in selected)
+        chunk_supervised = sum(row["target_tokens"] for row in selected)
+        batch = collate_examples(selected, pad_id, device, causal_right_padding, padding_multiple)
+        with _autocast(device):
+            out = model(**batch, use_cache=False, return_pure_ce=not use_router_aux_loss)
+            if (
+                use_router_aux_loss
+                and getattr(out, "aux_loss", None) is not None
+                and getattr(out, "ce_loss", None) is not None
+            ):
+                if len(microbatches) == 1 and chunk_supervised > 0:
+                    weighted = out.loss
+                else:
+                    ce_weight = chunk_supervised / max(1, supervised)
+                    aux_weight = chunk_input_tokens / max(1, step_input_tokens)
+                    ce_term = out.ce_loss * ce_weight
+                    if getattr(out, "z_loss", None) is not None:
+                        z_coef = float(getattr(raw_model, "z_loss_coef", 0.0))
+                        ce_term = ce_term + (z_coef * out.z_loss) * ce_weight
+                    weighted = ce_term + out.aux_loss * aux_weight
+            else:
+                weighted = out.loss * (chunk_supervised / max(1, supervised))
+        weighted.backward()
+        loss_total.add_(weighted.detach().float())
+    return loss_total, step_input_tokens, supervised
+
+
 @torch.no_grad()
 def evaluate(model, rows, batch_size, tokenizer, device, causal_right_padding=False):
     was_training = model.training
@@ -645,6 +720,13 @@ def export_model(model, tokenizer, directory: Path, metadata: dict):
                 "Preference metrics and source fingerprints are recorded in posttraining.json. "
                 "Downstream coding success is evaluated separately.\n"
             )
+        elif metadata.get("method") == "SimPO":
+            card = (
+                "# Orrery coding preference checkpoint\n\n"
+                "Reference-free SimPO with length-normalized assistant response log probabilities. "
+                "Preference metrics and source fingerprints are recorded in posttraining.json. "
+                "Downstream coding success is evaluated separately.\n"
+            )
         (pending / "README.md").write_text(card, encoding="utf8")
         receipt = {"identity": identity, "files": {
             path.name: file_sha256(path) for path in pending.iterdir() if path.is_file()
@@ -701,7 +783,7 @@ def build_parser():
                         "(no chat template: Orrery runtime format v1, ChatML + Hermes tools); --no-legacy-chat-format converts explicitly")
     p.add_argument("--causal-right-padding", action="store_true",
                    help="Use implicit causal attention for dense GQA with masked right-padding targets")
-    p.add_argument("--compute-microbatch", type=int, help="Group the same logical dense update into length-sorted chunks of this size")
+    p.add_argument("--compute-microbatch", type=int, help="Group the same logical update into length-sorted chunks of this size")
     p.add_argument("--padding-multiple", type=int, default=8, help="Round physical training widths to this multiple")
     p.add_argument("--allow-agent-markers", action="store_true",
                    help="Allow Orrery agent/coding content markers (<think>, <tool_call>, <tool_response>, <|file_sep|>, FIM) in SFT examples while banning turn-forging/reserved tokens (note: --tool-dialogues still validates assistant actions with tool_protocol.parse_action; chat-mode SFT accepts <think>...</think> + <tool_call>).")
@@ -743,10 +825,6 @@ def main(argv=None):
         raise ValueError("--padding-multiple must be divisible by eight and divide --max-length")
     if args.compute_microbatch is not None and not 1 <= args.compute_microbatch <= args.batch_size * args.grad_accum:
         raise ValueError("Invalid physical microbatch size")
-    if (args.compute_microbatch is not None or args.padding_multiple != 8) and not (
-        args.causal_right_padding and args.tune == "full"
-    ):
-        raise ValueError("Physical batching requires dense causal right padding")
     if args.max_validation_examples is not None and args.max_validation_examples < 1:
         raise ValueError("--max-validation-examples must be positive")
     if not math.isfinite(args.lr) or args.lr <= 0 or args.warmup < 0 or not 0 <= args.weight_decay < 1:
@@ -944,12 +1022,12 @@ def main(argv=None):
         if not finite:
             raise ValueError("Refusing to checkpoint nonfinite model weights")
         weights = sparse_parameter_state(raw) if sparse_tuning else extract_clean_model_state_dict(raw)
-        payload = dict(format_version=1, model=weights, optimizer=optimizer.state_dict(),
-                       step=step, epoch=epoch, cursor=cursor, best_step=best_step, best_loss=best_loss, run_config=config,
-                       best_code_dev=best_code, current_code_dev=current_code,
-                       current_validation_loss=current_validation_loss,
-                       best_reference=best_reference,
-                       rng=capture_rng_state())
+        payload = {"format_version": 1, "model": weights, "optimizer": optimizer.state_dict(),
+                       "step": step, "epoch": epoch, "cursor": cursor, "best_step": best_step, "best_loss": best_loss, "run_config": config,
+                       "best_code_dev": best_code, "current_code_dev": current_code,
+                       "current_validation_loss": current_validation_loss,
+                       "best_reference": best_reference,
+                       "rng": capture_rng_state()}
         if sparse_tuning:
             payload["model_state_kind"] = args.tune
             payload["sparse_gradient_steps"] = gradient_coverage
@@ -957,10 +1035,15 @@ def main(argv=None):
             payload["clock_controlled"] = True
         _atomic_torch_save(payload, state_path)
         saved_step = step
+    eval_batch_size = (
+        min(args.batch_size, args.compute_microbatch)
+        if args.compute_microbatch is not None
+        else args.batch_size
+    )
     validated_step = None
     def validation_record():
         nonlocal best_loss, best_step, best_code, current_code, current_validation_loss, best_path, best_reference, validated_step
-        value = evaluate(model, val, args.batch_size, tokenizer, device, args.causal_right_padding)
+        value = evaluate(model, val, eval_batch_size, tokenizer, device, args.causal_right_padding)
         current_validation_loss = value
         current_code = evaluate_code_dev(model, tokenizer, device, code_tasks) if code_tasks else None
         better = value < best_loss
@@ -983,7 +1066,7 @@ def main(argv=None):
                 load_sparse_parameter_state(model, legacy_weights)
             else:
                 model.load_state_dict(legacy_weights, strict=True)
-            checked_loss = evaluate(model, val, args.batch_size, tokenizer, device, args.causal_right_padding)
+            checked_loss = evaluate(model, val, eval_batch_size, tokenizer, device, args.causal_right_padding)
             checked_code = evaluate_code_dev(model, tokenizer, device, code_tasks) if code_tasks else None
             if not math.isclose(checked_loss, best_loss, rel_tol=1e-5, abs_tol=1e-4) or (
                 checked_code is not None and checked_code["passed"] != (best_code or {}).get("passed")
@@ -1005,11 +1088,11 @@ def main(argv=None):
         with log.open("a", encoding="utf8") as handle:
             handle.write(json.dumps(item) + "\n")
         print(json.dumps(item), flush=True)
-    record(dict(event="start", step=step, initial_validation_loss=initial,
-                physical_microbatch=args.compute_microbatch, padding_multiple=args.padding_multiple,
-                current_code_dev=current_code, best_code_dev=best_code,
-                train_examples=train_counts, validation_examples=val_counts,
-                tune=args.tune, trainable_parameters=tuning_counts))
+    record({"event": "start", "step": step, "initial_validation_loss": initial,
+                "physical_microbatch": args.compute_microbatch, "padding_multiple": args.padding_multiple,
+                "current_code_dev": current_code, "best_code_dev": best_code,
+                "train_examples": train_counts, "validation_examples": val_counts,
+                "tune": args.tune, "trainable_parameters": tuning_counts})
     start = time.monotonic()
     stopped_by_clock = False
     def clock_expired():
@@ -1035,6 +1118,7 @@ def main(argv=None):
         selected = [train[i] for i in order[cursor:cursor + args.batch_size]]
         cursor += len(selected)
         return selected
+    unwrap_compiled_model(model).reset_aux_loss_free_router_accumulators()
     while step < args.steps:
         if clock_expired():
             needs_validation = validated_step != step
@@ -1045,24 +1129,22 @@ def main(argv=None):
             stopped_by_clock = True
             break
         microbatches = group_update_examples([next_examples() for _ in range(args.grad_accum)], args.compute_microbatch)
-        supervised = sum(row["target_tokens"] for rows in microbatches for row in rows)
-        segment_input_tokens += sum(len(row["input_ids"]) for rows in microbatches for row in rows)
-        segment_supervised_tokens += supervised
         optimizer.zero_grad(set_to_none=True)
         fraction = min(1.0, (step + 1) / max(1, args.warmup))
         if step >= args.warmup:
             fraction = 0.5 * (1 + math.cos(math.pi * (step - args.warmup) / max(1, args.steps - args.warmup)))
         for group in optimizer.param_groups:
             group["lr"] = args.lr * fraction
-        loss_total = torch.zeros((), device=device)
-        for selected in microbatches:
-            target_count = sum(row["target_tokens"] for row in selected)
-            batch = collate_examples(selected, tokenizer.pad_token_id, device, args.causal_right_padding, args.padding_multiple)
-            with _autocast(device):
-                loss = model(**batch, use_cache=False, return_pure_ce=(not sparse_tuning) or shared_expert_tuning).loss
-                weighted = loss * (target_count / supervised)
-            weighted.backward()
-            loss_total.add_(weighted.detach().float())
+        loss_total, step_input_tokens, supervised = run_sft_microbatches(
+            model,
+            microbatches,
+            tokenizer.pad_token_id,
+            device,
+            causal_right_padding=args.causal_right_padding,
+            padding_multiple=args.padding_multiple,
+        )
+        segment_input_tokens += step_input_tokens
+        segment_supervised_tokens += supervised
         norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         loss_value, norm_value = torch.stack([loss_total, norm.float()]).detach().cpu().tolist()
         if not math.isfinite(loss_value) or not math.isfinite(norm_value):
@@ -1084,28 +1166,28 @@ def main(argv=None):
         clock_stop = step < args.steps and clock_expired()
         value = validation_record() if due_eval or stop or clock_stop else None
         if step % args.log_every == 0 or due_eval or stop or clock_stop:
-            record(dict(event="train", step=step, loss=loss_value, validation_loss=value,
-                        current_code_dev=current_code if value is not None else None, best_code_dev=best_code,
-                        best_validation_loss=best_loss, lr=optimizer.param_groups[0]["lr"],
-                        supervised_tokens=supervised, seconds=round(time.monotonic() - start, 3),
-                        segment_start_step=segment_start_step, segment_input_tokens=segment_input_tokens,
-                        segment_supervised_tokens=segment_supervised_tokens,
-                        peak_device_allocated_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
-                        sparse_gradient_steps=gradient_coverage if sparse_tuning else None))
+            record({"event": "train", "step": step, "loss": loss_value, "validation_loss": value,
+                        "current_code_dev": current_code if value is not None else None, "best_code_dev": best_code,
+                        "best_validation_loss": best_loss, "lr": optimizer.param_groups[0]["lr"],
+                        "supervised_tokens": supervised, "seconds": round(time.monotonic() - start, 3),
+                        "segment_start_step": segment_start_step, "segment_input_tokens": segment_input_tokens,
+                        "segment_supervised_tokens": segment_supervised_tokens,
+                        "peak_device_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+                        "sparse_gradient_steps": gradient_coverage if sparse_tuning else None})
         if step % args.save_every == 0 or due_eval or stop or clock_stop:
             save_state()
         if stop and step < args.steps:
-            return dict(step=step, stopped=True, state=str(state_path), best_validation_loss=best_loss)
+            return {"step": step, "stopped": True, "state": str(state_path), "best_validation_loss": best_loss}
         if clock_stop:
             stopped_by_clock = True
             break
     raw = unwrap_compiled_model(model)
-    metadata = dict(step=step, best_step=best_step, best_validation_loss=best_loss, initial_validation_loss=initial,
-                    selection="code_dev_passes_then_ce" if args.select_on_code_dev else "validation_ce",
-                    best_code_dev=best_code, current_code_dev=current_code,
-                    current_validation_loss=current_validation_loss,
-                    source_provenance=source_provenance,
-                    train_examples=train_counts, validation_examples=val_counts, run_config=config)
+    metadata = {"step": step, "best_step": best_step, "best_validation_loss": best_loss, "initial_validation_loss": initial,
+                    "selection": "code_dev_passes_then_ce" if args.select_on_code_dev else "validation_ce",
+                    "best_code_dev": best_code, "current_code_dev": current_code,
+                    "current_validation_loss": current_validation_loss,
+                    "source_provenance": source_provenance,
+                    "train_examples": train_counts, "validation_examples": val_counts, "run_config": config}
     if sparse_tuning:
         metadata["sparse_gradient_steps"] = gradient_coverage
     export_root = args.out / "clock_snapshots" / f"step-{step:06d}" if stopped_by_clock else args.out
@@ -1129,12 +1211,12 @@ def main(argv=None):
             restore_param_dtypes(raw, promoted_dtypes)
         export_model(raw, tokenizer, export_root / "best", metadata)
     if clock_reporting:
-        clock_result = dict(step=step,current_step=step,planned_steps=args.steps,
-                            export_root=str(export_root.resolve()),stopped_by_clock=stopped_by_clock,
-                            state=str(state_path.resolve()),best_step=best_step)
+        clock_result = {"step": step,"current_step": step,"planned_steps": args.steps,
+                            "export_root": str(export_root.resolve()),"stopped_by_clock": stopped_by_clock,
+                            "state": str(state_path.resolve()),"best_step": best_step}
         _atomic_json_save(clock_result, args.out / "clock-result.json")
-    record(dict(event="clock_snapshot" if stopped_by_clock else "complete", step=step,
-                best_validation_loss=best_loss, export=str(export_root / "best")))
+    record({"event": "clock_snapshot" if stopped_by_clock else "complete", "step": step,
+                "best_validation_loss": best_loss, "export": str(export_root / "best")})
     if clock_reporting:
         return {**metadata, **clock_result, "stopped":stopped_by_clock}
     return metadata

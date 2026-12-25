@@ -99,6 +99,11 @@ def validate_core_v2_config(config: Any) -> None:
         raise ValueError(f"attn_value_residual_per_head must be a bool, got {vr_per_head!r}")
     if vr_per_head and not getattr(config, "attn_value_residual", False):
         raise ValueError("attn_value_residual_per_head=True requires attn_value_residual=True.")
+    hero_router = getattr(config, "use_hero_router", False)
+    if not isinstance(hero_router, bool):
+        raise ValueError(f"use_hero_router must be a bool, got {hero_router!r}")  # noqa: TRY004
+    if hero_router and int(getattr(config, "num_experts", 1) or 1) <= 1:
+        raise ValueError("use_hero_router=True requires num_experts > 1")
     # Residual-pathway options (unet_skips / smear_gate / value_embeds). All default off and change inference math.
     for name in ("unet_skips", "smear_gate"):
         if not isinstance(getattr(config, name, False), bool):
@@ -379,6 +384,7 @@ class OrreryConfig(PretrainedConfig):
         router_aux_loss_coef: float = 0.01,
         use_aux_loss_free_router: bool = False,
         router_bias_update_speed: float = 0.001,
+        use_hero_router: bool = False,
         # Standard transformer & speedup hyperparameters
         max_position_embeddings: int = 2048,
         rope_theta: float = 10000.0,
@@ -516,6 +522,11 @@ class OrreryConfig(PretrainedConfig):
                 f"router_bias_update_speed must be finite and >= 0, got {router_bias_update_speed!r}"
             )
         self.router_bias_update_speed = speed
+        if not isinstance(use_hero_router, bool):
+            raise ValueError(f"use_hero_router must be a bool, got {use_hero_router!r}")  # noqa: TRY004
+        if use_hero_router and num_experts <= 1:
+            raise ValueError("use_hero_router=True requires num_experts > 1")
+        self.use_hero_router = bool(use_hero_router)
 
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta
@@ -663,6 +674,7 @@ class OrreryConfig(PretrainedConfig):
             num_experts_per_tok=1,
             shared_expert_intermediate_size=None,
             router_aux_loss_coef=0.0,
+            use_hero_router=False,
             max_position_embeddings=int(max_position_embeddings),
             rope_theta=float(rope_theta),
             logit_softcap=0.0,

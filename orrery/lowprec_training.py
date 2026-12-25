@@ -308,6 +308,7 @@ _FP32_GUARD_PARAM_SUFFIXES: tuple[str, ...] = (
     "ve_gate",
     "A_log",
     "dt_bias",
+    "hero_alpha",
 )
 
 
@@ -1951,7 +1952,14 @@ def convert_to_ocp_fp8_linear(
                 bytes_per_elem = 2.0625
             else:
                 bytes_per_elem = 2.0 if cache_weights_mode == "both" else 1.0
-            ranked = sorted(targets, key=lambda item: int(item[1].in_features) * int(item[1].out_features), reverse=True)
+            ranked = sorted(
+                targets,
+                key=lambda item: (
+                    int(item[1].in_features) * int(item[1].out_features),
+                    int(not item[1].weight.requires_grad),
+                ),
+                reverse=True,
+            )
             used = 0
             for fqn, mod in ranked:
                 est_bytes = int(math.ceil(int(mod.in_features) * int(mod.out_features) * bytes_per_elem))

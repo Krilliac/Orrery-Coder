@@ -7,24 +7,30 @@ parameter metadata and bounded contiguous tensor slabs are resident.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import hashlib
 import itertools
 import json
 import math
 import os
-from pathlib import Path
 import shutil
 import struct
 import sys
 import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 from orrery.configuration_orrery import OrreryConfig
-from orrery.modeling_orrery import OrreryForCausalLM
-from orrery.release_hygiene import audit_release_json, copy_remote_code, sanitize_config_dict, write_clean_json, write_derived_card
+from orrery.modeling_orrery import OrreryForCausalLM, set_attention_backend
+from orrery.release_hygiene import (
+    audit_release_json,
+    copy_remote_code,
+    sanitize_config_dict,
+    write_clean_json,
+    write_derived_card,
+)
 
 DTYPES = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
 SIZES = {"F32": 4, "F16": 2, "BF16": 2}
@@ -60,7 +66,8 @@ def _schema(config):
     with torch.device("meta"):
         model = OrreryForCausalLM(config)
     assert all(t.is_meta for t in model.state_dict().values())
-    return {name: tuple(value.shape) for name, value in model.state_dict().items()}, model.parameter_summary()
+    shapes = {name: tuple(value.shape) for name, value in model.state_dict().items()}
+    return shapes, model.parameter_summary()
 
 
 def _source_tensors(root, stack):
@@ -79,7 +86,7 @@ def _source_tensors(root, stack):
     for name in files:
         file = _local_file(root, name)
         reader = stack.enter_context(safe_open(file, framework="pt", device="cpu"))
-        for key in reader.keys():
+        for key in reader.keys():  # noqa: SIM118
             if key in tensors:
                 raise ValueError(f"Duplicate source tensor: {key}")
             if mapping is not None and mapping.get(key) != name:
@@ -142,7 +149,7 @@ def _plan(old, new, shapes, source, *, enable_engram: bool = True):
                     row_offset = _expert_row_offset(source[origin][1][0], shape[0], exp_idx, new.num_experts)
         elif name.endswith(".ffn.router.weight"):
             mode = "normal"
-        elif name.endswith(".ffn.exp_probs_b"):
+        elif name.endswith((".ffn.exp_probs_b", ".ffn.hero_alpha")):
             mode = "zero"
         elif enable_engram and name.startswith("model.engram.") and not old.use_engram and new.use_engram:
             if name in ("model.engram.val_proj.weight", "model.engram.short_conv.conv.bias"):
@@ -204,6 +211,13 @@ def _plan_append(old, new, shapes, source):
                     origin, mode = name, "exp_probs_b_append"
             elif getattr(new, "use_aux_loss_free_router", False):
                 mode = "zero"
+        elif name.endswith(".ffn.hero_alpha"):
+            if name in source:
+                src_shape = source[name][1]
+                if len(src_shape) == 1 and len(shape) == 1 and src_shape[0] == old.num_experts and shape[0] == new.num_experts:
+                    origin, mode = name, "exp_probs_b_append"
+            elif getattr(new, "use_hero_router", False):
+                mode = "zero"
         elif ".ffn.experts." in name:
             left, right = name.split(".ffn.experts.")
             exp_idx_s, suffix = right.split(".", 1)
@@ -261,6 +275,7 @@ def _plan_grow_depth(old, new, shapes, source):
                     "ffn.ffn.down_proj.weight",
                     "ffn.shared_expert.down_proj.weight",
                     "ffn.exp_probs_b",
+                    "ffn.hero_alpha",
                 ) or (suffix.startswith("ffn.experts.") and suffix.endswith(".down_proj.weight")):
                     mode = "zero"
                 elif suffix in (
@@ -274,7 +289,7 @@ def _plan_grow_depth(old, new, shapes, source):
                     "ffn.router.weight",
                 ) or (
                     suffix.startswith("ffn.experts.")
-                    and (suffix.endswith(".gate_proj.weight") or suffix.endswith(".up_proj.weight"))
+                    and suffix.endswith((".gate_proj.weight", ".up_proj.weight"))
                 ):
                     mode = "normal"
         elif name in source and source[name][1] == shape:
@@ -320,6 +335,33 @@ def _plan_upgrade_mhar(old, new, shapes, source):
     return result
 
 
+def _plan_upgrade_hero_router(old, new, shapes, source):
+    """Add zero-initialized FP32 hero_alpha [num_experts] onto every MoE block with 0.0 step-0 logit diff."""
+    result, used = [], set()
+    for name, shape in shapes.items():
+        origin, mode, explicit_dtype = None, None, None
+        if name in source and source[name][1] == shape:
+            origin, mode = name, "copy"
+        elif name == "lm_head.weight" and old.tie_word_embeddings:
+            origin, mode = "model.embed_tokens.weight", "copy"
+        elif name.endswith(".ffn.hero_alpha") and name not in source and shape == (new.num_experts,):
+            mode, explicit_dtype = "zero", "F32"
+        if mode is None:
+            raise ValueError(f"No supported HERO router upgrade rule accounts for {name}: {shape}")
+        if origin is not None:
+            used.add(origin)
+        item = {"name": name, "shape": shape, "mode": mode, "source": origin, "row_offset": 0}
+        if explicit_dtype is not None:
+            item["dtype"] = explicit_dtype
+        result.append(item)
+    unused = set(source) - used
+    if old.tie_word_embeddings:
+        unused.discard("lm_head.weight")
+    if unused:
+        raise ValueError(f"HERO router upgrade would drop source tensors: {sorted(unused)[:8]}")
+    return result
+
+
 def _shift_row_selection(selection, row_offset: int):
     if row_offset == 0 or not selection:
         return selection
@@ -336,7 +378,7 @@ def _tensor_chunks(item, source, dtype_name, chunk_bytes, seed, noise, initializ
     item_dtype_name = item.get("dtype") or dtype_name
     row_offset = int(item.get("row_offset", 0))
     generator = torch.Generator(device="cpu")
-    digest = hashlib.sha256(f"{seed}:{item['name']}".encode("utf8")).digest()
+    digest = hashlib.sha256(f"{seed}:{item['name']}".encode()).digest()
     generator.manual_seed(int.from_bytes(digest[:8], "little") % (2**63))
     dtype, size = DTYPES[item_dtype_name], SIZES[item_dtype_name]
     elem_budget_bytes = max(size, SIZES[source[origin][2]]) if origin is not None else size
@@ -444,6 +486,7 @@ _FP32_PRESERVE_SUBSTRINGS = (
     "lm_head",
     "router",
     "exp_probs_b",
+    "hero_alpha",
     "attn_gate",
     "alpha_proj",
     "beta_proj",
@@ -511,6 +554,8 @@ def _execute_stream_write(
         items = plan_fn(old, new, shapes, source)
         for item in items:
             origin = item["source"]
+            if item.get("dtype") in DTYPES:
+                continue
             if target_dtype is not None:
                 # Keep precision-sensitive tensors (ResFormer value_lam, norms, embeddings, router, control layers,
                 # and non-2D tensors) in FP32 when downcasting 2-D transformer projections to BF16/F16.
@@ -787,7 +832,130 @@ def stream_upgrade_mhar(src: Path, dst: Path, *,
     )
 
 
-def main():
+def _verify_stream_parity(
+    src: Path,
+    dst: Path,
+    *,
+    device: str = "cpu",
+    atol: float = 0.0,
+    rtol: float = 0.0,
+) -> dict:
+    """Verify reloaded step-0 FP32 logit parity between source and streamed destination checkpoints."""
+    src_cfg = OrreryConfig.from_pretrained(src, local_files_only=True)
+    dst_cfg = OrreryConfig.from_pretrained(dst, local_files_only=True)
+    if int(src_cfg.vocab_size) != int(dst_cfg.vocab_size):
+        raise ValueError("Parity check requires matching vocabularies")
+    vocab = int(src_cfg.vocab_size)
+    max_pos = min(int(src_cfg.max_position_embeddings), int(dst_cfg.max_position_embeddings))
+    raw_probes = ((1, 3, 5, 7), (1, 4, 6, 8, 10, 12, 14, 16), (1, 3, 9, 4, 8, 5, 7, 6, 11, 13, 15, 17))
+    probes = tuple(tuple(tok % vocab for tok in seq[:max_pos]) for seq in raw_probes)
+    target_device = torch.device(device)
+
+    def _eval_one(ckpt_dir: Path) -> list[torch.Tensor]:
+        model = OrreryForCausalLM.from_pretrained(ckpt_dir, local_files_only=True, dtype=torch.float32)
+        try:
+            if getattr(model.config, "use_engram", False) and model.model.engram is not None:
+                from orrery.train_lm import place_model_on_device
+                place_model_on_device(model, target_device, "cpu")
+            else:
+                model.to(target_device)
+            model.tie_weights()
+            set_attention_backend(model, "math")
+            model.eval()
+            outs: list[torch.Tensor] = []
+            with torch.inference_mode():
+                for seq in probes:
+                    ids = torch.tensor([seq], dtype=torch.long, device=target_device)
+                    logits = model(input_ids=ids, use_cache=False, return_logits=True).logits
+                    outs.append(logits.detach().float().cpu().clone())
+            return outs
+        finally:
+            del model
+
+    before = _eval_one(src)
+    after = _eval_one(dst)
+    max_diff = 0.0
+    exact_equal = True
+    for left, right in zip(before, after, strict=True):
+        if left.shape != right.shape or not (torch.isfinite(left).all() and torch.isfinite(right).all()):
+            raise ValueError("Parity check produced incompatible or nonfinite logits")
+        diff = float((left - right).abs().max().item())
+        max_diff = max(max_diff, diff)
+        exact_equal = exact_equal and bool(torch.equal(left, right))
+        if not torch.allclose(left, right, atol=atol, rtol=rtol):
+            raise ValueError(
+                f"Parity verification failed (max_abs_diff={diff:.6g}, atol={atol}, rtol={rtol})"
+            )
+    return {
+        "passed": True,
+        "exact_equal": exact_equal,
+        "max_abs_diff": max_diff,
+        "src_use_hero_router": bool(getattr(src_cfg, "use_hero_router", False)),
+        "dst_use_hero_router": bool(getattr(dst_cfg, "use_hero_router", False)),
+    }
+
+
+def stream_upgrade_hero_router(
+    src: Path,
+    dst: Path,
+    *,
+    chunk_bytes: int = 8 * 1024**2,
+    shard_bytes: int | None = None,
+    shard_mib: float | None = None,
+    seed: int = 17,
+    verify_parity: bool = False,
+    parity_device: str = "cpu",
+):
+    """Stream-add zero-initialized FP32 hero_alpha [num_experts] onto an existing MoE (0.0 step-0 logit diff)."""
+    src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
+    if dst.exists() or src == dst.resolve():
+        raise ValueError("Choose a fresh destination distinct from the source")
+    if shard_bytes is None:
+        shard_bytes = round((256 if shard_mib is None else shard_mib) * 1024**2)
+    elif shard_mib is not None:
+        raise ValueError("Specify at most one of shard_bytes or shard_mib")
+    if chunk_bytes < 4 or shard_bytes < 4:
+        raise ValueError("Chunk/shard sizes must be valid")
+    if sys.byteorder != "little":
+        raise ValueError("This streaming writer requires a little-endian host")
+    old = OrreryConfig.from_pretrained(src, local_files_only=True)
+    if int(getattr(old, "num_experts", 1)) <= 1:
+        raise ValueError("stream_upgrade_hero_router requires an existing MoE checkpoint (num_experts > 1)")
+    if bool(getattr(old, "use_hero_router", False)):
+        raise ValueError("Source checkpoint already has use_hero_router=True")
+    config = old.to_dict()
+    for key in ("num_hidden_layers", "transformers_version", "_name_or_path"):
+        config.pop(key, None)
+    config["use_hero_router"] = True
+    new = OrreryConfig(**config)
+    new.use_hero_router = True
+    routed_blocks = int(new.num_prelude_layers + new.num_trunk_layers + new.num_coda_layers)
+    receipt = _execute_stream_write(
+        src,
+        dst,
+        old,
+        new,
+        plan_fn=_plan_upgrade_hero_router,
+        chunk_bytes=chunk_bytes,
+        shard_bytes=shard_bytes,
+        seed=seed,
+        expert_init_noise=0.0,
+        card_how=(
+            "Stream-upgraded MoE checkpoint with zero-initialized FP32 hero_alpha [num_experts] "
+            "on every MoE block (0.0 step-0 logit difference)."
+        ),
+        extra_receipt={
+            "mode": "hero_router_upgrade",
+            "num_experts": int(new.num_experts),
+            "routed_blocks": routed_blocks,
+        },
+    )
+    if verify_parity:
+        receipt["parity"] = _verify_stream_parity(src, dst, device=parity_device)
+    return receipt
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", type=Path, required=True)
     parser.add_argument("--dst", type=Path, required=True)
@@ -799,6 +967,10 @@ def main():
                         help="Stream-interleave zero-output identity blocks into a dense or MoE GQA trunk (target layer count)")
     parser.add_argument("--upgrade-mhar", action="store_true",
                         help="Stream-broadcast scalar (1,) ResFormer value_lam -> per-head (num_kv_heads,) MHAR")
+    parser.add_argument("--upgrade-hero-router", action="store_true",
+                        help="Stream-add zero-initialized FP32 hero_alpha [num_experts] onto an existing MoE")
+    parser.add_argument("--verify-parity", action="store_true",
+                        help="Verify step-0 CPU FP32 logit parity between --src and --dst after streaming")
     parser.add_argument("--no-engram", action="store_true",
                         help="Upcycle dense -> MoE without attaching Engram (clean glm4moe GGUF export)")
     parser.add_argument("--expert-intermediate-size", type=int, default=None,
@@ -812,10 +984,15 @@ def main():
     parser.add_argument("--shard-mib", type=int, default=256)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--expert-init-noise", type=float, default=1e-3)
-    args = parser.parse_args()
-    selected_modes = int(bool(args.append_experts)) + int(args.grow_depth is not None) + int(bool(args.upgrade_mhar))
+    args = parser.parse_args(argv)
+    selected_modes = (
+        int(bool(args.append_experts))
+        + int(args.grow_depth is not None)
+        + int(bool(args.upgrade_mhar))
+        + int(bool(args.upgrade_hero_router))
+    )
     if selected_modes > 1:
-        parser.error("Choose at most one of --append-experts, --grow-depth, or --upgrade-mhar")
+        parser.error("Choose at most one of --append-experts, --grow-depth, --upgrade-mhar, or --upgrade-hero-router")
     if args.grow_depth is not None:
         if args.expert_intermediate_size is not None or args.dtype != "preserve":
             parser.error("--expert-intermediate-size and --dtype cannot be used with --grow-depth")
@@ -824,6 +1001,8 @@ def main():
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
             seed=args.seed,
         )
+        if args.verify_parity:
+            result["parity"] = _verify_stream_parity(args.src, args.dst, device="cpu")
     elif args.upgrade_mhar:
         if args.expert_intermediate_size is not None or args.dtype != "preserve":
             parser.error("--expert-intermediate-size and --dtype cannot be used with --upgrade-mhar")
@@ -832,11 +1011,23 @@ def main():
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
             seed=args.seed,
         )
+        if args.verify_parity:
+            result["parity"] = _verify_stream_parity(args.src, args.dst, device="cpu")
+    elif args.upgrade_hero_router:
+        if args.expert_intermediate_size is not None or args.dtype != "preserve":
+            parser.error("--expert-intermediate-size and --dtype cannot be used with --upgrade-hero-router")
+        result = stream_upgrade_hero_router(
+            args.src, args.dst,
+            chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
+            seed=args.seed, verify_parity=args.verify_parity,
+        )
     elif args.append_experts:
         if args.expert_intermediate_size is not None:
             parser.error("--expert-intermediate-size cannot be used with --append-experts")
         if args.dtype != "preserve":
             parser.error("--dtype cannot be used with --append-experts (preserves source tensor dtypes)")
+        if args.verify_parity:
+            parser.error("--verify-parity cannot be used with --append-experts (router rows change top-k normalization)")
         result = stream_append_experts(
             args.src, args.dst, num_experts=args.num_experts,
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
@@ -853,7 +1044,14 @@ def main():
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
             seed=args.seed, expert_init_noise=args.expert_init_noise,
         )
-    print(json.dumps({key: result[key] for key in ("src_params", "dst_params", "max_chunk_bytes", "chunks_written")}))
+        if args.verify_parity:
+            atol = 1e-2 if args.dtype in ("bf16", "f16") else 0.0
+            rtol = 1e-2 if args.dtype in ("bf16", "f16") else 0.0
+            result["parity"] = _verify_stream_parity(args.src, args.dst, device="cpu", atol=atol, rtol=rtol)
+    summary = {key: result[key] for key in ("src_params", "dst_params", "max_chunk_bytes", "chunks_written")}
+    if "parity" in result:
+        summary["parity"] = result["parity"]
+    print(json.dumps(summary))
 
 
 if __name__ == "__main__":

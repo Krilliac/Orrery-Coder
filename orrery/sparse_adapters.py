@@ -31,13 +31,17 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
     ):
         raise ValueError("router_aux_loss_coef must be finite and non-negative")
     model.requires_grad_(False)
-    output_count = router_count = 0
+    output_count = router_count = hero_alpha_count = 0
     for module in modules:
         module._active_branch_expert = None
         module._force_active_branch_weight = None
         module.reset_expert_load_stats_()
         module.router.requires_grad_(True)
         router_count += sum(param.numel() for param in module.router.parameters())
+        hero_alpha = getattr(module, "hero_alpha", None)
+        if hero_alpha is not None:
+            hero_alpha.requires_grad = True
+            hero_alpha_count += hero_alpha.numel()
         for expert in module.experts:
             expert.down_proj.requires_grad_(True)
             output_count += sum(param.numel() for param in expert.down_proj.parameters())
@@ -45,9 +49,18 @@ def configure_sparse_expert_outputs(model) -> dict[str, int]:
         model.model.engram.place_table_on_cpu()
         model.config.engram_device = "cpu"
     total = sum(param.numel() for param in model.parameters())
-    return {"expert_outputs": output_count, "routers": router_count,
-            "trainable": output_count + router_count, "frozen": total - output_count - router_count,
-            "total": total, "routed_blocks": len(modules)}
+    trainable_count = output_count + router_count + hero_alpha_count
+    counts = {
+        "expert_outputs": output_count,
+        "routers": router_count,
+        "trainable": trainable_count,
+        "frozen": total - trainable_count,
+        "total": total,
+        "routed_blocks": len(modules),
+    }
+    if hero_alpha_count > 0:
+        counts["hero_alpha"] = hero_alpha_count
+    return counts
 
 
 def configure_shared_expert(model, *, outputs_only: bool = False) -> dict[str, int]:
@@ -114,7 +127,8 @@ def _sparse_trainable_buffers(model) -> dict[str, torch.Tensor]:
     active_ids: set[int] = set()
     for module in model.modules():
         if isinstance(module, FlexOlmoMoEFFN) and module.num_experts > 1 and module.exp_probs_b is not None:
-            if module.router.weight.requires_grad:
+            hero_alpha = getattr(module, "hero_alpha", None)
+            if module.router.weight.requires_grad or (hero_alpha is not None and hero_alpha.requires_grad):
                 active_ids.add(id(module.exp_probs_b))
     if not active_ids:
         return {}
