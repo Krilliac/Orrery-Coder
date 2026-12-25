@@ -3528,9 +3528,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ocp-fp8-cache-weights-mode",
         choices=["both", "bwd", "fwd"],
         default="both",
-        help="With --ocp-fp8-cache-weights and --ocp-fp8-recipe tensorwise, cache both forward wq + backward "
-        "transposed wtq ('both', ~2 B/param), only backward transposed wtq ('bwd', ~1 B/param), or only forward "
-        "wq ('fwd', ~1 B/param; default: both)",
+        help="With --ocp-fp8-cache-weights and --ocp-fp8-recipe tensorwise or mxfp8, cache both forward + backward "
+        "quantized weights ('both', ~2.0–2.06 B/param), only backward weights ('bwd', ~1.0–1.03 B/param), or only "
+        "forward weights ('fwd', ~1.0–1.03 B/param; ideal under --grad-checkpoint-mode sac; default: both)",
     )
     parser.add_argument(
         "--ocp-fp8-cache-weights-mib",
@@ -5995,7 +5995,11 @@ def _main_body(
         cached_w_count = sum(
             1 for m in model.modules() if getattr(m, "_is_orrery_ocp_fp8_linear", False) and getattr(m, "cache_fp8_weights", False)
         )
-        mode_tag = f", mode={cache_w_mode}" if (cache_fp8_w and lowprec_opts["ocp_fp8_recipe"] == "tensorwise") else ""
+        mode_tag = (
+            f", mode={cache_w_mode}"
+            if (cache_fp8_w and lowprec_opts["ocp_fp8_recipe"] in ("tensorwise", "mxfp8"))
+            else ""
+        )
         print(
             f"OCP FP8 linear active: {ocp_fp8_currently_enabled} "
             f"({ocp_fp8_converted} modules converted, recipe={lowprec_opts['ocp_fp8_recipe']}, "

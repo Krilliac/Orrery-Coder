@@ -1385,7 +1385,7 @@ class OrreryFP8Linear(nn.Linear):
         self._fp8_recipe: str = str(recipe)
         self.fp8_enabled: bool = bool(fp8_enabled)
         self.cache_fp8_weights: bool = bool(cache_fp8_weights or cache_weights)
-        self.cache_weights_mode: str = str(cache_weights_mode)
+        self._cache_weights_mode: str = str(cache_weights_mode)
         self.cache_weight_scales: bool = bool(
             cache_weight_scales or (self.cache_fp8_weights and self._fp8_recipe == "tensorwise")
         )
@@ -1413,6 +1413,38 @@ class OrreryFP8Linear(nn.Linear):
         self.cache_fp8_weights = bool(value)
 
     @property
+    def cache_weights_mode(self) -> str:
+        return self._cache_weights_mode
+
+    @cache_weights_mode.setter
+    def cache_weights_mode(self, value: str) -> None:
+        mode = str(value)
+        if mode not in OCP_FP8_WEIGHT_CACHE_MODES:
+            raise ValueError(
+                f"cache_weights_mode must be one of {OCP_FP8_WEIGHT_CACHE_MODES}, got {value!r}"
+            )
+        prev = getattr(self, "_cache_weights_mode", None)
+        self._cache_weights_mode = mode
+        if prev is not None and prev != mode:
+            if not self._cache_fwd_weight():
+                self._buffers["_fp8_wq_buf"] = None
+                self._buffers["_fp8_wq_row_buf"] = None
+                self._buffers["_fp8_ws_row_buf"] = None
+            if not self._cache_bwd_weight():
+                self._buffers["_fp8_wtq_buf"] = None
+                self._buffers["_fp8_wq_col_buf"] = None
+                self._buffers["_fp8_ws_col_buf"] = None
+            self._fp8_wcache_key = None
+            if self.cache_fp8_weights and self.fp8_enabled and self.weight is not None:
+                if self.weight.device.type == "meta":
+                    if self._fp8_recipe == "tensorwise" and self.cache_weight_scales:
+                        self._init_scale_buffers_from_weight()
+                elif self._fp8_recipe == "mxfp8":
+                    self.refresh_fp8_weight_cache(force=True)
+                elif self._fp8_recipe == "tensorwise" and self.cache_weight_scales:
+                    self.refresh_weight_scale()
+
+    @property
     def fp8_recipe(self) -> str:
         return self._fp8_recipe
 
@@ -1434,6 +1466,8 @@ class OrreryFP8Linear(nn.Linear):
                     self.refresh_fp8_weight_cache()
             else:
                 self.clear_fp8_weight_cache()
+                if recipe == "tensorwise" and self.cache_fp8_weights:
+                    self.cache_weight_scales = True
                 if self.cache_weight_scales and self.weight is not None:
                     self._init_scale_buffers_from_weight()
 
@@ -1664,9 +1698,32 @@ class OrreryFP8Linear(nn.Linear):
         self._buffers["_fp8_ws_col_buf"] = None
         self._fp8_wcache_key = None
 
+    def _mxfp8_weight_buffers_ready(self) -> bool:
+        cache_fwd = self._cache_fwd_weight()
+        cache_bwd = self._cache_bwd_weight()
+        if not cache_fwd and not cache_bwd:
+            return False
+        has_row = (
+            self._buffers.get("_fp8_wq_row_buf") is not None
+            and self._buffers.get("_fp8_ws_row_buf") is not None
+        )
+        has_col = (
+            self._buffers.get("_fp8_wq_col_buf") is not None
+            and self._buffers.get("_fp8_ws_col_buf") is not None
+        )
+        no_row = (
+            self._buffers.get("_fp8_wq_row_buf") is None
+            and self._buffers.get("_fp8_ws_row_buf") is None
+        )
+        no_col = (
+            self._buffers.get("_fp8_wq_col_buf") is None
+            and self._buffers.get("_fp8_ws_col_buf") is None
+        )
+        return (has_row if cache_fwd else no_row) and (has_col if cache_bwd else no_col)
+
     @torch.no_grad()
     def refresh_fp8_weight_cache(self, *, force: bool = False) -> bool:
-        """Pre-quantize and swizzle weight (row + col) once per optimizer step for cross-GA reuse."""
+        """Pre-quantize and swizzle weight (row, col, or both) once per optimizer step for cross-GA reuse."""
         if (
             not self.cache_fp8_weights
             or not self.fp8_enabled
@@ -1676,30 +1733,39 @@ class OrreryFP8Linear(nn.Linear):
             or not _is_blackwell_cuda(self.weight.device)
         ):
             return False
+        cache_fwd = self._cache_fwd_weight()
+        cache_bwd = self._cache_bwd_weight()
+        if not cache_fwd and not cache_bwd:
+            self.clear_fp8_weight_cache()
+            return False
         w_key = (
             id(self.weight),
             int(self.weight.data_ptr()),
             int(self.weight._version),
             int(self._weight_scale_cache.weight_generation),
         )
-        if (
-            not force
-            and self._fp8_wcache_key == w_key
-            and self._buffers.get("_fp8_wq_row_buf") is not None
-            and self._buffers.get("_fp8_wq_col_buf") is not None
-        ):
+        if not force and self._fp8_wcache_key == w_key and self._mxfp8_weight_buffers_ready():
             return False
         w_2d = self.weight.detach().contiguous()
         n_out, k_in = int(w_2d.shape[0]), int(w_2d.shape[1])
         if n_out % 32 != 0 or k_in % 32 != 0:
             return False
-        wr_q, wr_s, wc_q, wc_s = torch.ops.orrery.mxfp8_quant_dual_blocked(w_2d)
+        wr_q = wr_s = wc_q = wc_s = None
+        if cache_fwd and cache_bwd:
+            wr_q, wr_s, wc_q, wc_s = torch.ops.orrery.mxfp8_quant_dual_blocked(w_2d)
+        elif cache_fwd:
+            wr_q, wr_s = torch.ops.orrery.mxfp8_quant_row_blocked(w_2d)
+        else:
+            wc_q, wc_s = torch.ops.orrery.mxfp8_quant_col_blocked(w_2d)
         for bname, tensor in (
             ("_fp8_wq_row_buf", wr_q),
             ("_fp8_ws_row_buf", wr_s),
             ("_fp8_wq_col_buf", wc_q),
             ("_fp8_ws_col_buf", wc_s),
         ):
+            if tensor is None:
+                self._buffers[bname] = None
+                continue
             cur = self._buffers.get(bname)
             if cur is None or cur.shape != tensor.shape or cur.dtype != tensor.dtype or cur.device != tensor.device:
                 self.register_buffer(bname, tensor.clone(), persistent=False)
@@ -1904,10 +1970,12 @@ class OrreryFP8Linear(nn.Linear):
             if self.cache_fp8_weights:
                 if not torch.compiler.is_compiling():
                     self.refresh_fp8_weight_cache()
-                wq_r = self._buffers.get("_fp8_wq_row_buf")
-                ws_r = self._buffers.get("_fp8_ws_row_buf")
-                wq_c = self._buffers.get("_fp8_wq_col_buf")
-                ws_c = self._buffers.get("_fp8_ws_col_buf")
+                if self._cache_fwd_weight():
+                    wq_r = self._buffers.get("_fp8_wq_row_buf")
+                    ws_r = self._buffers.get("_fp8_ws_row_buf")
+                if self._cache_bwd_weight():
+                    wq_c = self._buffers.get("_fp8_wq_col_buf")
+                    ws_c = self._buffers.get("_fp8_ws_col_buf")
             return ocp_fp8_linear(
                 input,
                 self.weight,
@@ -1931,7 +1999,11 @@ class OrreryFP8Linear(nn.Linear):
         )
 
     def extra_repr(self) -> str:
-        mode_s = f", cache_weights_mode={self.cache_weights_mode!r}" if (self.cache_fp8_weights and self._fp8_recipe == "tensorwise") else ""
+        mode_s = (
+            f", cache_weights_mode={self.cache_weights_mode!r}"
+            if (self.cache_fp8_weights and self._fp8_recipe in ("tensorwise", "mxfp8"))
+            else ""
+        )
         return (
             f"{super().extra_repr()}, ocp_fp8_recipe={self.fp8_recipe!r}, "
             f"fp8_enabled={self.fp8_enabled}, cache_weight_scales={self.cache_weight_scales}, "
@@ -2037,7 +2109,7 @@ def convert_to_ocp_fp8_linear(
         else:
             # Greedily prioritize largest weight matrices (e.g. gate_up_proj, down_proj) within VRAM budget.
             if recipe == "mxfp8":
-                bytes_per_elem = 2.0625
+                bytes_per_elem = 2.0625 if cache_weights_mode == "both" else 1.03125
             else:
                 bytes_per_elem = 2.0 if cache_weights_mode == "both" else 1.0
             ranked = sorted(
