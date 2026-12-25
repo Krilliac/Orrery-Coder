@@ -2570,6 +2570,23 @@ class ReLU2FFN(nn.Module):
         return self.down_proj(F.relu(self.up_proj(x)).square())
 
 
+def _expert_fp8_pad_align(expert: nn.Module, device_type: str) -> int:
+    """Return token-row padding multiple for an active ``OrreryFP8Linear`` expert (128 MXFP8, 64 FP8, 0 otherwise)."""
+    if device_type != "cuda":
+        return 0
+    raw = expert
+    while hasattr(raw, "_orig_mod"):
+        raw = raw._orig_mod
+    align = 0
+    for attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+        mod = getattr(raw, attr, None)
+        if mod is not None and getattr(mod, "_is_orrery_ocp_fp8_linear", False) and getattr(mod, "fp8_enabled", False):
+            if getattr(mod, "fp8_recipe", "") == "mxfp8":
+                return 128
+            align = max(align, 64)
+    return align
+
+
 class FlexOlmoMoEFFN(nn.Module):
     """Modular Expert FFN supporting zero-sync Branch-Train-Mix / FlexOlmo training.
 
@@ -2748,26 +2765,24 @@ class FlexOlmoMoEFFN(nn.Module):
                 mask = (topk_idx == e_idx).to(topk_vals.dtype)  # [N, top_k]
                 weight_e = (topk_vals * mask).sum(dim=-1).view(bsz, seq_len, 1)
                 routed_3d = self.experts[e_idx](x) * weight_e
+            routed_counts_f32: torch.Tensor | None = None
         else:
-            routed = torch.zeros_like(flat)
-            for e_idx, expert in enumerate(self.experts):
-                mask = topk_idx == e_idx  # [N, top_k]
-                if not mask.any():
-                    continue
-                tok_ids, slot_ids = mask.nonzero(as_tuple=True)
-                weights = topk_vals[tok_ids, slot_ids].unsqueeze(-1)
-                routed.index_add_(0, tok_ids, expert(flat[tok_ids]) * weights)
+            routed, routed_counts_f32 = self._dispatch_routed_experts(flat, topk_idx, topk_vals)
             routed_3d = routed.view(bsz, seq_len, dim)
 
         # Switch/GShard load-balancing auxiliary loss: f_i is the dispatch frequency over all top-k assignments
         # (summed over the k slots, divided by k so it sums to 1 per token), not only the first choice.
-        one_hot = F.one_hot(topk_idx, num_classes=self.num_experts).float().sum(dim=1) / self.top_k
         if attention_mask is None:
-            load_sum = one_hot.sum(dim=0)
-            load_tokens = one_hot.new_full((), float(one_hot.shape[0]), dtype=torch.float32)
+            if routed_counts_f32 is not None:
+                load_sum = routed_counts_f32
+            else:
+                one_hot = F.one_hot(topk_idx, num_classes=self.num_experts).float().sum(dim=1) / self.top_k
+                load_sum = one_hot.sum(dim=0)
+            load_tokens = probs.new_full((), float(flat.shape[0]), dtype=torch.float32)
             f_i = load_sum / load_tokens.clamp(min=1.0)
-            p_i = probs.mean(dim=0)
+            p_i = probs.mean(dim=0) if flat.shape[0] > 0 else probs.new_zeros((self.num_experts,))
         else:
+            one_hot = F.one_hot(topk_idx, num_classes=self.num_experts).float().sum(dim=1) / self.top_k
             valid = attention_mask.reshape(-1, 1).to(dtype=probs.dtype)
             load_sum = (one_hot * valid).sum(dim=0)
             load_tokens = valid.sum().to(dtype=torch.float32).reshape(())
@@ -2798,6 +2813,77 @@ class FlexOlmoMoEFFN(nn.Module):
         if return_router_logits:
             return out, aux_loss, logits_f32
         return out, aux_loss
+
+    @torch._dynamo.disable
+    def _dispatch_routed_experts(
+        self,
+        flat: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_vals: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dispatch tokens across routed experts with one D2H count sync and FP8/MXFP8-aligned zero padding."""
+        n_tok, _dim = flat.shape
+        if n_tok == 0:
+            return flat.clone(), flat.new_zeros((self.num_experts,), dtype=torch.float32)
+
+        flat_idx = topk_idx.reshape(-1)
+        flat_vals = topk_vals.reshape(-1)
+        counts_i64 = torch.bincount(flat_idx, minlength=self.num_experts)
+        counts_list: list[int] = counts_i64.tolist()
+        perm = torch.argsort(flat_idx, stable=True)
+
+        override_align = getattr(self, "_routed_pad_align_override", None)
+        dev_type = flat.device.type
+
+        if self.top_k == 1:
+            outs: list[torch.Tensor] = []
+            offset = 0
+            for e_idx, expert in enumerate(self.experts):
+                cnt = counts_list[e_idx]
+                if cnt <= 0:
+                    continue
+                p_e = perm[offset : offset + cnt]
+                offset += cnt
+                x_e = flat.index_select(0, p_e)
+                align = int(override_align) if override_align is not None else _expert_fp8_pad_align(expert, dev_type)
+                if align > 1:
+                    rem = cnt % align
+                    if rem != 0:
+                        y_e = expert(F.pad(x_e, (0, 0, 0, align - rem)))[:cnt]
+                    else:
+                        y_e = expert(x_e)
+                else:
+                    y_e = expert(x_e)
+                w_e = flat_vals.index_select(0, p_e).unsqueeze(-1)
+                outs.append(y_e * w_e)
+            cat_out = torch.cat(outs, dim=0)
+            inv_perm = torch.empty_like(perm)
+            inv_perm[perm] = torch.arange(n_tok, device=perm.device, dtype=perm.dtype)
+            routed = cat_out.index_select(0, inv_perm)
+        else:
+            routed = torch.zeros_like(flat)
+            offset = 0
+            for e_idx, expert in enumerate(self.experts):
+                cnt = counts_list[e_idx]
+                if cnt <= 0:
+                    continue
+                p_e = perm[offset : offset + cnt]
+                offset += cnt
+                tok_ids = torch.div(p_e, self.top_k, rounding_mode="floor")
+                x_e = flat.index_select(0, tok_ids)
+                align = int(override_align) if override_align is not None else _expert_fp8_pad_align(expert, dev_type)
+                if align > 1:
+                    rem = cnt % align
+                    if rem != 0:
+                        y_e = expert(F.pad(x_e, (0, 0, 0, align - rem)))[:cnt]
+                    else:
+                        y_e = expert(x_e)
+                else:
+                    y_e = expert(x_e)
+                w_e = flat_vals.index_select(0, p_e).unsqueeze(-1)
+                routed.index_add_(0, tok_ids, y_e * w_e)
+
+        return routed, counts_i64.to(dtype=torch.float32) / float(self.top_k)
 
     @torch.no_grad()
     def _accumulate_expert_load_(self, load_vec: torch.Tensor | None) -> None:
@@ -3435,7 +3521,7 @@ def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
         raw_sd = torch.load(single_bin, map_location="cpu", weights_only=True)
         keys = list(raw_sd.keys()) if isinstance(raw_sd, dict) else []
     for raw_key in keys:
-        clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        clean = ".".join(part for part in raw_key.split(".") if part != "_orig_mod")
         if clean.endswith(".gate_up_proj.weight"):
             return True
         if clean.endswith(".mixer.qkv_proj.weight"):
@@ -3466,19 +3552,19 @@ def _load_local_checkpoint_state_dict(ckpt_dir: Path) -> dict[str, torch.Tensor]
                 raise ValueError(f"Shard path escapes checkpoint directory: {shard!r}")
             with safe_open(shard_path, framework="pt", device="cpu") as h:
                 for k in shard_keys:
-                    clean = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+                    clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
                     raw_sd[clean] = h.get_tensor(k)
     elif single_st.is_file():
         from safetensors import safe_open
 
         with safe_open(str(single_st), framework="pt", device="cpu") as h:
             for k in h.keys():
-                clean = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+                clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
                 raw_sd[clean] = h.get_tensor(k)
     elif single_bin.is_file():
         loaded = torch.load(single_bin, map_location="cpu", weights_only=True)
         for k, v in loaded.items():
-            clean = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+            clean = ".".join(part for part in k.split(".") if part != "_orig_mod")
             raw_sd[clean] = v
     else:
         raise FileNotFoundError(f"No safetensors or pytorch_model.bin weights found in {ckpt_dir}")
@@ -3608,7 +3694,7 @@ class OrreryPreTrainedModel(PreTrainedModel):
         # always export clean canonical unfused safetensors/bin checkpoints.
         if kwargs.get("state_dict") is None:
             sd = self.state_dict()
-            has_orig_mod = any("._orig_mod." in k or k.startswith("_orig_mod.") for k in sd)
+            has_orig_mod = any("_orig_mod" in k.split(".") for k in sd)
             has_fused = any(
                 isinstance(m, (GroupedQueryAttention, SwiGLUFFN)) and m.fused_projections
                 for m in self.modules()
@@ -3616,7 +3702,7 @@ class OrreryPreTrainedModel(PreTrainedModel):
             if has_orig_mod or has_fused:
                 clean_sd = (
                     {
-                        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                        ".".join(part for part in k.split(".") if part != "_orig_mod"): v
                         for k, v in sd.items()
                     }
                     if has_orig_mod
