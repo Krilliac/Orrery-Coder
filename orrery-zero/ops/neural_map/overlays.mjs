@@ -987,7 +987,7 @@ function start(host) {
   // ---- NorMuon row-gain lens ---------------------------------------------
   const half = window.__orreryMapTest;
   const halfTable = half.makeHalfTable();
-  const ovAttr = host.neuronGeo.attributes.aOverlay;
+  const getOvAttr = () => host.neuronGeo.attributes.aOverlay;
   const optHeads = { q: null, kv: null, range: [-0.5, 0.5] };
   const _rgb = [0, 0, 0];
   host.headColor = (kind, layer, h, rgb) => {
@@ -999,13 +999,14 @@ function start(host) {
   };
   const hasField = (ov) => !!(ov && ov.optimizer && ov.optimizer.status === 'ok' && ov.optimizer.neuron_field && ov.optimizer.neuron_field.available);
   function refreshLens() {
-    ovAttr.needsUpdate = true;
+    getOvAttr().needsUpdate = true;
     requestRender();
     if (host.state.lens === ui.lensIndex) { host.updateLensLegend(); host.redraw(); }
   }
   // Binds the selected snapshot's row gains to the lens. `optBound` is set only once the snapshot is settled: its
   // field is drawn, or it has none. A failed request leaves it unbound and is tried again after a growing delay.
   async function bindOptimizer() {
+    const ovAttr = getOvAttr();
     const id = ui.snapId;
     if (ui.optBound === id || ui.optBusy || performance.now() < ui.optRetryAt) return;
     const ov = cur();

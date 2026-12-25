@@ -2840,33 +2840,29 @@ const neuronMat = new THREE.ShaderMaterial({
       float h2 = fract(aMeta.y * 0.61803398875 + layer * 0.137);
       if (h2 > effDens && intensity < 0.93) return;
 
-      // Radius & Angle:
-      // - Dense 1B (uMoESlots == 1): full 360-deg disc R = 14.5 .. 27.0.
-      // - FlexOlmo MoE (uMoESlots > 1):
-      //     * Shared Expert (aSlot == 0 when uHasShared > 0.5): continuous 360-deg inner halo R = 14.3 .. 18.7.
-      //     * Routed Specialist Experts (e = 0 .. N-1): N distinct radial petals R = 20.1 .. 31.4 (or nascent
-      //       coiled launch arc R = 19.85 .. 20.65 when down_proj is still zero-initialized).
-      float rBase;
-      float aFinal;
-      if (uMoESlots < 1.5) {
-        rBase = ${fx(MLP_R_MIN)} + ${fx(MLP_R_MAX - MLP_R_MIN)} * (0.05 + 0.75 * eNorm + 0.20 * aMeta.z);
-        aFinal = ang + (aMeta.z - 0.5) * 0.30 + layer * ${fx(TWIST)};
-      } else if (uHasShared > 0.5 && aSlot < 0.5) {
-        rBase = ${fx(MOE_SHARED_R0)} + ${fx(MOE_SHARED_R1 - MOE_SHARED_R0)} * (0.06 + 0.76 * eNorm + 0.18 * aMeta.z);
-        aFinal = ang + (aMeta.z - 0.5) * 0.26 + layer * ${fx(TWIST)};
-      } else {
-        float expIdx = uHasShared > 0.5 ? (aSlot - 1.0) : aSlot;
-        float nExp = max(1.0, uNumExperts);
-        float secCenter = ((expIdx + 0.5) / nExp) * 6.2831853 + layer * ${fx(TWIST)};
-        float secHalf = (3.14159265 / nExp) * 0.79;
-        aFinal = secCenter + (ang / 3.14159265) * (secHalf * 0.92) + (aMeta.z - 0.5) * 0.05;
-        if (isSeed > 0.5) {
-          rBase = 19.85 + 0.80 * aMeta.z;
+      // Radius = real SwiGLU energy; angle = write direction of the down column in the shared PCA plane;
+      // height above/below the storey floor = gate.up cosine.
+      float rBase = ${fx(MLP_R_MIN)} + ${fx(MLP_R_MAX - MLP_R_MIN)} * (0.05 + 0.75 * eNorm + 0.20 * aMeta.z);
+      float aFinal = ang + (aMeta.z - 0.5) * 0.30 + layer * ${fx(TWIST)};
+      float y = ${fx(LAYER_Y0)} + layer * ${fx(LAYER_DY)} + clamp(gcos, -0.8, 0.8) * 0.95 + (h2 - 0.5) * 0.10;
+      if (uMoESlots > 1.5) {
+        if (uHasShared > 0.5 && aSlot < 0.5) {
+          rBase = ${fx(MOE_SHARED_R0)} + ${fx(MOE_SHARED_R1 - MOE_SHARED_R0)} * (0.06 + 0.76 * eNorm + 0.18 * aMeta.z);
+          aFinal = ang + (aMeta.z - 0.5) * 0.26 + layer * ${fx(TWIST)};
         } else {
-          rBase = ${fx(MOE_PETAL_R0)} + ${fx(MOE_PETAL_R1 - MOE_PETAL_R0)} * (0.05 + 0.76 * eNorm + 0.19 * aMeta.z);
+          float expIdx = uHasShared > 0.5 ? (aSlot - 1.0) : aSlot;
+          float nExp = max(1.0, uNumExperts);
+          float secCenter = ((expIdx + 0.5) / nExp) * 6.2831853 + layer * ${fx(TWIST)};
+          float secHalf = (3.14159265 / nExp) * 0.79;
+          aFinal = secCenter + (ang / 3.14159265) * (secHalf * 0.92) + (aMeta.z - 0.5) * 0.05;
+          rBase = isSeed > 0.5
+            ? (19.85 + 0.80 * aMeta.z)
+            : (${fx(MOE_PETAL_R0)} + ${fx(MOE_PETAL_R1 - MOE_PETAL_R0)} * (0.05 + 0.76 * eNorm + 0.19 * aMeta.z));
+          if (isSeed > 0.5) {
+            y = ${fx(LAYER_Y0)} + layer * ${fx(LAYER_DY)} + clamp(gcos, -0.8, 0.8) * 0.35 + (h2 - 0.5) * 0.10;
+          }
         }
       }
-      float y = ${fx(LAYER_Y0)} + layer * ${fx(LAYER_DY)} + clamp(gcos, -0.8, 0.8) * (isSeed > 0.5 ? 0.35 : 0.95) + (h2 - 0.5) * 0.10;
 
       float trainWave = 0.5 + 0.5 * sin(y * 0.35 - uTime * (1.8 * uPulseSpeed) + aFinal * 2.0);
       float shockDist = abs(y - uShockY);
