@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from orrery import formats, tool_protocol
 from orrery.checkpointing import (
+    _default_mmap,
     capture_rng_state,
     extract_clean_model_state_dict,
     extract_router_pi_integrals,
@@ -985,8 +986,9 @@ def main(argv=None):
     resume_weights = None
     resume_pi_integrals: dict[str, torch.Tensor] | None = None
     clock_reporting = args.max_train_seconds is not None
+    use_mmap = _default_mmap()
     if args.resume:
-        saved = load_state_file(args.resume, map_location="cpu", mmap=True)
+        saved = load_state_file(args.resume, map_location="cpu", mmap=use_mmap)
         previous_config = dict(saved.get("run_config") or {})
         clock_reporting = clock_reporting or bool(saved.get("clock_controlled"))
         previous_config.setdefault("max_validation_examples", None)
@@ -1095,7 +1097,7 @@ def main(argv=None):
         validated_step = step
         return value
     if legacy_best is not None:
-        legacy_weights = load_state_file(legacy_best, mmap=True)
+        legacy_weights = load_state_file(legacy_best, mmap=use_mmap)
         rng = capture_rng_state()
         try:
             if sparse_tuning:
@@ -1238,9 +1240,9 @@ def main(argv=None):
     if sparse_tuning:
         if promoted_dtypes:
             promote_trainable_to_fp32(raw)
-        load_sparse_parameter_state(raw, load_state_file(best_path, mmap=True))
+        load_sparse_parameter_state(raw, load_state_file(best_path, mmap=use_mmap))
     else:
-        raw.load_state_dict(load_state_file(best_path, mmap=True), strict=True)
+        raw.load_state_dict(load_state_file(best_path, mmap=use_mmap), strict=True)
         load_router_pi_integrals(raw, best_pi_integrals)
     if low_rank_tuning:
         export_sparse_lowrank(raw,tokenizer,export_root / "best",metadata,role="best")

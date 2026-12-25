@@ -2476,16 +2476,20 @@ extern "C" __global__ void qknorm_rope_qkv_packed_bwd_bf16_d128(
         dqkv[qkv_base + lane + 64] = f32_to_bf16(inv_rms * (dy2 * w2 - yh2 * mean_dot));
         dqkv[qkv_base + lane + 96] = f32_to_bf16(inv_rms * (dy3 * w3 - yh3 * mean_dot));
 
-        dw0 += dy0 * yh0;
-        dw1 += dy1 * yh1;
-        dw2 += dy2 * yh2;
-        dw3 += dy3 * yh3;
+        if (dw_ptr != nullptr) {
+            dw0 += dy0 * yh0;
+            dw1 += dy1 * yh1;
+            dw2 += dy2 * yh2;
+            dw3 += dy3 * yh3;
+        }
     }
 
-    atomicAdd(dw_ptr + lane,      dw0);
-    atomicAdd(dw_ptr + lane + 32, dw1);
-    atomicAdd(dw_ptr + lane + 64, dw2);
-    atomicAdd(dw_ptr + lane + 96, dw3);
+    if (dw_ptr != nullptr) {
+        atomicAdd(dw_ptr + lane,      dw0);
+        atomicAdd(dw_ptr + lane + 32, dw1);
+        atomicAdd(dw_ptr + lane + 64, dw2);
+        atomicAdd(dw_ptr + lane + 96, dw3);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -4725,6 +4729,8 @@ def _hip_qknorm_rope_qkv_packed_bwd_impl(
     rstd_k: torch.Tensor,
     num_heads: int,
     num_kv_heads: int,
+    need_dqw: bool = True,
+    need_dkw: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     qkvc = qkv.contiguous()
     qwf = qw.float().contiguous()
@@ -4765,8 +4771,16 @@ def _hip_qknorm_rope_qkv_packed_bwd_impl(
         and int(torch.cuda.get_device_properties(qkvc.device).warp_size) == 32
     ):
         dqkv = torch.empty_like(qkvc)
-        dqw = torch.zeros((D,), device=qkvc.device, dtype=torch.float32)
-        dkw = torch.zeros((D,), device=qkvc.device, dtype=torch.float32)
+        dqw = (
+            torch.zeros((D,), device=qkvc.device, dtype=torch.float32)
+            if need_dqw
+            else torch.empty((0,), device=qkvc.device, dtype=torch.float32)
+        )
+        dkw = (
+            torch.zeros((D,), device=qkvc.device, dtype=torch.float32)
+            if need_dkw
+            else torch.empty((0,), device=qkvc.device, dtype=torch.float32)
+        )
         if N_tok > 0:
             n_chunks = (N_tok + 15) // 16
             total_waves = n_chunks * H_tot
@@ -4788,8 +4802,8 @@ def _hip_qknorm_rope_qkv_packed_bwd_impl(
                     ctypes.c_void_p(rq.data_ptr()),
                     ctypes.c_void_p(rk.data_ptr()),
                     ctypes.c_void_p(dqkv.data_ptr()),
-                    ctypes.c_void_p(dqw.data_ptr()),
-                    ctypes.c_void_p(dkw.data_ptr()),
+                    ctypes.c_void_p(dqw.data_ptr() if need_dqw else 0),
+                    ctypes.c_void_p(dkw.data_ptr() if need_dkw else 0),
                     ctypes.c_int32(N_tok),
                     ctypes.c_int32(T),
                     ctypes.c_int32(H_q),
@@ -4813,7 +4827,7 @@ def _hip_qknorm_rope_qkv_packed_bwd_impl(
     c_u = cosf.unsqueeze(1)
     s_u = sinf.unsqueeze(1)
 
-    def _bwd_one(dout, x, w, rstd):
+    def _bwd_one(dout, x, w, rstd, need_dw: bool):
         g = dout.float()
         g1, g2 = g[..., :half], g[..., half:]
         c1, c2 = c_u[..., :half], c_u[..., half:]
@@ -4824,11 +4838,15 @@ def _hip_qknorm_rope_qkv_packed_bwd_impl(
         dy_w = dy * w
         mean_dot = (dy_w * y_hat).mean(dim=-1, keepdim=True)
         dx = (inv_r * (dy_w - y_hat * mean_dot)).to(qkvc.dtype)
-        dw = (dy * y_hat).sum(dim=(0, 1, 2))
+        dw = (
+            (dy * y_hat).sum(dim=(0, 1, 2))
+            if need_dw
+            else torch.empty((0,), device=qkvc.device, dtype=torch.float32)
+        )
         return dx, dw
 
-    dq_in, dqw = _bwd_one(dq_4d, q_4d, qwf, rq_4d)
-    dk_in, dkw = _bwd_one(dk_4d, k_4d, kwf, rk_4d)
+    dq_in, dqw = _bwd_one(dq_4d, q_4d, qwf, rq_4d, bool(need_dqw))
+    dk_in, dkw = _bwd_one(dk_4d, k_4d, kwf, rk_4d, bool(need_dkw))
     dqkv = torch.cat(
         (
             dq_in.transpose(1, 2).reshape(B, T, q_dim),
@@ -4848,7 +4866,8 @@ if _HAS_CUSTOM_OP:
             mutates_args=(),
             schema=(
                 "(Tensor? dq_out, Tensor? dk_out, Tensor? dv_out, Tensor qkv, Tensor qw, Tensor kw, "
-                "Tensor cos, Tensor sin, Tensor rstd_q, Tensor rstd_k, int num_heads, int num_kv_heads) "
+                "Tensor cos, Tensor sin, Tensor rstd_q, Tensor rstd_k, int num_heads, int num_kv_heads, "
+                "bool need_dqw=True, bool need_dkw=True) "
                 "-> (Tensor, Tensor, Tensor)"
             ),
         )
@@ -4865,9 +4884,24 @@ if _HAS_CUSTOM_OP:
             rstd_k: torch.Tensor,
             num_heads: int,
             num_kv_heads: int,
+            need_dqw: bool = True,
+            need_dkw: bool = True,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             return _hip_qknorm_rope_qkv_packed_bwd_impl(
-                dq_out, dk_out, dv_out, qkv, qw, kw, cos, sin, rstd_q, rstd_k, num_heads, num_kv_heads
+                dq_out,
+                dk_out,
+                dv_out,
+                qkv,
+                qw,
+                kw,
+                cos,
+                sin,
+                rstd_q,
+                rstd_k,
+                num_heads,
+                num_kv_heads,
+                need_dqw,
+                need_dkw,
             )
 
         @_rocm_qknorm_rope_qkv_packed_bwd_op.register_fake
@@ -4884,12 +4918,14 @@ if _HAS_CUSTOM_OP:
             rstd_k: torch.Tensor,
             num_heads: int,
             num_kv_heads: int,
+            need_dqw: bool = True,
+            need_dkw: bool = True,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             D = qkv.shape[-1] // (int(num_heads) + 2 * int(num_kv_heads))
             return (
-                torch.empty_like(qkv),
-                torch.empty((D,), device=qkv.device, dtype=torch.float32),
-                torch.empty((D,), device=qkv.device, dtype=torch.float32),
+                torch.empty_like(qkv, memory_format=torch.contiguous_format),
+                torch.empty((D,) if need_dqw else (0,), device=qkv.device, dtype=torch.float32),
+                torch.empty((D,) if need_dkw else (0,), device=qkv.device, dtype=torch.float32),
             )
 
     if not hasattr(getattr(torch.ops, "orrery", None), "rocm_qknorm_rope_qkv_packed_fwd"):
@@ -4949,13 +4985,28 @@ if _HAS_CUSTOM_OP:
 
         def _rocm_qknorm_rope_qkv_packed_autograd_bwd(ctx, dq_out, dk_out, dv_out, _drq, _drk):
             qkv, qw, kw, cos, sin, rstd_q, rstd_k = ctx.saved_tensors
+            need_dqw = bool(ctx.needs_input_grad[1])
+            need_dkw = bool(ctx.needs_input_grad[2])
             dqkv, dqw_f, dkw_f = torch.ops.orrery.rocm_qknorm_rope_qkv_packed_bwd(
-                dq_out, dk_out, dv_out, qkv, qw, kw, cos, sin, rstd_q, rstd_k, ctx.num_heads, ctx.num_kv_heads
+                dq_out,
+                dk_out,
+                dv_out,
+                qkv,
+                qw,
+                kw,
+                cos,
+                sin,
+                rstd_q,
+                rstd_k,
+                ctx.num_heads,
+                ctx.num_kv_heads,
+                need_dqw,
+                need_dkw,
             )
             return (
                 dqkv if ctx.needs_input_grad[0] else None,
-                dqw_f.to(ctx.qw_dtype) if ctx.needs_input_grad[1] else None,
-                dkw_f.to(ctx.kw_dtype) if ctx.needs_input_grad[2] else None,
+                dqw_f.to(ctx.qw_dtype) if need_dqw else None,
+                dkw_f.to(ctx.kw_dtype) if need_dkw else None,
                 None,
                 None,
                 None,

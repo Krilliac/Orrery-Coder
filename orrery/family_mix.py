@@ -354,6 +354,15 @@ class MixedFamilyLoader:
         self._batches: list[int] = [0] * len(self._loaders)
         self._tokens: list[int] = [0] * len(self._loaders)
 
+    @property
+    def _rocm_varlen_bos_id(self) -> int | None:
+        return getattr(self._loaders[0], "_rocm_varlen_bos_id", None) if self._loaders else None
+
+    @_rocm_varlen_bos_id.setter
+    def _rocm_varlen_bos_id(self, value: int | None) -> None:
+        for ld in self._loaders:
+            ld._rocm_varlen_bos_id = value
+
     # -- selection ---------------------------------------------------------------------------------------------
 
     def family_for_call(self, call_index: int) -> int:

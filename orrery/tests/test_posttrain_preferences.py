@@ -179,3 +179,127 @@ def test_cosine_lr_schedule_and_agent_markers_exact_resume(tmp_path):
     b = OrreryForCausalLM.from_pretrained(resumed / "last", local_files_only=True)
     for name, w in a.state_dict().items():
         torch.testing.assert_close(w, b.state_dict()[name], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tune_mode", ["shared-expert-outputs", "sparse-expert-outputs", "full"])
+def test_moe_preferences_aux_loss_free_router_fused_projections_and_resume(tmp_path, tune_mode):
+    from orrery.checkpointing import load_state_file
+    from orrery.configuration_orrery import OrreryConfig
+
+    torch.set_num_threads(1)
+    dense_src, tok = fixture_model(tmp_path)
+    dense_cfg = OrreryConfig.from_pretrained(dense_src, local_files_only=True)
+    moe_cfg = OrreryConfig(
+        **{
+            **dense_cfg.to_dict(),
+            "num_experts": 3,
+            "num_experts_per_tok": 1,
+            "use_shared_expert": True,
+            "shared_intermediate_size": dense_cfg.intermediate_size,
+            "router_aux_loss_coef": 0.0,
+            "use_aux_loss_free_router": False,
+        }
+    )
+    torch.manual_seed(99)
+    moe_model = OrreryForCausalLM(moe_cfg)
+    moe_src = tmp_path / f"moe_src_{tune_mode}"
+    moe_model.save_pretrained(moe_src, safe_serialization=True)
+    tok.save_pretrained(moe_src)
+
+    train, val = tmp_path / f"moe_train_{tune_mode}.jsonl", tmp_path / f"moe_val_{tune_mode}.jsonl"
+    train.write_text(
+        "\n".join(
+            json.dumps({"prompt": f"Solve MoE task {i}", "chosen": "def f(x):\n    return x + 1", "rejected": "pass"})
+            for i in range(4)
+        )
+        + "\n",
+        encoding="utf8",
+    )
+    val.write_text(
+        json.dumps({"prompt": "Validate MoE task", "chosen": "def f(x):\n    return x + 1", "rejected": "pass"}) + "\n",
+        encoding="utf8",
+    )
+
+    common = [
+        "--model", str(moe_src),
+        "--train", str(train),
+        "--validation", str(val),
+        "--steps", "4",
+        "--device", "cpu",
+        "--attn-backend", "auto",
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--max-length", "128",
+        "--head-chunk-size", "16",
+        "--warmup", "1",
+        "--lr-schedule", "cosine",
+        "--tune", tune_mode,
+        "--use-aux-loss-free-router",
+        "--router-bias-update-speed", "0.01",
+        "--router-bias-mode", "pi",
+        "--fused-projections",
+        "--sft-nll-coef", "0.05",
+        "--eval-every", "2",
+        "--save-every", "2",
+        "--log-every", "2",
+        "--lr", "0.001",
+    ]
+    full_out = tmp_path / f"moe_full_{tune_mode}"
+    res_out = tmp_path / f"moe_resumed_{tune_mode}"
+    main(common + ["--out", str(full_out)])
+    main(common + ["--out", str(res_out), "--stop-after-step", "2"])
+
+    mid_state = load_state_file(res_out / "state.pt", mmap=False)
+    if tune_mode == "full":
+        assert "router_pi_integrals" in mid_state and mid_state["router_pi_integrals"], "Expected saved PI integrals"
+        assert any(t.abs().sum().item() > 0.0 for t in mid_state["router_pi_integrals"].values())
+        assert any(
+            t.abs().sum().item() > 0.0 for k, t in mid_state["model"].items() if k.endswith(".exp_probs_b")
+        ), "Expected non-zero exp_probs_b router bias updates under --tune full"
+    elif tune_mode == "sparse-expert-outputs":
+        assert any(
+            t.abs().sum().item() > 0.0 for k, t in mid_state["model"].items() if k.endswith("._expert_load_integral")
+        ), "Expected non-zero sparse PI integrals under --tune sparse-expert-outputs"
+        assert any(
+            t.abs().sum().item() > 0.0 for k, t in mid_state["model"].items() if k.endswith(".exp_probs_b")
+        ), "Expected non-zero exp_probs_b router bias updates under --tune sparse-expert-outputs"
+
+    main(common + ["--out", str(res_out), "--resume", str(res_out / "state.pt")])
+
+    a = OrreryForCausalLM.from_pretrained(full_out / "last", local_files_only=True)
+    b = OrreryForCausalLM.from_pretrained(res_out / "last", local_files_only=True)
+    a_best = OrreryForCausalLM.from_pretrained(full_out / "best", local_files_only=True)
+    b_best = OrreryForCausalLM.from_pretrained(res_out / "best", local_files_only=True)
+    orig_sd = moe_model.state_dict()
+    trainable_changed = False
+    bias_changed = False
+    for name, w in a.state_dict().items():
+        torch.testing.assert_close(w, b.state_dict()[name], atol=0, rtol=0)
+        torch.testing.assert_close(a_best.state_dict()[name], b_best.state_dict()[name], atol=0, rtol=0)
+        assert not name.endswith(".gate_up_proj.weight") and not name.endswith(".qkv_proj.weight")
+        if name.endswith(".exp_probs_b"):
+            if float(w.abs().sum().item()) > 0.0:
+                bias_changed = True
+        elif tune_mode == "shared-expert-outputs":
+            if ".shared_expert.down_proj.weight" in name:
+                if not torch.equal(w, orig_sd[name]):
+                    trainable_changed = True
+            elif name in orig_sd:
+                torch.testing.assert_close(w, orig_sd[name], atol=0, rtol=0)
+        elif tune_mode == "sparse-expert-outputs":
+            if ".experts." in name and name.endswith(".down_proj.weight"):
+                if not torch.equal(w, orig_sd[name]):
+                    trainable_changed = True
+            elif ".shared_expert." in name and name in orig_sd:
+                torch.testing.assert_close(w, orig_sd[name], atol=0, rtol=0)
+        else:
+            if name in orig_sd and not torch.equal(w, orig_sd[name]):
+                trainable_changed = True
+    assert trainable_changed, f"Expected trainable parameters to update under --tune {tune_mode}"
+    if tune_mode in ("sparse-expert-outputs", "full"):
+        assert bias_changed, f"Expected non-zero exp_probs_b in exported model under --tune {tune_mode}"
+    else:
+        assert not bias_changed, "Expected frozen router exp_probs_b to remain zero under --tune shared-expert-outputs"
+    assert a.config.use_aux_loss_free_router is True
+    assert a.config.router_bias_update_speed == pytest.approx(0.01)
+    assert a.config.router_bias_mode == "pi"
