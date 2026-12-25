@@ -6032,11 +6032,11 @@ def _main_body(
     cache_w_scales_active = bool(getattr(args, "ocp_fp8_cache_weight_scales", False))
     cache_fp8_w_active = bool(getattr(args, "ocp_fp8_cache_weights", False))
 
-    def _sync_ocp_fp8_weight_scales(*, bump: bool = True) -> None:
+    def _sync_ocp_fp8_weight_scales(*, bump: bool = True, trainable_only: bool = False) -> None:
         if ocp_fp8_converted <= 0:
             return
         if bump and bump_ocp_fp8_weight_generation is not None:
-            bump_ocp_fp8_weight_generation(model)
+            bump_ocp_fp8_weight_generation(model, trainable_only=trainable_only)
         if refresh_ocp_fp8_weight_scales is not None and (cache_w_scales_active or cache_fp8_w_active) and ocp_fp8_currently_enabled:
             refresh_ocp_fp8_weight_scales(model)
 
@@ -8038,7 +8038,7 @@ def _main_body(
                         snoo_rec = snoo.step(model)
                         if snoo_rec is not None and is_main_process:
                             _log_event("snoo", step=step + 1, tokens=tokens_seen, **snoo_rec)
-                    _sync_ocp_fp8_weight_scales(bump=True)
+                    _sync_ocp_fp8_weight_scales(bump=True, trainable_only=(snoo is None))
                 # The new weights, step number, counters and loader cursor become the step boundary together. The
                 # state stays checkpoint-ineligible (still "inside the optimizer step") until all of them are
                 # published, so an interrupt in between saves nothing rather than new weights under the old label.

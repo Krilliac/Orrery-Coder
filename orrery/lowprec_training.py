@@ -1426,8 +1426,16 @@ class OrreryFP8Linear(nn.Linear):
         if prev is not None and prev != recipe:
             if self._weight_scale_cache.cached_sw is not None:
                 self._weight_scale_cache.invalidate(bump_generation=True)
-            if self.cache_weight_scales and self.weight is not None:
-                self._init_scale_buffers_from_weight()
+            if recipe == "mxfp8":
+                self._buffers["_fp8_sw_buf"] = None
+                self._buffers["_fp8_inv_sw_buf"] = None
+                self._clear_weight_buffers()
+                if self.cache_fp8_weights and self.weight is not None:
+                    self.refresh_fp8_weight_cache()
+            else:
+                self.clear_fp8_weight_cache()
+                if self.cache_weight_scales and self.weight is not None:
+                    self._init_scale_buffers_from_weight()
 
     @property
     def weight_generation(self) -> int:
@@ -1485,13 +1493,51 @@ class OrreryFP8Linear(nn.Linear):
     def _cache_bwd_weight(self) -> bool:
         return self.cache_fp8_weights and self.cache_weights_mode in ("both", "bwd")
 
-    def _weight_buffers_missing(self) -> bool:
-        if not self.cache_fp8_weights or self._fp8_recipe != "tensorwise" or not self.fp8_enabled:
+    def _scale_buffers_missing(self) -> bool:
+        if not self.cache_weight_scales or self._fp8_recipe == "mxfp8" or not self.fp8_enabled or self.weight is None:
             return False
-        if self._cache_bwd_weight() and self._buffers.get("_fp8_wtq_buf") is None:
-            return True
-        if self._cache_fwd_weight() and self._buffers.get("_fp8_wq_buf") is None:
-            return True
+        cur_sw = self._buffers.get("_fp8_sw_buf")
+        cur_inv = self._buffers.get("_fp8_inv_sw_buf")
+        want_shape = self._scale_shape()
+        return (
+            cur_sw is None
+            or cur_inv is None
+            or cur_sw.device != self.weight.device
+            or cur_inv.device != self.weight.device
+            or tuple(cur_sw.shape) != want_shape
+            or tuple(cur_inv.shape) != want_shape
+            or cur_sw.dtype != torch.float32
+            or cur_inv.dtype != torch.float32
+        )
+
+    def _weight_buffers_missing(self) -> bool:
+        if not self.cache_fp8_weights or self._fp8_recipe != "tensorwise" or not self.fp8_enabled or self.weight is None:
+            return False
+        w = self.weight
+        w_shape = (
+            (int(w.shape[0]), int(w.shape[1]))
+            if w.ndim == 2
+            else (int(w.numel() // max(1, w.shape[-1])), int(w.shape[-1]))
+        )
+        wt_shape = (w_shape[1], w_shape[0])
+        if self._cache_bwd_weight():
+            wtq = self._buffers.get("_fp8_wtq_buf")
+            if (
+                wtq is None
+                or wtq.device != w.device
+                or tuple(wtq.shape) != wt_shape
+                or wtq.dtype != OCP_FP8_FWD_DTYPE
+            ):
+                return True
+        if self._cache_fwd_weight():
+            wq = self._buffers.get("_fp8_wq_buf")
+            if (
+                wq is None
+                or wq.device != w.device
+                or tuple(wq.shape) != w_shape
+                or wq.dtype != OCP_FP8_FWD_DTYPE
+            ):
+                return True
         return False
 
     @torch.no_grad()
@@ -1669,9 +1715,11 @@ class OrreryFP8Linear(nn.Linear):
             return None
         key_before = self._weight_scale_cache.cached_key
         sw, inv_sw = self._weight_scale_cache.get_or_compute(self.weight, self._fp8_recipe)
-        self._sync_scale_buffers(sw, inv_sw)
+        key_changed = self._weight_scale_cache.cached_key != key_before
+        if key_changed or self._scale_buffers_missing():
+            self._sync_scale_buffers(sw, inv_sw)
         if self.cache_fp8_weights and self._fp8_recipe == "tensorwise" and (
-            self._weight_scale_cache.cached_key != key_before or self._weight_buffers_missing()
+            key_changed or self._weight_buffers_missing()
         ):
             self._sync_weight_buffers(sw, inv_sw)
         return sw, inv_sw
@@ -1799,8 +1847,15 @@ class OrreryFP8Linear(nn.Linear):
                 if sw is None or inv_sw is None:
                     sw, inv_sw = self._weight_scale_cache.get_or_compute(self.weight, self._fp8_recipe)
             else:
+                key_before = self._weight_scale_cache.cached_key
                 sw, inv_sw = self._weight_scale_cache.get_or_compute(self.weight, self._fp8_recipe)
-                self._sync_scale_buffers(sw, inv_sw)
+                key_changed = self._weight_scale_cache.cached_key != key_before
+                if key_changed or self._scale_buffers_missing():
+                    self._sync_scale_buffers(sw, inv_sw)
+                if self.cache_fp8_weights and self._fp8_recipe == "tensorwise" and (
+                    key_changed or self._weight_buffers_missing()
+                ):
+                    self._sync_weight_buffers(sw, inv_sw)
         else:
             w_2d = self.weight if self.weight.ndim == 2 else self.weight.reshape(-1, self.weight.shape[-1])
             sw, inv_sw = _compute_fp8_weight_scale(w_2d, self._fp8_recipe, OCP_FP8_FWD_DTYPE, OCP_E4M3_MAX)
@@ -1828,9 +1883,11 @@ class OrreryFP8Linear(nn.Linear):
             else:
                 key_before = self._weight_scale_cache.cached_key
                 cached_sw, cached_inv_sw = self._weight_scale_cache.get_or_compute(self.weight, self._fp8_recipe)
-                self._sync_scale_buffers(cached_sw, cached_inv_sw)
+                key_changed = self._weight_scale_cache.cached_key != key_before
+                if key_changed or self._scale_buffers_missing():
+                    self._sync_scale_buffers(cached_sw, cached_inv_sw)
                 if self.cache_fp8_weights and self._fp8_recipe == "tensorwise":
-                    if self._weight_scale_cache.cached_key != key_before or self._weight_buffers_missing():
+                    if key_changed or self._weight_buffers_missing():
                         self._sync_weight_buffers(cached_sw, cached_inv_sw)
                     cached_wq = self._buffers.get("_fp8_wq_buf")
                     cached_wtq = self._buffers.get("_fp8_wtq_buf")
@@ -2015,11 +2072,20 @@ def convert_to_ocp_fp8_linear(
     return len(targets)
 
 
-def bump_ocp_fp8_weight_generation(model: nn.Module) -> int:
-    """Increment ``weight_generation`` and drop cached weight scales on all ``OrreryFP8Linear`` modules."""
+def bump_ocp_fp8_weight_generation(model: nn.Module, *, trainable_only: bool = False) -> int:
+    """Increment ``weight_generation`` and drop cached weight scales on ``OrreryFP8Linear`` modules.
+
+    When ``trainable_only=True``, frozen modules (``mod.weight is not None and not mod.weight.requires_grad``)
+    preserve their existing ``weight_generation`` so unchanged frozen FP8 weight/scale caches are not re-quantized
+    every optimizer step. In-place parameter writes (``weight._version``), storage swaps (``id``/``data_ptr``),
+    ``_load_from_state_dict``, ``_apply``, and ``set_ocp_fp8_enabled`` still invalidate automatically.
+    """
     count = 0
     for mod in model.modules():
         if getattr(mod, "_is_orrery_ocp_fp8_linear", False):
+            w = getattr(mod, "weight", None)
+            if trainable_only and w is not None and not w.requires_grad:
+                continue
             mod._weight_scale_cache.invalidate(bump_generation=True)
             count += 1
     return count

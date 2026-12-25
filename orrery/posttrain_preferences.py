@@ -19,9 +19,12 @@ from transformers import PreTrainedTokenizerFast
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from orrery.checkpointing import (
+    _default_mmap,
     capture_rng_state,
     extract_clean_model_state_dict,
+    extract_router_pi_integrals,
     find_non_finite_tensors,
+    load_router_pi_integrals,
     load_state_file,
     restore_rng_state,
 )
@@ -381,6 +384,16 @@ def build_parser():
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--attn-backend", choices=("auto", "cudnn", "efficient", "math"), default="cudnn")
     p.add_argument("--grad-checkpoint", action="store_true")
+    p.add_argument("--fused-projections", action="store_true",
+                   help="Pack GQA q/k/v into qkv_proj and SwiGLU gate/up into gate_up_proj during reference scoring and training, unfusing cleanly on export.")
+    p.add_argument("--use-aux-loss-free-router", action="store_true",
+                   help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
+    p.add_argument("--router-bias-update-speed", type=float, default=None,
+                   help="Step size for aux-loss-free router bias updates (implies --use-aux-loss-free-router)")
+    p.add_argument("--router-bias-mode", choices=("sign", "pi"), default=None,
+                   help="Feedback controller for aux-loss-free MoE router bias updates ('sign' or 'pi'; implies --use-aux-loss-free-router)")
+    p.add_argument("--router-aux-loss-coef", type=float, default=None,
+                   help="Override router_aux_loss_coef on the loaded MoE model (e.g. 0.0 with --use-aux-loss-free-router)")
     p.add_argument("--resume", type=Path)
     p.add_argument("--stop-after-step", type=int)
     return p
@@ -397,6 +410,14 @@ def main(argv=None):
         raise ValueError("--simpo-gamma must be finite and non-negative")
     if not math.isfinite(args.sft_nll_coef) or args.sft_nll_coef < 0.0:
         raise ValueError("--sft-nll-coef must be finite and non-negative")
+    if args.router_bias_update_speed is not None and (
+        not math.isfinite(args.router_bias_update_speed) or args.router_bias_update_speed < 0.0
+    ):
+        raise ValueError("--router-bias-update-speed must be finite and non-negative")
+    if args.router_aux_loss_coef is not None and (
+        not math.isfinite(args.router_aux_loss_coef) or args.router_aux_loss_coef < 0.0
+    ):
+        raise ValueError("--router-aux-loss-coef must be finite and non-negative")
     if args.loss_type == "simpo" and args.reference is not None:
         raise ValueError("--reference cannot be used with --loss-type simpo (SimPO is reference-free)")
     if args.stop_after_step is not None and not 0 < args.stop_after_step <= args.steps:
@@ -433,6 +454,8 @@ def main(argv=None):
             "model", "reference", "train", "validation", "out", "resume", "stop_after_step",
             "max_pairs_per_prompt", "allow_agent_markers", "lr_schedule", "tune",
             "loss_type", "simpo_gamma", "sft_nll_coef",
+            "fused_projections", "use_aux_loss_free_router", "router_bias_update_speed",
+            "router_bias_mode", "router_aux_loss_coef",
         )
     }
     if args.max_pairs_per_prompt != 1:  # absent at the default so older checkpoints still resume
@@ -449,18 +472,39 @@ def main(argv=None):
         config["simpo_gamma"] = args.simpo_gamma
     if args.sft_nll_coef != 0.0:
         config["sft_nll_coef"] = args.sft_nll_coef
+    if args.fused_projections:
+        config["fused_projections"] = True
+    wants_alf = bool(
+        args.use_aux_loss_free_router
+        or args.router_bias_update_speed is not None
+        or args.router_bias_mode is not None
+    )
+    if wants_alf:
+        config["use_aux_loss_free_router"] = True
+    if args.router_bias_update_speed is not None:
+        config["router_bias_update_speed"] = args.router_bias_update_speed
+    if args.router_bias_mode is not None:
+        config["router_bias_mode"] = args.router_bias_mode
+    if args.router_aux_loss_coef is not None:
+        config["router_aux_loss_coef"] = args.router_aux_loss_coef
     sparse_tuning = args.tune != "full"
     policy_cfg = OrreryConfig.from_pretrained(args.model, local_files_only=True)
     if policy_cfg.use_engram or policy_cfg.max_position_embeddings < args.max_length:
         raise ValueError("Preference training requires a non-Engram policy with sufficient context")
     if policy_cfg.vocab_size != len(tokenizer):
         raise ValueError("Policy vocabulary and tokenizer differ")
+    if (wants_alf or args.router_aux_loss_coef is not None) and policy_cfg.num_experts <= 1:
+        raise ValueError("Aux-loss-free router options require a model with routed experts")
     if sparse_tuning:
         if policy_cfg.num_experts <= 1:
             raise ValueError(f"--tune {args.tune} requires a model with routed experts")
         if args.tune == "sparse-expert-outputs":
-            use_alf_cfg = bool(getattr(policy_cfg, "use_aux_loss_free_router", False))
-            coef_cfg = float(getattr(policy_cfg, "router_aux_loss_coef", 0.0))
+            use_alf_cfg = bool(getattr(policy_cfg, "use_aux_loss_free_router", False)) or wants_alf
+            coef_cfg = (
+                float(args.router_aux_loss_coef)
+                if args.router_aux_loss_coef is not None
+                else float(getattr(policy_cfg, "router_aux_loss_coef", 0.0))
+            )
             if not use_alf_cfg and (not math.isfinite(coef_cfg) or coef_cfg <= 0.0):
                 raise ValueError(
                     "Sparse router tuning requires a positive finite router auxiliary loss coefficient "
@@ -468,6 +512,21 @@ def main(argv=None):
                 )
             if use_alf_cfg and (not math.isfinite(coef_cfg) or coef_cfg < 0.0):
                 raise ValueError("router_aux_loss_coef must be finite and non-negative")
+    use_mmap = _default_mmap()
+
+    def _apply_router_opts(m: OrreryForCausalLM) -> None:
+        if wants_alf:
+            m.enable_aux_loss_free_router(
+                speed=args.router_bias_update_speed,
+                router_aux_loss_coef=args.router_aux_loss_coef,
+                mode=args.router_bias_mode,
+            )
+        elif args.router_aux_loss_coef is not None:
+            coef = float(args.router_aux_loss_coef)
+            m.config.router_aux_loss_coef = coef
+            for mod in m.modules():
+                if hasattr(mod, "router_aux_loss_coef"):
+                    mod.router_aux_loss_coef = coef
     load_dtype_kwargs = {"dtype": "auto"} if (sparse_tuning and device.type == "cuda") else {"dtype": torch.float32}
     source_sha = checkpoint_fingerprint(args.model)
     if is_simpo:
@@ -484,7 +543,7 @@ def main(argv=None):
     else:
         score_path = args.out / "reference_scores.pt"
         if args.resume:
-            cached = load_state_file(score_path, mmap=True)
+            cached = load_state_file(score_path, mmap=use_mmap)
             if cached["config"] != config or len(cached["train"]) != len(train) or len(cached["validation"]) != len(validation):
                 raise ValueError("Reference scores do not match the source checkpoints, data or run configuration")
             train_scores, val_scores = cached["train"], cached["validation"]
@@ -492,18 +551,29 @@ def main(argv=None):
             reference = OrreryForCausalLM.from_pretrained(reference_path, local_files_only=True, **load_dtype_kwargs).to(device).eval()
             if reference.config.use_engram or reference.config.max_position_embeddings < args.max_length:
                 raise ValueError("Preference training requires a non-Engram reference with sufficient context")
+            if args.fused_projections:
+                reference.fuse_projections()
             reference.requires_grad_(False)
             set_attention_backend(reference, args.attn_backend)
             def precompute(rows):
                 scores = []
+                pending_gpu: list[torch.Tensor] = []
+                def _flush_pending() -> None:
+                    if not pending_gpu:
+                        return
+                    values = torch.cat(pending_gpu, dim=0).cpu().tolist()
+                    pending_gpu.clear()
+                    if not all(math.isfinite(value) for pair in values for value in pair):
+                        raise ValueError("Frozen reference scores are nonfinite")
+                    scores.extend(values)
                 with torch.no_grad():
                     for start in range(0, len(rows), args.batch_size):
                         selected = rows[start:start + args.batch_size]
                         c, r = score_pairs(reference, tokenizer, selected, device, args.head_chunk_size)
-                        values = torch.stack([c, r], dim=1).cpu().tolist()
-                        if not all(math.isfinite(value) for pair in values for value in pair):
-                            raise ValueError("Frozen reference scores are nonfinite")
-                        scores.extend(values)
+                        pending_gpu.append(torch.stack([c, r], dim=1))
+                        if len(pending_gpu) >= 512:
+                            _flush_pending()
+                    _flush_pending()
                 return scores
             train_scores, val_scores = precompute(train), precompute(validation)
             _atomic_torch_save({"config": config, "train": train_scores, "validation": val_scores}, score_path)
@@ -521,6 +591,9 @@ def main(argv=None):
         raise ValueError("Preference training requires a non-Engram policy with sufficient context")
     if policy.config.vocab_size != len(tokenizer):
         raise ValueError("Policy vocabulary and tokenizer differ")
+    _apply_router_opts(policy)
+    if args.fused_projections:
+        policy.fuse_projections()
     policy.tie_weights()
     policy.reset_aux_loss_free_router_accumulators()
     tuning_counts = None
@@ -541,9 +614,10 @@ def main(argv=None):
     step, epoch, cursor, best_step, best_loss = 0, 0, 0, 0, math.inf
     state_path, best_path = args.out / "state.pt", args.out / "best_weights.pt"
     best_reference = None
-    legacy_weights = resume_weights = None
+    best_pi_integrals: dict[str, torch.Tensor] | None = None
+    legacy_weights = resume_weights = resume_pi_integrals = None
     if args.resume:
-        saved = load_state_file(args.resume, mmap=True)
+        saved = load_state_file(args.resume, mmap=use_mmap)
         if saved["config"] != config:
             raise ValueError("Preference resume configuration or input fingerprints changed")
         if sparse_tuning:
@@ -552,17 +626,20 @@ def main(argv=None):
             load_sparse_parameter_state(policy, saved["model"])
         else:
             policy.load_state_dict(saved["model"], strict=True)
+            load_router_pi_integrals(policy, saved.get("router_pi_integrals"))
         optimizer.load_state_dict(saved["optimizer"])
         step, epoch, cursor = saved["step"], saved["epoch"], saved["cursor"]
         best_step, best_loss = saved["best_step"], saved["best_loss"]
         best_reference = saved.get("best_reference")
+        best_pi_integrals = saved.get("best_router_pi_integrals")
         if best_reference is not None:
             best_path = best_blob_path(args.out, best_reference)
         else:
             if not best_path.is_file():
                 raise ValueError("Legacy resume needs best_weights.pt in --out")
-            legacy_weights = load_state_file(best_path, mmap=True)
+            legacy_weights = load_state_file(best_path, mmap=use_mmap)
             resume_weights = saved["model"]
+            resume_pi_integrals = saved.get("router_pi_integrals")
         restore_rng_state(saved["rng"])
         del saved
     def log(record):
@@ -570,7 +647,7 @@ def main(argv=None):
             handle.write(json.dumps(record) + "\n")
         print(json.dumps(record), flush=True)
     def validate():
-        nonlocal best_loss, best_step, best_reference, best_path
+        nonlocal best_loss, best_step, best_reference, best_path, best_pi_integrals
         result = evaluate_preferences(
             policy,
             tokenizer,
@@ -589,6 +666,8 @@ def main(argv=None):
                 raise ValueError("Refusing to save nonfinite preference weights")
             best_loss, best_step = result["loss"], step
             blob = sparse_parameter_state(policy) if sparse_tuning else extract_clean_model_state_dict(policy)
+            if not sparse_tuning:
+                best_pi_integrals = extract_router_pi_integrals(policy) or None
             best_reference = write_best_blob(blob, args.out, step)
             best_path = best_blob_path(args.out, best_reference)
         log(dict(event="validation", step=step, **result))
@@ -604,6 +683,12 @@ def main(argv=None):
                        "rng": capture_rng_state()}
         if sparse_tuning:
             payload["model_state_kind"] = args.tune
+        else:
+            pi_integrals = extract_router_pi_integrals(policy)
+            if pi_integrals:
+                payload["router_pi_integrals"] = pi_integrals
+            if best_pi_integrals:
+                payload["best_router_pi_integrals"] = best_pi_integrals
         _atomic_torch_save(payload, state_path)
     if legacy_weights is not None:
         rng = capture_rng_state()
@@ -633,8 +718,9 @@ def main(argv=None):
                 load_sparse_parameter_state(policy, resume_weights)
             else:
                 policy.load_state_dict(resume_weights, strict=True)
+                load_router_pi_integrals(policy, resume_pi_integrals)
             restore_rng_state(rng)
-        del legacy_weights, resume_weights
+        del legacy_weights, resume_weights, resume_pi_integrals
         save()
     initial = validate() if step == 0 else None
     policy.train()
@@ -784,15 +870,22 @@ def main(argv=None):
         metadata.update(tune=args.tune, trainable_parameters=tuning_counts)
     if promoted_dtypes:
         restore_param_dtypes(policy, promoted_dtypes)
+    if args.fused_projections:
+        policy.unfuse_projections()
     export_model(policy, tokenizer, args.out / "last", metadata)
+    if args.fused_projections:
+        policy.fuse_projections()
     if sparse_tuning:
         if promoted_dtypes:
             promote_trainable_to_fp32(policy)
-        load_sparse_parameter_state(policy, load_state_file(best_path, mmap=True))
+        load_sparse_parameter_state(policy, load_state_file(best_path, mmap=use_mmap))
         if promoted_dtypes:
             restore_param_dtypes(policy, promoted_dtypes)
     else:
-        policy.load_state_dict(load_state_file(best_path, mmap=True), strict=True)
+        policy.load_state_dict(load_state_file(best_path, mmap=use_mmap), strict=True)
+        load_router_pi_integrals(policy, best_pi_integrals)
+    if args.fused_projections:
+        policy.unfuse_projections()
     export_model(policy, tokenizer, args.out / "best", metadata)
     log({"event": "complete", "step": step, "best_step": best_step, "export": str(args.out / "best")})
     return metadata
