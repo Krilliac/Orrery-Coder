@@ -1070,7 +1070,8 @@ extern "C" __global__ void fp8_amax_partials_f32(
     }
 }
 
-__device__ __forceinline__ void quantize_e4m3_bf16_core(
+template <bool IS_E5M2>
+__device__ __forceinline__ void quantize_row_bf16_core(
     const uint16_t* __restrict__ x, float inv_scale, uint8_t* __restrict__ out, int64_t n
 ) {
     const int64_t gtid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1087,21 +1088,29 @@ __device__ __forceinline__ void quantize_e4m3_bf16_core(
             bf16x2_to_f32(pk.z, f4, f5);
             bf16x2_to_f32(pk.w, f6, f7);
             uint2 res;
-            res.x = pack4_ocp_e4m3(f0 * inv_scale, f1 * inv_scale, f2 * inv_scale, f3 * inv_scale);
-            res.y = pack4_ocp_e4m3(f4 * inv_scale, f5 * inv_scale, f6 * inv_scale, f7 * inv_scale);
+            if constexpr (IS_E5M2) {
+                res.x = pack4_ocp_e5m2(f0 * inv_scale, f1 * inv_scale, f2 * inv_scale, f3 * inv_scale);
+                res.y = pack4_ocp_e5m2(f4 * inv_scale, f5 * inv_scale, f6 * inv_scale, f7 * inv_scale);
+            } else {
+                res.x = pack4_ocp_e4m3(f0 * inv_scale, f1 * inv_scale, f2 * inv_scale, f3 * inv_scale);
+                res.y = pack4_ocp_e4m3(f4 * inv_scale, f5 * inv_scale, f6 * inv_scale, f7 * inv_scale);
+            }
             ov[i] = res;
         }
         for (int64_t i = (n8 << 3) + gtid; i < n; i += stride) {
-            out[i] = cvt1_ocp_e4m3(bf16_to_f32(x[i]) * inv_scale);
+            float v = bf16_to_f32(x[i]) * inv_scale;
+            out[i] = IS_E5M2 ? cvt1_ocp_e5m2(v) : cvt1_ocp_e4m3(v);
         }
     } else {
         for (int64_t i = gtid; i < n; i += stride) {
-            out[i] = cvt1_ocp_e4m3(bf16_to_f32(x[i]) * inv_scale);
+            float v = bf16_to_f32(x[i]) * inv_scale;
+            out[i] = IS_E5M2 ? cvt1_ocp_e5m2(v) : cvt1_ocp_e4m3(v);
         }
     }
 }
 
-__device__ __forceinline__ void quantize_e4m3_f32_core(
+template <bool IS_E5M2>
+__device__ __forceinline__ void quantize_row_f32_core(
     const float* __restrict__ x, float inv_scale, uint8_t* __restrict__ out, int64_t n
 ) {
     const int64_t gtid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1112,14 +1121,20 @@ __device__ __forceinline__ void quantize_e4m3_f32_core(
         const int64_t n4 = n >> 2;
         for (int64_t i = gtid; i < n4; i += stride) {
             float4 v = xv[i];
-            ov[i] = pack4_ocp_e4m3(v.x * inv_scale, v.y * inv_scale, v.z * inv_scale, v.w * inv_scale);
+            if constexpr (IS_E5M2) {
+                ov[i] = pack4_ocp_e5m2(v.x * inv_scale, v.y * inv_scale, v.z * inv_scale, v.w * inv_scale);
+            } else {
+                ov[i] = pack4_ocp_e4m3(v.x * inv_scale, v.y * inv_scale, v.z * inv_scale, v.w * inv_scale);
+            }
         }
         for (int64_t i = (n4 << 2) + gtid; i < n; i += stride) {
-            out[i] = cvt1_ocp_e4m3(x[i] * inv_scale);
+            float v = x[i] * inv_scale;
+            out[i] = IS_E5M2 ? cvt1_ocp_e5m2(v) : cvt1_ocp_e4m3(v);
         }
     } else {
         for (int64_t i = gtid; i < n; i += stride) {
-            out[i] = cvt1_ocp_e4m3(x[i] * inv_scale);
+            float v = x[i] * inv_scale;
+            out[i] = IS_E5M2 ? cvt1_ocp_e5m2(v) : cvt1_ocp_e4m3(v);
         }
     }
 }
@@ -1138,7 +1153,7 @@ extern "C" __global__ void fp8_quantize_e4m3_bf16(
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         scale_out[0] = scale;
     }
-    quantize_e4m3_bf16_core(x, inv_scale, out, n);
+    quantize_row_bf16_core<false>(x, inv_scale, out, n);
 }
 
 extern "C" __global__ void fp8_quantize_e4m3_f32(
@@ -1155,7 +1170,41 @@ extern "C" __global__ void fp8_quantize_e4m3_f32(
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         scale_out[0] = scale;
     }
-    quantize_e4m3_f32_core(x, inv_scale, out, n);
+    quantize_row_f32_core<false>(x, inv_scale, out, n);
+}
+
+extern "C" __global__ void fp8_quantize_e5m2_bf16(
+    const uint16_t* __restrict__ x,
+    const uint32_t* __restrict__ partials,
+    uint8_t* __restrict__ out,
+    float* __restrict__ scale_out,
+    int64_t n,
+    int n_partials
+) {
+    __shared__ uint32_t smem[16];
+    float scale, inv_scale;
+    resolve_fp8_scale_from_partials(partials, n_partials, 57344.0f, smem, scale, inv_scale);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        scale_out[0] = scale;
+    }
+    quantize_row_bf16_core<true>(x, inv_scale, out, n);
+}
+
+extern "C" __global__ void fp8_quantize_e5m2_f32(
+    const float* __restrict__ x,
+    const uint32_t* __restrict__ partials,
+    uint8_t* __restrict__ out,
+    float* __restrict__ scale_out,
+    int64_t n,
+    int n_partials
+) {
+    __shared__ uint32_t smem[16];
+    float scale, inv_scale;
+    resolve_fp8_scale_from_partials(partials, n_partials, 57344.0f, smem, scale, inv_scale);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        scale_out[0] = scale;
+    }
+    quantize_row_f32_core<true>(x, inv_scale, out, n);
 }
 
 extern "C" __global__ void fp8_quantize_e4m3_with_scale_bf16(
@@ -1165,7 +1214,7 @@ extern "C" __global__ void fp8_quantize_e4m3_with_scale_bf16(
     int64_t n
 ) {
     float inv_scale = inv_scale_ptr[0];
-    quantize_e4m3_bf16_core(x, inv_scale, out, n);
+    quantize_row_bf16_core<false>(x, inv_scale, out, n);
 }
 
 extern "C" __global__ void fp8_quantize_e4m3_with_scale_f32(
@@ -1175,7 +1224,7 @@ extern "C" __global__ void fp8_quantize_e4m3_with_scale_f32(
     int64_t n
 ) {
     float inv_scale = inv_scale_ptr[0];
-    quantize_e4m3_f32_core(x, inv_scale, out, n);
+    quantize_row_f32_core<false>(x, inv_scale, out, n);
 }
 
 // Zero-bank-conflict XOR swizzle for uint32_t tile[64][16] (4096 bytes, 0 padding):
@@ -1936,6 +1985,96 @@ extern "C" __global__ void swiglu_bwd_xtq_and_amax_bf16(
     }
 }
 
+// Row-only SwiGLU backward -> OCP FP8 e5m2 (zero LDS, zero transpose writes; used for frozen weights).
+extern "C" __global__ void swiglu_bwd_fp8_e5m2_bf16(
+    const uint16_t* __restrict__ d_swiglu,
+    const uint16_t* __restrict__ gate_up,
+    const uint32_t* __restrict__ partials,
+    uint8_t* __restrict__ dyq_out,
+    float* __restrict__ scale_out,
+    int M,
+    int I,
+    int n_partials
+) {
+    __shared__ uint32_t smem[16];
+    float scale, inv_scale;
+    resolve_fp8_scale_from_partials(partials, n_partials, 57344.0f, smem, scale, inv_scale);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        scale_out[0] = scale;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    if (
+        ((I & 7) == 0)
+        && ((reinterpret_cast<uintptr_t>(d_swiglu) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(gate_up) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(dyq_out) & 7u) == 0u)
+    ) {
+        const int i8_stride = I >> 3;
+        const int row_u4 = I >> 2;
+        const uint4* ds_v = reinterpret_cast<const uint4*>(d_swiglu);
+        const uint4* gu_v = reinterpret_cast<const uint4*>(gate_up);
+        uint2* ov = reinterpret_cast<uint2*>(dyq_out);
+        for (int r = static_cast<int>(blockIdx.x); r < M; r += static_cast<int>(gridDim.x)) {
+            const int64_t ds_base = static_cast<int64_t>(r) * i8_stride;
+            const int64_t row_base = static_cast<int64_t>(r) * row_u4;
+            for (int c8 = tid; c8 < i8_stride; c8 += static_cast<int>(blockDim.x)) {
+                uint4 dpk = ds_v[ds_base + c8];
+                uint4 gpk = gu_v[row_base + c8];
+                uint4 upk = gu_v[row_base + i8_stride + c8];
+                uint32_t d_w[4] = {dpk.x, dpk.y, dpk.z, dpk.w};
+                uint32_t g_w[4] = {gpk.x, gpk.y, gpk.z, gpk.w};
+                uint32_t u_w[4] = {upk.x, upk.y, upk.z, upk.w};
+                uint32_t qg_w[2], qu_w[2];
+                #pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    float d0, d1, g0, g1, u0, u1;
+                    bf16x2_to_f32(d_w[half * 2 + 0], d0, d1);
+                    bf16x2_to_f32(g_w[half * 2 + 0], g0, g1);
+                    bf16x2_to_f32(u_w[half * 2 + 0], u0, u1);
+                    float s0 = fast_sigmoid_f32(g0), s1 = fast_sigmoid_f32(g1);
+                    float du0 = (d0 * (g0 * s0)) * inv_scale;
+                    float dg0 = (d0 * u0 * s0 * (1.0f + g0 * (1.0f - s0))) * inv_scale;
+                    float du1 = (d1 * (g1 * s1)) * inv_scale;
+                    float dg1 = (d1 * u1 * s1 * (1.0f + g1 * (1.0f - s1))) * inv_scale;
+
+                    bf16x2_to_f32(d_w[half * 2 + 1], d0, d1);
+                    bf16x2_to_f32(g_w[half * 2 + 1], g0, g1);
+                    bf16x2_to_f32(u_w[half * 2 + 1], u0, u1);
+                    s0 = fast_sigmoid_f32(g0); s1 = fast_sigmoid_f32(g1);
+                    float du2 = (d0 * (g0 * s0)) * inv_scale;
+                    float dg2 = (d0 * u0 * s0 * (1.0f + g0 * (1.0f - s0))) * inv_scale;
+                    float du3 = (d1 * (g1 * s1)) * inv_scale;
+                    float dg3 = (d1 * u1 * s1 * (1.0f + g1 * (1.0f - s1))) * inv_scale;
+
+                    qg_w[half] = pack4_ocp_e5m2(dg0, dg1, dg2, dg3);
+                    qu_w[half] = pack4_ocp_e5m2(du0, du1, du2, du3);
+                }
+                uint2 qg_res, qu_res;
+                qg_res.x = qg_w[0];
+                qg_res.y = qg_w[1];
+                qu_res.x = qu_w[0];
+                qu_res.y = qu_w[1];
+                ov[row_base + c8] = qg_res;
+                ov[row_base + i8_stride + c8] = qu_res;
+            }
+        }
+    } else {
+        const int64_t row_w = static_cast<int64_t>(I) * 2;
+        for (int r = static_cast<int>(blockIdx.x); r < M; r += static_cast<int>(gridDim.x)) {
+            const int64_t ds_base = static_cast<int64_t>(r) * I;
+            const int64_t row_base = static_cast<int64_t>(r) * row_w;
+            for (int c = tid; c < I; c += static_cast<int>(blockDim.x)) {
+                float d = bf16_to_f32(d_swiglu[ds_base + c]);
+                float g = bf16_to_f32(gate_up[row_base + c]);
+                float u = bf16_to_f32(gate_up[row_base + I + c]);
+                float s = fast_sigmoid_f32(g);
+                dyq_out[row_base + c] = cvt1_ocp_e5m2((d * u * s * (1.0f + g * (1.0f - s))) * inv_scale);
+                dyq_out[row_base + I + c] = cvt1_ocp_e5m2((d * (g * s)) * inv_scale);
+            }
+        }
+    }
+}
+
 // Single-tile (4096 B LDS) sequential transpose for gate & up halves:
 // halves LDS usage (8256 -> 4160 B, 2x workgroups/CU) and eliminates simultaneous tg/tu GDDR6 channel clashing.
 extern "C" __global__ void swiglu_bwd_fp8_e5m2_dual_bf16(
@@ -2525,6 +2664,8 @@ _KERNEL_NAMES = (
     "fp8_quantize_e4m3_with_scale_dual_f32",
     "fp8_quantize_e4m3_dual_bf16",
     "fp8_quantize_e4m3_dual_f32",
+    "fp8_quantize_e5m2_bf16",
+    "fp8_quantize_e5m2_f32",
     "fp8_quantize_e5m2_dual_bf16",
     "fp8_quantize_e5m2_dual_f32",
     "fp8_transpose_u8",
@@ -2533,6 +2674,7 @@ _KERNEL_NAMES = (
     "swiglu_fwd_fp8_e4m3_t_bf16",
     "swiglu_bwd_fp8_amax_bf16",
     "swiglu_bwd_xtq_and_amax_bf16",
+    "swiglu_bwd_fp8_e5m2_bf16",
     "swiglu_bwd_fp8_e5m2_dual_bf16",
     "qknorm_rope_qkv_packed_fwd_bf16_d128",
     "qknorm_rope_qkv_packed_bwd_bf16_d128",
@@ -3621,18 +3763,23 @@ def _can_use_hip_fp8_tensor(t: torch.Tensor) -> bool:
     )
 
 
-def _hip_fp8_quantize_e4m3_impl(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _hip_fp8_quantize_row_impl(
+    x: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    fp8_max: float,
+    kernel_prefix: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
     xc = x.contiguous()
     n = int(xc.numel())
     if n == 0:
         return (
-            torch.empty(xc.shape, device=xc.device, dtype=_FP8_E4M3_DTYPE),
-            torch.tensor(1e-12 / _FP8_E4M3_MAX, device=xc.device, dtype=torch.float32),
+            torch.empty(xc.shape, device=xc.device, dtype=fp8_dtype),
+            torch.tensor(1e-12 / fp8_max, device=xc.device, dtype=torch.float32),
         )
     if _can_use_hip_fp8_tensor(xc):
         suffix = "bf16" if xc.dtype == torch.bfloat16 else "f32"
         partials = torch.empty((_FP8_AMAX_PARTIALS,), device=xc.device, dtype=torch.int32)
-        out = torch.empty(xc.shape, device=xc.device, dtype=_FP8_E4M3_DTYPE)
+        out = torch.empty(xc.shape, device=xc.device, dtype=fp8_dtype)
         scale = torch.empty((), device=xc.device, dtype=torch.float32)
         _launch_kernel(
             xc.device,
@@ -3645,7 +3792,7 @@ def _hip_fp8_quantize_e4m3_impl(x: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         blocks = max(1, min(2048, (n + 256 * elems_per_thread - 1) // (256 * elems_per_thread)))
         _launch_kernel(
             xc.device,
-            f"fp8_quantize_e4m3_{suffix}",
+            f"{kernel_prefix}_{suffix}",
             (blocks, 1, 1),
             (256, 1, 1),
             [
@@ -3659,10 +3806,18 @@ def _hip_fp8_quantize_e4m3_impl(x: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         )
         return out, scale
     amax = xc.detach().abs().amax().to(torch.float32).clamp(min=1e-12)
-    scale = (amax / _FP8_E4M3_MAX).reshape(())
-    inv_scale = (_FP8_E4M3_MAX / amax).reshape(())
-    out = (xc.to(torch.float32) * inv_scale).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(_FP8_E4M3_DTYPE)
+    scale = (amax / fp8_max).reshape(())
+    inv_scale = (fp8_max / amax).reshape(())
+    out = (xc.to(torch.float32) * inv_scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
     return out, scale
+
+
+def _hip_fp8_quantize_e4m3_impl(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return _hip_fp8_quantize_row_impl(x, _FP8_E4M3_DTYPE, _FP8_E4M3_MAX, "fp8_quantize_e4m3")
+
+
+def _hip_fp8_quantize_e5m2_impl(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return _hip_fp8_quantize_row_impl(x, _FP8_E5M2_DTYPE, _FP8_E5M2_MAX, "fp8_quantize_e5m2")
 
 
 def _hip_fp8_quantize_e4m3_with_scale_impl(x: torch.Tensor, inv_scale: torch.Tensor) -> torch.Tensor:
@@ -3979,6 +4134,71 @@ def _hip_swiglu_fwd_fp8_e4m3_t_impl(gate_up: torch.Tensor, scale: torch.Tensor) 
     return q.view(torch.uint8).t().contiguous().view(_FP8_E4M3_DTYPE)
 
 
+def _hip_swiglu_bwd_fp8_e5m2_impl(
+    d_swiglu: torch.Tensor, gate_up: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dsc = d_swiglu.contiguous()
+    guc = gate_up.contiguous()
+    M, two_I = int(guc.shape[0]), int(guc.shape[1])
+    I = two_I // 2
+    if M == 0 or I == 0:
+        return (
+            torch.empty((M, two_I), device=guc.device, dtype=_FP8_E5M2_DTYPE),
+            torch.tensor(1e-12 / _FP8_E5M2_MAX, device=guc.device, dtype=torch.float32),
+        )
+    if (
+        guc.device.type == "cuda"
+        and guc.dtype == torch.bfloat16
+        and dsc.dtype == torch.bfloat16
+        and rocm_fused_ops_available()
+    ):
+        partials = torch.empty((_FP8_AMAX_PARTIALS,), device=guc.device, dtype=torch.int32)
+        dyq = torch.empty((M, two_I), device=guc.device, dtype=_FP8_E5M2_DTYPE)
+        scale = torch.empty((), device=guc.device, dtype=torch.float32)
+        _launch_kernel(
+            guc.device,
+            "swiglu_bwd_fp8_amax_bf16",
+            (_FP8_AMAX_PARTIALS, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_void_p(dsc.data_ptr()),
+                ctypes.c_void_p(guc.data_ptr()),
+                ctypes.c_void_p(partials.data_ptr()),
+                ctypes.c_int32(M),
+                ctypes.c_int32(I),
+            ],
+        )
+        blocks = max(1, min(2048, M))
+        _launch_kernel(
+            guc.device,
+            "swiglu_bwd_fp8_e5m2_bf16",
+            (blocks, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_void_p(dsc.data_ptr()),
+                ctypes.c_void_p(guc.data_ptr()),
+                ctypes.c_void_p(partials.data_ptr()),
+                ctypes.c_void_p(dyq.data_ptr()),
+                ctypes.c_void_p(scale.data_ptr()),
+                ctypes.c_int32(M),
+                ctypes.c_int32(I),
+                ctypes.c_int32(_FP8_AMAX_PARTIALS),
+            ],
+        )
+        return dyq, scale
+    df = dsc.float()
+    gf, uf = guc.float().chunk(2, dim=-1)
+    s = torch.sigmoid(gf)
+    dgate = df * uf * s * (1.0 + gf * (1.0 - s))
+    dup = df * (gf * s)
+    dgu = torch.cat((dgate, dup), dim=-1)
+    amax = dgu.abs().amax().clamp(min=1e-12)
+    scale = (amax / _FP8_E5M2_MAX).reshape(())
+    inv_scale = (_FP8_E5M2_MAX / amax).reshape(())
+    dyq = (dgu * inv_scale).clamp(-_FP8_E5M2_MAX, _FP8_E5M2_MAX).to(_FP8_E5M2_DTYPE)
+    return dyq, scale
+
+
 def _hip_swiglu_bwd_fp8_e5m2_dual_impl(
     d_swiglu: torch.Tensor, gate_up: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -4187,6 +4407,23 @@ if _HAS_CUSTOM_OP:
                 torch.empty((), device=x.device, dtype=torch.float32),
             )
 
+    if not hasattr(getattr(torch.ops, "orrery", None), "rocm_fp8_quantize_e5m2"):
+
+        @torch.library.custom_op(
+            "orrery::rocm_fp8_quantize_e5m2",
+            mutates_args=(),
+            schema="(Tensor x) -> (Tensor, Tensor)",
+        )
+        def _rocm_fp8_quantize_e5m2_op(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return _hip_fp8_quantize_e5m2_impl(x)
+
+        @_rocm_fp8_quantize_e5m2_op.register_fake
+        def _rocm_fp8_quantize_e5m2_fake(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return (
+                torch.empty(x.shape, device=x.device, dtype=_FP8_E5M2_DTYPE),
+                torch.empty((), device=x.device, dtype=torch.float32),
+            )
+
     if not hasattr(getattr(torch.ops, "orrery", None), "rocm_fp8_quantize_e5m2_dual"):
 
         @torch.library.custom_op(
@@ -4250,6 +4487,27 @@ if _HAS_CUSTOM_OP:
         def _rocm_swiglu_fwd_fp8_e4m3_t_fake(gate_up: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
             return torch.empty(
                 (gate_up.shape[1] // 2, gate_up.shape[0]), device=gate_up.device, dtype=_FP8_E4M3_DTYPE
+            )
+
+    if not hasattr(getattr(torch.ops, "orrery", None), "rocm_swiglu_bwd_fp8_e5m2"):
+
+        @torch.library.custom_op(
+            "orrery::rocm_swiglu_bwd_fp8_e5m2",
+            mutates_args=(),
+            schema="(Tensor d_swiglu, Tensor gate_up) -> (Tensor, Tensor)",
+        )
+        def _rocm_swiglu_bwd_fp8_e5m2_op(
+            d_swiglu: torch.Tensor, gate_up: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return _hip_swiglu_bwd_fp8_e5m2_impl(d_swiglu, gate_up)
+
+        @_rocm_swiglu_bwd_fp8_e5m2_op.register_fake
+        def _rocm_swiglu_bwd_fp8_e5m2_fake(
+            d_swiglu: torch.Tensor, gate_up: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return (
+                torch.empty((gate_up.shape[0], gate_up.shape[1]), device=gate_up.device, dtype=_FP8_E5M2_DTYPE),
+                torch.empty((), device=gate_up.device, dtype=torch.float32),
             )
 
     if not hasattr(getattr(torch.ops, "orrery", None), "rocm_swiglu_bwd_fp8_e5m2_dual"):
@@ -4318,6 +4576,12 @@ def rocm_fp8_quantize_e4m3_with_scale_dual(
     return _hip_fp8_quantize_e4m3_with_scale_dual_impl(x, inv_scale)
 
 
+def rocm_fp8_quantize_e5m2(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if _HAS_CUSTOM_OP:
+        return torch.ops.orrery.rocm_fp8_quantize_e5m2(x)
+    return _hip_fp8_quantize_e5m2_impl(x)
+
+
 def rocm_fp8_quantize_e5m2_dual(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if _HAS_CUSTOM_OP:
         return torch.ops.orrery.rocm_fp8_quantize_e5m2_dual(x)
@@ -4340,6 +4604,14 @@ def rocm_swiglu_fwd_fp8_e4m3_t(gate_up: torch.Tensor, scale: torch.Tensor) -> to
     if _HAS_CUSTOM_OP:
         return torch.ops.orrery.rocm_swiglu_fwd_fp8_e4m3_t(gate_up, scale)
     return _hip_swiglu_fwd_fp8_e4m3_t_impl(gate_up, scale)
+
+
+def rocm_swiglu_bwd_fp8_e5m2(
+    d_swiglu: torch.Tensor, gate_up: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if _HAS_CUSTOM_OP:
+        return torch.ops.orrery.rocm_swiglu_bwd_fp8_e5m2(d_swiglu, gate_up)
+    return _hip_swiglu_bwd_fp8_e5m2_impl(d_swiglu, gate_up)
 
 
 def rocm_swiglu_bwd_fp8_e5m2_dual(
