@@ -248,6 +248,7 @@ export function attachAnatomy(dialog, getSnapshot, inspect) {
     const snap = getSnapshot();
     if (!force && (rendered === snap || view === 'Scene key')) return;
     if (!force && view !== 'Head map' && snap?.arch?.model === rendered?.arch?.model
+        && snap?.arch?.params === rendered?.arch?.params
         && Boolean(parameterCensus(snap?.arch)) === Boolean(parameterCensus(rendered?.arch))) {
       rendered = snap;
       return;

@@ -135,12 +135,34 @@ class _BoundedShardedSafetensors:
     """Read-only sharded safetensors reader (model.safetensors.index.json) keeping <=1 shard file open without mmap."""
 
     def __init__(self, index_path: Path) -> None:
-        self._dir = index_path.parent
+        ckpt_root = os.path.normpath(str(index_path.parent.resolve()))
+        ckpt_prefix = ckpt_root if ckpt_root.endswith(os.sep) else (ckpt_root + os.sep)
         doc = json.loads(index_path.read_text(encoding="utf-8"))
         wm = doc.get("weight_map")
         if not isinstance(wm, dict) or not wm:
             raise ValueError(f"Invalid safetensors index: {index_path}")
-        self._weight_map: dict[str, str] = {str(k): str(v) for k, v in wm.items()}
+        self._weight_map: dict[str, str] = {}
+        self._shard_paths: dict[str, Path] = {}
+        for k, v in wm.items():
+            shard_name = str(v)
+            if (
+                not shard_name
+                or "/" in shard_name
+                or "\\" in shard_name
+                or ":" in shard_name
+                or ".." in shard_name
+                or Path(shard_name).name != shard_name
+                or not shard_name.endswith(".safetensors")
+            ):
+                raise ValueError(f"Refusing unsafe shard filename in safetensors index: {shard_name!r}")
+            cand_norm = os.path.normpath(os.path.join(ckpt_root, shard_name))
+            if not cand_norm.startswith(ckpt_prefix):
+                raise ValueError(f"Shard path escapes checkpoint root: {shard_name!r}")
+            real_norm = os.path.normpath(os.path.realpath(cand_norm))
+            if not real_norm.startswith(ckpt_prefix):
+                raise ValueError(f"Shard symlink escapes checkpoint root: {shard_name!r}")
+            self._weight_map[str(k)] = shard_name
+            self._shard_paths.setdefault(shard_name, Path(real_norm))
         self._cur_shard_name: str | None = None
         self._cur_shard: _BoundedSafetensors | None = None
 
@@ -150,17 +172,22 @@ class _BoundedShardedSafetensors:
     def get_tensor(self, key: str) -> torch.Tensor:
         shard_name = self._weight_map[key]
         if self._cur_shard is None or self._cur_shard_name != shard_name:
-            if self._cur_shard is not None:
-                self._cur_shard.close()
-            self._cur_shard = _BoundedSafetensors(self._dir / shard_name)
+            old = self._cur_shard
+            self._cur_shard = None
+            self._cur_shard_name = None
+            if old is not None:
+                old.close()
+            opened = _BoundedSafetensors(self._shard_paths[shard_name])
+            self._cur_shard = opened
             self._cur_shard_name = shard_name
         return self._cur_shard.get_tensor(key)
 
     def close(self) -> None:
-        if self._cur_shard is not None:
-            self._cur_shard.close()
-            self._cur_shard = None
-            self._cur_shard_name = None
+        old = self._cur_shard
+        self._cur_shard = None
+        self._cur_shard_name = None
+        if old is not None:
+            old.close()
 
 
 DEFAULT_MOE_EXPERT_LABELS: dict[int, list[str]] = {
@@ -782,9 +809,22 @@ def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
                 meta = json.loads(meta_p.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            wf = meta.get("weight_file") or "model.safetensors"
-            wpath = d / wf
-            if not wpath.is_file():
+            raw_wf = meta.get("weight_file")
+            cands = [str(raw_wf)] if isinstance(raw_wf, str) and raw_wf.strip() else ["model.safetensors", "model.safetensors.index.json"]
+            d_root = os.path.normpath(str(d.resolve()))
+            d_prefix = d_root if d_root.endswith(os.sep) else (d_root + os.sep)
+            wpath: Path | None = None
+            for wf in cands:
+                if "/" in wf or "\\" in wf or ":" in wf or ".." in wf:
+                    continue
+                cand_norm = os.path.normpath(os.path.join(d_root, wf))
+                if not cand_norm.startswith(d_prefix):
+                    continue
+                real_norm = os.path.normpath(os.path.realpath(cand_norm))
+                if real_norm.startswith(d_prefix) and os.path.isfile(real_norm):
+                    wpath = Path(real_norm)
+                    break
+            if wpath is None:
                 continue
             step = meta.get("step")
             gtok = int(meta.get("global_tokens") or 0)
@@ -962,7 +1002,8 @@ def extract_snapshot(
             prev_matches_moe = prev_topo is not None and bool(prev_topo.get("is_moe")) == is_moe and len(prev_topo.get("slots", [])) == num_slots
 
             # --- 1. Token embeddings constellation ---
-            emb = cur.get("model.embed_tokens.weight")  # [32768, 2048]
+            emb = cur.get("model.embed_tokens.weight")  # [V, 2048]
+            vocab_sz = int(emb.shape[0])
             tids = torch.tensor([t["id"] for t in emb_tokens], dtype=torch.long)
             emb_sub = emb[tids]  # [N, 2048]
             emb_norms = torch.linalg.vector_norm(emb_sub, dim=1)
@@ -1126,15 +1167,15 @@ def extract_snapshot(
                     g_n = torch.linalg.vector_norm(gate, dim=1)          # [5632]
                     u_n = torch.linalg.vector_norm(up, dim=1)            # [5632]
                     d_n = torch.linalg.vector_norm(down, dim=0)          # [5632]
-                    energy = (g_n * u_n * d_n).clamp(min=1e-12).pow(1.0 / 3.0)
+                    energy = (g_n * u_n * d_n).clamp(min=1e-12).pow(1.0 / 3.0).clamp(max=65000.0)
                     gate_up_cos = ((gate * up).sum(dim=1) / (g_n * u_n).clamp(min=1e-6)).clamp(-1.0, 1.0)
                     proj2 = basis[:, :2].T @ down  # [2, 5632]
                     angles = torch.atan2(proj2[1], proj2[0])  # [-pi, pi]
 
-                    if prev_ctx is not None:
+                    if prev_ctx is not None and prev_matches_moe:
                         pg, pu, pd = prev_ctx.get_layer_mlp(l)
-                        dg = torch.linalg.vector_norm(gate - pg, dim=1) / torch.linalg.vector_norm(pg, dim=1).clamp(min=1e-6)
-                        dd = torch.linalg.vector_norm(down - pd, dim=0) / torch.linalg.vector_norm(pd, dim=0).clamp(min=1e-6)
+                        dg = (torch.linalg.vector_norm(gate - pg, dim=1) / torch.linalg.vector_norm(pg, dim=1).clamp(min=1e-6)).clamp(0.0, 16.0)
+                        dd = (torch.linalg.vector_norm(down - pd, dim=0) / torch.linalg.vector_norm(pd, dim=0).clamp(min=1e-6)).clamp(0.0, 16.0)
                         ndelta = 0.5 * (dg + dd)
                         del pg, pu, pd, dg, dd
                     else:
@@ -1153,6 +1194,10 @@ def extract_snapshot(
                     slot_gn: list[torch.Tensor] = []
                     slot_un: list[torch.Tensor] = []
                     slot_dn: list[torch.Tensor] = []
+                    all_coses: list[torch.Tensor] = []
+                    all_gn: list[torch.Tensor] = []
+                    all_un: list[torch.Tensor] = []
+                    all_dn: list[torch.Tensor] = []
                     slot_docs: list[dict[str, Any]] = []
                     ref_down_scale = 0.25
 
@@ -1163,7 +1208,7 @@ def extract_snapshot(
                         s_dn = torch.linalg.vector_norm(down, dim=0)
                         if slot_key == "shared" and float(s_dn.median().item()) > 1e-4:
                             ref_down_scale = float(s_dn.median().item())
-                        s_en = (s_gn * s_un * s_dn).clamp(min=1e-12).pow(1.0 / 3.0)
+                        s_en = (s_gn * s_un * s_dn).clamp(min=1e-12).pow(1.0 / 3.0).clamp(max=65000.0)
                         s_cos = ((gate * up).sum(dim=1) / (s_gn * s_un).clamp(min=1e-6)).clamp(-1.0, 1.0)
                         if float(s_dn.max().item()) <= 1e-7:
                             # Zero-init down_proj seed expert: project gate read rows onto the shared 2D PCA plane
@@ -1176,11 +1221,11 @@ def extract_snapshot(
 
                         if prev_ctx is not None and prev_matches_moe:
                             pg, pu, pd = prev_ctx.get_layer_ffn_slot(l, prefix)
-                            dg = torch.linalg.vector_norm(gate - pg, dim=1) / torch.linalg.vector_norm(pg, dim=1).clamp(min=1e-6)
+                            dg = (torch.linalg.vector_norm(gate - pg, dim=1) / torch.linalg.vector_norm(pg, dim=1).clamp(min=1e-6)).clamp(0.0, 16.0)
                             pd_n = torch.linalg.vector_norm(pd, dim=0)
                             d_denom = torch.where(pd_n > 1e-4, pd_n, torch.full_like(pd_n, max(1e-3, ref_down_scale)))
                             dd = (torch.linalg.vector_norm(down - pd, dim=0) / d_denom).clamp(0.0, 4.0)
-                            s_del = 0.5 * (dg + dd)
+                            s_del = (0.5 * (dg + dd)).clamp(0.0, 16.0)
                             del pg, pu, pd, dg, pd_n, d_denom, dd
                         else:
                             if float(s_en.max().item()) <= 1e-3:
@@ -1201,10 +1246,14 @@ def extract_snapshot(
                         if is_active:
                             slot_energies.append(s_en)
                             slot_deltas.append(s_del)
-                        slot_coses.append(s_cos)
-                        slot_gn.append(s_gn)
-                        slot_un.append(s_un)
-                        slot_dn.append(s_dn)
+                            slot_coses.append(s_cos)
+                            slot_gn.append(s_gn)
+                            slot_un.append(s_un)
+                            slot_dn.append(s_dn)
+                        all_coses.append(s_cos)
+                        all_gn.append(s_gn)
+                        all_un.append(s_un)
+                        all_dn.append(s_dn)
                         slot_docs.append({
                             "slot": s_idx,
                             "kind": "shared" if exp_idx < 0 else "routed",
@@ -1223,14 +1272,17 @@ def extract_snapshot(
 
                     energy = torch.cat(slot_energies) if slot_energies else torch.zeros(INTERMEDIATE_SIZE)
                     ndelta = torch.cat(slot_deltas) if slot_deltas else torch.zeros(INTERMEDIATE_SIZE)
-                    gate_up_cos = torch.cat(slot_coses)
-                    g_n = torch.cat(slot_gn)
-                    u_n = torch.cat(slot_un)
-                    d_n = torch.cat(slot_dn)
+                    gate_up_cos = torch.cat(slot_coses) if slot_coses else torch.cat(all_coses)
+                    g_n = torch.cat(slot_gn) if slot_gn else torch.cat(all_gn)
+                    u_n = torch.cat(slot_un) if slot_un else torch.cat(all_un)
+                    d_n = torch.cat(slot_dn) if slot_dn else torch.cat(all_dn)
 
                     n_exp = int(topo["num_experts"])
                     r_key = f"model.trunk.{l}.ffn.router.weight"
                     b_key = f"model.trunk.{l}.ffn.exp_probs_b"
+                    r_norms: list[float] | None
+                    off_cos: float | None
+                    r_bias: list[float] | None
                     if r_key in cur.keys():
                         rw = cur.get(r_key)  # [N, 2048]
                         rn = torch.linalg.vector_norm(rw, dim=1)
@@ -1244,14 +1296,14 @@ def extract_snapshot(
                         r_norms = [round(float(x), 4) for x in rn.tolist()]
                         del rw, rn, rw_unit, rcos
                     else:
-                        r_norms = [1.0] * n_exp
-                        off_cos = 0.0
+                        r_norms = None
+                        off_cos = None
                     if b_key in cur.keys():
                         rb = cur.get(b_key).view(-1)
                         r_bias = [round(float(x), 5) for x in rb.tolist()[:n_exp]]
                         del rb
                     else:
-                        r_bias = [0.0] * n_exp
+                        r_bias = None
 
                     moe_layer_doc = {
                         "num_experts": n_exp,
@@ -1305,15 +1357,15 @@ def extract_snapshot(
                 prev_ctx.__exit__(None, None, None)
 
     circuits_combined = all_adj_circuits + skip2_circuits
-    # Compute global telemetry aggregates (for MoE with zero-init seed petals, compute energy scale on active neurons
-    # so dormant 0-down_proj seed petals do not compress the active energy exposure).
+    # Compute global telemetry aggregates across active neurons (excluding only dormant 0-down_proj seed petals so
+    # frozen active experts with ΔW == 0 are weighted honestly alongside trained active experts).
     e_raw = neuron_bin[:, :, 0].astype(np.float32)
     d_raw = neuron_bin[:, :, 3].astype(np.float32)
     if is_moe:
         active_mask = e_raw > 1e-3
-        e_all = e_raw[active_mask] if bool(active_mask.any()) else e_raw
-        moving_mask = d_raw > 1e-4
-        d_all = d_raw[moving_mask] if bool(moving_mask.any()) else (d_raw[active_mask] if bool(active_mask.any()) else d_raw)
+        has_active = bool(active_mask.any())
+        e_all = e_raw[active_mask] if has_active else e_raw
+        d_all = d_raw[active_mask] if has_active else d_raw
     else:
         e_all = e_raw
         d_all = d_raw
@@ -1325,7 +1377,6 @@ def extract_snapshot(
             raise RuntimeError(f"edge table has {table.size} scores, expected {edge_table_layout()['count']}")
         edge_table_out.append(table)
 
-    vocab_sz = 32768
     if not is_moe:
         arch_doc: dict[str, Any] = {
             "model": "zero-core-1b-gqa",
@@ -1390,6 +1441,16 @@ def extract_snapshot(
         moe_global_summary = []
         for s_idx, (_sk, _pf, s_lbl, exp_idx) in enumerate(slots_spec):
             s_rows = [ly["moe"]["slots"][s_idx] for ly in layers_out if "moe" in ly]
+            r_vals = [
+                ly["moe"]["router_norms"][exp_idx]
+                for ly in layers_out
+                if "moe" in ly and isinstance(ly["moe"].get("router_norms"), list) and exp_idx >= 0
+            ]
+            b_vals = [
+                ly["moe"]["router_bias"][exp_idx]
+                for ly in layers_out
+                if "moe" in ly and isinstance(ly["moe"].get("router_bias"), list) and exp_idx >= 0
+            ]
             moe_global_summary.append({
                 "slot": s_idx,
                 "kind": "shared" if exp_idx < 0 else "routed",
@@ -1399,16 +1460,11 @@ def extract_snapshot(
                 "mean_energy": round(float(np.mean([r["mean_energy"] for r in s_rows])), 4) if s_rows else 0.0,
                 "mean_delta": round(float(np.mean([r["mean_delta"] for r in s_rows])), 4) if s_rows else 0.0,
                 "down_norm_mean": round(float(np.mean([r["down_norm_mean"] for r in s_rows])), 4) if s_rows else 0.0,
-                "router_norm_mean": (
-                    round(float(np.mean([ly["moe"]["router_norms"][exp_idx] for ly in layers_out if "moe" in ly])), 4)
-                    if exp_idx >= 0 else None
-                ),
-                "router_bias_mean": (
-                    round(float(np.mean([ly["moe"]["router_bias"][exp_idx] for ly in layers_out if "moe" in ly])), 5)
-                    if exp_idx >= 0 else None
-                ),
+                "router_norm_mean": round(float(np.mean(r_vals)), 4) if r_vals else None,
+                "router_bias_mean": round(float(np.mean(b_vals)), 5) if b_vals else None,
             })
 
+    has_ffn_baseline = bool(prev_src is not None and prev_matches_moe)
     meta_json = {
         "schema": "orrery-neural-map-v1",
         "id": src["id"],
@@ -1424,7 +1480,7 @@ def extract_snapshot(
         "eval_targets": src.get("eval_targets"),
         "sync_step": src.get("sync_step"),
         "timestamp_utc": src["timestamp_utc"],
-        "prev_id": prev_src["id"] if prev_src else None,
+        "prev_id": prev_src["id"] if has_ffn_baseline and prev_src else None,
         # Which artifact these numbers were read from (HF cloud checkpoints only; see snapshot_identity).
         "identity": src.get("identity") if str(src.get("kind") or "") == "hf_cloud" else None,
         "extract_wall_s": round(time.perf_counter() - t0, 2),
@@ -1547,7 +1603,7 @@ def sync_all(
             tmp_b = bpath.with_suffix(".bin.tmp")
             tmp_j = jpath.with_suffix(".json.tmp")
             tmp_b.write_bytes(bin_bytes)
-            tmp_j.write_text(json.dumps(cur_json, separators=(",", ":")), encoding="utf-8")
+            tmp_j.write_text(json.dumps(cur_json, separators=(",", ":"), allow_nan=False), encoding="utf-8")
             os.replace(tmp_b, bpath)
             os.replace(tmp_j, jpath)
             print(
@@ -1578,16 +1634,25 @@ def sync_all(
         )
         cur_json["label"] = norm_label
 
-        # Identify true weight-delta baseline (prev_id recorded at extraction time if still in timeline, else prev_json)
+        def _same_ffn_shape(a_doc: dict[str, Any] | None, b_doc: dict[str, Any] | None) -> bool:
+            if not a_doc or not b_doc:
+                return False
+            aa = a_doc.get("arch") or {}
+            ba = b_doc.get("arch") or {}
+            return int(aa.get("num_expert_slots") or 1) == int(ba.get("num_expert_slots") or 1) and int(aa.get("num_experts") or 1) == int(ba.get("num_experts") or 1)
+
+        # Identify true weight-delta baseline (only when FFN topology matches, never attributing single-snapshot spread across Dense<->MoE)
         orig_prev_id = cur_json.get("prev_id")
-        base_doc = seen_json_by_id.get(orig_prev_id) if orig_prev_id else prev_json
-        if base_doc is None and prev_json is not None:
+        base_doc = seen_json_by_id.get(orig_prev_id) if orig_prev_id else (prev_json if _same_ffn_shape(cur_json, prev_json) else None)
+        if base_doc is not None and not _same_ffn_shape(cur_json, base_doc):
+            base_doc = None
+        if base_doc is None and orig_prev_id is not None and prev_json is not None and _same_ffn_shape(cur_json, prev_json):
             base_doc = prev_json
 
         _recompute_circuit_deltas(cur_json, prev_json, prev_table)
         _annotate_gap_metrics(
             cur_json,
-            prev_json,
+            base_doc,
             delta_baseline_id=base_doc.get("id") if base_doc else None,
             delta_baseline_tokens=base_doc.get("global_tokens") if base_doc else None,
             delta_baseline_label=base_doc.get("label") if base_doc else None,
@@ -1599,7 +1664,7 @@ def sync_all(
                                   cur_json.get("diloco_version"), cur_json.get("run_id"), cur_json.get("eval_step"),
                               cur_json.get("eval_targets"), cur_json.get("sync_step")], sort_keys=True):
             tmp_j = jpath.with_suffix(".json.tmp")
-            tmp_j.write_text(json.dumps(cur_json, separators=(",", ":")), encoding="utf-8")
+            tmp_j.write_text(json.dumps(cur_json, separators=(",", ":"), allow_nan=False), encoding="utf-8")
             os.replace(tmp_j, jpath)
 
         seen_json_by_id[cur_json["id"]] = cur_json

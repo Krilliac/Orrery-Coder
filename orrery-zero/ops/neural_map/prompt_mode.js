@@ -1138,9 +1138,11 @@ export function boot(host) {
   document.head.append(el('style', { text: CSS }));
 
   // ---- 3-D: activation points (same positions as the weight field, colour and size from the activation) -----
-  const actAttr = new THREE.BufferAttribute(new Float32Array(L * I), 1);
-  actAttr.setUsage(THREE.DynamicDrawUsage);
-  neuronGeo.setAttribute('aAct', actAttr);
+  const initCount = (neuronGeo.attributes && neuronGeo.attributes.position) ? neuronGeo.attributes.position.count : L * I;
+  const initAct = new THREE.BufferAttribute(new Float32Array(initCount), 1);
+  initAct.setUsage(THREE.DynamicDrawUsage);
+  neuronGeo.setAttribute('aAct', initAct);
+  const getActAttr = () => (neuronGeo.attributes && neuronGeo.attributes.aAct) || initAct;
   const fx = (n) => Number(n).toFixed(4);      // the same literal format as index.html (checked by the drift test)
   const actUniforms = {
     uPx: neuronUniforms.uPx, uFogD: neuronUniforms.uFogD, uMorph: neuronUniforms.uMorph,
@@ -1234,6 +1236,7 @@ export function boot(host) {
   function syncNeuronVisibility() {
     const want = chkNeurons ? chkNeurons.checked : true;
     neuronPoints.visible = want && !pm.on;
+    if (host.moeGroup) host.moeGroup.visible = want && !pm.on;
     actPoints.visible = want && pm.on;
     requestRender();
   }
@@ -2237,8 +2240,12 @@ export function boot(host) {
   function applyActs(arr, scope, pos) {
     pm.acts = arr;
     pm.actsKey = actsKeyOf(scope, pos);
-    actAttr.array.set(arr);
-    actAttr.needsUpdate = true;
+    const actAttr = getActAttr();
+    if (actAttr) {
+      if (arr.length < actAttr.array.length) actAttr.array.fill(0);
+      actAttr.array.set(arr.length <= actAttr.array.length ? arr : arr.subarray(0, actAttr.array.length));
+      actAttr.needsUpdate = true;
+    }
     actUniforms.uHasData.value = 1.0;
     actUniforms.uSigned.value = scope === 'mean' ? 0.0 : 1.0;
     // Max over the prompt is a tail statistic: on the per-token scale most neurons of the upper storeys sit at the

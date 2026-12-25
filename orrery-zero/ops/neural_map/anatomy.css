@@ -20,7 +20,7 @@
 .ax-panel thead { color: #a5bada; }
 .ax-panel tbody tr:hover { background: #102038; }
 .ax-embedding { --ink: #daa0ff; } .ax-attention { --ink: #6bbfff; } .ax-mlp { --ink: #61ded1; }
-.ax-norm { --ink: #efca85; } .ax-residual { --ink: #ff88b8; }
+.ax-router { --ink: #ffc66b; } .ax-norm { --ink: #efca85; } .ax-residual { --ink: #ff88b8; }
 .ax-strip { height: 12px; border-radius: 4px; overflow: hidden; display: flex; margin: 18px 0 12px; }
 .ax-strip i { background: var(--ink); }
 .ax-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(122px,1fr)); gap: 12px; margin: 0 0 15px; }

@@ -1008,14 +1008,14 @@ function start(host) {
   async function bindOptimizer() {
     const ovAttr = getOvAttr();
     const id = ui.snapId;
-    if (ui.optBound === id || ui.optBusy || performance.now() < ui.optRetryAt) return;
+    if ((ui.optBound === id && ui.optBoundAttr === ovAttr) || ui.optBusy || performance.now() < ui.optRetryAt) return;
     const ov = cur();
     if (!ov) return;
     const opt = ov.optimizer;
     if (!hasField(ov)) {
       optHeads.q = null; optHeads.kv = null;
       ovAttr.array.fill(-1);
-      ui.optBound = id; ui.optFailures = 0;
+      ui.optBound = id; ui.optBoundAttr = ovAttr; ui.optFailures = 0;
       refreshLens();
       return;
     }
@@ -1045,11 +1045,11 @@ function start(host) {
     } catch (e) { outcome = 'failed'; }
     ui.optBusy = false;
     if (ui.snapId !== id) return;                  // the tick binds the snapshot that is selected now
-    if (outcome === 'ok') { ui.optBound = id; ui.optFailures = 0; ui.optError = ''; }
+    if (outcome === 'ok') { ui.optBound = id; ui.optBoundAttr = ovAttr; ui.optFailures = 0; ui.optError = ''; }
     else {
       optHeads.q = null; optHeads.kv = null;
       ovAttr.array.fill(-1);
-      if (outcome === 'bad') { ui.optBound = id; ui.optError = 'the stored field does not have this model\'s shape'; }
+      if (outcome === 'bad') { ui.optBound = id; ui.optBoundAttr = ovAttr; ui.optError = 'the stored field does not have this model\'s shape'; }
       else { ui.optFailures += 1; ui.optRetryAt = performance.now() + retryDelayMs(ui.optFailures); ui.optError = 'the row-gain field could not be loaded; trying again'; }
     }
     refreshLens();
@@ -1209,7 +1209,8 @@ function start(host) {
   function onSnapshotData() {
     updateMarkers();
     injectAnatomy();
-    ui.optBound = ''; ui.optFailures = 0; ui.optRetryAt = 0; ui.optError = '';
+    ui.optBound = ''; ui.optBoundAttr = null; ui.optFailures = 0; ui.optRetryAt = 0; ui.optError = '';
+    const ovAttr = getOvAttr();
     if (host.state.lens === ui.lensIndex) bindOptimizer(); else { ovAttr.array.fill(-1); ovAttr.needsUpdate = true; requestRender(); }
     renderPanel();
   }
@@ -1225,7 +1226,7 @@ function start(host) {
     }
     snapLoader.want(id);          // a no-op when it is cached, in flight, waiting to be retried or given up
     const lensOn = host.state.lens === ui.lensIndex;
-    if (lensOn && ui.optBound !== ui.snapId) bindOptimizer();
+    if (lensOn && (ui.optBound !== ui.snapId || ui.optBoundAttr !== getOvAttr())) bindOptimizer();
     if (legendBar) legendBar.classList.toggle('ov-nodata', lensOn && !optReady());
     if (lensHeading) lensHeading.textContent = lensOn ? 'Color Lens (Optimizer State)' : lensHeadingText;
     // RoPE rings: on the selected storey, else on the one under the pointer (the hover lapses when the pointer leaves)

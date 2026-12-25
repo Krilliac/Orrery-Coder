@@ -2673,14 +2673,14 @@ const MOE_PETAL_R1 = 31.4;
 const moeState = {
   isMoE: false,
   slots: 1,
+  bufferSlots: 1,
   numExperts: 1,
   topK: 1,
   hasShared: false,
   totalNeurons: TOTAL_NEURONS,
   labels: [],
   routerMesh: null,
-  spokeLines: null,
-  rimGroup: null,
+  layerGroups: [],
   badgeSprites: [],
   lensBtn: null,
   lensIdx: -1,
@@ -2690,6 +2690,8 @@ scene.add(moeGroup);
 
 const neuronGeo = new THREE.BufferGeometry();
 function rebuildNeuronBuffers(slotsPerLayer) {
+  const hadAct = !!neuronGeo.getAttribute('aAct');
+  neuronGeo.dispose();
   const total = NUM_LAYERS * slotsPerLayer * INTERMEDIATE;
   const dummyPos = new Float32Array(total * 3);
   const metaAttr = new Float32Array(total * 3); // layer, local index (0..5631), hash jitter
@@ -2713,7 +2715,13 @@ function rebuildNeuronBuffers(slotsPerLayer) {
   neuronGeo.setAttribute('aDataA', new THREE.BufferAttribute(new Float32Array(total * 4), 4));
   neuronGeo.setAttribute('aDataB', new THREE.BufferAttribute(new Float32Array(total * 4), 4));
   neuronGeo.setAttribute('aOverlay', new THREE.BufferAttribute(new Float32Array(total).fill(-1), 1)); // overlays.mjs lens; < 0 = no data
+  if (hadAct) {
+    const nextAct = new THREE.BufferAttribute(new Float32Array(total), 1);
+    nextAct.setUsage(THREE.DynamicDrawUsage);
+    neuronGeo.setAttribute('aAct', nextAct);
+  }
   neuronGeo.boundingSphere = SCENE_SPHERE.clone();
+  moeState.bufferSlots = slotsPerLayer;
   moeState.totalNeurons = total;
 }
 rebuildNeuronBuffers(1);
@@ -2814,6 +2822,7 @@ const neuronMat = new THREE.ShaderMaterial({
       vAlpha = 0.0;
       gl_PointSize = 0.0;
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  if (aSlot >= uMoESlots - 0.5) return;
       if (layer < uLMin - 0.1 || layer > uLMax + 0.1) return;
 
       float energy = mix(aDataA.x, aDataB.x, uMorph);
@@ -3777,12 +3786,35 @@ async function fetchOk(url) {
   if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
   return r;
 }
-function ensureMoETopology(arch) {
+function slotsOfArch(arch) {
+  if (!arch || typeof arch !== 'object') return 1;
+  if (Number.isInteger(arch.num_expert_slots) && arch.num_expert_slots >= 1) return arch.num_expert_slots;
+  if (Number.isInteger(arch.num_experts) && arch.num_experts > 1) {
+    return (Number(arch.shared_expert_intermediate_size || 0) > 0 ? 1 : 0) + arch.num_experts;
+  }
+  return 1;
+}
+
+function disposeMoEGroup() {
+  const disposeNode = (obj) => {
+    if (obj.children) while (obj.children.length) disposeNode(obj.children.pop());
+    if (obj.geometry) obj.geometry.dispose();
+    if (obj.material) {
+      if (obj.material.map) obj.material.map.dispose();
+      if (obj.material.dispose) obj.material.dispose();
+    }
+  };
+  while (moeGroup.children.length) disposeNode(moeGroup.children.pop());
+  moeState.routerMesh = null;
+  moeState.layerGroups = [];
+  moeState.badgeSprites = [];
+}
+
+function ensureMoETopology(arch, bufferSlotsOverride = null) {
   const nExp = (arch && Number.isInteger(arch.num_experts) && arch.num_experts > 1) ? arch.num_experts : 1;
   const hasShared = nExp > 1 && Number(arch.shared_expert_intermediate_size || 0) > 0;
-  const slots = (arch && Number.isInteger(arch.num_expert_slots) && arch.num_expert_slots >= 1)
-    ? arch.num_expert_slots
-    : (nExp > 1 ? ((hasShared ? 1 : 0) + nExp) : 1);
+  const slots = slotsOfArch(arch);
+  const bufSlots = Number.isInteger(bufferSlotsOverride) && bufferSlotsOverride >= slots ? bufferSlotsOverride : slots;
   const topK = (arch && Number.isInteger(arch.num_experts_per_tok)) ? arch.num_experts_per_tok : 1;
   const labels = Array.isArray(arch && arch.expert_labels) && arch.expert_labels.length === slots
     ? arch.expert_labels.map(String)
@@ -3791,8 +3823,8 @@ function ensureMoETopology(arch) {
         ...Array.from({ length: nExp }, (_, e) => `E${e} · Expert ${e}`),
       ] : ['SwiGLU MLP']);
 
-  if (slots !== moeState.slots) {
-    rebuildNeuronBuffers(slots);
+  if (bufSlots !== moeState.bufferSlots) {
+    rebuildNeuronBuffers(bufSlots);
     boundPair.a = '';
     boundPair.b = '';
   }
@@ -3803,6 +3835,7 @@ function ensureMoETopology(arch) {
   moeState.topK = topK;
   moeState.hasShared = hasShared;
   moeState.labels = labels;
+  // Hide padding slots >= slots when a Dense snapshot sits in a mixed Dense+MoE buffer
   neuronUniforms.uMoESlots.value = slots;
   neuronUniforms.uNumExperts.value = nExp;
   neuronUniforms.uHasShared.value = hasShared ? 1.0 : 0.0;
@@ -3811,6 +3844,7 @@ function ensureMoETopology(arch) {
   const subEl = document.getElementById('arch-sub');
   const archBtnLbl = document.querySelector('#btn-arch .b-lbl');
   const chkN = document.getElementById('chk-neurons');
+  const unitStr = `${hasShared ? '1 Shared + ' : ''}${nExp} Routed (top-${topK})`;
   if (moeState.isMoE && arch) {
     const totB = (Number(arch.params || 0) / 1e9).toFixed(2);
     const actB = arch.active_params ? `${(Number(arch.active_params) / 1e9).toFixed(2)}B top-${topK}` : `top-${topK}`;
@@ -3827,13 +3861,14 @@ function ensureMoETopology(arch) {
       LENSES.push({
         name: 'Expert Domains',
         pal: 'experts',
-        unit: `${hasShared ? '1 Shared + ' : ''}${nExp} Routed (top-${topK})`,
+        unit: unitStr,
         desc: () => {
           const chips = moeState.labels.map((lbl, s) => {
             const hex = EXPERT_SLOT_HEX[Math.min(EXPERT_SLOT_HEX.length - 1, moeState.hasShared ? s : s + 1)];
             return `<span style="display:inline-flex;align-items:center;gap:4px;margin-right:8px;"><i style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${hex}"></i><b>${escapeHtml(lbl)}</b></span>`;
           }).join('');
-          return `${chips}<br><b>Inner 360° halo</b>: always-on Shared Core. <b>Outer ${moeState.numExperts} petals</b>: routed specialist experts (radius &amp; brightness ∝ real neuron weight norm; nascent 0-<code>down_proj</code> seed petals coil along the inner launch rim).`;
+          const haloTxt = moeState.hasShared ? '<b>Inner 360° halo</b>: always-on Shared Core. ' : '';
+          return `${chips}<br>${haloTxt}<b>Outer ${moeState.numExperts} petals</b>: routed specialist experts (radius &amp; brightness ∝ real neuron weight norm; nascent 0-<code>down_proj</code> seed petals coil along the inner launch rim).`;
         },
         ticks: () => moeState.labels.slice(0, 5).map((lbl, i, a) => [a.length > 1 ? i / (a.length - 1) : 0.5, lbl.split('·')[0].trim()]),
       });
@@ -3851,8 +3886,10 @@ function ensureMoETopology(arch) {
         moeState.lensBtn = b;
       }
     } else {
+      LENSES[moeState.lensIdx].unit = unitStr;
       moeState.lensBtn.style.display = '';
       moeState.lensBtn.innerHTML = `<span class="lt">Expert Domains (${hasShared ? '1S + ' : ''}${nExp}E)</span><span class="ls">${escapeHtml(moeState.labels.join(' · '))}</span>`;
+      legendKey = '';
     }
   } else {
     if (subEl) subEl.textContent = 'zero-core-1b-gqa · 969M params · 20L · 112,640 SwiGLU · 320Q/80KV';
@@ -3867,30 +3904,28 @@ function ensureMoETopology(arch) {
         state.lens = 1;
         neuronUniforms.uExpertLens.value = 0.0;
         neuronUniforms.uLens.value = 1;
+        document.querySelectorAll('.lens-btn').forEach((b) => {
+          const on = Number(b.dataset.lens) === 1;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-pressed', String(on));
+        });
+        legendKey = '';
       }
     }
   }
 
   if (changed) {
-    while (moeGroup.children.length) {
-      const c = moeGroup.children.pop();
-      if (c.geometry) c.geometry.dispose();
-      if (c.material && c.material.dispose) c.material.dispose();
-    }
-    moeState.routerMesh = null;
-    moeState.spokeLines = null;
-    moeState.badgeSprites = [];
+    disposeMoEGroup();
     if (moeState.isMoE) buildMoEStructure();
   }
 }
 
 function buildMoEStructure() {
   const nExp = moeState.numExperts;
-  const P = [], C = [];
-  const spokePos = [], spokeCol = [];
   for (let l = 0; l < NUM_LAYERS; l++) {
-    const y = layerY(l);
-    // Router dispatch ring (R = 13.05) + outer shared-halo boundary (R = 18.85)
+    const P = [], C = [];
+    const spokePos = [], spokeCol = [];
+    // Local y = 0 inside this storey's group positioned at layerY(l)
     pushBand(P, C, MOE_ROUTER_R - 0.055, MOE_ROUTER_R + 0.055, 0, TAU, 96, lin(1.00, 0.80, 0.36), 0.72);
     if (moeState.hasShared) {
       pushBand(P, C, MOE_SHARED_R1 + 0.14, MOE_SHARED_R1 + 0.21, 0, TAU, 96, lin(0.75, 0.90, 1.00), 0.42);
@@ -3900,34 +3935,35 @@ function buildMoEStructure() {
       const secHalf = (Math.PI / nExp) * 0.79;
       const rgb = EXPERT_SLOT_RGB[1 + (e % 6)];
       const col = lin(rgb[0], rgb[1], rgb[2]);
-      // Inner petal launch rim (R = 19.8) & faint outer petal bracket (R = 31.45)
       pushBand(P, C, 19.72, 19.84, secCenter - secHalf, secCenter + secHalf, 28, col, 0.72);
       pushBand(P, C, MOE_PETAL_R1 + 0.05, MOE_PETAL_R1 + 0.15, secCenter - secHalf * 0.92, secCenter + secHalf * 0.92, 28, col, 0.38);
-      // Radial router dispatch spoke from Router Gate (13.05) out to Petal Launch Rim (19.75)
-      const p0 = polar(MOE_ROUTER_R + 0.35, y + 0.08, secCenter, new THREE.Vector3());
-      const p1 = polar(19.72, y + 0.04, secCenter, new THREE.Vector3());
+      const p0 = polar(MOE_ROUTER_R + 0.35, 0.08, secCenter, new THREE.Vector3());
+      const p1 = polar(19.72, 0.04, secCenter, new THREE.Vector3());
       spokePos.push(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
       spokeCol.push(col.r * 0.85, col.g * 0.85, col.b * 0.85, col.r * 0.35, col.g * 0.35, col.b * 0.35);
     }
-  }
-  const rimGeo = new THREE.BufferGeometry();
-  rimGeo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
-  rimGeo.setAttribute('color', new THREE.Float32BufferAttribute(C, 3));
-  const rimMesh = new THREE.Mesh(rimGeo, new THREE.MeshBasicMaterial({
-    vertexColors: true, transparent: true, opacity: 0.58, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-  }));
-  rimMesh.raycast = () => {};
-  moeGroup.add(rimMesh);
+    const lg = new THREE.Group();
+    lg.position.y = layerY(l);
+    const rimGeo = new THREE.BufferGeometry();
+    rimGeo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+    rimGeo.setAttribute('color', new THREE.Float32BufferAttribute(C, 3));
+    const rimMesh = new THREE.Mesh(rimGeo, new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.52, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
+    }));
+    rimMesh.raycast = () => {};
+    lg.add(rimMesh);
 
-  const sGeo = new THREE.BufferGeometry();
-  sGeo.setAttribute('position', new THREE.Float32BufferAttribute(spokePos, 3));
-  sGeo.setAttribute('color', new THREE.Float32BufferAttribute(spokeCol, 3));
-  const sLines = new THREE.LineSegments(sGeo, new THREE.LineBasicMaterial({
-    vertexColors: true, transparent: true, opacity: 0.65, blending: THREE.AdditiveBlending, depthWrite: false,
-  }));
-  sLines.raycast = () => {};
-  moeGroup.add(sLines);
-  moeState.spokeLines = sLines;
+    const sGeo = new THREE.BufferGeometry();
+    sGeo.setAttribute('position', new THREE.Float32BufferAttribute(spokePos, 3));
+    sGeo.setAttribute('color', new THREE.Float32BufferAttribute(spokeCol, 3));
+    const sLines = new THREE.LineSegments(sGeo, new THREE.LineBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.62, blending: THREE.AdditiveBlending, depthWrite: false,
+    }));
+    sLines.raycast = () => {};
+    lg.add(sLines);
+    moeGroup.add(lg);
+    moeState.layerGroups.push(lg);
+  }
 
   // Instanced Router Gate Prisms (20 layers x N experts) driven by real router.weight row norms
   const rMesh = pinBounds(new THREE.InstancedMesh(
@@ -3956,6 +3992,7 @@ function buildMoEStructure() {
     const lblText = moeState.labels[slotIdx] || `E${e}`;
     const hex = EXPERT_SLOT_HEX[1 + (e % 6)];
     const sp = makeLabel(lblText, { color: hex, plate: true, height: 0.021, weight: 700 });
+    sp.userData.badgeLayer = badgeLayer;
     const ang = ((e + 0.5) / nExp) * TAU + badgeLayer * TWIST;
     polar(MOE_PETAL_R1 - 3.2, by, ang, sp.position);
     sp.material.depthTest = false;
@@ -3965,6 +4002,7 @@ function buildMoEStructure() {
   }
   if (moeState.hasShared) {
     const spS = makeLabel('Shared Core · 100% tok', { color: EXPERT_SLOT_HEX[0], plate: true, height: 0.020, weight: 600 });
+    spS.userData.badgeLayer = 18;
     polar(MOE_SHARED_R1 - 0.8, layerY(18) + 1.35, 0.25 + 18 * TWIST, spS.position);
     spS.material.depthTest = false;
     spS.renderOrder = 11;
@@ -3976,21 +4014,33 @@ function buildMoEStructure() {
 function updateMoERouter(jA, jB, frac) {
   if (!moeState.isMoE || !moeState.routerMesh) return;
   const nExp = moeState.numExperts;
-  let rHi = 1.6;
+  let rHi = 0;
   for (let l = 0; l < NUM_LAYERS; l++) {
-    const rnA = ((jA.layers[l] || {}).moe || {}).router_norms || [];
-    const rnB = ((jB.layers[l] || {}).moe || {}).router_norms || [];
-    for (let e = 0; e < nExp; e++) rHi = Math.max(rHi, num(rnA[e], 1), num(rnB[e], 1));
+    const rnA = ((jA.layers[l] || {}).moe || {}).router_norms;
+    const rnB = ((jB.layers[l] || {}).moe || {}).router_norms;
+    for (let e = 0; e < nExp; e++) {
+      const a = Array.isArray(rnA) ? num(rnA[e], NaN) : NaN;
+      const b = Array.isArray(rnB) ? num(rnB[e], NaN) : NaN;
+      if (Number.isFinite(a) && a > rHi) rHi = a;
+      if (Number.isFinite(b) && b > rHi) rHi = b;
+    }
   }
   for (let l = 0; l < NUM_LAYERS; l++) {
     const inWin = l >= state.lMin && l <= state.lMax;
-    const rnA = ((jA.layers[l] || {}).moe || {}).router_norms || [];
-    const rnB = ((jB.layers[l] || {}).moe || {}).router_norms || [];
+    if (moeState.layerGroups[l]) moeState.layerGroups[l].visible = inWin;
+    const rnA = ((jA.layers[l] || {}).moe || {}).router_norms;
+    const rnB = ((jB.layers[l] || {}).moe || {}).router_norms;
     const y = layerY(l);
     for (let e = 0; e < nExp; e++) {
       const idx = l * nExp + e;
-      const rn = lerp(num(rnA[e], 1.2), num(rnB[e], 1.2), frac);
-      const sc = inWin ? (0.68 + 0.72 * Math.min(1, rn / rHi)) : 0.0001;
+      const a = Array.isArray(rnA) ? num(rnA[e], NaN) : NaN;
+      const b = Array.isArray(rnB) ? num(rnB[e], NaN) : NaN;
+      const measured = Number.isFinite(a) && Number.isFinite(b)
+        ? lerp(a, b, frac)
+        : (Number.isFinite(a) ? a : (Number.isFinite(b) ? b : NaN));
+      const sc = (inWin && Number.isFinite(measured) && rHi > 0)
+        ? (0.68 + 0.72 * Math.min(1, measured / rHi))
+        : 0.0001;
       const ang = ((e + 0.5) / nExp) * TAU + l * TWIST;
       polar(MOE_ROUTER_R, y + 0.08, ang, _dummyObj.position);
       _dummyObj.rotation.set(0, -ang, 0.35);
@@ -4000,7 +4050,10 @@ function updateMoERouter(jA, jB, frac) {
     }
   }
   moeState.routerMesh.instanceMatrix.needsUpdate = true;
-  for (const sp of moeState.badgeSprites) sp.visible = state.showLabels;
+  for (const sp of moeState.badgeSprites) {
+    const bl = sp.userData.badgeLayer;
+    sp.visible = state.showLabels && (bl === undefined || (bl >= state.lMin && bl <= state.lMax));
+  }
 }
 
 async function loadSnapshot(entry) {
@@ -4011,14 +4064,9 @@ async function loadSnapshot(entry) {
   ]);
   const why = validateSnapshot(jr, VIEWER_ARCH);
   if (why) throw new Error(`snapshot ${entry.id}: ${why}`);
-  const slots = (jr.arch && Number.isInteger(jr.arch.num_expert_slots) && jr.arch.num_expert_slots >= 1)
-    ? jr.arch.num_expert_slots
-    : ((jr.arch && Number.isInteger(jr.arch.num_experts) && jr.arch.num_experts > 1)
-        ? ((Number(jr.arch.shared_expert_intermediate_size || 0) > 0 ? 1 : 0) + jr.arch.num_experts)
-        : 1);
+  const slots = slotsOfArch(jr.arch);
   const wantBytes = NUM_LAYERS * slots * INTERMEDIATE * 8;
   if (br.byteLength !== wantBytes) throw new Error(`snapshot ${entry.id}: neuron buffer is ${br.byteLength} bytes, expected ${wantBytes}`);
-  ensureMoETopology(jr.arch);
   const dropped = sanitizeSnapshot(jr, VIEWER_ARCH, entry);
   if (dropped.droppedCircuits || dropped.droppedEmbeddings) console.warn('[neural-map] snapshot', entry.id, 'had unusable rows', dropped);
   state.cacheJson.set(entry.id, jr);
@@ -4147,7 +4195,8 @@ function applyTimelinePosition(tVal, forceRebuild = false) {
   if (!jA || !jB) return;
 
   const refDoc = frac < 0.5 ? jA : jB;
-  ensureMoETopology(refDoc.arch);
+  const pairSlots = Math.max(slotsOfArch(jA.arch), slotsOfArch(jB.arch));
+  ensureMoETopology(refDoc.arch, pairSlots);
   if (forceRebuild) { boundPair.a = ''; boundPair.b = ''; }
   if (entA.id !== boundPair.a || entB.id !== boundPair.b) {
     bindNeuronPair(entA.id, entB.id);
@@ -4212,16 +4261,27 @@ function decodeSnapshotInto(id, attr) {
   if (u16.length === out.length) {
     decodeHalfInto(u16, out, HALF_TABLE);
   } else {
-    // Mixed Dense (1-slot) + MoE (S-slot) timeline: unpack each layer's available slots into slot 0..srcSlots-1
+    // Mixed Dense (1-slot) + MoE (S-slot) timeline: unpack available slots and preserve slot-0 angles in unused slots
+    // so morphing across Dense <-> MoE never sweeps angles from 0.
     out.fill(0);
     const perSlot = INTERMEDIATE * 4;
     const srcSlots = Math.max(1, Math.floor(u16.length / (NUM_LAYERS * perSlot)));
-    const dstSlots = moeState.slots;
-    const copyLen = Math.min(srcSlots, dstSlots) * perSlot;
+    const dstSlots = moeState.bufferSlots;
+    const copySlots = Math.min(srcSlots, dstSlots);
+    const copyLen = copySlots * perSlot;
     for (let l = 0; l < NUM_LAYERS; l++) {
       const sOff = l * srcSlots * perSlot;
       const dOff = l * dstSlots * perSlot;
       for (let k = 0; k < copyLen; k++) out[dOff + k] = HALF_TABLE[u16[sOff + k]];
+      for (let s = copySlots; s < dstSlots; s++) {
+        const padOff = dOff + s * perSlot;
+        for (let i = 0; i < INTERMEDIATE; i++) {
+          out[padOff + i * 4] = 0.0001;
+          out[padOff + i * 4 + 1] = out[dOff + i * 4 + 1];
+          out[padOff + i * 4 + 2] = out[dOff + i * 4 + 2];
+          out[padOff + i * 4 + 3] = 0.0;
+        }
+      }
     }
   }
   attr.needsUpdate = true;
@@ -4897,7 +4957,7 @@ function updateLensLegend() {
   document.getElementById('legend-unit').textContent = locked ? `${L.unit} · locked` : L.unit;
   document.getElementById('legend-bar').style.background = cssGradient(PALETTES[L.pal]);
   document.getElementById('legend-desc').innerHTML = L.desc(snap);
-  document.getElementById('legend-ticks').innerHTML = ticks.map(([t, s]) => `<span style="left:${(t * 100).toFixed(1)}%">${s}</span>`).join('');
+  document.getElementById('legend-ticks').innerHTML = ticks.map(([t, s]) => `<span style="left:${(t * 100).toFixed(1)}%">${escapeHtml(String(s))}</span>`).join('');
 }
 
 // =========================================================================
@@ -5369,15 +5429,18 @@ function renderInspector(snap) {
 
     const moeSlots = Array.isArray(gs.moe_slots) ? gs.moe_slots : null;
     const moeMaxE = moeSlots ? Math.max(0.05, ...moeSlots.map((s) => num(s.mean_energy, 0))) : 1;
+    const hasSharedArch = Number((snap.arch && snap.arch.shared_expert_intermediate_size) || 0) > 0;
     const moeHtml = moeSlots ? `
-      <div>
-        <div class="sec-title"><span>FlexOlmo MoE Experts (top-${safeInt(snap.arch && snap.arch.num_experts_per_tok)} + shared)</span><span class="st-read" style="color:var(--cyan)">${moeSlots.length}×112.6K</span></div>
+      <div style="margin-top:10px;">
+        <div class="sec-title"><span>FlexOlmo MoE Experts (top-${safeInt(snap.arch && snap.arch.num_experts_per_tok)}${hasSharedArch ? ' + shared' : ''})</span><span class="st-read" style="color:var(--cyan)">${moeSlots.length}×112.6K</span></div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           ${moeSlots.map((ms, si) => {
-            const hex = EXPERT_SLOT_HEX[Math.min(EXPERT_SLOT_HEX.length - 1, moeState.hasShared ? si : si + 1)];
+            const hex = EXPERT_SLOT_HEX[Math.min(EXPERT_SLOT_HEX.length - 1, hasSharedArch ? si : si + 1)];
             const pctW = ms.active ? Math.max(6, Math.min(100, (num(ms.mean_energy, 0) / moeMaxE) * 100)) : 4;
             const status = ms.active ? `‖W‖ ${fmtNum(ms.mean_energy, 3)} · ΔW ${fmtPct(ms.mean_delta)}` : '0-down seed (queued)';
-            const rInfo = typeof ms.router_norm_mean === 'number' ? ` · r‖w‖ ${fmtNum(ms.router_norm_mean, 2)}` : ' · 100% tokens';
+            const rInfo = typeof ms.router_norm_mean === 'number'
+              ? ` · r‖w‖ ${fmtNum(ms.router_norm_mean, 2)}`
+              : (ms.kind === 'shared' ? ' · 100% tokens' : '');
             return `<div style="background:rgba(12,20,44,0.65);border:1px solid rgba(120,165,245,0.18);border-radius:6px;padding:5px 7px;">
               <div style="display:flex;justify-content:space-between;font-size:10px;font-family:var(--mono);margin-bottom:3px;">
                 <span style="color:${hex};font-weight:700;">${escapeHtml(String(ms.label || `Slot ${si}`))}</span>
@@ -5391,14 +5454,16 @@ function renderInspector(snap) {
         </div>
       </div>` : '';
 
+    // Keep exact 6 top-level children in #insp-body for dock_views.mjs ([cards, value, norm, circuits, val, loss])
     bodyEl.innerHTML = `
-      <div class="kv-grid">
-        <div class="kv-card"><div class="k">${moeSlots ? 'Active MoE Energy' : 'MLP Energy Mean'}</div><div class="v" style="color:var(--cyan)">${fmtNum(gs.neuron_energy_mean, 3)}</div><div class="s">p95 ${fmtNum(gs.neuron_energy_p95, 2)} · p99 ${fmtNum(gs.neuron_energy_p99, 2)}</div></div>
-        <div class="kv-card" title="${base.has ? `Mean neuron weight change ${escapeHtml(base.long)}${dGapM > 0 ? ` · ${dRate} tokens` : ''}` : 'First snapshot: no earlier checkpoint, so this is the mean deviation of neuron energy from the layer median'}"><div class="k">Plasticity ΔW</div><div class="v" style="color:var(--gold)">${fmtPct(gs.neuron_delta_mean)}</div><div class="s">${dSub}</div></div>
-        <div class="kv-card"><div class="k">Circuit Coupling</div><div class="v" style="color:var(--green)">${fmtNum(gs.circuit_mean, 4)}</div><div class="s" title="mean and strongest weight-only composition score">peak ${fmtNum(gs.circuit_max, 5)}</div></div>
-        <div class="kv-card"><div class="k">Final RMSNorm gain</div><div class="v" style="color:var(--gold)">${fmtNum(gs.final_norm_mean, 3)}</div><div class="s">std ${fmtNum(gs.final_norm_std, 3)}</div></div>
+      <div>
+        <div class="kv-grid">
+          <div class="kv-card"><div class="k">${moeSlots ? 'Active MoE Energy' : 'MLP Energy Mean'}</div><div class="v" style="color:var(--cyan)">${fmtNum(gs.neuron_energy_mean, 3)}</div><div class="s">p95 ${fmtNum(gs.neuron_energy_p95, 2)} · p99 ${fmtNum(gs.neuron_energy_p99, 2)}</div></div>
+          <div class="kv-card" title="${base.has ? `Mean neuron weight change ${escapeHtml(base.long)}${dGapM > 0 ? ` · ${dRate} tokens` : ''}` : 'First snapshot: no earlier checkpoint, so this is the mean deviation of neuron energy from the layer median'}"><div class="k">Plasticity ΔW</div><div class="v" style="color:var(--gold)">${fmtPct(gs.neuron_delta_mean)}</div><div class="s">${dSub}</div></div>
+          <div class="kv-card"><div class="k">Circuit Coupling</div><div class="v" style="color:var(--green)">${fmtNum(gs.circuit_mean, 4)}</div><div class="s" title="mean and strongest weight-only composition score">peak ${fmtNum(gs.circuit_max, 5)}</div></div>
+          <div class="kv-card"><div class="k">Final RMSNorm gain</div><div class="v" style="color:var(--gold)">${fmtNum(gs.final_norm_mean, 3)}</div><div class="s">std ${fmtNum(gs.final_norm_std, 3)}</div></div>
+        </div>${moeHtml}
       </div>
-      ${moeHtml}
 
       <div>
         <div class="sec-title"><span>Value-Residual 1−λ</span><span class="st-read" id="vres-read" style="color:var(--magenta)"></span></div>
@@ -5486,8 +5551,10 @@ function renderInspector(snap) {
       <div class="kv-card"><div class="k">K / V Eff. Rank</div><div class="v" style="color:var(--green)">${fmtNum(kvh.krk, 0)} / ${fmtNum(kvh.vrk, 0)}</div><div class="s">of ${HEAD_DIM}</div></div>
       <div class="kv-card"><div class="k">Value-Resid 1−λ</div><div class="v" style="color:var(--magenta)">${vgTxt}</div><div class="s">${vgSub}</div></div>`;
   } else {
+    const storeyUnits = (slotsOfArch(snap.arch) * INTERMEDIATE).toLocaleString('en-US');
+    const ffnLbl = lay.moe ? `MoE Energy (${storeyUnits})` : `MLP Energy (${storeyUnits})`;
     cardsHtml = `
-      <div class="kv-card"><div class="k">MLP Energy (5,632)</div><div class="v" style="color:var(--cyan)">${fmtNum(lay.mlp.mean_energy, 3)}</div><div class="s">p95 ${fmtNum(lay.mlp.p95_energy, 2)} · max ${fmtNum(lay.mlp.max_energy, 2)}</div></div>
+      <div class="kv-card"><div class="k">${ffnLbl}</div><div class="v" style="color:var(--cyan)">${fmtNum(lay.mlp.mean_energy, 3)}</div><div class="s">p95 ${fmtNum(lay.mlp.p95_energy, 2)} · max ${fmtNum(lay.mlp.max_energy, 2)}</div></div>
       <div class="kv-card" title="${escapeHtml(base.long)}"><div class="k">MLP Plasticity ΔW</div><div class="v" style="color:var(--gold)">${fmtPct(lay.mlp.mean_delta)}</div><div class="s">p95 ${fmtPct(lay.mlp.p95_delta)} · ${escapeHtml(base.short)}</div></div>
       <div class="kv-card"><div class="k">Value-Resid 1−λ</div><div class="v" style="color:var(--magenta)">${vgTxt}</div><div class="s">${vgSub}</div></div>
       <div class="kv-card"><div class="k">Gate·Up cos &gt; 0.1</div><div class="v" style="color:var(--green)">${fmtNum(lay.mlp.pos_cos_pct, 1)}${num(lay.mlp.pos_cos_pct, null) === null ? '' : '%'}</div><div class="s">mean cos ${fmtNum(lay.mlp.mean_cos, 4)}</div></div>`;
@@ -7660,7 +7727,7 @@ window.__orreryCam = {
 // Host hook for prompt mode (/prompt_mode.js): the scene objects it draws with. The page itself reads only
 // headColorHook (in updateAttentionHeads); everything else about prompt mode lives in that file.
 window.__orreryPromptHost = {
-  THREE, scene, camera, controls, renderer, neuronGeo, neuronPoints, neuronUniforms, state, layerY, selectTarget,
+  THREE, scene, camera, controls, renderer, neuronGeo, neuronPoints, moeGroup, neuronUniforms, state, layerY, selectTarget,
   canvasTexture,          // painted textures are held as pixels, so they survive a lost graphics context
   repaint: null,          // set by prompt mode: draws its 2-D canvas again after a lost context (repaintPanels)
   consts: { NUM_LAYERS, INTERMEDIATE, NUM_Q, NUM_KV, MLP_R_MIN, MLP_R_MAX, LAYER_Y0, LAYER_DY, TWIST, Q_RADIUS },

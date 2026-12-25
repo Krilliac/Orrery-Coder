@@ -759,3 +759,135 @@ def test_extractor_moe_flexolmo_slots_and_zero_down_seed(tmp_path: Path) -> None
     assert slots[0]["mean_delta"] == 0.0
     assert slots[1]["mean_delta"] > 0.1 and slots[2]["mean_delta"] > 0.1
     assert slots[3]["down_norm_mean"] == 0.0
+
+
+_SHARDED_AND_MIXED_CHECK = textwrap.dedent(
+    """
+    import importlib.util, json, sys
+    from pathlib import Path
+    import numpy as np
+    import torch
+    from safetensors.torch import save_file
+
+    spec = importlib.util.spec_from_file_location("neural_map_extractor", sys.argv[1])
+    ex = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex)
+
+    root = Path(sys.argv[2])
+    L, H, I, Q, KV, HD, V, N_EXP = 3, 32, 48, 4, 2, 8, 32, 2
+    ex.NUM_LAYERS, ex.HIDDEN_SIZE, ex.INTERMEDIATE_SIZE = L, H, I
+    ex.NUM_Q_HEADS, ex.NUM_KV_HEADS, ex.HEAD_DIM = Q, KV, HD
+    ex.select_embedding_tokens = lambda _d: [{"id": i, "text": f"t{i}", "cat": "general"} for i in range(8)]
+
+    g = torch.Generator().manual_seed(11)
+    r = lambda *s: torch.randn(*s, generator=g)
+
+    # 1. Write a real 2-shard MoE export + a 1-file Dense export
+    moe_dir = root / "exports" / "moe-stage-1.0B" / "hf"
+    moe_dir.mkdir(parents=True)
+    s1, s2 = {}, {}
+    s1["model.embed_tokens.weight"] = r(V, H)
+    s2["model.norm.weight"] = 1 + 0.1 * r(H)
+    for l in range(L):
+        tgt = s1 if l == 0 else s2
+        p = f"model.trunk.{l}."
+        tgt[p + "mixer.q_proj.weight"] = r(Q * HD, H)
+        tgt[p + "mixer.k_proj.weight"] = r(KV * HD, H)
+        tgt[p + "mixer.v_proj.weight"] = r(KV * HD, H)
+        tgt[p + "mixer.o_proj.weight"] = r(H, Q * HD)
+        tgt[p + "mixer.q_norm.weight"] = 1 + 0.1 * r(HD)
+        tgt[p + "mixer.k_norm.weight"] = 1 + 0.1 * r(HD)
+        tgt[p + "attn_norm.weight"] = 1 + 0.1 * r(H)
+        tgt[p + "ffn_norm.weight"] = 1 + 0.1 * r(H)
+        if l > 0:
+            tgt[p + "mixer.value_lam"] = torch.tensor(0.3)
+        tgt[p + "ffn.shared_expert.gate_proj.weight"] = r(I, H)
+        tgt[p + "ffn.shared_expert.up_proj.weight"] = r(I, H)
+        tgt[p + "ffn.shared_expert.down_proj.weight"] = r(H, I)
+        tgt[p + "ffn.router.weight"] = r(N_EXP, H)
+        for e in range(N_EXP):
+            ep = p + f"ffn.experts.{e}."
+            tgt[ep + "gate_proj.weight"] = r(I, H)
+            tgt[ep + "up_proj.weight"] = r(I, H)
+            tgt[ep + "down_proj.weight"] = r(H, I) if e == 0 else torch.zeros(H, I)
+
+    save_file(s1, str(moe_dir / "model-00001-of-00002.safetensors"))
+    save_file(s2, str(moe_dir / "model-00002-of-00002.safetensors"))
+    wm = {**{k: "model-00001-of-00002.safetensors" for k in s1}, **{k: "model-00002-of-00002.safetensors" for k in s2}}
+    idx_path = moe_dir / "model.safetensors.index.json"
+    idx_path.write_text(json.dumps({"weight_map": wm}), encoding="utf-8")
+
+    # Verify _BoundedShardedSafetensors keeps <= 1 open shard and rejects path traversal
+    bs = ex._BoundedShardedSafetensors(idx_path)
+    t_a = bs.get_tensor("model.embed_tokens.weight")
+    first_shard = bs._cur_shard
+    assert first_shard is not None and first_shard._fp is not None
+    t_b = bs.get_tensor("model.norm.weight")
+    assert first_shard._fp is None, "switching shards must close previous handle"
+    bs.close()
+    assert bs._cur_shard is None
+
+    for bad_name in ("../escape.safetensors", "/abs/escape.safetensors", "sub/escape.safetensors", "bad.bin"):
+        bad_idx = root / "bad.safetensors.index.json"
+        bad_idx.write_text(json.dumps({"weight_map": {"w": bad_name}}), encoding="utf-8")
+        try:
+            ex._BoundedShardedSafetensors(bad_idx)
+            raise AssertionError(f"accepted unsafe shard {bad_name}")
+        except ValueError:
+            pass
+
+    # Dense export after MoE (to test Dense -> MoE AND MoE -> Dense transitions)
+    dense_dir = root / "exports" / "dense-stage-2.0B" / "hf"
+    dense_dir.mkdir(parents=True)
+    ds = {"model.embed_tokens.weight": s1["model.embed_tokens.weight"], "model.norm.weight": s2["model.norm.weight"]}
+    for l in range(L):
+        src_d = s1 if l == 0 else s2
+        p = f"model.trunk.{l}."
+        for k in ("mixer.q_proj.weight", "mixer.k_proj.weight", "mixer.v_proj.weight", "mixer.o_proj.weight",
+                  "mixer.q_norm.weight", "mixer.k_norm.weight", "attn_norm.weight", "ffn_norm.weight"):
+            ds[p + k] = src_d[p + k]
+        if l > 0:
+            ds[p + "mixer.value_lam"] = src_d[p + "mixer.value_lam"]
+        ds[p + "ffn.ffn.gate_proj.weight"] = src_d[p + "ffn.shared_expert.gate_proj.weight"]
+        ds[p + "ffn.ffn.up_proj.weight"] = src_d[p + "ffn.shared_expert.up_proj.weight"]
+        ds[p + "ffn.ffn.down_proj.weight"] = src_d[p + "ffn.shared_expert.down_proj.weight"]
+    save_file(ds, str(dense_dir / "model.safetensors"))
+
+    idx_doc = ex.sync_all(root, force=True)
+    snaps = [json.loads((root / "neural_map" / "snapshots" / f"{e['id']}.json").read_text(encoding="utf-8")) for e in idx_doc["snapshots"]]
+    assert len(snaps) == 2
+    assert snaps[0]["arch"]["num_experts"] == 2 and snaps[1]["arch"].get("num_experts", 1) == 1
+    # Cross-topology MoE -> Dense must NOT attribute placeholder energy spread as ΔW against MoE
+    assert snaps[1]["prev_id"] is None and snaps[1]["delta_baseline_id"] is None and snaps[1]["delta_tokens"] == 0
+    print("SHARDED_MIXED_OK")
+    """
+)
+
+
+def test_sharded_safetensors_traversal_and_mixed_topology_safety(tmp_path: Path) -> None:
+    script = tmp_path / "sharded_mixed.py"
+    script.write_text(_SHARDED_AND_MIXED_CHECK, encoding="utf-8")
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="", PYTHONIOENCODING="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(script), str(EXTRACTOR), str(tmp_path / "run")],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(tmp_path), env=env, timeout=300,
+    )
+    assert proc.returncode == 0, f"sharded/mixed check failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-4000:]}"
+    assert "SHARDED_MIXED_OK" in proc.stdout
+
+
+def test_moe_frontend_security_and_dock_invariants() -> None:
+    html = _html()
+    module = _module(html)
+    overlays_js = (MAP_DIR / "overlays.mjs").read_text(encoding="utf-8")
+    # 1. #legend-ticks escapes tick text via escapeHtml (prevents DOM XSS from arch.expert_labels)
+    assert "escapeHtml(String(s))" in module
+    # 2. Global Anatomy keeps exact 6 top-level children in #insp-body for dock_views.mjs positional destructuring
+    global_tpl = module[module.index("// Keep exact 6 top-level children"):module.index("bindInspectorHandlers();")]
+    assert '${moeHtml}\n      </div>' in global_tpl
+    # 3. loadSnapshot does not mutate live MoE topology during background preload
+    load_fn = module[module.index("async function loadSnapshot("):module.index("async function initSnapshots(")]
+    assert "ensureMoETopology" not in load_fn
+    # 4. overlays.mjs onSnapshotData resolves getOvAttr() rather than referencing an undefined ovAttr
+    on_snap = overlays_js[overlays_js.index("function onSnapshotData()"):overlays_js.index("let lastLive = -1;")]
+    assert "const ovAttr = getOvAttr();" in on_snap

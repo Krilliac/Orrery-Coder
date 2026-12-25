@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
-os.environ.setdefault("HIP_VISIBLE_DEVICES", "-1")
+os.environ.setdefault("HIP_VISIBLE_DEVICES", "")
 
 import numpy as np
 
@@ -1328,9 +1328,9 @@ def sync_overlays(
         # --- weight file identity (used to match benchmark receipts; does not need the histogram) ---
         if has_weights:
             wpath = Path(src["path"])
-            if wpath.suffix == ".safetensors":
+            if wpath.suffix == ".safetensors" or wpath.name.endswith(".safetensors.index.json"):
                 old_sha = (old or {}).get("weights_sha256")
-                if hash_weights:
+                if hash_weights and wpath.suffix == ".safetensors":
                     doc["weights_sha256"] = _sha256_file(wpath)
                 elif isinstance(old_sha, str):
                     doc["weights_sha256"] = old_sha
