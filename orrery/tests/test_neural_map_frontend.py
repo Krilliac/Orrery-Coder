@@ -651,3 +651,111 @@ def test_extractor_run_emits_stage_norms_on_tiny_tensors(tmp_path: Path) -> None
         # gate rows were scaled by (1 + layer): the per-stage mean must follow, layer by layer
         gates = [m["gate_norm_mean"] for m in run["mlp"]]
         assert gates[0] < gates[1] < gates[2], gates
+
+
+_TINY_MOE_EXTRACT = textwrap.dedent(
+    """
+    import importlib.util, json, sys
+    import numpy as np
+    import torch
+
+    spec = importlib.util.spec_from_file_location("neural_map_extractor", sys.argv[1])
+    ex = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex)
+
+    L, H, I, Q, KV, HD, V, N_EXP = 3, 32, 48, 4, 1, 8, 64, 3
+    ex.NUM_LAYERS, ex.HIDDEN_SIZE, ex.INTERMEDIATE_SIZE = L, H, I
+    ex.NUM_Q_HEADS, ex.NUM_KV_HEADS, ex.HEAD_DIM = Q, KV, HD
+
+    def moe_base(seed):
+        g = torch.Generator().manual_seed(seed)
+        r = lambda *s: torch.randn(*s, generator=g)
+        sd = {"model.embed_tokens.weight": r(V, H), "model.norm.weight": 1 + 0.1 * r(H)}
+        for l in range(L):
+            p = f"model.trunk.{l}."
+            sd[p + "mixer.q_proj.weight"] = r(Q * HD, H)
+            sd[p + "mixer.k_proj.weight"] = r(KV * HD, H)
+            sd[p + "mixer.v_proj.weight"] = r(KV * HD, H)
+            sd[p + "mixer.o_proj.weight"] = r(H, Q * HD)
+            sd[p + "mixer.q_norm.weight"] = 1 + 0.1 * r(HD)
+            sd[p + "mixer.k_norm.weight"] = 1 + 0.1 * r(HD)
+            sd[p + "attn_norm.weight"] = 1 + 0.1 * r(H)
+            sd[p + "ffn_norm.weight"] = 1 + 0.1 * r(H)
+            if l > 0:
+                sd[p + "mixer.value_lam"] = torch.tensor(0.25 * l)
+            sd[p + "ffn.shared_expert.gate_proj.weight"] = r(I, H)
+            sd[p + "ffn.shared_expert.up_proj.weight"] = r(I, H)
+            sd[p + "ffn.shared_expert.down_proj.weight"] = r(H, I)
+            sd[p + "ffn.router.weight"] = r(N_EXP, H)
+            for e in range(N_EXP):
+                ep = p + f"ffn.experts.{e}."
+                sd[ep + "gate_proj.weight"] = r(I, H)
+                sd[ep + "up_proj.weight"] = r(I, H)
+                sd[ep + "down_proj.weight"] = torch.zeros(H, I)
+        return sd
+
+    base_sd = moe_base(7)
+    live_sd = {k: v.clone() for k, v in base_sd.items()}
+    g2 = torch.Generator().manual_seed(99)
+    for l in range(L):
+        for e in (0, 1):
+            ep = f"model.trunk.{l}.ffn.experts.{e}."
+            live_sd[ep + "gate_proj.weight"] = live_sd[ep + "gate_proj.weight"] + 0.25 * torch.randn(I, H, generator=g2)
+            live_sd[ep + "down_proj.weight"] = torch.randn(H, I, generator=g2) * (0.5 + 0.4 * e)
+    STATES = {"base": base_sd, "live": live_sd}
+
+    class FakeMoEReader(ex.CheckpointReader):
+        def __init__(self, path):
+            self.path = path
+            self.kind = "pt"
+            self.sd = STATES[str(path)]
+            self.config_doc = {"num_experts": N_EXP, "num_experts_per_tok": 2}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return None
+        def keys(self):
+            return set(self.sd)
+        def get(self, key):
+            return self.sd[key].float()
+
+    ex.CheckpointReader = FakeMoEReader
+    basis = np.linalg.qr(np.random.default_rng(0).standard_normal((H, 3)))[0].astype(np.float32)
+    toks = [{"id": i, "text": f"t{i}", "cat": "general"} for i in range(6)]
+    src = lambda sid, step: {"path": sid, "id": sid, "label": sid, "tag": sid, "kind": "export", "step": step,
+                             "global_tokens": step * 1000, "val_loss": None, "val_bpb": None, "timestamp_utc": None}
+    m0, b0 = ex.extract_snapshot(src("base", 0), None, basis, toks, None)
+    m1, b1 = ex.extract_snapshot(src("live", 10), src("base", 0), basis, toks, m0)
+    arr1 = np.frombuffer(b1, dtype=np.float16).reshape(L, 4 * I, 4)
+    print("TINY_MOE_JSON " + json.dumps({
+        "arch": m1["arch"],
+        "b0_len": len(b0),
+        "b1_len": len(b1),
+        "finite": bool(np.isfinite(arr1).all()),
+        "moe_slots": m1["global_stats"]["moe_slots"],
+    }))
+    """
+)
+
+
+def test_extractor_moe_flexolmo_slots_and_zero_down_seed(tmp_path: Path) -> None:
+    script = tmp_path / "tiny_moe_extract.py"
+    script.write_text(_TINY_MOE_EXTRACT, encoding="utf-8")
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1", PYTHONIOENCODING="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(script), str(EXTRACTOR)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(tmp_path), env=env, timeout=300,
+    )
+    assert proc.returncode == 0, f"tiny MoE extraction failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-4000:]}"
+    line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("TINY_MOE_JSON ")), None)
+    assert line
+    res = json.loads(line[len("TINY_MOE_JSON "):])
+    assert res["finite"] is True
+    assert res["arch"]["model"] == "orrery-moe-3x1"
+    assert res["arch"]["num_experts"] == 3 and res["arch"]["num_expert_slots"] == 4
+    assert res["b0_len"] == res["b1_len"] == 3 * 4 * 48 * 4 * 2
+    slots = res["moe_slots"]
+    assert [s["active"] for s in slots] == [True, True, True, False]
+    assert slots[0]["mean_delta"] == 0.0
+    assert slots[1]["mean_delta"] > 0.1 and slots[2]["mean_delta"] > 0.1
+    assert slots[3]["down_norm_mean"] == 0.0

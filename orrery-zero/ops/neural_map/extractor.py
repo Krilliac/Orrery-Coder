@@ -29,9 +29,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Strictly CPU-only BEFORE importing torch
+# Strictly CPU-only BEFORE importing torch (empty string for HIP avoids ROCm 7.x HSA agent.cpp '-1' abort)
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
-os.environ["HIP_VISIBLE_DEVICES"] = "-1"
+os.environ["HIP_VISIBLE_DEVICES"] = ""
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 os.environ.setdefault("MKL_NUM_THREADS", "4")
 
@@ -131,6 +131,64 @@ class _BoundedSafetensors:
             self._fp = None
 
 
+class _BoundedShardedSafetensors:
+    """Read-only sharded safetensors reader (model.safetensors.index.json) keeping <=1 shard file open without mmap."""
+
+    def __init__(self, index_path: Path) -> None:
+        self._dir = index_path.parent
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+        wm = doc.get("weight_map")
+        if not isinstance(wm, dict) or not wm:
+            raise ValueError(f"Invalid safetensors index: {index_path}")
+        self._weight_map: dict[str, str] = {str(k): str(v) for k, v in wm.items()}
+        self._cur_shard_name: str | None = None
+        self._cur_shard: _BoundedSafetensors | None = None
+
+    def keys(self) -> list[str]:
+        return list(self._weight_map.keys())
+
+    def get_tensor(self, key: str) -> torch.Tensor:
+        shard_name = self._weight_map[key]
+        if self._cur_shard is None or self._cur_shard_name != shard_name:
+            if self._cur_shard is not None:
+                self._cur_shard.close()
+            self._cur_shard = _BoundedSafetensors(self._dir / shard_name)
+            self._cur_shard_name = shard_name
+        return self._cur_shard.get_tensor(key)
+
+    def close(self) -> None:
+        if self._cur_shard is not None:
+            self._cur_shard.close()
+            self._cur_shard = None
+            self._cur_shard_name = None
+
+
+DEFAULT_MOE_EXPERT_LABELS: dict[int, list[str]] = {
+    3: ["E0 · Systems", "E1 · Py/TS/Web", "E2 · Agents/Math"],
+    4: ["E0 · Systems", "E1 · Py/TS/Web", "E2 · Agents/Math", "E3 · Prose/Conv"],
+    6: ["E0 · Systems", "E1 · Py/TS/Web", "E2 · Agents/Math", "E3 · Prose/Conv", "E4 · SWE/CLI", "E5 · Kernels/Cyber"],
+}
+
+
+def _resolve_checkpoint_path(raw: Path) -> tuple[Path, str]:
+    p = Path(raw)
+    if p.is_dir():
+        for cand in (
+            p / "model.safetensors.index.json",
+            p / "model.safetensors",
+            p / "hf" / "model.safetensors.index.json",
+            p / "hf" / "model.safetensors",
+        ):
+            if cand.is_file():
+                p = cand
+                break
+    if p.name.endswith(".safetensors.index.json"):
+        return p, "sharded_safetensors"
+    if p.suffix == ".safetensors":
+        return p, "safetensors"
+    return p, "pt"
+
+
 class CheckpointReader:
     """CPU reader owned by its calling thread and context.
 
@@ -139,17 +197,27 @@ class CheckpointReader:
     """
 
     def __init__(self, path: Path) -> None:
-        self.path = path
-        self.kind = "safetensors" if path.suffix == ".safetensors" else "pt"
+        resolved, kind = _resolve_checkpoint_path(path)
+        self.path = resolved
+        self.kind = kind
         self._sf = None
         self._ckpt = None
         self._state_ctx = None
         self._materialize = None
         self._msd: dict[str, torch.Tensor] | None = None
         self.meta: dict[str, Any] = {}
+        self.config_doc: dict[str, Any] = {}
+        cfg_cand = self.path.parent / "config.json"
+        if cfg_cand.is_file():
+            try:
+                self.config_doc = json.loads(cfg_cand.read_text(encoding="utf-8"))
+            except Exception:
+                self.config_doc = {}
 
     def __enter__(self) -> "CheckpointReader":
-        if self.kind == "safetensors":
+        if self.kind == "sharded_safetensors":
+            self._sf = _BoundedShardedSafetensors(self.path)
+        elif self.kind == "safetensors":
             if os.name == "nt":
                 self._sf = _BoundedSafetensors(self.path)
             else:
@@ -189,14 +257,14 @@ class CheckpointReader:
             gc.collect()
 
     def keys(self) -> set[str]:
-        if self.kind == "safetensors":
+        if self.kind in ("safetensors", "sharded_safetensors"):
             assert self._sf is not None
             return set(self._sf.keys())
         assert self._msd is not None
         return set(self._msd.keys())
 
     def get(self, key: str) -> torch.Tensor:
-        if self.kind == "safetensors":
+        if self.kind in ("safetensors", "sharded_safetensors"):
             assert self._sf is not None
             return self._sf.get_tensor(key).float()
         assert self._msd is not None and self._materialize is not None
@@ -217,19 +285,73 @@ class CheckpointReader:
         v = self.get(f"model.trunk.{layer}.mixer.v_proj.weight")
         return q, k, v
 
-    def get_layer_mlp(self, layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def get_layer_ffn_slot(self, layer: int, prefix: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ks = self.keys()
-        fused_k = f"model.trunk.{layer}.ffn.ffn.gate_up_proj.weight"
+        base = f"model.trunk.{layer}.{prefix}"
+        fused_k = f"{base}.gate_up_proj.weight"
         if fused_k in ks:
             gu = self.get(fused_k)
-            gate = gu[:INTERMEDIATE_SIZE].contiguous()
-            up = gu[INTERMEDIATE_SIZE:].contiguous()
+            half = gu.shape[0] // 2
+            gate = gu[:half].contiguous()
+            up = gu[half:].contiguous()
             del gu
         else:
-            gate = self.get(f"model.trunk.{layer}.ffn.ffn.gate_proj.weight")
-            up = self.get(f"model.trunk.{layer}.ffn.ffn.up_proj.weight")
-        down = self.get(f"model.trunk.{layer}.ffn.ffn.down_proj.weight")
+            gate = self.get(f"{base}.gate_proj.weight")
+            up = self.get(f"{base}.up_proj.weight")
+        down = self.get(f"{base}.down_proj.weight")
         return gate, up, down
+
+    def get_layer_mlp(self, layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.get_layer_ffn_slot(layer, "ffn.ffn")
+
+    def detect_ffn_topology(self) -> dict[str, Any]:
+        ks = self.keys()
+        if "model.trunk.0.ffn.ffn.down_proj.weight" in ks:
+            return {
+                "is_moe": False,
+                "has_shared": False,
+                "num_experts": 1,
+                "top_k": 1,
+                "has_router_bias": False,
+                "slots": [("mlp", "ffn.ffn", "SwiGLU MLP", -1)],
+            }
+        has_shared = "model.trunk.0.ffn.shared_expert.down_proj.weight" in ks
+        expert_ids = sorted({
+            int(m.group(1))
+            for k in ks
+            for m in (re.match(r"^model\.trunk\.0\.ffn\.experts\.(\d+)\.down_proj\.weight$", k),)
+            if m
+        })
+        if not expert_ids:
+            return {
+                "is_moe": False,
+                "has_shared": False,
+                "num_experts": 1,
+                "top_k": 1,
+                "has_router_bias": False,
+                "slots": [("mlp", "ffn.ffn", "SwiGLU MLP", -1)],
+            }
+        num_experts = len(expert_ids)
+        cfg = self.config_doc or {}
+        raw_topk = cfg.get("num_experts_per_tok")
+        top_k = int(raw_topk) if isinstance(raw_topk, int) and 1 <= raw_topk <= num_experts else min(2, num_experts)
+        labels = DEFAULT_MOE_EXPERT_LABELS.get(num_experts) or [f"E{e} · Expert {e}" for e in range(num_experts)]
+        slots: list[tuple[str, str, str, int]] = []
+        if has_shared:
+            slots.append(("shared", "ffn.shared_expert", "Shared Core", -1))
+        for idx, e in enumerate(expert_ids):
+            lbl = labels[idx] if idx < len(labels) else f"E{e} · Expert {e}"
+            slots.append((f"expert_{e}", f"ffn.experts.{e}", lbl, e))
+        has_router_bias = "model.trunk.0.ffn.exp_probs_b" in ks
+        return {
+            "is_moe": True,
+            "has_shared": has_shared,
+            "num_experts": num_experts,
+            "top_k": top_k,
+            "has_router_bias": has_router_bias,
+            "expert_labels": [s[2] for s in slots],
+            "slots": slots,
+        }
 
 
 def load_metrics_index(run_dir: Path, first_save: dict[int, str] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -558,8 +680,19 @@ def discover_sources(run_dir: Path) -> list[dict[str, Any]]:
     exports_dir = run_dir / "exports"
     if exports_dir.is_dir():
         for d in sorted(exports_dir.iterdir()):
-            sf = d / "hf" / "model.safetensors"
-            if not sf.is_file():
+            if not d.is_dir():
+                continue
+            sf = None
+            for cand in (
+                d / "hf" / "model.safetensors",
+                d / "hf" / "model.safetensors.index.json",
+                d / "model.safetensors",
+                d / "model.safetensors.index.json",
+            ):
+                if cand.is_file():
+                    sf = cand
+                    break
+            if sf is None:
                 continue
             rc_path = d / "stage_receipt.json"
             step = None
@@ -793,8 +926,6 @@ def extract_snapshot(
     """
     t0 = time.perf_counter()
     basis = torch.from_numpy(basis_np)  # [2048, 3]
-    neuron_bin = np.zeros((NUM_LAYERS, INTERMEDIATE_SIZE, 4), dtype=np.float16)
-
     layers_out: list[dict[str, Any]] = []
     # Keep per-layer head projections briefly ONLY for adjacent-layer circuit composition
     o_heads_prev: torch.Tensor | None = None      # [16, 2048, 128] (layer l-1)
@@ -814,6 +945,22 @@ def extract_snapshot(
         if prev_ctx is not None:
             prev_ctx.__enter__()
         try:
+            topo = (
+                cur.detect_ffn_topology()
+                if hasattr(cur, "detect_ffn_topology")
+                else {"is_moe": False, "has_shared": False, "num_experts": 1, "top_k": 1, "has_router_bias": False, "slots": [("mlp", "ffn.ffn", "SwiGLU MLP", -1)]}
+            )
+            is_moe = bool(topo.get("is_moe"))
+            slots_spec = list(topo["slots"])
+            num_slots = len(slots_spec)
+            neuron_bin = np.zeros((NUM_LAYERS, num_slots * INTERMEDIATE_SIZE, 4), dtype=np.float16)
+            prev_topo = (
+                prev_ctx.detect_ffn_topology()
+                if (prev_ctx is not None and hasattr(prev_ctx, "detect_ffn_topology"))
+                else None
+            )
+            prev_matches_moe = prev_topo is not None and bool(prev_topo.get("is_moe")) == is_moe and len(prev_topo.get("slots", [])) == num_slots
+
             # --- 1. Token embeddings constellation ---
             emb = cur.get("model.embed_tokens.weight")  # [32768, 2048]
             tids = torch.tensor([t["id"] for t in emb_tokens], dtype=torch.long)
@@ -972,38 +1119,152 @@ def extract_snapshot(
                 o_heads_prev, o_norms_prev = o_heads_t, o_frob
                 del q, k, v, o, q_heads_t, k_heads_t, v_heads_t
 
-                # --- Real SwiGLU MLP Neurons (5,632 per layer -> 112,640 total) ---
-                gate, up, down = cur.get_layer_mlp(l)  # gate/up [5632, 2048], down [2048, 5632]
-                g_n = torch.linalg.vector_norm(gate, dim=1)          # [5632]
-                u_n = torch.linalg.vector_norm(up, dim=1)            # [5632]
-                d_n = torch.linalg.vector_norm(down, dim=0)          # [5632]
-                energy = (g_n * u_n * d_n).clamp(min=1e-12).pow(1.0 / 3.0)
-                gate_up_cos = ((gate * up).sum(dim=1) / (g_n * u_n).clamp(min=1e-6)).clamp(-1.0, 1.0)
+                # --- Real SwiGLU MLP / FlexOlmo MoE Neurons ---
+                moe_layer_doc: dict[str, Any] | None = None
+                if not is_moe:
+                    gate, up, down = cur.get_layer_mlp(l)  # gate/up [5632, 2048], down [2048, 5632]
+                    g_n = torch.linalg.vector_norm(gate, dim=1)          # [5632]
+                    u_n = torch.linalg.vector_norm(up, dim=1)            # [5632]
+                    d_n = torch.linalg.vector_norm(down, dim=0)          # [5632]
+                    energy = (g_n * u_n * d_n).clamp(min=1e-12).pow(1.0 / 3.0)
+                    gate_up_cos = ((gate * up).sum(dim=1) / (g_n * u_n).clamp(min=1e-6)).clamp(-1.0, 1.0)
+                    proj2 = basis[:, :2].T @ down  # [2, 5632]
+                    angles = torch.atan2(proj2[1], proj2[0])  # [-pi, pi]
 
-                # Project down_proj columns [2048, 5632] onto shared 2D semantic plane -> angle in [0, 2pi)
-                proj2 = basis[:, :2].T @ down  # [2, 5632]
-                angles = torch.atan2(proj2[1], proj2[0])  # [-pi, pi]
+                    if prev_ctx is not None:
+                        pg, pu, pd = prev_ctx.get_layer_mlp(l)
+                        dg = torch.linalg.vector_norm(gate - pg, dim=1) / torch.linalg.vector_norm(pg, dim=1).clamp(min=1e-6)
+                        dd = torch.linalg.vector_norm(down - pd, dim=0) / torch.linalg.vector_norm(pd, dim=0).clamp(min=1e-6)
+                        ndelta = 0.5 * (dg + dd)
+                        del pg, pu, pd, dg, dd
+                    else:
+                        med = energy.median().clamp(min=1e-6)
+                        ndelta = ((energy - med) / med).abs().clamp(0.0, 2.0)
 
-                if prev_ctx is not None:
-                    pg, pu, pd = prev_ctx.get_layer_mlp(l)
-                    # Combined relative weight plasticity across gate + down
-                    dg = torch.linalg.vector_norm(gate - pg, dim=1) / torch.linalg.vector_norm(pg, dim=1).clamp(min=1e-6)
-                    dd = torch.linalg.vector_norm(down - pd, dim=0) / torch.linalg.vector_norm(pd, dim=0).clamp(min=1e-6)
-                    ndelta = 0.5 * (dg + dd)
-                    del pg, pu, pd, dg, dd
+                    neuron_bin[l, :, 0] = energy.numpy().astype(np.float16)
+                    neuron_bin[l, :, 1] = gate_up_cos.numpy().astype(np.float16)
+                    neuron_bin[l, :, 2] = angles.numpy().astype(np.float16)
+                    neuron_bin[l, :, 3] = ndelta.numpy().astype(np.float16)
+                    del gate, up, down, proj2
                 else:
-                    # For earliest snapshot, show deviation from layer median energy as early formation intensity
-                    med = energy.median().clamp(min=1e-6)
-                    ndelta = ((energy - med) / med).abs().clamp(0.0, 2.0)
+                    slot_energies: list[torch.Tensor] = []
+                    slot_deltas: list[torch.Tensor] = []
+                    slot_coses: list[torch.Tensor] = []
+                    slot_gn: list[torch.Tensor] = []
+                    slot_un: list[torch.Tensor] = []
+                    slot_dn: list[torch.Tensor] = []
+                    slot_docs: list[dict[str, Any]] = []
+                    ref_down_scale = 0.25
 
-                # Pack 4 real float16 channels per neuron
-                neuron_bin[l, :, 0] = energy.numpy().astype(np.float16)
-                neuron_bin[l, :, 1] = gate_up_cos.numpy().astype(np.float16)
-                neuron_bin[l, :, 2] = angles.numpy().astype(np.float16)
-                neuron_bin[l, :, 3] = ndelta.numpy().astype(np.float16)
+                    for s_idx, (slot_key, prefix, slot_lbl, exp_idx) in enumerate(slots_spec):
+                        gate, up, down = cur.get_layer_ffn_slot(l, prefix)
+                        s_gn = torch.linalg.vector_norm(gate, dim=1)
+                        s_un = torch.linalg.vector_norm(up, dim=1)
+                        s_dn = torch.linalg.vector_norm(down, dim=0)
+                        if slot_key == "shared" and float(s_dn.median().item()) > 1e-4:
+                            ref_down_scale = float(s_dn.median().item())
+                        s_en = (s_gn * s_un * s_dn).clamp(min=1e-12).pow(1.0 / 3.0)
+                        s_cos = ((gate * up).sum(dim=1) / (s_gn * s_un).clamp(min=1e-6)).clamp(-1.0, 1.0)
+                        if float(s_dn.max().item()) <= 1e-7:
+                            # Zero-init down_proj seed expert: project gate read rows onto the shared 2D PCA plane
+                            # so dormant neurons spread cleanly along the petal launch rim instead of collapsing to 0.
+                            proj_read = (gate @ basis[:, :2]).T
+                            s_ang = torch.atan2(proj_read[1], proj_read[0])
+                        else:
+                            proj_write = basis[:, :2].T @ down
+                            s_ang = torch.atan2(proj_write[1], proj_write[0])
+
+                        if prev_ctx is not None and prev_matches_moe:
+                            pg, pu, pd = prev_ctx.get_layer_ffn_slot(l, prefix)
+                            dg = torch.linalg.vector_norm(gate - pg, dim=1) / torch.linalg.vector_norm(pg, dim=1).clamp(min=1e-6)
+                            pd_n = torch.linalg.vector_norm(pd, dim=0)
+                            d_denom = torch.where(pd_n > 1e-4, pd_n, torch.full_like(pd_n, max(1e-3, ref_down_scale)))
+                            dd = (torch.linalg.vector_norm(down - pd, dim=0) / d_denom).clamp(0.0, 4.0)
+                            s_del = 0.5 * (dg + dd)
+                            del pg, pu, pd, dg, pd_n, d_denom, dd
+                        else:
+                            if float(s_en.max().item()) <= 1e-3:
+                                s_del = torch.zeros_like(s_en)
+                            else:
+                                med = s_en.median().clamp(min=1e-6)
+                                s_del = ((s_en - med) / med).abs().clamp(0.0, 2.0)
+
+                        i0 = s_idx * INTERMEDIATE_SIZE
+                        i1 = i0 + INTERMEDIATE_SIZE
+                        neuron_bin[l, i0:i1, 0] = s_en.numpy().astype(np.float16)
+                        neuron_bin[l, i0:i1, 1] = s_cos.numpy().astype(np.float16)
+                        neuron_bin[l, i0:i1, 2] = s_ang.numpy().astype(np.float16)
+                        neuron_bin[l, i0:i1, 3] = s_del.numpy().astype(np.float16)
+
+                        dn_mean = float(s_dn.mean().item())
+                        is_active = dn_mean > 1e-4
+                        if is_active:
+                            slot_energies.append(s_en)
+                            slot_deltas.append(s_del)
+                        slot_coses.append(s_cos)
+                        slot_gn.append(s_gn)
+                        slot_un.append(s_un)
+                        slot_dn.append(s_dn)
+                        slot_docs.append({
+                            "slot": s_idx,
+                            "kind": "shared" if exp_idx < 0 else "routed",
+                            "expert_idx": exp_idx,
+                            "label": slot_lbl,
+                            "active": is_active,
+                            "mean_energy": round(float(s_en.mean().item()), 4),
+                            "p95_energy": round(float(torch.quantile(s_en, 0.95).item()), 4),
+                            "mean_delta": round(float(s_del.mean().item()), 4),
+                            "mean_cos": round(float(s_cos.mean().item()), 4),
+                            "gate_norm_mean": round(float(s_gn.mean().item()), 4),
+                            "up_norm_mean": round(float(s_un.mean().item()), 4),
+                            "down_norm_mean": round(dn_mean, 4),
+                        })
+                        del gate, up, down, s_ang
+
+                    energy = torch.cat(slot_energies) if slot_energies else torch.zeros(INTERMEDIATE_SIZE)
+                    ndelta = torch.cat(slot_deltas) if slot_deltas else torch.zeros(INTERMEDIATE_SIZE)
+                    gate_up_cos = torch.cat(slot_coses)
+                    g_n = torch.cat(slot_gn)
+                    u_n = torch.cat(slot_un)
+                    d_n = torch.cat(slot_dn)
+
+                    n_exp = int(topo["num_experts"])
+                    r_key = f"model.trunk.{l}.ffn.router.weight"
+                    b_key = f"model.trunk.{l}.ffn.exp_probs_b"
+                    if r_key in cur.keys():
+                        rw = cur.get(r_key)  # [N, 2048]
+                        rn = torch.linalg.vector_norm(rw, dim=1)
+                        rw_unit = rw / rn[:, None].clamp(min=1e-6)
+                        rcos = rw_unit @ rw_unit.T
+                        if n_exp > 1:
+                            mask_off = ~torch.eye(n_exp, dtype=torch.bool)
+                            off_cos = round(float(rcos[mask_off].mean().item()), 4)
+                        else:
+                            off_cos = 0.0
+                        r_norms = [round(float(x), 4) for x in rn.tolist()]
+                        del rw, rn, rw_unit, rcos
+                    else:
+                        r_norms = [1.0] * n_exp
+                        off_cos = 0.0
+                    if b_key in cur.keys():
+                        rb = cur.get(b_key).view(-1)
+                        r_bias = [round(float(x), 5) for x in rb.tolist()[:n_exp]]
+                        del rb
+                    else:
+                        r_bias = [0.0] * n_exp
+
+                    moe_layer_doc = {
+                        "num_experts": n_exp,
+                        "num_experts_per_tok": int(topo["top_k"]),
+                        "has_shared_expert": bool(topo["has_shared"]),
+                        "router_norms": r_norms,
+                        "router_bias": r_bias,
+                        "router_cos_offdiag": off_cos,
+                        "slots": slot_docs,
+                    }
 
                 hist_counts, hist_edges = np.histogram(energy.numpy(), bins=12)
-                layers_out.append({
+                layer_doc: dict[str, Any] = {
                     "layer": l,
                     "attn_norm_mean": round(float(attn_norm_w.mean().item()), 4),
                     "attn_norm_std": round(float(attn_norm_w.std().item()), 4),
@@ -1033,17 +1294,29 @@ def extract_snapshot(
                         "hist": [int(c) for c in hist_counts.tolist()],
                         "hist_range": [round(float(hist_edges[0]), 3), round(float(hist_edges[-1]), 3)],
                     },
-                })
-                del gate, up, down, g_n, u_n, d_n, energy, gate_up_cos, proj2, angles, ndelta
+                }
+                if moe_layer_doc is not None:
+                    layer_doc["moe"] = moe_layer_doc
+                layers_out.append(layer_doc)
+                del g_n, u_n, d_n, energy, gate_up_cos, ndelta
                 del q_norm_w, k_norm_w, attn_norm_w, ffn_norm_w
         finally:
             if prev_ctx is not None:
                 prev_ctx.__exit__(None, None, None)
 
     circuits_combined = all_adj_circuits + skip2_circuits
-    # Compute global telemetry aggregates
-    e_all = neuron_bin[:, :, 0].astype(np.float32)
-    d_all = neuron_bin[:, :, 3].astype(np.float32)
+    # Compute global telemetry aggregates (for MoE with zero-init seed petals, compute energy scale on active neurons
+    # so dormant 0-down_proj seed petals do not compress the active energy exposure).
+    e_raw = neuron_bin[:, :, 0].astype(np.float32)
+    d_raw = neuron_bin[:, :, 3].astype(np.float32)
+    if is_moe:
+        active_mask = e_raw > 1e-3
+        e_all = e_raw[active_mask] if bool(active_mask.any()) else e_raw
+        moving_mask = d_raw > 1e-4
+        d_all = d_raw[moving_mask] if bool(moving_mask.any()) else (d_raw[active_mask] if bool(active_mask.any()) else d_raw)
+    else:
+        e_all = e_raw
+        d_all = d_raw
     c_scores = [c["s"] for c in all_adj_circuits]
     if edge_table_out is not None:
         blocks = adj_blocks + skip2_blocks
@@ -1051,6 +1324,90 @@ def extract_snapshot(
         if table.size != edge_table_layout()["count"]:
             raise RuntimeError(f"edge table has {table.size} scores, expected {edge_table_layout()['count']}")
         edge_table_out.append(table)
+
+    vocab_sz = 32768
+    if not is_moe:
+        arch_doc: dict[str, Any] = {
+            "model": "zero-core-1b-gqa",
+            "params": 968973331,
+            "num_layers": NUM_LAYERS,
+            "hidden_size": HIDDEN_SIZE,
+            "intermediate_size": INTERMEDIATE_SIZE,
+            "num_q_heads": NUM_Q_HEADS,
+            "num_kv_heads": NUM_KV_HEADS,
+            "head_dim": HEAD_DIM,
+            "vocab_size": vocab_sz,
+            "total_mlp_neurons": NUM_LAYERS * INTERMEDIATE_SIZE,
+            "total_q_heads": NUM_LAYERS * NUM_Q_HEADS,
+            "total_kv_heads": NUM_LAYERS * NUM_KV_HEADS,
+            "attn_value_residual": True,
+        }
+        moe_global_summary = None
+    else:
+        n_exp = int(topo["num_experts"])
+        top_k = int(topo["top_k"])
+        has_shared = bool(topo["has_shared"])
+        has_rb = bool(topo["has_router_bias"])
+        non_ffn = (
+            vocab_sz * HIDDEN_SIZE
+            + NUM_LAYERS * (
+                NUM_Q_HEADS * HEAD_DIM * HIDDEN_SIZE
+                + 2 * NUM_KV_HEADS * HEAD_DIM * HIDDEN_SIZE
+                + HIDDEN_SIZE * NUM_Q_HEADS * HEAD_DIM
+                + 2 * HIDDEN_SIZE
+                + 2 * HEAD_DIM
+            )
+            + HIDDEN_SIZE
+            + (NUM_LAYERS - 1)
+        )
+        per_swiglu = 3 * INTERMEDIATE_SIZE * HIDDEN_SIZE
+        router_params = NUM_LAYERS * (n_exp * HIDDEN_SIZE + (n_exp if has_rb else 0))
+        total_params = non_ffn + NUM_LAYERS * num_slots * per_swiglu + router_params
+        active_slots = (1 if has_shared else 0) + top_k
+        active_params = non_ffn + NUM_LAYERS * active_slots * per_swiglu + router_params
+        arch_doc = {
+            "model": f"orrery-moe-{n_exp}x1",
+            "params": int(total_params),
+            "active_params": int(active_params),
+            "num_layers": NUM_LAYERS,
+            "hidden_size": HIDDEN_SIZE,
+            "intermediate_size": INTERMEDIATE_SIZE,
+            "shared_expert_intermediate_size": INTERMEDIATE_SIZE if has_shared else 0,
+            "num_experts": n_exp,
+            "num_experts_per_tok": top_k,
+            "num_expert_slots": num_slots,
+            "has_router_bias": has_rb,
+            "expert_labels": list(topo.get("expert_labels") or []),
+            "num_q_heads": NUM_Q_HEADS,
+            "num_kv_heads": NUM_KV_HEADS,
+            "head_dim": HEAD_DIM,
+            "vocab_size": vocab_sz,
+            "total_mlp_neurons": NUM_LAYERS * num_slots * INTERMEDIATE_SIZE,
+            "total_q_heads": NUM_LAYERS * NUM_Q_HEADS,
+            "total_kv_heads": NUM_LAYERS * NUM_KV_HEADS,
+            "attn_value_residual": True,
+        }
+        moe_global_summary = []
+        for s_idx, (_sk, _pf, s_lbl, exp_idx) in enumerate(slots_spec):
+            s_rows = [ly["moe"]["slots"][s_idx] for ly in layers_out if "moe" in ly]
+            moe_global_summary.append({
+                "slot": s_idx,
+                "kind": "shared" if exp_idx < 0 else "routed",
+                "expert_idx": exp_idx,
+                "label": s_lbl,
+                "active": any(r["active"] for r in s_rows),
+                "mean_energy": round(float(np.mean([r["mean_energy"] for r in s_rows])), 4) if s_rows else 0.0,
+                "mean_delta": round(float(np.mean([r["mean_delta"] for r in s_rows])), 4) if s_rows else 0.0,
+                "down_norm_mean": round(float(np.mean([r["down_norm_mean"] for r in s_rows])), 4) if s_rows else 0.0,
+                "router_norm_mean": (
+                    round(float(np.mean([ly["moe"]["router_norms"][exp_idx] for ly in layers_out if "moe" in ly])), 4)
+                    if exp_idx >= 0 else None
+                ),
+                "router_bias_mean": (
+                    round(float(np.mean([ly["moe"]["router_bias"][exp_idx] for ly in layers_out if "moe" in ly])), 5)
+                    if exp_idx >= 0 else None
+                ),
+            })
 
     meta_json = {
         "schema": "orrery-neural-map-v1",
@@ -1071,21 +1428,7 @@ def extract_snapshot(
         # Which artifact these numbers were read from (HF cloud checkpoints only; see snapshot_identity).
         "identity": src.get("identity") if str(src.get("kind") or "") == "hf_cloud" else None,
         "extract_wall_s": round(time.perf_counter() - t0, 2),
-        "arch": {
-            "model": "zero-core-1b-gqa",
-            "params": 968973331,
-            "num_layers": NUM_LAYERS,
-            "hidden_size": HIDDEN_SIZE,
-            "intermediate_size": INTERMEDIATE_SIZE,
-            "num_q_heads": NUM_Q_HEADS,
-            "num_kv_heads": NUM_KV_HEADS,
-            "head_dim": HEAD_DIM,
-            "vocab_size": 32768,
-            "total_mlp_neurons": NUM_LAYERS * INTERMEDIATE_SIZE,
-            "total_q_heads": NUM_LAYERS * NUM_Q_HEADS,
-            "total_kv_heads": NUM_LAYERS * NUM_KV_HEADS,
-            "attn_value_residual": True,
-        },
+        "arch": arch_doc,
         "global_stats": {
             "final_norm_mean": final_norm_mean,
             "final_norm_std": final_norm_std,
@@ -1097,6 +1440,7 @@ def extract_snapshot(
             "circuit_mean": round(float(np.mean(c_scores)), 5) if c_scores else 0.0,
             "circuit_max": round(float(np.max(c_scores)), 5) if c_scores else 0.0,
             "value_resid_gains": [ly["value_resid_gain"] for ly in layers_out],
+            **({"moe_slots": moe_global_summary} if moe_global_summary is not None else {}),
         },
         "layers": layers_out,
         "circuits": circuits_combined,
