@@ -395,7 +395,7 @@ def test_hip_rocm_fp8_quantize_e5m2_parity_with_dual(shape, dtype):
 
     # Also verify templated e4m3 row path and unaligned base slice
     qe4_row, se4_row = rocm_ops.rocm_fp8_quantize_e4m3(x)
-    qe4_dual, _, se4_dual = rocm_ops.rocm_fp8_quantize_e4m3_dual(x)
+    qe4_dual, _, se4_dual = torch.ops.orrery.rocm_fp8_quantize_e4m3_dual(x)
     assert torch.equal(qe4_row.view(torch.uint8), qe4_dual.view(torch.uint8))
     assert torch.equal(se4_row, se4_dual)
     if shape[1] > 3:
