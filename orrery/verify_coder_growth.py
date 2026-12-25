@@ -85,8 +85,66 @@ def verify_parity(dense: Path, grown: Path, *, device="cuda", dtype="auto", atol
     configs = [_configuration(path) for path in (dense, grown)]
     if configs[0].vocab_size != configs[1].vocab_size:
         raise ValueError("Parity requires matching vocabularies")
-    if configs[0].num_experts != 1 or configs[1].num_experts <= 1:
-        raise ValueError("Parity requires a dense source and a grown routed model")
+    c0, c1 = configs
+    shared_core_fields = (
+        "hidden_size",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "num_prelude_layers",
+        "num_coda_layers",
+        "num_recursions",
+        "prelude_layer_types",
+        "coda_layer_types",
+    )
+    core_matches = all(getattr(c0, f, None) == getattr(c1, f, None) for f in shared_core_fields)
+    vr0 = bool(getattr(c0, "attn_value_residual", False))
+    vr1 = bool(getattr(c1, "attn_value_residual", False))
+    ph0 = bool(getattr(c0, "attn_value_residual_per_head", False))
+    ph1 = bool(getattr(c1, "attn_value_residual_per_head", False))
+
+    grew_experts = (
+        core_matches
+        and c0.num_experts == 1
+        and c1.num_experts > 1
+        and c0.num_trunk_layers == c1.num_trunk_layers
+        and c0.trunk_layer_types == c1.trunk_layer_types
+        and c1.shared_expert_intermediate_size == c0.intermediate_size
+        and 1 <= c1.intermediate_size <= c0.intermediate_size
+        and vr0 == vr1
+        and ph0 == ph1
+    )
+    grew_depth = (
+        core_matches
+        and c0.num_experts == c1.num_experts
+        and c0.num_experts_per_tok == c1.num_experts_per_tok
+        and c0.intermediate_size == c1.intermediate_size
+        and c0.shared_expert_intermediate_size == c1.shared_expert_intermediate_size
+        and c0.use_engram == c1.use_engram
+        and c1.num_trunk_layers > c0.num_trunk_layers
+        and set(c0.trunk_layer_types) == set(c1.trunk_layer_types) == {"gqa"}
+        and vr0 == vr1
+        and ph0 == ph1
+    )
+    upgraded_mhar = (
+        core_matches
+        and c0.num_experts == c1.num_experts
+        and c0.num_experts_per_tok == c1.num_experts_per_tok
+        and c0.intermediate_size == c1.intermediate_size
+        and c0.shared_expert_intermediate_size == c1.shared_expert_intermediate_size
+        and c0.use_engram == c1.use_engram
+        and c0.num_trunk_layers == c1.num_trunk_layers
+        and c0.trunk_layer_types == c1.trunk_layer_types
+        and vr0
+        and vr1
+        and (not ph0)
+        and ph1
+    )
+    if not (grew_experts or grew_depth or upgraded_mhar):
+        raise ValueError(
+            "Parity requires a valid function-preserving growth pair "
+            "(dense->MoE, all-GQA depth upcycle, or scalar->MHAR upgrade with matching non-grown architecture)"
+        )
     if configs[0].vocab_size <= max(max(s) for s in _TOKENS):
         raise ValueError("Parity probe requires a vocabulary containing token IDs 0 through 25")
     if min(c.max_position_embeddings for c in configs) < max(map(len, _TOKENS)):

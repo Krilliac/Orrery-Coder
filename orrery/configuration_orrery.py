@@ -94,6 +94,11 @@ def validate_core_v2_config(config: Any) -> None:
             raise ValueError(
                 "attn_value_residual=True is not supported together with the adaptive / boundary-deliberation middle loop."
             )
+    vr_per_head = getattr(config, "attn_value_residual_per_head", False)
+    if not isinstance(vr_per_head, bool):
+        raise ValueError(f"attn_value_residual_per_head must be a bool, got {vr_per_head!r}")
+    if vr_per_head and not getattr(config, "attn_value_residual", False):
+        raise ValueError("attn_value_residual_per_head=True requires attn_value_residual=True.")
     # Residual-pathway options (unet_skips / smear_gate / value_embeds). All default off and change inference math.
     for name in ("unet_skips", "smear_gate"):
         if not isinstance(getattr(config, name, False), bool):
@@ -392,6 +397,7 @@ class OrreryConfig(PretrainedConfig):
         # Core-v2 opt-in flags (all default off; with them off the forward pass is bit-identical).
         intra_doc_mask: bool = False,
         attn_value_residual: bool = False,
+        attn_value_residual_per_head: bool = False,
         resid_dropout: float = 0.0,
         embed_dropout: float = 0.0,
         # Residual-pathway options (modded-nanogpt style). All default off; each changes inference math, so a model
@@ -537,6 +543,7 @@ class OrreryConfig(PretrainedConfig):
 
         self.intra_doc_mask = bool(intra_doc_mask)
         self.attn_value_residual = bool(attn_value_residual)
+        self.attn_value_residual_per_head = attn_value_residual_per_head
         self.resid_dropout = float(resid_dropout)
         self.embed_dropout = float(embed_dropout)
         self.unet_skips = unet_skips
@@ -668,6 +675,7 @@ class OrreryConfig(PretrainedConfig):
             embed_norm=False,
             intra_doc_mask=False,
             attn_value_residual=False,
+            attn_value_residual_per_head=False,
             resid_dropout=0.0,
             embed_dropout=0.0,
             unet_skips=False,
