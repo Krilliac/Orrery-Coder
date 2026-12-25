@@ -506,6 +506,31 @@ def _autocast(device):
     return torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()
 
 
+def _unpacked_chat_fwd_kwargs(raw_model) -> dict:
+    """Disable packed-row document boundary splitting on single-conversation SFT/preference batches."""
+    if bool(getattr(getattr(raw_model, "config", None), "intra_doc_mask", False)):
+        return {"packed_doc_mask": False}
+    return {}
+
+
+def compile_posttrain_blocks(model) -> int:
+    """Compile active routed MoE experts and transformer blocks with dynamic shapes, raising Dynamo's cache limit."""
+    from orrery.train_lm import _block_call_count, _compile_routed_experts, raise_dynamo_recompile_limit
+
+    raw = model
+    while hasattr(raw, "_orig_mod"):
+        raw = raw._orig_mod
+    routed_expert_count = _compile_routed_experts(raw)
+    compiled_blocks = 0
+    for group in (raw.model.prelude, raw.model.trunk, raw.model.coda):
+        for i in range(len(group)):
+            if not hasattr(group[i], "_orig_mod"):
+                group[i] = torch.compile(group[i], dynamic=True)
+            compiled_blocks += 1
+    raise_dynamo_recompile_limit(max(2 * _block_call_count(raw), 2 * routed_expert_count))
+    return compiled_blocks
+
+
 def run_sft_microbatches(
     model,
     microbatches,
@@ -519,7 +544,10 @@ def run_sft_microbatches(
 
     Returns ``(loss_total_detached_fp32, step_input_tokens, step_supervised_tokens)``.
     """
-    raw_model = unwrap_compiled_model(model)
+    raw_model = model
+    while hasattr(raw_model, "_orig_mod"):
+        raw_model = raw_model._orig_mod
+    extra_fwd_kw = _unpacked_chat_fwd_kwargs(raw_model)
     use_router_aux_loss = (
         raw_model.model.router_requires_grad()
         and float(getattr(raw_model.config, "router_aux_loss_coef", 0.0)) > 0.0
@@ -532,7 +560,7 @@ def run_sft_microbatches(
         chunk_supervised = sum(row["target_tokens"] for row in selected)
         batch = collate_examples(selected, pad_id, device, causal_right_padding, padding_multiple)
         with _autocast(device):
-            out = model(**batch, use_cache=False, return_pure_ce=not use_router_aux_loss)
+            out = model(**batch, use_cache=False, return_pure_ce=not use_router_aux_loss, **extra_fwd_kw)
             if (
                 use_router_aux_loss
                 and getattr(out, "aux_loss", None) is not None
@@ -558,19 +586,26 @@ def run_sft_microbatches(
 @torch.no_grad()
 def evaluate(model, rows, batch_size, tokenizer, device, causal_right_padding=False):
     was_training = model.training
-    model.eval()
+    raw_model = model
+    while hasattr(raw_model, "_orig_mod"):
+        raw_model = raw_model._orig_mod
+    extra_fwd_kw = _unpacked_chat_fwd_kwargs(raw_model)
     loss_sum = torch.zeros((), device=device)
     count = 0
-    for start in range(0, len(rows), batch_size):
-        selected = rows[start:start + batch_size]
-        targets = sum(row["target_tokens"] for row in selected)
-        batch = collate_examples(selected, tokenizer.pad_token_id, device, causal_right_padding)
-        with _autocast(device):
-            loss = model(**batch, use_cache=False, return_pure_ce=True).loss
-        loss_sum.add_(loss.detach().float() * targets)
-        count += targets
-    if was_training:
-        model.train()
+    try:
+        model.eval()
+        for start in range(0, len(rows), batch_size):
+            selected = rows[start:start + batch_size]
+            targets = sum(row["target_tokens"] for row in selected)
+            batch = collate_examples(selected, tokenizer.pad_token_id, device, causal_right_padding)
+            with _autocast(device):
+                loss = model(**batch, use_cache=False, return_pure_ce=True, **extra_fwd_kw).loss
+            loss_sum.add_(loss.detach().float() * targets)
+            count += targets
+    finally:
+        model.train(was_training)
+    if count <= 0:
+        raise ValueError("Validation requires at least one supervised target token")
     result = float((loss_sum / count).cpu())
     if not math.isfinite(result):
         raise ValueError("Validation produced a nonfinite loss")
@@ -1040,14 +1075,12 @@ def main(argv=None):
         restore_rng_state(saved["rng"])
         gradient_coverage = dict(saved.get("sparse_gradient_steps") or {})
         del saved
-    if args.compile:
-        for group in (model.model.prelude, model.model.trunk, model.model.coda):
-            for i, block in enumerate(group):
-                group[i] = torch.compile(block)
     saved_step = None
     def save_state():
         nonlocal saved_step
-        raw = unwrap_compiled_model(model) if not args.compile else model
+        raw = model
+        while hasattr(raw, "_orig_mod"):
+            raw = raw._orig_mod
         finite = sparse_parameters_finite(raw) if sparse_tuning else not find_non_finite_tensors(raw)
         if not finite:
             raise ValueError("Refusing to checkpoint nonfinite model weights")
@@ -1121,6 +1154,8 @@ def main(argv=None):
             restore_rng_state(rng)
         del legacy_weights, resume_weights, resume_pi_integrals
         save_state()
+    if args.compile:
+        compile_posttrain_blocks(model)
     initial = validation_record() if step == 0 else None
     log = args.out / "metrics.jsonl"
     def record(item):
@@ -1157,7 +1192,11 @@ def main(argv=None):
         selected = [train[i] for i in order[cursor:cursor + args.batch_size]]
         cursor += len(selected)
         return selected
-    unwrap_compiled_model(model).reset_aux_loss_free_router_accumulators()
+    def _top_model(m):
+        while hasattr(m, "_orig_mod"):
+            m = m._orig_mod
+        return m
+    _top_model(model).reset_aux_loss_free_router_accumulators()
     while step < args.steps:
         if clock_expired():
             needs_validation = validated_step != step
@@ -1187,13 +1226,13 @@ def main(argv=None):
         norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         loss_value, norm_value = torch.stack([loss_total, norm.float()]).detach().cpu().tolist()
         if not math.isfinite(loss_value) or not math.isfinite(norm_value):
-            unwrap_compiled_model(model).reset_aux_loss_free_router_accumulators()
+            _top_model(model).reset_aux_loss_free_router_accumulators()
             raise ValueError(f"Nonfinite loss or gradient at step {step + 1}; weights were not updated")
         if sparse_tuning:
             for name in sparse_gradient_names(model):
                 gradient_coverage[name] = gradient_coverage.get(name, 0) + 1
         optimizer.step()
-        _raw_step_model = unwrap_compiled_model(model)
+        _raw_step_model = _top_model(model)
         if getattr(_raw_step_model.config, "use_aux_loss_free_router", False):
             if _raw_step_model.model.router_requires_grad():
                 _raw_step_model.update_aux_loss_free_router_biases()
