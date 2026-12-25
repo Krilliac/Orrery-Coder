@@ -71,7 +71,7 @@ from typing import Any, Callable
 # Forced, not setdefault: this process must never touch a GPU, whatever the launching shell exported. It only has
 # an effect if it runs before torch initialises a device, which is why it sits above the torch import.
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
-os.environ["HIP_VISIBLE_DEVICES"] = "-1"
+os.environ["HIP_VISIBLE_DEVICES"] = ""
 
 import numpy as np
 import torch
