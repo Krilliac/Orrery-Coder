@@ -6,6 +6,8 @@ apart) is a free-gain candidate before the decay; this is the tool that builds t
 * ``--mode uniform``: every input weighs ``1/N``.
 * ``--mode ema --ema-decay d``: the inputs are given oldest first and weigh ``d ** (N - 1 - i)``, normalised to sum
   to 1 (the newest one weighs most). ``--weights`` gives explicit weights instead (normalised).
+* ``--mode extra-merge --extrapolate-alpha alpha``: rank-1 trajectory extrapolation (arXiv:2605.26484), computing
+  ``W_late + alpha * (W_late - W_early)`` across early window ``k = N // 2`` and late window ``N - k``.
 * The average is built one tensor at a time in float64 from memory mapped inputs. The whole averaged model (in the
   input dtype) is held in RAM until ``save_file`` writes it, plus the temporaries of the tensor being averaged (about
   two float64 copies of the largest tensor). The output keeps each tensor's input
@@ -167,6 +169,8 @@ def make_weights(
     explicit: Sequence[float] | None,
     *,
     tokens: Sequence[float] | None = None,
+    extrapolate_alpha: float = 0.25,
+    allow_negative: bool = False,
 ) -> list[float]:
     """Normalised weights for ``n`` inputs listed oldest first."""
     if n < 2:
@@ -183,12 +187,34 @@ def make_weights(
         raw = [ema_decay ** (n - 1 - i) for i in range(n)]
     elif mode in ("wsm-linear", "wsm-1sqrt", "wsm-sqrt"):
         raw = _wsm_weights(n, mode, tokens=tokens)
+    elif mode == "extra-merge":
+        if (
+            extrapolate_alpha is None
+            or isinstance(extrapolate_alpha, bool)
+            or not math.isfinite(float(extrapolate_alpha))
+            or float(extrapolate_alpha) < 0.0
+        ):
+            raise AverageError(f"--extrapolate-alpha must be finite and >= 0, got {extrapolate_alpha!r}")
+        alpha = float(extrapolate_alpha)
+        k = n // 2
+        late_n = n - k
+        raw = [-alpha / k] * k + [(1.0 + alpha) / late_n] * late_n
     else:
         raise AverageError(f"unknown mode {mode!r}")
-    if any((not math.isfinite(w)) or w < 0 for w in raw) or sum(raw) <= 0:
+    if any(not math.isfinite(w) for w in raw):
+        raise AverageError(f"weights must be finite, non negative and not all zero: {raw}")
+    neg_ok = (explicit is None and mode == "extra-merge") or bool(allow_negative)
+    if not neg_ok and any(w < 0 for w in raw):
         raise AverageError(f"weights must be finite, non negative and not all zero: {raw}")
     total = math.fsum(raw)
-    return [w / total for w in raw]
+    if not math.isfinite(total) or total <= 0.0:
+        if neg_ok:
+            raise AverageError(f"weights sum must be finite and strictly positive, got {total}: {raw}")
+        raise AverageError(f"weights must be finite, non negative and not all zero: {raw}")
+    out = [w / total for w in raw]
+    if not math.isclose(math.fsum(out), 1.0, rel_tol=1e-9, abs_tol=1e-9):
+        raise AverageError(f"normalised weights do not sum to 1.0: {out}")
+    return out
 
 
 def _read_json(path: Path) -> Any:
@@ -242,13 +268,23 @@ def average_checkpoints(
     ema_decay: float | None = None,
     weights: Sequence[float] | None = None,
     tokens: Sequence[float] | None = None,
+    extrapolate_alpha: float = 0.25,
+    allow_negative_weights: bool = False,
 ) -> dict[str, Any]:
     """Average ``inputs`` (oldest first) into ``out_dir``. Returns the receipt (also written to the directory)."""
     resolved = [resolve_weights_file(s) for s in inputs]
     dirs = [d for d, _ in resolved]
     files = [f for _, f in resolved]
     eff_tokens = list(tokens) if tokens is not None else (_read_milestone_tokens(dirs) if mode.startswith("wsm-") else None)
-    w = make_weights(len(files), mode, ema_decay, weights, tokens=eff_tokens)
+    w = make_weights(
+        len(files),
+        mode,
+        ema_decay,
+        weights,
+        tokens=eff_tokens,
+        extrapolate_alpha=extrapolate_alpha,
+        allow_negative=allow_negative_weights,
+    )
     table = validate_inputs(dirs, files)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -293,6 +329,7 @@ def average_checkpoints(
         "schema": "orrery-checkpoint-average-v1",
         "mode": "explicit" if weights is not None else mode,
         "ema_decay": ema_decay if (weights is None and mode == "ema") else None,
+        **({"extrapolate_alpha": float(extrapolate_alpha)} if (weights is None and mode == "extra-merge") else {}),
         "inputs": [
             {"path": str(f), "sha256": sha256_file(f), "weight": wi, "order": i}
             for i, (f, wi) in enumerate(zip(files, w, strict=True))
@@ -310,13 +347,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--inputs", nargs="+", required=True, help="checkpoint dirs (or .safetensors files), oldest first")
     ap.add_argument("--out", required=True, help="output directory")
-    ap.add_argument("--mode", choices=("uniform", "ema", "wsm-linear", "wsm-1sqrt", "wsm-sqrt"), default="uniform")
+    ap.add_argument(
+        "--mode",
+        choices=("uniform", "ema", "wsm-linear", "wsm-1sqrt", "wsm-sqrt", "extra-merge"),
+        default="uniform",
+    )
     ap.add_argument("--ema-decay", type=float, default=None)
+    ap.add_argument(
+        "--extrapolate-alpha",
+        type=float,
+        default=0.25,
+        help="rank-1 trajectory extrapolation step >= 0 for --mode extra-merge (default: 0.25)",
+    )
     ap.add_argument("--weights", type=float, nargs="+", default=None, help="explicit weights (normalised)")
+    ap.add_argument(
+        "--allow-negative-weights",
+        action="store_true",
+        help="allow negative entries in explicit --weights (for custom trajectory extrapolation)",
+    )
     ap.add_argument("--tokens", type=float, nargs="+", default=None, help="optional committed_tokens per input for WSM modes")
     ns = ap.parse_args(argv)
     if ns.weights is not None and ns.mode == "ema" and ns.ema_decay is not None:
         print("REFUSED: --weights cannot be combined with --mode ema --ema-decay; give one or the other", file=sys.stderr)
+        return 2
+    if ns.weights is not None and ns.mode == "extra-merge":
+        print(
+            "REFUSED: --weights cannot be combined with --mode extra-merge; use --allow-negative-weights with explicit --weights",
+            file=sys.stderr,
+        )
         return 2
     out_resolved = Path(ns.out).resolve()
     for spec in ns.inputs:
@@ -326,7 +384,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"REFUSED: --out {ns.out} is the same folder as input {spec}; choose a new output folder", file=sys.stderr)
             return 2
     try:
-        receipt = average_checkpoints(ns.inputs, ns.out, mode=ns.mode, ema_decay=ns.ema_decay, weights=ns.weights, tokens=ns.tokens)
+        receipt = average_checkpoints(
+            ns.inputs,
+            ns.out,
+            mode=ns.mode,
+            ema_decay=ns.ema_decay,
+            weights=ns.weights,
+            tokens=ns.tokens,
+            extrapolate_alpha=ns.extrapolate_alpha,
+            allow_negative_weights=ns.allow_negative_weights,
+        )
     except AverageError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2

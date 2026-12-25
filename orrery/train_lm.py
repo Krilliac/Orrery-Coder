@@ -145,12 +145,12 @@ from orrery.modeling_orrery import (  # noqa: E402
 from orrery.release_hygiene import copy_remote_code, scrub_release_files  # noqa: E402
 from orrery.muon import (  # noqa: E402
     ALL_NS_MODES,
-    NS_MODES,
     HybridMuonAdamW,
     SNOOOuterOptimizer,
     build_fused_adamw_with_sparse_engram,
     core_parameters,
     engram_cpu_grads_finite,
+    set_ns_small_block_fp32_dim,
     set_ns_turbo4_legacy,
 )
 from orrery import pp_transport  # noqa: E402
@@ -1068,7 +1068,10 @@ def _load_moe_branch_preserve_inactive_dtype(
                 parent_name, _, leaf = raw_key.rpartition(".")
                 parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
                 if is_param:
-                    setattr(parent, leaf, torch.nn.Parameter(t.contiguous(), requires_grad=True))
+                    new_param = torch.nn.Parameter(t.contiguous(), requires_grad=True)
+                    if getattr(expected_tensor, "_no_weight_decay", False):
+                        new_param._no_weight_decay = True
+                    setattr(parent, leaf, new_param)
                 else:
                     parent.register_buffer(leaf, t.contiguous(), persistent=buffer_persistent[raw_key])
                 loaded_keys.add(raw_key)
@@ -1804,6 +1807,115 @@ def make_lr_schedule(
     ``min_lr_ratio=None`` means 0.0 for WSD and 0.1 for cosine.
     """
     return LRSchedule(kind, steps, warmup, decay_frac=decay_frac, min_lr_ratio=min_lr_ratio, unit=unit)
+
+
+def delayed_wd_multiplier(sched_frac: float, wd_delay_frac: float) -> float:
+    """Delayed weight-decay schedule multiplier in [0, 1] (arXiv:2611.17876).
+
+    Returns 1.0 when ``wd_delay_frac <= 0.0``. Otherwise holds 0.0 while ``sched_frac < wd_delay_frac``,
+    ramps linearly ``0.0 -> 1.0`` over ``min(0.10, 1.0 - wd_delay_frac)``, and holds 1.0 thereafter.
+    """
+    if wd_delay_frac <= 0.0:
+        return 1.0
+    if sched_frac < wd_delay_frac:
+        return 0.0
+    ramp = min(0.10, 1.0 - wd_delay_frac)
+    if ramp <= 0.0 or sched_frac >= wd_delay_frac + ramp:
+        return 1.0
+    return min(1.0, max(0.0, (sched_frac - wd_delay_frac) / ramp))
+
+
+class ZClipTracker:
+    """ZClip adaptive gradient-norm spike clipper (arXiv:2504.02507).
+
+    Maintains an exponentially weighted mean ``mu`` and variance ``var`` over observed finite gradient norms.
+    After at least ``warmup_steps`` (default 20) finite steps, any pre-clip norm ``g`` whose z-score
+    ``(g - mu) / (sqrt(var) + 1e-8)`` exceeds ``thres`` triggers adaptive clipping to
+    ``target_norm = min(grad_clip_cap, mu + thres * sqrt(var))`` and updates the EMA using
+    ``min(g, target_norm)`` so outlier spikes never poison the baseline statistics.
+    """
+
+    def __init__(self, thres: float, alpha: float = 0.97, warmup_steps: int = 20) -> None:
+        if not (math.isfinite(float(thres)) and float(thres) > 0.0):
+            raise ValueError(f"zclip_thres must be finite and > 0, got {thres!r}")
+        if not (math.isfinite(float(alpha)) and 0.0 < float(alpha) < 1.0):
+            raise ValueError(f"zclip_alpha must be in (0, 1), got {alpha!r}")
+        self.thres: float = float(thres)
+        self.alpha: float = float(alpha)
+        self.warmup_steps: int = max(1, int(warmup_steps))
+        self.mu: float = 0.0
+        self.var: float = 0.0
+        self.count: int = 0
+        self.zclipped_steps: int = 0
+
+    def observe_and_target(self, g: float, grad_clip: float) -> tuple[float, bool]:
+        """Observe finite pre-clip norm ``g`` and return ``(effective_clip_ceiling, zclip_triggered)``."""
+        max_clip = float(grad_clip) if (math.isfinite(grad_clip) and grad_clip > 0.0) else float("inf")
+        if not math.isfinite(g):
+            return max_clip, False
+        g_val = max(0.0, float(g))
+        zclipped = False
+        eff_clip = max_clip
+        x_ema = g_val
+        if self.count >= self.warmup_steps:
+            std = math.sqrt(max(0.0, self.var))
+            z = (g_val - self.mu) / (std + 1e-8)
+            if z > self.thres:
+                z_cap = max(0.0, self.mu + self.thres * std)
+                target_norm = min(max_clip, z_cap)
+                eff_clip = target_norm
+                x_ema = min(g_val, target_norm)
+                zclipped = True
+                self.zclipped_steps += 1
+        if self.count == 0:
+            self.mu = x_ema
+            self.var = 0.0
+        else:
+            diff = x_ema - self.mu
+            self.mu = self.alpha * self.mu + (1.0 - self.alpha) * x_ema
+            self.var = max(0.0, self.alpha * self.var + (1.0 - self.alpha) * (diff * diff))
+        self.count += 1
+        return eff_clip, zclipped
+
+
+@torch.no_grad()
+def zclip_clip_grads_(
+    params: Iterable[torch.nn.Parameter],
+    *,
+    grad_clip: float,
+    zclip_tracker: ZClipTracker,
+    precomputed_norm: float | None = None,
+    precomputed_norm_t: torch.Tensor | None = None,
+) -> tuple[float, float, bool]:
+    """Compute raw total L2 norm (if not precomputed), determine ZClip ceiling, and rescale grads once.
+
+    Returns ``(raw_grad_norm, effective_clip_ceiling, zclip_triggered)``.
+    """
+    grads = [p.grad for p in params if p.grad is not None]
+    if not grads:
+        max_clip = float(grad_clip) if (math.isfinite(grad_clip) and grad_clip > 0.0) else float("inf")
+        return 0.0, max_clip, False
+    if precomputed_norm is None:
+        norm_t = torch.nn.utils.get_total_norm(grads).detach().float().reshape(())
+        raw_norm = float(norm_t.item())
+    else:
+        raw_norm = float(precomputed_norm)
+        norm_t = precomputed_norm_t
+    if not math.isfinite(raw_norm):
+        max_clip = float(grad_clip) if (math.isfinite(grad_clip) and grad_clip > 0.0) else float("inf")
+        return raw_norm, max_clip, False
+    eff_clip, zclipped = zclip_tracker.observe_and_target(raw_norm, grad_clip)
+    if math.isfinite(eff_clip) and raw_norm > eff_clip and raw_norm > 0.0:
+        if zclipped or norm_t is None:
+            scale = eff_clip / raw_norm
+            by_dev_dt: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+            for g in grads:
+                by_dev_dt.setdefault((g.device, g.dtype), []).append(g)
+            for bucket in by_dev_dt.values():
+                torch._foreach_mul_(bucket, scale)
+        else:
+            torch.nn.utils.clip_grads_with_norm_(params, eff_clip, norm_t)
+    return raw_norm, eff_clip, zclipped
 
 
 def _fp8_module_filter(mod: torch.nn.Module, fqn: str) -> bool:
@@ -3125,6 +3237,10 @@ def _build_config_from_args(
         preset_cfg["embed_dropout"] = float(args.embed_dropout)
     if getattr(args, "rope_theta", None) is not None:
         preset_cfg["rope_theta"] = float(args.rope_theta)
+    if getattr(args, "use_hero_router", False):
+        preset_cfg["use_hero_router"] = True
+    if getattr(args, "router_bias_mode", None) is not None:
+        preset_cfg["router_bias_mode"] = str(args.router_bias_mode)
 
     return OrreryConfig(**preset_cfg)
 
@@ -3276,6 +3392,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "the legacy turbo4 preconditioning for all shapes (FP32 normalisation/AOL scaling, Gram-space for rectangular "
         "matrices). Applies on CUDA and ROCm; on those devices square matrices still iterate in BF16. The BF16 path "
         "measured cosine ~0.995 against the FP32 Gram path on CPU. Default off = BF16 X-space on CUDA/ROCm",
+    )
+    parser.add_argument(
+        "--muon-small-block-fp32-dim",
+        type=int,
+        default=0,
+        metavar="DIM",
+        help="Run Muon Newton-Schulz iterations in FP32 when min(rows, cols) <= DIM (e.g. 512 for narrow GQA KV / "
+        "expert slices; 0 disables; arXiv:2612.08388). Recorded in resume-free precision_path_opts.",
+    )
+    parser.add_argument(
+        "--muon-gs",
+        action="store_true",
+        help="MuonGS radial Gram-Schmidt projection: project out the component of each orthogonalised 2D Muon "
+        "update parallel to W in FP32 before update application (--optimizer muon; default off; arXiv:2610.37647).",
+    )
+    parser.add_argument(
+        "--wd-delay-frac",
+        type=float,
+        default=0.0,
+        metavar="FRAC",
+        help="Delayed weight decay fraction in [0, 1) (arXiv:2611.17876): hold weight_decay at 0 while schedule "
+        "fraction < FRAC, ramp linearly 0 -> 1 over min(0.10, 1 - FRAC), then hold at 1.0 (0.0 disables).",
     )
     parser.add_argument(
         "--flce-fp32-accum",
@@ -3629,10 +3767,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tune",
-        choices=("full", "sparse-expert-outputs"),
+        choices=("full", "sparse-expert-outputs", "routers-only"),
         default="full",
-        help="Parameter subset to train: full (default) or sparse-expert-outputs (routers + routed expert down_proj "
-        "for shard-based FlexOlmo joint router calibration).",
+        help="Parameter subset to train: full (default), sparse-expert-outputs (routers + routed expert down_proj "
+        "for shard-based FlexOlmo joint router calibration), or routers-only (fast post-merge router calibration; "
+        "arXiv:2603.02217, arXiv:2609.32821).",
     )
     parser.add_argument(
         "--use-aux-loss-free-router",
@@ -3646,10 +3785,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Update step size for aux-loss-free router bias balancing (implies --use-aux-loss-free-router).",
     )
     parser.add_argument(
+        "--router-bias-mode",
+        choices=("sign", "pi"),
+        default=None,
+        help="Feedback controller for aux-loss-free MoE router bias updates: 'sign' (bang-bang default) or "
+        "'pi' (damped anti-windup proportional-integral control; arXiv:2611.09252).",
+    )
+    parser.add_argument(
         "--router-aux-loss-coef",
         type=float,
         default=None,
         help="Override router_aux_loss_coef on the loaded/built MoE model (e.g. 0.0 with --use-aux-loss-free-router).",
+    )
+    parser.add_argument(
+        "--use-hero-router",
+        action="store_true",
+        help="Enable HERO-MoE zero-init cross-layer router fusion (`hero_alpha` in FP32, no weight decay; "
+        "arXiv:2609.32581) on scratch MoE configs or in-place on --resume MoE checkpoints.",
     )
 
     # Eval, sharding, logging & resume options
@@ -3840,6 +3992,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Global gradient-norm clip (default 1.0, the long-standing value); recorded in run_config",
+    )
+    parser.add_argument(
+        "--zclip-thres",
+        type=float,
+        default=0.0,
+        help="ZClip adaptive gradient-spike z-score threshold (arXiv:2504.02507; runtime-only guard, 0.0 disables).",
+    )
+    parser.add_argument(
+        "--zclip-alpha",
+        type=float,
+        default=0.97,
+        help="ZClip EMA smoothing factor in (0, 1) for gradient-norm mean/variance (default: 0.97).",
     )
     parser.add_argument(
         "--toks-collapse-frac",
@@ -4044,7 +4208,7 @@ def computation_config(cfg: OrreryConfig) -> dict[str, Any]:
 
 def optim_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
     """The training-dynamics options (all default off) as one dict: Muon options, LR multipliers and the z-loss."""
-    return {
+    out: dict[str, Any] = {
         "normuon": bool(getattr(args, "normuon", False)),
         "normuon_beta2": float(getattr(args, "normuon_beta2", 0.95)),
         "ns_coeffs": str(getattr(args, "ns_coeffs", "default")),
@@ -4054,6 +4218,12 @@ def optim_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "embed_lr_mult": float(getattr(args, "embed_lr_mult", 1.0)),
         "lm_head_lr_mult": float(getattr(args, "lm_head_lr_mult", 1.0)),
     }
+    if bool(getattr(args, "muon_gs", False)):
+        out["muon_gs"] = True
+    wd_delay = float(getattr(args, "wd_delay_frac", 0.0) or 0.0)
+    if wd_delay > 0.0:
+        out["wd_delay_frac"] = wd_delay
+    return out
 
 
 _OPTIM_OPT_DEFAULTS: dict[str, Any] = optim_opts_from_args(argparse.Namespace())
@@ -4063,17 +4233,22 @@ def precision_path_opts_from_args(args: argparse.Namespace) -> dict[str, Any]:
     """The precision-path switches (all default to the current behaviour). Kept out of
     ``optim_opts_from_args``/``lowprec_opts_from_args`` (the resume contract); recorded in
     ``run_config["precision_path_opts"]``, a resume-free key, so a change on resume is logged, not refused."""
-    return {
+    out: dict[str, Any] = {
         "muon_ns_turbo4_legacy": bool(getattr(args, "muon_ns_turbo4_legacy", False)),
         "flce_fp32_accum": bool(getattr(args, "flce_fp32_accum", False)),
         "sr_seed_salt": int(getattr(args, "sr_seed_salt", 0)),
     }
+    small_dim = int(getattr(args, "muon_small_block_fp32_dim", 0) or 0)
+    if small_dim > 0:
+        out["muon_small_block_fp32_dim"] = small_dim
+    return out
 
 
 def apply_precision_path_opts(args: argparse.Namespace) -> dict[str, Any]:
     """Set the process-wide precision-path switches from ``args`` (before any forward/optimizer step)."""
     opts = precision_path_opts_from_args(args)
     set_ns_turbo4_legacy(opts["muon_ns_turbo4_legacy"])
+    set_ns_small_block_fp32_dim(int(opts.get("muon_small_block_fp32_dim", 0)))
     set_flce_fp32_accum(opts["flce_fp32_accum"])
     return opts
 
@@ -4204,12 +4379,12 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     if getattr(args, "train_expert_force_route", False) and args.train_expert is None:
         problems.append("--train-expert-force-route requires --train-expert")
     if getattr(args, "tune", "full") != "full" and args.train_expert is not None:
-        problems.append("--tune sparse-expert-outputs cannot be combined with --train-expert")
+        problems.append(f"--tune {args.tune} cannot be combined with --train-expert")
     if getattr(args, "train_layers", None) is not None:
         if args.train_expert is not None:
             problems.append("--train-layers cannot be combined with --train-expert")
         if getattr(args, "tune", "full") != "full":
-            problems.append("--train-layers cannot be combined with --tune sparse-expert-outputs")
+            problems.append(f"--train-layers cannot be combined with --tune {args.tune}")
         _tl_spec = str(args.train_layers).strip().lower()
         if not _tl_spec:
             problems.append("--train-layers must be 'growth' or a non-empty comma-separated list of trunk indices")
@@ -4226,6 +4401,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         _rbs = float(args.router_bias_update_speed)
         if not (math.isfinite(_rbs) and _rbs >= 0.0):
             problems.append(f"--router-bias-update-speed must be finite and >= 0, got {args.router_bias_update_speed}")
+    if getattr(args, "router_bias_mode", None) is not None and args.router_bias_mode not in ("sign", "pi"):
+        problems.append(f"--router-bias-mode must be 'sign' or 'pi', got {args.router_bias_mode!r}")
     if getattr(args, "router_aux_loss_coef", None) is not None:
         _ral = float(args.router_aux_loss_coef)
         if not (math.isfinite(_ral) and _ral >= 0.0):
@@ -4366,6 +4543,18 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         problems.append(f"--sr-seed-salt must be in [0, 2**31), got {pp_opts['sr_seed_salt']}")
     if pp_opts["muon_ns_turbo4_legacy"] and ns_mode != "turbo4":
         problems.append("--muon-ns-turbo4-legacy only affects --muon-ns-mode turbo4")
+    small_ns_dim = int(getattr(args, "muon_small_block_fp32_dim", 0) or 0)
+    if small_ns_dim < 0:
+        problems.append(f"--muon-small-block-fp32-dim must be >= 0, got {small_ns_dim}")
+    raw_wd_delay = float(getattr(args, "wd_delay_frac", 0.0))
+    if not (math.isfinite(raw_wd_delay) and 0.0 <= raw_wd_delay < 1.0):
+        problems.append(f"--wd-delay-frac must be in [0, 1), got {raw_wd_delay}")
+    raw_zclip_thres = float(getattr(args, "zclip_thres", 0.0))
+    raw_zclip_alpha = float(getattr(args, "zclip_alpha", 0.97))
+    if not (math.isfinite(raw_zclip_thres) and raw_zclip_thres >= 0.0):
+        problems.append(f"--zclip-thres must be finite and >= 0, got {raw_zclip_thres}")
+    if not (math.isfinite(raw_zclip_alpha) and 0.0 < raw_zclip_alpha < 1.0):
+        problems.append(f"--zclip-alpha must be in (0, 1), got {raw_zclip_alpha}")
     if snoo_opts["snoo_every"] < 0:
         problems.append(f"--snoo-every must be >= 0, got {snoo_opts['snoo_every']}")
     if not (math.isfinite(snoo_opts["snoo_lr"]) and snoo_opts["snoo_lr"] > 0.0):
@@ -4423,6 +4612,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 ("--ns-coeffs", opts["ns_coeffs"] != "default"),
                 ("--muon-ns-mode", ns_mode != "standard"),
                 ("--muon-ns-turbo4-legacy", pp_opts["muon_ns_turbo4_legacy"]),
+                ("--muon-small-block-fp32-dim", small_ns_dim > 0),
+                ("--muon-gs", bool(opts.get("muon_gs", False))),
                 ("--sr-seed-salt", pp_opts["sr_seed_salt"] != 0),
                 ("--cautious-wd", opts["cautious_wd"]),
                 ("--optim-state-dtype", opts["optim_state_dtype"] != "fp32"),
@@ -5475,7 +5666,10 @@ def _main_body(
                 f"(active expert {args.train_expert} + core/norms/router/value_lam/embed in FP32)",
                 flush=True,
             )
-        elif getattr(args, "train_layers", None) is not None and lowprec_opts["sr_bf16_weights"]:
+        elif (
+            getattr(args, "train_layers", None) is not None
+            or getattr(args, "tune", "full") == "routers-only"
+        ) and lowprec_opts["sr_bf16_weights"]:
             model = _load_moe_branch_preserve_inactive_dtype(
                 Path(args.resume), None, preserve_bf16_2d=True
             )
@@ -5593,14 +5787,20 @@ def _main_body(
             flush=True,
         )
 
-    if getattr(args, "use_aux_loss_free_router", False) or getattr(args, "router_bias_update_speed", None) is not None:
+    if (
+        getattr(args, "use_aux_loss_free_router", False)
+        or getattr(args, "router_bias_update_speed", None) is not None
+        or getattr(args, "router_bias_mode", None) is not None
+    ):
         n_alf = model.enable_aux_loss_free_router(
             speed=getattr(args, "router_bias_update_speed", None),
             router_aux_loss_coef=getattr(args, "router_aux_loss_coef", None),
+            mode=getattr(args, "router_bias_mode", None),
         )
         print(
             f"Aux-loss-free router balancing active on {n_alf} MoE block(s) "
-            f"(speed={cfg.router_bias_update_speed:g}, router_aux_loss_coef={cfg.router_aux_loss_coef:g})",
+            f"(mode={cfg.router_bias_mode}, speed={cfg.router_bias_update_speed:g}, "
+            f"router_aux_loss_coef={cfg.router_aux_loss_coef:g})",
             flush=True,
         )
     elif getattr(args, "router_aux_loss_coef", None) is not None:
@@ -5610,6 +5810,13 @@ def _main_body(
             if hasattr(mod, "router_aux_loss_coef"):
                 mod.router_aux_loss_coef = coef
         print(f"Router aux loss coef override: {coef:g}", flush=True)
+
+    if getattr(args, "use_hero_router", False):
+        n_hero = model.enable_hero_router()
+        print(
+            f"HERO-MoE cross-layer router fusion active on {n_hero} MoE block(s) (zero-init hero_alpha in FP32)",
+            flush=True,
+        )
 
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     resolved_train_layers: list[int] | None = None
@@ -5662,15 +5869,28 @@ def _main_body(
             f"(trainable={tl_counts['trainable']:,}, frozen={tl_counts['frozen']:,})",
             flush=True,
         )
-    elif getattr(args, "tune", "full") == "sparse-expert-outputs":
-        from orrery.sparse_adapters import configure_sparse_expert_outputs
+    elif getattr(args, "tune", "full") in ("sparse-expert-outputs", "routers-only"):
+        if args.tune == "routers-only":
+            from orrery.sparse_adapters import configure_routers_only
 
-        sparse_counts = configure_sparse_expert_outputs(model)
+            sparse_counts = configure_routers_only(model)
+            mode_label = "Router-only calibration mode"
+            if lowprec_opts["sr_bf16_weights"]:
+                from orrery.lowprec_training import apply_sr_bf16_weights
+
+                apply_sr_bf16_weights(model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"])
+        else:
+            from orrery.sparse_adapters import configure_sparse_expert_outputs
+
+            sparse_counts = configure_sparse_expert_outputs(model)
+            mode_label = "Sparse expert-output + router calibration mode"
         if model.model.engram is not None:
             engram_mode = "cpu"
+        hero_cnt = int(sparse_counts.get("hero_alpha", 0))
+        hero_str = f", hero_alpha={hero_cnt:,}" if hero_cnt else ""
         print(
-            f"Sparse expert-output + router calibration mode active: "
-            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}, "
+            f"{mode_label} active: "
+            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}{hero_str}, "
             f"expert_outputs={sparse_counts['expert_outputs']:,}), frozen={sparse_counts['frozen']:,}, "
             f"blocks={sparse_counts['routed_blocks']}",
             flush=True,
@@ -5914,7 +6134,8 @@ def _main_body(
             sr_weights=lowprec_opts["sr_bf16_weights"],
             samuon_rho=lowprec_opts["samuon_rho"],
             int8_block_size=int(getattr(args, "muon_int8_block_size", 2048)),
-            sr_seed_salt=precision_path_opts_from_args(args)["sr_seed_salt"],
+            sr_seed_salt=pp_active["sr_seed_salt"],
+            small_block_fp32_dim=int(pp_active.get("muon_small_block_fp32_dim", 0)),
             **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
         )
     else:
@@ -6389,6 +6610,10 @@ def _main_body(
                     saved_cfg["fp8"] = {"requested": None, "active": None, "converted_modules": None}
                 if not isinstance(saved_cfg.get("model_config"), dict):
                     saved_cfg["model_config"] = {"__recorded__": False}
+                elif saved_cfg["model_config"].get("__recorded__") is True:
+                    saved_cfg["model_config"] = dict(saved_cfg["model_config"])
+                    saved_cfg["model_config"].setdefault("use_hero_router", False)
+                    saved_cfg["model_config"].setdefault("router_bias_mode", "sign")
                 # States written before the tokenizer sidecars were hashed cannot vouch for them either.
                 saved_cfg.setdefault("tokenizer_sidecars_sha256", "<not recorded>")
                 # The warmup budget of a token-keyed run is anchored to the run that wrote the state, not
@@ -6411,7 +6636,21 @@ def _main_body(
                 saved_cfg.setdefault("fused_projections", False)
                 # States written before --train-layers existed trained all layers (None).
                 saved_cfg.setdefault("train_layers", None)
-                current_cfg = {k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")}
+                # States written with --tune full omit "tune" from run_config; normalize both sides for bilateral check.
+                saved_cfg.setdefault("tune", "full")
+                current_cfg = {
+                    **{k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")},
+                    "tune": str(getattr(args, "tune", "full")),
+                }
+                if isinstance(saved_cfg.get("optim_opts"), dict) and isinstance(current_cfg.get("optim_opts"), dict):
+                    s_oo = dict(saved_cfg["optim_opts"])
+                    c_oo = dict(current_cfg["optim_opts"])
+                    for opt_k, opt_def in (("muon_gs", False), ("wd_delay_frac", 0.0)):
+                        if opt_k in s_oo or opt_k in c_oo:
+                            s_oo.setdefault(opt_k, opt_def)
+                            c_oo.setdefault(opt_k, opt_def)
+                    saved_cfg["optim_opts"] = s_oo
+                    current_cfg["optim_opts"] = c_oo
                 for policy_key in RESUME_FREE_POLICY_KEYS:
                     if policy_key in saved_cfg and saved_cfg[policy_key] != current_cfg.get(policy_key):
                         print(
@@ -7089,6 +7328,13 @@ def _main_body(
         nonfinite_abort = False
         last_finite_loss: float | None = None
         clip_window = {"steps": 0, "clipped": 0}
+        wd_delay_frac = float(getattr(args, "wd_delay_frac", 0.0) or 0.0)
+        zclip_thres = float(getattr(args, "zclip_thres", 0.0) or 0.0)
+        zclip_tracker: ZClipTracker | None = (
+            ZClipTracker(thres=zclip_thres, alpha=float(getattr(args, "zclip_alpha", 0.97)))
+            if zclip_thres > 0.0
+            else None
+        )
         collapse_guard = ToksCollapseGuard(args.toks_collapse_frac, args.toks_collapse_windows)
         collapse_exit_requested = False
 
@@ -7452,6 +7698,11 @@ def _main_body(
 
                 for g, blr in zip(optimizer.param_groups, base_lrs):
                     g["lr"] = blr * mult
+                if wd_delay_frac > 0.0:
+                    sched_frac = float(sched_pos) / float(max(1, schedule.total))
+                    wd_mult = delayed_wd_multiplier(sched_frac, wd_delay_frac)
+                    for g, bwd in zip(optimizer.param_groups, base_wds):
+                        g["weight_decay"] = bwd * wd_mult
 
                 diloco_step_t0 = (
                     time.perf_counter() if (diloco_coord is not None or diloco_worker is not None) else 0.0
@@ -7591,7 +7842,15 @@ def _main_body(
                     else None
                 )
                 if clip_params:
-                    grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, args.grad_clip).detach().float().reshape(())
+                    if zclip_tracker is not None:
+                        _active_clip_grads = [p.grad for p in clip_params if p.grad is not None]
+                        grad_norm_t = (
+                            torch.nn.utils.get_total_norm(_active_clip_grads).detach().float().reshape(())
+                            if _active_clip_grads
+                            else torch.zeros((), device=step_loss_t.device, dtype=torch.float32)
+                        )
+                    else:
+                        grad_norm_t = torch.nn.utils.clip_grad_norm_(clip_params, args.grad_clip).detach().float().reshape(())
                 else:
                     grad_norm_t = torch.zeros((), device=step_loss_t.device, dtype=torch.float32)
                 step_ce_value: float | None = None
@@ -7750,8 +8009,18 @@ def _main_body(
                             except Exception as _spike_exc:  # noqa: BLE001 - a report must not end the run
                                 safe_print(f"WARNING: grad_spike_diag failed: {type(_spike_exc).__name__}: {_spike_exc}")
                         grad_norm_hist.accept(grad_norm)
+                    if zclip_tracker is not None:
+                        _, eff_clip_step, _ = zclip_clip_grads_(
+                            clip_params,
+                            grad_clip=float(args.grad_clip),
+                            zclip_tracker=zclip_tracker,
+                            precomputed_norm=grad_norm,
+                            precomputed_norm_t=grad_norm_t,
+                        )
+                    else:
+                        eff_clip_step = float(args.grad_clip)
                     clip_window["steps"] += 1
-                    if grad_norm > args.grad_clip:
+                    if grad_norm > eff_clip_step:
                         clip_window["clipped"] += 1
                 if micro_tracker is not None:
                     micro_tracker.release()  # the step's micro-batches are not held through the sync

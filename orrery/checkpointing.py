@@ -344,13 +344,77 @@ class ResumeMismatchError(ValueError):
     """Raised when a resume is started with settings that differ from the saved run."""
 
 
+def _active_router_pi_integral_buffers(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Canonical-name mapping of active non-persistent PI router integral buffers (`_expert_load_integral`)."""
+    raw = unwrap_model(model)
+    active_ids: set[int] = set()
+    for mod in raw.modules():
+        if (
+            int(getattr(mod, "num_experts", 1) or 1) > 1
+            and getattr(mod, "exp_probs_b", None) is not None
+            and getattr(mod, "router_bias_mode", "sign") == "pi"
+        ):
+            integ = getattr(mod, "_expert_load_integral", None)
+            if isinstance(integ, torch.Tensor):
+                active_ids.add(id(integ))
+    if not active_ids:
+        return {}
+    return clean_state_dict({name: buf for name, buf in raw.named_buffers() if id(buf) in active_ids})
+
+
+def extract_router_pi_integrals(model: torch.nn.Module, *, to_cpu: bool = True) -> dict[str, torch.Tensor]:
+    """Clone active PI router integral buffers for resumable training-state persistence (kept out of save_pretrained)."""
+    bufs = _active_router_pi_integral_buffers(model)
+    if not bufs:
+        return {}
+    if to_cpu:
+        return {k: v.detach().cpu().to(dtype=torch.float32).clone() for k, v in bufs.items()}
+    return {k: v.detach().to(dtype=torch.float32).clone() for k, v in bufs.items()}
+
+
+def load_router_pi_integrals(
+    model: torch.nn.Module,
+    saved_integrals: dict[str, torch.Tensor] | None,
+) -> int:
+    """Restore active PI router integral buffers from a training-state payload (backward-compatible no-op if absent)."""
+    if not saved_integrals:
+        return 0
+    if not isinstance(saved_integrals, dict):
+        raise ValueError(f"Invalid router_pi_integrals payload: expected dict, got {type(saved_integrals).__name__}")
+    canonical_saved = clean_state_dict(saved_integrals)
+    raw = unwrap_model(model)
+    target_bufs = clean_state_dict(dict(raw.named_buffers()))
+    missing = [k for k in canonical_saved if k not in target_bufs]
+    if missing:
+        raise ValueError(f"Saved router_pi_integrals key(s) missing from target model: {missing[:4]}")
+    for k, src in canonical_saved.items():
+        tgt = target_bufs[k]
+        if not isinstance(src, torch.Tensor) or tuple(src.shape) != tuple(tgt.shape):
+            raise ValueError(
+                f"Saved router_pi_integrals tensor {k!r} shape mismatch: "
+                f"got {tuple(src.shape) if isinstance(src, torch.Tensor) else type(src).__name__}, "
+                f"expected {tuple(tgt.shape)}"
+            )
+        if not bool(torch.isfinite(src).all().item()):
+            raise ValueError(f"Saved router_pi_integrals tensor {k!r} contains non-finite values")
+    with torch.no_grad():
+        for k, src in canonical_saved.items():
+            tgt = target_bufs[k]
+            tgt.copy_(src.to(device=tgt.device, dtype=tgt.dtype))
+    return len(canonical_saved)
+
+
 def find_non_finite_tensors(model: torch.nn.Module) -> list[str]:
     """Return the names of floating-point parameters/buffers that hold any NaN or Inf.
 
     One ``isfinite().all()`` reduction per tensor on its own device and a single host sync per device.
+    Also checks active non-persistent PI router integral buffers (`_expert_load_integral`).
     """
     by_device: dict[torch.device, tuple[list[str], list[torch.Tensor]]] = {}
-    for name, tensor in unwrap_model(model).state_dict().items():
+    items = list(unwrap_model(model).state_dict().items())
+    for pi_name, pi_buf in _active_router_pi_integral_buffers(model).items():
+        items.append((pi_name, pi_buf))
+    for name, tensor in items:
         if tensor.is_floating_point() and tensor.numel() > 0:
             dev = tensor.device
             if dev not in by_device:
@@ -438,6 +502,7 @@ def save_training_state(
     optimizer_state = optimizer.state_dict() if optimizer is not None else None
     if optimizer_state is not None and any(p.device.type == "privateuseone" for p in model.parameters()):
         optimizer_state = _portable_optimizer_state(optimizer_state)
+    pi_integrals = extract_router_pi_integrals(model, to_cpu=True)
     payload: dict[str, Any] = {
         "format_version": CHECKPOINT_FORMAT_VERSION,
         "step": int(step),
@@ -450,6 +515,8 @@ def save_training_state(
         "rng_state": capture_rng_state() if rng_state is None else rng_state,
         "extra": extra,
     }
+    if pi_integrals:
+        payload["router_pi_integrals"] = pi_integrals
 
     tmp_path = ckpt_path.with_name(f"{ckpt_path.name}.{os.getpid()}-{secrets.token_hex(4)}.tmp")
     created = False
@@ -561,6 +628,7 @@ def load_training_state(
         validate_extra(ckpt.get("extra") or {})
 
     load_clean_model_state_dict(model, ckpt["model_state_dict"], strict=strict)
+    load_router_pi_integrals(model, ckpt.get("router_pi_integrals"))
 
     if optimizer is not None:
         opt_sd = ckpt.get("optimizer_state_dict")

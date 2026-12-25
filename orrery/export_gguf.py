@@ -295,7 +295,7 @@ class _CheckpointTensorStore:
         elif single_st.is_file():
             h = safe_open(str(single_st), framework="pt", device="cpu")
             self._handles.append(h)
-            for raw_key in h.keys():
+            for raw_key in h.keys():  # noqa: SIM118
                 clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
                 self._key_map[clean] = (h, raw_key)
         elif single_bin.is_file():
@@ -648,7 +648,7 @@ def _collect_layer_prefixes(cfg: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 def check_exportable_config(
-    cfg: dict[str, Any],
+    cfg: Mapping[str, Any] | Any,
     *,
     allow_softcap_drop: bool = False,
     allow_attn_value_residual: bool = False,
@@ -659,6 +659,18 @@ def check_exportable_config(
     Only the GGUF exporter has the attention value residual extension. The Hugging
     Face exporter targets stock ``Qwen3ForCausalLM``.
     """
+    use_hero = bool(
+        cfg.get("use_hero_router", False)
+        if isinstance(cfg, Mapping)
+        else getattr(cfg, "use_hero_router", False)
+    )
+    if not isinstance(cfg, Mapping):
+        cfg = cfg.to_dict() if hasattr(cfg, "to_dict") else vars(cfg)
+    if use_hero or bool(cfg.get("use_hero_router", False)):
+        raise ValueError(
+            "Cannot export checkpoint with use_hero_router=True "
+            "(HERO cross-layer router fusion has no standard GGUF/llama.cpp representation)."
+        )
     if cfg.get("use_engram", False):
         raise ValueError(
             "Cannot export Orrery checkpoint with use_engram=True to stock llama.cpp GGUF "
@@ -728,6 +740,22 @@ def check_exportable_config(
     return softcap
 
 
+def validate_gguf_exportable(
+    cfg: Mapping[str, Any] | Any,
+    *,
+    allow_softcap_drop: bool = False,
+    allow_attn_value_residual: bool = True,
+    allow_per_head_value_residual: bool = False,
+) -> float:
+    """Validate that ``cfg`` (dict or OrreryConfig) is exportable to GGUF v3; raises ValueError on blockers."""
+    return check_exportable_config(
+        cfg,
+        allow_softcap_drop=allow_softcap_drop,
+        allow_attn_value_residual=allow_attn_value_residual,
+        allow_per_head_value_residual=allow_per_head_value_residual,
+    )
+
+
 _DENSE_FFN_GGUF = {
     "ffn.ffn.gate_proj.weight": ("ffn_gate.weight",),
     "ffn.ffn.up_proj.weight": ("ffn_up.weight",),
@@ -760,7 +788,7 @@ def gguf_tensor_names(param_name: str, cfg: dict[str, Any], *, loop_cond_folded:
         return ("output.weight",)
     if name == "model.norm.weight":
         return ("output_norm.weight",)
-    if name.startswith("model.loop_cond.") or name.startswith("mtp_heads."):
+    if name.startswith(("model.loop_cond.", "mtp_heads.")):
         return ()
     layers = _collect_layer_prefixes(cfg)
     for il, (prefix, _) in enumerate(layers):
@@ -804,7 +832,7 @@ def gguf_tensor_names(param_name: str, cfg: dict[str, Any], *, loop_cond_folded:
 
 def _check_value_lam_keys(store: _CheckpointTensorStore, layers: list[tuple[str, str]], enabled: bool) -> None:
     expected = {f"{prefix}.mixer.value_lam" for prefix, _ in layers[1:]} if enabled else set()
-    actual = {key for key in store.keys() if "value_lam" in key.split(".")}
+    actual = {key for key in store.keys() if "value_lam" in key.split(".")}  # noqa: SIM118
     if actual != expected:
         missing = sorted(expected - actual)
         unexpected = sorted(actual - expected)
@@ -838,7 +866,7 @@ def _read_exp_probs_b(store: _CheckpointTensorStore, key: str, num_experts: int)
 
 
 def fold_loop_cond(
-    store: "_CheckpointTensorStore",
+    store: _CheckpointTensorStore,
     cfg: dict[str, Any],
     embed_w: torch.Tensor,
     lm_head_w: torch.Tensor | None,
@@ -917,6 +945,19 @@ def resformer_quantize_tensor_types(
             if any(abs(1.0 - lam) >= amp_threshold or abs(lam) >= 1.0 for lam in lams):
                 overrides.append((f"blk.{il}.attn_v.weight", upper_v_type))
     return overrides
+
+
+def moe_quantize_tensor_types(
+    num_experts: int,
+    num_layers: int,
+    *,
+    quantize: str | None = None,
+) -> list[tuple[str, str]]:
+    """Build ``llama-quantize --tensor-type`` overrides keeping MoE router weights in F32."""
+    q_upper = (quantize or "").strip().upper()
+    if int(num_experts) <= 1 or int(num_layers) <= 0 or not q_upper or q_upper == "F32":
+        return []
+    return [(f"blk.{il}.ffn_gate_inp.weight", "f32") for il in range(int(num_layers))]
 
 
 def export_orrery_to_gguf(
@@ -1012,6 +1053,11 @@ def export_orrery_to_gguf(
     store = _CheckpointTensorStore(ckpt_dir)
 
     try:
+        if any(key.endswith(".ffn.hero_alpha") for key in store.keys()):  # noqa: SIM118
+            raise ValueError(
+                "Cannot export checkpoint containing hero_alpha weights: "
+                "use_hero_router=True (HERO cross-layer router fusion has no standard GGUF/llama.cpp representation)."
+            )
         _check_value_lam_keys(store, layers, attn_value_residual)
         # Check whether loop_cond exists and is non-zero; fold exactly into token_embd if possible
         loop_cond_folded = False
@@ -1332,10 +1378,13 @@ def export_orrery_to_gguf(
                 if protect_value_residual
                 else []
             )
+            moe_overrides = moe_quantize_tensor_types(
+                num_experts, len(layers), quantize=quantize
+            )
             q_cmd = [str(qbin)]
             if imatrix is not None:
                 q_cmd.extend(["--imatrix", str(imatrix)])
-            for pat, qtype in vr_overrides:
+            for pat, qtype in [*vr_overrides, *moe_overrides]:
                 q_cmd.extend(["--tensor-type", f"{pat}={qtype}"])
             q_cmd.extend([str(base_gguf), str(out_path), quantize])
             proc = subprocess.run(
@@ -1355,6 +1404,8 @@ def export_orrery_to_gguf(
             result["quantize_bin"] = str(qbin)
             result["imatrix"] = str(imatrix) if imatrix is not None else None
             result["value_residual_protected_tensors"] = [[p, t] for p, t in vr_overrides]
+            if moe_overrides:
+                result["moe_router_protected_tensors"] = [[p, t] for p, t in moe_overrides]
             result["unquantized_size_bytes"] = base_bytes
             result["file_size_bytes"] = q_bytes
             result["file_size_mb"] = round(q_bytes / (1024 ** 2), 2)
