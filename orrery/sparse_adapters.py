@@ -10,6 +10,69 @@ import torch
 from orrery.checkpointing import clean_state_dict
 from orrery.modeling_orrery import FlexOlmoMoEFFN
 
+__all__ = [
+    "base_model_identity",
+    "configure_routers_only",
+    "configure_shared_expert",
+    "configure_sparse_expert_outputs",
+    "load_sparse_parameter_state",
+    "promote_trainable_to_fp32",
+    "restore_param_dtypes",
+    "sparse_gradient_names",
+    "sparse_parameter_state",
+    "sparse_parameters_finite",
+]
+
+
+def configure_routers_only(model) -> dict[str, int]:
+    """Freeze all base and expert weights; train only MoE routers (and hero_alpha if present)."""
+    if int(getattr(model.config, "num_experts", 1) or 1) <= 1:
+        raise ValueError("--tune routers-only requires a model with routed experts (num_experts > 1)")
+    modules = [
+        module
+        for module in model.modules()
+        if isinstance(module, FlexOlmoMoEFFN) and module.num_experts > 1
+    ]
+    if not modules:
+        raise ValueError("--tune routers-only requires at least one routed MoE block")
+    if any(
+        not math.isfinite(module.router_aux_loss_coef) or module.router_aux_loss_coef < 0
+        for module in modules
+    ):
+        raise ValueError("router_aux_loss_coef must be finite and non-negative")
+    model.requires_grad_(False)
+    router_count = hero_alpha_count = 0
+    for module in modules:
+        module._active_branch_expert = None
+        module._force_active_branch_weight = None
+        module.reset_expert_load_stats_()
+        router_dev = module.router.weight.device
+        if router_dev.type != "meta":
+            for expert in module.experts:
+                first_p = next(expert.parameters(), None)
+                if first_p is not None and first_p.device != router_dev:
+                    expert.to(device=router_dev)
+        module.router.requires_grad_(True)
+        router_count += sum(param.numel() for param in module.router.parameters())
+        hero_alpha = getattr(module, "hero_alpha", None)
+        if hero_alpha is not None:
+            hero_alpha.requires_grad = True
+            hero_alpha_count += hero_alpha.numel()
+    if getattr(model, "model", None) is not None and model.model.engram is not None:
+        model.model.engram.place_table_on_cpu()
+        model.config.engram_device = "cpu"
+    total = sum(param.numel() for param in model.parameters())
+    trainable_count = router_count + hero_alpha_count
+    return {
+        "trainable": trainable_count,
+        "frozen": total - trainable_count,
+        "total": total,
+        "routers": router_count,
+        "hero_alpha": hero_alpha_count,
+        "expert_outputs": 0,
+        "routed_blocks": len(modules),
+    }
+
 
 def configure_sparse_expert_outputs(model) -> dict[str, int]:
     """Freeze the base and train every routed output projection plus its router."""
@@ -123,13 +186,15 @@ def restore_param_dtypes(model, original_dtypes: dict[str, torch.dtype]) -> None
 
 
 def _sparse_trainable_buffers(model) -> dict[str, torch.Tensor]:
-    """Return trainable-router aux-loss-free bias buffers (`exp_probs_b`) keyed by native name."""
+    """Return trainable-router aux-loss-free bias (and PI integral) buffers keyed by native name."""
     active_ids: set[int] = set()
     for module in model.modules():
         if isinstance(module, FlexOlmoMoEFFN) and module.num_experts > 1 and module.exp_probs_b is not None:
             hero_alpha = getattr(module, "hero_alpha", None)
             if module.router.weight.requires_grad or (hero_alpha is not None and hero_alpha.requires_grad):
                 active_ids.add(id(module.exp_probs_b))
+                if getattr(module, "router_bias_mode", "sign") == "pi":
+                    active_ids.add(id(module._expert_load_integral))
     if not active_ids:
         return {}
     return clean_state_dict({name: buf for name, buf in model.named_buffers() if id(buf) in active_ids})

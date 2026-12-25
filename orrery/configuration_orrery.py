@@ -11,6 +11,7 @@ from transformers import PretrainedConfig
 # (down(relu(up(x))**2)); it has no Qwen3 / llama.cpp counterpart, so both exporters refuse it.
 # Parameter parity with swiglu (3*d*i) needs intermediate_size_relu2 = 3*i/2 (62M preset: 1408 -> 2112).
 MLP_ACTS = ("swiglu", "relu2")
+ROUTER_BIAS_MODES = ("sign", "pi")
 
 
 def normalize_attn_output_gate(value) -> bool | str:
@@ -104,6 +105,9 @@ def validate_core_v2_config(config: Any) -> None:
         raise ValueError(f"use_hero_router must be a bool, got {hero_router!r}")  # noqa: TRY004
     if hero_router and int(getattr(config, "num_experts", 1) or 1) <= 1:
         raise ValueError("use_hero_router=True requires num_experts > 1")
+    rb_mode = getattr(config, "router_bias_mode", "sign")
+    if not isinstance(rb_mode, str) or rb_mode not in ROUTER_BIAS_MODES:
+        raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {rb_mode!r}")
     # Residual-pathway options (unet_skips / smear_gate / value_embeds). All default off and change inference math.
     for name in ("unet_skips", "smear_gate"):
         if not isinstance(getattr(config, name, False), bool):
@@ -384,6 +388,7 @@ class OrreryConfig(PretrainedConfig):
         router_aux_loss_coef: float = 0.01,
         use_aux_loss_free_router: bool = False,
         router_bias_update_speed: float = 0.001,
+        router_bias_mode: str = "sign",
         use_hero_router: bool = False,
         # Standard transformer & speedup hyperparameters
         max_position_embeddings: int = 2048,
@@ -522,6 +527,9 @@ class OrreryConfig(PretrainedConfig):
                 f"router_bias_update_speed must be finite and >= 0, got {router_bias_update_speed!r}"
             )
         self.router_bias_update_speed = speed
+        if not isinstance(router_bias_mode, str) or router_bias_mode not in ROUTER_BIAS_MODES:
+            raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {router_bias_mode!r}")
+        self.router_bias_mode = str(router_bias_mode)
         if not isinstance(use_hero_router, bool):
             raise ValueError(f"use_hero_router must be a bool, got {use_hero_router!r}")  # noqa: TRY004
         if use_hero_router and num_experts <= 1:
@@ -674,6 +682,7 @@ class OrreryConfig(PretrainedConfig):
             num_experts_per_tok=1,
             shared_expert_intermediate_size=None,
             router_aux_loss_coef=0.0,
+            router_bias_mode="sign",
             use_hero_router=False,
             max_position_embeddings=int(max_position_embeddings),
             rope_theta=float(rope_theta),

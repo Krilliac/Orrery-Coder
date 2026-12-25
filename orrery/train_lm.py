@@ -3239,6 +3239,8 @@ def _build_config_from_args(
         preset_cfg["rope_theta"] = float(args.rope_theta)
     if getattr(args, "use_hero_router", False):
         preset_cfg["use_hero_router"] = True
+    if getattr(args, "router_bias_mode", None) is not None:
+        preset_cfg["router_bias_mode"] = str(args.router_bias_mode)
 
     return OrreryConfig(**preset_cfg)
 
@@ -3765,10 +3767,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tune",
-        choices=("full", "sparse-expert-outputs"),
+        choices=("full", "sparse-expert-outputs", "routers-only"),
         default="full",
-        help="Parameter subset to train: full (default) or sparse-expert-outputs (routers + routed expert down_proj "
-        "for shard-based FlexOlmo joint router calibration).",
+        help="Parameter subset to train: full (default), sparse-expert-outputs (routers + routed expert down_proj "
+        "for shard-based FlexOlmo joint router calibration), or routers-only (fast post-merge router calibration; "
+        "arXiv:2603.02217, arXiv:2609.32821).",
     )
     parser.add_argument(
         "--use-aux-loss-free-router",
@@ -3780,6 +3783,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Update step size for aux-loss-free router bias balancing (implies --use-aux-loss-free-router).",
+    )
+    parser.add_argument(
+        "--router-bias-mode",
+        choices=("sign", "pi"),
+        default=None,
+        help="Feedback controller for aux-loss-free MoE router bias updates: 'sign' (bang-bang default) or "
+        "'pi' (damped anti-windup proportional-integral control; arXiv:2611.09252).",
     )
     parser.add_argument(
         "--router-aux-loss-coef",
@@ -4369,12 +4379,12 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     if getattr(args, "train_expert_force_route", False) and args.train_expert is None:
         problems.append("--train-expert-force-route requires --train-expert")
     if getattr(args, "tune", "full") != "full" and args.train_expert is not None:
-        problems.append("--tune sparse-expert-outputs cannot be combined with --train-expert")
+        problems.append(f"--tune {args.tune} cannot be combined with --train-expert")
     if getattr(args, "train_layers", None) is not None:
         if args.train_expert is not None:
             problems.append("--train-layers cannot be combined with --train-expert")
         if getattr(args, "tune", "full") != "full":
-            problems.append("--train-layers cannot be combined with --tune sparse-expert-outputs")
+            problems.append(f"--train-layers cannot be combined with --tune {args.tune}")
         _tl_spec = str(args.train_layers).strip().lower()
         if not _tl_spec:
             problems.append("--train-layers must be 'growth' or a non-empty comma-separated list of trunk indices")
@@ -4391,6 +4401,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         _rbs = float(args.router_bias_update_speed)
         if not (math.isfinite(_rbs) and _rbs >= 0.0):
             problems.append(f"--router-bias-update-speed must be finite and >= 0, got {args.router_bias_update_speed}")
+    if getattr(args, "router_bias_mode", None) is not None and args.router_bias_mode not in ("sign", "pi"):
+        problems.append(f"--router-bias-mode must be 'sign' or 'pi', got {args.router_bias_mode!r}")
     if getattr(args, "router_aux_loss_coef", None) is not None:
         _ral = float(args.router_aux_loss_coef)
         if not (math.isfinite(_ral) and _ral >= 0.0):
@@ -5654,7 +5666,10 @@ def _main_body(
                 f"(active expert {args.train_expert} + core/norms/router/value_lam/embed in FP32)",
                 flush=True,
             )
-        elif getattr(args, "train_layers", None) is not None and lowprec_opts["sr_bf16_weights"]:
+        elif (
+            getattr(args, "train_layers", None) is not None
+            or getattr(args, "tune", "full") == "routers-only"
+        ) and lowprec_opts["sr_bf16_weights"]:
             model = _load_moe_branch_preserve_inactive_dtype(
                 Path(args.resume), None, preserve_bf16_2d=True
             )
@@ -5772,14 +5787,20 @@ def _main_body(
             flush=True,
         )
 
-    if getattr(args, "use_aux_loss_free_router", False) or getattr(args, "router_bias_update_speed", None) is not None:
+    if (
+        getattr(args, "use_aux_loss_free_router", False)
+        or getattr(args, "router_bias_update_speed", None) is not None
+        or getattr(args, "router_bias_mode", None) is not None
+    ):
         n_alf = model.enable_aux_loss_free_router(
             speed=getattr(args, "router_bias_update_speed", None),
             router_aux_loss_coef=getattr(args, "router_aux_loss_coef", None),
+            mode=getattr(args, "router_bias_mode", None),
         )
         print(
             f"Aux-loss-free router balancing active on {n_alf} MoE block(s) "
-            f"(speed={cfg.router_bias_update_speed:g}, router_aux_loss_coef={cfg.router_aux_loss_coef:g})",
+            f"(mode={cfg.router_bias_mode}, speed={cfg.router_bias_update_speed:g}, "
+            f"router_aux_loss_coef={cfg.router_aux_loss_coef:g})",
             flush=True,
         )
     elif getattr(args, "router_aux_loss_coef", None) is not None:
@@ -5848,16 +5869,27 @@ def _main_body(
             f"(trainable={tl_counts['trainable']:,}, frozen={tl_counts['frozen']:,})",
             flush=True,
         )
-    elif getattr(args, "tune", "full") == "sparse-expert-outputs":
-        from orrery.sparse_adapters import configure_sparse_expert_outputs
+    elif getattr(args, "tune", "full") in ("sparse-expert-outputs", "routers-only"):
+        if args.tune == "routers-only":
+            from orrery.sparse_adapters import configure_routers_only
 
-        sparse_counts = configure_sparse_expert_outputs(model)
+            sparse_counts = configure_routers_only(model)
+            mode_label = "Router-only calibration mode"
+            if lowprec_opts["sr_bf16_weights"]:
+                from orrery.lowprec_training import apply_sr_bf16_weights
+
+                apply_sr_bf16_weights(model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"])
+        else:
+            from orrery.sparse_adapters import configure_sparse_expert_outputs
+
+            sparse_counts = configure_sparse_expert_outputs(model)
+            mode_label = "Sparse expert-output + router calibration mode"
         if model.model.engram is not None:
             engram_mode = "cpu"
         hero_cnt = int(sparse_counts.get("hero_alpha", 0))
         hero_str = f", hero_alpha={hero_cnt:,}" if hero_cnt else ""
         print(
-            f"Sparse expert-output + router calibration mode active: "
+            f"{mode_label} active: "
             f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}{hero_str}, "
             f"expert_outputs={sparse_counts['expert_outputs']:,}), frozen={sparse_counts['frozen']:,}, "
             f"blocks={sparse_counts['routed_blocks']}",
@@ -6579,7 +6611,9 @@ def _main_body(
                 if not isinstance(saved_cfg.get("model_config"), dict):
                     saved_cfg["model_config"] = {"__recorded__": False}
                 elif saved_cfg["model_config"].get("__recorded__") is True:
+                    saved_cfg["model_config"] = dict(saved_cfg["model_config"])
                     saved_cfg["model_config"].setdefault("use_hero_router", False)
+                    saved_cfg["model_config"].setdefault("router_bias_mode", "sign")
                 # States written before the tokenizer sidecars were hashed cannot vouch for them either.
                 saved_cfg.setdefault("tokenizer_sidecars_sha256", "<not recorded>")
                 # The warmup budget of a token-keyed run is anchored to the run that wrote the state, not
@@ -6602,7 +6636,12 @@ def _main_body(
                 saved_cfg.setdefault("fused_projections", False)
                 # States written before --train-layers existed trained all layers (None).
                 saved_cfg.setdefault("train_layers", None)
-                current_cfg = {k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")}
+                # States written with --tune full omit "tune" from run_config; normalize both sides for bilateral check.
+                saved_cfg.setdefault("tune", "full")
+                current_cfg = {
+                    **{k: v for k, v in run_config.items() if k not in ("end_step", "warmup_tokens")},
+                    "tune": str(getattr(args, "tune", "full")),
+                }
                 if isinstance(saved_cfg.get("optim_opts"), dict) and isinstance(current_cfg.get("optim_opts"), dict):
                     s_oo = dict(saved_cfg["optim_opts"])
                     c_oo = dict(current_cfg["optim_opts"])

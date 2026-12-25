@@ -34,6 +34,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutpu
 _USE_CACHE_FIELD = "cache" in getattr(BaseModelOutputWithPast, "__dataclass_fields__", {})
 
 from .configuration_orrery import (
+    ROUTER_BIAS_MODES,
     OrreryConfig,
     has_any_delta_pillar,
     has_any_v3_pillar,
@@ -2584,6 +2585,10 @@ class FlexOlmoMoEFFN(nn.Module):
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.use_aux_loss_free_router = bool(getattr(config, "use_aux_loss_free_router", False))
         self.router_bias_update_speed = float(getattr(config, "router_bias_update_speed", 0.001))
+        rb_mode = getattr(config, "router_bias_mode", "sign")
+        if not isinstance(rb_mode, str) or rb_mode not in ROUTER_BIAS_MODES:
+            raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {rb_mode!r}")
+        self.router_bias_mode: str = rb_mode
 
         if self.num_experts == 1:
             ffn_cls = ReLU2FFN if getattr(config, "mlp_act", "swiglu") == "relu2" else SwiGLUFFN
@@ -2602,9 +2607,10 @@ class FlexOlmoMoEFFN(nn.Module):
             self.experts = nn.ModuleList(
                 [SwiGLUFFN(config.hidden_size, config.intermediate_size) for _ in range(self.num_experts)]
             )
-            # Non-persistent FP32 microbatch/DDP accumulators for DeepSeek-V3/GLM-4.5 aux-loss-free balancing.
+            # Non-persistent FP32 microbatch/DDP accumulators and PI anti-windup integral for aux-loss-free balancing.
             self.register_buffer("_expert_load_sum", torch.zeros(self.num_experts, dtype=torch.float32), persistent=False)
             self.register_buffer("_expert_load_tokens", torch.zeros((), dtype=torch.float32), persistent=False)
+            self.register_buffer("_expert_load_integral", torch.zeros(self.num_experts, dtype=torch.float32), persistent=False)
             if self.use_aux_loss_free_router:
                 # DeepSeek-V3 / GLM-4.5 aux-loss-free selection bias (`exp_probs_b.bias` in glm4moe GGUF).
                 self.register_buffer("exp_probs_b", torch.zeros(self.num_experts, dtype=torch.float32))
@@ -2617,8 +2623,16 @@ class FlexOlmoMoEFFN(nn.Module):
         # specialization of newly appended experts so router=0 rows never starve them of grads.
         self._force_active_branch_weight: float | None = None
 
-    def enable_aux_loss_free_router(self, speed: float | None = None) -> None:
+    def enable_aux_loss_free_router(
+        self,
+        speed: float | None = None,
+        mode: str | None = None,
+    ) -> None:
         """Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router balancing in-place."""
+        if mode is not None:
+            if not isinstance(mode, str) or mode not in ROUTER_BIAS_MODES:
+                raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {mode!r}")
+            self.router_bias_mode = mode
         if self.num_experts <= 1:
             return
         if speed is not None:
@@ -2636,6 +2650,7 @@ class FlexOlmoMoEFFN(nn.Module):
             self.exp_probs_b.data = self.exp_probs_b.data.to(device=dev, dtype=torch.float32)
         self._expert_load_sum = self._expert_load_sum.to(device=dev, dtype=torch.float32)
         self._expert_load_tokens = self._expert_load_tokens.to(device=dev, dtype=torch.float32)
+        self._expert_load_integral = self._expert_load_integral.to(device=dev, dtype=torch.float32)
         self.reset_expert_load_stats_()
 
     def reset_hero_router(self) -> None:
@@ -2698,7 +2713,12 @@ class FlexOlmoMoEFFN(nn.Module):
 
         bsz, seq_len, dim = x.shape
         flat = x.reshape(-1, dim)
-        logits = self.router(flat)
+        router_in = (
+            flat
+            if (torch.is_autocast_enabled(flat.device.type) or flat.dtype == self.router.weight.dtype)
+            else flat.to(self.router.weight.dtype)
+        )
+        logits = self.router(router_in)
         logits_f32 = logits.float()
         if (
             self.hero_alpha is not None
@@ -2792,11 +2812,12 @@ class FlexOlmoMoEFFN(nn.Module):
         self._expert_load_tokens.add_(lv[-1])
 
     @torch.no_grad()
-    def reset_expert_load_stats_(self) -> None:
+    def reset_expert_load_stats_(self, *, reset_integral: bool = True) -> None:
         if self.num_experts > 1 and not self._expert_load_sum.is_meta:
+            dev = self._expert_load_sum.device
             if self._expert_load_sum.dtype != torch.float32:
                 self._expert_load_sum = torch.zeros(
-                    self.num_experts, device=self._expert_load_sum.device, dtype=torch.float32
+                    self.num_experts, device=dev, dtype=torch.float32
                 )
             else:
                 self._expert_load_sum.zero_()
@@ -2806,6 +2827,15 @@ class FlexOlmoMoEFFN(nn.Module):
                 )
             else:
                 self._expert_load_tokens.zero_()
+            if self._expert_load_integral.is_meta or self._expert_load_integral.dtype != torch.float32:
+                if reset_integral or self._expert_load_integral.is_meta:
+                    self._expert_load_integral = torch.zeros(
+                        self.num_experts, device=dev, dtype=torch.float32
+                    )
+                else:
+                    self._expert_load_integral = self._expert_load_integral.to(device=dev, dtype=torch.float32)
+            elif reset_integral:
+                self._expert_load_integral.zero_()
 
     @torch.no_grad()
     def update_router_bias_(
@@ -2813,27 +2843,39 @@ class FlexOlmoMoEFFN(nn.Module):
         load_sum: torch.Tensor | None = None,
         load_tokens: torch.Tensor | None = None,
     ) -> bool:
-        """Apply one aux-loss-free DeepSeek-V3/GLM-4.5 sign-step bias update from accumulated token load."""
+        """Apply one aux-loss-free DeepSeek-V3/GLM-4.5 sign or non-stationary PI bias update from accumulated load."""
         if self.exp_probs_b is None:
-            self.reset_expert_load_stats_()
+            self.reset_expert_load_stats_(reset_integral=False)
             return False
         if self.exp_probs_b.dtype != torch.float32:
             self.exp_probs_b.data = self.exp_probs_b.data.to(dtype=torch.float32)
+        dev = self.exp_probs_b.device
+        if self._expert_load_integral.dtype != torch.float32 or self._expert_load_integral.device != dev:
+            self._expert_load_integral = self._expert_load_integral.to(device=dev, dtype=torch.float32)
         l_sum = self._expert_load_sum if load_sum is None else load_sum
         l_tok = self._expert_load_tokens if load_tokens is None else load_tokens
         tok_val = float(l_tok.detach().item())
         if not math.isfinite(tok_val) or tok_val <= 0.0:
-            self.reset_expert_load_stats_()
+            self.reset_expert_load_stats_(reset_integral=False)
             return False
-        f_i = l_sum.detach().to(device=self.exp_probs_b.device, dtype=torch.float32) / tok_val
+        f_i = l_sum.detach().to(device=dev, dtype=torch.float32) / tok_val
         if not torch.isfinite(f_i).all().item():
-            self.reset_expert_load_stats_()
+            self.reset_expert_load_stats_(reset_integral=False)
             return False
         target = 1.0 / float(self.num_experts)
-        delta = self.router_bias_update_speed * torch.sign(target - f_i)
+        speed = float(self.router_bias_update_speed)
+        if self.router_bias_mode == "sign":
+            delta = speed * torch.sign(target - f_i)
+        elif self.router_bias_mode == "pi":
+            err = (target - f_i) / max(target, 1e-6)
+            self._expert_load_integral.mul_(0.9).add_(err).clamp_(-5.0, 5.0)
+            delta = (speed * (err + 0.25 * self._expert_load_integral)).clamp(-2.0 * speed, 2.0 * speed)
+            delta = delta - delta.mean()
+        else:
+            raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {self.router_bias_mode!r}")
         self.exp_probs_b.add_(delta)
         self.exp_probs_b.sub_(self.exp_probs_b.mean())
-        self.reset_expert_load_stats_()
+        self.reset_expert_load_stats_(reset_integral=False)
         return True
 
 
@@ -3703,6 +3745,16 @@ class OrreryStageOutput:
     aux_layers: int
     surprise_logits: torch.Tensor | None = None
     surprise_scores: torch.Tensor | None = None
+    captured_hidden: torch.Tensor | None = None
+    captured_trunk_hidden: torch.Tensor | None = None
+
+
+def _unwrap_block_ffn(block: nn.Module) -> FlexOlmoMoEFFN | None:
+    """Unwrap any ``_orig_mod`` compile/wrapper chain and return ``.ffn`` (or ``None`` for custom seam blocks)."""
+    cur: Any = block
+    while hasattr(cur, "_orig_mod"):
+        cur = cur._orig_mod
+    return getattr(cur, "ffn", None)
 
 
 class OrreryModel(OrreryPreTrainedModel):
@@ -3913,8 +3965,8 @@ class OrreryModel(OrreryPreTrainedModel):
     def router_requires_grad(self) -> bool:
         """True when at least one MoE router is trainable (the only case the aux loss can act on)."""
         for block in (*self.prelude, *self.trunk, *self.coda):
-            ffn = block.ffn
-            if ffn.num_experts > 1 and (
+            ffn = _unwrap_block_ffn(block)
+            if ffn is not None and ffn.num_experts > 1 and (
                 ffn.router.weight.requires_grad
                 or (ffn.hero_alpha is not None and ffn.hero_alpha.requires_grad)
             ):
@@ -3955,7 +4007,7 @@ class OrreryModel(OrreryPreTrainedModel):
         if self.unet_skip_gates is not None:
             blockers.append("unet_skips")
         if getattr(self.config, "use_hero_router", False) or any(
-            getattr(b.ffn, "hero_alpha", None) is not None for b in (*self.prelude, *self.trunk, *self.coda)
+            getattr(_unwrap_block_ffn(b), "hero_alpha", None) is not None for b in (*self.prelude, *self.trunk, *self.coda)
         ):
             blockers.append("use_hero_router")
         resid_dropout = float(getattr(self.config, "resid_dropout", 0.0) or 0.0)
@@ -4045,12 +4097,13 @@ class OrreryModel(OrreryPreTrainedModel):
                 raise ValueError(
                     f"checkpoint_mode must be one of {GRAD_CHECKPOINT_MODES}, got {self.checkpoint_mode!r}"
                 )
-            raw_block = block._orig_mod if hasattr(block, "_orig_mod") else block
+            raw_ffn = _unwrap_block_ffn(block)
             track_vr = bool(attn_ctx is not None and attn_ctx.value_residual)
             track_alf = bool(
-                raw_block.ffn.num_experts > 1
-                and raw_block.ffn.use_aux_loss_free_router
-                and raw_block.ffn._active_branch_expert is None
+                raw_ffn is not None
+                and raw_ffn.num_experts > 1
+                and raw_ffn.use_aux_loss_free_router
+                and raw_ffn._active_branch_expert is None
             )
 
             def _ckpt_fn(
@@ -4094,8 +4147,8 @@ class OrreryModel(OrreryPreTrainedModel):
             if track_vr:
                 attn_ctx.v_first = ckpt_res[tail_idx]
                 tail_idx += 1
-            if track_alf:
-                raw_block.ffn._accumulate_expert_load_(ckpt_res[tail_idx])
+            if track_alf and raw_ffn is not None:
+                raw_ffn._accumulate_expert_load_(ckpt_res[tail_idx])
                 tail_idx += 1
             router_logits_next = ckpt_res[tail_idx] if return_router_logits else None
             eff_aux = aux if self.config.num_experts > 1 else None
@@ -4398,6 +4451,7 @@ class OrreryModel(OrreryPreTrainedModel):
         v_first: torch.Tensor | None = None,
         *,
         checkpoint_layers: Collection[int] | None = None,
+        capture_recursion: int | None = None,
     ) -> OrreryStageOutput:
         """Run the blocks at stack positions ``[start, end)`` (``_stack_blocks`` order).
 
@@ -4425,15 +4479,33 @@ class OrreryModel(OrreryPreTrainedModel):
             raise ValueError(
                 f"run_blocks over a partial layer range needs a linear layer stack; this model uses: {', '.join(blockers)}"
             )
+        if capture_recursion is not None:
+            if isinstance(capture_recursion, bool) or not isinstance(capture_recursion, int):
+                raise ValueError(f"capture_recursion must be an int or None, got {capture_recursion!r}")
+            if not (1 <= capture_recursion <= ctx.recursions):
+                raise ValueError(
+                    f"capture_recursion={capture_recursion} out of bounds [1, {ctx.recursions}]"
+                )
+            if layer_range is not None:
+                raise ValueError("capture_recursion cannot be combined with a partial layer_range")
         if attn_ctx is not None:
             attn_ctx.v_first = v_first
             if attn_ctx._use_rocm_varlen and attn_ctx._rocm_varlen_meta is not None:
                 global _ACTIVE_ROCM_VARLEN_META
                 _ACTIVE_ROCM_VARLEN_META = attn_ctx._rocm_varlen_meta
+        captured_slot: dict[str, torch.Tensor | None] | None = (
+            {} if capture_recursion is not None else None
+        )
         if layer_range is None or blockers:
             # The default (forward's) path never depends on split_blockers being complete: it is the whole-stack
             # loop for every architecture. Only an explicit range takes the linear-stack loop.
-            x, total_aux, aux_layers, s_logits, s_scores = self._run_stack_full(x, ctx, layers)
+            x, total_aux, aux_layers, s_logits, s_scores = self._run_stack_full(
+                x,
+                ctx,
+                layers,
+                capture_recursion=capture_recursion,
+                captured_out=captured_slot,
+            )
         else:
             x, total_aux, aux_layers = self._run_stack_range(x, ctx, start, end, layers)
             s_logits = s_scores = None
@@ -4444,6 +4516,8 @@ class OrreryModel(OrreryPreTrainedModel):
             aux_layers=aux_layers,
             surprise_logits=s_logits,
             surprise_scores=s_scores,
+            captured_hidden=captured_slot.get("hidden") if captured_slot is not None else None,
+            captured_trunk_hidden=captured_slot.get("trunk_hidden") if captured_slot is not None else None,
         )
 
     def _run_stack_range(
@@ -4475,7 +4549,13 @@ class OrreryModel(OrreryPreTrainedModel):
         return x, total_aux, aux_layers
 
     def _run_stack_full(
-        self, x: torch.Tensor, ctx: OrreryForwardCtx, layers: frozenset[int] | None
+        self,
+        x: torch.Tensor,
+        ctx: OrreryForwardCtx,
+        layers: frozenset[int] | None,
+        *,
+        capture_recursion: int | None = None,
+        captured_out: dict[str, torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, int, torch.Tensor | None, torch.Tensor | None]:
         """The whole stack for every architecture (recursion, adaptive loop, PKM, U-Net skips, ...)."""
         input_ids = ctx.input_ids
@@ -4499,9 +4579,12 @@ class OrreryModel(OrreryPreTrainedModel):
         n_prelude = len(self.prelude)
         use_hero = int(getattr(self.config, "num_experts", 1) or 1) > 1 and (
             bool(getattr(self.config, "use_hero_router", False))
-            or any(getattr(b.ffn, "hero_alpha", None) is not None for b in (*self.prelude, *self.trunk, *self.coda))
+            or any(getattr(_unwrap_block_ffn(b), "hero_alpha", None) is not None for b in (*self.prelude, *self.trunk, *self.coda))
         )
         prev_router_logits: torch.Tensor | None = None
+        captured_trunk_hidden: torch.Tensor | None = None
+        captured_v_first: torch.Tensor | None = None
+        captured_prev_rl: torch.Tensor | None = None
 
         def _step(block: OrreryBlock, h: torch.Tensor, slot_idx: int) -> tuple[torch.Tensor, torch.Tensor | None]:
             nonlocal stack_pos, prev_router_logits
@@ -4680,6 +4763,73 @@ class OrreryModel(OrreryPreTrainedModel):
                 mor_w = torch.sigmoid(self.mor_router(x_before_loop))
                 x = x_before_loop + mor_w * (x - x_before_loop)
 
+            if capture_recursion is not None and (r + 1) == capture_recursion:
+                captured_trunk_hidden = x
+                captured_v_first = attn_ctx.v_first if attn_ctx is not None else None
+                captured_prev_rl = prev_router_logits
+
+        if captured_trunk_hidden is not None and captured_out is not None:
+            captured_out["trunk_hidden"] = captured_trunk_hidden
+            h_cap = captured_trunk_hidden
+            if len(self.coda) > 0:
+                saved_vf = attn_ctx.v_first if attn_ctx is not None else None
+                if attn_ctx is not None:
+                    attn_ctx.v_first = captured_v_first
+                cap_rl = captured_prev_rl
+                cap_skip_saved = dict(skip_saved) if skip_gates is not None else None
+                try:
+                    for c_idx, c_block in enumerate(self.coda):
+                        pos = stack_pos + c_idx
+                        if skip_gates is not None and cap_skip_saved is not None and pos >= n_stack - n_skips:
+                            src = n_stack - 1 - pos
+                            h_cap = h_cap + skip_gates[src].to(h_cap.dtype) * cap_skip_saved[src]
+                        raw_cb: Any = c_block
+                        while hasattr(raw_cb, "_orig_mod"):
+                            raw_cb = raw_cb._orig_mod
+                        ve = None
+                        if (
+                            ve_tables is not None
+                            and getattr(raw_cb, "layer_type", None) == "gqa"
+                            and getattr(getattr(raw_cb, "mixer", None), "ve_table", None) is not None
+                        ):
+                            ve = ve_tables[raw_cb.mixer.ve_table]
+                        c_ffn = _unwrap_block_ffn(c_block)
+                        saved_load = (
+                            (c_ffn._expert_load_sum.clone(), c_ffn._expert_load_tokens.clone())
+                            if (
+                                self.training
+                                and c_ffn is not None
+                                and c_ffn.num_experts > 1
+                                and c_ffn.exp_probs_b is not None
+                            )
+                            else None
+                        )
+                        if use_hero:
+                            h_cap, _, cap_rl = self._run_block(
+                                c_block, h_cap, cos, sin, cache, slot + c_idx, False, force_recurrent,
+                                cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx, value_embed=ve,
+                                checkpoint=self._wants_checkpoint(c_block, None, layers),
+                                prev_router_logits=cap_rl,
+                                return_router_logits=True,
+                            )
+                        else:
+                            h_cap, _ = self._run_block(
+                                c_block, h_cap, cos, sin, cache, slot + c_idx, False, force_recurrent,
+                                cur_mask=cur_mask, kv_mask=kv_mask, attn_ctx=attn_ctx, value_embed=ve,
+                                checkpoint=self._wants_checkpoint(c_block, None, layers),
+                            )
+                        if skip_gates is not None and cap_skip_saved is not None and pos < n_skips:
+                            cap_skip_saved[pos] = h_cap
+                        if saved_load is not None and c_ffn is not None:
+                            c_ffn._expert_load_sum.copy_(saved_load[0])
+                            c_ffn._expert_load_tokens.copy_(saved_load[1])
+                finally:
+                    if attn_ctx is not None:
+                        attn_ctx.v_first = saved_vf
+            if self.value_res_gate is not None:
+                h_cap = h_cap + self.value_res_gate * prelude_anchor
+            captured_out["hidden"] = h_cap
+
         # 3. Coda
         for block in self.coda:
             x, aux = _step(block, x, slot)
@@ -4705,6 +4855,7 @@ class OrreryModel(OrreryPreTrainedModel):
         force_recurrent: bool = False,
         return_dict: bool | None = True,
         packed_doc_mask: bool | None = None,
+        capture_recursion: int | None = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
         if "cache" in kwargs and past_key_values is None:
@@ -4722,8 +4873,9 @@ class OrreryModel(OrreryPreTrainedModel):
             packed_doc_mask=packed_doc_mask,
         )
         x = self.embed(ctx, inputs_embeds=inputs_embeds)
-        stage = self.run_blocks(x, ctx)
+        stage = self.run_blocks(x, ctx, capture_recursion=capture_recursion)
         x = self.norm(stage.hidden)
+        captured_normed = self.norm(stage.captured_hidden) if stage.captured_hidden is not None else None
 
         cache = ctx.cache
         use_cache = ctx.use_cache
@@ -4741,6 +4893,9 @@ class OrreryModel(OrreryPreTrainedModel):
         out.surprise_logits = stage.surprise_logits
         out.surprise_scores = stage.surprise_scores
         out.ponder_loss = getattr(self.adaptive_loop, "last_ponder_cost", None) if self.adaptive_loop is not None else None
+        if capture_recursion is not None:
+            out.captured_hidden = captured_normed
+            out.captured_trunk_hidden = stage.captured_trunk_hidden
         return out
 
 
@@ -5266,6 +5421,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         *,
         speed: float | None = None,
         router_aux_loss_coef: float | None = None,
+        mode: str | None = None,
     ) -> int:
         """Enable DeepSeek-V3 / GLM-4.5 aux-loss-free routing on every MoE block and update config."""
         if speed is not None:
@@ -5278,13 +5434,25 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             if not math.isfinite(coef) or coef < 0.0:
                 raise ValueError(f"router_aux_loss_coef must be finite and >= 0, got {router_aux_loss_coef!r}")
             self.config.router_aux_loss_coef = coef
+        if mode is not None:
+            if not isinstance(mode, str) or mode not in ROUTER_BIAS_MODES:
+                raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {mode!r}")
+            self.config.router_bias_mode = mode
+            if hasattr(self, "model") and getattr(self.model, "config", None) is not None:
+                self.model.config.router_bias_mode = mode
+        eff_mode = str(getattr(self.config, "router_bias_mode", "sign"))
+        if eff_mode not in ROUTER_BIAS_MODES:
+            raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {eff_mode!r}")
         self.config.use_aux_loss_free_router = True
         enabled = 0
         for m in self.modules():
             if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
                 if router_aux_loss_coef is not None:
                     m.router_aux_loss_coef = float(router_aux_loss_coef)
-                m.enable_aux_loss_free_router(speed=self.config.router_bias_update_speed)
+                m.enable_aux_loss_free_router(
+                    speed=self.config.router_bias_update_speed,
+                    mode=eff_mode,
+                )
                 enabled += 1
         return enabled
 
@@ -5303,11 +5471,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         return enabled
 
     @torch.no_grad()
-    def reset_aux_loss_free_router_accumulators(self) -> None:
+    def reset_aux_loss_free_router_accumulators(self, *, reset_integral: bool = False) -> None:
         """Discard accumulated microbatch expert load stats (e.g. on skipped or diagnostic steps)."""
         for m in self.modules():
             if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1:
-                m.reset_expert_load_stats_()
+                m.reset_expert_load_stats_(reset_integral=reset_integral)
 
     @torch.no_grad()
     def update_aux_loss_free_router_biases(self) -> int:
@@ -5593,6 +5761,85 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         out.aux_loss = aux_loss
         out.mtp_loss = mtp_loss
         return out
+
+    def loop_contrastive_logits(
+        self,
+        input_ids: torch.LongTensor,
+        *,
+        alpha: float = 0.5,
+        plausibility_tau: float = 0.1,
+        early_recursion: int = 1,
+        num_recursions: int | None = None,
+        logits_to_keep: int | torch.Tensor = 1,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Training-free Loop Contrastive Decoding across recurrent trunk passes (LoopCD, arXiv:2610.02185).
+
+        Runs a single prelude + ``R``-pass trunk recurrence capturing the early hidden state after pass
+        ``early_recursion`` (applying any ``coda`` blocks, ``value_res_gate``, and final ``RMSNorm`` to both
+        branches), projects the ``logits_to_keep`` slice through ``lm_head`` (+ ``logit_softcap`` if ``> 0``),
+        and returns FP32 contrastive logits masked by the Adaptive Plausibility Constraint (APC).
+        """
+        if num_recursions is not None and isinstance(num_recursions, bool):
+            raise ValueError(f"num_recursions must be an int >= 2, got {num_recursions!r}")
+        r_total = int(self.config.num_recursions if num_recursions is None else num_recursions)
+        if r_total < 2:
+            raise ValueError(f"loop_contrastive_logits requires num_recursions >= 2, got {r_total}")
+        if isinstance(early_recursion, bool) or not isinstance(early_recursion, int):
+            raise ValueError(f"early_recursion must be an int, got {early_recursion!r}")
+        if not (1 <= early_recursion < r_total):
+            raise ValueError(
+                f"early_recursion must satisfy 1 <= early_recursion < num_recursions ({r_total}), got {early_recursion}"
+            )
+        if (
+            isinstance(alpha, bool)
+            or not isinstance(alpha, (int, float))
+            or not math.isfinite(float(alpha))
+            or float(alpha) < 0.0
+        ):
+            raise ValueError(f"alpha must be a finite float >= 0.0, got {alpha!r}")
+        if (
+            isinstance(plausibility_tau, bool)
+            or not isinstance(plausibility_tau, (int, float))
+            or not math.isfinite(float(plausibility_tau))
+            or not (0.0 < float(plausibility_tau) <= 1.0)
+        ):
+            raise ValueError(f"plausibility_tau must be a finite float in (0.0, 1.0], got {plausibility_tau!r}")
+        _check_logits_to_keep(logits_to_keep)
+        if self.delta_head is not None:
+            raise ValueError("loop_contrastive_logits is not supported with a delta/span output head")
+
+        alpha_f = float(alpha)
+        tau_f = float(plausibility_tau)
+        kwargs.pop("capture_recursion", None)
+        kwargs.pop("return_dict", None)
+
+        outputs = self.model(
+            input_ids=input_ids,
+            num_recursions=r_total,
+            capture_recursion=early_recursion,
+            return_dict=True,
+            **kwargs,
+        )
+        h_final = outputs.last_hidden_state
+        h_early = getattr(outputs, "captured_hidden", None)
+        if h_early is None:
+            raise RuntimeError("OrreryModel did not return captured_hidden for capture_recursion")
+
+        positions = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits_final = self.lm_head(h_final[:, positions, :])
+        logits_early = self.lm_head(h_early[:, positions, :])
+        softcap = float(getattr(self.config, "logit_softcap", 0.0))
+        if softcap > 0.0:
+            logits_final = softcap * torch.tanh(logits_final / softcap)
+            logits_early = softcap * torch.tanh(logits_early / softcap)
+
+        lf_f32 = logits_final.float()
+        le_f32 = logits_early.float()
+        cutoff = math.log(tau_f) + lf_f32.max(dim=-1, keepdim=True).values
+        cd = (1.0 + alpha_f) * lf_f32 - alpha_f * le_f32
+        cd = cd.masked_fill(lf_f32 < cutoff, torch.finfo(cd.dtype).min)
+        return cd
 
     def forward(
         self,

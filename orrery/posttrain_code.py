@@ -25,7 +25,9 @@ from orrery import formats, tool_protocol
 from orrery.checkpointing import (
     capture_rng_state,
     extract_clean_model_state_dict,
+    extract_router_pi_integrals,
     find_non_finite_tensors,
+    load_router_pi_integrals,
     load_state_file,
     restore_rng_state,
 )
@@ -41,6 +43,7 @@ from orrery.release_hygiene import (
 )
 from orrery.sparse_adapters import (
     base_model_identity,
+    configure_routers_only,
     configure_shared_expert,
     configure_sparse_expert_outputs,
     load_sparse_parameter_state,
@@ -787,12 +790,14 @@ def build_parser():
     p.add_argument("--padding-multiple", type=int, default=8, help="Round physical training widths to this multiple")
     p.add_argument("--allow-agent-markers", action="store_true",
                    help="Allow Orrery agent/coding content markers (<think>, <tool_call>, <tool_response>, <|file_sep|>, FIM) in SFT examples while banning turn-forging/reserved tokens (note: --tool-dialogues still validates assistant actions with tool_protocol.parse_action; chat-mode SFT accepts <think>...</think> + <tool_call>).")
-    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs"), default="full",
-                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, or MoE shared_expert (SEAL).")
+    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs", "routers-only"), default="full",
+                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, MoE shared_expert (SEAL), or MoE routers only.")
     p.add_argument("--use-aux-loss-free-router", action="store_true",
                    help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
     p.add_argument("--router-bias-update-speed", type=float, default=None,
                    help="Step size for aux-loss-free router bias updates (implies --use-aux-loss-free-router)")
+    p.add_argument("--router-bias-mode", choices=("sign", "pi"), default=None,
+                   help="Feedback controller for aux-loss-free MoE router bias updates ('sign' or 'pi'; implies --use-aux-loss-free-router)")
     p.add_argument("--router-aux-loss-coef", type=float, default=None,
                    help="Override router_aux_loss_coef on the loaded MoE model (e.g. 0.0 with --use-aux-loss-free-router)")
     p.add_argument("--low-rank-rank",type=int,choices=(8,16),default=8,
@@ -862,13 +867,19 @@ def main(argv=None):
         raise ValueError("Training and validation share at least one normalized prompt")
     low_rank_tuning = args.tune == "sparse-low-rank"
     shared_expert_tuning = args.tune in ("shared-expert", "shared-expert-outputs")
-    use_native_dtype = low_rank_tuning or (shared_expert_tuning and device.type == "cuda")
+    routers_only_tuning = args.tune == "routers-only"
+    use_native_dtype = low_rank_tuning or ((shared_expert_tuning or routers_only_tuning) and device.type == "cuda")
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True,
                                              **({"dtype": "auto"} if use_native_dtype else {"dtype": torch.float32}))
-    if getattr(args, "use_aux_loss_free_router", False) or getattr(args, "router_bias_update_speed", None) is not None:
+    if (
+        getattr(args, "use_aux_loss_free_router", False)
+        or getattr(args, "router_bias_update_speed", None) is not None
+        or getattr(args, "router_bias_mode", None) is not None
+    ):
         model.enable_aux_loss_free_router(
             speed=getattr(args, "router_bias_update_speed", None),
             router_aux_loss_coef=getattr(args, "router_aux_loss_coef", None),
+            mode=getattr(args, "router_bias_mode", None),
         )
     elif getattr(args, "router_aux_loss_coef", None) is not None:
         coef = float(args.router_aux_loss_coef)
@@ -882,7 +893,13 @@ def main(argv=None):
         raise ValueError("Model vocabulary and tokenizer length differ")
     if args.max_length > model.config.max_position_embeddings:
         raise ValueError("--max-length exceeds the model context")
-    sparse_tuning = args.tune in ("sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs")
+    sparse_tuning = args.tune in (
+        "sparse-expert-outputs",
+        "sparse-low-rank",
+        "shared-expert",
+        "shared-expert-outputs",
+        "routers-only",
+    )
     if low_rank_tuning and device.type == "cuda" and next(model.parameters()).dtype != torch.bfloat16:
         raise ValueError("Sparse low-rank CUDA training requires a BF16 source export")
     if model.config.use_engram and not sparse_tuning:
@@ -900,13 +917,15 @@ def main(argv=None):
             tuning_counts = configure_sparse_lowrank(model, args.low_rank_rank, args.low_rank_engram_val_proj)
         elif shared_expert_tuning:
             tuning_counts = configure_shared_expert(model, outputs_only=(args.tune == "shared-expert-outputs"))
+        elif routers_only_tuning:
+            tuning_counts = configure_routers_only(model)
         else:
             tuning_counts = configure_sparse_expert_outputs(model)
         # This transfer temporarily detaches the CPU lookup table so it never
         # allocates a GPU copy. Every routed expert participates in this mode.
         from orrery.train_lm import place_model_on_device
         place_model_on_device(model, device, "cpu" if model.model.engram is not None else "off")
-        if shared_expert_tuning and device.type == "cuda":
+        if (shared_expert_tuning or routers_only_tuning) and device.type == "cuda":
             promoted_dtypes = promote_trainable_to_fp32(model)
     else:
         model.to(device)
@@ -961,8 +980,10 @@ def main(argv=None):
     gradient_coverage = {}
     best_path, state_path = args.out / "best_weights.pt", args.out / "state.pt"
     best_reference = None
+    best_pi_integrals: dict[str, torch.Tensor] | None = None
     legacy_best = None
     resume_weights = None
+    resume_pi_integrals: dict[str, torch.Tensor] | None = None
     clock_reporting = args.max_train_seconds is not None
     if args.resume:
         saved = load_state_file(args.resume, map_location="cpu", mmap=True)
@@ -979,7 +1000,11 @@ def main(argv=None):
         previous_config.setdefault("legacy_chat_format", True)  # states written before the flag used the pre-v1 format
         previous_config.setdefault("use_aux_loss_free_router", False)
         previous_config.setdefault("router_bias_update_speed", None)
+        previous_config.setdefault("router_bias_mode", None)
         previous_config.setdefault("router_aux_loss_coef", None)
+        if isinstance(previous_config.get("model_config"), dict):
+            previous_config["model_config"] = dict(previous_config["model_config"])
+            previous_config["model_config"].setdefault("router_bias_mode", "sign")
         if args.allow_agent_markers:
             previous_config.setdefault("allow_agent_markers", False)
         if source_identity is not None and "base_model_weights" not in previous_config:
@@ -993,6 +1018,7 @@ def main(argv=None):
             load_sparse_parameter_state(model, saved["model"])
         else:
             model.load_state_dict(saved["model"], strict=True)
+            load_router_pi_integrals(model, saved.get("router_pi_integrals"))
         optimizer.load_state_dict(saved["optimizer"])
         step, epoch, cursor, best_loss = saved["step"], saved["epoch"], saved["cursor"], saved["best_loss"]
         best_step = saved.get("best_step")
@@ -1000,6 +1026,7 @@ def main(argv=None):
         current_code = saved.get("current_code_dev")
         current_validation_loss = saved.get("current_validation_loss")
         best_reference = saved.get("best_reference")
+        best_pi_integrals = saved.get("best_router_pi_integrals")
         if best_reference is not None:
             best_path = best_blob_path(args.out, best_reference)
         else:
@@ -1007,6 +1034,7 @@ def main(argv=None):
                 raise ValueError("Legacy resume needs best_weights.pt in --out")
             legacy_best = best_path
             resume_weights = saved["model"]
+            resume_pi_integrals = saved.get("router_pi_integrals")
         restore_rng_state(saved["rng"])
         gradient_coverage = dict(saved.get("sparse_gradient_steps") or {})
         del saved
@@ -1031,6 +1059,12 @@ def main(argv=None):
         if sparse_tuning:
             payload["model_state_kind"] = args.tune
             payload["sparse_gradient_steps"] = gradient_coverage
+        else:
+            pi_integrals = extract_router_pi_integrals(raw)
+            if pi_integrals:
+                payload["router_pi_integrals"] = pi_integrals
+            if best_pi_integrals:
+                payload["best_router_pi_integrals"] = best_pi_integrals
         if clock_reporting:
             payload["clock_controlled"] = True
         _atomic_torch_save(payload, state_path)
@@ -1042,7 +1076,7 @@ def main(argv=None):
     )
     validated_step = None
     def validation_record():
-        nonlocal best_loss, best_step, best_code, current_code, current_validation_loss, best_path, best_reference, validated_step
+        nonlocal best_loss, best_step, best_code, current_code, current_validation_loss, best_path, best_reference, best_pi_integrals, validated_step
         value = evaluate(model, val, eval_batch_size, tokenizer, device, args.causal_right_padding)
         current_validation_loss = value
         current_code = evaluate_code_dev(model, tokenizer, device, code_tasks) if code_tasks else None
@@ -1054,6 +1088,8 @@ def main(argv=None):
             best_step = step
             best_code = current_code
             best_weights = sparse_parameter_state(model) if sparse_tuning else extract_clean_model_state_dict(model)
+            if not sparse_tuning:
+                best_pi_integrals = extract_router_pi_integrals(model) or None
             best_reference = write_best_blob(best_weights, args.out, step)
             best_path = best_blob_path(args.out, best_reference)
         validated_step = step
@@ -1079,8 +1115,9 @@ def main(argv=None):
                 load_sparse_parameter_state(model, resume_weights)
             else:
                 model.load_state_dict(resume_weights, strict=True)
+                load_router_pi_integrals(model, resume_pi_integrals)
             restore_rng_state(rng)
-        del legacy_weights, resume_weights
+        del legacy_weights, resume_weights, resume_pi_integrals
         save_state()
     initial = validation_record() if step == 0 else None
     log = args.out / "metrics.jsonl"
@@ -1204,6 +1241,7 @@ def main(argv=None):
         load_sparse_parameter_state(raw, load_state_file(best_path, mmap=True))
     else:
         raw.load_state_dict(load_state_file(best_path, mmap=True), strict=True)
+        load_router_pi_integrals(raw, best_pi_integrals)
     if low_rank_tuning:
         export_sparse_lowrank(raw,tokenizer,export_root / "best",metadata,role="best")
     else:
