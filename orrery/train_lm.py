@@ -1241,16 +1241,10 @@ def place_model_on_device(
 
 
 def unwrap_compiled_blocks(model: OrreryForCausalLM) -> OrreryForCausalLM:
-    """Unwrap both top-level and per-block `torch.compile` wrappers for clean portable HF export."""
-    raw = unwrap_model(model)
-    inner = getattr(raw, "model", None)
-    if inner is not None:
-        for grp_name in ("prelude", "trunk", "coda"):
-            grp = getattr(inner, grp_name, None)
-            if grp is not None:
-                for i in range(len(grp)):
-                    grp[i] = unwrap_model(grp[i])
-    return raw
+    """Unwrap top-level, per-block, and nested routed-expert `torch.compile` wrappers for clean portable HF export."""
+    from orrery.modeling_orrery import unwrap_compiled_model
+
+    return unwrap_compiled_model(model)
 
 
 DEFAULT_VOCAB_SIZE = 32768
@@ -4899,15 +4893,38 @@ def _ddp_state_warning(ddp_active: bool, saving_enabled: bool) -> str | None:
     )
 
 
+def _compile_routed_experts(model: OrreryForCausalLM) -> int:
+    """Compile active multi-expert routed ``SwiGLUFFN`` submodules in-place with ``dynamic=True``; returns count."""
+    routed_expert_count = 0
+    inner = unwrap_model(model).model
+    for grp in (inner.prelude, inner.trunk, inner.coda):
+        for i in range(len(grp)):
+            blk = unwrap_model(grp[i])
+            ffn = getattr(blk, "ffn", None)
+            if (
+                ffn is not None
+                and int(getattr(ffn, "num_experts", 1) or 1) > 1
+                and getattr(ffn, "_active_branch_expert", None) is None
+                and getattr(ffn, "experts", None) is not None
+            ):
+                for j in range(len(ffn.experts)):
+                    if not hasattr(ffn.experts[j], "_orig_mod"):
+                        ffn.experts[j] = torch.compile(ffn.experts[j], dynamic=True)
+                    routed_expert_count += 1
+    return routed_expert_count
+
+
 def _compile_blocks(model: OrreryForCausalLM) -> int:
     """``torch.compile(dynamic=False)`` every transformer block of ``model`` in place; returns how many."""
+    routed_expert_count = _compile_routed_experts(model)
     count = 0
     for grp in (model.model.prelude, model.model.trunk, model.model.coda):
         for i in range(len(grp)):
             grp[i] = torch.compile(grp[i], dynamic=False)
             count += 1
-    # Every block call carries its own slot_idx guard: without this the default limit of 8 leaves the rest eager.
-    raise_dynamo_recompile_limit(_block_call_count(model))
+    # Every block call carries its own slot_idx guard (and multi-expert routed SwiGLUFFN instances each carry a self
+    # guard + optional 1-vs-N dynamic guard): without this the default limit of 8 leaves later blocks/experts eager.
+    raise_dynamo_recompile_limit(max(_block_call_count(model), 2 * routed_expert_count))
     return count
 
 
@@ -6172,7 +6189,8 @@ def _main_body(
                 "--compile-mode model cannot compile a CPU-offloaded Engram table (graph breaks); use "
                 "--compile-mode blocks or --engram-mode gpu/off"
             )
-        raise_dynamo_recompile_limit(_block_call_count(model))
+        routed_expert_count = _compile_routed_experts(unwrap_model(model))
+        raise_dynamo_recompile_limit(max(_block_call_count(model), 2 * routed_expert_count))
         train_model = torch.compile(train_model, dynamic=False)
         print("torch.compile enabled on the whole model (dynamic=False)", flush=True)
 
