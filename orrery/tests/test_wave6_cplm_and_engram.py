@@ -14,6 +14,7 @@ os.environ["ROCR_VISIBLE_DEVICES"] = ""
 import copy
 import importlib.util
 import json
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -23,6 +24,8 @@ import pytest
 from safetensors import safe_open
 from safetensors.torch import load_file
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 from orrery.average_checkpoints import make_weights
 from orrery.configuration_orrery import OrreryConfig
@@ -34,7 +37,7 @@ from orrery.export_gguf import (
     validate_gguf_exportable,
 )
 from orrery.low_precision import is_fast_engine_eligible
-from orrery.modeling_orrery import OrreryCache, OrreryForCausalLM
+from orrery.modeling_orrery import CPLMPointerHead, OrreryCache, OrreryForCausalLM, _fast_chunk_top2
 from orrery.muon import HybridMuonAdamW
 from orrery.posttrain_code import build_parser as build_posttrain_code_parser
 from orrery.posttrain_preferences import (
@@ -802,3 +805,443 @@ def test_wsm_cosine_weights_and_neural_cathedral_cplm_trace_and_residual_flow(tm
     assert "cplm_copy_gate" in info_cplm["residual_flow"]
     assert info_cplm["residual_flow"]["cplm_copy_gate"] == pytest.approx(float(tr_cplm.cplm_copy_gate[4]), abs=1e-5)
     eng.unload()
+
+
+@pytest.mark.parametrize(
+    "softcap,use_pmi,use_uncert_gate,vocab_size,vocab_chunk",
+    [
+        (0.0, False, False, 300, 64),
+        (30.0, True, False, 512, 256),
+        (0.0, False, True, 512, 256),
+        (30.0, True, True, 512, 256),
+        (30.0, True, True, 300, 64),
+    ],
+)
+def test_wave8_l2_vocab_chunked_forward_nll_and_phi_exact_parity_and_gradients(
+    softcap: float,
+    use_pmi: bool,
+    use_uncert_gate: bool,
+    vocab_size: int,
+    vocab_chunk: int,
+) -> None:
+    """Verify <1e-5 parity between L2-chunked non-materializing forward_nll and full materializing reference."""
+    torch.manual_seed(8008)
+    cfg = _tiny_moe_cfg(
+        vocab_size=vocab_size,
+        logit_softcap=softcap,
+        use_cplm_head=True,
+        cplm_dim=32,
+        cplm_use_induction=True,
+        cplm_use_pmi_prior=use_pmi,
+        cplm_use_uncertainty_gate=use_uncert_gate,
+        cplm_query_tile_size=8,
+    )
+    model = OrreryForCausalLM(cfg).float()
+    assert model.cplm_head is not None
+    head = model.cplm_head
+    head.vocab_chunk_size = vocab_chunk
+    if use_pmi:
+        head.set_unigram_log_prior(torch.linspace(-1.2, 0.9, vocab_size))
+    if use_uncert_gate and head.router_gate_fc2 is not None:
+        with torch.no_grad():
+            head.router_gate_fc2.weight.normal_(0.0, 0.12)
+
+    # Multi-doc sequence with `<|file_sep|>` (15), exact 1/2/3-gram repeats, left padding, and masked prompt tile
+    xb = torch.tensor(
+        [
+            [0, 0, 15, 21, 22, 23, 21, 22, 23, 15, 44, 45, 46, 44, 45, 46, 47],
+            [15, 71, 72, 73, 71, 72, 73, 74, 15, 90, 91, 92, 90, 91, 92, 93, 2],
+        ],
+        dtype=torch.long,
+    )
+    attn_mask = torch.ones_like(xb)
+    attn_mask[0, :2] = 0
+    shift_labels = xb[:, 1:].contiguous()
+    # Mask first 6 target positions (-100) so token-tile 0 is completely masked when chunk_size=4
+    masked_labels = shift_labels.clone()
+    masked_labels[:, :6] = -100
+
+    h_base = torch.randn(2, xb.shape[1], cfg.hidden_size, dtype=torch.float32) * 0.8
+    h_fast = h_base.clone().requires_grad_(True)
+    h_ref = h_base.clone().requires_grad_(True)
+
+    ref_model = copy.deepcopy(model)
+    assert ref_model.cplm_head is not None
+    ref_head = ref_model.cplm_head
+
+    # 1. Non-materializing L2-vocab-chunked forward_nll (`chunk_size=4` exercises skipped -100 prompt tiles!)
+    nll_fast, z_fast, gate_fast = head.forward_nll(
+        h_fast,
+        xb,
+        masked_labels,
+        model.lm_head.weight,
+        attention_mask=attn_mask,
+        bos_token_id=15,
+        softcap=softcap,
+        chunk_size=4,
+        use_chunked=True,
+        compute_z_loss=True,
+    )
+    assert z_fast is not None
+
+    # 2. Full-vocab materializing reference (`forward_log_probs` gather + materialized z-loss & phi)
+    lp_all_ref, gate_all_ref = ref_head.forward_log_probs(
+        h_ref,
+        xb,
+        ref_model.lm_head.weight,
+        attention_mask=attn_mask,
+        bos_token_id=15,
+        softcap=softcap,
+    )
+    lp_shift_ref = lp_all_ref[:, :-1, :]
+    safe_tgt = masked_labels.clamp(min=0)
+    nll_ref_raw = -lp_shift_ref.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1)
+    valid_mask = masked_labels != -100
+    nll_ref = torch.where(valid_mask, nll_ref_raw, torch.zeros_like(nll_ref_raw))
+
+    w_eff_ref = (
+        ref_model.lm_head.weight - ref_model.lm_head.weight.mean(dim=0, keepdim=True)
+        if use_pmi
+        else ref_model.lm_head.weight
+    )
+    lg_full_ref = torch.matmul(h_ref[:, :-1, :], w_eff_ref.t())
+    if softcap > 0.0:
+        lg_full_ref = softcap * torch.tanh(lg_full_ref / softcap)
+    if use_pmi:
+        lg_full_ref = (
+            lg_full_ref
+            + ref_head.prior_scale * ref_head.unigram_log_prior
+            + ref_head.lm_delta_bias
+        )
+    lse_full_ref = torch.logsumexp(lg_full_ref, dim=-1)
+    z_ref = (lse_full_ref.square() * valid_mask.float()).sum() / valid_mask.sum().clamp(min=1)
+
+    max_nll_diff = float((nll_fast - nll_ref).abs().max().item())
+    max_z_diff = float((z_fast - z_ref).abs().item())
+    max_gate_diff = float((gate_fast - gate_all_ref[:, :-1]).abs().max().item())
+    assert max_nll_diff < 1e-5, f"L2-chunked forward_nll diverged from full gather: {max_nll_diff}"
+    assert max_z_diff < 1e-5, f"L2-chunked z_loss diverged from full reference: {max_z_diff}"
+    assert max_gate_diff < 1e-5, f"L2-chunked copy_gate diverged from full reference: {max_gate_diff}"
+
+    # 3. Explicit `phi` uncertainty-feature parity across normal logits, +/-200 spikes, ties, and -inf entries
+    if use_uncert_gate:
+        _, _, phi_lm_fast = head._chunked_lse_and_target_logp(
+            h_fast[:, :-1, :].detach(),
+            model.lm_head.weight.detach(),
+            masked_labels,
+            chunk_size=5,
+            softcap=softcap,
+        )
+        assert phi_lm_fast is not None
+        ln_v = math.log(max(2, vocab_size))
+        lp_m = lg_full_ref.detach() - lse_full_ref.detach().unsqueeze(-1)
+        p_m = torch.exp(lp_m)
+        ent_m = torch.where(p_m > 0.0, -p_m * lp_m, torch.zeros_like(p_m)).sum(dim=-1) / ln_v - 0.50
+        t2_m = torch.topk(lg_full_ref.detach(), k=2, dim=-1).values
+        u1_m = -(t2_m[..., 0] - lse_full_ref.detach()) / ln_v - 0.40
+        amb_m = 0.50 - torch.tanh((t2_m[..., 0] - t2_m[..., 1]).clamp_min(0.0) * 0.35)
+        phi_lm_ref = torch.stack([ent_m, u1_m, amb_m], dim=-1)
+        phi_diff = float((phi_lm_fast - phi_lm_ref).abs().max().item())
+        assert phi_diff < 1e-5, f"L2-chunked phi uncertainty features diverged: {phi_diff}"
+
+        extreme_lg = torch.randn(6, vocab_size, dtype=torch.float32) * 40.0
+        extreme_lg[0, 3] = 200.0
+        extreme_lg[1, :] = -200.0
+        extreme_lg[1, 7] = 200.0
+        extreme_lg[2, : vocab_size // 2] = float("-inf")
+        extreme_lg[3, :] = 17.5  # exact global tie across sub-blocks
+        extreme_lg[4, 10] = 88.0
+        extreme_lg[4, 11] = 88.0  # exact intra-block tie
+        extreme_lg[5, :-1] = float("-inf")
+        ext_lse_ref = torch.logsumexp(extreme_lg, dim=-1)
+        ext_lp = extreme_lg - ext_lse_ref.unsqueeze(-1)
+        ext_p = torch.exp(ext_lp)
+        ext_ent = torch.where(ext_p > 0.0, -ext_p * ext_lp, torch.zeros_like(ext_p)).sum(dim=-1) / ln_v - 0.50
+        ext_t2 = torch.topk(extreme_lg, k=2, dim=-1).values
+        ext_ref = torch.stack(
+            [
+                ext_ent,
+                -(ext_t2[:, 0] - ext_lse_ref) / ln_v - 0.40,
+                0.50 - torch.tanh((ext_t2[:, 0] - ext_t2[:, 1]).clamp_min(0.0) * 0.35),
+            ],
+            dim=-1,
+        )
+        ext_lse_fast, ext_fast = head._vocab_chunked_logits_stats(extreme_lg)
+        assert torch.isfinite(ext_fast).all()
+        assert float((ext_lse_fast - ext_lse_ref).abs().max().item()) < 1e-5
+        assert float((ext_fast - ext_ref).abs().max().item()) < 1e-5
+
+    # 4. Exact backward gradient parity on h, lm_head.weight, prior_scale, lm_delta_bias, and router_gate_*
+    loss_fast = nll_fast.sum() / valid_mask.sum() + 1e-3 * z_fast
+    loss_ref = nll_ref.sum() / valid_mask.sum() + 1e-3 * z_ref
+    loss_fast.backward()
+    loss_ref.backward()
+
+    assert h_fast.grad is not None and h_ref.grad is not None
+    assert float((h_fast.grad - h_ref.grad).abs().max().item()) < 1e-5
+    assert model.lm_head.weight.grad is not None and ref_model.lm_head.weight.grad is not None
+    assert float((model.lm_head.weight.grad - ref_model.lm_head.weight.grad).abs().max().item()) < 1e-5
+    for pname, p_fast in head.named_parameters():
+        p_ref = dict(ref_head.named_parameters())[pname]
+        if p_ref.grad is not None:
+            assert p_fast.grad is not None, f"Missing grad on {pname}"
+            g_err = float((p_fast.grad - p_ref.grad).abs().max().item())
+            assert g_err < 1e-5, f"Grad mismatch on {pname}: {g_err}"
+
+    # 5. CPU BF16 autocast + OrreryCache incremental decode parity under softcap + PMI + uncertainty_gate
+    model.eval()
+    with torch.no_grad():
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            ac_nll_only = model(input_ids=xb, labels=xb, return_logits=False, packed_doc_mask=True)
+            ac_with_lg = model(input_ids=xb, labels=xb, return_logits=True, packed_doc_mask=True)
+        assert ac_nll_only.ce_loss is not None and ac_with_lg.ce_loss is not None
+        assert float((ac_nll_only.ce_loss - ac_with_lg.ce_loss).abs().item()) < 1e-5
+
+        # Pure-BF16 non-autocast parity (< 1e-6) between non-materializing forward_nll and base_lm_logits
+        bf16_m = copy.deepcopy(model).bfloat16().eval()
+        bf16_nll_only = bf16_m(input_ids=xb, labels=xb, return_logits=False, packed_doc_mask=True)
+        bf16_with_lg = bf16_m(input_ids=xb, labels=xb, return_logits=True, packed_doc_mask=True)
+        assert bf16_nll_only.ce_loss is not None and bf16_with_lg.ce_loss is not None
+        assert float((bf16_nll_only.ce_loss - bf16_with_lg.ce_loss).abs().item()) < 1e-6
+
+        seq_dec = torch.tensor([[15, 25, 26, 27, 25, 26, 15, 60, 61, 60, 61]], dtype=torch.long)
+        full_dec = model(input_ids=seq_dec, use_cache=False).logits
+        cache_dec = OrreryCache()
+        pieces = [model(input_ids=seq_dec[:, :4], past_key_values=cache_dec, use_cache=True).logits]
+        for ti in range(4, seq_dec.shape[1]):
+            pieces.append(model(input_ids=seq_dec[:, ti : ti + 1], past_key_values=cache_dec, use_cache=True).logits)
+        cat_dec = torch.cat(pieces, dim=1)
+        assert float((full_dec - cat_dec).abs().max().item()) < 1e-4
+
+
+def test_wave8_non_materializing_forward_nll_zero_btv_allocation_bound() -> None:
+    """Prove via ATen dispatch interception that forward_nll+backward allocates ZERO [B, T, 32768] tensors."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _MaxAllocTracker(TorchDispatchMode):
+        def __init__(self, vocab_dim: int) -> None:
+            super().__init__()
+            self.vocab_dim = vocab_dim
+            self.max_temp_bytes = 0
+            self.btv_allocs: list[tuple[int, ...]] = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+            out = func(*args, **(kwargs or {}))
+            tensors = out if isinstance(out, (tuple, list)) else (out,)
+            for t in tensors:
+                if isinstance(t, torch.Tensor):
+                    shp = tuple(int(s) for s in t.shape)
+                    # Exclude `[V, D]` weight casts (`ndim == 2 and shp[0] == V and shp[1] <= 256`);
+                    # catch ANY token-by-vocab `[N, V]` or `[B, T, V]` tensor (`shp[-1] == V and numel > V * 8`).
+                    if len(shp) >= 2 and shp[-1] == self.vocab_dim and t.numel() > self.vocab_dim * 8:
+                        self.btv_allocs.append(shp)
+                    if len(shp) >= 2 and shp[0] != self.vocab_dim:
+                        self.max_temp_bytes = max(self.max_temp_bytes, int(t.numel() * t.element_size()))
+            return out
+
+    torch.manual_seed(20261225)
+    vocab_size = 32768
+    bsz, seq_len, dim = 4, 129, 64
+    cfg = _tiny_moe_cfg(
+        vocab_size=vocab_size,
+        hidden_size=dim,
+        intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        head_dim=16,
+        logit_softcap=30.0,
+        use_cplm_head=True,
+        cplm_dim=32,
+        cplm_use_induction=True,
+        cplm_use_pmi_prior=True,
+        cplm_use_uncertainty_gate=True,
+    )
+    head = CPLMPointerHead(cfg).float()
+    head.set_unigram_log_prior(torch.linspace(-0.5, 0.5, vocab_size))
+    lm_w = nn.Parameter(torch.randn(vocab_size, dim, dtype=torch.float32) * 0.02)
+    xb = torch.randint(0, vocab_size, (bsz, seq_len), dtype=torch.long)
+    xb[:, 0] = 15
+    xb[:, 64] = 15
+    shift_y = xb[:, 1:].contiguous()
+    h = (torch.randn(bsz, seq_len, dim, dtype=torch.float32) * 0.5).requires_grad_(True)
+
+    full_btv_bytes = bsz * (seq_len - 1) * vocab_size * 4  # 64 MiB for single [4, 128, 32768] FP32 tensor
+    with _MaxAllocTracker(vocab_dim=vocab_size) as tracker:
+        tok_nll, _, _ = head.forward_nll(
+            h,
+            xb,
+            shift_y,
+            lm_w,
+            bos_token_id=15,
+            softcap=30.0,
+            chunk_size=256,
+            use_chunked=True,
+        )
+        tok_nll.mean().backward()
+
+    assert tracker.btv_allocs == [], f"forward_nll materialized full-vocab tensor(s): {tracker.btv_allocs}"
+    # Scratch buffers are capped at `[min(N, 512), 4096]` FP32 = 8 MiB (<< 64 MiB full [B, T, V])
+    assert tracker.max_temp_bytes <= 8 * 1024 * 1024, (
+        f"Temporary tensor exceeded 8 MiB L2-chunk cap: {tracker.max_temp_bytes} bytes (full BTV={full_btv_bytes})"
+    )
+
+
+def test_wave8_vc1_tail_chunk_4097_and_chunk1_exact_materialized_oracle_parity() -> None:
+    """Regression test for vc==1 tail chunks (e.g. vocab_size=4097, vocab_chunk=4096) against materialized topk(k=2)."""
+    # 1. Direct view-aliasing & c2==-inf unit check on vc==1 and vc==0
+    x1 = torch.tensor([[12.0], [-3.5]], dtype=torch.float32)
+    c1, c2 = _fast_chunk_top2(x1)
+    x1.sub_(c1.unsqueeze(-1))
+    assert torch.equal(c1, torch.tensor([12.0, -3.5], dtype=torch.float32)), f"vc==1 c1 aliased x1: {c1}"
+    assert torch.equal(c2, torch.tensor([float("-inf"), float("-inf")], dtype=torch.float32)), f"vc==1 c2 != -inf: {c2}"
+    x0 = torch.empty((2, 0), dtype=torch.float32)
+    z1, z2 = _fast_chunk_top2(x0)
+    assert z1.shape == (2,) and z2.shape == (2,) and torch.all(z1 == float("-inf")) and torch.all(z2 == float("-inf"))
+
+    # 2. End-to-end vocab_size=4097 (vocab_chunk_size=4096 -> 1-element tail chunk at index 4096)
+    #    PLUS pathological vocab_chunk_size=1 on vocab_size=17 (every column is a vc==1 chunk),
+    #    checked against an explicit materialized F.linear + softcap*tanh + logsumexp + torch.topk(k=2) oracle.
+    for vocab_size, vocab_chunk, tail_mode in (
+        (4097, 4096, "argmax"),
+        (4097, 4096, "runner_up"),
+        (17, 1, "all_vc1"),
+    ):
+        torch.manual_seed(12345)
+        cfg = _tiny_moe_cfg(
+            vocab_size=vocab_size,
+            logit_softcap=30.0,
+            use_cplm_head=True,
+            cplm_dim=32,
+            cplm_use_induction=True,
+            cplm_use_pmi_prior=True,
+            cplm_use_uncertainty_gate=True,
+            cplm_query_tile_size=8,
+        )
+        m = OrreryForCausalLM(cfg).float()
+        assert m.cplm_head is not None
+        head = m.cplm_head
+        head.vocab_chunk_size = vocab_chunk
+        head.set_unigram_log_prior(torch.linspace(-0.8, 0.8, vocab_size))
+        with torch.no_grad():
+            assert head.router_gate_fc2 is not None
+            head.router_gate_fc2.weight.normal_(0.0, 0.2)
+            if tail_mode == "argmax":
+                # Tail element 4096 is global argmax across all rows
+                head.lm_delta_bias[vocab_size - 1] = 25.0
+            elif tail_mode == "runner_up":
+                # Element 10 is global argmax (+30), tail element 4096 is global runner-up (+22)
+                head.lm_delta_bias[10] = 30.0
+                head.lm_delta_bias[vocab_size - 1] = 22.0
+            else:
+                head.lm_delta_bias.normal_(0.0, 3.0)
+
+        ids = torch.randint(3, vocab_size, (2, 12), dtype=torch.long)
+        ids[0, 0] = 15
+        ids[1, 0] = 15
+        ids[0, 5] = vocab_size - 1  # include tail token in input & target!
+        ids[1, 9] = vocab_size - 1
+        tgt = ids[:, 1:].contiguous()
+
+        with torch.no_grad():
+            h_trunk = m.model(input_ids=ids, use_cache=False, packed_doc_mask=True).last_hidden_state.detach()
+
+        h_fast = h_trunk.clone().requires_grad_(True)
+        lse_fast, lp_fast, phi_fast = head._chunked_lse_and_target_logp(
+            h_fast[:, :-1, :], m.lm_head.weight, tgt, chunk_size=5, softcap=30.0
+        )
+        assert phi_fast is not None
+
+        # Explicit materialized full-vocab oracle (never calls _fast_chunk_top2 or _vocab_chunked_logits_stats)
+        h_ref = h_trunk.clone().requires_grad_(True)
+        w_ref = m.lm_head.weight.detach().clone().requires_grad_(True)
+        ps_ref = head.prior_scale.detach().clone().requires_grad_(True)
+        db_ref = head.lm_delta_bias.detach().clone().requires_grad_(True)
+
+        w_eff = w_ref - w_ref.mean(dim=0, keepdim=True)
+        full_lg = F.linear(h_ref[:, :-1, :], w_eff)
+        full_lg = 30.0 * torch.tanh(full_lg / 30.0) + ps_ref * head.unigram_log_prior + db_ref
+        lse_oracle = torch.logsumexp(full_lg, dim=-1)
+        lp_oracle = full_lg.gather(-1, tgt.unsqueeze(-1)).squeeze(-1) - lse_oracle
+
+        with torch.no_grad():
+            ln_v = math.log(max(2, vocab_size))
+            lp_d = full_lg.detach() - lse_oracle.detach().unsqueeze(-1)
+            p_d = torch.exp(lp_d)
+            ent_d = torch.where(p_d > 0.0, -p_d * lp_d, torch.zeros_like(p_d)).sum(dim=-1) / ln_v - 0.50
+            t2_d = torch.topk(full_lg.detach(), k=2, dim=-1).values
+            u1_d = -(t2_d[..., 0] - lse_oracle.detach()) / ln_v - 0.40
+            amb_d = 0.50 - torch.tanh((t2_d[..., 0] - t2_d[..., 1]).clamp_min(0.0) * 0.35)
+            phi_oracle = torch.stack([ent_d, u1_d, amb_d], dim=-1)
+
+        assert float((lse_fast - lse_oracle).abs().max().item()) < 1e-5, f"{tail_mode} lse diverged"
+        assert float((lp_fast - lp_oracle).abs().max().item()) < 1e-5, f"{tail_mode} lp_target diverged"
+        for col in range(3):
+            col_err = float((phi_fast[..., col] - phi_oracle[..., col]).abs().max().item())
+            assert col_err < 1e-5, f"{tail_mode} phi col {col} diverged: {col_err}"
+
+        # Also verify _vocab_chunked_logits_stats / forward_log_probs and forward_nll match the materialized oracle
+        with torch.no_grad():
+            lse_vcs, phi_vcs = head._vocab_chunked_logits_stats(full_lg.detach())
+            assert float((lse_vcs - lse_oracle.detach()).abs().max().item()) < 1e-5
+            assert float((phi_vcs - phi_oracle).abs().max().item()) < 1e-5
+
+        m.zero_grad(set_to_none=True)
+        h_nll_fast = h_trunk.clone().requires_grad_(True)
+        nll_fast, _, gate_fast = head.forward_nll(
+            h_nll_fast, ids, tgt, m.lm_head.weight, bos_token_id=15, softcap=30.0, chunk_size=5
+        )
+        (nll_fast.mean()).backward()
+
+        # Build independent oracle NLL using lse_oracle, lp_oracle, and phi_oracle
+        state_orc = head._prepare_pointer_state(h_ref, ids, bos_token_id=15)
+        t_attn_orc = head._tile_pointer_attention(
+            state_orc,
+            torch.arange(0, tgt.shape[1], device=ids.device, dtype=torch.long),
+            slice(0, tgt.shape[1]),
+        )
+        lw_lm0, lw_sym, lw_ind = head._tile_mixture_gate_logs(
+            h_ref[:, :-1, :], lse_oracle, phi_oracle, t_attn_orc["ptr_gate_feats"]
+        )
+        inp_k = t_attn_orc["inp_k"]
+        match_sym = (inp_k.unsqueeze(1) == tgt.unsqueeze(2)) & t_attn_orc["valid_sym"]
+        has_sym = match_sym.any(dim=-1)
+        mla_sym = t_attn_orc["la_sym"].masked_fill(~match_sym, float("-inf"))
+        sym_term = torch.where(
+            has_sym,
+            lw_sym + torch.logsumexp(torch.where(has_sym.unsqueeze(-1), mla_sym, torch.zeros_like(mla_sym)), dim=-1),
+            torch.full_like(t_attn_orc["ls_sym"], float("-inf")),
+        )
+        nxt_k = t_attn_orc["nxt_k"]
+        match_ind = (nxt_k.unsqueeze(1) == tgt.unsqueeze(2)) & t_attn_orc["valid_ind"]
+        has_ind = match_ind.any(dim=-1)
+        mla_ind = t_attn_orc["la_ind"].masked_fill(~match_ind, float("-inf"))
+        ind_term = torch.where(
+            has_ind,
+            lw_ind + torch.logsumexp(torch.where(has_ind.unsqueeze(-1), mla_ind, torch.zeros_like(mla_ind)), dim=-1),
+            torch.full_like(t_attn_orc["ls_ind"], float("-inf")),
+        )
+        log_w_gen = torch.logsumexp(
+            torch.stack([lw_lm0, lw_sym + t_attn_orc["ls_sym"], lw_ind + t_attn_orc["ls_ind"]], dim=-1), dim=-1
+        )
+        gen_term = log_w_gen + lp_oracle
+        lp_mix_orc = torch.where(has_sym, torch.logaddexp(gen_term, sym_term), gen_term)
+        lp_mix_orc = torch.where(has_ind, torch.logaddexp(lp_mix_orc, ind_term), lp_mix_orc)
+        nll_oracle = -lp_mix_orc
+        (nll_oracle.mean()).backward()
+
+        assert float((nll_fast - nll_oracle).abs().max().item()) < 1e-5, f"{tail_mode} forward_nll diverged vs oracle"
+        with torch.no_grad():
+            lp_full_probs, gate_full = head.forward_log_probs(
+                h_trunk, ids, m.lm_head.weight, bos_token_id=15, softcap=30.0
+            )
+            nll_from_probs = -lp_full_probs[:, :-1, :].gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+            assert float((nll_from_probs - nll_oracle).abs().max().item()) < 1e-5
+            assert float((gate_fast - gate_full[:, :-1]).abs().max().item()) < 1e-5
+
+        assert h_nll_fast.grad is not None and h_ref.grad is not None
+        assert float((h_nll_fast.grad - h_ref.grad).abs().max().item()) < 1e-5
+        assert m.lm_head.weight.grad is not None and w_ref.grad is not None
+        assert float((m.lm_head.weight.grad - w_ref.grad).abs().max().item()) < 1e-5
+        assert head.prior_scale.grad is not None and ps_ref.grad is not None
+        assert float((head.prior_scale.grad - ps_ref.grad).abs().item()) < 1e-5
+        assert head.lm_delta_bias.grad is not None and db_ref.grad is not None
+        assert float((head.lm_delta_bias.grad - db_ref.grad).abs().max().item()) < 1e-5

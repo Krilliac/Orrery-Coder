@@ -5254,6 +5254,407 @@ def _chunked_lm_loss(
     return (total[0], total[1]) if z_loss else total
 
 
+def _fast_chunk_top2(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized 128-wide sub-block `amax` top-2 over the last dim (~3x faster than scalar `torch.topk(k=2)` on CPU)."""
+    vc = int(x.shape[-1])
+    if vc < 2:
+        neg_inf = torch.full(x.shape[:-1], float("-inf"), device=x.device, dtype=x.dtype)
+        if vc == 1:
+            return x[..., 0].clone(), neg_inf
+        return neg_inf, neg_inf.clone()
+    orig_shape = x.shape[:-1]
+    x2 = x.reshape(-1, vc)
+    nt = int(x2.shape[0])
+    if nt == 0 or vc < 256 or (vc & 127) != 0:
+        t2 = torch.topk(x2, k=2, dim=-1).values
+        return t2[:, 0].reshape(orig_shape), t2[:, 1].reshape(orig_shape)
+    n_blk = vc >> 7
+    xv = x2.reshape(nt, n_blk, 128)
+    bmax = xv.amax(dim=-1)
+    top1, wblk = bmax.max(dim=-1)
+    ar = torch.arange(nt, device=x.device)
+    bmax[ar, wblk] = float("-inf")
+    other_max = bmax.amax(dim=-1)
+    wsub = xv[ar, wblk, :].clone()
+    inner_idx = wsub.argmax(dim=-1)
+    wsub[ar, inner_idx] = float("-inf")
+    inner_second = wsub.amax(dim=-1)
+    top2 = torch.maximum(other_max, inner_second)
+    return top1.reshape(orig_shape), top2.reshape(orig_shape)
+
+
+def _resolve_cplm_gemm_dtype(h: torch.Tensor, w: torch.Tensor) -> torch.dtype:
+    dev_type = h.device.type
+    if torch.is_autocast_enabled(dev_type):
+        return torch.get_autocast_dtype(dev_type)
+    return w.dtype
+
+
+class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
+    """Non-materializing L2-vocab-chunked `[lse_v, log_p_target, lm_uncert_feats]` autograd kernel.
+
+    Streams `[tok_chunk, vocab_chunk]` tiles (`[512, 4096]` = 8 MiB FP32 scratch, fitting L2/L3 cache)
+    without ever allocating a `[B, T, V]` logits, softmax, entropy, or tanh-saved activation tensor.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        flat_h: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        flat_y: torch.Tensor,
+        use_pmi: bool,
+        unigram_log_prior: torch.Tensor | None,
+        prior_scale: torch.Tensor | None,
+        lm_delta_bias: torch.Tensor | None,
+        softcap: float,
+        need_uncert: bool,
+        vocab_chunk: int,
+        tok_chunk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        dev = flat_h.device
+        dev_type = dev.type
+        n_tok, _ = flat_h.shape
+        vocab_size = int(lm_head_weight.shape[0])
+
+        if n_tok == 0:
+            ctx.save_for_backward(
+                flat_h,
+                lm_head_weight,
+                flat_y,
+                torch.empty((0,), device=dev, dtype=torch.float32),
+                unigram_log_prior if use_pmi and unigram_log_prior is not None else torch.empty(0, device=dev),
+                prior_scale if use_pmi and prior_scale is not None else torch.empty(0, device=dev),
+                lm_delta_bias if use_pmi and lm_delta_bias is not None else torch.empty(0, device=dev),
+            )
+            ctx.use_pmi = use_pmi
+            ctx.softcap = float(softcap)
+            ctx.vocab_chunk = int(vocab_chunk)
+            ctx.tok_chunk = int(tok_chunk)
+            ctx.gemm_dtype = _resolve_cplm_gemm_dtype(flat_h, lm_head_weight)
+            empty_1d = torch.empty((0,), device=dev, dtype=torch.float32)
+            empty_unc = torch.empty((0, 3), device=dev, dtype=torch.float32) if need_uncert else None
+            return empty_1d, empty_1d, empty_unc
+
+        gemm_dtype = _resolve_cplm_gemm_dtype(flat_h, lm_head_weight)
+        sc = float(softcap)
+        do_sc = sc > 0.0
+        inv_sc = (1.0 / sc) if do_sc else 0.0
+        v_step = max(1, min(vocab_size, int(vocab_chunk)))
+        t_step = max(1, min(n_tok, int(tok_chunk)))
+
+        if use_pmi:
+            assert unigram_log_prior is not None and prior_scale is not None and lm_delta_bias is not None
+            pmi_bias = (
+                prior_scale.float() * unigram_log_prior.to(device=dev, dtype=torch.float32) + lm_delta_bias.float()
+            )
+            if gemm_dtype != torch.float32:
+                w_mean = lm_head_weight.mean(dim=0, keepdim=True)
+                w_cast = torch.empty(lm_head_weight.shape, device=dev, dtype=gemm_dtype)
+                for v0 in range(0, vocab_size, v_step):
+                    v1 = min(vocab_size, v0 + v_step)
+                    w_cast[v0:v1] = (lm_head_weight[v0:v1] - w_mean).to(gemm_dtype)
+                w_mean_f32 = None
+            else:
+                w_cast = lm_head_weight if lm_head_weight.dtype == gemm_dtype else lm_head_weight.to(gemm_dtype)
+                w_mean_f32 = lm_head_weight.float().mean(dim=0, keepdim=True)
+        else:
+            w_cast = lm_head_weight if lm_head_weight.dtype == gemm_dtype else lm_head_weight.to(gemm_dtype)
+            w_mean_f32 = None
+            pmi_bias = None
+
+        lse_out = torch.empty((n_tok,), device=dev, dtype=torch.float32)
+        z_tgt_out = torch.zeros((n_tok,), device=dev, dtype=torch.float32)
+        uncert_out = torch.empty((n_tok, 3), device=dev, dtype=torch.float32) if need_uncert else None
+
+        z_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32)
+        e_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32)
+        ln_v = math.log(max(2, vocab_size))
+
+        with torch.amp.autocast(dev_type, enabled=False):
+            for n0 in range(0, n_tok, t_step):
+                n1 = min(n_tok, n0 + t_step)
+                nt = n1 - n0
+                h_slice = flat_h[n0:n1]
+                h_t = h_slice if h_slice.dtype == gemm_dtype else h_slice.to(gemm_dtype)
+                y_t = flat_y[n0:n1]
+                c_shift = F.linear(h_slice.float(), w_mean_f32) if (use_pmi and w_mean_f32 is not None) else None
+
+                m_acc = torch.full((nt,), float("-inf"), device=dev, dtype=torch.float32)
+                s_acc = torch.zeros((nt,), device=dev, dtype=torch.float32)
+                t_acc = torch.zeros((nt,), device=dev, dtype=torch.float32) if need_uncert else None
+                top1 = torch.full((nt,), float("-inf"), device=dev, dtype=torch.float32) if need_uncert else None
+                top2 = torch.full((nt,), float("-inf"), device=dev, dtype=torch.float32) if need_uncert else None
+                zt_tile = z_tgt_out[n0:n1]
+
+                for v0 in range(0, vocab_size, v_step):
+                    v1 = min(vocab_size, v0 + v_step)
+                    vc = v1 - v0
+                    u = F.linear(h_t, w_cast[v0:v1])
+                    z = z_buf[:nt, :vc]
+                    z.copy_(u)
+                    if c_shift is not None:
+                        z.sub_(c_shift)
+                    if do_sc:
+                        z.mul_(inv_sc)
+                        torch.tanh_(z)
+                        z.mul_(sc)
+                    if pmi_bias is not None:
+                        z.add_(pmi_bias[v0:v1].unsqueeze(0))
+
+                    in_chunk = (y_t >= v0) & (y_t < v1)
+                    if bool(in_chunk.any()):
+                        rel_idx = (y_t - v0).clamp(0, vc - 1).unsqueeze(-1)
+                        gathered = z.gather(-1, rel_idx).squeeze(-1)
+                        zt_tile.copy_(torch.where(in_chunk, gathered, zt_tile))
+
+                    if need_uncert:
+                        assert t_acc is not None and top1 is not None and top2 is not None
+                        if vocab_size >= 2:
+                            c1, c2 = _fast_chunk_top2(z)
+                            mc = c1
+                            new_top1 = torch.maximum(top1, c1)
+                            top2 = torch.maximum(torch.minimum(top1, c1), torch.maximum(top2, c2))
+                            top1 = new_top1
+                        else:
+                            mc = z[:, 0].clone()
+                            top1 = mc
+                            top2 = mc
+
+                        mc_safe = torch.where(torch.isfinite(mc), mc, torch.zeros_like(mc))
+                        # In IEEE-754 float32, exp(x) == 0.0f for all x <= -104; clamping at -120.0
+                        # preserves exact float32 values while avoiding (-inf) * 0.0 = NaN in-place.
+                        z.sub_(mc_safe.unsqueeze(-1)).clamp_min_(-120.0)
+                        e = e_buf[:nt, :vc]
+                        torch.exp(z, out=e)
+                        sc_sum = e.sum(dim=-1)
+                        z.mul_(e)
+                        tc_sum = -z.sum(dim=-1)
+
+                        m_new = torch.maximum(m_acc, mc)
+                        m_new_safe = torch.where(torch.isfinite(m_new), m_new, torch.zeros_like(m_new))
+                        alpha = torch.exp(m_acc - m_new_safe)
+                        beta = torch.exp(mc - m_new_safe)
+                        da = torch.where(alpha > 0.0, m_new_safe - m_acc, torch.zeros_like(m_acc))
+                        db = torch.where(beta > 0.0, m_new_safe - mc, torch.zeros_like(mc))
+                        t_acc = alpha * (t_acc + da * s_acc) + beta * (tc_sum + db * sc_sum)
+                        s_acc = alpha * s_acc + beta * sc_sum
+                        m_acc = m_new
+                    else:
+                        mc = z.amax(dim=-1)
+                        mc_safe = torch.where(torch.isfinite(mc), mc, torch.zeros_like(mc))
+                        e = e_buf[:nt, :vc]
+                        torch.sub(z, mc_safe.unsqueeze(-1), out=e)
+                        torch.exp_(e)
+                        sc_sum = e.sum(dim=-1)
+                        m_new = torch.maximum(m_acc, mc)
+                        m_new_safe = torch.where(torch.isfinite(m_new), m_new, torch.zeros_like(m_new))
+                        s_acc = s_acc * torch.exp(m_acc - m_new_safe) + sc_sum * torch.exp(mc - m_new_safe)
+                        m_acc = m_new
+
+                ln_s = torch.log(s_acc)
+                lse_tile = m_acc + ln_s
+                lse_out[n0:n1] = lse_tile
+
+                if need_uncert:
+                    assert uncert_out is not None and t_acc is not None and top1 is not None and top2 is not None
+                    safe_s = torch.where(s_acc > 0.0, s_acc, torch.ones_like(s_acc))
+                    ent = torch.where(s_acc > 0.0, ln_s + t_acc / safe_s, torch.zeros_like(s_acc))
+                    uncert_out[n0:n1, 0] = ent / ln_v - 0.50
+                    uncert_out[n0:n1, 1] = -(top1 - lse_tile) / ln_v - 0.40
+                    uncert_out[n0:n1, 2] = 0.50 - torch.tanh((top1 - top2).clamp_min(0.0) * 0.35)
+
+        lp_tgt_out = z_tgt_out - lse_out
+        ctx.save_for_backward(
+            flat_h,
+            lm_head_weight,
+            flat_y,
+            lse_out,
+            unigram_log_prior if use_pmi and unigram_log_prior is not None else torch.empty(0, device=dev),
+            prior_scale if use_pmi and prior_scale is not None else torch.empty(0, device=dev),
+            lm_delta_bias if use_pmi and lm_delta_bias is not None else torch.empty(0, device=dev),
+        )
+        ctx.use_pmi = use_pmi
+        ctx.softcap = sc
+        ctx.vocab_chunk = v_step
+        ctx.tok_chunk = t_step
+        ctx.gemm_dtype = gemm_dtype
+        return lse_out, lp_tgt_out, uncert_out
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_lse: torch.Tensor | None,
+        grad_lp_tgt: torch.Tensor | None,
+        grad_uncert: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, ...]:
+        del grad_uncert  # stop-grad uncertainty features carry zero gradient by definition
+        flat_h, lm_head_weight, flat_y, lse_out, unigram_log_prior, prior_scale, lm_delta_bias = ctx.saved_tensors
+        use_pmi: bool = ctx.use_pmi
+        sc: float = ctx.softcap
+        gemm_dtype: torch.dtype = ctx.gemm_dtype
+
+        need_h_grad = bool(ctx.needs_input_grad[0])
+        need_w_grad = bool(ctx.needs_input_grad[1])
+        need_ps_grad = bool(use_pmi and ctx.needs_input_grad[5])
+        need_db_grad = bool(use_pmi and ctx.needs_input_grad[6])
+        need_pmi_grad = need_ps_grad or need_db_grad
+
+        if not (need_h_grad or need_w_grad or need_pmi_grad):
+            return (None, None, None, None, None, None, None, None, None, None, None)
+
+        dev = flat_h.device
+        dev_type = dev.type
+        n_tok, dim = flat_h.shape
+        vocab_size = int(lm_head_weight.shape[0])
+
+        if n_tok == 0:
+            gh0 = torch.zeros_like(flat_h) if need_h_grad else None
+            gw0 = torch.zeros_like(lm_head_weight) if need_w_grad else None
+            gps0 = torch.zeros_like(prior_scale) if need_ps_grad else None
+            gdb0 = torch.zeros_like(lm_delta_bias) if need_db_grad else None
+            return (gh0, gw0, None, None, None, gps0, gdb0, None, None, None, None)
+
+        v_step: int = ctx.vocab_chunk
+        t_step: int = ctx.tok_chunk
+        do_sc = sc > 0.0
+        inv_sc = (1.0 / sc) if do_sc else 0.0
+
+        glse = (
+            grad_lse.float()
+            if grad_lse is not None
+            else torch.zeros((n_tok,), device=dev, dtype=torch.float32)
+        )
+        glp = (
+            grad_lp_tgt.float()
+            if grad_lp_tgt is not None
+            else torch.zeros((n_tok,), device=dev, dtype=torch.float32)
+        )
+        coeff_all = glse - glp
+
+        if use_pmi:
+            unigram_f32 = unigram_log_prior.to(device=dev, dtype=torch.float32)
+            pmi_bias = prior_scale.float() * unigram_f32 + lm_delta_bias.float()
+            if gemm_dtype != torch.float32:
+                w_mean = lm_head_weight.mean(dim=0, keepdim=True)
+                w_cast = torch.empty(lm_head_weight.shape, device=dev, dtype=gemm_dtype)
+                for v0 in range(0, vocab_size, v_step):
+                    v1 = min(vocab_size, v0 + v_step)
+                    w_cast[v0:v1] = (lm_head_weight[v0:v1] - w_mean).to(gemm_dtype)
+                w_mean_f32 = None
+            else:
+                w_cast = lm_head_weight if lm_head_weight.dtype == gemm_dtype else lm_head_weight.to(gemm_dtype)
+                w_mean_f32 = lm_head_weight.float().mean(dim=0, keepdim=True)
+        else:
+            w_cast = lm_head_weight if lm_head_weight.dtype == gemm_dtype else lm_head_weight.to(gemm_dtype)
+            w_mean_f32 = None
+            unigram_f32 = None
+            pmi_bias = None
+
+        grad_h = torch.zeros((n_tok, dim), device=dev, dtype=flat_h.dtype) if need_h_grad else None
+        grad_w_f32 = torch.zeros((vocab_size, dim), device=dev, dtype=torch.float32) if need_w_grad else None
+        grad_pmi_vec = torch.zeros((vocab_size,), device=dev, dtype=torch.float32) if need_pmi_grad else None
+
+        z_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32)
+        s_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32) if do_sc else None
+
+        with torch.amp.autocast(dev_type, enabled=False):
+            for n0 in range(0, n_tok, t_step):
+                n1 = min(n_tok, n0 + t_step)
+                nt = n1 - n0
+                coeff_t = coeff_all[n0:n1]
+                glp_t = glp[n0:n1]
+                if not (bool(coeff_t.any()) or bool(glp_t.any())):
+                    continue
+
+                h_slice = flat_h[n0:n1]
+                h_t = h_slice if h_slice.dtype == gemm_dtype else h_slice.to(gemm_dtype)
+                y_t = flat_y[n0:n1]
+                lse_t = lse_out[n0:n1]
+                safe_lse = torch.where(torch.isfinite(lse_t), lse_t, torch.zeros_like(lse_t)).unsqueeze(-1)
+                coeff_col = coeff_t.unsqueeze(-1)
+                c_shift = F.linear(h_slice.float(), w_mean_f32) if (use_pmi and w_mean_f32 is not None) else None
+
+                gh_acc = torch.zeros((nt, dim), device=dev, dtype=torch.float32) if need_h_grad else None
+                du_row_sum = (
+                    torch.zeros((nt, 1), device=dev, dtype=torch.float32)
+                    if (need_h_grad and w_mean_f32 is not None)
+                    else None
+                )
+
+                for v0 in range(0, vocab_size, v_step):
+                    v1 = min(vocab_size, v0 + v_step)
+                    vc = v1 - v0
+                    w_c = w_cast[v0:v1]
+                    u = F.linear(h_t, w_c)
+                    z = z_buf[:nt, :vc]
+                    if do_sc:
+                        assert s_buf is not None
+                        s = s_buf[:nt, :vc]
+                        s.copy_(u)
+                        if c_shift is not None:
+                            s.sub_(c_shift)
+                        s.mul_(inv_sc)
+                        torch.tanh_(s)
+                        torch.mul(s, sc, out=z)
+                    else:
+                        z.copy_(u)
+                        if c_shift is not None:
+                            z.sub_(c_shift)
+                        s = None
+                    if pmi_bias is not None:
+                        z.add_(pmi_bias[v0:v1].unsqueeze(0))
+
+                    z.sub_(safe_lse)
+                    torch.exp_(z)
+                    z.mul_(coeff_col)
+
+                    in_chunk = (y_t >= v0) & (y_t < v1)
+                    if bool(in_chunk.any()):
+                        rows = torch.nonzero(in_chunk, as_tuple=False).squeeze(-1)
+                        cols = y_t[rows] - v0
+                        z[rows, cols] += glp_t[rows]
+
+                    if grad_pmi_vec is not None:
+                        grad_pmi_vec[v0:v1].add_(z.sum(dim=0))
+
+                    if s is not None:
+                        s.mul_(s)
+                        s.neg_().add_(1.0)
+                        z.mul_(s)
+
+                    if need_h_grad or need_w_grad:
+                        if du_row_sum is not None:
+                            du_row_sum.add_(z.sum(dim=-1, keepdim=True))
+                        du_cast = z if gemm_dtype == torch.float32 else z.to(gemm_dtype)
+                        if gh_acc is not None:
+                            gh_acc.add_(torch.matmul(du_cast, w_c).float())
+                        if grad_w_f32 is not None:
+                            grad_w_f32[v0:v1].add_(torch.matmul(du_cast.t(), h_t).float())
+
+                if grad_h is not None and gh_acc is not None:
+                    if du_row_sum is not None and w_mean_f32 is not None:
+                        gh_acc.sub_(du_row_sum * w_mean_f32)
+                    grad_h[n0:n1] = gh_acc.to(flat_h.dtype)
+
+        if grad_w_f32 is not None:
+            if use_pmi:
+                grad_w_f32.sub_(grad_w_f32.mean(dim=0, keepdim=True))
+            grad_w = grad_w_f32.to(lm_head_weight.dtype)
+        else:
+            grad_w = None
+
+        grad_ps = (
+            (grad_pmi_vec * unigram_f32).sum().to(prior_scale.dtype)
+            if (need_ps_grad and grad_pmi_vec is not None and unigram_f32 is not None)
+            else None
+        )
+        grad_db = (
+            grad_pmi_vec.to(lm_delta_bias.dtype) if (need_db_grad and grad_pmi_vec is not None) else None
+        )
+        return (grad_h, grad_w, None, None, None, grad_ps, grad_db, None, None, None, None)
+
+
 class CPLMPointerHead(nn.Module):
     """Exact-normalized `<|file_sep|>`-isolated Copy-Pointer Language Model head (`CPLM` / Bifocal `ICPLM`).
 
@@ -5298,6 +5699,7 @@ class CPLMPointerHead(nn.Module):
         if self.use_uncertainty_gate and not self.use_induction:
             raise ValueError("cplm_use_uncertainty_gate=True requires cplm_use_induction=True.")
         self.query_tile_size = int(getattr(config, "cplm_query_tile_size", 256))
+        self.vocab_chunk_size = int(getattr(config, "cplm_vocab_chunk_size", 4096))
         self.copy_bias_offset = float(getattr(config, "cplm_copy_bias_offset", -2.2))
         self.init_sink_bias = float(getattr(config, "cplm_sink_bias", 1.0))
         self.rms_norm_eps = float(config.rms_norm_eps)
@@ -5460,9 +5862,23 @@ class CPLMPointerHead(nn.Module):
         lm_head_weight: torch.Tensor,
         softcap: float = 0.0,
     ) -> torch.Tensor:
-        w_eff = (lm_head_weight - lm_head_weight.mean(dim=0, keepdim=True)) if self.use_pmi_prior else lm_head_weight
-        h_in = h_slice if torch.is_autocast_enabled() or h_slice.dtype == w_eff.dtype else h_slice.to(w_eff.dtype)
-        logits = F.linear(h_in, w_eff).float()
+        dev_type = h_slice.device.type
+        ac_on = torch.is_autocast_enabled(dev_type)
+        gemm_dtype = _resolve_cplm_gemm_dtype(h_slice, lm_head_weight)
+        if self.use_pmi_prior and gemm_dtype != torch.float32:
+            w_eff = lm_head_weight - lm_head_weight.mean(dim=0, keepdim=True)
+            h_in = h_slice if ac_on or h_slice.dtype == w_eff.dtype else h_slice.to(w_eff.dtype)
+            logits = F.linear(h_in, w_eff).float()
+        else:
+            h_in = (
+                h_slice
+                if ac_on or h_slice.dtype == lm_head_weight.dtype
+                else h_slice.to(lm_head_weight.dtype)
+            )
+            logits = F.linear(h_in, lm_head_weight).float()
+            if self.use_pmi_prior:
+                w_mean = lm_head_weight.float().mean(dim=0, keepdim=True)
+                logits = logits - F.linear(h_slice.float(), w_mean)
         if softcap > 0.0:
             logits = softcap * torch.tanh(logits / softcap)
         if self.use_pmi_prior:
@@ -5474,23 +5890,89 @@ class CPLMPointerHead(nn.Module):
         return logits
 
     @torch.no_grad()
-    def _lm_uncertainty_features(self, logits: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
+    def _vocab_chunked_logits_stats(
+        self,
+        logits: torch.Tensor,
+        lse_precomputed: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute `(lse, [h_norm, top1_uncert, ambig_12])` in L2-sized vocab chunks with zero `[..., V]` temporaries."""
+        orig_shape = logits.shape[:-1]
+        v_tot = int(logits.shape[-1])
+        flat_lg = logits.detach().float().reshape(-1, v_tot)
+        n_rows = int(flat_lg.shape[0])
+        dev = flat_lg.device
+        ln_v = math.log(max(2, v_tot))
+        if n_rows == 0:
+            e_lse = (
+                lse_precomputed.detach().float()
+                if lse_precomputed is not None
+                else torch.empty(orig_shape, device=dev, dtype=torch.float32)
+            )
+            return e_lse, torch.empty((*orig_shape, 3), device=dev, dtype=torch.float32)
+
+        v_step = max(1, min(v_tot, int(self.vocab_chunk_size)))
+        m_acc = torch.full((n_rows,), float("-inf"), device=dev, dtype=torch.float32)
+        s_acc = torch.zeros((n_rows,), device=dev, dtype=torch.float32)
+        t_acc = torch.zeros((n_rows,), device=dev, dtype=torch.float32)
+        top1 = torch.full((n_rows,), float("-inf"), device=dev, dtype=torch.float32)
+        top2 = torch.full((n_rows,), float("-inf"), device=dev, dtype=torch.float32)
+        d_buf = torch.empty((n_rows, v_step), device=dev, dtype=torch.float32)
+        e_buf = torch.empty((n_rows, v_step), device=dev, dtype=torch.float32)
+
+        for v0 in range(0, v_tot, v_step):
+            v1 = min(v_tot, v0 + v_step)
+            vc = v1 - v0
+            z = flat_lg[:, v0:v1]
+            if v_tot >= 2:
+                c1, c2 = _fast_chunk_top2(z)
+                mc = c1
+                new_top1 = torch.maximum(top1, c1)
+                top2 = torch.maximum(torch.minimum(top1, c1), torch.maximum(top2, c2))
+                top1 = new_top1
+            else:
+                mc = z[:, 0].clone()
+                top1 = mc
+                top2 = mc
+
+            mc_safe = torch.where(torch.isfinite(mc), mc, torch.zeros_like(mc))
+            d = d_buf[:, :vc]
+            torch.sub(z, mc_safe.unsqueeze(-1), out=d)
+            d.clamp_min_(-120.0)
+            e = e_buf[:, :vc]
+            torch.exp(d, out=e)
+            sc_sum = e.sum(dim=-1)
+            d.mul_(e)
+            tc_sum = -d.sum(dim=-1)
+
+            m_new = torch.maximum(m_acc, mc)
+            m_new_safe = torch.where(torch.isfinite(m_new), m_new, torch.zeros_like(m_new))
+            alpha = torch.exp(m_acc - m_new_safe)
+            beta = torch.exp(mc - m_new_safe)
+            da = torch.where(alpha > 0.0, m_new_safe - m_acc, torch.zeros_like(m_acc))
+            db = torch.where(beta > 0.0, m_new_safe - mc, torch.zeros_like(mc))
+            t_acc = alpha * (t_acc + da * s_acc) + beta * (tc_sum + db * sc_sum)
+            s_acc = alpha * s_acc + beta * sc_sum
+            m_acc = m_new
+
+        ln_s = torch.log(s_acc)
+        lse_flat = (
+            lse_precomputed.detach().float().reshape(n_rows)
+            if lse_precomputed is not None
+            else (m_acc + ln_s)
+        )
+        safe_s = torch.where(s_acc > 0.0, s_acc, torch.ones_like(s_acc))
+        ent = torch.where(s_acc > 0.0, ln_s + t_acc / safe_s, torch.zeros_like(s_acc))
+        h_norm_feat = ent / ln_v - 0.50
+        top1_uncert_feat = -(top1 - lse_flat) / ln_v - 0.40
+        ambig_12_feat = 0.50 - torch.tanh((top1 - top2).clamp_min(0.0) * 0.35)
+        uncert = torch.stack([h_norm_feat, top1_uncert_feat, ambig_12_feat], dim=-1).reshape(*orig_shape, 3)
+        return lse_flat.reshape(orig_shape), uncert
+
+    @torch.no_grad()
+    def _lm_uncertainty_features(self, logits: torch.Tensor, lse: torch.Tensor | None = None) -> torch.Tensor:
         """Compute stop-grad shift-invariant base-LM uncertainty features `[h_norm, top1_uncert, ambig_12]`."""
-        ln_v = math.log(max(2, self.vocab_size))
-        lp = logits - lse.unsqueeze(-1)
-        p = torch.exp(lp)
-        # NaN-safe Shannon entropy even under extreme +/-200 or -inf logit spikes
-        ent_terms = torch.where(p > 0.0, -p * lp, torch.zeros_like(p))
-        h_norm_feat = ent_terms.sum(dim=-1) / ln_v - 0.50
-        if self.vocab_size >= 2:
-            top2 = torch.topk(logits, k=2, dim=-1).values
-            top1_val, top2_val = top2[..., 0], top2[..., 1]
-        else:
-            top1_val = logits[..., 0]
-            top2_val = logits[..., 0]
-        top1_uncert_feat = -(top1_val - lse) / ln_v - 0.40
-        ambig_12_feat = 0.50 - torch.tanh((top1_val - top2_val).clamp_min(0.0) * 0.35)
-        return torch.stack([h_norm_feat, top1_uncert_feat, ambig_12_feat], dim=-1)
+        _, uncert = self._vocab_chunked_logits_stats(logits, lse_precomputed=lse)
+        return uncert
 
     def _chunked_lse_and_target_logp(
         self,
@@ -5502,67 +5984,29 @@ class CPLMPointerHead(nn.Module):
         softcap: float = 0.0,
         use_ckpt: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        del use_ckpt  # _L2VocabChunkedLMStatsFn never saves [B, T, V] activations
         bsz, slen, dim = h_shift.shape
         flat_h = h_shift.reshape(-1, dim)
-        flat_y = shift_labels.reshape(-1).clamp(min=0)
-        n = flat_h.shape[0]
-        step_sz = max(1, int(chunk_size))
-        lse_parts: list[torch.Tensor] = []
-        lp_parts: list[torch.Tensor] = []
-        uncert_parts: list[torch.Tensor] = []
-
-        if self.use_uncertainty_gate:
-            def _chunk_fn_u(
-                hc: torch.Tensor, yc: torch.Tensor, lmw: torch.Tensor
-            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-                lg = self.base_lm_logits(hc, lmw, softcap=softcap)
-                lse_c = torch.logsumexp(lg, dim=-1)
-                tgt_c = lg.gather(-1, yc.unsqueeze(-1)).squeeze(-1) - lse_c
-                unc_c = self._lm_uncertainty_features(lg.detach(), lse_c.detach())
-                return lse_c, tgt_c, unc_c
-
-            for start in range(0, n, step_sz):
-                end = min(n, start + step_sz)
-                hc = flat_h[start:end]
-                yc = flat_y[start:end]
-                if use_ckpt and torch.is_grad_enabled() and (
-                    hc.requires_grad or lm_head_weight.requires_grad or self.use_pmi_prior
-                ):
-                    lse_c, lp_c, unc_c = torch.utils.checkpoint.checkpoint(
-                        _chunk_fn_u, hc, yc, lm_head_weight, use_reentrant=False
-                    )
-                else:
-                    lse_c, lp_c, unc_c = _chunk_fn_u(hc, yc, lm_head_weight)
-                lse_parts.append(lse_c)
-                lp_parts.append(lp_c)
-                uncert_parts.append(unc_c)
-            return (
-                torch.cat(lse_parts, dim=0).reshape(bsz, slen),
-                torch.cat(lp_parts, dim=0).reshape(bsz, slen),
-                torch.cat(uncert_parts, dim=0).reshape(bsz, slen, 3),
-            )
-
-        def _chunk_fn(hc: torch.Tensor, yc: torch.Tensor, lmw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            lg = self.base_lm_logits(hc, lmw, softcap=softcap)
-            lse_c = torch.logsumexp(lg, dim=-1)
-            tgt_c = lg.gather(-1, yc.unsqueeze(-1)).squeeze(-1) - lse_c
-            return lse_c, tgt_c
-
-        for start in range(0, n, step_sz):
-            end = min(n, start + step_sz)
-            hc = flat_h[start:end]
-            yc = flat_y[start:end]
-            if use_ckpt and torch.is_grad_enabled() and (
-                hc.requires_grad or lm_head_weight.requires_grad or self.use_pmi_prior
-            ):
-                lse_c, lp_c = torch.utils.checkpoint.checkpoint(
-                    _chunk_fn, hc, yc, lm_head_weight, use_reentrant=False
-                )
-            else:
-                lse_c, lp_c = _chunk_fn(hc, yc, lm_head_weight)
-            lse_parts.append(lse_c)
-            lp_parts.append(lp_c)
-        return torch.cat(lse_parts, dim=0).reshape(bsz, slen), torch.cat(lp_parts, dim=0).reshape(bsz, slen), None
+        flat_y = shift_labels.reshape(-1).clamp(min=0, max=max(0, self.vocab_size - 1))
+        tok_chunk = min(max(1, int(chunk_size)), 512)
+        lse_flat, lp_flat, uncert_flat = _L2VocabChunkedLMStatsFn.apply(
+            flat_h,
+            lm_head_weight,
+            flat_y,
+            self.use_pmi_prior,
+            self.unigram_log_prior if self.use_pmi_prior else None,
+            self.prior_scale if self.use_pmi_prior else None,
+            self.lm_delta_bias if self.use_pmi_prior else None,
+            float(softcap),
+            self.use_uncertainty_gate,
+            int(self.vocab_chunk_size),
+            tok_chunk,
+        )
+        return (
+            lse_flat.reshape(bsz, slen),
+            lp_flat.reshape(bsz, slen),
+            uncert_flat.reshape(bsz, slen, 3) if uncert_flat is not None else None,
+        )
 
     def _prepare_pointer_state(
         self,
@@ -5597,9 +6041,11 @@ class CPLMPointerHead(nn.Module):
         doc_ids_all, doc_pos_all = self._segment_doc_ids_and_positions(ids_all, valid_all, eff_bos)
         cur_doc_pos = doc_pos_all[:, past_len:]
 
+        dev_type = h_normed.device.type
+        ac_on = torch.is_autocast_enabled(dev_type)
         h_sym = (
             h_normed
-            if torch.is_autocast_enabled() or h_normed.dtype == self.q_sym_proj.weight.dtype
+            if ac_on or h_normed.dtype == self.q_sym_proj.weight.dtype
             else h_normed.to(self.q_sym_proj.weight.dtype)
         )
         q_sym = self.q_sym_norm(self.q_sym_proj(h_sym))
@@ -5619,7 +6065,7 @@ class CPLMPointerHead(nn.Module):
         if self.use_induction:
             h_ind = (
                 h_normed
-                if torch.is_autocast_enabled() or h_normed.dtype == self.q_ind_proj.weight.dtype
+                if ac_on or h_normed.dtype == self.q_ind_proj.weight.dtype
                 else h_normed.to(self.q_ind_proj.weight.dtype)
             )
             q_ind_raw = self.q_ind_norm(self.q_ind_proj(h_ind)).float()
@@ -5689,13 +6135,14 @@ class CPLMPointerHead(nn.Module):
         hf = h_tile.float()
         base_z_sym = (hf * self.w_copy_sym.float().view(1, 1, -1)).sum(dim=-1) + self.copy_sym_bias.float()
         base_z_ind = (hf * self.w_copy_ind.float().view(1, 1, -1)).sum(dim=-1) + self.copy_ind_bias.float()
+        ac_on = torch.is_autocast_enabled(phi.device.type)
         phi_fc = (
             phi
-            if torch.is_autocast_enabled() or phi.dtype == self.router_gate_fc1.weight.dtype
+            if ac_on or phi.dtype == self.router_gate_fc1.weight.dtype
             else phi.to(self.router_gate_fc1.weight.dtype)
         )
         fc1_out = F.silu(self.router_gate_fc1(phi_fc))
-        if not torch.is_autocast_enabled() and fc1_out.dtype != self.router_gate_fc2.weight.dtype:
+        if not ac_on and fc1_out.dtype != self.router_gate_fc2.weight.dtype:
             fc1_out = fc1_out.to(self.router_gate_fc2.weight.dtype)
         gate_mod = torch.matmul(phi, self.router_gate_prior.float()) + 4.0 * self.router_gate_fc2(fc1_out).float()
         z_sym_t = base_z_sym + gate_mod[..., 0]
@@ -5765,9 +6212,14 @@ class CPLMPointerHead(nn.Module):
                 prev2_all[:, q_abs_idx, None] == prev2_all[:, None, :max_k]
             )
             sfx_w = F.softplus(self.sfx_weights.float())
+            sfx_c1 = sfx_w[0]
+            sfx_c2 = sfx_c1 + sfx_w[1]
+            sfx_c3 = sfx_c2 + sfx_w[2]
+            sfx_z0 = sfx_w.new_zeros(())
+            sfx_bonus = torch.where(m3, sfx_c3, torch.where(m2, sfx_c2, torch.where(m1, sfx_c1, sfx_z0)))
             recency_coef = F.softplus(self.raw_recency.float())
             dist = (q_abs_idx[:, None] - k_idx[None, :]).clamp_min(1).float().unsqueeze(0)
-            bonus = sfx_w[0] * m1.float() + sfx_w[1] * m2.float() + sfx_w[2] * m3.float() - recency_coef * torch.log(dist)
+            bonus = sfx_bonus - recency_coef * torch.log(dist)
             sc_ind = (sc_ind + bonus).masked_fill(~valid_ind, float("-inf"))
             k_ind_sink = F.rms_norm(self.k_ind_sink.float(), (self.copy_dim,), None, self.rms_norm_eps)
             sk_ind = (
@@ -5787,9 +6239,10 @@ class CPLMPointerHead(nn.Module):
                     sc_ind_d = sc_ind.detach()
                     sk_ind_d = sk_ind.detach()
                     has_valid_sym = valid_sym.any(dim=-1)
-                    safe_sc_sym = torch.where(has_valid_sym.unsqueeze(-1), sc_sym_d, torch.zeros_like(sc_sym_d))
-                    max_sc_sym = safe_sc_sym.max(dim=-1).values
-                    lse_sc_sym = torch.logsumexp(safe_sc_sym, dim=-1)
+                    raw_max_sym = sc_sym_d.amax(dim=-1)
+                    raw_lse_sym = torch.logsumexp(sc_sym_d, dim=-1)
+                    max_sc_sym = torch.where(has_valid_sym, raw_max_sym, torch.zeros_like(raw_max_sym))
+                    lse_sc_sym = torch.where(has_valid_sym, raw_lse_sym, torch.zeros_like(raw_lse_sym))
                     doc_len_q = dp_q_f + 1.0
                     sym_adv_feat = torch.where(
                         has_valid_sym,
@@ -5802,8 +6255,8 @@ class CPLMPointerHead(nn.Module):
                         torch.zeros_like(max_sc_sym),
                     )
                     has_valid_ind = valid_ind.any(dim=-1)
-                    safe_sc_ind = torch.where(has_valid_ind.unsqueeze(-1), sc_ind_d, torch.zeros_like(sc_ind_d))
-                    max_sc_ind = safe_sc_ind.max(dim=-1).values
+                    raw_max_ind = sc_ind_d.amax(dim=-1)
+                    max_sc_ind = torch.where(has_valid_ind, raw_max_ind, torch.zeros_like(raw_max_ind))
                     raw_ind_adv = torch.where(
                         has_valid_ind,
                         (max_sc_ind - sk_ind_d.squeeze(-1)) / 3.5,
@@ -5995,13 +6448,16 @@ class CPLMPointerHead(nn.Module):
             q_abs = past_len + q_rel
             h_c = h_normed[:, q_rel, :]
             logits_c = self.base_lm_logits(h_c, lm_head_weight, softcap=softcap)
-            lse_c = torch.logsumexp(logits_c, dim=-1)
             t_attn = self._tile_pointer_attention(state, q_abs, q_rel)
-            lm_uncert_c = (
-                self._lm_uncertainty_features(logits_c.detach(), lse_c.detach())
-                if self.use_uncertainty_gate
-                else None
-            )
+            if self.use_uncertainty_gate:
+                if torch.is_grad_enabled():
+                    lse_c = torch.logsumexp(logits_c, dim=-1)
+                    _, lm_uncert_c = self._vocab_chunked_logits_stats(logits_c, lse_precomputed=lse_c)
+                else:
+                    lse_c, lm_uncert_c = self._vocab_chunked_logits_stats(logits_c)
+            else:
+                lse_c = torch.logsumexp(logits_c, dim=-1)
+                lm_uncert_c = None
             log_w_lm0, log_w_sym, log_w_ind = self._tile_mixture_gate_logs(
                 h_c, lse_c, lm_uncert_c, t_attn.get("ptr_gate_feats")
             )
@@ -6019,11 +6475,11 @@ class CPLMPointerHead(nn.Module):
             lp_gen_all = log_w_gen.unsqueeze(-1) + (logits_c - lse_c.unsqueeze(-1))
             p_copy_all = torch.zeros_like(lp_gen_all)
             inp_k = t_attn["inp_k"].clamp(0, self.vocab_size - 1)
-            alpha_sym_w = torch.exp(log_w_sym.unsqueeze(-1) + t_attn["la_sym"]) * t_attn["valid_sym"].float()
+            alpha_sym_w = torch.exp(log_w_sym.unsqueeze(-1) + t_attn["la_sym"])
             p_copy_all = p_copy_all.scatter_add(-1, inp_k.unsqueeze(1).expand(-1, q1 - q0, -1), alpha_sym_w)
             if self.use_induction:
                 nxt_k = t_attn["nxt_k"].clamp(0, self.vocab_size - 1)
-                alpha_ind_w = torch.exp(log_w_ind.unsqueeze(-1) + t_attn["la_ind"]) * t_attn["valid_ind"].float()
+                alpha_ind_w = torch.exp(log_w_ind.unsqueeze(-1) + t_attn["la_ind"])
                 p_copy_all = p_copy_all.scatter_add(-1, nxt_k.unsqueeze(1).expand(-1, q1 - q0, -1), alpha_ind_w)
 
             has_copy_v = p_copy_all > 0.0
