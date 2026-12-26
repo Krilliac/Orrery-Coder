@@ -504,30 +504,30 @@ def test_export_gguf_sidecar_roundtrip_and_fail_closed_guards(tmp_path: Path) ->
                 shutil.copy2(src_f, d / fn)
         return d, m
 
-    # 1. SM3_rich_full round-trip in csr_v1 (mkn_u16_v1) and dense_v1
+    # 1. SM3_rich_full round-trip in csr_v1 (mkn_u16_v1); dense_v1 rejected per Wave-14 lane08 Ranks 2 & 3
     cfg_sm3 = _make_config(use_mkn_backoff=True, use_skip_bigram=True, use_rich_lex_gate=True, use_subword_morphology=True)
     ckpt_sm3, m_sm3 = _save_ckpt("ckpt_sm3", cfg_sm3, include_lex=True, include_skip=True, mkn_scores=True, include_morph=True)
-    for fmt in ("csr_v1", "dense_v1"):
-        out_g = tmp_path / f"sm3_{fmt}.gguf"
-        export_orrery_to_gguf(ckpt_sm3, out_g, outtype="f32", write_modelfile=False, cplm_lex_format=fmt)
-        sc = out_g.with_suffix(out_g.suffix + ".cplm.safetensors")
-        tensors, meta, lex_info = load_cplm_lexical_sidecar(sc, expected_vocab_size=VOCAB_SIZE, expected_top_k=8)
-        assert meta["orrery_cplm_use_mkn_backoff"] == "1"
-        assert meta["orrery_cplm_use_skip_bigram"] == "1"
-        assert meta["orrery_cplm_use_rich_lex_gate"] == "1"
-        assert meta["orrery_cplm_use_subword_morphology"] == "1"
-        assert meta["orrery_cplm_lex_score_encoding"] == SCORE_ENCODING_MKN_U16
-        assert tuple(tensors["cplm_head.novel_lex_gate_proj.weight"].shape) == (1, 21)
-        assert tuple(tensors["cplm_head.morph_gate_proj.weight"].shape) == (1, 14)
-        assert tensors["cplm_head.raw_beta_skip"].dtype == torch.float32
-        assert m_sm3.cplm_head is not None
-        assert torch.equal(tensors["cplm_head.lex_skip_keys"], m_sm3.cplm_head.lex_skip_keys)
-        assert torch.equal(tensors["cplm_head.lex_skip_cnts"], m_sm3.cplm_head.lex_skip_cnts)
-        assert torch.equal(tensors["cplm_head.morph_stem_of_tok"], m_sm3.cplm_head.morph_stem_of_tok)
-        if fmt == "csr_v1":
-            assert lex_info["uni_cnts_dtype"] == "U16"
-            assert lex_info["bi_cnts_dtype"] == "U16"
-            assert lex_info["skip_cnts_dtype"] == "U16"
+    out_g = tmp_path / "sm3_csr_v1.gguf"
+    export_orrery_to_gguf(ckpt_sm3, out_g, outtype="f32", write_modelfile=False, cplm_lex_format="csr_v1")
+    sc = out_g.with_suffix(out_g.suffix + ".cplm.safetensors")
+    tensors, meta, lex_info = load_cplm_lexical_sidecar(sc, expected_vocab_size=VOCAB_SIZE, expected_top_k=8)
+    assert meta["orrery_cplm_use_mkn_backoff"] == "1"
+    assert meta["orrery_cplm_use_skip_bigram"] == "1"
+    assert meta["orrery_cplm_use_rich_lex_gate"] == "1"
+    assert meta["orrery_cplm_use_subword_morphology"] == "1"
+    assert meta["orrery_cplm_lex_score_encoding"] == SCORE_ENCODING_MKN_U16
+    assert tuple(tensors["cplm_head.novel_lex_gate_proj.weight"].shape) == (1, 21)
+    assert tuple(tensors["cplm_head.morph_gate_proj.weight"].shape) == (1, 14)
+    assert tensors["cplm_head.raw_beta_skip"].dtype == torch.float32
+    assert m_sm3.cplm_head is not None
+    assert torch.equal(tensors["cplm_head.lex_skip_keys"], m_sm3.cplm_head.lex_skip_keys)
+    assert torch.equal(tensors["cplm_head.lex_skip_cnts"], m_sm3.cplm_head.lex_skip_cnts)
+    assert torch.equal(tensors["cplm_head.morph_stem_of_tok"], m_sm3.cplm_head.morph_stem_of_tok)
+    assert lex_info["uni_cnts_dtype"] == "U16"
+    assert lex_info["bi_cnts_dtype"] == "U16"
+    assert lex_info["skip_cnts_dtype"] == "U16"
+    with pytest.raises(ValueError, match="dense_v1"):
+        export_orrery_to_gguf(ckpt_sm3, tmp_path / "sm3_dense_v1.gguf", outtype="f32", write_modelfile=False, cplm_lex_format="dense_v1")
 
     # Reject csr_u32 under mkn_u16_v1
     with pytest.raises(ValueError, match="mkn_u16_v1"):
@@ -774,7 +774,7 @@ def test_bounded_json_reader_and_sidecar_export_hardening(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="unexpected morphology tensors"):
         load_cplm_lexical_sidecar(sc_omitted, expected_vocab_size=VOCAB_SIZE)
 
-    # Dense_v1 sidecar with mismatched score_encoding must fail closed
+    # CSR sidecar with mismatched score_encoding must fail closed (and dense_v1 rejects MKN/skip)
     cfg_d = _make_config(use_novel_lexical_mem=True, use_mkn_backoff=True, use_skip_bigram=True, use_rich_lex_gate=True)
     m_d = OrreryForCausalLM(cfg_d).float().eval()
     _attach_test_state(m_d, include_lex=True, include_skip=True, mkn_scores=True, include_morph=False)
@@ -782,14 +782,16 @@ def test_bounded_json_reader_and_sidecar_export_hardening(tmp_path: Path) -> Non
     m_d.save_pretrained(str(ckpt_d), safe_serialization=True)
     for fn in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
         shutil.copy2(tok_dir / fn, ckpt_d / fn)
+    with pytest.raises(ValueError, match="dense_v1"):
+        export_orrery_to_gguf(ckpt_d, tmp_path / "out_d_dense.gguf", outtype="f32", write_modelfile=False, cplm_lex_format="dense_v1")
     out_d = tmp_path / "out_d.gguf"
-    export_orrery_to_gguf(ckpt_d, out_d, outtype="f32", write_modelfile=False, cplm_lex_format="dense_v1")
+    export_orrery_to_gguf(ckpt_d, out_d, outtype="f32", write_modelfile=False, cplm_lex_format="csr_v1")
     sc_d = out_d.with_suffix(out_d.suffix + ".cplm.safetensors")
     with safe_open(str(sc_d), framework="pt", device="cpu") as sf:
         bad_meta = dict(sf.metadata() or {})
         bad_sd = {k: sf.get_tensor(k) for k in sf.keys()}
     bad_meta["orrery_cplm_lex_score_encoding"] = SCORE_ENCODING_RAW
-    bad_sc_d = tmp_path / "bad_dense_enc.cplm.safetensors"
+    bad_sc_d = tmp_path / "bad_csr_enc.cplm.safetensors"
     save_file(bad_sd, str(bad_sc_d), metadata=bad_meta)
     with pytest.raises(ValueError, match="score_encoding"):
         load_cplm_lexical_sidecar(bad_sc_d, expected_vocab_size=VOCAB_SIZE, expected_top_k=8)

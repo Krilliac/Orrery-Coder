@@ -62,7 +62,7 @@ import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 if TYPE_CHECKING:
     from orrery.family_mix import FamilySpec
@@ -975,6 +975,270 @@ def apply_checkpoint_mode(model: torch.nn.Module, mode: str) -> str:
         )
     setter(mode)
     return mode
+
+
+def apply_explicit_selective_checkpoint(
+    model: torch.nn.Module,
+    *,
+    full_layers: str | None = None,
+    attn_layers: str | None = None,
+    ffn_layers: str | None = None,
+) -> list[str] | None:
+    """Parse range specs and apply disjoint full/attn-only/ffn-only activation checkpointing on ``model.model``."""
+    if full_layers is None and attn_layers is None and ffn_layers is None:
+        return None
+    from orrery.modeling_orrery import parse_layer_range_spec
+
+    full_idx = parse_layer_range_spec(full_layers, flag_name="--grad-checkpoint-layers") if full_layers is not None else []
+    attn_idx = (
+        parse_layer_range_spec(attn_layers, flag_name="--grad-checkpoint-attn-layers")
+        if attn_layers is not None
+        else []
+    )
+    ffn_idx = (
+        parse_layer_range_spec(ffn_layers, flag_name="--grad-checkpoint-ffn-layers")
+        if ffn_layers is not None
+        else []
+    )
+    inner = getattr(unwrap_model(model), "model", None)
+    setter = getattr(inner, "configure_selective_checkpointing", None)
+    if setter is None:
+        raise ValueError(
+            "Explicit selective checkpointing needs OrreryModel.configure_selective_checkpointing, "
+            "which this model does not expose."
+        )
+    return setter(full_layers=full_idx, attn_layers=attn_idx, ffn_layers=ffn_idx)
+
+
+def resolve_growth_layer_indices(
+    model: torch.nn.Module | None,
+    *,
+    resume_dir: str | Path | None = None,
+    train_layers_arg: str | None = None,
+) -> list[int]:
+    """Resolve depth-upcycle growth trunk indices from config, ``growth.json``, or ``--train-layers``."""
+    cfg = getattr(unwrap_model(model), "config", None) if model is not None else None
+    cfg_growth = getattr(cfg, "growth_layer_indices", None)
+    if cfg_growth is not None:
+        if not isinstance(cfg_growth, (list, tuple)) or not cfg_growth:
+            raise ValueError(f"config.growth_layer_indices must be a non-empty list of ints, got {cfg_growth!r}")
+        out_cfg: list[int] = []
+        for entry in cfg_growth:
+            if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
+                raise ValueError(f"Invalid config.growth_layer_indices entry: {entry!r}")
+            out_cfg.append(entry)
+        return out_cfg
+    if resume_dir is not None:
+        from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+
+        base_dir = Path(resume_dir)
+        growth_path = base_dir / "growth.json"
+        if growth_path.exists() or growth_path.is_symlink():
+            _assert_no_symlink_or_reparse_chain(growth_path, label="growth.json")
+            rbase = os.path.normcase(os.path.realpath(str(base_dir)))
+            rpfx = rbase if rbase.endswith(os.sep) else rbase + os.sep
+            gp = os.path.normcase(os.path.realpath(str(growth_path)))
+            if not gp.startswith(rpfx) or os.path.dirname(gp) != rbase:
+                raise ValueError(f"growth.json resolves outside resume directory {rbase}: {growth_path}")
+            if not growth_path.is_file():
+                raise ValueError(f"growth.json is not a regular file: {growth_path}")
+            if int(growth_path.stat().st_size) > 16 * 1024 * 1024:
+                raise ValueError(f"growth.json exceeds 16 MiB cap: {growth_path}")
+            growth_meta = json.loads(growth_path.read_text(encoding="utf-8"))
+            if not isinstance(growth_meta, dict):
+                raise ValueError(f"{growth_path} root must be a JSON object, got {type(growth_meta).__name__}")
+            inserted = growth_meta.get("inserted_layer_indices")
+            if not isinstance(inserted, list) or not inserted:
+                raise ValueError(
+                    f"{growth_path} does not declare non-empty inserted_layer_indices (got {inserted!r})"
+                )
+            out_json: list[int] = []
+            for entry in inserted:
+                if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
+                    raise ValueError(
+                        f"{growth_path} inserted_layer_indices must contain non-negative integers, got {entry!r}"
+                    )
+                out_json.append(entry)
+            return out_json
+    if train_layers_arg is not None:
+        tl_raw = str(train_layers_arg).strip()
+        if tl_raw and tl_raw.lower() != "growth":
+            out_cli: list[int] = []
+            for part in tl_raw.split(","):
+                p = part.strip()
+                if not p or not (p.isascii() and p.isdigit()) or len(p) > 6:
+                    raise ValueError(f"--train-layers contains invalid layer index {part!r}")
+                out_cli.append(int(p))
+            if out_cli:
+                return out_cli
+    raise ValueError(
+        "S3 differential donor-LR schedule requires growth layer indices from "
+        "config.growth_layer_indices, <resume>/growth.json['inserted_layer_indices'], "
+        "or an explicit comma-separated --train-layers list."
+    )
+
+
+def _is_growth_trunk_param_name(name: str, growth_indices: frozenset[int]) -> bool:
+    clean = name.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+    if clean.startswith("model.trunk."):
+        rest = clean[len("model.trunk.") :]
+    elif clean.startswith("trunk."):
+        rest = clean[len("trunk.") :]
+    else:
+        return False
+    dot = rest.find(".")
+    if dot <= 0:
+        return False
+    idx_s = rest[:dot]
+    return idx_s.isascii() and idx_s.isdigit() and int(idx_s) in growth_indices
+
+
+def classify_growth_donor_params(
+    model: torch.nn.Module,
+    growth_indices: Collection[int],
+) -> tuple[set[int], set[int]]:
+    """Partition model parameters into ``(growth_param_ids, donor_param_ids)`` by trunk layer index.
+
+    Tied parameters are assigned once (donor takes precedence if referenced outside growth layers,
+    e.g., ``embed_tokens.weight`` / ``lm_head.weight``).
+    """
+    growth_set = frozenset(int(i) for i in growth_indices)
+    if not growth_set:
+        raise ValueError("growth_indices must be non-empty for S3 donor/growth classification")
+    base_model = unwrap_model(model)
+    growth_ids: set[int] = set()
+    donor_ids: set[int] = set()
+    for name, param in base_model.named_parameters():
+        pid = id(param)
+        if _is_growth_trunk_param_name(name, growth_set):
+            if pid not in donor_ids:
+                growth_ids.add(pid)
+        else:
+            growth_ids.discard(pid)
+            donor_ids.add(pid)
+    return growth_ids, donor_ids
+
+
+def freeze_donor_params_for_growth_warmup(
+    model: torch.nn.Module,
+    donor_param_ids: Collection[int],
+) -> list[torch.nn.Parameter]:
+    """Freeze currently trainable donor parameters for S3 growth warmup; return list to unfreeze later."""
+    donor_set = frozenset(donor_param_ids)
+    frozen: list[torch.nn.Parameter] = []
+    seen: set[int] = set()
+    for p in unwrap_model(model).parameters():
+        pid = id(p)
+        if pid in donor_set and pid not in seen and p.requires_grad:
+            seen.add(pid)
+            p.requires_grad_(False)
+            frozen.append(p)
+    return frozen
+
+
+def _snapshot_optimizer_state_by_param_id(optimizer: Any) -> tuple[dict[int, dict[str, Any]], dict[Any, Any], Any]:
+    state_map: dict[int, dict[str, Any]] = {}
+    sr_gens: dict[Any, Any] = {}
+    sr_triton_counter = getattr(optimizer, "_sr_triton_counter", None)
+    if hasattr(optimizer, "core_optimizer") or hasattr(optimizer, "engram_optimizer"):
+        for sub_name in ("core_optimizer", "engram_optimizer"):
+            sub = getattr(optimizer, sub_name, None)
+            if sub is not None and hasattr(sub, "state"):
+                for p, st in sub.state.items():
+                    if st:
+                        state_map[id(p)] = dict(st)
+    elif hasattr(optimizer, "state"):
+        for p, st in optimizer.state.items():
+            if st:
+                state_map[id(p)] = dict(st)
+    if getattr(optimizer, "_sr_generators", None):
+        sr_gens = dict(optimizer._sr_generators)
+    return state_map, sr_gens, sr_triton_counter
+
+
+def _restore_optimizer_state_by_param_id(
+    optimizer: Any,
+    state_map: Mapping[int, dict[str, Any]],
+    sr_gens: Mapping[Any, Any],
+    sr_triton_counter: Any = None,
+) -> int:
+    restored = 0
+    if hasattr(optimizer, "core_optimizer") or hasattr(optimizer, "engram_optimizer"):
+        for sub_name in ("core_optimizer", "engram_optimizer"):
+            sub = getattr(optimizer, sub_name, None)
+            if sub is None:
+                continue
+            for grp in sub.param_groups:
+                for p in grp["params"]:
+                    st = state_map.get(id(p))
+                    if st is not None:
+                        sub.state[p] = dict(st)
+                        restored += 1
+    else:
+        for grp in optimizer.param_groups:
+            for p in grp["params"]:
+                st = state_map.get(id(p))
+                if st is not None:
+                    optimizer.state[p] = dict(st)
+                    restored += 1
+    if sr_gens and hasattr(optimizer, "_sr_generators"):
+        optimizer._sr_generators.update(sr_gens)
+    if sr_triton_counter is not None and hasattr(optimizer, "_sr_triton_counter"):
+        optimizer._sr_triton_counter = sr_triton_counter
+    return restored
+
+
+def peek_s3_resume_unfrozen(
+    resume_file: Path | None,
+    *,
+    growth_warmup_steps: int,
+    trust_legacy_pickle: bool = False,
+) -> bool | None:
+    """Inspect a resume state (CPU, ``mmap=False``) to determine whether S3 donor params are already unfrozen.
+
+    Returns ``True`` if post-unfreeze, ``False`` if still in growth warmup, or ``None`` if no resume state.
+    Uses ``extra["s3_donor_unfrozen"]`` when present; falls back to ``step > growth_warmup_steps`` when absent
+    (distinguishing end-of-step ``W-1`` pre-unfreeze from mid-step ``W`` post-unfreeze whenever recorded).
+    """
+    if resume_file is None or growth_warmup_steps <= 0:
+        return None
+    from orrery.checkpointing import load_state_file
+
+    raw = load_state_file(
+        resume_file,
+        map_location="cpu",
+        mmap=False,
+        trust_legacy_pickle=trust_legacy_pickle,
+    )
+    if not isinstance(raw, dict):
+        return None
+    extra = raw.get("extra")
+    if isinstance(extra, dict) and "s3_donor_unfrozen" in extra:
+        return bool(extra["s3_donor_unfrozen"])
+    saved_step = int(raw.get("step", 0))
+    return saved_step > int(growth_warmup_steps)
+
+
+def unfreeze_donor_and_rebuild_optimizer(
+    model: torch.nn.Module,
+    optimizer: Any,
+    *,
+    frozen_donor_params: Sequence[torch.nn.Parameter],
+    donor_param_ids: Collection[int],
+    donor_lr_mult: float,
+    build_optimizer_fn: Callable[..., Any],
+) -> tuple[Any, list[float], list[float], list[torch.nn.Parameter], set[int], int]:
+    """End S3 growth warmup: unfreeze donor params, rebuild optimizer with ``donor_lr_mult``, preserve growth state."""
+    state_map, sr_gens, sr_triton_counter = _snapshot_optimizer_state_by_param_id(optimizer)
+    for p in frozen_donor_params:
+        p.requires_grad_(True)
+    new_opt = build_optimizer_fn(donor_param_ids=donor_param_ids, donor_lr_mult=donor_lr_mult)
+    restored = _restore_optimizer_state_by_param_id(new_opt, state_map, sr_gens, sr_triton_counter)
+    new_clip_params = core_parameters(model)
+    new_clip_ids = {id(p) for p in new_clip_params}
+    new_base_lrs = [g["lr"] for g in new_opt.param_groups]
+    new_base_wds = [g["weight_decay"] for g in new_opt.param_groups]
+    return new_opt, new_base_lrs, new_base_wds, new_clip_params, new_clip_ids, restored
 
 
 def _compute_lexical_train_refs(
@@ -3796,6 +4060,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "save recompute; 1 = checkpoint all). Needs OrreryModel.set_checkpoint_skip_layers.",
     )
     parser.add_argument(
+        "--grad-checkpoint-layers", type=str, default=None, metavar="RANGES",
+        help="With --grad-checkpoint (full mode, --grad-checkpoint-every 1): zero-based stack indices/ranges to "
+             "full-block checkpoint (e.g. '1-14' or '0,2,4-10').",
+    )
+    parser.add_argument(
+        "--grad-checkpoint-attn-layers", type=str, default=None, metavar="RANGES",
+        help="With --grad-checkpoint (full mode, --grad-checkpoint-every 1): zero-based stack indices/ranges to "
+             "checkpoint attention sub-block only while keeping FFN uncheckpointed (e.g. '15-23').",
+    )
+    parser.add_argument(
+        "--grad-checkpoint-ffn-layers", type=str, default=None, metavar="RANGES",
+        help="With --grad-checkpoint (full mode, --grad-checkpoint-every 1): zero-based stack indices/ranges to "
+             "checkpoint FFN sub-block only while keeping attention uncheckpointed.",
+    )
+    parser.add_argument(
         "--fused-projections",
         action="store_true",
         default=False,
@@ -4040,6 +4319,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Depth-upcycle warmup mode: freeze all except selected model.trunk layers. Pass comma-separated indices "
         "(e.g. '1,5,9,13') or 'growth' to read inserted_layer_indices from <resume>/growth.json.",
+    )
+    parser.add_argument(
+        "--donor-lr-mult",
+        type=float,
+        default=1.0,
+        metavar="M",
+        help="S3 differential depth-upcycle schedule: scale learning rate on non-growth donor parameter groups "
+        "by M (0 < M <= 1.0; e.g. 0.35) while keeping growth layers at 1.0x.",
+    )
+    parser.add_argument(
+        "--growth-warmup-steps",
+        type=int,
+        default=0,
+        metavar="W",
+        help="S3 differential depth-upcycle schedule: freeze non-growth donor layers for steps < W (growth layers "
+        "update at 1.0x LR), then unfreeze donor layers at step W with --donor-lr-mult.",
     )
     parser.add_argument(
         "--train-expert-force-route",
@@ -4646,6 +4941,9 @@ def _fit_receipt(args: argparse.Namespace, ns_bucket_bytes: int | None) -> dict[
         "autocast_cache_enabled": not ckpt,
         "grad_checkpoint_every": int(getattr(args, "grad_checkpoint_every", 1)) if ckpt else None,
         "grad_checkpoint_mode": str(getattr(args, "grad_checkpoint_mode", "full")) if ckpt else None,
+        "grad_checkpoint_layers": getattr(args, "grad_checkpoint_layers", None) if ckpt else None,
+        "grad_checkpoint_attn_layers": getattr(args, "grad_checkpoint_attn_layers", None) if ckpt else None,
+        "grad_checkpoint_ffn_layers": getattr(args, "grad_checkpoint_ffn_layers", None) if ckpt else None,
         "fused_projections": bool(getattr(args, "fused_projections", False)),
     }
 
@@ -4710,6 +5008,23 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 if not _part or not (_part.isascii() and _part.isdigit()):
                     problems.append(f"--train-layers contains invalid layer index {_part!r}")
                     break
+    donor_lr_mult = float(getattr(args, "donor_lr_mult", 1.0))
+    if not (math.isfinite(donor_lr_mult) and 0.0 < donor_lr_mult <= 1.0):
+        problems.append(f"--donor-lr-mult must be finite and in (0, 1], got {getattr(args, 'donor_lr_mult', 1.0)}")
+    growth_warmup_steps = int(getattr(args, "growth_warmup_steps", 0) or 0)
+    if growth_warmup_steps < 0:
+        problems.append(f"--growth-warmup-steps must be >= 0, got {growth_warmup_steps}")
+    if donor_lr_mult < 1.0 or growth_warmup_steps > 0:
+        if args.train_expert is not None:
+            problems.append("--donor-lr-mult / --growth-warmup-steps cannot be combined with --train-expert")
+        if getattr(args, "tune", "full") != "full":
+            problems.append(
+                f"--donor-lr-mult / --growth-warmup-steps cannot be combined with --tune {args.tune}"
+            )
+        if growth_warmup_steps > 0 and int(getattr(args, "world_size", 1) or 1) > 1:
+            problems.append(
+                "--growth-warmup-steps > 0 is not supported with DDP (--world-size > 1, find_unused_parameters=False)"
+            )
     if getattr(args, "router_bias_update_speed", None) is not None:
         _rbs = float(args.router_bias_update_speed)
         if not (math.isfinite(_rbs) and _rbs >= 0.0):
@@ -4766,6 +5081,36 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             f"--grad-checkpoint-mode {ckpt_mode} selects how checkpointed blocks save activations, "
             "so it needs --grad-checkpoint (without it no block is checkpointed)"
         )
+    explicit_ckpt_specs = {
+        "--grad-checkpoint-layers": getattr(args, "grad_checkpoint_layers", None),
+        "--grad-checkpoint-attn-layers": getattr(args, "grad_checkpoint_attn_layers", None),
+        "--grad-checkpoint-ffn-layers": getattr(args, "grad_checkpoint_ffn_layers", None),
+    }
+    if any(v is not None for v in explicit_ckpt_specs.values()):
+        if not getattr(args, "grad_checkpoint", False):
+            problems.append("Explicit --grad-checkpoint-*-layers flags require --grad-checkpoint")
+        if getattr(args, "grad_checkpoint_every", 1) != 1:
+            problems.append("Explicit --grad-checkpoint-*-layers flags cannot be combined with --grad-checkpoint-every > 1")
+        if ckpt_mode != "full":
+            problems.append("Explicit --grad-checkpoint-*-layers flags require --grad-checkpoint-mode full")
+        from orrery.modeling_orrery import parse_layer_range_spec
+
+        assigned_ckpt: dict[int, str] = {}
+        for flag_name, raw_spec in explicit_ckpt_specs.items():
+            if raw_spec is None:
+                continue
+            try:
+                parsed_idxs = parse_layer_range_spec(raw_spec, flag_name=flag_name)
+            except ValueError as exc:
+                problems.append(str(exc))
+                continue
+            for idx in parsed_idxs:
+                if idx in assigned_ckpt:
+                    problems.append(
+                        f"Layer {idx} appears in both {assigned_ckpt[idx]} and {flag_name}; sets must be disjoint"
+                    )
+                    break
+                assigned_ckpt[idx] = flag_name
     at_least("--ns-bucket-mib", getattr(args, "ns_bucket_mib", None), 0)
     at_least("--max-params", args.max_params, 1)
     at_least("--wall-margin-seconds", args.wall_margin_seconds, 0)
@@ -6492,6 +6837,11 @@ def _main_body(
 
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     resolved_train_layers: list[int] | None = None
+    donor_lr_mult = float(getattr(args, "donor_lr_mult", 1.0))
+    growth_warmup_steps = int(getattr(args, "growth_warmup_steps", 0) or 0)
+    s3_growth_indices: list[int] | None = None
+    s3_donor_param_ids: set[int] = set()
+    s3_frozen_donor_params: list[torch.nn.Parameter] = []
     if args.train_expert is not None:
         force_route = bool(getattr(args, "train_expert_force_route", False))
         model.freeze_for_expert(
@@ -6626,6 +6976,21 @@ def _main_body(
         if getattr(args, "grad_checkpoint_every", 1) > 1:
             kept = apply_selective_checkpoint(model, args.grad_checkpoint_every)
             print(f"Selective checkpointing: {len(kept)} blocks keep activations (every {args.grad_checkpoint_every}th)", flush=True)
+        explicit_plan = apply_explicit_selective_checkpoint(
+            model,
+            full_layers=getattr(args, "grad_checkpoint_layers", None),
+            attn_layers=getattr(args, "grad_checkpoint_attn_layers", None),
+            ffn_layers=getattr(args, "grad_checkpoint_ffn_layers", None),
+        )
+        if explicit_plan is not None:
+            n_full = sum(1 for k in explicit_plan if k == "full_block")
+            n_attn = sum(1 for k in explicit_plan if k == "attn_only")
+            n_ffn = sum(1 for k in explicit_plan if k == "ffn_only")
+            print(
+                f"Selective checkpointing (explicit): full={n_full}, attn_only={n_attn}, ffn_only={n_ffn}, "
+                f"none={len(explicit_plan) - n_full - n_attn - n_ffn}",
+                flush=True,
+            )
 
     any_lowprec = (
         lowprec_opts["sr_bf16_weights"]
@@ -6825,31 +7190,90 @@ def _main_body(
         if args.optimizer == "muon"
         else None
     }
-    if args.optimizer == "muon":
-        optimizer: Any = HybridMuonAdamW.from_model(
+    s3_resumed_unfrozen: bool | None = None
+    if donor_lr_mult < 1.0 or growth_warmup_steps > 0:
+        s3_growth_indices = resolve_growth_layer_indices(
             model,
-            adam_lr=args.adam_lr,
-            muon_lr=args.muon_lr,
-            weight_decay=args.weight_decay,
-            engram_lr=args.engram_lr,
-            batched_ns=not args.no_batched_ns,
-            ns_bucket_bytes=ns_cap["bytes"],
-            compile_ns=args.compile_ns,
-            ns_mode=str(getattr(args, "muon_ns_mode", "standard")),
-            sr_weights=lowprec_opts["sr_bf16_weights"],
-            samuon_rho=lowprec_opts["samuon_rho"],
-            int8_block_size=int(getattr(args, "muon_int8_block_size", 2048)),
-            sr_seed_salt=pp_active["sr_seed_salt"],
-            small_block_fp32_dim=int(pp_active.get("muon_small_block_fp32_dim", 0)),
-            **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
+            resume_dir=args.resume,
+            train_layers_arg=getattr(args, "train_layers", None),
         )
-    else:
-        optimizer = build_fused_adamw_with_sparse_engram(
+        _s3_growth_ids, s3_donor_param_ids = classify_growth_donor_params(model, s3_growth_indices)
+        if growth_warmup_steps > 0 and resume_file is not None:
+            s3_resumed_unfrozen = peek_s3_resume_unfrozen(
+                resume_file,
+                growth_warmup_steps=growth_warmup_steps,
+                trust_legacy_pickle=args.trust_legacy_state_pickle,
+            )
+        if growth_warmup_steps > 0 and not s3_resumed_unfrozen:
+            if resolved_train_layers is not None:
+                # --train-layers already froze donor params before placement; collect them for unfreeze at step W.
+                s3_frozen_donor_params = [
+                    p for p in unwrap_model(model).parameters() if id(p) in s3_donor_param_ids and not p.requires_grad
+                ]
+            else:
+                s3_frozen_donor_params = freeze_donor_params_for_growth_warmup(model, s3_donor_param_ids)
+            print(
+                f"S3 growth warmup active: freezing {len(s3_frozen_donor_params)} donor params for steps < "
+                f"{growth_warmup_steps} (growth_layers={s3_growth_indices}, donor_lr_mult={donor_lr_mult:g})",
+                flush=True,
+            )
+        elif s3_resumed_unfrozen:
+            # Post-unfreeze resume: ensure donor params are trainable so optimizer matches saved param_groups.
+            for p in unwrap_model(model).parameters():
+                if id(p) in s3_donor_param_ids and not p.requires_grad:
+                    p.requires_grad_(True)
+            print(
+                f"S3 resuming post-warmup (donor already unfrozen): donor_lr_mult={donor_lr_mult:g} "
+                f"(growth_layers={s3_growth_indices}, donor_params={len(s3_donor_param_ids)})",
+                flush=True,
+            )
+        else:
+            print(
+                f"S3 differential donor-LR active from step 0: donor_lr_mult={donor_lr_mult:g} "
+                f"(growth_layers={s3_growth_indices}, growth_params={len(_s3_growth_ids)}, "
+                f"donor_params={len(s3_donor_param_ids)})",
+                flush=True,
+            )
+
+    def _build_main_optimizer(
+        *,
+        donor_param_ids: Collection[int] | None = None,
+        donor_lr_mult_override: float = 1.0,
+    ) -> Any:
+        if args.optimizer == "muon":
+            return HybridMuonAdamW.from_model(
+                model,
+                adam_lr=args.adam_lr,
+                muon_lr=args.muon_lr,
+                weight_decay=args.weight_decay,
+                engram_lr=args.engram_lr,
+                batched_ns=not args.no_batched_ns,
+                ns_bucket_bytes=ns_cap["bytes"],
+                compile_ns=args.compile_ns,
+                ns_mode=str(getattr(args, "muon_ns_mode", "standard")),
+                sr_weights=lowprec_opts["sr_bf16_weights"],
+                samuon_rho=lowprec_opts["samuon_rho"],
+                int8_block_size=int(getattr(args, "muon_int8_block_size", 2048)),
+                sr_seed_salt=pp_active["sr_seed_salt"],
+                small_block_fp32_dim=int(pp_active.get("muon_small_block_fp32_dim", 0)),
+                donor_lr_mult=donor_lr_mult_override,
+                donor_param_ids=donor_param_ids,
+                **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
+            )
+        return build_fused_adamw_with_sparse_engram(
             model,
             lr=args.adam_lr,
             weight_decay=args.weight_decay,
             engram_lr=args.engram_lr,
+            donor_lr_mult=donor_lr_mult_override,
+            donor_param_ids=donor_param_ids,
         )
+
+    s3_warmup_active = bool(growth_warmup_steps > 0 and s3_donor_param_ids and not s3_resumed_unfrozen)
+    optimizer: Any = _build_main_optimizer(
+        donor_param_ids=s3_donor_param_ids if (s3_donor_param_ids and not s3_warmup_active) else None,
+        donor_lr_mult_override=donor_lr_mult if (s3_donor_param_ids and not s3_warmup_active) else 1.0,
+    )
     snoo_opts = snoo_opts_from_args(args)
     snoo: SNOOOuterOptimizer | None = None
 
@@ -7119,6 +7543,8 @@ def _main_body(
         "train_expert": args.train_expert,
         **({"train_expert_force_route": True} if getattr(args, "train_expert_force_route", False) else {}),
         "train_layers": resolved_train_layers,
+        "donor_lr_mult": donor_lr_mult,
+        "growth_warmup_steps": growth_warmup_steps,
         **({"tune": args.tune} if getattr(args, "tune", "full") != "full" else {}),
         "seed": args.seed,
         "architecture": {
@@ -7342,6 +7768,9 @@ def _main_body(
                 saved_cfg.setdefault("fused_projections", False)
                 # States written before --train-layers existed trained all layers (None).
                 saved_cfg.setdefault("train_layers", None)
+                # States written before S3 differential donor-LR flags existed used 1.0x / 0 warmup.
+                saved_cfg.setdefault("donor_lr_mult", 1.0)
+                saved_cfg.setdefault("growth_warmup_steps", 0)
                 # States written with --tune full omit "tune" from run_config; normalize both sides for bilateral check.
                 saved_cfg.setdefault("tune", "full")
                 current_cfg = {
@@ -8160,6 +8589,11 @@ def _main_body(
                                 "save_reason": reason,
                                 "ns_bucket_bytes": ns_cap["bytes"],
                                 "nonfinite_skipped_total": nonfinite_skipped_total,
+                                **(
+                                    {"s3_donor_unfrozen": bool(not s3_warmup_active)}
+                                    if (donor_lr_mult < 1.0 or growth_warmup_steps > 0)
+                                    else {}
+                                ),
                                 **({"resume_global_tokens": resume_gt_record} if resume_gt_record is not None else {}),
                                 **({"resume_rewarmup": rewarm_record} if rewarm_record is not None else {}),
                                 **({"snoo_state": snoo.state_dict()} if snoo is not None else {}),
@@ -8360,6 +8794,36 @@ def _main_body(
                     )
                 if profile_n > 0 and step == profile_start and not profile_state["done"] and profile_state["prof"] is None:
                     _profile_begin()
+
+                if s3_warmup_active and step >= growth_warmup_steps:
+                    optimizer, base_lrs, base_wds, clip_params, clip_param_ids, _s3_restored = (
+                        unfreeze_donor_and_rebuild_optimizer(
+                            model,
+                            optimizer,
+                            frozen_donor_params=s3_frozen_donor_params,
+                            donor_param_ids=s3_donor_param_ids,
+                            donor_lr_mult=donor_lr_mult,
+                            build_optimizer_fn=lambda *, donor_param_ids, donor_lr_mult: _build_main_optimizer(
+                                donor_param_ids=donor_param_ids,
+                                donor_lr_mult_override=donor_lr_mult,
+                            ),
+                        )
+                    )
+                    if args.sync_optimizer_timing:
+                        optimizer.sync_timing = True
+                    s3_warmup_active = False
+                    print(
+                        f"S3 growth warmup ended at step {step + 1}: unfroze {len(s3_frozen_donor_params)} donor "
+                        f"params at donor_lr_mult={donor_lr_mult:g} (preserved {_s3_restored} growth states)",
+                        flush=True,
+                    )
+                    _log_event(
+                        "s3_donor_unfreeze",
+                        step=step + 1,
+                        unfrozen_donor_params=len(s3_frozen_donor_params),
+                        preserved_growth_states=_s3_restored,
+                        donor_lr_mult=donor_lr_mult,
+                    )
 
                 if token_keyed and diloco_coord is not None:
                     actual_pos = diloco_coord.global_tokens_seen + diloco_round_tokens

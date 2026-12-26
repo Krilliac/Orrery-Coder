@@ -3788,6 +3788,147 @@ class OrreryBlock(nn.Module):
             out_items.append(router_logits_out)
         return tuple(out_items)
 
+    def _forward_partial_checkpoint(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        partial_kind: str,
+        slot_idx: int = 0,
+        force_recurrent: bool = False,
+        cur_mask: torch.Tensor | None = None,
+        kv_mask: torch.Tensor | None = None,
+        attn_ctx: _AttnForwardCtx | None = None,
+        value_embed: torch.Tensor | None = None,
+        v_first_in: torch.Tensor | None = None,
+        return_v_first: bool = False,
+        return_expert_load: bool = False,
+        prev_router_logits: torch.Tensor | None = None,
+        return_router_logits: bool = False,
+    ) -> tuple:
+        """Exact non-reentrant partial checkpointing for ``attn_only`` or ``ffn_only``."""
+        if partial_kind not in ("attn_only", "ffn_only"):
+            raise ValueError(f"partial_kind must be 'attn_only' or 'ffn_only', got {partial_kind!r}")
+
+        def _attn_fn(h: torch.Tensor, vf_in: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+            normed = self.attn_norm(h)
+            vf_out: torch.Tensor | None = vf_in
+            if self.layer_type == "deltanet":
+                mixed_t = self.mixer(
+                    normed,
+                    cache=None,
+                    slot_idx=slot_idx,
+                    use_cache=False,
+                    force_recurrent=force_recurrent,
+                    attention_mask=cur_mask,
+                )
+            else:
+                gqa_kwargs = {} if attn_ctx is None else {"attn_ctx": attn_ctx}
+                if value_embed is not None:
+                    gqa_kwargs["value_embed"] = value_embed
+                if return_v_first:
+                    gqa_kwargs["v_first_in"] = vf_in
+                    gqa_kwargs["return_v_first"] = True
+                gqa_res = self.mixer(
+                    normed,
+                    cos=cos,
+                    sin=sin,
+                    cache=None,
+                    slot_idx=slot_idx,
+                    use_cache=False,
+                    attention_mask=kv_mask,
+                    **gqa_kwargs,
+                )
+                if return_v_first:
+                    mixed_t, vf_out = gqa_res
+                else:
+                    mixed_t = gqa_res
+            if self.resid_dropout > 0.0:
+                mixed_t = F.dropout(mixed_t, p=self.resid_dropout, training=self.training)
+            vf_ret = h.new_zeros(()) if vf_out is None else vf_out
+            return mixed_t, vf_ret
+
+        if partial_kind == "attn_only":
+            mixed, vf_ret = torch.utils.checkpoint.checkpoint(
+                _attn_fn, hidden_states, v_first_in, use_reentrant=False
+            )
+            v_first_out: torch.Tensor | None = vf_ret if return_v_first else v_first_in
+        else:
+            mixed, vf_ret = _attn_fn(hidden_states, v_first_in)
+            v_first_out = vf_ret if return_v_first else v_first_in
+
+        if self._rocm_fused_ops:
+            rocm_ops = _cached_fused_rocm_ops(optional=True)
+            if rocm_ops is not None:
+                hidden_states, ffn_in = rocm_ops.fused_residual_rmsnorm(
+                    hidden_states, mixed, self.ffn_norm.weight, self.ffn_norm.eps
+                )
+            else:
+                hidden_states = hidden_states + mixed
+                ffn_in = self.ffn_norm(hidden_states)
+        else:
+            hidden_states = hidden_states + mixed
+            ffn_in = self.ffn_norm(hidden_states)
+
+        def _ffn_fn(
+            h_in: torch.Tensor, prev_rl: torch.Tensor | None
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            ffn_extra_kw: dict[str, Any] = {}
+            if prev_rl is not None:
+                ffn_extra_kw["prev_router_logits"] = prev_rl
+            if return_router_logits:
+                ffn_extra_kw["return_router_logits"] = True
+            rl_out: torch.Tensor | None = None
+            lv_out: torch.Tensor | None = None
+            if return_expert_load and return_router_logits:
+                out_f, aux_f, lv_out, rl_out = self.ffn(
+                    h_in,
+                    attention_mask=cur_mask,
+                    record_expert_load=False,
+                    return_expert_load=True,
+                    **ffn_extra_kw,
+                )
+            elif return_expert_load:
+                out_f, aux_f, lv_out = self.ffn(
+                    h_in,
+                    attention_mask=cur_mask,
+                    record_expert_load=False,
+                    return_expert_load=True,
+                    **ffn_extra_kw,
+                )
+            elif return_router_logits:
+                out_f, aux_f, rl_out = self.ffn(
+                    h_in,
+                    attention_mask=cur_mask,
+                    **ffn_extra_kw,
+                )
+            else:
+                out_f, aux_f = self.ffn(h_in, attention_mask=cur_mask, **ffn_extra_kw)
+            if self.resid_dropout > 0.0:
+                out_f = F.dropout(out_f, p=self.resid_dropout, training=self.training)
+            aux_ret = h_in.new_zeros(()) if aux_f is None else aux_f
+            lv_ret = h_in.new_zeros(()) if lv_out is None else lv_out
+            rl_ret = h_in.new_zeros(()) if rl_out is None else rl_out
+            return out_f, aux_ret, lv_ret, rl_ret
+
+        if partial_kind == "ffn_only":
+            ffn_out, aux_loss, lv_ret, rl_ret = torch.utils.checkpoint.checkpoint(
+                _ffn_fn, ffn_in, prev_router_logits, use_reentrant=False
+            )
+        else:
+            ffn_out, aux_loss, lv_ret, rl_ret = _ffn_fn(ffn_in, prev_router_logits)
+
+        hidden_states = hidden_states + ffn_out
+        out_items: list[Any] = [hidden_states, aux_loss]
+        if return_v_first:
+            out_items.append(v_first_out)
+        if return_expert_load:
+            out_items.append(lv_ret)
+        if return_router_logits:
+            out_items.append(rl_ret)
+        return tuple(out_items)
+
 
 def unwrap_compiled_model(model: nn.Module) -> nn.Module:
     """Unwrap a torch.compile-wrapped model and any compiled submodules in-place."""
@@ -3808,6 +3949,55 @@ def unwrap_compiled_model(model: nn.Module) -> nn.Module:
 
 
 GRAD_CHECKPOINT_MODES: tuple[str, ...] = ("full", "sac")
+
+
+def parse_layer_range_spec(raw: str, *, flag_name: str = "layers") -> list[int]:
+    """Parse ASCII zero-based stack layer range specs such as ``'1-14'`` or ``'0,2,4-10'``.
+
+    Fails closed on empty strings, whitespace-only segments, non-ASCII characters,
+    negative/reversed ranges, malformed hyphenation, and duplicate indices.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"{flag_name} must be a string range spec, got {type(raw).__name__}")
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"{flag_name} must be a non-empty layer range spec")
+    out: list[int] = []
+    seen: set[int] = set()
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok or not tok.isascii():
+            raise ValueError(f"Invalid {flag_name} segment {part!r} in {raw!r}")
+        if "-" in tok:
+            bounds = tok.split("-")
+            if len(bounds) != 2:
+                raise ValueError(f"Invalid range {tok!r} in {flag_name}: {raw!r}")
+            lo_s, hi_s = bounds[0].strip(), bounds[1].strip()
+            if not (lo_s and hi_s and lo_s.isdecimal() and hi_s.isdecimal()):
+                raise ValueError(f"Invalid range bounds {tok!r} in {flag_name}: {raw!r}")
+            if len(lo_s) > 6 or len(hi_s) > 6:
+                raise ValueError(f"Range bound exceeds 6-digit limit {tok!r} in {flag_name}: {raw!r}")
+            lo, hi = int(lo_s), int(hi_s)
+            if lo > 4096 or hi > 4096 or (hi - lo) > 4096:
+                raise ValueError(f"Range {tok!r} exceeds max index/span 4096 in {flag_name}: {raw!r}")
+            if hi < lo:
+                raise ValueError(f"Reversed range {tok!r} in {flag_name}: {raw!r}")
+            seq = range(lo, hi + 1)
+        else:
+            if not tok.isdecimal():
+                raise ValueError(f"Invalid layer index {tok!r} in {flag_name}: {raw!r}")
+            if len(tok) > 6:
+                raise ValueError(f"Layer index exceeds 6-digit limit {tok!r} in {flag_name}: {raw!r}")
+            idx_val = int(tok)
+            if idx_val > 4096:
+                raise ValueError(f"Layer index {idx_val} exceeds max 4096 in {flag_name}: {raw!r}")
+            seq = (idx_val,)
+        for idx in seq:
+            if idx in seen:
+                raise ValueError(f"Duplicate layer index {idx} in {flag_name}: {raw!r}")
+            seen.add(idx)
+            out.append(idx)
+    return out
 
 
 def _build_sac_save_ops() -> frozenset[Any]:
@@ -4385,7 +4575,7 @@ def _load_model_with_unloaded_inactive_experts(
             raise ValueError(f"Invalid or empty weight_map in {idx_path}")
         rbase = os.path.normcase(os.path.realpath(str(ckpt_dir)))
         rpfx = rbase if rbase.endswith(os.sep) else rbase + os.sep
-        st_files: list[Path] = []
+        st_files: list[tuple[Path, str | None]] = []
         for sname_raw in sorted(set(wm.values())):
             sname = _validate_shard_name(sname_raw)
             joined_raw = ckpt_dir / sname
@@ -4393,9 +4583,9 @@ def _load_model_with_unloaded_inactive_experts(
             rs = os.path.normcase(os.path.realpath(str(joined_raw)))
             if not rs.startswith(rpfx) or os.path.dirname(rs) != rbase:
                 raise ValueError(f"Shard {sname!r} resolves outside checkpoint root {rbase}")
-            st_files.append(Path(rs))
+            st_files.append((Path(rs), sname))
     elif single_st.is_file():
-        st_files = [single_st]
+        st_files = [(single_st, None)]
     else:
         raise FileNotFoundError(
             f"active_routed_expert_only requires safetensors checkpoint in {ckpt_dir}"
@@ -4405,17 +4595,18 @@ def _load_model_with_unloaded_inactive_experts(
     unloaded_manifest: dict[str, dict[str, Any]] = {}
     has_fused = False
 
-    for sf in st_files:
+    for sf, expected_sname in st_files:
         _assert_no_symlink_or_reparse_chain(sf, label="checkpoint shard")
         if not sf.is_file():
             raise FileNotFoundError(f"Checkpoint shard missing: {sf}")
         hdr, data_start, fsize = _read_st_hdr(sf)
-        sf_name = sf.name
+        # Preserve original weight_map shard casing on case-insensitive Windows paths.
+        sf_name = expected_sname if expected_sname is not None else sf.name
         with _safe_open_ro_fd(sf, label="checkpoint shard") as fh:
             for raw_key, tmeta in hdr.items():
                 if raw_key == "__metadata__":
                     continue
-                if wm is not None and wm.get(raw_key) != sf_name:
+                if wm is not None and wm.get(raw_key) != expected_sname:
                     continue
                 clean_key = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
                 dt_name = str(tmeta["dtype"])
@@ -4928,6 +5119,9 @@ class OrreryModel(OrreryPreTrainedModel):
         normalize_delta_config(config)
         validate_core_v2_config(config)
         super().__init__(config)
+        # Per-block partial activation checkpointing (runtime-only, never serialised;
+        # maps stack position -> "attn_only" | "ffn_only"). Instance dict (not mutable class default).
+        self.checkpoint_partial_layers: dict[int, str] = {}
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.embed_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if getattr(config, "embed_norm", False) else None
@@ -5202,6 +5396,49 @@ class OrreryModel(OrreryPreTrainedModel):
             raise ValueError(f"checkpoint_mode must be one of {GRAD_CHECKPOINT_MODES}, got {mode!r}")
         self.checkpoint_mode = mode
 
+    def configure_selective_checkpointing(
+        self,
+        *,
+        full_layers: Collection[int] = (),
+        attn_layers: Collection[int] = (),
+        ffn_layers: Collection[int] = (),
+    ) -> list[str]:
+        """Configure disjoint per-block ``full_block`` / ``attn_only`` / ``ffn_only`` activation checkpointing.
+
+        Runtime-only and exact (``use_reentrant=False``). Requires ``gradient_checkpointing`` enabled,
+        ``checkpoint_mode == "full"``, no ``checkpoint_skip_layers``, and a linear stack.
+        """
+        n_stack = len(self._stack_blocks())
+        plan: dict[int, str] = {}
+        for kind, group in (("full_block", full_layers), ("attn_only", attn_layers), ("ffn_only", ffn_layers)):
+            for idx in group:
+                if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < n_stack):
+                    raise ValueError(
+                        f"Selective checkpoint index {idx!r} out of range: stack positions are 0..{n_stack - 1}"
+                    )
+                if idx in plan:
+                    raise ValueError(
+                        f"Layer {idx} assigned multiple checkpoint kinds ({plan[idx]!r} and {kind!r}); "
+                        "layer sets must be mutually exclusive"
+                    )
+                plan[idx] = kind
+        if not self.gradient_checkpointing:
+            raise ValueError("configure_selective_checkpointing requires gradient_checkpointing enabled")
+        if self.checkpoint_mode != "full":
+            raise ValueError(
+                f"configure_selective_checkpointing requires checkpoint_mode='full', got {self.checkpoint_mode!r}"
+            )
+        if self.checkpoint_skip_layers:
+            raise ValueError("configure_selective_checkpointing cannot be combined with checkpoint_skip_layers")
+        blockers = self.split_blockers()
+        if blockers:
+            raise ValueError(f"configure_selective_checkpointing requires a linear stack; blockers={blockers}")
+        self.set_checkpoint_layers([i for i, kind in plan.items() if kind == "full_block"])
+        self.checkpoint_partial_layers = {
+            i: kind for i, kind in plan.items() if kind in ("attn_only", "ffn_only")
+        }
+        return [plan.get(i, "none") for i in range(n_stack)]
+
     def _wants_checkpoint(self, block: nn.Module, stack_idx: int | None, layers: frozenset[int] | None) -> bool:
         skip = self.checkpoint_skip_layers
         if layers is None and not skip:
@@ -5235,6 +5472,65 @@ class OrreryModel(OrreryPreTrainedModel):
         ctx_kwargs: dict[str, Any] = {} if attn_ctx is None else {"attn_ctx": attn_ctx}
         if value_embed is not None:
             ctx_kwargs["value_embed"] = value_embed
+        partial_kind: str | None = None
+        if (
+            self.checkpoint_partial_layers
+            and self.gradient_checkpointing
+            and self.training
+            and not use_cache
+            and not checkpoint
+        ):
+            raw_block = getattr(block, "_orig_mod", block)
+            stack_idx = next(
+                (i for i, b in enumerate(self._stack_blocks()) if getattr(b, "_orig_mod", b) is raw_block),
+                -1,
+            )
+            partial_kind = self.checkpoint_partial_layers.get(stack_idx)
+        if partial_kind is not None:
+            raw_block = getattr(block, "_orig_mod", block)
+            raw_ffn = _unwrap_block_ffn(raw_block)
+            track_vr = bool(attn_ctx is not None and attn_ctx.value_residual)
+            track_alf = bool(
+                raw_ffn is not None
+                and raw_ffn.num_experts > 1
+                and raw_ffn.use_aux_loss_free_router
+                and raw_ffn._active_branch_expert is None
+            )
+            p_kw = dict(ctx_kwargs)
+            if track_vr:
+                p_kw["v_first_in"] = attn_ctx.v_first
+                p_kw["return_v_first"] = True
+            if track_alf:
+                p_kw["return_expert_load"] = True
+            if prev_router_logits is not None:
+                p_kw["prev_router_logits"] = prev_router_logits
+            if return_router_logits:
+                p_kw["return_router_logits"] = True
+            p_res = raw_block._forward_partial_checkpoint(
+                x,
+                cos=cos,
+                sin=sin,
+                partial_kind=partial_kind,
+                slot_idx=slot_idx,
+                force_recurrent=force_recurrent,
+                cur_mask=cur_mask,
+                kv_mask=kv_mask,
+                **p_kw,
+            )
+            out = p_res[0]
+            aux = p_res[1]
+            tail_idx = 2
+            if track_vr:
+                attn_ctx.v_first = p_res[tail_idx]
+                tail_idx += 1
+            if track_alf and raw_ffn is not None:
+                raw_ffn._accumulate_expert_load_(p_res[tail_idx])
+                tail_idx += 1
+            router_logits_next = p_res[tail_idx] if return_router_logits else None
+            eff_aux = aux if self.config.num_experts > 1 else None
+            if return_router_logits:
+                return out, eff_aux, router_logits_next
+            return out, eff_aux
         if (
             self.gradient_checkpointing
             and self.training

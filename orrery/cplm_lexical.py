@@ -1624,6 +1624,8 @@ def encode_lexical_tables_csr(
         "orrery_cplm_lex_uni_cnts_dtype": u_cnt_dt,
         "orrery_cplm_lex_bi_cnts_dtype": b_cnt_dt,
     }
+    if score_encoding == SCORE_ENCODING_MKN_U16:
+        csr_meta["orrery_cplm_use_mkn_backoff"] = "1"
     if include_skip and s_k is not None and s_ip_u64 is not None and s_i is not None and s_c is not None:
         s_ip = s_ip_u64.astype(ip_np_dt, copy=False)
         csr_tensors.update(
@@ -1818,6 +1820,59 @@ def _validate_and_unpack_one_csr_table(
     )
 
 
+def _validate_lexical_feature_metadata(
+    metadata: Mapping[str, str],
+    *,
+    lex_fmt: str | None,
+    score_encoding: str,
+    label: str,
+) -> None:
+    """Enforce cross-repo Wave-14 lane08 feature/encoding/provenance metadata invariants."""
+    dirichlet_flag = metadata.get("orrery_cplm_use_dirichlet_backoff")
+    mkn_flag = metadata.get("orrery_cplm_use_mkn_backoff")
+    skip_flag = metadata.get("orrery_cplm_use_skip_bigram")
+    morph_flag = metadata.get("orrery_cplm_use_subword_morphology")
+
+    # Ranks 2 & 3: dense_v1 does not support MKN backoff, skip-bigram, or subword morphology.
+    if lex_fmt == LEX_FORMAT_DENSE_V1 and (
+        mkn_flag == "1"
+        or skip_flag == "1"
+        or morph_flag == "1"
+        or score_encoding == SCORE_ENCODING_MKN_U16
+    ):
+        raise ValueError(
+            f"{label} declares orrery_cplm_lex_format={LEX_FORMAT_DENSE_V1!r} which does not support "
+            "use_mkn_backoff, use_skip_bigram, or use_subword_morphology (use 'csr_v1' or 'rans_v1')"
+        )
+
+    # Ranks 7, 13, 14 + strict binary flag check (Rank 26 alignment).
+    if mkn_flag not in (None, "", "0", "1"):
+        shown = repr(str(mkn_flag)[:64])
+        raise ValueError(f"{label} has invalid orrery_cplm_use_mkn_backoff={shown} (expected '0' or '1')")
+    if dirichlet_flag == "1" and mkn_flag == "1":
+        raise ValueError(
+            f"{label} declares both orrery_cplm_use_dirichlet_backoff=1 and "
+            "orrery_cplm_use_mkn_backoff=1 (mutually exclusive)"
+        )
+    if mkn_flag == "1" and score_encoding != SCORE_ENCODING_MKN_U16:
+        raise ValueError(
+            f"{label} declares orrery_cplm_use_mkn_backoff=1 but score_encoding={score_encoding!r} "
+            f"(expected {SCORE_ENCODING_MKN_U16!r})"
+        )
+    if score_encoding == SCORE_ENCODING_MKN_U16 and mkn_flag != "1":
+        shown = repr(str(mkn_flag)[:64]) if mkn_flag is not None else "None"
+        raise ValueError(
+            f"{label} declares score_encoding={SCORE_ENCODING_MKN_U16!r} but "
+            f"orrery_cplm_use_mkn_backoff={shown} (expected '1')"
+        )
+
+    # Rank 25: reject negative tokens_read and non-positive min_count in optional provenance metadata.
+    if "orrery_cplm_lex_tokens_read" in metadata:
+        _parse_strict_uint(metadata, "orrery_cplm_lex_tokens_read", allow_zero=True)
+    if "orrery_cplm_lex_min_count" in metadata:
+        _parse_strict_uint(metadata, "orrery_cplm_lex_min_count", allow_zero=False)
+
+
 def decode_lexical_tables_csr(
     tensors: Mapping[str, torch.Tensor],
     metadata: Mapping[str, str],
@@ -1850,11 +1905,12 @@ def decode_lexical_tables_csr(
     if score_encoding not in (SCORE_ENCODING_RAW, SCORE_ENCODING_MKN_U16):
         shown = repr(score_encoding[:64]) if isinstance(score_encoding, str) else repr(type(score_encoding).__name__)
         raise ValueError(f"Unsupported orrery_cplm_lex_score_encoding={shown}")
-    if metadata.get("orrery_cplm_use_mkn_backoff") == "1" and score_encoding != SCORE_ENCODING_MKN_U16:
-        raise ValueError(
-            f"CPLM CSR sidecar declares orrery_cplm_use_mkn_backoff=1 but score_encoding={score_encoding!r} "
-            f"(expected {SCORE_ENCODING_MKN_U16!r})"
-        )
+    _validate_lexical_feature_metadata(
+        metadata,
+        lex_fmt=fmt,
+        score_encoding=score_encoding,
+        label="CPLM CSR sidecar",
+    )
 
     has_skip_meta = any(k.startswith("orrery_cplm_lex_skip_") for k in metadata)
     has_skip_tensors = any(k in tensors for k in _LEX_SKIP_CSR_KEYS)
@@ -2052,6 +2108,16 @@ def _validate_dense_lexical_tables(
         if ov != "0":
             shown = repr(ov[:64]) if isinstance(ov, str) else repr(type(ov).__name__)
             raise ValueError(f"Refusing CPLM lexical sidecar with overlap_detected={shown}")
+    score_encoding = metadata.get("orrery_cplm_lex_score_encoding", SCORE_ENCODING_RAW)
+    if score_encoding not in (SCORE_ENCODING_RAW, SCORE_ENCODING_MKN_U16):
+        shown = repr(score_encoding[:64]) if isinstance(score_encoding, str) else repr(type(score_encoding).__name__)
+        raise ValueError(f"Unsupported orrery_cplm_lex_score_encoding={shown}")
+    _validate_lexical_feature_metadata(
+        metadata,
+        lex_fmt=metadata.get("orrery_cplm_lex_format"),
+        score_encoding=score_encoding,
+        label="Dense CPLM lexical sidecar",
+    )
     has_skip_tensors = any(k in tensors for k in _LEX_SKIP_BUFFER_KEYS)
     if metadata.get("orrery_cplm_use_skip_bigram") == "1" and not has_skip_tensors:
         raise ValueError("Dense CPLM lexical sidecar declares orrery_cplm_use_skip_bigram=1 but skip tensors are missing")
@@ -2136,20 +2202,6 @@ def _validate_dense_lexical_tables(
 
     if row_counts["uni"] == 0 and row_counts["bi"] == 0 and row_counts.get("skip", 0) == 0:
         raise ValueError("Dense CPLM lexical sidecar has all tables empty")
-
-    score_encoding = metadata.get("orrery_cplm_lex_score_encoding", SCORE_ENCODING_RAW)
-    if score_encoding not in (SCORE_ENCODING_RAW, SCORE_ENCODING_MKN_U16):
-        shown = repr(score_encoding[:64]) if isinstance(score_encoding, str) else repr(type(score_encoding).__name__)
-        raise ValueError(f"Unsupported orrery_cplm_lex_score_encoding={shown}")
-    if metadata.get("orrery_cplm_use_mkn_backoff") == "1" and score_encoding != SCORE_ENCODING_MKN_U16:
-        raise ValueError(
-            f"Dense CPLM lexical sidecar declares orrery_cplm_use_mkn_backoff=1 but score_encoding={score_encoding!r} "
-            f"(expected {SCORE_ENCODING_MKN_U16!r})"
-        )
-    if metadata.get("orrery_cplm_use_mkn_backoff") == "0" and score_encoding == SCORE_ENCODING_MKN_U16:
-        raise ValueError(
-            f"Dense CPLM lexical sidecar declares orrery_cplm_use_mkn_backoff=0 but score_encoding={score_encoding!r}"
-        )
 
     info: dict[str, Any] = {
         "format": metadata.get("orrery_cplm_lex_format", "dense_legacy"),
@@ -3204,6 +3256,12 @@ def decode_lexical_tables_rans(
         raise ValueError("CPLM rans_v1 sidecar requires explicit orrery_cplm_use_skip_bigram=1")
     if metadata.get("orrery_cplm_use_subword_morphology") != "1":
         raise ValueError("CPLM rans_v1 sidecar requires explicit orrery_cplm_use_subword_morphology=1")
+    _validate_lexical_feature_metadata(
+        metadata,
+        lex_fmt=fmt,
+        score_encoding=score_enc,
+        label="CPLM rans_v1 sidecar",
+    )
 
     vocab_size = _parse_strict_uint(metadata, "orrery_cplm_lex_vocab_size", allow_zero=False, max_val=32768)
     if expected_vocab_size is not None:

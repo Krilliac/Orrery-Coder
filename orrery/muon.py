@@ -29,7 +29,7 @@ import os
 import time
 import warnings
 from collections import defaultdict
-from typing import Any, Iterable
+from typing import Any, Collection, Iterable
 
 import torch
 from torch.optim import Optimizer
@@ -1914,6 +1914,8 @@ class HybridMuonAdamW(Optimizer):
         small_block_fp32_dim: int = 0,
         muon_gs: bool = False,
         wd_delay_frac: float = 0.0,
+        donor_lr_mult: float = 1.0,
+        donor_param_ids: Collection[int] | None = None,
     ) -> "HybridMuonAdamW":
         """Automatically partition parameters into Muon (2D hidden), AdamW (rest), and Sparse Engram.
 
@@ -1921,9 +1923,14 @@ class HybridMuonAdamW(Optimizer):
         untied output head. A multiplier of exactly 1.0 keeps the parameter in the shared no-decay group (the
         original layout); any other value moves it into its own group (still no weight decay). With tied
         embeddings the shared tensor is a single parameter and takes ``embed_lr_mult``.
+        ``donor_lr_mult`` (with ``donor_param_ids``) splits each group into growth (``1.0x``) and donor
+        (``donor_lr_mult``) sub-groups for S3 differential depth-upcycle schedules.
         """
         if embed_lr_mult <= 0.0 or lm_head_lr_mult <= 0.0:
             raise ValueError("embed_lr_mult and lm_head_lr_mult must be > 0")
+        if not (math.isfinite(donor_lr_mult) and 0.0 < donor_lr_mult <= 1.0):
+            raise ValueError(f"donor_lr_mult must be finite and in (0, 1], got {donor_lr_mult!r}")
+        donor_ids_set = frozenset(donor_param_ids) if donor_param_ids else frozenset()
         muon_params, adam_decay, adam_nodecay, engram_params = [], [], [], []
         embed_params: list[torch.nn.Parameter] = []
         head_params: list[torch.nn.Parameter] = []
@@ -1984,58 +1991,68 @@ class HybridMuonAdamW(Optimizer):
                 stacklevel=2,
             )
         engram_mod = _find_engram_module(model)
-        groups = []
-        if muon_params:
-            groups.append(
-                {
-                    "params": muon_params,
-                    "use_muon": True,
-                    "sparse_engram": False,
-                    "lr": muon_lr,
-                    "weight_decay": weight_decay,
-                }
-            )
-        if adam_decay:
-            groups.append(
-                {
-                    "params": adam_decay,
-                    "use_muon": False,
-                    "sparse_engram": False,
-                    "lr": adam_lr,
-                    "weight_decay": weight_decay,
-                }
-            )
-        if adam_nodecay:
-            groups.append(
-                {
-                    "params": adam_nodecay,
-                    "use_muon": False,
-                    "sparse_engram": False,
-                    "lr": adam_lr,
-                    "weight_decay": 0.0,
-                }
-            )
-        for mult, params in ((embed_lr_mult, embed_params), (lm_head_lr_mult, head_params)):
-            if params:
-                groups.append(
+
+        def _append_group(
+            out_groups: list[dict[str, Any]],
+            params: list[torch.nn.Parameter],
+            *,
+            use_muon: bool,
+            sparse_engram: bool,
+            lr_val: float,
+            wd_val: float,
+        ) -> None:
+            if not params:
+                return
+            if donor_ids_set and donor_lr_mult < 1.0:
+                g_params = [p for p in params if id(p) not in donor_ids_set]
+                d_params = [p for p in params if id(p) in donor_ids_set]
+                if g_params:
+                    out_groups.append(
+                        {
+                            "params": g_params,
+                            "use_muon": use_muon,
+                            "sparse_engram": sparse_engram,
+                            "lr": lr_val,
+                            "weight_decay": wd_val,
+                            "is_donor": False,
+                        }
+                    )
+                if d_params:
+                    out_groups.append(
+                        {
+                            "params": d_params,
+                            "use_muon": use_muon,
+                            "sparse_engram": sparse_engram,
+                            "lr": lr_val * donor_lr_mult,
+                            "weight_decay": wd_val,
+                            "is_donor": True,
+                        }
+                    )
+            else:
+                out_groups.append(
                     {
                         "params": params,
-                        "use_muon": False,
-                        "sparse_engram": False,
-                        "lr": adam_lr * mult,
-                        "weight_decay": 0.0,
+                        "use_muon": use_muon,
+                        "sparse_engram": sparse_engram,
+                        "lr": lr_val,
+                        "weight_decay": wd_val,
                     }
                 )
-        if engram_params:
-            groups.append(
-                {
-                    "params": engram_params,
-                    "use_muon": False,
-                    "sparse_engram": True,
-                    "lr": engram_lr if engram_lr is not None else adam_lr * 2.0,
-                    "weight_decay": 0.0,
-                }
-            )
+
+        groups: list[dict[str, Any]] = []
+        _append_group(groups, muon_params, use_muon=True, sparse_engram=False, lr_val=muon_lr, wd_val=weight_decay)
+        _append_group(groups, adam_decay, use_muon=False, sparse_engram=False, lr_val=adam_lr, wd_val=weight_decay)
+        _append_group(groups, adam_nodecay, use_muon=False, sparse_engram=False, lr_val=adam_lr, wd_val=0.0)
+        for mult, params in ((embed_lr_mult, embed_params), (lm_head_lr_mult, head_params)):
+            _append_group(groups, params, use_muon=False, sparse_engram=False, lr_val=adam_lr * mult, wd_val=0.0)
+        _append_group(
+            groups,
+            engram_params,
+            use_muon=False,
+            sparse_engram=True,
+            lr_val=engram_lr if engram_lr is not None else adam_lr * 2.0,
+            wd_val=0.0,
+        )
         return cls(
             groups,
             lr=adam_lr,
@@ -3430,6 +3447,8 @@ def build_fused_adamw_with_sparse_engram(
     betas: tuple[float, float] = (0.9, 0.95),
     eps: float = 1e-8,
     fused: bool | None = None,
+    donor_lr_mult: float = 1.0,
+    donor_param_ids: Collection[int] | None = None,
 ) -> DualOptimizer:
     """Pair native AdamW on core params with sparse CPU Engram Adam.
 
@@ -3460,11 +3479,34 @@ def build_fused_adamw_with_sparse_engram(
         else:
             adam_nodecay.append(p)
 
+    if not (math.isfinite(donor_lr_mult) and 0.0 < donor_lr_mult <= 1.0):
+        raise ValueError(f"donor_lr_mult must be finite and in (0, 1], got {donor_lr_mult!r}")
+    donor_ids_set = frozenset(donor_param_ids) if donor_param_ids else frozenset()
+
+    def _split_adam_group(
+        out_groups: list[dict[str, Any]],
+        params: list[torch.nn.Parameter],
+        *,
+        lr_val: float,
+        wd_val: float,
+    ) -> None:
+        if not params:
+            return
+        if donor_ids_set and donor_lr_mult < 1.0:
+            g_params = [p for p in params if id(p) not in donor_ids_set]
+            d_params = [p for p in params if id(p) in donor_ids_set]
+            if g_params:
+                out_groups.append({"params": g_params, "lr": lr_val, "weight_decay": wd_val, "is_donor": False})
+            if d_params:
+                out_groups.append(
+                    {"params": d_params, "lr": lr_val * donor_lr_mult, "weight_decay": wd_val, "is_donor": True}
+                )
+        else:
+            out_groups.append({"params": params, "lr": lr_val, "weight_decay": wd_val})
+
     core_groups: list[dict[str, Any]] = []
-    if adam_decay:
-        core_groups.append({"params": adam_decay, "lr": lr, "weight_decay": weight_decay})
-    if adam_nodecay:
-        core_groups.append({"params": adam_nodecay, "lr": lr, "weight_decay": 0.0})
+    _split_adam_group(core_groups, adam_decay, lr_val=lr, wd_val=weight_decay)
+    _split_adam_group(core_groups, adam_nodecay, lr_val=lr, wd_val=0.0)
 
     core_all = adam_decay + adam_nodecay
     core_foreach = False if any(p.device.type == "privateuseone" for p in core_all) else None
@@ -3499,11 +3541,13 @@ def build_fused_adamw_with_sparse_engram(
 
     engram_mod = _find_engram_module(model)
     eng_lr = engram_lr if engram_lr is not None else lr * 2.0
+    engram_groups: list[dict[str, Any]] = []
+    _split_adam_group(engram_groups, engram_params, lr_val=eng_lr, wd_val=0.0)
     engram_opt: Optimizer | None = None
     if engram_params:
         if any(p.device.type == "cpu" or getattr(p, "_orrery_sparse_embed", False) for p in engram_params):
             engram_opt = SparseEngramAdamW(
-                [{"params": engram_params, "lr": eng_lr, "weight_decay": 0.0}],
+                engram_groups,
                 lr=eng_lr,
                 betas=betas,
                 eps=eps,
@@ -3516,7 +3560,7 @@ def build_fused_adamw_with_sparse_engram(
             engram_optimizer_cls = _DirectMLAdamW if engram_foreach is False else torch.optim.AdamW
             try:
                 engram_opt = engram_optimizer_cls(
-                    [{"params": engram_params, "lr": eng_lr, "weight_decay": 0.0}],
+                    engram_groups,
                     lr=eng_lr,
                     betas=betas,
                     eps=eps,

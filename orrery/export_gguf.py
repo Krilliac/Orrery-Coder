@@ -1633,6 +1633,14 @@ def export_orrery_to_gguf(
                         "Checkpoint has invalid support_tilt_proj.bias shape "
                         f"{tuple(cplm_dict['cplm_head.support_tilt_proj.bias'].shape)}; expected (1,)."
                     )
+            if cplm_lex_format_key == "dense_v1" and (
+                use_mkn_backoff_cfg or use_skip_bigram_cfg or use_subword_morph_cfg
+            ):
+                raise ValueError(
+                    "export_gguf: cplm_lex_format='dense_v1' does not support "
+                    "use_mkn_backoff, use_skip_bigram, or use_subword_morphology; "
+                    "use 'csr_v1' or 'rans_v1'."
+                )
             if cplm_lex_format_key == "rans_v1" and not (
                 use_novel_lex_cfg and use_mkn_backoff_cfg and use_skip_bigram_cfg and use_subword_morph_cfg
             ):
@@ -2001,13 +2009,13 @@ def export_orrery_to_gguf(
             if tmp_sidecar is not None and cplm_sidecar_path is not None:
                 os.replace(tmp_sidecar, cplm_sidecar_path)
                 created_tmps.remove(tmp_sidecar)
-            if backup_gguf is not None and backup_gguf.exists():
-                backup_gguf.unlink()
-                backup_gguf = None
             if quantize and keep_unquantized and tmp_base_gguf.exists():
                 os.replace(tmp_base_gguf, base_gguf)
                 if tmp_base_gguf in created_tmps:
                     created_tmps.remove(tmp_base_gguf)
+            if backup_gguf is not None and backup_gguf.exists():
+                backup_gguf.unlink()
+                backup_gguf = None
         except BaseException:
             if published_gguf:
                 if backup_gguf is not None and backup_gguf.exists():
