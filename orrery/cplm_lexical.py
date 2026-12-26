@@ -12,8 +12,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import stat
+import struct
+import zlib
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -21,6 +25,19 @@ import torch
 _DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024  # 2,097,152 uint16 tokens per read
 _MAX_CHUNK_BYTES = 64 * 1024 * 1024
 _MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+_MAX_VOCAB_SIZE = 0x7FFFFFFF  # matches int32 dense buffers and positive I64 bi_keys
+_MAX_SIDECAR_HEADER_BYTES = 16 * 1024 * 1024
+_MAX_SIDECAR_BYTES = 512 * 1024 * 1024
+_MAX_DENSE_BYTES = 512 * 1024 * 1024
+_MAX_ARCHIVE_HEADER_BYTES = 1024 * 1024
+_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+_MAX_ARCHIVE_DECOMPRESSED_BYTES = 512 * 1024 * 1024
+_MAX_INT_DIGITS = 20
+_DELTA_ZLIB_MAGIC = b"OCZ1"
+_LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+LEX_FORMAT_CSR_V1 = "csr_v1"
+LEX_FORMAT_DENSE_V1 = "dense_v1"
 _LEX_BUFFER_KEYS = (
     "cplm_head.lex_uni_keys",
     "cplm_head.lex_uni_ids",
@@ -29,6 +46,34 @@ _LEX_BUFFER_KEYS = (
     "cplm_head.lex_bi_ids",
     "cplm_head.lex_bi_cnts",
 )
+_LEX_CSR_KEYS = (
+    "cplm_head.lex_uni_keys",
+    "cplm_head.lex_uni_indptr",
+    "cplm_head.lex_uni_ids",
+    "cplm_head.lex_uni_cnts",
+    "cplm_head.lex_bi_keys",
+    "cplm_head.lex_bi_indptr",
+    "cplm_head.lex_bi_ids",
+    "cplm_head.lex_bi_cnts",
+)
+
+_ST_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
+    "U16": torch.uint16,
+    "U32": torch.uint32,
+    "U64": torch.uint64,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "F32": torch.float32,
+}
+_TORCH_TO_ST_DTYPE: dict[torch.dtype, str] = {v: k for k, v in _ST_DTYPE_TO_TORCH.items()}
+_ST_DTYPE_TO_NUMPY: dict[str, np.dtype[Any]] = {
+    "U16": np.dtype("<u2"),
+    "U32": np.dtype("<u4"),
+    "U64": np.dtype("<u8"),
+    "I32": np.dtype("<i4"),
+    "I64": np.dtype("<i8"),
+    "F32": np.dtype("<f4"),
+}
 
 
 def _root_prefix(root_base: str) -> str:
@@ -406,3 +451,1024 @@ def sync_dynamic_lexical_buffers(model: Any, state_dict: dict[str, torch.Tensor]
         bi_ids=state_dict["cplm_head.lex_bi_ids"],
         bi_cnts=state_dict["cplm_head.lex_bi_cnts"],
     )
+
+
+def _parse_strict_uint(meta: Mapping[str, str], key: str, *, allow_zero: bool = True, max_val: int | None = None) -> int:
+    if key not in meta:
+        raise ValueError(f"Missing required CPLM lexical metadata key {key!r}")
+    raw = meta[key]
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or len(raw) > _MAX_INT_DIGITS
+        or not raw.isascii()
+        or not raw.isdigit()
+    ):
+        shown = repr(raw[:64]) if isinstance(raw, str) else repr(type(raw).__name__)
+        raise ValueError(f"CPLM lexical metadata {key!r} must be a non-negative ASCII integer, got {shown}")
+    val = int(raw)
+    if not allow_zero and val == 0:
+        raise ValueError(f"CPLM lexical metadata {key!r} must be > 0, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"CPLM lexical metadata {key!r} exceeds maximum {max_val}, got {val}")
+    return val
+
+
+def _check_dense_expansion_budget(
+    *, uni_rows: int, bi_rows: int, top_k: int, vocab_size: int, max_dense_bytes: int
+) -> None:
+    if uni_rows > vocab_size:
+        raise ValueError(f"CPLM lexical uni_rows ({uni_rows}) exceeds vocab_size ({vocab_size})")
+    if bi_rows > vocab_size * vocab_size:
+        raise ValueError(f"CPLM lexical bi_rows ({bi_rows}) exceeds vocab_size^2 ({vocab_size * vocab_size})")
+    # Dense representation stores int64 keys (8 B) + int32 ids (4 B) + float32 cnts (4 B) per slot.
+    est_dense_bytes = (uni_rows + bi_rows) * (8 + top_k * 8)
+    if est_dense_bytes > max_dense_bytes:
+        raise ValueError(
+            f"CPLM lexical dense expansion ({est_dense_bytes} bytes) exceeds max_dense_bytes ({max_dense_bytes})"
+        )
+
+
+def _choose_counts_dtype(values: np.ndarray, *, counts_mode: str, table_label: str) -> str:
+    """Select lossless safetensors dtype (`U16` | `U32` | `F32`) for strictly positive CSR counts."""
+    if counts_mode not in ("auto", "u16", "u32", "f32"):
+        raise ValueError(f"Invalid counts_mode {counts_mode!r}; expected 'auto', 'u16', 'u32', or 'f32'")
+    if values.size == 0:
+        return "U32" if counts_mode == "u32" else ("F32" if counts_mode == "f32" else "U16")
+    if np.issubdtype(values.dtype, np.integer):
+        v_i64 = values.astype(np.int64, copy=False)
+        if bool((v_i64 <= 0).any()):
+            raise ValueError(f"CPLM lexical {table_label} CSR counts must be > 0")
+        all_exact_int = True
+        max_c = int(v_i64.max())
+    else:
+        v_f64 = values.astype(np.float64, copy=False)
+        if not bool(np.isfinite(v_f64).all()) or bool((v_f64 <= 0.0).any()):
+            raise ValueError(f"CPLM lexical {table_label} CSR counts must be finite and > 0")
+        # float64 represents every integer up to 2**53 exactly (covers full uint32 range).
+        all_exact_int = bool(np.all(np.floor(v_f64) == v_f64) and float(v_f64.max()) <= float(1 << 53))
+        max_c = int(v_f64.max()) if all_exact_int else -1
+
+    if counts_mode == "f32":
+        if all_exact_int and max_c > (1 << 24):
+            raise ValueError(
+                f"CPLM lexical {table_label} integer count max={max_c} exceeds float32 exact integer limit (2^24)"
+            )
+        v_f32 = values.astype(np.float32, copy=False)
+        if not bool(np.isfinite(v_f32).all()) or bool((v_f32 <= 0.0).any()):
+            raise ValueError(f"CPLM lexical {table_label} counts overflow/underflow float32")
+        return "F32"
+    if counts_mode == "u16":
+        if not all_exact_int or max_c > 0xFFFF:
+            raise ValueError(
+                f"CPLM lexical {table_label} counts cannot be losslessly encoded as uint16 "
+                f"(exact_int={all_exact_int}, max={max_c}); use 'auto' or 'u32' fallback."
+            )
+        return "U16"
+    if counts_mode == "u32":
+        if not all_exact_int or max_c > 0xFFFFFFFF:
+            raise ValueError(
+                f"CPLM lexical {table_label} counts cannot be losslessly encoded as uint32 "
+                f"(exact_int={all_exact_int}, max={max_c}); use 'auto' or 'f32' fallback."
+            )
+        return "U32"
+    # auto: pick smallest lossless representation, failing closed on exact integers > UINT32_MAX.
+    if all_exact_int:
+        if max_c <= 0xFFFF:
+            return "U16"
+        if max_c <= 0xFFFFFFFF:
+            return "U32"
+        raise ValueError(
+            f"CPLM lexical {table_label} integer count max={max_c} exceeds uint32 maximum and cannot be stored losslessly"
+        )
+    v_f32 = values.astype(np.float32, copy=False)
+    if not bool(np.isfinite(v_f32).all()) or bool((v_f32 <= 0.0).any()):
+        raise ValueError(f"CPLM lexical {table_label} float counts overflow/underflow float32")
+    return "F32"
+
+
+def _pack_one_dense_table_to_csr(
+    *,
+    group: str,
+    keys_t: torch.Tensor,
+    ids_t: torch.Tensor,
+    cnts_t: torch.Tensor,
+    vocab_size: int,
+    top_k: int,
+    counts_mode: str,
+    uni_keys_dtype: str,
+    bi_keys_dtype: str,
+    bi_key_shift: int,
+    ids_dtype: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+    """Validate and pack one dense `(keys, ids, cnts)` table into CSR numpy arrays."""
+    if keys_t.ndim != 1:
+        raise ValueError(f"CPLM lexical {group}_keys must be 1-D, got {tuple(keys_t.shape)}")
+    m_in = int(keys_t.numel())
+    if ids_t.shape != (m_in, top_k) or cnts_t.shape != (m_in, top_k):
+        raise ValueError(
+            f"CPLM lexical {group}_ids/{group}_cnts must have shape ({m_in}, {top_k}), "
+            f"got {tuple(ids_t.shape)} / {tuple(cnts_t.shape)}"
+        )
+    if keys_t.is_floating_point() or keys_t.is_complex() or keys_t.dtype == torch.bool:
+        raise ValueError(f"CPLM lexical {group}_keys must have an integer dtype, got {keys_t.dtype}")
+    if ids_t.is_floating_point() or ids_t.is_complex() or ids_t.dtype == torch.bool:
+        raise ValueError(f"CPLM lexical {group}_ids must have an integer dtype, got {ids_t.dtype}")
+    if cnts_t.is_complex() or cnts_t.dtype == torch.bool:
+        raise ValueError(f"CPLM lexical {group}_cnts must be numeric real dtype, got {cnts_t.dtype}")
+    keys_np = keys_t.detach().cpu().to(torch.int64).contiguous().numpy()
+    ids_np = ids_t.detach().cpu().to(torch.int64).contiguous().numpy()
+    cnts_raw = cnts_t.detach().cpu().contiguous()
+    if cnts_raw.is_floating_point():
+        cnts_np = cnts_raw.to(torch.float64).numpy()
+        if not bool(np.isfinite(cnts_np).all()) or bool((cnts_np < 0.0).any()):
+            raise ValueError(f"CPLM lexical {group}_cnts must be finite and non-negative")
+    else:
+        cnts_np = cnts_raw.to(torch.int64).numpy()
+        if bool((cnts_np < 0).any()):
+            raise ValueError(f"CPLM lexical {group}_cnts must be non-negative")
+
+    if m_in > 1 and bool((keys_np[1:] <= keys_np[:-1]).any()):
+        raise ValueError(f"CPLM lexical {group}_keys must be strictly sorted ascending")
+
+    if group == "uni":
+        if m_in > 0 and (int(keys_np[0]) < 0 or int(keys_np[-1]) >= vocab_size):
+            raise ValueError(
+                f"CPLM lexical uni_keys out of [0, {vocab_size - 1}] range: "
+                f"min={int(keys_np[0])}, max={int(keys_np[-1])}"
+            )
+    else:
+        if m_in > 0:
+            if bool((keys_np < 0).any()):
+                raise ValueError("CPLM lexical bi_keys must be non-negative packed (prev << 32) | cur keys")
+            prev_tok = keys_np >> 32
+            cur_tok = keys_np & 0xFFFFFFFF
+            if bool((prev_tok >= vocab_size).any()) or bool((cur_tok >= vocab_size).any()):
+                raise ValueError(
+                    f"CPLM lexical bi_keys unpack outside [0, {vocab_size - 1}] vocab range"
+                )
+
+    active = cnts_np > 0
+    if bool(active.any()):
+        active_ids = ids_np[active]
+        if int(active_ids.min()) < 0 or int(active_ids.max()) >= vocab_size:
+            raise ValueError(
+                f"CPLM lexical {group}_ids contain out-of-range token ID for active entry "
+                f"(vocab_size={vocab_size}, min={int(active_ids.min())}, max={int(active_ids.max())})"
+            )
+
+    row_lens = active.sum(axis=1).astype(np.int64, copy=False)
+    keep_rows = row_lens > 0
+    kept_keys_i64 = keys_np[keep_rows]
+    kept_lens = row_lens[keep_rows]
+    kept_active = active[keep_rows]
+    kept_ids_2d = ids_np[keep_rows]
+    kept_cnts_2d = cnts_np[keep_rows]
+
+    # Check for duplicate active token IDs inside any row (and preserve (-cnt, id) ordering if needed).
+    if kept_keys_i64.size > 0 and top_k > 1:
+        # Sort row ids with inactive masked to sentinel > vocab_size to detect duplicates in O(M K log K).
+        sentinel_ids = np.where(kept_active, kept_ids_2d, vocab_size + np.arange(top_k, dtype=np.int64)[None, :])
+        sorted_ids = np.sort(sentinel_ids, axis=1)
+        dup_mask = (sorted_ids[:, 1:] == sorted_ids[:, :-1]) & (sorted_ids[:, 1:] < vocab_size)
+        if bool(dup_mask.any()):
+            bad_row = int(np.nonzero(dup_mask.any(axis=1))[0][0])
+            raise ValueError(f"CPLM lexical {group} row {bad_row} contains duplicate candidate token IDs")
+
+    # Flatten active entries in row-major order, ensuring non-active slots are never emitted.
+    flat_ids = kept_ids_2d[kept_active]
+    flat_cnts = kept_cnts_2d[kept_active]
+
+    indptr_u64 = np.zeros(kept_keys_i64.size + 1, dtype=np.dtype("<u8"))
+    if kept_lens.size > 0:
+        np.cumsum(kept_lens, dtype=np.uint64, out=indptr_u64[1:])
+
+    # Ensure each row is sorted by (-cnt, id) deterministically.
+    if kept_keys_i64.size > 0 and top_k > 1:
+        # Fast vectorized check: in each kept row, is every active adjacent pair already ordered (-cnt, id)?
+        # Fall back to per-row reorder only for the subset of rows that are out of order.
+        row_starts = indptr_u64[:-1]
+        row_ends = indptr_u64[1:]
+        cnt_ok = np.where(
+            kept_active[:, :-1] & kept_active[:, 1:],
+            (kept_cnts_2d[:, :-1] > kept_cnts_2d[:, 1:])
+            | ((kept_cnts_2d[:, :-1] == kept_cnts_2d[:, 1:]) & (kept_ids_2d[:, :-1] < kept_ids_2d[:, 1:])),
+            True,
+        )
+        # Also ensure no inactive hole precedes an active slot.
+        hole_ok = np.where((~kept_active[:, :-1]) & kept_active[:, 1:], False, True)
+        bad_rows = np.nonzero(~(cnt_ok & hole_ok).all(axis=1))[0]
+        if bad_rows.size > 0:
+            for r in bad_rows.tolist():
+                s = int(row_starts[r])
+                e = int(row_ends[r])
+                r_ids = flat_ids[s:e]
+                r_cnts = flat_cnts[s:e]
+                order = np.lexsort((r_ids, -r_cnts))
+                flat_ids[s:e] = r_ids[order]
+                flat_cnts[s:e] = r_cnts[order]
+
+    cnts_st_dtype = _choose_counts_dtype(flat_cnts, counts_mode=counts_mode, table_label=group)
+    if group == "uni":
+        keys_out = kept_keys_i64.astype(_ST_DTYPE_TO_NUMPY[uni_keys_dtype], copy=False)
+    else:
+        if bi_key_shift == 16:
+            repacked = ((kept_keys_i64 >> 32) << 16) | (kept_keys_i64 & 0xFFFF)
+        else:
+            repacked = kept_keys_i64
+        if repacked.size > 1 and bool((repacked[1:] <= repacked[:-1]).any()):
+            raise ValueError(f"CPLM lexical bi_keys not strictly sorted after shift={bi_key_shift} packing")
+        keys_out = repacked.astype(_ST_DTYPE_TO_NUMPY[bi_keys_dtype], copy=False)
+
+    ids_out = flat_ids.astype(_ST_DTYPE_TO_NUMPY[ids_dtype], copy=False)
+    cnts_out = flat_cnts.astype(_ST_DTYPE_TO_NUMPY[cnts_st_dtype], copy=False)
+    return keys_out, indptr_u64, ids_out, cnts_out, cnts_st_dtype
+
+
+def encode_lexical_tables_csr(
+    *,
+    uni_keys: torch.Tensor,
+    uni_ids: torch.Tensor,
+    uni_cnts: torch.Tensor,
+    bi_keys: torch.Tensor,
+    bi_ids: torch.Tensor,
+    bi_cnts: torch.Tensor,
+    vocab_size: int,
+    top_k: int,
+    counts_mode: str = "auto",
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Encode dense CPLM lexical tables into lossless Sparse CSR v1 safetensors tensors + metadata.
+
+    Automatically uses compact `U16` token IDs and `U16` keys/counts when lossless (`vocab_size <= 65536`,
+    counts in `[1, 65535]`), automatically promoting counts per table to `U32` (or `F32` for non-integer
+    or `> UINT32_MAX` values) so zero counts are ever clipped.
+    """
+    if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size < 1:
+        raise ValueError(f"vocab_size must be a positive int, got {vocab_size!r}")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1 or top_k > 256:
+        raise ValueError(f"top_k must be an int in [1, 256], got {top_k!r}")
+    if vocab_size > _MAX_VOCAB_SIZE:
+        raise ValueError(f"vocab_size={vocab_size} exceeds INT32_MAX ({_MAX_VOCAB_SIZE}) supported by CSR v1")
+
+    if vocab_size <= 0x10000:
+        uni_keys_dtype = "U16"
+        bi_keys_dtype = "U32"
+        bi_key_shift = 16
+        ids_dtype = "U16"
+    else:
+        uni_keys_dtype = "U32"
+        bi_keys_dtype = "I64"
+        bi_key_shift = 32
+        ids_dtype = "U32"
+
+    u_k, u_ip_u64, u_i, u_c, u_cnt_dt = _pack_one_dense_table_to_csr(
+        group="uni",
+        keys_t=uni_keys,
+        ids_t=uni_ids,
+        cnts_t=uni_cnts,
+        vocab_size=vocab_size,
+        top_k=top_k,
+        counts_mode=counts_mode,
+        uni_keys_dtype=uni_keys_dtype,
+        bi_keys_dtype=bi_keys_dtype,
+        bi_key_shift=bi_key_shift,
+        ids_dtype=ids_dtype,
+    )
+    b_k, b_ip_u64, b_i, b_c, b_cnt_dt = _pack_one_dense_table_to_csr(
+        group="bi",
+        keys_t=bi_keys,
+        ids_t=bi_ids,
+        cnts_t=bi_cnts,
+        vocab_size=vocab_size,
+        top_k=top_k,
+        counts_mode=counts_mode,
+        uni_keys_dtype=uni_keys_dtype,
+        bi_keys_dtype=bi_keys_dtype,
+        bi_key_shift=bi_key_shift,
+        ids_dtype=ids_dtype,
+    )
+
+    if u_k.size == 0 and b_k.size == 0:
+        raise ValueError("Cannot encode empty CPLM lexical memory: both uni and bi tables have 0 active rows")
+
+    max_nnz = max(int(u_i.size), int(b_i.size))
+    indptr_dtype = "U32" if max_nnz <= 0xFFFFFFFF else "U64"
+    ip_np_dt = _ST_DTYPE_TO_NUMPY[indptr_dtype]
+    u_ip = u_ip_u64.astype(ip_np_dt, copy=False)
+    b_ip = b_ip_u64.astype(ip_np_dt, copy=False)
+
+    # Create contiguous PyTorch tensors backed by copied numpy buffers (safe for safetensors.torch.save_file).
+    csr_tensors: dict[str, torch.Tensor] = {
+        "cplm_head.lex_uni_keys": torch.from_numpy(np.ascontiguousarray(u_k)),
+        "cplm_head.lex_uni_indptr": torch.from_numpy(np.ascontiguousarray(u_ip)),
+        "cplm_head.lex_uni_ids": torch.from_numpy(np.ascontiguousarray(u_i)),
+        "cplm_head.lex_uni_cnts": torch.from_numpy(np.ascontiguousarray(u_c)),
+        "cplm_head.lex_bi_keys": torch.from_numpy(np.ascontiguousarray(b_k)),
+        "cplm_head.lex_bi_indptr": torch.from_numpy(np.ascontiguousarray(b_ip)),
+        "cplm_head.lex_bi_ids": torch.from_numpy(np.ascontiguousarray(b_i)),
+        "cplm_head.lex_bi_cnts": torch.from_numpy(np.ascontiguousarray(b_c)),
+    }
+    csr_meta: dict[str, str] = {
+        "orrery_cplm_lex_format": LEX_FORMAT_CSR_V1,
+        "orrery_cplm_lex_vocab_size": str(vocab_size),
+        "orrery_cplm_lexical_top_k": str(top_k),
+        "orrery_cplm_lex_uni_rows": str(int(u_k.size)),
+        "orrery_cplm_lex_bi_rows": str(int(b_k.size)),
+        "orrery_cplm_lex_uni_nnz": str(int(u_i.size)),
+        "orrery_cplm_lex_bi_nnz": str(int(b_i.size)),
+        "orrery_cplm_lex_uni_keys_dtype": uni_keys_dtype,
+        "orrery_cplm_lex_bi_keys_dtype": bi_keys_dtype,
+        "orrery_cplm_lex_bi_key_shift": str(bi_key_shift),
+        "orrery_cplm_lex_indptr_dtype": indptr_dtype,
+        "orrery_cplm_lex_ids_dtype": ids_dtype,
+        "orrery_cplm_lex_uni_cnts_dtype": u_cnt_dt,
+        "orrery_cplm_lex_bi_cnts_dtype": b_cnt_dt,
+    }
+    return csr_tensors, csr_meta
+
+
+def _validate_and_unpack_one_csr_table(
+    *,
+    group: str,
+    keys_t: torch.Tensor,
+    indptr_t: torch.Tensor,
+    ids_t: torch.Tensor,
+    cnts_t: torch.Tensor,
+    expected_rows: int,
+    expected_nnz: int,
+    expected_keys_dtype: str,
+    expected_indptr_dtype: str,
+    expected_ids_dtype: str,
+    expected_cnts_dtype: str,
+    bi_key_shift: int,
+    vocab_size: int,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fail-closed validation and lossless expansion of one CSR lexical table into dense PyTorch tensors."""
+    for suffix, t, exp_dt in (
+        ("keys", keys_t, expected_keys_dtype),
+        ("indptr", indptr_t, expected_indptr_dtype),
+        ("ids", ids_t, expected_ids_dtype),
+        ("cnts", cnts_t, expected_cnts_dtype),
+    ):
+        if t.ndim != 1:
+            raise ValueError(f"CPLM CSR {group}_{suffix} must be 1-D, got shape {tuple(t.shape)}")
+        got_dt = _TORCH_TO_ST_DTYPE.get(t.dtype)
+        if got_dt != exp_dt:
+            raise ValueError(
+                f"CPLM CSR {group}_{suffix} dtype mismatch: metadata says {exp_dt}, tensor is {t.dtype}"
+            )
+
+    if int(keys_t.numel()) != expected_rows:
+        raise ValueError(
+            f"CPLM CSR {group}_keys length mismatch: metadata says {expected_rows}, got {int(keys_t.numel())}"
+        )
+    if int(indptr_t.numel()) != expected_rows + 1:
+        raise ValueError(
+            f"CPLM CSR {group}_indptr length mismatch: expected {expected_rows + 1}, got {int(indptr_t.numel())}"
+        )
+    if int(ids_t.numel()) != expected_nnz or int(cnts_t.numel()) != expected_nnz:
+        raise ValueError(
+            f"CPLM CSR {group}_ids/{group}_cnts length mismatch: metadata nnz={expected_nnz}, "
+            f"got ids={int(ids_t.numel())}, cnts={int(cnts_t.numel())}"
+        )
+
+    # Convert to numpy via unsigned-safe dtypes (torch.uint16/uint32/uint64 match numpy directly).
+    np_keys = keys_t.detach().cpu().contiguous().numpy()
+    np_ip = indptr_t.detach().cpu().contiguous().numpy().astype(np.uint64, copy=False)
+    np_ids = ids_t.detach().cpu().contiguous().numpy().astype(np.int64, copy=False)
+    np_cnts_raw = cnts_t.detach().cpu().contiguous().numpy()
+
+    if int(np_ip[0]) != 0:
+        raise ValueError(f"CPLM CSR {group}_indptr[0] must be 0, got {int(np_ip[0])}")
+    if int(np_ip[-1]) != expected_nnz:
+        raise ValueError(
+            f"CPLM CSR {group}_indptr[-1] must equal nnz ({expected_nnz}), got {int(np_ip[-1])}"
+        )
+    if expected_rows > 0:
+        if bool((np_ip[1:] < np_ip[:-1]).any()):
+            raise ValueError(f"CPLM CSR {group}_indptr must be monotonically non-decreasing")
+        row_lens = np_ip[1:] - np_ip[:-1]
+        if int(row_lens.min()) == 0:
+            raise ValueError(f"CPLM CSR {group} contains empty row (row_len == 0)")
+        if int(row_lens.max()) > top_k:
+            raise ValueError(
+                f"CPLM CSR {group} row length {int(row_lens.max())} exceeds top_k={top_k}"
+            )
+    else:
+        row_lens = np.empty(0, dtype=np.uint64)
+
+    if expected_keys_dtype == "I64" and expected_rows > 0 and bool((np_keys < 0).any()):
+        raise ValueError(f"CPLM CSR {group}_keys contains negative I64 key")
+    if expected_rows > 1 and bool((np_keys[1:] <= np_keys[:-1]).any()):
+        raise ValueError(f"CPLM CSR {group}_keys must be strictly sorted ascending")
+
+    if group == "uni":
+        keys_i64 = np_keys.astype(np.int64, copy=False)
+        if expected_rows > 0 and (int(keys_i64[0]) < 0 or int(keys_i64[-1]) >= vocab_size):
+            raise ValueError(
+                f"CPLM CSR uni_keys out of [0, {vocab_size - 1}] range: "
+                f"min={int(keys_i64[0])}, max={int(keys_i64[-1])}"
+            )
+    else:
+        keys_u64 = np_keys.astype(np.uint64, copy=False)
+        if bi_key_shift == 16:
+            prev_tok = (keys_u64 >> np.uint64(16)).astype(np.int64)
+            cur_tok = (keys_u64 & np.uint64(0xFFFF)).astype(np.int64)
+        else:
+            prev_tok = (keys_u64 >> np.uint64(32)).astype(np.int64)
+            cur_tok = (keys_u64 & np.uint64(0xFFFFFFFF)).astype(np.int64)
+        if expected_rows > 0 and (
+            int(prev_tok.min()) < 0
+            or int(prev_tok.max()) >= vocab_size
+            or int(cur_tok.min()) < 0
+            or int(cur_tok.max()) >= vocab_size
+        ):
+            raise ValueError(f"CPLM CSR bi_keys unpack outside [0, {vocab_size - 1}] vocab range")
+        keys_i64 = (prev_tok << 32) | cur_tok
+
+    if expected_nnz > 0:
+        if int(np_ids.min()) < 0 or int(np_ids.max()) >= vocab_size:
+            raise ValueError(
+                f"CPLM CSR {group}_ids out of [0, {vocab_size - 1}] range: "
+                f"min={int(np_ids.min())}, max={int(np_ids.max())}"
+            )
+        if expected_cnts_dtype == "F32":
+            np_cnts_f64 = np_cnts_raw.astype(np.float64, copy=False)
+            if not bool(np.isfinite(np_cnts_f64).all()) or bool((np_cnts_f64 <= 0.0).any()):
+                raise ValueError(f"CPLM CSR {group}_cnts (F32) must be finite and > 0")
+            np_cnts_f32 = np_cnts_raw.astype(np.float32, copy=False)
+        else:
+            if bool((np_cnts_raw == 0).any()):
+                raise ValueError(f"CPLM CSR {group}_cnts ({expected_cnts_dtype}) must be strictly > 0")
+            np_cnts_f32 = np_cnts_raw.astype(np.float32)
+    else:
+        np_cnts_f32 = np.empty(0, dtype=np.float32)
+
+    if expected_rows == 0:
+        return (
+            torch.empty(0, dtype=torch.int64),
+            torch.empty((0, top_k), dtype=torch.int32),
+            torch.empty((0, top_k), dtype=torch.float32),
+        )
+
+    dense_ids = np.full((expected_rows, top_k), vocab_size, dtype=np.int32)
+    dense_cnts = np.zeros((expected_rows, top_k), dtype=np.float32)
+    if expected_nnz > 0:
+        row_idx = np.repeat(np.arange(expected_rows, dtype=np.int64), row_lens.astype(np.int64, copy=False))
+        col_idx = np.arange(expected_nnz, dtype=np.int64) - np.repeat(
+            np_ip[:-1].astype(np.int64, copy=False), row_lens.astype(np.int64, copy=False)
+        )
+        # Validate canonical per-row (-cnt, id) ordering fail-closed.
+        if expected_nnz > 1:
+            same_row = row_idx[1:] == row_idx[:-1]
+            cnt_cmp = np_cnts_raw if expected_cnts_dtype != "F32" else np_cnts_f32
+            order_ok = (cnt_cmp[1:] < cnt_cmp[:-1]) | (
+                (cnt_cmp[1:] == cnt_cmp[:-1]) & (np_ids[1:] > np_ids[:-1])
+            )
+            bad_order = same_row & (~order_ok)
+            if bool(bad_order.any()):
+                bad_pos = int(np.nonzero(bad_order)[0][0])
+                raise ValueError(
+                    f"CPLM CSR {group} row {int(row_idx[bad_pos])} entries must be sorted by (-cnt, id)"
+                )
+        dense_ids[row_idx, col_idx] = np_ids.astype(np.int32, copy=False)
+        dense_cnts[row_idx, col_idx] = np_cnts_f32
+        if top_k > 1:
+            # Fail closed on duplicate candidate token IDs within any single row.
+            sentinel = np.where(dense_cnts > 0.0, dense_ids.astype(np.int64), vocab_size + np.arange(top_k, dtype=np.int64)[None, :])
+            s_ids = np.sort(sentinel, axis=1)
+            dup = (s_ids[:, 1:] == s_ids[:, :-1]) & (s_ids[:, 1:] < vocab_size)
+            if bool(dup.any()):
+                bad_row = int(np.nonzero(dup.any(axis=1))[0][0])
+                raise ValueError(f"CPLM CSR {group} row {bad_row} contains duplicate candidate token IDs")
+
+    return (
+        torch.from_numpy(np.ascontiguousarray(keys_i64, dtype=np.int64)),
+        torch.from_numpy(np.ascontiguousarray(dense_ids, dtype=np.int32)),
+        torch.from_numpy(np.ascontiguousarray(dense_cnts, dtype=np.float32)),
+    )
+
+
+def decode_lexical_tables_csr(
+    tensors: Mapping[str, torch.Tensor],
+    metadata: Mapping[str, str],
+    *,
+    expected_vocab_size: int | None = None,
+    expected_top_k: int | None = None,
+    max_dense_bytes: int = _MAX_DENSE_BYTES,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Validate and decode Sparse CSR v1 tensors + metadata back to exact dense CPLM buffers."""
+    fmt = metadata.get("orrery_cplm_lex_format")
+    if fmt != LEX_FORMAT_CSR_V1:
+        shown = repr(fmt[:64]) if isinstance(fmt, str) else repr(type(fmt).__name__)
+        raise ValueError(f"Expected orrery_cplm_lex_format={LEX_FORMAT_CSR_V1!r}, got {shown}")
+    if "orrery_cplm_lex_overlap_detected" in metadata:
+        ov = metadata["orrery_cplm_lex_overlap_detected"]
+        if ov != "0":
+            shown = repr(ov[:64]) if isinstance(ov, str) else repr(type(ov).__name__)
+            raise ValueError(f"Refusing CPLM lexical sidecar with overlap_detected={shown}")
+
+    vocab_size = _parse_strict_uint(metadata, "orrery_cplm_lex_vocab_size", allow_zero=False, max_val=_MAX_VOCAB_SIZE)
+    if expected_vocab_size is not None and vocab_size != int(expected_vocab_size):
+        raise ValueError(
+            f"CPLM CSR vocab_size mismatch: metadata={vocab_size}, expected={expected_vocab_size}"
+        )
+    top_k = _parse_strict_uint(metadata, "orrery_cplm_lexical_top_k", allow_zero=False, max_val=256)
+    if expected_top_k is not None and top_k != int(expected_top_k):
+        raise ValueError(f"CPLM CSR lexical_top_k mismatch: metadata={top_k}, expected={expected_top_k}")
+
+    uni_rows = _parse_strict_uint(metadata, "orrery_cplm_lex_uni_rows")
+    bi_rows = _parse_strict_uint(metadata, "orrery_cplm_lex_bi_rows")
+    uni_nnz = _parse_strict_uint(metadata, "orrery_cplm_lex_uni_nnz")
+    bi_nnz = _parse_strict_uint(metadata, "orrery_cplm_lex_bi_nnz")
+    if uni_rows == 0 and bi_rows == 0:
+        raise ValueError("CPLM CSR sidecar has both uni_rows=0 and bi_rows=0")
+    _check_dense_expansion_budget(
+        uni_rows=uni_rows,
+        bi_rows=bi_rows,
+        top_k=top_k,
+        vocab_size=vocab_size,
+        max_dense_bytes=max_dense_bytes,
+    )
+    if uni_nnz < uni_rows or uni_nnz > uni_rows * top_k:
+        raise ValueError(f"CPLM CSR uni_nnz={uni_nnz} out of valid [{uni_rows}, {uni_rows * top_k}] range")
+    if bi_nnz < bi_rows or bi_nnz > bi_rows * top_k:
+        raise ValueError(f"CPLM CSR bi_nnz={bi_nnz} out of valid [{bi_rows}, {bi_rows * top_k}] range")
+
+    uni_keys_dtype = metadata.get("orrery_cplm_lex_uni_keys_dtype", "")
+    bi_keys_dtype = metadata.get("orrery_cplm_lex_bi_keys_dtype", "")
+    indptr_dtype = metadata.get("orrery_cplm_lex_indptr_dtype", "")
+    ids_dtype = metadata.get("orrery_cplm_lex_ids_dtype", "")
+    uni_cnts_dtype = metadata.get("orrery_cplm_lex_uni_cnts_dtype", "")
+    bi_cnts_dtype = metadata.get("orrery_cplm_lex_bi_cnts_dtype", "")
+    bi_key_shift = _parse_strict_uint(metadata, "orrery_cplm_lex_bi_key_shift", allow_zero=False)
+
+    if uni_keys_dtype not in ("U16", "U32", "I64"):
+        raise ValueError(f"Invalid orrery_cplm_lex_uni_keys_dtype: {uni_keys_dtype!r}")
+    if bi_keys_dtype not in ("U32", "I64"):
+        raise ValueError(f"Invalid orrery_cplm_lex_bi_keys_dtype: {bi_keys_dtype!r}")
+    if indptr_dtype not in ("U32", "U64"):
+        raise ValueError(f"Invalid orrery_cplm_lex_indptr_dtype: {indptr_dtype!r}")
+    if ids_dtype not in ("U16", "U32"):
+        raise ValueError(f"Invalid orrery_cplm_lex_ids_dtype: {ids_dtype!r}")
+    if uni_cnts_dtype not in ("U16", "U32", "F32"):
+        raise ValueError(f"Invalid orrery_cplm_lex_uni_cnts_dtype: {uni_cnts_dtype!r}")
+    if bi_cnts_dtype not in ("U16", "U32", "F32"):
+        raise ValueError(f"Invalid orrery_cplm_lex_bi_cnts_dtype: {bi_cnts_dtype!r}")
+    if (bi_key_shift == 16 and (bi_keys_dtype != "U32" or vocab_size > 0x10000)) or (
+        bi_key_shift == 32 and bi_keys_dtype != "I64"
+    ) or bi_key_shift not in (16, 32):
+        raise ValueError(
+            f"Incompatible bi_key_shift={bi_key_shift}, bi_keys_dtype={bi_keys_dtype!r}, vocab_size={vocab_size}"
+        )
+    if ids_dtype == "U16" and vocab_size > 0x10000:
+        raise ValueError(f"Incompatible ids_dtype='U16' for vocab_size={vocab_size} > 65536")
+    if uni_keys_dtype == "U16" and vocab_size > 0x10000:
+        raise ValueError(f"Incompatible uni_keys_dtype='U16' for vocab_size={vocab_size} > 65536")
+
+    for req_k in _LEX_CSR_KEYS:
+        if req_k not in tensors:
+            raise ValueError(f"CPLM CSR sidecar missing required tensor {req_k!r}")
+    extra_lex = sorted(k for k in tensors if k.startswith("cplm_head.lex_") and k not in _LEX_CSR_KEYS)
+    if extra_lex:
+        raise ValueError(f"CPLM CSR sidecar contains unexpected lexical tensors: {extra_lex}")
+
+    u_k, u_i, u_c = _validate_and_unpack_one_csr_table(
+        group="uni",
+        keys_t=tensors["cplm_head.lex_uni_keys"],
+        indptr_t=tensors["cplm_head.lex_uni_indptr"],
+        ids_t=tensors["cplm_head.lex_uni_ids"],
+        cnts_t=tensors["cplm_head.lex_uni_cnts"],
+        expected_rows=uni_rows,
+        expected_nnz=uni_nnz,
+        expected_keys_dtype=uni_keys_dtype,
+        expected_indptr_dtype=indptr_dtype,
+        expected_ids_dtype=ids_dtype,
+        expected_cnts_dtype=uni_cnts_dtype,
+        bi_key_shift=bi_key_shift,
+        vocab_size=vocab_size,
+        top_k=top_k,
+    )
+    b_k, b_i, b_c = _validate_and_unpack_one_csr_table(
+        group="bi",
+        keys_t=tensors["cplm_head.lex_bi_keys"],
+        indptr_t=tensors["cplm_head.lex_bi_indptr"],
+        ids_t=tensors["cplm_head.lex_bi_ids"],
+        cnts_t=tensors["cplm_head.lex_bi_cnts"],
+        expected_rows=bi_rows,
+        expected_nnz=bi_nnz,
+        expected_keys_dtype=bi_keys_dtype,
+        expected_indptr_dtype=indptr_dtype,
+        expected_ids_dtype=ids_dtype,
+        expected_cnts_dtype=bi_cnts_dtype,
+        bi_key_shift=bi_key_shift,
+        vocab_size=vocab_size,
+        top_k=top_k,
+    )
+
+    dense = {
+        "cplm_head.lex_uni_keys": u_k,
+        "cplm_head.lex_uni_ids": u_i,
+        "cplm_head.lex_uni_cnts": u_c,
+        "cplm_head.lex_bi_keys": b_k,
+        "cplm_head.lex_bi_ids": b_i,
+        "cplm_head.lex_bi_cnts": b_c,
+    }
+    info: dict[str, Any] = {
+        "format": LEX_FORMAT_CSR_V1,
+        "vocab_size": vocab_size,
+        "top_k": top_k,
+        "uni_rows": uni_rows,
+        "bi_rows": bi_rows,
+        "uni_nnz": uni_nnz,
+        "bi_nnz": bi_nnz,
+        "uni_keys_dtype": uni_keys_dtype,
+        "bi_keys_dtype": bi_keys_dtype,
+        "bi_key_shift": bi_key_shift,
+        "indptr_dtype": indptr_dtype,
+        "ids_dtype": ids_dtype,
+        "uni_cnts_dtype": uni_cnts_dtype,
+        "bi_cnts_dtype": bi_cnts_dtype,
+    }
+    return dense, info
+
+
+def _validate_dense_lexical_tables(
+    tensors: Mapping[str, torch.Tensor],
+    metadata: Mapping[str, str],
+    *,
+    expected_vocab_size: int | None = None,
+    expected_top_k: int | None = None,
+    max_dense_bytes: int = _MAX_DENSE_BYTES,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Backward-compatible fail-closed validator for legacy/dense `.cplm.safetensors` lexical tables."""
+    if "orrery_cplm_lex_overlap_detected" in metadata:
+        ov = metadata["orrery_cplm_lex_overlap_detected"]
+        if ov != "0":
+            shown = repr(ov[:64]) if isinstance(ov, str) else repr(type(ov).__name__)
+            raise ValueError(f"Refusing CPLM lexical sidecar with overlap_detected={shown}")
+    extra_lex = sorted(k for k in tensors if k.startswith("cplm_head.lex_") and k not in _LEX_BUFFER_KEYS)
+    if extra_lex:
+        raise ValueError(f"Dense CPLM lexical sidecar contains unexpected lexical tensors: {extra_lex}")
+    for req_k in _LEX_BUFFER_KEYS:
+        if req_k not in tensors:
+            raise ValueError(f"Dense CPLM lexical sidecar missing required tensor {req_k!r}")
+
+    top_k = _parse_strict_uint(metadata, "orrery_cplm_lexical_top_k", allow_zero=False, max_val=256)
+    if expected_top_k is not None and top_k != int(expected_top_k):
+        raise ValueError(f"Dense CPLM lexical_top_k mismatch: metadata={top_k}, expected={expected_top_k}")
+
+    vocab_size: int | None = None
+    if "orrery_cplm_lex_vocab_size" in metadata:
+        vocab_size = _parse_strict_uint(metadata, "orrery_cplm_lex_vocab_size", allow_zero=False, max_val=_MAX_VOCAB_SIZE)
+        if expected_vocab_size is not None and vocab_size != int(expected_vocab_size):
+            raise ValueError(f"Dense CPLM vocab_size mismatch: metadata={vocab_size}, expected={expected_vocab_size}")
+    elif expected_vocab_size is not None:
+        if int(expected_vocab_size) < 1 or int(expected_vocab_size) > _MAX_VOCAB_SIZE:
+            raise ValueError(f"Invalid expected_vocab_size: {expected_vocab_size!r}")
+        vocab_size = int(expected_vocab_size)
+
+    u_rows_est = int(tensors["cplm_head.lex_uni_keys"].numel())
+    b_rows_est = int(tensors["cplm_head.lex_bi_keys"].numel())
+    if vocab_size is not None:
+        _check_dense_expansion_budget(
+            uni_rows=u_rows_est,
+            bi_rows=b_rows_est,
+            top_k=top_k,
+            vocab_size=vocab_size,
+            max_dense_bytes=max_dense_bytes,
+        )
+    elif (u_rows_est + b_rows_est) * (8 + top_k * 8) > max_dense_bytes:
+        raise ValueError(f"Dense CPLM lexical table exceeds max_dense_bytes ({max_dense_bytes})")
+
+    dense_out: dict[str, torch.Tensor] = {}
+    row_counts: dict[str, int] = {}
+    for grp in ("uni", "bi"):
+        gk = tensors[f"cplm_head.lex_{grp}_keys"]
+        gi = tensors[f"cplm_head.lex_{grp}_ids"]
+        gc = tensors[f"cplm_head.lex_{grp}_cnts"]
+        if gk.ndim != 1 or gk.dtype != torch.int64:
+            raise ValueError(f"Dense CPLM lex_{grp}_keys must be 1-D int64, got shape={tuple(gk.shape)}, dtype={gk.dtype}")
+        m = int(gk.numel())
+        row_counts[grp] = m
+        exp_meta_key = f"orrery_cplm_lex_{grp}_rows"
+        if exp_meta_key in metadata:
+            exp_m = _parse_strict_uint(metadata, exp_meta_key)
+            if exp_m != m:
+                raise ValueError(f"Dense CPLM {exp_meta_key}={exp_m} does not match actual rows={m}")
+        if gi.shape != (m, top_k) or gi.dtype != torch.int32:
+            raise ValueError(
+                f"Dense CPLM lex_{grp}_ids must be int32 ({m}, {top_k}), got shape={tuple(gi.shape)}, dtype={gi.dtype}"
+            )
+        if gc.shape != (m, top_k) or not gc.is_floating_point():
+            raise ValueError(
+                f"Dense CPLM lex_{grp}_cnts must be float ({m}, {top_k}), got shape={tuple(gc.shape)}, dtype={gc.dtype}"
+            )
+        if m > 1 and bool((gk[1:] <= gk[:-1]).any()):
+            raise ValueError(f"Dense CPLM lex_{grp}_keys must be strictly sorted ascending")
+        gc_f32 = gc.detach().cpu().to(torch.float32).contiguous()
+        if not bool(torch.isfinite(gc_f32).all()) or bool((gc_f32 < 0.0).any()):
+            raise ValueError(f"Dense CPLM lex_{grp}_cnts must be finite and non-negative")
+        gi_i32 = gi.detach().cpu().to(torch.int32).contiguous()
+        if vocab_size is not None and m > 0:
+            active = gc_f32 > 0.0
+            if bool(active.any()):
+                ai = gi_i32[active]
+                if int(ai.min().item()) < 0 or int(ai.max().item()) >= vocab_size:
+                    raise ValueError(f"Dense CPLM lex_{grp}_ids out of [0, {vocab_size - 1}] range")
+        dense_out[f"cplm_head.lex_{grp}_keys"] = gk.detach().cpu().to(torch.int64).contiguous()
+        dense_out[f"cplm_head.lex_{grp}_ids"] = gi_i32
+        dense_out[f"cplm_head.lex_{grp}_cnts"] = gc_f32
+
+    if row_counts["uni"] == 0 and row_counts["bi"] == 0:
+        raise ValueError("Dense CPLM lexical sidecar has both uni and bi tables empty")
+
+    info: dict[str, Any] = {
+        "format": metadata.get("orrery_cplm_lex_format", "dense_legacy"),
+        "vocab_size": vocab_size,
+        "top_k": top_k,
+        "uni_rows": row_counts["uni"],
+        "bi_rows": row_counts["bi"],
+    }
+    return dense_out, info
+
+
+def load_cplm_lexical_sidecar(
+    path: Path,
+    *,
+    expected_vocab_size: int | None = None,
+    expected_top_k: int | None = None,
+    max_sidecar_bytes: int = _MAX_SIDECAR_BYTES,
+    max_dense_bytes: int = _MAX_DENSE_BYTES,
+) -> tuple[dict[str, torch.Tensor], dict[str, str], dict[str, Any]]:
+    """Load and validate a `.cplm.safetensors` sidecar without `mmap` (`open(..., 'rb')` + `safetensors.torch.load`).
+
+    Enforces `O_NOFOLLOW` (plus symlink refusal), bounded `max_sidecar_bytes`, header-first validation,
+    and bounded `max_dense_bytes`. Supports both `csr_v1` and backward-compatible `dense_v1`/legacy dense.
+    Returns ``(tensors_with_dense_lex, metadata, lex_info)``.
+    """
+    from safetensors.torch import load as _st_load_bytes
+
+    sidecar_path = Path(path)
+    if sidecar_path.is_symlink():
+        raise ValueError(f"Refusing symlinked CPLM sidecar: {sidecar_path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(sidecar_path), flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"CPLM sidecar does not exist: {sidecar_path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Refusing CPLM sidecar {sidecar_path}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"CPLM sidecar is not a regular file: {sidecar_path}")
+        file_size = int(st.st_size)
+        if file_size > max_sidecar_bytes:
+            raise ValueError(
+                f"CPLM sidecar ({file_size} bytes) exceeds max_sidecar_bytes ({max_sidecar_bytes}): {sidecar_path}"
+            )
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            prefix = fh.read(8)
+            if len(prefix) < 8:
+                raise ValueError(f"Truncated safetensors sidecar ({len(prefix)} bytes < 8): {sidecar_path}")
+            (hdr_len,) = struct.unpack_from("<Q", prefix, 0)
+            if hdr_len == 0 or hdr_len > _MAX_SIDECAR_HEADER_BYTES or 8 + hdr_len > file_size:
+                raise ValueError(f"Invalid or truncated safetensors header length ({hdr_len}) in {sidecar_path}")
+            hdr_bytes = fh.read(hdr_len)
+            if len(hdr_bytes) != hdr_len:
+                raise ValueError(f"Truncated safetensors header in {sidecar_path}")
+            try:
+                header = json.loads(hdr_bytes.decode("utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Corrupt safetensors JSON header in {sidecar_path}: {exc}") from exc
+            if not isinstance(header, dict):
+                raise ValueError(f"Invalid safetensors header root in {sidecar_path}: expected dict")
+            raw_meta = header.get("__metadata__")
+            metadata: dict[str, str] = {}
+            if raw_meta is not None:
+                if not isinstance(raw_meta, dict):
+                    raise ValueError(f"Invalid safetensors __metadata__ in {sidecar_path}: expected dict")
+                for k, v in raw_meta.items():
+                    if not isinstance(k, str) or not isinstance(v, str):
+                        raise ValueError(f"Non-string safetensors metadata entry in {sidecar_path}")
+                    metadata[k] = v
+            remaining_expected = file_size - (8 + hdr_len)
+            payload_bytes = fh.read(remaining_expected + 1)
+            if len(payload_bytes) != remaining_expected:
+                raise ValueError(f"CPLM sidecar size changed during read: {sidecar_path}")
+        raw = prefix + hdr_bytes + payload_bytes
+    finally:
+        os.close(fd)
+
+    try:
+        tensors = _st_load_bytes(raw)
+    except Exception as exc:
+        raise ValueError(f"Failed to parse safetensors payload in {sidecar_path}: {exc}") from exc
+
+    use_lex = metadata.get("orrery_cplm_use_novel_lexical_mem", "0")
+    has_lex_tensors = any(k.startswith("cplm_head.lex_") for k in tensors)
+    if use_lex != "1" and not has_lex_tensors:
+        return dict(tensors), metadata, {"format": "none"}
+    if use_lex == "1" and not has_lex_tensors:
+        raise ValueError(f"CPLM sidecar declares orrery_cplm_use_novel_lexical_mem=1 but has no lex_* tensors: {sidecar_path}")
+
+    lex_fmt = metadata.get("orrery_cplm_lex_format")
+    if lex_fmt == LEX_FORMAT_CSR_V1:
+        dense_lex, lex_info = decode_lexical_tables_csr(
+            tensors,
+            metadata,
+            expected_vocab_size=expected_vocab_size,
+            expected_top_k=expected_top_k,
+            max_dense_bytes=max_dense_bytes,
+        )
+        merged = {k: v for k, v in tensors.items() if not k.startswith("cplm_head.lex_")}
+        merged.update(dense_lex)
+        return merged, metadata, lex_info
+    if lex_fmt is None or lex_fmt == LEX_FORMAT_DENSE_V1:
+        dense_lex, lex_info = _validate_dense_lexical_tables(
+            tensors,
+            metadata,
+            expected_vocab_size=expected_vocab_size,
+            expected_top_k=expected_top_k,
+            max_dense_bytes=max_dense_bytes,
+        )
+        merged = {k: v for k, v in tensors.items() if not k.startswith("cplm_head.lex_")}
+        merged.update(dense_lex)
+        return merged, metadata, lex_info
+    shown = repr(lex_fmt[:64]) if isinstance(lex_fmt, str) else repr(type(lex_fmt).__name__)
+    raise ValueError(f"Unsupported orrery_cplm_lex_format={shown} in {sidecar_path}")
+
+
+def pack_lexical_csr_delta_zlib(
+    csr_tensors: Mapping[str, torch.Tensor],
+    csr_meta: Mapping[str, str],
+    *,
+    level: int = 6,
+) -> bytes:
+    """Lossless archival compression of CSR v1 lexical tables via delta-encoding + zlib.
+
+    Delta-encodes strictly ascending `keys`, monotonic `indptr`, and per-row ascending-sorted
+    `(or raw)` `ids` into compact byte streams compressed with zlib and guarded by SHA-256.
+    """
+    if csr_meta.get("orrery_cplm_lex_format") != LEX_FORMAT_CSR_V1:
+        raise ValueError(f"pack_lexical_csr_delta_zlib requires {LEX_FORMAT_CSR_V1!r} metadata")
+    if not isinstance(level, int) or isinstance(level, bool) or not (0 <= level <= 9):
+        raise ValueError(f"zlib level must be an int in [0, 9], got {level!r}")
+
+    chunks: list[bytes] = []
+    manifest: dict[str, dict[str, Any]] = {}
+    for key in _LEX_CSR_KEYS:
+        if key not in csr_tensors:
+            raise ValueError(f"Missing CSR tensor {key!r} for archival packing")
+        arr = np.ascontiguousarray(csr_tensors[key].detach().cpu().numpy())
+        st_dt = _TORCH_TO_ST_DTYPE.get(csr_tensors[key].dtype)
+        if st_dt is None:
+            raise ValueError(f"Unsupported CSR tensor dtype for {key!r}: {csr_tensors[key].dtype}")
+        if key.endswith("_keys") or key.endswith("_indptr"):
+            if arr.size > 1:
+                work = np.empty_like(arr)
+                work[0] = arr[0]
+                work[1:] = arr[1:] - arr[:-1]
+            else:
+                work = arr
+            enc_mode = "delta"
+        else:
+            work = arr
+            enc_mode = "raw"
+        raw_b = work.astype(_ST_DTYPE_TO_NUMPY[st_dt], copy=False).tobytes()
+        manifest[key] = {
+            "dtype": st_dt,
+            "numel": int(arr.size),
+            "enc": enc_mode,
+            "offset": sum(len(c) for c in chunks),
+            "nbytes": len(raw_b),
+        }
+        chunks.append(raw_b)
+
+    payload_raw = b"".join(chunks)
+    payload_sha = hashlib.sha256(payload_raw).hexdigest()
+    compressed = zlib.compress(payload_raw, level=level)
+    header_obj = {
+        "schema": "orrery_cplm_lex_csr_delta_zlib_v1",
+        "meta": dict(csr_meta),
+        "tensors": manifest,
+        "raw_nbytes": len(payload_raw),
+        "raw_sha256": payload_sha,
+    }
+    header_bytes = json.dumps(header_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(header_bytes) > _MAX_ARCHIVE_HEADER_BYTES:
+        raise ValueError(
+            f"CPLM delta+zlib header ({len(header_bytes)} bytes) exceeds max ({_MAX_ARCHIVE_HEADER_BYTES})"
+        )
+    return _DELTA_ZLIB_MAGIC + struct.pack("<I", len(header_bytes)) + header_bytes + compressed
+
+
+def unpack_lexical_csr_delta_zlib(
+    blob: bytes,
+    *,
+    max_archive_bytes: int = _MAX_ARCHIVE_BYTES,
+    max_dense_bytes: int = _MAX_DENSE_BYTES,
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Reverse `pack_lexical_csr_delta_zlib` with strict magic, size, expansion, SHA-256, and CSR validation."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise ValueError("Archive input must be bytes-like")
+    view = memoryview(blob)
+    if len(view) < 8 or len(view) > max_archive_bytes or bytes(view[:4]) != _DELTA_ZLIB_MAGIC:
+        raise ValueError("Invalid CPLM delta+zlib archive magic, oversized input, or truncated header")
+    (hdr_len,) = struct.unpack_from("<I", view, 4)
+    if hdr_len == 0 or hdr_len > _MAX_ARCHIVE_HEADER_BYTES or 8 + hdr_len > len(view):
+        raise ValueError(f"Invalid CPLM delta+zlib header length: {hdr_len}")
+    try:
+        header = json.loads(bytes(view[8 : 8 + hdr_len]).decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Corrupt CPLM delta+zlib JSON header: {exc}") from exc
+    if not isinstance(header, dict) or header.get("schema") != "orrery_cplm_lex_csr_delta_zlib_v1":
+        raise ValueError("Unsupported CPLM delta+zlib archive schema")
+    raw_nbytes = header.get("raw_nbytes")
+    raw_sha = header.get("raw_sha256")
+    meta = header.get("meta")
+    manifest = header.get("tensors")
+    if (
+        isinstance(raw_nbytes, bool)
+        or not isinstance(raw_nbytes, int)
+        or raw_nbytes < 0
+        or raw_nbytes > _MAX_ARCHIVE_DECOMPRESSED_BYTES
+    ):
+        raise ValueError(f"Invalid CPLM delta+zlib raw_nbytes: {raw_nbytes!r}")
+    if not isinstance(raw_sha, str) or not _LOWER_SHA256_RE.fullmatch(raw_sha):
+        raise ValueError("Invalid CPLM delta+zlib raw_sha256")
+    if not isinstance(meta, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in meta.items()):
+        raise ValueError("Invalid CPLM delta+zlib metadata mapping")
+    if not isinstance(manifest, dict) or set(manifest.keys()) != set(_LEX_CSR_KEYS):
+        raise ValueError("Invalid CPLM delta+zlib tensor manifest keys")
+
+    # Enforce dense expansion budget & sequential non-overlapping manifest bounds BEFORE zlib decompression.
+    vocab_size = _parse_strict_uint(meta, "orrery_cplm_lex_vocab_size", allow_zero=False, max_val=_MAX_VOCAB_SIZE)
+    top_k = _parse_strict_uint(meta, "orrery_cplm_lexical_top_k", allow_zero=False, max_val=256)
+    uni_rows = _parse_strict_uint(meta, "orrery_cplm_lex_uni_rows")
+    bi_rows = _parse_strict_uint(meta, "orrery_cplm_lex_bi_rows")
+    _check_dense_expansion_budget(
+        uni_rows=uni_rows,
+        bi_rows=bi_rows,
+        top_k=top_k,
+        vocab_size=vocab_size,
+        max_dense_bytes=max_dense_bytes,
+    )
+    cursor = 0
+    for key in _LEX_CSR_KEYS:
+        entry = manifest[key]
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid archive manifest entry for {key!r}")
+        st_dt = entry.get("dtype")
+        numel = entry.get("numel")
+        enc_mode = entry.get("enc")
+        offset = entry.get("offset")
+        nbytes = entry.get("nbytes")
+        if st_dt not in _ST_DTYPE_TO_NUMPY or enc_mode not in ("delta", "raw"):
+            raise ValueError(f"Invalid archive entry for {key!r}")
+        np_dt = _ST_DTYPE_TO_NUMPY[st_dt]
+        if (
+            isinstance(numel, bool)
+            or not isinstance(numel, int)
+            or numel < 0
+            or isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset != cursor
+            or isinstance(nbytes, bool)
+            or not isinstance(nbytes, int)
+            or nbytes != numel * np_dt.itemsize
+        ):
+            raise ValueError(f"Invalid or overlapping archive byte bounds for {key!r}")
+        cursor += nbytes
+    if cursor != raw_nbytes:
+        raise ValueError(f"CPLM delta+zlib manifest byte sum ({cursor}) != raw_nbytes ({raw_nbytes})")
+
+    decomp = zlib.decompressobj()
+    try:
+        payload_raw = decomp.decompress(view[8 + hdr_len :], max_length=raw_nbytes + 1)
+    except zlib.error as exc:
+        raise ValueError(f"Corrupt CPLM delta+zlib stream: {exc}") from exc
+    if not decomp.eof or decomp.unused_data or decomp.unconsumed_tail:
+        raise ValueError("CPLM delta+zlib stream is truncated or contains trailing bytes")
+    if len(payload_raw) != raw_nbytes:
+        raise ValueError(
+            f"CPLM delta+zlib decompressed size mismatch: got {len(payload_raw)}, expected {raw_nbytes}"
+        )
+    if hashlib.sha256(payload_raw).hexdigest() != raw_sha:
+        raise ValueError("CPLM delta+zlib SHA-256 checksum mismatch")
+
+    csr_tensors: dict[str, torch.Tensor] = {}
+    for key in _LEX_CSR_KEYS:
+        entry = manifest[key]
+        np_dt = _ST_DTYPE_TO_NUMPY[entry["dtype"]]
+        arr = np.frombuffer(payload_raw, dtype=np_dt, count=entry["numel"], offset=entry["offset"]).copy()
+        if entry["enc"] == "delta" and arr.size > 1:
+            np.cumsum(arr, out=arr)
+        csr_tensors[key] = torch.from_numpy(np.ascontiguousarray(arr))
+
+    # Full fail-closed CSR invariant check before returning.
+    decode_lexical_tables_csr(csr_tensors, meta, max_dense_bytes=max_dense_bytes)
+    return csr_tensors, dict(meta)

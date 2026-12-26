@@ -1017,6 +1017,7 @@ def export_orrery_to_gguf(
     keep_unquantized: bool = False,
     role: str = "auto",
     write_modelfile: bool = True,
+    cplm_lex_format: str = "csr_v1",
 ) -> dict[str, Any]:
     """Export an Orrery HF checkpoint directory to a GGUF v3 file.
 
@@ -1029,6 +1030,11 @@ def export_orrery_to_gguf(
     """
     ckpt_dir = Path(ckpt_dir)
     out_path = Path(out_path)
+    cplm_lex_format_key = cplm_lex_format.strip().lower()
+    if cplm_lex_format_key not in ("csr_v1", "csr_u32", "dense_v1"):
+        raise ValueError(
+            f"cplm_lex_format must be one of ('csr_v1', 'csr_u32', 'dense_v1'), got {cplm_lex_format!r}"
+        )
     outtype_key = outtype.lower()
     if outtype_key not in OUTTYPE_MAP:
         raise ValueError(f"outtype must be one of {sorted(OUTTYPE_MAP)}, got {outtype!r}")
@@ -1377,9 +1383,9 @@ def export_orrery_to_gguf(
         base_bytes = writer.write(base_gguf)
         cplm_sidecar_path: Path | None = None
         cplm_sidecar_tensors = 0
+        cplm_sidecar_bytes = 0
+        cplm_lex_meta_summary: dict[str, str] = {}
         if bool(cfg.get("use_cplm_head", False)):
-            from safetensors.torch import save_file as _save_safetensors
-
             cplm_keys = sorted(k for k in store.keys() if k.startswith("cplm_head."))
             if not cplm_keys:
                 raise ValueError("Checkpoint has use_cplm_head=True, but no 'cplm_head.*' tensors were found.")
@@ -1396,6 +1402,20 @@ def export_orrery_to_gguf(
                 for req_k in ("cplm_head.support_tilt_proj.weight", "cplm_head.support_tilt_proj.bias"):
                     if req_k not in cplm_dict:
                         raise ValueError(f"Checkpoint has cplm_use_support_tilt=True, missing required sidecar tensor {req_k!r}.")
+            cplm_sidecar_path = out_path.with_suffix(out_path.suffix + ".cplm.safetensors")
+            cplm_meta = {
+                "format": "pt",
+                "orrery_cplm_dim": str(int(cfg.get("cplm_dim", 64))),
+                "orrery_cplm_use_induction": "1" if bool(cfg.get("cplm_use_induction", True)) else "0",
+                "orrery_cplm_use_pmi_prior": "1" if bool(cfg.get("cplm_use_pmi_prior", False)) else "0",
+                "orrery_cplm_use_uncertainty_gate": "1" if bool(cfg.get("cplm_use_uncertainty_gate", False)) else "0",
+                "orrery_cplm_use_support_tilt": "1" if use_support_tilt_cfg else "0",
+                "orrery_cplm_use_novel_lexical_mem": "1" if use_novel_lex_cfg else "0",
+                "orrery_cplm_lexical_top_k": str(lex_top_k_cfg),
+                "orrery_rope_theta": str(float(rope_theta)),
+                "orrery_rms_norm_eps": str(float(rms_eps)),
+                "orrery_bos_token_id": str(int(cfg.get("bos_token_id", tok_payload["bos_token_id"]))),
+            }
             if use_novel_lex_cfg:
                 req_lex = (
                     "cplm_head.novel_lex_gate_proj.weight",
@@ -1421,20 +1441,42 @@ def export_orrery_to_gguf(
                         )
                 if int(cplm_dict["cplm_head.lex_uni_keys"].numel()) == 0 and int(cplm_dict["cplm_head.lex_bi_keys"].numel()) == 0:
                     raise ValueError("Checkpoint has cplm_use_novel_lexical_mem=True, but both lex_uni_keys and lex_bi_keys are empty.")
-            cplm_sidecar_path = out_path.with_suffix(out_path.suffix + ".cplm.safetensors")
-            cplm_meta = {
-                "format": "pt",
-                "orrery_cplm_dim": str(int(cfg.get("cplm_dim", 64))),
-                "orrery_cplm_use_induction": "1" if bool(cfg.get("cplm_use_induction", True)) else "0",
-                "orrery_cplm_use_pmi_prior": "1" if bool(cfg.get("cplm_use_pmi_prior", False)) else "0",
-                "orrery_cplm_use_uncertainty_gate": "1" if bool(cfg.get("cplm_use_uncertainty_gate", False)) else "0",
-                "orrery_cplm_use_support_tilt": "1" if use_support_tilt_cfg else "0",
-                "orrery_cplm_use_novel_lexical_mem": "1" if use_novel_lex_cfg else "0",
-                "orrery_cplm_lexical_top_k": str(lex_top_k_cfg),
-                "orrery_rope_theta": str(float(rope_theta)),
-                "orrery_rms_norm_eps": str(float(rms_eps)),
-                "orrery_bos_token_id": str(int(cfg.get("bos_token_id", tok_payload["bos_token_id"]))),
-            }
+                if cplm_lex_format_key in ("csr_v1", "csr_u32"):
+                    from orrery.cplm_lexical import encode_lexical_tables_csr
+
+                    csr_tensors, csr_meta = encode_lexical_tables_csr(
+                        uni_keys=cplm_dict.pop("cplm_head.lex_uni_keys"),
+                        uni_ids=cplm_dict.pop("cplm_head.lex_uni_ids"),
+                        uni_cnts=cplm_dict.pop("cplm_head.lex_uni_cnts"),
+                        bi_keys=cplm_dict.pop("cplm_head.lex_bi_keys"),
+                        bi_ids=cplm_dict.pop("cplm_head.lex_bi_ids"),
+                        bi_cnts=cplm_dict.pop("cplm_head.lex_bi_cnts"),
+                        vocab_size=vocab_size,
+                        top_k=lex_top_k_cfg,
+                        counts_mode=("u32" if cplm_lex_format_key == "csr_u32" else "auto"),
+                    )
+                    cplm_dict.update(csr_tensors)
+                    cplm_meta.update(csr_meta)
+                    cplm_lex_meta_summary = {
+                        "format": csr_meta["orrery_cplm_lex_format"],
+                        "uni_cnts_dtype": csr_meta["orrery_cplm_lex_uni_cnts_dtype"],
+                        "bi_cnts_dtype": csr_meta["orrery_cplm_lex_bi_cnts_dtype"],
+                        "ids_dtype": csr_meta["orrery_cplm_lex_ids_dtype"],
+                        "uni_rows": csr_meta["orrery_cplm_lex_uni_rows"],
+                        "bi_rows": csr_meta["orrery_cplm_lex_bi_rows"],
+                        "uni_nnz": csr_meta["orrery_cplm_lex_uni_nnz"],
+                        "bi_nnz": csr_meta["orrery_cplm_lex_bi_nnz"],
+                    }
+                else:
+                    cplm_meta["orrery_cplm_lex_format"] = "dense_v1"
+                    cplm_meta["orrery_cplm_lex_vocab_size"] = str(vocab_size)
+                    cplm_meta["orrery_cplm_lex_uni_rows"] = str(int(cplm_dict["cplm_head.lex_uni_keys"].numel()))
+                    cplm_meta["orrery_cplm_lex_bi_rows"] = str(int(cplm_dict["cplm_head.lex_bi_keys"].numel()))
+                    cplm_lex_meta_summary = {
+                        "format": "dense_v1",
+                        "uni_rows": cplm_meta["orrery_cplm_lex_uni_rows"],
+                        "bi_rows": cplm_meta["orrery_cplm_lex_bi_rows"],
+                    }
             ckpt_base = os.path.realpath(str(ckpt_dir))
             ckpt_prefix = ckpt_base if ckpt_base.endswith(os.sep) else ckpt_base + os.sep
             rc_candidate = os.path.join(ckpt_base, "cplm_lexical_receipt.json")
@@ -1468,8 +1510,46 @@ def export_orrery_to_gguf(
                 cplm_meta["orrery_cplm_lex_receipt_sha256"] = _rc_sha
                 cplm_meta["orrery_cplm_lex_tokens_read"] = str(_tok_read)
                 cplm_meta["orrery_cplm_lex_overlap_detected"] = "0"
-            _save_safetensors(cplm_dict, str(cplm_sidecar_path), metadata=cplm_meta)
+                _min_cnt = _lr.get("min_count")
+                if isinstance(_min_cnt, int) and not isinstance(_min_cnt, bool) and _min_cnt >= 1:
+                    cplm_meta["orrery_cplm_lex_min_count"] = str(_min_cnt)
+            import secrets as _secrets
+
+            from safetensors.torch import save as _save_safetensors_bytes
+
+            tmp_sidecar = cplm_sidecar_path.with_name(
+                f"{cplm_sidecar_path.name}.{os.getpid()}-{_secrets.token_hex(4)}.tmp"
+            )
+            tmp_flags = (
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            tmp_fd: int | None = None
+            tmp_created = False
+            try:
+                tmp_fd = os.open(str(tmp_sidecar), tmp_flags, 0o600)
+                tmp_created = True
+                raw_st = _save_safetensors_bytes(cplm_dict, metadata=cplm_meta)
+                with os.fdopen(tmp_fd, "wb") as _sf:
+                    tmp_fd = None
+                    _sf.write(raw_st)
+                    _sf.flush()
+                    os.fsync(_sf.fileno())
+                os.replace(tmp_sidecar, cplm_sidecar_path)
+            except BaseException:
+                if tmp_fd is not None:
+                    os.close(tmp_fd)
+                if tmp_created:
+                    try:
+                        tmp_sidecar.unlink()
+                    except OSError:
+                        pass
+                raise
             cplm_sidecar_tensors = len(cplm_dict)
+            cplm_sidecar_bytes = int(cplm_sidecar_path.stat().st_size)
         modelfile_path: Path | None = None
         modelfile_skipped_reason: str | None = None
         if write_modelfile:
@@ -1502,6 +1582,8 @@ def export_orrery_to_gguf(
             "softcap_dropped": softcap > 0.0,
             "cplm_sidecar_path": str(cplm_sidecar_path.resolve()) if cplm_sidecar_path is not None else None,
             "cplm_sidecar_tensors": cplm_sidecar_tensors,
+            "cplm_sidecar_bytes": cplm_sidecar_bytes,
+            "cplm_lex_meta": cplm_lex_meta_summary or None,
             "file_size_bytes": base_bytes,
             "file_size_mb": round(base_bytes / (1024 ** 2), 2),
         }
@@ -1665,6 +1747,12 @@ def main():
         "base: stop on <eos>; auto: chat when the tokenizer has <|im_end|> and a chat template",
     )
     parser.add_argument("--no-modelfile", action="store_true", help="Do not write the Ollama Modelfile next to the GGUF")
+    parser.add_argument(
+        "--cplm-lex-format",
+        choices=["csr_v1", "csr_u32", "dense_v1"],
+        default="csr_v1",
+        help="Encoding for CPLM novel lexical memory tables inside .cplm.safetensors (default: csr_v1 with auto u16/u32 lossless counts)",
+    )
     args = parser.parse_args()
 
     info = export_orrery_to_gguf(
@@ -1681,6 +1769,7 @@ def main():
         keep_unquantized=args.keep_unquantized,
         role=args.role,
         write_modelfile=not args.no_modelfile,
+        cplm_lex_format=args.cplm_lex_format,
     )
     print(json.dumps(info, indent=2))
 
