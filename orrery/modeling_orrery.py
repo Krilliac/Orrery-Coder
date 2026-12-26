@@ -362,10 +362,18 @@ class OrreryCache(Cache):
         self.delta_copy_ids: torch.Tensor | None = None
         self.delta_copy_mask: torch.Tensor | None = None
         self.v3_cont_keys: torch.Tensor | None = None
+        self.kv_valid_mask: torch.Tensor | None = None
+        self._kv_has_pad: bool = False
         self.cplm_k_sym: torch.Tensor | None = None
         self.cplm_k_ind: torch.Tensor | None = None
         self.cplm_ids: torch.Tensor | None = None
         self.cplm_mask: torch.Tensor | None = None
+        self.cplm_doc_ids: torch.Tensor | None = None
+        self.cplm_doc_pos: torch.Tensor | None = None
+        self.cplm_last_start_idx: torch.Tensor | None = None
+        self.cplm_any_valid: torch.Tensor | None = None
+        self.cplm_bos_id: int | None = None
+        self._cplm_buf: dict[str, torch.Tensor] = {}
         self._adaptive_packed: bool = False
         self._seen_tokens: int = 0
         # Number of block executions (prelude + trunk * recursions + coda) that filled this cache
@@ -419,6 +427,8 @@ class OrreryCache(Cache):
             return int(self.delta_copy_keys.shape[0])
         if self.cplm_k_sym is not None:
             return int(self.cplm_k_sym.shape[0])
+        if self.kv_valid_mask is not None:
+            return int(self.kv_valid_mask.shape[0])
         if self.adaptive_kv_mask:
             return int(next(iter(self.adaptive_kv_mask.values())).shape[0])
         return -1
@@ -438,10 +448,18 @@ class OrreryCache(Cache):
         self.delta_copy_ids = None
         self.delta_copy_mask = None
         self.v3_cont_keys = None
+        self.kv_valid_mask = None
+        self._kv_has_pad = False
         self.cplm_k_sym = None
         self.cplm_k_ind = None
         self.cplm_ids = None
         self.cplm_mask = None
+        self.cplm_doc_ids = None
+        self.cplm_doc_pos = None
+        self.cplm_last_start_idx = None
+        self.cplm_any_valid = None
+        self.cplm_bos_id = None
+        self._cplm_buf.clear()
         self._adaptive_packed = False
         self._seen_tokens = 0
         self._num_slots = None
@@ -520,6 +538,54 @@ class OrreryCache(Cache):
         self.kv_cache[slot_idx] = (key_states, value_states)
         return key_states, value_states
 
+    @staticmethod
+    def _is_prefix_view_1d_seq(view: torch.Tensor, buf: torch.Tensor) -> bool:
+        """True when ``view`` is ``buf[:, :view.shape[1], ...]`` sharing storage, offset and strides."""
+        return (
+            view.dim() == buf.dim()
+            and view.dim() in (2, 3)
+            and view.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+            and view.data_ptr() == buf.data_ptr()
+            and view.stride() == buf.stride()
+            and view.shape[0] == buf.shape[0]
+            and (view.dim() == 2 or view.shape[2] == buf.shape[2])
+            and view.shape[1] <= buf.shape[1]
+        )
+
+    def _append_cplm_buf(self, key: str, prev: torch.Tensor | None, cur: torch.Tensor) -> torch.Tensor:
+        if prev is None:
+            self._cplm_buf.pop(key, None)
+            return cur
+        grad_tracked = torch.is_grad_enabled() and (prev.requires_grad or cur.requires_grad)
+        same_layout = (
+            not grad_tracked
+            and prev.dim() == cur.dim()
+            and prev.dim() in (2, 3)
+            and prev.dtype == cur.dtype
+            and prev.device == cur.device
+            and prev.shape[0] == cur.shape[0]
+            and (prev.dim() == 2 or prev.shape[2] == cur.shape[2])
+        )
+        if not same_layout:
+            self._cplm_buf.pop(key, None)
+            return torch.cat([prev, cur], dim=1)
+        old_t = int(prev.shape[1])
+        new_t = old_t + int(cur.shape[1])
+        buf = self._cplm_buf.get(key)
+        if (
+            buf is None
+            or buf.shape[1] < new_t
+            or (buf.is_inference() and not torch.is_inference_mode_enabled())
+            or not self._is_prefix_view_1d_seq(prev, buf)
+        ):
+            cap = new_t + max(64, new_t // 2)
+            shape = (prev.shape[0], cap) if prev.dim() == 2 else (prev.shape[0], cap, prev.shape[2])
+            buf = prev.new_empty(shape)
+            buf[:, :old_t] = prev
+            self._cplm_buf[key] = buf
+        buf[:, old_t:new_t] = cur
+        return buf[:, :new_t]
+
     def crop(self, max_length: int):
         if max_length < 0:
             max_length = max(0, self._seen_tokens + max_length)
@@ -542,6 +608,9 @@ class OrreryCache(Cache):
             self.delta_copy_mask = self.delta_copy_mask[:, :max_length]
         if self.v3_cont_keys is not None:
             self.v3_cont_keys = self.v3_cont_keys[:, :max_length, :]
+        if self.kv_valid_mask is not None:
+            self.kv_valid_mask = self.kv_valid_mask[:, :max_length]
+            self._kv_has_pad = bool((~self.kv_valid_mask).any().item()) if self._kv_has_pad else False
         if self.cplm_k_sym is not None:
             self.cplm_k_sym = self.cplm_k_sym[:, :max_length, :]
         if self.cplm_k_ind is not None:
@@ -550,11 +619,19 @@ class OrreryCache(Cache):
             self.cplm_ids = self.cplm_ids[:, :max_length]
         if self.cplm_mask is not None:
             self.cplm_mask = self.cplm_mask[:, :max_length]
+        if self.cplm_doc_ids is not None:
+            self.cplm_doc_ids = self.cplm_doc_ids[:, :max_length]
+        if self.cplm_doc_pos is not None:
+            self.cplm_doc_pos = self.cplm_doc_pos[:, :max_length]
+        self.cplm_last_start_idx = None
+        self.cplm_any_valid = None
         if self._seen_tokens == 0:
             self._num_slots = None
+            self._cplm_buf.clear()
 
     def batch_repeat_interleave(self, repeats: int):
         self._kv_buf.clear()  # the repeated tensors are fresh; the old over-allocated buffers must not outlive them
+        self._cplm_buf.clear()
         for k, (ks, vs) in list(self.kv_cache.items()):
             self.kv_cache[k] = (
                 ks.repeat_interleave(repeats, dim=0),
@@ -582,6 +659,8 @@ class OrreryCache(Cache):
             self.delta_copy_mask = self.delta_copy_mask.repeat_interleave(repeats, dim=0)
         if self.v3_cont_keys is not None:
             self.v3_cont_keys = self.v3_cont_keys.repeat_interleave(repeats, dim=0)
+        if self.kv_valid_mask is not None:
+            self.kv_valid_mask = self.kv_valid_mask.repeat_interleave(repeats, dim=0)
         if self.cplm_k_sym is not None:
             self.cplm_k_sym = self.cplm_k_sym.repeat_interleave(repeats, dim=0)
         if self.cplm_k_ind is not None:
@@ -590,9 +669,18 @@ class OrreryCache(Cache):
             self.cplm_ids = self.cplm_ids.repeat_interleave(repeats, dim=0)
         if self.cplm_mask is not None:
             self.cplm_mask = self.cplm_mask.repeat_interleave(repeats, dim=0)
+        if self.cplm_doc_ids is not None:
+            self.cplm_doc_ids = self.cplm_doc_ids.repeat_interleave(repeats, dim=0)
+        if self.cplm_doc_pos is not None:
+            self.cplm_doc_pos = self.cplm_doc_pos.repeat_interleave(repeats, dim=0)
+        if self.cplm_last_start_idx is not None:
+            self.cplm_last_start_idx = self.cplm_last_start_idx.repeat_interleave(repeats, dim=0)
+        if self.cplm_any_valid is not None:
+            self.cplm_any_valid = self.cplm_any_valid.repeat_interleave(repeats, dim=0)
 
     def batch_select_indices(self, indices: torch.Tensor):
         self._kv_buf.clear()
+        self._cplm_buf.clear()
         for k, (ks, vs) in list(self.kv_cache.items()):
             idx = indices.to(device=ks.device)
             self.kv_cache[k] = (ks[idx], vs[idx])
@@ -623,6 +711,8 @@ class OrreryCache(Cache):
             self.delta_copy_mask = self.delta_copy_mask[indices.to(device=self.delta_copy_mask.device)]
         if self.v3_cont_keys is not None:
             self.v3_cont_keys = self.v3_cont_keys[indices.to(device=self.v3_cont_keys.device)]
+        if self.kv_valid_mask is not None:
+            self.kv_valid_mask = self.kv_valid_mask[indices.to(device=self.kv_valid_mask.device)]
         if self.cplm_k_sym is not None:
             self.cplm_k_sym = self.cplm_k_sym[indices.to(device=self.cplm_k_sym.device)]
         if self.cplm_k_ind is not None:
@@ -631,6 +721,14 @@ class OrreryCache(Cache):
             self.cplm_ids = self.cplm_ids[indices.to(device=self.cplm_ids.device)]
         if self.cplm_mask is not None:
             self.cplm_mask = self.cplm_mask[indices.to(device=self.cplm_mask.device)]
+        if self.cplm_doc_ids is not None:
+            self.cplm_doc_ids = self.cplm_doc_ids[indices.to(device=self.cplm_doc_ids.device)]
+        if self.cplm_doc_pos is not None:
+            self.cplm_doc_pos = self.cplm_doc_pos[indices.to(device=self.cplm_doc_pos.device)]
+        if self.cplm_last_start_idx is not None:
+            self.cplm_last_start_idx = self.cplm_last_start_idx[indices.to(device=self.cplm_last_start_idx.device)]
+        if self.cplm_any_valid is not None:
+            self.cplm_any_valid = self.cplm_any_valid[indices.to(device=self.cplm_any_valid.device)]
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorder every cached KV, DeltaNet, Conv1d, and Engram state for beam search."""
@@ -2148,6 +2246,7 @@ class GroupedQueryAttention(nn.Module):
                 qkv.weight.copy_(torch.cat([q_w.detach(), k_w.detach(), v_w.detach()], dim=0))
         qkv.weight.requires_grad_(q_w.requires_grad or k_w.requires_grad or v_w.requires_grad)
         qkv.weight._muon_split_sizes = self._qkv_split_sizes
+        qkv._qkv_split_sizes = self._qkv_split_sizes
         del self.q_proj
         del self.k_proj
         del self.v_proj
@@ -3137,25 +3236,62 @@ class EngramConditionalMemory(nn.Module):
         else:
             hist = torch.zeros(bsz, 2, device=input_ids.device, dtype=input_ids.dtype)
 
-        eff_ids = input_ids * attention_mask.to(dtype=input_ids.dtype) if attention_mask is not None else input_ids
-        ids_with_hist = torch.cat([hist, eff_ids], dim=1)  # [B, T + 2]
-        if use_cache and cache is not None:
+        mask_bool: torch.Tensor | None = (
+            attention_mask.to(device=input_ids.device, dtype=torch.bool) if attention_mask is not None else None
+        )
+        has_masked = mask_bool is not None and not bool(mask_bool.all())
+
+        if not has_masked:
+            ids_with_hist = torch.cat([hist, input_ids], dim=1)  # [B, T + 2]
             new_hist = ids_with_hist[:, -2:].detach()
-            if attention_mask is not None and cache.engram_last_tokens is not None and seq_len == 1:
-                new_hist = torch.where(
-                    attention_mask[:, :1].bool(),
-                    new_hist,
-                    hist.detach(),
-                )
+            table_dev = self.table.weight.device
+            bucket_ids = self._compute_hashes(ids_with_hist.to(table_dev), doc_positions=doc_positions)  # [B, T, H]
+        else:
+            assert mask_bool is not None
+            eff_ids = torch.where(mask_bool, input_ids, torch.zeros_like(input_ids))
+            cur_hist = hist
+            triples: list[torch.Tensor] = []
+            for t in range(seq_len):
+                tok_t = eff_ids[:, t : t + 1]
+                valid_t = mask_bool[:, t : t + 1]
+                triples.append(torch.cat([cur_hist, tok_t], dim=1))  # [B, 3] = (t2, t1, t0)
+                cand_hist = torch.cat([cur_hist[:, 1:], tok_t], dim=1)
+                cur_hist = torch.where(valid_t, cand_hist, cur_hist)
+            new_hist = cur_hist.detach()
+            table_dev = self.table.weight.device
+            if seq_len == 0:
+                bucket_ids = torch.empty((bsz, 0, self.num_heads), device=table_dev, dtype=torch.int64)
+            else:
+                triples_cat = torch.stack(triples, dim=1).to(table_dev)  # [B, T, 3]
+                t2 = triples_cat[:, :, 0].to(torch.int64)
+                t1 = triples_cat[:, :, 1].to(torch.int64)
+                t0 = triples_cat[:, :, 2].to(torch.int64)
+                if doc_positions is not None:
+                    dp = doc_positions.to(device=table_dev)
+                    t1 = torch.where(dp >= 1, t1, torch.zeros_like(t1))
+                    t2 = torch.where(dp >= 2, t2, torch.zeros_like(t2))
+                mod = self.num_buckets
+                half = max(1, self.num_heads // 2)
+                buckets = []
+                for h in range(self.num_heads):
+                    pa = self._PRIMES_A[h % len(self._PRIMES_A)]
+                    pb = self._PRIMES_B[h % len(self._PRIMES_B)]
+                    pc = self._PRIMES_C[h % len(self._PRIMES_C)]
+                    if h < half:
+                        val = ((t0 * pa) ^ ((t1 * pb) + (h + 1) * 1315423911)) % mod
+                    else:
+                        val = ((t0 * pa) ^ (t1 * pb) ^ ((t2 * pc) + (h + 1) * 2654435761)) % mod
+                    buckets.append(val)
+                bucket_ids = torch.stack(buckets, dim=-1)
+
+        if use_cache and cache is not None:
             cache.engram_last_tokens = new_hist
 
-        table_dev = self.table.weight.device
-        bucket_ids = self._compute_hashes(ids_with_hist.to(table_dev), doc_positions=doc_positions)  # [B, T, H]
         # Only the sparse row-only optimizer group drains this list, and that group exists only for a
         # trainable table: recording for a frozen table would grow host RAM without bound.
         if self.training and table_dev.type == "cpu" and self.table.weight.requires_grad:
-            if attention_mask is not None:
-                valid_buckets = bucket_ids.detach()[attention_mask.to(table_dev).bool()]
+            if mask_bool is not None:
+                valid_buckets = bucket_ids.detach()[mask_bool.to(table_dev)]
                 if valid_buckets.numel() > 0:
                     self._touched_bucket_chunks.append(valid_buckets.reshape(-1))
             else:
@@ -3174,23 +3310,55 @@ class EngramConditionalMemory(nn.Module):
         score = (h_vec * k_vec).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
         gate = torch.sigmoid(score + self.gate_bias)
         gated_val = gate * self.val_proj(fetched)
-        if attention_mask is not None:
-            gated_val = gated_val * attention_mask.to(dtype=gated_val.dtype).unsqueeze(-1)
+        if mask_bool is not None:
+            gated_val = gated_val * mask_bool.to(device=gated_val.device, dtype=gated_val.dtype).unsqueeze(-1)
 
         prev_conv = cache.engram_conv_state if cache is not None else None
-        smoothed, new_conv = self.short_conv(gated_val, conv_state=prev_conv, doc_positions=doc_positions)
-        if use_cache and cache is not None:
-            if attention_mask is not None and prev_conv is not None and seq_len == 1:
-                new_conv = torch.where(
-                    attention_mask[:, :1].bool().unsqueeze(-1),
-                    new_conv,
-                    prev_conv.to(device=new_conv.device, dtype=new_conv.dtype),
+        if not has_masked:
+            smoothed, new_conv = self.short_conv(gated_val, conv_state=prev_conv, doc_positions=doc_positions)
+        else:
+            assert mask_bool is not None
+            pad_len = self.short_conv.kernel_size - 1
+            channels = self.short_conv.channels
+            if pad_len == 0 or seq_len == 0:
+                smoothed, new_conv = self.short_conv(gated_val, conv_state=prev_conv, doc_positions=doc_positions)
+            else:
+                cur_buf = (
+                    torch.zeros(bsz, channels, pad_len, device=gated_val.device, dtype=gated_val.dtype)
+                    if prev_conv is None
+                    else prev_conv.to(device=gated_val.device, dtype=gated_val.dtype)
                 )
+                mask_dev = mask_bool.to(device=gated_val.device)
+                windows: list[torch.Tensor] = []
+                for t in range(seq_len):
+                    xt_t = gated_val[:, t, :].unsqueeze(-1)  # [B, C, 1]
+                    win_t = torch.cat([cur_buf, xt_t], dim=-1)  # [B, C, K]
+                    windows.append(win_t)
+                    cand_buf = win_t[:, :, 1:]
+                    cur_buf = torch.where(mask_dev[:, t].view(bsz, 1, 1), cand_buf, cur_buf)
+                new_conv = cur_buf.detach()
+                win_stack = torch.stack(windows, dim=2)  # [B, C, T, K]
+                w_conv = self.short_conv.conv.weight.to(dtype=win_stack.dtype)  # [C, 1, K]
+                if doc_positions is not None:
+                    dp = doc_positions.to(device=gated_val.device)
+                    k_sz = self.short_conv.kernel_size
+                    acc = win_stack[:, :, :, k_sz - 1] * w_conv[:, 0, k_sz - 1].view(1, channels, 1)
+                    for lag in range(1, k_sz):
+                        tap = win_stack[:, :, :, k_sz - 1 - lag]
+                        keep = (dp >= lag).to(dtype=tap.dtype).unsqueeze(1)
+                        acc = acc + (tap * keep) * w_conv[:, 0, k_sz - 1 - lag].view(1, channels, 1)
+                else:
+                    acc = (win_stack * w_conv[:, 0, :].view(1, channels, 1, -1)).sum(dim=-1)
+                if self.short_conv.conv.bias is not None:
+                    acc = acc + self.short_conv.conv.bias.to(dtype=acc.dtype).view(1, channels, 1)
+                smoothed = acc.transpose(1, 2)
+
+        if use_cache and cache is not None:
             cache.engram_conv_state = new_conv
 
         delta = F.silu(smoothed)
-        if attention_mask is not None:
-            delta = delta * attention_mask.to(dtype=delta.dtype).unsqueeze(-1)
+        if mask_bool is not None:
+            delta = delta * mask_bool.to(device=delta.device, dtype=delta.dtype).unsqueeze(-1)
         return hidden_states + delta
 
 
@@ -4493,11 +4661,20 @@ class OrreryModel(OrreryPreTrainedModel):
                 cur_mask = am[:, -seq_len:]
             elif am.shape[1] == seq_len and past_len > 0:
                 cur_mask = am
-                kv_mask = torch.cat([am.new_ones(bsz, past_len), am], dim=1)
+                if cache is not None and cache.kv_valid_mask is not None and cache.kv_valid_mask.shape[1] >= past_len:
+                    past_mask = cache.kv_valid_mask[:, :past_len].to(device=device, dtype=am.dtype)
+                else:
+                    past_mask = am.new_ones(bsz, past_len)
+                kv_mask = torch.cat([past_mask, am], dim=1)
             else:
                 raise ValueError(
                     f"attention_mask length {am.shape[1]} does not match past_len+seq_len ({past_len + seq_len}) or seq_len ({seq_len})"
                 )
+        elif past_len > 0 and cache is not None and getattr(cache, "_kv_has_pad", False) and cache.kv_valid_mask is not None and cache.kv_valid_mask.shape[1] >= past_len:
+            past_mask_b = cache.kv_valid_mask[:, :past_len].to(device=device)
+            cur_ones = torch.ones((bsz, seq_len), device=device, dtype=torch.long)
+            kv_mask = torch.cat([past_mask_b.to(dtype=torch.long), cur_ones], dim=1)
+            cur_mask = cur_ones
 
         # Packed-row attention: each document (starting at a BOS token) attends only to itself, and its RoPE positions
         # restart at 0. By default it is training-only (``packed_doc_mask=None`` follows ``self.training``), so
@@ -5071,6 +5248,15 @@ class OrreryModel(OrreryPreTrainedModel):
         if use_cache and cache is not None:
             cache._seen_tokens = ctx.past_len + ctx.seq_len
             cache._num_slots = ctx.num_slots
+            if ctx.kv_mask is not None:
+                kv_mask_b = ctx.kv_mask.to(dtype=torch.bool).detach()
+                cache.kv_valid_mask = kv_mask_b
+                cache._kv_has_pad = bool((~kv_mask_b).any().item())
+            elif getattr(cache, "_kv_has_pad", False) and cache.kv_valid_mask is not None:
+                cur_valid_ones = torch.ones(
+                    (ctx.batch_size, ctx.seq_len), device=cache.kv_valid_mask.device, dtype=torch.bool
+                )
+                cache.kv_valid_mask = torch.cat([cache.kv_valid_mask[:, : ctx.past_len], cur_valid_ones], dim=1)
 
         cache_kwarg = {"cache": cache if use_cache else None} if _USE_CACHE_FIELD else {"past_key_values": cache if use_cache else None}
         out = BaseModelOutputWithPast(
@@ -5291,10 +5477,12 @@ def _resolve_cplm_gemm_dtype(h: torch.Tensor, w: torch.Tensor) -> torch.dtype:
 
 
 class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
-    """Non-materializing L2-vocab-chunked `[lse_v, log_p_target, lm_uncert_feats]` autograd kernel.
+    """Non-materializing L2-vocab-chunked `[lse_v, log_p_target, lm_uncert_feats, lb_outside, top1_seen]` autograd kernel.
 
     Streams `[tok_chunk, vocab_chunk]` tiles (`[512, 4096]` = 8 MiB FP32 scratch, fitting L2/L3 cache)
     without ever allocating a `[B, T, V]` logits, softmax, entropy, or tanh-saved activation tensor.
+    When optional `seen_mask` (`[N, V]` bool, typically one 256-token query tile) is supplied, also computes
+    differentiable `lb_outside = LSE_{v not in S_t}(z_v) - LSE_v(z_v)` and stop-grad `top1_seen` in the same pass.
     """
 
     @staticmethod
@@ -5311,11 +5499,13 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
         need_uncert: bool,
         vocab_chunk: int,
         tok_chunk: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        seen_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         dev = flat_h.device
         dev_type = dev.type
         n_tok, _ = flat_h.shape
         vocab_size = int(lm_head_weight.shape[0])
+        need_support = seen_mask is not None
 
         if n_tok == 0:
             ctx.save_for_backward(
@@ -5326,15 +5516,20 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
                 unigram_log_prior if use_pmi and unigram_log_prior is not None else torch.empty(0, device=dev),
                 prior_scale if use_pmi and prior_scale is not None else torch.empty(0, device=dev),
                 lm_delta_bias if use_pmi and lm_delta_bias is not None else torch.empty(0, device=dev),
+                torch.empty((0, vocab_size), device=dev, dtype=torch.bool) if need_support else torch.empty(0, device=dev, dtype=torch.bool),
+                torch.empty((0,), device=dev, dtype=torch.float32),
+                torch.empty((0,), device=dev, dtype=torch.bool),
             )
             ctx.use_pmi = use_pmi
             ctx.softcap = float(softcap)
             ctx.vocab_chunk = int(vocab_chunk)
             ctx.tok_chunk = int(tok_chunk)
             ctx.gemm_dtype = _resolve_cplm_gemm_dtype(flat_h, lm_head_weight)
+            ctx.need_support = need_support
             empty_1d = torch.empty((0,), device=dev, dtype=torch.float32)
             empty_unc = torch.empty((0, 3), device=dev, dtype=torch.float32) if need_uncert else None
-            return empty_1d, empty_1d, empty_unc
+            empty_sup = torch.empty((0,), device=dev, dtype=torch.float32) if need_support else None
+            return empty_1d, empty_1d, empty_unc, empty_sup, empty_sup
 
         gemm_dtype = _resolve_cplm_gemm_dtype(flat_h, lm_head_weight)
         sc = float(softcap)
@@ -5366,11 +5561,18 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
         lse_out = torch.empty((n_tok,), device=dev, dtype=torch.float32)
         z_tgt_out = torch.zeros((n_tok,), device=dev, dtype=torch.float32)
         uncert_out = torch.empty((n_tok, 3), device=dev, dtype=torch.float32) if need_uncert else None
+        lse_outside_out = torch.empty((n_tok,), device=dev, dtype=torch.float32) if need_support else None
+        full_seen_out = torch.empty((n_tok,), device=dev, dtype=torch.bool) if need_support else None
+        top1_seen_out = torch.empty((n_tok,), device=dev, dtype=torch.float32) if need_support else None
 
         z_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32)
         e_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32)
+        eo_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32) if need_support else None
         ln_v = math.log(max(2, vocab_size))
 
+        _lb_shifted: torch.Tensor | None = (
+            torch.empty((n_tok,), device=dev, dtype=torch.float32) if need_support else None
+        )
         with torch.amp.autocast(dev_type, enabled=False):
             for n0 in range(0, n_tok, t_step):
                 n1 = min(n_tok, n0 + t_step)
@@ -5386,6 +5588,19 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
                 top1 = torch.full((nt,), float("-inf"), device=dev, dtype=torch.float32) if need_uncert else None
                 top2 = torch.full((nt,), float("-inf"), device=dev, dtype=torch.float32) if need_uncert else None
                 zt_tile = z_tgt_out[n0:n1]
+
+                if need_support:
+                    assert seen_mask is not None
+                    seen_tile = seen_mask[n0:n1]
+                    full_tile = seen_tile.all(dim=-1)
+                    mo_acc = torch.full((nt,), float("-inf"), device=dev, dtype=torch.float32)
+                    so_acc = torch.zeros((nt,), device=dev, dtype=torch.float32)
+                    best_v = torch.full((nt,), float("-inf"), device=dev, dtype=torch.float32)
+                    best_idx = torch.zeros((nt,), device=dev, dtype=torch.long)
+                else:
+                    seen_tile = None
+                    full_tile = None
+                    mo_acc = so_acc = best_v = best_idx = None
 
                 for v0 in range(0, vocab_size, v_step):
                     v1 = min(vocab_size, v0 + v_step)
@@ -5407,6 +5622,38 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
                         rel_idx = (y_t - v0).clamp(0, vc - 1).unsqueeze(-1)
                         gathered = z.gather(-1, rel_idx).squeeze(-1)
                         zt_tile.copy_(torch.where(in_chunk, gathered, zt_tile))
+
+                    if need_support:
+                        assert (
+                            seen_tile is not None
+                            and full_tile is not None
+                            and mo_acc is not None
+                            and so_acc is not None
+                            and best_v is not None
+                            and best_idx is not None
+                            and eo_buf is not None
+                        )
+                        c_max, c_arg = z.max(dim=-1)
+                        better = c_max > best_v
+                        best_idx = torch.where(better, v0 + c_arg, best_idx)
+                        best_v = torch.where(better, c_max, best_v)
+
+                        seen_c = seen_tile[:, v0:v1]
+                        eo = eo_buf[:nt, :vc]
+                        eo.copy_(z)
+                        eo.masked_fill_(seen_c, float("-inf"))
+                        mco = eo.amax(dim=-1)
+                        has_out_c = torch.isfinite(mco)
+                        mco_safe = torch.where(has_out_c, mco, torch.zeros_like(mco))
+                        eo.sub_(mco_safe.unsqueeze(-1))
+                        torch.exp_(eo)
+                        sco_sum = torch.where(has_out_c, eo.sum(dim=-1), torch.zeros_like(mco))
+                        mo_new = torch.maximum(mo_acc, mco)
+                        mo_new_safe = torch.where(torch.isfinite(mo_new), mo_new, torch.zeros_like(mo_new))
+                        so_acc = so_acc * torch.where(
+                            torch.isfinite(mo_acc), torch.exp(mo_acc - mo_new_safe), torch.zeros_like(mo_acc)
+                        ) + sco_sum * torch.where(has_out_c, torch.exp(mco_safe - mo_new_safe), torch.zeros_like(mco))
+                        mo_acc = mo_new
 
                     if need_uncert:
                         assert t_acc is not None and top1 is not None and top2 is not None
@@ -5455,16 +5702,52 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
                 ln_s = torch.log(s_acc)
                 lse_tile = m_acc + ln_s
                 lse_out[n0:n1] = lse_tile
+                # Shift by m_acc first to avoid FP32 cancellation when logits compete near +150.
+                z_tgt_out[n0:n1] = (z_tgt_out[n0:n1] - m_acc) - ln_s
+
+                if need_support:
+                    assert (
+                        lse_outside_out is not None
+                        and full_seen_out is not None
+                        and top1_seen_out is not None
+                        and seen_tile is not None
+                        and full_tile is not None
+                        and mo_acc is not None
+                        and so_acc is not None
+                        and best_idx is not None
+                    )
+                    has_any_out = (~full_tile) & (so_acc > 0.0)
+                    ln_so = torch.log(torch.where(has_any_out, so_acc, torch.ones_like(so_acc)))
+                    lse_out_tile = torch.where(
+                        has_any_out,
+                        mo_acc + ln_so,
+                        torch.full_like(lse_tile, float("-inf")),
+                    )
+                    lse_outside_out[n0:n1] = lse_out_tile
+                    full_seen_out[n0:n1] = ~has_any_out
+                    top1_seen_out[n0:n1] = seen_tile.gather(1, best_idx.unsqueeze(1)).squeeze(1).float()
+                    # Shifted outside log-mass ratio avoids FP32 cancellation near +150.
+                    assert _lb_shifted is not None
+                    _lb_shifted[n0:n1] = torch.where(
+                        has_any_out,
+                        (mo_acc - m_acc) + ln_so - ln_s,
+                        torch.full_like(lse_tile, float("-inf")),
+                    )
 
                 if need_uncert:
                     assert uncert_out is not None and t_acc is not None and top1 is not None and top2 is not None
                     safe_s = torch.where(s_acc > 0.0, s_acc, torch.ones_like(s_acc))
                     ent = torch.where(s_acc > 0.0, ln_s + t_acc / safe_s, torch.zeros_like(s_acc))
                     uncert_out[n0:n1, 0] = ent / ln_v - 0.50
-                    uncert_out[n0:n1, 1] = -(top1 - lse_tile) / ln_v - 0.40
+                    uncert_out[n0:n1, 1] = -((top1 - m_acc) - ln_s) / ln_v - 0.40
                     uncert_out[n0:n1, 2] = 0.50 - torch.tanh((top1 - top2).clamp_min(0.0) * 0.35)
 
-        lp_tgt_out = z_tgt_out - lse_out
+        lp_tgt_out = z_tgt_out
+        if need_support:
+            assert lse_outside_out is not None and full_seen_out is not None and _lb_shifted is not None
+            lb_out: torch.Tensor | None = _lb_shifted
+        else:
+            lb_out = None
         ctx.save_for_backward(
             flat_h,
             lm_head_weight,
@@ -5473,13 +5756,17 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
             unigram_log_prior if use_pmi and unigram_log_prior is not None else torch.empty(0, device=dev),
             prior_scale if use_pmi and prior_scale is not None else torch.empty(0, device=dev),
             lm_delta_bias if use_pmi and lm_delta_bias is not None else torch.empty(0, device=dev),
+            seen_mask if need_support and seen_mask is not None else torch.empty(0, device=dev, dtype=torch.bool),
+            lse_outside_out if need_support and lse_outside_out is not None else torch.empty(0, device=dev),
+            full_seen_out if need_support and full_seen_out is not None else torch.empty(0, device=dev, dtype=torch.bool),
         )
         ctx.use_pmi = use_pmi
         ctx.softcap = sc
         ctx.vocab_chunk = v_step
         ctx.tok_chunk = t_step
         ctx.gemm_dtype = gemm_dtype
-        return lse_out, lp_tgt_out, uncert_out
+        ctx.need_support = need_support
+        return lse_out, lp_tgt_out, uncert_out, lb_out, top1_seen_out
 
     @staticmethod
     def backward(
@@ -5487,12 +5774,26 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
         grad_lse: torch.Tensor | None,
         grad_lp_tgt: torch.Tensor | None,
         grad_uncert: torch.Tensor | None,
+        grad_lb: torch.Tensor | None = None,
+        grad_top1_seen: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
-        del grad_uncert  # stop-grad uncertainty features carry zero gradient by definition
-        flat_h, lm_head_weight, flat_y, lse_out, unigram_log_prior, prior_scale, lm_delta_bias = ctx.saved_tensors
+        del grad_uncert, grad_top1_seen  # stop-grad features carry zero gradient by definition
+        (
+            flat_h,
+            lm_head_weight,
+            flat_y,
+            lse_out,
+            unigram_log_prior,
+            prior_scale,
+            lm_delta_bias,
+            seen_mask,
+            lse_outside_out,
+            full_seen_out,
+        ) = ctx.saved_tensors
         use_pmi: bool = ctx.use_pmi
         sc: float = ctx.softcap
         gemm_dtype: torch.dtype = ctx.gemm_dtype
+        need_support: bool = ctx.need_support
 
         need_h_grad = bool(ctx.needs_input_grad[0])
         need_w_grad = bool(ctx.needs_input_grad[1])
@@ -5501,7 +5802,7 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
         need_pmi_grad = need_ps_grad or need_db_grad
 
         if not (need_h_grad or need_w_grad or need_pmi_grad):
-            return (None, None, None, None, None, None, None, None, None, None, None)
+            return (None, None, None, None, None, None, None, None, None, None, None, None)
 
         dev = flat_h.device
         dev_type = dev.type
@@ -5513,7 +5814,7 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
             gw0 = torch.zeros_like(lm_head_weight) if need_w_grad else None
             gps0 = torch.zeros_like(prior_scale) if need_ps_grad else None
             gdb0 = torch.zeros_like(lm_delta_bias) if need_db_grad else None
-            return (gh0, gw0, None, None, None, gps0, gdb0, None, None, None, None)
+            return (gh0, gw0, None, None, None, gps0, gdb0, None, None, None, None, None)
 
         v_step: int = ctx.vocab_chunk
         t_step: int = ctx.tok_chunk
@@ -5530,7 +5831,13 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
             if grad_lp_tgt is not None
             else torch.zeros((n_tok,), device=dev, dtype=torch.float32)
         )
-        coeff_all = glse - glp
+        if need_support and grad_lb is not None:
+            glb = torch.where(full_seen_out, torch.zeros((n_tok,), device=dev, dtype=torch.float32), grad_lb.float())
+            has_glb = bool(glb.any())
+        else:
+            glb = None
+            has_glb = False
+        coeff_all = (glse - glp - glb) if (glb is not None and has_glb) else (glse - glp)
 
         if use_pmi:
             unigram_f32 = unigram_log_prior.to(device=dev, dtype=torch.float32)
@@ -5556,6 +5863,7 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
         grad_pmi_vec = torch.zeros((vocab_size,), device=dev, dtype=torch.float32) if need_pmi_grad else None
 
         z_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32)
+        zo_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32) if has_glb else None
         s_buf = torch.empty((t_step, v_step), device=dev, dtype=torch.float32) if do_sc else None
 
         with torch.amp.autocast(dev_type, enabled=False):
@@ -5564,7 +5872,9 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
                 nt = n1 - n0
                 coeff_t = coeff_all[n0:n1]
                 glp_t = glp[n0:n1]
-                if not (bool(coeff_t.any()) or bool(glp_t.any())):
+                glb_t = glb[n0:n1] if (glb is not None and has_glb) else None
+                tile_has_glb = glb_t is not None and bool(glb_t.any())
+                if not (bool(coeff_t.any()) or bool(glp_t.any()) or tile_has_glb):
                     continue
 
                 h_slice = flat_h[n0:n1]
@@ -5574,6 +5884,16 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
                 safe_lse = torch.where(torch.isfinite(lse_t), lse_t, torch.zeros_like(lse_t)).unsqueeze(-1)
                 coeff_col = coeff_t.unsqueeze(-1)
                 c_shift = F.linear(h_slice.float(), w_mean_f32) if (use_pmi and w_mean_f32 is not None) else None
+                if tile_has_glb:
+                    assert glb_t is not None
+                    lse_out_t = lse_outside_out[n0:n1]
+                    safe_lse_out = torch.where(
+                        torch.isfinite(lse_out_t), lse_out_t, torch.zeros_like(lse_out_t)
+                    ).unsqueeze(-1)
+                    glb_col = glb_t.unsqueeze(-1)
+                    seen_tile = seen_mask[n0:n1]
+                else:
+                    safe_lse_out = glb_col = seen_tile = None
 
                 gh_acc = torch.zeros((nt, dim), device=dev, dtype=torch.float32) if need_h_grad else None
                 du_row_sum = (
@@ -5605,9 +5925,27 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
                     if pmi_bias is not None:
                         z.add_(pmi_bias[v0:v1].unsqueeze(0))
 
+                    if tile_has_glb:
+                        assert (
+                            zo_buf is not None
+                            and safe_lse_out is not None
+                            and glb_col is not None
+                            and seen_tile is not None
+                        )
+                        zo = zo_buf[:nt, :vc]
+                        zo.copy_(z)
+                        zo.sub_(safe_lse_out)
+                        zo.masked_fill_(seen_tile[:, v0:v1], float("-inf"))
+                        torch.exp_(zo)
+                        zo.mul_(glb_col)
+                    else:
+                        zo = None
+
                     z.sub_(safe_lse)
                     torch.exp_(z)
                     z.mul_(coeff_col)
+                    if zo is not None:
+                        z.add_(zo)
 
                     in_chunk = (y_t >= v0) & (y_t < v1)
                     if bool(in_chunk.any()):
@@ -5652,7 +5990,7 @@ class _L2VocabChunkedLMStatsFn(torch.autograd.Function):
         grad_db = (
             grad_pmi_vec.to(lm_delta_bias.dtype) if (need_db_grad and grad_pmi_vec is not None) else None
         )
-        return (grad_h, grad_w, None, None, None, grad_ps, grad_db, None, None, None, None)
+        return (grad_h, grad_w, None, None, None, grad_ps, grad_db, None, None, None, None, None)
 
 
 class CPLMPointerHead(nn.Module):
@@ -5696,8 +6034,15 @@ class CPLMPointerHead(nn.Module):
         self.use_induction = bool(getattr(config, "cplm_use_induction", True))
         self.use_pmi_prior = bool(getattr(config, "cplm_use_pmi_prior", False))
         self.use_uncertainty_gate = bool(getattr(config, "cplm_use_uncertainty_gate", False))
+        self.use_support_tilt = bool(getattr(config, "cplm_use_support_tilt", False))
+        self.use_novel_lexical_mem = bool(getattr(config, "cplm_use_novel_lexical_mem", False))
+        self.lexical_top_k = int(getattr(config, "cplm_lexical_top_k", 32))
         if self.use_uncertainty_gate and not self.use_induction:
             raise ValueError("cplm_use_uncertainty_gate=True requires cplm_use_induction=True.")
+        if self.use_support_tilt and not (self.use_uncertainty_gate and self.use_induction):
+            raise ValueError("cplm_use_support_tilt=True requires cplm_use_uncertainty_gate=True and cplm_use_induction=True.")
+        if self.use_novel_lexical_mem and not (self.use_uncertainty_gate and self.use_induction):
+            raise ValueError("cplm_use_novel_lexical_mem=True requires cplm_use_uncertainty_gate=True and cplm_use_induction=True.")
         self.query_tile_size = int(getattr(config, "cplm_query_tile_size", 256))
         self.vocab_chunk_size = int(getattr(config, "cplm_vocab_chunk_size", 4096))
         self.copy_bias_offset = float(getattr(config, "cplm_copy_bias_offset", -2.2))
@@ -5780,6 +6125,28 @@ class CPLMPointerHead(nn.Module):
             self.prior_scale._no_weight_decay = True
             self.lm_delta_bias._no_weight_decay = True
 
+        if self.use_support_tilt:
+            self.support_tilt_proj: _ZeroInitLinear | None = _ZeroInitLinear(self.NUM_GATE_FEATURES + 2, 1, bias=True)
+            self.support_tilt_proj.weight._no_weight_decay = True
+            if self.support_tilt_proj.bias is not None:
+                self.support_tilt_proj.bias._no_weight_decay = True
+        else:
+            self.support_tilt_proj = None
+
+        if self.use_novel_lexical_mem:
+            self.novel_lex_gate_proj: _ZeroInitLinear | None = _ZeroInitLinear(self.NUM_GATE_FEATURES + 4, 1, bias=True)
+            self.novel_lex_gate_proj.weight._no_weight_decay = True
+            if self.novel_lex_gate_proj.bias is not None:
+                self.novel_lex_gate_proj.bias._no_weight_decay = True
+            self.register_buffer("lex_uni_keys", torch.empty(0, dtype=torch.int64), persistent=True)
+            self.register_buffer("lex_uni_ids", torch.empty((0, self.lexical_top_k), dtype=torch.int32), persistent=True)
+            self.register_buffer("lex_uni_cnts", torch.empty((0, self.lexical_top_k), dtype=torch.float32), persistent=True)
+            self.register_buffer("lex_bi_keys", torch.empty(0, dtype=torch.int64), persistent=True)
+            self.register_buffer("lex_bi_ids", torch.empty((0, self.lexical_top_k), dtype=torch.int32), persistent=True)
+            self.register_buffer("lex_bi_cnts", torch.empty((0, self.lexical_top_k), dtype=torch.float32), persistent=True)
+        else:
+            self.novel_lex_gate_proj = None
+
         self.reset_cplm_parameters()
 
     def reset_cplm_parameters(self) -> None:
@@ -5829,6 +6196,30 @@ class CPLMPointerHead(nn.Module):
             if self.use_pmi_prior:
                 self.prior_scale.fill_(0.85)
                 self.lm_delta_bias.zero_()
+            if self.support_tilt_proj is not None:
+                self.support_tilt_proj.reset_parameters()
+            if self.novel_lex_gate_proj is not None:
+                self.novel_lex_gate_proj.reset_parameters()
+
+    @staticmethod
+    def smoothed_log_prior_from_counts(
+        counts: torch.Tensor, vocab_size: int, *, smoothing: float = 1.0
+    ) -> torch.Tensor:
+        if isinstance(smoothing, bool) or not isinstance(smoothing, (int, float)) or not math.isfinite(float(smoothing)) or float(smoothing) <= 0.0:
+            raise ValueError(f"smoothing must be a finite float > 0, got {smoothing!r}")
+        if counts.ndim != 1 or counts.numel() != int(vocab_size):
+            raise ValueError(f"Expected 1-D counts of length {vocab_size}, got {tuple(counts.shape)}")
+        c64 = counts.detach().to(dtype=torch.float64)
+        if not bool(torch.isfinite(c64).all()) or bool((c64 < 0.0).any()):
+            raise ValueError("Token counts for unigram_log_prior must be finite and non-negative")
+        log_p = torch.log(c64 + float(smoothing))
+        return (log_p - log_p.mean()).to(dtype=torch.float32)
+
+    @torch.no_grad()
+    def set_unigram_counts(self, counts: torch.Tensor, *, smoothing: float = 1.0) -> None:
+        self.set_unigram_log_prior(
+            self.smoothed_log_prior_from_counts(counts, self.vocab_size, smoothing=smoothing)
+        )
 
     @torch.no_grad()
     def set_unigram_log_prior(self, log_prior: torch.Tensor) -> None:
@@ -5837,7 +6228,149 @@ class CPLMPointerHead(nn.Module):
         if log_prior.ndim != 1 or log_prior.numel() != self.vocab_size:
             raise ValueError(f"Expected 1-D unigram_log_prior of length {self.vocab_size}, got {tuple(log_prior.shape)}")
         p = log_prior.detach().to(device=self.unigram_log_prior.device, dtype=torch.float32)
+        if not bool(torch.isfinite(p).all()):
+            raise ValueError(
+                "set_unigram_log_prior received non-finite values (NaN or +/-inf); apply positive smoothing before log()"
+            )
         self.unigram_log_prior.copy_(p - p.mean())
+
+    @torch.no_grad()
+    def set_lexical_memory(
+        self,
+        *,
+        uni_keys: torch.Tensor,
+        uni_ids: torch.Tensor,
+        uni_cnts: torch.Tensor,
+        bi_keys: torch.Tensor,
+        bi_ids: torch.Tensor,
+        bi_cnts: torch.Tensor,
+    ) -> None:
+        if not self.use_novel_lexical_mem:
+            raise ValueError("set_lexical_memory requires config.cplm_use_novel_lexical_mem=True")
+        dev = self.q_sym_proj.weight.device
+        for name, keys_t, ids_t, cnts_t in (
+            ("uni", uni_keys, uni_ids, uni_cnts),
+            ("bi", bi_keys, bi_ids, bi_cnts),
+        ):
+            if keys_t.ndim != 1:
+                raise ValueError(f"{name}_keys must be 1-D, got {tuple(keys_t.shape)}")
+            m = int(keys_t.numel())
+            if ids_t.shape != (m, self.lexical_top_k) or cnts_t.shape != (m, self.lexical_top_k):
+                raise ValueError(
+                    f"{name}_ids/{name}_cnts must have shape ({m}, {self.lexical_top_k}), got {tuple(ids_t.shape)} / {tuple(cnts_t.shape)}"
+                )
+            if m > 1 and bool((keys_t[1:] <= keys_t[:-1]).any()):
+                raise ValueError(f"{name}_keys must be strictly sorted ascending")
+            if not bool(torch.isfinite(cnts_t.float()).all()) or bool((cnts_t.float() < 0.0).any()):
+                raise ValueError(f"{name}_cnts must be finite and non-negative")
+        self.register_buffer("lex_uni_keys", uni_keys.detach().to(device=dev, dtype=torch.int64).contiguous(), persistent=True)
+        self.register_buffer("lex_uni_ids", uni_ids.detach().to(device=dev, dtype=torch.int32).contiguous(), persistent=True)
+        self.register_buffer("lex_uni_cnts", uni_cnts.detach().to(device=dev, dtype=torch.float32).contiguous(), persistent=True)
+        self.register_buffer("lex_bi_keys", bi_keys.detach().to(device=dev, dtype=torch.int64).contiguous(), persistent=True)
+        self.register_buffer("lex_bi_ids", bi_ids.detach().to(device=dev, dtype=torch.int32).contiguous(), persistent=True)
+        self.register_buffer("lex_bi_cnts", bi_cnts.detach().to(device=dev, dtype=torch.float32).contiguous(), persistent=True)
+
+    @torch.no_grad()
+    def build_and_set_lexical_memory(
+        self,
+        tokens: torch.Tensor,
+        *,
+        bos_token_id: int | None = None,
+        min_count: int = 2,
+    ) -> dict[str, int]:
+        """Build document-isolated 1-gram and 2-gram top-K successor tables from a 1-D or 2-D training token tensor."""
+        if not self.use_novel_lexical_mem:
+            raise ValueError("build_and_set_lexical_memory requires config.cplm_use_novel_lexical_mem=True")
+        eff_bos = self.bos_token_id if bos_token_id is None else bos_token_id
+        rows = tokens.detach().cpu().to(torch.int64)
+        if rows.ndim == 1:
+            rows = rows.unsqueeze(0)
+        elif rows.ndim != 2:
+            raise ValueError(f"Expected 1-D or 2-D token tensor, got {tuple(rows.shape)}")
+        from collections import Counter, defaultdict
+
+        uni_map: dict[int, Counter[int]] = defaultdict(Counter)
+        bi_map: dict[int, Counter[int]] = defaultdict(Counter)
+        v_cap = self.vocab_size
+        sep_id = int(eff_bos) if eff_bos is not None else -1
+        for row_list in rows.tolist():
+            n = len(row_list)
+            for idx in range(n - 1):
+                cur_tok = int(row_list[idx])
+                nxt_tok = int(row_list[idx + 1])
+                if not (0 <= cur_tok < v_cap and 0 <= nxt_tok < v_cap):
+                    continue
+                if nxt_tok == sep_id:
+                    continue  # never cross a document boundary or emit separator as a successor
+                uni_map[cur_tok][nxt_tok] += 1
+                if idx >= 1 and cur_tok != sep_id:
+                    prev_tok = int(row_list[idx - 1])
+                    if 0 <= prev_tok < v_cap:
+                        bi_key = (prev_tok << 32) | cur_tok
+                        bi_map[bi_key][nxt_tok] += 1
+
+        k_cap = self.lexical_top_k
+        min_c = max(1, int(min_count))
+
+        def _pack_table(raw_map: dict[int, Counter[int]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+            kept_keys: list[int] = []
+            kept_ids: list[list[int]] = []
+            kept_cnts: list[list[float]] = []
+            entries = 0
+            for ctx_k in sorted(raw_map):
+                cands = [(cnt, -cand, cand) for cand, cnt in raw_map[ctx_k].items() if cnt >= min_c]
+                if not cands:
+                    continue
+                cands.sort(reverse=True)
+                top = cands[:k_cap]
+                entries += len(top)
+                pad_n = k_cap - len(top)
+                kept_keys.append(ctx_k)
+                kept_ids.append([item[2] for item in top] + [v_cap] * pad_n)
+                kept_cnts.append([float(item[0]) for item in top] + [0.0] * pad_n)
+            if not kept_keys:
+                return (
+                    torch.empty(0, dtype=torch.int64),
+                    torch.empty((0, k_cap), dtype=torch.int32),
+                    torch.empty((0, k_cap), dtype=torch.float32),
+                    0,
+                )
+            return (
+                torch.tensor(kept_keys, dtype=torch.int64),
+                torch.tensor(kept_ids, dtype=torch.int32),
+                torch.tensor(kept_cnts, dtype=torch.float32),
+                entries,
+            )
+
+        uk, ui, uc, n_u = _pack_table(uni_map)
+        bk, bi, bc, n_b = _pack_table(bi_map)
+        self.set_lexical_memory(uni_keys=uk, uni_ids=ui, uni_cnts=uc, bi_keys=bk, bi_ids=bi, bi_cnts=bc)
+        return {"uni_contexts": int(uk.numel()), "bi_contexts": int(bk.numel()), "stored_entries": n_u + n_b}
+
+    @staticmethod
+    def _segment_doc_ids_positions_and_tail(
+        ids_all: torch.Tensor,
+        valid_all: torch.Tensor,
+        bos_token_id: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, total_len = ids_all.shape
+        cum_valid = valid_all.long().cumsum(dim=-1)
+        first_valid = valid_all & (cum_valid == 1)
+        if bos_token_id is not None:
+            is_start = first_valid | (valid_all & (ids_all == int(bos_token_id)))
+        else:
+            is_start = first_valid
+        doc_ids = is_start.long().cumsum(dim=-1)
+        idx = torch.arange(total_len, device=ids_all.device, dtype=torch.long).unsqueeze(0).expand_as(doc_ids)
+        start_idx = torch.cummax(torch.where(is_start, idx, torch.zeros_like(idx)), dim=-1).values
+        doc_pos = (idx - start_idx) * valid_all.long()
+        if total_len > 0:
+            last_start = start_idx[:, -1:]
+            any_valid = cum_valid[:, -1:] > 0
+        else:
+            last_start = torch.zeros((bsz, 1), device=ids_all.device, dtype=torch.long)
+            any_valid = torch.zeros((bsz, 1), device=valid_all.device, dtype=torch.bool)
+        return doc_ids, doc_pos, last_start, any_valid
 
     @staticmethod
     def _segment_doc_ids_and_positions(
@@ -5845,15 +6378,9 @@ class CPLMPointerHead(nn.Module):
         valid_all: torch.Tensor,
         bos_token_id: int | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        first_valid = valid_all & (valid_all.long().cumsum(dim=-1) == 1)
-        if bos_token_id is not None:
-            is_start = first_valid | (valid_all & (ids_all == int(bos_token_id)))
-        else:
-            is_start = first_valid
-        doc_ids = is_start.long().cumsum(dim=-1)
-        idx = torch.arange(ids_all.shape[1], device=ids_all.device, dtype=torch.long).unsqueeze(0).expand_as(doc_ids)
-        start_idx = torch.cummax(torch.where(is_start, idx, torch.zeros_like(idx)), dim=-1).values
-        doc_pos = (idx - start_idx) * valid_all.long()
+        doc_ids, doc_pos, _, _ = CPLMPointerHead._segment_doc_ids_positions_and_tail(
+            ids_all, valid_all, bos_token_id
+        )
         return doc_ids, doc_pos
 
     def base_lm_logits(
@@ -5974,7 +6501,7 @@ class CPLMPointerHead(nn.Module):
         _, uncert = self._vocab_chunked_logits_stats(logits, lse_precomputed=lse)
         return uncert
 
-    def _chunked_lse_and_target_logp(
+    def _chunked_lse_target_and_support(
         self,
         h_shift: torch.Tensor,
         lm_head_weight: torch.Tensor,
@@ -5982,14 +6509,14 @@ class CPLMPointerHead(nn.Module):
         *,
         chunk_size: int = 1024,
         softcap: float = 0.0,
-        use_ckpt: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        del use_ckpt  # _L2VocabChunkedLMStatsFn never saves [B, T, V] activations
+        seen_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         bsz, slen, dim = h_shift.shape
         flat_h = h_shift.reshape(-1, dim)
         flat_y = shift_labels.reshape(-1).clamp(min=0, max=max(0, self.vocab_size - 1))
+        flat_seen = seen_mask.reshape(-1, self.vocab_size) if seen_mask is not None else None
         tok_chunk = min(max(1, int(chunk_size)), 512)
-        lse_flat, lp_flat, uncert_flat = _L2VocabChunkedLMStatsFn.apply(
+        lse_flat, lp_flat, uncert_flat, lb_flat, top1_seen_flat = _L2VocabChunkedLMStatsFn.apply(
             flat_h,
             lm_head_weight,
             flat_y,
@@ -6001,12 +6528,36 @@ class CPLMPointerHead(nn.Module):
             self.use_uncertainty_gate,
             int(self.vocab_chunk_size),
             tok_chunk,
+            flat_seen,
         )
         return (
             lse_flat.reshape(bsz, slen),
             lp_flat.reshape(bsz, slen),
             uncert_flat.reshape(bsz, slen, 3) if uncert_flat is not None else None,
+            lb_flat.reshape(bsz, slen) if lb_flat is not None else None,
+            top1_seen_flat.reshape(bsz, slen) if top1_seen_flat is not None else None,
         )
+
+    def _chunked_lse_and_target_logp(
+        self,
+        h_shift: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        shift_labels: torch.Tensor,
+        *,
+        chunk_size: int = 1024,
+        softcap: float = 0.0,
+        use_ckpt: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        del use_ckpt  # _L2VocabChunkedLMStatsFn never saves [B, T, V] activations
+        lse, lp, uncert, _, _ = self._chunked_lse_target_and_support(
+            h_shift,
+            lm_head_weight,
+            shift_labels,
+            chunk_size=chunk_size,
+            softcap=softcap,
+            seen_mask=None,
+        )
+        return lse, lp, uncert
 
     def _prepare_pointer_state(
         self,
@@ -6024,22 +6575,93 @@ class CPLMPointerHead(nn.Module):
         else:
             cur_valid = torch.ones((bsz, seq_len), device=h_normed.device, dtype=torch.bool)
 
+        eff_bos = self.bos_token_id if bos_token_id is None else bos_token_id
+        eff_bos_int = int(eff_bos) if eff_bos is not None else None
         has_past = cache is not None and cache.cplm_ids is not None and cache.cplm_k_sym is not None
+
         if has_past:
             assert cache is not None and cache.cplm_ids is not None and cache.cplm_mask is not None
             past_ids = cache.cplm_ids.to(device=input_ids.device)
             past_valid = cache.cplm_mask.to(device=h_normed.device, dtype=torch.bool)
             past_len = int(past_ids.shape[1])
-            ids_all = torch.cat([past_ids, input_ids], dim=1)
-            valid_all = torch.cat([past_valid, cur_valid], dim=1)
+
+            can_inc_seg = (
+                past_len > 0
+                and cache.cplm_doc_ids is not None
+                and cache.cplm_doc_pos is not None
+                and cache.cplm_last_start_idx is not None
+                and cache.cplm_any_valid is not None
+                and cache.cplm_bos_id == eff_bos_int
+                and cache.cplm_doc_ids.shape[1] == past_len
+                and cache.cplm_doc_pos.shape[1] == past_len
+            )
+            if can_inc_seg:
+                assert (
+                    cache.cplm_doc_ids is not None
+                    and cache.cplm_doc_pos is not None
+                    and cache.cplm_last_start_idx is not None
+                    and cache.cplm_any_valid is not None
+                )
+                past_doc_ids = cache.cplm_doc_ids.to(device=input_ids.device)
+                past_doc_pos = cache.cplm_doc_pos.to(device=input_ids.device)
+                past_last_start = cache.cplm_last_start_idx.to(device=input_ids.device)
+                past_any_valid = cache.cplm_any_valid.to(device=h_normed.device, dtype=torch.bool)
+
+                if seq_len == 1:
+                    # O(1) fast path for single-token autoregressive decode (no arange/cumsum/cummax kernel launches).
+                    cur_first_valid = cur_valid & (~past_any_valid)
+                    if eff_bos_int is not None:
+                        cur_is_start = cur_first_valid | (cur_valid & (input_ids == eff_bos_int))
+                    else:
+                        cur_is_start = cur_first_valid
+                    cur_doc_ids = past_doc_ids[:, -1:] + cur_is_start.long()
+                    cur_start_idx = torch.where(cur_is_start, past_last_start.new_full(past_last_start.shape, past_len), past_last_start)
+                    cur_doc_pos = (past_len - cur_start_idx) * cur_valid.long()
+                    new_last_start = cur_start_idx
+                    new_any_valid = past_any_valid | cur_valid
+                else:
+                    cur_cum_valid = cur_valid.long().cumsum(dim=-1)
+                    cur_first_valid = cur_valid & (~past_any_valid) & (cur_cum_valid == 1)
+                    if eff_bos_int is not None:
+                        cur_is_start = cur_first_valid | (cur_valid & (input_ids == eff_bos_int))
+                    else:
+                        cur_is_start = cur_first_valid
+                    cur_doc_ids = past_doc_ids[:, -1:] + cur_is_start.long().cumsum(dim=-1)
+                    cur_idx = (
+                        past_len + torch.arange(seq_len, device=input_ids.device, dtype=torch.long).unsqueeze(0).expand(bsz, seq_len)
+                    )
+                    cur_local_start = torch.cummax(
+                        torch.where(cur_is_start, cur_idx, torch.full_like(cur_idx, -1)), dim=-1
+                    ).values
+                    cur_start_idx = torch.maximum(past_last_start, cur_local_start)
+                    cur_doc_pos = (cur_idx - cur_start_idx) * cur_valid.long()
+                    new_last_start = cur_start_idx[:, -1:] if seq_len > 0 else past_last_start
+                    new_any_valid = past_any_valid | (cur_cum_valid[:, -1:] > 0 if seq_len > 0 else past_any_valid)
+                if use_cache:
+                    ids_all = cache._append_cplm_buf("ids", past_ids, input_ids)
+                    valid_all = cache._append_cplm_buf("mask", past_valid, cur_valid)
+                    doc_ids_all = cache._append_cplm_buf("doc_ids", past_doc_ids, cur_doc_ids)
+                    doc_pos_all = cache._append_cplm_buf("doc_pos", past_doc_pos, cur_doc_pos)
+                else:
+                    ids_all = torch.cat([past_ids, input_ids], dim=1)
+                    valid_all = torch.cat([past_valid, cur_valid], dim=1)
+                    doc_ids_all = torch.cat([past_doc_ids, cur_doc_ids], dim=1)
+                    doc_pos_all = torch.cat([past_doc_pos, cur_doc_pos], dim=1)
+            else:
+                ids_all = cache._append_cplm_buf("ids", past_ids, input_ids) if use_cache else torch.cat([past_ids, input_ids], dim=1)
+                valid_all = cache._append_cplm_buf("mask", past_valid, cur_valid) if use_cache else torch.cat([past_valid, cur_valid], dim=1)
+                doc_ids_all, doc_pos_all, new_last_start, new_any_valid = self._segment_doc_ids_positions_and_tail(
+                    ids_all, valid_all, eff_bos_int
+                )
+                cur_doc_pos = doc_pos_all[:, past_len:]
         else:
             past_len = 0
             ids_all = input_ids
             valid_all = cur_valid
-
-        eff_bos = self.bos_token_id if bos_token_id is None else bos_token_id
-        doc_ids_all, doc_pos_all = self._segment_doc_ids_and_positions(ids_all, valid_all, eff_bos)
-        cur_doc_pos = doc_pos_all[:, past_len:]
+            doc_ids_all, doc_pos_all, new_last_start, new_any_valid = self._segment_doc_ids_positions_and_tail(
+                ids_all, valid_all, eff_bos_int
+            )
+            cur_doc_pos = doc_pos_all
 
         dev_type = h_normed.device.type
         ac_on = torch.is_autocast_enabled(dev_type)
@@ -6056,8 +6678,11 @@ class CPLMPointerHead(nn.Module):
 
         if has_past:
             assert cache is not None and cache.cplm_k_sym is not None
-            k_sym_all = torch.cat([cache.cplm_k_sym.to(device=k_sym.device, dtype=k_sym.dtype), k_sym], dim=1)
+            prev_ks = cache.cplm_k_sym.to(device=k_sym.device, dtype=k_sym.dtype)
+            k_sym_all = cache._append_cplm_buf("k_sym", prev_ks, k_sym) if use_cache else torch.cat([prev_ks, k_sym], dim=1)
         else:
+            if use_cache and cache is not None:
+                cache._cplm_buf.pop("k_sym", None)
             k_sym_all = k_sym
 
         q_ind: torch.Tensor | None = None
@@ -6081,15 +6706,26 @@ class CPLMPointerHead(nn.Module):
                 dim=-1,
             )
             if has_past and cache is not None and cache.cplm_k_ind is not None:
-                k_ind_all = torch.cat([cache.cplm_k_ind.to(device=k_ind.device, dtype=k_ind.dtype), k_ind], dim=1)
+                prev_ki = cache.cplm_k_ind.to(device=k_ind.device, dtype=k_ind.dtype)
+                k_ind_all = cache._append_cplm_buf("k_ind", prev_ki, k_ind) if use_cache else torch.cat([prev_ki, k_ind], dim=1)
             else:
+                if use_cache and cache is not None:
+                    cache._cplm_buf.pop("k_ind", None)
                 k_ind_all = k_ind
 
         if use_cache and cache is not None:
+            if not has_past:
+                for b_key in ("ids", "mask", "doc_ids", "doc_pos"):
+                    cache._cplm_buf.pop(b_key, None)
             cache.cplm_k_sym = k_sym_all.detach()
             cache.cplm_k_ind = k_ind_all.detach() if k_ind_all is not None else None
             cache.cplm_ids = ids_all.detach()
             cache.cplm_mask = valid_all.detach()
+            cache.cplm_doc_ids = doc_ids_all.detach()
+            cache.cplm_doc_pos = doc_pos_all.detach()
+            cache.cplm_last_start_idx = new_last_start.detach()
+            cache.cplm_any_valid = new_any_valid.detach()
+            cache.cplm_bos_id = eff_bos_int
 
         return {
             "past_len": past_len,
@@ -6156,24 +6792,29 @@ class CPLMPointerHead(nn.Module):
         state: dict[str, Any],
         q_abs_idx: torch.Tensor,
         q_rel_slice: slice | torch.Tensor,
+        *,
+        max_k: int | None = None,
     ) -> dict[str, Any]:
         ids_all: torch.Tensor = state["ids_all"]
         valid_all: torch.Tensor = state["valid_all"]
         doc_ids_all: torch.Tensor = state["doc_ids_all"]
         doc_pos_all: torch.Tensor = state["doc_pos_all"]
 
-        max_k = int(q_abs_idx.max().item()) + 1 if q_abs_idx.numel() > 0 else 0
-        k_idx = torch.arange(max_k, device=ids_all.device, dtype=torch.long)
+        if max_k is None:
+            eff_max_k = int(q_abs_idx.max().item()) + 1 if q_abs_idx.numel() > 0 else 0
+        else:
+            eff_max_k = max(0, min(int(max_k), int(ids_all.shape[1])))
+        k_idx = torch.arange(eff_max_k, device=ids_all.device, dtype=torch.long)
 
         q_doc = doc_ids_all[:, q_abs_idx]
-        k_doc = doc_ids_all[:, :max_k]
-        k_valid = valid_all[:, :max_k]
+        k_doc = doc_ids_all[:, :eff_max_k]
+        k_valid = valid_all[:, :eff_max_k]
         same_doc = (q_doc[:, :, None] == k_doc[:, None, :]) & k_valid[:, None, :]
         valid_sym = same_doc & (q_abs_idx[None, :, None] >= k_idx[None, None, :])
 
         base_scale = 1.0 / math.sqrt(self.copy_dim)
         qs_c = state["q_sym"][:, q_rel_slice]
-        ks_c = state["k_sym_all"][:, :max_k]
+        ks_c = state["k_sym_all"][:, :eff_max_k]
         k_sym_sink = F.rms_norm(self.k_sym_sink.float(), (self.copy_dim,), None, self.rms_norm_eps)
         sc_sym = (torch.bmm(qs_c, ks_c.transpose(1, 2)) * base_scale).masked_fill(~valid_sym, float("-inf"))
         sk_sym = ((qs_c * k_sym_sink.view(1, 1, -1)).sum(dim=-1, keepdim=True) * base_scale) + self.sink_sym_bias.float()
@@ -6181,35 +6822,35 @@ class CPLMPointerHead(nn.Module):
         la_sym, ls_sym = la_sym_all[..., :-1], la_sym_all[..., -1]
 
         out: dict[str, Any] = {
-            "max_k": max_k,
-            "inp_k": ids_all[:, :max_k],
+            "max_k": eff_max_k,
+            "inp_k": ids_all[:, :eff_max_k],
             "valid_sym": valid_sym,
             "la_sym": la_sym,
             "ls_sym": ls_sym,
         }
 
         if self.use_induction:
-            next_valid = F.pad(valid_all[:, 1:], (0, 1), value=False)[:, :max_k]
+            next_valid = F.pad(valid_all[:, 1:], (0, 1), value=False)[:, :eff_max_k]
             valid_ind = same_doc & next_valid[:, None, :] & (q_abs_idx[None, :, None] > k_idx[None, None, :])
             qi_c = state["q_ind"][:, q_rel_slice]
-            ki_c = state["k_ind_all"][:, :max_k]
+            ki_c = state["k_ind_all"][:, :eff_max_k]
             dp_q_f = doc_pos_all[:, q_abs_idx].float()
             ss_mult_ind = (1.0 + F.softplus(self.ssmax_ind.float()) * torch.log(dp_q_f + math.e) / 4.0).unsqueeze(-1)
             sink_len_ind = F.softplus(self.sink_ind_len_scale.float()) * torch.log(dp_q_f + 1.0)
             sc_ind = torch.bmm(qi_c, ki_c.transpose(1, 2)) * base_scale * ss_mult_ind
 
             inp_q = ids_all[:, q_abs_idx]
-            inp_k = ids_all[:, :max_k]
+            inp_k = ids_all[:, :eff_max_k]
             dp_q = doc_pos_all[:, q_abs_idx]
-            dp_k = doc_pos_all[:, :max_k]
+            dp_k = doc_pos_all[:, :eff_max_k]
             prev1_all = F.pad(ids_all[:, :-1], (1, 0), value=-2)
             prev2_all = F.pad(ids_all[:, :-2], (2, 0), value=-3)
             m1 = (inp_q[:, :, None] == inp_k[:, None, :]) & valid_ind
             m2 = m1 & (dp_q[:, :, None] >= 1) & (dp_k[:, None, :] >= 1) & (
-                prev1_all[:, q_abs_idx, None] == prev1_all[:, None, :max_k]
+                prev1_all[:, q_abs_idx, None] == prev1_all[:, None, :eff_max_k]
             )
             m3 = m2 & (dp_q[:, :, None] >= 2) & (dp_k[:, None, :] >= 2) & (
-                prev2_all[:, q_abs_idx, None] == prev2_all[:, None, :max_k]
+                prev2_all[:, q_abs_idx, None] == prev2_all[:, None, :eff_max_k]
             )
             sfx_w = F.softplus(self.sfx_weights.float())
             sfx_c1 = sfx_w[0]
@@ -6231,7 +6872,10 @@ class CPLMPointerHead(nn.Module):
             out["valid_ind"] = valid_ind
             out["la_ind"] = la_ind_all[..., :-1]
             out["ls_ind"] = la_ind_all[..., -1]
-            out["nxt_k"] = F.pad(ids_all[:, 1:], (0, 1), value=0)[:, :max_k]
+            out["nxt_k"] = F.pad(ids_all[:, 1:], (0, 1), value=0)[:, :eff_max_k]
+            out["q_tok"] = inp_q
+            out["q_prev_tok"] = torch.where(dp_q >= 1, prev1_all[:, q_abs_idx], torch.full_like(inp_q, -1))
+            out["q_valid"] = valid_all[:, q_abs_idx]
             if self.use_uncertainty_gate:
                 with torch.no_grad():
                     sc_sym_d = sc_sym.detach()
@@ -6281,6 +6925,276 @@ class CPLMPointerHead(nn.Module):
                     )
         return out
 
+    def _build_seen_support_pad(self, inp_k: torch.Tensor, valid_sym: torch.Tensor) -> torch.Tensor:
+        """Return `[B, Q_tile, V + 1]` active-file support mask with sentinel column `V` set to `True`."""
+        bsz, q_tile, _ = valid_sym.shape
+        seen_pad = torch.zeros((bsz, q_tile, self.vocab_size + 1), device=valid_sym.device, dtype=torch.bool)
+        if inp_k.shape[1] > 0:
+            clamped_k = inp_k.clamp(0, self.vocab_size - 1).unsqueeze(1).expand(bsz, q_tile, -1)
+            scatter_idx = clamped_k.masked_fill(~valid_sym, self.vocab_size)
+            seen_pad.scatter_(-1, scatter_idx, True)
+        seen_pad[..., self.vocab_size] = True
+        return seen_pad
+
+    @torch.no_grad()
+    def _lookup_lexical_candidates(
+        self,
+        q_tok: torch.Tensor,
+        q_prev_tok: torch.Tensor,
+        q_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Retrieve `[B, Q_tile, 2, K_lex]` 2-gram (row 0) and 1-gram (row 1) candidate IDs and raw counts."""
+        bsz, q_tile = q_tok.shape
+        dev = q_tok.device
+        k_cap = self.lexical_top_k
+        rid = torch.full((bsz, q_tile, 2, k_cap), self.vocab_size, device=dev, dtype=torch.long)
+        cnt = torch.zeros((bsz, q_tile, 2, k_cap), device=dev, dtype=torch.float32)
+        if not self.use_novel_lexical_mem:
+            return rid, cnt
+
+        if self.lex_bi_keys.numel() > 0:
+            bi_keys = self.lex_bi_keys.to(device=dev)
+            bi_valid = q_valid & (q_prev_tok >= 0) & (q_tok >= 0) & (q_tok < self.vocab_size)
+            bi_query = ((q_prev_tok.clamp_min(0).to(torch.int64) << 32) | q_tok.clamp_min(0).to(torch.int64)).reshape(-1)
+            bi_pos = torch.searchsorted(bi_keys, bi_query).clamp(max=bi_keys.numel() - 1)
+            bi_hit = (bi_keys[bi_pos] == bi_query) & bi_valid.reshape(-1)
+            if bool(bi_hit.any()):
+                bi_ids_g = self.lex_bi_ids.to(device=dev)[bi_pos].to(torch.long).view(bsz, q_tile, k_cap)
+                bi_cnt_g = self.lex_bi_cnts.to(device=dev)[bi_pos].view(bsz, q_tile, k_cap)
+                mask_3d = bi_hit.view(bsz, q_tile, 1)
+                rid[:, :, 0, :] = torch.where(mask_3d, bi_ids_g, rid[:, :, 0, :])
+                cnt[:, :, 0, :] = torch.where(mask_3d, bi_cnt_g, cnt[:, :, 0, :])
+
+        if self.lex_uni_keys.numel() > 0:
+            uni_keys = self.lex_uni_keys.to(device=dev)
+            uni_valid = q_valid & (q_tok >= 0) & (q_tok < self.vocab_size)
+            uni_query = q_tok.clamp_min(0).to(torch.int64).reshape(-1)
+            uni_pos = torch.searchsorted(uni_keys, uni_query).clamp(max=uni_keys.numel() - 1)
+            uni_hit = (uni_keys[uni_pos] == uni_query) & uni_valid.reshape(-1)
+            if bool(uni_hit.any()):
+                uni_ids_g = self.lex_uni_ids.to(device=dev)[uni_pos].to(torch.long).view(bsz, q_tile, k_cap)
+                uni_cnt_g = self.lex_uni_cnts.to(device=dev)[uni_pos].view(bsz, q_tile, k_cap)
+                mask_3d = uni_hit.view(bsz, q_tile, 1)
+                rid[:, :, 1, :] = torch.where(mask_3d, uni_ids_g, rid[:, :, 1, :])
+                cnt[:, :, 1, :] = torch.where(mask_3d, uni_cnt_g, cnt[:, :, 1, :])
+
+        return rid, cnt
+
+    def _apply_support_tilt_and_lexical_mem(
+        self,
+        *,
+        phi: torch.Tensor,
+        seen_pad: torch.Tensor,
+        lb_outside: torch.Tensor,
+        top1_seen: torch.Tensor,
+        log_w_gen: torch.Tensor,
+        lp_base: torch.Tensor,
+        cand_ids: torch.Tensor | None,
+        t_attn: dict[str, Any],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply exact support-partitioned log-odds tilt (`Z_t = 1 + u_t(exp(delta_t) - 1)`) and exclusive novel lexical memory.
+
+        ``lp_base`` has shape `[B, Q_tile, 1]` when ``cand_ids`` is `[B, Q_tile, 1]` (`forward_nll`),
+        or `[B, Q_tile, V]` when ``cand_ids`` is ``None`` (`forward_log_probs`). Returns `(lp_corrected, log_z)`.
+        """
+        bsz, q_tile = log_w_gen.shape
+        has_outside = torch.isfinite(lb_outside)
+        lu = torch.where(has_outside, (log_w_gen + lb_outside).clamp_max(0.0), torch.full_like(log_w_gen, float("-inf")))
+        u_prob = torch.where(has_outside, torch.exp(lu), torch.zeros_like(log_w_gen))
+
+        phi_det = phi.detach().float()
+        top1_det = top1_seen.detach().float().unsqueeze(-1)
+        u_det = u_prob.detach().float().unsqueeze(-1)
+
+        if self.use_support_tilt and self.support_tilt_proj is not None:
+            tilt_feats = torch.cat([phi_det, top1_det, u_det], dim=-1)
+            ac_on = torch.is_autocast_enabled(tilt_feats.device.type)
+            tf_in = (
+                tilt_feats
+                if ac_on or tilt_feats.dtype == self.support_tilt_proj.weight.dtype
+                else tilt_feats.to(self.support_tilt_proj.weight.dtype)
+            )
+            raw_d = self.support_tilt_proj(tf_in).float().squeeze(-1)
+            delta = 2.0 * torch.tanh(raw_d * 0.5)
+            log_z = torch.log1p((u_prob * torch.expm1(delta)).clamp_min(-1.0 + 1e-7))
+        else:
+            delta = torch.zeros_like(log_w_gen)
+            log_z = torch.zeros_like(log_w_gen)
+
+        novel_lp = lp_base
+        if self.use_novel_lexical_mem and self.novel_lex_gate_proj is not None:
+            rid, cnt = self._lookup_lexical_candidates(
+                t_attn["q_tok"], t_attn["q_prev_tok"], t_attn["q_valid"]
+            )
+            hit = seen_pad.gather(-1, rid.flatten(-2)).view_as(rid)
+            c_masked = cnt.masked_fill(hit, 0.0)
+            use2 = c_masked[:, :, 0, :].sum(dim=-1, keepdim=True) > 0.0
+            k_sel = torch.where(use2, rid[:, :, 0, :], rid[:, :, 1, :])
+            w_raw = torch.where(use2, c_masked[:, :, 0, :], c_masked[:, :, 1, :])
+            count_tot = w_raw.sum(dim=-1, keepdim=True)
+            has_cand = (count_tot > 0.0) & has_outside.unsqueeze(-1)
+            w_norm = w_raw / count_tot.clamp_min(1.0)
+
+            lex_feats = torch.cat(
+                [phi_det, top1_det, u_det, count_tot.detach().log1p() / 8.0, w_norm.detach().amax(dim=-1, keepdim=True)],
+                dim=-1,
+            )
+            ac_on = torch.is_autocast_enabled(lex_feats.device.type)
+            lf_in = (
+                lex_feats
+                if ac_on or lex_feats.dtype == self.novel_lex_gate_proj.weight.dtype
+                else lex_feats.to(self.novel_lex_gate_proj.weight.dtype)
+            )
+            raw_b = self.novel_lex_gate_proj(lf_in).float() - 3.89182
+            log_keep = torch.where(has_cand, F.logsigmoid(-raw_b), torch.zeros_like(raw_b))
+            safe_lu = torch.where(has_outside, lu, torch.zeros_like(lu)).unsqueeze(-1)
+            log_mem_w = safe_lu + F.logsigmoid(raw_b)
+
+            if cand_ids is not None:
+                r_prob = (w_norm * (k_sel == cand_ids)).sum(dim=-1, keepdim=True)
+            else:
+                r_buf = w_norm.new_zeros((bsz, q_tile, self.vocab_size + 1))
+                r_buf.scatter_add_(-1, k_sel, w_norm)
+                r_prob = r_buf[..., : self.vocab_size]
+
+            has_r = has_cand & (r_prob > 0.0)
+            safe_log_r = torch.log(torch.where(has_r, r_prob, torch.ones_like(r_prob)))
+            lp_kept = lp_base + log_keep
+            novel_lp = torch.where(has_r, torch.logaddexp(lp_kept, log_mem_w + safe_log_r), lp_kept)
+
+        if cand_ids is not None:
+            is_novel = ~seen_pad.gather(-1, cand_ids)
+        else:
+            is_novel = ~seen_pad[..., : self.vocab_size]
+
+        lp_out = torch.where(is_novel, novel_lp + delta.unsqueeze(-1), lp_base) - log_z.unsqueeze(-1)
+        return lp_out, log_z
+
+    def _run_nll_tile(
+        self,
+        state: dict[str, Any],
+        t0: int,
+        t1: int,
+        past_len: int,
+        h_tile: torch.Tensor,
+        tgt_c: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        softcap: float,
+        chunk_size: int,
+        need_support: bool,
+        lse_tile_pre: torch.Tensor | None,
+        lp_lm_tile_pre: torch.Tensor | None,
+        uncert_tile_pre: torch.Tensor | None,
+        static_lw_lm0: torch.Tensor | None,
+        static_lw_sym: torch.Tensor | None,
+        static_lw_ind: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q_abs = past_len + torch.arange(t0, t1, device=h_tile.device, dtype=torch.long)
+        t_attn = self._tile_pointer_attention(state, q_abs, slice(t0, t1), max_k=past_len + t1)
+
+        inp_k = t_attn["inp_k"]
+        valid_sym = t_attn["valid_sym"]
+
+        if need_support:
+            seen_pad = self._build_seen_support_pad(inp_k, valid_sym)
+            lse_tile, lp_lm_tile, uncert_tile, lb_tile, top1_seen_tile = self._chunked_lse_target_and_support(
+                h_tile,
+                lm_head_weight,
+                tgt_c,
+                chunk_size=chunk_size,
+                softcap=softcap,
+                seen_mask=seen_pad[..., : self.vocab_size],
+            )
+        else:
+            assert lse_tile_pre is not None and lp_lm_tile_pre is not None
+            seen_pad = None
+            lse_tile = lse_tile_pre
+            lp_lm_tile = lp_lm_tile_pre
+            uncert_tile = uncert_tile_pre
+            lb_tile = None
+            top1_seen_tile = None
+
+        if self.use_uncertainty_gate:
+            assert uncert_tile is not None
+            lw_lm0, lw_sym, lw_ind = self._tile_mixture_gate_logs(
+                h_tile,
+                lse_tile,
+                uncert_tile,
+                t_attn.get("ptr_gate_feats"),
+            )
+        else:
+            assert static_lw_lm0 is not None and static_lw_sym is not None and static_lw_ind is not None
+            lw_lm0 = static_lw_lm0
+            lw_sym = static_lw_sym
+            lw_ind = static_lw_ind
+
+        la_sym, ls_sym = t_attn["la_sym"], t_attn["ls_sym"]
+        match_sym = (inp_k.unsqueeze(1) == tgt_c.unsqueeze(2)) & valid_sym
+        has_sym = match_sym.any(dim=-1)
+        mla_sym = la_sym.masked_fill(~match_sym, float("-inf"))
+        safe_sym = torch.where(has_sym.unsqueeze(-1), mla_sym, torch.zeros_like(mla_sym))
+        sym_term = torch.where(
+            has_sym,
+            lw_sym + torch.logsumexp(safe_sym, dim=-1),
+            torch.full_like(ls_sym, float("-inf")),
+        )
+
+        if self.use_induction:
+            valid_ind = t_attn["valid_ind"]
+            la_ind, ls_ind = t_attn["la_ind"], t_attn["ls_ind"]
+            nxt_k = t_attn["nxt_k"]
+            match_ind = (nxt_k.unsqueeze(1) == tgt_c.unsqueeze(2)) & valid_ind
+            has_ind = match_ind.any(dim=-1)
+            mla_ind = la_ind.masked_fill(~match_ind, float("-inf"))
+            safe_ind = torch.where(has_ind.unsqueeze(-1), mla_ind, torch.zeros_like(mla_ind))
+            ind_term = torch.where(
+                has_ind,
+                lw_ind + torch.logsumexp(safe_ind, dim=-1),
+                torch.full_like(ls_ind, float("-inf")),
+            )
+            log_w_gen = torch.logsumexp(
+                torch.stack([lw_lm0, lw_sym + ls_sym, lw_ind + ls_ind], dim=-1),
+                dim=-1,
+            )
+        else:
+            log_w_gen = torch.logaddexp(lw_lm0, lw_sym + ls_sym)
+            has_ind = torch.zeros_like(has_sym)
+            ind_term = torch.full_like(ls_sym, float("-inf"))
+
+        gen_term = log_w_gen + lp_lm_tile
+        lp_c = torch.where(has_sym, torch.logaddexp(gen_term, sym_term), gen_term)
+        if self.use_induction:
+            lp_c = torch.where(has_ind, torch.logaddexp(lp_c, ind_term), lp_c)
+
+        if need_support:
+            assert (
+                seen_pad is not None
+                and lb_tile is not None
+                and top1_seen_tile is not None
+                and uncert_tile is not None
+            )
+            ptr_feats = t_attn["ptr_gate_feats"]
+            phi_tile = torch.cat([uncert_tile, ptr_feats], dim=-1)
+            lp_corr, log_z = self._apply_support_tilt_and_lexical_mem(
+                phi=phi_tile,
+                seen_pad=seen_pad,
+                lb_outside=lb_tile,
+                top1_seen=top1_seen_tile,
+                log_w_gen=log_w_gen,
+                lp_base=lp_c.unsqueeze(-1),
+                cand_ids=tgt_c.unsqueeze(-1),
+                t_attn=t_attn,
+            )
+            lp_final = lp_corr.squeeze(-1)
+            with torch.no_grad():
+                gate_t = ((1.0 - torch.exp(log_w_gen)) * torch.exp(-log_z)).clamp(0.0, 1.0)
+        else:
+            lp_final = lp_c
+            with torch.no_grad():
+                gate_t = (1.0 - torch.exp(log_w_gen)).clamp(0.0, 1.0)
+
+        return -lp_final, gate_t.detach(), lse_tile
+
     def forward_nll(
         self,
         h_normed: torch.Tensor,
@@ -6309,92 +7223,109 @@ class CPLMPointerHead(nn.Module):
             bos_token_id=bos_token_id,
         )
         past_len: int = state["past_len"]
-        lse_v, log_p_lm_target, uncert_feats = self._chunked_lse_and_target_logp(
-            h_shift,
-            lm_head_weight,
-            shift_labels,
-            chunk_size=chunk_size,
-            softcap=softcap,
-            use_ckpt=use_chunked,
-        )
-        z_loss_val: torch.Tensor | None = None
-        if compute_z_loss:
-            valid_tok = shift_labels != -100
-            z_loss_val = (lse_v.square() * valid_tok.to(lse_v.dtype)).sum() / valid_tok.sum().clamp(min=1)
+        need_support = self.use_support_tilt or self.use_novel_lexical_mem
 
-        if not self.use_uncertainty_gate:
-            static_lw_lm0, static_lw_sym, static_lw_ind = self._mixture_gate_logs(h_shift, lse_v)
+        if not need_support:
+            lse_v, log_p_lm_target, uncert_feats = self._chunked_lse_and_target_logp(
+                h_shift,
+                lm_head_weight,
+                shift_labels,
+                chunk_size=chunk_size,
+                softcap=softcap,
+                use_ckpt=use_chunked,
+            )
+            if not self.use_uncertainty_gate:
+                static_lw_lm0, static_lw_sym, static_lw_ind = self._mixture_gate_logs(h_shift, lse_v)
+            else:
+                static_lw_lm0 = static_lw_sym = static_lw_ind = None
         else:
+            lse_v = log_p_lm_target = uncert_feats = None
             static_lw_lm0 = static_lw_sym = static_lw_ind = None
+
         safe_targets = shift_labels.clamp(min=0)
         tile = max(1, min(tq, self.query_tile_size))
         nll_chunks: list[torch.Tensor] = []
         gate_chunks: list[torch.Tensor] = []
+        lse_chunks: list[torch.Tensor] = []
+
+        ckpt_tiles = bool(
+            use_chunked
+            and torch.is_grad_enabled()
+            and (
+                h_normed.requires_grad
+                or lm_head_weight.requires_grad
+                or any(p.requires_grad for p in self.parameters())
+            )
+        )
 
         for t0 in range(0, tq, tile):
             t1 = min(tq, t0 + tile)
-            q_abs = past_len + torch.arange(t0, t1, device=h_normed.device, dtype=torch.long)
-            t_attn = self._tile_pointer_attention(state, q_abs, slice(t0, t1))
+            h_tile = h_shift[:, t0:t1]
             tgt_c = safe_targets[:, t0:t1]
-            if self.use_uncertainty_gate:
-                assert uncert_feats is not None
-                lw_lm0, lw_sym, lw_ind = self._tile_mixture_gate_logs(
-                    h_shift[:, t0:t1],
-                    lse_v[:, t0:t1],
-                    uncert_feats[:, t0:t1],
-                    t_attn.get("ptr_gate_feats"),
+            lse_pre = lse_v[:, t0:t1] if lse_v is not None else None
+            lp_pre = log_p_lm_target[:, t0:t1] if log_p_lm_target is not None else None
+            unc_pre = uncert_feats[:, t0:t1] if uncert_feats is not None else None
+            slw0 = static_lw_lm0[:, t0:t1] if static_lw_lm0 is not None else None
+            slws = static_lw_sym[:, t0:t1] if static_lw_sym is not None else None
+            slwi = static_lw_ind[:, t0:t1] if static_lw_ind is not None else None
+
+            def _tile_fn(
+                _h: torch.Tensor,
+                _w: torch.Tensor,
+                _lse: torch.Tensor | None,
+                _lp: torch.Tensor | None,
+                _sl0: torch.Tensor | None,
+                _sls: torch.Tensor | None,
+                _sli: torch.Tensor | None,
+                _t0: int = t0,
+                _t1: int = t1,
+                _tgt: torch.Tensor = tgt_c,
+                _unc: torch.Tensor | None = unc_pre,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                return self._run_nll_tile(
+                    state,
+                    _t0,
+                    _t1,
+                    past_len,
+                    _h,
+                    _tgt,
+                    _w,
+                    softcap,
+                    chunk_size,
+                    need_support,
+                    _lse,
+                    _lp,
+                    _unc,
+                    _sl0,
+                    _sls,
+                    _sli,
+                )
+
+            if ckpt_tiles:
+                nll_t, gate_t, lse_t = torch.utils.checkpoint.checkpoint(
+                    _tile_fn,
+                    h_tile,
+                    lm_head_weight,
+                    lse_pre,
+                    lp_pre,
+                    slw0,
+                    slws,
+                    slwi,
+                    use_reentrant=False,
                 )
             else:
-                assert static_lw_lm0 is not None and static_lw_sym is not None and static_lw_ind is not None
-                lw_lm0 = static_lw_lm0[:, t0:t1]
-                lw_sym = static_lw_sym[:, t0:t1]
-                lw_ind = static_lw_ind[:, t0:t1]
+                nll_t, gate_t, lse_t = _tile_fn(h_tile, lm_head_weight, lse_pre, lp_pre, slw0, slws, slwi)
+            nll_chunks.append(nll_t)
+            gate_chunks.append(gate_t)
+            if compute_z_loss and need_support:
+                lse_chunks.append(lse_t)
 
-            inp_k = t_attn["inp_k"]
-            valid_sym = t_attn["valid_sym"]
-            la_sym, ls_sym = t_attn["la_sym"], t_attn["ls_sym"]
-            match_sym = (inp_k.unsqueeze(1) == tgt_c.unsqueeze(2)) & valid_sym
-            has_sym = match_sym.any(dim=-1)
-            mla_sym = la_sym.masked_fill(~match_sym, float("-inf"))
-            safe_sym = torch.where(has_sym.unsqueeze(-1), mla_sym, torch.zeros_like(mla_sym))
-            sym_term = torch.where(
-                has_sym,
-                lw_sym + torch.logsumexp(safe_sym, dim=-1),
-                torch.full_like(ls_sym, float("-inf")),
-            )
-
-            if self.use_induction:
-                valid_ind = t_attn["valid_ind"]
-                la_ind, ls_ind = t_attn["la_ind"], t_attn["ls_ind"]
-                nxt_k = t_attn["nxt_k"]
-                match_ind = (nxt_k.unsqueeze(1) == tgt_c.unsqueeze(2)) & valid_ind
-                has_ind = match_ind.any(dim=-1)
-                mla_ind = la_ind.masked_fill(~match_ind, float("-inf"))
-                safe_ind = torch.where(has_ind.unsqueeze(-1), mla_ind, torch.zeros_like(mla_ind))
-                ind_term = torch.where(
-                    has_ind,
-                    lw_ind + torch.logsumexp(safe_ind, dim=-1),
-                    torch.full_like(ls_ind, float("-inf")),
-                )
-                log_w_gen = torch.logsumexp(
-                    torch.stack(
-                        [lw_lm0, lw_sym + ls_sym, lw_ind + ls_ind],
-                        dim=-1,
-                    ),
-                    dim=-1,
-                )
-            else:
-                log_w_gen = torch.logaddexp(lw_lm0, lw_sym + ls_sym)
-                has_ind = torch.zeros_like(has_sym)
-                ind_term = torch.full_like(ls_sym, float("-inf"))
-
-            gen_term = log_w_gen + log_p_lm_target[:, t0:t1]
-            lp_c = torch.where(has_sym, torch.logaddexp(gen_term, sym_term), gen_term)
-            if self.use_induction:
-                lp_c = torch.where(has_ind, torch.logaddexp(lp_c, ind_term), lp_c)
-            nll_chunks.append(-lp_c)
-            with torch.no_grad():
-                gate_chunks.append((1.0 - torch.exp(log_w_gen)).clamp(0.0, 1.0))
+        z_loss_val: torch.Tensor | None = None
+        if compute_z_loss:
+            lse_for_z = torch.cat(lse_chunks, dim=1) if need_support else lse_v
+            assert lse_for_z is not None
+            valid_tok = shift_labels != -100
+            z_loss_val = (lse_for_z.square() * valid_tok.to(lse_for_z.dtype)).sum() / valid_tok.sum().clamp(min=1)
 
         token_nll = torch.cat(nll_chunks, dim=1)
         token_nll = torch.where(shift_labels != -100, token_nll, torch.zeros_like(token_nll))
@@ -6415,6 +7346,7 @@ class CPLMPointerHead(nn.Module):
         softcap: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return exact normalized `[B, Q, V]` log-probabilities (`sum_v exp(log_p) == 1.0`) and `[B, Q]` copy gate `g_t`."""
+        bsz = int(h_normed.shape[0])
         seq_len = int(h_normed.shape[1])
         state = self._prepare_pointer_state(
             h_normed,
@@ -6425,30 +7357,43 @@ class CPLMPointerHead(nn.Module):
             bos_token_id=bos_token_id,
         )
         past_len: int = state["past_len"]
-        if isinstance(logits_to_keep, int):
+        is_contiguous_keep = isinstance(logits_to_keep, int)
+        if is_contiguous_keep:
             start_pos = max(0, seq_len - logits_to_keep) if logits_to_keep > 0 else 0
             q_rel_all = torch.arange(start_pos, seq_len, device=h_normed.device, dtype=torch.long)
         else:
+            start_pos = 0
             q_rel_all = torch.remainder(logits_to_keep.to(device=h_normed.device, dtype=torch.long), seq_len)
 
         nq = int(q_rel_all.numel())
         if nq == 0:
             return (
-                h_normed.new_empty((h_normed.shape[0], 0, self.vocab_size), dtype=torch.float32),
-                h_normed.new_empty((h_normed.shape[0], 0), dtype=torch.float32),
+                h_normed.new_empty((bsz, 0, self.vocab_size), dtype=torch.float32),
+                h_normed.new_empty((bsz, 0), dtype=torch.float32),
             )
 
+        need_support = self.use_support_tilt or self.use_novel_lexical_mem
         tile = max(1, min(nq, self.query_tile_size))
         lp_chunks: list[torch.Tensor] = []
         gate_chunks: list[torch.Tensor] = []
 
         for q0 in range(0, nq, tile):
             q1 = min(nq, q0 + tile)
-            q_rel = q_rel_all[q0:q1]
-            q_abs = past_len + q_rel
-            h_c = h_normed[:, q_rel, :]
+            q_tile = q1 - q0
+            if is_contiguous_keep:
+                rel_s = start_pos + q0
+                rel_e = start_pos + q1
+                q_rel = q_rel_all[q0:q1]
+                q_abs = past_len + q_rel
+                h_c = h_normed[:, rel_s:rel_e, :]
+                t_attn = self._tile_pointer_attention(state, q_abs, slice(rel_s, rel_e), max_k=past_len + rel_e)
+            else:
+                q_rel = q_rel_all[q0:q1]
+                q_abs = past_len + q_rel
+                h_c = h_normed[:, q_rel, :]
+                t_attn = self._tile_pointer_attention(state, q_abs, q_rel)
+
             logits_c = self.base_lm_logits(h_c, lm_head_weight, softcap=softcap)
-            t_attn = self._tile_pointer_attention(state, q_abs, q_rel)
             if self.use_uncertainty_gate:
                 if torch.is_grad_enabled():
                     lse_c = torch.logsumexp(logits_c, dim=-1)
@@ -6472,21 +7417,69 @@ class CPLMPointerHead(nn.Module):
             else:
                 log_w_gen = torch.logaddexp(log_w_lm0, log_w_sym + ls_sym)
 
-            lp_gen_all = log_w_gen.unsqueeze(-1) + (logits_c - lse_c.unsqueeze(-1))
-            p_copy_all = torch.zeros_like(lp_gen_all)
+            z_max_c = logits_c.amax(dim=-1, keepdim=True)
+            z_shift_c = logits_c - z_max_c
+            lse_shift_c = torch.logsumexp(z_shift_c, dim=-1, keepdim=True)
+            lp_gen_all = log_w_gen.unsqueeze(-1) + (z_shift_c - lse_shift_c)
             inp_k = t_attn["inp_k"].clamp(0, self.vocab_size - 1)
-            alpha_sym_w = torch.exp(log_w_sym.unsqueeze(-1) + t_attn["la_sym"])
-            p_copy_all = p_copy_all.scatter_add(-1, inp_k.unsqueeze(1).expand(-1, q1 - q0, -1), alpha_sym_w)
-            if self.use_induction:
-                nxt_k = t_attn["nxt_k"].clamp(0, self.vocab_size - 1)
-                alpha_ind_w = torch.exp(log_w_ind.unsqueeze(-1) + t_attn["la_ind"])
-                p_copy_all = p_copy_all.scatter_add(-1, nxt_k.unsqueeze(1).expand(-1, q1 - q0, -1), alpha_ind_w)
+            max_k = int(inp_k.shape[1])
+            if max_k > 0:
+                idx_sym = inp_k.unsqueeze(1).expand(bsz, q_tile, max_k)
+                lw_sym_tok = log_w_sym.unsqueeze(-1) + t_attn["la_sym"]
+                if self.use_induction:
+                    nxt_k = t_attn["nxt_k"].clamp(0, self.vocab_size - 1)
+                    idx_ind = nxt_k.unsqueeze(1).expand(bsz, q_tile, max_k)
+                    lw_ind_tok = log_w_ind.unsqueeze(-1) + t_attn["la_ind"]
+                    copy_idx = torch.cat([idx_sym, idx_ind], dim=-1)
+                    copy_logw = torch.cat([lw_sym_tok, lw_ind_tok], dim=-1)
+                else:
+                    copy_idx = idx_sym
+                    copy_logw = lw_sym_tok
 
-            has_copy_v = p_copy_all > 0.0
-            log_p_copy_all = torch.log(torch.where(has_copy_v, p_copy_all, torch.ones_like(p_copy_all)))
-            lp_chunks.append(torch.where(has_copy_v, torch.logaddexp(lp_gen_all, log_p_copy_all), lp_gen_all))
-            with torch.no_grad():
-                gate_chunks.append((1.0 - torch.exp(log_w_gen)).clamp(0.0, 1.0))
+                # Grouped log-sum-exp in log space (`O13`): avoids FP32 `exp()` underflow on extreme negative scores.
+                m_v = lp_gen_all.detach().clone()
+                m_v.scatter_reduce_(-1, copy_idx, copy_logw.detach(), reduce="amax", include_self=True)
+                m_safe = torch.where(torch.isfinite(m_v), m_v, torch.zeros_like(m_v))
+                sum_exp = torch.exp(lp_gen_all - m_safe)
+                m_for_copy = m_safe.gather(-1, copy_idx)
+                copy_exp = torch.where(
+                    torch.isfinite(copy_logw),
+                    torch.exp(copy_logw - m_for_copy),
+                    torch.zeros_like(copy_logw),
+                )
+                sum_exp = sum_exp.scatter_add(-1, copy_idx, copy_exp)
+                lp_tile = torch.where(sum_exp > 0.0, m_safe + torch.log(sum_exp), lp_gen_all)
+            else:
+                lp_tile = lp_gen_all
+
+            if need_support:
+                assert lm_uncert_c is not None
+                seen_pad = self._build_seen_support_pad(t_attn["inp_k"], t_attn["valid_sym"])
+                seen_v = seen_pad[..., : self.vocab_size]
+                full_seen = seen_v.all(dim=-1)
+                zo_shift = z_shift_c.masked_fill(seen_v & ~full_seen.unsqueeze(-1), float("-inf"))
+                lb_outside = (torch.logsumexp(zo_shift, dim=-1) - lse_shift_c.squeeze(-1)).masked_fill(
+                    full_seen, float("-inf")
+                )
+                top1_seen = seen_v.gather(-1, logits_c.argmax(dim=-1, keepdim=True)).squeeze(-1).float()
+                phi_c = torch.cat([lm_uncert_c, t_attn["ptr_gate_feats"]], dim=-1)
+                lp_tile, log_z = self._apply_support_tilt_and_lexical_mem(
+                    phi=phi_c,
+                    seen_pad=seen_pad,
+                    lb_outside=lb_outside,
+                    top1_seen=top1_seen,
+                    log_w_gen=log_w_gen,
+                    lp_base=lp_tile,
+                    cand_ids=None,
+                    t_attn=t_attn,
+                )
+                with torch.no_grad():
+                    gate_chunks.append(((1.0 - torch.exp(log_w_gen)) * torch.exp(-log_z)).clamp(0.0, 1.0))
+            else:
+                with torch.no_grad():
+                    gate_chunks.append((1.0 - torch.exp(log_w_gen)).clamp(0.0, 1.0))
+
+            lp_chunks.append(lp_tile)
 
         return torch.cat(lp_chunks, dim=1), torch.cat(gate_chunks, dim=1)
 
@@ -6692,6 +7685,194 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
     def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
         want_info = bool(kwargs.pop("output_loading_info", False))
         allow_decay_mismatch = bool(kwargs.pop("allow_deltanet_decay_mismatch", False))
+        saved_lex_bufs: dict[str, torch.Tensor] | None = None
+        if pretrained_model_name_or_path is not None and kwargs.get("state_dict") is None:
+            _ckpt_dir_lex = Path(str(pretrained_model_name_or_path))
+            _wants_novel_lex = False
+            _cfg_passed = kwargs.get("config")
+            if _cfg_passed is not None:
+                _wants_novel_lex = bool(getattr(_cfg_passed, "cplm_use_novel_lexical_mem", False))
+            elif _ckpt_dir_lex.is_dir():
+                _cfg_json_p = _ckpt_dir_lex / "config.json"
+                if _cfg_json_p.is_file():
+                    import json as _json_lex_cfg
+
+                    try:
+                        _raw_cfg = _json_lex_cfg.loads(_cfg_json_p.read_text(encoding="utf-8"))
+                        _wants_novel_lex = bool(_raw_cfg.get("cplm_use_novel_lexical_mem", False))
+                    except Exception:
+                        _wants_novel_lex = False
+            if _wants_novel_lex and _ckpt_dir_lex.is_dir():
+                import json as _json_lex
+                import struct as _struct_lex
+
+                _lex_keys = (
+                    "cplm_head.lex_uni_keys",
+                    "cplm_head.lex_uni_ids",
+                    "cplm_head.lex_uni_cnts",
+                    "cplm_head.lex_bi_keys",
+                    "cplm_head.lex_bi_ids",
+                    "cplm_head.lex_bi_cnts",
+                )
+                _st_dtype_map = {
+                    "BOOL": torch.bool,
+                    "U8": torch.uint8,
+                    "I8": torch.int8,
+                    "I16": torch.int16,
+                    "I32": torch.int32,
+                    "I64": torch.int64,
+                    "F16": torch.float16,
+                    "BF16": torch.bfloat16,
+                    "F32": torch.float32,
+                    "F64": torch.float64,
+                }
+
+                def _read_st_header_no_mmap(sf_path: Path) -> tuple[dict[str, Any], int, int]:
+                    with sf_path.open("rb") as _fh:
+                        _fsize = int(os.fstat(_fh.fileno()).st_size)
+                        _hlen_b = _fh.read(8)
+                        if len(_hlen_b) != 8:
+                            raise ValueError(f"Truncated safetensors header in {sf_path}")
+                        _hlen = int(_struct_lex.unpack("<Q", _hlen_b)[0])
+                        if _hlen <= 0 or _hlen > 100 * 1024 * 1024 or 8 + _hlen > _fsize:
+                            raise ValueError(f"Invalid safetensors header length {_hlen} in {sf_path}")
+                        _hdr = _json_lex.loads(_fh.read(_hlen).decode("utf-8"))
+                    return _hdr, 8 + _hlen, _fsize
+
+                _st_files = [_ckpt_dir_lex / "model.safetensors"]
+                _idx_f = _ckpt_dir_lex / "model.safetensors.index.json"
+                _wm: dict[str, str] | None = None
+                if _idx_f.is_file():
+                    _wm = _json_lex.loads(_idx_f.read_text(encoding="utf-8")).get("weight_map") or {}
+                    _rbase = os.path.realpath(str(_ckpt_dir_lex))
+                    _rpfx = _rbase + os.sep
+                    _st_files = []
+                    for _sname in sorted(set(_wm.values())):
+                        if (
+                            not isinstance(_sname, str)
+                            or not _sname
+                            or "\x00" in _sname
+                            or "/" in _sname
+                            or "\\" in _sname
+                            or ":" in _sname
+                            or _sname in (".", "..")
+                        ):
+                            raise ValueError(f"Rejected unsafe shard path in weight_map: {_sname!r}")
+                        _rs = os.path.realpath(os.path.join(_rbase, _sname))
+                        if not _rs.startswith(_rpfx) or os.path.dirname(_rs) != _rbase:
+                            raise ValueError(f"Shard {_sname!r} resolves outside checkpoint root {_rbase}")
+                        _st_files.append(Path(_rs))
+                _has_var_lex = False
+                _has_fused = False
+                for _sf in _st_files:
+                    if not _sf.is_file():
+                        continue
+                    _hdr, _, _ = _read_st_header_no_mmap(_sf)
+                    if any(
+                        isinstance(_k, str)
+                        and (_k.endswith(".mixer.qkv_proj.weight") or _k.endswith(".ffn.gate_up_proj.weight"))
+                        and ".delta_" not in _k
+                        for _k in _hdr
+                    ):
+                        _has_fused = True
+                        break
+                    for _lk in _lex_keys:
+                        _meta = _hdr.get(_lk)
+                        if isinstance(_meta, dict) and _meta.get("shape") and int(_meta["shape"][0]) > 0:
+                            _has_var_lex = True
+                if _has_var_lex and not _has_fused:
+                    # Zero-mmap full safetensors load (plain file seek+read into bytearray-backed tensors).
+                    _full_sd: dict[str, torch.Tensor] = {}
+                    for _sf in _st_files:
+                        if not _sf.is_file():
+                            raise FileNotFoundError(f"Checkpoint shard missing: {_sf}")
+                        _hdr, _data_start, _fsize = _read_st_header_no_mmap(_sf)
+                        _sf_name = _sf.name
+                        with _sf.open("rb") as _fh:
+                            for _tk, _tmeta in _hdr.items():
+                                if _tk == "__metadata__":
+                                    continue
+                                if _wm is not None and _wm.get(_tk) != _sf_name:
+                                    continue
+                                _dt_name = str(_tmeta["dtype"])
+                                if _dt_name not in _st_dtype_map:
+                                    raise ValueError(f"Unsupported safetensors dtype {_dt_name!r} for {_tk!r}")
+                                _dt = _st_dtype_map[_dt_name]
+                                _shape = tuple(int(d) for d in _tmeta["shape"])
+                                _begin, _end = int(_tmeta["data_offsets"][0]), int(_tmeta["data_offsets"][1])
+                                if _begin < 0 or _end < _begin or _data_start + _end > _fsize:
+                                    raise ValueError(f"Out-of-bounds safetensors offsets for {_tk!r} in {_sf}")
+                                _nbytes = _end - _begin
+                                _expected_nb = math.prod(_shape) * int(torch.empty((), dtype=_dt).element_size())
+                                if _nbytes != _expected_nb:
+                                    raise ValueError(f"Byte length mismatch for {_tk!r}: got {_nbytes}, expected {_expected_nb}")
+                                if _nbytes == 0:
+                                    _full_sd[_tk] = torch.empty(_shape, dtype=_dt)
+                                else:
+                                    _fh.seek(_data_start + _begin)
+                                    _buf = bytearray(_nbytes)
+                                    _got = _fh.readinto(_buf)
+                                    if _got != _nbytes:
+                                        raise ValueError(f"Short read for {_tk!r}: got {_got}/{_nbytes} bytes")
+                                    _full_sd[_tk] = torch.frombuffer(_buf, dtype=_dt).reshape(_shape)
+                    saved_lex_bufs = {k: _full_sd.pop(k) for k in _lex_keys if k in _full_sd}
+                    if len(saved_lex_bufs) != 6:
+                        raise ValueError(f"Incomplete CPLM lexical memory buffers in checkpoint: found {sorted(saved_lex_bufs)}")
+                    _cfg_lex = kwargs.pop("config", None)
+                    if _cfg_lex is None:
+                        _cfg_kw = {k: kwargs[k] for k in ("local_files_only", "revision", "token", "cache_dir") if k in kwargs}
+                        _cfg_lex = cls.config_class.from_pretrained(_ckpt_dir_lex, **_cfg_kw)
+                    # Build on meta & assign=True to preserve stored checkpoint dtypes (e.g. BF16 under dtype="auto")
+                    # without doubling host RAM during load.
+                    with torch.device("meta"):
+                        model = cls(_cfg_lex)
+                    _incompat = model.load_state_dict(_full_sd, strict=False, assign=True)
+                    _missing = set(_incompat.missing_keys) - set(saved_lex_bufs)
+                    _unexpected = set(_incompat.unexpected_keys)
+                    # Materialize non-persistent meta buffers (and tied lm_head) cleanly on CPU.
+                    for _fqn, _mod in model.named_modules():
+                        _np_set = getattr(_mod, "_non_persistent_buffers_set", set())
+                        for _bname, _bt in list(_mod.named_buffers(recurse=False)):
+                            if _bt is not None and _bt.is_meta:
+                                _full_bn = f"{_fqn}.{_bname}" if _fqn else _bname
+                                if _bname in _np_set:
+                                    _mod.register_buffer(_bname, torch.zeros(_bt.shape, dtype=_bt.dtype), persistent=False)
+                                    _missing.discard(_full_bn)
+                                elif _bname == "exp_probs_b" and getattr(_cfg_lex, "use_aux_loss_free_router", False):
+                                    _mod.register_buffer(_bname, torch.zeros(_bt.shape, dtype=torch.float32), persistent=True)
+                    if getattr(_cfg_lex, "tie_word_embeddings", True):
+                        model.tie_weights()
+                        if "lm_head.weight" in _missing and "model.embed_tokens.weight" in _full_sd:
+                            _missing.discard("lm_head.weight")
+                    _req_dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
+                    if isinstance(_req_dtype, torch.dtype):
+                        model = model.to(dtype=_req_dtype)
+                    assert model.cplm_head is not None and model.cplm_head.use_novel_lexical_mem
+                    model.cplm_head.set_lexical_memory(
+                        uni_keys=saved_lex_bufs["cplm_head.lex_uni_keys"],
+                        uni_ids=saved_lex_bufs["cplm_head.lex_uni_ids"],
+                        uni_cnts=saved_lex_bufs["cplm_head.lex_uni_cnts"],
+                        bi_keys=saved_lex_bufs["cplm_head.lex_bi_keys"],
+                        bi_ids=saved_lex_bufs["cplm_head.lex_bi_ids"],
+                        bi_cnts=saved_lex_bufs["cplm_head.lex_bi_cnts"],
+                    )
+                    model.eval()
+                    for _mod in model.modules():
+                        if isinstance(_mod, FlexOlmoMoEFFN):
+                            _mod.reset_expert_load_stats_()
+                            if _mod.hero_alpha is not None:
+                                if _mod.hero_alpha.dtype != torch.float32:
+                                    _mod.hero_alpha.data = _mod.hero_alpha.data.to(dtype=torch.float32)
+                                _mod.hero_alpha._no_weight_decay = True
+                    loading_info = {
+                        "missing_keys": sorted(_missing),
+                        "unexpected_keys": sorted(_unexpected),
+                        "mismatched_keys": [],
+                        "error_msgs": [],
+                    }
+                    if not allow_decay_mismatch:
+                        _refuse_deltanet_decay_mismatch(loading_info, getattr(model.config, "deltanet_decay_mode", None))
+                    return (model, loading_info) if want_info else model
         model, loading_info = super().from_pretrained(
             pretrained_model_name_or_path, *model_args, output_loading_info=True, **kwargs
         )
@@ -6910,6 +8091,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         use_induction: bool | None = None,
         use_pmi_prior: bool | None = None,
         use_uncertainty_gate: bool | None = None,
+        use_support_tilt: bool | None = None,
+        use_novel_lexical_mem: bool | None = None,
+        lexical_top_k: int | None = None,
         query_tile_size: int | None = None,
     ) -> CPLMPointerHead:
         """Attach or upgrade an opt-in ``CPLMPointerHead`` in-place (for post-merge calibration or ``--resume``)."""
@@ -6923,6 +8107,12 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
             self.config.cplm_use_pmi_prior = bool(use_pmi_prior)
         if use_uncertainty_gate is not None:
             self.config.cplm_use_uncertainty_gate = bool(use_uncertainty_gate)
+        if use_support_tilt is not None:
+            self.config.cplm_use_support_tilt = bool(use_support_tilt)
+        if use_novel_lexical_mem is not None:
+            self.config.cplm_use_novel_lexical_mem = bool(use_novel_lexical_mem)
+        if lexical_top_k is not None:
+            self.config.cplm_lexical_top_k = int(lexical_top_k)
         if query_tile_size is not None:
             self.config.cplm_query_tile_size = int(query_tile_size)
         self.config.use_cplm_head = True
@@ -6933,6 +8123,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 "cplm_use_induction",
                 "cplm_use_pmi_prior",
                 "cplm_use_uncertainty_gate",
+                "cplm_use_support_tilt",
+                "cplm_use_novel_lexical_mem",
+                "cplm_lexical_top_k",
                 "cplm_query_tile_size",
             ):
                 setattr(self.model.config, attr, getattr(self.config, attr))
@@ -6949,6 +8142,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 or self.cplm_head.use_induction != bool(self.config.cplm_use_induction)
                 or self.cplm_head.use_pmi_prior != bool(self.config.cplm_use_pmi_prior)
                 or self.cplm_head.use_uncertainty_gate != bool(self.config.cplm_use_uncertainty_gate)
+                or self.cplm_head.use_support_tilt != bool(self.config.cplm_use_support_tilt)
+                or self.cplm_head.use_novel_lexical_mem != bool(self.config.cplm_use_novel_lexical_mem)
+                or self.cplm_head.lexical_top_k != int(getattr(self.config, "cplm_lexical_top_k", 32))
             )
             if needs_rebuild:
                 old_head = self.cplm_head
@@ -6965,6 +8161,25 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                                 continue
                             if k_name in new_sd and new_sd[k_name].shape == old_t.shape:
                                 new_sd[k_name].copy_(old_t.to(device=new_sd[k_name].device, dtype=new_sd[k_name].dtype))
+                    # Preserve populated variable-length lexical memory buffers across rebuilds (e.g. enabling support tilt).
+                    if (
+                        old_head.use_novel_lexical_mem
+                        and new_head.use_novel_lexical_mem
+                        and old_head.lexical_top_k == new_head.lexical_top_k
+                    ):
+                        new_head.set_lexical_memory(
+                            uni_keys=old_head.lex_uni_keys,
+                            uni_ids=old_head.lex_uni_ids,
+                            uni_cnts=old_head.lex_uni_cnts,
+                            bi_keys=old_head.lex_bi_keys,
+                            bi_ids=old_head.lex_bi_ids,
+                            bi_cnts=old_head.lex_bi_cnts,
+                        )
+                    # Ensure small zero-init support/lexical control gates remain FP32 master precision.
+                    if new_head.support_tilt_proj is not None:
+                        new_head.support_tilt_proj.float()
+                    if new_head.novel_lex_gate_proj is not None:
+                        new_head.novel_lex_gate_proj.float()
                 self.cplm_head = new_head
         return self.cplm_head
 
@@ -7482,6 +8697,15 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         )
             else:
                 if seq_len <= 1:
+                    if bool(use_cache) and cplm_cache is not None and seq_len == 1:
+                        self.cplm_head._prepare_pointer_state(
+                            h,
+                            input_ids,
+                            attention_mask=attention_mask,
+                            cache=cplm_cache,
+                            use_cache=True,
+                            bos_token_id=bos_id,
+                        )
                     ce_loss = h.new_zeros((), dtype=torch.float32)
                     cplm_copy_gate = h.new_zeros((bsz, 0), dtype=torch.float32)
                 else:

@@ -308,7 +308,12 @@ def average_checkpoints(
                 acc.add_(h.get_tensor(key).to(torch.float64), alpha=wi)
             if not bool(torch.isfinite(acc).all()):
                 raise AverageError(f"tensor {key!r} has non finite values in the average")
-            averaged[key] = acc.to(first.dtype).contiguous()
+            casted = acc.to(first.dtype).contiguous()
+            if not bool(torch.isfinite(casted).all()):
+                raise AverageError(
+                    f"tensor {key!r} overflowed to non finite values after casting to {first.dtype}"
+                )
+            averaged[key] = casted
             del acc
 
     weights_out = out / WEIGHTS_NAME

@@ -268,6 +268,32 @@ class GGUFWriter:
         return total_bytes
 
 
+def _resolve_contained_shard_path(ckpt_dir: Path, ckpt_root: Path, shard_name: Any) -> Path:
+    """Validate that a safetensors ``weight_map`` shard name is a direct file inside ``ckpt_dir``."""
+    if not isinstance(shard_name, str) or not shard_name or "\x00" in shard_name:
+        raise ValueError(f"Invalid shard filename in weight_map: {shard_name!r}")
+    if (
+        "/" in shard_name
+        or "\\" in shard_name
+        or ":" in shard_name
+        or shard_name in (".", "..")
+        or ".." in Path(shard_name).parts
+        or os.path.isabs(shard_name)
+    ):
+        raise ValueError(f"Rejected unsafe shard path in weight_map: {shard_name!r}")
+    shard_path = Path(shard_name)
+    if shard_path.is_absolute() or shard_path.drive or shard_path.root or shard_path.name != shard_name:
+        raise ValueError(f"Rejected non-local shard filename in weight_map: {shard_name!r}")
+    root_base = os.path.realpath(str(ckpt_root))
+    root_prefix = root_base + os.sep
+    resolved_str = os.path.realpath(os.path.join(root_base, shard_name))
+    if not resolved_str.startswith(root_prefix) or os.path.dirname(resolved_str) != root_base:
+        raise ValueError(f"Checkpoint shard {shard_name!r} resolves outside checkpoint root {root_base}")
+    if not os.path.isfile(resolved_str):
+        raise FileNotFoundError(f"Checkpoint shard {shard_name!r} does not exist in {ckpt_dir}")
+    return Path(resolved_str)
+
+
 class _CheckpointTensorStore:
     """Lazy tensor reader supporting single/sharded safetensors and fallback .bin checkpoints."""
 
@@ -277,17 +303,21 @@ class _CheckpointTensorStore:
         self._key_map: dict[str, tuple[Any, str]] = {}
         self._pt_dict: dict[str, torch.Tensor] | None = None
 
+        ckpt_root = ckpt_dir.resolve()
         index_path = ckpt_dir / "model.safetensors.index.json"
         single_st = ckpt_dir / "model.safetensors"
         single_bin = ckpt_dir / "pytorch_model.bin"
 
         if index_path.is_file():
             idx = json.loads(index_path.read_text(encoding="utf-8"))
-            weight_map: dict[str, str] = idx["weight_map"]
+            weight_map = idx.get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError(f"Invalid or empty weight_map in {index_path}")
             shard_handles: dict[str, Any] = {}
             for raw_key, shard_name in weight_map.items():
                 if shard_name not in shard_handles:
-                    h = safe_open(str(ckpt_dir / shard_name), framework="pt", device="cpu")
+                    shard_file = _resolve_contained_shard_path(ckpt_dir, ckpt_root, shard_name)
+                    h = safe_open(str(shard_file), framework="pt", device="cpu")
                     shard_handles[shard_name] = h
                     self._handles.append(h)
                 clean = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
@@ -1359,6 +1389,38 @@ def export_orrery_to_gguf(
                 if ct.is_floating_point() and not torch.isfinite(ct.float()).all():
                     raise ValueError(f"CPLM sidecar tensor {ck!r} contains non-finite values.")
                 cplm_dict[ck] = ct
+            use_support_tilt_cfg = bool(cfg.get("cplm_use_support_tilt", False))
+            use_novel_lex_cfg = bool(cfg.get("cplm_use_novel_lexical_mem", False))
+            lex_top_k_cfg = int(cfg.get("cplm_lexical_top_k", 32))
+            if use_support_tilt_cfg:
+                for req_k in ("cplm_head.support_tilt_proj.weight", "cplm_head.support_tilt_proj.bias"):
+                    if req_k not in cplm_dict:
+                        raise ValueError(f"Checkpoint has cplm_use_support_tilt=True, missing required sidecar tensor {req_k!r}.")
+            if use_novel_lex_cfg:
+                req_lex = (
+                    "cplm_head.novel_lex_gate_proj.weight",
+                    "cplm_head.novel_lex_gate_proj.bias",
+                    "cplm_head.lex_uni_keys",
+                    "cplm_head.lex_uni_ids",
+                    "cplm_head.lex_uni_cnts",
+                    "cplm_head.lex_bi_keys",
+                    "cplm_head.lex_bi_ids",
+                    "cplm_head.lex_bi_cnts",
+                )
+                for req_k in req_lex:
+                    if req_k not in cplm_dict:
+                        raise ValueError(f"Checkpoint has cplm_use_novel_lexical_mem=True, missing required sidecar tensor {req_k!r}.")
+                for grp in ("uni", "bi"):
+                    gk = cplm_dict[f"cplm_head.lex_{grp}_keys"]
+                    gi = cplm_dict[f"cplm_head.lex_{grp}_ids"]
+                    gc = cplm_dict[f"cplm_head.lex_{grp}_cnts"]
+                    if gk.ndim != 1 or gi.shape != (gk.shape[0], lex_top_k_cfg) or gc.shape != (gk.shape[0], lex_top_k_cfg):
+                        raise ValueError(
+                            f"Invalid CPLM lexical {grp} buffer shapes for top_k={lex_top_k_cfg}: "
+                            f"keys={tuple(gk.shape)}, ids={tuple(gi.shape)}, cnts={tuple(gc.shape)}"
+                        )
+                if int(cplm_dict["cplm_head.lex_uni_keys"].numel()) == 0 and int(cplm_dict["cplm_head.lex_bi_keys"].numel()) == 0:
+                    raise ValueError("Checkpoint has cplm_use_novel_lexical_mem=True, but both lex_uni_keys and lex_bi_keys are empty.")
             cplm_sidecar_path = out_path.with_suffix(out_path.suffix + ".cplm.safetensors")
             cplm_meta = {
                 "format": "pt",
@@ -1366,6 +1428,9 @@ def export_orrery_to_gguf(
                 "orrery_cplm_use_induction": "1" if bool(cfg.get("cplm_use_induction", True)) else "0",
                 "orrery_cplm_use_pmi_prior": "1" if bool(cfg.get("cplm_use_pmi_prior", False)) else "0",
                 "orrery_cplm_use_uncertainty_gate": "1" if bool(cfg.get("cplm_use_uncertainty_gate", False)) else "0",
+                "orrery_cplm_use_support_tilt": "1" if use_support_tilt_cfg else "0",
+                "orrery_cplm_use_novel_lexical_mem": "1" if use_novel_lex_cfg else "0",
+                "orrery_cplm_lexical_top_k": str(lex_top_k_cfg),
                 "orrery_rope_theta": str(float(rope_theta)),
                 "orrery_rms_norm_eps": str(float(rms_eps)),
                 "orrery_bos_token_id": str(int(cfg.get("bos_token_id", tok_payload["bos_token_id"]))),

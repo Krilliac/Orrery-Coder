@@ -485,6 +485,42 @@ def evaluate_preferences(
     }
 
 
+def materialize_preference_schedule(
+    num_train: int,
+    *,
+    seed: int,
+    steps: int,
+    grad_accum: int,
+    batch_size: int,
+) -> tuple[list[list[list[int]]], list[int]]:
+    """Materialize the exact deterministic `(step -> microbatch -> pair_indices)` schedule and sorted unique indices."""
+    n = int(num_train)
+    n_steps = int(steps)
+    n_accum = int(grad_accum)
+    bsz = int(batch_size)
+    if n <= 0 or n_steps <= 0 or n_accum <= 0 or bsz <= 0:
+        return [], []
+    epoch = 0
+    cursor = 0
+    order = list(range(n))
+    random.Random(int(seed) + epoch).shuffle(order)
+    step_groups: list[list[list[int]]] = []
+    seen: set[int] = set()
+    for _ in range(n_steps):
+        groups: list[list[int]] = []
+        for _ in range(n_accum):
+            if cursor >= n:
+                cursor, epoch = 0, epoch + 1
+                order = list(range(n))
+                random.Random(int(seed) + epoch).shuffle(order)
+            selected_idx = order[cursor : cursor + bsz]
+            cursor += len(selected_idx)
+            groups.append(selected_idx)
+            seen.update(selected_idx)
+        step_groups.append(groups)
+    return step_groups, sorted(seen)
+
+
 def scheduled_lr(step: int, steps: int, base_lr: float, warmup: int, schedule: str = "constant", min_ratio: float = 0.1) -> float:
     """Compute optimizer LR for zero-indexed ``step`` under ``constant`` (warmup-only) or ``cosine`` decay."""
     if warmup > 0 and step < warmup:
@@ -519,6 +555,8 @@ def build_parser():
                    help="Parameter scope to optimize. 'shared-expert-outputs' / 'shared-expert' (SEAL) or 'cplm-head' freeze routed specialist experts and keep frozen weights in native checkpoint dtype (BF16) while optimizing trainable weights in FP32 to fit 3B+ MoE in 16 GB VRAM without BF16 RTN update erasure.")
     p.add_argument("--use-cplm-uncertainty-gate", action="store_true",
                    help="Attach or upgrade policy CPLM pointer head with Wave-7 10-feature stop-grad uncertainty + match-margin mixture gate.")
+    p.add_argument("--use-cplm-support-tilt", action="store_true",
+                   help="Attach or upgrade policy CPLM pointer head with 12-feature zero-init active-support log-odds partition tilt (+13 params).")
     p.add_argument("--loss-type", choices=("dpo", "simpo"), default="dpo",
                    help="Preference objective: 'dpo' (frozen SFT reference) or 'simpo' (reference-free length-normalized average logprob margin, arXiv:2405.14734).")
     p.add_argument("--simpo-gamma", type=float, default=0.5,
@@ -609,11 +647,13 @@ def main(argv=None):
             "max_pairs_per_prompt", "allow_agent_markers", "lr_schedule", "tune",
             "loss_type", "simpo_gamma", "sft_nll_coef", "compile",
             "fused_projections", "use_aux_loss_free_router", "router_bias_update_speed",
-            "router_bias_mode", "router_aux_loss_coef", "use_cplm_uncertainty_gate",
+            "router_bias_mode", "router_aux_loss_coef", "use_cplm_uncertainty_gate", "use_cplm_support_tilt",
         )
     }
     if args.use_cplm_uncertainty_gate:
         config["use_cplm_uncertainty_gate"] = True
+    if getattr(args, "use_cplm_support_tilt", False):
+        config["use_cplm_support_tilt"] = True
     if args.compile:
         config["compile"] = True
     if args.max_pairs_per_prompt != 1:  # absent at the default so older checkpoints still resume
@@ -657,9 +697,11 @@ def main(argv=None):
         if args.tune != "cplm-head" and policy_cfg.num_experts <= 1:
             raise ValueError(f"--tune {args.tune} requires a model with routed experts")
         if args.tune == "cplm-head" and not (
-            getattr(policy_cfg, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False)
+            getattr(policy_cfg, "use_cplm_head", False)
+            or getattr(args, "use_cplm_uncertainty_gate", False)
+            or getattr(args, "use_cplm_support_tilt", False)
         ):
-            raise ValueError("--tune cplm-head requires a checkpoint with use_cplm_head=True (or --use-cplm-uncertainty-gate)")
+            raise ValueError("--tune cplm-head requires a checkpoint with use_cplm_head=True (or --use-cplm-uncertainty-gate / --use-cplm-support-tilt)")
         if args.tune == "sparse-expert-outputs":
             use_alf_cfg = bool(getattr(policy_cfg, "use_aux_loss_free_router", False)) or wants_alf
             coef_cfg = (
@@ -703,12 +745,27 @@ def main(argv=None):
             for row in rows:
                 row["reference"] = (0.0, 0.0)
     else:
+        _, scheduled_train_indices = materialize_preference_schedule(
+            len(train),
+            seed=args.seed,
+            steps=args.steps,
+            grad_accum=args.grad_accum,
+            batch_size=args.batch_size,
+        )
         score_path = args.out / "reference_scores.pt"
         if args.resume:
             cached = load_state_file(score_path, mmap=use_mmap)
             if cached["config"] != config or len(cached["train"]) != len(train) or len(cached["validation"]) != len(validation):
                 raise ValueError("Reference scores do not match the source checkpoints, data or run configuration")
             train_scores, val_scores = cached["train"], cached["validation"]
+            for req_idx in scheduled_train_indices:
+                pair_val = train_scores[req_idx]
+                if (
+                    pair_val is None
+                    or len(pair_val) != 2
+                    or not all(math.isfinite(float(v)) for v in pair_val)
+                ):
+                    raise ValueError(f"Cached reference scores missing scheduled training pair index {req_idx}")
         else:
             reference = OrreryForCausalLM.from_pretrained(reference_path, local_files_only=True, **load_dtype_kwargs).to(device).eval()
             if reference.config.use_engram or reference.config.max_position_embeddings < args.max_length:
@@ -735,20 +792,38 @@ def main(argv=None):
                 if not all(math.isfinite(value) for pair in values for value in pair):
                     raise ValueError("Frozen reference scores are nonfinite")
                 return values
-            train_scores, val_scores = precompute(train), precompute(validation)
-            _atomic_torch_save({"config": config, "train": train_scores, "validation": val_scores}, score_path)
+            scheduled_rows = [train[idx] for idx in scheduled_train_indices]
+            scheduled_scores = precompute(scheduled_rows)
+            train_scores = [None] * len(train)
+            for idx, sc_pair in zip(scheduled_train_indices, scheduled_scores, strict=True):
+                train_scores[idx] = sc_pair
+            val_scores = precompute(validation)
+            _atomic_torch_save(
+                {
+                    "config": config,
+                    "train": train_scores,
+                    "scheduled_train_indices": scheduled_train_indices,
+                    "validation": val_scores,
+                },
+                score_path,
+            )
             del reference
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-        for rows, scores in ((train, train_scores), (validation, val_scores)):
-            for row, values in zip(rows, scores, strict=True):
-                row["reference"] = values
+        for idx in scheduled_train_indices:
+            train[idx]["reference"] = train_scores[idx]
+        for row, values in zip(validation, val_scores, strict=True):
+            row["reference"] = values
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     policy = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True, **load_dtype_kwargs).to(device)
-    if getattr(args, "use_cplm_uncertainty_gate", False):
-        policy.enable_cplm_head(use_induction=True, use_uncertainty_gate=True)
+    if getattr(args, "use_cplm_uncertainty_gate", False) or getattr(args, "use_cplm_support_tilt", False):
+        policy.enable_cplm_head(
+            use_induction=True,
+            use_uncertainty_gate=True,
+            use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
+        )
     if policy.config.use_engram or policy.config.max_position_embeddings < args.max_length:
         raise ValueError("Preference training requires a non-Engram policy with sufficient context")
     if policy.config.vocab_size != len(tokenizer):

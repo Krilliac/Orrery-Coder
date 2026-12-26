@@ -977,6 +977,48 @@ def apply_checkpoint_mode(model: torch.nn.Module, mode: str) -> str:
     return mode
 
 
+def _stream_shard_unigram_counts(
+    shard_paths: list[Path],
+    vocab_size: int,
+    *,
+    weights: list[float] | None = None,
+    max_tokens_per_shard: int = 16_777_216,
+) -> tuple[torch.Tensor, int]:
+    """Stream uint16 token counts from train shard `.bin` files in 4 MiB slabs (zero `mmap`)."""
+    import numpy as np  # train_lm does not import numpy at module level
+
+    acc = np.zeros(int(vocab_size), dtype=np.float64)
+    total_tokens = 0
+    chunk_bytes = 4 * 1024 * 1024  # 2M uint16 tokens per read
+    eff_weights = weights if weights is not None else [1.0] * len(shard_paths)
+    for sp, w in zip(shard_paths, eff_weights, strict=True):
+        if not sp.is_file():
+            continue
+        rem_tokens = max(1, int(max_tokens_per_shard))
+        local_counts = np.zeros(int(vocab_size), dtype=np.int64)
+        local_seen = 0
+        with sp.open("rb") as fh:
+            while rem_tokens > 0:
+                want_bytes = min(chunk_bytes, rem_tokens * 2)
+                raw = fh.read(want_bytes)
+                if not raw:
+                    break
+                even_len = len(raw) & ~1
+                if even_len <= 0:
+                    break
+                arr = np.frombuffer(memoryview(raw)[:even_len], dtype=np.dtype("<u2"))
+                if arr.size == 0:
+                    break
+                bc = np.bincount(arr, minlength=int(vocab_size))
+                local_counts += bc[: int(vocab_size)]
+                local_seen += int(arr.size)
+                rem_tokens -= int(arr.size)
+        if local_seen > 0:
+            acc += float(w) * local_counts.astype(np.float64)
+            total_tokens += local_seen
+    return torch.from_numpy(acc.astype(np.float32)), total_tokens
+
+
 def _load_moe_branch_preserve_inactive_dtype(
     resume_dir: Path,
     active_expert_idx: int | None,
@@ -1029,6 +1071,15 @@ def _load_moe_branch_preserve_inactive_dtype(
         parent = loaded_model.get_submodule(parent_name) if parent_name else loaded_model
         buffer_persistent[b_name] = leaf not in getattr(parent, "_non_persistent_buffers_set", set())
 
+    _LEX_DYNAMIC_KEYS = frozenset({
+        "cplm_head.lex_uni_keys",
+        "cplm_head.lex_uni_ids",
+        "cplm_head.lex_uni_cnts",
+        "cplm_head.lex_bi_keys",
+        "cplm_head.lex_bi_ids",
+        "cplm_head.lex_bi_cnts",
+    })
+    _lex_group_rows: dict[str, int] = {}
     loaded_keys: set[str] = set()
     for shard_name in shards:
         with safe_open(str(resume_dir / shard_name), framework="pt", device="cpu") as f:
@@ -1049,7 +1100,25 @@ def _load_moe_branch_preserve_inactive_dtype(
                 else:
                     raise ValueError(f"Unexpected checkpoint tensor key during selective MoE load: {raw_key!r}")
                 t = f.get_tensor(raw_key)
-                if tuple(t.shape) != tuple(expected_tensor.shape):
+                if raw_key in _LEX_DYNAMIC_KEYS:
+                    if (
+                        t.ndim != expected_tensor.ndim
+                        or t.shape[1:] != expected_tensor.shape[1:]
+                        or t.dtype != expected_tensor.dtype
+                    ):
+                        raise ValueError(
+                            f"Incompatible lexical buffer {raw_key!r}: checkpoint shape={tuple(t.shape)} dtype={t.dtype} "
+                            f"vs model shape={tuple(expected_tensor.shape)} dtype={expected_tensor.dtype}"
+                        )
+                    grp = "uni" if raw_key.startswith("cplm_head.lex_uni_") else "bi"
+                    prev_m = _lex_group_rows.get(grp)
+                    cur_m = int(t.shape[0])
+                    if prev_m is not None and prev_m != cur_m:
+                        raise ValueError(
+                            f"Inconsistent row count for CPLM lexical {grp} buffers: {raw_key!r} has {cur_m} rows, expected {prev_m}"
+                        )
+                    _lex_group_rows[grp] = cur_m
+                elif tuple(t.shape) != tuple(expected_tensor.shape):
                     raise ValueError(
                         f"Shape mismatch for {raw_key!r}: checkpoint {tuple(t.shape)} vs model {tuple(expected_tensor.shape)}"
                     )
@@ -3230,12 +3299,23 @@ def _build_config_from_args(
         preset_cfg["attn_value_residual"] = True
     if getattr(args, "attn_value_residual_dynamic", False):
         preset_cfg["attn_value_residual_dynamic"] = True
-    if getattr(args, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False):
+    if (
+        getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
+    ):
         preset_cfg["use_cplm_head"] = True
         preset_cfg["cplm_dim"] = int(getattr(args, "cplm_dim", 64))
         preset_cfg["cplm_use_induction"] = not bool(getattr(args, "no_cplm_induction", False))
         preset_cfg["cplm_use_pmi_prior"] = bool(getattr(args, "use_cplm_pmi_prior", False))
-        preset_cfg["cplm_use_uncertainty_gate"] = bool(getattr(args, "use_cplm_uncertainty_gate", False))
+        preset_cfg["cplm_use_uncertainty_gate"] = bool(
+            getattr(args, "use_cplm_uncertainty_gate", False)
+            or getattr(args, "use_cplm_support_tilt", False)
+            or getattr(args, "use_cplm_novel_lexical_mem", False)
+        )
+        preset_cfg["cplm_use_support_tilt"] = bool(getattr(args, "use_cplm_support_tilt", False))
+        preset_cfg["cplm_use_novel_lexical_mem"] = bool(getattr(args, "use_cplm_novel_lexical_mem", False))
     if getattr(args, "resid_dropout", None) is not None:
         preset_cfg["resid_dropout"] = float(args.resid_dropout)
     if getattr(args, "embed_dropout", None) is not None:
@@ -3707,6 +3787,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--use-cplm-uncertainty-gate",
         action="store_true",
         help="Enable Wave-7 10-feature stop-grad uncertainty + suffix/pointer match-margin mixture gate inside CPLM head",
+    )
+    parser.add_argument(
+        "--use-cplm-support-tilt",
+        action="store_true",
+        help="Enable 12-feature zero-init active-support log-odds partition tilt (+13 params, Z_t = 1 + u_t(exp(delta_t) - 1)) inside CPLM head",
+    )
+    parser.add_argument(
+        "--use-cplm-novel-lexical-mem",
+        action="store_true",
+        help="Enable exclusive novel-token 1/2-gram train-only lexical memory branch inside CPLM head",
     )
     parser.add_argument("--resid-dropout", type=float, default=None, help="Dropout on each residual branch output (default: the config's 0.0)")
     parser.add_argument("--embed-dropout", type=float, default=None, help="Dropout on the token embeddings (default: the config's 0.0)")
@@ -4564,8 +4654,21 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append("--use-cplm-uncertainty-gate cannot be combined with --no-cplm-induction")
         if not getattr(args, "use_cplm_head", False) and getattr(args, "resume", None) is None:
             problems.append("--use-cplm-uncertainty-gate on a fresh model requires --use-cplm-head")
+    if getattr(args, "use_cplm_support_tilt", False):
+        if bool(getattr(args, "no_cplm_induction", False)):
+            problems.append("--use-cplm-support-tilt cannot be combined with --no-cplm-induction")
+        if not getattr(args, "use_cplm_head", False) and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-support-tilt on a fresh model requires --use-cplm-head")
+    if getattr(args, "use_cplm_novel_lexical_mem", False):
+        if bool(getattr(args, "no_cplm_induction", False)):
+            problems.append("--use-cplm-novel-lexical-mem cannot be combined with --no-cplm-induction")
+        if not getattr(args, "use_cplm_head", False) and getattr(args, "resume", None) is None:
+            problems.append("--use-cplm-novel-lexical-mem on a fresh model requires --use-cplm-head")
     if getattr(args, "tune", "full") == "cplm-head" and not (
-        getattr(args, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False)
+        getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
     ) and getattr(args, "resume", None) is None:
         problems.append("--tune cplm-head on a fresh model requires --use-cplm-head")
     opts = optim_opts_from_args(args)
@@ -5726,7 +5829,7 @@ def _main_body(
             )
         elif (
             getattr(args, "train_layers", None) is not None
-            or getattr(args, "tune", "full") == "routers-only"
+            or getattr(args, "tune", "full") in ("routers-only", "sparse-expert-outputs", "cplm-head")
         ) and lowprec_opts["sr_bf16_weights"]:
             model = _load_moe_branch_preserve_inactive_dtype(
                 Path(args.resume), None, preserve_bf16_2d=True
@@ -5876,19 +5979,118 @@ def _main_body(
             flush=True,
         )
 
-    if getattr(args, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False):
+    had_populated_ckpt_pmi = bool(
+        args.resume is not None
+        and model.cplm_head is not None
+        and model.cplm_head.use_pmi_prior
+        and bool((model.cplm_head.unigram_log_prior != 0).any().item())
+    )
+    if (
+        getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+        or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_pmi_prior", False)
+    ):
+        had_existing_cplm = model.cplm_head is not None
+        cli_args = sys.argv[1:] if argv is None else argv
+        explicit_cplm_dim = any(a == "--cplm-dim" or a.startswith("--cplm-dim=") for a in cli_args)
         cplm_mod = model.enable_cplm_head(
-            cplm_dim=int(getattr(args, "cplm_dim", 64)),
-            use_induction=not bool(getattr(args, "no_cplm_induction", False)),
-            use_pmi_prior=bool(getattr(args, "use_cplm_pmi_prior", False)),
-            use_uncertainty_gate=True if getattr(args, "use_cplm_uncertainty_gate", False) else None,
+            cplm_dim=int(getattr(args, "cplm_dim", 64)) if (not had_existing_cplm or explicit_cplm_dim) else None,
+            use_induction=(
+                False
+                if bool(getattr(args, "no_cplm_induction", False))
+                else (True if not had_existing_cplm else None)
+            ),
+            use_pmi_prior=True if bool(getattr(args, "use_cplm_pmi_prior", False)) else None,
+            use_uncertainty_gate=(
+                True
+                if (
+                    getattr(args, "use_cplm_uncertainty_gate", False)
+                    or getattr(args, "use_cplm_support_tilt", False)
+                    or getattr(args, "use_cplm_novel_lexical_mem", False)
+                )
+                else None
+            ),
+            use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
+            use_novel_lexical_mem=True if getattr(args, "use_cplm_novel_lexical_mem", False) else None,
         )
         print(
             f"CPLM pointer head active: copy_dim={cplm_mod.copy_dim}, "
             f"induction={cplm_mod.use_induction}, pmi_prior={cplm_mod.use_pmi_prior}, "
-            f"uncertainty_gate={cplm_mod.use_uncertainty_gate}",
+            f"uncertainty_gate={cplm_mod.use_uncertainty_gate}, support_tilt={cplm_mod.use_support_tilt}, "
+            f"novel_lexical_mem={cplm_mod.use_novel_lexical_mem}",
             flush=True,
         )
+
+    if (
+        model.cplm_head is not None
+        and model.cplm_head.use_pmi_prior
+        and not had_populated_ckpt_pmi
+        and resume_file is None
+    ):
+        def _safe_manifest_shard(root_dir: Path, raw_name: Any) -> Path:
+            if (
+                not isinstance(raw_name, str)
+                or not raw_name
+                or "\x00" in raw_name
+                or "/" in raw_name
+                or "\\" in raw_name
+                or ":" in raw_name
+                or raw_name in (".", "..")
+            ):
+                raise ValueError(f"Unsafe shard filename in data manifest: {raw_name!r}")
+            root_base = os.path.realpath(str(root_dir))
+            root_prefix = root_base + os.sep
+            resolved_str = os.path.realpath(os.path.join(root_base, raw_name))
+            if not resolved_str.startswith(root_prefix) or os.path.dirname(resolved_str) != root_base:
+                raise ValueError(f"Manifest shard {raw_name!r} resolves outside data dir {root_base}")
+            if not os.path.isfile(resolved_str):
+                raise FileNotFoundError(f"Manifest shard {raw_name!r} does not exist in {root_base}")
+            return Path(resolved_str)
+
+        shard_paths: list[Path] = []
+        shard_weights: list[float] = []
+        if family_specs:
+            for f_spec in family_specs:
+                f_shards = manifest_train_shards(family_manifests[f_spec.name])
+                per_w = float(f_spec.weight) / max(1, len(f_shards))
+                for s_info in f_shards:
+                    shard_paths.append(_safe_manifest_shard(f_spec.data_dir, s_info["filename"]))
+                    shard_weights.append(per_w)
+        elif manifest_info is not None and args.data_dir is not None:
+            for s_info in manifest_train_shards(manifest_info):
+                shard_paths.append(_safe_manifest_shard(Path(args.data_dir), s_info["filename"]))
+                shard_weights.append(1.0)
+        if shard_paths:
+            counts_vec, counted_toks = _stream_shard_unigram_counts(
+                shard_paths, int(cfg.vocab_size), weights=shard_weights
+            )
+            if counted_toks > 0:
+                model.cplm_head.set_unigram_counts(counts_vec, smoothing=1.0)
+                print(
+                    f"CPLM PMI unigram log-prior populated from {len(shard_paths)} train shard(s) "
+                    f"({counted_toks:,} tokens counted, Laplace +1.0 smoothing)",
+                    flush=True,
+                )
+        elif train_data:
+            raw_counts = torch.zeros(int(cfg.vocab_size), dtype=torch.float64)
+            counted_toks = 0
+            for text_doc in train_data[:4096]:
+                enc_ids = tokenizer.encode(text_doc, add_special_tokens=False)
+                if enc_ids:
+                    arr_t = torch.tensor(enc_ids, dtype=torch.long)
+                    valid_t = arr_t[(arr_t >= 0) & (arr_t < int(cfg.vocab_size))]
+                    if valid_t.numel() > 0:
+                        raw_counts.add_(torch.bincount(valid_t, minlength=int(cfg.vocab_size)).to(torch.float64))
+                        counted_toks += int(valid_t.numel())
+            if counted_toks > 0:
+                model.cplm_head.set_unigram_counts(raw_counts.to(torch.float32), smoothing=1.0)
+                print(
+                    f"CPLM PMI unigram log-prior populated from in-memory train corpus "
+                    f"({counted_toks:,} tokens counted, Laplace +1.0 smoothing)",
+                    flush=True,
+                )
 
     # Freeze & mark inactive sibling experts BEFORE GPU transfer so they NEVER allocate VRAM!
     resolved_train_layers: list[int] | None = None
@@ -5965,6 +6167,10 @@ def _main_body(
 
             sparse_counts = configure_sparse_expert_outputs(model)
             mode_label = "Sparse expert-output + router calibration mode"
+            if lowprec_opts["sr_bf16_weights"]:
+                from orrery.lowprec_training import apply_sr_bf16_weights
+
+                apply_sr_bf16_weights(model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"])
         if model.model.engram is not None:
             engram_mode = "cpu"
         hero_cnt = int(sparse_counts.get("hero_alpha", 0))
@@ -9028,8 +9234,9 @@ def _main_body(
                 intra_doc_selfcheck=intra_doc_info["selfcheck"],
                 intra_doc_fallback_reason=intra_doc_info["fallback_reason"],
                 final_val_linear=final_val_linear,
-                **run_cost,
-                **{k: v for k, v in final_record.items() if k.startswith("val_")},
+                # Merge into ONE mapping: run_cost and the final eval record both carry `val_split_blob_unavailable`
+                # (and can carry other `val_*` keys); two `**` splats with a shared key raise TypeError at run_end.
+                **{**run_cost, **{k: v for k, v in final_record.items() if k.startswith("val_")}},
             )
             if args.export_gguf is not None and not args.no_final_save and not skip_post_loop_work:
                 from orrery.export_gguf import export_orrery_to_gguf

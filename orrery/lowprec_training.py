@@ -297,6 +297,9 @@ _CONTROL_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
     "lm_head",
     "mtp_heads",
     "router",
+    "support_tilt",
+    "novel_lex_gate",
+    "vres_gate",
     "alpha_proj",
     "beta_proj",
     "attn_gate",
@@ -2031,9 +2034,20 @@ def is_ocp_fp8_eligible_linear(
             return False
     if "embed" in fqn:
         return False
-    if skip_narrow_kv and any(tag in fqn for tag in _NARROW_KV_SUBSTRINGS):
-        if min(mod.in_features, mod.out_features) < int(narrow_kv_threshold):
-            return False
+    if skip_narrow_kv:
+        threshold = int(narrow_kv_threshold)
+        split_sizes = getattr(mod, "_qkv_split_sizes", None)
+        if split_sizes is None and hasattr(mod, "weight") and "qkv" in fqn:
+            split_sizes = getattr(mod.weight, "_muon_split_sizes", None)
+        if "qkv_proj" in fqn or split_sizes is not None:
+            if split_sizes:
+                if min(mod.in_features, *(int(s) for s in split_sizes)) < threshold:
+                    return False
+            elif min(mod.in_features, mod.out_features) < threshold:
+                return False
+        elif any(tag in fqn for tag in _NARROW_KV_SUBSTRINGS):
+            if min(mod.in_features, mod.out_features) < threshold:
+                return False
     floor = DEFAULT_OCP_FP8_MIN_DIM if min_dim is None else int(min_dim)
     return (
         mod.in_features % 16 == 0

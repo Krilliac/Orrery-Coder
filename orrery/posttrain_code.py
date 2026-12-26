@@ -839,6 +839,8 @@ def build_parser():
                    help="Enable Output Embedding Centering + unigram log-prior buffer when attaching --use-cplm-head.")
     p.add_argument("--use-cplm-uncertainty-gate", action="store_true",
                    help="Enable Wave-7 10-feature stop-grad uncertainty + match-margin CPLM mixture gate when attaching --use-cplm-head.")
+    p.add_argument("--use-cplm-support-tilt", action="store_true",
+                   help="Enable 12-feature zero-init active-support log-odds partition tilt (+13 params) inside CPLM head.")
     p.add_argument("--use-aux-loss-free-router", action="store_true",
                    help="Enable DeepSeek-V3 / GLM-4.5 aux-loss-free router bias balancing (`exp_probs_b`)")
     p.add_argument("--router-bias-update-speed", type=float, default=None,
@@ -919,14 +921,26 @@ def main(argv=None):
     use_native_dtype = low_rank_tuning or ((shared_expert_tuning or routers_only_tuning or cplm_head_tuning) and device.type == "cuda")
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True,
                                              **({"dtype": "auto"} if use_native_dtype else {"dtype": torch.float32}))
-    if getattr(args, "use_cplm_uncertainty_gate", False) and bool(getattr(args, "no_cplm_induction", False)):
-        raise ValueError("--use-cplm-uncertainty-gate cannot be combined with --no-cplm-induction")
-    if getattr(args, "use_cplm_head", False) or getattr(args, "use_cplm_uncertainty_gate", False):
+    if (
+        getattr(args, "use_cplm_uncertainty_gate", False) or getattr(args, "use_cplm_support_tilt", False)
+    ) and bool(getattr(args, "no_cplm_induction", False)):
+        raise ValueError("--use-cplm-uncertainty-gate / --use-cplm-support-tilt cannot be combined with --no-cplm-induction")
+    if (
+        getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_uncertainty_gate", False)
+        or getattr(args, "use_cplm_support_tilt", False)
+    ):
+        had_cplm = model.cplm_head is not None
         model.enable_cplm_head(
-            cplm_dim=int(getattr(args, "cplm_dim", 64)),
-            use_induction=not bool(getattr(args, "no_cplm_induction", False)),
-            use_pmi_prior=bool(getattr(args, "use_cplm_pmi_prior", False)),
-            use_uncertainty_gate=True if getattr(args, "use_cplm_uncertainty_gate", False) else None,
+            cplm_dim=int(getattr(args, "cplm_dim", 64)) if not had_cplm else None,
+            use_induction=False if bool(getattr(args, "no_cplm_induction", False)) else (True if not had_cplm else None),
+            use_pmi_prior=True if bool(getattr(args, "use_cplm_pmi_prior", False)) else None,
+            use_uncertainty_gate=(
+                True
+                if (getattr(args, "use_cplm_uncertainty_gate", False) or getattr(args, "use_cplm_support_tilt", False))
+                else None
+            ),
+            use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
         )
     if (
         getattr(args, "use_aux_loss_free_router", False)

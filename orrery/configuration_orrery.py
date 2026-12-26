@@ -106,7 +106,14 @@ def validate_core_v2_config(config: Any) -> None:
             "attn_value_residual_dynamic=True already produces per-KV-head dynamic gates; "
             "do not combine with static attn_value_residual_per_head=True."
         )
-    for cplm_bool in ("use_cplm_head", "cplm_use_induction", "cplm_use_pmi_prior", "cplm_use_uncertainty_gate"):
+    for cplm_bool in (
+        "use_cplm_head",
+        "cplm_use_induction",
+        "cplm_use_pmi_prior",
+        "cplm_use_uncertainty_gate",
+        "cplm_use_support_tilt",
+        "cplm_use_novel_lexical_mem",
+    ):
         val_b = getattr(config, cplm_bool, False if cplm_bool != "cplm_use_induction" else True)
         if not isinstance(val_b, bool):
             raise ValueError(f"{cplm_bool} must be a bool, got {val_b!r}")
@@ -115,6 +122,23 @@ def validate_core_v2_config(config: Any) -> None:
             raise ValueError("cplm_use_uncertainty_gate=True requires use_cplm_head=True.")
         if not getattr(config, "cplm_use_induction", True):
             raise ValueError("cplm_use_uncertainty_gate=True requires cplm_use_induction=True.")
+    if getattr(config, "cplm_use_support_tilt", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_support_tilt=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_support_tilt=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_support_tilt=True requires cplm_use_uncertainty_gate=True.")
+    if getattr(config, "cplm_use_novel_lexical_mem", False):
+        if not getattr(config, "use_cplm_head", False):
+            raise ValueError("cplm_use_novel_lexical_mem=True requires use_cplm_head=True.")
+        if not getattr(config, "cplm_use_induction", True):
+            raise ValueError("cplm_use_novel_lexical_mem=True requires cplm_use_induction=True.")
+        if not getattr(config, "cplm_use_uncertainty_gate", False):
+            raise ValueError("cplm_use_novel_lexical_mem=True requires cplm_use_uncertainty_gate=True.")
+    cplm_lex_k = getattr(config, "cplm_lexical_top_k", 32)
+    if isinstance(cplm_lex_k, bool) or not isinstance(cplm_lex_k, int) or cplm_lex_k < 1:
+        raise ValueError(f"cplm_lexical_top_k must be an int >= 1, got {cplm_lex_k!r}")
     cplm_dim = getattr(config, "cplm_dim", 64)
     if isinstance(cplm_dim, bool) or not isinstance(cplm_dim, int) or cplm_dim < 4 or (cplm_dim % 2) != 0:
         raise ValueError(f"cplm_dim must be an even int >= 4, got {cplm_dim!r}")
@@ -448,6 +472,9 @@ class OrreryConfig(PretrainedConfig):
         cplm_use_induction: bool = True,
         cplm_use_pmi_prior: bool = False,
         cplm_use_uncertainty_gate: bool = False,
+        cplm_use_support_tilt: bool = False,
+        cplm_use_novel_lexical_mem: bool = False,
+        cplm_lexical_top_k: int = 32,
         cplm_copy_bias_offset: float = -2.2,
         cplm_sink_bias: float = 1.0,
         cplm_query_tile_size: int = 256,
@@ -611,6 +638,9 @@ class OrreryConfig(PretrainedConfig):
         self.cplm_use_induction = cplm_use_induction
         self.cplm_use_pmi_prior = cplm_use_pmi_prior
         self.cplm_use_uncertainty_gate = cplm_use_uncertainty_gate
+        self.cplm_use_support_tilt = cplm_use_support_tilt
+        self.cplm_use_novel_lexical_mem = cplm_use_novel_lexical_mem
+        self.cplm_lexical_top_k = cplm_lexical_top_k
         self.cplm_copy_bias_offset = (
             float(cplm_copy_bias_offset)
             if not isinstance(cplm_copy_bias_offset, bool) and isinstance(cplm_copy_bias_offset, (int, float))
@@ -759,6 +789,8 @@ class OrreryConfig(PretrainedConfig):
             embed_dropout=0.0,
             use_cplm_head=False,
             cplm_use_uncertainty_gate=False,
+            cplm_use_support_tilt=False,
+            cplm_use_novel_lexical_mem=False,
             unet_skips=False,
             smear_gate=False,
             value_embeds=0,

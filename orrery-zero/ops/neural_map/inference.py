@@ -150,6 +150,8 @@ class Trace:
     output_entropy_bits: np.ndarray | None = None  # [T] float32, actual final vocabulary distribution
     top1_margin: np.ndarray | None = None  # [T] float32, top-1 minus top-2 probability
     cplm_copy_gate: np.ndarray | None = None  # [T] float32, effective CPLM pointer copy probability g_t when present
+    final_top_ids: np.ndarray | None = None  # [T] int32, actual model top-1 token id (including CPLM pointer mixture)
+    final_top_p: np.ndarray | None = None  # [T] float32, actual model top-1 token probability
 
 
 RESIDUAL_FLOW_FIELDS = ("input_rms", "post_attn_rms", "output_rms", "attn_update_rms", "mlp_update_rms", "update_cosine")
@@ -365,6 +367,8 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
     )
     final_ids = logits.argmax(dim=-1)                                      # [T]
     output_p = torch.softmax(logits, dim=-1)
+    final_top_ids_np = final_ids.detach().cpu().numpy().astype(np.int32).copy()
+    final_top_p_np = output_p.gather(1, final_ids.unsqueeze(1))[:, 0].detach().cpu().numpy().astype(np.float32).copy()
     output_entropy = -(output_p * torch.log2(output_p.clamp_min(1e-30))).sum(dim=-1).numpy().copy()
     output_top = torch.topk(output_p, min(2, output_p.shape[-1]), dim=-1).values
     margin = ((output_top[:, 0] - output_top[:, 1]).numpy().copy() if output_top.shape[-1] == 2
@@ -405,7 +409,7 @@ def trace(model: torch.nn.Module, ids: torch.Tensor, *, top_k: int = TOP_K, keep
         doc_mask_active=use_doc, mask_matches_doc_ids=mask_ok,
         seconds={"forward": t1 - t0, "lens": t2 - t1},
         residual_flow=flow, output_entropy_bits=output_entropy, top1_margin=margin,
-        cplm_copy_gate=cplm_gate,
+        cplm_copy_gate=cplm_gate, final_top_ids=final_top_ids_np, final_top_p=final_top_p_np,
     )
 
 
@@ -636,13 +640,13 @@ def generate(model: torch.nn.Module, ids: torch.Tensor, *, max_new_tokens: int, 
 
 def first_top1(final_rank: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """For [S, T] ranks of the final answer per residual stream: the first stream where it is top-1, and the first
-    stream from which it stays top-1 to the end. Both are stream indices (0 = entering layer 0, s = after layer s-1)."""
+    stream from which it stays top-1 to the end. Both are stream indices (0 = entering layer 0, s = after layer s-1),
+    or ``-1`` when the final answer never wins any trunk residual stream (e.g. a CPLM pointer-dominated prediction)."""
     is_top = final_rank == 0
-    n = is_top.shape[0]
-    first = np.where(is_top.any(axis=0), is_top.argmax(axis=0), n - 1)
+    first = np.where(is_top.any(axis=0), is_top.argmax(axis=0), -1)
     # stays top-1 from s: every stream >= s is top-1
     tail = np.flip(np.cumprod(np.flip(is_top, axis=0), axis=0), axis=0).astype(bool)
-    stable = np.where(tail.any(axis=0), tail.argmax(axis=0), n - 1)
+    stable = np.where(tail.any(axis=0), tail.argmax(axis=0), -1)
     return first.astype(np.int32), stable.astype(np.int32)
 
 
@@ -992,6 +996,20 @@ class _CompareCancelled(Exception):
 # --------------------------------------------------------------------------------------------------------------
 # Checkpoints
 # --------------------------------------------------------------------------------------------------------------
+def _checkpoint_identity(ck: dict[str, Any]) -> tuple[Any, ...]:
+    """Unified file-identity key across discovery, in-memory model reuse and comparison caching."""
+    return (
+        ck["name"],
+        ck["weights_bytes"],
+        ck.get("weights_mtime_ns", ck.get("weights_mtime_utc")),
+        ck.get("config_bytes"),
+        ck.get("config_mtime_ns"),
+        ck.get("tokenizer_bytes"),
+        ck.get("tokenizer_mtime_ns"),
+        ck.get("weights_sha256"),
+    )
+
+
 def discover_checkpoints(exports_dir: Path | None) -> list[dict[str, Any]]:
     """HF exports under ``exports_dir`` (``<name>/hf/{config.json,model.safetensors,tokenizer.json}``), newest
     first. Identity fields come from the export's ``stage_receipt.json`` when it has one; nothing is re-hashed."""
@@ -1001,7 +1019,9 @@ def discover_checkpoints(exports_dir: Path | None) -> list[dict[str, Any]]:
     for d in exports_dir.iterdir():
         hf = d / "hf"
         weights = hf / "model.safetensors"
-        if not (weights.is_file() and (hf / "config.json").is_file() and (hf / "tokenizer.json").is_file()):
+        cfg_file = hf / "config.json"
+        tok_file = hf / "tokenizer.json"
+        if not (weights.is_file() and cfg_file.is_file() and tok_file.is_file()):
             continue
         receipt: dict[str, Any] = {}
         try:
@@ -1009,6 +1029,8 @@ def discover_checkpoints(exports_dir: Path | None) -> list[dict[str, Any]]:
         except Exception:
             receipt = {}
         st = weights.stat()
+        cfg_st = cfg_file.stat()
+        tok_st = tok_file.stat()
         tokens = receipt.get("global_tokens")
         last_eval = receipt.get("last_eval") if isinstance(receipt.get("last_eval"), dict) else {}
         out.append({
@@ -1018,10 +1040,15 @@ def discover_checkpoints(exports_dir: Path | None) -> list[dict[str, Any]]:
             "step": receipt.get("step"),
             "val_loss": last_eval.get("val_loss"),
             "weights_bytes": st.st_size,
+            "weights_mtime_ns": int(st.st_mtime_ns),
             "weights_mtime_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime)),
+            "config_bytes": int(cfg_st.st_size),
+            "config_mtime_ns": int(cfg_st.st_mtime_ns),
+            "tokenizer_bytes": int(tok_st.st_size),
+            "tokenizer_mtime_ns": int(tok_st.st_mtime_ns),
             "weights_sha256": receipt.get("safetensors_sha256"),
             "sha256_source": "stage_receipt.json (not re-hashed)" if receipt.get("safetensors_sha256") else None,
-            "_sort": (float(tokens) if isinstance(tokens, (int, float)) else -1.0, st.st_mtime),
+            "_sort": (float(tokens) if isinstance(tokens, (int, float)) else -1.0, st.st_mtime_ns),
         })
     out.sort(key=lambda c: c["_sort"], reverse=True)
     for c in out:
@@ -1149,13 +1176,13 @@ class PromptEngine:
                 self.unload()
 
     def _ensure_loaded(self, name: str) -> float:
-        """Load checkpoint ``name`` unless it is the one in memory. Returns the load time in seconds (0 if cached).
-        Caller holds ``_run_lock``."""
-        if self._loaded is not None and self._loaded["name"] == name:
-            return 0.0
+        """Load checkpoint ``name`` unless the exact on-disk checkpoint identity is already in memory.
+        Returns the load time in seconds (0 if cached). Caller holds ``_run_lock``."""
         ck = next((c for c in discover_checkpoints(self.exports_dir) if c["name"] == name), None)
         if ck is None:
             raise PromptError(f"unknown checkpoint {name!r}", 404)
+        if self._loaded is not None and _checkpoint_identity(self._loaded) == _checkpoint_identity(ck):
+            return 0.0
         with self._state:
             self._unload_locked()                    # one model at a time: drop the old one before reading the new
         exp_root = os.path.normpath(str(self.exports_dir.resolve()))  # type: ignore[union-attr]
@@ -1405,8 +1432,8 @@ class PromptEngine:
 
     # ---- compare checkpoints ----------------------------------------------------------------------------------
     def _cache_key(self, ck: dict[str, Any], spec_key: str) -> tuple[Any, ...]:
-        # the weight file's size and mtime are part of the identity: a re-export under the same name is not a hit
-        return ck["name"], ck["weights_bytes"], ck["weights_mtime_utc"], self.precision, spec_key
+        # the weight/config/tokenizer size and nanosecond mtime are part of the identity: a re-export is never a hit
+        return (*_checkpoint_identity(ck), self.precision, spec_key)
 
     def compare_status(self) -> dict[str, Any]:
         """The current or last comparison (JSON-ready copy), or ``{"job": None}``. Any thread; short state lock."""
@@ -1724,6 +1751,34 @@ class PromptEngine:
                 "final_p": round(float(tr.final_p[s, i]), 6), "final_rank": int(tr.final_rank[s, i]),
             })
         last = streams[-1]["top"][0]
+        if tr.final_top_ids is not None and tr.final_top_p is not None:
+            final_id = int(tr.final_top_ids[i])
+            final_p_val = round(float(tr.final_top_p[i]), 6)
+            if final_id == int(last["id"]):
+                final_text = last["text"]
+            elif self._tok is not None:
+                final_text = _visible(
+                    self._tok.decode([final_id], skip_special_tokens=False)
+                    or (self._tok.id_to_token(final_id) or str(final_id))
+                )
+            else:
+                final_text = str(final_id)
+        else:
+            final_id, final_text, final_p_val = int(last["id"]), last["text"], last["p"]
+        raw_first = int(run["first"][i])
+        raw_stable = int(run["stable"][i])
+        first_stream: int | None = raw_first if raw_first >= 0 else None
+        stable_stream: int | None = raw_stable if raw_stable >= 0 else None
+        final_payload: dict[str, Any] = {
+            "id": final_id,
+            "text": final_text,
+            "p": final_p_val,
+            "first_top1_stream": first_stream,
+            "stable_top1_stream": stable_stream,
+        }
+        if tr.cplm_copy_gate is not None:
+            final_payload["cplm_override"] = final_id != int(last["id"])
+            final_payload["final_stage"] = "cplm_pointer" if final_id != int(last["id"]) else "trunk_and_cplm"
         res_flow_payload: dict[str, Any] = {
             "layers": [
                 {name: _finite_scalar(tr.residual_flow[layer, i, column])
@@ -1742,8 +1797,7 @@ class PromptEngine:
             "entropy_bits": [[round(float(v), 4) for v in row] for row in tr.entropy[:, :, i]],
             "lens": streams,
             "residual_flow": res_flow_payload,
-            "final": {"id": last["id"], "text": last["text"], "p": last["p"],
-                      "first_top1_stream": int(run["first"][i]), "stable_top1_stream": int(run["stable"][i])},
+            "final": final_payload,
         }
 
 

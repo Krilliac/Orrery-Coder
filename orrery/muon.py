@@ -1201,14 +1201,16 @@ def store_state_(dst: torch.Tensor, src: torch.Tensor, generator: torch.Generato
 
     Non-finite elements (inf, NaN of any payload) are copied through unperturbed: the noise is zeroed there so the
     integer add can never carry into the sign bit (or overflow int32), and the rounded result is discarded for them
-    (a payload held only in the low 16 bits would otherwise be truncated to inf). A finite value within one bf16 ulp
-    of the largest finite number rounds to +/-inf, as round-to-nearest would.
+    (a payload held only in the low 16 bits would otherwise be truncated to inf). Finite magnitudes saturate at the
+    largest finite bf16 bit pattern (``0x7f7f0000``) rather than overflowing ``0x7f7fffff + noise`` to ``+/-inf``,
+    matching ``_muon_triton._triton_sr_muon_update_kernel``.
     """
     if dst.dtype == src.dtype or dst.dtype != torch.bfloat16 or src.dtype != torch.float32:
         dst.copy_(src)
         return
     flat_dst = dst.view(-1)
     flat_src = src.reshape(-1)
+    sign_mask = -(1 << 31)  # 0x80000000 in two's-complement int32
     for i in range(0, flat_src.numel(), _SR_CHUNK_ELEMS):
         original = flat_src[i : i + _SR_CHUNK_ELEMS]
         chunk = original.clone()
@@ -1216,7 +1218,10 @@ def store_state_(dst: torch.Tensor, src: torch.Tensor, generator: torch.Generato
         bits = chunk.view(torch.int32)
         noise = torch.randint(0, 1 << 16, bits.shape, dtype=torch.int32, device=chunk.device, generator=generator)
         noise.masked_fill_(nonfinite, 0)
-        bits.add_(noise).bitwise_and_(-(1 << 16))  # keep the sign, exponent and top 7 mantissa bits
+        sign = bits & sign_mask
+        mag = bits & 0x7FFFFFFF
+        rounded_mag = ((mag + noise) & 0x7FFF0000).clamp_max_(0x7F7F0000)
+        bits.copy_(sign | rounded_mag)
         # exact for finite values: the low 16 bits are already zero; non-finite ones keep their own bits (NaN stays NaN)
         flat_dst[i : i + _SR_CHUNK_ELEMS].copy_(torch.where(nonfinite, original, chunk))
 

@@ -14,11 +14,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".json": "application/json", ".html": "text/html; charset=utf-8"}
+ALLOWED_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+
+
+def _is_allowed_loopback_host(raw_hosts: list[str] | None, bound_port: int) -> bool:
+    if not raw_hosts or len(raw_hosts) != 1:
+        return False
+    host_hdr = raw_hosts[0].strip().lower()
+    if not host_hdr or any(ch.isspace() or ch in "/\\?#@%" for ch in host_hdr):
+        return False
+    allowed = {
+        *(h for h in ALLOWED_LOOPBACK_HOSTS),
+        *(f"{h}:{bound_port}" for h in ALLOWED_LOOPBACK_HOSTS),
+    }
+    return host_hdr in allowed
 
 
 def make_handler(app: Path, snap: Path, vendor: Path, overlays: Path, entries: list[dict]) -> type[BaseHTTPRequestHandler]:
@@ -42,13 +57,32 @@ def make_handler(app: Path, snap: Path, vendor: Path, overlays: Path, entries: l
 
         def file(self, directory: Path, name: str) -> bool:
             """Sends directory/name when it is a file directly inside directory (no path components)."""
-            fp = directory / Path(name).name
-            if fp.is_file() and fp.parent == directory:
+            leaf = Path(name).name
+            if not leaf or leaf in (".", "..") or "\x00" in leaf or "/" in leaf or "\\" in leaf or ":" in leaf:
+                return False
+            root_base = os.path.realpath(str(directory))
+            root_prefix = root_base + os.sep
+            resolved_str = os.path.realpath(os.path.join(root_base, leaf))
+            if not resolved_str.startswith(root_prefix) or os.path.dirname(resolved_str) != root_base:
+                return False
+            if os.path.isfile(resolved_str):
+                fp = Path(resolved_str)
                 self.send(fp.read_bytes(), TYPES.get(fp.suffix, "application/octet-stream"))
                 return True
             return False
 
+        def _check_host(self) -> bool:
+            raw_hosts = self.headers.get_all("Host") if hasattr(self.headers, "get_all") else None
+            if raw_hosts is None:
+                single = self.headers.get("Host")
+                raw_hosts = [single] if single is not None else []
+            bound_port = int(self.server.server_address[1])
+            return _is_allowed_loopback_host(raw_hosts, bound_port)
+
         def do_GET(self) -> None:  # noqa: N802 (http.server's name)
+            if not self._check_host():
+                self.js({"error": "forbidden host"}, 403)
+                return
             path = self.path.split("?", 1)[0]
             sync = {"running": False, "last_utc": None, "last_error": None, "count": len(entries)}
             if path == "/":
