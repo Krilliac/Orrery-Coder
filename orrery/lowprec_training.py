@@ -2104,6 +2104,7 @@ def convert_to_ocp_fp8_linear(
         for fqn, mod in model.named_modules()
         if id(mod) not in inactive_branch_mod_ids
         and is_ocp_fp8_eligible_linear(mod, fqn, min_dim=min_dim, skip_narrow_kv=skip_narrow_kv)
+        and not mod.weight.is_meta
         and not (has_accel_params and mod.weight.device.type == "cpu")
     ]
     if not targets:

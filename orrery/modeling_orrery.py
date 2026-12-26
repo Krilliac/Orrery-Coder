@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 from dataclasses import dataclass
 from typing import Any, Collection, Iterable, Sequence
@@ -2880,6 +2881,8 @@ class FlexOlmoMoEFFN(nn.Module):
         # Optional fixed scalar weight (e.g. 1 / top_k) used during single-expert branch
         # specialization of newly appended experts so router=0 rows never starve them of grads.
         self._force_active_branch_weight: float | None = None
+        # True when inactive sibling experts (j != _active_branch_expert) were skipped on load (meta, 0 B RAM).
+        self._unloaded_inactive_experts: bool = False
 
     def enable_aux_loss_free_router(
         self,
@@ -2950,6 +2953,34 @@ class FlexOlmoMoEFFN(nn.Module):
                 return out, None, None
             return out, None
 
+        unloaded_inactive = bool(getattr(self, "_unloaded_inactive_experts", False))
+        router_wants_grad = (
+            self.router.weight.requires_grad
+            or (self.hero_alpha is not None and self.hero_alpha.requires_grad)
+            or (self.router_domain_bias is not None and self.router_domain_bias.weight.requires_grad)
+            or (self.router_logit_bias is not None and self.router_logit_bias.requires_grad)
+            or (self.router_log_temp is not None and self.router_log_temp.requires_grad)
+        )
+        if unloaded_inactive:
+            if self._active_branch_expert is None or self._force_active_branch_weight is None:
+                raise RuntimeError(
+                    "Inactive experts are unloaded (meta device); active_branch_expert and "
+                    "force_active_branch_weight must remain set."
+                )
+            if torch.is_grad_enabled() and router_wants_grad:
+                raise RuntimeError(
+                    "Router gradients must be disabled while inactive experts are unloaded (meta device); "
+                    "call freeze_for_expert(K, train_router=False, offload_inactive_experts=True, force_active=True)."
+                )
+            routed_3d = self.experts[self._active_branch_expert](x) * self._force_active_branch_weight
+            out = self.shared_expert(x) + routed_3d
+            aux_loss = x.new_zeros((), dtype=torch.float32)
+            if return_expert_load and return_router_logits:
+                return out, aux_loss, None, None
+            if return_expert_load or return_router_logits:
+                return out, aux_loss, None
+            return out, aux_loss
+
         # Force-route single-expert fast path: during frozen-router specialist training
         # (`freeze_for_expert(..., train_router=False, offload_inactive_experts=True, force_active=True)`),
         # `_core_loss` drops `aux_loss` and every token routes through `_active_branch_expert` at fixed
@@ -2957,11 +2988,7 @@ class FlexOlmoMoEFFN(nn.Module):
         if (
             self._active_branch_expert is not None
             and self._force_active_branch_weight is not None
-            and not self.router.weight.requires_grad
-            and (self.hero_alpha is None or not self.hero_alpha.requires_grad)
-            and (self.router_domain_bias is None or not self.router_domain_bias.weight.requires_grad)
-            and (self.router_logit_bias is None or not self.router_logit_bias.requires_grad)
-            and (self.router_log_temp is None or not self.router_log_temp.requires_grad)
+            and not router_wants_grad
         ):
             routed_3d = self.experts[self._active_branch_expert](x) * self._force_active_branch_weight
             out = self.shared_expert(x) + routed_3d
@@ -3111,6 +3138,8 @@ class FlexOlmoMoEFFN(nn.Module):
         topk_vals: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Dispatch tokens across routed experts with one D2H count sync and FP8/MXFP8-aligned zero padding."""
+        if getattr(self, "_unloaded_inactive_experts", False):
+            raise RuntimeError("Cannot dispatch inactive experts while they are unloaded (meta device).")
         n_tok, _dim = flat.shape
         if n_tok == 0:
             return flat.clone(), flat.new_zeros((self.num_experts,), dtype=torch.float32)
@@ -3193,6 +3222,8 @@ class FlexOlmoMoEFFN(nn.Module):
           AdamW weight decay on inactive experts if used outside standard training.
         - IEEE-754 ``0 * Inf/NaN == NaN``: assumes finite hidden states and weights.
         """
+        if getattr(self, "_unloaded_inactive_experts", False):
+            raise RuntimeError("Cannot run zero-sync dense dispatch while inactive experts are unloaded (meta device).")
         n_tok, _dim = flat.shape
         if n_tok == 0:
             return flat.clone(), flat.new_zeros((self.num_experts,), dtype=torch.float32)
@@ -4066,6 +4097,11 @@ class OrreryPreTrainedModel(PreTrainedModel):
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
+        active_routed_expert_only = kwargs.pop("active_routed_expert_only", None)
+        if active_routed_expert_only is not None:
+            return _load_model_with_unloaded_inactive_experts(
+                cls, pretrained_model_name_or_path, active_routed_expert_only, *model_args, **kwargs
+            )
         if pretrained_model_name_or_path is not None and kwargs.get("state_dict") is None:
             ckpt_dir = Path(str(pretrained_model_name_or_path))
             if ckpt_dir.is_dir() and _checkpoint_dir_has_fused_keys(ckpt_dir):
@@ -4125,6 +4161,8 @@ class OrreryPreTrainedModel(PreTrainedModel):
         return (loaded, loading_info) if caller_wants_info else loaded
 
     def save_pretrained(self, save_directory, *args, **kwargs):
+        if getattr(self, "_unloaded_inactive_experts_source_dir", None) is not None and kwargs.get("state_dict") is None:
+            return _save_pretrained_with_unloaded_experts(self, save_directory, **kwargs)
         # Ensure compiled submodules (`_orig_mod.`) and fused training projections (`qkv_proj`/`gate_up_proj`)
         # always export clean canonical unfused safetensors/bin checkpoints.
         if kwargs.get("state_dict") is None:
@@ -4209,6 +4247,598 @@ def _dir_weights_sha256(ckpt_dir: Path) -> str | None:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
     return h.hexdigest()
+
+
+_UNLOADED_EXPERT_STREAM_CHUNK = 16 << 20  # 16 MiB chunked copy (zero mmap)
+_UNLOADED_SAVE_DEFAULT_MAX_SHARD = 4 * 1024 * 1024 * 1024  # 4 GiB
+_ST_DTYPE_TO_TORCH_MAP: dict[str, torch.dtype] = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "U16": torch.uint16,
+    "I32": torch.int32,
+    "U32": torch.uint32,
+    "I64": torch.int64,
+    "U64": torch.uint64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+}
+_TORCH_TO_ST_DTYPE_MAP: dict[torch.dtype, str] = {v: k for k, v in _ST_DTYPE_TO_TORCH_MAP.items()}
+
+
+def _is_inactive_expert_key(key: str, active_expert_idx: int) -> bool:
+    if ".ffn.experts." not in key:
+        return False
+    after = key.split(".ffn.experts.", 1)[1]
+    idx_str, sep, _rest = after.partition(".")
+    if not sep or not idx_str.isascii() or not idx_str.isdigit():
+        return False
+    return int(idx_str) != active_expert_idx
+
+
+def _parse_max_shard_bytes(max_shard_size: int | str | None) -> int:
+    if max_shard_size is None:
+        return _UNLOADED_SAVE_DEFAULT_MAX_SHARD
+    if isinstance(max_shard_size, int) and not isinstance(max_shard_size, bool):
+        return max(1, max_shard_size)
+    s = str(max_shard_size).strip().upper()
+    multipliers = {"GB": 1000**3, "GIB": 1024**3, "MB": 1000**2, "MIB": 1024**2, "KB": 1000, "KIB": 1024, "B": 1}
+    for suf, mult in multipliers.items():
+        if s.endswith(suf):
+            return max(1, int(float(s[: -len(suf)].strip()) * mult))
+    return max(1, int(s))
+
+
+def _load_model_with_unloaded_inactive_experts(
+    cls: Any,
+    pretrained_model_name_or_path: Any,
+    active_expert_idx: Any,
+    *model_args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Zero-mmap safetensors loader that skips reading inactive routed experts (leaving them on ``meta``)."""
+    del model_args
+    if isinstance(active_expert_idx, bool) or not isinstance(active_expert_idx, int) or active_expert_idx < 0:
+        raise ValueError(f"active_routed_expert_only must be a non-negative int, got {active_expert_idx!r}")
+    if pretrained_model_name_or_path is None or kwargs.get("state_dict") is not None:
+        raise ValueError("active_routed_expert_only requires a local checkpoint directory without state_dict override")
+    want_info = bool(kwargs.pop("output_loading_info", False))
+    allow_decay_mismatch = bool(kwargs.pop("allow_deltanet_decay_mismatch", False))
+    req_dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
+    ckpt_dir = Path(str(pretrained_model_name_or_path))
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+
+    _assert_no_symlink_or_reparse_chain(ckpt_dir, label="checkpoint directory")
+    if not ckpt_dir.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory does not exist for lazy expert load: {ckpt_dir}")
+
+    import stat as _stat
+
+    def _safe_open_ro_fd(raw_p: Path, *, label: str) -> Any:
+        _assert_no_symlink_or_reparse_chain(raw_p, label=label)
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(os.path.normcase(os.path.realpath(str(raw_p))), flags)
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"{label} is not a regular file: {raw_p}")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _validate_shard_name(sname: Any) -> str:
+        if (
+            not isinstance(sname, str)
+            or not sname
+            or "\x00" in sname
+            or "/" in sname
+            or "\\" in sname
+            or ":" in sname
+            or sname in (".", "..")
+        ):
+            raise ValueError(f"Rejected unsafe shard path in weight_map: {sname!r}")
+        return sname
+
+    cfg = kwargs.pop("config", None)
+    if cfg is None:
+        cfg_kw = {
+            k: kwargs[k] for k in ("local_files_only", "revision", "token", "cache_dir") if k in kwargs
+        }
+        cfg = cls.config_class.from_pretrained(ckpt_dir, **cfg_kw)
+    if int(getattr(cfg, "num_experts", 1)) <= 1:
+        raise ValueError(
+            f"active_routed_expert_only={active_expert_idx} requires config.num_experts > 1, "
+            f"got {getattr(cfg, 'num_experts', 1)}"
+        )
+    if active_expert_idx >= int(cfg.num_experts):
+        raise ValueError(
+            f"active_routed_expert_only={active_expert_idx} out of range [0, {int(cfg.num_experts)})"
+        )
+
+    def _read_st_hdr(sf_path: Path) -> tuple[dict[str, Any], int, int]:
+        with _safe_open_ro_fd(sf_path, label="checkpoint shard") as fh:
+            fsize = int(os.fstat(fh.fileno()).st_size)
+            hlen_b = fh.read(8)
+            if len(hlen_b) != 8:
+                raise ValueError(f"Truncated safetensors header in {sf_path}")
+            hlen = int(struct.unpack("<Q", hlen_b)[0])
+            if hlen <= 0 or hlen > 100 * 1024 * 1024 or 8 + hlen > fsize:
+                raise ValueError(f"Invalid safetensors header length {hlen} in {sf_path}")
+            hdr = json.loads(fh.read(hlen).decode("utf-8"))
+        return hdr, 8 + hlen, fsize
+
+    idx_path = ckpt_dir / "model.safetensors.index.json"
+    single_st = ckpt_dir / "model.safetensors"
+    _assert_no_symlink_or_reparse_chain(idx_path, label="checkpoint index")
+    _assert_no_symlink_or_reparse_chain(single_st, label="checkpoint safetensors")
+    wm: dict[str, str] | None = None
+    if idx_path.is_file():
+        with _safe_open_ro_fd(idx_path, label="checkpoint index") as idx_fh:
+            idx_bytes = idx_fh.read(16 * 1024 * 1024 + 1)
+        if len(idx_bytes) > 16 * 1024 * 1024:
+            raise ValueError(f"Checkpoint index exceeds 16 MiB cap: {idx_path}")
+        wm = json.loads(idx_bytes.decode("utf-8")).get("weight_map") or {}
+        if not isinstance(wm, dict) or not wm:
+            raise ValueError(f"Invalid or empty weight_map in {idx_path}")
+        rbase = os.path.normcase(os.path.realpath(str(ckpt_dir)))
+        rpfx = rbase if rbase.endswith(os.sep) else rbase + os.sep
+        st_files: list[Path] = []
+        for sname_raw in sorted(set(wm.values())):
+            sname = _validate_shard_name(sname_raw)
+            joined_raw = ckpt_dir / sname
+            _assert_no_symlink_or_reparse_chain(joined_raw, label="checkpoint shard")
+            rs = os.path.normcase(os.path.realpath(str(joined_raw)))
+            if not rs.startswith(rpfx) or os.path.dirname(rs) != rbase:
+                raise ValueError(f"Shard {sname!r} resolves outside checkpoint root {rbase}")
+            st_files.append(Path(rs))
+    elif single_st.is_file():
+        st_files = [single_st]
+    else:
+        raise FileNotFoundError(
+            f"active_routed_expert_only requires safetensors checkpoint in {ckpt_dir}"
+        )
+
+    loaded_sd: dict[str, torch.Tensor] = {}
+    unloaded_manifest: dict[str, dict[str, Any]] = {}
+    has_fused = False
+
+    for sf in st_files:
+        _assert_no_symlink_or_reparse_chain(sf, label="checkpoint shard")
+        if not sf.is_file():
+            raise FileNotFoundError(f"Checkpoint shard missing: {sf}")
+        hdr, data_start, fsize = _read_st_hdr(sf)
+        sf_name = sf.name
+        with _safe_open_ro_fd(sf, label="checkpoint shard") as fh:
+            for raw_key, tmeta in hdr.items():
+                if raw_key == "__metadata__":
+                    continue
+                if wm is not None and wm.get(raw_key) != sf_name:
+                    continue
+                clean_key = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+                dt_name = str(tmeta["dtype"])
+                if dt_name not in _ST_DTYPE_TO_TORCH_MAP:
+                    raise ValueError(f"Unsupported safetensors dtype {dt_name!r} for {raw_key!r}")
+                shape = tuple(int(d) for d in tmeta["shape"])
+                begin, end = int(tmeta["data_offsets"][0]), int(tmeta["data_offsets"][1])
+                if begin < 0 or end < begin or data_start + end > fsize:
+                    raise ValueError(f"Out-of-bounds safetensors offsets for {raw_key!r} in {sf}")
+                dt = _ST_DTYPE_TO_TORCH_MAP[dt_name]
+                nbytes = end - begin
+                expected_nb = math.prod(shape) * int(torch.empty((), dtype=dt).element_size())
+                if nbytes != expected_nb:
+                    raise ValueError(f"Byte length mismatch for {raw_key!r}: got {nbytes}, expected {expected_nb}")
+
+                if _is_inactive_expert_key(clean_key, active_expert_idx):
+                    # Skip reading inactive expert bytes completely (0 bytes of host RAM).
+                    unloaded_manifest[clean_key] = {
+                        "shard": sf_name,
+                        "source_key": raw_key,
+                        "dtype": dt_name,
+                        "shape": list(shape),
+                        "data_offsets": [begin, end],
+                        "data_start": data_start,
+                    }
+                    continue
+
+                if (
+                    (clean_key.endswith(".mixer.qkv_proj.weight") or clean_key.endswith(".ffn.gate_up_proj.weight"))
+                    and ".delta_" not in clean_key
+                ):
+                    has_fused = True
+                if nbytes == 0:
+                    loaded_sd[clean_key] = torch.empty(shape, dtype=dt)
+                else:
+                    fh.seek(data_start + begin)
+                    buf = bytearray(nbytes)
+                    got = fh.readinto(buf)
+                    if got != nbytes:
+                        raise ValueError(f"Short read for {raw_key!r}: got {got}/{nbytes} bytes")
+                    loaded_sd[clean_key] = torch.frombuffer(buf, dtype=dt).reshape(shape)
+
+    if has_fused:
+        loaded_sd = unfuse_projection_state_dict(loaded_sd, cfg)
+        if any(k.endswith(".gate_up_proj.weight") for k in unloaded_manifest):
+            raise ValueError(
+                "active_routed_expert_only with fused inactive expert gate_up_proj is not supported "
+                "for direct stream-copy save; unfuse checkpoint first."
+            )
+
+    # Extract variable-length CPLM lexical & morphology buffers before load_state_dict(assign=True).
+    _wants_novel_lex = bool(getattr(cfg, "cplm_use_novel_lexical_mem", False))
+    _wants_skip_lex = bool(getattr(cfg, "cplm_use_skip_bigram", False))
+    _wants_morph_lex = bool(getattr(cfg, "cplm_use_subword_morphology", False))
+    _dyn_keys: list[str] = []
+    if _wants_novel_lex:
+        _dyn_keys.extend(
+            (
+                "cplm_head.lex_uni_keys",
+                "cplm_head.lex_uni_ids",
+                "cplm_head.lex_uni_cnts",
+                "cplm_head.lex_bi_keys",
+                "cplm_head.lex_bi_ids",
+                "cplm_head.lex_bi_cnts",
+            )
+        )
+        if _wants_skip_lex:
+            _dyn_keys.extend(("cplm_head.lex_skip_keys", "cplm_head.lex_skip_ids", "cplm_head.lex_skip_cnts"))
+    if _wants_morph_lex:
+        _dyn_keys.extend(
+            ("cplm_head.morph_stem_of_tok", "cplm_head.morph_indptr", "cplm_head.morph_members")
+        )
+    saved_dyn_bufs = {k: loaded_sd.pop(k) for k in _dyn_keys if k in loaded_sd}
+
+    # Preserve FP32 master copies if a reduced dtype (e.g. BF16) is requested.
+    _c3_master_suffixes = (
+        ".domain_posterior_proj.weight",
+        ".domain_posterior_proj.bias",
+        ".router_domain_bias.weight",
+        ".router_logit_bias",
+        ".router_log_temp",
+        ".ordinary_adapter_v.weight",
+        ".ordinary_adapter_u.weight",
+    )
+    _fp32_master_keys = (
+        "cplm_head.support_tilt_proj.weight",
+        "cplm_head.support_tilt_proj.bias",
+        "cplm_head.novel_lex_gate_proj.weight",
+        "cplm_head.novel_lex_gate_proj.bias",
+        "cplm_head.morph_gate_proj.weight",
+        "cplm_head.morph_gate_proj.bias",
+        "cplm_head.raw_dirichlet_tau",
+        "cplm_head.raw_count_gamma",
+        "cplm_head.raw_skip_tau",
+        "cplm_head.raw_beta_skip",
+    )
+    fp32_master_snap = {
+        mk: loaded_sd[mk].detach().clone().to(dtype=torch.float32)
+        for mk in _fp32_master_keys
+        if mk in loaded_sd and loaded_sd[mk].is_floating_point()
+    }
+    for mk, mv in loaded_sd.items():
+        if mk.endswith(_c3_master_suffixes) and mv.is_floating_point():
+            fp32_master_snap[mk] = mv.detach().clone().to(dtype=torch.float32)
+
+    with torch.device("meta"):
+        model = cls(cfg)
+    incompat = model.load_state_dict(loaded_sd, strict=False, assign=True)
+    missing = set(incompat.missing_keys) - set(saved_dyn_bufs) - set(unloaded_manifest)
+    unexpected = set(incompat.unexpected_keys)
+
+    # Materialize non-persistent meta buffers (and aux-loss-free exp_probs_b) on CPU.
+    for fqn, mod in model.named_modules():
+        np_set = getattr(mod, "_non_persistent_buffers_set", set())
+        for bname, bt in list(mod.named_buffers(recurse=False)):
+            if bt is not None and bt.is_meta:
+                full_bn = f"{fqn}.{bname}" if fqn else bname
+                if bname in np_set:
+                    mod.register_buffer(bname, torch.zeros(bt.shape, dtype=bt.dtype), persistent=False)
+                    missing.discard(full_bn)
+                elif bname == "exp_probs_b" and getattr(cfg, "use_aux_loss_free_router", False):
+                    mod.register_buffer(bname, torch.zeros(bt.shape, dtype=torch.float32), persistent=True)
+                    missing.discard(full_bn)
+
+    if getattr(cfg, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
+        model.tie_weights()
+        if "lm_head.weight" in missing and "model.embed_tokens.weight" in loaded_sd:
+            missing.discard("lm_head.weight")
+
+    if isinstance(req_dtype, torch.dtype):
+        # Convert live CPU tensors to req_dtype without materializing meta inactive experts.
+        for fqn, mod in model.named_modules():
+            for pname, p in list(mod.named_parameters(recurse=False)):
+                if p is not None and not p.is_meta and p.is_floating_point() and p.dtype != req_dtype:
+                    p.data = p.data.to(dtype=req_dtype)
+            for bname, b in list(mod.named_buffers(recurse=False)):
+                if b is not None and not b.is_meta and b.is_floating_point() and b.dtype != req_dtype:
+                    if bname in ("exp_probs_b", "_expert_load_sum", "_expert_load_tokens", "_expert_load_integral"):
+                        continue
+                    b.data = b.data.to(dtype=req_dtype)
+        if getattr(cfg, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
+            model.tie_weights()
+
+    if _wants_novel_lex and getattr(model, "cplm_head", None) is not None and saved_dyn_bufs:
+        model.cplm_head.set_lexical_memory(
+            uni_keys=saved_dyn_bufs["cplm_head.lex_uni_keys"],
+            uni_ids=saved_dyn_bufs["cplm_head.lex_uni_ids"],
+            uni_cnts=saved_dyn_bufs["cplm_head.lex_uni_cnts"],
+            bi_keys=saved_dyn_bufs["cplm_head.lex_bi_keys"],
+            bi_ids=saved_dyn_bufs["cplm_head.lex_bi_ids"],
+            bi_cnts=saved_dyn_bufs["cplm_head.lex_bi_cnts"],
+            skip_keys=saved_dyn_bufs["cplm_head.lex_skip_keys"] if _wants_skip_lex else None,
+            skip_ids=saved_dyn_bufs["cplm_head.lex_skip_ids"] if _wants_skip_lex else None,
+            skip_cnts=saved_dyn_bufs["cplm_head.lex_skip_cnts"] if _wants_skip_lex else None,
+        )
+    if _wants_morph_lex and getattr(model, "cplm_head", None) is not None and "cplm_head.morph_stem_of_tok" in saved_dyn_bufs:
+        model.cplm_head.set_subword_morphology_csr(
+            stem_of_tok=saved_dyn_bufs["cplm_head.morph_stem_of_tok"],
+            indptr=saved_dyn_bufs["cplm_head.morph_indptr"],
+            members=saved_dyn_bufs["cplm_head.morph_members"],
+        )
+
+    # Restore exact FP32 master parameters for CPLM/C3 controls if dtype cast ran.
+    if fp32_master_snap:
+        named_p = dict(model.named_parameters(remove_duplicate=False))
+        for mk, mval in fp32_master_snap.items():
+            target_p = named_p.get(mk)
+            if target_p is not None and not target_p.is_meta:
+                target_p.data = mval.to(device=target_p.device, dtype=torch.float32)
+
+    # Ensure inactive experts stay on meta with requires_grad=False and configure force-route metadata.
+    for mod in model.modules():
+        if isinstance(mod, FlexOlmoMoEFFN) and mod.num_experts > 1:
+            mod.reset_expert_load_stats_()
+            mod._active_branch_expert = int(active_expert_idx)
+            mod._force_active_branch_weight = 1.0 / float(mod.top_k)
+            mod._unloaded_inactive_experts = True
+            for j, exp in enumerate(mod.experts):
+                if j != active_expert_idx:
+                    for p in exp.parameters():
+                        p.requires_grad_(False)
+            if mod.hero_alpha is not None and not mod.hero_alpha.is_meta:
+                if mod.hero_alpha.dtype != torch.float32:
+                    mod.hero_alpha.data = mod.hero_alpha.data.to(dtype=torch.float32)
+                mod.hero_alpha._no_weight_decay = True
+
+    bad_meta = [
+        n
+        for n, p in model.named_parameters()
+        if p.is_meta and not _is_inactive_expert_key(n, active_expert_idx)
+    ]
+    if bad_meta:
+        raise ValueError(f"Lazy expert load left unexpected meta parameter(s): {bad_meta[:8]}")
+
+    model._unloaded_inactive_experts_source_dir = str(ckpt_dir.resolve())
+    model._unloaded_inactive_experts_active_idx = int(active_expert_idx)
+    model._unloaded_inactive_experts_manifest = unloaded_manifest
+    model.eval()
+
+    loading_info = {
+        "missing_keys": missing,
+        "unexpected_keys": unexpected,
+        "mismatched_keys": [],
+        "error_msgs": [],
+        "unloaded_inactive_expert_keys": len(unloaded_manifest),
+    }
+    if not allow_decay_mismatch:
+        _refuse_deltanet_decay_mismatch(loading_info, getattr(cfg, "deltanet_decay_mode", None))
+    return (model, loading_info) if want_info else model
+
+
+def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kwargs: Any) -> None:
+    """Stream-save a complete Nx1 safetensors checkpoint, copying unloaded inactive experts from disk."""
+    import secrets as _secrets
+    import stat as _stat
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+
+    out_dir = Path(save_directory)
+    source_dir = Path(str(model._unloaded_inactive_experts_source_dir))
+    _assert_no_symlink_or_reparse_chain(source_dir, label="unloaded expert source directory")
+    _assert_no_symlink_or_reparse_chain(out_dir, label="save directory")
+
+    src_root_real = os.path.normcase(os.path.realpath(str(source_dir)))
+    out_root_real = os.path.normcase(os.path.realpath(str(out_dir)))
+    if out_root_real == src_root_real:
+        raise ValueError(
+            f"Refusing in-place save over unloaded-expert source directory {source_dir}; "
+            "specify a fresh output directory so donor expert shards are not clobbered."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest: dict[str, dict[str, Any]] = dict(model._unloaded_inactive_experts_manifest)
+    max_shard_bytes = _parse_max_shard_bytes(kwargs.get("max_shard_size"))
+
+    raw_sd = model.state_dict()
+    has_orig_mod = any("_orig_mod" in k.split(".") for k in raw_sd)
+    if has_orig_mod:
+        clean_sd = {".".join(part for part in k.split(".") if part != "_orig_mod"): v for k, v in raw_sd.items()}
+    else:
+        clean_sd = dict(raw_sd)
+
+    has_fused = any(
+        isinstance(m, (GroupedQueryAttention, SwiGLUFFN)) and m.fused_projections
+        for m in model.modules()
+    )
+    if has_fused:
+        live_only = {k: v for k, v in clean_sd.items() if not v.is_meta}
+        live_only = unfuse_projection_state_dict(live_only, model.config)
+        for k in list(clean_sd):
+            if not clean_sd[k].is_meta:
+                clean_sd.pop(k)
+        clean_sd.update(live_only)
+
+    # Deduplicate tied lm_head.weight matching Hugging Face save_pretrained convention.
+    if (
+        getattr(model.config, "tie_word_embeddings", True)
+        and "lm_head.weight" in clean_sd
+        and "model.embed_tokens.weight" in clean_sd
+        and not clean_sd["lm_head.weight"].is_meta
+        and clean_sd["lm_head.weight"].data_ptr() == clean_sd["model.embed_tokens.weight"].data_ptr()
+    ):
+        clean_sd.pop("lm_head.weight")
+
+    # Build unified sorted tensor descriptors (live CPU tensor OR disk-backed unloaded expert slice).
+    entries: list[tuple[str, str, list[int], int, torch.Tensor | None, dict[str, Any] | None]] = []
+    for k in sorted(clean_sd):
+        t = clean_sd[k]
+        if t.is_meta:
+            if k not in manifest:
+                raise ValueError(f"Cannot save meta tensor {k!r}: missing from unloaded expert manifest")
+            m_ent = manifest[k]
+            dt_str = str(m_ent["dtype"])
+            shape = [int(d) for d in m_ent["shape"]]
+            if list(int(d) for d in t.shape) != shape:
+                raise ValueError(f"Meta tensor shape mismatch for {k!r}: model={tuple(t.shape)} vs manifest={shape}")
+            begin, end = int(m_ent["data_offsets"][0]), int(m_ent["data_offsets"][1])
+            nbytes = end - begin
+            entries.append((k, dt_str, shape, nbytes, None, m_ent))
+        else:
+            dt_str = _TORCH_TO_ST_DTYPE_MAP.get(t.dtype)
+            if dt_str is None:
+                raise ValueError(f"Unsupported tensor dtype for streaming save {k!r}: {t.dtype}")
+            t_cpu = t.detach().cpu().contiguous()
+            shape = [int(d) for d in t_cpu.shape]
+            nbytes = int(t_cpu.numel() * t_cpu.element_size())
+            entries.append((k, dt_str, shape, nbytes, t_cpu, None))
+
+    # Partition into shards (single model.safetensors when total_bytes <= max_shard_bytes).
+    shards: list[list[tuple[str, str, list[int], int, torch.Tensor | None, dict[str, Any] | None]]] = []
+    cur_shard: list[tuple[str, str, list[int], int, torch.Tensor | None, dict[str, Any] | None]] = []
+    cur_bytes = 0
+    for ent in entries:
+        nb = ent[3]
+        if cur_shard and cur_bytes + nb > max_shard_bytes:
+            shards.append(cur_shard)
+            cur_shard = []
+            cur_bytes = 0
+        cur_shard.append(ent)
+        cur_bytes += nb
+    if cur_shard:
+        shards.append(cur_shard)
+
+    use_index = len(shards) > 1
+    total_bytes = sum(e[3] for e in entries)
+    weight_map: dict[str, str] = {}
+    src_handles: dict[str, Any] = {}
+    src_prefix = src_root_real if src_root_real.endswith(os.sep) else src_root_real + os.sep
+    written_files: list[Path] = []
+    tmp_files: list[Path] = []
+    nonce = f"{os.getpid()}-{_secrets.token_hex(4)}"
+    wr_flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_WRONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        for s_idx, shard_ents in enumerate(shards, 1):
+            shard_name = (
+                f"model-{s_idx:05d}-of-{len(shards):05d}.safetensors" if use_index else "model.safetensors"
+            )
+            header: dict[str, Any] = {"__metadata__": {"format": "pt"}}
+            cursor = 0
+            for k, dt_str, shape, nb, _t, _m in shard_ents:
+                header[k] = {"dtype": dt_str, "shape": shape, "data_offsets": [cursor, cursor + nb]}
+                cursor += nb
+                weight_map[k] = shard_name
+            hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+            pad = (-len(hdr_bytes)) % 8
+            if pad:
+                hdr_bytes += b" " * pad
+
+            final_path = out_dir / shard_name
+            tmp_path = out_dir / f"{shard_name}.{nonce}.tmp"
+            out_fd = os.open(str(tmp_path), wr_flags, 0o600)
+            tmp_files.append(tmp_path)
+            with os.fdopen(out_fd, "wb") as out_fh:
+                out_fh.write(struct.pack("<Q", len(hdr_bytes)))
+                out_fh.write(hdr_bytes)
+                for k, _dt_str, _shape, nb, t_cpu, m_ent in shard_ents:
+                    if nb == 0:
+                        continue
+                    if t_cpu is not None:
+                        raw_u8 = t_cpu.reshape(-1).view(torch.uint8).numpy()
+                        out_fh.write(memoryview(raw_u8).cast("B"))
+                    else:
+                        assert m_ent is not None
+                        sname = str(m_ent["shard"])
+                        if (
+                            not sname
+                            or "\x00" in sname
+                            or "/" in sname
+                            or "\\" in sname
+                            or ":" in sname
+                            or sname in (".", "..")
+                        ):
+                            raise ValueError(f"Rejected unsafe source shard name {sname!r}")
+                        if sname not in src_handles:
+                            raw_cand = source_dir / sname
+                            _assert_no_symlink_or_reparse_chain(raw_cand, label="unloaded expert source shard")
+                            cand = os.path.normcase(os.path.realpath(str(raw_cand)))
+                            if not cand.startswith(src_prefix) or os.path.dirname(cand) != src_root_real:
+                                raise ValueError(f"Source shard {sname!r} resolves outside {src_root_real}")
+                            sfd = os.open(cand, rd_flags)
+                            try:
+                                if not _stat.S_ISREG(os.fstat(sfd).st_mode):
+                                    raise ValueError(f"Source shard is not a regular file: {raw_cand}")
+                                src_handles[sname] = os.fdopen(sfd, "rb")
+                            except BaseException:
+                                os.close(sfd)
+                                raise
+                        sfh = src_handles[sname]
+                        sfh.seek(int(m_ent["data_start"]) + int(m_ent["data_offsets"][0]))
+                        rem = nb
+                        while rem > 0:
+                            chunk = sfh.read(min(_UNLOADED_EXPERT_STREAM_CHUNK, rem))
+                            if not chunk:
+                                raise ValueError(f"Unexpected EOF streaming unloaded expert {k!r} from {sname}")
+                            out_fh.write(chunk)
+                            rem -= len(chunk)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+            os.replace(tmp_path, final_path)
+            tmp_files.remove(tmp_path)
+            written_files.append(final_path)
+
+        if use_index:
+            idx_tmp = out_dir / f"model.safetensors.index.json.{nonce}.tmp"
+            idx_fd = os.open(str(idx_tmp), wr_flags, 0o600)
+            tmp_files.append(idx_tmp)
+            idx_obj = {"metadata": {"total_size": total_bytes}, "weight_map": weight_map}
+            with os.fdopen(idx_fd, "wb") as idx_fh:
+                idx_fh.write((json.dumps(idx_obj, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+                idx_fh.flush()
+                os.fsync(idx_fh.fileno())
+            os.replace(idx_tmp, out_dir / "model.safetensors.index.json")
+            tmp_files.remove(idx_tmp)
+            stale_single = out_dir / "model.safetensors"
+            if stale_single.exists():
+                stale_single.unlink()
+        else:
+            stale_idx = out_dir / "model.safetensors.index.json"
+            if stale_idx.exists():
+                stale_idx.unlink()
+
+        model.config.save_pretrained(out_dir)
+        gen_cfg = getattr(model, "generation_config", None)
+        if gen_cfg is not None and hasattr(gen_cfg, "save_pretrained"):
+            gen_cfg.save_pretrained(out_dir)
+    finally:
+        for fh in src_handles.values():
+            try:
+                fh.close()
+            except OSError:
+                pass
+        for tf in tmp_files:
+            try:
+                if tf.exists():
+                    tf.unlink()
+            except OSError:
+                pass
 
 
 @dataclass
@@ -8527,6 +9157,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
+        active_routed_expert_only = kwargs.pop("active_routed_expert_only", None)
+        if active_routed_expert_only is not None:
+            return _load_model_with_unloaded_inactive_experts(
+                cls, pretrained_model_name_or_path, active_routed_expert_only, *model_args, **kwargs
+            )
         want_info = bool(kwargs.pop("output_loading_info", False))
         allow_decay_mismatch = bool(kwargs.pop("allow_deltanet_decay_mismatch", False))
         saved_lex_bufs: dict[str, torch.Tensor] | None = None
@@ -9074,6 +9709,15 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         if force_active and (train_router or not offload_inactive_experts):
             raise ValueError(
                 "force_active=True requires train_router=False and offload_inactive_experts=True"
+            )
+        has_unloaded = any(
+            isinstance(m, FlexOlmoMoEFFN) and getattr(m, "_unloaded_inactive_experts", False)
+            for m in self.modules()
+        )
+        if has_unloaded and (train_router or not offload_inactive_experts or not force_active):
+            raise ValueError(
+                "Inactive experts are unloaded (meta device); freeze_for_expert requires "
+                "train_router=False, offload_inactive_experts=True, and force_active=True."
             )
         for p in self.parameters():
             p.requires_grad = False

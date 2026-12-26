@@ -1208,6 +1208,11 @@ def test_breakthrough_2_and_3_cplm_support_tilt_and_novel_lexical_mem_gates_and_
     for f in tok_dir.iterdir():
         if f.is_file():
             (ckpt_b3 / f.name).write_bytes(f.read_bytes())
+    # Align exported checkpoint config.bos_token_id with tiny_tokenizer_dir()'s <bos> (id=1) per Rank 8 single-BOS guard.
+    _b3_cfg_p = ckpt_b3 / "config.json"
+    _b3_cfg = json.loads(_b3_cfg_p.read_text(encoding="utf-8"))
+    _b3_cfg["bos_token_id"] = 1
+    _b3_cfg_p.write_text(json.dumps(_b3_cfg, indent=2) + "\n", encoding="utf-8")
     gguf_out = tmp_path / "b3.gguf"
     exp_res = export_orrery_to_gguf(ckpt_b3, gguf_out, outtype="f32", write_modelfile=False)
     sidecar = Path(str(gguf_out) + ".cplm.safetensors")
@@ -1327,7 +1332,7 @@ def test_round2_reviewer_and_codeql_fixes(tmp_path: Path, monkeypatch: pytest.Mo
     for f in tok_dir.iterdir():
         if f.is_file():
             (empty_lex_ckpt / f.name).write_bytes(f.read_bytes())
-    with pytest.raises(ValueError, match="both lex_uni_keys and lex_bi_keys are empty"):
+    with pytest.raises(ValueError, match="all lexical tables are empty"):
         export_orrery_to_gguf(empty_lex_ckpt, tmp_path / "empty_lex.gguf", outtype="f32", write_modelfile=False)
 
     # 3. BLOCKING #4: train_lm.main(argv=None) reads sys.argv[1:] for explicit --cplm-dim

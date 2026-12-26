@@ -727,7 +727,74 @@ def _export_identity(model, tokenizer, metadata):
     return json.loads(json.dumps(identity))
 
 
-def export_model(model, tokenizer, directory: Path, metadata: dict):
+_ALLOWED_LEX_RECEIPT_KEYS = (
+    "schema",
+    "io_mode",
+    "chunk_bytes",
+    "lexical_dir_name",
+    "max_tokens",
+    "skip_tokens",
+    "min_count",
+    "top_k",
+    "bos_token_id",
+    "score_encoding",
+    "use_skip_bigram",
+    "total_tokens_read",
+    "total_bytes_read",
+    "uni_contexts",
+    "bi_contexts",
+    "skip_contexts",
+    "stored_entries",
+    "slices",
+    "disjointness",
+    "lexical_table_sha256",
+    "receipt_sha256",
+)
+
+
+def _copy_cplm_lexical_receipt_if_present(
+    pending: Path,
+    *,
+    preferred_sources: tuple[Path, ...] = (),
+) -> None:
+    """Copy a verified, sanitized ``cplm_lexical_receipt.json`` into a release dir (zero-mmap, symlink-safe)."""
+    from orrery.cplm_lexical import (
+        _assert_no_symlink_or_reparse_chain,
+        compute_lexical_receipt_body_sha256,
+        read_json_file_bounded,
+    )
+
+    for src_dir in preferred_sources:
+        src_root = Path(src_dir)
+        _assert_no_symlink_or_reparse_chain(src_root, label="lexical receipt source directory")
+        candidate = src_root / "cplm_lexical_receipt.json"
+        if not os.path.lexists(candidate):
+            continue
+        receipt_obj = read_json_file_bounded(
+            candidate,
+            max_bytes=1_048_576,
+            allowed_root=src_root,
+            label="cplm_lexical_receipt.json",
+        )
+        if not isinstance(receipt_obj, dict) or receipt_obj.get("schema") != "orrery_cplm_lexical_receipt_v1":
+            raise ValueError(f"Invalid CPLM lexical receipt schema in {candidate}")
+        disjoint = receipt_obj.get("disjointness")
+        if not isinstance(disjoint, dict) or disjoint.get("overlap_detected") is not False:
+            raise ValueError(f"CPLM lexical receipt missing overlap_detected=False in {candidate}")
+        tok_read = receipt_obj.get("total_tokens_read")
+        if isinstance(tok_read, bool) or not isinstance(tok_read, int) or tok_read <= 0:
+            raise ValueError(f"CPLM lexical receipt has invalid total_tokens_read={tok_read!r} in {candidate}")
+        rc_sha = receipt_obj.get("receipt_sha256")
+        expected_sha = compute_lexical_receipt_body_sha256(receipt_obj)
+        if not isinstance(rc_sha, str) or rc_sha != expected_sha:
+            raise ValueError(f"CPLM lexical receipt SHA-256 mismatch in {candidate}")
+        sanitized = {k: receipt_obj[k] for k in _ALLOWED_LEX_RECEIPT_KEYS if k in receipt_obj}
+        out_path = pending / "cplm_lexical_receipt.json"
+        out_path.write_text(json.dumps(sanitized, indent=2) + "\n", encoding="utf-8")
+        return
+
+
+def export_model(model, tokenizer, directory: Path, metadata: dict, *, lexical_receipt_sources: tuple[Path, ...] = ()):
     """Publish once, or verify and adopt the same durable export after interruption."""
     identity = _export_identity(model, tokenizer, metadata)
     if directory.exists():
@@ -749,6 +816,8 @@ def export_model(model, tokenizer, directory: Path, metadata: dict):
         raw = unwrap_compiled_model(model)
         raw.save_pretrained(pending, safe_serialization=True)
         tokenizer.save_pretrained(pending)
+        if lexical_receipt_sources:
+            _copy_cplm_lexical_receipt_if_present(pending, preferred_sources=lexical_receipt_sources)
         copy_remote_code(pending)
         scrub_release_files(pending)
         problems = audit_release_json(pending)
@@ -1532,7 +1601,13 @@ def main(argv=None):
     else:
         if promoted_dtypes:
             restore_param_dtypes(raw, promoted_dtypes)
-        export_model(raw, tokenizer, export_root / "last", metadata)
+        export_model(
+            raw,
+            tokenizer,
+            export_root / "last",
+            metadata,
+            lexical_receipt_sources=(args.out, args.model),
+        )
     if sparse_tuning:
         if promoted_dtypes:
             promote_trainable_to_fp32(raw)
@@ -1545,7 +1620,13 @@ def main(argv=None):
     else:
         if promoted_dtypes:
             restore_param_dtypes(raw, promoted_dtypes)
-        export_model(raw, tokenizer, export_root / "best", metadata)
+        export_model(
+            raw,
+            tokenizer,
+            export_root / "best",
+            metadata,
+            lexical_receipt_sources=(args.out, args.model),
+        )
     if clock_reporting:
         clock_result = {"step": step,"current_step": step,"planned_steps": args.steps,
                             "export_root": str(export_root.resolve()),"stopped_by_clock": stopped_by_clock,

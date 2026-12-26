@@ -1339,25 +1339,29 @@ def place_model_on_device(
     engram_mode: str,
 ) -> OrreryForCausalLM:
     """Move model to `device` with ZERO GPU round-trip for CPU Engram AND inactive FlexOlmo experts."""
-    if device.type == "cpu":
-        return model.to(device)
     raw = unwrap_model(model)
     inner = getattr(raw, "model", raw)
     engram = getattr(inner, "engram", None)
     saved_engram_table = None
-    if engram_mode == "cpu" and engram is not None and getattr(engram, "table", None) is not None:
+    if device.type != "cpu" and engram_mode == "cpu" and engram is not None and getattr(engram, "table", None) is not None:
         saved_engram_table = engram.table
         engram.table = None
 
-    # Detach inactive FlexOlmo sibling experts so they stay in CPU RAM (zero GPU VRAM allocation!)
+    # Detach inactive FlexOlmo sibling experts so they stay on CPU RAM (or meta) across all device moves!
     detached_experts: list[tuple[Any, int, Any]] = []
     for mod in raw.modules():
         active_idx = getattr(mod, "_active_branch_expert", None)
+        unloaded = bool(getattr(mod, "_unloaded_inactive_experts", False))
         if active_idx is not None and hasattr(mod, "experts"):
+            if device.type == "cpu" and not unloaded:
+                continue
             for j in range(len(mod.experts)):
                 if j != active_idx:
                     detached_experts.append((mod.experts, j, mod.experts[j]))
                     mod.experts._modules[str(j)] = None
+
+    if device.type == "cpu" and not detached_experts:
+        return model.to(device)
 
     try:
         model.to(device)
@@ -3019,20 +3023,26 @@ def package_hf_release(
     # Unwrap both top-level and per-block torch.compile wrappers so safetensors keys are 100% clean
     raw_model = unwrap_compiled_blocks(model)
     if any(p.device.type == "privateuseone" for p in raw_model.parameters()):
-        # Transformers inspects storage addresses for safetensors, which DirectML tensors hide.
-        # Preserve each Parameter/buffer alias while copying the export to ordinary CPU storage.
-        state = raw_model.state_dict()
-        aliases = {name: id(value) for name, value in raw_model.named_parameters(remove_duplicate=False)}
-        aliases.update({name: id(value) for name, value in raw_model.named_buffers(remove_duplicate=False)})
-        copied: dict[int, torch.Tensor] = {}
-        for name, value in state.items():
-            alias = aliases.get(name, id(value))
-            if alias not in copied:
-                copied[alias] = value.detach().cpu()
-            state[name] = copied[alias]
-        if any(getattr(m, "fused_projections", False) for m in raw_model.modules()):
-            state = unfuse_projection_state_dict(state, raw_model.config)
-        raw_model.save_pretrained(out_dir, safe_serialization=True, state_dict=state)
+        if getattr(raw_model, "_unloaded_inactive_experts_source_dir", None) is not None:
+            # Move live PrivateUse1 parameters/buffers to CPU while keeping unloaded meta experts intact
+            # so save_pretrained streams donor shards instead of bypassing _save_pretrained_with_unloaded_experts.
+            place_model_on_device(raw_model, torch.device("cpu"), "off")
+            raw_model.save_pretrained(out_dir, safe_serialization=True)
+        else:
+            # Transformers inspects storage addresses for safetensors, which DirectML tensors hide.
+            # Preserve each Parameter/buffer alias while copying the export to ordinary CPU storage.
+            state = raw_model.state_dict()
+            aliases = {name: id(value) for name, value in raw_model.named_parameters(remove_duplicate=False)}
+            aliases.update({name: id(value) for name, value in raw_model.named_buffers(remove_duplicate=False)})
+            copied: dict[int, torch.Tensor] = {}
+            for name, value in state.items():
+                alias = aliases.get(name, id(value))
+                if alias not in copied:
+                    copied[alias] = value.detach().cpu()
+                state[name] = copied[alias]
+            if any(getattr(m, "fused_projections", False) for m in raw_model.modules()):
+                state = unfuse_projection_state_dict(state, raw_model.config)
+            raw_model.save_pretrained(out_dir, safe_serialization=True, state_dict=state)
     else:
         raw_model.save_pretrained(out_dir, safe_serialization=True)
     tokenizer.save_pretrained(out_dir)
@@ -4038,6 +4048,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "so newly appended experts never starve behind trained router rows (calibrate router afterwards).",
     )
     parser.add_argument(
+        "--unload-inactive-experts",
+        action="store_true",
+        help="With --resume, --train-expert K, and --train-expert-force-route, skip loading inactive "
+        "routed experts (j != K) into host CPU RAM (meta placeholders, 0 B RAM) and stream-copy them "
+        "directly from disk when saving full release checkpoints.",
+    )
+    parser.add_argument(
         "--tune",
         choices=("full", "sparse-expert-outputs", "routers-only", "cplm-head", "solo-safe-c3"),
         default="full",
@@ -4667,6 +4684,13 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"--rope-theta must be a finite value >= 100, got {args.rope_theta}")
     if getattr(args, "train_expert_force_route", False) and args.train_expert is None:
         problems.append("--train-expert-force-route requires --train-expert")
+    if getattr(args, "unload_inactive_experts", False):
+        if args.train_expert is None:
+            problems.append("--unload-inactive-experts requires --train-expert")
+        if not getattr(args, "train_expert_force_route", False):
+            problems.append("--unload-inactive-experts requires --train-expert-force-route")
+        if args.resume is None:
+            problems.append("--unload-inactive-experts requires --resume")
     if getattr(args, "tune", "full") != "full" and args.train_expert is not None:
         problems.append(f"--tune {args.tune} cannot be combined with --train-expert")
     if getattr(args, "train_layers", None) is not None:
@@ -6045,7 +6069,19 @@ def _main_body(
     lowprec_opts = lowprec_opts_from_args(args)
 
     if args.resume is not None:
-        if args.train_expert is not None and lowprec_opts["sr_bf16_weights"]:
+        if getattr(args, "unload_inactive_experts", False):
+            model = OrreryForCausalLM.from_pretrained(
+                Path(args.resume),
+                dtype=torch.float32,
+                active_routed_expert_only=int(args.train_expert),
+            )
+            print(
+                f"Lazy unloaded-expert resume: skipped loading inactive sibling experts into host RAM "
+                f"(active expert {args.train_expert} + core/norms/router/value_lam/embed in FP32; "
+                f"inactive experts remain meta, 0 B RAM)",
+                flush=True,
+            )
+        elif args.train_expert is not None and lowprec_opts["sr_bf16_weights"]:
             model = _load_moe_branch_preserve_inactive_dtype(Path(args.resume), int(args.train_expert))
             print(
                 f"Selective MoE resume: kept frozen inactive experts in stored dtype on CPU "
@@ -6464,10 +6500,14 @@ def _main_body(
             offload_inactive_experts=True,
             force_active=force_route,
         )
+        if getattr(args, "unload_inactive_experts", False):
+            park_note = "inactive sibling experts unloaded on meta, 0 B RAM"
+        else:
+            park_note = "inactive sibling experts parked on CPU RAM"
         route_note = " | forced 1/top_k route active" if force_route else ""
         print(
             f"FlexOlmo mode active: training ONLY expert {args.train_expert} "
-            f"(inactive sibling experts parked on CPU RAM{route_note})",
+            f"({park_note}{route_note})",
             flush=True,
         )
     elif getattr(args, "train_layers", None) is not None:

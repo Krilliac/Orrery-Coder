@@ -87,6 +87,9 @@ def extract_clean_model_state_dict(
     """Extract canonical unwrapped model state_dict cleanly across eager or compiled models."""
     raw = unwrap_model(model)
     raw_sd = clean_state_dict(raw.state_dict())
+    unloaded_idx = getattr(raw, "_unloaded_inactive_experts_active_idx", None)
+    if unloaded_idx is not None:
+        raw_sd = {k: v for k, v in raw_sd.items() if not v.is_meta}
     if not to_cpu:
         return raw_sd
     return {k: v.detach().cpu() for k, v in raw_sd.items()}
@@ -148,6 +151,29 @@ def load_clean_model_state_dict(
     for ck, tensor in canonical_saved.items():
         tk = canon_to_target.get(ck, ck)
         remapped[tk] = tensor
+
+    unloaded_idx = getattr(target, "_unloaded_inactive_experts_active_idx", None)
+    if unloaded_idx is not None and strict:
+        from orrery.modeling_orrery import _is_inactive_expert_key
+
+        incompat = target.load_state_dict(remapped, strict=False)
+        target_sd = target.state_dict()
+        bad_missing = [
+            mk
+            for mk in incompat.missing_keys
+            if not (
+                _is_inactive_expert_key(_strip_orig_mod_key(mk), int(unloaded_idx))
+                and mk in target_sd
+                and target_sd[mk].is_meta
+            )
+        ]
+        bad_unexpected = list(incompat.unexpected_keys)
+        if bad_missing or bad_unexpected:
+            raise RuntimeError(
+                f"Error(s) in loading state_dict for lazy unloaded-expert model: "
+                f"missing={bad_missing[:8]}, unexpected={bad_unexpected[:8]}"
+            )
+        return incompat
 
     return target.load_state_dict(remapped, strict=strict)
 
@@ -415,6 +441,8 @@ def find_non_finite_tensors(model: torch.nn.Module) -> list[str]:
     for pi_name, pi_buf in _active_router_pi_integral_buffers(model).items():
         items.append((pi_name, pi_buf))
     for name, tensor in items:
+        if tensor.is_meta:
+            continue
         if tensor.is_floating_point() and tensor.numel() > 0:
             dev = tensor.device
             if dev not in by_device:
@@ -517,6 +545,9 @@ def save_training_state(
     }
     if pi_integrals:
         payload["router_pi_integrals"] = pi_integrals
+    unloaded_idx = getattr(unwrap_model(model), "_unloaded_inactive_experts_active_idx", None)
+    if unloaded_idx is not None:
+        payload["unloaded_inactive_experts_active_idx"] = int(unloaded_idx)
 
     tmp_path = ckpt_path.with_name(f"{ckpt_path.name}.{os.getpid()}-{secrets.token_hex(4)}.tmp")
     created = False
@@ -627,6 +658,18 @@ def load_training_state(
     if validate_extra is not None:
         validate_extra(ckpt.get("extra") or {})
 
+    saved_unloaded_idx = ckpt.get("unloaded_inactive_experts_active_idx")
+    cur_unloaded_idx = getattr(unwrap_model(model), "_unloaded_inactive_experts_active_idx", None)
+    if saved_unloaded_idx is not None and saved_unloaded_idx != cur_unloaded_idx:
+        raise ValueError(
+            f"Unloaded inactive expert mismatch when restoring {ckpt_path}: "
+            f"checkpoint={saved_unloaded_idx!r}, current={cur_unloaded_idx!r}"
+        )
+    if cur_unloaded_idx is not None and saved_unloaded_idx is None:
+        raise ValueError(
+            f"Checkpoint {ckpt_path} does not record unloaded_inactive_experts_active_idx, "
+            f"cannot safely resume into lazy unloaded-expert model (active_idx={cur_unloaded_idx})."
+        )
     load_clean_model_state_dict(model, ckpt["model_state_dict"], strict=strict)
     load_router_pi_integrals(model, ckpt.get("router_pi_integrals"))
 

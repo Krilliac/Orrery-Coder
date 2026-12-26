@@ -15,6 +15,7 @@ import os
 import re
 import stat
 import struct
+import sys
 import zlib
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -39,8 +40,22 @@ _LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 LEX_FORMAT_CSR_V1 = "csr_v1"
 LEX_FORMAT_DENSE_V1 = "dense_v1"
+LEX_FORMAT_RANS_V1 = "rans_v1"
 SCORE_ENCODING_RAW = "raw_counts_v1"
 SCORE_ENCODING_MKN_U16 = "mkn_u16_v1"
+LEX_RANS_BLOB_KEY = "cplm_head.lex_rans_v1_blob"
+OCSR14_MAGIC = b"OCSR14\x00\x01"
+OCSR14_HEADER = struct.Struct("<8sI8I32s32s")
+OCSR14_MODE_ANS = 5
+OCSR14_LIMIT = 16 << 20
+OCSR14_LANES = 64
+OCSR14_SCALE = 4096
+OCSR14_GROUPS = ("bi", "skip", "uni")
+OCSR14_DEFAULT_VOCAB_SIZE = 32768
+OCSR14_DEFAULT_SEP_ID = 15
+OCSR14_DEFAULT_TOKEN_SHA256 = bytes.fromhex(
+    "4fd99c5408976bba5de83b7ad31ea21c2fecdf97e0e82b9916ebf497899166ba"
+)
 # Exact log2 fixed-point U16 codebooks: score = 2^((k - 1) / rate - offset), code 0 reserved.
 MKN_U16_LOG_GRID: dict[str, tuple[int, int]] = {
     "bi": (18, 2048),
@@ -845,6 +860,45 @@ def _intervals_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bo
     return a_start < b_end and b_start < a_end
 
 
+def _compute_lexical_table_sha256_impl(
+    tensors: Mapping[str, torch.Tensor],
+    *,
+    groups: Sequence[str],
+) -> str:
+    h = hashlib.sha256()
+    for grp in groups:
+        for suffix in ("keys", "ids", "cnts"):
+            key = f"cplm_head.lex_{grp}_{suffix}"
+            if key not in tensors:
+                raise ValueError(f"Missing lexical tensor {key!r} for SHA-256 digest")
+            t = tensors[key].detach().cpu().contiguous()
+            st_dt = _TORCH_TO_ST_DTYPE.get(t.dtype)
+            if st_dt is None:
+                raise ValueError(f"Unsupported lexical tensor dtype for {key!r}: {t.dtype}")
+            meta = json.dumps([key, st_dt, [int(d) for d in t.shape]], separators=(",", ":")).encode("utf-8")
+            h.update(struct.pack("<I", len(meta)))
+            h.update(meta)
+            np_dt = _ST_DTYPE_TO_NUMPY[st_dt]
+            arr = t.numpy().astype(np_dt, copy=False)
+            h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def compute_lexical_table_sha256(tensors: Mapping[str, torch.Tensor]) -> str:
+    """Compute a deterministic SHA-256 content digest over dense CPLM lexical buffers."""
+    has_skip = any(k in tensors for k in _LEX_SKIP_BUFFER_KEYS)
+    if has_skip and not all(k in tensors for k in _LEX_SKIP_BUFFER_KEYS):
+        raise ValueError("Partial skip lexical buffers cannot be hashed deterministically")
+    groups = ("uni", "bi", "skip") if has_skip else ("uni", "bi")
+    return _compute_lexical_table_sha256_impl(tensors, groups=groups)
+
+
+def compute_lexical_receipt_body_sha256(receipt: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 digest of a ``cplm_lexical_receipt.json`` payload (excluding ``receipt_sha256``)."""
+    body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def _write_receipt_atomic(path: Path, payload: dict[str, Any]) -> None:
     from orrery.checkpointing import _write_json_atomic
 
@@ -1127,6 +1181,25 @@ def build_cplm_lexical_memory_from_dir(
     }
     digest_payload = json.dumps(receipt, sort_keys=True).encode("utf-8")
     receipt["receipt_sha256"] = hashlib.sha256(digest_payload).hexdigest()
+    if hasattr(head, "lex_uni_keys") and hasattr(head, "lex_bi_keys"):
+        lex_snap: dict[str, torch.Tensor] = {
+            "cplm_head.lex_uni_keys": head.lex_uni_keys,
+            "cplm_head.lex_uni_ids": head.lex_uni_ids,
+            "cplm_head.lex_uni_cnts": head.lex_uni_cnts,
+            "cplm_head.lex_bi_keys": head.lex_bi_keys,
+            "cplm_head.lex_bi_ids": head.lex_bi_ids,
+            "cplm_head.lex_bi_cnts": head.lex_bi_cnts,
+        }
+        if eff_skip and hasattr(head, "lex_skip_keys"):
+            lex_snap.update(
+                {
+                    "cplm_head.lex_skip_keys": head.lex_skip_keys,
+                    "cplm_head.lex_skip_ids": head.lex_skip_ids,
+                    "cplm_head.lex_skip_cnts": head.lex_skip_cnts,
+                }
+            )
+        receipt["lexical_table_sha256"] = compute_lexical_table_sha256(lex_snap)
+        receipt["receipt_sha256"] = compute_lexical_receipt_body_sha256(receipt)
     if receipt_path is not None:
         _write_receipt_atomic(Path(receipt_path), receipt)
     return receipt
@@ -2098,21 +2171,27 @@ def load_cplm_lexical_sidecar(
     expected_top_k: int | None = None,
     max_sidecar_bytes: int = _MAX_SIDECAR_BYTES,
     max_dense_bytes: int = _MAX_DENSE_BYTES,
+    allowed_root: str | Path | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str], dict[str, Any]]:
     """Load and validate a `.cplm.safetensors` sidecar without `mmap` (`open(..., 'rb')` + `safetensors.torch.load`).
 
-    Enforces `O_NOFOLLOW` (plus symlink refusal), bounded `max_sidecar_bytes`, header-first validation,
-    and bounded `max_dense_bytes`. Supports both `csr_v1` and backward-compatible `dense_v1`/legacy dense.
+    Enforces `O_NOFOLLOW` (plus symlink/reparse refusal), optional ``allowed_root`` containment,
+    bounded `max_sidecar_bytes`, header-first validation, and bounded `max_dense_bytes`.
+    Supports `rans_v1`, `csr_v1`, and backward-compatible `dense_v1`/legacy dense.
     Returns ``(tensors_with_dense_lex, metadata, lex_info)``.
     """
     from safetensors.torch import load as _st_load_bytes
 
     sidecar_path = Path(path)
-    if sidecar_path.is_symlink():
-        raise ValueError(f"Refusing symlinked CPLM sidecar: {sidecar_path}")
+    _assert_no_symlink_or_reparse_chain(sidecar_path, label="CPLM sidecar")
+    real_sidecar = os.path.normcase(os.path.realpath(str(sidecar_path)))
+    if allowed_root is not None:
+        root_base = os.path.normcase(os.path.realpath(str(allowed_root)))
+        if not real_sidecar.startswith(_root_prefix(root_base)):
+            raise ValueError(f"CPLM sidecar resolves outside allowed root {root_base}: {sidecar_path}")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(sidecar_path), flags)
+        fd = os.open(real_sidecar, flags)
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"CPLM sidecar does not exist: {sidecar_path}") from exc
     except OSError as exc:
@@ -2166,24 +2245,35 @@ def load_cplm_lexical_sidecar(
         raise ValueError(f"Failed to parse safetensors payload in {sidecar_path}: {exc}") from exc
 
     use_morph_meta = metadata.get("orrery_cplm_use_subword_morphology")
+    lex_fmt = metadata.get("orrery_cplm_lex_format")
     morph_present = sorted(k for k in tensors if k.startswith("cplm_head.morph_"))
     if use_morph_meta == "1":
-        for req_k in (*_MORPH_BUFFER_KEYS, *_MORPH_GATE_KEYS):
+        if lex_fmt == LEX_FORMAT_RANS_V1:
+            for packed_k in _MORPH_BUFFER_KEYS:
+                if packed_k in tensors:
+                    raise ValueError(
+                        f"CPLM rans_v1 sidecar must pack {packed_k!r} inside {LEX_RANS_BLOB_KEY!r}, not as a raw tensor"
+                    )
+            req_morph_keys = _MORPH_GATE_KEYS
+        else:
+            req_morph_keys = (*_MORPH_BUFFER_KEYS, *_MORPH_GATE_KEYS)
+        for req_k in req_morph_keys:
             if req_k not in tensors:
                 raise ValueError(f"CPLM sidecar declares orrery_cplm_use_subword_morphology=1 but missing {req_k!r}")
-        extra_morph = [k for k in morph_present if k not in (*_MORPH_BUFFER_KEYS, *_MORPH_GATE_KEYS)]
+        extra_morph = [k for k in morph_present if k not in req_morph_keys]
         if extra_morph:
             raise ValueError(f"CPLM sidecar contains unexpected morphology tensors: {extra_morph}")
         bos_meta = metadata.get("orrery_bos_token_id")
         sep_id = int(bos_meta) if (bos_meta is not None and bos_meta.isdigit()) else None
-        validate_subword_morphology_csr(
-            tensors["cplm_head.morph_stem_of_tok"],
-            tensors["cplm_head.morph_indptr"],
-            tensors["cplm_head.morph_members"],
-            vocab_size=expected_vocab_size,
-            sep_token_id=sep_id,
-            require_nonempty=True,
-        )
+        if lex_fmt != LEX_FORMAT_RANS_V1:
+            validate_subword_morphology_csr(
+                tensors["cplm_head.morph_stem_of_tok"],
+                tensors["cplm_head.morph_indptr"],
+                tensors["cplm_head.morph_members"],
+                vocab_size=expected_vocab_size,
+                sep_token_id=sep_id,
+                require_nonempty=True,
+            )
         mw = tensors["cplm_head.morph_gate_proj.weight"]
         mb = tensors["cplm_head.morph_gate_proj.bias"]
         if tuple(mw.shape) != (1, 14) or not mw.is_floating_point() or not bool(torch.isfinite(mw.float()).all()):
@@ -2197,12 +2287,29 @@ def load_cplm_lexical_sidecar(
 
     use_lex = metadata.get("orrery_cplm_use_novel_lexical_mem", "0")
     has_lex_tensors = any(k.startswith("cplm_head.lex_") for k in tensors)
+    if (use_morph_meta == "1" or lex_fmt == LEX_FORMAT_RANS_V1) and (use_lex != "1" or not has_lex_tensors):
+        if lex_fmt == LEX_FORMAT_RANS_V1:
+            raise ValueError(
+                f"CPLM rans_v1 sidecar requires orrery_cplm_use_novel_lexical_mem=1 and {LEX_RANS_BLOB_KEY!r}: {sidecar_path}"
+            )
+        if use_morph_meta == "1" and lex_fmt == LEX_FORMAT_RANS_V1:
+            raise ValueError(f"CPLM morphology sidecar missing lexical blob: {sidecar_path}")
     if use_lex != "1" and not has_lex_tensors:
         return dict(tensors), metadata, {"format": "none"}
     if use_lex == "1" and not has_lex_tensors:
         raise ValueError(f"CPLM sidecar declares orrery_cplm_use_novel_lexical_mem=1 but has no lex_* tensors: {sidecar_path}")
 
-    lex_fmt = metadata.get("orrery_cplm_lex_format")
+    if lex_fmt == LEX_FORMAT_RANS_V1:
+        unpacked_rans, lex_info = decode_lexical_tables_rans(
+            tensors,
+            metadata,
+            expected_vocab_size=expected_vocab_size,
+            expected_top_k=expected_top_k,
+            max_dense_bytes=max_dense_bytes,
+        )
+        merged = {k: v for k, v in tensors.items() if not k.startswith("cplm_head.lex_")}
+        merged.update(unpacked_rans)
+        return merged, metadata, lex_info
     if lex_fmt == LEX_FORMAT_CSR_V1:
         dense_lex, lex_info = decode_lexical_tables_csr(
             tensors,
@@ -2405,3 +2512,762 @@ def unpack_lexical_csr_delta_zlib(
     # Full fail-closed CSR invariant check before returning.
     decode_lexical_tables_csr(csr_tensors, meta, max_dense_bytes=max_dense_bytes)
     return csr_tensors, dict(meta)
+
+
+# ---------------------------------------------------------------------------
+# Wave-14 Lane 01 lossless OCSR14\x00\x01 (mode=5 C2 rANS, "rans_v1") codec
+# ---------------------------------------------------------------------------
+
+
+def _ocsr14_require(ok: bool, msg: str) -> None:
+    if not ok:
+        raise ValueError(msg)
+
+
+def _ocsr14_spec_size(spec: Mapping[str, tuple[str, int]]) -> int:
+    return sum(np.dtype(dt).itemsize * int(n) for dt, n in spec.values())
+
+
+def ocsr14_layout(
+    dims: Sequence[int],
+    *,
+    vocab_size: int = OCSR14_DEFAULT_VOCAB_SIZE,
+    top_k: int = 32,
+) -> dict[str, tuple[str, int]]:
+    """Return canonical ``OCSR14`` tensor layout (exact Wave-13/14 Safetensors data section order)."""
+    _ocsr14_require(len(dims) == 8, f"OCSR14 requires 8 dimensions, got {len(dims)}")
+    v = int(vocab_size)
+    k_max = int(top_k)
+    _ocsr14_require(1 <= v <= 32768, f"OCSR14 requires vocab_size in [1, 32768], got {v}")
+    _ocsr14_require(1 <= k_max <= 32, f"OCSR14 requires top_k in [1, 32], got {k_max}")
+    out: dict[str, tuple[str, int]] = {}
+    for j, g in enumerate(OCSR14_GROUPS):
+        r, n = int(dims[2 * j]), int(dims[2 * j + 1])
+        max_r = v if j == 2 else 800000
+        _ocsr14_require(1 <= r <= max_r and r <= n <= min(k_max * r, 1600000), f"OCSR14 invalid {g} shape ({r}, {n})")
+        out[f"lex.{g}.indptr"] = ("<u4", r + 1)
+        if j != 2:
+            out[f"lex.{g}.prev_offsets"] = ("<u4", v + 1)
+    for j, g in enumerate(OCSR14_GROUPS):
+        r, n = int(dims[2 * j]), int(dims[2 * j + 1])
+        p = f"lex.{g}."
+        if j != 2:
+            out[p + "cur_keys"] = ("<u2", r)
+        out[p + "ids"] = ("<u2", n)
+        if j == 2:
+            out[p + "keys"] = ("<u2", r)
+        out[p + "log2_weights"] = ("<u2", n)
+    s, m = int(dims[6]), int(dims[7])
+    _ocsr14_require(0 < s <= m < v, f"OCSR14 invalid stem LUT shape ({s}, {m}) for vocab_size={v}")
+    out.update(
+        {
+            "stem.indptr": ("<u2", s + 1),
+            "stem.members_of_stem": ("<u2", m),
+            "stem.stem_of_tok": ("<i2", v),
+        }
+    )
+    _ocsr14_require(_ocsr14_spec_size(out) <= OCSR14_LIMIT, "OCSR14 aggregate payload exceeds 16 MiB cap")
+    return out
+
+
+def ocsr14_dimensions(arrays: Mapping[str, np.ndarray]) -> tuple[int, ...]:
+    return (
+        *[int(x) for g in OCSR14_GROUPS for x in (arrays[f"lex.{g}.indptr"].size - 1, arrays[f"lex.{g}.ids"].size)],
+        int(arrays["stem.indptr"].size - 1),
+        int(arrays["stem.members_of_stem"].size),
+    )
+
+
+def ocsr14_raw_bytes(
+    arrays: Mapping[str, np.ndarray],
+    *,
+    vocab_size: int = OCSR14_DEFAULT_VOCAB_SIZE,
+) -> bytes:
+    spec = ocsr14_layout(ocsr14_dimensions(arrays), vocab_size=vocab_size)
+    return b"".join(memoryview(np.ascontiguousarray(arrays[k])).cast("B") for k in spec)
+
+
+def _ocsr14_views(buf: bytes | bytearray | memoryview | np.ndarray, spec: Mapping[str, tuple[str, int]]) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    offset = 0
+    for key, (dt, n) in spec.items():
+        out[key] = np.frombuffer(buf, dt, n, offset)
+        offset += out[key].nbytes
+    _ocsr14_require(offset == len(buf), "OCSR14 payload length mismatch")
+    return out
+
+
+def ocsr14_validate_arrays(
+    arrays: Mapping[str, np.ndarray],
+    *,
+    vocab_size: int = OCSR14_DEFAULT_VOCAB_SIZE,
+    sep_token_id: int = OCSR14_DEFAULT_SEP_ID,
+) -> None:
+    """Fail-closed validation of all ``OCSR14`` CSR and inverse stem LUT invariants."""
+    v = int(vocab_size)
+    sep = int(sep_token_id)
+    _ocsr14_require(0 <= sep < v, f"OCSR14 sep_token_id={sep} out of [0, {v - 1}]")
+    for g in OCSR14_GROUPS:
+        p = f"lex.{g}."
+        ptr = arrays[p + "indptr"]
+        ids = arrays[p + "ids"]
+        w = arrays[p + "log2_weights"]
+        lengths = np.diff(ptr)
+        _ocsr14_require(
+            int(ptr[0]) == 0 and int(ptr[-1]) == int(len(ids)) and int(lengths.min()) >= 1 and int(lengths.max()) <= 32,
+            f"OCSR14 {g} row bounds violation",
+        )
+        _ocsr14_require(
+            int(ids.max()) < v and not bool(np.any(ids == sep)) and int(w.min()) > 0,
+            f"OCSR14 {g} invalid candidate ID or zero log2 weight",
+        )
+        k = arrays[p + ("keys" if g == "uni" else "cur_keys")]
+        bad = k[1:] <= k[:-1]
+        if g != "uni":
+            prev = arrays[p + "prev_offsets"]
+            _ocsr14_require(
+                int(prev[0]) == 0 and int(prev[-1]) == int(len(k)) and bool(np.all(prev[1:] >= prev[:-1])),
+                f"OCSR14 {g} prev_offsets monotonicity violation",
+            )
+            _ocsr14_require(not bool(np.any(k == sep)), f"OCSR14 {g} cur_keys contains separator token")
+            bounds = prev[(prev > 0) & (prev < len(k))]
+            bad[bounds - 1] = False
+        _ocsr14_require(int(k.max()) < v and not bool(bad.any()), f"OCSR14 {g} key ordering violation")
+    ptr = arrays["stem.indptr"]
+    mem = arrays["stem.members_of_stem"]
+    stem = arrays["stem.stem_of_tok"]
+    _ocsr14_require(
+        int(ptr[0]) == 0 and int(ptr[-1]) == int(len(mem)) and bool(np.all(ptr[1:] > ptr[:-1])),
+        "OCSR14 stem indptr violation",
+    )
+    _ocsr14_require(
+        int(stem.min()) >= -1 and int(stem.max()) < len(ptr) - 1 and int(stem[sep]) == -1,
+        "OCSR14 stem_of_tok range or separator violation",
+    )
+    _ocsr14_require(bool(np.array_equal(np.sort(mem), np.flatnonzero(stem >= 0))), "OCSR14 stem partition mismatch")
+    _ocsr14_require(
+        bool(np.array_equal(stem[mem], np.repeat(np.arange(len(ptr) - 1), np.diff(ptr)))),
+        "OCSR14 stem inverse LUT mismatch",
+    )
+    bad_m = mem[1:] <= mem[:-1]
+    bad_m[ptr[1:-1] - 1] = False
+    _ocsr14_require(not bool(bad_m.any()), "OCSR14 stem member ordering violation")
+
+
+def _ocsr14_parts(arrays: Mapping[str, np.ndarray], g: str) -> tuple[np.ndarray | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    p = f"lex.{g}."
+    ptr, ids, w = arrays[p + "indptr"], arrays[p + "ids"], arrays[p + "log2_weights"]
+    keys = arrays[p + ("keys" if g == "uni" else "cur_keys")]
+    kd = np.diff(keys, prepend=np.uint16(0))
+    counts: np.ndarray | None = None
+    if g != "uni":
+        prev = arrays[p + "prev_offsets"]
+        counts = np.diff(prev).astype("<u2")
+        at = prev[:-1][counts != 0]
+        kd[at] = keys[at]
+    return counts, kd, np.diff(ptr).astype("u1"), ids, w
+
+
+def _ocsr14_prefix_u32(q: np.ndarray) -> np.ndarray:
+    ptr = np.empty(len(q) + 1, dtype="<u4")
+    ptr[0] = 0
+    np.cumsum(q, dtype="<u4", out=ptr[1:])
+    return ptr
+
+
+def _ocsr14_segmented_u16(q: np.ndarray, starts: np.ndarray | None) -> np.ndarray:
+    y = np.cumsum(q, dtype="<u2")
+    if starts is not None and len(starts) > 1:
+        base = y[starts[1:] - 1]
+        z = np.zeros_like(y)
+        z[starts[1:]] = np.diff(base, prepend=np.uint16(0))
+        np.cumsum(z, dtype="<u2", out=z)
+        y -= z
+    return y
+
+
+def _ocsr14_ans_encode_frame(x: np.ndarray, how: str = "direct") -> bytes:
+    """Vectorized 64-lane rANS frame encoder (100% bit-exact with Wave-14 lane01 ``ans_frame``)."""
+    n = int(len(x))
+    lut = np.arange(256, dtype="<u2")
+    if how == "mapped":
+        histogram = np.bincount(x, minlength=65536)
+        lut[:255] = np.argsort(-histogram, kind="stable")[:255]
+        remap = np.full(65536, 255, dtype="u1")
+        remap[lut[:255]] = np.arange(255, dtype="u1")
+        sym = remap[x]
+    elif how == "high":
+        sym = (x >> 8).astype("u1")
+    else:
+        sym = np.minimum(x, 255).astype("u1")
+    extra = x.astype("u1").tobytes() if how == "high" else x[sym == 255].astype("<u2").tobytes()
+    pad_len = -n % OCSR14_LANES
+    padded = np.pad(sym, (0, pad_len)) if pad_len else sym
+    counts = np.bincount(padded, minlength=256)
+    if n == 0:
+        counts[0] = 1
+    total_cnt = int(counts.sum())
+    numer = counts * (OCSR14_SCALE - int(np.count_nonzero(counts)))
+    freq_i64 = (counts != 0).astype(np.int64) + numer // total_cnt
+    rem = int(OCSR14_SCALE - int(freq_i64.sum()))
+    if rem > 0:
+        order = np.argsort(-(numer % total_cnt), kind="stable")
+        freq_i64[order[:rem]] += 1
+    starts_u64 = (np.cumsum(freq_i64) - freq_i64).astype(np.uint64)
+    freq_u64 = freq_i64.astype(np.uint64)
+    thresh_u64 = freq_u64 << np.uint64(20)
+
+    sym_2d = padded.reshape(-1, OCSR14_LANES)
+    states = np.full(OCSR14_LANES, 65536, dtype=np.uint64)
+    word_blocks: list[np.ndarray] = []
+    # Reverse over 64-lane blocks; lanes within each block are independent.
+    # Collecting emitted words in ascending lane order and reversing block list matches
+    # the reversed scalar loop (b=m-1..0, j=63..0 -> reversed -> b=0..m-1, j=0..63).
+    for b in range(sym_2d.shape[0] - 1, -1, -1):
+        s_row = sym_2d[b]
+        f_row = freq_u64[s_row]
+        c_row = starts_u64[s_row]
+        emit = states >= thresh_u64[s_row]
+        if bool(emit.any()):
+            word_blocks.append((states[emit] & np.uint64(0xFFFF)).astype("<u2"))
+            states = np.where(emit, states >> np.uint64(16), states)
+        q_row = states // f_row
+        r_row = states - q_row * f_row
+        states = (q_row << np.uint64(12)) + r_row + c_row
+
+    if word_blocks:
+        word_blocks.reverse()
+        put_bytes = np.concatenate(word_blocks).astype("<u2", copy=False).tobytes()
+    else:
+        put_bytes = b""
+    freq_list = [int(v) for v in freq_i64.tolist()]
+    states_list = [int(v) for v in states.tolist()]
+    return (
+        struct.pack("<II256H", len(put_bytes), len(extra), *freq_list)
+        + lut.tobytes()
+        + struct.pack("<64I", *states_list)
+        + put_bytes
+        + extra
+    )
+
+
+def _ocsr14_ans_decode_frame(body: memoryview, pos: int, n: int, how: str) -> tuple[np.ndarray, int]:
+    """Vectorized 64-lane rANS frame decoder (100% bit-exact with Wave-14 lane01 ``ans_read``)."""
+    _ocsr14_require(pos + 1288 <= len(body), "OCSR14 ANS frame header truncated")
+    count, extra, *freq = struct.unpack_from("<II256H", body, pos)
+    lut = np.frombuffer(body, "<u2", 256, pos + 520)
+    states = np.frombuffer(body, "<u4", OCSR14_LANES, pos + 1032).astype(np.uint64, copy=True)
+    pos += 1288
+    rounded = n + (-n % OCSR14_LANES)
+    _ocsr14_require(
+        sum(freq) == OCSR14_SCALE
+        and int(states.min()) >= 65536
+        and (count % 2 == 0)
+        and count <= 2 * rounded
+        and extra <= n * 2
+        and pos + count + extra <= len(body),
+        "OCSR14 ANS frame bounds violation",
+    )
+    n_words = count // 2
+    words_u64 = np.frombuffer(body, "<u2", n_words, pos).astype(np.uint64)
+    pos += count
+
+    freq_i64 = np.asarray(freq, dtype=np.int64)
+    freq_arr = freq_i64.astype(np.uint64)
+    starts_arr = np.cumsum(freq_arr) - freq_arr
+    nz = freq_i64 != 0
+    rep = freq_i64[nz]
+    sym_table = np.repeat(np.arange(256, dtype=np.uint8)[nz], rep)
+    freq_table = np.repeat(freq_arr[nz], rep)
+    rank_table = np.arange(OCSR14_SCALE, dtype=np.uint64) - np.repeat(starts_arr[nz], rep)
+
+    n_blocks = rounded // OCSR14_LANES
+    out_sym_2d = np.empty((n_blocks, OCSR14_LANES), dtype=np.uint8)
+    at = 0
+    words_list = words_u64
+    for b in range(n_blocks):
+        slots = states & 4095
+        out_sym_2d[b] = sym_table[slots]
+        v = freq_table[slots] * (states >> 12) + rank_table[slots]
+        need = v < 65536
+        if need.any():
+            idx = need.nonzero()[0]
+            k = idx.size
+            if at + k > n_words:
+                raise ValueError("OCSR14 ANS renormalization underflow")
+            v[idx] = (v[idx] << 16) | words_list[at : at + k]
+            at += k
+        states = v
+
+    y = out_sym_2d.reshape(-1)
+    _ocsr14_require(
+        at == n_words
+        and bool(np.all(states == np.uint64(65536)))
+        and not bool(np.any(y[n:])),
+        "OCSR14 ANS frame final state/padding check failed",
+    )
+    sym = y[:n]
+    if how == "high":
+        _ocsr14_require(extra == n, "OCSR14 ANS low-byte plane length mismatch")
+        out = (sym.astype("<u2") << np.uint16(8)) | np.frombuffer(body, "u1", n, pos)
+    else:
+        esc = sym == 255
+        _ocsr14_require(extra == 2 * int(np.count_nonzero(esc)), "OCSR14 ANS escape count mismatch")
+        out = lut[sym].copy() if how == "mapped" else sym.astype("<u2")
+        if extra:
+            out[esc] = np.frombuffer(body, "<u2", extra // 2, pos)
+    return out, pos + extra
+
+
+def encode_ocsr14_rans(
+    arrays: Mapping[str, np.ndarray],
+    *,
+    vocab_size: int = OCSR14_DEFAULT_VOCAB_SIZE,
+    sep_token_id: int = OCSR14_DEFAULT_SEP_ID,
+    tokenizer_sha256: bytes = OCSR14_DEFAULT_TOKEN_SHA256,
+) -> bytes:
+    """Encode canonical ``OCSR14`` arrays into a 108-byte-header ``mode=5`` ``C2 rANS`` blob."""
+    _ocsr14_require(sys.byteorder == "little", "OCSR14 requires little-endian host byte order")
+    _ocsr14_require(isinstance(tokenizer_sha256, (bytes, bytearray)) and len(tokenizer_sha256) == 32, "OCSR14 tokenizer_sha256 must be 32 bytes")
+    v = int(vocab_size)
+    dims = ocsr14_dimensions(arrays)
+    spec = ocsr14_layout(dims, vocab_size=v)
+    _ocsr14_require(
+        set(spec) == set(arrays)
+        and all(
+            arrays[k].dtype == dt and arrays[k].shape == (n,) and arrays[k].flags.c_contiguous
+            for k, (dt, n) in spec.items()
+        ),
+        "OCSR14 tensor schema mismatch",
+    )
+    ocsr14_validate_arrays(arrays, vocab_size=v, sep_token_id=sep_token_id)
+
+    keys = arrays["lex.bi.cur_keys"]
+    prev = arrays["lex.bi.prev_offsets"]
+    bigrams = np.repeat(np.arange(v, dtype="<u4"), np.diff(prev)) * np.uint32(v) + keys
+    fields: list[bytes] = []
+    for g in OCSR14_GROUPS:
+        p = f"lex.{g}."
+        cnt, kd, r, ids, w = _ocsr14_parts(arrays, g)
+        if cnt is not None:
+            fields.append(_ocsr14_ans_encode_frame(cnt))
+        fields.append(_ocsr14_ans_encode_frame(kd, "high" if cnt is not None else "direct"))
+        fields.append(_ocsr14_ans_encode_frame(r, "row"))
+        cur = np.repeat(arrays[p + ("keys" if g == "uni" else "cur_keys")], r).astype("<u4")
+        targets = cur * np.uint32(v) + ids
+        ix = np.minimum(np.searchsorted(bigrams, targets), len(bigrams) - 1)
+        rank = np.where(bigrams[ix] == targets, ix - prev[cur], ids + v).astype("<u2")
+        fields.append(_ocsr14_ans_encode_frame(rank, "mapped" if g == "uni" else "direct"))
+        if g == "uni":
+            fields.append(_ocsr14_ans_encode_frame(-np.diff(w, prepend=np.uint16(0)), "high"))
+        else:
+            end = arrays[p + "indptr"][1:] - 1
+            last = w[end]
+            fields.append(_ocsr14_ans_encode_frame(last, "mapped"))
+            fields.append(_ocsr14_ans_encode_frame(np.delete(w - np.repeat(last, r), end), "mapped"))
+    lut_tail = b"".join(memoryview(arrays[k]).cast("B") for k in spec if k.startswith("stem."))
+    payload_raw = ocsr14_raw_bytes(arrays, vocab_size=v)
+    hdr = OCSR14_HEADER.pack(OCSR14_MAGIC, OCSR14_MODE_ANS, *dims, bytes(tokenizer_sha256), hashlib.sha256(payload_raw).digest())
+    blob = hdr + b"".join(fields) + lut_tail
+    _ocsr14_require(len(blob) <= OCSR14_LIMIT, f"OCSR14 encoded blob exceeds 16 MiB cap ({len(blob)})")
+    return blob
+
+
+def decode_ocsr14_rans(
+    blob: bytes | bytearray | memoryview,
+    *,
+    expected_sha256: bytes | None = None,
+    expected_payload_sha256: bytes | None = None,
+    expected_tokenizer_sha256: bytes | None = None,
+    vocab_size: int = OCSR14_DEFAULT_VOCAB_SIZE,
+    sep_token_id: int = OCSR14_DEFAULT_SEP_ID,
+    max_bytes: int = OCSR14_LIMIT,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Fail-closed decoder for ``OCSR14\\x00\\x01`` ``mode=5`` ``C2 rANS`` blobs."""
+    _ocsr14_require(sys.byteorder == "little", "OCSR14 requires little-endian host byte order")
+    _ocsr14_require(isinstance(blob, (bytes, bytearray, memoryview)), "OCSR14 input must be bytes-like")
+    view = memoryview(blob)
+    cap = min(int(max_bytes), OCSR14_LIMIT)
+    _ocsr14_require(OCSR14_HEADER.size <= len(view) <= cap, "OCSR14 wire size out of bounds")
+    blob_digest = hashlib.sha256(view).digest()
+    if expected_sha256 is not None:
+        _ocsr14_require(blob_digest == expected_sha256, "OCSR14 artifact SHA-256 mismatch")
+
+    magic, flags, *dims, tok_sha, payload_digest = OCSR14_HEADER.unpack_from(view)
+    _ocsr14_require(magic == OCSR14_MAGIC, "OCSR14 invalid magic/version")
+    _ocsr14_require(flags == OCSR14_MODE_ANS, f"OCSR14 expected mode=5 flags=5, got {flags}")
+    if expected_tokenizer_sha256 is not None:
+        _ocsr14_require(tok_sha == expected_tokenizer_sha256, "OCSR14 tokenizer SHA-256 mismatch")
+    if expected_payload_sha256 is not None:
+        _ocsr14_require(payload_digest == expected_payload_sha256, "OCSR14 expected payload SHA-256 mismatch")
+
+    v = int(vocab_size)
+    spec = ocsr14_layout(dims, vocab_size=v)
+    body = view[OCSR14_HEADER.size :]
+    pos = 0
+    out: dict[str, np.ndarray] = {}
+    for j, g in enumerate(OCSR14_GROUPS):
+        p = f"lex.{g}."
+        r, n = int(dims[2 * j]), int(dims[2 * j + 1])
+        start: np.ndarray | None = None
+        if g != "uni":
+            cnt, pos = _ocsr14_ans_decode_frame(body, pos, v, "direct")
+            prev = out[p + "prev_offsets"] = _ocsr14_prefix_u32(cnt)
+            _ocsr14_require(int(prev[-1]) == r, f"OCSR14 {g} bucket count sum mismatch")
+            start = prev[:-1][cnt != 0]
+        kd, pos = _ocsr14_ans_decode_frame(body, pos, r, "high" if g != "uni" else "direct")
+        k = out[p + ("keys" if g == "uni" else "cur_keys")] = _ocsr14_segmented_u16(kd, start)
+        lengths, pos = _ocsr14_ans_decode_frame(body, pos, r, "row")
+        ptr = out[p + "indptr"] = _ocsr14_prefix_u32(lengths)
+        _ocsr14_require(
+            int(ptr[-1]) == n and int(lengths.min()) >= 1 and int(lengths.max()) <= 32,
+            f"OCSR14 {g} decoded row lengths out of bounds",
+        )
+        ids, pos = _ocsr14_ans_decode_frame(body, pos, n, "mapped" if g == "uni" else "direct")
+        bp = out["lex.bi.prev_offsets"]
+        _ocsr14_require(int(k.max()) < v, f"OCSR14 {g} key out of range")
+        cur = np.repeat(k, lengths)
+        hit = ids < v
+        if bool(hit.any()):
+            bp_lens = np.diff(bp)
+            _ocsr14_require(bool(np.all(ids[hit] < bp_lens[cur[hit]])), f"OCSR14 {g} dictionary rank out of bounds")
+            ids[hit] = out["lex.bi.cur_keys"][bp[cur[hit]] + ids[hit]]
+        ids[~hit] -= np.uint16(v)
+        if g == "uni":
+            w_diff, pos = _ocsr14_ans_decode_frame(body, pos, n, "high")
+            w = -np.cumsum(w_diff, dtype="<u2")
+        else:
+            last, pos = _ocsr14_ans_decode_frame(body, pos, r, "mapped")
+            w = np.repeat(last, lengths)
+            mask = np.ones(n, dtype=bool)
+            mask[ptr[1:] - 1] = False
+            if n > r:
+                res, pos = _ocsr14_ans_decode_frame(body, pos, n - r, "mapped")
+                w[mask] += res
+            else:
+                res, pos = _ocsr14_ans_decode_frame(body, pos, 0, "mapped")
+                _ocsr14_require(res.size == 0, "OCSR14 unexpected non-empty residual frame")
+        out[p + "ids"] = ids
+        out[p + "log2_weights"] = w
+
+    stem_spec = {k: spec_v for k, spec_v in spec.items() if k.startswith("stem.")}
+    stem_nbytes = _ocsr14_spec_size(stem_spec)
+    _ocsr14_require(pos + stem_nbytes == len(body), "OCSR14 trailing or truncated stem LUT tail")
+    stem_copy = bytes(body[pos : pos + stem_nbytes])
+    for k, arr in _ocsr14_views(stem_copy, stem_spec).items():
+        out[k] = arr.copy()
+
+    raw_decoded = ocsr14_raw_bytes(out, vocab_size=v)
+    _ocsr14_require(hashlib.sha256(raw_decoded).digest() == payload_digest, "OCSR14 decoded payload SHA-256 mismatch")
+    ocsr14_validate_arrays(out, vocab_size=v, sep_token_id=sep_token_id)
+
+    info = {
+        "dims": tuple(int(d) for d in dims),
+        "raw_bytes": len(raw_decoded),
+        "blob_bytes": len(view),
+        "payload_sha256": payload_digest.hex(),
+        "blob_sha256": blob_digest.hex(),
+        "tokenizer_sha256": tok_sha.hex(),
+    }
+    return out, info
+
+
+def read_ocsr14_file(
+    path: str | Path,
+    *,
+    max_bytes: int = OCSR14_LIMIT,
+    allowed_root: str | Path | None = None,
+) -> bytes:
+    """Safely read an ``OCSR14`` file with symlink/reparse checks, ``allowed_root``, ``O_NOFOLLOW``, ``S_ISREG``, and 16 MiB cap."""
+    raw_path = Path(path)
+    _assert_no_symlink_or_reparse_chain(raw_path, label="OCSR14 file")
+    real_p = os.path.normcase(os.path.realpath(str(raw_path)))
+    if allowed_root is not None:
+        root_base = os.path.normcase(os.path.realpath(str(allowed_root)))
+        if not real_p.startswith(_root_prefix(root_base)):
+            raise ValueError(f"OCSR14 file resolves outside allowed root {root_base}: {raw_path}")
+    cap = min(int(max_bytes), OCSR14_LIMIT)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(real_p, flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"OCSR14 file does not exist: {raw_path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Refusing OCSR14 file {raw_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"OCSR14 path is not a regular file: {raw_path}")
+        fsize = int(st.st_size)
+        _ocsr14_require(OCSR14_HEADER.size <= fsize <= cap, f"OCSR14 file size {fsize} out of bounds [108, {cap}]")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(fsize + 1)
+        _ocsr14_require(len(data) == fsize, f"OCSR14 file size changed during read: {raw_path}")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _csr_to_ocsr14_arrays(
+    *,
+    csr_tensors: Mapping[str, torch.Tensor],
+    morph_stem_of_tok: torch.Tensor,
+    morph_indptr: torch.Tensor,
+    morph_members: torch.Tensor,
+    vocab_size: int,
+    sep_token_id: int,
+) -> dict[str, np.ndarray]:
+    """Convert CSR v1 ``mkn_u16_v1`` (uni/bi/skip) + morphology CSR tensors into canonical ``OCSR14`` arrays."""
+    v = int(vocab_size)
+    _ocsr14_require(1 <= v <= 32768, f"OCSR14 rans_v1 requires vocab_size in [1, 32768], got {v}")
+    arrays: dict[str, np.ndarray] = {}
+    for g in ("bi", "skip"):
+        keys_u32 = csr_tensors[f"cplm_head.lex_{g}_keys"].detach().cpu().numpy().astype(np.uint32, copy=False)
+        ip = csr_tensors[f"cplm_head.lex_{g}_indptr"].detach().cpu().numpy().astype("<u4", copy=True)
+        ids = csr_tensors[f"cplm_head.lex_{g}_ids"].detach().cpu().numpy().astype("<u2", copy=True)
+        w = csr_tensors[f"cplm_head.lex_{g}_cnts"].detach().cpu().numpy().astype("<u2", copy=True)
+        prev_tok = (keys_u32 >> np.uint32(16)).astype(np.int64)
+        cur_keys = (keys_u32 & np.uint32(0xFFFF)).astype("<u2")
+        counts = np.bincount(prev_tok, minlength=v).astype("<u4")
+        prev_offsets = _ocsr14_prefix_u32(counts)
+        arrays[f"lex.{g}.indptr"] = np.ascontiguousarray(ip)
+        arrays[f"lex.{g}.prev_offsets"] = np.ascontiguousarray(prev_offsets)
+        arrays[f"lex.{g}.cur_keys"] = np.ascontiguousarray(cur_keys)
+        arrays[f"lex.{g}.ids"] = np.ascontiguousarray(ids)
+        arrays[f"lex.{g}.log2_weights"] = np.ascontiguousarray(w)
+    arrays["lex.uni.indptr"] = np.ascontiguousarray(csr_tensors["cplm_head.lex_uni_indptr"].detach().cpu().numpy().astype("<u4", copy=True))
+    arrays["lex.uni.ids"] = np.ascontiguousarray(csr_tensors["cplm_head.lex_uni_ids"].detach().cpu().numpy().astype("<u2", copy=True))
+    arrays["lex.uni.keys"] = np.ascontiguousarray(csr_tensors["cplm_head.lex_uni_keys"].detach().cpu().numpy().astype("<u2", copy=True))
+    arrays["lex.uni.log2_weights"] = np.ascontiguousarray(csr_tensors["cplm_head.lex_uni_cnts"].detach().cpu().numpy().astype("<u2", copy=True))
+    arrays["stem.indptr"] = np.ascontiguousarray(morph_indptr.detach().cpu().numpy().astype("<u2", copy=True))
+    arrays["stem.members_of_stem"] = np.ascontiguousarray(morph_members.detach().cpu().numpy().astype("<u2", copy=True))
+    arrays["stem.stem_of_tok"] = np.ascontiguousarray(morph_stem_of_tok.detach().cpu().numpy().astype("<i2", copy=True))
+    ocsr14_validate_arrays(arrays, vocab_size=v, sep_token_id=sep_token_id)
+    return arrays
+
+
+def _ocsr14_arrays_to_dense_and_morph(
+    arrays: Mapping[str, np.ndarray],
+    *,
+    vocab_size: int,
+    top_k: int,
+    max_dense_bytes: int,
+) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
+    """Expand validated ``OCSR14`` arrays back to Orrery dense ``lex_*`` buffers + ``morph_*`` CSR tensors."""
+    v = int(vocab_size)
+    k_lim = int(top_k)
+    uni_r = int(arrays["lex.uni.indptr"].size - 1)
+    bi_r = int(arrays["lex.bi.indptr"].size - 1)
+    skip_r = int(arrays["lex.skip.indptr"].size - 1)
+    _check_dense_expansion_budget(
+        uni_rows=uni_r,
+        bi_rows=bi_r,
+        skip_rows=skip_r,
+        top_k=k_lim,
+        vocab_size=v,
+        max_dense_bytes=max_dense_bytes,
+    )
+    out: dict[str, torch.Tensor] = {}
+    counts_summary: dict[str, int] = {
+        "uni_rows": uni_r,
+        "bi_rows": bi_r,
+        "skip_rows": skip_r,
+        "uni_nnz": int(arrays["lex.uni.ids"].size),
+        "bi_nnz": int(arrays["lex.bi.ids"].size),
+        "skip_nnz": int(arrays["lex.skip.ids"].size),
+        "morph_classes": int(arrays["stem.indptr"].size - 1),
+        "morph_members": int(arrays["stem.members_of_stem"].size),
+    }
+    for g in ("uni", "bi", "skip"):
+        ip = arrays[f"lex.{g}.indptr"].astype(np.int64, copy=False)
+        ids = arrays[f"lex.{g}.ids"].astype(np.int32, copy=False)
+        codes = arrays[f"lex.{g}.log2_weights"]
+        r = int(ip.size - 1)
+        n = int(ids.size)
+        row_lens = np.diff(ip)
+        _ocsr14_require(int(row_lens.max()) <= k_lim, f"OCSR14 {g} row length exceeds top_k={k_lim}")
+        if g == "uni":
+            keys_i64 = arrays["lex.uni.keys"].astype(np.int64)
+        else:
+            prev_off = arrays[f"lex.{g}.prev_offsets"]
+            prev_tok = np.repeat(np.arange(v, dtype=np.int64), np.diff(prev_off).astype(np.int64, copy=False))
+            cur_tok = arrays[f"lex.{g}.cur_keys"].astype(np.int64, copy=False)
+            keys_i64 = (prev_tok << 32) | cur_tok
+        cnts_f32 = decode_mkn_u16(codes, g)
+        dense_ids = np.full((r, k_lim), v, dtype=np.int32)
+        dense_cnts = np.zeros((r, k_lim), dtype=np.float32)
+        row_idx = np.repeat(np.arange(r, dtype=np.int64), row_lens)
+        col_idx = np.arange(n, dtype=np.int64) - np.repeat(ip[:-1], row_lens)
+        dense_ids[row_idx, col_idx] = ids
+        dense_cnts[row_idx, col_idx] = cnts_f32
+        out[f"cplm_head.lex_{g}_keys"] = torch.from_numpy(np.ascontiguousarray(keys_i64, dtype=np.int64))
+        out[f"cplm_head.lex_{g}_ids"] = torch.from_numpy(np.ascontiguousarray(dense_ids, dtype=np.int32))
+        out[f"cplm_head.lex_{g}_cnts"] = torch.from_numpy(np.ascontiguousarray(dense_cnts, dtype=np.float32))
+    out["cplm_head.morph_stem_of_tok"] = torch.from_numpy(np.ascontiguousarray(arrays["stem.stem_of_tok"], dtype=np.dtype("<i2")))
+    out["cplm_head.morph_indptr"] = torch.from_numpy(np.ascontiguousarray(arrays["stem.indptr"], dtype=np.dtype("<u2")))
+    out["cplm_head.morph_members"] = torch.from_numpy(np.ascontiguousarray(arrays["stem.members_of_stem"], dtype=np.dtype("<u2")))
+    return out, counts_summary
+
+
+def encode_lexical_tables_rans(
+    *,
+    uni_keys: torch.Tensor,
+    uni_ids: torch.Tensor,
+    uni_cnts: torch.Tensor,
+    bi_keys: torch.Tensor,
+    bi_ids: torch.Tensor,
+    bi_cnts: torch.Tensor,
+    skip_keys: torch.Tensor,
+    skip_ids: torch.Tensor,
+    skip_cnts: torch.Tensor,
+    morph_stem_of_tok: torch.Tensor,
+    morph_indptr: torch.Tensor,
+    morph_members: torch.Tensor,
+    vocab_size: int,
+    top_k: int,
+    sep_token_id: int = OCSR14_DEFAULT_SEP_ID,
+    tokenizer_sha256: bytes = OCSR14_DEFAULT_TOKEN_SHA256,
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Pack dense CPLM ``mkn_u16_v1`` (uni/bi/skip) + morphology CSR tables into a single ``U8`` ``OCSR14`` blob."""
+    _ocsr14_require(1 <= int(vocab_size) <= 32768, f"rans_v1 requires vocab_size in [1, 32768], got {vocab_size}")
+    _ocsr14_require(1 <= int(top_k) <= 32, f"rans_v1 requires top_k in [1, 32], got {top_k}")
+    csr_tensors, csr_meta = encode_lexical_tables_csr(
+        uni_keys=uni_keys,
+        uni_ids=uni_ids,
+        uni_cnts=uni_cnts,
+        bi_keys=bi_keys,
+        bi_ids=bi_ids,
+        bi_cnts=bi_cnts,
+        skip_keys=skip_keys,
+        skip_ids=skip_ids,
+        skip_cnts=skip_cnts,
+        vocab_size=vocab_size,
+        top_k=top_k,
+        counts_mode="u16",
+        score_encoding=SCORE_ENCODING_MKN_U16,
+    )
+    arrays = _csr_to_ocsr14_arrays(
+        csr_tensors=csr_tensors,
+        morph_stem_of_tok=morph_stem_of_tok,
+        morph_indptr=morph_indptr,
+        morph_members=morph_members,
+        vocab_size=vocab_size,
+        sep_token_id=sep_token_id,
+    )
+    blob = encode_ocsr14_rans(
+        arrays,
+        vocab_size=vocab_size,
+        sep_token_id=sep_token_id,
+        tokenizer_sha256=tokenizer_sha256,
+    )
+    raw_bytes_len = len(ocsr14_raw_bytes(arrays, vocab_size=vocab_size))
+    _magic, _flags, *_dims, _tok_sha, payload_digest = OCSR14_HEADER.unpack_from(blob)
+    blob_sha_hex = hashlib.sha256(blob).hexdigest()
+    blob_tensor = torch.from_numpy(np.frombuffer(blob, dtype=np.uint8).copy())
+    rans_meta: dict[str, str] = {
+        "orrery_cplm_lex_format": LEX_FORMAT_RANS_V1,
+        "orrery_cplm_lex_score_encoding": SCORE_ENCODING_MKN_U16,
+        "orrery_cplm_lex_vocab_size": str(int(vocab_size)),
+        "orrery_cplm_lexical_top_k": str(int(top_k)),
+        "orrery_cplm_lex_rans_raw_bytes": str(raw_bytes_len),
+        "orrery_cplm_lex_rans_payload_sha256": payload_digest.hex(),
+        "orrery_cplm_lex_rans_blob_sha256": blob_sha_hex,
+        "orrery_cplm_lex_rans_tokenizer_sha256": bytes(tokenizer_sha256).hex(),
+        "orrery_cplm_lex_uni_rows": csr_meta["orrery_cplm_lex_uni_rows"],
+        "orrery_cplm_lex_bi_rows": csr_meta["orrery_cplm_lex_bi_rows"],
+        "orrery_cplm_lex_skip_rows": csr_meta["orrery_cplm_lex_skip_rows"],
+        "orrery_cplm_lex_uni_nnz": csr_meta["orrery_cplm_lex_uni_nnz"],
+        "orrery_cplm_lex_bi_nnz": csr_meta["orrery_cplm_lex_bi_nnz"],
+        "orrery_cplm_lex_skip_nnz": csr_meta["orrery_cplm_lex_skip_nnz"],
+        "orrery_cplm_lex_morph_classes": str(int(arrays["stem.indptr"].size - 1)),
+        "orrery_cplm_lex_morph_members": str(int(arrays["stem.members_of_stem"].size)),
+    }
+    return {LEX_RANS_BLOB_KEY: blob_tensor}, rans_meta
+
+
+def decode_lexical_tables_rans(
+    tensors: Mapping[str, torch.Tensor],
+    metadata: Mapping[str, str],
+    *,
+    expected_vocab_size: int | None = None,
+    expected_top_k: int | None = None,
+    max_dense_bytes: int = _MAX_DENSE_BYTES,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Fail-closed decoder from ``rans_v1`` sidecar tensor/metadata back to dense CPLM + morphology tensors."""
+    fmt = metadata.get("orrery_cplm_lex_format")
+    _ocsr14_require(fmt == LEX_FORMAT_RANS_V1, f"Expected orrery_cplm_lex_format={LEX_FORMAT_RANS_V1!r}, got {fmt!r}")
+    if "orrery_cplm_lex_overlap_detected" in metadata and metadata["orrery_cplm_lex_overlap_detected"] != "0":
+        raise ValueError("Refusing CPLM rans_v1 sidecar with overlap_detected != '0'")
+    score_enc = metadata.get("orrery_cplm_lex_score_encoding")
+    _ocsr14_require(score_enc == SCORE_ENCODING_MKN_U16, f"rans_v1 requires score_encoding={SCORE_ENCODING_MKN_U16!r}, got {score_enc!r}")
+    if metadata.get("orrery_cplm_use_skip_bigram") != "1":
+        raise ValueError("CPLM rans_v1 sidecar requires explicit orrery_cplm_use_skip_bigram=1")
+    if metadata.get("orrery_cplm_use_subword_morphology") != "1":
+        raise ValueError("CPLM rans_v1 sidecar requires explicit orrery_cplm_use_subword_morphology=1")
+
+    vocab_size = _parse_strict_uint(metadata, "orrery_cplm_lex_vocab_size", allow_zero=False, max_val=32768)
+    if expected_vocab_size is not None:
+        _ocsr14_require(vocab_size == int(expected_vocab_size), f"rans_v1 vocab_size mismatch: {vocab_size} != {expected_vocab_size}")
+    top_k = _parse_strict_uint(metadata, "orrery_cplm_lexical_top_k", allow_zero=False, max_val=32)
+    if expected_top_k is not None:
+        _ocsr14_require(top_k == int(expected_top_k), f"rans_v1 top_k mismatch: {top_k} != {expected_top_k}")
+    raw_bytes_exp = _parse_strict_uint(metadata, "orrery_cplm_lex_rans_raw_bytes", allow_zero=False, max_val=OCSR14_LIMIT)
+    payload_sha_hex = metadata.get("orrery_cplm_lex_rans_payload_sha256", "")
+    _ocsr14_require(isinstance(payload_sha_hex, str) and bool(_LOWER_SHA256_RE.fullmatch(payload_sha_hex)), "Invalid orrery_cplm_lex_rans_payload_sha256")
+    blob_sha_opt: bytes | None = None
+    if "orrery_cplm_lex_rans_blob_sha256" in metadata:
+        bhex = metadata["orrery_cplm_lex_rans_blob_sha256"]
+        _ocsr14_require(isinstance(bhex, str) and bool(_LOWER_SHA256_RE.fullmatch(bhex)), "Invalid orrery_cplm_lex_rans_blob_sha256")
+        blob_sha_opt = bytes.fromhex(bhex)
+    tok_sha_opt: bytes | None = None
+    if "orrery_cplm_lex_rans_tokenizer_sha256" in metadata:
+        thex = metadata["orrery_cplm_lex_rans_tokenizer_sha256"]
+        _ocsr14_require(isinstance(thex, str) and bool(_LOWER_SHA256_RE.fullmatch(thex)), "Invalid orrery_cplm_lex_rans_tokenizer_sha256")
+        tok_sha_opt = bytes.fromhex(thex)
+    sep_token_id = (
+        _parse_strict_uint(metadata, "orrery_bos_token_id", max_val=vocab_size - 1)
+        if "orrery_bos_token_id" in metadata
+        else OCSR14_DEFAULT_SEP_ID
+    )
+
+    lex_keys = sorted(k for k in tensors if k.startswith("cplm_head.lex_"))
+    _ocsr14_require(lex_keys == [LEX_RANS_BLOB_KEY], f"rans_v1 sidecar must contain only {LEX_RANS_BLOB_KEY!r}, got {lex_keys}")
+    for packed_k in _MORPH_BUFFER_KEYS:
+        _ocsr14_require(packed_k not in tensors, f"rans_v1 sidecar must omit packed morphology buffer {packed_k!r}")
+    blob_t = tensors[LEX_RANS_BLOB_KEY]
+    _ocsr14_require(blob_t.ndim == 1 and blob_t.dtype == torch.uint8, f"{LEX_RANS_BLOB_KEY!r} must be 1-D uint8")
+    blob = blob_t.detach().cpu().contiguous().numpy().tobytes()
+
+    arrays, dec_info = decode_ocsr14_rans(
+        blob,
+        expected_sha256=blob_sha_opt,
+        expected_payload_sha256=bytes.fromhex(payload_sha_hex),
+        expected_tokenizer_sha256=tok_sha_opt,
+        vocab_size=vocab_size,
+        sep_token_id=sep_token_id,
+    )
+    _ocsr14_require(dec_info["raw_bytes"] == raw_bytes_exp, f"rans_v1 raw_bytes mismatch: decoded={dec_info['raw_bytes']}, metadata={raw_bytes_exp}")
+    dense_and_morph, counts = _ocsr14_arrays_to_dense_and_morph(
+        arrays, vocab_size=vocab_size, top_k=top_k, max_dense_bytes=max_dense_bytes
+    )
+    validate_subword_morphology_csr(
+        dense_and_morph["cplm_head.morph_stem_of_tok"],
+        dense_and_morph["cplm_head.morph_indptr"],
+        dense_and_morph["cplm_head.morph_members"],
+        vocab_size=vocab_size,
+        sep_token_id=sep_token_id,
+        require_nonempty=True,
+    )
+    info: dict[str, Any] = {
+        "format": LEX_FORMAT_RANS_V1,
+        "score_encoding": SCORE_ENCODING_MKN_U16,
+        "vocab_size": vocab_size,
+        "top_k": top_k,
+        "raw_bytes": dec_info["raw_bytes"],
+        "blob_bytes": dec_info["blob_bytes"],
+        "payload_sha256": dec_info["payload_sha256"],
+        "blob_sha256": dec_info["blob_sha256"],
+        "tokenizer_sha256": dec_info["tokenizer_sha256"],
+        **counts,
+    }
+    return dense_and_morph, info
