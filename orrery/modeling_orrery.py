@@ -100,6 +100,130 @@ def _load_fused_deltanet(config: Any = None, *, optional: bool = False):
     """Load the in-package `fused_deltanet` lazily (``config`` is accepted for compatibility and ignored)."""
     return _load_sibling("fused_deltanet", "Orrery fused DeltaNet", optional=optional)
 
+
+def _load_cplm_lexical(config: Any = None):
+    """Load the in-package `cplm_lexical` lazily (``config`` is accepted for compatibility and ignored)."""
+    return _load_sibling("cplm_lexical", "Orrery CPLM lexical features")
+
+
+_MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(os, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _assert_no_symlink_or_reparse_chain(
+    raw_path: Path, *, label: str, allowed_root: str | Path | None = None
+) -> None:
+    """Reject symlinks and Windows reparse points on ``raw_path`` and its ancestors before ``realpath()``."""
+    import stat as _stat
+
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe NUL byte in {label}: {raw_path!r}")
+    reparse_flag = int(getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT))
+    seen: set[str] = set()
+
+    def _visit(cand: str) -> None:
+        if not cand or cand in seen:
+            return
+        seen.add(cand)
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect {label} path component {cand}: {exc}") from exc
+        if _stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink in {label} path component: {cand}")
+        if int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag:
+            raise ValueError(f"Refusing reparse point/junction in {label} path component: {cand}")
+
+    if allowed_root is not None:
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        cand_abs = os.path.abspath(raw_str)
+        cand_nc = os.path.normcase(cand_abs)
+        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
+            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"{label} resolves outside {root_real}: {raw_path}")
+        _visit(root_real)
+        rel = os.path.relpath(cand_abs, root_real)
+        if rel not in ("", "."):
+            cur_s = root_real
+            for part in Path(rel).parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise ValueError(f"{label} contains traversal outside {root_real}: {raw_path}")
+                cur_s = os.path.join(cur_s, part)
+                _visit(cur_s)
+        return
+
+    candidates: list[str] = []
+    parts = raw_path.parts
+    if parts:
+        acc = parts[0]
+        candidates.append(acc)
+        for part in parts[1:]:
+            acc = os.path.join(acc, part)
+            candidates.append(acc)
+    cur = Path(os.path.abspath(raw_str))
+    while True:
+        candidates.append(str(cur))
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for cand in candidates:
+        _visit(cand)
+
+
+def _read_json_file_bounded(
+    path: str | Path,
+    *,
+    max_bytes: int = _MAX_MANIFEST_BYTES,
+    allowed_root: str | Path | None = None,
+    label: str = "JSON file",
+) -> Any:
+    """Safely read a JSON file via pre-``realpath`` ``lstat``, ``O_NOFOLLOW``, ``S_ISREG``, and size bound."""
+    import json as _json
+    import stat as _stat
+
+    raw_path = Path(path)
+    _assert_no_symlink_or_reparse_chain(raw_path, label=label)
+    real_p = os.path.normcase(os.path.realpath(str(raw_path)))
+    if allowed_root is not None:
+        root_base = os.path.normcase(os.path.realpath(str(allowed_root)))
+        root_prefix = root_base if root_base.endswith(os.sep) else root_base + os.sep
+        if not real_p.startswith(root_prefix):
+            raise ValueError(f"{label} resolves outside allowed root {root_base}: {raw_path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(real_p, flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"{label} does not exist: {raw_path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Refusing {label} {raw_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file: {raw_path}")
+        file_size = int(st.st_size)
+        if file_size > max_bytes:
+            raise ValueError(f"{label} ({file_size} bytes) exceeds max_bytes ({max_bytes}): {raw_path}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(file_size + 1)
+        if len(data) != file_size:
+            raise ValueError(f"{label} size changed during read: {raw_path}")
+    finally:
+        os.close(fd)
+    try:
+        return _json.loads(data.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Corrupt JSON in {label} {raw_path}: {exc}") from exc
+
 # The loaded ``fused_deltanet`` module is cached here, keyed by the config's ``_name_or_path`` (None = default
 # lookup), and never stored on a layer: a module object in instance state makes ``copy.deepcopy(model)`` and
 # ``torch.save(model)`` fail with "cannot pickle 'module' object". A cached None records "not available".
@@ -4623,7 +4747,6 @@ def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
     """Cheap header-only, zero-mmap check: True iff a local checkpoint dir holds fused qkv_proj or gate_up_proj."""
     import stat as _stat
     import zipfile as _zipfile
-    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
 
     _max_header_bytes = 16 * 1024 * 1024
     _rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -5095,7 +5218,6 @@ def _load_model_with_unloaded_inactive_experts(
     allow_decay_mismatch = bool(kwargs.pop("allow_deltanet_decay_mismatch", False))
     req_dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
     ckpt_dir = Path(str(pretrained_model_name_or_path))
-    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
 
     _assert_no_symlink_or_reparse_chain(ckpt_dir, label="checkpoint directory")
     if not ckpt_dir.is_dir():
@@ -5469,7 +5591,6 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
     import hashlib as _hashlib
     import secrets as _secrets
     import stat as _stat
-    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
 
     out_dir = Path(save_directory)
     source_dir = Path(str(model._unloaded_inactive_experts_source_dir))
@@ -8147,7 +8268,7 @@ class CPLMPointerHead(nn.Module):
             self.support_tilt_proj = None
 
         if self.use_novel_lexical_mem:
-            from orrery.cplm_lexical import cplm_novel_lex_gate_in_features
+            cplm_novel_lex_gate_in_features = _load_cplm_lexical().cplm_novel_lex_gate_in_features
 
             lex_gate_in = cplm_novel_lex_gate_in_features(
                 use_dirichlet_backoff=self.use_dirichlet_backoff,
@@ -8364,7 +8485,7 @@ class CPLMPointerHead(nn.Module):
     ) -> None:
         if not self.use_subword_morphology:
             raise ValueError("set_subword_morphology_csr requires config.cplm_use_subword_morphology=True")
-        from orrery.cplm_lexical import validate_subword_morphology_csr
+        validate_subword_morphology_csr = _load_cplm_lexical().validate_subword_morphology_csr
 
         validate_subword_morphology_csr(
             stem_of_tok,
@@ -8392,7 +8513,7 @@ class CPLMPointerHead(nn.Module):
             raise ValueError("build_and_set_lexical_memory requires config.cplm_use_novel_lexical_mem=True")
         eff_bos = self.bos_token_id if bos_token_id is None else bos_token_id
         if self.use_mkn_backoff or self.use_skip_bigram:
-            from orrery.cplm_lexical import build_cplm_mkn_and_skip_tables
+            build_cplm_mkn_and_skip_tables = _load_cplm_lexical().build_cplm_mkn_and_skip_tables
 
             def _iter_tok_stream() -> Iterator[torch.Tensor | None]:
                 if isinstance(tokens, torch.Tensor):
@@ -10651,12 +10772,6 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 import json as _json_c3
                 import struct as _struct_c3
 
-                from orrery.cplm_lexical import (
-                    _MAX_MANIFEST_BYTES,
-                    _assert_no_symlink_or_reparse_chain,
-                    read_json_file_bounded,
-                )
-
                 _assert_no_symlink_or_reparse_chain(_c3_dir, label="checkpoint dir")
                 _rbase = os.path.normcase(os.path.realpath(str(_c3_dir)))
                 _rpfx = _rbase if _rbase.endswith(os.sep) else _rbase + os.sep
@@ -10680,7 +10795,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 _c3_wm: dict[str, str] | None = None
                 _assert_no_symlink_or_reparse_chain(_c3_idx, label="model.safetensors.index.json")
                 if os.path.lexists(str(_c3_idx)):
-                    _idx_obj = read_json_file_bounded(
+                    _idx_obj = _read_json_file_bounded(
                         _c3_idx,
                         max_bytes=_MAX_MANIFEST_BYTES,
                         allowed_root=_c3_dir,
@@ -10820,7 +10935,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         return_stats: bool = False,
     ):
         """Lossless greedy MTP speculative decode delegating to `orrery.v3_core.generate_mtp_speculative`."""
-        from orrery.v3_core import generate_mtp_speculative
+        generate_mtp_speculative = _load_v3_core().generate_mtp_speculative
 
         return generate_mtp_speculative(
             self,

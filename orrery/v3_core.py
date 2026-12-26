@@ -1719,3 +1719,375 @@ def upgrade_model_to_orrery_v3(
     if not base_model.training:
         upgraded.eval()
     return upgraded
+
+
+def _v3_assert_no_symlink_or_reparse_chain(
+    raw_path: Path, *, label: str, allowed_root: str | Path | None = None
+) -> None:
+    """Reject symlinks and Windows reparse points on `raw_path` and its ancestors before `realpath()`."""
+    import os
+    import stat
+
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe NUL byte in {label}: {raw_path!r}")
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    seen: set[str] = set()
+
+    def _visit(cand: str) -> None:
+        if not cand or cand in seen:
+            return
+        seen.add(cand)
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect {label} path component {cand}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink in {label} path component: {cand}")
+        if int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag:
+            raise ValueError(f"Refusing reparse point in {label} path component: {cand}")
+
+    if allowed_root is not None:
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        cand_abs = os.path.abspath(raw_str)
+        cand_nc = os.path.normcase(cand_abs)
+        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
+            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+        _visit(root_real)
+        rel = os.path.relpath(cand_abs, root_real)
+        if rel not in ("", "."):
+            cur_s = root_real
+            for part in Path(rel).parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+                cur_s = os.path.join(cur_s, part)
+                _visit(cur_s)
+        return
+
+    candidates: list[str] = []
+    parts = raw_path.parts
+    if parts:
+        acc = parts[0]
+        candidates.append(acc)
+        for part in parts[1:]:
+            acc = os.path.join(acc, part)
+            candidates.append(acc)
+    cur = Path(os.path.abspath(raw_str))
+    while True:
+        candidates.append(str(cur))
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for cand in candidates:
+        _visit(cand)
+
+
+_MAX_V3_KWARGS_JSON_CHARS = 16384
+_MAX_V3_TOKENIZER_BYTES = 64 * 1024 * 1024
+
+
+def main(argv: list[str] | tuple[str, ...] | None = None) -> int:
+    """Zero-mmap staged CLI wrapping `upgrade_model_to_orrery_v3` with SHA-256 manifest receipt."""
+    import argparse
+    import hashlib
+    import inspect
+    import json
+    import os
+    import secrets
+    import shutil
+    import stat
+    from safetensors.torch import save_file
+
+    parser = argparse.ArgumentParser(
+        description="Upgrade an Orrery checkpoint (HF dir or .pt state bundle) to Orrery-v3 (zero mmap)."
+    )
+    parser.add_argument(
+        "--upgrade-checkpoint",
+        type=Path,
+        required=True,
+        help="Source HF checkpoint directory or .pt bundle {'config': dict, 'state_dict': dict}",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="New destination directory (must not exist or overlap source)",
+    )
+    parser.add_argument(
+        "--allowed-root",
+        type=Path,
+        required=True,
+        help="Allowed root directory confining both source and output paths",
+    )
+    parser.add_argument(
+        "--v3-kwargs-json",
+        type=str,
+        default=None,
+        help="Optional JSON object of kwargs for upgrade_model_to_orrery_v3",
+    )
+    args = parser.parse_args(argv)
+
+    _v3_assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
+    root_real = os.path.realpath(str(args.allowed_root))
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+
+    _v3_assert_no_symlink_or_reparse_chain(args.upgrade_checkpoint, label="upgrade_checkpoint", allowed_root=root_real)
+    src_real = os.path.realpath(str(args.upgrade_checkpoint))
+    if (
+        (src_real != root_real and not src_real.startswith(root_pfx))
+        or (
+            os.path.normcase(src_real) != root_nc
+            and not os.path.normcase(src_real).startswith(root_pfx_nc)
+        )
+    ):
+        raise ValueError(f"upgrade_checkpoint escapes allowed_root: {args.upgrade_checkpoint}")
+    if not os.path.exists(src_real):
+        raise FileNotFoundError(f"Source checkpoint not found: {args.upgrade_checkpoint}")
+
+    _v3_assert_no_symlink_or_reparse_chain(args.output, label="output", allowed_root=root_real)
+    dst_real = os.path.realpath(str(args.output))
+    if (
+        (dst_real != root_real and not dst_real.startswith(root_pfx))
+        or not os.path.normcase(dst_real).startswith(root_pfx_nc)
+    ):
+        raise ValueError(f"output escapes allowed_root: {args.output}")
+
+    src_nc = os.path.normcase(src_real)
+    dst_nc = os.path.normcase(dst_real)
+    src_pfx_nc = src_nc if src_nc.endswith(os.sep) else src_nc + os.sep
+    dst_pfx_nc = dst_nc if dst_nc.endswith(os.sep) else dst_nc + os.sep
+    if dst_nc == src_nc or dst_nc.startswith(src_pfx_nc) or src_nc.startswith(dst_pfx_nc):
+        raise ValueError(f"Refusing in-place or overlapping upgrade: src={src_real}, output={dst_real}")
+    if os.path.exists(dst_real):
+        raise FileExistsError(f"Destination already exists (refusing overwrite): {dst_real}")
+
+    v3_kwargs: dict[str, Any] = {}
+    if args.v3_kwargs_json is not None:
+        if len(args.v3_kwargs_json) > _MAX_V3_KWARGS_JSON_CHARS:
+            raise ValueError(f"--v3-kwargs-json exceeds {_MAX_V3_KWARGS_JSON_CHARS} chars")
+        parsed_kw = json.loads(args.v3_kwargs_json)
+        if not isinstance(parsed_kw, dict):
+            raise ValueError("--v3-kwargs-json must be a JSON object")
+        allowed_params = {
+            k for k in inspect.signature(upgrade_model_to_orrery_v3).parameters if k != "base_model"
+        }
+        bad_keys = sorted(set(parsed_kw.keys()) - allowed_params)
+        if bad_keys:
+            raise ValueError(f"Disallowed --v3-kwargs-json keys: {bad_keys}")
+        v3_kwargs = parsed_kw
+
+    dst_parent_real = os.path.realpath(os.path.dirname(dst_real))
+    dst_parent_nc = os.path.normcase(dst_parent_real)
+    if (dst_parent_real != root_real and not dst_parent_real.startswith(root_pfx)) or (
+        dst_parent_nc != root_nc and not dst_parent_nc.startswith(root_pfx_nc)
+    ):
+        raise ValueError(f"output parent escapes allowed_root: {args.output}")
+    os.makedirs(dst_parent_real, exist_ok=True)
+    dst_name = os.path.basename(dst_real)
+    if dst_name in ("", ".", "..") or any(ch in dst_name for ch in ("/", "\\", ":", "\x00")):
+        raise ValueError(f"Unsafe destination directory name: {dst_name!r}")
+
+    stage_raw = os.path.join(dst_parent_real, f".{dst_name}.tmp_v3_{os.getpid()}_{secrets.token_hex(4)}")
+    _v3_assert_no_symlink_or_reparse_chain(Path(stage_raw), label="stage_dir", allowed_root=root_real)
+    stage_real = os.path.realpath(stage_raw)
+    if not stage_real.startswith(root_pfx) or not os.path.normcase(stage_real).startswith(root_pfx_nc):
+        raise ValueError(f"Staging directory escapes allowed_root: {stage_raw}")
+    if os.path.exists(stage_real):
+        raise FileExistsError(f"Staging directory already exists: {stage_real}")
+
+    stage_created = False
+    try:
+        cfg_mod = (
+            importlib.import_module(".configuration_orrery", __package__)
+            if __package__
+            else importlib.import_module("configuration_orrery")
+        )
+        mdl_mod = (
+            importlib.import_module(".modeling_orrery", __package__)
+            if __package__
+            else importlib.import_module("modeling_orrery")
+        )
+        cfg_cls = cfg_mod.OrreryConfig
+        model_cls = mdl_mod.OrreryForCausalLM
+
+        src_is_dir = os.path.isdir(src_real)
+        if src_is_dir:
+            src_pfx = src_real if src_real.endswith(os.sep) else src_real + os.sep
+            src_pfx_nc_inner = os.path.normcase(src_pfx)
+            for entry_name in sorted(os.listdir(src_real)):
+                entry_raw = os.path.join(src_real, entry_name)
+                _v3_assert_no_symlink_or_reparse_chain(Path(entry_raw), label=entry_name, allowed_root=src_real)
+                entry_real = os.path.realpath(entry_raw)
+                if (
+                    not entry_real.startswith(src_pfx)
+                    or not os.path.normcase(entry_real).startswith(src_pfx_nc_inner)
+                    or not entry_real.startswith(root_pfx)
+                    or not os.path.normcase(entry_real).startswith(root_pfx_nc)
+                ):
+                    raise ValueError(f"Source checkpoint entry escapes source directory: {entry_name}")
+            idx_path = os.path.join(src_real, "model.safetensors.index.json")
+            if os.path.exists(idx_path):
+                rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                ifd = os.open(idx_path, rflags)
+                try:
+                    with os.fdopen(ifd, "rb", closefd=False) as ifh:
+                        idx_data = json.loads(ifh.read(16 * 1024 * 1024).decode("utf-8"))
+                finally:
+                    os.close(ifd)
+                wm = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+                if isinstance(wm, dict):
+                    for shard_name in sorted(set(str(v) for v in wm.values())):
+                        shard_raw = os.path.join(src_real, shard_name)
+                        _v3_assert_no_symlink_or_reparse_chain(Path(shard_raw), label=shard_name, allowed_root=src_real)
+                        shard_real = os.path.realpath(shard_raw)
+                        if (
+                            not shard_real.startswith(src_pfx)
+                            or not os.path.normcase(shard_real).startswith(src_pfx_nc_inner)
+                        ):
+                            raise ValueError(f"Index shard escapes source directory: {shard_name}")
+            base_model = model_cls.from_pretrained(Path(src_real), local_files_only=True, disable_mmap=True)
+        else:
+            st_src = os.lstat(src_real)
+            if not stat.S_ISREG(st_src.st_mode):
+                raise ValueError(f"upgrade_checkpoint is not a regular file or directory: {args.upgrade_checkpoint}")
+            if int(st_src.st_size) <= 0:
+                raise ValueError(f"upgrade_checkpoint file is empty: {args.upgrade_checkpoint}")
+            bundle = torch.load(src_real, map_location="cpu", weights_only=True, mmap=False)
+            if not isinstance(bundle, dict) or "config" not in bundle or "state_dict" not in bundle:
+                raise ValueError(".pt upgrade bundle must be a dict with 'config' and 'state_dict'")
+            base_cfg = cfg_cls(**dict(bundle["config"]))
+            base_model = model_cls(base_cfg)
+            base_model.load_state_dict(bundle["state_dict"], strict=True)
+            base_model.eval()
+
+        upgraded = upgrade_model_to_orrery_v3(base_model, **v3_kwargs)
+        os.makedirs(stage_real, exist_ok=False)
+        stage_created = True
+        upgraded.config.save_pretrained(stage_real)
+        sd = {k: v.detach().cpu().contiguous() for k, v in upgraded.state_dict().items()}
+        if getattr(upgraded.config, "tie_word_embeddings", True):
+            sd.pop("lm_head.weight", None)
+        save_file(sd, os.path.join(stage_real, "model.safetensors"), metadata={"format": "pt"})
+
+        if src_is_dir:
+            for fname in (
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "chat_template.jinja",
+                "generation_config.json",
+            ):
+                src_f_raw = os.path.join(src_real, fname)
+                if not os.path.exists(src_f_raw):
+                    continue
+                _v3_assert_no_symlink_or_reparse_chain(Path(src_f_raw), label=fname, allowed_root=src_real)
+                src_f_real = os.path.realpath(src_f_raw)
+                if not src_f_real.startswith(root_pfx) or not os.path.normcase(src_f_real).startswith(root_pfx_nc):
+                    raise ValueError(f"Tokenizer file escapes allowed_root: {fname}")
+                rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                rfd = os.open(src_f_real, rflags)
+                try:
+                    st_tok = os.fstat(rfd)
+                    if not stat.S_ISREG(st_tok.st_mode):
+                        continue
+                    if int(st_tok.st_size) > _MAX_V3_TOKENIZER_BYTES:
+                        raise ValueError(f"Tokenizer file {fname} exceeds {_MAX_V3_TOKENIZER_BYTES} bytes")
+                    with os.fdopen(rfd, "rb", closefd=False) as rfh:
+                        content = rfh.read(_MAX_V3_TOKENIZER_BYTES + 1)
+                    if len(content) > _MAX_V3_TOKENIZER_BYTES:
+                        raise ValueError(f"Tokenizer file {fname} exceeds {_MAX_V3_TOKENIZER_BYTES} bytes")
+                finally:
+                    os.close(rfd)
+                dst_f_real = os.path.realpath(os.path.join(stage_real, fname))
+                if not dst_f_real.startswith(root_pfx) or not os.path.normcase(dst_f_real).startswith(root_pfx_nc):
+                    raise ValueError(f"Staged tokenizer file escapes allowed_root: {fname}")
+                wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                wfd = os.open(dst_f_real, wflags, 0o600)
+                try:
+                    with os.fdopen(wfd, "wb") as wfh:
+                        wfd = -1
+                        wfh.write(content)
+                        wfh.flush()
+                        os.fsync(wfh.fileno())
+                finally:
+                    if wfd >= 0:
+                        os.close(wfd)
+
+        file_hashes: dict[str, str] = {}
+        stage_pfx = stage_real if stage_real.endswith(os.sep) else stage_real + os.sep
+        stage_pfx_nc = os.path.normcase(stage_pfx)
+        with os.scandir(stage_real) as scan_it:
+            entries = sorted(scan_it, key=lambda e: e.name)
+        for de in entries:
+            entry = de.name
+            if entry in (".", "..") or any(ch in entry for ch in ("/", "\\", ":", "\x00")):
+                continue
+            ep_raw = os.path.join(stage_real, entry)
+            _v3_assert_no_symlink_or_reparse_chain(Path(ep_raw), label=entry, allowed_root=stage_real)
+            if not de.is_file(follow_symlinks=False):
+                continue
+            ep_real = os.path.realpath(ep_raw)
+            if not ep_real.startswith(stage_pfx) or not os.path.normcase(ep_real).startswith(stage_pfx_nc):
+                continue
+            h = hashlib.sha256()
+            hflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            hfd = os.open(ep_real, hflags)
+            try:
+                if not stat.S_ISREG(os.fstat(hfd).st_mode):
+                    continue
+                with os.fdopen(hfd, "rb") as hfh:
+                    hfd = -1
+                    for chunk in iter(lambda: hfh.read(1024 * 1024), b""):
+                        h.update(chunk)
+            finally:
+                if hfd >= 0:
+                    os.close(hfd)
+            file_hashes[entry] = h.hexdigest()
+
+        manifest = {
+            "schema": "orrery-v3-upgrade-v1",
+            "src_path": src_real,
+            "dst_path": dst_real,
+            "src_params": sum(p.numel() for p in base_model.parameters()),
+            "dst_params": sum(p.numel() for p in upgraded.parameters()),
+            "zero_mmap": True,
+            "files_sha256": file_hashes,
+        }
+        m_real = os.path.realpath(os.path.join(stage_real, "v3_upgrade_manifest.json"))
+        if not m_real.startswith(stage_pfx) or not os.path.normcase(m_real).startswith(root_pfx_nc):
+            raise ValueError(f"Manifest path escapes allowed_root: {m_real}")
+        mflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        mfd = os.open(m_real, mflags, 0o600)
+        try:
+            with os.fdopen(mfd, "w", encoding="utf-8", newline="\n") as mfh:
+                mfd = -1
+                mfh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+                mfh.flush()
+                os.fsync(mfh.fileno())
+        finally:
+            if mfd >= 0:
+                os.close(mfd)
+        os.replace(stage_real, dst_real)
+        stage_created = False
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
+    except BaseException:
+        if stage_created and os.path.exists(stage_real):
+            shutil.rmtree(stage_real, ignore_errors=True)
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -687,7 +687,9 @@ def _check_single_lstat_no_reparse(path_obj: str | Path, *, label: str) -> None:
         raise ValueError(f"Refusing reparse point/junction in {label} path component: {path_obj}")
 
 
-def _assert_no_symlink_or_reparse_chain(raw_path: Path, *, label: str) -> None:
+def _assert_no_symlink_or_reparse_chain(
+    raw_path: Path, *, label: str, allowed_root: str | Path | None = None
+) -> None:
     """Reject symlinks and Windows reparse points on ``raw_path`` and its ancestors BEFORE ``realpath()``."""
     raw_str = str(raw_path)
     if "\x00" in raw_str:
@@ -700,6 +702,30 @@ def _assert_no_symlink_or_reparse_chain(raw_path: Path, *, label: str) -> None:
         seen.add(candidate)
         _check_single_lstat_no_reparse(candidate, label=label)
 
+    if allowed_root is not None:
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        cand_abs = os.path.abspath(raw_str)
+        cand_nc = os.path.normcase(cand_abs)
+        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
+            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"{label} resolves outside {root_real}: {raw_path}")
+        _visit(root_real)
+        rel = os.path.relpath(cand_abs, root_real)
+        if rel not in ("", "."):
+            cur = root_real
+            for part in Path(rel).parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise ValueError(f"{label} contains traversal outside {root_real}: {raw_path}")
+                cur = os.path.join(cur, part)
+                _visit(cur)
+        return
+
     # Walk raw parts left-to-right first so `symlink_dir/..` cannot be collapsed away before inspection.
     parts = raw_path.parts
     if parts:
@@ -709,13 +735,13 @@ def _assert_no_symlink_or_reparse_chain(raw_path: Path, *, label: str) -> None:
             acc = os.path.join(acc, part)
             _visit(acc)
     # Also walk absolute ancestors (covers relative paths where parent symlinks sit above CWD).
-    cur = Path(os.path.abspath(raw_str))
+    cur_p = Path(os.path.abspath(raw_str))
     while True:
-        _visit(str(cur))
-        parent = cur.parent
-        if parent == cur:
+        _visit(str(cur_p))
+        parent = cur_p.parent
+        if parent == cur_p:
             break
-        cur = parent
+        cur_p = parent
 
 
 def read_json_file_bounded(
@@ -3567,28 +3593,46 @@ def decode_lexical_tables_rans(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Bounded CLI inspector for OCSR14 blobs and `.cplm.safetensors` sidecars (zero mmap)."""
+    """Bounded CLI inspector and CSR delta+zlib archiver for OCSR14 / `.cplm.safetensors` sidecars (zero mmap)."""
     import argparse
+    import tempfile
 
-    parser = argparse.ArgumentParser(description="Inspect OCSR14 or CPLM lexical sidecar metadata (zero mmap).")
+    parser = argparse.ArgumentParser(
+        description="Inspect OCSR14 / CPLM sidecars or archive/unarchive CSR v1 lexical tables (zero mmap)."
+    )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--inspect-ocsr14", type=Path, help="Path to an OCSR14 binary file")
     group.add_argument("--inspect-sidecar", type=Path, help="Path to a .cplm.safetensors sidecar")
-    parser.add_argument("--root", type=Path, required=True, help="Allowed root directory for path confinement")
+    group.add_argument("--archive-csr", type=Path, help="Pack a csr_v1 .safetensors sidecar into an OCZ1 delta+zlib archive")
+    group.add_argument("--unarchive-csr", type=Path, help="Unpack an OCZ1 delta+zlib archive into a csr_v1 .safetensors file")
+    parser.add_argument("--output", type=Path, default=None, help="Output path for --archive-csr / --unarchive-csr")
+    parser.add_argument("--level", type=int, default=6, help="zlib compression level [0..9] for --archive-csr")
+    parser.add_argument(
+        "--root",
+        "--allowed-root",
+        dest="allowed_root",
+        type=Path,
+        required=True,
+        help="Allowed root directory for path confinement",
+    )
     args = parser.parse_args(argv)
 
-    root_base = os.path.realpath(str(args.root))
-    root_prefix = root_base if root_base.endswith(os.sep) else (root_base + os.sep)
+    _assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
+    root_real = os.path.realpath(str(args.allowed_root))
+    root_pfx = root_real if root_real.endswith(os.sep) else (root_real + os.sep)
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+
     if args.inspect_ocsr14 is not None:
         target_path = Path(args.inspect_ocsr14)
-        _assert_no_symlink_or_reparse_chain(target_path, label="OCSR14 file")
+        _assert_no_symlink_or_reparse_chain(target_path, label="OCSR14 file", allowed_root=root_real)
         target_real = os.path.realpath(str(target_path))
         if (
-            not target_real.startswith(root_prefix)
-            or not os.path.normcase(target_real).startswith(os.path.normcase(root_prefix))
+            not target_real.startswith(root_pfx)
+            or not os.path.normcase(target_real).startswith(root_pfx_nc)
         ):
-            raise ValueError(f"OCSR14 path resolves outside {root_base}: {target_path}")
-        blob = read_ocsr14_file(target_real, allowed_root=root_base)
+            raise ValueError(f"OCSR14 path resolves outside {root_real}: {target_path}")
+        blob = read_ocsr14_file(target_real, allowed_root=root_real)
         _arrays, info = decode_ocsr14_rans(blob)
         receipt = {
             "kind": "ocsr14",
@@ -3596,22 +3640,198 @@ def main(argv: Sequence[str] | None = None) -> int:
             "byte_size": len(blob),
             **{k: v for k, v in info.items() if not isinstance(v, (bytes, bytearray))},
         }
-    else:
+    elif args.inspect_sidecar is not None:
         target_path = Path(args.inspect_sidecar)
-        _assert_no_symlink_or_reparse_chain(target_path, label="CPLM sidecar")
+        _assert_no_symlink_or_reparse_chain(target_path, label="CPLM sidecar", allowed_root=root_real)
         target_real = os.path.realpath(str(target_path))
         if (
-            not target_real.startswith(root_prefix)
-            or not os.path.normcase(target_real).startswith(os.path.normcase(root_prefix))
+            not target_real.startswith(root_pfx)
+            or not os.path.normcase(target_real).startswith(root_pfx_nc)
         ):
-            raise ValueError(f"CPLM sidecar resolves outside {root_base}: {target_path}")
-        tensors, metadata, lex_info = load_cplm_lexical_sidecar(Path(target_real), allowed_root=root_base)
+            raise ValueError(f"CPLM sidecar resolves outside {root_real}: {target_path}")
+        tensors, metadata, lex_info = load_cplm_lexical_sidecar(Path(target_real), allowed_root=root_real)
         receipt = {
             "kind": "cplm_sidecar",
             "path": target_real,
             "tensor_count": len(tensors),
             "metadata_keys": sorted(metadata.keys()),
             "lex_info": lex_info,
+        }
+    elif args.archive_csr is not None:
+        from safetensors.torch import load as _st_load_bytes
+
+        if args.output is None:
+            parser.error("--output is required with --archive-csr")
+        if not (0 <= args.level <= 9):
+            raise ValueError(f"--level must be in [0, 9], got {args.level!r}")
+        in_path = Path(args.archive_csr)
+        out_path = Path(args.output)
+        _assert_no_symlink_or_reparse_chain(in_path, label="CSR sidecar input", allowed_root=root_real)
+        _assert_no_symlink_or_reparse_chain(out_path, label="CSR archive output", allowed_root=root_real)
+        in_real = os.path.realpath(str(in_path))
+        out_real = os.path.realpath(str(out_path))
+        if (
+            (in_real != root_real and not in_real.startswith(root_pfx))
+            or not os.path.normcase(in_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"CSR input path resolves outside {root_real}: {in_path}")
+        if (
+            (out_real != root_real and not out_real.startswith(root_pfx))
+            or not os.path.normcase(out_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"CSR archive output path resolves outside {root_real}: {out_path}")
+        if os.path.normcase(in_real) == os.path.normcase(out_real):
+            raise ValueError("Refusing in-place --archive-csr overwrite of input file")
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(in_real, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"CSR input is not a regular file: {in_path}")
+            file_size = int(st.st_size)
+            if file_size > _MAX_SIDECAR_BYTES:
+                raise ValueError(f"CSR input ({file_size} bytes) exceeds max ({_MAX_SIDECAR_BYTES})")
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                raw = fh.read(file_size + 1)
+            if len(raw) != file_size:
+                raise ValueError(f"CSR input size changed during read: {in_path}")
+        finally:
+            os.close(fd)
+
+        if len(raw) < 8:
+            raise ValueError(f"Truncated safetensors input: {in_path}")
+        (hdr_len,) = struct.unpack_from("<Q", raw, 0)
+        if hdr_len == 0 or hdr_len > _MAX_SIDECAR_HEADER_BYTES or 8 + hdr_len > len(raw):
+            raise ValueError(f"Invalid safetensors header length ({hdr_len}) in {in_path}")
+        header = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+        raw_meta = header.get("__metadata__") if isinstance(header, dict) else None
+        if not isinstance(raw_meta, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_meta.items()):
+            raise ValueError(f"Missing or invalid safetensors __metadata__ in {in_path}")
+        all_tensors = _st_load_bytes(raw)
+        allowed_csr_keys = set(_LEX_CSR_KEYS) | set(_LEX_SKIP_CSR_KEYS)
+        csr_tensors = {k: v for k, v in all_tensors.items() if k in allowed_csr_keys}
+        archive_blob = pack_lexical_csr_delta_zlib(csr_tensors, raw_meta, level=args.level)
+
+        out_parent_real = os.path.realpath(os.path.dirname(out_real))
+        out_parent_nc = os.path.normcase(out_parent_real)
+        if (out_parent_real != root_real and not out_parent_real.startswith(root_pfx)) or (
+            out_parent_nc != root_nc and not out_parent_nc.startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"CSR archive parent resolves outside {root_real}")
+        os.makedirs(out_parent_real, exist_ok=True)
+        validated_tmp_real: str | None = None
+        try:
+            tfd, tmp_path = tempfile.mkstemp(prefix=".cplm_csr_", suffix=".tmp", dir=out_parent_real)
+            tmp_real = os.path.realpath(tmp_path)
+            if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+                os.close(tfd)
+                raise ValueError(f"Temp archive path escapes {root_real}")
+            validated_tmp_real = tmp_real
+            with os.fdopen(tfd, "wb") as tfh:
+                tfh.write(archive_blob)
+                tfh.flush()
+                os.fsync(tfh.fileno())
+            os.replace(validated_tmp_real, out_real)
+            validated_tmp_real = None
+        finally:
+            if validated_tmp_real is not None and os.path.exists(validated_tmp_real):
+                try:
+                    os.unlink(validated_tmp_real)
+                except OSError:
+                    pass
+        receipt = {
+            "kind": "archive_csr",
+            "input_path": in_real,
+            "output_path": out_real,
+            "lex_format": raw_meta.get("orrery_cplm_lex_format"),
+            "tensor_count": len(csr_tensors),
+            "input_bytes": len(raw),
+            "archive_bytes": len(archive_blob),
+            "compression_ratio": round(len(archive_blob) / max(1, len(raw)), 6),
+            "archive_sha256": hashlib.sha256(archive_blob).hexdigest(),
+            "level": args.level,
+        }
+    else:
+        from safetensors.torch import save as _st_save_bytes
+
+        if args.output is None:
+            parser.error("--output is required with --unarchive-csr")
+        in_path = Path(args.unarchive_csr)
+        out_path = Path(args.output)
+        _assert_no_symlink_or_reparse_chain(in_path, label="CSR archive input", allowed_root=root_real)
+        _assert_no_symlink_or_reparse_chain(out_path, label="CSR sidecar output", allowed_root=root_real)
+        in_real = os.path.realpath(str(in_path))
+        out_real = os.path.realpath(str(out_path))
+        if (
+            (in_real != root_real and not in_real.startswith(root_pfx))
+            or not os.path.normcase(in_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"CSR archive input resolves outside {root_real}: {in_path}")
+        if (
+            (out_real != root_real and not out_real.startswith(root_pfx))
+            or not os.path.normcase(out_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"CSR sidecar output resolves outside {root_real}: {out_path}")
+        if os.path.normcase(in_real) == os.path.normcase(out_real):
+            raise ValueError("Refusing in-place --unarchive-csr overwrite of input file")
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(in_real, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"CSR archive is not a regular file: {in_path}")
+            file_size = int(st.st_size)
+            if file_size > _MAX_ARCHIVE_BYTES:
+                raise ValueError(f"CSR archive ({file_size} bytes) exceeds max ({_MAX_ARCHIVE_BYTES})")
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                blob = fh.read(file_size + 1)
+            if len(blob) != file_size:
+                raise ValueError(f"CSR archive size changed during read: {in_path}")
+        finally:
+            os.close(fd)
+
+        csr_tensors, csr_meta = unpack_lexical_csr_delta_zlib(blob)
+        out_bytes = _st_save_bytes(csr_tensors, metadata=csr_meta)
+
+        out_parent_real = os.path.realpath(os.path.dirname(out_real))
+        out_parent_nc = os.path.normcase(out_parent_real)
+        if (out_parent_real != root_real and not out_parent_real.startswith(root_pfx)) or (
+            out_parent_nc != root_nc and not out_parent_nc.startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"CSR sidecar parent resolves outside {root_real}")
+        os.makedirs(out_parent_real, exist_ok=True)
+        validated_tmp_real = None
+        try:
+            tfd, tmp_path = tempfile.mkstemp(prefix=".cplm_st_", suffix=".tmp", dir=out_parent_real)
+            tmp_real = os.path.realpath(tmp_path)
+            if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+                os.close(tfd)
+                raise ValueError(f"Temp sidecar path escapes {root_real}")
+            validated_tmp_real = tmp_real
+            with os.fdopen(tfd, "wb") as tfh:
+                tfh.write(out_bytes)
+                tfh.flush()
+                os.fsync(tfh.fileno())
+            os.replace(validated_tmp_real, out_real)
+            validated_tmp_real = None
+        finally:
+            if validated_tmp_real is not None and os.path.exists(validated_tmp_real):
+                try:
+                    os.unlink(validated_tmp_real)
+                except OSError:
+                    pass
+        receipt = {
+            "kind": "unarchive_csr",
+            "input_path": in_real,
+            "output_path": out_real,
+            "lex_format": csr_meta.get("orrery_cplm_lex_format"),
+            "tensor_count": len(csr_tensors),
+            "metadata_keys": sorted(csr_meta.keys()),
+            "archive_bytes": len(blob),
+            "output_bytes": len(out_bytes),
+            "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
         }
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0

@@ -644,7 +644,16 @@ def mine_dataset(
     python_exe: str | None = None,
 ) -> dict[str, Any]:
     """Mine RED -> GREEN trajectories & outcome-verified DPO pairs across a task batch."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_real = os.path.realpath(str(out_dir))
+    out_pfx = out_real if out_real.endswith(os.sep) else out_real + os.sep
+    out_pfx_nc = os.path.normcase(out_pfx)
+    sft_real = os.path.realpath(os.path.join(out_real, "stage3c_red_green_sft.jsonl"))
+    dpo_real = os.path.realpath(os.path.join(out_real, "stage3c_red_green_dpo.jsonl"))
+    rec_real = os.path.realpath(os.path.join(out_real, "STAGE3C_MINING_RECEIPT.json"))
+    for _p in (sft_real, dpo_real, rec_real):
+        if not _p.startswith(out_pfx) or not os.path.normcase(_p).startswith(out_pfx_nc):
+            raise ValueError(f"Output artifact escapes out_dir: {_p}")
+    os.makedirs(out_real, exist_ok=True)
     sft_rows: list[dict[str, Any]] = []
     dpo_rows: list[dict[str, Any]] = []
     counts: Counter[str] = Counter()
@@ -677,10 +686,10 @@ def mine_dataset(
         if ep["dpo_pair"] is not None:
             dpo_rows.append(ep["dpo_pair"])
 
-    (out_dir / "stage3c_red_green_sft.jsonl").write_text(
+    Path(sft_real).write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in sft_rows), encoding="utf-8"
     )
-    (out_dir / "stage3c_red_green_dpo.jsonl").write_text(
+    Path(dpo_real).write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in dpo_rows), encoding="utf-8"
     )
     evaluated = max(1, counts["tasks_evaluated"])
@@ -698,5 +707,282 @@ def mine_dataset(
         "sft_trajectories_written": len(sft_rows),
         "dpo_pairs_written": len(dpo_rows),
     }
-    (out_dir / "STAGE3C_MINING_RECEIPT.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    Path(rec_real).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_MAX_MINER_JSONL_BYTES = 32 * 1024 * 1024
+
+
+def _assert_no_symlink_or_reparse_chain(
+    raw_path: Path, *, label: str, allowed_root: str | Path | None = None
+) -> None:
+    """Reject symlinks and Windows reparse points on `raw_path` and its ancestors before `realpath()`."""
+    import stat
+
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe NUL byte in {label}: {raw_path!r}")
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", _FILE_ATTRIBUTE_REPARSE_POINT)
+    seen: set[str] = set()
+
+    def _visit(cand: str) -> None:
+        if not cand or cand in seen:
+            return
+        seen.add(cand)
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect {label} path component {cand}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink in {label} path component: {cand}")
+        if int(getattr(st, "st_file_attributes", 0) or 0) & reparse_flag:
+            raise ValueError(f"Refusing reparse point in {label} path component: {cand}")
+
+    if allowed_root is not None:
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        cand_abs = os.path.abspath(raw_str)
+        cand_nc = os.path.normcase(cand_abs)
+        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) or (
+            cand_nc != root_nc and not cand_nc.startswith(root_pfx_nc)
+        ):
+            raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+        _visit(root_real)
+        rel = os.path.relpath(cand_abs, root_real)
+        if rel not in ("", "."):
+            cur_s = root_real
+            for part in Path(rel).parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+                cur_s = os.path.join(cur_s, part)
+                _visit(cur_s)
+        return
+
+    candidates: list[str] = []
+    parts = raw_path.parts
+    if parts:
+        acc = parts[0]
+        candidates.append(acc)
+        for part in parts[1:]:
+            acc = os.path.join(acc, part)
+            candidates.append(acc)
+    cur = Path(os.path.abspath(raw_str))
+    while True:
+        candidates.append(str(cur))
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for cand in candidates:
+        _visit(cand)
+
+
+def _read_jsonl_confined(raw_path: Path, allowed_root: str, *, label: str) -> list[dict[str, Any]]:
+    import stat
+
+    root_real = os.path.realpath(allowed_root)
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    _assert_no_symlink_or_reparse_chain(raw_path, label=label, allowed_root=root_real)
+    target_real = os.path.realpath(str(raw_path))
+    if (
+        (target_real != root_real and not target_real.startswith(root_pfx))
+        or (
+            os.path.normcase(target_real) != root_nc
+            and not os.path.normcase(target_real).startswith(root_pfx_nc)
+        )
+    ):
+        raise ValueError(f"{label} escapes allowed_root: {raw_path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target_real, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file: {raw_path}")
+        if int(st.st_size) > _MAX_MINER_JSONL_BYTES:
+            raise ValueError(f"{label} exceeds {_MAX_MINER_JSONL_BYTES} bytes: {raw_path}")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(_MAX_MINER_JSONL_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > _MAX_MINER_JSONL_BYTES:
+        raise ValueError(f"{label} exceeds {_MAX_MINER_JSONL_BYTES} bytes: {raw_path}")
+    rows: list[dict[str, Any]] = []
+    for lineno, line in enumerate(data.decode("utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        obj = json.loads(stripped)
+        if not isinstance(obj, dict):
+            raise ValueError(f"{label} line {lineno} must be a JSON object")
+        rows.append(obj)
+    return rows
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Confined CLI wrapping `mine_dataset` with atomic artifact writes."""
+    import argparse
+    import shutil
+
+    parser = argparse.ArgumentParser(description="Run Stage 3C RED->GREEN dataset mining (confined, atomic outputs).")
+    parser.add_argument("--input", type=Path, required=True, help="Input JSONL of MiningTask objects")
+    parser.add_argument("--responses-jsonl", type=Path, required=True, help="JSONL mapping task_id to response(s)")
+    parser.add_argument("--output", type=Path, required=True, help="Output directory for SFT/DPO JSONL + receipt")
+    parser.add_argument("--allowed-root", type=Path, required=True, help="Allowed root directory for path confinement")
+    parser.add_argument("--max-rounds", type=int, default=3)
+    parser.add_argument("--timeout-s", type=float, default=3.0)
+    parser.add_argument("--max-mem-mb", type=int, default=256)
+    args = parser.parse_args(argv)
+
+    if args.max_rounds < 1:
+        raise ValueError("--max-rounds must be >= 1")
+    if args.timeout_s <= 0:
+        raise ValueError("--timeout-s must be > 0")
+    if args.max_mem_mb < 1:
+        raise ValueError("--max-mem-mb must be >= 1")
+
+    _assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
+    root_real = os.path.realpath(str(args.allowed_root))
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+
+    _assert_no_symlink_or_reparse_chain(args.input, label="input", allowed_root=root_real)
+    in_real = os.path.realpath(str(args.input))
+    if (in_real != root_real and not in_real.startswith(root_pfx)) or not os.path.normcase(in_real).startswith(root_pfx_nc):
+        raise ValueError(f"input escapes allowed_root: {args.input}")
+
+    _assert_no_symlink_or_reparse_chain(args.responses_jsonl, label="responses_jsonl", allowed_root=root_real)
+    resp_real = os.path.realpath(str(args.responses_jsonl))
+    if (resp_real != root_real and not resp_real.startswith(root_pfx)) or not os.path.normcase(resp_real).startswith(root_pfx_nc):
+        raise ValueError(f"responses_jsonl escapes allowed_root: {args.responses_jsonl}")
+
+    _assert_no_symlink_or_reparse_chain(args.output, label="output", allowed_root=root_real)
+    out_real = os.path.realpath(str(args.output))
+    if (
+        (out_real != root_real and not out_real.startswith(root_pfx))
+        or (
+            os.path.normcase(out_real) != root_nc
+            and not os.path.normcase(out_real).startswith(root_pfx_nc)
+        )
+    ):
+        raise ValueError(f"output escapes allowed_root: {args.output}")
+    if os.path.exists(out_real) and not os.path.isdir(out_real):
+        raise ValueError(f"output path exists and is not a directory: {args.output}")
+
+    def _require_str_seq(val: Any, *, field: str, row_idx: int) -> tuple[str, ...]:
+        if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)):
+            raise ValueError(f"input task row {row_idx} field {field!r} must be a list of strings")
+        out_items: list[str] = []
+        for elem in val:
+            if not isinstance(elem, str):
+                raise ValueError(f"input task row {row_idx} field {field!r} must contain only strings")
+            out_items.append(elem)
+        return tuple(out_items)
+
+    raw_tasks = _read_jsonl_confined(Path(in_real), root_real, label="input")
+    tasks: list[MiningTask] = []
+    seen_tids: set[str] = set()
+    seen_prompts: set[str] = set()
+    for idx, row in enumerate(raw_tasks):
+        for req_key in ("task_id", "prompt", "public_tests", "hidden_tests"):
+            if req_key not in row:
+                raise ValueError(f"input task row {idx} missing required field {req_key!r}")
+        tid_s = row["task_id"]
+        prompt_s = row["prompt"]
+        if not isinstance(tid_s, str) or not tid_s:
+            raise ValueError(f"input task row {idx} 'task_id' must be a non-empty string")
+        if not isinstance(prompt_s, str) or not prompt_s:
+            raise ValueError(f"input task row {idx} 'prompt' must be a non-empty string")
+        if tid_s in seen_tids:
+            raise ValueError(f"input contains duplicate task_id: {tid_s!r}")
+        if prompt_s in seen_prompts:
+            raise ValueError(f"input contains duplicate prompt: {tid_s!r}")
+        seen_tids.add(tid_s)
+        seen_prompts.add(prompt_s)
+        imports_raw = row.get("imports", ())
+        tasks.append(
+            MiningTask(
+                task_id=tid_s,
+                prompt=prompt_s,
+                public_tests=_require_str_seq(row["public_tests"], field="public_tests", row_idx=idx),
+                hidden_tests=_require_str_seq(row["hidden_tests"], field="hidden_tests", row_idx=idx),
+                imports=_require_str_seq(imports_raw, field="imports", row_idx=idx),
+                language=str(row.get("language", "python")),
+            )
+        )
+
+    raw_resps = _read_jsonl_confined(Path(resp_real), root_real, label="responses_jsonl")
+    resp_map: dict[str, list[str]] = {}
+    for idx, row in enumerate(raw_resps):
+        tid = row.get("task_id")
+        if not isinstance(tid, str) or not tid:
+            raise ValueError(f"responses_jsonl row {idx} missing valid task_id")
+        if "responses" in row:
+            vals = row["responses"]
+            if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+                raise ValueError(f"responses_jsonl row {idx} 'responses' must be a list of strings")
+            resp_map[tid] = list(vals)
+        elif "response" in row and isinstance(row["response"], str):
+            resp_map[tid] = [row["response"]]
+        else:
+            raise ValueError(f"responses_jsonl row {idx} must provide 'response' or 'responses'")
+
+    prompt_to_tid = {t.prompt: t.task_id for t in tasks}
+
+    def _generate_fn(messages: list[dict[str, str]], rnd: int) -> str:
+        prompt_text = next((m["content"] for m in messages if m.get("role") == "user"), "")
+        tid = prompt_to_tid.get(prompt_text)
+        if tid is None or tid not in resp_map:
+            return ""
+        seq = resp_map[tid]
+        return seq[min(max(0, rnd - 1), len(seq) - 1)] if seq else ""
+
+    os.makedirs(out_real, exist_ok=True)
+    stage_dir = tempfile.mkdtemp(prefix=".stage3c_tmp_", dir=out_real)
+    stage_real = os.path.realpath(stage_dir)
+    if not stage_real.startswith(root_pfx) or not os.path.normcase(stage_real).startswith(root_pfx_nc):
+        raise ValueError(f"Staging directory escapes allowed_root: {stage_dir}")
+    try:
+        receipt = mine_dataset(
+            tasks,
+            _generate_fn,
+            Path(stage_real),
+            max_rounds=args.max_rounds,
+            timeout_s=args.timeout_s,
+            max_mem_mb=args.max_mem_mb,
+        )
+        for fname in ("stage3c_red_green_sft.jsonl", "stage3c_red_green_dpo.jsonl", "STAGE3C_MINING_RECEIPT.json"):
+            src_raw = os.path.join(stage_real, fname)
+            dst_raw = os.path.join(out_real, fname)
+            _assert_no_symlink_or_reparse_chain(Path(src_raw), label=fname, allowed_root=root_real)
+            _assert_no_symlink_or_reparse_chain(Path(dst_raw), label=fname, allowed_root=root_real)
+            src_f = os.path.realpath(src_raw)
+            dst_f = os.path.realpath(dst_raw)
+            if (
+                not src_f.startswith(root_pfx)
+                or not os.path.normcase(src_f).startswith(root_pfx_nc)
+                or not dst_f.startswith(root_pfx)
+                or not os.path.normcase(dst_f).startswith(root_pfx_nc)
+            ):
+                raise ValueError(f"Artifact path escapes allowed_root: {fname}")
+            os.replace(src_f, dst_f)
+    finally:
+        if os.path.exists(stage_real):
+            shutil.rmtree(stage_real, ignore_errors=True)
+
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return 0 if int(receipt.get("infra_errors", 0)) == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
