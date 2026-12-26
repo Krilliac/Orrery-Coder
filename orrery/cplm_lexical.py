@@ -284,6 +284,7 @@ def build_subword_morphology_csr(
     vocab_size: int | None = None,
     special_ids: Sequence[int] | set[int] = (),
     sep_token_id: int | None = None,
+    allowed_root: str | Path | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build deterministic ``(morph_stem_of_tok: int16[V], morph_indptr: uint16[C+1], morph_members: uint16[I])``.
 
@@ -294,6 +295,7 @@ def build_subword_morphology_csr(
         spec = read_json_file_bounded(
             tokenizer_or_vocab,
             max_bytes=_MAX_TOKENIZER_JSON_BYTES,
+            allowed_root=allowed_root,
             label="tokenizer.json",
         )
         if not isinstance(spec, dict) or not isinstance(spec.get("model"), dict):
@@ -653,6 +655,54 @@ def _root_prefix(root_base: str) -> str:
     return root_base if root_base.endswith(os.sep) else root_base + os.sep
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _check_single_lstat_no_reparse(path_obj: str | Path, *, label: str) -> None:
+    try:
+        st = os.lstat(path_obj)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect {label} component {path_obj}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink in {label} path component: {path_obj}")
+    file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    if file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Refusing reparse point/junction in {label} path component: {path_obj}")
+
+
+def _assert_no_symlink_or_reparse_chain(raw_path: Path, *, label: str) -> None:
+    """Reject symlinks and Windows reparse points on ``raw_path`` and its ancestors BEFORE ``realpath()``."""
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe NUL byte in {label}: {raw_path!r}")
+    seen: set[str] = set()
+
+    def _visit(candidate: str) -> None:
+        if not candidate or candidate in seen:
+            return
+        seen.add(candidate)
+        _check_single_lstat_no_reparse(candidate, label=label)
+
+    # Walk raw parts left-to-right first so `symlink_dir/..` cannot be collapsed away before inspection.
+    parts = raw_path.parts
+    if parts:
+        acc = parts[0]
+        _visit(acc)
+        for part in parts[1:]:
+            acc = os.path.join(acc, part)
+            _visit(acc)
+    # Also walk absolute ancestors (covers relative paths where parent symlinks sit above CWD).
+    cur = Path(os.path.abspath(raw_str))
+    while True:
+        _visit(str(cur))
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
 def read_json_file_bounded(
     path: str | Path,
     *,
@@ -660,10 +710,9 @@ def read_json_file_bounded(
     allowed_root: str | Path | None = None,
     label: str = "JSON file",
 ) -> Any:
-    """Safely read a JSON file via canonical path checks, ``O_NOFOLLOW``, ``S_ISREG``, and strict size bound."""
+    """Safely read a JSON file via pre-``realpath`` ``lstat`` checks, ``O_NOFOLLOW``, ``S_ISREG``, and size bound."""
     raw_path = Path(path)
-    if raw_path.is_symlink():
-        raise ValueError(f"Refusing symlinked {label}: {raw_path}")
+    _assert_no_symlink_or_reparse_chain(raw_path, label=label)
     real_p = os.path.normcase(os.path.realpath(str(raw_path)))
     if allowed_root is not None:
         root_base = os.path.normcase(os.path.realpath(str(allowed_root)))

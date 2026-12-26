@@ -187,8 +187,8 @@ def validate_core_v2_config(config: Any) -> None:
         if not getattr(config, "cplm_use_uncertainty_gate", False):
             raise ValueError("cplm_use_subword_morphology=True requires cplm_use_uncertainty_gate=True.")
     cplm_lex_k = getattr(config, "cplm_lexical_top_k", 32)
-    if isinstance(cplm_lex_k, bool) or not isinstance(cplm_lex_k, int) or cplm_lex_k < 1:
-        raise ValueError(f"cplm_lexical_top_k must be an int >= 1, got {cplm_lex_k!r}")
+    if isinstance(cplm_lex_k, bool) or not isinstance(cplm_lex_k, int) or not (1 <= cplm_lex_k <= 256):
+        raise ValueError(f"cplm_lexical_top_k must be an int in [1, 256], got {cplm_lex_k!r}")
     cplm_dim = getattr(config, "cplm_dim", 64)
     if isinstance(cplm_dim, bool) or not isinstance(cplm_dim, int) or cplm_dim < 4 or (cplm_dim % 2) != 0:
         raise ValueError(f"cplm_dim must be an even int >= 4, got {cplm_dim!r}")
@@ -209,6 +209,26 @@ def validate_core_v2_config(config: Any) -> None:
         raise ValueError(f"use_hero_router must be a bool, got {hero_router!r}")  # noqa: TRY004
     if hero_router and int(getattr(config, "num_experts", 1) or 1) <= 1:
         raise ValueError("use_hero_router=True requires num_experts > 1")
+    moe_dom_router = getattr(config, "moe_use_domain_posterior_router", False)
+    if not isinstance(moe_dom_router, bool):
+        raise ValueError(f"moe_use_domain_posterior_router must be a bool, got {moe_dom_router!r}")
+    moe_num_domains = getattr(config, "moe_num_domains", 3)
+    if isinstance(moe_num_domains, bool) or not isinstance(moe_num_domains, int) or moe_num_domains < 1:
+        raise ValueError(f"moe_num_domains must be an int >= 1, got {moe_num_domains!r}")
+    if moe_dom_router:
+        if int(getattr(config, "num_experts", 1) or 1) <= 1:
+            raise ValueError("moe_use_domain_posterior_router=True requires num_experts > 1")
+        if moe_num_domains < 2:
+            raise ValueError(
+                f"moe_use_domain_posterior_router=True requires moe_num_domains >= 2, got {moe_num_domains}"
+            )
+    moe_adapter_rank = getattr(config, "moe_ordinary_shared_adapter_rank", 0)
+    if isinstance(moe_adapter_rank, bool) or not isinstance(moe_adapter_rank, int) or not (0 <= moe_adapter_rank <= 256):
+        raise ValueError(
+            f"moe_ordinary_shared_adapter_rank must be an int in [0, 256], got {moe_adapter_rank!r}"
+        )
+    if moe_adapter_rank > 0 and int(getattr(config, "num_experts", 1) or 1) <= 1:
+        raise ValueError("moe_ordinary_shared_adapter_rank > 0 requires num_experts > 1")
     rb_mode = getattr(config, "router_bias_mode", "sign")
     if not isinstance(rb_mode, str) or rb_mode not in ROUTER_BIAS_MODES:
         raise ValueError(f"router_bias_mode must be one of {ROUTER_BIAS_MODES}, got {rb_mode!r}")
@@ -494,6 +514,10 @@ class OrreryConfig(PretrainedConfig):
         router_bias_update_speed: float = 0.001,
         router_bias_mode: str = "sign",
         use_hero_router: bool = False,
+        # Opt-in Wave-13 Lane 06 C3 solo-safe ordinary-dispatch routing & shared-expert adapter (default off)
+        moe_use_domain_posterior_router: bool = False,
+        moe_num_domains: int = 3,
+        moe_ordinary_shared_adapter_rank: int = 0,
         # Standard transformer & speedup hyperparameters
         max_position_embeddings: int = 2048,
         rope_theta: float = 10000.0,
@@ -657,6 +681,9 @@ class OrreryConfig(PretrainedConfig):
         if use_hero_router and num_experts <= 1:
             raise ValueError("use_hero_router=True requires num_experts > 1")
         self.use_hero_router = bool(use_hero_router)
+        self.moe_use_domain_posterior_router = moe_use_domain_posterior_router
+        self.moe_num_domains = moe_num_domains
+        self.moe_ordinary_shared_adapter_rank = moe_ordinary_shared_adapter_rank
 
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta
@@ -831,6 +858,9 @@ class OrreryConfig(PretrainedConfig):
             router_aux_loss_coef=0.0,
             router_bias_mode="sign",
             use_hero_router=False,
+            moe_use_domain_posterior_router=False,
+            moe_num_domains=3,
+            moe_ordinary_shared_adapter_rank=0,
             max_position_embeddings=int(max_position_embeddings),
             rope_theta=float(rope_theta),
             logit_softcap=0.0,

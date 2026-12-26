@@ -297,6 +297,8 @@ _CONTROL_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
     "lm_head",
     "mtp_heads",
     "router",
+    "domain_posterior_proj",
+    "ordinary_adapter",
     "support_tilt",
     "novel_lex_gate",
     "vres_gate",
@@ -375,7 +377,18 @@ def verify_fp32_guards(model: nn.Module, *, include_embeddings: bool = False) ->
         guarded = False
         if any(name == s or name.endswith("." + s) for s in _FP32_GUARD_PARAM_SUFFIXES):
             guarded = True
-        elif any(tag in name for tag in ("router", "alpha_proj", "beta_proj", "attn_gate", "mtp_heads")):
+        elif any(
+            tag in name
+            for tag in (
+                "router",
+                "domain_posterior_proj",
+                "ordinary_adapter",
+                "alpha_proj",
+                "beta_proj",
+                "attn_gate",
+                "mtp_heads",
+            )
+        ):
             guarded = True
         elif not include_embeddings and ("embed_tokens" in name or name == "lm_head.weight" or name.endswith(".lm_head.weight")):
             guarded = True

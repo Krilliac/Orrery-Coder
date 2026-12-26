@@ -61,7 +61,7 @@ def _make_cplm_model(vocab_size: int = TINY_VOCAB_SIZE, *, top_k: int = 4) -> Or
         trunk_layer_types=["gqa"],
         coda_layer_types=[],
         max_position_embeddings=128,
-        bos_token_id=15,
+        bos_token_id=1,
         eos_token_id=2,
         pad_token_id=0,
         use_cplm_head=True,

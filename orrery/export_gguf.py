@@ -560,6 +560,31 @@ def _load_tokenizer_payload(
     bos_id = _resolve_special_id("bos_token", "bos_token_id", "<bos>", 1)
     eos_id = _resolve_special_id("eos_token", "eos_token_id", "<eos>", 2)
     unk_id = _resolve_special_id("unk_token", "unk_token_id", "<unk>", 3)
+    if bool(cfg.get("use_cplm_head", False)):
+        tok_bos_str = tok_cfg.get("bos_token")
+        if isinstance(tok_bos_str, dict):
+            tok_bos_str = tok_bos_str.get("content")
+        tok_bos_id: int | None = None
+        if isinstance(tok_bos_str, str) and tok_bos_str in vocab:
+            tok_bos_id = int(vocab[tok_bos_str])
+        elif isinstance(tok_bos_str, str) and tok_bos_str:
+            for entry in added_tokens:
+                if entry.get("content") == tok_bos_str:
+                    tok_bos_id = int(entry["id"])
+                    break
+        else:
+            for entry in added_tokens:
+                if entry.get("content") == "<bos>":
+                    tok_bos_id = int(entry["id"])
+                    break
+        cfg_bos_raw = cfg.get("bos_token_id")
+        if tok_bos_id is not None and cfg_bos_raw is not None:
+            cfg_bos_id = int(cfg_bos_raw)
+            if tok_bos_id != cfg_bos_id:
+                raise ValueError(
+                    f"CPLM export refused: tokenizer BOS/doc-reset token id ({tok_bos_id}) disagrees with "
+                    f"config.bos_token_id ({cfg_bos_id}); refusing to write mismatched GGUF vs .cplm.safetensors metadata."
+                )
 
     tokens: list[str] = []
     token_types: list[int] = []
@@ -701,6 +726,17 @@ def check_exportable_config(
         raise ValueError(
             "Cannot export checkpoint with use_hero_router=True "
             "(HERO cross-layer router fusion has no standard GGUF/llama.cpp representation)."
+        )
+    if bool(cfg.get("moe_use_domain_posterior_router", False)):
+        raise ValueError(
+            "Cannot export checkpoint with moe_use_domain_posterior_router=True "
+            "(ordinary-dispatch domain-posterior router bias has no standard GGUF/llama.cpp representation)."
+        )
+    if int(cfg.get("moe_ordinary_shared_adapter_rank", 0) or 0) > 0:
+        raise ValueError(
+            "Cannot export checkpoint with moe_ordinary_shared_adapter_rank > 0 "
+            "(conditional ordinary-dispatch shared-expert adapter cannot be represented in stock glm4moe GGUF "
+            "without breaking forced-solo parity)."
         )
     if cfg.get("use_engram", False):
         raise ValueError(

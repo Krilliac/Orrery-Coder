@@ -2827,6 +2827,53 @@ class FlexOlmoMoEFFN(nn.Module):
                 self.register_buffer("exp_probs_b", torch.zeros(self.num_experts, dtype=torch.float32))
             else:
                 self.register_buffer("exp_probs_b", None)
+        # Opt-in Wave-13 Lane 06 C3 solo-safe ordinary-dispatch modules (default off -> zero extra params).
+        self.moe_use_domain_posterior_router: bool = bool(getattr(config, "moe_use_domain_posterior_router", False))
+        self.moe_num_domains: int = int(getattr(config, "moe_num_domains", 3) or 3)
+        self.moe_ordinary_shared_adapter_rank: int = int(getattr(config, "moe_ordinary_shared_adapter_rank", 0) or 0)
+        if self.num_experts > 1 and self.moe_use_domain_posterior_router:
+            if self.moe_num_domains < 2:
+                raise ValueError(
+                    f"moe_use_domain_posterior_router=True requires moe_num_domains >= 2, got {self.moe_num_domains}"
+                )
+            self.domain_posterior_proj: nn.Linear | None = nn.Linear(
+                config.hidden_size, self.moe_num_domains, bias=True, dtype=torch.float32
+            )
+            self.domain_posterior_proj.requires_grad_(False)
+            self.router_domain_bias: nn.Linear | None = nn.Linear(
+                self.moe_num_domains, self.num_experts, bias=False, dtype=torch.float32
+            )
+            nn.init.zeros_(self.router_domain_bias.weight)
+            self.router_domain_bias._orrery_zero_init = True
+            self.router_domain_bias.weight._no_weight_decay = True
+            self.router_logit_bias: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.num_experts, dtype=torch.float32)
+            )
+            self.router_logit_bias._no_weight_decay = True
+            self.router_log_temp: nn.Parameter | None = nn.Parameter(torch.zeros((), dtype=torch.float32))
+            self.router_log_temp._no_weight_decay = True
+        else:
+            self.domain_posterior_proj = None
+            self.router_domain_bias = None
+            self.router_logit_bias = None
+            self.router_log_temp = None
+        if self.num_experts > 1 and self.moe_ordinary_shared_adapter_rank > 0:
+            r_c3 = self.moe_ordinary_shared_adapter_rank
+            if not (1 <= r_c3 <= 256):
+                raise ValueError(
+                    f"moe_ordinary_shared_adapter_rank must be in [0, 256], got {r_c3}"
+                )
+            self.ordinary_adapter_v: nn.Linear | None = nn.Linear(
+                config.shared_expert_intermediate_size, r_c3, bias=False, dtype=torch.float32
+            )
+            self.ordinary_adapter_u: nn.Linear | None = nn.Linear(
+                r_c3, config.hidden_size, bias=False, dtype=torch.float32
+            )
+            nn.init.zeros_(self.ordinary_adapter_u.weight)
+            self.ordinary_adapter_u._orrery_zero_init = True
+        else:
+            self.ordinary_adapter_v = None
+            self.ordinary_adapter_u = None
         # When set by `freeze_for_expert(..., offload_inactive_experts=True)`, only this
         # branch expert resides on GPU and runs via a static-shape, compile-friendly path.
         self._active_branch_expert: int | None = None
@@ -2912,6 +2959,9 @@ class FlexOlmoMoEFFN(nn.Module):
             and self._force_active_branch_weight is not None
             and not self.router.weight.requires_grad
             and (self.hero_alpha is None or not self.hero_alpha.requires_grad)
+            and (self.router_domain_bias is None or not self.router_domain_bias.weight.requires_grad)
+            and (self.router_logit_bias is None or not self.router_logit_bias.requires_grad)
+            and (self.router_log_temp is None or not self.router_log_temp.requires_grad)
         ):
             routed_3d = self.experts[self._active_branch_expert](x) * self._force_active_branch_weight
             out = self.shared_expert(x) + routed_3d
@@ -2931,6 +2981,25 @@ class FlexOlmoMoEFFN(nn.Module):
         )
         logits = self.router(router_in)
         logits_f32 = logits.float()
+        # Wave-13 Lane 06 C3: domain-posterior router bias + temperature apply ONLY on ordinary dispatch.
+        if (
+            self._active_branch_expert is None
+            and self.domain_posterior_proj is not None
+            and self.router_domain_bias is not None
+            and self.router_logit_bias is not None
+            and self.router_log_temp is not None
+        ):
+            x_fp32 = flat.float()
+            dp_bias = (
+                self.domain_posterior_proj.bias.float()
+                if self.domain_posterior_proj.bias is not None
+                else None
+            )
+            q_dom = F.softmax(F.linear(x_fp32, self.domain_posterior_proj.weight.float(), dp_bias), dim=-1)
+            q_centered = q_dom - (1.0 / float(self.moe_num_domains))
+            dom_corr = F.linear(q_centered, self.router_domain_bias.weight.float())
+            log_t = self.router_log_temp.float().clamp(-3.0, 3.0)
+            logits_f32 = (logits_f32 + dom_corr + self.router_logit_bias.float()) / torch.exp(log_t)
         if (
             self.hero_alpha is not None
             and prev_router_logits is not None
@@ -3002,7 +3071,30 @@ class FlexOlmoMoEFFN(nn.Module):
         else:
             aux_loss = probs.new_zeros(())
 
-        out = self.shared_expert(x) + routed_3d
+        # Wave-13 Lane 06 C3 solo-safe invariant: ordinary_adapter runs ONLY when _active_branch_expert is None.
+        if (
+            self._active_branch_expert is None
+            and self.ordinary_adapter_v is not None
+            and self.ordinary_adapter_u is not None
+        ):
+            if self.shared_expert.fused_projections:
+                gu_sh = self.shared_expert.gate_up_proj(x)
+                g_sh, u_sh = torch.split(gu_sh, self.shared_expert._gate_up_split_sizes, dim=-1)
+            else:
+                g_sh = self.shared_expert.gate_proj(x)
+                u_sh = self.shared_expert.up_proj(x)
+            h_sh = F.silu(g_sh) * u_sh
+            shared_out = self.shared_expert.down_proj(h_sh)
+            ad_in = (
+                h_sh
+                if (torch.is_autocast_enabled(h_sh.device.type) or h_sh.dtype == self.ordinary_adapter_v.weight.dtype)
+                else h_sh.to(dtype=self.ordinary_adapter_v.weight.dtype)
+            )
+            ad_out = self.ordinary_adapter_u(self.ordinary_adapter_v(ad_in))
+            shared_out = shared_out + ad_out.to(dtype=shared_out.dtype)
+        else:
+            shared_out = self.shared_expert(x)
+        out = shared_out + routed_3d
         if return_expert_load and return_router_logits:
             return out, aux_loss, load_vec, logits_f32
         if return_expert_load:
@@ -8550,7 +8642,7 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         break
                     for _lk in _dyn_keys:
                         _meta = _hdr.get(_lk)
-                        if isinstance(_meta, dict) and _meta.get("shape") and int(_meta["shape"][0]) > 0:
+                        if isinstance(_meta, dict) and _meta.get("shape"):
                             _has_var_lex = True
                 if _has_var_lex and not _has_fused:
                     # Zero-mmap full safetensors load (plain file seek+read into bytearray-backed tensors).
@@ -8618,6 +8710,15 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         model.tie_weights()
                         if "lm_head.weight" in _missing and "model.embed_tokens.weight" in _full_sd:
                             _missing.discard("lm_head.weight")
+                    _c3_master_suffixes = (
+                        ".domain_posterior_proj.weight",
+                        ".domain_posterior_proj.bias",
+                        ".router_domain_bias.weight",
+                        ".router_logit_bias",
+                        ".router_log_temp",
+                        ".ordinary_adapter_v.weight",
+                        ".ordinary_adapter_u.weight",
+                    )
                     _fp32_master_keys = (
                         "cplm_head.support_tilt_proj.weight",
                         "cplm_head.support_tilt_proj.bias",
@@ -8635,6 +8736,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                         for _mk in _fp32_master_keys
                         if _mk in _full_sd and _full_sd[_mk].is_floating_point()
                     }
+                    for _mk, _mv in _full_sd.items():
+                        if _mk.endswith(_c3_master_suffixes) and _mv.is_floating_point():
+                            _fp32_master_snap[_mk] = _mv.detach().clone().to(dtype=torch.float32)
                     _req_dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
                     if isinstance(_req_dtype, torch.dtype):
                         model = model.to(dtype=_req_dtype)
@@ -8685,13 +8789,40 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                                 _sp.data = _sp.data.to(dtype=torch.float32)
                             _sp._no_weight_decay = True
                     model.eval()
-                    for _mod in model.modules():
+                    for _fqn, _mod in model.named_modules():
                         if isinstance(_mod, FlexOlmoMoEFFN):
                             _mod.reset_expert_load_stats_()
                             if _mod.hero_alpha is not None:
                                 if _mod.hero_alpha.dtype != torch.float32:
                                     _mod.hero_alpha.data = _mod.hero_alpha.data.to(dtype=torch.float32)
                                 _mod.hero_alpha._no_weight_decay = True
+                            for _c3_mod_name in ("domain_posterior_proj", "router_domain_bias", "ordinary_adapter_v", "ordinary_adapter_u"):
+                                _cm = getattr(_mod, _c3_mod_name, None)
+                                if _cm is None:
+                                    continue
+                                _cm.float()
+                                with torch.no_grad():
+                                    _wk = f"{_fqn}.{_c3_mod_name}.weight"
+                                    _bk = f"{_fqn}.{_c3_mod_name}.bias"
+                                    if _wk in _fp32_master_snap:
+                                        _cm.weight.copy_(_fp32_master_snap[_wk].to(device=_cm.weight.device))
+                                    if _bk in _fp32_master_snap and _cm.bias is not None:
+                                        _cm.bias.copy_(_fp32_master_snap[_bk].to(device=_cm.bias.device))
+                                if _c3_mod_name == "domain_posterior_proj":
+                                    _cm.requires_grad_(False)
+                                elif _c3_mod_name == "router_domain_bias":
+                                    _cm.weight._no_weight_decay = True
+                            for _c3_pname in ("router_logit_bias", "router_log_temp"):
+                                _cp = getattr(_mod, _c3_pname, None)
+                                if _cp is None:
+                                    continue
+                                _ck = f"{_fqn}.{_c3_pname}"
+                                _csrc = _fp32_master_snap.get(_ck)
+                                if _csrc is not None:
+                                    _cp.data = _csrc.to(device=_cp.device, dtype=torch.float32)
+                                elif _cp.dtype != torch.float32:
+                                    _cp.data = _cp.data.to(dtype=torch.float32)
+                                _cp._no_weight_decay = True
                     loading_info = {
                         "missing_keys": sorted(_missing),
                         "unexpected_keys": sorted(_unexpected),
@@ -8706,6 +8837,146 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
         )
         if not allow_decay_mismatch:
             _refuse_deltanet_decay_mismatch(loading_info, getattr(model.config, "deltanet_decay_mode", None))
+        # Preserve exact FP32 master precision for C3 params across `from_pretrained(..., dtype=bfloat16)`.
+        _req_dtype_c3 = kwargs.get("dtype", kwargs.get("torch_dtype"))
+        _has_c3_cfg = bool(
+            getattr(model.config, "moe_use_domain_posterior_router", False)
+            or int(getattr(model.config, "moe_ordinary_shared_adapter_rank", 0) or 0) > 0
+        )
+        if _has_c3_cfg and isinstance(_req_dtype_c3, torch.dtype) and _req_dtype_c3 != torch.float32:
+            _c3_snap: dict[str, torch.Tensor] = {}
+            _c3_dir = Path(str(pretrained_model_name_or_path)) if pretrained_model_name_or_path is not None else None
+            if _c3_dir is not None and _c3_dir.is_dir():
+                import json as _json_c3
+                import struct as _struct_c3
+
+                from orrery.cplm_lexical import (
+                    _MAX_MANIFEST_BYTES,
+                    _assert_no_symlink_or_reparse_chain,
+                    read_json_file_bounded,
+                )
+
+                _assert_no_symlink_or_reparse_chain(_c3_dir, label="checkpoint dir")
+                _rbase = os.path.normcase(os.path.realpath(str(_c3_dir)))
+                _rpfx = _rbase if _rbase.endswith(os.sep) else _rbase + os.sep
+                _c3_suffixes = (
+                    ".domain_posterior_proj.weight",
+                    ".domain_posterior_proj.bias",
+                    ".router_domain_bias.weight",
+                    ".router_logit_bias",
+                    ".router_log_temp",
+                    ".ordinary_adapter_v.weight",
+                    ".ordinary_adapter_u.weight",
+                )
+                _c3_dmap = {
+                    "F16": torch.float16,
+                    "BF16": torch.bfloat16,
+                    "F32": torch.float32,
+                    "F64": torch.float64,
+                }
+                _c3_files = [_c3_dir / "model.safetensors"]
+                _c3_idx = _c3_dir / "model.safetensors.index.json"
+                _c3_wm: dict[str, str] | None = None
+                _assert_no_symlink_or_reparse_chain(_c3_idx, label="model.safetensors.index.json")
+                if os.path.lexists(str(_c3_idx)):
+                    _idx_obj = read_json_file_bounded(
+                        _c3_idx,
+                        max_bytes=_MAX_MANIFEST_BYTES,
+                        allowed_root=_c3_dir,
+                        label="model.safetensors.index.json",
+                    )
+                    _c3_wm = (_idx_obj.get("weight_map") if isinstance(_idx_obj, dict) else None) or {}
+                    _c3_files = []
+                    for _sn in sorted(set(_c3_wm.values())):
+                        if (
+                            not isinstance(_sn, str)
+                            or not _sn
+                            or "\x00" in _sn
+                            or "/" in _sn
+                            or "\\" in _sn
+                            or ":" in _sn
+                            or _sn in (".", "..")
+                        ):
+                            raise ValueError(f"Rejected unsafe shard path in weight_map: {_sn!r}")
+                        _cand_sf = _c3_dir / _sn
+                        _assert_no_symlink_or_reparse_chain(_cand_sf, label="checkpoint shard")
+                        _rs = os.path.normcase(os.path.realpath(str(_cand_sf)))
+                        if not _rs.startswith(_rpfx) or os.path.dirname(_rs) != _rbase:
+                            raise ValueError(f"Shard {_sn!r} resolves outside checkpoint root {_rbase}")
+                        _c3_files.append(Path(_rs))
+                for _sf in _c3_files:
+                    _assert_no_symlink_or_reparse_chain(_sf, label="checkpoint shard")
+                    _sf_real = os.path.normcase(os.path.realpath(str(_sf)))
+                    if not _sf_real.startswith(_rpfx):
+                        raise ValueError(f"Checkpoint shard escapes checkpoint root {_rbase}: {_sf}")
+                    if not os.path.isfile(_sf_real):
+                        continue
+                    with open(_sf_real, "rb") as _fh:
+                        _fsize = int(os.fstat(_fh.fileno()).st_size)
+                        _hb = _fh.read(8)
+                        if len(_hb) != 8:
+                            continue
+                        _hl = int(_struct_c3.unpack("<Q", _hb)[0])
+                        if _hl <= 0 or _hl > 100 * 1024 * 1024 or 8 + _hl > _fsize:
+                            continue
+                        _hdr = _json_c3.loads(_fh.read(_hl).decode("utf-8"))
+                        _dstart = 8 + _hl
+                        for _tk, _tm in _hdr.items():
+                            if _tk == "__metadata__" or not _tk.endswith(_c3_suffixes):
+                                continue
+                            if _c3_wm is not None and _c3_wm.get(_tk) != _sf.name:
+                                continue
+                            _dt = _c3_dmap.get(str(_tm.get("dtype")))
+                            if _dt is None:
+                                continue
+                            _raw_shape = _tm.get("shape")
+                            if not isinstance(_raw_shape, list) or not all(
+                                isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in _raw_shape
+                            ):
+                                continue
+                            _shape = tuple(_raw_shape)
+                            _b0, _b1 = int(_tm["data_offsets"][0]), int(_tm["data_offsets"][1])
+                            if _b0 < 0 or _b1 < _b0 or _dstart + _b1 > _fsize:
+                                continue
+                            _nb = _b1 - _b0
+                            if _nb != math.prod(_shape) * int(torch.empty((), dtype=_dt).element_size()):
+                                continue
+                            if _nb == 0:
+                                continue
+                            _fh.seek(_dstart + _b0)
+                            _buf = bytearray(_nb)
+                            if _fh.readinto(_buf) == _nb:
+                                _c3_snap[_tk] = torch.frombuffer(_buf, dtype=_dt).reshape(_shape).clone().to(dtype=torch.float32)
+            for _fqn, _mod in model.named_modules():
+                if not isinstance(_mod, FlexOlmoMoEFFN):
+                    continue
+                for _c3_mod_name in ("domain_posterior_proj", "router_domain_bias", "ordinary_adapter_v", "ordinary_adapter_u"):
+                    _cm = getattr(_mod, _c3_mod_name, None)
+                    if _cm is None:
+                        continue
+                    _cm.float()
+                    with torch.no_grad():
+                        _wk = f"{_fqn}.{_c3_mod_name}.weight"
+                        _bk = f"{_fqn}.{_c3_mod_name}.bias"
+                        if _wk in _c3_snap:
+                            _cm.weight.copy_(_c3_snap[_wk].to(device=_cm.weight.device))
+                        if _bk in _c3_snap and _cm.bias is not None:
+                            _cm.bias.copy_(_c3_snap[_bk].to(device=_cm.bias.device))
+                    if _c3_mod_name == "domain_posterior_proj":
+                        _cm.requires_grad_(False)
+                    elif _c3_mod_name == "router_domain_bias":
+                        _cm.weight._no_weight_decay = True
+                for _c3_pname in ("router_logit_bias", "router_log_temp"):
+                    _cp = getattr(_mod, _c3_pname, None)
+                    if _cp is None:
+                        continue
+                    _ck = f"{_fqn}.{_c3_pname}"
+                    _csrc = _c3_snap.get(_ck)
+                    if _csrc is not None:
+                        _cp.data = _csrc.to(device=_cp.device, dtype=torch.float32)
+                    elif _cp.dtype != torch.float32:
+                        _cp.data = _cp.data.to(dtype=torch.float32)
+                    _cp._no_weight_decay = True
         inner = getattr(model, "model", model)
         pkm = getattr(inner, "pkm", None)
         if pkm is not None:

@@ -1215,6 +1215,9 @@ def prepare_shards(
     shuffle_seed: int | None = None,
     resume: bool = False,
     dataset_revision: str | None = None,
+    repo_topopack: str = "preserve",
+    repo_topopack_max_tokens: int = 8192,
+    repo_topopack_window_docs: int = 32768,
 ) -> dict[str, Any]:
     """Stream, tokenize, pack, and persist document-disjoint ``val.bin`` and train shards.
 
@@ -1305,6 +1308,19 @@ def prepare_shards(
         raise ValueError(f"shard_tokens must be >= 1 when given, got {shard_tokens}")
     if shuffle_seed is not None and int(shuffle_seed) < 0:
         raise ValueError(f"shuffle_seed must be >= 0 (or None to keep stream order), got {shuffle_seed}")
+    topopack_mode = str(repo_topopack).strip().lower()
+    if topopack_mode not in ("preserve", "dependency"):
+        raise ValueError(
+            f"repo_topopack must be 'preserve' or 'dependency', got {repo_topopack!r}"
+        )
+    if isinstance(repo_topopack_max_tokens, bool) or not isinstance(repo_topopack_max_tokens, int) or repo_topopack_max_tokens < 64:
+        raise ValueError(
+            f"repo_topopack_max_tokens must be an int >= 64, got {repo_topopack_max_tokens!r}"
+        )
+    if isinstance(repo_topopack_window_docs, bool) or not isinstance(repo_topopack_window_docs, int) or repo_topopack_window_docs < 1:
+        raise ValueError(
+            f"repo_topopack_window_docs must be an int >= 1, got {repo_topopack_window_docs!r}"
+        )
     sharded = shard_tokens is not None
     if resume and not sharded:
         raise ValueError("resume=True requires multi-shard output (shard_tokens).")
@@ -1678,6 +1694,13 @@ def prepare_shards(
                 "num_bytes": only["num_bytes"],
                 "sha256": only["sha256"],
             }
+        if topopack_mode == "dependency":
+            manifest["repo_topopack"] = {
+                "mode": "dependency",
+                "repo_order": "topological_idf",
+                "max_tokens": int(repo_topopack_max_tokens),
+                "window_docs": int(repo_topopack_window_docs),
+            }
         return manifest
 
     try:
@@ -1802,7 +1825,53 @@ def prepare_shards(
             remaining = train_tokens - total_written
             return min(batch_encode_size, max(8, (remaining // 500) + 8))
 
-        docs_gen = _iter_encoded_docs(ds_it, resume_doc, tokenizer, text_field, _adaptive_batch)
+        if topopack_mode == "dependency":
+            _chunk_target = max(32, min(3900, int(repo_topopack_max_tokens) - 64))
+            _win_cap = int(repo_topopack_window_docs)
+
+            def _iter_topopack_windows() -> Iterator[dict[str, Any]]:
+                _buf: list[dict[str, Any]] = []
+                for _row_i, _row in enumerate(ds_it):
+                    if not isinstance(_row, dict):
+                        continue
+                    _txt = _row.get(text_field, "")
+                    if not isinstance(_txt, str) or not _txt:
+                        continue
+                    _buf.append(
+                        {
+                            "repo_name": str(_row.get("repo_name") or _row.get("repo") or "repo"),
+                            "path": str(_row.get("path") or f"doc_{_row_i}.txt"),
+                            "text": _txt,
+                        }
+                    )
+                    if len(_buf) >= _win_cap:
+                        _packed = order_repo_documents_topologically(
+                            _buf,
+                            repo_order="topological_idf",
+                            capacity=int(repo_topopack_max_tokens),
+                            tokenizer=tokenizer,
+                            chunk_target=_chunk_target,
+                        )
+                        _buf.clear()
+                        for _d in _packed:
+                            yield {text_field: str(_d.get("text", ""))}
+                if _buf:
+                    _packed = order_repo_documents_topologically(
+                        _buf,
+                        repo_order="topological_idf",
+                        capacity=int(repo_topopack_max_tokens),
+                        tokenizer=tokenizer,
+                        chunk_target=_chunk_target,
+                    )
+                    _buf.clear()
+                    for _d in _packed:
+                        yield {text_field: str(_d.get("text", ""))}
+
+            train_source_it: Iterable[dict[str, Any]] = _iter_topopack_windows()
+        else:
+            train_source_it = ds_it
+
+        docs_gen = _iter_encoded_docs(train_source_it, resume_doc, tokenizer, text_field, _adaptive_batch)
         docs = docs_gen
         exhausted = False
         pending_legacy: tuple[Path, Path] | None = None
@@ -3518,6 +3587,25 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Seed for the document shuffle inside each train shard. -1 keeps stream order.",
     )
     parser.add_argument(
+        "--repo-topopack",
+        choices=("preserve", "dependency"),
+        default="preserve",
+        help="Opt-in topological causal repo packing for train documents ('preserve' keeps stream order bit-identical; "
+        "'dependency' orders train repos via orrery.repo_topopack before encoding).",
+    )
+    parser.add_argument(
+        "--repo-topopack-max-tokens",
+        type=int,
+        default=8192,
+        help="Maximum context window capacity in tokens when --repo-topopack dependency is enabled.",
+    )
+    parser.add_argument(
+        "--repo-topopack-window-docs",
+        type=int,
+        default=32768,
+        help="Maximum train documents buffered per topological packing window when --repo-topopack dependency is enabled.",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="Keep finished shards of an earlier multi-shard prep in --out-dir and append up to --train-tokens.",
@@ -3585,6 +3673,9 @@ def main(argv: list[str] | None = None) -> int:
         resume=args.resume,
         dataset_revision=args.dataset_revision,
         data_files=args.data_files,
+        repo_topopack=args.repo_topopack,
+        repo_topopack_max_tokens=args.repo_topopack_max_tokens,
+        repo_topopack_window_docs=args.repo_topopack_window_docs,
     )
     print(json.dumps(manifest, indent=2), flush=True)
     return 0

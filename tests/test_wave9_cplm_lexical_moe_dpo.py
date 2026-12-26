@@ -379,7 +379,8 @@ def test_cplm_lexical_cli_validation_and_sidecar_metadata(tmp_path: Path) -> Non
     fresh_model.load_state_dict(sd, strict=True)
     assert torch.equal(fresh_model.cplm_head.lex_uni_keys, model.cplm_head.lex_uni_keys)
 
-    # Save HF checkpoint + copy fixture tokenizer + export GGUF sidecar carries receipt metadata
+    # Save HF checkpoint + copy fixture tokenizer (BOS=1) + export GGUF sidecar carries receipt metadata
+    model.config.bos_token_id = 1
     model.save_pretrained(ckpt_dir)
     tok_dir = tiny_tokenizer_dir()
     for f in tok_dir.iterdir():
@@ -723,6 +724,7 @@ def test_wave9_audit_hardening_guards(tmp_path: Path) -> None:
     from orrery.tests.tokenizer_fixture import TINY_VOCAB_SIZE, tiny_tokenizer_dir
 
     exp_cfg = _make_cplm_cfg(vocab_size=TINY_VOCAB_SIZE, lex=True, top_k=4, num_layers=1)
+    exp_cfg.bos_token_id = 1
     m = OrreryForCausalLM(exp_cfg).float()
     lex_ok_dir = tmp_path / "lex_ok"
     _write_u16_bin(lex_ok_dir / "s0.bin", [15, 20, 21, 22, 20, 21, 22, 20, 21, 23] * 3)

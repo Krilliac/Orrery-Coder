@@ -3399,7 +3399,10 @@ def _build_config_from_args(
         preset_cfg["cplm_use_rich_lex_gate"] = bool(getattr(args, "use_cplm_rich_lex_gate", False))
         preset_cfg["cplm_use_subword_morphology"] = bool(getattr(args, "use_cplm_subword_morphology", False))
         if getattr(args, "cplm_lexical_top_k", None) is not None:
-            preset_cfg["cplm_lexical_top_k"] = int(args.cplm_lexical_top_k)
+            lex_k = int(args.cplm_lexical_top_k)
+            if not (1 <= lex_k <= 256):
+                raise ValueError(f"--cplm-lexical-top-k must be in [1, 256], got {lex_k}")
+            preset_cfg["cplm_lexical_top_k"] = lex_k
     if getattr(args, "resid_dropout", None) is not None:
         preset_cfg["resid_dropout"] = float(args.resid_dropout)
     if getattr(args, "embed_dropout", None) is not None:
@@ -3408,6 +3411,12 @@ def _build_config_from_args(
         preset_cfg["rope_theta"] = float(args.rope_theta)
     if getattr(args, "use_hero_router", False):
         preset_cfg["use_hero_router"] = True
+    if getattr(args, "moe_use_domain_posterior_router", False):
+        preset_cfg["moe_use_domain_posterior_router"] = True
+    if getattr(args, "moe_num_domains", None) is not None:
+        preset_cfg["moe_num_domains"] = int(args.moe_num_domains)
+    if getattr(args, "moe_ordinary_shared_adapter_rank", None) is not None:
+        preset_cfg["moe_ordinary_shared_adapter_rank"] = int(args.moe_ordinary_shared_adapter_rank)
     if getattr(args, "router_bias_mode", None) is not None:
         preset_cfg["router_bias_mode"] = str(args.router_bias_mode)
 
@@ -4030,7 +4039,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tune",
-        choices=("full", "sparse-expert-outputs", "routers-only", "cplm-head"),
+        choices=("full", "sparse-expert-outputs", "routers-only", "cplm-head", "solo-safe-c3"),
         default="full",
         help="Parameter subset to train: full (default), sparse-expert-outputs (routers + routed expert down_proj "
         "for shard-based FlexOlmo joint router calibration), routers-only (fast post-merge router calibration; "
@@ -4065,6 +4074,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable HERO-MoE zero-init cross-layer router fusion (`hero_alpha` in FP32, no weight decay; "
         "arXiv:2609.32581) on scratch MoE configs or in-place on --resume MoE checkpoints.",
+    )
+    parser.add_argument(
+        "--moe-use-domain-posterior-router",
+        action="store_true",
+        help="Enable opt-in Wave-13 Lane 06 C3 solo-safe ordinary-dispatch domain-posterior router bias + temperature.",
+    )
+    parser.add_argument(
+        "--moe-num-domains",
+        type=int,
+        default=3,
+        help="Number of domains D (>= 2 when --moe-use-domain-posterior-router is set) for C3 domain-posterior routing.",
+    )
+    parser.add_argument(
+        "--moe-ordinary-shared-adapter-rank",
+        type=int,
+        default=0,
+        help="Rank r in [0, 256] for opt-in C3 solo-safe ordinary-dispatch shared-expert adapter (0 = off).",
     )
 
     # Eval, sharding, logging & resume options
@@ -4821,8 +4847,8 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             problems.append(f"--cplm-lexical-data-dir does not exist or is not a directory: {lex_dir}")
         if int(getattr(args, "cplm_lexical_max_tokens", 6_000_000)) < 1:
             problems.append(f"--cplm-lexical-max-tokens must be >= 1, got {args.cplm_lexical_max_tokens}")
-        if int(getattr(args, "cplm_lexical_top_k", 32)) < 1:
-            problems.append(f"--cplm-lexical-top-k must be >= 1, got {args.cplm_lexical_top_k}")
+        if not (1 <= int(getattr(args, "cplm_lexical_top_k", 32)) <= 256):
+            problems.append(f"--cplm-lexical-top-k must be >= 1 and <= 256, got {args.cplm_lexical_top_k}")
         if int(getattr(args, "cplm_lexical_min_count", 2)) < 1:
             problems.append(f"--cplm-lexical-min-count must be >= 1, got {args.cplm_lexical_min_count}")
         if int(getattr(args, "cplm_lexical_disjoint_skip_tokens", 0)) < 0:
@@ -4850,6 +4876,14 @@ def _validate_run_args(args: argparse.Namespace) -> None:
                 problems.append(f"{_w13_flag} on a fresh model requires --use-cplm-novel-lexical-mem")
     if getattr(args, "use_cplm_subword_morphology", False) and bool(getattr(args, "no_cplm_induction", False)):
         problems.append("--use-cplm-subword-morphology cannot be combined with --no-cplm-induction")
+    if getattr(args, "moe_use_domain_posterior_router", False):
+        if int(getattr(args, "moe_num_domains", 3)) < 2:
+            problems.append(
+                f"--moe-num-domains must be >= 2 when --moe-use-domain-posterior-router is set, got {args.moe_num_domains}"
+            )
+    _c3_rank = int(getattr(args, "moe_ordinary_shared_adapter_rank", 0))
+    if not (0 <= _c3_rank <= 256):
+        problems.append(f"--moe-ordinary-shared-adapter-rank must be in [0, 256], got {_c3_rank}")
     if getattr(args, "tune", "full") == "cplm-head" and not (
         getattr(args, "use_cplm_head", False)
         or getattr(args, "use_cplm_uncertainty_gate", False)
@@ -6020,7 +6054,7 @@ def _main_body(
             )
         elif (
             getattr(args, "train_layers", None) is not None
-            or getattr(args, "tune", "full") in ("routers-only", "sparse-expert-outputs", "cplm-head")
+            or getattr(args, "tune", "full") in ("routers-only", "sparse-expert-outputs", "cplm-head", "solo-safe-c3")
         ) and lowprec_opts["sr_bf16_weights"]:
             model = _load_moe_branch_preserve_inactive_dtype(
                 Path(args.resume), None, preserve_bf16_2d=True
@@ -6471,7 +6505,7 @@ def _main_body(
             f"(trainable={tl_counts['trainable']:,}, frozen={tl_counts['frozen']:,})",
             flush=True,
         )
-    elif getattr(args, "tune", "full") in ("sparse-expert-outputs", "routers-only", "cplm-head"):
+    elif getattr(args, "tune", "full") in ("sparse-expert-outputs", "routers-only", "cplm-head", "solo-safe-c3"):
         if args.tune == "cplm-head":
             from orrery.sparse_adapters import configure_cplm_head
 
@@ -6481,6 +6515,12 @@ def _main_body(
                 from orrery.lowprec_training import apply_sr_bf16_weights
 
                 apply_sr_bf16_weights(model, include_embeddings=lowprec_opts["sr_bf16_include_embeddings"])
+        elif args.tune == "solo-safe-c3":
+            from orrery.sparse_adapters import configure_solo_safe_c3
+
+            sparse_counts = configure_solo_safe_c3(model)
+            mode_label = "Solo-safe C3 ordinary-dispatch calibration mode"
+            # Note: SR-BF16 is applied once after device placement (avoids double-calling apply_sr_bf16_weights).
         elif args.tune == "routers-only":
             from orrery.sparse_adapters import configure_routers_only
 
@@ -6505,9 +6545,13 @@ def _main_body(
         hero_str = f", hero_alpha={hero_cnt:,}" if hero_cnt else ""
         cplm_cnt = int(sparse_counts.get("cplm_head", 0))
         cplm_str = f", cplm_head={cplm_cnt:,}" if cplm_cnt else ""
+        post_cnt = int(sparse_counts.get("posterior_router", 0))
+        post_str = f", posterior_router={post_cnt:,}" if post_cnt else ""
+        adap_cnt = int(sparse_counts.get("ordinary_adapter", 0))
+        adap_str = f", ordinary_adapter={adap_cnt:,}" if adap_cnt else ""
         print(
             f"{mode_label} active: "
-            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}{hero_str}{cplm_str}, "
+            f"trainable={sparse_counts['trainable']:,} (routers={sparse_counts['routers']:,}{hero_str}{post_str}{adap_str}{cplm_str}, "
             f"expert_outputs={sparse_counts['expert_outputs']:,}), frozen={sparse_counts['frozen']:,}, "
             f"blocks={sparse_counts['routed_blocks']}",
             flush=True,

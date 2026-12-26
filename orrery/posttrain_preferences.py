@@ -9,6 +9,7 @@ import random
 import sys
 from array import array
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -502,6 +503,7 @@ def evaluate_preferences(
     simpo_gamma: float = 0.5,
     sft_nll_coef: float = 0.0,
     max_batch_tokens: int | None = None,
+    planner_mode: str = "legacy",
 ):
     was_training = model.training
     try:
@@ -530,6 +532,7 @@ def evaluate_preferences(
             max_batch_tokens=token_budget,
             max_batch_seqs=seq_cap,
             return_lengths=True,
+            planner_mode=planner_mode,
         )
         if loss_type == "simpo":
             pref_losses, margin = preference_loss(
@@ -1015,6 +1018,7 @@ def main(argv=None):
             simpo_gamma=args.simpo_gamma,
             sft_nll_coef=args.sft_nll_coef,
             max_batch_tokens=eval_token_budget,
+            planner_mode=args.dpo_batch_planner,
         )
         if result["loss"] < best_loss:
             finite = sparse_parameters_finite(policy) if sparse_tuning else not find_non_finite_tensors(policy)
@@ -1026,7 +1030,29 @@ def main(argv=None):
                 best_pi_integrals = extract_router_pi_integrals(policy) or None
             best_reference = write_best_blob(blob, args.out, step)
             best_path = best_blob_path(args.out, best_reference)
-        log(dict(event="validation", step=step, **result))
+        planner_stats: dict[str, Any] = {"planner_mode": str(args.dpo_batch_planner)}
+        if str(args.dpo_batch_planner).strip().lower() != "legacy":
+            from orrery.dpo_batch_planner import summarize_plan
+
+            _val_lens = [(len(r["chosen"]["input_ids"]), len(r["rejected"]["input_ids"])) for r in validation]
+            _val_max_len = max(math.ceil(max(c, r) / 8) * 8 for c, r in _val_lens)
+            _val_seq_cap = max(int(args.batch_size) * 2, 16)
+            _val_plan = plan_pairs_for_mode(
+                _val_lens,
+                args.dpo_batch_planner,
+                max(8, int(eval_token_budget)),
+                max_pairs=max(1, _val_seq_cap // 2),
+                max_length=_val_max_len,
+                pad_multiple=8,
+                allow_split_fallback=True,
+            )
+            _val_sum = summarize_plan(_val_lens, _val_plan, max(8, int(eval_token_budget)), pad_multiple=8)
+            planner_stats.update(
+                passes=_val_sum["model_forward_backward_traversals"],
+                padded_tokens=_val_sum["padded_token_slots"],
+                split_pairs=_val_sum["separate_side_fallbacks"],
+            )
+        log(dict(event="validation", step=step, **result, **planner_stats))
         return result
     def save():
         finite = sparse_parameters_finite(policy) if sparse_tuning else not find_non_finite_tensors(policy)
@@ -1065,6 +1091,7 @@ def main(argv=None):
                 simpo_gamma=args.simpo_gamma,
                 sft_nll_coef=args.sft_nll_coef,
                 max_batch_tokens=eval_token_budget,
+                planner_mode=args.dpo_batch_planner,
             )
             if not math.isclose(checked["loss"], best_loss, rel_tol=1e-5, abs_tol=1e-4):
                 raise ValueError("Legacy preference weights do not reproduce the checkpoint's best loss")

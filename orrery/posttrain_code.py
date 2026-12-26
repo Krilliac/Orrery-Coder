@@ -47,6 +47,7 @@ from orrery.sparse_adapters import (
     configure_cplm_head,
     configure_routers_only,
     configure_shared_expert,
+    configure_solo_safe_c3,
     configure_sparse_expert_outputs,
     load_sparse_parameter_state,
     promote_trainable_to_fp32,
@@ -834,8 +835,8 @@ def build_parser():
     p.add_argument("--padding-multiple", type=int, default=8, help="Round physical training widths to this multiple")
     p.add_argument("--allow-agent-markers", action="store_true",
                    help="Allow Orrery agent/coding content markers (<think>, <tool_call>, <tool_response>, <|file_sep|>, FIM) in SFT examples while banning turn-forging/reserved tokens (note: --tool-dialogues still validates assistant actions with tool_protocol.parse_action; chat-mode SFT accepts <think>...</think> + <tool_call>).")
-    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs", "routers-only", "cplm-head"), default="full",
-                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, MoE shared_expert (SEAL), MoE routers only, or CPLM pointer head only.")
+    p.add_argument("--tune", choices=("full", "sparse-expert-outputs", "sparse-low-rank", "shared-expert", "shared-expert-outputs", "routers-only", "cplm-head", "solo-safe-c3"), default="full",
+                   help="Tune the full model, routed output matrices, routed low-rank factors plus routers, MoE shared_expert (SEAL), MoE routers only, CPLM pointer head only, or solo-safe C3 ordinary-dispatch params.")
     p.add_argument("--use-cplm-head", action="store_true",
                    help="Attach or enable opt-in <|file_sep|>-isolated CPLM / Bifocal ICPLM pointer output head.")
     p.add_argument("--cplm-dim", type=int, default=64,
@@ -850,6 +851,18 @@ def build_parser():
                    help="Enable 12-feature zero-init active-support log-odds partition tilt (+13 params) inside CPLM head.")
     p.add_argument("--use-cplm-novel-lexical-mem", action="store_true",
                    help="Enable exclusive novel-token 1/2-gram train-only lexical memory branch inside CPLM head.")
+    p.add_argument("--use-cplm-dirichlet-backoff", action="store_true",
+                   help="Enable empirical-Bayes Dirichlet-smoothed lexical backoff inside CPLM head (mutually exclusive with MKN).")
+    p.add_argument("--use-cplm-mkn-backoff", action="store_true",
+                   help="Enable Modified Kneser-Ney U16 lexical backoff inside CPLM head (mutually exclusive with Dirichlet).")
+    p.add_argument("--use-cplm-skip-bigram", action="store_true",
+                   help="Enable skip-bigram (t-2 -> t) lexical memory branch inside CPLM head.")
+    p.add_argument("--use-cplm-rich-lex-gate", action="store_true",
+                   help="Enable zero-byte runtime lexical confidence features in CPLM novel_lex_gate_proj.")
+    p.add_argument("--use-cplm-subword-morphology", action="store_true",
+                   help="Enable static ByteLevel subword morphology stem CSR transfer inside CPLM head.")
+    p.add_argument("--cplm-morphology-tokenizer-json", type=Path, default=None,
+                   help="Path to tokenizer.json used to build the static subword morphology stem CSR graph.")
     p.add_argument("--cplm-lexical-data-dir", type=Path, default=None,
                    help="Directory of disjoint uint16 .bin shard(s) (or manifest.json) for CPLM novel lexical memory (zero-mmap streaming).")
     p.add_argument("--cplm-lexical-max-tokens", type=int, default=6_000_000,
@@ -937,20 +950,28 @@ def main(argv=None):
     shared_expert_tuning = args.tune in ("shared-expert", "shared-expert-outputs")
     routers_only_tuning = args.tune == "routers-only"
     cplm_head_tuning = args.tune == "cplm-head"
-    use_native_dtype = low_rank_tuning or ((shared_expert_tuning or routers_only_tuning or cplm_head_tuning) and device.type == "cuda")
+    solo_safe_c3_tuning = args.tune == "solo-safe-c3"
+    use_native_dtype = low_rank_tuning or ((shared_expert_tuning or routers_only_tuning or cplm_head_tuning or solo_safe_c3_tuning) and device.type == "cuda")
     model = OrreryForCausalLM.from_pretrained(args.model, local_files_only=True,
                                              **({"dtype": "auto"} if use_native_dtype else {"dtype": torch.float32}))
+    if getattr(args, "use_cplm_mkn_backoff", False) and getattr(args, "use_cplm_dirichlet_backoff", False):
+        raise ValueError("--use-cplm-mkn-backoff is mutually exclusive with --use-cplm-dirichlet-backoff")
     if (
         getattr(args, "use_cplm_uncertainty_gate", False)
         or getattr(args, "use_cplm_support_tilt", False)
         or getattr(args, "use_cplm_novel_lexical_mem", False)
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
     ) and bool(getattr(args, "no_cplm_induction", False)):
-        raise ValueError("--use-cplm-uncertainty-gate / --use-cplm-support-tilt / --use-cplm-novel-lexical-mem cannot be combined with --no-cplm-induction")
+        raise ValueError("CPLM gating/lexical/morphology flags cannot be combined with --no-cplm-induction")
     if getattr(args, "use_cplm_novel_lexical_mem", False):
         if int(getattr(args, "cplm_lexical_max_tokens", 6_000_000)) < 1:
             raise ValueError(f"--cplm-lexical-max-tokens must be >= 1, got {args.cplm_lexical_max_tokens}")
-        if int(getattr(args, "cplm_lexical_top_k", 32)) < 1:
-            raise ValueError(f"--cplm-lexical-top-k must be >= 1, got {args.cplm_lexical_top_k}")
+        if not (1 <= int(getattr(args, "cplm_lexical_top_k", 32)) <= 256):
+            raise ValueError(f"--cplm-lexical-top-k must be in [1, 256], got {args.cplm_lexical_top_k}")
         if int(getattr(args, "cplm_lexical_min_count", 2)) < 1:
             raise ValueError(f"--cplm-lexical-min-count must be >= 1, got {args.cplm_lexical_min_count}")
         if int(getattr(args, "cplm_lexical_disjoint_skip_tokens", 0)) < 0:
@@ -962,17 +983,37 @@ def main(argv=None):
     elif getattr(args, "cplm_lexical_data_dir", None) is not None:
         raise ValueError("--cplm-lexical-data-dir requires --use-cplm-novel-lexical-mem")
     if (
+        getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+    ) and not (
+        getattr(args, "use_cplm_novel_lexical_mem", False)
+        or bool(getattr(model.config, "cplm_use_novel_lexical_mem", False))
+    ):
+        raise ValueError(
+            "Dirichlet/MKN/skip-bigram/rich-lex-gate require --use-cplm-novel-lexical-mem "
+            "or a checkpoint with cplm_use_novel_lexical_mem=True"
+        )
+    _cli_args = sys.argv[1:] if argv is None else list(argv)
+    _wants_any_cplm = bool(
         getattr(args, "use_cplm_head", False)
+        or getattr(args, "use_cplm_pmi_prior", False)
         or getattr(args, "use_cplm_uncertainty_gate", False)
         or getattr(args, "use_cplm_support_tilt", False)
         or getattr(args, "use_cplm_novel_lexical_mem", False)
-    ):
+        or getattr(args, "use_cplm_dirichlet_backoff", False)
+        or getattr(args, "use_cplm_mkn_backoff", False)
+        or getattr(args, "use_cplm_skip_bigram", False)
+        or getattr(args, "use_cplm_rich_lex_gate", False)
+        or getattr(args, "use_cplm_subword_morphology", False)
+    )
+    if _wants_any_cplm:
         had_cplm = model.cplm_head is not None
-        explicit_lex_k = argv is None and any(a == "--cplm-lexical-top-k" or a.startswith("--cplm-lexical-top-k=") for a in sys.argv[1:]) or (
-            argv is not None and any(a == "--cplm-lexical-top-k" or a.startswith("--cplm-lexical-top-k=") for a in argv)
-        )
+        explicit_cplm_dim = any(a == "--cplm-dim" or a.startswith("--cplm-dim=") for a in _cli_args)
+        explicit_lex_k = any(a == "--cplm-lexical-top-k" or a.startswith("--cplm-lexical-top-k=") for a in _cli_args)
         model.enable_cplm_head(
-            cplm_dim=int(getattr(args, "cplm_dim", 64)) if not had_cplm else None,
+            cplm_dim=int(getattr(args, "cplm_dim", 64)) if (not had_cplm or explicit_cplm_dim) else None,
             use_induction=False if bool(getattr(args, "no_cplm_induction", False)) else (True if not had_cplm else None),
             use_pmi_prior=True if bool(getattr(args, "use_cplm_pmi_prior", False)) else None,
             use_uncertainty_gate=(
@@ -981,16 +1022,66 @@ def main(argv=None):
                     getattr(args, "use_cplm_uncertainty_gate", False)
                     or getattr(args, "use_cplm_support_tilt", False)
                     or getattr(args, "use_cplm_novel_lexical_mem", False)
+                    or getattr(args, "use_cplm_dirichlet_backoff", False)
+                    or getattr(args, "use_cplm_mkn_backoff", False)
+                    or getattr(args, "use_cplm_skip_bigram", False)
+                    or getattr(args, "use_cplm_rich_lex_gate", False)
+                    or getattr(args, "use_cplm_subword_morphology", False)
                 )
                 else None
             ),
             use_support_tilt=True if getattr(args, "use_cplm_support_tilt", False) else None,
             use_novel_lexical_mem=True if getattr(args, "use_cplm_novel_lexical_mem", False) else None,
+            use_dirichlet_backoff=True if getattr(args, "use_cplm_dirichlet_backoff", False) else None,
+            use_mkn_backoff=True if getattr(args, "use_cplm_mkn_backoff", False) else None,
+            use_skip_bigram=True if getattr(args, "use_cplm_skip_bigram", False) else None,
+            use_rich_lex_gate=True if getattr(args, "use_cplm_rich_lex_gate", False) else None,
+            use_subword_morphology=True if getattr(args, "use_cplm_subword_morphology", False) else None,
             lexical_top_k=(
                 int(getattr(args, "cplm_lexical_top_k", 32))
                 if (getattr(args, "use_cplm_novel_lexical_mem", False) and (not had_cplm or explicit_lex_k))
                 else None
             ),
+        )
+    if (
+        model.cplm_head is not None
+        and model.cplm_head.use_subword_morphology
+        and int(model.cplm_head.morph_indptr.numel()) <= 1
+    ):
+        from orrery.cplm_lexical import build_subword_morphology_csr
+
+        tok_json_path: Path | None = getattr(args, "cplm_morphology_tokenizer_json", None)
+        tok_allowed_root: Path | None = None
+        if tok_json_path is None:
+            for cand_dir in (args.tokenizer, args.model):
+                if cand_dir is not None and (Path(cand_dir) / "tokenizer.json").is_file():
+                    tok_allowed_root = Path(cand_dir)
+                    tok_json_path = tok_allowed_root / "tokenizer.json"
+                    break
+        if tok_json_path is None:
+            raise ValueError(
+                "--use-cplm-subword-morphology requires --cplm-morphology-tokenizer-json or a tokenizer.json "
+                "under --tokenizer / --model"
+            )
+        morph_stem, morph_indptr, morph_members = build_subword_morphology_csr(
+            tok_json_path,
+            vocab_size=int(model.config.vocab_size),
+            sep_token_id=getattr(model.config, "bos_token_id", None),
+            allowed_root=tok_allowed_root,
+        )
+        model.cplm_head.set_subword_morphology_csr(
+            stem_of_tok=morph_stem, indptr=morph_indptr, members=morph_members
+        )
+        print(
+            json.dumps(
+                {
+                    "event": "cplm_morphology_built",
+                    "num_classes": int(morph_indptr.numel()) - 1,
+                    "eligible_tokens": int(morph_members.numel()),
+                    "total_bytes": int((morph_stem.numel() + morph_indptr.numel() + morph_members.numel()) * 2),
+                }
+            ),
+            flush=True,
         )
     _needs_post_resume_lex = False
     if model.cplm_head is not None and model.cplm_head.use_novel_lexical_mem:
@@ -1063,6 +1154,7 @@ def main(argv=None):
         "shared-expert-outputs",
         "routers-only",
         "cplm-head",
+        "solo-safe-c3",
     )
     if low_rank_tuning and device.type == "cuda" and next(model.parameters()).dtype != torch.bfloat16:
         raise ValueError("Sparse low-rank CUDA training requires a BF16 source export")
@@ -1085,13 +1177,15 @@ def main(argv=None):
             tuning_counts = configure_routers_only(model)
         elif cplm_head_tuning:
             tuning_counts = configure_cplm_head(model)
+        elif solo_safe_c3_tuning:
+            tuning_counts = configure_solo_safe_c3(model)
         else:
             tuning_counts = configure_sparse_expert_outputs(model)
         # This transfer temporarily detaches the CPU lookup table so it never
         # allocates a GPU copy. Every routed expert participates in this mode.
         from orrery.train_lm import place_model_on_device
         place_model_on_device(model, device, "cpu" if model.model.engram is not None else "off")
-        if (shared_expert_tuning or routers_only_tuning or cplm_head_tuning) and device.type == "cuda":
+        if (shared_expert_tuning or routers_only_tuning or cplm_head_tuning or solo_safe_c3_tuning) and device.type == "cuda":
             promoted_dtypes = promote_trainable_to_fp32(model)
     else:
         model.to(device)
@@ -1130,7 +1224,7 @@ def main(argv=None):
     if sparse_tuning:
         objective = (
             "assistant_token_cross_entropy"
-            if (shared_expert_tuning or cplm_head_tuning)
+            if (shared_expert_tuning or cplm_head_tuning or solo_safe_c3_tuning)
             else "assistant_token_cross_entropy_plus_router_load_balance"
         )
         config.update(base_model=(lowrank_base_identity(args.model) if low_rank_tuning else base_model_identity(args.model)), trainable_parameters=tuning_counts,

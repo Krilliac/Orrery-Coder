@@ -15,6 +15,7 @@ __all__ = [
     "configure_cplm_head",
     "configure_routers_only",
     "configure_shared_expert",
+    "configure_solo_safe_c3",
     "configure_sparse_expert_outputs",
     "load_sparse_parameter_state",
     "promote_trainable_to_fp32",
@@ -190,6 +191,97 @@ def configure_shared_expert(model, *, outputs_only: bool = False) -> dict[str, i
         "trainable": shared_count,
         "frozen": total - shared_count,
         "total": total,
+        "routed_blocks": len(modules),
+    }
+
+
+def configure_solo_safe_c3(model) -> dict[str, int]:
+    """Freeze backbone, experts, shared_expert, and domain_posterior_proj; train only C3 ordinary-dispatch params.
+
+    Trainable parameters: ``router``, ``router_domain_bias``, ``router_logit_bias``, ``router_log_temp``,
+    ``ordinary_adapter_v``, and ``ordinary_adapter_u`` (promoted to FP32).
+    """
+    if int(getattr(model.config, "num_experts", 1) or 1) <= 1:
+        raise ValueError("--tune solo-safe-c3 requires a model with routed experts (num_experts > 1)")
+    modules = [
+        module
+        for module in model.modules()
+        if isinstance(module, FlexOlmoMoEFFN) and module.num_experts > 1
+    ]
+    if not modules:
+        raise ValueError("--tune solo-safe-c3 requires at least one routed MoE block")
+    has_c3 = any(
+        getattr(m, "router_domain_bias", None) is not None
+        or getattr(m, "ordinary_adapter_v", None) is not None
+        for m in modules
+    )
+    if not has_c3:
+        raise ValueError(
+            "--tune solo-safe-c3 requires moe_use_domain_posterior_router=True or "
+            "moe_ordinary_shared_adapter_rank > 0 on the model"
+        )
+    model.requires_grad_(False)
+    router_count = posterior_count = adapter_count = 0
+    for module in modules:
+        module._active_branch_expert = None
+        module._force_active_branch_weight = None
+        module.reset_expert_load_stats_()
+        router_dev = module.router.weight.device
+        if router_dev.type != "meta":
+            for expert in module.experts:
+                first_p = next(expert.parameters(), None)
+                if first_p is not None and first_p.device != router_dev:
+                    expert.to(device=router_dev)
+        module.router.requires_grad_(True)
+        if module.router.weight.dtype != torch.float32 and module.router.weight.device.type != "meta":
+            module.router.weight.data = module.router.weight.data.to(dtype=torch.float32)
+        router_count += sum(param.numel() for param in module.router.parameters())
+
+        # Domain predictor stays frozen by design; only bias/temperature calibration heads train.
+        dom_proj = getattr(module, "domain_posterior_proj", None)
+        if dom_proj is not None:
+            dom_proj.requires_grad_(False)
+            if dom_proj.weight.device.type != "meta":
+                dom_proj.float()
+        for attr in ("router_domain_bias", "router_logit_bias", "router_log_temp"):
+            obj = getattr(module, attr, None)
+            if obj is None:
+                continue
+            if isinstance(obj, torch.nn.Parameter):
+                if obj.dtype != torch.float32 and obj.device.type != "meta":
+                    obj.data = obj.data.to(dtype=torch.float32)
+                obj.requires_grad_(True)
+                obj._no_weight_decay = True
+                posterior_count += obj.numel()
+            else:
+                if obj.weight.device.type != "meta":
+                    obj.float()
+                obj.requires_grad_(True)
+                for p in obj.parameters():
+                    p._no_weight_decay = True
+                    posterior_count += p.numel()
+        for attr in ("ordinary_adapter_v", "ordinary_adapter_u"):
+            obj = getattr(module, attr, None)
+            if obj is None:
+                continue
+            if obj.weight.device.type != "meta":
+                obj.float()
+            obj.requires_grad_(True)
+            for p in obj.parameters():
+                adapter_count += p.numel()
+    if getattr(model, "model", None) is not None and model.model.engram is not None:
+        model.model.engram.place_table_on_cpu()
+        model.config.engram_device = "cpu"
+    total = sum(param.numel() for param in model.parameters())
+    trainable_count = router_count + posterior_count + adapter_count
+    return {
+        "trainable": trainable_count,
+        "frozen": total - trainable_count,
+        "total": total,
+        "routers": router_count,
+        "posterior_router": posterior_count,
+        "ordinary_adapter": adapter_count,
+        "expert_outputs": 0,
         "routed_blocks": len(modules),
     }
 
