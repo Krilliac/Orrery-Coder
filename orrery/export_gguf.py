@@ -1487,7 +1487,12 @@ def export_orrery_to_gguf(
             use_subword_morph_cfg = bool(cfg.get("cplm_use_subword_morphology", False))
             use_induction_cfg = bool(cfg.get("cplm_use_induction", True))
             use_uncertainty_gate_cfg = bool(cfg.get("cplm_use_uncertainty_gate", False))
-            lex_top_k_cfg = int(cfg.get("cplm_lexical_top_k", 32))
+            raw_lex_top_k = cfg.get("cplm_lexical_top_k", 32)
+            if isinstance(raw_lex_top_k, bool) or not isinstance(raw_lex_top_k, int) or not (1 <= raw_lex_top_k <= 256):
+                raise ValueError(
+                    f"export_gguf: cplm_lexical_top_k must be an int in [1, 256], got {raw_lex_top_k!r}"
+                )
+            lex_top_k_cfg = raw_lex_top_k
             if use_mkn_backoff_cfg and use_dirichlet_backoff_cfg:
                 raise ValueError(
                     "export_gguf: cplm_use_mkn_backoff=True is mutually exclusive with cplm_use_dirichlet_backoff=True."

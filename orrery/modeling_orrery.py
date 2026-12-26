@@ -4152,53 +4152,167 @@ def fuse_projection_state_dict(
 
 
 def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
-    """Cheap header-only check: True iff a local checkpoint dir holds fused GQA qkv_proj or SwiGLU gate_up_proj."""
-    cfg_path = ckpt_dir / "config.json"
-    if not cfg_path.is_file():
+    """Cheap header-only, zero-mmap check: True iff a local checkpoint dir holds fused qkv_proj or gate_up_proj."""
+    import pickletools as _pickletools
+    import stat as _stat
+    import zipfile as _zipfile
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+
+    _max_header_bytes = 16 * 1024 * 1024
+    _rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+    def _extract_pickle_keys_safe(pkl_bytes: bytes) -> list[str]:
+        """Extract string literals from PyTorch pickle opcodes without executing pickle code."""
+        extracted: list[str] = []
+        for opcode, arg, _pos in _pickletools.genops(pkl_bytes):
+            if opcode.name in ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE") and isinstance(arg, str):
+                extracted.append(arg)
+        return extracted
+
+    if not os.path.lexists(ckpt_dir):
         return False
+    _assert_no_symlink_or_reparse_chain(ckpt_dir, label="checkpoint directory")
+    cbase = os.path.normcase(os.path.realpath(str(ckpt_dir)))
+    cpfx = cbase if cbase.endswith(os.sep) else cbase + os.sep
+
+    cfg_path = ckpt_dir / "config.json"
+    if not os.path.lexists(cfg_path):
+        return False
+    _assert_no_symlink_or_reparse_chain(cfg_path, label="checkpoint config.json")
+    cfg_real = os.path.normcase(os.path.realpath(str(cfg_path)))
+    if not cfg_real.startswith(cpfx) or os.path.dirname(cfg_real) != cbase:
+        raise ValueError(f"Checkpoint config.json resolves outside {cbase}")
+    cfg_fd = os.open(cfg_real, _rd_flags)
     try:
-        cfg_dict = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_st = os.fstat(cfg_fd)
+        if not _stat.S_ISREG(cfg_st.st_mode):
+            raise ValueError(f"Checkpoint config.json is not a regular file: {cfg_path}")
+        if int(cfg_st.st_size) > _max_header_bytes:
+            raise ValueError(f"Checkpoint config.json exceeds 16 MiB cap: {cfg_path}")
+        with os.fdopen(cfg_fd, "rb", closefd=False) as cfg_fh:
+            cfg_bytes = cfg_fh.read(_max_header_bytes + 1)
+    finally:
+        os.close(cfg_fd)
+    if len(cfg_bytes) > _max_header_bytes:
+        raise ValueError(f"Checkpoint config.json exceeds 16 MiB cap: {cfg_path}")
+    try:
+        cfg_dict = json.loads(cfg_bytes.decode("utf-8"))
     except Exception:
         return False
+    if not isinstance(cfg_dict, dict):
+        return False
+
     gqa_prefixes = _gqa_layer_prefixes(cfg_dict)
     keys: list[str] = []
     index_path = ckpt_dir / "model.safetensors.index.json"
     single_st = ckpt_dir / "model.safetensors"
     single_bin = ckpt_dir / "pytorch_model.bin"
-    if index_path.is_file():
-        from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
-        import stat as _stat
-
-        _assert_no_symlink_or_reparse_chain(ckpt_dir, label="checkpoint directory")
+    if os.path.lexists(index_path):
         _assert_no_symlink_or_reparse_chain(index_path, label="checkpoint index")
-        cbase = os.path.normcase(os.path.realpath(str(ckpt_dir)))
-        cpfx = cbase if cbase.endswith(os.sep) else cbase + os.sep
         idx_real = os.path.normcase(os.path.realpath(str(index_path)))
         if not idx_real.startswith(cpfx) or os.path.dirname(idx_real) != cbase:
             raise ValueError(f"Checkpoint index resolves outside {cbase}")
-        idx_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        idx_fd = os.open(idx_real, idx_flags)
+        idx_fd = os.open(idx_real, _rd_flags)
         try:
-            if not _stat.S_ISREG(os.fstat(idx_fd).st_mode):
+            idx_st = os.fstat(idx_fd)
+            if not _stat.S_ISREG(idx_st.st_mode):
                 raise ValueError(f"Checkpoint index is not a regular file: {index_path}")
+            if int(idx_st.st_size) > _max_header_bytes:
+                raise ValueError(f"Checkpoint index exceeds 16 MiB cap: {index_path}")
             with os.fdopen(idx_fd, "rb", closefd=False) as idx_fh:
-                idx_bytes = idx_fh.read(16 * 1024 * 1024 + 1)
+                idx_bytes = idx_fh.read(_max_header_bytes + 1)
         finally:
             os.close(idx_fd)
-        if len(idx_bytes) > 16 * 1024 * 1024:
+        if len(idx_bytes) > _max_header_bytes:
             raise ValueError(f"Checkpoint index exceeds 16 MiB cap: {index_path}")
-        idx = json.loads(idx_bytes.decode("utf-8"))
+        try:
+            idx = json.loads(idx_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Malformed checkpoint index JSON in {index_path}: {exc}") from exc
         if not isinstance(idx, dict):
             raise ValueError(f"Invalid checkpoint index root in {index_path}: expected dict")
-        keys = list((idx.get("weight_map") or {}).keys())
-    elif single_st.is_file():
-        from safetensors import safe_open
-
-        with safe_open(str(single_st), framework="pt", device="cpu") as h:
-            keys = list(h.keys())
-    elif single_bin.is_file():
-        raw_sd = torch.load(single_bin, map_location="cpu", weights_only=True)
-        keys = list(raw_sd.keys()) if isinstance(raw_sd, dict) else []
+        weight_map = idx.get("weight_map")
+        keys = [k for k in weight_map.keys() if isinstance(k, str)] if isinstance(weight_map, dict) else []
+    elif os.path.lexists(single_st):
+        _assert_no_symlink_or_reparse_chain(single_st, label="checkpoint safetensors")
+        st_real = os.path.normcase(os.path.realpath(str(single_st)))
+        if not st_real.startswith(cpfx) or os.path.dirname(st_real) != cbase:
+            raise ValueError(f"Checkpoint safetensors resolves outside {cbase}")
+        st_fd = os.open(st_real, _rd_flags)
+        try:
+            st_stat = os.fstat(st_fd)
+            if not _stat.S_ISREG(st_stat.st_mode):
+                raise ValueError(f"Checkpoint safetensors is not a regular file: {single_st}")
+            st_size = int(st_stat.st_size)
+            if st_size < 8:
+                raise ValueError(f"Checkpoint safetensors header truncated ({st_size} bytes): {single_st}")
+            with os.fdopen(st_fd, "rb", closefd=False) as st_fh:
+                len_buf = st_fh.read(8)
+                if len(len_buf) != 8:
+                    raise ValueError(f"Checkpoint safetensors header length truncated: {single_st}")
+                (hdr_len,) = struct.unpack("<Q", len_buf)
+                if hdr_len < 1 or hdr_len > _max_header_bytes:
+                    raise ValueError(f"Checkpoint safetensors header length out of bounds ({hdr_len}): {single_st}")
+                if 8 + hdr_len > st_size:
+                    raise ValueError(f"Checkpoint safetensors header exceeds file size ({hdr_len} > {st_size - 8}): {single_st}")
+                hdr_bytes = st_fh.read(hdr_len)
+        finally:
+            os.close(st_fd)
+        if len(hdr_bytes) != hdr_len:
+            raise ValueError(f"Checkpoint safetensors header truncated during read: {single_st}")
+        try:
+            hdr_obj = json.loads(hdr_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Malformed safetensors JSON header in {single_st}: {exc}") from exc
+        if not isinstance(hdr_obj, dict):
+            raise ValueError(f"Invalid safetensors header root in {single_st}: expected dict")
+        keys = [k for k in hdr_obj.keys() if isinstance(k, str) and k != "__metadata__"]
+    elif os.path.lexists(single_bin):
+        _assert_no_symlink_or_reparse_chain(single_bin, label="checkpoint pytorch_model.bin")
+        bin_real = os.path.normcase(os.path.realpath(str(single_bin)))
+        if not bin_real.startswith(cpfx) or os.path.dirname(bin_real) != cbase:
+            raise ValueError(f"Checkpoint pytorch_model.bin resolves outside {cbase}")
+        bin_fd = os.open(bin_real, _rd_flags)
+        try:
+            bin_stat = os.fstat(bin_fd)
+            if not _stat.S_ISREG(bin_stat.st_mode):
+                raise ValueError(f"Checkpoint pytorch_model.bin is not a regular file: {single_bin}")
+            bin_size = int(bin_stat.st_size)
+            with os.fdopen(bin_fd, "rb", closefd=False) as bin_fh:
+                if _zipfile.is_zipfile(bin_fh):
+                    bin_fh.seek(0)
+                    try:
+                        with _zipfile.ZipFile(bin_fh, "r") as zf:
+                            pkl_infos = [
+                                info
+                                for info in zf.infolist()
+                                if info.filename == "data.pkl" or info.filename.endswith("/data.pkl")
+                            ]
+                            if not pkl_infos:
+                                raise ValueError(f"Checkpoint pytorch_model.bin missing data.pkl: {single_bin}")
+                            pkl_info = pkl_infos[0]
+                            if pkl_info.file_size > _max_header_bytes:
+                                raise ValueError(
+                                    f"Checkpoint pytorch_model.bin data.pkl exceeds 16 MiB cap: {single_bin}"
+                                )
+                            with zf.open(pkl_info, "r") as pkl_fh:
+                                pkl_bytes = pkl_fh.read(_max_header_bytes + 1)
+                    except _zipfile.BadZipFile as exc:
+                        raise ValueError(f"Malformed checkpoint zip archive {single_bin}: {exc}") from exc
+                    if len(pkl_bytes) > _max_header_bytes:
+                        raise ValueError(f"Checkpoint pytorch_model.bin data.pkl exceeds 16 MiB cap: {single_bin}")
+                    try:
+                        keys = _extract_pickle_keys_safe(pkl_bytes)
+                    except Exception as exc:
+                        raise ValueError(f"Malformed pickle metadata in {single_bin}: {exc}") from exc
+                else:
+                    if bin_size > _max_header_bytes:
+                        raise ValueError(f"Legacy checkpoint pytorch_model.bin exceeds 16 MiB cap: {single_bin}")
+                    bin_fh.seek(0)
+                    raw_sd = torch.load(bin_fh, map_location="cpu", weights_only=True, mmap=False)
+                    keys = [k for k in raw_sd.keys() if isinstance(k, str)] if isinstance(raw_sd, dict) else []
+        finally:
+            os.close(bin_fd)
     for raw_key in keys:
         clean = ".".join(part for part in raw_key.split(".") if part != "_orig_mod")
         if clean.endswith(".gate_up_proj.weight"):

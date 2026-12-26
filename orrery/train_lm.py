@@ -6203,6 +6203,150 @@ def _resume_schedule_report(
     }
 
 
+def _startup_rocm_tunableop(
+    tunableop_file: str | Path | None,
+    *,
+    tuning: bool,
+    is_rocm_fn: Callable[[], bool] | None = None,
+    configure_fn: Callable[..., dict[str, str]] | None = None,
+    load_csv_fn: Callable[[str | Path], int] | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Configure ROCm TunableOp at trainer startup, using explicit replay loader only in replay-only mode."""
+    if is_rocm_fn is None:
+        from orrery.low_precision import _is_rocm as is_rocm_fn
+    if configure_fn is None:
+        from orrery.fused_rocm_ops import configure_rocm_tunableop as configure_fn
+    if load_csv_fn is None:
+        from orrery.low_precision import load_rocm_tunableop_csv as load_csv_fn
+
+    target_env = os.environ if environ is None else environ
+    replay_mode = tunableop_file is not None and not bool(tuning) and bool(is_rocm_fn())
+    if replay_mode:
+        env_updates = configure_fn(tunableop_file, tuning=False, environ=target_env)
+        target_env.update(env_updates)
+        loaded_n = int(load_csv_fn(tunableop_file))
+        result = dict(env_updates)
+        result["TUNABLEOP_MODE"] = "replay"
+        result["TUNABLEOP_REPLAY_LOADER"] = "load_rocm_tunableop_csv"
+        result["TUNABLEOP_LOADED_ENTRIES"] = str(loaded_n)
+        result["TUNABLEOP_READ_STATUS"] = "ok" if loaded_n > 0 else "empty"
+        return result
+
+    env_updates = configure_fn(tunableop_file, tuning=bool(tuning), environ=environ)
+    result = dict(env_updates)
+    result["TUNABLEOP_MODE"] = "tuning" if bool(tuning) else "configured"
+    result["TUNABLEOP_REPLAY_LOADER"] = "skipped"
+    return result
+
+
+def _collect_ocp_fp8_cache_telemetry(
+    model: torch.nn.Module,
+    *,
+    active: bool,
+    precision_mode: str,
+    state: dict[str, Any],
+    get_stats_fn: Callable[[torch.nn.Module], Mapping[str, int]] | None,
+) -> dict[str, Any] | None:
+    """Collect rank-local cumulative and interval-delta OCP FP8 weight/scale cache stats."""
+    if not active or get_stats_fn is None:
+        if state.get("active") or state.get("precision_mode") != precision_mode:
+            state["active"] = False
+            state["precision_mode"] = precision_mode
+            state["baseline"] = None
+        return None
+    unwrapped = unwrap_model(model)
+    raw = get_stats_fn(unwrapped)
+    modules = int(raw.get("modules", 0))
+    hits = int(raw.get("hits", 0))
+    misses = int(raw.get("misses", 0))
+    invalidations = int(raw.get("invalidations", 0))
+
+    prev_active = bool(state.get("active", False))
+    prev_mode = state.get("precision_mode")
+    baseline = state.get("baseline")
+    mode_changed = prev_mode is not None and prev_mode != precision_mode
+    baseline_reset = False
+
+    if not prev_active or baseline is None or mode_changed:
+        if mode_changed:
+            d_hits = d_misses = d_invalidations = 0
+            baseline_reset = True
+        else:
+            d_hits = hits
+            d_misses = misses
+            d_invalidations = invalidations
+    else:
+        prev_h = int(baseline.get("hits", 0))
+        prev_m = int(baseline.get("misses", 0))
+        prev_i = int(baseline.get("invalidations", 0))
+        if hits < prev_h or misses < prev_m or invalidations < prev_i:
+            d_hits = hits
+            d_misses = misses
+            d_invalidations = invalidations
+            baseline_reset = True
+        else:
+            d_hits = hits - prev_h
+            d_misses = misses - prev_m
+            d_invalidations = invalidations - prev_i
+
+    state["active"] = True
+    state["precision_mode"] = precision_mode
+    state["baseline"] = {"hits": hits, "misses": misses, "invalidations": invalidations}
+    out: dict[str, Any] = {
+        "scope": "rank_local",
+        "precision_mode": precision_mode,
+        "modules": modules,
+        "hits": hits,
+        "misses": misses,
+        "invalidations": invalidations,
+        "delta_hits": d_hits,
+        "delta_misses": d_misses,
+        "delta_invalidations": d_invalidations,
+    }
+    if baseline_reset:
+        out["baseline_reset"] = True
+    return out
+
+
+def _collect_pkm_dead_slot_stats(model: torch.nn.Module) -> dict[str, Any] | None:
+    """Collect rank-local ``since_load`` PKM slot utilization across enabled non-meta PKM modules."""
+    unwrapped = unwrap_model(model)
+    modules = 0
+    skipped_meta = 0
+    total_active = 0
+    total_slots = 0
+    for mod in unwrapped.modules():
+        stats_fn = getattr(mod, "dead_slot_stats", None)
+        hit_counts = getattr(mod, "slot_hit_counts", None)
+        if not callable(stats_fn) or not isinstance(hit_counts, torch.Tensor):
+            continue
+        if not bool(getattr(mod, "enabled", True)):
+            continue
+        if hit_counts.is_meta or hit_counts.device.type == "meta":
+            skipped_meta += 1
+            continue
+        st = stats_fn()
+        mod_total = int(st.get("total_slots", 0))
+        mod_active = int(st.get("active_slots", 0))
+        total_slots += max(0, mod_total)
+        total_active += max(0, min(mod_active, max(0, mod_total)))
+        modules += 1
+    if modules == 0:
+        return None
+    total_dead = max(0, total_slots - total_active)
+    return {
+        "window": "since_load",
+        "scope": "rank_local",
+        "modules": modules,
+        "skipped_meta_modules": skipped_meta,
+        "active_slots": total_active,
+        "total_slots": total_slots,
+        "dead_slots": total_dead,
+        "dead_slot_pct": round(100.0 * total_dead / max(1, total_slots), 2),
+    }
+
+
 def cli_main(argv: list[str] | None = None) -> int:
     """Process exit code of a command-line run: 0, ``TOKS_COLLAPSE_EXIT_CODE`` for a collapse exit, or
     ``LINEAGE_REFUSED_EXIT_CODE`` when the run's lineage was refused at start-up (nothing was written)."""
@@ -6389,9 +6533,7 @@ def _main_body(
 
     rocm_tunableop_env: dict[str, str] | None = None
     if getattr(args, "tunableop_file", None) is not None or getattr(args, "tunableop_tuning", False):
-        from orrery.fused_rocm_ops import configure_rocm_tunableop
-
-        rocm_tunableop_env = configure_rocm_tunableop(
+        rocm_tunableop_env = _startup_rocm_tunableop(
             getattr(args, "tunableop_file", None),
             tuning=bool(getattr(args, "tunableop_tuning", False)),
         )
@@ -7067,7 +7209,9 @@ def _main_body(
     ocp_fp8_converted = 0
     ocp_fp8_currently_enabled = False
     cache_w_scales = False
-    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = refresh_ocp_fp8_weight_scales = None
+    cache_fp8_w = False
+    ocp_fp8_cache_telemetry_state: dict[str, Any] = {}
+    ocp_fp8_should_decay = ocp_fp8_should_decay_tokens = set_ocp_fp8_enabled = bump_ocp_fp8_weight_generation = refresh_ocp_fp8_weight_scales = get_ocp_fp8_weight_scale_cache_stats = None
     sr_bf16_report: dict[str, Any] | None = None
 
     fp8_converted = 0
@@ -7077,6 +7221,7 @@ def _main_body(
         from orrery.lowprec_training import (
             bump_ocp_fp8_weight_generation,
             convert_to_ocp_fp8_linear,
+            get_ocp_fp8_weight_scale_cache_stats,
             is_rocm_rdna4_device,
             ocp_fp8_should_decay,
             ocp_fp8_should_decay_tokens,
@@ -9557,6 +9702,14 @@ def _main_body(
                         f"tok={tokens_seen:,} | {session_tps:,.0f} tok/s | wall={total_wall_now:.1f}s",
                         flush=True,
                     )
+                    fp8_cache_stats = _collect_ocp_fp8_cache_telemetry(
+                        model,
+                        active=bool(ocp_fp8_currently_enabled and (cache_w_scales or cache_fp8_w)),
+                        precision_mode=(str(lowprec_opts["ocp_fp8_recipe"]) if ocp_fp8_currently_enabled else "bf16"),
+                        state=ocp_fp8_cache_telemetry_state,
+                        get_stats_fn=get_ocp_fp8_weight_scale_cache_stats,
+                    )
+                    pkm_slot_stats = _collect_pkm_dead_slot_stats(model)
                     _log_event(
                         "train",
                         step=steps_completed,
@@ -9575,6 +9728,8 @@ def _main_body(
                         **(_nfd.micro_loss_fields(micro_losses) if (_nfd is not None and micro_losses) else {}),
                         clip_frac=round(clip_window["clipped"] / clip_window["steps"], 4) if clip_window["steps"] else None,
                         **({"nonfinite_skipped_total": nonfinite_skipped_total} if nonfinite_skipped_total else {}),
+                        **({"ocp_fp8_weight_scale_cache": fp8_cache_stats} if fp8_cache_stats is not None else {}),
+                        **({"pkm_dead_slots": pkm_slot_stats} if pkm_slot_stats is not None else {}),
                         **cuda_memory_fields(device),
                         **({"family_mix": shard_loader.family_stats()} if isinstance(shard_loader, MixedFamilyLoader) else {}),
                     )

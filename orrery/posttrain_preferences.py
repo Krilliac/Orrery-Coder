@@ -1281,7 +1281,7 @@ def main(argv=None):
         restore_param_dtypes(policy, promoted_dtypes)
     if args.fused_projections:
         policy.unfuse_projections()
-    export_model(policy, tokenizer, args.out / "last", metadata)
+    export_model(policy, tokenizer, args.out / "last", metadata, lexical_receipt_sources=(args.out, args.model))
     if args.fused_projections:
         policy.fuse_projections()
     if sparse_tuning:
@@ -1295,7 +1295,7 @@ def main(argv=None):
         load_router_pi_integrals(policy, best_pi_integrals)
     if args.fused_projections:
         policy.unfuse_projections()
-    export_model(policy, tokenizer, args.out / "best", metadata)
+    export_model(policy, tokenizer, args.out / "best", metadata, lexical_receipt_sources=(args.out, args.model))
     log({"event": "complete", "step": step, "best_step": best_step, "export": str(args.out / "best")})
     return metadata
 

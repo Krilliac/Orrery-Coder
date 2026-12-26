@@ -755,18 +755,39 @@ _ALLOWED_LEX_RECEIPT_KEYS = (
 )
 
 
+def _extract_live_lexical_buffers(model: object) -> dict[str, torch.Tensor]:
+    """Collect live ``cplm_head.lex_{uni,bi,skip}_{keys,ids,cnts}`` tensors from an unwrapped model."""
+    out: dict[str, torch.Tensor] = {}
+    if model is None or not hasattr(model, "state_dict"):
+        return out
+    sd = model.state_dict()
+    for raw_k, t in sd.items():
+        clean_k = ".".join(p for p in str(raw_k).split(".") if p != "_orig_mod")
+        for grp in ("uni", "bi", "skip"):
+            for sfx in ("keys", "ids", "cnts"):
+                target = f"cplm_head.lex_{grp}_{sfx}"
+                if clean_k == target and isinstance(t, torch.Tensor):
+                    out[target] = t
+    return out
+
+
 def _copy_cplm_lexical_receipt_if_present(
     pending: Path,
     *,
     preferred_sources: tuple[Path, ...] = (),
+    model: object | None = None,
 ) -> None:
     """Copy a verified, sanitized ``cplm_lexical_receipt.json`` into a release dir (zero-mmap, symlink-safe)."""
     from orrery.cplm_lexical import (
         _assert_no_symlink_or_reparse_chain,
         compute_lexical_receipt_body_sha256,
+        compute_lexical_table_sha256,
         read_json_file_bounded,
     )
 
+    _assert_no_symlink_or_reparse_chain(pending, label="export staging directory")
+    pending_base = os.path.normcase(os.path.realpath(str(pending)))
+    pending_prefix = pending_base if pending_base.endswith(os.sep) else pending_base + os.sep
     for src_dir in preferred_sources:
         src_root = Path(src_dir)
         _assert_no_symlink_or_reparse_chain(src_root, label="lexical receipt source directory")
@@ -791,10 +812,63 @@ def _copy_cplm_lexical_receipt_if_present(
         expected_sha = compute_lexical_receipt_body_sha256(receipt_obj)
         if not isinstance(rc_sha, str) or rc_sha != expected_sha:
             raise ValueError(f"CPLM lexical receipt SHA-256 mismatch in {candidate}")
+        if "lexical_table_sha256" in receipt_obj and model is not None:
+            rc_tbl_sha = receipt_obj.get("lexical_table_sha256")
+            if not isinstance(rc_tbl_sha, str) or not _EXPORT_SHA256_RE.fullmatch(rc_tbl_sha):
+                raise ValueError(f"CPLM lexical receipt has invalid lexical_table_sha256 in {candidate}")
+            live_lex = _extract_live_lexical_buffers(model)
+            has_core_lex = all(
+                f"cplm_head.lex_{grp}_{sfx}" in live_lex
+                for grp in ("uni", "bi")
+                for sfx in ("keys", "ids", "cnts")
+            )
+            if live_lex and not has_core_lex:
+                raise ValueError(f"Partial CPLM lexical buffers on model when verifying {candidate}")
+            if not live_lex:
+                model_cfg = getattr(model, "config", None)
+                expects_lex = bool(
+                    getattr(model_cfg, "cplm_use_novel_lexical_mem", False)
+                    or getattr(model_cfg, "use_cplm_novel_lexical_mem", False)
+                )
+                if expects_lex:
+                    raise ValueError(f"Missing expected CPLM lexical buffers on model when verifying {candidate}")
+                return
+            if any(t.is_meta for t in live_lex.values()):
+                raise ValueError(f"Cannot verify lexical_table_sha256 against meta tensors for {candidate}")
+            live_tbl_sha = compute_lexical_table_sha256(live_lex)
+            if rc_tbl_sha != live_tbl_sha:
+                raise ValueError(
+                    f"CPLM lexical receipt table digest mismatch in {candidate}: "
+                    f"receipt={rc_tbl_sha}, model={live_tbl_sha}"
+                )
         sanitized = {k: receipt_obj[k] for k in _ALLOWED_LEX_RECEIPT_KEYS if k in receipt_obj}
         sanitized["receipt_sha256"] = compute_lexical_receipt_body_sha256(sanitized)
         out_path = pending / "cplm_lexical_receipt.json"
-        out_path.write_text(json.dumps(sanitized, indent=2) + "\n", encoding="utf-8")
+        if os.path.lexists(out_path):
+            _assert_no_symlink_or_reparse_chain(out_path, label="destination cplm_lexical_receipt.json")
+        out_real = os.path.normcase(os.path.realpath(str(out_path)))
+        if not out_real.startswith(pending_prefix) or os.path.dirname(out_real) != pending_base:
+            raise ValueError(f"Receipt destination path resolves outside {pending_base}: {out_path}")
+        tmp_path = pending / f".cplm_lexical_receipt.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        tmp_real = os.path.normcase(os.path.realpath(str(tmp_path)))
+        if not tmp_real.startswith(pending_prefix) or os.path.dirname(tmp_real) != pending_base:
+            raise ValueError(f"Receipt staging path resolves outside {pending_base}: {tmp_path}")
+        payload_bytes = (json.dumps(sanitized, indent=2) + "\n").encode("utf-8")
+        wr_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        wr_fd = os.open(tmp_real, wr_flags, 0o644)
+        replaced = False
+        try:
+            try:
+                with os.fdopen(wr_fd, "wb", closefd=False) as fh:
+                    fh.write(payload_bytes)
+            finally:
+                os.close(wr_fd)
+            os.replace(tmp_real, out_real)
+            replaced = True
+        finally:
+            if not replaced:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_real)
         return
 
 
@@ -1019,7 +1093,7 @@ def export_model(model, tokenizer, directory: Path, metadata: dict, *, lexical_r
         raw.save_pretrained(pending, safe_serialization=True)
         tokenizer.save_pretrained(pending)
         if lexical_receipt_sources:
-            _copy_cplm_lexical_receipt_if_present(pending, preferred_sources=lexical_receipt_sources)
+            _copy_cplm_lexical_receipt_if_present(pending, preferred_sources=lexical_receipt_sources, model=raw)
         copy_remote_code(pending)
         scrub_release_files(pending)
         problems = audit_release_json(pending)
