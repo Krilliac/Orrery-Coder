@@ -1172,6 +1172,8 @@ def export_orrery_to_gguf(
     role: str = "auto",
     write_modelfile: bool = True,
     cplm_lex_format: str = "csr_v1",
+    richgate_receipt: Path | None = None,
+    allowed_root: Path | None = None,
 ) -> dict[str, Any]:
     """Export an Orrery HF checkpoint directory to a GGUF v3 file.
 
@@ -1536,6 +1538,8 @@ def export_orrery_to_gguf(
         cplm_sidecar_bytes = 0
         cplm_raw_bytes: bytes | None = None
         cplm_lex_meta_summary: dict[str, str] = {}
+        if not bool(cfg.get("use_cplm_head", False)) and richgate_receipt is not None:
+            raise ValueError("Cannot apply --richgate-receipt: checkpoint has use_cplm_head=False")
         if bool(cfg.get("use_cplm_head", False)):
             import hashlib as _hashlib
 
@@ -1978,6 +1982,63 @@ def export_orrery_to_gguf(
                 if isinstance(_min_cnt, int) and not isinstance(_min_cnt, bool) and _min_cnt >= 1:
                     cplm_meta["orrery_cplm_lex_min_count"] = str(_min_cnt)
 
+            if richgate_receipt is not None:
+                import stat as _rg_stat
+                from orrery.cplm_lexical import (
+                    CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA,
+                    _assert_no_symlink_or_reparse_chain as _rg_check_chain,
+                    build_cplm_lex_activation_envelope,
+                )
+
+                rg_root_raw = Path(allowed_root) if allowed_root is not None else ckpt_dir
+                _rg_check_chain(rg_root_raw, label="CPLM richgate allowed_root")
+                rg_root_real = os.path.realpath(str(rg_root_raw))
+                rg_root_pfx = rg_root_real if rg_root_real.endswith(os.sep) else rg_root_real + os.sep
+                rg_root_pfx_nc = os.path.normcase(rg_root_pfx)
+                rg_path = Path(richgate_receipt)
+                _rg_check_chain(rg_path, label="CPLM richgate receipt", allowed_root=rg_root_real)
+                rg_real = os.path.realpath(str(rg_path))
+                if not rg_real.startswith(rg_root_pfx) or not os.path.normcase(rg_real).startswith(rg_root_pfx_nc):
+                    raise ValueError(f"CPLM richgate receipt escapes allowed_root: {rg_path}")
+                rg_fd = os.open(
+                    rg_real, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                )
+                try:
+                    rg_st = os.fstat(rg_fd)
+                    if not _rg_stat.S_ISREG(rg_st.st_mode):
+                        raise ValueError(f"CPLM richgate receipt is not a regular file: {rg_path}")
+                    rg_sz = int(rg_st.st_size)
+                    if rg_sz <= 0 or rg_sz > 1_048_576:
+                        raise ValueError(f"CPLM richgate receipt size out of bounds ({rg_sz} bytes): {rg_path}")
+                    with os.fdopen(rg_fd, "rb", closefd=False) as _rfh:
+                        rg_raw = _rfh.read(rg_sz + 1)
+                    if len(rg_raw) != rg_sz:
+                        raise ValueError(f"CPLM richgate receipt size changed during read: {rg_path}")
+                finally:
+                    os.close(rg_fd)
+                try:
+                    rg_doc = json.loads(rg_raw.decode("utf-8"))
+                except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+                    raise ValueError(f"Malformed JSON in CPLM richgate receipt: {exc}") from exc
+                if not isinstance(rg_doc, dict):
+                    raise ValueError("CPLM richgate receipt must be a JSON object")
+                env_json = build_cplm_lex_activation_envelope(
+                    cplm_meta.get("orrery_cplm_lex_receipt_sha256"),
+                    richgate_fit_doc=rg_doc,
+                )
+                env_obj = json.loads(env_json)
+                cplm_meta["orrery_cplm_lex_receipt_json"] = env_json
+                rg_sha = env_obj.get("richgate_sha256") or env_obj.get("richgate_10f_noc3_sha256")
+                if isinstance(rg_sha, str) and rg_sha:
+                    cplm_meta["orrery_cplm_richgate_sha256"] = rg_sha
+                    cplm_lex_meta_summary["richgate_sha256"] = rg_sha
+                cplm_lex_meta_summary["richgate_schema"] = (
+                    CONTEXTUAL_RICHGATE_10F_NOC3_SCHEMA
+                    if env_obj.get("contextual_richgate_10f_noc3") is not None
+                    and env_obj.get("contextual_richgate_6f") is None
+                    else env_obj["contextual_richgate_6f"]["schema_version"]
+                )
+
             from safetensors.torch import save as _save_safetensors_bytes
 
             cplm_raw_bytes = _save_safetensors_bytes(cplm_dict, metadata=cplm_meta)
@@ -2374,6 +2435,19 @@ def main():
         help="Encoding for CPLM novel lexical memory tables inside .cplm.safetensors "
         "(default: csr_v1 with auto u16/u32 lossless counts; rans_v1 packs OCSR14 C2 rANS).",
     )
+    parser.add_argument(
+        "--richgate-receipt",
+        type=Path,
+        default=None,
+        help="Optional fit_richgate_6f (or 10f_noc3) receipt JSON to embed in .cplm.safetensors "
+        "orrery_cplm_lex_receipt_json so Sonder-Inference activates contextual gating automatically.",
+    )
+    parser.add_argument(
+        "--allowed-root",
+        type=Path,
+        default=None,
+        help="Optional confinement root for --richgate-receipt (defaults to --ckpt when omitted).",
+    )
     args = parser.parse_args()
 
     info = export_orrery_to_gguf(
@@ -2391,6 +2465,8 @@ def main():
         role=args.role,
         write_modelfile=not args.no_modelfile,
         cplm_lex_format=args.cplm_lex_format,
+        richgate_receipt=args.richgate_receipt,
+        allowed_root=args.allowed_root,
     )
     print(json.dumps(info, indent=2))
 

@@ -817,6 +817,9 @@ def _c_family_facts(
                 use(m.group(0), number, k < line_len and line[k] == "(")
 
 
+DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+
+
 def _scan_files_in_memory(
     files: Sequence[tuple[str, str]],
     *,
@@ -826,9 +829,12 @@ def _scan_files_in_memory(
     chunk_target: int = 3900,
     reserve: int | None = None,
     raw_hashes: dict[str, bytes] | None = None,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     count_fn, _ = _make_token_counter(tokenizer)
     cap = _integer(capacity, "capacity", minimum=16)
+    max_total_bytes_i = _integer(max_total_bytes, "max_total_bytes", minimum=1)
     eff_reserve = (3 + count_fn(repo_name + "\n")) if reserve is None else _integer(reserve, "reserve", minimum=0)
     room = cap - eff_reserve
     if room < 2:
@@ -836,11 +842,18 @@ def _scan_files_in_memory(
 
     validated: list[tuple[str, str]] = []
     seen_paths: set[str] = set()
+    budget_used = 0
     for raw_path, text in files:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("repository scan deadline exceeded")
         norm = _validate_rel_posix_path(raw_path)
         if norm in seen_paths:
             raise ValueError(f"duplicate repository path: {norm!r}")
         seen_paths.add(norm)
+        text_bytes = len(text.encode("utf-8"))
+        if budget_used + text_bytes > max_total_bytes_i:
+            raise ValueError(f"repository exceeds max_total_bytes limit ({max_total_bytes_i})")
+        budget_used += text_bytes
         validated.append((norm, text))
     validated.sort(key=lambda item: item[0])
 
@@ -878,6 +891,8 @@ def _scan_files_in_memory(
     tree_hash = hashlib.sha256()
 
     for path, text in validated:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("repository scan deadline exceeded")
         raw_b = text.encode("utf-8")
         digest = raw_hashes[path] if raw_hashes is not None and path in raw_hashes else hashlib.sha256(raw_b).digest()
         tree_hash.update(path.encode("utf-8") + b"\0" + digest)
@@ -1002,6 +1017,7 @@ def extract_repo_arcs(
     reserve: int | None = None,
     max_file_bytes: int = 8_000_000,
     max_files: int = 10_000,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
     include_extensions: Iterable[str] | None = None,
     timeout_seconds: float = 180.0,
 ) -> dict[str, Any]:
@@ -1011,6 +1027,7 @@ def extract_repo_arcs(
         raise FileNotFoundError(f"Repository root does not exist or is not a directory: {root_path}")
     max_files_i = _integer(max_files, "max_files", minimum=1)
     max_bytes_i = _integer(max_file_bytes, "max_file_bytes", minimum=1)
+    max_total_bytes_i = _integer(max_total_bytes, "max_total_bytes", minimum=1)
     root_real = os.path.realpath(str(root_path))
     root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
     allowed_exts = {e.lower() for e in include_extensions} if include_extensions is not None else set(LANGUAGE)
@@ -1020,6 +1037,7 @@ def extract_repo_arcs(
 
     files: list[tuple[str, str]] = []
     raw_hashes: dict[str, bytes] = {}
+    total_bytes = 0
 
     def _on_walk_error(err: OSError) -> None:
         raise err
@@ -1084,12 +1102,23 @@ def extract_repo_arcs(
                     raise ValueError(f"source path is not a regular file: {full_f!r}")
                 if int(st.st_size) > max_bytes_i:
                     raise ValueError(f"source file exceeds scan limit ({max_bytes_i} bytes): {full_f}")
+                if total_bytes + int(st.st_size) > max_total_bytes_i:
+                    raise ValueError(
+                        f"repository exceeds max_total_bytes limit ({max_total_bytes_i} bytes) before reading: {full_f}"
+                    )
+                remaining_budget = max_total_bytes_i - total_bytes
+                read_limit = min(max_bytes_i, remaining_budget)
                 with os.fdopen(rfd, "rb", closefd=False) as fh:
-                    raw = fh.read(max_bytes_i + 1)
+                    raw = fh.read(read_limit + 1)
             finally:
                 os.close(rfd)
             if len(raw) > max_bytes_i:
                 raise ValueError(f"source file exceeds scan limit ({max_bytes_i} bytes): {full_f}")
+            if total_bytes + len(raw) > max_total_bytes_i:
+                raise ValueError(
+                    f"repository exceeds max_total_bytes limit ({max_total_bytes_i} bytes): {full_f}"
+                )
+            total_bytes += len(raw)
             rel = os.path.relpath(resolved_f, root_real).replace(os.sep, "/")
             rel = _validate_rel_posix_path(rel)
             text = raw.decode("utf-8", errors="replace")
@@ -1106,6 +1135,8 @@ def extract_repo_arcs(
         chunk_target=chunk_target,
         reserve=reserve,
         raw_hashes=raw_hashes,
+        max_total_bytes=max_total_bytes_i,
+        deadline=deadline,
     )
 
 
@@ -1302,7 +1333,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--radius", type=int, default=8)
     parser.add_argument("--max-files", type=int, default=10_000)
     parser.add_argument("--max-file-bytes", type=int, default=8_000_000)
+    parser.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES)
     args = parser.parse_args(argv)
+    _integer(args.max_total_bytes, "--max-total-bytes", minimum=1)
 
     _assert_no_symlink_or_reparse_chain(args.allowed_root, label="allowed_root")
     root_real = os.path.realpath(str(args.allowed_root))
@@ -1328,6 +1361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         chunk_target=args.chunk_target,
         max_file_bytes=args.max_file_bytes,
         max_files=args.max_files,
+        max_total_bytes=args.max_total_bytes,
     )
     info = scanned["info"]
     arcs = scanned["arcs"]

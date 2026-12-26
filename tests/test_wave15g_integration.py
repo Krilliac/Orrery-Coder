@@ -113,36 +113,41 @@ def _try_symlink(link: Path, target: Path, *, is_dir: bool = False) -> bool:
 def test_seam1_eval_stage3f_prefix_cache_parity_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import hashlib
+
+    def _sha(s: str) -> str:
+        return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
     unc = {
         "quant": "BF16",
         "backend": "cpu",
         "results": [
-            {"probe_id": "p01", "passed": True, "response_preview": "hello world"},
-            {"probe_id": "p02", "passed": True, "response_preview": "ok 42"},
+            {"probe_id": "p01", "passed": True, "response_preview": "hello world", "response_sha256": _sha("hello world")},
+            {"probe_id": "p02", "passed": True, "response_preview": "ok 42", "response_sha256": _sha("ok 42")},
         ],
     }
     cac_same = {
         "quant": "BF16",
         "backend": "cpu",
         "results": [
-            {"probe_id": "p01", "passed": True, "response_preview": "hello world"},
-            {"probe_id": "p02", "passed": True, "response_preview": "ok 42"},
+            {"probe_id": "p01", "passed": True, "response_preview": "hello world", "response_sha256": _sha("hello world")},
+            {"probe_id": "p02", "passed": True, "response_preview": "ok 42", "response_sha256": _sha("ok 42")},
         ],
     }
     cac_div = {
         "quant": "BF16",
         "backend": "cpu",
         "results": [
-            {"probe_id": "p01", "passed": True, "response_preview": "hello DIFFERENT"},
-            {"probe_id": "p02", "passed": True, "response_preview": "ok 42"},
+            {"probe_id": "p01", "passed": True, "response_preview": "hello DIFFERENT", "response_sha256": _sha("hello DIFFERENT")},
+            {"probe_id": "p02", "passed": True, "response_preview": "ok 42", "response_sha256": _sha("ok 42")},
         ],
     }
     cac_flip = {
         "quant": "BF16",
         "backend": "cpu",
         "results": [
-            {"probe_id": "p01", "passed": False, "response_preview": "hello world"},
-            {"probe_id": "p02", "passed": True, "response_preview": "ok 42"},
+            {"probe_id": "p01", "passed": False, "response_preview": "hello world", "response_sha256": _sha("hello world")},
+            {"probe_id": "p02", "passed": True, "response_preview": "ok 42", "response_sha256": _sha("ok 42")},
         ],
     }
     unc_p = tmp_path / "unc.json"

@@ -94,21 +94,40 @@ def _is_reparse_or_symlink(st: os.stat_result) -> bool:
 
 
 def _assert_no_symlink_or_reparse_chain(path: Path, *, label: str) -> None:
-    """Reject symlinks and Windows reparse points on ``path`` and every existing ancestor."""
-    cur = Path(os.path.abspath(str(path)))
+    """Reject symlinks and Windows reparse points walking raw parts left-to-right BEFORE abspath/realpath."""
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe NUL byte in {label}")
     checked: set[str] = set()
-    while True:
-        key = os.path.normcase(str(cur))
+
+    def _check_one(cand: Path) -> None:
+        key = os.path.normcase(str(cand))
         if key in checked:
-            break
+            return
         checked.add(key)
         try:
-            st = os.lstat(cur)
+            st = os.lstat(cand)
         except FileNotFoundError:
-            pass
-        else:
-            if _is_reparse_or_symlink(st):
-                raise ValueError(f"Refusing symlink or reparse point for {label}: {cur}")
+            return
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect {label} component: {exc}") from exc
+        if _is_reparse_or_symlink(st):
+            raise ValueError(f"Refusing symlink or reparse point for {label}: {cand}")
+
+    # First walk raw parts left-to-right before abspath/realpath can collapse symlink_dir/..
+    raw_parts = path.parts
+    if raw_parts:
+        acc = Path(raw_parts[0])
+        _check_one(acc)
+        for part in raw_parts[1:]:
+            if part in ("", "."):
+                continue
+            acc = acc / part
+            _check_one(acc)
+
+    cur = Path(os.path.abspath(raw_str))
+    while True:
+        _check_one(cur)
         parent = cur.parent
         if parent == cur:
             break
@@ -538,6 +557,244 @@ def stream_copy(src_root: Path, src_name: str, dst_root: Path, dst_name: str) ->
     return dict(sha256=digest.hexdigest(), chunks=blocks, max_chunk_bytes=largest)
 
 
+FEATURE_MANIFEST = "feature_manifest.json"
+CORPUS_MANIFEST_SCHEMA = "orrery_c3_corpus_manifest_v1"
+FEATURE_MANIFEST_SCHEMA = "orrery_c3_feature_manifest_v1"
+_LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _sha256_confined_file(root: Path, name: str) -> tuple[str, int]:
+    h = hashlib.sha256()
+    nbytes = 0
+    fd, _ = _open_confined_read(root, name)
+    with os.fdopen(fd, "rb") as f:
+        while chunk := f.read(CHUNK):
+            h.update(chunk)
+            nbytes += len(chunk)
+    return h.hexdigest(), nbytes
+
+
+def _compute_checkpoint_digest(src_root: Path, sources: dict[str, str]) -> str:
+    cfg_sha, cfg_sz = _sha256_confined_file(src_root, "config.json")
+    h = hashlib.sha256()
+    h.update(f"config.json\0{cfg_sz}\0{cfg_sha}\n".encode("utf-8"))
+    for shard_name in sorted(set(sources.values())):
+        s_sha, s_sz = _sha256_confined_file(src_root, shard_name)
+        h.update(f"{shard_name}\0{s_sz}\0{s_sha}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _verify_feature_manifest_if_present(features_root: Path, expected_ckpt_sha: str, prefixes: list[str]) -> None:
+    mf_path = features_root / FEATURE_MANIFEST
+    if not os.path.lexists(str(mf_path)):
+        return
+    mf = read_json(features_root, FEATURE_MANIFEST)
+    require(mf.get("schema") == FEATURE_MANIFEST_SCHEMA, "invalid feature_manifest schema")
+    rec_ckpt = mf.get("checkpoint_sha256")
+    require(
+        isinstance(rec_ckpt, str) and bool(_LOWER_SHA256_RE.fullmatch(rec_ckpt)),
+        "feature_manifest missing valid checkpoint_sha256",
+    )
+    require(
+        rec_ckpt == expected_ckpt_sha,
+        f"foreign feature_manifest checkpoint_sha256 mismatch: expected {expected_ckpt_sha}, got {rec_ckpt}",
+    )
+    files = mf.get("files")
+    require(isinstance(files, dict) and bool(files), "feature_manifest missing files map")
+    for prefix in prefixes:
+        fname = prefix + ".f32"
+        entry = files.get(fname)
+        require(isinstance(entry, dict), f"feature_manifest missing shard entry {fname}")
+        exp_sha = entry.get("sha256")
+        exp_bytes = entry.get("bytes")
+        require(
+            isinstance(exp_sha, str) and bool(_LOWER_SHA256_RE.fullmatch(exp_sha)),
+            f"feature_manifest invalid sha256 for {fname}",
+        )
+        require(type(exp_bytes) is int and exp_bytes >= 0, f"feature_manifest invalid bytes for {fname}")
+        act_sha, act_bytes = _sha256_confined_file(features_root, fname)
+        require(
+            act_sha == exp_sha and act_bytes == exp_bytes,
+            f"feature_manifest digest mismatch for {fname}",
+        )
+
+
+def _load_corpus_manifest(
+    manifest_path: Path,
+    *,
+    vocab_size: int | None,
+    max_rows: int,
+    max_seq_len: int,
+    max_total_bytes: int,
+    allowed_root: str | Path | None = None,
+) -> tuple[list[tuple[int, Any]], str]:
+    import torch
+
+    require(type(max_rows) is int and max_rows >= 1, "max_rows must be >= 1")
+    require(type(max_seq_len) is int and max_seq_len >= 1, "max_seq_len must be >= 1")
+    require(type(max_total_bytes) is int and max_total_bytes >= 1, "max_total_bytes must be >= 1")
+    _assert_no_symlink_or_reparse_chain(manifest_path, label="corpus manifest")
+    mf_real = os.path.realpath(str(manifest_path))
+    if allowed_root is not None:
+        _assert_no_symlink_or_reparse_chain(Path(allowed_root), label="allowed_root")
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = _root_prefix(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        if not mf_real.startswith(root_pfx) or not os.path.normcase(mf_real).startswith(root_pfx_nc):
+            raise ValueError("corpus manifest escapes allowed_root")
+    fd = os.open(mf_real, _RD_FLAGS)
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode), "corpus manifest is not a regular file")
+        fsize = int(st.st_size)
+        require(0 < fsize <= min(MAX_HEADER, max_total_bytes), "corpus manifest size out of bounds")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(fsize + 1)
+        require(len(raw) == fsize, "corpus manifest size changed during read")
+    finally:
+        os.close(fd)
+    mf_sha = hashlib.sha256(raw).hexdigest()
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    require(isinstance(doc, dict), "corpus manifest must be a JSON object")
+    require(doc.get("schema") == CORPUS_MANIFEST_SCHEMA, f"expected corpus manifest schema {CORPUS_MANIFEST_SCHEMA!r}")
+    rows = doc.get("rows")
+    require(isinstance(rows, list) and len(rows) > 0, "corpus manifest rows must be a non-empty list")
+    require(len(rows) <= max_rows, f"corpus manifest exceeds max_rows ({max_rows})")
+    batches: list[tuple[int, Any]] = []
+    domains_seen: set[int] = set()
+    est_bytes = 0
+    for idx, row in enumerate(rows):
+        require(isinstance(row, dict), f"corpus manifest row {idx} must be an object")
+        dom = row.get("domain")
+        require(type(dom) is int and dom in (0, 1, 2), f"corpus manifest row {idx} invalid domain {dom!r}")
+        ids = row.get("input_ids")
+        require(isinstance(ids, list) and len(ids) > 0, f"corpus manifest row {idx} input_ids must be non-empty list")
+        require(len(ids) <= max_seq_len, f"corpus manifest row {idx} exceeds max_seq_len ({max_seq_len})")
+        for t in ids:
+            require(type(t) is int and t >= 0, f"corpus manifest row {idx} invalid token id {t!r}")
+            if vocab_size is not None:
+                require(t < vocab_size, f"corpus manifest row {idx} token id {t} >= vocab_size {vocab_size}")
+        est_bytes += len(ids) * 8
+        require(est_bytes <= max_total_bytes, f"corpus manifest exceeds max_total_bytes ({max_total_bytes})")
+        domains_seen.add(dom)
+        batches.append((dom, torch.tensor([ids], dtype=torch.long)))
+    require(domains_seen == {0, 1, 2}, "corpus manifest must cover all three domains (0, 1, 2)")
+    return batches, mf_sha
+
+
+def capture_features_from_manifest(
+    source: str | Path,
+    corpus_manifest: str | Path,
+    staging_dir: str | Path,
+    *,
+    features_out: str | Path | None = None,
+    max_rows: int = 256,
+    max_seq_len: int = 512,
+    max_total_bytes: int = 64 * 1024 * 1024,
+    max_checkpoint_bytes: int = 512 * 1024 * 1024,
+    allowed_root: str | Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Load CPU-only checkpoint, capture bounded C3 features, and emit a checkpoint-bound manifest."""
+    from orrery.modeling_orrery import OrreryForCausalLM
+
+    require(type(max_checkpoint_bytes) is int and max_checkpoint_bytes >= 1, "max_checkpoint_bytes must be >= 1")
+    _assert_no_symlink_or_reparse_chain(Path(source), label="source checkpoint directory")
+    _assert_no_symlink_or_reparse_chain(Path(staging_dir), label="staging directory")
+    src_real = os.path.realpath(str(source))
+    staging_parent_real = os.path.realpath(str(staging_dir))
+    if allowed_root is not None:
+        _assert_no_symlink_or_reparse_chain(Path(allowed_root), label="allowed_root")
+        root_real = os.path.realpath(str(allowed_root))
+        root_pfx = _root_prefix(root_real)
+        root_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        if not src_real.startswith(root_pfx) or not os.path.normcase(src_real).startswith(root_pfx_nc):
+            raise ValueError("source escapes allowed_root")
+        if (staging_parent_real != root_real and not staging_parent_real.startswith(root_pfx)) or (
+            os.path.normcase(staging_parent_real) != root_nc
+            and not os.path.normcase(staging_parent_real).startswith(root_pfx_nc)
+        ):
+            raise ValueError("staging_dir escapes allowed_root")
+    src = Path(src_real)
+    require(src.is_dir(), "source must be an existing directory")
+    os.makedirs(staging_parent_real, exist_ok=True)
+    staging_parent = Path(staging_parent_real)
+
+    cfg = read_json(src, "config.json")
+    tensors, sources, _total = inventory(src)
+    require(_total <= max_checkpoint_bytes, f"checkpoint payload ({_total} B) exceeds max_checkpoint_bytes ({max_checkpoint_bytes} B)")
+    prefixes, d, _shared = validate(cfg, tensors)
+    vocab_size = cfg.get("vocab_size")
+    batches, mf_sha = _load_corpus_manifest(
+        Path(corpus_manifest),
+        vocab_size=vocab_size if type(vocab_size) is int and vocab_size > 0 else None,
+        max_rows=max_rows,
+        max_seq_len=max_seq_len,
+        max_total_bytes=max_total_bytes,
+        allowed_root=allowed_root,
+    )
+    est_feat_bytes = sum(int(ids.numel()) for _, ids in batches) * len(prefixes) * (d + 1) * 4
+    require(est_feat_bytes <= max_total_bytes, f"estimated feature output ({est_feat_bytes} B) exceeds max_total_bytes ({max_total_bytes} B)")
+
+    ckpt_sha = _compute_checkpoint_digest(src, sources)
+    if allowed_root is not None:
+        root_real_m = os.path.realpath(str(allowed_root))
+        root_pfx_m = _root_prefix(root_real_m)
+        if not src_real.startswith(root_pfx_m) or not os.path.normcase(src_real).startswith(os.path.normcase(root_pfx_m)):
+            raise ValueError("source escapes allowed_root")
+    model = OrreryForCausalLM.from_pretrained(src_real, local_files_only=True, disable_mmap=True).float().eval()
+    require(all(p.device.type == "cpu" for p in model.parameters()), "CPU eval model only")
+
+    target_dir = output_dir(features_out, allowed_root=staging_parent) if features_out is not None else output_dir(
+        staging_parent / ("c3_features_" + uuid.uuid4().hex[:10]), allowed_root=staging_parent
+    )
+    stage_name = ".c3feat_" + uuid.uuid4().hex[:10]
+    stage_real = os.path.realpath(os.path.join(staging_parent_real, stage_name))
+    sp_pfx = _root_prefix(staging_parent_real)
+    if not stage_real.startswith(sp_pfx) or not os.path.normcase(stage_real).startswith(os.path.normcase(sp_pfx)):
+        raise ValueError("feature staging path escapes staging_dir")
+    stage_path = Path(stage_real)
+    require(not os.path.lexists(stage_real), "feature staging collision")
+    try:
+        counts = capture_features(model, batches, stage_path, allowed_root=staging_parent)
+        files_meta: dict[str, dict[str, Any]] = {}
+        total_feat_bytes = 0
+        for prefix in prefixes:
+            fname = prefix + ".f32"
+            f_sha, f_bytes = _sha256_confined_file(stage_path, fname)
+            total_feat_bytes += f_bytes
+            require(total_feat_bytes <= max_total_bytes, "captured features exceeded max_total_bytes")
+            files_meta[fname] = {"sha256": f_sha, "bytes": f_bytes}
+        manifest = {
+            "schema": FEATURE_MANIFEST_SCHEMA,
+            "checkpoint_sha256": ckpt_sha,
+            "corpus_manifest_sha256": mf_sha,
+            "counts": counts,
+            "files": files_meta,
+            "total_feature_bytes": total_feat_bytes,
+            "max_rows": max_rows,
+            "max_seq_len": max_seq_len,
+            "max_total_bytes": max_total_bytes,
+        }
+        dump(stage_path, FEATURE_MANIFEST, manifest)
+        target_parent_real = os.path.realpath(str(target_dir.parent))
+        if (target_parent_real != staging_parent_real and not target_parent_real.startswith(sp_pfx)) or (
+            os.path.normcase(target_parent_real) != os.path.normcase(staging_parent_real)
+            and not os.path.normcase(target_parent_real).startswith(os.path.normcase(sp_pfx))
+        ):
+            raise ValueError("target feature parent escapes staging_dir")
+        os.makedirs(target_parent_real, exist_ok=True)
+        target_real = os.path.realpath(str(target_dir))
+        if not target_real.startswith(sp_pfx) or not os.path.normcase(target_real).startswith(os.path.normcase(sp_pfx)):
+            raise ValueError("target feature dir escapes staging_dir")
+        require(not os.path.lexists(target_real), "destination feature dir already exists")
+        os.rename(stage_real, target_real)
+        return Path(target_real), manifest
+    finally:
+        if os.path.exists(stage_real):
+            shutil.rmtree(stage_real)
+
+
 def convert(
     source: str | Path,
     dest: str | Path,
@@ -552,8 +809,19 @@ def convert(
     require(type(seed) is int and not isinstance(seed, bool), "bad seed")
     _assert_no_symlink_or_reparse_chain(Path(source), label="source checkpoint directory")
     _assert_no_symlink_or_reparse_chain(Path(features), label="features directory")
-    src = Path(os.path.realpath(str(source)))
-    feats = Path(os.path.realpath(str(features)))
+    src_real = os.path.realpath(str(source))
+    feats_real = os.path.realpath(str(features))
+    if allowed_root is not None:
+        _assert_no_symlink_or_reparse_chain(Path(allowed_root), label="allowed_root")
+        ar_real = os.path.realpath(str(allowed_root))
+        ar_pfx = _root_prefix(ar_real)
+        ar_pfx_nc = os.path.normcase(ar_pfx)
+        if not src_real.startswith(ar_pfx) or not os.path.normcase(src_real).startswith(ar_pfx_nc):
+            raise ValueError("source escapes allowed_root")
+        if not feats_real.startswith(ar_pfx) or not os.path.normcase(feats_real).startswith(ar_pfx_nc):
+            raise ValueError("features escapes allowed_root")
+    src = Path(src_real)
+    feats = Path(feats_real)
     require(src.is_dir() and feats.is_dir(), "source and features must be existing directories")
     dst = output_dir(dest, allowed_root=allowed_root)
     dst_norm = os.path.normcase(os.path.realpath(str(dst)))
@@ -569,6 +837,7 @@ def convert(
     cfg = read_json(src, "config.json")
     tensors, sources, total = inventory(src)
     prefixes, d, shared = validate(cfg, tensors)
+    _verify_feature_manifest_if_present(feats, _compute_checkpoint_digest(src, sources), prefixes)
     cfg.update(moe_use_domain_posterior_router=True, moe_num_domains=3, moe_ordinary_shared_adapter_rank=rank)
     dst_parent_norm = os.path.normcase(os.path.realpath(str(dst.parent)))
     scratch = dst.parent / (".c3_" + uuid.uuid4().hex[:10])
@@ -629,13 +898,60 @@ def main(argv: list[str] | None = None) -> int:
         pass
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", type=Path, required=True, help="Merged ordinary HF 3x1 directory")
-    parser.add_argument("--dst", type=Path, required=True, help="Fresh output directory")
-    parser.add_argument("--features", type=Path, required=True, help="Training inputs from capture_features")
+    parser.add_argument("--dst", type=Path, default=None, help="Fresh output directory (required for convert)")
+    parser.add_argument("--features", type=Path, default=None, help="Training inputs from capture_features")
+    parser.add_argument("--capture-features", action="store_true", help="Capture ordinary CPU C3 features from --corpus-manifest")
+    parser.add_argument("--corpus-manifest", type=Path, default=None, help="JSON corpus manifest for --capture-features")
+    parser.add_argument("--staging-dir", type=Path, default=None, help="Confined staging directory for --capture-features")
+    parser.add_argument("--allowed-root", type=Path, default=None, help="Optional allowed root for path confinement")
+    parser.add_argument("--max-rows", type=int, default=256)
+    parser.add_argument("--max-seq-len", type=int, default=512)
+    parser.add_argument("--max-total-bytes", type=int, default=64 * 1024 * 1024)
+    parser.add_argument("--max-checkpoint-bytes", type=int, default=512 * 1024 * 1024)
     parser.add_argument("--rank", type=int, default=0)
     parser.add_argument("--ridge", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=1702)
     args = parser.parse_args(argv)
-    receipt = convert(args.src, args.dst, args.features, args.rank, args.ridge, args.seed)
+    if args.capture_features:
+        if args.corpus_manifest is None or args.staging_dir is None or args.allowed_root is None:
+            parser.error("--corpus-manifest, --staging-dir, and --allowed-root are required with --capture-features")
+        feat_dir, manifest = capture_features_from_manifest(
+            args.src,
+            args.corpus_manifest,
+            args.staging_dir,
+            features_out=args.features,
+            max_rows=args.max_rows,
+            max_seq_len=args.max_seq_len,
+            max_total_bytes=args.max_total_bytes,
+            max_checkpoint_bytes=args.max_checkpoint_bytes,
+            allowed_root=args.allowed_root,
+        )
+        out_summary: dict[str, Any] = {
+            "features_dir": str(feat_dir),
+            "checkpoint_sha256": manifest["checkpoint_sha256"],
+            "counts": manifest["counts"],
+            "total_feature_bytes": manifest["total_feature_bytes"],
+        }
+        if args.dst is not None:
+            receipt = convert(
+                args.src,
+                args.dst,
+                feat_dir,
+                args.rank,
+                args.ridge,
+                args.seed,
+                allowed_root=args.allowed_root,
+            )
+            out_summary["converted"] = {
+                k: receipt[k] for k in ("input_tensors", "c3_tensors", "input_bytes", "c3_bytes")
+            }
+        print(json.dumps(out_summary))
+        return 0
+    if args.dst is None or args.features is None:
+        parser.error("--dst and --features are required for convert mode")
+    receipt = convert(
+        args.src, args.dst, args.features, args.rank, args.ridge, args.seed, allowed_root=args.allowed_root
+    )
     print(json.dumps({k: receipt[k] for k in ("input_tensors", "c3_tensors", "input_bytes", "c3_bytes")}))
     return 0
 

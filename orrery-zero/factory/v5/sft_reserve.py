@@ -49,8 +49,27 @@ _GH_REPO_RE = re.compile(r"^([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:/|$)")
 _FOLD_RE = re.compile(r"[^a-z0-9]+")
 _GH_SOURCE_MARKERS = ("github", "commitpack", "starcoder", "thestack", "stackv2", "stackv3")
 _GLOB_META = frozenset("*?[")
-_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
-_TOOL_RESP_RE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.DOTALL)
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_DEFAULT_SHIO_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+_MAX_SHIO_MANIFEST_BYTES = 1 * 1024 * 1024
+_DEFAULT_SHIO_MAX_ROWS = 250_000
+
+
+def _iter_tagged_blocks(text: str, open_tag: str, close_tag: str) -> Iterable[str]:
+    """Linear-time tag extractor avoiding polynomial ReDoS on unclosed tags."""
+    pos = 0
+    open_len = len(open_tag)
+    close_len = len(close_tag)
+    while True:
+        start = text.find(open_tag, pos)
+        if start < 0:
+            break
+        body_start = start + open_len
+        end = text.find(close_tag, body_start)
+        if end < 0:
+            break
+        yield text[body_start:end].strip()
+        pos = end + close_len
 
 _DEFAULT_PUBLIC_EVAL_MANIFEST = (
     Path(__file__).resolve().parent.parent / "import_external" / "config" / "public_eval_manifest.json"
@@ -580,9 +599,9 @@ def _extract_shio_train_commands(row: Mapping[str, Any], row_num: int) -> list[t
             content = msg.get("content")
             if not isinstance(content, str):
                 continue
-            for m in _TOOL_CALL_RE.finditer(content):
+            for raw_payload in _iter_tagged_blocks(content, "<tool_call>", "</tool_call>"):
                 try:
-                    payload = json.loads(m.group(1))
+                    payload = json.loads(raw_payload)
                 except ValueError as exc:
                     raise ShioDisjointError(
                         f"ShIO training row #{row_num} contains unparseable <tool_call> JSON: {exc}"
@@ -605,9 +624,9 @@ def _extract_shio_train_commands(row: Mapping[str, Any], row_num: int) -> list[t
                 if idx + 1 < len(messages) and isinstance(messages[idx + 1], Mapping):
                     nxt = messages[idx + 1].get("content")
                     if isinstance(nxt, str):
-                        rm = _TOOL_RESP_RE.search(nxt)
-                        if rm:
-                            resp_out = _norm_shio_text(rm.group(1))
+                        for raw_resp in _iter_tagged_blocks(nxt, "<tool_response>", "</tool_response>"):
+                            resp_out = _norm_shio_text(raw_resp)
+                            break
                 extracted.append((cmd, resp_out))
         if extracted:
             return extracted
@@ -712,3 +731,427 @@ def check_shio_rows_disjoint(
         "input_overlaps": len(input_overlaps),
         "disjoint": True,
     }
+
+
+def _assert_no_symlink_or_reparse_chain(
+    raw_path: Path, *, label: str, allowed_root: Optional[str] = None
+) -> None:
+    import os
+    import stat
+
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ShioDisjointError(f"Unsafe NUL byte in {label}")
+    seen: set[str] = set()
+
+    def _visit(cand: str) -> None:
+        if not cand or cand in seen:
+            return
+        seen.add(cand)
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ShioDisjointError(f"Cannot inspect {label} path component: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ShioDisjointError(f"Refusing symlink in {label}")
+        if int(getattr(st, "st_file_attributes", 0) or 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ShioDisjointError(f"Refusing reparse point in {label}")
+
+    parts = raw_path.parts
+    if parts:
+        acc = parts[0]
+        _visit(acc)
+        for part in parts[1:]:
+            if part in ("", "."):
+                continue
+            acc = os.path.join(acc, part)
+            _visit(acc)
+    if allowed_root is not None:
+        root_real = os.path.realpath(allowed_root)
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        cand_abs = os.path.abspath(raw_str)
+        if (cand_abs != root_real and not cand_abs.startswith(root_pfx)) and (
+            os.path.normcase(cand_abs) != os.path.normcase(root_real)
+            and not os.path.normcase(cand_abs).startswith(os.path.normcase(root_pfx))
+        ):
+            raise ShioDisjointError(f"{label} escapes allowed_root")
+        _visit(root_real)
+        rel = os.path.relpath(cand_abs, root_real)
+        if rel not in ("", "."):
+            cur_s = root_real
+            for part in Path(rel).parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise ShioDisjointError(f"{label} escapes allowed_root")
+                cur_s = os.path.join(cur_s, part)
+                _visit(cur_s)
+
+
+def _read_confined_bytes_and_sha256(
+    raw_path: Path,
+    *,
+    allowed_root: str,
+    label: str,
+    max_bytes: int,
+) -> tuple[bytes, str, str]:
+    import os
+    import stat
+
+    root_real = os.path.realpath(allowed_root)
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_pfx_nc = os.path.normcase(root_pfx)
+    _assert_no_symlink_or_reparse_chain(raw_path, label=label, allowed_root=root_real)
+    real_p = os.path.realpath(str(raw_path))
+    if not real_p.startswith(root_pfx) or not os.path.normcase(real_p).startswith(root_pfx_nc):
+        raise ShioDisjointError(f"{label} escapes allowed_root")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(real_p, flags)
+    except FileNotFoundError as exc:
+        raise ShioDisjointError(f"{label} not found") from exc
+    except OSError as exc:
+        raise ShioDisjointError(f"Cannot open {label}: {type(exc).__name__}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ShioDisjointError(f"{label} is not a regular file")
+        fsize = int(st.st_size)
+        if fsize > max_bytes:
+            raise ShioDisjointError(f"{label} exceeds max bytes ({max_bytes})")
+        h = hashlib.sha256()
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            for chunk in iter(lambda: fh.read(min(1 << 20, max_bytes - total + 1)), b""):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ShioDisjointError(f"{label} exceeds max bytes ({max_bytes})")
+                h.update(chunk)
+                chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks), h.hexdigest(), real_p
+
+
+def _row_is_shio_eligible(row: Mapping[str, Any]) -> bool:
+    for meta_key in ("dataset_id", "dataset", "source", "source_dataset", "family", "subset"):
+        val = row.get(meta_key)
+        if isinstance(val, str) and val.strip():
+            if is_shio_dataset(val) or "shio" in _fold(val):
+                return True
+    meta = _parse_metadata(row.get("metadata"))
+    if isinstance(meta, Mapping):
+        for meta_key in ("dataset_id", "dataset", "source", "source_dataset", "family", "subset"):
+            val = meta.get(meta_key)
+            if isinstance(val, str) and val.strip():
+                if is_shio_dataset(val) or "shio" in _fold(val):
+                    return True
+    urls, repo, _qid, _site = _collect_record_fields(row)
+    if repo and (is_shio_dataset(repo) or "shio" in _fold(repo)):
+        return True
+    for u in urls:
+        if "shio" in _fold(u):
+            return True
+    return False
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any], *, allowed_root: str) -> None:
+    import os
+    import tempfile
+
+    if not isinstance(allowed_root, str) or not allowed_root:
+        raise ShioDisjointError("allowed_root is required for _write_json_atomic")
+    root_real = os.path.realpath(allowed_root)
+    root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    _assert_no_symlink_or_reparse_chain(path, label="receipt_out", allowed_root=root_real)
+    out_real = os.path.realpath(str(path))
+    if not out_real.startswith(root_pfx) or not os.path.normcase(out_real).startswith(root_pfx_nc):
+        raise ShioDisjointError("receipt_out escapes allowed_root")
+    out_parent_real = os.path.realpath(os.path.dirname(out_real))
+    if (out_parent_real != root_real and not out_parent_real.startswith(root_pfx)) or (
+        os.path.normcase(out_parent_real) != root_nc
+        and not os.path.normcase(out_parent_real).startswith(root_pfx_nc)
+    ):
+        raise ShioDisjointError("receipt_out parent escapes allowed_root")
+    os.makedirs(out_parent_real, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".shio_receipt_", suffix=".tmp", dir=out_parent_real)
+    tmp_real = os.path.realpath(tmp_name)
+    if not tmp_real.startswith(root_pfx) or not os.path.normcase(tmp_real).startswith(root_pfx_nc):
+        os.close(fd)
+        raise ShioDisjointError("temp receipt path escapes allowed_root")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_real, out_real)
+    finally:
+        if os.path.exists(tmp_real):
+            try:
+                os.unlink(tmp_real)
+            except OSError:
+                pass
+
+
+def _validate_manifest_rel_path(cand: str) -> list[str]:
+    if not cand or "\x00" in cand:
+        raise ShioDisjointError("shio eval manifest contains empty or NUL path")
+    norm = cand.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        raise ShioDisjointError("shio eval manifest must use relative eval file paths")
+    parts = Path(norm).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ShioDisjointError("shio eval manifest contains unsafe relative path segment")
+    return list(parts)
+
+
+def _resolve_shio_eval_from_entry(
+    entry: Mapping[str, Any],
+    manifest_dir: str,
+    explicit_eval_path: Optional[Path],
+) -> Path:
+    if explicit_eval_path is not None:
+        return Path(explicit_eval_path)
+    candidates: list[str] = []
+    local_p = entry.get("local_path")
+    if isinstance(local_p, str) and local_p.strip():
+        candidates.append(local_p.strip())
+    for src in entry.get("sources", ()):
+        if isinstance(src, Mapping):
+            for k in ("local_path", "file"):
+                v = src.get(k)
+                if isinstance(v, str) and v.strip():
+                    candidates.append(v.strip())
+    for cand in candidates:
+        parts = _validate_manifest_rel_path(cand)
+        return Path(manifest_dir).joinpath(*parts)
+    raise ShioDisjointError("Could not resolve local shio eval file from manifest; pass --shio-eval-path explicitly")
+
+
+def verify_shio_jsonl_disjoint(
+    train_jsonl: Path | str,
+    *,
+    manifest_path: Optional[Path | str] = None,
+    eval_path: Optional[Path | str] = None,
+    receipt_out: Optional[Path | str] = None,
+    allowed_root: Optional[Path | str] = None,
+    require_disjoint_inputs: bool = False,
+    only_shio_rows: bool = False,
+    max_total_bytes: int = _DEFAULT_SHIO_MAX_TOTAL_BYTES,
+    max_rows: int = _DEFAULT_SHIO_MAX_ROWS,
+) -> dict[str, Any]:
+    """Stream a JSONL SFT dataset, verify ShIO holdout separation, and emit a content-free receipt."""
+    import os
+
+    if isinstance(max_total_bytes, bool) or not isinstance(max_total_bytes, int) or max_total_bytes < 1:
+        raise ShioDisjointError("max_total_bytes must be a positive integer")
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ShioDisjointError("max_rows must be a positive integer")
+    mp = Path(manifest_path) if manifest_path is not None else _DEFAULT_PUBLIC_EVAL_MANIFEST
+    tp = Path(train_jsonl)
+    root_real: Optional[str] = None
+    if allowed_root is not None:
+        _assert_no_symlink_or_reparse_chain(Path(allowed_root), label="allowed_root")
+        root_real = os.path.realpath(str(allowed_root))
+
+    manifest_sha: Optional[str] = None
+    eval_sha: Optional[str] = None
+    total_rows = 0
+    skipped_non_shio = 0
+    eligible_rows: list[Mapping[str, Any]] = []
+    try:
+        if root_real is None:
+            raise ShioDisjointError("allowed_root is required for confined ShIO verification")
+        mf_bytes, manifest_sha, mf_real = _read_confined_bytes_and_sha256(
+            mp, allowed_root=root_real, label="shio_eval_manifest", max_bytes=_MAX_SHIO_MANIFEST_BYTES
+        )
+        try:
+            mf_doc = json.loads(mf_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise ShioDisjointError("Malformed JSON in shio eval manifest") from exc
+        if not isinstance(mf_doc, Mapping):
+            raise ShioDisjointError("shio eval manifest must be a JSON object")
+        entry = (mf_doc.get("sets") or {}).get("shio") if isinstance(mf_doc.get("sets"), Mapping) else None
+        if not isinstance(entry, Mapping) or not entry.get("sha256") or not entry.get("sources"):
+            raise ShioDisjointError("shio eval manifest lacks valid 'sets.shio' entry")
+        expected_eval_sha = str(entry["sha256"])
+
+        resolved_eval = _resolve_shio_eval_from_entry(
+            entry, os.path.dirname(mf_real), Path(eval_path) if eval_path is not None else None
+        )
+        eval_bytes, eval_sha, _eval_real = _read_confined_bytes_and_sha256(
+            resolved_eval, allowed_root=root_real, label="shio_eval_file", max_bytes=max_total_bytes
+        )
+        if eval_sha != expected_eval_sha:
+            raise ShioDisjointError("shio eval file sha256 does not match pinned manifest sha256")
+        loaded_eval: list[Mapping[str, Any]] = []
+        for lineno, line in enumerate(eval_bytes.decode("utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                e_obj = json.loads(stripped)
+            except (ValueError, RecursionError) as exc:
+                raise ShioDisjointError(f"Malformed JSON on line {lineno} of shio eval file") from exc
+            if not isinstance(e_obj, Mapping):
+                raise ShioDisjointError(f"shio eval line {lineno} is not a JSON object")
+            loaded_eval.append(e_obj)
+            if len(loaded_eval) > max_rows:
+                raise ShioDisjointError(f"shio eval file exceeds max_rows ({max_rows})")
+
+        train_bytes, _train_sha, _train_real = _read_confined_bytes_and_sha256(
+            tp, allowed_root=root_real, label="training_jsonl", max_bytes=max_total_bytes
+        )
+        for lineno, line in enumerate(train_bytes.decode("utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except (ValueError, RecursionError) as exc:
+                raise ShioDisjointError(f"Malformed JSON on line {lineno} of training JSONL") from exc
+            if not isinstance(obj, Mapping):
+                raise ShioDisjointError(f"Training JSONL line {lineno} is not a JSON object")
+            total_rows += 1
+            if total_rows > max_rows:
+                raise ShioDisjointError(f"training JSONL exceeds max_rows ({max_rows})")
+            if only_shio_rows and not _row_is_shio_eligible(obj):
+                skipped_non_shio += 1
+                continue
+            eligible_rows.append(obj)
+
+        res = check_shio_rows_disjoint(
+            eligible_rows,
+            eval_rows=loaded_eval,
+            verify_manifest_sha=False,
+            require_disjoint_inputs=require_disjoint_inputs,
+        )
+        receipt = {
+            "schema": "orrery_shio_disjoint_receipt_v1",
+            "outcome": "pass",
+            "disjoint": True,
+            "manifest_sha256": manifest_sha,
+            "eval_sha256": eval_sha,
+            "total_rows_seen": total_rows,
+            "shio_rows_checked": int(res["train_rows"]),
+            "skipped_non_shio_rows": skipped_non_shio,
+            "eval_rows": int(res["eval_rows"]),
+            "pair_overlaps": 0,
+            "input_overlaps": int(res["input_overlaps"]),
+        }
+    except (ShioDisjointError, ValueError, UnicodeDecodeError) as exc:
+        if receipt_out is not None and root_real is not None:
+            fail_receipt = {
+                "schema": "orrery_shio_disjoint_receipt_v1",
+                "outcome": "fail",
+                "disjoint": False,
+                "error_kind": type(exc).__name__,
+                "manifest_sha256": manifest_sha,
+                "eval_sha256": eval_sha,
+                "total_rows_seen": total_rows,
+                "shio_rows_checked": len(eligible_rows),
+                "skipped_non_shio_rows": skipped_non_shio,
+            }
+            try:
+                _write_json_atomic(Path(receipt_out), fail_receipt, allowed_root=root_real)
+            except (ShioDisjointError, ValueError):
+                pass
+        raise
+    if receipt_out is not None:
+        _write_json_atomic(Path(receipt_out), receipt, allowed_root=root_real)
+    return receipt
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI gate verifying Shell I/O holdout disjointness before publishing v5 SFT shards."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Verify row-level ShIO holdout separation and emit a bounded content-free receipt."
+    )
+    parser.add_argument(
+        "--check-shio-disjoint",
+        type=Path,
+        required=True,
+        help="Input training JSONL file (raw ShIO or ChatML tool-call messages) to verify.",
+    )
+    parser.add_argument(
+        "--allowed-root",
+        type=Path,
+        required=True,
+        help="Allowed root directory confining all input/manifest/receipt paths.",
+    )
+    parser.add_argument(
+        "--shio-eval-manifest",
+        type=Path,
+        default=_DEFAULT_PUBLIC_EVAL_MANIFEST,
+        help="Pinned public_eval_manifest.json containing sets.shio SHA-256.",
+    )
+    parser.add_argument(
+        "--shio-eval-path",
+        type=Path,
+        default=None,
+        help="Optional explicit path to the pinned ShIO eval NDJSON/JSONL file.",
+    )
+    parser.add_argument(
+        "--shio-disjoint-receipt-out",
+        type=Path,
+        default=None,
+        help="Optional output path for the content-free disjointness receipt JSON.",
+    )
+    parser.add_argument(
+        "--max-total-bytes",
+        type=int,
+        default=_DEFAULT_SHIO_MAX_TOTAL_BYTES,
+        help="Maximum bytes read per eval/training JSONL file (default: 64 MiB).",
+    )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=_DEFAULT_SHIO_MAX_ROWS,
+        help="Maximum rows parsed per eval/training JSONL file (default: 250000).",
+    )
+    parser.add_argument(
+        "--require-disjoint-inputs",
+        action="store_true",
+        help="Also fail on input-only command overlaps even when outputs differ.",
+    )
+    parser.add_argument(
+        "--only-shio-rows",
+        action="store_true",
+        help="Filter mixed-family streams to rows tagged as ShIO before disjointness checking.",
+    )
+    args = parser.parse_args(argv)
+    try:
+        receipt = verify_shio_jsonl_disjoint(
+            args.check_shio_disjoint,
+            manifest_path=args.shio_eval_manifest,
+            eval_path=args.shio_eval_path,
+            receipt_out=args.shio_disjoint_receipt_out,
+            allowed_root=args.allowed_root,
+            require_disjoint_inputs=args.require_disjoint_inputs,
+            only_shio_rows=args.only_shio_rows,
+            max_total_bytes=args.max_total_bytes,
+            max_rows=args.max_rows,
+        )
+    except (ShioDisjointError, ValueError, UnicodeDecodeError) as exc:
+        # Emit strictly content-free diagnostics (never print raw row/command samples).
+        print(
+            json.dumps(
+                {"outcome": "fail", "disjoint": False, "error_kind": type(exc).__name__},
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return 1
+    print(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
