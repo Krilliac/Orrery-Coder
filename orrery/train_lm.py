@@ -131,6 +131,7 @@ from orrery.family_mix import (  # noqa: E402
 )
 from orrery.modeling_orrery import (  # noqa: E402
     ATTENTION_BACKENDS,
+    FlexOlmoMoEFFN,
     DELTANET_BACKENDS,
     GRAD_CHECKPOINT_MODES,
     INTRA_DOC_BACKENDS,
@@ -1094,11 +1095,116 @@ def _is_growth_trunk_param_name(name: str, growth_indices: frozenset[int]) -> bo
     return idx_s.isascii() and idx_s.isdigit() and int(idx_s) in growth_indices
 
 
+def split_growth_router_rows(model, growth_indices):
+    """Produce stable, disjoint optimizer leaves after device placement.
+
+    The model keeps its original Parameters for autograd, clipping, and serialization.
+    The two views share storage with them and survive the optimizer rebuild at thaw.
+    """
+    rows = {}
+    growth = frozenset(growth_indices)
+    for name, block in unwrap_model(model).named_modules():
+        if not isinstance(block, FlexOlmoMoEFFN) or not block.append_mode:
+            continue
+        if _is_growth_trunk_param_name(name, growth):
+            continue
+        for full in (block.router.weight, block.hero_alpha, block.router_logit_bias,
+                     block.router_domain_bias.weight if block.router_domain_bias is not None else None):
+            if full is None:
+                continue
+            base = block.append_base
+            if not full.requires_grad or not (0 < base < full.shape[0] == block.num_experts):
+                raise ValueError(f"Invalid split router in {name}")
+            rows[full] = (torch.nn.Parameter(full.detach()[:base]), torch.nn.Parameter(full.detach()[base:]))
+    return rows
+
+
+def rehearsal_expert(step: int, base: int, width: int, every: int) -> int:
+    """Round-robin domains, reserving every Nth visit per domain for its original."""
+    visit, domain = divmod(step, base)
+    if (visit + 1) % every == 0:
+        return domain
+    branches = range(base + domain, width, base)
+    return branches[(visit - visit // every) % len(branches)]
+
+
+class SpecialistRehearsal:
+    """One extra supervised sequence per microbatch, with no extra loader cursor."""
+
+    def __init__(self, model, weight, every):
+        self.blocks = [m for m in unwrap_model(model).modules()
+                       if isinstance(m, FlexOlmoMoEFFN) and m.num_experts > 1]
+        if not self.blocks or every < 2 or not math.isfinite(weight) or weight <= 0:
+            raise ValueError("Invalid specialist rehearsal configuration")
+        self.weight, self.every = weight, every
+        self.base, self.width = self.blocks[0].append_base, self.blocks[0].num_experts
+        if not (0 < self.base <= self.width // 2) or any(
+            not m.append_mode or m.top_k != 1 or (m.append_base, m.num_experts) != (self.base, self.width)
+            or (m.domain_posterior_proj is not None and m.moe_num_domains != self.base)
+            or m._active_branch_expert is not None for m in self.blocks
+        ):
+            raise ValueError("Rehearsal needs ordinary top-1 warm append with a new expert per original domain")
+
+    def mixed_forward(self, model, x, y, step, *, split_block_at: int | None = None):
+        expert = rehearsal_expert(step, self.base, self.width, self.every)
+        domain = expert % self.base
+        valid = y[:, 1:] != -100
+        # For plain donors prefer domain-interleaved rows. For C3 use the
+        # best-matching window, scored on supervised contexts of the first FFN.
+        scores = (torch.arange(x.shape[0], device=x.device) == domain % x.shape[0]).float()
+        first = self.blocks[0]
+        fwd_kwargs = {"split_block_at": split_block_at} if split_block_at is not None else {}
+        if first.domain_posterior_proj is not None:
+            @torch.no_grad()
+            def score(block, inputs):
+                nonlocal scores
+                proj = block.domain_posterior_proj
+                h = inputs[0][:, :-1].float()
+                dp_bias = proj.bias.float() if proj.bias is not None else None
+                q = torch.nn.functional.linear(h, proj.weight.float(), dp_bias).float().softmax(-1)
+                scores = (q[..., domain] * valid).sum(-1) / valid.sum(-1).clamp_min(1)
+
+            with first.register_forward_pre_hook(score):
+                out = model(input_ids=x, labels=y, **fwd_kwargs)
+        else:
+            out = model(input_ids=x, labels=y, **fwd_kwargs)
+        index = scores.masked_fill(~valid.any(-1), -1.0).argmax().reshape(1)
+        return out, (expert, x.index_select(0, index), y.index_select(0, index))
+
+    @contextlib.contextmanager
+    def force(self, expert):
+        routes = [(m, m._active_branch_expert, m._force_active_branch_weight,
+                   getattr(m, "_forced_rehearsal", False)) for m in self.blocks]
+        try:
+            for m in self.blocks:
+                m._active_branch_expert = expert
+                m._force_active_branch_weight = 1.0
+                m._forced_rehearsal = True
+            yield
+        finally:
+            for m, active, scale, forced in routes:
+                m._active_branch_expert = active
+                m._force_active_branch_weight = scale
+                m._forced_rehearsal = forced
+
+    def backward(self, model, sub_batch, micro_weight, autocast, *, split_block_at: int | None = None):
+        expert, x, y = sub_batch
+        fwd_kwargs = {"split_block_at": split_block_at} if split_block_at is not None else {}
+        # Finish ordinary backward first. Keep the override through forced
+        # backward so activation-checkpoint recomputation sees the same branch.
+        with self.force(expert):
+            with autocast:
+                out = model(input_ids=x, labels=y, return_pure_ce=True, **fwd_kwargs)
+                loss = out.ce_loss * self.weight * micro_weight
+            loss.backward()
+        return loss.detach()
+
+
 def classify_growth_donor_params(
     model: torch.nn.Module,
     growth_indices: Collection[int],
 ) -> tuple[set[int], set[int]]:
-    """Partition model parameters into ``(growth_param_ids, donor_param_ids)`` by trunk layer index.
+    """Partition parameters by layer, appended branch and live ordinary-only controls.
 
     Tied parameters are assigned once (donor takes precedence if referenced outside growth layers,
     e.g., ``embed_tokens.weight`` / ``lm_head.weight``).
@@ -1107,11 +1213,26 @@ def classify_growth_donor_params(
     if not growth_set:
         raise ValueError("growth_indices must be non-empty for S3 donor/growth classification")
     base_model = unwrap_model(model)
+    appended = set()
+    for m in base_model.modules():
+        if isinstance(m, FlexOlmoMoEFFN) and m.append_mode:
+            appended.update(id(p) for expert in list(m.experts)[m.append_base:] for p in expert.parameters())
+            # Whole router leaves are replaced with optimizer views in copied layers.
+            appended.update(id(p) for p in (m.router.weight, m.hero_alpha, m.router_logit_bias,
+                                            m.router_log_temp) if p is not None)
+            for sub in (m.router_domain_bias, m.ordinary_adapter_u, m.ordinary_adapter_v):
+                if sub is not None:
+                    appended.update(id(p) for p in sub.parameters())
     growth_ids: set[int] = set()
     donor_ids: set[int] = set()
     for name, param in base_model.named_parameters():
         pid = id(param)
-        if _is_growth_trunk_param_name(name, growth_set):
+        if ".domain_posterior_proj." in name:
+            # Fitted predictors are never thawed, including post-W resume.
+            if param.requires_grad:
+                raise ValueError("S3 expects frozen domain predictors")
+            continue
+        if pid in appended or _is_growth_trunk_param_name(name, growth_set):
             if pid not in donor_ids:
                 growth_ids.add(pid)
         else:
@@ -1249,7 +1370,19 @@ def resolve_warm_append_origin(
     ):
         origin_step = int(resumed_extra["warm_append_origin_step"])
         origin_progress = float(resumed_extra["warm_append_origin_progress"])
-        denom = max(1, int(ramp_steps))
+        raw_denom = resumed_extra.get("warm_append_origin_denom")
+        if raw_denom is not None:
+            if isinstance(raw_denom, bool) or not isinstance(raw_denom, int):
+                raise ValueError(f"warm_append_origin_denom must be an integer >= 1, got {raw_denom!r}")
+            denom = raw_denom
+            if denom <= 0:
+                raise ValueError(f"warm_append_origin_denom must be >= 1, got {denom}")
+        elif origin_step > 0:
+            # Backward compatibility for pre-fix states written by a resume from a legacy state
+            # that omitted warm_append_origin_denom: preserve the shortened remaining denominator.
+            denom = max(1, int(ramp_steps) - origin_step) if int(ramp_steps) > origin_step else 1
+        else:
+            denom = max(1, int(ramp_steps))
         return origin_step, origin_progress, denom
     if start_step > 0:
         # Legacy .pt state without origin metadata: continue smoothly from start_step / saved_progress.
@@ -4460,6 +4593,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "by M (0 < M <= 1.0; e.g. 0.35) while keeping growth layers at 1.0x.",
     )
     parser.add_argument(
+        "--forced-rehearsal-weight", type=float, default=0.0,
+        help="Add this multiple of one forced specialist sequence's CE per microbatch (0 disables).",
+    )
+    parser.add_argument(
+        "--orig-rehearsal-every", type=int, default=5,
+        help="Rehearse the original specialist on every Nth visit to each domain, N >= 2.",
+    )
+    parser.add_argument(
         "--append-ramp-steps",
         type=int,
         default=0,
@@ -5152,6 +5293,18 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     growth_warmup_steps = int(getattr(args, "growth_warmup_steps", 0) or 0)
     if growth_warmup_steps < 0:
         problems.append(f"--growth-warmup-steps must be >= 0, got {growth_warmup_steps}")
+    rehearsal_weight = float(getattr(args, "forced_rehearsal_weight", 0.0))
+    if not math.isfinite(rehearsal_weight) or rehearsal_weight < 0:
+        problems.append("--forced-rehearsal-weight must be finite and nonnegative")
+    if getattr(args, "orig_rehearsal_every", 5) < 2:
+        problems.append("--orig-rehearsal-every must be >= 2")
+    if rehearsal_weight and (
+        args.train_expert is not None or getattr(args, "train_layers", None) is not None
+        or getattr(args, "tune", "full") != "full" or int(getattr(args, "world_size", 1) or 1) > 1
+        or getattr(args, "compile", False) or getattr(args, "ddp", False)
+        or getattr(args, "coordinator", None) or getattr(args, "diloco_role", None)
+    ):
+        problems.append("Forced rehearsal requires single-process full tuning without --compile or layer selection")
     if donor_lr_mult < 1.0 or growth_warmup_steps > 0:
         if args.train_expert is not None:
             problems.append("--donor-lr-mult / --growth-warmup-steps cannot be combined with --train-expert")
@@ -6744,7 +6897,7 @@ def _main_body(
         else:
             # Load straight into FP32 so transformers never silently truncates FP32 norms, routers,
             # embeddings, or ResFormer value_lam through config.dtype="bfloat16" on mixed checkpoints.
-            model = OrreryForCausalLM.from_pretrained(args.resume, dtype=torch.float32)
+            model = OrreryForCausalLM.from_pretrained(args.resume, dtype=torch.float32, disable_mmap=True)
             if any(p.is_floating_point() and p.dtype != torch.float32 for p in model.parameters()):
                 model = model.to(dtype=torch.float32)
                 if getattr(model.config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
@@ -7523,12 +7676,26 @@ def _main_body(
         else None
     }
     s3_resumed_unfrozen: bool | None = None
+    router_rows = {}
+    rehearsal = None
+    if getattr(args, "forced_rehearsal_weight", 0.0):
+        if ddp_active:
+            raise ValueError("Forced rehearsal requires a single process")
+        rehearsal = SpecialistRehearsal(model, args.forced_rehearsal_weight, args.orig_rehearsal_every)
     if donor_lr_mult < 1.0 or growth_warmup_steps > 0:
         s3_growth_indices = resolve_growth_layer_indices(
             model,
             resume_dir=args.resume,
             train_layers_arg=getattr(args, "train_layers", None),
         )
+        if ramp_mode:
+            if (args.optimizer != "adamw" or resolved_train_layers is not None or args.world_size > 1
+                    or ddp_active or getattr(args, "snoo_every", 0)
+                    or getattr(args, "diloco_role", None) or getattr(args, "coordinator", None)):
+                raise ValueError("Joint S3 requires single-process --optimizer adamw, full tuning and no outer optimizer")
+            router_rows = split_growth_router_rows(model, s3_growth_indices)
+            if not router_rows:
+                raise ValueError("Joint S3 expected copied layers with warm router rows")
         _s3_growth_ids, s3_donor_param_ids = classify_growth_donor_params(model, s3_growth_indices)
         if growth_warmup_steps > 0 and resume_file is not None:
             s3_resumed_unfrozen = peek_s3_resume_unfrozen(
@@ -7592,6 +7759,13 @@ def _main_body(
                 donor_param_ids=donor_param_ids,
                 **{k: v for k, v in optim_opts.items() if k != "z_loss_coef"},
             )
+        if router_rows:
+            # Warmup omits prefix leaves entirely, including their step counter
+            # and any decoupled decay. Suffix identities persist across rebuild.
+            for prefix, _ in router_rows.values():
+                prefix.requires_grad_(donor_param_ids is not None)
+            if donor_param_ids is not None:
+                donor_param_ids = set(donor_param_ids) | {id(p) for p, _ in router_rows.values()}
         return build_fused_adamw_with_sparse_engram(
             model,
             lr=args.adam_lr,
@@ -7599,6 +7773,7 @@ def _main_body(
             engram_lr=args.engram_lr,
             donor_lr_mult=donor_lr_mult_override,
             donor_param_ids=donor_param_ids,
+            router_rows=router_rows,
         )
 
     s3_warmup_active = bool(growth_warmup_steps > 0 and s3_donor_param_ids and not s3_resumed_unfrozen)
@@ -7889,6 +8064,9 @@ def _main_body(
         "train_layers": resolved_train_layers,
         "donor_lr_mult": donor_lr_mult,
         "growth_warmup_steps": growth_warmup_steps,
+        **({"s3_split_router": 1, "s3_inserted": sorted(s3_growth_indices)} if router_rows else {}),
+        **({"forced_rehearsal_weight": rehearsal.weight, "orig_rehearsal_every": rehearsal.every}
+           if rehearsal is not None else {}),
         **(
             {
                 "append_ramp_steps": ramp,
@@ -8168,6 +8346,7 @@ def _main_body(
 
             resumed = load_training_state(
                 resume_file,
+                mmap=False,
                 model=model,
                 optimizer=optimizer,
                 loader=shard_loader,
@@ -8961,6 +9140,7 @@ def _main_body(
                                     {
                                         "warm_append_origin_step": int(ramp_origin_step),
                                         "warm_append_origin_progress": float(ramp_origin_progress),
+                                        "warm_append_origin_denom": int(ramp_denom),
                                     }
                                     if (ramp_mode and ramp > 0)
                                     else {}
@@ -9294,10 +9474,15 @@ def _main_body(
                             cache_enabled=not args.grad_checkpoint,
                             cpu_bf16=bool(lowprec_opts["sr_bf16_weights"] and device.type == "cpu"),
                         ):
-                            if _split_block_at is not None:
-                                out = train_model(input_ids=x, labels=y, split_block_at=_split_block_at)
+                            if rehearsal is None:
+                                if _split_block_at is not None:
+                                    out = train_model(input_ids=x, labels=y, split_block_at=_split_block_at)
+                                else:
+                                    out = train_model(input_ids=x, labels=y)
                             else:
-                                out = train_model(input_ids=x, labels=y)
+                                out, sub_batch = rehearsal.mixed_forward(
+                                    train_model, x, y, step, split_block_at=_split_block_at
+                                )
                             if token_weighted:
                                 # A micro-batch's loss is a mean over its supervised targets, so weigh it by that count
                                 # (relative to a fully supervised batch, which keeps the factor <= 1); the step then
@@ -9316,6 +9501,16 @@ def _main_body(
                                     mu_term = mu_loss(_emb_w_mu, mu_opts["mu_loss_coef"])
                                     loss = loss + (mu_term * micro_weight if token_weighted else mu_term / args.grad_accum)
                         loss.backward()
+                        if rehearsal is not None:
+                            forced = rehearsal.backward(
+                                train_model, sub_batch, micro_weight,
+                                training_autocast(
+                                    device, cache_enabled=not args.grad_checkpoint,
+                                    cpu_bf16=bool(lowprec_opts["sr_bf16_weights"] and device.type == "cpu"),
+                                ),
+                                split_block_at=_split_block_at,
+                            )
+                            loss = loss.detach() + forced
                     step_loss_t = step_loss_t + loss.detach().float()
                     if micro_tracker is not None:
                         # The pure CE term when the model reports one: --micro-loss-guard is a bound on CE.
@@ -9375,6 +9570,11 @@ def _main_body(
                     step_tokens_added = local_step_tokens
                     step_non_pad_added = None  # folded into the single step transfer below (zero extra sync)
 
+                if s3_warmup_active:
+                    # Frozen rows must not consume the global clipping budget.
+                    for full, (prefix, _) in router_rows.items():
+                        if full.grad is not None:
+                            full.grad[:prefix.shape[0]].zero_()
                 # Clip first (on the device, no sync), then ONE device-to-host transfer per optimizer step
                 # (not per microbatch) that carries both the loss and the gradient norm. Neither a NaN loss
                 # nor a NaN/Inf gradient is ever applied or saved.
@@ -9577,7 +9777,10 @@ def _main_body(
                             apply_mu_centering(_emb_w)
                     _raw_step_model = unwrap_model(model)
                     if getattr(_raw_step_model.config, "use_aux_loss_free_router", False) and _raw_step_model.model.router_requires_grad():
-                        _raw_step_model.update_aux_loss_free_router_biases()
+                        _raw_step_model.update_aux_loss_free_router_biases(
+                            frozen_prefixes={id(p): pre.shape[0] for p, (pre, _) in router_rows.items()}
+                            if s3_warmup_active else None
+                        )
                     if snoo is not None:
                         snoo_rec = snoo.step(model)
                         if snoo_rec is not None and is_main_process:

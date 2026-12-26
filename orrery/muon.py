@@ -3219,10 +3219,12 @@ class DualOptimizer:
         core_optimizer: Optimizer | None,
         engram_optimizer: Optimizer | None = None,
         engram_module: Any = None,
+        router_rows: dict | None = None,
     ):
         self.core_optimizer = core_optimizer
         self.engram_optimizer = engram_optimizer
         self._engram_module = engram_module
+        self.router_rows = router_rows or {}
         self._core_step_ms: float = 0.0
         self._engram_step_ms: float = 0.0
         self._total_core_step_ms: float = 0.0
@@ -3268,6 +3270,12 @@ class DualOptimizer:
         return merged
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        # Autograd accumulates into the full checkpoint parameter, Adam owns the two views.
+        for full in self.router_rows:
+            if set_to_none:
+                full.grad = None
+            elif full.grad is not None:
+                full.grad.zero_()
         if self.core_optimizer is not None:
             self.core_optimizer.zero_grad(set_to_none=set_to_none)
         if self.engram_optimizer is not None:
@@ -3282,6 +3290,12 @@ class DualOptimizer:
 
         core_ms = 0.0
         if self.core_optimizer is not None:
+            # Slice only after accumulation, finite checks and global clipping. No LR
+            # scaling here. Each leaf has a separate native Adam step and moments.
+            for full, (prefix, suffix) in self.router_rows.items():
+                n = prefix.shape[0]
+                prefix.grad = full.grad[:n] if prefix.requires_grad and full.grad is not None else None
+                suffix.grad = full.grad[n:] if full.grad is not None else None
             _timing_sync(self.sync_timing)
             t0 = time.perf_counter()
             self.core_optimizer.step()
@@ -3449,6 +3463,7 @@ def build_fused_adamw_with_sparse_engram(
     fused: bool | None = None,
     donor_lr_mult: float = 1.0,
     donor_param_ids: Collection[int] | None = None,
+    router_rows: dict[torch.nn.Parameter, tuple[torch.nn.Parameter, torch.nn.Parameter]] | None = None,
 ) -> DualOptimizer:
     """Pair native AdamW on core params with sparse CPU Engram Adam.
 
@@ -3470,7 +3485,12 @@ def build_fused_adamw_with_sparse_engram(
             continue
         seen.add(id(p))
         lname = name.lower()
-        if "engram.table" in lname or getattr(p, "_orrery_sparse_embed", False):
+        if router_rows and p in router_rows:
+            prefix, suffix = router_rows[p]
+            adam_nodecay.append(suffix)
+            if prefix.requires_grad:
+                adam_nodecay.append(prefix)
+        elif "engram.table" in lname or getattr(p, "_orrery_sparse_embed", False):
             engram_params.append(p)
         elif "kv_conv" in lname or "short_conv" in lname or "router" in lname:
             adam_nodecay.append(p)  # conv taps & routing weights: exempt from weight decay
@@ -3583,6 +3603,7 @@ def build_fused_adamw_with_sparse_engram(
         core_optimizer=core_opt,
         engram_optimizer=engram_opt,
         engram_module=engram_mod,
+        router_rows=router_rows,
     )
 
 

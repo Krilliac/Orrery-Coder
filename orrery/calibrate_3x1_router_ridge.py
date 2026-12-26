@@ -28,6 +28,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import sys
 from typing import Any, Sequence
@@ -80,6 +81,19 @@ class DomainBatch:
     input_ids: torch.LongTensor  # [B, T]
     domain_ids: torch.LongTensor  # [B, T]
     attention_mask: torch.LongTensor | None = None  # optional [B, T], 1 = valid token
+
+
+def _is_reparse_point_or_symlink(path: str | Path) -> bool:
+    """Return True if ``path`` is a POSIX symlink or Windows reparse point/junction."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(attrs & reparse_flag)
 
 
 def _resolve_contained_direct_file(root_dir: Path, filename: Any, *, label: str = "file") -> Path:
@@ -173,6 +187,7 @@ def load_orrery_checkpoint_no_mmap(
     *,
     device: str | torch.device = "cpu",
     dtype: torch.dtype | None = None,
+    load_health_graft: bool = True,
 ) -> tuple[OrreryForCausalLM, dict[str, str]]:
     """Instantiate `OrreryForCausalLM` on `meta` and assign checkpoint weights without `mmap`."""
     root = Path(ckpt_dir).resolve(strict=True)
@@ -222,6 +237,31 @@ def load_orrery_checkpoint_no_mmap(
     elif target_dev.type != "cpu":
         model = model.to(device=target_dev)
     model.eval()
+    root_base = os.path.realpath(str(root))
+    root_prefix = root_base if root_base.endswith(os.sep) else (root_base + os.sep)
+    health_raw = os.path.join(root_base, "residual_health_graft.pt")
+    if _is_reparse_point_or_symlink(health_raw):
+        raise ValueError(f"Refusing symlink/reparse residual_health_graft.pt in {root_base}")
+    health_resolved = os.path.realpath(health_raw)
+    if (
+        not health_resolved.startswith(root_prefix)
+        or not os.path.normcase(health_resolved).startswith(os.path.normcase(root_prefix))
+        or os.path.normcase(os.path.dirname(health_resolved)) != os.path.normcase(root_base)
+    ):
+        raise ValueError(f"residual_health_graft.pt resolves outside {root_base}")
+    if load_health_graft and os.path.isfile(health_resolved):
+        from orrery.residual_health_gate import restore_residual_health_checkpoint
+
+        rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        rfd = os.open(health_resolved, rflags)
+        try:
+            with os.fdopen(rfd, "rb") as fh:
+                rfd = -1
+                state = torch.load(fh, map_location="cpu", weights_only=True, mmap=False)
+        finally:
+            if rfd >= 0:
+                os.close(rfd)
+        object.__setattr__(model, "_residual_health_graft", restore_residual_health_checkpoint(model, state))
     return model, st_dtypes
 
 
@@ -230,6 +270,8 @@ def _stream_rewrite_calibrated_checkpoint_no_mmap(
     out_dir: Path,
     updated_tensors: dict[str, torch.Tensor],
     receipt: dict[str, Any],
+    *,
+    health_graft_state: dict[str, Any] | None = None,
 ) -> None:
     """Atomically write calibrated checkpoint by rewriting only updated tensors without `mmap`."""
     src_res = Path(os.path.realpath(str(src_dir)))
@@ -260,14 +302,79 @@ def _stream_rewrite_calibrated_checkpoint_no_mmap(
     try:
         stage_dir.mkdir(parents=False, exist_ok=False)
         shard_set = set(shard_names)
+        src_base = os.path.realpath(str(src_res))
+        src_copy_prefix = src_base if src_base.endswith(os.sep) else (src_base + os.sep)
+        stage_base_cp = os.path.realpath(str(stage_dir))
+        stage_copy_prefix = stage_base_cp if stage_base_cp.endswith(os.sep) else (stage_base_cp + os.sep)
         for item in src_res.iterdir():
-            if item.name in shard_set or item.name == "ridge_router_calibration_receipt.json":
+            if item.name in shard_set or item.name in (
+                "ridge_router_calibration_receipt.json", "residual_health_graft.pt",
+            ):
                 continue
-            dst_item = stage_dir / item.name
-            if item.is_dir():
-                shutil.copytree(item, dst_item)
+            if item.name in (".", "..") or any(ch in item.name for ch in ("/", "\\", ":", "\x00")):
+                raise ValueError(f"Unsafe checkpoint entry name: {item.name!r}")
+            src_item_raw = os.path.join(src_base, item.name)
+            if _is_reparse_point_or_symlink(src_item_raw):
+                raise ValueError(f"Refusing symlink/reparse entry in source checkpoint: {item.name!r}")
+            src_item_res = os.path.realpath(src_item_raw)
+            dst_item_res = os.path.realpath(os.path.join(stage_base_cp, item.name))
+            if (
+                not src_item_res.startswith(src_copy_prefix)
+                or not os.path.normcase(src_item_res).startswith(os.path.normcase(src_copy_prefix))
+                or not dst_item_res.startswith(stage_copy_prefix)
+                or not os.path.normcase(dst_item_res).startswith(os.path.normcase(stage_copy_prefix))
+            ):
+                raise ValueError(f"Checkpoint entry escapes directory: {item.name!r}")
+            if os.path.isdir(src_item_res):
+                os.makedirs(dst_item_res, exist_ok=True)
+                for walk_root, dir_names, file_names in os.walk(src_item_res, followlinks=False):
+                    walk_root_res = os.path.realpath(walk_root)
+                    if (
+                        not walk_root_res.startswith(src_copy_prefix)
+                        or not os.path.normcase(walk_root_res).startswith(os.path.normcase(src_copy_prefix))
+                    ):
+                        raise ValueError(f"Checkpoint subdirectory escapes source: {walk_root!r}")
+                    rel_dir = os.path.relpath(walk_root_res, src_base)
+                    dst_sub_res = os.path.realpath(os.path.join(stage_base_cp, rel_dir))
+                    if (
+                        not dst_sub_res.startswith(stage_copy_prefix)
+                        or not os.path.normcase(dst_sub_res).startswith(os.path.normcase(stage_copy_prefix))
+                    ):
+                        raise ValueError(f"Checkpoint subdirectory escapes staging dir: {rel_dir!r}")
+                    os.makedirs(dst_sub_res, exist_ok=True)
+                    kept_dirs: list[str] = []
+                    for dname in dir_names:
+                        if dname in (".", "..") or any(ch in dname for ch in ("/", "\\", ":", "\x00")):
+                            raise ValueError(f"Unsafe checkpoint subdirectory name: {dname!r}")
+                        d_raw = os.path.join(walk_root_res, dname)
+                        if _is_reparse_point_or_symlink(d_raw):
+                            raise ValueError(f"Refusing symlink/reparse subdirectory in source checkpoint: {dname!r}")
+                        d_res = os.path.realpath(d_raw)
+                        if (
+                            not d_res.startswith(src_copy_prefix)
+                            or not os.path.normcase(d_res).startswith(os.path.normcase(src_copy_prefix))
+                        ):
+                            raise ValueError(f"Checkpoint subdirectory escapes source: {dname!r}")
+                        kept_dirs.append(dname)
+                    dir_names[:] = kept_dirs
+                    for fname in file_names:
+                        if fname in (".", "..") or any(ch in fname for ch in ("/", "\\", ":", "\x00")):
+                            raise ValueError(f"Unsafe checkpoint file name: {fname!r}")
+                        f_src_raw = os.path.join(walk_root_res, fname)
+                        if _is_reparse_point_or_symlink(f_src_raw):
+                            raise ValueError(f"Refusing symlink/reparse file in source checkpoint: {fname!r}")
+                        f_src_res = os.path.realpath(f_src_raw)
+                        f_dst_res = os.path.realpath(os.path.join(dst_sub_res, fname))
+                        if (
+                            not f_src_res.startswith(src_copy_prefix)
+                            or not os.path.normcase(f_src_res).startswith(os.path.normcase(src_copy_prefix))
+                            or not f_dst_res.startswith(stage_copy_prefix)
+                            or not os.path.normcase(f_dst_res).startswith(os.path.normcase(stage_copy_prefix))
+                        ):
+                            raise ValueError(f"Checkpoint file escapes directory: {fname!r}")
+                        shutil.copy2(f_src_res, f_dst_res)
             else:
-                shutil.copy2(item, dst_item)
+                shutil.copy2(src_item_res, dst_item_res)
 
         for sname in shard_names:
             src_sp = _resolve_contained_direct_file(src_res, sname, label="safetensors shard")
@@ -336,15 +443,65 @@ def _stream_rewrite_calibrated_checkpoint_no_mmap(
                 f"Calibrated tensors not found in source safetensors layout: {sorted(remaining_updates)[:5]}"
             )
 
+        stage_base = os.path.realpath(str(stage_dir))
+        stage_prefix = stage_base if stage_base.endswith(os.sep) else (stage_base + os.sep)
+        if health_graft_state is not None:
+            graft_raw = os.path.join(stage_base, "residual_health_graft.pt")
+            if _is_reparse_point_or_symlink(graft_raw):
+                raise ValueError("Refusing symlink/reparse residual_health_graft.pt in staging dir")
+            graft_resolved = os.path.realpath(graft_raw)
+            if (
+                not graft_resolved.startswith(stage_prefix)
+                or not os.path.normcase(graft_resolved).startswith(os.path.normcase(stage_prefix))
+                or os.path.normcase(os.path.dirname(graft_resolved)) != os.path.normcase(stage_base)
+            ):
+                raise ValueError(f"residual_health_graft.pt resolves outside {stage_base}")
+            wflags = (
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            wfd = os.open(graft_resolved, wflags, 0o600)
+            try:
+                with os.fdopen(wfd, "wb") as fh:
+                    wfd = -1
+                    torch.save(health_graft_state, fh)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+
         copy_remote_code(stage_dir)
         scrub_release_files(stage_dir)
         problems = audit_release_json(stage_dir)
         if problems:
             raise RuntimeError(f"Release hygiene audit failed on calibrated checkpoint: {problems}")
-        (stage_dir / "ridge_router_calibration_receipt.json").write_text(
-            json.dumps(receipt, indent=2) + "\n",
-            encoding="utf-8",
+        receipt_raw = os.path.join(stage_base, "ridge_router_calibration_receipt.json")
+        if _is_reparse_point_or_symlink(receipt_raw):
+            raise ValueError("Refusing symlink/reparse calibration receipt in staging dir")
+        receipt_resolved = os.path.realpath(receipt_raw)
+        if (
+            not receipt_resolved.startswith(stage_prefix)
+            or not os.path.normcase(receipt_resolved).startswith(os.path.normcase(stage_prefix))
+            or os.path.normcase(os.path.dirname(receipt_resolved)) != os.path.normcase(stage_base)
+        ):
+            raise ValueError(f"ridge_router_calibration_receipt.json resolves outside {stage_base}")
+        r_wflags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
         )
+        r_wfd = os.open(receipt_resolved, r_wflags, 0o600)
+        try:
+            with os.fdopen(r_wfd, "w", encoding="utf-8", newline="\n") as rfh:
+                r_wfd = -1
+                rfh.write(json.dumps(receipt, indent=2) + "\n")
+                rfh.flush()
+                os.fsync(rfh.fileno())
+        finally:
+            if r_wfd >= 0:
+                os.close(r_wfd)
 
         if not out_res.exists():
             os.replace(stage_dir, out_res)
@@ -1061,6 +1218,46 @@ def _collect_calibrated_state_updates(
     return updates
 
 
+def calibrate_residual_health(
+    model: OrreryForCausalLM,
+    batches: Sequence[DomainBatch],
+    *,
+    seed: int = 1337,
+    max_batches: int = 32,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Use deterministic validated domain batches to calibrate an attached health graft."""
+    from orrery.residual_health_gate import (
+        ResidualHealthConfig,
+        ResidualHealthGraft,
+        residual_health_checkpoint_state,
+    )
+
+    if not 1 <= max_batches <= 256:
+        raise ValueError("health calibration max_batches must be in [1, 256]")
+    graft = getattr(model, "_residual_health_graft", None)
+    if graft is None:
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            graft = ResidualHealthGraft(
+                ResidualHealthConfig(hidden_size=int(model.config.hidden_size)),
+                num_trunk_layers=len(model.model.trunk),
+                attach_delta_cell=True,
+            )
+        parameter = next(model.parameters())
+        # Keep calibrated_rms / calibrated_surprise in FP32 regardless of BF16/FP16 model weights.
+        graft.to(device=parameter.device)
+    device = next(model.parameters()).device
+    clean_batches = [batch.input_ids.to(device=device) for batch in batches[:max_batches]]
+    calibrated = graft.calibrate_baselines(model, clean_batches)
+    state = residual_health_checkpoint_state(graft)
+    return {
+        "mode": "health-baselines",
+        "calibrated_layers": {str(idx): rms for idx, rms in calibrated.items()},
+        "calibration_batches": len(clean_batches),
+        "runtime_repair_during_measurement": False,
+    }, state
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", type=Path, required=True, help="Merged 3x1 HF checkpoint directory")
@@ -1073,6 +1270,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Explicit `<expert_idx>=<manifest.json>` override (may be passed once per expert)",
     )
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
+    ap.add_argument("--mode", choices=["router-ridge", "health-baselines"], default="router-ridge")
+    ap.add_argument("--health-max-batches", type=int, default=32)
     ap.add_argument("--beta", type=float, default=1.0, help="RMS-matched router interpolation beta in [0, 1]")
     ap.add_argument(
         "--fold-down-scale",
@@ -1092,6 +1291,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--receipt-out", type=Path, default=None)
     args = ap.parse_args(argv)
+    if args.mode == "health-baselines" and not 1 <= args.health_max_batches <= 256:
+        ap.error("--health-max-batches must be in [1, 256]")
 
     if args.data_families is None and not args.expert_manifest:
         ap.error("Provide --data-families and/or --expert-manifest <idx>=<manifest.json>")
@@ -1103,7 +1304,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         k_str, p_str = spec.split("=", 1)
         exp_manifests[int(k_str)] = Path(p_str)
 
-    model, _st_dtypes = load_orrery_checkpoint_no_mmap(args.model, device=args.device)
+    model, _st_dtypes = load_orrery_checkpoint_no_mmap(
+        args.model, device=args.device, load_health_graft=(args.mode == "health-baselines")
+    )
     batches = sample_stratified_domain_batches_no_mmap(
         num_experts=int(model.config.num_experts),
         seq_len=args.seq_len,
@@ -1112,31 +1315,112 @@ def main(argv: Sequence[str] | None = None) -> int:
         expert_manifests=exp_manifests or None,
         seed=args.seed,
     )
+    health_state = None
     fit_scales = bool(args.fit_expert_scales) and not args.no_expert_scales
-    report = calibrate_3x1_router_ridge(
-        model,
-        batches,
-        beta=args.beta,
-        fit_expert_scales=fit_scales,
-        scale_min=args.scale_min,
-        scale_max=args.scale_max,
-        smoothing=args.smoothing,
-        ridge_scale=args.ridge_scale,
-    )
+    if args.mode == "health-baselines":
+        report, health_state = calibrate_residual_health(
+            model, batches, seed=args.seed, max_batches=args.health_max_batches,
+        )
+        updates = {}
+    else:
+        report = calibrate_3x1_router_ridge(
+            model,
+            batches,
+            beta=args.beta,
+            fit_expert_scales=fit_scales,
+            scale_min=args.scale_min,
+            scale_max=args.scale_max,
+            smoothing=args.smoothing,
+            ridge_scale=args.ridge_scale,
+        )
+        updates = _collect_calibrated_state_updates(
+            model, include_down_proj=fit_scales and float(args.beta) > 0.0,
+        )
+        src_base_chk = os.path.realpath(str(args.model))
+        src_pref_chk = src_base_chk if src_base_chk.endswith(os.sep) else (src_base_chk + os.sep)
+        src_graft_raw = os.path.join(src_base_chk, "residual_health_graft.pt")
+        src_graft_res = os.path.realpath(src_graft_raw) if not _is_reparse_point_or_symlink(src_graft_raw) else ""
+        if (
+            src_graft_res
+            and src_graft_res.startswith(src_pref_chk)
+            and os.path.normcase(src_graft_res).startswith(os.path.normcase(src_pref_chk))
+            and os.path.isfile(src_graft_res)
+        ):
+            print(
+                "WARNING: dropping stale residual_health_graft.pt during --mode router-ridge "
+                "because router weights changed; re-run --mode health-baselines on the calibrated checkpoint.",
+                file=sys.stderr,
+            )
+            report["residual_health_graft_dropped"] = True
+            report["residual_health_graft_drop_reason"] = "router_weights_changed"
     report["source_model"] = str(Path(args.model).resolve())
     report["output_model"] = str(Path(args.out).resolve())
     report["seq_len"] = int(args.seq_len)
     report["tokens_per_expert"] = int(args.tokens_per_expert)
     report["seed"] = int(args.seed)
 
-    updates = _collect_calibrated_state_updates(model, include_down_proj=fit_scales and float(args.beta) > 0.0)
     del model
-    _stream_rewrite_calibrated_checkpoint_no_mmap(args.model, args.out, updates, report)
+    _stream_rewrite_calibrated_checkpoint_no_mmap(
+        args.model, args.out, updates, report, health_graft_state=health_state,
+    )
 
     if args.receipt_out is not None:
-        args.receipt_out.parent.mkdir(parents=True, exist_ok=True)
-        args.receipt_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        receipt_target = Path(args.receipt_out)
+        if (
+            receipt_target.name in ("", ".", "..")
+            or any(ch in receipt_target.name for ch in ("/", "\\", ":", "\x00"))
+            or _is_reparse_point_or_symlink(receipt_target)
+        ):
+            raise ValueError(f"Refusing unsafe --receipt-out path: {args.receipt_out}")
+        receipt_parent_base = os.path.realpath(str(receipt_target.parent))
+        receipt_parent_prefix = (
+            receipt_parent_base if receipt_parent_base.endswith(os.sep) else (receipt_parent_base + os.sep)
+        )
+        os.makedirs(receipt_parent_base, exist_ok=True)
+        receipt_final = os.path.realpath(os.path.join(receipt_parent_base, receipt_target.name))
+        if (
+            not receipt_final.startswith(receipt_parent_prefix)
+            or not os.path.normcase(receipt_final).startswith(os.path.normcase(receipt_parent_prefix))
+            or os.path.normcase(os.path.dirname(receipt_final)) != os.path.normcase(receipt_parent_base)
+        ):
+            raise ValueError(f"--receipt-out resolves outside {receipt_parent_base}")
+        receipt_tmp_name = f".{receipt_target.name}.tmp_{os.getpid()}"
+        receipt_tmp_raw = os.path.join(receipt_parent_base, receipt_tmp_name)
+        if _is_reparse_point_or_symlink(receipt_tmp_raw):
+            raise ValueError(f"Refusing symlink/reparse temp receipt path: {receipt_tmp_name!r}")
+        receipt_tmp = os.path.realpath(receipt_tmp_raw)
+        if (
+            not receipt_tmp.startswith(receipt_parent_prefix)
+            or not os.path.normcase(receipt_tmp).startswith(os.path.normcase(receipt_parent_prefix))
+            or os.path.normcase(os.path.dirname(receipt_tmp)) != os.path.normcase(receipt_parent_base)
+        ):
+            raise ValueError(f"Temp receipt resolves outside {receipt_parent_base}")
+        t_flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        t_fd = os.open(receipt_tmp, t_flags, 0o600)
+        try:
+            with os.fdopen(t_fd, "w", encoding="utf-8", newline="\n") as tfh:
+                t_fd = -1
+                tfh.write(json.dumps(report, indent=2) + "\n")
+                tfh.flush()
+                os.fsync(tfh.fileno())
+            os.replace(receipt_tmp, receipt_final)
+        except BaseException:
+            if t_fd >= 0:
+                os.close(t_fd)
+            try:
+                if os.path.exists(receipt_tmp):
+                    os.unlink(receipt_tmp)
+            except OSError:
+                pass
+            raise
 
+    if args.mode == "health-baselines":
+        print(f"[HEALTH-CALIB] calibrated {len(report['calibrated_layers'])} layers -> {args.out}")
+        return 0
     print(
         f"[RIDGE-CALIB] calibrated {report['routed_layers_calibrated']} layers (beta={report['beta']}): "
         f"MSE {report['mean_mse_before']:.6e} -> {report['mean_mse_after']:.6e} "

@@ -13,6 +13,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -83,9 +84,24 @@ def _source_tensors(root, stack):
             raise ValueError("Expected model.safetensors or its standard index")
         mapping, files = None, ["model.safetensors"]
     tensors = {}
+    root_base = os.path.realpath(str(root))
+    root_prefix = root_base if root_base.endswith(os.sep) else (root_base + os.sep)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
     for name in files:
-        file = _local_file(root, name)
-        reader = stack.enter_context(safe_open(file, framework="pt", device="cpu"))
+        if not isinstance(name, str) or name in ("", ".", "..") or any(ch in name for ch in ("/", "\\", ":", "\x00")):
+            raise ValueError(f"Unsafe shard name: {name!r}")
+        raw_path = os.path.join(root_base, name)
+        st = os.lstat(raw_path)
+        if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+            raise ValueError(f"Refusing symlink/reparse shard: {name!r}")
+        file_str = os.path.realpath(raw_path)
+        if (
+            not file_str.startswith(root_prefix)
+            or not os.path.normcase(file_str).startswith(os.path.normcase(root_prefix))
+            or os.path.normcase(os.path.dirname(file_str)) != os.path.normcase(root_base)
+        ):
+            raise ValueError(f"Source shard resolves outside {root_base}: {name!r}")
+        reader = stack.enter_context(safe_open(file_str, framework="pt", device="cpu", backend="pread"))
         for key in reader.keys():  # noqa: SIM118
             if key in tensors:
                 raise ValueError(f"Duplicate source tensor: {key}")
@@ -204,6 +220,11 @@ def _plan_append(old, new, shapes, source):
                 and src_shape[1] == shape[1]
             ):
                 origin, mode = name, "router_append"
+        elif name.endswith((".ffn.router_domain_bias.weight", ".ffn.router_logit_bias")) and name in source:
+            src_shape = source[name][1]
+            if (len(src_shape) == len(shape) and src_shape[0] == old.num_experts
+                    and shape[0] == new.num_experts and src_shape[1:] == shape[1:]):
+                origin, mode = name, "zero_row_append"
         elif name.endswith(".ffn.exp_probs_b"):
             if name in source:
                 src_shape = source[name][1]
@@ -245,12 +266,13 @@ def _plan_append(old, new, shapes, source):
     return result
 
 
-def _plan_grow_depth(old, new, shapes, source):
+def _plan_grow_depth(old, new, shapes, source, *, copied=()):
     """Interleave zero-output identity blocks into a dense or MoE GQA trunk while preserving exact step-0 logits."""
     old_n = old.num_trunk_layers
     new_n = new.num_trunk_layers
     layer_map = {index * new_n // old_n: index for index in range(old_n)}
-    result, used = [], set()
+    result = list(copied)
+    used = {item["source"] for item in copied if item["source"] is not None}
     for name, shape in shapes.items():
         origin, mode = None, None
         if name.startswith("model.trunk."):
@@ -262,7 +284,14 @@ def _plan_grow_depth(old, new, shapes, source):
                 if origin in source and source[origin][1] == shape:
                     mode = "copy"
             else:
-                if suffix in (
+                if suffix in ("ffn.domain_posterior_proj.weight", "ffn.domain_posterior_proj.bias"):
+                    # Frozen fitted predictors remain informative after insertion.
+                    # Zero C3 correction/output tensors keep the block neutral.
+                    neighbor = min(layer_map, key=lambda index: (abs(index - target_idx), index))
+                    origin = f"model.trunk.{layer_map[neighbor]}.{suffix}"
+                    if origin in source and source[origin][1] == shape:
+                        mode = "copy"
+                elif suffix in (
                     "attn_norm.weight",
                     "ffn_norm.weight",
                     "mixer.q_norm.weight",
@@ -276,6 +305,10 @@ def _plan_grow_depth(old, new, shapes, source):
                     "ffn.shared_expert.down_proj.weight",
                     "ffn.exp_probs_b",
                     "ffn.hero_alpha",
+                    "ffn.router_domain_bias.weight",
+                    "ffn.router_logit_bias",
+                    "ffn.router_log_temp",
+                    "ffn.ordinary_adapter_u.weight",
                 ) or (suffix.startswith("ffn.experts.") and suffix.endswith(".down_proj.weight")):
                     mode = "zero"
                 elif suffix in (
@@ -287,6 +320,7 @@ def _plan_grow_depth(old, new, shapes, source):
                     "ffn.shared_expert.gate_proj.weight",
                     "ffn.shared_expert.up_proj.weight",
                     "ffn.router.weight",
+                    "ffn.ordinary_adapter_v.weight",
                 ) or (
                     suffix.startswith("ffn.experts.")
                     and suffix.endswith((".gate_proj.weight", ".up_proj.weight"))
@@ -307,6 +341,36 @@ def _plan_grow_depth(old, new, shapes, source):
     if unused:
         raise ValueError(f"Depth growth would drop source tensors: {sorted(unused)[:8]}")
     return result
+
+
+def _plan_grow_depth_append(old, new, shapes, source):
+    """Compose interleaving and append without writing an intermediate checkpoint."""
+    layer_map = {index * new.num_trunk_layers // old.num_trunk_layers: index
+                 for index in range(old.num_trunk_layers)}
+    target_for_source = {value: key for key, value in layer_map.items()}
+    remapped, original_names = {}, {}
+    for name, value in source.items():
+        target_name = name
+        if name.startswith("model.trunk."):
+            _, _, index, suffix = name.split(".", 3)
+            target_name = f"model.trunk.{target_for_source[int(index)]}.{suffix}"
+        remapped[target_name] = value
+        original_names[target_name] = name
+    donor_shapes, inserted_shapes = {}, {}
+    for name, shape in shapes.items():
+        if name.startswith("model.trunk.") and int(name.split(".", 3)[2]) not in layer_map:
+            inserted_shapes[name] = shape
+        else:
+            donor_shapes[name] = shape
+    donors = _plan_append(old, new, donor_shapes, remapped)
+    for item in donors:
+        if item["source"] is not None:
+            item["source"] = original_names[item["source"]]
+    # Use the final schema directly for inserted blocks. Every inserted key
+    # must match a depth rule, including each of the new experts.
+    plan = _plan_grow_depth(old, new, inserted_shapes, source, copied=donors)
+    combined = {item["name"]: item for item in plan}
+    return [combined[name] for name in shapes]
 
 
 def _plan_upgrade_mhar(old, new, shapes, source):
@@ -413,6 +477,20 @@ def _tensor_chunks(item, source, dtype_name, chunk_bytes, seed, noise, initializ
                     head = source[origin][0][(slice(r_start, old_rows),)].to(dtype=dtype).contiguous()
                     tail_zeros = torch.zeros((r_stop - old_rows,), dtype=dtype)
                     part = torch.cat([head, tail_zeros], dim=0).contiguous()
+        elif mode == "zero_row_append":
+            old_rows = source[origin][1][0]
+            first = selection[0]
+            if isinstance(first, int):
+                part = (source[origin][0][selection].to(dtype=dtype).contiguous()
+                        if first < old_rows else torch.zeros(slab_shape, dtype=dtype))
+            else:
+                start = first.start or 0
+                stop = shape[0] if first.stop is None else first.stop
+                part = torch.zeros(slab_shape, dtype=dtype)
+                if start < old_rows:
+                    count = min(stop, old_rows) - start
+                    prefix = source[origin][0][(slice(start, start + count), *selection[1:])]
+                    part[:count].copy_(prefix.to(dtype=dtype))
         elif mode == "router_append":
             old_rows = source[origin][1][0]
             first = selection[0]
@@ -473,7 +551,24 @@ def _write_shard(path, items, source, dtype_name, chunk_bytes, seed, noise, conf
     if path.stat().st_size != 8 + len(encoded) + offset:
         raise RuntimeError(f"Safetensors payload length mismatch: {path.name}")
     # Re-open the completed header with the official parser before publishing.
-    with safe_open(path, framework="pt", device="cpu") as reader:
+    shard_parent_base = os.path.realpath(str(path.parent))
+    shard_parent_prefix = shard_parent_base if shard_parent_base.endswith(os.sep) else (shard_parent_base + os.sep)
+    shard_name = path.name
+    if shard_name in ("", ".", "..") or any(ch in shard_name for ch in ("/", "\\", ":", "\x00")):
+        raise ValueError(f"Unsafe output shard name: {shard_name!r}")
+    shard_raw = os.path.join(shard_parent_base, shard_name)
+    shard_st = os.lstat(shard_raw)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if stat.S_ISLNK(shard_st.st_mode) or bool(getattr(shard_st, "st_file_attributes", 0) & reparse_flag):
+        raise ValueError(f"Refusing symlink/reparse output shard: {shard_name!r}")
+    shard_str = os.path.realpath(shard_raw)
+    if (
+        not shard_str.startswith(shard_parent_prefix)
+        or not os.path.normcase(shard_str).startswith(os.path.normcase(shard_parent_prefix))
+        or os.path.normcase(os.path.dirname(shard_str)) != os.path.normcase(shard_parent_base)
+    ):
+        raise ValueError(f"Output shard resolves outside {shard_parent_base}: {shard_name!r}")
+    with safe_open(shard_str, framework="pt", device="cpu", backend="pread") as reader:
         if set(reader.keys()) != {item["name"] for item in items}:
             raise RuntimeError("Written safetensors header differs from the planned tensor set")
     return offset
@@ -485,6 +580,8 @@ _FP32_PRESERVE_SUBSTRINGS = (
     "embed_tokens",
     "lm_head",
     "router",
+    "domain_posterior",
+    "ordinary_adapter",
     "support_tilt",
     "novel_lex_gate",
     "vres_gate",
@@ -567,7 +664,7 @@ def _execute_stream_write(
                 else:
                     item["dtype"] = target_dtype
             else:
-                if origin is not None and item["mode"] in ("copy", "copy_noise", "router_append", "exp_probs_b_append", "broadcast_value_lam"):
+                if origin is not None and item["mode"] in ("copy", "copy_noise", "router_append", "exp_probs_b_append", "zero_row_append", "broadcast_value_lam"):
                     item["dtype"] = source[origin][2]
                 elif _should_keep_fp32(item["name"], item.get("shape")):
                     item["dtype"] = "F32"
@@ -722,8 +819,8 @@ def stream_append_experts(src: Path, dst: Path, *, num_experts: int,
         for key in ("warm_append_mode", "warm_append_base", "warm_append_progress"):
             config.pop(key, None)
     if warm_append is not None:
-        if warm_append not in ("A1", "A2") or config.get("moe_use_domain_posterior_router", False):
-            raise ValueError("Warm append supports A1/A2 on pre-C3 MoEs")
+        if warm_append not in ("A1", "A2"):
+            raise ValueError("Warm append supports A1/A2")
         expert_init_noise = 0.0
         config.update(warm_append_mode=warm_append, warm_append_base=old.num_experts, warm_append_progress=0.0)
     new = OrreryConfig(**config)
@@ -739,6 +836,9 @@ def stream_append_experts(src: Path, dst: Path, *, num_experts: int,
         ),
         extra_receipt={
             "mode": "append_experts",
+            "source_experts": int(old.num_experts),
+            "target_experts": int(new.num_experts),
+            "warm_append_base": int(old.num_experts),
             "appended_expert_indices": list(range(old.num_experts, new.num_experts)),
             "expert_intermediate_size": int(new.intermediate_size),
             "shared_expert_intermediate_size": int(new.shared_expert_intermediate_size),
@@ -748,7 +848,8 @@ def stream_append_experts(src: Path, dst: Path, *, num_experts: int,
 
 def stream_grow_depth(src: Path, dst: Path, *, num_layers: int,
                       chunk_bytes=8*1024**2, shard_bytes=256*1024**2,
-                      seed=17):
+                      seed=17, num_experts: int | None = None,
+                      warm_append=None, expert_init_noise=0.0):
     """Stream-interleave zero-output identity blocks into a dense or MoE GQA trunk (L -> L', L' > L) in bounded RAM."""
     src, dst = Path(src).resolve(strict=True), Path(dst).absolute()
     if dst.exists() or src == dst.resolve():
@@ -785,25 +886,68 @@ def stream_grow_depth(src: Path, dst: Path, *, num_layers: int,
         num_trunk_layers=int(num_layers),
         trunk_layer_types=["gqa"] * int(num_layers),
     )
-    new = OrreryConfig(**config)
+    joint = num_experts is not None
+    if joint:
+        if getattr(old, "use_hero_router", False):
+            raise ValueError("Joint growth cannot preserve cross-layer HERO router logits")
+        if (
+            old.num_experts <= 1
+            or isinstance(num_experts, bool)
+            or not isinstance(num_experts, int)
+            or num_experts <= old.num_experts
+        ):
+            raise ValueError("Joint growth requires an existing MoE and a larger expert count")
+        if not math.isfinite(expert_init_noise) or expert_init_noise < 0:
+            raise ValueError("Initialization noise must be finite and nonnegative")
+        config["num_experts"] = int(num_experts)
+        if config.get("warm_append_mode") is not None:
+            if config.get("warm_append_progress", 0.0) != 1.0:
+                raise ValueError("Finish the previous append first")
+            for key in ("warm_append_mode", "warm_append_base", "warm_append_progress"):
+                config.pop(key, None)
+        if warm_append is not None:
+            if warm_append not in ("A1", "A2"):
+                raise ValueError("Warm append supports A1/A2")
+            expert_init_noise = 0.0
+            config.update(warm_append_mode=warm_append, warm_append_base=old.num_experts,
+                          warm_append_progress=0.0)
+    elif warm_append is not None:
+        raise ValueError("warm_append requires joint expert append")
     layer_map = {index * int(num_layers) // old.num_trunk_layers: index for index in range(old.num_trunk_layers)}
     inserted = sorted(set(range(int(num_layers))) - set(layer_map))
+    config["growth_layer_indices"] = inserted
+    new = OrreryConfig(**config)
+    append_receipt = {
+        "source_experts": int(old.num_experts),
+        "target_experts": int(new.num_experts),
+        "warm_append_base": int(old.num_experts),
+        "appended_expert_indices": list(range(old.num_experts, new.num_experts)),
+        "expert_intermediate_size": int(new.intermediate_size),
+        "shared_expert_intermediate_size": int(new.shared_expert_intermediate_size),
+        "warm_append_mode": warm_append,
+    } if joint else {}
+    depth_receipt = {"source_layers": int(old.num_trunk_layers), "target_layers": int(num_layers),
+                     "source_layer_for_target": {str(k): v for k, v in sorted(layer_map.items())},
+                     "inserted_layer_indices": inserted}
     return _execute_stream_write(
         src, dst, old, new,
-        plan_fn=_plan_grow_depth,
+        plan_fn=_plan_grow_depth_append if joint else _plan_grow_depth,
         chunk_bytes=chunk_bytes, shard_bytes=shard_bytes, seed=seed,
-        expert_init_noise=0.0,
+        expert_init_noise=expert_init_noise if joint else 0.0,
         card_how=(
+            "Joint depth and expert growth. Use single-process full tuning with --optimizer adamw, "
+            "--growth-warmup-steps and --donor-lr-mult. Use --append-ramp-steps for warm append."
+            if joint else
             "Stream depth-upcycled with zero-output identity blocks (o_proj=0, down_proj=0, value_lam=1.0); "
             "all existing layers, experts, routers, and ResFormer value_lam preserved bit-identically. "
             "Warm up inserted_layer_indices via --train-layers growth before unfreezing."
         ),
         extra_receipt={
-            "mode": "grow_depth",
-            "source_layers": int(old.num_trunk_layers),
-            "target_layers": int(num_layers),
-            "source_layer_for_target": {str(k): v for k, v in sorted(layer_map.items())},
-            "inserted_layer_indices": inserted,
+            "mode": "grow_depth_append" if joint else "grow_depth",
+            **depth_receipt,
+            **append_receipt,
+            "depth_growth": depth_receipt,
+            **({"expert_append": append_receipt} if joint else {}),
         },
     )
 
@@ -865,7 +1009,9 @@ def _verify_stream_parity(
     target_device = torch.device(device)
 
     def _eval_one(ckpt_dir: Path) -> list[torch.Tensor]:
-        model = OrreryForCausalLM.from_pretrained(ckpt_dir, local_files_only=True, dtype=torch.float32)
+        model = OrreryForCausalLM.from_pretrained(
+            ckpt_dir, local_files_only=True, dtype=torch.float32, disable_mmap=True
+        )
         try:
             if getattr(model.config, "use_engram", False) and model.model.engram is not None:
                 from orrery.train_lm import place_model_on_device
@@ -1003,19 +1149,23 @@ def main(argv=None):
         parser.error("--warm-append requires --append-experts")
     selected_modes = (
         int(bool(args.append_experts))
-        + int(args.grow_depth is not None)
+        + int(args.grow_depth is not None and not args.append_experts)
         + int(bool(args.upgrade_mhar))
         + int(bool(args.upgrade_hero_router))
     )
     if selected_modes > 1:
-        parser.error("Choose at most one of --append-experts, --grow-depth, --upgrade-mhar, or --upgrade-hero-router")
+        parser.error("Choose growth (depth and/or append), --upgrade-mhar, or --upgrade-hero-router")
     if args.grow_depth is not None:
         if args.expert_intermediate_size is not None or args.dtype != "preserve":
             parser.error("--expert-intermediate-size and --dtype cannot be used with --grow-depth")
+        if args.verify_parity and args.append_experts and args.warm_append is None:
+            parser.error("--verify-parity for expert append requires --warm-append")
         result = stream_grow_depth(
             args.src, args.dst, num_layers=args.grow_depth,
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
             seed=args.seed,
+            num_experts=args.num_experts if args.append_experts else None,
+            warm_append=args.warm_append, expert_init_noise=args.expert_init_noise,
         )
         if args.verify_parity:
             result["parity"] = _verify_stream_parity(args.src, args.dst, device="cpu")
@@ -1042,13 +1192,15 @@ def main(argv=None):
             parser.error("--expert-intermediate-size cannot be used with --append-experts")
         if args.dtype != "preserve":
             parser.error("--dtype cannot be used with --append-experts (preserves source tensor dtypes)")
-        if args.verify_parity:
-            parser.error("--verify-parity cannot be used with --append-experts (router rows change top-k normalization)")
+        if args.verify_parity and args.warm_append is None:
+            parser.error("--verify-parity for expert append requires --warm-append")
         result = stream_append_experts(
             args.src, args.dst, num_experts=args.num_experts,
             chunk_bytes=args.chunk_mib*1024**2, shard_bytes=args.shard_mib*1024**2,
             seed=args.seed, warm_append=args.warm_append, expert_init_noise=args.expert_init_noise,
         )
+        if args.verify_parity:
+            result["parity"] = _verify_stream_parity(args.src, args.dst, device="cpu")
     else:
         dt_map = {"preserve": None, "bf16": "BF16", "f16": "F16", "f32": "F32"}
         result = stream_grow(

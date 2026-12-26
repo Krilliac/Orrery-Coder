@@ -3072,7 +3072,7 @@ class FlexOlmoMoEFFN(nn.Module):
         if (
             self._active_branch_expert is not None
             and self._force_active_branch_weight is not None
-            and not router_wants_grad
+            and (not router_wants_grad or getattr(self, "_forced_rehearsal", False))
         ):
             routed_3d = self.experts[self._active_branch_expert](x) * self._force_active_branch_weight
             out = self.shared_expert(x) + routed_3d
@@ -3117,7 +3117,16 @@ class FlexOlmoMoEFFN(nn.Module):
             )
             q_dom = F.softmax(F.linear(x_fp32, self.domain_posterior_proj.weight.float(), dp_bias), dim=-1)
             q_centered = q_dom - (1.0 / float(self.moe_num_domains))
-            dom_corr = F.linear(q_centered, self.router_domain_bias.weight.float())
+            # A trained C3 correction must keep the donor GEMM shape too. Merely
+            # appending zero rows can change the FP32 reduction order.
+            domain_w = self.router_domain_bias.weight.float()
+            if warm and self.append_progress == 0.0:
+                dom_corr = torch.cat((
+                    F.linear(q_centered, domain_w[:self.append_base]),
+                    F.linear(q_centered, domain_w[self.append_base:]),
+                ), dim=-1)
+            else:
+                dom_corr = F.linear(q_centered, domain_w)
             log_t = self.router_log_temp.float().clamp(-3.0, 3.0)
             logits_f32 = (logits_f32 + dom_corr + self.router_logit_bias.float()) / torch.exp(log_t)
         if (
@@ -10742,6 +10751,11 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                     elif _cp.dtype != torch.float32:
                         _cp.data = _cp.data.to(dtype=torch.float32)
                     _cp._no_weight_decay = True
+        if _has_c3_cfg:
+            # transformers from_pretrained() can replace meta leaves with requires_grad=True on FP32 loads too.
+            for _mod in model.modules():
+                if isinstance(_mod, FlexOlmoMoEFFN) and _mod.domain_posterior_proj is not None:
+                    _mod.domain_posterior_proj.requires_grad_(False)
         inner = getattr(model, "model", model)
         pkm = getattr(inner, "pkm", None)
         if pkm is not None:
@@ -11118,7 +11132,9 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 m.reset_expert_load_stats_(reset_integral=reset_integral)
 
     @torch.no_grad()
-    def update_aux_loss_free_router_biases(self, *, return_count: bool = True) -> int:
+    def update_aux_loss_free_router_biases(
+        self, *, return_count: bool = True, frozen_prefixes: dict[int, int] | None = None
+    ) -> int:
         """Vectorized aux-loss-free `exp_probs_b` update across all MoE blocks (DDP-safe, zero per-layer syncs)."""
         mods = [
             m
@@ -11200,14 +11216,16 @@ class OrreryForCausalLM(OrreryPreTrainedModel, GenerationMixin):
                 delta = (speeds * (err + 0.25 * integ_new)).clamp(-2.0 * speeds, 2.0 * speeds)
                 delta = delta - delta.mean(dim=-1, keepdim=True)
                 for row_i, m in enumerate(g_mods):
-                    m._expert_load_integral.copy_(integ_new[row_i])
+                    start = (frozen_prefixes or {}).get(id(m.router.weight), 0)
+                    m._expert_load_integral[start:].copy_(integ_new[row_i, start:])
 
             bias_cand = bias_old + delta
             bias_cand = bias_cand - bias_cand.mean(dim=-1, keepdim=True)
             bias_new = torch.where(valid_col, bias_cand, bias_old)
             for row_i, m in enumerate(g_mods):
                 assert m.exp_probs_b is not None
-                m.exp_probs_b.copy_(bias_new[row_i])
+                start = (frozen_prefixes or {}).get(id(m.router.weight), 0)
+                m.exp_probs_b[start:].copy_(bias_new[row_i, start:])
                 m.reset_expert_load_stats_(reset_integral=False)
             if return_count:
                 valid_totals.append(valid.to(dtype=torch.int64).sum())

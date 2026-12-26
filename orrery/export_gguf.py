@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import struct
@@ -770,11 +771,61 @@ def check_exportable_config(
     )
     if not isinstance(cfg, Mapping):
         cfg = cfg.to_dict() if hasattr(cfg, "to_dict") else vars(cfg)
-    if use_hero or bool(cfg.get("use_hero_router", False)):
+    if bool(cfg.get("use_hero_router", False)) or use_hero:
         raise ValueError(
             "Cannot export checkpoint with use_hero_router=True "
             "(HERO cross-layer router fusion has no standard GGUF/llama.cpp representation)."
         )
+    warm_append_mode = cfg.get("warm_append_mode", None)
+    if warm_append_mode is not None:
+        if not isinstance(warm_append_mode, str) or warm_append_mode not in ("A1", "A2"):
+            raise ValueError(
+                f"Cannot export checkpoint with unsupported warm_append_mode={warm_append_mode!r}; "
+                "expected 'A1', 'A2', or null/omitted."
+            )
+        raw_base = cfg.get("warm_append_base", None)
+        num_experts = cfg.get("num_experts", None)
+        num_experts_per_tok = cfg.get("num_experts_per_tok", 1)
+        if isinstance(raw_base, bool) or not isinstance(raw_base, int):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"warm_append_base={raw_base!r}; expected an integer base expert count."
+            )
+        if isinstance(num_experts_per_tok, bool) or not isinstance(num_experts_per_tok, int):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"num_experts_per_tok={num_experts_per_tok!r}."
+            )
+        if raw_base < max(1, num_experts_per_tok):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"warm_append_base={raw_base} (must be >= max(1, num_experts_per_tok={num_experts_per_tok}))."
+            )
+        if isinstance(num_experts, bool) or not isinstance(num_experts, int) or raw_base >= num_experts:
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"warm_append_base={raw_base} for num_experts={num_experts!r} "
+                "(requires integer num_experts > warm_append_base)."
+            )
+        raw_progress = cfg.get("warm_append_progress", None)
+        if isinstance(raw_progress, bool) or not isinstance(raw_progress, (int, float)):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with invalid "
+                f"warm_append_progress={raw_progress!r}; finish the warm-append ramp to 1.0 before export."
+            )
+        progress = float(raw_progress)
+        if not math.isfinite(progress) or not (0.0 <= progress <= 1.0):
+            raise ValueError(
+                f"Cannot export {warm_append_mode} warm-append checkpoint with non-finite or out-of-range "
+                f"warm_append_progress={raw_progress!r}; expected finite progress == 1.0."
+            )
+        if progress != 1.0:
+            raise ValueError(
+                f"Cannot export incomplete {warm_append_mode} warm-append checkpoint "
+                f"(warm_append_progress={progress}, warm_append_base={raw_base}): "
+                "a partial ramp uses a different expert-selection contract than ordinary serving routing. "
+                "Finish training with --append-ramp-steps until warm_append_progress == 1.0 before exporting."
+            )
     if bool(cfg.get("moe_use_domain_posterior_router", False)):
         raise ValueError(
             "Cannot export checkpoint with moe_use_domain_posterior_router=True "
