@@ -113,8 +113,6 @@ def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1,
             if pair in seen_pairs or per_prompt.get(key, 0) >= max_pairs_per_prompt:
                 counts["duplicate"] += 1
                 continue
-            seen_pairs.add(pair)
-            per_prompt[key] = per_prompt.get(key, 0) + 1
             keys.add(key)
             if len(rows) >= limit:
                 counts["beyond_limit"] += 1
@@ -126,6 +124,8 @@ def read_preferences(path, tokenizer, max_length, limit, max_pairs_per_prompt=1,
             if any(answer is None for answer in answers):
                 counts["too_long"] += 1
                 continue
+            seen_pairs.add(pair)
+            per_prompt[key] = per_prompt.get(key, 0) + 1
             compact = [
                 {"input_ids": array("I", row["input_ids"]), "target_tokens": row["target_tokens"],
                      "answer_start": len(row["input_ids"]) - row["target_tokens"]}

@@ -8,8 +8,11 @@ import json
 import math
 import os
 import random
+import re
 import secrets
 import shutil
+import stat
+import struct
 import sys
 import time
 from array import array
@@ -789,24 +792,223 @@ def _copy_cplm_lexical_receipt_if_present(
         if not isinstance(rc_sha, str) or rc_sha != expected_sha:
             raise ValueError(f"CPLM lexical receipt SHA-256 mismatch in {candidate}")
         sanitized = {k: receipt_obj[k] for k in _ALLOWED_LEX_RECEIPT_KEYS if k in receipt_obj}
+        sanitized["receipt_sha256"] = compute_lexical_receipt_body_sha256(sanitized)
         out_path = pending / "cplm_lexical_receipt.json"
         out_path.write_text(json.dumps(sanitized, indent=2) + "\n", encoding="utf-8")
         return
 
 
+_EXPORT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_export_receipt_files(receipt: object, directory: Path) -> dict[str, str]:
+    """Validate ``export_integrity.json`` root and ``files`` string-to-SHA256 map."""
+    if not isinstance(receipt, dict):
+        raise ValueError(f"Existing export integrity receipt is not a JSON object: {directory}")
+    files = receipt.get("files")
+    if not isinstance(files, dict):
+        raise ValueError(f"Existing export integrity receipt 'files' must be a dict: {directory}")
+    out: dict[str, str] = {}
+    for name, digest in files.items():
+        if (
+            not isinstance(name, str)
+            or not name
+            or "\x00" in name
+            or "/" in name
+            or "\\" in name
+            or ":" in name
+            or name in (".", "..", "export_integrity.json")
+        ):
+            raise ValueError(f"Invalid filename in export integrity receipt: {name!r}")
+        if not isinstance(digest, str) or not _EXPORT_SHA256_RE.fullmatch(digest):
+            raise ValueError(f"Invalid SHA-256 digest for {name!r} in export integrity receipt")
+        out[name] = digest
+    return out
+
+
+def _verify_exported_weights_match_model(directory: Path, model: object, receipt_files: dict[str, str]) -> None:
+    """Authenticate on-disk safetensors weights against the live model (zero-``mmap``, streaming)."""
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+    from orrery.modeling_orrery import _ST_DTYPE_TO_TORCH_MAP
+
+    if model is None or not hasattr(model, "state_dict"):
+        raise ValueError(f"Cannot authenticate existing export weights without live model state: {directory}")
+    dir_real = os.path.normcase(os.path.realpath(str(directory)))
+    dir_prefix = dir_real if dir_real.endswith(os.sep) else dir_real + os.sep
+
+    def _confine(name: str) -> str:
+        raw_p = directory / name
+        _assert_no_symlink_or_reparse_chain(raw_p, label="export artifact")
+        real_p = os.path.normcase(os.path.realpath(str(raw_p)))
+        if not real_p.startswith(dir_prefix) or os.path.dirname(real_p) != dir_real:
+            raise ValueError(f"Export artifact {name!r} resolves outside {dir_real}")
+        return real_p
+
+    if "model.safetensors.index.json" in receipt_files:
+        idx_real = _confine("model.safetensors.index.json")
+        idx_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        idx_fd = os.open(idx_real, idx_flags)
+        try:
+            if not stat.S_ISREG(os.fstat(idx_fd).st_mode):
+                raise ValueError("Export shard index is not a regular file")
+            with os.fdopen(idx_fd, "rb", closefd=False) as fh:
+                raw_idx = fh.read(16 * 1024 * 1024 + 1)
+        finally:
+            os.close(idx_fd)
+        if len(raw_idx) > 16 * 1024 * 1024:
+            raise ValueError("Export shard index exceeds 16 MiB cap")
+        idx_obj = json.loads(raw_idx.decode("utf-8"))
+        wm = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+        if not isinstance(wm, dict) or not wm:
+            raise ValueError("Invalid or empty weight_map in export shard index")
+        shard_names: set[str] = set()
+        for k_wm, v_wm in wm.items():
+            if not isinstance(k_wm, str) or not isinstance(v_wm, str) or v_wm not in receipt_files:
+                raise ValueError(f"Invalid or missing shard entry in export weight_map: {k_wm!r} -> {v_wm!r}")
+            shard_names.add(v_wm)
+        shards = [(sn, _confine(sn)) for sn in sorted(shard_names)]
+    elif "model.safetensors" in receipt_files:
+        wm = None
+        shards = [("model.safetensors", _confine("model.safetensors"))]
+    else:
+        raise ValueError(f"Existing export lacks safetensors weights to verify: {directory}")
+
+    raw_model = unwrap_compiled_model(model)
+    live_state = extract_clean_model_state_dict(model, to_cpu=False)
+    tied_lm_head = False
+    if (
+        getattr(getattr(raw_model, "config", None), "tie_word_embeddings", True)
+        and "lm_head.weight" in live_state
+        and "model.embed_tokens.weight" in live_state
+        and live_state["lm_head.weight"].data_ptr() == live_state["model.embed_tokens.weight"].data_ptr()
+    ):
+        tied_lm_head = True
+
+    seen_keys: set[str] = set()
+    rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for shard_name, shard_real in shards:
+        # Inline realpath confinement barrier directly before os.open for CodeQL taint hygiene.
+        confined_shard = os.path.normcase(os.path.realpath(shard_real))
+        if not confined_shard.startswith(dir_prefix) or os.path.dirname(confined_shard) != dir_real:
+            raise ValueError(f"Export shard {shard_name!r} resolves outside {dir_real}")
+        fd = os.open(confined_shard, rd_flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Export shard is not a regular file: {shard_name}")
+            fsize = int(st.st_size)
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                hlen_b = fh.read(8)
+                if len(hlen_b) != 8:
+                    raise ValueError(f"Truncated safetensors header in export shard {shard_name}")
+                hlen = int(struct.unpack("<Q", hlen_b)[0])
+                if hlen <= 0 or hlen > 100 * 1024 * 1024 or 8 + hlen > fsize:
+                    raise ValueError(f"Invalid safetensors header length in export shard {shard_name}")
+                hdr = json.loads(fh.read(hlen).decode("utf-8"))
+                if not isinstance(hdr, dict):
+                    raise ValueError(f"Invalid safetensors header root in export shard {shard_name}")
+                data_start = 8 + hlen
+                for tkey, tmeta in hdr.items():
+                    if tkey == "__metadata__":
+                        continue
+                    if wm is not None and (tkey not in wm or os.path.normcase(wm[tkey]) != os.path.normcase(shard_name)):
+                        continue
+                    if not isinstance(tmeta, dict):
+                        raise ValueError(f"Invalid tensor metadata for {tkey!r} in export shard {shard_name}")
+                    dt_name = tmeta.get("dtype")
+                    if not isinstance(dt_name, str) or dt_name not in _ST_DTYPE_TO_TORCH_MAP:
+                        raise ValueError(f"Unsupported dtype {dt_name!r} for {tkey!r} in export shard {shard_name}")
+                    raw_shape = tmeta.get("shape")
+                    if not isinstance(raw_shape, list) or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in raw_shape):
+                        raise ValueError(f"Invalid shape for {tkey!r} in export shard {shard_name}")
+                    raw_offs = tmeta.get("data_offsets")
+                    if not isinstance(raw_offs, list) or len(raw_offs) != 2 or not all(isinstance(o, int) and not isinstance(o, bool) for o in raw_offs):
+                        raise ValueError(f"Invalid data_offsets for {tkey!r} in export shard {shard_name}")
+                    begin, end = raw_offs
+                    if begin < 0 or end < begin or data_start + end > fsize:
+                        raise ValueError(f"Out-of-bounds data_offsets for {tkey!r} in export shard {shard_name}")
+                    if tkey not in live_state:
+                        raise ValueError(f"Existing export contains unexpected tensor {tkey!r}: {directory}")
+                    if live_state[tkey].is_meta:
+                        raise ValueError(f"Cannot verify export tensor {tkey!r} against meta live tensor: {directory}")
+                    live_t = live_state[tkey].detach().cpu().contiguous()
+                    disk_dt = _ST_DTYPE_TO_TORCH_MAP[dt_name]
+                    if live_t.dtype != disk_dt or list(live_t.shape) != raw_shape:
+                        raise ValueError(f"Existing export tensor {tkey!r} shape/dtype mismatch: {directory}")
+                    nbytes = end - begin
+                    live_bytes = live_t.numel() * live_t.element_size()
+                    if nbytes != live_bytes:
+                        raise ValueError(f"Existing export tensor {tkey!r} byte length mismatch: {directory}")
+                    disk_h = hashlib.sha256()
+                    if nbytes > 0:
+                        fh.seek(data_start + begin)
+                        rem = nbytes
+                        while rem > 0:
+                            chunk = fh.read(min(4 * 1024 * 1024, rem))
+                            if not chunk:
+                                raise ValueError(f"Unexpected EOF reading {tkey!r} from export shard {shard_name}")
+                            disk_h.update(chunk)
+                            rem -= len(chunk)
+                    live_h = hashlib.sha256(memoryview(live_t.reshape(-1).view(torch.uint8).numpy()).cast("B"))
+                    if disk_h.hexdigest() != live_h.hexdigest():
+                        raise ValueError(f"Existing export tensor {tkey!r} content does not match live model: {directory}")
+                    seen_keys.add(tkey)
+        finally:
+            os.close(fd)
+
+    expected_keys = set(live_state)
+    if tied_lm_head and "lm_head.weight" not in seen_keys:
+        expected_keys.discard("lm_head.weight")
+    if seen_keys != expected_keys:
+        raise ValueError(f"Existing export tensor set mismatch against live model: {directory}")
+
+
 def export_model(model, tokenizer, directory: Path, metadata: dict, *, lexical_receipt_sources: tuple[Path, ...] = ()):
     """Publish once, or verify and adopt the same durable export after interruption."""
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain, read_json_file_bounded
+
     identity = _export_identity(model, tokenizer, metadata)
     if directory.exists():
+        _assert_no_symlink_or_reparse_chain(directory, label="existing export directory")
+        dir_real = os.path.normcase(os.path.realpath(str(directory)))
+        dir_prefix = dir_real if dir_real.endswith(os.sep) else dir_real + os.sep
         receipt_path = directory / "export_integrity.json"
         if not receipt_path.is_file():
             raise ValueError(f"Existing export lacks an integrity receipt: {directory}")
-        receipt = json.loads(receipt_path.read_text(encoding="utf8"))
-        actual_files = {path.name for path in directory.iterdir() if path.is_file() and path.name != receipt_path.name}
-        if receipt.get("identity") != identity or actual_files != set(receipt.get("files", {})):
+        receipt = read_json_file_bounded(
+            receipt_path,
+            max_bytes=1_048_576,
+            allowed_root=directory,
+            label="export_integrity.json",
+        )
+        receipt_files = _validate_export_receipt_files(receipt, directory)
+        actual_files = {
+            path.name
+            for path in directory.iterdir()
+            if not path.is_symlink() and path.is_file() and path.name != receipt_path.name
+        }
+        if receipt.get("identity") != identity or actual_files != set(receipt_files):
             raise ValueError(f"Existing export belongs to different weights or training state: {directory}")
-        if any(file_sha256(directory / name) != digest for name, digest in receipt["files"].items()):
-            raise ValueError(f"Existing export failed integrity verification: {directory}")
+        rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for name, digest in receipt_files.items():
+            cand = directory / name
+            _assert_no_symlink_or_reparse_chain(cand, label="export artifact")
+            real_target = os.path.normcase(os.path.realpath(str(cand)))
+            if not real_target.startswith(dir_prefix) or os.path.dirname(real_target) != dir_real:
+                raise ValueError(f"Export artifact {name!r} resolves outside {dir_real}")
+            fd = os.open(real_target, rd_flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError(f"Export artifact is not a regular file: {name}")
+                h = hashlib.sha256()
+                with os.fdopen(fd, "rb", closefd=False) as fh:
+                    while chunk := fh.read(1024 * 1024):
+                        h.update(chunk)
+            finally:
+                os.close(fd)
+            if h.hexdigest() != digest:
+                raise ValueError(f"Existing export failed integrity verification: {directory}")
+        _verify_exported_weights_match_model(directory, model, receipt_files)
         return
     if find_non_finite_tensors(model):
         raise ValueError("Refusing to export nonfinite model weights")

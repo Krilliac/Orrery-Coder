@@ -4166,7 +4166,30 @@ def _checkpoint_dir_has_fused_keys(ckpt_dir: Path) -> bool:
     single_st = ckpt_dir / "model.safetensors"
     single_bin = ckpt_dir / "pytorch_model.bin"
     if index_path.is_file():
-        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
+        import stat as _stat
+
+        _assert_no_symlink_or_reparse_chain(ckpt_dir, label="checkpoint directory")
+        _assert_no_symlink_or_reparse_chain(index_path, label="checkpoint index")
+        cbase = os.path.normcase(os.path.realpath(str(ckpt_dir)))
+        cpfx = cbase if cbase.endswith(os.sep) else cbase + os.sep
+        idx_real = os.path.normcase(os.path.realpath(str(index_path)))
+        if not idx_real.startswith(cpfx) or os.path.dirname(idx_real) != cbase:
+            raise ValueError(f"Checkpoint index resolves outside {cbase}")
+        idx_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        idx_fd = os.open(idx_real, idx_flags)
+        try:
+            if not _stat.S_ISREG(os.fstat(idx_fd).st_mode):
+                raise ValueError(f"Checkpoint index is not a regular file: {index_path}")
+            with os.fdopen(idx_fd, "rb", closefd=False) as idx_fh:
+                idx_bytes = idx_fh.read(16 * 1024 * 1024 + 1)
+        finally:
+            os.close(idx_fd)
+        if len(idx_bytes) > 16 * 1024 * 1024:
+            raise ValueError(f"Checkpoint index exceeds 16 MiB cap: {index_path}")
+        idx = json.loads(idx_bytes.decode("utf-8"))
+        if not isinstance(idx, dict):
+            raise ValueError(f"Invalid checkpoint index root in {index_path}: expected dict")
         keys = list((idx.get("weight_map") or {}).keys())
     elif single_st.is_file():
         from safetensors import safe_open
@@ -4558,6 +4581,8 @@ def _load_model_with_unloaded_inactive_experts(
             if hlen <= 0 or hlen > 100 * 1024 * 1024 or 8 + hlen > fsize:
                 raise ValueError(f"Invalid safetensors header length {hlen} in {sf_path}")
             hdr = json.loads(fh.read(hlen).decode("utf-8"))
+        if not isinstance(hdr, dict):
+            raise ValueError(f"Invalid safetensors header root in {sf_path}: expected dict")
         return hdr, 8 + hlen, fsize
 
     idx_path = ckpt_dir / "model.safetensors.index.json"
@@ -4570,14 +4595,28 @@ def _load_model_with_unloaded_inactive_experts(
             idx_bytes = idx_fh.read(16 * 1024 * 1024 + 1)
         if len(idx_bytes) > 16 * 1024 * 1024:
             raise ValueError(f"Checkpoint index exceeds 16 MiB cap: {idx_path}")
-        wm = json.loads(idx_bytes.decode("utf-8")).get("weight_map") or {}
+        idx_obj = json.loads(idx_bytes.decode("utf-8"))
+        if not isinstance(idx_obj, dict):
+            raise ValueError(f"Invalid checkpoint index root in {idx_path}: expected dict")
+        wm = idx_obj.get("weight_map")
         if not isinstance(wm, dict) or not wm:
             raise ValueError(f"Invalid or empty weight_map in {idx_path}")
         rbase = os.path.normcase(os.path.realpath(str(ckpt_dir)))
         rpfx = rbase if rbase.endswith(os.sep) else rbase + os.sep
+        validated_names: set[str] = set()
+        for k_wm, sname_raw in wm.items():
+            if not isinstance(k_wm, str):
+                raise ValueError(f"Invalid non-string weight_map key in {idx_path}: {k_wm!r}")
+            validated_names.add(_validate_shard_name(sname_raw))
+        norm_to_orig: dict[str, str] = {}
         st_files: list[tuple[Path, str | None]] = []
-        for sname_raw in sorted(set(wm.values())):
-            sname = _validate_shard_name(sname_raw)
+        for sname in sorted(validated_names):
+            snorm = os.path.normcase(sname)
+            if snorm in norm_to_orig and norm_to_orig[snorm] != sname:
+                raise ValueError(
+                    f"Case-colliding shard names in weight_map: {norm_to_orig[snorm]!r} vs {sname!r}"
+                )
+            norm_to_orig[snorm] = sname
             joined_raw = ckpt_dir / sname
             _assert_no_symlink_or_reparse_chain(joined_raw, label="checkpoint shard")
             rs = os.path.normcase(os.path.realpath(str(joined_raw)))
@@ -4591,6 +4630,8 @@ def _load_model_with_unloaded_inactive_experts(
             f"active_routed_expert_only requires safetensors checkpoint in {ckpt_dir}"
         )
 
+    import hashlib as _hashlib
+
     loaded_sd: dict[str, torch.Tensor] = {}
     unloaded_manifest: dict[str, dict[str, Any]] = {}
     has_fused = False
@@ -4602,20 +4643,41 @@ def _load_model_with_unloaded_inactive_experts(
         hdr, data_start, fsize = _read_st_hdr(sf)
         # Preserve original weight_map shard casing on case-insensitive Windows paths.
         sf_name = expected_sname if expected_sname is not None else sf.name
+        expected_snorm = os.path.normcase(expected_sname) if expected_sname is not None else None
         with _safe_open_ro_fd(sf, label="checkpoint shard") as fh:
             for raw_key, tmeta in hdr.items():
                 if raw_key == "__metadata__":
                     continue
-                if wm is not None and wm.get(raw_key) != expected_sname:
-                    continue
-                clean_key = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
-                dt_name = str(tmeta["dtype"])
+                if wm is not None:
+                    wm_shard = wm.get(raw_key)
+                    if not isinstance(wm_shard, str) or expected_snorm is None or os.path.normcase(wm_shard) != expected_snorm:
+                        continue
+                if not isinstance(tmeta, dict):
+                    raise ValueError(f"Invalid tensor metadata entry for {raw_key!r} in {sf}")
+                dt_raw = tmeta.get("dtype")
+                if not isinstance(dt_raw, str):
+                    raise ValueError(f"Invalid or missing safetensors dtype for {raw_key!r} in {sf}")
+                dt_name = dt_raw
                 if dt_name not in _ST_DTYPE_TO_TORCH_MAP:
                     raise ValueError(f"Unsupported safetensors dtype {dt_name!r} for {raw_key!r}")
-                shape = tuple(int(d) for d in tmeta["shape"])
-                begin, end = int(tmeta["data_offsets"][0]), int(tmeta["data_offsets"][1])
+                raw_shape = tmeta.get("shape")
+                if (
+                    not isinstance(raw_shape, list)
+                    or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in raw_shape)
+                ):
+                    raise ValueError(f"Invalid safetensors shape for {raw_key!r} in {sf}: {raw_shape!r}")
+                shape = tuple(raw_shape)
+                raw_offsets = tmeta.get("data_offsets")
+                if (
+                    not isinstance(raw_offsets, list)
+                    or len(raw_offsets) != 2
+                    or not all(isinstance(o, int) and not isinstance(o, bool) for o in raw_offsets)
+                ):
+                    raise ValueError(f"Invalid safetensors data_offsets for {raw_key!r} in {sf}: {raw_offsets!r}")
+                begin, end = raw_offsets
                 if begin < 0 or end < begin or data_start + end > fsize:
                     raise ValueError(f"Out-of-bounds safetensors offsets for {raw_key!r} in {sf}")
+                clean_key = raw_key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
                 dt = _ST_DTYPE_TO_TORCH_MAP[dt_name]
                 nbytes = end - begin
                 expected_nb = math.prod(shape) * int(torch.empty((), dtype=dt).element_size())
@@ -4623,7 +4685,17 @@ def _load_model_with_unloaded_inactive_experts(
                     raise ValueError(f"Byte length mismatch for {raw_key!r}: got {nbytes}, expected {expected_nb}")
 
                 if _is_inactive_expert_key(clean_key, active_expert_idx):
-                    # Skip reading inactive expert bytes completely (0 bytes of host RAM).
+                    # Stream-hash inactive expert slice without retaining its bytes in host RAM.
+                    h = _hashlib.sha256()
+                    if nbytes > 0:
+                        fh.seek(data_start + begin)
+                        rem = nbytes
+                        while rem > 0:
+                            chunk = fh.read(min(_UNLOADED_EXPERT_STREAM_CHUNK, rem))
+                            if not chunk:
+                                raise ValueError(f"Short read hashing inactive expert {raw_key!r} in {sf}")
+                            h.update(chunk)
+                            rem -= len(chunk)
                     unloaded_manifest[clean_key] = {
                         "shard": sf_name,
                         "source_key": raw_key,
@@ -4631,6 +4703,7 @@ def _load_model_with_unloaded_inactive_experts(
                         "shape": list(shape),
                         "data_offsets": [begin, end],
                         "data_start": data_start,
+                        "sha256": h.hexdigest(),
                     }
                     continue
 
@@ -4820,6 +4893,7 @@ def _load_model_with_unloaded_inactive_experts(
 
 def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kwargs: Any) -> None:
     """Stream-save a complete Nx1 safetensors checkpoint, copying unloaded inactive experts from disk."""
+    import hashlib as _hashlib
     import secrets as _secrets
     import stat as _stat
     from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
@@ -4882,7 +4956,16 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
             shape = [int(d) for d in m_ent["shape"]]
             if list(int(d) for d in t.shape) != shape:
                 raise ValueError(f"Meta tensor shape mismatch for {k!r}: model={tuple(t.shape)} vs manifest={shape}")
-            begin, end = int(m_ent["data_offsets"][0]), int(m_ent["data_offsets"][1])
+            raw_offsets = m_ent.get("data_offsets")
+            if (
+                not isinstance(raw_offsets, list)
+                or len(raw_offsets) != 2
+                or not all(isinstance(o, int) and not isinstance(o, bool) for o in raw_offsets)
+            ):
+                raise ValueError(f"Invalid data_offsets in unloaded expert manifest for {k!r}: {raw_offsets!r}")
+            begin, end = raw_offsets
+            if begin < 0 or end < begin:
+                raise ValueError(f"Out-of-bounds data_offsets in unloaded expert manifest for {k!r}: {raw_offsets!r}")
             nbytes = end - begin
             entries.append((k, dt_str, shape, nbytes, None, m_ent))
         else:
@@ -4914,8 +4997,11 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
     weight_map: dict[str, str] = {}
     src_handles: dict[str, Any] = {}
     src_prefix = src_root_real if src_root_real.endswith(os.sep) else src_root_real + os.sep
-    written_files: list[Path] = []
+    staged_shards: list[tuple[Path, Path]] = []
+    staged_index: tuple[Path, Path] | None = None
     tmp_files: list[Path] = []
+    backups: list[tuple[Path, Path]] = []
+    committed_new: list[Path] = []
     nonce = f"{os.getpid()}-{_secrets.token_hex(4)}"
     wr_flags = (
         os.O_CREAT
@@ -4925,7 +5011,29 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
         | getattr(os, "O_NOFOLLOW", 0)
     )
     rd_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    _hex_chars = frozenset("0123456789abcdef")
+    _link_kw = {"follow_symlinks": False} if os.link in os.supports_follow_symlinks else {}
+    backed_up_set: set[str] = set()
+
+    def _backup_existing(dst: Path, *, move_only: bool = False) -> None:
+        dst_norm = os.path.normcase(str(dst))
+        if dst_norm in backed_up_set or not os.path.lexists(str(dst)):
+            return
+        _assert_no_symlink_or_reparse_chain(dst, label="existing checkpoint artifact")
+        bak = dst.with_name(f"{dst.name}.{nonce}.bak")
+        if move_only:
+            # Move instead of hardlinking so in-place writers (e.g. save_pretrained) cannot overwrite the backup inode.
+            os.replace(dst, bak)
+        else:
+            try:
+                os.link(dst, bak, **_link_kw)
+            except OSError:
+                os.replace(dst, bak)
+        backups.append((dst, bak))
+        backed_up_set.add(dst_norm)
+
     try:
+        # Phase 1: stage ALL shards (and index) completely while verifying donor SHA-256 digests.
         for s_idx, shard_ents in enumerate(shards, 1):
             shard_name = (
                 f"model-{s_idx:05d}-of-{len(shards):05d}.safetensors" if use_index else "model.safetensors"
@@ -4949,13 +5057,23 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
                 out_fh.write(struct.pack("<Q", len(hdr_bytes)))
                 out_fh.write(hdr_bytes)
                 for k, _dt_str, _shape, nb, t_cpu, m_ent in shard_ents:
-                    if nb == 0:
-                        continue
                     if t_cpu is not None:
+                        if nb == 0:
+                            continue
                         raw_u8 = t_cpu.reshape(-1).view(torch.uint8).numpy()
                         out_fh.write(memoryview(raw_u8).cast("B"))
                     else:
                         assert m_ent is not None
+                        expected_sha = m_ent.get("sha256")
+                        if (
+                            not isinstance(expected_sha, str)
+                            or len(expected_sha) != 64
+                            or not all(ch in _hex_chars for ch in expected_sha)
+                        ):
+                            raise ValueError(
+                                f"Missing or invalid donor slice sha256 digest for unloaded expert {k!r}"
+                            )
+                        slice_hash = _hashlib.sha256()
                         sname = str(m_ent["shard"])
                         if (
                             not sname
@@ -4966,36 +5084,53 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
                             or sname in (".", "..")
                         ):
                             raise ValueError(f"Rejected unsafe source shard name {sname!r}")
-                        if sname not in src_handles:
-                            raw_cand = source_dir / sname
-                            _assert_no_symlink_or_reparse_chain(raw_cand, label="unloaded expert source shard")
-                            cand = os.path.normcase(os.path.realpath(str(raw_cand)))
-                            if not cand.startswith(src_prefix) or os.path.dirname(cand) != src_root_real:
-                                raise ValueError(f"Source shard {sname!r} resolves outside {src_root_real}")
-                            sfd = os.open(cand, rd_flags)
-                            try:
-                                if not _stat.S_ISREG(os.fstat(sfd).st_mode):
-                                    raise ValueError(f"Source shard is not a regular file: {raw_cand}")
-                                src_handles[sname] = os.fdopen(sfd, "rb")
-                            except BaseException:
-                                os.close(sfd)
-                                raise
-                        sfh = src_handles[sname]
-                        sfh.seek(int(m_ent["data_start"]) + int(m_ent["data_offsets"][0]))
-                        rem = nb
-                        while rem > 0:
-                            chunk = sfh.read(min(_UNLOADED_EXPERT_STREAM_CHUNK, rem))
-                            if not chunk:
-                                raise ValueError(f"Unexpected EOF streaming unloaded expert {k!r} from {sname}")
-                            out_fh.write(chunk)
-                            rem -= len(chunk)
+                        if nb > 0:
+                            if sname not in src_handles:
+                                raw_cand = source_dir / sname
+                                _assert_no_symlink_or_reparse_chain(raw_cand, label="unloaded expert source shard")
+                                cand = os.path.normcase(os.path.realpath(str(raw_cand)))
+                                if not cand.startswith(src_prefix) or os.path.dirname(cand) != src_root_real:
+                                    raise ValueError(f"Source shard {sname!r} resolves outside {src_root_real}")
+                                sfd = os.open(cand, rd_flags)
+                                try:
+                                    if not _stat.S_ISREG(os.fstat(sfd).st_mode):
+                                        raise ValueError(f"Source shard is not a regular file: {raw_cand}")
+                                    src_handles[sname] = os.fdopen(sfd, "rb")
+                                except BaseException:
+                                    os.close(sfd)
+                                    raise
+                            sfh = src_handles[sname]
+                            raw_ds = m_ent.get("data_start")
+                            if isinstance(raw_ds, bool) or not isinstance(raw_ds, int) or raw_ds < 0:
+                                raise ValueError(f"Invalid data_start in unloaded expert manifest for {k!r}: {raw_ds!r}")
+                            off_begin, off_end = m_ent["data_offsets"]
+                            src_fsize = int(os.fstat(sfh.fileno()).st_size)
+                            if raw_ds + off_end > src_fsize:
+                                raise ValueError(
+                                    f"Unexpected EOF streaming unloaded expert {k!r} from {sname}: "
+                                    f"slice end {raw_ds + off_end} exceeds shard size {src_fsize}"
+                                )
+                            sfh.seek(raw_ds + off_begin)
+                            rem = nb
+                            while rem > 0:
+                                chunk = sfh.read(min(_UNLOADED_EXPERT_STREAM_CHUNK, rem))
+                                if not chunk:
+                                    raise ValueError(f"Unexpected EOF streaming unloaded expert {k!r} from {sname}")
+                                slice_hash.update(chunk)
+                                out_fh.write(chunk)
+                                rem -= len(chunk)
+                        actual_sha = slice_hash.hexdigest()
+                        if actual_sha != expected_sha:
+                            raise ValueError(
+                                f"Donor slice SHA-256 mismatch for unloaded expert {k!r} from {sname}: "
+                                f"expected {expected_sha}, got {actual_sha}"
+                            )
                 out_fh.flush()
                 os.fsync(out_fh.fileno())
-            os.replace(tmp_path, final_path)
-            tmp_files.remove(tmp_path)
-            written_files.append(final_path)
+            staged_shards.append((tmp_path, final_path))
 
         if use_index:
+            idx_final = out_dir / "model.safetensors.index.json"
             idx_tmp = out_dir / f"model.safetensors.index.json.{nonce}.tmp"
             idx_fd = os.open(str(idx_tmp), wr_flags, 0o600)
             tmp_files.append(idx_tmp)
@@ -5004,20 +5139,151 @@ def _save_pretrained_with_unloaded_experts(model: Any, save_directory: Any, **kw
                 idx_fh.write((json.dumps(idx_obj, indent=2, sort_keys=True) + "\n").encode("utf-8"))
                 idx_fh.flush()
                 os.fsync(idx_fh.fileno())
-            os.replace(idx_tmp, out_dir / "model.safetensors.index.json")
-            tmp_files.remove(idx_tmp)
-            stale_single = out_dir / "model.safetensors"
+            staged_index = (idx_tmp, idx_final)
+
+        # Phase 2: discover obsolete shards + configs, back up prior generation, then commit atomically.
+        import re as _re
+
+        out_root_real = os.path.normcase(os.path.realpath(str(out_dir)))
+        out_prefix = out_root_real if out_root_real.endswith(os.sep) else out_root_real + os.sep
+        stale_single = out_dir / "model.safetensors"
+        stale_idx = out_dir / "model.safetensors.index.json"
+        new_shard_names_norm = {os.path.normcase(final_p.name) for _tmp_p, final_p in staged_shards}
+        obsolete_shards: list[Path] = []
+        obsolete_seen: set[str] = set()
+        _sharded_re = _re.compile(r"^model-\d{5}-of-\d{5}\.safetensors$", _re.IGNORECASE)
+        _max_old_idx_bytes = 16 * 1024 * 1024
+
+        def _add_obsolete(name: str) -> None:
+            if (
+                not name
+                or "\x00" in name
+                or "/" in name
+                or "\\" in name
+                or ":" in name
+                or name in (".", "..")
+            ):
+                return
+            snorm = os.path.normcase(name)
+            if snorm in new_shard_names_norm or snorm in obsolete_seen:
+                return
+            cand = out_dir / name
+            try:
+                _assert_no_symlink_or_reparse_chain(cand, label="obsolete checkpoint shard")
+            except ValueError:
+                return
+            real_obs = os.path.normcase(os.path.realpath(str(cand)))
+            if not real_obs.startswith(out_prefix) or os.path.dirname(real_obs) != out_root_real:
+                return
+            if os.path.isfile(real_obs):
+                obsolete_seen.add(snorm)
+                obsolete_shards.append(cand)
+
+        if not stale_idx.is_symlink() and stale_idx.is_file():
+            try:
+                _assert_no_symlink_or_reparse_chain(stale_idx, label="existing checkpoint index")
+                real_stale_idx = os.path.normcase(os.path.realpath(str(stale_idx)))
+                if real_stale_idx.startswith(out_prefix) and os.path.dirname(real_stale_idx) == out_root_real:
+                    ifd = os.open(real_stale_idx, rd_flags)
+                    try:
+                        if _stat.S_ISREG(os.fstat(ifd).st_mode):
+                            with os.fdopen(ifd, "rb") as ifh:
+                                ifd = -1
+                                raw_old_idx = ifh.read(_max_old_idx_bytes + 1)
+                            if len(raw_old_idx) <= _max_old_idx_bytes:
+                                old_idx_obj = json.loads(raw_old_idx.decode("utf-8"))
+                                old_wm = old_idx_obj.get("weight_map") if isinstance(old_idx_obj, dict) else None
+                                if isinstance(old_wm, dict):
+                                    for old_sn in old_wm.values():
+                                        if isinstance(old_sn, str):
+                                            _add_obsolete(old_sn)
+                    finally:
+                        if ifd >= 0:
+                            os.close(ifd)
+            except (OSError, UnicodeDecodeError, ValueError):
+                pass
+        for existing in out_dir.iterdir():
+            if not existing.is_symlink() and existing.is_file() and _sharded_re.fullmatch(existing.name):
+                _add_obsolete(existing.name)
+
+        cfg_paths = [out_dir / "config.json", out_dir / "generation_config.json"]
+        for _tmp_p, final_p in staged_shards:
+            _backup_existing(final_p)
+        if staged_index is not None:
+            _backup_existing(staged_index[1])
+            _backup_existing(stale_single)
+        else:
+            _backup_existing(stale_idx)
+        for obs_p in obsolete_shards:
+            _backup_existing(obs_p)
+        for cfg_p in cfg_paths:
+            _backup_existing(cfg_p, move_only=True)
+
+        backed_up_paths_norm = {os.path.normcase(str(dst)) for dst, _bak in backups}
+        for tmp_p, final_p in staged_shards:
+            os.replace(tmp_p, final_p)
+            if tmp_p in tmp_files:
+                tmp_files.remove(tmp_p)
+            if os.path.normcase(str(final_p)) not in backed_up_paths_norm:
+                committed_new.append(final_p)
+
+        if staged_index is not None:
+            os.replace(staged_index[0], staged_index[1])
+            if staged_index[0] in tmp_files:
+                tmp_files.remove(staged_index[0])
+            if os.path.normcase(str(staged_index[1])) not in backed_up_paths_norm:
+                committed_new.append(staged_index[1])
             if stale_single.exists():
                 stale_single.unlink()
         else:
-            stale_idx = out_dir / "model.safetensors.index.json"
             if stale_idx.exists():
                 stale_idx.unlink()
 
+        for obs_p in obsolete_shards:
+            if os.path.normcase(obs_p.name) in new_shard_names_norm:
+                continue
+            real_unlink = os.path.normcase(os.path.realpath(str(obs_p)))
+            if (
+                real_unlink.startswith(out_prefix)
+                and os.path.dirname(real_unlink) == out_root_real
+                and os.path.isfile(real_unlink)
+            ):
+                os.unlink(real_unlink)
+
         model.config.save_pretrained(out_dir)
+        for cfg_p in cfg_paths:
+            if cfg_p.exists() and os.path.normcase(str(cfg_p)) not in backed_up_paths_norm:
+                committed_new.append(cfg_p)
         gen_cfg = getattr(model, "generation_config", None)
         if gen_cfg is not None and hasattr(gen_cfg, "save_pretrained"):
             gen_cfg.save_pretrained(out_dir)
+            if (
+                cfg_paths[1].exists()
+                and os.path.normcase(str(cfg_paths[1])) not in backed_up_paths_norm
+                and cfg_paths[1] not in committed_new
+            ):
+                committed_new.append(cfg_paths[1])
+    except BaseException:
+        for dst, bak in reversed(backups):
+            try:
+                if bak.exists():
+                    os.replace(bak, dst)
+            except OSError:
+                pass
+        for new_p in reversed(committed_new):
+            try:
+                if new_p.exists():
+                    new_p.unlink()
+            except OSError:
+                pass
+        raise
+    else:
+        for _dst, bak in backups:
+            try:
+                if bak.exists():
+                    bak.unlink()
+            except OSError:
+                pass
     finally:
         for fh in src_handles.values():
             try:

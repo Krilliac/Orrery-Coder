@@ -1364,6 +1364,7 @@ def _load_moe_branch_preserve_inactive_dtype(
     """
     from safetensors import safe_open
     from orrery.configuration_orrery import OrreryConfig
+    from orrery.cplm_lexical import _assert_no_symlink_or_reparse_chain
     from orrery.modeling_orrery import (
         _checkpoint_dir_has_fused_keys,
         _dir_weights_sha256,
@@ -1371,6 +1372,11 @@ def _load_moe_branch_preserve_inactive_dtype(
     )
     from orrery.stream_grow_coder import _should_keep_fp32
 
+    import stat as _stat
+
+    _assert_no_symlink_or_reparse_chain(resume_dir, label="selective resume directory")
+    rbase = os.path.normcase(os.path.realpath(str(resume_dir)))
+    rpfx = rbase if rbase.endswith(os.sep) else rbase + os.sep
     cfg_local = OrreryConfig.from_pretrained(resume_dir, local_files_only=True)
     if _checkpoint_dir_has_fused_keys(resume_dir):
         return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
@@ -1383,11 +1389,68 @@ def _load_moe_branch_preserve_inactive_dtype(
             )
     index_path = resume_dir / "model.safetensors.index.json"
     single_st = resume_dir / "model.safetensors"
+    _assert_no_symlink_or_reparse_chain(index_path, label="selective resume index")
+    _assert_no_symlink_or_reparse_chain(single_st, label="selective resume shard")
+
+    def _validate_and_confine_shard(sname_raw: Any) -> tuple[str, str]:
+        if (
+            not isinstance(sname_raw, str)
+            or not sname_raw
+            or "\x00" in sname_raw
+            or "/" in sname_raw
+            or "\\" in sname_raw
+            or ":" in sname_raw
+            or sname_raw in (".", "..")
+        ):
+            raise ValueError(f"Rejected unsafe shard path in selective resume weight_map: {sname_raw!r}")
+        joined = resume_dir / sname_raw
+        _assert_no_symlink_or_reparse_chain(joined, label="selective resume shard")
+        real_shard = os.path.normcase(os.path.realpath(str(joined)))
+        if not real_shard.startswith(rpfx) or os.path.dirname(real_shard) != rbase:
+            raise ValueError(f"Selective resume shard {sname_raw!r} resolves outside {rbase}")
+        return sname_raw, real_shard
+
+    resolved_shards: list[tuple[str, str]]
     if index_path.is_file():
-        wm = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
-        shards = sorted(set(wm.values()))
+        idx_real = os.path.normcase(os.path.realpath(str(index_path)))
+        if not idx_real.startswith(rpfx) or os.path.dirname(idx_real) != rbase:
+            raise ValueError(f"Selective resume index resolves outside {rbase}")
+        idx_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        idx_fd = os.open(idx_real, idx_flags)
+        try:
+            if not _stat.S_ISREG(os.fstat(idx_fd).st_mode):
+                raise ValueError(f"Selective resume index is not a regular file: {index_path}")
+            with os.fdopen(idx_fd, "rb", closefd=False) as idx_fh:
+                idx_bytes = idx_fh.read(16 * 1024 * 1024 + 1)
+        finally:
+            os.close(idx_fd)
+        if len(idx_bytes) > 16 * 1024 * 1024:
+            raise ValueError(f"Selective resume index exceeds 16 MiB cap: {index_path}")
+        idx_obj = json.loads(idx_bytes.decode("utf-8"))
+        wm = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+        if not isinstance(wm, dict) or not wm:
+            raise ValueError(f"Invalid or empty weight_map in {index_path}")
+        validated_names: set[str] = set()
+        for k_wm, v_wm in wm.items():
+            if not isinstance(k_wm, str):
+                raise ValueError(f"Invalid non-string weight_map key in {index_path}: {k_wm!r}")
+            if not isinstance(v_wm, str):
+                raise ValueError(f"Invalid non-string shard name in weight_map for {k_wm!r}: {v_wm!r}")
+            validated_names.add(v_wm)
+        norm_seen: dict[str, str] = {}
+        resolved_shards = []
+        for sname_raw in sorted(validated_names):
+            sname, real_shard = _validate_and_confine_shard(sname_raw)
+            snorm = os.path.normcase(sname)
+            if snorm in norm_seen and norm_seen[snorm] != sname:
+                raise ValueError(
+                    f"Case-colliding shard names in selective resume weight_map: {norm_seen[snorm]!r} vs {sname!r}"
+                )
+            norm_seen[snorm] = sname
+            resolved_shards.append((sname, real_shard))
     elif single_st.is_file():
-        wm, shards = None, ["model.safetensors"]
+        wm = None
+        resolved_shards = [_validate_and_confine_shard("model.safetensors")]
     else:
         return OrreryForCausalLM.from_pretrained(resume_dir, dtype=torch.float32)
 
@@ -1412,15 +1475,19 @@ def _load_moe_branch_preserve_inactive_dtype(
     })
     _lex_group_rows: dict[str, int] = {}
     loaded_keys: set[str] = set()
-    for shard_name in shards:
-        with safe_open(str(resume_dir / shard_name), framework="pt", device="cpu") as f:
+    for shard_name, shard_real in resolved_shards:
+        # Inline realpath confinement barrier directly before safe_open for CodeQL taint hygiene.
+        confined_shard = os.path.normcase(os.path.realpath(shard_real))
+        if not confined_shard.startswith(rpfx) or os.path.dirname(confined_shard) != rbase:
+            raise ValueError(f"Selective resume shard {shard_name!r} resolves outside {rbase}")
+        with safe_open(confined_shard, framework="pt", device="cpu") as f:
             for raw_key in f.keys():
                 if wm is not None:
                     if raw_key not in wm:
                         raise ValueError(
                             f"Unmapped tensor key {raw_key!r} in shard {shard_name!r} (absent from weight_map)"
                         )
-                    if wm[raw_key] != shard_name:
+                    if os.path.normcase(wm[raw_key]) != os.path.normcase(shard_name):
                         continue
                 if raw_key in params:
                     expected_tensor = params[raw_key]

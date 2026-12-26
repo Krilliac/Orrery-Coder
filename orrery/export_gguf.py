@@ -1922,6 +1922,8 @@ def export_orrery_to_gguf(
             _assert_no_symlink_or_reparse_chain(cplm_sidecar_path, label="CPLM sidecar output path")
         if quantize:
             base_gguf = out_path.with_name(f"{out_path.stem}.{outtype_key}.tmp.gguf")
+            if keep_unquantized:
+                _assert_no_symlink_or_reparse_chain(base_gguf, label="retained base GGUF output path")
             tmp_base_gguf = base_gguf.with_name(f"{base_gguf.name}.{nonce}.tmp")
             tmp_quant_out: Path | None = out_path.with_name(f"{out_path.name}.{nonce}.qtmp")
         else:
@@ -1942,7 +1944,12 @@ def export_orrery_to_gguf(
         )
         created_tmps: list[Path] = []
         backup_gguf: Path | None = None
+        backup_sidecar: Path | None = None
+        backup_base_gguf: Path | None = None
         published_gguf = False
+        published_sidecar = False
+        published_base_gguf = False
+        committed_all = False
         q_bytes = 0
         qbin: Path | None = None
         vr_overrides: list[tuple[str, str]] = []
@@ -1994,54 +2001,95 @@ def export_orrery_to_gguf(
                     )
                 q_bytes = int(tmp_quant_out.stat().st_size)
 
-            # Atomic pair publish with zero-copy backup/restore and fresh-destination unlink on failure.
+            # Atomic group publish: retain backups for GGUF, sidecar, and retained base
+            # until every output has been replaced; roll back the entire group on failure.
             final_gguf_src = tmp_quant_out if tmp_quant_out is not None else tmp_base_gguf
-            if tmp_sidecar is not None and cplm_sidecar_path is not None and out_path.exists():
+            has_retained_base = bool(quantize and keep_unquantized and tmp_base_gguf.exists())
+            has_sidecar = bool(tmp_sidecar is not None and cplm_sidecar_path is not None)
+            _link_kw = {"follow_symlinks": False} if os.link in os.supports_follow_symlinks else {}
+            if (has_sidecar or has_retained_base) and out_path.exists():
+                _assert_no_symlink_or_reparse_chain(out_path, label="GGUF output path")
                 backup_gguf = out_path.with_name(f"{out_path.name}.{nonce}.bak")
                 try:
-                    os.link(out_path, backup_gguf)
+                    os.link(out_path, backup_gguf, **_link_kw)
                 except OSError:
                     os.replace(out_path, backup_gguf)
+            if has_sidecar and cplm_sidecar_path is not None and cplm_sidecar_path.exists():
+                _assert_no_symlink_or_reparse_chain(cplm_sidecar_path, label="CPLM sidecar output path")
+                backup_sidecar = cplm_sidecar_path.with_name(f"{cplm_sidecar_path.name}.{nonce}.bak")
+                try:
+                    os.link(cplm_sidecar_path, backup_sidecar, **_link_kw)
+                except OSError:
+                    os.replace(cplm_sidecar_path, backup_sidecar)
+            if has_retained_base and base_gguf.exists():
+                _assert_no_symlink_or_reparse_chain(base_gguf, label="retained base GGUF output path")
+                backup_base_gguf = base_gguf.with_name(f"{base_gguf.name}.{nonce}.bak")
+                try:
+                    os.link(base_gguf, backup_base_gguf, **_link_kw)
+                except OSError:
+                    os.replace(base_gguf, backup_base_gguf)
+
             os.replace(final_gguf_src, out_path)
             published_gguf = True
             if final_gguf_src in created_tmps:
                 created_tmps.remove(final_gguf_src)
-            if tmp_sidecar is not None and cplm_sidecar_path is not None:
+            if has_sidecar and tmp_sidecar is not None and cplm_sidecar_path is not None:
                 os.replace(tmp_sidecar, cplm_sidecar_path)
-                created_tmps.remove(tmp_sidecar)
+                published_sidecar = True
+                if tmp_sidecar in created_tmps:
+                    created_tmps.remove(tmp_sidecar)
             if quantize and keep_unquantized and tmp_base_gguf.exists():
                 os.replace(tmp_base_gguf, base_gguf)
+                published_base_gguf = True
                 if tmp_base_gguf in created_tmps:
                     created_tmps.remove(tmp_base_gguf)
-            if backup_gguf is not None and backup_gguf.exists():
-                backup_gguf.unlink()
-                backup_gguf = None
+            committed_all = True
         except BaseException:
-            if published_gguf:
-                if backup_gguf is not None and backup_gguf.exists():
+            if not committed_all:
+                for _pub, _bak, _dst in (
+                    (published_base_gguf, backup_base_gguf, base_gguf),
+                    (published_sidecar, backup_sidecar, cplm_sidecar_path),
+                    (published_gguf, backup_gguf, out_path),
+                ):
+                    if _dst is None:
+                        continue
+                    if _bak is not None and _bak.exists():
+                        try:
+                            os.replace(_bak, _dst)
+                        except OSError:
+                            pass
+                    elif _pub:
+                        try:
+                            if _dst.exists():
+                                _dst.unlink()
+                        except OSError:
+                            pass
+                for leftover in created_tmps:
                     try:
-                        os.replace(backup_gguf, out_path)
+                        if leftover.exists():
+                            leftover.unlink()
                     except OSError:
                         pass
-                else:
-                    try:
-                        if out_path.exists():
-                            out_path.unlink()
-                    except OSError:
-                        pass
-            elif backup_gguf is not None and backup_gguf.exists():
-                try:
-                    os.replace(backup_gguf, out_path)
-                except OSError:
-                    pass
-            for leftover in created_tmps:
-                try:
-                    if leftover.exists():
-                        leftover.unlink()
-                except OSError:
-                    pass
             raise
         else:
+            if backup_gguf is not None and backup_gguf.exists():
+                try:
+                    backup_gguf.unlink()
+                except OSError:
+                    pass
+                backup_gguf = None
+            if backup_sidecar is not None and backup_sidecar.exists():
+                try:
+                    backup_sidecar.unlink()
+                except OSError:
+                    pass
+                backup_sidecar = None
+            if backup_base_gguf is not None and backup_base_gguf.exists():
+                try:
+                    backup_base_gguf.unlink()
+                except OSError:
+                    pass
+                backup_base_gguf = None
             for leftover in created_tmps:
                 try:
                     if leftover.exists():

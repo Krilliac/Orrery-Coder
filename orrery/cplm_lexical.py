@@ -18,7 +18,7 @@ import struct
 import sys
 import zlib
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping, NamedTuple, Sequence, cast
 
 import numpy as np
 import torch
@@ -2284,6 +2284,31 @@ def load_cplm_lexical_sidecar(
                         raise ValueError(f"Non-string safetensors metadata entry in {sidecar_path}")
                     metadata[k] = v
             remaining_expected = file_size - (8 + hdr_len)
+            if metadata.get("orrery_cplm_lex_format") == LEX_FORMAT_RANS_V1 and LEX_RANS_BLOB_KEY in header:
+                if remaining_expected > OCSR14_LIMIT + 1_048_576:
+                    raise ValueError(
+                        f"CPLM rans_v1 sidecar payload ({remaining_expected} bytes) exceeds cap "
+                        f"({OCSR14_LIMIT + 1_048_576} bytes) in {sidecar_path}"
+                    )
+                blob_meta = header[LEX_RANS_BLOB_KEY]
+                if not isinstance(blob_meta, dict) or blob_meta.get("dtype") != "U8":
+                    raise ValueError(f"Invalid {LEX_RANS_BLOB_KEY!r} dtype in {sidecar_path} (expected 'U8')")
+                blob_offs = blob_meta.get("data_offsets")
+                if (
+                    not isinstance(blob_offs, list)
+                    or len(blob_offs) != 2
+                    or not all(isinstance(o, int) and not isinstance(o, bool) for o in blob_offs)
+                ):
+                    raise ValueError(f"Invalid {LEX_RANS_BLOB_KEY!r} data_offsets in {sidecar_path}")
+                b_start, b_end = blob_offs
+                if b_start < 0 or b_end < b_start or b_end > remaining_expected:
+                    raise ValueError(f"Out-of-bounds {LEX_RANS_BLOB_KEY!r} data_offsets in {sidecar_path}")
+                b_size = b_end - b_start
+                if not (OCSR14_HEADER.size <= b_size <= OCSR14_LIMIT):
+                    raise ValueError(
+                        f"{LEX_RANS_BLOB_KEY!r} byte size {b_size} out of bounds "
+                        f"[{OCSR14_HEADER.size}, {OCSR14_LIMIT}] in {sidecar_path}"
+                    )
             payload_bytes = fh.read(remaining_expected + 1)
             if len(payload_bytes) != remaining_expected:
                 raise ValueError(f"CPLM sidecar size changed during read: {sidecar_path}")
@@ -2665,14 +2690,23 @@ def ocsr14_validate_arrays(
         ids = arrays[p + "ids"]
         w = arrays[p + "log2_weights"]
         lengths = np.diff(ptr)
+        _ocsr14_require(len(lengths) > 0, f"OCSR14 {g} table cannot have 0 rows")
         _ocsr14_require(
             int(ptr[0]) == 0 and int(ptr[-1]) == int(len(ids)) and int(lengths.min()) >= 1 and int(lengths.max()) <= 32,
             f"OCSR14 {g} row bounds violation",
         )
         _ocsr14_require(
-            int(ids.max()) < v and not bool(np.any(ids == sep)) and int(w.min()) > 0,
+            int(ids.min()) >= 0 and int(ids.max()) < v and not bool(np.any(ids == sep)) and int(w.min()) > 0,
             f"OCSR14 {g} invalid candidate ID or zero log2 weight",
         )
+        if len(ids) > 1:
+            row_idx = np.repeat(np.arange(len(lengths), dtype=np.uint64), lengths)
+            packed = (row_idx << np.uint64(32)) | ids.astype(np.uint64)
+            packed.sort()
+            _ocsr14_require(
+                not bool(np.any(packed[1:] == packed[:-1])),
+                f"OCSR14 {g} duplicate candidate token ID within a row",
+            )
         k = arrays[p + ("keys" if g == "uni" else "cur_keys")]
         bad = k[1:] <= k[:-1]
         if g != "uni":
@@ -2684,7 +2718,10 @@ def ocsr14_validate_arrays(
             _ocsr14_require(not bool(np.any(k == sep)), f"OCSR14 {g} cur_keys contains separator token")
             bounds = prev[(prev > 0) & (prev < len(k))]
             bad[bounds - 1] = False
-        _ocsr14_require(int(k.max()) < v and not bool(bad.any()), f"OCSR14 {g} key ordering violation")
+        _ocsr14_require(
+            int(k.min()) >= 0 and int(k.max()) < v and not bool(bad.any()),
+            f"OCSR14 {g} key ordering violation",
+        )
     ptr = arrays["stem.indptr"]
     mem = arrays["stem.members_of_stem"]
     stem = arrays["stem.stem_of_tok"]
@@ -2728,147 +2765,340 @@ def _ocsr14_prefix_u32(q: np.ndarray) -> np.ndarray:
 
 
 def _ocsr14_segmented_u16(q: np.ndarray, starts: np.ndarray | None) -> np.ndarray:
-    y = np.cumsum(q, dtype="<u2")
+    # Widen before finding segment bases so unsigned U16 wrapping cannot make
+    # the accumulated base decrease. The final cast restores wire arithmetic.
+    y = np.cumsum(q, dtype=np.uint64)
     if starts is not None and len(starts) > 1:
-        base = y[starts[1:] - 1]
-        z = np.zeros_like(y)
-        z[starts[1:]] = np.diff(base, prepend=np.uint16(0))
-        np.cumsum(z, dtype="<u2", out=z)
-        y -= z
-    return y
+        bases = np.zeros_like(y)
+        bases[starts[1:]] = y[starts[1:] - 1]
+        np.maximum.accumulate(bases, out=bases)
+        y -= bases
+    return y.astype("<u2")
 
 
-def _ocsr14_ans_encode_frame(x: np.ndarray, how: str = "direct") -> bytes:
-    """Vectorized 64-lane rANS frame encoder (100% bit-exact with Wave-14 lane01 ``ans_frame``)."""
-    n = int(len(x))
-    lut = np.arange(256, dtype="<u2")
-    if how == "mapped":
-        histogram = np.bincount(x, minlength=65536)
-        lut[:255] = np.argsort(-histogram, kind="stable")[:255]
-        remap = np.full(65536, 255, dtype="u1")
-        remap[lut[:255]] = np.arange(255, dtype="u1")
-        sym = remap[x]
-    elif how == "high":
-        sym = (x >> 8).astype("u1")
-    else:
-        sym = np.minimum(x, 255).astype("u1")
-    extra = x.astype("u1").tobytes() if how == "high" else x[sym == 255].astype("<u2").tobytes()
-    pad_len = -n % OCSR14_LANES
-    padded = np.pad(sym, (0, pad_len)) if pad_len else sym
-    counts = np.bincount(padded, minlength=256)
-    if n == 0:
-        counts[0] = 1
-    total_cnt = int(counts.sum())
-    numer = counts * (OCSR14_SCALE - int(np.count_nonzero(counts)))
-    freq_i64 = (counts != 0).astype(np.int64) + numer // total_cnt
-    rem = int(OCSR14_SCALE - int(freq_i64.sum()))
-    if rem > 0:
-        order = np.argsort(-(numer % total_cnt), kind="stable")
-        freq_i64[order[:rem]] += 1
-    starts_u64 = (np.cumsum(freq_i64) - freq_i64).astype(np.uint64)
-    freq_u64 = freq_i64.astype(np.uint64)
-    thresh_u64 = freq_u64 << np.uint64(20)
+def _ocsr14_payload_digest(arrays: Mapping[str, np.ndarray], spec: Mapping[str, tuple[str, int]]) -> bytes:
+    """Hash canonical tensor bytes without allocating a second complete payload."""
+    digest = hashlib.sha256()
+    for key in spec:
+        digest.update(memoryview(np.ascontiguousarray(arrays[key])).cast("B"))
+    return digest.digest()
 
-    sym_2d = padded.reshape(-1, OCSR14_LANES)
-    states = np.full(OCSR14_LANES, 65536, dtype=np.uint64)
-    word_blocks: list[np.ndarray] = []
-    # Reverse over 64-lane blocks; lanes within each block are independent.
-    # Collecting emitted words in ascending lane order and reversing block list matches
-    # the reversed scalar loop (b=m-1..0, j=63..0 -> reversed -> b=0..m-1, j=0..63).
-    for b in range(sym_2d.shape[0] - 1, -1, -1):
-        s_row = sym_2d[b]
-        f_row = freq_u64[s_row]
-        c_row = starts_u64[s_row]
-        emit = states >= thresh_u64[s_row]
-        if bool(emit.any()):
-            word_blocks.append((states[emit] & np.uint64(0xFFFF)).astype("<u2"))
-            states = np.where(emit, states >> np.uint64(16), states)
-        q_row = states // f_row
-        r_row = states - q_row * f_row
-        states = (q_row << np.uint64(12)) + r_row + c_row
 
-    if word_blocks:
-        word_blocks.reverse()
-        put_bytes = np.concatenate(word_blocks).astype("<u2", copy=False).tobytes()
-    else:
-        put_bytes = b""
-    freq_list = [int(v) for v in freq_i64.tolist()]
-    states_list = [int(v) for v in states.tolist()]
-    return (
-        struct.pack("<II256H", len(put_bytes), len(extra), *freq_list)
-        + lut.tobytes()
-        + struct.pack("<64I", *states_list)
-        + put_bytes
-        + extra
+def _ocsr14_dictionary_ranks(
+    arrays: Mapping[str, np.ndarray],
+    parts: list[tuple[Any, ...]],
+    vocab_size: int,
+) -> list[np.ndarray]:
+    """Look up every candidate in one sorted search over packed bigram keys."""
+    v = np.uint32(vocab_size)
+    prev = arrays["lex.bi.prev_offsets"]
+    bigrams = np.repeat(np.arange(vocab_size, dtype="<u4"), np.diff(prev))
+    bigrams *= v
+    bigrams += arrays["lex.bi.cur_keys"]
+    current = np.concatenate(
+        [
+            np.repeat(arrays[f"lex.{g}." + ("keys" if g == "uni" else "cur_keys")], lengths)
+            for g, _, _, lengths, _, _ in parts
+        ],
+        dtype="<u4",
     )
+    candidate_ids = np.concatenate([ids for _, _, _, _, ids, _ in parts])
+    targets = current * v + candidate_ids
+    positions = np.searchsorted(bigrams, targets)
+    np.minimum(positions, len(bigrams) - 1, out=positions)
+    hits = bigrams[positions] == targets
+    ranks = candidate_ids + np.uint16(vocab_size)
+    ranks[hits] = (positions[hits] - prev[current[hits]]).astype("<u2")
+    boundaries = np.cumsum([len(ids) for _, _, _, _, ids, _ in parts[:-1]])
+    return list(np.split(ranks, boundaries))
+
+
+def _ocsr14_restore_candidate_ids(
+    ids: np.ndarray,
+    keys: np.ndarray,
+    lengths: np.ndarray,
+    dictionary_keys: np.ndarray,
+    dictionary_offsets: np.ndarray,
+    vocab_size: int,
+) -> None:
+    hits = ids < vocab_size
+    if hits.any():
+        contexts = np.repeat(keys, lengths)[hits].astype(np.uint32)
+        lookup = dictionary_offsets[contexts] + ids[hits]
+        _ocsr14_require(
+            bool(np.all(lookup < dictionary_offsets[contexts + 1])),
+            "OCSR14 dictionary rank out of bounds",
+        )
+        ids[hits] = dictionary_keys[lookup]
+    ids[~hits] -= np.uint16(vocab_size)
+
+
+_OCSR14_FRAME_HEADER = struct.Struct("<II256H")
+_OCSR14_FRAME_BYTES = 1288
+_OCSR14_LOWER_BOUND = 65536
+_OCSR14_DECODE_ENTRY = np.dtype([("frequency", "u4"), ("rank", "u2"), ("symbol", "u2")])
+
+
+class _Ocsr14RansFrame(NamedTuple):
+    symbols: int
+    padded_symbols: int
+    mode: str
+    frequencies: list[int]
+    dictionary: np.ndarray
+    states: np.ndarray
+    words: np.ndarray
+    extra: memoryview
+
+
+def _ocsr14_read_frame(body: memoryview, pos: int, n: int, how: str) -> tuple[_Ocsr14RansFrame, int]:
+    if pos + _OCSR14_FRAME_BYTES > len(body):
+        raise ValueError("OCSR14 ANS frame header truncated")
+    count, extra, *freq = _OCSR14_FRAME_HEADER.unpack_from(body, pos)
+    mapped = np.frombuffer(body, "<u2", 256, pos + 520)
+    states = np.frombuffer(body, "<u4", OCSR14_LANES, pos + 1032)
+    pos += _OCSR14_FRAME_BYTES
+    rounded = n + (-n % OCSR14_LANES)
+    if (
+        sum(freq) != OCSR14_SCALE
+        or int(states.min()) < _OCSR14_LOWER_BOUND
+        or count % 2
+        or count > 2 * rounded
+        or extra > 2 * n
+        or pos + count + extra > len(body)
+    ):
+        raise ValueError("OCSR14 ANS frame bounds violation")
+    if how == "high" and extra != n:
+        raise ValueError("OCSR14 ANS low-byte plane length mismatch")
+    if how != "high" and extra % 2:
+        raise ValueError("OCSR14 ANS escape count mismatch")
+    words = np.frombuffer(body, "<u2", count // 2, pos)
+    tail = body[pos + count : pos + count + extra]
+    return _Ocsr14RansFrame(n, rounded, how, freq, mapped, states, words, tail), pos + count + extra
+
+
+def _ocsr14_decode_lut(freq: list[int]) -> np.ndarray:
+    freq_arr = np.asarray(freq, dtype=np.uint32)
+    starts = np.cumsum(freq_arr, dtype=np.uint32) - freq_arr
+    entries = np.empty(OCSR14_SCALE, dtype=_OCSR14_DECODE_ENTRY)
+    entries["frequency"] = np.repeat(freq_arr, freq_arr)
+    entries["rank"] = np.arange(OCSR14_SCALE, dtype=np.uint32) - np.repeat(starts, freq_arr)
+    entries["symbol"] = np.repeat(np.arange(256, dtype=np.uint16), freq_arr)
+    return entries
+
+
+def _ocsr14_expand_frame(sym: np.ndarray, frame: _Ocsr14RansFrame) -> np.ndarray:
+    if frame.mode == "high":
+        return (sym.astype("<u2") << 8) | np.frombuffer(frame.extra, "u1")
+    esc = sym == 255
+    if len(frame.extra) != 2 * int(np.count_nonzero(esc)):
+        raise ValueError("OCSR14 ANS escape count mismatch")
+    out = frame.dictionary[sym].copy() if frame.mode == "mapped" else sym.astype("<u2")
+    if frame.extra:
+        out[esc] = np.frombuffer(frame.extra, "<u2")
+    return out
+
+
+def _ocsr14_decode_rows_one(
+    rows: np.ndarray, states: np.ndarray, table: np.ndarray, words: np.ndarray, cursor: int
+) -> tuple[np.ndarray, int]:
+    """Decode one frame with sparse lane updates and a scalar word cursor."""
+    for row in rows:
+        entry = table[states & 4095]
+        row[:] = entry["symbol"]
+        value = entry["frequency"] * (states >> 12) + entry["rank"]
+        need = (value < _OCSR14_LOWER_BOUND).nonzero()[0]
+        end = cursor + need.size
+        value[need] = (value[need] << 16) | words[cursor + 1 : end + 1]
+        states = value
+        cursor = end
+    return states, cursor
+
+
+def _ocsr14_decode_batch(frames: list[tuple[int, _Ocsr14RansFrame]], out: list[np.ndarray | None]) -> None:
+    # Layout gives each frame enough slots for even a corrupt stream that
+    # requests one word per symbol. Cursor equality rejects any such overread.
+    n_frames = len(frames)
+    steps = [frame.padded_symbols // OCSR14_LANES for _, frame in frames]
+    row_symbols = np.empty((steps[0], n_frames, OCSR14_LANES), dtype=np.uint8)
+    states = np.stack([frame.states for _, frame in frames])
+    tables = np.concatenate([_ocsr14_decode_lut(frame.frequencies) for _, frame in frames])
+    slots_base = (np.arange(n_frames, dtype=np.uint32) * OCSR14_SCALE)[:, None]
+    cursors = np.empty((n_frames, 1), dtype=np.uint32)
+    limits = np.empty_like(cursors)
+    words = np.zeros(sum(frame.padded_symbols + 1 for _, frame in frames), dtype=np.uint32)
+    pos = 0
+    for i, (_, frame) in enumerate(frames):
+        encoded = frame.words
+        cursors[i, 0] = pos
+        limits[i, 0] = pos + len(encoded)
+        words[pos + 1 : pos + 1 + len(encoded)] = encoded
+        pos += frame.padded_symbols + 1
+
+    offsets = np.empty_like(states)
+    first = 0
+    for active in range(n_frames, 0, -1):
+        stop = steps[active - 1]
+        if first != stop and active == 1:
+            state, cursor = _ocsr14_decode_rows_one(
+                row_symbols[first:stop, 0], states[0], tables[:OCSR14_SCALE], words, int(cursors[0, 0])
+            )
+            states = state[None, :]
+            cursors[0, 0] = cursor
+            first = stop
+        elif first != stop:
+            offsets = offsets[:active]
+            base = slots_base[:active]
+            cursor = cursors[:active]
+            for row in row_symbols[first:stop, :active]:
+                entry = tables[base + (states & 4095)]
+                row[:] = entry["symbol"]
+                value = entry["frequency"] * (states >> 12) + entry["rank"]
+                need = value < _OCSR14_LOWER_BOUND
+                np.add.accumulate(need, axis=1, dtype=np.uint32, out=offsets)
+                offsets += cursor
+                states = np.where(need, (value << 16) | words[offsets], value)
+                cursor[:, 0] = offsets[:, -1]
+            first = stop
+
+        index, frame = frames[active - 1]
+        if cursors[active - 1, 0] > limits[active - 1, 0]:
+            raise ValueError("OCSR14 ANS renormalization underflow")
+        n = frame.symbols
+        symbols = row_symbols[:stop, active - 1].reshape(-1)
+        if (
+            cursors[active - 1, 0] != limits[active - 1, 0]
+            or not np.all(states[-1] == _OCSR14_LOWER_BOUND)
+            or np.any(symbols[n:])
+        ):
+            raise ValueError("OCSR14 ANS frame final state/padding check failed")
+        out[index] = _ocsr14_expand_frame(symbols[:n], frame)
+        states = states[:-1]
+
+
+def _ocsr14_ans_decode_frames(
+    body: memoryview, inputs: list[tuple[int, str]], start: int = 0
+) -> tuple[list[np.ndarray], int]:
+    """Scan bounded frames, then decode independent frame states together."""
+    out: list[np.ndarray | None] = [None] * len(inputs)
+    active: list[tuple[int, _Ocsr14RansFrame]] = []
+    pos = start
+    for i, (n, how) in enumerate(inputs):
+        frame, pos = _ocsr14_read_frame(body, pos, n, how)
+        if frame.padded_symbols and OCSR14_SCALE not in frame.frequencies:
+            active.append((i, frame))
+            continue
+
+        # A single 4096-frequency symbol leaves the state unchanged.
+        symbol = frame.frequencies.index(OCSR14_SCALE) if frame.padded_symbols else 0
+        if frame.words.size or np.any(frame.states != _OCSR14_LOWER_BOUND) or (frame.padded_symbols != n and symbol):
+            raise ValueError("OCSR14 ANS frame final state/padding check failed")
+        out[i] = _ocsr14_expand_frame(np.full(n, symbol, dtype=np.uint8), frame)
+    if active:
+        active.sort(key=lambda item: item[1].padded_symbols, reverse=True)
+        _ocsr14_decode_batch(active, out)
+    return cast(list[np.ndarray], out), pos
 
 
 def _ocsr14_ans_decode_frame(body: memoryview, pos: int, n: int, how: str) -> tuple[np.ndarray, int]:
     """Vectorized 64-lane rANS frame decoder (100% bit-exact with Wave-14 lane01 ``ans_read``)."""
-    _ocsr14_require(pos + 1288 <= len(body), "OCSR14 ANS frame header truncated")
-    count, extra, *freq = struct.unpack_from("<II256H", body, pos)
-    lut = np.frombuffer(body, "<u2", 256, pos + 520)
-    states = np.frombuffer(body, "<u4", OCSR14_LANES, pos + 1032).astype(np.uint64, copy=True)
-    pos += 1288
-    rounded = n + (-n % OCSR14_LANES)
-    _ocsr14_require(
-        sum(freq) == OCSR14_SCALE
-        and int(states.min()) >= 65536
-        and (count % 2 == 0)
-        and count <= 2 * rounded
-        and extra <= n * 2
-        and pos + count + extra <= len(body),
-        "OCSR14 ANS frame bounds violation",
-    )
-    n_words = count // 2
-    words_u64 = np.frombuffer(body, "<u2", n_words, pos).astype(np.uint64)
-    pos += count
+    frames, end = _ocsr14_ans_decode_frames(body, [(n, how)], pos)
+    return frames[0], end
 
-    freq_i64 = np.asarray(freq, dtype=np.int64)
-    freq_arr = freq_i64.astype(np.uint64)
-    starts_arr = np.cumsum(freq_arr) - freq_arr
-    nz = freq_i64 != 0
-    rep = freq_i64[nz]
-    sym_table = np.repeat(np.arange(256, dtype=np.uint8)[nz], rep)
-    freq_table = np.repeat(freq_arr[nz], rep)
-    rank_table = np.arange(OCSR14_SCALE, dtype=np.uint64) - np.repeat(starts_arr[nz], rep)
 
-    n_blocks = rounded // OCSR14_LANES
-    out_sym_2d = np.empty((n_blocks, OCSR14_LANES), dtype=np.uint8)
-    at = 0
-    words_list = words_u64
-    for b in range(n_blocks):
-        slots = states & 4095
-        out_sym_2d[b] = sym_table[slots]
-        v = freq_table[slots] * (states >> 12) + rank_table[slots]
-        need = v < 65536
-        if need.any():
-            idx = need.nonzero()[0]
-            k = idx.size
-            if at + k > n_words:
-                raise ValueError("OCSR14 ANS renormalization underflow")
-            v[idx] = (v[idx] << 16) | words_list[at : at + k]
-            at += k
-        states = v
+def _ocsr14_ans_encode_frames(inputs: list[tuple[np.ndarray, str]]) -> list[bytes]:
+    """Encode independent frames together, preserving input order and wire bytes."""
+    if not inputs:
+        return []
+    prepared = []
+    for original_index, (x, how) in enumerate(inputs):
+        n = int(len(x))
+        lut = np.arange(256, dtype="<u2")
+        if how == "mapped":
+            histogram = np.bincount(x, minlength=65536)
+            lut[:255] = np.argsort(-histogram, kind="stable")[:255]
+            remap = np.full(65536, 255, dtype="u1")
+            remap[lut[:255]] = np.arange(255, dtype="u1")
+            sym = remap[x]
+        elif how == "high":
+            sym = (x >> 8).astype("u1")
+        else:
+            sym = np.minimum(x, 255).astype("u1")
+        extra = x.astype("u1").tobytes() if how == "high" else x[sym == 255].astype("<u2").tobytes()
+        padding = -n % OCSR14_LANES
+        if padding:
+            sym = np.pad(sym, (0, padding))
+        counts = np.bincount(sym, minlength=256)
+        if n == 0:
+            counts[0] = 1
+        total = int(counts.sum())
+        numer = counts * (OCSR14_SCALE - int(np.count_nonzero(counts)))
+        freq = (counts != 0).astype(np.int64) + numer // total
+        remaining = int(OCSR14_SCALE - int(freq.sum()))
+        if remaining > 0:
+            order = np.argsort(-(numer % total), kind="stable")
+            freq[order[:remaining]] += 1
+        start = (np.cumsum(freq) - freq).astype(np.uint32)
+        # A one-symbol normalized model has frequency 4096 and maps state
+        # 65536 to itself for every symbol, including any zero padding.
+        rows = 0 if np.count_nonzero(freq) == 1 else len(sym) // OCSR14_LANES
+        prepared.append((rows, original_index, sym.reshape(-1, OCSR14_LANES), freq.astype(np.uint32), start, lut, extra))
 
-    y = out_sym_2d.reshape(-1)
-    _ocsr14_require(
-        at == n_words
-        and bool(np.all(states == np.uint64(65536)))
-        and not bool(np.any(y[n:])),
-        "OCSR14 ANS frame final state/padding check failed",
-    )
-    sym = y[:n]
-    if how == "high":
-        _ocsr14_require(extra == n, "OCSR14 ANS low-byte plane length mismatch")
-        out = (sym.astype("<u2") << np.uint16(8)) | np.frombuffer(body, "u1", n, pos)
-    else:
-        esc = sym == 255
-        _ocsr14_require(extra == 2 * int(np.count_nonzero(esc)), "OCSR14 ANS escape count mismatch")
-        out = lut[sym].copy() if how == "mapped" else sym.astype("<u2")
-        if extra:
-            out[esc] = np.frombuffer(body, "<u2", extra // 2, pos)
-    return out, pos + extra
+    prepared.sort(key=lambda item: item[0], reverse=True)
+    frame_count = len(prepared)
+    states = np.full((frame_count, OCSR14_LANES), _OCSR14_LOWER_BOUND, dtype=np.uint32)
+    word_blocks: list[list[bytes]] = [[] for _ in prepared]
+    boundaries = sorted({item[0] for item in prepared if item[0]})
+    row_begin = 0
+    active = frame_count
+    for boundary in boundaries:
+        while active and prepared[active - 1][0] <= row_begin:
+            active -= 1
+        # At most 262144 symbol positions per slab, around 4 MiB of temporaries.
+        rows_per_slab = max(1, 262144 // (OCSR14_LANES * active))
+        for begin in range(row_begin, boundary, rows_per_slab):
+            end = min(boundary, begin + rows_per_slab)
+            shape = (end - begin, active, OCSR14_LANES)
+            frequencies = np.empty(shape, dtype=np.uint32)
+            starts = np.empty(shape, dtype=np.uint32)
+            thresholds = np.empty(shape, dtype=np.uint32)
+            for column, (_, _, sym, freq, start, _, _) in enumerate(prepared[:active]):
+                symbols = sym[::-1][begin:end]
+                frequencies[:, column] = freq[symbols]
+                starts[:, column] = start[symbols]
+            # Active models contain >= 2 symbols, so max freq is 4095 and
+            # every threshold fits exactly in uint32.
+            np.left_shift(frequencies, np.uint32(20), out=thresholds)
+            words = np.empty(shape, dtype="<u2")
+            emitted = np.empty(shape, dtype=np.bool_)
+            state = states[:active]
+            for row in range(end - begin):
+                frequency = frequencies[row]
+                emit = emitted[row]
+                np.greater_equal(state, thresholds[row], out=emit)
+                words[row] = state
+                state[:] = np.where(emit, state >> np.uint32(16), state)
+                quotient, remainder = np.divmod(state, frequency)
+                state[:] = (quotient << np.uint32(12)) + remainder + starts[row]
+            for column in range(active):
+                word_blocks[column].append(words[:, column][::-1][emitted[:, column][::-1]].tobytes())
+        row_begin = boundary
+
+    results = [b""] * frame_count
+    for column, (_rows, original_index, _, freq, _, lut, extra) in enumerate(prepared):
+        put = b"".join(reversed(word_blocks[column]))
+        results[original_index] = (
+            _OCSR14_FRAME_HEADER.pack(len(put), len(extra), *freq.tolist())
+            + lut.tobytes()
+            + states[column].astype("<u4", copy=False).tobytes()
+            + put
+            + extra
+        )
+    return results
+
+
+def _ocsr14_ans_encode_frame(x: np.ndarray, how: str = "direct") -> bytes:
+    """Vectorized 64-lane rANS frame encoder (100% bit-exact with Wave-14 lane01 ``ans_frame``)."""
+    return _ocsr14_ans_encode_frames([(x, how)])[0]
 
 
 def encode_ocsr14_rans(
@@ -2894,32 +3124,34 @@ def encode_ocsr14_rans(
     )
     ocsr14_validate_arrays(arrays, vocab_size=v, sep_token_id=sep_token_id)
 
-    keys = arrays["lex.bi.cur_keys"]
-    prev = arrays["lex.bi.prev_offsets"]
-    bigrams = np.repeat(np.arange(v, dtype="<u4"), np.diff(prev)) * np.uint32(v) + keys
-    fields: list[bytes] = []
-    for g in OCSR14_GROUPS:
-        p = f"lex.{g}."
-        cnt, kd, r, ids, w = _ocsr14_parts(arrays, g)
-        if cnt is not None:
-            fields.append(_ocsr14_ans_encode_frame(cnt))
-        fields.append(_ocsr14_ans_encode_frame(kd, "high" if cnt is not None else "direct"))
-        fields.append(_ocsr14_ans_encode_frame(r, "row"))
-        cur = np.repeat(arrays[p + ("keys" if g == "uni" else "cur_keys")], r).astype("<u4")
-        targets = cur * np.uint32(v) + ids
-        ix = np.minimum(np.searchsorted(bigrams, targets), len(bigrams) - 1)
-        rank = np.where(bigrams[ix] == targets, ix - prev[cur], ids + v).astype("<u2")
-        fields.append(_ocsr14_ans_encode_frame(rank, "mapped" if g == "uni" else "direct"))
+    parts = [(g, *_ocsr14_parts(arrays, g)) for g in OCSR14_GROUPS]
+    ranks = _ocsr14_dictionary_ranks(arrays, parts, v)
+    inputs: list[tuple[np.ndarray, str]] = []
+    for (g, counts, key_deltas, lengths, _, weights), rank in zip(parts, ranks):
+        if counts is not None:
+            inputs.append((counts, "direct"))
+        inputs.append((key_deltas, "high" if counts is not None else "direct"))
+        inputs.append((lengths, "row"))
+        inputs.append((rank, "mapped" if g == "uni" else "direct"))
         if g == "uni":
-            fields.append(_ocsr14_ans_encode_frame(-np.diff(w, prepend=np.uint16(0)), "high"))
+            inputs.append((-np.diff(weights, prepend=np.uint16(0)), "high"))
         else:
-            end = arrays[p + "indptr"][1:] - 1
-            last = w[end]
-            fields.append(_ocsr14_ans_encode_frame(last, "mapped"))
-            fields.append(_ocsr14_ans_encode_frame(np.delete(w - np.repeat(last, r), end), "mapped"))
+            ends = arrays[f"lex.{g}.indptr"][1:] - 1
+            last = weights[ends]
+            inputs.append((last, "mapped"))
+            residuals = weights - np.repeat(last, lengths)
+            mask = np.ones(len(weights), dtype=bool)
+            mask[ends] = False
+            inputs.append((residuals[mask], "mapped"))
+    fields = _ocsr14_ans_encode_frames(inputs)
     lut_tail = b"".join(memoryview(arrays[k]).cast("B") for k in spec if k.startswith("stem."))
-    payload_raw = ocsr14_raw_bytes(arrays, vocab_size=v)
-    hdr = OCSR14_HEADER.pack(OCSR14_MAGIC, OCSR14_MODE_ANS, *dims, bytes(tokenizer_sha256), hashlib.sha256(payload_raw).digest())
+    hdr = OCSR14_HEADER.pack(
+        OCSR14_MAGIC,
+        OCSR14_MODE_ANS,
+        *dims,
+        bytes(tokenizer_sha256),
+        _ocsr14_payload_digest(arrays, spec),
+    )
     blob = hdr + b"".join(fields) + lut_tail
     _ocsr14_require(len(blob) <= OCSR14_LIMIT, f"OCSR14 encoded blob exceeds 16 MiB cap ({len(blob)})")
     return blob
@@ -2956,66 +3188,64 @@ def decode_ocsr14_rans(
     v = int(vocab_size)
     spec = ocsr14_layout(dims, vocab_size=v)
     body = view[OCSR14_HEADER.size :]
-    pos = 0
+    frame_inputs: list[tuple[int, str]] = []
+    for j, g in enumerate(OCSR14_GROUPS):
+        r, n = int(dims[2 * j]), int(dims[2 * j + 1])
+        if g != "uni":
+            frame_inputs.append((v, "direct"))
+        frame_inputs.extend([(r, "direct" if g == "uni" else "high"), (r, "row"), (n, "mapped" if g == "uni" else "direct")])
+        frame_inputs.extend([(n, "high")] if g == "uni" else [(r, "mapped"), (n - r, "mapped")])
+    decoded, pos = _ocsr14_ans_decode_frames(body, frame_inputs)
+    frames = iter(decoded)
     out: dict[str, np.ndarray] = {}
     for j, g in enumerate(OCSR14_GROUPS):
         p = f"lex.{g}."
         r, n = int(dims[2 * j]), int(dims[2 * j + 1])
-        start: np.ndarray | None = None
+        starts = None
         if g != "uni":
-            cnt, pos = _ocsr14_ans_decode_frame(body, pos, v, "direct")
-            prev = out[p + "prev_offsets"] = _ocsr14_prefix_u32(cnt)
+            counts = next(frames)
+            prev = out[p + "prev_offsets"] = _ocsr14_prefix_u32(counts)
             _ocsr14_require(int(prev[-1]) == r, f"OCSR14 {g} bucket count sum mismatch")
-            start = prev[:-1][cnt != 0]
-        kd, pos = _ocsr14_ans_decode_frame(body, pos, r, "high" if g != "uni" else "direct")
-        k = out[p + ("keys" if g == "uni" else "cur_keys")] = _ocsr14_segmented_u16(kd, start)
-        lengths, pos = _ocsr14_ans_decode_frame(body, pos, r, "row")
+            starts = prev[:-1][counts != 0]
+        key_deltas = next(frames)
+        keys = out[p + ("keys" if g == "uni" else "cur_keys")] = _ocsr14_segmented_u16(key_deltas, starts)
+        lengths = next(frames)
         ptr = out[p + "indptr"] = _ocsr14_prefix_u32(lengths)
         _ocsr14_require(
             int(ptr[-1]) == n and int(lengths.min()) >= 1 and int(lengths.max()) <= 32,
             f"OCSR14 {g} decoded row lengths out of bounds",
         )
-        ids, pos = _ocsr14_ans_decode_frame(body, pos, n, "mapped" if g == "uni" else "direct")
-        bp = out["lex.bi.prev_offsets"]
-        _ocsr14_require(int(k.max()) < v, f"OCSR14 {g} key out of range")
-        cur = np.repeat(k, lengths)
-        hit = ids < v
-        if bool(hit.any()):
-            bp_lens = np.diff(bp)
-            _ocsr14_require(bool(np.all(ids[hit] < bp_lens[cur[hit]])), f"OCSR14 {g} dictionary rank out of bounds")
-            ids[hit] = out["lex.bi.cur_keys"][bp[cur[hit]] + ids[hit]]
-        ids[~hit] -= np.uint16(v)
+        ids = next(frames)
+        _ocsr14_require(int(keys.max()) < v, f"OCSR14 {g} key out of range")
+        _ocsr14_restore_candidate_ids(
+            ids, keys, lengths, out["lex.bi.cur_keys"], out["lex.bi.prev_offsets"], v
+        )
         if g == "uni":
-            w_diff, pos = _ocsr14_ans_decode_frame(body, pos, n, "high")
-            w = -np.cumsum(w_diff, dtype="<u2")
+            weights = -np.cumsum(next(frames), dtype="<u2")
         else:
-            last, pos = _ocsr14_ans_decode_frame(body, pos, r, "mapped")
-            w = np.repeat(last, lengths)
+            weights = np.repeat(next(frames), lengths)
             mask = np.ones(n, dtype=bool)
             mask[ptr[1:] - 1] = False
+            residuals = next(frames)
             if n > r:
-                res, pos = _ocsr14_ans_decode_frame(body, pos, n - r, "mapped")
-                w[mask] += res
+                weights[mask] += residuals
             else:
-                res, pos = _ocsr14_ans_decode_frame(body, pos, 0, "mapped")
-                _ocsr14_require(res.size == 0, "OCSR14 unexpected non-empty residual frame")
+                _ocsr14_require(residuals.size == 0, "OCSR14 unexpected non-empty residual frame")
         out[p + "ids"] = ids
-        out[p + "log2_weights"] = w
+        out[p + "log2_weights"] = weights
 
-    stem_spec = {k: spec_v for k, spec_v in spec.items() if k.startswith("stem.")}
+    stem_spec = {k: entry for k, entry in spec.items() if k.startswith("stem.")}
     stem_nbytes = _ocsr14_spec_size(stem_spec)
     _ocsr14_require(pos + stem_nbytes == len(body), "OCSR14 trailing or truncated stem LUT tail")
-    stem_copy = bytes(body[pos : pos + stem_nbytes])
-    for k, arr in _ocsr14_views(stem_copy, stem_spec).items():
-        out[k] = arr.copy()
+    for key, array in _ocsr14_views(body[pos : pos + stem_nbytes], stem_spec).items():
+        out[key] = array.copy()
 
-    raw_decoded = ocsr14_raw_bytes(out, vocab_size=v)
-    _ocsr14_require(hashlib.sha256(raw_decoded).digest() == payload_digest, "OCSR14 decoded payload SHA-256 mismatch")
+    _ocsr14_require(_ocsr14_payload_digest(out, spec) == payload_digest, "OCSR14 decoded payload SHA-256 mismatch")
     ocsr14_validate_arrays(out, vocab_size=v, sep_token_id=sep_token_id)
 
     info = {
         "dims": tuple(int(d) for d in dims),
-        "raw_bytes": len(raw_decoded),
+        "raw_bytes": _ocsr14_spec_size(spec),
         "blob_bytes": len(view),
         "payload_sha256": payload_digest.hex(),
         "blob_sha256": blob_digest.hex(),
@@ -3294,6 +3524,11 @@ def decode_lexical_tables_rans(
         _ocsr14_require(packed_k not in tensors, f"rans_v1 sidecar must omit packed morphology buffer {packed_k!r}")
     blob_t = tensors[LEX_RANS_BLOB_KEY]
     _ocsr14_require(blob_t.ndim == 1 and blob_t.dtype == torch.uint8, f"{LEX_RANS_BLOB_KEY!r} must be 1-D uint8")
+    blob_nbytes = int(blob_t.shape[0])
+    _ocsr14_require(
+        OCSR14_HEADER.size <= blob_nbytes <= OCSR14_LIMIT,
+        f"OCSR14 wire size out of bounds: {blob_nbytes} bytes (expected [{OCSR14_HEADER.size}, {OCSR14_LIMIT}])",
+    )
     blob = blob_t.detach().cpu().contiguous().numpy().tobytes()
 
     arrays, dec_info = decode_ocsr14_rans(
